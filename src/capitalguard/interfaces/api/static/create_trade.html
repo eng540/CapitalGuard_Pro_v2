@@ -85,6 +85,8 @@
     </style>
 </head>
 <body>
+    <p role="status" id="creatorAccess" dir="rtl">افتح هذه الصفحة من بوت CapitalGuard على Telegram بحساب محلل مفعّل.</p>
+    <main id="creatorForm" hidden>
     <div class="market-switch">
         <div class="market-opt active futures" id="optFutures" onclick="setMarket('FUTURES')">FUTURES ⚡</div>
         <div class="market-opt" id="optSpot" onclick="setMarket('SPOT')">SPOT 💎</div>
@@ -136,7 +138,6 @@
         <div class="input-wrapper" style="margin-bottom: 0;">
             <div style="display: flex; justify-content: space-between;">
                 <label class="input-label">STOP LOSS</label>
-                <label class="input-label" id="riskLabel" style="color: var(--red);">0.00% Risk</label>
             </div>
             <input type="number" id="sl" placeholder="0.00" style="border-color: rgba(255, 69, 58, 0.5);" oninput="runFullValidation()">
         </div>
@@ -156,12 +157,6 @@
         
         <div class="smart-chips">
             <div class="chip chip-blue" onclick="addManualTarget()">+ Add</div>
-            <div class="chip" data-venue-calc onclick="smartCalc(1)">+1%</div>
-            <div class="chip" data-venue-calc onclick="smartCalc(2)">+2%</div>
-            <div class="chip" data-venue-calc onclick="smartCalc(5)">+5%</div>
-            <div class="chip" data-venue-calc onclick="promptCustomCalc()">Custom %</div>
-            <div class="chip" data-venue-calc onclick="calcRR(1)">R:R 1:1</div>
-            <div class="chip" data-venue-calc onclick="calcRR(2)">R:R 1:2</div>
         </div>
     </div>
 
@@ -181,7 +176,9 @@
         </div>
     </div>
 
-    <button class="publish-btn" id="submitBtn" onclick="publish()">🚀 Publish Signal</button>
+    <p id="submissionStatus" role="status" aria-live="polite"></p>
+    <button type="button" id="recoveryRetry" class="chip" onclick="recoverPriorAttempt()" hidden>تحقق من النتيجة مجدداً</button>
+    <button class="publish-btn" id="submitBtn" onclick="publish()">معاينة آمنة</button>
 
     <details class="section" id="paper-breakout" hidden>
         <summary>Paper breakout · BTCUSDT Spot LONG · no publication</summary>
@@ -193,12 +190,13 @@
         <button type="button" id="paper-confirm" disabled>Confirm paper case without publishing</button>
         <p id="paper-result" role="status" aria-live="polite"></p>
     </details>
+    </main>
     <script type="module" src="/static/paper_breakout.js"></script>
 
     <script>
-        const tg = window.Telegram.WebApp;
-        tg.expand();
-        tg.ready();
+        const tg = window.Telegram?.WebApp;
+        tg?.expand?.();
+        tg?.ready?.();
 
         // --- State ---
         let currentMarket = 'FUTURES';
@@ -209,11 +207,15 @@
         let quoteExpiryTimer;
         let quoteRequest = 0;
         let fetchTimeout;
+        let w4Preview = null;
+        let w4Busy = false;
+        let w4Pending = null;
+        let w4SavedSnapshot = null;
+        let w4RecoveryKey = null;
+        let w4RecoveryBlocked = true;
 
         // --- Init ---
-        addTargetRow('', 0); 
-        fetchPrice();
-        fetchChannels();
+        if (tg?.initData) void fetchChannels();
 
         // --- API Calls ---
         async function fetchChannels() {
@@ -221,21 +223,57 @@
                 const res = await fetch(`/api/webapp/channels?initData=${encodeURIComponent(tg.initData)}`);
                 const data = await res.json();
                 const grid = document.getElementById('channelGrid');
-                grid.innerHTML = '';
+                if (!data.ok || !Array.isArray(data.channels)) return;
+                document.getElementById('creatorAccess').hidden = true;
+                document.getElementById('creatorForm').hidden = false;
+                if (Number.isSafeInteger(data.actor_telegram_id)) w4RecoveryKey = `cg-create-outcome:telegram:${data.actor_telegram_id}`;
+                void recoverPriorAttempt();
+                addTargetRow('', 0);
+                void fetchPrice();
+                grid.replaceChildren();
                 
                 if(data.ok && data.channels.length > 0) {
-                    data.channels.forEach(ch => {
+                    data.channels.filter(ch => ch.is_active).forEach(ch => {
                         const div = document.createElement('div');
                         div.className = 'channel-chip selected';
                         div.dataset.id = ch.id;
                         div.onclick = function() { toggleChip(this); };
-                        div.innerHTML = `📢 ${ch.title}`;
+                        div.textContent = `📢 ${ch.title}`;
                         grid.appendChild(div);
                     });
                 } else {
                     grid.innerHTML = '<div class="channel-chip">No active channels found</div>';
                 }
             } catch(e) { console.error(e); }
+        }
+
+        async function recoverPriorAttempt() {
+            let ref;
+            try { ref = w4RecoveryKey && window.sessionStorage.getItem(w4RecoveryKey); } catch { ref = null; }
+            if (!ref || !/^preview-v1-[0-9a-f]{64}$/.test(ref)) { w4RecoveryBlocked = false; runFullValidation(); return; }
+            const status = document.getElementById('submissionStatus');
+            const retry = document.getElementById('recoveryRetry');
+            w4RecoveryBlocked = true;
+            retry.hidden = true;
+            runFullValidation();
+            try {
+                const result = await fetch('/api/webapp/recommendations/attempt', { method: 'POST',
+                    headers: {'Content-Type':'application/json'}, body: JSON.stringify({ initData: tg.initData, attempt_ref: ref }) });
+                const data = await result.json();
+                if (!result.ok || !data.ok) throw new Error('Attempt result unavailable');
+                if (data.state === 'IN_PROGRESS') {
+                    status.textContent = 'المحاولة السابقة قيد التأكيد. تحقق من نتيجتها أولاً.';
+                    retry.hidden = false;
+                    return;
+                }
+                if (data.state === 'SAVED' && data.confirmation?.public_ref) status.textContent = `تم حفظ التوصية: ${data.confirmation.public_ref}`;
+                else if (data.state === 'NOT_RECORDED') status.textContent = 'لا يظهر تأكيد محفوظ لهذه المحاولة في Core.';
+                else throw new Error('Attempt result unavailable');
+                w4RecoveryBlocked = false;
+            } catch (error) {
+                status.textContent = 'تعذر التحقق من نتيجة المحاولة السابقة. أعد التحقق قبل إنشاء معاينة.';
+                retry.hidden = false;
+            } finally { runFullValidation(); }
         }
 
         function quoteScope() {
@@ -399,18 +437,20 @@
         // --- 🧠 THE BRAIN: Full Logic Validation ---
         
         function runFullValidation() {
-            updateCalc();
+            updateTotalPercent();
             const isValid = validateLogic();
             const unavailable = currentType === 'MARKET' && !getBasePrice();
-            document.querySelectorAll('[data-venue-calc]').forEach(control => {
-                control.setAttribute('aria-disabled', String(unavailable));
-            });
             const btn = document.getElementById('submitBtn');
             btn.classList.toggle('is-market-unavailable', unavailable);
+            if (w4Busy) return;
+            if (w4RecoveryBlocked) { btn.disabled = true; btn.innerText = "جارٍ التحقق من المحاولة السابقة"; return; }
+            if (w4Pending) { btn.disabled = false; btn.style.opacity = "1"; btn.innerText = "أعد المحاولة بنفس التأكيد"; return; }
+            const snapshot = JSON.stringify(collectSubmission());
+            if (isValid && snapshot === w4SavedSnapshot) { btn.disabled = true; btn.innerText = "تم الحفظ"; return; }
             if (isValid) {
                 btn.disabled = false;
                 btn.style.opacity = "1";
-                btn.innerText = "🚀 Publish Signal";
+                btn.innerText = w4Preview?.snapshot === snapshot && (currentType !== "MARKET" || activeVenueQuote()?.priceExact === w4Preview.entry) ? "تأكيد التوصية" : "معاينة آمنة";
             } else {
                 btn.disabled = true;
                 btn.style.opacity = "0.5";
@@ -422,7 +462,6 @@
             let isValid = true;
             const entry = getBasePrice();
             if (currentType === 'MARKET' && entry <= 0) isValid = false;
-            const scopedTargetKey = marketTargetScope();
             const slInput = document.getElementById('sl');
             const sl = parseFloat(slInput.value);
 
@@ -452,10 +491,7 @@
 
                 if (!price) return;
 
-                // Keep existing fields; never silently delete/recalculate old targets.
-                const stale = Boolean(row.dataset.marketQuoteKey && row.dataset.marketQuoteKey !== scopedTargetKey);
-                row.title = stale ? 'Price observation changed or expired. Recalculate or edit this target.' : '';
-                let rowError = stale;
+                let rowError = false;
                 if (currentSide === 'LONG' && entry > 0) {
                     if (price <= previousPrice) rowError = true;
                 } else {
@@ -479,20 +515,6 @@
             return isValid;
         }
 
-        function updateCalc() {
-            const entry = getBasePrice();
-            const sl = parseFloat(document.getElementById('sl').value) || 0;
-            
-            if (entry > 0 && sl > 0) {
-                const diff = Math.abs(entry - sl);
-                const pct = ((diff / entry) * 100).toFixed(2);
-                document.getElementById('riskLabel').innerText = `-${pct}% Risk`;
-            } else if (currentType === 'MARKET' && entry <= 0) {
-                document.getElementById('riskLabel').innerText = 'Risk unavailable';
-            }
-            updateTotalPercent();
-        }
-
         function updateTotalPercent() {
             let total = 0;
             document.querySelectorAll('.tp-pct').forEach(input => {
@@ -514,58 +536,14 @@
             }
         }
 
-        // --- Smart Calculation Helpers ---
-
-        function marketTargetScope() {
-            const observation = currentType === 'MARKET' ? activeVenueQuote() : null;
-            return observation ? `${observation.key}:${currentSide}:${observation.observation}` : '';
-        }
-
-        function smartCalc(percent) {
-            const base = getBasePrice();
-            if (!base) return tg.showAlert("Set Entry Price first!");
-            let targetPrice = currentSide === 'LONG' ? base * (1 + (percent / 100)) : base * (1 - (percent / 100));
-            
-            let currentTotal = 0;
-            document.querySelectorAll('.tp-pct').forEach(i => currentTotal += parseFloat(i.value) || 0);
-            let remaining = Math.max(0, 100 - currentTotal);
-            
-            addTargetRow(targetPrice.toFixed(2), remaining, marketTargetScope());
-            tg.HapticFeedback.impactOccurred('light');
-            runFullValidation();
-        }
-        
-        function promptCustomCalc() {
-            if (currentType === 'MARKET' && !getBasePrice()) return tg.showAlert('Market price unavailable.');
-            const pct = prompt("Enter percentage (e.g. 3.5):");
-            if(pct) smartCalc(parseFloat(pct));
-        }
-
-        function calcRR(ratio) {
-            const base = getBasePrice();
-            const sl = parseFloat(document.getElementById('sl').value);
-            if (!base || !sl) return tg.showAlert("Set Entry & SL first!");
-            const risk = Math.abs(base - sl);
-            let targetPrice = currentSide === 'LONG' ? base + (risk * ratio) : base - (risk * ratio);
-            
-            let currentTotal = 0;
-            document.querySelectorAll('.tp-pct').forEach(i => currentTotal += parseFloat(i.value) || 0);
-            let remaining = Math.max(0, 100 - currentTotal);
-            
-            addTargetRow(targetPrice.toFixed(2), remaining, marketTargetScope());
-            tg.HapticFeedback.impactOccurred('light');
-            runFullValidation();
-        }
-
-        function addTargetRow(price = "", percent = "", marketQuoteKey = "") {
+        function addTargetRow(price = "", percent = "") {
             targetCount++;
             const container = document.getElementById('targetsContainer');
             const div = document.createElement('div');
             div.className = 'target-row';
-            if (marketQuoteKey) div.dataset.marketQuoteKey = marketQuoteKey;
             div.innerHTML = `
                 <div class="tp-badge">${targetCount}</div>
-                <input type="number" class="tp-price" value="${price}" placeholder="Price" style="flex:2; background:transparent; border:none; color:white; font-family:monospace; font-size:1rem;" oninput="delete this.closest('.target-row').dataset.marketQuoteKey; runFullValidation()">
+                <input type="number" class="tp-price" value="${price}" placeholder="Price" style="flex:2; background:transparent; border:none; color:white; font-family:monospace; font-size:1rem;" oninput="runFullValidation()">
                 <input type="number" class="tp-pct" value="${percent}" placeholder="%" oninput="runFullValidation()" style="width:50px; background:transparent; border:1px solid #444; border-radius:4px; color:white; text-align:center;">
                 <div class="tp-remove" onclick="removeTarget(this)">×</div>
             `;
@@ -595,18 +573,7 @@
             tg.HapticFeedback.impactOccurred('medium');
         }
 
-        async function publish() {
-            if (!validateLogic()) {
-                tg.HapticFeedback.notificationOccurred('error');
-                tg.showAlert("Please fix the errors highlighted in red.");
-                return;
-            }
-
-            const btn = document.getElementById('submitBtn');
-            btn.disabled = true;
-            btn.innerText = "Publishing...";
-            tg.HapticFeedback.notificationOccurred('success');
-
+        function collectSubmission() {
             const targets = [];
             document.querySelectorAll('.target-row').forEach(row => {
                 const p = row.querySelector('.tp-price').value;
@@ -619,16 +586,13 @@
                 if(chip.dataset.id) selectedChannels.push(parseInt(chip.dataset.id));
             });
 
-            const review = currentType === 'MARKET' ? activeVenueQuote() : null;
-            if (currentType === 'MARKET' && !review) { runFullValidation(); return; }
-            const payload = {
-                ...(review ? {reviewed_market_entry: review.priceExact} : {}),
+            return {
                 initData: tg.initData,
                 asset: document.getElementById('asset').value.toUpperCase(),
                 side: currentSide,
                 market: currentMarket,
                 order_type: currentType,
-                entry: parseFloat(document.getElementById('entry').value) || 0,
+                entry: currentType === "MARKET" ? 0 : (parseFloat(document.getElementById('entry').value) || 0),
                 stop_loss: parseFloat(document.getElementById('sl').value) || 0,
                 targets_raw: targets.join(' '),
                 notes: document.getElementById('notes').value,
@@ -636,28 +600,55 @@
                 channel_ids: selectedChannels
             };
 
+        }
+
+        async function publish() {
+            if (w4Busy || w4RecoveryBlocked || !tg?.initData) return;
+            const btn = document.getElementById('submitBtn');
+            if (!w4Pending && !validateLogic()) { runFullValidation(); return; }
+            const payload = collectSubmission();
+            const snapshot = JSON.stringify(payload);
+            const status = document.getElementById('submissionStatus');
+            if (!w4Pending && snapshot === w4SavedSnapshot) return;
+            const review = currentType === 'MARKET' ? activeVenueQuote() : null;
+            if (!w4Pending && currentType === 'MARKET' && !review) { runFullValidation(); return; }
+            const confirming = Boolean(w4Pending || (w4Preview && w4Preview.snapshot === snapshot &&
+                (!review || review.priceExact === w4Preview.entry)));
+            if (confirming && !w4Pending) {
+                if (w4RecoveryKey) { try { window.sessionStorage.setItem(w4RecoveryKey, w4Preview.attemptRef); } catch {} }
+                w4Pending = { payload: { ...payload, preview_token: w4Preview.token,
+                ...(review ? { reviewed_market_entry: w4Preview.entry } : {}) }, snapshot };
+            }
+            w4Busy = true;
+            btn.disabled = true;
             try {
-                const res = await fetch('/api/webapp/create', {
+                const res = await fetch(confirming ? '/api/webapp/recommendations/confirm' : '/api/webapp/recommendations/preview', {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify(payload)
+                    body: JSON.stringify(confirming ? w4Pending.payload : payload)
                 });
                 const data = await res.json();
-                if(data.ok) {
-                    tg.close();
-                } else {
-                    if (data.error?.code === 'MARKET_REVIEW_CHANGED') {
-                        invalidateVenueQuote();
-                        const display = document.getElementById('livePrice');
-                        display.innerText = 'N/A';
-                        display.classList.add('is-missing');
-                        document.getElementById('reviewQuoteRefresh').hidden = false;
-                    }
-                    tg.showAlert(data.error?.message || "Unable to confirm publication.");
-                    runFullValidation();
+                if (!data.ok) {
+                    if (confirming && !["MARKET_REVIEW_CHANGED", "PREVIEW_REQUIRED", "COMMAND_REJECTED", "VALIDATION_ERROR", "INVALID_TARGETS"].includes(data.error?.code)) throw new Error("Confirmation outcome is not known");
+                    w4Pending = null;
+                    if (data.error?.code === 'MARKET_REVIEW_CHANGED') invalidateVenueQuote();
+                    w4Preview = null;
+                    status.textContent = 'لم تحفظ التوصية. راجع المدخلات وأعد المعاينة.';
+                } else if (confirming && data.public_ref) {
+                    w4SavedSnapshot = w4Pending.snapshot;
+                    w4Pending = null;
+                    w4Preview = null;
+                    status.textContent = `تم حفظ التوصية: ${data.public_ref}`;
+                } else if (!confirming && data.preview_token && data.attempt_ref && data.preview) {
+                    w4Preview = { snapshot, token: data.preview_token, attemptRef: data.attempt_ref, entry: data.preview.entry };
+                    status.textContent = `معاينة فقط: ${data.preview.asset} · ${data.preview.market} · ${data.preview.side} · ${data.preview.order_type} · الدخول ${data.preview.entry} · الوقف ${data.preview.stop_loss} · الأهداف ${data.preview.targets.map(t => `${t.price} (${t.close_percent}%)`).join('، ')} · القنوات ${data.preview.publication.channels?.map(ch => ch.title).join("، ") || "لا توجد"} · الرافعة ${data.preview.leverage_x ?? "غير محددة"}${data.preview.notes ? ` · ${data.preview.notes}` : ""}`;
                 }
-            } catch(e) {
-                tg.showAlert("Network Error");
+                else { throw new Error("Core did not return the expected result"); }
+            } catch (error) {
+                // Preserve the preview on transport failure so confirmation retries use the same Core command.
+                status.textContent = 'تعذر الحصول على الرد. يمكنك إعادة المحاولة دون إنشاء نسخة أخرى من المعاينة نفسها.';
+            } finally {
+                w4Busy = false;
                 runFullValidation();
             }
         }

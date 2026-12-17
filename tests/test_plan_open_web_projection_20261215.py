@@ -53,7 +53,7 @@ async def test_web_open_views_whitelist_scalar_source_before_converting_or_prici
     actor_id = 912345 if route == "portfolio" else 912355
     ref = lambda label: f"SYNTH-{actor_id}-{label}"
     repo_users = UserRepository(db_session)
-    actor = repo_users.find_or_create(telegram_id=actor_id, first_name='Synthetic reader', user_type=UserType.ANALYST)
+    actor = repo_users.find_or_create(telegram_id=actor_id, first_name='Synthetic reader', user_type=UserType.ANALYST, is_active=True)
     owner = repo_users.find_or_create(telegram_id=actor_id+1, first_name='Synthetic owner', user_type=UserType.ANALYST)
     good_trade = _trade(db_session, actor, ref('OPEN-TRADE'), 'BTCUSDT')
     good_rec = _recommendation(db_session, actor, ref('OPEN-REC'), 'ETHUSDT')

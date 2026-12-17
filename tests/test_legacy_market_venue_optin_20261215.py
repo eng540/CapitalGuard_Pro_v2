@@ -222,6 +222,13 @@ async def test_spot_rows_never_downgrade_claimed_timestamp_or_admit_invalid_pric
     assert await binance.BinancePricing.get_spot_display_price('BTCUSDT') is None
 
 
+
+
+def _bind(monkeypatch):
+    """The preview-binding secret for the endpoint under test (set, never read)."""
+    monkeypatch.setattr(webapp.settings, "API_KEY", "test-preview-binding-key")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('path', ['/api/webapp/create','/api/webapp/recommendations/confirm','/api/webapp/recommendations/preview'])
 @pytest.mark.parametrize('case', ['fresh','missing','expired','wrong_pair','wrong_market','future','receipt','unauthenticated'])
@@ -248,10 +255,14 @@ async def test_existing_web_endpoints_reject_numeric_only_market_without_venue_e
     identity=Mock(return_value=actor.telegram_user_id,side_effect=HTTPException(401) if case=='unauthenticated' else None)
     monkeypatch.setattr(webapp,'resolve_webapp_actor',identity)
     monkeypatch.setattr(webapp,'session_scope',lambda:nullcontext(session))
+    _bind(monkeypatch)
     body=dict(asset='BTCUSDT',market='SPOT',side='LONG',order_type='MARKET',entry=99,
               stop_loss=95, targets_raw='115@100', idempotency_key='old-numeric-fixture-12345',
               reviewed_market_entry='104', venue_market_quote={'price':99})
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='https://synthetic.invalid') as client:
+        if not path.endswith('/preview'):
+            from tests.test_webapp_preview_binding_20261217 import with_bound_confirm_token
+            body = with_bound_confirm_token(body, actor.telegram_user_id)
         response=await client.post(path,json=body)
     if case=='fresh':
         assert response.json()['ok'] is True
@@ -313,8 +324,12 @@ async def test_web_market_runs_through_the_real_admission_creator_and_idempotenc
     actor, _ = _analyst(session)
     recommendation = dict(PAYLOAD, market='Spot', order_type='MARKET', entry=Decimal('0'))
     quote = CardObservedQuote('BTCUSDT','Spot','BINANCE_WS',Decimal('104'),datetime.now(timezone.utc))
+    from capitalguard.config import settings as _settings
+    monkeypatch.setattr(_settings, "API_KEY", "test-preview-binding-key")
+    from tests.test_webapp_preview_binding_20261217 import issue_bound_token
     kwargs=dict(actor_telegram_id=actor.telegram_user_id, idempotency_key='web-venue-canonical-1',
-                creation_service=svc,recommendation=recommendation)
+                creation_service=svc,recommendation=recommendation,
+                preview_token=issue_bound_token(actor.telegram_user_id, recommendation, "104"))
     svc.alert_service.observed_card_quote.return_value=quote
     svc.schedule_activation_after_commit=Mock()  # isolated evidence commit, no activation
     first=await route.confirm_analyst_recommendation(session,reviewed_market_entry='104',**kwargs)
@@ -323,7 +338,7 @@ async def test_web_market_runs_through_the_real_admission_creator_and_idempotenc
     assert session.query(Recommendation).one().entry==Decimal('104')
     assert session.query(RecommendationEvent).one().event_data['venue_observed_at']==quote.observed_at.isoformat()
     svc.alert_service.observed_card_quote.return_value=None
-    repeated=await route.confirm_analyst_recommendation(session,**kwargs)
+    repeated=await route.confirm_analyst_recommendation(session,reviewed_market_entry='104',**kwargs)
     assert repeated == first  # keep the existing idempotent response schema
     assert session.query(Recommendation).count()==1
     svc.price_service.get_cached_price.assert_not_awaited()
@@ -367,6 +382,7 @@ async def test_reviewed_market_basis_is_checked_before_any_create(monkeypatch, a
     app.state.services={'creation_service':svc,'price_service':svc.price_service,'alert_service':svc.alert_service}
     monkeypatch.setattr(webapp,'resolve_webapp_actor',lambda *_:analyst.telegram_user_id)
     monkeypatch.setattr(webapp,'session_scope',lambda:nullcontext(session))
+    _bind(monkeypatch)
     order=dict(asset='BTCUSDT',market='SPOT',side='LONG',order_type='MARKET',entry=0,
                stop_loss=90, targets_raw='120@100', idempotency_key='market-review-move-fixture')
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='https://synthetic.invalid') as client:
@@ -378,10 +394,15 @@ async def test_reviewed_market_basis_is_checked_before_any_create(monkeypatch, a
         if case=='missing_review':
             order['entry']=99  # an old fixed-target client cannot use absence as permission
         else:
-            order['reviewed_market_entry']='bad' if case=='bad_review' else price
+            order['reviewed_market_entry']=price
         b=Decimal('110' if case=='price_moved' else '100')
         stamp=now-timedelta(seconds=11) if case=='expired' else now
         current[0]=CardObservedQuote('BTCUSDT','Spot','BINANCE_WS',b,stamp)
+        from tests.test_webapp_preview_binding_20261217 import with_bound_confirm_token
+        order = with_bound_confirm_token(order, analyst.telegram_user_id)
+        if case == 'bad_review':
+            # Core issues only valid preview prices. Corrupt the signed payload on the wire.
+            order['reviewed_market_entry'] = 'bad'
         result=(await client.post(path,json=order)).json()
     if case in {'price_moved','missing_review','bad_review'}:
         assert result['error']['code']=='MARKET_REVIEW_CHANGED' and 'Nothing was saved' in result['error']['message']
@@ -414,12 +435,16 @@ async def test_small_exact_venue_price_review_matches_database(monkeypatch, app,
     app.state.services={'alert_service':svc.alert_service,'price_service':svc.price_service,'creation_service':svc}
     monkeypatch.setattr(webapp,'resolve_webapp_actor',lambda *_:actor.telegram_user_id)
     monkeypatch.setattr(webapp,'session_scope',lambda:nullcontext(session))
+    _bind(monkeypatch)
     body=dict(asset='BTCUSDT',market='SPOT',side='LONG',order_type='MARKET',entry=0,
               stop_loss=0.0001, targets_raw='0.00015@100', idempotency_key='small-venue-price-fixture')
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='https://synthetic.invalid') as client:
         price=(await client.get('/api/webapp/price?symbol=BTCUSDT&market=Spot&quote_scope=venue')).json()['price_exact']
-        reviewed=(await client.post('/api/webapp/recommendations/preview',json=body)).json()['preview']['entry']
+        preview_response=(await client.post('/api/webapp/recommendations/preview',json=body)).json()
+        reviewed=preview_response['preview']['entry']
         assert price == reviewed == exact
-        response=(await client.post(path,json={**body,'reviewed_market_entry':reviewed})).json()
+        confirm_body={**body,'reviewed_market_entry':reviewed}
+        confirm_body['preview_token']=preview_response['preview_token']
+        response=(await client.post(path,json=confirm_body)).json()
     assert response['ok'] and session.query(Recommendation).one().entry==Decimal(exact)
     session.rollback()

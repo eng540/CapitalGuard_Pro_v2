@@ -1,5 +1,4 @@
 from contextlib import contextmanager
-from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -102,14 +101,21 @@ async def test_legacy_and_canonical_routes_share_one_command_and_one_persistent_
         lambda payload, request: analyst.telegram_user_id,
     )
 
+    monkeypatch.setattr(webapp.settings, "API_KEY", "fixture-key")
+    legacy = _legacy_payload(command_key)
+    preview = await webapp.preview_recommendation_webapp(legacy, request)
+    assert preview["ok"] is True
+    token = preview["preview_token"]
+    legacy = legacy.model_copy(update={"preview_token": token})
+    canonical = _confirm_payload("retry-with-another-client-key").model_copy(update={"preview_token": token})
     legacy_response = SimpleNamespace(headers={})
     legacy_result = await webapp.create_trade_webapp(
-        _legacy_payload(command_key),
+        legacy,
         request,
         legacy_response,
     )
     canonical_result = await webapp.confirm_recommendation_webapp(
-        _confirm_payload(command_key),
+        canonical,
         request,
     )
 
@@ -121,36 +127,7 @@ async def test_legacy_and_canonical_routes_share_one_command_and_one_persistent_
     assert db_session.query(WebCommandAudit).count() == 1
 
 
-async def test_legacy_route_rejects_same_key_with_different_payload(monkeypatch):
-    command = webapp.WebCommandService
-    first = command.derive_compatibility_idempotency_key(
-        874201,
-        {
-            "asset": "BTCUSDT",
-            "side": "LONG",
-            "market": "Futures",
-            "order_type": "LIMIT",
-            "entry": Decimal("77000"),
-            "stop_loss": Decimal("76000"),
-            "targets": [{"price": Decimal("78000"), "close_percent": 0.0}],
-            "notes": "x",
-            "target_channel_ids": set(),
-        },
-    )
-    second = command.derive_compatibility_idempotency_key(
-        874201,
-        {
-            "asset": "BTCUSDT",
-            "side": "LONG",
-            "market": "Futures",
-            "order_type": "LIMIT",
-            "entry": Decimal("77100"),
-            "stop_loss": Decimal("76000"),
-            "targets": [{"price": Decimal("78000"), "close_percent": 0.0}],
-            "notes": "x",
-            "target_channel_ids": set(),
-        },
-    )
-
-    assert first.startswith("legacy-create-")
-    assert first != second
+    changed = legacy.model_copy(update={"notes": "not what was reviewed"})
+    wrong = await webapp.create_trade_webapp(changed, request, legacy_response)
+    assert not wrong["ok"]
+    assert db_session.query(Recommendation).count() == 1

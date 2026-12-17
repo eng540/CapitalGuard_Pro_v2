@@ -57,9 +57,9 @@ if (tg?.initData && section) {
                 status.textContent = 'Core paper breakout is not available.';
                 return;
             }
-            const {ok, preview} = await post('preview', payload);
+            const {ok, preview, preview_token} = await post('preview', payload);
             if (at !== version) return;
-            if (!ok || preview?.order_type !== 'BREAKOUT' || preview?.asset !== 'BTCUSDT'
+            if (!ok || !preview_token || preview?.order_type !== 'BREAKOUT' || preview?.asset !== 'BTCUSDT'
                 || preview?.market !== 'Spot' || preview?.side !== 'LONG'
                 || preview?.mode !== 'PREVIEW' || preview?.paper_only !== true
                 || preview?.publication?.state !== 'NOT_QUEUED' || preview?.publication?.eligible_channel_count !== 0
@@ -69,7 +69,7 @@ if (tg?.initData && section) {
                 status.textContent = 'Core did not return a matching paper preview. Nothing was saved.';
                 return;
             }
-            previewed = {payload, key: crypto.randomUUID(), version: at};
+            previewed = {payload, token: preview_token, version: at};
             status.textContent = `Core preview: entry ${preview.entry}, stop ${preview.stop_loss}, target ${target}. Nothing has been saved or sent.`;
         } catch {
             status.textContent = 'Core preview is unavailable. Nothing was saved.';
@@ -77,14 +77,14 @@ if (tg?.initData && section) {
     });
     confirmButton.addEventListener('click', async () => {
         if (busy || complete || !previewed || previewed.version !== version) return;
-        const {payload, key} = previewed;
+        const {payload, token} = previewed;
         setBusy(true);
         try {
             if (!await coreArmed()) {
                 status.textContent = 'Core paper breakout is not available.';
                 return;
             }
-            const result = await post('confirm', {...payload, idempotency_key:key});
+            const result = await post('confirm', {...payload, preview_token:token});
             if (!result.ok || result.publication?.state !== 'SAVED' || result.publication.queued_delivery_count !== 0) {
                 status.textContent = 'Core did not confirm a save without publication. Check before trying again.';
                 return;
@@ -92,7 +92,7 @@ if (tg?.initData && section) {
             complete = true;
             status.textContent = `Paper case saved: ${result.public_ref || 'confirmed'}. No publication queued.`;
         } catch {
-            status.textContent = 'Save not confirmed. Retry this same confirmation to keep the same request key.';
+            status.textContent = 'Save not confirmed. Retry this same confirmation to keep the same preview.';
         } finally { setBusy(false); }
     });
 }

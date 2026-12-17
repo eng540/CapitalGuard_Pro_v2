@@ -183,7 +183,7 @@ def test_webapp_verifies_telegram_session_through_an_authenticated_post(client: 
 
     assert rejected.status_code == 401
     assert accepted.status_code == 200
-    assert accepted.json() == {"ok": True, "telegram_id": 123456, "role": "trader"}
+    assert accepted.json() == {"ok": True, "telegram_id": 123456, "role": "user"}
 
 
 def test_telegram_webhook_rejects_missing_or_invalid_secret(client: TestClient, monkeypatch: pytest.MonkeyPatch):

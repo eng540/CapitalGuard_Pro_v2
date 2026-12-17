@@ -518,9 +518,10 @@ class CreationService:
             raise RecommendationValidationError('Paper-only native Spot recommendations cannot publish to channels.')
         active_channels = [] if paper_only else ChannelRepository(db_session).list_by_analyst(user.id, only_active=True)
         eligible_channels = [
-            channel.telegram_channel_id
+            {"id": channel.telegram_channel_id, "title": channel.title or str(channel.telegram_channel_id)}
             for channel in active_channels
-            if not selected_channels or channel.telegram_channel_id in selected_channels
+            if (not kwargs.get("explicit_channel_selection") and not selected_channels)
+            or channel.telegram_channel_id in selected_channels
         ]
         if selected_channels and len(eligible_channels) != len(selected_channels):
             raise RecommendationValidationError("One or more selected channels are not active for this analyst.")
@@ -537,7 +538,9 @@ class CreationService:
             "stop_loss": str(stop_loss),
             "targets": [{"price": str(target["price"]), "close_percent": target["close_percent"]} for target in targets],
             "live_price": str(live_price) if live_price else None,
-            "publication": {"state": "NOT_QUEUED", "eligible_channel_count": len(eligible_channels)},
+            "publication": {"state": "NOT_QUEUED", "eligible_channel_count": len(eligible_channels), "channels": eligible_channels},
+            "leverage_x": kwargs.get("leverage_x"),
+            "notes": kwargs.get("notes") or "",
         }
 
     async def create_reviewed_telegram_market_async(self, user_id, db_session, review, **kwargs):

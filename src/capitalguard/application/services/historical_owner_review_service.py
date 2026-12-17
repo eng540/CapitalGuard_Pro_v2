@@ -23,6 +23,8 @@ class HistoricalOwnerReviewService:
         reviewer_user_id: int,
         approved: bool,
         note: str | None = None,
+        reviewed_receipt_ids: list[int] | None = None,
+        reviewed_snapshot: str | None = None,
     ) -> HistoricalImportBatch:
         batch = session.get(HistoricalImportBatch, batch_id)
         if batch is None:
@@ -43,13 +45,15 @@ class HistoricalOwnerReviewService:
         if approved:
             # Coverage snapshot for the deferred-read gate (T4): which receipts this approval explicitly covers and
             # the batch manifest at approval time, so a late auto-ingest can verify both from stored data.
-            metadata["owner_review"]["receipt_ids"] = [rid for (rid,) in session.execute(
+            metadata["owner_review"]["receipt_ids"] = reviewed_receipt_ids if reviewed_receipt_ids is not None else [rid for (rid,) in session.execute(
                 select(HistoricalForwardReceipt.id).where(
                     HistoricalForwardReceipt.batch_id == batch_id,
                     HistoricalForwardReceipt.validation_status == "STAGED",
                 )
             ).all()]
             metadata["owner_review"]["manifest_hash"] = batch.manifest_hash
+            if reviewed_snapshot is not None:
+                metadata["owner_review"]["reviewed_snapshot"] = reviewed_snapshot
         batch.metadata_json = metadata
         batch.status = "VALIDATED" if approved else "REJECTED"
         session.flush()

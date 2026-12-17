@@ -185,3 +185,16 @@ describe("CapitalGuard Core tRPC routes", () => {
     expect(JSON.parse(requestBody)).toEqual({ actor_telegram_id: 123456, idempotency_key: "cancel-command-key-001" });
   });
 });
+
+
+describe("W4 request-time Web-only authority", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it("rejects operations overview for a cached admin whose current Core role is trader", async () => {
+    const fetch = vi.fn(async (_url: string | URL | Request) => new Response(JSON.stringify({ ok: true, role: "trader", can_create_recommendation: false })));
+    vi.stubGlobal("fetch", fetch);
+    const caller = appRouter.createCaller({ ...coreContext(), user: { ...coreContext().user!, openId: "telegram:123456", role: "admin" } });
+    await expect(caller.capitalguard.admin.overview()).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(String(fetch.mock.calls[0])).toContain("/identity/workspace-role");
+  });
+});

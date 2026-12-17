@@ -35,7 +35,7 @@ def test_service_validators_raise_domain_class():
 def _payload():
     return types.SimpleNamespace(
         asset="BTCUSDT", side="LONG", market="Futures", order_type="LIMIT", entry=10, stop_loss=9,
-        targets_raw="12", leverage=1, notes="", channel_ids=[], idempotency_key="k" * 20)
+        targets_raw="12", leverage=1, notes="", channel_ids=[], idempotency_key="k" * 20, preview_token="test-preview")
 
 
 @pytest.mark.asyncio

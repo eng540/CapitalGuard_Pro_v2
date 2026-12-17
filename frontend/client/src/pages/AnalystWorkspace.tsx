@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import DashboardLayout from "@/components/DashboardLayout";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -7,6 +7,8 @@ import { normalizeFinancialNumber, normalizeSymbol } from "@/lib/financial-input
 import { analystValidationMessage } from "@/lib/analyst-validation-message";
 import { analystVenueView, getAnalystTradeFlow, type AnalystMarket, type AnalystOrderType, type AnalystSide } from "@/lib/analyst-trade-flow";
 import { trpc } from "@/lib/trpc";
+import type { CoreAnalystRecommendationConfirmation, CoreAnalystRecommendationInput, CoreAnalystRecommendationPreview } from "../../../server/core-adapter";
+type ConfirmRequest = Omit<CoreAnalystRecommendationInput, "actorTelegramId"> & { previewToken: string };
 
 type Target = { price: string; percent: string };
 type PublicationState = "QUEUED" | "PUBLISHING" | "DELIVERED" | "RETRYING" | "FAILED" | "SAVED";
@@ -40,7 +42,14 @@ export default function AnalystWorkspace() {
   const [notes, setNotes] = useState("");
   const [leverage, setLeverage] = useState("");
   const [targets, setTargets] = useState<Target[]>([{ price: "", percent: "100" }]);
-  const [preview, setPreview] = useState<any>(null);
+  const [preview, setPreview] = useState<CoreAnalystRecommendationPreview | null>(null);
+  const [success, setSuccess] = useState<CoreAnalystRecommendationConfirmation | null>(null);
+  const [attemptRef, setAttemptRef] = useState<string | null>(null);
+  const [recoveryInitialized, setRecoveryInitialized] = useState(false);
+  const [savedInput, setSavedInput] = useState("");
+  const [pendingConfirm, setPendingConfirm] = useState<ConfirmRequest | null>(null);
+  const busy = useRef(false);
+  const channelsInitialized = useRef(false);
   const [reviewInput, setReviewInput] = useState("");
   const [selectedChannelIds, setSelectedChannelIds] = useState<number[]>([]);
 
@@ -51,13 +60,47 @@ export default function AnalystWorkspace() {
   const assets = trpc.capitalguard.analyst.assets.useQuery({ market });
   const channels = trpc.capitalguard.analyst.publicationChannels.useQuery();
   const price = trpc.capitalguard.core.price.useQuery({ symbol, market }, { enabled: symbol.length >= 3, refetchInterval: 15_000 });
+  const { data: identity } = trpc.auth.me.useQuery();
+  const recoveryKey = identity?.openId ? `cg-create-outcome:${identity.openId}` : null;
+  useEffect(() => {
+    if (!recoveryKey) return;
+    try {
+      const saved = window.sessionStorage.getItem(recoveryKey);
+      setAttemptRef(saved && /^preview-v1-[a-f0-9]{64}$/.test(saved) ? saved : null);
+    } catch { setAttemptRef(null); }
+    setRecoveryInitialized(true);
+  }, [recoveryKey]);
+  const recovery = trpc.capitalguard.analyst.recommendationAttempt.useQuery(
+    { attemptRef: attemptRef ?? "" }, { enabled: Boolean(attemptRef && !pendingConfirm), retry: false, refetchOnWindowFocus: false },
+  );
+  useEffect(() => {
+    if (recovery.data?.state === "SAVED") setSuccess(recovery.data.confirmation);
+  }, [recovery.data]);
+  const recoveryBlocked = !recoveryInitialized || Boolean(attemptRef && !pendingConfirm &&
+    (recovery.isFetching || recovery.isError || !recovery.data || recovery.data.state === "IN_PROGRESS"));
+  const rememberAttempt = (value: string) => {
+    if (recoveryKey) { try { window.sessionStorage.setItem(recoveryKey, value); } catch { /* Core still deduplicates if storage is unavailable. */ } }
+    setAttemptRef(value);
+  };
   const previewMutation = trpc.capitalguard.analyst.previewRecommendation.useMutation({
     onSuccess: (result, input) => { setPreview(result); setReviewInput(JSON.stringify(input)); },
+    onSettled: () => { busy.current = false; },
   });
   const confirmMutation = trpc.capitalguard.analyst.confirmRecommendation.useMutation({
-    onError: error => { if (error.message.includes("MARKET_REVIEW_CHANGED")) setPreview(null); },
+    onSuccess: (result, submitted) => {
+      const { previewToken: _token, reviewedMarketEntry: _entry, ...values } = submitted;
+      setSavedInput(JSON.stringify(values));
+      setPreview(null); setPendingConfirm(null); setSuccess(result);
+    },
+    onError: error => {
+      if (/MARKET_REVIEW_CHANGED|PREVIEW_REQUIRED|COMMAND_REJECTED|VALIDATION_ERROR|INVALID_TARGETS/.test(error.message)) {
+        setPreview(null);
+        setPendingConfirm(null);
+      }
+    },
+    onSettled: () => { busy.current = false; },
   });
-  const confirmedPublicRef = confirmMutation.data?.public_ref;
+  const confirmedPublicRef = success?.public_ref;
   const publicationStatus = trpc.capitalguard.analyst.recommendationPublication.useQuery(
     { publicRef: confirmedPublicRef ?? "pending" },
     {
@@ -85,11 +128,14 @@ export default function AnalystWorkspace() {
   const parsedTargets = useMemo(() => targets.map(target => ({ price: normalizeFinancialNumber(target.price), percent: normalizeFinancialNumber(target.percent) })), [targets]);
   const targetTotal = parsedTargets.reduce((sum, target) => sum + (Number.isFinite(target.percent) ? target.percent : 0), 0);
   const publication = publicationStatus.data?.publication;
-  const publicationState = publication?.state ?? confirmMutation.data?.publication.state;
+  const publicationState = publication?.state ?? success?.publication.state;
   const publicationTone = publicationState ? publicationCopy[publicationState as PublicationState] : null;
 
   useEffect(() => { if (!tradeFlow.allowedSides.includes(side)) setSide("LONG"); }, [side, tradeFlow.allowedSides]);
-  useEffect(() => { if (channels.data) setSelectedChannelIds(channels.data.map(channel => channel.id)); }, [channels.data]);
+  useEffect(() => { if (channels.data && !channelsInitialized.current) {
+    channelsInitialized.current = true;
+    setSelectedChannelIds(channels.data.map(channel => channel.id));
+  } }, [channels.data]);
   useEffect(() => { if (assets.data?.length && !assets.data.some(item => item.symbol === symbol)) setAsset(assets.data[0].symbol); }, [assets.data, symbol]);
 
   const updateTarget = (index: number, key: keyof Target, value: string) => setTargets(items => items.map((item, itemIndex) => itemIndex === index ? { ...item, [key]: value } : item));
@@ -97,6 +143,8 @@ export default function AnalystWorkspace() {
   const entryIsValid = isMarket ? priceView?.timed === true : (Number.isFinite(normalizeFinancialNumber(entry)) && normalizeFinancialNumber(entry) > 0);
   const canPreview = symbol.length >= 3 && entryIsValid && Number.isFinite(normalizeFinancialNumber(stopLoss)) && normalizeFinancialNumber(stopLoss) > 0 && parsedTargets.length > 0 && parsedTargets.every(target => target.price > 0 && target.percent >= 0 && Number.isFinite(target.price) && Number.isFinite(target.percent)) && Math.abs(targetTotal - 100) < 0.001;
 
+  const alreadySaved = Boolean(success) && savedInput === JSON.stringify(payload());
+  const matchingPreview = Boolean(preview?.preview_token) && reviewInput === JSON.stringify(payload());
   const matchingMarketPreview = !isMarket || (preview?.order_type === "MARKET" &&
     typeof preview.entry === "string" && priceView?.timed === true &&
     Number(preview.entry) === priceView.value && reviewInput === JSON.stringify(payload()));
@@ -107,11 +155,28 @@ export default function AnalystWorkspace() {
     <section className="grid gap-4 rounded-3xl border border-white/10 bg-card/70 p-5 md:grid-cols-2">{isMarket ? <div className="rounded-2xl border border-dashed border-white/10 bg-white/[.02] p-4"><p className="font-medium">سعر الدخول تلقائي</p><p className="mt-1 text-xs text-muted-foreground">يتحقق Core من لقطة منصّة مؤرّخة عند المعاينة والتأكيد.</p></div> : <label className="space-y-2 text-sm"><span>{orderType === "STOP_MARKET" ? "سعر التفعيل" : "سعر الدخول"}</span><Input inputMode="decimal" value={entry} onChange={event => setEntry(event.target.value)} placeholder="مثال 77K أو ٧٧٠٠٠"/></label>}<label className="space-y-2 text-sm"><span>وقف الخسارة</span><Input inputMode="decimal" value={stopLoss} onChange={event => setStopLoss(event.target.value)} placeholder="مثال 75K أو ٧٥٠٠٠"/></label></section>
     <section className="rounded-3xl border border-white/10 bg-card/70 p-5"><div className="flex items-center justify-between"><div><p className="text-xs font-semibold text-cyan-300">٥. إدارة الخروج</p><h2 className="mt-1 font-semibold">الأهداف ونسب الإغلاق</h2></div><Button size="sm" variant="outline" onClick={() => setTargets([...targets, { price: "", percent: "" }])}>إضافة هدف</Button></div><div className="mt-4 space-y-2">{targets.map((target, index) => <div key={index} className="grid grid-cols-[1fr_110px_38px] gap-2"><Input inputMode="decimal" value={target.price} placeholder={`هدف ${index + 1}`} onChange={event => updateTarget(index, "price", event.target.value)}/><Input inputMode="decimal" value={target.percent} placeholder="نسبة %" onChange={event => updateTarget(index, "percent", event.target.value)}/><Button size="icon" variant="ghost" disabled={targets.length === 1} onClick={() => setTargets(targets.filter((_, itemIndex) => itemIndex !== index))}>×</Button></div>)}</div><p className={Math.abs(targetTotal - 100) < 0.001 ? "mt-3 text-xs text-emerald-300" : "mt-3 text-xs text-amber-200"}>مجموع نسب الإغلاق: {Number.isFinite(targetTotal) ? targetTotal : 0}%</p></section>
     <section className="rounded-3xl border border-white/10 bg-card/70 p-5"><div className="flex flex-wrap justify-between gap-3"><div><p className="text-xs font-semibold text-cyan-300">٦. النشر</p><h2 className="mt-1 font-semibold">اختر القنوات</h2></div><div className="flex gap-2"><Button size="sm" variant="outline" onClick={() => setSelectedChannelIds(availableChannels.map(channel => channel.id))}>تحديد الكل</Button><Button size="sm" variant="ghost" onClick={() => setSelectedChannelIds([])}>استبعاد الكل</Button></div></div><div className="mt-3 space-y-2">{availableChannels.map(channel => <label key={channel.id} className="flex cursor-pointer items-center justify-between rounded-2xl border border-white/8 bg-white/[.025] p-3 text-sm"><span>{channel.title}{channel.username ? <span className="mr-2 text-xs text-muted-foreground">@{channel.username}</span> : null}</span><input type="checkbox" checked={selectedChannelIds.includes(channel.id)} onChange={() => setSelectedChannelIds(current => current.includes(channel.id) ? current.filter(id => id !== channel.id) : [...current, channel.id])} className="h-4 w-4 accent-cyan-400" /></label>)}</div></section>
-    <section className="rounded-3xl border border-white/10 bg-card/70 p-5">{market === "Futures" ? <label className="mb-4 block space-y-2 text-sm"><span>الرافعة (اختيارية، عدد صحيح من 1 إلى 125)</span><Input inputMode="numeric" value={leverage} onChange={event => setLeverage(event.target.value)} placeholder="اتركها فارغة إن لم تحدد رافعة"/><span className="block text-xs text-muted-foreground">لا تُضاف رافعة تلقائية. السوق الفوري (Spot) بلا رافعة.</span></label> : null}<label className="space-y-2 text-sm"><span>ملاحظة اختيارية</span><Textarea value={notes} onChange={event => setNotes(event.target.value)} /></label><div className="mt-5 flex flex-wrap gap-3"><Button onClick={() => { if (marketQuoteIsUsable()) previewMutation.mutate(payload()); }} disabled={!canPreview || previewMutation.isPending}>{previewMutation.isPending ? "جارٍ التحقق…" : "معاينة آمنة"}</Button><Button variant="outline" disabled={!preview || !canPreview || !matchingMarketPreview || confirmMutation.isPending || previewMutation.isPending} onClick={() => {
-      if (marketQuoteIsUsable() && matchingMarketPreview) confirmMutation.mutate({ ...payload(), ...(isMarket ? { reviewedMarketEntry: preview.entry } : {}) });
-    }}>{confirmMutation.isPending ? "جارٍ التأكيد…" : "تأكيد وإنشاء"}</Button></div>{!canPreview ? <p className="mt-3 text-xs text-amber-200">{isMarket && !priceView?.timed ? "لا تتوفر لقطة منصة مؤرّخة؛ المعاينة والتأكيد معطّلان." : "أكمل الحقول المطلوبة واجعل نسب الأهداف 100% قبل المعاينة."}</p> : null}</section>
-    <ComposerError error={previewMutation.error}/><ComposerError error={confirmMutation.error}/>{isMarket && preview && !matchingMarketPreview ? <p className="text-sm text-amber-200">أعد المعاينة قبل التأكيد: تغيّر السعر أو تغيرت قيم النموذج.</p> : null}{preview ? <section className="rounded-3xl border border-cyan-300/20 bg-cyan-300/[.04] p-5"><p className="font-semibold text-cyan-200">تمت المعاينة — لا توجد عملية كتابة</p><p className="mt-2 text-sm">الدخول الفعلي: {preview.entry} · السعر الحي: {preview.live_price ?? "غير متاح"} · القنوات المؤهلة: {preview.publication.eligible_channel_count}</p></section> : null}
-    {confirmMutation.data ? <section className="rounded-3xl border border-emerald-300/20 bg-emerald-300/[.04] p-5 text-sm"><p className="font-semibold text-emerald-200">تم التأكيد: {confirmMutation.data.public_ref}</p><p className="mt-2 text-muted-foreground">حالة الإنشاء: {confirmMutation.data.publication.state} · تسليمات Outbox: {confirmMutation.data.publication.queued_delivery_count}</p><PublicationPanel publication={publication} state={publicationState} tone={publicationTone} isLoading={publicationStatus.isLoading} isError={publicationStatus.isError} onRetry={() => publicationStatus.refetch()}/></section> : null}
+    <section className="rounded-3xl border border-white/10 bg-card/70 p-5">{market === "Futures" ? <label className="mb-4 block space-y-2 text-sm"><span>الرافعة (اختيارية، عدد صحيح من 1 إلى 125)</span><Input inputMode="numeric" value={leverage} onChange={event => setLeverage(event.target.value)} placeholder="اتركها فارغة إن لم تحدد رافعة"/><span className="block text-xs text-muted-foreground">لا تُضاف رافعة تلقائية. السوق الفوري (Spot) بلا رافعة.</span></label> : null}<label className="space-y-2 text-sm"><span>ملاحظة اختيارية</span><Textarea value={notes} onChange={event => setNotes(event.target.value)} /></label><div className="mt-5 flex flex-wrap gap-3"><Button onClick={() => {
+      if (!busy.current && !pendingConfirm && !alreadySaved && !recoveryBlocked && marketQuoteIsUsable()) {
+        busy.current = true;
+        setPreview(null);
+        previewMutation.mutate(payload());
+      }
+    }} disabled={!canPreview || alreadySaved || recoveryBlocked || Boolean(pendingConfirm) || previewMutation.isPending}>{previewMutation.isPending ? "جارٍ التحقق…" : alreadySaved ? "حُفظت هذه القيم" : "معاينة آمنة"}</Button><Button variant="outline" disabled={(!pendingConfirm && (recoveryBlocked || !matchingPreview || !canPreview || !matchingMarketPreview)) || confirmMutation.isPending || previewMutation.isPending} onClick={() => {
+      if (busy.current || (recoveryBlocked && !pendingConfirm)) return;
+      const reviewed = pendingConfirm ?? (preview && marketQuoteIsUsable() && matchingPreview && matchingMarketPreview
+        ? { ...payload(), previewToken: preview.preview_token, ...(isMarket ? { reviewedMarketEntry: preview.entry } : {}) } : null);
+      if (!reviewed) return;
+      busy.current = true;
+      if (!pendingConfirm && preview) rememberAttempt(preview.attempt_ref);
+      setPendingConfirm(reviewed);
+      confirmMutation.mutate(reviewed);
+    }}>{confirmMutation.isPending ? "جارٍ التأكيد…" : pendingConfirm ? "أعد المحاولة بنفس التأكيد" : "تأكيد وإنشاء"}</Button></div>{!canPreview ? <p className="mt-3 text-xs text-amber-200">{isMarket && !priceView?.timed ? "لا تتوفر لقطة منصة مؤرّخة؛ المعاينة والتأكيد معطّلان." : "أكمل الحقول المطلوبة واجعل نسب الأهداف 100% قبل المعاينة."}</p> : null}</section>
+    {attemptRef && !pendingConfirm && (recoveryBlocked || recovery.data?.state === "NOT_RECORDED") ? <div role="status" className="rounded-lg border p-4 text-sm">
+      {recovery.data?.state === "NOT_RECORDED" ? "لا يظهر تأكيد محفوظ لهذه المحاولة في Core." : "جارٍ التحقق من نتيجة محاولة التأكيد السابقة قبل السماح بمعاينة أخرى."}
+      {recovery.isError || recovery.data?.state === "IN_PROGRESS" ? <Button variant="outline" size="sm" onClick={() => void recovery.refetch()}>تحقق من النتيجة مجدداً</Button> : null}
+    </div> : null}
+    <ComposerError error={previewMutation.error}/>{pendingConfirm && confirmMutation.error ? <p role="status" className="text-sm text-amber-200">لم يصل رد مؤكد. أعد المحاولة بنفس التأكيد؛ لن تُرسل القيم المعدّلة.</p> : <ComposerError error={confirmMutation.error}/>}{preview && !pendingConfirm && (!matchingPreview || !matchingMarketPreview) ? <p className="text-sm text-amber-200">أعد المعاينة قبل التأكيد: تغيّر السعر أو تغيرت قيم النموذج.</p> : null}{preview ? <section aria-label="تفاصيل معاينة Core" className="rounded-3xl border border-cyan-300/20 bg-cyan-300/[.04] p-5 text-sm"><p className="font-semibold text-cyan-200">المعاينة لا تحفظ توصية</p><p className="mt-2">{preview.asset} · {preview.market} · {preview.side} · {preview.order_type}</p><p className="mt-2">الدخول: {preview.entry} · الوقف: {preview.stop_loss} · الرافعة: {preview.leverage_x ?? "غير محددة"}</p><ol className="mt-2 list-inside list-decimal">{preview.targets.map((row, index) => <li key={index}>{row.price} ({row.close_percent}%)</li>)}</ol><p className="mt-2">القنوات المؤهلة ({preview.publication.eligible_channel_count}): {preview.publication.channels?.map(channel => channel.title).join("، ") || "لا توجد"}</p>{preview.notes ? <p className="mt-2 break-words">الملاحظة: {preview.notes}</p> : null}</section> : null}
+    {success ? <section aria-live="polite" className="rounded-3xl border border-emerald-300/20 bg-emerald-300/[.04] p-5 text-sm"><p className="font-semibold text-emerald-200">تم التأكيد: {success.public_ref}</p><p className="mt-2 text-muted-foreground">حالة الإنشاء: {success.publication.state} · تسليمات Outbox: {success.publication.queued_delivery_count}</p><PublicationPanel publication={publication} state={publicationState} tone={publicationTone} isLoading={publicationStatus.isLoading} isError={publicationStatus.isError} onRetry={() => publicationStatus.refetch()}/></section> : null}
   </main></DashboardLayout>;
 }
 

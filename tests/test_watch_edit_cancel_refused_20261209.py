@@ -16,7 +16,7 @@ pytestmark = pytest.mark.asyncio
 
 
 def _row(db_session, tg, kind, status=UserTradeStatus.WATCHLIST):
-    user = UserRepository(db_session).find_or_create(telegram_id=tg, first_name="W")
+    user = UserRepository(db_session).find_or_create(telegram_id=tg, first_name="W", is_active=True)
     t = UserTrade(user_id=user.id, asset="BTCUSDT", side="LONG", entry=Decimal("100"), stop_loss=Decimal("95"),
                   targets=[{"price": "110", "close_percent": 100}], status=status, tracking_kind=kind)
     db_session.add(t)

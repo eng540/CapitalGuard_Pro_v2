@@ -159,7 +159,7 @@ def test_inventory_matches_all_actual_registrations(monkeypatch):
             collect(handler)
     assert names == set(menu.SAFE | menu.PERSONAL | menu.COMMON | menu.ANALYST | menu.HISTORICAL
                         | menu.ADMIN | menu.OWNER_ACTIVE | menu.CONTEXTUAL)
-    assert len(names) == 53   # + close_stale_recommendations (private admin)
+    assert len(names) == 52   # W4 retires the parallel /channelportfolios command
 
 
 @pytest.mark.asyncio

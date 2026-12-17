@@ -3,7 +3,6 @@ import express from "express";
 import { createServer } from "http";
 import net from "net";
 import { createExpressMiddleware } from "@trpc/server/adapters/express";
-import { registerOAuthRoutes } from "./oauth";
 import { ENV, requireWebSigningKey } from "./env";
 import { inputErrorHandler, rpcRequestBoundary } from "./request-boundary";
 import { type WebResourceLimits, webResourceLimits } from "./resource-limits";
@@ -23,9 +22,8 @@ export function createCapitalGuardApp(limits: WebResourceLimits = webResourceLim
   // This retired path cannot fall through to the SPA or contact storage.
   app.all(["/manus-storage", "/manus-storage/*"], (_req, res) => res.sendStatus(404));
   registerTelegramMiniAppForwarding(app, process.env, fetch, limits);
-  // Railway runs Telegram-first authentication. Legacy OAuth remains opt-in for
-  // controlled preview environments only and is never enabled by a placeholder.
-  if (ENV.legacyOAuthEnabled) registerOAuthRoutes(app);
+  // Retired template login must not fall through to the application shell.
+  app.all("/api/oauth/callback", (_req, res) => res.sendStatus(404));
   app.use(
     "/api/trpc",
     rpcRequestBoundary(limits),

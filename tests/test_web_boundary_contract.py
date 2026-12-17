@@ -262,7 +262,7 @@ async def test_wrap_site_continuum_activation_plain_valueerror_static(monkeypatc
 
     svc = wcs.WebCommandService()
     monkeypatch.setattr(wcs.UserRepository, "find_by_telegram_id",
-                        lambda self, tid: types.SimpleNamespace(id=1))
+                        lambda self, tid: types.SimpleNamespace(id=1, is_active=True))
     monkeypatch.setattr(svc, "_replay_or_reject", lambda session, **k: None)
     trade = types.SimpleNamespace(
         id=5, user_id=1, public_ref="ref-abc", source_type="CONTINUUM_HANDOFF",

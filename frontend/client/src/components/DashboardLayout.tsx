@@ -20,17 +20,16 @@ import {
   useSidebar,
 } from "@/components/ui/sidebar";
 import { useIsMobile } from "@/hooks/useMobile";
-import { Compass, BriefcaseBusiness, Layers3, LogOut, PanelLeft } from "lucide-react";
+import { FileClock, BriefcaseBusiness, Megaphone, ShieldCheck, LogOut, PanelLeft } from "lucide-react";
 import { CSSProperties, useEffect, useRef, useState } from "react";
 import { useLocation } from "wouter";
 import { DashboardLayoutSkeleton } from './DashboardLayoutSkeleton';
 import { Button } from "./ui/button";
 
-const hubItems = [
-  { icon: Compass, label: "رادار التدقيق", path: "/radar", matches: (location: string) => ["/", "/app", "/radar", "/smart", "/historical"].includes(location) },
-  { icon: BriefcaseBusiness, label: "محفظتي الحية", path: "/portfolio", matches: (location: string) => ["/portfolio", "/recommendations", "/risk"].includes(location) },
-  { icon: Layers3, label: "الاستوديو والعمليات", path: "/studio", matches: (location: string) => ["/studio", "/analyst/workspace", "/analysts", "/signals", "/admin"].includes(location) || location.startsWith("/analysts/") },
-];
+import { canOpenWorkspace, workspaceDestinations } from "@shared/workspace-access";
+
+const icons = { positions: BriefcaseBusiness, create: Megaphone, audit: FileClock, operations: ShieldCheck };
+const aliases: Record<keyof typeof icons, string[]> = { positions: ["/app", "/recommendations"], create: ["/studio"], audit: ["/radar", "/smart"], operations: [] };
 
 const SIDEBAR_WIDTH_KEY = "sidebar-width";
 const DEFAULT_WIDTH = 280;
@@ -78,6 +77,7 @@ export default function DashboardLayout({
 
   return (
     <SidebarProvider
+      dir="ltr"
       style={
         {
           "--sidebar-width": `${sidebarWidth}px`,
@@ -106,7 +106,8 @@ function DashboardLayoutContent({
   const isCollapsed = state === "collapsed";
   const [isResizing, setIsResizing] = useState(false);
   const sidebarRef = useRef<HTMLDivElement>(null);
-  const activeMenuItem = hubItems.find(item => item.matches(location));
+  const hubItems = workspaceDestinations.filter(item => canOpenWorkspace(user?.role, item.id, user?.canCreateRecommendation)).map(item => ({ ...item, icon: icons[item.id], matches: (path: string) => path === item.path || aliases[item.id].includes(path) }));
+  const activeMenuItem = hubItems.find(item => item.path === location || aliases[item.id].includes(location));
   const isMobile = useIsMobile();
 
   useEffect(() => {
@@ -245,7 +246,7 @@ function DashboardLayoutContent({
                 <span className="tracking-tight text-foreground">{activeMenuItem?.label ?? "القائمة"}</span>
               </div>
             </div>
-            <nav aria-label="محاور CapitalGuard" className="mt-2 grid grid-cols-3 gap-1 rounded-xl bg-white/[.035] p-1">
+            <nav dir="rtl" aria-label="محاور CapitalGuard" className="mt-2 grid grid-cols-2 gap-1 rounded-xl bg-white/[.035] p-1">
               {hubItems.map(item => <button key={item.path} type="button" onClick={() => setLocation(item.path)} className={`rounded-lg px-2 py-2 text-[11px] transition ${item.matches(location) ? "bg-cyan-300/15 font-semibold text-cyan-100" : "text-muted-foreground hover:bg-white/[.05]"}`}>{item.label}</button>)}
             </nav>
           </div>

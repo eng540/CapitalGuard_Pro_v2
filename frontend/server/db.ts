@@ -22,13 +22,8 @@ export async function getDb() {
   return db;
 }
 
-function normalizedRole(role: InsertUser["role"] | "user" | undefined): "trader" | "analyst" | "admin" {
-  return role === "analyst" || role === "admin" ? role : "trader";
-}
-
-function isConfiguredOwner(openId: string): boolean {
-  return openId === ENV.ownerOpenId
-    || (Boolean(ENV.ownerTelegramId) && openId === `telegram:${ENV.ownerTelegramId}`);
+function normalizedRole(role: InsertUser["role"] | "user" | undefined): "user" | "trader" | "analyst" | "admin" {
+  return role ?? "user";
 }
 
 export async function upsertUser(user: InsertUser): Promise<void> {
@@ -37,7 +32,7 @@ export async function upsertUser(user: InsertUser): Promise<void> {
   if (!database) {
     throw new Error("WEB_IDENTITY_STORE_UNAVAILABLE");
   }
-  const role = user.role !== undefined ? normalizedRole(user.role) : isConfiguredOwner(user.openId) ? "admin" : "trader";
+  const role = user.role !== undefined ? normalizedRole(user.role) : "user";
   const now = new Date();
   await database.insert(users).values({
     openId: user.openId,

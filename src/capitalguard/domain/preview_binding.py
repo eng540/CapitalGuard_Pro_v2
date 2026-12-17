@@ -1,0 +1,124 @@
+"""W4: preview-to-confirm binding.
+
+A confirmation is accepted only for the exact content the actor previewed. Core issues a
+stateless HMAC token at preview and verifies it at confirm, so a confirmation can never be
+bound to content the actor did not see, never replayed into different content, and expires
+quickly. The token carries no state and writes nothing: preview stays read-only.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import secrets
+import time
+from decimal import Decimal, InvalidOperation
+
+PREVIEW_TOKEN_TTL_SECONDS = 600  # 10 minutes: re-preview after that
+_PURPOSE = "cg-preview-binding-v1"
+
+
+class PreviewBindingError(ValueError):
+    """The confirmation did not match a fresh preview of the same content."""
+
+
+def _decimal_identity(value) -> str:
+    try:
+        number = Decimal(str(value))
+    except InvalidOperation as exc:
+        raise PreviewBindingError("invalid numeric content") from exc
+    if not number.is_finite():
+        raise PreviewBindingError("nonfinite content")
+    if not number:
+        return "0"
+    sign, digits, exponent = number.as_tuple()
+    coefficient = "".join(map(str, digits))
+    compact = coefficient.rstrip("0")
+    return f"{sign}:{compact}:{exponent + len(coefficient) - len(compact)}"
+
+
+def recommendation_content_hash(recommendation: dict, reviewed_market_entry: str | None = None) -> str:
+    """One canonical content identity for a recommendation payload, shared by preview and
+    confirm. Covers every financial field, including leverage and channel selection."""
+    canonical = {
+        "asset": str(recommendation["asset"]).strip().upper(),
+        "side": str(recommendation["side"]).strip().upper(),
+        "market": str(recommendation.get("market") or "Futures").strip().upper(),
+        "order_type": str(recommendation["order_type"]).strip().upper(),
+        "entry": "0" if str(recommendation["order_type"]).strip().upper() == "MARKET" else _decimal_identity(recommendation["entry"]),
+        "reviewed_market_entry": _decimal_identity(reviewed_market_entry) if reviewed_market_entry is not None else None,
+        "stop_loss": _decimal_identity(recommendation["stop_loss"]),
+        "targets": [
+            {"price": _decimal_identity(target["price"]), "close_percent": _decimal_identity(target.get("close_percent", 0.0))}
+            for target in recommendation["targets"]
+        ],
+        "notes": (recommendation.get("notes") or "").strip(),
+        "leverage_x": str(recommendation["leverage_x"]) if recommendation.get("leverage_x") is not None else None,
+        "target_channel_ids": sorted({int(c) for c in recommendation.get("target_channel_ids", set())}),
+    }
+    return hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _b64(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+
+def issue_preview_token(secret: str | None, actor_telegram_id: int, content_hash: str, *, now: float | None = None) -> str:
+    if not secret:
+        raise PreviewBindingError("unavailable")
+    issued = int(now if now is not None else time.time())
+    body = _b64(json.dumps({
+        "p": _PURPOSE,
+        "a": int(actor_telegram_id),
+        "h": content_hash,
+        "exp": issued + PREVIEW_TOKEN_TTL_SECONDS,
+        "nonce": secrets.token_hex(16),
+        "r": preview_attempt_ref(actor_telegram_id, content_hash),
+    }, sort_keys=True, separators=(",", ":")).encode())
+    signature = hmac.new(secret.encode(), f"{_PURPOSE}:{body}".encode(), hashlib.sha256).hexdigest()
+    return f"{body}.{signature}"
+
+
+def verify_preview_token(secret: str | None, token: str, actor_telegram_id: int, content_hash: str, *, now: float | None = None, allow_expired: bool = False) -> None:
+    """Raise PreviewBindingError unless the token is a fresh preview proof for exactly this
+    actor and exactly this content."""
+    if not secret or not isinstance(token, str) or len(token) > 1024 or not token.isascii() or "." not in token:
+        raise PreviewBindingError("malformed")
+    body, signature = token.rsplit(".", 1)
+    expected = hmac.new(secret.encode(), f"{_PURPOSE}:{body}".encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(signature, expected):
+        raise PreviewBindingError("signature")
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+    except Exception as exc:  # noqa: BLE001 - a malformed body is an invalid binding, never a crash
+        raise PreviewBindingError("body") from exc
+    if not isinstance(claims, dict) or claims.get("p") != _PURPOSE:
+        raise PreviewBindingError("purpose")
+    if claims.get("a") != int(actor_telegram_id):
+        raise PreviewBindingError("actor")
+    if claims.get("h") != content_hash:
+        raise PreviewBindingError("content")
+    current = int(now if now is not None else time.time())
+    if claims.get("r") != preview_attempt_ref(actor_telegram_id, content_hash):
+        raise PreviewBindingError("attempt reference")
+    if not isinstance(claims.get("exp"), int) or (not allow_expired and claims["exp"] <= current):
+        raise PreviewBindingError("expired")
+
+
+def preview_attempt_ref(actor_telegram_id: int, content_hash: str) -> str:
+    """One opaque command identity per actor and equivalent reviewed content, across previews."""
+    return "preview-v1-" + hashlib.sha256(f"{_PURPOSE}:{actor_telegram_id}:{content_hash}".encode()).hexdigest()
+
+
+def preview_command_key(token: str) -> str:
+    """Read a token's reference for trusted callers; never a substitute for signature verification."""
+    import re
+    try:
+        body = token.rsplit(".", 1)[0]
+        ref = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))["r"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise PreviewBindingError("attempt reference") from exc
+    if not isinstance(ref, str) or not re.fullmatch(r"preview-v1-[0-9a-f]{64}", ref):
+        raise PreviewBindingError("attempt reference")
+    return ref

@@ -19,6 +19,7 @@ const routes = {
   "/api/webapp/price": { methods: ["GET"], query: ["symbol", "market", "quote_scope"] },
   "/api/webapp/create": { methods: ["POST"], query: [] },
   "/api/webapp/recommendations/preview": { methods: ["POST"], query: [] },
+  "/api/webapp/recommendations/attempt": { methods: ["POST"], query: [] },
   "/api/webapp/recommendations/confirm": { methods: ["POST"], query: [] },
   "/api/webapp/preview-values": { methods: ["POST", "PUT"], query: [] },
 } satisfies Record<string, { methods: string[]; query: string[] }>;

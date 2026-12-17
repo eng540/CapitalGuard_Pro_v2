@@ -7,9 +7,9 @@ export default function TmaBridge() {
   const [authState, setAuthState] = useState<"idle" | "loading" | "ready" | "error">("idle");
   const utils = trpc.useUtils();
   const telegramLogin = trpc.auth.telegram.useMutation({
-    onSuccess: user => {
-      utils.auth.me.setData(undefined, user);
-      void utils.auth.me.invalidate();
+    onSuccess: async () => {
+      // Auth.me fetches the live Core capabilities before destinations mount.
+      await utils.auth.me.invalidate();
       setAuthState("ready");
     },
     onError: () => setAuthState("error"),

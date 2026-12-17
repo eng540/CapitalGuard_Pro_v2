@@ -43,7 +43,7 @@ from capitalguard.application.services.historical_web_intake_service import Hist
 from capitalguard.application.services.historical_trust_release_service import HistoricalTrustReleaseService
 from capitalguard.application.services.creation_service import RecommendationValidationError
 from capitalguard.application.services.web_venue_quote import resolve_web_venue_quote
-from capitalguard.application.services.web_command_service import WebCommandError, WebCommandService, WebMarketReviewChanged
+from capitalguard.application.services.web_command_service import WebCommandError, WebCommandService, WebConfirmationPending, WebMarketReviewChanged
 from capitalguard.interfaces.telegram.helpers import _to_decimal
 from capitalguard.domain.entities import UserType
 from capitalguard.domain.financial_metrics import price_return_pct, effective_entry
@@ -87,11 +87,18 @@ class WebAppSignal(BaseModel):
 
 
 class AnalystRecommendationConfirm(WebAppSignal):
-    idempotency_key: str
+    idempotency_key: str | None = None  # accepted for older clients; Core keys the write by preview
+    preview_token: str | None = Field(default=None, max_length=1024)
 
 
-class LegacyWebAppSignal(WebAppSignal):
-    idempotency_key: Optional[str] = None
+class RecommendationAttemptRequest(BaseModel):
+    initData: str | None = None
+    actor_telegram_id: int | None = None
+    attempt_ref: str = Field(pattern=r"^preview-v1-[0-9a-f]{64}$")
+
+
+class LegacyWebAppSignal(AnalystRecommendationConfirm):
+    pass
 
 
 class UserTradeCloseCommand(BaseModel):
@@ -121,6 +128,7 @@ class OwnerReviewCommand(BaseModel):
     batch_id: int
     approved: bool
     note: Optional[str] = None
+    reviewed_snapshot: str | None = Field(default=None, max_length=64)
     idempotency_key: str
 
 
@@ -309,6 +317,31 @@ async def assign_web_analyst(command: AnalystRoleAssignment, request: Request):
         raise HTTPException(status_code=403, detail=str(exc)) from None
 
 
+def _workspace_role(user, telegram_id: int) -> str:
+    if user is None or not user.is_active:
+        return "user"  # Existing Web identity tier: login only, no workspace.
+    if str(telegram_id) == str(settings.TELEGRAM_ADMIN_CHAT_ID or ""):
+        return "admin"
+    return "analyst" if user.user_type == UserType.ANALYST else "trader"
+
+
+def _require_workspace_actor(session, telegram_id: int, *, audit: bool = False):
+    user = UserRepository(session).find_by_telegram_id(telegram_id)
+    role = _workspace_role(user, telegram_id)
+    if role == "user" or (audit and role not in ("admin", "analyst")):
+        raise HTTPException(status_code=403, detail="Workspace role required")
+    return user
+
+
+@router.get("/identity/workspace-role")
+async def read_workspace_role(actor_telegram_id: int, request: Request):
+    require_core_service_key(request.headers.get("authorization"))
+    with session_scope() as session:
+        user = UserRepository(session).find_by_telegram_id(actor_telegram_id)
+        return {"ok": True, "role": _workspace_role(user, actor_telegram_id),
+                "can_create_recommendation": bool(user and user.is_active and user.user_type == UserType.ANALYST)}
+
+
 @router.post("/telegram/verify")
 async def verify_telegram_session(payload: TelegramSessionVerification, request: Request):
     """Verify Mini App initData for the Web server without putting it in a URL."""
@@ -320,15 +353,9 @@ async def verify_telegram_session(payload: TelegramSessionVerification, request:
     telegram_id = user_data.get("id")
     if not isinstance(telegram_id, int) or telegram_id <= 0:
         raise HTTPException(status_code=403, detail="Telegram identity is invalid")
-    role = "trader"
     with independent_read_session() as session:
         user = UserRepository(session).find_by_telegram_id(telegram_id)
-        if user is not None and user.is_active:
-            if str(telegram_id) == str(settings.TELEGRAM_ADMIN_CHAT_ID or ""):
-                role = "admin"
-            elif user.user_type == UserType.ANALYST:
-                role = "analyst"
-    return {"ok": True, "telegram_id": telegram_id, "role": role}
+        return {"ok": True, "telegram_id": telegram_id, "role": _workspace_role(user, telegram_id)}
 
 
 def _serialize_live_position(entity: Any, live_price: float | None) -> dict[str, Any]:
@@ -499,7 +526,7 @@ async def get_analyst_channels(initData: str):
             if not user or not user.is_active or user.user_type != UserType.ANALYST:
                 return {"ok": False, "error": "Analyst role required"}
             channels = ChannelRepository(session).list_by_analyst(user.id, only_active=False)
-            return {"ok": True, "channels": [{"id": ch.telegram_channel_id, "title": ch.title, "is_active": ch.is_active} for ch in channels]}
+            return {"ok": True, "actor_telegram_id": user.telegram_user_id, "channels": [{"id": ch.telegram_channel_id, "title": ch.title, "is_active": ch.is_active} for ch in channels]}
     except Exception as e:
         log.error("Analyst Channels Error (%s)", type(e).__name__)
         return {"ok": False, "error": "Unable to load this data now"}
@@ -654,8 +681,17 @@ async def preview_recommendation_webapp(payload: WebAppSignal, request: Request)
                 notes=(payload.notes or '').strip(),
                 **({"leverage_x": _lx} if (_lx := _web_leverage_x(payload)) is not None else {}),
                 target_channel_ids={int(channel_id) for channel_id in (payload.channel_ids or [])},
+                explicit_channel_selection=True,
             )
-        return {"ok": True, "preview": preview}
+        # W4: the confirmation will have to prove it matches THIS previewed content.
+        from capitalguard.domain.preview_binding import issue_preview_token, preview_attempt_ref, recommendation_content_hash
+        content_hash = recommendation_content_hash(
+            _web_recommendation_from_payload(payload),
+            preview["entry"] if preview["order_type"] == "MARKET" else None,
+        )
+        preview_token = issue_preview_token((settings.API_KEY or settings.TELEGRAM_BOT_TOKEN), actor_telegram_id, content_hash)
+        return {"ok": True, "preview": preview, "preview_token": preview_token,
+                "attempt_ref": preview_attempt_ref(actor_telegram_id, content_hash)}
     except HTTPException:
         raise
     except (KeyError, ValueError, RuntimeError) as exc:
@@ -665,46 +701,46 @@ async def preview_recommendation_webapp(payload: WebAppSignal, request: Request)
         return {"ok": False, "error": {"code": "INTERNAL_ERROR", "message": "Unable to preview recommendation"}}
 
 
+@router.post("/recommendations/attempt")
+async def read_recommendation_attempt(payload: RecommendationAttemptRequest, request: Request):
+    actor = resolve_webapp_actor(payload, request)
+    try:
+        with independent_read_session() as session:
+            return WebCommandService().recommendation_attempt(session, actor_telegram_id=actor, attempt_ref=payload.attempt_ref)
+    except WebCommandError as exc:
+        raise HTTPException(status_code=403, detail="Recommendation attempt unavailable") from exc
+
+
 @router.post("/recommendations/confirm")
 async def confirm_recommendation_webapp(payload: AnalystRecommendationConfirm, request: Request):
     """Persist one already-reviewed recommendation through the idempotent Core command boundary."""
-    key = payload.idempotency_key.strip()
-    if len(key) < 16 or len(key) > 128:
-        return {"ok": False, "error": {"code": "INVALID_IDEMPOTENCY_KEY", "message": "Idempotency key must contain 16 to 128 characters"}}
     try:
         actor_telegram_id = resolve_webapp_actor(payload, request)
+        if not payload.preview_token:
+            return {"ok": False, "error": {"code": "PREVIEW_REQUIRED", "message": "Review the recommendation before confirming. Nothing was saved."}}
         creation_service = request.app.state.services.get("creation_service") if request.app.state.services else None
         if not creation_service:
             return {"ok": False, "error": {"code": "SERVICE_UNAVAILABLE", "message": "Recommendation service unavailable"}}
-        targets = _submitted_web_targets(payload.targets_raw)
-        if not targets:
+        recommendation = _web_recommendation_from_payload(payload)
+        if not recommendation["targets"]:
             return {"ok": False, "error": {"code": "INVALID_TARGETS", "message": "At least one valid target is required"}}
-        recommendation = {
-            "asset": payload.asset,
-            "side": payload.side,
-            "market": payload.market,
-            "order_type": payload.order_type,
-            "entry": Decimal(str(payload.entry)),
-            "stop_loss": Decimal(str(payload.stop_loss)),
-            "targets": targets,
-            "notes": (payload.notes or '').strip(),
-            **({"leverage_x": _lx} if (_lx := _web_leverage_x(payload)) is not None else {}),
-            "target_channel_ids": {int(channel_id) for channel_id in (payload.channel_ids or [])},
-        }
         reviewed_market_entry = getattr(payload, "reviewed_market_entry", None)
         with session_scope() as session:
             return await WebCommandService().confirm_analyst_recommendation(
                 session,
                 actor_telegram_id=actor_telegram_id,
-                idempotency_key=key,
+                idempotency_key="core-derives-preview-ref",
                 creation_service=creation_service,
                 recommendation=recommendation,
+                preview_token=payload.preview_token,
                 **({"reviewed_market_entry": reviewed_market_entry} if reviewed_market_entry is not None else {}),
             )
     except HTTPException:
         raise
     except WebMarketReviewChanged as exc:
         return {"ok": False, "error": {"code": "MARKET_REVIEW_CHANGED", "message": str(exc)}}
+    except WebConfirmationPending as exc:
+        return {"ok": False, "error": {"code": "CONFIRMATION_PENDING", "message": str(exc)}}
     except WebCommandError as exc:
         return {"ok": False, "error": {"code": "COMMAND_REJECTED", "message": str(exc)}}
     except (KeyError, ValueError, RuntimeError) as exc:
@@ -737,8 +773,6 @@ def _web_leverage_x(payload) -> Optional[int]:
 def _web_recommendation_from_payload(payload: WebAppSignal) -> dict:
     """Convert either Web create payload into the one canonical command payload."""
     targets = _submitted_web_targets(payload.targets_raw)
-    if not targets:
-        raise RecommendationValidationError("At least one valid target is required")
     return {
         "asset": payload.asset,
         "side": payload.side,
@@ -766,56 +800,8 @@ async def create_trade_webapp(
     response.headers["Link"] = (
         '</api/webapp/recommendations/confirm; rel="successor-version"'
     )
-    try:
-        actor_telegram_id = resolve_webapp_actor(payload, request)
-        creation_service = (
-            request.app.state.services.get("creation_service")
-            if request.app.state.services
-            else None
-        )
-        if not creation_service:
-            return {
-                "ok": False,
-                "error": {
-                    "code": "SERVICE_UNAVAILABLE",
-                    "message": "Recommendation service unavailable",
-                },
-            }
-        recommendation = _web_recommendation_from_payload(payload)
-        idempotency_key = payload.idempotency_key or (
-            WebCommandService.derive_compatibility_idempotency_key(
-                actor_telegram_id,
-                recommendation,
-            )
-        )
-        reviewed_market_entry = getattr(payload, "reviewed_market_entry", None)
-        with session_scope() as session:
-            result = await WebCommandService().confirm_analyst_recommendation(
-                session,
-                actor_telegram_id=actor_telegram_id,
-                idempotency_key=idempotency_key,
-                creation_service=creation_service,
-                recommendation=recommendation,
-                **({"reviewed_market_entry": reviewed_market_entry} if reviewed_market_entry is not None else {}),
-            )
-        return result
-    except HTTPException:
-        raise
-    except WebMarketReviewChanged as exc:
-        return {"ok": False, "error": {"code": "MARKET_REVIEW_CHANGED", "message": str(exc)}}
-    except WebCommandError as exc:
-        return {"ok": False, "error": {"code": "COMMAND_REJECTED", "message": str(exc)}}
-    except (KeyError, ValueError, RuntimeError) as exc:
-        return {"ok": False, "error": {"code": "VALIDATION_ERROR", "message": _safe_validation_message(exc)}}
-    except Exception as _e:
-        log.error("Deprecated Web recommendation create adapter failed (%s)", type(_e).__name__)
-        return {
-            "ok": False,
-            "error": {
-                "code": "INTERNAL_ERROR",
-                "message": "Unable to create recommendation",
-            },
-        }
+    return await confirm_recommendation_webapp(payload, request)
+
 
 @router.get("/portfolio")
 async def get_user_portfolio(initData: str, request: Request):
@@ -829,6 +815,7 @@ async def get_user_portfolio(initData: str, request: Request):
              return {"ok": False, "error": "System unavailable"}
 
         with session_scope() as session:
+            _require_workspace_actor(session, telegram_id)
             items = trade_service.get_open_positions_for_user(session, str(telegram_id), scalar_web_only=True)
             assets = set((getattr(i.asset, 'value'), getattr(i, 'market', 'Futures')) for i in items)
             tasks = [price_service.get_cached_price(a, m) for a, m in assets]
@@ -882,9 +869,7 @@ async def get_trader_read_model(telegram_id: int, request: Request):
         raise HTTPException(status_code=503, detail="Core read model is unavailable")
 
     with session_scope() as session:
-        user = UserRepository(session).find_by_telegram_id(telegram_id)
-        if not user:
-            raise HTTPException(status_code=404, detail="Trader identity was not found")
+        user = _require_workspace_actor(session, telegram_id)
 
         positions = trade_service.get_open_positions_for_user(session, str(telegram_id), scalar_web_only=True)
         price_requests = [
@@ -922,9 +907,7 @@ async def get_trader_read_model(telegram_id: int, request: Request):
 async def get_trader_recommendation_read_model(telegram_id: int, request: Request):
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
-        user = UserRepository(session).find_by_telegram_id(telegram_id)
-        if not user:
-            raise HTTPException(status_code=404, detail="Trader identity was not found")
+        user = _require_workspace_actor(session, telegram_id)
         trades = session.execute(
             select(UserTrade).where(UserTrade.user_id == user.id, UserTrade.is_personal, scalar_user_trade_projection()).order_by(UserTrade.created_at.desc(), UserTrade.id.desc()).limit(100)
         ).scalars().all()
@@ -1034,15 +1017,13 @@ async def get_owned_trader_recommendation_detail(
     """
     require_core_service_key(request.headers.get("authorization"))
     normalized_ref = public_ref.strip()
-    if not normalized_ref:
+    if not normalized_ref or len(normalized_ref) > 80:
         raise HTTPException(status_code=404, detail="Recommendation was not found")
     if paper_proof:
         return JSONResponse(_read_owned_paper_proof(telegram_id, normalized_ref, request),
                             headers={'Cache-Control': 'no-store'})
     with session_scope() as session:
-        user = UserRepository(session).find_by_telegram_id(telegram_id)
-        if not user:
-            raise HTTPException(status_code=404, detail="Trader identity was not found")
+        user = _require_workspace_actor(session, telegram_id)
         trade = _find_owned_user_trade_by_public_ref(session, user.id, normalized_ref)
         if not trade:
             # Do not reveal that a reference exists for another trader.
@@ -1059,9 +1040,7 @@ async def get_owned_trader_recommendation_detail(
 async def get_trader_historical_read_model(telegram_id: int, request: Request):
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
-        user = UserRepository(session).find_by_telegram_id(telegram_id)
-        if not user:
-            raise HTTPException(status_code=404, detail="Trader identity was not found")
+        user = _require_workspace_actor(session, telegram_id, audit=True)
         records = HistoricalSignalQueryService().search(session, trader_user_id=user.id, limit=100)
         return {"ok": True, "as_of": datetime.utcnow().isoformat() + "Z", "items": [_serialize_historical_signal_read_model(signal) for signal in records]}
 
@@ -1185,9 +1164,7 @@ async def create_historical_web_intake(command: HistoricalWebIntakeCommand, requ
         ))
     try:
         with session_scope() as session:
-            user = UserRepository(session).find_by_telegram_id(command.actor_telegram_id)
-            if not user:
-                raise HTTPException(status_code=404, detail="Historical intake actor was not found")
+            user = _require_workspace_actor(session, command.actor_telegram_id, audit=True)
             return HistoricalWebIntakeService().create_batch_once(
                 session, actor_id=user.id, operation_key=key,
                 payload=command.model_dump(mode="json", exclude={"actor_telegram_id", "idempotency_key"}),
@@ -1200,9 +1177,7 @@ async def create_historical_web_intake(command: HistoricalWebIntakeCommand, requ
 async def list_historical_web_intake(actor_telegram_id: int, request: Request, limit: int = 25):
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
-        user = UserRepository(session).find_by_telegram_id(actor_telegram_id)
-        if not user:
-            raise HTTPException(status_code=404, detail="Historical intake actor was not found")
+        user = _require_workspace_actor(session, actor_telegram_id, audit=True)
         try:
             return HistoricalWebIntakeService().list_batches(
                 session,
@@ -1217,9 +1192,7 @@ async def list_historical_web_intake(actor_telegram_id: int, request: Request, l
 async def get_historical_web_intake_report(batch_id: int, actor_telegram_id: int, request: Request):
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
-        user = UserRepository(session).find_by_telegram_id(actor_telegram_id)
-        if not user:
-            raise HTTPException(status_code=404, detail="Historical intake actor was not found")
+        user = _require_workspace_actor(session, actor_telegram_id, audit=True)
         try:
             return HistoricalWebIntakeService().batch_report(
                 session,
@@ -1237,9 +1210,7 @@ async def correct_historical_web_intake_item(batch_id: int, item_id: int, comman
     if item_id != command.item_id or len(command.idempotency_key.strip()) < 16:
         raise HTTPException(status_code=422, detail="Invalid historical correction command")
     with session_scope() as session:
-        user = UserRepository(session).find_by_telegram_id(command.actor_telegram_id)
-        if not user:
-            raise HTTPException(status_code=404, detail="Historical correction actor was not found")
+        user = _require_workspace_actor(session, command.actor_telegram_id, audit=True)
         try:
             return HistoricalWebIntakeService().correct_item(
                 session,
@@ -1259,9 +1230,7 @@ async def correct_historical_web_intake_item(batch_id: int, item_id: int, comman
 async def get_historical_web_intake(batch_id: int, actor_telegram_id: int, request: Request):
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
-        user = UserRepository(session).find_by_telegram_id(actor_telegram_id)
-        if not user:
-            raise HTTPException(status_code=404, detail="Historical intake actor was not found")
+        user = _require_workspace_actor(session, actor_telegram_id, audit=True)
         try:
             return HistoricalWebIntakeService().get_batch(
                 session,
@@ -1277,10 +1246,21 @@ async def list_owner_review_batches(actor_telegram_id: int, request: Request):
     require_core_service_key(request.headers.get("authorization"))
     try:
         with session_scope() as session:
+            _require_workspace_actor(session, actor_telegram_id)
             batches = WebCommandService().list_reviewable_batches(session, actor_telegram_id=actor_telegram_id)
             return {"ok": True, "batches": batches}
     except WebCommandError as exc:
         raise HTTPException(status_code=403, detail="Owner command rejected") from exc
+
+
+@router.get("/owner/review-batches/{batch_id}/preview")
+async def preview_owner_batch_review(batch_id: int, actor_telegram_id: int, request: Request, page: int = 0):
+    require_core_service_key(request.headers.get("authorization"))
+    try:
+        with session_scope() as session:
+            return WebCommandService().preview_batch_review(session, actor_telegram_id=actor_telegram_id, batch_id=batch_id, page=page)
+    except WebCommandError as exc:
+        raise HTTPException(status_code=403, detail="Owner batch preview unavailable") from exc
 
 
 @router.post("/owner/review-batches")
@@ -1297,6 +1277,7 @@ async def execute_owner_review(command: OwnerReviewCommand, request: Request):
                 approved=command.approved,
                 note=command.note,
                 idempotency_key=command.idempotency_key,
+                reviewed_snapshot=command.reviewed_snapshot,
             )
     except WebCommandError as exc:
         raise HTTPException(status_code=403, detail="Owner command rejected") from exc
@@ -1352,6 +1333,7 @@ async def execute_reviewed_batch_binance_replay(batch_id: int, command: Historic
         raise HTTPException(status_code=422, detail="Invalid historical batch replay command")
     try:
         with session_scope() as session:
+            _require_workspace_actor(session, command.actor_telegram_id)
             return WebCommandService().replay_reviewed_batch_from_binance(
                 session,
                 actor_telegram_id=command.actor_telegram_id,
@@ -1487,7 +1469,7 @@ async def get_operations_feed(actor_telegram_id: int, request: Request):
     require_core_service_key(request.headers.get("authorization"))
     try:
         with session_scope() as session:
-            WebCommandService().require_owner(session, actor_telegram_id)
+            WebCommandService().require_active_owner(session, actor_telegram_id)
             deliveries = session.execute(select(PublicationDelivery).order_by(PublicationDelivery.updated_at.desc()).limit(50)).scalars().all()
             lifecycle_events = session.execute(select(RecommendationEvent).order_by(RecommendationEvent.event_timestamp.desc()).limit(50)).scalars().all()
             commands = session.execute(select(WebCommandAudit).order_by(WebCommandAudit.created_at.desc()).limit(50)).scalars().all()
@@ -1512,7 +1494,7 @@ async def get_r5_readiness(actor_telegram_id: int, request: Request):
     require_core_service_key(request.headers.get("authorization"))
     try:
         with session_scope() as session:
-            WebCommandService().require_owner(session, actor_telegram_id)
+            WebCommandService().require_active_owner(session, actor_telegram_id)
             outbox_backlog = session.execute(
                 select(func.count()).select_from(PublicationDelivery).where(PublicationDelivery.status.in_(["PENDING", "PROCESSING", "RETRY", "FAILED"]))
             ).scalar_one()
@@ -1562,7 +1544,7 @@ async def get_historical_trust_quality(actor_telegram_id: int, request: Request,
     require_core_service_key(request.headers.get("authorization"))
     try:
         with session_scope() as session:
-            WebCommandService().require_owner(session, actor_telegram_id)
+            WebCommandService().require_active_owner(session, actor_telegram_id)
             report = HistoricalReputationService.quality_report(session, analyst_id=analyst_id, channel_id=channel_id)
             return {
                 "ok": True,
@@ -1595,7 +1577,7 @@ async def get_historical_trust_readiness(actor_telegram_id: int, request: Reques
     require_core_service_key(request.headers.get("authorization"))
     try:
         with session_scope() as session:
-            WebCommandService().require_owner(session, actor_telegram_id)
+            WebCommandService().require_active_owner(session, actor_telegram_id)
             readiness = HistoricalTrustReleaseService.evaluate(session, analyst_id=analyst_id, channel_id=channel_id)
             return {
                 "ok": True,
@@ -1622,9 +1604,7 @@ async def get_user_performance(initData: str, request: Request):
         if not service:
             return {"ok": False, "error": "Performance service unavailable"}
         with session_scope() as session:
-            user = UserRepository(session).find_by_telegram_id(user_data["id"])
-            if not user:
-                return {"ok": False, "error": "User not found"}
+            user = _require_workspace_actor(session, user_data["id"])
             report = service.get_trader_performance_report(session, user.id)
             return {"ok": "error" not in report, "report": report}
     except Exception as e:
@@ -1641,9 +1621,7 @@ async def get_user_funnel(initData: str, request: Request):
         if not service:
             return {"ok": False, "error": "Performance service unavailable"}
         with session_scope() as session:
-            user = UserRepository(session).find_by_telegram_id(user_data["id"])
-            if not user:
-                return {"ok": False, "error": "User not found"}
+            user = _require_workspace_actor(session, user_data["id"])
             metrics = service.get_trader_funnel_metrics(session, user.id)
             return {"ok": "error" not in metrics, "metrics": metrics}
     except Exception as e:

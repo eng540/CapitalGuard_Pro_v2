@@ -10,7 +10,6 @@ import asyncio
 from decimal import Decimal
 from typing import List, Iterable, Set, Optional, Any, Dict, Tuple, Union
 from enum import Enum
-from urllib.parse import urlparse
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 from capitalguard.config import settings
@@ -606,12 +605,9 @@ def main_creation_keyboard(*, private: bool = False) -> InlineKeyboardMarkup:
     rows = []
     if private:
         origin = configured_web_app_origin(settings.TELEGRAM_WEB_APP_URL)
-        if not settings.TELEGRAM_WEB_APP_URL:
-            host = urlparse(settings.TELEGRAM_WEBHOOK_URL or "").netloc
-            origin = f"https://{host}" if host else None
         if origin:
             rows.append([InlineKeyboardButton(
-                "🖥️ Visual Creator (Web App)", web_app=WebAppInfo(url=f"{origin}/new"),
+                "🖥️ إنشاء توصية", web_app=WebAppInfo(url=f"{origin}/analyst/workspace"),
             )])
     rows.extend([
         [InlineKeyboardButton("💬 Interactive Builder", callback_data="method_interactive")],

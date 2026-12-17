@@ -39,6 +39,10 @@ class WebMarketReviewChanged(WebCommandError):
     """The latest eligible quote no longer matches the interactive review basis."""
 
 
+class WebConfirmationPending(WebCommandError):
+    """Another request owns this same preview command; retry it, never start a new one."""
+
+
 
 def _wrap_command_error(exc: ValueError) -> "WebCommandError":
     """Wrap an inner ValueError for the Web command boundary.
@@ -92,8 +96,15 @@ class WebCommandService:
         return user
 
     def require_owner(self, session: Session, actor_telegram_id: int):
-        """Public owner assertion for read-only operations telemetry endpoints."""
+        """Existing owner assertion for historical inspection."""
         return self._require_owner(session, actor_telegram_id)
+
+    def require_active_owner(self, session: Session, actor_telegram_id: int):
+        """The W4 operations workspace also requires an active account."""
+        owner = self._require_owner(session, actor_telegram_id)
+        if not owner.is_active:
+            raise WebCommandError("Active owner authorization required")
+        return owner
 
     @staticmethod
     def require_analyst(session: Session, actor_telegram_id: int):
@@ -149,25 +160,6 @@ class WebCommandService:
             default=str,
         )
         return hashlib.sha256(raw.encode()).hexdigest()
-
-    @staticmethod
-    def derive_compatibility_idempotency_key(
-        actor_telegram_id: int,
-        recommendation: dict,
-    ) -> str:
-        """Derive a stable key for legacy payloads that have no command key."""
-        payload = dict(recommendation)
-        payload["target_channel_ids"] = sorted(
-            int(channel_id)
-            for channel_id in payload.get("target_channel_ids", set())
-        )
-        raw = json.dumps(
-            {"actor": actor_telegram_id, "payload": payload},
-            sort_keys=True,
-            separators=(",", ":"),
-            default=str,
-        )
-        return "legacy-create-" + hashlib.sha256(raw.encode()).hexdigest()
 
     @classmethod
     def _validate_idempotency_key(cls, idempotency_key: str) -> str:
@@ -249,25 +241,73 @@ class WebCommandService:
             })
         return result
 
-    def review_batch(self, session: Session, *, actor_telegram_id: int, batch_id: int, approved: bool, note: str | None, idempotency_key: str) -> dict:
-        owner = self._require_owner(session, actor_telegram_id)
-        request_hash = self._fingerprint(self.REVIEW, actor_telegram_id, "HISTORICAL_IMPORT_BATCH", batch_id, {"approved": approved, "note": note})
+    @staticmethod
+    def _batch_review_snapshot(session: Session, batch_id: int, *, lock: bool = False) -> dict:
+        stmt = select(HistoricalImportBatch).where(HistoricalImportBatch.id == batch_id)
+        batch = session.execute(stmt.with_for_update() if lock else stmt).scalar_one_or_none()
+        if batch is None or batch.status not in {"DRY_RUN", "REVIEW_REQUIRED"}:
+            raise WebCommandError("Batch no longer available for review")
+        receipt_stmt = select(HistoricalForwardReceipt).where(
+            HistoricalForwardReceipt.batch_id == batch_id,
+        ).order_by(HistoricalForwardReceipt.id)
+        receipts = session.execute(receipt_stmt.with_for_update() if lock else receipt_stmt).scalars().all()
+        terms = {
+            "id": batch.id, "ref": batch.batch_ref, "status": batch.status, "source_kind": batch.source_kind,
+            "total_records": batch.total_records, "accepted_records": batch.accepted_records,
+            "rejected_records": batch.rejected_records, "manifest_hash": batch.manifest_hash,
+        }
+        contents = [{
+            "id": row.id, "status": row.validation_status, "content_hash": row.content_hash,
+            "source_chat_id": row.source_chat_id, "source_message_id": row.source_message_id,
+            "source_message_revision": row.source_message_revision,
+            "source_origin_type": row.source_origin_type,
+            "source_message_timestamp": row.source_message_timestamp.isoformat() if row.source_message_timestamp else None,
+            "rejection_reason": row.rejection_reason, "raw_text": row.raw_text,
+            "content_basis": (row.metadata_json or {}).get("historical_preview"),
+        } for row in receipts]
+        staged_ids = [row.id for row in receipts if row.validation_status == "STAGED"]
+        digest = hashlib.sha256(json.dumps([terms, staged_ids, contents], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        return {**terms, "contents": contents, "snapshot": digest, "receipt_ids": staged_ids,
+                "can_approve": batch.accepted_records > 0 and len(staged_ids) == batch.accepted_records}
+
+    def preview_batch_review(self, session: Session, *, actor_telegram_id: int, batch_id: int, page: int = 0) -> dict:
+        self.require_active_owner(session, actor_telegram_id)
+        batch = self._batch_review_snapshot(session, batch_id)
+        page_size = 10
+        contents = batch["contents"]
+        page_count = max(1, (len(contents) + page_size - 1) // page_size)
+        if not 0 <= page < page_count:
+            raise WebCommandError("Batch content page no longer exists")
+        batch["contents"] = contents[page * page_size:(page + 1) * page_size]
+        return {"ok": True, "batch": {**batch, "page": page, "page_count": page_count}}
+
+    def review_batch(self, session: Session, *, actor_telegram_id: int, batch_id: int, approved: bool, note: str | None, idempotency_key: str, reviewed_snapshot: str | None = None) -> dict:
+        owner = self.require_active_owner(session, actor_telegram_id)
+        request_hash = self._fingerprint(self.REVIEW, actor_telegram_id, "HISTORICAL_IMPORT_BATCH", batch_id, {"approved": approved, "note": note, "reviewed_snapshot": reviewed_snapshot})
         existing = self._replay_or_reject(session, idempotency_key=idempotency_key, request_hash=request_hash)
         if existing is not None:
             return existing
+        receipt_ids = None
+        if approved:
+            current = self._batch_review_snapshot(session, batch_id, lock=True)
+            if not current["can_approve"] or current["snapshot"] != reviewed_snapshot:
+                raise WebCommandError("Batch approval contents changed or could not be verified")
+            receipt_ids = current["receipt_ids"]
         batch = HistoricalOwnerReviewService().review_batch(
             session,
             batch_id=batch_id,
             reviewer_user_id=owner.id,
             approved=approved,
             note=note,
+            reviewed_receipt_ids=receipt_ids,
+            reviewed_snapshot=reviewed_snapshot if approved else None,
         )
         response = {"ok": True, "batch_id": batch.id, "status": batch.status, "replayed": False}
         self._record(session, idempotency_key=idempotency_key, command_type=self.REVIEW, actor_user_id=owner.id, target_type="HISTORICAL_IMPORT_BATCH", target_id=batch_id, request_hash=request_hash, response=response)
         return response
 
     def ingest_evidence(self, session: Session, *, actor_telegram_id: int, batch_id: int, idempotency_key: str) -> dict:
-        owner = self._require_owner(session, actor_telegram_id)
+        owner = self.require_active_owner(session, actor_telegram_id)
         request_hash = self._fingerprint(self.INGEST, actor_telegram_id, "HISTORICAL_IMPORT_BATCH", batch_id, {})
         existing = self._replay_or_reject(session, idempotency_key=idempotency_key, request_hash=request_hash)
         if existing is not None:
@@ -717,8 +757,8 @@ class WebCommandService:
     ) -> dict:
         """Explicitly activate a Continuum pending trade at a Core price only."""
         actor = UserRepository(session).find_by_telegram_id(actor_telegram_id)
-        if actor is None:
-            raise WebCommandError("Trader identity does not exist in Core")
+        if actor is None or not actor.is_active:
+            raise WebCommandError("Active trader authorization required")
         normalized_ref = public_ref.strip()
         if not normalized_ref:
             raise WebCommandError("Continuum UserTrade public reference is required")
@@ -800,8 +840,8 @@ class WebCommandService:
         retained in WebCommandAudit for deterministic retries.
         """
         actor = UserRepository(session).find_by_telegram_id(actor_telegram_id)
-        if actor is None:
-            raise WebCommandError("Trader identity does not exist in Core")
+        if actor is None or not actor.is_active:
+            raise WebCommandError("Active trader authorization required")
         normalized_ref = public_ref.strip()
         if not normalized_ref:
             raise WebCommandError("UserTrade public reference is required")
@@ -866,8 +906,8 @@ class WebCommandService:
         lifecycle_service,
     ) -> dict:
         actor = UserRepository(session).find_by_telegram_id(actor_telegram_id)
-        if actor is None:
-            raise WebCommandError("Trader identity does not exist in Core")
+        if actor is None or not actor.is_active:
+            raise WebCommandError("Active trader authorization required")
         normalized_ref = public_ref.strip()
         if not normalized_ref:
             raise WebCommandError("UserTrade public reference is required")
@@ -931,8 +971,8 @@ class WebCommandService:
     ) -> dict:
         """Partially close an owned activated UserTrade using a Core market price only."""
         actor = UserRepository(session).find_by_telegram_id(actor_telegram_id)
-        if actor is None:
-            raise WebCommandError("Trader identity does not exist in Core")
+        if actor is None or not actor.is_active:
+            raise WebCommandError("Active trader authorization required")
         normalized_ref = public_ref.strip()
         if not normalized_ref:
             raise WebCommandError("UserTrade public reference is required")
@@ -1007,8 +1047,8 @@ class WebCommandService:
     ) -> dict:
         """Move a caller-owned activated UserTrade stop to its Core-held entry only."""
         actor = UserRepository(session).find_by_telegram_id(actor_telegram_id)
-        if actor is None:
-            raise WebCommandError("Trader identity does not exist in Core")
+        if actor is None or not actor.is_active:
+            raise WebCommandError("Active trader authorization required")
         normalized_ref = public_ref.strip()
         if not normalized_ref:
             raise WebCommandError("UserTrade public reference is required")
@@ -1088,8 +1128,8 @@ class WebCommandService:
         lifecycle_service,
     ) -> dict:
         actor = UserRepository(session).find_by_telegram_id(actor_telegram_id)
-        if actor is None:
-            raise WebCommandError("Trader identity does not exist in Core")
+        if actor is None or not actor.is_active:
+            raise WebCommandError("Active trader authorization required")
         normalized_ref = public_ref.strip()
         requested_entry = Decimal(str(entry))
         if not normalized_ref:
@@ -1140,6 +1180,30 @@ class WebCommandService:
         )
         return response
 
+    def recommendation_attempt(self, session: Session, *, actor_telegram_id: int, attempt_ref: str) -> dict:
+        actor = self.require_analyst(session, actor_telegram_id)
+        if not re.fullmatch(r"preview-v1-[a-f0-9]{64}", attempt_ref):
+            raise WebCommandError("Invalid recommendation attempt reference")
+
+        def completed():
+            return session.execute(select(WebCommandAudit).where(
+                WebCommandAudit.actor_user_id == actor.id,
+                WebCommandAudit.command_type == self.CREATE_ANALYST_RECOMMENDATION,
+                WebCommandAudit.idempotency_key == attempt_ref,
+            )).scalar_one_or_none()
+
+        audit = completed()
+        if audit is None and session.get_bind().dialect.name == "postgresql":
+            lock = int.from_bytes(hashlib.sha256(attempt_ref.encode()).digest()[:8], "big", signed=True)
+            if not session.scalar(select(func.pg_try_advisory_xact_lock(lock))):
+                return {"ok": True, "state": "IN_PROGRESS"}
+            audit = completed()
+        if audit is None:
+            return {"ok": True, "state": "NOT_RECORDED"}
+        response = dict(audit.response_json or {})
+        response.pop("_meta", None)
+        return {"ok": True, "state": "SAVED", "confirmation": response}
+
     async def confirm_analyst_recommendation(
         self,
         session: Session,
@@ -1149,9 +1213,30 @@ class WebCommandService:
         creation_service,
         recommendation: dict,
         reviewed_market_entry: str | None = None,
+        preview_token: str | None = None,
     ) -> dict:
-        """Persist a reviewed analyst recommendation exactly once through Core."""
+        """Persist a reviewed order once across equivalent previews and retries."""
         actor = self.require_analyst(session, actor_telegram_id)
+        from capitalguard.domain.preview_binding import (
+            PreviewBindingError, preview_attempt_ref, recommendation_content_hash, verify_preview_token,
+        )
+        from capitalguard.config import settings as _settings
+
+        if not preview_token:
+            raise WebCommandError("A fresh recommendation preview is required. Nothing was saved.")
+        if str(recommendation["order_type"]).strip().upper() == "MARKET" and (
+            not isinstance(reviewed_market_entry, str) or not re.fullmatch(r"[0-9]{1,24}(?:\.[0-9]{1,24})?", reviewed_market_entry)
+        ):
+            raise WebMarketReviewChanged('Review the venue entry and targets again before confirming. Nothing was saved.')
+        if str(recommendation["order_type"]).strip().upper() != "MARKET" and reviewed_market_entry is not None:
+            raise WebCommandError("Unexpected venue review for this order type. Nothing was saved.")
+        signing_key = _settings.API_KEY or _settings.TELEGRAM_BOT_TOKEN
+        try:
+            content_hash = recommendation_content_hash(recommendation, reviewed_market_entry)
+            verify_preview_token(signing_key, preview_token, actor_telegram_id, content_hash, allow_expired=True)
+        except PreviewBindingError as exc:
+            raise WebCommandError("Preview binding invalid: re-preview the exact values before confirming. Nothing was saved.") from exc
+        idempotency_key = preview_attempt_ref(actor_telegram_id, content_hash)
 
         normalized_channels = sorted({int(channel_id) for channel_id in recommendation.get("target_channel_ids", set())})
         fingerprint_payload = {
@@ -1166,18 +1251,30 @@ class WebCommandService:
                 for target in recommendation["targets"]
             ],
             "notes": recommendation.get("notes"),
+            "leverage_x": recommendation.get("leverage_x"),
+            "reviewed_market_entry": reviewed_market_entry if preview_token else None,
             "target_channel_ids": normalized_channels,
         }
-        request_hash = self._fingerprint(
-            self.CREATE_ANALYST_RECOMMENDATION,
-            actor_telegram_id,
-            "RECOMMENDATION_CREATE",
-            0,
-            fingerprint_payload,
-        )
+        request_hash = self._fingerprint(self.CREATE_ANALYST_RECOMMENDATION, actor_telegram_id,
+                                         "RECOMMENDATION_CREATE", 0, {"reviewed_content": content_hash})
         existing = self._replay_or_reject(session, idempotency_key=idempotency_key, request_hash=request_hash)
         if existing is not None:
             return existing
+        try:
+            verify_preview_token(signing_key, preview_token, actor_telegram_id, content_hash)
+        except PreviewBindingError as exc:
+            raise WebCommandError("Preview binding invalid: re-preview the exact values before confirming. Nothing was saved.") from exc
+
+        if session.get_bind().dialect.name == "postgresql":
+            # Do not block the async Web worker while a concurrent confirmation
+            # may be awaiting the same venue. The unique audit ID is still the
+            # write invariant; the nonblocking lock gives a truthful retry state.
+            preview_lock = int.from_bytes(hashlib.sha256(idempotency_key.encode()).digest()[:8], "big", signed=True)
+            if not session.scalar(select(func.pg_try_advisory_xact_lock(preview_lock))):
+                raise WebConfirmationPending("Confirmation is already in progress. Retry the same preview.")
+            existing = self._replay_or_reject(session, idempotency_key=idempotency_key, request_hash=request_hash)
+            if existing is not None:
+                return existing
 
         canonical = {
             "asset": fingerprint_payload["asset"],
@@ -1189,10 +1286,6 @@ class WebCommandService:
         }
         venue_market_quote = None
         if fingerprint_payload['order_type'] == 'MARKET':
-            # The prior-result return above is not a new write. Every new Web MARKET must
-            # carry the reviewed price, including clients of the older compatibility URL.
-            if not isinstance(reviewed_market_entry, str) or not re.fullmatch(r"[0-9]{1,24}(?:\.[0-9]{1,24})?", reviewed_market_entry):
-                raise WebMarketReviewChanged('Review the venue entry and targets again before confirming. Nothing was saved.')
             from capitalguard.application.services.price_service import PriceService
             from capitalguard.application.services.web_venue_quote import resolve_web_venue_quote
             symbol = PriceService()._normalize_symbol(canonical['asset'])

@@ -79,7 +79,7 @@ async def test_preview_is_read_only_and_returns_not_queued_publication(db_sessio
 
     assert preview["mode"] == "PREVIEW"
     assert preview["entry"] == "100"
-    assert preview["publication"] == {"state": "NOT_QUEUED", "eligible_channel_count": 1}
+    assert preview["publication"] == {"state": "NOT_QUEUED", "eligible_channel_count": 1, "channels": [{"id": channel.telegram_channel_id, "title": channel.title}]}
     assert before == (
         db_session.query(Recommendation).count(),
         db_session.query(PublicationDelivery).count(),
@@ -194,25 +194,31 @@ async def test_analysis_cannot_emit_recommendation_target():
         OperationalDecisionService().prepare(canonical, evidence={"source_ref": "test:analysis"}, target="RECOMMENDATION")
 
 
-async def test_confirm_is_idempotent_and_queues_one_delivery(db_session):
+async def test_confirm_is_idempotent_and_queues_one_delivery(db_session, monkeypatch):
     analyst, channel = _analyst_and_channel(db_session, 874004)
     creation_service = _creation_service(with_outbox=True)
     command = WebCommandService()
     payload = _recommendation_payload(channel.telegram_channel_id)
+    from capitalguard.config import settings as _settings
+    from tests.test_webapp_preview_binding_20261217 import issue_bound_token
+    monkeypatch.setattr(_settings, "API_KEY", "test-preview-binding-key")
 
+    token = issue_bound_token(analyst.telegram_user_id, payload)
     first = await command.confirm_analyst_recommendation(
         db_session,
         actor_telegram_id=analyst.telegram_user_id,
         idempotency_key="analyst-confirm-key-0001",
         creation_service=creation_service,
         recommendation=payload,
+        preview_token=token,
     )
     replay = await command.confirm_analyst_recommendation(
         db_session,
         actor_telegram_id=analyst.telegram_user_id,
-        idempotency_key="analyst-confirm-key-0001",
+        idempotency_key="alternate-client-key-0002",
         creation_service=creation_service,
         recommendation=payload,
+        preview_token=token,
     )
 
     assert replay == first
@@ -226,15 +232,17 @@ async def test_confirm_is_idempotent_and_queues_one_delivery(db_session):
     assert db_session.query(PublicationDelivery).count() == 1
     assert db_session.query(WebCommandAudit).count() == 1
     audit = db_session.query(WebCommandAudit).one()
-    assert audit.response_json["_meta"]["correlation_id"] == "analyst-confirm-key-0001"
+    from capitalguard.domain.preview_binding import preview_command_key
+    assert audit.response_json["_meta"]["correlation_id"] == preview_command_key(token)
     assert audit.response_json["_meta"]["request_hash"] == audit.request_hash
 
     changed_payload = {**payload, "entry": Decimal("101")}
-    with pytest.raises(WebCommandError, match="cannot be reused"):
+    with pytest.raises(WebCommandError, match="Preview binding invalid"):
         await command.confirm_analyst_recommendation(
             db_session,
             actor_telegram_id=analyst.telegram_user_id,
             idempotency_key="analyst-confirm-key-0001",
             creation_service=creation_service,
             recommendation=changed_payload,
+            preview_token=token,
         )

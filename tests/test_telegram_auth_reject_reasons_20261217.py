@@ -250,7 +250,7 @@ def test_route_accepts_legitimate_signed_payload(client, monkeypatch):
         json={"init_data": _sign(_fields())},
     )
     assert response.status_code == 200
-    assert response.json() == {"ok": True, "telegram_id": 111, "role": "trader"}
+    assert response.json() == {"ok": True, "telegram_id": 111, "role": "user"}
 
 
 def test_rejection_reasons_are_a_bounded_allowlist():

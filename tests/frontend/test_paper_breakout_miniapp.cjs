@@ -12,7 +12,7 @@ function fixture({init = 'synthetic-signed-envelope', armed = true, allow = true
     runInNewContext(script,{window:{Telegram:{WebApp:{initData:init}}},document:{getElementById:id=>dom[id]},crypto:{randomUUID:()=> 'synthetic-stable-request-key'},fetch:async (url, options) => {
         if(url==='/ready') return {ok:true,json:async()=>({status:'ok',checks:{native_spot_sequence_armed:currentArmed}})};
         const payload=JSON.parse(options.body); requests.push({url,payload});
-        if(url.endsWith('/preview')) return {ok:allow,json:async()=>({ok:true,preview:{order_type:'BREAKOUT',asset:'BTCUSDT',market:'Spot',side:'LONG',mode:'PREVIEW',paper_only:true,entry:String(payload.entry),stop_loss:String(payload.stop_loss),targets:[{price:payload.targets_raw.split('@')[0],close_percent:100}],publication:{state:'NOT_QUEUED',eligible_channel_count:0},...previewChanges}})};
+        if(url.endsWith('/preview')) return {ok:allow,json:async()=>({ok:true,preview_token:"synthetic-core-preview",preview:{order_type:'BREAKOUT',asset:'BTCUSDT',market:'Spot',side:'LONG',mode:'PREVIEW',paper_only:true,entry:String(payload.entry),stop_loss:String(payload.stop_loss),targets:[{price:payload.targets_raw.split('@')[0],close_percent:100}],publication:{state:'NOT_QUEUED',eligible_channel_count:0},...previewChanges}})};
         if(rejectNext){rejectNext=false;throw Error('synthetic network failure');}
         return {ok:true,json:async()=>({ok:true,public_ref:'PAPER-FIXTURE',publication:{state:'SAVED',queued_delivery_count:0}})};
     }});
@@ -35,7 +35,7 @@ test('only frozen approved paper payload on explicit confirm, retries stable, no
     await x.dom['paper-confirm'].listeners.click(); await x.dom['paper-confirm'].listeners.click();
     const [a,b]=x.requests.filter(r=>r.url.endsWith('/confirm')); assert.deepEqual(a,b);
     assert.deepEqual(a.payload.channel_ids,[]); assert.equal(a.payload.entry,101); assert.equal(a.payload.order_type,'BREAKOUT');
-    assert.equal(a.payload.initData,'synthetic-signed-envelope'); assert.ok(x.dom['paper-confirm'].disabled);
+    assert.equal(a.payload.initData,'synthetic-signed-envelope'); assert.equal(a.payload.preview_token,'synthetic-core-preview'); assert.ok(x.dom['paper-confirm'].disabled);
 });
 
 
