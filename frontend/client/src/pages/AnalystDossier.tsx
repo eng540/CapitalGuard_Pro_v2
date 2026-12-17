@@ -1,21 +1,53 @@
 import DashboardLayout from "@/components/DashboardLayout";
-import { KpiCard, SectionTitle, StatusPill } from "@/components/finance-ui";
+import { AnalystScopePicker, AnalystScopedMetrics, analystMetricLabel, type AnalystDays } from "@/components/AnalystScopedMetrics";
 import { trpc } from "@/lib/trpc";
-import { BarChart3, ShieldCheck, Target } from "lucide-react";
-import { Link, useRoute } from "wouter";
+import { Link, useParams, useSearch } from "wouter";
+import React, { useState } from "react";
+import type { AnalystMarket, DossierRecommendation } from "../../../server/core-adapter";
+
+function Recommendation({ row }: { row: DossierRecommendation }) {
+  return <div className="space-y-2 text-sm">
+    <p><bdi>{row.asset}</bdi> · {row.side === "LONG" ? "شراء" : row.side === "SHORT" ? "بيع" : "اتجاه غير معروف"} · {analystMetricLabel(row.state)}</p>
+    <p className="text-muted-foreground">وقت الإنشاء: <bdi>{row.created_at}</bdi></p>
+    {row.remaining_pct != null ? <p>الحصة المتبقية المسجلة: <bdi>{row.remaining_pct}%</bdi></p> : null}
+    {row.result_pct == null ? <p>لا عائد سعري كلي مقاس: {analystMetricLabel(row.unavailable_reason)}.</p> : <p>عائد سعري لتوصية مغلقة مقاسة واحدة: <bdi>{row.result_pct}%</bdi> · الأساس: {analystMetricLabel(row.basis)}</p>}
+  </div>;
+}
+
+const liveRead = { gcTime: 0, staleTime: 0, refetchOnMount: "always" as const, refetchOnWindowFocus: "always" as const, retry: false };
+const validCode = (code: string) => /^[A-Z0-9-]{1,40}$/.test(code);
 
 export default function AnalystDossier() {
-  const [, params] = useRoute("/analysts/:code");
-  const analysts = trpc.capitalguard.discoverAnalysts.useQuery();
-  const code = decodeURIComponent(params?.code ?? "");
-  const analyst = (analysts.data?.items ?? []).find(row => (row.analyst_code ?? row.public_ref ?? "") === code);
-  return <DashboardLayout><main dir="rtl" className="mx-auto max-w-[1100px]">
-    <Link href="/analysts" className="text-xs text-cyan-200 hover:text-cyan-100">← العودة إلى لوحة المحللين</Link>
-    {analysts.isLoading ? <p className="mt-8 rounded-2xl border border-white/8 bg-card/70 p-6 text-sm text-muted-foreground">جارٍ تحميل الملف العام من Core…</p> : analysts.isError ? <p className="mt-8 rounded-2xl border border-rose-400/20 bg-rose-400/5 p-6 text-sm text-rose-100">تعذر تحميل الملف العام.</p> : !analyst ? <p className="mt-8 rounded-2xl border border-white/8 bg-card/70 p-6 text-sm text-muted-foreground">لم يُعثر على محلل عام بهذا الرمز.</p> : <>
-      <header className="mt-6 rounded-3xl border border-cyan-300/15 bg-cyan-300/[.04] p-6"><div className="flex flex-wrap items-start justify-between gap-4"><div><p className="font-mono text-xs text-cyan-300">{analyst.analyst_code ?? analyst.public_ref}</p><h1 className="mt-2 text-3xl font-semibold">{analyst.public_name}</h1><p className="mt-2 text-sm text-muted-foreground">سجل عام مصدره Core؛ الأهلية مرتبطة بالعينة والتحقق وليس بالترتيب الشكلي.</p></div><StatusPill value={analyst.eligible_for_ranking ? "verified" : "low_sample"}/></div></header>
-      <div className="mt-6 grid gap-4 sm:grid-cols-3"><KpiCard label="Win Rate" value={`${analyst.win_rate_pct.toFixed(1)}%`} icon={<Target className="h-4 w-4"/>} tone="cyan"/><KpiCard label="Total PnL" value={`${analyst.total_pnl_pct.toFixed(2)}%`} icon={<BarChart3 className="h-4 w-4"/>} tone="emerald"/><KpiCard label="Sample Size" value={String(analyst.sample_size)} icon={<ShieldCheck className="h-4 w-4"/>}/></div>
-      <section className="mt-6 rounded-3xl border border-white/8 bg-card/70 p-5"><SectionTitle eyebrow="Public Track Record" title="مؤشرات التحقق"/><div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4"><Metric label="Profit Factor" value={analyst.profit_factor_infinite ? "∞" : analyst.profit_factor?.toFixed(2) ?? "—"}/><Metric label="Max Drawdown" value={`${analyst.max_drawdown_pct.toFixed(2)}%`}/><Metric label="Active Signals" value={String(analyst.active_recommendations)}/><Metric label="Risk Exposure" value={`${analyst.risk_exposure_pct.toFixed(2)}%`}/></div><div className="mt-5 rounded-2xl border border-violet-300/15 bg-violet-300/[.04] p-4"><p className="text-xs font-semibold uppercase tracking-[.14em] text-violet-200">Signal Health</p><div className="mt-3 grid gap-3 sm:grid-cols-3"><Metric label="متوسط الوصول لأول هدف" value={analyst.signal_health?.avg_minutes_to_first_target == null ? "—" : `${analyst.signal_health.avg_minutes_to_first_target.toFixed(0)} دقيقة`}/><Metric label="انعكاس قبل الدخول" value={String(analyst.signal_health?.reversed_before_entry_count ?? 0)}/><Metric label="الأكثر ربحية" value={analyst.signal_health?.most_profitable_pairs?.[0] ? `${analyst.signal_health.most_profitable_pairs[0].asset} · ${analyst.signal_health.most_profitable_pairs[0].pnl_pct.toFixed(2)}%` : "—"}/></div></div><p className="mt-4 text-xs text-muted-foreground">آخر بيانات صالحة منذ {analyst.freshness_days ?? "—"} يوم. لا يعرض هذا الملف بيانات خاصة أو أوامر تنفيذ.</p></section>
+  const { code = "" } = useParams<{ code: string }>();
+  const [market, setMarket] = useState<AnalystMarket>("Futures");
+  const [days, setDays] = useState<AnalystDays>(30);
+  const read = trpc.capitalguard.analystDossier.useQuery({ code, market, days }, { ...liveRead, enabled: validCode(code) });
+  return <DashboardLayout><main dir="rtl" className="mx-auto max-w-[1150px] space-y-6">
+    <Link href="/analysts" className="text-sm text-cyan-200">العودة إلى ملفات المحللين</Link>
+    <header><h1 className="text-3xl font-semibold">ملف المحلل</h1><AnalystScopePicker market={market} days={days} onMarket={setMarket} onDays={setDays}/></header>
+    {read.isFetching ? <p role="status">جارٍ التحقق من الصلاحية وقراءة الملف من Core…</p> : read.isError || !read.data ? <p role="alert">هذا الملف غير متاح لك أو تعذرت قراءة النطاق. راجع حسابك أو اختر فترة أقصر.</p> : <>
+      <section className="rounded-3xl border border-white/10 bg-card/70 p-5"><h2 className="text-xl font-semibold">{read.data.report.analyst.name} · <bdi>{read.data.report.analyst.code}</bdi></h2>{read.data.report.analyst.bio ? <p className="mt-2 text-muted-foreground">{read.data.report.analyst.bio}</p> : null}<AnalystScopedMetrics report={read.data.report}/></section>
+      <section className="space-y-3"><h2 className="text-xl font-semibold">التوصيات المأذونة</h2>{read.data.report.recommendations?.length ? read.data.report.recommendations.map((row, index) => <article key={row.ref ?? index} className="rounded-xl border border-white/8 bg-card/70 p-4"><Recommendation row={row}/>{row.ref ? <Link href={`/analysts/${encodeURIComponent(read.data.report.analyst.code)}/proof/${encodeURIComponent(row.ref)}?market=${market}`} className="mt-3 inline-block text-sm text-cyan-200 underline">فتح رابط الإثبات المقيد</Link> : <p className="mt-3 text-sm text-muted-foreground">لا رابط إثبات لسجل بلا مرجع ثابت.</p>}</article>) : <p>لا توصيات مأذونة ضمن هذه الفترة والسوق.</p>}</section>
     </>}
   </main></DashboardLayout>;
 }
-function Metric({ label, value }: { label: string; value: string }) { return <div className="rounded-xl bg-white/[.04] p-3"><p className="text-[10px] text-muted-foreground">{label}</p><p className="mt-1 font-mono text-sm font-semibold text-cyan-100">{value}</p></div>; }
+
+export function AnalystProof() {
+  const { code = "", ref = "" } = useParams<{ code: string; ref: string }>();
+  const requestedMarket = new URLSearchParams(useSearch()).get("market");
+  const market = requestedMarket === "Spot" ? "Spot" : "Futures";
+  const read = trpc.capitalguard.analystProof.useQuery({ code, market, ref }, {
+    ...liveRead, enabled: validCode(code) && /^REC-[A-Z0-9-]{1,36}$/.test(ref) && (requestedMarket === "Spot" || requestedMarket === "Futures"),
+  });
+  const report = !read.isFetching && !read.isError ? read.data?.report : undefined;
+  const row = report?.recommendations?.[0];
+  return <DashboardLayout><main dir="rtl" className="mx-auto max-w-[850px] space-y-5">
+    <h1 className="text-3xl font-semibold">إثبات توصية مقيد</h1>
+    <p className="text-sm text-muted-foreground">الرابط لا يمنح وصولًا إلى البيانات. تُفحص صلاحية حسابك عند فتحه.</p>
+    {read.isFetching ? <p role="status">جارٍ التحقق من الصلاحية من Core…</p> : report && row ? <section className="rounded-3xl border border-white/10 bg-card/70 p-5">
+      <h2 className="mb-3 font-semibold">{report.analyst.name} · <bdi>{row.ref}</bdi></h2>
+      <Recommendation row={row}/><AnalystScopedMetrics report={report}/>
+    </section> : <p role="alert">الإثبات غير متاح لهذا الحساب أو تعذّر التحقق من الصلاحية.</p>}
+    {validCode(code) ? <Link href={`/analysts/${encodeURIComponent(code)}`} className="text-sm text-cyan-200">العودة إلى الملف</Link> : null}
+  </main></DashboardLayout>;
+}

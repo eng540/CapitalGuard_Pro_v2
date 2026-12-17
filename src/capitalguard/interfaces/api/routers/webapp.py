@@ -1097,29 +1097,90 @@ def private_ledger_summary(actor_telegram_id: int, request: Request):
 
 @router.get("/read-models/analysts")
 @workspace_db_read
-def get_analyst_read_model(request: Request):
+def get_analyst_read_model(request: Request, actor_telegram_id: int = 0):
     require_core_service_key(request.headers.get("authorization"))
-    with session_scope() as session:
-        rows = AnalystDiscoveryService().find_analysts(session, include_ineligible=True, limit=50)
-        items = []
-        for row in rows:
-            items.append({
-                "analyst_code": row["analyst_code"],
-                "public_ref": row["public_ref"],
-                "public_name": row["public_name"],
-                "sample_size": int(row["sample_size"]),
-                "win_rate_pct": float(row["win_rate_pct"]),
-                "total_pnl_pct": float(row["total_pnl_pct"]),
-                "profit_factor": None if str(row.get("profit_factor")) == "Infinity" else float(row["profit_factor"]),
-                "profit_factor_infinite": str(row.get("profit_factor")) == "Infinity",
-                "max_drawdown_pct": float(row["max_drawdown_pct"]),
-                "active_recommendations": int(row["active_recommendations"]),
-                "risk_exposure_pct": float(row["risk_exposure_pct"]),
-                "eligible_for_ranking": bool(row["eligible_for_ranking"]),
-                "freshness_days": float(row["freshness_days"]) if row["freshness_days"] is not None else None,
-                "signal_health": _serialize_signal_health(row.get("signal_health")),
-            })
-        return {"ok": True, "as_of": datetime.utcnow().isoformat() + "Z", "items": items}
+    from capitalguard.application.services.authorized_analyst_dossier import DossierUnavailable, directory
+
+    try:
+        with independent_read_session() as session:
+            items = directory(session, actor_telegram_id)
+    except DossierUnavailable as exc:
+        raise _dossier_error(exc.code) from None
+    return _private_dossier_response({"items": items})
+
+
+def _dossier_error(code: str):
+    status = {"ACTOR_NOT_ACTIVE": 403, "ANALYST_NOT_FOUND": 404, "PROOF_NOT_FOUND": 404,
+              "DUPLICATE_ANALYST": 422, "SCOPE_TOO_LARGE": 413, "MEMBERSHIP_UNAVAILABLE": 503}.get(code, 503)
+    # Unknown, mismatched and forbidden subjects/references are intentionally indistinguishable.
+    return HTTPException(status_code=status, detail="NOT_FOUND" if status == 404 else code)
+
+
+def _private_dossier_response(body: dict):
+    return JSONResponse({"ok": True, **body}, headers={"Cache-Control": "private, no-store"})
+
+
+def _dossier_code(raw: str) -> str:
+    code = raw.strip().upper()
+    if not re.fullmatch(r"[A-Z0-9-]{1,40}", code):
+        raise HTTPException(status_code=404, detail="NOT_FOUND")
+    return code
+
+
+async def _read_authorized_dossier(request, actor_telegram_id, codes, market, days, *, comparison=False, ref=None):
+    from capitalguard.application.services.authorized_analyst_dossier import (
+        DossierScope, DossierUnavailable, membership_targets, read_authorized, verified_memberships,
+    )
+    require_core_service_key(request.headers.get("authorization"))
+    if market not in ("Spot", "Futures") or days not in (7, 30, 90, 365):
+        raise HTTPException(status_code=422, detail="INVALID_PERIOD_OR_MARKET")
+    normalized = [_dossier_code(code) for code in codes]
+    if len(set(normalized)) != len(normalized):
+        raise HTTPException(status_code=422, detail="DUPLICATE_ANALYST")
+    scope = DossierScope.current(market, days)
+    if ref is not None:
+        if not re.fullmatch(r"REC-[A-Z0-9-]{1,36}", ref):
+            raise HTTPException(status_code=404, detail="NOT_FOUND")
+        # A record proof is durable rather than disappearing when a comparison window rolls.
+        scope = DossierScope(market, datetime(1970, 1, 1, tzinfo=timezone.utc), scope.until, None)
+
+    def planning():
+        with independent_read_session() as session:
+            return membership_targets(session, actor_telegram_id, normalized, scope, published_only=comparison, ref=ref)
+
+    def materialize(channels):
+        with independent_read_session() as session:
+            return read_authorized(session, actor_telegram_id, normalized, scope, channels=channels,
+                                   published_only=comparison, ref=ref)
+
+    try:
+        targets = await run_workspace_db_read(request, planning)
+        bot = getattr(getattr(request.app.state, "ptb_app", None), "bot", None)
+        approved_channels = await verified_memberships(bot, actor_telegram_id, targets)
+        reports = await run_workspace_db_read(request, materialize, approved_channels)
+    except DossierUnavailable as exc:
+        raise _dossier_error(exc.code) from None
+    return _private_dossier_response({"reports": reports} if comparison else {"report": reports[0]})
+
+
+@router.get("/read-models/analyst-comparison")
+async def scoped_analyst_comparison(request: Request, actor_telegram_id: int, codes: str,
+                                     market: str, days: int):
+    require_core_service_key(request.headers.get("authorization"))
+    selected = codes.split(",")
+    if not 2 <= len(selected) <= 3:
+        raise HTTPException(status_code=422, detail="SELECT_TWO_OR_THREE_ANALYSTS")
+    return await _read_authorized_dossier(request, actor_telegram_id, selected, market, days, comparison=True)
+
+
+@router.get("/read-models/analysts/{code}/dossier")
+async def authorized_analyst_dossier(code: str, request: Request, actor_telegram_id: int, market: str, days: int):
+    return await _read_authorized_dossier(request, actor_telegram_id, [code], market, days)
+
+
+@router.get("/read-models/analysts/{code}/proof/{ref}")
+async def authorized_analyst_proof(code: str, ref: str, request: Request, actor_telegram_id: int, market: str):
+    return await _read_authorized_dossier(request, actor_telegram_id, [code], market, 30, ref=ref)
 
 
 @router.get("/read-models/analyst/{telegram_id}/dashboard")

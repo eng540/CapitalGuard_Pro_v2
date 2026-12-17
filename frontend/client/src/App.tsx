@@ -15,6 +15,10 @@ const Historical = lazy(() => import("./pages/Historical"));
 const Admin = lazy(() => import("./pages/Admin"));
 const AnalystWorkspace = lazy(() => import("./pages/AnalystWorkspace"));
 
+const Analysts = lazy(() => import("./pages/Analysts"));
+const AnalystDossier = lazy(() => import("./pages/AnalystDossier"));
+const AnalystProof = lazy(() => import("./pages/AnalystDossier").then(page => ({default: page.AnalystProof})));
+
 function HistoricalAlias() {
   const query = useSearch();
   const hash = typeof window === "undefined" ? "" : window.location.hash;
@@ -32,6 +36,9 @@ function Router() {
       <Route path="/recommendations"><WorkspaceAccess destination="positions"><Recommendations /></WorkspaceAccess></Route>
       <Route path="/analyst/workspace"><WorkspaceAccess destination="create"><AnalystWorkspace /></WorkspaceAccess></Route>
       <Route path="/historical"><WorkspaceAccess destination="audit"><Historical /></WorkspaceAccess></Route>
+      <Route path="/analysts"><WorkspaceAccess destination="positions"><Analysts /></WorkspaceAccess></Route>
+      <Route path="/analysts/:code/proof/:ref"><WorkspaceAccess destination="positions"><AnalystProof /></WorkspaceAccess></Route>
+      <Route path="/analysts/:code"><WorkspaceAccess destination="positions"><AnalystDossier /></WorkspaceAccess></Route>
       <Route path="/admin"><WorkspaceAccess destination="operations"><Admin /></WorkspaceAccess></Route>
       <Route path="/smart" component={HistoricalAlias} />
       <Route path={"/404"} component={NotFound} />

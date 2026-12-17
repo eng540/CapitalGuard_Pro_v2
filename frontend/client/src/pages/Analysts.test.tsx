@@ -1,77 +1,83 @@
 import React from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Route, Router } from "wouter";
+import { memoryLocation } from "wouter/memory-location";
 
 let analystsState: Record<string, unknown>;
 let comparisonState: Record<string, unknown>;
-
+let dossierState: Record<string, unknown>;
+let proofState: Record<string, unknown>;
+const compare = vi.fn((_input, _opts) => comparisonState);
+const proof = vi.fn((_input, _opts) => proofState);
 vi.mock("@/components/DashboardLayout", () => ({ default: ({ children }: { children: React.ReactNode }) => <main>{children}</main> }));
-vi.mock("@/components/finance-ui", () => ({
-  SectionTitle: ({ title }: { title: string }) => <h2>{title}</h2>,
-  StatusPill: ({ value }: { value: string }) => <span>{value}</span>,
-}));
-vi.mock("@/lib/trpc", () => ({ trpc: { capitalguard: { discoverAnalysts: { useQuery: () => analystsState }, compareAnalysts: { useQuery: () => comparisonState } } } }));
-
+vi.mock("@/components/finance-ui", () => ({ SectionTitle: ({ title }: { title: string }) => <h2>{title}</h2> }));
+vi.mock("@/lib/trpc", () => ({ trpc: { capitalguard: {
+  discoverAnalysts: { useQuery: () => analystsState }, compareAnalysts: { useQuery: (input: unknown, opts: unknown) => compare(input, opts) },
+  analystDossier: { useQuery: () => dossierState }, analystProof: { useQuery: (input: unknown, opts: unknown) => proof(input, opts) },
+} } }));
 import Analysts from "./Analysts";
+import AnalystDossier, { AnalystProof } from "./AnalystDossier";
 
-describe("Analysts R4.1 Core read model", () => {
-  afterEach(() => cleanup());
+const scope = { market: "Futures", days: 30, created_from_utc: "2026-11-17T00:00:00Z", created_through_utc: "2026-12-17T00:00:00Z", audience: "AUTHORIZED_PUBLISHED", method: "summary_c_v1", outside_scope: ["NATIVE_PAPER"] };
+const info = { code: "AN-1", name: "الأول", bio: null };
+const compareOne = { analyst: info, scope, received: 7, denominator: 4, wins: 3, losses: 1, breakeven: 0, win_rate_pct: 73.17, basis_mix: {}, denominator_exclusions: { active: 3 } };
+const row = { ref: "REC-PROOF", asset: "BTCUSDT", side: "LONG", state: "ACTIVE", created_at: scope.created_from_utc, remaining_pct: "35", result_pct: null, unavailable_reason: "ACTIVE" };
+
+function proofPage() {
+  const memory = memoryLocation({ path: "/analysts/AN-1/proof/REC-PROOF?market=Futures" });
+  return <Router hook={memory.hook} searchHook={memory.searchHook}><Route path="/analysts/:code/proof/:ref"><AnalystProof/></Route></Router>;
+}
+
+describe("authorized analyst Core views", () => {
+  afterEach(cleanup);
   beforeEach(() => {
-    analystsState = { isLoading: false, isError: false, data: { items: [] } };
-    comparisonState = { isLoading: false, isError: false, data: undefined };
+    compare.mockClear(); proof.mockClear();
+    analystsState = { data: { items: [] } };
+    comparisonState = {};
+    dossierState = {};
+    proofState = {};
   });
-
-  it("renders an explicit empty state instead of analyst fallback records", () => {
-    render(<Analysts />);
-    expect(screen.getByText("لا توجد ملفات محللين عامة متاحة حالياً.")).toBeTruthy();
-    expect(screen.queryByText("Analyst Demo")).toBeNull();
+  it("renders explicit empty and read errors without substitute figures", () => {
+    const view = render(<Analysts />);
+    expect(screen.getByText("لا ملفات محللين متاحة لهذا الحساب.")).toBeTruthy();
+    analystsState = { isError: true };
+    view.rerender(<Analysts />);
+    expect(screen.getByRole("alert").textContent).toMatch(/تعذرت قراءة/);
   });
-
-  it("renders explicit Core loading and error states", () => {
-    analystsState = { isLoading: true, isError: false, data: undefined };
-    const first = render(<Analysts />);
-    expect(screen.getByText("جارٍ تحميل المحللين من Core…")).toBeTruthy();
-    first.unmount();
-    analystsState = { isLoading: false, isError: true, data: undefined };
+  it("sends one comparison scope and displays Core figures and exclusions without recomputing a ratio", () => {
+    const two = { code: "AN-2", name: "الثاني", bio: null };
+    analystsState = { data: { items: [info, two] } };
+    comparisonState = { data: { reports: [compareOne, { ...compareOne, analyst: two, denominator: 0, win_rate_pct: null }] } };
     render(<Analysts />);
-    expect(screen.getByText("تعذر جلب بيانات المحللين الحية. لم تُعرض بيانات بديلة.")).toBeTruthy();
+    fireEvent.click(screen.getAllByText("أضف للمقارنة")[0]);
+    fireEvent.click(screen.getAllByText("أضف للمقارنة")[0]);
+    expect(compare).toHaveBeenLastCalledWith({codes:["AN-1","AN-2"], market:"Futures", days:30}, expect.objectContaining({enabled:true}));
+    expect(screen.getByText("73.17%")).toBeTruthy(); // display verbatim, not 3 / 4 = 75%
+    expect(screen.getByText("السجلات المأذونة: 7 · المقام: 4 مغلقة مقاسة")).toBeTruthy();
+    expect(screen.getAllByText(/داخل النطاق وخارج المقام: نشطة: 3/)).toHaveLength(2);
+    expect(screen.getByText(/نسبة الفوز غير متاحة/)).toBeTruthy();
+    expect(screen.queryByText("0%")).toBeNull();
   });
-
-  it("renders the live Core comparison after selecting two analysts", () => {
-    const analyst = (code: string, totalPnlPct: number) => ({
-      analyst_code: code,
-      public_ref: null,
-      public_name: code,
-      sample_size: 40,
-      win_rate_pct: 65,
-      total_pnl_pct: totalPnlPct,
-      max_drawdown_pct: 4,
-      active_recommendations: 1,
-      risk_exposure_pct: 2,
-      eligible_for_ranking: true,
-      freshness_days: 1,
-    });
-    analystsState = { isLoading: false, isError: false, data: { items: [analyst("AN-1", 8), analyst("AN-2", 15)] } };
-    comparisonState = {
-      isLoading: false,
-      isError: false,
-      data: {
-        asOf: "2026-08-24T00:00:00Z",
-        leader: { analystCode: "AN-2", winRate: 65, totalPnlPct: 15, maxDrawdownPct: 4, sampleSize: 40 },
-        rows: [
-          { analystCode: "AN-2", winRate: 65, totalPnlPct: 15, maxDrawdownPct: 4, sampleSize: 40 },
-          { analystCode: "AN-1", winRate: 65, totalPnlPct: 8, maxDrawdownPct: 4, sampleSize: 40 },
-        ],
-        confidence: "SUFFICIENT_SAMPLE",
-      },
-    };
-
-    render(<Analysts />);
-    fireEvent.click(screen.getAllByText("قارن")[0]);
-    fireEvent.click(screen.getAllByText("قارن")[0]);
-
-    expect(screen.getByText("نتيجة المقارنة الحية")).toBeTruthy();
-    expect(screen.getByText("الصدارة: AN-2")).toBeTruthy();
-    expect(screen.getAllByText("الصدارة الحالية")).toHaveLength(1);
+  it("links authorized recommendations to an authenticated proof, declaring remaining share and no partial R", () => {
+    dossierState = { data: { report: {...compareOne, recommendations:[row]} } };
+    render(<Router hook={memoryLocation({ path: "/analysts/AN-1" }).hook}><Route path="/analysts/:code"><AnalystDossier/></Route></Router>);
+    expect(screen.getByRole("link", {name:"فتح رابط الإثبات المقيد"}).getAttribute("href")).toBe("/analysts/AN-1/proof/REC-PROOF?market=Futures");
+    expect(screen.getByText("35%")).toBeTruthy();
+    expect(screen.getByText(/لا عائد سعري كلي مقاس/)).toBeTruthy();
+  });
+  it("does not show a previous proof while it is rechecked or after it becomes unavailable", () => {
+    const report = {...compareOne, recommendations:[row]};
+    proofState = { data: { report } };
+    const view = render(proofPage());
+    expect(proof).toHaveBeenCalledWith({code:"AN-1", market:"Futures", ref:"REC-PROOF"}, expect.objectContaining({gcTime:0, refetchOnMount:"always"}));
+    expect(screen.getByText("BTCUSDT")).toBeTruthy();
+    proofState = { data: { report }, isFetching: true };
+    view.rerender(proofPage());
+    expect(screen.queryByText("BTCUSDT")).toBeNull();
+    proofState = { data: { report }, isError: true };
+    view.rerender(proofPage());
+    expect(screen.queryByText("BTCUSDT")).toBeNull();
+    expect(screen.getByRole("alert").textContent).toMatch(/الإثبات غير متاح/);
   });
 });

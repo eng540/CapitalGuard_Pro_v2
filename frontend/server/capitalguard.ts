@@ -6,7 +6,7 @@ import { getWebUserCount } from "./db";
 import { adminProcedure, analystProcedure, ownUserTradeProcedure, protectedProcedure, router, traderProcedure } from "./_core/trpc";
 import {   coreCancelPendingUserTrade, coreCloseUserTrade, coreConfirmAnalystRecommendation, coreCreateHistoricalIntake, coreReadHistoricalIntakeOutcome, coreCorrectHistoricalItem, coreGetAnalystAssets, coreGetAnalystDashboard, coreGetSignalDiscovery, coreListHistoricalIntake, coreGetHistoricalIntakeReport, coreGetAnalystPublicationChannels, coreGetAnalystRecommendationPublication, coreGetAnalysts, coreGetHistoricalIntake, coreGetHistoricalTrustQuality, coreGetHistoricalTrustReadiness, coreGetOperationsFeed, coreGetPrice, coreGetR5Readiness, coreGetSignal, coreGetTraderHistorical, coreGetTraderReadModel, coreGetTraderRecommendationDetail, coreGetTraderRecommendationPaperProof, coreGetTraderRecommendations, coreIngestHistoricalEvidence, coreListOwnerReviewBatches, coreMoveUserTradeStopToBreakeven, corePartialCloseUserTrade, corePreviewAnalystRecommendation, corePreviewHistoricalBatchReview, coreReplayHistoricalSignalFromBinance, coreReplayReviewedBatchFromBinance, coreRetryHistoricalReplay, coreReviewHistoricalBatch, coreUpdatePendingUserTradeEntry, probeCoreHealth } from "./core-adapter";
 import { coreReadPrivateLedgerSummary, coreReadChannelFollowing, coreSetChannelFollowing, coreAssignAnalyst, coreReadRecommendationAttempt, coreReadWorkspaceRole, HISTORICAL_INTAKE_KEY_REQUIRED } from "./core-adapter";
-import type { CoreAnalystReadModel } from "./core-adapter";
+import { coreGetAnalystDossier, coreCompareAnalysts, coreGetAnalystProof } from "./core-adapter";
 
 const riskInput = z.object({
   capital: z.number().positive(),
@@ -70,48 +70,12 @@ export function calculateRiskPlan(input: z.infer<typeof riskInput>) {
   };
 }
 
-export type AnalystComparisonRow = { analystCode: string; winRate: number; totalPnlPct: number; maxDrawdownPct: number; sampleSize: number };
-export function buildAnalystComparison(rows: AnalystComparisonRow[]) {
-  const ranked = [...rows].sort((a, b) => b.totalPnlPct - a.totalPnlPct || b.winRate - a.winRate);
-  const leader = ranked[0] ?? null;
-  return { leader, rows: ranked, confidence: leader && leader.sampleSize >= 30 ? "SUFFICIENT_SAMPLE" : "LOW_SAMPLE" };
-}
-
-const analystComparisonInput = z.object({
-  codes: z.array(z.string().trim().min(1).max(80)).min(2).max(3),
-}).superRefine((value, ctx) => {
-  const uniqueCodes = new Set(value.codes.map(code => code.trim()));
-  if (uniqueCodes.size !== value.codes.length) {
-    ctx.addIssue({ code: "custom", path: ["codes"], message: "Analyst codes must be unique" });
-  }
-});
-
-function analystComparisonRow(analyst: CoreAnalystReadModel): AnalystComparisonRow {
-  const analystCode = analyst.analyst_code ?? analyst.public_ref ?? "";
-  if (!analystCode) throw new Error("CAPITALGUARD_ANALYST_IDENTITY_MISSING");
-  return {
-    analystCode,
-    winRate: analyst.win_rate_pct,
-    totalPnlPct: analyst.total_pnl_pct,
-    maxDrawdownPct: analyst.max_drawdown_pct,
-    sampleSize: analyst.sample_size,
-  };
-}
-
-export function compareSelectedAnalysts(analysts: CoreAnalystReadModel[], codes: string[]) {
-  const requestedCodes = codes.map(code => code.trim());
-  if (new Set(requestedCodes).size !== requestedCodes.length) {
-    throw new Error("CAPITALGUARD_ANALYST_COMPARISON_CODES_MUST_BE_UNIQUE");
-  }
-  const selected = analysts.filter(analyst => {
-    const analystCode = analyst.analyst_code ?? analyst.public_ref ?? "";
-    return requestedCodes.includes(analystCode);
-  });
-  if (selected.length !== requestedCodes.length) {
-    throw new Error("CAPITALGUARD_ANALYST_COMPARISON_ANALYST_NOT_FOUND");
-  }
-  return buildAnalystComparison(selected.map(analystComparisonRow));
-}
+const analystCode = z.string().trim().toUpperCase().regex(/^[A-Z0-9-]{1,40}$/);
+const analystMarket = z.enum(["Spot", "Futures"]);
+const analystDays = z.union([z.literal(7), z.literal(30), z.literal(90), z.literal(365)]);
+const analystComparisonInput = z.strictObject({
+  codes: z.array(analystCode).min(2).max(3), market: analystMarket, days: analystDays,
+}).refine(value => new Set(value.codes).size === value.codes.length, { path: ["codes"], message: "Analyst codes must be unique" });
 
 /**
  * These procedures deliberately return no local financial records. Core API is the
@@ -161,14 +125,22 @@ export const capitalguardRouter = router({
       }
       return coreGetTraderRecommendationDetail(telegramId, input.publicRef);
     }),
-  discoverAnalysts: protectedProcedure.query(() => coreGetAnalysts()),
+  discoverAnalysts: protectedProcedure.query(({ ctx }) => {
+    ctx.res.setHeader("Cache-Control", "private, no-store");
+    return coreGetAnalysts(telegramIdFromWebSession(ctx.user.openId));
+  }),
+  analystDossier: protectedProcedure.input(z.strictObject({ code: analystCode, market: analystMarket, days: analystDays })).query(({ input, ctx }) => {
+    ctx.res.setHeader("Cache-Control", "private, no-store");
+    return coreGetAnalystDossier(telegramIdFromWebSession(ctx.user.openId), input.code, input.market, input.days);
+  }),
+  analystProof: protectedProcedure.input(z.strictObject({ code: analystCode, market: analystMarket, ref: z.string().regex(/^REC-[A-Z0-9-]{1,36}$/) })).query(({ input, ctx }) => {
+    ctx.res.setHeader("Cache-Control", "private, no-store");
+    return coreGetAnalystProof(telegramIdFromWebSession(ctx.user.openId), input.code, input.market, input.ref);
+  }),
   signalDiscovery: protectedProcedure.input(z.object({ asset: z.string().trim().max(24).optional(), windowDays: z.number().int().min(1).max(3650).default(30), minPnlPct: z.number().finite().optional() })).query(({ input }) => coreGetSignalDiscovery(input)),
-  compareAnalysts: protectedProcedure.input(analystComparisonInput).query(async ({ input }) => {
-    const snapshot = await coreGetAnalysts();
-    return {
-      asOf: snapshot.as_of,
-      ...compareSelectedAnalysts(snapshot.items, input.codes),
-    };
+  compareAnalysts: protectedProcedure.input(analystComparisonInput).query(({ input, ctx }) => {
+    ctx.res.setHeader("Cache-Control", "private, no-store");
+    return coreCompareAnalysts(telegramIdFromWebSession(ctx.user.openId), input.codes, input.market, input.days);
   }),
   historicalBatches: analystProcedure.query(({ ctx }) => coreGetTraderHistorical(telegramIdFromWebSession(ctx.user.openId))),
   historicalWallet: analystProcedure.query(({ ctx }) => coreGetTraderHistorical(telegramIdFromWebSession(ctx.user.openId))),

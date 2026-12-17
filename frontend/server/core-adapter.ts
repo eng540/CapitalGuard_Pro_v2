@@ -70,7 +70,11 @@ export type CoreTraderRecommendation = {
   protection?: { mode: string; active: boolean; trailing_value: number | null; break_even_after_profit_pct: number | null };
 };
 export type CoreHistoricalRecord = { public_ref: string; asset: string | null; side: string | null; status: string; trust_tier: string; eligible_for_ranking: boolean; decision_timestamp: string | null };
-export type CoreAnalystReadModel = { analyst_code: string | null; public_ref: string | null; public_name: string; sample_size: number; win_rate_pct: number; total_pnl_pct: number; profit_factor?: number | null; profit_factor_infinite?: boolean; max_drawdown_pct: number; active_recommendations: number; risk_exposure_pct: number; eligible_for_ranking: boolean; freshness_days: number | null; signal_health?: { avg_minutes_to_first_target: number | null; target_observation_count: number; reversed_before_entry_count: number; most_profitable_pairs: Array<{ asset: string; pnl_pct: number }> } };
+export type AnalystMarket = "Spot" | "Futures";
+export type AnalystIdentity = { code: string; name: string; bio: string | null };
+export type AnalystScope = { market: AnalystMarket; days: number | null; created_from_utc: string; created_through_utc: string; audience: "AUTHORIZED_PUBLISHED" | "OWN_AUTHORIZED"; method: string; unit: "PRICE_RETURN_PCT"; outside_scope: string[] };
+export type DossierRecommendation = { ref: string | null; asset: string; side: string; state: string; lifecycle_bucket: string; created_at: string; closed_at: string | null; remaining_pct: string | null; result_pct: string | null; basis: string | null; unavailable_reason: string | null };
+export type AnalystScopedReport = { analyst: AnalystIdentity; scope: AnalystScope; received: number; denominator: number; wins: number; losses: number; breakeven: number; win_rate_pct: number | null; basis_mix: Record<string, number>; denominator_exclusions: Record<string, number>; recommendations?: DossierRecommendation[] };
 export type CoreR5Readiness = { status: "HOLD"; reasons: string[]; commercial_enabled: false; copy_trading_enabled: false; execution_controls: { auto_trade_enabled: boolean; trade_live_enabled: boolean }; observation: { started_at: string | null; required_hours: number; elapsed_hours: number; remaining_hours: number; complete: boolean }; snapshot: { outbox_backlog: number; owner_review_backlog: number; replay_backlog: number }; as_of: string };
 export type CoreHistoricalTrustQuality = { status: "HOLD" | "EVIDENCE_READY"; quality: { analyst_id: number | null; channel_id: number | null; total_signals: number; verified_signals: number; rank_eligible_signals: number; excluded_signals: number; unfilled_signals: number; verified_replay_events: number; market_evidence_artifacts: number; replay_coverage_percent: number; reviewed_attributions: number; pending_attributions: number; confidence_weighted_sample: number }; commercial_enabled: false };
 export type CoreHistoricalTrustReadiness = { status: "HOLD" | "READY_FOR_OWNER_RELEASE"; reasons: string[]; public_ranking_enabled: false; commercial_enabled: false; snapshot: { sample_size: number; replay_coverage_percent: number; reviewed_attributions: number; pending_attributions: number } };
@@ -592,10 +596,25 @@ export async function coreGetSignalDiscovery(input: { asset?: string; windowDays
   return result as { as_of: string; window_days: number; items: CoreSignalDiscoveryItem[] };
 }
 
-export async function coreGetAnalysts(fetchImpl: typeof fetch = fetch, env = process.env): Promise<{ as_of: string; items: CoreAnalystReadModel[] }> {
-  const result = await coreReadOnlyFetch("/api/webapp/read-models/analysts", {}, fetchImpl, env);
-  if (!result || typeof result !== "object" || (result as { ok?: unknown }).ok !== true || !Array.isArray((result as { items?: unknown }).items)) throw new Error("CAPITALGUARD_CORE_ANALYSTS_INVALID");
-  return result as { as_of: string; items: CoreAnalystReadModel[] };
+export async function coreGetAnalysts(actorTelegramId: number, fetchImpl: typeof fetch = fetch, env = process.env) {
+  const result = await coreReadOnlyFetch(query("/api/webapp/read-models/analysts", { actor_telegram_id: String(actorTelegramId) }), { cache: "no-store" }, fetchImpl, env);
+  if (!result || typeof result !== "object" || (result as { ok?: unknown }).ok !== true || !Array.isArray((result as { items?: unknown }).items)) throw new Error("CAPITALGUARD_CORE_ANALYST_READ_MODEL_INVALID");
+  return result as { items: Array<AnalystIdentity & { own: boolean }> };
+}
+
+export async function coreGetAnalystDossier(actor: number, code: string, market: AnalystMarket, days: number, fetchImpl: typeof fetch = fetch, env = process.env) {
+  const url = query(`/api/webapp/read-models/analysts/${encodeURIComponent(code)}/dossier`, { actor_telegram_id: String(actor), market, days: String(days) });
+  return coreReadOnlyFetch(url, { cache: "no-store" }, fetchImpl, env) as Promise<{ ok: true; report: AnalystScopedReport }>;
+}
+
+export async function coreCompareAnalysts(actor: number, codes: string[], market: AnalystMarket, days: number, fetchImpl: typeof fetch = fetch, env = process.env) {
+  const url = query("/api/webapp/read-models/analyst-comparison", { actor_telegram_id: String(actor), codes: codes.join(","), market, days: String(days) });
+  return coreReadOnlyFetch(url, { cache: "no-store" }, fetchImpl, env) as Promise<{ ok: true; reports: AnalystScopedReport[] }>;
+}
+
+export async function coreGetAnalystProof(actor: number, code: string, market: AnalystMarket, ref: string, fetchImpl: typeof fetch = fetch, env = process.env) {
+  const url = query(`/api/webapp/read-models/analysts/${encodeURIComponent(code)}/proof/${encodeURIComponent(ref)}`, { actor_telegram_id: String(actor), market });
+  return coreReadOnlyFetch(url, { cache: "no-store" }, fetchImpl, env) as Promise<{ ok: true; report: AnalystScopedReport }>;
 }
 
 export type CoreAnalystDashboard = {
