@@ -161,6 +161,10 @@ def price_condition_met(side, low_price, high_price, target_price, condition_typ
     return False
 
 
+class _IndexSnapshot(dict):
+    pending_administrative_notice_ids: frozenset = frozenset()
+
+
 class AlertService:
     """
     AlertService v30 — Partitioned Processing.
@@ -414,11 +418,13 @@ class AlertService:
         with self._diag_lock:
             if not self._index_coverage_current_locked(time.monotonic()):
                 return None
-            return sum(
-                self._spot_cutover_held(t, cutoff, now)
-                and (self._spot_cutover_cohort(t) == 'SCALAR_RECOMMENDATION') == scalar_only
-                for key, rows in self.active_triggers.items() if key.endswith(':Spot') for t in rows
-            )
+            held = [t for key, rows in self.active_triggers.items() if key.endswith(':Spot') for t in rows
+                    if self._spot_cutover_held(t, cutoff, now)
+                    and (self._spot_cutover_cohort(t) == 'SCALAR_RECOMMENDATION') == scalar_only]
+            if scalar_only:
+                pending = getattr(self.active_triggers, 'pending_administrative_notice_ids', frozenset())
+                return len(held) + len(pending.difference(t['id'] for t in held))
+            return len(held)
 
     def scalar_spot_reconciliation_held_count(self) -> int | None:
         return self._spot_cutover_held_count(scalar_only=True)
@@ -1520,6 +1526,19 @@ class AlertService:
             log.error("AlertService: index rebuild NOT scheduled; stop edits rely on in-place patch and the next rebuild.")
         return ok
 
+    def schedule_administrative_index_refresh(self) -> bool:
+        return self._schedule_on_background_loop(self._refresh_administrative_notices, 'refresh_administrative_notices')
+
+    async def _refresh_administrative_notices(self) -> None:
+        # Catch the acknowledgement after the transaction's first refresh without
+        # clearing any already-running recommendation's strategy state.
+        for delay in (0, 2, 4, 8, 16, 30):
+            if delay:
+                await asyncio.sleep(delay)
+            if await self.build_triggers_index_preserving_state():
+                if not getattr(self.active_triggers, 'pending_administrative_notice_ids', ()):
+                    return
+
     async def _rebuild_with_retry(self) -> bool:
         """Rebuild the index; a failed DB read is retried (bounded) instead of leaving the old stops until the safety sync."""
         for delay in _REBUILD_RETRY_DELAYS:
@@ -1683,10 +1702,18 @@ class AlertService:
             # This UoW is opened, queried and closed in the executor thread.
             with session_scope() as session:
                 items = self.repo.list_all_active_triggers_data(session)
+                # Read notices AFTER active rows: a concurrent commit cannot create a gap
+                # where its closed rows are missing and its pending notifications unseen.
+                if spot_feed_enabled():
+                    from capitalguard.application.services.spot_administrative_closure import pending_notice_ids
+                    pending = pending_notice_ids(session)
+                else:
+                    pending = frozenset()
         except Exception as exc:
             log.error("Failed reading triggers from DB. (%s)", type(exc).__name__)
             return None
-        new_index: Dict[str, List[Dict[str, Any]]] = {}
+        new_index = _IndexSnapshot()
+        new_index.pending_administrative_notice_ids = pending
         for d in items:
             if not d:
                 continue

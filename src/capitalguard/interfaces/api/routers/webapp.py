@@ -2009,6 +2009,10 @@ async def get_signal_details(rec_id: int, request: Request):
 
         # A target is recorded as hit only by its persisted lifecycle event.
         hit_events = {e.event_type for e in rec.events}
+        from capitalguard.domain.administrative_closure import EVENT, EXCLUSION, REASON, STATE, is_administratively_closed
+        administrative = is_administratively_closed(rec)
+        if administrative:
+            pnl = None  # never let a subsequent quote imply a market result for a non-market closure
         targets_ui = []
         for i, t in enumerate(rec.targets.values, 1):
             t_price = _to_decimal(t.price.value)
@@ -2031,6 +2035,9 @@ async def get_signal_details(rec_id: int, request: Request):
                 recorded_at = e.event_timestamp
                 recorded_utc = recorded_at.astimezone(timezone.utc).isoformat() if recorded_at and recorded_at.utcoffset() is not None else None
                 event.update({"time_basis": "PERSISTENCE", "recorded_at_utc": recorded_utc, "venue_crossing": crossing})
+            if e.event_type == EVENT:
+                event.update({"description": "Administrative closure: previous Spot feed outage (no market result)",
+                              "time_basis": "PERSISTENCE", "recorded_at_utc": e.event_timestamp.isoformat()})
             timeline.append(event)
 
         # Construct Response
@@ -2043,11 +2050,14 @@ async def get_signal_details(rec_id: int, request: Request):
             "live_price": live_price,
             "pnl": float(pnl) if pnl is not None else None,
             "leverage": _display_leverage(rec),
-            "status": rec.status.value,
+            "status": STATE if administrative else rec.status.value,
             "targets": targets_ui,
             "events": timeline[-5:] # Last 5 events
         }
 
+        if administrative:
+            signal_data["administrative_close"] = {"reason": REASON, "exit_price": None, "market_result": False,
+                                                    "denominator_exclusion": EXCLUSION}
         return {"ok": True, "signal": signal_data}
 
     except Exception as e:

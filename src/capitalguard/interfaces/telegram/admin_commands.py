@@ -983,6 +983,7 @@ async def purge_forwarded_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 async def close_stale_recommendations_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """One explicit private admin review. No automatic processing or age cutoff."""
+    import asyncio
     if not _is_admin_private_user(update):
         return
     import re
@@ -996,7 +997,7 @@ async def close_stale_recommendations_cmd(update: Update, context: ContextTypes.
 
     try:
         if not context.args or len(context.args) != 1:
-            await update.effective_message.reply_text('الاستخدام: /close_stale_recommendations <رقم التوصية أو after:رقم أو spot_review:رقم أو spot_inventory>')
+            await update.effective_message.reply_text('الاستخدام: /close_stale_recommendations <رقم التوصية أو after:رقم أو spot_review:رقم أو spot_inventory أو spot_admin_review:أرقام>')
             return
         arg = context.args[0]
         if arg == 'spot_inventory':
@@ -1018,6 +1019,30 @@ async def close_stale_recommendations_cmd(update: Update, context: ContextTypes.
                 lines.append(f'#{row["id"]} · {row["market"]} · {row["status"]} · {row["cohort"]}/{row["kind"]}')
             if len(rows) > 20:
                 lines.append(f'INVENTORY_TRUNCATED: 20/{len(rows)}؛ الجرد التفصيلي غير مكتمل.')
+            await update.effective_message.reply_text('\n'.join(lines))
+            return
+        admin = re.fullmatch(r'spot_admin_(review|apply):([1-9][0-9]{0,8}(?:,[1-9][0-9]{0,8}){0,7})(?::([0-9a-f]{64}))?', arg)
+        if admin:
+            action, raw_ids, key = admin.groups()
+            if (action == 'apply') != bool(key):
+                await update.effective_message.reply_text('استخدم spot_admin_review:أرقام أولاً. التطبيق يتطلب مفتاح النطاق الكامل.')
+                return
+            from capitalguard.application.services.spot_administrative_closure import NOTICE
+            service = get_service(context, 'lifecycle_service', LifecycleService)
+            result = await asyncio.to_thread(service.administrative_spot, tuple(map(int, raw_ids.split(','))),
+                                             actor=update.effective_user.id, apply_key=key)
+            lines = [f'إغلاق إداري Spot: {result["status"]}']
+            if result.get('reason'):
+                lines.append(result['reason'])
+            if result['status'] == 'REVIEW_REQUIRED':
+                lines.append(NOTICE)
+                for rid, ref, state, _, _, bindings in result['rows']:
+                    dest = ', '.join(f'{channel}/{post}' for channel, (_, post) in bindings)
+                    lines.append(f'#{rid} · {ref or "—"} · {state} · {dest}')
+                lines.append(f'/close_stale_recommendations spot_admin_apply:{raw_ids}:{result["key"]}')
+            elif result['status'] in ('CLOSED', 'ALREADY_CLOSED'):
+                lines.extend(f'#{rid} · {at}' for rid, at in result['rows'])
+                lines.append('وقت قرار الإغلاق الإداري (UTC)، لا وقت عبور. تحقّق من وصول الإشعارات في القنوات الأصلية.')
             await update.effective_message.reply_text('\n'.join(lines))
             return
         ordered = re.fullmatch(r'spot_(review|apply):([1-9][0-9]{0,8})(?::([0-9a-f]{64}))?', arg)

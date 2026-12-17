@@ -711,6 +711,17 @@ class LifecycleService:
         ))
         return actual_close, pnl, partial_event_data
 
+    def administrative_spot(self, ids, *, actor, apply_key=None):
+        from capitalguard.application.services.spot_administrative_closure import administrative_spot
+
+        result = administrative_spot(self, ids, actor=actor, apply_key=apply_key)
+        if result['status'] in ('CLOSED', 'ALREADY_CLOSED') and self.alert_service is not None:
+            try:
+                self.alert_service.schedule_administrative_index_refresh()
+            except Exception as exc:
+                logger.warning('Administrative closure index rebuild scheduling failed: %s', type(exc).__name__)
+        return result
+
     async def close_recommendation_async(self, rec_id: int, user_id: Optional[str], exit_price: Decimal, 
                                          db_session: Optional[Session] = None, reason: str = "MANUAL_CLOSE", 
                                          rebuild_alerts: bool = True, *, venue_crossing: ScalarCrossing | None = None):
