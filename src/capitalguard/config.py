@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     # Telegram
     TELEGRAM_BOT_TOKEN: str | None = None
     TELEGRAM_CHAT_ID: str | None = None
+    TELEGRAM_PRIVACY_NOTICE_ENABLED: bool = False
     TELEGRAM_WEBHOOK_URL: str | None = None
     TELEGRAM_WEB_APP_URL: str | None = None
     TELEGRAM_WEB_APP_OWNER_CHAT_ID: int | None = Field(default=None, gt=0)

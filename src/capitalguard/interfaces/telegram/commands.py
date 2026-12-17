@@ -24,6 +24,7 @@ from .handler_flow import EventsRouteStage, set_events_route_stage
 from .keyboards import VISUAL_CREATOR_ENTRY_TEXT
 from .owner_web_app_menu import configured_web_app_origin
 from .auth import require_active_user, require_analyst_user
+from .privacy_notice import before_start_storage, privacy_cmd, send_privacy_notice
 from . import role_menu
 from capitalguard.application.services.trade_service import TradeService
 from capitalguard.application.services.plan_source_access import authorize_plan_source
@@ -292,11 +293,12 @@ async def _start_linked_plan_monitor(update, context, db_session, token):
                                               else _PLAN_TRACK_UNAVAILABLE)
 
 
+@before_start_storage
 @uow_transaction
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, **kwargs):
     """
     The Gatekeeper:
-    1. Registers user silently.
+    1. Registers after the outer privacy notice when the release flag is on.
     2. Checks Channel Subscription.
     3. Activates Trader immediately if subscribed.
     """
@@ -432,11 +434,23 @@ async def verify_subscription_callback(update: Update, context: ContextTypes.DEF
     await query.answer("Checking...")
     
     user = query.from_user
+    repo = UserRepository(db_session)
+    if settings.TELEGRAM_PRIVACY_NOTICE_ENABLED:
+        if role_menu.private_user(update) is None:
+            await send_privacy_notice(update)
+            return
+        db_user = repo.find_by_telegram_id(user.id)
+        if db_user is None:
+            await send_privacy_notice(update, next_step="\nلبدء الاستخدام أرسل /start.")
+            return
+        if not await send_privacy_notice(update):
+            return
+
     is_subscribed = await _check_channel_membership(update, context, user.id, settings.TELEGRAM_CHAT_ID)
 
     if is_subscribed:
-        repo = UserRepository(db_session)
-        db_user = repo.find_or_create(telegram_id=user.id, first_name=user.first_name)
+        if not settings.TELEGRAM_PRIVACY_NOTICE_ENABLED:
+            db_user = repo.find_or_create(telegram_id=user.id, first_name=user.first_name)
         db_user.is_active = True
         db_session.commit()
         
@@ -1026,6 +1040,8 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 def register_commands(app: Application):
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("help", help_cmd))
+    if settings.TELEGRAM_PRIVACY_NOTICE_ENABLED:
+        app.add_handler(CommandHandler("privacy", privacy_cmd))
     app.add_handler(CommandHandler("commands", commands_cmd))
     app.add_handler(CommandHandler("myportfolio", portfolio_command_entry))
     app.add_handler(CommandHandler("mytrades", my_trades_command_entry))

@@ -110,13 +110,13 @@ const verifyHtml = (body: string) => page("التحقق من بصمة الأرش
 
 // The archive is default-denied, with no live query or user session. Only frozen bytes individually
 // approved in a separate release record can be served, and the digest field is never read from them.
-export function registerPublicEvidence(app: Express, env = process.env) {
+export function registerPublicEvidence(app: Express, env = process.env, privacyAvailable = false) {
   const dir = env.CAPITALGUARD_DAILY_ARCHIVE_DIR;
   const releases = releaseRegister(env);
   const latest = Array.from(releases.keys()).sort().at(-1);
   const read = (day: string) => readReleasedSnapshot(dir, day, releases.get(day));
   const query = (req: Request) => new URLSearchParams(req.originalUrl.split('?', 2)[1] || '');
-  app.get('/methodology', (_req, res) => htmlResponse(res, page("منهجية القياس", "سوق السعر، توقيت العبور، المقام والاستبعادات وكيف نقرأ نتائج التوصيات.", methodology)));
+  app.get('/methodology', (_req, res) => htmlResponse(res, page("منهجية القياس", "سوق السعر، توقيت العبور، المقام والاستبعادات وكيف نقرأ نتائج التوصيات.", methodology + (privacyAvailable ? '<p><a href="/privacy">سياسة الخصوصية</a></p>' : ""))));
   app.get('/archive/verify', async (req, res) => {
     const params = query(req);
     const day = params.get('day');
