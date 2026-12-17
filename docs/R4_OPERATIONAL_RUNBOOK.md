@@ -6,10 +6,12 @@ This runbook governs the paired Railway services: **Core** owns financial, lifec
 
 ## Health and service ownership
 
+Read the active production hostnames from the intended Railway project's Core and Web service settings. Do not use historical hostnames, the duplicate Railway project, or the Web hostname to check Core readiness.
+
 | Service | Health endpoint | Expected response | Owner data boundary |
 |---|---|---|---|
-| Core | `https://capitalguardprov2-production-b4ea.up.railway.app/health` | `{"status":"ok"}` | Recommendations, trades, lifecycle, historical evidence, outbox, owner commands. |
-| Web | `https://capitalguardprov2-production-8208.up.railway.app/health` | `{"status":"ok","service":"capitalguard-web"}` | Telegram sessions, Web preferences, saved comparisons, Web audit events. |
+| Core | Active Core hostname, `/ready` | HTTP 200, `status=ok`, `runtime_status=ready`, and the intended full `build_commit`. | Recommendations, trades, lifecycle, historical evidence, outbox, owner commands. |
+| Web | Active Web hostname, `/health` | HTTP 200, `status=ok`, `service=capitalguard-web`. Confirm the Web commit separately in its deployment record; `/health` does not identify it. | Telegram sessions, Web preferences, saved comparisons, Web audit events. |
 
 The Web Admin page must show **Ready** before an owner treats an empty Owner Review queue as a real empty queue. An `Error` state must not be replaced with preview records.
 
@@ -37,18 +39,18 @@ Before production deployment, CI, build, and migration checks must be green. Dep
 
 ## Backup and restore drill
 
-The owner must perform this drill against a **separate restore target**, never by overwriting either production database.
+Before any export, the owner approves the destination, encryption and key custody, retention, and a **separate, empty, non-production restore target**. Never restore over either production database. An empty backup inventory, unverified destination, or untested restore does not pass this gate.
 
-1. Record a timestamp, source service, and expected RPO/RTO target.
-2. Create a PostgreSQL backup for Core and a separate PostgreSQL backup for Web.
-3. Restore each into a non-production PostgreSQL service.
-4. Run Core Alembic and Web Drizzle migrations on the restore targets.
-5. Verify Core health, Web health, Telegram auth configuration, and that historical records remain isolated.
-6. Record duration, checksum or row-count sanity evidence, operator, issues, and corrective actions in the owner incident log.
+1. For each service, record the source, capture time, and intended RPO/RTO.
+2. Confirm a current encrypted Core backup and a separate encrypted Web backup in the approved destination. Do not export production data to an unapproved destination.
+3. Restore each into its own isolated target with production integrations and outbound jobs disabled. Check target identity before restoring.
+4. Verify Core Alembic and Web Drizzle schema/migration status on the restore targets.
+5. Verify masked row integrity and the Core/Web data boundary. Check auth configuration without using production credentials in the restore targets.
+6. Record artifact age, time to verified recovery, masked checksum or row-count evidence, operator, and issues. Record which backups are retained and when the drill targets are eligible for cleanup.
 
-### Latest masked evidence
+### Historical masked evidence
 
-The owner completed a separate Core and Web logical Restore Drill on **21 August 2026**. Both restores, Core Alembic verification, Web Drizzle verification, and masked table-integrity checks passed. The observed RTO was approximately **45 seconds** and the source snapshot age (RPO) was **under five minutes**. The temporary targets were dropped after verification, while production Core and Web health remained `ok`. See [`RESTORE_DRILL_EVIDENCE_20260821.md`](./RESTORE_DRILL_EVIDENCE_20260821.md).
+The owner completed a separate Core and Web logical restore drill on **21 August 2026**. Both restores, schema checks, and masked table-integrity checks passed; observed recovery took about **45 seconds**, from a snapshot less than **five minutes** old. The temporary targets were removed, and production health stayed `ok`. See [`RESTORE_DRILL_EVIDENCE_20260821.md`](./RESTORE_DRILL_EVIDENCE_20260821.md). These were measurements for that drill, not current recovery guarantees. A later synthetic-data drill verifies the mechanism only; it is not evidence of encrypted production backups or current production recovery.
 
 ## Secret rotation evidence
 
@@ -62,7 +64,7 @@ The owner completed a masked rotation of the Core API service key, Web JWT secre
 | Telegram-first session and owner RBAC verification | Complete for the current operational slice. |
 | Owner Review/Evidence audit and empty/error state verification | Complete for the current operational slice. |
 | Operations-feed route and protected unauthenticated probe | Complete for the current operational slice. |
-| Core and Web PostgreSQL backup-and-restore drill | Complete — masked separate-target drill passed on 21 August 2026; measured RTO ≈45s and RPO <5m. |
+| Core and Web PostgreSQL backup-and-restore drill | Open for current production: verify separately retained encrypted artifacts and timed, isolated restores for both databases. The August drill remains historical evidence. |
 | Defined observation window with no unresolved S1/S2 incident | Pending elapsed-time evidence. |
 | Formal commercial, legal, privacy, support, and pricing approval | Pending separate product decision. |
 
@@ -70,4 +72,4 @@ Until every pending row is evidenced and approved, R5 is **HOLD**. A technical `
 
 ## Current operational decision
 
-The PostgreSQL Restore Drill is complete for the current Core/Web schemas. This closes the backup-and-restore evidence item but does not make the release commercial. Feature development, Telegram authentication, read-only Core views, historical review, and Owner Review remain non-commercial, while every other unresolved R4/R5 evidence item still governs its own gate.
+Keep the production backup-and-restore gate open until both databases meet the evidence requirements above. Do not use healthy services, an earlier drill, or a successful synthetic mechanism test as proof that current production data is recoverable. Feature development, Telegram authentication, read-only Core views, historical review, and Owner Review remain non-commercial.
