@@ -161,7 +161,8 @@ async def test_shared_spot_plan_ingress_commits_only_post_cutover_in_real_postgr
 
 
 @pytest.mark.asyncio
-async def test_plan_transition_replies_are_bound_ordered_and_dispatched_once(plan_pg_case, monkeypatch):
+@pytest.mark.parametrize('missing_first_clock', [False, True])
+async def test_plan_transition_replies_are_bound_ordered_and_dispatched_once(plan_pg_case, monkeypatch, missing_first_clock):
     from contextlib import contextmanager
     from unittest.mock import AsyncMock, MagicMock
 
@@ -198,7 +199,8 @@ async def test_plan_transition_replies_are_bound_ordered_and_dispatched_once(pla
     effects = tuple(type(e)(f'{source.source}:trade:{i}', i * 2, e.kind, e.price, leg=e.leg,
                             target=e.target, close_share=e.close_share)
                     for i, e in enumerate((FIRST, SECOND, TARGET, STOP), 1))
-    points = tuple(StageBPoint(source, i, e.price, 4_010_000 + i) for i, e in enumerate(effects, 1))
+    points = tuple(StageBPoint(source, i, e.price, None if i == 1 and missing_first_clock else 4_010_000 + i)
+                   for i, e in enumerate(effects, 1))
     assert life._stage_ordered_entry_plan_locked(db, repo.get_for_update(db, rec_id), rev, effects, effect_points=points)
     db.commit()
     rec = repo.get_for_update(db, rec_id)
@@ -219,9 +221,13 @@ async def test_plan_transition_replies_are_bound_ordered_and_dispatched_once(pla
         assert (await outbox._deliver_one(r.id, repo._to_entity(rec)))['bucket'] == 'skipped'
     calls = notifier.post_notification_reply.await_args_list
     assert len(calls) == 4
-    for call, label, ev in zip(calls, ('Activated', 'Entry leg filled', 'TP1 · partial', 'Closed by stop'), events):
+    for call, label, ev in zip(calls, ('تم التفعيل', 'تم ملء رجل الدخول', 'الهدف 1 · إغلاق جزئي', 'إغلاق بالوقف'), events):
         assert call.args[:2] == (CHANNEL, 11) and call.kwargs == {'require_reply': True}
-        assert label in call.args[2] and f'event #{ev.id}' in call.args[2]
-        assert f'Persisted UTC: {ev.event_timestamp.astimezone(timezone.utc).isoformat()}' in call.args[2]
-        assert f"Venue print UTC: {ev.event_data['plan_venue_clock']['utc']}" in call.args[2]
+        assert label in call.args[2] and f'الحدث #{ev.id}' in call.args[2]
+        assert f'وقت الحفظ UTC: {ev.event_timestamp.astimezone(timezone.utc).isoformat()}' in call.args[2]
+        if missing_first_clock and ev.event_type == 'ACTIVATED':
+            assert 'plan_venue_clock' not in ev.event_data
+            assert 'وقت الحدث في المنصة غير مثبت' in call.args[2]
+        else:
+            assert f"وقت رصد المنصة UTC: {ev.event_data['plan_venue_clock']['utc']}" in call.args[2]
     assert all(r.attempts == 1 and r.sent_at is not None for r in replies)

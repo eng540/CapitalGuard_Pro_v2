@@ -176,33 +176,33 @@ class PublicationOutboxService:
             leg = effect.get('leg')
             if type(leg) is not int or not 0 <= leg < 2:
                 return None
-            label = 'Activated' if row.event_type == 'ACTIVATED' else 'Entry leg filled'
-            label += f' · leg {leg + 1}'
+            label = 'تم التفعيل' if row.event_type == 'ACTIVATED' else 'تم ملء رجل الدخول'
+            label += f' · الرجل {leg + 1}'
         elif row.event_type in ('PARTIAL', 'FINAL_CLOSE') and effect.get('kind') == 'TARGET':
             target = effect.get('target')
             if type(target) is not int or target < 1:
                 return None
-            label = f'TP{target} · ' + ('partial' if row.event_type == 'PARTIAL' else 'closed')
+            label = f'الهدف {target} · ' + ('إغلاق جزئي' if row.event_type == 'PARTIAL' else 'إغلاق كامل')
         elif row.event_type == 'FINAL_CLOSE' and effect.get('kind') == 'STOP':
-            label = 'Closed by stop'
+            label = 'إغلاق بالوقف'
         else:
             return None
         when = row.event_timestamp
-        persisted = when.astimezone(timezone.utc).isoformat() if when is not None and when.utcoffset() is not None else 'unproven'
+        persisted = when.astimezone(timezone.utc).isoformat() if when is not None and when.utcoffset() is not None else 'غير مثبت'
         clock = data.get('plan_venue_clock')
-        venue_note = 'Venue event time unproven'
+        venue_note = 'وقت الحدث في المنصة غير مثبت'
         if isinstance(clock, dict) and clock.get('basis') in ('VENUE_POINT', 'FINAL_CANDLE_END'):
             try:
                 stamp = datetime.fromisoformat(clock.get('utc'))
             except (TypeError, ValueError):
                 stamp = None
             if stamp is not None and stamp.utcoffset() == timedelta(0):
-                clock_label = 'Venue print UTC' if clock['basis'] == 'VENUE_POINT' else 'Final candle boundary UTC'
+                clock_label = 'وقت رصد المنصة UTC' if clock['basis'] == 'VENUE_POINT' else 'وقت حد الشمعة النهائية UTC'
                 venue_note = f'{clock_label}: {stamp.isoformat()}'
         price = escape(str(effect.get('price', '')))
-        return (f'PLAN · {label} @ {price}\n{venue_note}\n'
-                f'Persisted UTC: {persisted} · event #{row.id} · ordered position {position}\n'
-                'Paper lifecycle; no exchange execution verified.')
+        return (f'خطة الدخول · {label} عند {price}\n{venue_note}\n'
+                f'وقت الحفظ UTC: {persisted} · الحدث #{row.id} · الموضع التسلسلي {position}\n'
+                'دورة حياة ورقية؛ تنفيذ الصفقة على المنصة غير مثبت.')
 
     def enqueue_operation(
         self,

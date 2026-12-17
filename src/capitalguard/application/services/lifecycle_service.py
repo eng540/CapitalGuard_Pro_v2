@@ -2297,9 +2297,12 @@ class LifecycleService:
                     detail['plan_venue_clock'] = {'basis': 'FINAL_CANDLE_END', 'utc': (
                         epoch + timedelta(milliseconds=event.final_candle.end_ms)).isoformat()}
                 elif point is not None and event.evidence_id == f'{point.series.source}:trade:{point.sequence}':
-                    stamp = point.venue_ts_us if point.venue_ts_us is not None else point.venue_ts_ms * 1000
-                    detail['plan_venue_clock'] = {'basis': 'VENUE_POINT', 'utc': (
-                        epoch + timedelta(microseconds=stamp)).isoformat()}
+                    stamp = point.venue_ts_us
+                    if stamp is None and type(point.venue_ts_ms) is int:
+                        stamp = point.venue_ts_ms * 1000
+                    if type(stamp) is int and stamp > 0:
+                        detail['plan_venue_clock'] = {'basis': 'VENUE_POINT', 'utc': (
+                            epoch + timedelta(microseconds=stamp)).isoformat()}
                 staged.append((event, state, detail))
         except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError):
             return False
