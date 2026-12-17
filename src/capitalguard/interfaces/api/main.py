@@ -23,14 +23,14 @@ from typing import List, Dict, Any, Optional, Tuple
 import redis
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from telegram import Update, BotCommand
 from telegram.ext import Application, ContextTypes, BasePersistence
 
 from capitalguard.config import settings, validate_r5_noncommercial_controls
 from capitalguard.boot import bootstrap_app, build_services
 from capitalguard.interfaces.telegram.handlers import register_all_handlers
-from capitalguard.interfaces.telegram.owner_web_app_menu import configure_owner_web_app_menu
+from capitalguard.interfaces.telegram.owner_web_app_menu import configure_owner_web_app_menu, configured_web_app_origin
 from capitalguard.interfaces.telegram.handler_flow import safe_update_error_handler, track_private_events_dispatch
 from capitalguard.interfaces.api.routers import auth as auth_router
 from capitalguard.interfaces.api.routers import webapp as webapp_router
@@ -838,7 +838,12 @@ async def serve_dashboard():
 
 @app.get("/new")
 async def serve_creator():
-    return FileResponse("src/capitalguard/interfaces/api/static/create_trade.html")
+    # Backward-compatible launch URL; there is no second creation form.
+    origin = configured_web_app_origin(settings.TELEGRAM_WEB_APP_URL)
+    if origin is None:
+        return JSONResponse({'detail': 'تعذّر فتح نموذج إنشاء التوصية.'}, status_code=503,
+                            headers={'Cache-Control': 'no-store'})
+    return RedirectResponse(f'{origin}/analyst/workspace', status_code=307, headers={'Cache-Control': 'no-store'})
 
 @app.get("/preview/values", include_in_schema=False)
 async def serve_preview_values():

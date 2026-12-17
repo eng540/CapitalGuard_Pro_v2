@@ -5,6 +5,8 @@
 # 🎯 IMPACT: Maintains ALL existing functionality while adding the new refresh feature
 
 import math
+import re
+from urllib.parse import urlencode
 import logging
 import asyncio
 from decimal import Decimal
@@ -597,25 +599,38 @@ def build_confirmation_keyboard(
         InlineKeyboardButton(cancel_text, callback_data=cancel_cb), 
     ]])
 
-VISUAL_CREATOR_ENTRY_TEXT = "🚀 New Signal (Visual)"
+LEGACY_VISUAL_CREATOR_ENTRY_TEXT = "🚀 New Signal (Visual)"
+VISUAL_CREATOR_ENTRY_TEXT = "إنشاء توصية"
+
+
+def market_composer_button(*, private: bool, asset=None, market=None, side=None):
+    origin = configured_web_app_origin(settings.TELEGRAM_WEB_APP_URL) if private else None
+    if not origin:
+        return None
+    defaults = {}
+    if isinstance(asset, str) and re.fullmatch(r'[A-Z0-9]{3,24}', asset):
+        defaults['asset'] = asset
+    if market in ('Spot', 'Futures'):
+        defaults['market'] = market
+    if side in ('LONG', 'SHORT') and (side == 'LONG' or market == 'Futures'):
+        defaults['side'] = side
+    suffix = f'?{urlencode(defaults)}' if defaults else ''
+    return InlineKeyboardButton('🖥️ إنشاء توصية', web_app=WebAppInfo(url=f'{origin}/analyst/workspace{suffix}'))
 
 
 def main_creation_keyboard(*, private: bool = False) -> InlineKeyboardMarkup:
-    """Only private analyst chats get the signed inline Mini App launcher."""
-    rows = []
-    if private:
-        origin = configured_web_app_origin(settings.TELEGRAM_WEB_APP_URL)
-        if origin:
-            rows.append([InlineKeyboardButton(
-                "🖥️ إنشاء توصية", web_app=WebAppInfo(url=f"{origin}/analyst/workspace"),
-            )])
-    rows.extend([
-        [InlineKeyboardButton("💬 Interactive Builder", callback_data="method_interactive")],
-        [InlineKeyboardButton("⚡️ Quick Command", callback_data="method_quick")],
-        [InlineKeyboardButton("📋 Text Editor Paste", callback_data="method_editor")],
-        [InlineKeyboardButton("📝 نص التوصية", callback_data="method_text")],
+    """The private primary entry is the same signed visual composer as the Web."""
+    visual = market_composer_button(private=private)
+    if visual:
+        return InlineKeyboardMarkup([[visual], [InlineKeyboardButton('نص اختياري للمحترفين', callback_data='method_text')]])
+    # Non-private callers never get a signed launcher. Existing restricted text states remain addressable.
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton('منشئ نصي اختياري', callback_data='method_interactive')],
+        [InlineKeyboardButton('أمر نصي سريع', callback_data='method_quick')],
+        [InlineKeyboardButton('لصق نص في المحرر', callback_data='method_editor')],
+        [InlineKeyboardButton('نص التوصية', callback_data='method_text')],
     ])
-    return InlineKeyboardMarkup(rows)
+
 
 def asset_choice_keyboard(recent_assets: List[str]) -> InlineKeyboardMarkup:
     buttons = [InlineKeyboardButton(asset, callback_data=f"asset_{asset}") for asset in recent_assets]

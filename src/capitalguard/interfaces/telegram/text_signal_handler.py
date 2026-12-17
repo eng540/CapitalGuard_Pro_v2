@@ -214,7 +214,8 @@ def preview_blockers(preview: Dict[str, Any]) -> List[str]:
     blockers: List[str] = []
     missing = [lbl for key, lbl in (("asset", "الأصل"), ("side", "الاتجاه"), ("entry", "الدخول"),
                                     ("stop_loss", "الوقف"), ("targets", "الأهداف"))
-               if preview.get(key) in (None, "", [])]
+               if preview.get(key) in (None, "", []) and (key != "entry" or _is_forward(preview)
+                    or str(preview.get("order_type")).upper() != "MARKET")]
     if missing:
         blockers.append("حقول ناقصة: " + "، ".join(missing))
     if not preview.get("market") and not _is_forward(preview):
@@ -440,7 +441,8 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
         f"السوق: <b>{_fmt(preview.get('market'))}</b>",
         *([] if fwd else [f"نوع الطلب: <b>{_fmt(preview.get('order_type'))}</b>"]),
         (f"الدخول: أوامر متعددة. قيمة الحقل للتحرير فقط: <code>{entry}</code>" if ladder
-         else f"الدخول: <code>{entry}</code>"),
+         else f"السعر المستخرج من النص (غير موثّق، لن يُسجّل دخول MARKET): <code>{entry}</code>"
+         if not fwd and str(preview.get('order_type')).upper() == 'MARKET' else f"الدخول: <code>{entry}</code>"),
     ]
     if preview.get("entry_resolved_from_market"):
         lines.append("ℹ️ الدخول مأخوذ من سعر السوق وقت الرسالة (شمعة)، وليس من النص. يمكن تغييره من التعديل.")
@@ -472,6 +474,8 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
     elif not review_only:
         lines.append("")
         lines.append("اضغط «متابعة» لتتبّع هذه التوصية من وقت نشرها الأصلي (لا تُنشر)." if fwd
+                     else "افتح النموذج لمراجعة السعر الحي والانزلاق والوقف والأهداف قبل التأكيد."
+                     if str(preview.get("order_type")).upper() == "MARKET"
                      else "اضغط «إنشاء التوصية» للانتقال إلى بطاقة المراجعة النهائية (اختيار القنوات ثم النشر).")
     return "\n".join(lines)
 
@@ -529,6 +533,11 @@ def preview_keyboard(preview: Dict[str, Any]) -> InlineKeyboardMarkup:
         return InlineKeyboardMarkup([mk_row] + edit_rows + [
             [InlineKeyboardButton("🔁 إعادة المحاكاة", callback_data=f"txtrec:rr:{pid}"),
              InlineKeyboardButton("👁️ متابعة", callback_data=f"txtrec:fw:{pid}")], [cancel_btn]])
+    if str(preview.get('order_type')).upper() == 'MARKET' and preview.get('form_actor'):
+        from capitalguard.interfaces.telegram.keyboards import market_composer_button
+        visual = market_composer_button(private=True, asset=preview.get('asset'), market=preview.get('market'), side=preview.get('side'))
+        if visual:
+            return InlineKeyboardMarkup([[visual]] + edit_rows + [[cancel_btn]])
     actions = [[InlineKeyboardButton("✅ إنشاء التوصية", callback_data=f"txtrec:ok:{pid}")]] if not _plan_needs_review(preview) or _plan_source_configured(preview) else []
     return InlineKeyboardMarkup(edit_rows + actions + [[cancel_btn]])
 

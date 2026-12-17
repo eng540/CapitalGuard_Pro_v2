@@ -949,7 +949,7 @@ def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[
     card = review.get('preview') if isinstance(review, dict) else None
     entry_text = f"<code>{_format_price_clean(entry)}</code>"
     if is_market:
-        entry_text = (f"<code>{_h(card['entry'])}</code> · الدخول المراجع المسجّل من Binance"
+        entry_text = (f"<code>{_h(card['entry'])}</code> · سعر معاينة السوق الموقّع"
                       if isinstance(card, dict) else 'غير متاح، يلزم إدخال الأسعار من جديد')
 
     text = (
@@ -973,9 +973,11 @@ def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[
     if is_market and isinstance(card, dict):
         band = card['market_entry_band']
         titles = '، '.join(_h(x['title']) for x in card['publication']['channels']) or 'لا توجد'
-        text += (f"النطاق المعتمد: <code>{_h(band['min'])}</code> إلى <code>{_h(band['max'])}</code>"
-                 f" (العرض {_h(card['market_entry_band_width_pct'])}%)\nالقنوات المراجعة: {titles}\n"
-                 "يتحقق Core من أن سعر المكان الطازج ما زال داخل النطاق عند التأكيد.\n")
+        text += (f"وقت سعر المعاينة: <code>{_h(card['market_review_observed_at'])}</code>\n"
+                 f"الانزلاق المسموح: {_h(card['market_slippage_pct'])}% · نطاق القبول: <code>{_h(band['min'])}</code> إلى <code>{_h(band['max'])}</code>\n"
+                 f"العائد إلى المخاطرة عند أسوأ دخول (أقرب هدف): {_h(card['worst_case_reward_risk_ratio'])}\n"
+                 f"تنتهي المعاينة: {_h(card['market_review_expires_at'])} · مفعّلة فوراً عند التأكيد بسعر موثّق داخل النطاق.\n"
+                 f"القنوات المراجعة: {titles}\n")
 
     leverage_x = draft.get("leverage_x")
     if isinstance(leverage_x, int) and not isinstance(leverage_x, bool) and leverage_x > 0:
