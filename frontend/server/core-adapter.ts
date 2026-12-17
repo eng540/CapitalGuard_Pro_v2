@@ -1,3 +1,4 @@
+import { CoreAnalystPreviewRejected } from "./analyst-preview-rejection";
 import type { HistoricalCorrectionEntry } from "@shared/web-intake";
 import { INTAKE_JSON_BYTES } from "./_core/resource-limits";
 const HEALTH_TIMEOUT_MS = 10_000;
@@ -272,20 +273,49 @@ export async function coreGetTraderReadModel(telegramId: number, fetchImpl: type
   return payload as CoreTraderReadModel;
 }
 
-async function coreCommand(path: string, payload: Record<string, unknown>, fetchImpl: typeof fetch = fetch, env = process.env, maxBodyBytes?: number) {
+async function coreCommandResponse(path: string, payload: Record<string, unknown>, fetchImpl: typeof fetch = fetch, env = process.env, maxBodyBytes?: number) {
   const body = JSON.stringify(payload);
   if (maxBodyBytes !== undefined && Buffer.byteLength(body) > maxBodyBytes) {
     throw new Error("حجم الدفعة أكبر من الحد المسموح. أرسل دفعة أصغر.");
   }
-  const result = await coreReadOnlyFetch(path, {
+  return coreReadOnlyFetch(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body,
   }, fetchImpl, env);
+}
+
+function requireCoreCommandSuccess(result: unknown) {
   const code = result && typeof result === "object" ? (result as { error?: { code?: string } }).error?.code : undefined;
   if (code === "MARKET_REVIEW_CHANGED" || code === "MARKET_PREVIEW_ALREADY_USED") throw new Error(code);
   if (!result || typeof result !== "object" || (result as { ok?: unknown }).ok !== true) throw new Error("CAPITALGUARD_CORE_COMMAND_INVALID");
   return result as Record<string, unknown>;
+}
+
+async function coreCommand(path: string, payload: Record<string, unknown>, fetchImpl: typeof fetch = fetch, env = process.env, maxBodyBytes?: number) {
+  return requireCoreCommandSuccess(await coreCommandResponse(path, payload, fetchImpl, env, maxBodyBytes));
+}
+
+function previewRejection(result: unknown): CoreAnalystPreviewRejected["reason"] | undefined {
+  if (!result || typeof result !== "object") return;
+  const envelope = result as { ok?: unknown; error?: { code?: unknown; message?: unknown } };
+  if (envelope.ok !== false) return;
+  if (envelope.error?.code === "INVALID_TARGETS") return "INVALID_TARGETS";
+  if (envelope.error?.code !== "VALIDATION_ERROR") return;
+  // Core's preview route only returns a public validation envelope here. Translate
+  // known static reasons; never expose free-form upstream text to the client.
+  switch (envelope.error.message) {
+    case "Signed entry must be strictly inside the approved MARKET band.":
+      return "MARKET_PREVIEW_OUTSIDE_BAND";
+    case "A fresh venue-timed price is required. Refresh the form price.":
+      return "MARKET_PREVIEW_QUOTE_STALE";
+    case "An approved MARKET entry band is required.":
+    case "invalid MARKET entry band":
+    case "The MARKET entry band must be strictly between the stop and first target.":
+      return "MARKET_PREVIEW_INVALID_BAND";
+    default:
+      return "VALIDATION_ERROR";
+  }
 }
 
 function analystRecommendationPayload(input: CoreAnalystRecommendationInput) {
@@ -294,7 +324,10 @@ function analystRecommendationPayload(input: CoreAnalystRecommendationInput) {
 }
 
 export async function corePreviewAnalystRecommendation(input: CoreAnalystRecommendationInput, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CoreAnalystRecommendationPreview> {
-  const result = await coreCommand("/api/webapp/recommendations/preview", analystRecommendationPayload(input), fetchImpl, env);
+  const envelope = await coreCommandResponse("/api/webapp/recommendations/preview", analystRecommendationPayload(input), fetchImpl, env);
+  const rejection = previewRejection(envelope);
+  if (rejection) throw new CoreAnalystPreviewRejected(rejection);
+  const result = requireCoreCommandSuccess(envelope);
   const preview = result.preview;
   if (!preview || typeof preview !== "object" || (preview as { mode?: unknown }).mode !== "PREVIEW") throw new Error("CAPITALGUARD_CORE_ANALYST_PREVIEW_INVALID");
   if (typeof result.preview_token !== "string" || !result.preview_token) throw new Error("CAPITALGUARD_CORE_ANALYST_PREVIEW_INVALID");

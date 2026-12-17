@@ -1,3 +1,4 @@
+import { CoreAnalystPreviewRejected } from "./analyst-preview-rejection";
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
 import { webResourceLimits, withRpcPermit } from "./_core/resource-limits";
@@ -237,7 +238,14 @@ export const capitalguardRouter = router({
     assets: analystProcedure.input(z.object({ market: z.enum(["Spot", "Futures"]) })).query(({ input }) => coreGetAnalystAssets(input.market)),
     publicationChannels: analystProcedure.query(({ ctx }) => coreGetAnalystPublicationChannels(telegramIdFromWebSession(ctx.user.openId))),
     recommendationPublication: analystProcedure.input(z.object({ publicRef: z.string().trim().min(1).max(80) })).query(({ ctx, input }) => coreGetAnalystRecommendationPublication(telegramIdFromWebSession(ctx.user.openId), input.publicRef)),
-    previewRecommendation: analystProcedure.input(analystRecommendationInput).mutation(({ ctx, input }) => corePreviewAnalystRecommendation({ ...input, actorTelegramId: telegramIdFromWebSession(ctx.user.openId) })),
+    previewRecommendation: analystProcedure.input(analystRecommendationInput).mutation(async ({ ctx, input }) => {
+      try {
+        return await corePreviewAnalystRecommendation({ ...input, actorTelegramId: telegramIdFromWebSession(ctx.user.openId) });
+      } catch (error) {
+        if (error instanceof CoreAnalystPreviewRejected) throw new TRPCError({ code: "BAD_REQUEST", message: error.message, cause: error });
+        throw error;
+      }
+    }),
     recommendationAttempt: analystProcedure.input(z.object({ attemptRef: z.string().regex(/^preview-v1-[a-f0-9]{64}$/) })).query(({ ctx, input }) => coreReadRecommendationAttempt(telegramIdFromWebSession(ctx.user.openId), input.attemptRef)),
     confirmRecommendation: analystProcedure.input(analystRecommendationInput.safeExtend({ previewToken: z.string().min(1).max(1024) })).mutation(({ ctx, input }) => coreConfirmAnalystRecommendation({ ...input, actorTelegramId: telegramIdFromWebSession(ctx.user.openId) })),
   }),

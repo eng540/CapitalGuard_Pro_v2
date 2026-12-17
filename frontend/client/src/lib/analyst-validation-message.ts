@@ -6,6 +6,15 @@ export type AnalystValidationMessage = {
 
 export function analystValidationMessage(rawError: string): AnalystValidationMessage {
   const raw = rawError.toLowerCase();
+  if (raw === "market_preview_outside_band") {
+    return { field: "entry", title: "نطاق دخول السوق", message: "سعر المنصة خارج نطاق الدخول المعتمد. لم تُحفظ توصية؛ راجع النطاق ثم أعد المعاينة." };
+  }
+  if (raw === "market_preview_quote_stale") {
+    return { field: "entry", title: "سعر المنصة غير حديث", message: "لم يتوفر سعر سوق حديث ومؤرّخ. لم تُحفظ توصية؛ انتظر سعراً حديثاً وأعد المعاينة." };
+  }
+  if (raw === "market_preview_invalid_band") {
+    return { field: "entry", title: "نطاق دخول السوق", message: "أدخل حدّين مختلفين داخل المسافة بين الوقف والهدف الأول، ثم أعد المعاينة." };
+  }
   if (raw.includes("market_review_changed")) {
     return { field: "entry", title: "تغيّر سعر المنصة", message: "لم تُحفظ التوصية. أعد المعاينة وراجع الأهداف وسعر الدخول قبل التأكيد." };
   }
