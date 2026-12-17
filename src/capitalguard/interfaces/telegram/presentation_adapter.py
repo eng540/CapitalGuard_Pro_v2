@@ -697,6 +697,7 @@ _C_BUCKET_AR = {
     "other_unclassified": "غير مصنفة",
     "target_study": "دراسة أهداف",
     "unavailable": "غير متاحة",
+    "closed_without_measurement": "مغلقة بلا قياس مكتمل",
 }
 
 _C_REASON_AR = {
@@ -758,19 +759,28 @@ def _c_contract_lines(contract: Mapping[str, Any]) -> list[str]:
 
     if contract.get("unavailable"):
         return ["", "<b>نتيجة الدفعة ومصير مدخلاتها:</b>",
-                "⚠️ سجل نتيجة الدفعة غير متاح حاليًا؛ تبقى عدّادات الاستلام أعلاه وحدها."]
+                "⚠️ سجل نتيجة الدفعة غير متاح حاليًا؛ لا يُعرض مقام أو نسبة من دون تحقق."]
 
     lines = ["", "<b>نتيجة الدفعة ومصير مدخلاتها:</b>"]
     lines.append(f"المدخلات المستلمة: {_text(inputs.get('received'))}")
     bucket_parts = [
-        f"{label} {_text(breakdown.get(key))}"
-        for key, label in _C_BUCKET_AR.items()
-        if breakdown.get(key)
+        f"{_C_BUCKET_AR.get(key, _text(key))} {_text(value)}"
+        for key, value in breakdown.items() if value
     ]
     if bucket_parts:
         lines.append(" · ".join(bucket_parts))
-    if not inputs.get("reconciled", True):
+    if inputs.get("reconciled"):
+        lines.append(f"مجموع الخانات: {_text(inputs.get('accounted'))} من {_text(inputs.get('received'))} مستلمة")
+    else:
         lines.append(f"⚠️ مدخلات لم تُحسم في التصنيف: {_text(inputs.get('unaccounted'))}")
+    denominator = outcome.get("denominator")
+    if denominator is not None:
+        lines.append(f"مقام معدل الفوز: {_text(denominator.get('count'))} نتيجة مغلقة مقاسة (مستقل عن عدد المستلمة)")
+        excluded = denominator.get("excluded") or {}
+        exclusion_labels = {"duplicate": "مكررة سبق تسجيلها", "extraction_failed": "تعذر استخراجها",
+                            "incomplete": "دون نتيجة مكتملة", "active": "نشطة ولم تُغلق"}
+        terms = " · ".join(f"{exclusion_labels.get(key, _C_BUCKET_AR.get(key, _text(key)))} {_text(value)}" for key, value in excluded.items())
+        lines.append(f"خارج مقام القياس: {terms or 'لا استبعادات'}")
     closed_records = measurable.get("closed_records") or 0
     lines.append(
         f"مغلقة مقاسة: {_text(measurable.get('count'))} من {_text(closed_records)} مغلقة "
@@ -778,7 +788,7 @@ def _c_contract_lines(contract: Mapping[str, Any]) -> list[str]:
     )
     if measurable.get("basis_mix"):
         lines.append(f"أساس المقاسة: {_c_basis_mix_ar(measurable['basis_mix'])}")
-    if eligibility.get("ratios_shown") and measurable.get("win_rate_pct") is not None:
+    if inputs.get("reconciled") and eligibility.get("ratios_shown") and measurable.get("count") and measurable.get("win_rate_pct") is not None:
         lines.append(
             f"نسبة الفوز: {_text(measurable.get('win_rate_pct'))}% من {_text(measurable.get('count'))} مغلقة مقاسة"
         )
@@ -827,6 +837,19 @@ def build_batch_summary(
         lines.append(f"المصدر: {_text(source_title)}")
     if period:
         lines.append(f"الفترة: {_text(period)}")
+    review_state = _value(summary, "review_state", None)
+    if review_state and contract:
+        batch_id = _value(summary, "review_batch_id", None)
+        if batch_id is not None:
+            lines.append(f"معرّف الدفعة: <code>{_text(batch_id)}</code>")
+        if review_state == "DRY_RUN":
+            lines.append("معاينة تاريخية فقط. لم تُعتمد الدفعة ولم تُدخل أدلة ولم تُنشأ توصية حية.")
+        elif review_state == "STAGING":
+            lines.append("معاينة الاستلام الحالي. لم تُنه الدفعة ولم يتغير وضعها.")
+        else:
+            lines.append("قراءة تاريخية دون تنفيذ أو تعديل.")
+        lines.extend(_c_contract_lines(contract))
+        return BatchSummaryView(text="\n".join(lines), reply_markup=_button_markup(actions, callback_data_factory))
     if processed is not None and total:
         lines.append(f"تمت المعالجة: {_text(processed)} من {_text(total)}")
     else:

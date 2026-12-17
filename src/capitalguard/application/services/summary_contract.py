@@ -667,6 +667,17 @@ def summarize_batch(
     contract["inputs"]["accounted"] = sum(breakdown.values())
     contract["inputs"]["unaccounted"] = contract["inputs"]["received"] - contract["inputs"]["accounted"]
     contract["inputs"]["reconciled"] = contract["inputs"]["unaccounted"] == 0
+    # Disjoint reasons for the received records excluded from the win-rate denominator.
+    # The separate outcome.not_measurable preserves engine reasons where available.
+    closed_buckets = {BUCKET_CLOSED_TARGETS, BUCKET_CLOSED_STOP, BUCKET_CLOSED_MANUAL}
+    excluded = {bucket: count for bucket, count in breakdown.items() if bucket not in closed_buckets and count}
+    measured = contract["outcome"]["measurable"]
+    unmeasurable_closed = measured["closed_records"] - measured["count"]
+    if unmeasurable_closed:
+        excluded["closed_without_measurement"] = unmeasurable_closed
+    if contract["inputs"]["unaccounted"] > 0:
+        excluded["other_unclassified"] = excluded.get("other_unclassified", 0) + contract["inputs"]["unaccounted"]
+    contract["outcome"]["denominator"] = {"count": measured["count"], "excluded": excluded}
     return contract
 def summarize_analyst(
     session: Any,

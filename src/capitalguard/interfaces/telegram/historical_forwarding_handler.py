@@ -580,6 +580,30 @@ def _intake_trace_suffix(trace_ref, *, html: bool = True) -> str:
     return f"\n\nمرجع الاستلام: {safe}"
 
 
+def _c_contract_for_batch(session, batch_id: int, *, items=()):
+    from capitalguard.application.services.summary_contract import summarize_batch
+
+    try:
+        return summarize_batch(session, batch_id, items=items)
+    except Exception as exc:
+        log.warning("C batch summary contract unavailable batch=%s error_type=%s", batch_id, type(exc).__name__)
+        return {"contract": "summary_c_v1", "unavailable": True}
+
+
+def _batch_review_view(session, batch):
+    metadata = batch.metadata_json or {}
+    # Only the existing persisted canonical progression supplies measurement evidence.
+    # Staged (not simulated) receipts have no measured result and remain outside the denominator.
+    items = (metadata.get("auto_progression") or {}).get("items") or ()
+    contract = _c_contract_for_batch(session, batch.id, items=items)
+    catalog = session.get(ChannelCatalog, batch.channel_catalog_id) if batch.channel_catalog_id else None
+    return build_batch_summary({
+        "source_title": (catalog.title if catalog else None) or metadata.get("source_title"),
+        "review_batch_id": batch.id,
+        "review_state": batch.status,
+    }, contract=contract)
+
+
 async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
     data = context.job.data or {}
     batch_id = data.get("batch_id")
@@ -899,15 +923,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                 "replay_market_assumed_records": sum(1 for item in progression_items if item.get("market_assumed")),
                 "closed_result_records": closed_result_count,
             }
-            summary_contract = None
-            try:
-                from capitalguard.application.services.summary_contract import summarize_batch
-                summary_contract = summarize_batch(session, batch_id, items=auto_progression.get("items"))
-            except Exception as _c_exc:
-                # The C ledger is additive: the card still renders its intake counters, the
-                # failure is logged, and the user sees a named absence line - never a silent gap.
-                log.warning("C batch summary contract unavailable batch=%s error_type=%s", batch_id, type(_c_exc).__name__)
-                summary_contract = {"contract": "summary_c_v1", "unavailable": True}
+            summary_contract = _c_contract_for_batch(session, batch_id, items=auto_progression.get("items") or ())
             callback_factory = lambda action: f"{PREVIEW_ACTION_PREFIX}:{batch_id}:{action}"
             if preview.total_records == 1 and len(parsed_results) == 1:
                 single_data, single_record, single_status = parsed_results[0]
@@ -2858,52 +2874,33 @@ async def historical_channels_cmd(update: Update, context: ContextTypes.DEFAULT_
 @uow_transaction
 @require_active_user
 async def historical_forward_status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
-    """Show the current staging batch without converting it to a dry-run."""
+    """Read the current or requested batch without changing its state."""
     if not update.message or not db_user:
         if update.message:
             await update.message.reply_text("🚫 An active account is required to inspect historical status.")
         return
 
-    batch_id = context.user_data.get(BATCH_KEY) or context.user_data.get(AUTO_BATCH_KEY)
+    args = context.args or []
+    if args:
+        if len(args) != 1 or not args[0].isascii() or not args[0].isdecimal() or not 0 < int(args[0]) < 2**31:
+            await update.message.reply_text("Usage: /historical_forward_status [batch_id]")
+            return
+        batch_id = int(args[0])
+    else:
+        batch_id = context.user_data.get(BATCH_KEY) or context.user_data.get(AUTO_BATCH_KEY)
     if not batch_id:
         await update.message.reply_text(
             "ℹ️ No historical forwarding batch is active.\n"
             "Forward any channel message here to start automatic historical intake."
         )
         return
-
     batch = db_session.get(HistoricalImportBatch, batch_id)
-    if batch is None:
-        context.user_data.pop(BATCH_KEY, None)
-        await update.message.reply_text("⚠️ The staging batch no longer exists. Start a new batch.")
+    if (not batch or getattr(update.effective_chat, "type", None) != "private" or
+            (batch.requested_by_user_id != db_user.id and not _is_admin_private_user(update))):
+        await update.message.reply_text("⚠️ Historical batch unavailable in this chat.")
         return
-
-    receipts = db_session.execute(
-        select(HistoricalForwardReceipt).where(HistoricalForwardReceipt.batch_id == batch.id)
-    ).scalars().all()
-    counts = Counter(receipt.validation_status for receipt in receipts)
-    metadata = batch.metadata_json or {}
-    catalog = db_session.get(ChannelCatalog, batch.channel_catalog_id)
-    channel_label = _catalog_label(catalog) if catalog else (
-        f"{metadata.get('source_title') or 'Shadow channel'} | "
-        f"telegram_channel_id={metadata.get('source_chat_id')} | "
-        f"{metadata.get('claim_status', 'UNVERIFIED')}"
-    )
-    await update.message.reply_text(
-        "📊 Historical forwarding status\n"
-        f"batch_id={batch.id}\n"
-        f"status={batch.status}\n"
-        f"mode={metadata.get('mode', 'UNKNOWN')}\n"
-        f"channel={channel_label}\n"
-        f"shadow_channel_id={metadata.get('shadow_channel_id')}\n"
-        f"expected_source_chat_id={metadata.get('expected_source_chat_id')}\n"
-        f"receipts={len(receipts)}\n"
-        f"staged={counts.get('STAGED', 0)}\n"
-        f"rejected_channel={counts.get('REJECTED_CHANNEL', 0)}\n"
-        f"rejected_origin={counts.get('REJECTED_ORIGIN', 0)}\n"
-        f"rejected_timestamp={counts.get('REJECTED_TIMESTAMP', 0)}\n"
-        "Continue forwarding, then use /historical_forward_finish."
-    )
+    view = _batch_review_view(db_session, batch)
+    await update.message.reply_text(view.text, parse_mode="HTML")
 
 
 @uow_transaction
@@ -2935,7 +2932,7 @@ async def historical_forward_start_cmd(update: Update, context: ContextTypes.DEF
     context.user_data[BATCH_KEY] = batch.id
     await update.message.reply_text(
         "✅ Historical batch opened. Forward source messages now.\n"
-        "Use /historical_forward_status to inspect the expected source ID.\n"
+        "Use /historical_forward_status to inspect the current batch.\n"
         "Use /historical_forward_finish to create a dry-run preview, or "
         "/historical_forward_cancel to discard staging.\n"
         f"Channel: {catalog.channel_code or catalog.public_ref}\n"
@@ -3062,17 +3059,19 @@ async def historical_forward_finish_cmd(update: Update, context: ContextTypes.DE
                 "ℹ️ No active historical batch. Use /historical_forward_start <channel_code> first."
             )
         return ConversationHandler.END
-    preview = HistoricalForwardingService().preview_batch(db_session, batch_id=batch_id)
-    context.user_data.pop(BATCH_KEY, None)
-    await update.message.reply_text(
-        "📋 Historical forwarding dry-run ready\n"
-        f"batch_id={preview.batch_id}\n"
-        f"total={preview.total_records}\n"
-        f"accepted={preview.accepted_records}\n"
-        f"rejected={preview.rejected_records}\n"
-        f"hidden_origin={preview.hidden_origin_records}\n"
-        "The batch is not validated or ingested until owner review."
-    )
+    batch = db_session.get(HistoricalImportBatch, batch_id)
+    if not batch or batch.requested_by_user_id != db_user.id:
+        await update.message.reply_text("⚠️ Historical batch unavailable in this chat.")
+        return ConversationHandler.END
+    HistoricalForwardingService().preview_batch(db_session, batch_id=batch_id)
+    view = _batch_review_view(db_session, batch)
+
+    async def present():
+        context.user_data.pop(BATCH_KEY, None)
+        await update.message.reply_text(view.text, parse_mode="HTML")
+
+    if not queue_telegram_after_commit(db_session, present):
+        await present()
     return ConversationHandler.END
 
 
