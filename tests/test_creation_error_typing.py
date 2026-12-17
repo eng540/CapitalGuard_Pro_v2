@@ -150,7 +150,13 @@ async def test_deep_valueerror_from_identity_is_static(monkeypatch, caplog):
             lambda self, *a, **k: types.SimpleNamespace(duplicate=False, fingerprint="fp"),
             svc.dedup_service))
 
+    # This fixture models a new active channel; the real watched-channel DB
+    # phase has its own integration tests. Keep this probe reaching identity.
+    monkeypatch.setattr(creation_service, "get_channel_following", lambda *_args, **_kwargs: None)
+    reached_catalog = []
+
     def boom_catalog(*a, **k):
+        reached_catalog.append(True)
         raise ValueError(SECRET)
 
     monkeypatch.setattr(creation_service.IdentityService, "ensure_channel_catalog",
@@ -162,6 +168,7 @@ async def test_deep_valueerror_from_identity_is_static(monkeypatch, caplog):
             db_session=session, status_to_set="ACTIVE", original_published_at=None,
             channel_info={"id": 123, "title": "X"})
     assert res == {"success": False, "error": "Invalid data creating trade."}
+    assert reached_catalog == [True]
     assert calls["rollback"] == 1
     _assert_logs_clean(caplog)
 
