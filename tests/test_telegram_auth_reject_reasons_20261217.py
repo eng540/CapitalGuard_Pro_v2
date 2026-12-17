@@ -16,11 +16,18 @@ from urllib.parse import urlencode
 
 import pytest
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 
+from capitalguard.interfaces.api.main import app
 from capitalguard.interfaces.api.routers.webapp import (
     TelegramAuthRejectReason,
     validate_telegram_data,
 )
+
+
+@pytest.fixture
+def client() -> TestClient:
+    return TestClient(app, raise_server_exceptions=False)
 
 TOK = "123:fake_test_token"
 CANARY = "CANARYSECRET-initdata-fragment"
@@ -159,6 +166,34 @@ def test_missing_user_field_logs_malformed(caplog):
     _assert_single_reason(caplog, TelegramAuthRejectReason.MALFORMED_INIT_DATA.value)
 
 
+def test_decoded_user_must_be_an_object(caplog):
+    for bad_user in ("[111]", "111", "\"text\"", "null"):
+        with caplog.at_level(logging.DEBUG):
+            with pytest.raises(HTTPException) as exc_info:
+                validate_telegram_data(_sign(_fields(user=bad_user)), TOK)
+        assert exc_info.value.status_code == 403
+        _assert_single_reason(caplog, TelegramAuthRejectReason.MALFORMED_INIT_DATA.value)
+        caplog.clear()
+
+
+def test_decoded_user_identity_must_be_a_strict_positive_int(caplog):
+    bad_identities = (
+        {},
+        {"id": "111"},
+        {"id": True},
+        {"id": -5},
+        {"id": 0},
+        {"id": 1.5},
+    )
+    for bad_user in bad_identities:
+        with caplog.at_level(logging.DEBUG):
+            with pytest.raises(HTTPException) as exc_info:
+                validate_telegram_data(_sign(_fields(user=json.dumps(bad_user))), TOK)
+        assert exc_info.value.status_code == 403
+        _assert_single_reason(caplog, TelegramAuthRejectReason.MALFORMED_INIT_DATA.value)
+        caplog.clear()
+
+
 def test_rejection_logs_never_carry_secrets_or_payload(capsys, caplog):
     """A signed payload whose user field is a non-JSON canary must reject as
     malformed without the canary, the token or any raw exception text reaching
@@ -178,6 +213,44 @@ def test_rejection_logs_never_carry_secrets_or_payload(capsys, caplog):
         assert "JSONDecodeError" not in blob
         assert "ValueError" not in blob
     _assert_single_reason(caplog, TelegramAuthRejectReason.MALFORMED_INIT_DATA.value)
+
+
+def _patched_verify_route(monkeypatch):
+    from contextlib import nullcontext
+
+    from capitalguard.config import settings
+    from capitalguard.interfaces.api.routers import webapp
+
+    monkeypatch.setattr(settings, "API_KEY", "core-service-test-key")
+    monkeypatch.setattr(settings, "TELEGRAM_BOT_TOKEN", TOK)
+    monkeypatch.setattr(webapp, "independent_read_session", nullcontext)
+    monkeypatch.setattr(webapp.UserRepository, "find_by_telegram_id", lambda *_: None)
+    return {"Authorization": "Bearer core-service-test-key"}
+
+
+def test_route_rejects_malformed_decoded_user_with_generic_403(client, monkeypatch, caplog):
+    headers = _patched_verify_route(monkeypatch)
+    with caplog.at_level(logging.DEBUG):
+        response = client.post(
+            "/api/webapp/telegram/verify",
+            headers=headers,
+            json={"init_data": _sign(_fields(user="[111]"))},
+        )
+    assert response.status_code == 403
+    assert response.json()["detail"] == "Authentication Failed"
+    _assert_single_reason(caplog, TelegramAuthRejectReason.MALFORMED_INIT_DATA.value)
+
+
+def test_route_accepts_legitimate_signed_payload(client, monkeypatch):
+    """Producer control: a correctly signed, well-formed payload still verifies."""
+    headers = _patched_verify_route(monkeypatch)
+    response = client.post(
+        "/api/webapp/telegram/verify",
+        headers=headers,
+        json={"init_data": _sign(_fields())},
+    )
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "telegram_id": 111, "role": "trader"}
 
 
 def test_rejection_reasons_are_a_bounded_allowlist():

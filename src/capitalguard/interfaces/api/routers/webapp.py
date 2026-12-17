@@ -257,9 +257,17 @@ def validate_telegram_data(init_data: str, bot_token: str) -> dict:
     if _auth <= 0 or _auth > _now + 86400 or _now - _auth > 86400:   # replay window: Telegram issues fresh initData at each launch
         _reject_telegram_auth(TelegramAuthRejectReason.EXPIRED_INIT_DATA)
     try:
-        return json.loads(parsed_data['user'][0])
+        user_data = json.loads(parsed_data['user'][0])
     except (KeyError, IndexError, TypeError, ValueError):
         _reject_telegram_auth(TelegramAuthRejectReason.MALFORMED_INIT_DATA)
+    # The decoded user must be an object carrying a strict positive-integer
+    # identity before any caller reads fields or the verifier reports success.
+    if not isinstance(user_data, dict):
+        _reject_telegram_auth(TelegramAuthRejectReason.MALFORMED_INIT_DATA)
+    telegram_id = user_data.get("id")
+    if not isinstance(telegram_id, int) or isinstance(telegram_id, bool) or telegram_id <= 0:
+        _reject_telegram_auth(TelegramAuthRejectReason.MALFORMED_INIT_DATA)
+    return user_data
 
 
 def require_core_service_key(authorization: str | None = Header(default=None)) -> None:
