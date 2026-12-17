@@ -10,7 +10,7 @@ vi.mock("@/components/CoreConnectionStatus", () => ({ default: () => <div>Core c
 vi.mock("@/components/LiveSignalStatus", () => ({ default: () => <div>Signals live</div> }));
 vi.mock("@/components/finance-ui", () => ({
   KpiCard: ({ label, value, change }: { label: string; value: string; change?: string }) => <div>{label}: {value} · {change}</div>,
-  SectionTitle: ({ title }: { title: string }) => <h2>{title}</h2>,
+  SectionTitle: ({ eyebrow, title }: { eyebrow?: string; title: string }) => <h2>{eyebrow ? <span>{eyebrow}</span> : null}<span>{title}</span></h2>,
   StatusPill: ({ value }: { value: string }) => <span>{value}</span>,
 }));
 vi.mock("@/lib/trpc", () => ({
@@ -82,6 +82,13 @@ describe("Workspace R4.1 live read model", () => {
     expect(screen.queryByText(/من Core الآن/)).toBeNull();
     expect(screen.getAllByText(/من آخر قراءة ناجحة/).length).toBeGreaterThan(0);
     expect(screen.queryByText("المراكز الشخصية الحية")).toBeNull();
+    // snapshot-fed live labels must not survive staleness
+    expect(screen.queryByText("السعر الحي")).toBeNull();
+    expect(screen.getByText("السعر (آخر قراءة ناجحة)")).toBeTruthy();
+    expect(screen.queryByText(/Live Recommendations/)).toBeNull();
+    expect(screen.getByText(/Last successful read/)).toBeTruthy();
+    // recommendations-fed panels keep their own fresh wording (the recs query succeeded)
+    expect(screen.getAllByText(/الآن/).length).toBeGreaterThan(0);
   });
 
   it("a cached empty portfolio after a failed refetch never reads as a live success", () => {
@@ -91,8 +98,8 @@ describe("Workspace R4.1 live read model", () => {
     expect(screen.getByText("تعذر تحميل القراءة الحية")).toBeTruthy();
     expect(screen.queryByText("لا توجد مراكز مفتوحة في قراءة Core الحالية.")).toBeNull();
     expect(screen.getByText("لا توجد مراكز مفتوحة في آخر قراءة ناجحة.")).toBeTruthy();
-    expect(screen.queryByText("لا توجد أحداث متاحة في قراءة Core الحالية.")).toBeNull();
-    expect(screen.getByText("لا توجد أحداث متاحة في آخر قراءة ناجحة.")).toBeTruthy();
+    expect(screen.getByText("لا توجد أحداث متاحة في قراءة Core الحالية.")).toBeTruthy();  // events are recs-fed and the recs read is fresh
+    expect(screen.getByText("لا توجد توصيات مفعلة في آخر قراءة ناجحة.")).toBeTruthy();  // positions-linked section is snapshot-fed
     expect(screen.queryByText("محفظتي الحية")).toBeNull();
   });
 
@@ -101,6 +108,8 @@ describe("Workspace R4.1 live read model", () => {
     expect(screen.getByText("محفظتي الحية")).toBeTruthy();
     expect(screen.getAllByText(/من Core الآن/).length).toBeGreaterThan(0);
     expect(screen.getByText("المراكز الشخصية الحية")).toBeTruthy();
+    expect(screen.getByText("السعر الحي")).toBeTruthy();
+    expect(screen.getByText(/Live Recommendations/)).toBeTruthy();
   });
 
   it("dependent trader panels never read as empty while loading or failed", () => {

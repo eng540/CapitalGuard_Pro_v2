@@ -72,5 +72,7 @@ describe("Workspace real query boundary (no hook stubs)", () => {
       expect(screen.getAllByText(/من آخر قراءة ناجحة/).length).toBeGreaterThan(0);
     });
     expect(screen.getAllByText(/مراكز مفتوحة: 1/).length).toBeGreaterThan(0); // cached figure still shown, flagged
+    expect(screen.queryByText("السعر الحي")).toBeNull();  // live-price header must not survive staleness
+    expect(screen.getByText("السعر (آخر قراءة ناجحة)")).toBeTruthy();
   });
 });
