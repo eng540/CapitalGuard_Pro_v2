@@ -711,6 +711,22 @@ class LifecycleService:
         ))
         return actual_close, pnl, partial_event_data
 
+    @staticmethod
+    def _stage_administrative_recommendation_close(session, rec, now, actor, key, ids):
+        from capitalguard.domain.administrative_closure import EVENT, REASON
+
+        event = RecommendationEvent(recommendation_id=rec.id, event_type=EVENT, event_timestamp=now,
+            event_data={'mode': 'ADMINISTRATIVE', 'reason': REASON, 'market_result': False,
+                        'owner_admin_id': actor, 'scope_key': key, 'scope_ids': list(ids),
+                        'prior_status': rec.status.value, 'decision': 'OWNER_DIRECTED_ADMINISTRATIVE_CLOSE'})
+        rec.status = RecommendationStatusEnum.CLOSED
+        rec.closed_at = now
+        rec.open_size_percent = Decimal(0)
+        rec.profit_stop_active = False
+        session.add(event)
+        session.flush()
+        return f'event:{event.id}'
+
     def administrative_spot(self, ids, *, actor, apply_key=None):
         from capitalguard.application.services.spot_administrative_closure import administrative_spot
 

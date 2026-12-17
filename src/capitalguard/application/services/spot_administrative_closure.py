@@ -6,12 +6,11 @@ import hashlib
 import json
 import logging
 from datetime import datetime, timezone
-from decimal import Decimal
 
 from capitalguard.domain.administrative_closure import EVENT, REASON
 from capitalguard.domain.native_spot_paper import is_native_spot_paper_revision
 from capitalguard.infrastructure.db.models import (
-    PublicationDelivery, PublishedMessage, Recommendation, RecommendationEvent,
+    PublicationDelivery, PublishedMessage, Recommendation,
     RecommendationStatusEnum as Status, UserTrade, UserTradeStatusEnum,
 )
 from capitalguard.infrastructure.db.uow import independent_read_session, independent_write_session
@@ -45,7 +44,8 @@ def _destination_set(db, outbox, row_id, lock):
     return bindings
 
 
-def _read(db, outbox, ids, actor, apply_key, *, lock):
+def _read(db, lifecycle, ids, actor, apply_key, *, lock):
+    outbox = lifecycle.outbox_service
     now = datetime.now(timezone.utc)
     queue = db.query(Recommendation).filter(Recommendation.id.in_(ids)).order_by(Recommendation.id)
     rows = (queue.with_for_update() if lock else queue).all()
@@ -68,10 +68,12 @@ def _read(db, outbox, ids, actor, apply_key, *, lock):
                 or row.native_order_kind is not None or is_native_spot_paper_revision(row.native_acceptance_revision)
                 or row.created_at is None or _utc(row.created_at) >= cutoff):
             raise Refused(f'NOT_OPEN_HELD_SCALAR_SPOT:{row.id}')
-        linked = db.query(UserTrade.id).filter(UserTrade.source_recommendation_id == row.id,
-            UserTrade.status.notin_((UserTradeStatusEnum.CLOSED, UserTradeStatusEnum.CANCELLED)))
-        if (linked.with_for_update() if lock else linked).first() is not None:
-            raise Refused(f'OPEN_FOLLOWER_OUTSIDE_SCOPE:{row.id}')
+        for personal in (True, False):
+            linked = db.query(UserTrade.id).filter(UserTrade.source_recommendation_id == row.id,
+                UserTrade.is_personal.is_(personal),
+                UserTrade.status.notin_((UserTradeStatusEnum.CLOSED, UserTradeStatusEnum.CANCELLED)))
+            if (linked.with_for_update() if lock else linked).first() is not None:
+                raise Refused(f'OPEN_FOLLOWER_OUTSIDE_SCOPE:{row.id}')
         bindings = _destination_set(db, outbox, row.id, lock)
         reviewed.append((row.id, row.public_ref, row.status.value, _utc(row.updated_at).isoformat(),
                          [e.id for e in row.events], bindings))
@@ -82,17 +84,7 @@ def _read(db, outbox, ids, actor, apply_key, *, lock):
     if apply_key != key:
         raise Refused('REVIEWED_SCOPE_CHANGED')
     for row, review in zip(rows, reviewed, strict=True):
-        event = RecommendationEvent(recommendation_id=row.id, event_type=EVENT, event_timestamp=now,
-            event_data={'mode': 'ADMINISTRATIVE', 'reason': REASON, 'market_result': False,
-                        'owner_admin_id': actor, 'scope_key': key, 'scope_ids': list(ids),
-                        'prior_status': row.status.value, 'decision': 'OWNER_DIRECTED_ADMINISTRATIVE_CLOSE'})
-        row.status = Status.CLOSED
-        row.closed_at = now
-        row.open_size_percent = Decimal(0)
-        row.profit_stop_active = False
-        db.add(event)
-        db.flush()
-        event_key = f'event:{event.id}'
+        event_key = lifecycle._stage_administrative_recommendation_close(db, row, now, actor, key, ids)
         channels = [c for c, _ in review[-1]]
         notices = outbox.enqueue_operation(db, row.id, channels, 'CLOSE', event_key,
                                           payload={'text': NOTICE, 'administrative_scope_ids': list(ids)})
@@ -114,7 +106,7 @@ def administrative_spot(lifecycle, ids, *, actor, apply_key=None):
     result = None
     try:
         with (independent_write_session() if apply_key else independent_read_session()) as db:
-            result = _read(db, lifecycle.outbox_service, tuple(sorted(ids)), actor, apply_key, lock=bool(apply_key))
+            result = _read(db, lifecycle, tuple(sorted(ids)), actor, apply_key, lock=bool(apply_key))
     except Refused as exc:
         return {'status': 'REFUSED', 'reason': str(exc)}
     except Exception as exc:
