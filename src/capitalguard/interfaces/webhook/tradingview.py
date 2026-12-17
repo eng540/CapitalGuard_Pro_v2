@@ -40,6 +40,9 @@ async def tradingview_webhook(payload: TVSignal, request: Request):
     order_type = payload.order_type.strip().upper()
     if order_type not in {'LIMIT', 'STOP_MARKET'}:
         raise HTTPException(status_code=400, detail='TradingView drafts require an explicit LIMIT or STOP_MARKET entry')
+    symbol = payload.symbol.strip().upper()
+    if not symbol:
+        raise HTTPException(status_code=400, detail='TradingView symbol is required')
     if not payload.targets:
         raise HTTPException(status_code=400, detail='At least one target is required')
     values = (payload.entry, payload.stop_loss, *payload.targets)
@@ -50,7 +53,7 @@ async def tradingview_webhook(payload: TVSignal, request: Request):
     if market is None or side not in {'LONG', 'SHORT'} or (market == 'Spot' and side != 'LONG'):
         raise HTTPException(status_code=400, detail='Unsupported draft market or side')
     terms = {
-        'asset': payload.symbol.strip().upper(), 'side': side, 'market': market, 'order_type': order_type,
+        'asset': symbol, 'side': side, 'market': market, 'order_type': order_type,
         'entry': str(payload.entry), 'stop_loss': str(payload.stop_loss), 'notes': payload.notes,
         'targets': [{'price': str(price), 'close_percent': 100 if i == len(payload.targets) - 1 else 0}
                     for i, price in enumerate(payload.targets)],
@@ -60,7 +63,7 @@ async def tradingview_webhook(payload: TVSignal, request: Request):
             analyst = UserRepository(session).find_by_telegram_id(TRADINGVIEW_ANALYST_TELEGRAM_ID)
             if not analyst or not analyst.is_active or analyst.user_type != UserType.ANALYST:
                 raise HTTPException(status_code=503, detail='TradingView analyst not available')
-            ref = stage_draft(session, analyst.id, terms, event_id=payload.event_id)
+            ref, status = stage_draft(session, analyst.id, terms, event_id=payload.event_id)
     except TradingViewDraftError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except HTTPException:
@@ -68,4 +71,4 @@ async def tradingview_webhook(payload: TVSignal, request: Request):
     except Exception as exc:
         log.error('TradingView draft intake failed (%s)', type(exc).__name__)
         raise HTTPException(status_code=500, detail='Unable to stage TradingView draft.') from None
-    return {'ok': True, 'draft_ref': ref, 'status': 'PENDING_ANALYST_REVIEW'}
+    return {'ok': True, 'draft_ref': ref, 'status': status}

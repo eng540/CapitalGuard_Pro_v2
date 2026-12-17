@@ -374,7 +374,7 @@ async def test_tradingview_h2_stop_rejection_is_400(monkeypatch, caplog):
     staged = []
     def stage(session, actor, terms, *, event_id):
         staged.append((actor, terms['order_type']))
-        return 'fixture-draft-ref'
+        return 'fixture-draft-ref', 'PENDING_ANALYST_REVIEW'
     monkeypatch.setattr(tv, 'stage_draft', stage)
     payload = tv.TVSignal(symbol='BTCUSDT', side='LONG', entry=100, sl=95, targets=[110], order_type='STOP_MARKET')
     request = types.SimpleNamespace(headers={'X-TV-Secret': 'x-secret'})

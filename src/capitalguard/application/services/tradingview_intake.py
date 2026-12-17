@@ -39,12 +39,16 @@ def stage_draft(session, actor_id, terms, *, event_id=None):
     if prior is not None:
         if prior.request_hash != request_hash:
             raise TradingViewDraftError('Draft event already recorded with different terms')
-        return ref
+        if prior.status == 'DRAFT':
+            return ref, 'PENDING_ANALYST_REVIEW'
+        if prior.status == 'CONSUMED':
+            return ref, 'CONSUMED'
+        raise TradingViewDraftError('Draft event has no recognized state')
     session.add(WebCommandAudit(idempotency_key=ref, command_type=COMMAND, actor_user_id=actor_id,
                                 target_type='TRADINGVIEW_INTAKE', target_id=0, request_hash=request_hash,
                                 status='DRAFT', response_json={'terms': terms}))
     session.flush()
-    return ref
+    return ref, 'PENDING_ANALYST_REVIEW'
 
 
 def list_pending_drafts(session, actor_id):

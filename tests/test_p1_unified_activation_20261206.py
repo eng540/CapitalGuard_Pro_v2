@@ -234,6 +234,9 @@ async def test_tradingview_stages_only_then_human_review_activates_once(registry
         await ch._save_reviewed_draft(svc, str(analyst.telegram_user_id), s2, draft)
     assert s2.query(Recommendation).count() == 1
     assert not list_pending_drafts(s2, analyst.id)
+    redelivery = await tv.tradingview_webhook(payload, request)
+    assert redelivery == {**receipt, 'status': 'CONSUMED'}
+    assert s2.query(Recommendation).count() == 1
 
 
 
@@ -556,3 +559,26 @@ async def test_tradingview_numeric_market_is_explicitly_rejected_before_any_effe
     assert not s.query(PublicationDelivery).count()
     svc.schedule_activation_after_commit.assert_not_called()
     announced.assert_not_awaited()
+
+
+@pytest.mark.parametrize(('field','value','message'), [
+    ('symbol', '   ', 'symbol'),
+    ('targets', [], 'At least one target'),
+])
+async def test_tradingview_requires_symbol_and_targets_before_any_draft(registry, monkeypatch, field, value, message):
+    from fastapi import HTTPException
+    from capitalguard.infrastructure.db.models import WebCommandAudit
+    import capitalguard.interfaces.webhook.tradingview as tv
+
+    s = registry()
+    analyst, _ = _analyst(s, 880109)
+    monkeypatch.setattr(tv, 'TRADINGVIEW_ANALYST_TELEGRAM_ID', analyst.telegram_user_id)
+    monkeypatch.setattr(tv.settings, 'TV_WEBHOOK_SECRET', 'isolated-test-key')
+    fields = dict(symbol='BTCUSDT', side='LONG', entry=Decimal('100'), sl=Decimal('95'), targets=[Decimal('110')])
+    fields[field] = value
+    request = types.SimpleNamespace(headers={'X-TV-Secret': 'isolated-test-key'})
+    with pytest.raises(HTTPException) as denied:
+        await tv.tradingview_webhook(tv.TVSignal(**fields), request)
+    assert denied.value.status_code == 400 and message in denied.value.detail
+    assert not s.query(WebCommandAudit).count()
+    assert not s.query(Recommendation).count() and not s.query(PublicationDelivery).count()
