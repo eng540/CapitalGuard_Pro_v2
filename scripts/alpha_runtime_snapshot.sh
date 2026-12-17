@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BASE_URL="${CAPITALGUARD_BASE_URL:-https://capitalguardprov2-production-b4ea.up.railway.app}"
+BASE_URL="${CAPITALGUARD_BASE_URL:-}"
+BASE_URL="${BASE_URL%/}"
+case "$BASE_URL" in
+  https://?*|http://?*) ;;
+  *) echo "Set CAPITALGUARD_BASE_URL to the intended Core service's HTTP(S) URL." >&2; exit 2 ;;
+esac
 OUTPUT_DIR="${ALPHA_SNAPSHOT_DIR:-/tmp/capitalguard-alpha-snapshots}"
 mkdir -p "$OUTPUT_DIR"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 OUT="$OUTPUT_DIR/alpha_snapshot_${STAMP}.md"
 
-health="$(curl -fsS --max-time 20 "$BASE_URL/health")"
-metrics="$(curl -fsS --max-time 20 "$BASE_URL/metrics")"
+health="$(curl -fsS --max-time 20 -- "$BASE_URL/health")"
+metrics="$(curl -fsS --max-time 20 -- "$BASE_URL/metrics")"
 
 {
   echo "# CapitalGuard Alpha Runtime Snapshot"
