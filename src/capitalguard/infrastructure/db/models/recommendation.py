@@ -99,7 +99,10 @@ class Recommendation(Base):
 
     analyst = relationship("User", back_populates="created_recommendations")
     channel = relationship("Channel", back_populates="recommendations")
-    events = relationship("RecommendationEvent", back_populates="recommendation", cascade="all, delete-orphan", lazy="selectin")
+    events = relationship(
+        "RecommendationEvent", back_populates="recommendation", cascade="all, delete-orphan", lazy="selectin",
+        order_by=lambda: (RecommendationEvent.event_timestamp, RecommendationEvent.id),
+    )
     user_trades = relationship("UserTrade", back_populates="source_recommendation")
     published_messages = relationship("PublishedMessage", back_populates="recommendation", cascade="all, delete-orphan")
     publication_deliveries = relationship("PublicationDelivery", back_populates="recommendation", cascade="all, delete-orphan")
