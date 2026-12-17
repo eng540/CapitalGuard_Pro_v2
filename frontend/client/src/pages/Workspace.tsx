@@ -32,7 +32,7 @@ function displayMetric(value: unknown, suffix = "") {
 }
 
 function positionMarketCells({ price, pnl }: { price: number | null | undefined; pnl: number }) {
-  const hasPrice = typeof price === "number" && Number.isFinite(price);
+  const hasPrice = typeof price === "number" && Number.isFinite(price) && price > 0;
   // Core's legacy numeric zero is a placeholder when no price was available.
   const measuredPnl = hasPrice && Number.isFinite(pnl) ? pnl : null;
   const tone = measuredPnl == null || measuredPnl === 0 ? "text-muted-foreground" : measuredPnl > 0 ? "text-emerald-300" : "text-rose-300";

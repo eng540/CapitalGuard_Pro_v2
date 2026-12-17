@@ -111,10 +111,12 @@ describe("Workspace R4.1 live read model", () => {
       { price: undefined, pnl: 0, display: "غير متاح", tone: "text-muted-foreground" },
       { price: Infinity, pnl: 0, display: "غير متاح", tone: "text-muted-foreground" },
       { price: NaN, pnl: 0, display: "غير متاح", tone: "text-muted-foreground" },
-      { price: 70000, pnl: 0, display: "0.00%", tone: "text-muted-foreground" },
-      { price: 70500, pnl: 0.71, display: "+0.71%", tone: "text-emerald-300" },
-      { price: 69500, pnl: -0.71, display: "-0.71%", tone: "text-rose-300" },
-      { price: 70000, pnl: Infinity, display: "غير متاح", tone: "text-muted-foreground" },
+      { price: 0, pnl: -100, display: "غير متاح", tone: "text-muted-foreground" },
+      { price: -1, pnl: -100.01, display: "غير متاح", tone: "text-muted-foreground" },
+      { price: 70000, priceDisplay: "70000", pnl: 0, display: "0.00%", tone: "text-muted-foreground" },
+      { price: 70500, priceDisplay: "70500", pnl: 0.71, display: "+0.71%", tone: "text-emerald-300" },
+      { price: 69500, priceDisplay: "69500", pnl: -0.71, display: "-0.71%", tone: "text-rose-300" },
+      { price: 70000, priceDisplay: "70000", pnl: Infinity, display: "غير متاح", tone: "text-muted-foreground" },
     ];
     data.portfolio = { open_position_count: cases.length, positions: cases.map(({ price, pnl }, i) => ({ ...base, id: 100 + i, live_price: price, pnl_live_pct: pnl })) };
     queryState.isError = stale;
@@ -127,7 +129,7 @@ describe("Workspace R4.1 live read model", () => {
       const cells = within(row).getAllByRole("cell");
       const price = cells[3];
       const pnl = cells[7];
-      expect(price.textContent).toBe(Number.isFinite(cases[i].price) ? String(cases[i].price) : "غير متاح");
+      expect(price.textContent).toBe(cases[i].priceDisplay ?? "غير متاح");
       expect(pnl.textContent?.trim()).toBe(cases[i].display);
       expect(pnl.classList.contains(cases[i].tone)).toBe(true);
     });
