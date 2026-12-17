@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from sqlalchemy.orm import Session
 
 from capitalguard.application.services.lifecycle_service import LifecycleService
 from capitalguard.application.services import publication_outbox_service as _outbox
@@ -90,30 +91,55 @@ def test_notify_user_trade_update_failure_logs_type_only(caplog):
 
 
 @pytest.mark.asyncio
-async def test_channel_reply_failure_logs_durable_safe_state(registry, caplog):
+async def test_channel_reply_failure_logs_durable_safe_state(registry, db_engine, monkeypatch, caplog):
     repo = RecommendationRepository()
     notifier = SimpleNamespace(post_notification_reply=AsyncMock(side_effect=KeyError(SECRET)))
     service = _outbox.PublicationOutboxService(repo, notifier)
-    with registry() as setup:
-        rec = _recommendation(setup)
-        rid = rec.id
-        setup.add(PublishedMessage(recommendation_id=rid, telegram_channel_id=-1001, telegram_message_id=501))
-        create, = service.enqueue_create_deliveries(setup, rid, [-1001])
-        create.status, create.telegram_message_id = 'SENT', 501
-        delivery, = service.enqueue_operation(setup, rid, [-1001], 'REPLY', 'event:1', {'text': 'hi'})
-        did = delivery.id
-        setup.commit()
-    result = await service._deliver_one(did, service._load_delivery_entity(rid))
-    assert result['item']['error'] == 'LIVE_LIFECYCLE_REPLY_UNCONFIRMED'
-    with registry() as inspector:
-        saved = inspector.get(PublicationDelivery, did)
-        assert (saved.status, saved.last_error, saved.attempts, saved.sent_at) == (
-            'FAILED', 'LIVE_LIFECYCLE_REPLY_UNCONFIRMED', 1, None)
-    _assert_clean(caplog, 'LIVE_LIFECYCLE_REPLY_UNCONFIRMED')
-    restarted = _outbox.PublicationOutboxService(repo, notifier)
-    assert await restarted.process_due_once() == 0
-    assert (await restarted._deliver_one(did, restarted._load_delivery_entity(rid),
-                                         allow_failed_retry=True))['bucket'] == 'skipped'
+    # Reserve a separate physical connection before either setup or the worker writes.
+    # Do not start its read transaction until those writer scopes have exited.
+    with db_engine.connect() as read_connection:
+        independent_dbapi = read_connection.connection.dbapi_connection
+        with registry() as setup:
+            assert setup.connection().connection.dbapi_connection is not independent_dbapi
+            rec = _recommendation(setup)
+            rid = rec.id
+            setup.add(PublishedMessage(recommendation_id=rid, telegram_channel_id=-1001, telegram_message_id=501))
+            create, = service.enqueue_create_deliveries(setup, rid, [-1001])
+            create.status, create.telegram_message_id = 'SENT', 501
+            delivery, = service.enqueue_operation(setup, rid, [-1001], 'REPLY', 'event:1', {'text': 'hi'})
+            did = delivery.id
+            setup.commit()
+        worker_sessions = []
+        worker_connections = []
+        real_scope = _outbox.session_scope
+
+        @contextlib.contextmanager
+        def observe_real_worker_scope():
+            with real_scope() as worker_session:
+                worker_sessions.append(worker_session)
+                worker_connections.append(worker_session.connection().connection.dbapi_connection)
+                yield worker_session
+
+        monkeypatch.setattr(_outbox, 'session_scope', observe_real_worker_scope)
+        result = await service._deliver_one(did, service._load_delivery_entity(rid))
+        assert result['item']['error'] == 'LIVE_LIFECYCLE_REPLY_UNCONFIRMED'
+        assert worker_connections and all(conn is not independent_dbapi for conn in worker_connections)
+        expected_terminal = ('FAILED', 'LIVE_LIFECYCLE_REPLY_UNCONFIRMED', 1, None)
+        with Session(bind=read_connection, autoflush=False) as inspector:
+            assert all(inspector is not other for other in [setup, *worker_sessions])
+            assert not inspector.in_transaction()
+            saved = inspector.get(PublicationDelivery, did)
+            assert (saved.status, saved.last_error, saved.attempts, saved.sent_at) == expected_terminal
+        _assert_clean(caplog, 'LIVE_LIFECYCLE_REPLY_UNCONFIRMED')
+        restarted = _outbox.PublicationOutboxService(repo, notifier)
+        assert await restarted.process_due_once() == 0
+        assert (await restarted._deliver_one(did, restarted._load_delivery_entity(rid),
+                                             allow_failed_retry=True))['bucket'] == 'skipped'
+        with Session(bind=read_connection, autoflush=False) as inspector:
+            assert all(inspector is not other for other in [setup, *worker_sessions])
+            assert all(conn is not independent_dbapi for conn in worker_connections)
+            saved = inspector.get(PublicationDelivery, did)
+            assert (saved.status, saved.last_error, saved.attempts, saved.sent_at) == expected_terminal
     notifier.post_notification_reply.assert_awaited_once_with(-1001, 501, 'hi', require_reply=True)
 
 
