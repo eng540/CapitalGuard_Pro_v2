@@ -69,7 +69,7 @@
         <!-- Header -->
         <div class="header">
             <div class="pair" id="asset">BTC/USDT</div>
-            <div class="badge" id="side">LONG 20x</div>
+            <div class="badge" id="side"></div>
         </div>
 
         <!-- Main PnL -->
@@ -147,7 +147,9 @@
             // 1. Header & PnL
             document.getElementById('asset').innerText = signalData.asset;
             const sideEl = document.getElementById('side');
-            sideEl.innerText = `${signalData.side} ${signalData.leverage || '20x'}`;
+            const rawLev = signalData.leverage;
+            const levNum = typeof rawLev === 'number' ? rawLev : parseInt(String(rawLev ?? '').replace(/[^0-9]/g, ''), 10);
+            sideEl.innerText = signalData.side + (Number.isFinite(levNum) && levNum > 0 ? ` ${levNum}x` : '');
             sideEl.className = `badge ${signalData.side.toLowerCase()}`;
 
             const pnl = parseFloat(signalData.pnl);

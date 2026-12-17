@@ -81,7 +81,7 @@ class WebAppSignal(BaseModel):
     stop_loss: float
     targets_raw: str
     notes: Optional[str] = None
-    leverage: Optional[str] = "20"
+    leverage: Optional[str] = None  # no silent default: Futures only, explicit integer 1..125, else none
     channel_ids: List[int] = []
 
 
@@ -461,7 +461,7 @@ async def get_analyst_channels(initData: str):
             return {"ok": True, "channels": [{"id": ch.telegram_channel_id, "title": ch.title, "is_active": ch.is_active} for ch in channels]}
     except Exception as e:
         log.error("Analyst Channels Error (%s)", type(e).__name__)
-        return {"ok": False, "error": f"Internal error ({type(e).__name__})"}
+        return {"ok": False, "error": "Unable to load this data now"}
 
 
 @router.get("/recommendations/channels")
@@ -610,7 +610,8 @@ async def preview_recommendation_webapp(payload: WebAppSignal, request: Request)
                 entry=Decimal(str(payload.entry)),
                 stop_loss=Decimal(str(payload.stop_loss)),
                 targets=targets,
-                notes=f"Lev: {payload.leverage}x | {payload.notes or ''}".strip(),
+                notes=(payload.notes or '').strip(),
+                **({"leverage_x": _lx} if (_lx := _web_leverage_x(payload)) is not None else {}),
                 target_channel_ids={int(channel_id) for channel_id in (payload.channel_ids or [])},
             )
         return {"ok": True, "preview": preview}
@@ -645,7 +646,8 @@ async def confirm_recommendation_webapp(payload: AnalystRecommendationConfirm, r
             "entry": Decimal(str(payload.entry)),
             "stop_loss": Decimal(str(payload.stop_loss)),
             "targets": targets,
-            "notes": f"Lev: {payload.leverage}x | {payload.notes or ''}".strip(),
+            "notes": (payload.notes or '').strip(),
+            **({"leverage_x": _lx} if (_lx := _web_leverage_x(payload)) is not None else {}),
             "target_channel_ids": {int(channel_id) for channel_id in (payload.channel_ids or [])},
         }
         reviewed_market_entry = getattr(payload, "reviewed_market_entry", None)
@@ -671,6 +673,26 @@ async def confirm_recommendation_webapp(payload: AnalystRecommendationConfirm, r
         return {"ok": False, "error": {"code": "INTERNAL_ERROR", "message": "Unable to confirm recommendation"}}
 
 
+def _display_leverage(item) -> Optional[int]:
+    """Leverage shown to a reader: only the stored explicit leverage of a Futures record. Spot and
+    records without one carry none - never a placeholder."""
+    raw_market = getattr(item, "market", "")
+    market = str(getattr(raw_market, "value", raw_market) or "").strip().upper()
+    value = getattr(item, "leverage_x", None)
+    return value if market == "FUTURES" and isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _web_leverage_x(payload) -> Optional[int]:
+    """The explicit leverage the analyst typed, validated by the Core rule (integer 1..125, Futures
+    only; Spot carries none). An absent value stays absent: the Web path never invents one and no
+    longer writes a fabricated 'Lev: 20x' note."""
+    raw = getattr(payload, "leverage", None)
+    if raw is None or not str(raw).strip():
+        return None
+    from capitalguard.application.services.creation_service import _validate_leverage_x
+    return _validate_leverage_x(str(raw).strip(), payload.market)
+
+
 def _web_recommendation_from_payload(payload: WebAppSignal) -> dict:
     """Convert either Web create payload into the one canonical command payload."""
     targets = _submitted_web_targets(payload.targets_raw)
@@ -684,7 +706,8 @@ def _web_recommendation_from_payload(payload: WebAppSignal) -> dict:
         "entry": Decimal(str(payload.entry)),
         "stop_loss": Decimal(str(payload.stop_loss)),
         "targets": targets,
-        "notes": f"Lev: {payload.leverage}x | {payload.notes or ''}".strip(),
+        "notes": (payload.notes or '').strip(),
+        **({"leverage_x": _lx} if (_lx := _web_leverage_x(payload)) is not None else {}),
         "target_channel_ids": {
             int(channel_id) for channel_id in (payload.channel_ids or [])
         },
@@ -794,13 +817,13 @@ async def get_user_portfolio(initData: str, request: Request):
                     "live_price": live, "pnl_live": pnl,
                     "unified_status": getattr(i, 'unified_status', 'WATCHLIST'),
                     "is_user_trade": getattr(i, 'is_user_trade', False),
-                    "leverage": getattr(i, 'leverage', "20x"), 
+                    "leverage": _display_leverage(i),
                     "targets": targets_ui
                 })
             return {"ok": True, "portfolio": {"items": out_items}}
     except Exception as e:
         log.error("Portfolio Error (%s)", type(e).__name__)
-        return {"ok": False, "error": f"Internal error ({type(e).__name__})"}
+        return {"ok": False, "error": "Unable to load this data now"}
 
 
 @router.get("/read-models/trader/{telegram_id}")
@@ -1565,7 +1588,7 @@ async def get_user_performance(initData: str, request: Request):
             return {"ok": "error" not in report, "report": report}
     except Exception as e:
         log.error("Performance Error (%s)", type(e).__name__)
-        return {"ok": False, "error": f"Internal error ({type(e).__name__})"}
+        return {"ok": False, "error": "Unable to load this data now"}
 
 
 @router.get("/funnel")
@@ -1584,7 +1607,7 @@ async def get_user_funnel(initData: str, request: Request):
             return {"ok": "error" not in metrics, "metrics": metrics}
     except Exception as e:
         log.error("Funnel Error (%s)", type(e).__name__)
-        return {"ok": False, "error": f"Internal error ({type(e).__name__})"}
+        return {"ok": False, "error": "Unable to load this data now"}
 
 
 @router.post("/action", status_code=410)
@@ -1800,7 +1823,7 @@ async def get_signal_details(rec_id: int, request: Request):
                 "stop_loss": float(_to_decimal(rec.stop_loss.value)),
                 "live_price": live_price,
                 "pnl": pnl,
-                "leverage": "20x", # Placeholder or parse from notes
+                "leverage": _display_leverage(rec),
                 "status": rec.status.value,
                 "targets": targets_ui,
                 "events": timeline[-5:] # Last 5 events
@@ -1810,6 +1833,6 @@ async def get_signal_details(rec_id: int, request: Request):
 
     except Exception as e:
         log.error("Signal Detail Error (%s)", type(e).__name__)
-        return {"ok": False, "error": f"Internal error ({type(e).__name__})"}
+        return {"ok": False, "error": "Unable to load this data now"}
 
 #--- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/interfaces/api/routers/webapp.py ---

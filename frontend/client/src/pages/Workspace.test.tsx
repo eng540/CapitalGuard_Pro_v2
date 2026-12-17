@@ -10,7 +10,7 @@ vi.mock("@/components/CoreConnectionStatus", () => ({ default: () => <div>Core c
 vi.mock("@/components/LiveSignalStatus", () => ({ default: () => <div>Signals live</div> }));
 vi.mock("@/components/finance-ui", () => ({
   KpiCard: ({ label, value, change }: { label: string; value: string; change?: string }) => <div>{label}: {value} · {change}</div>,
-  SectionTitle: ({ title }: { title: string }) => <h2>{title}</h2>,
+  SectionTitle: ({ eyebrow, title }: { eyebrow?: string; title: string }) => <h2>{eyebrow ? <span>{eyebrow}</span> : null}<span>{title}</span></h2>,
   StatusPill: ({ value }: { value: string }) => <span>{value}</span>,
 }));
 vi.mock("@/lib/trpc", () => ({
@@ -61,6 +61,75 @@ describe("Workspace R4.1 live read model", () => {
     expect(screen.getAllByText("UT-42").length).toBeGreaterThan(0);
     expect(screen.getAllByText("BTCUSDT").length).toBeGreaterThan(0);
     expect(screen.queryByText("إجمالي القيمة")).toBeNull();
+  });
+
+  it("an unsuccessful Core reply is a load failure, never an empty portfolio", () => {
+    queryState = { isLoading: false, isError: false, data: { ok: false, error: { code: "INTERNAL_ERROR" } } };
+    render(<Workspace />);
+    expect(screen.getByText("تعذر تحميل القراءة الحية")).toBeTruthy();
+    expect(screen.queryByText("مراكز مفتوحة: 0 · من Core الآن")).toBeNull();
+  });
+
+  it("a failed refresh with cached data is labelled stale, not a silent success", () => {
+    queryState = { ...queryState, isError: true };  // react-query keeps the last successful data on a failed refetch
+    render(<Workspace />);
+    expect(screen.getByText("تعذر تحميل القراءة الحية")).toBeTruthy();
+    expect(screen.getAllByText(/من آخر قراءة ناجحة وقد تكون قديمة/).length).toBeGreaterThan(0);
+    expect(screen.queryByText(/لم تُعرض أي بيانات بديلة\. تحقق/)).toBeNull();
+    // stale chrome: nothing on the page may imply the numbers are current
+    expect(screen.queryByText("محفظتي الحية")).toBeNull();
+    expect(screen.getByText("محفظتي · آخر قراءة ناجحة")).toBeTruthy();
+    expect(screen.queryByText(/من Core الآن/)).toBeNull();
+    expect(screen.getAllByText(/من آخر قراءة ناجحة/).length).toBeGreaterThan(0);
+    expect(screen.queryByText("المراكز الشخصية الحية")).toBeNull();
+    // the read-model badge must not claim CORE LIVE on a stale snapshot
+    expect(screen.queryByText("CORE LIVE")).toBeNull();
+    expect(screen.getByText("CORE_STALE")).toBeTruthy();
+    // snapshot-fed live labels must not survive staleness
+    expect(screen.queryByText("السعر الحي")).toBeNull();
+    expect(screen.getByText("السعر (آخر قراءة ناجحة)")).toBeTruthy();
+    expect(screen.queryByText("PnL حي")).toBeNull();
+    expect(screen.getByText("PnL (آخر قراءة ناجحة)")).toBeTruthy();
+    expect(screen.queryByText(/Live Recommendations/)).toBeNull();
+    expect(screen.getByText(/Last successful read/)).toBeTruthy();
+    // recommendations-fed panels keep their own fresh wording (the recs query succeeded)
+    expect(screen.getAllByText(/الآن/).length).toBeGreaterThan(0);
+  });
+
+  it("a cached empty portfolio after a failed refetch never reads as a live success", () => {
+    queryState = { isLoading: false, isError: true, data: { ...(queryState.data as object), portfolio: { open_position_count: 0, positions: [] } } };
+    recommendationsState = { isLoading: false, isError: false, data: { items: [] } };
+    render(<Workspace />);
+    expect(screen.getByText("تعذر تحميل القراءة الحية")).toBeTruthy();
+    expect(screen.queryByText("لا توجد مراكز مفتوحة في قراءة Core الحالية.")).toBeNull();
+    expect(screen.getByText("لا توجد مراكز مفتوحة في آخر قراءة ناجحة.")).toBeTruthy();
+    expect(screen.getByText("لا توجد أحداث متاحة في قراءة Core الحالية.")).toBeTruthy();  // events are recs-fed and the recs read is fresh
+    expect(screen.getByText("لا توجد توصيات مفعلة في آخر قراءة ناجحة.")).toBeTruthy();  // positions-linked section is snapshot-fed
+    expect(screen.queryByText("محفظتي الحية")).toBeNull();
+  });
+
+  it("a fresh successful read keeps the current-data wording", () => {
+    render(<Workspace />);
+    expect(screen.getByText("محفظتي الحية")).toBeTruthy();
+    expect(screen.getAllByText(/من Core الآن/).length).toBeGreaterThan(0);
+    expect(screen.getByText("المراكز الشخصية الحية")).toBeTruthy();
+    expect(screen.getByText("CORE_LIVE")).toBeTruthy();
+    expect(screen.getByText("السعر الحي")).toBeTruthy();
+    expect(screen.getByText("PnL حي")).toBeTruthy();
+    expect(screen.getByText(/Live Recommendations/)).toBeTruthy();
+  });
+
+  it("dependent trader panels never read as empty while loading or failed", () => {
+    recommendationsState = { isLoading: true, isError: false, data: undefined };
+    const { unmount } = render(<Workspace />);
+    expect(screen.queryByText("لا توجد حالياً سجلات مفتوحة أو معلقة تحتاج متابعة.")).toBeNull();
+    expect(screen.queryByText("لا توجد أحداث متاحة في قراءة Core الحالية.")).toBeNull();
+    expect(screen.getAllByText("جارٍ تحميل حالات المتداول…").length).toBeGreaterThan(0);
+    unmount();
+    recommendationsState = { isLoading: false, isError: true, data: undefined };
+    render(<Workspace />);
+    expect(screen.queryByText("لا توجد حالياً سجلات مفتوحة أو معلقة تحتاج متابعة.")).toBeNull();
+    expect(screen.getAllByText("تعذر تحميل حالات المتداول الآن.").length).toBeGreaterThan(0);
   });
 
   it("renders an explicit empty state when Core reports no open positions", () => {
