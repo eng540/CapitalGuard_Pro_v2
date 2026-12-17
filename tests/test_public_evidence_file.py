@@ -5,6 +5,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
+from capitalguard.infrastructure.db.models import Recommendation
 from capitalguard.infrastructure.db.models.channel_catalog import ChannelCatalog
 from capitalguard.interfaces.api.routers import public_evidence as api
 from tests.test_stage_e2_analyst_dossier import _publish, _rec, _user
@@ -74,10 +75,22 @@ async def test_account_free_complete_public_channel_and_analyst_files(db_session
         for path in (base + private.analyst_code, base + analyst.analyst_code + '/channels/NOT-APPROVED'):
             assert (await client.get(path)).json() == denied.json()
 
-        for n in range(8):
+        for n in range(27):
             _publish(db, _rec(db, analyst, f'FIXTURE-{n}'), -667001, n+100)
-        sufficient = (await client.get(base + analyst.analyst_code + '/channels/OPEN-A')).json()['performance']
-        assert (sufficient['denominator'], sufficient['losses'], sufficient['win_rate_pct']) == (10, 1, '90.00')
+        channel_path = base + analyst.analyst_code + '/channels/OPEN-A'
+        analyst_path = base + analyst.analyst_code
+        small = (await client.get(channel_path)).json()['performance']
+        assert (small['denominator'], small['losses'], small['win_rate_pct']) == (29, 1, None)
+        assert small['public_minimum'] == 30 and small['sample_status'] == 'INSUFFICIENT_SAMPLE_NO_VERDICT'
+        monkeypatch.setattr(api.settings, 'PUBLIC_EVIDENCE_FILE_APPROVALS', {analyst.analyst_code:['OPEN-A']})
+        assert (await client.get(analyst_path)).json()['performance'] == small
+        monkeypatch.setattr(api.settings, 'PUBLIC_EVIDENCE_FILE_APPROVALS', {analyst.analyst_code:['OPEN-A','OPEN-B']})
+        _publish(db, db.query(Recommendation).filter_by(public_ref='REC-ONLY-B').one(), -667001, 200)
+        for path in (channel_path, analyst_path):
+            sufficient = (await client.get(path)).json()['performance']
+            assert sufficient['denominator'] >= 30 and sufficient['losses'] == 1
+            assert sufficient['sample_status'] == 'RATIO_AVAILABLE'
+            assert sufficient['public_minimum'] == 30 and sufficient['win_rate_pct'] == '96.67'
         analyst.analyst_profile.is_public = False
         db.flush()
         assert (await client.get(base + analyst.analyst_code)).json() == denied.json()

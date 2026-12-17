@@ -6,7 +6,7 @@ from sqlalchemy import exists, select
 
 from capitalguard.application.services.authorized_analyst_dossier import _actual_publication
 from capitalguard.application.services.summary_contract import (
-    BUCKET_CLOSED_MANUAL, BUCKET_CLOSED_STOP, BUCKET_CLOSED_TARGETS, DEFAULT_MIN_SAMPLE,
+    BUCKET_CLOSED_MANUAL, BUCKET_CLOSED_STOP, BUCKET_CLOSED_TARGETS,
     analyst_record_scope, summarize_records,
 )
 from capitalguard.domain.scalar_crossing import scalar_event_clock
@@ -15,6 +15,7 @@ from capitalguard.infrastructure.db.models.channel_catalog import ChannelCatalog
 
 CODE = re.compile(r'[A-Z0-9-]{1,40}', re.ASCII)
 MAX_COMPLETE_ROWS = 1000
+PUBLIC_MIN_MEASURABLE = 30
 
 
 class PublicFileTooLarge(Exception):
@@ -92,13 +93,13 @@ def public_evidence_file(session, *, analyst_code, channel_code, approved, creat
                      'result_unavailable_reason': reason,
                      'price_source_status': 'POINT_SOURCE_RECORDED' if sources else 'NO_STORED_POINT_SOURCE',
                      'lifecycle_price_sources': sources})
-    enough = denominator >= DEFAULT_MIN_SAMPLE
+    enough = denominator >= PUBLIC_MIN_MEASURABLE
     return {'contract': 'public_evidence_file_v1', 'method': result['contract'], 'scope': scope,
             'analyst': {'code': analyst_code, 'public_name': subject.public_name},
             'performance': {'received': result['inputs']['received'], 'denominator': denominator,
                             'denominator_basis': 'MEASURABLE_CLOSED_RECORDS', 'exclusions': exclusions,
                             'wins': measured['win'], 'losses': measured['loss'], 'ties': measured['breakeven'],
-                            'basis_mix': measured['basis_mix'], 'public_minimum': DEFAULT_MIN_SAMPLE,
+                            'basis_mix': measured['basis_mix'], 'public_minimum': PUBLIC_MIN_MEASURABLE,
                             'sample_status': 'RATIO_AVAILABLE' if enough else 'INSUFFICIENT_SAMPLE_NO_VERDICT',
                             'win_rate_pct': (format(measured['win_rate_pct'], '.2f') if enough else None)},
             'limits': ['MODEL_PRICE_OUTCOMES_NOT_EXECUTED_FILLS_OR_CAPITAL_RETURN',
