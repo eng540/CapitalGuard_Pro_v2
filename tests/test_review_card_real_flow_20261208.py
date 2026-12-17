@@ -2,6 +2,8 @@
 (Application.process_update), with and without the Redis-style persistence the live app uses. A failed card edit must alert
 the user instead of leaving a button that looks dead."""
 import asyncio
+from contextlib import nullcontext
+from types import SimpleNamespace
 import os
 import sys
 from datetime import datetime, timezone
@@ -15,6 +17,8 @@ from telegram.ext import Application, ExtBot
 
 sys.path.insert(0, os.path.dirname(__file__))
 import test_forward_text_draft_card_20261208 as base  # noqa: E402  (reuses its DB/auth wiring)
+from capitalguard.config import settings  # noqa: E402
+from capitalguard.infrastructure.market.card_quotes import CardObservedQuote  # noqa: E402
 from capitalguard.domain.entities import UserType  # noqa: E402
 from capitalguard.interfaces.api.main import RedisPersistence  # noqa: E402
 from capitalguard.interfaces.telegram import conversation_handlers as ch  # noqa: E402
@@ -61,7 +65,12 @@ def _run(monkeypatch, db_session, persist, action, edit_fails=False, jq=False, v
     monkeypatch.setattr(ExtBot, "_post", lambda self, endpoint, data=None, *a, **k: post(self, endpoint, data))
     creator = ch.CreationService.__new__(ch.CreationService)
     price_service = type("S", (), {"get_cached_price": AsyncMock(return_value=47000.0)})()
+    creator.price_service = price_service
+    creator.alert_service = SimpleNamespace(observed_card_quote=lambda asset, market: CardObservedQuote(
+        asset, market, 'BINANCE_WS', Decimal('47000'), datetime.now(timezone.utc)))
     monkeypatch.setattr(ch, "get_service", lambda c, n, t: creator if n == "creation_service" else price_service)
+    monkeypatch.setattr(ch, 'independent_read_session', lambda: nullcontext(db_session))
+    monkeypatch.setattr(settings, 'API_KEY', 'isolated-real-flow-signing-fixture')
 
     def cb(app, i, data):
         m = Message(message_id=99, date=now, chat=Chat(id=555, type="private"), from_user=User(id=1, first_name="b", is_bot=True))
@@ -92,6 +101,17 @@ def _run(monkeypatch, db_session, persist, action, edit_fails=False, jq=False, v
                 assert [endpoint for endpoint, _ in calls].count("editMessageText") == 1
                 assert "rec_creation_draft" not in app.user_data[555]
             await app.process_update(cb(app, 2, f"txtrec:ok:{preview['pid']}"))
+            if via_editor:
+                # The editor chooses a type; it must not silently grant entry bounds. Use the
+                # real market-prices conversation message to approve both explicit decimals.
+                assert 'token' not in app.user_data[555][ch.DRAFT_KEY]
+                band_terms = Message(message_id=101, date=now, chat=Chat(id=555, type='private'),
+                                     from_user=User(id=555, first_name='T', is_bot=False),
+                                     text='46000 46990 47010 48000@100')
+                band_terms.set_bot(app.bot)
+                await app.process_update(Update(update_id=22, message=band_terms))
+                signed = app.user_data[555][ch.DRAFT_KEY][ch._MARKET_REVIEW_KEY]
+                assert signed['preview']['entry'] == '47000' and signed['preview']['market_entry_band'] == {'min':'46990','max':'47010'}
             token = app.user_data[555]["rec_creation_draft"]["token"][:12]
             calls.append(("MARK", "review"))
             await app.process_update(cb(app, 3, f"rec:{action}:{token}"))

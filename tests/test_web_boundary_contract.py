@@ -89,8 +89,7 @@ async def test_tradingview_valueerror_static_400_detail(monkeypatch, caplog):
         raise ValueError(SECRET)
 
     monkeypatch.setattr(tv, "session_scope", boom_scope)
-    payload = types.SimpleNamespace(symbol="BTCUSDT", side="long", market="Futures",
-                                    entry=1, stop_loss=1, targets=[])
+    payload = tv.TVSignal(symbol="BTCUSDT", side="long", market="Futures", entry=1, sl=1, targets=[])
     request = types.SimpleNamespace(headers={"X-TV-Secret": "x-secret"})
     with caplog.at_level(logging.DEBUG):
         with pytest.raises(HTTPException) as ei:

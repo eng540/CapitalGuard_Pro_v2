@@ -9,15 +9,15 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from capitalguard.config import settings
-from capitalguard.infrastructure.db.models import Recommendation, RecommendationEvent, WebCommandAudit
+from capitalguard.infrastructure.db.models import PublicationDelivery, Recommendation, RecommendationEvent, WebCommandAudit
 from capitalguard.infrastructure.market.card_quotes import CardObservedQuote
 from capitalguard.interfaces.telegram import conversation_handlers as ch
-from tests.test_p1_unified_activation_20261206 import _service, _analyst, registry  # noqa: F401
+from tests.test_p1_unified_activation_20261206 import _service, _analyst, _drain, registry  # noqa: F401
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('market', ['Spot','Futures'])
-@pytest.mark.parametrize('case', ['manual_market','limit','inside','outside','stale','no_venue','channel_changed','picker_review'])
+@pytest.mark.parametrize('case', ['manual_market','limit','inside','outside','stale','no_venue','channel_changed','picker_review','inside_activation'])
 async def test_chat_market_proof_and_manual_limit_remain_distinct(registry, monkeypatch, market, case):
     session = registry()
     actor, channel = _analyst(session)
@@ -28,7 +28,8 @@ async def test_chat_market_proof_and_manual_limit_remain_distinct(registry, monk
     monkeypatch.setattr(ch, 'handle_timeout', AsyncMock(return_value=False))
     svc.price_service.get_cached_price.return_value = None if case in ('manual_market','no_venue') else 104
     svc.price_service.get_timed_futures_quote = AsyncMock(return_value=None)
-    svc.schedule_activation_after_commit = Mock()
+    if case != "inside_activation":
+        svc.schedule_activation_after_commit = Mock()
     order_type = 'LIMIT' if case == 'limit' else 'MARKET'
     draft = {'asset':'BTCUSDT','market':market,'side':'LONG','order_type':order_type}
     user = SimpleNamespace(id=actor.telegram_user_id, is_bot=False)
@@ -81,5 +82,21 @@ async def test_chat_market_proof_and_manual_limit_remain_distinct(registry, monk
         assert event.event_data['confirmed_venue_price']=='104.01'
         assert event.event_data['confirmed_price_delta']=='0.01'
         assert session.query(WebCommandAudit).count()==1
-    svc.schedule_activation_after_commit.assert_called_once()
-    announced.assert_not_awaited()
+    if case == 'inside_activation':
+        assert rec.is_shadow is True
+        assert session.query(PublicationDelivery).filter_by(recommendation_id=rec.id).count() == 1
+        assert not getattr(svc, '_activation_tasks', ())
+        svc.alert_service.add_trigger_data.assert_not_awaited()
+        announced.assert_not_awaited()
+        rec_id = rec.id
+        session.commit()
+        assert await _drain(svc) == 1
+        session.expire_all()
+        assert session.get(Recommendation, rec_id).is_shadow is False
+        svc.alert_service.add_trigger_data.assert_awaited_once()
+        assert svc.alert_service.add_trigger_data.await_args.args[0]['id'] == rec_id
+        announced.assert_awaited_once_with('BTCUSDT', market)
+        svc.notifier.post_to_channel.assert_not_called()
+    else:
+        svc.schedule_activation_after_commit.assert_called_once()
+        announced.assert_not_awaited()
