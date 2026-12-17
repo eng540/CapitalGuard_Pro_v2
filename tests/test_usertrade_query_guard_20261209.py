@@ -19,10 +19,34 @@ POPULATION_MODULE = "capitalguard.infrastructure.db.performance_repository"
 POPULATION = "personal_performance_population"
 
 
+def _imported_exactly(tree, module, name):
+    return any(isinstance(node, ast.ImportFrom) and node.module == module
+               and any(alias.name == name and alias.asname is None for alias in node.names)
+               for node in tree.body)
+
+
+def _shape(expression):
+    return ast.dump(ast.parse(expression, mode="eval").body, include_attributes=False)
+
+
 def _verified_population(files):
-    # Recognize only the actual Core predicate, with is_personal as a required conjunction.
-    # An arbitrary same-named helper, a comment, or a bare call does not grant an exception.
+    # The shared predicate is allowed only when every exclusion is a required SQL conjunct.
+    # Runtime SQL fixtures separately prove the scalar helper excludes PLAN and that the
+    # same scoped rows are used for the denominator. Function names alone are not a guard.
     tree = ast.parse(files.get(POPULATION_FILE, ""))
+    if not all(_imported_exactly(tree, source, name) for source, name in (
+        ("sqlalchemy", "and_"), ("sqlalchemy", "or_"),
+        ("capitalguard.domain.native_spot_paper", "PAPER_REVISION_PREFIX"),
+        ("capitalguard.infrastructure.db.plan_projection", "scalar_user_trade_projection"),
+    )):
+        return False
+    required = {_shape(expr) for expr in (
+        "UserTrade.user_id == user_id",
+        "UserTrade.is_personal",
+        "scalar_user_trade_projection()",
+        "~UserTrade.source_recommendation.has(or_(Recommendation.is_shadow.is_(True), "
+        "Recommendation.native_acceptance_revision.startswith(PAPER_REVISION_PREFIX)))",
+    )}
     for fn in tree.body:
         if not isinstance(fn, ast.FunctionDef) or fn.name != POPULATION:
             continue
@@ -31,8 +55,7 @@ def _verified_population(files):
             return False
         call = ret.value
         return (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "and_"
-                and any(isinstance(n, ast.Attribute) and n.attr == "is_personal"
-                        and isinstance(n.value, ast.Name) and n.value.id == "UserTrade" for n in call.args))
+                and required <= {ast.dump(arg, include_attributes=False) for arg in call.args})
     return False
 
 
@@ -85,11 +108,8 @@ def unguarded_functions(root=ROOT, sources=None):
             continue
 
         tree = ast.parse(src)
-        has_population = valid_population and (rel == POPULATION_FILE or any(
-            isinstance(node, ast.ImportFrom) and node.module == POPULATION_MODULE
-            and any(alias.name == POPULATION and alias.asname is None for alias in node.names)
-            for node in tree.body
-        ))
+        has_population = valid_population and (rel == POPULATION_FILE
+            or _imported_exactly(tree, POPULATION_MODULE, POPULATION))
 
         def walk(node, prefix=""):
             for ch in ast.iter_child_nodes(node):
@@ -125,7 +145,16 @@ def test_the_scan_catches_a_new_unguarded_query_and_ignores_a_guarded_one():
 
 
 def test_shared_population_only_counts_for_the_canonical_positive_where_clause():
-    source = "def personal_performance_population(uid):\n    return and_(UserTrade.user_id == uid, UserTrade.is_personal)\n"
+    source = """
+from sqlalchemy import and_, or_
+from capitalguard.infrastructure.db.plan_projection import scalar_user_trade_projection
+from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX
+
+def personal_performance_population(user_id):
+    return and_(UserTrade.user_id == user_id, UserTrade.is_personal, scalar_user_trade_projection(),
+                ~UserTrade.source_recommendation.has(or_(Recommendation.is_shadow.is_(True),
+                    Recommendation.native_acceptance_revision.startswith(PAPER_REVISION_PREFIX))))
+"""
     imported = f"from {POPULATION_MODULE} import {POPULATION}\n"
     scoped = "def read(uid):\n    return select(UserTrade).where(personal_performance_population(uid))\n"
     assert unguarded_functions(sources={POPULATION_FILE: source, "scoped.py": imported + scoped}) == set()
@@ -136,6 +165,14 @@ def test_shared_population_only_counts_for_the_canonical_positive_where_clause()
         scoped.replace("where(personal_performance_population(uid))", "where(other_predicate(personal_performance_population(uid)))"),
     ):
         assert unguarded_functions(sources={POPULATION_FILE: source, "scoped.py": imported + candidate}) == {("scoped.py", "read")}
-    assert unguarded_functions(sources={POPULATION_FILE: source.replace("UserTrade.is_personal", "True"),
-                                        "scoped.py": imported + scoped}) == {("scoped.py", "read")}
+    for before, after in (
+        ("UserTrade.is_personal", "True"),
+        ("scalar_user_trade_projection(),", "True,"),
+        ("Recommendation.is_shadow.is_(True),", "False,"),
+        ("startswith(PAPER_REVISION_PREFIX)", "startswith('unknown:')"),
+        ("~UserTrade.source_recommendation.has", "UserTrade.source_recommendation.has"),
+        ("return and_(", "return or_("),
+    ):
+        assert unguarded_functions(sources={POPULATION_FILE: source.replace(before, after),
+                                            "scoped.py": imported + scoped}) == {("scoped.py", "read")}
     assert unguarded_functions(sources={POPULATION_FILE: source, "scoped.py": scoped}) == {("scoped.py", "read")}
