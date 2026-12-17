@@ -157,3 +157,51 @@ async def test_real_public_route_complete_day_feeds_offline_manifest(db_session,
         monkeypatch.setattr(svc, 'MAX_COMPLETE_ROWS', 1)
         too_many = await client.get(channel+'?day=2026-12-01')
         assert too_many.status_code == 503 and too_many.json() == {'detail':'COMPLETE_SCOPE_UNAVAILABLE'}
+
+
+def test_read_only_manifest_reproduction_binds_independent_digest_and_complete_source_set():
+    from scripts.daily_public_manifest import verify_manifest
+    approved = ARGS['approved_scopes']
+    reports = _reports()
+    manifest = canonical(build_manifest(**ARGS, reports=reports))
+    digest = hashlib.sha256(manifest).hexdigest()
+    opts = {**ARGS, 'reports':reports, 'expected_sha256':digest}
+    assert verify_manifest(manifest, **opts) == digest
+    assert verify_manifest(manifest, **{**opts, 'reports':reports[::-1]}) == digest
+    tampered = canonical({**json.loads(manifest), 'signature_status':'SIGNED', 'anchor_status':'ANCHORED'})
+    for payload, overrides in (
+        (manifest+b'\n', {}), (manifest, {'expected_sha256':'0'*64}),
+        (manifest, {'approved_scopes':approved[:1]}), (manifest, {'reports':reports[:1]}),
+        (manifest, {'day':'2026-12-16'}), (manifest, {'reports':[*reports, reports[0]]}),
+        (tampered, {'expected_sha256':hashlib.sha256(tampered).hexdigest()}),
+    ):
+        with pytest.raises(ValueError):
+            verify_manifest(payload, **{**opts, **overrides})
+    changed = deepcopy(reports)
+    changed[0]['records'][0]['result_pct'] = '-8.01'
+    with pytest.raises(ValueError):
+        verify_manifest(manifest, **{**opts, 'reports':changed})
+
+
+def test_verify_cli_is_read_only_and_does_not_claim_a_signature(monkeypatch, tmp_path, capsys):
+    import sys
+    from scripts.daily_public_manifest import main
+    reports = _reports()
+    expected = canonical(build_manifest(**ARGS, reports=reports))
+    digest = hashlib.sha256(expected).hexdigest()
+    paths = {name:tmp_path/name for name in ('manifest.json','approved.json','a.json','b.json')}
+    for name, data in zip(paths, (expected, canonical(ARGS['approved_scopes']), *map(canonical, reports))):
+        paths[name].write_bytes(data)
+    before = {path.name:path.read_bytes() for path in tmp_path.iterdir()}
+    argv = ['daily_public_manifest.py','--day',ARGS['day'],'--captured-at',ARGS['captured_at'],
+            '--approved-scopes',str(paths['approved.json']),'--evidence',str(paths['a.json']),str(paths['b.json']),
+            '--verify-manifest',str(paths['manifest.json']),'--expected-sha256']
+    monkeypatch.setattr(sys, 'argv', [*argv, digest])
+    main()
+    assert capsys.readouterr().out.strip() == f'VERIFIED_UNSIGNED_UNANCHORED {digest}'
+    monkeypatch.setattr(sys, 'argv', [*argv, '0'*64])
+    with pytest.raises(SystemExit) as result:
+        main()
+    assert result.value.code == 2
+    assert capsys.readouterr().out == ''
+    assert {path.name:path.read_bytes() for path in tmp_path.iterdir()} == before
