@@ -343,6 +343,8 @@ def _workspace_db_read(read):
     /ready. A waiting database connection must not block request admission.
     """
     parameters = signature(read)
+    if "request" not in parameters.parameters:
+        raise TypeError(f"{read.__name__} must declare FastAPI Request for workspace read isolation")
 
     @wraps(read)
     async def isolated(*args, **kwargs):
@@ -545,7 +547,7 @@ async def get_price(symbol: str, request: Request, response: Response, quote_sco
 
 @router.get("/channels")
 @_workspace_db_read
-def get_analyst_channels(initData: str):
+def get_analyst_channels(initData: str, request: Request):
     try:
         user_data = validate_telegram_data(initData, settings.TELEGRAM_BOT_TOKEN)
         with session_scope() as session:

@@ -1,7 +1,7 @@
 """Blocking Core workspace reads must leave lightweight health available."""
 import asyncio
 from contextlib import contextmanager
-from threading import Event, Timer
+from threading import Event, Timer, get_ident
 
 import httpx
 import pytest
@@ -132,3 +132,38 @@ async def test_concurrent_role_reads_leave_actual_ready_route_responsive(monkeyp
             backstop.cancel()
             assert [response.status_code for response in await asyncio.gather(*calls)] == [503] * len(calls)
     assert peak <= 4
+
+
+@pytest.mark.asyncio
+async def test_registered_legacy_channels_reads_only_verified_analyst_off_loop(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from capitalguard.domain.entities import UserType
+
+    root_thread = get_ident()
+    checked = []
+
+    def authenticate(data, _):
+        if data != "fixture-signed-envelope":
+            raise ValueError("unsigned fixture")
+        return {"id": 42}
+
+    def find_user(telegram_id):
+        checked.append((telegram_id, get_ident()))
+        return SimpleNamespace(id=7, telegram_user_id=42, is_active=True, user_type=UserType.ANALYST)
+
+    monkeypatch.setattr(webapp, "validate_telegram_data", authenticate)
+    monkeypatch.setattr(webapp, "session_scope", lambda: nullcontext(object()))
+    monkeypatch.setattr(webapp, "UserRepository", lambda _: SimpleNamespace(find_by_telegram_id=find_user))
+    channel = SimpleNamespace(telegram_channel_id=-99, title="Test only", is_active=True)
+    monkeypatch.setattr(webapp, "ChannelRepository", lambda _: SimpleNamespace(list_by_analyst=lambda actor, only_active: [channel]))
+    app = FastAPI()
+    app.include_router(webapp.router)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://synthetic.invalid") as client:
+        endpoint = "/api/webapp/channels"
+        unsigned = await client.get(endpoint, params={"initData": "unsigned"})
+        assert unsigned.json()["ok"] is False
+        assert checked == []
+        allowed = await client.get(endpoint, params={"initData": "fixture-signed-envelope"})
+    assert allowed.json() == {"ok": True, "actor_telegram_id": 42, "channels": [{"id": -99, "title": "Test only", "is_active": True}]}
+    assert len(checked) == 1 and checked[0][0] == 42 and checked[0][1] != root_thread
