@@ -61,6 +61,8 @@ class Settings(BaseSettings):
     # Observability
     SENTRY_DSN: str | None = None
     METRICS_ENABLED: bool = True
+    # Optional one-shot timing of the existing notification worker, scoped to a private lab channel.
+    PUBLICATION_PICKUP_TRACE_LAB_CHANNEL: int | None = Field(default=None, lt=0)
 
     # A6: weekly awareness notice for PENDING recommendations that never activated (owner 2026-12-06).
     PENDING_REMINDER_INTERVAL_HOURS: int = 168
