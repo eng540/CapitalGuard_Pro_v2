@@ -72,9 +72,10 @@ export function calculateRiskPlan(input: z.infer<typeof riskInput>) {
 
 const analystCode = z.string().trim().toUpperCase().regex(/^[A-Z0-9-]{1,40}$/);
 const analystMarket = z.enum(["Spot", "Futures"]);
+const analystAccountId = z.number().int().positive();
 const analystDays = z.union([z.literal(7), z.literal(30), z.literal(90), z.literal(365)]);
 const analystComparisonInput = z.strictObject({
-  codes: z.array(analystCode).min(2).max(3), market: analystMarket, days: analystDays,
+  codes: z.array(analystCode).min(2).max(3), market: analystMarket, days: analystDays, accountId: analystAccountId,
 }).refine(value => new Set(value.codes).size === value.codes.length, { path: ["codes"], message: "Analyst codes must be unique" });
 
 /**
@@ -129,18 +130,24 @@ export const capitalguardRouter = router({
     ctx.res.setHeader("Cache-Control", "private, no-store");
     return coreGetAnalysts(telegramIdFromWebSession(ctx.user.openId));
   }),
-  analystDossier: protectedProcedure.input(z.strictObject({ code: analystCode, market: analystMarket, days: analystDays })).query(({ input, ctx }) => {
+  analystDossier: protectedProcedure.input(z.strictObject({ code: analystCode, market: analystMarket, days: analystDays, accountId: analystAccountId })).query(async ({ input, ctx }) => {
+    if (input.accountId !== ctx.user.id) throw new TRPCError({code: "FORBIDDEN"});
     ctx.res.setHeader("Cache-Control", "private, no-store");
-    return coreGetAnalystDossier(telegramIdFromWebSession(ctx.user.openId), input.code, input.market, input.days);
+    const result = await coreGetAnalystDossier(telegramIdFromWebSession(ctx.user.openId), input.code, input.market, input.days);
+    return { ...result, authorization: input };
   }),
-  analystProof: protectedProcedure.input(z.strictObject({ code: analystCode, market: analystMarket, ref: z.string().regex(/^REC-[A-Z0-9-]{1,36}$/) })).query(({ input, ctx }) => {
+  analystProof: protectedProcedure.input(z.strictObject({ code: analystCode, market: analystMarket, ref: z.string().regex(/^REC-[A-Z0-9-]{1,36}$/), accountId: analystAccountId })).query(async ({ input, ctx }) => {
+    if (input.accountId !== ctx.user.id) throw new TRPCError({code: "FORBIDDEN"});
     ctx.res.setHeader("Cache-Control", "private, no-store");
-    return coreGetAnalystProof(telegramIdFromWebSession(ctx.user.openId), input.code, input.market, input.ref);
+    const result = await coreGetAnalystProof(telegramIdFromWebSession(ctx.user.openId), input.code, input.market, input.ref);
+    return { ...result, authorization: input };
   }),
   signalDiscovery: protectedProcedure.input(z.object({ asset: z.string().trim().max(24).optional(), windowDays: z.number().int().min(1).max(3650).default(30), minPnlPct: z.number().finite().optional() })).query(({ input }) => coreGetSignalDiscovery(input)),
-  compareAnalysts: protectedProcedure.input(analystComparisonInput).query(({ input, ctx }) => {
+  compareAnalysts: protectedProcedure.input(analystComparisonInput).query(async ({ input, ctx }) => {
+    if (input.accountId !== ctx.user.id) throw new TRPCError({code: "FORBIDDEN"});
     ctx.res.setHeader("Cache-Control", "private, no-store");
-    return coreCompareAnalysts(telegramIdFromWebSession(ctx.user.openId), input.codes, input.market, input.days);
+    const result = await coreCompareAnalysts(telegramIdFromWebSession(ctx.user.openId), input.codes, input.market, input.days);
+    return { ...result, authorization: input };
   }),
   historicalBatches: analystProcedure.query(({ ctx }) => coreGetTraderHistorical(telegramIdFromWebSession(ctx.user.openId))),
   historicalWallet: analystProcedure.query(({ ctx }) => coreGetTraderHistorical(telegramIdFromWebSession(ctx.user.openId))),

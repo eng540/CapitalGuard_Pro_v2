@@ -1,3 +1,4 @@
+import { useAuth } from "@/_core/hooks/useAuth";
 import DashboardLayout from "@/components/DashboardLayout";
 import { AnalystScopePicker, AnalystScopedMetrics, type AnalystDays } from "@/components/AnalystScopedMetrics";
 import { SectionTitle } from "@/components/finance-ui";
@@ -12,7 +13,14 @@ export default function Analysts() {
   const [selected, setSelected] = useState<string[]>([]);
   const [market, setMarket] = useState<AnalystMarket>("Futures");
   const [days, setDays] = useState<AnalystDays>(30);
-  const comparison = trpc.capitalguard.compareAnalysts.useQuery({ codes: selected, market, days }, { enabled: selected.length >= 2, gcTime: 0, retry: false });
+  const auth = useAuth();
+  const accountId = auth.user?.id ?? 0;
+  const enabled = accountId > 0 && auth.user?.role !== "user" && !auth.loading && !auth.error && selected.length >= 2;
+  const comparison = trpc.capitalguard.compareAnalysts.useQuery({ codes: selected, market, days, accountId }, { enabled, gcTime: 0, refetchOnMount:"always", refetchOnWindowFocus:"always", retry: false });
+  const authorized = comparison.data?.authorization;
+  const frame = enabled && comparison.isSuccess && !comparison.isError && !comparison.isFetching && authorized?.accountId === accountId
+    && authorized.market === market && authorized.days === days && authorized.codes.length === selected.length
+    && authorized.codes.every((code, i) => code === selected[i]) ? comparison.data : undefined;
   return <DashboardLayout><main dir="rtl" className="mx-auto max-w-[1150px] space-y-6">
     <header><h1 className="text-3xl font-semibold">ملفات المحللين</h1><p className="mt-2 text-muted-foreground">تظهر التوصيات في ملف المحلل حسب صلاحيتك. قارن محللين اثنين أو ثلاثة على السوق والفترة والمنهج نفسه.</p></header>
     <section className="rounded-3xl border border-white/10 bg-card/70 p-5"><SectionTitle title="دليل المحللين"/>
@@ -26,8 +34,8 @@ export default function Analysts() {
     <section className="rounded-3xl border border-white/10 bg-card/70 p-5"><SectionTitle title="مقارنة متكافئة"/>
       <AnalystScopePicker market={market} days={days} onMarket={setMarket} onDays={setDays}/>
       <p className="my-4 text-sm text-muted-foreground">لكل طرف تُقارن التوصيات المنشورة التي يحق لك رؤيتها فقط، حتى عند مقارنة ملفك. تُعرض المقامات كما هي بلا ترتيب أو عائد رأس مال.</p>
-      {selected.length < 2 ? <p>اختر محللين للبدء.</p> : comparison.isFetching ? <p role="status">جارٍ التحقق من الصلاحية وقراءة المقارنة من Core…</p> : comparison.isError || !comparison.data ? <p role="alert">تعذرت المقارنة ضمن النطاق المطلوب. جرّب فترة أقصر أو راجع صلاحيات الحساب.</p> : <div className="grid gap-3 lg:grid-cols-2">
-        {comparison.data.reports.map(report => <article key={report.analyst.code} className="min-w-0 rounded-xl border border-white/8 p-4"><h2 className="font-semibold">{report.analyst.name} · <bdi>{report.analyst.code}</bdi></h2><AnalystScopedMetrics report={report}/></article>)}
+      {selected.length < 2 ? <p>اختر محللين للبدء.</p> : enabled && comparison.isFetching ? <p role="status">جارٍ التحقق من الصلاحية وقراءة المقارنة من Core…</p> : !frame ? <p role="alert">تعذرت المقارنة ضمن النطاق المطلوب. جرّب فترة أقصر أو راجع صلاحيات الحساب.</p> : <div className="grid gap-3 lg:grid-cols-2">
+        {frame.reports.map(report => <article key={report.analyst.code} className="min-w-0 rounded-xl border border-white/8 p-4"><h2 className="font-semibold">{report.analyst.name} · <bdi>{report.analyst.code}</bdi></h2><AnalystScopedMetrics report={report}/></article>)}
       </div>}
     </section>
   </main></DashboardLayout>;

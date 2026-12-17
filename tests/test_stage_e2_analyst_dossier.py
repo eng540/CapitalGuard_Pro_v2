@@ -184,3 +184,42 @@ async def test_proof_rechecks_exact_publication_after_async_membership(world):
         response = await client.get(path, params=_params(visitor))
         assert response.status_code == 404 and response.json() == wrong.json()
         assert world.member.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_dossier_owner_needs_publication_and_current_membership_for_proof(world):
+    db, author = world.db, world.owner
+    row = _rec(db, author, 'OWNER-PROOF', closed=False)
+    path = f'/api/webapp/read-models/analysts/{author.analyst_code}/proof/{row.public_ref}'
+    async with _client(world) as client:
+        owned = await client.get(_dossier(author), params=_params(author))
+        assert [r['ref'] for r in owned.json()['report']['recommendations']] == [row.public_ref]
+        assert owned.json()['report']['recommendations'][0]['proof_link'] is False
+        assert (await client.get(path, params=_params(author))).status_code == 404
+        assert world.member.await_count == 0
+        _publish(db, row, -1999, 260)
+        assert (await client.get(path, params=_params(author))).status_code == 404
+        assert world.member.await_count == 1
+        world.member.return_value = SimpleNamespace(user=SimpleNamespace(id=author.telegram_user_id), status='member')
+        world.member.side_effect = None
+        authorized = await client.get(path, params=_params(author))
+        assert authorized.status_code == 200 and world.member.await_count == 2
+        assert authorized.json()['report']['scope']['audience'] == 'AUTHORIZED_PUBLISHED'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status, wrong_identity', [(None, False), ('restricted', False), ('member', True)])
+async def test_comparison_withholds_every_result_if_any_membership_is_indeterminate(world, status, wrong_identity):
+    db, one, two, actor = world.db, world.owner, world.second, world.visitor
+    _publish(db, _rec(db, one, 'MATCHED'), -1001, 422)
+    _publish(db, _rec(db, two, 'INDETERMINATE'), -1002, 423)
+    async def membership(chat_id, user_id):
+        if chat_id == -1001:
+            return SimpleNamespace(user=SimpleNamespace(id=user_id), status='member')
+        return SimpleNamespace(user=SimpleNamespace(id=user_id + int(wrong_identity)), status=status)
+    world.member.side_effect = membership
+    async with _client(world) as client:
+        denied = await client.get('/api/webapp/read-models/analyst-comparison', params=_params(actor, codes=f'{one.analyst_code},{two.analyst_code}'))
+        assert denied.status_code == 503 and denied.json() == {'detail':'MEMBERSHIP_UNAVAILABLE'}
+        assert 'MATCHED' not in denied.text and 'reports' not in denied.json()
+        assert world.member.await_count == 2

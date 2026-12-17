@@ -112,7 +112,7 @@ def membership_targets(session, actor_telegram_id, codes, scope, *, published_on
     subjects = _direct_subjects(session, actor.id, codes)
     channel_ids = set()
     for user, _ in subjects:
-        if user.id == actor.id and not published_only:
+        if user.id == actor.id and not published_only and ref is None:
             continue
         candidates = _scope_query(user.id, scope, ref).with_only_columns(Recommendation.id).order_by(None)
         query = (_actual_publication().where(PublicationDelivery.recommendation_id.in_(candidates))
@@ -136,12 +136,26 @@ async def verified_memberships(bot, actor_id, channels):
                 member = await asyncio.wait_for(bot.get_chat_member(chat_id=channel, user_id=actor_id), timeout=2.5)
             except (TelegramError, TimeoutError, OSError):
                 raise DossierUnavailable('MEMBERSHIP_UNAVAILABLE') from None
-            return getattr(getattr(member, 'user', None), 'id', None) == actor_id and (
-                getattr(member, 'status', None) in {'creator', 'administrator', 'member'}
-                or (getattr(member, 'status', None) == 'restricted' and getattr(member, 'is_member', False) is True))
+            if getattr(getattr(member, 'user', None), 'id', None) != actor_id:
+                return None  # no evidence about the requesting actor
+            status = getattr(member, 'status', None)
+            if status in {'creator', 'administrator', 'member'}:
+                return True
+            if status in {'left', 'kicked'}:
+                return False
+            if status == 'restricted':
+                is_member = getattr(member, 'is_member', None)
+                return is_member if type(is_member) is bool else None
+            return None
 
     ordered = sorted(channels)
-    return frozenset(channel for channel, allowed in zip(ordered, await asyncio.gather(*map(check, ordered)), strict=True) if allowed)
+    decisions = await asyncio.gather(*map(check, ordered), return_exceptions=True)
+    if any(type(decision) is not bool for decision in decisions):
+        # Even with a positive answer for a different channel, do not quietly shrink
+        # the authorized population and present it as a comparable complete result.
+        raise DossierUnavailable('MEMBERSHIP_UNAVAILABLE')
+    return frozenset(channel for channel, allowed in zip(ordered, decisions, strict=True) if allowed)
+
 
 
 def _permitted_rows(session, subject_id, scope, *, channels, own, ref):
@@ -160,10 +174,10 @@ def _date(value):
     return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).isoformat() if value else None
 
 
-def _display_rows(records, details):
+def _display_rows(records, details, proof_ids):
     result = []
     for rec, (bucket, value, basis, reason) in zip(records, details, strict=True):
-        result.append({'ref': rec.public_ref, 'asset': rec.asset, 'side': rec.side, 'state': rec.status.value,
+        result.append({'ref': rec.public_ref, 'proof_link': bool(rec.public_ref and rec.id in proof_ids), 'asset': rec.asset, 'side': rec.side, 'state': rec.status.value,
                        'lifecycle_bucket': bucket, 'created_at': _date(rec.created_at), 'closed_at': _date(rec.closed_at),
                        'remaining_pct': str(rec.open_size_percent) if rec.status.value == 'ACTIVE' else None,
                        'result_pct': format(value, 'f') if isinstance(value, Decimal) else None,
@@ -176,7 +190,7 @@ def read_authorized(session, actor_telegram_id, codes, scope, *, channels, publi
     subjects = _direct_subjects(session, actor.id, codes)
     reports = []
     for user, profile in subjects:
-        own = user.id == actor.id and not published_only
+        own = user.id == actor.id and not published_only and ref is None
         declared_scope = scope.payload('OWN_AUTHORIZED' if own else 'AUTHORIZED_PUBLISHED')
         records = _permitted_rows(session, user.id, scope, channels=channels, own=own, ref=ref)
         if ref is not None and len(records) != 1:
@@ -192,6 +206,13 @@ def read_authorized(session, actor_telegram_id, codes, scope, *, channels, publi
                   'breakeven': measured['breakeven'], 'win_rate_pct': measured['win_rate_pct'],
                   'basis_mix': measured['basis_mix'], 'denominator_exclusions': excluded}
         if not published_only:
-            report['recommendations'] = _display_rows(records, details)
+            # Owner-only dossier access is not proof authorization. Do not advertise a
+            # proof link on an unpublished private row; even a published link rechecks
+            # the exact viewer/channel at the proof endpoint on every load.
+            proof_ids = {record.id for record in records}
+            if own and proof_ids:
+                proof_ids = set(session.scalars(_actual_publication().with_only_columns(
+                    PublicationDelivery.recommendation_id).where(PublicationDelivery.recommendation_id.in_(proof_ids))))
+            report['recommendations'] = _display_rows(records, details, proof_ids)
         reports.append(report)
     return reports
