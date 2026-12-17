@@ -405,14 +405,6 @@ def test_batch_summary_displays_basis_mix_with_the_measurable_line():
     assert "سجل قديم بآخر خروج 1" in view.text and "مخارج موزونة الحجم 2" in view.text
 
 
-def _fixed_datetime_class(fixed_now):
-    class _FixedDatetime:
-        @classmethod
-        def now(cls, tz=None):
-            return fixed_now
-    return _FixedDatetime
-
-
 def test_channel_scope_declares_normalized_filters_and_cutoff_from_uncleaned_inputs(db_session, monkeypatch):
     """Owner: the scope must declare the applied values, not the raw inputs - spaces, letter case,
     and a zero/negative window are normalized once and echoed with the effective cutoff."""
@@ -426,7 +418,8 @@ def test_channel_scope_declares_normalized_filters_and_cutoff_from_uncleaned_inp
     db_session.flush()
 
     fixed_now = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
-    monkeypatch.setattr("datetime.datetime", _fixed_datetime_class(fixed_now))
+    # Replacing stdlib datetime.datetime would poison the shared SQLite bind processor.
+    monkeypatch.setattr("capitalguard.application.services.summary_contract._utc_now", lambda: fixed_now)
     contract = summarize_channel(db_session, catalog.id, asset=" btcusdt ", market=" Futures ", window_days=-5)
     scope = contract["scope"]
     assert scope["asset"] == "BTCUSDT"  # the applied filter, not the raw " btcusdt "
@@ -595,7 +588,8 @@ def test_analyst_scope_declares_requested_applied_window_and_cutoff(db_session, 
     db_session.add(_orm_rec(783))
     db_session.flush()
     fixed_now = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
-    monkeypatch.setattr("datetime.datetime", _fixed_datetime_class(fixed_now))
+    # Replacing stdlib datetime.datetime would poison the shared SQLite bind processor.
+    monkeypatch.setattr("capitalguard.application.services.summary_contract._utc_now", lambda: fixed_now)
     contract = summarize_analyst(db_session, 783, window_days=-3)
     scope = contract["scope"]
     assert scope["window_days"] == -3
