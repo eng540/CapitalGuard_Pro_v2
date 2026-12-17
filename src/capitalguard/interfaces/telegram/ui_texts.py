@@ -938,7 +938,8 @@ async def build_trade_card_text(
 
 # --- Review Function ---
 def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[float] = None, *,
-                                 notes_in_messages: bool = False) -> str:
+                                 notes_in_messages: bool = False, paper_only: bool = False) -> str:
+    publication_prompt = "" if paper_only else "\n📤 <i>Ready to publish?</i>"
     asset = draft.get("asset", "SYMBOL")
     side = draft.get("side", "LONG")
     entry = _to_decimal(draft.get("entry", 0))
@@ -975,7 +976,7 @@ def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[
         plan = _read_card_entry_plan(planned)
         return (f"🛡️ <b>CONFIRM SIGNAL</b>\n\n💎 <b>#{_h(asset)}</b> · {_h(side)} · {_h(draft.get('market'))}\n"
                 + _build_plan_strategy_block(planned, plan) + '\n\n' + _build_targets_block(planned, planned=True)
-                + note_line + '\n\n📤 <i>Ready to publish?</i>')
+                + note_line + ('\n' + publication_prompt if publication_prompt else ''))
 
     if is_market and isinstance(card, dict):
         band = card['market_entry_band']
@@ -1004,8 +1005,7 @@ def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[
 
     text += note_line
 
-    text += f"\n📤 <i>Ready to publish?</i>"
-    return text
+    return text + publication_prompt
 
 # --- PortfolioViews (Unchanged) ---
 class PortfolioViews:
