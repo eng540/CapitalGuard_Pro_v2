@@ -151,6 +151,9 @@ class RedisPersistence(BasePersistence):
         return {int(k): _load_persistence(v) for k, v in data.items()}
 
     async def update_chat_data(self, chat_id: int, data: Dict[str, Any]) -> None:
+        if settings.TELEGRAM_PRIVACY_NOTICE_ENABLED and not data:
+            self.redis_client.hdel(self.chat_data_key, str(chat_id))
+            return  # PTB marks even read-only first contacts; do not leave an ID-only entry.
         self.redis_client.hset(self.chat_data_key, str(chat_id), _dump_persistence(data))
 
     async def get_user_data(self) -> Dict[int, Dict[str, Any]]:
@@ -162,6 +165,9 @@ class RedisPersistence(BasePersistence):
         snapshot = dict(data)
         if (snapshot.get(PREVIEW_KEY) or {}).get("form_actor"):
             snapshot.pop(PREVIEW_KEY)  # An in-flight private card has one owning bot process.
+        if settings.TELEGRAM_PRIVACY_NOTICE_ENABLED and not data:
+            self.redis_client.hdel(self.user_data_key, str(user_id))
+            return  # Same for a PTB user key created only to handle a notice.
         self.redis_client.hset(self.user_data_key, str(user_id), _dump_persistence(snapshot))
 
     async def get_conversations(self, name: str) -> Dict:

@@ -14,6 +14,7 @@ from telegram.ext import ContextTypes
 from capitalguard.infrastructure.db.repository import UserRepository
 from capitalguard.infrastructure.db.models import User, UserType
 from .keyboards import build_subscription_keyboard
+from .privacy_notice import send_privacy_notice
 from capitalguard.config import settings
 
 log = logging.getLogger(__name__)
@@ -34,11 +35,12 @@ def get_db_user(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session) 
         if db_user:
             return db_user
 
-    db_user = UserRepository(db_session).find_or_create(
-        telegram_id=user.id,
-        first_name=user.first_name,
-        username=user.username
-    )
+    repo = UserRepository(db_session)
+    if settings.TELEGRAM_PRIVACY_NOTICE_ENABLED:
+        # Protected commands do not register anyone. A private /start must deliver the notice first.
+        db_user = repo.find_by_telegram_id(user.id)
+    else:
+        db_user = repo.find_or_create(telegram_id=user.id, first_name=user.first_name, username=user.username)
     
     if db_user:
         context.user_data['db_user_id'] = db_user.id
@@ -66,6 +68,12 @@ def require_active_user(func: Callable) -> Callable:
 
         db_user = get_db_user(update, context, db_session)
         
+        if settings.TELEGRAM_PRIVACY_NOTICE_ENABLED and db_user is None:
+            if update.callback_query:
+                await update.callback_query.answer()
+            await send_privacy_notice(update, next_step="\nلبدء الاستخدام أرسل /start.")
+            return
+
         if not db_user or not db_user.is_active:
             # ✅ FIX: Use safe access to user ID for logging
             user_id = update.effective_user.id if update.effective_user else "Unknown"

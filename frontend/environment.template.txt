@@ -8,5 +8,9 @@ CAPITALGUARD_WEB_APP_ID=capitalguard-web
 VITE_APP_TITLE=CapitalGuard Web SaaS
 VITE_APP_LOGO=
 
+# Draft policy text is never served; configure reviewed JSON only at release.
+CAPITALGUARD_PRIVACY_POLICY_ENABLED=false
+CAPITALGUARD_PRIVACY_APPROVED_POLICY_JSON=
+
 # Telegram initData is verified server-to-server by Core, which owns the bot token.
 # No Telegram Bot Token belongs in this service.

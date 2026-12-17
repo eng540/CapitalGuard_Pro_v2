@@ -189,7 +189,10 @@ def uow_transaction(func: Callable[..., Any]) -> Callable[..., Any]:
             try:
                 db_user = UserRepository(session).find_by_telegram_id(update.effective_user.id)
             except Exception as e:
-                log.error("UoW: Failed to fetch db_user user_id=%s error_type=%s", update.effective_user.id, type(e).__name__)
+                if settings.TELEGRAM_PRIVACY_NOTICE_ENABLED:
+                    log.error("UoW: Failed to fetch db_user error_type=%s", type(e).__name__)
+                else:
+                    log.error("UoW: Failed to fetch db_user user_id=%s error_type=%s", update.effective_user.id, type(e).__name__)
                 # Don't fail the handler, just pass None
         
         try:
