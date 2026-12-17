@@ -394,12 +394,15 @@ async def test_reviewed_market_basis_is_checked_before_any_create(monkeypatch, a
         if case=='missing_review':
             order['entry']=99  # an old fixed-target client cannot use absence as permission
         else:
-            order['reviewed_market_entry']='bad' if case=='bad_review' else price
+            order['reviewed_market_entry']=price
         b=Decimal('110' if case=='price_moved' else '100')
         stamp=now-timedelta(seconds=11) if case=='expired' else now
         current[0]=CardObservedQuote('BTCUSDT','Spot','BINANCE_WS',b,stamp)
         from tests.test_webapp_preview_binding_20261217 import with_bound_confirm_token
         order = with_bound_confirm_token(order, analyst.telegram_user_id)
+        if case == 'bad_review':
+            # Core issues only valid preview prices. Corrupt the signed payload on the wire.
+            order['reviewed_market_entry'] = 'bad'
         result=(await client.post(path,json=order)).json()
     if case in {'price_moved','missing_review','bad_review'}:
         assert result['error']['code']=='MARKET_REVIEW_CHANGED' and 'Nothing was saved' in result['error']['message']

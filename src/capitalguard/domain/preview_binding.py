@@ -13,7 +13,7 @@ import hmac
 import json
 import secrets
 import time
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 PREVIEW_TOKEN_TTL_SECONDS = 600  # 10 minutes: re-preview after that
 _PURPOSE = "cg-preview-binding-v1"
@@ -24,13 +24,18 @@ class PreviewBindingError(ValueError):
 
 
 def _decimal_identity(value) -> str:
-    number = Decimal(str(value))
+    try:
+        number = Decimal(str(value))
+    except InvalidOperation as exc:
+        raise PreviewBindingError("invalid numeric content") from exc
     if not number.is_finite():
         raise PreviewBindingError("nonfinite content")
     if not number:
         return "0"
-    plain = format(number, "f")
-    return plain.rstrip("0").rstrip(".") if "." in plain else plain
+    sign, digits, exponent = number.as_tuple()
+    coefficient = "".join(map(str, digits))
+    compact = coefficient.rstrip("0")
+    return f"{sign}:{compact}:{exponent + len(coefficient) - len(compact)}"
 
 
 def recommendation_content_hash(recommendation: dict, reviewed_market_entry: str | None = None) -> str:

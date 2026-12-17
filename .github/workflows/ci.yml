@@ -277,8 +277,8 @@ jobs:
         run: pnpm check
       - name: Frontend tests
         run: pnpm test
-      - name: Core Mini App paper UI tests
+      - name: Core Mini App UI tests
         working-directory: .
-        run: node --test tests/frontend/test_paper_breakout_miniapp.cjs
+        run: node --test tests/frontend/*.cjs
       - name: Production build
         run: pnpm build

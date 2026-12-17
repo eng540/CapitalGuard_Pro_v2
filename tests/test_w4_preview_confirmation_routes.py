@@ -179,3 +179,21 @@ async def test_owner_review_pages_bind_later_raw_records_and_approve_only_staged
         saved = await client.post(path, json={**order, "reviewed_snapshot": updated["snapshot"]})
         assert saved.json()["status"] == "VALIDATED"
         assert batch.metadata_json["owner_review"]["receipt_ids"] == staged_ids
+
+
+@pytest.mark.asyncio
+async def test_public_reference_over_web_limit_is_rejected_before_any_lookup(monkeypatch):
+    monkeypatch.setattr(webapp.settings, "API_KEY", "isolated-test-key")
+
+    def forbidden_lookup():
+        pytest.fail("An oversized Web reference must not reach a Core database lookup")
+
+    monkeypatch.setattr(webapp, "session_scope", forbidden_lookup)
+    monkeypatch.setattr(webapp, "independent_read_session", forbidden_lookup)
+    app = FastAPI()
+    app.include_router(webapp.router)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://synthetic.invalid",
+                                 headers={"Authorization": "Bearer isolated-test-key"}) as client:
+        path = "/api/webapp/read-models/trader/874491/recommendations/" + "R" * 81
+        for params in ({}, {"paper_proof": True}):
+            assert (await client.get(path, params=params)).status_code == 404

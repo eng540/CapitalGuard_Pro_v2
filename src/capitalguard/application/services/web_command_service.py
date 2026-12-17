@@ -1224,6 +1224,12 @@ class WebCommandService:
 
         if not preview_token:
             raise WebCommandError("A fresh recommendation preview is required. Nothing was saved.")
+        if str(recommendation["order_type"]).strip().upper() == "MARKET" and (
+            not isinstance(reviewed_market_entry, str) or not re.fullmatch(r"[0-9]{1,24}(?:\.[0-9]{1,24})?", reviewed_market_entry)
+        ):
+            raise WebMarketReviewChanged('Review the venue entry and targets again before confirming. Nothing was saved.')
+        if str(recommendation["order_type"]).strip().upper() != "MARKET" and reviewed_market_entry is not None:
+            raise WebCommandError("Unexpected venue review for this order type. Nothing was saved.")
         signing_key = _settings.API_KEY or _settings.TELEGRAM_BOT_TOKEN
         try:
             content_hash = recommendation_content_hash(recommendation, reviewed_market_entry)
@@ -1280,10 +1286,6 @@ class WebCommandService:
         }
         venue_market_quote = None
         if fingerprint_payload['order_type'] == 'MARKET':
-            # The prior-result return above is not a new write. Every new Web MARKET must
-            # carry the reviewed price, including clients of the older compatibility URL.
-            if not isinstance(reviewed_market_entry, str) or not re.fullmatch(r"[0-9]{1,24}(?:\.[0-9]{1,24})?", reviewed_market_entry):
-                raise WebMarketReviewChanged('Review the venue entry and targets again before confirming. Nothing was saved.')
             from capitalguard.application.services.price_service import PriceService
             from capitalguard.application.services.web_venue_quote import resolve_web_venue_quote
             symbol = PriceService()._normalize_symbol(canonical['asset'])
