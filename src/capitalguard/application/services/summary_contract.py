@@ -208,6 +208,16 @@ def summarize_records(
             result = recommendation_recorded_result(record)
             value = result.get("value")
             basis = result.get("basis")
+            if value is None and result.get("derive_allowed"):
+                # A plain legacy row carries no stored result: derive it in Core from entry/exit
+                # with the declared LEGACY_LAST_EXIT basis (same rule as the B card model).
+                from capitalguard.domain.financial_metrics import effective_entry, price_return_pct
+
+                exit_price = getattr(record, "exit_price", None)
+                base = effective_entry(record)
+                if exit_price is not None and base is not None:
+                    value = price_return_pct(base, exit_price, getattr(record, "side", "LONG"))
+                    basis = "LEGACY_LAST_EXIT"
             if value is None:
                 reason = str(basis or "NO_RESULT")
                 not_measurable[reason] = not_measurable.get(reason, 0) + 1
@@ -486,3 +496,80 @@ def summarize_batch(session: Any, batch_id: int, *, min_sample: int = DEFAULT_MI
     contract["inputs"]["unaccounted"] = contract["inputs"]["received"] - contract["inputs"]["accounted"]
     contract["inputs"]["reconciled"] = contract["inputs"]["unaccounted"] == 0
     return contract
+
+
+def summarize_analyst(
+    session: Any,
+    analyst_id: int,
+    *,
+    window_days: Optional[int] = None,
+    min_sample: int = DEFAULT_MIN_SAMPLE,
+) -> dict[str, Any]:
+    """The C contract for one analyst's recommendations (read-only). The ratio is shown with its
+    declared denominator (analyst scope); the count reconciles every stored record."""
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy import select
+
+    from capitalguard.infrastructure.db.models import Recommendation
+
+    query = (
+        select(Recommendation)
+        .where(Recommendation.analyst_id == analyst_id, Recommendation.is_shadow.is_(False))
+        .order_by(Recommendation.created_at.asc(), Recommendation.id.asc())
+    )
+    if window_days:
+        since = datetime.now(timezone.utc) - timedelta(days=max(1, int(window_days)))
+        query = query.where(Recommendation.created_at >= since)
+    records = session.execute(query).scalars().all()
+    return summarize_records(
+        records,
+        scope={"kind": "analyst", "id": int(analyst_id), "window_days": window_days},
+        min_sample=min_sample,
+    )
+
+
+def summarize_channel(
+    session: Any,
+    channel_catalog_id: int,
+    *,
+    analyst_id: Optional[int] = None,
+    asset: Optional[str] = None,
+    market: Optional[str] = None,
+    window_days: Optional[int] = None,
+    min_sample: int = DEFAULT_MIN_SAMPLE,
+) -> dict[str, Any]:
+    """The C contract for one monitored channel's recommendations (read-only). The channel scope
+    always enforces the settled 10 gate inside the contract."""
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy import select
+
+    from capitalguard.infrastructure.db.models import Recommendation
+    from capitalguard.infrastructure.db.models.channel_catalog import ChannelCatalog
+    from capitalguard.infrastructure.db.models.recommendation_channel_ref import RecommendationChannelRef
+
+    query = (
+        select(Recommendation)
+        .join(RecommendationChannelRef, RecommendationChannelRef.recommendation_id == Recommendation.id)
+        .where(
+            RecommendationChannelRef.channel_catalog_id == channel_catalog_id,
+            Recommendation.is_shadow.is_(False),
+        )
+        .order_by(Recommendation.created_at.asc(), Recommendation.id.asc())
+    )
+    if analyst_id is not None:
+        query = query.where(Recommendation.analyst_id == analyst_id)
+    if asset:
+        query = query.where(Recommendation.asset == asset.strip().upper())
+    if market:
+        query = query.where(Recommendation.market == market.strip())
+    if window_days:
+        since = datetime.now(timezone.utc) - timedelta(days=max(1, int(window_days)))
+        query = query.where(Recommendation.created_at >= since)
+    records = session.execute(query).scalars().all()
+    return summarize_records(
+        records,
+        scope={"kind": "channel", "id": int(channel_catalog_id), "analyst_id": analyst_id},
+        min_sample=min_sample,
+    )

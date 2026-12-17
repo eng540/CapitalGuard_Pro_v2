@@ -683,6 +683,9 @@ def build_single_result_card(
 
 
 _C_BUCKET_AR = {
+    "duplicate": "مكررة (سبق تسجيلها)",
+    "extraction_failed": "فشل الاستخراج",
+    "incomplete": "تحتاج استكمالًا",
     "closed_targets": "أُغلقت بالأهداف",
     "closed_stop": "أُغلقت بالوقف",
     "closed_manual": "إغلاق يدوي/آخر",
@@ -713,6 +716,10 @@ def _c_contract_lines(contract: Mapping[str, Any]) -> list[str]:
     measurable = outcome.get("measurable") or {}
     target_hits = outcome.get("target_hits") or {}
     not_measurable = outcome.get("not_measurable") or {}
+
+    if contract.get("unavailable"):
+        return ["", "<b>نتيجة الدفعة ومصير مدخلاتها:</b>",
+                "⚠️ سجل نتيجة الدفعة غير متاح حاليًا؛ تبقى عدّادات الاستلام أعلاه وحدها."]
 
     lines = ["", "<b>نتيجة الدفعة ومصير مدخلاتها:</b>"]
     lines.append(f"المدخلات المستلمة: {_text(inputs.get('received'))}")

@@ -280,3 +280,107 @@ def test_batch_summary_without_contract_keeps_intake_counters_only():
     view = build_batch_summary({"total_records": 5, "accepted_records": 3})
     assert "نتيجة الدفعة ومصير مدخلاتها" not in view.text
     assert "مكتملة الاستخراج: 3" in view.text
+
+
+def _orm_rec(analyst_id, status=RecommendationStatus.CLOSED, exit_price=110, entry=100):
+    from decimal import Decimal
+
+    from capitalguard.domain.entities import ExitStrategy, OrderType
+    from capitalguard.infrastructure.db.models import Recommendation, RecommendationEvent
+
+    rec = Recommendation(
+        analyst_id=analyst_id,
+        asset="BTCUSDT",
+        side="LONG",
+        entry=Decimal(str(entry)),
+        stop_loss=Decimal("90"),
+        targets=[{"price": "120", "close_percent": 100}],
+        status=status,
+        order_type=OrderType.MARKET,
+        exit_strategy=ExitStrategy.CLOSE_AT_FINAL_TP,
+        exit_price=Decimal(str(exit_price)) if exit_price is not None else None,
+        is_shadow=False,
+    )
+    # Producer-shaped lifecycle: an activated record carries ACTIVATED; a stopped close carries SL_HIT.
+    rec.events = [RecommendationEvent(event_type="ACTIVATED", event_data={})]
+    if status == RecommendationStatus.CLOSED:
+        rec.events.append(RecommendationEvent(event_type="SL_HIT", event_data={"price": str(exit_price)}))
+    return rec
+
+
+def test_summarize_analyst_from_real_rows(db_session):
+    from capitalguard.application.services.summary_contract import summarize_analyst
+
+    db_session.add(_orm_rec(777))
+    db_session.add(_orm_rec(777, exit_price=95))
+    db_session.add(_orm_rec(777, status=RecommendationStatus.ACTIVE, exit_price=None))
+    db_session.flush()
+
+    contract = summarize_analyst(db_session, 777)
+    assert contract["scope"]["kind"] == "analyst"
+    assert contract["eligibility"]["gate"] == "DECLARED_DENOMINATOR"
+    assert contract["eligibility"]["ratios_shown"] is True  # analyst ratio shows with its denominator
+    b = contract["inputs"]["breakdown"]
+    assert (b["closed_stop"], b["active"]) == (2, 1)
+    assert contract["inputs"]["reconciled"] is True
+    m = contract["outcome"]["measurable"]
+    assert (m["count"], m["win"], m["loss"]) == (2, 1, 1)
+
+
+def test_summarize_channel_enforces_the_settled_gate(db_session):
+    from capitalguard.application.services.summary_contract import summarize_channel
+    from capitalguard.infrastructure.db.models import ChannelCatalog, RecommendationChannelRef
+
+    catalog = ChannelCatalog(telegram_channel_id=-100999, title="Watched", channel_code="CH-T1")
+    db_session.add(catalog)
+    db_session.flush()
+    rec = _orm_rec(778)
+    db_session.add(rec)
+    db_session.flush()
+    db_session.add(RecommendationChannelRef(recommendation_id=rec.id, channel_catalog_id=catalog.id, channel_sequence=1))
+    db_session.flush()
+
+    contract = summarize_channel(db_session, catalog.id)
+    assert contract["scope"]["kind"] == "channel"
+    assert contract["eligibility"]["gate"] == "MONITORED_CHANNEL_MIN"
+    assert contract["eligibility"]["min_sample"] == 10
+    assert contract["eligibility"]["ratios_shown"] is False  # 1 measurable < settled 10
+    assert contract["outcome"]["measurable"]["win_rate_pct"] is None
+    assert contract["outcome"]["measurable"]["count"] == 1
+    assert contract["inputs"]["reconciled"] is True
+
+
+def test_batch_summary_ledger_shows_intake_buckets_and_sums_to_received():
+    from capitalguard.interfaces.telegram.presentation_adapter import build_batch_summary
+    contract = _contract()
+    contract["inputs"]["breakdown"]["extraction_failed"] = 1
+    contract["inputs"]["breakdown"]["incomplete"] = 0
+    contract["inputs"]["reconciled"] = True
+    contract["inputs"]["unaccounted"] = 0
+    contract["inputs"]["accounted"] = 8
+    view = build_batch_summary({"total_records": 8}, contract=contract)
+    text = view.text
+    assert "مكررة (سبق تسجيلها) 1" in text
+    assert "فشل الاستخراج 1" in text
+    ledger = text.split("نتيجة الدفعة", 1)[1]
+    assert "تحتاج استكمالًا" not in ledger  # zero buckets are not printed in the C ledger
+    # the displayed buckets sum to the displayed received count when reconciled
+    import re as _re
+    shown = dict((k, v) for k, v in contract["inputs"]["breakdown"].items() if v)
+    assert sum(shown.values()) == contract["inputs"]["received"]
+    for key, label in [("duplicate", "مكررة (سبق تسجيلها)"), ("extraction_failed", "فشل الاستخراج"),
+                       ("closed_targets", "أُغلقت بالأهداف"), ("closed_stop", "أُغلقت بالوقف"),
+                       ("closed_manual", "إغلاق يدوي/آخر"), ("pending", "تنتظر نتيجة"), ("active", "نشطة")]:
+        if shown.get(key):
+            assert f"{label} {shown[key]}" in text
+    assert "مدخلات لم تُحسم" not in text
+
+
+def test_batch_summary_contract_failure_renders_a_named_absence():
+    from capitalguard.interfaces.telegram.presentation_adapter import build_batch_summary
+    view = build_batch_summary({"total_records": 5, "accepted_records": 3},
+                               contract={"contract": "summary_c_v1", "unavailable": True})
+    text = view.text
+    assert "سجل نتيجة الدفعة غير متاح حاليًا" in text
+    assert "مكتملة الاستخراج: 3" in text  # intake counters remain
+    assert "المدخلات المستلمة" not in text

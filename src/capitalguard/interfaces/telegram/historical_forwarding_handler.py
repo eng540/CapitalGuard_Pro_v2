@@ -904,9 +904,10 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                 from capitalguard.application.services.summary_contract import summarize_batch
                 summary_contract = summarize_batch(session, batch_id)
             except Exception as _c_exc:
-                # The C ledger is additive: the card still renders its intake counters, and the
-                # failure is logged, never hidden.
+                # The C ledger is additive: the card still renders its intake counters, the
+                # failure is logged, and the user sees a named absence line - never a silent gap.
                 log.warning("C batch summary contract unavailable batch=%s error_type=%s", batch_id, type(_c_exc).__name__)
+                summary_contract = {"contract": "summary_c_v1", "unavailable": True}
             callback_factory = lambda action: f"{PREVIEW_ACTION_PREFIX}:{batch_id}:{action}"
             if preview.total_records == 1 and len(parsed_results) == 1:
                 single_data, single_record, single_status = parsed_results[0]
