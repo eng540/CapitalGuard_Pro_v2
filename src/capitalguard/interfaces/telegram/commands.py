@@ -763,7 +763,16 @@ async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sess
             lines.append(basis_line)
         for event in events:
             mode = (event.get("data") or {}).get("mode") or "SYSTEM"
-            lines.append(f"• <b>{_h(event['type'])}</b> · {_h(mode)} · {_h(event['timestamp'])}")
+            clock = _h(event['timestamp'])
+            if event.get('timestamp_basis') == 'PERSISTENCE':
+                crossing = event.get('venue_crossing') or {}
+                recorded = _h(event.get('recorded_at_utc') or 'غير متاح بدقة UTC')
+                if crossing.get('status') == 'OBSERVED':
+                    replay = ' (إعادة مرتبة)' if crossing.get('source') == 'ORDERED_REPLAY_AGGTRADE' else ''
+                    clock = f"وقت المكان {_h(crossing['observed_at_utc'])}{replay} · وقت الحفظ {recorded}"
+                else:
+                    clock = f"وقت العبور غير مثبت · وقت الحفظ {recorded}"
+            lines.append(f"• <b>{_h(event['type'])}</b> · {_h(mode)} · {clock}")
         # Cut on whole lines: slicing the joined string can split a tag or entity and Telegram rejects it.
         # Telegram bounds message text in UTF-16 code units (non-BMP emoji count 2), so measure that,
         # never code points; leave room for the truncation marker.

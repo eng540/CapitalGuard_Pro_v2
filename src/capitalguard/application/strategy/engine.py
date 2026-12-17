@@ -23,6 +23,7 @@ import asyncio
 import logging
 import time
 import json
+from capitalguard.domain.scalar_crossing import ScalarCrossing
 from decimal import Decimal, getcontext, Context
 from dataclasses import dataclass, asdict, field
 from typing import Dict, Any, List, Optional, Callable, Iterable, Tuple
@@ -59,6 +60,7 @@ class CloseAction(BaseAction):
     price: Decimal
     reason: str
     metadata: Optional[Dict[str, Any]] = None
+    venue_crossing: Optional["ScalarCrossing"] = None
 
 @dataclass(frozen=True)
 class MoveSLAction(BaseAction):

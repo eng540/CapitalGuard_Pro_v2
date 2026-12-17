@@ -20,6 +20,7 @@ from telegram.constants import ParseMode
 from telegram.error import BadRequest
 
 # --- Internal Imports ---
+from capitalguard.domain.scalar_crossing import scalar_event_clock
 from capitalguard.domain.entities import Recommendation, RecommendationStatus
 from capitalguard.domain.entry_plan import EntryPlan
 from capitalguard.application.services.telegram_market_entry import MANUAL, REVIEW_KEY, VENUE, positive_price
@@ -811,7 +812,7 @@ def _build_clean_timeline(rec: Recommendation) -> str:
     try:
         if not rec.events: return ""
         # Only show important events to keep card clean
-        IMPORTANT = ["SL_HIT", "TP1_HIT", "TP2_HIT", "TP3_HIT", "TP4_HIT", "PARTIAL", "FINAL_CLOSE"]
+        IMPORTANT = ["ACTIVATED", "SL_HIT", "TP1_HIT", "TP2_HIT", "TP3_HIT", "TP4_HIT", "PARTIAL", "FINAL_CLOSE"]
         meaningful = [e for e in rec.events if getattr(e, 'event_type', '') in IMPORTANT]
         
         if not meaningful: return ""
@@ -838,7 +839,15 @@ def _build_clean_timeline(rec: Recommendation) -> str:
             elif "Sl" in e_type: e_type = "🛑 Stop Loss"
             elif "Partial" in e_type: e_type = "💰 Partial Exit"
             
-            lines.append(f"▪️ `{ts}` {e_type}{mode_suffix}")
+            crossing = scalar_event_clock(getattr(event, 'event_type', ''), event_data)
+            if crossing is None:
+                clock_text = f"`{ts}`"
+            elif crossing['status'] == 'OBSERVED':
+                replay_label = ' · إعادة مرتبة' if crossing['source'] == 'ORDERED_REPLAY_AGGTRADE' else ''
+                clock_text = f"وقت المكان `{_h(crossing['observed_at_utc'])}`{replay_label} · وقت الحفظ `{ts}`"
+            else:
+                clock_text = f"وقت العبور غير مثبت · وقت الحفظ `{ts}`"
+            lines.append(f"▪️ {clock_text} {e_type}{mode_suffix}")
         return "\n".join(lines)
     except Exception: return ""
 

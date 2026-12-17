@@ -36,7 +36,9 @@ from capitalguard.infrastructure.db.models import (
     UserTradeEvent
 )
 from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository, user_trade_market
+from capitalguard.infrastructure.market.market_venue import index_market
 from capitalguard.domain.value_objects import close_percent_total_is_valid
+from capitalguard.domain.scalar_crossing import ScalarCrossing, scalar_crossing_fields, scalar_notice_time
 from capitalguard.domain.entities import (
     Recommendation as RecommendationEntity,
 )
@@ -57,6 +59,14 @@ if False:
 logger = logging.getLogger(__name__)
 
 # --- Helper Functions ---
+
+def _scoped_scalar_crossing(rec, crossing: ScalarCrossing | None) -> ScalarCrossing | None:
+    if crossing is not None and crossing.observed_at_utc is not None:
+        symbol = str(getattr(rec.asset, 'value', rec.asset)).upper()
+        if crossing.market != index_market(rec.market) or crossing.symbol != symbol:
+            return ScalarCrossing(missing_reason='SOURCE_SCOPE_MISMATCH')
+    return crossing
+
 def _to_decimal(value: Any, default: Decimal = Decimal('0')) -> Decimal:
     if isinstance(value, Decimal):
         return value if value.is_finite() else default
@@ -703,11 +713,11 @@ class LifecycleService:
 
     async def close_recommendation_async(self, rec_id: int, user_id: Optional[str], exit_price: Decimal, 
                                          db_session: Optional[Session] = None, reason: str = "MANUAL_CLOSE", 
-                                         rebuild_alerts: bool = True):
+                                         rebuild_alerts: bool = True, *, venue_crossing: ScalarCrossing | None = None):
         """✅ FIXED: Added exit_price validation from v106."""
         if db_session is None:
              with session_scope() as s: 
-                 return await self.close_recommendation_async(rec_id, user_id, exit_price, s, reason, rebuild_alerts)
+                 return await self.close_recommendation_async(rec_id, user_id, exit_price, s, reason, rebuild_alerts, venue_crossing=venue_crossing)
         
         rec = self.repo.get_for_update(db_session, rec_id)
         if not rec: 
@@ -764,8 +774,11 @@ class LifecycleService:
             await self._commit_and_dispatch(db_session, rec, rebuild_alerts=rebuild_alerts)
             return self.repo._to_entity(rec)
 
+        venue_crossing = _scoped_scalar_crossing(rec, venue_crossing)
+        scalar_exit = reason in {"SL_HIT", "PROFIT_STOP_HIT", "TP_HIT", "AUTO_FINAL", "PARTIAL_FINAL", "AUTO_CLOSE_FINAL_TP"}
+        crossing_fields = scalar_crossing_fields(venue_crossing) if venue_crossing is not None or scalar_exit else None
         close_event_data = self._stage_recommendation_close(db_session, rec, exit_price, reason=reason,
-                                                            mode="AUTO" if is_system else "MANUAL")
+                                                            mode="AUTO" if is_system else "MANUAL", evidence=crossing_fields)
         await self._sync_tracked_trades_from_recommendation(
             db_session,
             rec,
@@ -781,7 +794,7 @@ class LifecycleService:
         # ✅ FIXED: Added await (from v106)
         await self.notify_reply(
             rec.id,
-            f"✅ Signal Closed at {_format_price(exit_price)}",
+            f"✅ Signal Closed at {_format_price(exit_price)}" + (f"\n{scalar_notice_time(venue_crossing)}" if crossing_fields else ""),
             db_session,
             operation="CLOSE",
         )
@@ -789,7 +802,7 @@ class LifecycleService:
         return self.repo._to_entity(rec)
 
     async def partial_close_async(self, rec_id: int, user_id: str, close_percent: Decimal, 
-                                  price: Decimal, db_session: Session, triggered_by: str = "MANUAL"):
+                                  price: Decimal, db_session: Session, triggered_by: str = "MANUAL", *, venue_crossing: ScalarCrossing | None = None):
         """✅ FIXED: Corrected Decimal comparison and actual_close logic from v106."""
         rec = self.repo.get_for_update(db_session, rec_id)
         if not rec: 
@@ -810,6 +823,7 @@ class LifecycleService:
             
         actual_close, pnl, partial_event_data = self._stage_recommendation_partial(
             db_session, rec, close_percent, price, mode=triggered_by,
+            evidence=scalar_crossing_fields(_scoped_scalar_crossing(rec, venue_crossing)) if triggered_by == "AUTO" else None,
         )
         await self._sync_tracked_trades_from_recommendation(
             db_session,
@@ -1387,7 +1401,7 @@ class LifecycleService:
                                         event_data={'price': float(price), 'mode': mode, **(evidence or {})},
                                         **({'event_timestamp': event_at} if event_at is not None else {})))
 
-    async def process_tp_hit_event(self, item_id: int, target_index: int, price: Decimal):
+    async def process_tp_hit_event(self, item_id: int, target_index: int, price: Decimal, *, venue_crossing: ScalarCrossing | None = None):
         # Refuse an unusable trigger price before any write: notify_reply commits the TP event and queues
         # the notice, so a later refusal in partial_close_async would leave a recorded hit with no close.
         if price is None or not price.is_finite() or price <= 0:
@@ -1402,12 +1416,13 @@ class LifecycleService:
             if any(e.event_type == event_type for e in (rec_orm.events or [])): 
                 return
             
-            self._stage_recommendation_target(s, rec_orm, target_index, price, "AUTO")
+            venue_crossing = _scoped_scalar_crossing(rec_orm, venue_crossing)
+            self._stage_recommendation_target(s, rec_orm, target_index, price, "AUTO", evidence=scalar_crossing_fields(venue_crossing))
             
             # ✅ FIXED: Added await (from v106)
             await self.notify_reply(
                 rec_orm.id, 
-                f"🎯 Hit TP{target_index} at {_format_price(price)}!", 
+                f"🎯 Hit TP{target_index} at {_format_price(price)}!\n{scalar_notice_time(venue_crossing)}",
                 db_session=s
             )
             s.flush()
@@ -1422,7 +1437,8 @@ class LifecycleService:
             
             if analyst_uid and close_percent > 0:
                 await self.partial_close_async(
-                    rec_orm.id, analyst_uid, close_percent, price, s, triggered_by="AUTO"
+                    rec_orm.id, analyst_uid, close_percent, price, s, triggered_by="AUTO",
+                    **({"venue_crossing": venue_crossing} if venue_crossing is not None else {})
                 )
             
             rec_orm = self.repo.get(s, item_id)
@@ -1434,7 +1450,8 @@ class LifecycleService:
             
             if (should_close or rec_orm.open_size_percent < Decimal('0.1')) and rec_orm.status == RecommendationStatusEnum.ACTIVE:
                  await self.close_recommendation_async(
-                     rec_orm.id, analyst_uid, price, s, "AUTO_FINAL", rebuild_alerts=False
+                     rec_orm.id, analyst_uid, price, s, "AUTO_FINAL", rebuild_alerts=False,
+                     **({"venue_crossing": venue_crossing} if venue_crossing is not None else {})
                  )
             elif close_percent <= 0:
                 await self._commit_and_dispatch(s, rec_orm, rebuild_alerts=False)
@@ -2314,12 +2331,13 @@ class LifecycleService:
         session.add(RecommendationEvent(recommendation_id=rec.id, event_type='ACTIVATED', event_data=event_data,
                                         **({'event_timestamp': event_at} if event_at is not None else {})))
 
-    async def process_activation_event(self, item_id: int, activation_price=None, late: bool = False):
+    async def process_activation_event(self, item_id: int, activation_price=None, late: bool = False, *, venue_crossing: ScalarCrossing | None = None):
         with session_scope() as s:
             rec = self.repo.get_for_update(s, item_id)
             if rec is None or rec.status != RecommendationStatusEnum.PENDING or getattr(rec, 'native_order_kind', None) is not None:
                 return
-            event_data = {"mode": "AUTO"}
+            venue_crossing = _scoped_scalar_crossing(rec, venue_crossing)
+            event_data = {"mode": "AUTO", **scalar_crossing_fields(venue_crossing)}
             if activation_price is not None:
                 rec.entry_activation_price = _to_decimal(activation_price)
                 rec.entry_activation_late = bool(late)
@@ -2330,7 +2348,7 @@ class LifecycleService:
             _alerts = getattr(self, "alert_service", None)
             if _alerts:
                 _alerts.reseed_engine_state_for_recommendation(rec)
-            await self.notify_reply(rec.id, "▶️ ACTIVE!", db_session=s)
+            await self.notify_reply(rec.id, f"▶️ ACTIVE!\n{scalar_notice_time(venue_crossing)}", db_session=s)
             await self._commit_and_dispatch(s, rec, rebuild_alerts=True)
 
     @staticmethod
