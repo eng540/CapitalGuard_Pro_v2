@@ -19,6 +19,7 @@
 import asyncio
 import json
 import logging
+import math
 import time
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -29,6 +30,13 @@ import websockets
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 log = logging.getLogger(__name__)
+
+
+def _positive_agg_trade_price(raw: Any) -> float:
+    price = float(raw)
+    if not math.isfinite(price) or price <= 0:
+        raise ValueError("aggTrade price must be positive and finite")
+    return price
 
 
 @dataclass(frozen=True)
@@ -146,6 +154,7 @@ class BinanceWSClient:
         self._retry_timers: Dict[str, Any] = {}
         self._gap_start_mono: Dict[str, float] = {}
         self._rejects: Dict[str, int] = {}
+        self._recovery_price_rejects: Dict[str, int] = {}
 
         # Test hook: injectable REST getter async (symbol, from_id, limit) -> list[dict]
         self._rest_get = rest_get or self._http_get_agg_trades
@@ -334,6 +343,7 @@ class BinanceWSClient:
         self._backfill_failures.pop(key, None)
         self._gap_start_mono.pop(key, None)
         self._rejects.pop(key, None)
+        self._recovery_price_rejects.pop(key, None)
         handle = self._retry_timers.pop(key, None)
         if handle is not None:
             try:
@@ -474,17 +484,14 @@ class BinanceWSClient:
             reason = "id_or_time"
         else:
             try:
-                price = float(payload.get("p"))
-                if price <= 0:
-                    reason = "price"
-                else:
-                    return {
-                        "symbol": symbol,
-                        "price": price,
-                        "venue_ts": int(payload["T"]),
-                        "agg_id": int(payload["a"]),
-                    }
-            except (TypeError, ValueError):
+                price = _positive_agg_trade_price(payload.get("p"))
+                return {
+                    "symbol": symbol,
+                    "price": price,
+                    "venue_ts": int(payload["T"]),
+                    "agg_id": int(payload["a"]),
+                }
+            except (TypeError, ValueError, OverflowError):
                 reason = "price"
         count = self._rejects.get(symbol or "?", 0) + 1
         self._rejects[symbol or "?"] = count
@@ -602,6 +609,29 @@ class BinanceWSClient:
             return {}
         return {'plan_price': price, 'plan_first_trade_id': first, 'plan_last_trade_id': last, 'plan_exact_replay': True}
 
+    async def _deliver_recovery(self, symbol: str, prior: int, payload: dict) -> None:
+        """Advance only after enqueueing; preserve any concurrent rewind."""
+        if self._last_agg_id.get(symbol) != prior:
+            raise RuntimeError("continuity")
+        await self._emit(payload)
+        if self._last_agg_id.get(symbol) != prior:
+            raise RuntimeError("continuity")
+        self._last_agg_id[symbol] = payload["agg_id"]
+
+    async def _flush_recovery_window(self, symbol: str, window: dict) -> None:
+        await self._deliver_recovery(symbol, window["first_id"] - 1, {
+            "symbol": symbol,
+            "price": window["close"],
+            "low": window["low"],
+            "high": window["high"],
+            "close": window["close"],
+            "venue_ts": window["t0"],
+            "venue_ts_end": window["t1"],
+            "agg_id": window["last_id"],
+            "replay": True,
+            "window": window["n"],
+        })
+
     async def _backfill_symbol(self, symbol: str) -> None:
         """
         Fill the gap [watermark+1 .. head] via fapi aggTrades (fromId inclusive),
@@ -636,22 +666,45 @@ class BinanceWSClient:
                 for row in rows:
                     last = self._last_agg_id.get(symbol)
                     if last is None:
-                        break  # state cleared mid-backfill (unsubscribed)
-                    agg_id = int(row["a"])
-                    if agg_id <= last:
+                        return  # unsubscribed while waiting for the provider
+                    agg_id = row["a"]
+                    if type(agg_id) is not int or agg_id < 0:
+                        raise RuntimeError("invalid recovery sequence")
+                    previous = window["last_id"] if window is not None else last
+                    if agg_id <= previous:
                         continue
-                    self._last_agg_id[symbol] = agg_id
-                    price = float(row["p"])
-                    ts = int(row["T"])
+                    if agg_id != previous + 1:
+                        raise RuntimeError("continuity")  # do not jump over an absent ID
+                    ts = row["T"]
+                    if type(ts) is not int or ts <= 0:
+                        raise RuntimeError("invalid recovery timestamp")
+                    try:
+                        price = _positive_agg_trade_price(row.get("p"))
+                    except (TypeError, ValueError, OverflowError):
+                        # End the preceding priced window before consuming this
+                        # identified reject. Never bridge it with a price range.
+                        if window is not None:
+                            await self._flush_recovery_window(symbol, window)
+                            window = None
+                        if self._last_agg_id.get(symbol) != agg_id - 1:
+                            raise RuntimeError("continuity")
+                        count = self._recovery_price_rejects.get(symbol, 0) + 1
+                        self._recovery_price_rejects[symbol] = count
+                        log.warning(
+                            "BinanceWSClient: rejected recovery price market=%s symbol=%s agg_id=%d venue_ts=%d total=%d",
+                            self.MARKET, symbol, agg_id, ts, count,
+                        )
+                        self._last_agg_id[symbol] = agg_id
+                        continue
                     if collapse:
                         if window is None:
-                            window = {"low": price, "high": price, "t0": ts, "n": 0}
+                            window = {"low": price, "high": price, "t0": ts, "first_id": agg_id, "n": 0}
                         window["low"] = min(window["low"], price)
                         window["high"] = max(window["high"], price)
                         window.update(close=price, t1=ts, last_id=agg_id)
                         window["n"] += 1
                         continue
-                    await self._emit({
+                    await self._deliver_recovery(symbol, last, {
                         "symbol": symbol,
                         "price": price,
                         "venue_ts": ts,
@@ -660,21 +713,7 @@ class BinanceWSClient:
                         **self._plan_replay_payload(symbol, row),
                     })
                 if window is not None:
-                    # One window per page: extremes of every trade in it, the
-                    # first trade time as venue_ts (conservative creation
-                    # horizon) and the last as venue_ts_end.
-                    await self._emit({
-                        "symbol": symbol,
-                        "price": window["close"],
-                        "low": window["low"],
-                        "high": window["high"],
-                        "close": window["close"],
-                        "venue_ts": window["t0"],
-                        "venue_ts_end": window["t1"],
-                        "agg_id": window["last_id"],
-                        "replay": True,
-                        "window": window["n"],
-                    })
+                    await self._flush_recovery_window(symbol, window)
                 if len(rows) < self._BACKFILL_PAGE_LIMIT:
                     break  # server returned everything it has up to the head
                 if pages >= (self._BACKFILL_MAX_PAGES_COLLAPSED if collapse else self._BACKFILL_MAX_PAGES):
@@ -698,8 +737,7 @@ class BinanceWSClient:
                         continue
                     if agg_id != last + 1:
                         raise RuntimeError("continuity")
-                    self._last_agg_id[symbol] = agg_id
-                    await self._emit({
+                    await self._deliver_recovery(symbol, last, {
                         "symbol": symbol,
                         "price": tick["price"],
                         "venue_ts": tick["venue_ts"],
@@ -748,8 +786,7 @@ class BinanceWSClient:
                     self._gap_start_mono.setdefault(symbol, time.monotonic())
                     self._start_resync(symbol)
                     return
-                self._last_agg_id[symbol] = agg_id
-                await self._emit({
+                await self._deliver_recovery(symbol, last, {
                     "symbol": symbol,
                     "price": tick["price"],
                     "venue_ts": tick["venue_ts"],
