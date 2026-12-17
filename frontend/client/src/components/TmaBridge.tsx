@@ -1,6 +1,6 @@
 import { applyTelegramViewport, getTelegramWebApp } from "@/lib/tma";
 import { trpc } from "@/lib/trpc";
-import { useEffect, useState } from "react";
+import React, { useEffect, useState } from "react";
 
 export default function TmaBridge() {
   const [insideTelegram, setInsideTelegram] = useState(false);
@@ -17,7 +17,7 @@ export default function TmaBridge() {
 
   const retryVerification = () => {
     const app = getTelegramWebApp();
-    if (!app?.initData) {
+    if (!app?.initData?.trim()) {
       setAuthState("error");
       return;
     }
@@ -31,8 +31,11 @@ export default function TmaBridge() {
     app.ready?.();
     app.expand?.();
     applyTelegramViewport(app);
+    // The SDK creates WebApp in ordinary browsers too. Only a launch payload
+    // warrants verification, and its presence alone never proves a session.
+    if (!app.initData?.trim()) return;
     setInsideTelegram(true);
-    if (!app.initData || telegramLogin.isPending) { setAuthState("error"); return; }
+    if (telegramLogin.isPending) { setAuthState("error"); return; }
     retryVerification();
   // Telegram injects initData once for each Mini App launch; do not re-auth on renders.
   // eslint-disable-next-line react-hooks/exhaustive-deps
