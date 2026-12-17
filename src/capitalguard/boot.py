@@ -102,6 +102,7 @@ def build_services(ptb_app: Optional[Application] = None, *,
         publication_outbox_service = PublicationOutboxService(
             repo=recommendation_repo,
             notifier=notifier,
+            pickup_trace_lab_channel=settings.PUBLICATION_PICKUP_TRACE_LAB_CHANNEL,
         )
         services["publication_outbox_service"] = publication_outbox_service
 
