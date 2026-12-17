@@ -115,6 +115,15 @@ export default function Workspace() {
     <header className="mb-8 flex flex-col justify-between gap-5 lg:flex-row lg:items-end"><div><p className="mb-2 text-xs font-semibold uppercase tracking-[.2em] text-cyan-300">المحفظة</p><h1 className="text-3xl font-semibold tracking-tight">{stale ? "مراكزي وتوصياتي · آخر قراءة ناجحة" : "مراكزي وتوصياتي"}</h1><p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">{stale ? "الأرقام أدناه من آخر قراءة ناجحة وقد تكون قديمة، لا قراءة مباشرة الآن." : "ابدأ بما يحتاج قرارًا الآن، ثم راجع مراكزك وسجل الأحداث. كل رقم وحالة هنا قراءة مباشرة من Core."}</p></div><div className="flex gap-3"><Button variant="outline" className="border-white/10 bg-white/[.03]" asChild></Button><Button className="bg-cyan-400 text-slate-950 hover:bg-cyan-300" asChild><Link href="/recommendations">استكشاف التوصيات <ChevronLeft className="mr-1 h-4 w-4" /></Link></Button></div></header>
     <CoreConnectionStatus />
     <LiveSignalStatus />
+    <section className="mt-6 rounded-3xl border border-white/10 bg-card/70 p-5" aria-labelledby="analyst-directory-heading">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 id="analyst-directory-heading" className="font-semibold">ملفات المحللين</h2>
+          <p className="mt-1 text-sm text-muted-foreground">قارن الأداء في السوق والفترة نفسيهما، حسب ما يحق لك الاطلاع عليه.</p>
+        </div>
+        <Button asChild variant="outline"><Link href="/analysts">ملفات المحللين والمقارنة</Link></Button>
+      </div>
+    </section>
     <section className="mt-6 rounded-3xl border border-white/10 bg-card/70 p-5">
       <SectionTitle eyebrow="متابعة" title="متابعة القنوات" action={<Button aria-expanded={managingChannels} type="button" variant="outline" onClick={() => setManagingChannels(open => !open)}>{managingChannels ? "إخفاء المتابعة" : "إدارة متابعة القنوات"}</Button>}/>
       {managingChannels ? <ChannelFollowingControls/> : null}

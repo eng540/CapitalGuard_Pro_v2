@@ -41,7 +41,7 @@ export default function Analysts() {
       <AnalystScopePicker market={market} days={days} onMarket={value => updateScope({ market: value })} onDays={(value: AnalystDays) => updateScope({ days: String(value) })}/>
       <p className="my-4 text-sm text-muted-foreground">لكل طرف تُقارن التوصيات المنشورة التي يحق لك رؤيتها فقط، حتى عند مقارنة ملفك. تُعرض المقامات كما هي بلا ترتيب أو عائد رأس مال.</p>
       {selected.length < 2 ? <p>اختر محللين للبدء.</p> : enabled && comparison.isFetching ? <p role="status">جارٍ التحقق من الوصول وتحميل المقارنة…</p> : !frame ? <p role="alert">تعذر عرض المقارنة. جرّب فترة أقصر أو اختر محللين آخرين.</p> : <div className="grid gap-3 lg:grid-cols-2">
-        {frame.reports.map(report => <article key={report.analyst.code} className="min-w-0 rounded-xl border border-white/8 p-4"><h2 className="font-semibold">{report.analyst.name} · <bdi>{report.analyst.code}</bdi></h2><AnalystScopedMetrics report={report}/></article>)}
+        {frame.reports.map(report => <article key={report.analyst.code} className="min-w-0 rounded-xl border border-white/8 p-4"><h2 className="font-semibold">{report.analyst.name} · <bdi>{report.analyst.code}</bdi></h2><AnalystScopedMetrics report={report} comparison/></article>)}
       </div>}
     </section>
   </main></DashboardLayout>;
