@@ -21,7 +21,7 @@ async def test_breakout_routes_verify_signed_session_before_core(action, identit
     body = dict(initData=signed if identity != 'absent' else '', actor_telegram_id=9999,
                 asset='BTCUSDT', market='Spot', side='LONG', order_type='BREAKOUT', entry=100, stop_loss=90,
                 targets_raw='120@100', channel_ids=[], leverage=None)
-    service = SimpleNamespace(preview_recommendation_async=AsyncMock(return_value={'mode':'PREVIEW'}))
+    service = SimpleNamespace(preview_recommendation_async=AsyncMock(return_value={'mode':'PREVIEW','order_type':'BREAKOUT','entry':'100'}))
     confirm = AsyncMock(return_value={'ok':True,'publication':{'state':'SAVED','queued_delivery_count':0}})
     monkeypatch.setattr(webapp, 'WebCommandService', lambda: SimpleNamespace(confirm_analyst_recommendation=confirm))
     from contextlib import nullcontext
@@ -31,7 +31,7 @@ async def test_breakout_routes_verify_signed_session_before_core(action, identit
         fn, payload = webapp.preview_recommendation_webapp, webapp.WebAppSignal(**body)
     else:
         fn = webapp.confirm_recommendation_webapp
-        payload = webapp.AnalystRecommendationConfirm(**body,idempotency_key='synthetic-request-key-001')
+        payload = webapp.AnalystRecommendationConfirm(**body,idempotency_key='synthetic-request-key-001',preview_token='synthetic-bound-preview')
     if identity != 'valid':
         with pytest.raises(HTTPException) as denied:
             await fn(payload, request)

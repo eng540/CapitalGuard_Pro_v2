@@ -87,9 +87,14 @@ async def test_web_confirm_activates_only_after_commit(registry, monkeypatch):
     s = registry()
     svc, announced = _service(monkeypatch)
     analyst, channel = _analyst(s)
+    from capitalguard.config import settings as _settings
+    monkeypatch.setattr(_settings, "API_KEY", "test-preview-binding-key")
+    from tests.test_webapp_preview_binding_20261217 import issue_bound_token
+    recommendation = dict(PAYLOAD, target_channel_ids={channel.telegram_channel_id})
     out = await WebCommandService().confirm_analyst_recommendation(
         s, actor_telegram_id=analyst.telegram_user_id, idempotency_key="p1-web-confirm-0001",
-        creation_service=svc, recommendation=dict(PAYLOAD, target_channel_ids={channel.telegram_channel_id}),
+        creation_service=svc, recommendation=recommendation,
+        preview_token=issue_bound_token(analyst.telegram_user_id, recommendation),
     )
     rec_id = s.query(Recommendation).one().id
     assert out["publication"]["state"] == "QUEUED"

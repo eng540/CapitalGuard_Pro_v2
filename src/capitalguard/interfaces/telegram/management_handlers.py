@@ -867,14 +867,6 @@ def _contract_summary_lines(report: dict) -> list:
 _RETIRED_CHANNEL_PORTFOLIO = "أُوقفت شاشة محافظ القنوات القديمة. لصفقاتك الشخصية استخدم /mytrades."
 
 
-@uow_transaction
-@require_active_user
-async def channel_portfolios_command_entry(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
-    """Compatibility notice for saved commands, with no parallel summary or trade query."""
-    if update.message:
-        await update.message.reply_text(_RETIRED_CHANNEL_PORTFOLIO)
-
-
 async def on_channel_portfolio_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Old inline buttons receive a notice only. No account data is needed or disclosed."""
     await update.callback_query.answer(_RETIRED_CHANNEL_PORTFOLIO, show_alert=True)

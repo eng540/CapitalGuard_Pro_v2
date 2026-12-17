@@ -129,7 +129,7 @@ export type CoreHistoricalIntakeListResponse = { ok: true; batches: CoreHistoric
 export type CoreHistoricalCorrectionFields = { asset?: string; side?: "LONG" | "SHORT"; market?: string; order_type?: string; entry?: string | number; stop_loss?: string | number; targets?: Array<{ price: string | number; percentage?: string | number }> };
 export type CoreHistoricalIntakeReportResponse = { ok: true; report: { batch_id: number; batch_ref: string; status: string; source_kind: string; counts: Record<string, number | string>; readiness: Record<string, boolean>; signals: Array<Record<string, unknown>>; next_action: string } };
 export type CoreAnalystRecommendationInput = { actorTelegramId: number; asset: string; side: "LONG" | "SHORT"; market: string; orderType: "LIMIT" | "MARKET" | "STOP_MARKET"; entry: number; stopLoss: number; targetsRaw: string; notes?: string; leverage?: string; channelIds: number[]; reviewedMarketEntry?: string };
-export type CoreAnalystRecommendationPreview = { schema_version: number; mode: "PREVIEW"; asset: string; side: "LONG" | "SHORT"; market: string; order_type: "LIMIT" | "MARKET" | "STOP_MARKET"; entry: string; stop_loss: string; targets: Array<{ price: string; close_percent: number }>; live_price: string | null; publication: { state: "NOT_QUEUED"; eligible_channel_count: number } };
+export type CoreAnalystRecommendationPreview = { schema_version: number; mode: "PREVIEW"; preview_token: string; asset: string; side: "LONG" | "SHORT"; market: string; order_type: "LIMIT" | "MARKET" | "STOP_MARKET"; entry: string; stop_loss: string; targets: Array<{ price: string; close_percent: number }>; live_price: string | null; leverage_x: number | null; notes: string; publication: { state: "NOT_QUEUED"; eligible_channel_count: number; channels: Array<{ id: number; title: string }> } };
 export type CoreAnalystRecommendationConfirmation = { ok: true; entity_type: "RECOMMENDATION"; public_ref: string; publication: { state: "SAVED" | "QUEUED"; queued_delivery_count: number }; replayed: boolean };
 export type CoreAnalystPublicationChannel = { id: number; title: string; username: string | null };
 export type CoreAnalystPublicationStatus = {
@@ -291,7 +291,8 @@ export async function corePreviewAnalystRecommendation(input: CoreAnalystRecomme
   const result = await coreCommand("/api/webapp/recommendations/preview", analystRecommendationPayload(input), fetchImpl, env);
   const preview = result.preview;
   if (!preview || typeof preview !== "object" || (preview as { mode?: unknown }).mode !== "PREVIEW") throw new Error("CAPITALGUARD_CORE_ANALYST_PREVIEW_INVALID");
-  return preview as CoreAnalystRecommendationPreview;
+  if (typeof result.preview_token !== "string" || !result.preview_token) throw new Error("CAPITALGUARD_CORE_ANALYST_PREVIEW_INVALID");
+  return { ...preview, preview_token: result.preview_token } as CoreAnalystRecommendationPreview;
 }
 
 export async function coreGetAnalystPublicationChannels(actorTelegramId: number, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CoreAnalystPublicationChannel[]> {
@@ -318,10 +319,8 @@ export async function coreGetAnalystAssets(market: "Spot" | "Futures", fetchImpl
   return (result as { items: CoreAnalystAsset[] }).items;
 }
 
-export async function coreConfirmAnalystRecommendation(input: CoreAnalystRecommendationInput & { idempotencyKey: string }, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CoreAnalystRecommendationConfirmation> {
-  const key = input.idempotencyKey.trim();
-  if (key.length < 16 || key.length > 128) throw new Error("CAPITALGUARD_IDEMPOTENCY_KEY_INVALID");
-  const result = await coreCommand("/api/webapp/recommendations/confirm", { ...analystRecommendationPayload(input), idempotency_key: key }, fetchImpl, env);
+export async function coreConfirmAnalystRecommendation(input: CoreAnalystRecommendationInput & { previewToken: string }, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CoreAnalystRecommendationConfirmation> {
+  const result = await coreCommand("/api/webapp/recommendations/confirm", { ...analystRecommendationPayload(input), preview_token: input.previewToken }, fetchImpl, env);
   if (result.entity_type !== "RECOMMENDATION" || typeof result.public_ref !== "string" || !result.publication) throw new Error("CAPITALGUARD_CORE_ANALYST_CONFIRM_INVALID");
   return result as unknown as CoreAnalystRecommendationConfirmation;
 }
@@ -581,11 +580,23 @@ export async function coreGetHistoricalTrustReadiness(actorTelegramId: number, f
   return result as CoreHistoricalTrustReadiness;
 }
 
-export async function coreReviewHistoricalBatch(input: { actorTelegramId: number; batchId: number; approved: boolean; note?: string; idempotencyKey: string }, fetchImpl: typeof fetch = fetch, env = process.env) {
+export type CoreBatchReviewPreview = {
+  id: number; ref: string; status: string; source_kind: string; total_records: number;
+  accepted_records: number; rejected_records: number; can_approve: boolean; snapshot: string;
+  contents: Array<{ id: number; status: string; source_message_id: number | null; excerpt: string; excerpt_truncated: boolean; rejection_reason: string | null }>;
+};
+export async function corePreviewHistoricalBatchReview(actorTelegramId: number, batchId: number, fetchImpl: typeof fetch = fetch, env = process.env) {
+  const result = await coreReadOnlyFetch(query(`/api/webapp/owner/review-batches/${batchId}/preview`, { actor_telegram_id: String(actorTelegramId) }), {}, fetchImpl, env) as { ok?: boolean; batch?: CoreBatchReviewPreview } | null;
+  if (!result?.ok || result.batch?.id !== batchId || !Array.isArray(result.batch.contents) || !/^[a-f0-9]{64}$/.test(result.batch.snapshot)) throw new Error("CAPITALGUARD_CORE_REVIEW_PREVIEW_INVALID");
+  return result.batch;
+}
+
+export async function coreReviewHistoricalBatch(input: { actorTelegramId: number; batchId: number; approved: boolean; note?: string; reviewedSnapshot?: string; idempotencyKey: string }, fetchImpl: typeof fetch = fetch, env = process.env) {
   return coreCommand("/api/webapp/owner/review-batches", {
     actor_telegram_id: input.actorTelegramId,
     batch_id: input.batchId,
     approved: input.approved,
+    ...(input.reviewedSnapshot ? { reviewed_snapshot: input.reviewedSnapshot } : {}),
     note: input.note,
     idempotency_key: input.idempotencyKey,
   }, fetchImpl, env);
@@ -628,7 +639,14 @@ export async function coreReplayReviewedBatchFromBinance(input: CoreHistoricalBa
  * receives or stores a bot token; it accepts identity data only after this
  * server-to-server check succeeds.
  */
-export async function coreVerifyTelegramInitData(initData: string, fetchImpl: typeof fetch = fetch, env = process.env): Promise<{ ok: true; telegram_id: number; role?: "admin" | "analyst" | "trader" }> {
+export async function coreReadWorkspaceRole(actorTelegramId: number, fetchImpl: typeof fetch = fetch, env = process.env): Promise<{ role: "user" | "trader" | "analyst" | "admin"; canCreateRecommendation: boolean }> {
+  const result = await coreReadOnlyFetch(query("/api/webapp/identity/workspace-role", { actor_telegram_id: String(actorTelegramId) }), {}, fetchImpl, env) as { role?: unknown; can_create_recommendation?: unknown } | null;
+  const role = result?.role;
+  if (role !== "user" && role !== "trader" && role !== "analyst" && role !== "admin") throw new Error("CAPITALGUARD_CORE_WORKSPACE_ROLE_INVALID");
+  return { role, canCreateRecommendation: result?.can_create_recommendation === true };
+}
+
+export async function coreVerifyTelegramInitData(initData: string, fetchImpl: typeof fetch = fetch, env = process.env): Promise<{ ok: true; telegram_id: number; role?: "user" | "admin" | "analyst" | "trader" }> {
   const normalized = initData.trim();
   if (!normalized || normalized.length > 10_000) throw new Error("CAPITALGUARD_TMA_INITDATA_INVALID");
   let payload: Record<string, unknown>;
@@ -657,7 +675,7 @@ export async function coreVerifyTelegramInitData(initData: string, fetchImpl: ty
   const role = payload.role;
   return {
     ok: true as const, telegram_id: payload.telegram_id,
-    ...(role === "admin" || role === "analyst" || role === "trader" ? { role } : {}),
+    ...(role === "user" || role === "admin" || role === "analyst" || role === "trader" ? { role } : {}),
   };
 
 }

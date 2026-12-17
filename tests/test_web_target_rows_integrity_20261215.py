@@ -43,7 +43,7 @@ async def test_each_existing_web_form_rejects_invalid_derived_row_before_command
     create=AsyncMock(side_effect=AssertionError('malformed targets must not reach the command'))
     monkeypatch.setattr(webapp.WebCommandService,'confirm_analyst_recommendation',create)
     order=dict(asset='BTCUSDT',market='Spot',side='LONG',order_type='MARKET',entry=0,
-               stop_loss=0.0001, targets_raw=raw,idempotency_key='strict-targets-fixture-1')
+               stop_loss=0.0001, targets_raw=raw,preview_token='test-preview')
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='https://synthetic.invalid') as client:
         response=(await client.post(path,json=order)).json()
     assert response['error']=={'code':'VALIDATION_ERROR','message':message}

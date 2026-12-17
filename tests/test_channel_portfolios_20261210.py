@@ -54,14 +54,6 @@ def _ctx():
     return ctx
 
 
-def _cmd(s, u):
-    upd = MagicMock()
-    upd.message.reply_text = AsyncMock()
-    asyncio.run(inspect.unwrap(mh.channel_portfolios_command_entry)(upd, _ctx(), db_session=s, db_user=u))
-    call = upd.message.reply_text.await_args
-    return str(call.args[0]), call.kwargs.get("reply_markup")
-
-
 def _cb(s, u, data):
     q = MagicMock()
     q.data = data
@@ -73,12 +65,15 @@ def _cb(s, u, data):
     return q
 
 
-def test_retired_command_directs_to_personal_trades(db_session):
-    user, _, _ = _world(db_session)
-    text, markup = _cmd(db_session, user)
-    assert "/mytrades" in text
-    assert "مفتوحة" not in text and "مغلقة" not in text
-    assert markup is None
+def test_retired_command_has_no_registration():
+    from capitalguard.interfaces.telegram import commands
+    from telegram.ext import CommandHandler
+
+    app = MagicMock()
+    commands.register_commands(app)
+    installed = {name for call in app.add_handler.call_args_list if isinstance(call.args[0], CommandHandler) for name in call.args[0].commands}
+    assert "channelportfolios" not in installed
+    assert "mytrades" in installed
 
 
 def test_old_button_cannot_render_a_parallel_summary(db_session):
@@ -95,3 +90,16 @@ def test_retired_command_is_not_advertised():
     assert "channelportfolios" not in {command.command for command in native_commands(menu)}
     assert "/channelportfolios" not in directory(menu)
     assert "/mytrades" in directory(menu)
+
+
+def test_personal_trade_command_still_serves_its_original_scope(db_session):
+    user, _, _ = _world(db_session)
+    update = MagicMock()
+    update.message.reply_text = AsyncMock()
+    asyncio.run(inspect.unwrap(mh.my_trades_command_entry)(update, _ctx(), db_session=db_session, db_user=user))
+    text = update.message.reply_text.await_args.args[0]
+    assert "صفقاتي" in text
+    assert "بانتظار التفعيل: 1" in text
+    assert "مفعّلة: 3" in text  # includes the direct trade; excludes WATCH and the other user
+    assert "مغلقة بعد التفعيل: 2" in text
+    assert "قناة أ" not in text and "قناة ب" not in text

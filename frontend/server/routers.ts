@@ -5,6 +5,7 @@ import { sdk, SESSION_TTL_MS } from "./_core/sdk";
 import { clientNetworkKey, webResourceLimits, withRpcPermit } from "./_core/resource-limits";
 import { systemRouter } from "./_core/systemRouter";
 import { publicProcedure, router } from "./_core/trpc";
+import { coreReadWorkspaceRole } from "./core-adapter";
 import { capitalguardRouter } from "./capitalguard";
 import * as db from "./db";
 import { authenticateTelegramInitData, telegramAuthRejection, telegramAuthServiceError } from "./telegram-auth";
@@ -13,7 +14,14 @@ export const appRouter = router({
     // if you need to use socket.io, read and register route in server/_core/index.ts, all api should start with '/api/' so that the gateway can route correctly
   system: systemRouter,
   auth: router({
-    me: publicProcedure.query(opts => opts.ctx.user),
+    me: publicProcedure.query(async ({ ctx }) => {
+      if (!ctx.user) return null;
+      const match = /^telegram:(\d+)$/.exec(ctx.user.openId);
+      if (!match) return { ...ctx.user, role: "user" as const, canCreateRecommendation: false };
+      const access = await coreReadWorkspaceRole(Number(match[1]));
+      if (access.role !== ctx.user.role) await db.upsertUser({ openId: ctx.user.openId, role: access.role });
+      return { ...ctx.user, ...access };
+    }),
     telegram: publicProcedure
       .input(z.object({ initData: z.string().trim().min(20).max(10_000) }))
       .mutation(({ ctx, input }) => withRpcPermit(ctx.limits ?? webResourceLimits, "login", clientNetworkKey(ctx.req), ctx.res, async () => {

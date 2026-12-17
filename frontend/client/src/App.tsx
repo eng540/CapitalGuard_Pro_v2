@@ -8,34 +8,26 @@ import { ThemeProvider } from "./contexts/ThemeContext";
 import Home from "./pages/Home";
 import Workspace from "./pages/Workspace";
 import Recommendations from "./pages/Recommendations";
-import Analysts from "./pages/Analysts";
-import AnalystDossier from "./pages/AnalystDossier";
-import SignalDiscovery from "./pages/SignalDiscovery";
 import Historical from "./pages/Historical";
-import RiskStudio from "./pages/RiskStudio";
 import Admin from "./pages/Admin";
 import SmartDropzone from "./pages/SmartDropzone";
 import AnalystWorkspace from "./pages/AnalystWorkspace";
-import StudioHub from "./pages/StudioHub";
+import { WorkspaceAccess } from "./components/WorkspaceAccess";
 
 function Router() {
   // make sure to consider if you need authentication for certain routes
   return (
     <Switch>
       <Route path={"/"} component={Home} />
-      <Route path={"/app"} component={SmartDropzone} />
-      <Route path={"/radar"} component={SmartDropzone} />
-      <Route path={"/portfolio"} component={Workspace} />
-      <Route path={"/studio"} component={StudioHub} />
-      <Route path={"/recommendations"} component={Recommendations} />
-      <Route path={"/analysts"} component={Analysts} />
-      <Route path={"/analysts/:code"} component={AnalystDossier} />
-      <Route path={"/signals"} component={SignalDiscovery} />
-      <Route path={"/analyst/workspace"} component={AnalystWorkspace} />
-      <Route path={"/historical"} component={Historical} />
-      <Route path={"/risk"} component={RiskStudio} />
-      <Route path={"/admin"} component={Admin} />
-      <Route path={"/smart"} component={SmartDropzone} />
+      <Route path="/app"><WorkspaceAccess destination="positions"><Workspace /></WorkspaceAccess></Route>
+      <Route path="/radar"><WorkspaceAccess destination="audit"><SmartDropzone /></WorkspaceAccess></Route>
+      <Route path="/portfolio"><WorkspaceAccess destination="positions"><Workspace /></WorkspaceAccess></Route>
+      <Route path="/studio"><WorkspaceAccess destination="create"><AnalystWorkspace /></WorkspaceAccess></Route>
+      <Route path="/recommendations"><WorkspaceAccess destination="positions"><Recommendations /></WorkspaceAccess></Route>
+      <Route path="/analyst/workspace"><WorkspaceAccess destination="create"><AnalystWorkspace /></WorkspaceAccess></Route>
+      <Route path="/historical"><WorkspaceAccess destination="audit"><Historical /></WorkspaceAccess></Route>
+      <Route path="/admin"><WorkspaceAccess destination="operations"><Admin /></WorkspaceAccess></Route>
+      <Route path="/smart"><WorkspaceAccess destination="audit"><SmartDropzone /></WorkspaceAccess></Route>
       <Route path={"/404"} component={NotFound} />
       {/* Final fallback route */}
       <Route component={NotFound} />

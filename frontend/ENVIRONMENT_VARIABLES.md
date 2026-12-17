@@ -25,9 +25,9 @@ Web authenticates users from Telegram Mini App `initData`. The browser sends thi
 
 For the Core-owned live read models and audited Web commands, set the same rotated service-secret value as `API_KEY` in the **Core** Railway service and as `CAPITALGUARD_CORE_API_KEY` in the **Web** Railway service. The Core variable is never browser-visible; the Web service forwards it only in server-to-server `Authorization: Bearer` requests.
 
-`CAPITALGUARD_ENABLE_LEGACY_OAUTH` remains disabled by default. Do not enable it on Railway unless a separately configured, real OAuth provider is introduced and reviewed.
+The retired template OAuth callback is disabled. The Web app uses Telegram sessions.
 
-For the private owner menu on the existing bot, set `TELEGRAM_WEB_APP_URL` to the final HTTPS Web origin and `TELEGRAM_WEB_APP_OWNER_CHAT_ID` to the owner's existing private chat ID, on **Core only**. On startup Core checks the private chat, updates only its Menu button if needed, and verifies the result with `getChatMenuButton`. Look for `telegram_owner_web_app_menu verified`, then open **Open CapitalGuard Web** in that private Telegram chat. These settings do not change the webhook, public menus, inline creator/portfolio buttons, BotFather short-name links, or the signed authentication flow. Leave both unset to skip reconciliation; that does not clear a previously set Telegram button. A normal browser intentionally receives a prompt to open the application through Telegram. The configured origin is also used on new internal inline launches for Portfolio, the Visual Creator, and the private values editor. The Web service serves Portfolio directly and forwards only the existing Core form/assets and required signed endpoints for the other two; Core owns their authorization and state. Verify both Web and Core builds are live before testing freshly generated buttons. Previously sent Telegram buttons keep their original URLs.
+For the private owner menu on the existing bot, set `TELEGRAM_WEB_APP_URL` to the final HTTPS Web origin and `TELEGRAM_WEB_APP_OWNER_CHAT_ID` to the owner's existing private chat ID, on **Core only**. On startup Core checks the private chat, updates only its Menu button if needed, and verifies the result with `getChatMenuButton`. Look for `telegram_owner_web_app_menu verified`, then open **Open CapitalGuard Web** in that private Telegram chat. These settings do not change the webhook, public menus, inline creator/portfolio buttons, BotFather short-name links, or the signed authentication flow. Leave both unset to skip reconciliation; that does not clear a previously set Telegram button. A normal browser intentionally receives a prompt to open the application through Telegram. The configured origin is also used on new internal inline launches for Portfolio, the Visual Creator, and the private values editor. The Web service serves Portfolio and the Arabic creation view directly and forwards the legacy `/new` Core form and the private values editor for compatibility. Core owns authorization and state. Verify both Web and Core builds are live before testing freshly generated buttons. Previously sent Telegram buttons keep their original URLs.
 
 ## Vercel
 
@@ -35,7 +35,7 @@ Import the repository with root directory `frontend`. Configure the same variabl
 
 ## Smart Dropzone
 
-The current implementation uses Manus built-in AI integration when it runs in Manus. Before enabling the Smart Dropzone on standalone Railway or Vercel, either connect a server-side AI provider through a dedicated adapter or hide the feature. Do not expose any AI provider key to the browser.
+Smart Dropzone calls its configured server-side AI provider through an adapter. The provider and credentials are distinct from the removed preview template. Do not expose any AI provider key to the browser.
 
 ### W1 session and analyst assignment rollout
 

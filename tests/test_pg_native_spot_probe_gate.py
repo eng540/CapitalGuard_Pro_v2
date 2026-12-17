@@ -300,9 +300,13 @@ async def test_committed_private_web_breakout_reaches_existing_sequence_writer_w
         analyst.user_type = UserType.ANALYST
         analyst.is_active = True
     with factory.begin() as session:
+        from capitalguard.config import settings as _settings
+        monkeypatch.setattr(_settings, "API_KEY", "test-preview-binding-key")
+        from tests.test_webapp_preview_binding_20261217 import issue_bound_token
         result = await WebCommandService().confirm_analyst_recommendation(
             session, actor_telegram_id=analyst_tg, idempotency_key='paper-atomic-confirm-regression',
             creation_service=creator, recommendation=opts,
+            preview_token=issue_bound_token(analyst_tg, opts),
         )
         assert result['publication'] == {'state': 'SAVED', 'queued_delivery_count': 0}
         record = session.query(Recommendation).filter_by(public_ref=result['public_ref']).one()

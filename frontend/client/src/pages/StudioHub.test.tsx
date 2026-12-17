@@ -12,6 +12,7 @@ describe("Studio hub", () => {
     expect(screen.getByRole("heading", { name: "الاستوديو والعمليات" })).toBeTruthy();
     expect(screen.getByRole("link", { name: /إنشاء ونشر توصية/ }).getAttribute("href")).toBe("/analyst/workspace");
     expect(screen.getByRole("link", { name: /مركز المراجعة/ }).getAttribute("href")).toBe("/admin");
+    for (const link of screen.getAllByRole("link")) expect(link.getAttribute("href")).not.toMatch(/^\/(?:risk|analysts|signals)(?:\/|$)/);
     expect(screen.getByText(/لا تستخدمها لاستقبال رسالة أو متابعة صفقة/)).toBeTruthy();
   });
 });

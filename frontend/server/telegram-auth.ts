@@ -16,7 +16,7 @@ export type TelegramWebIdentity = {
   openId: string;
   name: string;
   loginMethod: "telegram_mini_app";
-  role?: "trader" | "analyst" | "admin";
+  role?: "user" | "trader" | "analyst" | "admin";
 };
 
 /** A proven Telegram auth rejection. Only verification and local initData
@@ -113,7 +113,7 @@ export async function authenticateTelegramInitData(
   }
   // A malformed verifier result is a service contract failure, not a user denial.
   if (!verified || typeof verified.telegram_id !== "number" || !Number.isSafeInteger(verified.telegram_id) || verified.telegram_id <= 0
-    || (verified.role !== undefined && verified.role !== "admin" && verified.role !== "analyst" && verified.role !== "trader")) {
+    || (verified.role !== undefined && verified.role !== "user" && verified.role !== "admin" && verified.role !== "analyst" && verified.role !== "trader")) {
     throw new Error("CAPITALGUARD_TMA_VERIFY_CONTRACT_INVALID");
   }
   const identity = parseFreshTelegramInitData(initData, nowMs);

@@ -47,6 +47,7 @@ describe("W2 Web HTTP boundary", () => {
     const base = await start();
     expect((await fetch(`${base}/manus-storage`)).status).toBe(404);
     expect((await fetch(`${base}/manus-storage/fixture`)).status).toBe(404);
+    expect((await fetch(`${base}/api/oauth/callback`)).status).toBe(404);
     expect((await fetch(`${base}/health`)).status).toBe(200);
     expect(send.mock.calls.every(([resource]) => String(resource).startsWith(base))).toBe(true);
   });

@@ -283,6 +283,7 @@ def test_webapp_portfolio_uses_activation_price(monkeypatch):
     webapp = webapp_mod()
     monkeypatch.setattr(webapp, "validate_telegram_data", lambda data, token: {"id": 1})
     monkeypatch.setattr(webapp, "session_scope", lambda: contextlib.nullcontext(object()))
+    monkeypatch.setattr(webapp, "_require_workspace_actor", lambda *_: object())
     trade = _rec = None
     class TS:
         def get_open_positions_for_user(self, session, uid, *, scalar_web_only=False):

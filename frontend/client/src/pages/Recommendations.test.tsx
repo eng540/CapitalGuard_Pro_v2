@@ -67,6 +67,15 @@ describe("UserTrade close surface", () => {
     detailState = { isLoading: false, isError: false, data: { as_of: "2026-08-22T12:00:00Z", schema_version: "2026-08-22.1", item: activeItem }, refetch: vi.fn() };
   });
 
+  it("opens a signed actor’s detail from an encoded reference and clears only ref on dismissal", () => {
+    window.history.replaceState(null, "", `/recommendations?ref=${encodeURIComponent(activeItem.public_ref)}&keep=1`);
+    render(<Recommendations />);
+    expect(screen.getByText("تفاصيل قراءة من Core")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "إغلاق التفاصيل" }));
+    expect(window.location.search).toBe("?keep=1");
+    expect(screen.queryByText("تفاصيل قراءة من Core")).toBeNull();
+    window.history.replaceState(null, "", "/");
+  });
   it("requires explicit confirmation before close and sends only public_ref with an idempotency key", () => {
     render(<Recommendations />);
     fireEvent.click(screen.getByText("عرض التفاصيل"));
