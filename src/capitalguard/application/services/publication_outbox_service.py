@@ -355,7 +355,9 @@ class PublicationOutboxService:
                     telegram_channel_id=channel_id,
                 ).one_or_none()
                 target_message_id = existing.telegram_message_id if existing else None
-                if 'ordered_spot_reply_to' in payload and payload['ordered_spot_reply_to'] != target_message_id:
+                pinned = payload.get('ordered_spot_reply_to')
+                if (single_send or 'ordered_spot_reply_to' in payload) and (type(pinned) is not int or pinned <= 0
+                                                                           or pinned != target_message_id):
                     raise OrderedSpotDestinationChanged()
                 is_plan = getattr(recommendation_entity, 'native_order_kind', None) == 'PLAN'
                 plan_delivery_id = delivery_id if is_plan and operation == PublicationDeliveryOperation.CREATE.value else None
@@ -432,10 +434,11 @@ class PublicationOutboxService:
                     raise RuntimeError("Outbox reply payload is empty")
                 fn = self.notifier.post_notification_reply
                 args = (channel_id, target_message_id, text)
+                reply_options = {'require_reply': True} if single_send else {}
                 if inspect.iscoroutinefunction(fn):
-                    confirmed = await fn(*args)
+                    confirmed = await fn(*args, **reply_options)
                 else:
-                    confirmed = await asyncio.get_running_loop().run_in_executor(None, lambda: fn(*args))
+                    confirmed = await asyncio.get_running_loop().run_in_executor(None, lambda: fn(*args, **reply_options))
                 if confirmed is not True:
                     raise TelegramNotConfirmed("reply not confirmed")
             else:

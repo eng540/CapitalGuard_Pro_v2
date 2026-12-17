@@ -186,7 +186,7 @@ async def test_ordered_notification_claim_once_even_after_lost_ack_or_restart(re
     notifier.post_notification_reply = AsyncMock(return_value=ack == 'sent')
     env.outbox.notifier = notifier
     notice = env.outbox.enqueue_operation(env.s, env.rec_id, [CHANNEL], 'REPLY', 'ordered:test:0',
-                                          payload={'text': 'late', 'ordered_spot_notice': True})[0]
+                                          payload={'text': 'late', 'ordered_spot_notice': True, 'ordered_spot_reply_to': 20})[0]
     did = notice.id
     if ack == 'crash':
         notice.status = 'PROCESSING'
@@ -204,7 +204,10 @@ async def test_ordered_notification_claim_once_even_after_lost_ack_or_restart(re
     row = env.s.get(PublicationDelivery, did)
     assert row.attempts == 1
     assert row.status == ('SENT' if ack == 'sent' else 'FAILED')
-    assert notifier.post_notification_reply.await_count == (0 if ack == 'crash' else 1)
+    if ack == 'crash':
+        notifier.post_notification_reply.assert_not_awaited()
+    else:
+        notifier.post_notification_reply.assert_awaited_once_with(CHANNEL, 20, 'late', require_reply=True)
     if ack != 'sent':
         assert row.last_error == 'ORDERED_SPOT_SEND_UNCONFIRMED'
 
@@ -334,3 +337,25 @@ async def test_pinned_reconciliation_reply_never_moves_to_a_replacement_post(reg
     result = await env.outbox._deliver_one(notice.id, env.outbox._load_delivery_entity(env.rec_id))
     assert result['bucket'] == 'failed' and result['item']['error'] == 'ORDERED_SPOT_DESTINATION_CHANGED'
     notifier.post_notification_reply.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_reconciliation_transport_requires_exact_reply_no_standalone_fallback():
+    from telegram.error import BadRequest
+    from capitalguard.infrastructure.notify.telegram import TelegramNotifier
+
+    notifier = TelegramNotifier.__new__(TelegramNotifier)
+    notifier.bot = MagicMock()
+    notifier.bot.send_message = AsyncMock(side_effect=BadRequest('message to reply not found'))
+    assert await notifier.post_notification_reply(CHANNEL, 20, 'late', require_reply=True) is False
+    notifier.bot.send_message.assert_awaited_once()
+    kwargs = notifier.bot.send_message.await_args.kwargs
+    assert kwargs['chat_id'] == CHANNEL
+    assert kwargs['reply_parameters'].message_id == 20
+    assert kwargs['reply_parameters'].allow_sending_without_reply is False
+    assert 'allow_sending_without_reply' not in kwargs
+    notifier.bot.send_message.reset_mock(side_effect=True)
+    assert await notifier.post_notification_reply(CHANNEL, 20, 'ordinary notice') is True
+    ordinary = notifier.bot.send_message.await_args.kwargs
+    assert ordinary['reply_to_message_id'] == 20 and ordinary['allow_sending_without_reply'] is True
+    assert 'reply_parameters' not in ordinary
