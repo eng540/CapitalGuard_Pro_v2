@@ -140,7 +140,8 @@ async def test_shared_spot_plan_ingress_commits_only_post_cutover_in_real_postgr
             types = [ev.event_type for ev in sorted(saved.events, key=lambda ev: ev.id)]
             deliveries = readback.query(PublicationDelivery).filter_by(recommendation_id=rec_id).all()
             assert sorted((r.operation, r.status, r.telegram_channel_id) for r in deliveries) == (
-                [('CREATE', 'SENT', CHANNEL)] if old else [('CREATE', 'SENT', CHANNEL), ('UPDATE', 'PENDING', CHANNEL)])
+                [('CREATE', 'SENT', CHANNEL)] if old else [('CREATE', 'SENT', CHANNEL),
+                    *([('REPLY', 'PENDING', CHANNEL)] * 3), ('UPDATE', 'PENDING', CHANNEL)])
             if old:
                 assert writes == []
                 assert saved.status.value == 'PENDING' and saved.native_entry_progress == before
@@ -157,3 +158,70 @@ async def test_shared_spot_plan_ingress_commits_only_post_cutover_in_real_postgr
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         scoped.remove()
+
+
+@pytest.mark.asyncio
+async def test_plan_transition_replies_are_bound_ordered_and_dispatched_once(plan_pg_case, monkeypatch):
+    from contextlib import contextmanager
+    from unittest.mock import AsyncMock, MagicMock
+
+    from capitalguard.application.services.native_stage_b_recovery import StageBPoint, StageBSeries
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
+    from tests.test_recommendation_entry_plan_lifecycle_20261215 import FIRST, SECOND, TARGET, STOP
+
+    db = plan_pg_case
+    _, rec_id, _ = _accepted_plan(db, SYMBOL)
+    rev = 'telegram-plan:notice-dispatch-fixture'
+    rec = db.get(Recommendation, rec_id)
+    rec.market, rec.native_acceptance_revision = 'Spot', rev
+    rec.events[0].event_data = {'reviewed_entry_plan': True, 'revision': rev}
+    db.commit()
+
+    repo = RecommendationRepository()
+    notifier = MagicMock()
+    notifier.post_to_channel = AsyncMock(return_value=(CHANNEL, 11))
+    notifier.post_notification_reply = AsyncMock(return_value=True)
+    notifier.edit_recommendation_card_by_ids = AsyncMock(return_value=True)
+    outbox = PublicationOutboxService(repo, notifier)
+    life = LifecycleService(repo=repo, notifier=notifier, outbox_service=outbox)
+
+    @contextmanager
+    def existing_session():
+        yield db
+
+    monkeypatch.setattr('capitalguard.application.services.publication_outbox_service.session_scope', existing_session)
+    create, = outbox.enqueue_create_deliveries(db, rec_id, [CHANNEL])
+    db.commit()
+    assert (await outbox._deliver_one(create.id, repo._to_entity(rec)))['bucket'] == 'success'
+
+    source = StageBSeries('binance-spot-aggtrade', 'Spot', SYMBOL, 'TRADE', 0)
+    effects = tuple(type(e)(f'{source.source}:trade:{i}', i * 2, e.kind, e.price, leg=e.leg,
+                            target=e.target, close_share=e.close_share)
+                    for i, e in enumerate((FIRST, SECOND, TARGET, STOP), 1))
+    points = tuple(StageBPoint(source, i, e.price, 4_010_000 + i) for i, e in enumerate(effects, 1))
+    assert life._stage_ordered_entry_plan_locked(db, repo.get_for_update(db, rec_id), rev, effects, effect_points=points)
+    db.commit()
+    rec = repo.get_for_update(db, rec_id)
+    assert not life._stage_ordered_entry_plan_locked(db, rec, rev, effects, effect_points=points)
+    db.rollback()
+
+    replies = db.query(PublicationDelivery).filter_by(recommendation_id=rec_id, operation='REPLY').order_by(PublicationDelivery.id).all()
+    events = [ev for ev in rec.events if ev.event_data.get('plan_effect')]
+    assert [ev.event_type for ev in events] == ['ACTIVATED', 'ENTRY_LEG_FILLED', 'PARTIAL', 'FINAL_CLOSE']
+    assert [r.payload_json['plan_event_id'] for r in replies] == [ev.id for ev in events]
+    assert all(r.payload_json['lifecycle_reply_to'] == 11 and r.payload_json['lifecycle_reply_create_id'] == create.id for r in replies)
+    assert outbox.enqueue_operation(db, rec_id, [CHANNEL], 'REPLY', 'unbound', {'text': 'scalar override'}) == []
+    assert (await outbox._deliver_one(replies[1].id, repo._to_entity(rec)))['bucket'] == 'skipped'
+    assert replies[1].attempts == 0
+    notifier.post_notification_reply.assert_not_awaited()
+    for r in replies:
+        assert (await outbox._deliver_one(r.id, repo._to_entity(rec)))['bucket'] == 'success'
+        assert (await outbox._deliver_one(r.id, repo._to_entity(rec)))['bucket'] == 'skipped'
+    calls = notifier.post_notification_reply.await_args_list
+    assert len(calls) == 4
+    for call, label, ev in zip(calls, ('Activated', 'Entry leg filled', 'TP1 · partial', 'Closed by stop'), events):
+        assert call.args[:2] == (CHANNEL, 11) and call.kwargs == {'require_reply': True}
+        assert label in call.args[2] and f'event #{ev.id}' in call.args[2]
+        assert f'Persisted UTC: {ev.event_timestamp.astimezone(timezone.utc).isoformat()}' in call.args[2]
+        assert f"Venue print UTC: {ev.event_data['plan_venue_clock']['utc']}" in call.args[2]
+    assert all(r.attempts == 1 and r.sent_at is not None for r in replies)
