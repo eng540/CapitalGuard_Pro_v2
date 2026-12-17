@@ -40,9 +40,9 @@ describe("Admin R4.1 Core read model", () => {
     const batch = { id: 17, ref: "HIMP-000017", status: "DRY_RUN", source_kind: "FORWARD", total_records: 2, accepted_records: 1, rejected_records: 1 };
     batchesState.data = [batch];
     const snapshot = "a".repeat(64);
-    previewState = { data: { ...batch, can_approve: true, snapshot, contents: [
-      { id: 40, status: "STAGED", excerpt: "BTCUSDT fixture", source_message_id: 76 },
-      { id: 41, status: "DUPLICATE", excerpt: "Duplicate fixture", source_message_id: 77 },
+    previewState = { data: { ...batch, can_approve: true, snapshot, page: 0, page_count: 1, receipt_ids: [40], contents: [
+      { id: 40, status: "STAGED", raw_text: "BTCUSDT fixture", source_message_id: 76 },
+      { id: 41, status: "DUPLICATE", raw_text: "Duplicate fixture", source_message_id: 77 },
     ] } };
     render(<Admin />);
     fireEvent.click(screen.getByRole("button", { name: "اعتماد" }));

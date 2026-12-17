@@ -129,7 +129,7 @@ export type CoreHistoricalIntakeListResponse = { ok: true; batches: CoreHistoric
 export type CoreHistoricalCorrectionFields = { asset?: string; side?: "LONG" | "SHORT"; market?: string; order_type?: string; entry?: string | number; stop_loss?: string | number; targets?: Array<{ price: string | number; percentage?: string | number }> };
 export type CoreHistoricalIntakeReportResponse = { ok: true; report: { batch_id: number; batch_ref: string; status: string; source_kind: string; counts: Record<string, number | string>; readiness: Record<string, boolean>; signals: Array<Record<string, unknown>>; next_action: string } };
 export type CoreAnalystRecommendationInput = { actorTelegramId: number; asset: string; side: "LONG" | "SHORT"; market: string; orderType: "LIMIT" | "MARKET" | "STOP_MARKET"; entry: number; stopLoss: number; targetsRaw: string; notes?: string; leverage?: string; channelIds: number[]; reviewedMarketEntry?: string };
-export type CoreAnalystRecommendationPreview = { schema_version: number; mode: "PREVIEW"; preview_token: string; asset: string; side: "LONG" | "SHORT"; market: string; order_type: "LIMIT" | "MARKET" | "STOP_MARKET"; entry: string; stop_loss: string; targets: Array<{ price: string; close_percent: number }>; live_price: string | null; leverage_x: number | null; notes: string; publication: { state: "NOT_QUEUED"; eligible_channel_count: number; channels: Array<{ id: number; title: string }> } };
+export type CoreAnalystRecommendationPreview = { schema_version: number; mode: "PREVIEW"; preview_token: string; attempt_ref: string; asset: string; side: "LONG" | "SHORT"; market: string; order_type: "LIMIT" | "MARKET" | "STOP_MARKET"; entry: string; stop_loss: string; targets: Array<{ price: string; close_percent: number }>; live_price: string | null; leverage_x: number | null; notes: string; publication: { state: "NOT_QUEUED"; eligible_channel_count: number; channels: Array<{ id: number; title: string }> } };
 export type CoreAnalystRecommendationConfirmation = { ok: true; entity_type: "RECOMMENDATION"; public_ref: string; publication: { state: "SAVED" | "QUEUED"; queued_delivery_count: number }; replayed: boolean };
 export type CoreAnalystPublicationChannel = { id: number; title: string; username: string | null };
 export type CoreAnalystPublicationStatus = {
@@ -292,7 +292,8 @@ export async function corePreviewAnalystRecommendation(input: CoreAnalystRecomme
   const preview = result.preview;
   if (!preview || typeof preview !== "object" || (preview as { mode?: unknown }).mode !== "PREVIEW") throw new Error("CAPITALGUARD_CORE_ANALYST_PREVIEW_INVALID");
   if (typeof result.preview_token !== "string" || !result.preview_token) throw new Error("CAPITALGUARD_CORE_ANALYST_PREVIEW_INVALID");
-  return { ...preview, preview_token: result.preview_token } as CoreAnalystRecommendationPreview;
+  if (typeof result.attempt_ref !== "string" || !/^preview-v1-[a-f0-9]{64}$/.test(result.attempt_ref)) throw new Error("CAPITALGUARD_CORE_ANALYST_PREVIEW_INVALID");
+  return { ...preview, preview_token: result.preview_token, attempt_ref: result.attempt_ref } as CoreAnalystRecommendationPreview;
 }
 
 export async function coreGetAnalystPublicationChannels(actorTelegramId: number, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CoreAnalystPublicationChannel[]> {
@@ -317,6 +318,13 @@ export async function coreGetAnalystAssets(market: "Spot" | "Futures", fetchImpl
   const result = await coreReadOnlyFetch(query("/api/webapp/recommendations/assets", { market }), {}, fetchImpl, env);
   if (!result || typeof result !== "object" || (result as { ok?: unknown }).ok !== true || !Array.isArray((result as { items?: unknown }).items)) throw new Error("CAPITALGUARD_CORE_ANALYST_ASSETS_INVALID");
   return (result as { items: CoreAnalystAsset[] }).items;
+}
+
+export type CoreRecommendationAttempt = { state: "IN_PROGRESS" | "NOT_RECORDED" } | { state: "SAVED"; confirmation: CoreAnalystRecommendationConfirmation };
+export async function coreReadRecommendationAttempt(actorTelegramId: number, attemptRef: string, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CoreRecommendationAttempt> {
+  const result = await coreCommand("/api/webapp/recommendations/attempt", { actor_telegram_id: actorTelegramId, attempt_ref: attemptRef }, fetchImpl, env);
+  if (result.state !== "IN_PROGRESS" && result.state !== "NOT_RECORDED" && !(result.state === "SAVED" && result.confirmation)) throw new Error("CAPITALGUARD_CORE_ATTEMPT_UNAVAILABLE");
+  return result as CoreRecommendationAttempt;
 }
 
 export async function coreConfirmAnalystRecommendation(input: CoreAnalystRecommendationInput & { previewToken: string }, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CoreAnalystRecommendationConfirmation> {
@@ -583,11 +591,12 @@ export async function coreGetHistoricalTrustReadiness(actorTelegramId: number, f
 export type CoreBatchReviewPreview = {
   id: number; ref: string; status: string; source_kind: string; total_records: number;
   accepted_records: number; rejected_records: number; can_approve: boolean; snapshot: string;
-  contents: Array<{ id: number; status: string; source_message_id: number | null; excerpt: string; excerpt_truncated: boolean; rejection_reason: string | null }>;
+  page: number; page_count: number; receipt_ids: number[];
+  contents: Array<{ id: number; status: string; source_message_id: number | null; source_message_revision: number; source_origin_type: string; raw_text: string | null; content_basis: Record<string, unknown> | null; rejection_reason: string | null }>;
 };
-export async function corePreviewHistoricalBatchReview(actorTelegramId: number, batchId: number, fetchImpl: typeof fetch = fetch, env = process.env) {
-  const result = await coreReadOnlyFetch(query(`/api/webapp/owner/review-batches/${batchId}/preview`, { actor_telegram_id: String(actorTelegramId) }), {}, fetchImpl, env) as { ok?: boolean; batch?: CoreBatchReviewPreview } | null;
-  if (!result?.ok || result.batch?.id !== batchId || !Array.isArray(result.batch.contents) || !/^[a-f0-9]{64}$/.test(result.batch.snapshot)) throw new Error("CAPITALGUARD_CORE_REVIEW_PREVIEW_INVALID");
+export async function corePreviewHistoricalBatchReview(actorTelegramId: number, batchId: number, page: number, fetchImpl: typeof fetch = fetch, env = process.env) {
+  const result = await coreReadOnlyFetch(query(`/api/webapp/owner/review-batches/${batchId}/preview`, { actor_telegram_id: String(actorTelegramId), page: String(page) }), {}, fetchImpl, env) as { ok?: boolean; batch?: CoreBatchReviewPreview } | null;
+  if (!result?.ok || result.batch?.id !== batchId || !Array.isArray(result.batch.contents) || !Array.isArray(result.batch.receipt_ids) || result.batch.page !== page || !Number.isInteger(result.batch.page_count) || !/^[a-f0-9]{64}$/.test(result.batch.snapshot)) throw new Error("CAPITALGUARD_CORE_REVIEW_PREVIEW_INVALID");
   return result.batch;
 }
 

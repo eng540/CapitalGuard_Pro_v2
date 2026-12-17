@@ -237,7 +237,7 @@ async def test_confirm_is_idempotent_and_queues_one_delivery(db_session, monkeyp
     assert audit.response_json["_meta"]["request_hash"] == audit.request_hash
 
     changed_payload = {**payload, "entry": Decimal("101")}
-    with pytest.raises(WebCommandError, match="cannot be reused"):
+    with pytest.raises(WebCommandError, match="Preview binding invalid"):
         await command.confirm_analyst_recommendation(
             db_session,
             actor_telegram_id=analyst.telegram_user_id,

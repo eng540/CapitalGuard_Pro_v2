@@ -91,6 +91,12 @@ class AnalystRecommendationConfirm(WebAppSignal):
     preview_token: str | None = Field(default=None, max_length=1024)
 
 
+class RecommendationAttemptRequest(BaseModel):
+    initData: str | None = None
+    actor_telegram_id: int | None = None
+    attempt_ref: str = Field(pattern=r"^preview-v1-[0-9a-f]{64}$")
+
+
 class LegacyWebAppSignal(AnalystRecommendationConfirm):
     pass
 
@@ -520,7 +526,7 @@ async def get_analyst_channels(initData: str):
             if not user or not user.is_active or user.user_type != UserType.ANALYST:
                 return {"ok": False, "error": "Analyst role required"}
             channels = ChannelRepository(session).list_by_analyst(user.id, only_active=False)
-            return {"ok": True, "channels": [{"id": ch.telegram_channel_id, "title": ch.title, "is_active": ch.is_active} for ch in channels]}
+            return {"ok": True, "actor_telegram_id": user.telegram_user_id, "channels": [{"id": ch.telegram_channel_id, "title": ch.title, "is_active": ch.is_active} for ch in channels]}
     except Exception as e:
         log.error("Analyst Channels Error (%s)", type(e).__name__)
         return {"ok": False, "error": "Unable to load this data now"}
@@ -678,15 +684,14 @@ async def preview_recommendation_webapp(payload: WebAppSignal, request: Request)
                 explicit_channel_selection=True,
             )
         # W4: the confirmation will have to prove it matches THIS previewed content.
-        from capitalguard.domain.preview_binding import issue_preview_token, recommendation_content_hash
-        preview_token = issue_preview_token(
-            (settings.API_KEY or settings.TELEGRAM_BOT_TOKEN), actor_telegram_id,
-            recommendation_content_hash(
-                _web_recommendation_from_payload(payload),
-                preview["entry"] if preview["order_type"] == "MARKET" else None,
-            ),
+        from capitalguard.domain.preview_binding import issue_preview_token, preview_attempt_ref, recommendation_content_hash
+        content_hash = recommendation_content_hash(
+            _web_recommendation_from_payload(payload),
+            preview["entry"] if preview["order_type"] == "MARKET" else None,
         )
-        return {"ok": True, "preview": preview, "preview_token": preview_token}
+        preview_token = issue_preview_token((settings.API_KEY or settings.TELEGRAM_BOT_TOKEN), actor_telegram_id, content_hash)
+        return {"ok": True, "preview": preview, "preview_token": preview_token,
+                "attempt_ref": preview_attempt_ref(actor_telegram_id, content_hash)}
     except HTTPException:
         raise
     except (KeyError, ValueError, RuntimeError) as exc:
@@ -696,16 +701,23 @@ async def preview_recommendation_webapp(payload: WebAppSignal, request: Request)
         return {"ok": False, "error": {"code": "INTERNAL_ERROR", "message": "Unable to preview recommendation"}}
 
 
+@router.post("/recommendations/attempt")
+async def read_recommendation_attempt(payload: RecommendationAttemptRequest, request: Request):
+    actor = resolve_webapp_actor(payload, request)
+    try:
+        with independent_read_session() as session:
+            return WebCommandService().recommendation_attempt(session, actor_telegram_id=actor, attempt_ref=payload.attempt_ref)
+    except WebCommandError as exc:
+        raise HTTPException(status_code=403, detail="Recommendation attempt unavailable") from exc
+
+
 @router.post("/recommendations/confirm")
 async def confirm_recommendation_webapp(payload: AnalystRecommendationConfirm, request: Request):
     """Persist one already-reviewed recommendation through the idempotent Core command boundary."""
-    from capitalguard.domain.preview_binding import preview_command_key
-
     try:
         actor_telegram_id = resolve_webapp_actor(payload, request)
         if not payload.preview_token:
             return {"ok": False, "error": {"code": "PREVIEW_REQUIRED", "message": "Review the recommendation before confirming. Nothing was saved."}}
-        key = preview_command_key(payload.preview_token)
         creation_service = request.app.state.services.get("creation_service") if request.app.state.services else None
         if not creation_service:
             return {"ok": False, "error": {"code": "SERVICE_UNAVAILABLE", "message": "Recommendation service unavailable"}}
@@ -717,7 +729,7 @@ async def confirm_recommendation_webapp(payload: AnalystRecommendationConfirm, r
             return await WebCommandService().confirm_analyst_recommendation(
                 session,
                 actor_telegram_id=actor_telegram_id,
-                idempotency_key=key,
+                idempotency_key="core-derives-preview-ref",
                 creation_service=creation_service,
                 recommendation=recommendation,
                 preview_token=payload.preview_token,
@@ -1005,7 +1017,7 @@ async def get_owned_trader_recommendation_detail(
     """
     require_core_service_key(request.headers.get("authorization"))
     normalized_ref = public_ref.strip()
-    if not normalized_ref:
+    if not normalized_ref or len(normalized_ref) > 80:
         raise HTTPException(status_code=404, detail="Recommendation was not found")
     if paper_proof:
         return JSONResponse(_read_owned_paper_proof(telegram_id, normalized_ref, request),
@@ -1242,11 +1254,11 @@ async def list_owner_review_batches(actor_telegram_id: int, request: Request):
 
 
 @router.get("/owner/review-batches/{batch_id}/preview")
-async def preview_owner_batch_review(batch_id: int, actor_telegram_id: int, request: Request):
+async def preview_owner_batch_review(batch_id: int, actor_telegram_id: int, request: Request, page: int = 0):
     require_core_service_key(request.headers.get("authorization"))
     try:
         with session_scope() as session:
-            return WebCommandService().preview_batch_review(session, actor_telegram_id=actor_telegram_id, batch_id=batch_id)
+            return WebCommandService().preview_batch_review(session, actor_telegram_id=actor_telegram_id, batch_id=batch_id, page=page)
     except WebCommandError as exc:
         raise HTTPException(status_code=403, detail="Owner batch preview unavailable") from exc
 

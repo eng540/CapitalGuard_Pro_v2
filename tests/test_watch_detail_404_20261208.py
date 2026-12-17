@@ -18,8 +18,8 @@ def setup(db_session, monkeypatch):
     monkeypatch.setattr(webapp, "require_core_service_key", lambda _h: None)
     monkeypatch.setattr(webapp, "session_scope", lambda: nullcontext(db_session))
     monkeypatch.setattr(webapp, "_serialize_trade_read_model", lambda t: {"public_ref": t.public_ref, "kind": t.tracking_kind})
-    user = UserRepository(db_session).find_or_create(telegram_id=97001, first_name="D")
-    other = UserRepository(db_session).find_or_create(telegram_id=97002, first_name="O")
+    user = UserRepository(db_session).find_or_create(telegram_id=97001, first_name="D", is_active=True)
+    other = UserRepository(db_session).find_or_create(telegram_id=97002, first_name="O", is_active=True)
     rows = {}
     for i, (kind, st) in enumerate([(None, UserTradeStatus.ACTIVATED), ("PERSONAL", UserTradeStatus.WATCHLIST),
                                     ("WATCH", UserTradeStatus.WATCHLIST), ("WATCH", UserTradeStatus.CANCELLED),

@@ -67,6 +67,12 @@ describe("UserTrade close surface", () => {
     detailState = { isLoading: false, isError: false, data: { as_of: "2026-08-22T12:00:00Z", schema_version: "2026-08-22.1", item: activeItem }, refetch: vi.fn() };
   });
 
+  it("does not open an overlong URL reference outside the Core API length limit", () => {
+    window.history.replaceState(null, "", `/recommendations?ref=${"r".repeat(81)}`);
+    render(<Recommendations />);
+    expect(screen.queryByText("تفاصيل قراءة من Core")).toBeNull();
+    window.history.replaceState(null, "", "/");
+  });
   it("opens a signed actor’s detail from an encoded reference and clears only ref on dismissal", () => {
     window.history.replaceState(null, "", `/recommendations?ref=${encodeURIComponent(activeItem.public_ref)}&keep=1`);
     render(<Recommendations />);

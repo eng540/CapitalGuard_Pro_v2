@@ -71,7 +71,7 @@ async def test_legacy_create_is_thin_adapter_to_canonical_command(monkeypatch):
     assert captured["actor_telegram_id"] == 874100
     assert captured["recommendation"]["asset"] == "BTCUSDT"
     assert captured["recommendation"]["targets"]
-    assert captured["idempotency_key"].startswith("preview-v1-")
+    assert captured["idempotency_key"] == "core-derives-preview-ref"
 
 
 async def test_legacy_client_key_does_not_override_preview_identity(monkeypatch):
@@ -92,7 +92,7 @@ async def test_legacy_client_key_does_not_override_preview_identity(monkeypatch)
     payload = _payload(actor_telegram_id=874101, idempotency_key="legacy-command-0001")
     await webapp.create_trade_webapp(payload, _request(), SimpleNamespace(headers={}))
 
-    assert captured["idempotency_key"].startswith("preview-v1-")
+    assert captured["idempotency_key"] == "core-derives-preview-ref"
     assert captured["preview_token"] == "issued-preview"
 
 

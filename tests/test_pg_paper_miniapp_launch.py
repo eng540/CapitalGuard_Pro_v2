@@ -94,12 +94,17 @@ async def test_concurrent_confirmation_lock_leaves_same_preview_retriable(factor
     from sqlalchemy import func, select
     from capitalguard.domain.preview_binding import issue_preview_token, preview_command_key, recommendation_content_hash
     from capitalguard.application.services.web_command_service import WebCommandService, WebConfirmationPending
-    from capitalguard.infrastructure.db.models import WebCommandAudit
+    from capitalguard.infrastructure.db.models import ChannelCatalog, WebCommandAudit
     from tests.test_webapp_analyst_preview_confirm import _analyst_and_channel, _creation_service, _recommendation_payload
 
     monkeypatch.setattr(webapp.settings, "API_KEY", "local-preview-fixture-key")
     actor_id = 874999
     with factory.begin() as writer:
+        # The Stage B factory resets scoped counters but not catalog rows.
+        # Preseed this test's catalog namespace so it never allocates CH-000001.
+        writer.add(ChannelCatalog(telegram_channel_id=-1000000000000 - actor_id,
+                                  channel_code="W4-PG-874999", title="Isolated W4 fixture"))
+        writer.flush()
         _, channel = _analyst_and_channel(writer, actor_id)
         terms = _recommendation_payload(channel.telegram_channel_id)
     token = issue_preview_token(webapp.settings.API_KEY, actor_id, recommendation_content_hash(terms))

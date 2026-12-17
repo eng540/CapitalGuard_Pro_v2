@@ -15,6 +15,7 @@ async def test_fresh_confirm_needs_the_exact_preview_and_retries_only_save_once(
     actor, channel = _analyst_and_channel(db_session, 874199)
     monkeypatch.setattr(webapp.settings, "API_KEY", "isolated-test-key")
     monkeypatch.setattr(webapp, "session_scope", lambda: nullcontext(db_session))
+    monkeypatch.setattr(webapp, "independent_read_session", lambda: nullcontext(db_session))
     app = FastAPI()
     app.include_router(webapp.router)
     app.state.services = {"creation_service": _creation_service(with_outbox=True)}
@@ -37,6 +38,16 @@ async def test_fresh_confirm_needs_the_exact_preview_and_retries_only_save_once(
         assert saved["ok"] is True
         replay = (await client.post("/api/webapp/create", json={**order, "idempotency_key": "another-key-000000002"})).json()
         assert saved == replay
+        fresh = (await client.post("/api/webapp/recommendations/preview", json={**order, "market": "FUTURES"})).json()
+        assert fresh["preview_token"] != preview["preview_token"]
+        assert fresh["attempt_ref"] == preview["attempt_ref"]
+        fresh_replay = (await client.post("/api/webapp/recommendations/confirm", json={**order, "market": "FUTURES", "preview_token": fresh["preview_token"]})).json()
+        assert fresh_replay == saved
+        recovered = (await client.post("/api/webapp/recommendations/attempt", json={"actor_telegram_id": actor.telegram_user_id, "attempt_ref": fresh["attempt_ref"]})).json()
+        assert recovered == {"ok": True, "state": "SAVED", "confirmation": saved}
+        other_actor, _ = _analyst_and_channel(db_session, actor.telegram_user_id + 1)
+        other = (await client.post("/api/webapp/recommendations/attempt", json={"actor_telegram_id": other_actor.telegram_user_id, "attempt_ref": fresh["attempt_ref"]})).json()
+        assert other == {"ok": True, "state": "NOT_RECORDED"}
         assert db_session.query(Recommendation).count() == db_session.query(PublicationDelivery).count() == 1
 
 
@@ -62,6 +73,7 @@ async def test_destination_core_permissions(role, expected, db_session, monkeypa
     monkeypatch.setattr(webapp.settings, "TELEGRAM_ADMIN_CHAT_ID", str(actor_id if role in {"admin", "admin_analyst", "inactive"} else actor_id + 1))
     monkeypatch.setattr(webapp.settings, "API_KEY", "isolated-test-key")
     monkeypatch.setattr(webapp, "session_scope", lambda: nullcontext(db_session))
+    monkeypatch.setattr(webapp, "independent_read_session", lambda: nullcontext(db_session))
     app = FastAPI()
     app.include_router(webapp.router)
     app.state.services = {"creation_service": _creation_service()}
@@ -89,12 +101,13 @@ async def test_owner_approval_rejects_a_missing_or_changed_snapshot(db_session, 
     db_session.add(batch)
     db_session.flush()
     receipt = HistoricalForwardReceipt(batch_id=batch.id, receiver_chat_id=1, receiver_message_id=1,
-                                        source_origin_type="TEST_FIXTURE", content_hash="b" * 64, validation_status="STAGED", raw_text="Synthetic reviewed content")
+                                        source_origin_type="TEST_FIXTURE", content_hash="b" * 64, validation_status="STAGED", raw_text="Synthetic reviewed content" + "x" * 400)
     db_session.add(receipt)
     db_session.flush()
     monkeypatch.setattr(webapp.settings, "TELEGRAM_ADMIN_CHAT_ID", str(owner.telegram_user_id))
     monkeypatch.setattr(webapp.settings, "API_KEY", "isolated-test-key")
     monkeypatch.setattr(webapp, "session_scope", lambda: nullcontext(db_session))
+    monkeypatch.setattr(webapp, "independent_read_session", lambda: nullcontext(db_session))
     app = FastAPI()
     app.include_router(webapp.router)
     path = "/api/webapp/owner/review-batches"
@@ -107,9 +120,9 @@ async def test_owner_approval_rejects_a_missing_or_changed_snapshot(db_session, 
             assert result.is_success
             return result.json()["batch"]
         first = await preview()
-        assert first["can_approve"] and first["contents"][0]["excerpt"] == receipt.raw_text
-        receipt.content_hash = "c" * 64
-        receipt.raw_text = "Changed synthetic content"
+        assert first["can_approve"] and first["contents"][0]["raw_text"] == receipt.raw_text and first["receipt_ids"] == [receipt.id]
+        # Change beyond the old excerpt, without touching the supplied source hash.
+        receipt.raw_text += " changed after the old excerpt"
         db_session.flush()
         assert (await client.post(path, json={**order, "reviewed_snapshot": first["snapshot"]})).status_code == 403
         assert batch.status == "REVIEW_REQUIRED"
@@ -117,3 +130,4 @@ async def test_owner_approval_rejects_a_missing_or_changed_snapshot(db_session, 
         approval = await client.post(path, json={**order, "reviewed_snapshot": updated["snapshot"]})
         assert approval.json()["status"] == "VALIDATED"
         assert batch.metadata_json["owner_review"]["receipt_ids"] == [receipt.id]
+        assert batch.metadata_json["owner_review"]["reviewed_snapshot"] == updated["snapshot"]

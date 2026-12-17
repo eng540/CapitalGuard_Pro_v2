@@ -619,7 +619,7 @@ async def test_user_trade_be_refuses_when_row_changes_between_price_fetch_and_lo
 
 
 async def test_user_trade_be_with_caller_snapshot_uses_it_and_never_fetches_under_the_lock(trade_service_real_db: TradeService, db_session):
-    user = UserRepository(db_session).find_or_create(telegram_id=5595, first_name="BeSnap")
+    user = UserRepository(db_session).find_or_create(telegram_id=5595, first_name="BeSnap", is_active=True)
     trade = UserTrade(user_id=user.id, asset="SOLUSDT", side="LONG", entry=Decimal("100"),
                       stop_loss=Decimal("95"), targets=[], status=UserTradeStatus.ACTIVATED)
     db_session.add(trade)
@@ -648,7 +648,7 @@ async def test_user_trade_be_with_caller_snapshot_uses_it_and_never_fetches_unde
 
 
 def _be_trade_with_source(db_session, tg_id, market, source_type="TRACKED_RECOMMENDATION", link=True):
-    user = UserRepository(db_session).find_or_create(telegram_id=tg_id, first_name=f"BeMkt{tg_id}")
+    user = UserRepository(db_session).find_or_create(telegram_id=tg_id, first_name=f"BeMkt{tg_id}", is_active=True)
     rec_id = None
     if link:
         rec = Recommendation(analyst_id=user.id, asset="SOLUSDT", side="LONG", entry=Decimal("100"),

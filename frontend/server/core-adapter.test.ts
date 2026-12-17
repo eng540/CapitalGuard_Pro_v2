@@ -228,7 +228,7 @@ describe("CapitalGuard Core adapter", () => {
       const url = String(input);
       calls.push({ url, body: JSON.parse(String(init?.body)), authorization: String((init?.headers as Record<string, string>).Authorization) });
       const payload = url.endsWith("/preview")
-        ? { ok: true, preview_token: "issued-preview", preview: { schema_version: 1, mode: "PREVIEW", asset: "BTCUSDT", side: "LONG", market: "Futures", order_type: "LIMIT", entry: "100", stop_loss: "95", targets: [{ price: "110", close_percent: 100 }], live_price: null, publication: { state: "NOT_QUEUED", eligible_channel_count: 1 } } }
+        ? { ok: true, preview_token: "issued-preview", attempt_ref: `preview-v1-${"a".repeat(64)}`, preview: { schema_version: 1, mode: "PREVIEW", asset: "BTCUSDT", side: "LONG", market: "Futures", order_type: "LIMIT", entry: "100", stop_loss: "95", targets: [{ price: "110", close_percent: 100 }], live_price: null, publication: { state: "NOT_QUEUED", eligible_channel_count: 1 } } }
         : { ok: true, entity_type: "RECOMMENDATION", public_ref: "AN-000001/R-0001", publication: { state: "QUEUED", queued_delivery_count: 1 }, replayed: false };
       return new Response(JSON.stringify(payload), { status: 200 });
     };

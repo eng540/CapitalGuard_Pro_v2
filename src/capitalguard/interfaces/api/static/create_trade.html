@@ -177,6 +177,7 @@
     </div>
 
     <p id="submissionStatus" role="status" aria-live="polite"></p>
+    <button type="button" id="recoveryRetry" class="chip" onclick="recoverPriorAttempt()" hidden>تحقق من النتيجة مجدداً</button>
     <button class="publish-btn" id="submitBtn" onclick="publish()">معاينة آمنة</button>
 
     <details class="section" id="paper-breakout" hidden>
@@ -210,6 +211,8 @@
         let w4Busy = false;
         let w4Pending = null;
         let w4SavedSnapshot = null;
+        let w4RecoveryKey = null;
+        let w4RecoveryBlocked = true;
 
         // --- Init ---
         if (tg?.initData) void fetchChannels();
@@ -223,6 +226,8 @@
                 if (!data.ok || !Array.isArray(data.channels)) return;
                 document.getElementById('creatorAccess').hidden = true;
                 document.getElementById('creatorForm').hidden = false;
+                if (Number.isSafeInteger(data.actor_telegram_id)) w4RecoveryKey = `cg-create-outcome:telegram:${data.actor_telegram_id}`;
+                void recoverPriorAttempt();
                 addTargetRow('', 0);
                 void fetchPrice();
                 grid.replaceChildren();
@@ -240,6 +245,35 @@
                     grid.innerHTML = '<div class="channel-chip">No active channels found</div>';
                 }
             } catch(e) { console.error(e); }
+        }
+
+        async function recoverPriorAttempt() {
+            let ref;
+            try { ref = w4RecoveryKey && window.sessionStorage.getItem(w4RecoveryKey); } catch { ref = null; }
+            if (!ref || !/^preview-v1-[0-9a-f]{64}$/.test(ref)) { w4RecoveryBlocked = false; runFullValidation(); return; }
+            const status = document.getElementById('submissionStatus');
+            const retry = document.getElementById('recoveryRetry');
+            w4RecoveryBlocked = true;
+            retry.hidden = true;
+            runFullValidation();
+            try {
+                const result = await fetch('/api/webapp/recommendations/attempt', { method: 'POST',
+                    headers: {'Content-Type':'application/json'}, body: JSON.stringify({ initData: tg.initData, attempt_ref: ref }) });
+                const data = await result.json();
+                if (!result.ok || !data.ok) throw new Error('Attempt result unavailable');
+                if (data.state === 'IN_PROGRESS') {
+                    status.textContent = 'المحاولة السابقة قيد التأكيد. تحقق من نتيجتها أولاً.';
+                    retry.hidden = false;
+                    return;
+                }
+                if (data.state === 'SAVED' && data.confirmation?.public_ref) status.textContent = `تم حفظ التوصية: ${data.confirmation.public_ref}`;
+                else if (data.state === 'NOT_RECORDED') status.textContent = 'لا يظهر تأكيد محفوظ لهذه المحاولة في Core.';
+                else throw new Error('Attempt result unavailable');
+                w4RecoveryBlocked = false;
+            } catch (error) {
+                status.textContent = 'تعذر التحقق من نتيجة المحاولة السابقة. أعد التحقق قبل إنشاء معاينة.';
+                retry.hidden = false;
+            } finally { runFullValidation(); }
         }
 
         function quoteScope() {
@@ -409,6 +443,7 @@
             const btn = document.getElementById('submitBtn');
             btn.classList.toggle('is-market-unavailable', unavailable);
             if (w4Busy) return;
+            if (w4RecoveryBlocked) { btn.disabled = true; btn.innerText = "جارٍ التحقق من المحاولة السابقة"; return; }
             if (w4Pending) { btn.disabled = false; btn.style.opacity = "1"; btn.innerText = "أعد المحاولة بنفس التأكيد"; return; }
             const snapshot = JSON.stringify(collectSubmission());
             if (isValid && snapshot === w4SavedSnapshot) { btn.disabled = true; btn.innerText = "تم الحفظ"; return; }
@@ -557,7 +592,7 @@
                 side: currentSide,
                 market: currentMarket,
                 order_type: currentType,
-                entry: parseFloat(document.getElementById('entry').value) || 0,
+                entry: currentType === "MARKET" ? 0 : (parseFloat(document.getElementById('entry').value) || 0),
                 stop_loss: parseFloat(document.getElementById('sl').value) || 0,
                 targets_raw: targets.join(' '),
                 notes: document.getElementById('notes').value,
@@ -568,7 +603,7 @@
         }
 
         async function publish() {
-            if (w4Busy || !tg?.initData) return;
+            if (w4Busy || w4RecoveryBlocked || !tg?.initData) return;
             const btn = document.getElementById('submitBtn');
             if (!w4Pending && !validateLogic()) { runFullValidation(); return; }
             const payload = collectSubmission();
@@ -579,8 +614,11 @@
             if (!w4Pending && currentType === 'MARKET' && !review) { runFullValidation(); return; }
             const confirming = Boolean(w4Pending || (w4Preview && w4Preview.snapshot === snapshot &&
                 (!review || review.priceExact === w4Preview.entry)));
-            if (confirming && !w4Pending) w4Pending = { payload: { ...payload, preview_token: w4Preview.token,
+            if (confirming && !w4Pending) {
+                if (w4RecoveryKey) { try { window.sessionStorage.setItem(w4RecoveryKey, w4Preview.attemptRef); } catch {} }
+                w4Pending = { payload: { ...payload, preview_token: w4Preview.token,
                 ...(review ? { reviewed_market_entry: w4Preview.entry } : {}) }, snapshot };
+            }
             w4Busy = true;
             btn.disabled = true;
             try {
@@ -601,9 +639,9 @@
                     w4Pending = null;
                     w4Preview = null;
                     status.textContent = `تم حفظ التوصية: ${data.public_ref}`;
-                } else if (!confirming && data.preview_token && data.preview) {
-                    w4Preview = { snapshot, token: data.preview_token, entry: data.preview.entry };
-                    status.textContent = `معاينة فقط: ${data.preview.asset} · الدخول ${data.preview.entry} · الوقف ${data.preview.stop_loss} · الأهداف ${data.preview.targets.map(t => `${t.price} (${t.close_percent}%)`).join('، ')} · القنوات ${data.preview.publication.channels?.map(ch => ch.title).join("، ") || "لا توجد"} · الرافعة ${data.preview.leverage_x ?? "غير محددة"}${data.preview.notes ? ` · ${data.preview.notes}` : ""}`;
+                } else if (!confirming && data.preview_token && data.attempt_ref && data.preview) {
+                    w4Preview = { snapshot, token: data.preview_token, attemptRef: data.attempt_ref, entry: data.preview.entry };
+                    status.textContent = `معاينة فقط: ${data.preview.asset} · ${data.preview.market} · ${data.preview.side} · ${data.preview.order_type} · الدخول ${data.preview.entry} · الوقف ${data.preview.stop_loss} · الأهداف ${data.preview.targets.map(t => `${t.price} (${t.close_percent}%)`).join('، ')} · القنوات ${data.preview.publication.channels?.map(ch => ch.title).join("، ") || "لا توجد"} · الرافعة ${data.preview.leverage_x ?? "غير محددة"}${data.preview.notes ? ` · ${data.preview.notes}` : ""}`;
                 }
                 else { throw new Error("Core did not return the expected result"); }
             } catch (error) {

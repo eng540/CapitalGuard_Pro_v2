@@ -13,6 +13,7 @@ import hmac
 import json
 import secrets
 import time
+from decimal import Decimal
 
 PREVIEW_TOKEN_TTL_SECONDS = 600  # 10 minutes: re-preview after that
 _PURPOSE = "cg-preview-binding-v1"
@@ -22,22 +23,32 @@ class PreviewBindingError(ValueError):
     """The confirmation did not match a fresh preview of the same content."""
 
 
+def _decimal_identity(value) -> str:
+    number = Decimal(str(value))
+    if not number.is_finite():
+        raise PreviewBindingError("nonfinite content")
+    if not number:
+        return "0"
+    plain = format(number, "f")
+    return plain.rstrip("0").rstrip(".") if "." in plain else plain
+
+
 def recommendation_content_hash(recommendation: dict, reviewed_market_entry: str | None = None) -> str:
     """One canonical content identity for a recommendation payload, shared by preview and
     confirm. Covers every financial field, including leverage and channel selection."""
     canonical = {
         "asset": str(recommendation["asset"]).strip().upper(),
         "side": str(recommendation["side"]).strip().upper(),
-        "market": str(recommendation.get("market") or "Futures").strip(),
+        "market": str(recommendation.get("market") or "Futures").strip().upper(),
         "order_type": str(recommendation["order_type"]).strip().upper(),
-        "entry": str(recommendation["entry"]),
-        "reviewed_market_entry": reviewed_market_entry,
-        "stop_loss": str(recommendation["stop_loss"]),
+        "entry": "0" if str(recommendation["order_type"]).strip().upper() == "MARKET" else _decimal_identity(recommendation["entry"]),
+        "reviewed_market_entry": _decimal_identity(reviewed_market_entry) if reviewed_market_entry is not None else None,
+        "stop_loss": _decimal_identity(recommendation["stop_loss"]),
         "targets": [
-            {"price": str(target["price"]), "close_percent": str(target.get("close_percent", 0.0))}
+            {"price": _decimal_identity(target["price"]), "close_percent": _decimal_identity(target.get("close_percent", 0.0))}
             for target in recommendation["targets"]
         ],
-        "notes": recommendation.get("notes") or "",
+        "notes": (recommendation.get("notes") or "").strip(),
         "leverage_x": str(recommendation["leverage_x"]) if recommendation.get("leverage_x") is not None else None,
         "target_channel_ids": sorted({int(c) for c in recommendation.get("target_channel_ids", set())}),
     }
@@ -58,12 +69,13 @@ def issue_preview_token(secret: str | None, actor_telegram_id: int, content_hash
         "h": content_hash,
         "exp": issued + PREVIEW_TOKEN_TTL_SECONDS,
         "nonce": secrets.token_hex(16),
+        "r": preview_attempt_ref(actor_telegram_id, content_hash),
     }, sort_keys=True, separators=(",", ":")).encode())
     signature = hmac.new(secret.encode(), f"{_PURPOSE}:{body}".encode(), hashlib.sha256).hexdigest()
     return f"{body}.{signature}"
 
 
-def verify_preview_token(secret: str | None, token: str, actor_telegram_id: int, content_hash: str, *, now: float | None = None) -> None:
+def verify_preview_token(secret: str | None, token: str, actor_telegram_id: int, content_hash: str, *, now: float | None = None, allow_expired: bool = False) -> None:
     """Raise PreviewBindingError unless the token is a fresh preview proof for exactly this
     actor and exactly this content."""
     if not secret or not isinstance(token, str) or len(token) > 1024 or not token.isascii() or "." not in token:
@@ -83,10 +95,25 @@ def verify_preview_token(secret: str | None, token: str, actor_telegram_id: int,
     if claims.get("h") != content_hash:
         raise PreviewBindingError("content")
     current = int(now if now is not None else time.time())
-    if not isinstance(claims.get("exp"), int) or claims["exp"] <= current:
+    if claims.get("r") != preview_attempt_ref(actor_telegram_id, content_hash):
+        raise PreviewBindingError("attempt reference")
+    if not isinstance(claims.get("exp"), int) or (not allow_expired and claims["exp"] <= current):
         raise PreviewBindingError("expired")
 
 
+def preview_attempt_ref(actor_telegram_id: int, content_hash: str) -> str:
+    """One opaque command identity per actor and equivalent reviewed content, across previews."""
+    return "preview-v1-" + hashlib.sha256(f"{_PURPOSE}:{actor_telegram_id}:{content_hash}".encode()).hexdigest()
+
+
 def preview_command_key(token: str) -> str:
-    """One transaction key per issued preview, independent of retrying clients."""
-    return "preview-v1-" + hashlib.sha256(token.encode()).hexdigest()
+    """Read a token's reference for trusted callers; never a substitute for signature verification."""
+    import re
+    try:
+        body = token.rsplit(".", 1)[0]
+        ref = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))["r"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise PreviewBindingError("attempt reference") from exc
+    if not isinstance(ref, str) or not re.fullmatch(r"preview-v1-[0-9a-f]{64}", ref):
+        raise PreviewBindingError("attempt reference")
+    return ref

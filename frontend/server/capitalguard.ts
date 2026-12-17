@@ -1,11 +1,12 @@
 import { z } from "zod";
+import { TRPCError } from "@trpc/server";
 import { webResourceLimits, withRpcPermit } from "./_core/resource-limits";
 import { randomUUID } from "node:crypto";
 import { getWebUserCount } from "./db";
 import { adminProcedure, analystProcedure, ownUserTradeProcedure, protectedProcedure, router, traderProcedure } from "./_core/trpc";
 import { analyzeForwardText, smartAnalysisInput } from "./smart-analysis";
 import {   coreCancelPendingUserTrade, coreCloseUserTrade, coreConfirmAnalystRecommendation, coreCreateHistoricalIntake, coreCorrectHistoricalItem, coreGetAnalystAssets, coreGetAnalystDashboard, coreGetSignalDiscovery, coreListHistoricalIntake, coreGetHistoricalIntakeReport, coreGetAnalystPublicationChannels, coreGetAnalystRecommendationPublication, coreGetAnalysts, coreGetHistoricalIntake, coreGetHistoricalTrustQuality, coreGetHistoricalTrustReadiness, coreGetOperationsFeed, coreGetPrice, coreGetR5Readiness, coreGetSignal, coreGetTraderHistorical, coreGetTraderReadModel, coreGetTraderRecommendationDetail, coreGetTraderRecommendationPaperProof, coreGetTraderRecommendations, coreIngestHistoricalEvidence, coreListOwnerReviewBatches, coreMoveUserTradeStopToBreakeven, corePartialCloseUserTrade, corePreviewAnalystRecommendation, corePreviewHistoricalBatchReview, coreReplayHistoricalSignalFromBinance, coreReplayReviewedBatchFromBinance, coreRetryHistoricalReplay, coreReviewHistoricalBatch, coreUpdatePendingUserTradeEntry, probeCoreHealth } from "./core-adapter";
-import { coreAssignAnalyst, HISTORICAL_INTAKE_KEY_REQUIRED } from "./core-adapter";
+import { coreAssignAnalyst, coreReadRecommendationAttempt, coreReadWorkspaceRole, HISTORICAL_INTAKE_KEY_REQUIRED } from "./core-adapter";
 import type { CoreAnalystReadModel } from "./core-adapter";
 
 const riskInput = z.object({
@@ -207,7 +208,11 @@ export const capitalguardRouter = router({
   historicalIntakeDetail: analystProcedure.input(z.object({ batchId: z.number().int().positive() })).query(({ ctx, input }) => coreGetHistoricalIntake(input.batchId, telegramIdFromWebSession(ctx.user.openId))),
     retryHistoricalReplay: adminProcedure.input(z.object({ receiptId: z.number().int().positive() })).mutation(({ ctx, input }) => coreRetryHistoricalReplay({ actorTelegramId: telegramIdFromWebSession(ctx.user.openId), receiptId: input.receiptId, idempotencyKey: randomUUID() })),
   smartAnalyze: analystProcedure.input(smartAnalysisInput).mutation(({ ctx, input }) =>
-    withRpcPermit(ctx.limits ?? webResourceLimits, "analysis", ctx.user.openId, ctx.res, () => analyzeForwardText(input.text))),
+    withRpcPermit(ctx.limits ?? webResourceLimits, "analysis", ctx.user.openId, ctx.res, async () => {
+      const { role } = await coreReadWorkspaceRole(telegramIdFromWebSession(ctx.user.openId));
+      if (role !== "analyst" && role !== "admin") throw new TRPCError({ code: "FORBIDDEN", message: "Current Core historical-audit authority required." });
+      return analyzeForwardText(input.text);
+    })),
   core: router({
     health: protectedProcedure.query(() => probeCoreHealth()),
     price: protectedProcedure.input(z.object({ symbol: z.string().trim().min(3).max(24).regex(/^[A-Z0-9]+$/), market: z.enum(["Spot", "Futures"]).optional() })).query(({ input }) => coreGetPrice(input.symbol, undefined, undefined, input.market)),
@@ -248,6 +253,7 @@ export const capitalguardRouter = router({
     publicationChannels: analystProcedure.query(({ ctx }) => coreGetAnalystPublicationChannels(telegramIdFromWebSession(ctx.user.openId))),
     recommendationPublication: analystProcedure.input(z.object({ publicRef: z.string().trim().min(1).max(80) })).query(({ ctx, input }) => coreGetAnalystRecommendationPublication(telegramIdFromWebSession(ctx.user.openId), input.publicRef)),
     previewRecommendation: analystProcedure.input(analystRecommendationInput).mutation(({ ctx, input }) => corePreviewAnalystRecommendation({ ...input, actorTelegramId: telegramIdFromWebSession(ctx.user.openId) })),
+    recommendationAttempt: analystProcedure.input(z.object({ attemptRef: z.string().regex(/^preview-v1-[a-f0-9]{64}$/) })).query(({ ctx, input }) => coreReadRecommendationAttempt(telegramIdFromWebSession(ctx.user.openId), input.attemptRef)),
     confirmRecommendation: analystProcedure.input(analystRecommendationInput.safeExtend({ previewToken: z.string().min(1).max(1024) })).mutation(({ ctx, input }) => coreConfirmAnalystRecommendation({ ...input, actorTelegramId: telegramIdFromWebSession(ctx.user.openId) })),
   }),
   admin: router({
@@ -257,7 +263,11 @@ export const capitalguardRouter = router({
     }).strict()).mutation(({ ctx, input }) => coreAssignAnalyst({
       ...input, actorTelegramId: telegramIdFromWebSession(ctx.user.openId),
     })),
-    overview: adminProcedure.query(adminOverview),
+    overview: adminProcedure.query(async ({ ctx }) => {
+      const { role } = await coreReadWorkspaceRole(telegramIdFromWebSession(ctx.user.openId));
+      if (role !== "admin") throw new TRPCError({ code: "FORBIDDEN", message: "Current Core operations authority required." });
+      return adminOverview();
+    }),
     historicalReviewBatches: adminProcedure.query(async ({ ctx }) => {
       try {
         return await coreListOwnerReviewBatches(telegramIdFromWebSession(ctx.user.openId));
@@ -298,7 +308,7 @@ export const capitalguardRouter = router({
         throw new Error("CAPITALGUARD_HISTORICAL_TRUST_READINESS_UNAVAILABLE");
       }
     }),
-    previewHistoricalBatchReview: adminProcedure.input(z.object({ batchId: z.number().int().positive() })).query(({ ctx, input }) => corePreviewHistoricalBatchReview(telegramIdFromWebSession(ctx.user.openId), input.batchId)),
+    previewHistoricalBatchReview: adminProcedure.input(z.object({ batchId: z.number().int().positive(), page: z.number().int().nonnegative().default(0) })).query(({ ctx, input }) => corePreviewHistoricalBatchReview(telegramIdFromWebSession(ctx.user.openId), input.batchId, input.page)),
     reviewHistoricalBatch: adminProcedure.input(z.object({ batchId: z.number().int().positive(), approved: z.boolean(), note: z.string().trim().max(1_000).optional(), reviewedSnapshot: z.string().regex(/^[a-f0-9]{64}$/).optional() })).mutation(({ ctx, input }) => coreReviewHistoricalBatch({
       actorTelegramId: telegramIdFromWebSession(ctx.user.openId),
       batchId: input.batchId,

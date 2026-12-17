@@ -10,7 +10,7 @@ export default function Recommendations() {
   const [location, navigate] = useLocation();
   const search = useSearch();
   const refs = new URLSearchParams(search).getAll("ref");
-  const selectedRef = refs.length === 1 && refs[0].trim() && refs[0].length <= 120 ? refs[0] : null;
+  const selectedRef = refs.length === 1 && refs[0].trim() && refs[0].trim().length <= 80 ? refs[0].trim() : null;
   const [searchText, setSearchText] = useState("");
   const [sort, setSort] = useState("core");
   const [statusFilter, setStatusFilter] = useState("ALL");
