@@ -11,10 +11,11 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from capitalguard.application.services.alert_service import AlertService
+from capitalguard.application.services.alert_service import AlertService, RecommendationStatusEnum
 from capitalguard.application.services.price_service import PriceService
 from capitalguard.application.strategy.engine import StrategyEngine
-from capitalguard.infrastructure.market.ws_client import BinanceWSClient
+from capitalguard.infrastructure.market.ws_client import BinanceSpotWSClient, BinanceWSClient
+from capitalguard.infrastructure.sched.price_streamer import PriceStreamer
 from capitalguard.interfaces.telegram import ui_texts
 
 pytestmark = pytest.mark.asyncio
@@ -90,6 +91,9 @@ async def test_parse_valid_aggtrade_with_and_without_optional_st():
     {"a": None},             # missing aggregate id
     {"T": None},             # missing trade time
     {"p": "0"},              # non-positive price
+    {"p": "-1"},
+    {"p": "NaN"},
+    {"p": "Infinity"},
     {"p": "not-a-number"},   # unparseable price
     {"s": ""},               # missing symbol
 ])
@@ -560,6 +564,134 @@ async def test_observed_head_gate_blocks_false_resync_done_after_failed_cycle():
     assert any(p.get("control") == "resync_done" for p in seen.payloads if "control" in p)
     assert "BTCUSDT" not in client._degraded
     assert [p["agg_id"] for p in seen.payloads if "agg_id" in p] == [10, 11, 12, 13, 14, 15]
+
+
+@pytest.mark.parametrize("client_class", [BinanceWSClient, BinanceSpotWSClient])
+@pytest.mark.parametrize("collapsed", [False, True])
+@pytest.mark.parametrize("bad_price", ["0", "-1", "NaN", "Infinity"])
+async def test_bad_price_is_logged_between_ordered_recovery_points(client_class, collapsed, bad_price, caplog):
+    rows = [{"a": 11, "p": "101", "T": 1001}, {"a": 12, "p": bad_price, "T": 1002},
+            {"a": 13, "p": "103", "T": 1003}]
+    rest = AsyncMock(return_value=rows)
+    client = client_class(rest_get=rest)
+    client._BACKFILL_COLLAPSE_AFTER_PAGES = 0 if collapsed else 3
+    client._BACKFILL_COLLAPSED_PAGE_PACE = 0
+    seen = _Collector()
+    client.handler = seen
+    try:
+        await client._route_tick(_tick(agg_id=10))
+        await client._route_tick(_tick(price=104, agg_id=14))
+        await _drain(client)
+        assert [p["agg_id"] for p in seen.payloads if "agg_id" in p] == [10, 11, 13, 14]
+        replayed = [p for p in seen.payloads if p.get("replay")]
+        assert [p["price"] for p in replayed] == [101, 103, 104]
+        if collapsed:
+            assert [(p["low"], p["high"], p["window"]) for p in replayed if "window" in p] == [(101, 101, 1), (103, 103, 1)]
+        assert client._last_agg_id["BTCUSDT"] == 14
+        assert client._recovery_price_rejects["BTCUSDT"] == 1
+        assert f"market={client.MARKET} symbol=BTCUSDT agg_id=12 venue_ts=1002 total=1" in caplog.text
+        assert "BTCUSDT" not in client._degraded
+        assert seen.payloads[-1].get("control") == "resync_done"
+
+        # Even an overlapping provider response on re-recovery cannot repeat a print or rejection.
+        await client._backfill_symbol("BTCUSDT")
+        assert [call.args[1] for call in rest.call_args_list] == [11, 15]
+        assert [p["agg_id"] for p in seen.payloads if "agg_id" in p] == [10, 11, 13, 14]
+        assert client._recovery_price_rejects["BTCUSDT"] == 1
+    finally:
+        await client.stop()
+
+
+@pytest.mark.parametrize("fault", ["absent_id", "emit_failed"])
+async def test_recovery_watermark_cannot_cross_unprocessed_id(fault):
+    row = {"a": 12 if fault == "absent_id" else 11, "p": "94", "T": 1001}
+    client = BinanceWSClient(rest_get=AsyncMock(return_value=[row]))
+    client._BACKFILL_RETRY_SECONDS = 3600
+    seen = _Collector()
+
+    async def handler(payload):
+        if fault == "emit_failed" and payload.get("replay"):
+            raise RuntimeError("queue rejected the delivery")
+        await seen(payload)
+
+    client.handler = handler
+    try:
+        await client._route_tick(_tick(agg_id=10))
+        await client._route_tick(_tick(agg_id=13))
+        await _drain(client)
+        assert client._last_agg_id["BTCUSDT"] == 10
+        assert "BTCUSDT" in client._degraded
+        assert not any(p.get("control") == "resync_done" for p in seen.payloads)
+        assert not client._recovery_price_rejects
+    finally:
+        await client.stop()
+
+
+@pytest.mark.parametrize("client_class", [BinanceWSClient, BinanceSpotWSClient])
+@pytest.mark.parametrize("effect", ["stop", "target", "entry"])
+async def test_bad_backfill_price_cannot_mutate_a_live_recommendation(monkeypatch, client_class, effect):
+    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
+    svc = _svc()
+    svc.lifecycle_service = SimpleNamespace(
+        close_recommendation_async=AsyncMock(),
+        process_tp_hit_event=AsyncMock(),
+        process_activation_event=AsyncMock(),
+    )
+    svc._evaluate_core_triggers = AlertService._evaluate_core_triggers.__get__(svc)
+    svc._refresh_index_if_mutated = AsyncMock()
+    market = client_class.MARKET
+    trigger = dict(_trig(), market=market, status=RecommendationStatusEnum.ACTIVE)
+    if effect == "target":
+        trigger.update(side="SHORT", stop_loss=Decimal("105"), targets=[{"price": Decimal("95")}])
+    elif effect == "entry":
+        trigger.update(status=RecommendationStatusEnum.PENDING, side="SHORT", order_type="STOP_MARKET",
+                       entry=Decimal("95"), stop_loss=Decimal("105"), targets=[{"price": Decimal("90")}],
+                       processed_events=set())
+    svc.active_triggers = {f"BTCUSDT:{market}": [trigger]}
+    svc.streamer = PriceStreamer(svc.price_queue, None)
+    rest = AsyncMock(return_value=[{"a": 11, "p": "0", "T": 1001}])
+    client = client_class(rest_get=rest)
+    svc.streamer.client = client
+    client._BACKFILL_RETRY_SECONDS = 3600
+
+    async def send_to_streamer(payload):
+        await svc.streamer._handle_price(payload, source_market=market)
+
+    client.handler = send_to_streamer
+    try:
+        await client._route_tick(_tick(agg_id=10))
+        await client._route_tick(_tick(agg_id=12))
+        await _drain(client)
+        await _run_router(svc, [], key=f"BTCUSDT:{market}")
+        for handler in vars(svc.lifecycle_service).values():
+            handler.assert_not_awaited()
+        assert svc.degraded_symbols() == []  # bad print was documented, not retried forever
+
+        rest.return_value = [{"a": 13, "p": "94", "T": 1003}]
+        await client._route_tick(_tick(agg_id=14))
+        await _drain(client)
+        await _run_router(svc, [], key=f"BTCUSDT:{market}")
+        assert sum(handler.await_count for handler in vars(svc.lifecycle_service).values()) == 1
+        if effect == "stop":
+            call = svc.lifecycle_service.close_recommendation_async.await_args
+            assert call.kwargs["reason"] == "SL_HIT"
+            assert call.kwargs["exit_price"] == Decimal("94")
+        elif effect == "target":
+            assert svc.lifecycle_service.process_tp_hit_event.await_args.args == (1, 1, Decimal("95"))
+        else:
+            assert svc.lifecycle_service.process_activation_event.await_args.kwargs["activation_price"] == Decimal("94")
+
+        await client._backfill_symbol("BTCUSDT")  # same provider page, no duplicated action
+        await _run_router(svc, [], key=f"BTCUSDT:{market}")
+        assert sum(handler.await_count for handler in vars(svc.lifecycle_service).values()) == 1
+        assert [call.args[1] for call in rest.call_args_list] == [11, 13, 15]
+        assert svc.degraded_symbols() == []
+    finally:
+        await client.stop()
+        workers = list(svc._symbol_workers.values())
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
 
 
 async def test_no_horizon_replay_never_drops_triggers_and_warns_once_per_key(monkeypatch, caplog):
