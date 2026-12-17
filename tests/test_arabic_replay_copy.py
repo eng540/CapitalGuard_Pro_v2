@@ -1,3 +1,4 @@
+import logging
 import runpy
 from pathlib import Path
 
@@ -45,3 +46,17 @@ def test_unknown_and_malformed_evidence_not_displayed_as_known_or_as_zero(ratio)
     card = make_card(replay_status="REPLAY_PARTIAL", coverage_status="<PRIVATE-CODE>", coverage_ratio=ratio)
     assert REPLAY_COVERAGE["unknownStatus"] in card.text and REPLAY_COVERAGE["unknownRatio"] in card.text
     assert "PRIVATE-CODE" not in card.text and "0.00%" not in card.text
+
+
+def test_malformed_coverage_ratio_keeps_unknown_display_and_logs_only_exception_type(caplog):
+    module = "capitalguard.interfaces.telegram.presentation_adapter"
+    raw_ratio = "private synthetic invalid ratio"
+    with caplog.at_level(logging.DEBUG, logger=module):
+        card = make_card(coverage_ratio=raw_ratio)
+
+    records = [r for r in caplog.records if "presentation_adapter:replay_coverage_ratio" in r.getMessage()]
+    assert len(records) == 1
+    assert "ValueError" in records[0].getMessage()
+    assert records[0].exc_info is None
+    assert REPLAY_COVERAGE["unknownRatio"] in card.text
+    assert raw_ratio not in card.text and raw_ratio not in caplog.text

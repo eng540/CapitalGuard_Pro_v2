@@ -467,8 +467,8 @@ def _coverage_notice_lines(replay: Mapping[str, Any], status: str) -> list[str]:
     if raw_ratio is not None and not isinstance(raw_ratio, bool):
         try:
             fraction = float(raw_ratio)
-        except (ValueError, TypeError, OverflowError):
-            pass
+        except (ValueError, TypeError, OverflowError) as exc:
+            _log_swallowed(log, "presentation_adapter:replay_coverage_ratio", exc, level=logging.DEBUG)
         else:
             if 0 <= fraction <= 1:
                 ratio_text = f"<code>{fraction * 100:.2f}%</code>"
