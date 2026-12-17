@@ -55,8 +55,25 @@ function ChannelFollowingControls() {
   </div>;
 }
 
+function PrivateLedgerSummary() {
+  const view = trpc.capitalguard.privateLedgerSummary.useQuery(undefined, { refetchOnWindowFocus: false, retry: false });
+  if (view.isLoading) return <p role="status" className="mt-3 text-sm">جارٍ قراءة ملخص التصدير من Core…</p>;
+  if (view.isError || !view.data) return <p role="alert" className="mt-3 text-sm">تعذر قراءة التصدير الكامل من Core؛ لم تُعرض أرقام جزئية.</p>;
+  const { scope, outcome, row_count } = view.data;
+  return <div className="mt-3 space-y-2 text-sm">
+    <p>{scope.kind === "ANALYST_SCALAR_RECOMMENDATIONS" ? "توصياتي الفردية" : "صفقاتي الشخصية الفردية"} · كامل الفترة · جميع الأسواق</p>
+    <p>صفوف النطاق: {row_count} · المقام: {outcome.denominator} مغلقة مقاسة</p>
+    <p>نسبة الفوز: {outcome.win_rate_pct == null ? "لا نتيجة مقاسة" : <bdi>{outcome.win_rate_pct}%</bdi>} · رابحة {outcome.wins} · خاسرة {outcome.losses} · متعادلة {outcome.breakeven}</p>
+    <p className="text-muted-foreground">المنهج: <bdi>{outcome.method}</bdi> · أساس النتيجة: عائد سعري، لا عائد رأس مال. لا تدخل الخطط المركبة{scope.kind === "ANALYST_SCALAR_RECOMMENDATIONS" ? " والورقي والسجلات الظلية" : " والمراقبة خارج سجل الصفقات"} في هذا النطاق.</p>
+    {Object.keys(outcome.basis_mix).length ? <p>مزيج الأسس: {Object.entries(outcome.basis_mix).map(([basis, n]) => <span key={basis} className="me-3 inline-block"><bdi>{({ WEIGHTED_EXITS: "خروجات موزونة", LEGACY_LAST_EXIT: "آخر خروج قديم", EXITS_INCOMPLETE: "خروجات ناقصة" } as Record<string, string>)[basis] ?? basis}</bdi>: {n}</span>)}</p> : null}
+    <p className="text-muted-foreground">لقطة Core: <bdi>{view.data.as_of_utc}</bdi></p>
+    <p className="text-muted-foreground">لملف CSV الكامل لهذا النطاق، أرسل <bdi>/export</bdi> في محادثتك الخاصة مع البوت فقط.</p>
+  </div>;
+}
+
 export default function Workspace() {
   const [managingChannels, setManagingChannels] = React.useState(false);
+  const [showExportScope, setShowExportScope] = React.useState(false);
   const snapshot = trpc.capitalguard.core.traderSnapshot.useQuery(undefined, {
     refetchInterval: 20_000,
     staleTime: 10_000,
@@ -101,6 +118,10 @@ export default function Workspace() {
     <section className="mt-6 rounded-3xl border border-white/10 bg-card/70 p-5">
       <SectionTitle eyebrow="متابعة" title="متابعة القنوات" action={<Button aria-expanded={managingChannels} type="button" variant="outline" onClick={() => setManagingChannels(open => !open)}>{managingChannels ? "إخفاء المتابعة" : "إدارة متابعة القنوات"}</Button>}/>
       {managingChannels ? <ChannelFollowingControls/> : null}
+    </section>
+    <section className="mt-6 rounded-3xl border border-white/10 bg-card/70 p-5">
+      <SectionTitle eyebrow="سجل خاص" title="نطاق تصدير سجل الأداء" action={<Button aria-expanded={showExportScope} type="button" variant="outline" onClick={() => setShowExportScope(open => !open)}>{showExportScope ? "إخفاء ملخص التصدير" : "عرض ملخص التصدير"}</Button>}/>
+      {showExportScope ? <PrivateLedgerSummary/> : null}
     </section>
     {snapshot.isLoading ? <section className="mt-6 rounded-3xl border border-white/10 bg-card/70 p-6 text-sm text-muted-foreground">جارٍ تحميل قراءة المحفظة من Core…</section> : null}
     {snapshot.isError || (!snapshot.isLoading && snapshot.data != null && snapshot.data.ok !== true) ? <section className="mt-6 rounded-3xl border border-amber-300/20 bg-amber-300/[.05] p-6"><h2 className="font-semibold text-amber-100">تعذر تحميل القراءة الحية</h2><p className="mt-2 text-sm leading-6 text-muted-foreground">{model ? "تعذر تحديث القراءة الآن. الأرقام أدناه من آخر قراءة ناجحة وقد تكون قديمة." : "لم تُعرض أي بيانات بديلة. تحقق من اتصال Core ثم حدّث الصفحة."}</p></section> : null}

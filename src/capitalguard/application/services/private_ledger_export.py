@@ -1,0 +1,137 @@
+"""Actor-owned Stage E export. Core supplies scope, counts and row values to every renderer."""
+from collections import Counter
+from datetime import datetime, timezone
+from decimal import Decimal
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session, noload
+
+from capitalguard.application.services.performance_service import PerformanceService
+from capitalguard.application.services.summary_contract import analyst_record_scope, summarize_records
+from capitalguard.domain.entities import UserType
+from capitalguard.infrastructure.db.models import UserTrade
+from capitalguard.infrastructure.db.performance_repository import PerformanceRepository
+from capitalguard.infrastructure.db.plan_projection import scalar_user_trade_projection
+from capitalguard.infrastructure.db.repository import UserRepository
+
+# Fail with a named reason instead of sending a silently cut report. This bound limits work as
+# well as delivery size; the test above the old 100-row cap exercises ordinary complete exports.
+MAX_EXPORT_ROWS = 5_000
+
+
+class ExportNotAvailable(Exception):
+    def __init__(self, code: str):
+        self.code = code
+        super().__init__(code)
+
+
+def _timestamp(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).astimezone(timezone.utc).isoformat()
+
+
+def _number(value: Any) -> str | None:
+    return format(value, 'f') if isinstance(value, Decimal) and value.is_finite() else None
+
+
+def _load_complete(session: Session, query) -> list:
+    records = list(session.scalars(query.limit(MAX_EXPORT_ROWS + 1)))
+    if len(records) > MAX_EXPORT_ROWS:
+        raise ExportNotAvailable('SCOPE_TOO_LARGE')
+    return records
+
+
+def _row(record, *, status_bucket, exit_price, value, basis, reason):
+    status = record.status.value
+    return {
+        'ref': record.public_ref or f'legacy-{record.id}',
+        'asset': record.asset,
+        'side': record.side,
+        'market': record.market,
+        'status': status,
+        'status_bucket': status_bucket,
+        'recorded_entry': _number(record.entry),
+        'recorded_exit': _number(exit_price),
+        'remaining_pct': _number(record.open_size_percent) if status in ('ACTIVE', 'ACTIVATED') else None,
+        'price_return_pct': _number(value),
+        'result_basis': basis,
+        'result_reason': reason,
+        'created_at': _timestamp(record.created_at),
+        'closed_at': _timestamp(record.closed_at),
+    }
+
+
+def read_private_ledger(session: Session, actor_telegram_id: int) -> dict[str, Any]:
+    """Read only an existing active actor; never look up or accept a second subject."""
+    user = UserRepository(session).find_by_telegram_id(actor_telegram_id)
+    if user is None or not user.is_active:
+        raise ExportNotAvailable('ACTOR_NOT_ACTIVE')
+    as_of = _timestamp(datetime.now(timezone.utc))
+    if user.user_type == UserType.ANALYST:
+        query, scope = analyst_record_scope(user.id)
+        records = _load_complete(session, query)
+        assessments: list = []
+        summary = summarize_records(records, scope=scope, result_rows=assessments)
+        measured = summary['outcome']['measurable']
+        rows = [
+            _row(rec, status_bucket=bucket, exit_price=rec.exit_price, value=value, basis=basis, reason=reason)
+            for rec, (bucket, value, basis, reason) in zip(records, assessments, strict=True)
+        ]
+        scope = {'kind': 'ANALYST_SCALAR_RECOMMENDATIONS', 'period': 'ALL', 'market': 'ALL',
+                 'outside_scope': ['SHADOW', 'STRUCTURED_PLAN', 'NATIVE_PAPER']}
+        outcome = {
+            'method': summary['contract'], 'unit': 'PRICE_RETURN_PCT',
+            'denominator': measured['count'], 'wins': measured['win'], 'losses': measured['loss'],
+            'breakeven': measured['breakeven'], 'win_rate_pct': measured['win_rate_pct'],
+            'basis_mix': measured['basis_mix'], 'not_measurable': summary['outcome']['not_measurable'],
+            'lifecycle_counts': summary['inputs']['breakdown'],
+        }
+    elif user.user_type == UserType.TRADER:
+        # Same personal scalar population as the trader workspace's performance report. Export
+        # every status in that population, but only its measured closed-activated rows enter PnL.
+        query = (select(UserTrade).where(UserTrade.user_id == user.id, UserTrade.is_personal,
+                                       scalar_user_trade_projection())
+                 .options(noload(UserTrade.events)).order_by(UserTrade.created_at, UserTrade.id))
+        records = _load_complete(session, query)
+        report = PerformanceService(PerformanceRepository).get_trader_performance_report(session, user.id)
+        if 'error' in report:
+            raise ExportNotAvailable('PERFORMANCE_READ_FAILED')
+        contract = report['result_contract']
+        rows = []
+        for record in records:
+            status = record.status.value
+            eligible = status == 'CLOSED' and record.activated_at is not None
+            value = record.pnl_percentage if eligible else None
+            reason = (None if value is not None else 'NO_RECORDED_RESULT' if eligible else
+                      'NOT_ACTIVATED' if status == 'CLOSED' else status)
+            rows.append(_row(record, status_bucket=status, exit_price=record.close_price, value=value,
+                             basis=(record.pnl_basis or 'LEGACY_LAST_EXIT') if value is not None else record.pnl_basis,
+                             reason=reason))
+        scope = {'kind': 'PERSONAL_SCALAR_TRADES', 'period': 'ALL', 'market': 'ALL',
+                 'outside_scope': ['AUDIT_WATCH', 'STRUCTURED_PLAN']}
+        outcome = {
+            'method': contract['scope'], 'unit': 'PRICE_RETURN_PCT',
+            'denominator': contract['denominator'], 'wins': report['winning_trades'],
+            'losses': report['losing_trades'], 'breakeven': report['breakeven_trades'],
+            'win_rate_pct': contract['win_rate_pct']['value'], 'basis_mix': contract['basis_mix'],
+            'not_measurable': contract['excluded'], 'lifecycle_counts': dict(Counter(r['status'] for r in rows)),
+        }
+    else:
+        raise ExportNotAvailable('ACTOR_NOT_ACTIVE')
+    if sum(r['price_return_pct'] is not None for r in rows) != outcome['denominator']:
+        # No partial or internally inconsistent artifact, including if the source changed between reads.
+        raise ExportNotAvailable('INCONSISTENT_SNAPSHOT')
+    return {'schema': 'capitalguard_private_ledger_v1', 'as_of_utc': as_of, 'scope': scope,
+            'row_count': len(rows), 'outcome': outcome, 'rows': rows}
+
+
+def read_private_ledger_snapshot(actor_telegram_id: int) -> dict[str, Any]:
+    from capitalguard.infrastructure.db.uow import independent_read_session
+
+    with independent_read_session() as session:
+        # Trader rows and the existing SQL aggregate must describe the same MVCC snapshot.
+        if session.get_bind().dialect.name == 'postgresql':
+            session.connection(execution_options={'isolation_level': 'REPEATABLE READ'})
+        return read_private_ledger(session, actor_telegram_id)

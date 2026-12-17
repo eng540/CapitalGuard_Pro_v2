@@ -152,6 +152,51 @@ def classify_record(record: Any) -> str:
     return BUCKET_OTHER  # activated and closed with no terminal event recorded: named, not hidden
 
 
+def _record_result(record: Any, bucket: str) -> tuple[Any, Optional[str], Optional[str]]:
+    """Measured value, basis and named absence for one C record, shared by summaries and ledgers."""
+    from decimal import Decimal
+    from capitalguard.application.services.result_card_service import recommendation_recorded_result
+
+    if bucket not in (BUCKET_CLOSED_TARGETS, BUCKET_CLOSED_STOP, BUCKET_CLOSED_MANUAL):
+        return None, None, bucket.upper()
+    result = recommendation_recorded_result(record)
+    value = result.get("value")
+    basis = result.get("basis")
+    invalid_inputs = False  # per record: never inherited from a previous row
+    if value is None and result.get("derive_allowed"):
+        # A plain legacy row carries no stored result: derive it in Core from entry/exit
+        # with the declared LEGACY_LAST_EXIT basis (same rule as the B card model).
+        from capitalguard.domain.financial_metrics import effective_entry, price_return_pct
+
+        exit_price = getattr(record, "exit_price", None)
+        base = effective_entry(record)
+        side = str(getattr(record, "side", "") or "").upper()
+        if exit_price is not None:
+            try:
+                _base = Decimal(str(getattr(base, "value", base)))
+                _exit = Decimal(str(getattr(exit_price, "value", exit_price)))
+                values_ok = _base.is_finite() and _exit.is_finite() and _base > 0 and _exit > 0
+            except Exception:
+                values_ok = False
+            # Strict validated inputs: an unknown side or a malformed value must never
+            # become a measured zero - the exclusion is named, not hidden.
+            invalid_inputs = not (values_ok and side in ("LONG", "SHORT"))
+        derivable = exit_price is not None and not invalid_inputs
+        if derivable:
+            # The strict derivation consumes the validated, unwrapped prices only.
+            value = price_return_pct(_base, _exit, side)
+            basis = "LEGACY_LAST_EXIT"
+    if value is None:
+        return None, basis, "INVALID_DERIVATION_INPUT" if invalid_inputs else str(basis or "NO_RESULT")
+    try:
+        value = Decimal(str(value))
+    except Exception:
+        return None, basis, "UNPARSABLE_VALUE"
+    if not value.is_finite():
+        return None, basis, "INVALID_VALUE"
+    return value, str(basis or "UNKNOWN"), None
+
+
 def summarize_records(
     records: Iterable[Any],
     *,
@@ -159,6 +204,7 @@ def summarize_records(
     received: Optional[int] = None,
     intake: Optional[Mapping[str, int]] = None,
     min_sample: int = DEFAULT_MIN_SAMPLE,
+    result_rows: Optional[list] = None,
 ) -> dict[str, Any]:
     """Build the C summary contract over stored records.
 
@@ -168,8 +214,6 @@ def summarize_records(
     intake: batch-stage counters {"duplicate": n, "extraction_failed": n, "incomplete": n}; those
     inputs never became recommendations, so they are counted in their own buckets.
     """
-    from capitalguard.application.services.result_card_service import recommendation_recorded_result
-
     records = list(records)
     intake_counts = {
         BUCKET_DUPLICATE: int((intake or {}).get(BUCKET_DUPLICATE, 0) or 0),
@@ -216,51 +260,12 @@ def summarize_records(
                 target_total += len(t_list)
                 target_hits += sum(1 for i in range(1, len(t_list) + 1) if f"TP{i}_HIT" in hits)
 
+        sign, basis, reason = _record_result(record, bucket)
+        if result_rows is not None:
+            result_rows.append((bucket, sign, basis, reason))
         if bucket in (BUCKET_CLOSED_TARGETS, BUCKET_CLOSED_STOP, BUCKET_CLOSED_MANUAL):
-            result = recommendation_recorded_result(record)
-            value = result.get("value")
-            basis = result.get("basis")
-            invalid_inputs = False  # per record: never inherited from a previous row
-            if value is None and result.get("derive_allowed"):
-                # A plain legacy row carries no stored result: derive it in Core from entry/exit
-                # with the declared LEGACY_LAST_EXIT basis (same rule as the B card model).
-                from capitalguard.domain.financial_metrics import effective_entry, price_return_pct
-
-                from decimal import Decimal as _D
-
-                exit_price = getattr(record, "exit_price", None)
-                base = effective_entry(record)
-                side = str(getattr(record, "side", "") or "").upper()
-                if exit_price is not None:
-                    try:
-                        _base = _D(str(getattr(base, "value", base)))
-                        _exit = _D(str(getattr(exit_price, "value", exit_price)))
-                        values_ok = _base.is_finite() and _exit.is_finite() and _base > 0 and _exit > 0
-                    except Exception:
-                        values_ok = False
-                    # Strict validated inputs: an unknown side or a malformed value must never
-                    # become a measured zero - the exclusion is named, not hidden.
-                    invalid_inputs = not (values_ok and side in ("LONG", "SHORT"))
-                derivable = exit_price is not None and not invalid_inputs
-                if derivable:
-                    # The strict derivation consumes the validated, unwrapped prices only.
-                    value = price_return_pct(_base, _exit, side)
-                    basis = "LEGACY_LAST_EXIT"
-            if value is None:
-                reason = "INVALID_DERIVATION_INPUT" if invalid_inputs else str(basis or "NO_RESULT")
+            if sign is None:
                 not_measurable[reason] = not_measurable.get(reason, 0) + 1
-                continue
-            try:
-                from decimal import Decimal
-
-                sign = Decimal(str(value))
-            except Exception:
-                not_measurable["UNPARSABLE_VALUE"] = not_measurable.get("UNPARSABLE_VALUE", 0) + 1
-                continue
-            if not sign.is_finite():
-                # A stored or derived value that is not a finite number is invalid evidence,
-                # never a measured result (reviewer: invalid must not become measured).
-                not_measurable["INVALID_VALUE"] = not_measurable.get("INVALID_VALUE", 0) + 1
                 continue
             measurable["count"] += 1
             basis_key = str(basis or "UNKNOWN")
@@ -685,15 +690,10 @@ def summarize_batch(
     contract["outcome"]["denominator"] = {"count": measured["count"], "excluded": excluded}
     return contract
 
-def summarize_analyst(
-    session: Any,
-    analyst_id: int,
-    *,
-    window_days: Optional[int] = None,
-    min_sample: int = DEFAULT_MIN_SAMPLE,
-) -> dict[str, Any]:
-    """The C contract for one analyst's recommendations (read-only). The ratio is shown with its
-    declared denominator (analyst scope); the count reconciles every stored record."""
+def analyst_record_scope(
+    analyst_id: int, *, window_days: Optional[int] = None, as_of: Optional[datetime] = None,
+) -> tuple[Any, dict[str, Any]]:
+    """One scoped Recommendation query for C and the private analyst ledger."""
     from sqlalchemy import select
 
     from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX
@@ -706,7 +706,6 @@ def summarize_analyst(
             Recommendation.analyst_id == analyst_id,
             Recommendation.is_shadow.is_(False),
             scalar_recommendation_projection(),
-            # The discovery scope always excluded native paper rows; the C summary keeps that.
             (Recommendation.native_acceptance_revision.is_(None)
              | ~Recommendation.native_acceptance_revision.startswith(PAPER_REVISION_PREFIX)),
         )
@@ -715,16 +714,23 @@ def summarize_analyst(
     applied_window_days = max(1, int(window_days)) if window_days else None
     created_from = None
     if applied_window_days:
-        created_from = _utc_now() - timedelta(days=applied_window_days)
+        created_from = (as_of or _utc_now()) - timedelta(days=applied_window_days)
         query = query.where(Recommendation.created_at >= created_from)
-    records = session.execute(query).scalars().all()
-    return summarize_records(
-        records,
-        scope={"kind": "analyst", "id": int(analyst_id), "window_days": window_days,
-               "window_days_applied": applied_window_days,
-               "created_from": created_from.isoformat() if created_from else None},
-        min_sample=min_sample,
-    )
+    return query, {"kind": "analyst", "id": int(analyst_id), "window_days": window_days,
+                   "window_days_applied": applied_window_days,
+                   "created_from": created_from.isoformat() if created_from else None}
+
+
+def summarize_analyst(
+    session: Any,
+    analyst_id: int,
+    *,
+    window_days: Optional[int] = None,
+    min_sample: int = DEFAULT_MIN_SAMPLE,
+) -> dict[str, Any]:
+    """The C contract for an analyst's recommendations; every stored record in scope is counted."""
+    query, scope = analyst_record_scope(analyst_id, window_days=window_days)
+    return summarize_records(session.execute(query).scalars().all(), scope=scope, min_sample=min_sample)
 
 
 def list_population_channels(
