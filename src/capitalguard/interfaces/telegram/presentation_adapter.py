@@ -682,12 +682,84 @@ def build_single_result_card(
     )
 
 
+_C_BUCKET_AR = {
+    "closed_targets": "أُغلقت بالأهداف",
+    "closed_stop": "أُغلقت بالوقف",
+    "closed_manual": "إغلاق يدوي/آخر",
+    "expired_before_entry": "انتهت قبل الدخول",
+    "pending": "تنتظر نتيجة",
+    "active": "نشطة",
+    "cancelled": "ملغاة",
+    "measurement_failed": "تعذر قياسها",
+    "other_unclassified": "غير مصنفة",
+}
+
+_C_R_REASON_AR = {
+    "NO_MEASURABLE_CLOSED": "لا نتائج مغلقة مقاسة",
+    "INCOMPLETE_RESULTS": "النتائج المشمولة غير مكتملة",
+    "RISK_SERIES_NOT_STORED": "لا سلسلة مخاطر مخزنة للتجميع",
+    "MIXED_BASES": "أسس النتائج غير موحدة",
+}
+
+
+def _c_contract_lines(contract: Mapping[str, Any]) -> list[str]:
+    """Render the C summary contract with every denominator declared. Values come only from the
+    Core contract; this adds no arithmetic of its own."""
+    inputs = contract.get("inputs") or {}
+    outcome = contract.get("outcome") or {}
+    eligibility = contract.get("eligibility") or {}
+    r_block = contract.get("r_multiple") or {}
+    breakdown = inputs.get("breakdown") or {}
+    measurable = outcome.get("measurable") or {}
+    target_hits = outcome.get("target_hits") or {}
+    not_measurable = outcome.get("not_measurable") or {}
+
+    lines = ["", "<b>نتيجة الدفعة ومصير مدخلاتها:</b>"]
+    lines.append(f"المدخلات المستلمة: {_text(inputs.get('received'))}")
+    bucket_parts = [
+        f"{label} {_text(breakdown.get(key))}"
+        for key, label in _C_BUCKET_AR.items()
+        if breakdown.get(key)
+    ]
+    if bucket_parts:
+        lines.append(" · ".join(bucket_parts))
+    if not inputs.get("reconciled", True):
+        lines.append(f"⚠️ مدخلات لم تُحسم في التصنيف: {_text(inputs.get('unaccounted'))}")
+    closed_records = measurable.get("closed_records") or 0
+    lines.append(
+        f"مغلقة مقاسة: {_text(measurable.get('count'))} من {_text(closed_records)} مغلقة "
+        f"(رابحة {_text(measurable.get('win'))} · خاسرة {_text(measurable.get('loss'))} · متعادلة {_text(measurable.get('breakeven'))})"
+    )
+    if eligibility.get("ratios_shown") and measurable.get("win_rate_pct") is not None:
+        lines.append(
+            f"نسبة الفوز: {_text(measurable.get('win_rate_pct'))}% من {_text(measurable.get('count'))} مغلقة مقاسة"
+        )
+    else:
+        lines.append(
+            f"لا تُعرض نسبة فوز: المقاسة {_text(measurable.get('count'))} دون الحد المعتمد {_text(eligibility.get('min_sample'))}"
+        )
+    if not_measurable:
+        reasons = " · ".join(f"{_text(k)}: {_text(v)}" for k, v in sorted(not_measurable.items()))
+        lines.append(f"غير قابلة للقياس بسبب مسمى: {reasons}")
+    lines.append(
+        f"الأهداف المحققة: {_text(target_hits.get('hit'))} من {_text(target_hits.get('of'))} "
+        f"(الأساس: السجلات المفعّلة فقط) · غير قابلة للحكم: {_text(target_hits.get('unjudgeable'))}"
+    )
+    if contract.get("active_partial"):
+        lines.append(f"نشطة محققة جزئياً: {_text(contract.get('active_partial'))}")
+    if r_block.get("availability") != "MEASURED":
+        reason_ar = _C_R_REASON_AR.get(str(r_block.get("reason") or ""), str(r_block.get("reason") or "غير مؤهل"))
+        lines.append(f"R الإجمالي: غير مؤهل — {reason_ar}")
+    return lines
+
+
 def build_batch_summary(
     summary: Any,
     *,
     allowed_actions: Sequence[str] | None = None,
     callback_data_factory: Callable[[str], str] | None = None,
     extracted_items: Sequence[Any] | None = None,
+    contract: Mapping[str, Any] | None = None,
 ) -> BatchSummaryView:
     """Build a concise user-facing summary without operational identifiers."""
 
@@ -763,6 +835,8 @@ def build_batch_summary(
                 lines.append("بعض العناصر تحتاج استكمالًا.")
             elif int(_value(summary, "complete_records", 0) or 0) >= int(total or 0):
                 lines.append("اكتمل الاستخراج.")
+    if contract:
+        lines.extend(_c_contract_lines(contract))
     if extracted_items:
         lines.extend(["", "<b>عينات مما استُخرج:</b>"])
         for index, item in enumerate(extracted_items[:3], start=1):

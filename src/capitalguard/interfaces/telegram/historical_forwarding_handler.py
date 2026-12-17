@@ -899,6 +899,14 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                 "replay_market_assumed_records": sum(1 for item in progression_items if item.get("market_assumed")),
                 "closed_result_records": closed_result_count,
             }
+            summary_contract = None
+            try:
+                from capitalguard.application.services.summary_contract import summarize_batch
+                summary_contract = summarize_batch(session, batch_id)
+            except Exception as _c_exc:
+                # The C ledger is additive: the card still renders its intake counters, and the
+                # failure is logged, never hidden.
+                log.warning("C batch summary contract unavailable batch=%s error_type=%s", batch_id, type(_c_exc).__name__)
             callback_factory = lambda action: f"{PREVIEW_ACTION_PREFIX}:{batch_id}:{action}"
             if preview.total_records == 1 and len(parsed_results) == 1:
                 single_data, single_record, single_status = parsed_results[0]
@@ -967,6 +975,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                     extracted_items=extracted_items,
                     allowed_actions=allowed_actions,
                     callback_data_factory=callback_factory,
+                    contract=summary_contract,
                 )
             trace_ref = getattr(preview, "trace_ref", None)
             suffix = _intake_trace_suffix(trace_ref)

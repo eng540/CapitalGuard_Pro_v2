@@ -223,3 +223,60 @@ def test_channel_gate_cannot_be_weakened_by_a_caller():
     contract = summarize_records(recs, scope={"kind": "channel", "id": 6}, min_sample=1)
     assert contract["eligibility"]["min_sample"] == 10
     assert contract["eligibility"]["ratios_shown"] is False
+
+
+def _contract(**over):
+    base = {
+        "contract": "summary_c_v1",
+        "scope": {"kind": "batch", "id": 1},
+        "inputs": {"received": 8, "accounted": 7, "reconciled": False, "unaccounted": 1,
+                   "breakdown": {"closed_targets": 2, "closed_stop": 1, "closed_manual": 1,
+                                 "pending": 1, "active": 1, "duplicate": 1}},
+        "active_partial": 1,
+        "outcome": {"measurable": {"count": 3, "win": 2, "loss": 1, "breakeven": 0,
+                                   "closed_records": 4, "win_rate_pct": None,
+                                   "sum_price_return_pct": None},
+                    "not_measurable": {"EXITS_INCOMPLETE": 1},
+                    "target_hits": {"hit": 3, "of": 6, "unjudgeable": 1, "basis": "ACTIVATED_RECORDS"}},
+        "eligibility": {"min_sample": 10, "gate": "DECLARED_DENOMINATOR", "measurable_count": 3,
+                        "ratios_shown": False, "reason": "SAMPLE_BELOW_MINIMUM"},
+        "r_multiple": {"availability": "NOT_ELIGIBLE", "reason": "INCOMPLETE_RESULTS"},
+    }
+    base.update(over)
+    return base
+
+
+def test_batch_summary_renders_c_ledger_with_declared_denominators():
+    from capitalguard.interfaces.telegram.presentation_adapter import build_batch_summary
+    view = build_batch_summary({"total_records": 8}, contract=_contract())
+    text = view.text
+    assert "نتيجة الدفعة ومصير مدخلاتها" in text
+    assert "المدخلات المستلمة: 8" in text
+    assert "أُغلقت بالأهداف 2" in text and "إغلاق يدوي/آخر 1" in text and "نشطة 1" in text
+    assert "مدخلات لم تُحسم" in text  # unreconciled inputs are surfaced
+    assert "مغلقة مقاسة: 3 من 4 مغلقة (رابحة 2 · خاسرة 1 · متعادلة 0)" in text
+    assert "لا تُعرض نسبة فوز" in text  # gated: no bare ratio
+    assert "الأهداف المحققة: 3 من 6 (الأساس: السجلات المفعّلة فقط) · غير قابلة للحكم: 1" in text
+    assert "نشطة محققة جزئياً: 1" in text
+    assert "R الإجمالي: غير مؤهل" in text
+    assert "EXITS_INCOMPLETE: 1" in text
+
+
+def test_batch_summary_shows_gated_ratio_when_eligible():
+    from capitalguard.interfaces.telegram.presentation_adapter import build_batch_summary
+    contract = _contract()
+    contract["outcome"]["measurable"]["win_rate_pct"] = 66.67
+    contract["eligibility"] = {"min_sample": 10, "gate": "MONITORED_CHANNEL_MIN",
+                               "measurable_count": 12, "ratios_shown": True, "reason": None}
+    contract["inputs"]["reconciled"] = True
+    contract["inputs"]["unaccounted"] = 0
+    view = build_batch_summary({"total_records": 8}, contract=contract)
+    assert "نسبة الفوز: 66.67% من 3 مغلقة مقاسة" in view.text
+    assert "مدخلات لم تُحسم" not in view.text
+
+
+def test_batch_summary_without_contract_keeps_intake_counters_only():
+    from capitalguard.interfaces.telegram.presentation_adapter import build_batch_summary
+    view = build_batch_summary({"total_records": 5, "accepted_records": 3})
+    assert "نتيجة الدفعة ومصير مدخلاتها" not in view.text
+    assert "مكتملة الاستخراج: 3" in view.text
