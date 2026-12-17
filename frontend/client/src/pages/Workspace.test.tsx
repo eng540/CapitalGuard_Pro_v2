@@ -82,6 +82,9 @@ describe("Workspace R4.1 live read model", () => {
     expect(screen.queryByText(/من Core الآن/)).toBeNull();
     expect(screen.getAllByText(/من آخر قراءة ناجحة/).length).toBeGreaterThan(0);
     expect(screen.queryByText("المراكز الشخصية الحية")).toBeNull();
+    // the read-model badge must not claim CORE LIVE on a stale snapshot
+    expect(screen.queryByText("CORE LIVE")).toBeNull();
+    expect(screen.getByText("CORE_STALE")).toBeTruthy();
     // snapshot-fed live labels must not survive staleness
     expect(screen.queryByText("السعر الحي")).toBeNull();
     expect(screen.getByText("السعر (آخر قراءة ناجحة)")).toBeTruthy();
@@ -110,6 +113,7 @@ describe("Workspace R4.1 live read model", () => {
     expect(screen.getByText("محفظتي الحية")).toBeTruthy();
     expect(screen.getAllByText(/من Core الآن/).length).toBeGreaterThan(0);
     expect(screen.getByText("المراكز الشخصية الحية")).toBeTruthy();
+    expect(screen.getByText("CORE_LIVE")).toBeTruthy();
     expect(screen.getByText("السعر الحي")).toBeTruthy();
     expect(screen.getByText("PnL حي")).toBeTruthy();
     expect(screen.getByText(/Live Recommendations/)).toBeTruthy();

@@ -25,6 +25,17 @@ describe("W3 honest surfaces", () => {
     expect(document.querySelector('[title="SOME_NEW_INTERNAL_STATE"]')).toBeNull();  // no raw value in the tooltip either
   });
 
+  it("the read-model badge has honest mapped labels for live and stale Core reads", () => {
+    const { getByText, queryByText, unmount } = render(<StatusPill value="CORE_LIVE" />);
+    expect(getByText("قراءة حية من Core")).toBeTruthy();
+    expect(queryByText("حالة غير معرّفة في الواجهة")).toBeNull();
+    unmount();
+    render(<StatusPill value="CORE_STALE" />);
+    expect(getByText("آخر قراءة ناجحة")).toBeTruthy();
+    expect(queryByText("حالة غير معرّفة في الواجهة")).toBeNull();
+    expect(queryByText("قراءة حية من Core")).toBeNull();
+  });
+
   it("the 404 page is Arabic and RTL", () => {
     const { container } = render(<NotFound />);
     expect(screen.getByText("الصفحة غير موجودة")).toBeTruthy();

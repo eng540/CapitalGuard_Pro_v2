@@ -75,5 +75,7 @@ describe("Workspace real query boundary (no hook stubs)", () => {
     expect(screen.queryByText("السعر الحي")).toBeNull();  // live-price header must not survive staleness
     expect(screen.getByText("السعر (آخر قراءة ناجحة)")).toBeTruthy();
     expect(screen.queryByText("PnL حي")).toBeNull();
+    expect(screen.queryByText("CORE LIVE")).toBeNull();
+    expect(screen.getByText("CORE_STALE")).toBeTruthy();  // the read-model badge tells the truth
   });
 });
