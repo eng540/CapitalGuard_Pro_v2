@@ -56,9 +56,11 @@ describe("W3 honest surfaces", () => {
     expect(screen.queryByText(/لم يُحفظ/)).toBeNull();  // no claim about what was or was not saved
   });
 
-  it("the landing labels its static figures as an illustrative example", () => {
+  it("the landing removes illustrative figures and links the public evidence pages without relabeling private tools", () => {
     render(<Home />);
-    expect(screen.getByText("مثال توضيحي · ليست بيانات حية")).toBeTruthy();
-    expect(screen.queryByText("LIVE REVIEW")).toBeNull();
+    expect(screen.queryByText(/24,860|AN-000001\/R-000012|LIVE REVIEW|Live Signals|Review Queue/)).toBeNull();
+    expect(screen.getByRole("link", {name: "اقرأ المنهجية دون تسجيل"}).getAttribute("href")).toBe("/methodology");
+    expect(screen.getByRole("link", {name: "تحقق من بصمة ملف"}).getAttribute("href")).toBe("/archive/verify");
+    expect(screen.getByRole("link", {name: "دخول المنصة"}).getAttribute("href")).toBe("/app");
   });
 });
