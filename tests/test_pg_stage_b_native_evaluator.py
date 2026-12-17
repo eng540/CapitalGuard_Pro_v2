@@ -48,6 +48,7 @@ def _accept(factory, side='LONG', enabled=True, targets=None, *, paper=False):
     with factory.begin() as session:
         user = UserRepository(session).find_or_create(telegram_id=3696045, first_name='Fixture')
         user.user_type = UserType.ANALYST
+        user.is_active = True
         session.flush()
         with patch.object(creation_service, 'datetime', FixtureDatetime):
             entity, report = asyncio.run(persist_reviewed_fixture(service,

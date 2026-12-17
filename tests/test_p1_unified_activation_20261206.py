@@ -186,10 +186,42 @@ async def test_tradingview_stages_only_then_human_review_activates_once(registry
     assert row.idempotency_key == receipt['draft_ref']
     assert s2.query(Recommendation).count() == s2.query(PublicationDelivery).count() == 0
     assert await _drain(svc) == 0
-    draft = {**PAYLOAD, 'target_channel_ids': {channel.telegram_channel_id}, 'source_draft_ref': receipt['draft_ref']}
-    ch._stage_fixed_preview(draft, analyst.telegram_user_id, {'order_type': 'LIMIT', 'entry': '100'})
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(ch, 'independent_read_session', lambda: nullcontext(s2))
+    monkeypatch.setattr(ch, 'get_service', lambda _, name, _type: svc if name == 'creation_service' else svc.price_service)
+    monkeypatch.setattr(ch, 'handle_timeout', AsyncMock(return_value=False))
+    actor = types.SimpleNamespace(id=analyst.telegram_user_id, is_bot=False)
+    message = types.SimpleNamespace(reply_text=AsyncMock(), reply_html=AsyncMock())
+    update = types.SimpleNamespace(effective_user=actor, effective_chat=types.SimpleNamespace(type='private'),
+                                   effective_message=message, callback_query=None)
+    context = types.SimpleNamespace(args=[], user_data={})
+    open_draft = inspect.unwrap(ch.tradingview_drafts_entry)
+    other, _ = _analyst(s2, 880005)
+    await open_draft(update, context, db_session=s2, db_user=other)
+    assert 'لا توجد مسودات' in message.reply_text.await_args.args[0]
+    await open_draft(update, context, db_session=s2, db_user=analyst)
+    assert f'/tvdrafts {row.id}' in message.reply_text.await_args.args[0]
+    context.args = [str(row.id)]
+    update.effective_chat.type = 'group'
+    assert await open_draft(update, context, db_session=s2, db_user=analyst) == ch.ConversationHandler.END
+    assert not context.user_data
+    update.effective_chat.type = 'private'
+    assert await open_draft(update, context, db_session=s2, db_user=analyst) == ch.AWAITING_REVIEW
+    draft = context.user_data[ch.DRAFT_KEY]
+    assert draft['source_draft_ref'] == receipt['draft_ref']
+    card = message.reply_html.await_args
+    assert 'BTCUSDT' in card.args[0] and channel.title in card.args[0]
+    assert s2.query(Recommendation).count() == s2.query(PublicationDelivery).count() == 0
+    callback_data = next(button.callback_data for buttons in card.kwargs['reply_markup'].inline_keyboard
+                         for button in buttons if 'publish' in (button.callback_data or ''))
+    update.callback_query = types.SimpleNamespace(id='tv-review', data=callback_data, from_user=actor,
+                                                 message=message, answer=AsyncMock(), edit_message_text=AsyncMock())
+    await inspect.unwrap(ch.review_handler)(update, context, db_session=s2, db_user=analyst)
+    assert ch.DRAFT_KEY not in context.user_data
+    rec_id = s2.query(Recommendation).one().id
     rec, recorded = await ch._save_reviewed_draft(svc, str(analyst.telegram_user_id), s2, draft)
-    rec_id = rec.id
+    assert rec.id == rec_id
     assert await _drain(svc) == 0
     s2.commit()
     assert await _drain(svc) == 1

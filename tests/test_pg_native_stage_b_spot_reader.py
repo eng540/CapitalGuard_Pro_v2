@@ -321,6 +321,7 @@ def test_native_handoff_waits_for_outer_postgres_commit(factory, monkeypatch):
         with factory() as session:
             user = UserRepository(session).find_or_create(telegram_id=880010, first_name='Fixture')
             user.user_type = UserType.ANALYST
+            user.is_active = True
             session.flush()
             with session.begin_nested():
                 entity, _ = await persist_reviewed_fixture(svc,

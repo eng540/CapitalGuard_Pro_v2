@@ -5,6 +5,8 @@ import types
 
 import pytest
 
+from tests.reviewed_creation_fixture import persist_reviewed_fixture
+
 from capitalguard.application.services.creation_service import RecommendationValidationError
 from capitalguard.interfaces.api.routers import webapp
 
@@ -33,9 +35,9 @@ def test_service_validators_raise_domain_class():
 
 
 def _payload():
-    return types.SimpleNamespace(
+    return webapp.AnalystRecommendationConfirm(
         asset="BTCUSDT", side="LONG", market="Futures", order_type="LIMIT", entry=10, stop_loss=9,
-        targets_raw="12", leverage=1, notes="", channel_ids=[], idempotency_key="k" * 20, preview_token="test-preview")
+        targets_raw="12", leverage="1", notes="", channel_ids=[], idempotency_key="k" * 20, preview_token="test-preview")
 
 
 @pytest.mark.asyncio
@@ -196,8 +198,11 @@ _KW = dict(asset="BTCUSDT", side="LONG", market="Futures", order_type="LIMIT",
 @pytest.mark.parametrize("fn", ["preview_recommendation_async", "create_and_publish_recommendation_async"])
 async def test_service_non_analyst_raises_domain_class(monkeypatch, fn):
     _patch_repos(monkeypatch, None, [])
-    with pytest.raises(RecommendationValidationError):
-        await getattr(_svc(), fn)("1", object(), **_KW)
+    with pytest.raises(RecommendationValidationError, match="Only analysts"):
+        if fn == "create_and_publish_recommendation_async":
+            await persist_reviewed_fixture(_svc(), "1", object(), **_KW)
+        else:
+            await getattr(_svc(), fn)("1", object(), **_KW)
 
 
 @pytest.mark.asyncio
@@ -207,7 +212,10 @@ async def test_service_inactive_channel_raises_domain_class(monkeypatch, fn):
     analyst = types.SimpleNamespace(id=1, user_type=cs.UserTypeEntity.ANALYST, is_active=True)
     _patch_repos(monkeypatch, analyst, [])
     with pytest.raises(RecommendationValidationError) as ei:
-        await getattr(_svc(), fn)("1", object(), **_KW)
+        if fn == "create_and_publish_recommendation_async":
+            await persist_reviewed_fixture(_svc(), "1", object(), **_KW)
+        else:
+            await getattr(_svc(), fn)("1", object(), **_KW)
     assert "channels are not active" in str(ei.value)
 
 

@@ -8,6 +8,7 @@ from capitalguard.application.services.creation_service import CreationService
 from capitalguard.application.services.publication_outbox_service import PublicationOutboxService
 from capitalguard.domain.entities import UserType as UserTypeEntity
 from capitalguard.infrastructure.db.models import (
+    Channel,
     PublicationDelivery,
     Recommendation,
     WebCommandAudit,
@@ -39,7 +40,7 @@ def _request(creation_service):
     )
 
 
-def _legacy_payload(key):
+def _legacy_payload(key, channel_id):
     return webapp.LegacyWebAppSignal(
         initData=None,
         actor_telegram_id=874200,
@@ -52,12 +53,12 @@ def _legacy_payload(key):
         targets_raw="78000",
         notes="same canonical payload",
         leverage="5",
-        channel_ids=[],
+        channel_ids=[channel_id],
         idempotency_key=key,
     )
 
 
-def _confirm_payload(key):
+def _confirm_payload(key, channel_id):
     return webapp.AnalystRecommendationConfirm(
         initData=None,
         actor_telegram_id=874200,
@@ -70,7 +71,7 @@ def _confirm_payload(key):
         targets_raw="78000",
         notes="same canonical payload",
         leverage="5",
-        channel_ids=[],
+        channel_ids=[channel_id],
         idempotency_key=key,
     )
 
@@ -85,6 +86,8 @@ async def test_legacy_and_canonical_routes_share_one_command_and_one_persistent_
         user_type=UserTypeEntity.ANALYST,
         is_active=True,
     )
+    channel = Channel(analyst_id=analyst.id, telegram_channel_id=-100874200, title='Synthetic route channel', is_active=True)
+    db_session.add(channel)
     db_session.flush()
     creation_service = _creation_service()
     request = _request(creation_service)
@@ -102,12 +105,12 @@ async def test_legacy_and_canonical_routes_share_one_command_and_one_persistent_
     )
 
     monkeypatch.setattr(webapp.settings, "API_KEY", "fixture-key")
-    legacy = _legacy_payload(command_key)
+    legacy = _legacy_payload(command_key, channel.telegram_channel_id)
     preview = await webapp.preview_recommendation_webapp(legacy, request)
     assert preview["ok"] is True
     token = preview["preview_token"]
     legacy = legacy.model_copy(update={"preview_token": token})
-    canonical = _confirm_payload("retry-with-another-client-key").model_copy(update={"preview_token": token})
+    canonical = _confirm_payload("retry-with-another-client-key", channel.telegram_channel_id).model_copy(update={"preview_token": token})
     legacy_response = SimpleNamespace(headers={})
     legacy_result = await webapp.create_trade_webapp(
         legacy,
@@ -123,7 +126,7 @@ async def test_legacy_and_canonical_routes_share_one_command_and_one_persistent_
     assert canonical_result == legacy_result
     assert legacy_response.headers["Deprecation"] == "true"
     assert db_session.query(Recommendation).count() == 1
-    assert db_session.query(PublicationDelivery).count() == 0
+    assert db_session.query(PublicationDelivery).count() == 1
     assert db_session.query(WebCommandAudit).count() == 1
 
 

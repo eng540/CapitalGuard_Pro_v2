@@ -151,3 +151,64 @@ async def test_storage_writer_requires_core_admission(review):
     with pytest.raises(RecommendationValidationError, match='verified recommendation preview'):
         await service.create_and_publish_recommendation_async(str(ACTOR), db, **draft)
     assert db.query(Recommendation).count() == db.query(PublicationDelivery).count() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode,raw', [
+    ('guided', '100 95 110@100'),
+    ('rec', 'BTCUSDT LONG 100 95 110@100'),
+    ('editor', 'Asset: BTCUSDT\nSide: LONG\nMarket: Spot\nEntry: 100\nSL: 95\nTPs: 110@100\nNotes: fixture'),
+    ('text_signal', 'BTCUSDT LONG Spot LIMIT\nEntry: 100\nStop: 95\nTarget: 110 (100%)'),
+])
+async def test_private_authoring_routes_reach_one_review_then_persist(mode, raw, review, monkeypatch):
+    from contextlib import nullcontext
+    from inspect import unwrap
+    from unittest.mock import Mock
+    from capitalguard.infrastructure.db.models import PublicationDelivery, Recommendation, WebCommandAudit
+    from capitalguard.infrastructure.db.repository import UserRepository
+    from capitalguard.interfaces.telegram import text_signal_handler as tsh
+    from tests.test_webapp_analyst_preview_confirm import _creation_service
+
+    _, _, _, db = review
+    analyst = UserRepository(db).find_by_telegram_id(ACTOR)
+    actor = SimpleNamespace(id=ACTOR, is_bot=False)
+    chat = SimpleNamespace(type='private')
+    message = SimpleNamespace(text=raw, message_id=7, chat_id=ACTOR, chat=chat, from_user=actor,
+                              date=datetime.now(timezone.utc), reply_text=AsyncMock(),
+                              reply_html=AsyncMock(return_value=SimpleNamespace(message_id=8)))
+    update = SimpleNamespace(message=message, effective_message=message, effective_user=actor,
+                             callback_query=None, effective_chat=chat)
+    service = _creation_service(with_outbox=True)
+    service.schedule_activation_after_commit = Mock()
+    monkeypatch.setattr(telegram, 'get_service', lambda _, name, _type: service if name == 'creation_service'
+                        else service.price_service)
+    monkeypatch.setattr(telegram, 'handle_timeout', AsyncMock(return_value=False))
+    monkeypatch.setattr(telegram, 'independent_read_session', lambda: nullcontext(db))
+    monkeypatch.setattr(tsh, '_resolve_db_user', lambda _: analyst)
+    context = SimpleNamespace(user_data={})
+    if mode == 'guided':
+        context.user_data[telegram.DRAFT_KEY] = dict(asset='BTCUSDT', market='Futures', side='LONG', order_type='LIMIT')
+        await telegram.prices_handler(update, context)
+    elif mode == 'text_signal':
+        result = SimpleNamespace(stage=True, data=dict(asset='BTCUSDT', side='LONG', entry=100,
+                                 stop_loss=95, targets=[dict(price=110, close_percent=100)]))
+        monkeypatch.setattr(tsh, 'read_signal_text', AsyncMock(return_value=result))
+        await unwrap(telegram.received_signal_text)(update, context, db_session=db, db_user=analyst)
+    else:
+        context.user_data[telegram.DRAFT_KEY] = {'input_mode': mode}
+        await telegram.received_text_input(update, context)
+    first_review = tsh.get_preview(context)
+    assert first_review and first_review['asset'] == 'BTCUSDT'
+    assert db.query(Recommendation).count() == 0
+    query = SimpleNamespace(id='fixture-query', data=f"txtrec:ok:{first_review['pid']}", from_user=actor,
+                            answer=AsyncMock(), message=message, edit_message_text=AsyncMock())
+    update.callback_query, update.message = query, None
+    assert await unwrap(telegram.text_signal_approve_entry)(update, context, db_session=db, db_user=analyst) == telegram.AWAITING_REVIEW
+    draft = context.user_data[telegram.DRAFT_KEY]
+    assert draft[FIXED_REVIEW_KEY]['preview']['asset'] == 'BTCUSDT'
+    assert db.query(Recommendation).count() == 0
+    query.data = telegram.CallbackBuilder.create(telegram.CallbackNamespace.RECOMMENDATION, 'publish', draft['token'][:12])
+    assert await unwrap(telegram.review_handler)(update, context, db_session=db, db_user=analyst) == telegram.ConversationHandler.END
+    assert db.query(Recommendation).count() == db.query(WebCommandAudit).count() == db.query(PublicationDelivery).count() == 1
+    service.schedule_activation_after_commit.assert_called_once()
+    assert not service.notifier.mock_calls

@@ -494,6 +494,7 @@ def test_paper_admission_and_locked_writer_ignore_another_analysts_valid_native_
             for actor in (paper_id, other_id):
                 u = UserRepository(s).find_or_create(telegram_id=actor, first_name='Synthetic fixture')
                 u.user_type = UserType.ANALYST
+                u.is_active = True
             s.flush()
             legacy, _ = await persist_reviewed_fixture(creator, str(other_id), s, **opts)
             same_analyst_legacy, _ = await persist_reviewed_fixture(creator, str(paper_id), s, **opts)
@@ -597,6 +598,7 @@ def test_ordinary_core_post_commit_handoff_for_marked_case_skips_telegram_and_le
         with factory() as s:
             analyst = UserRepository(s).find_or_create(telegram_id=actor, first_name='Synthetic operator')
             analyst.user_type = UserType.ANALYST
+            analyst.is_active = True
             s.flush()
             entity, _ = await persist_reviewed_fixture(creation,
                 str(actor), s, order_type='BREAKOUT', asset='BTCUSDT', market='Spot', side='LONG',

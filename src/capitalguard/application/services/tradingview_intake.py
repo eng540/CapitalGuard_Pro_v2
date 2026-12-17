@@ -64,3 +64,12 @@ def claim_reviewed_draft(session, actor_id, ref):
     if row is None:
         raise TradingViewDraftError('Source draft is no longer available for approval')
     return row
+
+
+
+def mark_draft_consumed(row: WebCommandAudit, recommendation_id: int) -> None:
+    """Mark the claimed intake in the same unit of work as the recommendation receipt."""
+    if row.command_type != COMMAND or row.status != 'DRAFT':
+        raise TradingViewDraftError('Source draft is not pending approval')
+    row.status = 'CONSUMED'
+    row.target_id = recommendation_id

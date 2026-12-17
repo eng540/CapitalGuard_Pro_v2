@@ -1391,8 +1391,8 @@ class WebCommandService:
         if rec is None:
             raise WebCommandError("Recommendation was not created")
         if source_draft is not None:
-            source_draft.status = 'CONSUMED'
-            source_draft.target_id = rec.id
+            from capitalguard.application.services.tradingview_intake import mark_draft_consumed
+            mark_draft_consumed(source_draft, rec.id)
         # P1: the row is saved as a shadow; activate it (flip, trigger index, symbol feed) once this unit of work commits.
         creation_service.schedule_activation_after_commit(
             session, rec.id, actor.id, set(recommendation.get("target_channel_ids") or ()) or None
