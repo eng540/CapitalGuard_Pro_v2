@@ -532,9 +532,11 @@ async def test_find_analysts_contract_best_arrives_beyond_100_candidates(db_sess
 
     for n in range(105):
         other = _mk_analyst(db_session, 818100 + n, f"Crowd {n:03d}")
-        for _ in range(5):
+        # Assert on a real runner-up, not an arbitrary name in a tie cut to ten.
+        # Crowd 000 is 7/8 (87.5%); the other Crowd candidates are 5/6 (83.33%).
+        for _ in range(7 if n == 0 else 5):
             db_session.add(_db_rec(other.id, exit_price="110"))
-        db_session.add(_db_rec(other.id, exit_price="90"))  # 4/5 wins: 80%
+        db_session.add(_db_rec(other.id, exit_price="90"))
     best = _mk_analyst(db_session, 818999, "Beyond The Cap")
     for _ in range(6):
         db_session.add(_db_rec(best.id, exit_price="110"))  # 6/6 wins: 100%
