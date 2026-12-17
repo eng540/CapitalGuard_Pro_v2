@@ -1,11 +1,16 @@
-"""Lifecycle error logs carry the exception type only: no message text, no traceback."""
+"""Lifecycle error logs only show safe types or state codes, never contents or tracebacks."""
 import asyncio
 import logging
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from capitalguard.application.services.lifecycle_service import LifecycleService
+from capitalguard.application.services import publication_outbox_service as _outbox
+from capitalguard.infrastructure.db.models import PublishedMessage
+from capitalguard.infrastructure.db.repository import RecommendationRepository
+from tests.test_publication_outbox import _recommendation, _session_scope_for
 
 SECRET = "SECRET-bot-token-123456:ABCDEF"
 
@@ -34,16 +39,18 @@ def caplog():
             cap.records.append(record)
 
     h = _H(level=logging.DEBUG)
-    lg = _ls.logger
-    old = (lg.level, lg.disabled)
-    lg.addHandler(h)
-    lg.setLevel(logging.DEBUG)
-    lg.disabled = False
+    loggers = (_ls.logger, _outbox.logger)
+    previous = [(lg, lg.level, lg.disabled) for lg in loggers]
+    for lg, _, _ in previous:
+        lg.addHandler(h)
+        lg.setLevel(logging.DEBUG)
+        lg.disabled = False
     cap.at_level = lambda level: contextlib.nullcontext()
     yield cap
-    lg.removeHandler(h)
-    lg.setLevel(old[0])
-    lg.disabled = old[1]
+    for lg, level, disabled in previous:
+        lg.removeHandler(h)
+        lg.setLevel(level)
+        lg.disabled = disabled
 
 
 def _life():
@@ -81,9 +88,25 @@ def test_notify_user_trade_update_failure_logs_type_only(caplog):
     _assert_clean(caplog, "ValueError")
 
 
-def test_channel_reply_failure_logs_type_only(caplog):
+@pytest.mark.asyncio
+async def test_channel_reply_failure_logs_durable_safe_state(db_session, monkeypatch, caplog):
+    rec = _recommendation(db_session)
+    db_session.add(PublishedMessage(recommendation_id=rec.id, telegram_channel_id=-1001, telegram_message_id=501))
+    repo = RecommendationRepository()
+    notifier = SimpleNamespace(post_notification_reply=AsyncMock(side_effect=KeyError(SECRET)))
+    service = _outbox.PublicationOutboxService(repo, notifier)
+    monkeypatch.setattr(_outbox, "session_scope", lambda: _session_scope_for(db_session))
+    delivery, = service.enqueue_operation(db_session, rec.id, [-1001], 'REPLY', 'event:1', {'text': 'hi'})
+    result = await service._deliver_one(delivery.id, repo._to_entity(rec))
+    assert result['item']['error'] == 'LIVE_LIFECYCLE_REPLY_UNCONFIRMED'
+    _assert_clean(caplog, 'LIVE_LIFECYCLE_REPLY_UNCONFIRMED')
+    notifier.post_notification_reply.assert_awaited_once_with(-1001, 501, 'hi', require_reply=True)
+
+
+def test_missing_outbox_logs_and_never_bypasses_durable_claim(caplog):
     life = _life()
-    life.notifier.post_notification_reply.side_effect = KeyError(SECRET)
-    with caplog.at_level(logging.ERROR):
-        asyncio.run(life._send_reply(1, 2, "hi"))
-    _assert_clean(caplog, "KeyError")
+    life.repo.get.return_value = SimpleNamespace(public_ref='REC-1', analyst=None)
+    life.repo.get_published_messages.return_value = [SimpleNamespace(telegram_channel_id=-1001)]
+    asyncio.run(life.notify_reply(1, SECRET, MagicMock()))
+    life.notifier.post_notification_reply.assert_not_called()
+    _assert_clean(caplog, 'LIVE_LIFECYCLE_REPLY_OUTBOX_UNAVAILABLE')
