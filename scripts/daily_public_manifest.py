@@ -43,7 +43,7 @@ def _check_interoperable(value):
             _check_interoperable(item)
     elif isinstance(value, dict):
         for key, item in value.items():
-            if not key.isascii():
+            if not isinstance(key, str) or not key.isascii():
                 raise ValueError('object keys must be ASCII')
             _check_interoperable(item)
     elif value is not None and type(value) is not bool:
@@ -77,12 +77,98 @@ def _code(value):
     return value
 
 
+_KEYS = {
+    'report': frozenset('contract method scope analyst performance limits records'.split()),
+    'scope': frozenset(('kind analyst_code channel_code approved_channel_codes population window_basis '
+                        'created_from_inclusive created_before_exclusive outside_population').split()),
+    'analyst': frozenset('code public_name'.split()),
+    'performance': frozenset(('received denominator denominator_basis exclusions wins losses ties basis_mix '
+                              'public_minimum sample_status win_rate_pct').split()),
+    'row': frozenset(('ref asset side market state lifecycle_bucket created_at closed_at result_pct result_basis '
+                      'result_unavailable_reason price_source_status lifecycle_price_sources').split()),
+    'source': frozenset('venue market kind'.split()),
+}
+_DECIMAL_STRING = re.compile(r'-?[0-9]+(?:\.[0-9]+)?', re.ASCII)
+
+
+def _object(value, shape):
+    if type(value) is not dict or value.keys() != _KEYS[shape]:
+        raise ValueError(f'invalid {shape} schema')
+    return value
+
+
+def _list(value):
+    if type(value) is not list:
+        raise ValueError('expected a list')
+    return value
+
+
+def _text(value, *, nullable=False):
+    if type(value) is not str and not (nullable and value is None):
+        raise ValueError('invalid text field')
+
+
+def _decimal_or_none(value):
+    if value is not None and (type(value) is not str or not _DECIMAL_STRING.fullmatch(value)):
+        raise ValueError('invalid decimal field')
+
+
+def _count_map(value):
+    if type(value) is not dict:
+        raise ValueError('invalid count map')
+    for key, count in value.items():
+        _text(key)
+        _count(count)
+
+
+def _validate_report(report):
+    _object(report, 'report')
+    _text(report['contract']); _text(report['method'])
+    scope = _object(report['scope'], 'scope')
+    for key in ('kind', 'analyst_code', 'channel_code', 'population', 'window_basis'):
+        _text(scope[key])
+    for group in (scope['approved_channel_codes'], scope['outside_population'], report['limits']):
+        for item in _list(group):
+            _text(item)
+    _instant(scope['created_from_inclusive']); _instant(scope['created_before_exclusive'])
+    analyst = _object(report['analyst'], 'analyst')
+    _text(analyst['code']); _text(analyst['public_name'], nullable=True)
+    perf = _object(report['performance'], 'performance')
+    for key in ('received', 'denominator', 'wins', 'losses', 'ties', 'public_minimum'):
+        _count(perf[key])
+    _text(perf['denominator_basis']); _text(perf['sample_status'])
+    _count_map(perf['exclusions']); _count_map(perf['basis_mix'])
+    _decimal_or_none(perf['win_rate_pct'])
+    for raw in _list(report['records']):
+        row = _object(raw, 'row')
+        for key in ('asset', 'side', 'state', 'lifecycle_bucket', 'price_source_status'):
+            _text(row[key])
+        for key in ('ref', 'market', 'result_basis', 'result_unavailable_reason'):
+            _text(row[key], nullable=True)
+        _instant(row['created_at'])
+        if row['closed_at'] is not None:
+            _instant(row['closed_at'])
+        _decimal_or_none(row['result_pct'])
+        for raw_source in _list(row['lifecycle_price_sources']):
+            source = _object(raw_source, 'source')
+            if (type(source['venue']) is not str or source['venue'] != 'BINANCE'
+                    or type(source['market']) is not str or source['market'] not in ('Spot', 'Futures')
+                    or type(source['kind']) is not str or source['kind'] not in ('LIVE_AGGTRADE', 'ORDERED_REPLAY_AGGTRADE')):
+                raise ValueError('invalid lifecycle price source')
+
+
 def build_manifest(*, day, captured_at, approved_scopes, reports):
     """Every expected per-channel report is required, including empty approved reports."""
+    _text(day)
+    _list(approved_scopes)
+    _list(reports)
     start = datetime.combine(date.fromisoformat(day), time.min, UTC)
     if start.date().isoformat() != day:
         raise ValueError('day must be YYYY-MM-DD')
-    end = start + timedelta(days=1)
+    try:
+        end = start + timedelta(days=1)
+    except OverflowError:
+        raise ValueError('day has no representable UTC end') from None
     capture = _instant(captured_at)
     if capture < end:
         raise ValueError('day must have ended by capture time')
@@ -92,6 +178,7 @@ def build_manifest(*, day, captured_at, approved_scopes, reports):
         raise ValueError('exact nonempty channel scope inventory required')
     files = {}
     for report in reports:
+        _validate_report(report)
         if report.get('contract') != CONTRACT or report.get('method') != 'summary_c_v1':
             raise ValueError('unsupported public evidence contract')
         scope = report['scope']
