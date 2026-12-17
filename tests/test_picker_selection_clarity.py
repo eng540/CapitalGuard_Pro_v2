@@ -14,50 +14,50 @@ def _kb(selected, chans, page=1, per_page=6):
 
 
 def _publish(buttons):
-    return next(b.text for b in buttons if "Publish Selected" in b.text)
+    return next(b.text for b in buttons if "Review Selected" in b.text)
 
 
 def test_icons_selected_unselected_inactive():
     t = {b.text for b in _kb({-1001}, [_ch(-1001, title="A"), _ch(-1002, title="B"), _ch(-1003, False, "C")])}
-    assert {"✅ A", "⬜ B", "❌ C", "🚀 Publish Selected (1)"} <= t
+    assert {"✅ A", "⬜ B", "❌ C", "🔎 Review Selected (1)"} <= t
     assert not any("☑️" in x for x in t)
 
 
 def test_empty_selection_shows_zero_and_no_warning():
     b = _kb(set(), [_ch(-1001)])
-    assert _publish(b) == "🚀 Publish Selected (0)"
+    assert _publish(b) == "🔎 Review Selected (0)"
     assert b[0].text == "⬜ C-1001"
 
 
 def test_selected_inactive_listed_channel_counts():
     b = _kb({-1003}, [_ch(-1001), _ch(-1003, False)])
-    assert _publish(b) == "🚀 Publish Selected (1)"
+    assert _publish(b) == "🔎 Review Selected (1)"
 
 
 def test_unlisted_selected_id_is_flagged_not_hidden():
     b = _kb({-1099}, [_ch(-1001), _ch(-1002)])
-    assert _publish(b) == "🚀 Publish Selected (1) ⚠️ 1 unlisted"
+    assert _publish(b) == "🔎 Review Selected (1) ⚠️ 1 unlisted"
     b2 = _kb({-1001, -1099}, [_ch(-1001)])
-    assert _publish(b2) == "🚀 Publish Selected (2) ⚠️ 1 unlisted"
+    assert _publish(b2) == "🔎 Review Selected (2) ⚠️ 1 unlisted"
 
 
 def test_count_covers_all_pages_not_only_the_current_one():
     chans = [_ch(-1000 - i) for i in range(1, 26)]
     sel = {c.telegram_channel_id for c in chans}
     for page in (1, 5):
-        assert _publish(_kb(sel, chans, page=page)) == "🚀 Publish Selected (25)"
+        assert _publish(_kb(sel, chans, page=page)) == "🔎 Review Selected (25)"
 
 
 def test_count_equals_truthiness_confirm_uses():
     # Confirm does `if not selected_ids`: zero label iff the set is empty, for any contents.
     for sel in (set(), {-1001}, {-1099}, {"-1001"}, {0}):
         label = _publish(_kb(sel, [_ch(-1001)]))
-        assert label.startswith("🚀 Publish Selected (0)") == (not sel)
+        assert label.startswith("🔎 Review Selected (0)") == (not sel)
 
 
 def test_numeric_string_id_is_counted_and_flagged_since_confirm_would_treat_it_as_nonempty():
     label = _publish(_kb({"-1001"}, [_ch(-1001)]))
-    assert label == "🚀 Publish Selected (1) ⚠️ 1 unlisted"
+    assert label == "🔎 Review Selected (1) ⚠️ 1 unlisted"
 
 
 def test_malformed_listed_channel_id_keeps_the_existing_error_keyboard():

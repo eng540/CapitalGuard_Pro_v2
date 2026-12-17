@@ -947,7 +947,9 @@ def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[
     is_market = str(draft.get('order_type')).upper() == 'MARKET'
     review = draft.get(REVIEW_KEY) if is_market else None
     card = review.get('preview') if isinstance(review, dict) else None
-    entry_text = f"<code>{_format_price_clean(entry)}</code>"
+    # A signed confirmation must display the exact financial inputs, not an integer
+    # share or a price rounded for public/tracking cards.
+    entry_text = f"<code>{_h(format(entry, 'f'))}</code>"
     if is_market:
         entry_text = (f"<code>{_h(card['entry'])}</code> · سعر معاينة السوق الموقّع"
                       if isinstance(card, dict) else 'غير متاح، يلزم إدخال الأسعار من جديد')
@@ -957,9 +959,11 @@ def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[
         f"💎 <b>#{_h(asset)}</b>\n"
         f"Direction: {icon} <b>{_h(side)}</b>\n"
         f"Entry Price: {entry_text}\n"
-        f"Stop Loss: <code>{_format_price_clean(sl)}</code>\n"
+        f"Stop Loss: <code>{_h(format(sl, 'f'))}</code>\n"
     )
 
+    notes = str(draft.get('notes') or '').strip()
+    note_line = f"\n📝 <b>الملاحظات:</b> {_h(notes)}\n" if notes else ""
     if draft.get('entry_plan_terms') is not None:
         from types import SimpleNamespace
         from capitalguard.domain.entities import Targets
@@ -968,7 +972,7 @@ def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[
         plan = _read_card_entry_plan(planned)
         return (f"🛡️ <b>CONFIRM SIGNAL</b>\n\n💎 <b>#{_h(asset)}</b> · {_h(side)} · {_h(draft.get('market'))}\n"
                 + _build_plan_strategy_block(planned, plan) + '\n\n' + _build_targets_block(planned, planned=True)
-                + '\n\n📤 <i>Ready to publish?</i>')
+                + note_line + '\n\n📤 <i>Ready to publish?</i>')
 
     if is_market and isinstance(card, dict):
         band = card['market_entry_band']
@@ -991,13 +995,11 @@ def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[
         text += f"\n🎯 <b>TARGETS:</b>\n"
         for i, target in enumerate(targets, 1):
             price = _to_decimal(target.get('price', 0))
-            pct = target.get('close_percent', 0)
-            tag = f" ({int(pct)}%)" if pct > 0 else ""
-            text += f"TP{i}: <code>{_format_price_clean(price)}</code>{tag}\n"
-    
-    notes = str(draft.get("notes") or "").strip()
-    if notes:
-        text += f"\n📝 <b>الملاحظات:</b> {_h(notes[:300])}\n"
+            pct = _to_decimal(target.get('close_percent', 0))
+            tag = f" ({_h(_plan_decimal_text(pct))}%)"
+            text += f"TP{i}: <code>{_h(format(price, 'f'))}</code>{tag}\n"
+
+    text += note_line
 
     text += f"\n📤 <i>Ready to publish?</i>"
     return text

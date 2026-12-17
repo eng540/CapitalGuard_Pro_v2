@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import DashboardLayout from "@/components/DashboardLayout";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -56,6 +56,10 @@ export default function AnalystWorkspace() {
   const busy = useRef(false);
   const channelsInitialized = useRef(false);
   const [reviewInput, setReviewInput] = useState("");
+  const [reviewInvalidated, setReviewInvalidated] = useState(false);
+  const currentInput = useRef({ key: "", revision: 0 });
+  const previewRequestedAt = useRef(0);
+  const confirmRequestedAt = useRef(0);
   const [selectedChannelIds, setSelectedChannelIds] = useState<number[]>([]);
 
   const symbol = normalizeSymbol(asset);
@@ -124,7 +128,12 @@ export default function AnalystWorkspace() {
   };
   const previewMutation = trpc.capitalguard.analyst.previewRecommendation.useMutation({
     onSuccess: (result, input) => {
-      setPreview(result); setReviewInput(JSON.stringify(input));
+      const requestedInput = JSON.stringify(input);
+      if (previewRequestedAt.current !== currentInput.current.revision || requestedInput !== currentInput.current.key) {
+        setReviewInvalidated(true);
+        return;
+      }
+      setPreview(result); setReviewInput(requestedInput); setReviewInvalidated(false);
       if (preferencesKey) try { localStorage.setItem(preferencesKey, JSON.stringify({market: input.market,
         slippage: input.marketSlippagePct ?? slippage, shares: targets.map(x => x.percent.trim()), channelIds: input.channelIds})); } catch { /* optional */ }
     },
@@ -143,7 +152,10 @@ export default function AnalystWorkspace() {
         setPendingConfirm(null);
       }
     },
-    onSettled: () => { busy.current = false; },
+    onSettled: () => {
+      busy.current = false;
+      if (confirmRequestedAt.current !== currentInput.current.revision) setPendingConfirm(null);
+    },
   });
   const confirmedPublicRef = success?.public_ref;
   const publicationStatus = trpc.capitalguard.analyst.recommendationPublication.useQuery(
@@ -219,13 +231,26 @@ export default function AnalystWorkspace() {
   const entryIsValid = isMarket ? Boolean(liveExact) && slippageValid : (Number.isFinite(normalizeFinancialNumber(entry)) && normalizeFinancialNumber(entry) > 0);
   const canPreview = symbol.length >= 3 && entryIsValid && !stopInvalid && Number.isFinite(stopValue) && stopValue > 0 && !targets.some((_, i) => targetError(i)) && parsedTargets.length > 0 && parsedTargets.every(target => target.price > 0 && target.percent >= 0 && Number.isFinite(target.price) && Number.isFinite(target.percent)) && Math.abs(targetTotal - 100) < 0.001;
 
-  const alreadySaved = Boolean(success) && savedInput === JSON.stringify(payload());
-  const matchingPreview = Boolean(preview?.preview_token) && reviewInput === JSON.stringify(payload());
+  const inputKey = JSON.stringify(payload());
+  useLayoutEffect(() => {
+    if (currentInput.current.key === inputKey) return;
+    currentInput.current = { key: inputKey, revision: currentInput.current.revision + 1 };
+    if (preview) {
+      setPreview(null);
+      setReviewInput("");
+      setReviewInvalidated(true);
+    }
+    // Once sent, an attempt must be recovered by reference, not resubmitted with a
+    // discarded review. An in-flight request still gets its original response.
+    if (pendingConfirm && !busy.current) setPendingConfirm(null);
+  }, [inputKey, preview, pendingConfirm]);
+  const alreadySaved = Boolean(success) && savedInput === inputKey;
+  const matchingPreview = Boolean(preview?.preview_token) && reviewInput === inputKey;
   const marketReviewProblem = isMarket && preview ? signedMarketReviewProblem(preview, payload(), Date.now()) : null;
-  const limitReviewExpiry = preview?.order_type === "LIMIT" ? Date.parse(preview.preview_expires_at ?? "") : NaN;
-  const limitReviewExpired = Number.isFinite(limitReviewExpiry) && Date.now() >= limitReviewExpiry;
-  const pendingMarketExpired = pendingConfirm?.orderType === "MARKET" &&
-    !(Date.parse(preview?.market_review_expires_at ?? "") > Date.now());
+  const fixedReviewExpiry = Date.parse(preview?.preview_expires_at ?? "");
+  const fixedReviewExpired = !(fixedReviewExpiry > Date.now());
+  const pendingReviewExpiry = Date.parse(preview?.market_review_expires_at ?? preview?.preview_expires_at ?? "");
+  const pendingReviewUnavailable = Boolean(pendingConfirm && (!matchingPreview || !(pendingReviewExpiry > Date.now())));
   const marketReviewExpiry = Date.parse(preview?.market_review_expires_at ?? '');
   const liveOutside = Boolean(isMarket && preview && liveExact && !priceInsideSlippageBand(liveExact, preview.market_entry_band));
   const delta = preview?.order_type === "MARKET" ? exactMarketPriceDelta(preview.entry, liveExact ?? null) : null;
@@ -240,16 +265,19 @@ export default function AnalystWorkspace() {
     <section className="rounded-3xl border border-white/10 bg-card/70 p-5">{market === "Futures" ? <label className="mb-4 block space-y-2 text-sm"><span>الرافعة (اختيارية، عدد صحيح من 1 إلى 125)</span><Input inputMode="numeric" value={leverage} onChange={event => setLeverage(event.target.value)} placeholder="اتركها فارغة إن لم تحدد رافعة"/><span className="block text-xs text-muted-foreground">لا تُضاف رافعة تلقائية. السوق الفوري (Spot) بلا رافعة.</span></label> : null}<label className="space-y-2 text-sm"><span>ملاحظة اختيارية</span><Textarea value={notes} onChange={event => setNotes(event.target.value)} /></label><div className="mt-5 flex flex-wrap gap-3"><Button onClick={() => {
       if (!busy.current && !pendingConfirm && !alreadySaved && !recoveryBlocked && canPreview && marketQuoteIsUsable()) {
         busy.current = true;
+        previewRequestedAt.current = currentInput.current.revision;
         setPreview(null);
+        setReviewInput("");
         previewMutation.mutate(payload());
       }
-    }} disabled={!canPreview || alreadySaved || recoveryBlocked || Boolean(pendingConfirm) || previewMutation.isPending}>{previewMutation.isPending ? "جارٍ التحقق…" : alreadySaved ? "حُفظت هذه القيم" : "معاينة آمنة"}</Button><Button variant="outline" disabled={pendingMarketExpired || (!pendingConfirm && (recoveryBlocked || !matchingPreview || (isMarket ? Boolean(marketReviewProblem) || !liveExact || liveOutside : !canPreview || limitReviewExpired))) || confirmMutation.isPending || previewMutation.isPending} onClick={() => {
-      if (busy.current || pendingMarketExpired || (recoveryBlocked && !pendingConfirm)) return;
+    }} disabled={!canPreview || alreadySaved || recoveryBlocked || Boolean(pendingConfirm) || previewMutation.isPending}>{previewMutation.isPending ? "جارٍ التحقق…" : alreadySaved ? "حُفظت هذه القيم" : "معاينة آمنة"}</Button><Button variant="outline" disabled={pendingReviewUnavailable || (!pendingConfirm && (recoveryBlocked || !matchingPreview || (isMarket ? Boolean(marketReviewProblem) || !liveExact || liveOutside : !canPreview || fixedReviewExpired))) || confirmMutation.isPending || previewMutation.isPending} onClick={() => {
+      if (busy.current || !matchingPreview || (pendingConfirm && !(pendingReviewExpiry > Date.now())) || (recoveryBlocked && !pendingConfirm)) return;
       const reviewed = pendingConfirm ?? (preview && matchingPreview &&
-        (isMarket ? marketQuoteIsUsable() && !liveOutside && !signedMarketReviewProblem(preview, payload(), Date.now()) : canPreview && !(Date.now() >= limitReviewExpiry))
+        (isMarket ? marketQuoteIsUsable() && !liveOutside && !signedMarketReviewProblem(preview, payload(), Date.now()) : canPreview && fixedReviewExpiry > Date.now())
         ? { ...payload(), previewToken: preview.preview_token, ...(isMarket ? { reviewedMarketEntry: preview.entry } : {}) } : null);
       if (!reviewed) return;
       busy.current = true;
+      confirmRequestedAt.current = currentInput.current.revision;
       if (!pendingConfirm && preview) rememberAttempt(preview.attempt_ref);
       setPendingConfirm(reviewed);
       confirmMutation.mutate(reviewed);
@@ -258,7 +286,8 @@ export default function AnalystWorkspace() {
       {recovery.data?.state === "NOT_RECORDED" ? "لا يظهر تأكيد محفوظ لهذه المحاولة في Core." : "جارٍ التحقق من نتيجة محاولة التأكيد السابقة قبل السماح بمعاينة أخرى."}
       {recovery.isError || recovery.data?.state === "IN_PROGRESS" ? <Button variant="outline" size="sm" onClick={() => void recovery.refetch()}>تحقق من النتيجة مجدداً</Button> : null}
     </div> : null}
-    {pendingMarketExpired && !confirmMutation.isPending ? <Button variant="outline" onClick={() => setPendingConfirm(null)}>تحقق من نتيجة التأكيد السابق</Button> : null}<ComposerError error={previewMutation.error}/>{pendingConfirm && confirmMutation.error ? <p role="status" className="text-sm text-amber-200">لم يصل رد مؤكد. أعد المحاولة بنفس التأكيد؛ لن تُرسل القيم المعدّلة.</p> : <ComposerError error={confirmMutation.error}/>}{preview && !pendingConfirm && (!matchingPreview || marketReviewProblem || limitReviewExpired) ? <p role="status" className="text-sm text-amber-200">{!matchingPreview || marketReviewProblem === "TERMS" ? "أعد المعاينة: اختلفت الشروط أو القنوات." : "انتهت صلاحية المعاينة الموقعة؛ التأكيد معطّل."}</p> : null}{preview ? <section aria-label="تفاصيل معاينة Core" className="rounded-3xl border border-cyan-300/20 bg-cyan-300/[.04] p-5 text-sm"><p className="font-semibold text-cyan-200">المعاينة لا تحفظ توصية</p><p className="mt-2">{preview.asset} · {preview.market} · {preview.side} · {preview.order_type}</p><p className="mt-2">الدخول: {preview.entry} · الوقف: {preview.stop_loss} · الرافعة: {preview.leverage_x ?? "غير محددة"}</p>{preview.order_type === "LIMIT" ? <><p>{preview.initial_lifecycle_status === "PENDING" ? "حالة البدء المتوقعة بعد التأكيد: معلّقة (PENDING)" : "حالة البدء المتوقعة بعد التأكيد غير متاحة."}</p><p>انتهاء المعاينة (UTC): {Number.isFinite(limitReviewExpiry) ? <time dateTime={new Date(limitReviewExpiry).toISOString()} dir="ltr">{new Date(limitReviewExpiry).toISOString()}</time> : "غير متاح"}</p></> : null}{preview.order_type === "MARKET" ? <><p>سعر المعاينة الموقّع: <bdi>{preview.entry}</bdi> · <time dateTime={preview.market_review_observed_at}>{preview.market_review_observed_at}</time></p><p>سعر السوق الحي: <bdi>{liveExact ?? 'غير متاح'}</bdi> · الفرق عن المعاينة: <bdi>{delta ?? "غير متاح"}</bdi></p><p>الانزلاق المسموح: <bdi>{preview.market_slippage_pct}%</bdi> · نطاق القبول (الطرفان مشمولان): <bdi>{preview.market_entry_band?.min ?? "—"}</bdi> إلى <bdi>{preview.market_entry_band?.max ?? "—"}</bdi></p><p>العائد إلى المخاطرة عند أسوأ دخول مقبول (أقرب هدف): <bdi>{preview.worst_case_reward_risk_ratio ?? 'غير متاح'}</bdi></p><p>تنتهي المعاينة: <time dateTime={preview.market_review_expires_at}>{Number.isFinite(marketReviewExpiry) ? new Date(marketReviewExpiry).toISOString() : 'غير متاح'}</time></p><p>الحالة المتوقعة: مفعّلة فوراً بسعر السوق الموثّق وقت التأكيد، بدون تنفيذ تداول.</p>{liveOutside ? <p role="status" className="text-rose-300">السعر الحالي خارج الانزلاق المسموح. اطلب معاينة جديدة؛ لم تُنشأ توصية.</p> : null}</> : null}<ol className="mt-2 list-inside list-decimal">{preview.targets.map((row, index) => <li key={index}>{row.price} ({row.close_percent}%)</li>)}</ol><p className="mt-2">القنوات المؤهلة ({preview.publication.eligible_channel_count}): {preview.publication.channels?.map(channel => channel.title).join("، ") || "لا توجد"} <button type="button" className="text-cyan-200 underline" onClick={() => document.getElementById("cg-publication-channels")?.scrollIntoView({block:"center"})}>تغيير القنوات</button></p>{preview.notes ? <p className="mt-2 break-words">الملاحظة: {preview.notes}</p> : null}</section> : null}
+    {reviewInvalidated ? <p role="status" className="text-sm text-amber-200">أُلغيت المعاينة بعد تغيير المدخلات. اطلب معاينة جديدة قبل التأكيد.</p> : null}
+    {pendingReviewUnavailable && !confirmMutation.isPending ? <Button variant="outline" onClick={() => setPendingConfirm(null)}>تحقق من نتيجة التأكيد السابق</Button> : null}<ComposerError error={previewMutation.error}/>{pendingConfirm && confirmMutation.error ? <p role="status" className="text-sm text-amber-200">لم يصل رد مؤكد. أعد المحاولة بنفس التأكيد؛ لن تُرسل القيم المعدّلة.</p> : <ComposerError error={confirmMutation.error}/>}{preview && !pendingConfirm && (!matchingPreview || marketReviewProblem || fixedReviewExpired) ? <p role="status" className="text-sm text-amber-200">{!matchingPreview || marketReviewProblem === "TERMS" ? "أعد المعاينة: اختلفت الشروط أو القنوات." : "انتهت صلاحية المعاينة الموقعة؛ التأكيد معطّل."}</p> : null}{preview && matchingPreview ? <section aria-label="تفاصيل معاينة Core" className="rounded-3xl border border-cyan-300/20 bg-cyan-300/[.04] p-5 text-sm"><p className="font-semibold text-cyan-200">المعاينة لا تحفظ توصية</p><p className="mt-2">{preview.asset} · {preview.market} · {preview.side} · {preview.order_type}</p><p className="mt-2">الدخول: {preview.entry} · الوقف: {preview.stop_loss} · الرافعة: {preview.leverage_x ?? "غير محددة"}</p>{preview.order_type !== "MARKET" ? <><p>{preview.initial_lifecycle_status === "PENDING" ? "حالة البدء المتوقعة بعد التأكيد: معلّقة (PENDING)" : "حالة البدء المتوقعة بعد التأكيد غير متاحة."}</p><p>انتهاء المعاينة (UTC): {Number.isFinite(fixedReviewExpiry) ? <time dateTime={new Date(fixedReviewExpiry).toISOString()} dir="ltr">{new Date(fixedReviewExpiry).toISOString()}</time> : "غير متاح"}</p></> : null}{preview.order_type === "MARKET" ? <><p>سعر المعاينة الموقّع: <bdi>{preview.entry}</bdi> · <time dateTime={preview.market_review_observed_at}>{preview.market_review_observed_at}</time></p><p>سعر السوق الحي: <bdi>{liveExact ?? 'غير متاح'}</bdi> · الفرق عن المعاينة: <bdi>{delta ?? "غير متاح"}</bdi></p><p>الانزلاق المسموح: <bdi>{preview.market_slippage_pct}%</bdi> · نطاق القبول (الطرفان مشمولان): <bdi>{preview.market_entry_band?.min ?? "—"}</bdi> إلى <bdi>{preview.market_entry_band?.max ?? "—"}</bdi></p><p>العائد إلى المخاطرة عند أسوأ دخول مقبول (أقرب هدف): <bdi>{preview.worst_case_reward_risk_ratio ?? 'غير متاح'}</bdi></p><p>تنتهي المعاينة: <time dateTime={preview.market_review_expires_at}>{Number.isFinite(marketReviewExpiry) ? new Date(marketReviewExpiry).toISOString() : 'غير متاح'}</time></p><p>الحالة المتوقعة: مفعّلة فوراً بسعر السوق الموثّق وقت التأكيد، بدون تنفيذ تداول.</p>{liveOutside ? <p role="status" className="text-rose-300">السعر الحالي خارج الانزلاق المسموح. اطلب معاينة جديدة؛ لم تُنشأ توصية.</p> : null}</> : null}<ol className="mt-2 list-inside list-decimal">{preview.targets.map((row, index) => <li key={index}>{row.price} ({row.close_percent}%)</li>)}</ol><p className="mt-2">القنوات المؤهلة ({preview.publication.eligible_channel_count}): {preview.publication.channels?.map(channel => channel.title).join("، ") || "لا توجد"} <button type="button" className="text-cyan-200 underline" onClick={() => document.getElementById("cg-publication-channels")?.scrollIntoView({block:"center"})}>تغيير القنوات</button></p>{preview.notes ? <p className="mt-2 break-words">الملاحظة: {preview.notes}</p> : null}</section> : null}
     {success ? <section aria-live="polite" className="rounded-3xl border border-emerald-300/20 bg-emerald-300/[.04] p-5 text-sm"><p className="font-semibold text-emerald-200">تم التأكيد: {success.public_ref}</p><p className="mt-2 text-muted-foreground">حالة الإنشاء: {success.publication.state} · تسليمات Outbox: {success.publication.queued_delivery_count}</p>{success.market_confirmation ? <p>سعر المعاينة: <bdi>{success.market_confirmation.reviewed_entry}</bdi> · سعر الدخول الفعلي المسجّل: <bdi>{success.market_confirmation.venue_price}</bdi> · الفرق: <bdi>{success.market_confirmation.delta_from_reviewed_entry}</bdi></p> : null}<PublicationPanel publication={publication} state={publicationState} tone={publicationTone} isLoading={publicationStatus.isLoading} isError={publicationStatus.isError} onRetry={() => publicationStatus.refetch()}/></section> : null}
   </main></DashboardLayout>;
 }

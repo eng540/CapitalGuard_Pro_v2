@@ -65,7 +65,7 @@ def test_stale_pub_callback_lands_on_the_management_router_and_does_nothing():
     app = _app()
     conv = _creation_conv(app)
     conv._conversations.pop((UID, UID), None)
-    publish = [b for b in _picker_buttons() if "Publish" in b.text][0]
+    publish = [b for b in _picker_buttons() if "Review Selected" in b.text][0]
     group, h = _owner_of(app, _cb_update(publish.callback_data))
     assert group == 1 and isinstance(h, CallbackQueryHandler)
 
@@ -90,7 +90,7 @@ def test_live_conversation_still_owns_picker_callbacks():
     conv = _creation_conv(app)
     conv._conversations[(UID, UID)] = ch.AWAITING_CHANNELS
     try:
-        publish = [b for b in _picker_buttons() if "Publish" in b.text][0]
+        publish = [b for b in _picker_buttons() if "Review Selected" in b.text][0]
         _, h = _owner_of(app, _cb_update(publish.callback_data))
         assert h is conv
     finally:

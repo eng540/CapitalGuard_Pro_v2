@@ -568,7 +568,7 @@ async def test_real_review_creation_commits_venue_cut_then_existing_writer_for_l
     from capitalguard.domain.entities import UserType
     from capitalguard.infrastructure.db.models import PublicationDelivery, PublishedMessage, Recommendation, UserTrade
     from capitalguard.infrastructure.db.repository import UserRepository
-    from capitalguard.interfaces.telegram.conversation_handlers import _save_reviewed_draft, _stage_plan_terms
+    from capitalguard.interfaces.telegram.conversation_handlers import _save_reviewed_draft, _stage_fixed_preview
     from capitalguard.application.services.creation_service import RecommendationValidationError
     from capitalguard.interfaces.telegram.text_signal_handler import new_preview_state, seed_draft_from_preview
     from capitalguard.interfaces.telegram.ui_texts import build_review_text_with_price, build_trade_card_text
@@ -598,7 +598,7 @@ async def test_real_review_creation_commits_venue_cut_then_existing_writer_for_l
       stop_loss=80, stop_close='1h', targets=[{'price':110,'close_percent':100}]), analyst.telegram_user_id, None)
     state['order_type'] = 'LIMIT'
     draft = seed_draft_from_preview(state)
-    _stage_plan_terms(draft, analyst.telegram_user_id)
+    _stage_fixed_preview(draft, analyst.telegram_user_id, {'order_type': 'LIMIT', 'entry': str(draft['entry'])})
     review = build_review_text_with_price(draft)
     assert all(part in review for part in ('100', '95', '50%', '60', '110')) and 'Entry Price:' not in review
 
@@ -606,7 +606,7 @@ async def test_real_review_creation_commits_venue_cut_then_existing_writer_for_l
         return dict(_point(seq, at, price), plan_first_trade_id=seq * 2, plan_last_trade_id=seq * 2 + 1)
 
     stale = dict(draft, stop_loss=79)
-    with pytest.raises(RecommendationValidationError, match='reviewed plan'):
+    with pytest.raises(RecommendationValidationError, match='signed preview'):
         await _save_reviewed_draft(creator, str(analyst.telegram_user_id), db, stale)
     created, _ = await _save_reviewed_draft(creator, str(analyst.telegram_user_id), db, draft)
     rec_id = created.id

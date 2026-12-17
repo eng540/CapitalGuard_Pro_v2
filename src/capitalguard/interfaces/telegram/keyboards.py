@@ -660,15 +660,15 @@ def order_type_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton("🚨 Stop Market", callback_data="type_STOP_MARKET")],
     ])
 
-def review_final_keyboard(review_token: str, *, paper_only: bool = False) -> InlineKeyboardMarkup:
+def review_final_keyboard(review_token: str, *, paper_only: bool = False, no_channels: bool = False) -> InlineKeyboardMarkup:
     """Review action for normal publishing or for a paper save without channels."""
     short_token = review_token[:12]
     ns = CallbackNamespace.RECOMMENDATION
     notes = InlineKeyboardButton("📝 Add Notes", callback_data=CallbackBuilder.create(ns, "add_notes", short_token))
     channels = InlineKeyboardButton("📢 Select Channels", callback_data=CallbackBuilder.create(ns, "choose_channels", short_token))
+    label = "✅ حفظ الحالة الورقية" if paper_only else "✅ حفظ دون نشر" if no_channels else "✅ Publish Now"
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ حفظ الحالة الورقية" if paper_only else "✅ Publish Now",
-                              callback_data=CallbackBuilder.create(ns, "publish", short_token))],
+        [InlineKeyboardButton(label, callback_data=CallbackBuilder.create(ns, "publish", short_token))],
         [notes] if paper_only else [channels, notes],
         [InlineKeyboardButton("❌ Cancel Creation", callback_data=CallbackBuilder.create(ns, "cancel", short_token))],
     ])
@@ -708,8 +708,7 @@ def build_channel_picker_keyboard(review_token: str, channels: Iterable[Any], se
         if nav_buttons:
             rows.append(nav_buttons)
         
-        # Count what Confirm tests: the whole selected_ids set, no filtering and no int coercion.
-        # Selected ids that match no listed channel are flagged instead of being hidden, so "(0)" always means an empty set.
+        # This button stages a fresh final review, not a publication. Count the full selection.
         listed_ids = set()
         for _c in ch_list:
             try:
@@ -718,9 +717,9 @@ def build_channel_picker_keyboard(review_token: str, channels: Iterable[Any], se
                 logger.debug("picker: unlisted-id check skipped error_type=%s", type(_exc).__name__)
         selected_count = len(selected_ids)
         unlisted_count = sum(1 for _i in selected_ids if _i not in listed_ids)
-        publish_label = f"🚀 Publish Selected ({selected_count})" + (f" ⚠️ {unlisted_count} unlisted" if unlisted_count else "")
+        review_label = f"🔎 Review Selected ({selected_count})" + (f" ⚠️ {unlisted_count} unlisted" if unlisted_count else "")
         rows.append([
-            InlineKeyboardButton(publish_label, callback_data=CallbackBuilder.create(ns, CallbackAction.CONFIRM, short_token)),
+            InlineKeyboardButton(review_label, callback_data=CallbackBuilder.create(ns, CallbackAction.CONFIRM, short_token)),
             InlineKeyboardButton("⬅️ Back to Review", callback_data=CallbackBuilder.create(ns, CallbackAction.BACK, short_token))
         ])
         return InlineKeyboardMarkup(rows)

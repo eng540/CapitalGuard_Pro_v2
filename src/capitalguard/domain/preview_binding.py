@@ -125,7 +125,11 @@ def recommendation_content_hash(recommendation: dict, reviewed_market_entry: str
     }
     if canonical['order_type'] == 'MARKET':
         canonical['market_slippage_pct'] = _decimal_identity(market_slippage_pct(recommendation.get('market_slippage_pct')))
-    return hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    if recommendation.get('entry_plan_terms') is not None:
+        # Structured Telegram plans already use normalized JSON terms. Bind them within
+        # the same signed content identity; scalar identities stay byte-for-byte stable.
+        canonical['entry_plan_terms'] = recommendation['entry_plan_terms']
+    return hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
 def _b64(data: bytes) -> str:
@@ -189,8 +193,9 @@ def bind_analyst_preview(secret: str | None, actor: int, recommendation: dict, p
             raise PreviewBindingError("unavailable MARKET observation")
         visible['initial_lifecycle_status'] = 'ACTIVE'
         visible["market_review_expires_at"] = datetime.fromtimestamp(issued + PREVIEW_TOKEN_TTL_SECONDS, timezone.utc).isoformat()
-    if visible['order_type'] == 'LIMIT':
+    else:
         visible['preview_expires_at'] = datetime.fromtimestamp(issued + PREVIEW_TOKEN_TTL_SECONDS, timezone.utc).isoformat()
+    if visible['order_type'] in ('LIMIT', 'STOP_MARKET'):
         # This is the prescribed starting state after a valid LIMIT confirmation, not a row read.
         visible['initial_lifecycle_status'] = 'PENDING'
     content_hash = recommendation_content_hash(recommendation, market_entry)

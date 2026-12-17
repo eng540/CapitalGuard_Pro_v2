@@ -139,8 +139,9 @@ async def test_bot_publish_handler_activates_after_handler_commit(registry, monk
     monkeypatch.setattr(ch, "safe_edit_message", fake_edit)
     monkeypatch.setattr(ch, "handle_timeout", no_timeout)
     monkeypatch.setattr(ch, "get_service", lambda ctx, name, cls: svc)
-    token = "t" * 20
-    draft = dict(PAYLOAD, token=token)
+    draft = dict(PAYLOAD, target_channel_ids={channel.telegram_channel_id})
+    ch._stage_fixed_preview(draft, analyst.telegram_user_id, {'order_type': 'LIMIT', 'entry': str(draft['entry'])})
+    token = draft['token']
 
     async def _answer(*a, **k):
         return None
@@ -205,7 +206,8 @@ async def test_trade_service_copy_delegates_and_crash_log_is_type_only(registry,
     assert "PermissionError" in caplog.text
 
 
-async def test_bot_channel_picker_confirm_activates_after_handler_commit(registry, monkeypatch):
+async def test_bot_channel_picker_requires_new_final_review_then_activates_after_commit(registry, monkeypatch):
+    from contextlib import nullcontext
     import capitalguard.interfaces.telegram.conversation_handlers as ch
     from capitalguard.interfaces.telegram.conversation_handlers import CallbackAction, CallbackBuilder, CallbackNamespace
 
@@ -220,14 +222,15 @@ async def test_bot_channel_picker_confirm_activates_after_handler_commit(registr
         return False
     monkeypatch.setattr(ch, "safe_edit_message", fake_edit)
     monkeypatch.setattr(ch, "handle_timeout", no_timeout)
-    monkeypatch.setattr(ch, "get_service", lambda ctx, name, cls: svc)
+    monkeypatch.setattr(ch, 'independent_read_session', lambda: nullcontext(s))
+    price = types.SimpleNamespace(get_cached_price=AsyncMock(return_value=None))
+    monkeypatch.setattr(ch, 'get_service', lambda ctx, name, cls: price if name == 'price_service' else svc)
     token = "u" * 20
-
-    async def _answer(*a, **k):
-        return None
+    actor = types.SimpleNamespace(id=analyst.telegram_user_id)
+    reply = AsyncMock()
     query = types.SimpleNamespace(
-        data=CallbackBuilder.create(CallbackNamespace.RECOMMENDATION, CallbackAction.CONFIRM, token[:12]),
-        answer=_answer, from_user=types.SimpleNamespace(id=analyst.telegram_user_id),
+        data=CallbackBuilder.create(CallbackNamespace.PUBLICATION, CallbackAction.CONFIRM, token[:12]),
+        answer=AsyncMock(), from_user=actor, message=types.SimpleNamespace(reply_html=reply),
     )
     app = types.SimpleNamespace(create_task=lambda *a, **k: pytest.fail("legacy pre-commit create_task used"))
     ctx = types.SimpleNamespace(
@@ -237,7 +240,14 @@ async def test_bot_channel_picker_confirm_activates_after_handler_commit(registr
     fn = ch.channel_picker_handler
     while hasattr(fn, "__wrapped__"):
         fn = fn.__wrapped__
-    await fn(types.SimpleNamespace(callback_query=query), ctx, db_session=s, db_user=analyst)
+    update = types.SimpleNamespace(callback_query=query, effective_user=actor)
+    assert await fn(update, ctx, db_session=s, db_user=analyst) == ch.AWAITING_REVIEW
+    assert s.query(Recommendation).count() == s.query(PublicationDelivery).count() == 0
+    draft = ctx.user_data[ch.DRAFT_KEY]
+    assert draft['token'] != token and draft['target_channel_ids'] == {channel.telegram_channel_id}
+    assert 'القنوات المراجعة' in reply.await_args.args[0]
+    query.data = CallbackBuilder.create(CallbackNamespace.RECOMMENDATION, 'publish', draft['token'][:12])
+    await inspect.unwrap(ch.review_handler)(update, ctx, db_session=s, db_user=analyst)
     rec_id = s.query(Recommendation).one().id
     assert await _drain(svc) == 0
     s.commit()
@@ -357,6 +367,9 @@ async def test_paper_breakout_review_never_delivers_to_active_channels(registry,
     with pytest.raises(cs.RecommendationValidationError, match='cannot publish to channels'):
         await service.create_and_publish_recommendation_async(str(analyst.telegram_user_id), session,
             target_channel_ids={channel.telegram_channel_id}, **draft)
+    draft['target_channel_ids'] = set()
+    ch._stage_fixed_preview(draft, analyst.telegram_user_id, {'order_type': 'BREAKOUT', 'entry': str(draft['entry'])})
+    token = draft['token']
     state = {ch.DRAFT_KEY: draft}
     if preselected:
         state[ch.CHANNEL_PICKER_KEY] = {channel.telegram_channel_id}
@@ -401,7 +414,9 @@ async def test_paper_review_has_save_without_channel_picker():
 async def test_publish_now_validation_maps_to_arabic_and_safe_log(monkeypatch, caplog, message, code, visible):
     from capitalguard.interfaces.telegram import conversation_handlers as ch
 
-    token = 'v' * 20
+    draft = dict(PAYLOAD, order_type='BREAKOUT', target_channel_ids=set())
+    ch._stage_fixed_preview(draft, 880006, {'order_type': 'BREAKOUT', 'entry': str(draft['entry'])})
+    token = draft['token']
     query = types.SimpleNamespace(
         data=ch.CallbackBuilder.create(ch.CallbackNamespace.RECOMMENDATION, 'publish', token[:12]),
         answer=AsyncMock(), from_user=types.SimpleNamespace(id=880006),
@@ -412,7 +427,7 @@ async def test_publish_now_validation_maps_to_arabic_and_safe_log(monkeypatch, c
     monkeypatch.setattr(ch, 'get_service', lambda *a: svc)
     monkeypatch.setattr(ch, 'handle_timeout', AsyncMock(return_value=False))
     monkeypatch.setattr(ch, 'safe_edit_message', edit)
-    state = {ch.DRAFT_KEY: dict(PAYLOAD, order_type='BREAKOUT', token=token)}
+    state = {ch.DRAFT_KEY: draft}
     await inspect.unwrap(ch.review_handler)(types.SimpleNamespace(callback_query=query),
         types.SimpleNamespace(user_data=state), db_session=MagicMock(), db_user=types.SimpleNamespace(id=1))
     shown = edit.await_args.kwargs['text']
@@ -443,9 +458,11 @@ async def test_paper_commit_and_arm_never_wait_on_a_hung_notification(registry, 
         return True
 
     monkeypatch.setattr(ch, 'safe_edit_message', hanging_edit)
-    token = 'q' * 20
-    draft = dict(PAYLOAD, market='Spot', order_type='BREAKOUT', token=token,
+    draft = dict(PAYLOAD, market='Spot', order_type='BREAKOUT',
                  input_mode='text_signal', targets=[{'price': Decimal('110'), 'close_percent': 50}])
+    draft['target_channel_ids'] = set()
+    ch._stage_fixed_preview(draft, analyst.telegram_user_id, {'order_type': 'BREAKOUT', 'entry': str(draft['entry'])})
+    token = draft['token']
     query = types.SimpleNamespace(
         data=ch.CallbackBuilder.create(ch.CallbackNamespace.RECOMMENDATION, 'publish', token[:12]),
         answer=AsyncMock(), from_user=types.SimpleNamespace(id=analyst.telegram_user_id),
