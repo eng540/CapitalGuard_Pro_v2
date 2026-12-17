@@ -15,6 +15,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
+from ..formatting.arabic_user_copy import REPLAY_COVERAGE, replay_coverage_label, replay_event_label
 from .financial_timeline import format_financial_replay_result
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 import logging
@@ -150,29 +151,12 @@ _REPLAY_STATUS_AR = {
     "PENDING_ORDER": "بانتظار الدخول",
     "ACTIVE_POSITION": "الصفقة نشطة",
 }
-_REPLAY_EVENT_AR = {
-    "ACTIVATED": "تفعيل الدخول",
-    "SL": "ضرب الوقف",
-    "CLOSE": "إغلاق",
-    "AMBIGUOUS": "غير محسوم",
-}
-
-
 _LOOKED_NOTHING_SENT_STATUSES = frozenset({"PARTIAL", "SKIPPED", "NO_ELIGIBLE"})
 
 
 def _replay_status_ar(value: Any) -> str:
     key = str(value or "").upper()
     return _text(_REPLAY_STATUS_AR.get(key, value))
-
-
-def _replay_event_ar(value: Any) -> str:
-    key = str(value or "").upper()
-    if key in _REPLAY_EVENT_AR:
-        return _text(_REPLAY_EVENT_AR[key])
-    if key.startswith("TP") and key[2:].isdigit():
-        return _text(f"تحقيق الهدف {key[2:]}")
-    return _text(value)
 
 
 def _text(value: Any, default: str = "—") -> str:
@@ -475,6 +459,33 @@ def closed_result_lines(closed_result: Mapping[str, Any] | None) -> list[str]:
     return out
 
 
+def _coverage_notice_lines(replay: Mapping[str, Any], status: str) -> list[str]:
+    """Use only existing coverage evidence; no new outcome or actions are inferred."""
+    copy = REPLAY_COVERAGE
+    raw_ratio = replay.get("coverage_ratio")
+    ratio_text = copy["unknownRatio"]
+    if raw_ratio is not None and not isinstance(raw_ratio, bool):
+        try:
+            fraction = float(raw_ratio)
+        except (ValueError, TypeError, OverflowError) as exc:
+            _log_swallowed(log, "presentation_adapter:replay_coverage_ratio", exc, level=logging.DEBUG)
+        else:
+            if 0 <= fraction <= 1:
+                ratio_text = f"<code>{fraction * 100:.2f}%</code>"
+    coverage_status = replay.get("coverage_status") or ("PARTIAL_WINDOW" if status == "PARTIAL_WINDOW" else None)
+    lines = [
+        f"⚠️ <b>{copy['heading']}</b>",
+        copy["consequence"],
+        f"{copy['statusLabel']}: {replay_coverage_label(coverage_status)}",
+        f"{copy['ratioLabel']}: {ratio_text}",
+    ]
+    if replay.get("coverage_start"):
+        lines.append(f"{copy['fromLabel']}: <code>{_text(replay['coverage_start'])}</code>")
+    if replay.get("coverage_end"):
+        lines.append(f"{copy['throughLabel']}: <code>{_text(replay['coverage_end'])}</code>")
+    return [*lines, copy["noRetryExplain"]]
+
+
 def build_single_result_card(
     candidate: Any,
     *,
@@ -623,7 +634,7 @@ def build_single_result_card(
             "REPLAY_FAILED": "تعذر إكمال المحاكاة التاريخية؛ تم حفظ الاستخراج.",
             "PROGRESSION_FAILED": "تعذر تجهيز المحاكاة التاريخية؛ تم حفظ الاستخراج.",
             "PROVIDER_UNAVAILABLE": "تعذر جلب بيانات السوق الآن؛ تم حفظ الاستخراج ويمكن إعادة المحاولة لاحقًا.",
-            "PARTIAL_WINDOW": "⚠️ وصلت المحاكاة إلى G6، لكن التغطية التاريخية جزئية؛ لن يتم احتساب إغلاق أو ربح كامل دون تغطية زمنية كافية.",
+            "PARTIAL_WINDOW": "حُفظت القيم المقروءة من الرسالة.",
             "PARTIAL": "المحاكاة التاريخية جزئية؛ تم حفظ ما توفر.",
             "NOT_MATERIALIZED": "لم تُنشأ إشارة لهذه الرسالة بعد؛ تم حفظ الاستخراج.",
         }.get(replay_status, "المحاكاة التاريخية لم تكتمل بعد؛ تم حفظ الاستخراج.")
@@ -637,16 +648,8 @@ def build_single_result_card(
             lines.append(NO_ASSET_REPLAY_LINE)
         if replay.get("failure_reason") and replay_status in {"FAILED", "REPLAY_FAILED", "PROVIDER_UNAVAILABLE"} and _value(candidate, "asset"):
             lines.append(f"السبب: <code>{_text(replay.get('failure_reason'))}</code>")
-        if replay_status == "PARTIAL_WINDOW":
-            coverage_status = replay.get("coverage_status") or "PARTIAL_WINDOW"
-            coverage_ratio = replay.get("coverage_ratio")
-            if coverage_ratio is not None:
-                lines.append(f"التغطية: <code>{_text(coverage_status)}</code> · {float(coverage_ratio) * 100:.2f}%")
-            else:
-                lines.append(f"التغطية: <code>{_text(coverage_status)}</code>")
-            if replay.get("coverage_start") or replay.get("coverage_end"):
-                lines.append(f"النطاق المتاح: <code>{_text(replay.get('coverage_start'))} → {_text(replay.get('coverage_end'))}</code>")
-            lines.append("تم حفظ الاستخراج وبيانات G5؛ لا توجد نتيجة تداول كاملة ما لم تصبح التغطية FULL.")
+        if replay_status in {"PARTIAL_WINDOW", "REPLAY_PARTIAL"} and _value(candidate, "asset"):
+            lines.extend(_coverage_notice_lines(replay, replay_status))
     elif outcome.get("status") or outcome.get("reported_pnl_pct") is not None or outcome.get("derived_pnl_pct") is not None:
         lines.append("النتيجة الموجودة في الرسالة المصدر (لم تُعتبر Replay موثقًا):")
         if outcome.get("status") is not None:
@@ -945,7 +948,7 @@ def build_batch_summary(
             if replay_status:
                 detail = f"المحاكاة: {_replay_status_ar(replay_status)} · أحداث {_text(replay.get('event_count', 0))}"
                 if replay.get("last_event"):
-                    detail += f" · آخر حدث {_replay_event_ar(replay.get('last_event'))}"
+                    detail += f" · آخر حدث {_text(replay_event_label(replay.get('last_event')))}"
                 lines.append(f"   {detail}")
     if incomplete or unavailable:
         lines.append("تظهر التفاصيل الكاملة لكل عنصر. لا يوجد زر تعديل بعد: أعد إرسال الرسالة بالقيم الناقصة مكتوبة بوضوح.")

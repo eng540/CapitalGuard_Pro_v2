@@ -60,8 +60,8 @@ def test_replay_status_arabic(raw, expected):
 
 
 def test_replay_event_arabic():
-    assert pa._replay_event_ar("TP2") == "تحقيق الهدف 2"
-    assert pa._replay_event_ar("SL") == "ضرب الوقف"
+    assert pa.replay_event_label("TP2") == "تحقّق الهدف الثاني"
+    assert pa.replay_event_label("SL") == "بلوغ وقف الخسارة"
 
 
 def test_unknown_status_is_kept_not_hidden():

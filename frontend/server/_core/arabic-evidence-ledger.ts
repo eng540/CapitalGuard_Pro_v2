@@ -1,4 +1,5 @@
 import type { Express } from "express";
+import { publicLedgerCopy as copy } from "../../shared/arabic-user-copy.generated";
 
 const code = /^[A-Z0-9-]{1,40}$/;
 const dayPattern = /^\d{4}-\d{2}-\d{2}$/;
@@ -15,6 +16,11 @@ const scalarText = (s: unknown) => s === null || text(s);
 const obj = (v: unknown): Record<string, unknown> | null => v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : null;
 const percent = /^-?\d+(?:\.\d+)?$/;
 const unknownPage = '<h1>ملف الأدلة غير متاح</h1><p>لا توجد بيانات يمكن عرضها على هذا الرابط.</p>';
+
+function labelFor(labels: Readonly<Record<string, string>>, raw: unknown, fallback: string): string {
+  const key = typeof raw === 'string' ? raw.trim().toUpperCase() : '';
+  return Object.hasOwn(labels, key) ? labels[key] : fallback;
+}
 
 function page(title: string, content: string) {
   return `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>${e(title)} | CapitalGuard</title><style>${noStyle}</style></head><body><header><a href="/">CapitalGuard</a> · <a href="/methodology">منهجية القياس</a></header><main>${content}</main></body></html>`;
@@ -52,13 +58,15 @@ export function renderApprovedLedger(payload: unknown, analyst: string, channel?
           !['LIVE_AGGTRADE','ORDERED_REPLAY_AGGTRADE'].includes(String(src.kind))) return null;
       sources.push(`<bdi>${e(src.venue)} · ${e(src.market)} · ${src.kind==='LIVE_AGGTRADE'?'صفقة مباشرة':'إعادة مرتبة'}</bdi>`);
     }
-    const result = row.result_pct === null ? `لم تُقس نتيجة: <bdi>${e(row.result_unavailable_reason)}</bdi>` :
-      `<bdi class="${String(row.result_pct).startsWith('-')?'loss':''}">${e(row.result_pct)}%</bdi> · أساس النتيجة: <bdi>${e(row.result_basis)}</bdi>`;
-    rows.push(`<article><h3><bdi>${e(row.asset)} · ${e(row.market)} · ${e(row.side)}</bdi></h3><p><bdi>${e(row.ref)} · ${e(row.state)}</bdi></p><p>النتيجة السعرية: ${result}</p><p>مصدر سعر الأحداث: ${sources.join('، ') || 'لا يوجد مصدر نقطي محفوظ'}</p><p class="muted">الإنشاء (UTC): <bdi>${e(row.created_at)}</bdi></p><p class="muted">الإغلاق (UTC): <bdi>${e(row.closed_at)}</bdi></p></article>`);
+    const result = row.result_pct === null ? `لم تُقس نتيجة: <bdi>${e(labelFor(copy.reason, row.result_unavailable_reason, copy.unknownReason))}</bdi>` :
+      `<bdi class="${String(row.result_pct).startsWith('-')?'loss':''}">${e(row.result_pct)}%</bdi> · أساس النتيجة: <bdi>${e(labelFor(copy.basis, row.result_basis, copy.unknownBasis))}</bdi>`;
+    const recordedClose = labelFor(copy.close, row.lifecycle_bucket, '');
+    const closeNote = recordedClose ? `<p class="muted">${e(copy.closeLabel)}: ${e(recordedClose)}</p>` : '';
+    rows.push(`<article><h3><bdi>${e(row.asset)} · ${e(row.market)} · ${e(row.side)}</bdi></h3><p><bdi>${e(row.ref)}</bdi> · ${e(copy.stateLabel)}: ${e(labelFor(copy.state, row.state, copy.unknownState))}</p><p>النتيجة السعرية: ${result}</p>${closeNote}<p>مصدر سعر الأحداث: ${sources.join('، ') || 'لا يوجد مصدر نقطي محفوظ'}</p><p class="muted">الإنشاء (UTC): <bdi>${e(row.created_at)}</bdi></p><p class="muted">الإغلاق (UTC): <bdi>${e(row.closed_at)}</bdi></p></article>`);
   }
   const scopeTitle=channel ? `ملف القناة ${channel}` : 'ملف المحلل';
   const heading = channel ? `ملف القناة <bdi class="scope-code">${e(channel)}</bdi>` : 'ملف المحلل';
-  const exclusions = Object.entries(excluded).map(([k,v])=>`<li>${k === 'ACTIVE' ? 'توصيات ما زالت نشطة' : `<bdi>${e(k)}</bdi>`}: ${e(v)}</li>`).join('');
+  const exclusions = Object.entries(excluded).map(([k,v])=>`<li>${e(labelFor(copy.reason, k, copy.unknownReason))}: ${e(v)}</li>`).join('');
   return page(scopeTitle, `<h1>${heading}</h1><p><bdi>${e(profile.public_name ?? analyst)} · ${e(analyst)}</bdi></p><p>النطاق: <bdi>${e(scope.approved_channel_codes.join(' · '))}</bdi> · ${day ? `فوج الإنشاء UTC: <bdi>${e(day)}</bdi>` : 'كل تاريخ النطاق المأذون'}.</p><section><h2>المقام والاستبعادات</h2><div class="metrics"><span>السجل: ${e(perf.received)}</span><span>المقام المقاس: ${e(perf.denominator)}</span><span>رابحة: ${e(perf.wins)}</span><span>خاسرة: ${e(perf.losses)}</span><span>تعادل: ${e(perf.ties)}</span></div><p>${showRate ? `نسبة الفوز: <bdi>${e(perf.win_rate_pct)}%</bdi> من ${e(perf.denominator)} نتيجة مقاسة` : 'عينة غير كافية لإظهار نسبة الفوز أو إصدار حكم.'}</p>${exclusions?`<ul>${exclusions}</ul>`:'<p>لا استبعادات من مقام النتائج في هذا النطاق.</p>'}<p class="muted">هذه نتائج سعرية نموذجية، لا إثبات ملء أو رسوم أو عائد رأس مال. لا يدل هذا الملف على وجود أرشيف موقّع أو مثبت خارجياً.</p></section><h2>السجل الكامل</h2>${rows.join('') || '<p>لا سجلات في هذا النطاق المعتمد.</p>'}`);
 }
 

@@ -30,8 +30,8 @@ def test_single_result_renders_persisted_event_timeline():
     assert "النتيجة المالية للمحاكاة" in view.text
     assert "صفقة مغلقة بتحقيق الأهداف" in view.text
     assert "تفعيل الدخول" in view.text
-    assert "الهدف الأول TP1" in view.text
-    assert "الهدف الثاني TP2" in view.text
+    assert "تحقّق الهدف الأول" in view.text
+    assert "تحقّق الهدف الثاني" in view.text
     assert "عدد الأحداث" not in view.text
 
 
@@ -62,5 +62,6 @@ def test_single_result_keeps_partial_coverage_non_final():
             "lifecycle_state": "ACTIVE_POSITION",
         },
     )
-    assert "التغطية: <code>PARTIAL_WINDOW</code>" in view.text
-    assert "لا توجد نتيجة تداول كاملة" in view.text
+    assert "حالة بيانات الأسعار: تغطية جزئية" in view.text
+    assert "لن يُعتمد إغلاق أو ربح كامل" in view.text
+    assert "PARTIAL_WINDOW" not in view.text

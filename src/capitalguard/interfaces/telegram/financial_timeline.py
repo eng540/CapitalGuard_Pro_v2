@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
+import re
 from html import escape
 from typing import Any, Mapping, Sequence
+
+from ..formatting.arabic_user_copy import REPLAY_EVENTS, replay_event_label, replay_event_proof_label
 
 _LIFECYCLE_LABELS = {
     "PENDING_ORDER": "أمر معلق — لم يتفعل الدخول",
@@ -13,12 +16,6 @@ _LIFECYCLE_LABELS = {
     "CLOSED_STOP": "صفقة مغلقة عند وقف الخسارة",
     "CLOSED_TARGETS": "صفقة مغلقة بتحقيق الأهداف",
     "CLOSED_UNVERIFIABLE": "إغلاق مالي محسوم لكن ترتيب الأحداث غير قابل للتحقق بالكامل",
-}
-_EVENT_LABELS = {
-    "ACTIVATED": "🚪 تفعيل الدخول", "ENTRY": "🚪 تفعيل الدخول", "ENTRY_HIT": "🚪 تفعيل الدخول",
-    "TP1_HIT": "🎯 الهدف الأول TP1", "TP2_HIT": "🎯 الهدف الثاني TP2", "TP3_HIT": "🎯 الهدف الثالث TP3",
-    "TARGET_HIT": "🎯 تحقيق هدف", "STOP_LOSS": "🛑 وقف الخسارة", "SL_HIT": "🛑 وقف الخسارة",
-    "CLOSED_STOP": "🛑 إغلاق عند الوقف", "CLOSED_TARGETS": "🏁 إغلاق بتحقيق الأهداف", "FINAL_CLOSE": "🏁 الإغلاق النهائي",
 }
 
 
@@ -42,16 +39,15 @@ def _text(value: Any, default: str = "—") -> str:
     return escape(str(value))
 
 
-def _time(value: Any) -> str:
-    if value in (None, ""):
-        return "—"
+def _event_time(event: Any) -> datetime | None:
+    value = _first(event, ("event_timestamp", "timestamp", "occurred_at", "created_at"))
+    if value is None or (isinstance(value, str) and not re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}", value)):
+        return None
     try:
-        parsed = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-        return escape(parsed.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"))
+        stamp = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return stamp.replace(tzinfo=timezone.utc) if stamp.tzinfo is None else stamp.astimezone(timezone.utc)
     except (TypeError, ValueError, OverflowError):
-        return _text(value)
+        return None
 
 
 def _event_pnl(event: Any) -> Any:
@@ -72,24 +68,28 @@ def _event_pnl(event: Any) -> Any:
     return None
 
 
-def _event_name(event: Any) -> str:
-    raw = str(_first(event, ("event_type", "event", "type"), "EVENT") or "EVENT").upper()
-    return _EVENT_LABELS.get(raw, f"📌 {raw}")
-
-
 def _event_line(event: Any) -> str:
-    timestamp = _time(_first(event, ("event_timestamp", "timestamp", "occurred_at", "created_at")))
-    label = _event_name(event)
+    copy = REPLAY_EVENTS
+    timestamp = _event_time(event)
+    event_kind = _first(event, ("event_type", "event", "type"))
+    proof = _value(event, "replay_status")
     price = _first(event, ("price", "event_price", "execution_price"))
     pnl = _event_pnl(event)
-    line = f"▫️ [{timestamp}] {_text(label)}"
+    line = f"• {_text(replay_event_label(event_kind))}"
+    if timestamp is None:
+        line += f" · {copy['unknownTime']}"
+    else:
+        line += f" · {copy['timeLabel']}: <code>{timestamp:%Y-%m-%d %H:%M:%S}</code>"
     if price is not None:
-        line += f" عند {_text(price)}"
+        line += f" · {copy['priceLabel']}: <code>{_text(price)}</code>"
     if pnl is not None:
         try:
-            line += f" ({float(pnl):+.2f}%)"
+            pnl_display = f"{float(pnl):+.2f}%"
         except (TypeError, ValueError):
-            line += f" ({_text(pnl)}%)"
+            pnl_display = _text(pnl)
+        line += f" · {copy['returnLabel']}: <code>{pnl_display}</code>"
+    if proof not in (None, ""):
+        line += f" · {copy['proofLabel']}: {_text(replay_event_proof_label(proof))}"
     return line
 
 
@@ -112,7 +112,8 @@ def format_events_timeline(events: Any, *, empty_message: str | None = None) -> 
     normalized = _normalize_events(events)
     if not normalized:
         return [empty_message] if empty_message else []
-    normalized.sort(key=lambda event: str(_first(event, ("event_timestamp", "timestamp", "occurred_at", "created_at"), "")))
+    # A known clock comes before unknown times; order by the same UTC instant we display.
+    normalized.sort(key=lambda event: _event_time(event) or datetime.max.replace(tzinfo=timezone.utc))
     return [_event_line(event) for event in normalized]
 
 
@@ -156,7 +157,7 @@ def format_financial_replay_result(replay: Mapping[str, Any] | None, *, events: 
     elif lifecycle == "PENDING_ORDER" and not timeline:
         lines += ["", "<b>📜 سجل مسار التوصية</b>", "▫️ لم يلامس السعر نقطة الدخول خلال الأفق التاريخي المتحقق؛ لم تُفتح صفقة."]
     elif timeline:
-        lines += ["", "<b>📜 سجل مسار الصفقة والأحداث</b>", *timeline]
+        lines += ["", f"<b>📜 {REPLAY_EVENTS['heading']}</b>", REPLAY_EVENTS["explanation"], *timeline]
     if lifecycle in _LIFECYCLE_LABELS:
         lines.append(f"دورة الحياة: <code>{lifecycle}</code>")
     if replay.get("coverage_status"):

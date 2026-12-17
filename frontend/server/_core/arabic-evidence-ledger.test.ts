@@ -1,7 +1,8 @@
 import { createServer } from 'node:http';
 import express from 'express';
 import { expect, it, vi } from 'vitest';
-import { registerArabicEvidenceLedger } from './arabic-evidence-ledger';
+import { publicLedgerCopy as copy } from "../../shared/arabic-user-copy.generated";
+import { renderApprovedLedger, registerArabicEvidenceLedger } from './arabic-evidence-ledger';
 
 const analyst = 'AN-000001', channel = 'CH-000001';
 const path = `/evidence/analysts/${analyst}/channels/${channel}`;
@@ -11,8 +12,8 @@ const fixture = {
   analyst:{code:analyst, public_name:'<test>'},
   performance:{received:2, denominator:1, wins:0, losses:1, ties:0, exclusions:{ACTIVE:1}, sample_status:'INSUFFICIENT_SAMPLE_NO_VERDICT',win_rate_pct:null},
   records:[
-    {asset:'BTCUSDT',state:'CLOSED',side:'LONG',market:'Futures',ref:'R-1',created_at:'2026-12-16T10:00:00+00:00',closed_at:'2026-12-16T11:00:00+00:00',result_basis:'FIXTURE',result_unavailable_reason:null,result_pct:'-2.15',lifecycle_price_sources:[{venue:'BINANCE',market:'Futures',kind:'LIVE_AGGTRADE'}]},
-    {asset:'ETHUSDT',state:'ACTIVE',side:'SHORT',market:'Futures',ref:'R-2',created_at:'2026-12-16T10:00:00+00:00',closed_at:null,result_basis:null,result_unavailable_reason:'ACTIVE',result_pct:null,lifecycle_price_sources:[]},
+    {asset:'BTCUSDT',state:'CLOSED',lifecycle_bucket:'closed_stop',side:'LONG',market:'Futures',ref:'R-1',created_at:'2026-12-16T10:00:00+00:00',closed_at:'2026-12-16T11:00:00+00:00',result_basis:'WEIGHTED_EXITS',result_unavailable_reason:null,result_pct:'-2.15',lifecycle_price_sources:[{venue:'BINANCE',market:'Futures',kind:'LIVE_AGGTRADE'}]},
+    {asset:'ETHUSDT',state:'ACTIVE',lifecycle_bucket:'active',side:'SHORT',market:'Futures',ref:'R-2',created_at:'2026-12-16T10:00:00+00:00',closed_at:null,result_basis:null,result_unavailable_reason:'ACTIVE',result_pct:null,lifecycle_price_sources:[]},
   ],
 };
 async function withApp(env: NodeJS.ProcessEnv, read: typeof fetch, run: (url: string) => Promise<void>) {
@@ -36,6 +37,11 @@ it('renders losses, exclusions and real source labels from an anonymous Core gra
     const r=await fetch(base+path,{headers:{authorization:'Bearer never',cookie:'private=never'}}); expect(r.status).toBe(200);
     const html=await r.text(); expect(html).toContain('lang="ar" dir="rtl"'); expect(html).toContain('&lt;test&gt;');
     expect(html).toContain('-2.15%'); expect(html).toContain('المقام المقاس: 1'); expect(html).toContain('عينة غير كافية'); expect(html).toContain('BINANCE'); expect(html).not.toContain('Bearer never');
+    expect(html).toContain(`${copy.stateLabel}: ${copy.state.CLOSED}`);
+    expect(html).toContain(`${copy.closeLabel}: ${copy.close.CLOSED_STOP}`);
+    expect(html).toContain(copy.basis.WEIGHTED_EXITS);
+    expect(html.match(new RegExp(copy.reason.ACTIVE, 'g'))).toHaveLength(2);
+    expect(html).not.toMatch(/WEIGHTED_EXITS|CLOSED|\bACTIVE\b|closed_stop/);
     const [url,opts]=upstream.mock.calls[0]; expect(String(url)).toBe(`https://core.invalid/api/public${path}`); expect(opts?.headers).toEqual({Accept:'application/json'});
   });
 });
@@ -45,4 +51,56 @@ it('uniformly denies non-grants, scope mismatches and Core errors', async()=>{
     const results=[];for(let i=0;i<3;i++) {const r=await fetch(base+path);expect(r.status).toBe(404); results.push(await r.text());}
     expect(new Set(results).size).toBe(1);expect(results[0]).not.toContain('private Core detail');
   });
+});
+
+
+it.each([
+  ['closed_targets', copy.close.CLOSED_TARGETS],
+  ['closed_stop', copy.close.CLOSED_STOP],
+  ['closed_manual', copy.close.CLOSED_MANUAL],
+] as const)('shows the recorded close type for %s without inferring it from status', (lifecycle_bucket, label) => {
+  const payload = {...fixture, records:[{...fixture.records[0], lifecycle_bucket},fixture.records[1]]};
+  const html = renderApprovedLedger(payload, analyst, channel);
+  expect(html).toContain(`${copy.closeLabel}: ${label}`);
+  expect(html?.match(new RegExp(copy.closeLabel, 'g'))).toHaveLength(1);
+  expect(html).not.toContain(lifecycle_bucket);
+});
+
+it('keeps unknown diagnostic values out of visitor HTML without omitting rows, prices, and counts', () => {
+  const payload = {
+    ...fixture,
+    performance:{...fixture.performance,exclusions:{'PRIVATE_EXCLUSION_CODE':1}},
+    records:[
+      {...fixture.records[0],lifecycle_bucket:'PRIVATE_CLOSE_CODE',result_basis:'PRIVATE_BASIS_CODE'},
+      {...fixture.records[1],state:'PRIVATE_STATE_CODE',result_unavailable_reason:'PRIVATE_REASON_CODE'},
+    ],
+  };
+  const html = renderApprovedLedger(payload, analyst, channel);
+  expect(html).not.toBeNull();
+  expect(html).not.toMatch(/PRIVATE_[A-Z_]+/);
+  expect(html).not.toContain(copy.closeLabel);
+  expect(html).toContain(copy.unknownState);
+  expect(html).toContain(copy.unknownBasis);
+  expect(html?.match(new RegExp(copy.unknownReason,'g'))).toHaveLength(2);
+  expect(html).toContain('-2.15%');
+  expect(html).toContain('R-1');
+  expect(html).toContain('R-2');
+  expect(html).toContain('BINANCE');
+});
+
+it('keeps non-measurable closure separate from a real zero result and an unknown close type', () => {
+  const payload = {
+    ...fixture,
+    performance:{...fixture.performance,wins:0,losses:0,ties:1,exclusions:{EXITS_INCOMPLETE:1}},
+    records:[
+      {...fixture.records[0],lifecycle_bucket:'closed_manual',result_basis:'LEGACY_LAST_EXIT',result_pct:'0.000'},
+      {...fixture.records[1],state:'CLOSED',lifecycle_bucket:'other_unclassified',result_unavailable_reason:'EXITS_INCOMPLETE'},
+    ],
+  };
+  const html = renderApprovedLedger(payload, analyst, channel);
+  expect(html).toContain('0.000%');
+  expect(html).toContain('تعادل: 1');
+  expect(html).toContain(copy.basis.LEGACY_LAST_EXIT);
+  expect(html?.match(new RegExp(copy.reason.EXITS_INCOMPLETE,'g'))).toHaveLength(2);
+  expect(html?.match(new RegExp(copy.closeLabel, 'g'))).toHaveLength(1);
 });

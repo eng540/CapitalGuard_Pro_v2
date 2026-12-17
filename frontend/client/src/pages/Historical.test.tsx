@@ -72,7 +72,7 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
     expect(view.getByText("عرض البيانات المستخرجة")).toBeTruthy();
     expect(view.getByText(/لا يتم إنشاء توصية أو صفقة حية/)).toBeTruthy();
     expect(view.getByText(/نتيجة غامضة/)).toBeTruthy();
-    expect(view.getByText("عرض Timeline التاريخي")).toBeTruthy();
+    expect(view.getByText("سجل أحداث المحاكاة")).toBeTruthy();
     expect(view.getByText("تعديل سريع")).toBeTruthy();
   });
 
