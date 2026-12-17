@@ -123,6 +123,7 @@ it.each(["Spot", "Futures"])("%s confirms a signed entry one cent above the olde
   fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
   const confirm=screen.getByRole("button", {name:"تأكيد وإنشاء"}) as HTMLButtonElement;
   expect(confirm.disabled).toBe(false);
+  expect(screen.queryByText(/انتهت صلاحية المعاينة الموقعة/)).toBeNull();
   expect(screen.getByText("-0.01")).toBeTruthy();
   h.noop.mockClear();
   fireEvent.click(confirm);
@@ -288,6 +289,7 @@ it("keeps a matching STOP MARKET review confirmable until its signed expiry", ()
   h.noop.mockClear();
   act(() => vi.advanceTimersByTime(2_000));
   expect(confirm.disabled).toBe(true);
+  expect(screen.getByText(/انتهت صلاحية المعاينة الموقعة/)).toBeTruthy();
   fireEvent.click(confirm);
   expect(h.noop).not.toHaveBeenCalled();
 });

@@ -248,7 +248,7 @@ export default function AnalystWorkspace() {
   const matchingPreview = Boolean(preview?.preview_token) && reviewInput === inputKey;
   const marketReviewProblem = isMarket && preview ? signedMarketReviewProblem(preview, payload(), Date.now()) : null;
   const fixedReviewExpiry = Date.parse(preview?.preview_expires_at ?? "");
-  const fixedReviewExpired = !(fixedReviewExpiry > Date.now());
+  const fixedReviewExpired = !isMarket && !(fixedReviewExpiry > Date.now());
   const pendingReviewExpiry = Date.parse(preview?.market_review_expires_at ?? preview?.preview_expires_at ?? "");
   const pendingReviewUnavailable = Boolean(pendingConfirm && (!matchingPreview || !(pendingReviewExpiry > Date.now())));
   const marketReviewExpiry = Date.parse(preview?.market_review_expires_at ?? '');
