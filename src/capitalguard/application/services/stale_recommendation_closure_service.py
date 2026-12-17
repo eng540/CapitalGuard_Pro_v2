@@ -183,6 +183,10 @@ class StaleRecommendationClosureService:
     async def ordered_spot(self, rec_id, *, end, apply_key=None, provider=None):
         """Review/apply in the existing, explicitly owner-invoked reconciliation flow."""
         import asyncio
+        import hashlib
+        import json
+        from dataclasses import replace
+        from datetime import timezone
         import requests
         from zipfile import BadZipFile
         from capitalguard.application.services.recommendation_audit_evidence import reconstruct_initial_terms
@@ -203,7 +207,8 @@ class StaleRecommendationClosureService:
             base = {'ref': rec.public_ref, 'market': canonical_market(rec.market),
                     'order_type': rec.order_type.value, 'row_status': rec.status.value,
                     'last_event': last.event_type if last else None,
-                    'last_at': last.event_timestamp.isoformat() if last else None}
+                    'last_at': (last.event_timestamp.replace(tzinfo=timezone.utc) if last.event_timestamp.utcoffset() is None
+                                else last.event_timestamp.astimezone(timezone.utc)).isoformat() if last else None}
             if rec.status not in (Status.PENDING, Status.ACTIVE):
                 prior = next((e for e in rec.events if e.event_type == 'VERIFIED_ORDERED_SPOT_RECONCILIATION'
                               and (e.event_data or {}).get('proof_key') == apply_key), None)
@@ -211,6 +216,10 @@ class StaleRecommendationClosureService:
             proof, refusal = reconstruct_initial_terms(rec, rec.events)
             if refusal:
                 return {**base, 'status': 'HELD', 'reason': refusal}
+            base['eligibility_at'] = proof[0].isoformat()
+            destinations = self.lifecycle.ordered_spot_published_destinations(session, rec.id)
+            if not destinations or not self.lifecycle.outbox_service:
+                return {**base, 'status': 'HELD', 'reason': 'DURABLE_CHANNEL_DELIVERY_UNAVAILABLE'}
             alert = self.lifecycle.alert_service
             trigger = alert.build_trigger_data_from_orm(rec) if alert is not None else None
             if trigger is None:
@@ -224,8 +233,11 @@ class StaleRecommendationClosureService:
             return {**base, 'status': 'HELD', 'reason': str(exc)}
         except (ArithmeticError, UnicodeError, OSError, BadZipFile, requests.RequestException):
             return {**base, 'status': 'HELD', 'reason': 'ORDERED_SPOT_SOURCE_UNVERIFIED'}
+        reviewed_identity = [rec_id, base['ref'], proof[2], destinations, replay.key]
+        replay = replace(replay, key=hashlib.sha256(json.dumps(reviewed_identity, separators=(',', ':')).encode()).hexdigest())
         if apply_key is None:
             return {**base, 'status': 'REVIEW_REQUIRED', 'proof_key': replay.key,
+                    'destinations': destinations,
                     'effects': [(e.kind, e.target, e.trade.observed_at.isoformat(), str(e.trade.price), e.trade.sequence)
                                 for e in replay.effects], 'archives': replay.archives}
         if apply_key != replay.key:
@@ -233,7 +245,7 @@ class StaleRecommendationClosureService:
         staged = None
         try:
             with independent_write_session() as session:
-                staged = self.lifecycle.stage_ordered_spot_reconciliation(session, rec_id, proof, replay)
+                staged = self.lifecycle.stage_ordered_spot_reconciliation(session, rec_id, proof, replay, reviewed_destinations=destinations)
         except Exception:
             # A commit acknowledgement may be interrupted. Owner can use the
             # same key to read back a committed proof, not issue another plan.

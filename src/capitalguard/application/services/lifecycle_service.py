@@ -944,7 +944,24 @@ class LifecycleService:
                                                   f'{evidence_key}:{trade.id}:{sequence}', payload={'text': text})
         return {'status': 'STAGED', 'audit_key': evidence_key}
 
-    def stage_ordered_spot_reconciliation(self, session, rec_id, candidate, replay):
+    @staticmethod
+    def ordered_spot_published_destinations(session, recommendation_id):
+        from sqlalchemy import and_
+        from capitalguard.infrastructure.db.models import PublicationDelivery, PublishedMessage
+
+        rows = session.query(PublishedMessage.telegram_channel_id, PublishedMessage.telegram_message_id).join(PublicationDelivery, and_(
+            PublicationDelivery.recommendation_id == PublishedMessage.recommendation_id,
+            PublicationDelivery.telegram_channel_id == PublishedMessage.telegram_channel_id,
+            PublicationDelivery.telegram_message_id == PublishedMessage.telegram_message_id,
+        )).filter(PublishedMessage.recommendation_id == recommendation_id, PublishedMessage.telegram_channel_id < 0,
+                  PublishedMessage.telegram_message_id > 0, PublicationDelivery.operation == 'CREATE',
+                  PublicationDelivery.status == 'SENT').distinct().order_by(PublishedMessage.telegram_channel_id,
+                                                                          PublishedMessage.telegram_message_id).all()
+        if len({channel for channel, _ in rows}) != len(rows):
+            return []  # never choose among multiple original messages in one destination
+        return [tuple(r) for r in rows]
+
+    def stage_ordered_spot_reconciliation(self, session, rec_id, candidate, replay, *, reviewed_destinations):
         """Apply an already verified terminal Spot plan under the same scalar row lock.
 
         The existing service obtains/pins the immutable public archive proof
@@ -972,9 +989,10 @@ class LifecycleService:
         ).with_for_update().first() is not None:
             # Do not backdate a separate follower's position through a gap.
             return {'status': 'REFUSED', 'reason': 'FOLLOWER_TIMELINE_UNPROVEN'}
-        channels = sorted({m.telegram_channel_id for m in self.repo.get_published_messages(session, rec.id)
-                           if m.telegram_channel_id < 0 and m.telegram_message_id > 0})
-        if not channels or not self.outbox_service:
+        destinations = self.ordered_spot_published_destinations(session, rec.id)
+        if destinations != reviewed_destinations:
+            return {'status': 'REFUSED', 'reason': 'CHANNEL_BINDING_CHANGED_UNDER_LOCK'}
+        if not destinations or not self.outbox_service:
             return {'status': 'REFUSED', 'reason': 'DURABLE_CHANNEL_DELIVERY_UNAVAILABLE'}
 
         key = f'ordered:{origin}:{replay.key}'
@@ -985,8 +1003,11 @@ class LifecycleService:
             at = effect.trade.observed_at.isoformat()
             text = (f'مصالحة بتأخر الرصد: {label} · {at} UTC\n'
                     'أول طباعة سوق مؤهلة وفق السجل؛ لا تنفيذ صفقة مثبت.')
-            self.outbox_service.enqueue_operation(session, rec.id, channels, operation,
-                                                  f'{key}:{sequence}{suffix}', payload={'text': text, 'ordered_spot_notice': True})
+            for channel_id, message_id in destinations:
+                self.outbox_service.enqueue_operation(
+                    session, rec.id, [channel_id], operation, f'{key}:{sequence}{suffix}',
+                    payload={'text': text, 'ordered_spot_notice': True, 'ordered_spot_reply_to': message_id},
+                )
 
         for sequence, effect in enumerate(replay.effects):
             at = effect.trade.observed_at
@@ -1026,7 +1047,9 @@ class LifecycleService:
                                         event_data={'audit_key': key, 'proof_key': replay.key, 'origin_event_id': origin,
                                                     'eligibility_at': start.isoformat(), 'archives': replay.archives,
                                                     'late_detection_at': detected.isoformat(), 'execution_evidence': False}))
-        self.outbox_service.enqueue_operation(session, rec.id, channels, 'UPDATE', key)
+        for channel_id, message_id in destinations:
+            self.outbox_service.enqueue_operation(session, rec.id, [channel_id], 'UPDATE', key,
+                                                  payload={'ordered_spot_reply_to': message_id})
         return {'status': 'STAGED', 'audit_key': key}
 
     # --- Recommendation Updates ---

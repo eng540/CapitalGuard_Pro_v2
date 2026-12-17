@@ -44,6 +44,10 @@ class TelegramNotConfirmed(RuntimeError):
     """Telegram did not confirm an edit or reply. Raised so the row retries instead of being marked SENT."""
 
 
+class OrderedSpotDestinationChanged(RuntimeError):
+    """A reviewed channel/post binding no longer matches; do not send or edit."""
+
+
 def _utc(value: Optional[datetime]) -> Optional[datetime]:
     if value is not None and value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
@@ -351,6 +355,8 @@ class PublicationOutboxService:
                     telegram_channel_id=channel_id,
                 ).one_or_none()
                 target_message_id = existing.telegram_message_id if existing else None
+                if 'ordered_spot_reply_to' in payload and payload['ordered_spot_reply_to'] != target_message_id:
+                    raise OrderedSpotDestinationChanged()
                 is_plan = getattr(recommendation_entity, 'native_order_kind', None) == 'PLAN'
                 plan_delivery_id = delivery_id if is_plan and operation == PublicationDeliveryOperation.CREATE.value else None
                 scalar_delivery_id = None
@@ -487,12 +493,14 @@ class PublicationOutboxService:
             from capitalguard.interfaces.telegram.ui_texts import CardBuildError
 
             card_build_failed = isinstance(exc, CardBuildError)
+            destination_changed = isinstance(exc, OrderedSpotDestinationChanged)
             next_status = (
                 PublicationDeliveryStatus.FAILED.value
-                if single_send or card_build_failed or attempt >= self.max_attempts
+                if destination_changed or single_send or card_build_failed or attempt >= self.max_attempts
                 else PublicationDeliveryStatus.RETRY.value
             )
-            error_code = ("ORDERED_SPOT_SEND_UNCONFIRMED" if single_send else
+            error_code = ("ORDERED_SPOT_DESTINATION_CHANGED" if destination_changed else
+                          "ORDERED_SPOT_SEND_UNCONFIRMED" if single_send else
                           "CARD_BUILD_FAILED" if card_build_failed else _safe_error_code(exc))
             with session_scope() as session:
                 delivery = session.query(PublicationDelivery).filter_by(id=delivery_id).with_for_update().one_or_none()

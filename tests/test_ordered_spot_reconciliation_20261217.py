@@ -108,6 +108,9 @@ def _eligible(env, marked=True):
         eligible = env.s.query(RecommendationEvent).filter_by(recommendation_id=row.id, event_type=ELIGIBLE).one()
         eligible.event_data = dict(eligible.event_data, effective_at=START.isoformat())
         eligible.event_timestamp = START
+    if marked:
+        env.s.add(PublicationDelivery(recommendation_id=row.id, telegram_channel_id=CHANNEL, telegram_message_id=20,
+                                      operation='CREATE', status='SENT', idempotency_key=f'seed-create:{row.id}'))
     env.s.commit()
 
 
@@ -119,7 +122,9 @@ async def test_review_exact_apply_timestamps_partial_size_outbox_and_restart(reg
     inputs = Archive([100, 104, 110, 89])
     reviewed = await svc.ordered_spot(env.rec_id, end=END, provider=inputs)
     assert reviewed["status"] == "REVIEW_REQUIRED" and reviewed["last_event"] == ELIGIBLE, reviewed
-    assert env.types() == ['CREATED_ACTIVE', ELIGIBLE] and not env.deliveries()
+    assert reviewed['eligibility_at'] == START.isoformat()
+    assert reviewed['destinations'] == [(CHANNEL, 20)]
+    assert env.types() == ['CREATED_ACTIVE', ELIGIBLE] and env.deliveries() == [('CREATE', 'SENT', '')]
     assert (await svc.ordered_spot(env.rec_id, end=END, apply_key='0' * 64, provider=inputs))['reason'] == 'REVIEWED_EVIDENCE_CHANGED'
     assert env.types() == ['CREATED_ACTIVE', ELIGIBLE]
     applied = await svc.ordered_spot(env.rec_id, end=END, apply_key=reviewed['proof_key'], provider=inputs)
@@ -136,13 +141,13 @@ async def test_review_exact_apply_timestamps_partial_size_outbox_and_restart(reg
     assert events[4].event_data['reason'] == 'SL_HIT'
     rows = env.s.query(PublicationDelivery).filter_by(recommendation_id=env.rec_id).all()
     notices = [r for r in rows if r.operation in ('REPLY', 'CLOSE')]
-    assert len(rows) == 4 and len(notices) == 3
-    assert all(r.telegram_channel_id == CHANNEL and 'تأخر الرصد' in r.payload_json['text'] for r in notices)
+    assert len(rows) == 5 and len(notices) == 3
+    assert all(r.telegram_channel_id == CHANNEL and 'تأخر الرصد' in r.payload_json['text'] and r.payload_json['ordered_spot_reply_to'] == 20 for r in notices)
     assert len({r.idempotency_key for r in rows}) == len(rows)
     recreated = StaleRecommendationClosureService(env.life, MagicMock())
     result = await recreated.ordered_spot(env.rec_id, end=END, apply_key=reviewed['proof_key'], provider=inputs)
     assert result['status'] == 'ALREADY_RECONCILED'
-    assert len(env.deliveries()) == 4
+    assert len(env.deliveries()) == 5
 
 
 @pytest.mark.asyncio
@@ -244,4 +249,88 @@ async def test_ordered_limit_below_entry_and_stop_only_invalidates(registry):
     row = env.rec()
     assert row.status == S.CLOSED and row.activated_at is None and row.exit_price is None
     assert row.closed_at.replace(tzinfo=UTC) == inputs.points[1].observed_at
-    assert sorted(o for o, _, _ in env.deliveries()) == ['CLOSE', 'UPDATE']
+    assert sorted(o for o, _, _ in env.deliveries()) == ['CLOSE', 'CREATE', 'UPDATE']
+
+
+@pytest.mark.asyncio
+async def test_later_index_refresh_failure_invalidates_readiness_until_new_success(registry, monkeypatch):
+    import httpx
+    from fastapi import FastAPI
+    from capitalguard.interfaces.api import main
+
+    monkeypatch.setenv('ALERT_SPOT_FEED_ENABLED', '1')
+    monkeypatch.setenv('ALERT_SCALAR_SPOT_CUTOVER_UTC', '2026-12-15T00:00:00Z')
+    env = _Env(registry, 'LONG', S.PENDING, '100', '90', TP2, True, market='Spot')
+    env.rec().created_at = START
+    env.s.commit()
+    await env.start()
+    monkeypatch.setattr(env.svc, 'is_running', lambda: True)
+    monkeypatch.setattr(env.svc, 'symbol_tick_ages', lambda: {'BTCUSDT:Spot': 0.1, 'BTCUSDT:Futures': 0.2})
+    monkeypatch.setattr(main, '_stuck_receipt_count', lambda: 0)
+    app = FastAPI()
+    app.get('/ready')(main.readiness_check)
+    app.state.ready, app.state.runtime_status, app.state.degraded_tasks, app.state.ptb_app = True, 'ready', set(), True
+    app.state.services = {'alert_service': env.svc}
+    monkeypatch.setattr(main, 'app', app)
+
+    async def readiness():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='https://local.invalid') as client:
+            return await client.get('/ready')
+    try:
+        assert env.svc.scalar_spot_trigger_count() == 1
+        assert (await readiness()).status_code == 200
+        original = env.svc._read_trigger_index
+        monkeypatch.setattr(env.svc, '_read_trigger_index', lambda: None)
+        assert not await env.svc.build_triggers_index()
+        assert env.svc.active_trigger_count('Spot') == 1  # still last-known, not usable
+        red = await readiness()
+        assert red.status_code == 503
+        assert red.json()['detail']['checks']['alert_scalar_spot_degradation'] == 'COVERAGE_UNVERIFIABLE'
+        assert env.svc.diagnostics()['index_coverage_current'] is False
+        assert env.svc.scalar_spot_trigger_count() is None
+        assert env.svc.scalar_spot_reconciliation_held_count() is None
+        monkeypatch.setattr(env.svc, '_read_trigger_index', original)
+        assert await env.svc.build_triggers_index()
+        assert env.svc.scalar_spot_trigger_count() == 1
+        assert env.svc.diagnostics()['index_coverage_current'] is True
+        assert (await readiness()).status_code == 200
+    finally:
+        await env.stop()
+
+
+@pytest.mark.asyncio
+async def test_changed_published_destination_invalidates_exact_review(registry):
+    from capitalguard.infrastructure.db.models import PublishedMessage
+
+    env = _Env(registry, 'LONG', S.ACTIVE, '100', '90', TP2, True, market='Spot', created_active=True)
+    _eligible(env)
+    svc = StaleRecommendationClosureService(env.life, MagicMock())
+    inputs = Archive([100, 104, 110, 89])
+    reviewed = await svc.ordered_spot(env.rec_id, end=END, provider=inputs)
+    new_channel = CHANNEL - 1
+    env.s.add(PublishedMessage(recommendation_id=env.rec_id, telegram_channel_id=new_channel, telegram_message_id=21))
+    env.s.add(PublicationDelivery(recommendation_id=env.rec_id, telegram_channel_id=new_channel, telegram_message_id=21,
+                                  operation='CREATE', status='SENT', idempotency_key=f'new-create:{env.rec_id}'))
+    env.s.commit()
+    result = await svc.ordered_spot(env.rec_id, end=END, apply_key=reviewed['proof_key'], provider=inputs)
+    assert result['reason'] == 'REVIEWED_EVIDENCE_CHANGED'
+    assert all(operation == 'CREATE' for operation, _, _ in env.deliveries())
+    assert env.types() == ['CREATED_ACTIVE', ELIGIBLE]
+
+
+@pytest.mark.asyncio
+async def test_pinned_reconciliation_reply_never_moves_to_a_replacement_post(registry):
+    from capitalguard.infrastructure.db.models import PublishedMessage
+
+    env = _Env(registry, 'LONG', S.ACTIVE, '100', '90', TP2, True, market='Spot')
+    notifier = MagicMock()
+    notifier.post_notification_reply = AsyncMock(return_value=True)
+    env.outbox.notifier = notifier
+    notice = env.outbox.enqueue_operation(env.s, env.rec_id, [CHANNEL], 'REPLY', 'ordered:test:0',
+                                          payload={'text': 'late', 'ordered_spot_notice': True,
+                                                   'ordered_spot_reply_to': 20})[0]
+    env.s.query(PublishedMessage).filter_by(recommendation_id=env.rec_id).one().telegram_message_id = 99
+    env.s.commit()
+    result = await env.outbox._deliver_one(notice.id, env.outbox._load_delivery_entity(env.rec_id))
+    assert result['bucket'] == 'failed' and result['item']['error'] == 'ORDERED_SPOT_DESTINATION_CHANGED'
+    notifier.post_notification_reply.assert_not_awaited()

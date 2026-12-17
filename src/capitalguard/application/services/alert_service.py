@@ -140,6 +140,9 @@ def _to_decimal(value: Any, default: Decimal = Decimal("0")) -> Decimal:
 _TICK_COMMITS: "contextvars.ContextVar[Optional[set]]" = contextvars.ContextVar("cg_tick_commits", default=None)
 _REBUILD_RETRY_DELAYS = (0, 1.0, 3.0)  # seconds before each rebuild attempt
 
+# A healthy DB index refreshes every 600s; stale reads cannot prove coverage.
+_INDEX_COVERAGE_TTL_SECONDS = 720.0
+
 
 def price_condition_met(side, low_price, high_price, target_price, condition_type) -> bool:
     """The one touch predicate (live ticks and the M4.3 WATCH replay share it): a candle range touches a level."""
@@ -246,6 +249,7 @@ class AlertService:
         self._inflight_reads: List[int] = []
         self._index_read_ticket = 0
         self._index_applied_read_ticket = 0
+        self._index_failed_read_ticket = 0
         self._workers_started: int = 0
         self._workers_cleaned: int = 0
         # Set when a post-commit index rebuild could not be scheduled (loop not running yet or already closed).
@@ -355,11 +359,16 @@ class AlertService:
             return sum(len(v) for k, v in list(self.active_triggers.items()) if (k.partition(":")[2] or "Futures") == market)
         return sum(len(v) for v in list(self.active_triggers.values()))
 
+    def _index_coverage_current_locked(self, now) -> bool:
+        return (self._index_generation > 0 and self._index_built_at is not None
+                and self._index_failed_read_ticket <= self._index_applied_read_ticket
+                and now - self._index_built_at <= _INDEX_COVERAGE_TTL_SECONDS)
+
     def scalar_spot_trigger_count(self) -> int | None:
         """Count indexed scalar Spot recommendations, not plans, paper rows, or user copies."""
         with self._diag_lock:
-            if self._index_generation <= 0:
-                return None  # an empty index before the first successful DB read is not proof of zero
+            if not self._index_coverage_current_locked(time.monotonic()):
+                return None  # retain last-known rows in the index, never count them as current readiness
             return sum(
                 t.get("item_type") == "recommendation" and t.get("native_order_kind") is None
                 for key, triggers in self.active_triggers.items() if key.endswith(":Spot")
@@ -384,11 +393,13 @@ class AlertService:
             created = created.replace(tzinfo=timezone.utc)  # DB UTC timestamp, SQLite drops tz metadata
         return created < cutoff
 
-    def scalar_spot_reconciliation_held_count(self) -> int:
+    def scalar_spot_reconciliation_held_count(self) -> int | None:
         if not spot_feed_enabled():
             return 0
         cutoff, now = scalar_spot_cutover_utc(), datetime.now(timezone.utc)
         with self._diag_lock:
+            if not self._index_coverage_current_locked(time.monotonic()):
+                return None
             return sum(self._scalar_spot_cutover_held(t, cutoff, now)
                        for key, rows in self.active_triggers.items() if key.endswith(':Spot') for t in rows)
 
@@ -436,6 +447,7 @@ class AlertService:
             loaded = dict(self._trigger_loaded)
             started, cleaned = self._workers_started, self._workers_cleaned
             generation, built_at, counts = self._index_generation, self._index_built_at, dict(self._index_counts)
+            current_index_coverage = self._index_coverage_current_locked(now)
         workers = dict(self._symbol_workers)
 
         def age(t):
@@ -448,6 +460,7 @@ class AlertService:
             "instance_id": self._instance_id,
             "index_generation": generation,
             "index_age_seconds": age(built_at),
+            "index_coverage_current": current_index_coverage,
             "index_symbols": counts["symbols"],
             "index_recommendation_triggers": counts["recommendation"],
             "index_user_trade_triggers": counts["user_trade"],
@@ -1571,6 +1584,11 @@ class AlertService:
         # must not park the reader and every other symbol's workers.
         new_index = await asyncio.to_thread(self._read_trigger_index)
         if new_index is None:
+            # Failure of an older overlapping read cannot invalidate a newer
+            # successfully applied snapshot. Do not erase last-known rows.
+            with self._diag_lock:
+                failed = read_ticket if read_ticket is not None else self._index_applied_read_ticket + 1
+                self._index_failed_read_ticket = max(self._index_failed_read_ticket, failed)
             return False
         kwargs = {} if read_ticket is None else {'read_ticket': read_ticket}
         if self._triggers_lock is not None:
