@@ -19,7 +19,7 @@ import inspect
 import json
 from types import SimpleNamespace
 from typing import List, Optional, Dict, Any
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from sqlalchemy import event as _sa_event
 from sqlalchemy.orm import Session
@@ -1933,10 +1933,11 @@ class LifecycleService:
                 prior = self._read_ordered_plan_events(rec, revision) if plan_checkpoint is not None else ()
                 if prior is None:
                     return False
+                effect_points = points if plan_checkpoint is not None else recovered.points
                 assessment = find_ordered_entry_plan_effects(
                     plan=plan, series=stored.series, eligible_at_ms=cut['eligible_at_ms'],
                     after=plan_checkpoint.sequence - 1 if plan_checkpoint is not None else cut['prior']['sequence'],
-                    through=window.through, points=points if plan_checkpoint is not None else recovered.points,
+                    through=window.through, points=effect_points,
                     side=rec.side, stop=rec.stop_loss, targets=levels, final_candle=final_candle,
                     prior=prior, checkpoint=plan_checkpoint,
                 )
@@ -1947,7 +1948,8 @@ class LifecycleService:
                     rec.native_entry_progress = {**previous, 'last_unproven_reason': assessment.reason}
                 return False
             if assessment.status == 'PROVED':
-                if not self._stage_ordered_entry_plan_locked(session, rec, revision, assessment.effects):
+                if not self._stage_ordered_entry_plan_locked(session, rec, revision, assessment.effects,
+                                                               effect_points=effect_points):
                     return False
             elif not runtime_plan or assessment.status != 'NO_EFFECT':
                 return False
@@ -2217,7 +2219,7 @@ class LifecycleService:
             prior.append(EntryPlanEffect.from_record(data['plan_effect']))
         return tuple(prior)
 
-    def _stage_ordered_entry_plan_locked(self, session, rec, revision, effects):
+    def _stage_ordered_entry_plan_locked(self, session, rec, revision, effects, *, effect_points=()):
         """Stage one pre-verified effect suffix on the existing recommendation writer.
 
         The caller holds the same recommendation row lock as the other native
@@ -2269,6 +2271,8 @@ class LifecycleService:
             if rec.status != expected or rec.open_size_percent != Decimal(100) - initial.closed_share:
                 return False
             staged = []
+            points_by_position = {point.sequence * 2: point for point in effect_points}
+            epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
             for prefix_end in range(len(initial.events) + 1, len(outcome.events) + 1):
                 event = outcome.events[prefix_end - 1]
                 if event.price >= Decimal('1e12') or event.price != event.price.quantize(Decimal('0.00000001')):
@@ -2288,10 +2292,22 @@ class LifecycleService:
                 detail = {'revision': revision, 'plan_effect': event.as_record(), 'price': str(event.price),
                           'entry_basis': str(state.entry_basis), 'funded_share': str(state.funded_share),
                           'cancelled_entry_legs': list(state.cancelled), **accounting}
+                point = points_by_position.get(event.position)
+                if event.final_candle is not None:
+                    detail['plan_venue_clock'] = {'basis': 'FINAL_CANDLE_END', 'utc': (
+                        epoch + timedelta(milliseconds=event.final_candle.end_ms)).isoformat()}
+                elif point is not None and event.evidence_id == f'{point.series.source}:trade:{point.sequence}':
+                    stamp = point.venue_ts_us
+                    if stamp is None and type(point.venue_ts_ms) is int:
+                        stamp = point.venue_ts_ms * 1000
+                    if type(stamp) is int and stamp > 0:
+                        detail['plan_venue_clock'] = {'basis': 'VENUE_POINT', 'utc': (
+                            epoch + timedelta(microseconds=stamp)).isoformat()}
                 staged.append((event, state, detail))
         except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError):
             return False
         # The complete prefix was valid. Only now stage the existing lifecycle transitions.
+        prior_event_id = max((row.id for row in rec.events), default=0)
         for event, state, detail in staged:
             if event.kind == 'FILL':
                 if rec.status == RecommendationStatusEnum.PENDING:
@@ -2313,6 +2329,16 @@ class LifecycleService:
         if authorized_projection and getattr(self, 'outbox_service', None):
             channels = [msg.telegram_channel_id for msg in self.repo.get_published_messages(session, rec.id)]
             if channels:
+                rows = session.query(RecommendationEvent).filter(
+                    RecommendationEvent.recommendation_id == rec.id,
+                    RecommendationEvent.id > prior_event_id,
+                ).order_by(RecommendationEvent.id).all()
+                for row in rows:
+                    if row.event_type.startswith('TP') and row.event_type.endswith('_HIT'):
+                        # Target and its derived partial/close are one logical target transition.
+                        continue
+                    self.outbox_service.enqueue_operation(session, rec.id, channels, 'REPLY',
+                        f'plan-event:{row.id}', payload={'plan_event_id': row.id})
                 self.outbox_service.enqueue_operation(session, rec.id, channels, 'UPDATE',
                     f'plan:{revision}:{staged[-1][0].position}')
         return True

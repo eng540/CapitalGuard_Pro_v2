@@ -1,6 +1,7 @@
 import asyncio
 import inspect
 import logging
+from html import escape
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -14,6 +15,7 @@ from capitalguard.infrastructure.db.models import (
     PublishedMessage,
     Recommendation,
     RecommendationChannelRef,
+    RecommendationEvent,
 )
 from capitalguard.application.services.identity_service import IdentityService
 from capitalguard.domain.entry_plan import reviewed_plan_terms
@@ -156,6 +158,52 @@ class PublicationOutboxService:
             return None
         return sent_creates[0][0], original_id
 
+    @staticmethod
+    def _plan_notice_text(session, recommendation_id, revision, payload, event_key):
+        event_id = payload.get('plan_event_id') if isinstance(payload, dict) else None
+        if not _valid_post_id(event_id) or event_key != f'plan-event:{event_id}' or _ordered_spot_payload(payload):
+            return None
+        row = session.query(RecommendationEvent).filter_by(id=event_id, recommendation_id=recommendation_id).one_or_none()
+        data = row.event_data if row is not None else None
+        if (not isinstance(data, dict) or data.get('mode') != 'NATIVE_PLAN'
+                or data.get('revision') != revision or not isinstance(data.get('plan_effect'), dict)):
+            return None
+        effect = data['plan_effect']
+        position = effect.get('position')
+        if type(position) is not int or position < 0:
+            return None
+        if row.event_type in ('ACTIVATED', 'ENTRY_LEG_FILLED') and effect.get('kind') == 'FILL':
+            leg = effect.get('leg')
+            if type(leg) is not int or not 0 <= leg < 2:
+                return None
+            label = 'تم التفعيل' if row.event_type == 'ACTIVATED' else 'تم ملء رجل الدخول'
+            label += f' · الرجل {leg + 1}'
+        elif row.event_type in ('PARTIAL', 'FINAL_CLOSE') and effect.get('kind') == 'TARGET':
+            target = effect.get('target')
+            if type(target) is not int or target < 1:
+                return None
+            label = f'الهدف {target} · ' + ('إغلاق جزئي' if row.event_type == 'PARTIAL' else 'إغلاق كامل')
+        elif row.event_type == 'FINAL_CLOSE' and effect.get('kind') == 'STOP':
+            label = 'إغلاق بالوقف'
+        else:
+            return None
+        when = row.event_timestamp
+        persisted = when.astimezone(timezone.utc).isoformat() if when is not None and when.utcoffset() is not None else 'غير مثبت'
+        clock = data.get('plan_venue_clock')
+        venue_note = 'وقت الحدث في المنصة غير مثبت'
+        if isinstance(clock, dict) and clock.get('basis') in ('VENUE_POINT', 'FINAL_CANDLE_END'):
+            try:
+                stamp = datetime.fromisoformat(clock.get('utc'))
+            except (TypeError, ValueError):
+                stamp = None
+            if stamp is not None and stamp.utcoffset() == timedelta(0):
+                clock_label = 'وقت رصد المنصة UTC' if clock['basis'] == 'VENUE_POINT' else 'وقت حد الشمعة النهائية UTC'
+                venue_note = f'{clock_label}: {stamp.isoformat()}'
+        price = escape(str(effect.get('price', '')))
+        return (f'خطة الدخول · {label} عند {price}\n{venue_note}\n'
+                f'وقت الحفظ UTC: {persisted} · الحدث #{row.id} · الموضع التسلسلي {position}\n'
+                'دورة حياة ورقية؛ تنفيذ الصفقة على المنصة غير مثبت.')
+
     def enqueue_operation(
         self,
         session: Session,
@@ -168,10 +216,15 @@ class PublicationOutboxService:
         cohort = session.query(Recommendation.native_acceptance_revision, Recommendation.native_order_kind, Recommendation.entry_plan_terms).filter(
             Recommendation.id == recommendation_id
         ).one_or_none()
-        if cohort is not None and (is_native_spot_paper_revision(cohort[0]) or (cohort[1] == 'PLAN' and (
-                operation not in (PublicationDeliveryOperation.CREATE.value, PublicationDeliveryOperation.UPDATE.value)
-                or reviewed_plan_terms(cohort[1], cohort[0], cohort[2]) is None))):
+        if cohort is not None and is_native_spot_paper_revision(cohort[0]):
             return []
+        if cohort is not None and cohort[1] == 'PLAN':
+            if reviewed_plan_terms(cohort[1], cohort[0], cohort[2]) is None:
+                return []
+            if operation not in (PublicationDeliveryOperation.CREATE.value, PublicationDeliveryOperation.UPDATE.value):
+                if operation != PublicationDeliveryOperation.REPLY.value or not self._plan_notice_text(
+                        session, recommendation_id, cohort[0], payload, event_key):
+                    return []
         normalized_channel_ids = sorted({int(value) for value in channel_ids})
         if operation != PublicationDeliveryOperation.FOLLOWER_NOTICE.value:
             self._ensure_channel_refs(session, recommendation_id, normalized_channel_ids)
@@ -299,13 +352,34 @@ class PublicationOutboxService:
             cohort = session.query(Recommendation.native_acceptance_revision, Recommendation.native_order_kind, Recommendation.entry_plan_terms).filter(
                 Recommendation.id == delivery.recommendation_id
             ).one_or_none()
-            if cohort is not None and cohort[1] == 'PLAN' and (
-                    delivery.operation not in (PublicationDeliveryOperation.CREATE.value, PublicationDeliveryOperation.UPDATE.value)
-                    or reviewed_plan_terms(cohort[1], cohort[0], cohort[2]) is None):
-                self._fail_before_send(delivery, 'STRUCTURED_PLAN_NEEDS_A_PLAN_AWARE_CARD')
-                session.commit()
-                return {"bucket": "skipped", "item": {"channel_id": delivery.telegram_channel_id,
-                        "reason": "Structured entry terms cannot be delivered in a scalar card"}}
+            plan_text = None
+            if cohort is not None and cohort[1] == 'PLAN':
+                if reviewed_plan_terms(cohort[1], cohort[0], cohort[2]) is not None:
+                    if delivery.operation in (PublicationDeliveryOperation.CREATE.value, PublicationDeliveryOperation.UPDATE.value):
+                        plan_text = ''  # Card operations retain the original renderer.
+                    elif delivery.operation == PublicationDeliveryOperation.REPLY.value:
+                        prefix = self._key(delivery.recommendation_id, delivery.telegram_channel_id,
+                                           _LIVE_NOTICE_KEY, 'plan-event:')
+                        if delivery.idempotency_key.startswith(prefix):
+                            plan_text = self._plan_notice_text(session, delivery.recommendation_id, cohort[0],
+                                delivery.payload_json, 'plan-event:' + delivery.idempotency_key[len(prefix):])
+                        if plan_text:
+                            earlier = session.query(PublicationDelivery.id).filter(
+                                PublicationDelivery.recommendation_id == delivery.recommendation_id,
+                                PublicationDelivery.telegram_channel_id == delivery.telegram_channel_id,
+                                PublicationDelivery.id < delivery.id,
+                                PublicationDelivery.idempotency_key.like(prefix + '%'),
+                                PublicationDelivery.status.in_((PublicationDeliveryStatus.PENDING.value,
+                                    PublicationDeliveryStatus.RETRY.value, PublicationDeliveryStatus.PROCESSING.value)),
+                            ).first()
+                            if earlier is not None:
+                                return {'bucket': 'skipped', 'item': {'delivery_id': delivery_id,
+                                        'reason': 'Earlier PLAN notice still pending'}}
+                if plan_text is None:
+                    self._fail_before_send(delivery, 'STRUCTURED_PLAN_NEEDS_A_PLAN_AWARE_CARD')
+                    session.commit()
+                    return {"bucket": "skipped", "item": {"channel_id": delivery.telegram_channel_id,
+                            "reason": "Structured entry needs a plan-aware card or a bound event"}}
             if cohort is not None and is_native_spot_paper_revision(cohort[0]):
                 self._fail_before_send(delivery, 'NATIVE_SPOT_PAPER_ONLY')
                 session.commit()
@@ -507,7 +581,7 @@ class PublicationOutboxService:
             }:
                 if target_message_id is None:
                     raise RuntimeError("Cannot reply to a channel without a published message")
-                text = str(payload.get("text") or "")
+                text = plan_text or str(payload.get("text") or "")
                 if not text:
                     raise RuntimeError("Outbox reply payload is empty")
                 fn = self.notifier.post_notification_reply
@@ -691,7 +765,7 @@ class PublicationOutboxService:
                     PublicationDeliveryStatus.RETRY.value,
                 ]),
                 PublicationDelivery.next_attempt_at <= now,
-            ).order_by(PublicationDelivery.next_attempt_at.asc()).limit(limit).with_for_update(skip_locked=True).all()
+            ).order_by(PublicationDelivery.next_attempt_at.asc(), PublicationDelivery.id.asc()).limit(limit).with_for_update(skip_locked=True).all()
             work = [(delivery.id, delivery.recommendation_id) for delivery in deliveries]
             OUTBOX_QUEUE_SIZE.set(len(work))
         return work
