@@ -85,6 +85,8 @@ describe("Workspace R4.1 live read model", () => {
     // snapshot-fed live labels must not survive staleness
     expect(screen.queryByText("السعر الحي")).toBeNull();
     expect(screen.getByText("السعر (آخر قراءة ناجحة)")).toBeTruthy();
+    expect(screen.queryByText("PnL حي")).toBeNull();
+    expect(screen.getByText("PnL (آخر قراءة ناجحة)")).toBeTruthy();
     expect(screen.queryByText(/Live Recommendations/)).toBeNull();
     expect(screen.getByText(/Last successful read/)).toBeTruthy();
     // recommendations-fed panels keep their own fresh wording (the recs query succeeded)
@@ -109,6 +111,7 @@ describe("Workspace R4.1 live read model", () => {
     expect(screen.getAllByText(/من Core الآن/).length).toBeGreaterThan(0);
     expect(screen.getByText("المراكز الشخصية الحية")).toBeTruthy();
     expect(screen.getByText("السعر الحي")).toBeTruthy();
+    expect(screen.getByText("PnL حي")).toBeTruthy();
     expect(screen.getByText(/Live Recommendations/)).toBeTruthy();
   });
 
