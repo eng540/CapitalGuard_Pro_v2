@@ -1,4 +1,7 @@
 import { createHash, webcrypto } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { runInNewContext } from "node:vm";
 import { createServer, type Server } from "node:http";
 import express from "express";
@@ -12,9 +15,9 @@ afterEach(async () => {
   if (s) await new Promise<void>(resolve => s.close(() => resolve()));
 });
 
-async function start() {
+async function start(env: NodeJS.ProcessEnv = {}) {
   const app = express();
-  registerPublicEvidence(app);
+  registerPublicEvidence(app, env);
   app.get("/portfolio", (_req, res) => res.status(401).send("workspace authorization unchanged"));
   const s = createServer(app);
   server = s;
@@ -127,4 +130,71 @@ it("does not let a slow older file comparison overwrite the newer visible result
   finish(Uint8Array.from(Buffer.from("old")).buffer);
   await old;
   expect(f.result.textContent).toBe(visible);
+});
+
+it('downloads exact scoped UTC snapshot only with separately released matching digest; links current verifier', async () => {
+  const day = '2026-12-16';
+  const artifact = Buffer.from(JSON.stringify({contract:'capitalguard_daily_snapshot_v1', manifest:{day_utc:day,
+    contract:'capitalguard_daily_fingerprint_v1', signature_status:'NOT_SIGNED', anchor_status:'NOT_ANCHORED', scopes:[{}]}, reports:[{}]}));
+  const expected = createHash('sha256').update(artifact).digest('hex');
+  const dir = await mkdtemp(join(tmpdir(), 'cg-archive-test-'));
+  const path = join(dir, `${day}.json`);
+  try {
+    await writeFile(path, artifact);
+    const base = await start({CAPITALGUARD_DAILY_ARCHIVE_DIR:dir, CAPITALGUARD_DAILY_ARCHIVE_RELEASES:JSON.stringify({[day]:expected})});
+    const listing = await fetch(`${base}/archive/${day}`);
+    expect(listing.status).toBe(200);
+    const html = await listing.text();
+    expect(html).toContain(expected);
+    expect(html).toContain(`/archive/${day}/snapshot.json`);
+    expect(html).toContain(`/archive/verify?day=${day}`);
+    expect(html).toContain('غير موقّعة');
+    const download = await fetch(`${base}/archive/${day}/snapshot.json`);
+    expect(download.status).toBe(200);
+    expect(download.headers.get('content-disposition')).toMatch(/attachment.*\.json/);
+    const original = Buffer.from(await download.arrayBuffer());
+    expect(original).toEqual(artifact);
+    expect(createHash('sha256').update(original).digest('hex')).toBe(expected);
+    const verify = await fetch(`${base}/archive/verify?day=${day}`);
+    const verificationPage = await verify.text();
+    expect(verificationPage).toContain(`value="${expected}"`);
+    const script = verificationPage.match(/<script>([\s\S]*?)<\/script>/)![1];
+    const verifier = verifierFixture(script);
+    verifier.select(original.toString('utf8'));
+    verifier.digest(original.toString('utf8'));
+    await verifier.submit();
+    expect(verifier.result.textContent).toContain('مطابقة بايتات الملف');
+    expect(await (await fetch(`${base}/archive/verify`)).text()).toContain(`/archive/${day}`);
+    expect((await fetch(`${base}/archive/${day}?day=${day}&day=2026-12-15`)).status).toBe(404);
+    expect((await fetch(`${base}/archive/2026-12-15/snapshot.json`)).status).toBe(404);
+    const changed = Buffer.from(artifact); changed[changed.length-2] ^= 1;
+    verifier.select(changed.toString('utf8'));
+    await verifier.submit();
+    expect(verifier.result.textContent).toContain('الملف لا يطابق البصمة');
+    await writeFile(path, changed);
+    for (const view of [day, `${day}/snapshot.json`, `verify?day=${day}`]) {
+      const denied = await fetch(`${base}/archive/${view}`);
+      expect(denied.status).toBe(404);
+      expect(denied.headers.get('cache-control')).toBe('no-store');
+    }
+  } finally { await rm(dir, {recursive:true, force:true}); }
+});
+
+
+it('does not publish a staged file by presence, and fails closed on a wrong-day artifact', async () => {
+  const day = '2026-12-16';
+  const staged = Buffer.from(JSON.stringify({contract:'capitalguard_daily_snapshot_v1', manifest:{day_utc:'2026-12-15',
+    contract:'capitalguard_daily_fingerprint_v1', signature_status:'NOT_SIGNED', anchor_status:'NOT_ANCHORED', scopes:[{}]}, reports:[{}]}));
+  const dir = await mkdtemp(join(tmpdir(), 'cg-archive-default-'));
+  const hash = createHash('sha256').update(staged).digest('hex');
+  try {
+    await writeFile(join(dir, `${day}.json`), staged);
+    const hidden = await start({CAPITALGUARD_DAILY_ARCHIVE_DIR:dir});
+    expect((await fetch(`${hidden}/archive/${day}/snapshot.json`)).status).toBe(404);
+    const old = server!;
+    server = undefined;
+    await new Promise<void>(resolve => old.close(() => resolve()));
+    const wrong = await start({CAPITALGUARD_DAILY_ARCHIVE_DIR:dir, CAPITALGUARD_DAILY_ARCHIVE_RELEASES:JSON.stringify({[day]:hash})});
+    expect((await fetch(`${wrong}/archive/${day}/snapshot.json`)).status).toBe(404);
+  } finally { await rm(dir, {recursive:true, force:true}); }
 });

@@ -215,6 +215,18 @@ def build_manifest(*, day, captured_at, approved_scopes, reports):
             'scopes': [files[label] for label in sorted(files)]}
 
 
+def build_snapshot(*, day, captured_at, approved_scopes, reports):
+    """Package the existing complete UTC-day projection without changing manifest v1."""
+    manifest = build_manifest(day=day, captured_at=captured_at,
+                              approved_scopes=approved_scopes, reports=reports)
+    ordered = sorted(reports, key=lambda r: (r['scope']['analyst_code'], r['scope']['channel_code']))
+    projected = [{**report, 'records': sorted(report['records'], key=canonical)} for report in ordered]
+    data = canonical({'contract': 'capitalguard_daily_snapshot_v1', 'manifest': manifest, 'reports': projected})
+    if len(data) > 8 * 1024 * 1024:
+        raise ValueError('complete snapshot exceeds the verifier file limit; refusing truncation')
+    return data
+
+
 def verify_manifest(manifest_bytes, *, expected_sha256, day, captured_at, approved_scopes, reports):
     """Verify only an unsigned, unanchored local reproduction against an external digest.
 
@@ -240,6 +252,7 @@ def main():
     parser.add_argument('--evidence', nargs='+', required=True, help='Complete, owner-approved public projection files')
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--output', help='New manifest path; existing files are never overwritten')
+    mode.add_argument('--output-snapshot', help='New complete downloadable JSON snapshot; does not publish it')
     mode.add_argument('--verify-manifest', help='Read an existing unsigned manifest; write nothing')
     parser.add_argument('--expected-sha256', help='Independent reference digest, required only in verification mode')
     args = parser.parse_args()
@@ -252,8 +265,8 @@ def main():
             digest = verify_manifest(Path(args.verify_manifest).read_bytes(), expected_sha256=args.expected_sha256, **inputs)
             print('VERIFIED_UNSIGNED_UNANCHORED', digest)
             return
-        data = canonical(build_manifest(**inputs))
-        with Path(args.output).open('xb') as file:
+        data = build_snapshot(**inputs) if args.output_snapshot is not None else canonical(build_manifest(**inputs))
+        with Path(args.output_snapshot or args.output).open('xb') as file:
             file.write(data)
     except (OSError, AttributeError, KeyError, TypeError, ValueError, OverflowError) as error:
         # Keep filenames and any source content out of diagnostics.

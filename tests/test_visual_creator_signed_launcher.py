@@ -59,3 +59,13 @@ def test_unconfigured_web_origin_never_turns_the_core_webhook_into_a_composer(mo
     monkeypatch.setattr(settings, "TELEGRAM_WEB_APP_URL", None)
     monkeypatch.setattr(settings, "TELEGRAM_WEBHOOK_URL", "https://old-core.example/webhook/telegram")
     assert not any(button.web_app for row in main_creation_keyboard(private=True).inline_keyboard for button in row)
+
+
+def test_private_launcher_keeps_all_approved_methods_discoverable_without_defaulting_to_quick(monkeypatch):
+    monkeypatch.setattr(settings, 'TELEGRAM_WEB_APP_URL', 'https://example.invalid')
+    rows = main_creation_keyboard(private=True).inline_keyboard
+    assert rows[0][0].web_app.url == 'https://example.invalid/analyst/workspace'
+    assert [row[0].callback_data for row in rows[1:]] == [
+        'method_text', 'method_interactive', 'method_editor', 'method_quick',
+    ]
+    assert 'اختياري' in rows[-1][0].text

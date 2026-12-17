@@ -1,5 +1,8 @@
 import { createHash } from "node:crypto";
-import type { Express } from "express";
+import { constants } from "node:fs";
+import { open } from "node:fs/promises";
+import { isAbsolute, join } from "node:path";
+import type { Express, Request, Response } from "express";
 
 const styles = `:root{color-scheme:dark;background:#071020;color:#ecf2fc;font:16px/1.75 system-ui,sans-serif}*{box-sizing:border-box}body{margin:0}a{color:#a8f1fd}a:focus-visible,button:focus-visible,input:focus-visible{outline:3px solid #a8f1fd;outline-offset:4px}header,main,footer{max-width:67rem;margin:auto;padding:1rem 1.25rem}header{display:flex;align-items:center;gap:1.5rem;flex-wrap:wrap;border-bottom:1px solid #2f3f56}header a:first-child{color:#fff;font-weight:700;text-decoration:none;letter-spacing:.04em}nav{display:flex;gap:1rem;flex-wrap:wrap}.hero{padding:3rem 0 2rem;max-width:49rem}.tag{color:#a8f1fd;font-weight:700}h1{font-size:clamp(2.1rem,6vw,4rem);line-height:1.18;margin:.25rem 0 1.1rem}h2{font-size:1.28rem;margin:.2rem 0 .7rem}.muted{color:#b6c6dd}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,16rem),1fr));gap:1rem}article,form,.status{background:#101d30;border:1px solid #324660;border-radius:1rem;padding:1.2rem}form{max-width:45rem}label{display:block;margin:.8rem 0 .4rem}input{display:block;width:100%;background:#071020;color:#ecf2fc;border:1px solid #70869f;border-radius:.45rem;padding:.65rem;font:inherit}button{padding:.65rem 1.15rem;margin-top:.95rem;background:#a8f1fd;border:0;border-radius:.55rem;color:#071020;font:inherit;font-weight:750;cursor:pointer}output{display:block;overflow-wrap:anywhere;margin-top:1rem}code,bdi{overflow-wrap:anywhere}footer{margin-top:2.5rem;color:#b6c6dd;border-top:1px solid #2f3f56}::selection{background:#a8f1fd;color:#071020}`;
 const verifier = `const form=document.querySelector('#verify');const out=document.querySelector('#result');
@@ -35,24 +38,111 @@ function page(title: string, description: string, content: string, script = "") 
   return `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="description" content="${description}"><title>${title} | CapitalGuard</title><style>${styles}</style></head><body><header><a href="/">CapitalGuard</a><nav aria-label="دليل الأدلة"><a href="/methodology">المنهجية</a><a href="/archive/verify">تحقق البصمة</a></nav></header><main>${content}</main><footer>CapitalGuard · قياس الأدلة، لا تنفيذ صفقات.</footer>${script ? `<script>${script}</script>` : ""}</body></html>`;
 }
 
-// Only these explicitly listed, session-independent documents are CDN-cacheable.
-// No live rows, credentials, user identifiers or conditional session result enter this renderer.
-export function registerPublicEvidence(app: Express) {
-  const docs = [
-    ["/methodology", page("منهجية القياس", "سوق السعر، توقيت العبور، المقام والاستبعادات وكيف نقرأ نتائج التوصيات.", methodology), false],
-    ["/archive/verify", page("التحقق من بصمة الأرشيف", "تحقق محلي من بصمة ملف SHA-256 مقابل مرجع مستقل دون حساب أو رفع.", archive, verifier), true],
-  ] as const;
-  for (const [path, html, hasScript] of docs) {
-    app.get(path, (_req, res) => {
-      res.set({
-        "Cache-Control": "public, max-age=300, s-maxage=3600",
-        "Content-Security-Policy": `default-src 'none'; style-src 'unsafe-inline'; script-src ${hasScript ? `'sha256-${verifierHash}'` : "'none'"}; form-action 'none'; base-uri 'none'; frame-ancestors 'none'`,
-        "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff",
-      }).type("html").status(200).send(html);
-    });
-  }
-  app.use("/archive", (_req, res) => {
-    res.set({"X-Robots-Tag":"noindex", "Cache-Control":"no-store"}).status(404).type("html")
-      .send(page("لقطة غير متاحة", "لا توجد لقطة منشورة في المسار المطلوب.", '<section class="hero"><h1>هذه اللقطة غير متاحة</h1><p>لم تُنشر لقطة في هذا المسار.</p><a href="/archive/verify">تحقق من ملف لديك</a></section>'));
+const MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024;
+const SHA256 = /^[a-f0-9]{64}$/;
+const UTC_DAY = /^\d{4}-\d{2}-\d{2}$/;
+
+function completedDay(day: string) {
+  if (!UTC_DAY.test(day)) return false;
+  const start = Date.parse(`${day}T00:00:00Z`);
+  return Number.isFinite(start) && new Date(start).toISOString().slice(0, 10) === day &&
+    start + 86_400_000 <= Date.now();
+}
+
+function releaseRegister(env: NodeJS.ProcessEnv): Map<string, string> {
+  const value = env.CAPITALGUARD_DAILY_ARCHIVE_RELEASES;
+  if (!value || value.length > 32_768) return new Map();
+  try {
+    const entries = Object.entries(JSON.parse(value));
+    if (!entries.every(([day, hash]) => completedDay(day) && typeof hash === 'string' && SHA256.test(hash))) return new Map();
+    return new Map(entries as [string, string][]);
+  } catch { return new Map(); }
+}
+
+async function readReleasedSnapshot(dir: string | undefined, day: string, hash: string | undefined) {
+  if (!dir || !isAbsolute(dir) || !hash || !completedDay(day)) return null;
+  try {
+    const file = await open(join(dir, `${day}.json`), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile() || stat.size < 1 || stat.size > MAX_SNAPSHOT_BYTES) return null;
+      // Read at most the supported limit even if the file changes after stat.
+      const buffer = Buffer.alloc(stat.size + 1);
+      let offset = 0;
+      while (offset < buffer.length) {
+        const { bytesRead } = await file.read(buffer, offset, buffer.length - offset, offset);
+        if (!bytesRead) break;
+        offset += bytesRead;
+      }
+      if (offset !== stat.size) return null;
+      const bytes = buffer.subarray(0, stat.size);
+      if (createHash('sha256').update(bytes).digest('hex') !== hash) return null;
+      const snapshot = JSON.parse(bytes.toString('utf8'));
+      const manifest = snapshot?.manifest;
+      if (snapshot?.contract !== 'capitalguard_daily_snapshot_v1' ||
+          manifest?.contract !== 'capitalguard_daily_fingerprint_v1' || manifest.day_utc !== day ||
+          manifest.signature_status !== 'NOT_SIGNED' || manifest.anchor_status !== 'NOT_ANCHORED' ||
+          !Array.isArray(manifest.scopes) || !manifest.scopes.length || !Array.isArray(snapshot.reports) ||
+          snapshot.reports.length !== manifest.scopes.length) return null;
+      return {bytes, hash};
+    } finally { await file.close(); }
+  } catch { return null; }
+}
+
+function htmlResponse(res: Response, html: string, opts: {script?: boolean; published?: boolean} = {}) {
+  res.set({
+    "Cache-Control": opts.published ? "no-store" : "public, max-age=300, s-maxage=3600",
+    "Content-Security-Policy": `default-src 'none'; style-src 'unsafe-inline'; script-src ${opts.script ? `'sha256-${verifierHash}'` : "'none'"}; form-action 'none'; base-uri 'none'; frame-ancestors 'none'`,
+    "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff",
+  }).type("html").status(200).send(html);
+}
+
+function missingSnapshot(res: Response) {
+  res.set({"X-Robots-Tag":"noindex", "Cache-Control":"no-store"}).status(404).type("html")
+    .send(page("لقطة غير متاحة", "لا توجد لقطة منشورة في المسار المطلوب.", '<section class="hero"><h1>هذه اللقطة غير متاحة</h1><p>لا تتوفر لقطة منشورة في هذا المسار.</p><a href="/archive/verify">تحقق من ملف لديك</a></section>'));
+}
+
+const referenceLinks = (day: string, hash: string) => `<p class="status">لقطة يوم <bdi>${day}</bdi> (UTC)، غير موقّعة وغير مثبتة خارجياً. <a href="/archive/${day}/snapshot.json">تنزيل الملف المعياري JSON</a><br>بصمة SHA-256 من سجل النشر المنفصل عن الملف: <bdi>${hash}</bdi></p>`;
+const verifyHtml = (body: string) => page("التحقق من بصمة الأرشيف", "تحقق محلي من بصمة ملف SHA-256 مقابل مرجع مستقل دون حساب أو رفع.", body, verifier);
+
+// The archive is default-denied, with no live query or user session. Only frozen bytes individually
+// approved in a separate release record can be served, and the digest field is never read from them.
+export function registerPublicEvidence(app: Express, env = process.env) {
+  const dir = env.CAPITALGUARD_DAILY_ARCHIVE_DIR;
+  const releases = releaseRegister(env);
+  const latest = Array.from(releases.keys()).sort().at(-1);
+  const read = (day: string) => readReleasedSnapshot(dir, day, releases.get(day));
+  const query = (req: Request) => new URLSearchParams(req.originalUrl.split('?', 2)[1] || '');
+  app.get('/methodology', (_req, res) => htmlResponse(res, page("منهجية القياس", "سوق السعر، توقيت العبور، المقام والاستبعادات وكيف نقرأ نتائج التوصيات.", methodology)));
+  app.get('/archive/verify', async (req, res) => {
+    const params = query(req);
+    const day = params.get('day');
+    if (day === null && !params.size) {
+      const available = latest && await read(latest);
+      const body = latest && available
+        ? archive.replace(/<p class="status">.*?<\/p>/, `${referenceLinks(latest, available.hash)}<p><a href="/archive/${latest}">تفاصيل يوم الأرشيف</a></p>`)
+        : archive;
+      return htmlResponse(res, verifyHtml(body), {script:true, published:!!latest});
+    }
+    if (!day || params.size !== 1) return missingSnapshot(res);
+    const snapshot = await read(day);
+    if (!snapshot) return missingSnapshot(res);
+    const body = archive.replace(/<p class="status">.*?<\/p>/, referenceLinks(day, snapshot.hash))
+      .replace('id="expected"', `id="expected" value="${snapshot.hash}"`);
+    return htmlResponse(res, verifyHtml(body), {script:true, published:true});
   });
+  app.get(['/archive/:day/snapshot.json','/archive/:day'], async (req, res) => {
+    const day = req.params.day;
+    if (query(req).size) return missingSnapshot(res);
+    const snapshot = await read(day);
+    if (!snapshot) return missingSnapshot(res);
+    if (req.path.endsWith('/snapshot.json')) {
+      return res.set({"Cache-Control":"no-store", "X-Content-Type-Options":"nosniff", "Referrer-Policy":"no-referrer",
+        "Content-Disposition":`attachment; filename="capitalguard-archive-${day}.json"`})
+        .type('application/json').status(200).send(snapshot.bytes);
+    }
+    return htmlResponse(res, page(`أرشيف ${day}`, 'لقطة يومية غير موقّعة، دون ادعاء تثبيت خارجي.',
+      `<section class="hero"><h1>لقطة الأرشيف اليومية</h1></section>${referenceLinks(day, snapshot.hash)}<p>يحدد البيان حدود نطاق النشر والمقام والاستبعادات. لا يثبت التطابق منشأً أو توقيعاً أو اكتمالاً خارج النطاق.</p><p><a href="/archive/verify?day=${day}">تحقق محلياً من الملف بعد تنزيله</a></p>`), {published:true});
+  });
+  app.use('/archive', (_req, res) => missingSnapshot(res));
 }
