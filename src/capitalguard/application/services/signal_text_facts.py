@@ -269,6 +269,39 @@ def typed_draft_reader_text(text: str) -> str:
     return '\n'.join((heading, *fields))
 
 
+_SIMPLE_AUTHOR_HEAD = re.compile(r'#?[A-Z0-9]{3,24}\s+(?:LONG|SHORT)', re.I | re.ASCII)
+_SIMPLE_AUTHOR_MARKET_HEADER = re.compile(rf'#?[A-Z0-9]{{3,24}}\s+(?:LONG|SHORT)\s+(?P<market>{_MARKET_TOKEN.pattern})', re.I)
+_SIMPLE_AUTHOR_STOP = re.compile(r'(?:stop(?:\s+loss)?|sl)\s*:\s*[0-9]+(?:\.[0-9]+)?', re.I)
+_SIMPLE_AUTHOR_TARGET = re.compile(r'tp\s*[1-9][0-9]?\s*:\s*[0-9]+(?:\.[0-9]+)?@[0-9]+(?:\.[0-9]+)?%?', re.I)
+
+
+def explicit_market_reader_input(text: str) -> str:
+    """Supply a non-price entry marker for the author's narrow explicit MARKET template.
+
+    The verified reader still decides whether the text is usable. Preserve the
+    original author text, duplicate/conflicting terms and all unknown formats.
+    """
+    lines = [line.strip() for line in text.strip().splitlines()]
+    if not 3 <= len(lines) <= 16 or not all(lines):
+        return text
+    market, order = explicit_market_and_order_type(text)
+    if market is None or order != 'MARKET':
+        return text
+    if _SIMPLE_AUTHOR_HEAD.fullmatch(lines[0]):
+        if len(lines) < 5 or not _MARKET_LABEL.fullmatch(lines[1]) or not _ORDER_LABEL.fullmatch(lines[2]):
+            return text
+        head, terms = f'{lines[0]} {market} MARKET', lines[3:]
+    elif (header := _HEADER.fullmatch(lines[0])) and _SIMPLE_AUTHOR_HEAD.fullmatch(lines[0][:header.start('market')].strip()):
+        head, terms = lines[0], lines[1:]
+    else:
+        return text
+    if not 2 <= len(terms) <= 13 or not _SIMPLE_AUTHOR_STOP.fullmatch(terms[0]):
+        return text
+    if not all(_SIMPLE_AUTHOR_TARGET.fullmatch(term) for term in terms[1:]):
+        return text
+    return '\n'.join((head, 'Entry: MARKET', *terms))
+
+
 def _selector_segments(line: str):
     parts = [field.strip() for field in _PIPE.split(line)]
     if len(parts) == 1:
@@ -290,7 +323,8 @@ def explicit_market_and_order_type(text: str) -> tuple[Optional[str], Optional[s
     for line in (segment for line in text.splitlines() for segment in _selector_segments(line.strip())):
         header = _HEADER.fullmatch(line)
         market_label, order_label = _MARKET_LABEL.fullmatch(line), _ORDER_LABEL.fullmatch(line)
-        m = header['market'] if header else market_label[1] if market_label else line
+        compact = _SIMPLE_AUTHOR_MARKET_HEADER.fullmatch(line)
+        m = header['market'] if header else compact['market'] if compact else market_label[1] if market_label else line
         o = header['order'] if header else order_label[1] if order_label else line
         if _MARKET_TOKEN.fullmatch(m):
             markets.add('Spot' if m.lower() in {'spot', 'سبوت', 'فوري'} else 'Futures')

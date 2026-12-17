@@ -223,3 +223,66 @@ def test_a_successful_edit_sends_no_alert():
     ok, reply = _run_safe_edit(None)
     assert ok is True
     reply.assert_not_called()
+
+
+@pytest.mark.parametrize('who', ['owner', 'assigned', 'trader'])
+def test_labeled_market_text_uses_real_private_role_path_and_signed_review_without_write(monkeypatch, db_session, who):
+    from capitalguard.infrastructure.db.models import Recommendation, RecommendationEvent, WebCommandAudit
+    from capitalguard.interfaces.telegram import unrecognized_text as ut
+
+    app = base._app()
+    actor, sent = base._wire(monkeypatch, db_session, app, None)
+    actor.user_type = UserType.TRADER if who == 'trader' else UserType.ANALYST
+    db_session.flush()
+    monkeypatch.setattr(settings, 'TELEGRAM_ADMIN_CHAT_ID', '555' if who == 'owner' else '999')
+    monkeypatch.setattr(settings, 'API_KEY', 'isolated-real-flow-signing-fixture')
+    monkeypatch.setattr(ut, 'typed_read_allowed', lambda _: True)
+    monkeypatch.setattr(ch, 'independent_read_session', lambda: nullcontext(db_session))
+    creator = ch.CreationService.__new__(ch.CreationService)
+    creator.price_service = SimpleNamespace(get_cached_price=AsyncMock(return_value=46200.0))
+    creator.alert_service = SimpleNamespace(observed_card_quote=lambda asset, market: CardObservedQuote(
+        asset, market, 'BINANCE_WS', Decimal('46200'), datetime.now(timezone.utc)))
+    monkeypatch.setattr(ch, 'get_service', lambda *_: creator)
+    monkeypatch.setenv('AI_SERVICE_URL', '')  # no opportunistic historical transport for a denied actor
+    raw = 'BTCUSDT LONG\nMarket: Futures\nOrder: MARKET\nStop: 44000\nTP1: 49000@100%'
+    canonical = 'BTCUSDT LONG Futures MARKET\nEntry: MARKET\nStop: 44000\nTP1: 49000@100%'
+
+    async def upstream(text, _):
+        if text != canonical:
+            return None
+        return SimpleNamespace(stage='READ', data={'asset':'BTCUSDT','side':'LONG','entry_kind':'MARKET',
+            'stop_loss':'44000', 'targets':[{'price':'49000','close_percent':100}]})
+
+    reader = AsyncMock(side_effect=upstream)
+    monkeypatch.setattr(tsh, 'read_signal_text', reader)
+
+    async def go():
+        async with app:
+            await app.process_update(base._update(app, text=raw, forwarded=False))
+            scope = app.user_data[555]
+            assert db_session.query(Recommendation).count() == 0
+            if who == 'trader':
+                assert tsh.PREVIEW_KEY not in scope and ch.DRAFT_KEY not in scope
+                reader.assert_not_awaited()
+                return
+            reader.assert_awaited_once_with(canonical, actor.id)
+            text_view = scope[tsh.PREVIEW_KEY]
+            assert (text_view['market'], text_view['order_type'], text_view['stop_loss']) == ('Futures','MARKET','44000')
+            markup = tsh.preview_keyboard(text_view).inline_keyboard
+            assert sum((b.callback_data or '').startswith('txtrec:ed:values:') for row in markup for b in row) == 1
+            msg = Message(message_id=99, date=datetime.now(timezone.utc), chat=Chat(id=555, type='private'),
+                          from_user=User(id=1, first_name='b', is_bot=True))
+            msg.set_bot(app.bot)
+            query = CallbackQuery(id='labeled-fixture', from_user=User(id=555, first_name='T', is_bot=False),
+                                  chat_instance='x', data=f'txtrec:ok:{text_view["pid"]}', message=msg)
+            query.set_bot(app.bot)
+            await app.process_update(Update(update_id=2, callback_query=query))
+            signed = scope[ch.DRAFT_KEY][ch._MARKET_REVIEW_KEY]['preview']
+            assert (signed['asset'], signed['market'], signed['side'], signed['order_type']) == ('BTCUSDT','Futures','LONG','MARKET')
+            assert Decimal(signed['entry']) == Decimal('46200') and Decimal(signed['stop_loss']) == Decimal('44000')
+            assert Decimal(str(signed['targets'][0]['price'])) == Decimal('49000')
+            assert signed['market_slippage_pct'] == '0.10'
+            assert {k:Decimal(v) for k,v in signed['market_entry_band'].items()} == {
+                'min':Decimal('46153.8'), 'max':Decimal('46246.2')}
+            assert db_session.query(Recommendation).count() == db_session.query(RecommendationEvent).count() == db_session.query(WebCommandAudit).count() == 0
+    asyncio.run(go())

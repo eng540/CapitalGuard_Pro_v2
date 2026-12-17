@@ -133,7 +133,15 @@ it.each(["Spot", "Futures"].flatMap(market => ["expired", "outside", "stop", "ta
       channel:{publication:{eligible_channel_count:1,channels:[{id:99,title:"Incorrect channel"}]}}} as const)[reason as "expired"]};
     openMarket(market);
     fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
-    expect((screen.getByRole("button", {name:"تأكيد وإنشاء"}) as HTMLButtonElement).disabled).toBe(true);
+    const confirm = screen.getByRole("button", {name:"تأكيد وإنشاء"}) as HTMLButtonElement;
+    expect(confirm.disabled).toBe(true);
+    if (reason === "outside") {
+      expect(screen.getByText("السعر الحالي خارج الانزلاق المسموح. اطلب معاينة جديدة؛ لم تُنشأ توصية.")).toBeTruthy();
+      expect(screen.getByText("104.11")).toBeTruthy();
+      h.noop.mockClear();
+      fireEvent.click(confirm);
+      expect(h.noop).not.toHaveBeenCalled();
+    }
   });
 
 

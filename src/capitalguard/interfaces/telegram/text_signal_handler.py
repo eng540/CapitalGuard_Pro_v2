@@ -624,10 +624,13 @@ async def build_preview_from_text(raw_text: str, user_id: int, message_id: Optio
     """Read + build the preview state. None => not previewable (caller delegates to the
     historical path's honest states)."""
     from capitalguard.application.services.signal_text_facts import (
-        close_stop, draft_order_type_mentioned, entry_zone, explicit_market_and_order_type, typed_draft_reader_text,
+        close_stop, draft_order_type_mentioned, entry_zone, explicit_market_and_order_type,
+        explicit_market_reader_input, typed_draft_reader_text,
     )
-    reader_text = typed_draft_reader_text(raw_text)
-    layout = "pipe_template" if reader_text != raw_text else "as_received"
+    pipe_text = typed_draft_reader_text(raw_text)
+    reader_text = explicit_market_reader_input(pipe_text)
+    layout = ("explicit_market_template" if reader_text != pipe_text else
+              "pipe_template" if pipe_text != raw_text else "as_received")
     decision = await read_signal_text(reader_text, user_id)
     if not _readable(decision):
         failure = getattr(decision, "failure_class", None)

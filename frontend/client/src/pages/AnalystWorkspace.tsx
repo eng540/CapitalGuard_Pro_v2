@@ -66,6 +66,8 @@ export default function AnalystWorkspace() {
   const channels = trpc.capitalguard.analyst.publicationChannels.useQuery();
   const price = trpc.capitalguard.core.price.useQuery({ symbol, market }, {
     enabled: symbol.length >= 3,
+    // Do not make the fresh venue quote wait for the dashboard read batch.
+    trpc: { context: { authorMarketQuote: isMarket } },
     refetchInterval: isMarket
       ? query => analystMarketQuoteRefreshDelay(query.state.data, symbol, market, query.state.dataUpdatedAt, Date.now())
       : 15_000,
