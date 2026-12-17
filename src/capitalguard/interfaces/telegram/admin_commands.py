@@ -996,9 +996,31 @@ async def close_stale_recommendations_cmd(update: Update, context: ContextTypes.
 
     try:
         if not context.args or len(context.args) != 1:
-            await update.effective_message.reply_text('الاستخدام: /close_stale_recommendations <رقم التوصية أو after:رقم أو spot_review:رقم>')
+            await update.effective_message.reply_text('الاستخدام: /close_stale_recommendations <رقم التوصية أو after:رقم أو spot_review:رقم أو spot_inventory>')
             return
         arg = context.args[0]
+        if arg == 'spot_inventory':
+            # Read the same live snapshot as readiness. No DB write, no market replay, no public route.
+            alert = get_service(context, 'lifecycle_service', LifecycleService).alert_service
+            inventory = alert.spot_cutover_inventory() if alert is not None else None
+            if inventory is None:
+                await update.effective_message.reply_text('جرد Spot: COVERAGE_UNVERIFIABLE')
+                return
+            generation, rows = inventory
+            from collections import Counter
+            counts = Counter(row['cohort'] for row in rows)
+            cohorts = ('SCALAR_RECOMMENDATION', 'PLAN', 'NATIVE_RECOMMENDATION', 'PERSONAL_USER_TRADE', 'WATCH')
+            header = ', '.join(f'{name}={counts[name]}' for name in cohorts)
+            lines = [f'جرد Spot (قراءة فقط) · index_generation={generation} · {header}']
+            for row in rows[:20]:
+                plan_scope = row['plan_scope_verified']
+                scope = f' · plan_scope={"VERIFIED" if plan_scope else "UNAVAILABLE"}' if plan_scope is not None else ''
+                lines.append(f'{row["cohort"]} #{row["id"]} · Spot · {row["status"]} · {row["order_kind"]}'
+                             f' · {row["created_at"] or "CREATION_UNVERIFIABLE"}{scope}')
+            if len(rows) > 20:
+                lines.append(f'INVENTORY_TRUNCATED: 20/{len(rows)}؛ الجرد التفصيلي غير مكتمل.')
+            await update.effective_message.reply_text('\n'.join(lines))
+            return
         ordered = re.fullmatch(r'spot_(review|apply):([1-9][0-9]{0,8})(?::([0-9a-f]{64}))?', arg)
         if ordered:
             action, rid, proof_key = ordered.groups()

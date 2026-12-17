@@ -376,14 +376,26 @@ class AlertService:
             )
 
     @staticmethod
-    def _scalar_spot_cutover_held(trigger, cutoff, now):
-        if (trigger.get('item_type') != 'recommendation' or trigger.get('market') != 'Spot'
-                or trigger.get('native_order_kind') is not None):
+    def _spot_cutover_cohort(trigger):
+        """Classify only the shared worker's Spot inputs, never the separate paper owner."""
+        from capitalguard.domain.native_spot_paper import is_native_spot_paper_revision
+
+        if trigger.get('market') != 'Spot':
+            return None
+        if trigger.get('item_type') == 'user_trade':
+            return 'WATCH' if trigger.get('tracking_kind') == 'WATCH' else 'PERSONAL_USER_TRADE'
+        if (trigger.get('item_type') != 'recommendation'
+                or is_native_spot_paper_revision(trigger.get('native_acceptance_revision'))):
+            return None
+        kind = trigger.get('native_order_kind')
+        return 'SCALAR_RECOMMENDATION' if kind is None else ('PLAN' if kind == 'PLAN' else 'NATIVE_RECOMMENDATION')
+
+    @classmethod
+    def _spot_cutover_held(cls, trigger, cutoff, now):
+        if cls._spot_cutover_cohort(trigger) is None:
             return False
-        # An indexed pre-cutover row may already have crossed while there was
-        # no feed. It cannot receive processing-time effects merely because
-        # subscriptions started. Missing/invalid cutoff and future cutover
-        # hold all scalar Spot recommendations until a reviewed boundary exists.
+        # A pre-cutover record may have crossed while this stream was absent.
+        # Unknown/future boundaries fail closed; do not pick a new time on restart.
         if cutoff is None or cutoff > now:
             return True
         created = trigger.get('created_at')
@@ -393,15 +405,48 @@ class AlertService:
             created = created.replace(tzinfo=timezone.utc)  # DB UTC timestamp, SQLite drops tz metadata
         return created < cutoff
 
-    def scalar_spot_reconciliation_held_count(self) -> int | None:
+    def _spot_cutover_held_count(self, *, scalar_only):
         if not spot_feed_enabled():
             return 0
         cutoff, now = scalar_spot_cutover_utc(), datetime.now(timezone.utc)
         with self._diag_lock:
             if not self._index_coverage_current_locked(time.monotonic()):
                 return None
-            return sum(self._scalar_spot_cutover_held(t, cutoff, now)
-                       for key, rows in self.active_triggers.items() if key.endswith(':Spot') for t in rows)
+            return sum(
+                self._spot_cutover_held(t, cutoff, now)
+                and (self._spot_cutover_cohort(t) == 'SCALAR_RECOMMENDATION') == scalar_only
+                for key, rows in self.active_triggers.items() if key.endswith(':Spot') for t in rows
+            )
+
+    def scalar_spot_reconciliation_held_count(self) -> int | None:
+        return self._spot_cutover_held_count(scalar_only=True)
+
+    def other_spot_cutover_held_count(self) -> int | None:
+        return self._spot_cutover_held_count(scalar_only=False)
+
+    def spot_cutover_inventory(self):
+        """Exact current worker-index roster, for the existing private admin review only."""
+        with self._diag_lock:
+            if not self._index_coverage_current_locked(time.monotonic()):
+                return None
+            found = []
+            for key, rows in self.active_triggers.items():
+                if not key.endswith(':Spot'):
+                    continue
+                for row in rows:
+                    cohort = self._spot_cutover_cohort(row)
+                    if cohort is None:
+                        continue
+                    when = row.get('created_at')
+                    when = (when.replace(tzinfo=timezone.utc) if when.utcoffset() is None
+                            else when.astimezone(timezone.utc)).isoformat() if isinstance(when, datetime) else None
+                    state = row.get('status')
+                    row_kind = row.get('native_order_kind') or row.get('order_type')
+                    found.append({'cohort': cohort, 'id': row['id'], 'market': 'Spot',
+                                  'status': str(getattr(state, 'value', state)),
+                                  'order_kind': str(getattr(row_kind, 'value', row_kind)), 'created_at': when,
+                                  'plan_scope_verified': bool(row.get('plan_scope')) if cohort == 'PLAN' else None})
+            return self._index_generation, sorted(found, key=lambda row: (row['cohort'], row['id']))
 
     def last_tick_age_seconds(self) -> Optional[float]:
         """Seconds since the last routed price tick; None if no tick yet."""
@@ -902,6 +947,9 @@ class AlertService:
                         _TICK_COMMITS.set(set())
                         async with self._triggers_lock:
                             plans = [t for t in self.active_triggers.get(key, ()) if t.get('native_order_kind') == 'PLAN']
+                        if key.endswith(':Spot') and spot_feed_enabled():
+                            cutoff, now = scalar_spot_cutover_utc(), datetime.now(timezone.utc)
+                            plans = [plan for plan in plans if not self._spot_cutover_held(plan, cutoff, now)]
                         for plan in plans:
                             await self._evaluate_core_triggers(plan, Decimal(0), Decimal(0))
                         await self._refresh_index_if_mutated(key)
@@ -1031,7 +1079,7 @@ class AlertService:
 
                 if key.endswith(':Spot') and spot_feed_enabled():
                     cutoff, now = scalar_spot_cutover_utc(), datetime.now(timezone.utc)
-                    triggers_for_key = [t for t in triggers_for_key if not self._scalar_spot_cutover_held(t, cutoff, now)]
+                    triggers_for_key = [t for t in triggers_for_key if not self._spot_cutover_held(t, cutoff, now)]
                     if not triggers_for_key:
                         # Keep the symbol worker and its control FIFO healthy;
                         # a held recommendation remains visible in the index.

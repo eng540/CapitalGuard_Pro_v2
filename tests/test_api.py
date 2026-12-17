@@ -463,7 +463,8 @@ def test_ready_fails_closed_when_scalar_spot_coverage_is_unknown(client, monkeyp
     assert 'unexpected coverage read failure' not in response.text
 
 
-def test_ready_stays_red_when_enabled_spot_has_cutover_holds(client, monkeypatch):
+@pytest.mark.parametrize('scalar_held,other_held', [(1, 0), (0, 1), (0, None)])
+def test_ready_stays_red_when_enabled_spot_has_cutover_holds(client, monkeypatch, scalar_held, other_held):
     from types import SimpleNamespace as NS
 
     monkeypatch.setenv('ALERT_SPOT_FEED_ENABLED', '1')
@@ -471,7 +472,8 @@ def test_ready_stays_red_when_enabled_spot_has_cutover_holds(client, monkeypatch
     alert = NS(is_running=lambda: True, last_tick_age_seconds=lambda: 0.1,
                degraded_symbols=list, symbol_tick_ages=lambda: {'BTCUSDT:Futures': 0.1, 'BTCUSDT:Spot': 0.1},
                active_trigger_count=lambda *_: 2, scalar_spot_trigger_count=lambda: 1,
-               scalar_spot_reconciliation_held_count=lambda: 1, active_triggers={})
+               scalar_spot_reconciliation_held_count=lambda: scalar_held, other_spot_cutover_held_count=lambda: other_held,
+               active_triggers={})
     for attr, value in {'ready': True, 'runtime_status': 'ready', 'ptb_app': object(), 'degraded_tasks': set(),
                         'services': {'alert_service': alert}}.items():
         monkeypatch.setattr(app.state, attr, value, raising=False)
@@ -480,8 +482,10 @@ def test_ready_stays_red_when_enabled_spot_has_cutover_holds(client, monkeypatch
     checks = response.json()['detail']['checks']
     assert checks['alert_scalar_spot_feed_enabled'] is True
     assert checks['alert_scalar_spot_triggers_without_feed'] == 0
-    assert checks['alert_scalar_spot_reconciliation_held'] == 1
-    assert checks['alert_scalar_spot_degradation'] == 'ORDERED_SPOT_RECONCILIATION_PENDING'
+    assert checks['alert_scalar_spot_reconciliation_held'] == scalar_held
+    assert checks['alert_other_spot_cutover_held'] == other_held
+    assert checks['alert_scalar_spot_degradation'] == (
+        'COVERAGE_UNVERIFIABLE' if other_held is None else 'ORDERED_SPOT_RECONCILIATION_PENDING')
     assert 'BTCUSDT' not in response.text
 
 
