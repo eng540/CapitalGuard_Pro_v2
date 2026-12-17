@@ -913,7 +913,9 @@ async def show_review_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
     paper = _is_paper_breakout(draft, context)
     notes = draft.get('notes') or ''
     notes_in_messages = len(notes) > 300
-    card = build_review_text_with_price(draft, preview_price, notes_in_messages=notes_in_messages)
+    card = build_review_text_with_price(
+        draft, preview_price, notes_in_messages=notes_in_messages, paper_only=paper,
+    )
     fixed_review = draft.get(_FIXED_REVIEW_KEY)
     if fixed_review:
         reviewed = fixed_review['preview']

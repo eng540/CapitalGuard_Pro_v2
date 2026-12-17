@@ -142,6 +142,46 @@ async def test_full_notes_are_rendered_before_confirmation(review, monkeypatch, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("paper_only", [False, True])
+async def test_final_review_copy_matches_the_server_selected_mode(review, monkeypatch, paper_only):
+    from contextlib import nullcontext
+    from tests.test_webapp_analyst_preview_confirm import _creation_service
+    from capitalguard.infrastructure.db.models import PublicationDelivery, Recommendation
+
+    draft, _, _, db = review
+    service = _creation_service(with_outbox=True)
+    if paper_only:
+        service.native_stage_b_acceptance_enabled = True
+        service.native_spot_sequence_only = True
+        service.native_spot_paper_analyst = ACTOR
+        draft.update(order_type='BREAKOUT', market='Spot', leverage_x=None)
+    message = SimpleNamespace(reply_text=AsyncMock(), reply_html=AsyncMock())
+    context = SimpleNamespace(user_data={telegram.DRAFT_KEY: draft})
+    update = SimpleNamespace(effective_user=SimpleNamespace(id=ACTOR, is_bot=False),
+                             effective_message=message, message=message, callback_query=None)
+    monkeypatch.setattr(telegram, 'independent_read_session', lambda: nullcontext(db))
+    monkeypatch.setattr(telegram, 'get_service', lambda _, name, _type: service if name == 'creation_service'
+                        else SimpleNamespace(get_cached_price=AsyncMock(return_value=None)))
+
+    assert await telegram.show_review_card(update, context) == telegram.AWAITING_REVIEW
+    message.reply_html.assert_awaited_once()
+    rendered = message.reply_html.await_args.args[0]
+    keyboard = message.reply_html.await_args.kwargs['reply_markup'].inline_keyboard
+    actions = {button.text for row in keyboard for button in row}
+    if paper_only:
+        assert 'حالة ورقية، تُحفظ دون نشر في القنوات.' in rendered
+        assert 'القنوات المراجعة: لا توجد' in rendered
+        assert 'Ready to publish?' not in rendered
+        assert '✅ حفظ الحالة الورقية' in actions
+        assert '✅ Publish Now' not in actions and '📢 Select Channels' not in actions
+    else:
+        assert '📤 <i>Ready to publish?</i>' in rendered
+        assert 'حالة ورقية' not in rendered
+        assert '✅ Publish Now' in actions and '📢 Select Channels' in actions
+    assert db.query(Recommendation).count() == db.query(PublicationDelivery).count() == 0
+
+
+@pytest.mark.asyncio
 async def test_storage_writer_requires_core_admission(review):
     from tests.test_webapp_analyst_preview_confirm import _creation_service
     from capitalguard.infrastructure.db.models import Recommendation, PublicationDelivery
