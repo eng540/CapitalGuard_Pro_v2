@@ -585,6 +585,7 @@ class RecommendationRepository:
                     "break_even_after_profit_pct": getattr(src, "break_even_after_profit_pct", None),
                     "break_even_buffer": getattr(src, "break_even_buffer", "0"),
                     "original_published_at": trade.original_published_at,
+                    "created_at": trade.created_at,
                     "close_fill_ok": user_trade_close_fill_ok(trade),
                 }
                 trigger_data.append(data)

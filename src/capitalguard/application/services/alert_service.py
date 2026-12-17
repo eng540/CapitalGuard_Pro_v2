@@ -376,14 +376,26 @@ class AlertService:
             )
 
     @staticmethod
-    def _scalar_spot_cutover_held(trigger, cutoff, now):
-        if (trigger.get('item_type') != 'recommendation' or trigger.get('market') != 'Spot'
-                or trigger.get('native_order_kind') is not None):
+    def _spot_cutover_cohort(trigger):
+        """Classify only the shared worker's Spot inputs, never the separate paper owner."""
+        from capitalguard.domain.native_spot_paper import is_native_spot_paper_revision
+
+        if trigger.get('market') != 'Spot':
+            return None
+        if trigger.get('item_type') == 'user_trade':
+            return 'WATCH' if trigger.get('tracking_kind') == 'WATCH' else 'PERSONAL_USER_TRADE'
+        if (trigger.get('item_type') != 'recommendation'
+                or is_native_spot_paper_revision(trigger.get('native_acceptance_revision'))):
+            return None
+        kind = trigger.get('native_order_kind')
+        return 'SCALAR_RECOMMENDATION' if kind is None else ('PLAN' if kind == 'PLAN' else 'NATIVE_RECOMMENDATION')
+
+    @classmethod
+    def _spot_cutover_held(cls, trigger, cutoff, now):
+        if cls._spot_cutover_cohort(trigger) is None:
             return False
-        # An indexed pre-cutover row may already have crossed while there was
-        # no feed. It cannot receive processing-time effects merely because
-        # subscriptions started. Missing/invalid cutoff and future cutover
-        # hold all scalar Spot recommendations until a reviewed boundary exists.
+        # A pre-cutover record may have crossed while this stream was absent.
+        # Unknown/future boundaries fail closed; do not pick a new time on restart.
         if cutoff is None or cutoff > now:
             return True
         created = trigger.get('created_at')
@@ -393,15 +405,65 @@ class AlertService:
             created = created.replace(tzinfo=timezone.utc)  # DB UTC timestamp, SQLite drops tz metadata
         return created < cutoff
 
-    def scalar_spot_reconciliation_held_count(self) -> int | None:
+    def _spot_cutover_held_count(self, *, scalar_only):
         if not spot_feed_enabled():
             return 0
         cutoff, now = scalar_spot_cutover_utc(), datetime.now(timezone.utc)
         with self._diag_lock:
             if not self._index_coverage_current_locked(time.monotonic()):
                 return None
-            return sum(self._scalar_spot_cutover_held(t, cutoff, now)
-                       for key, rows in self.active_triggers.items() if key.endswith(':Spot') for t in rows)
+            return sum(
+                self._spot_cutover_held(t, cutoff, now)
+                and (self._spot_cutover_cohort(t) == 'SCALAR_RECOMMENDATION') == scalar_only
+                for key, rows in self.active_triggers.items() if key.endswith(':Spot') for t in rows
+            )
+
+    def scalar_spot_reconciliation_held_count(self) -> int | None:
+        return self._spot_cutover_held_count(scalar_only=True)
+
+    def other_spot_cutover_held_count(self) -> int | None:
+        return self._spot_cutover_held_count(scalar_only=False)
+
+    def other_spot_trigger_count(self) -> int | None:
+        """Count separately owned Spot inputs that can use this shared stream."""
+        with self._diag_lock:
+            if not self._index_coverage_current_locked(time.monotonic()):
+                return None
+            return sum(
+                cohort not in (None, 'SCALAR_RECOMMENDATION') and (cohort != 'PLAN' or bool(row.get('plan_scope')))
+                for key, rows in self.active_triggers.items() if key.endswith(':Spot') for row in rows
+                for cohort in [self._spot_cutover_cohort(row)]
+            )
+
+    def spot_cutover_inventory(self):
+        """Private roster from a fresh index, or None when completeness can't be verified.
+
+        Cap symbol-key work and total Spot rows before inspecting or projecting a
+        single row. Sort the bounded copy after releasing the live diagnostic lock.
+        """
+        with self._diag_lock:
+            if not self._index_coverage_current_locked(time.monotonic()):
+                return None
+            index = self.active_triggers
+            if len(index) > 64:
+                return None
+            buckets = [bucket for key, bucket in index.items() if key.endswith(':Spot')]
+            if sum(len(bucket) for bucket in buckets) > 256:
+                return None
+            generation = self._index_generation
+            rows = []
+            for triggers in buckets:
+                for row in triggers:
+                    cohort = self._spot_cutover_cohort(row)
+                    if cohort is None:
+                        continue
+                    state = row.get('status')
+                    row_kind = row.get('native_order_kind') or row.get('order_type')
+                    kind = ('LIVE_PLAN' if row.get('plan_scope') else 'UNAVAILABLE_PLAN_SCOPE') if cohort == 'PLAN' else (
+                        str(getattr(row_kind, 'value', row_kind)))
+                    rows.append({'cohort': cohort, 'id': row['id'], 'market': 'Spot',
+                                 'status': str(getattr(state, 'value', state)), 'kind': kind})
+        return generation, sorted(rows, key=lambda row: (row['cohort'], row['id']))
 
     def last_tick_age_seconds(self) -> Optional[float]:
         """Seconds since the last routed price tick; None if no tick yet."""
@@ -902,6 +964,9 @@ class AlertService:
                         _TICK_COMMITS.set(set())
                         async with self._triggers_lock:
                             plans = [t for t in self.active_triggers.get(key, ()) if t.get('native_order_kind') == 'PLAN']
+                        if key.endswith(':Spot') and spot_feed_enabled():
+                            cutoff, now = scalar_spot_cutover_utc(), datetime.now(timezone.utc)
+                            plans = [plan for plan in plans if not self._spot_cutover_held(plan, cutoff, now)]
                         for plan in plans:
                             await self._evaluate_core_triggers(plan, Decimal(0), Decimal(0))
                         await self._refresh_index_if_mutated(key)
@@ -1031,7 +1096,7 @@ class AlertService:
 
                 if key.endswith(':Spot') and spot_feed_enabled():
                     cutoff, now = scalar_spot_cutover_utc(), datetime.now(timezone.utc)
-                    triggers_for_key = [t for t in triggers_for_key if not self._scalar_spot_cutover_held(t, cutoff, now)]
+                    triggers_for_key = [t for t in triggers_for_key if not self._spot_cutover_held(t, cutoff, now)]
                     if not triggers_for_key:
                         # Keep the symbol worker and its control FIFO healthy;
                         # a held recommendation remains visible in the index.
