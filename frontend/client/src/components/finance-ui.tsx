@@ -21,7 +21,7 @@ export function SectionTitle({ eyebrow, title, action }: { eyebrow?: string; tit
   return <div className="mb-4 flex items-end justify-between gap-4"><div>{eyebrow ? <p className="mb-1 text-[11px] font-semibold uppercase tracking-[.16em] text-cyan-300">{eyebrow}</p> : null}<h2 className="text-lg font-semibold tracking-tight text-foreground">{title}</h2></div>{action}</div>;
 }
 
-export type CoreStatusKey = "SUCCESS" | "INCOMPLETE" | "CONFLICT" | "STAGED" | "REVIEW_REQUIRED" | "EVIDENCE_INGESTED" | "HISTORICAL" | "HISTORICAL_REPLAY_NOT_READY" | "PENDING_ACTIVATION" | "ACTIVATED" | "CLOSED" | "CANCELLED" | "FAILED" | "RETRYING" | "VERIFIED" | "LOW_SAMPLE" | "LIVE" | "CANONICAL" | "REPLAYED" | "UNKNOWN";
+export type CoreStatusKey = "SUCCESS" | "INCOMPLETE" | "CONFLICT" | "STAGED" | "REVIEW_REQUIRED" | "EVIDENCE_INGESTED" | "HISTORICAL" | "HISTORICAL_REPLAY_NOT_READY" | "PENDING_ACTIVATION" | "ACTIVATED" | "CLOSED" | "CANCELLED" | "FAILED" | "RETRYING" | "VERIFIED" | "LOW_SAMPLE" | "LIVE" | "CANONICAL" | "REPLAYED" | "CORE_LIVE" | "CORE_STALE" | "UNKNOWN";
 
 const statusViews: Record<CoreStatusKey, { label: string; icon: ReactNode; className: string }> = {
   SUCCESS: { label: "اكتمل", icon: <CheckCircle2 className="h-3.5 w-3.5" />, className: "bg-emerald-400/10 text-emerald-300 ring-emerald-400/20" },
@@ -43,7 +43,9 @@ const statusViews: Record<CoreStatusKey, { label: string; icon: ReactNode; class
   LIVE: { label: "حي", icon: <Sparkles className="h-3.5 w-3.5" />, className: "bg-cyan-400/10 text-cyan-200 ring-cyan-400/20" },
   CANONICAL: { label: "معتمد", icon: <CheckCircle2 className="h-3.5 w-3.5" />, className: "bg-emerald-400/10 text-emerald-300 ring-emerald-400/20" },
   REPLAYED: { label: "اكتمل Replay", icon: <CheckCircle2 className="h-3.5 w-3.5" />, className: "bg-emerald-400/10 text-emerald-300 ring-emerald-400/20" },
-  UNKNOWN: { label: "غير محددة", icon: <Clock3 className="h-3.5 w-3.5" />, className: "bg-white/5 text-muted-foreground ring-white/10" },
+  CORE_LIVE: { label: "قراءة حية من Core", icon: <Sparkles className="h-3.5 w-3.5" />, className: "bg-cyan-400/10 text-cyan-200 ring-cyan-400/20" },
+  CORE_STALE: { label: "آخر قراءة ناجحة", icon: <Clock3 className="h-3.5 w-3.5" />, className: "bg-amber-400/10 text-amber-200 ring-amber-400/20" },
+  UNKNOWN: { label: "حالة غير معرّفة في الواجهة", icon: <Clock3 className="h-3.5 w-3.5" />, className: "bg-white/5 text-muted-foreground ring-white/10" },
 };
 
 export function StatusPill({ value }: { value: string }) {
@@ -51,7 +53,7 @@ export function StatusPill({ value }: { value: string }) {
   const aliases: Record<string, CoreStatusKey> = { VERIFIED: "VERIFIED", LOW_SAMPLE: "LOW_SAMPLE", LIVE: "LIVE", CANONICAL: "CANONICAL", REPLAYED: "REPLAYED", CONSISTENT: "SUCCESS", CLOSED: "CLOSED", ACTIVE: "ACTIVATED", STALE: "REVIEW_REQUIRED", REVIEW: "REVIEW_REQUIRED", OWNER_REVIEW_REQUIRED: "REVIEW_REQUIRED" };
   const key = (aliases[normalized] ?? normalized) as CoreStatusKey;
   const state = statusViews[key] ?? statusViews.UNKNOWN;
-  return <span title={value} className={cn("inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium ring-1", state.className)}>{state.icon}{state.label}</span>;
+  return <span title={statusViews[key] ? value : undefined} className={cn("inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium ring-1", state.className)}>{state.icon}{state.label}</span>;
 }
 
 export function PreviewNotice({ isLive = false }: { isLive?: boolean }) {

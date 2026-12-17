@@ -284,7 +284,7 @@ async function coreCommand(path: string, payload: Record<string, unknown>, fetch
 
 function analystRecommendationPayload(input: CoreAnalystRecommendationInput) {
   if (!Number.isSafeInteger(input.actorTelegramId) || input.actorTelegramId <= 0) throw new Error("CAPITALGUARD_TMA_TELEGRAM_ID_REQUIRED");
-  return { actor_telegram_id: input.actorTelegramId, asset: input.asset, side: input.side, market: input.market, order_type: input.orderType, entry: input.entry, stop_loss: input.stopLoss, targets_raw: input.targetsRaw, notes: input.notes, leverage: input.leverage ?? "20", channel_ids: input.channelIds, ...(input.reviewedMarketEntry ? { reviewed_market_entry: input.reviewedMarketEntry } : {}) };
+  return { actor_telegram_id: input.actorTelegramId, asset: input.asset, side: input.side, market: input.market, order_type: input.orderType, entry: input.entry, stop_loss: input.stopLoss, targets_raw: input.targetsRaw, notes: input.notes, ...(input.leverage ? { leverage: input.leverage } : {}), channel_ids: input.channelIds, ...(input.reviewedMarketEntry ? { reviewed_market_entry: input.reviewedMarketEntry } : {}) };
 }
 
 export async function corePreviewAnalystRecommendation(input: CoreAnalystRecommendationInput, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CoreAnalystRecommendationPreview> {

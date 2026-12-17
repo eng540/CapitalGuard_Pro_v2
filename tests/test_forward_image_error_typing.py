@@ -312,7 +312,7 @@ async def test_webapp_endpoints_return_typed_errors(endpoint, args, monkeypatch,
     real_args = tuple(_fake_request() if a is None else a for a in args)
     with caplog.at_level(logging.DEBUG):
         res = await fn(*real_args)
-    assert res == {"ok": False, "error": "Internal error (RuntimeError)"}
+    assert res == {"ok": False, "error": "Unable to load this data now"}  # W3: safe fixed envelope; the exception type stays in the private log only
     _assert_logs_clean(caplog)
 
 
@@ -322,7 +322,7 @@ async def test_webapp_signal_details_returns_typed_error(caplog):
 
     with caplog.at_level(logging.DEBUG):
         res = await webapp.get_signal_details(1, _fake_request())
-    assert res == {"ok": False, "error": "Internal error (RuntimeError)"}
+    assert res == {"ok": False, "error": "Unable to load this data now"}  # W3: safe fixed envelope; the exception type stays in the private log only
     _assert_logs_clean(caplog)
 
 
