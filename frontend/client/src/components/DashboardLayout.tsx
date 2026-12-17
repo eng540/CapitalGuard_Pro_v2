@@ -29,7 +29,7 @@ import { Button } from "./ui/button";
 import { canOpenWorkspace, workspaceDestinations } from "@shared/workspace-access";
 
 const icons = { positions: BriefcaseBusiness, create: Megaphone, audit: FileClock, operations: ShieldCheck };
-const aliases: Record<keyof typeof icons, string[]> = { positions: ["/app", "/recommendations"], create: ["/studio"], audit: ["/radar", "/smart"], operations: [] };
+const aliases: Record<keyof typeof icons, string[]> = { positions: ["/app", "/recommendations"], create: ["/studio"], audit: [], operations: [] };
 
 const SIDEBAR_WIDTH_KEY = "sidebar-width";
 const DEFAULT_WIDTH = 280;
@@ -228,7 +228,7 @@ function DashboardLayoutContent({
           </SidebarFooter>
         </Sidebar>
         <div
-          className={`absolute top-0 right-0 w-1 h-full cursor-col-resize hover:bg-primary/20 transition-colors ${isCollapsed ? "hidden" : ""}`}
+          className={`absolute top-0 right-0 w-1 h-full cursor-col-resize hover:bg-primary/20 transition-colors ${isCollapsed ? "hidden" : "hidden md:block"}`}
           onMouseDown={() => {
             if (isCollapsed) return;
             setIsResizing(true);

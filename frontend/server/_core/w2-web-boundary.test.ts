@@ -55,7 +55,7 @@ describe("W2 Web HTTP boundary", () => {
   it("uses the larger JSON envelope only for historical intake and rejects an oversized batch before auth", async () => {
     const auth = vi.spyOn(sdk, "authenticateRequest").mockRejectedValue(new Error("anonymous fixture"));
     const base = await start();
-    const normal = await post(base, "/api/trpc/capitalguard.smartAnalyze", ORDINARY_JSON_BYTES);
+    const normal = await post(base, "/api/trpc/capitalguard.trader.cancelPendingUserTrade", ORDINARY_JSON_BYTES);
     expect(normal.status).toBe(413);
     expect(await normal.json()).toMatchObject({ error: { json: { data: { code: "PAYLOAD_TOO_LARGE" } } } });
     const tooLarge = await post(base, "/api/trpc/capitalguard.historicalIntake", INTAKE_JSON_BYTES);
@@ -69,7 +69,7 @@ describe("W2 Web HTTP boundary", () => {
   it("does not give an ordinary mutation a larger envelope by batching it with intake", async () => {
     const auth = vi.spyOn(sdk, "authenticateRequest").mockRejectedValue(new Error("anonymous fixture"));
     const base = await start();
-    const names = "capitalguard.historicalIntake,capitalguard.smartAnalyze";
+    const names = "capitalguard.historicalIntake,capitalguard.trader.cancelPendingUserTrade";
     const payload = { "0": { json: { items: [{ rawText: "fixture item" }] } }, "1": { json: { text: "x".repeat(ORDINARY_JSON_BYTES) } } };
     const response = await fetch(`${base}/api/trpc/${names}?batch=1`, { method: "POST", headers, body: JSON.stringify(payload) });
     expect(response.status).toBe(413);

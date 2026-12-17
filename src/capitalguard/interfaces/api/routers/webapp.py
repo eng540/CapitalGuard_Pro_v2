@@ -23,7 +23,9 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select, text
 
 from capitalguard.config import get_r5_observation_status, settings
-from capitalguard.interfaces.api.workspace_worker import run_workspace_db_read, workspace_db_command, workspace_db_read
+from capitalguard.interfaces.api.workspace_worker import (
+    WorkspaceReadBusy, run_historical_outcome_db_read, run_workspace_db_read, workspace_db_command, workspace_db_read,
+)
 from capitalguard.infrastructure.db.uow import independent_read_session, session_scope
 from capitalguard.infrastructure.db.repository import UserRepository, ChannelRepository, RecommendationRepository, user_trade_market
 from capitalguard.interfaces.telegram.parsers import parse_targets_list
@@ -210,6 +212,11 @@ class HistoricalWebIntakeCommand(BaseModel):
     is_partial: bool = False
     batch_label: Optional[str] = None
     idempotency_key: Optional[str] = None
+
+
+class HistoricalIntakeOutcomeRequest(BaseModel):
+    actor_telegram_id: int = Field(gt=0, le=2**53 - 1, strict=True)
+    operation_key: str = Field(min_length=16, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")
 
 
 class HistoricalItemCorrectionCommand(BaseModel):
@@ -1193,6 +1200,27 @@ def create_historical_web_intake(command: HistoricalWebIntakeCommand, request: R
             )
     except HistoricalWebIntakeError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post("/historical/intake/outcome")
+async def read_historical_intake_outcome(body: HistoricalIntakeOutcomeRequest, request: Request):
+    """Authenticated read-only recovery. Keep the opaque attempt key out of URLs."""
+    require_core_service_key(request.headers.get("authorization"))
+
+    def read():
+        with independent_read_session() as session:
+            if session.get_bind().dialect.name == "postgresql":
+                session.execute(text("SET LOCAL statement_timeout = 2000"))
+                session.execute(text("SET LOCAL lock_timeout = 500"))
+            user = _require_workspace_actor(session, body.actor_telegram_id, audit=True)
+            return HistoricalWebIntakeService().read_intake_outcome(session, actor_id=user.id, operation_key=body.operation_key)
+
+    try:
+        outcome = await run_historical_outcome_db_read(request, read)
+    except WorkspaceReadBusy:
+        raise HTTPException(status_code=503, detail={"code": "HISTORICAL_OUTCOME_BUSY"},
+                            headers={"Retry-After": "1", "Cache-Control": "no-store"}) from None
+    return JSONResponse(outcome, headers={"Cache-Control": "no-store"})
 
 
 @router.get("/historical/intake")

@@ -1,7 +1,7 @@
-/** Same-tab retry memory for one outstanding submission per authenticated account and form.
+/** Same-tab retry memory for one outstanding submission per authenticated account.
  * No raw form data or account identifier is persisted; nothing is submitted on load.
  */
-export function historicalIntakeAttempts(form: "historical" | "smart-dropzone") {
+export function historicalIntakeAttempts() {
   type Attempt = { fingerprint: string; key: string };
   // Only failed persistence needs a fallback. If storage was readable, remember
   // the value we failed to replace and defer to any newer value from another form instance.
@@ -27,19 +27,44 @@ export function historicalIntakeAttempts(form: "historical" | "smart-dropzone") 
     } catch { /* Ignore malformed storage. */ }
   }
 
+  async function slots(account: string) {
+    const owner = await digest(JSON.stringify(["historical-intake-account-v1", account]));
+    return [`cg:historical-intake:v1:historical:${owner}`, `cg:historical-intake:v1:smart-dropzone:${owner}`] as const;
+  }
+
+  function at(slot: string) {
+    const raw = stored(slot);
+    const local = fallback.get(slot);
+    return local && (raw === undefined || raw === local.prior) ? local.attempt : parse(raw);
+  }
+
+  async function outstanding(account: string) {
+    return (await slots(account)).flatMap(slot => {
+      const attempt = at(slot);
+      return attempt ? [{ slot, ...attempt }] : [];
+    });
+  }
+
   return {
+    outstanding,
+    async match(account: string, payload: unknown) {
+      const fingerprint = await digest(JSON.stringify(["historical-intake-payload-v1", account, payload]));
+      return (await outstanding(account)).find(attempt => attempt.fingerprint === fingerprint);
+    },
     async prepare(account: string, payload: unknown) {
-      const [owner, fingerprint] = await Promise.all([
-        digest(JSON.stringify(["historical-intake-account-v1", account])),
-        digest(JSON.stringify(["historical-intake-payload-v1", account, payload])),
+      const [[slot, legacySlot], fingerprint] = await Promise.all([
+        slots(account), digest(JSON.stringify(["historical-intake-payload-v1", account, payload])),
       ]);
-      const slot = `cg:historical-intake:v1:${form}:${owner}`;
       const raw = stored(slot);
       const local = fallback.get(slot);
       const useLocal = local && (raw === undefined || raw === local.prior);
       if (!useLocal) fallback.delete(slot);
       const last = useLocal ? local.attempt : parse(raw);
       if (last?.fingerprint === fingerprint) return { slot, key: last.key };
+      // Retry an unresolved Radar submission with its original key when the same
+      // content is supplied through the unified form after deployment.
+      const legacy = parse(stored(legacySlot));
+      if (legacy?.fingerprint === fingerprint) return { slot: legacySlot, key: legacy.key };
       const attempt = { fingerprint, key: crypto.randomUUID() };
       try {
         window.sessionStorage.setItem(slot, JSON.stringify(attempt));
