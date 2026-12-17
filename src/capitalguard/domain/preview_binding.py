@@ -14,6 +14,7 @@ import json
 import re
 import secrets
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, localcontext
 
@@ -119,13 +120,19 @@ def recommendation_content_hash(recommendation: dict, reviewed_market_entry: str
             {"price": _decimal_identity(target["price"]), "close_percent": _decimal_identity(target.get("close_percent", 0.0))}
             for target in recommendation["targets"]
         ],
-        "notes": (recommendation.get("notes") or "").strip(),
+        "notes": recommendation.get("notes") or "",
         "leverage_x": str(recommendation["leverage_x"]) if recommendation.get("leverage_x") is not None else None,
         "target_channel_ids": sorted({int(c) for c in recommendation.get("target_channel_ids", set())}),
     }
     if canonical['order_type'] == 'MARKET':
         canonical['market_slippage_pct'] = _decimal_identity(market_slippage_pct(recommendation.get('market_slippage_pct')))
-    return hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    if recommendation.get('source_draft_ref') is not None:
+        canonical['source_draft_ref'] = recommendation['source_draft_ref']
+    if recommendation.get('entry_plan_terms') is not None:
+        # Structured Telegram plans already use normalized JSON terms. Bind them within
+        # the same signed content identity; scalar identities stay byte-for-byte stable.
+        canonical['entry_plan_terms'] = recommendation['entry_plan_terms']
+    return hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
 def _b64(data: bytes) -> str:
@@ -137,13 +144,14 @@ def issue_preview_token(secret: str | None, actor_telegram_id: int, content_hash
     if not secret:
         raise PreviewBindingError("unavailable")
     issued = int(now if now is not None else time.time())
+    nonce = secrets.token_hex(16)
     body = _b64(json.dumps({
         "p": _PURPOSE,
         "a": int(actor_telegram_id),
         "h": content_hash,
         "exp": issued + PREVIEW_TOKEN_TTL_SECONDS,
-        "nonce": secrets.token_hex(16),
-        "r": preview_attempt_ref(actor_telegram_id, content_hash),
+        "nonce": nonce,
+        "r": preview_attempt_ref(actor_telegram_id, content_hash, nonce),
         **({"market_observation": market_observation} if market_observation is not None else {}),
     }, sort_keys=True, separators=(",", ":")).encode())
     signature = hmac.new(secret.encode(), f"{_PURPOSE}:{body}".encode(), hashlib.sha256).hexdigest()
@@ -170,12 +178,42 @@ def verify_preview_token(secret: str | None, token: str, actor_telegram_id: int,
     if claims.get("h") != content_hash:
         raise PreviewBindingError("content")
     current = int(now if now is not None else time.time())
-    if claims.get("r") != preview_attempt_ref(actor_telegram_id, content_hash):
+    nonce = claims.get("nonce")
+    if not isinstance(nonce, str) or not re.fullmatch(r"[0-9a-f]{32}", nonce) or (
+            claims.get("r") != preview_attempt_ref(actor_telegram_id, content_hash, nonce)):
         raise PreviewBindingError("attempt reference")
     if not isinstance(claims.get("exp"), int) or (not allow_expired and claims["exp"] <= current):
         raise PreviewBindingError("expired")
     return claims
 
+
+@dataclass(frozen=True, slots=True)
+class VerifiedRecommendationPreview:
+    """Internal admission issued by Core, never a wire or client-supplied value."""
+
+    actor: int
+    content_hash: str
+    reviewed_market_entry: str | None
+    attempt_ref: str
+    expires_at: int
+    market_observation: dict | None
+
+    def require_current(self) -> None:
+        if self.expires_at <= int(time.time()):
+            raise PreviewBindingError('expired')
+
+    def require_terms(self, actor: int, recommendation: dict) -> None:
+        if self.actor != actor or self.content_hash != recommendation_content_hash(recommendation, self.reviewed_market_entry):
+            raise PreviewBindingError('content')
+        self.require_current()
+
+
+def verify_recommendation_preview(secret, token, actor, recommendation, reviewed_market_entry=None):
+    """Verify the signature once; expiry is enforced before any new admission/write."""
+    content_hash = recommendation_content_hash(recommendation, reviewed_market_entry)
+    claims = verify_preview_token(secret, token, actor, content_hash, allow_expired=True)
+    return VerifiedRecommendationPreview(actor, content_hash, reviewed_market_entry, claims['r'],
+                                         claims['exp'], claims.get('market_observation'))
 
 
 def bind_analyst_preview(secret: str | None, actor: int, recommendation: dict, preview: dict) -> dict:
@@ -184,25 +222,25 @@ def bind_analyst_preview(secret: str | None, actor: int, recommendation: dict, p
     observation = visible.pop("_market_observation", None)
     issued = int(time.time())
     market_entry = visible["entry"] if visible["order_type"] == "MARKET" else None
+    expiry = datetime.fromtimestamp(issued + PREVIEW_TOKEN_TTL_SECONDS, timezone.utc).isoformat()
+    visible['preview_expires_at'] = expiry
     if market_entry is not None:
         if observation is None:
             raise PreviewBindingError("unavailable MARKET observation")
         visible['initial_lifecycle_status'] = 'ACTIVE'
-        visible["market_review_expires_at"] = datetime.fromtimestamp(issued + PREVIEW_TOKEN_TTL_SECONDS, timezone.utc).isoformat()
-    if visible['order_type'] == 'LIMIT':
-        visible['preview_expires_at'] = datetime.fromtimestamp(issued + PREVIEW_TOKEN_TTL_SECONDS, timezone.utc).isoformat()
+        visible["market_review_expires_at"] = expiry
+    if visible['order_type'] in ('LIMIT', 'STOP_MARKET'):
         # This is the prescribed starting state after a valid LIMIT confirmation, not a row read.
         visible['initial_lifecycle_status'] = 'PENDING'
     content_hash = recommendation_content_hash(recommendation, market_entry)
-    return {
-        "preview": visible,
-        "preview_token": issue_preview_token(secret, actor, content_hash, now=issued, market_observation=observation),
-        "attempt_ref": preview_attempt_ref(actor, content_hash),
-    }
+    token = issue_preview_token(secret, actor, content_hash, now=issued, market_observation=observation)
+    return {"preview": visible, "preview_token": token, "attempt_ref": preview_command_key(token)}
 
-def preview_attempt_ref(actor_telegram_id: int, content_hash: str) -> str:
-    """One opaque command identity per actor and equivalent reviewed content, across previews."""
-    return "preview-v1-" + hashlib.sha256(f"{_PURPOSE}:{actor_telegram_id}:{content_hash}".encode()).hexdigest()
+
+def preview_attempt_ref(actor_telegram_id: int, content_hash: str, nonce: str) -> str:
+    """One stable command identity per signed issuance (not per equivalent payload)."""
+    # Keep the opaque reference's existing wire shape so prior receipts remain readable.
+    return "preview-v1-" + hashlib.sha256(f"{_PURPOSE}:{actor_telegram_id}:{content_hash}:{nonce}".encode()).hexdigest()
 
 
 def preview_command_key(token: str) -> str:

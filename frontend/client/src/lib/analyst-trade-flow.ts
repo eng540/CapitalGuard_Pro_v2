@@ -103,7 +103,7 @@ export function signedMarketReviewProblem(preview: CoreAnalystRecommendationPrev
       channels.length !== submitted.channelIds.length ||
       new Set(channels.map(x => x.id)).size !== channels.length ||
       channels.some(x => !submitted.channelIds.includes(x.id)) ||
-      (preview.notes ?? "").trim() !== (submitted.notes ?? "").trim() ||
+      (preview.notes ?? "") !== (submitted.notes ?? "") ||
       (preview.leverage_x ?? null) !== (submitted.leverage ? Number(submitted.leverage) : null)) return "TERMS";
   return null;
 }

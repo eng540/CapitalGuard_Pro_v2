@@ -8,6 +8,7 @@ published directly (no outbox) and skipped the symbol feed.
 Each entry point below runs its REAL code against the SQLite test DB and the REAL task-scoped session registry.
 A recommendation must be live (is_shadow False, in the trigger index, symbol announced) only AFTER the commit, and
 never after a rollback."""
+from tests.reviewed_creation_fixture import persist_reviewed_fixture
 import asyncio
 import inspect
 import types
@@ -111,7 +112,7 @@ async def test_rollback_never_activates_and_removes_the_hook(registry, monkeypat
     s = registry()
     svc, announced = _service(monkeypatch)
     analyst, channel = _analyst(s, 880002)
-    await svc.create_and_publish_recommendation_async(
+    await persist_reviewed_fixture(svc,
         str(analyst.telegram_user_id), s, **dict(PAYLOAD, target_channel_ids={channel.telegram_channel_id})
     )
     svc.schedule_activation_after_commit(s, 1, analyst.id)
@@ -139,8 +140,9 @@ async def test_bot_publish_handler_activates_after_handler_commit(registry, monk
     monkeypatch.setattr(ch, "safe_edit_message", fake_edit)
     monkeypatch.setattr(ch, "handle_timeout", no_timeout)
     monkeypatch.setattr(ch, "get_service", lambda ctx, name, cls: svc)
-    token = "t" * 20
-    draft = dict(PAYLOAD, token=token)
+    draft = dict(PAYLOAD, target_channel_ids={channel.telegram_channel_id})
+    ch._stage_fixed_preview(draft, analyst.telegram_user_id, {'order_type': 'LIMIT', 'entry': str(draft['entry'])})
+    token = draft['token']
 
     async def _answer(*a, **k):
         return None
@@ -162,30 +164,80 @@ async def test_bot_publish_handler_activates_after_handler_commit(registry, monk
     _assert_live(svc, announced, s, rec_id)
 
 
-async def test_tradingview_activates_after_commit_through_the_outbox(registry, monkeypatch):
+async def test_tradingview_stages_only_then_human_review_activates_once(registry, monkeypatch):
     import capitalguard.interfaces.webhook.tradingview as tv
-    from capitalguard.application.services.trade_service import TradeService
+    from capitalguard.application.services.tradingview_intake import list_pending_drafts
+    from capitalguard.interfaces.telegram import conversation_handlers as ch
 
     s = registry()
     svc, announced = _service(monkeypatch)
     analyst, channel = _analyst(s, 880004)
-    registry.remove()  # the webhook owns its own unit of work: a nested session_scope would not commit
-    monkeypatch.setattr(tv, "TRADINGVIEW_ANALYST_TELEGRAM_ID", analyst.telegram_user_id)
-    monkeypatch.setattr(tv.settings, "TV_WEBHOOK_SECRET", "s3cret", raising=False)
-    ts = TradeService(repo=MagicMock(), notifier=MagicMock(), market_data_service=MagicMock(),
-                      price_service=MagicMock(), creation_service=svc, lifecycle_service=MagicMock())
-    payload = tv.TVSignal(symbol="BTCUSDT", side="LONG", entry=Decimal("100"), sl=Decimal("95"),
-                          targets=[Decimal("110")])
-    request = types.SimpleNamespace(headers={"X-TV-Secret": "s3cret"})
-    out = await tv.tradingview_webhook(payload, request, trade_service=ts)
-    rec_id = out["id"]
-    # session_scope exited: the webhook transaction committed, so activation ran
-    assert await _drain(svc) == 1
+    registry.remove()
+    monkeypatch.setattr(tv, 'TRADINGVIEW_ANALYST_TELEGRAM_ID', analyst.telegram_user_id)
+    monkeypatch.setattr(tv.settings, 'TV_WEBHOOK_SECRET', 'isolated-test-key')
+    payload = tv.TVSignal(symbol='BTCUSDT', side='LONG', entry=Decimal('100'), sl=Decimal('95'),
+                          targets=[Decimal('110')], event_id='native-fixture-event-1')
+    request = types.SimpleNamespace(headers={'X-TV-Secret': 'isolated-test-key'})
+    receipt = await tv.tradingview_webhook(payload, request)
+    assert receipt['status'] == 'PENDING_ANALYST_REVIEW'
+    assert await tv.tradingview_webhook(payload, request) == receipt
     s2 = registry()
+    row, = list_pending_drafts(s2, analyst.id)
+    assert row.idempotency_key == receipt['draft_ref']
+    assert s2.query(Recommendation).count() == s2.query(PublicationDelivery).count() == 0
+    assert await _drain(svc) == 0
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(ch, 'independent_read_session', lambda: nullcontext(s2))
+    monkeypatch.setattr(ch, 'get_service', lambda _, name, _type: svc if name == 'creation_service' else svc.price_service)
+    monkeypatch.setattr(ch, 'handle_timeout', AsyncMock(return_value=False))
+    actor = types.SimpleNamespace(id=analyst.telegram_user_id, is_bot=False)
+    message = types.SimpleNamespace(reply_text=AsyncMock(), reply_html=AsyncMock())
+    update = types.SimpleNamespace(effective_user=actor, effective_chat=types.SimpleNamespace(type='private'),
+                                   effective_message=message, callback_query=None)
+    context = types.SimpleNamespace(args=[], user_data={})
+    open_draft = inspect.unwrap(ch.tradingview_drafts_entry)
+    other, _ = _analyst(s2, 880005)
+    await open_draft(update, context, db_session=s2, db_user=other)
+    assert 'لا توجد مسودات' in message.reply_text.await_args.args[0]
+    await open_draft(update, context, db_session=s2, db_user=analyst)
+    assert f'/tvdrafts {row.id}' in message.reply_text.await_args.args[0]
+    context.args = [str(row.id)]
+    update.effective_chat.type = 'group'
+    assert await open_draft(update, context, db_session=s2, db_user=analyst) == ch.ConversationHandler.END
+    assert not context.user_data
+    update.effective_chat.type = 'private'
+    assert await open_draft(update, context, db_session=s2, db_user=analyst) == ch.AWAITING_REVIEW
+    draft = context.user_data[ch.DRAFT_KEY]
+    assert draft['source_draft_ref'] == receipt['draft_ref']
+    card = message.reply_html.await_args
+    assert 'BTCUSDT' in card.args[0] and channel.title in card.args[0]
+    assert s2.query(Recommendation).count() == s2.query(PublicationDelivery).count() == 0
+    callback_data = next(button.callback_data for buttons in card.kwargs['reply_markup'].inline_keyboard
+                         for button in buttons if 'publish' in (button.callback_data or ''))
+    update.callback_query = types.SimpleNamespace(id='tv-review', data=callback_data, from_user=actor,
+                                                 message=message, answer=AsyncMock(), edit_message_text=AsyncMock())
+    await inspect.unwrap(ch.review_handler)(update, context, db_session=s2, db_user=analyst)
+    assert ch.DRAFT_KEY not in context.user_data
+    rec_id = s2.query(Recommendation).one().id
+    rec, recorded = await ch._save_reviewed_draft(svc, str(analyst.telegram_user_id), s2, draft)
+    assert rec.id == rec_id
+    assert await _drain(svc) == 0
+    s2.commit()
+    assert await _drain(svc) == 1
     _assert_live(svc, announced, s2, rec_id)
-    # outbox, not the legacy direct publish: one CREATE delivery row for the analyst's active channel
     assert s2.query(PublicationDelivery).filter_by(recommendation_id=rec_id).count() == 1
-    svc.notifier.post_to_channel.assert_not_called()
+    again, same = await ch._save_reviewed_draft(svc, str(analyst.telegram_user_id), s2, draft)
+    assert again.id == rec_id and same == recorded
+    ch._stage_fixed_preview(draft, analyst.telegram_user_id, {'order_type': 'LIMIT', 'entry': '100'})
+    with pytest.raises(cs.RecommendationValidationError):
+        await ch._save_reviewed_draft(svc, str(analyst.telegram_user_id), s2, draft)
+    assert s2.query(Recommendation).count() == 1
+    assert not list_pending_drafts(s2, analyst.id)
+    redelivery = await tv.tradingview_webhook(payload, request)
+    assert redelivery == {**receipt, 'status': 'CONSUMED'}
+    assert s2.query(Recommendation).count() == 1
+
 
 
 async def test_trade_service_copy_delegates_and_crash_log_is_type_only(registry, monkeypatch, caplog):
@@ -205,7 +257,8 @@ async def test_trade_service_copy_delegates_and_crash_log_is_type_only(registry,
     assert "PermissionError" in caplog.text
 
 
-async def test_bot_channel_picker_confirm_activates_after_handler_commit(registry, monkeypatch):
+async def test_bot_channel_picker_requires_new_final_review_then_activates_after_commit(registry, monkeypatch):
+    from contextlib import nullcontext
     import capitalguard.interfaces.telegram.conversation_handlers as ch
     from capitalguard.interfaces.telegram.conversation_handlers import CallbackAction, CallbackBuilder, CallbackNamespace
 
@@ -220,14 +273,15 @@ async def test_bot_channel_picker_confirm_activates_after_handler_commit(registr
         return False
     monkeypatch.setattr(ch, "safe_edit_message", fake_edit)
     monkeypatch.setattr(ch, "handle_timeout", no_timeout)
-    monkeypatch.setattr(ch, "get_service", lambda ctx, name, cls: svc)
+    monkeypatch.setattr(ch, 'independent_read_session', lambda: nullcontext(s))
+    price = types.SimpleNamespace(get_cached_price=AsyncMock(return_value=None))
+    monkeypatch.setattr(ch, 'get_service', lambda ctx, name, cls: price if name == 'price_service' else svc)
     token = "u" * 20
-
-    async def _answer(*a, **k):
-        return None
+    actor = types.SimpleNamespace(id=analyst.telegram_user_id)
+    reply = AsyncMock()
     query = types.SimpleNamespace(
-        data=CallbackBuilder.create(CallbackNamespace.RECOMMENDATION, CallbackAction.CONFIRM, token[:12]),
-        answer=_answer, from_user=types.SimpleNamespace(id=analyst.telegram_user_id),
+        data=CallbackBuilder.create(CallbackNamespace.PUBLICATION, CallbackAction.CONFIRM, token[:12]),
+        answer=AsyncMock(), from_user=actor, message=types.SimpleNamespace(reply_html=reply),
     )
     app = types.SimpleNamespace(create_task=lambda *a, **k: pytest.fail("legacy pre-commit create_task used"))
     ctx = types.SimpleNamespace(
@@ -237,7 +291,14 @@ async def test_bot_channel_picker_confirm_activates_after_handler_commit(registr
     fn = ch.channel_picker_handler
     while hasattr(fn, "__wrapped__"):
         fn = fn.__wrapped__
-    await fn(types.SimpleNamespace(callback_query=query), ctx, db_session=s, db_user=analyst)
+    update = types.SimpleNamespace(callback_query=query, effective_user=actor)
+    assert await fn(update, ctx, db_session=s, db_user=analyst) == ch.AWAITING_REVIEW
+    assert s.query(Recommendation).count() == s.query(PublicationDelivery).count() == 0
+    draft = ctx.user_data[ch.DRAFT_KEY]
+    assert draft['token'] != token and draft['target_channel_ids'] == {channel.telegram_channel_id}
+    assert 'القنوات المراجعة' in reply.await_args.args[0]
+    query.data = CallbackBuilder.create(CallbackNamespace.RECOMMENDATION, 'publish', draft['token'][:12])
+    await inspect.unwrap(ch.review_handler)(update, ctx, db_session=s, db_user=analyst)
     rec_id = s.query(Recommendation).one().id
     assert await _drain(svc) == 0
     s.commit()
@@ -251,7 +312,7 @@ async def test_savepoint_rollback_does_not_cancel_the_activation(registry, monke
     s = registry()
     svc, announced = _service(monkeypatch)
     analyst, channel = _analyst(s, 880007)
-    await svc.create_and_publish_recommendation_async(
+    await persist_reviewed_fixture(svc,
         str(analyst.telegram_user_id), s, **dict(PAYLOAD, target_channel_ids={channel.telegram_channel_id})
     )
     rec_id = s.query(Recommendation).one().id
@@ -268,7 +329,7 @@ async def test_savepoint_release_is_not_the_commit_for_handoff(registry, monkeyp
     s = registry()
     svc, announced = _service(monkeypatch)
     analyst, _ = _analyst(s, 880008)
-    entity, _ = await svc.create_and_publish_recommendation_async(str(analyst.telegram_user_id), s, **PAYLOAD)
+    entity, _ = await persist_reviewed_fixture(svc, str(analyst.telegram_user_id), s, **PAYLOAD)
     svc.schedule_activation_after_commit(s, entity.id, analyst.id)
     with s.begin_nested():
         pass
@@ -285,7 +346,7 @@ async def test_rolled_back_enclosing_savepoint_discards_handoff(registry, monkey
     s.connection().exec_driver_sql('BEGIN')  # pin SQLite's real outer transaction
     enclosing = s.begin_nested()
     with s.begin_nested():
-        entity, _ = await svc.create_and_publish_recommendation_async(str(analyst.telegram_user_id), s, **PAYLOAD)
+        entity, _ = await persist_reviewed_fixture(svc, str(analyst.telegram_user_id), s, **PAYLOAD)
         svc.schedule_activation_after_commit(s, entity.id, analyst.id)
     enclosing.rollback()
     s.commit()
@@ -355,8 +416,11 @@ async def test_paper_breakout_review_never_delivers_to_active_channels(registry,
         draft = {**tsh.seed_draft_from_preview(preview), 'token': token}
     # Exact refusal when the old callback supplies its automatic channel selection.
     with pytest.raises(cs.RecommendationValidationError, match='cannot publish to channels'):
-        await service.create_and_publish_recommendation_async(str(analyst.telegram_user_id), session,
+        await persist_reviewed_fixture(service, str(analyst.telegram_user_id), session,
             target_channel_ids={channel.telegram_channel_id}, **draft)
+    draft['target_channel_ids'] = set()
+    ch._stage_fixed_preview(draft, analyst.telegram_user_id, {'order_type': 'BREAKOUT', 'entry': str(draft['entry'])})
+    token = draft['token']
     state = {ch.DRAFT_KEY: draft}
     if preselected:
         state[ch.CHANNEL_PICKER_KEY] = {channel.telegram_channel_id}
@@ -401,18 +465,20 @@ async def test_paper_review_has_save_without_channel_picker():
 async def test_publish_now_validation_maps_to_arabic_and_safe_log(monkeypatch, caplog, message, code, visible):
     from capitalguard.interfaces.telegram import conversation_handlers as ch
 
-    token = 'v' * 20
+    draft = dict(PAYLOAD, order_type='BREAKOUT', target_channel_ids=set())
+    ch._stage_fixed_preview(draft, 880006, {'order_type': 'BREAKOUT', 'entry': str(draft['entry'])})
+    token = draft['token']
     query = types.SimpleNamespace(
         data=ch.CallbackBuilder.create(ch.CallbackNamespace.RECOMMENDATION, 'publish', token[:12]),
         answer=AsyncMock(), from_user=types.SimpleNamespace(id=880006),
     )
     svc = MagicMock(native_spot_sequence_only=True)
-    svc.create_and_publish_recommendation_async = AsyncMock(side_effect=cs.RecommendationValidationError(message))
+    monkeypatch.setattr(ch, '_save_reviewed_draft', AsyncMock(side_effect=cs.RecommendationValidationError(message)))
     edit = AsyncMock()
     monkeypatch.setattr(ch, 'get_service', lambda *a: svc)
     monkeypatch.setattr(ch, 'handle_timeout', AsyncMock(return_value=False))
     monkeypatch.setattr(ch, 'safe_edit_message', edit)
-    state = {ch.DRAFT_KEY: dict(PAYLOAD, order_type='BREAKOUT', token=token)}
+    state = {ch.DRAFT_KEY: draft}
     await inspect.unwrap(ch.review_handler)(types.SimpleNamespace(callback_query=query),
         types.SimpleNamespace(user_data=state), db_session=MagicMock(), db_user=types.SimpleNamespace(id=1))
     shown = edit.await_args.kwargs['text']
@@ -443,9 +509,11 @@ async def test_paper_commit_and_arm_never_wait_on_a_hung_notification(registry, 
         return True
 
     monkeypatch.setattr(ch, 'safe_edit_message', hanging_edit)
-    token = 'q' * 20
-    draft = dict(PAYLOAD, market='Spot', order_type='BREAKOUT', token=token,
+    draft = dict(PAYLOAD, market='Spot', order_type='BREAKOUT',
                  input_mode='text_signal', targets=[{'price': Decimal('110'), 'close_percent': 50}])
+    draft['target_channel_ids'] = set()
+    ch._stage_fixed_preview(draft, analyst.telegram_user_id, {'order_type': 'BREAKOUT', 'entry': str(draft['entry'])})
+    token = draft['token']
     query = types.SimpleNamespace(
         data=ch.CallbackBuilder.create(ch.CallbackNamespace.RECOMMENDATION, 'publish', token[:12]),
         answer=AsyncMock(), from_user=types.SimpleNamespace(id=analyst.telegram_user_id),
@@ -470,7 +538,6 @@ async def test_tradingview_numeric_market_is_explicitly_rejected_before_any_effe
     from fastapi import HTTPException
     from capitalguard.infrastructure.db.models import RecommendationEvent
     import capitalguard.interfaces.webhook.tradingview as tv
-    from capitalguard.application.services.trade_service import TradeService
 
     s = registry()
     svc, announced = _service(monkeypatch)
@@ -480,13 +547,11 @@ async def test_tradingview_numeric_market_is_explicitly_rejected_before_any_effe
     monkeypatch.setattr(tv.settings, 'TV_WEBHOOK_SECRET', 'isolated-webhook-fixture', raising=False)
     svc.price_service.get_cached_price.return_value = None
     svc.schedule_activation_after_commit = MagicMock()
-    ts = TradeService(repo=MagicMock(), notifier=MagicMock(), market_data_service=MagicMock(),
-                      price_service=MagicMock(), creation_service=svc, lifecycle_service=MagicMock())
     payload = tv.TVSignal(symbol='BTCUSDT', side='LONG', entry=Decimal('100'), sl=Decimal('95'),
                           targets=[Decimal('110')], order_type='MARKET')
     request = types.SimpleNamespace(headers={'X-TV-Secret':'isolated-webhook-fixture'})
-    with pytest.raises(HTTPException, match='signed.*MARKET|MARKET.*signed') as exc:
-        await tv.tradingview_webhook(payload, request, trade_service=ts)
+    with pytest.raises(HTTPException, match='TradingView drafts require') as exc:
+        await tv.tradingview_webhook(payload, request)
     assert exc.value.status_code == 400
     s = registry()
     assert not s.query(Recommendation).count()
@@ -494,3 +559,69 @@ async def test_tradingview_numeric_market_is_explicitly_rejected_before_any_effe
     assert not s.query(PublicationDelivery).count()
     svc.schedule_activation_after_commit.assert_not_called()
     announced.assert_not_awaited()
+
+
+@pytest.mark.parametrize(('field','value','message'), [
+    ('symbol', '   ', 'symbol'),
+    ('targets', [], 'At least one target'),
+])
+async def test_tradingview_requires_symbol_and_targets_before_any_draft(registry, monkeypatch, field, value, message):
+    from fastapi import HTTPException
+    from capitalguard.infrastructure.db.models import WebCommandAudit
+    import capitalguard.interfaces.webhook.tradingview as tv
+
+    s = registry()
+    analyst, _ = _analyst(s, 880109)
+    monkeypatch.setattr(tv, 'TRADINGVIEW_ANALYST_TELEGRAM_ID', analyst.telegram_user_id)
+    monkeypatch.setattr(tv.settings, 'TV_WEBHOOK_SECRET', 'isolated-test-key')
+    fields = dict(symbol='BTCUSDT', side='LONG', entry=Decimal('100'), sl=Decimal('95'), targets=[Decimal('110')])
+    fields[field] = value
+    request = types.SimpleNamespace(headers={'X-TV-Secret': 'isolated-test-key'})
+    with pytest.raises(HTTPException) as denied:
+        await tv.tradingview_webhook(tv.TVSignal(**fields), request)
+    assert denied.value.status_code == 400 and message in denied.value.detail
+    assert not s.query(WebCommandAudit).count()
+    assert not s.query(Recommendation).count() and not s.query(PublicationDelivery).count()
+
+
+async def test_tradingview_wire_size_limit_preserves_exact_accepted_notes(registry, monkeypatch):
+    import json
+    import httpx
+    from fastapi import FastAPI
+    from capitalguard.infrastructure.db.models import WebCommandAudit
+    from capitalguard.application.services.tradingview_intake import list_pending_drafts
+    import capitalguard.interfaces.webhook.tradingview as tv
+
+    s = registry()
+    analyst, _ = _analyst(s, 880110)
+    analyst_id = analyst.id
+    registry.remove()
+    monkeypatch.setattr(tv, 'TRADINGVIEW_ANALYST_TELEGRAM_ID', analyst.telegram_user_id)
+    monkeypatch.setattr(tv.settings, 'TV_WEBHOOK_SECRET', 'isolated-test-key')
+    app = FastAPI()
+    app.include_router(tv.router)
+    fields = dict(symbol='BTCUSDT', side='LONG', entry=100, sl=95, targets=[110], notes='')
+
+    def encode(data):
+        return json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+
+    remaining = tv.TV_MAX_BODY_BYTES - len(encode(fields)) - 2
+    notes = ' ' + '📝' * (remaining // 4) + 'x' * (remaining % 4) + ' '
+    exact = encode({**fields, 'notes': notes})
+    assert len(exact) == 40_960 and len(exact.decode('utf-8')) < len(exact)
+
+    async def chunks(data):
+        for offset in range(0, len(data), 3_000):
+            yield data[offset:offset + 3_000]
+
+    headers = {'X-TV-Secret': 'isolated-test-key', 'Content-Type': 'application/json'}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='https://synthetic.invalid') as client:
+        out = await client.post('/webhook/tradingview', content=chunks(exact + b' '), headers=headers)
+        assert out.status_code == 413 and '40960 bytes' in out.json()['detail']
+        assert registry().query(WebCommandAudit).count() == 0
+        out = await client.post('/webhook/tradingview', content=chunks(exact), headers=headers)
+        assert out.status_code == 200 and out.json()['status'] == 'PENDING_ANALYST_REVIEW'
+    checked = registry()
+    row, = list_pending_drafts(checked, analyst_id)
+    assert row.response_json['terms']['notes'] == notes
+    assert checked.query(Recommendation).count() == checked.query(PublicationDelivery).count() == 0

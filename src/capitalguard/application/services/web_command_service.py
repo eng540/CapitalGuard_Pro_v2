@@ -1219,14 +1219,15 @@ class WebCommandService:
         reviewed_market_entry: str | None = None,
         preview_token: str | None = None,
         creation_surface: str = "web",
+        telegram_plan_review: dict | None = None,
     ) -> dict:
-        """Persist a reviewed order once across equivalent previews and retries."""
+        """Persist a signed preview issuance once, even across request retries."""
         if creation_surface not in ("web", "telegram"):
             raise WebCommandError("Unsupported analyst confirmation surface.")
         actor = self.require_analyst(session, actor_telegram_id)
         from capitalguard.domain.preview_binding import (
             PreviewBindingError, exact_price_delta, market_outside_review_message, market_review_terms, price_in_market_review_band,
-            preview_attempt_ref, recommendation_content_hash, verify_preview_token,
+            verify_recommendation_preview,
         )
         from capitalguard.config import settings as _settings
 
@@ -1245,13 +1246,18 @@ class WebCommandService:
             raise WebCommandError("Unexpected venue review for this order type. Nothing was saved.")
         signing_key = _settings.API_KEY or _settings.TELEGRAM_BOT_TOKEN
         try:
-            content_hash = recommendation_content_hash(recommendation, reviewed_market_entry)
-            verify_preview_token(signing_key, preview_token, actor_telegram_id, content_hash, allow_expired=True)
-        except PreviewBindingError as exc:
+            proof = verify_recommendation_preview(signing_key, preview_token, actor_telegram_id,
+                                                  recommendation, reviewed_market_entry)
+        except (KeyError, TypeError, ValueError, ArithmeticError) as exc:
             raise WebCommandError("Preview binding invalid: re-preview the exact values before confirming. Nothing was saved.") from exc
-        idempotency_key = preview_attempt_ref(actor_telegram_id, content_hash)
+        idempotency_key = proof.attempt_ref
 
         normalized_channels = sorted({int(channel_id) for channel_id in recommendation.get("target_channel_ids", set())})
+        if not normalized_channels:
+            paper_mode = (str(recommendation['order_type']).strip().upper() == 'BREAKOUT'
+                          and getattr(creation_service, 'native_spot_sequence_only', False) is True)
+            if not paper_mode:
+                raise WebCommandError('❌ لم يتم اختيار أي قنوات. لم تُحفظ توصية.')
         fingerprint_payload = {
             "asset": str(recommendation["asset"]).strip().upper(),
             "side": str(recommendation["side"]).upper(),
@@ -1269,14 +1275,14 @@ class WebCommandService:
             "target_channel_ids": normalized_channels,
         }
         request_hash = self._fingerprint(self.CREATE_ANALYST_RECOMMENDATION, actor_telegram_id,
-                                         "RECOMMENDATION_CREATE", 0, {"reviewed_content": content_hash})
+                                         "RECOMMENDATION_CREATE", 0, {"reviewed_content": proof.content_hash})
         existing = self._replay_or_reject(session, idempotency_key=idempotency_key, request_hash=request_hash)
         if existing is not None:
             if is_market:
                 raise WebMarketPreviewAlreadyUsed("This MARKET preview was already used. Read the prior outcome; nothing was saved again.")
             return existing
         try:
-            claims = verify_preview_token(signing_key, preview_token, actor_telegram_id, content_hash)
+            proof.require_current()
         except PreviewBindingError as exc:
             raise WebCommandError("Preview binding invalid: re-preview the exact values before confirming. Nothing was saved.") from exc
 
@@ -1292,6 +1298,17 @@ class WebCommandService:
                 if is_market:
                     raise WebMarketPreviewAlreadyUsed("This MARKET preview was already used. Read the prior outcome; nothing was saved again.")
                 return existing
+
+        source_draft = None
+        draft_ref = recommendation.get('source_draft_ref')
+        if draft_ref is not None:
+            if creation_surface != 'telegram' or not isinstance(draft_ref, str) or not re.fullmatch(r'tv-draft-[a-f0-9]{64}', draft_ref):
+                raise WebCommandError('Invalid recommendation draft context.')
+            from capitalguard.application.services.tradingview_intake import TradingViewDraftError, claim_reviewed_draft
+            try:
+                source_draft = claim_reviewed_draft(session, actor.id, draft_ref)
+            except TradingViewDraftError as exc:
+                raise WebCommandError(str(exc)) from exc
 
         canonical = {
             "asset": fingerprint_payload["asset"],
@@ -1312,7 +1329,7 @@ class WebCommandService:
             market = {'SPOT': 'Spot', 'FUTURES': 'Futures'}.get(canonical['market'].strip().upper())
             if market not in ('Spot', 'Futures'):
                 raise WebCommandError('Invalid MARKET venue.')
-            signed_observation = claims.get('market_observation')
+            signed_observation = proof.market_observation
             reviewed_entry = Decimal(reviewed_market_entry)
             try:
                 pct, lower, upper, _ = market_review_terms(recommendation.get('market_slippage_pct'), reviewed_entry,
@@ -1365,12 +1382,17 @@ class WebCommandService:
         rec, report = await creation_service.create_and_publish_recommendation_async(
             user_id=str(actor_telegram_id),
             db_session=session,
-            **({"_web_venue_market_quote": venue_market_quote, "_web_market_confirmation_quote": market_confirmation_quote,
-                "_signed_market_preview_token": preview_token} if venue_market_quote is not None else {}),
+            _review_proof=proof,
+            **({"_web_venue_market_quote": venue_market_quote, "_web_market_confirmation_quote": market_confirmation_quote}
+               if venue_market_quote is not None else {}),
+            **({"_telegram_plan_review": telegram_plan_review} if creation_surface == 'telegram' and telegram_plan_review is not None else {}),
             **recommendation,
         )
         if rec is None:
             raise WebCommandError("Recommendation was not created")
+        if source_draft is not None:
+            from capitalguard.application.services.tradingview_intake import mark_draft_consumed
+            mark_draft_consumed(source_draft, rec.id)
         # P1: the row is saved as a shadow; activate it (flip, trigger index, symbol feed) once this unit of work commits.
         creation_service.schedule_activation_after_commit(
             session, rec.id, actor.id, set(recommendation.get("target_channel_ids") or ()) or None

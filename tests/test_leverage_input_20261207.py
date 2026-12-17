@@ -6,6 +6,7 @@ Futures only, the card header reads the stored field first (notes stay a legacy 
 leverage feeds a labeled margin-return view beside the canonical unlevered price return. No guessing:
 an unclear value is rejected or left empty, never adjusted.
 """
+from tests.reviewed_creation_fixture import persist_reviewed_fixture
 import asyncio
 import inspect
 import types
@@ -132,7 +133,7 @@ def test_creation_stores_leverage_on_futures(registry, monkeypatch):
     s = registry()
     svc, _ = _service(monkeypatch)
     analyst, _ch = _analyst(s, 880201)
-    asyncio.run(svc.create_and_publish_recommendation_async(
+    asyncio.run(persist_reviewed_fixture(svc,
         str(analyst.telegram_user_id), s, **dict(PAYLOAD, leverage_x=20)))
     assert s.query(Recommendation).one().leverage_x == 20
 
@@ -141,7 +142,7 @@ def test_creation_without_leverage_stays_null(registry, monkeypatch):
     s = registry()
     svc, _ = _service(monkeypatch)
     analyst, _ch = _analyst(s, 880202)
-    asyncio.run(svc.create_and_publish_recommendation_async(str(analyst.telegram_user_id), s, **PAYLOAD))
+    asyncio.run(persist_reviewed_fixture(svc, str(analyst.telegram_user_id), s, **PAYLOAD))
     assert s.query(Recommendation).one().leverage_x is None
 
 
@@ -150,7 +151,7 @@ def test_creation_refuses_leverage_on_spot(registry, monkeypatch):
     svc, _ = _service(monkeypatch)
     analyst, _ch = _analyst(s, 880203)
     with pytest.raises(RecommendationValidationError):
-        asyncio.run(svc.create_and_publish_recommendation_async(
+        asyncio.run(persist_reviewed_fixture(svc,
             str(analyst.telegram_user_id), s, **dict(PAYLOAD, market="Spot", leverage_x=10)))
     assert s.query(Recommendation).count() == 0
 
@@ -160,7 +161,7 @@ def test_creation_refuses_unclear_leverage(registry, monkeypatch):
     svc, _ = _service(monkeypatch)
     analyst, _ch = _analyst(s, 880204)
     with pytest.raises(RecommendationValidationError):
-        asyncio.run(svc.create_and_publish_recommendation_async(
+        asyncio.run(persist_reviewed_fixture(svc,
             str(analyst.telegram_user_id), s, **dict(PAYLOAD, leverage_x=126)))
     assert s.query(Recommendation).count() == 0
 
@@ -202,7 +203,7 @@ def test_tracked_trade_inherits_source_leverage(registry, monkeypatch):
     # the borrowed helper's trigger mock reads .market, which UserTrade does not have; use a neutral one
     svc.alert_service.build_trigger_data_from_orm = lambda rec: {"asset": rec.asset, "id": rec.id}
     analyst, _ch = _analyst(s, 880207)
-    asyncio.run(svc.create_and_publish_recommendation_async(
+    asyncio.run(persist_reviewed_fixture(svc,
         str(analyst.telegram_user_id), s, **dict(PAYLOAD, leverage_x=15)))
     rec = s.query(Recommendation).one()
 

@@ -83,6 +83,9 @@ async def test_private_button_same_app_signed_preview_then_one_paper_save(factor
         with factory() as session:
             rec = session.query(Recommendation).one()
             assert rec.native_order_kind == 'BREAKOUT' and is_native_spot_paper_revision(rec.native_acceptance_revision)
+            from capitalguard.application.services.publication_outbox_service import PublicationOutboxService
+            outbox = PublicationOutboxService(RecommendationRepository(), notifier)
+            assert outbox.enqueue_create_deliveries(session, rec.id, [-100123], wake_worker=False) == []
             assert all(session.query(model).count() == 0 for model in (PublicationDelivery, PublishedMessage, UserTrade))
     service.schedule_activation_after_commit.assert_called_once()
     assert not notifier.mock_calls

@@ -43,7 +43,7 @@ const analystRecommendationInput = z.object({
   marketSlippagePct: z.string().regex(/^[0-9]{1,2}(?:\.[0-9]{1,6})?$/).optional(),
   stopLoss: z.number().positive(),
   targetsRaw: z.string().trim().min(1).max(1_000),
-  notes: z.string().trim().max(2_000).optional(),
+  notes: z.string().max(2_000).optional(),
   leverage: z.string().trim().max(16).optional(),
   channelIds: z.array(z.number().int()).max(20),
 }).superRefine((value, ctx) => {

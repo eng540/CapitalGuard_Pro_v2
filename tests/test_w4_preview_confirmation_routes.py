@@ -40,15 +40,41 @@ async def test_fresh_confirm_needs_the_exact_preview_and_retries_only_save_once(
         assert saved == replay
         fresh = (await client.post("/api/webapp/recommendations/preview", json={**order, "market": "FUTURES"})).json()
         assert fresh["preview_token"] != preview["preview_token"]
-        assert fresh["attempt_ref"] == preview["attempt_ref"]
+        assert fresh["attempt_ref"] != preview["attempt_ref"]
         fresh_replay = (await client.post("/api/webapp/recommendations/confirm", json={**order, "market": "FUTURES", "preview_token": fresh["preview_token"]})).json()
-        assert fresh_replay == saved
+        assert fresh_replay['ok'] and fresh_replay['public_ref'] != saved['public_ref']
         recovered = (await client.post("/api/webapp/recommendations/attempt", json={"actor_telegram_id": actor.telegram_user_id, "attempt_ref": fresh["attempt_ref"]})).json()
-        assert recovered == {"ok": True, "state": "SAVED", "confirmation": saved}
+        assert recovered == {"ok": True, "state": "SAVED", "confirmation": fresh_replay}
         other_actor, _ = _analyst_and_channel(db_session, actor.telegram_user_id + 1)
         other = (await client.post("/api/webapp/recommendations/attempt", json={"actor_telegram_id": other_actor.telegram_user_id, "attempt_ref": fresh["attempt_ref"]})).json()
         assert other == {"ok": True, "state": "NOT_RECORDED"}
-        assert db_session.query(Recommendation).count() == db_session.query(PublicationDelivery).count() == 1
+        assert db_session.query(Recommendation).count() == db_session.query(PublicationDelivery).count() == 2
+
+
+@pytest.mark.asyncio
+async def test_normal_channel_admission_and_server_owned_paper_mode(db_session, monkeypatch):
+    from capitalguard.infrastructure.db.models import WebCommandAudit
+
+    actor, _ = _analyst_and_channel(db_session, 874193)
+    monkeypatch.setattr(webapp.settings, 'API_KEY', 'isolated-test-key')
+    monkeypatch.setattr(webapp, 'session_scope', lambda: nullcontext(db_session))
+    app = FastAPI()
+    app.include_router(webapp.router)
+    app.state.services = {'creation_service': _creation_service(with_outbox=True)}
+    order = dict(actor_telegram_id=actor.telegram_user_id, asset='BTCUSDT', market='Spot', side='LONG',
+                 order_type='LIMIT', entry=100, stop_loss=95, targets_raw='110@100', channel_ids=[])
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='https://synthetic.invalid',
+                                 headers={'Authorization': 'Bearer isolated-test-key'}) as client:
+        path = '/api/webapp/recommendations'
+        preview = (await client.post(path + '/preview', json=order)).json()
+        assert preview['ok'] and preview['preview']['publication']['eligible_channel_count'] == 0
+        approved_order = {**order, 'preview_token': preview['preview_token']}
+        rejected = (await client.post(path + '/confirm', json=approved_order)).json()
+        assert not rejected['ok'] and 'لم يتم اختيار أي قنوات' in rejected['error']['message']
+        for action, terms in (('preview', order), ('confirm', approved_order)):
+            rejected = (await client.post(path + '/' + action, json={**terms, 'paper_only': True})).json()
+            assert not rejected['ok'] and 'يحدده النظام' in rejected['error']['message']
+    assert all(db_session.query(table).count() == 0 for table in (Recommendation, PublicationDelivery, WebCommandAudit))
 
 
 @pytest.mark.asyncio

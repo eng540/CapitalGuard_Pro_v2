@@ -96,6 +96,7 @@ class WebAppSignal(BaseModel):
     notes: Optional[str] = None
     leverage: Optional[str] = None  # no silent default: Futures only, explicit integer 1..125, else none
     channel_ids: List[int] = []
+    paper_only: bool | None = None  # Input claim is explicitly refused; Core decides the mode.
 
 
 class AnalystRecommendationConfirm(WebAppSignal):
@@ -789,6 +790,8 @@ def _web_leverage_x(payload) -> Optional[int]:
 
 def _web_recommendation_from_payload(payload: WebAppSignal) -> dict:
     """Convert either Web create payload into the one canonical command payload."""
+    if 'paper_only' in payload.model_fields_set:
+        raise RecommendationValidationError('لا يمكن تحديد الوضع الورقي من الطلب؛ يحدده النظام من نوع المسار.')
     targets = _submitted_web_targets(payload.targets_raw)
     band = getattr(payload, "market_entry_band", None)
     return {
@@ -799,7 +802,7 @@ def _web_recommendation_from_payload(payload: WebAppSignal) -> dict:
         "entry": Decimal(str(payload.entry)),
         "stop_loss": Decimal(str(payload.stop_loss)),
         "targets": targets,
-        "notes": (payload.notes or '').strip(),
+        "notes": payload.notes or '',
         **({"market_entry_band": band.model_dump()} if band else {}),
         **({"market_slippage_pct": value} if (value := getattr(payload, "market_slippage_pct", None)) is not None else {}),
         **({"leverage_x": _lx} if (_lx := _web_leverage_x(payload)) is not None else {}),

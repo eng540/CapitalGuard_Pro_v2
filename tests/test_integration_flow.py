@@ -4,6 +4,7 @@ High-level integration tests that simulate real user workflows.
 This is the core of our new "Safety Net".
 """
 
+from tests.reviewed_creation_fixture import persist_reviewed_fixture
 import pytest
 from decimal import Decimal
 
@@ -64,7 +65,7 @@ async def test_analyst_promotion_and_rec_creation_flow(db_session, trade_service
     
     # 5. ASSERT: This call must succeed and not raise a ValueError.
     try:
-        created_rec, report = await trade_service.create_and_publish_recommendation_async(
+        created_rec, report = await persist_reviewed_fixture(trade_service,
             user_id=str(promoted_user.telegram_user_id),
             db_session=db_session,
             **rec_data
@@ -85,7 +86,7 @@ async def test_duplicate_trade_tracking_prevention(db_session, trade_service: Tr
     """
     # 1. Setup: Create a user and a source recommendation
     user_repo = UserRepository(db_session)
-    analyst = user_repo.find_or_create(telegram_id=111, first_name="Analyst", user_type=UserType.ANALYST)
+    analyst = user_repo.find_or_create(telegram_id=111, first_name="Analyst", user_type=UserType.ANALYST, is_active=True)
     trader = user_repo.find_or_create(telegram_id=222, first_name="Trader")
     db_session.commit()
 
@@ -94,7 +95,7 @@ async def test_duplicate_trade_tracking_prevention(db_session, trade_service: Tr
         "entry": Decimal("3000"), "stop_loss": Decimal("3100"),
         "targets": [{"price": Decimal("2900"), "close_percent": 100.0}]
     }
-    source_rec, _ = await trade_service.create_and_publish_recommendation_async(
+    source_rec, _ = await persist_reviewed_fixture(trade_service,
         user_id=str(analyst.telegram_user_id), db_session=db_session, **rec_data
     )
     db_session.commit()
@@ -190,7 +191,7 @@ async def test_direct_input_log_creates_watchlist_and_source_type(db_session, tr
 
 async def test_tracking_sets_source_identity_and_initial_event(db_session, trade_service: TradeService):
     user_repo = UserRepository(db_session)
-    analyst = user_repo.find_or_create(telegram_id=5111, first_name="Analyst", user_type=UserType.ANALYST)
+    analyst = user_repo.find_or_create(telegram_id=5111, first_name="Analyst", user_type=UserType.ANALYST, is_active=True)
     trader = user_repo.find_or_create(telegram_id=5222, first_name="Trader")
     db_session.commit()
 
@@ -199,7 +200,7 @@ async def test_tracking_sets_source_identity_and_initial_event(db_session, trade
         "entry": Decimal("60000"), "stop_loss": Decimal("59000"),
         "targets": [{"price": Decimal("61000"), "close_percent": 100.0}],
     }
-    source_rec, _ = await trade_service.create_and_publish_recommendation_async(
+    source_rec, _ = await persist_reviewed_fixture(trade_service,
         user_id=str(analyst.telegram_user_id), db_session=db_session, **rec_data
     )
     db_session.commit()
@@ -224,7 +225,7 @@ async def test_tracking_sets_source_identity_and_initial_event(db_session, trade
 
 async def test_source_manual_close_mirrors_to_open_tracked_trade(db_session, trade_service: TradeService):
     user_repo = UserRepository(db_session)
-    analyst = user_repo.find_or_create(telegram_id=5333, first_name="Analyst", user_type=UserType.ANALYST)
+    analyst = user_repo.find_or_create(telegram_id=5333, first_name="Analyst", user_type=UserType.ANALYST, is_active=True)
     trader = user_repo.find_or_create(telegram_id=5444, first_name="Trader")
     db_session.commit()
 
@@ -233,7 +234,7 @@ async def test_source_manual_close_mirrors_to_open_tracked_trade(db_session, tra
         "entry": Decimal("3000"), "stop_loss": Decimal("2900"),
         "targets": [{"price": Decimal("3200"), "close_percent": 100.0}],
     }
-    source_rec, _ = await trade_service.create_and_publish_recommendation_async(
+    source_rec, _ = await persist_reviewed_fixture(trade_service,
         user_id=str(analyst.telegram_user_id), db_session=db_session, **rec_data
     )
     db_session.commit()

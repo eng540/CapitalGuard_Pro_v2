@@ -23,7 +23,7 @@ COMMON = {'commands': 'دليل الأوامر', 'audit_text': 'قراءة نص 
           'historical_channels': 'القنوات التاريخية', 'historical_forward_status': 'حالة الدفعة الحالية'}
 ANALYST = {'newrec': 'إنشاء توصية', 'rec': 'إدخال سريع', 'editor': 'إدخال نصي', 'pending': 'التوصيات المعلقة',
            'channels': 'قنواتي', 'link_channel': 'ربط قناة', 'unlink_channel': 'فك ربط قناة',
-           'analyst_profile': 'ملف المحلل'}
+           'analyst_profile': 'ملف المحلل', 'tvdrafts': 'مسودات TradingView بانتظار المراجعة'}
 HISTORICAL = {'historical_forward_start': 'فتح دفعة تاريخية', 'historical_forward_one': 'استقبال رسالة واحدة',
               'historical_forward_finish': 'معاينة الدفعة في سياقها', 'historical_forward_cancel': 'إلغاء الدفعة في سياقها'}
 ADMIN = {'admin': 'لوحة الإدارة', 'grantaccess': 'منح الوصول', 'revokeaccess': 'سحب الوصول',

@@ -1,4 +1,5 @@
 """Private ASGI proof only, no application startup or network."""
+from tests.reviewed_creation_fixture import persist_reviewed_fixture
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
@@ -246,7 +247,7 @@ async def test_existing_web_endpoints_require_signed_venue_and_reject_numeric_ma
     from tests.test_p1_unified_activation_20261206 import _service, _analyst
     session=registry()
     svc, announced = _service(monkeypatch)
-    actor, _ = _analyst(session)
+    actor, channel = _analyst(session)
     now=datetime.now(timezone.utc)
     symbol='ETHUSDT' if case=='wrong_pair' else 'BTCUSDT'
     market='Futures' if case=='wrong_market' else 'Spot'
@@ -264,7 +265,7 @@ async def test_existing_web_endpoints_require_signed_venue_and_reject_numeric_ma
     _bind(monkeypatch)
     body=dict(asset='BTCUSDT',market='SPOT',side='LONG',order_type='MARKET',entry=0,
               stop_loss=95, targets_raw='115@100', idempotency_key='old-numeric-fixture-12345',
-              reviewed_market_entry='104', market_slippage_pct='0.10')
+              reviewed_market_entry='104', market_slippage_pct='0.10', channel_ids=[channel.telegram_channel_id])
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='https://synthetic.invalid') as client:
         if not path.endswith('/preview') and case != 'unauthenticated':
             svc.alert_service.observed_card_quote.return_value=CardObservedQuote('BTCUSDT','Spot','BINANCE_WS',Decimal('104'),now)
@@ -319,7 +320,7 @@ async def test_actual_creator_uses_timed_quote_or_never_allocates(monkeypatch,ca
         market_observation={'source':quote.source,'observed_at':quote.observed_at.isoformat(),'band':{'min':'103.896','max':'104.104'}, 'slippage_pct':'0.10'})
     proof={'_web_venue_market_quote':quote,'_web_market_confirmation_quote':quote,'_signed_market_preview_token':token}
     if case=='fresh':
-        await fixture.creator.create_and_publish_recommendation_async(str(fixture.actor.id),fixture.db,
+        await persist_reviewed_fixture(fixture.creator, str(fixture.actor.id),fixture.db,
                     **proof,**rec_args)
         assert fixture.db.add.call_args_list[0].args[0].entry==Decimal('104')
         event=event_data(fixture)
@@ -327,7 +328,7 @@ async def test_actual_creator_uses_timed_quote_or_never_allocates(monkeypatch,ca
         assert event['execution_evidence'] is False
     else:
         with pytest.raises(core.RecommendationValidationError):
-            await fixture.creator.create_and_publish_recommendation_async(str(fixture.actor.id),fixture.db,
+            await persist_reviewed_fixture(fixture.creator, str(fixture.actor.id),fixture.db,
                         **proof,**rec_args)
         fixture.db.add.assert_not_called()
     fixture.price.get_cached_price.assert_not_awaited()
@@ -341,8 +342,9 @@ async def test_web_market_runs_through_the_real_admission_creator_and_idempotenc
     session = registry()
     svc, announced = _service(monkeypatch)
     route = WebCommandService()
-    actor, _ = _analyst(session)
-    recommendation = dict(PAYLOAD, market='Spot', order_type='MARKET', entry=Decimal('0'))
+    actor, channel = _analyst(session)
+    recommendation = dict(PAYLOAD, market='Spot', order_type='MARKET', entry=Decimal('0'),
+                          target_channel_ids={channel.telegram_channel_id})
     quote = CardObservedQuote('BTCUSDT','Spot','BINANCE_WS',Decimal('104'),datetime.now(timezone.utc))
     from capitalguard.config import settings as _settings
     monkeypatch.setattr(_settings, "API_KEY", "test-preview-binding-key")
@@ -399,7 +401,7 @@ async def test_reviewed_market_basis_is_checked_before_any_create(monkeypatch, a
     from tests.test_p1_unified_activation_20261206 import _service, _analyst
     session=registry()
     svc, announced=_service(monkeypatch)
-    analyst,_=_analyst(session)
+    analyst,channel=_analyst(session)
     now=datetime.now(timezone.utc)
     current=[CardObservedQuote('BTCUSDT','Spot','BINANCE_WS',Decimal('100'),now-timedelta(seconds=1))]
     svc.alert_service.observed_card_quote=Mock(side_effect=lambda *_:current[0])
@@ -408,7 +410,8 @@ async def test_reviewed_market_basis_is_checked_before_any_create(monkeypatch, a
     monkeypatch.setattr(webapp,'session_scope',lambda:nullcontext(session))
     _bind(monkeypatch)
     order=dict(asset='BTCUSDT',market='SPOT',side='LONG',order_type='MARKET',entry=0,
-               stop_loss=90, targets_raw='120@100', idempotency_key='market-review-move-fixture', market_slippage_pct='0.10')
+               stop_loss=90, targets_raw='120@100', idempotency_key='market-review-move-fixture', market_slippage_pct='0.10',
+               channel_ids=[channel.telegram_channel_id])
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='https://synthetic.invalid') as client:
         pre=(await client.post('/api/webapp/recommendations/preview',json=order)).json()
         price=pre['preview']['entry']
@@ -449,7 +452,7 @@ async def test_small_exact_venue_price_review_matches_database(monkeypatch, app,
     from tests.test_p1_unified_activation_20261206 import _service, _analyst
     session=registry()
     svc,_=_service(monkeypatch)
-    actor,_=_analyst(session)
+    actor,channel=_analyst(session)
     exact='0.00012345'
     quote=CardObservedQuote('BTCUSDT','Spot','BINANCE_WS',Decimal(exact),datetime.now(timezone.utc))
     svc.alert_service.observed_card_quote.return_value=quote
@@ -459,7 +462,7 @@ async def test_small_exact_venue_price_review_matches_database(monkeypatch, app,
     _bind(monkeypatch)
     body=dict(asset='BTCUSDT',market='SPOT',side='LONG',order_type='MARKET',entry=0,
               stop_loss=0.0001, targets_raw='0.00015@100', idempotency_key='small-venue-price-fixture',
-              market_slippage_pct='0.10')
+              market_slippage_pct='0.10', channel_ids=[channel.telegram_channel_id])
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='https://synthetic.invalid') as client:
         price=(await client.get('/api/webapp/price?symbol=BTCUSDT&market=Spot&quote_scope=venue')).json()['price_exact']
         preview_response=(await client.post('/api/webapp/recommendations/preview',json=body)).json()

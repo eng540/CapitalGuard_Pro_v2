@@ -42,6 +42,7 @@ def test_role_matrix_native_and_directory(monkeypatch, uid, kind, active, role, 
     assert ('admin' in keys) is admin_key
     assert ('newrec' in keys) is analyst_key
     assert ('/newrec' in directory) is analyst_key
+    assert ('/tvdrafts' in directory) is analyst_key
     assert ('/log' in directory) is (active and kind == 'private')
     assert '/historical_forward_ingest' not in directory
     if kind != 'private':
@@ -162,7 +163,7 @@ def test_inventory_matches_all_actual_registrations(monkeypatch):
             collect(handler)
     assert names == set(menu.SAFE | menu.PERSONAL | menu.COMMON | menu.ANALYST | menu.HISTORICAL
                         | menu.ADMIN | menu.OWNER_ACTIVE | menu.CONTEXTUAL)
-    assert len(names) == 53   # W4 baseline plus opt-in /audit_text
+    assert len(names) == 54   # W4 baseline plus /audit_text and private /tvdrafts
 
 
 @pytest.mark.asyncio

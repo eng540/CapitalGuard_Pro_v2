@@ -1,3 +1,4 @@
+from tests.reviewed_creation_fixture import persist_reviewed_fixture
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -163,7 +164,7 @@ async def test_number_only_entry_text_keeps_limit_through_staged_draft_and_core_
     assert card['order_type']=='LIMIT' and Decimal(str(card['entry']))==Decimal('104')
     assert db.query(Recommendation).count()==0
     service.schedule_activation_after_commit = Mock()
-    saved=await service.create_and_publish_recommendation_async(str(actor.telegram_user_id),db,
+    saved=await persist_reviewed_fixture(service, str(actor.telegram_user_id),db,
         asset=draft['asset'],market=draft['market'],side=draft['side'],order_type=draft['order_type'],entry=Decimal(draft['entry']),
         stop_loss=Decimal(draft['stop_loss']),targets=draft['targets'],
         target_channel_ids={channel.telegram_channel_id})

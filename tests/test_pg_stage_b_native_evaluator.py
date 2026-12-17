@@ -1,4 +1,5 @@
 """Candidate contract through CreationService, AlertService, and LifecycleService."""
+from tests.reviewed_creation_fixture import persist_reviewed_fixture
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
@@ -47,9 +48,10 @@ def _accept(factory, side='LONG', enabled=True, targets=None, *, paper=False):
     with factory.begin() as session:
         user = UserRepository(session).find_or_create(telegram_id=3696045, first_name='Fixture')
         user.user_type = UserType.ANALYST
+        user.is_active = True
         session.flush()
         with patch.object(creation_service, 'datetime', FixtureDatetime):
-            entity, report = asyncio.run(service.create_and_publish_recommendation_async(
+            entity, report = asyncio.run(persist_reviewed_fixture(service,
                 str(user.telegram_user_id), session, order_type='BREAKOUT', asset='BTCUSDT', market='Spot' if side == 'LONG' else 'Futures', side=side,
                 entry='100', stop_loss='90' if side == 'LONG' else '110',
                 targets=targets or [{'price': '120' if side == 'LONG' else '80', 'close_percent': 100}],

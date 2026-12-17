@@ -1,4 +1,5 @@
 """Plans and caps PR 4: the ACTIVE_TRACKED_RECS meter in SHADOW mode. It measures and logs; it never refuses."""
+from tests.reviewed_creation_fixture import persist_reviewed_fixture
 import logging
 from decimal import Decimal
 
@@ -108,10 +109,10 @@ async def test_shadow_failure_never_breaks_trade_creation(seeded, trade_service,
 
 
 async def test_tracking_a_recommendation_site_logs_too(seeded, trade_service, caplog):
-    analyst = UserRepository(seeded).find_or_create(telegram_id=7410, first_name="An", user_type=UserType.ANALYST)
+    analyst = UserRepository(seeded).find_or_create(telegram_id=7410, first_name="An", user_type=UserType.ANALYST, is_active=True)
     trader = _user(seeded, 7411)
     seeded.commit()
-    rec, _ = await trade_service.create_and_publish_recommendation_async(
+    rec, _ = await persist_reviewed_fixture(trade_service,
         user_id=str(analyst.telegram_user_id), db_session=seeded, asset="BTCUSDT", side="LONG", order_type="LIMIT",
         entry=Decimal("60000"), stop_loss=Decimal("59000"), targets=[{"price": Decimal("61000"), "close_percent": 100.0}])
     seeded.commit()

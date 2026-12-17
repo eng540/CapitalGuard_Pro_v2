@@ -1,4 +1,5 @@
 # --- tests/test_trade_service.py ---
+from tests.reviewed_creation_fixture import persist_reviewed_fixture
 import pytest
 from decimal import Decimal
 from unittest.mock import MagicMock, ANY, AsyncMock # Import AsyncMock
@@ -412,7 +413,7 @@ async def test_create_and_publish_recommendation_success(trade_service_real_db: 
     }
 
     # Act
-    created_rec_entity, report = await trade_service_real_db.create_and_publish_recommendation_async(
+    created_rec_entity, report = await persist_reviewed_fixture(trade_service_real_db,
         user_id=str(analyst.telegram_user_id),
         db_session=db_session,
         **rec_data

@@ -6,7 +6,8 @@ const h = vi.hoisted(() => ({
   quote: undefined as undefined | Record<string, unknown>, updated: 0, options: {} as Record<string, any>,
   refresh: vi.fn(), noop: vi.fn(), preview: {} as Record<string, unknown>,
   confirmError: undefined as undefined | { message: string; data?: unknown },
-  recovery: undefined as undefined | {state:string},
+  recovery: undefined as undefined | {state:string}, channels: undefined as undefined | Array<{id:number;title:string}>,
+  deferPreview: false, resolvePreview: undefined as (() => void) | undefined,
 }));
 vi.mock("@/components/DashboardLayout", () => ({default: ({children}: {children: React.ReactNode}) => <div>{children}</div>}));
 vi.mock("@/lib/trpc", () => ({trpc: {
@@ -17,16 +18,21 @@ vi.mock("@/lib/trpc", () => ({trpc: {
       return {data:h.quote, dataUpdatedAt:h.updated, refetch:h.refresh, isLoading:false};
     }}},
     analyst: {
-      dashboard:{useQuery: () => ({})}, assets:{useQuery: () => ({})}, publicationChannels:{useQuery: () => ({})},
+      dashboard:{useQuery: () => ({})}, assets:{useQuery: () => ({})}, publicationChannels:{useQuery: () => ({data:h.channels})},
       recommendationAttempt:{useQuery: () => ({data:h.recovery})}, recommendationPublication:{useQuery: () => ({})},
       previewRecommendation:{useMutation: ({onSuccess,onSettled}: {onSuccess:(result:unknown,input:unknown)=>void;onSettled:()=>void}) => ({mutate:(input:unknown) => {
         h.noop(input);
-        onSuccess({preview_token:"fixture-preview",asset:"BTCUSDT",market:h.quote?.market,side:"LONG",order_type:"MARKET",
-          entry:"104",stop_loss:"90",targets:[{price:"110",close_percent:100}],leverage_x:null,notes:"",
-          market_slippage_pct:"0.10", market_review_observed_at:new Date(Date.now()).toISOString(),
-          market_entry_band:{min:"103.896",max:"104.104"},market_review_expires_at:new Date(Date.now()+10_000).toISOString(),
-          publication:{eligible_channel_count:0,channels:[]},...h.preview},input);
-        onSettled();
+        const channelIds = (input as {channelIds?:number[]}).channelIds ?? [];
+        const deliver = () => {
+          onSuccess({preview_token:"fixture-preview",asset:"BTCUSDT",market:h.quote?.market,side:"LONG",order_type:"MARKET",
+            entry:"104",stop_loss:"90",targets:[{price:"110",close_percent:100}],leverage_x:null,notes:"",
+            market_slippage_pct:"0.10", market_review_observed_at:new Date(Date.now()).toISOString(),
+            market_entry_band:{min:"103.896",max:"104.104"},market_review_expires_at:new Date(Date.now()+10_000).toISOString(),
+            publication:{eligible_channel_count:channelIds.length,channels:channelIds.map(id => ({id,title:"Fixture channel"}))},...h.preview},input);
+          onSettled();
+        };
+        if (h.deferPreview) h.resolvePreview = deliver;
+        else deliver();
       }})},
       confirmRecommendation:{useMutation: ({onError,onSettled}: {onError:(error:unknown)=>void;onSettled:()=>void}) => ({error:h.confirmError,mutate:(input:unknown) => {
         h.noop(input);
@@ -59,7 +65,7 @@ function delay() {
   const policy=h.options.refetchInterval;
   return typeof policy === "function" ? policy({state:{data:h.quote,dataUpdatedAt:h.updated}}) : policy;
 }
-beforeEach(() => {window.sessionStorage.clear(); window.localStorage.clear(); h.preview={}; h.confirmError=undefined; h.recovery=undefined; vi.stubGlobal("React", React); vi.useFakeTimers(); vi.setSystemTime(start); quote(start,start,10_000);});
+beforeEach(() => {window.sessionStorage.clear(); window.localStorage.clear(); h.preview={}; h.confirmError=undefined; h.recovery=undefined; h.channels=[{id:101,title:"Fixture channel"}]; window.localStorage.setItem("cg-analyst-create-preferences:fixture-analyst", JSON.stringify({channelIds:[101]})); h.deferPreview=false; h.resolvePreview=undefined; vi.stubGlobal("React", React); vi.useFakeTimers(); vi.setSystemTime(start); quote(start,start,10_000);});
 afterEach(() => {cleanup(); vi.unstubAllGlobals(); vi.useRealTimers(); vi.restoreAllMocks(); h.refresh.mockClear(); h.noop.mockClear();});
 
 it("refreshes a visible MARKET workspace well before the hard expiry on each healthy polling cycle", () => {
@@ -118,6 +124,7 @@ it.each(["Spot", "Futures"])("%s confirms a signed entry one cent above the olde
   fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
   const confirm=screen.getByRole("button", {name:"تأكيد وإنشاء"}) as HTMLButtonElement;
   expect(confirm.disabled).toBe(false);
+  expect(screen.queryByText(/انتهت صلاحية المعاينة الموقعة/)).toBeNull();
   expect(screen.getByText("-0.01")).toBeTruthy();
   h.noop.mockClear();
   fireEvent.click(confirm);
@@ -161,7 +168,7 @@ it("clears a definitively refused signed confirmation but retains its recovery r
   expect(window.sessionStorage.getItem("cg-create-outcome:fixture-analyst")).toBe(ref);
 });
 
-it("never discards or retargets an unresolved attempt even if a 500 message contains a refusal word", () => {
+it("retries an unchanged unresolved attempt, but recovers it by reference after a form edit", () => {
   const ref = `preview-v1-${"b".repeat(64)}`;
   h.preview = {attempt_ref:ref};
   h.confirmError = {message:"MARKET_REVIEW_CHANGED", data:{code:"INTERNAL_SERVER_ERROR"}};
@@ -171,10 +178,14 @@ it("never discards or retargets an unresolved attempt even if a 500 message cont
   fireEvent.click(screen.getByRole("button", {name:"تأكيد وإنشاء"}));
   const sent = h.noop.mock.calls[0][0];
   expect(screen.getByText(/لم يصل رد مؤكد/)).toBeTruthy();
-  fireEvent.change(screen.getByRole("textbox", {name:"وقف الخسارة"}), {target:{value:"89"}});
   fireEvent.click(screen.getByRole("button", {name:"أعد المحاولة بنفس التأكيد"}));
   expect(h.noop).toHaveBeenCalledTimes(2);
   expect(h.noop.mock.calls[1][0]).toEqual(sent);
+  fireEvent.change(screen.getByRole("textbox", {name:"وقف الخسارة"}), {target:{value:"89"}});
+  expect(screen.queryByRole("button", {name:"أعد المحاولة بنفس التأكيد"})).toBeNull();
+  expect(screen.getByText(/جارٍ التحقق من نتيجة محاولة التأكيد السابقة/)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", {name:"تأكيد وإنشاء"}));
+  expect(h.noop).toHaveBeenCalledTimes(2);
   expect(window.sessionStorage.getItem("cg-create-outcome:fixture-analyst")).toBe(ref);
 });
 
@@ -194,4 +205,92 @@ it("shows the authoritative LIMIT expiry and expected pending start without impl
   act(() => vi.advanceTimersByTime(600_001));
   expect(screen.getByRole("button", {name:"تأكيد وإنشاء"}).hasAttribute("disabled")).toBe(true);
   expect(screen.getByText(/انتهت صلاحية المعاينة الموقعة/)).toBeTruthy();
+});
+
+it.each([
+  ["وقف الخسارة", "90", "89"], ["target", "110", "111"], ["share", "100", "99"],
+  ["الانزلاق المسموح (%)", "0.10", "0.15"], ["ملاحظة اختيارية", "", "ملاحظة جديدة"],
+  ["leverage", "", "2"],
+])("invalidates the signed review after editing and reverting %s", (name, original, changed) => {
+  openMarket();
+  fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
+  const field = name === "target" ? screen.getByPlaceholderText("هدف 1") :
+    name === "share" ? screen.getByPlaceholderText("نسبة %") :
+    name === "leverage" ? screen.getByPlaceholderText("اتركها فارغة إن لم تحدد رافعة") : screen.getByLabelText(name);
+  h.noop.mockClear();
+  fireEvent.change(field, {target:{value:changed}});
+  expect(screen.queryByRole("region", {name:"تفاصيل معاينة Core"})).toBeNull();
+  const confirm = screen.getByRole("button", {name:"تأكيد وإنشاء"}) as HTMLButtonElement;
+  fireEvent.click(confirm);
+  fireEvent.change(field, {target:{value:original}});
+  expect(confirm.disabled).toBe(true);
+  fireEvent.click(confirm);
+  expect(h.noop).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
+  expect(confirm.disabled).toBe(false);
+});
+
+it("discards a preview response overtaken by edits, even if the values are restored before it returns", () => {
+  h.deferPreview = true;
+  openMarket();
+  fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
+  const stop = screen.getByRole("textbox", {name:"وقف الخسارة"});
+  fireEvent.change(stop, {target:{value:"89"}});
+  fireEvent.change(stop, {target:{value:"90"}});
+  h.noop.mockClear();
+  act(() => h.resolvePreview?.());
+  expect(screen.queryByRole("region", {name:"تفاصيل معاينة Core"})).toBeNull();
+  expect(screen.getByText(/أُلغيت المعاينة بعد تغيير المدخلات/)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", {name:"تأكيد وإنشاء"}));
+  expect(h.noop).not.toHaveBeenCalled();
+});
+
+it.each(["asset", "market", "side", "order", "channel"])("invalidates MARKET review when %s changes", field => {
+  h.channels = [{id:101,title:"Fixture channel"}];
+  openMarket();
+  fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
+  h.noop.mockClear();
+  if (field === "asset") fireEvent.change(screen.getByPlaceholderText("مثال BTCUSDT"), {target:{value:"ETHUSDT"}});
+  if (field === "market") fireEvent.click(screen.getByRole("button", {name:/^Spot شراء/}));
+  if (field === "side") fireEvent.click(screen.getByRole("button", {name:/^SHORT/}));
+  if (field === "order") fireEvent.click(screen.getByRole("button", {name:/^Limit أدخل/}));
+  if (field === "channel") fireEvent.click(screen.getByRole("checkbox", {name:"Fixture channel"}));
+  expect(screen.queryByRole("region", {name:"تفاصيل معاينة Core"})).toBeNull();
+  fireEvent.click(screen.getByRole("button", {name:"تأكيد وإنشاء"}));
+  expect(h.noop).not.toHaveBeenCalled();
+});
+
+it("requires a new LIMIT preview after a manual entry edit is reverted", () => {
+  h.preview = {order_type:"LIMIT",entry:"100",preview_expires_at:new Date(start + 600_000).toISOString()};
+  render(<AnalystWorkspace/>);
+  fireEvent.click(screen.getByRole("button", {name:/^Limit أدخل/}));
+  const entry = screen.getByRole("textbox", {name:"سعر الدخول"});
+  fireEvent.change(entry, {target:{value:"100"}});
+  fireEvent.change(screen.getByRole("textbox", {name:"وقف الخسارة"}), {target:{value:"90"}});
+  fireEvent.change(screen.getByPlaceholderText("هدف 1"), {target:{value:"110"}});
+  fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
+  h.noop.mockClear();
+  fireEvent.change(entry, {target:{value:"101"}});
+  fireEvent.change(entry, {target:{value:"100"}});
+  expect(screen.queryByRole("region", {name:"تفاصيل معاينة Core"})).toBeNull();
+  fireEvent.click(screen.getByRole("button", {name:"تأكيد وإنشاء"}));
+  expect(h.noop).not.toHaveBeenCalled();
+});
+
+it("keeps a matching STOP MARKET review confirmable until its signed expiry", () => {
+  h.preview = {order_type:"STOP_MARKET",entry:"100",initial_lifecycle_status:"PENDING",preview_expires_at:new Date(start + 2_000).toISOString()};
+  render(<AnalystWorkspace/>);
+  fireEvent.click(screen.getByRole("button", {name:/^Stop Market/}));
+  fireEvent.change(screen.getByRole("textbox", {name:"سعر التفعيل"}), {target:{value:"100"}});
+  fireEvent.change(screen.getByRole("textbox", {name:"وقف الخسارة"}), {target:{value:"90"}});
+  fireEvent.change(screen.getByPlaceholderText("هدف 1"), {target:{value:"110"}});
+  fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
+  const confirm = screen.getByRole("button", {name:"تأكيد وإنشاء"}) as HTMLButtonElement;
+  expect(confirm.disabled).toBe(false);
+  h.noop.mockClear();
+  act(() => vi.advanceTimersByTime(2_000));
+  expect(confirm.disabled).toBe(true);
+  expect(screen.getByText(/انتهت صلاحية المعاينة الموقعة/)).toBeTruthy();
+  fireEvent.click(confirm);
+  expect(h.noop).not.toHaveBeenCalled();
 });

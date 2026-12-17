@@ -65,9 +65,11 @@ async def test_chat_market_proof_and_manual_limit_remain_distinct(registry, monk
     if case == 'picker_review':
         first_token = draft['token']
         q.data=ch.CallbackBuilder.create(ch.CallbackNamespace.PUBLICATION, ch.CallbackAction.CONFIRM, first_token[:12])
-        assert await inspect.unwrap(ch.channel_picker_handler)(update,ctx,db_session=session,db_user=actor)==ch.AWAITING_REVIEW
-        assert draft['token'] != first_token
-        assert 'القنوات المراجعة: لا توجد' in msg.reply_html.await_args.args[0]
+        refuse = AsyncMock()
+        monkeypatch.setattr(ch._mh.PortfolioController, '_deliver_outcome', refuse)
+        assert await inspect.unwrap(ch.channel_picker_handler)(update,ctx,db_session=session,db_user=actor)==ch.AWAITING_CHANNELS
+        assert draft['token'] == first_token
+        refuse.assert_awaited_once_with(update, ctx, '❌ لم يتم اختيار أي قنوات')
     else:
         await inspect.unwrap(ch.review_handler)(update,ctx,db_session=session,db_user=actor)
     if case in ('outside','stale','channel_changed','picker_review'):
