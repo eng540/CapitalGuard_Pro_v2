@@ -36,6 +36,8 @@ BUCKET_CLOSED_TARGETS = "closed_targets"
 BUCKET_CLOSED_STOP = "closed_stop"
 BUCKET_EXPIRED_BEFORE_ENTRY = "expired_before_entry"
 BUCKET_CANCELLED = "cancelled"
+BUCKET_MEASUREMENT_FAILED = "measurement_failed"
+BUCKET_CLOSED_MANUAL = "closed_manual"  # any recorded close that is neither SL_HIT nor all-targets
 BUCKET_OTHER = "other_unclassified"
 
 LIFECYCLE_BUCKETS = (
@@ -45,6 +47,8 @@ LIFECYCLE_BUCKETS = (
     BUCKET_CLOSED_STOP,
     BUCKET_EXPIRED_BEFORE_ENTRY,
     BUCKET_CANCELLED,
+    BUCKET_MEASUREMENT_FAILED,
+    BUCKET_CLOSED_MANUAL,
     BUCKET_OTHER,
 )
 
@@ -135,9 +139,11 @@ def classify_record(record: Any) -> str:
         return BUCKET_EXPIRED_BEFORE_ENTRY  # closed without a recorded entry touch
     terminal = _terminal_event_type(record)
     if terminal == _TERMINAL_STOP:
-        return BUCKET_CLOSED_STOP
+        return BUCKET_CLOSED_STOP  # a stop close is claimed only with SL_HIT evidence
     if terminal == _TERMINAL_FINAL:
-        return BUCKET_CLOSED_TARGETS if _all_targets_hit(record) else BUCKET_CLOSED_STOP
+        # FINAL_CLOSE without recorded hits for every target is a manual/other close, named as
+        # such; it is never labeled a stop close.
+        return BUCKET_CLOSED_TARGETS if _all_targets_hit(record) else BUCKET_CLOSED_MANUAL
     return BUCKET_OTHER  # activated and closed with no terminal event recorded: named, not hidden
 
 
@@ -171,7 +177,6 @@ def summarize_records(
     active_partial = 0
     measurable = {"win": 0, "loss": 0, "breakeven": 0, "count": 0}
     not_measurable: dict[str, int] = {}
-    bases: set[str] = set()
     target_hits = 0
     target_total = 0
     target_unjudgeable = 0
@@ -182,20 +187,24 @@ def summarize_records(
         if bucket == BUCKET_ACTIVE and _has_partial_exit(record):
             active_partial += 1
 
-        targets = getattr(record, "targets", None)
-        t_list = list(targets.values if hasattr(targets, "values") else (targets or []))
-        hits = {
-            str(getattr(e, "event_type", "") or "").upper()
-            for e in _events_of(record)
-            if str(getattr(e, "event_type", "") or "").upper().endswith(_TP_HIT_SUFFIX)
-        }
-        if not t_list:
-            target_unjudgeable += 1
-        else:
-            target_total += len(t_list)
-            target_hits += sum(1 for i in range(1, len(t_list) + 1) if f"TP{i}_HIT" in hits)
+        at_risk = bucket in (BUCKET_ACTIVE, BUCKET_CLOSED_TARGETS, BUCKET_CLOSED_STOP, BUCKET_CLOSED_MANUAL)
+        if at_risk:
+            # Only actually activated records enter the target-hit basis; pending, cancelled and
+            # expired-before-entry targets were never at risk and never inflate the denominator.
+            targets = getattr(record, "targets", None)
+            t_list = list(targets.values if hasattr(targets, "values") else (targets or []))
+            hits = {
+                str(getattr(e, "event_type", "") or "").upper()
+                for e in _events_of(record)
+                if str(getattr(e, "event_type", "") or "").upper().endswith(_TP_HIT_SUFFIX)
+            }
+            if not t_list:
+                target_unjudgeable += 1
+            else:
+                target_total += len(t_list)
+                target_hits += sum(1 for i in range(1, len(t_list) + 1) if f"TP{i}_HIT" in hits)
 
-        if bucket in (BUCKET_CLOSED_TARGETS, BUCKET_CLOSED_STOP):
+        if bucket in (BUCKET_CLOSED_TARGETS, BUCKET_CLOSED_STOP, BUCKET_CLOSED_MANUAL):
             result = recommendation_recorded_result(record)
             value = result.get("value")
             basis = result.get("basis")
@@ -211,7 +220,6 @@ def summarize_records(
                 not_measurable["UNPARSABLE_VALUE"] = not_measurable.get("UNPARSABLE_VALUE", 0) + 1
                 continue
             measurable["count"] += 1
-            bases.add(str(basis or "UNKNOWN"))
             if sign > 0:
                 measurable["win"] += 1
             elif sign < 0:
@@ -219,14 +227,42 @@ def summarize_records(
             else:
                 measurable["breakeven"] += 1  # a true tie is never a loss
 
+    return _build_contract(
+        scope=scope, received=received, buckets=buckets, measurable=measurable,
+        not_measurable=not_measurable, target_hits=target_hits, target_total=target_total,
+        target_unjudgeable=target_unjudgeable, active_partial=active_partial, min_sample=min_sample,
+    )
+
+
+def _build_contract(
+    *,
+    scope: Mapping[str, Any],
+    received: Optional[int],
+    buckets: dict[str, int],
+    measurable: dict[str, int],
+    not_measurable: dict[str, int],
+    target_hits: int,
+    target_total: int,
+    target_unjudgeable: int,
+    active_partial: int,
+    min_sample: int,
+) -> dict[str, Any]:
+    # The settled 10 gate applies to the monitored-channel scope; batch/analyst ratios are shown
+    # with their declared denominator. Enforced here so no caller can forget or misuse it.
+    is_channel = str(scope.get("kind") or "") == "channel"
+    # A monitored channel always enforces the settled 10, whatever a caller passes.
+    effective_min = max(int(min_sample), DEFAULT_MIN_SAMPLE) if is_channel else 1
+    gate = "MONITORED_CHANNEL_MIN" if is_channel else "DECLARED_DENOMINATOR"
     accounted = sum(buckets.values())
     declared_received = received if received is not None else accounted
     unaccounted = int(declared_received) - accounted
 
-    closed_count = buckets[BUCKET_CLOSED_TARGETS] + buckets[BUCKET_CLOSED_STOP]
-    ratios_eligible = measurable["count"] >= min_sample
+    closed_count = (buckets.get(BUCKET_CLOSED_TARGETS, 0) + buckets.get(BUCKET_CLOSED_STOP, 0)
+                    + buckets.get(BUCKET_CLOSED_MANUAL, 0))
+    ratios_eligible = measurable["count"] >= effective_min
     eligibility = {
-        "min_sample": int(min_sample),
+        "min_sample": effective_min,
+        "gate": gate,
         "measurable_count": measurable["count"],
         "ratios_shown": ratios_eligible,
         "reason": None if ratios_eligible else "SAMPLE_BELOW_MINIMUM",
@@ -240,7 +276,8 @@ def summarize_records(
             "sum_price_return_pct": None,  # sum of trade price returns is NOT a capital return
         },
         "not_measurable": not_measurable,
-        "target_hits": {"hit": target_hits, "of": target_total, "unjudgeable": target_unjudgeable},
+        "target_hits": {"hit": target_hits, "of": target_total, "unjudgeable": target_unjudgeable,
+                        "basis": "ACTIVATED_RECORDS"},
     }
     if ratios_eligible and measurable["count"]:
         # Win rate over measurable closed only, with its denominator declared next to it.
@@ -252,11 +289,9 @@ def summarize_records(
         r_block = {"availability": "NOT_ELIGIBLE", "reason": "NO_MEASURABLE_CLOSED"}
     elif measurable["count"] != closed_count or not_measurable:
         r_block = {"availability": "NOT_ELIGIBLE", "reason": "INCOMPLETE_RESULTS"}
-    elif len(bases) != 1:
-        r_block = {"availability": "NOT_ELIGIBLE", "reason": "MIXED_BASES"}
     else:
-        # C v1: stored records carry no comparable initial-risk series, so an honest total R
-        # cannot be computed here; the reason is named instead of showing a partial R.
+        # C v1: no comparable initial-risk series is aggregated here, so an honest total R
+        # cannot be computed; the reason is named instead of showing a partial R.
         r_block = {"availability": "NOT_ELIGIBLE", "reason": "RISK_SERIES_NOT_STORED"}
 
     return {
@@ -274,3 +309,180 @@ def summarize_records(
         "eligibility": eligibility,
         "r_multiple": r_block,
     }
+
+
+_MEASUREMENT_BUCKET = {
+    "CLOSED_TARGETS": BUCKET_CLOSED_TARGETS,
+    "CLOSED_STOP": BUCKET_CLOSED_STOP,
+    "NOT_ENTERED": BUCKET_EXPIRED_BEFORE_ENTRY,
+    "OPEN": BUCKET_ACTIVE,
+}
+
+
+def classify_measurement(measurement: Mapping[str, Any]) -> str:
+    """Classify one replay measurement dict by its recorded lifecycle status; an unrecognized
+    status lands in other_unclassified, never dropped."""
+    status = str(measurement.get("status") or "").upper()
+    return _MEASUREMENT_BUCKET.get(status, BUCKET_OTHER)
+
+
+def summarize_measurements(
+    measurements: Iterable[Mapping[str, Any]],
+    *,
+    scope: Mapping[str, Any],
+    received: Optional[int] = None,
+    intake: Optional[Mapping[str, int]] = None,
+    min_sample: int = DEFAULT_MIN_SAMPLE,
+) -> dict[str, Any]:
+    """Build the C contract over replay measurement dicts (the batch/simulation track).
+
+    Each measurement carries the A result contract (result_contract) or is passed through
+    measurement_contract here; availability decides measurability, never a bare pnl field.
+    """
+    from decimal import Decimal, InvalidOperation
+
+    from capitalguard.domain.result_contract import measurement_contract
+
+    measurements = list(measurements)
+    intake_counts = {
+        BUCKET_DUPLICATE: int((intake or {}).get(BUCKET_DUPLICATE, 0) or 0),
+        BUCKET_EXTRACTION_FAILED: int((intake or {}).get(BUCKET_EXTRACTION_FAILED, 0) or 0),
+        BUCKET_INCOMPLETE: int((intake or {}).get(BUCKET_INCOMPLETE, 0) or 0),
+    }
+    buckets: dict[str, int] = {name: 0 for name in LIFECYCLE_BUCKETS}
+    buckets.update(intake_counts)
+    active_partial = 0
+    measurable = {"win": 0, "loss": 0, "breakeven": 0, "count": 0}
+    not_measurable: dict[str, int] = {}
+    target_hits = 0
+    target_total = 0
+    target_unjudgeable = 0
+
+    for measurement in measurements:
+        bucket = classify_measurement(measurement)
+        buckets[bucket] = buckets.get(bucket, 0) + 1
+
+        at_risk = bucket in (BUCKET_ACTIVE, BUCKET_CLOSED_TARGETS, BUCKET_CLOSED_STOP)
+        if at_risk:
+            targets = list(measurement.get("targets") or [])
+            if not targets:
+                target_unjudgeable += 1
+            else:
+                target_total += len(targets)
+                target_hits += sum(1 for t in targets if isinstance(t, Mapping) and t.get("hit"))
+
+        contract = measurement.get("result_contract")
+        if not isinstance(contract, Mapping) or "availability" not in contract:
+            contract = measurement_contract(measurement)
+        availability = str(contract.get("availability") or "")
+        raw_value = contract.get("value_exact") or contract.get("value")
+
+        if bucket == BUCKET_ACTIVE:
+            realized = measurement.get("realized_pct")
+            try:
+                if realized is not None and Decimal(str(realized)) > 0:
+                    active_partial += 1
+            except (InvalidOperation, ValueError):
+                pass
+            continue
+        if bucket not in (BUCKET_CLOSED_TARGETS, BUCKET_CLOSED_STOP):
+            continue  # replay vocabulary has no manual-close status
+        if availability not in ("MEASURED", "PARTIAL_REALIZED_ONLY") or raw_value in (None, ""):
+            not_measurable[availability or "NO_RESULT"] = not_measurable.get(availability or "NO_RESULT", 0) + 1
+            continue
+        try:
+            sign = Decimal(str(raw_value))
+        except (InvalidOperation, ValueError):
+            not_measurable["UNPARSABLE_VALUE"] = not_measurable.get("UNPARSABLE_VALUE", 0) + 1
+            continue
+        measurable["count"] += 1
+        if sign > 0:
+            measurable["win"] += 1
+        elif sign < 0:
+            measurable["loss"] += 1
+        else:
+            measurable["breakeven"] += 1  # a true tie is never a loss
+
+    return _build_contract(
+        scope=scope, received=received, buckets=buckets, measurable=measurable,
+        not_measurable=not_measurable, target_hits=target_hits, target_total=target_total,
+        target_unjudgeable=target_unjudgeable, active_partial=active_partial, min_sample=min_sample,
+    )
+
+
+def summarize_batch(session: Any, batch_id: int, *, min_sample: int = DEFAULT_MIN_SAMPLE) -> dict[str, Any]:
+    """The C contract for one historical import batch, read-only from stored rows.
+
+    Intake buckets come from the receipts' validation_status; outcome buckets and values come
+    from each ingested receipt's newest replay run, reusing the A measurement contract. The
+    declared received count is the batch's receipt total, so duplicates, extraction failures and
+    in-progress items reconcile against the source instead of disappearing.
+    """
+    from sqlalchemy import select
+
+    from capitalguard.infrastructure.db.models.historical_forwarding import (
+        HistoricalForwardReceipt, HistoricalMessageRevision, HistoricalSignalMaterialization,
+        HistoricalReplayRun,
+    )
+
+    receipts = list(
+        session.execute(
+            select(HistoricalForwardReceipt).where(HistoricalForwardReceipt.batch_id == batch_id)
+        ).scalars().all()
+    )
+    intake = {BUCKET_DUPLICATE: 0, BUCKET_EXTRACTION_FAILED: 0, BUCKET_INCOMPLETE: 0}
+    buckets_extra: dict[str, int] = {}
+    measurements: list[Mapping[str, Any]] = []
+    pending = 0
+    failed = 0
+    for receipt in receipts:
+        status = str(receipt.validation_status or "").upper()
+        if status == "DUPLICATE":
+            intake[BUCKET_DUPLICATE] += 1
+            continue
+        if status.startswith("REJECTED"):
+            intake[BUCKET_EXTRACTION_FAILED] += 1
+            continue
+        if status != "INGESTED":
+            intake[BUCKET_INCOMPLETE] += 1  # staged/unknown intake state: needs completion, named
+            continue
+        revision = session.execute(
+            select(HistoricalMessageRevision)
+            .where(HistoricalMessageRevision.receipt_id == receipt.id)
+            .order_by(HistoricalMessageRevision.revision_number.desc())
+        ).scalars().first()
+        materialization = None
+        if revision is not None:
+            materialization = session.execute(
+                select(HistoricalSignalMaterialization).where(
+                    HistoricalSignalMaterialization.revision_id == revision.id)
+            ).scalars().first()
+        if materialization is None:
+            pending += 1  # ingested but nothing materialized yet: awaiting, not a failure
+            continue
+        run = session.execute(
+            select(HistoricalReplayRun)
+            .where(HistoricalReplayRun.materialization_id == materialization.id)
+            .order_by(HistoricalReplayRun.id.desc())
+        ).scalars().first()
+        if run is None:
+            pending += 1
+            continue
+        if str(run.status) in ("FAILED", "REPLAY_FAILED"):
+            failed += 1
+            continue
+        measurements.append(dict(run.result_json or {}))
+
+    contract = summarize_measurements(
+        measurements,
+        scope={"kind": "batch", "id": int(batch_id)},
+        received=len(receipts),
+        intake=intake,
+        min_sample=min_sample,
+    )
+    contract["inputs"]["breakdown"][BUCKET_PENDING] += pending
+    contract["inputs"]["breakdown"][BUCKET_MEASUREMENT_FAILED] += failed
+    contract["inputs"]["accounted"] += pending + failed
+    contract["inputs"]["unaccounted"] = contract["inputs"]["received"] - contract["inputs"]["accounted"]
+    contract["inputs"]["reconciled"] = contract["inputs"]["unaccounted"] == 0
+    return contract

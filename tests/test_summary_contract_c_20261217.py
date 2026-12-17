@@ -12,7 +12,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 from capitalguard.application.services.summary_contract import (
-    BUCKET_ACTIVE, BUCKET_CANCELLED, BUCKET_CLOSED_STOP, BUCKET_CLOSED_TARGETS,
+    BUCKET_ACTIVE, BUCKET_CANCELLED, BUCKET_CLOSED_MANUAL, BUCKET_CLOSED_STOP, BUCKET_CLOSED_TARGETS,
     BUCKET_EXPIRED_BEFORE_ENTRY, BUCKET_OTHER, BUCKET_PENDING,
     classify_record, summarize_records,
 )
@@ -54,7 +54,7 @@ def test_classification_covers_every_lifecycle_state():
     assert classify_record(full) == BUCKET_CLOSED_TARGETS
     partial_close = _rec("CLOSED", [_ev("ACTIVATED", 1), _ev("TP1_HIT", 2), _ev("FINAL_CLOSE", 4)],
                          pnl="3.0", basis="LEGACY_LAST_EXIT")
-    assert classify_record(partial_close) == BUCKET_CLOSED_STOP  # terminal without all-targets evidence
+    assert classify_record(partial_close) == BUCKET_CLOSED_MANUAL  # never labeled a stop close (owner 156349460)
     no_terminal = _rec("CLOSED", [_ev("ACTIVATED", 1)])
     assert classify_record(no_terminal) == BUCKET_OTHER  # named, never hidden
     weird = _rec("SOME_FUTURE_STATE")
@@ -131,3 +131,95 @@ def test_active_partial_flag_and_unparsable_value_is_named():
     assert contract["active_partial"] == 1
     assert contract["outcome"]["not_measurable"] == {"UNPARSABLE_VALUE": 1}
     assert contract["inputs"]["reconciled"] is True
+
+
+def _measurement(status, value=None, availability="MEASURED", targets=(), realized=None):
+    m = {
+        "status": status,
+        "targets": [{"price": "101", "hit": h} for h in targets],
+        "result_contract": {"availability": availability, "value": value, "value_exact": value},
+    }
+    if realized is not None:
+        m["realized_pct"] = realized
+    return m
+
+
+def test_measurements_classify_and_count_with_a_contract():
+    from capitalguard.application.services.summary_contract import (
+        BUCKET_EXPIRED_BEFORE_ENTRY, BUCKET_OTHER, summarize_measurements, classify_measurement,
+    )
+    assert classify_measurement(_measurement("NOT_ENTERED")) == BUCKET_EXPIRED_BEFORE_ENTRY
+    assert classify_measurement(_measurement("SOME_FUTURE")) == BUCKET_OTHER
+    items = [
+        _measurement("CLOSED_TARGETS", value="8.00", targets=(True, True)),
+        _measurement("CLOSED_STOP", value="-4.00", targets=(True, False)),
+        _measurement("NOT_ENTERED"),
+        _measurement("OPEN", realized="40"),
+        _measurement("CLOSED_STOP", availability="EXITS_INCOMPLETE"),
+    ]
+    contract = summarize_measurements(items, scope={"kind": "batch", "id": 21},
+                                      intake={"duplicate": 2, "extraction_failed": 1}, min_sample=1)
+    b = contract["inputs"]["breakdown"]
+    assert (b["closed_targets"], b["closed_stop"], b["expired_before_entry"], b["active"]) == (1, 2, 1, 1)
+    assert (b["duplicate"], b["extraction_failed"]) == (2, 1)
+    assert contract["inputs"]["reconciled"] is True
+    m = contract["outcome"]["measurable"]
+    assert (m["count"], m["win"], m["loss"]) == (2, 1, 1)
+    th = contract["outcome"]["target_hits"]
+    assert (th["hit"], th["of"], th["unjudgeable"]) == (3, 4, 2)
+    assert contract["active_partial"] == 1
+    assert contract["outcome"]["not_measurable"] == {"EXITS_INCOMPLETE": 1}
+    assert contract["r_multiple"]["availability"] == "NOT_ELIGIBLE"  # incomplete included results
+    assert contract["r_multiple"]["reason"] == "INCOMPLETE_RESULTS"
+
+
+def test_measurements_embedded_contract_missing_falls_back_to_measurement_contract():
+    from capitalguard.application.services.summary_contract import summarize_measurements
+    # Producer shape without the embedded contract: a closed-stop measurement with a pnl field.
+    m = {"status": "CLOSED_STOP", "pnl_pct": "-2.50", "targets": []}
+    contract = summarize_measurements([m], scope={"kind": "batch", "id": 22}, min_sample=1)
+    assert contract["outcome"]["measurable"]["count"] == 1
+    assert contract["outcome"]["measurable"]["loss"] == 1
+
+
+def test_manual_close_counts_in_closed_and_measurable_but_never_as_stop():
+    manual = _rec("CLOSED", [_ev("ACTIVATED", 1), _ev("TP1_HIT", 2), _ev("FINAL_CLOSE", 4)],
+                  pnl="3.0", basis="LEGACY_LAST_EXIT")
+    contract = summarize_records([manual], scope={"kind": "analyst", "id": 2}, min_sample=1)
+    b = contract["inputs"]["breakdown"]
+    assert b["closed_manual"] == 1 and b["closed_stop"] == 0 and b["closed_targets"] == 0
+    assert contract["outcome"]["measurable"]["closed_records"] == 1
+    assert contract["outcome"]["measurable"]["win"] == 1
+
+
+def test_target_hits_basis_excludes_records_never_at_risk():
+    pending = _rec("PENDING", targets=3)  # 3 targets never at risk
+    expired = _rec("CLOSED", [_ev("FINAL_CLOSE", 2)], targets=3)  # no ACTIVATED: expired before entry
+    live = _rec("ACTIVE", [_ev("ACTIVATED", 1), _ev("TP1_HIT", 2)], targets=2)
+    contract = summarize_records([pending, expired, live], scope={"kind": "channel", "id": 4})
+    th = contract["outcome"]["target_hits"]
+    assert th["basis"] == "ACTIVATED_RECORDS"
+    assert (th["hit"], th["of"], th["unjudgeable"]) == (1, 2, 0)
+
+
+def test_gate_is_scope_aware_inside_the_contract():
+    recs = [_rec("CLOSED", [_ev("ACTIVATED", 1), _ev("SL_HIT", 2)], pnl="1.0", basis="LEGACY_LAST_EXIT")
+            for _ in range(3)]
+    channel = summarize_records(recs, scope={"kind": "channel", "id": 5})
+    assert channel["eligibility"]["gate"] == "MONITORED_CHANNEL_MIN"
+    assert channel["eligibility"]["min_sample"] == 10
+    assert channel["eligibility"]["ratios_shown"] is False
+    batch = summarize_records(recs, scope={"kind": "batch", "id": 5})
+    assert batch["eligibility"]["gate"] == "DECLARED_DENOMINATOR"
+    assert batch["eligibility"]["ratios_shown"] is True  # shown with its declared denominator
+    assert batch["outcome"]["measurable"]["win_rate_pct"] == 100.0
+    analyst = summarize_records(recs, scope={"kind": "analyst", "id": 5})
+    assert analyst["outcome"]["measurable"]["win_rate_pct"] == 100.0
+
+
+def test_channel_gate_cannot_be_weakened_by_a_caller():
+    recs = [_rec("CLOSED", [_ev("ACTIVATED", 1), _ev("SL_HIT", 2)], pnl="1.0", basis="LEGACY_LAST_EXIT")
+            for _ in range(3)]
+    contract = summarize_records(recs, scope={"kind": "channel", "id": 6}, min_sample=1)
+    assert contract["eligibility"]["min_sample"] == 10
+    assert contract["eligibility"]["ratios_shown"] is False
