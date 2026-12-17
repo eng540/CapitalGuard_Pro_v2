@@ -177,3 +177,38 @@ async def test_private_launch_is_registered_by_real_card_response_and_not_shared
     await persist.refresh_user_data(ACTOR, context.user_data)
     assert context.user_data[tsh.PREVIEW_KEY] is draft and context.user_data['other']=='remote'
     bot.send_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_signed_editor_rechecks_same_private_draft_after_off_loop_role_read(bot_preview, monkeypatch):
+    from threading import Event, Timer, get_ident
+
+    app, _, bot, preview, _ = bot_preview
+    event_loop_thread = get_ident()
+    started, release = Event(), Event()
+    threads = []
+
+    def lookup(_):
+        threads.append(get_ident())
+        started.set()
+        release.wait(1)
+        return NS(is_active=True, user_type=UserType.ANALYST)
+
+    def replace_repository(_session):
+        return NS(find_by_telegram_id=lookup)
+
+    monkeypatch.setattr(api, "UserRepository", replace_repository)
+    timer = Timer(0.5, release.set)
+    async with client(app) as cx:
+        timer.start()
+        pending = asyncio.create_task(cx.post('/api/webapp/preview-values', json={'initData': signature(), 'draft': PID}))
+        try:
+            assert await asyncio.to_thread(started.wait, 1)
+            preview['pid'] = '123456abcdef'
+        finally:
+            release.set()
+            timer.cancel()
+        result = await pending
+    assert threads and threads[0] != event_loop_thread
+    assert result.status_code == 404
+    bot.edit_message_text.assert_not_awaited()

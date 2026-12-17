@@ -167,3 +167,50 @@ async def test_registered_legacy_channels_reads_only_verified_analyst_off_loop(m
         allowed = await client.get(endpoint, params={"initData": "fixture-signed-envelope"})
     assert allowed.json() == {"ok": True, "actor_telegram_id": 42, "channels": [{"id": -99, "title": "Test only", "is_active": True}]}
     assert len(checked) == 1 and checked[0][0] == 42 and checked[0][1] != root_thread
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/portfolio?initData=fixture", "/read-models/trader/42", "/signal/7"])
+async def test_mixed_read_routes_dispatch_sql_off_the_api_loop(path, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from capitalguard.domain.entities import UserType
+
+    root = get_ident()
+    visited = []
+    in_sql = False
+
+    @contextmanager
+    def sql_scope():
+        nonlocal in_sql
+        assert get_ident() != root
+        visited.append(get_ident())
+        in_sql = True
+        try:
+            yield object()
+        finally:
+            in_sql = False
+
+    def load_positions(*_args, **_kwargs):
+        assert in_sql
+        return []
+
+    monkeypatch.setattr(webapp.settings, "API_KEY", "synthetic-key")
+    monkeypatch.setattr(webapp, "validate_telegram_data", lambda *_: {"id": 42})
+    monkeypatch.setattr(webapp, "_require_workspace_actor", lambda *_: SimpleNamespace(id=7, user_type=UserType.TRADER))
+    monkeypatch.setattr(webapp, "session_scope", sql_scope)
+    app = FastAPI()
+    app.include_router(webapp.router)
+    app.state.services = {
+        "trade_service": SimpleNamespace(get_open_positions_for_user=load_positions),
+        "performance_service": SimpleNamespace(get_trader_performance_report=lambda *_: {}, get_trader_funnel_metrics=lambda *_: {}),
+        "lifecycle_service": SimpleNamespace(repo=SimpleNamespace(get=lambda *_: None)),
+        "price_service": SimpleNamespace(),
+    }
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://synthetic.invalid",
+                                 headers={"Authorization": "Bearer synthetic-key"}) as client:
+        response = await client.get("/api/webapp" + path)
+    assert response.status_code == 200
+    assert response.json()["ok"] is (not path.startswith("/signal/"))
+    assert len(visited) == 1 and not in_sql

@@ -14,18 +14,16 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
-from functools import partial, wraps
-from inspect import signature
 from typing import List, NoReturn, Optional, Dict, Any
 from urllib.parse import parse_qs
 
-from anyio import CapacityLimiter, to_thread
 from fastapi import APIRouter, Request, HTTPException, BackgroundTasks, Header, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select, text
 
 from capitalguard.config import get_r5_observation_status, settings
+from capitalguard.interfaces.api.workspace_worker import run_workspace_db_read, workspace_db_command, workspace_db_read
 from capitalguard.infrastructure.db.uow import independent_read_session, session_scope
 from capitalguard.infrastructure.db.repository import UserRepository, ChannelRepository, RecommendationRepository, user_trade_market
 from capitalguard.interfaces.telegram.parsers import parse_targets_list
@@ -311,7 +309,8 @@ class AnalystRoleAssignment(BaseModel):
 
 
 @router.post("/identity/analyst-assignment")
-async def assign_web_analyst(command: AnalystRoleAssignment, request: Request):
+@workspace_db_command
+def assign_web_analyst(command: AnalystRoleAssignment, request: Request):
     require_core_service_key(request.headers.get("authorization"))
     try:
         with session_scope() as session:
@@ -336,32 +335,8 @@ def _require_workspace_actor(session, telegram_id: int, *, audit: bool = False):
     return user
 
 
-def _workspace_db_read(read):
-    """Run bounded synchronous workspace reads off the Core event loop.
-
-    Keep these reads out of the default thread capacity used by /health and
-    /ready. A waiting database connection must not block request admission.
-    """
-    parameters = signature(read)
-    if "request" not in parameters.parameters:
-        raise TypeError(f"{read.__name__} must declare FastAPI Request for workspace read isolation")
-
-    @wraps(read)
-    async def isolated(*args, **kwargs):
-        request = kwargs.get("request") or parameters.bind(*args, **kwargs).arguments["request"]
-        state = getattr(getattr(request, "app", None), "state", None)
-        if state is None:
-            return await to_thread.run_sync(partial(read, *args, **kwargs))
-        limiter = getattr(state, "workspace_db_read_limiter", None)
-        if limiter is None:
-            limiter = state.workspace_db_read_limiter = CapacityLimiter(4)
-        return await to_thread.run_sync(partial(read, *args, **kwargs), limiter=limiter)
-
-    return isolated
-
-
 @router.get("/identity/workspace-role")
-@_workspace_db_read
+@workspace_db_read
 def read_workspace_role(actor_telegram_id: int, request: Request):
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
@@ -371,7 +346,7 @@ def read_workspace_role(actor_telegram_id: int, request: Request):
 
 
 @router.post("/telegram/verify")
-@_workspace_db_read
+@workspace_db_read
 def verify_telegram_session(payload: TelegramSessionVerification, request: Request):
     """Verify Mini App initData for the Web server without putting it in a URL."""
     require_core_service_key(request.headers.get("authorization"))
@@ -546,7 +521,7 @@ async def get_price(symbol: str, request: Request, response: Response, quote_sco
 
 
 @router.get("/channels")
-@_workspace_db_read
+@workspace_db_read
 def get_analyst_channels(initData: str, request: Request):
     try:
         user_data = validate_telegram_data(initData, settings.TELEGRAM_BOT_TOKEN)
@@ -563,7 +538,7 @@ def get_analyst_channels(initData: str, request: Request):
 
 
 @router.get("/recommendations/channels")
-@_workspace_db_read
+@workspace_db_read
 def get_analyst_recommendation_channels(actor_telegram_id: int, request: Request):
     """Return only the authenticated analyst's active publication channels for Web selection."""
     require_core_service_key(request.headers.get("authorization"))
@@ -605,7 +580,7 @@ async def get_analyst_recommendation_assets(market: str, request: Request):
 
 
 @router.get("/recommendations/{public_ref:path}/publication")
-@_workspace_db_read
+@workspace_db_read
 def get_analyst_recommendation_publication(public_ref: str, actor_telegram_id: int, request: Request):
     """Return Core-owned, analyst-scoped Outbox delivery state without promising Telegram delivery early."""
     require_core_service_key(request.headers.get("authorization"))
@@ -734,7 +709,7 @@ async def preview_recommendation_webapp(payload: WebAppSignal, request: Request)
 
 
 @router.post("/recommendations/attempt")
-@_workspace_db_read
+@workspace_db_read
 def read_recommendation_attempt(payload: RecommendationAttemptRequest, request: Request):
     actor = resolve_webapp_actor(payload, request)
     try:
@@ -847,41 +822,44 @@ async def get_user_portfolio(initData: str, request: Request):
         if not trade_service or not price_service:
              return {"ok": False, "error": "System unavailable"}
 
-        with session_scope() as session:
-            _require_workspace_actor(session, telegram_id)
-            items = trade_service.get_open_positions_for_user(session, str(telegram_id), scalar_web_only=True)
-            assets = set((getattr(i.asset, 'value'), getattr(i, 'market', 'Futures')) for i in items)
-            tasks = [price_service.get_cached_price(a, m) for a, m in assets]
-            prices = await asyncio.gather(*tasks, return_exceptions=True)
-            price_map = {a: p for (a, _), p in zip(assets, prices) if isinstance(p, (int, float))}
+        def load_positions():
+            with session_scope() as session:
+                _require_workspace_actor(session, telegram_id)
+                return trade_service.get_open_positions_for_user(session, str(telegram_id), scalar_web_only=True)
 
-            out_items = []
-            for i in items:
-                asset_val = getattr(i.asset, 'value')
-                live = price_map.get(asset_val)
-                side_val = getattr(i.side, 'value')
-                _eff = effective_entry(i)
-                entry_val = _to_decimal(getattr(_eff, 'value', _eff))
-                pnl = float(price_return_pct(entry_val, live, side_val)) if live else 0.0
-                
-                targets_ui = []
-                raw_targets = getattr(i.targets, 'values', [])
-                for t in raw_targets:
-                    t_price = _to_decimal(getattr(t, 'price'))
-                    is_hit = (side_val == "LONG" and live and live >= t_price) or \
-                             (side_val == "SHORT" and live and live <= t_price)
-                    targets_ui.append({"price": float(t_price), "percent": getattr(t, 'close_percent', 0), "hit": is_hit})
+        items = await run_workspace_db_read(request, load_positions)
+        assets = set((getattr(i.asset, 'value'), getattr(i, 'market', 'Futures')) for i in items)
+        tasks = [price_service.get_cached_price(a, m) for a, m in assets]
+        prices = await asyncio.gather(*tasks, return_exceptions=True)
+        price_map = {a: p for (a, _), p in zip(assets, prices) if isinstance(p, (int, float))}
 
-                out_items.append({
-                    "id": i.id, "asset": asset_val, "side": side_val, "market": getattr(i, 'market', 'Futures'),
-                    "entry": float(entry_val), "stop_loss": float(_to_decimal(getattr(i.stop_loss, 'value'))), 
-                    "live_price": live, "pnl_live": pnl,
-                    "unified_status": getattr(i, 'unified_status', 'WATCHLIST'),
-                    "is_user_trade": getattr(i, 'is_user_trade', False),
-                    "leverage": _display_leverage(i),
-                    "targets": targets_ui
-                })
-            return {"ok": True, "portfolio": {"items": out_items}}
+        out_items = []
+        for i in items:
+            asset_val = getattr(i.asset, 'value')
+            live = price_map.get(asset_val)
+            side_val = getattr(i.side, 'value')
+            _eff = effective_entry(i)
+            entry_val = _to_decimal(getattr(_eff, 'value', _eff))
+            pnl = float(price_return_pct(entry_val, live, side_val)) if live else 0.0
+
+            targets_ui = []
+            raw_targets = getattr(i.targets, 'values', [])
+            for t in raw_targets:
+                t_price = _to_decimal(getattr(t, 'price'))
+                is_hit = (side_val == "LONG" and live and live >= t_price) or \
+                         (side_val == "SHORT" and live and live <= t_price)
+                targets_ui.append({"price": float(t_price), "percent": getattr(t, 'close_percent', 0), "hit": is_hit})
+
+            out_items.append({
+                "id": i.id, "asset": asset_val, "side": side_val, "market": getattr(i, 'market', 'Futures'),
+                "entry": float(entry_val), "stop_loss": float(_to_decimal(getattr(i.stop_loss, 'value'))),
+                "live_price": live, "pnl_live": pnl,
+                "unified_status": getattr(i, 'unified_status', 'WATCHLIST'),
+                "is_user_trade": getattr(i, 'is_user_trade', False),
+                "leverage": _display_leverage(i),
+                "targets": targets_ui
+            })
+        return {"ok": True, "portfolio": {"items": out_items}}
     except Exception as e:
         log.error("Portfolio Error (%s)", type(e).__name__)
         return {"ok": False, "error": "Unable to load this data now"}
@@ -901,43 +879,47 @@ async def get_trader_read_model(telegram_id: int, request: Request):
     if not trade_service or not price_service or not performance_service:
         raise HTTPException(status_code=503, detail="Core read model is unavailable")
 
-    with session_scope() as session:
-        user = _require_workspace_actor(session, telegram_id)
+    def read_snapshot():
+        with session_scope() as session:
+            user = _require_workspace_actor(session, telegram_id)
+            positions = trade_service.get_open_positions_for_user(session, str(telegram_id), scalar_web_only=True)
+            performance = performance_service.get_trader_performance_report(session, user.id)
+            funnel = performance_service.get_trader_funnel_metrics(session, user.id)
+            role = getattr(getattr(user, "user_type", None), "value", "TRADER")
+            return positions, performance, funnel, role
 
-        positions = trade_service.get_open_positions_for_user(session, str(telegram_id), scalar_web_only=True)
-        price_requests = [
-            price_service.get_cached_price(
-                getattr(getattr(position, "asset", None), "value", ""),
-                getattr(position, "market", "Futures"),
-            )
-            for position in positions
-        ]
-        prices = await asyncio.gather(*price_requests, return_exceptions=True)
-        serialized_positions = [
-            _serialize_live_position(position, price if isinstance(price, (int, float)) else None)
-            for position, price in zip(positions, prices)
-        ]
-        performance = performance_service.get_trader_performance_report(session, user.id)
-        funnel = performance_service.get_trader_funnel_metrics(session, user.id)
-        return {
-            "ok": True,
-            "schema_version": "2026-08-20.1",
-            "as_of": datetime.utcnow().isoformat() + "Z",
-            "user": {
-                "telegram_id": telegram_id,
-                "role": getattr(getattr(user, "user_type", None), "value", "TRADER"),
-            },
-            "portfolio": {
-                "open_position_count": len(serialized_positions),
-                "positions": serialized_positions,
-            },
-            "performance": performance,
-            "funnel": funnel,
-        }
+    positions, performance, funnel, workspace_role = await run_workspace_db_read(request, read_snapshot)
+    price_requests = [
+        price_service.get_cached_price(
+            getattr(getattr(position, "asset", None), "value", ""),
+            getattr(position, "market", "Futures"),
+        )
+        for position in positions
+    ]
+    prices = await asyncio.gather(*price_requests, return_exceptions=True)
+    serialized_positions = [
+        _serialize_live_position(position, price if isinstance(price, (int, float)) else None)
+        for position, price in zip(positions, prices)
+    ]
+    return {
+        "ok": True,
+        "schema_version": "2026-08-20.1",
+        "as_of": datetime.utcnow().isoformat() + "Z",
+        "user": {
+            "telegram_id": telegram_id,
+            "role": workspace_role,
+        },
+        "portfolio": {
+            "open_position_count": len(serialized_positions),
+            "positions": serialized_positions,
+        },
+        "performance": performance,
+        "funnel": funnel,
+    }
 
 
 @router.get("/read-models/trader/{telegram_id}/recommendations")
-@_workspace_db_read
+@workspace_db_read
 def get_trader_recommendation_read_model(telegram_id: int, request: Request):
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
@@ -1041,7 +1023,7 @@ def _read_owned_paper_proof(telegram_id, public_ref, request):
 
 
 @router.get("/read-models/trader/{telegram_id}/recommendations/{public_ref:path}")
-@_workspace_db_read
+@workspace_db_read
 def get_owned_trader_recommendation_detail(
     telegram_id: int, public_ref: str, request: Request, paper_proof: bool = False,
 ):
@@ -1072,7 +1054,7 @@ def get_owned_trader_recommendation_detail(
 
 
 @router.get("/read-models/trader/{telegram_id}/historical")
-@_workspace_db_read
+@workspace_db_read
 def get_trader_historical_read_model(telegram_id: int, request: Request):
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
@@ -1082,7 +1064,7 @@ def get_trader_historical_read_model(telegram_id: int, request: Request):
 
 
 @router.get("/read-models/analysts")
-@_workspace_db_read
+@workspace_db_read
 def get_analyst_read_model(request: Request):
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
@@ -1109,7 +1091,7 @@ def get_analyst_read_model(request: Request):
 
 
 @router.get("/read-models/analyst/{telegram_id}/dashboard")
-@_workspace_db_read
+@workspace_db_read
 def get_analyst_dashboard_read_model(telegram_id: int, request: Request):
     """Return an analyst-owned, read-only dashboard using the canonical discovery metrics."""
     require_core_service_key(request.headers.get("authorization"))
@@ -1150,7 +1132,7 @@ def get_analyst_dashboard_read_model(telegram_id: int, request: Request):
 
 
 @router.get("/read-models/signals")
-@_workspace_db_read
+@workspace_db_read
 def get_public_signal_discovery(request: Request, asset: Optional[str] = None, window_days: int = 30, min_pnl_pct: Optional[float] = None):
     require_core_service_key(request.headers.get("authorization"))
     if window_days < 1 or window_days > 3650:
@@ -1189,7 +1171,8 @@ def get_public_signal_discovery(request: Request, asset: Optional[str] = None, w
 
 
 @router.post("/historical/intake")
-async def create_historical_web_intake(command: HistoricalWebIntakeCommand, request: Request):
+@workspace_db_command
+def create_historical_web_intake(command: HistoricalWebIntakeCommand, request: Request):
     """Stage Web paste/upload items through the existing historical batch/receipt model."""
     require_core_service_key(request.headers.get("authorization"))
     if not command.items or len(command.items) > HistoricalWebIntakeService.MAX_ITEMS:
@@ -1213,7 +1196,7 @@ async def create_historical_web_intake(command: HistoricalWebIntakeCommand, requ
 
 
 @router.get("/historical/intake")
-@_workspace_db_read
+@workspace_db_read
 def list_historical_web_intake(actor_telegram_id: int, request: Request, limit: int = 25):
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
@@ -1229,7 +1212,7 @@ def list_historical_web_intake(actor_telegram_id: int, request: Request, limit: 
 
 
 @router.get("/historical/intake/{batch_id}/report")
-@_workspace_db_read
+@workspace_db_read
 def get_historical_web_intake_report(batch_id: int, actor_telegram_id: int, request: Request):
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
@@ -1245,7 +1228,8 @@ def get_historical_web_intake_report(batch_id: int, actor_telegram_id: int, requ
 
 
 @router.post("/historical/intake/{batch_id}/items/{item_id}/correction")
-async def correct_historical_web_intake_item(batch_id: int, item_id: int, command: HistoricalItemCorrectionCommand, request: Request):
+@workspace_db_command
+def correct_historical_web_intake_item(batch_id: int, item_id: int, command: HistoricalItemCorrectionCommand, request: Request):
     """Save a user's explicit extraction correction through the historical Core chain."""
     require_core_service_key(request.headers.get("authorization"))
     if item_id != command.item_id or len(command.idempotency_key.strip()) < 16:
@@ -1268,7 +1252,7 @@ async def correct_historical_web_intake_item(batch_id: int, item_id: int, comman
 
 
 @router.get("/historical/intake/{batch_id}")
-@_workspace_db_read
+@workspace_db_read
 def get_historical_web_intake(batch_id: int, actor_telegram_id: int, request: Request):
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
@@ -1284,7 +1268,7 @@ def get_historical_web_intake(batch_id: int, actor_telegram_id: int, request: Re
 
 
 @router.get("/owner/review-batches")
-@_workspace_db_read
+@workspace_db_read
 def list_owner_review_batches(actor_telegram_id: int, request: Request):
     require_core_service_key(request.headers.get("authorization"))
     try:
@@ -1297,7 +1281,7 @@ def list_owner_review_batches(actor_telegram_id: int, request: Request):
 
 
 @router.get("/owner/review-batches/{batch_id}/preview")
-@_workspace_db_read
+@workspace_db_read
 def preview_owner_batch_review(batch_id: int, actor_telegram_id: int, request: Request, page: int = 0):
     require_core_service_key(request.headers.get("authorization"))
     try:
@@ -1308,7 +1292,8 @@ def preview_owner_batch_review(batch_id: int, actor_telegram_id: int, request: R
 
 
 @router.post("/owner/review-batches")
-async def execute_owner_review(command: OwnerReviewCommand, request: Request):
+@workspace_db_command
+def execute_owner_review(command: OwnerReviewCommand, request: Request):
     require_core_service_key(request.headers.get("authorization"))
     if len(command.idempotency_key.strip()) < 16:
         raise HTTPException(status_code=422, detail="Idempotency key is required")
@@ -1328,7 +1313,8 @@ async def execute_owner_review(command: OwnerReviewCommand, request: Request):
 
 
 @router.post("/owner/review-batches/{batch_id}/ingest-evidence")
-async def execute_evidence_ingestion(batch_id: int, command: EvidenceIngestCommand, request: Request):
+@workspace_db_command
+def execute_evidence_ingestion(batch_id: int, command: EvidenceIngestCommand, request: Request):
     require_core_service_key(request.headers.get("authorization"))
     if batch_id != command.batch_id or len(command.idempotency_key.strip()) < 16:
         raise HTTPException(status_code=422, detail="Invalid evidence ingestion command")
@@ -1352,7 +1338,8 @@ async def execute_historical_binance_replay(signal_id: int, command: HistoricalB
 
 
 @router.post("/owner/historical-drafts/{draft_id}/materialize")
-async def execute_historical_draft_materialization(draft_id: int, command: HistoricalDraftMaterializationCommand, request: Request):
+@workspace_db_command
+def execute_historical_draft_materialization(draft_id: int, command: HistoricalDraftMaterializationCommand, request: Request):
     """G5 owner command: materialize an accepted historical draft only, never replay."""
     require_core_service_key(request.headers.get("authorization"))
     if draft_id != command.draft_id or len(command.idempotency_key.strip()) < 16:
@@ -1371,7 +1358,8 @@ async def execute_historical_draft_materialization(draft_id: int, command: Histo
 
 
 @router.post("/owner/review-batches/{batch_id}/replay-binance")
-async def execute_reviewed_batch_binance_replay(batch_id: int, command: HistoricalBatchBinanceReplayCommand, request: Request):
+@workspace_db_command
+def execute_reviewed_batch_binance_replay(batch_id: int, command: HistoricalBatchBinanceReplayCommand, request: Request):
     require_core_service_key(request.headers.get("authorization"))
     if batch_id != command.batch_id or len(command.idempotency_key.strip()) < 16:
         raise HTTPException(status_code=422, detail="Invalid historical batch replay command")
@@ -1401,7 +1389,8 @@ async def execute_reviewed_batch_binance_replay(batch_id: int, command: Historic
 
 
 @router.post("/owner/historical-signals/{signal_id}/continuum-handoff/decision")
-async def execute_continuum_handoff_decision(signal_id: int, command: ContinuumHandoffDecisionCommand, request: Request):
+@workspace_db_command
+def execute_continuum_handoff_decision(signal_id: int, command: ContinuumHandoffDecisionCommand, request: Request):
     """Evaluate replay-to-live readiness only; no live entity or subscription is created."""
     require_core_service_key(request.headers.get("authorization"))
     if signal_id != command.signal_id or len(command.idempotency_key.strip()) < 16:
@@ -1474,7 +1463,8 @@ async def activate_continuum_trade(public_ref: str, command: ContinuumActivation
 
 
 @router.post("/owner/historical-signals/{signal_id}/g6-replay")
-async def execute_g6_historical_replay(signal_id: int, command: HistoricalG6ReplayCommand, request: Request):
+@workspace_db_command
+def execute_g6_historical_replay(signal_id: int, command: HistoricalG6ReplayCommand, request: Request):
     """Run G6 from a G5 materialized HistoricalSignal with Core-derived bounds."""
     require_core_service_key(request.headers.get("authorization"))
     if signal_id != command.signal_id or len(command.idempotency_key.strip()) < 16:
@@ -1494,7 +1484,8 @@ async def execute_g6_historical_replay(signal_id: int, command: HistoricalG6Repl
 
 
 @router.post("/owner/historical-receipts/{receipt_id}/replay-retry")
-async def execute_historical_replay_retry(receipt_id: int, command: HistoricalReplayRetryCommand, request: Request):
+@workspace_db_command
+def execute_historical_replay_retry(receipt_id: int, command: HistoricalReplayRetryCommand, request: Request):
     require_core_service_key(request.headers.get("authorization"))
     if receipt_id != command.receipt_id or len(command.idempotency_key.strip()) < 16:
         raise HTTPException(status_code=422, detail="Invalid historical replay retry command")
@@ -1508,7 +1499,7 @@ async def execute_historical_replay_retry(receipt_id: int, command: HistoricalRe
 
 
 @router.get("/owner/operations-feed")
-@_workspace_db_read
+@workspace_db_read
 def get_operations_feed(actor_telegram_id: int, request: Request):
     """Owner-only merged operations feed; financial payloads stay inside Core."""
     require_core_service_key(request.headers.get("authorization"))
@@ -1534,7 +1525,7 @@ def get_operations_feed(actor_telegram_id: int, request: Request):
 
 
 @router.get("/owner/r5-readiness")
-@_workspace_db_read
+@workspace_db_read
 def get_r5_readiness(actor_telegram_id: int, request: Request):
     """Owner-only operational R5 snapshot; this endpoint can never enable commerce."""
     require_core_service_key(request.headers.get("authorization"))
@@ -1585,7 +1576,7 @@ def get_r5_readiness(actor_telegram_id: int, request: Request):
 
 
 @router.get("/owner/historical-quality")
-@_workspace_db_read
+@workspace_db_read
 def get_historical_trust_quality(actor_telegram_id: int, request: Request, analyst_id: int | None = None, channel_id: int | None = None):
     """Owner-only, non-financial quality gate for historical trust evidence."""
     require_core_service_key(request.headers.get("authorization"))
@@ -1619,7 +1610,7 @@ def get_historical_trust_quality(actor_telegram_id: int, request: Request, analy
 
 
 @router.get("/owner/historical-trust-readiness")
-@_workspace_db_read
+@workspace_db_read
 def get_historical_trust_readiness(actor_telegram_id: int, request: Request, analyst_id: int | None = None, channel_id: int | None = None):
     """Owner-only fail-closed release gate for public historical ranking."""
     require_core_service_key(request.headers.get("authorization"))
@@ -1644,7 +1635,7 @@ def get_historical_trust_readiness(actor_telegram_id: int, request: Request, ana
         raise HTTPException(status_code=403, detail="Owner command rejected") from exc
 
 @router.get("/performance")
-@_workspace_db_read
+@workspace_db_read
 def get_user_performance(initData: str, request: Request):
     """Return Activated-only closed-trade performance for the authenticated user."""
     try:
@@ -1662,7 +1653,7 @@ def get_user_performance(initData: str, request: Request):
 
 
 @router.get("/funnel")
-@_workspace_db_read
+@workspace_db_read
 def get_user_funnel(initData: str, request: Request):
     """Return lifecycle conversion metrics for the authenticated user."""
     try:
@@ -1833,72 +1824,76 @@ async def get_signal_details(rec_id: int, request: Request):
         lifecycle = request.app.state.services.get("lifecycle_service")
         price_svc = request.app.state.services.get("price_service")
 
-        with session_scope() as session:
-            rec_orm = lifecycle.repo.get(session, rec_id)
-            if (not rec_orm or not is_scalar_recommendation_projection(rec_orm)
-                    or is_native_spot_paper_revision(getattr(rec_orm, 'native_acceptance_revision', None))):
-                return {"ok": False, "error": "Signal not found"}
+        def load_recommendation():
+            with session_scope() as session:
+                rec_orm = lifecycle.repo.get(session, rec_id)
+                if (not rec_orm or not is_scalar_recommendation_projection(rec_orm)
+                        or is_native_spot_paper_revision(getattr(rec_orm, 'native_acceptance_revision', None))):
+                    return None
+                return lifecycle.repo._to_entity(rec_orm)
 
-            rec = lifecycle.repo._to_entity(rec_orm)
-            
-            # Fetch Live Price
-            live_price = await price_svc.get_cached_price(rec.asset.value, rec.market, force_refresh=False)
-            if not live_price:
-                 live_price = float(_to_decimal(rec.entry.value))
+        rec = await run_workspace_db_read(request, load_recommendation)
+        if rec is None:
+            return {"ok": False, "error": "Signal not found"}
 
-            # Calculate PnL
-            _eff = effective_entry(rec)
-            entry_val = _to_decimal(getattr(_eff, 'value', _eff))
-            side_val = rec.side.value
-            pnl = float(price_return_pct(entry_val, live_price, side_val))
-            
-            # Format Targets
-            targets_ui = []
-            hit_targets = set()
-            # Basic hit detection from events
-            for e in rec.events:
-                 if "TP" in e.event_type and "HIT" in e.event_type:
-                     try: hit_targets.add(int(''.join(filter(str.isdigit, e.event_type))))
-                     except ValueError as _exc: _log_swallowed(log, "webapp:1561", _exc, level=logging.DEBUG)
-            
-            for i, t in enumerate(rec.targets.values, 1):
-                t_price = _to_decimal(t.price.value)
-                is_hit = i in hit_targets
-                # Also check live price if active
-                if not is_hit and rec.status == RecommendationStatusEnum.ACTIVE:
-                     if side_val == "LONG" and live_price >= t_price: is_hit = True
-                     elif side_val == "SHORT" and live_price <= t_price: is_hit = True
-                
-                targets_ui.append({
-                    "price": float(t_price),
-                    "roi": round(float(price_return_pct(entry_val, t_price, side_val)), 1),
-                    "hit": is_hit
-                })
+        # Fetch Live Price
+        live_price = await price_svc.get_cached_price(rec.asset.value, rec.market, force_refresh=False)
+        if not live_price:
+             live_price = float(_to_decimal(rec.entry.value))
 
-            # Format Timeline
-            timeline = []
-            for e in rec.events:
-                ts_str = e.event_timestamp.strftime("%H:%M")
-                desc = e.event_type.replace("_", " ").title()
-                if e.event_data and "price" in e.event_data:
-                    desc += f" @ {e.event_data['price']}"
-                timeline.append({"time": ts_str, "description": desc})
+        # Calculate PnL
+        _eff = effective_entry(rec)
+        entry_val = _to_decimal(getattr(_eff, 'value', _eff))
+        side_val = rec.side.value
+        pnl = float(price_return_pct(entry_val, live_price, side_val))
 
-            # Construct Response
-            signal_data = {
-                "asset": rec.asset.value,
-                "side": side_val,
-                "entry": float(entry_val),
-                "stop_loss": float(_to_decimal(rec.stop_loss.value)),
-                "live_price": live_price,
-                "pnl": pnl,
-                "leverage": _display_leverage(rec),
-                "status": rec.status.value,
-                "targets": targets_ui,
-                "events": timeline[-5:] # Last 5 events
-            }
+        # Format Targets
+        targets_ui = []
+        hit_targets = set()
+        # Basic hit detection from events
+        for e in rec.events:
+             if "TP" in e.event_type and "HIT" in e.event_type:
+                 try: hit_targets.add(int(''.join(filter(str.isdigit, e.event_type))))
+                 except ValueError as _exc: _log_swallowed(log, "webapp:1561", _exc, level=logging.DEBUG)
+
+        for i, t in enumerate(rec.targets.values, 1):
+            t_price = _to_decimal(t.price.value)
+            is_hit = i in hit_targets
+            # Also check live price if active
+            if not is_hit and rec.status == RecommendationStatusEnum.ACTIVE:
+                 if side_val == "LONG" and live_price >= t_price: is_hit = True
+                 elif side_val == "SHORT" and live_price <= t_price: is_hit = True
             
-            return {"ok": True, "signal": signal_data}
+            targets_ui.append({
+                "price": float(t_price),
+                "roi": round(float(price_return_pct(entry_val, t_price, side_val)), 1),
+                "hit": is_hit
+            })
+
+        # Format Timeline
+        timeline = []
+        for e in rec.events:
+            ts_str = e.event_timestamp.strftime("%H:%M")
+            desc = e.event_type.replace("_", " ").title()
+            if e.event_data and "price" in e.event_data:
+                desc += f" @ {e.event_data['price']}"
+            timeline.append({"time": ts_str, "description": desc})
+
+        # Construct Response
+        signal_data = {
+            "asset": rec.asset.value,
+            "side": side_val,
+            "entry": float(entry_val),
+            "stop_loss": float(_to_decimal(rec.stop_loss.value)),
+            "live_price": live_price,
+            "pnl": pnl,
+            "leverage": _display_leverage(rec),
+            "status": rec.status.value,
+            "targets": targets_ui,
+            "events": timeline[-5:] # Last 5 events
+        }
+
+        return {"ok": True, "signal": signal_data}
 
     except Exception as e:
         log.error("Signal Detail Error (%s)", type(e).__name__)
