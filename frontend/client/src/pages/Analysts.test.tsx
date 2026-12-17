@@ -1,7 +1,7 @@
 import React from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { Route, Router } from "wouter";
+import { Route, Router, Switch } from "wouter";
 import { memoryLocation } from "wouter/memory-location";
 
 let analystsState: Record<string, unknown>;
@@ -56,15 +56,15 @@ describe("authorized analyst Core views", () => {
     fireEvent.click(screen.getAllByText("أضف للمقارنة")[0]);
     expect(compare).toHaveBeenLastCalledWith({codes:["AN-1","AN-2"], market:"Futures", days:30, accountId:71}, expect.objectContaining({enabled:true}));
     expect(screen.getByText("73.17%")).toBeTruthy(); // display verbatim, not 3 / 4 = 75%
-    expect(screen.getByText("السجلات المأذونة: 7 · المقام: 4 مغلقة مقاسة")).toBeTruthy();
-    expect(screen.getAllByText(/داخل النطاق وخارج المقام: نشطة: 3/)).toHaveLength(2);
+    expect(screen.getByText("التوصيات المتاحة: 7 · حُسبت النتائج من 4 توصية مغلقة قابلة للقياس")).toBeTruthy();
+    expect(screen.getAllByText(/لم تدخل في حساب النتيجة: نشطة: 3/)).toHaveLength(2);
     expect(screen.getByText(/نسبة الفوز غير متاحة/)).toBeTruthy();
     expect(screen.queryByText("0%")).toBeNull();
   });
   it("links authorized recommendations to an authenticated proof, declaring remaining share and no partial R", () => {
     dossierState = { isSuccess:true, isFetchedAfterMount:true, fetchStatus:"idle", data: { authorization:{accountId:71,code:"AN-1",market:"Futures",days:30}, report: {...compareOne, recommendations:[row]} } };
     render(<Router hook={memoryLocation({ path: "/analysts/AN-1" }).hook}><Route path="/analysts/:code"><AnalystDossier/></Route></Router>);
-    expect(screen.getByRole("link", {name:"فتح رابط الإثبات المقيد"}).getAttribute("href")).toBe("/analysts/AN-1/proof/REC-PROOF?market=Futures");
+    expect(screen.getByRole("link", {name:"فتح رابط الإثبات المقيد"}).getAttribute("href")).toBe("/analysts/AN-1/proof/REC-PROOF?market=Futures&days=30");
     expect(screen.getByText("35%")).toBeTruthy();
     expect(screen.getByText(/لا عائد سعري كلي مقاس/)).toBeTruthy();
   });
@@ -103,6 +103,33 @@ describe("authorized analyst Core views", () => {
     actorId = 72;
     view.rerender(proofPage());
     expect(screen.queryByText("BTCUSDT")).toBeNull();
+  });
+
+  it("returns from proof to the exact known scope and only renders a newly authorized dossier", () => {
+    window.history.replaceState(null, "", "/analysts/AN-1?market=Spot&days=90#analyst-recommendations");
+    const dossier = { isSuccess: true, isFetchedAfterMount: true, fetchStatus: "idle", data: {
+      authorization: {accountId:71, code:"AN-1", market:"Spot", days:90}, report: {...compareOne, recommendations:[row]},
+    } };
+    dossierState = dossier;
+    proofState = {isError:true, isFetching:false};
+    const app = <Router><Switch>
+      <Route path="/analysts/:code/proof/:ref"><AnalystProof/></Route>
+      <Route path="/analysts/:code"><AnalystDossier/></Route>
+    </Switch></Router>;
+    const view = render(app);
+    fireEvent.click(screen.getByRole("link", { name: "فتح رابط الإثبات المقيد" }));
+    expect(screen.getByRole("heading", { name: "إثبات توصية مقيد" })).toBeTruthy();
+    const back = screen.getByRole("link", { name: "العودة إلى ملف المحلل" });
+    expect(back.getAttribute("href")).toBe("/analysts/AN-1?market=Spot&days=90#analyst-recommendations");
+    dossierState = { ...dossier, isFetchedAfterMount: false, isFetching: true, fetchStatus: "fetching" };
+    fireEvent.click(back);
+    expect((screen.getByLabelText("السوق") as HTMLSelectElement).value).toBe("Spot");
+    expect((screen.getByLabelText("الفترة") as HTMLSelectElement).value).toBe("90");
+    expect(screen.queryByText("BTCUSDT")).toBeNull();
+    dossierState = dossier;
+    view.unmount();
+    render(app);
+    expect(screen.getByText("BTCUSDT")).toBeTruthy();
   });
 
 });

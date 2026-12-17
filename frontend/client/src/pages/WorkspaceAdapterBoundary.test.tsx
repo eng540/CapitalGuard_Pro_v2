@@ -63,7 +63,7 @@ describe("Workspace real query boundary (no hook stubs)", () => {
       if (fail && url.includes("traderSnapshot")) return new Response("Internal Server Error", { status: 500 });
       return Response.json(trpcEnvelope(payload));
     });
-    await waitFor(() => expect(screen.getAllByText(/من Core الآن/).length).toBeGreaterThan(0));
+    await waitFor(() => expect(screen.getAllByText(/حسب آخر تحديث/).length).toBeGreaterThan(0));
     fail = true;
     await queryClient.invalidateQueries();
     await waitFor(() => expect(screen.getByText("تعذر تحميل القراءة الحية")).toBeTruthy(), { timeout: 5000 });

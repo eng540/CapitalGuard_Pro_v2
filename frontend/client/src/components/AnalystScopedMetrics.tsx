@@ -21,18 +21,18 @@ const labels: Record<string, string> = {
   ACTIVE: "نشطة", PENDING: "معلقة", CANCELLED: "ملغاة", EXPIRED_BEFORE_ENTRY: "انتهت قبل الدخول",
   CLOSE: "مغلقة", CLOSED: "مغلقة", other_unclassified: "غير مصنفة", OTHER_UNCLASSIFIED: "غير مصنفة",
 };
-export const analystMetricLabel = (value: string | null) => value ? labels[value] ?? value : "غير متاح";
+export const analystMetricLabel = (value: string | null) => value ? labels[value] ?? "غير مصنف" : "غير متاح";
 
 export function AnalystScopedMetrics({ report }: { report: AnalystScopedReport }) {
   const { scope } = report;
   return <div className="mt-4 space-y-3 text-sm">
     <p>{scope.market === "Spot" ? "فوري" : "عقود آجلة"} · {scope.days == null ? "مرجع واحد" : `${scope.days} يومًا`} · {scope.audience === "OWN_AUTHORIZED" ? "سجل المحلل الخاص" : "المنشور والمأذون للمشاهد فقط"}</p>
     {scope.days != null ? <p className="text-muted-foreground">تاريخ الإنشاء: <span className="inline-block">من <bdi>{scope.created_from_utc}</bdi></span> <span className="inline-block">حتى <bdi>{scope.created_through_utc}</bdi></span></p> : null}
-    <p className="font-semibold">السجلات المأذونة: {report.received} · المقام: {report.denominator} مغلقة مقاسة</p>
+    <p className="font-semibold">التوصيات المتاحة: {report.received} · حُسبت النتائج من {report.denominator} توصية مغلقة قابلة للقياس</p>
     {report.win_rate_pct == null ? <p>نسبة الفوز غير متاحة: لا نتيجة مقاسة في هذا النطاق.</p> : <p>نسبة الفوز <bdi>{report.win_rate_pct}%</bdi> · رابحة {report.wins} من {report.denominator} · خاسرة {report.losses} · متعادلة {report.breakeven}</p>}
-    <p>المنهج <bdi>{scope.method}</bdi> · الوحدة: عائد سعري · ليس عائد رأس مال</p>
+    <p>{scope.method === "summary_c_v1" ? "طريقة الحساب: تغيّر السعر على التوصيات المغلقة القابلة للقياس (الإصدار الأول)." : "طريقة الحساب غير معروفة."} هذه النتيجة ليست ربحًا أو خسارة لرأس المال.</p>
     <p className="text-muted-foreground">خارج النطاق: {scope.outside_scope.map(analystMetricLabel).join("، ")}</p>
-    <p className="text-muted-foreground">داخل النطاق وخارج المقام: {Object.keys(report.denominator_exclusions).length ? Object.entries(report.denominator_exclusions).map(([why, n]) => `${analystMetricLabel(why)}: ${n}`).join(" · ") : "لا استبعادات"}</p>
-    {Object.keys(report.basis_mix).length ? <p>مزيج الأسس: {Object.entries(report.basis_mix).map(([basis, n]) => `${analystMetricLabel(basis)}: ${n}`).join(" · ")}</p> : null}
+    <p className="text-muted-foreground">لم تدخل في حساب النتيجة: {Object.keys(report.denominator_exclusions).length ? Object.entries(report.denominator_exclusions).map(([why, n]) => `${analystMetricLabel(why)}: ${n}`).join(" · ") : "لا استبعادات"}</p>
+    {Object.keys(report.basis_mix).length ? <p>طرق حساب النتائج: {Object.entries(report.basis_mix).map(([basis, n]) => `${analystMetricLabel(basis)}: ${n}`).join(" · ")}</p> : null}
   </div>;
 }
