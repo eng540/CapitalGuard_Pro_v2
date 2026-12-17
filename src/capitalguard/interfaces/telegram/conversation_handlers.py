@@ -13,6 +13,7 @@ import re
 import uuid
 import time
 import asyncio
+from sqlalchemy import select
 from decimal import Decimal, InvalidOperation
 from typing import List, Optional, Any
 
@@ -30,9 +31,9 @@ from capitalguard.infrastructure.db.uow import independent_read_session, uow_tra
 # --- Helpers & UI ---
 from .helpers import get_service, _get_attr, _format_price
 from . import management_handlers as _mh, role_menu
-from capitalguard.application.services.creation_service import RecommendationValidationError, TelegramMarketReviewRequired
+from capitalguard.application.services.creation_service import RecommendationValidationError
 from capitalguard.application.services.telegram_market_entry import (
-    MANUAL, REVIEW_KEY as _MARKET_REVIEW_KEY, VENUE, TelegramMarketReview, financial_terms, parse_explicit_manual_price, positive_price,
+    REVIEW_KEY as _MARKET_REVIEW_KEY,
 )
 from capitalguard.domain.protection_policy import ProtectionPolicyError
 from .ui_texts import build_review_text_with_price
@@ -54,7 +55,11 @@ from capitalguard.application.services.creation_service import CreationService
 from capitalguard.infrastructure.db.repository import ChannelRepository, UserRepository
 from capitalguard.infrastructure.db.uow import queue_telegram_after_commit
 from capitalguard.domain.entities import UserTradeStatus
-from capitalguard.infrastructure.db.models import UserType as UserTypeEntity
+from capitalguard.infrastructure.db.models import Recommendation, UserType as UserTypeEntity
+from capitalguard.config import settings
+from capitalguard.application.services.web_command_service import (WebCommandError, WebCommandService, WebConfirmationPending,
+    WebMarketPreviewAlreadyUsed, WebMarketReviewChanged)
+from capitalguard.domain.preview_binding import PreviewBindingError, bind_analyst_preview
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 
@@ -79,19 +84,12 @@ _SAFE_USER_ERROR_PATTERNS = (
 )
 _GENERIC_USER_ERROR = "The operation failed. Please try again."
 
-_MARKET_REENTRY = "تعذّر اعتماد معاينة MARKET الحالية. أعد معاينة الطلب قبل التأكيد."
-_MARKET_QUOTE_UNAVAILABLE = (
-    "تعذّر جلب سعر لحظي موثوق للسوق المختار. حاول مرة أخرى. "
-    "الإدخال اليدوي متاح للمحلل النشط في محادثته الخاصة: يدوي سعر_الدخول وقف_الخسارة الأهداف..."
-)
-_MARKET_LEVELS_REJECTED = "السعر اللحظي متاح، لكن الوقف أو الأهداف لا تتوافق معه. راجع المستويات قبل إعادة المعاينة."
+_MARKET_LIMIT_ALTERNATIVE = 'يتطلب MARKET سعر مكان موثقًا داخل النطاق. للدخول الذي تكتبه بنفسك اختر LIMIT المعلن؛ يبقى معلقًا حتى يبلغه السعر.'
+_MARKET_QUOTE_UNAVAILABLE = 'سعر المكان غير متاح أو متقادم. ' + _MARKET_LIMIT_ALTERNATIVE
+_MARKET_INPUT_REQUIRED = 'أدخل وقف الخسارة وحدّي النطاق ثم الأهداف. ' + _MARKET_LIMIT_ALTERNATIVE
 _SAFE_PRICES_ERRORS = frozenset({
-    "تنسيق السوق: وقف الخسارة ثم الأهداف...",
-    "تعذر جلب سعر السوق الحالي.",
-    "الإدخال اليدوي متاح فقط لمحلل نشط في محادثته الخاصة.",
-    "أدخل: يدوي سعر_الدخول وقف_الخسارة الأهداف...",
-    _MARKET_REENTRY,
-    _MARKET_QUOTE_UNAVAILABLE,
+    _MARKET_LIMIT_ALTERNATIVE,
+    _MARKET_INPUT_REQUIRED,
     "تنسيق LIMIT/STOP: سعر الدخول، وقف الخسارة، ثم الأهداف...",
     "لم يتم تحليل أي أهداف صالحة.",
     "Entry and SL must be positive finite Decimals.",
@@ -619,7 +617,7 @@ async def type_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
             log.warning("Failed to fetch live price (%s)", type(e).__name__)
 
     prompt = (
-        "<b>الخطوة 4/4: الأسعار</b>\nأدخل: <code>وقف الخسارة الأهداف...</code>"
+        "<b>الخطوة 4/4: الأسعار</b>\nأدخل: <code>وقف_الخسارة أدنى_دخول أعلى_دخول الأهداف...</code>\nMARKET يستخدم سعر المكان الموثق فقط. للدخول المكتوب اختر LIMIT."
         if order_type == 'MARKET'
         else "<b>الخطوة 4/4: الأسعار</b>\nأدخل: <code>سعر الدخول وقف الخسارة الأهداف...</code>"
     )
@@ -637,26 +635,14 @@ def _market_actor(update):
     return actor_id if type(actor_id) is int and actor_id > 0 and not getattr(actor, 'is_bot', False) else None
 
 
-def _authorized_manual_market_input(update, actor_id):
-    message = update.message
-    if (actor_id is None or getattr(getattr(update, 'effective_chat', None), 'type', None) != 'private'
-            or getattr(message, 'forward_origin', None) is not None
-            or getattr(message, 'via_bot', None) is not None
-            or getattr(message, 'is_automatic_forward', False)):
-        return False
-    with independent_read_session() as session:
-        user = UserRepository(session).find_by_telegram_id(actor_id)
-        return bool(user and user.is_active and user.user_type == UserTypeEntity.ANALYST
-                    and user.telegram_user_id == actor_id)
-
-
-def _stage_market_terms(draft, actor_id, origin):
-    if actor_id is None:
-        raise TelegramMarketReviewRequired()
-    # A button on an older review message cannot confirm new financial terms.
-    revision = str(uuid.uuid4())
-    draft[_MARKET_REVIEW_KEY] = TelegramMarketReview(actor_id, origin, revision, financial_terms(draft)).as_state()
-    draft['token'] = revision
+def _market_recommendation(draft):
+    return {
+        'asset': draft['asset'], 'market': draft.get('market', 'Futures'), 'side': draft['side'],
+        'order_type': 'MARKET', 'entry': Decimal('0'), 'stop_loss': draft['stop_loss'],
+        'targets': draft['targets'], 'notes': (draft.get('notes') or '').strip(),
+        'target_channel_ids': set(draft['target_channel_ids']), 'market_entry_band': draft['market_entry_band'],
+        **({'leverage_x': draft['leverage_x']} if draft.get('leverage_x') is not None else {}),
+    }
 
 
 _PLAN_REVIEW_KEY = 'reviewed_entry_plan'
@@ -739,39 +725,27 @@ async def _save_reviewed_draft(service, user_id, db_session, draft):
             return await service.create_and_publish_recommendation_async(
                 user_id, db_session, _telegram_plan_review=draft.get(_PLAN_REVIEW_KEY), **draft_terms)
         return await service.create_and_publish_recommendation_async(user_id, db_session, **draft)
-    terms = {key: val for key, val in draft.items() if key != _MARKET_REVIEW_KEY}
-    return await service.create_reviewed_telegram_market_async(
-        user_id, db_session, TelegramMarketReview.from_state(draft.get(_MARKET_REVIEW_KEY)), **terms,
+    review = draft.get(_MARKET_REVIEW_KEY)
+    if not isinstance(review, dict) or review.get('actor') != int(user_id) or review.get('revision') != draft.get('token'):
+        raise WebCommandError("A current signed Telegram MARKET preview is required.")
+    receipt = await WebCommandService().confirm_analyst_recommendation(
+        db_session, actor_telegram_id=int(user_id), idempotency_key="core-derives-preview-ref",
+        creation_service=service, recommendation=_market_recommendation(draft),
+        reviewed_market_entry=review['preview']['entry'], preview_token=review['preview_token'], creation_surface="telegram",
     )
+    rec = db_session.scalar(select(Recommendation).where(Recommendation.public_ref == receipt['public_ref']))
+    if rec is None:
+        raise RuntimeError('Signed MARKET receipt has no stored recommendation')
+    return rec, {"activation_scheduled": True, **receipt}
 
 
 async def _renew_market_review(update, context, exc):
     draft = context.user_data[DRAFT_KEY]
     draft.pop(_MARKET_REVIEW_KEY, None)
     draft.pop('token', None)
-    failure_text = {
-        "QUOTE_UNAVAILABLE": _MARKET_QUOTE_UNAVAILABLE,
-        "LEVELS_REJECTED": _MARKET_LEVELS_REJECTED,
-    }.get(exc.reason, _MARKET_REENTRY)
-    if exc.venue_price is not None:
-        service = get_service(context, 'creation_service', CreationService)
-        try:
-            service.validate_recommendation_data(draft['side'], exc.venue_price, draft['stop_loss'], draft['targets'])
-        except RecommendationValidationError:
-            log.debug('Market source returned; entered levels need review')
-            failure_text = _MARKET_LEVELS_REJECTED
-        else:
-            draft['entry'] = exc.venue_price
-            _stage_market_terms(draft, _market_actor(update), VENUE)
-            await update.callback_query.message.reply_text(
-                'تغيّر سعر السوق. لم يُحفظ شيء؛ اعتمد المعاينة الجديدة قبل الحفظ.'
-                if exc.reason == 'MARKET_REVIEW_CHANGED'
-                else 'عاد سعر السوق؛ يرجى اعتماد المعاينة الجديدة قبل الحفظ.'
-            )
-            next_state = await show_review_card(update, context)
-            return AWAITING_PRICES if next_state == AWAITING_PRICES else AWAITING_REVIEW
     draft.pop('entry', None)
-    await safe_edit_message(update.callback_query, text=failure_text)
+    await safe_edit_message(update.callback_query,
+        text='لم تُحفظ توصية. انتهت المعاينة أو لم يعد سعر المكان طازجًا داخل النطاق. أعد إدخال الشروط وراجع بطاقة جديدة. ' + _MARKET_LIMIT_ALTERNATIVE)
     return AWAITING_PRICES
 
 
@@ -790,28 +764,14 @@ async def prices_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             draft.pop(_MARKET_REVIEW_KEY, None)
             draft.pop('token', None)
             draft.pop('entry', None)
-            actor_id = _market_actor(update)
-            explicit = bool(tokens and tokens[0].casefold() in {'يدوي', 'manual'})
-            manual = None
-            if explicit:
-                if len(tokens) < 4 or (manual := parse_explicit_manual_price(tokens[1])) is None:
-                    raise ValueError("أدخل: يدوي سعر_الدخول وقف_الخسارة الأهداف...")
-                if not _authorized_manual_market_input(update, actor_id):
-                    raise ValueError("الإدخال اليدوي متاح فقط لمحلل نشط في محادثته الخاصة.")
-                tokens = tokens[2:]
-            if len(tokens) < 2:
-                raise ValueError("تنسيق السوق: وقف الخسارة ثم الأهداف...")
-            stop_loss, targets = parse_number(tokens[0]), parse_targets_list(tokens[1:])
-            price_service = get_service(context, "price_service", PriceService)
-            live = positive_price(await price_service.get_cached_price(
-                draft['asset'], draft.get('market', 'Futures'), True, allow_coingecko=False,
-            ))
-            entry = live if live is not None else manual
-            if entry is None or actor_id is None:
-                raise ValueError(_MARKET_QUOTE_UNAVAILABLE if entry is None and actor_id is not None else _MARKET_REENTRY)
-            creation_service._validate_recommendation_data(draft['side'], entry, stop_loss, targets)
-            draft.update(entry=entry, stop_loss=stop_loss, targets=targets)
-            _stage_market_terms(draft, actor_id, VENUE if live is not None else MANUAL)
+            if tokens and tokens[0].casefold() in {'يدوي', 'manual'}:
+                raise RecommendationValidationError(_MARKET_LIMIT_ALTERNATIVE)
+            if len(tokens) < 4:
+                raise RecommendationValidationError(_MARKET_INPUT_REQUIRED)
+            stop_loss, targets = parse_number(tokens[0]), parse_targets_list(tokens[3:])
+            arabic_numbers = str.maketrans('٠١٢٣٤٥٦٧٨٩٫', '0123456789.')
+            draft.update(stop_loss=stop_loss, targets=targets,
+                         market_entry_band={'min':tokens[1].translate(arabic_numbers),'max':tokens[2].translate(arabic_numbers)})
         else:
             if len(tokens) < 3: raise ValueError("تنسيق LIMIT/STOP: سعر الدخول، وقف الخسارة، ثم الأهداف...")
             entry, stop_loss = parse_number(tokens[0]), parse_number(tokens[1])
@@ -838,30 +798,41 @@ async def show_review_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.callback_query.message if update.callback_query else update.effective_message
     price_service = get_service(context, "price_service", PriceService)
     if str(draft.get('order_type')).upper() == 'MARKET':
-        review = TelegramMarketReview.from_state(draft.get(_MARKET_REVIEW_KEY))
+        draft.pop(_MARKET_REVIEW_KEY, None)
+        draft.pop('token', None)
+        draft.pop('entry', None)
         actor_id = _market_actor(update)
-        valid = (type(review) is TelegramMarketReview and review.actor_id == actor_id
-                 and review.revision == draft.get('token') and review.terms == financial_terms(draft))
-        if not valid:
-            # Imported text and old drafts may propose terms, never a manual entry.
-            draft.pop(_MARKET_REVIEW_KEY, None)
-            draft.pop('token', None)
-            draft.pop('entry', None)
-            observed = positive_price(await price_service.get_cached_price(
-                draft['asset'], draft.get('market', 'Futures'), True, allow_coingecko=False,
-            ))
-            if observed is None or actor_id is None:
-                await message.reply_text(_MARKET_QUOTE_UNAVAILABLE if actor_id is not None else _MARKET_REENTRY)
-                return AWAITING_PRICES
-            service = get_service(context, 'creation_service', CreationService)
-            try:
-                service.validate_recommendation_data(draft['side'], observed, draft['stop_loss'], draft['targets'])
-            except RecommendationValidationError:
-                await message.reply_text(_MARKET_LEVELS_REJECTED)
-                return AWAITING_PRICES
-            draft['entry'] = observed
-            _stage_market_terms(draft, actor_id, VENUE)
-        preview_price = None  # the renderer takes its price from the server-held review
+        if actor_id is None or 'market_entry_band' not in draft:
+            await message.reply_text(_MARKET_INPUT_REQUIRED)
+            return AWAITING_PRICES
+        creation = get_service(context, 'creation_service', CreationService)
+        try:
+            with independent_read_session() as session:
+                user = UserRepository(session).find_by_telegram_id(actor_id)
+                if not user or not user.is_active or user.user_type != UserTypeEntity.ANALYST:
+                    raise RecommendationValidationError('An active analyst is required.')
+                allowed = ChannelRepository(session).list_by_analyst(user.id, only_active=True)
+                selected = context.user_data.get(CHANNEL_PICKER_KEY, {ch.telegram_channel_id for ch in allowed})
+                draft['target_channel_ids'] = set(selected)
+                terms = _market_recommendation(draft)
+                card = await creation.preview_recommendation_async(str(actor_id), session, explicit_channel_selection=True, **terms)
+            envelope = bind_analyst_preview(settings.API_KEY or settings.TELEGRAM_BOT_TOKEN, actor_id, terms, card)
+        except RecommendationValidationError as exc:
+            failures = {
+                'A fresh venue-timed price is required. Refresh the form price.': _MARKET_QUOTE_UNAVAILABLE,
+                'Signed entry must be strictly inside the approved MARKET band.': 'سعر المكان خارج النطاق المدخل. ' + _MARKET_LIMIT_ALTERNATIVE,
+                'The MARKET entry band must be strictly between the stop and first target.': 'يجب أن يكون النطاق كاملاً بين الوقف وأول هدف. ' + _MARKET_LIMIT_ALTERNATIVE,
+            }
+            await message.reply_text(failures.get(str(exc), 'تعذرت المعاينة: تحقق من حدّي النطاق والوقف والأهداف. ' + _MARKET_LIMIT_ALTERNATIVE))
+            return AWAITING_PRICES
+        except (PreviewBindingError, KeyError, ValueError):
+            await message.reply_text('تعذّر توقيع المعاينة. لم تُحفظ توصية. ' + _MARKET_LIMIT_ALTERNATIVE)
+            return AWAITING_PRICES
+        revision = str(uuid.uuid4())
+        draft[_MARKET_REVIEW_KEY] = {**envelope, 'actor': actor_id, 'revision': revision}
+        draft['token'] = revision
+        draft['entry'] = Decimal(envelope['preview']['entry'])
+        preview_price = None
     else:
         if draft.get('entry_plan_terms') is not None:
             _stage_plan_terms(draft, _market_actor(update))
@@ -936,13 +907,22 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
                 selected_ids = context.user_data.get(CHANNEL_PICKER_KEY, {ch.telegram_channel_id for ch in all_channels})
             draft['target_channel_ids'] = selected_ids
             
-            created_rec_entity, _ = await _save_reviewed_draft(creation_service, str(query.from_user.id), db_session, draft)
+            created_rec_entity, receipt = await _save_reviewed_draft(creation_service, str(query.from_user.id), db_session, draft)
             
             display_ref = getattr(created_rec_entity, "display_ref", None) or f"REC-{created_rec_entity.id}"
             public_ref = getattr(created_rec_entity, "public_ref", None)
             identity = f"{display_ref} · {public_ref}" if public_ref and public_ref != display_ref else display_ref
             msg = (f"✅ حُفظت الحالة الورقية دون نشر. (ID: {identity})" if paper else
                    f"✅ تم الحفظ! (ID: {identity})\n\nجاري النشر الآن في {len(selected_ids)} قناة...")
+            market_confirmation = receipt.get('market_confirmation')
+            if market_confirmation:
+                msg += (f"\nالدخول المراجع المسجّل: {market_confirmation['reviewed_entry']}"
+                        f" · سعر المنصة عند التأكيد: {market_confirmation['venue_price']}"
+                        f" · الفرق: {market_confirmation['delta_from_reviewed_entry']}")
+                async def acknowledge_committed_market():
+                    await safe_edit_message(query, text=msg)
+                if not queue_telegram_after_commit(db_session, acknowledge_committed_market):
+                    raise RuntimeError('Signed MARKET confirmation needs commit before presentation')
             owner = getattr(getattr(creation_service, 'alert_service', None), 'native_stage_b_evidence_owner', None)
             arm = getattr(owner, 'arm_paper_acceptance', None) if paper else None
             if paper:
@@ -953,13 +933,11 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
 
                 if not queue_telegram_after_commit(db_session, acknowledge_committed_paper):
                     raise RuntimeError('Paper save needs a transaction commit before presentation')
-            else:
+            elif not market_confirmation:
                 await safe_edit_message(query, text=msg)
 
-            # P1: activation runs after this handler's transaction commits (one path for bot, web and TradingView).
-            creation_service.schedule_activation_after_commit(
-                db_session, created_rec_entity.id, db_user.id, selected_ids
-            )
+            if not receipt.get('activation_scheduled'):
+                creation_service.schedule_activation_after_commit(db_session, created_rec_entity.id, db_user.id, selected_ids)
             
             clean_creation_state(context)
             return ConversationHandler.END
@@ -983,7 +961,14 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
             clear_stray_input_state(context)
             return ConversationHandler.END
 
-    except TelegramMarketReviewRequired as exc:
+    except WebConfirmationPending:
+        await safe_edit_message(query, text='التأكيد نفسه قيد التحقق. لا تُنشئ توصية أخرى.')
+        return AWAITING_REVIEW
+    except WebMarketPreviewAlreadyUsed:
+        await safe_edit_message(query, text='استُخدمت المعاينة من قبل. راجع توصياتك؛ لم يُنشأ سجل جديد.')
+        clean_creation_state(context)
+        return ConversationHandler.END
+    except WebCommandError as exc:
         return await _renew_market_review(update, context, exc)
     except RecommendationValidationError as exc:
         return await _finish_invalid_review(query, context, exc, 'publish_now')
@@ -1032,6 +1017,9 @@ async def channel_picker_handler(update: Update, context: ContextTypes.DEFAULT_T
             return AWAITING_PRICES if next_state == AWAITING_PRICES else AWAITING_REVIEW
 
         elif action == CallbackAction.CONFIRM.value:
+            if str(draft.get('order_type', '')).upper() == 'MARKET':
+                # Channels are part of the signed card. The picker never confirms a different set.
+                return await show_review_card(update, context)
             # ✅ Move service retrieval *inside* the block
             creation_service = get_service(context, "creation_service", CreationService)
 
@@ -1042,7 +1030,7 @@ async def channel_picker_handler(update: Update, context: ContextTypes.DEFAULT_T
 
             draft['target_channel_ids'] = selected_ids
             
-            created_rec_entity, _ = await _save_reviewed_draft(creation_service, str(query.from_user.id), db_session, draft)
+            created_rec_entity, receipt = await _save_reviewed_draft(creation_service, str(query.from_user.id), db_session, draft)
             
             display_ref = getattr(created_rec_entity, "display_ref", None) or f"REC-{created_rec_entity.id}"
             public_ref = getattr(created_rec_entity, "public_ref", None)
@@ -1073,7 +1061,14 @@ async def channel_picker_handler(update: Update, context: ContextTypes.DEFAULT_T
             await query.edit_message_reply_markup(reply_markup=keyboard)
             return AWAITING_CHANNELS
 
-    except TelegramMarketReviewRequired as exc:
+    except WebConfirmationPending:
+        await safe_edit_message(query, text='التأكيد نفسه قيد التحقق. لا تُنشئ توصية أخرى.')
+        return AWAITING_REVIEW
+    except WebMarketPreviewAlreadyUsed:
+        await safe_edit_message(query, text='استُخدمت المعاينة من قبل. راجع توصياتك؛ لم يُنشأ سجل جديد.')
+        clean_creation_state(context)
+        return ConversationHandler.END
+    except WebCommandError as exc:
         return await _renew_market_review(update, context, exc)
     except RecommendationValidationError as exc:
         return await _finish_invalid_review(query, context, exc, 'channel_picker')

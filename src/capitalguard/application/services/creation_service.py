@@ -39,7 +39,7 @@ from capitalguard.application.services.identity_service import IdentityService
 from capitalguard.application.services.channel_following import get_channel_following
 from capitalguard.application.services.scalar_source_access import ScalarSourceGrant, resolve_scalar_source
 from capitalguard.application.services.telegram_market_entry import (
-    MANUAL, VENUE, TelegramMarketReview, exact_manual_price, financial_terms, positive_price,
+    VENUE, exact_storable_price,
 )
 from capitalguard.application.services.web_venue_quote import remaining_web_venue_ms, resolve_web_venue_quote
 from capitalguard.infrastructure.market.card_quotes import CardObservedQuote
@@ -76,15 +76,6 @@ class RecommendationValidationError(ValueError):
     boundary passes only this class (and WebCommandError) through to callers.
     """
 
-
-
-class TelegramMarketReviewRequired(RecommendationValidationError):
-    """A Telegram preview cannot be committed; a fresh venue price may seed a new preview only."""
-
-    def __init__(self, venue_price: Optional[Decimal] = None, *, reason: str = "REVIEW_REQUIRED"):
-        super().__init__("Market entry requires a fresh preview.")
-        self.venue_price = venue_price
-        self.reason = reason
 
 
 # --- Helper Functions ---
@@ -504,6 +495,10 @@ class CreationService:
 
         effective_entry = entry
         live_price = None
+        market_review = {}
+        band = kwargs.get("market_entry_band")
+        if band is not None and order_type != OrderTypeEnum.MARKET:
+            raise RecommendationValidationError("An entry band is only available for MARKET.")
         if order_type == OrderTypeEnum.MARKET:
             from capitalguard.application.services.price_service import PriceService
             asset = PriceService()._normalize_symbol(asset)
@@ -512,6 +507,21 @@ class CreationService:
             if not remaining:
                 raise RecommendationValidationError('A fresh venue-timed price is required. Refresh the form price.')
             live_price = effective_entry = quote.price
+            from capitalguard.domain.preview_binding import PreviewBindingError, market_band_width_pct, validated_market_entry_band
+            if band is None:
+                raise RecommendationValidationError("An approved MARKET entry band is required.")
+            try:
+                lower, upper = validated_market_entry_band(band, effective_entry, side, stop_loss, targets[0]["price"])
+            except (PreviewBindingError, IndexError) as exc:
+                raise RecommendationValidationError(str(exc) if isinstance(exc, PreviewBindingError) else "MARKET targets are required.") from exc
+            if exact_storable_price(effective_entry) is None:
+                raise RecommendationValidationError("The observed MARKET entry cannot be stored without rounding.")
+            market_review = {
+                "market_entry_band": band,
+                "market_entry_band_width_pct": market_band_width_pct(lower, upper, effective_entry),
+                "_market_observation": {"observed_at": quote.observed_at.isoformat(), "source": quote.source, "band": band},
+            }
+
 
         self.validate_recommendation_data(side, effective_entry, stop_loss, targets)
         await self._require_valid_stop_entry(order_type, side, asset, market, effective_entry)
@@ -531,6 +541,7 @@ class CreationService:
         return {
             "schema_version": 1,
             "mode": "PREVIEW",
+            **market_review,
             **({"paper_only": True} if paper_only else {}),
             "asset": asset,
             "side": side,
@@ -544,14 +555,6 @@ class CreationService:
             "leverage_x": kwargs.get("leverage_x"),
             "notes": kwargs.get("notes") or "",
         }
-
-    async def create_reviewed_telegram_market_async(self, user_id, db_session, review, **kwargs):
-        """Only the Telegram conversation can pass its server-held reviewed terms."""
-        if type(review) is not TelegramMarketReview:
-            raise TelegramMarketReviewRequired()
-        return await self.create_and_publish_recommendation_async(
-            user_id, db_session, _telegram_market_review=review, **kwargs,
-        )
 
     # --- MAIN ENTRY POINT (Analyst Creator) ---
     @staticmethod
@@ -567,8 +570,9 @@ class CreationService:
                 and all(p.is_finite() and p > max(levels) and w.is_finite() and 0 < w <= 100 for p, w in targets)
                 and all(a[0] < b[0] for a, b in zip(targets, targets[1:])) and sum(w for _, w in targets) == 100)
 
-    async def create_and_publish_recommendation_async(self, user_id: str, db_session: Session, *, _telegram_market_review: Optional[TelegramMarketReview] = None,
-            _web_venue_market_quote: Optional[CardObservedQuote] = None, _telegram_plan_review=None, **kwargs) -> Tuple[Optional[RecommendationEntity], Dict]:
+    async def create_and_publish_recommendation_async(self, user_id: str, db_session: Session, *, _web_venue_market_quote: Optional[CardObservedQuote] = None,
+            _web_market_confirmation_quote: Optional[CardObservedQuote] = None,
+            _signed_market_preview_token: str | None = None, _telegram_plan_review=None, **kwargs) -> Tuple[Optional[RecommendationEntity], Dict]:
         """
         Lightweight Creator: التحقق + الحفظ كظل + العودة فوراً.
         هذه الدالة سريعة جداً لضمان استجابة الواجهة.
@@ -576,15 +580,6 @@ class CreationService:
         user = UserRepository(db_session).find_by_telegram_id(_parse_int_user_id(user_id))
         if not user or user.user_type != UserTypeEntity.ANALYST:
             raise RecommendationValidationError("Only analysts can create recommendations.")
-        if _telegram_market_review is not None:
-            reviewed = _telegram_market_review
-            if (type(reviewed) is not TelegramMarketReview or reviewed.origin not in (VENUE, MANUAL)
-                    or str(kwargs.get('order_type')).upper() != 'MARKET'
-                    or not user.is_active or user.telegram_user_id != reviewed.actor_id
-                    or reviewed.revision != kwargs.get('token') or exact_manual_price(reviewed.entry) is None
-                    or reviewed.terms != financial_terms(kwargs)):
-                raise TelegramMarketReviewRequired()
-        
         plan = None
         terms = kwargs.get('entry_plan_terms')
         if terms is not None:
@@ -630,8 +625,11 @@ class CreationService:
         # The new explicit kind lives in native_order_kind; never reinterpret
         # STOP_MARKET or an existing LIMIT as BREAKOUT.
         order_type = OrderTypeEnum.LIMIT if native else OrderTypeEnum[explicit_order]
-        if _web_venue_market_quote is not None and (order_type != OrderTypeEnum.MARKET or entry != 0
-                or not user.is_active or _telegram_market_review is not None):
+        if order_type == OrderTypeEnum.MARKET:
+            from capitalguard.application.services.price_service import PriceService
+            asset = PriceService()._normalize_symbol(asset)
+        elif any(x is not None for x in (_web_venue_market_quote, _web_market_confirmation_quote,
+                                         _signed_market_preview_token, kwargs.get('market_entry_band'))):
             raise RecommendationValidationError('Invalid venue MARKET confirmation.')
         leverage_x = _validate_leverage_x(kwargs.get('leverage_x'), market)
         target_channel_ids = set(kwargs.get("target_channel_ids") or set())
@@ -645,57 +643,54 @@ class CreationService:
             if not target_channel_ids.issubset(active_channel_ids):
                 raise RecommendationValidationError("One or more selected channels are not active for this analyst.")
         
-        # MARKET confirmation prefers a correctly scoped venue quote. Only
-        # Telegram's new internal contract distinguishes its verified manual input.
         market_audit = {}
         if order_type == OrderTypeEnum.MARKET:
+            from capitalguard.config import settings
+            from capitalguard.domain.preview_binding import (PreviewBindingError, exact_price_delta, market_entry_band,
+                recommendation_content_hash, validated_market_entry_band, verify_preview_token)
+            if not (isinstance(_web_venue_market_quote, CardObservedQuote) and
+                    isinstance(_web_market_confirmation_quote, CardObservedQuote) and
+                    _signed_market_preview_token and kwargs.get('market_entry_band') is not None):
+                raise RecommendationValidationError('MARKET requires a reviewed venue price. Use LIMIT for an explicitly entered price.')
+            if entry != 0 or not user.is_active:
+                raise RecommendationValidationError('Invalid venue MARKET confirmation.')
+            current = _web_market_confirmation_quote
+            reviewed = _web_venue_market_quote
+            final_entry = reviewed.price
+            permitted_sources = ('BINANCE_WS', 'BINANCE_REST') if market == 'Futures' else ('BINANCE_WS',)
+            try:
+                claims = verify_preview_token(settings.API_KEY or settings.TELEGRAM_BOT_TOKEN, _signed_market_preview_token,
+                    user.telegram_user_id, recommendation_content_hash(kwargs, format(final_entry, 'f')))
+                observation = claims['market_observation']
+                lower, upper = validated_market_entry_band(kwargs['market_entry_band'], final_entry, side, sl, targets[0]['price'])
+                if (market_entry_band(observation['band']) != (lower, upper) or
+                    (reviewed.symbol, reviewed.market) != (asset, market) or
+                    reviewed.source not in permitted_sources or observation['source'] != reviewed.source or
+                    datetime.fromisoformat(observation['observed_at']) != reviewed.observed_at or
+                    exact_storable_price(final_entry) is None):
+                    raise PreviewBindingError('market evidence')
+            except (KeyError, IndexError, TypeError, ValueError, ArithmeticError) as exc:
+                raise RecommendationValidationError('Invalid signed MARKET confirmation. Nothing was saved.') from exc
+            if not remaining_web_venue_ms(current, asset, market) or not lower < current.price < upper:
+                raise RecommendationValidationError('A fresh venue price inside the approved band is required. Re-preview; nothing was saved.')
             status = RecommendationStatusEnum.ACTIVE
-            live = None
-            if _web_venue_market_quote is None:
-                live = await self.price_service.get_cached_price(asset, market, True, allow_coingecko=False)
-            if _web_venue_market_quote is not None:
-                if not remaining_web_venue_ms(_web_venue_market_quote, asset, market):
-                    raise RecommendationValidationError('A fresh venue-timed price is required. Refresh the form price.')
-                final_entry = _web_venue_market_quote.price
-                market_audit = {'observation': 'PRICE_OBSERVED', 'observed_price': str(final_entry),
-                                'entry_source': VENUE, 'venue_observed_at': _web_venue_market_quote.observed_at.isoformat()}
-            elif _telegram_market_review is not None:
-                fresh = positive_price(live)
-                if fresh is not None and _telegram_market_review.origin == VENUE:
-                    if fresh != _telegram_market_review.entry:
-                        raise TelegramMarketReviewRequired(fresh, reason="MARKET_REVIEW_CHANGED")
-                    final_entry = _telegram_market_review.entry
-                    market_audit = {'entry_source': VENUE, 'observation': 'PRICE_OBSERVED', 'observed_price': str(final_entry)}
-                elif fresh is None and _telegram_market_review.origin == MANUAL:
-                    final_entry = _telegram_market_review.entry
-                    market_audit = {'entry_source': MANUAL}
-                else:
-                    raise TelegramMarketReviewRequired(fresh, reason="QUOTE_UNAVAILABLE" if fresh is None else "REVIEW_REQUIRED")
-            else:
-                # Compatibility paths retain their existing acceptance and event shape.
-                final_entry = _to_decimal(live) if live else None
-                if not final_entry or final_entry <= 0:
-                    if entry <= 0:
-                        raise RuntimeError("Invalid live price and no manual entry provided.")
-                    final_entry = entry
-                market_audit = {'observation': 'PRICE_OBSERVED', 'observed_price': str(final_entry)}
-            market_audit.update(mode='MARKET', execution_evidence=False)
+            market_audit = {'observation': 'PRICE_OBSERVED', 'observed_price': str(final_entry),
+                            'entry_source': VENUE, 'venue_observed_at': reviewed.observed_at.isoformat(),
+                            'mode': 'MARKET', 'execution_evidence': False, 'confirmed_venue_price': format(current.price, 'f'),
+                            'confirmed_price_delta': exact_price_delta(current.price, final_entry),
+                            'confirmed_venue_observed_at': current.observed_at.isoformat(), 'confirmed_venue_source': current.source}
+
         else:
             status, final_entry = RecommendationStatusEnum.PENDING, entry
 
-        try:
-            self.validate_recommendation_data(side, final_entry, sl, targets)
-        except RecommendationValidationError:
-            if _telegram_market_review is not None:
-                raise TelegramMarketReviewRequired(reason="LEVELS_REJECTED") from None
-            raise
+        self.validate_recommendation_data(side, final_entry, sl, targets)
         await self._require_valid_stop_entry(order_type, side, asset, market, final_entry)
         
         # تحويل الأهداف لـ JSON
         targets_db = [{'price': str(t['price']), 'close_percent': str(t['close_percent']) if plan is not None
                        else t['close_percent']} for t in targets]
 
-        if _web_venue_market_quote is not None and not remaining_web_venue_ms(_web_venue_market_quote, asset, market):
+        if _web_venue_market_quote is not None and not remaining_web_venue_ms(_web_market_confirmation_quote, asset, market):
             raise RecommendationValidationError('A fresh venue-timed price is required. Refresh the form price.')
 
         if plan is not None and db_session.get_bind().dialect.name != 'postgresql':

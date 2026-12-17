@@ -38,6 +38,7 @@ const analystRecommendationInput = z.object({
   orderType: z.enum(["LIMIT", "MARKET", "STOP_MARKET"]),
   entry: z.number().nonnegative(),
   reviewedMarketEntry: z.string().regex(/^[0-9]{1,24}(?:\.[0-9]{1,24})?$/).optional(),
+  marketEntryBand: z.object({min: z.string().regex(/^[0-9]{1,24}(?:\.[0-9]{1,24})?$/), max: z.string().regex(/^[0-9]{1,24}(?:\.[0-9]{1,24})?$/)}).optional(),
   stopLoss: z.number().positive(),
   targetsRaw: z.string().trim().min(1).max(1_000),
   notes: z.string().trim().max(2_000).optional(),
