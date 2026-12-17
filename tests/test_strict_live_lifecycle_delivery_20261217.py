@@ -35,7 +35,8 @@ async def test_live_channel_notice_never_falls_back_or_resends(db_session, monke
         'ambiguous': TimedOut(),
         'crash': [WorkerInterrupted(), None],
     }.get(case)
-    send = AsyncMock(side_effect=telegram_failure)
+    send = AsyncMock(side_effect=telegram_failure,
+                     return_value=SimpleNamespace(message_id=603, chat=SimpleNamespace(id=CHANNEL)))
     notifier.bot = SimpleNamespace(send_message=send)
     outbox = PublicationOutboxService(repo, notifier)
     monkeypatch.setattr('capitalguard.application.services.publication_outbox_service.session_scope',
@@ -91,6 +92,7 @@ async def test_live_channel_notice_never_falls_back_or_resends(db_session, monke
     if case == 'sent':
         assert (row.status, row.telegram_message_id, row.attempts) == ('SENT', 501, 1)
         assert row.sent_at and row.last_error is None
+        assert row.payload_json['telegram_reply_message_id'] == 603
     else:
         assert row.status == 'FAILED' and row.sent_at is None
         expected = ('LIVE_LIFECYCLE_REPLY_ANCHOR_BLOCKED'
