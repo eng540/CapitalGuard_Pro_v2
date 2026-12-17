@@ -640,7 +640,7 @@ class RecommendationRepository:
             stmt = (
                 select(WatchedChannel.id, WatchedChannel.channel_title, WatchedChannel.telegram_channel_id, func.coalesce(subquery.c.active_trade_count, 0).label("active_trade_count"))
                 .join(subquery, subquery.c.watched_channel_id == WatchedChannel.id, isouter=True)
-                .where(WatchedChannel.user_id == user_id, WatchedChannel.is_active == True)
+                .where(WatchedChannel.user_id == user_id)
                 .order_by(WatchedChannel.channel_title)
             )
             results = session.execute(stmt).all()

@@ -30,6 +30,7 @@ from capitalguard.infrastructure.db.uow import independent_read_session, session
 from capitalguard.infrastructure.db.repository import UserRepository, ChannelRepository, RecommendationRepository, user_trade_market
 from capitalguard.interfaces.telegram.parsers import parse_targets_list
 from capitalguard.application.services.audit_service import AuditService
+from capitalguard.application.services.channel_following import StaleChannelFollowing, list_channel_following, set_channel_following
 from capitalguard.application.services.price_service import PriceService
 from capitalguard.application.services.trade_service import TradeService
 from capitalguard.application.services.lifecycle_service import LifecycleService
@@ -212,6 +213,12 @@ class HistoricalWebIntakeCommand(BaseModel):
     is_partial: bool = False
     batch_label: Optional[str] = None
     idempotency_key: Optional[str] = None
+
+
+class ChannelFollowingCommand(BaseModel):
+    actor_telegram_id: int = Field(gt=0, le=2**53 - 1, strict=True)
+    following: bool = Field(strict=True)
+    expected_version: str = Field(min_length=1, max_length=64)
 
 
 class HistoricalIntakeOutcomeRequest(BaseModel):
@@ -1136,6 +1143,30 @@ def get_analyst_dashboard_read_model(telegram_id: int, request: Request):
                 "signal_health": _serialize_signal_health(record.get("signal_health")),
             },
         }
+
+
+@router.get("/channel-following")
+@workspace_db_read
+def read_channel_following(actor_telegram_id: int, request: Request, after_id: int = 0):
+    require_core_service_key(request.headers.get("authorization"))
+    with independent_read_session() as session:
+        user = _require_workspace_actor(session, actor_telegram_id)
+        return {"ok": True, **list_channel_following(session, user.id, after_id=max(0, after_id))}
+
+
+@router.post("/channel-following/{watch_id}")
+@workspace_db_command
+def change_channel_following(watch_id: int, body: ChannelFollowingCommand, request: Request):
+    require_core_service_key(request.headers.get("authorization"))
+    try:
+        with session_scope() as session:
+            user = _require_workspace_actor(session, body.actor_telegram_id)
+            row = set_channel_following(session, user.id, watch_id, body.following, body.expected_version)
+            if row is None:
+                raise HTTPException(status_code=404, detail="Channel following not found")
+            return {"ok": True, "item": row}
+    except StaleChannelFollowing:
+        raise HTTPException(status_code=409, detail="Channel following changed; reload before trying again") from None
 
 
 @router.get("/read-models/signals")

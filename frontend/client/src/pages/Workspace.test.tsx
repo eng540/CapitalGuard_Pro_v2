@@ -1,20 +1,22 @@
 import React from "react";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 let queryState: Record<string, unknown>;
 let recommendationsState: Record<string, unknown>;
+let channelState: Record<string, unknown>;
+const setFollowing = vi.fn();
 
 vi.mock("@/components/DashboardLayout", () => ({ default: ({ children }: { children: React.ReactNode }) => <main>{children}</main> }));
 vi.mock("@/components/CoreConnectionStatus", () => ({ default: () => <div>Core connected</div> }));
 vi.mock("@/components/LiveSignalStatus", () => ({ default: () => <div>Signals live</div> }));
 vi.mock("@/components/finance-ui", () => ({
   KpiCard: ({ label, value, change }: { label: string; value: string; change?: string }) => <div>{label}: {value} · {change}</div>,
-  SectionTitle: ({ eyebrow, title }: { eyebrow?: string; title: string }) => <h2>{eyebrow ? <span>{eyebrow}</span> : null}<span>{title}</span></h2>,
+  SectionTitle: ({ eyebrow, title, action }: { eyebrow?: string; title: string; action?: React.ReactNode }) => <div><h2>{eyebrow ? <span>{eyebrow}</span> : null}<span>{title}</span></h2>{action}</div>,
   StatusPill: ({ value }: { value: string }) => <span>{value}</span>,
 }));
 vi.mock("@/lib/trpc", () => ({
-  trpc: { capitalguard: { core: { traderSnapshot: { useQuery: () => queryState } }, recommendations: { useQuery: () => recommendationsState } } },
+  trpc: { capitalguard: { core: { traderSnapshot: { useQuery: () => queryState } }, recommendations: { useQuery: () => recommendationsState }, channelFollowing: { useQuery: () => channelState }, setChannelFollowing: { useMutation: () => ({ mutate: setFollowing }) } } },
 }));
 
 import Workspace from "./Workspace";
@@ -23,6 +25,8 @@ describe("Workspace R4.1 live read model", () => {
   afterEach(() => cleanup());
 
   beforeEach(() => {
+    setFollowing.mockReset();
+    channelState = { data: { items: [{ id: 7, title: "Fixture channel", following: true, version: "active-v1" }] } };
     queryState = {
       isLoading: false,
       isError: false,
@@ -54,6 +58,18 @@ describe("Workspace R4.1 live read model", () => {
         items: [{ public_ref: "TRD-LIVE", display_ref: "TRD-LIVE", asset: "BTCUSDT", side: "LONG", status: "ACTIVATED", timeline: [{ event_type: "TRADE_ACTIVATED", event_timestamp: "2026-08-22T12:01:00Z" }] }],
       },
     };
+  });
+
+  it("pauses and resumes channel following without changing the shown position", () => {
+    const view = render(<Workspace />);
+    fireEvent.click(screen.getByRole("button", { name: "إدارة متابعة القنوات" }));
+    fireEvent.click(screen.getByRole("button", { name: "إيقاف متابعة الإشارات الجديدة" }));
+    expect(setFollowing).toHaveBeenLastCalledWith({ watchId: 7, following: false, expectedVersion: "active-v1" });
+    channelState = { data: { items: [{ id: 7, title: "Fixture channel", following: false, version: "paused-v2" }] } };
+    view.rerender(<Workspace />);
+    fireEvent.click(screen.getByRole("button", { name: "استئناف المتابعة" }));
+    expect(setFollowing).toHaveBeenLastCalledWith({ watchId: 7, following: true, expectedVersion: "paused-v2" });
+    expect(screen.getAllByText("UT-42").length).toBeGreaterThan(0);
   });
 
   it("renders owned live Core positions without preview portfolio data", () => {

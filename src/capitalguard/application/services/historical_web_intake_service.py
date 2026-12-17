@@ -38,6 +38,9 @@ class HistoricalWebIntakeService:
     ALLOWED_INPUT_MODES = {"PASTE", "UPLOAD", "TELEGRAM_EXPORT"}
     MAX_ITEMS = 5000
     MAX_TEXT_LENGTH = 50_000
+    CORRECTION_COMMAND = "HISTORICAL_ITEM_CORRECTION"
+    CORRECTION_TARGET = "HISTORICAL_FORWARD_RECEIPT"
+    CORRECTION_METHOD = "HISTORICAL_USER_CORRECTION_V2"
 
     def __init__(self):
         self.signal_service = HistoricalSignalService()
@@ -158,7 +161,8 @@ class HistoricalWebIntakeService:
             "extraction_source": "HISTORICAL_RECOMMENDATION_DRAFT",
         }
 
-    def _item_response(self, session: Session, receipt: HistoricalForwardReceipt, fallback_order: int | None = None) -> dict[str, Any]:
+    def _item_response(self, session: Session, receipt: HistoricalForwardReceipt, fallback_order: int | None = None, *,
+                       correction_history: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         metadata = receipt.metadata_json or {}
         preview = self._stored_semantic_preview(session, receipt) or {}
         order = metadata.get("item_order") or fallback_order
@@ -180,6 +184,7 @@ class HistoricalWebIntakeService:
             "conflicting_fields": preview.get("conflicting_fields", []),
             "canonical": preview.get("canonical", {}),
             "rejection_reason": receipt.rejection_reason,
+            "correction_history": correction_history or [],
             "metadata": {
                 "input_mode": metadata.get("input_mode"),
                 "source_uri": metadata.get("source_uri"),
@@ -200,13 +205,27 @@ class HistoricalWebIntakeService:
             "result_status": result_status,
         }
 
-    def _batch_response(self, session: Session, batch: HistoricalImportBatch) -> dict[str, Any]:
+    def _batch_response(self, session: Session, batch: HistoricalImportBatch, *, include_correction_history: bool = True) -> dict[str, Any]:
         receipts = session.execute(
             select(HistoricalForwardReceipt)
             .where(HistoricalForwardReceipt.batch_id == batch.id)
             .order_by(HistoricalForwardReceipt.id)
         ).scalars().all()
-        items = [self._item_response(session, receipt, fallback_order=index) for index, receipt in enumerate(receipts, start=1)]
+        histories: dict[int, list[dict[str, Any]]] = {}
+        if receipts and include_correction_history:
+            audits = session.execute(select(WebCommandAudit).join(
+                HistoricalForwardReceipt, HistoricalForwardReceipt.id == WebCommandAudit.target_id,
+            ).where(
+                HistoricalForwardReceipt.batch_id == batch.id,
+                WebCommandAudit.actor_user_id == batch.requested_by_user_id,
+                WebCommandAudit.command_type == self.CORRECTION_COMMAND,
+                WebCommandAudit.target_type == self.CORRECTION_TARGET,
+                WebCommandAudit.status == "COMPLETED",
+            ).order_by(WebCommandAudit.id)).scalars()
+            for entry in audits:
+                histories.setdefault(entry.target_id, []).append({"id": entry.id, **entry.response_json})
+        items = [self._item_response(session, receipt, index, correction_history=histories.get(receipt.id))
+                 for index, receipt in enumerate(receipts, start=1)]
         return {
             "ok": True,
             "batch": {
@@ -606,8 +625,11 @@ class HistoricalWebIntakeService:
         correction actor and policy provenance, and the draft points only to the
         corrected candidate set for subsequent historical progression.
         """
-        batch = session.get(HistoricalImportBatch, batch_id)
-        if batch is None or batch.requested_by_user_id != requested_by_user_id:
+        batch = session.execute(select(HistoricalImportBatch).where(
+            HistoricalImportBatch.id == batch_id,
+            HistoricalImportBatch.requested_by_user_id == requested_by_user_id,
+        ).with_for_update()).scalar_one_or_none()
+        if batch is None:
             raise HistoricalWebIntakeError("Historical batch not found")
         receipt = session.get(HistoricalForwardReceipt, item_id)
         if receipt is None or receipt.batch_id != batch_id:
@@ -617,7 +639,19 @@ class HistoricalWebIntakeService:
             raise HistoricalWebIntakeError("A valid correction idempotency key is required")
         metadata = dict(receipt.metadata_json or {})
         applied_keys = list(metadata.get("correction_idempotency_keys") or [])
-        if key in applied_keys:
+        # The batch lock serializes corrections with the existing owner review.
+        # Actor + batch + receipt scoping keeps another item from consuming the key.
+        storage_key = "historical-correction:" + hashlib.sha256(json.dumps(
+            [requested_by_user_id, batch.id, receipt.id, key], separators=(",", ":"),
+        ).encode()).hexdigest()
+        existing = session.execute(select(WebCommandAudit.id).where(
+            WebCommandAudit.idempotency_key == storage_key,
+            WebCommandAudit.actor_user_id == requested_by_user_id,
+            WebCommandAudit.command_type == self.CORRECTION_COMMAND,
+            WebCommandAudit.target_type == self.CORRECTION_TARGET,
+            WebCommandAudit.target_id == receipt.id,
+        )).scalar_one_or_none()
+        if existing is not None or key in applied_keys:
             return self._batch_response(session, batch)
         if receipt.validation_status in {"DUPLICATE", "REJECTED"}:
             raise HistoricalWebIntakeError("Historical item cannot be corrected")
@@ -642,7 +676,8 @@ class HistoricalWebIntakeService:
             raise HistoricalWebIntakeError("Historical item has no semantic interpretation")
 
         current_preview = self._stored_semantic_preview(session, receipt) or {}
-        canonical = dict(current_preview.get("canonical") or {})
+        previous = dict(current_preview.get("canonical") or {})
+        canonical = dict(previous)
         canonical.update({name: value for name, value in fields.items() if value is not None})
         canonical["asset"] = str(canonical.get("asset") or "").strip().upper() or None
         canonical["side"] = str(canonical.get("side") or canonical.get("direction") or "").strip().upper() or None
@@ -698,9 +733,9 @@ class HistoricalWebIntakeService:
             "conflicting_fields": [],
             "source_verification": self._source_verification(receipt, metadata),
             "extraction_source": "USER_CORRECTION",
-            "correction_policy": "HISTORICAL_USER_CORRECTION_V1",
+            "correction_policy": self.CORRECTION_METHOD,
         }
-        extractor_version = "user-correction-v1"
+        extractor_version = "user-correction-v2"
         chain: dict[str, list[int]] = {}
         values: list[tuple[str, Any, str, str]] = [
             ("ASSET", canonical.get("asset"), canonical.get("asset"), "asset"),
@@ -712,7 +747,7 @@ class HistoricalWebIntakeService:
         for field_type, raw_value, normalized, field_name in values:
             if raw_value in (None, ""):
                 continue
-            span = f"user-correction:{receipt.id}:{field_name}"
+            span = f"{storage_key}:{field_name}"
             candidate = session.execute(
                 select(HistoricalFinancialCandidate).where(
                     HistoricalFinancialCandidate.interpretation_id == interpretation.id,
@@ -730,7 +765,7 @@ class HistoricalWebIntakeService:
                     confidence_score=Decimal("1.0000"),
                     status="CANDIDATE",
                     extractor_version=extractor_version,
-                    provenance_json={"actor_type": "USER_CORRECTION", "actor_user_id": requested_by_user_id, "source_receipt_id": receipt.id, "policy": "HISTORICAL_USER_CORRECTION_V1"},
+                    provenance_json={"actor_type": "USER_CORRECTION", "actor_user_id": requested_by_user_id, "source_receipt_id": receipt.id, "policy": self.CORRECTION_METHOD},
                     review_status="ACCEPTED",
                     review_note="Explicit user correction",
                 )
@@ -738,7 +773,7 @@ class HistoricalWebIntakeService:
                 session.flush()
             chain.setdefault(field_type, []).append(candidate.id)
         for index, target in enumerate(normalized_targets, start=1):
-            span = f"user-correction:{receipt.id}:target:{index}"
+            span = f"{storage_key}:target:{index}"
             candidate = session.execute(
                 select(HistoricalFinancialCandidate).where(
                     HistoricalFinancialCandidate.interpretation_id == interpretation.id,
@@ -756,7 +791,7 @@ class HistoricalWebIntakeService:
                     confidence_score=Decimal("1.0000"),
                     status="CANDIDATE",
                     extractor_version=extractor_version,
-                    provenance_json={"actor_type": "USER_CORRECTION", "actor_user_id": requested_by_user_id, "source_receipt_id": receipt.id, "policy": "HISTORICAL_USER_CORRECTION_V1", "index": index},
+                    provenance_json={"actor_type": "USER_CORRECTION", "actor_user_id": requested_by_user_id, "source_receipt_id": receipt.id, "policy": self.CORRECTION_METHOD, "index": index},
                     review_status="ACCEPTED",
                     review_note="Explicit user correction",
                 )
@@ -771,7 +806,7 @@ class HistoricalWebIntakeService:
         ).scalars().first()
         if draft is None:
             raise HistoricalWebIntakeError("Historical item has no recommendation draft")
-        draft.evidence_chain_json = {**chain, "correction_policy": "HISTORICAL_USER_CORRECTION_V1"}
+        draft.evidence_chain_json = {**chain, "correction_policy": self.CORRECTION_METHOD}
         draft.status = "ACCEPTED" if not missing else "REVIEW_REQUIRED"
         draft.confidence_score = Decimal("1.0000") if not missing else Decimal("0")
         draft.override_json = {"actor_type": "USER_CORRECTION", "actor_user_id": requested_by_user_id, "fields": canonical, "idempotency_key": key}
@@ -781,13 +816,24 @@ class HistoricalWebIntakeService:
             "historical_preview": self._json_safe(projection),
             "semantic_projection": self._json_safe(projection),
             "last_correction": {"actor_type": "USER_CORRECTION", "actor_user_id": requested_by_user_id, "at": datetime.now(timezone.utc).isoformat()},
-            "correction_idempotency_keys": [*applied_keys[-9:], key],
         }
         receipt.metadata_json = receipt_metadata
         batch_metadata = dict(batch.metadata_json or {})
         batch_metadata["last_user_correction_at"] = datetime.now(timezone.utc).isoformat()
         batch_metadata["result_status"] = "PARTIAL_CHANGE"
         batch.metadata_json = batch_metadata
+        changes = {name: {"before": previous.get(name), "after": canonical.get(name)}
+                   for name in sorted(fields) if fields[name] is not None and previous.get(name) != canonical.get(name)}
+        request_hash = hashlib.sha256(json.dumps(self._json_safe(fields), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        session.add(WebCommandAudit(
+            idempotency_key=storage_key, actor_user_id=requested_by_user_id,
+            command_type=self.CORRECTION_COMMAND, target_type=self.CORRECTION_TARGET, target_id=receipt.id,
+            request_hash=request_hash, status="COMPLETED", response_json=self._json_safe({
+                "method_version": self.CORRECTION_METHOD,
+                "at": receipt_metadata["last_correction"]["at"],
+                "changes": changes,
+            }),
+        ))
         session.flush()
         return self._batch_response(session, batch)
 
@@ -803,7 +849,7 @@ class HistoricalWebIntakeService:
         ).scalars().all()
         return {
             "ok": True,
-            "batches": [self._batch_response(session, batch)["batch"] for batch in batches],
+            "batches": [self._batch_response(session, batch, include_correction_history=False)["batch"] for batch in batches],
         }
 
     def get_batch(self, session: Session, *, batch_id: int, requested_by_user_id: int) -> dict[str, Any]:

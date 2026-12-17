@@ -31,7 +31,32 @@ function displayMetric(value: unknown, suffix = "") {
   return `${value}${suffix}`;
 }
 
+function ChannelFollowingControls() {
+  const [afterId, setAfterId] = React.useState(0);
+  const channels = trpc.capitalguard.channelFollowing.useQuery({ afterId });
+  const change = trpc.capitalguard.setChannelFollowing.useMutation({
+    onSettled: () => { void channels.refetch(); },
+  });
+  if (channels.isLoading) return <p role="status" className="mt-3 text-sm">جارٍ تحميل متابعة القنوات من Core…</p>;
+  if (channels.isError) return <p role="alert" className="mt-3 text-sm">تعذر التحقق من متابعة القنوات في Core.</p>;
+  const rows = channels.data?.items ?? [];
+  return <div className="mt-3 space-y-3">
+    <p className="text-sm text-muted-foreground">الإيقاف يمنع متابعة الإشارات الجديدة من هذه القناة. سجلاتك ومراكزها الحالية وتنبيهاتها تبقى حتى الإغلاق.</p>
+    {change.isError ? <p role="alert" className="text-sm">لم يتأكد تغيير المتابعة. تحقق من الحالة الحالية قبل إعادة المحاولة.</p> : null}
+    {rows.length === 0 ? <p className="text-sm">لا قنوات متابعة في هذه الصفحة.</p> : null}
+    {rows.map(row => <div key={row.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 p-3 text-sm">
+      <span>{row.title || "قناة بلا اسم"} · {row.following ? "المتابعة مستمرة" : "المتابعة الجديدة متوقفة"}</span>
+      <Button type="button" size="sm" variant="outline" disabled={change.isPending || channels.isFetching} onClick={() => change.mutate({ watchId: row.id, following: !row.following, expectedVersion: row.version })}>
+        {row.following ? "إيقاف متابعة الإشارات الجديدة" : "استئناف المتابعة"}
+      </Button>
+    </div>)}
+    <div className="flex flex-wrap gap-2">{afterId > 0 && <Button type="button" variant="ghost" onClick={() => setAfterId(0)}>أول القنوات</Button>}
+      {channels.data?.next_after_id != null && <Button type="button" variant="ghost" onClick={() => setAfterId(channels.data!.next_after_id!)}>المزيد من القنوات</Button>}</div>
+  </div>;
+}
+
 export default function Workspace() {
+  const [managingChannels, setManagingChannels] = React.useState(false);
   const snapshot = trpc.capitalguard.core.traderSnapshot.useQuery(undefined, {
     refetchInterval: 20_000,
     staleTime: 10_000,
@@ -73,6 +98,10 @@ export default function Workspace() {
     <header className="mb-8 flex flex-col justify-between gap-5 lg:flex-row lg:items-end"><div><p className="mb-2 text-xs font-semibold uppercase tracking-[.2em] text-cyan-300">Portfolio Hub</p><h1 className="text-3xl font-semibold tracking-tight">{stale ? "محفظتي · آخر قراءة ناجحة" : "محفظتي الحية"}</h1><p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">{stale ? "الأرقام أدناه من آخر قراءة ناجحة وقد تكون قديمة، لا قراءة مباشرة الآن." : "ابدأ بما يحتاج قرارًا الآن، ثم راجع مراكزك وTimeline. كل رقم وحالة هنا قراءة مباشرة من Core."}</p></div><div className="flex gap-3"><Button variant="outline" className="border-white/10 bg-white/[.03]" asChild></Button><Button className="bg-cyan-400 text-slate-950 hover:bg-cyan-300" asChild><Link href="/recommendations">استكشاف التوصيات <ChevronLeft className="mr-1 h-4 w-4" /></Link></Button></div></header>
     <CoreConnectionStatus />
     <LiveSignalStatus />
+    <section className="mt-6 rounded-3xl border border-white/10 bg-card/70 p-5">
+      <SectionTitle eyebrow="متابعة" title="متابعة القنوات" action={<Button aria-expanded={managingChannels} type="button" variant="outline" onClick={() => setManagingChannels(open => !open)}>{managingChannels ? "إخفاء المتابعة" : "إدارة متابعة القنوات"}</Button>}/>
+      {managingChannels ? <ChannelFollowingControls/> : null}
+    </section>
     {snapshot.isLoading ? <section className="mt-6 rounded-3xl border border-white/10 bg-card/70 p-6 text-sm text-muted-foreground">جارٍ تحميل قراءة المحفظة من Core…</section> : null}
     {snapshot.isError || (!snapshot.isLoading && snapshot.data != null && snapshot.data.ok !== true) ? <section className="mt-6 rounded-3xl border border-amber-300/20 bg-amber-300/[.05] p-6"><h2 className="font-semibold text-amber-100">تعذر تحميل القراءة الحية</h2><p className="mt-2 text-sm leading-6 text-muted-foreground">{model ? "تعذر تحديث القراءة الآن. الأرقام أدناه من آخر قراءة ناجحة وقد تكون قديمة." : "لم تُعرض أي بيانات بديلة. تحقق من اتصال Core ثم حدّث الصفحة."}</p></section> : null}
     {model ? <>

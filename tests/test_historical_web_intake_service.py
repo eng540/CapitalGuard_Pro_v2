@@ -332,3 +332,31 @@ def test_web_historical_item_correction_is_user_scoped_idempotent_and_core_backe
         idempotency_key="correction-key-940007",
     )
     assert repeated["batch"]["items"][0]["canonical"]["entry"] == "100"
+
+
+def test_same_field_corrections_append_once_and_keep_original_evidence(db_session):
+    from capitalguard.infrastructure.db.models import HistoricalFinancialCandidate, WebCommandAudit
+
+    user = UserRepository(db_session).find_or_create(telegram_id=940027, user_type=UserType.ANALYST)
+    service = HistoricalWebIntakeService()
+    original = "BTCUSDT LONG Entry: 100\nSL: 90\nTP1: 120"
+    batch = service.create_batch(db_session, requested_by_user_id=user.id, source_kind="MANUAL_ADMIN_IMPORT",
+                                 input_mode="PASTE", items=[{"item_key": "fixture", "raw_text": original}])["batch"]
+    item = batch["items"][0]
+    kwargs = dict(batch_id=batch["id"], item_id=item["id"], requested_by_user_id=user.id)
+    for index, entry in enumerate([102, 103, 101], start=1):
+        key = f"correction-fixture-key-{min(index, 2)}"
+        current = service.correct_item(db_session, **kwargs, fields={"entry": entry, "market": "FUTURES"}, idempotency_key=key)["batch"]
+    assert current["total_records"] == 1 and len(current["items"]) == 1
+    updated = current["items"][0]
+    assert updated["raw_text"] == original and updated["content_hash"] == item["content_hash"]
+    assert updated["canonical"]["entry"] == "103"
+    history = updated["correction_history"]
+    assert [entry["changes"]["entry"]["after"] for entry in history] == ["102", "103"]
+    assert history[1]["changes"]["entry"]["before"] == "102"
+    assert {entry["method_version"] for entry in history} == {"HISTORICAL_USER_CORRECTION_V2"}
+    assert len(db_session.execute(select(WebCommandAudit).where(WebCommandAudit.command_type == "HISTORICAL_ITEM_CORRECTION")).scalars().all()) == 2
+    values = db_session.execute(select(HistoricalFinancialCandidate.normalized_value).where(
+        HistoricalFinancialCandidate.field_type == "ENTRY", HistoricalFinancialCandidate.extractor_version == "user-correction-v2",
+    )).scalars().all()
+    assert set(values) == {"102", "103"}

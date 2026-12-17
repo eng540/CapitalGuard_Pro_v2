@@ -36,6 +36,7 @@ from capitalguard.infrastructure.db.repository import (
     RecommendationRepository, ChannelRepository, UserRepository
 )
 from capitalguard.application.services.identity_service import IdentityService
+from capitalguard.application.services.channel_following import get_channel_following
 from capitalguard.application.services.telegram_market_entry import (
     MANUAL, VENUE, TelegramMarketReview, exact_manual_price, financial_terms, positive_price,
 )
@@ -1026,6 +1027,9 @@ class CreationService:
                 return {'success': False, 'error': 'Leverage applies to Futures only; Spot trades carry no leverage.'}
 
             source_channel_id = int((channel_info or {}).get('id') or 0)
+            watched_channel = get_channel_following(db_session, trader_user.id, source_channel_id, lock=True) if source_channel_id else None
+            if watched_channel is not None and not watched_channel.is_active:
+                return {'success': False, 'error': 'متابعة الإشارات الجديدة من هذه القناة متوقفة. استأنف المتابعة أولاً.'}
             dedup_decision = self.dedup_service.check_and_record(
                 db_session,
                 user_id=trader_user.id,
@@ -1053,17 +1057,11 @@ class CreationService:
                         result['error'] = 'This signal is already tracked as a watch item. Convert that watch item to a personal trade instead of forwarding it again.'
                 return result
 
-            watched_channel = None
-            if channel_info and channel_info.get('id'):
-                channel_tg_id = channel_info['id']
+            if source_channel_id:
+                channel_tg_id = source_channel_id
                 channel_catalog = IdentityService.ensure_channel_catalog(
                     db_session, channel_tg_id, title=channel_info.get('title')
                 )
-                stmt = select(WatchedChannel).filter_by(
-                    user_id=trader_user.id,
-                    telegram_channel_id=channel_tg_id
-                )
-                watched_channel = db_session.execute(stmt).scalar_one_or_none()
                 if not watched_channel:
                     logger.info(f"Creating new WatchedChannel '{channel_info.get('title')}' for user {trader_user.id}")
                     watched_channel = WatchedChannel(
@@ -1218,13 +1216,10 @@ class CreationService:
             exact_channel = plan_source.channel_id if plan_source is not None else getattr(source_channel, 'telegram_channel_id', None)
             channel_title = getattr(source_channel, 'title', None) if getattr(source_channel, 'telegram_channel_id', None) == exact_channel else None
             if exact_channel:
+                watched_channel = get_channel_following(db_session, trader_user.id, exact_channel, lock=True)
+                if watched_channel is not None and not watched_channel.is_active:
+                    return {'success': False, 'error': 'متابعة الإشارات الجديدة من هذه القناة متوقفة. استأنف المتابعة أولاً.'}
                 channel_catalog = IdentityService.ensure_channel_catalog(db_session, exact_channel, title=channel_title)
-                watched_channel = db_session.execute(
-                    select(WatchedChannel).filter_by(
-                        user_id=trader_user.id,
-                        telegram_channel_id=exact_channel,
-                    )
-                ).scalar_one_or_none()
                 if not watched_channel:
                     watched_channel = WatchedChannel(
                         user_id=trader_user.id,

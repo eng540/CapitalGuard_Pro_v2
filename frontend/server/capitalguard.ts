@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { getWebUserCount } from "./db";
 import { adminProcedure, analystProcedure, ownUserTradeProcedure, protectedProcedure, router, traderProcedure } from "./_core/trpc";
 import {   coreCancelPendingUserTrade, coreCloseUserTrade, coreConfirmAnalystRecommendation, coreCreateHistoricalIntake, coreReadHistoricalIntakeOutcome, coreCorrectHistoricalItem, coreGetAnalystAssets, coreGetAnalystDashboard, coreGetSignalDiscovery, coreListHistoricalIntake, coreGetHistoricalIntakeReport, coreGetAnalystPublicationChannels, coreGetAnalystRecommendationPublication, coreGetAnalysts, coreGetHistoricalIntake, coreGetHistoricalTrustQuality, coreGetHistoricalTrustReadiness, coreGetOperationsFeed, coreGetPrice, coreGetR5Readiness, coreGetSignal, coreGetTraderHistorical, coreGetTraderReadModel, coreGetTraderRecommendationDetail, coreGetTraderRecommendationPaperProof, coreGetTraderRecommendations, coreIngestHistoricalEvidence, coreListOwnerReviewBatches, coreMoveUserTradeStopToBreakeven, corePartialCloseUserTrade, corePreviewAnalystRecommendation, corePreviewHistoricalBatchReview, coreReplayHistoricalSignalFromBinance, coreReplayReviewedBatchFromBinance, coreRetryHistoricalReplay, coreReviewHistoricalBatch, coreUpdatePendingUserTradeEntry, probeCoreHealth } from "./core-adapter";
-import { coreAssignAnalyst, coreReadRecommendationAttempt, coreReadWorkspaceRole, HISTORICAL_INTAKE_KEY_REQUIRED } from "./core-adapter";
+import { coreReadChannelFollowing, coreSetChannelFollowing, coreAssignAnalyst, coreReadRecommendationAttempt, coreReadWorkspaceRole, HISTORICAL_INTAKE_KEY_REQUIRED } from "./core-adapter";
 import type { CoreAnalystReadModel } from "./core-adapter";
 
 const riskInput = z.object({
@@ -20,6 +20,7 @@ const riskInput = z.object({
 
 const historicalCorrectionInput = z.object({
   batchId: z.number().int().positive(),
+  idempotencyKey: z.uuid(),
   itemId: z.number().int().positive(),
   asset: z.string().trim().min(1).max(24).optional(),
   side: z.enum(["LONG", "SHORT"]).optional(),
@@ -139,6 +140,10 @@ export function telegramIdFromWebSession(openId: string): number {
 
 export const capitalguardRouter = router({
   workspace: protectedProcedure.query(() => coreOwnedSnapshot()),
+  channelFollowing: protectedProcedure.input(z.object({ afterId: z.number().int().nonnegative().default(0) })).query(({ ctx, input }) =>
+    coreReadChannelFollowing(telegramIdFromWebSession(ctx.user.openId), input.afterId)),
+  setChannelFollowing: protectedProcedure.input(z.object({ watchId: z.number().int().positive(), following: z.boolean(), expectedVersion: z.string().min(1).max(64) })).mutation(({ ctx, input }) =>
+    coreSetChannelFollowing(telegramIdFromWebSession(ctx.user.openId), input)),
   recommendations: protectedProcedure.query(({ ctx }) => coreGetTraderRecommendations(telegramIdFromWebSession(ctx.user.openId))),
   recommendationDetail: protectedProcedure
     .input(z.strictObject({ publicRef: z.string().trim().min(1).max(80), paper_proof: z.boolean().optional() })
@@ -176,7 +181,7 @@ export const capitalguardRouter = router({
       stop_loss: input.stopLoss,
       targets: input.targets,
     },
-    idempotencyKey: randomUUID(),
+    idempotencyKey: input.idempotencyKey,
   })),
   historicalIntake: analystProcedure.input(z.object({
     idempotencyKey: z.uuid({ error: HISTORICAL_INTAKE_KEY_REQUIRED }),

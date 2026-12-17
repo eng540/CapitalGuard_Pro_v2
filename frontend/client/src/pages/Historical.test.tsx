@@ -200,6 +200,23 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
 describe("Historical zero-result presentation", () => {
   afterEach(() => cleanup());
 
+  it("shows both ordered Core corrections inside the single original row", () => {
+    const at = "2026-12-17T03:40:00Z";
+    render(<IntakeBatchView batch={{ id: 19, ref: "HB-000019", status: "REVIEW_REQUIRED", source_kind: "MANUAL_ADMIN_IMPORT",
+      total_records: 1, accepted_records: 1, rejected_records: 0, processed_count: 1, changed_count: 1,
+      result_status: "CHANGED", created_at: null, items: [{ id: 1, order: 1, item_key: "fixture-single", status: "STAGED",
+        canonical: { entry: "103" }, parse_status: null, semantic_status: "SUCCESS", source_verification: "UNVERIFIED",
+        source_timestamp: null, raw_text: "Original fixture", missing_fields: [], conflicting_fields: [], rejection_reason: null,
+        correction_history: [{ id: 10, at, method_version: "fixture-v2", changes: { entry: { before: "100", after: "102" } } },
+          { id: 11, at, method_version: "fixture-v2", changes: { entry: { before: "102", after: "103" } } }],
+      }] }} onRefresh={vi.fn()} />);
+    const history = screen.getByText(/سجل التصحيحات/).closest("details")!;
+    expect(history.querySelectorAll("ol > li")).toHaveLength(2);
+    expect(history.querySelectorAll("ol > li")[0].textContent).toContain("قبل 100، بعد 102");
+    expect(history.querySelectorAll("ol > li")[1].textContent).toContain("قبل 102، بعد 103");
+    expect(screen.getAllByText(/fixture-single/)).toHaveLength(1);
+  });
+
   it("shows Core no-change result explicitly in the batch inspector", () => {
     render(
       <IntakeBatchView
