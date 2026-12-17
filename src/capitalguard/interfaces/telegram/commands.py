@@ -777,6 +777,12 @@ async def _dispatch_events(update, context):
 # ✅ IMPLEMENTED: Real CSV Export
 @uow_transaction
 @require_active_user
+def _c_basis_mix_note(basis_mix) -> str:
+    labels = {"MEASURED": "قياس", "WEIGHTED_EXITS": "مخارج موزونة", "LEGACY_LAST_EXIT": "سجل قديم",
+              "DECLARED": "معلن", "UNKNOWN": "غير معروف"}
+    return " · ".join(f"{labels.get(str(k), str(k))} {v}" for k, v in sorted((basis_mix or {}).items()))
+
+
 async def find_analysts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
     """Discover public analysts using sample-size-aware, window-aware performance data."""
     args = context.args or []
@@ -819,8 +825,9 @@ async def find_analysts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         contract = summarize_analyst(db_session, record["analyst_id"], window_days=window_days)
         measurable = contract["outcome"]["measurable"]
         c_eligibility = contract["eligibility"]
+        basis_note = f" (الأساس: {_c_basis_mix_note(measurable.get('basis_mix'))})" if measurable.get("basis_mix") else ""
         if c_eligibility["ratios_shown"] and measurable["win_rate_pct"] is not None:
-            ratio_line = f"نسبة الفوز: {measurable['win_rate_pct']}% من {measurable['count']} مغلقة مقاسة"
+            ratio_line = f"نسبة الفوز: {measurable['win_rate_pct']}% من {measurable['count']} مغلقة مقاسة{basis_note}"
         else:
             ratio_line = f"لا تُعرض نسبة فوز: المقاسة {measurable['count']} دون الحد المعتمد {c_eligibility['min_sample']}"
         ranking = "✅ مؤهل للمقارنة" if record["eligible_for_ranking"] else f"⚠️ عينة غير كافية ({record['sample_size']}/{record['minimum_sample_size']})"
@@ -899,8 +906,9 @@ async def compare_analyst_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
         )
         measurable = contract["outcome"]["measurable"]
         c_eligibility = contract["eligibility"]
+        basis_note = f" (الأساس: {_c_basis_mix_note(measurable.get('basis_mix'))})" if measurable.get("basis_mix") else ""
         if c_eligibility["ratios_shown"] and measurable["win_rate_pct"] is not None:
-            ratio_line = f"نسبة الفوز: {measurable['win_rate_pct']}% من {measurable['count']} مغلقة مقاسة"
+            ratio_line = f"نسبة الفوز: {measurable['win_rate_pct']}% من {measurable['count']} مغلقة مقاسة{basis_note}"
             gate_line = "✅ مؤهلة بالحد المعتمد"
         else:
             ratio_line = f"لا تُعرض نسبة فوز: المقاسة {measurable['count']} دون الحد المعتمد {c_eligibility['min_sample']} للقناة المراقبة"

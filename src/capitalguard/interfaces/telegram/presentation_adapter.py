@@ -697,6 +697,21 @@ _C_BUCKET_AR = {
     "other_unclassified": "غير مصنفة",
 }
 
+_C_BASIS_AR = {
+    "MEASURED": "قياس من أحداث السوق المخزنة",
+    "WEIGHTED_EXITS": "مخارج موزونة الحجم",
+    "LEGACY_LAST_EXIT": "سجل قديم بآخر خروج",
+    "DECLARED": "معلن في المصدر",
+    "UNKNOWN": "أساس غير معروف",
+}
+
+
+def _c_basis_mix_ar(basis_mix: Mapping[str, Any]) -> str:
+    return " · ".join(
+        f"{_C_BASIS_AR.get(str(k), str(k))} {_text(v)}" for k, v in sorted(basis_mix.items())
+    )
+
+
 _C_R_REASON_AR = {
     "NO_MEASURABLE_CLOSED": "لا نتائج مغلقة مقاسة",
     "INCOMPLETE_RESULTS": "النتائج المشمولة غير مكتملة",
@@ -737,6 +752,8 @@ def _c_contract_lines(contract: Mapping[str, Any]) -> list[str]:
         f"مغلقة مقاسة: {_text(measurable.get('count'))} من {_text(closed_records)} مغلقة "
         f"(رابحة {_text(measurable.get('win'))} · خاسرة {_text(measurable.get('loss'))} · متعادلة {_text(measurable.get('breakeven'))})"
     )
+    if measurable.get("basis_mix"):
+        lines.append(f"أساس المقاسة: {_c_basis_mix_ar(measurable['basis_mix'])}")
     if eligibility.get("ratios_shown") and measurable.get("win_rate_pct") is not None:
         lines.append(
             f"نسبة الفوز: {_text(measurable.get('win_rate_pct'))}% من {_text(measurable.get('count'))} مغلقة مقاسة"

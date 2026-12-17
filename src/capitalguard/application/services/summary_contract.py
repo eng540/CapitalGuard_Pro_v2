@@ -175,7 +175,7 @@ def summarize_records(
     buckets: dict[str, int] = {name: 0 for name in LIFECYCLE_BUCKETS}
     buckets.update(intake_counts)
     active_partial = 0
-    measurable = {"win": 0, "loss": 0, "breakeven": 0, "count": 0}
+    measurable = {"win": 0, "loss": 0, "breakeven": 0, "count": 0, "basis_mix": {}}
     not_measurable: dict[str, int] = {}
     target_hits = 0
     target_total = 0
@@ -230,6 +230,8 @@ def summarize_records(
                 not_measurable["UNPARSABLE_VALUE"] = not_measurable.get("UNPARSABLE_VALUE", 0) + 1
                 continue
             measurable["count"] += 1
+            basis_key = str(basis or "UNKNOWN")
+            measurable["basis_mix"][basis_key] = measurable["basis_mix"].get(basis_key, 0) + 1
             if sign > 0:
                 measurable["win"] += 1
             elif sign < 0:
@@ -362,7 +364,7 @@ def summarize_measurements(
     buckets: dict[str, int] = {name: 0 for name in LIFECYCLE_BUCKETS}
     buckets.update(intake_counts)
     active_partial = 0
-    measurable = {"win": 0, "loss": 0, "breakeven": 0, "count": 0}
+    measurable = {"win": 0, "loss": 0, "breakeven": 0, "count": 0, "basis_mix": {}}
     not_measurable: dict[str, int] = {}
     target_hits = 0
     target_total = 0
@@ -406,6 +408,8 @@ def summarize_measurements(
             not_measurable["UNPARSABLE_VALUE"] = not_measurable.get("UNPARSABLE_VALUE", 0) + 1
             continue
         measurable["count"] += 1
+        basis_key = str(contract.get("basis") or "MEASURED")
+        measurable["basis_mix"][basis_key] = measurable["basis_mix"].get(basis_key, 0) + 1
         if sign > 0:
             measurable["win"] += 1
         elif sign < 0:
@@ -577,6 +581,7 @@ def summarize_channel(
     records = session.execute(query).scalars().all()
     return summarize_records(
         records,
-        scope={"kind": "channel", "id": int(channel_catalog_id), "analyst_id": analyst_id},
+        scope={"kind": "channel", "id": int(channel_catalog_id), "analyst_id": analyst_id,
+               "asset": asset, "market": market, "window_days": window_days},
         min_sample=min_sample,
     )

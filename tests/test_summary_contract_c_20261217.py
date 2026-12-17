@@ -384,3 +384,38 @@ def test_batch_summary_contract_failure_renders_a_named_absence():
     assert "سجل نتيجة الدفعة غير متاح حاليًا" in text
     assert "مكتملة الاستخراج: 3" in text  # intake counters remain
     assert "المدخلات المستلمة" not in text
+
+
+def test_channel_scope_declares_every_applied_filter(db_session):
+    from capitalguard.application.services.summary_contract import summarize_channel
+    from capitalguard.infrastructure.db.models import ChannelCatalog
+
+    catalog = ChannelCatalog(telegram_channel_id=-100998, title="W2", channel_code="CH-T2")
+    db_session.add(catalog)
+    db_session.flush()
+    contract = summarize_channel(db_session, catalog.id, analyst_id=42, asset="BTCUSDT",
+                                 market="Futures", window_days=30)
+    scope = contract["scope"]
+    assert scope["kind"] == "channel" and scope["id"] == catalog.id
+    assert scope["analyst_id"] == 42
+    assert scope["asset"] == "BTCUSDT" and scope["market"] == "Futures" and scope["window_days"] == 30
+
+
+def test_measurable_basis_mix_counts_legacy_and_weighted_rows():
+    legacy = _rec("CLOSED", [_ev("ACTIVATED", 1), _ev("SL_HIT", 2)], pnl="5.0", basis="LEGACY_LAST_EXIT")
+    weighted = _rec("CLOSED", [_ev("ACTIVATED", 1), _ev("PARTIAL", 2, {"lifecycle_close_percent": "100", "price": "110"}),
+                               _ev("FINAL_CLOSE", 3, {"mode": "X"})], targets=1)
+    contract = summarize_records([legacy, weighted], scope={"kind": "analyst", "id": 3}, min_sample=1)
+    mix = contract["outcome"]["measurable"]["basis_mix"]
+    assert mix.get("LEGACY_LAST_EXIT") == 1
+    assert mix.get("WEIGHTED_EXITS") == 1
+    assert contract["outcome"]["measurable"]["count"] == 2
+
+
+def test_batch_summary_displays_basis_mix_with_the_measurable_line():
+    from capitalguard.interfaces.telegram.presentation_adapter import build_batch_summary
+    contract = _contract()
+    contract["outcome"]["measurable"]["basis_mix"] = {"WEIGHTED_EXITS": 2, "LEGACY_LAST_EXIT": 1}
+    view = build_batch_summary({"total_records": 8}, contract=contract)
+    assert "أساس المقاسة:" in view.text
+    assert "سجل قديم بآخر خروج 1" in view.text and "مخارج موزونة الحجم 2" in view.text
