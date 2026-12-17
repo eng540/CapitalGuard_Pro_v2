@@ -83,6 +83,19 @@ def test_tampered_hash_logs_signature_mismatch(caplog):
     _assert_single_reason(caplog, TelegramAuthRejectReason.SIGNATURE_MISMATCH.value)
 
 
+def test_non_ascii_hash_logs_signature_mismatch_not_500(caplog):
+    """A sender-controlled malformed hash (non-ASCII after percent-decoding)
+    must stay on the bounded rejection path; compare_digest only accepts
+    ASCII str and would otherwise raise TypeError (an unhandled 500)."""
+    tampered = _sign(_fields())
+    tampered = tampered[:tampered.index("hash=") + 5] + "%D8%AA" + tampered[tampered.index("hash=") + 5 + 64:]
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(HTTPException) as exc_info:
+            validate_telegram_data(tampered, TOK)
+    assert exc_info.value.status_code == 403
+    _assert_single_reason(caplog, TelegramAuthRejectReason.SIGNATURE_MISMATCH.value)
+
+
 def test_wrong_bot_token_logs_signature_mismatch(caplog):
     with caplog.at_level(logging.DEBUG):
         with pytest.raises(HTTPException) as exc_info:
@@ -98,6 +111,33 @@ def test_stale_auth_date_logs_expired(caplog):
             validate_telegram_data(_sign(stale), TOK)
     assert exc_info.value.status_code == 403
     _assert_single_reason(caplog, TelegramAuthRejectReason.EXPIRED_INIT_DATA.value)
+
+
+def test_extreme_magnitude_auth_date_logs_expired_not_500(caplog):
+    """A sender-controlled auth_date of extreme magnitude parses as an int
+    but must be rejected by comparison alone; a float subtraction over it
+    would raise OverflowError (an unhandled 500)."""
+    extreme = _fields(auth_date="9" * 400)
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(HTTPException) as exc_info:
+            validate_telegram_data(_sign(extreme), TOK)
+    assert exc_info.value.status_code == 403
+    _assert_single_reason(caplog, TelegramAuthRejectReason.EXPIRED_INIT_DATA.value)
+
+
+def test_real_valued_freshness_threshold_unchanged(caplog):
+    fresh = _fields(auth_date=str(int(time.time()) - 86390))
+    assert validate_telegram_data(_sign(fresh), TOK)["id"] == 111
+    just_stale = _fields(auth_date=str(int(time.time()) - 86410))
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(HTTPException) as exc_info:
+            validate_telegram_data(_sign(just_stale), TOK)
+    assert exc_info.value.status_code == 403
+    _assert_single_reason(caplog, TelegramAuthRejectReason.EXPIRED_INIT_DATA.value)
+    future = _fields(auth_date=str(int(time.time()) + 90000))
+    with pytest.raises(HTTPException) as exc_info:
+        validate_telegram_data(_sign(future), TOK)
+    assert exc_info.value.status_code == 403
 
 
 def test_non_numeric_auth_date_logs_malformed_not_expired(caplog):

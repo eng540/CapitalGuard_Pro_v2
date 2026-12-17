@@ -227,6 +227,9 @@ def _reject_telegram_auth(reason: TelegramAuthRejectReason) -> NoReturn:
     raise HTTPException(status_code=403, detail="Authentication Failed")
 
 
+_TELEGRAM_HASH_FORMAT = re.compile(r"[0-9a-f]{64}")
+
+
 def validate_telegram_data(init_data: str, bot_token: str) -> dict:
     if not bot_token:
         raise HTTPException(status_code=500, detail="Server Config Error")
@@ -237,13 +240,21 @@ def validate_telegram_data(init_data: str, bot_token: str) -> dict:
     data_check_string = "\n".join(f"{k}={v[0]}" for k, v in sorted(parsed_data.items()))
     secret_key = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
     calc_hash = hmac.new(secret_key, data_check_string.encode(), hashlib.sha256).hexdigest()
+    # Format gate: a hash that is not 64 lowercase hex could never match, and
+    # compare_digest only accepts ASCII str. Verification itself is unchanged:
+    # compare_digest remains the sole comparator for every in-format value.
+    if not _TELEGRAM_HASH_FORMAT.fullmatch(hash_value):
+        _reject_telegram_auth(TelegramAuthRejectReason.SIGNATURE_MISMATCH)
     if not hmac.compare_digest(calc_hash, hash_value):
         _reject_telegram_auth(TelegramAuthRejectReason.SIGNATURE_MISMATCH)
     try:
         _auth = int(parsed_data.get('auth_date', ['0'])[0])
     except (TypeError, ValueError):
         _reject_telegram_auth(TelegramAuthRejectReason.MALFORMED_INIT_DATA)
-    if _auth <= 0 or abs(time.time() - _auth) > 86400:   # replay window: Telegram issues fresh initData at each launch
+    # Extreme magnitudes are rejected by comparison alone (int/float compares
+    # are exact and never overflow); the real-valued threshold is unchanged.
+    _now = time.time()
+    if _auth <= 0 or _auth > _now + 86400 or _now - _auth > 86400:   # replay window: Telegram issues fresh initData at each launch
         _reject_telegram_auth(TelegramAuthRejectReason.EXPIRED_INIT_DATA)
     try:
         return json.loads(parsed_data['user'][0])
