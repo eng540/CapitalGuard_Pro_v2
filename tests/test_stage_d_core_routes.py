@@ -161,25 +161,56 @@ async def test_registered_scalar_start_binds_crosspost_and_honors_actual_channel
     answered = AsyncMock()
     monkeypatch.setattr(commands, "_reply_with_menu", answered)
     monkeypatch.setattr("capitalguard.application.services.creation_service._schedule_arrival_after_commit", lambda *_: None)
-    bot = NS(get_chat_member=AsyncMock(return_value=NS(user=NS(id=actor.telegram_user_id), status="member")))
-    message = NS(reply_text=AsyncMock())
+    from unittest.mock import call
+    updates_channel = -1001711930
+    monkeypatch.setattr(commands.settings, "TELEGRAM_CHAT_ID", updates_channel)
+    statuses = {updates_channel: "left", alternate: "member"}
+
+    async def member(*, chat_id, user_id):
+        return NS(user=NS(id=user_id), status=statuses[chat_id])
+
+    bot = NS(get_chat_member=AsyncMock(side_effect=member))
+    message = NS(reply_text=AsyncMock(), reply_html=AsyncMock())
     actor_chat = NS(id=actor.telegram_user_id, type="private")
-    update = NS(effective_user=NS(id=actor.telegram_user_id, first_name="Fixture actor", username=None), effective_chat=actor_chat, effective_message=message)
-    monkeypatch.setattr(commands.settings, "TELEGRAM_CHAT_ID", None)
-    await registered.callback(update, NS(bot=bot, args=[f"track_{rec.id}"]))
-    assert db_session.query(UserTrade).count() == 0, "a legacy cross-post must not silently track its primary channel"
-    bot.get_chat_member.assert_not_awaited()
-    assert message.reply_text.call_args.args == (commands._SCALAR_TRACK_UNAVAILABLE,)
+    update = NS(effective_user=NS(id=actor.telegram_user_id, first_name="Fixture actor", username=None),
+                effective_chat=actor_chat, effective_message=message, message=message)
+    monkeypatch.setattr(commands.role_menu, "is_test_menu_actor", lambda *_: False)
+    actor.is_active = False
+    db_session.flush()
     url = public_channel_keyboard(rec.id, "FixtureBot", scalar_delivery_id=delivered[1].id).inline_keyboard[0][0].url
     token = url.split("start=")[-1]
     assert token == f"track_post_{delivered[1].id}"
-    await registered.callback(update, NS(bot=bot, args=[token]))
-    bot.get_chat_member.assert_awaited_once_with(chat_id=alternate, user_id=actor.telegram_user_id)
+    general = call(chat_id=updates_channel, user_id=actor.telegram_user_id)
+    exact = call(chat_id=alternate, user_id=actor.telegram_user_id)
+
+    async def start(value):
+        bot.get_chat_member.reset_mock()
+        await registered.callback(update, NS(bot=bot, args=[value], user_data={}))
+
+    await start(token)
+    assert bot.get_chat_member.await_args_list == [general]
+    assert message.reply_html.await_count == 1 and not actor.is_active and db_session.query(UserTrade).count() == 0
+    statuses[updates_channel] = "member"
+    statuses[alternate] = "left"
+    await start(token)
+    assert bot.get_chat_member.await_args_list == [general, exact]
+    # Existing onboarding remains: joining the general channel activates the
+    # account, but that never confers membership of the publication channel.
+    assert actor.is_active and db_session.query(UserTrade).count() == 0
+    assert message.reply_text.call_args.args == (commands._SCALAR_TRACK_UNAVAILABLE,)
+    await start(f"track_{rec.id}")
+    assert bot.get_chat_member.await_args_list == [general]
+    assert db_session.query(UserTrade).count() == 0, "a legacy cross-post must not silently track its primary channel"
+    assert message.reply_text.call_args.args == (commands._SCALAR_TRACK_UNAVAILABLE,)
+    statuses[alternate] = "member"
+    await start(token)
+    assert bot.get_chat_member.await_args_list == [general, exact]
     assert "متوقفة" in answered.call_args.args[2]
     assert db_session.query(UserTrade).count() == 0
     paused.is_active = True
     db_session.flush()
-    await registered.callback(update, NS(bot=bot, args=[token]))
+    await start(token)
+    assert bot.get_chat_member.await_args_list == [general, exact]
     tracked = db_session.query(UserTrade).one()
     event = db_session.query(UserTradeEvent).filter_by(user_trade_id=tracked.id, event_type="TRACKING_STARTED").one()
     assert tracked.watched_channel_id == paused.id

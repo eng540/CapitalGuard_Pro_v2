@@ -223,7 +223,7 @@ _SCALAR_TRACK_LINK = re.compile(r"track_(post_)?([1-9][0-9]{0,17})")
 _SCALAR_TRACK_UNAVAILABLE = "⚠️ تعذر التحقق من المنشور المصدر. افتح رابط المتابعة من المنشور الأصلي أو حدّث بطاقته."
 
 
-async def _start_linked_scalar_monitor(update, context, db_session, token):
+async def _start_linked_scalar_monitor(update, context, db_session, token, account):
     from capitalguard.application.services.scalar_source_access import authorize_scalar_source
 
     match = _SCALAR_TRACK_LINK.fullmatch(token)
@@ -233,8 +233,7 @@ async def _start_linked_scalar_monitor(update, context, db_session, token):
             or getattr(chat, "id", None) != actor_id):
         await update.effective_message.reply_text(_SCALAR_TRACK_UNAVAILABLE)
         return
-    account = UserRepository(db_session).find_by_telegram_id(actor_id)
-    if account is None or not account.is_active:
+    if account.telegram_user_id != actor_id or not account.is_active:
         await update.effective_message.reply_text(_SCALAR_TRACK_UNAVAILABLE)
         return
     identifier = int(match.group(2))
@@ -296,8 +295,6 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sessi
     """
     if context.args and context.args[0].startswith("track_plan_"):
         return await _start_linked_plan_monitor(update, context, db_session, context.args[0])
-    if context.args and context.args[0].startswith("track_"):
-        return await _start_linked_scalar_monitor(update, context, db_session, context.args[0])
     user = update.effective_user
     log.info(f"User {user.id} initiated /start.")
     
@@ -329,7 +326,12 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sessi
         db_user.is_active = True
         db_session.commit()
 
-    # 5. Welcome Message
+    # Scalar follows retain the normal updates subscription and activation
+    # gates above; the publication-source check is a separate, additional gate.
+    if context.args and context.args[0].startswith("track_"):
+        return await _start_linked_scalar_monitor(update, context, db_session, context.args[0], db_user)
+
+    # Welcome Message
     if role_menu.private_user(update) is None:
         is_analyst = (db_user.user_type == UserType.ANALYST)
         is_admin = str(user.id) == str(getattr(settings, "TELEGRAM_ADMIN_CHAT_ID", ""))
