@@ -938,7 +938,7 @@ def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[
         if isinstance(review, TelegramMarketReview) and review.origin == MANUAL:
             entry_text = f"<code>{_format_price_clean(review.entry)}</code> · يدوي، وليس سعر سوق مرصودًا"
         elif isinstance(review, TelegramMarketReview) and review.origin == VENUE:
-            entry_text = f"<code>{_format_price_clean(review.entry)}</code> · Binance، قد يتغير عند التأكيد"
+            entry_text = f"<code>{_format_price_clean(review.entry)}</code> · Binance، يلزم معاينة جديدة إذا تغيّر السعر"
         else:
             entry_text = 'غير متاح، يلزم إدخال الأسعار من جديد'
 

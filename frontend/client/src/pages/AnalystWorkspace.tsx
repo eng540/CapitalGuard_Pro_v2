@@ -5,7 +5,7 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { normalizeFinancialNumber, normalizeSymbol } from "@/lib/financial-input";
 import { analystValidationMessage } from "@/lib/analyst-validation-message";
-import { analystVenueView, getAnalystTradeFlow, type AnalystMarket, type AnalystOrderType, type AnalystSide } from "@/lib/analyst-trade-flow";
+import { analystMarketQuoteRefreshDelay, analystVenueView, getAnalystTradeFlow, type AnalystMarket, type AnalystOrderType, type AnalystSide } from "@/lib/analyst-trade-flow";
 import { trpc } from "@/lib/trpc";
 import type { CoreAnalystRecommendationConfirmation, CoreAnalystRecommendationInput, CoreAnalystRecommendationPreview } from "../../../server/core-adapter";
 type ConfirmRequest = Omit<CoreAnalystRecommendationInput, "actorTelegramId"> & { previewToken: string };
@@ -59,7 +59,25 @@ export default function AnalystWorkspace() {
   const dashboard = trpc.capitalguard.analyst.dashboard.useQuery(undefined, { refetchInterval: 30_000, refetchOnWindowFocus: true });
   const assets = trpc.capitalguard.analyst.assets.useQuery({ market });
   const channels = trpc.capitalguard.analyst.publicationChannels.useQuery();
-  const price = trpc.capitalguard.core.price.useQuery({ symbol, market }, { enabled: symbol.length >= 3, refetchInterval: 15_000 });
+  const price = trpc.capitalguard.core.price.useQuery({ symbol, market }, {
+    enabled: symbol.length >= 3,
+    refetchInterval: isMarket
+      ? query => analystMarketQuoteRefreshDelay(query.state.data, symbol, market, query.state.dataUpdatedAt, Date.now())
+      : 15_000,
+    refetchIntervalInBackground: false,
+    // Handle visibility once for MARKET, including Telegram frames; do not duplicate it through the query focus manager.
+    refetchOnWindowFocus: isMarket ? false : undefined,
+    retry: isMarket ? false : undefined,
+  });
+  const refetchQuote = price.refetch;
+  useEffect(() => {
+    if (!isMarket || symbol.length < 3) return;
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void refetchQuote({ cancelRefetch: false });
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [isMarket, market, symbol, refetchQuote]);
   const { data: identity } = trpc.auth.me.useQuery();
   const recoveryKey = identity?.openId ? `cg-create-outcome:${identity.openId}` : null;
   useEffect(() => {
