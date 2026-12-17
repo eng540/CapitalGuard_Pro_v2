@@ -2,7 +2,7 @@
 from functools import partial, wraps
 from inspect import signature
 
-from anyio import CapacityLimiter, to_thread
+from anyio import CapacityLimiter, WouldBlock, move_on_after, to_thread
 
 
 async def _run(http_request, callback, args, kwargs, lane, capacity):
@@ -20,6 +20,31 @@ async def _run(http_request, callback, args, kwargs, lane, capacity):
 async def run_workspace_db_read(http_request, read, /, *args, **kwargs):
     """Isolate a complete read from ASGI and the default health worker lane."""
     return await _run(http_request, read, args, kwargs, "workspace_db_read_limiter", 4)
+
+
+class WorkspaceReadBusy(RuntimeError):
+    """The read could not start within the bounded admission policy."""
+
+
+async def run_historical_outcome_db_read(http_request, read, /):
+    """At most four admitted outcome calls and 250 ms waiting for a shared read slot."""
+    state = http_request.app.state
+    admission = getattr(state, "historical_outcome_db_admission", None)
+    if admission is None:
+        admission = CapacityLimiter(4)
+        state.historical_outcome_db_admission = admission
+    try:
+        admission.acquire_nowait()
+    except WouldBlock:
+        raise WorkspaceReadBusy() from None
+    try:
+        # The common worker does not abandon an already running SQL thread on
+        # cancellation. This budget applies only while waiting for a read slot.
+        with move_on_after(0.25):
+            return await run_workspace_db_read(http_request, read)
+        raise WorkspaceReadBusy()
+    finally:
+        admission.release()
 
 
 async def _run_workspace_db_command(http_request, command, /, *args, **kwargs):

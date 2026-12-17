@@ -203,7 +203,8 @@ export const capitalguardRouter = router({
       () => coreCreateHistoricalIntake({ actorTelegramId, ...input }));
   }),
   historicalIntakeOutcome: analystProcedure.input(z.object({ operationKey: z.uuid() })).mutation(({ ctx, input }) =>
-    coreReadHistoricalIntakeOutcome(telegramIdFromWebSession(ctx.user.openId), input.operationKey)),
+    withRpcPermit(ctx.limits ?? webResourceLimits, "intakeOutcome", ctx.user.openId, ctx.res,
+      () => coreReadHistoricalIntakeOutcome(telegramIdFromWebSession(ctx.user.openId), input.operationKey))),
   historicalIntakeList: analystProcedure.query(({ ctx }) => coreListHistoricalIntake(telegramIdFromWebSession(ctx.user.openId))),
   historicalIntakeReport: analystProcedure.input(z.object({ batchId: z.number().int().positive() })).query(({ ctx, input }) => coreGetHistoricalIntakeReport(input.batchId, telegramIdFromWebSession(ctx.user.openId))),
   historicalIntakeDetail: analystProcedure.input(z.object({ batchId: z.number().int().positive() })).query(({ ctx, input }) => coreGetHistoricalIntake(input.batchId, telegramIdFromWebSession(ctx.user.openId))),
