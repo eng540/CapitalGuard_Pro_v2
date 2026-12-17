@@ -1,3 +1,4 @@
+import { CoreAnalystConfirmRejected } from "./analyst-confirm-rejection";
 import { CoreAnalystPreviewRejected } from "./analyst-preview-rejection";
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
@@ -247,7 +248,14 @@ export const capitalguardRouter = router({
       }
     }),
     recommendationAttempt: analystProcedure.input(z.object({ attemptRef: z.string().regex(/^preview-v1-[a-f0-9]{64}$/) })).query(({ ctx, input }) => coreReadRecommendationAttempt(telegramIdFromWebSession(ctx.user.openId), input.attemptRef)),
-    confirmRecommendation: analystProcedure.input(analystRecommendationInput.safeExtend({ previewToken: z.string().min(1).max(1024) })).mutation(({ ctx, input }) => coreConfirmAnalystRecommendation({ ...input, actorTelegramId: telegramIdFromWebSession(ctx.user.openId) })),
+    confirmRecommendation: analystProcedure.input(analystRecommendationInput.safeExtend({ previewToken: z.string().min(1).max(1024) })).mutation(async ({ ctx, input }) => {
+      try {
+        return await coreConfirmAnalystRecommendation({ ...input, actorTelegramId: telegramIdFromWebSession(ctx.user.openId) });
+      } catch (error) {
+        if (error instanceof CoreAnalystConfirmRejected) throw new TRPCError({ code: "BAD_REQUEST", message: error.message, cause: error });
+        throw error;
+      }
+    }),
   }),
   admin: router({
     assignAnalyst: adminProcedure.input(z.object({

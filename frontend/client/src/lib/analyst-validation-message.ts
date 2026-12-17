@@ -4,6 +4,17 @@ export type AnalystValidationMessage = {
   message: string;
 };
 
+const confirmationRejectionCodes = new Set([
+  "MARKET_REVIEW_CHANGED", "MARKET_PREVIEW_ALREADY_USED", "PREVIEW_REQUIRED",
+  "VALIDATION_ERROR", "COMMAND_REJECTED", "INVALID_TARGETS",
+]);
+
+export function analystConfirmRejectionReason(data: unknown): string | undefined {
+  if (!data || typeof data !== "object" || !("code" in data) || data.code !== "BAD_REQUEST" || !("analystConfirmReason" in data)) return;
+  const reason = data.analystConfirmReason;
+  if (typeof reason === "string" && confirmationRejectionCodes.has(reason)) return reason;
+}
+
 export function analystValidationMessage(rawError: string): AnalystValidationMessage {
   const raw = rawError.toLowerCase();
   if (raw === "market_preview_outside_band") {
@@ -14,6 +25,15 @@ export function analystValidationMessage(rawError: string): AnalystValidationMes
   }
   if (raw === "market_preview_invalid_band") {
     return { field: "entry", title: "نطاق دخول السوق", message: "أدخل حدّين مختلفين داخل المسافة بين الوقف والهدف الأول، ثم أعد المعاينة." };
+  }
+  if (raw === "market_preview_already_used") {
+    return { field: "entry", title: "المعاينة استُخدمت سابقاً", message: "لم تُنشأ توصية جديدة. تحقّق من نتيجة المحاولة السابقة أولاً." };
+  }
+  if (raw === "preview_required") {
+    return { field: "entry", title: "معاينة جديدة مطلوبة", message: "اطلب معاينة موقعة جديدة قبل التأكيد." };
+  }
+  if (raw === "command_rejected" || raw === "validation_error") {
+    return { field: "form", title: "رفض Core الشروط", message: "لم يُقبل الطلب. راجع الشروط ثم أعد المعاينة." };
   }
   if (raw.includes("market_review_changed")) {
     return { field: "entry", title: "تغيّر سعر المنصة", message: "لم تُحفظ التوصية. أعد المعاينة وراجع الأهداف وسعر الدخول قبل التأكيد." };
