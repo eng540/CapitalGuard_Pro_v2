@@ -62,12 +62,22 @@ def test_legacy_signal_dashboard_has_no_fabricated_leverage_fallback():
     assert "Number.isFinite(levNum)" in html  # renders stored leverage only when present
 
 
-def test_legacy_create_trade_leverage_is_opt_in_and_never_sent_for_spot():
-    html = (_STATIC / "create_trade.html").read_text(encoding="utf-8")
-    assert 'id="levVal">20x<' not in html
-    assert 'id="leverageToggle"' in html and 'id="leverage" min="1" max="125" value="20" disabled' in html
-    assert "currentMarket === 'FUTURES' && document.getElementById('leverageToggle').checked ? { leverage:" in html
-    assert "leverage: document.getElementById('leverage').value," not in html  # no unconditional/hidden send
+@pytest.mark.asyncio
+async def test_legacy_launch_uses_only_canonical_creator_and_keeps_armed_paper_panel(monkeypatch):
+    import httpx
+    from capitalguard.interfaces.api.main import app, settings
+    monkeypatch.setattr(settings,'TELEGRAM_WEB_APP_URL','https://approved-web.invalid')
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='https://core.invalid') as client:
+        page=await client.get('/new')
+        assert page.status_code==200 and page.headers['cache-control']=='no-store'
+        assert 'href="https://approved-web.invalid/analyst/workspace"' in page.text
+        assert 'id="paper-breakout" hidden' in page.text and '/static/paper_breakout.js' in page.text
+        assert not any(name in page.text for name in ('marketBandFields','leverageToggle','channelGrid','<form'))
+        paper=await client.get('/static/paper_breakout.js')
+        assert paper.status_code==200 and 'native_spot_sequence_armed' in paper.text
+        monkeypatch.setattr(settings,'TELEGRAM_WEB_APP_URL','https://core.invalid/a/not-an-origin')
+        unsafe=await client.get('/new')
+        assert 'href=' not in unsafe.text and 'paper_breakout.js' in unsafe.text
 
 
 def test_dead_legacy_portfolio_html_is_removed_and_no_route_serves_it():
@@ -75,13 +85,12 @@ def test_dead_legacy_portfolio_html_is_removed_and_no_route_serves_it():
     main_src = Path(web.__file__).resolve().parent.parent / "main.py"
     src = main_src.read_text(encoding="utf-8")
     assert 'FileResponse("src/capitalguard/interfaces/api/static/portfolio.html")' not in src
-    assert 'static/my_portfolio.html' in src and 'static/signal_dashboard.html' in src and 'static/create_trade.html' in src
+    assert 'static/my_portfolio.html' in src and 'static/signal_dashboard.html' in src and 'creator_launch.html' in src
+    assert not (_STATIC / 'create_trade.html').exists()
 
 
 def test_mounted_legacy_pages_keep_neutral_failure_and_honest_leverage():
     dash = (_STATIC / "signal_dashboard.html").read_text(encoding="utf-8")
-    creator = (_STATIC / "create_trade.html").read_text(encoding="utf-8")
     mine = (_STATIC / "my_portfolio.html").read_text(encoding="utf-8")
     assert "|| '20x'" not in dash and 'Number.isFinite(levNum)' in dash
-    assert 'id="leverageToggle"' in creator
     assert "e.message" not in mine  # loader stays honest on failure, no diagnostics

@@ -28,6 +28,7 @@ async def test_chat_market_proof_and_manual_limit_remain_distinct(registry, monk
     monkeypatch.setattr(ch, 'handle_timeout', AsyncMock(return_value=False))
     svc.price_service.get_cached_price.return_value = None if case in ('manual_market','no_venue') else 104
     svc.price_service.get_timed_futures_quote = AsyncMock(return_value=None)
+    svc.price_service.get_timed_spot_quote = AsyncMock(return_value=None)
     if case != "inside_activation":
         svc.schedule_activation_after_commit = Mock()
     order_type = 'LIMIT' if case == 'limit' else 'MARKET'
@@ -40,18 +41,18 @@ async def test_chat_market_proof_and_manual_limit_remain_distinct(registry, monk
     now = datetime.now(timezone.utc) - timedelta(seconds=1)
     orig = CardObservedQuote('BTCUSDT',market,'BINANCE_WS',Decimal('104'),now)
     svc.alert_service.observed_card_quote.return_value = None if case in ('manual_market','no_venue') else orig
-    msg.text = {'manual_market':'يدوي 100 95 110@40 115@60','limit':'100 95 110@40 115@60'}.get(case,'95 103.90 104.10 110@40 115@60')
+    msg.text = {'manual_market':'يدوي 100 95 110@40 115@60','limit':'100 95 110@40 115@60'}.get(case,'95 110@40 115@60')
     stage = await ch.prices_handler(update,ctx)
     if case in ('manual_market','no_venue'):
         assert stage == ch.AWAITING_PRICES
-        assert 'LIMIT' in msg.reply_text.await_args.args[0]
+        assert ('LIMIT' if case=='manual_market' else 'سعر سوق موثّق') in msg.reply_text.await_args.args[0]
         assert session.query(Recommendation).count()==session.query(RecommendationEvent).count()==session.query(WebCommandAudit).count()==0
         svc.schedule_activation_after_commit.assert_not_called()
         return
     assert stage == ch.AWAITING_REVIEW
     assert session.query(Recommendation).count()==0
     if order_type == 'MARKET':
-        assert '103.90' in msg.reply_html.await_args.args[0] and '104.10' in msg.reply_html.await_args.args[0]
+        assert '103.896' in msg.reply_html.await_args.args[0] and '104.104' in msg.reply_html.await_args.args[0]
         assert channel.title in msg.reply_html.await_args.args[0]
     latest_at = datetime.now(timezone.utc) - timedelta(seconds=15 if case=='stale' else 0)
     svc.alert_service.observed_card_quote.return_value = CardObservedQuote(
@@ -74,7 +75,7 @@ async def test_chat_market_proof_and_manual_limit_remain_distinct(registry, monk
         svc.schedule_activation_after_commit.assert_not_called()
         return
     rec = session.query(Recommendation).one()
-    assert rec.entry == Decimal('100' if case=='limit' else '104')
+    assert rec.entry == Decimal('100' if case=='limit' else '104.01')
     event = session.query(RecommendationEvent).one()
     if case == 'limit':
         assert event.event_type == 'CREATED_PENDING'

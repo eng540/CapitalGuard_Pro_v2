@@ -162,4 +162,12 @@ async def test_number_only_entry_text_keeps_limit_through_staged_draft_and_core_
         target_channel_ids={channel.telegram_channel_id})
     assert card['order_type']=='LIMIT' and Decimal(str(card['entry']))==Decimal('104')
     assert db.query(Recommendation).count()==0
+    service.schedule_activation_after_commit = Mock()
+    saved=await service.create_and_publish_recommendation_async(str(actor.telegram_user_id),db,
+        asset=draft['asset'],market=draft['market'],side=draft['side'],order_type=draft['order_type'],entry=Decimal(draft['entry']),
+        stop_loss=Decimal(draft['stop_loss']),targets=draft['targets'],
+        target_channel_ids={channel.telegram_channel_id})
+    assert saved and db.query(Recommendation).one().status.value=='PENDING'
+    assert db.query(Recommendation).one().entry==Decimal('104')
+    assert db.query(RecommendationEvent).one().event_type=='CREATED_PENDING'
     announced.assert_not_awaited()

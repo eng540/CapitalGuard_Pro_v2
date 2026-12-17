@@ -12,6 +12,7 @@ import re
 import html
 import json
 from decimal import Decimal
+from pathlib import Path
 import hmac
 import time
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
@@ -23,7 +24,7 @@ from typing import List, Dict, Any, Optional, Tuple
 import redis
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from telegram import Update, BotCommand
 from telegram.ext import Application, ContextTypes, BasePersistence
 
@@ -838,12 +839,17 @@ async def serve_dashboard():
 
 @app.get("/new")
 async def serve_creator():
-    # Backward-compatible launch URL; there is no second creation form.
+    # Keep the existing no-redirect Web proxy and armed paper panel working.
+    # The ordinary creation flow has exactly one renderer on the Web origin.
     origin = configured_web_app_origin(settings.TELEGRAM_WEB_APP_URL)
-    if origin is None:
-        return JSONResponse({'detail': 'تعذّر فتح نموذج إنشاء التوصية.'}, status_code=503,
-                            headers={'Cache-Control': 'no-store'})
-    return RedirectResponse(f'{origin}/analyst/workspace', status_code=307, headers={'Cache-Control': 'no-store'})
+    content = Path(__file__).with_name('static').joinpath('creator_launch.html').read_text(encoding='utf-8')
+    link = (f'<a href="{html.escape(origin, quote=True)}/analyst/workspace">فتح نموذج إنشاء التوصية</a>'
+            if origin else '<p>نموذج إنشاء التوصية غير متاح الآن.</p>')
+    return HTMLResponse(content.replace('<!-- CANONICAL_CREATOR_LINK -->', link), headers={
+        'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer',
+        'Content-Security-Policy': "default-src 'none'; script-src 'self' https://telegram.org; connect-src 'self'; base-uri 'none'; form-action 'none'",
+    })
+
 
 @app.get("/preview/values", include_in_schema=False)
 async def serve_preview_values():
