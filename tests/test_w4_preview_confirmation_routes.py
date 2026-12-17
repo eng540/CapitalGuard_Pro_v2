@@ -131,3 +131,51 @@ async def test_owner_approval_rejects_a_missing_or_changed_snapshot(db_session, 
         assert approval.json()["status"] == "VALIDATED"
         assert batch.metadata_json["owner_review"]["receipt_ids"] == [receipt.id]
         assert batch.metadata_json["owner_review"]["reviewed_snapshot"] == updated["snapshot"]
+
+
+@pytest.mark.asyncio
+async def test_owner_review_pages_bind_later_raw_records_and_approve_only_staged_ids(db_session, monkeypatch):
+    from capitalguard.infrastructure.db.models import HistoricalForwardReceipt, HistoricalImportBatch
+
+    owner, _ = _analyst_and_channel(db_session, 874391)
+    batch = HistoricalImportBatch(batch_ref="W4-SYNTHETIC-PAGES", source_kind="TELEGRAM_FORWARD", manifest_hash="a" * 64,
+                                  status="REVIEW_REQUIRED", total_records=12, accepted_records=11, rejected_records=1)
+    db_session.add(batch)
+    db_session.flush()
+    rows = [HistoricalForwardReceipt(batch_id=batch.id, receiver_chat_id=1, receiver_message_id=n + 1,
+                                      source_origin_type="TEST_FIXTURE", content_hash=f"{n:064x}",
+                                      validation_status="STAGED" if n != 10 else "REJECTED",
+                                      raw_text=f"Synthetic record {n}:" + "x" * 400) for n in range(12)]
+    db_session.add_all(rows)
+    db_session.flush()
+    staged_ids = [row.id for row in rows if row.validation_status == "STAGED"]
+    monkeypatch.setattr(webapp.settings, "TELEGRAM_ADMIN_CHAT_ID", str(owner.telegram_user_id))
+    monkeypatch.setattr(webapp.settings, "API_KEY", "isolated-test-key")
+    monkeypatch.setattr(webapp, "session_scope", lambda: nullcontext(db_session))
+    monkeypatch.setattr(webapp, "independent_read_session", lambda: nullcontext(db_session))
+    app = FastAPI()
+    app.include_router(webapp.router)
+    path = "/api/webapp/owner/review-batches"
+    params = {"actor_telegram_id": owner.telegram_user_id}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://synthetic.invalid",
+                                 headers={"Authorization": "Bearer isolated-test-key"}) as client:
+        async def preview(page):
+            response = await client.get(f"{path}/{batch.id}/preview", params={**params, "page": page})
+            assert response.is_success
+            return response.json()["batch"]
+
+        first, last = await preview(0), await preview(1)
+        assert first["page_count"] == last["page_count"] == 2
+        assert first["snapshot"] == last["snapshot"]
+        assert first["receipt_ids"] == last["receipt_ids"] == staged_ids
+        assert [item["id"] for item in first["contents"] + last["contents"]] == [row.id for row in rows]
+        assert last["contents"][-1]["raw_text"] == rows[-1].raw_text
+        assert not (await client.get(f"{path}/{batch.id}/preview", params={**params, "page": 2})).is_success
+        rows[-1].raw_text += " changed on page two"
+        db_session.flush()
+        order = dict(**params, batch_id=batch.id, approved=True, idempotency_key="synthetic-approval-pages")
+        assert (await client.post(path, json={**order, "reviewed_snapshot": first["snapshot"]})).status_code == 403
+        updated = await preview(1)
+        saved = await client.post(path, json={**order, "reviewed_snapshot": updated["snapshot"]})
+        assert saved.json()["status"] == "VALIDATED"
+        assert batch.metadata_json["owner_review"]["receipt_ids"] == staged_ids
