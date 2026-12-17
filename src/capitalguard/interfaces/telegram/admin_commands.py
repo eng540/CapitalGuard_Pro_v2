@@ -1038,10 +1038,16 @@ async def close_stale_recommendations_cmd(update: Update, context: ContextTypes.
                 await update.effective_message.reply_text('قراءة إيصال الرد، دون إرسال أو تعديل:\n'
                     f'/close_stale_recommendations receipt_read:{rec_id}:{event_id}:{channel_id}:{anchor}:{row["key"]}')
             else:
-                await update.effective_message.reply_text(f'إيصال الرد، قراءة فقط (UTC): #{row["rec_id"]} '
+                text = (f'إيصال الرد، قراءة فقط (UTC): #{row["rec_id"]} '
                     f'· حدث {row["event_id"]} · مرسى {row["original_post_id"]} · {row["delivery_status"]} '
                     f'· محاولات {row["attempts"]} · وقت الإقرار {row["sent_at"] or "غير متاح"} '
                     f'· معرف الرد {row["reply_message_id"] or "غير مخزّن"}')
+                timing = row.get('timing')
+                if timing:
+                    text += (f'\nأزمنة Core (ms): الحدث إلى الإقرار {timing["event_to_ack_ms"]} · صف الصادر إلى الالتقاط '
+                        f'{timing["outbox_row_to_claim_ms"]} · الالتقاط إلى الطلب {timing["claim_to_request_ms"]} '
+                        f'· استدعاء Telegram {timing["telegram_call_ms"]} · عودة Telegram إلى حفظ الإقرار {timing["telegram_return_to_ack_ms"]}')
+                await update.effective_message.reply_text(text)
             return
         receipts = re.fullmatch(r'spot_admin_receipts:([1-9][0-9]{0,8}(?:,[1-9][0-9]{0,8}){0,7}):([0-9a-f]{64})', arg)
         if receipts:

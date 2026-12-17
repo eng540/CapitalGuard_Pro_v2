@@ -5,7 +5,7 @@ from html import escape
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional
 
-from sqlalchemy import func
+from sqlalchemy import event, func
 from sqlalchemy.orm import Session
 
 from capitalguard.infrastructure.db.models import (
@@ -30,6 +30,42 @@ from capitalguard.infrastructure.observability.metrics import (
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 logger = logging.getLogger(__name__)
+
+_COMMIT_WAKES = 'publication_due_worker_wakes_v1'
+
+
+def _wake_on_outer_commit(session: Session, service) -> None:
+    if not isinstance(session, Session):
+        return
+    transaction = session.get_nested_transaction() or session.get_transaction()
+    if transaction is not None:
+        session.info.setdefault(_COMMIT_WAKES, {}).setdefault(transaction, set()).add(service)
+
+
+@event.listens_for(Session, 'after_commit')
+def _committed_wake(session: Session) -> None:
+    pending = session.info.get(_COMMIT_WAKES)
+    if not pending:
+        return
+    nested = session.get_nested_transaction()
+    transaction = nested or session.get_transaction()
+    workers = pending.pop(transaction, ())
+    if nested is not None:
+        if workers:
+            pending.setdefault(nested.parent, set()).update(workers)
+        return
+    for worker in workers:
+        worker._notify_committed_insert()
+
+
+@event.listens_for(Session, 'after_transaction_end')
+def _drop_uncommitted_wake(session: Session, transaction) -> None:
+    pending = session.info.get(_COMMIT_WAKES)
+    if pending is not None:
+        pending.pop(transaction, None)
+        if not pending:
+            session.info.pop(_COMMIT_WAKES, None)
+
 
 def _safe_error_code(exc: BaseException) -> str:
     """Operator-diagnosable, secret-free failure code: exception type plus an
@@ -106,6 +142,18 @@ class PublicationOutboxService:
         self.shadow_grace_seconds = shadow_grace_seconds
         self._stop_event = asyncio.Event()
         self._worker_task: Optional[asyncio.Task] = None
+        self._worker_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._due_signal: Optional[asyncio.Event] = None
+
+    def _notify_committed_insert(self) -> None:
+        # Core producers share this worker; SQLAlchemy may commit in a worker thread.
+        loop, signal = self._worker_loop, self._due_signal
+        if loop is not None and signal is not None:
+            try:
+                loop.call_soon_threadsafe(signal.set)
+            except RuntimeError:
+                pass  # Closed worker loop; startup scan recovers the durable row.
+
 
     @staticmethod
     def _key(recommendation_id: int, channel_id: int, operation: str, event_key: str) -> str:
@@ -212,6 +260,7 @@ class PublicationOutboxService:
         operation: str,
         event_key: str,
         payload: Optional[Dict[str, Any]] = None,
+        *, wake_worker: bool = True,
     ) -> List[PublicationDelivery]:
         cohort = session.query(Recommendation.native_acceptance_revision, Recommendation.native_order_kind, Recommendation.entry_plan_terms).filter(
             Recommendation.id == recommendation_id
@@ -239,7 +288,7 @@ class PublicationOutboxService:
                 prior = session.query(PublicationDelivery).filter(PublicationDelivery.idempotency_key.in_(prior_keys)).all()
                 delivery = next((item for item in prior if _is_live_channel_notice(item)), None)
             if delivery is None:
-                delivery_payload = payload or {}
+                delivery_payload = {k: v for k, v in (payload or {}).items() if k != 'outbox_timing'}
                 if live_notice:
                     # Only the persisted channel binding can set this pin; never take it from callers.
                     source = self._original_live_post(session, recommendation_id, channel_id)
@@ -256,6 +305,8 @@ class PublicationOutboxService:
                 )
                 session.add(delivery)
                 session.flush()
+                if wake_worker:
+                    _wake_on_outer_commit(session, self)
             deliveries.append(delivery)
         return deliveries
 
@@ -264,13 +315,14 @@ class PublicationOutboxService:
         session: Session,
         recommendation_id: int,
         channel_ids: Iterable[int],
+        *, wake_worker: bool = True,
     ) -> List[PublicationDelivery]:
         return self.enqueue_operation(
             session,
             recommendation_id,
             channel_ids,
             PublicationDeliveryOperation.CREATE.value,
-            event_key="initial",
+            event_key="initial", wake_worker=wake_worker,
         )
 
     async def publish_for_recommendation(
@@ -279,7 +331,7 @@ class PublicationOutboxService:
         recommendation_entity: Any,
         channel_ids: Iterable[int],
     ) -> Dict[str, List[Dict[str, Any]]]:
-        deliveries = self.enqueue_create_deliveries(session, recommendation_entity.id, channel_ids)
+        deliveries = self.enqueue_create_deliveries(session, recommendation_entity.id, channel_ids, wake_worker=False)
         session.commit()
         report: Dict[str, List[Dict[str, Any]]] = {"success": [], "failed": [], "skipped": []}
         for delivery in deliveries:
@@ -462,6 +514,7 @@ class PublicationOutboxService:
                 synchronize_session=False,
             )
             session.commit()
+            claimed_at = datetime.now(timezone.utc)
             if claimed != 1:
                 session.expire_all()
                 current = session.query(PublicationDelivery).filter_by(id=delivery_id).first()
@@ -480,6 +533,7 @@ class PublicationOutboxService:
             operation = delivery.operation
             payload = delivery.payload_json or {}
             attempt = delivery.attempts
+            enqueued_at = _utc(delivery.created_at)
             OUTBOX_ATTEMPTS_TOTAL.labels(operation=operation).inc()
             logger.info(
                 "PublicationOutbox delivery processing delivery_id=%s recommendation_id=%s "
@@ -492,6 +546,7 @@ class PublicationOutboxService:
             )
 
         reply_message_id = None
+        send_started_at = telegram_confirmed_at = None
         try:
             with session_scope() as session:
                 if live_notice:
@@ -588,6 +643,7 @@ class PublicationOutboxService:
                 fn = self.notifier.post_notification_reply
                 args = (channel_id, target_message_id, text)
                 reply_options = {'require_reply': True} if single_send else {}
+                send_started_at = datetime.now(timezone.utc)
                 if inspect.iscoroutinefunction(fn):
                     confirmed = await fn(*args, **reply_options)
                 else:
@@ -595,6 +651,7 @@ class PublicationOutboxService:
                 if not _valid_post_id(confirmed) or confirmed == target_message_id:
                     raise TelegramNotConfirmed("reply receipt unavailable")
                 reply_message_id = confirmed
+                telegram_confirmed_at = datetime.now(timezone.utc)
             else:
                 raise RuntimeError(f"Unsupported publication operation: {operation}")
 
@@ -626,10 +683,16 @@ class PublicationOutboxService:
                                 ))
                         delivery.status = PublicationDeliveryStatus.SENT.value
                         delivery.telegram_message_id = target_message_id
-                        if reply_message_id is not None:
-                            delivery.payload_json = {**(delivery.payload_json or {}),
-                                                     'telegram_reply_message_id': reply_message_id}
                         delivery.sent_at = datetime.now(timezone.utc)
+                        if reply_message_id is not None:
+                            update_payload = {**(delivery.payload_json or {}), 'telegram_reply_message_id': reply_message_id}
+                            if live_notice and enqueued_at is not None and send_started_at is not None and telegram_confirmed_at is not None:
+                                update_payload['outbox_timing'] = {
+                                    'enqueued_at': enqueued_at.isoformat(), 'claimed_at': claimed_at.isoformat(),
+                                    'send_started_at': send_started_at.isoformat(),
+                                    'telegram_confirmed_at': telegram_confirmed_at.isoformat(),
+                                }
+                            delivery.payload_json = update_payload
                         delivery.last_error = None
                         session.commit()
                     recorded = True
@@ -798,15 +861,25 @@ class PublicationOutboxService:
 
     async def run_worker(self, interval_seconds: float = 15.0) -> None:
         self._stop_event.clear()
-        while not self._stop_event.is_set():
-            try:
-                await self.process_due_once(isolate_reads=True)
-            except Exception as exc:
-                logger.error("Publication outbox worker iteration failed: error_type=%s", type(exc).__name__)
-            try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=interval_seconds)
-            except asyncio.TimeoutError as _exc:
-                _log_swallowed(logger, "publication_outbox_service:305", _exc, level=logging.DEBUG)
+        signal = asyncio.Event()
+        self._worker_loop, self._due_signal = asyncio.get_running_loop(), signal
+        try:
+            # Scan on every startup whether or not there was a notification. The interval
+            # is only a reconciliation/backoff check for delayed or missed signals.
+            while not self._stop_event.is_set():
+                signal.clear()  # before scanning, so a commit during the scan is not lost
+                try:
+                    await self.process_due_once(isolate_reads=True)
+                except Exception as exc:
+                    logger.error("Publication outbox worker iteration failed: error_type=%s", type(exc).__name__)
+                if self._stop_event.is_set():
+                    break
+                try:
+                    await asyncio.wait_for(signal.wait(), timeout=interval_seconds)
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            self._worker_loop = self._due_signal = None
 
     async def start(self, interval_seconds: float = 15.0) -> None:
         if self._worker_task is None or self._worker_task.done():
@@ -815,6 +888,8 @@ class PublicationOutboxService:
 
     async def stop(self) -> None:
         self._stop_event.set()
+        if self._due_signal is not None:
+            self._due_signal.set()
         if self._worker_task:
             await self._worker_task
             self._worker_task = None

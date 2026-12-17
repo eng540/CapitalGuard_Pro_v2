@@ -174,6 +174,29 @@ def _receipt_row(rec_id, delivery):
             'sent_at': _utc(delivery.sent_at).isoformat() if delivery.sent_at is not None else None}
 
 
+def _receipt_timing(delivery, persisted_event_time, proof):
+    if not proof or persisted_event_time is None or delivery.sent_at is None:
+        return None
+    raw = (delivery.payload_json or {}).get('outbox_timing')
+    if not isinstance(raw, dict):
+        return None  # Existing deliveries predate this instrumentation.
+    fields = ('enqueued_at', 'claimed_at', 'send_started_at', 'telegram_confirmed_at')
+    try:
+        staged, claimed, request, accepted = [datetime.fromisoformat(raw[k]) for k in fields]
+        if any(stamp.utcoffset() is None for stamp in (staged, claimed, request, accepted)):
+            return None
+    except (KeyError, TypeError, ValueError):
+        return None
+    persisted, ack = _utc(persisted_event_time), _utc(delivery.sent_at)
+    if not staged <= claimed <= request <= accepted <= ack or persisted > ack:
+        return None  # Never publish a duration from a backwards wall clock.
+    def elapsed(more, less):
+        return round((more - less).total_seconds() * 1000, 3)
+    return {'event_to_ack_ms': elapsed(ack, persisted), 'outbox_row_to_claim_ms': elapsed(claimed, staged),
+            'claim_to_request_ms': elapsed(request, claimed), 'telegram_call_ms': elapsed(accepted, request),
+            'telegram_return_to_ack_ms': elapsed(ack, accepted)}
+
+
 def exact_channel_receipt(rec_id, event_id, channel_id, anchor, *, actor, key=None):
     """Owner's already existing ordinary event, exact channel and confirmed original, read-only.
 
@@ -191,7 +214,7 @@ def exact_channel_receipt(rec_id, event_id, channel_id, anchor, *, actor, key=No
             or (key is not None and (not isinstance(key, str) or len(key) != 64 or not key.isascii()))):
         return None
     with independent_read_session() as db:
-        owned_event = db.query(RecommendationEvent.event_type).select_from(RecommendationEvent).join(
+        owned_event = db.query(RecommendationEvent.event_type, RecommendationEvent.event_timestamp).select_from(RecommendationEvent).join(
             Recommendation, Recommendation.id == RecommendationEvent.recommendation_id,
         ).join(User, User.id == Recommendation.analyst_id).filter(
             RecommendationEvent.recommendation_id == rec_id, RecommendationEvent.id == event_id,
@@ -225,4 +248,8 @@ def exact_channel_receipt(rec_id, event_id, channel_id, anchor, *, actor, key=No
             return {'key': expected}
         if not hmac.compare_digest(expected, key):
             return None
-        return {**_receipt_row(rec_id, delivery), 'event_id': event_id}
+        result = {**_receipt_row(rec_id, delivery), 'event_id': event_id}
+        timing = _receipt_timing(delivery, owned_event[1], result['reply_message_id'])
+        if timing is not None:
+            result['timing'] = timing
+        return result
