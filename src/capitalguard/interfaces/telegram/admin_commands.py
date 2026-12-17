@@ -1021,6 +1021,28 @@ async def close_stale_recommendations_cmd(update: Update, context: ContextTypes.
                 lines.append(f'INVENTORY_TRUNCATED: 20/{len(rows)}؛ الجرد التفصيلي غير مكتمل.')
             await update.effective_message.reply_text('\n'.join(lines))
             return
+        exact_receipt = re.fullmatch(
+            r'receipt_(review|read):([1-9][0-9]{0,9}):([1-9][0-9]{0,9}):(-[1-9][0-9]{0,18}):([1-9][0-9]{0,9})(?::([0-9a-f]{64}))?', arg,
+        )
+        if exact_receipt:
+            from capitalguard.application.services.spot_administrative_closure import exact_channel_receipt
+            action, rec_id, event_id, channel_id, anchor, key = exact_receipt.groups()
+            if (action == 'read') != bool(key):
+                await update.effective_message.reply_text('إيصال الرد: النطاق غير مطابق أو غير قابل للتحقق.')
+                return
+            row = await asyncio.to_thread(exact_channel_receipt, int(rec_id), int(event_id), int(channel_id),
+                                          int(anchor), actor=update.effective_user.id, key=key)
+            if row is None:
+                await update.effective_message.reply_text('إيصال الرد: النطاق غير مطابق أو غير قابل للتحقق.')
+            elif action == 'review':
+                await update.effective_message.reply_text('قراءة إيصال الرد، دون إرسال أو تعديل:\n'
+                    f'/close_stale_recommendations receipt_read:{rec_id}:{event_id}:{channel_id}:{anchor}:{row["key"]}')
+            else:
+                await update.effective_message.reply_text(f'إيصال الرد، قراءة فقط (UTC): #{row["rec_id"]} '
+                    f'· حدث {row["event_id"]} · مرسى {row["original_post_id"]} · {row["delivery_status"]} '
+                    f'· محاولات {row["attempts"]} · وقت الإقرار {row["sent_at"] or "غير متاح"} '
+                    f'· معرف الرد {row["reply_message_id"] or "غير مخزّن"}')
+            return
         receipts = re.fullmatch(r'spot_admin_receipts:([1-9][0-9]{0,8}(?:,[1-9][0-9]{0,8}){0,7}):([0-9a-f]{64})', arg)
         if receipts:
             from capitalguard.application.services.spot_administrative_closure import administrative_receipts

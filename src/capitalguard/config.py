@@ -84,6 +84,8 @@ class Settings(BaseSettings):
     # Historical connector gate: disabled until owner approval and connector acceptance.
     HISTORY_CONNECTOR_ENABLED: bool = False
     HISTORICAL_TRUST_PUBLIC_RANKING_ENABLED: bool = False
+    # Exact administrator-approved analyst/channel code pairs. Empty means no no-account data release.
+    PUBLIC_EVIDENCE_FILE_APPROVALS: dict[str, list[str]] = Field(default_factory=dict)
     # A message that states no market: OFF keeps it blocked for review. ON lets the simulation run on the price series
     # named below, always labelled "assumed" and never stored as the signal's market. Awaiting the user's choice.
     HISTORICAL_ASSUMED_MARKET_REPLAY_ENABLED: bool = False
