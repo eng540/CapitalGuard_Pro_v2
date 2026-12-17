@@ -183,7 +183,7 @@ async def test_cutover_guard_holds_old_scalar_spot_before_processing_time_effect
 async def test_ordered_notification_claim_once_even_after_lost_ack_or_restart(registry, ack):
     env = _Env(registry, 'LONG', S.ACTIVE, '100', '90', TP2, True, market='Spot')
     notifier = MagicMock()
-    notifier.post_notification_reply = AsyncMock(return_value=ack == 'sent')
+    notifier.post_notification_reply = AsyncMock(return_value=601 if ack == 'sent' else False)
     env.outbox.notifier = notifier
     notice = env.outbox.enqueue_operation(env.s, env.rec_id, [CHANNEL], 'REPLY', 'ordered:test:0',
                                           payload={'text': 'late', 'ordered_spot_notice': True, 'ordered_spot_reply_to': 20})[0]
@@ -327,7 +327,7 @@ async def test_pinned_reconciliation_reply_never_moves_to_a_replacement_post(reg
 
     env = _Env(registry, 'LONG', S.ACTIVE, '100', '90', TP2, True, market='Spot')
     notifier = MagicMock()
-    notifier.post_notification_reply = AsyncMock(return_value=True)
+    notifier.post_notification_reply = AsyncMock(return_value=601)
     env.outbox.notifier = notifier
     notice = env.outbox.enqueue_operation(env.s, env.rec_id, [CHANNEL], 'REPLY', 'ordered:test:0',
                                           payload={'text': 'late', 'ordered_spot_notice': True,
@@ -355,7 +355,9 @@ async def test_reconciliation_transport_requires_exact_reply_no_standalone_fallb
     assert kwargs['reply_parameters'].allow_sending_without_reply is False
     assert 'allow_sending_without_reply' not in kwargs
     notifier.bot.send_message.reset_mock(side_effect=True)
-    assert await notifier.post_notification_reply(CHANNEL, 20, 'ordinary notice') is True
+    notifier.bot.send_message.return_value.message_id = 601
+    notifier.bot.send_message.return_value.chat.id = CHANNEL
+    assert await notifier.post_notification_reply(CHANNEL, 20, 'ordinary notice') == 601
     ordinary = notifier.bot.send_message.await_args.kwargs
     assert ordinary['reply_to_message_id'] == 20 and ordinary['allow_sending_without_reply'] is True
     assert 'reply_parameters' not in ordinary

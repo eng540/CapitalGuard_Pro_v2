@@ -181,7 +181,7 @@ async def test_plan_transition_replies_are_bound_ordered_and_dispatched_once(pla
     repo = RecommendationRepository()
     notifier = MagicMock()
     notifier.post_to_channel = AsyncMock(return_value=(CHANNEL, 11))
-    notifier.post_notification_reply = AsyncMock(return_value=True)
+    notifier.post_notification_reply = AsyncMock(return_value=601)
     notifier.edit_recommendation_card_by_ids = AsyncMock(return_value=True)
     outbox = PublicationOutboxService(repo, notifier)
     life = LifecycleService(repo=repo, notifier=notifier, outbox_service=outbox)
