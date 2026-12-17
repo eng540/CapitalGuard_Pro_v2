@@ -74,8 +74,33 @@ describe("Workspace R4.1 live read model", () => {
     queryState = { ...queryState, isError: true };  // react-query keeps the last successful data on a failed refetch
     render(<Workspace />);
     expect(screen.getByText("تعذر تحميل القراءة الحية")).toBeTruthy();
-    expect(screen.getByText(/من آخر قراءة ناجحة وقد تكون قديمة/)).toBeTruthy();
+    expect(screen.getAllByText(/من آخر قراءة ناجحة وقد تكون قديمة/).length).toBeGreaterThan(0);
     expect(screen.queryByText(/لم تُعرض أي بيانات بديلة\. تحقق/)).toBeNull();
+    // stale chrome: nothing on the page may imply the numbers are current
+    expect(screen.queryByText("محفظتي الحية")).toBeNull();
+    expect(screen.getByText("محفظتي · آخر قراءة ناجحة")).toBeTruthy();
+    expect(screen.queryByText(/من Core الآن/)).toBeNull();
+    expect(screen.getAllByText(/من آخر قراءة ناجحة/).length).toBeGreaterThan(0);
+    expect(screen.queryByText("المراكز الشخصية الحية")).toBeNull();
+  });
+
+  it("a cached empty portfolio after a failed refetch never reads as a live success", () => {
+    queryState = { isLoading: false, isError: true, data: { ...(queryState.data as object), portfolio: { open_position_count: 0, positions: [] } } };
+    recommendationsState = { isLoading: false, isError: false, data: { items: [] } };
+    render(<Workspace />);
+    expect(screen.getByText("تعذر تحميل القراءة الحية")).toBeTruthy();
+    expect(screen.queryByText("لا توجد مراكز مفتوحة في قراءة Core الحالية.")).toBeNull();
+    expect(screen.getByText("لا توجد مراكز مفتوحة في آخر قراءة ناجحة.")).toBeTruthy();
+    expect(screen.queryByText("لا توجد أحداث متاحة في قراءة Core الحالية.")).toBeNull();
+    expect(screen.getByText("لا توجد أحداث متاحة في آخر قراءة ناجحة.")).toBeTruthy();
+    expect(screen.queryByText("محفظتي الحية")).toBeNull();
+  });
+
+  it("a fresh successful read keeps the current-data wording", () => {
+    render(<Workspace />);
+    expect(screen.getByText("محفظتي الحية")).toBeTruthy();
+    expect(screen.getAllByText(/من Core الآن/).length).toBeGreaterThan(0);
+    expect(screen.getByText("المراكز الشخصية الحية")).toBeTruthy();
   });
 
   it("dependent trader panels never read as empty while loading or failed", () => {

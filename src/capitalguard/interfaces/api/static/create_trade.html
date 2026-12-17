@@ -117,11 +117,12 @@
         <div class="leverage-section" id="leverageSection">
             <div style="margin-top: 15px;">
                 <div style="display: flex; justify-content: space-between;">
-                    <label class="input-label">LEVERAGE</label>
-                    <span class="leverage-val" id="levVal">20x</span>
+                    <label class="input-label" for="leverageToggle">LEVERAGE (OPTIONAL)</label>
+                    <span class="leverage-val" id="levVal">None</span>
                 </div>
                 <div class="leverage-container">
-                    <input type="range" id="leverage" min="1" max="125" value="20" oninput="document.getElementById('levVal').innerText = this.value + 'x'">
+                    <input type="checkbox" id="leverageToggle" onchange="toggleLeverage()">
+                    <input type="range" id="leverage" min="1" max="125" value="20" disabled oninput="document.getElementById('levVal').innerText = this.value + 'x'">
                 </div>
             </div>
         </div>
@@ -345,6 +346,13 @@
         }
 
         // --- UI Logic ---
+        function toggleLeverage() {
+            const on = document.getElementById('leverageToggle').checked;
+            const slider = document.getElementById('leverage');
+            slider.disabled = !on;
+            document.getElementById('levVal').innerText = on ? slider.value + 'x' : 'None';
+        }
+
         function setMarket(market) {
             if (currentMarket === market) return;
             currentMarket = market;
@@ -624,7 +632,7 @@
                 stop_loss: parseFloat(document.getElementById('sl').value) || 0,
                 targets_raw: targets.join(' '),
                 notes: document.getElementById('notes').value,
-                leverage: document.getElementById('leverage').value,
+                ...(currentMarket === 'FUTURES' && document.getElementById('leverageToggle').checked ? { leverage: document.getElementById('leverage').value } : {}),
                 channel_ids: selectedChannels
             };
 
