@@ -49,6 +49,7 @@ def test_liveness_is_available_before_external_dependencies_start(client: TestCl
 
 def test_readiness_is_fail_closed_with_structured_dependency_state(client: TestClient, monkeypatch):
     # A previous ready request can have filled the cache; starting must still report unknown.
+    monkeypatch.delenv("ALERT_SPOT_FEED_ENABLED", raising=False)
     monkeypatch.setattr(api_main, "_STUCK_CACHE", {
         "value": 0, "left": 2, "dup_events": 0, "shadow_stuck": 1,
         "at": None, "running": True,
@@ -57,7 +58,7 @@ def test_readiness_is_fail_closed_with_structured_dependency_state(client: TestC
     app.state.ready = False
     app.state.ptb_app = None
     app.state.services = None
-    app.state.degraded_tasks.clear()
+    app.state.degraded_tasks = set()
 
     response = client.get("/ready")
 
@@ -77,6 +78,9 @@ def test_readiness_is_fail_closed_with_structured_dependency_state(client: TestC
             "alert_symbols_watched": 0,
             "alert_degraded_symbols": 0,
             "alert_feed_blind": False,
+            "alert_scalar_spot_feed_enabled": False,
+            "alert_scalar_spot_triggers_without_feed": None,
+            "alert_scalar_spot_degradation": None,
             "historical_stuck_receipts": None,
             "historical_ai_left_receipts": None,
             "duplicate_trade_events_7d": None,
@@ -400,5 +404,31 @@ def test_ready_reports_plan_meter_lock_timeouts(client: TestClient, monkeypatch)
     app.state.ready = False
     app.state.ptb_app = None
     app.state.services = None
-    app.state.degraded_tasks.clear()
+    app.state.degraded_tasks = set()
     assert client.get("/ready").json()["detail"]["checks"]["plan_meter_lock_timeouts"] == 3
+
+
+@pytest.mark.parametrize('remaining', [0, 1, 2])
+def test_ready_scalar_spot_coverage_is_separate_from_native_recorder(client, monkeypatch, remaining):
+    from types import SimpleNamespace as NS
+
+    monkeypatch.delenv('ALERT_SPOT_FEED_ENABLED', raising=False)
+    monkeypatch.setattr(app.state, 'ready', True, raising=False)
+    monkeypatch.setattr(app.state, 'runtime_status', 'ready', raising=False)
+    monkeypatch.setattr(app.state, 'ptb_app', object(), raising=False)
+    monkeypatch.setattr(app.state, 'degraded_tasks', set(), raising=False)
+    monkeypatch.setattr(api_main, '_stuck_receipt_count', lambda: 0)
+    alert = NS(is_running=lambda: True, last_tick_age_seconds=lambda: 0.1,
+               degraded_symbols=lambda: [], symbol_tick_ages=lambda: {'BTCUSDT:Futures': 0.1},
+               active_trigger_count=lambda *_: 4, scalar_spot_trigger_count=lambda: remaining)
+    native = NS(diagnostics=lambda: {'native_spot_writer_status': 'recording'})
+    monkeypatch.setattr(app.state, 'services', {'alert_service': alert, 'native_spot_evidence_owner': native}, raising=False)
+    response = client.get('/ready')
+    assert response.status_code == (503 if remaining else 200)
+    checks = (response.json()['detail'] if remaining else response.json())['checks']
+    assert checks['alert_feed_blind'] is bool(remaining)
+    assert checks['alert_scalar_spot_degradation'] == ('FEED_DISABLED_WITH_OPEN_RECOMMENDATIONS' if remaining else None)
+    assert checks['native_spot_writer_status'] == 'recording'
+    assert checks['alert_scalar_spot_feed_enabled'] is False
+    assert checks['alert_scalar_spot_triggers_without_feed'] == remaining
+    assert 'BTCUSDT' not in response.text

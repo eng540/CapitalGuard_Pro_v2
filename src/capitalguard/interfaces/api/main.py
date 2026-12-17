@@ -651,6 +651,8 @@ def readiness_check():
     spot_enabled = spot_feed_enabled()
     spot_count_reader = getattr(alert_service, "scalar_spot_trigger_count", None)
     spot_count = spot_count_reader() if callable(spot_count_reader) else None
+    spot_without_feed = 0 if spot_enabled else spot_count
+    spot_feed_disabled_with_work = spot_without_feed is not None and spot_without_feed > 0
     spot_checks, spot_red = {}, False
     if spot_enabled:
         # Per-market view, only when the Spot feed is on (flag off keeps the exact contract above).
@@ -670,6 +672,7 @@ def readiness_check():
         }
         spot_red = spot_blind
     feed_blind = _alert_feed_blind(alert_service, symbol_ages, market=("Futures" if spot_enabled else None))
+    monitoring_blind = feed_blind or spot_feed_disabled_with_work
     startup_complete = bool(app.state.ready)
     checks = {
         "startup_complete": startup_complete,
@@ -686,9 +689,10 @@ def readiness_check():
         "alert_stream": ("binance-um-futures-aggtrade+binance-spot-aggtrade" if spot_enabled else "binance-um-futures-aggtrade"),
         "alert_symbols_watched": len(symbol_ages),
         "alert_degraded_symbols": len(degraded_symbols),
-        "alert_feed_blind": feed_blind,
+        "alert_feed_blind": monitoring_blind,
         "alert_scalar_spot_feed_enabled": spot_enabled,
-        "alert_scalar_spot_triggers_without_feed": (0 if spot_enabled else spot_count),
+        "alert_scalar_spot_triggers_without_feed": spot_without_feed,
+        "alert_scalar_spot_degradation": "FEED_DISABLED_WITH_OPEN_RECOMMENDATIONS" if spot_feed_disabled_with_work else None,
         **spot_checks,
         # Informational (does not turn /ready red): receipts older than 10 min with no verdict. Counts only.
         "historical_stuck_receipts": _stuck_receipt_count() if startup_complete else None,
@@ -708,7 +712,7 @@ def readiness_check():
     # Build identity (unauthenticated-safe): the git commit Railway injected at build time, so the serving
     # build is provable from the outside instead of inferred from deploy states. None when not running on Railway.
     build_commit = os.environ.get("RAILWAY_GIT_COMMIT_SHA")
-    if not app.state.ready or not app.state.ptb_app or not app.state.services or app.state.degraded_tasks or not alert_thread_alive or degraded_symbols or feed_blind or spot_red:
+    if not app.state.ready or not app.state.ptb_app or not app.state.services or app.state.degraded_tasks or not alert_thread_alive or degraded_symbols or monitoring_blind or spot_red:
         raise HTTPException(status_code=503, detail={"status": "not_ready", "runtime_status": app.state.runtime_status, "build_commit": build_commit, "checks": checks})
     return {"status": "ok", "runtime_status": app.state.runtime_status, "build_commit": build_commit, "checks": checks}
 
