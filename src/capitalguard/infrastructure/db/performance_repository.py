@@ -3,10 +3,29 @@ from typing import List, Dict, Any, Optional
 from decimal import Decimal
 from datetime import timezone
 from sqlalchemy.orm import Session
-from sqlalchemy import select, func, case
-from capitalguard.infrastructure.db.models import UserTrade, UserTradeEvent, UserTradeStatusEnum
+from sqlalchemy import select, func, case, and_, or_
+from capitalguard.infrastructure.db.models import Recommendation, UserTrade, UserTradeEvent, UserTradeStatusEnum
+from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX
 from capitalguard.infrastructure.db.plan_projection import scalar_user_trade_projection
 log = logging.getLogger(__name__)
+def personal_performance_population(user_id: int):
+    """Trader population shared by complete ledger rows, funnel and settled performance.
+
+    A linked recommendation supplies only an eligibility exclusion, never the trade's result.
+    The source shadow flag and persisted native-paper revision remain authoritative regardless
+    of rollout flags or whether the personal copy has its own marker. Ordinary direct and linked rows stay.
+    """
+    return and_(
+        UserTrade.user_id == user_id,
+        UserTrade.is_personal,
+        scalar_user_trade_projection(),
+        ~UserTrade.source_recommendation.has(or_(
+            Recommendation.is_shadow.is_(True),
+            Recommendation.native_acceptance_revision.startswith(PAPER_REVISION_PREFIX),
+        )),
+    )
+
+
 class PerformanceRepository:
     """Repository for activated-trade performance data.
 
@@ -16,14 +35,14 @@ class PerformanceRepository:
     def __init__(self, session: Session): self.session = session
     def get_closed_activated_trades_for_user(self, user_id: int) -> List[UserTrade]:
         try:
-            stmt = select(UserTrade).where(UserTrade.user_id == user_id, UserTrade.is_personal, scalar_user_trade_projection(), UserTrade.status == UserTradeStatusEnum.CLOSED, UserTrade.activated_at.isnot(None), UserTrade.pnl_percentage.isnot(None))
+            stmt = select(UserTrade).where(personal_performance_population(user_id), UserTrade.status == UserTradeStatusEnum.CLOSED, UserTrade.activated_at.isnot(None), UserTrade.pnl_percentage.isnot(None))
             return self.session.execute(stmt).scalars().all()
         except Exception as e:
             log.error(f"Error fetching performance data for user {user_id} ({type(e).__name__})"); return []
     def get_trader_funnel_metrics(self, user_id: int) -> Dict[str, int]:
         try:
             def count_where(*conditions) -> int:
-                stmt = select(func.count(UserTrade.id)).where(UserTrade.user_id == user_id, UserTrade.is_personal, scalar_user_trade_projection(), *conditions)
+                stmt = select(func.count(UserTrade.id)).where(personal_performance_population(user_id), *conditions)
                 return int(self.session.execute(stmt).scalar_one() or 0)
             total_logged = count_where(); direct_logged = count_where(UserTrade.source_type == "DIRECT_INPUT"); activated = count_where(UserTrade.activated_at.isnot(None)); closed_activated = count_where(UserTrade.status == UserTradeStatusEnum.CLOSED, UserTrade.activated_at.isnot(None), UserTrade.pnl_percentage.isnot(None))
             return {"total_logged": total_logged, "direct_input_logged": direct_logged, "forward_logged": max(total_logged - direct_logged, 0), "activated": activated, "closed_activated": closed_activated}
@@ -31,13 +50,15 @@ class PerformanceRepository:
             log.error(f"Error calculating funnel metrics for user {user_id} ({type(e).__name__})"); return {"error": "internal"}
     def get_activated_portfolio_summary(self, user_id: int, watched_channel_id: Optional[int] = None) -> Dict[str, Any]:
         """The one owner of the closed-activated performance selection (CLOSED, activated, priced, personal) and of
-        its cumulative sum and basis split. watched_channel_id scopes the SAME selection to one watched channel
+        its cumulative sum and basis split. Shadow and native-paper links are outside this population.
+        watched_channel_id scopes the SAME selection to one watched channel
         («محافظ القنوات»); no caller re-implements any part of it."""
         try:
-            conditions = [UserTrade.user_id == user_id, UserTrade.is_personal, scalar_user_trade_projection(), UserTrade.status == UserTradeStatusEnum.CLOSED, UserTrade.activated_at.isnot(None), UserTrade.pnl_percentage.isnot(None)]
-            if watched_channel_id is not None:
-                conditions.append(UserTrade.watched_channel_id == watched_channel_id)
-            cte = select(UserTrade.pnl_percentage, UserTrade.pnl_basis).where(*conditions).cte("activated_closed_trades")
+            channel_conditions = () if watched_channel_id is None else (UserTrade.watched_channel_id == watched_channel_id,)
+            cte = select(UserTrade.pnl_percentage, UserTrade.pnl_basis).where(
+                personal_performance_population(user_id), UserTrade.status == UserTradeStatusEnum.CLOSED,
+                UserTrade.activated_at.isnot(None), UserTrade.pnl_percentage.isnot(None), *channel_conditions,
+            ).cte("activated_closed_trades")
             stmt = select(
                 func.count(cte.c.pnl_percentage).label("total_trades"),
                 func.sum(case((cte.c.pnl_percentage > 0, 1), else_=0)).label("winning_trades"),
@@ -55,10 +76,11 @@ class PerformanceRepository:
             result = self.session.execute(stmt).first()
             # PR A follow-up: closed-activated rows without a stored result are excluded from every
             # denominator and counted separately, with the same channel scoping as the selection.
-            unavailable_conditions = [UserTrade.user_id == user_id, UserTrade.is_personal, scalar_user_trade_projection(), UserTrade.status == UserTradeStatusEnum.CLOSED, UserTrade.activated_at.isnot(None), UserTrade.pnl_percentage.is_(None)]
-            if watched_channel_id is not None:
-                unavailable_conditions.append(UserTrade.watched_channel_id == watched_channel_id)
-            unavailable = int(self.session.execute(select(func.count(UserTrade.id)).where(*unavailable_conditions)).scalar_one() or 0)
+            unavailable_query = select(func.count(UserTrade.id)).where(
+                personal_performance_population(user_id), UserTrade.status == UserTradeStatusEnum.CLOSED,
+                UserTrade.activated_at.isnot(None), UserTrade.pnl_percentage.is_(None), *channel_conditions,
+            )
+            unavailable = int(self.session.execute(unavailable_query).scalar_one() or 0)
             if result and result.total_trades > 0:
                 out = dict(result._mapping); out["unavailable_trades"] = unavailable; return out
             return {"total_trades": 0, "winning_trades": 0, "losing_trades": 0, "breakeven_trades": 0, "aggregate_score": Decimal("0"), "total_profit": Decimal("0"), "total_loss": Decimal("0"), "weighted_trades": 0, "legacy_trades": 0, "incomplete_trades": 0, "unavailable_trades": unavailable}

@@ -553,6 +553,22 @@ export async function coreGetTraderHistorical(telegramId: number, fetchImpl: typ
 
 export type CoreSignalDiscoveryItem = { public_ref: string | null; analyst_code: string | null; analyst_name: string | null; asset: string; side: string; status: string; pnl_pct: number | null; created_at: string | null; closed_at: string | null };
 
+export type CorePrivateLedgerSummary = {
+  ok: true;
+  schema: "capitalguard_private_ledger_v1";
+  as_of_utc: string;
+  row_count: number;
+  scope: { kind: "ANALYST_SCALAR_RECOMMENDATIONS" | "PERSONAL_SCALAR_TRADES"; period: "ALL"; market: "ALL"; outside_scope: string[] };
+  outcome: { method: string; unit: "PRICE_RETURN_PCT"; denominator: number; wins: number; losses: number; breakeven: number; win_rate_pct: string | number | null; basis_mix: Record<string, number> };
+};
+export async function coreReadPrivateLedgerSummary(telegramId: number, fetchImpl: typeof fetch = fetch, env = process.env) {
+  const result = await coreReadOnlyFetch(query("/api/webapp/read-models/private-ledger-summary", { actor_telegram_id: String(telegramId) }), { cache: "no-store" }, fetchImpl, env);
+  if (!result || typeof result !== "object" || (result as { schema?: unknown }).schema !== "capitalguard_private_ledger_v1") {
+    throw new Error("CAPITALGUARD_PRIVATE_LEDGER_INVALID");
+  }
+  return result as CorePrivateLedgerSummary;
+}
+
 type ChannelFollowingItem = { id: number; title: string | null; following: boolean; version: string };
 export async function coreReadChannelFollowing(telegramId: number, afterId: number) {
   const result = await coreReadOnlyFetch(query("/api/webapp/channel-following", { actor_telegram_id: String(telegramId), after_id: String(afterId) }));

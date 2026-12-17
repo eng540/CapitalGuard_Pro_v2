@@ -9,12 +9,10 @@
 #    5. Added friendly error messages for permission denial.
 
 import logging
-import csv
+import asyncio
 import html
 import re
-import io
 import time
-from datetime import datetime
 from urllib.parse import urlparse
 
 from telegram import ReplyParameters, Update, WebAppInfo, KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove, InlineKeyboardMarkup, InlineKeyboardButton, InputFile
@@ -975,51 +973,44 @@ async def compare_analyst_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
         ])
     await update.message.reply_html("\n".join(lines))
 
-@uow_transaction
-@require_active_user
-async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
-    status_msg = await update.message.reply_text("⏳ Generating report...")
-    
+async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # Gate before account/session access, any status message, and output. Never redirect a
+    # group request into a DM or use a cached role. The chat must be the actor's own private chat.
+    actor = role_menu.private_user(update)
+    if actor is None or update.message is None or type(actor.id) is not int or actor.id <= 0:
+        return
+
+    from capitalguard.application.services.private_ledger_export import ExportNotAvailable, read_private_ledger_snapshot
+    from .private_ledger_csv import ledger_csv
+
     try:
-        trade_service = get_service(context, "trade_service", TradeService)
-        
-        # Fetch data based on role
-        if db_user.user_type == UserType.ANALYST:
-            items = trade_service.get_analyst_history_for_user(db_session, str(db_user.telegram_user_id), limit=100)
-        else:
-            # For traders, fetch their trades (Open + History needs a dedicated method or filter, using open for now)
-            items = trade_service.get_open_positions_for_user(db_session, str(db_user.telegram_user_id))
-        
-        if not items:
-            await status_msg.edit_text("📭 No data available to export.")
+        snapshot = await asyncio.to_thread(read_private_ledger_snapshot, actor.id)
+        if not snapshot['rows']:
+            await update.message.reply_text('لا سجلات ضمن نطاق هذا التصدير. المقام صفر.')
             return
-
-        # Generate CSV in memory
-        output = io.StringIO()
-        writer = csv.writer(output)
-        writer.writerow(['ID', 'Asset', 'Side', 'Status', 'Entry', 'Exit', 'PnL'])
-        
-        for item in items:
-            pnl = getattr(item, 'final_pnl_percentage', 0.0) or 0.0
-            writer.writerow([
-                item.id, item.asset.value, item.side.value, item.status.value,
-                item.entry.value, item.exit_price or 0, f"{pnl:.2f}%"
-            ])
-            
-        output.seek(0)
-        
-        # Send File
-        date_str = datetime.now().strftime("%Y%m%d")
+        body = ledger_csv(snapshot)
+        if len(body) > 8 * 1024 * 1024:
+            raise ExportNotAvailable('FILE_TOO_LARGE')
         await context.bot.send_document(
-            chat_id=update.effective_chat.id,
-            document=InputFile(io.BytesIO(output.getvalue().encode()), filename=f"portfolio_{date_str}.csv"),
-            caption="📊 Here is your portfolio export."
+            chat_id=actor.id,
+            document=InputFile(body, filename=f"capitalguard-ledger-{snapshot['as_of_utc'][:10]}.csv"),
+            caption=f"سجل الأداء الخاص: {snapshot['row_count']} صفًا ضمن النطاق. "
+                    f"المقام: {snapshot['outcome']['denominator']} صفًا مغلقًا مقاسًا. "
+                    'النطاق والمنهج والوحدة داخل الملف. ليس عائد رأس مال.',
         )
-        await status_msg.delete()
+    except ExportNotAvailable as exc:
+        messages = {
+            'ACTOR_NOT_ACTIVE': 'التصدير متاح للحساب النشط فقط.',
+            'SCOPE_TOO_LARGE': 'عدد سجلات هذا النطاق يتجاوز حد التصدير الكامل حاليًا. لم نرسل ملفًا ناقصًا.',
+            'FILE_TOO_LARGE': 'حجم الملف الكامل يتجاوز حد الإرسال. لم نرسل ملفًا ناقصًا.',
+            'INCONSISTENT_SNAPSHOT': 'تعذر مطابقة الأعداد مع صفوف التصدير. أعد المحاولة لاحقًا.',
+            'PERFORMANCE_READ_FAILED': 'تعذرت قراءة مقام الأداء من Core. لم نرسل ملفًا ناقصًا.',
+        }
+        await update.message.reply_text(messages.get(exc.code, 'تعذر إعداد التصدير. أعد المحاولة لاحقًا.'))
+    except Exception as exc:
+        log.error('Private ledger export failed: error_type=%s', type(exc).__name__)
+        await update.message.reply_text('تعذر إعداد التصدير. أعد المحاولة لاحقًا.')
 
-    except Exception as e:
-        log.error("Export failed: error_type=%s", type(e).__name__)
-        await status_msg.edit_text("❌ Export failed. Please try again later.")
 
 def register_commands(app: Application):
     app.add_handler(CommandHandler("start", start_cmd))
@@ -1033,7 +1024,7 @@ def register_commands(app: Application):
     app.add_handler(CommandHandler("analyst_profile", analyst_profile_cmd))
     app.add_handler(CommandHandler("find_analysts", find_analysts_cmd))
     app.add_handler(CommandHandler("compare_analyst", compare_analyst_cmd))
-    app.add_handler(CommandHandler("export", export_cmd))
+    app.add_handler(CommandHandler("export", export_cmd, filters=filters.ChatType.PRIVATE))
     
     app.add_handler(CallbackQueryHandler(verify_subscription_callback, pattern="^verify_sub$"))
     app.add_handler(CallbackQueryHandler(upgrade_request_callback, pattern="^upgrade:request$"))

@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { getWebUserCount } from "./db";
 import { adminProcedure, analystProcedure, ownUserTradeProcedure, protectedProcedure, router, traderProcedure } from "./_core/trpc";
 import {   coreCancelPendingUserTrade, coreCloseUserTrade, coreConfirmAnalystRecommendation, coreCreateHistoricalIntake, coreReadHistoricalIntakeOutcome, coreCorrectHistoricalItem, coreGetAnalystAssets, coreGetAnalystDashboard, coreGetSignalDiscovery, coreListHistoricalIntake, coreGetHistoricalIntakeReport, coreGetAnalystPublicationChannels, coreGetAnalystRecommendationPublication, coreGetAnalysts, coreGetHistoricalIntake, coreGetHistoricalTrustQuality, coreGetHistoricalTrustReadiness, coreGetOperationsFeed, coreGetPrice, coreGetR5Readiness, coreGetSignal, coreGetTraderHistorical, coreGetTraderReadModel, coreGetTraderRecommendationDetail, coreGetTraderRecommendationPaperProof, coreGetTraderRecommendations, coreIngestHistoricalEvidence, coreListOwnerReviewBatches, coreMoveUserTradeStopToBreakeven, corePartialCloseUserTrade, corePreviewAnalystRecommendation, corePreviewHistoricalBatchReview, coreReplayHistoricalSignalFromBinance, coreReplayReviewedBatchFromBinance, coreRetryHistoricalReplay, coreReviewHistoricalBatch, coreUpdatePendingUserTradeEntry, probeCoreHealth } from "./core-adapter";
-import { coreReadChannelFollowing, coreSetChannelFollowing, coreAssignAnalyst, coreReadRecommendationAttempt, coreReadWorkspaceRole, HISTORICAL_INTAKE_KEY_REQUIRED } from "./core-adapter";
+import { coreReadPrivateLedgerSummary, coreReadChannelFollowing, coreSetChannelFollowing, coreAssignAnalyst, coreReadRecommendationAttempt, coreReadWorkspaceRole, HISTORICAL_INTAKE_KEY_REQUIRED } from "./core-adapter";
 import type { CoreAnalystReadModel } from "./core-adapter";
 
 const riskInput = z.object({
@@ -141,6 +141,8 @@ export function telegramIdFromWebSession(openId: string): number {
 
 export const capitalguardRouter = router({
   workspace: protectedProcedure.query(() => coreOwnedSnapshot()),
+  privateLedgerSummary: protectedProcedure.query(({ ctx }) =>
+    coreReadPrivateLedgerSummary(telegramIdFromWebSession(ctx.user.openId))),
   channelFollowing: protectedProcedure.input(z.object({ afterId: z.number().int().nonnegative().default(0) })).query(({ ctx, input }) =>
     coreReadChannelFollowing(telegramIdFromWebSession(ctx.user.openId), input.afterId)),
   setChannelFollowing: protectedProcedure.input(z.object({ watchId: z.number().int().positive(), following: z.boolean(), expectedVersion: z.string().min(1).max(64) })).mutation(({ ctx, input }) =>

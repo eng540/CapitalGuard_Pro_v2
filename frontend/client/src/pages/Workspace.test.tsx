@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 let queryState: Record<string, unknown>;
 let recommendationsState: Record<string, unknown>;
 let channelState: Record<string, unknown>;
+let ledgerState: Record<string, unknown>;
+const ledgerRead = vi.fn(() => ledgerState);
 const setFollowing = vi.fn();
 
 vi.mock("@/components/DashboardLayout", () => ({ default: ({ children }: { children: React.ReactNode }) => <main>{children}</main> }));
@@ -16,7 +18,7 @@ vi.mock("@/components/finance-ui", () => ({
   StatusPill: ({ value }: { value: string }) => <span>{value}</span>,
 }));
 vi.mock("@/lib/trpc", () => ({
-  trpc: { capitalguard: { core: { traderSnapshot: { useQuery: () => queryState } }, recommendations: { useQuery: () => recommendationsState }, channelFollowing: { useQuery: () => channelState }, setChannelFollowing: { useMutation: () => ({ mutate: setFollowing }) } } },
+  trpc: { capitalguard: { core: { traderSnapshot: { useQuery: () => queryState } }, recommendations: { useQuery: () => recommendationsState }, privateLedgerSummary: { useQuery: () => ledgerRead() }, channelFollowing: { useQuery: () => channelState }, setChannelFollowing: { useMutation: () => ({ mutate: setFollowing }) } } },
 }));
 
 import Workspace from "./Workspace";
@@ -26,6 +28,8 @@ describe("Workspace R4.1 live read model", () => {
 
   beforeEach(() => {
     setFollowing.mockReset();
+    ledgerRead.mockClear();
+    ledgerState = {data: {row_count: 7, as_of_utc: "2026-12-17T00:00:00+00:00", scope: {kind: "ANALYST_SCALAR_RECOMMENDATIONS"}, outcome: {denominator: 4, wins: 3, losses: 0, breakeven: 1, win_rate_pct: "75.00", method: "summary_c_v1", basis_mix: {WEIGHTED_EXITS: 4}}}};
     channelState = { data: { items: [{ id: 7, title: "Fixture channel", following: true, version: "active-v1" }] } };
     queryState = {
       isLoading: false,
@@ -58,6 +62,19 @@ describe("Workspace R4.1 live read model", () => {
         items: [{ public_ref: "TRD-LIVE", display_ref: "TRD-LIVE", asset: "BTCUSDT", side: "LONG", status: "ACTIVATED", timeline: [{ event_type: "TRADE_ACTIVATED", event_timestamp: "2026-08-22T12:01:00Z" }] }],
       },
     };
+  });
+
+  it("uses the private Core export scope and denominator verbatim, on demand", () => {
+    const view = render(<Workspace />);
+    expect(ledgerRead).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "عرض ملخص التصدير" }));
+    expect(screen.getByText("صفوف النطاق: 7 · المقام: 4 مغلقة مقاسة")).toBeTruthy();
+    expect(screen.getByText("75.00%")).toBeTruthy();
+    expect(screen.getByText(/رابحة 3 · خاسرة 0 · متعادلة 1/)).toBeTruthy();
+    ledgerState = {data: {row_count: 7, scope: {kind: "ANALYST_SCALAR_RECOMMENDATIONS"}, outcome: {denominator: 0, wins: 0, losses: 0, breakeven: 0, win_rate_pct: null, method: "summary_c_v1", basis_mix: {}}}};
+    view.rerender(<Workspace />);
+    expect(screen.getByText(/نسبة الفوز: لا نتيجة مقاسة/)).toBeTruthy();
+    expect(screen.queryByText(/نسبة الفوز: 0%/)).toBeNull();
   });
 
   it("pauses and resumes channel following without changing the shown position", () => {

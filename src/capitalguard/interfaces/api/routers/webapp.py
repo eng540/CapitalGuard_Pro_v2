@@ -1078,6 +1078,23 @@ def get_trader_historical_read_model(telegram_id: int, request: Request):
         return {"ok": True, "as_of": datetime.utcnow().isoformat() + "Z", "items": [_serialize_historical_signal_read_model(signal) for signal in records]}
 
 
+@router.get("/read-models/private-ledger-summary")
+@workspace_db_read
+def private_ledger_summary(actor_telegram_id: int, request: Request):
+    """The authenticated Web adapter supplies its verified actor, never a requested subject."""
+    require_core_service_key(request.headers.get("authorization"))
+    from capitalguard.application.services.private_ledger_export import ExportNotAvailable, read_private_ledger_snapshot
+
+    try:
+        snapshot = read_private_ledger_snapshot(actor_telegram_id)
+    except ExportNotAvailable as exc:
+        status = {"ACTOR_NOT_ACTIVE": 403, "SCOPE_TOO_LARGE": 413,
+                  "INCONSISTENT_SNAPSHOT": 409, "PERFORMANCE_READ_FAILED": 503}.get(exc.code, 503)
+        raise HTTPException(status_code=status, detail=exc.code) from None
+    return JSONResponse(content={"ok": True, **{k: v for k, v in snapshot.items() if k != "rows"}},
+                        headers={"Cache-Control": "private, no-store"})
+
+
 @router.get("/read-models/analysts")
 @workspace_db_read
 def get_analyst_read_model(request: Request):
