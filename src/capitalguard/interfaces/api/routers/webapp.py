@@ -1830,7 +1830,12 @@ async def get_signal_details(rec_id: int, request: Request):
                 if (not rec_orm or not is_scalar_recommendation_projection(rec_orm)
                         or is_native_spot_paper_revision(getattr(rec_orm, 'native_acceptance_revision', None))):
                     return None
-                return lifecycle.repo._to_entity(rec_orm)
+                rec = lifecycle.repo._to_entity(rec_orm)
+                if rec is None:
+                    # The repository can return None for an eligible row that
+                    # it could not map. Preserve the legacy unavailable response.
+                    raise RuntimeError("Eligible signal could not be mapped")
+                return rec
 
         rec = await run_workspace_db_read(request, load_recommendation)
         if rec is None:

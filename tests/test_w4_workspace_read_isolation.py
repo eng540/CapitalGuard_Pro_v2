@@ -214,3 +214,31 @@ async def test_mixed_read_routes_dispatch_sql_off_the_api_loop(path, monkeypatch
     assert response.status_code == 200
     assert response.json()["ok"] is (not path.startswith("/signal/"))
     assert len(visited) == 1 and not in_sql
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("has_eligible_row", "expected"), [
+    (False, "Signal not found"),
+    (True, "Unable to load this data now"),
+])
+async def test_signal_detail_distinguishes_absence_from_mapper_failure(has_eligible_row, expected, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
+
+    # The real mapper returns None when a row has no valid targets. The row
+    # itself still passes scalar/native eligibility, so it is not absent.
+    row = SimpleNamespace(id=7, targets=[]) if has_eligible_row else None
+    monkeypatch.setattr(webapp, "session_scope", lambda: nullcontext(object()))
+    app = FastAPI()
+    app.include_router(webapp.router)
+    app.state.services = {
+        "lifecycle_service": SimpleNamespace(repo=SimpleNamespace(
+            get=lambda *_: row, _to_entity=RecommendationRepository._to_entity,
+        )),
+        "price_service": SimpleNamespace(),
+    }
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://synthetic.invalid") as client:
+        response = await client.get("/api/webapp/signal/7")
+    assert response.status_code == 200
+    assert response.json() == {"ok": False, "error": expected}
