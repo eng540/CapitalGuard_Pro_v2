@@ -287,3 +287,54 @@ def test_historical_attribution_review_is_auditable(db_session, historical_servi
     assert reviewed.reviewed_by_user_id == 900
     assert reviewed.review_note == "Channel ownership evidence reviewed"
     assert reviewed.reviewed_at is not None
+
+
+def test_historical_quality_counts_match_full_row_contract_without_fetching_payloads(db_session, historical_service):
+    from decimal import Decimal
+    from sqlalchemy import event
+    from capitalguard.application.services.historical_reputation_service import HistoricalReputationService
+    from capitalguard.infrastructure.db.models import HistoricalMarketEvidence, HistoricalSignalAttribution
+
+    signals = []
+    for number, owner in enumerate((123, 123, 321), start=1):
+        evidence = historical_service.ingest_evidence(db_session, source_kind="MANUAL_ADMIN_IMPORT",
+                                                      message_timestamp=_timestamp(number), raw_text=f"Fixture {number}")
+        signals.append(historical_service.create_signal(db_session, evidence_id=evidence.id,
+                       decision_timestamp=_timestamp(number), analyst_id=owner, asset="BTCUSDT", side="LONG"))
+    for idx, signal in enumerate((signals[0], signals[0], signals[2])):
+        db_session.add(HistoricalMarketEvidence(signal_id=signal.id, replay_run_ref="EVIDENCE-FIXTURE", provider="FIXTURE",
+                       asset="BTCUSDT", range_start=_timestamp(1), range_end=_timestamp(2), artifact_hash="a" * 64,
+                       artifact_key=f"quality-artifact-{idx}", metadata_json={"fixture_payload": "x" * 1000}))
+    attributions = [
+        (signals[0], "VERIFIED", 1, _timestamp(1), "SOURCE", "proof"),
+        (signals[0], "VERIFIED", 1, _timestamp(1), "SOURCE", "another proof"),
+        (signals[0], "VERIFIED", 1, _timestamp(1), "SOURCE", ""),
+        (signals[1], "VERIFIED", None, _timestamp(1), "SOURCE", "not reviewed"),
+        (signals[1], "VERIFIED", 1, None, "SOURCE", "missing time"),
+        (signals[1], "VERIFIED", 1, _timestamp(1), None, "missing type"),
+        (signals[0], "PENDING_REVIEW", None, None, None, None),
+        (signals[1], "PROPOSED", None, None, None, None),
+        (signals[2], "VERIFIED", 1, _timestamp(1), "SOURCE", "out of scope"),
+    ]
+    for idx, (signal, status, reviewer, stamp, kind, ref) in enumerate(attributions):
+        db_session.add(HistoricalSignalAttribution(signal_id=signal.id, attribution_kind="ANALYST",
+                       status=status, reviewed_by_user_id=reviewer, reviewed_at=stamp, proof_type=kind,
+                       proof_ref=ref, dedup_key=f"quality-attribution-{idx}"))
+    db_session.flush()
+    statements = []
+    connection = db_session.connection()
+
+    def record(_conn, _cursor, statement, _params, _context, _executemany):
+        if "historical_market_evidence" in statement or "historical_signal_attributions" in statement:
+            statements.append(statement.lower())
+
+    event.listen(connection, "before_cursor_execute", record)
+    try:
+        report = HistoricalReputationService.quality_report(db_session, analyst_id=123)
+    finally:
+        event.remove(connection, "before_cursor_execute", record)
+    assert (report.total_signals, report.market_evidence_artifacts, report.replay_coverage_percent,
+            report.reviewed_attributions, report.pending_attributions) == (2, 2, Decimal("50.0000"), 2, 2)
+    # Same values as before, but one aggregate statement and no evidence JSON projection.
+    assert len(statements) == 1
+    assert "count(distinct" in statements[0] and "metadata_json" not in statements[0]

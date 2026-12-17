@@ -296,7 +296,7 @@ def _fake_request():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("endpoint,args", [
-    ("get_analyst_channels", ("init",)),
+    ("get_analyst_channels", ("init", None)),
     ("get_user_portfolio", ("init", None)),
     ("get_user_performance", ("init", None)),
     ("get_user_funnel", ("init", None)),

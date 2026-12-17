@@ -12,6 +12,7 @@ from capitalguard.infrastructure.db.models import UserType
 from capitalguard.infrastructure.db.repository import UserRepository
 from capitalguard.infrastructure.db.uow import session_scope
 from capitalguard.interfaces.api.routers.webapp import validate_telegram_data
+from capitalguard.interfaces.api.workspace_worker import run_workspace_db_read
 from capitalguard.interfaces.telegram import text_signal_handler as editor
 
 router = APIRouter(prefix="/api/webapp", tags=["WebApp"])
@@ -42,7 +43,7 @@ async def _input(request):
     return parsed
 
 
-def _current_draft(request, body):
+async def _current_draft(request, body):
     init_data, pid = body.get("initData"), body.get("draft")
     if not isinstance(init_data, str) or not 0 < len(init_data) <= 10_000:
         _deny(403, "افتح المحرر من محادثة البوت في تيليجرام.")
@@ -57,6 +58,15 @@ def _current_draft(request, body):
     app = getattr(request.app.state, "ptb_app", None)
     if not app or not getattr(request.app.state, "ready", False):
         _deny(503, _ERROR)
+    _owned_draft(app, actor, pid)
+    await run_workspace_db_read(request, _require_active_analyst, actor)
+    # The database read yielded to the loop. Recheck draft identity, expiry and
+    # edit state while still on the loop, never from a worker thread.
+    user_data, preview = _owned_draft(app, actor, pid)
+    return app, actor, user_data, preview
+
+
+def _owned_draft(app, actor, pid):
     user_data = app.user_data.get(actor) or {}
     preview = user_data.get(editor.PREVIEW_KEY)
     if (not editor.pid_matches(preview, pid) or preview.get("form_actor") != actor
@@ -66,11 +76,14 @@ def _current_draft(request, body):
         _deny(404, _ERROR)
     if editor.preview_edit_in_progress(pid):
         _deny(409, "انتظر حتى يكتمل حفظ المعاينة الحالية.")
+    return user_data, preview
+
+
+def _require_active_analyst(actor):
     with session_scope() as session:
         user = UserRepository(session).find_by_telegram_id(actor)
         if not user or not user.is_active or user.user_type != UserType.ANALYST:
             _deny(403, "التعديل للمحلّل النشط في محادثته الخاصة فقط.")
-    return app, actor, user_data, preview
 
 
 def _number(value):
@@ -156,14 +169,14 @@ def _form_changes(fields):
 @router.post("/preview-values")
 async def read_preview_values(request: Request):
     body = await _input(request)
-    _, _, _, preview = _current_draft(request, body)
+    _, _, _, preview = await _current_draft(request, body)
     return JSONResponse(form_snapshot(preview), headers=_NO_STORE)
 
 
 @router.put("/preview-values")
 async def write_preview_values(request: Request):
     body = await _input(request)
-    app, actor, user_data, preview = _current_draft(request, body)
+    app, actor, user_data, preview = await _current_draft(request, body)
     try:
         if set(body) == {"initData", "draft", "fields"}:
             changes = editor.apply_preview_value_fields(preview, _form_changes(body["fields"]))
