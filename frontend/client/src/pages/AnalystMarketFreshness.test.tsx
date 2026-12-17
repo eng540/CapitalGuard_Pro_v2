@@ -168,3 +168,21 @@ it("never discards or retargets an unresolved attempt even if a 500 message cont
   expect(h.noop.mock.calls[1][0]).toEqual(sent);
   expect(window.sessionStorage.getItem("cg-create-outcome:fixture-analyst")).toBe(ref);
 });
+
+it("shows the authoritative LIMIT expiry and expected pending start without implying a saved row", () => {
+  const expiry = new Date(start + 600_000).toISOString();
+  h.preview = { order_type: "LIMIT", entry: "100", initial_lifecycle_status: "PENDING", preview_expires_at: expiry };
+  render(<AnalystWorkspace/>);
+  fireEvent.click(screen.getByRole("button", {name:/^Limit أدخل/}));
+  fireEvent.change(screen.getByRole("textbox", {name:"سعر الدخول"}), {target:{value:"100"}});
+  fireEvent.change(screen.getByRole("textbox", {name:"وقف الخسارة"}), {target:{value:"90"}});
+  fireEvent.change(screen.getByPlaceholderText("هدف 1"), {target:{value:"110"}});
+  fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
+  expect(screen.getByText("المعاينة لا تحفظ توصية")).toBeTruthy();
+  expect(screen.getByText(/حالة البدء المتوقعة بعد التأكيد: معلّقة/)).toBeTruthy();
+  expect(screen.getByText(expiry).getAttribute("datetime")).toBe(expiry);
+  expect(screen.getByRole("button", {name:"تأكيد وإنشاء"}).hasAttribute("disabled")).toBe(false);
+  act(() => vi.advanceTimersByTime(600_001));
+  expect(screen.getByRole("button", {name:"تأكيد وإنشاء"}).hasAttribute("disabled")).toBe(true);
+  expect(screen.getByText(/انتهت صلاحية المعاينة الموقعة/)).toBeTruthy();
+});
