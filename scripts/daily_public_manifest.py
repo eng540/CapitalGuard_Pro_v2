@@ -4,6 +4,7 @@ No network, DB, key, signing, anchoring, or publication side effects.
 """
 import argparse
 import hashlib
+import hmac
 import json
 import re
 from datetime import date, datetime, time, timedelta, timezone
@@ -214,22 +215,50 @@ def build_manifest(*, day, captured_at, approved_scopes, reports):
             'scopes': [files[label] for label in sorted(files)]}
 
 
+def verify_manifest(manifest_bytes, *, expected_sha256, day, captured_at, approved_scopes, reports):
+    """Verify only an unsigned, unanchored local reproduction against an external digest.
+
+    The caller supplies the expected scope, day and digest independently of the
+    files under test. A match does not authenticate that reference or its sender.
+    """
+    if type(manifest_bytes) is not bytes or type(expected_sha256) is not str or not re.fullmatch(r'[a-fA-F0-9]{64}', expected_sha256):
+        raise ValueError('exact manifest bytes and independent SHA-256 required')
+    reproduced = canonical(build_manifest(day=day, captured_at=captured_at, approved_scopes=approved_scopes, reports=reports))
+    if not hmac.compare_digest(manifest_bytes, reproduced):
+        raise ValueError('canonical reconstruction mismatch')
+    digest = hashlib.sha256(reproduced).hexdigest()
+    if not hmac.compare_digest(digest, expected_sha256.lower()):
+        raise ValueError('independent SHA-256 mismatch')
+    return digest
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--day', required=True)
     parser.add_argument('--captured-at', required=True)
     parser.add_argument('--approved-scopes', required=True, help='JSON array of exact [analyst, channel] codes')
     parser.add_argument('--evidence', nargs='+', required=True, help='Complete, owner-approved public projection files')
-    parser.add_argument('--output', required=True, help='New manifest path; existing files are never overwritten')
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--output', help='New manifest path; existing files are never overwritten')
+    mode.add_argument('--verify-manifest', help='Read an existing unsigned manifest; write nothing')
+    parser.add_argument('--expected-sha256', help='Independent reference digest, required only in verification mode')
     args = parser.parse_args()
+    if bool(args.verify_manifest) != bool(args.expected_sha256):
+        parser.error('--verify-manifest and --expected-sha256 must be provided together')
     try:
-        manifest = build_manifest(day=args.day, captured_at=args.captured_at,
-            approved_scopes=load(args.approved_scopes), reports=[load(path) for path in args.evidence])
-        data = canonical(manifest)
+        inputs = dict(day=args.day, captured_at=args.captured_at,
+                      approved_scopes=load(args.approved_scopes), reports=[load(path) for path in args.evidence])
+        if args.verify_manifest:
+            digest = verify_manifest(Path(args.verify_manifest).read_bytes(), expected_sha256=args.expected_sha256, **inputs)
+            print('VERIFIED_UNSIGNED_UNANCHORED', digest)
+            return
+        data = canonical(build_manifest(**inputs))
         with Path(args.output).open('xb') as file:
             file.write(data)
     except (OSError, AttributeError, KeyError, TypeError, ValueError, OverflowError) as error:
         # Keep filenames and any source content out of diagnostics.
+        if args.verify_manifest:
+            parser.exit(2, f'cannot verify unsigned manifest ({type(error).__name__}); check the independent digest and exact scope inputs\n')
         parser.exit(2, f'cannot generate manifest ({type(error).__name__}); verify exact approved inputs and output path\n')
     print(hashlib.sha256(data).hexdigest())
 
