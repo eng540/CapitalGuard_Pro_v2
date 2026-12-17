@@ -366,17 +366,14 @@ _STOP_EVENTS = ("SL_HIT", "STOP_HIT", "STOP", "SL", "STOP_LOSS")
 def _timeline_types(measurement: Mapping[str, Any]) -> list[str]:
     # One authoritative ordered stream: the engine's timeline. A raw events list is only a
     # fallback when no timeline exists - concatenating both would invent a cross-list order,
-    # and the fallback itself is ordered by its own timestamps, never by supplied order.
+    # and the fallback itself is ordered by comparable normalized timestamps, never supplied order.
     stream = list(measurement.get("timeline") or [])
     if not stream:
-        from datetime import datetime as _dt
+        from datetime import datetime as _dt, timezone as _tz
 
         def _event_key(entry: Any) -> tuple:
-            raw = entry.get("timestamp") or entry.get("event_timestamp") if isinstance(entry, Mapping) else None
-            try:
-                return (0, _dt.fromisoformat(str(raw).replace("Z", "+00:00"))) if raw else (1, _dt.min)
-            except ValueError:
-                return (1, _dt.min)
+            parsed = _event_dt(entry)
+            return (0, parsed) if parsed is not None else (1, _dt.max.replace(tzinfo=_tz.utc))
 
         stream = sorted(list(measurement.get("events") or []), key=_event_key)
     types: list[str] = []
@@ -388,6 +385,20 @@ def _timeline_types(measurement: Mapping[str, Any]) -> list[str]:
     return types
 
 
+def _event_dt(entry: Any):
+    """A comparable normalized timestamp for one event entry, or None when it cannot be proven."""
+    from datetime import datetime as _dt, timezone as _tz
+
+    raw = (entry.get("timestamp") or entry.get("event_timestamp")) if isinstance(entry, Mapping) else None
+    if not raw:
+        return None
+    try:
+        parsed = _dt.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=_tz.utc)
+
+
 def _has_activation_evidence(measurement: Mapping[str, Any]) -> bool:
     """Recorded activation/entry evidence in the measurement's own timeline: the same rule the
     records path applies, so the target basis is derived consistently from activation evidence."""
@@ -395,14 +406,39 @@ def _has_activation_evidence(measurement: Mapping[str, Any]) -> bool:
 
 
 def _has_recorded_stop(measurement: Mapping[str, Any]) -> bool:
-    """Recorded SL evidence inside the measurement's own timeline/events; a status label alone
-    never proves a stop close (reviewer, same rule as stored records), and the stop marker must
-    follow the recorded entry: a stop before any activation proves nothing about the trade."""
-    types = _timeline_types(measurement)
-    entry_at = next((i for i, etype in enumerate(types) if etype in _ACTIVATION_EVENTS), None)
-    if entry_at is None:
-        return False
-    return any(etype in _STOP_EVENTS for etype in types[entry_at + 1:])
+    """Recorded SL evidence inside the measurement's own stream; a status label alone never proves
+    a stop close (reviewer, same rule as stored records), and the stop must be PROVEN to follow
+    the entry: the authoritative engine timeline by position, the raw fallback only by distinct
+    comparable timestamps. Missing or tied times withhold the stop claim, never invent it.
+    Canonical engine evidence is never altered by this check."""
+    timeline = list(measurement.get("timeline") or [])
+    if timeline:
+        types: list[str] = []
+        for entry in timeline:
+            if isinstance(entry, Mapping):
+                types.append(str(entry.get("type") or entry.get("event_type") or entry.get("event") or "").upper())
+            else:
+                types.append(str(entry or "").upper())
+        entry_at = next((i for i, etype in enumerate(types) if etype in _ACTIVATION_EVENTS), None)
+        return entry_at is not None and any(etype in _STOP_EVENTS for etype in types[entry_at + 1:])
+    events = list(measurement.get("events") or [])
+    activation_times = [
+        dt for dt, etype in (
+            (_event_dt(e), str((e.get("type") or e.get("event_type") or e.get("event") or "") if isinstance(e, Mapping) else (e or "")).upper())
+            for e in events
+        )
+        if etype in _ACTIVATION_EVENTS and dt is not None
+    ]
+    stop_times = [
+        dt for dt, etype in (
+            (_event_dt(e), str((e.get("type") or e.get("event_type") or e.get("event") or "") if isinstance(e, Mapping) else (e or "")).upper())
+            for e in events
+        )
+        if etype in _STOP_EVENTS and dt is not None
+    ]
+    if not activation_times or not stop_times:
+        return False  # order unproven: the stop claim is withheld
+    return max(stop_times) > min(activation_times)  # a tied time proves nothing
 
 
 def classify_measurement(measurement: Mapping[str, Any]) -> str:
@@ -580,7 +616,10 @@ def summarize_batch(
         elif isinstance(rid, int):
             pass
         elif isinstance(rid, str) and rid.strip().isdigit():
-            rid = int(rid.strip())
+            try:
+                rid = int(rid.strip())
+            except ValueError:
+                rid = None  # oversized digit strings raise above the int conversion limit
         else:
             rid = None  # fractions, text, other forms: never a valid identity
         if rid is None:

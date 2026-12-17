@@ -740,3 +740,41 @@ def test_raw_events_fallback_orders_by_timestamps_not_supplied_order():
                            "events": [{"type": "ACTIVATED", "timestamp": "2026-12-01T12:05:00+00:00"},
                                       {"type": "SL_HIT", "timestamp": "2026-12-01T12:00:00+00:00"}]}
     assert classify_measurement(stop_actually_first) == BUCKET_CLOSED_MANUAL
+
+
+def test_batch_oversized_identity_string_is_ignored_never_breaks_the_ledger(db_session):
+    """Reviewer: a malformed or oversized identity string must ignore the item, never make the
+    whole ledger unavailable (int() raises above the conversion limit)."""
+    from capitalguard.application.services.summary_contract import summarize_batch
+    batch, _ = _make_batch(db_session, ["INGESTED"])
+    receipts = _batch_receipts(db_session, batch)
+    m1 = _engine_measure("LONG", 100, 90, (("110", 100),), (("ACTIVATED", "100"), ("TP1", "110")))
+    items = [
+        {"receipt_id": "9" * 5000, "status": "FINAL", "measurement": m1},  # oversized digit string
+        {"receipt_id": receipts[0].id, "status": "FINAL", "measurement": m1},
+    ]
+    contract = summarize_batch(db_session, batch.id, items=items)  # must not raise
+    b = contract["inputs"]["breakdown"]
+    assert b["closed_targets"] == 1
+    assert contract["inputs"]["received"] == 1 and contract["inputs"]["reconciled"] is True
+
+
+def test_fallback_stop_claim_withheld_when_order_is_unproven():
+    """Reviewer: missing or tied times cannot establish a post-entry stop - the claim is
+    withheld (closed_manual), canonical engine evidence untouched."""
+    from capitalguard.application.services.summary_contract import BUCKET_CLOSED_MANUAL, BUCKET_CLOSED_STOP, classify_measurement
+    missing_times = {"status": "CLOSED_STOP", "targets": [], "timeline": [],
+                     "events": [{"type": "ACTIVATED"}, {"type": "SL_HIT"}]}
+    assert classify_measurement(missing_times) == BUCKET_CLOSED_MANUAL  # no timestamps: unproven
+    tied_times = {"status": "CLOSED_STOP", "targets": [], "timeline": [],
+                  "events": [{"type": "ACTIVATED", "timestamp": "2026-12-01T12:00:00+00:00"},
+                             {"type": "SL_HIT", "timestamp": "2026-12-01T12:00:00+00:00"}]}
+    assert classify_measurement(tied_times) == BUCKET_CLOSED_MANUAL  # a tie proves nothing
+    mixed_times = {"status": "CLOSED_STOP", "targets": [], "timeline": [],
+                   "events": [{"type": "ACTIVATED", "timestamp": "2026-12-01T12:00:00+00:00"},
+                              {"type": "SL_HIT"}]}
+    assert classify_measurement(mixed_times) == BUCKET_CLOSED_MANUAL  # one side untimed: unproven
+    proven = {"status": "CLOSED_STOP", "targets": [], "timeline": [],
+              "events": [{"type": "ACTIVATED", "timestamp": "2026-12-01T12:00:00+00:00"},
+                         {"type": "SL_HIT", "timestamp": "2026-12-01T12:05:00+00:00"}]}
+    assert classify_measurement(proven) == BUCKET_CLOSED_STOP  # distinct proven order stands
