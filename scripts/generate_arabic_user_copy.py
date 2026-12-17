@@ -16,6 +16,7 @@ def generate(check: bool) -> None:
         "replayCoverageCopy": "REPLAY_COVERAGE",
         "replayEventCopy": "REPLAY_EVENTS",
         "publicLedgerCopy": "PUBLIC_LEDGER",
+        "analystDashboardCopy": "ANALYST_DASHBOARD",
     }
     output = "// Generated from arabic_user_copy.py; do not edit by hand.\n" + "".join(
         f"export const {name} = {json.dumps(dictionary[key], ensure_ascii=False, indent=2)} as const;\n"
