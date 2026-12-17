@@ -65,3 +65,70 @@ async def test_slow_workspace_sql_cannot_hold_the_event_loop(path, monkeypatch):
             release.set()
             timer.cancel()
             assert (await slow).status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_concurrent_role_reads_leave_actual_ready_route_responsive(monkeypatch, capsys):
+    from time import perf_counter
+    from types import SimpleNamespace
+    from threading import Lock
+    from capitalguard.interfaces.api import main
+
+    monkeypatch.setattr(webapp.settings, "API_KEY", "fixture-key")
+    monkeypatch.setattr(main, "spot_feed_enabled", lambda: False)
+    monkeypatch.setattr(main, "_alert_feed_blind", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(main, "_stuck_receipt_count", lambda: 0)
+    monkeypatch.setattr(main, "_plan_meter_lock_timeouts", lambda: 0)
+    monkeypatch.setenv("RAILWAY_GIT_COMMIT_SHA", "synthetic-readiness-build")
+    app = FastAPI()
+    app.include_router(webapp.router)
+    app.get("/ready")(main.readiness_check)
+    app.state.ready = True
+    app.state.ptb_app = True
+    app.state.runtime_status = "ready"
+    app.state.degraded_tasks = set()
+    app.state.services = {"alert_service": SimpleNamespace(is_running=lambda: True, last_tick_age_seconds=lambda: 0,
+                                                               degraded_symbols=list, symbol_tick_ages=dict)}
+    monkeypatch.setattr(main, "app", app)
+    keeps_running, first = Event(), Event()
+    tally_lock = Lock()
+    active = peak = 0
+
+    @contextmanager
+    def slow_database():
+        nonlocal active, peak
+        with tally_lock:
+            active += 1
+            peak = max(active, peak)
+        first.set()
+        try:
+            keeps_running.wait(1.5)
+            raise HTTPException(status_code=503, detail="Synthetic DB delay")
+        finally:
+            with tally_lock:
+                active -= 1
+        yield
+
+    monkeypatch.setattr(webapp, "session_scope", slow_database)
+    baseline_delay = 0.5
+    backstop = Timer(baseline_delay, keeps_running.set)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://synthetic.invalid") as client:
+        backstop.start()
+        start = perf_counter()
+        calls = [asyncio.create_task(client.get("/api/webapp/identity/workspace-role", params={"actor_telegram_id": 42 + idx},
+                                               headers={"Authorization": "Bearer fixture-key"})) for idx in range(8)]
+        try:
+            assert await asyncio.to_thread(first.wait, 1)
+            probe = await client.get("/ready")
+            latency_ms = (perf_counter() - start) * 1000
+            with capsys.disabled():
+                print(f"Concurrent role requests=8; real /ready={probe.status_code}; elapsed_ms={latency_ms:.1f}; slow_db_released={keeps_running.is_set()}")
+            assert probe.status_code == 200
+            assert probe.json()["build_commit"] == "synthetic-readiness-build"
+            assert not keeps_running.is_set(), "/ready waited for the artificial database delay"
+            assert sum(call.done() for call in calls) == 0
+        finally:
+            keeps_running.set()
+            backstop.cancel()
+            assert [response.status_code for response in await asyncio.gather(*calls)] == [503] * len(calls)
+    assert peak <= 4

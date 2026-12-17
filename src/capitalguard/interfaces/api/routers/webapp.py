@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
 from functools import partial, wraps
+from inspect import signature
 from typing import List, NoReturn, Optional, Dict, Any
 from urllib.parse import parse_qs
 
@@ -341,10 +342,14 @@ def _workspace_db_read(read):
     Keep these reads out of the default thread capacity used by /health and
     /ready. A waiting database connection must not block request admission.
     """
+    parameters = signature(read)
+
     @wraps(read)
     async def isolated(*args, **kwargs):
-        request = kwargs["request"]
-        state = request.app.state
+        request = kwargs.get("request") or parameters.bind(*args, **kwargs).arguments["request"]
+        state = getattr(getattr(request, "app", None), "state", None)
+        if state is None:
+            return await to_thread.run_sync(partial(read, *args, **kwargs))
         limiter = getattr(state, "workspace_db_read_limiter", None)
         if limiter is None:
             limiter = state.workspace_db_read_limiter = CapacityLimiter(4)
@@ -364,7 +369,8 @@ def read_workspace_role(actor_telegram_id: int, request: Request):
 
 
 @router.post("/telegram/verify")
-async def verify_telegram_session(payload: TelegramSessionVerification, request: Request):
+@_workspace_db_read
+def verify_telegram_session(payload: TelegramSessionVerification, request: Request):
     """Verify Mini App initData for the Web server without putting it in a URL."""
     require_core_service_key(request.headers.get("authorization"))
     init_data = payload.init_data.strip()
@@ -538,7 +544,8 @@ async def get_price(symbol: str, request: Request, response: Response, quote_sco
 
 
 @router.get("/channels")
-async def get_analyst_channels(initData: str):
+@_workspace_db_read
+def get_analyst_channels(initData: str):
     try:
         user_data = validate_telegram_data(initData, settings.TELEGRAM_BOT_TOKEN)
         with session_scope() as session:
@@ -554,7 +561,8 @@ async def get_analyst_channels(initData: str):
 
 
 @router.get("/recommendations/channels")
-async def get_analyst_recommendation_channels(actor_telegram_id: int, request: Request):
+@_workspace_db_read
+def get_analyst_recommendation_channels(actor_telegram_id: int, request: Request):
     """Return only the authenticated analyst's active publication channels for Web selection."""
     require_core_service_key(request.headers.get("authorization"))
     if actor_telegram_id <= 0:
@@ -595,7 +603,8 @@ async def get_analyst_recommendation_assets(market: str, request: Request):
 
 
 @router.get("/recommendations/{public_ref:path}/publication")
-async def get_analyst_recommendation_publication(public_ref: str, actor_telegram_id: int, request: Request):
+@_workspace_db_read
+def get_analyst_recommendation_publication(public_ref: str, actor_telegram_id: int, request: Request):
     """Return Core-owned, analyst-scoped Outbox delivery state without promising Telegram delivery early."""
     require_core_service_key(request.headers.get("authorization"))
     if actor_telegram_id <= 0:
@@ -723,7 +732,8 @@ async def preview_recommendation_webapp(payload: WebAppSignal, request: Request)
 
 
 @router.post("/recommendations/attempt")
-async def read_recommendation_attempt(payload: RecommendationAttemptRequest, request: Request):
+@_workspace_db_read
+def read_recommendation_attempt(payload: RecommendationAttemptRequest, request: Request):
     actor = resolve_webapp_actor(payload, request)
     try:
         with independent_read_session() as session:
@@ -925,7 +935,8 @@ async def get_trader_read_model(telegram_id: int, request: Request):
 
 
 @router.get("/read-models/trader/{telegram_id}/recommendations")
-async def get_trader_recommendation_read_model(telegram_id: int, request: Request):
+@_workspace_db_read
+def get_trader_recommendation_read_model(telegram_id: int, request: Request):
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
         user = _require_workspace_actor(session, telegram_id)
@@ -1028,7 +1039,8 @@ def _read_owned_paper_proof(telegram_id, public_ref, request):
 
 
 @router.get("/read-models/trader/{telegram_id}/recommendations/{public_ref:path}")
-async def get_owned_trader_recommendation_detail(
+@_workspace_db_read
+def get_owned_trader_recommendation_detail(
     telegram_id: int, public_ref: str, request: Request, paper_proof: bool = False,
 ):
     """Return one trader-owned UserTrade by public reference.
@@ -1058,7 +1070,8 @@ async def get_owned_trader_recommendation_detail(
 
 
 @router.get("/read-models/trader/{telegram_id}/historical")
-async def get_trader_historical_read_model(telegram_id: int, request: Request):
+@_workspace_db_read
+def get_trader_historical_read_model(telegram_id: int, request: Request):
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
         user = _require_workspace_actor(session, telegram_id, audit=True)
@@ -1067,7 +1080,8 @@ async def get_trader_historical_read_model(telegram_id: int, request: Request):
 
 
 @router.get("/read-models/analysts")
-async def get_analyst_read_model(request: Request):
+@_workspace_db_read
+def get_analyst_read_model(request: Request):
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
         rows = AnalystDiscoveryService().find_analysts(session, include_ineligible=True, limit=50)
@@ -1093,7 +1107,8 @@ async def get_analyst_read_model(request: Request):
 
 
 @router.get("/read-models/analyst/{telegram_id}/dashboard")
-async def get_analyst_dashboard_read_model(telegram_id: int, request: Request):
+@_workspace_db_read
+def get_analyst_dashboard_read_model(telegram_id: int, request: Request):
     """Return an analyst-owned, read-only dashboard using the canonical discovery metrics."""
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
@@ -1133,7 +1148,8 @@ async def get_analyst_dashboard_read_model(telegram_id: int, request: Request):
 
 
 @router.get("/read-models/signals")
-async def get_public_signal_discovery(request: Request, asset: Optional[str] = None, window_days: int = 30, min_pnl_pct: Optional[float] = None):
+@_workspace_db_read
+def get_public_signal_discovery(request: Request, asset: Optional[str] = None, window_days: int = 30, min_pnl_pct: Optional[float] = None):
     require_core_service_key(request.headers.get("authorization"))
     if window_days < 1 or window_days > 3650:
         raise HTTPException(status_code=422, detail="window_days must be between 1 and 3650")
@@ -1195,7 +1211,8 @@ async def create_historical_web_intake(command: HistoricalWebIntakeCommand, requ
 
 
 @router.get("/historical/intake")
-async def list_historical_web_intake(actor_telegram_id: int, request: Request, limit: int = 25):
+@_workspace_db_read
+def list_historical_web_intake(actor_telegram_id: int, request: Request, limit: int = 25):
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
         user = _require_workspace_actor(session, actor_telegram_id, audit=True)
@@ -1210,7 +1227,8 @@ async def list_historical_web_intake(actor_telegram_id: int, request: Request, l
 
 
 @router.get("/historical/intake/{batch_id}/report")
-async def get_historical_web_intake_report(batch_id: int, actor_telegram_id: int, request: Request):
+@_workspace_db_read
+def get_historical_web_intake_report(batch_id: int, actor_telegram_id: int, request: Request):
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
         user = _require_workspace_actor(session, actor_telegram_id, audit=True)
@@ -1248,7 +1266,8 @@ async def correct_historical_web_intake_item(batch_id: int, item_id: int, comman
 
 
 @router.get("/historical/intake/{batch_id}")
-async def get_historical_web_intake(batch_id: int, actor_telegram_id: int, request: Request):
+@_workspace_db_read
+def get_historical_web_intake(batch_id: int, actor_telegram_id: int, request: Request):
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
         user = _require_workspace_actor(session, actor_telegram_id, audit=True)
@@ -1623,7 +1642,8 @@ def get_historical_trust_readiness(actor_telegram_id: int, request: Request, ana
         raise HTTPException(status_code=403, detail="Owner command rejected") from exc
 
 @router.get("/performance")
-async def get_user_performance(initData: str, request: Request):
+@_workspace_db_read
+def get_user_performance(initData: str, request: Request):
     """Return Activated-only closed-trade performance for the authenticated user."""
     try:
         user_data = validate_telegram_data(initData, settings.TELEGRAM_BOT_TOKEN)
@@ -1640,7 +1660,8 @@ async def get_user_performance(initData: str, request: Request):
 
 
 @router.get("/funnel")
-async def get_user_funnel(initData: str, request: Request):
+@_workspace_db_read
+def get_user_funnel(initData: str, request: Request):
     """Return lifecycle conversion metrics for the authenticated user."""
     try:
         user_data = validate_telegram_data(initData, settings.TELEGRAM_BOT_TOKEN)

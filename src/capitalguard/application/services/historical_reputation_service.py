@@ -4,7 +4,7 @@ from collections import Counter
 from dataclasses import dataclass
 from decimal import Decimal
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from capitalguard.infrastructure.db.models import HistoricalMarketEvidence, HistoricalSignal, HistoricalSignalAttribution, HistoricalSignalEvent, HistoricalSignalEvidence
@@ -194,32 +194,30 @@ class HistoricalReputationService:
             statement = statement.where(HistoricalSignal.analyst_id == analyst_id)
         if channel_id is not None:
             statement = statement.where(HistoricalSignal.channel_id == channel_id)
-        signal_ids = list(session.execute(statement).scalars().all())
-        if not signal_ids:
-            return HistoricalTrustQualityReport(
-                analyst_id=analyst_id,
-                channel_id=channel_id,
-                total_signals=0,
-                verified_signals=0,
-                rank_eligible_signals=0,
-                excluded_signals=0,
-                unfilled_signals=0,
-                verified_replay_events=0,
-                market_evidence_artifacts=0,
-                replay_coverage_percent=Decimal("0"),
-                reviewed_attributions=0,
-                pending_attributions=0,
-                confidence_weighted_sample=Decimal("0"),
-                descriptive_divergence_signals=summary.descriptive_divergence_signals,
-            )
-        artifacts = list(session.execute(select(HistoricalMarketEvidence).where(HistoricalMarketEvidence.signal_id.in_(signal_ids))).scalars().all())
-        artifact_signals = {artifact.signal_id for artifact in artifacts}
-        attributions = list(session.execute(select(HistoricalSignalAttribution).where(HistoricalSignalAttribution.signal_id.in_(signal_ids))).scalars().all())
-        reviewed = [
-            item for item in attributions
-            if item.status == "VERIFIED" and item.reviewed_by_user_id is not None and item.reviewed_at is not None and item.proof_type and item.proof_ref
-        ]
-        coverage = (Decimal(len(artifact_signals)) / Decimal(len(signal_ids)) * Decimal("100")).quantize(Decimal("0.0001"))
+        # This report needs counts, not artifact payloads or per-row ORM objects.
+        # Keep the scope and denominator in one statement, without a large IN list.
+        scoped = statement.cte("quality_signal_scope")
+        scope_count = select(func.count()).select_from(scoped).scalar_subquery()
+        reviewed_count = select(func.count()).select_from(HistoricalSignalAttribution).join(
+            scoped, HistoricalSignalAttribution.signal_id == scoped.c.id,
+        ).where(
+            HistoricalSignalAttribution.status == "VERIFIED",
+            HistoricalSignalAttribution.reviewed_by_user_id.is_not(None),
+            HistoricalSignalAttribution.reviewed_at.is_not(None),
+            HistoricalSignalAttribution.proof_type != "",
+            HistoricalSignalAttribution.proof_ref != "",
+        ).scalar_subquery()
+        pending_count = select(func.count()).select_from(HistoricalSignalAttribution).join(
+            scoped, HistoricalSignalAttribution.signal_id == scoped.c.id,
+        ).where(HistoricalSignalAttribution.status.in_(("PROPOSED", "PENDING_REVIEW"))).scalar_subquery()
+        artifact_count, covered_signals, signal_count, reviewed, pending = session.execute(
+            select(
+                func.count(HistoricalMarketEvidence.id),
+                func.count(HistoricalMarketEvidence.signal_id.distinct()),
+                scope_count, reviewed_count, pending_count,
+            ).select_from(HistoricalMarketEvidence).join(scoped, HistoricalMarketEvidence.signal_id == scoped.c.id)
+        ).one()
+        coverage = (Decimal(covered_signals) / Decimal(signal_count) * Decimal("100")).quantize(Decimal("0.0001")) if signal_count else Decimal("0")
         return HistoricalTrustQualityReport(
             analyst_id=analyst_id,
             channel_id=channel_id,
@@ -229,10 +227,10 @@ class HistoricalReputationService:
             excluded_signals=summary.excluded_signals,
             unfilled_signals=summary.unfilled_signals,
             verified_replay_events=summary.verified_replay_events,
-            market_evidence_artifacts=len(artifacts),
+            market_evidence_artifacts=artifact_count,
             replay_coverage_percent=coverage,
-            reviewed_attributions=len(reviewed),
-            pending_attributions=sum(item.status in {"PROPOSED", "PENDING_REVIEW"} for item in attributions),
+            reviewed_attributions=reviewed,
+            pending_attributions=pending,
             confidence_weighted_sample=summary.confidence_weighted_sample,
             descriptive_divergence_signals=summary.descriptive_divergence_signals,
         )
