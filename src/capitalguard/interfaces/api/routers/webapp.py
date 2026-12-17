@@ -22,6 +22,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select, text
 
+from capitalguard.domain.scalar_crossing import scalar_event_clock
 from capitalguard.config import get_r5_observation_status, settings
 from capitalguard.interfaces.api.workspace_worker import (
     WorkspaceReadBusy, run_historical_outcome_db_read, run_workspace_db_read, workspace_db_command, workspace_db_read,
@@ -2024,7 +2025,13 @@ async def get_signal_details(rec_id: int, request: Request):
             desc = e.event_type.replace("_", " ").title()
             if e.event_data and "price" in e.event_data:
                 desc += f" @ {e.event_data['price']}"
-            timeline.append({"time": ts_str, "description": desc})
+            event = {"time": ts_str, "description": desc}
+            crossing = scalar_event_clock(e.event_type, e.event_data or {})
+            if crossing is not None:
+                recorded_at = e.event_timestamp
+                recorded_utc = recorded_at.astimezone(timezone.utc).isoformat() if recorded_at and recorded_at.utcoffset() is not None else None
+                event.update({"time_basis": "PERSISTENCE", "recorded_at_utc": recorded_utc, "venue_crossing": crossing})
+            timeline.append(event)
 
         # Construct Response
         signal_data = {

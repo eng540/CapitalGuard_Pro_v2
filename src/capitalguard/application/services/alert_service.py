@@ -35,6 +35,7 @@
 import logging
 import asyncio
 import contextvars
+from dataclasses import replace
 import threading
 import uuid
 from typing import List, Dict, Any, Optional, Union
@@ -70,6 +71,7 @@ if False:
     from .price_service import PriceService
 
 from capitalguard.domain.unconfirmed_watch import is_unconfirmed_watch
+from capitalguard.domain.scalar_crossing import ScalarCrossing
 
 log = logging.getLogger(__name__)
 
@@ -1118,11 +1120,19 @@ class AlertService:
                 _TICK_COMMITS.set(set())
                 # ── Evaluation ────────────────────────────────────────
                 strategy_actions = await self._evaluate_strategy_actions(key, triggers_for_key, tick)
+                crossing = ScalarCrossing.from_stream_point(payload, market, symbol, low_price, high_price, close_price) if isinstance(payload, dict) else None
+                crossing_kw = {"venue_crossing": crossing} if crossing is not None else {}
+                if crossing is not None:
+                    strategy_actions = [
+                        replace(action, venue_crossing=crossing)
+                        if isinstance(action, CloseAction) and action.reason == "PROFIT_STOP_HIT" else action
+                        for action in strategy_actions
+                    ]
 
                 core_actions: List[BaseAction] = []
                 for trig in triggers_for_key:
                     try:
-                        acts = await self._evaluate_core_triggers(trig, high_price, low_price, close_price)
+                        acts = await self._evaluate_core_triggers(trig, high_price, low_price, close_price, **crossing_kw)
                         if acts:
                             core_actions.extend(acts)
                     except Exception as _e:
@@ -1212,6 +1222,7 @@ class AlertService:
                     exit_price=close_action.price,
                     reason=getattr(close_action, "reason", "CLOSE"),
                     rebuild_alerts=False,
+                    **({"venue_crossing": close_action.venue_crossing} if close_action.venue_crossing is not None else {}),
                 )
             except Exception as _e:
                 log.error("close_recommendation_async failed rec=%s (%s)", close_action.rec_id, type(_e).__name__)
@@ -1905,6 +1916,7 @@ class AlertService:
         high_price: Decimal,
         low_price: Decimal,
         close_price: Optional[Decimal] = None,
+        *, venue_crossing: Optional[ScalarCrossing] = None,
     ) -> List[BaseAction]:
         actions: List[BaseAction] = []
         item_id         = trigger.get("id")
@@ -1972,17 +1984,18 @@ class AlertService:
                 for kind, price, index, late in self.recommendation_window_effects(
                     trigger, high_price, low_price, close_price, first_eval=first_eval,
                 ):
+                    evidence_kw = {"venue_crossing": venue_crossing} if venue_crossing is not None else {}
                     if kind == "ACTIVATE":
                         if price is None:
-                            await self.lifecycle_service.process_activation_event(item_id)
+                            await self.lifecycle_service.process_activation_event(item_id, **evidence_kw)
                         else:
-                            await self.lifecycle_service.process_activation_event(item_id, activation_price=price, late=late)
+                            await self.lifecycle_service.process_activation_event(item_id, activation_price=price, late=late, **evidence_kw)
                     elif kind == "INVALIDATE":
                         await self.lifecycle_service.process_invalidation_event(item_id)
                     elif kind == "TARGET":
-                        await self.lifecycle_service.process_tp_hit_event(item_id, index, price)
+                        await self.lifecycle_service.process_tp_hit_event(item_id, index, price, **evidence_kw)
                     elif kind == "STOP":
-                        actions.append(CloseAction(rec_id=item_id, price=price, reason="SL_HIT"))
+                        actions.append(CloseAction(rec_id=item_id, price=price, reason="SL_HIT", venue_crossing=venue_crossing))
                         return actions
                     self._mark_mutated(trigger)
 
