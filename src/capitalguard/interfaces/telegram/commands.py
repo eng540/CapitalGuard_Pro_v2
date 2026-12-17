@@ -813,15 +813,25 @@ async def find_analysts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         f"<i>Window: {window_days or 'all'} days · العينة الصغيرة تظهر كغير مؤهلة.</i>",
         "",
     ]
+    from capitalguard.application.services.summary_contract import summarize_analyst
+
     for record in records:
-        eligibility = "✅ مؤهل للمقارنة" if record["eligible_for_ranking"] else f"⚠️ عينة غير كافية ({record['sample_size']}/{record['minimum_sample_size']})"
+        contract = summarize_analyst(db_session, record["analyst_id"], window_days=window_days)
+        measurable = contract["outcome"]["measurable"]
+        c_eligibility = contract["eligibility"]
+        if c_eligibility["ratios_shown"] and measurable["win_rate_pct"] is not None:
+            ratio_line = f"نسبة الفوز: {measurable['win_rate_pct']}% من {measurable['count']} مغلقة مقاسة"
+        else:
+            ratio_line = f"لا تُعرض نسبة فوز: المقاسة {measurable['count']} دون الحد المعتمد {c_eligibility['min_sample']}"
+        ranking = "✅ مؤهل للمقارنة" if record["eligible_for_ranking"] else f"⚠️ عينة غير كافية ({record['sample_size']}/{record['minimum_sample_size']})"
         lines.extend([
             f"<b>{_h(record['public_name'])}</b> · <code>{_h(record['analyst_code'])}</code>",
-            f"Sample: {record['sample_size']} | Win Rate: {record['win_rate_pct']:.2f}% | PnL: {record['total_pnl_pct']:.2f}%",
+            f"مغلقة مقاسة: {measurable['count']} من {measurable['closed_records']} مغلقة (رابحة {measurable['win']} · خاسرة {measurable['loss']} · متعادلة {measurable['breakeven']})",
+            ratio_line,
             f"Market: {html.escape(str(record.get('specialty_market') or 'غير محدد'))} | Style: {html.escape(str(record.get('strategy_style') or 'غير محدد'))}",
-            f"Drawdown: {record['max_drawdown_pct']:.2f}% | Risk exposure: {record['risk_exposure_pct']:.2f}% | Active: {record['active_recommendations']}",
+            f"Drawdown: {record['max_drawdown_pct']:.2f}% | Active: {record['active_recommendations']}",
             f"Freshness: {record['freshness_days']:.2f} days" if record.get('freshness_days') is not None else "Freshness: no closed outcome yet",
-            eligibility,
+            ranking,
             "",
         ])
     await update.message.reply_html("\n".join(lines))
@@ -876,12 +886,31 @@ async def compare_analyst_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
         "<i>المقارنة وصفية وليست توصية استثمارية؛ لا تُؤهل العينة الصغيرة للترتيب.</i>",
         "",
     ]
+    from capitalguard.application.services.summary_contract import summarize_channel
+
     for row in rows:
-        eligibility = "✅ مؤهلة" if row["eligible_for_comparison"] else f"⚠️ غير كافية ({row['sample_size']}/{row['minimum_sample_size']})"
+        contract = summarize_channel(
+            db_session,
+            row["channel_id"],
+            analyst_id=analyst.id,
+            asset=filters.get("asset"),
+            market=filters.get("market"),
+            window_days=window_days,
+        )
+        measurable = contract["outcome"]["measurable"]
+        c_eligibility = contract["eligibility"]
+        if c_eligibility["ratios_shown"] and measurable["win_rate_pct"] is not None:
+            ratio_line = f"نسبة الفوز: {measurable['win_rate_pct']}% من {measurable['count']} مغلقة مقاسة"
+            gate_line = "✅ مؤهلة بالحد المعتمد"
+        else:
+            ratio_line = f"لا تُعرض نسبة فوز: المقاسة {measurable['count']} دون الحد المعتمد {c_eligibility['min_sample']} للقناة المراقبة"
+            gate_line = f"⚠️ عينة دون الحد ({measurable['count']}/{c_eligibility['min_sample']})"
         lines.extend([
             f"<b>{_h(row['channel_code'])}</b> · {_h(row['channel_title'] or 'بدون عنوان')}",
-            f"Sample: {row['sample_size']} | Win Rate: {row['win_rate_pct']:.2f}% | PnL: {row['total_pnl_pct']:.2f}%",
-            f"Drawdown: {row['max_drawdown_pct']:.2f}% | {eligibility}",
+            f"مغلقة مقاسة: {measurable['count']} من {measurable['closed_records']} مغلقة (رابحة {measurable['win']} · خاسرة {measurable['loss']} · متعادلة {measurable['breakeven']})",
+            ratio_line,
+            f"المدخلات المصنفة: {contract['inputs']['accounted']} من {contract['inputs']['received']}",
+            f"Drawdown: {row['max_drawdown_pct']:.2f}% | {gate_line}",
             "",
         ])
     await update.message.reply_html("\n".join(lines))

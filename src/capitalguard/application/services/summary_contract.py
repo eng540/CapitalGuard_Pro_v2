@@ -512,10 +512,15 @@ def summarize_analyst(
     from sqlalchemy import select
 
     from capitalguard.infrastructure.db.models import Recommendation
+    from capitalguard.infrastructure.db.plan_projection import scalar_recommendation_projection
 
     query = (
         select(Recommendation)
-        .where(Recommendation.analyst_id == analyst_id, Recommendation.is_shadow.is_(False))
+        .where(
+            Recommendation.analyst_id == analyst_id,
+            Recommendation.is_shadow.is_(False),
+            scalar_recommendation_projection(),
+        )
         .order_by(Recommendation.created_at.asc(), Recommendation.id.asc())
     )
     if window_days:
@@ -546,6 +551,7 @@ def summarize_channel(
     from sqlalchemy import select
 
     from capitalguard.infrastructure.db.models import Recommendation
+    from capitalguard.infrastructure.db.plan_projection import scalar_recommendation_projection
     from capitalguard.infrastructure.db.models.channel_catalog import ChannelCatalog
     from capitalguard.infrastructure.db.models.recommendation_channel_ref import RecommendationChannelRef
 
@@ -555,6 +561,7 @@ def summarize_channel(
         .where(
             RecommendationChannelRef.channel_catalog_id == channel_catalog_id,
             Recommendation.is_shadow.is_(False),
+            scalar_recommendation_projection(),
         )
         .order_by(Recommendation.created_at.asc(), Recommendation.id.asc())
     )

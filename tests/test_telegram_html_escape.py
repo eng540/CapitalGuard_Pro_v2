@@ -25,6 +25,17 @@ class _Msg:
         self.sent.append(text)
 
 
+_C_CONTRACT = {
+    "inputs": {"received": 1, "accounted": 1, "reconciled": True, "unaccounted": 0, "breakdown": {"closed_stop": 1}},
+    "outcome": {"measurable": {"count": 1, "win": 1, "loss": 0, "breakeven": 0, "closed_records": 1,
+                               "win_rate_pct": 100.0, "sum_price_return_pct": None},
+                "not_measurable": {}, "target_hits": {"hit": 0, "of": 1, "unjudgeable": 0, "basis": "ACTIVATED_RECORDS"}},
+    "eligibility": {"min_sample": 1, "gate": "DECLARED_DENOMINATOR", "measurable_count": 1, "ratios_shown": True, "reason": None},
+    "r_multiple": {"availability": "NOT_ELIGIBLE", "reason": "RISK_SERIES_NOT_STORED"},
+    "active_partial": 0, "scope": {"kind": "analyst", "id": 7}, "contract": "summary_c_v1",
+}
+
+
 def _assert_escaped(sent, expect_escaped=True):
     assert sent, "handler did not reach reply_html"
     text = "\n".join(sent)
@@ -55,7 +66,7 @@ async def test_channels_cmd_escapes_channel_title(monkeypatch):
 async def test_find_analysts_escapes_public_name_and_code(monkeypatch):
     from capitalguard.interfaces.telegram import commands as c
 
-    rec = {"public_name": P, "analyst_code": P, "eligible_for_ranking": True, "sample_size": 9, "minimum_sample_size": 5,
+    rec = {"public_name": P, "analyst_code": P, "analyst_id": 7, "eligible_for_ranking": True, "sample_size": 9, "minimum_sample_size": 5,
            "win_rate_pct": 50.0, "total_pnl_pct": 1.0, "specialty_market": None, "strategy_style": None,
            "max_drawdown_pct": 1.0, "risk_exposure_pct": 1.0, "active_recommendations": 0, "freshness_days": None}
 
@@ -67,6 +78,8 @@ async def test_find_analysts_escapes_public_name_and_code(monkeypatch):
             return [rec]
 
     monkeypatch.setattr(c, "AnalystDiscoveryService", _S)
+    from capitalguard.application.services import summary_contract as sc
+    monkeypatch.setattr(sc, "summarize_analyst", lambda *a, **k: _C_CONTRACT)
     msg = _Msg()
     await _unwrap(c.find_analysts_cmd)(types.SimpleNamespace(message=msg), types.SimpleNamespace(args=[]),
                                        db_session=None, db_user=None)
@@ -84,7 +97,7 @@ async def test_compare_analyst_escapes_code_filters_and_channel_fields(monkeypat
         def find_analyst_by_identity(self, ident):
             return types.SimpleNamespace(id=1, analyst_code=P)
 
-    row = {"channel_code": P, "channel_title": P, "eligible_for_comparison": True, "sample_size": 9,
+    row = {"channel_id": 3, "channel_code": P, "channel_title": P, "eligible_for_comparison": True, "sample_size": 9,
            "minimum_sample_size": 5, "win_rate_pct": 1.0, "total_pnl_pct": 1.0, "max_drawdown_pct": 1.0}
 
     class _Cmp:
@@ -96,6 +109,8 @@ async def test_compare_analyst_escapes_code_filters_and_channel_fields(monkeypat
 
     monkeypatch.setattr(c, "UserRepository", _Repo)
     monkeypatch.setattr(c, "AnalystComparisonService", _Cmp)
+    from capitalguard.application.services import summary_contract as sc
+    monkeypatch.setattr(sc, "summarize_channel", lambda *a, **k: _C_CONTRACT)
     msg = _Msg()
     ctx = types.SimpleNamespace(args=["AN-1", f"market={P}", f"asset={P}"])
     await _unwrap(c.compare_analyst_cmd)(types.SimpleNamespace(message=msg), ctx, db_session=None, db_user=None)
