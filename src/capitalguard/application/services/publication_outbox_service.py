@@ -1,6 +1,7 @@
 import asyncio
 import inspect
 import logging
+from html import escape
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -14,10 +15,12 @@ from capitalguard.infrastructure.db.models import (
     PublishedMessage,
     Recommendation,
     RecommendationChannelRef,
+    RecommendationEvent,
 )
 from capitalguard.application.services.identity_service import IdentityService
 from capitalguard.domain.entry_plan import reviewed_plan_terms
 from capitalguard.domain.native_spot_paper import is_native_spot_paper_revision
+from capitalguard.domain.ports import NotificationReplyAnchorUnavailable
 from capitalguard.infrastructure.db.uow import session_scope
 from capitalguard.infrastructure.observability.metrics import (
     OUTBOX_ATTEMPTS_TOTAL,
@@ -54,10 +57,26 @@ def _utc(value: Optional[datetime]) -> Optional[datetime]:
     return value
 
 
+_CHANNEL_NOTICE_OPERATIONS = (PublicationDeliveryOperation.REPLY.value, PublicationDeliveryOperation.CLOSE.value)
+_LIVE_NOTICE_KEY = 'LIFECYCLE_NOTICE'
+LIVE_ANCHOR_BLOCKED = 'LIVE_LIFECYCLE_REPLY_ANCHOR_BLOCKED'
+LIVE_SEND_UNCONFIRMED = 'LIVE_LIFECYCLE_REPLY_UNCONFIRMED'
+
+
+def _ordered_spot_payload(payload):
+    return isinstance(payload, dict) and payload.get('ordered_spot_notice') is True
+
+
 def _is_ordered_spot_notice(row):
-    payload = row.payload_json
-    return (row.operation in (PublicationDeliveryOperation.REPLY.value, PublicationDeliveryOperation.CLOSE.value)
-            and isinstance(payload, dict) and payload.get('ordered_spot_notice') is True)
+    return row.operation in _CHANNEL_NOTICE_OPERATIONS and _ordered_spot_payload(row.payload_json)
+
+
+def _is_live_channel_notice(row):
+    return row.operation in _CHANNEL_NOTICE_OPERATIONS and not _ordered_spot_payload(row.payload_json)
+
+
+def _valid_post_id(value):
+    return type(value) is int and value > 0
 
 
 class PublicationOutboxService:
@@ -119,6 +138,72 @@ class PublicationOutboxService:
                 session.add(ref)
                 session.flush()
 
+    @staticmethod
+    def _original_live_post(session: Session, recommendation_id: int, channel_id: int) -> tuple[int, int] | None:
+        # The legacy table does not enforce uniqueness for this pair. Ambiguous bindings
+        # fail closed, but must not throw inside the financial event's transaction.
+        if type(channel_id) is not int or channel_id >= 0:
+            return None
+        candidates = session.query(PublishedMessage.telegram_message_id).filter_by(
+            recommendation_id=recommendation_id, telegram_channel_id=channel_id,
+        ).limit(2).all()
+        if len(candidates) != 1 or not _valid_post_id(candidates[0][0]):
+            return None
+        original_id = candidates[0][0]
+        sent_creates = session.query(PublicationDelivery.id, PublicationDelivery.telegram_message_id).filter_by(
+            recommendation_id=recommendation_id, telegram_channel_id=channel_id,
+            operation=PublicationDeliveryOperation.CREATE.value, status=PublicationDeliveryStatus.SENT.value,
+        ).limit(2).all()
+        if len(sent_creates) != 1 or sent_creates[0][1] != original_id:
+            return None
+        return sent_creates[0][0], original_id
+
+    @staticmethod
+    def _plan_notice_text(session, recommendation_id, revision, payload, event_key):
+        event_id = payload.get('plan_event_id') if isinstance(payload, dict) else None
+        if not _valid_post_id(event_id) or event_key != f'plan-event:{event_id}' or _ordered_spot_payload(payload):
+            return None
+        row = session.query(RecommendationEvent).filter_by(id=event_id, recommendation_id=recommendation_id).one_or_none()
+        data = row.event_data if row is not None else None
+        if (not isinstance(data, dict) or data.get('mode') != 'NATIVE_PLAN'
+                or data.get('revision') != revision or not isinstance(data.get('plan_effect'), dict)):
+            return None
+        effect = data['plan_effect']
+        position = effect.get('position')
+        if type(position) is not int or position < 0:
+            return None
+        if row.event_type in ('ACTIVATED', 'ENTRY_LEG_FILLED') and effect.get('kind') == 'FILL':
+            leg = effect.get('leg')
+            if type(leg) is not int or not 0 <= leg < 2:
+                return None
+            label = 'تم التفعيل' if row.event_type == 'ACTIVATED' else 'تم ملء رجل الدخول'
+            label += f' · الرجل {leg + 1}'
+        elif row.event_type in ('PARTIAL', 'FINAL_CLOSE') and effect.get('kind') == 'TARGET':
+            target = effect.get('target')
+            if type(target) is not int or target < 1:
+                return None
+            label = f'الهدف {target} · ' + ('إغلاق جزئي' if row.event_type == 'PARTIAL' else 'إغلاق كامل')
+        elif row.event_type == 'FINAL_CLOSE' and effect.get('kind') == 'STOP':
+            label = 'إغلاق بالوقف'
+        else:
+            return None
+        when = row.event_timestamp
+        persisted = when.astimezone(timezone.utc).isoformat() if when is not None and when.utcoffset() is not None else 'غير مثبت'
+        clock = data.get('plan_venue_clock')
+        venue_note = 'وقت الحدث في المنصة غير مثبت'
+        if isinstance(clock, dict) and clock.get('basis') in ('VENUE_POINT', 'FINAL_CANDLE_END'):
+            try:
+                stamp = datetime.fromisoformat(clock.get('utc'))
+            except (TypeError, ValueError):
+                stamp = None
+            if stamp is not None and stamp.utcoffset() == timedelta(0):
+                clock_label = 'وقت رصد المنصة UTC' if clock['basis'] == 'VENUE_POINT' else 'وقت حد الشمعة النهائية UTC'
+                venue_note = f'{clock_label}: {stamp.isoformat()}'
+        price = escape(str(effect.get('price', '')))
+        return (f'خطة الدخول · {label} عند {price}\n{venue_note}\n'
+                f'وقت الحفظ UTC: {persisted} · الحدث #{row.id} · الموضع التسلسلي {position}\n'
+                'دورة حياة ورقية؛ تنفيذ الصفقة على المنصة غير مثبت.')
+
     def enqueue_operation(
         self,
         session: Session,
@@ -131,25 +216,43 @@ class PublicationOutboxService:
         cohort = session.query(Recommendation.native_acceptance_revision, Recommendation.native_order_kind, Recommendation.entry_plan_terms).filter(
             Recommendation.id == recommendation_id
         ).one_or_none()
-        if cohort is not None and (is_native_spot_paper_revision(cohort[0]) or (cohort[1] == 'PLAN' and (
-                operation not in (PublicationDeliveryOperation.CREATE.value, PublicationDeliveryOperation.UPDATE.value)
-                or reviewed_plan_terms(cohort[1], cohort[0], cohort[2]) is None))):
+        if cohort is not None and is_native_spot_paper_revision(cohort[0]):
             return []
+        if cohort is not None and cohort[1] == 'PLAN':
+            if reviewed_plan_terms(cohort[1], cohort[0], cohort[2]) is None:
+                return []
+            if operation not in (PublicationDeliveryOperation.CREATE.value, PublicationDeliveryOperation.UPDATE.value):
+                if operation != PublicationDeliveryOperation.REPLY.value or not self._plan_notice_text(
+                        session, recommendation_id, cohort[0], payload, event_key):
+                    return []
         normalized_channel_ids = sorted({int(value) for value in channel_ids})
         if operation != PublicationDeliveryOperation.FOLLOWER_NOTICE.value:
             self._ensure_channel_refs(session, recommendation_id, normalized_channel_ids)
         deliveries: List[PublicationDelivery] = []
+        live_notice = operation in _CHANNEL_NOTICE_OPERATIONS and not _ordered_spot_payload(payload)
         for channel_id in normalized_channel_ids:
-            key = self._key(recommendation_id, channel_id, operation, event_key)
+            key = self._key(recommendation_id, channel_id, _LIVE_NOTICE_KEY if live_notice else operation, event_key)
             delivery = session.query(PublicationDelivery).filter_by(idempotency_key=key).one_or_none()
+            if delivery is None and live_notice:
+                # A pre-upgrade delivery for the same channel/event must never be re-enqueued.
+                prior_keys = [self._key(recommendation_id, channel_id, op, event_key) for op in _CHANNEL_NOTICE_OPERATIONS]
+                prior = session.query(PublicationDelivery).filter(PublicationDelivery.idempotency_key.in_(prior_keys)).all()
+                delivery = next((item for item in prior if _is_live_channel_notice(item)), None)
             if delivery is None:
+                delivery_payload = payload or {}
+                if live_notice:
+                    # Only the persisted channel binding can set this pin; never take it from callers.
+                    source = self._original_live_post(session, recommendation_id, channel_id)
+                    create_id, post_id = source if source is not None else (None, None)
+                    delivery_payload = {**delivery_payload, 'lifecycle_reply_to': post_id,
+                                        'lifecycle_reply_create_id': create_id}
                 delivery = PublicationDelivery(
                     recommendation_id=recommendation_id,
                     telegram_channel_id=channel_id,
                     operation=operation,
                     status=PublicationDeliveryStatus.PENDING.value,
                     idempotency_key=key,
-                    payload_json=payload or {},
+                    payload_json=delivery_payload,
                 )
                 session.add(delivery)
                 session.flush()
@@ -249,13 +352,34 @@ class PublicationOutboxService:
             cohort = session.query(Recommendation.native_acceptance_revision, Recommendation.native_order_kind, Recommendation.entry_plan_terms).filter(
                 Recommendation.id == delivery.recommendation_id
             ).one_or_none()
-            if cohort is not None and cohort[1] == 'PLAN' and (
-                    delivery.operation not in (PublicationDeliveryOperation.CREATE.value, PublicationDeliveryOperation.UPDATE.value)
-                    or reviewed_plan_terms(cohort[1], cohort[0], cohort[2]) is None):
-                self._fail_before_send(delivery, 'STRUCTURED_PLAN_NEEDS_A_PLAN_AWARE_CARD')
-                session.commit()
-                return {"bucket": "skipped", "item": {"channel_id": delivery.telegram_channel_id,
-                        "reason": "Structured entry terms cannot be delivered in a scalar card"}}
+            plan_text = None
+            if cohort is not None and cohort[1] == 'PLAN':
+                if reviewed_plan_terms(cohort[1], cohort[0], cohort[2]) is not None:
+                    if delivery.operation in (PublicationDeliveryOperation.CREATE.value, PublicationDeliveryOperation.UPDATE.value):
+                        plan_text = ''  # Card operations retain the original renderer.
+                    elif delivery.operation == PublicationDeliveryOperation.REPLY.value:
+                        prefix = self._key(delivery.recommendation_id, delivery.telegram_channel_id,
+                                           _LIVE_NOTICE_KEY, 'plan-event:')
+                        if delivery.idempotency_key.startswith(prefix):
+                            plan_text = self._plan_notice_text(session, delivery.recommendation_id, cohort[0],
+                                delivery.payload_json, 'plan-event:' + delivery.idempotency_key[len(prefix):])
+                        if plan_text:
+                            earlier = session.query(PublicationDelivery.id).filter(
+                                PublicationDelivery.recommendation_id == delivery.recommendation_id,
+                                PublicationDelivery.telegram_channel_id == delivery.telegram_channel_id,
+                                PublicationDelivery.id < delivery.id,
+                                PublicationDelivery.idempotency_key.like(prefix + '%'),
+                                PublicationDelivery.status.in_((PublicationDeliveryStatus.PENDING.value,
+                                    PublicationDeliveryStatus.RETRY.value, PublicationDeliveryStatus.PROCESSING.value)),
+                            ).first()
+                            if earlier is not None:
+                                return {'bucket': 'skipped', 'item': {'delivery_id': delivery_id,
+                                        'reason': 'Earlier PLAN notice still pending'}}
+                if plan_text is None:
+                    self._fail_before_send(delivery, 'STRUCTURED_PLAN_NEEDS_A_PLAN_AWARE_CARD')
+                    session.commit()
+                    return {"bucket": "skipped", "item": {"channel_id": delivery.telegram_channel_id,
+                            "reason": "Structured entry needs a plan-aware card or a bound event"}}
             if cohort is not None and is_native_spot_paper_revision(cohort[0]):
                 self._fail_before_send(delivery, 'NATIVE_SPOT_PAPER_ONLY')
                 session.commit()
@@ -296,7 +420,26 @@ class PublicationOutboxService:
                             ),
                         )
                     return {"bucket": "skipped", "item": {"channel_id": delivery.telegram_channel_id, "reason": "Recommendation not activated"}}
-            single_send = _is_ordered_spot_notice(delivery)
+            ordered_notice = _is_ordered_spot_notice(delivery)
+            live_notice = _is_live_channel_notice(delivery)
+            single_send = ordered_notice or live_notice
+            if live_notice and (delivery.attempts or 0) > 0 and delivery.status in (
+                    PublicationDeliveryStatus.PENDING.value, PublicationDeliveryStatus.RETRY.value):
+                # A row left retryable by an older worker may already have reached Telegram.
+                # Seal it without a network call; CAS avoids overriding a concurrent terminal record.
+                sealed = session.query(PublicationDelivery).filter(
+                    PublicationDelivery.id == delivery_id,
+                    PublicationDelivery.status.in_((PublicationDeliveryStatus.PENDING.value,
+                                                    PublicationDeliveryStatus.RETRY.value)),
+                    PublicationDelivery.attempts > 0,
+                ).update({PublicationDelivery.status: PublicationDeliveryStatus.FAILED.value,
+                          PublicationDelivery.last_error: LIVE_SEND_UNCONFIRMED}, synchronize_session=False)
+                session.commit()
+                if sealed:
+                    OUTBOX_DELIVERIES_TOTAL.labels(operation=delivery.operation, status="FAILED").inc()
+                    logger.warning("PublicationOutbox delivery_id=%s error=%s", delivery_id, LIVE_SEND_UNCONFIRMED)
+                return {"bucket": "failed" if sealed else "skipped",
+                        "item": {"delivery_id": delivery_id, "error": LIVE_SEND_UNCONFIRMED}}
             # Atomic compare-and-set claim: only one worker can move the row from
             # PENDING/RETRY to PROCESSING. A loser (rowcount != 1) must not send.
             claimable = [
@@ -348,16 +491,26 @@ class PublicationOutboxService:
                 attempt,
             )
 
+        reply_message_id = None
         try:
             with session_scope() as session:
-                existing = session.query(PublishedMessage).filter_by(
-                    recommendation_id=recommendation_id,
-                    telegram_channel_id=channel_id,
-                ).one_or_none()
-                target_message_id = existing.telegram_message_id if existing else None
+                if live_notice:
+                    source = self._original_live_post(session, recommendation_id, channel_id)
+                    pinned_create_id = payload.get('lifecycle_reply_create_id')
+                    pinned_post_id = payload.get('lifecycle_reply_to')
+                    if (not _valid_post_id(pinned_create_id) or not _valid_post_id(pinned_post_id)
+                            or source != (pinned_create_id, pinned_post_id)):
+                        raise NotificationReplyAnchorUnavailable()
+                    target_message_id = pinned_post_id
+                else:
+                    existing = session.query(PublishedMessage).filter_by(
+                        recommendation_id=recommendation_id,
+                        telegram_channel_id=channel_id,
+                    ).one_or_none()
+                    target_message_id = existing.telegram_message_id if existing else None
                 pinned = payload.get('ordered_spot_reply_to')
-                if (single_send or 'ordered_spot_reply_to' in payload) and (type(pinned) is not int or pinned <= 0
-                                                                           or pinned != target_message_id):
+                if (ordered_notice or 'ordered_spot_reply_to' in payload) and (type(pinned) is not int or pinned <= 0
+                                                                               or pinned != target_message_id):
                     raise OrderedSpotDestinationChanged()
                 is_plan = getattr(recommendation_entity, 'native_order_kind', None) == 'PLAN'
                 plan_delivery_id = delivery_id if is_plan and operation == PublicationDeliveryOperation.CREATE.value else None
@@ -429,7 +582,7 @@ class PublicationOutboxService:
             }:
                 if target_message_id is None:
                     raise RuntimeError("Cannot reply to a channel without a published message")
-                text = str(payload.get("text") or "")
+                text = plan_text or str(payload.get("text") or "")
                 if not text:
                     raise RuntimeError("Outbox reply payload is empty")
                 fn = self.notifier.post_notification_reply
@@ -439,8 +592,9 @@ class PublicationOutboxService:
                     confirmed = await fn(*args, **reply_options)
                 else:
                     confirmed = await asyncio.get_running_loop().run_in_executor(None, lambda: fn(*args, **reply_options))
-                if confirmed is not True:
-                    raise TelegramNotConfirmed("reply not confirmed")
+                if not _valid_post_id(confirmed) or confirmed == target_message_id:
+                    raise TelegramNotConfirmed("reply receipt unavailable")
+                reply_message_id = confirmed
             else:
                 raise RuntimeError(f"Unsupported publication operation: {operation}")
 
@@ -455,18 +609,26 @@ class PublicationOutboxService:
                 try:
                     with session_scope() as session:
                         delivery = session.query(PublicationDelivery).filter_by(id=delivery_id).with_for_update().one()
-                        existing = session.query(PublishedMessage).filter_by(
-                            recommendation_id=recommendation_id,
-                            telegram_channel_id=channel_id,
-                        ).one_or_none()
-                        if operation == PublicationDeliveryOperation.CREATE.value and existing is None:
-                            session.add(PublishedMessage(
+                        if live_notice and delivery.status != PublicationDeliveryStatus.PROCESSING.value:
+                            # Recovery already sealed this delivery; do not relabel it or try sending again.
+                            return {"bucket": "failed", "item": {"delivery_id": delivery_id,
+                                                               "error": LIVE_SEND_UNCONFIRMED}}
+                        if operation == PublicationDeliveryOperation.CREATE.value:
+                            existing = session.query(PublishedMessage).filter_by(
                                 recommendation_id=recommendation_id,
                                 telegram_channel_id=channel_id,
-                                telegram_message_id=target_message_id,
-                            ))
+                            ).one_or_none()
+                            if existing is None:
+                                session.add(PublishedMessage(
+                                    recommendation_id=recommendation_id,
+                                    telegram_channel_id=channel_id,
+                                    telegram_message_id=target_message_id,
+                                ))
                         delivery.status = PublicationDeliveryStatus.SENT.value
                         delivery.telegram_message_id = target_message_id
+                        if reply_message_id is not None:
+                            delivery.payload_json = {**(delivery.payload_json or {}),
+                                                     'telegram_reply_message_id': reply_message_id}
                         delivery.sent_at = datetime.now(timezone.utc)
                         delivery.last_error = None
                         session.commit()
@@ -483,12 +645,13 @@ class PublicationOutboxService:
             OUTBOX_DELIVERIES_TOTAL.labels(operation=operation, status="SENT").inc()
             logger.info(
                 "PublicationOutbox delivery sent delivery_id=%s recommendation_id=%s "
-                "channel_id=%s operation=%s message_id=%s attempt=%s",
+                "channel_id=%s operation=%s message_id=%s reply_message_id=%s attempt=%s",
                 delivery_id,
                 recommendation_id,
                 channel_id,
                 operation,
                 target_message_id,
+                reply_message_id,
                 attempt,
             )
             return {"bucket": "success", "item": {"channel_id": channel_id, "attempt": attempt}}
@@ -503,11 +666,13 @@ class PublicationOutboxService:
                 else PublicationDeliveryStatus.RETRY.value
             )
             error_code = ("ORDERED_SPOT_DESTINATION_CHANGED" if destination_changed else
-                          "ORDERED_SPOT_SEND_UNCONFIRMED" if single_send else
+                          "ORDERED_SPOT_SEND_UNCONFIRMED" if ordered_notice else
+                          LIVE_ANCHOR_BLOCKED if live_notice and isinstance(exc, NotificationReplyAnchorUnavailable) else
+                          LIVE_SEND_UNCONFIRMED if live_notice else
                           "CARD_BUILD_FAILED" if card_build_failed else _safe_error_code(exc))
             with session_scope() as session:
                 delivery = session.query(PublicationDelivery).filter_by(id=delivery_id).with_for_update().one_or_none()
-                if delivery:
+                if delivery and (not live_notice or delivery.status == PublicationDeliveryStatus.PROCESSING.value):
                     delivery.status = next_status
                     delivery.last_error = error_code
                     delivery.next_attempt_at = datetime.now(timezone.utc) + timedelta(
@@ -524,7 +689,7 @@ class PublicationOutboxService:
                 channel_id,
                 operation,
                 attempt,
-                _safe_error_code(exc),
+                error_code,
             )
             if card_build_failed:
                 await self._notify_analyst_card_build_failed(recommendation_id, channel_id, operation)
@@ -575,17 +740,20 @@ class PublicationOutboxService:
                 PublicationDelivery.updated_at < cutoff,
             ).with_for_update(skip_locked=True).all()
             for row in rows:
-                single_send = _is_ordered_spot_notice(row) and (row.attempts or 0) > 0
-                exhausted = single_send or (row.attempts or 0) >= self.max_attempts
+                attempted = (row.attempts or 0) > 0
+                ordered_notice = attempted and _is_ordered_spot_notice(row)
+                live_notice = attempted and _is_live_channel_notice(row)
+                exhausted = ordered_notice or live_notice or (row.attempts or 0) >= self.max_attempts
                 row.status = (
                     PublicationDeliveryStatus.FAILED.value if exhausted else PublicationDeliveryStatus.RETRY.value
                 )
-                row.last_error = "ORDERED_SPOT_SEND_UNCONFIRMED" if single_send else "STALE_PROCESSING"
+                row.last_error = ("ORDERED_SPOT_SEND_UNCONFIRMED" if ordered_notice else
+                                  LIVE_SEND_UNCONFIRMED if live_notice else "STALE_PROCESSING")
                 row.next_attempt_at = datetime.now(timezone.utc)
                 OUTBOX_DELIVERIES_TOTAL.labels(operation=row.operation, status=row.status).inc()
                 logger.warning(
-                    "PublicationOutbox stale PROCESSING delivery_id=%s operation=%s attempts=%s -> %s",
-                    row.id, row.operation, row.attempts, row.status,
+                    "PublicationOutbox stale PROCESSING delivery_id=%s operation=%s attempts=%s -> %s error=%s",
+                    row.id, row.operation, row.attempts, row.status, row.last_error,
                 )
                 recovered += 1
             session.commit()
@@ -603,7 +771,7 @@ class PublicationOutboxService:
                     PublicationDeliveryStatus.RETRY.value,
                 ]),
                 PublicationDelivery.next_attempt_at <= now,
-            ).order_by(PublicationDelivery.next_attempt_at.asc()).limit(limit).with_for_update(skip_locked=True).all()
+            ).order_by(PublicationDelivery.next_attempt_at.asc(), PublicationDelivery.id.asc()).limit(limit).with_for_update(skip_locked=True).all()
             work = [(delivery.id, delivery.recommendation_id) for delivery in deliveries]
             OUTBOX_QUEUE_SIZE.set(len(work))
         return work

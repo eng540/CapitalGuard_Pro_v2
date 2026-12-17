@@ -16,6 +16,7 @@ from datetime import timezone
 from decimal import Decimal, InvalidOperation
 from types import SimpleNamespace
 from typing import List, Dict, Any
+from capitalguard.domain.scalar_crossing import scalar_event_clock
 from capitalguard.infrastructure.db.uow import session_scope
 from capitalguard.infrastructure.db.repository import UserRepository
 from capitalguard.infrastructure.db.models import UserTrade, UserTradeEvent
@@ -72,6 +73,11 @@ class AuditService:
                     "type": event.event_type,
                     "data": event.event_data or {}
                 }
+                crossing = scalar_event_clock(event.event_type, event.event_data or {})
+                if crossing is not None:
+                    recorded = event.event_timestamp
+                    item.update({"timestamp_basis": "PERSISTENCE", "venue_crossing": crossing,
+                                 "recorded_at_utc": recorded.astimezone(timezone.utc).isoformat() if recorded and recorded.utcoffset() is not None else None})
                 if paper_proof:
                     timestamp = event.event_timestamp
                     if timestamp is not None:

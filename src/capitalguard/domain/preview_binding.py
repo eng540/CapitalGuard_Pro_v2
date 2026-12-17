@@ -11,9 +11,11 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import secrets
 import time
-from decimal import Decimal, InvalidOperation
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation, localcontext
 
 PREVIEW_TOKEN_TTL_SECONDS = 600  # 10 minutes: re-preview after that
 _PURPOSE = "cg-preview-binding-v1"
@@ -38,6 +40,45 @@ def _decimal_identity(value) -> str:
     return f"{sign}:{compact}:{exponent + len(coefficient) - len(compact)}"
 
 
+
+_PRICE = re.compile(r"[0-9]{1,24}(?:\.[0-9]{1,24})?")
+
+
+def market_entry_band(raw: dict) -> tuple[Decimal, Decimal]:
+    """Exact analyst-supplied bounds, never inferred from a mutable quote."""
+    if not isinstance(raw, dict) or set(raw) != {"min", "max"} or any(
+        not isinstance(x, str) or not _PRICE.fullmatch(x) for x in raw.values()
+    ):
+        raise PreviewBindingError("invalid MARKET entry band")
+    lower, upper = Decimal(raw["min"]), Decimal(raw["max"])
+    if lower <= 0 or upper <= lower:
+        raise PreviewBindingError("invalid MARKET entry band")
+    return lower, upper
+
+
+def validated_market_entry_band(raw, entry: Decimal, side: str, stop: Decimal, first_target: Decimal) -> tuple[Decimal, Decimal]:
+    lower, upper = market_entry_band(raw)
+    if not lower < entry < upper:
+        raise PreviewBindingError("Signed entry must be strictly inside the approved MARKET band.")
+    side = side.strip().upper()
+    if not (stop < lower < upper < first_target if side == "LONG"
+            else first_target < lower < upper < stop if side == "SHORT" else False):
+        raise PreviewBindingError("The MARKET entry band must be strictly between the stop and first target.")
+    return lower, upper
+
+
+def exact_price_delta(observed: Decimal, reviewed: Decimal) -> str:
+    with localcontext() as ctx:
+        ctx.prec = 80
+        return format(observed - reviewed, "f")
+
+
+def market_band_width_pct(lower: Decimal, upper: Decimal, entry: Decimal) -> str:
+    with localcontext() as ctx:
+        ctx.prec = 80
+        return format(((upper - lower) * 100 / entry).quantize(Decimal(".0001")), "f")
+
+
 def recommendation_content_hash(recommendation: dict, reviewed_market_entry: str | None = None) -> str:
     """One canonical content identity for a recommendation payload, shared by preview and
     confirm. Covers every financial field, including leverage and channel selection."""
@@ -57,6 +98,10 @@ def recommendation_content_hash(recommendation: dict, reviewed_market_entry: str
         "leverage_x": str(recommendation["leverage_x"]) if recommendation.get("leverage_x") is not None else None,
         "target_channel_ids": sorted({int(c) for c in recommendation.get("target_channel_ids", set())}),
     }
+    band = recommendation.get("market_entry_band")
+    if band is not None:
+        lower, upper = market_entry_band(band)
+        canonical["market_entry_band"] = [_decimal_identity(lower), _decimal_identity(upper)]
     return hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -64,7 +109,8 @@ def _b64(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).decode().rstrip("=")
 
 
-def issue_preview_token(secret: str | None, actor_telegram_id: int, content_hash: str, *, now: float | None = None) -> str:
+def issue_preview_token(secret: str | None, actor_telegram_id: int, content_hash: str, *, now: float | None = None,
+                        market_observation: dict | None = None) -> str:
     if not secret:
         raise PreviewBindingError("unavailable")
     issued = int(now if now is not None else time.time())
@@ -75,12 +121,13 @@ def issue_preview_token(secret: str | None, actor_telegram_id: int, content_hash
         "exp": issued + PREVIEW_TOKEN_TTL_SECONDS,
         "nonce": secrets.token_hex(16),
         "r": preview_attempt_ref(actor_telegram_id, content_hash),
+        **({"market_observation": market_observation} if market_observation is not None else {}),
     }, sort_keys=True, separators=(",", ":")).encode())
     signature = hmac.new(secret.encode(), f"{_PURPOSE}:{body}".encode(), hashlib.sha256).hexdigest()
     return f"{body}.{signature}"
 
 
-def verify_preview_token(secret: str | None, token: str, actor_telegram_id: int, content_hash: str, *, now: float | None = None, allow_expired: bool = False) -> None:
+def verify_preview_token(secret: str | None, token: str, actor_telegram_id: int, content_hash: str, *, now: float | None = None, allow_expired: bool = False) -> dict:
     """Raise PreviewBindingError unless the token is a fresh preview proof for exactly this
     actor and exactly this content."""
     if not secret or not isinstance(token, str) or len(token) > 1024 or not token.isascii() or "." not in token:
@@ -104,7 +151,30 @@ def verify_preview_token(secret: str | None, token: str, actor_telegram_id: int,
         raise PreviewBindingError("attempt reference")
     if not isinstance(claims.get("exp"), int) or (not allow_expired and claims["exp"] <= current):
         raise PreviewBindingError("expired")
+    return claims
 
+
+
+def bind_analyst_preview(secret: str | None, actor: int, recommendation: dict, preview: dict) -> dict:
+    """Return the same signed preview envelope to both HTTP and Telegram chat."""
+    visible = dict(preview)
+    observation = visible.pop("_market_observation", None)
+    issued = int(time.time())
+    market_entry = visible["entry"] if visible["order_type"] == "MARKET" else None
+    if market_entry is not None:
+        if observation is None:
+            raise PreviewBindingError("unavailable MARKET observation")
+        visible["market_review_expires_at"] = datetime.fromtimestamp(issued + PREVIEW_TOKEN_TTL_SECONDS, timezone.utc).isoformat()
+    if visible['order_type'] == 'LIMIT':
+        visible['preview_expires_at'] = datetime.fromtimestamp(issued + PREVIEW_TOKEN_TTL_SECONDS, timezone.utc).isoformat()
+        # This is the prescribed starting state after a valid LIMIT confirmation, not a row read.
+        visible['initial_lifecycle_status'] = 'PENDING'
+    content_hash = recommendation_content_hash(recommendation, market_entry)
+    return {
+        "preview": visible,
+        "preview_token": issue_preview_token(secret, actor, content_hash, now=issued, market_observation=observation),
+        "attempt_ref": preview_attempt_ref(actor, content_hash),
+    }
 
 def preview_attempt_ref(actor_telegram_id: int, content_hash: str) -> str:
     """One opaque command identity per actor and equivalent reviewed content, across previews."""

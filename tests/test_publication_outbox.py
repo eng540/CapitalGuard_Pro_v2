@@ -174,13 +174,15 @@ async def test_outbox_reply_and_close_delivery_use_payload(db_session, monkeypat
     recommendation = _recommendation(db_session)
     repo = RecommendationRepository()
     notifier = MagicMock()
-    notifier.post_notification_reply = AsyncMock(return_value=True)
+    notifier.post_notification_reply = AsyncMock(return_value=601)
     service = PublicationOutboxService(repo, notifier)
     db_session.add(PublishedMessage(
         recommendation_id=recommendation.id,
         telegram_channel_id=-1001,
         telegram_message_id=501,
     ))
+    create, = service.enqueue_create_deliveries(db_session, recommendation.id, [-1001])
+    create.status, create.telegram_message_id = 'SENT', 501
     delivery = service.enqueue_operation(
         db_session,
         recommendation.id,
@@ -198,8 +200,11 @@ async def test_outbox_reply_and_close_delivery_use_payload(db_session, monkeypat
     result = await service._deliver_one(delivery.id, repo._to_entity(recommendation))
 
     assert result["bucket"] == "success"
-    notifier.post_notification_reply.assert_awaited_once_with(-1001, 501, f"{operation} update")
-    assert db_session.query(PublicationDelivery).filter_by(id=delivery.id).one().status == PublicationDeliveryStatus.SENT.value
+    notifier.post_notification_reply.assert_awaited_once_with(-1001, 501, f"{operation} update", require_reply=True)
+    saved = db_session.query(PublicationDelivery).filter_by(id=delivery.id).one()
+    assert saved.status == PublicationDeliveryStatus.SENT.value
+    assert saved.telegram_message_id == 501  # original, for existing consumers
+    assert saved.payload_json["telegram_reply_message_id"] == 601
 
 
 def test_outbox_allows_multiple_update_events_for_same_channel(db_session):

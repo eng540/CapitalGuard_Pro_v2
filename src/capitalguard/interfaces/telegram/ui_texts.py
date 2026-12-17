@@ -20,9 +20,10 @@ from telegram.constants import ParseMode
 from telegram.error import BadRequest
 
 # --- Internal Imports ---
+from capitalguard.domain.scalar_crossing import scalar_event_clock
 from capitalguard.domain.entities import Recommendation, RecommendationStatus
 from capitalguard.domain.entry_plan import EntryPlan
-from capitalguard.application.services.telegram_market_entry import MANUAL, REVIEW_KEY, VENUE, TelegramMarketReview, positive_price
+from capitalguard.application.services.telegram_market_entry import MANUAL, REVIEW_KEY, VENUE, positive_price
 from capitalguard.interfaces.telegram.helpers import _get_attr, _to_decimal
 from capitalguard.domain.financial_metrics import price_return_pct, effective_entry
 from capitalguard.infrastructure.market.card_quotes import CARD_QUOTE_MAX_AGE, CardObservedQuote
@@ -679,6 +680,10 @@ def _build_status_dashboard(rec: Recommendation, is_initial_publish: bool = Fals
                     txt += f" (Diff: {abs(float(dist)):.2f}%)"
             return txt
             
+        if status_str == "CLOSED" and any(
+                _get_attr(e, 'event_type') == 'ADMINISTRATIVE_CLOSE' for e in (_get_attr(rec, 'events') or ())):
+            return '⛔ <b>إغلاق إداري بسبب انقطاع تغذية Spot السابقة</b>\nليس نتيجة سوق. لا سعر خروج ولا عائد للإغلاق. غير محتسب في الفوز والخسارة وR.'
+
         if status_str == "CLOSED" and _terminated_before_entry(rec):
             return "🚫 <b>CANCELLED BEFORE ACTIVATION</b>\nNo entry or result was recorded."
 
@@ -811,7 +816,7 @@ def _build_clean_timeline(rec: Recommendation) -> str:
     try:
         if not rec.events: return ""
         # Only show important events to keep card clean
-        IMPORTANT = ["SL_HIT", "TP1_HIT", "TP2_HIT", "TP3_HIT", "TP4_HIT", "PARTIAL", "FINAL_CLOSE"]
+        IMPORTANT = ["ACTIVATED", "SL_HIT", "TP1_HIT", "TP2_HIT", "TP3_HIT", "TP4_HIT", "PARTIAL", "FINAL_CLOSE"]
         meaningful = [e for e in rec.events if getattr(e, 'event_type', '') in IMPORTANT]
         
         if not meaningful: return ""
@@ -838,7 +843,15 @@ def _build_clean_timeline(rec: Recommendation) -> str:
             elif "Sl" in e_type: e_type = "🛑 Stop Loss"
             elif "Partial" in e_type: e_type = "💰 Partial Exit"
             
-            lines.append(f"▪️ `{ts}` {e_type}{mode_suffix}")
+            crossing = scalar_event_clock(getattr(event, 'event_type', ''), event_data)
+            if crossing is None:
+                clock_text = f"`{ts}`"
+            elif crossing['status'] == 'OBSERVED':
+                replay_label = ' · إعادة مرتبة' if crossing['source'] == 'ORDERED_REPLAY_AGGTRADE' else ''
+                clock_text = f"وقت المكان `{_h(crossing['observed_at_utc'])}`{replay_label} · وقت الحفظ `{ts}`"
+            else:
+                clock_text = f"وقت العبور غير مثبت · وقت الحفظ `{ts}`"
+            lines.append(f"▪️ {clock_text} {e_type}{mode_suffix}")
         return "\n".join(lines)
     except Exception: return ""
 
@@ -932,15 +945,12 @@ def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[
     icon = "🟢" if side == "LONG" else "🔴"
     
     is_market = str(draft.get('order_type')).upper() == 'MARKET'
-    review = TelegramMarketReview.from_state(draft.get(REVIEW_KEY)) if is_market else None
+    review = draft.get(REVIEW_KEY) if is_market else None
+    card = review.get('preview') if isinstance(review, dict) else None
     entry_text = f"<code>{_format_price_clean(entry)}</code>"
     if is_market:
-        if isinstance(review, TelegramMarketReview) and review.origin == MANUAL:
-            entry_text = f"<code>{_format_price_clean(review.entry)}</code> · يدوي، وليس سعر سوق مرصودًا"
-        elif isinstance(review, TelegramMarketReview) and review.origin == VENUE:
-            entry_text = f"<code>{_format_price_clean(review.entry)}</code> · Binance، قد يتغير عند التأكيد"
-        else:
-            entry_text = 'غير متاح، يلزم إدخال الأسعار من جديد'
+        entry_text = (f"<code>{_h(card['entry'])}</code> · الدخول المراجع المسجّل من Binance"
+                      if isinstance(card, dict) else 'غير متاح، يلزم إدخال الأسعار من جديد')
 
     text = (
         f"🛡️ <b>CONFIRM SIGNAL</b>\n\n"
@@ -959,6 +969,13 @@ def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[
         return (f"🛡️ <b>CONFIRM SIGNAL</b>\n\n💎 <b>#{_h(asset)}</b> · {_h(side)} · {_h(draft.get('market'))}\n"
                 + _build_plan_strategy_block(planned, plan) + '\n\n' + _build_targets_block(planned, planned=True)
                 + '\n\n📤 <i>Ready to publish?</i>')
+
+    if is_market and isinstance(card, dict):
+        band = card['market_entry_band']
+        titles = '، '.join(_h(x['title']) for x in card['publication']['channels']) or 'لا توجد'
+        text += (f"النطاق المعتمد: <code>{_h(band['min'])}</code> إلى <code>{_h(band['max'])}</code>"
+                 f" (العرض {_h(card['market_entry_band_width_pct'])}%)\nالقنوات المراجعة: {titles}\n"
+                 "يتحقق Core من أن سعر المكان الطازج ما زال داخل النطاق عند التأكيد.\n")
 
     leverage_x = draft.get("leverage_x")
     if isinstance(leverage_x, int) and not isinstance(leverage_x, bool) and leverage_x > 0:

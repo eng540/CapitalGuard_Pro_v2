@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 """P2 delivery integrity: no SENT unless Telegram succeeded (E-H1), stuck PROCESSING recovery and no
 duplicate send from a failed SENT write (E-H4), no delivery of a shadow recommendation (E-M1)."""
 from contextlib import contextmanager
@@ -41,6 +42,9 @@ def _setup(db_session, monkeypatch, op, notifier, max_attempts=3, shadow=False, 
     svc = PublicationOutboxService(repo, notifier, max_attempts=max_attempts)
     if op != "CREATE":
         db_session.add(PublishedMessage(recommendation_id=rec.id, telegram_channel_id=-1001, telegram_message_id=501))
+        if op in ('REPLY', 'CLOSE'):
+            create, = svc.enqueue_create_deliveries(db_session, rec.id, [-1001])
+            create.status, create.telegram_message_id = 'SENT', 501
         d = svc.enqueue_operation(db_session, rec.id, [-1001], op, "e:1", payload=payload)[0]
     else:
         d = svc.enqueue_create_deliveries(db_session, rec.id, [-1001])[0]
@@ -66,11 +70,17 @@ async def test_failed_telegram_edit_or_reply_is_never_marked_sent(db_session, mo
     setattr(n, attr, AsyncMock(return_value=False))
     rec, repo, svc, d = _setup(db_session, monkeypatch, op, n, max_attempts=2, payload=payload)
     r1 = await svc._deliver_one(d.id, repo._to_entity(rec))
-    assert r1["bucket"] == "retry"
     row = _status(db_session, d)
-    assert row.status == St.RETRY.value and row.sent_at is None and row.last_error
-    r2 = await svc._deliver_one(d.id, repo._to_entity(rec))
-    assert r2["bucket"] == "failed" and _status(db_session, d).status == St.FAILED.value
+    assert row.sent_at is None and row.last_error
+    if op == "UPDATE":  # edits remain retriable; a notification send does not
+        assert (r1["bucket"], row.status) == ("retry", St.RETRY.value)
+        assert (await svc._deliver_one(d.id, repo._to_entity(rec)))["bucket"] == "failed"
+    else:
+        assert (r1["bucket"], row.status) == ("failed", St.FAILED.value)
+        assert row.last_error == "LIVE_LIFECYCLE_REPLY_UNCONFIRMED"
+        assert (await svc._deliver_one(d.id, repo._to_entity(rec), allow_failed_retry=True))["bucket"] == "skipped"
+        getattr(n, attr).assert_awaited_once()
+    assert _status(db_session, d).status == St.FAILED.value
 
 
 @pytest.mark.asyncio
@@ -84,16 +94,17 @@ async def test_edit_without_a_true_result_is_not_success(db_session, monkeypatch
 async def test_notifier_without_a_true_result_is_not_success(db_session, monkeypatch):
     n = MagicMock(); n.bot_username = "B"; n.post_notification_reply = AsyncMock(return_value=None)
     rec, repo, svc, d = _setup(db_session, monkeypatch, "REPLY", n, payload={"text": "t"})
-    assert (await svc._deliver_one(d.id, repo._to_entity(rec)))["bucket"] == "retry"
+    assert (await svc._deliver_one(d.id, repo._to_entity(rec)))["bucket"] == "failed"
+    assert _status(db_session, d).last_error == "LIVE_LIFECYCLE_REPLY_UNCONFIRMED"
 
 
 @pytest.mark.asyncio
 async def test_real_notifier_reply_reports_success_and_failure():
     from capitalguard.infrastructure.notify.telegram import TelegramNotifier
     notifier = TelegramNotifier.__new__(TelegramNotifier)
-    ok = MagicMock(); ok.send_message = AsyncMock()
+    ok = MagicMock(); ok.send_message = AsyncMock(return_value=SimpleNamespace(message_id=601, chat=SimpleNamespace(id=-1)))
     notifier.bot = ok
-    assert await notifier.post_notification_reply(-1, 5, "x") is True
+    assert await notifier.post_notification_reply(-1, 5, "x") == 601
     bad = MagicMock(); bad.send_message = AsyncMock(side_effect=RuntimeError("blocked"))
     notifier.bot = bad
     assert await notifier.post_notification_reply(-1, 5, "x") is False
@@ -172,7 +183,7 @@ async def test_stale_processing_row_out_of_attempts_goes_to_failed_visibly(db_se
 async def test_shadow_recommendation_is_not_delivered_and_attempt_not_consumed(db_session, monkeypatch, op, payload):
     n = MagicMock(); n.bot_username = "B"
     n.post_to_channel = AsyncMock(return_value=(-1001, 1)); n.edit_recommendation_card_by_ids = AsyncMock(return_value=True)
-    n.post_notification_reply = AsyncMock(return_value=True)
+    n.post_notification_reply = AsyncMock(return_value=601)
     rec, repo, svc, d = _setup(db_session, monkeypatch, op, n, shadow=True, payload=payload)
     r = await svc._deliver_one(d.id, repo._to_entity(rec))
     assert r["bucket"] == "skipped"

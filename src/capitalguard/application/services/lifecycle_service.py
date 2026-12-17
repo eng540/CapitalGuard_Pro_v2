@@ -5,7 +5,6 @@
 #    1. ✅ All critical fixes from v106.0.0 maintained
 #    2. ✅ Added 'await' to ALL notify_reply calls (from v106)
 #    3. ✅ Fixed _commit_and_dispatch to re-raise exceptions after rollback (from v106)
-#    4. ✅ Added proper error logging in _send_reply (from v106)
 #    5. ✅ Restored validation in update_targets_for_user_async (from v106)
 #    6. ✅ Added exit_price validation in close_recommendation_async (from v106)
 #    7. ✅ Fixed Decimal comparison and actual_close logic in partial_close_async (from v106)
@@ -20,7 +19,7 @@ import inspect
 import json
 from types import SimpleNamespace
 from typing import List, Optional, Dict, Any
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from sqlalchemy import event as _sa_event
 from sqlalchemy.orm import Session
@@ -30,13 +29,16 @@ from sqlalchemy.orm import selectinload
 from capitalguard.infrastructure.db.uow import session_scope
 from capitalguard.infrastructure.db.models import (
     Recommendation, RecommendationEvent, User,
+    PublicationDelivery, PublicationDeliveryOperation, PublicationDeliveryStatus,
     RecommendationStatusEnum, UserTrade,
     ExitStrategyEnum,
     UserTradeStatusEnum, 
     UserTradeEvent
 )
 from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository, user_trade_market
+from capitalguard.infrastructure.market.market_venue import index_market
 from capitalguard.domain.value_objects import close_percent_total_is_valid
+from capitalguard.domain.scalar_crossing import ScalarCrossing, scalar_crossing_fields, scalar_notice_time
 from capitalguard.domain.entities import (
     Recommendation as RecommendationEntity,
 )
@@ -57,6 +59,14 @@ if False:
 logger = logging.getLogger(__name__)
 
 # --- Helper Functions ---
+
+def _scoped_scalar_crossing(rec, crossing: ScalarCrossing | None) -> ScalarCrossing | None:
+    if crossing is not None and crossing.observed_at_utc is not None:
+        symbol = str(getattr(rec.asset, 'value', rec.asset)).upper()
+        if crossing.market != index_market(rec.market) or crossing.symbol != symbol:
+            return ScalarCrossing(missing_reason='SOURCE_SCOPE_MISMATCH')
+    return crossing
+
 def _to_decimal(value: Any, default: Decimal = Decimal('0')) -> Decimal:
     if isinstance(value, Decimal):
         return value if value.is_finite() else default
@@ -370,7 +380,7 @@ class LifecycleService:
         db_session: Session,
         operation: str = "REPLY",
     ):
-        """Queue or send a lifecycle reply with durable idempotency."""
+        """Queue a channel reply; the financial event never waits on Telegram."""
         rec = self.repo.get(db_session, rec_id)
         if rec and "Recommendation:" not in text and "🆔" not in text:
             rec_ref = rec.public_ref or f"REC-{rec.id}"
@@ -383,10 +393,17 @@ class LifecycleService:
         if self.outbox_service:
             digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
             event_key = self._event_key(db_session, rec_id, fallback=f"text:{digest}")
+            # A removed mapping must be a named blocked notice, not a silent drop.
+            # A confirmed CREATE identifies the destination but cannot authorize a send by itself.
+            prior_channels = db_session.query(PublicationDelivery.telegram_channel_id).filter_by(
+                recommendation_id=rec_id, operation=PublicationDeliveryOperation.CREATE.value,
+                status=PublicationDeliveryStatus.SENT.value,
+            ).all()
+            channels = {m.telegram_channel_id for m in msgs} | {channel_id for channel_id, in prior_channels}
             self.outbox_service.enqueue_operation(
                 db_session,
                 rec_id,
-                [m.telegram_channel_id for m in msgs],
+                sorted(channels),
                 operation,
                 event_key,
                 payload={"text": text},
@@ -394,26 +411,9 @@ class LifecycleService:
             db_session.commit()
             return
         
-        # Await direct notifications instead of leaving untracked tasks behind.
-        # The outbox path above remains the preferred durable path in production.
-        await asyncio.gather(
-            *(
-                self._send_reply(m.telegram_channel_id, m.telegram_message_id, text)
-                for m in msgs
-            ),
-            return_exceptions=True,
-        )
-
-    async def _send_reply(self, ch, msg, text):
-        """✅ FIXED: Now logs errors instead of silently ignoring them."""
-        try:
-            if inspect.iscoroutinefunction(self.notifier.post_notification_reply):
-                await self.notifier.post_notification_reply(ch, msg, text)
-            else:
-                loop = asyncio.get_running_loop()
-                await loop.run_in_executor(None, self.notifier.post_notification_reply, ch, msg, text)
-        except Exception as e:
-            logger.error("Failed to send reply to channel %s, message %s (%s)", ch, msg, type(e).__name__)
+        if msgs:
+            # Do not bypass a durable claim when the outbox is missing; the event is independent.
+            logger.error("LIVE_LIFECYCLE_REPLY_OUTBOX_UNAVAILABLE recommendation_id=%s", rec_id)
 
     async def _notify_user_trade_update(self, user_id: int, text: str, session: Optional[Session] = None):
         try:
@@ -711,13 +711,40 @@ class LifecycleService:
         ))
         return actual_close, pnl, partial_event_data
 
+    @staticmethod
+    def _stage_administrative_recommendation_close(session, rec, now, actor, key, ids):
+        from capitalguard.domain.administrative_closure import EVENT, REASON
+
+        event = RecommendationEvent(recommendation_id=rec.id, event_type=EVENT, event_timestamp=now,
+            event_data={'mode': 'ADMINISTRATIVE', 'reason': REASON, 'market_result': False,
+                        'owner_admin_id': actor, 'scope_key': key, 'scope_ids': list(ids),
+                        'prior_status': rec.status.value, 'decision': 'OWNER_DIRECTED_ADMINISTRATIVE_CLOSE'})
+        rec.status = RecommendationStatusEnum.CLOSED
+        rec.closed_at = now
+        rec.open_size_percent = Decimal(0)
+        rec.profit_stop_active = False
+        session.add(event)
+        session.flush()
+        return f'event:{event.id}'
+
+    def administrative_spot(self, ids, *, actor, apply_key=None):
+        from capitalguard.application.services.spot_administrative_closure import administrative_spot
+
+        result = administrative_spot(self, ids, actor=actor, apply_key=apply_key)
+        if result['status'] in ('CLOSED', 'ALREADY_CLOSED') and self.alert_service is not None:
+            try:
+                self.alert_service.schedule_administrative_index_refresh()
+            except Exception as exc:
+                logger.warning('Administrative closure index rebuild scheduling failed: %s', type(exc).__name__)
+        return result
+
     async def close_recommendation_async(self, rec_id: int, user_id: Optional[str], exit_price: Decimal, 
                                          db_session: Optional[Session] = None, reason: str = "MANUAL_CLOSE", 
-                                         rebuild_alerts: bool = True):
+                                         rebuild_alerts: bool = True, *, venue_crossing: ScalarCrossing | None = None):
         """✅ FIXED: Added exit_price validation from v106."""
         if db_session is None:
              with session_scope() as s: 
-                 return await self.close_recommendation_async(rec_id, user_id, exit_price, s, reason, rebuild_alerts)
+                 return await self.close_recommendation_async(rec_id, user_id, exit_price, s, reason, rebuild_alerts, venue_crossing=venue_crossing)
         
         rec = self.repo.get_for_update(db_session, rec_id)
         if not rec: 
@@ -774,8 +801,11 @@ class LifecycleService:
             await self._commit_and_dispatch(db_session, rec, rebuild_alerts=rebuild_alerts)
             return self.repo._to_entity(rec)
 
+        venue_crossing = _scoped_scalar_crossing(rec, venue_crossing)
+        scalar_exit = reason in {"SL_HIT", "PROFIT_STOP_HIT", "TP_HIT", "AUTO_FINAL", "PARTIAL_FINAL", "AUTO_CLOSE_FINAL_TP"}
+        crossing_fields = scalar_crossing_fields(venue_crossing) if venue_crossing is not None or scalar_exit else None
         close_event_data = self._stage_recommendation_close(db_session, rec, exit_price, reason=reason,
-                                                            mode="AUTO" if is_system else "MANUAL")
+                                                            mode="AUTO" if is_system else "MANUAL", evidence=crossing_fields)
         await self._sync_tracked_trades_from_recommendation(
             db_session,
             rec,
@@ -791,7 +821,7 @@ class LifecycleService:
         # ✅ FIXED: Added await (from v106)
         await self.notify_reply(
             rec.id,
-            f"✅ Signal Closed at {_format_price(exit_price)}",
+            f"✅ Signal Closed at {_format_price(exit_price)}" + (f"\n{scalar_notice_time(venue_crossing)}" if crossing_fields else ""),
             db_session,
             operation="CLOSE",
         )
@@ -799,7 +829,7 @@ class LifecycleService:
         return self.repo._to_entity(rec)
 
     async def partial_close_async(self, rec_id: int, user_id: str, close_percent: Decimal, 
-                                  price: Decimal, db_session: Session, triggered_by: str = "MANUAL"):
+                                  price: Decimal, db_session: Session, triggered_by: str = "MANUAL", *, venue_crossing: ScalarCrossing | None = None):
         """✅ FIXED: Corrected Decimal comparison and actual_close logic from v106."""
         rec = self.repo.get_for_update(db_session, rec_id)
         if not rec: 
@@ -820,6 +850,7 @@ class LifecycleService:
             
         actual_close, pnl, partial_event_data = self._stage_recommendation_partial(
             db_session, rec, close_percent, price, mode=triggered_by,
+            evidence=scalar_crossing_fields(_scoped_scalar_crossing(rec, venue_crossing)) if triggered_by == "AUTO" else None,
         )
         await self._sync_tracked_trades_from_recommendation(
             db_session,
@@ -1397,7 +1428,7 @@ class LifecycleService:
                                         event_data={'price': float(price), 'mode': mode, **(evidence or {})},
                                         **({'event_timestamp': event_at} if event_at is not None else {})))
 
-    async def process_tp_hit_event(self, item_id: int, target_index: int, price: Decimal):
+    async def process_tp_hit_event(self, item_id: int, target_index: int, price: Decimal, *, venue_crossing: ScalarCrossing | None = None):
         # Refuse an unusable trigger price before any write: notify_reply commits the TP event and queues
         # the notice, so a later refusal in partial_close_async would leave a recorded hit with no close.
         if price is None or not price.is_finite() or price <= 0:
@@ -1412,12 +1443,13 @@ class LifecycleService:
             if any(e.event_type == event_type for e in (rec_orm.events or [])): 
                 return
             
-            self._stage_recommendation_target(s, rec_orm, target_index, price, "AUTO")
+            venue_crossing = _scoped_scalar_crossing(rec_orm, venue_crossing)
+            self._stage_recommendation_target(s, rec_orm, target_index, price, "AUTO", evidence=scalar_crossing_fields(venue_crossing))
             
             # ✅ FIXED: Added await (from v106)
             await self.notify_reply(
                 rec_orm.id, 
-                f"🎯 Hit TP{target_index} at {_format_price(price)}!", 
+                f"🎯 Hit TP{target_index} at {_format_price(price)}!\n{scalar_notice_time(venue_crossing)}",
                 db_session=s
             )
             s.flush()
@@ -1432,7 +1464,8 @@ class LifecycleService:
             
             if analyst_uid and close_percent > 0:
                 await self.partial_close_async(
-                    rec_orm.id, analyst_uid, close_percent, price, s, triggered_by="AUTO"
+                    rec_orm.id, analyst_uid, close_percent, price, s, triggered_by="AUTO",
+                    **({"venue_crossing": venue_crossing} if venue_crossing is not None else {})
                 )
             
             rec_orm = self.repo.get(s, item_id)
@@ -1444,7 +1477,8 @@ class LifecycleService:
             
             if (should_close or rec_orm.open_size_percent < Decimal('0.1')) and rec_orm.status == RecommendationStatusEnum.ACTIVE:
                  await self.close_recommendation_async(
-                     rec_orm.id, analyst_uid, price, s, "AUTO_FINAL", rebuild_alerts=False
+                     rec_orm.id, analyst_uid, price, s, "AUTO_FINAL", rebuild_alerts=False,
+                     **({"venue_crossing": venue_crossing} if venue_crossing is not None else {})
                  )
             elif close_percent <= 0:
                 await self._commit_and_dispatch(s, rec_orm, rebuild_alerts=False)
@@ -1926,10 +1960,11 @@ class LifecycleService:
                 prior = self._read_ordered_plan_events(rec, revision) if plan_checkpoint is not None else ()
                 if prior is None:
                     return False
+                effect_points = points if plan_checkpoint is not None else recovered.points
                 assessment = find_ordered_entry_plan_effects(
                     plan=plan, series=stored.series, eligible_at_ms=cut['eligible_at_ms'],
                     after=plan_checkpoint.sequence - 1 if plan_checkpoint is not None else cut['prior']['sequence'],
-                    through=window.through, points=points if plan_checkpoint is not None else recovered.points,
+                    through=window.through, points=effect_points,
                     side=rec.side, stop=rec.stop_loss, targets=levels, final_candle=final_candle,
                     prior=prior, checkpoint=plan_checkpoint,
                 )
@@ -1940,7 +1975,8 @@ class LifecycleService:
                     rec.native_entry_progress = {**previous, 'last_unproven_reason': assessment.reason}
                 return False
             if assessment.status == 'PROVED':
-                if not self._stage_ordered_entry_plan_locked(session, rec, revision, assessment.effects):
+                if not self._stage_ordered_entry_plan_locked(session, rec, revision, assessment.effects,
+                                                               effect_points=effect_points):
                     return False
             elif not runtime_plan or assessment.status != 'NO_EFFECT':
                 return False
@@ -2210,7 +2246,7 @@ class LifecycleService:
             prior.append(EntryPlanEffect.from_record(data['plan_effect']))
         return tuple(prior)
 
-    def _stage_ordered_entry_plan_locked(self, session, rec, revision, effects):
+    def _stage_ordered_entry_plan_locked(self, session, rec, revision, effects, *, effect_points=()):
         """Stage one pre-verified effect suffix on the existing recommendation writer.
 
         The caller holds the same recommendation row lock as the other native
@@ -2262,6 +2298,8 @@ class LifecycleService:
             if rec.status != expected or rec.open_size_percent != Decimal(100) - initial.closed_share:
                 return False
             staged = []
+            points_by_position = {point.sequence * 2: point for point in effect_points}
+            epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
             for prefix_end in range(len(initial.events) + 1, len(outcome.events) + 1):
                 event = outcome.events[prefix_end - 1]
                 if event.price >= Decimal('1e12') or event.price != event.price.quantize(Decimal('0.00000001')):
@@ -2281,10 +2319,22 @@ class LifecycleService:
                 detail = {'revision': revision, 'plan_effect': event.as_record(), 'price': str(event.price),
                           'entry_basis': str(state.entry_basis), 'funded_share': str(state.funded_share),
                           'cancelled_entry_legs': list(state.cancelled), **accounting}
+                point = points_by_position.get(event.position)
+                if event.final_candle is not None:
+                    detail['plan_venue_clock'] = {'basis': 'FINAL_CANDLE_END', 'utc': (
+                        epoch + timedelta(milliseconds=event.final_candle.end_ms)).isoformat()}
+                elif point is not None and event.evidence_id == f'{point.series.source}:trade:{point.sequence}':
+                    stamp = point.venue_ts_us
+                    if stamp is None and type(point.venue_ts_ms) is int:
+                        stamp = point.venue_ts_ms * 1000
+                    if type(stamp) is int and stamp > 0:
+                        detail['plan_venue_clock'] = {'basis': 'VENUE_POINT', 'utc': (
+                            epoch + timedelta(microseconds=stamp)).isoformat()}
                 staged.append((event, state, detail))
         except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError):
             return False
         # The complete prefix was valid. Only now stage the existing lifecycle transitions.
+        prior_event_id = max((row.id for row in rec.events), default=0)
         for event, state, detail in staged:
             if event.kind == 'FILL':
                 if rec.status == RecommendationStatusEnum.PENDING:
@@ -2306,6 +2356,16 @@ class LifecycleService:
         if authorized_projection and getattr(self, 'outbox_service', None):
             channels = [msg.telegram_channel_id for msg in self.repo.get_published_messages(session, rec.id)]
             if channels:
+                rows = session.query(RecommendationEvent).filter(
+                    RecommendationEvent.recommendation_id == rec.id,
+                    RecommendationEvent.id > prior_event_id,
+                ).order_by(RecommendationEvent.id).all()
+                for row in rows:
+                    if row.event_type.startswith('TP') and row.event_type.endswith('_HIT'):
+                        # Target and its derived partial/close are one logical target transition.
+                        continue
+                    self.outbox_service.enqueue_operation(session, rec.id, channels, 'REPLY',
+                        f'plan-event:{row.id}', payload={'plan_event_id': row.id})
                 self.outbox_service.enqueue_operation(session, rec.id, channels, 'UPDATE',
                     f'plan:{revision}:{staged[-1][0].position}')
         return True
@@ -2324,12 +2384,13 @@ class LifecycleService:
         session.add(RecommendationEvent(recommendation_id=rec.id, event_type='ACTIVATED', event_data=event_data,
                                         **({'event_timestamp': event_at} if event_at is not None else {})))
 
-    async def process_activation_event(self, item_id: int, activation_price=None, late: bool = False):
+    async def process_activation_event(self, item_id: int, activation_price=None, late: bool = False, *, venue_crossing: ScalarCrossing | None = None):
         with session_scope() as s:
             rec = self.repo.get_for_update(s, item_id)
             if rec is None or rec.status != RecommendationStatusEnum.PENDING or getattr(rec, 'native_order_kind', None) is not None:
                 return
-            event_data = {"mode": "AUTO"}
+            venue_crossing = _scoped_scalar_crossing(rec, venue_crossing)
+            event_data = {"mode": "AUTO", **scalar_crossing_fields(venue_crossing)}
             if activation_price is not None:
                 rec.entry_activation_price = _to_decimal(activation_price)
                 rec.entry_activation_late = bool(late)
@@ -2340,7 +2401,7 @@ class LifecycleService:
             _alerts = getattr(self, "alert_service", None)
             if _alerts:
                 _alerts.reseed_engine_state_for_recommendation(rec)
-            await self.notify_reply(rec.id, "▶️ ACTIVE!", db_session=s)
+            await self.notify_reply(rec.id, f"▶️ ACTIVE!\n{scalar_notice_time(venue_crossing)}", db_session=s)
             await self._commit_and_dispatch(s, rec, rebuild_alerts=True)
 
     @staticmethod

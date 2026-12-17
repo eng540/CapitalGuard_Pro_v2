@@ -8,11 +8,12 @@ import asyncio
 from typing import Optional, Union, Tuple, Dict, Any
 from telegram import Bot, InlineKeyboardMarkup
 from telegram.constants import ParseMode
-from telegram.error import Forbidden, RetryAfter, TimedOut, NetworkError
+from telegram.error import BadRequest, Forbidden, RetryAfter, TimedOut, NetworkError
 from telegram.request import HTTPXRequest
 
 from capitalguard.config import settings
 from capitalguard.domain.entities import Recommendation, RecommendationStatus
+from capitalguard.domain.ports import NotificationReplyAnchorUnavailable
 from capitalguard.interfaces.telegram.ui_texts import build_trade_card_text
 from capitalguard.application.services.plan_source_access import carries_plan
 from capitalguard.interfaces.telegram.keyboards import public_channel_keyboard
@@ -177,8 +178,8 @@ class TelegramNotifier:
             
         return await self._edit_text(channel_id, message_id, text, keyboard)
 
-    async def post_notification_reply(self, chat_id: int, message_id: int, text: str, *, require_reply: bool = False) -> bool:
-        """Reconciliation requires the original attachment; ordinary replies keep their fallback."""
+    async def post_notification_reply(self, chat_id: int, message_id: int, text: str, *, require_reply: bool = False) -> int | bool:
+        """Return the actual Telegram reply ID, not the original anchor or a bool ACK."""
         from telegram import ReplyParameters
 
         if require_reply and (type(message_id) is not int or message_id <= 0):
@@ -186,9 +187,17 @@ class TelegramNotifier:
         options = ({'reply_parameters': ReplyParameters(message_id=message_id, allow_sending_without_reply=False)}
                    if require_reply else {'reply_to_message_id': message_id, 'allow_sending_without_reply': True})
         try:
-            await self.bot.send_message(chat_id=chat_id, text=text, parse_mode=ParseMode.HTML, **options)
-            return True
+            sent = await self.bot.send_message(chat_id=chat_id, text=text, parse_mode=ParseMode.HTML, **options)
+            reply_id = getattr(sent, 'message_id', None)
+            same_chat = getattr(getattr(sent, 'chat', None), 'id', None) == chat_id
+            return reply_id if same_chat and type(reply_id) is int and reply_id > 0 and reply_id != message_id else False
         except Exception as e:
+            # Only an explicit Telegram rejection proves the anchor is unavailable.
+            # Timeouts and other ambiguous transport outcomes remain unconfirmed.
+            if require_reply and isinstance(e, BadRequest) and str(e).casefold() in {
+                "message to be replied not found", "reply message not found", "replied message not found",
+            }:
+                raise NotificationReplyAnchorUnavailable() from None
             log.error("Reply failed %s/%s (%s)", chat_id, message_id, type(e).__name__)
             return False
 # --- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE ---

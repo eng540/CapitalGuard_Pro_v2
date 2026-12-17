@@ -156,3 +156,18 @@ async def test_bound_confirm_creates_once_and_expired_token_still_replays(db_ses
     replay = await command.confirm_analyst_recommendation(db_session, **kwargs)
     assert replay == first  # the stored command response replays verbatim, no new write
     assert db_session.query(Recommendation).count() == 1
+
+
+def test_limit_preview_exposes_exact_signed_expiry_and_expected_start(monkeypatch):
+    from types import SimpleNamespace
+    from capitalguard.domain import preview_binding
+
+    monkeypatch.setattr(preview_binding, 'time', SimpleNamespace(time=lambda: NOW))
+    payload = _payload()
+    card = {'order_type': 'LIMIT', 'mode': 'PREVIEW', 'entry': '100'}
+    signed = preview_binding.bind_analyst_preview(settings.API_KEY, 42, payload, card)
+    claims = verify_preview_token(settings.API_KEY, signed['preview_token'], 42,
+                                  recommendation_content_hash(payload), now=NOW)
+    assert signed['preview']['initial_lifecycle_status'] == 'PENDING'
+    assert signed['preview']['preview_expires_at'] == datetime.fromtimestamp(claims['exp'], timezone.utc).isoformat()
+    assert signed['preview']['mode'] == 'PREVIEW' and 'initial_lifecycle_status' not in card

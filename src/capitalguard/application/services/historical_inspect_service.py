@@ -261,6 +261,13 @@ def ops_counters(session) -> str:
             HistoricalForwardReceipt.validation_status == status).first()
         return f"{status}: {n or 0} أقدم={oldest.isoformat() if oldest else '-'}"
 
+    from capitalguard.application.services.publication_outbox_service import LIVE_ANCHOR_BLOCKED, LIVE_SEND_UNCONFIRMED
+    live_errors = (LIVE_ANCHOR_BLOCKED, LIVE_SEND_UNCONFIRMED)
+    live_failures = dict(session.query(PublicationDelivery.last_error, func.count(PublicationDelivery.id)).filter(
+        PublicationDelivery.status == 'FAILED', PublicationDelivery.last_error.in_(live_errors),
+    ).group_by(PublicationDelivery.last_error).all())
+    live_line = "live_lifecycle_notices: " + " | ".join(f"{code}={live_failures.get(code, 0)}" for code in live_errors)
+
     auto_after_defer = session.query(func.count(HistoricalForwardReceipt.id)).filter(
         HistoricalForwardReceipt.validation_status == "INGESTED",
         cast(HistoricalForwardReceipt.metadata_json, String).like('%"auto_ingested_after_defer": true%'),
@@ -282,6 +289,7 @@ def ops_counters(session) -> str:
     return "\n".join(
         [modes, "ai_retry_jobs: " + " | ".join(_by_status(AiRetryJob, AiRetryJob.updated_at)),
          "publication_deliveries: " + " | ".join(_by_status(PublicationDelivery, PublicationDelivery.updated_at)),
+         live_line,
          "ai_retry مفتوحة:" + ("\n" + "\n".join(open_lines) if open_lines else " لا شيء"),
          f"صفقات مغلقة: {closed or 0} ، منها بسعر إغلاق وPnL فارغ/صفر: {zero or 0}",
          "إيصالات مؤجلة/مستنفدة: " + _state_line("AWAITING_AI_READ") + " | " + _state_line("AI_READ_EXHAUSTED")

@@ -39,6 +39,7 @@ BUCKET_EXPIRED_BEFORE_ENTRY = "expired_before_entry"
 BUCKET_CANCELLED = "cancelled"
 BUCKET_MEASUREMENT_FAILED = "measurement_failed"
 BUCKET_CLOSED_MANUAL = "closed_manual"  # any recorded close that is neither SL_HIT nor all-targets
+BUCKET_ADMINISTRATIVE = "administratively_closed"
 BUCKET_OTHER = "other_unclassified"
 
 LIFECYCLE_BUCKETS = (
@@ -50,6 +51,7 @@ LIFECYCLE_BUCKETS = (
     BUCKET_CANCELLED,
     BUCKET_MEASUREMENT_FAILED,
     BUCKET_CLOSED_MANUAL,
+    BUCKET_ADMINISTRATIVE,
     BUCKET_OTHER,
 )
 
@@ -136,6 +138,9 @@ def classify_record(record: Any) -> str:
         return BUCKET_PENDING
     if status == "ACTIVE":
         return BUCKET_ACTIVE
+    from capitalguard.domain.administrative_closure import is_administratively_closed
+    if is_administratively_closed(record):
+        return BUCKET_ADMINISTRATIVE
     # CLOSED: classify by the recorded terminal evidence only.
     activated = any(
         str(getattr(e, "event_type", "") or "").upper() == _ACTIVATED for e in _events_of(record)
@@ -329,6 +334,9 @@ def _build_contract(
         "target_hits": {"hit": target_hits, "of": target_total, "unjudgeable": target_unjudgeable,
                         "basis": "ACTIVATED_RECORDS", "unit": "TARGETS_OF_ACTIVATED_RECORDS"},
     }
+    excluded_admin = buckets.get(BUCKET_ADMINISTRATIVE, 0)
+    if excluded_admin:
+        outcome["denominator"] = {"count": measurable["count"], "excluded": {BUCKET_ADMINISTRATIVE: excluded_admin}}
     if ratios_eligible and measurable["count"]:
         # Win rate over measurable closed only, with its denominator declared next to it.
         outcome["measurable"]["win_rate_pct"] = round(100.0 * measurable["win"] / measurable["count"], 2)
@@ -344,6 +352,11 @@ def _build_contract(
         # cannot be computed; the reason is named instead of showing a partial R.
         r_block = {"availability": "NOT_ELIGIBLE", "reason": "RISK_SERIES_NOT_STORED"}
 
+    if excluded_admin:
+        r_block["denominator_exclusions"] = {BUCKET_ADMINISTRATIVE: excluded_admin}
+    # Preserve existing zero-count response shape for consumers of the fixed buckets.
+    if not excluded_admin:
+        buckets.pop(BUCKET_ADMINISTRATIVE, None)
     return {
         "contract": "summary_c_v1",
         "scope": dict(scope),

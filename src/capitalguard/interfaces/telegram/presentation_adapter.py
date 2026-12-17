@@ -689,6 +689,7 @@ _C_BUCKET_AR = {
     "closed_targets": "أُغلقت بالأهداف",
     "closed_stop": "أُغلقت بالوقف",
     "closed_manual": "إغلاق يدوي/آخر",
+    "administratively_closed": "إغلاق إداري بلا نتيجة سوق، مستبعد من مقام الفوز والخسارة وR",
     "expired_before_entry": "انتهت قبل الدخول",
     "pending": "تنتظر نتيجة",
     "active": "نشطة",
@@ -815,6 +816,8 @@ def _c_contract_lines(contract: Mapping[str, Any]) -> list[str]:
     if r_block.get("availability") != "MEASURED":
         reason_ar = _C_R_REASON_AR.get(str(r_block.get("reason") or ""), str(r_block.get("reason") or "غير مؤهل"))
         lines.append(f"R الإجمالي: غير مؤهل — {reason_ar}")
+    if r_block.get('denominator_exclusions'):
+        lines.append('خارج مقام R: ' + ' · '.join(f"{_C_BUCKET_AR.get(k, _text(k))}: {_text(n)}" for k, n in r_block['denominator_exclusions'].items()))
     return lines
 
 

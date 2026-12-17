@@ -60,6 +60,9 @@ async def tradingview_webhook(
         log.warning("Invalid TradingView secret received.")
         raise HTTPException(status_code=401, detail="Invalid TradingView secret")
 
+    if payload.order_type.strip().upper() == "MARKET":
+        raise HTTPException(status_code=400, detail="TradingView MARKET requires a signed analyst preview and is not accepted by this webhook. Use LIMIT for a declared entry.")
+
     log.info(f"Received TradingView signal for {payload.symbol}")
 
     try:

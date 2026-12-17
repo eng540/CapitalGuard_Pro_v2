@@ -154,6 +154,10 @@ def recommendation_recorded_result(rec: Any) -> dict:
     - a plain legacy row (no partial events): its stored value/basis (UserTrade columns), or None so
       the model derives it in Core from entry/exit with the declared LEGACY_LAST_EXIT basis.
     """
+    from capitalguard.domain.administrative_closure import EXCLUSION, is_administratively_closed
+    if is_administratively_closed(rec):
+        return {"value": None, "basis": None, "derive_allowed": False, "reason": EXCLUSION}
+
     from decimal import Decimal
     from capitalguard.application.services.position_returns import (
         _d, _is_partial, exits_from_events, position_result, recorded_recommendation_result)

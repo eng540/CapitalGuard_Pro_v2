@@ -151,6 +151,38 @@ def test_existing_writer_canonical_saved_events_survive_reload(plan_pg_session, 
     db.rollback()
 
 
+
+def test_plan_event_reload_is_stable_when_database_reverses_unordered_reads():
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import Session
+    from capitalguard.infrastructure.db.models import Recommendation, RecommendationEvent
+    from capitalguard.infrastructure.db.models.base import Base
+
+    engine = create_engine('sqlite://')
+    try:
+        Base.metadata.create_all(engine)
+        with Session(engine) as writer:
+            _, rec_id, _ = _accepted_plan(writer, 'BTCUSDT')
+            created = writer.query(RecommendationEvent).filter_by(recommendation_id=rec_id).one()
+            # Pin both persistence times to a tie, as can happen with database clock precision.
+            activated = RecommendationEvent(recommendation_id=rec_id, event_type='ACTIVATED',
+                                            event_data={}, event_timestamp=created.event_timestamp)
+            writer.add(activated)
+            writer.flush()
+            ordered_ids = [created.id, activated.id]
+            writer.commit()
+
+        with Session(engine) as reader:
+            # This changes planner scan order for unordered queries only; ORM SQL is not mocked.
+            reader.execute(text('PRAGMA reverse_unordered_selects = ON'))
+            assert reader.execute(text('PRAGMA reverse_unordered_selects')).scalar_one() == 1
+            events = reader.get(Recommendation, rec_id).events
+            assert [ev.event_type for ev in events] == ['CREATED_PENDING', 'ACTIVATED']
+            assert [ev.id for ev in events] == ordered_ids
+    finally:
+        engine.dispose()
+
+
 def _evidence(prices, times=None, **kwargs):
     from capitalguard.application.services.native_stage_b_evidence import find_ordered_entry_plan_effects
     from capitalguard.application.services.native_stage_b_recovery import StageBPoint, StageBSeries

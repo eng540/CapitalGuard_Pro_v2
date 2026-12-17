@@ -1,3 +1,5 @@
+import { CoreAnalystConfirmRejected } from "./analyst-confirm-rejection";
+import { CoreAnalystPreviewRejected } from "./analyst-preview-rejection";
 import type { HistoricalCorrectionEntry } from "@shared/web-intake";
 import { INTAKE_JSON_BYTES } from "./_core/resource-limits";
 const HEALTH_TIMEOUT_MS = 10_000;
@@ -135,9 +137,9 @@ export type CoreHistoricalIntakeResponse = { ok: true; batch: CoreHistoricalInta
 export type CoreHistoricalIntakeListResponse = { ok: true; batches: CoreHistoricalIntakeBatch[] };
 export type CoreHistoricalCorrectionFields = { asset?: string; side?: "LONG" | "SHORT"; market?: string; order_type?: string; entry?: string | number; stop_loss?: string | number; targets?: Array<{ price: string | number; percentage?: string | number }> };
 export type CoreHistoricalIntakeReportResponse = { ok: true; report: { batch_id: number; batch_ref: string; status: string; source_kind: string; counts: Record<string, number | string>; readiness: Record<string, boolean>; signals: Array<Record<string, unknown>>; next_action: string } };
-export type CoreAnalystRecommendationInput = { actorTelegramId: number; asset: string; side: "LONG" | "SHORT"; market: string; orderType: "LIMIT" | "MARKET" | "STOP_MARKET"; entry: number; stopLoss: number; targetsRaw: string; notes?: string; leverage?: string; channelIds: number[]; reviewedMarketEntry?: string };
-export type CoreAnalystRecommendationPreview = { schema_version: number; mode: "PREVIEW"; preview_token: string; attempt_ref: string; asset: string; side: "LONG" | "SHORT"; market: string; order_type: "LIMIT" | "MARKET" | "STOP_MARKET"; entry: string; stop_loss: string; targets: Array<{ price: string; close_percent: number }>; live_price: string | null; leverage_x: number | null; notes: string; publication: { state: "NOT_QUEUED"; eligible_channel_count: number; channels: Array<{ id: number; title: string }> } };
-export type CoreAnalystRecommendationConfirmation = { ok: true; entity_type: "RECOMMENDATION"; public_ref: string; publication: { state: "SAVED" | "QUEUED"; queued_delivery_count: number }; replayed: boolean };
+export type CoreAnalystRecommendationInput = { actorTelegramId: number; asset: string; side: "LONG" | "SHORT"; market: string; orderType: "LIMIT" | "MARKET" | "STOP_MARKET"; entry: number; stopLoss: number; targetsRaw: string; notes?: string; leverage?: string; channelIds: number[]; reviewedMarketEntry?: string; marketEntryBand?: { min: string; max: string } };
+export type CoreAnalystRecommendationPreview = { schema_version: number; mode: "PREVIEW"; preview_expires_at?: string; initial_lifecycle_status?: "PENDING"; market_entry_band?: { min: string; max: string }; market_review_expires_at?: string; market_entry_band_width_pct?: string; preview_token: string; attempt_ref: string; asset: string; side: "LONG" | "SHORT"; market: string; order_type: "LIMIT" | "MARKET" | "STOP_MARKET"; entry: string; stop_loss: string; targets: Array<{ price: string; close_percent: number }>; live_price: string | null; leverage_x: number | null; notes: string; publication: { state: "NOT_QUEUED"; eligible_channel_count: number; channels: Array<{ id: number; title: string }> } };
+export type CoreAnalystRecommendationConfirmation = { ok: true; entity_type: "RECOMMENDATION"; public_ref: string; publication: { state: "SAVED" | "QUEUED"; queued_delivery_count: number }; market_confirmation?: {reviewed_entry: string; venue_price: string; delta_from_reviewed_entry: string; venue_observed_at: string}; replayed: boolean };
 export type CoreAnalystPublicationChannel = { id: number; title: string; username: string | null };
 export type CoreAnalystPublicationStatus = {
   schema_version: string;
@@ -272,30 +274,61 @@ export async function coreGetTraderReadModel(telegramId: number, fetchImpl: type
   return payload as CoreTraderReadModel;
 }
 
-async function coreCommand(path: string, payload: Record<string, unknown>, fetchImpl: typeof fetch = fetch, env = process.env, maxBodyBytes?: number) {
+async function coreCommandResponse(path: string, payload: Record<string, unknown>, fetchImpl: typeof fetch = fetch, env = process.env, maxBodyBytes?: number) {
   const body = JSON.stringify(payload);
   if (maxBodyBytes !== undefined && Buffer.byteLength(body) > maxBodyBytes) {
     throw new Error("حجم الدفعة أكبر من الحد المسموح. أرسل دفعة أصغر.");
   }
-  const result = await coreReadOnlyFetch(path, {
+  return coreReadOnlyFetch(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body,
   }, fetchImpl, env);
-  if (result && typeof result === "object" && (result as { error?: { code?: string } }).error?.code === "MARKET_REVIEW_CHANGED") {
-    throw new Error("MARKET_REVIEW_CHANGED");
-  }
+}
+
+function requireCoreCommandSuccess(result: unknown) {
+  const code = result && typeof result === "object" ? (result as { error?: { code?: string } }).error?.code : undefined;
+  if (code === "MARKET_REVIEW_CHANGED" || code === "MARKET_PREVIEW_ALREADY_USED") throw new Error(code);
   if (!result || typeof result !== "object" || (result as { ok?: unknown }).ok !== true) throw new Error("CAPITALGUARD_CORE_COMMAND_INVALID");
   return result as Record<string, unknown>;
 }
 
+async function coreCommand(path: string, payload: Record<string, unknown>, fetchImpl: typeof fetch = fetch, env = process.env, maxBodyBytes?: number) {
+  return requireCoreCommandSuccess(await coreCommandResponse(path, payload, fetchImpl, env, maxBodyBytes));
+}
+
+function previewRejection(result: unknown): CoreAnalystPreviewRejected["reason"] | undefined {
+  if (!result || typeof result !== "object") return;
+  const envelope = result as { ok?: unknown; error?: { code?: unknown; message?: unknown } };
+  if (envelope.ok !== false) return;
+  if (envelope.error?.code === "INVALID_TARGETS") return "INVALID_TARGETS";
+  if (envelope.error?.code !== "VALIDATION_ERROR") return;
+  // Core's preview route only returns a public validation envelope here. Translate
+  // known static reasons; never expose free-form upstream text to the client.
+  switch (envelope.error.message) {
+    case "Signed entry must be strictly inside the approved MARKET band.":
+      return "MARKET_PREVIEW_OUTSIDE_BAND";
+    case "A fresh venue-timed price is required. Refresh the form price.":
+      return "MARKET_PREVIEW_QUOTE_STALE";
+    case "An approved MARKET entry band is required.":
+    case "invalid MARKET entry band":
+    case "The MARKET entry band must be strictly between the stop and first target.":
+      return "MARKET_PREVIEW_INVALID_BAND";
+    default:
+      return "VALIDATION_ERROR";
+  }
+}
+
 function analystRecommendationPayload(input: CoreAnalystRecommendationInput) {
   if (!Number.isSafeInteger(input.actorTelegramId) || input.actorTelegramId <= 0) throw new Error("CAPITALGUARD_TMA_TELEGRAM_ID_REQUIRED");
-  return { actor_telegram_id: input.actorTelegramId, asset: input.asset, side: input.side, market: input.market, order_type: input.orderType, entry: input.entry, stop_loss: input.stopLoss, targets_raw: input.targetsRaw, notes: input.notes, ...(input.leverage ? { leverage: input.leverage } : {}), channel_ids: input.channelIds, ...(input.reviewedMarketEntry ? { reviewed_market_entry: input.reviewedMarketEntry } : {}) };
+  return { actor_telegram_id: input.actorTelegramId, asset: input.asset, side: input.side, market: input.market, order_type: input.orderType, entry: input.entry, stop_loss: input.stopLoss, targets_raw: input.targetsRaw, notes: input.notes, ...(input.leverage ? { leverage: input.leverage } : {}), channel_ids: input.channelIds, ...(input.marketEntryBand ? { market_entry_band: input.marketEntryBand } : {}), ...(input.reviewedMarketEntry ? { reviewed_market_entry: input.reviewedMarketEntry } : {}) };
 }
 
 export async function corePreviewAnalystRecommendation(input: CoreAnalystRecommendationInput, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CoreAnalystRecommendationPreview> {
-  const result = await coreCommand("/api/webapp/recommendations/preview", analystRecommendationPayload(input), fetchImpl, env);
+  const envelope = await coreCommandResponse("/api/webapp/recommendations/preview", analystRecommendationPayload(input), fetchImpl, env);
+  const rejection = previewRejection(envelope);
+  if (rejection) throw new CoreAnalystPreviewRejected(rejection);
+  const result = requireCoreCommandSuccess(envelope);
   const preview = result.preview;
   if (!preview || typeof preview !== "object" || (preview as { mode?: unknown }).mode !== "PREVIEW") throw new Error("CAPITALGUARD_CORE_ANALYST_PREVIEW_INVALID");
   if (typeof result.preview_token !== "string" || !result.preview_token) throw new Error("CAPITALGUARD_CORE_ANALYST_PREVIEW_INVALID");
@@ -335,7 +368,11 @@ export async function coreReadRecommendationAttempt(actorTelegramId: number, att
 }
 
 export async function coreConfirmAnalystRecommendation(input: CoreAnalystRecommendationInput & { previewToken: string }, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CoreAnalystRecommendationConfirmation> {
-  const result = await coreCommand("/api/webapp/recommendations/confirm", { ...analystRecommendationPayload(input), preview_token: input.previewToken }, fetchImpl, env);
+  const envelope = await coreCommandResponse("/api/webapp/recommendations/confirm", { ...analystRecommendationPayload(input), preview_token: input.previewToken }, fetchImpl, env);
+  // An in-progress attempt or an unrecognized failure is not a definitive refusal.
+  const rejection = CoreAnalystConfirmRejected.fromResponse(envelope);
+  if (rejection) throw rejection;
+  const result = requireCoreCommandSuccess(envelope);
   if (result.entity_type !== "RECOMMENDATION" || typeof result.public_ref !== "string" || !result.publication) throw new Error("CAPITALGUARD_CORE_ANALYST_CONFIRM_INVALID");
   return result as unknown as CoreAnalystRecommendationConfirmation;
 }

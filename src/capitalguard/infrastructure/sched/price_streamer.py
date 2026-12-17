@@ -507,6 +507,7 @@ class PriceStreamer:
             "window":   payload.get("window"),
             "agg_id":   payload.get("agg_id"),
             "replay":   bool(payload.get("replay")),
+            "scalar_source_market": source_market if payload.get("market", FUTURES) == source_market else None,
             "enq_mono": time.monotonic(),  # diagnostic: lets the router measure its own lag
         })
 

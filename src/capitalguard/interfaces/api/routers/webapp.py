@@ -22,6 +22,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select, text
 
+from capitalguard.domain.scalar_crossing import scalar_event_clock
 from capitalguard.config import get_r5_observation_status, settings
 from capitalguard.interfaces.api.workspace_worker import (
     WorkspaceReadBusy, run_historical_outcome_db_read, run_workspace_db_read, workspace_db_command, workspace_db_read,
@@ -47,7 +48,7 @@ from capitalguard.application.services.historical_web_intake_service import Hist
 from capitalguard.application.services.historical_trust_release_service import HistoricalTrustReleaseService
 from capitalguard.application.services.creation_service import RecommendationValidationError
 from capitalguard.application.services.web_venue_quote import resolve_web_venue_quote
-from capitalguard.application.services.web_command_service import WebCommandError, WebCommandService, WebConfirmationPending, WebMarketReviewChanged
+from capitalguard.application.services.web_command_service import WebCommandError, WebCommandService, WebConfirmationPending, WebMarketPreviewAlreadyUsed, WebMarketReviewChanged
 from capitalguard.interfaces.telegram.helpers import _to_decimal
 from capitalguard.domain.entities import UserType
 from capitalguard.domain.financial_metrics import price_return_pct, effective_entry
@@ -74,6 +75,11 @@ TRADER_RECOMMENDATION_SCHEMA_VERSION = "2026-08-21.2"
 ANALYST_ASSET_SYMBOLS = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT")
 
 # --- Models ---
+class MarketEntryBand(BaseModel):
+    min: str = Field(pattern=r"^[0-9]{1,24}(?:\.[0-9]{1,24})?$")
+    max: str = Field(pattern=r"^[0-9]{1,24}(?:\.[0-9]{1,24})?$")
+
+
 class WebAppSignal(BaseModel):
     initData: Optional[str] = None
     actor_telegram_id: Optional[int] = None
@@ -83,6 +89,7 @@ class WebAppSignal(BaseModel):
     order_type: str
     entry: float
     reviewed_market_entry: str | None = None
+    market_entry_band: MarketEntryBand | None = None
     stop_loss: float
     targets_raw: str
     notes: Optional[str] = None
@@ -687,6 +694,7 @@ async def preview_recommendation_webapp(payload: WebAppSignal, request: Request)
         if not service:
             return {"ok": False, "error": {"code": "SERVICE_UNAVAILABLE", "message": "Recommendation service unavailable"}}
         targets = _submitted_web_targets(payload.targets_raw)
+        band = getattr(payload, "market_entry_band", None)
         if not targets:
             return {"ok": False, "error": {"code": "INVALID_TARGETS", "message": "At least one valid target is required"}}
         with session_scope() as session:
@@ -704,16 +712,12 @@ async def preview_recommendation_webapp(payload: WebAppSignal, request: Request)
                 **({"leverage_x": _lx} if (_lx := _web_leverage_x(payload)) is not None else {}),
                 target_channel_ids={int(channel_id) for channel_id in (payload.channel_ids or [])},
                 explicit_channel_selection=True,
+                **({"market_entry_band": band.model_dump()} if band else {}),
             )
         # W4: the confirmation will have to prove it matches THIS previewed content.
-        from capitalguard.domain.preview_binding import issue_preview_token, preview_attempt_ref, recommendation_content_hash
-        content_hash = recommendation_content_hash(
-            _web_recommendation_from_payload(payload),
-            preview["entry"] if preview["order_type"] == "MARKET" else None,
-        )
-        preview_token = issue_preview_token((settings.API_KEY or settings.TELEGRAM_BOT_TOKEN), actor_telegram_id, content_hash)
-        return {"ok": True, "preview": preview, "preview_token": preview_token,
-                "attempt_ref": preview_attempt_ref(actor_telegram_id, content_hash)}
+        from capitalguard.domain.preview_binding import bind_analyst_preview
+        return {"ok": True, **bind_analyst_preview(settings.API_KEY or settings.TELEGRAM_BOT_TOKEN,
+                                                 actor_telegram_id, _web_recommendation_from_payload(payload), preview)}
     except HTTPException:
         raise
     except (KeyError, ValueError, RuntimeError) as exc:
@@ -762,6 +766,8 @@ async def confirm_recommendation_webapp(payload: AnalystRecommendationConfirm, r
         raise
     except WebMarketReviewChanged as exc:
         return {"ok": False, "error": {"code": "MARKET_REVIEW_CHANGED", "message": str(exc)}}
+    except WebMarketPreviewAlreadyUsed as exc:
+        return {"ok": False, "error": {"code": "MARKET_PREVIEW_ALREADY_USED", "message": str(exc)}}
     except WebConfirmationPending as exc:
         return {"ok": False, "error": {"code": "CONFIRMATION_PENDING", "message": str(exc)}}
     except WebCommandError as exc:
@@ -796,6 +802,7 @@ def _web_leverage_x(payload) -> Optional[int]:
 def _web_recommendation_from_payload(payload: WebAppSignal) -> dict:
     """Convert either Web create payload into the one canonical command payload."""
     targets = _submitted_web_targets(payload.targets_raw)
+    band = getattr(payload, "market_entry_band", None)
     return {
         "asset": payload.asset,
         "side": payload.side,
@@ -805,6 +812,7 @@ def _web_recommendation_from_payload(payload: WebAppSignal) -> dict:
         "stop_loss": Decimal(str(payload.stop_loss)),
         "targets": targets,
         "notes": (payload.notes or '').strip(),
+        **({"market_entry_band": band.model_dump()} if band else {}),
         **({"leverage_x": _lx} if (_lx := _web_leverage_x(payload)) is not None else {}),
         "target_channel_ids": {
             int(channel_id) for channel_id in (payload.channel_ids or [])
@@ -2001,6 +2009,10 @@ async def get_signal_details(rec_id: int, request: Request):
 
         # A target is recorded as hit only by its persisted lifecycle event.
         hit_events = {e.event_type for e in rec.events}
+        from capitalguard.domain.administrative_closure import EVENT, EXCLUSION, REASON, STATE, is_administratively_closed
+        administrative = is_administratively_closed(rec)
+        if administrative:
+            pnl = None  # never let a subsequent quote imply a market result for a non-market closure
         targets_ui = []
         for i, t in enumerate(rec.targets.values, 1):
             t_price = _to_decimal(t.price.value)
@@ -2017,7 +2029,16 @@ async def get_signal_details(rec_id: int, request: Request):
             desc = e.event_type.replace("_", " ").title()
             if e.event_data and "price" in e.event_data:
                 desc += f" @ {e.event_data['price']}"
-            timeline.append({"time": ts_str, "description": desc})
+            event = {"time": ts_str, "description": desc}
+            crossing = scalar_event_clock(e.event_type, e.event_data or {})
+            if crossing is not None:
+                recorded_at = e.event_timestamp
+                recorded_utc = recorded_at.astimezone(timezone.utc).isoformat() if recorded_at and recorded_at.utcoffset() is not None else None
+                event.update({"time_basis": "PERSISTENCE", "recorded_at_utc": recorded_utc, "venue_crossing": crossing})
+            if e.event_type == EVENT:
+                event.update({"description": "Administrative closure: previous Spot feed outage (no market result)",
+                              "time_basis": "PERSISTENCE", "recorded_at_utc": e.event_timestamp.isoformat()})
+            timeline.append(event)
 
         # Construct Response
         signal_data = {
@@ -2029,11 +2050,14 @@ async def get_signal_details(rec_id: int, request: Request):
             "live_price": live_price,
             "pnl": float(pnl) if pnl is not None else None,
             "leverage": _display_leverage(rec),
-            "status": rec.status.value,
+            "status": STATE if administrative else rec.status.value,
             "targets": targets_ui,
             "events": timeline[-5:] # Last 5 events
         }
 
+        if administrative:
+            signal_data["administrative_close"] = {"reason": REASON, "exit_price": None, "market_result": False,
+                                                    "denominator_exclusion": EXCLUSION}
         return {"ok": True, "signal": signal_data}
 
     except Exception as e:

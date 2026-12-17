@@ -108,6 +108,7 @@ async def test_preview_uses_core_market_price_and_rejects_invalid_financial_shap
     from capitalguard.infrastructure.market.card_quotes import CardObservedQuote
     service.alert_service = SimpleNamespace(observed_card_quote=lambda *_:CardObservedQuote(
         'BTCUSDT','Futures','BINANCE_WS',Decimal('102.5'),datetime.now(timezone.utc)))
+    market_payload["market_entry_band"] = {"min": "100", "max": "104"}
     preview = await service.preview_recommendation_async(str(analyst.telegram_user_id), db_session, **market_payload)
     assert preview["entry"] == "102.5"
     assert preview["live_price"] == "102.5"
