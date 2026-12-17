@@ -142,3 +142,24 @@ async def test_direct_paste_uses_shared_authoring_or_explicit_audit(monkeypatch,
     await ut.reply_if_unhandled(update,ctx)
     if creates: stage.assert_awaited_once_with(message,ctx,draft); history.assert_not_awaited()
     else: stage.assert_not_awaited(); reader.assert_not_awaited(); history.assert_awaited_once_with(update,ctx)
+
+
+@pytest.mark.asyncio
+async def test_number_only_entry_text_keeps_limit_through_staged_draft_and_core_preview(registry, monkeypatch):
+    from capitalguard.interfaces.telegram import text_signal_handler as tsh
+    db=registry(); actor,channel=_analyst(db); service,announced=_service(monkeypatch)
+    service.price_service.get_cached_price=AsyncMock(return_value=Decimal('105'))
+    monkeypatch.setattr(tsh,'read_signal_text',AsyncMock(return_value=SimpleNamespace(stage=True,data={
+        'asset':'BTCUSDT','side':'LONG','entry':'104','stop_loss':'99','targets':[{'price':'110','close_percent':100}],
+        'order_type':'MARKET', # Reader guesses do not override the message or chosen order type.
+    })))
+    view=await tsh.build_preview_from_text('BTCUSDT LONG\nMarket: Futures\nEntry: 104\nStop: 99\nTP1: 110@100', actor.id, 11, datetime.now(timezone.utc))
+    assert view['order_type']=='LIMIT' and 'اقتُرح LIMIT' in tsh.render_preview_card(view)
+    draft=tsh.seed_draft_from_preview(view)
+    card=await service.preview_recommendation_async(str(actor.telegram_user_id),db,explicit_channel_selection=True,
+        asset=draft['asset'],market=draft['market'],side=draft['side'],order_type=draft['order_type'],entry=Decimal(draft['entry']),
+        stop_loss=Decimal(draft['stop_loss']),targets=[{'price':Decimal('110'),'close_percent':Decimal('100')}],
+        target_channel_ids={channel.telegram_channel_id})
+    assert card['order_type']=='LIMIT' and Decimal(str(card['entry']))==Decimal('104')
+    assert db.query(Recommendation).count()==0
+    announced.assert_not_awaited()

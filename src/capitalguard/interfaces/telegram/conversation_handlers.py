@@ -418,7 +418,7 @@ async def method_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE, db_s
     if choice == "text":
         prompt = (
             "📝 <b>إنشاء توصية من نص</b>\n\n"
-            "أرسل نص توصيتك الجديدة. ستحصل على معاينة قابلة للتعديل وتختار القنوات قبل الاعتماد والنشر."
+            "لإنشاء توصية جديدة الآن، أرسل النص. ستحصل على معاينة قابلة للتعديل وتختار القنوات قبل الاعتماد والنشر."
         )
         await safe_edit_message(query, text=prompt)
         return AWAIT_SIGNAL_TEXT
