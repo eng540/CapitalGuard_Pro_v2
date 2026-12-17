@@ -152,8 +152,7 @@ class PublicationOutboxService:
             try:
                 loop.call_soon_threadsafe(signal.set)
             except RuntimeError:
-                pass  # Closed worker loop; startup scan recovers the durable row.
-
+                logger.debug("Publication outbox wake skipped: worker loop closed; startup will reconcile")
 
     @staticmethod
     def _key(recommendation_id: int, channel_id: int, operation: str, event_key: str) -> str:
@@ -877,7 +876,7 @@ class PublicationOutboxService:
                 try:
                     await asyncio.wait_for(signal.wait(), timeout=interval_seconds)
                 except asyncio.TimeoutError:
-                    pass
+                    logger.debug("Publication outbox reconciliation timer elapsed without an insert signal")
         finally:
             self._worker_loop = self._due_signal = None
 
