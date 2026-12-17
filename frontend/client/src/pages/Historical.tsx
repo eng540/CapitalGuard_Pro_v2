@@ -30,6 +30,7 @@ export function parseIntakeText(value: string, mode: IntakeMode): { sourceKind: 
   const text = value.trim();
   if (!text) throw new Error("أدخل محتوى واحدًا على الأقل.");
 
+  const manualOrigin = mode === "PASTE" ? "WEB_PASTE" : "WEB_UPLOAD";
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -62,22 +63,22 @@ export function parseIntakeText(value: string, mode: IntakeMode): { sourceKind: 
     const items = exportMessages(parsed as Record<string, unknown>);
     if (items.length > 0) return { sourceKind: "TELEGRAM_EXPORT", items };
     const row = parsed as Record<string, unknown>;
-    return { sourceKind: "MANUAL_ADMIN_IMPORT", items: [{ itemKey: "item-1", rawText: typeof row.raw_text === "string" ? row.raw_text : text, sourceOriginType: "WEB_PASTE" }] };
+    return { sourceKind: "MANUAL_ADMIN_IMPORT", items: [{ itemKey: "item-1", rawText: typeof row.raw_text === "string" ? row.raw_text : text, sourceOriginType: manualOrigin }] };
   }
   if (Array.isArray(parsed)) {
     const items = parsed.map((row, index) => {
-      if (typeof row === "string") return { itemKey: `item-${index + 1}`, rawText: row, sourceOriginType: "WEB_PASTE" };
+      if (typeof row === "string") return { itemKey: `item-${index + 1}`, rawText: row, sourceOriginType: manualOrigin };
       if (row && typeof row === "object") {
         const item = row as Record<string, unknown>;
         return { itemKey: String(item.item_key ?? item.id ?? `item-${index + 1}`), rawText: typeof item.raw_text === "string" ? item.raw_text : typeof item.text === "string" ? item.text : undefined, sourceOriginType: "WEB_UPLOAD" };
       }
       return { itemKey: `item-${index + 1}`, rawText: String(row), sourceOriginType: "WEB_UPLOAD" };
     }).filter(item => Boolean(item.rawText));
-    if (items.length > 0) return { sourceKind: mode === "TELEGRAM_EXPORT" ? "TELEGRAM_EXPORT" : "MANUAL_ADMIN_IMPORT", items };
+    if (items.length > 0) return { sourceKind: "MANUAL_ADMIN_IMPORT", items };
   }
 
   const chunks = text.split(/\n\s*---\s*\n/g).map(item => item.trim()).filter(Boolean);
-  return { sourceKind: "MANUAL_ADMIN_IMPORT", items: chunks.map((rawText, index) => ({ itemKey: `item-${index + 1}`, rawText, sourceOriginType: "WEB_PASTE" })) };
+  return { sourceKind: "MANUAL_ADMIN_IMPORT", items: chunks.map((rawText, index) => ({ itemKey: `item-${index + 1}`, rawText, sourceOriginType: manualOrigin })) };
 }
 
 export function parseIntakeFiles(files: IntakeFile[]) {
@@ -147,8 +148,9 @@ export default function Historical() {
       const link = sourceUri.trim();
       // A manually supplied source link is metadata, not evidence of verification.
       const items = link ? parsed.map(item => item.sourceUri ? item : { ...item, sourceUri: link,
-        sourceOriginType: item.sourceOriginType === "TELEGRAM_EXPORT" ? item.sourceOriginType : "WEB_LINK" }) : parsed;
-      const payload = { sourceKind, inputMode, items, isPartial, batchLabel: batchLabel.trim() || undefined };
+        sourceOriginType: item.sourceOriginType === "WEB_PASTE" ? "WEB_LINK" : item.sourceOriginType }) : parsed;
+      const observedInputMode = sourceFiles.length ? (sourceKind === "TELEGRAM_EXPORT" ? "TELEGRAM_EXPORT" : "UPLOAD") : inputMode;
+      const payload = { sourceKind, inputMode: observedInputMode, items, isPartial, batchLabel: batchLabel.trim() || undefined };
       const { slot, key } = await intakeAttempts.prepare(account, payload);
       if (accountNow.current !== account) return;
       const result = await createIntake.mutateAsync({ ...payload, idempotencyKey: key });

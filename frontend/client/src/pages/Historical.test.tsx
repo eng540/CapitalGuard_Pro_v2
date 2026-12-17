@@ -99,6 +99,29 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
     expect(refetch).toHaveBeenCalledTimes(1);
   });
 
+  it.each([false, true])("submits the actual two-file form with faithful Core provenance; mixed=%s", async mixed => {
+    intakeListState.refetch = vi.fn();
+    const upload = (filename: string, data: string) => {
+      const file = new File([data], filename);
+      Object.defineProperty(file, "text", { value: async () => data });
+      return file;
+    };
+    const exported = (n: number) => upload(`${n}.json`, JSON.stringify({ id: -100 - n, messages: [{ id: n, text: `Signal ${n}` }] }));
+    render(<Historical />);
+    fireEvent.change(screen.getByLabelText(/اختيار ملفات/), { target: { files: [exported(1), mixed ? upload("two.txt", "Uploaded note") : exported(2)] } });
+    expect(await screen.findByText("ملفات الدفعة")).toBeTruthy();
+    fireEvent.change(screen.getByRole("textbox", { name: /رابط المصدر/ }), { target: { value: "https://t.me/fixture/7" } });
+    fireEvent.click(screen.getByRole("button", { name: "استقبال وتحليل المحتوى" }));
+    await waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
+    expect(submit).toHaveBeenCalledWith(expect.objectContaining({
+      sourceKind: mixed ? "MANUAL_ADMIN_IMPORT" : "TELEGRAM_EXPORT",
+      inputMode: mixed ? "UPLOAD" : "TELEGRAM_EXPORT",
+      items: [expect.objectContaining({ sourceOriginType: "TELEGRAM_EXPORT", sourceMessageId: 1, sourceChatId: -101, sourceUri: "https://t.me/fixture/7" }),
+        expect.objectContaining(mixed ? { sourceOriginType: "WEB_UPLOAD", rawText: "Uploaded note", sourceUri: "https://t.me/fixture/7" }
+          : { sourceOriginType: "TELEGRAM_EXPORT", sourceMessageId: 2, sourceChatId: -102 })],
+    }));
+  });
+
   it("reads separate Telegram exports without combining them into invalid JSON or colliding item keys", () => {
     const result = parseIntakeFiles([1, 2].map(n => ({ name: `${n}.json`, mode: "TELEGRAM_EXPORT",
       text: JSON.stringify({ id: -100 - n, messages: [{ id: 4, text: `fixture ${n}` }] }) })));
