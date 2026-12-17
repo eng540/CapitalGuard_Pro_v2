@@ -1,4 +1,5 @@
 """Disposable PostgreSQL proof for the existing native Lifecycle sequence path."""
+from tests.reviewed_creation_fixture import persist_reviewed_fixture
 import asyncio
 from contextlib import contextmanager
 from decimal import Decimal
@@ -494,17 +495,17 @@ def test_paper_admission_and_locked_writer_ignore_another_analysts_valid_native_
                 u = UserRepository(s).find_or_create(telegram_id=actor, first_name='Synthetic fixture')
                 u.user_type = UserType.ANALYST
             s.flush()
-            legacy, _ = await creator.create_and_publish_recommendation_async(str(other_id), s, **opts)
-            same_analyst_legacy, _ = await creator.create_and_publish_recommendation_async(str(paper_id), s, **opts)
+            legacy, _ = await persist_reviewed_fixture(creator, str(other_id), s, **opts)
+            same_analyst_legacy, _ = await persist_reviewed_fixture(creator, str(paper_id), s, **opts)
             creator.native_spot_sequence_only = True
             creator.native_spot_paper_analyst = paper_id
             with pytest.raises(RecommendationValidationError, match='dedicated paper analyst'):
                 await creator.preview_recommendation_async(str(other_id), s, **opts)
             with pytest.raises(RecommendationValidationError, match='dedicated paper analyst'):
-                await creator.create_and_publish_recommendation_async(str(other_id), s, **opts)
+                await persist_reviewed_fixture(creator, str(other_id), s, **opts)
             with pytest.raises(RecommendationValidationError, match='cannot publish to channels'):
-                await creator.create_and_publish_recommendation_async(str(paper_id), s, target_channel_ids={-100142}, **opts)
-            paper, _ = await creator.create_and_publish_recommendation_async(str(paper_id), s, **opts)
+                await persist_reviewed_fixture(creator, str(paper_id), s, target_channel_ids={-100142}, **opts)
+            paper, _ = await persist_reviewed_fixture(creator, str(paper_id), s, **opts)
             for rec in (legacy,same_analyst_legacy,paper):
                 s.get(Recommendation,rec.id).is_shadow=False
             for scoped in (False,True):
@@ -597,7 +598,7 @@ def test_ordinary_core_post_commit_handoff_for_marked_case_skips_telegram_and_le
             analyst = UserRepository(s).find_or_create(telegram_id=actor, first_name='Synthetic operator')
             analyst.user_type = UserType.ANALYST
             s.flush()
-            entity, _ = await creation.create_and_publish_recommendation_async(
+            entity, _ = await persist_reviewed_fixture(creation,
                 str(actor), s, order_type='BREAKOUT', asset='BTCUSDT', market='Spot', side='LONG',
                 entry='100', stop_loss='90', targets=[{'price':'120','close_percent':100}],
             )

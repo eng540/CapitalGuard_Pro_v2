@@ -574,13 +574,22 @@ class CreationService:
 
     async def create_and_publish_recommendation_async(self, user_id: str, db_session: Session, *, _web_venue_market_quote: Optional[CardObservedQuote] = None,
             _web_market_confirmation_quote: Optional[CardObservedQuote] = None,
-            _signed_market_preview_token: str | None = None, _telegram_plan_review=None, **kwargs) -> Tuple[Optional[RecommendationEntity], Dict]:
+            _review_proof=None, _telegram_plan_review=None, **kwargs) -> Tuple[Optional[RecommendationEntity], Dict]:
         """
         Lightweight Creator: التحقق + الحفظ كظل + العودة فوراً.
         هذه الدالة سريعة جداً لضمان استجابة الواجهة.
         """
-        user = UserRepository(db_session).find_by_telegram_id(_parse_int_user_id(user_id))
-        if not user or user.user_type != UserTypeEntity.ANALYST:
+        from capitalguard.domain.preview_binding import PreviewBindingError, VerifiedRecommendationPreview
+
+        actor_id = _parse_int_user_id(user_id)
+        if not isinstance(_review_proof, VerifiedRecommendationPreview):
+            raise RecommendationValidationError('A verified recommendation preview is required before saving.')
+        try:
+            _review_proof.require_terms(actor_id, kwargs)
+        except (KeyError, TypeError, ValueError, ArithmeticError) as exc:
+            raise RecommendationValidationError('A current verified recommendation preview is required before saving.') from exc
+        user = UserRepository(db_session).find_by_telegram_id(actor_id)
+        if not user or not user.is_active or user.user_type != UserTypeEntity.ANALYST:
             raise RecommendationValidationError("Only analysts can create recommendations.")
         plan = None
         terms = kwargs.get('entry_plan_terms')
@@ -631,7 +640,7 @@ class CreationService:
             from capitalguard.application.services.price_service import PriceService
             asset = PriceService()._normalize_symbol(asset)
         elif any(x is not None for x in (_web_venue_market_quote, _web_market_confirmation_quote,
-                                         _signed_market_preview_token, kwargs.get('market_entry_band'), kwargs.get('market_slippage_pct'))):
+                                         _review_proof.reviewed_market_entry, kwargs.get('market_entry_band'), kwargs.get('market_slippage_pct'))):
             raise RecommendationValidationError('Invalid venue MARKET confirmation.')
         leverage_x = _validate_leverage_x(kwargs.get('leverage_x'), market)
         target_channel_ids = set(kwargs.get("target_channel_ids") or set())
@@ -647,20 +656,19 @@ class CreationService:
         
         market_audit = {}
         if order_type == OrderTypeEnum.MARKET:
-            from capitalguard.config import settings
-            from capitalguard.domain.preview_binding import (PreviewBindingError, exact_price_delta,
-                market_review_terms, price_in_market_review_band, market_outside_review_message, recommendation_content_hash, verify_preview_token)
+            from capitalguard.domain.preview_binding import (exact_price_delta,
+                market_review_terms, price_in_market_review_band, market_outside_review_message)
             if not (isinstance(_web_venue_market_quote, CardObservedQuote) and
-                    isinstance(_web_market_confirmation_quote, CardObservedQuote) and _signed_market_preview_token):
+                    isinstance(_web_market_confirmation_quote, CardObservedQuote) and _review_proof.market_observation):
                 raise RecommendationValidationError('MARKET requires a reviewed venue price. Use LIMIT for an explicitly entered price.')
             if entry != 0 or not user.is_active or kwargs.get('market_entry_band') is not None:
                 raise RecommendationValidationError('Invalid venue MARKET confirmation.')
             current = _web_market_confirmation_quote
             reviewed = _web_venue_market_quote
             try:
-                claims = verify_preview_token(settings.API_KEY or settings.TELEGRAM_BOT_TOKEN, _signed_market_preview_token,
-                    user.telegram_user_id, recommendation_content_hash(kwargs, format(reviewed.price, 'f')))
-                observation = claims['market_observation']
+                observation = _review_proof.market_observation
+                if Decimal(_review_proof.reviewed_market_entry) != reviewed.price:
+                    raise PreviewBindingError('reviewed market price')
                 pct, lower, upper, _ = market_review_terms(kwargs.get('market_slippage_pct'), reviewed.price, side, sl,
                                                           [target['price'] for target in targets])
                 if (observation['band'] != {'min': format(lower, 'f'), 'max': format(upper, 'f')} or
@@ -702,7 +710,11 @@ class CreationService:
         if plan is not None and db_session.get_bind().dialect.name != 'postgresql':
             raise RecommendationValidationError('Structured acceptance needs the existing PostgreSQL writer.')
 
-        # Allocate layered identity before the recommendation is flushed.
+        try:
+            _review_proof.require_current()
+        except PreviewBindingError as exc:
+            raise RecommendationValidationError('A current verified recommendation preview is required before saving.') from exc
+        # Allocate layered identity only after the last signed-expiry check.
         rec_public_ref, rec_sequence = IdentityService.recommendation_identity(db_session, user.id)
 
         # إنشاء الكائن (OR)

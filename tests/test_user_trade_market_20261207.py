@@ -1,6 +1,7 @@
 """M2a (Smart Forwarding): user_trades.market. A forwarded or tracked item keeps the market it was read as, and the
 price engine keys it on that market. Before this, both trigger builders hardcoded 'Futures' for every user trade, so a
 Spot item would have been measured against Futures prices. NULL (every legacy row) still means Futures."""
+from tests.reviewed_creation_fixture import persist_reviewed_fixture
 import asyncio
 from decimal import Decimal
 from pathlib import Path
@@ -133,7 +134,7 @@ def test_tracked_trade_inherits_the_source_market(registry, monkeypatch, n, rec_
     svc, _ = _service(monkeypatch)
     svc.alert_service.build_trigger_data_from_orm = lambda rec: {"asset": rec.asset, "id": rec.id}
     analyst, _ch = _analyst(s, 880500 + n)
-    asyncio.run(svc.create_and_publish_recommendation_async(str(analyst.telegram_user_id), s, **dict(PAYLOAD, market=rec_market)))
+    asyncio.run(persist_reviewed_fixture(svc, str(analyst.telegram_user_id), s, **dict(PAYLOAD, market=rec_market)))
     rec = s.query(Recommendation).one()
     out = asyncio.run(svc.create_trade_from_recommendation(str(analyst.telegram_user_id), rec.id, s))
     assert out.get("success") or out.get("trade_id")

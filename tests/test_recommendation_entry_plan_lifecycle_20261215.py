@@ -1,4 +1,5 @@
 """Synthetic proofs for the owner's ordered weighted-entry policy; no live conclusions."""
+from tests.reviewed_creation_fixture import persist_reviewed_fixture
 from dataclasses import replace
 from decimal import Decimal
 
@@ -313,11 +314,12 @@ async def test_existing_creation_cannot_silently_reduce_structured_contract(db_s
 
     user = UserRepository(db_session).find_or_create(telegram_id=990321, first_name='Synthetic creator')
     user.user_type = UserType.ANALYST
+    user.is_active = True
     db_session.flush()
     before = db_session.query(Recommendation).count()
     creator = CreationService.__new__(CreationService)
     with pytest.raises(RecommendationValidationError, match='Structured entry needs'):
-        await creator.create_and_publish_recommendation_async(str(user.telegram_user_id), db_session,
+        await persist_reviewed_fixture(creator, str(user.telegram_user_id), db_session,
              asset='ETHUSDT', market='Futures', side='LONG', order_type='LIMIT', entry=D(100), stop_loss=D(80),
              targets=[{'price':D(110),'close_percent':100}], entry_plan_terms=PLAN.as_terms())
     assert db_session.query(Recommendation).count() == before
@@ -566,7 +568,7 @@ async def test_real_review_creation_commits_venue_cut_then_existing_writer_for_l
     from capitalguard.application.services import creation_service as creation_module
     from capitalguard.application.services.plan_source_access import PlanSourceGrant, resolve_plan_source
     from capitalguard.domain.entities import UserType
-    from capitalguard.infrastructure.db.models import PublicationDelivery, PublishedMessage, Recommendation, UserTrade
+    from capitalguard.infrastructure.db.models import Channel, PublicationDelivery, PublishedMessage, Recommendation, UserTrade
     from capitalguard.infrastructure.db.repository import UserRepository
     from capitalguard.interfaces.telegram.conversation_handlers import _save_reviewed_draft, _stage_fixed_preview
     from capitalguard.application.services.creation_service import RecommendationValidationError
@@ -592,12 +594,15 @@ async def test_real_review_creation_commits_venue_cut_then_existing_writer_for_l
     analyst.user_type, analyst.is_active = UserType.ANALYST, True
     trader = UserRepository(db).find_or_create(telegram_id=990342, first_name='Paper follower')
     trader.is_active = True
+    db.flush()
+    db.add(Channel(analyst_id=analyst.id, telegram_channel_id=-1025, title='Isolated plan test', is_active=True))
     db.commit()
     state = new_preview_state('', dict(asset='BNBUSDT', side='LONG', market='Spot', entry=100,
       entry_terms=[{'price':'100','weight':'50'}, {'price':'95','weight':'50'}], entry_kind='LADDER',
       stop_loss=80, stop_close='1h', targets=[{'price':110,'close_percent':100}]), analyst.telegram_user_id, None)
     state['order_type'] = 'LIMIT'
     draft = seed_draft_from_preview(state)
+    draft['target_channel_ids'] = {-1025}
     _stage_fixed_preview(draft, analyst.telegram_user_id, {'order_type': 'LIMIT', 'entry': str(draft['entry'])})
     review = build_review_text_with_price(draft)
     assert all(part in review for part in ('100', '95', '50%', '60', '110')) and 'Entry Price:' not in review

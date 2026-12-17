@@ -2,6 +2,7 @@
 (LONG: price >= entry, SHORT: price <= entry); LIMIT is unchanged. The activation price is the first observed price
 meeting the condition (entry when the tick range crosses it, the nearest observed bound on a gap). STOP activation
 and an SL/TP jump in one tick are processed in one pass: activate first, then SL/TP."""
+from tests.reviewed_creation_fixture import persist_reviewed_fixture
 import asyncio
 from decimal import Decimal as D
 
@@ -196,7 +197,7 @@ def test_stop_creation_side_check(registry, monkeypatch, which, payload, live, o
 
     async def go():
         if which == "create":
-            return await svc.create_and_publish_recommendation_async(str(analyst.telegram_user_id), s, **payload)
+            return await persist_reviewed_fixture(svc, str(analyst.telegram_user_id), s, **payload)
         return await svc.preview_recommendation_async(user_id=str(analyst.telegram_user_id), db_session=s, **payload)
     if ok:
         asyncio.run(go())
@@ -216,7 +217,7 @@ def test_limit_creation_is_not_price_checked(registry, monkeypatch):
     svc, _ann = _service(monkeypatch)
     svc.price_service.get_cached_price = _AM(side_effect=AssertionError("LIMIT must not fetch a price"))
     analyst, _ch = _analyst(s, 880102)
-    asyncio.run(svc.create_and_publish_recommendation_async(str(analyst.telegram_user_id), s, **PAYLOAD))
+    asyncio.run(persist_reviewed_fixture(svc, str(analyst.telegram_user_id), s, **PAYLOAD))
 
 
 # ---- display / live PnL surfaces use the activation price too

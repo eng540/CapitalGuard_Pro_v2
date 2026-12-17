@@ -1,4 +1,5 @@
 """Sanitized Spot transport fixtures through the original alert and lifecycle path."""
+from tests.reviewed_creation_fixture import persist_reviewed_fixture
 import asyncio
 from contextlib import contextmanager
 from dataclasses import replace
@@ -322,7 +323,7 @@ def test_native_handoff_waits_for_outer_postgres_commit(factory, monkeypatch):
             user.user_type = UserType.ANALYST
             session.flush()
             with session.begin_nested():
-                entity, _ = await svc.create_and_publish_recommendation_async(
+                entity, _ = await persist_reviewed_fixture(svc,
                     str(user.telegram_user_id), session, order_type='BREAKOUT', asset='BTCUSDT', market='Spot',
                     side='LONG', entry='100', stop_loss='90', targets=[{'price': '120', 'close_percent': 100}],
                 )

@@ -1,5 +1,6 @@
 """B: /watch_items answers a non-admin. C: /historical_channels lists a channel once. D: tracking a recommendation records the
 source channel code (Channel has no `catalog`, the code comes from the channel_catalog row ensure_channel_catalog returns)."""
+from tests.reviewed_creation_fixture import persist_reviewed_fixture
 import asyncio
 import inspect
 from decimal import Decimal
@@ -36,10 +37,10 @@ def test_historical_channels_lists_a_claimed_channel_once(db_session):
 
 @pytest.mark.asyncio
 async def test_tracking_a_recommendation_records_the_source_channel_code(seeded, trade_service):
-    analyst = UserRepository(seeded).find_or_create(telegram_id=7601, first_name="An", user_type=UserType.ANALYST)
+    analyst = UserRepository(seeded).find_or_create(telegram_id=7601, first_name="An", user_type=UserType.ANALYST, is_active=True)
     trader = _user(seeded, 7602)
     seeded.commit()
-    rec, _ = await trade_service.create_and_publish_recommendation_async(
+    rec, _ = await persist_reviewed_fixture(trade_service,
         user_id=str(analyst.telegram_user_id), db_session=seeded, asset="BTCUSDT", side="LONG", order_type="LIMIT",
         entry=Decimal("60000"), stop_loss=Decimal("59000"), targets=[{"price": Decimal("61000"), "close_percent": 100.0}])
     ch = Channel(analyst_id=analyst.id, telegram_channel_id=-100777, title="Src", is_active=True)
@@ -55,10 +56,10 @@ async def test_tracking_a_recommendation_records_the_source_channel_code(seeded,
     assert ev.event_data["channel_code"] == code
 @pytest.mark.asyncio
 async def test_notification_identity_context_reads_the_source_channel_code_from_the_catalog(seeded, trade_service):
-    analyst = UserRepository(seeded).find_or_create(telegram_id=7611, first_name="An", user_type=UserType.ANALYST)
+    analyst = UserRepository(seeded).find_or_create(telegram_id=7611, first_name="An", user_type=UserType.ANALYST, is_active=True)
     trader = _user(seeded, 7612)
     seeded.commit()
-    rec, _ = await trade_service.create_and_publish_recommendation_async(
+    rec, _ = await persist_reviewed_fixture(trade_service,
         user_id=str(analyst.telegram_user_id), db_session=seeded, asset="BTCUSDT", side="LONG", order_type="LIMIT",
         entry=Decimal("60000"), stop_loss=Decimal("59000"), targets=[{"price": Decimal("61000"), "close_percent": 100.0}])
     ch = Channel(analyst_id=analyst.id, telegram_channel_id=-100778, title="Src2", is_active=True)

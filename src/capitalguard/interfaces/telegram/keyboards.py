@@ -666,9 +666,10 @@ def review_final_keyboard(review_token: str, *, paper_only: bool = False, no_cha
     ns = CallbackNamespace.RECOMMENDATION
     notes = InlineKeyboardButton("📝 Add Notes", callback_data=CallbackBuilder.create(ns, "add_notes", short_token))
     channels = InlineKeyboardButton("📢 Select Channels", callback_data=CallbackBuilder.create(ns, "choose_channels", short_token))
-    label = "✅ حفظ الحالة الورقية" if paper_only else "✅ حفظ دون نشر" if no_channels else "✅ Publish Now"
+    label = "✅ حفظ الحالة الورقية" if paper_only else "✅ Publish Now"
+    actions = [] if no_channels and not paper_only else [[InlineKeyboardButton(label, callback_data=CallbackBuilder.create(ns, "publish", short_token))]]
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton(label, callback_data=CallbackBuilder.create(ns, "publish", short_token))],
+        *actions,
         [notes] if paper_only else [channels, notes],
         [InlineKeyboardButton("❌ Cancel Creation", callback_data=CallbackBuilder.create(ns, "cancel", short_token))],
     ])

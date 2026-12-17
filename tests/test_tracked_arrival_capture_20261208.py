@@ -1,5 +1,6 @@
 """Declared gap (item 5): a tracked-recommendation trade did not capture the arrival price. It now schedules the same set-once,
 after-commit capture a forwarded trade uses, at the source recommendation's ORIGINAL publish time (created_at), on its market."""
+from tests.reviewed_creation_fixture import persist_reviewed_fixture
 from decimal import Decimal
 
 import pytest
@@ -15,11 +16,11 @@ pytestmark = pytest.mark.asyncio
 
 
 async def _track(seeded, trade_service, n, market=None):
-    analyst = UserRepository(seeded).find_or_create(telegram_id=7500 + n, first_name="An", user_type=UserType.ANALYST)
+    analyst = UserRepository(seeded).find_or_create(telegram_id=7500 + n, first_name="An", user_type=UserType.ANALYST, is_active=True)
     trader = _user(seeded, 7600 + n)
     seeded.commit()
     kw = {}
-    rec, _ = await trade_service.create_and_publish_recommendation_async(
+    rec, _ = await persist_reviewed_fixture(trade_service,
         user_id=str(analyst.telegram_user_id), db_session=seeded, asset="BTCUSDT", side="LONG", order_type="LIMIT",
         entry=Decimal("60000"), stop_loss=Decimal("59000"), targets=[{"price": Decimal("61000"), "close_percent": 100.0}], **kw)
     from datetime import datetime, timezone

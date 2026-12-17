@@ -61,7 +61,6 @@ from capitalguard.application.services.web_command_service import (WebCommandErr
     WebMarketPreviewAlreadyUsed, WebMarketReviewChanged)
 from capitalguard.domain.preview_binding import (
     MARKET_SLIPPAGE_INPUT_ERROR, PreviewBindingError, bind_analyst_preview, market_slippage_pct,
-    recommendation_content_hash, verify_preview_token,
 )
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
@@ -668,7 +667,7 @@ def _market_recommendation(draft):
     return {
         'asset': draft['asset'], 'market': draft.get('market', 'Futures'), 'side': draft['side'],
         'order_type': 'MARKET', 'entry': Decimal('0'), 'stop_loss': draft['stop_loss'],
-        'targets': draft['targets'], 'notes': (draft.get('notes') or '').strip(),
+        'targets': draft['targets'], 'notes': draft.get('notes') or '',
         'target_channel_ids': set(draft['target_channel_ids']), 'market_slippage_pct': draft.get('market_slippage_pct'),
         **({'leverage_x': draft['leverage_x']} if draft.get('leverage_x') is not None else {}),
     }
@@ -761,34 +760,31 @@ def _stage_fixed_preview(draft, actor_id, preview):
 
 
 async def _save_reviewed_draft(service, user_id, db_session, draft):
-    if str(draft.get('order_type')).upper() != 'MARKET':
-        # Non-interactive sources still use their existing writer contract. The four Telegram
-        # authoring methods share this Core approval boundary and the same signer as Web.
-        draft_terms = {key: value for key, value in draft.items() if key not in (_FIXED_REVIEW_KEY, _PLAN_REVIEW_KEY)}
-        try:
-            draft_terms['notes'] = (draft_terms.get('notes') or '').strip() or None
-            review = draft[_FIXED_REVIEW_KEY]
-            if not draft.get('token') or review['revision'] != draft['token']:
-                raise PreviewBindingError('stale review revision')
-            verify_preview_token(settings.API_KEY or settings.TELEGRAM_BOT_TOKEN, review['preview_token'],
-                                 int(user_id), recommendation_content_hash(draft_terms))
-        except (KeyError, TypeError, ValueError, ArithmeticError) as exc:
-            raise RecommendationValidationError(_FIXED_PREVIEW_REQUIRED) from exc
-        if draft.get('input_mode') == 'text_signal' and draft.get('entry_plan_terms') is not None:
-            return await service.create_and_publish_recommendation_async(
-                user_id, db_session, _telegram_plan_review=draft.get(_PLAN_REVIEW_KEY), **draft_terms)
-        return await service.create_and_publish_recommendation_async(user_id, db_session, **draft_terms)
-    review = draft.get(_MARKET_REVIEW_KEY)
-    if not isinstance(review, dict) or review.get('actor') != int(user_id) or review.get('revision') != draft.get('token'):
-        raise WebCommandError("A current signed Telegram MARKET preview is required.")
-    receipt = await WebCommandService().confirm_analyst_recommendation(
-        db_session, actor_telegram_id=int(user_id), idempotency_key="core-derives-preview-ref",
-        creation_service=service, recommendation=_market_recommendation(draft),
-        reviewed_market_entry=review['preview']['entry'], preview_token=review['preview_token'], creation_surface="telegram",
-    )
+    is_market = str(draft.get('order_type')).upper() == 'MARKET'
+    key = _MARKET_REVIEW_KEY if is_market else _FIXED_REVIEW_KEY
+    review = draft.get(key)
+    if not isinstance(review, dict) or not draft.get('token') or review.get('revision') != draft['token']:
+        raise RecommendationValidationError(_FIXED_PREVIEW_REQUIRED)
+    if is_market and review.get('actor') != int(user_id):
+        raise RecommendationValidationError(_FIXED_PREVIEW_REQUIRED)
+    terms = (_market_recommendation(draft) if is_market else
+             {key: value for key, value in draft.items() if key not in (_FIXED_REVIEW_KEY, _PLAN_REVIEW_KEY)})
+    try:
+        receipt = await WebCommandService().confirm_analyst_recommendation(
+            db_session, actor_telegram_id=int(user_id), idempotency_key="core-derives-preview-ref",
+            creation_service=service, recommendation=terms, preview_token=review.get('preview_token'),
+            reviewed_market_entry=review['preview']['entry'] if is_market else None,
+            telegram_plan_review=draft.get(_PLAN_REVIEW_KEY), creation_surface="telegram",
+        )
+    except (WebConfirmationPending, WebMarketPreviewAlreadyUsed, WebMarketReviewChanged):
+        raise
+    except WebCommandError as exc:
+        if is_market:
+            raise
+        raise RecommendationValidationError(_FIXED_PREVIEW_REQUIRED) from exc
     rec = db_session.scalar(select(Recommendation).where(Recommendation.public_ref == receipt['public_ref']))
     if rec is None:
-        raise RuntimeError('Signed MARKET receipt has no stored recommendation')
+        raise RuntimeError('Signed confirmation receipt has no stored recommendation')
     return rec, {"activation_scheduled": True, **receipt}
 
 
@@ -902,7 +898,6 @@ async def show_review_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 allowed = [] if paper else ChannelRepository(session).list_by_analyst(user.id, only_active=True)
                 draft['target_channel_ids'] = set() if paper else set(context.user_data.get(
                     CHANNEL_PICKER_KEY, {channel.telegram_channel_id for channel in allowed}))
-                draft['notes'] = (draft.get('notes') or '').strip() or None
                 card = await creation.preview_recommendation_async(str(actor_id), session,
                                                                   explicit_channel_selection=True, **draft)
             _stage_fixed_preview(draft, actor_id, card)
@@ -916,7 +911,9 @@ async def show_review_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
         preview_price = await get_service(context, 'price_service', PriceService).get_cached_price(
             draft['asset'], draft.get('market', 'Futures'))
     paper = _is_paper_breakout(draft, context)
-    card = build_review_text_with_price(draft, preview_price)
+    notes = draft.get('notes') or ''
+    notes_in_messages = len(notes) > 300
+    card = build_review_text_with_price(draft, preview_price, notes_in_messages=notes_in_messages)
     fixed_review = draft.get(_FIXED_REVIEW_KEY)
     if fixed_review:
         reviewed = fixed_review['preview']
@@ -925,9 +922,66 @@ async def show_review_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
                  f"\nالقنوات المراجعة: {titles}\nتنتهي المعاينة: {_h(reviewed['preview_expires_at'])}")
     if paper:
         card += "\n\nحالة ورقية، تُحفظ دون نشر في القنوات."
-    await message.reply_html(card, reply_markup=review_final_keyboard(
-        draft['token'], paper_only=paper, no_channels=not draft['target_channel_ids']))
+    revision = draft['token']
+    try:
+        if notes_in_messages:
+            # A character occupies at most two UTF-16 units. Leave room for the header.
+            chunks = [notes[i:i + 1800] for i in range(0, len(notes), 1800)]
+            for idx, chunk in enumerate(chunks, start=1):
+                await message.reply_text(f'الملاحظات ({idx}/{len(chunks)}):\n{chunk}', parse_mode=None)
+        if context.user_data.get(DRAFT_KEY) is not draft or draft.get('token') != revision:
+            return AWAITING_REVIEW
+        await message.reply_html(card, reply_markup=review_final_keyboard(
+            revision, paper_only=paper, no_channels=not draft['target_channel_ids']))
+    except Exception as exc:
+        if context.user_data.get(DRAFT_KEY) is draft and draft.get('token') == revision:
+            for key in (_FIXED_REVIEW_KEY, _MARKET_REVIEW_KEY, 'token'):
+                draft.pop(key, None)
+        log.warning('Full recommendation review was not displayed (%s)', type(exc).__name__)
+        try:
+            await message.reply_text('تعذّر عرض المعاينة كاملة. لم يُتح التأكيد، ولم تُحفظ توصية.')
+        except Exception as notify_error:
+            log.warning('Review display failure notice was unavailable (%s)', type(notify_error).__name__)
+        return AWAITING_PRICES
     return AWAITING_REVIEW
+
+
+@uow_transaction
+@require_active_user
+@require_analyst_user
+async def tradingview_drafts_entry(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
+    """Open an assigned TradingView intake in the existing private final review."""
+    from capitalguard.application.services.tradingview_intake import get_pending_draft, list_pending_drafts
+
+    message = update.effective_message
+    if getattr(update.effective_chat, 'type', None) != 'private':
+        return ConversationHandler.END
+    args = context.args or []
+    if not args:
+        records = list_pending_drafts(db_session, db_user.id)
+        if not records:
+            await message.reply_text('لا توجد مسودات TradingView بانتظار مراجعتك.')
+        else:
+            lines = [f"/tvdrafts {row.id}  {row.response_json['terms']['asset']}" for row in records]
+            await message.reply_text('مسودات TradingView للمراجعة، دون حفظ أو نشر:\n' + '\n'.join(lines))
+        return None
+    if len(args) != 1 or not re.fullmatch(r'[1-9][0-9]{0,8}', args[0]):
+        await message.reply_text('استخدم /tvdrafts لعرض المسودات المتاحة ثم اختر رقم المسودة.')
+        return None
+    row = get_pending_draft(db_session, db_user.id, int(args[0]))
+    if row is None:
+        await message.reply_text('هذه المسودة غير متاحة للمراجعة.')
+        return None
+    terms = row.response_json['terms']
+    clean_creation_state(context)
+    clean_management_state(context)
+    update_creation_activity(context)
+    context.user_data[DRAFT_KEY] = {
+        **terms, 'input_mode': 'tradingview_draft', 'source_draft_ref': row.idempotency_key,
+        'entry': Decimal(terms['entry']), 'stop_loss': Decimal(terms['stop_loss']),
+        'targets': [{**target, 'price': Decimal(target['price'])} for target in terms['targets']],
+    }
+    return await show_review_card(update, context)
 
 
 async def creation_timeout_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -991,7 +1045,10 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
                 # Send only to the exact set displayed and signed on the new final card.
                 selected_ids = set(draft.get('target_channel_ids', ()))
             draft['target_channel_ids'] = selected_ids
-            
+            if not selected_ids and not paper:
+                await _mh.PortfolioController._deliver_outcome(update, context, '❌ لم يتم اختيار أي قنوات')
+                return AWAITING_REVIEW
+
             created_rec_entity, receipt = await _save_reviewed_draft(creation_service, str(query.from_user.id), db_session, draft)
             
             display_ref = getattr(created_rec_entity, "display_ref", None) or f"REC-{created_rec_entity.id}"
@@ -1093,18 +1150,19 @@ async def channel_picker_handler(update: Update, context: ContextTypes.DEFAULT_T
         short_token = draft["token"][:12]
 
         if not token_in_callback or token_in_callback != short_token:
-            await safe_edit_message(query, text="❌ جلسة منتهية الصلاحية.")
-            clean_creation_state(context)
-            return ConversationHandler.END
+            await safe_edit_message(query, text="❌ انتهت صلاحية هذا الاختيار. استخدم المراجعة الأحدث.")
+            return AWAITING_CHANNELS
 
         if _is_paper_breakout(draft, context):
             return await show_review_card(update, context)
         all_channels = ChannelRepository(db_session).list_by_analyst(db_user.id, only_active=False)
         selected_ids = context.user_data.get(CHANNEL_PICKER_KEY, set())
 
+        if action == CallbackAction.CONFIRM.value and not selected_ids:
+            await _mh.PortfolioController._deliver_outcome(update, context, '❌ لم يتم اختيار أي قنوات')
+            return AWAITING_CHANNELS
         if action in (CallbackAction.BACK.value, CallbackAction.CONFIRM.value):
-            # The picker selects channels only. Any selection (including none) must be shown
-            # on the new signed final card before approval, never written from the picker.
+            # The picker selects channels only; it never approves a recommendation.
             next_state = await show_review_card(update, context)
             return AWAITING_PRICES if next_state == AWAITING_PRICES else AWAITING_REVIEW
 
@@ -1273,7 +1331,7 @@ async def master_reply_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         update_creation_activity(context)
         
         draft = context.user_data[DRAFT_KEY]
-        draft['notes'] = (update.message.text or '').strip()
+        draft['notes'] = update.message.text or ''
         
         # ✅ CRITICAL FIX: Explicitly show the review card again
         next_state = await show_review_card(update, context)
@@ -1610,6 +1668,7 @@ def register_conversation_handlers(app: Application):
             MessageHandler(filters.ChatType.PRIVATE & filters.Text([VISUAL_CREATOR_ENTRY_TEXT, LEGACY_VISUAL_CREATOR_ENTRY_TEXT]), newrec_entrypoint),
             CommandHandler("rec", start_text_input_entrypoint),
             CommandHandler("editor", start_text_input_entrypoint),
+            CommandHandler("tvdrafts", tradingview_drafts_entry, filters=filters.ChatType.PRIVATE),
             CallbackQueryHandler(text_signal_approve_entry, pattern="^txtrec:ok:"),
         ],
         states={

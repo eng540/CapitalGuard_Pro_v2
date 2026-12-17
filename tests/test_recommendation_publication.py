@@ -1,3 +1,4 @@
+from tests.reviewed_creation_fixture import persist_reviewed_fixture
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock
 
@@ -85,7 +86,7 @@ async def test_creation_queues_outbox_before_any_telegram_delivery(db_session):
     notifier = MagicMock()
     outbox = PublicationOutboxService(RecommendationRepository(), notifier)
     service = CreationService(RecommendationRepository(), notifier, MagicMock(), MagicMock(), outbox_service=outbox)
-    rec, receipt = await service.create_and_publish_recommendation_async(
+    rec, receipt = await persist_reviewed_fixture(service,
         str(analyst.telegram_user_id), db_session, asset="BTCUSDT", side="LONG", market="Futures",
         order_type="LIMIT", entry="100", stop_loss="95", targets=[{"price": "105", "close_percent": 100}],
         target_channel_ids={channel.telegram_channel_id},

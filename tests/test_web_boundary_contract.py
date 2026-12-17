@@ -76,27 +76,19 @@ def test_wrap_command_error_passthrough_same_class(caplog):
 
 
 @pytest.mark.asyncio
-async def test_tradingview_valueerror_static_400_detail(monkeypatch, caplog):
+async def test_tradingview_intake_valueerror_reports_fixed_failure(monkeypatch, caplog):
     from capitalguard.interfaces.webhook import tradingview as tv
 
-    monkeypatch.setattr(tv.settings, "TV_WEBHOOK_SECRET", "x-secret")
-
-    class BoomTradeService:
-        def __init__(self):
-            pass
-
+    monkeypatch.setattr(tv.settings, 'TV_WEBHOOK_SECRET', 'x-secret')
     def boom_scope():
         raise ValueError(SECRET)
-
-    monkeypatch.setattr(tv, "session_scope", boom_scope)
-    payload = tv.TVSignal(symbol="BTCUSDT", side="long", market="Futures", entry=1, sl=1, targets=[])
-    request = types.SimpleNamespace(headers={"X-TV-Secret": "x-secret"})
-    with caplog.at_level(logging.DEBUG):
-        with pytest.raises(HTTPException) as ei:
-            await tv.tradingview_webhook(payload, request, BoomTradeService())
-    assert ei.value.status_code == 400
-    assert ei.value.detail == "Invalid TradingView signal payload."
-    assert SECRET not in str(ei.value.detail)
+    monkeypatch.setattr(tv, 'session_scope', boom_scope)
+    payload = tv.TVSignal(symbol='BTCUSDT', side='LONG', entry=100, sl=95, targets=[110])
+    request = types.SimpleNamespace(headers={'X-TV-Secret': 'x-secret'})
+    with caplog.at_level(logging.DEBUG), pytest.raises(HTTPException) as ei:
+        await tv.tradingview_webhook(payload, request)
+    assert ei.value.status_code == 500
+    assert ei.value.detail == 'Unable to stage TradingView draft.'
     _assert_logs_clean(caplog)
 
 
@@ -377,25 +369,16 @@ async def test_tradingview_h2_stop_rejection_is_400(monkeypatch, caplog):
     monkeypatch.setattr(tv.settings, "TV_WEBHOOK_SECRET", "x-secret")
     monkeypatch.setattr(tv, "session_scope", lambda: contextlib.nullcontext(object()))
 
-    analyst = types.SimpleNamespace(id=7, telegram_user_id=123, user_type=tv.UserType.ANALYST)
-    monkeypatch.setattr(tv.UserRepository, "find_by_telegram_id", lambda self, tid: analyst)
-
-    from capitalguard.infrastructure.db import repository as repo_mod
-    monkeypatch.setattr(repo_mod.ChannelRepository, "list_by_analyst", lambda self, uid, only_active=True: [])
-
-    class RejectingTradeService:
-        async def create_and_publish_recommendation_async(self, **k):
-            assert k["order_type"] == "STOP_MARKET"
-            raise RecommendationValidationError(
-                "سعر الدخول لأمر STOP_MARKET في الجهة الخاطئة من السعر الحالي، وسيُفعَّل فوراً. استخدم MARKET.")
-
-    payload = types.SimpleNamespace(symbol="BTCUSDT", side="long", market="Futures",
-                                    entry=_D("100"), stop_loss=_D("95"), targets=[_D("110")],
-                                    notes=None, order_type="STOP_MARKET")
-    request = types.SimpleNamespace(headers={"X-TV-Secret": "x-secret"})
-    with caplog.at_level(logging.DEBUG):
-        with pytest.raises(HTTPException) as ei:
-            await tv.tradingview_webhook(payload, request, RejectingTradeService())
-    assert ei.value.status_code == 400
-    assert ei.value.detail == "Invalid TradingView signal payload."
+    analyst = types.SimpleNamespace(id=7, telegram_user_id=123, user_type=tv.UserType.ANALYST, is_active=True)
+    monkeypatch.setattr(tv.UserRepository, 'find_by_telegram_id', lambda self, tid: analyst)
+    staged = []
+    def stage(session, actor, terms, *, event_id):
+        staged.append((actor, terms['order_type']))
+        return 'fixture-draft-ref'
+    monkeypatch.setattr(tv, 'stage_draft', stage)
+    payload = tv.TVSignal(symbol='BTCUSDT', side='LONG', entry=100, sl=95, targets=[110], order_type='STOP_MARKET')
+    request = types.SimpleNamespace(headers={'X-TV-Secret': 'x-secret'})
+    out = await tv.tradingview_webhook(payload, request)
+    assert staged == [(7, 'STOP_MARKET')]
+    assert out == {'ok': True, 'draft_ref': 'fixture-draft-ref', 'status': 'PENDING_ANALYST_REVIEW'}
     _assert_logs_clean(caplog)

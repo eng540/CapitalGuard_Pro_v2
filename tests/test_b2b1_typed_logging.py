@@ -254,30 +254,12 @@ def test_tradingview_validation_failure_never_logs_exception_text(capsys, caplog
 
     canary = "CANARYSECRET-tv"
 
-    payload = MagicMock()
-    payload.symbol = "BTCUSDT"
-    payload.side = "LONG"
-    payload.market = "Futures"
-    payload.entry = 1.0
-    payload.stop_loss = 0.5
-    payload.targets = [2.0]
-    payload.notes = None
-    payload.order_type = "LIMIT"
-
+    payload = tradingview.TVSignal(symbol='BTCUSDT', side='LONG', entry=1, sl='0.5', targets=[2])
     request = MagicMock()
-    request.headers.get.return_value = "s3cret"
-
-    tv_user = MagicMock()
-    tv_user.id = 7
-    tv_user.telegram_user_id = 42
-    tv_user.user_type = tradingview.UserType.ANALYST
-
-    trade_service = MagicMock()
-
-    async def _raise(**kwargs):
+    request.headers.get.return_value = 's3cret'
+    tv_user = MagicMock(id=7, telegram_user_id=42, user_type=tradingview.UserType.ANALYST, is_active=True)
+    def _raise(*args, **kwargs):
         raise ValueError(canary)
-
-    trade_service.create_and_publish_recommendation_async = _raise
 
     @contextlib.contextmanager
     def _dummy_session():
@@ -286,13 +268,13 @@ def test_tradingview_validation_failure_never_logs_exception_text(capsys, caplog
     with caplog.at_level(logging.DEBUG):
         with patch.object(tradingview.settings, "TV_WEBHOOK_SECRET", "s3cret"), patch.object(
             tradingview, "session_scope", _dummy_session
-        ), patch.object(
+        ), patch.object(tradingview, "stage_draft", _raise), patch.object(
             tradingview, "UserRepository",
             MagicMock(return_value=MagicMock(find_by_telegram_id=MagicMock(return_value=tv_user))),
         ):
             with pytest.raises(Exception):
                 asyncio.run(
-                    tradingview.tradingview_webhook(payload, request, trade_service)
+                    tradingview.tradingview_webhook(payload, request)
                 )
 
     out, err = capsys.readouterr()

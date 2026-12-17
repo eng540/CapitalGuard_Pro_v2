@@ -1,3 +1,4 @@
+from tests.reviewed_creation_fixture import persist_reviewed_fixture
 import pytest
 from unittest.mock import AsyncMock, MagicMock
 
@@ -27,7 +28,7 @@ async def test_trade_service_delegates_recommendation_creation(trade_service_fac
     expected = (MagicMock(id=99), {"queued": True, "success": [], "failed": []})
     creation_service.create_and_publish_recommendation_async.return_value = expected
 
-    result = await service.create_and_publish_recommendation_async(
+    result = await persist_reviewed_fixture(service,
         user_id="123",
         db_session=MagicMock(),
         asset="BTCUSDT",

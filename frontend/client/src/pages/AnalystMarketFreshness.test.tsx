@@ -22,12 +22,13 @@ vi.mock("@/lib/trpc", () => ({trpc: {
       recommendationAttempt:{useQuery: () => ({data:h.recovery})}, recommendationPublication:{useQuery: () => ({})},
       previewRecommendation:{useMutation: ({onSuccess,onSettled}: {onSuccess:(result:unknown,input:unknown)=>void;onSettled:()=>void}) => ({mutate:(input:unknown) => {
         h.noop(input);
+        const channelIds = (input as {channelIds?:number[]}).channelIds ?? [];
         const deliver = () => {
           onSuccess({preview_token:"fixture-preview",asset:"BTCUSDT",market:h.quote?.market,side:"LONG",order_type:"MARKET",
             entry:"104",stop_loss:"90",targets:[{price:"110",close_percent:100}],leverage_x:null,notes:"",
             market_slippage_pct:"0.10", market_review_observed_at:new Date(Date.now()).toISOString(),
             market_entry_band:{min:"103.896",max:"104.104"},market_review_expires_at:new Date(Date.now()+10_000).toISOString(),
-            publication:{eligible_channel_count:0,channels:[]},...h.preview},input);
+            publication:{eligible_channel_count:channelIds.length,channels:channelIds.map(id => ({id,title:"Fixture channel"}))},...h.preview},input);
           onSettled();
         };
         if (h.deferPreview) h.resolvePreview = deliver;
@@ -64,7 +65,7 @@ function delay() {
   const policy=h.options.refetchInterval;
   return typeof policy === "function" ? policy({state:{data:h.quote,dataUpdatedAt:h.updated}}) : policy;
 }
-beforeEach(() => {window.sessionStorage.clear(); window.localStorage.clear(); h.preview={}; h.confirmError=undefined; h.recovery=undefined; h.channels=undefined; h.deferPreview=false; h.resolvePreview=undefined; vi.stubGlobal("React", React); vi.useFakeTimers(); vi.setSystemTime(start); quote(start,start,10_000);});
+beforeEach(() => {window.sessionStorage.clear(); window.localStorage.clear(); h.preview={}; h.confirmError=undefined; h.recovery=undefined; h.channels=[{id:101,title:"Fixture channel"}]; window.localStorage.setItem("cg-analyst-create-preferences:fixture-analyst", JSON.stringify({channelIds:[101]})); h.deferPreview=false; h.resolvePreview=undefined; vi.stubGlobal("React", React); vi.useFakeTimers(); vi.setSystemTime(start); quote(start,start,10_000);});
 afterEach(() => {cleanup(); vi.unstubAllGlobals(); vi.useRealTimers(); vi.restoreAllMocks(); h.refresh.mockClear(); h.noop.mockClear();});
 
 it("refreshes a visible MARKET workspace well before the hard expiry on each healthy polling cycle", () => {

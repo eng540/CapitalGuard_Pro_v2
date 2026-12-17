@@ -1,4 +1,5 @@
 """Retired manual MARKET remains readable as historical provenance, never writable."""
+from tests.reviewed_creation_fixture import persist_reviewed_fixture
 from contextlib import nullcontext
 from decimal import Decimal
 from types import SimpleNamespace
@@ -44,7 +45,7 @@ def event_data(h):
 async def test_old_direct_market_manual_fallback_cannot_allocate_any_row(monkeypatch):
     h = harness(monkeypatch, [None])
     with pytest.raises(core.RecommendationValidationError, match='reviewed venue price.*LIMIT'):
-        await h.creator.create_and_publish_recommendation_async('42', h.db, **h.draft,
+        await persist_reviewed_fixture(h.creator, '42', h.db, **h.draft,
             entry=Decimal('97'), stop_loss=Decimal('80'), targets=[{'price':Decimal('110'),'close_percent':100}])
     h.db.add.assert_not_called()
     h.creator.schedule_activation_after_commit.assert_not_called()

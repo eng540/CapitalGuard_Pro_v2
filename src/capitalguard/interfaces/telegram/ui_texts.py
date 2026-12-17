@@ -937,7 +937,8 @@ async def build_trade_card_text(
         return "📊 <b>SIGNAL ERROR</b>"
 
 # --- Review Function ---
-def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[float] = None) -> str:
+def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[float] = None, *,
+                                 notes_in_messages: bool = False) -> str:
     asset = draft.get("asset", "SYMBOL")
     side = draft.get("side", "LONG")
     entry = _to_decimal(draft.get("entry", 0))
@@ -962,8 +963,10 @@ def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[
         f"Stop Loss: <code>{_h(format(sl, 'f'))}</code>\n"
     )
 
-    notes = str(draft.get('notes') or '').strip()
-    note_line = f"\n📝 <b>الملاحظات:</b> {_h(notes)}\n" if notes else ""
+    notes = str(draft.get('notes') or '')
+    # Long notes are delivered in full before we expose the approval keyboard.
+    note_line = ('\n📝 الملاحظات الكاملة في الرسائل السابقة.\n' if notes_in_messages else
+                 f"\n📝 <b>الملاحظات:</b> {_h(notes[:300])}\n" if notes.strip() else "")
     if draft.get('entry_plan_terms') is not None:
         from types import SimpleNamespace
         from capitalguard.domain.entities import Targets
