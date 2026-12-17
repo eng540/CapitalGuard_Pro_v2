@@ -3,6 +3,7 @@ import { withWorkspaceQuery } from "@/lib/workspace-navigation";
 import DashboardLayout from "@/components/DashboardLayout";
 import { SectionTitle, StatusPill } from "@/components/finance-ui";
 import { trpc } from "@/lib/trpc";
+import { localizedUserTradeEventLabel } from "@/lib/user-trade-event-copy";
 import { BellRing, CircleGauge, ListTree, LoaderCircle, X } from "lucide-react";
 import React, { useEffect, useState } from "react";
 import { Link, useLocation, useSearch } from "wouter";
@@ -119,26 +120,85 @@ export default function Recommendations() {
     {!query.isLoading && !query.isError && query.data && rows.length === 0 ? <WorkspaceReadState state="empty" className="mt-5" message="لا توجد توصيات أو صفقات متتبعة لهذا الحساب حالياً." /> : null}
     {!query.isLoading && !query.isError && rows.length > 0 && visibleRows.length === 0 ? <WorkspaceReadState state="empty" className="mt-5" message="لا توجد سجلات ضمن هذا المرشح." /> : null}
     {!query.isLoading && !query.isError && visibleRows.length > 0 ? <div className="mt-5 grid gap-4 lg:grid-cols-3">{visibleRows.map((row, index) => <article key={row.public_ref} className="rounded-3xl border border-white/8 bg-card/70 p-5"><div className="flex items-start justify-between"><div><p className="font-mono text-[11px] text-cyan-300"><span className="ml-2 text-muted-foreground">{index + 1}.</span>{row.display_ref}</p><h2 className="mt-2 text-2xl font-semibold">{row.asset}</h2></div><StatusPill value={row.status} /></div><p className={row.side.toUpperCase() === "LONG" ? "mt-3 text-sm text-emerald-300" : "mt-3 text-sm text-rose-300"}>{row.side.toUpperCase()} · {row.source_type}</p>{row.source?.public_ref ? <p className="mt-2 text-xs text-muted-foreground">المصدر: <span className="font-mono text-cyan-200">{row.source.public_ref}</span></p> : null}<div className="mt-5 grid grid-cols-2 gap-3"><Cell label="Entry" value={row.entry} /><Cell label="Stop" value={row.stop_loss} /></div><div className="mt-3 rounded-2xl bg-white/[.035] p-4"><p className="text-[11px] text-muted-foreground">الأهداف</p><p className="mt-1 text-sm font-medium">{row.targets.length} targets</p></div><button type="button" onClick={() => selectRecommendation(row.public_ref)} className="mt-4 rounded-xl border border-cyan-300/25 px-3 py-2 text-xs font-medium text-cyan-100 transition hover:bg-cyan-300/10">عرض التفاصيل</button><div className="mt-5 border-t border-white/7 pt-4"><p className="mb-3 flex items-center gap-2 text-xs font-medium"><ListTree className="h-4 w-4 text-violet-300" />Timeline</p><div className="space-y-2 text-xs text-muted-foreground">{row.timeline.length ? row.timeline.map((event) => <p key={`${event.event_type}-${event.event_timestamp}`}>• {event.event_type} <span className="text-cyan-200">{new Date(event.event_timestamp).toLocaleString("ar-SA")}</span></p>) : <p>لا توجد أحداث مسجلة بعد.</p>}</div></div></article>)}</div> : null}
-    {selectedRef ? <DetailSheet /> : null}
+    {selectedRef ? detailSheet(selectedRef) : null}
   </div></DashboardLayout>;
 
-  function DetailSheet() {
-    const Sheet = ({ children }: { children: React.ReactNode }) => <section className="fixed inset-x-4 bottom-4 z-50 mx-auto max-w-xl rounded-3xl border border-cyan-300/20 bg-slate-950/95 p-5 shadow-2xl backdrop-blur" aria-live="polite"><div className="flex items-start justify-between gap-4"><div><p className="font-mono text-xs text-cyan-300">{selectedRef}</p><h2 className="mt-1 text-lg font-semibold">تفاصيل التوصية</h2></div><button type="button" onClick={() => selectRecommendation("")} aria-label="إغلاق التفاصيل" className="rounded-lg p-2 text-muted-foreground hover:bg-white/10"><X className="h-4 w-4" /></button></div>{children}</section>;
-    if (detailQuery.isLoading) return <Sheet><p className="mt-4 text-sm text-muted-foreground">جارٍ التحقق من الملكية وتحميل التفاصيل…</p></Sheet>;
-    if (detailQuery.isError || !detailQuery.data || !("item" in detailQuery.data)) return <Sheet><WorkspaceReadState className="mt-4" state="failure" message="تعذر فتح هذه التوصية. أغلق التفاصيل وأعد فتحها من القائمة." /></Sheet>;
+  function detailSheet(ref: string) {
+
+    if (detailQuery.isLoading) return <TradeDetailSheet reference={ref} onClose={() => selectRecommendation("")}><p className="mt-4 text-sm text-muted-foreground">جارٍ التحقق من حق الاطلاع وتحميل التفاصيل…</p></TradeDetailSheet>;
+    if (detailQuery.isError || !detailQuery.data || !("item" in detailQuery.data)) return <TradeDetailSheet reference={ref} onClose={() => selectRecommendation("")}><WorkspaceReadState className="mt-4" state="failure" message="تعذر فتح هذه التوصية. أغلق التفاصيل وأعد فتحها من القائمة." /></TradeDetailSheet>;
     const item = detailQuery.data.item;
-    const remainingOpenSizePercent = Number(item.open_size_percent);
+    if (item.public_ref !== ref) return <TradeDetailSheet reference={ref} onClose={() => selectRecommendation("")}><p role="status" className="mt-4 text-sm text-muted-foreground">جارٍ تحميل تفاصيل السجل المطلوب…</p></TradeDetailSheet>;
+    const remainingOpenSizePercent = typeof item.open_size_percent === "number" ? item.open_size_percent : NaN;
     const partialAvailable = Number.isFinite(remainingOpenSizePercent) && remainingOpenSizePercent > 0;
-    return <Sheet><div className="mt-4 grid grid-cols-2 gap-3"><Cell label="الحالة" value={item.status} /><Cell label="الحجم المتبقي" value={`${item.open_size_percent}%`} /><Cell label="وقت القراءة" value={formatReadTime(detailQuery.data.as_of)} /><Cell label="المصدر" value={item.source?.public_ref ?? "سجل متداول مباشر"} /><Cell label="الحماية" value={item.protection?.active ? `${item.protection.mode}${item.protection.trailing_value ? ` · ${item.protection.trailing_value}` : ""}` : "غير مفعلة"} /></div>
+    const hasPosition = item.status === "ACTIVATED" || item.status === "CLOSED";
+    const latest = item.timeline[0];
+    return <TradeDetailSheet reference={ref} onClose={() => selectRecommendation("")}>
+      <p className="mt-3 text-sm"><bdi className="font-semibold">{item.asset}</bdi> · {traderStatusLabel(item.status)}</p>
+      <dl className="mt-2 grid grid-cols-2 gap-2">
+        <DetailMetric label="سعر الدخول" value={displayPrice(item.entry)} />
+        <DetailMetric label="وقف الخسارة الحالي" value={displayPrice(item.stop_loss)} />
+        <DetailMetric label="الحجم المتبقي" value={hasPosition && Number.isFinite(remainingOpenSizePercent) && remainingOpenSizePercent >= 0 && remainingOpenSizePercent <= 100 ? `${remainingOpenSizePercent}%` : hasPosition ? "غير متاح" : "لا مركز مفتوح"} />
+        <DetailMetric label="الحماية الآلية" value={protectionLabel(item.protection)} />
+      </dl>
+      {latest ? <div className="mt-3 rounded-lg border-s-2 border-cyan-300/55 bg-cyan-300/5 px-3 py-2 text-sm">
+        <p className="font-medium">آخر حدث مسجّل: {localizedUserTradeEventLabel(latest.event_type)}</p>
+        <p className="text-xs text-muted-foreground"><bdi>{formatReadTime(latest.event_timestamp)}</bdi></p>
+      </div> : <p className="mt-3 text-sm text-muted-foreground">لا توجد أحداث مسجّلة في القراءة الحالية.</p>}
+      <details className="mt-3 rounded-lg border border-white/10 p-3 text-sm">
+        <summary className="cursor-pointer font-medium">سجل الأحداث ومصدر القراءة</summary>
+        <p className="mt-2 text-xs text-muted-foreground">المصدر: <bdi>{item.source?.public_ref ?? (item.source || item.source_type === "TRACKED_RECOMMENDATION" ? "توصية متتبعة" : "سجل متداول مباشر")}</bdi> · وقت القراءة: <bdi>{formatReadTime(detailQuery.data.as_of)}</bdi></p>
+        {latest ? <>
+          <p className="mt-2 text-xs text-muted-foreground">حتى ثمانية أحداث. هذه أوقات تسجيل الأحداث، وليست أوقات تنفيذ أوامر في البورصة.</p>
+          <ol className="mt-2 space-y-2">{item.timeline.map((event, index) => <li key={`${event.event_timestamp}-${event.event_type}-${index}`} className="flex flex-wrap justify-between gap-x-2 border-t border-white/10 pt-2"><span>{localizedUserTradeEventLabel(event.event_type)}</span><bdi className="text-xs text-muted-foreground">{formatReadTime(event.event_timestamp)}</bdi></li>)}</ol>
+        </> : null}
+      </details>
       {["WATCHLIST", "PENDING_ACTIVATION"].includes(item.status) ? <div className="mt-4 space-y-3 rounded-2xl border border-amber-300/20 bg-amber-300/5 p-4"><div><p className="text-sm font-medium text-amber-100">إدارة سجل غير مفعّل بأمان</p><p className="mt-1 text-xs text-muted-foreground">يمكن تعديل الدخول أو إلغاء التتبع فقط. لا يرسل المتصفح سعراً للإغلاق ولا يلمس Core أي سجل مفعّل أو طرفي.</p></div>{closeNotice ? <p className="text-xs text-cyan-100">{closeNotice}</p> : null}<div className="rounded-xl border border-cyan-300/20 bg-cyan-300/5 p-3"><p className="text-xs font-medium text-cyan-100">تعديل سعر الدخول</p><p className="mt-1 text-[11px] text-muted-foreground">أدخل قيمة جديدة موجبة. التحقق النهائي من الوقف والأهداف والاتجاه يتم داخل Core.</p><label className="mt-3 block text-xs text-muted-foreground" htmlFor="pending-entry-price">سعر الدخول الجديد</label><input id="pending-entry-price" aria-label="سعر الدخول الجديد" inputMode="decimal" type="number" min="0.00000001" step="0.00000001" value={pendingEntryValue} onChange={(event) => { setPendingEntryValue(event.target.value); setEntryUpdateIdempotencyKey(null); }} className="mt-1 w-full rounded-xl border border-white/15 bg-slate-950 px-3 py-2 text-sm outline-none ring-cyan-300/50 focus:ring-2" placeholder={`الحالي: ${item.entry}`} />{!entryUpdateIdempotencyKey ? <button type="button" onClick={() => requestPendingEntryUpdate(Number(item.entry))} className="mt-3 rounded-xl border border-cyan-300/35 px-3 py-2 text-xs font-medium text-cyan-100 hover:bg-cyan-300/10">طلب تعديل الدخول</button> : <div className="mt-3 flex flex-wrap gap-2"><button type="button" disabled={entryUpdateMutation.isPending} onClick={confirmPendingEntryUpdate} className="inline-flex items-center gap-2 rounded-xl bg-cyan-300 px-3 py-2 text-xs font-semibold text-slate-950 disabled:opacity-60">{entryUpdateMutation.isPending ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : null}تأكيد تعديل الدخول</button><button type="button" disabled={entryUpdateMutation.isPending} onClick={() => { setEntryUpdateIdempotencyKey(null); setCloseNotice(null); }} className="rounded-xl border border-white/15 px-3 py-2 text-xs text-muted-foreground">إلغاء</button></div>}</div><div><p className="text-sm font-medium text-amber-100">إلغاء تتبع معلق آمن</p><p className="mt-1 text-xs text-muted-foreground">لم تدخل هذه الصفقة السوق بعد. لن يرسل المتصفح سعراً، ولن يسجل Core سعر خروج أو PnL.</p>{!cancelIdempotencyKey ? <button type="button" onClick={requestCancelPending} className="mt-3 rounded-xl border border-amber-300/35 px-3 py-2 text-xs font-medium text-amber-100 hover:bg-amber-300/10">طلب إلغاء التتبع</button> : <div className="mt-3 flex flex-wrap gap-2"><button type="button" disabled={cancelMutation.isPending} onClick={confirmCancelPending} className="inline-flex items-center gap-2 rounded-xl bg-amber-300 px-3 py-2 text-xs font-semibold text-slate-950 disabled:opacity-60">{cancelMutation.isPending ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : null}تأكيد الإلغاء</button><button type="button" disabled={cancelMutation.isPending} onClick={() => { setCancelIdempotencyKey(null); setCloseNotice(null); }} className="rounded-xl border border-white/15 px-3 py-2 text-xs text-muted-foreground">رجوع</button></div>}</div></div> : null}
       {item.status === "ACTIVATED" ? <div className="mt-4 space-y-3 rounded-2xl border border-amber-300/20 bg-amber-300/5 p-4"><div><p className="text-sm font-medium text-amber-100">إدارة صفقة مفعّلة بأمان</p><p className="mt-1 text-xs text-muted-foreground">لا يرسل المتصفح سعراً أو وقفاً. Core يفرض الملكية والحالة وسعر الدخول للتعادل.</p></div>{closeNotice ? <p className="text-xs text-cyan-100">{closeNotice}</p> : null}<div className="rounded-xl border border-emerald-300/20 bg-emerald-300/5 p-3"><p className="text-xs font-medium text-emerald-100">تحريك الوقف إلى التعادل</p><p className="mt-1 text-[11px] text-muted-foreground">سيستعمل Core سعر الدخول المحفوظ فقط، ويرفض أي تغيير يضعف وقفاً محمياً بالفعل.</p>{!breakevenIdempotencyKey ? <button type="button" onClick={requestBreakeven} className="mt-3 rounded-xl border border-emerald-300/35 px-3 py-2 text-xs font-medium text-emerald-100 hover:bg-emerald-300/10">طلب تحريك الوقف إلى التعادل</button> : <div className="mt-3 flex flex-wrap gap-2"><button type="button" disabled={breakevenMutation.isPending} onClick={confirmBreakeven} className="inline-flex items-center gap-2 rounded-xl bg-emerald-300 px-3 py-2 text-xs font-semibold text-slate-950 disabled:opacity-60">{breakevenMutation.isPending ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : null}تأكيد التحريك إلى التعادل</button><button type="button" disabled={breakevenMutation.isPending} onClick={() => { setBreakevenIdempotencyKey(null); setCloseNotice(null); }} className="rounded-xl border border-white/15 px-3 py-2 text-xs text-muted-foreground">إلغاء</button></div>}</div>{partialAvailable ? <div className="rounded-xl border border-white/10 bg-black/10 p-3"><p className="text-xs font-medium text-cyan-100">إغلاق جزئي</p><p className="mt-1 text-[11px] text-muted-foreground">أدخل نسبة من الكمية الأصلية، موجبة وأقل من المتبقي ({item.open_size_percent}%). الإغلاق الكامل له إجراء مستقل.</p><label className="mt-3 block text-xs text-muted-foreground" htmlFor="partial-close-percent">نسبة الإغلاق الجزئي</label><input id="partial-close-percent" aria-label="نسبة الإغلاق الجزئي" inputMode="decimal" type="number" min="0.01" max={Math.max(0, remainingOpenSizePercent - 0.01)} step="0.01" value={partialClosePercent} onChange={(event) => { setPartialClosePercent(event.target.value); setPartialCloseIdempotencyKey(null); }} className="mt-1 w-full rounded-xl border border-white/15 bg-slate-950 px-3 py-2 text-sm outline-none ring-cyan-300/50 focus:ring-2" placeholder="مثال: 25" />{!partialCloseIdempotencyKey ? <button type="button" onClick={() => requestPartialClose(remainingOpenSizePercent)} className="mt-3 rounded-xl border border-cyan-300/35 px-3 py-2 text-xs font-medium text-cyan-100 hover:bg-cyan-300/10">طلب إغلاق جزئي</button> : <div className="mt-3 flex flex-wrap gap-2"><button type="button" disabled={partialCloseMutation.isPending} onClick={confirmPartialClose} className="inline-flex items-center gap-2 rounded-xl bg-cyan-300 px-3 py-2 text-xs font-semibold text-slate-950 disabled:opacity-60">{partialCloseMutation.isPending ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : null}تأكيد الإغلاق الجزئي</button><button type="button" disabled={partialCloseMutation.isPending} onClick={() => { setPartialCloseIdempotencyKey(null); setCloseNotice(null); }} className="rounded-xl border border-white/15 px-3 py-2 text-xs text-muted-foreground">إلغاء</button></div>}</div> : <p className="rounded-xl border border-amber-300/20 p-3 text-xs text-amber-100">لا تتوفر قيمة الحجم المتبقي من Core حالياً؛ أعد تحديث القراءة قبل طلب إغلاق جزئي.</p>}{!closeIdempotencyKey ? <button type="button" onClick={requestClose} className="rounded-xl border border-amber-300/35 px-3 py-2 text-xs font-medium text-amber-100 hover:bg-amber-300/10">طلب إغلاق يدوي كامل</button> : <div className="flex flex-wrap gap-2"><button type="button" disabled={closeMutation.isPending} onClick={confirmClose} className="inline-flex items-center gap-2 rounded-xl bg-amber-300 px-3 py-2 text-xs font-semibold text-slate-950 disabled:opacity-60">{closeMutation.isPending ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : null}تأكيد الإغلاق الكامل</button><button type="button" disabled={closeMutation.isPending} onClick={() => { setCloseIdempotencyKey(null); setCloseNotice(null); }} className="rounded-xl border border-white/15 px-3 py-2 text-xs text-muted-foreground">إلغاء</button></div>}</div> : null}
-      {!['WATCHLIST', 'PENDING_ACTIVATION', 'ACTIVATED'].includes(item.status) ? <p className="mt-4 text-xs text-emerald-200">هذا السجل طرفي بالفعل؛ لا يظهر أمر إغلاق أو إلغاء مكرر.</p> : null}<p className="mt-4 text-xs text-muted-foreground">الواجهة تفرّق بين إلغاء سجل لم يدخل السوق وإجراءات السجل المفعّل؛ لا يوجد تنفيذ سوقي أو تعديل تلقائي.</p></Sheet>;
+      {!['WATCHLIST', 'PENDING_ACTIVATION', 'ACTIVATED'].includes(item.status) ? <p className="mt-4 text-xs text-emerald-200">هذا السجل طرفي بالفعل؛ لا يظهر أمر إغلاق أو إلغاء مكرر.</p> : null}<p className="mt-4 text-xs text-muted-foreground">الواجهة تفرّق بين إلغاء سجل لم يدخل السوق وإجراءات السجل المفعّل؛ لا يوجد تنفيذ سوقي أو تعديل تلقائي.</p></TradeDetailSheet>;
   }
+}
+
+function TradeDetailSheet({ reference, onClose, children }: { reference: string; onClose: () => void; children: React.ReactNode }) {
+  return <section className="fixed inset-x-4 bottom-4 z-50 mx-auto max-w-xl rounded-3xl border border-cyan-300/20 max-h-[calc(100dvh-2rem)] overflow-y-auto overscroll-contain bg-slate-950/95 p-4 shadow-2xl backdrop-blur sm:p-5" aria-labelledby="trade-details-title" aria-live="polite"><div className="flex items-start justify-between gap-4"><div><p className="font-mono text-xs text-cyan-300">{reference}</p><h2 id="trade-details-title" className="mt-1 text-lg font-semibold">تفاصيل الصفقة والمتابعة</h2></div><button type="button" onClick={onClose} aria-label="إغلاق التفاصيل" className="rounded-lg p-2 text-muted-foreground hover:bg-white/10"><X className="h-4 w-4" /></button></div>{children}</section>;
 }
 
 function Summary({ label, value, tone }: { label: string; value: number; tone: "cyan" | "amber" | "emerald" | "violet" }) { const colors = { cyan: "text-cyan-200", amber: "text-amber-200", emerald: "text-emerald-200", violet: "text-violet-200" }; return <div className="rounded-2xl border border-white/8 bg-white/[.025] p-3"><p className="text-xs text-muted-foreground">{label}</p><p className={`mt-1 text-2xl font-semibold ${colors[tone]}`}>{value}</p></div>; }
 function FilterButton({ active, onClick, children }: { active: boolean; onClick: () => void; children: React.ReactNode }) { return <button type="button" role="tab" aria-selected={active} onClick={onClick} className={`rounded-xl border px-3 py-2 text-xs transition ${active ? "border-cyan-300/40 bg-cyan-300/10 text-cyan-100" : "border-white/10 text-muted-foreground hover:border-white/20"}`}>{children}</button>; }
 function Cell({ label, value }: { label: string; value: unknown }) { return <div className="rounded-xl bg-white/[.04] p-3"><p className="text-[10px] text-muted-foreground">{label}</p><p className="mt-1 text-sm font-medium">{String(value ?? "—")}</p></div>; }
+
+function DetailMetric({ label, value }: { label: string; value: string }) {
+  return <div className="rounded-lg bg-white/[.045] px-2.5 py-2">
+    <dt className="text-xs text-muted-foreground">{label}</dt><dd className="text-sm font-semibold"><bdi>{value}</bdi></dd>
+  </div>;
+}
+
+function displayPrice(value: number) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? String(value) : "غير متاح";
+}
+
+function traderStatusLabel(status: string) {
+  switch (status) {
+    case "WATCHLIST": return "قيد المتابعة";
+    case "PENDING_ACTIVATION": return "بانتظار التفعيل";
+    case "ACTIVATED": return "صفقة مفعّلة";
+    case "CLOSED": return "صفقة مغلقة";
+    case "CANCELLED": return "أُلغي التتبع";
+    default: return "الحالة غير متاحة";
+  }
+}
+
+function protectionLabel(protection: { mode: string; active: boolean } | undefined) {
+  if (!protection || typeof protection.active !== "boolean") return "غير متاحة";
+  if (!protection.active) return "غير مفعّلة";
+  switch (protection.mode) {
+    case "FIXED": return "وقف حماية ثابت";
+    case "TRAILING": return "وقف متحرك";
+    case "BREAK_EVEN": return "حماية بالتعادل";
+    case "TIME_BASED": return "حماية بمهلة زمنية";
+    default: return "نوع الحماية غير متاح";
+  }
+}
 
 function formatReadTime(value: string | null | undefined) {
   if (!value) return "غير متاح";

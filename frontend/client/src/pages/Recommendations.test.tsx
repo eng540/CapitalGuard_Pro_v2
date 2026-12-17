@@ -1,5 +1,5 @@
 import React from "react";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mutate = vi.fn();
@@ -70,19 +70,53 @@ describe("UserTrade close surface", () => {
   it("does not open an overlong URL reference outside the Core API length limit", () => {
     window.history.replaceState(null, "", `/recommendations?ref=${"r".repeat(81)}`);
     render(<Recommendations />);
-    expect(screen.queryByText("تفاصيل التوصية")).toBeNull();
+    expect(screen.queryByText("تفاصيل الصفقة والمتابعة")).toBeNull();
     window.history.replaceState(null, "", "/");
   });
   it("opens a signed actor’s detail from an encoded reference and clears only ref on dismissal", () => {
     window.history.replaceState(null, "", `/recommendations?ref=${encodeURIComponent(activeItem.public_ref)}&keep=1#recommendations`);
     render(<Recommendations />);
-    expect(screen.getByText("تفاصيل التوصية")).toBeTruthy();
+    expect(screen.getByText("تفاصيل الصفقة والمتابعة")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "إغلاق التفاصيل" }));
     expect(window.location.search).toBe("?keep=1");
     expect(window.location.hash).toBe("#recommendations");
-    expect(screen.queryByText("تفاصيل التوصية")).toBeNull();
+    expect(screen.queryByText("تفاصيل الصفقة والمتابعة")).toBeNull();
     window.history.replaceState(null, "", "/");
   });
+  it("pairs prices and the last saved event from the authorized detail, with no action sent", () => {
+    detailState = { ...detailState, data: { ...(detailState.data as object), item: { ...activeItem,
+      open_size_percent: 75,
+      protection: { mode: "TRAILING", active: true, trailing_value: 3, break_even_after_profit_pct: null },
+      timeline: [
+        {event_type:"MANUAL_STOP_MOVED_TO_BREAKEVEN",event_timestamp:"2026-08-22T12:00:00Z"},
+        {event_type:"TP2",event_timestamp:"2026-08-22T11:00:00Z"},
+        {event_type:"UNKNOWN_EVENT",event_timestamp:"2026-08-22T10:00:00Z"},
+      ]
+    } } };
+    render(<Recommendations />);
+    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    const sheet = within(screen.getByRole("region", {name:"تفاصيل الصفقة والمتابعة"}));
+    expect(sheet.getByText("وقف الخسارة الحالي").nextSibling?.textContent).toBe("69000");
+    expect(sheet.getByText("الحجم المتبقي").nextSibling?.textContent).toBe("75%");
+    expect(sheet.getByText("وقف متحرك")).toBeTruthy();
+    expect(sheet.getByText("آخر حدث مسجّل: نقل الوقف إلى التعادل")).toBeTruthy();
+    expect(sheet.getByText("تحقق الهدف 2")).toBeTruthy();
+    expect(sheet.getByText("حدث مسجّل في سجل الصفقة")).toBeTruthy();
+    expect(sheet.queryByText(/UNKNOWN_EVENT|TRAILING|TP2/)).toBeNull();
+    expect(mutate).not.toHaveBeenCalled();
+    expect(partialMutate).not.toHaveBeenCalled();
+    expect(breakevenMutate).not.toHaveBeenCalled();
+  });
+
+  it("does not show details or actions from a different reference", () => {
+    detailState = { ...detailState, data: { ...(detailState.data as object), item: { ...activeItem, public_ref: "OTHER-TRADE" } } };
+    render(<Recommendations />);
+    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    expect(screen.getByText("جارٍ تحميل تفاصيل السجل المطلوب…")).toBeTruthy();
+    expect(screen.queryByText("وقف الخسارة الحالي")).toBeNull();
+    expect(screen.queryByText("طلب إغلاق يدوي كامل")).toBeNull();
+  });
+
   it("requires explicit confirmation before close and sends only public_ref with an idempotency key", () => {
     render(<Recommendations />);
     fireEvent.click(screen.getByText("عرض التفاصيل"));
@@ -109,6 +143,7 @@ describe("UserTrade close surface", () => {
     render(<Recommendations />);
     fireEvent.click(screen.getByText("عرض التفاصيل"));
     expect(screen.getByText("طلب إلغاء التتبع")).toBeTruthy();
+    expect(screen.getByText("لا مركز مفتوح")).toBeTruthy();
     expect(screen.queryByText("طلب إغلاق يدوي كامل")).toBeNull();
     fireEvent.click(screen.getByText("طلب إلغاء التتبع"));
     fireEvent.click(screen.getByText("تأكيد الإلغاء"));
