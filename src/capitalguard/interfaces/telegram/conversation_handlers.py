@@ -426,6 +426,35 @@ async def method_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE, db_s
     await safe_edit_message(query, text=prompt)
     return AWAIT_TEXT_INPUT
 
+async def _editable_method_preview(update, context, draft, retry_state):
+    """Re-use the actor-bound editable preview for existing private input methods."""
+    from capitalguard.interfaces.telegram import text_signal_handler as tsh
+
+    message = update.message
+    if not tsh._private_editor_actor(getattr(message, 'from_user', None), message):
+        return None  # existing non-private fallback remains unchanged
+    if getattr(message, 'forward_origin', None) is not None:
+        return retry_state  # never turn a channel forward into a new recommendation
+    actor = tsh._resolve_db_user(update)
+    if not tsh._is_analyst_user(update, actor):
+        clean_creation_state(context)
+        await message.reply_text('إنشاء التوصيات للمحلّل النشط في محادثته الخاصة فقط.')
+        return ConversationHandler.END
+    preview = tsh.new_preview_state(message.text or '', draft, message.message_id, message.date)
+    preview['order_type'] = draft['order_type']
+    preview['notes'] = draft.get('notes')
+    preview['leverage'] = draft.get('leverage_x')
+    if draft.get('input_mode') in {'rec', 'editor'}:
+        preview['order_type_inferred'] = True  # these forms express a numeric LIMIT, not MARKET
+    if 'market_slippage_pct' in draft:
+        preview['market_slippage_pct'] = draft['market_slippage_pct']
+    await tsh.send_creation_preview(message, context, preview)
+    if tsh.get_preview(context) is not preview:
+        return retry_state  # an edit of the previous preview is already in progress
+    context.user_data.pop(DRAFT_KEY, None)
+    return ConversationHandler.END
+
+
 async def received_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """معالجة الإدخال النصي."""
     if await handle_timeout(update, context, CONVERSATION_TIMEOUT_CREATION, LAST_ACTIVITY_KEY_CREATION, clean_creation_state):
@@ -440,6 +469,9 @@ async def received_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     if data:
         draft.update(data)
+        editable = await _editable_method_preview(update, context, draft, AWAIT_TEXT_INPUT)
+        if editable is not None:
+            return editable
         next_state = await show_review_card(update, context)
         return AWAITING_PRICES if next_state == AWAITING_PRICES else AWAITING_REVIEW
 
@@ -774,6 +806,9 @@ async def prices_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             draft.update({"entry": entry, "stop_loss": stop_loss, "targets": targets})
 
         if not draft.get("targets"): raise ValueError("لم يتم تحليل أي أهداف صالحة.")
+        editable = await _editable_method_preview(update, context, draft, AWAITING_PRICES)
+        if editable is not None:
+            return editable
         next_state = await show_review_card(update, context)
         return AWAITING_PRICES if next_state == AWAITING_PRICES else AWAITING_REVIEW
 
@@ -1545,7 +1580,7 @@ def register_conversation_handlers(app: Application):
         ],
         states={
             SELECT_METHOD: [CallbackQueryHandler(method_chosen, pattern="^method_")],
-            AWAIT_TEXT_INPUT: [MessageHandler(filters.TEXT & ~filters.COMMAND, received_text_input)],
+            AWAIT_TEXT_INPUT: [MessageHandler(filters.TEXT & ~filters.COMMAND & ~filters.FORWARDED, received_text_input)],
             AWAITING_ASSET: [
                 CallbackQueryHandler(asset_handler, pattern="^asset_"),
                 MessageHandler(filters.TEXT & ~filters.COMMAND, asset_handler)
@@ -1555,7 +1590,7 @@ def register_conversation_handlers(app: Application):
                 CallbackQueryHandler(market_handler, pattern="^market_")
             ],
             AWAITING_TYPE: [CallbackQueryHandler(type_handler, pattern="^type_")],
-            AWAITING_PRICES: [MessageHandler(filters.TEXT & ~filters.COMMAND, prices_handler)],
+            AWAITING_PRICES: [MessageHandler(filters.TEXT & ~filters.COMMAND & ~filters.FORWARDED, prices_handler)],
             AWAIT_SIGNAL_TEXT: [
                 MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND & ~filters.REPLY & ~filters.FORWARDED, received_signal_text),
                 CallbackQueryHandler(text_signal_approve_entry, pattern="^txtrec:ok:"),
