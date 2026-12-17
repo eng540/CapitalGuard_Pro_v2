@@ -1,4 +1,4 @@
-"""Configure the existing Telegram Mini App entry for one private owner chat."""
+"""Configure the inherited and private-owner Telegram Mini App entries."""
 
 import asyncio
 import ipaddress
@@ -92,4 +92,40 @@ async def configure_owner_web_app_menu(bot: Bot, web_url: str | None, chat_id: i
     except Exception:
         return fail("request_failed")
     _log.info("telegram_owner_web_app_menu verified")
+    return True
+
+
+async def configure_default_web_app_menu(bot: Bot, web_url: str | None) -> bool:
+    """Set Telegram's inherited private-chat entry without editing any override."""
+    if not web_url:
+        return False
+    step = "validate_config"
+
+    def fail(reason: str) -> bool:
+        _log.warning("telegram_default_web_app_menu verification_failed step=%s reason=%s", step, reason)
+        return False
+
+    try:
+        origin = _https_origin(web_url)
+        async with asyncio.timeout(6):
+            step = "get_default_menu"
+            # Omitting chat_id selects Telegram's default private-chat menu.
+            if _mismatch(await bot.get_chat_menu_button(), origin) is not None:
+                step = "set_default_menu"
+                configured = await bot.set_chat_menu_button(
+                    menu_button=MenuButtonWebApp(text=_LABEL, web_app=WebAppInfo(url=origin)),
+                )
+                if not configured:
+                    return fail("rejected")
+                step = "get_default_menu_readback"
+                mismatch = _mismatch(await bot.get_chat_menu_button(), origin)
+                if mismatch is not None:
+                    return fail(mismatch)
+    except TimeoutError:
+        return fail("timeout")
+    except ValueError:
+        return fail("invalid_origin" if step == "validate_config" else "invalid_response")
+    except Exception:
+        return fail("request_failed")
+    _log.info("telegram_default_web_app_menu verified")
     return True

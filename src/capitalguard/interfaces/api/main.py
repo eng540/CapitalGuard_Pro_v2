@@ -31,7 +31,9 @@ from telegram.ext import Application, ContextTypes, BasePersistence
 from capitalguard.config import settings, validate_r5_noncommercial_controls
 from capitalguard.boot import bootstrap_app, build_services
 from capitalguard.interfaces.telegram.handlers import register_all_handlers
-from capitalguard.interfaces.telegram.owner_web_app_menu import configure_owner_web_app_menu, configured_web_app_origin
+from capitalguard.interfaces.telegram.owner_web_app_menu import (
+    configure_default_web_app_menu, configure_owner_web_app_menu, configured_web_app_origin,
+)
 from capitalguard.interfaces.telegram.handler_flow import safe_update_error_handler, track_private_events_dispatch
 from capitalguard.interfaces.api.routers import auth as auth_router
 from capitalguard.interfaces.api.routers import webapp as webapp_router
@@ -403,6 +405,7 @@ async def on_startup():
     await configure_owner_web_app_menu(
         ptb_app.bot, settings.TELEGRAM_WEB_APP_URL, settings.TELEGRAM_WEB_APP_OWNER_CHAT_ID,
     )
+    await configure_default_web_app_menu(ptb_app.bot, settings.TELEGRAM_WEB_APP_URL)
 
     if settings.TELEGRAM_WEBHOOK_URL:
         webhook_secret = validate_telegram_webhook_secret(settings.TELEGRAM_WEBHOOK_SECRET)
