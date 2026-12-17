@@ -31,15 +31,17 @@ export function RecommendationLevels({ entry, stop, targets }: { entry: unknown;
   const levels: Level[] = [
     { kind: "entry", index: 0, price: readPrice(entry) },
     { kind: "stop", index: 0, price: readPrice(stop) },
-    ...(targetList ?? []).map((target: unknown, index): Level => ({
+    ...Array.from(targetList ?? [], (target: unknown, index): Level => ({
       kind: "target", index: index + 1,
       price: readPrice(target !== null && typeof target === "object" && "price" in target ? target.price : target),
     })),
   ];
+  // A subset would change the scale and could misrepresent the saved recommendation.
+  const complete = Boolean(targetList?.length) && levels.every(({ price }) => price !== null);
   let min: Price | null = null;
   let max: Price | null = null;
   const plotted = new Map<string, { kind: Kind; price: Price }>();
-  for (const { kind, price } of levels) {
+  for (const { kind, price } of complete ? levels : []) {
     if (!price) continue;
     plotted.set(`${kind}-${price.value}`, { kind, price });
     if (!min || price.value < min.value) min = price;
@@ -65,7 +67,7 @@ export function RecommendationLevels({ entry, stop, targets }: { entry: unknown;
           <bdi className="break-all">{domain.min.text}</bdi><bdi className="break-all">{domain.max.text}</bdi>
         </div>
       </div>
-    </div> : <p className="mt-3 text-xs text-muted-foreground">{copy.noLevels}</p>}
+    </div> : complete ? <p className="mt-3 text-xs text-muted-foreground">{copy.noLevels}</p> : null}
     <dl className="mt-3 space-y-1.5 text-xs">
       {levels.map(({ kind, index, price }) => <div key={`${kind}-${index}`} className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-3 gap-y-1 border-b border-white/7 pb-1.5">
         <dt className="flex items-center gap-1.5 text-slate-200">
