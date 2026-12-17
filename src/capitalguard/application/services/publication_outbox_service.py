@@ -50,6 +50,12 @@ def _utc(value: Optional[datetime]) -> Optional[datetime]:
     return value
 
 
+def _is_ordered_spot_notice(row):
+    payload = row.payload_json
+    return (row.operation in (PublicationDeliveryOperation.REPLY.value, PublicationDeliveryOperation.CLOSE.value)
+            and isinstance(payload, dict) and payload.get('ordered_spot_notice') is True)
+
+
 class PublicationOutboxService:
     """Durable Telegram publication ledger and retry processor."""
 
@@ -286,18 +292,22 @@ class PublicationOutboxService:
                             ),
                         )
                     return {"bucket": "skipped", "item": {"channel_id": delivery.telegram_channel_id, "reason": "Recommendation not activated"}}
+            single_send = _is_ordered_spot_notice(delivery)
             # Atomic compare-and-set claim: only one worker can move the row from
             # PENDING/RETRY to PROCESSING. A loser (rowcount != 1) must not send.
             claimable = [
                 PublicationDeliveryStatus.PENDING.value,
                 PublicationDeliveryStatus.RETRY.value,
             ]
-            if allow_failed_retry:
+            if allow_failed_retry and not single_send:
                 claimable.append(PublicationDeliveryStatus.FAILED.value)
-            claimed = session.query(PublicationDelivery).filter(
+            claim = session.query(PublicationDelivery).filter(
                 PublicationDelivery.id == delivery_id,
                 PublicationDelivery.status.in_(claimable),
-            ).update(
+            )
+            if single_send:
+                claim = claim.filter(func.coalesce(PublicationDelivery.attempts, 0) == 0)
+            claimed = claim.update(
                 {
                     PublicationDelivery.status: PublicationDeliveryStatus.PROCESSING.value,
                     PublicationDelivery.attempts: func.coalesce(PublicationDelivery.attempts, 0) + 1,
@@ -479,14 +489,16 @@ class PublicationOutboxService:
             card_build_failed = isinstance(exc, CardBuildError)
             next_status = (
                 PublicationDeliveryStatus.FAILED.value
-                if card_build_failed or attempt >= self.max_attempts
+                if single_send or card_build_failed or attempt >= self.max_attempts
                 else PublicationDeliveryStatus.RETRY.value
             )
+            error_code = ("ORDERED_SPOT_SEND_UNCONFIRMED" if single_send else
+                          "CARD_BUILD_FAILED" if card_build_failed else _safe_error_code(exc))
             with session_scope() as session:
                 delivery = session.query(PublicationDelivery).filter_by(id=delivery_id).with_for_update().one_or_none()
                 if delivery:
                     delivery.status = next_status
-                    delivery.last_error = "CARD_BUILD_FAILED" if card_build_failed else _safe_error_code(exc)
+                    delivery.last_error = error_code
                     delivery.next_attempt_at = datetime.now(timezone.utc) + timedelta(
                         seconds=min(300, 2 ** max(0, attempt - 1))
                     )
@@ -510,7 +522,7 @@ class PublicationOutboxService:
                 "item": {
                     "channel_id": channel_id,
                     "attempt": attempt,
-                    "error": "CARD_BUILD_FAILED" if card_build_failed else _safe_error_code(exc),
+                    "error": error_code,
                 },
             }
 
@@ -552,11 +564,12 @@ class PublicationOutboxService:
                 PublicationDelivery.updated_at < cutoff,
             ).with_for_update(skip_locked=True).all()
             for row in rows:
-                exhausted = (row.attempts or 0) >= self.max_attempts
+                single_send = _is_ordered_spot_notice(row) and (row.attempts or 0) > 0
+                exhausted = single_send or (row.attempts or 0) >= self.max_attempts
                 row.status = (
                     PublicationDeliveryStatus.FAILED.value if exhausted else PublicationDeliveryStatus.RETRY.value
                 )
-                row.last_error = "STALE_PROCESSING"
+                row.last_error = "ORDERED_SPOT_SEND_UNCONFIRMED" if single_send else "STALE_PROCESSING"
                 row.next_attempt_at = datetime.now(timezone.utc)
                 OUTBOX_DELIVERIES_TOTAL.labels(operation=row.operation, status=row.status).inc()
                 logger.warning(

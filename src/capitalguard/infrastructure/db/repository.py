@@ -546,6 +546,7 @@ class RecommendationRepository:
                     "profit_stop_active": getattr(rec, 'profit_stop_active', False),
                     "entry_activation_price": self._to_decimal(getattr(rec, "entry_activation_price", None)) if getattr(rec, "entry_activation_price", None) is not None else None,
                     "original_published_at": None,
+                    "created_at": rec.created_at,
                 }
                 trigger_data.append(data)
             except Exception as e: logger.error("Trigger data error Rec %s: error_type=%s", rec.id, type(e).__name__)

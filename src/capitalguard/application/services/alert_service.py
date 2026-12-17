@@ -60,7 +60,9 @@ from capitalguard.application.strategy.engine import (
     AlertAction,
 )
 from capitalguard.infrastructure.sched.price_streamer import PriceStreamer
-from capitalguard.infrastructure.market.market_venue import canonical_market, index_market
+from capitalguard.infrastructure.market.market_venue import (
+    canonical_market, index_market, scalar_spot_cutover_utc, spot_feed_enabled,
+)
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 if False:
@@ -353,14 +355,42 @@ class AlertService:
             return sum(len(v) for k, v in list(self.active_triggers.items()) if (k.partition(":")[2] or "Futures") == market)
         return sum(len(v) for v in list(self.active_triggers.values()))
 
-    def scalar_spot_trigger_count(self) -> int:
+    def scalar_spot_trigger_count(self) -> int | None:
         """Count indexed scalar Spot recommendations, not plans, paper rows, or user copies."""
         with self._diag_lock:
+            if self._index_generation <= 0:
+                return None  # an empty index before the first successful DB read is not proof of zero
             return sum(
                 t.get("item_type") == "recommendation" and t.get("native_order_kind") is None
                 for key, triggers in self.active_triggers.items() if key.endswith(":Spot")
                 for t in triggers
             )
+
+    @staticmethod
+    def _scalar_spot_cutover_held(trigger, cutoff, now):
+        if (trigger.get('item_type') != 'recommendation' or trigger.get('market') != 'Spot'
+                or trigger.get('native_order_kind') is not None):
+            return False
+        # An indexed pre-cutover row may already have crossed while there was
+        # no feed. It cannot receive processing-time effects merely because
+        # subscriptions started. Missing/invalid cutoff and future cutover
+        # hold all scalar Spot recommendations until a reviewed boundary exists.
+        if cutoff is None or cutoff > now:
+            return True
+        created = trigger.get('created_at')
+        if not isinstance(created, datetime):
+            return True
+        if created.utcoffset() is None:
+            created = created.replace(tzinfo=timezone.utc)  # DB UTC timestamp, SQLite drops tz metadata
+        return created < cutoff
+
+    def scalar_spot_reconciliation_held_count(self) -> int:
+        if not spot_feed_enabled():
+            return 0
+        cutoff, now = scalar_spot_cutover_utc(), datetime.now(timezone.utc)
+        with self._diag_lock:
+            return sum(self._scalar_spot_cutover_held(t, cutoff, now)
+                       for key, rows in self.active_triggers.items() if key.endswith(':Spot') for t in rows)
 
     def last_tick_age_seconds(self) -> Optional[float]:
         """Seconds since the last routed price tick; None if no tick yet."""
@@ -985,6 +1015,15 @@ class AlertService:
                     # لا توصيات نشطة → نظّف الـ worker
                     await self._cleanup_worker(key)
                     return
+
+                if key.endswith(':Spot') and spot_feed_enabled():
+                    cutoff, now = scalar_spot_cutover_utc(), datetime.now(timezone.utc)
+                    triggers_for_key = [t for t in triggers_for_key if not self._scalar_spot_cutover_held(t, cutoff, now)]
+                    if not triggers_for_key:
+                        # Keep the symbol worker and its control FIFO healthy;
+                        # a held recommendation remains visible in the index.
+                        queue.task_done()
+                        continue
 
                 with self._diag_lock:
                     st = self._worker_stats.setdefault(key, {"processed": 0})

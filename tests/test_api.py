@@ -77,10 +77,11 @@ def test_readiness_is_fail_closed_with_structured_dependency_state(client: TestC
             "alert_stream": "binance-um-futures-aggtrade",
             "alert_symbols_watched": 0,
             "alert_degraded_symbols": 0,
-            "alert_feed_blind": False,
+            "alert_feed_blind": True,
             "alert_scalar_spot_feed_enabled": False,
             "alert_scalar_spot_triggers_without_feed": None,
-            "alert_scalar_spot_degradation": None,
+            "alert_scalar_spot_degradation": "COVERAGE_UNVERIFIABLE",
+            "alert_scalar_spot_reconciliation_held": 0,
             "historical_stuck_receipts": None,
             "historical_ai_left_receipts": None,
             "duplicate_trade_events_7d": None,
@@ -432,3 +433,71 @@ def test_ready_scalar_spot_coverage_is_separate_from_native_recorder(client, mon
     assert checks['alert_scalar_spot_feed_enabled'] is False
     assert checks['alert_scalar_spot_triggers_without_feed'] == remaining
     assert 'BTCUSDT' not in response.text
+
+
+@pytest.mark.parametrize('reader', ['missing_service', 'missing_reader', 'raised', 'invalid'])
+def test_ready_fails_closed_when_scalar_spot_coverage_is_unknown(client, monkeypatch, reader):
+    from types import SimpleNamespace as NS
+
+    def raised():
+        raise RuntimeError('unexpected coverage read failure')
+
+    monkeypatch.delenv('ALERT_SPOT_FEED_ENABLED', raising=False)
+    monkeypatch.setattr(api_main, '_stuck_receipt_count', lambda: 0)
+    service = NS(is_running=lambda: True, last_tick_age_seconds=lambda: 0.1,
+                 degraded_symbols=lambda: [], symbol_tick_ages=lambda: {'BTCUSDT:Futures': 0.1},
+                 active_trigger_count=lambda *_: 4)
+    if reader == 'raised':
+        service.scalar_spot_trigger_count = raised
+    elif reader == 'invalid':
+        service.scalar_spot_trigger_count = lambda: False  # bool is not a verified row count
+    for attr, value in {'ready': True, 'runtime_status': 'ready', 'ptb_app': object(), 'degraded_tasks': set(),
+                        'services': {'alert_service': None if reader == 'missing_service' else service}}.items():
+        monkeypatch.setattr(app.state, attr, value, raising=False)
+    response = client.get('/ready')
+    assert response.status_code == 503
+    checks = response.json()['detail']['checks']
+    assert checks['alert_feed_blind'] is True
+    assert checks['alert_scalar_spot_degradation'] == 'COVERAGE_UNVERIFIABLE'
+    assert checks['alert_scalar_spot_triggers_without_feed'] is None
+    assert 'unexpected coverage read failure' not in response.text
+
+
+def test_ready_stays_red_when_enabled_spot_has_cutover_holds(client, monkeypatch):
+    from types import SimpleNamespace as NS
+
+    monkeypatch.setenv('ALERT_SPOT_FEED_ENABLED', '1')
+    monkeypatch.setattr(api_main, '_stuck_receipt_count', lambda: 0)
+    alert = NS(is_running=lambda: True, last_tick_age_seconds=lambda: 0.1,
+               degraded_symbols=list, symbol_tick_ages=lambda: {'BTCUSDT:Futures': 0.1, 'BTCUSDT:Spot': 0.1},
+               active_trigger_count=lambda *_: 2, scalar_spot_trigger_count=lambda: 1,
+               scalar_spot_reconciliation_held_count=lambda: 1, active_triggers={})
+    for attr, value in {'ready': True, 'runtime_status': 'ready', 'ptb_app': object(), 'degraded_tasks': set(),
+                        'services': {'alert_service': alert}}.items():
+        monkeypatch.setattr(app.state, attr, value, raising=False)
+    response = client.get('/ready')
+    assert response.status_code == 503
+    checks = response.json()['detail']['checks']
+    assert checks['alert_scalar_spot_feed_enabled'] is True
+    assert checks['alert_scalar_spot_triggers_without_feed'] == 0
+    assert checks['alert_scalar_spot_reconciliation_held'] == 1
+    assert checks['alert_scalar_spot_degradation'] == 'ORDERED_SPOT_RECONCILIATION_PENDING'
+    assert 'BTCUSDT' not in response.text
+
+
+def test_ready_missing_runtime_status_is_a_structured_503_not_a_500(client, monkeypatch):
+    from types import SimpleNamespace as NS
+
+    monkeypatch.delenv('ALERT_SPOT_FEED_ENABLED', raising=False)
+    monkeypatch.delattr(app.state, 'runtime_status', raising=False)
+    alert = NS(is_running=lambda: True, last_tick_age_seconds=lambda: 0.1, degraded_symbols=list,
+               symbol_tick_ages=lambda: {'BTCUSDT:Futures': 0.1}, scalar_spot_trigger_count=lambda: 0)
+    for attr, value in {'ready': True, 'ptb_app': object(), 'degraded_tasks': set(),
+                        'services': {'alert_service': alert}}.items():
+        monkeypatch.setattr(app.state, attr, value, raising=False)
+    response = client.get('/ready')
+    assert response.status_code == 503
+    detail = response.json()['detail']
+    assert detail['runtime_status'] == 'unknown'
+    assert detail['checks']['startup_complete'] is False
+    assert detail['checks']['alert_service_thread'] is True
