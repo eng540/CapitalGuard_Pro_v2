@@ -57,11 +57,11 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
   it("renders explicit Core loading and error states", () => {
     historicalState = { isLoading: true, isError: false, data: undefined };
     const first = render(<Historical />);
-    expect(screen.getByText("جارٍ تحميل السجل التاريخي من Core…")).toBeTruthy();
+    expect(screen.getByText("جارٍ تحميل سجل المتابعة التاريخي…")).toBeTruthy();
     first.unmount();
     historicalState = { isLoading: false, isError: true, data: undefined };
     render(<Historical />);
-    expect(screen.getByText("تعذر جلب السجل التاريخي الحي. لم تُعرض دفعات عرض بديلة.")).toBeTruthy();
+    expect(screen.getByText("تعذر تحميل سجل المتابعة التاريخي. أعد القراءة للمحاولة مرة أخرى.")).toBeTruthy();
   });
 
   it("shows extracted fields and explains what Core did for a single message", () => {
@@ -83,6 +83,28 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
     expect(readBatchIdFromLocation("?batch=abc")).toBeNull();
     expect(historicalSessionPath(42)).toBe("/historical?batch=42");
     expect(historicalSessionPath(42, "?keep=source&batch=11", "#intake")).toBe("/historical?keep=source&batch=42#intake");
+  });
+
+  it("returns a historical deep link to its batch list without a write", async () => {
+    window.history.replaceState(null, "", "/historical?keep=source&batch=42#intake");
+    render(<Historical />);
+    const back = screen.getByRole("link", { name: "العودة إلى دفعاتي الأخيرة" });
+    expect(back.getAttribute("href")).toBe("/historical?keep=source#recent-batches");
+    fireEvent.click(back);
+    await waitFor(() => expect(window.location.search).toBe("?keep=source"));
+    expect(window.location.hash).toBe("#recent-batches");
+    expect(document.activeElement?.id).toBe("recent-batches");
+    expect(screen.queryByRole("link", { name: "العودة إلى دفعاتي الأخيرة" })).toBeNull();
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it("does not submit or retrieve a Telegram channel when only its link is pasted", async () => {
+    render(<Historical />);
+    fireEvent.change(screen.getByRole("textbox", { name: /رابط المصدر/ }), { target: { value: "https://t.me/cg_fixture_channel" } });
+    const send = await screen.findByRole("button", { name: "استقبال وتحليل المحتوى" });
+    expect((send as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(send);
+    expect(submit).not.toHaveBeenCalled();
   });
 
   it("uses one keyed submission, preserves optional source details, and opens the returned batch", async () => {

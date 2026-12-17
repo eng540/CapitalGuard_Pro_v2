@@ -1,3 +1,6 @@
+import { WorkspaceReadState } from "@/components/WorkspaceReadState";
+import { withWorkspaceQuery } from "@/lib/workspace-navigation";
+import { Link, useLocation, useSearch } from "wouter";
 import DashboardLayout from "@/components/DashboardLayout";
 import React from "react";
 import { SectionTitle, StatusPill } from "@/components/finance-ui";
@@ -100,17 +103,20 @@ export default function Historical() {
   const [sourceUri, setSourceUri] = React.useState("");
   const [batchLabel, setBatchLabel] = React.useState("");
   const [isPartial, setIsPartial] = React.useState(false);
-  const [batchId, setBatchId] = React.useState<number | null>(() => readBatchIdFromLocation(typeof window === "undefined" ? "" : window.location.search));
-  const selectBatch = React.useCallback((id: number) => {
-    setBatchId(id);
-    if (typeof window !== "undefined") window.history.replaceState(null, "", historicalSessionPath(id, window.location.search, window.location.hash));
-  }, []);
+  const [, navigate] = useLocation();
+  const search = useSearch();
+  const batchId = readBatchIdFromLocation(search);
+  const latestBatches = React.useRef<HTMLDivElement>(null);
+  const selectBatch = (id: number, replace = false) => {
+    navigate(historicalSessionPath(id, window.location.search, window.location.hash), { replace });
+  };
+  const batchesHref = withWorkspaceQuery("/historical", search, "#recent-batches", { batch: null });
   React.useEffect(() => {
-    if (typeof window === "undefined") return;
-    const onPopState = () => setBatchId(readBatchIdFromLocation(window.location.search));
-    window.addEventListener("popstate", onPopState);
-    return () => window.removeEventListener("popstate", onPopState);
-  }, []);
+    if (batchId === null && window.location.hash === "#recent-batches") {
+      latestBatches.current?.scrollIntoView?.({ block: "start" });
+      latestBatches.current?.focus({ preventScroll: true });
+    }
+  }, [batchId]);
   const intakeList = trpc.capitalguard.historicalIntakeList.useQuery(undefined, { refetchInterval: 10_000 });
   const account = trpc.auth.me.useQuery(undefined, { retry: false }).data?.openId;
   const [intakeAttempts] = React.useState(() => historicalIntakeAttempts());
@@ -194,7 +200,7 @@ export default function Historical() {
       const result = await createIntake.mutateAsync({ ...payload, idempotencyKey: key });
       intakeAttempts.confirm(slot, key);
       if (accountNow.current !== account) return;
-      selectBatch(result.batch.id);
+      selectBatch(result.batch.id, true);
       void intakeList.refetch();
       const message = result.batch.result_status === "NO_CHANGE"
         ? `تمت معالجة ${result.batch.ref} دون تغييرات جديدة؛ كل العناصر مكررة أو مستبعدة.`
@@ -212,10 +218,10 @@ export default function Historical() {
   };
 
   return <DashboardLayout><div dir="rtl" className="mx-auto min-w-0 max-w-[1380px]">
-    <div className="mb-8"><p className="mb-2 text-xs font-semibold uppercase tracking-[.2em] text-violet-300">استقبال وتحليل ومراجعة</p><h1 className="text-3xl font-semibold">التدقيق التاريخي</h1><p className="mt-2 max-w-3xl text-sm leading-6 text-muted-foreground">ألصق رسالة أو ارفع ملفًا. يعرض Core ما استلمه واستخرجه وما يحتاج إلى مراجعة، دون إنشاء توصية أو صفقة حية. استقبال الصور عبر Telegram.</p></div>
+    <div className="mb-8"><p className="mb-2 text-xs font-semibold uppercase tracking-[.2em] text-violet-300">استقبال وتحليل ومراجعة</p><h1 className="text-3xl font-semibold">التدقيق التاريخي</h1><p className="mt-2 max-w-3xl text-sm leading-6 text-muted-foreground">ألصق رسالة أو ارفع ملفًا. تعرض الصفحة ما استلمه واستخرجه وما يحتاج إلى مراجعة، دون إنشاء توصية أو صفقة حية. استقبال الصور عبر Telegram.</p></div>
 
-    <section className="mt-6 rounded-3xl border border-cyan-400/20 bg-cyan-400/[.035] p-5">
-      <SectionTitle eyebrow="مدخل واحد" title="استقبال وتحليل المحتوى" action={<span className="text-xs text-cyan-200">لا توصية حية · لا UserTrade</span>}/>
+    <section id="intake" className="mt-6 scroll-mt-6 rounded-3xl border border-cyan-400/20 bg-cyan-400/[.035] p-5">
+      <SectionTitle eyebrow="مدخل واحد" title="استقبال وتحليل المحتوى" action={<span className="text-xs text-cyan-200">لن تُنشأ توصية أو صفقة حية</span>}/>
       {recoveredState?.recovered?.map(batch => <p key={batch.id} role="status" className="mt-3 text-sm">عُثر على الدفعة السابقة في Core: <a className="underline" href={historicalSessionPath(batch.id)}><bdi>{batch.ref}</bdi></a></p>)}
       {account && !recoveredState && <p role="status" className="mt-3 text-sm">جارٍ التحقق من نتيجة الاستقبال السابق…</p>}
       {recoveredState?.status === "blocked" && <div className="mt-3 rounded-lg border p-3 text-sm"><p role="status">{recoveredState.error ? "تعذر التحقق من نتيجة الاستقبال السابق في Core." : "لا تظهر نتيجة محفوظة للمحاولة السابقة بعد. لم يُسمح بإرسال مختلف."}</p><Button type="button" variant="outline" className="mt-2" onClick={startRecovery}>تحقق من النتيجة مجددًا</Button></div>}
@@ -226,18 +232,19 @@ export default function Historical() {
           <label className="flex items-end gap-2 pb-2 text-sm text-muted-foreground"><input type="checkbox" checked={isPartial} onChange={event => setIsPartial(event.target.checked)} className="h-4 w-4"/> دفعة جزئية</label>
         </div>
         <div className="flex flex-wrap gap-2"><label className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-white/10 px-3 py-2 text-xs text-muted-foreground hover:border-cyan-300/40"><Upload className="h-4 w-4"/> اختيار ملفات<input type="file" accept=".txt,.json,.csv" multiple onChange={event => { void loadFiles(event.target.files); }} className="hidden"/></label><span className="inline-flex items-center gap-2 rounded-xl border border-white/10 px-3 py-2 text-xs text-muted-foreground"><ClipboardPaste className="h-4 w-4"/> للرسائل المتعددة استخدم فاصلًا مستقلًا: ---</span></div>
-        <label className="block text-sm text-muted-foreground">رابط المصدر (اختياري، للتوثيق فقط)<input maxLength={500} value={sourceUri} onChange={event => setSourceUri(event.target.value)} placeholder="https://t.me/…" className="mt-2 w-full rounded-xl border border-white/10 bg-slate-950/70 px-3 py-2 text-sm text-foreground"/></label>
+        <label className="block text-sm text-muted-foreground">رابط المصدر (اختياري، لا يجلب محتوى القناة)<input maxLength={500} value={sourceUri} onChange={event => setSourceUri(event.target.value)} placeholder="https://t.me/…" className="mt-2 w-full rounded-xl border border-white/10 bg-slate-950/70 px-3 py-2 text-sm text-foreground"/></label>
         {sourceFiles.length > 0 && <div className="rounded-xl border border-white/10 p-3 text-sm"><p>ملفات الدفعة</p><ol className="ms-5 list-decimal">{sourceFiles.map((file, index) => <li key={`${file.name}:${index}`}><bdi>{file.name}</bdi></li>)}</ol><Button type="button" variant="ghost" onClick={() => { setSourceFiles([]); setAcquisition("PASTE"); }}>إزالة الملفات</Button></div>}
         {sourceFiles.length === 0 && <textarea aria-label="نص المحتوى" value={rawInput} onChange={event => { setRawInput(event.target.value); setAcquisition("PASTE"); }} rows={9} placeholder={'ألصق رسالة واحدة، أو افصل الرسائل المتعددة بسطر --- مستقل.\n\nمثال:\n#BTCUSDT LONG\nEntry: 100\nSL: 95\nTP1: 105\n---\nUpdate: move stop to entry 100'} className="w-full rounded-2xl border border-white/10 bg-slate-950/80 p-4 font-mono text-sm leading-6 text-foreground outline-none ring-cyan-300/40 focus:ring-2"/>}
         <div className="flex flex-wrap items-center gap-3">{recoveredState && <Button type="submit" disabled={createIntake.isPending || (!sourceFiles.length && !rawInput.trim())} className="bg-cyan-400 text-slate-950 hover:bg-cyan-300">{createIntake.isPending ? "جارٍ استقبال الدفعة…" : recoveredState.status === "blocked" ? "أعد المحاولة بنفس البيانات فقط" : "استقبال وتحليل المحتوى"}</Button>}<span className="text-xs text-muted-foreground">يمكن أن تحتوي الدفعة على عنصر واحد أو حتى 5000 عنصر.</span></div>
       </form>
-      {batchId !== null && intake.isLoading ? <p className="mt-5 rounded-2xl border border-cyan-400/15 bg-cyan-400/[.035] p-4 text-sm text-cyan-100">جارٍ تحميل جلسة الدفعة من Core…</p> : null}
-      {batchId !== null && intake.isError ? <p className="mt-5 rounded-2xl border border-rose-400/20 bg-rose-400/[.05] p-4 text-sm text-rose-100">تعذر تحميل هذه الجلسة من Core؛ لم تُعرض بيانات قديمة أو بديلة.</p> : null}
+      {batchId !== null ? <Link href={batchesHref} className="mt-5 inline-block text-sm text-cyan-200 underline">العودة إلى دفعاتي الأخيرة</Link> : null}
+      {batchId !== null && intake.isLoading ? <p className="mt-5 rounded-2xl border border-cyan-400/15 bg-cyan-400/[.035] p-4 text-sm text-cyan-100">جارٍ تحميل الدفعة…</p> : null}
+      {batchId !== null && intake.isError ? <p className="mt-5 rounded-2xl border border-rose-400/20 bg-rose-400/[.05] p-4 text-sm text-rose-100">تعذر تحميل هذه الدفعة. ارجع إلى دفعاتك الأخيرة وحاول فتحها مرة أخرى.</p> : null}
       {intakeBatch ? <IntakeBatchView batch={intakeBatch} report={intakeReport.data?.report} onRefresh={() => { void intake.refetch(); void intakeReport.refetch(); }} /> : null}
-      <div className="mt-5 rounded-2xl border border-white/8 bg-white/[.02] p-4"><div className="flex items-center justify-between gap-3"><p className="text-sm font-medium">دفعاتك الأخيرة</p><span className="text-xs text-muted-foreground">تُحفظ في Core</span></div>{intakeList.isLoading ? <p className="py-3 text-xs text-muted-foreground">جارٍ تحميل الدفعات…</p> : intakeList.isError ? <p className="py-3 text-xs text-rose-200">تعذر جلب الدفعات السابقة من Core.</p> : (intakeList.data?.batches.length ?? 0) === 0 ? <p className="py-3 text-xs text-muted-foreground">لا توجد دفعات مدخلة بعد.</p> : <div className="mt-3 space-y-2">{intakeList.data?.batches.map(batch => <button type="button" key={batch.id} onClick={() => selectBatch(batch.id)} className="flex w-full flex-wrap items-center justify-between gap-2 rounded-xl border border-white/8 bg-white/[.025] px-3 py-2 text-right text-xs hover:border-cyan-300/35"><span className="font-mono text-cyan-200">{batch.ref}</span><span>{batch.total_records} عنصر</span><StatusPill value={batch.status}/><span className="text-muted-foreground">{batch.metadata?.input_mode ? String(batch.metadata.input_mode) : batch.source_kind}</span></button>)}</div>}</div>
+      <div id="recent-batches" ref={latestBatches} tabIndex={-1} className="mt-5 scroll-mt-6 rounded-2xl border border-white/8 bg-white/[.02] p-4"><div className="flex items-center justify-between gap-3"><h2 className="text-sm font-medium">دفعاتي الأخيرة</h2><span className="text-xs text-muted-foreground">محفوظة في حسابك</span></div>{intakeList.isLoading ? <WorkspaceReadState state="loading" className="mt-3" message="جارٍ تحميل الدفعات…" /> : intakeList.isError || !intakeList.data ? <WorkspaceReadState state="failure" className="mt-3" message="تعذر تحميل دفعاتك السابقة. أعد القراءة للمحاولة مرة أخرى." onRetry={() => { void intakeList.refetch(); }} /> : intakeList.data.batches.length === 0 ? <WorkspaceReadState state="empty" className="mt-3" message="لا توجد دفعات مدخلة بعد." /> : <div className="mt-3 space-y-2">{intakeList.data?.batches.map(batch => <button type="button" key={batch.id} onClick={() => selectBatch(batch.id)} className="flex w-full flex-wrap items-center justify-between gap-2 rounded-xl border border-white/8 bg-white/[.025] px-3 py-2 text-right text-xs hover:border-cyan-300/35"><span className="font-mono text-cyan-200">{batch.ref}</span><span>{batch.total_records} عنصر</span><StatusPill value={batch.status}/><span className="text-muted-foreground">{batch.metadata?.input_mode ? String(batch.metadata.input_mode) : batch.source_kind}</span></button>)}</div>}</div>
     </section>
 
-    <section className="mt-6 rounded-3xl border border-white/8 bg-card/70 p-5"><SectionTitle eyebrow="Core Historical Read Model" title="سجل المتابعة التاريخي" action={historical.data?.as_of ? <span className="text-xs text-violet-200">تحديث {new Date(historical.data.as_of).toLocaleString("ar-SA")}</span> : undefined}/>{historical.isLoading ? <p className="py-8 text-sm text-muted-foreground">جارٍ تحميل السجل التاريخي من Core…</p> : historical.isError ? <p className="rounded-2xl border border-rose-400/20 bg-rose-400/5 p-4 text-sm text-rose-100">تعذر جلب السجل التاريخي الحي. لم تُعرض دفعات عرض بديلة.</p> : rows.length === 0 ? <p className="rounded-2xl border border-white/8 bg-white/[.025] p-4 text-sm text-muted-foreground">لا توجد إشارات تاريخية منسوبة إلى هذا الحساب حالياً.</p> : <><div className="grid gap-3 md:hidden">{rows.map(record => <HistoryCard key={record.public_ref} record={record}/>)}</div><div className="hidden overflow-x-auto md:block"><table className="w-full min-w-[760px] text-right"><thead className="text-[11px] uppercase tracking-[.12em] text-muted-foreground"><tr><th className="pb-3">السجل</th><th className="pb-3">الأصل</th><th className="pb-3">الاتجاه</th><th className="pb-3">الحالة</th><th className="pb-3">الثقة</th><th className="pb-3">الترتيب</th><th className="pb-3">وقت القرار</th></tr></thead><tbody>{rows.map(record => <tr key={record.public_ref} className="border-t border-white/6 text-sm"><td className="py-4 font-mono text-xs text-violet-200">{record.public_ref}</td><td className="py-4 font-medium">{record.asset ?? "—"}</td><td className="py-4">{record.side ?? "—"}</td><td className="py-4"><StatusPill value={record.status}/></td><td className="py-4"><StatusPill value={record.trust_tier}/></td><td className="py-4">{record.eligible_for_ranking ? "مؤهل" : "غير مؤهل"}</td><td className="py-4 text-xs text-muted-foreground">{record.decision_timestamp ? new Date(record.decision_timestamp).toLocaleString("ar-SA") : "—"}</td></tr>)}</tbody></table></div></>}</section>
+    <section className="mt-6 rounded-3xl border border-white/8 bg-card/70 p-5"><SectionTitle eyebrow="التدقيق التاريخي" title="سجل المتابعة التاريخي" action={historical.data?.as_of ? <span className="text-xs text-violet-200">تحديث {new Date(historical.data.as_of).toLocaleString("ar-SA")}</span> : undefined}/>{historical.isLoading ? <WorkspaceReadState state="loading" className="mt-3" message="جارٍ تحميل سجل المتابعة التاريخي…" /> : historical.isError || !historical.data ? <WorkspaceReadState state="failure" className="mt-3" message="تعذر تحميل سجل المتابعة التاريخي. أعد القراءة للمحاولة مرة أخرى." onRetry={() => { void historical.refetch(); }} /> : rows.length === 0 ? <WorkspaceReadState state="empty" className="mt-3" message="لا توجد إشارات تاريخية منسوبة إلى هذا الحساب حالياً." /> : <><div className="grid gap-3 md:hidden">{rows.map(record => <HistoryCard key={record.public_ref} record={record}/>)}</div><div className="hidden overflow-x-auto md:block"><table className="w-full min-w-[760px] text-right"><thead className="text-[11px] uppercase tracking-[.12em] text-muted-foreground"><tr><th className="pb-3">السجل</th><th className="pb-3">الأصل</th><th className="pb-3">الاتجاه</th><th className="pb-3">الحالة</th><th className="pb-3">الثقة</th><th className="pb-3">الترتيب</th><th className="pb-3">وقت القرار</th></tr></thead><tbody>{rows.map(record => <tr key={record.public_ref} className="border-t border-white/6 text-sm"><td className="py-4 font-mono text-xs text-violet-200">{record.public_ref}</td><td className="py-4 font-medium">{record.asset ?? "—"}</td><td className="py-4">{record.side ?? "—"}</td><td className="py-4"><StatusPill value={record.status}/></td><td className="py-4"><StatusPill value={record.trust_tier}/></td><td className="py-4">{record.eligible_for_ranking ? "مؤهل" : "غير مؤهل"}</td><td className="py-4 text-xs text-muted-foreground">{record.decision_timestamp ? new Date(record.decision_timestamp).toLocaleString("ar-SA") : "—"}</td></tr>)}</tbody></table></div></>}</section>
   </div></DashboardLayout>;
 }
 

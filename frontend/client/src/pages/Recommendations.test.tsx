@@ -70,16 +70,17 @@ describe("UserTrade close surface", () => {
   it("does not open an overlong URL reference outside the Core API length limit", () => {
     window.history.replaceState(null, "", `/recommendations?ref=${"r".repeat(81)}`);
     render(<Recommendations />);
-    expect(screen.queryByText("تفاصيل قراءة من Core")).toBeNull();
+    expect(screen.queryByText("تفاصيل التوصية")).toBeNull();
     window.history.replaceState(null, "", "/");
   });
   it("opens a signed actor’s detail from an encoded reference and clears only ref on dismissal", () => {
-    window.history.replaceState(null, "", `/recommendations?ref=${encodeURIComponent(activeItem.public_ref)}&keep=1`);
+    window.history.replaceState(null, "", `/recommendations?ref=${encodeURIComponent(activeItem.public_ref)}&keep=1#recommendations`);
     render(<Recommendations />);
-    expect(screen.getByText("تفاصيل قراءة من Core")).toBeTruthy();
+    expect(screen.getByText("تفاصيل التوصية")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "إغلاق التفاصيل" }));
     expect(window.location.search).toBe("?keep=1");
-    expect(screen.queryByText("تفاصيل قراءة من Core")).toBeNull();
+    expect(window.location.hash).toBe("#recommendations");
+    expect(screen.queryByText("تفاصيل التوصية")).toBeNull();
     window.history.replaceState(null, "", "/");
   });
   it("requires explicit confirmation before close and sends only public_ref with an idempotency key", () => {

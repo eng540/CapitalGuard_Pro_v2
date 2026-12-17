@@ -1,11 +1,13 @@
+import { WorkspaceReadState } from "@/components/WorkspaceReadState";
+import { analystScopeLink, readAnalystScope, withWorkspaceQuery } from "@/lib/workspace-navigation";
 import { useAuth } from "@/_core/hooks/useAuth";
 import DashboardLayout from "@/components/DashboardLayout";
 import { AnalystScopePicker, AnalystScopedMetrics, analystMetricLabel, type AnalystDays } from "@/components/AnalystScopedMetrics";
 import { trpc } from "@/lib/trpc";
 import { hasFreshAnalystAuthorization } from "@/lib/analyst-authorization-freshness";
-import { Link, useParams, useSearch } from "wouter";
-import React, { useState } from "react";
-import type { AnalystMarket, DossierRecommendation } from "../../../server/core-adapter";
+import { Link, useLocation, useParams, useSearch } from "wouter";
+import React, { useEffect, useRef } from "react";
+import type { DossierRecommendation } from "../../../server/core-adapter";
 
 function Recommendation({ row }: { row: DossierRecommendation }) {
   return <div className="space-y-2 text-sm">
@@ -21,8 +23,19 @@ const validCode = (code: string) => /^[A-Z0-9-]{1,40}$/.test(code);
 
 export default function AnalystDossier() {
   const { code = "" } = useParams<{ code: string }>();
-  const [market, setMarket] = useState<AnalystMarket>("Futures");
-  const [days, setDays] = useState<AnalystDays>(30);
+  const [path, navigate] = useLocation();
+  const search = useSearch();
+  const { market, days } = readAnalystScope(search);
+  const updateScope = (changes: Record<string, string>) => {
+    navigate(withWorkspaceQuery(path, search, window.location.hash, changes), { replace: true });
+  };
+  const recommendations = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (window.location.hash === "#analyst-recommendations") {
+      recommendations.current?.scrollIntoView?.({ block: "start" });
+      recommendations.current?.focus({ preventScroll: true });
+    }
+  }, [code]);
   const auth = useAuth();
   const accountId = auth.user?.id ?? 0;
   const enabled = accountId > 0 && auth.user?.role !== "user" && !auth.loading && !auth.error && validCode(code);
@@ -31,19 +44,21 @@ export default function AnalystDossier() {
   const frame = hasFreshAnalystAuthorization(enabled, read) && authorized?.accountId === accountId
     && authorized.code === code && authorized.market === market && authorized.days === days ? read.data : undefined;
   return <DashboardLayout><main dir="rtl" className="mx-auto max-w-[1150px] space-y-6">
-    <Link href="/analysts" className="text-sm text-cyan-200">العودة إلى ملفات المحللين</Link>
-    <header><h1 className="text-3xl font-semibold">ملف المحلل</h1><AnalystScopePicker market={market} days={days} onMarket={setMarket} onDays={setDays}/></header>
-    {enabled && read.isFetching ? <p role="status">جارٍ التحقق من الصلاحية وقراءة الملف من Core…</p> : !frame ? <p role="alert">هذا الملف غير متاح لك أو تعذرت قراءة النطاق. راجع حسابك أو اختر فترة أقصر.</p> : <>
-      <section className="rounded-3xl border border-white/10 bg-card/70 p-5"><h2 className="text-xl font-semibold">{frame.report.analyst.name} · <bdi>{frame.report.analyst.code}</bdi></h2>{frame.report.analyst.bio ? <p className="mt-2 text-muted-foreground">{frame.report.analyst.bio}</p> : null}<AnalystScopedMetrics report={frame.report}/></section>
-      <section className="space-y-3"><h2 className="text-xl font-semibold">التوصيات المأذونة</h2>{frame.report.recommendations?.length ? frame.report.recommendations.map((row, index) => <article key={row.ref ?? index} className="rounded-xl border border-white/8 bg-card/70 p-4"><Recommendation row={row}/>{row.ref && row.proof_link ? <Link href={`/analysts/${encodeURIComponent(frame.report.analyst.code)}/proof/${encodeURIComponent(row.ref)}?market=${market}`} className="mt-3 inline-block text-sm text-cyan-200 underline">فتح رابط الإثبات المقيد</Link> : <p className="mt-3 text-sm text-muted-foreground">لا رابط إثبات: يتطلب الإثبات نشرًا مثبتًا ومرجعًا ثابتًا.</p>}</article>) : <p>لا توصيات مأذونة ضمن هذه الفترة والسوق.</p>}</section>
-    </>}
+    <Link href={analystScopeLink("/analysts", market, days)} className="text-sm text-cyan-200 underline">العودة إلى ملفات المحللين</Link>
+    <header><h1 className="text-3xl font-semibold">ملف المحلل</h1><AnalystScopePicker market={market} days={days} onMarket={value => updateScope({ market: value })} onDays={(value: AnalystDays) => updateScope({ days: String(value) })}/></header>
+    <section id="analyst-recommendations" ref={recommendations} tabIndex={-1} className="space-y-3 scroll-mt-6">
+      {enabled && read.isFetching ? <WorkspaceReadState state="loading" message="جارٍ التحقق من الوصول وتحميل الملف…" /> : !frame ? <WorkspaceReadState state="failure" message="تعذر فتح ملف المحلل. اختر فترة أخرى أو ارجع إلى ملفات المحللين." /> : <>
+        <section className="rounded-3xl border border-white/10 bg-card/70 p-5"><h2 className="text-xl font-semibold">{frame.report.analyst.name}</h2>{frame.report.analyst.bio ? <p className="mt-2 text-muted-foreground">{frame.report.analyst.bio}</p> : null}<AnalystScopedMetrics report={frame.report}/></section>
+        <h2 className="text-xl font-semibold">التوصيات المأذونة</h2>
+        {frame.report.recommendations?.length ? frame.report.recommendations.map((row, index) => <article key={row.ref ?? index} className="rounded-xl border border-white/8 bg-card/70 p-4"><Recommendation row={row}/>{row.ref && row.proof_link ? <Link href={analystScopeLink(`/analysts/${encodeURIComponent(frame.report.analyst.code)}/proof/${encodeURIComponent(row.ref)}`, market, days)} className="mt-3 inline-block text-sm text-cyan-200 underline">فتح رابط الإثبات المقيد</Link> : <p className="mt-3 text-sm text-muted-foreground">لا رابط إثبات: يتطلب الإثبات نشرًا مثبتًا ومرجعًا ثابتًا.</p>}</article>) : <WorkspaceReadState state="empty" message="لا توصيات مأذونة ضمن هذه الفترة والسوق." />}
+      </>}
+    </section>
   </main></DashboardLayout>;
 }
 
 export function AnalystProof() {
   const { code = "", ref = "" } = useParams<{ code: string; ref: string }>();
-  const requestedMarket = new URLSearchParams(useSearch()).get("market");
-  const market = requestedMarket === "Spot" ? "Spot" : "Futures";
+  const { market, days, requestedMarket } = readAnalystScope(useSearch());
   const auth = useAuth();
   const accountId = auth.user?.id ?? 0;
   const enabled = accountId > 0 && auth.user?.role !== "user" && !auth.loading && !auth.error && validCode(code)
@@ -56,10 +71,10 @@ export function AnalystProof() {
   return <DashboardLayout><main dir="rtl" className="mx-auto max-w-[850px] space-y-5">
     <h1 className="text-3xl font-semibold">إثبات توصية مقيد</h1>
     <p className="text-sm text-muted-foreground">الرابط لا يمنح وصولًا إلى البيانات. تُفحص صلاحية حسابك عند فتحه.</p>
-    {enabled && read.isFetching ? <p role="status">جارٍ التحقق من الصلاحية من Core…</p> : report && row ? <section className="rounded-3xl border border-white/10 bg-card/70 p-5">
+    {enabled && read.isFetching ? <WorkspaceReadState state="loading" message="جارٍ التحقق من الوصول إلى الإثبات…" /> : report && row ? <section className="rounded-3xl border border-white/10 bg-card/70 p-5">
       <h2 className="mb-3 font-semibold">{report.analyst.name} · <bdi>{row.ref}</bdi></h2>
       <Recommendation row={row}/><AnalystScopedMetrics report={report}/>
-    </section> : <p role="alert">الإثبات غير متاح لهذا الحساب أو تعذّر التحقق من الصلاحية.</p>}
-    {validCode(code) ? <Link href={`/analysts/${encodeURIComponent(code)}`} className="text-sm text-cyan-200">العودة إلى الملف</Link> : null}
+    </section> : <WorkspaceReadState state="failure" message="الإثبات غير متاح الآن. ارجع إلى ملف المحلل وحاول فتحه مرة أخرى." />}
+    {validCode(code) ? <Link href={analystScopeLink(`/analysts/${encodeURIComponent(code)}`, market, days, "#analyst-recommendations")} className="inline-block text-sm text-cyan-200 underline">العودة إلى ملف المحلل</Link> : null}
   </main></DashboardLayout>;
 }

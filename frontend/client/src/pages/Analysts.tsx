@@ -1,3 +1,5 @@
+import { WorkspaceReadState } from "@/components/WorkspaceReadState";
+import { analystScopeLink, readAnalystScope, withWorkspaceQuery } from "@/lib/workspace-navigation";
 import { useAuth } from "@/_core/hooks/useAuth";
 import DashboardLayout from "@/components/DashboardLayout";
 import { AnalystScopePicker, AnalystScopedMetrics, type AnalystDays } from "@/components/AnalystScopedMetrics";
@@ -6,14 +8,17 @@ import { Button } from "@/components/ui/button";
 import { trpc } from "@/lib/trpc";
 import { hasFreshAnalystAuthorization } from "@/lib/analyst-authorization-freshness";
 import React, { useState } from "react";
-import { Link } from "wouter";
-import type { AnalystMarket } from "../../../server/core-adapter";
+import { Link, useLocation, useSearch } from "wouter";
 
 export default function Analysts() {
   const directory = trpc.capitalguard.discoverAnalysts.useQuery(undefined, { gcTime: 0 });
   const [selected, setSelected] = useState<string[]>([]);
-  const [market, setMarket] = useState<AnalystMarket>("Futures");
-  const [days, setDays] = useState<AnalystDays>(30);
+  const [path, navigate] = useLocation();
+  const search = useSearch();
+  const { market, days } = readAnalystScope(search);
+  const updateScope = (changes: Record<string, string>) => {
+    navigate(withWorkspaceQuery(path, search, window.location.hash, changes), { replace: true });
+  };
   const auth = useAuth();
   const accountId = auth.user?.id ?? 0;
   const enabled = accountId > 0 && auth.user?.role !== "user" && !auth.loading && !auth.error && selected.length >= 2;
@@ -25,17 +30,17 @@ export default function Analysts() {
   return <DashboardLayout><main dir="rtl" className="mx-auto max-w-[1150px] space-y-6">
     <header><h1 className="text-3xl font-semibold">ملفات المحللين</h1><p className="mt-2 text-muted-foreground">تظهر التوصيات في ملف المحلل حسب صلاحيتك. قارن محللين اثنين أو ثلاثة على السوق والفترة والمنهج نفسه.</p></header>
     <section className="rounded-3xl border border-white/10 bg-card/70 p-5"><SectionTitle title="دليل المحللين"/>
-      {directory.isLoading ? <p role="status">جارٍ قراءة الملفات من Core…</p> : directory.isError ? <p role="alert">تعذرت قراءة الملفات من Core.</p> : !directory.data?.items.length ? <p>لا ملفات محللين متاحة لهذا الحساب.</p> : <div className="mt-4 grid gap-3 md:grid-cols-2">
+      {directory.isLoading ? <WorkspaceReadState state="loading" className="mt-3" message="جارٍ تحميل ملفات المحللين…" /> : directory.isError || !directory.data ? <WorkspaceReadState state="failure" className="mt-3" message="تعذرت قراءة ملفات المحللين. أعد القراءة للمحاولة مرة أخرى." onRetry={() => { void directory.refetch(); }} /> : !directory.data.items.length ? <WorkspaceReadState state="empty" className="mt-3" message="لا ملفات محللين متاحة لهذا الحساب." /> : <div className="mt-4 grid gap-3 md:grid-cols-2">
         {directory.data.items.map(analyst => <article key={analyst.code} className="rounded-xl border border-white/8 p-4">
           <h2 className="font-semibold">{analyst.name}{analyst.own ? " · ملفي" : ""}</h2><p className="mt-1 text-sm text-muted-foreground"><bdi>{analyst.code}</bdi></p>
-          <div className="mt-3 flex flex-wrap gap-2"><Button asChild variant="outline" size="sm"><Link href={`/analysts/${encodeURIComponent(analyst.code)}`}>عرض الملف</Link></Button><Button type="button" variant="outline" size="sm" aria-pressed={selected.includes(analyst.code)} disabled={selected.length === 3 && !selected.includes(analyst.code)} onClick={() => setSelected(prev => prev.includes(analyst.code) ? prev.filter(code => code !== analyst.code) : [...prev, analyst.code])}>{selected.includes(analyst.code) ? "إزالة من المقارنة" : "أضف للمقارنة"}</Button></div>
+          <div className="mt-3 flex flex-wrap gap-2"><Button asChild variant="outline" size="sm"><Link href={analystScopeLink(`/analysts/${encodeURIComponent(analyst.code)}`, market, days)}>عرض الملف</Link></Button><Button type="button" variant="outline" size="sm" aria-pressed={selected.includes(analyst.code)} disabled={selected.length === 3 && !selected.includes(analyst.code)} onClick={() => setSelected(prev => prev.includes(analyst.code) ? prev.filter(code => code !== analyst.code) : [...prev, analyst.code])}>{selected.includes(analyst.code) ? "إزالة من المقارنة" : "أضف للمقارنة"}</Button></div>
         </article>)}
       </div>}
     </section>
     <section className="rounded-3xl border border-white/10 bg-card/70 p-5"><SectionTitle title="مقارنة متكافئة"/>
-      <AnalystScopePicker market={market} days={days} onMarket={setMarket} onDays={setDays}/>
+      <AnalystScopePicker market={market} days={days} onMarket={value => updateScope({ market: value })} onDays={(value: AnalystDays) => updateScope({ days: String(value) })}/>
       <p className="my-4 text-sm text-muted-foreground">لكل طرف تُقارن التوصيات المنشورة التي يحق لك رؤيتها فقط، حتى عند مقارنة ملفك. تُعرض المقامات كما هي بلا ترتيب أو عائد رأس مال.</p>
-      {selected.length < 2 ? <p>اختر محللين للبدء.</p> : enabled && comparison.isFetching ? <p role="status">جارٍ التحقق من الصلاحية وقراءة المقارنة من Core…</p> : !frame ? <p role="alert">تعذرت المقارنة ضمن النطاق المطلوب. جرّب فترة أقصر أو راجع صلاحيات الحساب.</p> : <div className="grid gap-3 lg:grid-cols-2">
+      {selected.length < 2 ? <p>اختر محللين للبدء.</p> : enabled && comparison.isFetching ? <p role="status">جارٍ التحقق من الوصول وتحميل المقارنة…</p> : !frame ? <p role="alert">تعذر عرض المقارنة. جرّب فترة أقصر أو اختر محللين آخرين.</p> : <div className="grid gap-3 lg:grid-cols-2">
         {frame.reports.map(report => <article key={report.analyst.code} className="min-w-0 rounded-xl border border-white/8 p-4"><h2 className="font-semibold">{report.analyst.name} · <bdi>{report.analyst.code}</bdi></h2><AnalystScopedMetrics report={report}/></article>)}
       </div>}
     </section>

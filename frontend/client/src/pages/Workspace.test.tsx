@@ -100,7 +100,7 @@ describe("Workspace R4.1 live read model", () => {
     queryState = { isLoading: false, isError: false, data: { ok: false, error: { code: "INTERNAL_ERROR" } } };
     render(<Workspace />);
     expect(screen.getByText("تعذر تحميل القراءة الحية")).toBeTruthy();
-    expect(screen.queryByText("مراكز مفتوحة: 0 · من Core الآن")).toBeNull();
+    expect(screen.queryByText("مراكز مفتوحة: 0 · حسب آخر تحديث")).toBeNull();
   });
 
   it("a failed refresh with cached data is labelled stale, not a silent success", () => {
@@ -110,9 +110,9 @@ describe("Workspace R4.1 live read model", () => {
     expect(screen.getAllByText(/من آخر قراءة ناجحة وقد تكون قديمة/).length).toBeGreaterThan(0);
     expect(screen.queryByText(/لم تُعرض أي بيانات بديلة\. تحقق/)).toBeNull();
     // stale chrome: nothing on the page may imply the numbers are current
-    expect(screen.queryByText("محفظتي الحية")).toBeNull();
-    expect(screen.getByText("محفظتي · آخر قراءة ناجحة")).toBeTruthy();
-    expect(screen.queryByText(/من Core الآن/)).toBeNull();
+    expect(screen.queryByText("مراكزي وتوصياتي")).toBeNull();
+    expect(screen.getByText("مراكزي وتوصياتي · آخر قراءة ناجحة")).toBeTruthy();
+    expect(screen.queryByText(/حسب آخر تحديث/)).toBeNull();
     expect(screen.getAllByText(/من آخر قراءة ناجحة/).length).toBeGreaterThan(0);
     expect(screen.queryByText("المراكز الشخصية الحية")).toBeNull();
     // the read-model badge must not claim CORE LIVE on a stale snapshot
@@ -123,8 +123,8 @@ describe("Workspace R4.1 live read model", () => {
     expect(screen.getByText("السعر (آخر قراءة ناجحة)")).toBeTruthy();
     expect(screen.queryByText("PnL حي")).toBeNull();
     expect(screen.getByText("PnL (آخر قراءة ناجحة)")).toBeTruthy();
-    expect(screen.queryByText(/Live Recommendations/)).toBeNull();
-    expect(screen.getByText(/Last successful read/)).toBeTruthy();
+    expect(screen.queryByText("نتائج التوصيات الحالية")).toBeNull();
+    expect(screen.getByText("التوصيات المتصلة بمراكزك · آخر قراءة ناجحة")).toBeTruthy();
     // recommendations-fed panels keep their own fresh wording (the recs query succeeded)
     expect(screen.getAllByText(/الآن/).length).toBeGreaterThan(0);
   });
@@ -134,29 +134,29 @@ describe("Workspace R4.1 live read model", () => {
     recommendationsState = { isLoading: false, isError: false, data: { items: [] } };
     render(<Workspace />);
     expect(screen.getByText("تعذر تحميل القراءة الحية")).toBeTruthy();
-    expect(screen.queryByText("لا توجد مراكز مفتوحة في قراءة Core الحالية.")).toBeNull();
+    expect(screen.queryByText("لا توجد مراكز مفتوحة في القراءة الحالية.")).toBeNull();
     expect(screen.getByText("لا توجد مراكز مفتوحة في آخر قراءة ناجحة.")).toBeTruthy();
-    expect(screen.getByText("لا توجد أحداث متاحة في قراءة Core الحالية.")).toBeTruthy();  // events are recs-fed and the recs read is fresh
+    expect(screen.getByText("لا توجد أحداث متاحة في القراءة الحالية.")).toBeTruthy();  // events are recs-fed and the recs read is fresh
     expect(screen.getByText("لا توجد توصيات مفعلة في آخر قراءة ناجحة.")).toBeTruthy();  // positions-linked section is snapshot-fed
-    expect(screen.queryByText("محفظتي الحية")).toBeNull();
+    expect(screen.queryByText("مراكزي وتوصياتي")).toBeNull();
   });
 
   it("a fresh successful read keeps the current-data wording", () => {
     render(<Workspace />);
-    expect(screen.getByText("محفظتي الحية")).toBeTruthy();
-    expect(screen.getAllByText(/من Core الآن/).length).toBeGreaterThan(0);
+    expect(screen.getByText("مراكزي وتوصياتي")).toBeTruthy();
+    expect(screen.getAllByText(/حسب آخر تحديث/).length).toBeGreaterThan(0);
     expect(screen.getByText("المراكز الشخصية الحية")).toBeTruthy();
     expect(screen.getByText("CORE_LIVE")).toBeTruthy();
     expect(screen.getByText("السعر الحي")).toBeTruthy();
     expect(screen.getByText("PnL حي")).toBeTruthy();
-    expect(screen.getByText(/Live Recommendations/)).toBeTruthy();
+    expect(screen.getByText("نتائج التوصيات الحالية")).toBeTruthy();
   });
 
   it("dependent trader panels never read as empty while loading or failed", () => {
     recommendationsState = { isLoading: true, isError: false, data: undefined };
     const { unmount } = render(<Workspace />);
     expect(screen.queryByText("لا توجد حالياً سجلات مفتوحة أو معلقة تحتاج متابعة.")).toBeNull();
-    expect(screen.queryByText("لا توجد أحداث متاحة في قراءة Core الحالية.")).toBeNull();
+    expect(screen.queryByText("لا توجد أحداث متاحة في القراءة الحالية.")).toBeNull();
     expect(screen.getAllByText("جارٍ تحميل حالات المتداول…").length).toBeGreaterThan(0);
     unmount();
     recommendationsState = { isLoading: false, isError: true, data: undefined };
@@ -168,7 +168,7 @@ describe("Workspace R4.1 live read model", () => {
   it("renders an explicit empty state when Core reports no open positions", () => {
     queryState = { ...queryState, data: { ...(queryState.data as object), portfolio: { open_position_count: 0, positions: [] } } };
     render(<Workspace />);
-    expect(screen.getByText("لا توجد مراكز مفتوحة في قراءة Core الحالية.")).toBeTruthy();
+    expect(screen.getByText("لا توجد مراكز مفتوحة في القراءة الحالية.")).toBeTruthy();
   });
 
   it("renders the A1 result contract with explicit denominator, basis mix and exclusions", () => {
