@@ -214,7 +214,7 @@ def _canary_records(caplog):
 def test_webapp_auth_failure_never_logs_exception_text(capsys, caplog):
     """validate_telegram_data: a validly-signed payload whose user field is
     invalid JSON raises a JSONDecodeError embedding the raw payload. The
-    canary must not appear anywhere; the type name must."""
+    canary must not appear anywhere; the bounded rejection reason must."""
     import hashlib
     import hmac
     from urllib.parse import urlencode
@@ -240,7 +240,7 @@ def test_webapp_auth_failure_never_logs_exception_text(capsys, caplog):
     for blob in ("\n".join(r.getMessage() for r in recs), out, err):
         assert "CANARYSECRET" not in blob
     assert all(r.exc_info is None for r in recs)
-    assert any("JSONDecodeError" in r.getMessage() for r in recs)
+    assert any("malformed_init_data" in r.getMessage() for r in recs)
 
 
 def test_tradingview_validation_failure_never_logs_exception_text(capsys, caplog):

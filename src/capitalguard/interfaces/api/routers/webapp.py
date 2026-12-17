@@ -13,7 +13,8 @@ import hashlib
 import asyncio
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from typing import List, Optional, Dict, Any
+from enum import Enum
+from typing import List, NoReturn, Optional, Dict, Any
 from urllib.parse import parse_qs
 
 from fastapi import APIRouter, Request, HTTPException, BackgroundTasks, Header, Response
@@ -209,24 +210,64 @@ class HistoricalItemCorrectionCommand(BaseModel):
     idempotency_key: str
 
 # --- Helpers ---
+class TelegramAuthRejectReason(str, Enum):
+    """Bounded diagnostic codes for initData rejection logs.
+
+    These fixed values are the only rejection detail ever logged: no raw
+    exception text, initData, bot token or user payload may reach a record.
+    """
+    MISSING_HASH = "missing_hash"
+    SIGNATURE_MISMATCH = "signature_mismatch"
+    EXPIRED_INIT_DATA = "expired_init_data"
+    MALFORMED_INIT_DATA = "malformed_init_data"
+
+
+def _reject_telegram_auth(reason: TelegramAuthRejectReason) -> NoReturn:
+    log.warning("Auth Error (%s)", reason.value)
+    raise HTTPException(status_code=403, detail="Authentication Failed")
+
+
+_TELEGRAM_HASH_FORMAT = re.compile(r"[0-9a-f]{64}")
+
+
 def validate_telegram_data(init_data: str, bot_token: str) -> dict:
     if not bot_token:
         raise HTTPException(status_code=500, detail="Server Config Error")
+    parsed_data = parse_qs(init_data)
+    if 'hash' not in parsed_data:
+        _reject_telegram_auth(TelegramAuthRejectReason.MISSING_HASH)
+    hash_value = parsed_data.pop('hash')[0]
+    data_check_string = "\n".join(f"{k}={v[0]}" for k, v in sorted(parsed_data.items()))
+    secret_key = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
+    calc_hash = hmac.new(secret_key, data_check_string.encode(), hashlib.sha256).hexdigest()
+    # Format gate: a hash that is not 64 lowercase hex could never match, and
+    # compare_digest only accepts ASCII str. Verification itself is unchanged:
+    # compare_digest remains the sole comparator for every in-format value.
+    if not _TELEGRAM_HASH_FORMAT.fullmatch(hash_value):
+        _reject_telegram_auth(TelegramAuthRejectReason.SIGNATURE_MISMATCH)
+    if not hmac.compare_digest(calc_hash, hash_value):
+        _reject_telegram_auth(TelegramAuthRejectReason.SIGNATURE_MISMATCH)
     try:
-        parsed_data = parse_qs(init_data)
-        if 'hash' not in parsed_data: raise ValueError("No hash found")
-        hash_value = parsed_data.pop('hash')[0]
-        data_check_string = "\n".join(f"{k}={v[0]}" for k, v in sorted(parsed_data.items()))
-        secret_key = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
-        calc_hash = hmac.new(secret_key, data_check_string.encode(), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(calc_hash, hash_value): raise ValueError("Invalid hash")
         _auth = int(parsed_data.get('auth_date', ['0'])[0])
-        if _auth <= 0 or abs(time.time() - _auth) > 86400:   # replay window: Telegram issues fresh initData at each launch
-            raise ValueError("initData expired")
-        return json.loads(parsed_data['user'][0])
-    except Exception as e:
-        log.warning("Auth Error (%s)", type(e).__name__)
-        raise HTTPException(status_code=403, detail="Authentication Failed")
+    except (TypeError, ValueError):
+        _reject_telegram_auth(TelegramAuthRejectReason.MALFORMED_INIT_DATA)
+    # Extreme magnitudes are rejected by comparison alone (int/float compares
+    # are exact and never overflow); the real-valued threshold is unchanged.
+    _now = time.time()
+    if _auth <= 0 or _auth > _now + 86400 or _now - _auth > 86400:   # replay window: Telegram issues fresh initData at each launch
+        _reject_telegram_auth(TelegramAuthRejectReason.EXPIRED_INIT_DATA)
+    try:
+        user_data = json.loads(parsed_data['user'][0])
+    except (KeyError, IndexError, TypeError, ValueError):
+        _reject_telegram_auth(TelegramAuthRejectReason.MALFORMED_INIT_DATA)
+    # The decoded user must be an object carrying a strict positive-integer
+    # identity before any caller reads fields or the verifier reports success.
+    if not isinstance(user_data, dict):
+        _reject_telegram_auth(TelegramAuthRejectReason.MALFORMED_INIT_DATA)
+    telegram_id = user_data.get("id")
+    if not isinstance(telegram_id, int) or isinstance(telegram_id, bool) or telegram_id <= 0:
+        _reject_telegram_auth(TelegramAuthRejectReason.MALFORMED_INIT_DATA)
+    return user_data
 
 
 def require_core_service_key(authorization: str | None = Header(default=None)) -> None:

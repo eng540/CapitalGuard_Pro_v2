@@ -635,13 +635,22 @@ export async function coreVerifyTelegramInitData(initData: string, fetchImpl: ty
   try {
     payload = await coreCommand("/api/webapp/telegram/verify", { init_data: normalized }, fetchImpl, env);
   } catch (error) {
+    // Only the verify endpoint's own auth denials become an auth rejection; a
+    // rejected service key, outage, timeout or any other status stays a server
+    // error so an upstream problem is never disguised as a user auth failure.
+    const denial = error as CoreCommandError;
+    if (denial?.status === 403 && (denial.code === "Authentication Failed" || denial.code === "Telegram identity is invalid")) {
+      throw new Error("CAPITALGUARD_TMA_AUTH_DENIED");
+    }
+    // A 200 with an invalid success envelope is an upstream contract failure,
+    // never a user denial.
     if (error instanceof Error && error.message === "CAPITALGUARD_CORE_COMMAND_INVALID") {
-      throw new Error("CAPITALGUARD_TMA_INITDATA_INVALID");
+      throw new Error("CAPITALGUARD_TMA_VERIFY_CONTRACT_INVALID");
     }
     throw error;
   }
   if (typeof payload.telegram_id !== "number" || !Number.isSafeInteger(payload.telegram_id) || payload.telegram_id <= 0) {
-    throw new Error("CAPITALGUARD_TMA_INITDATA_INVALID");
+    throw new Error("CAPITALGUARD_TMA_VERIFY_CONTRACT_INVALID");
   }
   // A rolling deploy can still reach an older Core that returns only an identity.
   // Never replace a stored role using missing or unrecognized role data.
