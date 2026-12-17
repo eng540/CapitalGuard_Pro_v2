@@ -343,6 +343,7 @@ class PublicationOutboxService:
                 target_message_id = existing.telegram_message_id if existing else None
                 is_plan = getattr(recommendation_entity, 'native_order_kind', None) == 'PLAN'
                 plan_delivery_id = delivery_id if is_plan and operation == PublicationDeliveryOperation.CREATE.value else None
+                scalar_delivery_id = None
                 if is_plan and operation == PublicationDeliveryOperation.UPDATE.value:
                     from capitalguard.application.services.plan_source_access import resolve_plan_source
 
@@ -350,21 +351,28 @@ class PublicationOutboxService:
                     if bound is None:
                         raise RuntimeError('PLAN update has no exact original CREATE delivery')
                     plan_delivery_id = bound.delivery_id
-            plan_options = {'plan_delivery_id': plan_delivery_id} if is_plan else {}
+                if not is_plan and operation == PublicationDeliveryOperation.UPDATE.value and target_message_id is not None:
+                    from capitalguard.application.services.scalar_source_access import resolve_scalar_source
+
+                    bound = resolve_scalar_source(session, rec_id=recommendation_id, channel_id=channel_id, message_id=target_message_id)
+                    scalar_delivery_id = bound.delivery_id if bound else None
+            source_options = {'plan_delivery_id': plan_delivery_id} if is_plan else (
+                {'scalar_delivery_id': scalar_delivery_id} if scalar_delivery_id is not None else {}
+            )
 
             if operation == PublicationDeliveryOperation.CREATE.value:
                 from capitalguard.interfaces.telegram.keyboards import public_channel_keyboard
 
                 keyboard = None if is_plan else public_channel_keyboard(
-                    recommendation_entity.id, getattr(self.notifier, "bot_username", None),
+                    recommendation_entity.id, getattr(self.notifier, "bot_username", None), scalar_delivery_id=delivery_id,
                 )
                 fn = self.notifier.post_to_channel
                 if inspect.iscoroutinefunction(fn):
-                    result = await fn(channel_id, recommendation_entity, keyboard, **plan_options)
+                    result = await fn(channel_id, recommendation_entity, keyboard, **source_options)
                 else:
                     result = await asyncio.get_running_loop().run_in_executor(
                         None,
-                        lambda: fn(channel_id, recommendation_entity, keyboard, **plan_options),
+                        lambda: fn(channel_id, recommendation_entity, keyboard, **source_options),
                     )
                 if not isinstance(result, tuple) or len(result) != 2:
                     raise RuntimeError("Telegram notifier returned no message identifier")
@@ -392,9 +400,9 @@ class PublicationOutboxService:
                     getattr(self.notifier, "bot_username", "CapitalGuardBot"),
                 )
                 if inspect.iscoroutinefunction(fn):
-                    confirmed = await fn(*args, **plan_options)
+                    confirmed = await fn(*args, **source_options)
                 else:
-                    confirmed = await asyncio.get_running_loop().run_in_executor(None, lambda: fn(*args, **plan_options))
+                    confirmed = await asyncio.get_running_loop().run_in_executor(None, lambda: fn(*args, **source_options))
                 if confirmed is not True:
                     raise TelegramNotConfirmed("edit not confirmed")
             elif operation in {

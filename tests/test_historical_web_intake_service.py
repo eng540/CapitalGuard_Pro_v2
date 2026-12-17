@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
+import pytest
 
-from capitalguard.application.services.historical_web_intake_service import HistoricalWebIntakeService
+from capitalguard.application.services.historical_web_intake_service import HistoricalWebIntakeError, HistoricalWebIntakeService
 from capitalguard.application.services.historical_signal_service import HistoricalSignalService
 from capitalguard.domain.entities import UserType
 from sqlalchemy import select
@@ -323,14 +324,10 @@ def test_web_historical_item_correction_is_user_scoped_idempotent_and_core_backe
     assert draft.reviewed_by_user_id is None
     assert (draft.override_json or {}).get("actor_type") == "USER_CORRECTION"
 
-    repeated = HistoricalWebIntakeService().correct_item(
-        db_session,
-        batch_id=batch_id,
-        item_id=item_id,
-        requested_by_user_id=user.id,
-        fields={"entry": 101},
-        idempotency_key="correction-key-940007",
-    )
+    with pytest.raises(HistoricalWebIntakeError, match="different details"):
+        HistoricalWebIntakeService().correct_item(db_session, batch_id=batch_id, item_id=item_id,
+            requested_by_user_id=user.id, fields={"entry": 101}, idempotency_key="correction-key-940007")
+    repeated = HistoricalWebIntakeService().get_batch(db_session, batch_id=batch_id, requested_by_user_id=user.id)
     assert repeated["batch"]["items"][0]["canonical"]["entry"] == "100"
 
 
@@ -344,7 +341,7 @@ def test_same_field_corrections_append_once_and_keep_original_evidence(db_sessio
                                  input_mode="PASTE", items=[{"item_key": "fixture", "raw_text": original}])["batch"]
     item = batch["items"][0]
     kwargs = dict(batch_id=batch["id"], item_id=item["id"], requested_by_user_id=user.id)
-    for index, entry in enumerate([102, 103, 101], start=1):
+    for index, entry in enumerate([102, 103, 103], start=1):
         key = f"correction-fixture-key-{min(index, 2)}"
         current = service.correct_item(db_session, **kwargs, fields={"entry": entry, "market": "FUTURES"}, idempotency_key=key)["batch"]
     assert current["total_records"] == 1 and len(current["items"]) == 1

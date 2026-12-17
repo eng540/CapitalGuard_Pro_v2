@@ -122,6 +122,7 @@ export type CoreHistoricalIntakeBatch = {
     conflicting_fields: string[];
     canonical: Record<string, unknown>;
     correction_history?: HistoricalCorrectionEntry[];
+    correction_history_partial?: boolean;
     rejection_reason: string | null;
     metadata: Record<string, unknown>;
   }>;
@@ -521,7 +522,7 @@ export async function coreGetHistoricalIntakeReport(batchId: number, actorTelegr
   return result as CoreHistoricalIntakeReportResponse;
 }
 
-export async function coreCorrectHistoricalItem(input: { actorTelegramId: number; batchId: number; itemId: number; fields: CoreHistoricalCorrectionFields; idempotencyKey: string }, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CoreHistoricalIntakeResponse> {
+export async function coreCorrectHistoricalItem(input: { actorTelegramId: number; batchId: number; itemId: number; fields: CoreHistoricalCorrectionFields; idempotencyKey: string; note?: string }, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CoreHistoricalIntakeResponse> {
   if (!Number.isSafeInteger(input.actorTelegramId) || input.actorTelegramId <= 0 || !Number.isSafeInteger(input.batchId) || input.batchId <= 0 || !Number.isSafeInteger(input.itemId) || input.itemId <= 0) throw new Error("CAPITALGUARD_HISTORICAL_CORRECTION_INPUT_INVALID");
   const key = input.idempotencyKey.trim();
   if (key.length < 16 || key.length > 128) throw new Error("CAPITALGUARD_HISTORICAL_CORRECTION_IDEMPOTENCY_INVALID");
@@ -529,6 +530,7 @@ export async function coreCorrectHistoricalItem(input: { actorTelegramId: number
     actor_telegram_id: input.actorTelegramId,
     item_id: input.itemId,
     fields: input.fields,
+    note: input.note,
     idempotency_key: key,
   }, fetchImpl, env);
   if (!result || typeof result !== "object" || (result as { ok?: unknown }).ok !== true || !(result as { batch?: unknown }).batch) throw new Error("CAPITALGUARD_HISTORICAL_CORRECTION_INVALID");

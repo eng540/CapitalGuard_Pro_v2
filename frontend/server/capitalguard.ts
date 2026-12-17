@@ -19,6 +19,7 @@ const riskInput = z.object({
 });
 
 const historicalCorrectionInput = z.object({
+  note: z.string().trim().max(240).optional(),
   batchId: z.number().int().positive(),
   idempotencyKey: z.uuid(),
   itemId: z.number().int().positive(),
@@ -182,6 +183,7 @@ export const capitalguardRouter = router({
       targets: input.targets,
     },
     idempotencyKey: input.idempotencyKey,
+    note: input.note,
   })),
   historicalIntake: analystProcedure.input(z.object({
     idempotencyKey: z.uuid({ error: HISTORICAL_INTAKE_KEY_REQUIRED }),

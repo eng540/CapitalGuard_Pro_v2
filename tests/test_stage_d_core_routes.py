@@ -34,8 +34,9 @@ def _analyst(db_session, chat):
 
 
 @pytest.mark.asyncio
-async def test_existing_correction_routes_show_ordered_history_dedup_and_reject_other_actor(app, db_session):
+async def test_existing_correction_routes_show_ordered_history_dedup_and_reject_other_actor(app, db_session, monkeypatch):
     owner, rival = [_analyst(db_session, chat) for chat in (791220, 791221)]
+    monkeypatch.setattr(webapp.settings, "TELEGRAM_ADMIN_CHAT_ID", owner.telegram_user_id)
     raw = "BTCUSDT LONG Entry: 100\nSL: 90\nTP1: 120"
     async with _client(app) as c:
         created = await c.post("/api/webapp/historical/intake", json={"actor_telegram_id": owner.telegram_user_id,
@@ -48,20 +49,32 @@ async def test_existing_correction_routes_show_ordered_history_dedup_and_reject_
         correction = f"{path}/items/{item['id']}/correction"
         def body(telegram_id, index, value):
             return {"actor_telegram_id": telegram_id, "item_id": item["id"], "idempotency_key": f"stage-d-correction-{index}",
-                    "fields": {"entry": value, "market": "FUTURES"}}
+                    "fields": {"entry": value, "market": "FUTURES"}, "note": f"fixture note {index}"}
         assert (await c.post(correction, json=body(owner.telegram_user_id, 1, 102))).status_code == 200
         payload = body(owner.telegram_user_id, 2, 103)
         assert (await c.post(correction, json=payload)).status_code == 200
         assert (await c.post(correction, json=payload)).status_code == 200
+        mismatch = await c.post(correction, json={**payload, "note": "changed note"})
+        assert mismatch.status_code == 409 and "different details" in mismatch.json()["detail"]
         unauthorized = await c.post(correction, json=body(rival.telegram_user_id, 3, 105))
         assert unauthorized.status_code == 404 and unauthorized.json() == {"detail": "Historical batch not found"}
         assert (await c.get(path, params={"actor_telegram_id": rival.telegram_user_id})).status_code == 404
+        review = await c.get(f"/api/webapp/owner/review-batches/{before['id']}/preview", params={"actor_telegram_id": owner.telegram_user_id})
+        assert review.status_code == 200 and review.json()["batch"]["can_approve"] is True
+        approved = await c.post("/api/webapp/owner/review-batches", json={"actor_telegram_id": owner.telegram_user_id,
+            "approved": True, "batch_id": before["id"], "reviewed_snapshot": review.json()["batch"]["snapshot"],
+            "idempotency_key": "stage-d-approve-fixture"})
+        assert approved.status_code == 200 and approved.json()["status"] == "VALIDATED"
+        frozen = await c.post(correction, json=body(owner.telegram_user_id, 3, 105))
+        assert frozen.status_code == 409 and "closed after batch review" in frozen.json()["detail"]
+        assert (await c.post(correction, json=payload)).status_code == 200  # read-only replay after approval
         after = (await c.get(path, params={"actor_telegram_id": owner.telegram_user_id})).json()["batch"]
     assert len(after["items"]) == after["total_records"] == 1
     row = after["items"][0]
     assert row["raw_text"] == raw and row["content_hash"] == item["content_hash"] and row["canonical"]["entry"] == "103"
     assert [e["changes"]["entry"]["after"] for e in row["correction_history"]] == ["102", "103"]
     assert all(datetime.fromisoformat(e["at"]).tzinfo is not None for e in row["correction_history"])
+    assert [e["note"] for e in row["correction_history"]] == ["fixture note 1", "fixture note 2"]
     assert db_session.execute(select(WebCommandAudit.actor_user_id).where(WebCommandAudit.command_type == "HISTORICAL_ITEM_CORRECTION")).scalars().all() == [owner.id, owner.id]
 
 
@@ -103,3 +116,72 @@ async def test_pause_resume_is_private_and_existing_trade_stays_in_actual_alert_
         assert (await c.get(path, params=params)).json()["items"][0]["id"] == start["id"]
     assert db_session.query(WatchedChannel).count() == 1 and db_session.query(UserTrade).count() == 1
     assert active.status == UserTradeStatusEnum.ACTIVATED and active.watched_channel_id == watch.id
+
+
+@pytest.mark.asyncio
+async def test_registered_scalar_start_binds_crosspost_and_honors_actual_channel_pause(db_session, monkeypatch):
+    from types import SimpleNamespace as NS
+    from unittest.mock import AsyncMock
+    from capitalguard.infrastructure.db import uow
+    from capitalguard.infrastructure.db.models import (Channel, PublishedMessage, PublicationDelivery, Recommendation,
+                                                        RecommendationStatusEnum, UserTradeEvent)
+    from capitalguard.interfaces.telegram import commands
+    from capitalguard.interfaces.telegram.keyboards import public_channel_keyboard
+
+    publisher, actor = [_analyst(db_session, chat) for chat in (791224, 791225)]
+    primary, alternate = -1001711931, -1001711932
+    channel = Channel(analyst_id=publisher.id, telegram_channel_id=primary, title="Original")
+    db_session.add(channel)
+    db_session.flush()
+    rec = Recommendation(analyst_id=publisher.id, channel_id=channel.id, asset="BTCUSDT", side="LONG",
+                         entry=100, stop_loss=90, targets=[{"price": "120", "close_percent": 100}],
+                         market="Futures", status=RecommendationStatusEnum.PENDING)
+    db_session.add(rec)
+    db_session.flush()
+    delivered = []
+    for ix, cid in enumerate((primary, alternate), 1):
+        post = PublishedMessage(recommendation_id=rec.id, telegram_channel_id=cid, telegram_message_id=ix)
+        delivery = PublicationDelivery(recommendation_id=rec.id, telegram_channel_id=cid, telegram_message_id=ix,
+                                       operation="CREATE", status="SENT", idempotency_key=f"stage-d-crosspost-{ix}")
+        db_session.add_all([post, delivery])
+        delivered.append(delivery)
+    paused = WatchedChannel(user_id=actor.id, telegram_channel_id=alternate, channel_title="Repost", is_active=False)
+    db_session.add(paused)
+    db_session.flush()
+    handlers = []
+    commands.register_commands(NS(add_handler=handlers.append))
+    registered = next(handler for handler in handlers if "start" in getattr(handler, "commands", ()))
+    class Scoped:
+        def __call__(self):
+            return db_session
+        def remove(self):
+            pass
+    monkeypatch.setattr(uow, "SessionScoped", Scoped())
+    monkeypatch.setattr(commands, "get_service", lambda *_: _forward_service())
+    answered = AsyncMock()
+    monkeypatch.setattr(commands, "_reply_with_menu", answered)
+    monkeypatch.setattr("capitalguard.application.services.creation_service._schedule_arrival_after_commit", lambda *_: None)
+    bot = NS(get_chat_member=AsyncMock(return_value=NS(user=NS(id=actor.telegram_user_id), status="member")))
+    message = NS(reply_text=AsyncMock())
+    actor_chat = NS(id=actor.telegram_user_id, type="private")
+    update = NS(effective_user=NS(id=actor.telegram_user_id, first_name="Fixture actor", username=None), effective_chat=actor_chat, effective_message=message)
+    monkeypatch.setattr(commands.settings, "TELEGRAM_CHAT_ID", None)
+    await registered.callback(update, NS(bot=bot, args=[f"track_{rec.id}"]))
+    assert db_session.query(UserTrade).count() == 0, "a legacy cross-post must not silently track its primary channel"
+    bot.get_chat_member.assert_not_awaited()
+    assert message.reply_text.call_args.args == (commands._SCALAR_TRACK_UNAVAILABLE,)
+    url = public_channel_keyboard(rec.id, "FixtureBot", scalar_delivery_id=delivered[1].id).inline_keyboard[0][0].url
+    token = url.split("start=")[-1]
+    assert token == f"track_post_{delivered[1].id}"
+    await registered.callback(update, NS(bot=bot, args=[token]))
+    bot.get_chat_member.assert_awaited_once_with(chat_id=alternate, user_id=actor.telegram_user_id)
+    assert "متوقفة" in answered.call_args.args[2]
+    assert db_session.query(UserTrade).count() == 0
+    paused.is_active = True
+    db_session.flush()
+    await registered.callback(update, NS(bot=bot, args=[token]))
+    tracked = db_session.query(UserTrade).one()
+    event = db_session.query(UserTradeEvent).filter_by(user_trade_id=tracked.id, event_type="TRACKING_STARTED").one()
+    assert tracked.watched_channel_id == paused.id
+    assert event.event_data["scalar_source_delivery_id"] == delivered[1].id
+    assert event.event_data["scalar_source_message_id"] == 2

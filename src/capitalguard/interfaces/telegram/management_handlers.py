@@ -673,8 +673,13 @@ class PortfolioController:
             text = await _render_observed_card(context, rec_entity, channel_refresh=True)
 
             # Refresh uses only the existing, verified destination.
-            kb = (public_channel_keyboard(rec_id, context.bot.username, plan_delivery_id=grant.source.delivery_id)
-                  if grant else public_channel_keyboard(rec_id, context.bot.username))
+            if grant:
+                kb = public_channel_keyboard(rec_id, context.bot.username, plan_delivery_id=grant.source.delivery_id)
+            else:
+                from capitalguard.application.services.scalar_source_access import resolve_scalar_source
+                source = resolve_scalar_source(db_session, rec_id=rec_id, channel_id=query.message.chat_id,
+                                               message_id=query.message.message_id)
+                kb = public_channel_keyboard(rec_id, context.bot.username, scalar_delivery_id=source.delivery_id if source else None)
             
             outcome = await _edit_message_outcome(context.bot, query.message.chat_id, query.message.message_id, text, kb)
             has_price = getattr(rec_entity, "live_price", None) is not None

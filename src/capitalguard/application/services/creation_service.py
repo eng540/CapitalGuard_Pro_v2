@@ -37,6 +37,7 @@ from capitalguard.infrastructure.db.repository import (
 )
 from capitalguard.application.services.identity_service import IdentityService
 from capitalguard.application.services.channel_following import get_channel_following
+from capitalguard.application.services.scalar_source_access import ScalarSourceGrant, resolve_scalar_source
 from capitalguard.application.services.telegram_market_entry import (
     MANUAL, VENUE, TelegramMarketReview, exact_manual_price, financial_terms, positive_price,
 )
@@ -1163,7 +1164,7 @@ class CreationService:
             db_session.rollback()
             return {'success': False, 'error': 'Internal error saving trade.'}
 
-    async def create_trade_from_recommendation(self, user_id: str, rec_id: int, db_session: Session, *, plan_source_grant=None) -> Dict[str, Any]:
+    async def create_trade_from_recommendation(self, user_id: str, rec_id: int, db_session: Session, *, plan_source_grant=None, scalar_source_grant=None) -> Dict[str, Any]:
         """Core Algorithm: Trader Activate Rec"""
         trader_user = UserRepository(db_session).find_by_telegram_id(_parse_int_user_id(user_id))
         if not trader_user: return {'success': False, 'error': 'User not found'}
@@ -1186,6 +1187,16 @@ class CreationService:
             plan_source = resolve_plan_source(db_session, plan_source_grant.source.delivery_id)
             if plan_source != plan_source_grant.source:
                 return {'success': False, 'error': 'The specific published source is not available for following.'}
+        scalar_source = None
+        if scalar_source_grant is not None:
+            if (is_plan or type(scalar_source_grant) is not ScalarSourceGrant or not trader_user.is_active
+                    or scalar_source_grant.actor_telegram_id != trader_user.telegram_user_id
+                    or scalar_source_grant.source.recommendation_id != rec_id):
+                return {'success': False, 'error': 'رابط مصدر المتابعة غير متاح.'}
+            asserted = scalar_source_grant.source
+            scalar_source = resolve_scalar_source(db_session, delivery_id=asserted.delivery_id, rec_id=rec_id)
+            if scalar_source != asserted:
+                return {'success': False, 'error': 'رابط مصدر المتابعة غير متاح.'}
         if is_native_spot_paper_revision(getattr(rec_orm, 'native_acceptance_revision', None)):
             return {'success': False, 'error': 'Native Spot paper recommendations cannot be followed.'}
 
@@ -1213,7 +1224,8 @@ class CreationService:
             source_channel = None
             if rec_orm.channel_id:
                 source_channel = db_session.query(Channel).filter(Channel.id == rec_orm.channel_id).first()
-            exact_channel = plan_source.channel_id if plan_source is not None else getattr(source_channel, 'telegram_channel_id', None)
+            published_source = plan_source or scalar_source
+            exact_channel = published_source.channel_id if published_source is not None else getattr(source_channel, 'telegram_channel_id', None)
             channel_title = getattr(source_channel, 'title', None) if getattr(source_channel, 'telegram_channel_id', None) == exact_channel else None
             if exact_channel:
                 watched_channel = get_channel_following(db_session, trader_user.id, exact_channel, lock=True)
@@ -1278,6 +1290,8 @@ class CreationService:
                     "source_status": rec_status.value,
                     **({'copied_source_plan': True, 'revision': rec_orm.native_acceptance_revision,
                         'plan_source_delivery_id': plan_source.delivery_id} if is_plan else {}),
+                    **({'scalar_source_delivery_id': scalar_source.delivery_id,
+                        'scalar_source_message_id': scalar_source.message_id} if scalar_source is not None else {}),
                     "channel_code": getattr(channel_catalog, "channel_code", None),
                 },
             ))

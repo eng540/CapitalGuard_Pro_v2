@@ -185,6 +185,8 @@ class HistoricalWebIntakeService:
             "canonical": preview.get("canonical", {}),
             "rejection_reason": receipt.rejection_reason,
             "correction_history": correction_history or [],
+            "correction_history_partial": bool(metadata.get("correction_history_partial") or metadata.get("correction_idempotency_keys")
+                or (metadata.get("last_correction") and not metadata.get("correction_history_recorded"))),
             "metadata": {
                 "input_mode": metadata.get("input_mode"),
                 "source_uri": metadata.get("source_uri"),
@@ -617,6 +619,7 @@ class HistoricalWebIntakeService:
         requested_by_user_id: int,
         fields: dict[str, Any],
         idempotency_key: str,
+        note: str | None = None,
     ) -> dict[str, Any]:
         """Persist a user's field correction through the existing G1-G5 chain.
 
@@ -644,15 +647,30 @@ class HistoricalWebIntakeService:
         storage_key = "historical-correction:" + hashlib.sha256(json.dumps(
             [requested_by_user_id, batch.id, receipt.id, key], separators=(",", ":"),
         ).encode()).hexdigest()
-        existing = session.execute(select(WebCommandAudit.id).where(
+        note = (note or "").strip() or None
+        if note is not None and len(note) > 240:
+            raise HistoricalWebIntakeError("Historical correction note exceeds its limit")
+        try:
+            serialized = json.dumps(self._json_safe({"fields": fields, "note": note}),
+                                    sort_keys=True, separators=(",", ":"), allow_nan=False)
+        except (ValueError, TypeError):
+            raise HistoricalWebIntakeError("Invalid correction details") from None
+        request_hash = hashlib.sha256(serialized.encode()).hexdigest()
+        existing = session.execute(select(WebCommandAudit.request_hash).where(
             WebCommandAudit.idempotency_key == storage_key,
             WebCommandAudit.actor_user_id == requested_by_user_id,
             WebCommandAudit.command_type == self.CORRECTION_COMMAND,
             WebCommandAudit.target_type == self.CORRECTION_TARGET,
             WebCommandAudit.target_id == receipt.id,
         )).scalar_one_or_none()
-        if existing is not None or key in applied_keys:
+        if existing is not None:
+            if existing != request_hash:
+                raise HistoricalWebIntakeError("Historical correction key was already used with different details")
             return self._batch_response(session, batch)
+        if key in applied_keys:
+            raise HistoricalWebIntakeError("Legacy correction key has no verifiable request fingerprint")
+        if batch.status not in {"DRY_RUN", "REVIEW_REQUIRED"}:
+            raise HistoricalWebIntakeError("Historical corrections are closed after batch review")
         if receipt.validation_status in {"DUPLICATE", "REJECTED"}:
             raise HistoricalWebIntakeError("Historical item cannot be corrected")
 
@@ -813,6 +831,9 @@ class HistoricalWebIntakeService:
         draft.review_note = "Explicit user correction; not owner review"
         receipt_metadata = {
             **metadata,
+            "correction_history_partial": bool(metadata.get("correction_history_partial") or applied_keys
+                or (metadata.get("last_correction") and not metadata.get("correction_history_recorded"))),
+            "correction_history_recorded": True,
             "historical_preview": self._json_safe(projection),
             "semantic_projection": self._json_safe(projection),
             "last_correction": {"actor_type": "USER_CORRECTION", "actor_user_id": requested_by_user_id, "at": datetime.now(timezone.utc).isoformat()},
@@ -824,7 +845,6 @@ class HistoricalWebIntakeService:
         batch.metadata_json = batch_metadata
         changes = {name: {"before": previous.get(name), "after": canonical.get(name)}
                    for name in sorted(fields) if fields[name] is not None and previous.get(name) != canonical.get(name)}
-        request_hash = hashlib.sha256(json.dumps(self._json_safe(fields), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         session.add(WebCommandAudit(
             idempotency_key=storage_key, actor_user_id=requested_by_user_id,
             command_type=self.CORRECTION_COMMAND, target_type=self.CORRECTION_TARGET, target_id=receipt.id,
@@ -832,6 +852,7 @@ class HistoricalWebIntakeService:
                 "method_version": self.CORRECTION_METHOD,
                 "at": receipt_metadata["last_correction"]["at"],
                 "changes": changes,
+                "note": note,
             }),
         ))
         session.flush()

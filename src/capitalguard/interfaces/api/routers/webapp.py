@@ -227,6 +227,7 @@ class HistoricalIntakeOutcomeRequest(BaseModel):
 
 
 class HistoricalItemCorrectionCommand(BaseModel):
+    note: str | None = Field(default=None, max_length=240)
     actor_telegram_id: int
     item_id: int
     fields: Dict[str, Any]
@@ -1303,6 +1304,7 @@ def correct_historical_web_intake_item(batch_id: int, item_id: int, command: His
                 requested_by_user_id=user.id,
                 fields=command.fields,
                 idempotency_key=command.idempotency_key,
+                note=command.note,
             )
         except HistoricalWebIntakeError as exc:
             detail = str(exc)

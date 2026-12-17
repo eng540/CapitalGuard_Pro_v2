@@ -8,4 +8,5 @@ export type HistoricalCorrectionEntry = {
   method_version: string;
   at: string;
   changes: Record<string, { before: unknown; after: unknown }>;
+  note?: string | null;
 };
