@@ -1,5 +1,5 @@
 import React from "react";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Route, Router, Switch } from "wouter";
 import { memoryLocation } from "wouter/memory-location";
@@ -51,7 +51,7 @@ describe("authorized analyst Core views", () => {
     const two = { code: "AN-2", name: "الثاني", bio: null };
     analystsState = { data: { items: [info, two] } };
     comparisonState = { isSuccess:true, isFetchedAfterMount:true, fetchStatus:"idle", data: { authorization:{accountId:71,codes:["AN-1","AN-2"],market:"Futures",days:30}, reports: [compareOne, { ...compareOne, analyst: two, denominator: 0, win_rate_pct: null }] } };
-    render(<Analysts />);
+    const view = render(<Analysts />);
     fireEvent.click(screen.getAllByText("أضف للمقارنة")[0]);
     fireEvent.click(screen.getAllByText("أضف للمقارنة")[0]);
     expect(compare).toHaveBeenLastCalledWith({codes:["AN-1","AN-2"], market:"Futures", days:30, accountId:71}, expect.objectContaining({enabled:true}));
@@ -60,6 +60,21 @@ describe("authorized analyst Core views", () => {
     expect(screen.getAllByText(/لم تدخل في حساب النتيجة: نشطة: 3/)).toHaveLength(2);
     expect(screen.getByText(/نسبة الفوز غير متاحة/)).toBeTruthy();
     expect(screen.queryByText("0%")).toBeNull();
+    const blocks = screen.getAllByRole("group", {name: "نسبة الفوز وحجم العينة"});
+    expect(blocks[0].textContent).toMatch(/رابحة 3 من 4 توصيات مغلقة/);
+    expect(within(blocks[0]).getByRole("meter").getAttribute("value")).toBe("73.17");
+    expect(within(blocks[1]).queryByRole("meter")).toBeNull();
+    expect(screen.queryByText("summary_c_v1")).toBeNull();
+    comparisonState = { ...comparisonState, data: {
+      authorization:{accountId:71,codes:["AN-1","AN-2"],market:"Futures",days:30},
+      reports: [{ ...compareOne, win_rate_pct: 0, wins: 0, losses: 4 }, { ...compareOne, analyst: two, win_rate_pct: null, denominator: 0 }],
+    }};
+    view.rerender(<Analysts />);
+    expect(screen.getByText("0%")).toBeTruthy();
+    expect(screen.getByRole("meter").getAttribute("value")).toBe("0");
+    comparisonState = { ...comparisonState, isFetching: true, fetchStatus: "fetching" };
+    view.rerender(<Analysts />);
+    expect(screen.queryByRole("meter")).toBeNull();
   });
   it("links authorized recommendations to an authenticated proof, declaring remaining share and no partial R", () => {
     dossierState = { isSuccess:true, isFetchedAfterMount:true, fetchStatus:"idle", data: { authorization:{accountId:71,code:"AN-1",market:"Futures",days:30}, report: {...compareOne, recommendations:[row]} } };

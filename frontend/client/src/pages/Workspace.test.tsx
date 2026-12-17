@@ -64,6 +64,13 @@ describe("Workspace R4.1 live read model", () => {
     };
   });
 
+  it("opens the existing analyst directory without opening the private export summary", () => {
+    render(<Workspace />);
+    const directLink = screen.getByRole("link", {name: "ملفات المحللين والمقارنة"});
+    expect(directLink.getAttribute("href")).toBe("/analysts");
+    expect(ledgerRead).not.toHaveBeenCalled();
+  });
+
   it("uses the private Core export scope and denominator verbatim, on demand", () => {
     const view = render(<Workspace />);
     expect(ledgerRead).not.toHaveBeenCalled();
