@@ -243,7 +243,7 @@ def test_batch_summary_renders_c_ledger_with_declared_denominators():
     assert "الأهداف المحققة: 3 من 6 (الأساس: السجلات المفعّلة فقط) · غير قابلة للحكم: 1" in text
     assert "نشطة محققة جزئياً: 1" in text
     assert "R الإجمالي: غير مؤهل" in text
-    assert "EXITS_INCOMPLETE: 1" in text
+    assert "مخارج غير مكتملة: 1" in text  # Arabic name, never the raw reason code
 
 
 def test_batch_summary_shows_gated_ratio_when_eligible():
@@ -677,3 +677,66 @@ def test_summarize_channel_excludes_native_paper_rows(db_session):
     contract = summarize_channel(db_session, catalog.id)
     assert contract["inputs"]["received"] == 1
     assert contract["outcome"]["measurable"]["count"] == 1
+
+
+def test_batch_staged_receipt_with_duplicate_marker_enters_one_bucket(db_session):
+    """Owner's red case: a duplicate=True item for a STAGED receipt stays in its intake bucket
+    alone - intake precedence runs before the duplicate marker, sum equals received."""
+    from capitalguard.application.services.summary_contract import summarize_batch
+    batch, _ = _make_batch(db_session, ["INGESTED", "STAGED"])
+    receipts = _batch_receipts(db_session, batch)
+    m1 = _engine_measure("LONG", 100, 90, (("110", 100),), (("ACTIVATED", "100"), ("TP1", "110")))
+    items = [
+        {"receipt_id": receipts[0].id, "status": "FINAL", "measurement": m1},
+        {"receipt_id": receipts[1].id, "status": "ALREADY_REGISTERED", "duplicate": True},
+    ]
+    contract = summarize_batch(db_session, batch.id, items=items)
+    b = contract["inputs"]["breakdown"]
+    assert b["incomplete"] == 1 and b["duplicate"] == 0  # one bucket: the intake one
+    assert b["closed_targets"] == 1
+    assert contract["inputs"]["received"] == 2 and contract["inputs"]["accounted"] == 2
+    assert contract["inputs"]["reconciled"] is True
+
+
+def test_batch_items_without_valid_identity_enter_no_bucket(db_session):
+    """Owner's red case: missing, textual, fractional and boolean identities never count,
+    whatever the item's form."""
+    from capitalguard.application.services.summary_contract import summarize_batch
+    batch, _ = _make_batch(db_session, ["INGESTED"])
+    receipts = _batch_receipts(db_session, batch)
+    m1 = _engine_measure("LONG", 100, 90, (("110", 100),), (("ACTIVATED", "100"), ("TP1", "110")))
+    items = [
+        {"status": "FINAL", "measurement": m1},                                     # no identity
+        {"receipt_id": "not-a-number", "status": "FINAL", "measurement": m1},       # text
+        {"receipt_id": 1.9, "status": "FINAL", "measurement": m1},                  # fraction
+        {"receipt_id": True, "status": "FINAL", "measurement": m1},                 # bool (int(True)==1!)
+        {"receipt_id": receipts[0].id, "status": "FINAL", "measurement": m1},       # the real one
+    ]
+    contract = summarize_batch(db_session, batch.id, items=items)
+    b = contract["inputs"]["breakdown"]
+    assert b["closed_targets"] == 1  # only the real receipt's item
+    assert contract["inputs"]["received"] == 1 and contract["inputs"]["accounted"] == 1
+    assert contract["inputs"]["reconciled"] is True
+
+
+def test_stored_unknown_outcome_close_with_activation_contributes_target_exposure():
+    """Parity with replay: a stored record whose close outcome is unknown still exposes its
+    targets when activation evidence is recorded."""
+    from capitalguard.application.services.summary_contract import summarize_records
+    unknown_close = _rec("CLOSED", [_ev("ACTIVATED", 1), _ev("PARTIAL", 2, {"lifecycle_close_percent": "50", "price": "110"})], pnl=None)
+    contract = summarize_records([unknown_close], scope={"kind": "analyst", "id": 12}, min_sample=1)
+    th = contract["outcome"]["target_hits"]
+    assert th["of"] >= 1  # activated, outcome unknown: targets still at risk, like replay
+
+
+def test_raw_events_fallback_orders_by_timestamps_not_supplied_order():
+    from capitalguard.application.services.summary_contract import BUCKET_CLOSED_STOP, BUCKET_CLOSED_MANUAL, classify_measurement
+    stop_first_supplied = {"status": "CLOSED_STOP", "targets": [], "timeline": [],
+                           "events": [{"type": "SL_HIT", "timestamp": "2026-12-01T12:05:00+00:00"},
+                                      {"type": "ACTIVATED", "timestamp": "2026-12-01T12:00:00+00:00"}]}
+    # timestamps prove the stop followed the entry: the fallback sorts chronologically
+    assert classify_measurement(stop_first_supplied) == BUCKET_CLOSED_STOP
+    stop_actually_first = {"status": "CLOSED_STOP", "targets": [], "timeline": [],
+                           "events": [{"type": "ACTIVATED", "timestamp": "2026-12-01T12:05:00+00:00"},
+                                      {"type": "SL_HIT", "timestamp": "2026-12-01T12:00:00+00:00"}]}
+    assert classify_measurement(stop_actually_first) == BUCKET_CLOSED_MANUAL

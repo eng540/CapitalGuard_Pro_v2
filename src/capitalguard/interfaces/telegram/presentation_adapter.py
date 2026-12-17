@@ -699,6 +699,28 @@ _C_BUCKET_AR = {
     "unavailable": "غير متاحة",
 }
 
+_C_REASON_AR = {
+    "SHARES_INVALID": "حصص إغلاق غير صالحة",
+    "SHARES_UNKNOWN": "حصص إغلاق غير معروفة",
+    "NO_MEASUREMENT": "لا قياس متاح",
+    "NO_RESULT": "لا نتيجة موثقة",
+    "EXITS_INCOMPLETE": "مخارج غير مكتملة",
+    "INVALID_VALUE": "قيمة غير صالحة",
+    "UNPARSABLE_VALUE": "قيمة غير قابلة للقراءة",
+    "INVALID_DERIVATION_INPUT": "مدخلات اشتقاق غير صالحة",
+    "PARTIAL_REALIZED_ONLY": "تحقق جزئي فقط",
+    "INCOMPLETE_ALLOCATION": "توزيع غير مكتمل",
+    "AMBIGUOUS": "التباس في الترتيب",
+}
+
+
+def _c_reason_ar(code) -> str:
+    """Arabic display name for a not-measurable reason code; unknown codes stay visible but escaped."""
+    from html import escape as _esc
+
+    key = str(code or "")
+    return _C_REASON_AR.get(key) or _esc(key)
+
 _C_BASIS_AR = {
     "MEASURED": "قياس من أحداث السوق المخزنة",
     "WEIGHTED_EXITS": "مخارج موزونة الحجم",
@@ -765,7 +787,8 @@ def _c_contract_lines(contract: Mapping[str, Any]) -> list[str]:
             f"لا تُعرض نسبة فوز: المقاسة {_text(measurable.get('count'))} دون الحد المعتمد {_text(eligibility.get('min_sample'))}"
         )
     if not_measurable:
-        reasons = " · ".join(f"{_text(k)}: {_text(v)}" for k, v in sorted(not_measurable.items()))
+        # Reason codes are internal vocabulary: the user sees the Arabic name, never the code.
+        reasons = " · ".join(f"{_c_reason_ar(k)}: {_text(v)}" for k, v in sorted(not_measurable.items()))
         lines.append(f"غير قابلة للقياس بسبب مسمى: {reasons}")
     lines.append(
         f"الأهداف المحققة: {_text(target_hits.get('hit'))} من {_text(target_hits.get('of'))} "

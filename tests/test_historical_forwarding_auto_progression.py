@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 import logging
+import pytest
 
 from sqlalchemy import select
 
@@ -774,3 +775,70 @@ def test_c_batch_summary_through_the_real_finalizer_counts_a_duplicate_once(db_s
     assert "مكررة (سبق تسجيلها) 1" in view.text
     shown = {k: v for k, v in dup_contract["inputs"]["breakdown"].items() if v}
     assert sum(shown.values()) == dup_contract["inputs"]["received"]
+
+
+@pytest.mark.anyio
+async def test_c_batch_card_via_real_telegram_finalizer_dispatch(db_session, monkeypatch):
+    """The C ledger reaches the user through the real Telegram finalizer: the actual
+    _finalize_auto_batch_job dispatch, its real progression call, real summarize_batch wiring
+    and the real card render - not a direct service/renderer invocation."""
+    from contextlib import contextmanager
+    from types import SimpleNamespace as NS
+
+    from capitalguard.application.services.historical_signal_service import HistoricalSignalService
+    from capitalguard.infrastructure.db.models import ChannelCatalog, HistoricalForwardReceipt
+    from capitalguard.interfaces.telegram import historical_forwarding_handler as hfh
+
+    catalog = ChannelCatalog(telegram_channel_id=-1007001, channel_code="AUTO-PROGRESSION",
+                             public_ref="AUTO-PROGRESSION", title="Canonical historical source", is_active=True)
+    db_session.add(catalog)
+    db_session.flush()
+    batch = HistoricalSignalService().create_import_batch(
+        db_session, source_kind="TELEGRAM_FORWARD",
+        manifest=[{"message_id": 7001}, {"message_id": 7002}],
+        channel_catalog_id=catalog.id,
+        metadata={"mode": "AUTO", "source_chat_id": catalog.telegram_channel_id,
+                  "claim_status": "CANONICAL", "canonical_channel_catalog_id": catalog.id,
+                  "discovery_source": "DIRECT_FORWARD"})
+    batch.status = "STAGING"
+    batch.requested_by_user_id = 77
+    batch.total_records = 2
+    batch.accepted_records = 2
+    for mid, text in ((7001, "#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures"),
+                      (7002, "#ETHUSDT LONG Entry 200 Stop 190 TP1 220 Futures")):
+        receipt = HistoricalForwardReceipt(
+            batch_id=batch.id, forwarding_user_id=77, receiver_chat_id=700, receiver_message_id=mid,
+            source_chat_id=catalog.telegram_channel_id, source_message_id=mid, source_message_revision=0,
+            source_origin_type="CHANNEL", source_message_timestamp=SOURCE_TIME, raw_text=text,
+            content_hash=HistoricalForwardingService._source_content_hash(text, {}),
+            validation_status="STAGED", metadata_json={"event_kind": "INITIAL_SIGNAL"})
+        db_session.add(receipt)
+        db_session.flush()
+        revision = HistoricalMessageFoundationService().record_receipt(db_session, receipt=receipt)
+        HistoricalSemanticMaterializationService().materialize_revision(db_session, revision_id=revision.id)
+        db_session.flush()
+
+    # The finalizer runs the progression itself; only its market-data provider is substituted
+    # (the sandbox has no network), exactly the seam production injects a real provider through.
+    monkeypatch.setattr(
+        "capitalguard.infrastructure.market.historical_ohlcv_provider.BinanceHistoricalOhlcvProvider",
+        lambda **kw: FakeProvider(_candles(high=111)))
+
+    @contextmanager
+    def scope():
+        yield db_session
+
+    monkeypatch.setattr(hfh, "session_scope", scope)
+
+    sent = []
+
+    class _Bot:
+        async def send_message(self, chat_id, text, **kw):
+            sent.append(text)
+            return NS(message_id=1)
+
+    context = NS(job=NS(data={"batch_id": batch.id, "chat_id": 555001}), bot=_Bot(), bot_data={}, user_data={})
+    await hfh._finalize_auto_batch_job(context)
+    text = "\n".join(sent)
+    assert "أُغلقت بالأهداف" in text  # the real card carries the real contract's ledger
+    assert "SHARES" not in text  # internal reason codes never leak to the user card

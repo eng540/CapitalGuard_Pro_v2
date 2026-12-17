@@ -898,13 +898,18 @@ async def compare_analyst_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
     channel_codes = {filters["channel"].strip().upper()} if filters.get("channel") else None
     # Channel selection consumes the ONE Core population definition with the same normalized
     # filters the per-channel summary applies - the interface never redefines the population.
+    # One cutoff for the whole comparison: selection and every per-channel summary share it.
+    from datetime import datetime, timezone
+
     from capitalguard.application.services.summary_contract import list_population_channels
 
+    as_of = datetime.now(timezone.utc)
     rows = [
         {"channel_id": c.id, "channel_code": c.channel_code, "channel_title": c.title}
         for c in list_population_channels(
             db_session, analyst.id,
             asset=filters.get("asset"), market=filters.get("market"), window_days=window_days,
+            as_of=as_of,
         )
         if channel_codes is None or str(c.channel_code or "").strip().upper() in channel_codes
     ]
@@ -928,6 +933,7 @@ async def compare_analyst_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
             asset=filters.get("asset"),
             market=filters.get("market"),
             window_days=window_days,
+            as_of=as_of,
         )
         measurable = contract["outcome"]["measurable"]
         c_eligibility = contract["eligibility"]

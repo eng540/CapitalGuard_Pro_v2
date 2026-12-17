@@ -193,7 +193,7 @@ def summarize_records(
         )
 
         at_risk = bucket in (BUCKET_CLOSED_TARGETS, BUCKET_CLOSED_STOP, BUCKET_CLOSED_MANUAL) or (
-            bucket == BUCKET_ACTIVE and has_activation_evidence
+            bucket in (BUCKET_ACTIVE, BUCKET_OTHER) and has_activation_evidence
         )
         if at_risk:
             # Only actually activated records enter the target-hit basis; pending, cancelled and
@@ -365,8 +365,20 @@ _STOP_EVENTS = ("SL_HIT", "STOP_HIT", "STOP", "SL", "STOP_LOSS")
 
 def _timeline_types(measurement: Mapping[str, Any]) -> list[str]:
     # One authoritative ordered stream: the engine's timeline. A raw events list is only a
-    # fallback when no timeline exists - concatenating both would invent a cross-list order.
-    stream = list(measurement.get("timeline") or []) or list(measurement.get("events") or [])
+    # fallback when no timeline exists - concatenating both would invent a cross-list order,
+    # and the fallback itself is ordered by its own timestamps, never by supplied order.
+    stream = list(measurement.get("timeline") or [])
+    if not stream:
+        from datetime import datetime as _dt
+
+        def _event_key(entry: Any) -> tuple:
+            raw = entry.get("timestamp") or entry.get("event_timestamp") if isinstance(entry, Mapping) else None
+            try:
+                return (0, _dt.fromisoformat(str(raw).replace("Z", "+00:00"))) if raw else (1, _dt.min)
+            except ValueError:
+                return (1, _dt.min)
+
+        stream = sorted(list(measurement.get("events") or []), key=_event_key)
     types: list[str] = []
     for entry in stream:
         if isinstance(entry, Mapping):
@@ -563,28 +575,31 @@ def summarize_batch(
     seen_receipt_ids: set[int] = set()
     for item in items or []:
         rid = item.get("receipt_id")
-        try:
-            rid = int(rid) if rid is not None else None
-        except (TypeError, ValueError):
-            rid = None
-        if rid is not None:
-            rstatus = receipt_status.get(rid)
-            if rstatus is None:
-                continue  # an item naming a receipt outside this batch is never counted here
-            if rid in seen_receipt_ids:
-                continue  # exactly one outcome per receipt: a repeated item never counts again
-            seen_receipt_ids.add(rid)
-            # Each receipt enters exactly one bucket: a duplicate or rejected receipt was already
-            # counted in the intake buckets, so its progression item never counts again.
-            if rstatus == "DUPLICATE" or rstatus.startswith("REJECTED"):
-                continue
-            if item.get("duplicate"):
-                # The receipt ingested, but the progression proved it a duplicate of an earlier
-                # message: the duplicate bucket is its one bucket.
-                item_duplicates += 1
-                continue
-            if rstatus != "INGESTED":
-                continue  # only ingested receipts produce outcomes; the rest stay in intake buckets
+        if isinstance(rid, bool):
+            rid = None  # a boolean is never a receipt identity (int(True) would alias receipt 1)
+        elif isinstance(rid, int):
+            pass
+        elif isinstance(rid, str) and rid.strip().isdigit():
+            rid = int(rid.strip())
+        else:
+            rid = None  # fractions, text, other forms: never a valid identity
+        if rid is None:
+            continue  # unbound progression (missing/unparseable receipt id) never counts
+        rstatus = receipt_status.get(rid)
+        if rstatus is None:
+            continue  # an item naming a receipt outside this batch is never counted here
+        if rid in seen_receipt_ids:
+            continue  # exactly one outcome per receipt: a repeated item never counts again
+        seen_receipt_ids.add(rid)
+        # Intake state first: duplicate/rejected/staged receipts were already counted in the
+        # intake buckets, so their items never count again - in any marker combination.
+        if rstatus != "INGESTED":
+            continue
+        if item.get("duplicate"):
+            # The receipt ingested, but the progression proved it a duplicate of an earlier
+            # message: the duplicate bucket is its one bucket.
+            item_duplicates += 1
+            continue
         status = str(item.get("status") or "").upper()
         measurement = item.get("measurement")
         if isinstance(measurement, Mapping) and measurement.get("status"):
@@ -677,6 +692,7 @@ def list_population_channels(
     asset: Optional[str] = None,
     market: Optional[str] = None,
     window_days: Optional[int] = None,
+    as_of: Optional[Any] = None,
 ) -> list[Any]:
     """The monitored channels linked to an analyst's C contract population - the ONE population
     definition (shadow/projection/native-paper excluded, same normalized filters and cutoff the
@@ -694,6 +710,7 @@ def list_population_channels(
     norm_asset = asset.strip().upper() if asset else None
     norm_market = market.strip() if market else None
     applied_window_days = max(1, int(window_days)) if window_days else None
+    effective_as_of = as_of or datetime.now(timezone.utc)
     query = (
         select(ChannelCatalog)
         .join(RecommendationChannelRef, RecommendationChannelRef.channel_catalog_id == ChannelCatalog.id)
@@ -713,7 +730,7 @@ def list_population_channels(
     if norm_market:
         query = query.where(Recommendation.market == norm_market)
     if applied_window_days:
-        created_from = datetime.now(timezone.utc) - timedelta(days=applied_window_days)
+        created_from = effective_as_of - timedelta(days=applied_window_days)
         query = query.where(Recommendation.created_at >= created_from)
     return list(session.execute(query).scalars().all())
 
@@ -727,6 +744,7 @@ def summarize_channel(
     market: Optional[str] = None,
     window_days: Optional[int] = None,
     min_sample: int = DEFAULT_MIN_SAMPLE,
+    as_of: Optional[Any] = None,
 ) -> dict[str, Any]:
     """The C contract for one monitored channel's recommendations (read-only). The channel scope
     always enforces the settled 10 gate inside the contract."""
@@ -768,7 +786,7 @@ def summarize_channel(
     if norm_market:
         query = query.where(Recommendation.market == norm_market)
     if applied_window_days:
-        created_from = datetime.now(timezone.utc) - timedelta(days=applied_window_days)
+        created_from = (as_of or datetime.now(timezone.utc)) - timedelta(days=applied_window_days)
         query = query.where(Recommendation.created_at >= created_from)
     records = session.execute(query).scalars().all()
     return summarize_records(

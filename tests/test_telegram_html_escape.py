@@ -389,20 +389,18 @@ async def test_registered_find_analysts_command_receives_its_injections(monkeypa
     )
     active = types.SimpleNamespace(is_active=True)
     monkeypatch.setattr("capitalguard.interfaces.telegram.auth.get_db_user", lambda *a, **k: active)
-    monkeypatch.setattr(c.AnalystDiscoveryService, "find_analysts", lambda self, *a, **k: [])
-    await c.find_analysts_cmd(update, types.SimpleNamespace(args=[]))
+    await c.find_analysts_cmd(update, types.SimpleNamespace(args=[]))  # empty real population
     assert any("لا توجد ملفات" in sent for sent in msg.sent), "command never reached its guarded body"
 
-    # Non-empty path through the same real guards: the rendered record proves the body ran.
+    # Non-empty path through the same real guards against a REAL population: no mocked discovery.
+    analyst = _mk_analyst(db_session, 434343, "Guarded Analyst")
+    db_session.add(_db_rec(analyst.id))
+    db_session.flush()
     msg2 = _Msg()
     update2 = types.SimpleNamespace(message=msg2, callback_query=None,
                                     effective_user=types.SimpleNamespace(id=424242))
-    monkeypatch.setattr(c.AnalystDiscoveryService, "find_analysts",
-                        lambda self, *a, **k: [{"analyst_id": 999001, "public_name": "Guarded",
-                                                "analyst_code": "AN-G1", "specialty_market": None,
-                                                "strategy_style": None, "freshness_days": None}])
     await c.find_analysts_cmd(update2, types.SimpleNamespace(args=[]))
-    assert any("Guarded" in sent for sent in msg2.sent), "guarded body never rendered a record"
+    assert any("Guarded Analyst" in sent for sent in msg2.sent), "guarded body never rendered a record"
 
 
 def test_basis_mix_formatter_is_pure_and_escapes_unknown_labels():
