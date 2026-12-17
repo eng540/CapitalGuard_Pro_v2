@@ -11,8 +11,7 @@ from capitalguard.application.services.performance_service import PerformanceSer
 from capitalguard.application.services.summary_contract import analyst_record_scope, summarize_records
 from capitalguard.domain.entities import UserType
 from capitalguard.infrastructure.db.models import UserTrade
-from capitalguard.infrastructure.db.performance_repository import PerformanceRepository
-from capitalguard.infrastructure.db.plan_projection import scalar_user_trade_projection
+from capitalguard.infrastructure.db.performance_repository import PerformanceRepository, personal_performance_population
 from capitalguard.infrastructure.db.repository import UserRepository
 
 # Fail with a named reason instead of sending a silently cut report. This bound limits work as
@@ -91,8 +90,7 @@ def read_private_ledger(session: Session, actor_telegram_id: int) -> dict[str, A
     elif user.user_type == UserType.TRADER:
         # Same personal scalar population as the trader workspace's performance report. Export
         # every status in that population, but only its measured closed-activated rows enter PnL.
-        query = (select(UserTrade).where(UserTrade.user_id == user.id, UserTrade.is_personal,
-                                       scalar_user_trade_projection())
+        query = (select(UserTrade).where(personal_performance_population(user.id))
                  .options(noload(UserTrade.events)).order_by(UserTrade.created_at, UserTrade.id))
         records = _load_complete(session, query)
         report = PerformanceService(PerformanceRepository).get_trader_performance_report(session, user.id)
@@ -110,7 +108,7 @@ def read_private_ledger(session: Session, actor_telegram_id: int) -> dict[str, A
                              basis=(record.pnl_basis or 'LEGACY_LAST_EXIT') if value is not None else record.pnl_basis,
                              reason=reason))
         scope = {'kind': 'PERSONAL_SCALAR_TRADES', 'period': 'ALL', 'market': 'ALL',
-                 'outside_scope': ['AUDIT_WATCH', 'STRUCTURED_PLAN']}
+                 'outside_scope': ['AUDIT_WATCH', 'STRUCTURED_PLAN', 'NATIVE_PAPER']}
         outcome = {
             'method': contract['scope'], 'unit': 'PRICE_RETURN_PCT',
             'denominator': contract['denominator'], 'wins': report['winning_trades'],

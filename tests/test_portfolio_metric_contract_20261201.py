@@ -54,7 +54,7 @@ def test_summary_query_is_personal_closed_activated_not_channel_recommendations(
     assert 'user_trades.activated_at IS NOT NULL' in q
     assert 'user_trades.pnl_percentage IS NOT NULL' in q
     assert 'CLOSED' in q and 'FROM user_trades' in q
-    # A linked recommendation can only exclude a PLAN copy. Never use the
+    # A linked recommendation can only exclude a PLAN or paper copy. Never use the
     # channel recommendation as the source of portfolio PnL or counts.
     assert 'NOT (EXISTS' in q and 'recommendations.id = user_trades.source_recommendation_id' in q
     assert 'recommendations.pnl_percentage' not in q and 'recommendations.exit_price' not in q
