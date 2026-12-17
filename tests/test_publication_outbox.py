@@ -181,6 +181,8 @@ async def test_outbox_reply_and_close_delivery_use_payload(db_session, monkeypat
         telegram_channel_id=-1001,
         telegram_message_id=501,
     ))
+    create, = service.enqueue_create_deliveries(db_session, recommendation.id, [-1001])
+    create.status, create.telegram_message_id = 'SENT', 501
     delivery = service.enqueue_operation(
         db_session,
         recommendation.id,
@@ -198,7 +200,7 @@ async def test_outbox_reply_and_close_delivery_use_payload(db_session, monkeypat
     result = await service._deliver_one(delivery.id, repo._to_entity(recommendation))
 
     assert result["bucket"] == "success"
-    notifier.post_notification_reply.assert_awaited_once_with(-1001, 501, f"{operation} update")
+    notifier.post_notification_reply.assert_awaited_once_with(-1001, 501, f"{operation} update", require_reply=True)
     assert db_session.query(PublicationDelivery).filter_by(id=delivery.id).one().status == PublicationDeliveryStatus.SENT.value
 
 
