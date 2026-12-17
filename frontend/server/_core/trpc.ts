@@ -1,14 +1,20 @@
 import { NOT_ADMIN_ERR_MSG, UNAUTHED_ERR_MSG } from '@shared/const';
 import { initTRPC, TRPCError } from "@trpc/server";
 import superjson from "superjson";
+import { CoreAnalystConfirmRejected } from "../analyst-confirm-rejection";
 import { CoreAnalystPreviewRejected } from "../analyst-preview-rejection";
 import type { TrpcContext } from "./context";
 
 const t = initTRPC.context<TrpcContext>().create({
   transformer: superjson,
   errorFormatter({ shape, error }) {
-    if (!(error.cause instanceof CoreAnalystPreviewRejected)) return shape;
-    return { ...shape, data: { ...shape.data, analystPreviewReason: error.cause.reason } };
+    if (error.cause instanceof CoreAnalystPreviewRejected) {
+      return { ...shape, data: { ...shape.data, analystPreviewReason: error.cause.reason } };
+    }
+    if (error.cause instanceof CoreAnalystConfirmRejected) {
+      return { ...shape, data: { ...shape.data, analystConfirmReason: error.cause.reason } };
+    }
+    return shape;
   },
 });
 

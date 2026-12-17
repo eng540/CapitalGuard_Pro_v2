@@ -1,3 +1,4 @@
+import { CoreAnalystConfirmRejected } from "./analyst-confirm-rejection";
 import { CoreAnalystPreviewRejected } from "./analyst-preview-rejection";
 import type { HistoricalCorrectionEntry } from "@shared/web-intake";
 import { INTAKE_JSON_BYTES } from "./_core/resource-limits";
@@ -367,7 +368,11 @@ export async function coreReadRecommendationAttempt(actorTelegramId: number, att
 }
 
 export async function coreConfirmAnalystRecommendation(input: CoreAnalystRecommendationInput & { previewToken: string }, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CoreAnalystRecommendationConfirmation> {
-  const result = await coreCommand("/api/webapp/recommendations/confirm", { ...analystRecommendationPayload(input), preview_token: input.previewToken }, fetchImpl, env);
+  const envelope = await coreCommandResponse("/api/webapp/recommendations/confirm", { ...analystRecommendationPayload(input), preview_token: input.previewToken }, fetchImpl, env);
+  // An in-progress attempt or an unrecognized failure is not a definitive refusal.
+  const rejection = CoreAnalystConfirmRejected.fromResponse(envelope);
+  if (rejection) throw rejection;
+  const result = requireCoreCommandSuccess(envelope);
   if (result.entity_type !== "RECOMMENDATION" || typeof result.public_ref !== "string" || !result.publication) throw new Error("CAPITALGUARD_CORE_ANALYST_CONFIRM_INVALID");
   return result as unknown as CoreAnalystRecommendationConfirmation;
 }

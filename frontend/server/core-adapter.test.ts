@@ -87,7 +87,7 @@ describe("CapitalGuard Core adapter", () => {
     const env = { CAPITALGUARD_CORE_BASE_URL: "https://core.example", CAPITALGUARD_CORE_API_KEY: "synthetic-service-key" };
     await expect(coreConfirmAnalystRecommendation({ actorTelegramId: 45, asset: "BTCUSDT", market: "Spot", side: "LONG",
       orderType: "MARKET", entry: 0, stopLoss: 90, targetsRaw: "120@100", channelIds: [], reviewedMarketEntry: "100.001",
-      idempotencyKey: "market-fixture-confirm" }, fakeFetch as typeof fetch, env)).rejects.toThrow("MARKET_REVIEW_CHANGED");
+      idempotencyKey: "market-fixture-confirm" }, fakeFetch as typeof fetch, env)).rejects.toMatchObject({ reason: "MARKET_REVIEW_CHANGED", message: "The venue quote or reviewed terms no longer qualify. Recheck the terms and request a new preview." });
     expect(calls[0].url).toBe("https://core.example/api/webapp/recommendations/confirm");
     expect(calls[0].body).toMatchObject({ entry: 0, reviewed_market_entry: "100.001", targets_raw: "120@100" });
   });

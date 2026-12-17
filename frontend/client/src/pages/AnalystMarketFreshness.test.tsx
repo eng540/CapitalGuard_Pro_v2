@@ -5,6 +5,8 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 const h = vi.hoisted(() => ({
   quote: undefined as undefined | Record<string, unknown>, updated: 0, options: {} as Record<string, any>,
   refresh: vi.fn(), noop: vi.fn(), preview: {} as Record<string, unknown>,
+  confirmError: undefined as undefined | { message: string; data?: unknown },
+  recovery: undefined as undefined | {state:string},
 }));
 vi.mock("@/components/DashboardLayout", () => ({default: ({children}: {children: React.ReactNode}) => <div>{children}</div>}));
 vi.mock("@/lib/trpc", () => ({trpc: {
@@ -16,7 +18,7 @@ vi.mock("@/lib/trpc", () => ({trpc: {
     }}},
     analyst: {
       dashboard:{useQuery: () => ({})}, assets:{useQuery: () => ({})}, publicationChannels:{useQuery: () => ({})},
-      recommendationAttempt:{useQuery: () => ({})}, recommendationPublication:{useQuery: () => ({})},
+      recommendationAttempt:{useQuery: () => ({data:h.recovery})}, recommendationPublication:{useQuery: () => ({})},
       previewRecommendation:{useMutation: ({onSuccess,onSettled}: {onSuccess:(result:unknown,input:unknown)=>void;onSettled:()=>void}) => ({mutate:(input:unknown) => {
         h.noop(input);
         onSuccess({preview_token:"fixture-preview",asset:"BTCUSDT",market:h.quote?.market,side:"LONG",order_type:"MARKET",
@@ -25,7 +27,10 @@ vi.mock("@/lib/trpc", () => ({trpc: {
           publication:{eligible_channel_count:0,channels:[]},...h.preview},input);
         onSettled();
       }})},
-      confirmRecommendation:{useMutation: () => ({mutate:h.noop})},
+      confirmRecommendation:{useMutation: ({onError,onSettled}: {onError:(error:unknown)=>void;onSettled:()=>void}) => ({error:h.confirmError,mutate:(input:unknown) => {
+        h.noop(input);
+        if (h.confirmError) { onError(h.confirmError); onSettled(); }
+      }})},
     },
   },
 }}));
@@ -53,7 +58,7 @@ function delay() {
   const policy=h.options.refetchInterval;
   return typeof policy === "function" ? policy({state:{data:h.quote,dataUpdatedAt:h.updated}}) : policy;
 }
-beforeEach(() => {h.preview={}; vi.stubGlobal("React", React); vi.useFakeTimers(); vi.setSystemTime(start); quote(start,start,10_000);});
+beforeEach(() => {window.sessionStorage.clear(); h.preview={}; h.confirmError=undefined; h.recovery=undefined; vi.stubGlobal("React", React); vi.useFakeTimers(); vi.setSystemTime(start); quote(start,start,10_000);});
 afterEach(() => {cleanup(); vi.unstubAllGlobals(); vi.useRealTimers(); vi.restoreAllMocks(); h.refresh.mockClear(); h.noop.mockClear();});
 
 it("refreshes a visible MARKET workspace well before the hard expiry on each healthy polling cycle", () => {
@@ -129,3 +134,37 @@ it.each(["Spot", "Futures"].flatMap(market => ["expired", "outside", "stop", "ta
     fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
     expect((screen.getByRole("button", {name:"تأكيد وإنشاء"}) as HTMLButtonElement).disabled).toBe(true);
   });
+
+
+it("clears a definitively refused signed confirmation but retains its recovery reference", () => {
+  const ref = `preview-v1-${"a".repeat(64)}`;
+  h.preview = {attempt_ref:ref};
+  h.recovery = {state:"NOT_RECORDED"};
+  h.confirmError = { message:"Fixed transport copy", data:{code:"BAD_REQUEST", analystConfirmReason:"MARKET_REVIEW_CHANGED"} };
+  openMarket();
+  fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
+  h.noop.mockClear();
+  fireEvent.click(screen.getByRole("button", {name:"تأكيد وإنشاء"}));
+  expect(h.noop).toHaveBeenCalledOnce();
+  expect(screen.getByText(/أعد المعاينة وراجع الأهداف/)).toBeTruthy();
+  expect((screen.getByRole("button", {name:"تأكيد وإنشاء"}) as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.queryByRole("button", {name:"أعد المحاولة بنفس التأكيد"})).toBeNull();
+  expect(window.sessionStorage.getItem("cg-create-outcome:fixture-analyst")).toBe(ref);
+});
+
+it("never discards or retargets an unresolved attempt even if a 500 message contains a refusal word", () => {
+  const ref = `preview-v1-${"b".repeat(64)}`;
+  h.preview = {attempt_ref:ref};
+  h.confirmError = {message:"MARKET_REVIEW_CHANGED", data:{code:"INTERNAL_SERVER_ERROR"}};
+  openMarket();
+  fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
+  h.noop.mockClear();
+  fireEvent.click(screen.getByRole("button", {name:"تأكيد وإنشاء"}));
+  const sent = h.noop.mock.calls[0][0];
+  expect(screen.getByText(/لم يصل رد مؤكد/)).toBeTruthy();
+  fireEvent.change(screen.getByRole("textbox", {name:"وقف الخسارة"}), {target:{value:"89"}});
+  fireEvent.click(screen.getByRole("button", {name:"أعد المحاولة بنفس التأكيد"}));
+  expect(h.noop).toHaveBeenCalledTimes(2);
+  expect(h.noop.mock.calls[1][0]).toEqual(sent);
+  expect(window.sessionStorage.getItem("cg-create-outcome:fixture-analyst")).toBe(ref);
+});

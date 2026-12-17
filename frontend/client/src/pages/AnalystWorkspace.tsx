@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { normalizeFinancialNumber, normalizeSymbol } from "@/lib/financial-input";
-import { analystValidationMessage } from "@/lib/analyst-validation-message";
+import { analystConfirmRejectionReason, analystValidationMessage } from "@/lib/analyst-validation-message";
 import { analystMarketQuoteRefreshDelay, analystVenueView, exactMarketPriceDelta, getAnalystTradeFlow, signedMarketReviewProblem, validMarketEntryBand, type AnalystMarket, type AnalystOrderType, type AnalystSide } from "@/lib/analyst-trade-flow";
 import { trpc } from "@/lib/trpc";
 import type { CoreAnalystRecommendationConfirmation, CoreAnalystRecommendationInput, CoreAnalystRecommendationPreview } from "../../../server/core-adapter";
@@ -30,7 +30,7 @@ function ComposerError({ error }: { error: { message: string; data?: unknown } |
   if (!error) return null;
   const data = error.data;
   const reason = data && typeof data === "object" && "analystPreviewReason" in data ? data.analystPreviewReason : undefined;
-  const validation = analystValidationMessage(typeof reason === "string" ? reason : error.message);
+  const validation = analystValidationMessage(analystConfirmRejectionReason(data) ?? (typeof reason === "string" ? reason : error.message));
   return <div className="rounded-2xl border border-rose-400/20 bg-rose-500/10 p-4 text-sm text-rose-100"><p className="font-semibold">تحقق حقل: {validation.title}</p><p className="mt-1">{validation.message}</p></div>;
 }
 
@@ -116,7 +116,8 @@ export default function AnalystWorkspace() {
       setPreview(null); setPendingConfirm(null); setSuccess(result);
     },
     onError: error => {
-      if (/MARKET_REVIEW_CHANGED|MARKET_PREVIEW_ALREADY_USED|PREVIEW_REQUIRED|COMMAND_REJECTED|VALIDATION_ERROR|INVALID_TARGETS/.test(error.message)) {
+      if (analystConfirmRejectionReason(error.data)) {
+        // Keep the attempt reference so Core can prove whether a previous use saved a row.
         setPreview(null);
         setPendingConfirm(null);
       }
