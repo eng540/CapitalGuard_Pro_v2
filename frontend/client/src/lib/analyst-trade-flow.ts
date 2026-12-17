@@ -52,7 +52,7 @@ function exactUnits(value: string | number): bigint | null {
   const [whole, fraction = ""] = text.split(".");
   return BigInt(whole + fraction.padEnd(32, "0"));
 }
-const scale = BigInt(10)**BigInt(32);
+const scale = BigInt("1" + "0".repeat(32));
 export const defaultSlippagePct = "0.10";
 export function validSlippagePct(value: string) {
   if (!/^[0-9]{1,2}(?:\.[0-9]{1,6})?$/.test(value)) return false;

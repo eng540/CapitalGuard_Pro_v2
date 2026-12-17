@@ -102,16 +102,11 @@ def _run(monkeypatch, db_session, persist, action, edit_fails=False, jq=False, v
                 assert "rec_creation_draft" not in app.user_data[555]
             await app.process_update(cb(app, 2, f"txtrec:ok:{preview['pid']}"))
             if via_editor:
-                # The editor chooses a type; it must not silently grant entry bounds. Use the
-                # real market-prices conversation message to approve both explicit decimals.
-                assert 'token' not in app.user_data[555][ch.DRAFT_KEY]
-                band_terms = Message(message_id=101, date=now, chat=Chat(id=555, type='private'),
-                                     from_user=User(id=555, first_name='T', is_bot=False),
-                                     text='46000 46990 47010 48000@100')
-                band_terms.set_bot(app.bot)
-                await app.process_update(Update(update_id=22, message=band_terms))
+                # Reviewed MARKET uses an exact signed default before the final publish action.
                 signed = app.user_data[555][ch.DRAFT_KEY][ch._MARKET_REVIEW_KEY]
-                assert signed['preview']['entry'] == '47000' and signed['preview']['market_entry_band'] == {'min':'46990','max':'47010'}
+                assert signed['preview']['entry'] == '47000' and signed['preview']['market_entry_band'] == {'min':'46953.00','max':'47047.00'}
+                assert signed['preview']['market_slippage_pct']=='0.10'
+                assert not db_session.new
             token = app.user_data[555]["rec_creation_draft"]["token"][:12]
             calls.append(("MARK", "review"))
             await app.process_update(cb(app, 3, f"rec:{action}:{token}"))
