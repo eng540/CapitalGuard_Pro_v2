@@ -16,7 +16,7 @@ GROUP_GUIDE = 'افتح المحادثة الخاصة مع البوت، ثم أ�
 # Static, app-owned command inventory; contextual commands never get a new handler.
 SAFE = {'start': 'البدء والتحقق', 'help': 'المساعدة'}
 PERSONAL = {'myportfolio': 'محفظتي', 'open': 'اختصار المحفظة', 'mytrades': 'صفقاتي',
-            'channelportfolios': 'محافظ القنوات', 'portfolio': 'محفظة الويب', 'log': 'تسجيل صفقة شخصية',
+            'portfolio': 'محفظة الويب', 'log': 'تسجيل صفقة شخصية',
             'events': 'أحداث سجل يخص حسابك', 'export': 'تصدير CSV',
             'portfolio_builder': 'بنّاء المحفظة من التوصيات المحلَّلة'}
 COMMON = {'commands': 'دليل الأوامر', 'find_analysts': 'اكتشاف المحللين', 'compare_analyst': 'مقارنة المحللين',
@@ -79,7 +79,7 @@ def native_commands(menu=Menu()):
     if menu.private and menu.active:
         for key in ('commands', 'myportfolio', 'portfolio'):
             commands[key] = (COMMON | PERSONAL)[key]
-        keys = ('channels', 'newrec', 'pending') if menu.analyst else (('mytrades', 'channelportfolios', 'log', 'find_analysts') if menu.trader else ())
+        keys = ('channels', 'newrec', 'pending') if menu.analyst else (('mytrades', 'log', 'find_analysts') if menu.trader else ())
         for key in keys:
             commands[key] = (ANALYST | PERSONAL | COMMON)[key]
     if menu.private and menu.owner:

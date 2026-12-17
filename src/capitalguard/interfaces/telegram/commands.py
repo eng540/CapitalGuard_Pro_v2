@@ -351,7 +351,6 @@ async def commands_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_se
         "/start — إعادة التشغيل والتحقق",
         "/myportfolio — المحفظة",
         "/mytrades — صفقاتي",
-        "/channelportfolios — محافظ القنوات",
         "/portfolio — Web Portfolio",
         "/export — تصدير CSV",
         "/help — مساعدة مختصرة",

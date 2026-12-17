@@ -1,6 +1,4 @@
-"""Policy PR slice C: «محافظ القنوات» — one portfolio per channel (/channelportfolios + chpf:<id> drill-down).
-Personal trades grouped by their watched channel; WATCH items, channel-less (direct) trades and other users' rows
-never count. The callback read is scoped to the pressing user. Real rows, real repository reads, unwrapped handlers."""
+"""W4 retires the old parallel Telegram channel portfolio display."""
 import asyncio
 import inspect
 from datetime import datetime, timezone
@@ -71,50 +69,29 @@ def _cb(s, u, data):
     q.edit_message_text = AsyncMock()
     upd = MagicMock()
     upd.callback_query = q
-    asyncio.run(inspect.unwrap(mh.on_channel_portfolio_callback)(upd, _ctx(), db_session=s, db_user=u))
+    asyncio.run(mh.on_channel_portfolio_callback(upd, _ctx()))
     return q
 
 
-def test_the_list_shows_one_portfolio_per_channel(db_session):
-    u, c1, c2 = _world(db_session)
-    text, markup = _cmd(db_session, u)
-    assert "قناة أ — مفتوحة 2 / مغلقة 2" in text          # pending 1 + activated 1; the WATCH item and direct trade excluded
-    assert "قناة ب — مفتوحة 1 / مغلقة 0" in text
-    datas = [b.callback_data for row in markup.inline_keyboard for b in row]
-    assert datas == [f"chpf:{c1.id}", f"chpf:{c2.id}"]     # one button per channel, sorted by title
+def test_retired_command_directs_to_personal_trades(db_session):
+    user, _, _ = _world(db_session)
+    text, markup = _cmd(db_session, user)
+    assert "/mytrades" in text
+    assert "مفتوحة" not in text and "مغلقة" not in text
+    assert markup is None
 
 
-def test_the_drill_down_enters_one_channel_portfolio(db_session):
-    u, c1, c2 = _world(db_session)
-    q = _cb(db_session, u, f"chpf:{c1.id}")
-    text = str(q.edit_message_text.await_args.args[0])
-    assert "محفظة قناة قناة أ" in text
-    assert "بانتظار التفعيل: 1" in text and "مفعّلة: 1" in text
-    assert "مغلقة بعد التفعيل: 2 — رابحة 1 / خاسرة 1" in text
-    assert "مجموع نسب الصفقات المغلقة: 1.00%" in text
+def test_old_button_cannot_render_a_parallel_summary(db_session):
+    user, channel, _ = _world(db_session)
+    query = _cb(db_session, user, f"chpf:{channel.id}")
+    query.edit_message_text.assert_not_awaited()
+    assert "/mytrades" in str(query.answer.await_args)
 
 
-def test_a_channel_with_no_portfolio_for_the_presser_is_refused(db_session):
-    u, c1, c2 = _world(db_session)
-    other = UserRepository(db_session).find_or_create(telegram_id=9201003, user_type=UserType.TRADER, first_name="X")
-    q = _cb(db_session, other, f"chpf:{c1.id}")              # someone else's channel portfolio
-    q.edit_message_text.assert_not_awaited()
-    assert "لا محفظة لهذه القناة" in str(q.answer.await_args_list)
+def test_retired_command_is_not_advertised():
+    from capitalguard.interfaces.telegram.role_menu import Menu, directory, native_commands
 
-
-def test_empty_state_when_there_are_no_channel_trades(db_session):
-    u = UserRepository(db_session).find_or_create(telegram_id=9201004, user_type=UserType.TRADER, first_name="E")
-    text, _ = _cmd(db_session, u)
-    assert "محافظ القنوات" in text and "لا محافظ قنوات بعد" in text
-
-
-def test_a_closed_row_that_never_activated_counts_nowhere(db_session):
-    """A CLOSED row with no activated_at is not performance (owner rule 85456391): the channel portfolio never counts
-    it. Kills the mutant that drops the activated_at condition from the one owner's selection."""
-    u, c1, c2 = _world(db_session)
-    text, _ = _cmd(db_session, u)
-    assert "قناة ب — مفتوحة 1 / مغلقة 0" in text                     # CP-9 excluded from the list line
-    q = _cb(db_session, u, f"chpf:{c2.id}")
-    detail = str(q.edit_message_text.await_args.args[0])
-    assert "مغلقة بعد التفعيل: 0 — رابحة 0 / خاسرة 0" in detail      # and from the drill-down
-    assert "مجموع نسب الصفقات المغلقة: 0.00%" in detail
+    menu = Menu(private=True, active=True, trader=True)
+    assert "channelportfolios" not in {command.command for command in native_commands(menu)}
+    assert "/channelportfolios" not in directory(menu)
+    assert "/mytrades" in directory(menu)
