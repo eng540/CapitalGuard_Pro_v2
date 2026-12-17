@@ -1,0 +1,42 @@
+name: Synthetic encrypted PostgreSQL recovery
+
+on:
+  push:
+    paths:
+      - 'scripts/encrypted_pg_dump.sh'
+      - 'scripts/drill_encrypted_pg_backup.sh'
+      - '.github/workflows/synthetic-encrypted-pg-recovery.yml'
+  pull_request:
+    paths:
+      - 'scripts/encrypted_pg_dump.sh'
+      - 'scripts/drill_encrypted_pg_backup.sh'
+      - '.github/workflows/synthetic-encrypted-pg-recovery.yml'
+  schedule:
+    # Weekly at 03:17 UTC. This starts only after the workflow reaches the default branch.
+    - cron: '17 3 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic-recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Ensure local recovery tools are present
+        run: |
+          set -euo pipefail
+          if [[ ! -x /usr/lib/postgresql/16/bin/initdb ]] || ! command -v gpg >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends postgresql-16 postgresql-client-16 gnupg
+          fi
+      - name: Recover two disposable databases (no secrets or uploads)
+        env:
+          CG_PG_BIN: /usr/lib/postgresql/16/bin
+        run: |
+          bash -n scripts/encrypted_pg_dump.sh
+          bash -n scripts/drill_encrypted_pg_backup.sh
+          bash scripts/drill_encrypted_pg_backup.sh
