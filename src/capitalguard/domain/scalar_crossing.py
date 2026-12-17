@@ -54,6 +54,10 @@ def scalar_event_clock(event_type: str, data: dict) -> dict | None:
         return None
     if data.get('mode') == 'HISTORICAL_REPLAY' or str(data.get('mode', '')).startswith('NATIVE'):
         return None
+    reason = clock.get('reason') if isinstance(clock, dict) else None
+    unavailable = {'status': 'UNAVAILABLE', 'reason': reason if reason in (
+        'MISSING_POINT_EVIDENCE', 'COLLAPSED_WINDOW', 'SOURCE_SCOPE_MISMATCH'
+    ) else 'NO_STORED_POINT_EVIDENCE'}
     if isinstance(clock, dict) and clock.get('status') == 'OBSERVED':
         stamp = clock.get('observed_at_utc')
         seq = clock.get('agg_trade_id')
@@ -65,9 +69,8 @@ def scalar_event_clock(event_type: str, data: dict) -> dict | None:
                     and clock.get('market') in ('Spot', 'Futures') and isinstance(clock.get('symbol'), str)):
                 return {key: clock[key] for key in ('status', 'venue', 'market', 'symbol', 'observed_at_utc', 'agg_trade_id', 'source')}
         except (TypeError, ValueError):
-            pass
-    reason = clock.get('reason') if isinstance(clock, dict) else None
-    return {'status': 'UNAVAILABLE', 'reason': reason if reason in ('MISSING_POINT_EVIDENCE', 'COLLAPSED_WINDOW', 'SOURCE_SCOPE_MISMATCH') else 'NO_STORED_POINT_EVIDENCE'}
+            return unavailable
+    return unavailable
 
 
 def scalar_notice_time(crossing: ScalarCrossing | None) -> str:
