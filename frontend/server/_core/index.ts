@@ -10,6 +10,7 @@ import { appRouter } from "../routers";
 import { createContext } from "./context";
 import { serveStatic, setupVite } from "./vite";
 import { registerTelegramMiniAppForwarding } from "./telegram-mini-app";
+import { registerPublicEvidence } from "./public-evidence";
 
 export function createCapitalGuardApp(limits: WebResourceLimits = webResourceLimits) {
   requireWebSigningKey();
@@ -21,6 +22,7 @@ export function createCapitalGuardApp(limits: WebResourceLimits = webResourceLim
   });
   // This retired path cannot fall through to the SPA or contact storage.
   app.all(["/manus-storage", "/manus-storage/*"], (_req, res) => res.sendStatus(404));
+  registerPublicEvidence(app);
   registerTelegramMiniAppForwarding(app, process.env, fetch, limits);
   // Retired template login must not fall through to the application shell.
   app.all("/api/oauth/callback", (_req, res) => res.sendStatus(404));
