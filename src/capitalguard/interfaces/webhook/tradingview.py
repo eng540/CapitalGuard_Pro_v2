@@ -4,6 +4,7 @@ import hmac
 import logging
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
 
 from capitalguard.application.services.tradingview_intake import TradingViewDraftError, stage_draft
@@ -13,8 +14,45 @@ from capitalguard.infrastructure.db.repository import UserRepository
 from capitalguard.infrastructure.db.uow import session_scope
 
 log = logging.getLogger(__name__)
-router = APIRouter(prefix='/webhook', tags=['Webhooks'])
 TRADINGVIEW_ANALYST_TELEGRAM_ID = int(settings.TELEGRAM_ADMIN_CHAT_ID or 0)
+
+
+# TradingView's documented Pine Script alert body envelope, measured on wire bytes.
+TV_MAX_BODY_BYTES = 40_960
+
+
+def _require_tradingview_secret(request: Request) -> None:
+    configured_secret = settings.TV_WEBHOOK_SECRET
+    incoming = request.headers.get('X-TV-Secret')
+    if not configured_secret:
+        raise HTTPException(status_code=503, detail='TradingView webhook is not configured')
+    if not incoming or not hmac.compare_digest(incoming.encode(), configured_secret.encode()):
+        raise HTTPException(status_code=401, detail='Invalid TradingView secret')
+
+
+class TradingViewIngressRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def receive_bounded(request: Request):
+            _require_tradingview_secret(request)
+            byte_count = 0
+
+            async def receive():
+                nonlocal byte_count
+                event = await request.receive()
+                if event['type'] == 'http.request':
+                    byte_count += len(event.get('body', b''))
+                    if byte_count > TV_MAX_BODY_BYTES:
+                        raise HTTPException(status_code=413, detail='TradingView request exceeds 40960 bytes')
+                return event
+
+            return await handler(Request(request.scope, receive=receive))
+
+        return receive_bounded
+
+
+router = APIRouter(prefix='/webhook', tags=['Webhooks'], route_class=TradingViewIngressRoute)
 
 
 class TVSignal(BaseModel):
@@ -31,12 +69,7 @@ class TVSignal(BaseModel):
 
 @router.post('/tradingview')
 async def tradingview_webhook(payload: TVSignal, request: Request):
-    configured_secret = settings.TV_WEBHOOK_SECRET
-    incoming = request.headers.get('X-TV-Secret')
-    if not configured_secret:
-        raise HTTPException(status_code=503, detail='TradingView webhook is not configured')
-    if not incoming or not hmac.compare_digest(incoming.encode(), configured_secret.encode()):
-        raise HTTPException(status_code=401, detail='Invalid TradingView secret')
+    _require_tradingview_secret(request)
     order_type = payload.order_type.strip().upper()
     if order_type not in {'LIMIT', 'STOP_MARKET'}:
         raise HTTPException(status_code=400, detail='TradingView drafts require an explicit LIMIT or STOP_MARKET entry')

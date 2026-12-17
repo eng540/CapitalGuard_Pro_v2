@@ -582,3 +582,46 @@ async def test_tradingview_requires_symbol_and_targets_before_any_draft(registry
     assert denied.value.status_code == 400 and message in denied.value.detail
     assert not s.query(WebCommandAudit).count()
     assert not s.query(Recommendation).count() and not s.query(PublicationDelivery).count()
+
+
+async def test_tradingview_wire_size_limit_preserves_exact_accepted_notes(registry, monkeypatch):
+    import json
+    import httpx
+    from fastapi import FastAPI
+    from capitalguard.infrastructure.db.models import WebCommandAudit
+    from capitalguard.application.services.tradingview_intake import list_pending_drafts
+    import capitalguard.interfaces.webhook.tradingview as tv
+
+    s = registry()
+    analyst, _ = _analyst(s, 880110)
+    analyst_id = analyst.id
+    registry.remove()
+    monkeypatch.setattr(tv, 'TRADINGVIEW_ANALYST_TELEGRAM_ID', analyst.telegram_user_id)
+    monkeypatch.setattr(tv.settings, 'TV_WEBHOOK_SECRET', 'isolated-test-key')
+    app = FastAPI()
+    app.include_router(tv.router)
+    fields = dict(symbol='BTCUSDT', side='LONG', entry=100, sl=95, targets=[110], notes='')
+
+    def encode(data):
+        return json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+
+    remaining = tv.TV_MAX_BODY_BYTES - len(encode(fields)) - 2
+    notes = ' ' + '📝' * (remaining // 4) + 'x' * (remaining % 4) + ' '
+    exact = encode({**fields, 'notes': notes})
+    assert len(exact) == 40_960 and len(exact.decode('utf-8')) < len(exact)
+
+    async def chunks(data):
+        for offset in range(0, len(data), 3_000):
+            yield data[offset:offset + 3_000]
+
+    headers = {'X-TV-Secret': 'isolated-test-key', 'Content-Type': 'application/json'}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='https://synthetic.invalid') as client:
+        out = await client.post('/webhook/tradingview', content=chunks(exact + b' '), headers=headers)
+        assert out.status_code == 413 and '40960 bytes' in out.json()['detail']
+        assert registry().query(WebCommandAudit).count() == 0
+        out = await client.post('/webhook/tradingview', content=chunks(exact), headers=headers)
+        assert out.status_code == 200 and out.json()['status'] == 'PENDING_ANALYST_REVIEW'
+    checked = registry()
+    row, = list_pending_drafts(checked, analyst_id)
+    assert row.response_json['terms']['notes'] == notes
+    assert checked.query(Recommendation).count() == checked.query(PublicationDelivery).count() == 0
