@@ -68,7 +68,7 @@ function verifierFixture(script: string) {
   const listeners = new Map<string, (e: {preventDefault: () => void}) => Promise<void> | void>();
   const file = {files: [] as {size: number; arrayBuffer: () => Promise<ArrayBuffer>}[]};
   const expected = {value: ""};
-  const result = {textContent: "", replaceChildren(...chunks: {textContent?: string}[]) {
+  const result = {textContent: "", dataset: {state: "idle"}, replaceChildren(...chunks: {textContent?: string}[]) {
     this.textContent = chunks.map(c => c.textContent ?? "").join(" ");
   }};
   const handle = (id: string) => (event: string, fn: (e: {preventDefault: () => void}) => Promise<void> | void) =>
@@ -106,7 +106,9 @@ it("clears an old comparison when either selected file or input digest changes",
   f.select("previous"); f.digest("previous");
   await f.submit();
   expect(f.result.textContent).toContain("مطابقة بايتات الملف");
+  expect(f.result.dataset.state).toBe("match");
   f.digest("next");
+  expect(f.result.dataset.state).toBe("stale");
   expect(f.result.textContent).not.toContain("مطابقة بايتات الملف");
   f.select("next");
   await f.submit();
@@ -158,6 +160,7 @@ it('downloads exact scoped UTC snapshot only with separately released matching d
     const verify = await fetch(`${base}/archive/verify?day=${day}`);
     const verificationPage = await verify.text();
     expect(verificationPage).toContain(`value="${expected}"`);
+    expect(verificationPage).toContain('id="verify" class="cg-evidence-form"');
     const script = verificationPage.match(/<script>([\s\S]*?)<\/script>/)![1];
     const verifier = verifierFixture(script);
     verifier.select(original.toString('utf8'));
@@ -171,6 +174,7 @@ it('downloads exact scoped UTC snapshot only with separately released matching d
     verifier.select(changed.toString('utf8'));
     await verifier.submit();
     expect(verifier.result.textContent).toContain('الملف لا يطابق البصمة');
+    expect(verifier.result.dataset.state).toBe("mismatch");
     await writeFile(path, changed);
     for (const view of [day, `${day}/snapshot.json`, `verify?day=${day}`]) {
       const denied = await fetch(`${base}/archive/${view}`);
@@ -197,4 +201,19 @@ it('does not publish a staged file by presence, and fails closed on a wrong-day 
     const wrong = await start({CAPITALGUARD_DAILY_ARCHIVE_DIR:dir, CAPITALGUARD_DAILY_ARCHIVE_RELEASES:JSON.stringify({[day]:hash})});
     expect((await fetch(`${wrong}/archive/${day}/snapshot.json`)).status).toBe(404);
   } finally { await rm(dir, {recursive:true, force:true}); }
+});
+
+it('shares labeled RTL, keyboard-friendly controls with the verifier and its status region', async () => {
+  const base = await start();
+  const html = await (await fetch(`${base}/archive/verify`)).text();
+  expect(html).toContain('id="verify" class="cg-evidence-form"');
+  expect(html).toContain('for="artifact"');
+  expect(html).toContain('for="expected"');
+  expect(html).toMatch(/<input\b[^>]*id="expected"[^>]*dir="ltr"/);
+  expect(html).toContain('class="cg-evidence-action"');
+  expect(html).toContain('aria-live="polite"');
+  expect(html).toContain('min-block-size:var(--cg-evidence-target)');
+  expect(html).toContain('--cg-evidence-target:44px');
+  const content = await (await fetch(`${base}/methodology`)).text();
+  expect(content).not.toContain('--cg-evidence-target');
 });
