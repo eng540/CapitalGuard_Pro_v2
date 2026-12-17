@@ -80,6 +80,7 @@ def test_readiness_is_fail_closed_with_structured_dependency_state(client: TestC
             "alert_feed_blind": True,
             "alert_scalar_spot_feed_enabled": False,
             "alert_scalar_spot_triggers_without_feed": None,
+            "alert_other_spot_triggers_without_feed": None,
             "alert_scalar_spot_degradation": "COVERAGE_UNVERIFIABLE",
             "alert_scalar_spot_reconciliation_held": 0,
             "historical_stuck_receipts": None,
@@ -410,7 +411,8 @@ def test_ready_reports_plan_meter_lock_timeouts(client: TestClient, monkeypatch)
 
 
 @pytest.mark.parametrize('remaining', [0, 1, 2])
-def test_ready_scalar_spot_coverage_is_separate_from_native_recorder(client, monkeypatch, remaining):
+@pytest.mark.parametrize('other_remaining', [0, 2])
+def test_ready_scalar_spot_coverage_is_separate_from_native_recorder(client, monkeypatch, remaining, other_remaining):
     from types import SimpleNamespace as NS
 
     monkeypatch.delenv('ALERT_SPOT_FEED_ENABLED', raising=False)
@@ -421,14 +423,17 @@ def test_ready_scalar_spot_coverage_is_separate_from_native_recorder(client, mon
     monkeypatch.setattr(api_main, '_stuck_receipt_count', lambda: 0)
     alert = NS(is_running=lambda: True, last_tick_age_seconds=lambda: 0.1,
                degraded_symbols=lambda: [], symbol_tick_ages=lambda: {'BTCUSDT:Futures': 0.1},
-               active_trigger_count=lambda *_: 4, scalar_spot_trigger_count=lambda: remaining)
+               active_trigger_count=lambda *_: 4, scalar_spot_trigger_count=lambda: remaining,
+               other_spot_trigger_count=lambda: other_remaining)
     native = NS(diagnostics=lambda: {'native_spot_writer_status': 'recording'})
     monkeypatch.setattr(app.state, 'services', {'alert_service': alert, 'native_spot_evidence_owner': native}, raising=False)
     response = client.get('/ready')
-    assert response.status_code == (503 if remaining else 200)
-    checks = (response.json()['detail'] if remaining else response.json())['checks']
-    assert checks['alert_feed_blind'] is bool(remaining)
-    assert checks['alert_scalar_spot_degradation'] == ('FEED_DISABLED_WITH_OPEN_RECOMMENDATIONS' if remaining else None)
+    degraded = bool(remaining or other_remaining)
+    assert response.status_code == (503 if degraded else 200)
+    checks = (response.json()['detail'] if degraded else response.json())['checks']
+    assert checks['alert_feed_blind'] is degraded
+    assert checks['alert_scalar_spot_degradation'] == ('FEED_DISABLED_WITH_OPEN_RECOMMENDATIONS' if degraded else None)
+    assert checks['alert_other_spot_triggers_without_feed'] == other_remaining
     assert checks['native_spot_writer_status'] == 'recording'
     assert checks['alert_scalar_spot_feed_enabled'] is False
     assert checks['alert_scalar_spot_triggers_without_feed'] == remaining
@@ -471,7 +476,7 @@ def test_ready_stays_red_when_enabled_spot_has_cutover_holds(client, monkeypatch
     monkeypatch.setattr(api_main, '_stuck_receipt_count', lambda: 0)
     alert = NS(is_running=lambda: True, last_tick_age_seconds=lambda: 0.1,
                degraded_symbols=list, symbol_tick_ages=lambda: {'BTCUSDT:Futures': 0.1, 'BTCUSDT:Spot': 0.1},
-               active_trigger_count=lambda *_: 2, scalar_spot_trigger_count=lambda: 1,
+               active_trigger_count=lambda *_: 2, scalar_spot_trigger_count=lambda: 1, other_spot_trigger_count=lambda: 1,
                scalar_spot_reconciliation_held_count=lambda: scalar_held, other_spot_cutover_held_count=lambda: other_held,
                active_triggers={})
     for attr, value in {'ready': True, 'runtime_status': 'ready', 'ptb_app': object(), 'degraded_tasks': set(),
@@ -495,7 +500,8 @@ def test_ready_missing_runtime_status_is_a_structured_503_not_a_500(client, monk
     monkeypatch.delenv('ALERT_SPOT_FEED_ENABLED', raising=False)
     monkeypatch.delattr(app.state, 'runtime_status', raising=False)
     alert = NS(is_running=lambda: True, last_tick_age_seconds=lambda: 0.1, degraded_symbols=list,
-               symbol_tick_ages=lambda: {'BTCUSDT:Futures': 0.1}, scalar_spot_trigger_count=lambda: 0)
+               symbol_tick_ages=lambda: {'BTCUSDT:Futures': 0.1}, scalar_spot_trigger_count=lambda: 0,
+               other_spot_trigger_count=lambda: 0)
     for attr, value in {'ready': True, 'ptb_app': object(), 'degraded_tasks': set(),
                         'services': {'alert_service': alert}}.items():
         monkeypatch.setattr(app.state, attr, value, raising=False)

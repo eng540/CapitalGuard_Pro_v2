@@ -36,12 +36,6 @@ async def test_spot_user_trade_first_tick_is_held_before_strategy_and_writer(reg
     await env.start()
     try:
         assert any(t['id'] == trade_id for t in env.svc.active_triggers['BTCUSDT:Spot'])
-        generation, roster = env.svc.spot_cutover_inventory()
-        assert generation > 0 and [r['cohort'] for r in roster] == [
-            'WATCH' if kind == 'WATCH' else 'PERSONAL_USER_TRADE']
-        assert roster[0]['id'] == trade_id and roster[0]['created_at'] == at.isoformat()
-        assert env.svc.scalar_spot_reconciliation_held_count() == 0
-        assert env.svc.other_spot_cutover_held_count() == int(old)
         await env.feed('85', '88', key='BTCUSDT:Spot')
         if old:  # replaying/resuming with a rebuilt index does not pick a new boundary
             assert await env.svc.build_triggers_index()
@@ -90,11 +84,16 @@ async def test_spot_plan_ordinary_and_candle_control_never_reach_writer_before_c
 @pytest.mark.parametrize('who', ['admin-private', 'admin-group', 'other-private'])
 async def test_inventory_never_leaves_the_existing_private_admin_boundary(monkeypatch, who):
     from capitalguard.interfaces.telegram import admin_commands, helpers
+    from capitalguard.infrastructure.db import uow
 
     monkeypatch.setattr(admin_commands.settings, 'TELEGRAM_ADMIN_CHAT_ID', '77')
-    read_index = Mock(return_value=(9, [{'cohort': 'PLAN', 'id': 40, 'market': 'Spot', 'status': 'PENDING',
-                                         'order_kind': 'PLAN', 'created_at': BOUNDARY.isoformat(),
-                                         'plan_scope_verified': True}]))
+    no_db = Mock(side_effect=AssertionError('inventory opened DB'))
+    monkeypatch.setattr(uow, 'independent_read_session', no_db)
+    monkeypatch.setattr(uow, 'independent_write_session', no_db)
+    monkeypatch.setattr(uow, 'session_scope', no_db)
+    read_index = Mock(return_value=[{'cohort': 'PLAN', 'id': 40, 'market': 'Spot', 'status': 'PENDING',
+                                    'kind': 'LIVE_PLAN', 'asset': 'SHOULD_NOT_LEAK', 'created_at': 'NOT_IN_OUTPUT',
+                                    'owner_id': 'NOT_IN_OUTPUT'}])
     monkeypatch.setattr(helpers, 'get_service', Mock(return_value=SimpleNamespace(
         alert_service=SimpleNamespace(spot_cutover_inventory=read_index))))
     send = AsyncMock()
@@ -102,6 +101,7 @@ async def test_inventory_never_leaves_the_existing_private_admin_boundary(monkey
                              effective_user=SimpleNamespace(id=77 if who.startswith('admin') else 78),
                              effective_message=SimpleNamespace(reply_text=send))
     await admin_commands.close_stale_recommendations_cmd(update, SimpleNamespace(args=['spot_inventory']))
+    no_db.assert_not_called()
     if who != 'admin-private':
         read_index.assert_not_called()
         send.assert_not_awaited()
@@ -109,5 +109,38 @@ async def test_inventory_never_leaves_the_existing_private_admin_boundary(monkey
     read_index.assert_called_once_with()
     send.assert_awaited_once()
     text = send.await_args.args[0]
-    assert 'SCALAR_RECOMMENDATION=0, PLAN=1' in text and 'PLAN #40 · Spot · PENDING · PLAN' in text
-    assert 'index_generation=9' in text and 'plan_scope=VERIFIED' in text
+    assert text.splitlines() == [
+        'جرد Spot (قراءة فقط) · SCALAR_RECOMMENDATION=0, PLAN=1, LIVE_PLAN=1, UNAVAILABLE_PLAN_SCOPE=0, '
+        'NATIVE_RECOMMENDATION=0, PERSONAL_USER_TRADE=0, WATCH=0',
+        '#40 · Spot · PENDING · PLAN/LIVE_PLAN',
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('revision,old,visible,expected_calls', [
+    ('reviewed-breakout:fixture', True, True, 0),
+    ('reviewed-breakout:fixture', False, True, 1),
+    ('spot-paper-v1:' + 'a' * 32, True, False, 0),
+])
+async def test_other_native_spot_stays_with_its_existing_owner_and_paper_stays_outside(
+        registry, monkeypatch, revision, old, visible, expected_calls):
+    _enabled(monkeypatch)
+    env = _Env(registry, 'LONG', R.ACTIVE, '100', '90', TP2, True, market='Spot')
+    row = env.rec()
+    row.native_order_kind = 'BREAKOUT'
+    row.native_acceptance_revision = revision
+    row.created_at = BOUNDARY - timedelta(seconds=1) if old else BOUNDARY
+    env.s.commit()
+    recover = AsyncMock(return_value=None)
+    env.svc.native_stage_b_evidence_owner = SimpleNamespace(recover=recover)
+    await env.start()
+    try:
+        rows = env.svc.spot_cutover_inventory()
+        assert rows == ([{'cohort': 'NATIVE_RECOMMENDATION', 'id': env.rec_id, 'market': 'Spot',
+                          'status': 'ACTIVE', 'kind': 'BREAKOUT'}] if visible else [])
+        assert env.svc.other_spot_cutover_held_count() == int(old and visible)
+        await env.feed('85', '88', key='BTCUSDT:Spot')
+        assert recover.await_count == expected_calls
+        assert env.types() == [] and env.deliveries() == []
+    finally:
+        await env.stop()

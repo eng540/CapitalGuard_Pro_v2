@@ -18,6 +18,7 @@ def ready_state(monkeypatch):
     alert.symbol_tick_ages.return_value = {"BTCUSDT:Futures": 2.5}
     alert.degraded_symbols.return_value = []
     alert.scalar_spot_trigger_count.return_value = 0  # known, successful empty Spot coverage
+    alert.other_spot_trigger_count.return_value = 0
     for attr, value in {"ready": True, "ptb_app": MagicMock(), "services": {"alert_service": alert},
                         "runtime_status": "ready", "degraded_tasks": set()}.items():
         monkeypatch.setattr(app.state, attr, value, raising=False)

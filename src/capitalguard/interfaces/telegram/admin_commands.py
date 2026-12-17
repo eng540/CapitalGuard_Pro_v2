@@ -1006,17 +1006,16 @@ async def close_stale_recommendations_cmd(update: Update, context: ContextTypes.
             if inventory is None:
                 await update.effective_message.reply_text('جرد Spot: COVERAGE_UNVERIFIABLE')
                 return
-            generation, rows = inventory
+            rows = inventory
             from collections import Counter
             counts = Counter(row['cohort'] for row in rows)
-            cohorts = ('SCALAR_RECOMMENDATION', 'PLAN', 'NATIVE_RECOMMENDATION', 'PERSONAL_USER_TRADE', 'WATCH')
+            counts.update(row['kind'] for row in rows if row['cohort'] == 'PLAN')
+            cohorts = ('SCALAR_RECOMMENDATION', 'PLAN', 'LIVE_PLAN', 'UNAVAILABLE_PLAN_SCOPE',
+                       'NATIVE_RECOMMENDATION', 'PERSONAL_USER_TRADE', 'WATCH')
             header = ', '.join(f'{name}={counts[name]}' for name in cohorts)
-            lines = [f'جرد Spot (قراءة فقط) · index_generation={generation} · {header}']
+            lines = [f'جرد Spot (قراءة فقط) · {header}']
             for row in rows[:20]:
-                plan_scope = row['plan_scope_verified']
-                scope = f' · plan_scope={"VERIFIED" if plan_scope else "UNAVAILABLE"}' if plan_scope is not None else ''
-                lines.append(f'{row["cohort"]} #{row["id"]} · Spot · {row["status"]} · {row["order_kind"]}'
-                             f' · {row["created_at"] or "CREATION_UNVERIFIABLE"}{scope}')
+                lines.append(f'#{row["id"]} · {row["market"]} · {row["status"]} · {row["cohort"]}/{row["kind"]}')
             if len(rows) > 20:
                 lines.append(f'INVENTORY_TRUNCATED: 20/{len(rows)}؛ الجرد التفصيلي غير مكتمل.')
             await update.effective_message.reply_text('\n'.join(lines))

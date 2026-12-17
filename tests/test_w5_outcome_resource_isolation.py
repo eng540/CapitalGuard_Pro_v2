@@ -31,7 +31,7 @@ def app(monkeypatch):
     instance.state.degraded_tasks = set()
     instance.state.services = {"alert_service": SimpleNamespace(is_running=lambda: True, last_tick_age_seconds=lambda: 0,
                                                                  degraded_symbols=list, symbol_tick_ages=dict,
-                                                                 scalar_spot_trigger_count=lambda: 0)}
+                                                                 scalar_spot_trigger_count=lambda: 0, other_spot_trigger_count=lambda: 0)}
     monkeypatch.setattr(main, "app", instance)
     return instance
 

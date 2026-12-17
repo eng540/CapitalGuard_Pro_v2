@@ -424,29 +424,37 @@ class AlertService:
     def other_spot_cutover_held_count(self) -> int | None:
         return self._spot_cutover_held_count(scalar_only=False)
 
+    def other_spot_trigger_count(self) -> int | None:
+        """Count separately owned Spot inputs that can use this shared stream."""
+        with self._diag_lock:
+            if not self._index_coverage_current_locked(time.monotonic()):
+                return None
+            return sum(
+                cohort not in (None, 'SCALAR_RECOMMENDATION') and (cohort != 'PLAN' or bool(row.get('plan_scope')))
+                for key, rows in self.active_triggers.items() if key.endswith(':Spot') for row in rows
+                for cohort in [self._spot_cutover_cohort(row)]
+            )
+
     def spot_cutover_inventory(self):
         """Exact current worker-index roster, for the existing private admin review only."""
         with self._diag_lock:
             if not self._index_coverage_current_locked(time.monotonic()):
                 return None
-            found = []
-            for key, rows in self.active_triggers.items():
+            rows = []
+            for key, triggers in self.active_triggers.items():
                 if not key.endswith(':Spot'):
                     continue
-                for row in rows:
+                for row in triggers:
                     cohort = self._spot_cutover_cohort(row)
                     if cohort is None:
                         continue
-                    when = row.get('created_at')
-                    when = (when.replace(tzinfo=timezone.utc) if when.utcoffset() is None
-                            else when.astimezone(timezone.utc)).isoformat() if isinstance(when, datetime) else None
                     state = row.get('status')
                     row_kind = row.get('native_order_kind') or row.get('order_type')
-                    found.append({'cohort': cohort, 'id': row['id'], 'market': 'Spot',
-                                  'status': str(getattr(state, 'value', state)),
-                                  'order_kind': str(getattr(row_kind, 'value', row_kind)), 'created_at': when,
-                                  'plan_scope_verified': bool(row.get('plan_scope')) if cohort == 'PLAN' else None})
-            return self._index_generation, sorted(found, key=lambda row: (row['cohort'], row['id']))
+                    kind = ('LIVE_PLAN' if row.get('plan_scope') else 'UNAVAILABLE_PLAN_SCOPE') if cohort == 'PLAN' else (
+                        str(getattr(row_kind, 'value', row_kind)))
+                    rows.append({'cohort': cohort, 'id': row['id'], 'market': 'Spot',
+                                 'status': str(getattr(state, 'value', state)), 'kind': kind})
+            return sorted(rows, key=lambda row: (row['cohort'], row['id']))
 
     def last_tick_age_seconds(self) -> Optional[float]:
         """Seconds since the last routed price tick; None if no tick yet."""

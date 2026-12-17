@@ -661,13 +661,15 @@ def readiness_check():
         return count if type(count) is int and count >= 0 else None
 
     spot_count = coverage_count("scalar_spot_trigger_count")
+    other_spot_count = coverage_count("other_spot_trigger_count")
     spot_held = coverage_count("scalar_spot_reconciliation_held_count") if spot_enabled else 0
     other_spot_held = coverage_count("other_spot_cutover_held_count") if spot_enabled else 0
     spot_without_feed = (0 if spot_enabled else spot_count) if spot_count is not None else None
+    other_spot_without_feed = (0 if spot_enabled else other_spot_count) if other_spot_count is not None else None
     spot_degradation = None
-    if spot_count is None or spot_held is None or other_spot_held is None:
+    if spot_count is None or other_spot_count is None or spot_held is None or other_spot_held is None:
         spot_degradation = "COVERAGE_UNVERIFIABLE"
-    elif spot_without_feed:
+    elif spot_without_feed or other_spot_without_feed:
         spot_degradation = "FEED_DISABLED_WITH_OPEN_RECOMMENDATIONS"
     elif spot_held or other_spot_held:
         spot_degradation = "ORDERED_SPOT_RECONCILIATION_PENDING"
@@ -711,6 +713,7 @@ def readiness_check():
         "alert_feed_blind": monitoring_blind,
         "alert_scalar_spot_feed_enabled": spot_enabled,
         "alert_scalar_spot_triggers_without_feed": spot_without_feed,
+        "alert_other_spot_triggers_without_feed": other_spot_without_feed,
         "alert_scalar_spot_degradation": spot_degradation,
         "alert_scalar_spot_reconciliation_held": spot_held,
         **spot_checks,
