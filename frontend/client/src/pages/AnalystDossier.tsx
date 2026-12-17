@@ -2,6 +2,7 @@ import { useAuth } from "@/_core/hooks/useAuth";
 import DashboardLayout from "@/components/DashboardLayout";
 import { AnalystScopePicker, AnalystScopedMetrics, analystMetricLabel, type AnalystDays } from "@/components/AnalystScopedMetrics";
 import { trpc } from "@/lib/trpc";
+import { hasFreshAnalystAuthorization } from "@/lib/analyst-authorization-freshness";
 import { Link, useParams, useSearch } from "wouter";
 import React, { useState } from "react";
 import type { AnalystMarket, DossierRecommendation } from "../../../server/core-adapter";
@@ -27,7 +28,7 @@ export default function AnalystDossier() {
   const enabled = accountId > 0 && auth.user?.role !== "user" && !auth.loading && !auth.error && validCode(code);
   const read = trpc.capitalguard.analystDossier.useQuery({ code, market, days, accountId }, { ...liveRead, enabled });
   const authorized = read.data?.authorization;
-  const frame = enabled && read.isSuccess && !read.isError && !read.isFetching && authorized?.accountId === accountId
+  const frame = hasFreshAnalystAuthorization(enabled, read) && authorized?.accountId === accountId
     && authorized.code === code && authorized.market === market && authorized.days === days ? read.data : undefined;
   return <DashboardLayout><main dir="rtl" className="mx-auto max-w-[1150px] space-y-6">
     <Link href="/analysts" className="text-sm text-cyan-200">العودة إلى ملفات المحللين</Link>
@@ -49,7 +50,7 @@ export function AnalystProof() {
     && /^REC-[A-Z0-9-]{1,36}$/.test(ref) && (requestedMarket === "Spot" || requestedMarket === "Futures");
   const read = trpc.capitalguard.analystProof.useQuery({ code, market, ref, accountId }, { ...liveRead, enabled });
   const authorized = read.data?.authorization;
-  const report = enabled && read.isSuccess && !read.isError && !read.isFetching && authorized?.accountId === accountId
+  const report = hasFreshAnalystAuthorization(enabled, read) && authorized?.accountId === accountId
     && authorized.code === code && authorized.ref === ref && authorized.market === market ? read.data?.report : undefined;
   const row = report?.recommendations?.length === 1 && report.recommendations[0]?.ref === ref ? report.recommendations[0] : undefined;
   return <DashboardLayout><main dir="rtl" className="mx-auto max-w-[850px] space-y-5">

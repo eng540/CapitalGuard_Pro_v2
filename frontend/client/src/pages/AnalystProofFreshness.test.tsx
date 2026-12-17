@@ -1,0 +1,51 @@
+import React from "react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { onlineManager, QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
+import { afterEach, expect, it, vi } from "vitest";
+import { Route, Router } from "wouter";
+import { memoryLocation } from "wouter/memory-location";
+
+const { revalidate, lifecycle } = vi.hoisted(() => ({
+  revalidate: vi.fn(), lifecycle: { fetchStatus: "", isSuccess: false, isFetching: false },
+}));
+const proofKey = ["fixture-restricted-proof", 71, "AN-1", "Futures", "REC-EXACT"];
+vi.mock("@/_core/hooks/useAuth", () => ({ useAuth: () => ({ user: { id: 71, role: "analyst" }, loading: false, error: null }) }));
+vi.mock("@/components/DashboardLayout", () => ({ default: ({children}: {children: React.ReactNode}) => <main>{children}</main> }));
+vi.mock("@/lib/trpc", () => ({ trpc: { capitalguard: { analystProof: { useQuery: (_input: unknown, {enabled, ...opts}: {enabled:boolean}) => {
+  const state = useQuery({ queryKey: proofKey, queryFn: revalidate, enabled, ...opts });
+  Object.assign(lifecycle, {fetchStatus:state.fetchStatus, isSuccess:state.isSuccess, isFetching:state.isFetching});
+  return state;
+} } } } }));
+import { AnalystProof } from "./AnalystDossier";
+
+function response(asset: string) {
+  return { authorization: {accountId:71, code:"AN-1", market:"Futures", ref:"REC-EXACT"}, report: {
+    analyst:{code:"AN-1",name:"تجريبي"}, scope:{market:"Futures",days:null,audience:"AUTHORIZED_PUBLISHED",method:"summary_c_v1",outside_scope:[]},
+    received:1, denominator:0, win_rate_pct:null, basis_mix:{}, denominator_exclusions:{active:1},
+    recommendations:[{ref:"REC-EXACT",asset,side:"LONG",state:"ACTIVE",created_at:"2026-12-17T05:00:00Z",remaining_pct:"40",result_pct:null,unavailable_reason:"ACTIVE"}],
+  } };
+}
+
+afterEach(() => { cleanup(); onlineManager.setOnline(true); revalidate.mockReset(); });
+
+it("does not paint an authorized-but-stale proof while real TanStack authorization is offline/paused or pending", async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry:false } } });
+  client.setQueryData(proofKey, response("CACHED-ONLY"));
+  let release!: (data: ReturnType<typeof response>) => void;
+  revalidate.mockImplementation(() => new Promise(resolve => { release = resolve; }));
+  onlineManager.setOnline(false);
+  const route = memoryLocation({path:"/analysts/AN-1/proof/REC-EXACT?market=Futures"});
+  render(<QueryClientProvider client={client}><Router hook={route.hook} searchHook={route.searchHook}>
+    <Route path="/analysts/:code/proof/:ref"><AnalystProof/></Route>
+  </Router></QueryClientProvider>);
+  // This is a real QueryClient observer, not a mock fabricating isFetching/paused flags.
+  await waitFor(() => expect(lifecycle).toMatchObject({fetchStatus:"paused",isSuccess:true,isFetching:false}));
+  expect(revalidate).not.toHaveBeenCalled();
+  expect(screen.queryByText("CACHED-ONLY")).toBeNull();
+  act(() => onlineManager.setOnline(true));
+  await waitFor(() => expect(lifecycle.fetchStatus).toBe("fetching"));
+  expect(screen.queryByText("CACHED-ONLY")).toBeNull();
+  act(() => release(response("FRESHLY-AUTHORIZED")));
+  expect(await screen.findByText("FRESHLY-AUTHORIZED")).toBeTruthy();
+  expect(screen.queryByText("CACHED-ONLY")).toBeNull();
+});

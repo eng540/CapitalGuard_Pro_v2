@@ -4,6 +4,7 @@ import { AnalystScopePicker, AnalystScopedMetrics, type AnalystDays } from "@/co
 import { SectionTitle } from "@/components/finance-ui";
 import { Button } from "@/components/ui/button";
 import { trpc } from "@/lib/trpc";
+import { hasFreshAnalystAuthorization } from "@/lib/analyst-authorization-freshness";
 import React, { useState } from "react";
 import { Link } from "wouter";
 import type { AnalystMarket } from "../../../server/core-adapter";
@@ -18,7 +19,7 @@ export default function Analysts() {
   const enabled = accountId > 0 && auth.user?.role !== "user" && !auth.loading && !auth.error && selected.length >= 2;
   const comparison = trpc.capitalguard.compareAnalysts.useQuery({ codes: selected, market, days, accountId }, { enabled, gcTime: 0, refetchOnMount:"always", refetchOnWindowFocus:"always", retry: false });
   const authorized = comparison.data?.authorization;
-  const frame = enabled && comparison.isSuccess && !comparison.isError && !comparison.isFetching && authorized?.accountId === accountId
+  const frame = hasFreshAnalystAuthorization(enabled, comparison) && authorized?.accountId === accountId
     && authorized.market === market && authorized.days === days && authorized.codes.length === selected.length
     && authorized.codes.every((code, i) => code === selected[i]) ? comparison.data : undefined;
   return <DashboardLayout><main dir="rtl" className="mx-auto max-w-[1150px] space-y-6">

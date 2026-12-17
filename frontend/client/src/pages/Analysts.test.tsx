@@ -50,7 +50,7 @@ describe("authorized analyst Core views", () => {
   it("sends one comparison scope and displays Core figures and exclusions without recomputing a ratio", () => {
     const two = { code: "AN-2", name: "الثاني", bio: null };
     analystsState = { data: { items: [info, two] } };
-    comparisonState = { isSuccess:true, data: { authorization:{accountId:71,codes:["AN-1","AN-2"],market:"Futures",days:30}, reports: [compareOne, { ...compareOne, analyst: two, denominator: 0, win_rate_pct: null }] } };
+    comparisonState = { isSuccess:true, isFetchedAfterMount:true, fetchStatus:"idle", data: { authorization:{accountId:71,codes:["AN-1","AN-2"],market:"Futures",days:30}, reports: [compareOne, { ...compareOne, analyst: two, denominator: 0, win_rate_pct: null }] } };
     render(<Analysts />);
     fireEvent.click(screen.getAllByText("أضف للمقارنة")[0]);
     fireEvent.click(screen.getAllByText("أضف للمقارنة")[0]);
@@ -62,7 +62,7 @@ describe("authorized analyst Core views", () => {
     expect(screen.queryByText("0%")).toBeNull();
   });
   it("links authorized recommendations to an authenticated proof, declaring remaining share and no partial R", () => {
-    dossierState = { isSuccess:true, data: { authorization:{accountId:71,code:"AN-1",market:"Futures",days:30}, report: {...compareOne, recommendations:[row]} } };
+    dossierState = { isSuccess:true, isFetchedAfterMount:true, fetchStatus:"idle", data: { authorization:{accountId:71,code:"AN-1",market:"Futures",days:30}, report: {...compareOne, recommendations:[row]} } };
     render(<Router hook={memoryLocation({ path: "/analysts/AN-1" }).hook}><Route path="/analysts/:code"><AnalystDossier/></Route></Router>);
     expect(screen.getByRole("link", {name:"فتح رابط الإثبات المقيد"}).getAttribute("href")).toBe("/analysts/AN-1/proof/REC-PROOF?market=Futures");
     expect(screen.getByText("35%")).toBeTruthy();
@@ -71,20 +71,20 @@ describe("authorized analyst Core views", () => {
   it("does not show a previous proof while it is rechecked or after it becomes unavailable", () => {
     const report = {...compareOne, recommendations:[row]};
     const authorized = { report, authorization:{accountId:71, code:"AN-1", market:"Futures", ref:"REC-PROOF"} };
-    proofState = { isSuccess:true, data: authorized };
+    proofState = { isSuccess:true, isFetchedAfterMount:true, fetchStatus:"idle", data: authorized };
     const view = render(proofPage());
     expect(proof).toHaveBeenCalledWith({code:"AN-1", market:"Futures", ref:"REC-PROOF", accountId:71}, expect.objectContaining({gcTime:0, refetchOnMount:"always"}));
     expect(screen.getByText("BTCUSDT")).toBeTruthy();
-    proofState = { isSuccess:true, data: authorized, isFetching: true };
+    proofState = { isSuccess:true, isFetchedAfterMount:true, fetchStatus:"fetching", data: authorized, isFetching: true };
     view.rerender(proofPage());
     expect(screen.queryByText("BTCUSDT")).toBeNull();
-    proofState = { isSuccess:true, data: authorized, isError: true };
+    proofState = { isSuccess:true, isFetchedAfterMount:true, fetchStatus:"idle", data: authorized, isError: true };
     view.rerender(proofPage());
     expect(screen.queryByText("BTCUSDT")).toBeNull();
     expect(screen.getByRole("alert").textContent).toMatch(/الإثبات غير متاح/);
   });
   it("hides a retained proof when the current request is disabled", () => {
-    proofState = { isSuccess:true, data:{ report:{...compareOne, recommendations:[row]}, authorization:{accountId:71, code:"AN-1", market:"Futures", ref:"REC-PROOF"} } };
+    proofState = { isSuccess:true, isFetchedAfterMount:true, fetchStatus:"idle", data:{ report:{...compareOne, recommendations:[row]}, authorization:{accountId:71, code:"AN-1", market:"Futures", ref:"REC-PROOF"} } };
     render(proofPage(""));
     expect(proof).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({enabled:false}));
     expect(screen.queryByText("BTCUSDT")).toBeNull();
@@ -93,13 +93,13 @@ describe("authorized analyst Core views", () => {
   it("hides retained results tied to another market, reference or signed account", () => {
     const report = {...compareOne, recommendations:[row]};
     const auth = {accountId:71, code:"AN-1", market:"Futures", ref:"REC-PROOF"};
-    proofState = {isSuccess:true, data:{report, authorization:auth}};
+    proofState = {isSuccess:true, isFetchedAfterMount:true, fetchStatus:"idle", data:{report, authorization:auth}};
     const view = render(proofPage("?market=Spot"));
     expect(screen.queryByText("BTCUSDT")).toBeNull();
-    proofState = {isSuccess:true, data:{report, authorization:{...auth, ref:"REC-OTHER"}}};
+    proofState = {isSuccess:true, isFetchedAfterMount:true, fetchStatus:"idle", data:{report, authorization:{...auth, ref:"REC-OTHER"}}};
     view.rerender(proofPage());
     expect(screen.queryByText("BTCUSDT")).toBeNull();
-    proofState = {isSuccess:true, data:{report, authorization:auth}};
+    proofState = {isSuccess:true, isFetchedAfterMount:true, fetchStatus:"idle", data:{report, authorization:auth}};
     actorId = 72;
     view.rerender(proofPage());
     expect(screen.queryByText("BTCUSDT")).toBeNull();
