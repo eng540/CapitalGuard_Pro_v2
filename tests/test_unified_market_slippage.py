@@ -171,3 +171,25 @@ async def test_number_only_entry_text_keeps_limit_through_staged_draft_and_core_
     assert db.query(Recommendation).one().entry==Decimal('104')
     assert db.query(RecommendationEvent).one().event_type=='CREATED_PENDING'
     announced.assert_not_awaited()
+
+
+def test_actor_bound_market_text_editor_preserves_levels_and_exposes_signed_review(monkeypatch):
+    from capitalguard.interfaces.telegram import text_signal_handler as tsh
+    from capitalguard.interfaces.api.routers import preview_values
+    monkeypatch.setattr(settings,'TELEGRAM_WEB_APP_URL','https://composer.invalid')
+    draft=tsh.new_preview_state('synthetic market recommendation',{
+        'asset':'BTCUSDT','market':'Futures','side':'LONG','entry':'104','stop_loss':'95',
+        'targets':[{'price':'110','close_percent':100}]},1,datetime.now(timezone.utc))
+    draft.update(form_actor=1101,order_type='MARKET')
+    buttons=[button for row in tsh.preview_keyboard(draft).inline_keyboard for button in row]
+    assert any((b.callback_data or '').startswith('txtrec:ok:') for b in buttons)
+    assert any(b.web_app and '/preview/values?' in b.web_app.url for b in buttons)
+    assert preview_values.form_snapshot(draft)['market_slippage_pct']=='0.10'
+    edited=tsh.apply_preview_value_fields(draft,preview_values._form_changes({'market_slippage_pct':'0.30'}))
+    seeded=tsh.seed_draft_from_preview(edited)
+    assert seeded['market_slippage_pct']=='0.3'
+    assert seeded['stop_loss']=='95' and seeded['targets']==[{'price':'110','close_percent':100}]
+    with pytest.raises(preview_binding.PreviewBindingError):
+        tsh.apply_preview_value_fields(draft,{'market_slippage_pct':'1.01'})
+    limit=tsh.apply_preview_value_fields(edited,{'order_type':'LIMIT'})
+    assert 'market_slippage_pct' not in tsh.seed_draft_from_preview(limit)

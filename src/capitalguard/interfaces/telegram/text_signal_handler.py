@@ -358,6 +358,9 @@ def seed_draft_from_preview(preview: Dict[str, Any]) -> Dict[str, Any]:
         "market": "Spot" if _is_spot(preview) else "Futures",
         "order_type": str(preview["order_type"]).strip().upper(),
     }
+    if draft['order_type'] == 'MARKET':
+        from capitalguard.domain.preview_binding import market_slippage_pct
+        draft['market_slippage_pct'] = market_slippage_pct(preview.get('market_slippage_pct'))
     if structured:
         draft['entry_plan_terms'] = canonical_entry_plan_from_preview(preview).as_terms()
     if _has_leverage(preview):
@@ -445,6 +448,9 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
          else f"السعر المستخرج من النص (غير موثّق، لن يُسجّل دخول MARKET): <code>{entry}</code>"
          if not fwd and str(preview.get('order_type')).upper() == 'MARKET' else f"الدخول: <code>{entry}</code>"),
     ]
+    if not fwd and str(preview.get('order_type')).upper() == 'MARKET':
+        from capitalguard.domain.preview_binding import market_slippage_pct
+        lines.append(f"الانزلاق المسموح: <b>{_h(market_slippage_pct(preview.get('market_slippage_pct')))}%</b> (قابل للتعديل).")
     if preview.get('order_type_inferred') and preview.get('order_type') == 'LIMIT':
         lines.append('اقتُرح LIMIT لأن النص يذكر دخولاً رقمياً ولا يحدد نوع الطلب. يمكنك تغييره قبل الاعتماد.')
     if preview.get("entry_resolved_from_market"):
@@ -477,9 +483,7 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
     elif not review_only:
         lines.append("")
         lines.append("اضغط «متابعة» لتتبّع هذه التوصية من وقت نشرها الأصلي (لا تُنشر)." if fwd
-                     else "افتح النموذج لمراجعة السعر الحي والانزلاق والوقف والأهداف قبل التأكيد."
-                     if str(preview.get("order_type")).upper() == "MARKET"
-                     else "اضغط «إنشاء التوصية» للانتقال إلى بطاقة المراجعة النهائية (اختيار القنوات ثم النشر).")
+                     else "اطلب المعاينة الموقعة لمراجعة الشروط والقنوات. لا نشر قبل التأكيد.")
     return "\n".join(lines)
 
 
@@ -536,12 +540,8 @@ def preview_keyboard(preview: Dict[str, Any]) -> InlineKeyboardMarkup:
         return InlineKeyboardMarkup([mk_row] + edit_rows + [
             [InlineKeyboardButton("🔁 إعادة المحاكاة", callback_data=f"txtrec:rr:{pid}"),
              InlineKeyboardButton("👁️ متابعة", callback_data=f"txtrec:fw:{pid}")], [cancel_btn]])
-    if str(preview.get('order_type')).upper() == 'MARKET' and preview.get('form_actor'):
-        from capitalguard.interfaces.telegram.keyboards import market_composer_button
-        visual = market_composer_button(private=True, asset=preview.get('asset'), market=preview.get('market'), side=preview.get('side'))
-        if visual:
-            return InlineKeyboardMarkup([[visual]] + edit_rows + [[cancel_btn]])
-    actions = [[InlineKeyboardButton("✅ إنشاء التوصية", callback_data=f"txtrec:ok:{pid}")]] if not _plan_needs_review(preview) or _plan_source_configured(preview) else []
+    proceed = "معاينة موقّعة" if str(preview.get("order_type")).upper() == "MARKET" else "✅ إنشاء التوصية"
+    actions = [[InlineKeyboardButton(proceed, callback_data=f"txtrec:ok:{pid}")]] if not _plan_needs_review(preview) or _plan_source_configured(preview) else []
     return InlineKeyboardMarkup(edit_rows + actions + [[cancel_btn]])
 
 
@@ -1045,7 +1045,7 @@ def validate_field_input(field: str, text: str):
 
 
 # One message, same preview and reply registry. Omitted or empty fields are unchanged.
-_VALUE_FIELDS = ("asset", "side", "market", "order_type", "entry", "targets", "stop", "stop_condition", "leverage", "notes")
+_VALUE_FIELDS = ("asset", "side", "market", "order_type", "entry", "targets", "stop", "stop_condition", "leverage", "notes", "market_slippage_pct")
 
 
 def _value_terms(preview):
@@ -1058,7 +1058,9 @@ def _value_terms(preview):
         entry = f"{terms[0]['price']}..{terms[0]['price_to']}"
     elif preview.get("entry_high") is not None and entry is not None:
         entry = f"{entry}..{preview['entry_high']}"
+    from capitalguard.domain.preview_binding import market_slippage_pct
     return {
+        "market_slippage_pct": market_slippage_pct(preview.get('market_slippage_pct')) if not _is_forward(preview) and str(preview.get('order_type')).upper() == 'MARKET' else None,
         "asset": preview.get("asset"), "side": preview.get("side"), "market": preview.get("market"),
         "order_type": preview.get("order_type"),
         "entry": entry,
@@ -1129,6 +1131,10 @@ def apply_preview_value_fields(preview, parts):
             if val.upper() not in _ORDER_TYPES:
                 raise ValueError("نوع الطلب: LIMIT أو MARKET أو STOP_MARKET.")
             result[key] = val.upper()
+            result.pop('order_type_inferred', None)
+        elif key == 'market_slippage_pct':
+            from capitalguard.domain.preview_binding import market_slippage_pct
+            result[key] = market_slippage_pct(val)
         elif key == "entry":
             if ".." in val:
                 from capitalguard.interfaces.telegram.parsers import parse_number
@@ -1173,6 +1179,10 @@ def apply_preview_value_fields(preview, parts):
             if key == "notes" and value and len(value) > 500:
                 raise ValueError("الملاحظات لا تتجاوز 500 حرف.")
             result[field] = value
+    if _is_forward(result) or str(result.get('order_type')).upper() != 'MARKET':
+        if 'market_slippage_pct' in changes:
+            raise ValueError('الانزلاق المسموح لأمر MARKET فقط.')
+        result.pop('market_slippage_pct', None)
     if result.get("entry_resolved_from_market") and any(result[k] != preview.get(k) for k in ("asset", "market")):
         result["entry"] = None  # The original candle price belongs to the previous symbol/market.
         result.pop("entry_resolved_from_market", None)

@@ -101,7 +101,7 @@ def form_snapshot(preview):
         entry = {"mode": "range", "price": _number(preview.get("entry")), "other": _number(preview["entry_high"])}
     else:
         entry = {"mode": "single", "price": _number(preview.get("entry"))}
-    return {**{key: _number(base[key]) for key in ("asset", "side", "market", "order_type", "stop", "stop_condition", "leverage", "notes")},
+    return {**{key: _number(base[key]) for key in ("asset", "side", "market", "order_type", "stop", "stop_condition", "leverage", "notes", "market_slippage_pct")},
             "entry": entry,
             "targets": [{"price": _number(x.get("price")), "share": _number(x.get("close_percent"))}
                         for x in (preview.get("targets") or []) if isinstance(x, dict)],
