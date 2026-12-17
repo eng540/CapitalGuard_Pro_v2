@@ -67,7 +67,7 @@ function PrivateLedgerSummary() {
     <p className="text-muted-foreground">المنهج: <bdi>{outcome.method}</bdi> · أساس النتيجة: عائد سعري، لا عائد رأس مال. لا تدخل الخطط المركبة والورقي والسجلات الظلية{scope.kind === "PERSONAL_SCALAR_TRADES" ? " والمراقبة خارج سجل الصفقات" : ""} في هذا النطاق.</p>
     {Object.keys(outcome.basis_mix).length ? <p>مزيج الأسس: {Object.entries(outcome.basis_mix).map(([basis, n]) => <span key={basis} className="me-3 inline-block"><bdi>{({ WEIGHTED_EXITS: "خروجات موزونة", LEGACY_LAST_EXIT: "آخر خروج قديم", EXITS_INCOMPLETE: "خروجات ناقصة" } as Record<string, string>)[basis] ?? basis}</bdi>: {n}</span>)}</p> : null}
     <p className="text-muted-foreground">لقطة Core: <bdi>{view.data.as_of_utc}</bdi></p>
-    <p className="text-muted-foreground">لملف CSV الكامل لهذا النطاق، أرسل <bdi>/export</bdi> في محادثتك الخاصة مع البوت فقط.</p>
+    <p className="text-muted-foreground">لملف CSV الكامل لهذا النطاق، أرسل <bdi>/export</bdi> في محادثتك الخاصة مع البوت فقط. <Link href="/analysts" className="text-cyan-200 underline">ملفات المحللين والمقارنة</Link></p>
   </div>;
 }
 

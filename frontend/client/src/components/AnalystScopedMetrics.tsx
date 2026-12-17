@@ -1,0 +1,36 @@
+import React from "react";
+import type { AnalystMarket, AnalystScopedReport } from "../../../server/core-adapter";
+
+export type AnalystDays = 7 | 30 | 90 | 365;
+export function AnalystScopePicker({ market, days, onMarket, onDays }: {
+  market: AnalystMarket; days: AnalystDays; onMarket(value: AnalystMarket): void; onDays(value: AnalystDays): void;
+}) {
+  return <div className="mt-4 flex flex-wrap gap-4 text-sm">
+    <label>السوق <select className="ms-2 rounded-md border border-white/10 bg-card px-3 py-2" value={market} onChange={e => onMarket(e.target.value as AnalystMarket)}><option value="Futures">عقود آجلة</option><option value="Spot">فوري</option></select></label>
+    <label>الفترة <select className="ms-2 rounded-md border border-white/10 bg-card px-3 py-2" value={days} onChange={e => onDays(Number(e.target.value) as AnalystDays)}>{[7, 30, 90, 365].map(day => <option key={day} value={day}>{day} يومًا</option>)}</select></label>
+  </div>;
+}
+const labels: Record<string, string> = {
+  SHADOW: "السجلات الظلية", NATIVE_PAPER: "الورقي الأصلي", STRUCTURED_PLAN: "الخطط المركبة",
+  UNPUBLISHED_OR_NOT_AUTHORIZED: "غير المنشور أو غير المأذون", WEIGHTED_EXITS: "خروجات موزونة",
+  LEGACY_LAST_EXIT: "آخر خروج قديم", EXITS_INCOMPLETE: "خروجات غير مكتملة", NO_RESULT: "لا نتيجة مسجلة",
+  INVALID_DERIVATION_INPUT: "أسعار أو اتجاه غير صالح للقياس", INVALID_VALUE: "قيمة غير صالحة", UNPARSABLE_VALUE: "قيمة غير قابلة للقراءة",
+  active: "نشطة", pending: "معلقة", cancelled: "ملغاة", expired_before_entry: "انتهت قبل الدخول",
+  ACTIVE: "نشطة", PENDING: "معلقة", CANCELLED: "ملغاة", EXPIRED_BEFORE_ENTRY: "انتهت قبل الدخول",
+  CLOSE: "مغلقة", CLOSED: "مغلقة", other_unclassified: "غير مصنفة", OTHER_UNCLASSIFIED: "غير مصنفة",
+};
+export const analystMetricLabel = (value: string | null) => value ? labels[value] ?? value : "غير متاح";
+
+export function AnalystScopedMetrics({ report }: { report: AnalystScopedReport }) {
+  const { scope } = report;
+  return <div className="mt-4 space-y-3 text-sm">
+    <p>{scope.market === "Spot" ? "فوري" : "عقود آجلة"} · {scope.days == null ? "مرجع واحد" : `${scope.days} يومًا`} · {scope.audience === "OWN_AUTHORIZED" ? "سجل المحلل الخاص" : "المنشور والمأذون للمشاهد فقط"}</p>
+    {scope.days != null ? <p className="text-muted-foreground">تاريخ الإنشاء: <span className="inline-block">من <bdi>{scope.created_from_utc}</bdi></span> <span className="inline-block">حتى <bdi>{scope.created_through_utc}</bdi></span></p> : null}
+    <p className="font-semibold">السجلات المأذونة: {report.received} · المقام: {report.denominator} مغلقة مقاسة</p>
+    {report.win_rate_pct == null ? <p>نسبة الفوز غير متاحة: لا نتيجة مقاسة في هذا النطاق.</p> : <p>نسبة الفوز <bdi>{report.win_rate_pct}%</bdi> · رابحة {report.wins} من {report.denominator} · خاسرة {report.losses} · متعادلة {report.breakeven}</p>}
+    <p>المنهج <bdi>{scope.method}</bdi> · الوحدة: عائد سعري · ليس عائد رأس مال</p>
+    <p className="text-muted-foreground">خارج النطاق: {scope.outside_scope.map(analystMetricLabel).join("، ")}</p>
+    <p className="text-muted-foreground">داخل النطاق وخارج المقام: {Object.keys(report.denominator_exclusions).length ? Object.entries(report.denominator_exclusions).map(([why, n]) => `${analystMetricLabel(why)}: ${n}`).join(" · ") : "لا استبعادات"}</p>
+    {Object.keys(report.basis_mix).length ? <p>مزيج الأسس: {Object.entries(report.basis_mix).map(([basis, n]) => `${analystMetricLabel(basis)}: ${n}`).join(" · ")}</p> : null}
+  </div>;
+}

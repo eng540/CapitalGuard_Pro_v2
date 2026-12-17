@@ -297,11 +297,11 @@ describe("CapitalGuard Core adapter", () => {
     const env = { CAPITALGUARD_CORE_BASE_URL: "https://core.example", CAPITALGUARD_CORE_API_KEY: "private-service-key" };
     await coreGetTraderRecommendations(123456, fakeFetch as typeof fetch, env);
     await coreGetTraderHistorical(123456, fakeFetch as typeof fetch, env);
-    await coreGetAnalysts(fakeFetch as typeof fetch, env);
+    await coreGetAnalysts(123456, fakeFetch as typeof fetch, env);
     expect(urls).toEqual([
       "https://core.example/api/webapp/read-models/trader/123456/recommendations",
       "https://core.example/api/webapp/read-models/trader/123456/historical",
-      "https://core.example/api/webapp/read-models/analysts",
+      "https://core.example/api/webapp/read-models/analysts?actor_telegram_id=123456",
     ]);
   });
 
