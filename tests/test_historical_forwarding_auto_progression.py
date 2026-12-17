@@ -766,3 +766,11 @@ def test_c_batch_summary_through_the_real_finalizer_counts_a_duplicate_once(db_s
     assert canonical["outcome"]["not_measurable"] == {"SHARES_INVALID": 1}
     assert canonical["outcome"]["measurable"]["count"] == 0
     assert canonical["inputs"]["received"] == 1 and canonical["inputs"]["reconciled"] is True
+
+    # The real card render over the real finalizer's contract: the duplicate batch's ledger
+    # shows the duplicate bucket once and the displayed buckets sum to the displayed received.
+    from capitalguard.interfaces.telegram.presentation_adapter import build_batch_summary
+    view = build_batch_summary({"total_records": 1}, contract=dup_contract)
+    assert "مكررة (سبق تسجيلها) 1" in view.text
+    shown = {k: v for k, v in dup_contract["inputs"]["breakdown"].items() if v}
+    assert sum(shown.values()) == dup_contract["inputs"]["received"]

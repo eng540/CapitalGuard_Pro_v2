@@ -561,3 +561,119 @@ def test_summarize_analyst_excludes_native_paper_rows(db_session):
     contract = summarize_analyst(db_session, 781)
     assert contract["inputs"]["received"] == 1  # the paper row is outside the measured population
     assert contract["outcome"]["measurable"]["count"] == 1
+
+
+def test_unavailable_native_result_keeps_its_canonical_reason():
+    """Blocker (370d3745, owner-confirmed): a record whose native result is unavailable with no
+    derivation allowed must not raise and must keep its canonical reason - and a malformed record
+    right before it must never leak its flag into that reason."""
+    from capitalguard.application.services.summary_contract import summarize_records
+    incomplete = _rec("CLOSED", [_ev("ACTIVATED", 1), _ev("PARTIAL", 2, {"lifecycle_close_percent": "50", "price": "110"}),
+                                 _ev("FINAL_CLOSE", 3, {"mode": "X"})], pnl=None)
+    contract = summarize_records([incomplete], scope={"kind": "analyst", "id": 11}, min_sample=1)
+    assert contract["outcome"]["measurable"]["count"] == 0
+    assert contract["outcome"]["not_measurable"].get("EXITS_INCOMPLETE") == 1  # canonical reason, not a crash
+
+    malformed = _rec("CLOSED", [_ev("ACTIVATED", 1), _ev("SL_HIT", 2)], pnl=None)
+    malformed.side = "SIDEWAYS"
+    malformed.exit_price = "95"
+    malformed.entry = "100"
+    incomplete2 = _rec("CLOSED", [_ev("ACTIVATED", 1), _ev("PARTIAL", 2, {"lifecycle_close_percent": "50", "price": "110"}),
+                                  _ev("FINAL_CLOSE", 3, {"mode": "X"})], pnl=None)
+    contract2 = summarize_records([malformed, incomplete2], scope={"kind": "analyst", "id": 11}, min_sample=1)
+    nm = contract2["outcome"]["not_measurable"]
+    assert nm.get("INVALID_DERIVATION_INPUT") == 1  # the malformed record, named
+    assert nm.get("EXITS_INCOMPLETE") == 1  # the next record keeps its own canonical reason
+
+
+def test_analyst_scope_declares_requested_applied_window_and_cutoff(db_session, monkeypatch):
+    """Unified scope declaration: analyst scope declares requested window, applied window and
+    the effective cutoff, exactly like the channel scope."""
+    from datetime import datetime, timezone
+
+    from capitalguard.application.services.summary_contract import summarize_analyst
+    db_session.add(_orm_rec(783))
+    db_session.flush()
+    fixed_now = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr("datetime.datetime", _fixed_datetime_class(fixed_now))
+    contract = summarize_analyst(db_session, 783, window_days=-3)
+    scope = contract["scope"]
+    assert scope["window_days"] == -3
+    assert scope["window_days_applied"] == 1
+    assert scope["created_from"] == (fixed_now - timedelta(days=1)).isoformat()
+
+
+def test_batch_enforces_one_outcome_per_receipt(db_session):
+    """Unmatched, repeated and non-ingested progression items never count."""
+    from capitalguard.application.services.summary_contract import summarize_batch
+    batch, _ = _make_batch(db_session, ["INGESTED", "STAGED", "DUPLICATE"])
+    receipts = _batch_receipts(db_session, batch)
+    m1 = _engine_measure("LONG", 100, 90, (("110", 100),), (("ACTIVATED", "100"), ("TP1", "110")))
+    items = [
+        {"receipt_id": receipts[0].id, "status": "FINAL", "measurement": m1},
+        {"receipt_id": receipts[0].id, "status": "FINAL", "measurement": m1},   # repeated: never twice
+        {"receipt_id": receipts[1].id, "status": "FINAL", "measurement": m1},   # STAGED: intake bucket only
+        {"receipt_id": 999999, "status": "FINAL", "measurement": m1},           # not this batch's receipt
+    ]
+    contract = summarize_batch(db_session, batch.id, items=items)
+    b = contract["inputs"]["breakdown"]
+    assert b["closed_targets"] == 1  # the one ingested receipt, once
+    assert b["duplicate"] == 1 and b["incomplete"] == 1
+    assert contract["inputs"]["received"] == 3 and contract["inputs"]["reconciled"] is True
+    assert contract["outcome"]["measurable"]["count"] == 1
+
+
+def test_batch_duplicate_item_for_ingested_receipt_enters_the_duplicate_bucket(db_session):
+    """Edge (owner): an item flagged duplicate for an INGESTED receipt lands in the duplicate
+    bucket - that receipt's one bucket - never skipped into no bucket at all."""
+    from capitalguard.application.services.summary_contract import summarize_batch
+    batch, _ = _make_batch(db_session, ["INGESTED"])
+    receipts = _batch_receipts(db_session, batch)
+    items = [{"receipt_id": receipts[0].id, "status": "ALREADY_REGISTERED", "duplicate": True,
+              "previous_receipt_id": 42}]
+    contract = summarize_batch(db_session, batch.id, items=items)
+    b = contract["inputs"]["breakdown"]
+    assert b["duplicate"] == 1
+    assert contract["inputs"]["received"] == 1 and contract["inputs"]["accounted"] == 1
+    assert contract["inputs"]["reconciled"] is True
+
+
+def test_replay_evidence_uses_one_authoritative_stream():
+    """The engine timeline is the authoritative ordered stream; a raw events list never
+    reorders it, and recorded activation qualifies targets even when the outcome is unknown."""
+    from capitalguard.application.services.summary_contract import (
+        BUCKET_CLOSED_STOP, BUCKET_CLOSED_MANUAL, classify_measurement, summarize_measurements,
+    )
+    timeline_stop = {"status": "CLOSED_STOP", "targets": [],
+                     "timeline": [{"type": "ENTRY"}, {"type": "SL"}],
+                     "events": [{"type": "SL_HIT"}, {"type": "ACTIVATED"}]}  # contradictory raw list
+    assert classify_measurement(timeline_stop) == BUCKET_CLOSED_STOP  # timeline order wins
+    timeline_manual = {"status": "CLOSED_STOP", "targets": [],
+                       "timeline": [{"type": "SL_HIT"}, {"type": "ACTIVATED"}],
+                       "events": [{"type": "ACTIVATED"}, {"type": "SL_HIT"}]}
+    assert classify_measurement(timeline_manual) == BUCKET_CLOSED_MANUAL
+    unknown_with_activation = {"status": "SOME_FUTURE", "targets": [{"hit": True}],
+                               "timeline": [{"type": "ENTRY"}]}
+    contract = summarize_measurements([unknown_with_activation], scope={"kind": "batch", "id": 24}, min_sample=1)
+    th = contract["outcome"]["target_hits"]
+    assert (th["hit"], th["of"]) == (1, 1)  # activation evidence qualifies exposure, outcome unknown or not
+
+
+def test_summarize_channel_excludes_native_paper_rows(db_session):
+    """Unified scope rules: the channel summary applies the same native-paper exclusion."""
+    from capitalguard.application.services.summary_contract import summarize_channel
+    from capitalguard.infrastructure.db.models import ChannelCatalog, RecommendationChannelRef
+    catalog = ChannelCatalog(telegram_channel_id=-100996, title="W4", channel_code="CH-T4")
+    db_session.add(catalog)
+    db_session.flush()
+    real = _orm_rec(782)
+    paper = _orm_rec(782, exit_price=95)
+    paper.native_acceptance_revision = "spot-paper-v1:def456"
+    db_session.add_all([real, paper])
+    db_session.flush()
+    for seq, rec in enumerate((real, paper), start=1):
+        db_session.add(RecommendationChannelRef(recommendation_id=rec.id, channel_catalog_id=catalog.id, channel_sequence=seq))
+    db_session.flush()
+    contract = summarize_channel(db_session, catalog.id)
+    assert contract["inputs"]["received"] == 1
+    assert contract["outcome"]["measurable"]["count"] == 1

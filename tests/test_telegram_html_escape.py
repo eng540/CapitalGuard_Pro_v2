@@ -103,7 +103,8 @@ async def test_compare_analyst_escapes_code_filters_and_channel_fields(monkeypat
     catalog = ChannelCatalog(telegram_channel_id=-200009, title=P, channel_code=P)
     db_session.add(catalog)
     db_session.flush()
-    rec = _db_rec(1)
+    # The record matches the (normalized) applied filters, so the real selection keeps the channel.
+    rec = _db_rec(1, asset=P.upper(), market=P)
     db_session.add(rec)
     db_session.flush()
     db_session.add(RecommendationChannelRef(recommendation_id=rec.id, channel_catalog_id=catalog.id, channel_sequence=1))
@@ -392,6 +393,17 @@ async def test_registered_find_analysts_command_receives_its_injections(monkeypa
     await c.find_analysts_cmd(update, types.SimpleNamespace(args=[]))
     assert any("لا توجد ملفات" in sent for sent in msg.sent), "command never reached its guarded body"
 
+    # Non-empty path through the same real guards: the rendered record proves the body ran.
+    msg2 = _Msg()
+    update2 = types.SimpleNamespace(message=msg2, callback_query=None,
+                                    effective_user=types.SimpleNamespace(id=424242))
+    monkeypatch.setattr(c.AnalystDiscoveryService, "find_analysts",
+                        lambda self, *a, **k: [{"analyst_id": 999001, "public_name": "Guarded",
+                                                "analyst_code": "AN-G1", "specialty_market": None,
+                                                "strategy_style": None, "freshness_days": None}])
+    await c.find_analysts_cmd(update2, types.SimpleNamespace(args=[]))
+    assert any("Guarded" in sent for sent in msg2.sent), "guarded body never rendered a record"
+
 
 def test_basis_mix_formatter_is_pure_and_escapes_unknown_labels():
     """Regression (fcffebc9): the formatter is undecorated and escapes every non-allowlist label."""
@@ -404,14 +416,14 @@ def test_basis_mix_formatter_is_pure_and_escapes_unknown_labels():
     assert c._c_basis_mix_note(None) == ""
 
 
-def _db_rec(analyst_id, *, status="CLOSED", exit_price="110", entry="100", events=("ACTIVATED", "SL_HIT"), side="LONG"):
+def _db_rec(analyst_id, *, status="CLOSED", exit_price="110", entry="100", events=("ACTIVATED", "SL_HIT"), side="LONG", asset="BTCUSDT", market=None):
     from decimal import Decimal
 
     from capitalguard.domain.entities import ExitStrategy, OrderType
     from capitalguard.infrastructure.db.models import Recommendation, RecommendationEvent
 
     rec = Recommendation(
-        analyst_id=analyst_id, asset="BTCUSDT", side=side,
+        analyst_id=analyst_id, asset=asset, market=market, side=side,
         entry=Decimal(entry), stop_loss=Decimal("90"),
         targets=[{"price": "120", "close_percent": 100}],
         status=status, order_type=OrderType.MARKET,
@@ -512,3 +524,57 @@ async def test_find_analysts_ranks_by_the_contract_not_a_legacy_top10(db_session
     text = "\n".join(msg.sent)
     assert "Contract Best" in text, "the contract-best analyst was pre-filtered by a legacy top-10"
     assert text.index("Contract Best") < text.index("Legacy Peer 0")  # contract ranking puts it first
+
+
+@pytest.mark.anyio
+async def test_find_analysts_contract_best_arrives_beyond_100_candidates(db_session):
+    """Owner: no legacy cap decides candidacy - with more than 100 candidates, the contract-best
+    analyst is still ranked and displayed after the Core sort."""
+    from capitalguard.interfaces.telegram import commands as c
+
+    for n in range(105):
+        other = _mk_analyst(db_session, 818100 + n, f"Crowd {n:03d}")
+        for _ in range(5):
+            db_session.add(_db_rec(other.id, exit_price="110"))
+        db_session.add(_db_rec(other.id, exit_price="90"))  # 4/5 wins: 80%
+    best = _mk_analyst(db_session, 818999, "Beyond The Cap")
+    for _ in range(6):
+        db_session.add(_db_rec(best.id, exit_price="110"))  # 6/6 wins: 100%
+    db_session.flush()
+
+    msg = _Msg()
+    await _unwrap(c.find_analysts_cmd)(types.SimpleNamespace(message=msg), types.SimpleNamespace(args=[]),
+                                       db_session=db_session, db_user=None)
+    text = "\n".join(msg.sent)
+    assert "Beyond The Cap" in text, "a legacy cap pre-filtered the contract-best analyst"
+    assert text.index("Beyond The Cap") < text.index("Crowd 000")
+
+
+@pytest.mark.anyio
+async def test_compare_analyst_selection_applies_the_same_filters_as_the_summary(db_session):
+    """Owner: one Core population definition - a channel whose records are all outside the
+    applied asset filter does not appear in the comparison."""
+    from capitalguard.infrastructure.db.models import ChannelCatalog, RecommendationChannelRef
+    from capitalguard.interfaces.telegram import commands as c
+
+    analyst = _mk_analyst(db_session, 838383, "Filter Analyst")
+    btc = ChannelCatalog(telegram_channel_id=-200011, title="BtcChan", channel_code="CH-BTC")
+    eth = ChannelCatalog(telegram_channel_id=-200012, title="EthChan", channel_code="CH-ETH")
+    db_session.add_all([btc, eth])
+    db_session.flush()
+    rec_btc = _db_rec(analyst.id, asset="BTCUSDT")
+    rec_eth = _db_rec(analyst.id, asset="ETHUSDT")
+    db_session.add_all([rec_btc, rec_eth])
+    db_session.flush()
+    db_session.add(RecommendationChannelRef(recommendation_id=rec_btc.id, channel_catalog_id=btc.id, channel_sequence=1))
+    db_session.add(RecommendationChannelRef(recommendation_id=rec_eth.id, channel_catalog_id=eth.id, channel_sequence=1))
+    db_session.flush()
+
+    identity = str(analyst.analyst_code or analyst.public_ref)
+    msg = _Msg()
+    await _unwrap(c.compare_analyst_cmd)(types.SimpleNamespace(message=msg),
+                                         types.SimpleNamespace(args=[identity, "asset=ETHUSDT"]),
+                                         db_session=db_session, db_user=None)
+    text = "\n".join(msg.sent)
+    assert "CH-ETH" in text
+    assert "CH-BTC" not in text  # out-of-scope channel: one population, same filters

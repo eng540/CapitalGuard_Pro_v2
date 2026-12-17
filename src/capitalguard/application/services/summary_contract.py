@@ -215,6 +215,7 @@ def summarize_records(
             result = recommendation_recorded_result(record)
             value = result.get("value")
             basis = result.get("basis")
+            invalid_inputs = False  # per record: never inherited from a previous row
             if value is None and result.get("derive_allowed"):
                 # A plain legacy row carries no stored result: derive it in Core from entry/exit
                 # with the declared LEGACY_LAST_EXIT basis (same rule as the B card model).
@@ -225,7 +226,6 @@ def summarize_records(
                 exit_price = getattr(record, "exit_price", None)
                 base = effective_entry(record)
                 side = str(getattr(record, "side", "") or "").upper()
-                invalid_inputs = False
                 if exit_price is not None:
                     try:
                         _base = _D(str(getattr(base, "value", base)))
@@ -238,7 +238,8 @@ def summarize_records(
                     invalid_inputs = not (values_ok and side in ("LONG", "SHORT"))
                 derivable = exit_price is not None and not invalid_inputs
                 if derivable:
-                    value = price_return_pct(base, exit_price, side)
+                    # The strict derivation consumes the validated, unwrapped prices only.
+                    value = price_return_pct(_base, _exit, side)
                     basis = "LEGACY_LAST_EXIT"
             if value is None:
                 reason = "INVALID_DERIVATION_INPUT" if invalid_inputs else str(basis or "NO_RESULT")
@@ -363,8 +364,11 @@ _STOP_EVENTS = ("SL_HIT", "STOP_HIT", "STOP", "SL", "STOP_LOSS")
 
 
 def _timeline_types(measurement: Mapping[str, Any]) -> list[str]:
+    # One authoritative ordered stream: the engine's timeline. A raw events list is only a
+    # fallback when no timeline exists - concatenating both would invent a cross-list order.
+    stream = list(measurement.get("timeline") or []) or list(measurement.get("events") or [])
     types: list[str] = []
-    for entry in list(measurement.get("timeline") or []) + list(measurement.get("events") or []):
+    for entry in stream:
         if isinstance(entry, Mapping):
             types.append(str(entry.get("type") or entry.get("event_type") or entry.get("event") or "").upper())
         else:
@@ -435,8 +439,8 @@ def summarize_measurements(
         bucket = classify_measurement(measurement)
         buckets[bucket] = buckets.get(bucket, 0) + 1
 
-        at_risk = bucket in (BUCKET_ACTIVE, BUCKET_CLOSED_TARGETS, BUCKET_CLOSED_STOP, BUCKET_CLOSED_MANUAL) \
-            and _has_activation_evidence(measurement)
+        at_risk = bucket in (BUCKET_ACTIVE, BUCKET_CLOSED_TARGETS, BUCKET_CLOSED_STOP, BUCKET_CLOSED_MANUAL,
+                             BUCKET_OTHER) and _has_activation_evidence(measurement)
         if at_risk:
             targets = list(measurement.get("targets") or [])
             if not targets:
@@ -555,6 +559,7 @@ def summarize_batch(
     target_study = 0
     other_items = 0
     unavailable = 0
+    item_duplicates = 0
     seen_receipt_ids: set[int] = set()
     for item in items or []:
         rid = item.get("receipt_id")
@@ -563,12 +568,23 @@ def summarize_batch(
         except (TypeError, ValueError):
             rid = None
         if rid is not None:
+            rstatus = receipt_status.get(rid)
+            if rstatus is None:
+                continue  # an item naming a receipt outside this batch is never counted here
+            if rid in seen_receipt_ids:
+                continue  # exactly one outcome per receipt: a repeated item never counts again
             seen_receipt_ids.add(rid)
-            rstatus = receipt_status.get(rid, "")
             # Each receipt enters exactly one bucket: a duplicate or rejected receipt was already
             # counted in the intake buckets, so its progression item never counts again.
-            if item.get("duplicate") or rstatus == "DUPLICATE" or rstatus.startswith("REJECTED"):
+            if rstatus == "DUPLICATE" or rstatus.startswith("REJECTED"):
                 continue
+            if item.get("duplicate"):
+                # The receipt ingested, but the progression proved it a duplicate of an earlier
+                # message: the duplicate bucket is its one bucket.
+                item_duplicates += 1
+                continue
+            if rstatus != "INGESTED":
+                continue  # only ingested receipts produce outcomes; the rest stay in intake buckets
         status = str(item.get("status") or "").upper()
         measurement = item.get("measurement")
         if isinstance(measurement, Mapping) and measurement.get("status"):
@@ -597,6 +613,8 @@ def summarize_batch(
         min_sample=min_sample,
     )
     breakdown = contract["inputs"]["breakdown"]
+    if item_duplicates:
+        breakdown[BUCKET_DUPLICATE] = breakdown.get(BUCKET_DUPLICATE, 0) + item_duplicates
     breakdown[BUCKET_PENDING] = breakdown.get(BUCKET_PENDING, 0) + pending
     breakdown[BUCKET_MEASUREMENT_FAILED] = breakdown.get(BUCKET_MEASUREMENT_FAILED, 0) + failed
     breakdown[BUCKET_OTHER] = breakdown.get(BUCKET_OTHER, 0) + other_items
@@ -637,15 +655,67 @@ def summarize_analyst(
         )
         .order_by(Recommendation.created_at.asc(), Recommendation.id.asc())
     )
-    if window_days:
-        since = datetime.now(timezone.utc) - timedelta(days=max(1, int(window_days)))
-        query = query.where(Recommendation.created_at >= since)
+    applied_window_days = max(1, int(window_days)) if window_days else None
+    created_from = None
+    if applied_window_days:
+        created_from = datetime.now(timezone.utc) - timedelta(days=applied_window_days)
+        query = query.where(Recommendation.created_at >= created_from)
     records = session.execute(query).scalars().all()
     return summarize_records(
         records,
-        scope={"kind": "analyst", "id": int(analyst_id), "window_days": window_days},
+        scope={"kind": "analyst", "id": int(analyst_id), "window_days": window_days,
+               "window_days_applied": applied_window_days,
+               "created_from": created_from.isoformat() if created_from else None},
         min_sample=min_sample,
     )
+
+
+def list_population_channels(
+    session: Any,
+    analyst_id: int,
+    *,
+    asset: Optional[str] = None,
+    market: Optional[str] = None,
+    window_days: Optional[int] = None,
+) -> list[Any]:
+    """The monitored channels linked to an analyst's C contract population - the ONE population
+    definition (shadow/projection/native-paper excluded, same normalized filters and cutoff the
+    per-channel summary applies), consumed by command selection and summary alike."""
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy import select
+
+    from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX
+    from capitalguard.infrastructure.db.models import Recommendation
+    from capitalguard.infrastructure.db.plan_projection import scalar_recommendation_projection
+    from capitalguard.infrastructure.db.models.channel_catalog import ChannelCatalog
+    from capitalguard.infrastructure.db.models.recommendation_channel_ref import RecommendationChannelRef
+
+    norm_asset = asset.strip().upper() if asset else None
+    norm_market = market.strip() if market else None
+    applied_window_days = max(1, int(window_days)) if window_days else None
+    query = (
+        select(ChannelCatalog)
+        .join(RecommendationChannelRef, RecommendationChannelRef.channel_catalog_id == ChannelCatalog.id)
+        .join(Recommendation, Recommendation.id == RecommendationChannelRef.recommendation_id)
+        .where(
+            Recommendation.analyst_id == analyst_id,
+            Recommendation.is_shadow.is_(False),
+            scalar_recommendation_projection(),
+            (Recommendation.native_acceptance_revision.is_(None)
+             | ~Recommendation.native_acceptance_revision.startswith(PAPER_REVISION_PREFIX)),
+        )
+        .distinct()
+        .order_by(ChannelCatalog.channel_code)
+    )
+    if norm_asset:
+        query = query.where(Recommendation.asset == norm_asset)
+    if norm_market:
+        query = query.where(Recommendation.market == norm_market)
+    if applied_window_days:
+        created_from = datetime.now(timezone.utc) - timedelta(days=applied_window_days)
+        query = query.where(Recommendation.created_at >= created_from)
+    return list(session.execute(query).scalars().all())
 
 
 def summarize_channel(
@@ -664,6 +734,7 @@ def summarize_channel(
 
     from sqlalchemy import select
 
+    from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX
     from capitalguard.infrastructure.db.models import Recommendation
     from capitalguard.infrastructure.db.plan_projection import scalar_recommendation_projection
     from capitalguard.infrastructure.db.models.channel_catalog import ChannelCatalog
@@ -676,6 +747,9 @@ def summarize_channel(
             RecommendationChannelRef.channel_catalog_id == channel_catalog_id,
             Recommendation.is_shadow.is_(False),
             scalar_recommendation_projection(),
+            # The same native-paper exclusion the analyst scope and the command selection apply.
+            (Recommendation.native_acceptance_revision.is_(None)
+             | ~Recommendation.native_acceptance_revision.startswith(PAPER_REVISION_PREFIX)),
         )
         .order_by(Recommendation.created_at.asc(), Recommendation.id.asc())
     )
