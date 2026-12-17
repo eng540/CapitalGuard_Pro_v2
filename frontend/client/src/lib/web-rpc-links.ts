@@ -12,7 +12,8 @@ export function webRpcLinks(url = "/api/trpc") {
     },
   } satisfies HTTPLinkOptions<AppRouter["_def"]["_config"]["$types"]>;
   return [splitLink<AppRouter>({
-    condition: operation => operation.path === HISTORICAL_INTAKE_PROCEDURE,
+    condition: operation => operation.path === HISTORICAL_INTAKE_PROCEDURE ||
+      (operation.path === "capitalguard.core.price" && operation.context.authorMarketQuote === true),
     true: httpLink<AppRouter>(options),
     false: httpBatchLink<AppRouter>({ ...options, maxItems: MAX_WEB_RPC_BATCH }),
   })];

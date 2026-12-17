@@ -12,7 +12,7 @@ const core = "https://core.example/api/webapp/recommendations/confirm";
 let server: Server;
 let url: string;
 const actor = { id: 23, openId: "telegram:123456", email: null, name: "Lab", loginMethod: "telegram", role: "analyst" as const, createdAt: new Date(), updatedAt: new Date(), lastSignedIn: new Date() };
-const input = { previewToken: "isolated-signed-token", reviewedMarketEntry: "45866.22", asset: "BTCUSDT", market: "Spot", side: "LONG", orderType: "MARKET", entry: 0, stopLoss: 45483.50, targetsRaw: "45987.60@40 46147.99@60", channelIds: [-10001], marketEntryBand: { min: "45781.37", max: "45873.03" } };
+const input = { previewToken: "isolated-signed-token", reviewedMarketEntry: "45866.22", asset: "BTCUSDT", market: "Spot", side: "LONG", orderType: "MARKET", entry: 0, stopLoss: 45483.50, targetsRaw: "45987.60@40 46147.99@60", channelIds: [-10001], marketSlippagePct: "0.10" };
 
 beforeAll(async () => {
   vi.stubEnv("CAPITALGUARD_CORE_BASE_URL", "https://core.example");
@@ -37,7 +37,8 @@ async function confirm(payload: unknown, coreStatus = 200) {
   const responseBody = await response.text();
   expect(upstream).toHaveBeenCalledTimes(1);
   expect(String(upstream.mock.calls[0][0])).toBe(core);
-  expect(JSON.parse(String(upstream.mock.calls[0][1]?.body))).toMatchObject({ order_type: "MARKET", market_entry_band: input.marketEntryBand, reviewed_market_entry: input.reviewedMarketEntry, preview_token: input.previewToken });
+  expect(JSON.parse(String(upstream.mock.calls[0][1]?.body))).toMatchObject({ order_type: "MARKET", market_slippage_pct: input.marketSlippagePct, reviewed_market_entry: input.reviewedMarketEntry, preview_token: input.previewToken });
+  expect(JSON.parse(String(upstream.mock.calls[0][1]?.body))).not.toHaveProperty("market_entry_band");
   return { status: response.status, result: JSON.parse(responseBody)[0], responseBody };
 }
 

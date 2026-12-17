@@ -44,27 +44,52 @@ def _decimal_identity(value) -> str:
 _PRICE = re.compile(r"[0-9]{1,24}(?:\.[0-9]{1,24})?")
 
 
-def market_entry_band(raw: dict) -> tuple[Decimal, Decimal]:
-    """Exact analyst-supplied bounds, never inferred from a mutable quote."""
-    if not isinstance(raw, dict) or set(raw) != {"min", "max"} or any(
-        not isinstance(x, str) or not _PRICE.fullmatch(x) for x in raw.values()
-    ):
-        raise PreviewBindingError("invalid MARKET entry band")
-    lower, upper = Decimal(raw["min"]), Decimal(raw["max"])
-    if lower <= 0 or upper <= lower:
-        raise PreviewBindingError("invalid MARKET entry band")
-    return lower, upper
+DEFAULT_MARKET_SLIPPAGE_PCT = '0.10'
+MIN_MARKET_SLIPPAGE_PCT = Decimal('0.01')
+MAX_MARKET_SLIPPAGE_PCT = Decimal('1.00')
+MARKET_SLIPPAGE_INPUT_ERROR = 'الانزلاق المسموح: أدخل نسبة بين 0.01% و1.00%، شاملة الطرفين، حتى ست منازل عشرية.'
+_SLIPPAGE = re.compile(r'[0-9]{1,2}(?:\.[0-9]{1,6})?', re.ASCII)
 
 
-def validated_market_entry_band(raw, entry: Decimal, side: str, stop: Decimal, first_target: Decimal) -> tuple[Decimal, Decimal]:
-    lower, upper = market_entry_band(raw)
-    if not lower < entry < upper:
-        raise PreviewBindingError("Signed entry must be strictly inside the approved MARKET band.")
+def market_slippage_pct(raw=None) -> str:
+    if raw is None:
+        return DEFAULT_MARKET_SLIPPAGE_PCT
+    if not isinstance(raw, str) or not _SLIPPAGE.fullmatch(raw) or not MIN_MARKET_SLIPPAGE_PCT <= Decimal(raw) <= MAX_MARKET_SLIPPAGE_PCT:
+        raise PreviewBindingError(MARKET_SLIPPAGE_INPUT_ERROR)
+    value = format(Decimal(raw), 'f')
+    if '.' in value:
+        value = value.rstrip('0').rstrip('.')
+    return DEFAULT_MARKET_SLIPPAGE_PCT if Decimal(value) == Decimal(DEFAULT_MARKET_SLIPPAGE_PCT) else value
+
+
+def market_review_terms(raw, entry: Decimal, side: str, stop: Decimal, targets: list[Decimal]):
+    """One authoritative Core calculation for preview and both confirmation boundaries."""
+    pct = market_slippage_pct(raw)
+    if not targets or not entry.is_finite() or entry <= 0 or not stop.is_finite() or stop <= 0 or any(
+            not target.is_finite() or target <= 0 for target in targets):
+        raise PreviewBindingError('أدخل وقفاً وأهدافاً رقمية أكبر من صفر.')
     side = side.strip().upper()
-    if not (stop < lower < upper < first_target if side == "LONG"
-            else first_target < lower < upper < stop if side == "SHORT" else False):
-        raise PreviewBindingError("The MARKET entry band must be strictly between the stop and first target.")
-    return lower, upper
+    with localcontext() as ctx:
+        ctx.prec = 80
+        span = entry * Decimal(pct) / 100
+        lower, upper = entry - span, entry + span
+        if side == 'LONG' and stop < lower and upper < min(targets):
+            ratio = (min(targets) - upper) / (upper - stop)
+        elif side == 'SHORT' and max(targets) < lower and upper < stop:
+            ratio = (lower - max(targets)) / (stop - lower)
+        else:
+            raise PreviewBindingError('نطاق الانزلاق يتجاوز الوقف أو أقرب هدف. عدّل الانزلاق أو مستويات الأسعار.')
+        return pct, lower, upper, format(ratio.quantize(Decimal('.0001')), 'f')
+
+
+def price_in_market_review_band(price: Decimal, lower: Decimal, upper: Decimal) -> bool:
+    """Both quoted slippage boundaries are accepted; stops and targets never are."""
+    return lower <= price <= upper
+
+
+def market_outside_review_message(reviewed, current, pct):
+    return (f'لم تُنشأ توصية: سعر المعاينة {format(reviewed, "f")}، السعر الحالي {format(current, "f")}، '
+            f'الانزلاق المسموح {pct}%. السعر خارج النطاق. اطلب معاينة جديدة.')
 
 
 def exact_price_delta(observed: Decimal, reviewed: Decimal) -> str:
@@ -98,10 +123,8 @@ def recommendation_content_hash(recommendation: dict, reviewed_market_entry: str
         "leverage_x": str(recommendation["leverage_x"]) if recommendation.get("leverage_x") is not None else None,
         "target_channel_ids": sorted({int(c) for c in recommendation.get("target_channel_ids", set())}),
     }
-    band = recommendation.get("market_entry_band")
-    if band is not None:
-        lower, upper = market_entry_band(band)
-        canonical["market_entry_band"] = [_decimal_identity(lower), _decimal_identity(upper)]
+    if canonical['order_type'] == 'MARKET':
+        canonical['market_slippage_pct'] = _decimal_identity(market_slippage_pct(recommendation.get('market_slippage_pct')))
     return hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -164,6 +187,7 @@ def bind_analyst_preview(secret: str | None, actor: int, recommendation: dict, p
     if market_entry is not None:
         if observation is None:
             raise PreviewBindingError("unavailable MARKET observation")
+        visible['initial_lifecycle_status'] = 'ACTIVE'
         visible["market_review_expires_at"] = datetime.fromtimestamp(issued + PREVIEW_TOKEN_TTL_SECONDS, timezone.utc).isoformat()
     if visible['order_type'] == 'LIMIT':
         visible['preview_expires_at'] = datetime.fromtimestamp(issued + PREVIEW_TOKEN_TTL_SECONDS, timezone.utc).isoformat()

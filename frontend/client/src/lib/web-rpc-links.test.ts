@@ -26,3 +26,27 @@ describe("Web client transport", () => {
     expect(mockFetch.mock.calls.every(([, init]) => init?.credentials === "include")).toBe(true);
   });
 });
+
+it("does not hold the composer quote behind unrelated boot reads", async () => {
+  const calls: string[] = [];
+  let finish: (result: Response) => void = () => {};
+  const blocked = new Promise<Response>(resolve => { finish = resolve; });
+  const envelope = { result: { data: { json: { ok: true } } } };
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const pathname = new URL(String(input), "https://test.invalid").pathname;
+    calls.push(pathname);
+    if (pathname.includes("capitalguard.analyst.dashboard")) return blocked;
+    return Response.json(envelope);
+  }));
+  const client = createTRPCClient<AppRouter>({ links: webRpcLinks() });
+  const slow = client.capitalguard.analyst.dashboard.query().catch(() => {});
+  const market = client.capitalguard.core.price.query({ symbol: "BTCUSDT", market: "Futures" },
+    { context: { authorMarketQuote: true } }).catch(() => {});
+  try {
+    await vi.waitFor(() => expect(calls).toContain("/api/trpc/capitalguard.core.price"), { timeout: 300 });
+    expect(await market).toEqual({ ok: true });
+  } finally {
+    finish(Response.json([envelope]));
+    await Promise.all([slow, market]);
+  }
+});

@@ -103,12 +103,12 @@ async def test_preview_uses_core_market_price_and_rejects_invalid_financial_shap
     analyst, channel = _analyst_and_channel(db_session, 874002)
     service = _creation_service(price=102.5)
     market_payload = _recommendation_payload(channel.telegram_channel_id)
-    market_payload.update({"order_type": "MARKET", "entry": Decimal("100"), "stop_loss": Decimal("95"), "targets": [{"price": Decimal("110"), "close_percent": 100}]})
+    market_payload.update({"order_type": "MARKET", "entry": Decimal("0"), "stop_loss": Decimal("95"), "targets": [{"price": Decimal("110"), "close_percent": 100}]})
 
     from capitalguard.infrastructure.market.card_quotes import CardObservedQuote
     service.alert_service = SimpleNamespace(observed_card_quote=lambda *_:CardObservedQuote(
         'BTCUSDT','Futures','BINANCE_WS',Decimal('102.5'),datetime.now(timezone.utc)))
-    market_payload["market_entry_band"] = {"min": "100", "max": "104"}
+    market_payload["market_slippage_pct"] = "0.10"
     preview = await service.preview_recommendation_async(str(analyst.telegram_user_id), db_session, **market_payload)
     assert preview["entry"] == "102.5"
     assert preview["live_price"] == "102.5"

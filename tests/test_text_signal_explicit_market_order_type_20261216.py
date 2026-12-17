@@ -40,7 +40,9 @@ def test_explicit_fields_only(text, expected):
 @pytest.mark.parametrize('header, expected', [
     ('BTCUSDT LONG Spot BREAKOUT', ('Spot', 'BREAKOUT')),
     ('BTCUSDT LONG Spot STOP_MARKET', ('Spot', 'STOP_MARKET')),
-    ('BTCUSDT LONG', (None, None)),
+    ('BTCUSDT LONG', (None, 'LIMIT')),
+    ('BTCUSDT LONG Spot MARKET', ('Spot', 'MARKET')),
+    ('BTCUSDT LONG Spot MARKET\nOrder: LIMIT', ('Spot', None)),
 ])
 async def test_creation_preview_uses_source_not_reader_defaults(monkeypatch, header, expected):
     reader = AsyncMock(return_value=SimpleNamespace(stage='READ', data={
@@ -53,10 +55,12 @@ async def test_creation_preview_uses_source_not_reader_defaults(monkeypatch, hea
     preview = await tsh.build_preview_from_text(text, 9100777, 1, None)
     reader.assert_awaited_once_with(text, 9100777)
     assert (preview['market'], preview['order_type']) == expected
-    if expected[0]:
+    if expected[0] and expected[1]:
         assert f'السوق: <b>{expected[0]}</b>' in tsh.render_preview_card(preview)
         assert f'نوع الطلب: <b>{expected[1]}</b>' in tsh.render_preview_card(preview)
         assert tsh.seed_draft_from_preview(preview)['order_type'] == expected[1]
+    if expected[1] == 'LIMIT':
+        assert 'اقتُرح LIMIT' in tsh.render_preview_card(preview)
 
 
 @pytest.mark.parametrize('text', [
@@ -88,13 +92,13 @@ def test_non_template_text_is_unchanged_for_the_reader(text):
 
 
 @pytest.mark.asyncio
-async def test_unreadable_reader_stays_on_historical_path_and_logs_reason_only(monkeypatch, caplog):
+async def test_unreadable_author_text_gets_incomplete_editor_and_logs_reason_only(monkeypatch, caplog):
     import logging
     from capitalguard.interfaces.telegram import historical_forwarding_handler as hf, unrecognized_text as ut
     from capitalguard.infrastructure.db.models import UserType
 
     text = 'BTCUSDT LONG Spot BREAKOUT | Entry: 321 | Stop: 234 | TP1: 432@50%'
-    monkeypatch.setattr(tsh, '_resolve_db_user', lambda *_: SimpleNamespace(id=5, user_type=UserType.ANALYST))
+    monkeypatch.setattr(tsh, '_resolve_db_user', lambda *_: SimpleNamespace(id=5, user_type=UserType.ANALYST,is_active=True))
     reader = AsyncMock(return_value=SimpleNamespace(stage=False, failure_class='SINGLE_TRUTH_PENDING'))
     monkeypatch.setattr(tsh, 'read_signal_text', reader)
     history = AsyncMock()
@@ -103,10 +107,53 @@ async def test_unreadable_reader_stays_on_historical_path_and_logs_reason_only(m
     update = SimpleNamespace(update_id=10, effective_user=SimpleNamespace(id=11),
                              message=SimpleNamespace(message_id=12, text=text, date=None))
     context = SimpleNamespace(chat_data={ut.SNAPSHOT_KEY: (10, False)})
+    stage=AsyncMock(); monkeypatch.setattr(tsh,'send_creation_preview',stage)
     with caplog.at_level(logging.INFO, logger=tsh.__name__):
         await ut.reply_if_unhandled(update, context)
     reader.assert_awaited_once_with(text.replace(' | ', '\n'), 5)
-    history.assert_awaited_once_with(update, context)  # history still receives the original update
+    history.assert_not_awaited()
+    stage.assert_awaited_once(); assert stage.await_args.args[2]["entry"] is None
     assert 'message_id=12 layout=pipe_template result=SINGLE_TRUTH_PENDING' in caplog.text
-    assert 'update_id=10 message_id=12 result=READER_NOT_PREVIEWABLE' in caplog.text
+    assert 'update_id=10 message_id=12 result=PREVIEW_SENT' in caplog.text
     assert 'BTCUSDT' not in caplog.text and '321' not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_explicit_simple_market_without_entry_supplies_reader_intent_without_numeric_price(monkeypatch):
+    raw = 'BTCUSDT LONG\nMarket: Futures\nOrder: MARKET\nStop: 44000\nTP1: 49000@100%'
+    canonical = 'BTCUSDT LONG Futures MARKET\nEntry: MARKET\nStop: 44000\nTP1: 49000@100%'
+    async def reader(text, _):
+        if text != canonical:
+            return None
+        return SimpleNamespace(stage='READ', data={'asset':'BTCUSDT','side':'LONG','entry_kind':'MARKET',
+            'stop_loss':'44000','targets':[{'price':'49000','close_percent':100}]})
+    monkeypatch.setattr(tsh, 'read_signal_text', reader)
+    preview = await tsh.build_preview_from_text(raw, 7, 8, None)
+    assert preview is not None
+    assert (preview['asset'], preview['market'], preview['order_type'], preview['stop_loss']) == ('BTCUSDT','Futures','MARKET','44000')
+    assert preview.get('entry') in (None, '')
+    assert preview['targets'][0]['price'] == '49000'
+
+
+@pytest.mark.parametrize('draft', [
+    'BTCUSDT LONG Futures MARKET\nEntry: 46000\nStop: 44000\nTP1: 49000@100%',
+    'BTCUSDT LONG Futures LIMIT\nStop: 44000\nTP1: 49000@100%',
+    'BTCUSDT LONG\nMarket: Futures\nOrder: MARKET\nStop: 44000 on close\nTP1: 49000@100%',
+    'BTCUSDT LONG Futures MARKET\nStop: 44000\nTP1: 49000@100%\nNotes: wait for a second signal',
+    'BTCUSDT LONG\nMarket: Futures\nOrder: MARKET\nStop: 44000\nTP1: 49000@100%\nOrder: LIMIT',
+])
+def test_market_reader_input_never_rewrites_priced_conflicting_or_freeform_text(draft):
+    from capitalguard.application.services.signal_text_facts import explicit_market_reader_input
+    assert explicit_market_reader_input(draft) == draft
+
+
+@pytest.mark.asyncio
+async def test_compact_market_header_populates_market_without_forcing_market_order(monkeypatch):
+    raw = 'BTCUSDT LONG Futures\nEntry: 46000\nStop: 44000\nTP1: 49000@100%'
+    monkeypatch.setattr(tsh, 'read_signal_text', AsyncMock(return_value=SimpleNamespace(stage='READ', data={
+        'asset':'BTCUSDT','side':'LONG','entry':'46000','stop_loss':'44000',
+        'targets':[{'price':'49000','close_percent':100}],'order_type':'MARKET',
+    })))
+    view = await tsh.build_preview_from_text(raw, 7, 8, None)
+    assert (view['market'], view['order_type']) == ('Futures', 'LIMIT')
+    assert 'اقتُرح LIMIT' in tsh.render_preview_card(view)

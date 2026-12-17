@@ -15,7 +15,7 @@ import re
 import time
 
 from telegram import ReplyParameters, Update
-from telegram.ext import Application, ContextTypes, MessageHandler, TypeHandler, filters
+from telegram.ext import Application, ApplicationHandlerStop, CommandHandler, ContextTypes, MessageHandler, TypeHandler, filters
 
 from .session import KEY_AWAITING_INPUT
 
@@ -23,6 +23,7 @@ log = logging.getLogger(__name__)
 
 SNAPSHOT_KEY = "cg_unrecognized_text_snapshot"
 OWNED_GROUPS = (0, 1)
+AUDIT_TEXT_UNTIL = "cg_audit_text_until"
 HINT_TEXT = (
     "لم أفهم هذه الرسالة.\n"
     "لتحليل توصية: أعد توجيه رسالة التوصية (أو صورتها) إلى هنا مباشرة.\n"
@@ -141,11 +142,31 @@ async def take_snapshot(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         if not (_is_private_text(update) or _is_private_photo(update)):
             return
         text = (update.message.text or "").strip()
+        if (text and not text.startswith('/') and not getattr(update.message, 'forward_origin', None)
+                and context.chat_data.get(AUDIT_TEXT_UNTIL, 0) > time.monotonic()):
+            context.chat_data.pop(AUDIT_TEXT_UNTIL, None)
+            context.chat_data.pop(SNAPSHOT_KEY, None)
+            try:
+                if typed_read_allowed(getattr(update.effective_user, 'id', None)):
+                    from capitalguard.interfaces.telegram.historical_forwarding_handler import direct_historical_forward_handler
+                    await direct_historical_forward_handler(update, context)
+                else:
+                    await update.message.reply_text('بلغت حد القراءة المؤقت. لم تُنشأ توصية؛ استخدم /audit_text للمحاولة لاحقاً.')
+            except Exception as exc:
+                log.warning('explicit audit read failed: error_type=%s', type(exc).__name__)
+            raise ApplicationHandlerStop
         pending = bool(context.user_data.get(KEY_AWAITING_INPUT) or context.user_data.get("last_input_state"))
         handled = text.startswith("/") or pending or would_be_handled(context.application, update)
         context.chat_data[SNAPSHOT_KEY] = (update.update_id, handled)
+    except ApplicationHandlerStop:
+        raise
     except Exception as exc:
         log.warning("unrecognized_text snapshot error: error_type=%s", type(exc).__name__)
+
+
+async def ask_for_audit_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    context.chat_data[AUDIT_TEXT_UNTIL] = time.monotonic() + 120
+    await update.message.reply_text('أرسل النص الخارجي الآن لقراءته فقط. لن يُنشأ سجل توصية. للمحاكاة التاريخية أعد توجيه منشور القناة الأصلية.')
 
 
 async def reply_if_unhandled(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -153,14 +174,14 @@ async def reply_if_unhandled(update: Update, context: ContextTypes.DEFAULT_TYPE)
         snap = context.chat_data.pop(SNAPSHOT_KEY, None)
         if snap is None or snap[0] != update.update_id or snap[1]:
             return
-        if looks_like_trade_text(update.message.text or "") and typed_read_allowed(getattr(update.effective_user, "id", None)):
-            from capitalguard.interfaces.telegram.text_signal_handler import try_text_signal_preview_for_analyst
-
-            if await try_text_signal_preview_for_analyst(update, context):
-                return  # analyst chose the create-rec-by-text preview; non-analysts never enter
+        opted_audit = context.chat_data.pop(AUDIT_TEXT_UNTIL, 0) > time.monotonic()
+        if (opted_audit or looks_like_trade_text(update.message.text or "")) and typed_read_allowed(getattr(update.effective_user, "id", None)):
+            if not opted_audit:
+                from capitalguard.interfaces.telegram.text_signal_handler import try_text_signal_preview_for_analyst
+                if await try_text_signal_preview_for_analyst(update, context):
+                    return
             from capitalguard.interfaces.telegram.historical_forwarding_handler import direct_historical_forward_handler
-
-            await direct_historical_forward_handler(update, context)  # same reader, same staging, no channel (unverified source)
+            await direct_historical_forward_handler(update, context)
             return
         verdict = hint_decision(getattr(update.effective_user, "id", None))
         if verdict == "ok":
@@ -197,6 +218,7 @@ async def reply_to_typed_photo(update: Update, context: ContextTypes.DEFAULT_TYP
 
 def register_unrecognized_text_handler(application: Application) -> None:
     application.add_handler(TypeHandler(Update, take_snapshot), group=-1)
+    application.add_handler(CommandHandler('audit_text', ask_for_audit_text, filters=filters.ChatType.PRIVATE), group=3)
     application.add_handler(
         MessageHandler(
             filters.TEXT & ~filters.COMMAND & ~filters.FORWARDED & filters.ChatType.PRIVATE,

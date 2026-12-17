@@ -69,3 +69,29 @@ async def test_existing_admin_command_stays_actor_and_private_chat_bound(monkeyp
     else:
         reader.assert_not_called()
         send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_durable_reply_includes_verified_event_to_ack_and_transport_intervals(db_session, monkeypatch):
+    from datetime import timedelta
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
+    db=db_session; actor,channel,anchor=91201,-665001,20
+    owner=_user(db,actor); rec=_rec(db,owner,'TIMED-EXACT-RECEIPT')
+    record=rec.events[0]; record.event_timestamp=datetime.now(timezone.utc)-timedelta(milliseconds=100)
+    _publish(db,rec,channel,anchor)
+    notifier=Mock(post_notification_reply=AsyncMock(return_value=42))
+    repo=RecommendationRepository(); svc=PublicationOutboxService(repo,notifier)
+    item,=svc.enqueue_operation(db,rec.id,[channel],'REPLY',f'event:{record.id}',{'text':'synthetic reply'})
+    db.commit()
+    monkeypatch.setattr('capitalguard.application.services.publication_outbox_service.session_scope', lambda:nullcontext(db))
+    monkeypatch.setattr(projection,'independent_read_session',lambda:nullcontext(db))
+    assert (await svc._deliver_one(item.id,repo._to_entity(rec)))['bucket']=='success'
+    scope=(rec.id,record.id,channel,anchor)
+    view=projection.exact_channel_receipt(*scope,actor=actor)
+    receipt=projection.exact_channel_receipt(*scope,actor=actor,key=view['key'])
+    assert receipt['reply_message_id']==42 and receipt['attempts']==1
+    timing=receipt['timing']
+    assert timing['event_to_ack_ms']>=100
+    assert timing['telegram_call_ms']>=0 and timing['telegram_return_to_ack_ms']>=0
+    assert timing['claim_to_request_ms']>=0
+    notifier.post_notification_reply.assert_awaited_once()

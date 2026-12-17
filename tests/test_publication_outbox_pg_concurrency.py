@@ -564,3 +564,57 @@ def test_pg_live_notice_claim_survives_worker_restart_without_resending(pg, mark
         assert (notice.status, notice.last_error, notice.attempts, notice.sent_at) == (
             'FAILED', 'LIVE_LIFECYCLE_REPLY_UNCONFIRMED', 1, None)
     assert notifier.calls == [(CHANNEL, 20, True)]
+
+
+@pytest.mark.asyncio
+async def test_pg_idle_commit_wakes_ordered_lifecycle_worker_and_restart_does_not_resend(pg, monkeypatch):
+    rec_id, create_id = _seed(pg, status='SENT')
+    calls = []
+    delivered = asyncio.Event()
+    first_scan_complete = asyncio.Event()
+    notifier = Notifier()
+
+    async def reply(channel, anchor, label, *, require_reply):
+        assert (channel, anchor, require_reply) == (CHANNEL, 20, True)
+        calls.append(label)
+        if len(calls) == 3:
+            delivered.set()
+        return 40 + len(calls)
+
+    notifier.post_notification_reply = reply
+    service = PublicationOutboxService(StubRepo(), notifier)
+    with pg.scope() as s:
+        s.add(PublishedMessage(recommendation_id=rec_id, telegram_channel_id=CHANNEL, telegram_message_id=20))
+        s.get(PublicationDelivery, create_id).telegram_message_id = 20
+    process = service.process_due_once
+
+    async def observed_scan(**kwargs):
+        results = await process(**kwargs)
+        first_scan_complete.set()
+        return results
+
+    monkeypatch.setattr(service, 'process_due_once', observed_scan)
+    await service.start(interval_seconds=60)
+    try:
+        await asyncio.wait_for(first_scan_complete.wait(), 2)
+
+        def enqueue():
+            with pg.scope() as s:
+                def insert(label, operation):
+                    return service.enqueue_operation(s, rec_id, [CHANNEL], operation, label, {'text': label})[0].id
+                return [insert('TP', 'REPLY'), insert('PARTIAL', 'REPLY'), insert('CLOSE', 'CLOSE')]
+
+        ids = await asyncio.to_thread(enqueue)
+        await asyncio.wait_for(delivered.wait(), 2)
+    finally:
+        await asyncio.wait_for(service.stop(), 2)
+
+    assert calls == ['TP', 'PARTIAL', 'CLOSE']
+    restarted = PublicationOutboxService(StubRepo(), notifier)
+    assert await restarted.process_due_once(isolate_reads=True) == 0
+    assert calls == ['TP', 'PARTIAL', 'CLOSE']
+    with pg.scope() as s:
+        for index, delivery_id in enumerate(ids, 41):
+            row = s.get(PublicationDelivery, delivery_id)
+            assert (row.status, row.attempts, row.payload_json['telegram_reply_message_id']) == ('SENT', 1, index)
+            assert row.sent_at is not None

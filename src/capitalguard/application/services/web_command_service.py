@@ -1225,8 +1225,8 @@ class WebCommandService:
             raise WebCommandError("Unsupported analyst confirmation surface.")
         actor = self.require_analyst(session, actor_telegram_id)
         from capitalguard.domain.preview_binding import (
-            PreviewBindingError, exact_price_delta, market_entry_band, preview_attempt_ref, recommendation_content_hash,
-            validated_market_entry_band, verify_preview_token,
+            PreviewBindingError, exact_price_delta, market_outside_review_message, market_review_terms, price_in_market_review_band,
+            preview_attempt_ref, recommendation_content_hash, verify_preview_token,
         )
         from capitalguard.config import settings as _settings
 
@@ -1237,11 +1237,11 @@ class WebCommandService:
             not isinstance(reviewed_market_entry, str) or not re.fullmatch(r"[0-9]{1,24}(?:\.[0-9]{1,24})?", reviewed_market_entry)
         ):
             raise WebMarketReviewChanged('Review the venue entry and targets again before confirming. Nothing was saved.')
-        if is_market and recommendation.get("market_entry_band") is None:
-            raise WebCommandError("An approved signed MARKET entry band is required. Nothing was saved.")
-        if not is_market and (
-            reviewed_market_entry is not None or recommendation.get("market_entry_band") is not None
-        ):
+        if recommendation.get('market_entry_band') is not None:
+            raise WebCommandError('حدود MARKET اليدوية أُلغيت. اطلب معاينة من النموذج الجديد؛ لم تُحفظ توصية.')
+        if is_market and recommendation.get('entry') != 0:
+            raise WebCommandError('لا تكتب سعر دخول لأمر MARKET؛ استخدم LIMIT لسعر مكتوب.')
+        if not is_market and (reviewed_market_entry is not None or recommendation.get('market_slippage_pct') is not None):
             raise WebCommandError("Unexpected venue review for this order type. Nothing was saved.")
         signing_key = _settings.API_KEY or _settings.TELEGRAM_BOT_TOKEN
         try:
@@ -1306,23 +1306,22 @@ class WebCommandService:
         market_confirmation = None
         if fingerprint_payload['order_type'] == 'MARKET':
             from capitalguard.application.services.price_service import PriceService
-            from capitalguard.application.services.web_venue_quote import resolve_web_venue_quote
+            from capitalguard.application.services.web_venue_quote import allowed_venue_quote_sources, resolve_web_venue_quote
             from capitalguard.infrastructure.market.card_quotes import CardObservedQuote
             symbol = PriceService()._normalize_symbol(canonical['asset'])
             market = {'SPOT': 'Spot', 'FUTURES': 'Futures'}.get(canonical['market'].strip().upper())
             if market not in ('Spot', 'Futures'):
                 raise WebCommandError('Invalid MARKET venue.')
-            band = recommendation['market_entry_band']
             signed_observation = claims.get('market_observation')
             reviewed_entry = Decimal(reviewed_market_entry)
             try:
-                first_target = Decimal(str(recommendation['targets'][0]['price']))
-                lower, upper = validated_market_entry_band(band, reviewed_entry, recommendation['side'],
-                                                           Decimal(str(recommendation['stop_loss'])), first_target)
-                if market_entry_band(signed_observation['band']) != (lower, upper):
+                pct, lower, upper, _ = market_review_terms(recommendation.get('market_slippage_pct'), reviewed_entry,
+                    recommendation['side'], Decimal(str(recommendation['stop_loss'])),
+                    [Decimal(str(target['price'])) for target in recommendation['targets']])
+                if signed_observation['band'] != {'min': format(lower, 'f'), 'max': format(upper, 'f')}:
                     raise PreviewBindingError('signed band')
                 original_stamp = datetime.fromisoformat(signed_observation['observed_at'])
-                permitted_sources = ('BINANCE_WS', 'BINANCE_REST') if market == 'Futures' else ('BINANCE_WS',)
+                permitted_sources = allowed_venue_quote_sources(market)
                 if signed_observation['source'] not in permitted_sources or original_stamp.utcoffset() is None:
                     raise PreviewBindingError('signed venue observation')
                 venue_market_quote = CardObservedQuote(symbol, market, signed_observation['source'], reviewed_entry, original_stamp)
@@ -1330,16 +1329,19 @@ class WebCommandService:
                 raise WebCommandError('A valid signed MARKET preview and entry band are required. Nothing was saved.') from exc
             market_confirmation_quote, remaining = await resolve_web_venue_quote(
                 getattr(creation_service, 'price_service', None), getattr(creation_service, 'alert_service', None),
-                symbol, market, cached_only=True)
-            if not remaining or not lower < market_confirmation_quote.price < upper:
-                raise WebMarketReviewChanged('Fresh venue price is unavailable or outside the approved band. Re-preview. Nothing was saved.')
+                symbol, market, cached_only=False)
+            if not remaining:
+                raise WebMarketReviewChanged('لا يوجد سعر سوق موثّق وحديث. حدّث السعر ثم اطلب معاينة؛ لم تُنشأ توصية.')
+            if not price_in_market_review_band(market_confirmation_quote.price, lower, upper):
+                raise WebMarketReviewChanged(market_outside_review_message(reviewed_entry, market_confirmation_quote.price, pct))
             market_confirmation = {
                 'reviewed_entry': reviewed_market_entry,
                 'venue_price': format(market_confirmation_quote.price, 'f'),
                 'delta_from_reviewed_entry': exact_price_delta(market_confirmation_quote.price, reviewed_entry),
                 'venue_observed_at': market_confirmation_quote.observed_at.isoformat(),
+                'market_slippage_pct': pct,
             }
-            canonical.update(asset=symbol, market=market, entry=str(venue_market_quote.price))
+            canonical.update(asset=symbol, market=market, entry=str(market_confirmation_quote.price))
             # A wire entry still identifies an old client's request, but never supplies entry evidence.
             recommendation = {**recommendation, 'market': market, 'entry': Decimal('0')}
 

@@ -38,7 +38,7 @@ from capitalguard.application.services.telegram_market_entry import (
 from capitalguard.domain.protection_policy import ProtectionPolicyError
 from .ui_texts import build_review_text_with_price
 from .keyboards import (
-    main_creation_keyboard, asset_choice_keyboard, side_market_keyboard, VISUAL_CREATOR_ENTRY_TEXT,
+    main_creation_keyboard, market_composer_button, asset_choice_keyboard, side_market_keyboard, VISUAL_CREATOR_ENTRY_TEXT, LEGACY_VISUAL_CREATOR_ENTRY_TEXT,
     market_choice_keyboard, order_type_keyboard, review_final_keyboard,
     build_channel_picker_keyboard, CallbackBuilder, CallbackNamespace, CallbackAction,
     ButtonTexts
@@ -59,7 +59,7 @@ from capitalguard.infrastructure.db.models import Recommendation, UserType as Us
 from capitalguard.config import settings
 from capitalguard.application.services.web_command_service import (WebCommandError, WebCommandService, WebConfirmationPending,
     WebMarketPreviewAlreadyUsed, WebMarketReviewChanged)
-from capitalguard.domain.preview_binding import PreviewBindingError, bind_analyst_preview
+from capitalguard.domain.preview_binding import PreviewBindingError, bind_analyst_preview, market_slippage_pct, MARKET_SLIPPAGE_INPUT_ERROR
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 
@@ -84,9 +84,9 @@ _SAFE_USER_ERROR_PATTERNS = (
 )
 _GENERIC_USER_ERROR = "The operation failed. Please try again."
 
-_MARKET_LIMIT_ALTERNATIVE = 'يتطلب MARKET سعر مكان موثقًا داخل النطاق. للدخول الذي تكتبه بنفسك اختر LIMIT المعلن؛ يبقى معلقًا حتى يبلغه السعر.'
+_MARKET_LIMIT_ALTERNATIVE = 'السوق: يسجّل السعر الموثّق عند التأكيد داخل الانزلاق المسموح. حدّد LIMIT إذا أردت كتابة سعر دخول؛ تبقى التوصية معلّقة حتى يبلغه السعر.'
 _MARKET_QUOTE_UNAVAILABLE = 'سعر المكان غير متاح أو متقادم. ' + _MARKET_LIMIT_ALTERNATIVE
-_MARKET_INPUT_REQUIRED = 'أدخل وقف الخسارة وحدّي النطاق ثم الأهداف. ' + _MARKET_LIMIT_ALTERNATIVE
+_MARKET_INPUT_REQUIRED = 'أدخل وقف الخسارة ثم هدفاً واحداً على الأقل، مثال 95 110@100. الانزلاق 0.10% افتراضياً، ويُعدّل من النموذج.'
 _SAFE_PRICES_ERRORS = frozenset({
     _MARKET_LIMIT_ALTERNATIVE,
     _MARKET_INPUT_REQUIRED,
@@ -418,8 +418,7 @@ async def method_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE, db_s
     if choice == "text":
         prompt = (
             "📝 <b>إنشاء توصية من نص</b>\n\n"
-            "أرسل أو الصق نص التوصية (مثال: تحليل قناة أو توصية مكتوبة). "
-            "سيقرأه النظام ويعرض <b>معاينة قابلة للتعديل</b> — لن يُنشر شيء قبل اعتمادك."
+            "لإنشاء توصية جديدة الآن، أرسل النص. ستحصل على معاينة قابلة للتعديل وتختار القنوات قبل الاعتماد والنشر."
         )
         await safe_edit_message(query, text=prompt)
         return AWAIT_SIGNAL_TEXT
@@ -449,9 +448,9 @@ async def received_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 @uow_transaction
 @require_active_user
+@require_analyst_user
 async def received_signal_text(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs) -> int:
-    """FLOW B: the pasted signal text inside the creation conversation — one verified read, then the
-    editable preview. Nothing is published without approval."""
+    """Private explicit authoring, shared by owner and assigned analysts."""
     from capitalguard.interfaces.telegram import text_signal_handler as tsh
     if await handle_timeout(update, context, CONVERSATION_TIMEOUT_CREATION, LAST_ACTIVITY_KEY_CREATION, clean_creation_state):
         return ConversationHandler.END
@@ -459,8 +458,7 @@ async def received_signal_text(update: Update, context: ContextTypes.DEFAULT_TYP
     raw_text = (update.message.text or "").strip()
     preview = await tsh.build_preview_from_text(raw_text, db_user.id, update.message.message_id, update.message.date)
     if preview is None:
-        await update.message.reply_text("⚠️ تعذّرت قراءة النص كتوصية. أعد الإرسال بصيغة أوضح، أو /cancel للخروج.")
-        return AWAIT_SIGNAL_TEXT
+        preview = tsh.new_preview_state(raw_text, {}, update.message.message_id, update.message.date)
     await tsh.send_creation_preview(update.message, context, preview)
     return AWAIT_SIGNAL_TEXT
 
@@ -597,30 +595,26 @@ async def type_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
     draft['order_type'] = order_type
     draft.pop(_MARKET_REVIEW_KEY, None)
 
-    # ✅ UX ENHANCEMENT: Show live price for ALL order types including MARKET
-    asset = draft.get("asset")
-    market = draft.get("market", "Futures")
-    live_price_str = ""
-    
+    asset = draft.get('asset')
+    market = draft.get('market', 'Futures')
+    if order_type == 'MARKET':
+        visual = market_composer_button(private=getattr(update.effective_chat, 'type', None) == 'private',
+                                        asset=asset, market=market, side=draft.get('side'))
+        if visual:
+            await safe_edit_message(query, text='أدخل الوقف والأهداف. السعر الحي والانزلاق يظهران في نفس النموذج.',
+                                    reply_markup=InlineKeyboardMarkup([[visual]]))
+            return ConversationHandler.END
+        await safe_edit_message(query, text=_MARKET_INPUT_REQUIRED)
+        return AWAITING_PRICES
+    live_price_str = ''
     if asset:
         try:
-            price_service = get_service(context, "price_service", PriceService)
-            live_price = (await price_service.get_cached_price(asset, market, allow_coingecko=False)
-                          if order_type == 'MARKET' else await price_service.get_cached_price(asset, market))
+            live_price = await get_service(context, 'price_service', PriceService).get_cached_price(asset, market)
             if live_price is not None:
-                lp_dec = Decimal(str(live_price))
-                if lp_dec >= 1000:
-                    live_price_str = f"— السعر الحالي: {lp_dec.normalize():f}"
-                else:
-                    live_price_str = f"— السعر الحالي: {lp_dec:.4f}".rstrip('0').rstrip('.')
-        except Exception as e:
-            log.warning("Failed to fetch live price (%s)", type(e).__name__)
-
-    prompt = (
-        "<b>الخطوة 4/4: الأسعار</b>\nأدخل: <code>وقف_الخسارة أدنى_دخول أعلى_دخول الأهداف...</code>\nMARKET يستخدم سعر المكان الموثق فقط. للدخول المكتوب اختر LIMIT."
-        if order_type == 'MARKET'
-        else "<b>الخطوة 4/4: الأسعار</b>\nأدخل: <code>سعر الدخول وقف الخسارة الأهداف...</code>"
-    )
+                live_price_str = f'، السعر الحالي: {Decimal(str(live_price)):f}'
+        except Exception as exc:
+            log.warning('Failed to fetch live price (%s)', type(exc).__name__)
+    prompt = '<b>الأسعار</b>\nأدخل سعر الدخول ثم وقف الخسارة والأهداف.'
 
     # ✅ UX ENHANCEMENT: Always show asset and live price
     asset_display = f"<b>{_h(asset)}</b> " if asset else ""
@@ -640,7 +634,7 @@ def _market_recommendation(draft):
         'asset': draft['asset'], 'market': draft.get('market', 'Futures'), 'side': draft['side'],
         'order_type': 'MARKET', 'entry': Decimal('0'), 'stop_loss': draft['stop_loss'],
         'targets': draft['targets'], 'notes': (draft.get('notes') or '').strip(),
-        'target_channel_ids': set(draft['target_channel_ids']), 'market_entry_band': draft['market_entry_band'],
+        'target_channel_ids': set(draft['target_channel_ids']), 'market_slippage_pct': draft.get('market_slippage_pct'),
         **({'leverage_x': draft['leverage_x']} if draft.get('leverage_x') is not None else {}),
     }
 
@@ -744,8 +738,9 @@ async def _renew_market_review(update, context, exc):
     draft.pop(_MARKET_REVIEW_KEY, None)
     draft.pop('token', None)
     draft.pop('entry', None)
-    await safe_edit_message(update.callback_query,
-        text='لم تُحفظ توصية. انتهت المعاينة أو لم يعد سعر المكان طازجًا داخل النطاق. أعد إدخال الشروط وراجع بطاقة جديدة. ' + _MARKET_LIMIT_ALTERNATIVE)
+    detail = str(exc) if isinstance(exc, WebMarketReviewChanged) and str(exc).startswith('لم تُنشأ توصية: سعر المعاينة ') else (
+        'لم تُحفظ توصية. انتهت المعاينة أو لا يوجد سعر سوق موثّق وحديث. اطلب معاينة جديدة.')
+    await safe_edit_message(update.callback_query, text=detail)
     return AWAITING_PRICES
 
 
@@ -766,12 +761,11 @@ async def prices_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             draft.pop('entry', None)
             if tokens and tokens[0].casefold() in {'يدوي', 'manual'}:
                 raise RecommendationValidationError(_MARKET_LIMIT_ALTERNATIVE)
-            if len(tokens) < 4:
+            if len(tokens) < 2:
                 raise RecommendationValidationError(_MARKET_INPUT_REQUIRED)
-            stop_loss, targets = parse_number(tokens[0]), parse_targets_list(tokens[3:])
-            arabic_numbers = str.maketrans('٠١٢٣٤٥٦٧٨٩٫', '0123456789.')
-            draft.update(stop_loss=stop_loss, targets=targets,
-                         market_entry_band={'min':tokens[1].translate(arabic_numbers),'max':tokens[2].translate(arabic_numbers)})
+            stop_loss = parse_number(tokens[0])
+            draft.update(stop_loss=stop_loss, targets=parse_targets_list(tokens[1:], strict=True),
+                         market_slippage_pct=market_slippage_pct(draft.get('market_slippage_pct')))
         else:
             if len(tokens) < 3: raise ValueError("تنسيق LIMIT/STOP: سعر الدخول، وقف الخسارة، ثم الأهداف...")
             entry, stop_loss = parse_number(tokens[0]), parse_number(tokens[1])
@@ -802,7 +796,7 @@ async def show_review_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
         draft.pop('token', None)
         draft.pop('entry', None)
         actor_id = _market_actor(update)
-        if actor_id is None or 'market_entry_band' not in draft:
+        if actor_id is None or not draft.get('targets') or draft.get('stop_loss') is None:
             await message.reply_text(_MARKET_INPUT_REQUIRED)
             return AWAITING_PRICES
         creation = get_service(context, 'creation_service', CreationService)
@@ -818,12 +812,11 @@ async def show_review_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 card = await creation.preview_recommendation_async(str(actor_id), session, explicit_channel_selection=True, **terms)
             envelope = bind_analyst_preview(settings.API_KEY or settings.TELEGRAM_BOT_TOKEN, actor_id, terms, card)
         except RecommendationValidationError as exc:
-            failures = {
-                'A fresh venue-timed price is required. Refresh the form price.': _MARKET_QUOTE_UNAVAILABLE,
-                'Signed entry must be strictly inside the approved MARKET band.': 'سعر المكان خارج النطاق المدخل. ' + _MARKET_LIMIT_ALTERNATIVE,
-                'The MARKET entry band must be strictly between the stop and first target.': 'يجب أن يكون النطاق كاملاً بين الوقف وأول هدف. ' + _MARKET_LIMIT_ALTERNATIVE,
-            }
-            await message.reply_text(failures.get(str(exc), 'تعذرت المعاينة: تحقق من حدّي النطاق والوقف والأهداف. ' + _MARKET_LIMIT_ALTERNATIVE))
+            message_text = str(exc)
+            safe = ('لا يوجد سعر سوق موثّق وحديث. حدّث السعر ثم اطلب معاينة.',
+                    'نطاق الانزلاق يتجاوز الوقف أو أقرب هدف. عدّل الانزلاق أو مستويات الأسعار.',
+                    MARKET_SLIPPAGE_INPUT_ERROR)
+            await message.reply_text(message_text if message_text in safe else 'تعذرت المعاينة. راجع وقف الخسارة والأهداف والانزلاق.')
             return AWAITING_PRICES
         except (PreviewBindingError, KeyError, ValueError):
             await message.reply_text('تعذّر توقيع المعاينة. لم تُحفظ توصية. ' + _MARKET_LIMIT_ALTERNATIVE)
@@ -1545,7 +1538,7 @@ def register_conversation_handlers(app: Application):
     creation_conv = ConversationHandler(
         entry_points=[
             CommandHandler("newrec", newrec_entrypoint),
-            MessageHandler(filters.ChatType.PRIVATE & filters.Text([VISUAL_CREATOR_ENTRY_TEXT]), newrec_entrypoint),
+            MessageHandler(filters.ChatType.PRIVATE & filters.Text([VISUAL_CREATOR_ENTRY_TEXT, LEGACY_VISUAL_CREATOR_ENTRY_TEXT]), newrec_entrypoint),
             CommandHandler("rec", start_text_input_entrypoint),
             CommandHandler("editor", start_text_input_entrypoint),
             CallbackQueryHandler(text_signal_approve_entry, pattern="^txtrec:ok:"),
@@ -1564,7 +1557,7 @@ def register_conversation_handlers(app: Application):
             AWAITING_TYPE: [CallbackQueryHandler(type_handler, pattern="^type_")],
             AWAITING_PRICES: [MessageHandler(filters.TEXT & ~filters.COMMAND, prices_handler)],
             AWAIT_SIGNAL_TEXT: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND & ~filters.REPLY, received_signal_text),
+                MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND & ~filters.REPLY & ~filters.FORWARDED, received_signal_text),
                 CallbackQueryHandler(text_signal_approve_entry, pattern="^txtrec:ok:"),
             ],
             AWAITING_REVIEW: [CallbackQueryHandler(review_handler, pattern=f"^{CallbackNamespace.RECOMMENDATION.value}:")],

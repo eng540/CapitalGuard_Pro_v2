@@ -10,16 +10,19 @@ const messages = {
 type ConfirmReason = keyof typeof messages;
 
 export class CoreAnalystConfirmRejected extends Error {
-  private constructor(readonly reason: ConfirmReason) {
-    super(messages[reason]);
+  private constructor(readonly reason: ConfirmReason, detail?: string) {
+    super(detail ?? messages[reason]);
   }
 
   static fromResponse(raw: unknown): CoreAnalystConfirmRejected | undefined {
     if (!raw || typeof raw !== "object") return;
-    const envelope = raw as { ok?: unknown; error?: { code?: unknown } };
+    const envelope = raw as { ok?: unknown; error?: { code?: unknown; message?: unknown } };
     const code = envelope.error?.code;
     if (envelope.ok === false && typeof code === "string" && Object.hasOwn(messages, code)) {
-      return new CoreAnalystConfirmRejected(code as ConfirmReason);
+      const detail = envelope.error?.message;
+      const safeSlippage = code === 'MARKET_REVIEW_CHANGED' && typeof detail === 'string' &&
+        /^لم تُنشأ توصية: سعر المعاينة [0-9]+(?:\.[0-9]+)?، السعر الحالي [0-9]+(?:\.[0-9]+)?، الانزلاق المسموح [0-9]+(?:\.[0-9]+)?%\. السعر خارج النطاق\. اطلب معاينة جديدة\.$/.test(detail);
+      return new CoreAnalystConfirmRejected(code as ConfirmReason, safeSlippage ? detail : undefined);
     }
   }
 }
