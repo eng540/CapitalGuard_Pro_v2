@@ -359,3 +359,28 @@ async def test_reconciliation_transport_requires_exact_reply_no_standalone_fallb
     ordinary = notifier.bot.send_message.await_args.kwargs
     assert ordinary['reply_to_message_id'] == 20 and ordinary['allow_sending_without_reply'] is True
     assert 'reply_parameters' not in ordinary
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('tracking_kind', [None, 'PERSONAL', 'WATCH'])
+async def test_ordered_spot_will_not_backdate_any_linked_follower_cohort(registry, tracking_kind):
+    from capitalguard.infrastructure.db.models import UserTrade, UserTradeStatus
+
+    env = _Env(registry, 'LONG', S.ACTIVE, '100', '90', TP2, True, market='Spot', created_active=True)
+    _eligible(env)
+    row = env.rec()
+    follower = UserTrade(user_id=row.analyst_id, source_recommendation_id=row.id, asset='BTCUSDT',
+                         side='LONG', entry=D(100), stop_loss=D(90), targets=TP2,
+                         status=UserTradeStatus.WATCHLIST if tracking_kind == 'WATCH' else UserTradeStatus.ACTIVATED,
+                         source_type='TRACKED_RECOMMENDATION', tracking_kind=tracking_kind, market='Spot')
+    env.s.add(follower)
+    env.s.commit()
+    original = follower.status
+    svc = StaleRecommendationClosureService(env.life, MagicMock())
+    inputs = Archive([100, 89])
+    reviewed = await svc.ordered_spot(env.rec_id, end=END, provider=inputs)
+    applied = await svc.ordered_spot(env.rec_id, end=END, apply_key=reviewed['proof_key'], provider=inputs)
+    assert applied['status'] == 'REFUSED' and applied['reason'] == 'FOLLOWER_TIMELINE_UNPROVEN'
+    env.s.refresh(follower)
+    assert follower.status == original
+    assert env.types() == ['CREATED_ACTIVE', ELIGIBLE] and env.deliveries() == [('CREATE', 'SENT', '')]

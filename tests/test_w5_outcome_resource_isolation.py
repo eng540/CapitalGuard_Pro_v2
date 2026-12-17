@@ -30,7 +30,8 @@ def app(monkeypatch):
     instance.state.runtime_status = "ready"
     instance.state.degraded_tasks = set()
     instance.state.services = {"alert_service": SimpleNamespace(is_running=lambda: True, last_tick_age_seconds=lambda: 0,
-                                                                 degraded_symbols=list, symbol_tick_ages=dict)}
+                                                                 degraded_symbols=list, symbol_tick_ages=dict,
+                                                                 scalar_spot_trigger_count=lambda: 0)}
     monkeypatch.setattr(main, "app", instance)
     return instance
 
@@ -41,7 +42,10 @@ AUTH = {"Authorization": "Bearer fixture-key"}
 
 
 @pytest.mark.asyncio
-async def test_saturating_outcome_cannot_starve_real_health_or_readiness(app, monkeypatch):
+@pytest.mark.parametrize('coverage_known', [True, False], ids=['healthy_empty_coverage', 'unknown_coverage'])
+async def test_saturating_outcome_cannot_starve_real_health_or_readiness(app, monkeypatch, coverage_known):
+    if not coverage_known:
+        monkeypatch.delattr(app.state.services['alert_service'], 'scalar_spot_trigger_count')
     release, four_entered, default_lane_full = Event(), Event(), Event()
     lock = Lock()
     opened = closed = active = peak = 0
@@ -94,8 +98,14 @@ async def test_saturating_outcome_cannot_starve_real_health_or_readiness(app, mo
                     break
                 await asyncio.sleep(0.01)
             probes = await asyncio.wait_for(asyncio.gather(client.get("/health"), client.get("/ready")), 0.8)
-            assert [probe.status_code for probe in probes] == [200, 200]
-            assert probes[1].json()["build_commit"] == "outcome-isolation-fixture"
+            if coverage_known:
+                assert [probe.status_code for probe in probes] == [200, 200]
+                assert probes[1].json()["build_commit"] == "outcome-isolation-fixture"
+            else:
+                assert [probe.status_code for probe in probes] == [200, 503]
+                details = probes[1].json()["detail"]
+                assert details["build_commit"] == "outcome-isolation-fixture"
+                assert details["checks"]["alert_scalar_spot_degradation"] == "COVERAGE_UNVERIFIABLE"
             assert not release.is_set() and peak == 4
         finally:
             release.set()

@@ -983,12 +983,16 @@ class LifecycleService:
         start, terms, origin = proof
         if terms['market'] != 'Spot' or not replay.effects:
             return {'status': 'REFUSED', 'reason': 'ORDERED_SPOT_SCALAR_ONLY'}
-        if session.query(UserTrade.id).filter(
-            UserTrade.source_recommendation_id == rec_id,
-            UserTrade.status.notin_((UserTradeStatusEnum.CLOSED, UserTradeStatusEnum.CANCELLED)),
-        ).with_for_update().first() is not None:
-            # Do not backdate a separate follower's position through a gap.
-            return {'status': 'REFUSED', 'reason': 'FOLLOWER_TIMELINE_UNPROVEN'}
+        # Refuse either linked population separately. A personal position and
+        # a WATCH monitor have different ownership rules; neither timeline may
+        # be backdated merely because the source recommendation was repaired.
+        for personal in (True, False):
+            if session.query(UserTrade.id).filter(
+                UserTrade.source_recommendation_id == rec_id,
+                UserTrade.is_personal.is_(personal),
+                UserTrade.status.notin_((UserTradeStatusEnum.CLOSED, UserTradeStatusEnum.CANCELLED)),
+            ).with_for_update().first() is not None:
+                return {'status': 'REFUSED', 'reason': 'FOLLOWER_TIMELINE_UNPROVEN'}
         destinations = self.ordered_spot_published_destinations(session, rec.id)
         if destinations != reviewed_destinations:
             return {'status': 'REFUSED', 'reason': 'CHANNEL_BINDING_CHANGED_UNDER_LOCK'}
