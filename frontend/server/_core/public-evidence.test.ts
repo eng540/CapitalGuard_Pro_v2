@@ -40,6 +40,8 @@ describe("public evidence documents", () => {
     expect(anonymous).toContain('lang="ar" dir="rtl"');
     expect(anonymous).toContain("عدد الحالات المغلقة ذات النتيجة المقاسة");
     expect(anonymous).toContain("لا يدخل في المقام أو في R");
+    expect(anonymous).toContain("لا يتوفر مرجع لقطة منشورة يمكن التحقق منه الآن");
+    expect(anonymous).not.toMatch(/[a-f0-9]{64}/);
     expect(anonymous).not.toMatch(/\/api\/trpc|TelegramWebApp|arbitrary=private/);
     expect((await fetch(`${base}/portfolio`)).status).toBe(401);
   });
@@ -144,6 +146,17 @@ it('downloads exact scoped UTC snapshot only with separately released matching d
   try {
     await writeFile(path, artifact);
     const base = await start({CAPITALGUARD_DAILY_ARCHIVE_DIR:dir, CAPITALGUARD_DAILY_ARCHIVE_RELEASES:JSON.stringify({[day]:expected})});
+    const method = await fetch(`${base}/methodology`, {headers:{cookie:"arbitrary=private"}});
+    const methodHtml = await method.text();
+    expect(method.status).toBe(200);
+    expect(method.headers.get("set-cookie")).toBeNull();
+    expect(method.headers.get("cache-control")).toBe("no-store");
+    expect(methodHtml).toContain("مرجع بصمة الأرشيف المنشور");
+    expect(methodHtml).toContain(expected);
+    expect(methodHtml).toContain(`/archive/${day}`);
+    expect(methodHtml).toContain(`/archive/verify?day=${day}`);
+    expect(methodHtml).toContain("اللقطة غير موقّعة وغير مثبتة خارجياً");
+    expect(methodHtml).not.toMatch(/capitalguard_daily_snapshot|arbitrary=private|<script|snapshot\.json/);
     const listing = await fetch(`${base}/archive/${day}`);
     expect(listing.status).toBe(200);
     const html = await listing.text();
@@ -176,6 +189,11 @@ it('downloads exact scoped UTC snapshot only with separately released matching d
     expect(verifier.result.textContent).toContain('الملف لا يطابق البصمة');
     expect(verifier.result.dataset.state).toBe("mismatch");
     await writeFile(path, changed);
+    const tampered = await fetch(`${base}/methodology`);
+    expect(tampered.headers.get("cache-control")).toBe("no-store");
+    const tamperedHtml = await tampered.text();
+    expect(tamperedHtml).toContain("لا يتوفر مرجع لقطة منشورة يمكن التحقق منه الآن");
+    expect(tamperedHtml).not.toContain(expected);
     for (const view of [day, `${day}/snapshot.json`, `verify?day=${day}`]) {
       const denied = await fetch(`${base}/archive/${view}`);
       expect(denied.status).toBe(404);
@@ -195,11 +213,13 @@ it('does not publish a staged file by presence, and fails closed on a wrong-day 
     await writeFile(join(dir, `${day}.json`), staged);
     const hidden = await start({CAPITALGUARD_DAILY_ARCHIVE_DIR:dir});
     expect((await fetch(`${hidden}/archive/${day}/snapshot.json`)).status).toBe(404);
+    expect(await (await fetch(`${hidden}/methodology`)).text()).not.toContain(hash);
     const old = server!;
     server = undefined;
     await new Promise<void>(resolve => old.close(() => resolve()));
     const wrong = await start({CAPITALGUARD_DAILY_ARCHIVE_DIR:dir, CAPITALGUARD_DAILY_ARCHIVE_RELEASES:JSON.stringify({[day]:hash})});
     expect((await fetch(`${wrong}/archive/${day}/snapshot.json`)).status).toBe(404);
+    expect(await (await fetch(`${wrong}/methodology`)).text()).not.toContain(hash);
   } finally { await rm(dir, {recursive:true, force:true}); }
 });
 

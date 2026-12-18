@@ -33,6 +33,9 @@ const methodology = `<section class="hero"><p class="tag">منهجية القي�
 <article><h2>الحصص والنتائج</h2><p>النتائج الجزئية تظهر بحصصها. يُوزن عائد السعر بالحصص المثبتة، ولا تُنسب نتيجة للباقي من دون دليل. العائد السعري ليس عائد رأس مال ولا يتضمن الرسوم أو تنفيذ صفقة ما لم يُذكر خلاف ذلك بدليل مستقل.</p></article>
 <article><h2>النطاق العام</h2><p>تُعرض المواد المأذون بنشرها فقط. غياب الدليل أو التغطية ليس صفراً، والملف الخاص لا يصبح عاماً لأنه يحمل معرّفاً.</p></article>
 <article><h2>بصمة الأرشيف</h2><p>تطابق البصمة يعني أن البايتات لم تتغير قياساً إلى المرجع المستقل الذي اخترته. لا يثبت وحده اكتمال السجل، أو صحة الادعاءات، أو زمن نشره.</p><a href="/archive/verify">افتح أداة التحقق</a></article></section>`;
+const methodologyArchive = (day?: string, hash?: string) => `<section aria-labelledby="methodology-archive" class="status" style="margin-top:1rem"><h2 id="methodology-archive">مرجع بصمة الأرشيف المنشور</h2>${day && hash
+  ? `<p>يوم الأرشيف: <bdi>${day}</bdi> (UTC). بصمة <bdi>SHA-256</bdi> من سجل النشر المنفصل عن الملف: <bdi dir="ltr" style="display:block;margin-top:.45rem;text-align:left;font: .8rem/1.5 monospace;word-break:break-all">${hash}</bdi></p><p>اللقطة غير موقّعة وغير مثبتة خارجياً. تطابق البصمة يثبت مطابقة بايتات الملف لهذا المرجع فقط.</p><a href="/archive/${day}">تفاصيل هذه اللقطة</a> · <a href="/archive/verify?day=${day}">تحقق محلياً من البصمة</a>`
+  : `<p>غير متاح: لا يتوفر مرجع لقطة منشورة يمكن التحقق منه الآن. لا يدل ذلك على عينة فارغة أو نتيجة صفرية.</p><a href="/archive/verify">قارن ملفاً بمرجع مستقل</a>`}</section>`;
 const archive = `<section class="hero"><p class="tag">الأرشيف · تحقق مستقل</p><h1>قارن بصمة ملف</h1><p class="muted">التحقق هنا من بايتات ملفك، دون حساب أو رفع للملف. قارنها ببصمة حصلت عليها من سجل مستقل، لا من الملف نفسه.</p></section><p class="status">لم تُدرج في هذه الصفحة بعد لقطة يومية منشورة ذات بصمة مثبتة خارجياً. مطابقة ملف محلي ليست إثبات نشر أو توقيع.</p>
 <form id="verify" class="cg-evidence-form">${evidenceField({id:"artifact",type:"file"}, "ملف الأرشيف (حتى 8 ميبيبايت)")}${evidenceField({id:"expected",type:"digest"}, "بصمة SHA-256 من المرجع المستقل")}${evidenceSubmit("قارن البصمة")}${evidenceResult()}</form>
 <noscript><p>إذا لم يكن JavaScript متاحاً، احسب بصمة الملف بأداة SHA-256 محلية وقارنها بالمرجع المستقل.</p></noscript>`;
@@ -116,7 +119,13 @@ export function registerPublicEvidence(app: Express, env = process.env, privacyA
   const latest = Array.from(releases.keys()).sort().at(-1);
   const read = (day: string) => readReleasedSnapshot(dir, day, releases.get(day));
   const query = (req: Request) => new URLSearchParams(req.originalUrl.split('?', 2)[1] || '');
-  app.get('/methodology', (_req, res) => htmlResponse(res, page("منهجية القياس", "سوق السعر، توقيت العبور، المقام والاستبعادات وكيف نقرأ نتائج التوصيات.", methodology + (privacyAvailable ? '<p><a href="/privacy">سياسة الخصوصية</a></p>' : ""))));
+  app.get('/methodology', async (_req, res) => {
+    const snapshot = latest ? await read(latest) : null;
+    const reference = snapshot ? methodologyArchive(latest, snapshot.hash) : methodologyArchive();
+    const privacy = privacyAvailable ? '<p><a href="/privacy">سياسة الخصوصية</a></p>' : "";
+    return htmlResponse(res, page("منهجية القياس", "سوق السعر، توقيت العبور، المقام والاستبعادات وكيف نقرأ نتائج التوصيات.",
+      methodology + reference + privacy), {published: !!latest});
+  });
   app.get('/archive/verify', async (req, res) => {
     const params = query(req);
     const day = params.get('day');
