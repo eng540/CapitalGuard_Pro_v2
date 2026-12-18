@@ -32,6 +32,7 @@ vi.mock("@/lib/trpc", () => ({
 }));
 
 import Recommendations from "./Recommendations";
+import { recordedPriceLevelsCopy as copy } from "@shared/arabic-user-copy.generated";
 
 const activeItem = {
   entity_type: "USER_TRADE",
@@ -115,6 +116,22 @@ describe("UserTrade close surface", () => {
     expect(screen.getByText("جارٍ تحميل تفاصيل السجل المطلوب…")).toBeTruthy();
     expect(screen.queryByText("وقف الخسارة الحالي")).toBeNull();
     expect(screen.queryByText("طلب إغلاق يدوي كامل")).toBeNull();
+  });
+
+  it("shows saved prices only from the authorized detail response", () => {
+    detailState = { ...detailState, data: { ...(detailState.data as object), item: { ...activeItem, targets: [{ price: "76543.001" }] } } };
+    render(<Recommendations />);
+    expect(screen.queryByText(copy.heading)).toBeNull();
+    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    expect(screen.getByText(copy.heading)).toBeTruthy();
+    expect(screen.getAllByText("76543.001").some(el => el.closest("dd"))).toBe(true);
+  });
+
+  it("does not fall back to list prices when Core rejects the detail", () => {
+    detailState = { isLoading: false, isError: true, refetch: vi.fn() };
+    render(<Recommendations />);
+    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    expect(screen.queryByText(copy.heading)).toBeNull();
   });
 
   it("requires explicit confirmation before close and sends only public_ref with an idempotency key", () => {
