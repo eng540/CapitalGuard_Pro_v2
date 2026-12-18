@@ -26,7 +26,7 @@ function ActiveRecord() {
 }
 
 beforeEach(() => vi.resetAllMocks());
-afterEach(() => { cleanup(); delete window.Telegram; });
+afterEach(() => { cleanup(); vi.useRealTimers(); delete window.Telegram; });
 
 describe("Telegram launch status", () => {
   it.each([undefined, "", "  "])("does not open a workspace or offer retry without launch data (%s)", initData => {
@@ -96,4 +96,62 @@ it("does not display a slower old-account response before the new launch can be 
   await screen.findByText("private-telegram:202");
   expect(screen.queryByText("private-telegram:101")).toBeNull();
   expect(refreshAccount).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  { role: "admin", id: 41001, bridgeAtMount: false },
+  { role: "analyst", id: 41002, bridgeAtMount: true },
+])("checks late SDK proof for the $role without requiring another focus event", async ({role, id, bridgeAtMount}) => {
+  const account = { openId: `telegram:${id}`, role, canCreateRecommendation: true };
+  if (bridgeAtMount) window.Telegram = { WebApp: { ...sdk, initData: "" } };
+  sendLogin.mockResolvedValueOnce(account);
+  refreshAccount.mockResolvedValueOnce(account);
+  viewBridge(undefined, <ActiveRecord />);
+  await act(async () => {});
+  expect(sendLogin).not.toHaveBeenCalled();
+  const proof = `synthetic-ready-${role}`;
+  window.Telegram = { WebApp: { ...sdk, initData: proof } };
+  await screen.findByText(`private-${account.openId}`);
+  expect(sendLogin).toHaveBeenCalledOnce();
+  expect(sendLogin).toHaveBeenCalledWith({initData: proof});
+  expect(refreshAccount).toHaveBeenCalledOnce();
+});
+
+
+function LaunchStage() {
+  const gate = useTelegramLaunchGate();
+  return <>{gate.state === "missing" && <button onClick={gate.recheck}>Check launch</button>}
+    <p>{gate.state}{"stage" in gate && `:${gate.stage}`}</p></>;
+}
+
+it("uses a bounded SDK-only wait; an unsigned user object cannot start authentication", async () => {
+  vi.useFakeTimers();
+  window.Telegram = { WebApp: { ...sdk, initData: "", initDataUnsafe: { user: { id: 41100 } } } };
+  viewBridge(undefined, <LaunchStage/>);
+  await act(async () => { await vi.advanceTimersByTimeAsync(2200); });
+  expect(screen.getByText("missing")).toBeTruthy();
+  expect(sendLogin).not.toHaveBeenCalled();
+  expect(refreshAccount).not.toHaveBeenCalled();
+  expect(vi.getTimerCount()).toBe(0);
+  const account = { openId: "telegram:41002", role: "analyst" };
+  sendLogin.mockResolvedValueOnce(account);
+  refreshAccount.mockResolvedValueOnce(account);
+  window.Telegram.WebApp!.initData = "synthetic-sdk-proof-after-window";
+  fireEvent.click(screen.getByRole("button", {name:"Check launch"}));
+  await act(async () => {});
+  expect(screen.getByText("verified")).toBeTruthy();
+  expect(sendLogin).toHaveBeenCalledOnce();
+});
+
+it("separates verifier refusal from the follow-up session and role check", async () => {
+  window.Telegram = { WebApp: {...sdk, initData: "synthetic-stage-proof"} };
+  sendLogin.mockRejectedValueOnce(new Error("internal-fixture-refusal"));
+  viewBridge(undefined, <LaunchStage/>);
+  expect(await screen.findByText("failed:verification")).toBeTruthy();
+  expect(refreshAccount).not.toHaveBeenCalled();
+  sendLogin.mockResolvedValueOnce({openId:"telegram:41002", role:"analyst"});
+  refreshAccount.mockResolvedValueOnce({openId:"telegram:41001", role:"admin"});
+  fireEvent.click(screen.getByRole("button", {name: new RegExp(failure)}));
+  expect(await screen.findByText("failed:session")).toBeTruthy();
+  expect(screen.queryByText(/internal-fixture-refusal/)).toBeNull();
 });
