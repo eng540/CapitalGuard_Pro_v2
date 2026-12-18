@@ -161,6 +161,12 @@ def with_retry(
     return call
 
 
+async def read_verified_historical_text(local, raw_text, ai_call, *, deadline_seconds):
+    """Share the verified reader and its quota semaphore across background historical reads."""
+    async with _semaphore():
+        return await route_text_ai_first_verified(local, raw_text, ai_call, deadline_seconds=deadline_seconds)
+
+
 async def run_shadow(
     local: Any,
     raw_text: str,
@@ -184,10 +190,9 @@ async def run_shadow(
         return reply
 
     try:
-        async with _semaphore():
-            decision, unread = await route_text_ai_first_verified(
-                local, raw_text, with_retry(capturing, retry_delays), deadline_seconds=deadline_seconds
-            )
+        decision, unread = await read_verified_historical_text(
+            local, raw_text, with_retry(capturing, retry_delays), deadline_seconds=deadline_seconds
+        )
         record = build_routing_record(
             decision, raw_text=raw_text, local_data=getattr(local, "data", None) or {}, model_info=model_info or None
         )

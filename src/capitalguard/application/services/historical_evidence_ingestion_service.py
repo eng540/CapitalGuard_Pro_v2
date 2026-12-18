@@ -14,6 +14,7 @@ from capitalguard.infrastructure.db.models import (
 )
 from capitalguard.infrastructure.db.repository import ParsingRepository
 
+from .channel_audit_scope import PUBLIC_PREVIEW_BATCH_STATUS, PUBLIC_PREVIEW_POLICY, PUBLIC_PREVIEW_SOURCE
 from .historical_ai_routing_record import has_usable_read
 from .historical_parser_service import HistoricalParserService
 from .historical_signal_service import HistoricalSignalService, HistoricalSignalValidationError
@@ -143,6 +144,34 @@ class HistoricalEvidenceIngestionService:
             "source_trust": "CANONICAL" if canonical_source else "UNVERIFIED_FORWARD",
         }
         self._ensure_replayable_signal(session, receipt=receipt)
+        session.flush()
+        return evidence
+
+    def ingest_public_audit_receipt(self, session: Session, *, batch: HistoricalImportBatch,
+                                    receipt: HistoricalForwardReceipt, revision: HistoricalMessageRevision):
+        """Store a public snapshot as unverified and actor-isolated, never as a Telegram forward."""
+        metadata = receipt.metadata_json or {}
+        if (batch.source_kind != PUBLIC_PREVIEW_SOURCE or batch.status != PUBLIC_PREVIEW_BATCH_STATUS
+                or ((batch.metadata_json or {}).get("channel_audit") or {}).get("phase") != "PROCESSING"
+                or not batch.requested_by_user_id or receipt.batch_id != batch.id
+                or receipt.forwarding_user_id != batch.requested_by_user_id or revision.receipt_id != receipt.id
+                or receipt.source_origin_type != "PUBLIC_PREVIEW" or receipt.source_chat_id is not None
+                or receipt.source_message_timestamp is None or receipt.source_message_id is None
+                or metadata.get("source_verification") != "PUBLIC_PREVIEW_UNVERIFIED"
+                or metadata.get("audit_edit_marker") or metadata.get("audit_repost")
+                or receipt.validation_status != "STAGED" or not has_usable_read(metadata, receipt.raw_text or "")):
+            raise HistoricalEvidenceIngestionError("Public audit snapshot lacks complete scope and reading evidence")
+        evidence = self.signal_service.ingest_evidence(
+            session, batch_id=batch.id, source_kind=PUBLIC_PREVIEW_SOURCE,
+            message_timestamp=receipt.source_message_timestamp, raw_text=receipt.raw_text,
+            telegram_message_id=receipt.source_message_id, source_uri=metadata["source_uri"],
+            public_preview_receipt_id=receipt.id,
+            metadata={"receipt_id": receipt.id, "policy_version": PUBLIC_PREVIEW_POLICY,
+                      "source_trust": "UNVERIFIED_PUBLIC_PREVIEW", "ownership_verified": False},
+        )
+        revision.evidence_id = evidence.id
+        receipt.evidence_id = evidence.id
+        receipt.validation_status = "INGESTED"
         session.flush()
         return evidence
 

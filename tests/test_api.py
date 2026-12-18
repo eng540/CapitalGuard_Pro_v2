@@ -310,6 +310,38 @@ def test_additional_read_models_require_the_core_service_key(client: TestClient,
     assert client.get("/api/webapp/read-models/trader/123456/historical").status_code == 401
 
 
+
+@pytest.mark.parametrize("flag, enabled", [(None, False), ("0", False), ("1", True)])
+def test_existing_historical_read_announces_the_same_channel_audit_gate(client, monkeypatch, flag, enabled):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from capitalguard.config import settings
+    from capitalguard.interfaces.api.routers import channel_audit, webapp
+
+    if flag is None:
+        monkeypatch.delenv("CHANNEL_AUDIT_ENABLED", raising=False)
+    else:
+        monkeypatch.setenv("CHANNEL_AUDIT_ENABLED", flag)
+    monkeypatch.setattr(settings, "API_KEY", "test-service-key")
+    monkeypatch.setattr(webapp, "session_scope", lambda: nullcontext(object()))
+    monkeypatch.setattr(webapp, "_require_workspace_actor", lambda *_args, **_kwargs: SimpleNamespace(id=42))
+    monkeypatch.setattr(webapp.HistoricalSignalQueryService, "search", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(channel_audit, "_require_workspace_actor", lambda *_args, **_kwargs: SimpleNamespace(id=42))
+    monkeypatch.setattr(channel_audit, "public_audit_status", lambda *_args, **_kwargs: None)
+
+    def read_scope():
+        assert enabled, "disabled endpoint must refuse before opening a session"
+        return nullcontext(object())
+
+    monkeypatch.setattr(channel_audit, "independent_read_session", read_scope)
+    headers = {"Authorization": "Bearer test-service-key"}
+    existing = client.get("/api/webapp/read-models/trader/123456/historical", headers=headers)
+    dedicated = client.get("/api/webapp/historical/channel-audit/public", params={"actor_telegram_id": 123456}, headers=headers)
+    assert existing.status_code == 200 and existing.json()["channel_audit_enabled"] is enabled
+    assert dedicated.status_code == (200 if enabled else 503)
+    assert dedicated.json() == ({"audit": None} if enabled else {"detail": "CHANNEL_AUDIT_DISABLED"})
+
 def test_analyst_publication_status_requires_the_core_service_key(client: TestClient, monkeypatch: pytest.MonkeyPatch):
     from capitalguard.config import settings
 

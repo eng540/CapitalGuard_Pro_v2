@@ -132,8 +132,13 @@ class HistoricalSignalMaterializationService:
         source_timestamp = self._utc(revision.source_timestamp) if revision.source_timestamp is not None else None
         from capitalguard.application.services.claimed_post_time import SOURCE_FORWARD, SOURCE_TEXT, claimed_post_time
         if source_timestamp is not None:
-            # Telegram's original message time is always the simulation start.
-            decision_time, decision_time_source = source_timestamp, SOURCE_FORWARD
+            # Public previews expose a publish label, not an immutable Telegram forward.
+            from .channel_audit_scope import PUBLIC_PREVIEW_SOURCE
+            from capitalguard.infrastructure.db.models import HistoricalSignalEvidence
+            evidence = session.get(HistoricalSignalEvidence, revision.evidence_id)
+            decision_time = source_timestamp
+            decision_time_source = ("PUBLIC_PREVIEW_PUBLISH_LABEL"
+                                    if getattr(evidence, "source_kind", None) == PUBLIC_PREVIEW_SOURCE else SOURCE_FORWARD)
         else:
             claimed_time = claimed_post_time(revision.raw_text, None)
             if claimed_time is None:

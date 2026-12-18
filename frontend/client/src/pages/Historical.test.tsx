@@ -11,6 +11,7 @@ const readDelivery = vi.fn();
 const outcome = vi.fn();
 const retryReplay = vi.fn();
 const correctItem = vi.fn();
+const channelAuditStatusRead = vi.hoisted(() => vi.fn(() => ({ data: { audit: null } })));
 let intakeReportState: Record<string, unknown>;
 const detailRead = vi.fn((_input: {batchId:number}, _options: {enabled:boolean}) => intakeDetailState);
 const reportRead = vi.fn((_input: {batchId:number}, _options: {enabled:boolean}) => intakeReportState);
@@ -24,6 +25,11 @@ vi.mock("@/components/ui/button", () => ({ Button: ({ children, ...props }: Reac
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 vi.mock("@/lib/trpc", () => ({ trpc: { useUtils: () => ({ client: { capitalguard: { analyst: { recommendationPublication: { query: readDelivery } } } } }), auth: { me: { useQuery: () => ({ data: { openId: "fixture-owner" } }) } }, capitalguard: {
   historicalWallet: { useQuery: () => historicalState },
+  channelAudit: {
+    start: { useMutation: () => ({ isPending: false }) },
+    publicStatus: { useQuery: channelAuditStatusRead },
+    forwardList: { useQuery: () => ({}) }, forwardStatus: { useQuery: () => ({}) },
+  },
   historicalIntakeOutcome: { useMutation: () => ({ mutateAsync: outcome }) },
   historicalIntakeList: { useQuery: () => intakeListState },
   historicalIntake: { useMutation: () => ({ isPending: false, mutateAsync: submit }) },
@@ -44,7 +50,7 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
 
   beforeEach(() => {
     submit.mockReset(); readDelivery.mockReset();
-    detailRead.mockClear(); reportRead.mockClear();
+    detailRead.mockClear(); reportRead.mockClear(); channelAuditStatusRead.mockClear();
     retryReplay.mockClear();
     outcome.mockReset();
     outcome.mockResolvedValue({ state: "NOT_VISIBLE" });
@@ -55,6 +61,31 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
     intakeListState = { isLoading: false, isError: false, data: { batches: [] } };
     intakeDetailState = { isLoading: false, isError: false, data: undefined };
     intakeReportState = { isLoading: false, isError: false, data: undefined, refetch: vi.fn() };
+  });
+
+  it("does not mount or query the channel audit until the existing Historical read freshly says enabled", () => {
+    const source = { as_of: "2026-12-18T08:30:00Z", items: [] };
+    historicalState = { isFetchedAfterMount: true, data: { ...source, channel_audit_enabled: false } };
+    const view = render(<Historical />);
+    expect(screen.queryByRole("heading", {name: "تدقيق عينة من قناة Telegram"})).toBeNull();
+    expect(channelAuditStatusRead).not.toHaveBeenCalled();
+    for (const state of [
+      { isFetchedAfterMount: true, data: source },
+      { isFetchedAfterMount: false, data: { ...source, channel_audit_enabled: true } },
+      { isFetchedAfterMount: true, isError: true, data: { ...source, channel_audit_enabled: true } },
+    ]) {
+      historicalState = state;
+      view.rerender(<Historical />);
+      expect(channelAuditStatusRead).not.toHaveBeenCalled();
+    }
+    historicalState = { isFetchedAfterMount: true, data: { ...source, channel_audit_enabled: true } };
+    view.rerender(<Historical />);
+    expect(screen.getByRole("heading", {name: "تدقيق عينة من قناة Telegram"})).toBeTruthy();
+    expect(channelAuditStatusRead).toHaveBeenCalledTimes(1);
+    historicalState = { isFetchedAfterMount: true, data: { ...source, channel_audit_enabled: false } };
+    view.rerender(<Historical />);
+    expect(screen.queryByRole("heading", {name: "تدقيق عينة من قناة Telegram"})).toBeNull();
+    expect(channelAuditStatusRead).toHaveBeenCalledTimes(1);
   });
 
   it("renders an explicit empty state instead of historical fallback data", () => {

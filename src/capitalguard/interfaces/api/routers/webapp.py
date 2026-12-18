@@ -46,6 +46,7 @@ from capitalguard.infrastructure.db.plan_projection import (
     is_scalar_recommendation_projection, scalar_recommendation_projection, scalar_user_trade_projection,
 )
 from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX, is_native_spot_paper_revision
+from capitalguard.application.services.channel_audit_scope import channel_audit_enabled
 from capitalguard.application.services.historical_reputation_service import HistoricalReputationService
 from capitalguard.application.services.historical_signal_query_service import HistoricalSignalQueryService
 from capitalguard.application.services.historical_web_intake_identity import is_historical_web_intake_key
@@ -1150,7 +1151,8 @@ def get_trader_historical_read_model(telegram_id: int, request: Request):
     with session_scope() as session:
         user = _require_workspace_actor(session, telegram_id, audit=True)
         records = HistoricalSignalQueryService().search(session, trader_user_id=user.id, limit=100)
-        return {"ok": True, "as_of": datetime.utcnow().isoformat() + "Z", "items": [_serialize_historical_signal_read_model(signal) for signal in records]}
+        return {"ok": True, "as_of": datetime.utcnow().isoformat() + "Z", "items": [_serialize_historical_signal_read_model(signal) for signal in records],
+                "channel_audit_enabled": channel_audit_enabled()}
 
 
 @router.get("/read-models/private-ledger-summary")

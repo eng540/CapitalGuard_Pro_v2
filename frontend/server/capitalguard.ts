@@ -1,3 +1,4 @@
+import { makeChannelAuditRouter } from "./channel-audit";
 import { chartAsset, chartMarket } from "../shared/recommendation-chart";
 import { coreGetRecommendationChartMarket } from "./core-adapter";
 import { CoreAnalystConfirmRejected } from "./analyst-confirm-rejection";
@@ -182,6 +183,7 @@ export const capitalguardRouter = router({
     idempotencyKey: input.idempotencyKey,
     note: input.note,
   })),
+  channelAudit: makeChannelAuditRouter(telegramIdFromWebSession),
   historicalIntake: analystProcedure.input(z.object({
     idempotencyKey: z.uuid({ error: HISTORICAL_INTAKE_KEY_REQUIRED }),
     sourceKind: z.enum(["TELEGRAM_EXPORT", "MANUAL_ADMIN_IMPORT"]),

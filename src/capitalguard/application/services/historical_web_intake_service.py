@@ -21,6 +21,9 @@ from capitalguard.application.services.historical_signal_service import Historic
 from capitalguard.application.services.parsing_service import ParsingService
 from capitalguard.infrastructure.db.repository import ParsingRepository
 
+from .channel_audit_public_reader import PublicChannelSnapshot
+from .channel_audit_scope import PUBLIC_PREVIEW_BATCH_STATUS, PUBLIC_PREVIEW_MODE, PUBLIC_PREVIEW_SOURCE
+
 
 class HistoricalWebIntakeError(ValueError):
     """Raised when a Web historical intake cannot be staged safely."""
@@ -312,6 +315,20 @@ class HistoricalWebIntakeService:
                 raise HistoricalWebIntakeError("Historical intake operation identity could not be verified") from None
         return result
 
+    def stage_public_audit_snapshot(self, session: Session, *, batch: HistoricalImportBatch,
+                                    snapshot: PublicChannelSnapshot) -> None:
+        """Reuse Web intake staging, without accepting caller-supplied coordinates or source proof."""
+        self.create_batch(
+            session, requested_by_user_id=batch.requested_by_user_id, source_kind=PUBLIC_PREVIEW_SOURCE,
+            input_mode=PUBLIC_PREVIEW_MODE, is_partial=not snapshot.scope_complete,
+            items=[{
+                "item_key": str(post.message_id), "raw_text": post.raw_text,
+                "source_message_id": post.message_id, "source_message_timestamp": post.published_at,
+                "source_origin_type": "PUBLIC_PREVIEW", "source_uri": f"{snapshot.source.canonical_url}/{post.message_id}",
+                "audit_edit_marker": post.edit_marker, "audit_repost": post.is_repost,
+            } for post in snapshot.posts], _audit_batch=batch,
+        )
+
     def create_batch(
         self,
         session: Session,
@@ -322,15 +339,22 @@ class HistoricalWebIntakeService:
         items: list[dict[str, Any]],
         is_partial: bool = False,
         batch_label: str | None = None,
+        _audit_batch: HistoricalImportBatch | None = None,
     ) -> dict[str, Any]:
         source = source_kind.strip().upper()
         mode = input_mode.strip().upper()
-        if source not in self.ALLOWED_SOURCE_KINDS:
+        public_audit = (
+            _audit_batch is not None and source == PUBLIC_PREVIEW_SOURCE and mode == PUBLIC_PREVIEW_MODE
+            and _audit_batch.source_kind == PUBLIC_PREVIEW_SOURCE and _audit_batch.requested_by_user_id == requested_by_user_id
+            and _audit_batch.status == PUBLIC_PREVIEW_BATCH_STATUS and not _audit_batch.total_records
+            and ((_audit_batch.metadata_json or {}).get("channel_audit") or {}).get("phase") == "PROCESSING"
+        )
+        if source not in self.ALLOWED_SOURCE_KINDS and not public_audit:
             # Static text from internal constants only: the caller's raw value is
             # unbounded input and must not be reflected into the API response.
             allowed = ", ".join(sorted(self.ALLOWED_SOURCE_KINDS))
             raise HistoricalWebIntakeError(f"Unsupported Web historical source kind (allowed: {allowed})")
-        if mode not in self.ALLOWED_INPUT_MODES:
+        if mode not in self.ALLOWED_INPUT_MODES and not public_audit:
             allowed = ", ".join(sorted(self.ALLOWED_INPUT_MODES))
             raise HistoricalWebIntakeError(f"Unsupported Web historical input mode (allowed: {allowed})")
         if not requested_by_user_id:
@@ -338,7 +362,7 @@ class HistoricalWebIntakeService:
         if not items or len(items) > self.MAX_ITEMS:
             raise HistoricalWebIntakeError(f"items must contain between 1 and {self.MAX_ITEMS} records")
 
-        batch = self.signal_service.create_import_batch(
+        batch = _audit_batch if public_audit else self.signal_service.create_import_batch(
             session,
             source_kind=source,
             manifest=[],
@@ -380,7 +404,7 @@ class HistoricalWebIntakeService:
                     source_timestamp = datetime.fromisoformat(source_timestamp.replace("Z", "+00:00"))
                 except ValueError:
                     source_timestamp = None
-            source_timestamp = self._utc(source_timestamp)
+            source_timestamp = self._utc(source_timestamp) if source_timestamp is not None or not public_audit else None
             source_origin_type = str(item.get("source_origin_type") or mode).upper()[:40]
             metadata = {
                 "item_order": order,
@@ -393,12 +417,15 @@ class HistoricalWebIntakeService:
                 # F-61: ids in a web payload are typed by the user, so they prove nothing.
                 "source_verification": "UNVERIFIED",
             }
+            if public_audit:
+                metadata.update(source_verification="PUBLIC_PREVIEW_UNVERIFIED", audit_edit_marker=item["audit_edit_marker"],
+                                audit_repost=item["audit_repost"])
             status = "STAGED"
             rejection_reason = None
             if text_too_long:
                 status = "REJECTED"
                 rejection_reason = f"raw_text exceeds {self.MAX_TEXT_LENGTH} characters; item not read"
-            elif content_hash in seen_hashes:
+            elif content_hash in seen_hashes and (not public_audit or raw_text):
                 status = "DUPLICATE"
                 rejection_reason = "Duplicate content within intake batch"
             seen_hashes.add(content_hash)
@@ -429,7 +456,8 @@ class HistoricalWebIntakeService:
 
             try:
                 revision_row = self.message_foundation.record_receipt(session, receipt=receipt)
-                projection = self.semantic_service.materialize_revision(
+                # Public snapshots await the same AI-first, source-checked reader before semantic projection.
+                projection = self._preview_without_source(raw_text) if public_audit else self.semantic_service.materialize_revision(
                     session,
                     revision_id=revision_row.id,
                     image_provenance={
@@ -491,7 +519,7 @@ class HistoricalWebIntakeService:
         batch.manifest_hash = hashlib.sha256(
             json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
-        batch.status = "REVIEW_REQUIRED" if accepted else "REJECTED"
+        batch.status = PUBLIC_PREVIEW_BATCH_STATUS if public_audit else "REVIEW_REQUIRED" if accepted else "REJECTED"
         processed_count = len(receipts)
         changed_count = staged
         result_status = "NO_CHANGE" if changed_count == 0 else "PARTIAL_CHANGE" if rejected else "CHANGED"
@@ -516,7 +544,7 @@ class HistoricalWebIntakeService:
             },
         }
         session.flush()
-        return self._batch_response(session, batch)
+        return {"ok": True} if public_audit else self._batch_response(session, batch)
 
     def _signal_lifecycle_view(self, session: Session, signal: HistoricalSignal, events: list[HistoricalSignalEvent]) -> dict[str, Any]:
         ordered = sorted(events, key=lambda event: (event.event_timestamp, event.id))
@@ -559,7 +587,7 @@ class HistoricalWebIntakeService:
 
     def batch_report(self, session: Session, *, batch_id: int, requested_by_user_id: int) -> dict[str, Any]:
         batch = session.get(HistoricalImportBatch, batch_id)
-        if batch is None or batch.requested_by_user_id != requested_by_user_id:
+        if batch is None or batch.source_kind == PUBLIC_PREVIEW_SOURCE or batch.requested_by_user_id != requested_by_user_id:
             raise HistoricalWebIntakeError("Historical batch not found")
         evidence = session.execute(select(HistoricalSignalEvidence).where(HistoricalSignalEvidence.batch_id == batch_id)).scalars().all()
         evidence_ids = [row.id for row in evidence]
@@ -864,7 +892,8 @@ class HistoricalWebIntakeService:
         safe_limit = max(1, min(int(limit), 100))
         batches = session.execute(
             select(HistoricalImportBatch)
-            .where(HistoricalImportBatch.requested_by_user_id == requested_by_user_id)
+            .where(HistoricalImportBatch.requested_by_user_id == requested_by_user_id,
+                   HistoricalImportBatch.source_kind != PUBLIC_PREVIEW_SOURCE)
             .order_by(HistoricalImportBatch.created_at.desc())
             .limit(safe_limit)
         ).scalars().all()
@@ -877,6 +906,7 @@ class HistoricalWebIntakeService:
         batch = session.execute(select(HistoricalImportBatch).where(
             HistoricalImportBatch.id == batch_id,
             HistoricalImportBatch.requested_by_user_id == requested_by_user_id,
+            HistoricalImportBatch.source_kind != PUBLIC_PREVIEW_SOURCE,
         )).scalar_one_or_none() if requested_by_user_id else None
         if batch is None:
             raise HistoricalWebIntakeError("Historical batch not found")
