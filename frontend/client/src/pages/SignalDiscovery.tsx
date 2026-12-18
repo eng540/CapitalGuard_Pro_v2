@@ -19,10 +19,12 @@ export default function SignalDiscovery() {
     typeof examined === "number" && Number.isSafeInteger(examined) && examined >= 0 &&
     Number.isSafeInteger(coverage.limit) && coverage.limit > 0 && examined <= coverage.limit &&
     Array.isArray(items) && items.length <= examined && signals.data?.window_days === filters.windowDays;
+  const draft = { asset: asset.trim().toUpperCase() || undefined, windowDays: Number(windowDays),
+    minPnlPct: minPnlPct.trim() ? Number(minPnlPct) : undefined };
+  const hasUnappliedFilters = draft.asset !== filters.asset || draft.windowDays !== filters.windowDays || draft.minPnlPct !== filters.minPnlPct;
   const apply = (event: React.FormEvent) => {
     event.preventDefault();
-    setFilters({ asset: asset.trim().toUpperCase() || undefined, windowDays: Number(windowDays),
-      minPnlPct: minPnlPct.trim() ? Number(minPnlPct) : undefined });
+    setFilters(draft);
   };
   const retry = () => { void signals.refetch({cancelRefetch:false}); };
   return <DashboardLayout><main dir="rtl" className="mx-auto max-w-[1280px]">
@@ -36,6 +38,7 @@ export default function SignalDiscovery() {
         <label>الحد الأدنى للعائد السعري (%)<input className="mt-1 w-full rounded-xl border border-white/10 bg-slate-950/60 p-2" value={minPnlPct} onChange={e=>setMinPnlPct(e.target.value)} type="number" step="any"/></label>
         <Button type="submit" className="self-end bg-cyan-400 text-slate-950 hover:bg-cyan-300">تطبيق</Button>
       </div>
+      {hasUnappliedFilters ? <p role="status" className="mt-3 text-sm text-amber-200">لم تُطبَّق تعديلات الفلاتر. اضغط «تطبيق» للقراءة بالقيم الجديدة.</p> : null}
     </form>
     <section aria-label="الإشارات المطابقة" className="mt-6 rounded-3xl border border-white/8 bg-card/70 p-5">
       <SectionTitle title="الإشارات المطابقة" action={ready && signals.data?.as_of && Number.isFinite(Date.parse(signals.data.as_of))
@@ -43,7 +46,14 @@ export default function SignalDiscovery() {
       {signals.isLoading ? <WorkspaceReadState state="loading" message="جارٍ تحميل الإشارات…" className="mt-3"/>
         : unavailable ? <WorkspaceReadState state="failure" message="نطاق الاكتشاف غير متاح. لا يمكن عرض إشارات مأذون بها من هذه القراءة." onRetry={retry} className="mt-3"/>
         : !ready || !items || !coverage ? <WorkspaceReadState state="failure" message="تعذر تحميل الإشارات أو إثبات نطاق القراءة. لم تُعرض بيانات بديلة." onRetry={retry} className="mt-3"/>
-        : <><p className="mt-3 text-sm text-muted-foreground">المطابقة: {items.length} من {examined} سجلاً قرأها Core ضمن النطاق المأذون والفترة والأصل المحددين (حتى {coverage.limit} سجلاً)، وليس كل السوق. يُطبّق حد العائد بعد هذه القراءة.</p>
+        : <><div role="group" aria-label="فلاتر هذه القراءة" className="mt-3 rounded-xl border border-white/10 bg-white/[.025] p-3 text-sm">
+          <p className="font-medium">فلاتر هذه القراءة</p>
+          <dl className="mt-2 grid gap-2 text-xs sm:grid-cols-3">
+            <div><dt className="text-muted-foreground">الأصل</dt><dd><bdi className="break-all">{filters.asset ?? "جميع الأصول ضمن النطاق المأذون"}</bdi></dd></div>
+            <div><dt className="text-muted-foreground">الفترة (بالأيام)</dt><dd>{filters.windowDays}</dd></div>
+            <div><dt className="text-muted-foreground">الحد الأدنى للعائد السعري</dt><dd>{filters.minPnlPct === undefined ? "دون حد أدنى" : <bdi>{filters.minPnlPct}%</bdi>}</dd></div>
+          </dl>
+        </div><p className="mt-3 text-sm text-muted-foreground">المطابقة: {items.length} من {examined} سجلاً قرأها Core ضمن النطاق المأذون والفترة والأصل المحددين (حتى {coverage.limit} سجلاً)، وليس كل السوق. يُطبّق حد العائد بعد هذه القراءة.</p>
           {items.length === 0 ? <WorkspaceReadState state="empty" message="لا توجد إشارات مطابقة في هذه القراءة." className="mt-3"/>
             : <div className="mt-4 grid gap-3 md:grid-cols-2 xl:grid-cols-3">{items.map((signal,index) => <article key={signal.public_ref ?? `${signal.asset}-${index}`} className="rounded-2xl border border-white/8 bg-white/[.025] p-4">
               <div className="flex justify-between gap-3"><div><p className="font-mono text-xs text-cyan-200">{signal.public_ref ?? "غير متاح"}</p><h2 className="mt-2 font-semibold">{signal.asset}</h2>
