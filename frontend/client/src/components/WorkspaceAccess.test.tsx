@@ -10,11 +10,13 @@ import { WorkspaceAccess } from "./WorkspaceAccess";
 afterEach(cleanup);
 describe("governance destinations and direct links", () => {
   it.each([
-    ["admin", true, ["positions", "create", "audit", "operations"]],
-    ["admin", false, ["positions", "audit", "operations"]],
-    ["analyst", true, ["positions", "create", "audit"]],
-    ["trader", false, ["positions"]],
+    ["admin", true, ["positions", "create", "audit", "operations", "risk"]],
+    ["admin", false, ["positions", "audit", "operations", "risk"]],
+    ["analyst", true, ["positions", "create", "audit", "risk"]],
+    ["analyst", false, ["positions", "audit", "risk"]],
+    ["trader", false, ["positions", "risk"]],
     ["user", false, []],
+    ["unknown", true, []],
     [null, false, []],
   ] as const)("matches role %s with creation capability %s in navigation and direct links", (role, capability, allowed) => {
     auth.role = role;

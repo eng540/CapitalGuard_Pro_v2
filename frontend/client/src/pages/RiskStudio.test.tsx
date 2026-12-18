@@ -52,6 +52,30 @@ describe("Risk Studio display semantics", () => {
     expect(positionsRegion().queryByText(/17,500|70,000| USDT|إجمالي/)).toBeNull();
   });
 
+  it("localizes display labels without sending localized values to the calculator or exposing unknown codes", () => {
+    snapshot = {data:portfolio([
+      {...position,protection:{mode:"TRAILING",active:true}},
+      {...position,id:2,asset:"ETHUSDT",market:"Futures",side:"SHORT",protection:{mode:"BREAK_EVEN",active:true}},
+      {...position,id:3,asset:"SOLUSDT",market:"UNKNOWN_MARKET",side:"UNKNOWN_SIDE",protection:{mode:"UNKNOWN_MODE",active:true}},
+    ])};
+    render(<RiskStudio/>);
+    const cards = positionsRegion();
+    expect(screen.getByText("تخطيط المخاطر")).toBeTruthy();
+    expect(screen.getByText("حساب افتراضي")).toBeTruthy();
+    expect(screen.getByRole("combobox", {name:"الاتجاه"}).textContent).toBe("شراء (صعود)");
+    expect(screen.getByLabelText("نسبة المخاطرة (%) عند عدم تحديد مبلغ")).toBeTruthy();
+    expect(cards.getByText("شراء (صعود) · سوق فورية")).toBeTruthy();
+    expect(cards.getByText("بيع (هبوط) · عقود آجلة")).toBeTruthy();
+    expect(cards.getByText("وقف متحرك")).toBeTruthy();
+    expect(cards.getByText("حماية بالتعادل")).toBeTruthy();
+    expect(cards.getByText("مفعّلة، النوع غير متاح")).toBeTruthy();
+    expect(cards.queryByText(/UNKNOWN_|TRAILING|BREAK_EVEN|Futures|SHORT/)).toBeNull();
+    expect(cards.getByText(/لا نعرض التعرّض النقدي لأن قراءة Core لا تتضمن كمية المركز/)).toBeTruthy();
+    expect(cards.getByText(/وجود سعر لا يؤكد أنه حديث/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", {name:"احسب الخطة"}));
+    expect(mutate.mock.calls[0][0].side).toBe("long");
+  });
+
   it("shows a valid result only and keeps the same explicit calculate action for recovery", () => {
     const view = render(<RiskStudio/>);
     fireEvent.click(screen.getByRole("button", {name:"احسب الخطة"}));
