@@ -79,3 +79,32 @@ async def test_assigned_analyst_preview_and_private_notice_do_not_fall_back_to_o
     monkeypatch.setattr(creation_service, 'independent_read_session', lambda: nullcontext(db_session))
     await service._notify_user_trade_update(analyst.id, 'Fixture notice, not sent')
     service.notifier.send_private_text.assert_awaited_once_with(chat_id=analyst.telegram_user_id, text='Fixture notice, not sent')
+
+
+def test_legacy_dashboard_never_reads_a_personal_signal_without_matching_access(db_session, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    owner, other = [_analyst_and_channel(db_session, ident)[0] for ident in (800021, 800022)]
+    row = _recommendation(db_session, owner, 'FIXTURE-LEGACY-OWNER', 'BTCUSDT', is_shadow=False)
+    repo = RecommendationRepository()
+    prices = SimpleNamespace(get_cached_price=AsyncMock(return_value=100))
+    app = FastAPI()
+    app.state.services = {'lifecycle_service': SimpleNamespace(repo=repo), 'price_service': prices}
+    app.include_router(webapp.router)
+    monkeypatch.setattr(webapp.settings, 'WEB_PERSONAL_READS_ENABLED', True)
+    monkeypatch.setattr(webapp.settings, 'API_KEY', 'isolated-key')
+    monkeypatch.setattr(webapp, 'session_scope', lambda: nullcontext(db_session))
+    verifier = Mock(return_value={'id': other.telegram_user_id})
+    monkeypatch.setattr(webapp, 'validate_telegram_data', verifier)
+    url = f'/api/webapp/signal/{row.id}'
+    with TestClient(app) as client:
+        assert client.get(url).status_code == 403
+        verifier.assert_not_called()
+        assert client.get(url, params={'actor_telegram_id': owner.telegram_user_id}).status_code == 401
+        wrong = client.get(url, headers={'x-capitalguard-dashboard-init-data': 'fixture-other'})
+        assert wrong.json() == {'ok': False, 'error': 'Signal not found'}
+        prices.get_cached_price.assert_not_awaited()
+        own = client.get(url, params={'actor_telegram_id': owner.telegram_user_id}, headers={'Authorization': 'Bearer isolated-key'})
+        assert own.json()['signal']['asset'] == 'BTCUSDT'
+        assert own.headers['Cache-Control'] == 'private, no-store'

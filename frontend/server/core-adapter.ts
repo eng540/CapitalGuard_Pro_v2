@@ -268,8 +268,9 @@ export async function coreGetPrice(symbol: string, fetchImpl: typeof fetch = fet
   return coreReadOnlyFetch(query("/api/webapp/price", market ? { symbol, market, quote_scope: "venue" } : { symbol }), {}, fetchImpl, env);
 }
 
-export async function coreGetSignal(recId: number, fetchImpl: typeof fetch = fetch, env = process.env) {
-  return coreReadOnlyFetch(`/api/webapp/signal/${recId}`, {}, fetchImpl, env);
+export async function coreGetSignal(recId: number, actorTelegramId: number, fetchImpl: typeof fetch = fetch, env = process.env) {
+  if (!Number.isSafeInteger(actorTelegramId) || actorTelegramId <= 0) throw new Error("CAPITALGUARD_TMA_TELEGRAM_ID_REQUIRED");
+  return coreReadOnlyFetch(query(`/api/webapp/signal/${recId}`, { actor_telegram_id: String(actorTelegramId) }), { cache: "no-store" }, fetchImpl, env);
 }
 
 export async function coreGetTraderReadModel(telegramId: number, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CoreTraderReadModel> {

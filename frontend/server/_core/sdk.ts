@@ -76,17 +76,23 @@ class SDKServer {
     return cookie || (authorization?.startsWith("Bearer ") ? authorization.slice(7) : undefined);
   }
 
-  async revokeRequestSession(req: Request) {
+  private async boundRequestSession(req: Request): Promise<SessionClaims | null> {
     const session = await this.verifySessionClaims(this.requestToken(req));
+    const currentLaunch = req.headers[TELEGRAM_LAUNCH_HEADER];
+    if (!session?.launchBinding || typeof currentLaunch !== "string" || !BINDING.test(currentLaunch) ||
+        !timingSafeEqual(Buffer.from(currentLaunch, "hex"), Buffer.from(session.launchBinding, "hex"))) return null;
+    return session;
+  }
+
+  async revokeRequestSession(req: Request) {
+    // Logout or re-login with an unrelated launch must not delete another session.
+    const session = await this.boundRequestSession(req);
     if (session) await db.deleteSession(session.id, session.appId, session.openId);
   }
 
   async authenticateRequest(req: Request): Promise<User> {
-    const session = await this.verifySessionClaims(this.requestToken(req));
-    const currentLaunch = req.headers[TELEGRAM_LAUNCH_HEADER];
-    if (!session?.launchBinding || typeof currentLaunch !== "string" || !BINDING.test(currentLaunch) ||
-        !timingSafeEqual(Buffer.from(currentLaunch, "hex"), Buffer.from(session.launchBinding, "hex")) ||
-        !await db.hasActiveSession(session.id, session.appId, session.openId)) {
+    const session = await this.boundRequestSession(req);
+    if (!session || !await db.hasActiveSession(session.id, session.appId, session.openId)) {
       throw ForbiddenError("Invalid session");
     }
     const user = await db.getUserByOpenId(session.openId);

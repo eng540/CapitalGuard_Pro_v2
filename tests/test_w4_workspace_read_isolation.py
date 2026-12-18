@@ -171,7 +171,7 @@ async def test_registered_legacy_channels_reads_only_verified_analyst_off_loop(m
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["/portfolio?initData=fixture", "/read-models/trader/42", "/signal/7"])
+@pytest.mark.parametrize("path", ["/portfolio?initData=fixture", "/read-models/trader/42", "/signal/7?actor_telegram_id=42"])
 async def test_mixed_read_routes_dispatch_sql_off_the_api_loop(path, monkeypatch):
     from contextlib import contextmanager
     from types import SimpleNamespace
@@ -229,7 +229,9 @@ async def test_signal_detail_distinguishes_absence_from_mapper_failure(has_eligi
 
     # The real mapper returns None when a row has no valid targets. The row
     # itself still passes scalar/native eligibility, so it is not absent.
-    row = SimpleNamespace(id=7, targets=[]) if has_eligible_row else None
+    row = SimpleNamespace(id=7, analyst_id=17, targets=[]) if has_eligible_row else None
+    monkeypatch.setattr(webapp.settings, "API_KEY", "isolated-signal-fixture-key")
+    monkeypatch.setattr(webapp, "_require_workspace_actor", lambda _session, _actor: SimpleNamespace(id=17))
     monkeypatch.setattr(webapp, "session_scope", lambda: nullcontext(object()))
     app = FastAPI()
     app.include_router(webapp.router)
@@ -240,6 +242,7 @@ async def test_signal_detail_distinguishes_absence_from_mapper_failure(has_eligi
         "price_service": SimpleNamespace(),
     }
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://synthetic.invalid") as client:
-        response = await client.get("/api/webapp/signal/7")
+        response = await client.get("/api/webapp/signal/7", params={"actor_telegram_id": 123},
+                                    headers={"Authorization": "Bearer isolated-signal-fixture-key"})
     assert response.status_code == 200
     assert response.json() == {"ok": False, "error": expected}

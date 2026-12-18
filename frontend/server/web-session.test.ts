@@ -165,3 +165,17 @@ it("lets only the matched authorized account reach the existing channel list and
     expect(JSON.parse(String(core.mock.calls.at(-1)?.[1]?.body))).toMatchObject({ actor_telegram_id:actor, channel_ids:[-actor] });
   }
 });
+
+it("clears an unmatched browser cookie without revoking another bound session or reading its profile", async () => {
+  const token = await sdk.createSessionToken(fixture.row.openId, launchA);
+  const res = { clearCookie: vi.fn(), setHeader: vi.fn() } as unknown as TrpcContext["res"];
+  for (const proof of [launchB, null]) {
+    const caller = appRouter.createCaller(await createContext({ req: req(token, proof), res }));
+    expect(await caller.auth.me()).toBeNull();
+    expect(await caller.auth.logout()).toEqual({ success:true });
+  }
+  expect(res.clearCookie).toHaveBeenCalledTimes(2);
+  expect(fixture.sessions.size).toBe(1);
+  expect(fixture.upsert).not.toHaveBeenCalled();
+  await expect(sdk.authenticateRequest(req(token, launchA))).resolves.toMatchObject(fixture.row);
+});
