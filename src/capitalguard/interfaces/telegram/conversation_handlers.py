@@ -625,7 +625,7 @@ async def type_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
     update_creation_activity(context)
 
     draft = context.user_data[DRAFT_KEY]
-    order_type = query.data.split("_")[1]
+    order_type = query.data.split("_", 1)[1]
     draft['order_type'] = order_type
     draft.pop(_MARKET_REVIEW_KEY, None)
 
