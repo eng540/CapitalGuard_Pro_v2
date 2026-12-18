@@ -5,18 +5,20 @@ import { afterEach, expect, it, vi } from "vitest";
 import { Route, Router } from "wouter";
 import { memoryLocation } from "wouter/memory-location";
 
-const { revalidate, lifecycle } = vi.hoisted(() => ({
-  revalidate: vi.fn(), lifecycle: { fetchStatus: "", isSuccess: false, isFetching: false },
+const { revalidate, readDossier, lifecycle } = vi.hoisted(() => ({
+  revalidate: vi.fn(), readDossier: vi.fn(), lifecycle: { fetchStatus: "", isSuccess: false, isFetching: false },
 }));
 const proofKey = ["fixture-restricted-proof", 71, "AN-1", "Futures", "REC-EXACT"];
 vi.mock("@/_core/hooks/useAuth", () => ({ useAuth: () => ({ user: { id: 71, role: "analyst" }, loading: false, error: null }) }));
 vi.mock("@/components/DashboardLayout", () => ({ default: ({children}: {children: React.ReactNode}) => <main>{children}</main> }));
-vi.mock("@/lib/trpc", () => ({ trpc: { capitalguard: { analystProof: { useQuery: (_input: unknown, {enabled, ...opts}: {enabled:boolean}) => {
+vi.mock("@/lib/trpc", () => ({ trpc: { capitalguard: { analystDossier: { useQuery: (input: { code: string; market: string; days: number; accountId: number }, options: {enabled:boolean}) =>
+  useQuery({queryKey:["fixture-dossier", input], queryFn: () => readDossier(input), ...options})
+}, analystProof: { useQuery: (_input: unknown, {enabled, ...opts}: {enabled:boolean}) => {
   const state = useQuery({ queryKey: proofKey, queryFn: () => revalidate(_input), enabled, ...opts });
   Object.assign(lifecycle, {fetchStatus:state.fetchStatus, isSuccess:state.isSuccess, isFetching:state.isFetching});
   return state;
 } } } } }));
-import { AnalystProof } from "./AnalystDossier";
+import AnalystDossier, { AnalystProof } from "./AnalystDossier";
 
 function response(asset: string) {
   return { authorization: {accountId:71, code:"AN-1", market:"Futures", ref:"REC-EXACT"}, report: {
@@ -26,7 +28,7 @@ function response(asset: string) {
   } };
 }
 
-afterEach(() => { cleanup(); onlineManager.setOnline(true); revalidate.mockReset(); });
+afterEach(() => { cleanup(); onlineManager.setOnline(true); revalidate.mockReset(); readDossier.mockReset(); });
 
 it("does not paint an authorized-but-stale proof while real TanStack authorization is offline/paused or pending", async () => {
   const client = new QueryClient({ defaultOptions: { queries: { retry:false } } });
@@ -117,4 +119,32 @@ it("does not run or offer a retry when the link does not specify a supported mar
   expect(screen.getByRole("alert").textContent).toMatch(/الإثبات غير متاح/);
   expect(screen.queryByRole("button", {name:"إعادة القراءة"})).toBeNull();
   expect(revalidate).not.toHaveBeenCalled();
+});
+
+
+it("keeps the selected dossier scope on retry and withholds any mismatched report", async () => {
+  const client = new QueryClient({defaultOptions:{queries:{retry:false}}});
+  const input = {code:"AN-1", market:"Futures", days:90, accountId:71};
+  const fresh = response("DOSSIER-IN-SCOPE").report;
+  const matching = {...fresh, scope:{...fresh.scope, days:90}};
+  const different = [
+    {...matching, analyst:{...matching.analyst, code:"AN-OTHER"}},
+    {...matching, scope:{...matching.scope, market:"Spot"}},
+    {...matching, scope:{...matching.scope, days:30}},
+  ];
+  for (const report of different) readDossier.mockResolvedValueOnce({authorization:input, report});
+  readDossier.mockResolvedValueOnce({authorization:input, report:matching});
+  const route = memoryLocation({path:"/analysts/AN-1?market=Futures&days=90", record:true});
+  render(<QueryClientProvider client={client}><Router hook={route.hook} searchHook={route.searchHook}>
+    <Route path="/analysts/:code"><AnalystDossier/></Route>
+  </Router></QueryClientProvider>);
+  for (let i = 0; i < different.length; i++) {
+    const retry = await screen.findByRole("button", {name:"إعادة القراءة"});
+    expect(screen.queryByText("DOSSIER-IN-SCOPE")).toBeNull();
+    fireEvent.click(retry);
+    await waitFor(() => expect(readDossier).toHaveBeenCalledTimes(i + 2));
+  }
+  expect(await screen.findByText("DOSSIER-IN-SCOPE")).toBeTruthy();
+  expect(readDossier.mock.calls).toEqual([[input],[input],[input],[input]]);
+  expect(route.history).toEqual(["/analysts/AN-1?market=Futures&days=90"]);
 });

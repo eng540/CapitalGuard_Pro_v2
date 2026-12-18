@@ -164,7 +164,7 @@ describe("authorized analyst Core views", () => {
   it("returns from proof to the exact known scope and only renders a newly authorized dossier", () => {
     window.history.replaceState(null, "", "/analysts/AN-1?market=Spot&days=90#analyst-recommendations");
     const dossier = { isSuccess: true, isFetchedAfterMount: true, fetchStatus: "idle", data: {
-      authorization: {accountId:71, code:"AN-1", market:"Spot", days:90}, report: {...compareOne, recommendations:[row]},
+      authorization: {accountId:71, code:"AN-1", market:"Spot", days:90}, report: {...compareOne, scope:{...scope, market:"Spot", days:90}, recommendations:[row]},
     } };
     dossierState = dossier;
     proofState = {isError:true, isFetching:false};
