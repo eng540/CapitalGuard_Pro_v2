@@ -47,7 +47,7 @@ from capitalguard.application.services.recommendation_audit_evidence import (
     effective_terms, stage_latch_release, stage_terms_amendment,
 )
 from capitalguard.domain.native_spot_paper import is_native_spot_paper_revision
-from capitalguard.domain.protection_policy import ProtectionPolicy, describe_trailing
+from capitalguard.domain.protection_policy import ProtectionPolicy, describe_trailing_ar
 from capitalguard.domain.financial_metrics import price_return_pct, effective_entry
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
@@ -379,11 +379,11 @@ class LifecycleService:
         text: str,
         db_session: Session,
         operation: str = "REPLY",
-        *, measure_pickup: bool = False,
+        *, measure_pickup: bool = False, show_ref: bool = True,
     ):
         """Queue a channel reply; the financial event never waits on Telegram."""
         rec = self.repo.get(db_session, rec_id)
-        if rec and "Recommendation:" not in text and "🆔" not in text:
+        if rec and show_ref and "Recommendation:" not in text and "🆔" not in text:
             rec_ref = rec.public_ref or f"REC-{rec.id}"
             analyst_code = getattr(getattr(rec, "analyst", None), "analyst_code", None)
             suffix = f"\n🆔 Recommendation: <code>{rec_ref}</code>"
@@ -803,6 +803,7 @@ class LifecycleService:
             await self._commit_and_dispatch(db_session, rec, rebuild_alerts=rebuild_alerts)
             return self.repo._to_entity(rec)
 
+        trailing_stop_hit = self._is_trailing_stop_hit(db_session, rec, reason)  # read before the close clears profit_stop_active
         venue_crossing = _scoped_scalar_crossing(rec, venue_crossing)
         scalar_exit = reason in {"SL_HIT", "PROFIT_STOP_HIT", "TP_HIT", "AUTO_FINAL", "PARTIAL_FINAL", "AUTO_CLOSE_FINAL_TP"}
         crossing_fields = scalar_crossing_fields(venue_crossing) if venue_crossing is not None or scalar_exit else None
@@ -823,14 +824,32 @@ class LifecycleService:
         # ✅ FIXED: Added await (from v106)
         await self.notify_reply(
             rec.id,
-            f"✅ Signal Closed at {_format_price(exit_price)}" + (f"\n{scalar_notice_time(venue_crossing)}" if crossing_fields else ""),
+            (f"🛑 تحقق الوقف المتحرك\nأُغلقت التوصية عند {_format_price(exit_price)}."
+             if trailing_stop_hit else
+             f"✅ Signal Closed at {_format_price(exit_price)}" + (f"\n{scalar_notice_time(venue_crossing)}" if crossing_fields else "")),
             db_session,
             operation="CLOSE",
+            **({'show_ref': False} if trailing_stop_hit else {}),
             **({'measure_pickup': True} if scalar_exit and venue_crossing is not None
                and venue_crossing.source == 'LIVE_AGGTRADE' else {}),
         )
         await self._commit_and_dispatch(db_session, rec, rebuild_alerts=rebuild_alerts)
         return self.repo._to_entity(rec)
+
+    @staticmethod
+    def _is_trailing_stop_hit(session, rec, reason) -> bool:
+        """True only for a stop hit while a TRAILING strategy is active AND the engine has actually moved the stop
+        (latest SL_UPDATED event mode TRAILING). Any other close keeps its existing notice."""
+        if reason != "SL_HIT" or not getattr(rec, "profit_stop_active", False) or getattr(rec, "profit_stop_mode", None) != "TRAILING":
+            return False
+        try:
+            last = (session.query(RecommendationEvent).filter_by(recommendation_id=rec.id, event_type="SL_UPDATED")
+                    .order_by(RecommendationEvent.id.desc()).first())
+            data = getattr(last, "event_data", None)
+            return isinstance(data, dict) and data.get("mode") == "TRAILING"
+        except Exception as exc:
+            _log_swallowed(logger, "lifecycle_service:trailing_hit_probe", exc, level=logging.WARNING)
+            return False
 
     async def partial_close_async(self, rec_id: int, user_id: str, close_percent: Decimal, 
                                   price: Decimal, db_session: Session, triggered_by: str = "MANUAL", *, venue_crossing: ScalarCrossing | None = None):
@@ -1143,7 +1162,10 @@ class LifecycleService:
         )
         
         # ✅ FIXED: Added await (from v106)
-        await self.notify_reply(rec.id, f"⚠️ SL Updated to {_format_price(new_sl)}", db_session)
+        if _sl_mode != "TRAILING":
+            await self.notify_reply(rec.id, f"⚠️ SL Updated to {_format_price(new_sl)}", db_session)
+        # TRAILING engine moves: the SL_UPDATED event above is the exact record; the channel is told once, when the
+        # strategy is set (set_exit_strategy_async), then when the stop is hit or the trade closes. Never per move.
         await self._commit_and_dispatch(db_session, rec, rebuild_alerts=True, post_commit_notify_nonfatal=True)
         return self.repo._to_entity(rec)
 
@@ -1286,15 +1308,19 @@ class LifecycleService:
             rec.profit_stop_trailing_unit = trailing_unit if trailing_unit in ("percentage", "price_distance") else "legacy_guess"
 
         stage_terms_amendment(session, rec, before, "PROTECTION_UPDATED")
+        _strategy_ref = True
         if not active:
             msg = "❌ Strategy Cancelled"
         elif rec.profit_stop_mode == "TRAILING":
-            msg = f"📈 Strategy: TRAILING. {describe_trailing(_to_decimal(rec.profit_stop_trailing_value), rec.side, unit=rec.profit_stop_trailing_unit)}"
+            msg = ("📈 تم تفعيل الوقف المتحرك\n"
+                   + describe_trailing_ar(_to_decimal(rec.profit_stop_trailing_value), rec.side, unit=rec.profit_stop_trailing_unit)
+                   + "\nيُتابَع الوقف داخلياً دون إشعار عند كل حركة صغيرة؛ يصلك إشعار عند تحقق الوقف أو الإغلاق.")
+            _strategy_ref = False
         else:
             msg = f"📈 Strategy: {rec.profit_stop_mode}"
         
         # ✅ FIXED: Added await (from v106)
-        await self.notify_reply(rec.id, msg, session)
+        await self.notify_reply(rec.id, msg, session, show_ref=_strategy_ref)
         await self._commit_and_dispatch(session, rec, rebuild_alerts=True)
         return self.repo._to_entity(rec)
 
