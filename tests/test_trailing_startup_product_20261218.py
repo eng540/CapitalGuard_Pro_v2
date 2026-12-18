@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import selectors
 import json
+import logging
 from collections import Counter
 import subprocess
 import sys
@@ -58,12 +59,22 @@ def child(path, phase, stamp, gate=None):
                 from capitalguard.application.services.recommendation_audit_evidence import ELIGIBLE, effective_terms
                 session.add(RecommendationEvent(recommendation_id=rec.id, event_type=ELIGIBLE,
                     event_data={'schema': 1, 'revision': 1, 'terms': effective_terms(rec)}))
+    db_pause_phase = phase.startswith('db-pause-')
+    bounded_read_probe = phase == 'regression-refresh'
+    hung_read_probe = phase == 'db-pause-pending-read'
+    advancing_probe = phase == 'db-pause-advancing'
+    if db_pause_phase:
+        with uow.session_scope() as session:
+            owner = session.query(Recommendation).filter_by(asset=symbol).one().analyst_id
+            session.add(Recommendation(analyst_id=owner, asset='ETHUSDT', market=market, side='LONG', entry=D(100),
+                stop_loss=D(95), targets=[{'price':'300', 'close_percent':100}], status=RecommendationStatusEnum.ACTIVE))
+
     def persisted_checkpoint():
         with uow.independent_read_session() as session:
-            return getattr(session.query(Recommendation).one(), 'trailing_restart_checkpoint', None)
+            return getattr(session.query(Recommendation).filter_by(asset=symbol).one(), 'trailing_restart_checkpoint', None)
     def query():
         with uow.independent_read_session() as session:
-            r = session.query(Recommendation).one()
+            r = session.query(Recommendation).filter_by(asset=symbol).one()
             rows = session.query(RecommendationEvent).filter_by(recommendation_id=r.id).order_by(RecommendationEvent.id).all()
             return (r.status.value, r.stop_loss, [e.event_data for e in rows if e.event_type == 'SL_UPDATED'],
                     [e.event_data for e in rows if e.event_type == 'FINAL_CLOSE'],
@@ -102,6 +113,23 @@ def child(path, phase, stamp, gate=None):
     alert = AlertService(life, SimpleNamespace(get_cached_price=AsyncMock(return_value=None)), repo, engine)
     life.alert_service = alert
     completed = threading.Event()
+    db_failed = threading.Event()
+    pending_read, finish_read = threading.Event(), threading.Event()
+    proof_started, finish_proof = threading.Event(), threading.Event()
+    outages = threading.Event()
+    if db_pause_phase:
+        outages.set()
+    affected_notices, notices_seen = [], threading.Event()
+    if db_pause_phase or bounded_read_probe:
+        class PauseLog(logging.Handler):
+            def emit(self, record):
+                msg = record.getMessage()
+                if msg.startswith(('TRAILING_DB_PAUSE ', 'TRAILING_DB_PAUSE_REPLAY_PROVEN ', 'TRAILING_RESTART_GAP_UNRECOVERED ')):
+                    affected_notices.append(msg)
+                    if msg.startswith('TRAILING_DB_PAUSE '):
+                        notices_seen.set()
+        logging.getLogger().addHandler(PauseLog())
+        logging.getLogger('capitalguard.application.services.alert_service').setLevel(logging.INFO)
     nominated = threading.Event()
     release = threading.Event()
     exceptions = []
@@ -131,15 +159,36 @@ def child(path, phase, stamp, gate=None):
                 return None  # counterexample only: no change to product persistence
             return await original_move(*args, **kwargs)
         life.update_sl_for_user_async = omit_one_write
-    observed_order = []
+    original_latest = alert._trailing_latest
+    original_refresh = alert.build_triggers_index_preserving_state
+    def local_latest(rec_id):
+        if db_pause_phase and outages.is_set():
+            if hung_read_probe and not pending_read.is_set():
+                pending_read.set()
+                assert finish_read.wait(10)
+            raise RuntimeError('synthetic failure of the current row read')
+        return original_latest(rec_id)
+    alert._trailing_latest = local_latest
+    async def local_refresh():
+        if ((db_pause_phase or bounded_read_probe) and outages.is_set()
+                and asyncio.current_task() is alert._symbol_workers.get(key)):
+            db_failed.set()
+            return False
+        return await original_refresh()
+    alert.build_triggers_index_preserving_state = local_refresh
+    observed_order, old_peak_on_next_live = [], []
     original_evaluate = alert._evaluate_strategy_actions
     async def observe_eval(key, triggers, tick):
-        observed_order.append(tick['agg_id'])
+        if key == symbol + ':' + market:
+            if phase == 'regression-no-write' and tick['agg_id'] == 14:
+                current_memory = engine.snapshot_item(1)
+                old_peak_on_next_live.append(current_memory is not None and D(current_memory['highest']) >= D(111))
+            observed_order.append(tick['agg_id'])
         return await original_evaluate(key, triggers, tick)
     alert._evaluate_strategy_actions = observe_eval
     original_dispatch = alert._dispatch_actions
     async def dispatch(actions, triggers, **kw):
-        if (phase in ('handoff-manual', 'handoff-still-valid', 'handoff-duplicate')
+        if (phase in ('handoff-manual', 'handoff-still-valid', 'handoff-duplicate', 'regression-refresh')
                 and not nominated.is_set() and any(isinstance(a, CloseAction) for a in actions)):
             if phase == 'handoff-duplicate':
                 assert kw['trailing_point'].sequence == 12 and observed_order == [12]
@@ -172,6 +221,17 @@ def child(path, phase, stamp, gate=None):
         async def receive(self, data):
             await self._handle_price(data, source_market=market)
         async def rest(self, requested_symbol, after, limit):
+            if db_pause_phase:
+                if advancing_probe and not proof_started.is_set():
+                    proof_started.set()
+                    assert await asyncio.to_thread(finish_proof.wait, 10)
+                assert requested_symbol == symbol
+                through = 1100
+                prices = {11:'111', 12:'101.5', 15:'100.5'}
+                rows = [{'a':n, 'T':stamp+n, 'p':prices.get(n,'110')}
+                        for n in range(after, min(after+limit, through+1))
+                        if not (phase == 'db-pause-gap' and n == 16)]
+                return rows
             assert requested_symbol == symbol and after == (10 if phase.startswith('deferred-') else 11)
             if gate is not None:
                 print('PREFIX_REQUESTED', flush=True)
@@ -188,7 +248,7 @@ def child(path, phase, stamp, gate=None):
             if phase == 'deferred-complete':
                 return [{'a': i, 'T': stamp + i, 'p': p} for i, p in [(10, '110'), (11, '111'), (12, '100.5')]]
             middle = {'safe-flat': '109.5', 'target-boundary': '300', 'handoff-manual': '101.5', 'handoff-close': '101.5',
-                      'handoff-target': '101.5', 'handoff-still-valid': '101.5', 'handoff-target-manual': '101.5'}.get(phase, '101.5' if 'safe' in phase else '100.5')
+                      'handoff-target': '101.5', 'handoff-still-valid': '101.5', 'handoff-target-manual': '101.5', 'regression-refresh': '101.5', 'regression-no-write': '101.5'}.get(phase, '101.5' if 'safe' in phase else '100.5')
             return [{'a': 11, 'T': stamp + 11, 'p': str(px(111))}, {'a': 12, 'T': stamp + 12, 'p': str(px(middle))}]
         async def inject(self, n, price):
             await self.source_client._route_tick({'symbol': symbol, 'agg_id': n, 'venue_ts': stamp+n, 'price': float(px(price))})
@@ -202,6 +262,9 @@ def child(path, phase, stamp, gate=None):
         async def tape(self):
             nonlocal label
             try:
+                if db_pause_phase:
+                    # The test driver below pushes a burst after seeing the pause latch.
+                    return
                 if phase == 'bench':
                     await self.emit(10, 109)  # warm channel identity/card refs before counting
                     label = 'moves'
@@ -222,6 +285,24 @@ def child(path, phase, stamp, gate=None):
                         await self.emit(12, '109.5')  # already observed; did not make a stop change
                 elif phase == 'unanchored':
                     await self.emit(13, 103)
+                elif phase == 'regression-no-write':
+                    await self.emit(13, 110)
+                    assert observed_order == [12,13] and query()[:2] == ('ACTIVE', D(101))
+                    assert D(engine.snapshot_item(1)['highest']) == D(111)
+                    nominated.set()
+                    assert await asyncio.to_thread(release.wait, 10)
+                    await self.emit(14, '100.5')
+                    await self.emit(15, '100.5')
+                elif bounded_read_probe:
+                    await self.emit(13, '100.5')
+                    for _ in range(300):
+                        if any('first=13 through=13' in msg for msg in affected_notices):
+                            break
+                        await asyncio.sleep(.01)
+                    if any('first=13 through=13' in msg for msg in affected_notices):
+                        await self.emit(14, '100.5')
+                        assert query()[:2] == ('ACTIVE', D(98)) and query()[3:] == ([], 0)
+                        await self.emit(15, 97)
                 elif phase == 'handoff-duplicate':
                     await self.emit(11, 111)
                     await self.emit(12, '100.5')
@@ -258,6 +339,99 @@ def child(path, phase, stamp, gate=None):
     alert._build_price_streamer = lambda: OfflinePriceStreamer(alert.price_queue, repo)
     alert._price_cache_flush_loop = no_cache
     alert.start()
+    if db_pause_phase:
+        until = time.monotonic() + 5
+        while alert._bg_loop is None or alert.streamer is None or not hasattr(alert.streamer, 'source_client'):
+            assert time.monotonic() < until
+            time.sleep(.01)
+        async def ingress(sym, seq, value):
+            await alert.streamer.source_client._route_tick({'symbol':sym,'agg_id':seq,'venue_ts':stamp+seq,'price':float(value)})
+        def drive(coro):
+            return asyncio.run_coroutine_threadsafe(coro, alert._bg_loop).result(10)
+        drive(ingress(symbol, 13, 110))
+        if hung_read_probe:
+            assert pending_read.wait(5) and not db_failed.is_set() and not notices_seen.is_set()
+        else:
+            assert notices_seen.wait(5) and db_failed.wait(5)
+        async def burst():
+            for seq in range(14, 1101):
+                await ingress(symbol, seq, '100.5' if seq == 15 else 110)
+            # Simulate stream controls while the paused symbol is holding more than a full worker queue.
+            await alert.price_queue.put({'control':'resync_start', 'symbol':symbol, 'market':market})
+            await alert.price_queue.put({'control':'resync_done', 'symbol':symbol, 'market':market})
+            await ingress('ETHUSDT', 90, '94.5')
+            await alert.price_queue.join()
+            if eth_q := alert._symbol_queues.get('ETHUSDT:Futures'):
+                await eth_q.join()
+            pause = alert._trailing_db_pauses[key]
+            q = alert._symbol_queues[key]
+            assert 1100 - 13 + 1 > q.maxsize
+            return pause.first, pause.through, q.qsize(), pause.newest_live['agg_id']
+        assert drive(burst()) == ((14 if hung_read_probe else 13), 1100, 0, 1100)
+        if hung_read_probe:
+            # ETH already passed while the first BTC database read is still pending.
+            assert notices_seen.is_set() and not db_failed.is_set() and not finish_read.is_set()
+        with uow.independent_read_session() as s:
+            other = s.query(Recommendation).filter_by(asset='ETHUSDT').one()
+            assert other.status == RecommendationStatusEnum.CLOSED and other.exit_price == D('94.5')
+            rid = s.query(Recommendation).filter_by(asset=symbol).one().id
+        assert query()[:2] == ('ACTIVE', D(101)) and query()[3:] == ([], 0) and not observed_order
+        if phase == 'db-pause-manual':
+            manual_writer = LifecycleService(repo, notifier, outbox_service=PublicationOutboxService(repo, notifier))
+            asyncio.run(manual_writer.update_sl_for_user_async(rid, None, D(98)))
+        if hung_read_probe:
+            finish_read.set()
+            assert db_failed.wait(5)
+        outages.clear()
+        if advancing_probe:
+            assert proof_started.wait(5)
+            async def advance():
+                await ingress(symbol, 1101, '100.5')
+                await alert.price_queue.join()
+                assert alert._trailing_db_pauses[key].through == 1101
+            drive(advance())
+            finish_proof.set()
+        end = 1101 if advancing_probe else 1100
+        while not any(f'first=13 through={end}' in msg for msg in affected_notices):
+            assert time.monotonic() < until + 10, affected_notices
+            time.sleep(.01)
+        async def live_check():
+            if phase != 'db-pause-complete' and not hung_read_probe:
+                await ingress(symbol, end+1, '100.5')
+                await alert.price_queue.join()
+                if q := alert._symbol_queues.get(key):
+                    await q.join()
+                if phase == 'db-pause-manual':
+                    assert query()[:2] == ('ACTIVE', D(98)) and query()[3:] == ([], 0)
+                    await ingress(symbol, 1102, 97)
+                    await alert.price_queue.join()
+                    if q := alert._symbol_queues.get(key):
+                        await q.join()
+            else:
+                # Wait across the normal event-loop work; no external clock assumptions.
+                for _ in range(300):
+                    if query()[0] == 'CLOSED':
+                        break
+                    await asyncio.sleep(.01)
+        drive(live_check())
+    if bounded_read_probe or phase == 'regression-no-write':
+        assert nominated.wait(10)
+        with uow.independent_read_session() as s0:
+            rid = s0.query(Recommendation).filter_by(asset=symbol).one().id
+        if bounded_read_probe:
+            manual = LifecycleService(repo, notifier, outbox_service=PublicationOutboxService(repo, notifier))
+            asyncio.run(manual.update_sl_for_user_async(rid, None, D(98)))
+            outages.set()
+        else:
+            alert.schedule_rebuild_index = lambda: True  # commit patches stop; rebuild occurs after probe
+            asyncio.run(life.update_sl_for_user_async(rid, None, D(98)))
+        release.set()
+        if bounded_read_probe:
+            assert db_failed.wait(5)
+            time.sleep(.25)  # probe the original head after the guarded writer and failed rebuild
+            assert query()[:2] == ('ACTIVE', D(98)) and query()[3:] == ([], 0), query()
+            assert notices_seen.is_set()
+            outages.clear()
     if phase in ('manual', 'manual-aba', 'handoff-manual', 'handoff-still-valid', 'handoff-duplicate', 'handoff-target-manual'):
         assert nominated.wait(10)
         with uow.independent_read_session() as s:
@@ -273,7 +447,38 @@ def child(path, phase, stamp, gate=None):
         release.set()
     assert completed.wait(20) and not exceptions, exceptions
     status, stop, moves, closes, notices = query()
-    if phase == 'bench':
+    if db_pause_phase:
+        assert status == 'CLOSED' and len(closes) == notices == 1
+        assert sum(msg.startswith('TRAILING_DB_PAUSE ') for msg in affected_notices) == 1
+        ev = closes[0]['venue_crossing']
+        if phase == 'db-pause-complete' or hung_read_probe:
+            assert ev['source'] == 'ORDERED_REPLAY_AGGTRADE' and ev['agg_trade_id'] == '15'
+            assert observed_order[:4] == [12, 13, 14, 15] and closes[0]['price'] == 100.5
+        elif phase == 'db-pause-gap':
+            assert ev['source'] == 'LIVE_AGGTRADE' and ev['agg_trade_id'] == '1101'
+            assert observed_order == [1101] and any('SOURCE_PREFIX_UNPROVEN' in msg for msg in affected_notices)
+        elif advancing_probe:
+            assert ev['source'] == 'LIVE_AGGTRADE' and ev['agg_trade_id'] == '1102'
+            assert observed_order == [1102] and any('INGRESS_ADVANCED_OUTSIDE_PROOF' in msg for msg in affected_notices)
+        else:
+            assert ev['source'] == 'LIVE_AGGTRADE' and ev['agg_trade_id'] == '1102'
+            assert observed_order == [1101,1102] and stop == D(98) and closes[0]['price'] == 97
+            assert any('NO_DURABLE_ANCHOR' in msg for msg in affected_notices)
+        print('ISOLATED_BOUNDED_PAUSE_ONE_CLOSE', json.dumps(affected_notices), flush=True)
+    elif bounded_read_probe:
+        assert status == 'CLOSED' and stop == D(98) and len(closes) == notices == 1
+        assert closes[0]['price'] == 97 and closes[0]['venue_crossing']['agg_trade_id'] == '15'
+        assert observed_order == [12,13,14,15]  # 13 rejected; the uncertified version cannot claim its effect
+        assert len(moves) == 3 and moves[-1]['mode'] == 'MANUAL'
+        assert any('TRAILING_DB_PAUSE ' in msg for msg in affected_notices)
+        print('INDEX_FAILURE_DOES_NOT_REEVALUATE_STALE_STOP', flush=True)
+    elif phase == 'regression-no-write':
+        assert status == 'ACTIVE' and stop == D(98) and not closes and notices == 0, (status, stop, moves, closes, notices)
+        assert len(moves) == 3 and moves[-1]['mode'] == 'MANUAL'
+        assert persisted_checkpoint()['point']['sequence'] == 11
+        assert old_peak_on_next_live == [False]
+        print('NO_WRITING_FIRST_LIVE_DOES_NOT_DROP_FENCE', flush=True)
+    elif phase == 'bench':
         assert status == 'CLOSED' and stop == D('100.0005') and len(moves) == 7 and len(closes) == notices == 1
         assert closes[0]['venue_crossing']['agg_trade_id'] == '23'
         print(json.dumps({'measurements': counts, 'outbox_close_rows': notices, 'stop_moves': len(moves),
@@ -511,6 +716,25 @@ def test_pg_migration_adds_nullable_jsonb_and_refuses_lossy_downgrade(pg_target)
     finally:
         engine.dispose()
 
+
+@pytest.mark.parametrize('phase', ['db-pause-complete', 'db-pause-gap', 'db-pause-manual',
+                                   'db-pause-pending-read', 'db-pause-advancing'])
+def test_pg_trailing_db_pause_bounds_and_resume(pg_target, phase):
+    stamp = int(time.time() * 1000) + 30000
+    run(pg_target, 'seed', stamp)
+    out, err = run(pg_target, phase, stamp)
+    assert 'ISOLATED_BOUNDED_PAUSE_ONE_CLOSE' in out
+    assert out.count('TRAILING_DB_PAUSE scope=BTCUSDT:Futures') == 1
+
+@pytest.mark.parametrize('phase, witness', [
+    ('regression-refresh', 'INDEX_FAILURE_DOES_NOT_REEVALUATE_STALE_STOP'),
+    ('regression-no-write', 'NO_WRITING_FIRST_LIVE_DOES_NOT_DROP_FENCE'),
+])
+def test_pg_trailing_guard_regressions(pg_target, phase, witness):
+    stamp = int(time.time() * 1000) + 30000
+    run(pg_target, 'seed', stamp)
+    out, _ = run(pg_target, phase, stamp)
+    assert witness in out
 
 if __name__ == '__main__':
     _, path, phase, stamp, *gate = sys.argv

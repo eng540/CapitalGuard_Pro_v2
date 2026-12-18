@@ -633,32 +633,40 @@ class BinanceWSClient:
         })
 
     async def verified_restart_prefix(self, symbol, anchor, first):
-        """Read one bounded exact prefix without changing socket state or emitting a partial proof."""
-        if first['a'] < anchor['a'] or first['a'] - anchor['a'] > self._BACKFILL_PAGE_LIMIT:
+        """Read bounded exact pages; no emission or changes to the transport watermark."""
+        pages = self._BACKFILL_COLLAPSE_AFTER_PAGES
+        distance = first['a'] - anchor['a']
+        if distance < 0 or distance > pages * self._BACKFILL_PAGE_LIMIT:
             return None
-        if first['a'] == anchor['a']:
+        if not distance:
             return [] if first == anchor else None
-        rows = await self._rest_get(symbol, anchor['a'], self._BACKFILL_PAGE_LIMIT)
+        next_id, previous_ts = anchor['a'], anchor['T']
         exact = []
-        for row in rows:
-            if not isinstance(row, dict) or type(row.get('a')) is not int or type(row.get('T')) is not int or row['T'] <= 0:
+        for _ in range(pages):
+            rows = await self._rest_get(symbol, next_id, self._BACKFILL_PAGE_LIMIT)
+            if not isinstance(rows, list) or len(rows) > self._BACKFILL_PAGE_LIMIT:
                 return None
-            if row['a'] > first['a']:
-                break
-            try:
-                price = _positive_agg_trade_price(row.get('p'))
-            except (TypeError, ValueError, OverflowError):
+            for row in rows:
+                if (not isinstance(row, dict) or type(row.get('a')) is not int or type(row.get('T')) is not int
+                        or row['T'] < previous_ts or row['a'] != next_id):
+                    return None
+                try:
+                    price = _positive_agg_trade_price(row.get('p'))
+                except (TypeError, ValueError, OverflowError):
+                    return None
+                point = {'a': row['a'], 'T': row['T'], 'p': price}
+                if next_id == anchor['a'] and point != anchor:
+                    return None
+                if next_id == first['a']:
+                    return exact[1:] if point == first else None
+                exact.append(point)
+                next_id += 1
+                previous_ts = row['T']
+            if next_id == first['a']:
+                return exact[1:] if previous_ts <= first['T'] else None
+            if len(rows) < self._BACKFILL_PAGE_LIMIT:
                 return None
-            exact.append({'a': row['a'], 'T': row['T'], 'p': price})
-        if not exact or exact[0] != anchor:
-            return None
-        if exact[-1]['a'] == first['a'] and exact.pop() != first:
-            return None
-        if (len(exact) != first['a'] - anchor['a']
-                or any(row['a'] != anchor['a'] + i for i, row in enumerate(exact))
-                or any(a['T'] > b['T'] for a, b in zip(exact, exact[1:] + [first]))):
-            return None
-        return exact[1:]
+        return None
 
     async def _backfill_symbol(self, symbol: str) -> None:
         """

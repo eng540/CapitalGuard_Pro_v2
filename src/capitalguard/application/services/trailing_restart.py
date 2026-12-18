@@ -89,3 +89,42 @@ def read_checkpoint(event, resume, market, symbol, current_stop):
         return TrailingPoint(market, symbol, raw['sequence'], raw['venue_ms'], price), resume
     except (KeyError, InvalidOperation, ValueError, TypeError):
         return None
+
+
+@dataclass
+class TrailingDBPause:
+    """Bounded cursor for one symbol/venue while its decision context is unavailable."""
+    first: int | None = None
+    through: int | None = None
+    newest_live: dict | None = None
+    market_busy: bool = False
+    unsequenced: bool = False
+    transport_started: bool = False
+
+    def collect(self, key, payload):
+        if isinstance(payload, dict) and payload.get('control'):
+            control = payload['control']
+            if control == 'resync_start':
+                self.market_busy = True
+                self.transport_started = True
+            elif control in ('resync_done', 'unsubscribed'):
+                self.market_busy = False
+                self.transport_started = True
+                if control == 'unsubscribed':
+                    self.unsequenced = True
+            else:
+                self.unsequenced = True  # not a scalar observation
+            return
+        seq = payload.get('agg_id') if isinstance(payload, dict) else None
+        if type(seq) is int and seq >= 0:
+            self.first = seq if self.first is None else min(seq, self.first)
+            self.through = seq if self.through is None else max(seq, self.through)
+        else:
+            self.unsequenced = True
+        candidate = TrailingPoint.from_payload(payload, key)
+        if candidate is not None and (self.newest_live is None or seq >= self.newest_live['agg_id']):
+            if self.newest_live is not None and seq == self.newest_live['agg_id'] and candidate != TrailingPoint.from_payload(self.newest_live, key):
+                self.unsequenced = True
+            self.newest_live = payload
+        elif candidate is None and (not isinstance(payload, dict) or not payload.get('replay')):
+            self.unsequenced = True
