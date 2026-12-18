@@ -150,6 +150,40 @@ describe("UserTrade close surface", () => {
     expect(mutate).not.toHaveBeenCalled();
   });
 
+  it.each([
+    [undefined, null, "المصدر غير معروف"],
+    ["", null, "المصدر غير معروف"],
+    ["FUTURE_SOURCE", {}, "المصدر غير معروف"],
+    ["DIRECT_INPUT", null, "سجل متداول مباشر"],
+    ["TRADER_LOG", null, "سجل متداول مباشر"],
+    ["FORWARD", null, "من رسالة معاد توجيهها"],
+    ["FORWARD", {entity_type:"RECOMMENDATION",public_ref:"SRC-123",analyst_id:12}, "من رسالة معاد توجيهها"],
+    ["DIRECT_INPUT", {entity_type:"RECOMMENDATION",public_ref:"SRC-123",analyst_id:12}, "سجل متداول مباشر"],
+    ["CONTINUUM_HANDOFF", null, "من متابعة تاريخية"],
+    ["TRACKED_RECOMMENDATION", null, "توصية متتبعة"],
+    [undefined, {entity_type:"RECOMMENDATION",public_ref:"SRC-123",analyst_id:12}, "توصية متتبعة"],
+  ])("uses evidence-based source labels consistently on the card and in details (%s)", (source_type, source, label) => {
+    const item = {...activeItem, source_type, source};
+    recommendationState = {...recommendationState, data:{items:[item]}};
+    detailState = {...detailState, data:{item,as_of:"2026-08-22T12:00:00Z"}};
+    render(<Recommendations/>);
+    const card = within(screen.getByRole("article"));
+    expect(card.getByText(`شراء · ${label}`)).toBeTruthy();
+    fireEvent.click(card.getByRole("button", {name:"عرض التفاصيل"}));
+    const detail = within(screen.getByRole("region", {name:"تفاصيل الصفقة والمتابعة"}));
+    expect(detail.getByText(label)).toBeTruthy();
+    if (label === "المصدر غير معروف") {
+      expect(card.queryByText(/سجل متداول مباشر|توصية متتبعة|FUTURE_SOURCE/)).toBeNull();
+      expect(detail.queryByText(/سجل متداول مباشر|توصية متتبعة|FUTURE_SOURCE/)).toBeNull();
+    }
+    if (source && "public_ref" in source) {
+      expect(card.getByText("SRC-123")).toBeTruthy();
+      expect(detail.getByText("SRC-123")).toBeTruthy();
+    }
+    expect(detailRead).toHaveBeenLastCalledWith({publicRef:item.public_ref},{enabled:true});
+    for (const action of [mutate, cancelMutate, partialMutate, breakevenMutate, entryUpdateMutate]) expect(action).not.toHaveBeenCalled();
+  });
+
   it("does not open an overlong URL reference outside the Core API length limit", () => {
     window.history.replaceState(null, "", `/recommendations?ref=${"r".repeat(81)}`);
     render(<Recommendations />);
