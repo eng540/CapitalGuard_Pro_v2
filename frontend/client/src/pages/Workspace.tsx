@@ -50,26 +50,34 @@ function positionMarketCells({ price, pnl }: { price: number | null | undefined;
 }
 
 function ChannelFollowingControls() {
-  const [afterId, setAfterId] = React.useState(0);
+  const [cursors, setCursors] = React.useState([0]);
+  const afterId = cursors[cursors.length - 1];
   const channels = trpc.capitalguard.channelFollowing.useQuery({ afterId });
   const change = trpc.capitalguard.setChannelFollowing.useMutation({
     onSettled: () => { void channels.refetch(); },
   });
-  if (channels.isLoading) return <p role="status" className="mt-3 text-sm">جارٍ تحميل متابعة القنوات من Core…</p>;
-  if (channels.isError) return <p role="alert" className="mt-3 text-sm">تعذر التحقق من متابعة القنوات في Core.</p>;
-  const rows = channels.data?.items ?? [];
+  const page = channels.isError ? undefined : channels.data;
+  const next = page?.next_after_id;
+  const loading = channels.isLoading || (!page && channels.isFetching);
   return <div className="mt-3 space-y-3">
     <p className="text-sm text-muted-foreground">الإيقاف يمنع متابعة الإشارات الجديدة من هذه القناة. سجلاتك ومراكزها الحالية وتنبيهاتها تبقى حتى الإغلاق.</p>
     {change.isError ? <p role="alert" className="text-sm">لم يتأكد تغيير المتابعة. تحقق من الحالة الحالية قبل إعادة المحاولة.</p> : null}
-    {rows.length === 0 ? <p className="text-sm">لا قنوات متابعة في هذه الصفحة.</p> : null}
-    {rows.map(row => <div key={row.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 p-3 text-sm">
-      <span>{row.title || "قناة بلا اسم"} · {row.following ? "المتابعة مستمرة" : "المتابعة الجديدة متوقفة"}</span>
-      <Button type="button" size="sm" variant="outline" disabled={change.isPending || channels.isFetching} onClick={() => change.mutate({ watchId: row.id, following: !row.following, expectedVersion: row.version })}>
-        {row.following ? "إيقاف متابعة الإشارات الجديدة" : "استئناف المتابعة"}
-      </Button>
-    </div>)}
-    <div className="flex flex-wrap gap-2">{afterId > 0 && <Button type="button" variant="ghost" onClick={() => setAfterId(0)}>أول القنوات</Button>}
-      {channels.data?.next_after_id != null && <Button type="button" variant="ghost" onClick={() => setAfterId(channels.data!.next_after_id!)}>المزيد من القنوات</Button>}</div>
+    {loading ? <WorkspaceReadState state="loading" message="جارٍ تحميل صفحة متابعة القنوات…" /> : !page ?
+      <WorkspaceReadState state="failure" message="تعذر تحميل صفحة متابعة القنوات. لم تُعرض بيانات من قراءة سابقة."
+        onRetry={channels.fetchStatus === "idle" ? () => { void channels.refetch({ cancelRefetch: false }); } : undefined} /> :
+      page.items.length === 0 ? <WorkspaceReadState state="empty" message="لا قنوات متابعة في هذه الصفحة." /> :
+      page.items.map(row => <div key={row.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 p-3 text-sm">
+        <span>{row.title || "قناة بلا اسم"} · {row.following ? "المتابعة مستمرة" : "المتابعة الجديدة متوقفة"}</span>
+        <Button type="button" size="sm" variant="outline" disabled={change.isPending || channels.isFetching} onClick={() => change.mutate({ watchId: row.id, following: !row.following, expectedVersion: row.version })}>
+          {row.following ? "إيقاف متابعة الإشارات الجديدة" : "استئناف المتابعة"}
+        </Button>
+      </div>)}
+    <div className="flex flex-wrap gap-2">
+      {cursors.length > 1 ? <Button type="button" variant="outline" disabled={change.isPending} onClick={() => setCursors(current => current[current.length - 1] === afterId ? current.slice(0, -1) : current)}>صفحة القنوات السابقة</Button> : null}
+      {cursors.length > 2 ? <Button type="button" variant="ghost" disabled={change.isPending} onClick={() => setCursors([0])}>أول القنوات</Button> : null}
+      {next != null && next > afterId ? <Button type="button" variant="ghost" disabled={change.isPending || channels.isFetching}
+        onClick={() => setCursors(current => current[current.length - 1] === afterId ? [...current, next] : current)}>المزيد من القنوات</Button> : null}
+    </div>
   </div>;
 }
 
