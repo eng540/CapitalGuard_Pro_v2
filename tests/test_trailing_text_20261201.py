@@ -87,7 +87,9 @@ def test_set_trailing_notice_states_value_and_unit():
     rec = _rec()
     l = _life_for_notice(rec)
     asyncio.run(l.set_exit_strategy_async(1, "", "TRAILING", trailing_value=D("0.5"), active=True, session=MagicMock()))
-    assert "0.5% below the highest price reached" in l.notify_reply.call_args.args[1]
+    text = l.notify_reply.call_args.args[1]
+    assert "0.5%" in text and "أسفل أعلى سعر وصل إليه" in text  # Arabic since 2026-12-18 (flood fix)
+    assert l.notify_reply.call_args.kwargs["show_ref"] is False
 
 
 def test_cancel_and_fixed_notices_unchanged():

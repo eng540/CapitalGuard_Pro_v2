@@ -94,3 +94,16 @@ def describe_trailing(value: Decimal | None, side: str, percent_max: Decimal = T
     if unit == "percentage" or (unit in (None, "legacy_guess") and value <= percent_max):
         return f"Trailing stop follows {shown}% {where} the {extreme} price reached"
     return f"Trailing stop follows {shown} (price distance) {where} the {extreme} price reached"
+
+
+def describe_trailing_ar(value: Decimal | None, side: str, percent_max: Decimal = TRAILING_PERCENT_MAX, unit: str | None = None) -> str:
+    """Arabic reading of the trailing rule exactly as the engine interprets it (same unit rule as describe_trailing)."""
+    if value is None or not value.is_finite() or value <= 0:
+        return "لم تُحدَّد مسافة الوقف المتحرك"
+    shown = format(value.normalize(), "f")
+    long_side = str(side).upper() == "LONG"
+    extreme = "أعلى" if long_side else "أدنى"
+    where = "أسفل" if long_side else "أعلى"
+    if unit == "percentage" or (unit in (None, "legacy_guess") and value <= percent_max):
+        return f"يتبع الوقف السعر بمسافة {shown}% {where} {extreme} سعر وصل إليه"
+    return f"يتبع الوقف السعر بمسافة {shown} (فرق سعر) {where} {extreme} سعر وصل إليه"
