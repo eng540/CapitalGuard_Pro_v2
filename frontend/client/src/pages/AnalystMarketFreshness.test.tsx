@@ -9,6 +9,7 @@ const h = vi.hoisted(() => ({
   refresh: vi.fn(), noop: vi.fn(), preview: {} as Record<string, unknown>,
   confirmError: undefined as undefined | { message: string; data?: unknown },
   recovery: undefined as undefined | {state:string; confirmation?: CoreAnalystRecommendationConfirmation},
+  pubRead: {} as Record<string, unknown>, pubRefetch:vi.fn(),
   pub: undefined as CoreAnalystPublicationStatus | undefined,
   pubInput: undefined as {publicRef: string} | undefined,
   pubPolicy: undefined as ((query: {state:{data: CoreAnalystPublicationStatus | undefined}}) => number | false) | undefined, channels: undefined as undefined | Array<{id:number;title:string}>,
@@ -28,7 +29,7 @@ vi.mock("@/lib/trpc", () => ({trpc: {
       dashboard:{useQuery: () => ({...h.dashboardRead,refetch:h.dashboardRefetch})}, assets:{useQuery: () => ({data:h.assets})}, publicationChannels:{useQuery: () => ({data:h.channels,...h.channelRead,refetch:h.channelRefetch})},
       recommendationAttempt:{useQuery: () => ({data:h.recovery})}, recommendationPublication:{useQuery: (input: {publicRef:string}, options: {refetchInterval: NonNullable<typeof h.pubPolicy>}) => {
         h.pubInput = input; h.pubPolicy = options.refetchInterval;
-        return {data:h.pub, refetch:h.refresh};
+        return {data:h.pub, ...h.pubRead, refetch:h.pubRefetch};
       }},
       previewRecommendation:{useMutation: ({onSuccess,onSettled}: {onSuccess:(result:unknown,input:unknown)=>void;onSettled:()=>void}) => ({mutate:(input:unknown) => {
         h.noop(input);
@@ -75,7 +76,7 @@ function delay() {
   const policy=h.options.refetchInterval;
   return typeof policy === "function" ? policy({state:{data:h.quote,dataUpdatedAt:h.updated}}) : policy;
 }
-beforeEach(() => {h.dashboardRead={}; h.dashboardRefetch.mockClear(); window.sessionStorage.clear(); window.localStorage.clear(); h.preview={}; h.confirmError=undefined; h.recovery=undefined; h.assets=undefined; h.pub=undefined; h.pubInput=undefined; h.pubPolicy=undefined; h.channels=[{id:101,title:"Fixture channel"}]; h.channelRead={isError:false,isLoading:false,isFetching:false}; h.channelRefetch.mockClear(); window.localStorage.setItem("cg-analyst-create-preferences:fixture-analyst", JSON.stringify({channelIds:[101]})); h.deferPreview=false; h.resolvePreview=undefined; vi.stubGlobal("React", React); vi.useFakeTimers(); vi.setSystemTime(start); quote(start,start,10_000);});
+beforeEach(() => {h.dashboardRead={}; h.dashboardRefetch.mockClear(); window.sessionStorage.clear(); window.localStorage.clear(); h.preview={}; h.confirmError=undefined; h.recovery=undefined; h.assets=undefined; h.pub=undefined; h.pubRead={}; h.pubRefetch.mockClear(); h.pubInput=undefined; h.pubPolicy=undefined; h.channels=[{id:101,title:"Fixture channel"}]; h.channelRead={isError:false,isLoading:false,isFetching:false}; h.channelRefetch.mockClear(); window.localStorage.setItem("cg-analyst-create-preferences:fixture-analyst", JSON.stringify({channelIds:[101]})); h.deferPreview=false; h.resolvePreview=undefined; vi.stubGlobal("React", React); vi.useFakeTimers(); vi.setSystemTime(start); quote(start,start,10_000);});
 afterEach(() => {cleanup(); vi.unstubAllGlobals(); vi.useRealTimers(); vi.restoreAllMocks(); h.refresh.mockClear(); h.noop.mockClear();});
 
 const performance = {eligible_for_ranking:false, sample_size:2, win_rate_pct:50, total_pnl_pct:1, profit_factor:1,
@@ -472,6 +473,37 @@ it("keeps a matching STOP MARKET review confirmable until its signed expiry", ()
   expect(h.noop).not.toHaveBeenCalled();
 });
 
+
+it.each([false,true])("does not present delivery as current during a paused Outbox read (retained status: %s)", (retained) => {
+  const ref = "REC-OUTBOX-PAUSED";
+  window.sessionStorage.setItem("cg-create-outcome:fixture-analyst", `preview-v1-${"d".repeat(64)}`);
+  h.recovery = {state:"SAVED", confirmation:{ok:true,entity_type:"RECOMMENDATION",public_ref:ref,
+    publication:{state:"QUEUED",queued_delivery_count:1},replayed:false}};
+  h.pub = retained ? {schema_version:"fixture",public_ref:ref,publication:{state:"DELIVERED",delivery_count:1,
+    delivered_count:1,retrying_count:0,failed_count:0,channels:[{channel_id:101,channel_title:"Retained delivery channel",state:"DELIVERED",attempts:1,
+      next_attempt_at:null,sent_at:"2026-12-17T11:00:00Z",failure_code:null}]}} : undefined;
+  h.pubRead = {fetchStatus:"paused"};
+  const view = render(<AnalystWorkspace/>);
+  const receipt = within(screen.getByText(`تم التأكيد: ${ref}`).closest("section")!);
+  expect(receipt.getByText(/حالة الإنشاء: QUEUED/)).toBeTruthy();
+  expect(receipt.queryByText("متابعة التسليم لكل قناة")).toBeNull();
+  expect(receipt.queryByText("Retained delivery channel")).toBeNull();
+  expect(receipt.getByRole("status").textContent).toContain("قراءة حالة التسليم متوقفة مؤقتاً");
+  expect(receipt.queryByRole("button",{name:"تحديث الحالة"})).toBeNull();
+  h.pubRead = {fetchStatus:"fetching",isFetching:true};view.rerender(<AnalystWorkspace/>);
+  expect(receipt.getByRole("status").textContent).toContain("جارٍ جلب حالة التسليم");
+  expect(receipt.queryByText("Retained delivery channel")).toBeNull();
+  h.pubRead = {fetchStatus:"idle",isError:true};view.rerender(<AnalystWorkspace/>);
+  fireEvent.click(receipt.getByRole("button",{name:"تحديث الحالة"}));
+  expect(h.pubRefetch).toHaveBeenCalledWith({cancelRefetch:false});
+  h.pubRead = {fetchStatus:"idle"};h.pub = {schema_version:"fixture",public_ref:ref,publication:{state:"DELIVERED",delivery_count:1,
+    delivered_count:1,retrying_count:0,failed_count:0,channels:[{channel_id:101,channel_title:"Fresh delivery channel",state:"DELIVERED",attempts:1,
+      next_attempt_at:null,sent_at:"2026-12-17T11:01:00Z",failure_code:null}]}};
+  view.rerender(<AnalystWorkspace/>);
+  expect(receipt.getByText("Fresh delivery channel")).toBeTruthy();
+  expect(h.pubInput).toEqual({publicRef:ref});
+  expect(h.noop).not.toHaveBeenCalled();
+});
 
 it("keeps polling the saved recommendation while any channel remains in progress despite aggregate FAILED", () => {
   const ref = "REC-PUBLICATION-EXACT";
