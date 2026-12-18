@@ -105,3 +105,14 @@ export const analystDashboardCopy = {
   "noFirstTargetSample": "لا عيّنة مقاسة لهذا المؤشر.",
   "priceNotCapital": "هذه قراءة لتغيّر السعر، لا لعائد رأس المال."
 } as const;
+export const recordedPriceLevelsCopy = {
+  "heading": "مستويات السعر المسجّلة",
+  "entry": "سعر الدخول المسجّل",
+  "stop": "سعر وقف الخسارة المسجّل",
+  "target": "الهدف",
+  "targetNumber": "الهدف {n}",
+  "unavailable": "غير متاح",
+  "noLevels": "لا توجد مستويات سعر مختلفة تكفي للرسم.",
+  "noTargets": "لا توجد أهداف مسجّلة.",
+  "disclaimer": "يعرض مستويات السجل فقط؛ لا يعرض حركة السوق ولا يثبت تنفيذ أمر."
+} as const;
