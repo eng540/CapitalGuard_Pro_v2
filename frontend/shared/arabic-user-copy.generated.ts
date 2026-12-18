@@ -96,3 +96,12 @@ export const publicLedgerCopy = {
     "INVALID_VALUE": "قيمة النتيجة المحفوظة غير صالحة"
   }
 } as const;
+export const analystDashboardCopy = {
+  "heading": "أداء سجل توصياتك",
+  "scope": "يعرض هذا القسم أداء توصياتك المشمولة في اللوحة، سواء نُشرت أم لا.",
+  "firstTargetAverage": "متوسط الوقت من التفعيل إلى أول هدف مسجّل",
+  "firstTargetMinutes": "{minutes} دقيقة",
+  "firstTargetSample": "عدد التوصيات المغلقة التي شملها القياس: {n}. لكل منها وقت تفعيل وهدف مسجّلان.",
+  "noFirstTargetSample": "لا عيّنة مقاسة لهذا المؤشر.",
+  "priceNotCapital": "هذه قراءة لتغيّر السعر، لا لعائد رأس المال."
+} as const;
