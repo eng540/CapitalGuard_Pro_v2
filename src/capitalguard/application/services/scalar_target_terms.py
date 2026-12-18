@@ -1,14 +1,21 @@
 """Token for the target terms already read by the scalar price evaluator."""
+import logging
 from decimal import Decimal, InvalidOperation
 
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
-def _term(value):
+log = logging.getLogger(__name__)
+
+
+def _term(value, *, field='historical_target_evidence'):
     try:
         number = Decimal(str(value))
         if number.is_finite():
             return number
-    except (InvalidOperation, ValueError, TypeError):
-        pass
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        # Log the field/ordinal and input type, not raw data or exception text.
+        _log_swallowed(log, 'scalar_target_terms:decimal', exc,
+                       note=f'field={field}; input_type={type(value).__name__}')
     # Preserve unusable historical data in the token without making the whole
     # recommendation disappear from the price index or stop path.
     return ('INVALID', str(value))
@@ -18,8 +25,9 @@ def scalar_target_terms(targets, events):
     # Keep the edit watermark even for an ABA edit. The values also bind the
     # snapshot if an ORM row and its select-in events were read across a commit.
     version = max((event.id for event in events if event.id is not None and event.event_type == 'TP_UPDATED'), default=None)
-    return version, tuple((_term(target.get('price')), _term(target.get('close_percent') or 0))
-                          for target in (targets or ()))
+    return version, tuple((_term(target.get('price'), field=f'targets[{index}].price'),
+                           _term(target.get('close_percent') or 0, field=f'targets[{index}].close_percent'))
+                          for index, target in enumerate(targets or (), 1))
 
 
 HIT_TARGET_CHANGED = 'لا يمكن تعديل أو حذف هدف مصاب. أبقِ سعره وحصته المسجلين كما هما. لم يُحفظ أي تغيير.'
