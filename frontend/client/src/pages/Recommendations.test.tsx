@@ -9,6 +9,7 @@ const breakevenMutate = vi.fn();
 const entryUpdateMutate = vi.fn();
 let recommendationState: Record<string, unknown>;
 let detailState: Record<string, unknown>;
+const detailRead = vi.fn((input: {publicRef: string}, options: {enabled: boolean}) => detailState);
 
 vi.mock("@/components/DashboardLayout", () => ({ default: ({ children }: { children: React.ReactNode }) => <main>{children}</main> }));
 vi.mock("@/components/finance-ui", () => ({
@@ -19,7 +20,7 @@ vi.mock("@/lib/trpc", () => ({
   trpc: {
     capitalguard: {
       recommendations: { useQuery: () => recommendationState },
-      recommendationDetail: { useQuery: () => detailState },
+      recommendationDetail: { useQuery: (input: {publicRef: string}, options: {enabled: boolean}) => detailRead(input, options) },
       trader: {
         closeUserTrade: { useMutation: () => ({ mutate, isPending: false }) },
         cancelPendingUserTrade: { useMutation: () => ({ mutate: cancelMutate, isPending: false }) },
@@ -59,6 +60,7 @@ describe("UserTrade close surface", () => {
 
   beforeEach(() => {
     window.history.replaceState(null, "", "/recommendations");
+    detailRead.mockClear();
     mutate.mockReset();
     cancelMutate.mockReset();
     partialMutate.mockReset();
@@ -110,14 +112,44 @@ describe("UserTrade close surface", () => {
     expect(breakevenMutate).not.toHaveBeenCalled();
   });
 
-  it("does not show details or actions from a different reference", () => {
-    detailState = { ...detailState, data: { ...(detailState.data as object), item: { ...activeItem, public_ref: "OTHER-TRADE" } } };
-    render(<Recommendations />);
-    fireEvent.click(screen.getByText("عرض التفاصيل"));
-    expect(screen.getByText("جارٍ تحميل تفاصيل السجل المطلوب…")).toBeTruthy();
-    expect(screen.queryByText("وقف الخسارة الحالي")).toBeNull();
-    expect(screen.queryByText("طلب إغلاق يدوي كامل")).toBeNull();
-    expect(screen.queryByText(copy.heading)).toBeNull();
+  it("keeps a mismatched read private and retries the same deep link without reopening the sheet", () => {
+    const refetch = vi.fn();
+    const matching = detailState.data;
+    window.history.replaceState(null, "", `/recommendations?ref=${encodeURIComponent(activeItem.public_ref)}&keep=1#recommendations`);
+    const exactUrl = new URL(window.location.href);
+    detailState = { ...detailState, isFetching: true, data: { ...(matching as object), item: { ...activeItem, public_ref: "OTHER-TRADE" } }, refetch };
+    const view = render(<Recommendations />);
+    const sheet = within(screen.getByRole("region", {name:"تفاصيل الصفقة والمتابعة"}));
+    const assertWithheld = () => {
+      expect(sheet.queryByText("OTHER-TRADE")).toBeNull();
+      expect(sheet.queryByText("وقف الخسارة الحالي")).toBeNull();
+      expect(sheet.queryByText("طلب إغلاق يدوي كامل")).toBeNull();
+      expect(sheet.queryByText(copy.heading)).toBeNull();
+    };
+    expect(sheet.getByRole("status").textContent).toBe("جارٍ تحميل تفاصيل السجل المطلوب…");
+    expect(sheet.queryByRole("button", {name:"إعادة القراءة"})).toBeNull();
+    assertWithheld();
+    detailState = {...detailState, isFetching: false};
+    view.rerender(<Recommendations />);
+    expect(sheet.getByRole("alert").textContent).toBe("تعذر فتح هذه التوصية.");
+    assertWithheld();
+    fireEvent.click(sheet.getByRole("button", {name:"إعادة القراءة"}));
+    expect(refetch.mock.calls).toEqual([[{cancelRefetch:false}]]);
+    expect(detailRead).toHaveBeenLastCalledWith({publicRef:activeItem.public_ref}, {enabled:true});
+    expect(window.location.href).toBe(exactUrl.href);
+    detailState = {...detailState, isFetching: true};
+    view.rerender(<Recommendations />);
+    expect(sheet.getByRole("status").textContent).toBe("جارٍ تحميل تفاصيل السجل المطلوب…");
+    expect(sheet.queryByRole("button", {name:"إعادة القراءة"})).toBeNull();
+    detailState = {...detailState, isFetching: false, data:matching};
+    view.rerender(<Recommendations />);
+    expect(sheet.getByText("وقف الخسارة الحالي")).toBeTruthy();
+    expect(sheet.getByText(copy.heading)).toBeTruthy();
+    expect(mutate).not.toHaveBeenCalled();
+    expect(cancelMutate).not.toHaveBeenCalled();
+    expect(partialMutate).not.toHaveBeenCalled();
+    expect(breakevenMutate).not.toHaveBeenCalled();
+    expect(entryUpdateMutate).not.toHaveBeenCalled();
   });
 
   it("shows saved prices only from the authorized detail response", () => {
@@ -129,11 +161,17 @@ describe("UserTrade close surface", () => {
     expect(screen.getAllByText("76543.001").some(el => el.closest("dd"))).toBe(true);
   });
 
-  it("does not fall back to list prices when Core rejects the detail", () => {
-    detailState = { isLoading: false, isError: true, refetch: vi.fn() };
+  it("offers an in-place read retry on transport failure and never falls back to list prices", () => {
+    const refetch = vi.fn();
+    detailState = { isLoading: false, isError: true, refetch };
     render(<Recommendations />);
     fireEvent.click(screen.getByText("عرض التفاصيل"));
-    expect(screen.queryByText(copy.heading)).toBeNull();
+    const sheet = within(screen.getByRole("region", {name:"تفاصيل الصفقة والمتابعة"}));
+    expect(sheet.queryByText(copy.heading)).toBeNull();
+    expect(sheet.getByRole("alert").textContent).toBe("تعذر فتح هذه التوصية.");
+    fireEvent.click(sheet.getByRole("button", {name:"إعادة القراءة"}));
+    expect(refetch.mock.calls).toEqual([[{cancelRefetch:false}]]);
+    expect(mutate).not.toHaveBeenCalled();
   });
 
   it("requires explicit confirmation before close and sends only public_ref with an idempotency key", () => {
