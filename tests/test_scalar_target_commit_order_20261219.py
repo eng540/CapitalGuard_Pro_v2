@@ -40,6 +40,9 @@ def child(url, phase):
     if phase == 'protected-hit-recorded-zero':
         tp1, tp2 = {**tp1, 'close_percent':0}, {**tp2, 'close_percent':100}
     targets = [tp1] if terminal else [tp1, tp2]
+    if phase == 'protected-hit-legacy-native-ambiguous':
+        tp2 = {'price':'110','close_percent':30}
+        targets = [tp1, tp2, {'price':'140','close_percent':30}]
     follower_id = None
     uow.create_tables()
     with uow.session_scope() as session:
@@ -54,18 +57,30 @@ def child(url, phase):
         if phase.startswith('protected-hit-legacy-'):
             hit = {'mode':'AUTO','price':110.0}
             partial = {**hit,'lifecycle_close_percent':40.0}
-            if phase == 'protected-hit-legacy-native-paired':
+            if phase.startswith('protected-hit-legacy-native-'):
                 rec.native_order_kind = 'LIMIT'
                 rec.native_acceptance_revision = 'offline-native-terms'
                 hit = {'mode':'NATIVE_LIMIT','price':110.0,'contract_price':'110','revision':'offline-native-terms',
                        'sequence':8,'venue_ts_ms':1890000000000}
+                if phase == 'protected-hit-legacy-native-missing-link':
+                    hit.pop('sequence')
                 partial = {**hit,'price':'110','original_close_percent':'40','lifecycle_close_percent':40.0}
+                if phase == 'protected-hit-legacy-native-rounded-share':
+                    partial['original_close_percent'] = 40.0  # rounded projection is not exact text proof
+            if phase == 'protected-hit-legacy-auto-unrelated':
+                from capitalguard.domain.scalar_crossing import scalar_crossing_fields
+                hit.update(scalar_crossing_fields(None))
             session.add(RecommendationEvent(recommendation_id=rid, event_type='TP1_HIT', event_data=hit))
             if phase == 'protected-hit-legacy-interleaved':
                 session.add(RecommendationEvent(recommendation_id=rid, event_type='TP_UPDATED', event_data={'mode':'MANUAL'}))
-            if phase != 'protected-hit-legacy-missing-share':
+            if phase not in ('protected-hit-legacy-missing-share', 'protected-hit-legacy-auto-unrelated'):
                 rec.open_size_percent = D(60)
                 session.add(RecommendationEvent(recommendation_id=rid, event_type='PARTIAL', event_data=partial))
+            if phase == 'protected-hit-legacy-native-ambiguous':
+                rec.open_size_percent = D(30)
+                session.add(RecommendationEvent(recommendation_id=rid, event_type='TP2_HIT', event_data=hit))
+                session.add(RecommendationEvent(recommendation_id=rid, event_type='PARTIAL',
+                    event_data={**partial, 'original_close_percent':'30', 'lifecycle_close_percent':30.0}))
         if terminal:
             user = UserRepository(session).find_or_create(telegram_id=5022, first_name='Offline follower')
             follower = UserTrade(user_id=user.id, source_recommendation_id=rid, source_type='TRACKED_RECOMMENDATION',
@@ -122,6 +137,13 @@ def child(url, phase):
 
         if not phase.startswith('protected-hit-legacy-'):
             asyncio.run(evaluate(old, D(tp1['price'])))
+        if phase == 'protected-hit-legacy-auto-unrelated':
+            # Not a production call path: use the real partial writer to create a separate
+            # effect and prove identical price/mode/empty provenance is not a target link.
+            async def unrelated():
+                with uow.session_scope() as session:
+                    await lifecycle.partial_close_async(rid,'5021',D(25),D(110),session,triggered_by='AUTO')
+            asyncio.run(unrelated())
         before = edit_snapshot()
         first = before[0]
         assert [kind for kind, _ in effect(first)][0] == 'TP1_HIT'
@@ -131,9 +153,14 @@ def child(url, phase):
             'protected-hit-rounded-price-alias': [{**tp1, 'price':'110'}, new_tp2],
             'protected-hit-different-share': [{**tp1, 'close_percent':35}, new_tp2],
             'protected-hit-removed': [new_tp2],
+            'protected-hit-legacy-auto-unrelated': [{**tp1,'close_percent':25},new_tp2],
+            'protected-hit-legacy-native-ambiguous': [tp1,tp2,{'price':'145','close_percent':30}],
         }.get(phase, [tp1, new_tp2])
         if phase in ('protected-hit-different-price','protected-hit-different-share','protected-hit-removed',
-                     'protected-hit-rounded-price-alias', 'protected-hit-legacy-missing-share', 'protected-hit-legacy-interleaved'):
+                     'protected-hit-rounded-price-alias', 'protected-hit-legacy-missing-share', 'protected-hit-legacy-interleaved',
+                     'protected-hit-legacy-paired', 'protected-hit-legacy-auto-unrelated',
+                     'protected-hit-legacy-native-missing-link', 'protected-hit-legacy-native-ambiguous',
+                     'protected-hit-legacy-native-rounded-share'):
             if phase == 'protected-hit-rounded-price-alias':
                 assert effect(first)[0][1]['price'] == 110.0 and D(tp1['price']) != D('110')
             from capitalguard.interfaces.telegram.management_handlers import _user_error_text
@@ -331,12 +358,14 @@ def test_pg_scalar_target_respects_manual_close_commit_order(pg_target, phase):
 
 
 @pytest.mark.parametrize('phase', ['protected-hit-different-price','protected-hit-different-share','protected-hit-removed',
-    'protected-hit-rounded-price-alias','protected-hit-legacy-missing-share','protected-hit-legacy-interleaved'])
+    'protected-hit-rounded-price-alias','protected-hit-legacy-missing-share','protected-hit-legacy-interleaved',
+    'protected-hit-legacy-paired','protected-hit-legacy-auto-unrelated','protected-hit-legacy-native-missing-link',
+    'protected-hit-legacy-native-ambiguous','protected-hit-legacy-native-rounded-share'])
 def test_pg_scalar_target_edit_rejects_changed_or_unproven_hit_slot(pg_target, phase):
     run(pg_target, phase)
 
 
-@pytest.mark.parametrize('phase', ['protected-hit-keep-and-edit-next','protected-hit-legacy-paired',
+@pytest.mark.parametrize('phase', ['protected-hit-keep-and-edit-next',
     'protected-hit-legacy-native-paired','protected-hit-recorded-zero'])
 def test_pg_scalar_target_edit_preserves_hit_and_accepts_unhit_change(pg_target, phase):
     run(pg_target, phase)

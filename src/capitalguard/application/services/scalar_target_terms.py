@@ -1,5 +1,6 @@
 """Token for the target terms already read by the scalar price evaluator."""
 import logging
+from collections import defaultdict
 from decimal import Decimal, InvalidOperation
 
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
@@ -7,7 +8,7 @@ from capitalguard.infrastructure.observability.swallow import log_swallowed as _
 log = logging.getLogger(__name__)
 
 
-def _term(value, *, field='historical_target_evidence'):
+def _term(value, *, field):
     try:
         number = Decimal(str(value))
         if number.is_finite():
@@ -42,48 +43,52 @@ def _hit_index(event_type):
     return None
 
 
-def _paired_partial(hit, after):
-    """Use a matching adjacent writer effect, never the currently editable list."""
-    if after is None or after.event_type != 'PARTIAL' or not isinstance(after.event_data, dict):
-        return None
-    partial = after.event_data
-    mode = hit.get('mode')
-    price_field = 'contract_price' if mode in ('NATIVE_BREAKOUT', 'NATIVE_LIMIT') else 'price'
-    share_field = 'original_close_percent' if price_field == 'contract_price' else 'lifecycle_close_percent'
-    if (mode not in ('AUTO', 'HISTORICAL_REPLAY', 'NATIVE_BREAKOUT', 'NATIVE_LIMIT')
-            or any(hit.get(key) != partial.get(key) for key in
-                   ('mode', 'venue_crossing', 'audit_key', 'revision', 'sequence', 'venue_ts_ms', 'venue_aggregate_id'))):
-        return None
-    price, share = _term(hit.get(price_field)), _term(partial.get(share_field))
-    if isinstance(price, Decimal) and price > 0 and isinstance(share, Decimal) and 0 < share <= 100:
-        if price == _term(partial.get(price_field)):
-            return price, share
-    return None
+def _exact_text_number(value, *, field):
+    number = _term(value, field=field) if isinstance(value, str) else None
+    return number if isinstance(number, Decimal) else None
 
 
-def _recorded_slot(hit, after):
+def _native_effect_key(data):
+    if not isinstance(data, dict):
+        return None
+    mode, revision = data.get('mode'), data.get('revision')
+    seq, venue_ms = data.get('sequence'), data.get('venue_ts_ms')
+    price = _exact_text_number(data.get('contract_price'), field='native.contract_price')
+    if (mode not in ('NATIVE_BREAKOUT', 'NATIVE_LIMIT') or not isinstance(revision, str) or not revision
+            or type(seq) is not int or seq < 0 or type(venue_ms) is not int or venue_ms <= 0
+            or price is None or price <= 0):
+        return None
+    return mode, revision, seq, venue_ms, price
+
+
+def _recorded_slot(hit, native_hits, native_partials):
     data = hit.event_data
     if not isinstance(data, dict):
         return None
-    pair = _paired_partial(data, after)
-    if 'scalar_target_commit' not in data:
-        return pair  # no legacy assumption of 0% if the partial is missing
-    entry = data['scalar_target_commit']
-    if not isinstance(entry, dict) or data.get('mode') != 'AUTO':
+    if 'scalar_target_commit' in data:
+        # The current scalar writer records its exact applied share and price
+        # in the hit itself, in the same transaction as the exit effects.
+        entry = data['scalar_target_commit']
+        if not isinstance(entry, dict) or data.get('mode') != 'AUTO':
+            return None
+        price = _exact_text_number(entry.get('price'), field='scalar_target_commit.price')
+        share = _exact_text_number(entry.get('partial_close_percent'), field='scalar_target_commit.partial_close_percent')
+        if (price is None or price <= 0 or share is None or not 0 <= share <= 100
+                or _term(data.get('price'), field='hit.price') != _term(float(price), field='hit.price_projection')):
+            return None
+        return price, share
+
+    # No inference from position, adjacent rows, rounded shares, or market
+    # point alone. A native contract can name two targets at the same price
+    # and point; use this typed identity only when it is unique in the ledger.
+    key = _native_effect_key(data)
+    if key is None or len(native_hits[key]) != 1 or len(native_partials[key]) != 1:
         return None
-    price, share = _term(entry.get('price')), _term(entry.get('partial_close_percent'))
-    if not isinstance(price, Decimal) or price <= 0 or not isinstance(share, Decimal) or not 0 <= share <= 100:
+    partial = native_partials[key][0]
+    share = _exact_text_number(partial.event_data.get('original_close_percent'), field='native.original_close_percent')
+    if partial.id <= hit.id or share is None or not 0 < share <= 100:
         return None
-    # Exact text is authoritative in new AUTO events. Cross-check their legacy
-    # float projection and, when the share was positive, its companion event.
-    projected_price = _term(float(price))
-    if _term(data.get('price')) != projected_price:
-        return None
-    if share and pair != (projected_price, _term(float(share))):
-        return None
-    if not share and pair is not None:
-        return None
-    return price, share
+    return key[-1], share
 
 
 def require_preserved_hit_targets(events, new_targets):
@@ -99,7 +104,13 @@ def require_preserved_hit_targets(events, new_targets):
     recorded = sorted((event for event in events if event.id is not None), key=lambda event: event.id)
     seen = set()
     _, replacement = scalar_target_terms(new_targets, ())
-    for pos, hit in enumerate(recorded):
+    native_hits, native_partials = defaultdict(list), defaultdict(list)
+    for row in recorded:
+        if row.id in hit_ordinals or row.event_type == 'PARTIAL':
+            key = _native_effect_key(row.event_data)
+            if key is not None:
+                (native_hits if row.id in hit_ordinals else native_partials)[key].append(row)
+    for hit in recorded:
         idx = hit_ordinals.get(hit.id)
         if idx is None:
             continue
@@ -108,7 +119,7 @@ def require_preserved_hit_targets(events, new_targets):
         seen.add(idx)
         if idx > len(replacement):
             raise ValueError(HIT_TARGET_CHANGED)
-        proven = _recorded_slot(hit, recorded[pos + 1] if pos + 1 < len(recorded) else None)
+        proven = _recorded_slot(hit, native_hits, native_partials)
         if proven is None:
             raise ValueError(HIT_TARGET_UNPROVEN)
         if replacement[idx - 1] != proven:
