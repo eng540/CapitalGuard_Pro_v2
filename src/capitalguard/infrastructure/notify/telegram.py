@@ -14,7 +14,7 @@ from telegram.request import HTTPXRequest
 from capitalguard.application.services.channel_post_edit_audit import capture_message
 from capitalguard.config import settings
 from capitalguard.domain.entities import Recommendation, RecommendationStatus
-from capitalguard.domain.ports import NotificationReplyAnchorUnavailable
+from capitalguard.domain.ports import TelegramReplyOriginalNotFound
 from capitalguard.interfaces.telegram.ui_texts import build_trade_card_text
 from capitalguard.application.services.plan_source_access import carries_plan
 from capitalguard.interfaces.telegram.keyboards import public_channel_keyboard
@@ -208,7 +208,7 @@ class TelegramNotifier:
             if require_reply and isinstance(e, BadRequest) and str(e).casefold() in {
                 "message to be replied not found", "reply message not found", "replied message not found",
             }:
-                raise NotificationReplyAnchorUnavailable() from None
+                raise TelegramReplyOriginalNotFound() from None
             log.error("Reply failed %s/%s (%s)", chat_id, message_id, type(e).__name__)
             return False
 # --- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE ---

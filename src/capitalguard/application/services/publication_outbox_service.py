@@ -22,7 +22,7 @@ from capitalguard.application.services.identity_service import IdentityService
 from capitalguard.domain.entry_plan import reviewed_plan_terms
 from capitalguard.domain.native_spot_paper import is_native_spot_paper_revision
 from capitalguard.application.services.publication_pickup_trace import PickupScan, PickupTrace, Stamp, pickup_stamp
-from capitalguard.domain.ports import NotificationReplyAnchorUnavailable
+from capitalguard.domain.ports import NotificationReplyAnchorUnavailable, TelegramReplyOriginalNotFound
 from capitalguard.infrastructure.db.uow import session_scope
 from capitalguard.infrastructure.observability.metrics import (
     OUTBOX_ATTEMPTS_TOTAL,
@@ -30,7 +30,7 @@ from capitalguard.infrastructure.observability.metrics import (
     OUTBOX_QUEUE_SIZE,
 )
 from capitalguard.application.services.channel_post_edit_audit import (
-    ALERT as CHANNEL_EDIT_ALERT, settle_system_post, telegram_ack,
+    ABSENCE_ALERT, ALERT as CHANNEL_EDIT_ALERT, record_unavailable_reply_anchor, settle_system_post, telegram_ack,
 )
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
@@ -115,6 +115,8 @@ _LIVE_NOTICE_KEY = 'LIFECYCLE_NOTICE'
 LIVE_ANCHOR_BLOCKED = 'LIVE_LIFECYCLE_REPLY_ANCHOR_BLOCKED'
 LIVE_SEND_UNCONFIRMED = 'LIVE_LIFECYCLE_REPLY_UNCONFIRMED'
 EDIT_SEND_UNCONFIRMED = 'POST_EDIT_ALERT_UNCONFIRMED'
+ABSENCE_SEND_UNCONFIRMED = 'POST_ABSENCE_ALERT_UNCONFIRMED'
+_PRIVATE_POST_ALERTS = {CHANNEL_EDIT_ALERT: EDIT_SEND_UNCONFIRMED, ABSENCE_ALERT: ABSENCE_SEND_UNCONFIRMED}
 
 
 def _ordered_spot_payload(payload):
@@ -290,12 +292,12 @@ class PublicationOutboxService:
         if cohort is not None and cohort[1] == 'PLAN':
             if reviewed_plan_terms(cohort[1], cohort[0], cohort[2]) is None:
                 return []
-            if operation not in (PublicationDeliveryOperation.CREATE.value, PublicationDeliveryOperation.UPDATE.value, CHANNEL_EDIT_ALERT):
+            if operation not in (PublicationDeliveryOperation.CREATE.value, PublicationDeliveryOperation.UPDATE.value, *_PRIVATE_POST_ALERTS):
                 if operation != PublicationDeliveryOperation.REPLY.value or not self._plan_notice_text(
                         session, recommendation_id, cohort[0], payload, event_key):
                     return []
         normalized_channel_ids = sorted({int(value) for value in channel_ids})
-        if operation not in {PublicationDeliveryOperation.FOLLOWER_NOTICE.value, CHANNEL_EDIT_ALERT}:
+        if operation not in {PublicationDeliveryOperation.FOLLOWER_NOTICE.value, *_PRIVATE_POST_ALERTS}:
             self._ensure_channel_refs(session, recommendation_id, normalized_channel_ids)
         deliveries: List[PublicationDelivery] = []
         live_notice = operation in _CHANNEL_NOTICE_OPERATIONS and not _ordered_spot_payload(payload)
@@ -430,7 +432,7 @@ class PublicationOutboxService:
             plan_text = None
             if cohort is not None and cohort[1] == 'PLAN':
                 if reviewed_plan_terms(cohort[1], cohort[0], cohort[2]) is not None:
-                    if delivery.operation in (PublicationDeliveryOperation.CREATE.value, PublicationDeliveryOperation.UPDATE.value, CHANNEL_EDIT_ALERT):
+                    if delivery.operation in (PublicationDeliveryOperation.CREATE.value, PublicationDeliveryOperation.UPDATE.value, *_PRIVATE_POST_ALERTS):
                         plan_text = ''  # Card operations and private edit evidence do not send lifecycle replies.
                     elif delivery.operation == PublicationDeliveryOperation.REPLY.value:
                         prefix = self._key(delivery.recommendation_id, delivery.telegram_channel_id,
@@ -497,13 +499,13 @@ class PublicationOutboxService:
                     return {"bucket": "skipped", "item": {"channel_id": delivery.telegram_channel_id, "reason": "Recommendation not activated"}}
             ordered_notice = _is_ordered_spot_notice(delivery)
             live_notice = _is_live_channel_notice(delivery)
-            edit_alert = delivery.operation == CHANNEL_EDIT_ALERT
-            single_send = ordered_notice or live_notice or edit_alert
-            if (live_notice or edit_alert) and (delivery.attempts or 0) > 0 and delivery.status in (
+            private_alert_code = _PRIVATE_POST_ALERTS.get(delivery.operation)
+            single_send = ordered_notice or live_notice or bool(private_alert_code)
+            if (live_notice or private_alert_code) and (delivery.attempts or 0) > 0 and delivery.status in (
                     PublicationDeliveryStatus.PENDING.value, PublicationDeliveryStatus.RETRY.value):
                 # A row left retryable by an older worker may already have reached Telegram.
                 # Seal it without a network call; CAS avoids overriding a concurrent terminal record.
-                terminal_code = EDIT_SEND_UNCONFIRMED if edit_alert else LIVE_SEND_UNCONFIRMED
+                terminal_code = private_alert_code or LIVE_SEND_UNCONFIRMED
                 sealed = session.query(PublicationDelivery).filter(
                     PublicationDelivery.id == delivery_id,
                     PublicationDelivery.status.in_((PublicationDeliveryStatus.PENDING.value,
@@ -638,13 +640,13 @@ class PublicationOutboxService:
                 if not isinstance(result, tuple) or len(result) != 2:
                     raise RuntimeError("Telegram notifier returned no message identifier")
                 target_message_id = result[1]
-            elif operation == CHANNEL_EDIT_ALERT:
+            elif private_alert_code:
                 text = payload.get("text")
                 if not isinstance(text, str) or not text or type(channel_id) is not int or channel_id <= 0:
-                    raise RuntimeError("Invalid private edit alert")
+                    raise RuntimeError("Invalid private post alert")
                 sent = await self.notifier.send_private_edit_alert_once(channel_id, text)
                 if not isinstance(sent, tuple) or len(sent) != 2 or sent[0] != channel_id or not _valid_post_id(sent[1]):
-                    raise TelegramNotConfirmed("edit alert not confirmed")
+                    raise TelegramNotConfirmed("private post alert not confirmed")
                 target_message_id = sent[1]
             elif operation == PublicationDeliveryOperation.FOLLOWER_NOTICE.value:
                 text = str(payload.get('text') or '')
@@ -764,6 +766,7 @@ class PublicationOutboxService:
             )
             return {"bucket": "success", "item": {"channel_id": channel_id, "attempt": attempt}}
         except Exception as exc:
+            observed_at = datetime.now(timezone.utc) if isinstance(exc, TelegramReplyOriginalNotFound) else None
             from capitalguard.interfaces.telegram.ui_texts import CardBuildError
 
             card_build_failed = isinstance(exc, CardBuildError)
@@ -776,7 +779,7 @@ class PublicationOutboxService:
             error_code = ("ORDERED_SPOT_DESTINATION_CHANGED" if destination_changed else
                           "ORDERED_SPOT_SEND_UNCONFIRMED" if ordered_notice else
                           LIVE_ANCHOR_BLOCKED if live_notice and isinstance(exc, NotificationReplyAnchorUnavailable) else
-                          EDIT_SEND_UNCONFIRMED if edit_alert else
+                          private_alert_code if private_alert_code else
                           LIVE_SEND_UNCONFIRMED if live_notice else
                           "CARD_BUILD_FAILED" if card_build_failed else _safe_error_code(exc))
             with session_scope() as session:
@@ -789,6 +792,14 @@ class PublicationOutboxService:
                     )
                     if operation == "UPDATE":
                         settle_system_post(session, self, delivery)
+                    if live_notice and isinstance(exc, TelegramReplyOriginalNotFound):
+                        try:
+                            # A secondary notification must not roll back the original failure state.
+                            with session.begin_nested():
+                                record_unavailable_reply_anchor(session, self, delivery, channel_id=channel_id,
+                                    message_id=pinned_post_id, create_id=pinned_create_id, observed_at=observed_at)
+                        except Exception as alert_exc:
+                            logger.warning("Private post absence evidence not queued: %s", _safe_error_code(alert_exc))
                     session.commit()
             OUTBOX_DELIVERIES_TOTAL.labels(operation=operation, status=next_status).inc()
             logger.warning(
@@ -856,13 +867,13 @@ class PublicationOutboxService:
                 attempted = (row.attempts or 0) > 0
                 ordered_notice = attempted and _is_ordered_spot_notice(row)
                 live_notice = attempted and _is_live_channel_notice(row)
-                edit_alert = attempted and row.operation == CHANNEL_EDIT_ALERT
-                exhausted = ordered_notice or live_notice or edit_alert or (row.attempts or 0) >= self.max_attempts
+                private_alert_code = _PRIVATE_POST_ALERTS.get(row.operation) if attempted else None
+                exhausted = ordered_notice or live_notice or bool(private_alert_code) or (row.attempts or 0) >= self.max_attempts
                 row.status = (
                     PublicationDeliveryStatus.FAILED.value if exhausted else PublicationDeliveryStatus.RETRY.value
                 )
                 row.last_error = ("ORDERED_SPOT_SEND_UNCONFIRMED" if ordered_notice else
-                                  EDIT_SEND_UNCONFIRMED if edit_alert else
+                                  private_alert_code if private_alert_code else
                           LIVE_SEND_UNCONFIRMED if live_notice else "STALE_PROCESSING")
                 if row.operation == "UPDATE":
                     settle_system_post(session, self, row)

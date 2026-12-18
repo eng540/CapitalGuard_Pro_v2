@@ -11,6 +11,7 @@ from capitalguard.infrastructure.db.models import Channel, PublicationDelivery, 
 
 log = logging.getLogger(__name__)
 ALERT = "POST_EDIT_ALERT"
+ABSENCE_ALERT = "POST_ABSENT"
 _STATE = "channel_post_edit_evidence"
 # The PTB notifier provides actual Message acknowledgements without changing notifier return contracts.
 telegram_ack: ContextVar[list | None] = ContextVar("channel_post_edit_ack", default=None)
@@ -55,6 +56,47 @@ def _snippet(text):
     return escape(text[:800] + ("… [مقتطف]" if len(text) > 800 else ""))
 
 
+def _private_post_recipients(session, rec_id, channel_id):
+    owner = session.query(User).join(Recommendation, Recommendation.analyst_id == User.id).join(
+        Channel, (Channel.analyst_id == User.id) & (Channel.telegram_channel_id == channel_id)
+    ).filter(Recommendation.id == rec_id, Channel.is_active.is_(True)).one_or_none()
+    if owner is None or not owner.is_active or type(owner.telegram_user_id) is not int or owner.telegram_user_id <= 0:
+        return set()
+    recipients = {owner.telegram_user_id}
+    admin = str(settings.TELEGRAM_ADMIN_CHAT_ID or "").strip()
+    if re.fullmatch(r"[1-9][0-9]{0,15}", admin):
+        recipients.add(int(admin))
+    return recipients
+
+
+def record_unavailable_reply_anchor(session, outbox, delivery, *, channel_id, message_id, create_id, observed_at):
+    """Record only an explicit provider rejection on a still-bound, dated CREATE."""
+    if not re.fullmatch(r"-100[1-9][0-9]*", str(channel_id)):
+        return
+    original = _locked_create(session, delivery.recommendation_id, channel_id, message_id)
+    if original is None or original.id != create_id or outbox._original_live_post(
+        session, delivery.recommendation_id, channel_id,
+    ) != (create_id, message_id):
+        return
+    recipients = _private_post_recipients(session, delivery.recommendation_id, channel_id)
+    if not recipients:
+        return
+    key = f"post-unavailable:{channel_id}:{message_id}"
+    if session.query(PublicationDelivery.id).filter_by(recommendation_id=delivery.recommendation_id, operation=ABSENCE_ALERT).filter(
+        PublicationDelivery.idempotency_key.endswith(f":event:{key}")
+    ).first():
+        return
+    when = observed_at.strftime("%Y-%m-%d %H:%M:%S UTC")
+    link = f"https://t.me/c/{str(channel_id)[4:]}/{message_id}"
+    text = ("تعذّر الوصول إلى منشور التوصية عند الرد عليه.\n"
+            "الأساس: تيليجرام أفاد بأن المنشور الأصلي لم يُعثر عليه عند محاولة الرد على الرسالة المسجلة. لا يثبت ذلك حذف المنشور.\n"
+            f"الوقت: {when}\n<a href=\"{link}\">رابط المنشور المسجل</a>")
+    evidence = {"basis": "TELEGRAM_REPLY_ORIGINAL_NOT_FOUND", "channel_id": str(channel_id),
+                "message_id": str(message_id), "observed_at": observed_at.isoformat()}
+    outbox.enqueue_operation(session, delivery.recommendation_id, recipients, ABSENCE_ALERT, key,
+                             {"text": text, "post_unavailable_evidence": evidence})
+
+
 def _notify(session, outbox, delivery, observed, state):
     timestamp, text = observed
     digest = _digest(text)
@@ -74,15 +116,9 @@ def _notify(session, outbox, delivery, observed, state):
     if isinstance(baseline, str) and digest == _digest(baseline):
         return "SYSTEM_OR_UNCHANGED"
 
-    owner = session.query(User).join(Recommendation, Recommendation.analyst_id == User.id).join(
-        Channel, (Channel.analyst_id == User.id) & (Channel.telegram_channel_id == delivery.telegram_channel_id)
-    ).filter(Recommendation.id == delivery.recommendation_id, Channel.is_active.is_(True)).one_or_none()
-    if owner is None or not owner.is_active or type(owner.telegram_user_id) is not int or owner.telegram_user_id <= 0:
+    recipients = _private_post_recipients(session, delivery.recommendation_id, delivery.telegram_channel_id)
+    if not recipients:
         return "NO_PRIVATE_RECIPIENT"
-    recipients = {owner.telegram_user_id}
-    admin = str(settings.TELEGRAM_ADMIN_CHAT_ID or "").strip()
-    if re.fullmatch(r"[1-9][0-9]{0,15}", admin):
-        recipients.add(int(admin))
     chat = str(delivery.telegram_channel_id)
     link = f"https://t.me/c/{chat[4:]}/{delivery.telegram_message_id}"
     when = datetime.fromtimestamp(timestamp, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")

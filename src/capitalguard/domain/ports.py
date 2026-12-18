@@ -11,7 +11,11 @@ class RecommendationRepoPort(Protocol):
     def set_channel_message(self, rec_id: int, channel_id: int, message_id: int) -> Recommendation: ...
 
 class NotificationReplyAnchorUnavailable(RuntimeError):
-    """Transport explicitly rejected the referenced original message."""
+    """A required reply has no usable original-message binding."""
+
+
+class TelegramReplyOriginalNotFound(NotificationReplyAnchorUnavailable):
+    """Telegram explicitly rejected the required reply because it could not find the original."""
 
 
 class NotifierPort(Protocol):
