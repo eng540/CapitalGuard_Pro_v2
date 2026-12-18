@@ -12,6 +12,7 @@ import { WorkspaceAccess } from "./components/WorkspaceAccess";
 const Workspace = lazy(() => import("./pages/Workspace"));
 const Recommendations = lazy(() => import("./pages/Recommendations"));
 const Historical = lazy(() => import("./pages/Historical"));
+const SignalDiscovery = lazy(() => import("./pages/SignalDiscovery"));
 const RiskStudio = lazy(() => import("./pages/RiskStudio"));
 const Admin = lazy(() => import("./pages/Admin"));
 const AnalystWorkspace = lazy(() => import("./pages/AnalystWorkspace"));
@@ -37,6 +38,7 @@ function Router() {
       <Route path="/recommendations"><WorkspaceAccess destination="positions"><Recommendations /></WorkspaceAccess></Route>
       <Route path="/analyst/workspace"><WorkspaceAccess destination="create"><AnalystWorkspace /></WorkspaceAccess></Route>
       <Route path="/historical"><WorkspaceAccess destination="audit"><Historical /></WorkspaceAccess></Route>
+      <Route path="/signal-discovery"><WorkspaceAccess destination="positions"><SignalDiscovery /></WorkspaceAccess></Route>
       <Route path="/analysts"><WorkspaceAccess destination="positions"><Analysts /></WorkspaceAccess></Route>
       <Route path="/analysts/:code/proof/:ref"><WorkspaceAccess destination="positions"><AnalystProof /></WorkspaceAccess></Route>
       <Route path="/analysts/:code"><WorkspaceAccess destination="positions"><AnalystDossier /></WorkspaceAccess></Route>

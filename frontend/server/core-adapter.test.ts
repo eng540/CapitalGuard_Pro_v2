@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { coreCloseUserTrade, coreConfirmAnalystRecommendation, coreCorrectHistoricalItem, coreCreateHistoricalIntake, coreGetAnalystAssets, coreGetAnalystRecommendationPublication, coreGetAnalysts, coreGetHistoricalTrustReadiness, coreGetSignalDiscovery, coreGetOperationsFeed, coreGetPrice, coreGetR5Readiness, coreGetTraderHistorical, coreGetTraderReadModel, coreGetTraderRecommendationDetail, coreGetTraderRecommendations, coreMoveUserTradeStopToBreakeven, corePartialCloseUserTrade, corePreviewAnalystRecommendation, coreReadOnlyFetch, coreReplayReviewedBatchFromBinance, coreReviewHistoricalBatch, coreUpdatePendingUserTradeEntry, coreVerifyTelegramInitData, getCoreConfig, HISTORICAL_INTAKE_KEY_REQUIRED, probeCoreHealth } from "./core-adapter";
+import { coreCloseUserTrade, coreConfirmAnalystRecommendation, coreCorrectHistoricalItem, coreCreateHistoricalIntake, coreGetAnalystAssets, coreGetAnalystRecommendationPublication, coreGetAnalysts, coreGetHistoricalTrustReadiness, coreGetApprovedSignalDiscovery, coreGetSignalDiscovery, coreGetOperationsFeed, coreGetPrice, coreGetR5Readiness, coreGetTraderHistorical, coreGetTraderReadModel, coreGetTraderRecommendationDetail, coreGetTraderRecommendations, coreMoveUserTradeStopToBreakeven, corePartialCloseUserTrade, corePreviewAnalystRecommendation, coreReadOnlyFetch, coreReplayReviewedBatchFromBinance, coreReviewHistoricalBatch, coreUpdatePendingUserTradeEntry, coreVerifyTelegramInitData, getCoreConfig, HISTORICAL_INTAKE_KEY_REQUIRED, probeCoreHealth } from "./core-adapter";
 
 describe("CapitalGuard Core adapter", () => {
   it("opts in to saved link evidence on the existing actor-owned publication GET only", async () => {
@@ -304,6 +304,18 @@ describe("CapitalGuard Core adapter", () => {
     const result = await coreGetSignalDiscovery({ asset: "btc", windowDays: 30, minPnlPct: 2 }, fakeFetch as typeof fetch, { CAPITALGUARD_CORE_BASE_URL: "https://core.example", CAPITALGUARD_CORE_API_KEY: "private-service-key" });
     expect(requestUrl).toBe("https://core.example/api/webapp/read-models/signals?window_days=30&asset=BTC&min_pnl_pct=2");
     expect(result.items).toEqual([]);
+  });
+
+  it("uses the explicit no-store approved signal read and rejects a legacy response without coverage", async () => {
+    const env = { CAPITALGUARD_CORE_BASE_URL: "https://core.example", CAPITALGUARD_CORE_API_KEY: "fixture-key" };
+    const payload = { ok:true, as_of:"2026-12-18T00:00:00Z",window_days:30, items:[] };
+    const scoped = {...payload,coverage:{scope:"UNAVAILABLE",examined_count:null,limit:200}};
+    const fetcher = vi.fn().mockResolvedValueOnce(new Response(JSON.stringify(scoped)))
+      .mockResolvedValueOnce(new Response(JSON.stringify(payload)));
+    expect(await coreGetApprovedSignalDiscovery({asset:"btc",windowDays:30},fetcher,env)).toEqual(scoped);
+    expect(String(fetcher.mock.calls[0][0])).toBe("https://core.example/api/webapp/read-models/signals?window_days=30&approved_scope_only=true&asset=BTC");
+    expect(fetcher.mock.calls[0][1]).toMatchObject({cache:"no-store"});
+    await expect(coreGetApprovedSignalDiscovery({windowDays:30},fetcher,env)).rejects.toThrow("CAPITALGUARD_CORE_APPROVED_SIGNAL_DISCOVERY_INVALID");
   });
 
   it("keeps trader and analyst read models behind the Core service adapter", async () => {

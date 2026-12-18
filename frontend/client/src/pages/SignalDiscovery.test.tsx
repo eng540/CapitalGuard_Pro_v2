@@ -1,0 +1,43 @@
+import React from "react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import SignalDiscovery from "./SignalDiscovery";
+
+let state: Record<string, unknown>;
+const refetch = vi.fn();
+vi.mock("@/components/DashboardLayout", () => ({ default: ({children}: {children: React.ReactNode}) => <main>{children}</main> }));
+vi.mock("@/lib/trpc", () => ({trpc:{capitalguard:{signalDiscovery:{useQuery:() => ({...state,refetch})}}}}));
+const available = {as_of:"2026-12-18T09:00:00Z",window_days:30,coverage:{scope:"APPROVED_PUBLISHED_ONLY",examined_count:3,limit:200},items:[]};
+const row = {public_ref:"REC-ONLY",analyst_code:"AN-ONE",analyst_name:null,asset:"BTCUSDT",side:"LONG",status:"CLOSED",pnl_pct:null,created_at:null,closed_at:null};
+
+beforeEach(() => {vi.stubGlobal("React", React); state = {}; refetch.mockReset();});
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+
+it("withholds cached and unscoped rows, distinguishes missing authorization from zero matches, and retries only the read", () => {
+  state = {isError:true,data:{...available,items:[row]}};
+  const view=render(<SignalDiscovery/>);
+  expect(screen.getByRole("alert").textContent).toContain("تعذر تحميل الإشارات");
+  expect(screen.queryByText("REC-ONLY")).toBeNull();
+  fireEvent.click(screen.getByRole("button", {name:"إعادة القراءة"}));
+  expect(refetch.mock.calls).toEqual([[{cancelRefetch:false}]]);
+  state={data:{...available,coverage:{scope:"UNAVAILABLE",examined_count:null,limit:200}}};
+  view.rerender(<SignalDiscovery/>);
+  expect(screen.getByRole("alert").textContent).toContain("نطاق الاكتشاف غير متاح");
+  expect(screen.queryByText(/لا توجد إشارات مطابقة/)).toBeNull();
+  state={data:{...available,coverage:undefined,items:[row]}};
+  view.rerender(<SignalDiscovery/>);
+  expect(screen.queryByText("REC-ONLY")).toBeNull();
+  state={data:available}; view.rerender(<SignalDiscovery/>);
+  expect(screen.getByRole("status").textContent).toContain("لا توجد إشارات مطابقة");
+  expect(screen.getByText(/المطابقة: 0 من 3/)).toBeTruthy();
+});
+
+it("names the denominator of the bounded read and never labels a missing closed outcome as open", ()=>{
+  state={data:{...available,items:[row,{...row,public_ref:"REC-ZERO",pnl_pct:0}]}};
+  render(<SignalDiscovery/>);
+  expect(screen.getByText(/المطابقة: 2 من 3/)).toBeTruthy();
+  expect(screen.getByText(/ليس كل السوق/)).toBeTruthy();
+  expect(screen.getByText("غير متاحة")).toBeTruthy();
+  expect(screen.getByText("0.00%")).toBeTruthy();
+  expect(screen.queryByText("مفتوحة")).toBeNull();
+});
