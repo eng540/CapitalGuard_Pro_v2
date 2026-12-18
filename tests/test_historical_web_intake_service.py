@@ -357,3 +357,27 @@ def test_same_field_corrections_append_once_and_keep_original_evidence(db_sessio
         HistoricalFinancialCandidate.field_type == "ENTRY", HistoricalFinancialCandidate.extractor_version == "user-correction-v2",
     )).scalars().all()
     assert set(values) == {"102", "103"}
+
+
+@pytest.mark.parametrize("market", ["SPOT", "FUTURES"])
+def test_quick_correction_persists_selected_market_and_only_reports_remaining_fields(db_session, market):
+    service = HistoricalWebIntakeService()
+    user = UserRepository(db_session).find_or_create(telegram_id=941132, user_type=UserType.ANALYST)
+    batch = service.create_batch(db_session, requested_by_user_id=user.id, source_kind="MANUAL_ADMIN_IMPORT",
+                                 input_mode="PASTE", items=[{"raw_text": "PEPEUSDT LONG"}])["batch"]
+    item_id = batch["items"][0]["id"]
+    scope = dict(batch_id=batch["id"], item_id=item_id, requested_by_user_id=user.id)
+    initial = service.correct_item(db_session, **scope, fields={"asset": "PEPEUSDT", "side": "LONG", "entry": "0.01"},
+                                   idempotency_key="quick-edit-price-fixture")["batch"]["items"][0]
+    assert initial["canonical"]["market"] is None and set(initial["missing_fields"]) == {"stop_loss", "targets", "market"}
+    response = service.correct_item(db_session, **scope, fields={"market": market},
+                                    idempotency_key="quick-edit-market-fixture")["batch"]["items"][0]
+    assert response["canonical"]["market"] == market
+    assert set(response["missing_fields"]) == {"stop_loss", "targets"}
+    final = service.correct_item(db_session, **scope, fields={"stop_loss": "0.009", "targets": [{"price": "0.012", "percentage": 100}]},
+                                 idempotency_key="quick-edit-finish-fixture")["batch"]["items"][0]
+    assert final["semantic_status"] == "SUCCESS" and not final["missing_fields"]
+    db_session.expire_all()
+    reloaded = service.get_batch(db_session, batch_id=batch["id"], requested_by_user_id=user.id)["batch"]["items"][0]
+    assert reloaded["canonical"]["market"] == market and reloaded["missing_fields"] == []
+    assert reloaded["canonical"]["targets"] == [{"price": "0.012", "index": 1, "percentage": 100}]

@@ -56,11 +56,12 @@ export function IntakeBatchView({ batch, report, onRefresh }: { batch: IntakeBat
   const single = total === 1 || (total === null && batch.items.length === 1);
   const processed = displayCount(batch.processed_count);
   const changed = displayCount(batch.changed_count);
+  const result = humanResult(batch.result_status);
   const needsReview = batch.items.length || total === 0
     ? batch.items.filter(item => item.semantic_status === "INCOMPLETE" || item.semantic_status === "CONFLICT").length
     : "غير متاح";
   return <div className="mt-5 rounded-2xl border border-white/10 bg-slate-950/40 p-2 sm:p-4">
-    <div className="flex flex-wrap items-center justify-between gap-3"><div><p className="font-mono text-xs text-cyan-200">{batch.ref}</p><p className="mt-1 text-sm text-muted-foreground">{single ? "رسالة واحدة" : total === null ? "عدد رسائل الدفعة غير متاح" : `دفعة من ${total} رسائل`} · عولج {processed} · تغيّر {changed} · يحتاج إكمال {needsReview}</p></div><div className="flex max-w-full flex-wrap items-center gap-2"><StatusPill value={humanStatus(batch.status)}/><StatusPill value={humanResult(batch.result_status)}/><Button type="button" variant="outline" size="sm" onClick={onRefresh}><RefreshCw className="ml-2 h-3.5 w-3.5"/>تحديث النتائج</Button><a href={historicalSessionPath(batch.id)} className="inline-flex items-center rounded-md border border-white/10 px-2.5 py-1.5 text-xs text-cyan-100 transition hover:border-cyan-300/40 hover:bg-cyan-300/10"><ExternalLink className="ml-1.5 h-3.5 w-3.5"/>فتح الجلسة</a></div></div>
+    <div className="flex flex-wrap items-center justify-between gap-3"><div><p className="font-mono text-xs text-cyan-200">{batch.ref}</p><p className="mt-1 text-sm text-muted-foreground">{single ? "رسالة واحدة" : total === null ? "عدد رسائل الدفعة غير متاح" : `دفعة من ${total} رسائل`} · عولج {processed} · تغيّر {changed} · يحتاج إكمال {needsReview}</p></div><div className="flex max-w-full flex-wrap items-center gap-2"><StatusPill value={batch.status} label={humanStatus(batch.status)}/>{result && <StatusPill value={batch.result_status} label={result}/>}<Button type="button" variant="outline" size="sm" onClick={onRefresh}><RefreshCw className="ml-2 h-3.5 w-3.5"/>تحديث النتائج</Button><a href={historicalSessionPath(batch.id)} className="inline-flex items-center rounded-md border border-white/10 px-2.5 py-1.5 text-xs text-cyan-100 transition hover:border-cyan-300/40 hover:bg-cyan-300/10"><ExternalLink className="ml-1.5 h-3.5 w-3.5"/>فتح الجلسة</a></div></div>
     {report ? <Button type="button" size="sm" variant="outline" className="mt-3 border-violet-400/25 text-violet-100" onClick={() => {
       resultSection.current?.focus({ preventScroll: true });
       resultSection.current?.scrollIntoView?.({ block: "start" });
@@ -106,7 +107,7 @@ function ReplayResult({ view, singleSignal, retryPending, retry }: {
       recordsNote="قد تشمل الأحداث جولات سابقة؛ حالة الشموع تخص الجولة الأحدث." />
     <details className="mt-2 rounded-lg border border-white/10 p-3">
       <summary className="cursor-pointer font-medium">تفاصيل السجل</summary>
-      <p className="mt-2 text-muted-foreground">حالة السجل: {humanStatus(view.status) === view.status ? view.status === "IMPORTED" ? "مستورَد" : "غير متاحة" : humanStatus(view.status)} · المسار التاريخي: {completedWithFullCoverage && !ambiguous ? humanLifecycle(view.lifecycle_status) : "غير محسوم"} · آخر حدث في السجل: {latest ? latest.replay_status === "VERIFIED" ? replayEventLabel(latest.event_type) : replayEventProofLabel(latest.replay_status) : view.events === 0 ? "لا أحداث مسجّلة" : "غير متاح"} · درجة الثقة المسجّلة: <bdi>{view.confidence_score ?? "غير متاحة"}</bdi></p>
+      <p className="mt-2 text-muted-foreground">حالة السجل: {humanStatus(view.status)} · المسار التاريخي: {completedWithFullCoverage && !ambiguous ? humanLifecycle(view.lifecycle_status) : "غير محسوم"} · آخر حدث في السجل: {latest ? latest.replay_status === "VERIFIED" ? replayEventLabel(latest.event_type) : replayEventProofLabel(latest.replay_status) : view.events === 0 ? "لا أحداث مسجّلة" : "غير متاح"} · درجة الثقة المسجّلة: <bdi>{view.confidence_score ?? "غير متاحة"}</bdi></p>
     </details>
   </article>;
 }
@@ -118,16 +119,9 @@ function ExtractedItemCard({ batchId, item, correctionsOpen, onSaved }: { batchI
   const [editing, setEditing] = useState(false);
   const [note, setNote] = useState("");
   const [error, setError] = useState<string | null>(null);
-  const [draft, setDraft] = useState(() => ({
-    asset: String(canonical.asset ?? ""),
-    side: String(canonical.side ?? canonical.direction ?? "LONG").toUpperCase(),
-    entry: String(canonical.entry ?? ""),
-    stopLoss: String(canonical.stop_loss ?? ""),
-    targets: formatTargets(canonical.targets),
-  }));
-  useEffect(() => {
-    setDraft({ asset: String(canonical.asset ?? ""), side: String(canonical.side ?? canonical.direction ?? "LONG").toUpperCase(), entry: String(canonical.entry ?? ""), stopLoss: String(canonical.stop_loss ?? ""), targets: formatTargets(canonical.targets) });
-  }, [item.id, JSON.stringify(canonical)]);
+  const canonicalKey = JSON.stringify(canonical);
+  const [draft, setDraft] = useState(() => correctionDraft(canonical));
+  useEffect(() => setDraft(correctionDraft(JSON.parse(canonicalKey))), [item.id, canonicalKey]);
   const canCorrect = correctionsOpen && !["DUPLICATE", "REJECTED"].includes(item.status.toUpperCase());
   const correction = trpc.capitalguard.historicalCorrectItem.useMutation({
     onSuccess: () => { attempt.current = null; setNote(""); setEditing(false); setError(null); onSaved(); },
@@ -142,26 +136,106 @@ function ExtractedItemCard({ batchId, item, correctionsOpen, onSaved }: { batchI
       setError("تحقّق من جميع الأهداف: أدخل سعرًا موجبًا لكل هدف، ونسبة بين 0 و100 عند إضافتها بعد @. لم يُرسل التعديل.");
       return;
     }
-    if (!draft.asset.trim() || !draft.entry.trim() || !draft.stopLoss.trim() || !targets.length) {
-      setError("أكمل الأصل والدخول والوقف وهدفًا واحدًا على الأقل.");
+    const numeric = (value: string) => value.trim() ? Number(value) : undefined;
+    const entry = numeric(draft.entry), stopLoss = numeric(draft.stopLoss);
+    if ([entry, stopLoss].some(value => value !== undefined && (!Number.isFinite(value) || value <= 0))) {
+      setError("سعر الدخول ووقف الخسارة يجب أن يكونا رقمين موجبين. لم يُرسل التعديل.");
       return;
     }
-    const payload = { batchId, itemId: item.id, asset: draft.asset.trim().toUpperCase(), side: draft.side as "LONG" | "SHORT", entry: Number(draft.entry), stopLoss: Number(draft.stopLoss), targets, note: note.trim() || undefined };
+    const previous = correctionDraft(canonical);
+    const changes = {
+      asset: draft.asset !== previous.asset ? draft.asset.trim().toUpperCase() || undefined : undefined,
+      side: draft.side !== previous.side ? draft.side || undefined : undefined,
+      market: draft.market !== previous.market ? draft.market || undefined : undefined,
+      entry: draft.entry !== previous.entry ? entry : undefined,
+      stopLoss: draft.stopLoss !== previous.stopLoss ? stopLoss : undefined,
+      targets: draft.targets !== previous.targets && targets.length ? targets : undefined,
+    };
+    if (!Object.values(changes).some(value => value !== undefined)) {
+      setError("أدخل قيمة جديدة أو اختر قيمة للحقل الناقص قبل الحفظ.");
+      return;
+    }
+    const payload = { batchId, itemId: item.id, ...changes, note: note.trim() || undefined };
     const fingerprint = JSON.stringify(payload);
     if (attempt.current?.fingerprint !== fingerprint) attempt.current = { fingerprint, key: crypto.randomUUID() };
     inFlight.current = true;
     correction.mutate({ ...payload, idempotencyKey: attempt.current.key });
   };
-  return <div className="rounded-xl border border-white/8 bg-white/[.025] p-3"><div className="flex flex-wrap items-center justify-between gap-2"><span className="font-mono text-xs text-violet-200">#{item.order ?? "—"} · {item.item_key ?? `item-${item.id}`}</span><div className="flex flex-wrap items-center gap-2"><StatusPill value={humanStatus(item.semantic_status)}/><StatusPill value={humanSource(item.source_verification)}/>{canCorrect ? <Button type="button" variant="outline" size="sm" onClick={() => { setEditing(value => !value); setError(null); }}><Pencil className="ml-1.5 h-3.5 w-3.5"/>{editing ? "إخفاء التعديل" : "تعديل سريع"}</Button> : null}</div></div><p className="mt-2 line-clamp-2 text-xs text-muted-foreground">{item.raw_text || "بدون نص؛ راجع بيانات الوسائط والمصدر."}</p><p className="mt-2 text-xs text-muted-foreground">زمن المصدر: {item.source_timestamp ? new Date(item.source_timestamp).toLocaleString("ar-SA") : "غير متوفر"}</p>{item.missing_fields.length > 0 ? <p className="mt-2 text-xs text-amber-200">حقول ناقصة: {item.missing_fields.join("، ")}</p> : null}{item.conflicting_fields.length > 0 ? <p className="mt-2 text-xs text-rose-200">تعارض يحتاج قرارًا: {item.conflicting_fields.join("، ")}</p> : null}{item.rejection_reason ? <p className="mt-2 text-xs text-rose-200">سبب الاستبعاد: {item.rejection_reason}</p> : null}{editing ? <div className="mt-3 rounded-lg border border-cyan-300/15 bg-cyan-300/[.03] p-3"><p className="text-xs font-medium text-cyan-100">عدّل القيم ثم احفظها</p><div className="mt-3 grid gap-2 sm:grid-cols-2"><label className="text-xs text-muted-foreground">الأصل<input value={draft.asset} onChange={event => update("asset", event.target.value)} className="mt-1 w-full rounded-lg border border-white/10 bg-slate-950/70 px-2.5 py-2 text-sm text-foreground outline-none"/></label><label className="text-xs text-muted-foreground">الاتجاه<select value={draft.side} onChange={event => update("side", event.target.value)} className="mt-1 w-full rounded-lg border border-white/10 bg-slate-950/70 px-2.5 py-2 text-sm text-foreground outline-none"><option value="LONG">LONG</option><option value="SHORT">SHORT</option></select></label><label className="text-xs text-muted-foreground">الدخول<input inputMode="decimal" value={draft.entry} onChange={event => update("entry", event.target.value)} className="mt-1 w-full rounded-lg border border-white/10 bg-slate-950/70 px-2.5 py-2 text-sm text-foreground outline-none"/></label><label className="text-xs text-muted-foreground">وقف الخسارة<input inputMode="decimal" value={draft.stopLoss} onChange={event => update("stopLoss", event.target.value)} className="mt-1 w-full rounded-lg border border-white/10 bg-slate-950/70 px-2.5 py-2 text-sm text-foreground outline-none"/></label><label className="text-xs text-muted-foreground sm:col-span-2">الأهداف <span className="text-[11px]">(مثال: <bdi dir="ltr">89000@20, 90000@80</bdi>)</span><input dir="ltr" inputMode="decimal" value={draft.targets} onChange={event => update("targets", event.target.value)} className="mt-1 w-full rounded-lg border border-white/10 bg-slate-950/70 px-2.5 py-2 text-sm text-foreground outline-none"/></label></div><label className="mt-2 block text-xs">سبب التصحيح أو ملاحظة (اختياري)<input className="mt-1 w-full rounded-md border border-white/15 bg-background px-2 py-1" value={note} maxLength={240} onChange={event => setNote(event.target.value)}/></label>{error ? <p role="alert" className="mt-2 text-xs text-rose-200">{error}</p> : null}<div className="mt-3 flex gap-2"><Button type="button" size="sm" onClick={save} disabled={correction.isPending}><Save className="ml-1.5 h-3.5 w-3.5"/>{correction.isPending ? "جارٍ الحفظ…" : "حفظ التعديل"}</Button><Button type="button" variant="ghost" size="sm" onClick={() => setEditing(false)}><X className="ml-1.5 h-3.5 w-3.5"/>إلغاء</Button></div></div> : null}<details className="mt-3 rounded-lg border border-cyan-400/10 bg-cyan-400/[.02] p-3"><summary className="cursor-pointer text-xs font-medium text-cyan-100">عرض البيانات المستخرجة</summary><ExtractedFields canonical={canonical}/></details>{item.correction_history_partial ? <p className="mt-3 text-xs text-amber-200">السجل جزئي؛ قد لا تظهر التصحيحات السابقة لتشغيل السجل الإلحاقي.</p> : null}{item.correction_history?.length ? <CorrectionHistory history={item.correction_history}/> : null}</div>;
+  const missing = Array.from(new Set(item.missing_fields)).filter(isCorrectionField);
+  const conflicts = Array.from(new Set(item.conflicting_fields));
+  const source = humanSource(item.source_verification);
+  const keyLabel = item.item_key && !/^item-\d+$/.test(item.item_key) ? item.item_key : null;
+  const inputClass = "mt-1 w-full rounded-lg border border-white/10 bg-slate-950/70 px-2.5 py-2 text-sm text-foreground outline-none";
+  return <div className="rounded-xl border border-white/8 bg-white/[.025] p-3">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <span className="text-xs text-violet-200">{item.order != null ? `البند ${item.order}` : "البند"}{keyLabel && <> · <bdi>{keyLabel}</bdi></>}</span>
+      <div className="flex flex-wrap items-center gap-2">
+        <StatusPill value={item.semantic_status} label={humanStatus(item.semantic_status)}/>
+        {source && <span className="text-xs text-muted-foreground">{source}</span>}
+        {canCorrect && <Button type="button" variant="outline" size="sm" onClick={() => { setEditing(value => !value); setError(null); }}><Pencil className="ml-1.5 h-3.5 w-3.5"/>{editing ? "إخفاء التعديل" : "تعديل سريع"}</Button>}
+      </div>
+    </div>
+    <p className="mt-2 line-clamp-2 text-xs text-muted-foreground">{item.raw_text || "بدون نص؛ راجع بيانات الوسائط والمصدر."}</p>
+    <p className="mt-2 text-xs text-muted-foreground">زمن المصدر: {item.source_timestamp ? new Date(item.source_timestamp).toLocaleString("ar-SA") : "غير متوفر"}</p>
+    {missing.length > 0 && <p className="mt-2 text-xs text-amber-200">حقول ناقصة: {missing.map(field => correctionLabels[field]).join("، ")}</p>}
+    {item.missing_fields.some(field => !isCorrectionField(field)) && <p className="mt-2 text-xs text-amber-200">هناك خطوة في قراءة المصدر لم تكتمل. حدّث النتائج لمتابعة حالتها.</p>}
+    {conflicts.length > 0 && <p className="mt-2 text-xs text-rose-200">تعارض يحتاج قرارًا: {conflicts.map(field => isCorrectionField(field) ? correctionLabels[field] : "اتساق القيم المستخرجة").join("، ")}</p>}
+    {item.rejection_reason && <p className="mt-2 text-xs text-rose-200">سبب الاستبعاد: {item.rejection_reason}</p>}
+    {editing && <div className="mt-3 rounded-lg border border-cyan-300/15 bg-cyan-300/[.03] p-3">
+      <p className="text-xs font-medium text-cyan-100">عدّل القيم ثم احفظها</p>
+      <div className="mt-3 grid gap-2 sm:grid-cols-2">
+        <label className="text-xs text-muted-foreground">{correctionLabels.asset}<input value={draft.asset} onChange={event => update("asset", event.target.value)} className={inputClass}/></label>
+        <label className="text-xs text-muted-foreground">{correctionLabels.side}<select value={draft.side} onChange={event => update("side", event.target.value as CorrectionDraft["side"])} className={inputClass}>
+          <option value="">اختر الاتجاه</option><option value="LONG">شراء</option><option value="SHORT">بيع</option>
+        </select></label>
+        <label className="text-xs text-muted-foreground">{correctionLabels.market}<select value={draft.market} onChange={event => update("market", event.target.value as CorrectionDraft["market"])} className={inputClass}>
+          <option value="">اختر السوق</option><option value="SPOT">{markets.SPOT}</option><option value="FUTURES">{markets.FUTURES}</option>
+        </select></label>
+        <label className="text-xs text-muted-foreground">{correctionLabels.entry}<input inputMode="decimal" value={draft.entry} onChange={event => update("entry", event.target.value)} className={inputClass}/></label>
+        <label className="text-xs text-muted-foreground">{correctionLabels.stop_loss}<input inputMode="decimal" value={draft.stopLoss} onChange={event => update("stopLoss", event.target.value)} className={inputClass}/></label>
+        <label className="text-xs text-muted-foreground sm:col-span-2">{correctionLabels.targets} <span className="text-[11px]">(مثال: <bdi dir="ltr">89000@20, 90000@80</bdi>)</span><input dir="ltr" inputMode="decimal" value={draft.targets} onChange={event => update("targets", event.target.value)} className={inputClass}/></label>
+      </div>
+      <label className="mt-2 block text-xs">سبب التصحيح أو ملاحظة (اختياري)<input className="mt-1 w-full rounded-md border border-white/15 bg-background px-2 py-1" value={note} maxLength={240} onChange={event => setNote(event.target.value)}/></label>
+      {error && <p role="alert" className="mt-2 text-xs text-rose-200">{error}</p>}
+      <div className="mt-3 flex gap-2">
+        <Button type="button" size="sm" onClick={save} disabled={correction.isPending}><Save className="ml-1.5 h-3.5 w-3.5"/>{correction.isPending ? "جارٍ الحفظ…" : "حفظ التعديل"}</Button>
+        <Button type="button" variant="ghost" size="sm" onClick={() => setEditing(false)}><X className="ml-1.5 h-3.5 w-3.5"/>إلغاء</Button>
+      </div>
+    </div>}
+    <details className="mt-3 rounded-lg border border-cyan-400/10 bg-cyan-400/[.02] p-3"><summary className="cursor-pointer text-xs font-medium text-cyan-100">عرض البيانات المستخرجة</summary><ExtractedFields canonical={canonical}/></details>
+    {item.correction_history_partial && <p className="mt-3 text-xs text-amber-200">السجل جزئي؛ قد لا تظهر التصحيحات السابقة لتشغيل السجل الإلحاقي.</p>}
+    {item.correction_history?.length ? <CorrectionHistory history={item.correction_history}/> : null}
+  </div>;
 }
+
+const markets = { SPOT: "السوق الفورية", FUTURES: "العقود الآجلة" } as const;
+const correctionFields = ["asset", "side", "market", "entry", "stop_loss", "targets"] as const;
+function isCorrectionField(field: string): field is typeof correctionFields[number] {
+  return (correctionFields as readonly string[]).includes(field);
+}
+type CorrectionDraft = {
+  asset: string; side: "LONG" | "SHORT" | ""; market: keyof typeof markets | "";
+  entry: string; stopLoss: string; targets: string;
+};
+function correctionDraft(canonical: Record<string, unknown>): CorrectionDraft {
+  const side = String(canonical.side ?? canonical.direction ?? "").toUpperCase();
+  const market = String(canonical.market ?? "").toUpperCase();
+  return {
+    asset: String(canonical.asset ?? ""), side: side === "LONG" || side === "SHORT" ? side : "",
+    market: market === "SPOT" || market === "FUTURES" ? market : "",
+    entry: String(canonical.entry ?? ""), stopLoss: String(canonical.stop_loss ?? ""), targets: formatTargets(canonical.targets),
+  };
+}
+
 
 const correctionLabels: Record<string, string> = {
   asset: "الأصل", side: "الاتجاه", market: "السوق", order_type: "نوع الأمر",
-  entry: "الدخول", stop_loss: "الوقف", targets: "الأهداف",
+  entry: "الدخول", stop_loss: "وقف الخسارة", targets: "الأهداف",
 };
 function correctionValue(field: string, value: unknown) {
   if (value == null || value === "") return "لم يكن متاحًا";
   if (field === "targets") return formatTargets(value) || "لا أهداف";
+  if (field === "market") return marketLabel(value);
   return typeof value === "string" || typeof value === "number" ? String(value) : "قيمة غير متاحة";
 }
 function CorrectionHistory({ history }: { history: HistoricalCorrectionEntry[] }) {
@@ -177,7 +251,18 @@ function CorrectionHistory({ history }: { history: HistoricalCorrectionEntry[] }
   </details>;
 }
 
-function formatTargets(value: unknown): string { return Array.isArray(value) ? value.map(target => { const row: Record<string, unknown> = target && typeof target === "object" ? target as Record<string, unknown> : { price: target }; const price = row.price ?? row.value ?? ""; const percentage = row.percentage ?? row.close_percent; return percentage == null || percentage === "" ? String(price) : `${price}@${percentage}`; }).join(", ") : ""; }
+function readTarget(target: unknown) {
+  const row = target && typeof target === "object" ? target as Record<string, unknown> : { price: target };
+  return { price: row.price ?? row.value, share: row.percentage ?? row.close_percent };
+}
+function formatTargets(value: unknown): string {
+  return Array.isArray(value) ? value.map(readTarget).map(({price, share}) =>
+    share == null || share === "" ? String(price ?? "") : `${price ?? ""}@${share}`).join(", ") : "";
+}
+function marketLabel(value: unknown) {
+  const market = String(value ?? "").toUpperCase();
+  return market === "SPOT" || market === "FUTURES" ? markets[market] : "سوق غير محددة";
+}
 function parseTargets(value: string): Array<{ price: number; percentage?: number }> | null {
   const targets: Array<{ price: number; percentage?: number }> = [];
   for (const token of value.split(/[,\s]+/).filter(Boolean)) {
@@ -200,13 +285,13 @@ function ExtractedFields({ canonical }: { canonical: Record<string, unknown> }) 
   const labels: Array<[string, string]> = [["asset", "الأصل"], ["symbol", "الرمز"], ["side", "الاتجاه"], ["market", "السوق"], ["order_type", "نوع الأمر"], ["entry", "الدخول"], ["stop_loss", "الوقف"], ["take_profit", "الهدف"], ["confidence", "الثقة"]];
   const fields = labels.map(([key, label]) => ({ key, label, value: canonical[key] })).filter(field => field.value !== undefined && field.value !== null && field.value !== "");
   const targets = Array.isArray(canonical.targets) ? canonical.targets : [];
-  return <div className="mt-3 grid gap-2 sm:grid-cols-2">{fields.map(field => <div key={field.key} className="rounded-lg border border-white/8 bg-white/[.025] px-3 py-2 text-xs"><span className="text-muted-foreground">{field.label}</span><p className="mt-1 font-medium text-foreground">{formatExtractedValue(field.value)}</p></div>)}{targets.length > 0 ? <div className="rounded-lg border border-white/8 bg-white/[.025] px-3 py-2 text-xs sm:col-span-2"><span className="text-muted-foreground">الأهداف</span><p className="mt-1 font-medium text-foreground">{targets.map((target, index) => `${index + 1}: ${formatExtractedValue(target)}`).join(" · ")}</p></div> : null}{fields.length === 0 && targets.length === 0 ? <p className="text-xs text-muted-foreground">لم تُستخرج قيم منظمة بعد؛ راجع النص أو الوسائط.</p> : null}</div>;
+  return <div className="mt-3 grid gap-2 sm:grid-cols-2">{fields.map(field => <div key={field.key} className="rounded-lg border border-white/8 bg-white/[.025] px-3 py-2 text-xs"><span className="text-muted-foreground">{field.label}</span><p className="mt-1 font-medium text-foreground">{field.key === "market" ? marketLabel(field.value) : field.key === "side" ? (field.value === "LONG" ? "شراء" : field.value === "SHORT" ? "بيع" : "اتجاه غير محدد") : formatExtractedValue(field.value)}</p></div>)}{targets.length > 0 ? <div className="rounded-lg border border-white/8 bg-white/[.025] px-3 py-2 text-xs sm:col-span-2"><span className="text-muted-foreground">الأهداف</span><ol className="mt-1 font-medium text-foreground">{targets.map(readTarget).map(({price, share}, index) => <li key={index}>الهدف {index + 1}: <bdi>{String(price ?? "غير متاح")}</bdi>{share != null && share !== "" ? <> · الحصة <bdi>{String(share)}٪</bdi></> : " · الحصة غير محددة"}</li>)}</ol></div> : null}{fields.length === 0 && targets.length === 0 ? <p className="text-xs text-muted-foreground">لم تُستخرج قيم منظمة بعد؛ راجع النص أو الوسائط.</p> : null}</div>;
 }
 
 function normalizeSignal(signal: Record<string, unknown>) { return { receipt_id: typeof signal.receipt_id === "number" ? signal.receipt_id : typeof signal.receipt_id === "string" && /^[1-9]\d*$/.test(signal.receipt_id) ? Number(signal.receipt_id) : null, replay_status: signal.replay_status == null ? null : String(signal.replay_status), coverage_status: signal.coverage_status == null ? null : String(signal.coverage_status), coverage_ratio: signal.coverage_ratio, public_ref: String(signal.public_ref ?? "signal"), asset: signal.asset == null ? null : String(signal.asset), side: signal.side == null ? null : String(signal.side), status: String(signal.status ?? "UNKNOWN"), confidence_score: signal.confidence_score == null ? null : String(signal.confidence_score), events: recordedCount(signal.events), verified_events: recordedCount(signal.verified_events), lifecycle_status: String(signal.lifecycle_status ?? ""), timeline: Array.isArray(signal.timeline) ? signal.timeline as TimelinePoint[] : [] }; }
 function formatExtractedValue(value: unknown): string { if (Array.isArray(value)) return value.map(formatExtractedValue).join("، "); if (value && typeof value === "object") return Object.entries(value as Record<string, unknown>).map(([key, item]) => `${key}: ${formatExtractedValue(item)}`).join(" · "); return String(value); }
-function humanStatus(value: string): string { return ({ SUCCESS: "استخراج مكتمل", INCOMPLETE: "يحتاج بيانات بسيطة", CONFLICT: "تعارض يحتاج اختيارك", STAGED: "تم الاستلام", DUPLICATE: "مكرر — لا تغيير", REJECTED: "لم يُسجل", REVIEW_REQUIRED: "تم التحليل — أكمل القيم الناقصة", EVIDENCE_INGESTED: "تم ربط الدليل", VALIDATED: "تم التحقق", REPLAYED: "اكتملت المحاكاة" } as Record<string, string>)[value] ?? value; }
-function humanResult(value: string): string { return ({ CHANGED: "نتيجة: تغييرات مسجلة", PARTIAL_CHANGE: "نتيجة: تغييرات جزئية", NO_CHANGE: "نتيجة: لا تغيير" } as Record<string, string>)[value] ?? `نتيجة: ${value}`; }
+function humanStatus(value: string): string { return ({ SUCCESS: "استخراج مكتمل", INCOMPLETE: "يحتاج بيانات بسيطة", CONFLICT: "تعارض يحتاج اختيارك", STAGED: "تم الاستلام", DUPLICATE: "مكرر — لا تغيير", REJECTED: "لم يُسجل", REVIEW_REQUIRED: "تم التحليل — أكمل القيم الناقصة", EVIDENCE_INGESTED: "تم ربط الدليل", VALIDATED: "تم التحقق", REPLAYED: "اكتملت المحاكاة", IMPORTED: "مستورَد", READY: "جاهز للمراجعة", AMBIGUOUS: "يحتاج مراجعة" } as Record<string, string>)[value] ?? "الحالة غير محددة"; }
+function humanResult(value: string): string | undefined { return ({ CHANGED: "نتيجة: تغييرات مسجلة", PARTIAL_CHANGE: "نتيجة: تغييرات جزئية", NO_CHANGE: "نتيجة: لا تغيير" } as Record<string, string>)[value]; }
 function humanLifecycle(value: string): string { return ({ NOT_ACTIVATED: "لم يتفعّل تاريخيًا", ACTIVE: "مستمر تاريخيًا", AMBIGUOUS: "نتيجة غامضة", CLOSED_SL: "أُغلق عند الوقف", CLOSED_SOURCE: "أُغلق وفق المصدر", CLOSED_TARGETS: "اكتملت الأهداف" } as Record<string, string>)[value] ?? "غير متاح"; }
-function humanSource(value: string): string { return value === "VERIFIED_PROVENANCE" ? "مصدر موثق" : value === "UNVERIFIED" ? "مصدر غير موثق" : value; }
+function humanSource(value: string): string | undefined { return value === "VERIFIED_PROVENANCE" ? "مصدر موثق" : value === "UNVERIFIED" ? "مصدر غير موثق" : undefined; }
 function humanNextAction(value: string): string { return ({ OWNER_REVIEW: "أكمل القيم الناقصة إن وجدت", EVIDENCE_INGESTION: "جارٍ تجهيز التتبع التاريخي", G5_DRAFT_REVIEW: "جارٍ ربط القيم بالتتبع", REPLAY_REVIEW: "المحاكاة جاهزة للعرض", REPORT_READY: "التقرير جاهز" } as Record<string, string>)[value] ?? "الحالة محدثة"; }

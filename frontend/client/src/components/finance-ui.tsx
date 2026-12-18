@@ -48,12 +48,12 @@ const statusViews: Record<CoreStatusKey, { label: string; icon: ReactNode; class
   UNKNOWN: { label: "حالة غير معرّفة في الواجهة", icon: <Clock3 className="h-3.5 w-3.5" />, className: "bg-white/5 text-muted-foreground ring-white/10" },
 };
 
-export function StatusPill({ value }: { value: string }) {
+export function StatusPill({ value, label }: { value: string; label?: string }) {
   const normalized = value.toUpperCase().replaceAll(" ", "_");
   const aliases: Record<string, CoreStatusKey> = { VERIFIED: "VERIFIED", LOW_SAMPLE: "LOW_SAMPLE", LIVE: "LIVE", CANONICAL: "CANONICAL", REPLAYED: "REPLAYED", CONSISTENT: "SUCCESS", CLOSED: "CLOSED", ACTIVE: "ACTIVATED", STALE: "REVIEW_REQUIRED", REVIEW: "REVIEW_REQUIRED", OWNER_REVIEW_REQUIRED: "REVIEW_REQUIRED" };
   const key = (aliases[normalized] ?? normalized) as CoreStatusKey;
   const state = statusViews[key] ?? statusViews.UNKNOWN;
-  return <span title={statusViews[key] ? value : undefined} className={cn("inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium ring-1", state.className)}>{state.icon}{state.label}</span>;
+  return <span title={statusViews[key] ? value : undefined} className={cn("inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium ring-1", state.className)}>{state.icon}{label ?? state.label}</span>;
 }
 
 export function PreviewNotice({ isLive = false }: { isLive?: boolean }) {
