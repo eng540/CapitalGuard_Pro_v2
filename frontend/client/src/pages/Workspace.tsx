@@ -9,6 +9,7 @@ import { trpc } from "@/lib/trpc";
 import { userTradeEventCopy } from "@/lib/user-trade-event-copy";
 import { Activity, ArrowUpRight, ChevronLeft, CircleDollarSign, WalletCards } from "lucide-react";
 import { Link } from "wouter";
+import { publicLedgerCopy } from "@shared/arabic-user-copy.generated";
 
 type TraderRecommendation = {
   public_ref: string;
@@ -34,6 +35,51 @@ const lifecycleCopy: Record<string, { label: string; className: string; detail: 
 function displayMetric(value: unknown, suffix = "") {
   if (typeof value !== "number" && typeof value !== "string") return "غير متاح";
   return `${value}${suffix}`;
+}
+
+function readCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function showCount(value: unknown) {
+  return readCount(value) ?? "غير متاح";
+}
+
+function FunnelLifecycle({ value, loading }: { value: Record<string, unknown> | undefined; loading: boolean }) {
+  const logged = readCount(value?.total_logged);
+  const activated = readCount(value?.activated);
+  const closed = readCount(value?.closed_activated);
+  const rate = (reported: unknown, numerator: number | null, denominator: number | null, from: string, to: string) =>
+    typeof reported === "number" && Number.isFinite(reported) && reported >= 0 && reported <= 100 &&
+    numerator !== null && denominator !== null && denominator > 0 && numerator <= denominator
+      ? `${reported}% · ${numerator} ${to} من ${denominator} ${from}` : "غير متاح";
+  return <section aria-label="مراحل دورة حياة السجلات" className="mt-6 rounded-3xl border border-white/8 bg-card/70 p-5">
+    <SectionTitle title="مراحل دورة حياة السجلات"/>
+    {loading ? <p className="mt-3 text-sm">جارٍ تحميل دورة الحياة…</p>
+      : logged === null && activated === null && closed === null ? <p className="mt-3 text-sm">قراءة دورة الحياة غير متاحة.</p>
+      : <><dl className="mt-3 grid grid-cols-1 gap-3 text-sm sm:grid-cols-3">
+        <div><dt>السجلات المسجّلة</dt><dd>{logged ?? "غير متاح"}</dd></div>
+        <div><dt>سجلات تفعّلت</dt><dd>{activated ?? "غير متاح"}</dd></div>
+        <div><dt>سجلات أغلقت بعد التفعيل</dt><dd>{closed ?? "غير متاح"}</dd></div>
+      </dl>{logged === 0 && activated === 0 && closed === 0 ? <p className="mt-3 text-sm">لا سجلات في قراءة دورة الحياة الحالية.</p>
+        : <dl className="mt-3 space-y-2 text-sm"><div><dt>نسبة التفعيل</dt><dd>{rate(value?.watchlist_to_activated_rate_pct, activated, logged, "سجلات مسجّلة", "مفعّلة")}</dd></div>
+          <div><dt>نسبة الإغلاق بعد التفعيل</dt><dd>{rate(value?.activated_to_closed_rate_pct, closed, activated, "سجلات مفعّلة", "أُغلقت")}</dd></div></dl>}
+      </>}
+  </section>;
+}
+
+function ExclusionReasons({ value }: { value: unknown }) {
+  const rows = value !== null && typeof value === "object" && !Array.isArray(value) ? Object.entries(value) : null;
+  const count = rows?.reduce((sum, [, number]) => sum + (readCount(number) ?? NaN), 0);
+  if (count === undefined || !Number.isSafeInteger(count)) return <p className="mt-3 text-xs text-muted-foreground">أسباب الاستبعاد غير متاحة في هذه القراءة.</p>;
+  if (!count) return <p className="mt-3 text-xs text-muted-foreground">لا استبعادات مسجلة في هذه القراءة.</p>;
+  return <div className="mt-3 text-xs text-muted-foreground"><p>مستبعدة بلا نتيجة مقاسة: {count} — لا تدخل المقام.</p>
+    <ul className="mt-2 list-inside list-disc">{rows?.filter(([, number]) => (readCount(number) ?? 0) > 0).map(([reason, number]) => {
+      const label = Object.hasOwn(publicLedgerCopy.reason, reason)
+        ? publicLedgerCopy.reason[reason as keyof typeof publicLedgerCopy.reason] : "سبب غير معروف";
+      return <li key={reason}>{label}: {readCount(number)}</li>;
+    })}</ul>
+  </div>;
 }
 
 function recordedPositionPrice(value: unknown) {
@@ -148,7 +194,8 @@ export default function Workspace() {
   const model = snapshot.data?.ok === true ? snapshot.data : null;
   const positions = model?.portfolio.positions ?? [];
   const performance = model?.performance as Record<string, unknown> | undefined;
-  const funnel = model?.funnel as Record<string, unknown> | undefined;
+  const snapshotUnavailable = snapshot.isError || snapshot.fetchStatus === "paused";
+  const funnel = snapshotUnavailable || model?.funnel?.error ? undefined : model?.funnel;
   // Stage B: the Web reads the same A1 Core result contract the bot/channel cards render.
   // The headline number keeps its explicit denominator, win-rate numerator, basis mix,
   // excluded rows and the not-a-capital-return assumption — never a bare percentage.
@@ -171,9 +218,8 @@ export default function Workspace() {
   const winRate = measured && denominator !== null && wins?.denominator === denominator && typeof wins.numerator === "number"
     && Number.isSafeInteger(wins.numerator) && wins.numerator >= 0 && wins.numerator <= denominator
     ? readPercentage(wins.value) : null;
-  const excludedTotal = contract?.excluded ? Object.values(contract.excluded).reduce((sum, n) => sum + (typeof n === "number" ? n : 0), 0) : 0;
   // The snapshot and tracked recommendations are independent Core reads.
-  const trackedItems = !recommendations.isError ? recommendations.data?.items : undefined;
+  const trackedItems = !recommendations.isError && recommendations.fetchStatus !== "paused" ? recommendations.data?.items : undefined;
   const traderItems = (trackedItems ?? []) as TraderRecommendation[];
   const lifecycleCounts = traderItems.reduce<Record<string, number>>((counts, item) => ({ ...counts, [item.status]: (counts[item.status] ?? 0) + 1 }), {});
   const recentEvents = traderItems.flatMap(item => item.timeline.map(event => ({ ...event, publicRef: item.public_ref, displayRef: item.display_ref, asset: item.asset, status: item.status }))).sort((left, right) => right.event_timestamp.localeCompare(left.event_timestamp)).slice(0, 6);
@@ -211,12 +257,14 @@ export default function Workspace() {
         <KpiCard label="مراكز مفتوحة" value={String(model.portfolio.open_position_count)} change={stale ? "من آخر قراءة ناجحة" : "حسب آخر تحديث"} icon={<WalletCards className="h-4 w-4" />} />
         <KpiCard label="مجموع نسب العائد السعري للصفقات المغلقة" value={priceReturn ?? (noSample ? "لا نتيجة مقاسة" : "غير متاح")} change={priceReturn ? `${denominator} صفقة مفعّلة مغلقة مقاسة · ليس عائد رأس المال` : noSample ? "لا صفقات مغلقة بنتيجة مقاسة" : "النتيجة ونطاقها غير متاحين في هذه القراءة"} icon={<ArrowUpRight className="h-4 w-4" />} tone="emerald" />
         <KpiCard label="نسبة الفوز" value={winRate ?? (noSample ? "لا نتيجة مقاسة" : "غير متاح")} change={winRate ? `${wins?.numerator} من ${denominator} صفقة مفعّلة مغلقة مقاسة` : noSample ? "لا صفقات مغلقة بنتيجة مقاسة" : "النسبة أو مقامها غير متاح في هذه القراءة"} icon={<Activity className="h-4 w-4" />} tone="cyan" />
-        <KpiCard label="صفقات مفعلة" value={displayMetric(funnel?.activated)} change="Funnel دورة الحياة" icon={<CircleDollarSign className="h-4 w-4" />} tone="violet" />
+        <KpiCard label="صفقات مفعلة" value={String(showCount(funnel?.activated))} change="دورة حياة السجلات" icon={<CircleDollarSign className="h-4 w-4" />} tone="violet" />
       </div>
-      {contract ? <section className="mt-6 rounded-3xl border border-white/8 bg-card/70 p-5"><SectionTitle eyebrow="نتيجة الأداء" title="أساس نتيجة الأداء" />{measured ? <div className="mt-4 grid gap-3 text-sm sm:grid-cols-2"><p className="rounded-2xl border border-white/8 bg-white/[.025] p-4">المقام: <span className="font-semibold">{denominator}</span> صفقة مفعلة مغلقة · رابحة {contract.counts?.winning ?? 0} / خاسرة {contract.counts?.losing ?? 0} / تعادل {contract.counts?.breakeven ?? 0}</p><p className="rounded-2xl border border-white/8 bg-white/[.025] p-4">الأساس: موزونة الخروجات {contract.basis_mix?.WEIGHTED_EXITS ?? 0} · آخر خروج قديم {contract.basis_mix?.LEGACY_LAST_EXIT ?? 0} · خروجات غير مكتملة {contract.basis_mix?.EXITS_INCOMPLETE ?? 0}</p></div> : <p className="mt-4 rounded-2xl border border-dashed border-white/10 p-4 text-sm text-muted-foreground">{noSample ? "لا نتيجة مقاسة بعد؛ المقام صفر صفقة مفعلة مغلقة." : "أساس النتيجة غير متاح في هذه القراءة."}</p>}{excludedTotal > 0 ? <p className="mt-3 text-xs text-muted-foreground">مستبعدة بلا نتيجة مقاسة: {excludedTotal} ({Object.entries(contract.excluded ?? {}).map(([reason, n]) => `${reason}: ${n}`).join(" · ")}) — لا تدخل المقام.</p> : null}<p className="mt-3 text-xs text-muted-foreground">مجموع نسب عائد سعري غير مدروس الرافعة — ليس عائد رأس مال ولا محفظة.</p></section> : null}
+      {contract ? <section className="mt-6 rounded-3xl border border-white/8 bg-card/70 p-5"><SectionTitle eyebrow="نتيجة الأداء" title="أساس نتيجة الأداء" />{measured ? <div className="mt-4 grid gap-3 text-sm sm:grid-cols-2"><p className="rounded-2xl border border-white/8 bg-white/[.025] p-4">المقام: <span className="font-semibold">{denominator}</span> صفقة مفعلة مغلقة · رابحة {showCount(contract.counts?.winning)} / خاسرة {showCount(contract.counts?.losing)} / تعادل {showCount(contract.counts?.breakeven)}</p><p className="rounded-2xl border border-white/8 bg-white/[.025] p-4">الأساس: موزونة الخروجات {showCount(contract.basis_mix?.WEIGHTED_EXITS)} · آخر خروج قديم {showCount(contract.basis_mix?.LEGACY_LAST_EXIT)} · خروجات غير مكتملة {showCount(contract.basis_mix?.EXITS_INCOMPLETE)}</p></div> : <p className="mt-4 rounded-2xl border border-dashed border-white/10 p-4 text-sm text-muted-foreground">{noSample ? "لا نتيجة مقاسة بعد؛ المقام صفر صفقة مفعلة مغلقة." : "أساس النتيجة غير متاح في هذه القراءة."}</p>}<ExclusionReasons value={snapshotUnavailable ? undefined : contract.excluded}/><p className="mt-3 text-xs text-muted-foreground">مجموع نسب عائد سعري غير مدروس الرافعة — ليس عائد رأس مال ولا محفظة.</p></section> : null}
       <section className="mt-6 rounded-3xl border border-cyan-300/15 bg-cyan-300/[.04] p-5"><div className="flex flex-wrap items-center justify-between gap-3"><div><p className="text-xs font-semibold uppercase tracking-[.16em] text-cyan-300">آخر تحديث</p><h2 className="mt-1 font-semibold">مصدر البيانات ووقت القراءة</h2></div><StatusPill value={stale ? "CORE_STALE" : "CORE_LIVE"} /></div><p className="mt-3 text-sm text-muted-foreground">آخر تحديث: {model.as_of ? new Date(model.as_of).toLocaleString("ar-SA") : "غير متاح"}. تُقرأ البيانات خادمياً من Core ولا تُكرر في قاعدة Web.</p></section>
     </> : null}
-      <section className="mt-6 grid gap-4 lg:grid-cols-[1.15fr_.85fr]"><article className="rounded-3xl border border-white/8 bg-card/70 p-5"><SectionTitle eyebrow="حالة المتابعة" title="حالات سجلاتك" action={<Link href="/recommendations" className="text-xs text-cyan-300 hover:text-cyan-200">عرض التفاصيل</Link>} />{recommendations.isLoading ? <p className="mt-4 text-sm text-muted-foreground">جارٍ تحميل حالات UserTrade من Core…</p> : !trackedItems ? <p className="mt-4 rounded-2xl border border-amber-300/20 bg-amber-300/[.05] p-4 text-sm text-amber-100">تعذر تحميل حالات المتداول الآن. لم نعرض أي بيانات بديلة.</p> : <div className="mt-4 grid gap-2 sm:grid-cols-2">{Object.entries(lifecycleCopy).map(([status, copy]) => <div key={status} className="rounded-2xl border border-white/8 bg-white/[.025] p-3"><div className="flex items-center justify-between gap-3"><p className={`text-sm font-semibold ${copy.className}`}>{copy.label}</p><span className="font-mono text-sm">{lifecycleCounts[status] ?? 0}</span></div><p className="mt-2 text-xs leading-5 text-muted-foreground">{copy.detail}</p></div>)}</div>}</article><article className="rounded-3xl border border-white/8 bg-card/70 p-5"><p className="text-xs font-semibold uppercase tracking-[.16em] text-cyan-300">Read Alerts</p><h2 className="mt-1 font-semibold">تنبيهات القراءة الحالية</h2>{recsNote ? recsPlaceholder : attentionItems.length === 0 ? <p className="mt-4 rounded-2xl border border-dashed border-white/10 p-4 text-sm text-muted-foreground">لا توجد حالياً سجلات مفتوحة أو معلقة تحتاج متابعة.</p> : <div className="mt-4 space-y-2">{attentionItems.slice(0, 3).map(item => { const copy = lifecycleCopy[item.status] ?? lifecycleCopy.WATCHLIST; return <Link key={item.public_ref} href={trackedRecommendationHref(item.public_ref)} className="block rounded-2xl border border-white/8 bg-white/[.025] p-3 transition hover:border-cyan-300/30"><div className="flex items-center justify-between gap-3"><p className="font-medium">{item.asset}</p><span className={`text-xs font-semibold ${copy.className}`}>{copy.label}</span></div><p className="mt-1 text-xs text-muted-foreground">{copy.detail}</p></Link>; })}</div>}</article></section>
+    {(!model || !contract) && !snapshot.isLoading ? <section className="mt-6 rounded-3xl border border-white/8 bg-card/70 p-5"><SectionTitle title="أسباب الاستبعاد"/><ExclusionReasons value={undefined}/></section> : null}
+    <FunnelLifecycle value={funnel} loading={snapshot.isLoading}/>
+      <section className="mt-6 grid gap-4 lg:grid-cols-[1.15fr_.85fr]"><article className="rounded-3xl border border-white/8 bg-card/70 p-5"><SectionTitle eyebrow="حالة المتابعة" title="حالات سجلاتك" action={<Link href="/recommendations" className="text-xs text-cyan-300 hover:text-cyan-200">عرض التفاصيل</Link>} />{recommendations.isLoading ? <p className="mt-4 text-sm text-muted-foreground">جارٍ تحميل حالات UserTrade من Core…</p> : !trackedItems ? <p className="mt-4 rounded-2xl border border-amber-300/20 bg-amber-300/[.05] p-4 text-sm text-amber-100">تعذر تحميل حالات المتداول الآن. لم نعرض أي بيانات بديلة.</p> : <div className="mt-4 grid gap-2 sm:grid-cols-2">{Object.entries(lifecycleCopy).map(([status, copy]) => <div key={status} className="rounded-2xl border border-white/8 bg-white/[.025] p-3"><div className="flex items-center justify-between gap-3"><p className={`text-sm font-semibold ${copy.className}`}>{copy.label}</p><span className="font-mono text-sm">{lifecycleCounts[status] ?? 0}</span></div><p className="mt-2 text-xs leading-5 text-muted-foreground">{copy.detail}</p></div>)}</div>}</article><article aria-labelledby="workspace-read-alerts" className="rounded-3xl border border-white/8 bg-card/70 p-5"><p className="text-xs font-semibold text-cyan-300">تنبيهات المتابعة</p><h2 id="workspace-read-alerts" className="mt-1 font-semibold">تنبيهات القراءة الحالية</h2>{recommendations.isLoading ? <p className="mt-4 text-sm">جارٍ تحميل تنبيهات القراءة…</p> : !trackedItems ? <p className="mt-4 text-sm">تنبيهات القراءة غير متاحة. لم تُعرض نتائج بديلة.</p> : attentionItems.length === 0 ? <p className="mt-4 rounded-2xl border border-dashed border-white/10 p-4 text-sm text-muted-foreground">لا توجد حالياً سجلات مفتوحة أو معلقة تحتاج متابعة.</p> : <div className="mt-4 space-y-2">{attentionItems.slice(0, 3).map(item => { const copy = lifecycleCopy[item.status] ?? lifecycleCopy.WATCHLIST; return <Link key={item.public_ref} href={trackedRecommendationHref(item.public_ref)} className="block rounded-2xl border border-white/8 bg-white/[.025] p-3 transition hover:border-cyan-300/30"><div className="flex items-center justify-between gap-3"><p className="font-medium">{item.asset}</p><span className={`text-xs font-semibold ${copy.className}`}>{copy.label}</span></div><p className="mt-1 text-xs text-muted-foreground">{copy.detail}</p></Link>; })}</div>}</article></section>
       <section className="mt-6 rounded-3xl border border-white/8 bg-card/70 p-5"><SectionTitle eyebrow="سجل الأحداث" title="أحدث أحداثك" action={<Link href="/recommendations" className="text-xs text-cyan-300 hover:text-cyan-200">التوصيات المتتبعة</Link>} />{recsNote ? recsPlaceholder : recentEvents.length === 0 ? <p className="mt-4 rounded-2xl border border-dashed border-white/10 p-5 text-sm text-muted-foreground">لا توجد أحداث متاحة في القراءة الحالية.</p> : <ol className="mt-4 space-y-2">{recentEvents.map(event => { const copy = userTradeEventCopy(event.event_type); return <li key={`${event.publicRef}-${event.event_type}-${event.event_timestamp}`} className="flex items-start justify-between gap-4 rounded-2xl border border-white/8 bg-white/[.025] p-3"><div><p className="text-sm font-medium">{copy.label} · {event.asset}</p><p className="mt-1 text-xs text-muted-foreground">{copy.source} · {copy.detail}</p><Link href={trackedRecommendationHref(event.publicRef)} className="mt-1 inline-block font-mono text-[11px] text-cyan-300 underline underline-offset-2 hover:text-cyan-200"><bdi>{event.displayRef}</bdi></Link></div><time className="shrink-0 text-xs text-muted-foreground">{new Date(event.event_timestamp).toLocaleString("ar-SA")}</time></li>; })}</ol>}</section>
     {model ? <>
       <section className="mt-6 rounded-3xl border border-white/8 bg-card/70 p-5"><SectionTitle eyebrow="المراكز" title={stale ? "المراكز الشخصية · آخر قراءة ناجحة" : "المراكز الشخصية الحية"} action={<Link href="/recommendations" className="text-xs text-cyan-300 hover:text-cyan-200">كل الصفقات</Link>} />{positions.length === 0 ? <p className="mt-5 rounded-2xl border border-dashed border-white/10 p-5 text-sm text-muted-foreground">{stale ? "لا توجد مراكز مفتوحة في آخر قراءة ناجحة." : "لا توجد مراكز مفتوحة في القراءة الحالية."}</p> : <div className="mt-4 overflow-x-auto"><table className="w-full min-w-[760px] text-right"><thead className="text-[11px] uppercase tracking-[.12em] text-muted-foreground"><tr><th className="pb-3 font-medium">المرجع</th><th className="pb-3 font-medium">الأصل</th><th className="pb-3 font-medium">سعر الدخول</th><th className="pb-3 font-medium">{stale ? "السعر (آخر قراءة ناجحة)" : "السعر الحي"}</th><th className="pb-3 font-medium">المصدر</th><th className="pb-3 font-medium">الحالة</th><th className="pb-3 font-medium">الحماية</th><th className="pb-3 text-left font-medium">{stale ? "PnL (آخر قراءة ناجحة)" : "PnL حي"}</th></tr></thead><tbody>{positions.map(position => { const direction = positionDirection(position.side); const { priceCell, pnlCell } = positionMarketCells({ price: position.live_price, pnl: position.pnl_live_pct }); return <tr key={position.id} className="border-t border-white/6 text-sm"><td className="py-4 font-mono text-xs text-slate-300">UT-{position.id}</td><td className="py-4"><span className="font-medium">{position.asset}</span><span className={`mr-2 text-xs ${direction.tone}`}>{direction.label}</span></td><td className="py-4 text-muted-foreground">{recordedPositionPrice(position.entry)}</td><td className="py-4 text-muted-foreground">{priceCell}</td><td className="py-4 text-xs text-muted-foreground">{positionSourceLabel(position.source_type)}</td><td className="py-4"><StatusPill value={position.status}/></td><td className="py-4 text-xs text-muted-foreground">{positionProtectionLabel(position.protection)}</td>{pnlCell}</tr>; })}</tbody></table></div>}</section>
