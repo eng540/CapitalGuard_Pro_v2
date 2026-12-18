@@ -275,6 +275,39 @@ describe("Workspace R4.1 live read model", () => {
     expect(screen.queryByText("لا توجد مراكز مفتوحة في القراءة الحالية.")).toBeNull();
   });
 
+  it.each([false,true])("marks retained tracked results during refresh, without reviving paused or failed rows (retained rows: %s)", (hasRows) => {
+    const previous = hasRows ? recommendationsState.data : {items:[]};
+    recommendationsState = {isFetching:true,fetchStatus:"fetching",data:previous};
+    const view = render(<Workspace/>);
+    const attention = () => within(screen.getByRole("heading",{name:/ما يحتاج انتباهك/}).closest("section")!);
+    const events = () => within(screen.getByRole("heading",{name:/أحدث أحداثك/}).closest("section")!);
+    expect(attention().getByText("آخر قراءة ناجحة")).toBeTruthy();
+    expect(events().getByText("آخر قراءة ناجحة")).toBeTruthy();
+    expect(attention().queryByText("الآن")).toBeNull();
+    if(hasRows) {
+      expect(attention().getByRole("link",{name:/BTCUSDT/})).toBeTruthy();
+      expect(events().getByRole("link",{name:"TRD-LIVE"})).toBeTruthy();
+    } else {
+      expect(attention().getByText("لم تُظهر آخر قراءة ناجحة توصيات مفتوحة أو معلقة تحتاج قرارًا.")).toBeTruthy();
+      expect(events().getByText("لا توجد أحداث متاحة في آخر قراءة ناجحة.")).toBeTruthy();
+    }
+    recommendationsState = {fetchStatus:"paused",data:previous};view.rerender(<Workspace/>);
+    expect(events().getByText(/قراءة التوصيات المتتبعة متوقفة مؤقتاً/)).toBeTruthy();
+    expect(attention().getByText(/قراءة التوصيات المتتبعة متوقفة مؤقتاً/)).toBeTruthy();
+    expect(events().queryByRole("link",{name:"TRD-LIVE"})).toBeNull();
+    expect(attention().queryByText(/لا توجد توصيات|لم تُظهر آخر قراءة/)).toBeNull();
+    recommendationsState = {fetchStatus:"idle",isError:true,data:previous};view.rerender(<Workspace/>);
+    expect(events().getByText("تعذر تحميل حالات المتداول الآن.")).toBeTruthy();
+    expect(events().queryByRole("link",{name:"TRD-LIVE"})).toBeNull();
+    expect(attention().queryByText(/لا توجد توصيات|لم تُظهر آخر قراءة/)).toBeNull();
+    expect(screen.getByText("CORE_LIVE")).toBeTruthy(); // portfolio snapshot did not fail
+    recommendationsState = {fetchStatus:"idle",data:{items:[]}};view.rerender(<Workspace/>);
+    expect(attention().getByText("الآن")).toBeTruthy();
+    expect(attention().getByText("لا توجد توصيات مفتوحة أو معلقة تحتاج قرارًا الآن.")).toBeTruthy();
+    expect(events().getByText("لا توجد أحداث متاحة في القراءة الحالية.")).toBeTruthy();
+    expect(events().queryByText("آخر قراءة ناجحة")).toBeNull();
+  });
+
   it("does not render cached tracked events or zero assertions when the independent read failed", () => {
     queryState = {isLoading:false,isError:true};
     recommendationsState = {...recommendationsState, isError:true};
