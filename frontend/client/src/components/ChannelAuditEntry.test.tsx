@@ -70,6 +70,19 @@ describe("scoped historical channel audit entry", () => {
     expect((screen.getByRole("button", { name: "ابدأ التدقيق" }) as HTMLButtonElement).disabled).toBe(true);
   });
 
+  it("shows an age warning without treating the job as interrupted or allowing another start", () => {
+    mock.publicStatus.mockReturnValue(response({ ...saved, phase: "PROCESSING", age_seconds: 1260, age_warning: true }));
+    const { rerender } = render(<ChannelAuditEntry scopeKey="fixture-actor" />);
+    expect(screen.getByText(/مضى 21 دقيقة/).textContent).toContain("الحجز ما زال قائماً");
+    expect(screen.getByRole("status").textContent).toContain("جارٍ استخراج");
+    expect(screen.queryByText(/توقف التدقيق/)).toBeNull();
+    fireEvent.change(screen.getByRole("textbox", { name: "رابط صفحة القناة" }), { target: { value: saved.link } });
+    expect((screen.getByRole("button", { name: "ابدأ التدقيق" }) as HTMLButtonElement).disabled).toBe(true);
+    mock.publicStatus.mockReturnValue(response({ ...saved, age_seconds: 1260, age_warning: false }));
+    rerender(<ChannelAuditEntry scopeKey="fixture-actor" />);
+    expect(screen.queryByText(/الحجز ما زال قائماً/)).toBeNull();
+  });
+
   it("restores saved numbers, gives denominator and lack of a verdict, and presents a provider-neutral name", () => {
     mock.publicStatus.mockReturnValue(response(saved));
     render(<ChannelAuditEntry scopeKey="fixture-actor" />);

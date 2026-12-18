@@ -36,6 +36,7 @@ _LOG = logging.getLogger(__name__)
 _WINDOW = timedelta(hours=24)
 _COOLDOWN = timedelta(minutes=10)
 _JOB_TIME_BUDGET = timedelta(minutes=20)
+_ACTIVE = frozenset({"QUEUED", "READING", "PROCESSING"})
 _TERMINAL = ("FINISHED", "SOURCE_INCOMPLETE", "INTERRUPTED")
 
 
@@ -112,6 +113,29 @@ def _audit_batch(session, batch_id):
     ))
 
 
+def _audit_age_seconds(created_at, now):
+    return max(0, int((_utc(now) - _utc(created_at)).total_seconds()))
+
+
+def _unreleased_audits(*columns):
+    phase = HistoricalImportBatch.metadata_json["channel_audit"]["phase"].as_string()
+    return select(*columns).where(
+        HistoricalImportBatch.source_kind == PUBLIC_PREVIEW_SOURCE,
+        or_(phase.is_(None), phase.not_in(_TERMINAL)),
+    ), phase
+
+
+def list_unreleased_public_audits(session):
+    """Operator inventory; use the same nonterminal scope as admission, without locks or writes."""
+    query, phase = _unreleased_audits(HistoricalImportBatch.id, HistoricalImportBatch.created_at)
+    now = _now()
+    return [{"batch_id": batch_id, "phase": stored_phase,
+             "category": "MISSING" if stored_phase is None else "ACTIVE" if stored_phase in _ACTIVE else "UNKNOWN",
+             "created_at": _iso(created_at), "age_seconds": _audit_age_seconds(created_at, now)}
+            for batch_id, created_at, stored_phase in session.execute(
+                query.add_columns(phase).order_by(HistoricalImportBatch.created_at, HistoricalImportBatch.id))]
+
+
 def reserve_public_audit(session, *, actor_id: int, source: PublicChannelSource):
     now = _now()
     if session.get_bind().dialect.name == "postgresql":
@@ -121,11 +145,8 @@ def reserve_public_audit(session, *, actor_id: int, source: PublicChannelSource)
     # The durable phase, not the age of a reservation, owns a slot. A worker
     # may still be inside a market read or a thread after the processing budget.
     # Release only after a terminal phase is persisted; absent proof, fail closed.
-    phase = HistoricalImportBatch.metadata_json["channel_audit"]["phase"].as_string()
-    active_actors = list(session.scalars(select(HistoricalImportBatch.requested_by_user_id).where(
-        HistoricalImportBatch.source_kind == PUBLIC_PREVIEW_SOURCE,
-        or_(phase.is_(None), phase.not_in(_TERMINAL)),
-    ).limit(2)))
+    query, _ = _unreleased_audits(HistoricalImportBatch.requested_by_user_id)
+    active_actors = list(session.scalars(query.limit(2)))
     if len(active_actors) >= 2 or actor_id in active_actors:
         raise ChannelAuditBusy("CHANNEL_AUDIT_BUSY")
     recent = session.scalar(select(HistoricalImportBatch.id).where(
@@ -160,10 +181,12 @@ def public_audit_status(session, *, actor_id: int, audit_id: int | None = None):
         return None
     meta = _meta(batch)
     phase = meta.get("phase")
+    age_seconds = _audit_age_seconds(batch.created_at, _now())
     items = [(row.metadata_json or {}).get("channel_audit_item") or _report_item(
         row.source_message_id, AuditItemState.PENDING, "WAITING") for row in _receipt_rows(session, batch.id)]
     return {"id": batch.id, "link": meta.get("link"), "kind": PUBLIC_PREVIEW_SOURCE,
-            "phase": phase, "failure": meta.get("failure"),
+            "phase": phase, "failure": meta.get("failure"), "age_seconds": age_seconds,
+            "age_warning": phase in _ACTIVE and age_seconds >= _JOB_TIME_BUDGET.total_seconds(),
             "pages": meta.get("pages", 0), "max_pages": MAX_PUBLIC_PAGES, "max_posts": MAX_PUBLIC_POSTS,
             "observed": meta.get("observed", 0), "observed_at": meta.get("observed_at"),
             "scope_start": meta.get("scope_start"), "scope_end": meta.get("scope_end"),
