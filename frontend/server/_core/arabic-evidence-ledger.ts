@@ -3,6 +3,18 @@ import { publicLedgerCopy as copy } from "../../shared/arabic-user-copy.generate
 
 const code = /^[A-Z0-9-]{1,40}$/;
 const dayPattern = /^\d{4}-\d{2}-\d{2}$/;
+const utcCreated = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,6})?(?:Z|\+00:00)$(?![\s\S])/;
+
+function nextUtcDay(day: string) {
+  if (!dayPattern.test(day) || day.startsWith('0000')) return null;
+  const midnight = Date.parse(`${day}T00:00:00Z`);
+  if (!Number.isFinite(midnight) || new Date(midnight).toISOString().slice(0, 10) !== day) return null;
+  const next = new Date(midnight + 86_400_000).toISOString().slice(0, 10);
+  return dayPattern.test(next) ? next : null;
+}
+
+const isMidnight = (value: unknown, day: string) => value === `${day}T00:00:00+00:00` || value === `${day}T00:00:00Z`;
+
 const denyHeaders = {
   "Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow", "Referrer-Policy": "no-referrer",
   "X-Content-Type-Options": "nosniff",
@@ -35,8 +47,11 @@ export function renderApprovedLedger(payload: unknown, analyst: string, channel?
       scope.population !== 'EXACT_SENT_CREATE_IN_APPROVED_CHANNELS' || !Array.isArray(scope.approved_channel_codes) ||
       scope.approved_channel_codes.some(c => typeof c !== 'string' || !code.test(c)) ||
       (channel && (scope.approved_channel_codes.length !== 1 || scope.approved_channel_codes[0] !== channel))) return null;
-  if (day ? typeof scope.created_from_inclusive !== 'string' || !scope.created_from_inclusive.startsWith(`${day}T00:00:00`) ||
-      !text(scope.created_before_exclusive) : scope.created_from_inclusive !== null || scope.created_before_exclusive !== null) return null;
+  if (day !== undefined) {
+    const next = nextUtcDay(day);
+    if (!next || scope.window_basis !== 'RECORD_CREATED_AT_UTC' ||
+        !isMidnight(scope.created_from_inclusive, day) || !isMidnight(scope.created_before_exclusive, next)) return null;
+  } else if (scope.created_from_inclusive !== null || scope.created_before_exclusive !== null) return null;
   if (!Array.isArray(a.records) || a.records.length > 1000 || a.records.length !== perf.received ||
       !['received','denominator','wins','losses','ties'].every(k => count(perf[k])) ||
       Number(perf.wins)+Number(perf.losses)+Number(perf.ties) !== perf.denominator) return null;
@@ -51,6 +66,9 @@ export function renderApprovedLedger(payload: unknown, analyst: string, channel?
         !text(row.created_at) || !scalarText(row.closed_at) || !scalarText(row.result_basis) || !scalarText(row.result_unavailable_reason) ||
         !(row.result_pct === null || (typeof row.result_pct === 'string' && percent.test(row.result_pct))) ||
         !Array.isArray(row.lifecycle_price_sources)) return null;
+    // Use the canonical UTC date and time, not a millisecond-parsed timestamp: Core preserves microseconds.
+    if (day !== undefined && (typeof row.created_at !== 'string' || !utcCreated.test(row.created_at) ||
+        row.created_at.slice(0, 10) !== day)) return null;
     const sources: string[]=[];
     for (const value of row.lifecycle_price_sources) {
       const src=obj(value);
@@ -77,7 +95,7 @@ export function registerArabicEvidenceLedger(app: Express, env = process.env, re
     res.set(denyHeaders).type('html');
     const notFound = () => res.status(404).send(page('ملف غير متاح', unknownPage));
     if (env.CAPITALGUARD_PUBLIC_LEDGER_WEB_ENABLED !== 'true' || !code.test(analyst) ||
-        (channel !== undefined && !code.test(channel)) || (day !== undefined && (typeof day !== 'string' || !dayPattern.test(day)))) return notFound();
+        (channel !== undefined && !code.test(channel)) || (day !== undefined && (typeof day !== 'string' || !nextUtcDay(day)))) return notFound();
     try {
       const upstream = new URL(env.CAPITALGUARD_CORE_BASE_URL ?? '');
       if (upstream.protocol !== 'https:' || upstream.username || upstream.password || upstream.search || upstream.hash) return notFound();
