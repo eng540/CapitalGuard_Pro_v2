@@ -41,16 +41,18 @@ export default function AnalystDossier() {
   const enabled = accountId > 0 && auth.user?.role !== "user" && !auth.loading && !auth.error && validCode(code);
   const read = trpc.capitalguard.analystDossier.useQuery({ code, market, days, accountId }, { ...liveRead, enabled });
   const authorized = read.data?.authorization;
+  const report = read.data?.report;
   const frame = hasFreshAnalystAuthorization(enabled, read) && authorized?.accountId === accountId
-    && authorized.code === code && authorized.market === market && authorized.days === days ? read.data : undefined;
+    && authorized.code === code && authorized.market === market && authorized.days === days
+    && report?.analyst?.code === code && report.scope?.market === market && report.scope.days === days ? report : undefined;
   return <DashboardLayout><main dir="rtl" className="mx-auto max-w-[1150px] space-y-6">
     <Link href={analystScopeLink("/analysts", market, days)} className="text-sm text-cyan-200 underline">العودة إلى ملفات المحللين</Link>
     <header><h1 className="text-3xl font-semibold">ملف المحلل</h1><AnalystScopePicker market={market} days={days} onMarket={value => updateScope({ market: value })} onDays={(value: AnalystDays) => updateScope({ days: String(value) })}/></header>
     <section id="analyst-recommendations" ref={recommendations} tabIndex={-1} className="space-y-3 scroll-mt-6">
-      {enabled && read.isFetching ? <WorkspaceReadState state="loading" message="جارٍ التحقق من الوصول وتحميل الملف…" /> : !frame ? <WorkspaceReadState state="failure" message="تعذر فتح ملف المحلل. اختر فترة أخرى أو ارجع إلى ملفات المحللين." /> : <>
-        <section className="rounded-3xl border border-white/10 bg-card/70 p-5"><h2 className="text-xl font-semibold">{frame.report.analyst.name}</h2>{frame.report.analyst.bio ? <p className="mt-2 text-muted-foreground">{frame.report.analyst.bio}</p> : null}<AnalystScopedMetrics report={frame.report}/></section>
+      {enabled && read.isFetching ? <WorkspaceReadState state="loading" message="جارٍ التحقق من الوصول وتحميل الملف…" /> : !frame ? <WorkspaceReadState state="failure" message="تعذر فتح ملف المحلل في الفترة والسوق المحددين." onRetry={enabled && read.fetchStatus === "idle" ? () => { void read.refetch({cancelRefetch: false}); } : undefined} /> : <>
+        <section className="rounded-3xl border border-white/10 bg-card/70 p-5"><h2 className="text-xl font-semibold">{frame.analyst.name}</h2>{frame.analyst.bio ? <p className="mt-2 text-muted-foreground">{frame.analyst.bio}</p> : null}<AnalystScopedMetrics report={frame}/></section>
         <h2 className="text-xl font-semibold">التوصيات المأذونة</h2>
-        {frame.report.recommendations?.length ? frame.report.recommendations.map((row, index) => <article key={row.ref ?? index} className="rounded-xl border border-white/8 bg-card/70 p-4"><Recommendation row={row}/>{row.ref && row.proof_link ? <Link href={analystScopeLink(`/analysts/${encodeURIComponent(frame.report.analyst.code)}/proof/${encodeURIComponent(row.ref)}`, market, days)} className="mt-3 inline-block text-sm text-cyan-200 underline">فتح رابط الإثبات المقيد</Link> : <p className="mt-3 text-sm text-muted-foreground">لا رابط إثبات: يتطلب الإثبات نشرًا مثبتًا ومرجعًا ثابتًا.</p>}</article>) : <WorkspaceReadState state="empty" message="لا توصيات مأذونة ضمن هذه الفترة والسوق." />}
+        {frame.recommendations?.length ? frame.recommendations.map((row, index) => <article key={row.ref ?? index} className="rounded-xl border border-white/8 bg-card/70 p-4"><Recommendation row={row}/>{row.ref && row.proof_link ? <Link href={analystScopeLink(`/analysts/${encodeURIComponent(frame.analyst.code)}/proof/${encodeURIComponent(row.ref)}`, market, days)} className="mt-3 inline-block text-sm text-cyan-200 underline">فتح رابط الإثبات المقيد</Link> : <p className="mt-3 text-sm text-muted-foreground">لا رابط إثبات: يتطلب الإثبات نشرًا مثبتًا ومرجعًا ثابتًا.</p>}</article>) : <WorkspaceReadState state="empty" message="لا توصيات مأذونة ضمن هذه الفترة والسوق." />}
       </>}
     </section>
   </main></DashboardLayout>;
