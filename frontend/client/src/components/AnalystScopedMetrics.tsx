@@ -23,10 +23,28 @@ const labels: Record<string, string> = {
 };
 export const analystMetricLabel = (value: string | null) => value ? labels[value] ?? "غير مصنف" : "غير متاح";
 
-export function AnalystScopedMetrics({ report, comparison = false }: { report: AnalystScopedReport; comparison?: boolean }) {
+const MIN_WIN_RATE_SAMPLE = 30;
+const Z_95 = 1.959963984540054;
+
+export function wilson95(wins: number, denominator: number) {
+  if (!Number.isSafeInteger(denominator) || denominator < MIN_WIN_RATE_SAMPLE
+    || !Number.isSafeInteger(wins) || wins < 0 || wins > denominator) return null;
+
+  const rate = wins / denominator;
+  const zSquared = Z_95 * Z_95;
+  const adjustment = 1 + zSquared / denominator;
+  const center = (rate + zSquared / (2 * denominator)) / adjustment;
+  const margin = Z_95 * Math.sqrt((rate * (1 - rate) + zSquared / (4 * denominator)) / denominator) / adjustment;
+  return { lower: Math.max(0, center - margin), upper: Math.min(1, center + margin) };
+}
+
+export function AnalystScopedMetrics({ report, comparison = false, showWinRateConfidence = false }: {
+  report: AnalystScopedReport; comparison?: boolean; showWinRateConfidence?: boolean;
+}) {
   const { scope } = report;
   const rate = report.win_rate_pct;
-  const comparisonHasRate = report.denominator > 0 && typeof rate === "number" && Number.isFinite(rate) && rate >= 0 && rate <= 100;
+  const hasMeasuredRate = report.denominator > 0 && typeof rate === "number" && Number.isFinite(rate) && rate >= 0 && rate <= 100;
+  const confidence = showWinRateConfidence && hasMeasuredRate ? wilson95(report.wins, report.denominator) : null;
   const scopeDetails = <>
     {scope.days != null ? <p className="text-muted-foreground">تاريخ الإنشاء: <span className="inline-block">من <bdi>{scope.created_from_utc}</bdi></span> <span className="inline-block">حتى <bdi>{scope.created_through_utc}</bdi></span></p> : null}
     <p className="font-semibold">التوصيات المتاحة: {report.received} · حُسبت النتائج من {report.denominator} توصية مغلقة قابلة للقياس</p>
@@ -40,7 +58,7 @@ export function AnalystScopedMetrics({ report, comparison = false }: { report: A
     <p>{scope.market === "Spot" ? "فوري" : "عقود آجلة"} · {scope.days == null ? "مرجع واحد" : `${scope.days} يومًا`} · {scope.audience === "OWN_AUTHORIZED" ? "سجل المحلل الخاص" : "المنشور والمأذون للمشاهد فقط"}</p>
     {comparison ? <>
       <div role="group" aria-label="نسبة الفوز وحجم العينة" className="space-y-1 rounded-lg bg-white/[.045] p-3">
-        {comparisonHasRate ? <>
+        {hasMeasuredRate ? <>
           <p>نسبة الفوز <bdi className="text-xl font-semibold text-cyan-200">{rate}%</bdi></p>
           <p>رابحة <bdi>{report.wins}</bdi> من <bdi>{report.denominator}</bdi> توصيات مغلقة ذات نتيجة مقاسة.</p>
           <meter dir="ltr" min={0} max={100} value={rate} aria-label="نسبة الفوز" aria-valuetext={`${rate}%`} className="block h-3 w-full" />
@@ -55,7 +73,9 @@ export function AnalystScopedMetrics({ report, comparison = false }: { report: A
       </details>
     </> : <>
       {scopeDetails}
-      {rate == null ? <p>نسبة الفوز غير متاحة: لا نتيجة مقاسة في هذا النطاق.</p> : <p>نسبة الفوز <bdi>{rate}%</bdi> · رابحة {report.wins} من {report.denominator} · خاسرة {report.losses} · متعادلة {report.breakeven}</p>}
+      {(rate == null || (showWinRateConfidence && !hasMeasuredRate)) ? <p>نسبة الفوز غير متاحة: لا نتيجة مقاسة في هذا النطاق.</p> : <p>نسبة الفوز <bdi>{rate}%</bdi> · رابحة {report.wins} من {report.denominator} · خاسرة {report.losses} · متعادلة {report.breakeven}</p>}
+      {showWinRateConfidence && report.denominator < MIN_WIN_RATE_SAMPLE ? <p className="text-amber-200">العينة غير كافية للحكم بعد</p> : null}
+      {confidence ? <p className="text-muted-foreground">مدى تقدير نسبة الفوز (ثقة <bdi>95%</bdi>): <bdi>{Math.round(confidence.lower * 100)}%–{Math.round(confidence.upper * 100)}%</bdi></p> : null}
       <p>{scope.method === "summary_c_v1" ? "طريقة الحساب: تغيّر السعر على التوصيات المغلقة القابلة للقياس (الإصدار الأول)." : "طريقة الحساب غير معروفة."} هذه النتيجة ليست ربحًا أو خسارة لرأس المال.</p>
       {exclusions}
     </>}
