@@ -864,7 +864,8 @@ class AlertService:
         إذا امتلأ الـ queue → يطبّق backpressure ولا يسقط أي تيك.
         """
         async with self._workers_lock:
-            pause = self._trailing_db_pauses.get(key)
+            pauses = getattr(self, '_trailing_db_pauses', None)
+            pause = pauses.get(key) if pauses else None
             if pause is not None:
                 pause.collect(key, payload)
                 return  # never block the shared router on a paused symbol's queue
@@ -883,7 +884,7 @@ class AlertService:
                 log.debug("AlertService: created worker for %s", key)
 
             q = self._symbol_queues[key]
-            if q.full() and key in self._trailing_check_in_progress:
+            if q.full() and key in getattr(self, '_trailing_check_in_progress', ()):
                 # A read may hang before it can report failure. Promote only this
                 # key before a full queue can block the common router on a control.
                 self._pause_trailing_db(key, q).collect(key, payload)
