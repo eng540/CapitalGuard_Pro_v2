@@ -50,6 +50,8 @@ describe("Analyst MARKET signed preview HTTP boundary", () => {
     ["VALIDATION_ERROR", "لا يوجد سعر سوق موثّق وحديث. حدّث السعر ثم اطلب معاينة.", "MARKET_PREVIEW_QUOTE_STALE"],
     ["VALIDATION_ERROR", "نطاق الانزلاق يتجاوز الوقف أو أقرب هدف. عدّل الانزلاق أو مستويات الأسعار.", "MARKET_PREVIEW_INVALID_BAND"],
     ["INVALID_TARGETS", "At least one valid target is required", "INVALID_TARGETS"],
+    ["UNSUPPORTED_VENUE_SYMBOL", "private-symbol-error", "UNSUPPORTED_VENUE_SYMBOL"],
+    ["VENUE_SYMBOL_CATALOG_UNAVAILABLE", "private-catalog-error", "VENUE_SYMBOL_CATALOG_UNAVAILABLE"],
     ["VALIDATION_ERROR", "synthetic-private-canary", "VALIDATION_ERROR"],
   ])("maps a signed-preview business rejection %s (%s) to a safe explicit HTTP 400", async (code, message, expected) => {
     const { status, result, responseBody } = await preview({ ok: false, error: { code, message } });

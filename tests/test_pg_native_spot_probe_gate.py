@@ -4,6 +4,7 @@ import httpx
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 import pytest
+from tests.venue_symbol_fixture import fixture_venue_catalog
 from sqlalchemy import text
 
 from capitalguard.application.services.native_stage_b_spot_live import LiveSpotEvidenceOwner
@@ -251,7 +252,7 @@ async def test_committed_private_web_breakout_reaches_existing_sequence_writer_w
 
     analyst_tg = 771925
     repo = RecommendationRepository()
-    creator = CreationService(repo, None, None, None)
+    creator = CreationService(repo, None, fixture_venue_catalog(), None)
     creator.native_stage_b_acceptance_enabled = True
     creator.native_spot_sequence_only = True
     creator.native_spot_paper_analyst = analyst_tg

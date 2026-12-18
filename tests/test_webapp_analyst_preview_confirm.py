@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from tests.venue_symbol_fixture import fixture_venue_catalog
 
 from capitalguard.application.services.creation_service import CreationService
 from capitalguard.application.services.operational_decision_service import (
@@ -26,7 +27,7 @@ def _creation_service(price=105.0, with_outbox=False):
     return CreationService(
         RecommendationRepository(),
         notifier,
-        MagicMock(),
+        fixture_venue_catalog(),
         MagicMock(get_cached_price=AsyncMock(return_value=price)),
         outbox_service=outbox,
     )

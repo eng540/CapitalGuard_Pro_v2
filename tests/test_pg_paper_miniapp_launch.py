@@ -5,6 +5,7 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
+from tests.venue_symbol_fixture import fixture_venue_catalog
 from starlette.datastructures import State
 
 from capitalguard.application.services.creation_service import CreationService
@@ -23,7 +24,7 @@ from tests.test_pg_locking import engine, factory, pytestmark  # noqa: F401
 @pytest.mark.asyncio
 async def test_private_button_same_app_signed_preview_then_one_paper_save(factory, monkeypatch):
     notifier = Mock()
-    service = CreationService(RecommendationRepository(), notifier, None, None)
+    service = CreationService(RecommendationRepository(), notifier, fixture_venue_catalog(), None)
     service.native_stage_b_acceptance_enabled = True
     service.native_spot_sequence_only = True
     service.native_spot_paper_analyst = 111

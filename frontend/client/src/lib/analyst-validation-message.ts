@@ -6,7 +6,7 @@ export type AnalystValidationMessage = {
 
 const confirmationRejectionCodes = new Set([
   "MARKET_REVIEW_CHANGED", "MARKET_PREVIEW_ALREADY_USED", "PREVIEW_REQUIRED",
-  "VALIDATION_ERROR", "COMMAND_REJECTED", "INVALID_TARGETS",
+  "VALIDATION_ERROR", "COMMAND_REJECTED", "INVALID_TARGETS", "UNSUPPORTED_VENUE_SYMBOL", "VENUE_SYMBOL_CATALOG_UNAVAILABLE",
 ]);
 
 export function analystConfirmRejectionReason(data: unknown): string | undefined {
@@ -17,6 +17,12 @@ export function analystConfirmRejectionReason(data: unknown): string | undefined
 
 export function analystValidationMessage(rawError: string): AnalystValidationMessage {
   const raw = rawError.toLowerCase();
+  if (raw === "unsupported_venue_symbol") {
+    return { field: "form", title: "الرمز غير مدعوم في المنصة والسوق المحددين", message: "التأكيد معطّل. اختر زوجاً مدعوماً مثل BTCUSDT واطلب معاينة جديدة؛ لم تُحفظ توصية." };
+  }
+  if (raw === "venue_symbol_catalog_unavailable") {
+    return { field: "service", title: "تعذّر التحقق من قائمة رموز السوق", message: "التأكيد معطّل حتى يتحقق Core من الرمز. أعد المعاينة لاحقاً؛ لم تُحفظ توصية." };
+  }
   if (raw === "market_preview_outside_band") {
     return { field: "entry", title: "نطاق دخول السوق", message: "سعر المنصة خارج نطاق الدخول المعتمد. لم تُحفظ توصية؛ راجع النطاق ثم أعد المعاينة." };
   }

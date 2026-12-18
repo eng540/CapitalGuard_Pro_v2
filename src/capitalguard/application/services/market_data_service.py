@@ -28,10 +28,11 @@ import time
 from typing import Dict, Any, Set
 
 import httpx
+from capitalguard.infrastructure.market.symbol_catalog import MarketVenue
 from capitalguard.infrastructure.pricing.coingecko_client import CoinGeckoClient
 
 log = logging.getLogger(__name__)
-# The deployed API configures Uvicorn INFO, not this module's ordinary INFO.
+# Railway starts the API under Uvicorn, whose default INFO handler is already configured.
 catalog_log = logging.getLogger("uvicorn.error.capitalguard.market_catalog")
 
 BINANCE_ENDPOINTS = {
@@ -39,6 +40,27 @@ BINANCE_ENDPOINTS = {
     "Futures-USD-M": "https://fapi.binance.com/fapi/v1/exchangeInfo",
     "Futures-COIN-M": "https://dapi.binance.com/dapi/v1/exchangeInfo",
 }
+
+class RecommendationVenueSymbolRejected(ValueError):
+    def __init__(self, *, unsupported: bool):
+        self.code = 'UNSUPPORTED_VENUE_SYMBOL' if unsupported else 'VENUE_SYMBOL_CATALOG_UNAVAILABLE'
+        super().__init__('الرمز غير مدعوم في المنصة والسوق المحددين. اختر زوجاً مدعوماً مثل BTCUSDT؛ لم تُحفظ توصية.' if unsupported else
+                         'تعذّر التحقق من قائمة رموز السوق؛ لم تُحفظ توصية. أعد المحاولة لاحقاً.')
+
+
+# Existing recommendation routes have exactly one venue. Future selection must pass the
+# recommendation's own venue, never infer one from the symbol or ask another venue for it.
+CURRENT_RECOMMENDATION_VENUE = MarketVenue.BINANCE.value
+_BINANCE_CATALOG_MARKETS = {'Spot': 'SPOT', 'Futures-USD-M': 'FUTURES', 'Futures-COIN-M': 'FUTURES-COIN-M'}
+
+
+def require_recommendation_venue_symbol(service, *, venue: str, asset: str, market: str) -> None:
+    """One membership gate for preview and a new write, scoped to the chosen venue and market."""
+    read = getattr(service, 'trading_symbol_status', None)
+    result = read(venue=venue, symbol=asset, market=market) if callable(read) else None
+    if result is not True:
+        raise RecommendationVenueSymbolRejected(unsupported=result is False)
+
 
 # 429 = Too Many Requests (Railway shared IP)
 # 451 = Geo-Block
@@ -62,6 +84,7 @@ class MarketDataService:
     def __init__(self):
         self._symbols_cache: Dict[str, Dict[str, Any]] = {}
         self._cache_populated = False
+        self._venue_trading_symbols: dict[tuple[str, str], frozenset[str]] = {}
         self.provider = os.getenv("MARKET_DATA_PROVIDER", "binance").lower()
 
         # ── Circuit Breaker state ──────────────────────────────
@@ -138,21 +161,30 @@ class MarketDataService:
             ]
             results = await asyncio.gather(*tasks)
 
+        # Keep exact-market exchange evidence apart from the legacy CoinGecko fallback.
+        # An entirely failed endpoint must never look like a verified negative listing.
+        observed: dict[tuple[str, str], frozenset[str]] = {}
         successful_fetches = 0
         for market, symbols_list in results:
-            # Metadata only. Never log request bodies, headers, URLs, or provider symbols.
-            if not symbols_list:
-                catalog_log.warning("Venue symbol catalog unavailable: venue=binance endpoint=%s", market)
+            if not isinstance(symbols_list, list) or not symbols_list or not all(
+                isinstance(row, dict) and isinstance(row.get('symbol'), str) and
+                bool(row['symbol']) and isinstance(row.get('status'), str) for row in symbols_list
+            ):
+                catalog_log.warning("Venue symbol catalog unavailable: venue=%s endpoint=%s retained=%s",
+                                    MarketVenue.BINANCE.value, market,
+                                    (MarketVenue.BINANCE.value, _BINANCE_CATALOG_MARKETS[market]) in self._venue_trading_symbols)
                 continue
-            catalog_log.info("Venue symbol catalog observed: venue=binance endpoint=%s listed=%d trading=%d",
-                             market, len(symbols_list), sum(row.get("status") == "TRADING" for row in symbols_list))
             successful_fetches += 1
-            for symbol_data in symbols_list:
-                if symbol_data.get("status") == "TRADING":
-                    symbol_name = symbol_data["symbol"].upper()
-                    if symbol_name not in unified_cache:
-                        unified_cache[symbol_name] = {"markets": set()}
-                    unified_cache[symbol_name]["markets"].add(market)
+            trading = frozenset(row['symbol'].upper() for row in symbols_list if row['status'] == 'TRADING')
+            observed[(MarketVenue.BINANCE.value, _BINANCE_CATALOG_MARKETS[market])] = trading
+            catalog_log.info("Venue symbol catalog observed: venue=%s endpoint=%s listed=%d trading=%d",
+                     MarketVenue.BINANCE.value, market, len(symbols_list), len(trading))
+            for symbol in trading:
+                unified_cache.setdefault(symbol, {"markets": set()})["markets"].add(market)
+
+        # Per-market merge: a failed refresh neither erases last-observed membership nor
+        # turns a market that has never been observed into an empty, authoritative catalog.
+        self._venue_trading_symbols = {**self._venue_trading_symbols, **observed}
 
         if unified_cache:
             self._symbols_cache = unified_cache
@@ -233,32 +265,33 @@ class MarketDataService:
             )
             await self._refresh_coingecko_cache()
 
+    async def _refresh_catalog_on_tick(self):
+        """Healthy catalogs still need refresh to see listings and delistings."""
+        if self.provider != MarketVenue.BINANCE.value:
+            return
+        if self.binance_blocked and time.time() < self.binance_retry_after:
+            return  # Don't hit a provider or re-fetch the existing CoinGecko fallback during cooldown.
+        await self.refresh_symbols_cache()  # existing circuit breaker, half-open transition and fallback
+
     async def _auto_refresh_loop(self) -> None:
-        """
-        Background Circuit Breaker recovery loop.
-        ينام retry_delay_seconds ثم يُحاول Binance إذا كان محجوباً.
-        يُشغَّل من main.py بعد startup.
-        """
+        """Use the existing worker and cadence for catalog freshness and circuit recovery."""
         while True:
-            await asyncio.sleep(self.retry_delay_seconds)
-
-            if not self.binance_blocked:
-                continue
-
-            log.info("Auto-refresh: retry window reached. Attempting Binance.")
+            await asyncio.sleep(max(1, self.retry_delay_seconds))
             try:
-                await self._refresh_binance_cache()
+                await self._refresh_catalog_on_tick()
+            except Exception as exc:
+                log.error("Catalog auto-refresh failed (%s)", type(exc).__name__)
 
-                if not self.binance_blocked:
-                    # Circuit Breaker → CLOSED: Binance عاد
-                    log.info("✅ Binance successfully restored via auto-refresh.")
-                else:
-                    log.warning(
-                        "Binance still blocked after auto-refresh. "
-                        f"Next retry in {self.retry_delay_seconds}s."
-                    )
-            except Exception as e:
-                log.error("Auto-refresh retry failed (%s)", type(e).__name__)
+    def trading_symbol_status(self, *, venue: str, symbol: str, market: str) -> bool | None:
+        """Only the requested venue+market can prove membership; None means never observed."""
+        key = (venue.strip().lower(), market.strip().upper())
+        catalog = self._venue_trading_symbols.get(key)
+        if catalog is None:
+            return None
+        if key[0] == MarketVenue.BINANCE.value:
+            from capitalguard.application.services.price_service import PriceService
+            symbol = PriceService()._normalize_symbol(symbol)
+        return symbol.strip().upper() in catalog
 
     def is_valid_symbol(self, symbol: str, market: str) -> bool:
         """

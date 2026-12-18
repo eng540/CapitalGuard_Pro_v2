@@ -43,7 +43,7 @@ async function confirm(payload: unknown, coreStatus = 200) {
 }
 
 describe("Analyst signed confirmation HTTP boundary", () => {
-  it.each(["MARKET_REVIEW_CHANGED", "MARKET_PREVIEW_ALREADY_USED", "PREVIEW_REQUIRED", "VALIDATION_ERROR", "COMMAND_REJECTED", "INVALID_TARGETS"])(
+  it.each(["MARKET_REVIEW_CHANGED", "MARKET_PREVIEW_ALREADY_USED", "PREVIEW_REQUIRED", "VALIDATION_ERROR", "COMMAND_REJECTED", "INVALID_TARGETS", "UNSUPPORTED_VENUE_SYMBOL", "VENUE_SYMBOL_CATALOG_UNAVAILABLE"])(
     "maps an explicit Core business refusal %s to HTTP 400 with structured safe cause", async reason => {
       const privateMessage = "synthetic-private-confirm-detail";
       const { status, result, responseBody } = await confirm({ ok: false, error: { code: reason, message: privateMessage } });

@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from tests.venue_symbol_fixture import fixture_venue_catalog
 from fastapi import HTTPException
 
 from capitalguard.interfaces.api.routers import webapp
@@ -21,7 +22,7 @@ async def test_breakout_routes_verify_signed_session_before_core(action, identit
     body = dict(initData=signed if identity != 'absent' else '', actor_telegram_id=9999,
                 asset='BTCUSDT', market='Spot', side='LONG', order_type='BREAKOUT', entry=100, stop_loss=90,
                 targets_raw='120@100', channel_ids=[], leverage=None)
-    service = SimpleNamespace(preview_recommendation_async=AsyncMock(return_value={'mode':'PREVIEW','order_type':'BREAKOUT','entry':'100'}))
+    service = SimpleNamespace(market_data_service=fixture_venue_catalog(), preview_recommendation_async=AsyncMock(return_value={'mode':'PREVIEW','order_type':'BREAKOUT','entry':'100'}))
     confirm = AsyncMock(return_value={'ok':True,'publication':{'state':'SAVED','queued_delivery_count':0}})
     monkeypatch.setattr(webapp, 'WebCommandService', lambda: SimpleNamespace(confirm_analyst_recommendation=confirm))
     from contextlib import nullcontext

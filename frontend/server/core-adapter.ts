@@ -309,6 +309,7 @@ function previewRejection(result: unknown): CoreAnalystPreviewRejected["reason"]
   const envelope = result as { ok?: unknown; error?: { code?: unknown; message?: unknown } };
   if (envelope.ok !== false) return;
   if (envelope.error?.code === "INVALID_TARGETS") return "INVALID_TARGETS";
+  if (envelope.error?.code === "UNSUPPORTED_VENUE_SYMBOL" || envelope.error?.code === "VENUE_SYMBOL_CATALOG_UNAVAILABLE") return envelope.error.code;
   if (envelope.error?.code !== "VALIDATION_ERROR") return;
   // Core's preview route only returns a public validation envelope here. Translate
   // known static reasons; never expose free-form upstream text to the client.

@@ -16,6 +16,7 @@ from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from tests.venue_symbol_fixture import fixture_venue_catalog
 
 import capitalguard.application.services.creation_service as cs
 from capitalguard.application.services.creation_service import CreationService
@@ -32,7 +33,7 @@ pytestmark = pytest.mark.asyncio
 def _service(monkeypatch):
     notifier = MagicMock()
     svc = CreationService(
-        RecommendationRepository(), notifier, MagicMock(),
+        RecommendationRepository(), notifier, fixture_venue_catalog(),
         MagicMock(get_cached_price=AsyncMock(return_value=105.0)),
         outbox_service=PublicationOutboxService(RecommendationRepository(), notifier),
     )
