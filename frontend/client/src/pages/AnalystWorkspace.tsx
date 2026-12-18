@@ -9,12 +9,12 @@ import { normalizeFinancialNumber, normalizeSymbol } from "@/lib/financial-input
 import { analystConfirmRejectionReason, analystValidationMessage } from "@/lib/analyst-validation-message";
 import { analystMarketQuoteRefreshDelay, analystVenueView, exactMarketPriceDelta, getAnalystTradeFlow, signedMarketReviewProblem, defaultSlippagePct, indicativeSlippageBand, priceInsideSlippageBand, validSlippagePct, type AnalystMarket, type AnalystOrderType, type AnalystSide } from "@/lib/analyst-trade-flow";
 import { trpc } from "@/lib/trpc";
-import type { CoreAnalystRecommendationConfirmation, CoreAnalystRecommendationInput, CoreAnalystRecommendationPreview } from "../../../server/core-adapter";
+import type { CoreAnalystPublicationStatus, CoreAnalystRecommendationConfirmation, CoreAnalystRecommendationInput, CoreAnalystRecommendationPreview } from "../../../server/core-adapter";
 type ConfirmRequest = Omit<CoreAnalystRecommendationInput, "actorTelegramId"> & { previewToken: string };
 
 type Target = { price: string; percent: string };
 const orderTitle: Record<AnalystOrderType, string> = { MARKET: "Market", LIMIT: "Limit", STOP_MARKET: "Stop Market" };
-type PublicationState = "QUEUED" | "PUBLISHING" | "DELIVERED" | "RETRYING" | "FAILED" | "SAVED";
+type PublicationState = CoreAnalystPublicationStatus["publication"]["state"];
 
 const publicationCopy: Record<PublicationState, { label: string; className: string }> = {
   SAVED: { label: "محفوظة من دون قنوات", className: "text-slate-200" },
@@ -175,8 +175,11 @@ export default function AnalystWorkspace() {
     {
       enabled: Boolean(confirmedPublicRef),
       refetchInterval: query => {
-        const state = query.state.data?.publication.state;
-        return state === "QUEUED" || state === "PUBLISHING" || state === "RETRYING" ? 5_000 : false;
+        const status = query.state.data;
+        if (!status || status.public_ref !== confirmedPublicRef) return false;
+        // Core's aggregate FAILED can coexist with another channel still in progress.
+        return status.publication.channels.some(({ state }) =>
+          state === "QUEUED" || state === "PUBLISHING" || state === "RETRYING") ? 5_000 : false;
       },
     },
   );
@@ -202,9 +205,11 @@ export default function AnalystWorkspace() {
     : price.isLoading ? "جارٍ التحميل…" : "غير متاح";
   const parsedTargets = useMemo(() => targets.map(target => ({ price: normalizeFinancialNumber(target.price), percent: normalizeFinancialNumber(target.percent) })), [targets]);
   const targetTotal = parsedTargets.reduce((sum, target) => sum + (Number.isFinite(target.percent) ? target.percent : 0), 0);
-  const publication = publicationStatus.data?.publication;
+  const publicationResponse = publicationStatus.data;
+  const publicationMismatch = Boolean(publicationResponse && publicationResponse.public_ref !== confirmedPublicRef);
+  const publication = publicationMismatch ? undefined : publicationResponse?.publication;
   const publicationState = publication?.state ?? success?.publication.state;
-  const publicationTone = publicationState ? publicationCopy[publicationState as PublicationState] : null;
+  const publicationTone = publicationState ? publicationCopy[publicationState] : null;
 
   useEffect(() => { if (!tradeFlow.allowedSides.includes(side)) setSide("LONG"); }, [side, tradeFlow.allowedSides]);
   useEffect(() => {
@@ -308,16 +313,16 @@ export default function AnalystWorkspace() {
       setPendingConfirm(reviewed);
       confirmMutation.mutate(reviewed);
     }}>{confirmMutation.isPending ? "جارٍ التأكيد…" : pendingConfirm ? "أعد المحاولة بنفس التأكيد" : "تأكيد وإنشاء"}</Button></div>
-    {success ? <section aria-live="polite" className="rounded-3xl border border-emerald-300/20 bg-emerald-300/[.04] p-5 text-sm"><p className="font-semibold text-emerald-200">تم التأكيد: {success.public_ref}</p><p className="mt-2 text-muted-foreground">حالة الإنشاء: {success.publication.state} · تسليمات Outbox: {success.publication.queued_delivery_count}</p>{success.market_confirmation ? <p>سعر المعاينة: <bdi>{success.market_confirmation.reviewed_entry}</bdi> · سعر الدخول الفعلي المسجّل: <bdi>{success.market_confirmation.venue_price}</bdi> · الفرق: <bdi>{success.market_confirmation.delta_from_reviewed_entry}</bdi></p> : null}<PublicationPanel publication={publication} state={publicationState} tone={publicationTone} isLoading={publicationStatus.isLoading} isError={publicationStatus.isError} onRetry={() => publicationStatus.refetch()}/></section> : null}
+    {success ? <section aria-live="polite" className="rounded-3xl border border-emerald-300/20 bg-emerald-300/[.04] p-5 text-sm"><p className="font-semibold text-emerald-200">تم التأكيد: {success.public_ref}</p><p className="mt-2 text-muted-foreground">حالة الإنشاء: {success.publication.state} · تسليمات Outbox: {success.publication.queued_delivery_count}</p>{success.market_confirmation ? <p>سعر المعاينة: <bdi>{success.market_confirmation.reviewed_entry}</bdi> · سعر الدخول الفعلي المسجّل: <bdi>{success.market_confirmation.venue_price}</bdi> · الفرق: <bdi>{success.market_confirmation.delta_from_reviewed_entry}</bdi></p> : null}<PublicationPanel publication={publication} state={publicationState} tone={publicationTone} isLoading={publicationStatus.isLoading} isError={publicationStatus.isError || publicationMismatch} onRetry={() => publicationStatus.refetch()}/></section> : null}
   </main></DashboardLayout>;
 }
 
 function Step({ title, children }: { title: string; children: React.ReactNode }) { return <div><p className="mb-3 text-xs font-semibold text-cyan-300">{title}</p>{children}</div>; }
 function Metric({ label, value }: { label: string; value: string }) { return <div className="rounded-2xl border border-cyan-300/15 bg-cyan-300/[.04] p-3"><p className="text-xs text-muted-foreground">{label}</p><p className="mt-1 font-mono text-lg text-cyan-200">{value}</p></div>; }
 function HealthMetric({ label, value }: { label: string; value: string }) { return <div className="rounded-xl border border-white/8 bg-white/[.04] p-3"><p className="text-[10px] text-muted-foreground">{label}</p><p className="mt-1 font-mono text-sm text-violet-100">{value}</p></div>; }
-function PublicationPanel({ publication, state, tone, isLoading, isError, onRetry }: { publication: any; state: string | undefined; tone: { label: string; className: string } | null; isLoading: boolean; isError: boolean; onRetry: () => void }) {
+function PublicationPanel({ publication, state, tone, isLoading, isError, onRetry }: { publication: CoreAnalystPublicationStatus["publication"] | undefined; state: PublicationState | undefined; tone: { label: string; className: string } | null; isLoading: boolean; isError: boolean; onRetry: () => void }) {
   if (!state) return null;
   if (isLoading && !publication) return <p className="mt-4 text-xs text-cyan-100">جارٍ جلب حالة التسليم من Outbox…</p>;
   if (isError) return <div className="mt-4 rounded-2xl border border-amber-300/20 bg-amber-300/5 p-3"><p className="text-xs text-amber-100">تعذر تحديث حالة التسليم الآن. لم نعتبر النشر ناجحاً.</p><Button className="mt-2" size="sm" variant="outline" onClick={onRetry}>تحديث الحالة</Button></div>;
-  return <div className="mt-4 rounded-2xl border border-white/10 bg-slate-950/30 p-4"><div className="flex items-center justify-between gap-4"><p className="font-medium">متابعة التسليم لكل قناة</p><p className={`text-xs font-semibold ${tone?.className ?? "text-muted-foreground"}`}>{tone?.label ?? state}</p></div><p className="mt-1 text-xs text-muted-foreground">تتحدث الحالة تلقائياً كل 5 ثوانٍ فقط أثناء وجود تسليم قيد التنفيذ أو إعادة محاولة.</p><div className="mt-3 space-y-2">{publication?.channels?.map((channel: any) => { const channelTone = publicationCopy[channel.state as PublicationState]; const retryScheduled = channel.state === "RETRYING" && Boolean(channel.next_attempt_at); return <div key={channel.channel_id} className="flex items-center justify-between rounded-xl border border-white/8 bg-white/[.025] px-3 py-2"><div><p className="text-sm">{channel.channel_title}</p><p className="text-[11px] text-muted-foreground">محاولات: {channel.attempts}{retryScheduled ? " · إعادة محاولة مجدولة" : ""}</p></div><span className={`text-xs font-medium ${channelTone?.className ?? "text-muted-foreground"}`}>{channelTone?.label ?? channel.state}</span></div>; })}</div>{publication?.failed_count ? <p className="mt-3 text-xs text-rose-100">فشل تسليم قناة واحدة أو أكثر. تحقق من عضوية البوت وصلاحية النشر في القناة، ثم راقب حالة إعادة المحاولة؛ لا تعِد إنشاء التوصية.</p> : null}<Button className="mt-3" size="sm" variant="outline" onClick={onRetry}>تحديث الحالة</Button></div>;
+  return <div className="mt-4 rounded-2xl border border-white/10 bg-slate-950/30 p-4"><div className="flex items-center justify-between gap-4"><p className="font-medium">متابعة التسليم لكل قناة</p><p className={`text-xs font-semibold ${tone?.className ?? "text-muted-foreground"}`}>{tone?.label ?? state}</p></div><p className="mt-1 text-xs text-muted-foreground">تتحدث الحالة تلقائياً كل 5 ثوانٍ فقط أثناء وجود تسليم قيد التنفيذ أو إعادة محاولة.</p><div className="mt-3 space-y-2">{publication?.channels?.map(channel => { const channelTone = publicationCopy[channel.state]; const retryScheduled = channel.state === "RETRYING" && Boolean(channel.next_attempt_at); return <div key={channel.channel_id} className="flex items-center justify-between rounded-xl border border-white/8 bg-white/[.025] px-3 py-2"><div><p className="text-sm">{channel.channel_title}</p><p className="text-[11px] text-muted-foreground">محاولات: {channel.attempts}{retryScheduled ? " · إعادة محاولة مجدولة" : ""}</p></div><span className={`text-xs font-medium ${channelTone?.className ?? "text-muted-foreground"}`}>{channelTone?.label ?? channel.state}</span></div>; })}</div>{publication?.failed_count ? <p className="mt-3 text-xs text-rose-100">فشل تسليم قناة واحدة أو أكثر. تحقق من عضوية البوت وصلاحية النشر في القناة، ثم راقب حالة إعادة المحاولة؛ لا تعِد إنشاء التوصية.</p> : null}<Button className="mt-3" size="sm" variant="outline" onClick={onRetry}>تحديث الحالة</Button></div>;
 }

@@ -1,12 +1,16 @@
 import React from "react";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import type { CoreAnalystPublicationStatus, CoreAnalystRecommendationConfirmation } from "../../../server/core-adapter";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const h = vi.hoisted(() => ({
   quote: undefined as undefined | Record<string, unknown>, updated: 0, options: {} as Record<string, any>,
   refresh: vi.fn(), noop: vi.fn(), preview: {} as Record<string, unknown>,
   confirmError: undefined as undefined | { message: string; data?: unknown },
-  recovery: undefined as undefined | {state:string}, channels: undefined as undefined | Array<{id:number;title:string}>,
+  recovery: undefined as undefined | {state:string; confirmation?: CoreAnalystRecommendationConfirmation},
+  pub: undefined as CoreAnalystPublicationStatus | undefined,
+  pubInput: undefined as {publicRef: string} | undefined,
+  pubPolicy: undefined as ((query: {state:{data: CoreAnalystPublicationStatus | undefined}}) => number | false) | undefined, channels: undefined as undefined | Array<{id:number;title:string}>,
   deferPreview: false, resolvePreview: undefined as (() => void) | undefined,
 }));
 vi.mock("@/components/DashboardLayout", () => ({default: ({children}: {children: React.ReactNode}) => <div>{children}</div>}));
@@ -19,7 +23,10 @@ vi.mock("@/lib/trpc", () => ({trpc: {
     }}},
     analyst: {
       dashboard:{useQuery: () => ({})}, assets:{useQuery: () => ({})}, publicationChannels:{useQuery: () => ({data:h.channels})},
-      recommendationAttempt:{useQuery: () => ({data:h.recovery})}, recommendationPublication:{useQuery: () => ({})},
+      recommendationAttempt:{useQuery: () => ({data:h.recovery})}, recommendationPublication:{useQuery: (input: {publicRef:string}, options: {refetchInterval: NonNullable<typeof h.pubPolicy>}) => {
+        h.pubInput = input; h.pubPolicy = options.refetchInterval;
+        return {data:h.pub, refetch:h.refresh};
+      }},
       previewRecommendation:{useMutation: ({onSuccess,onSettled}: {onSuccess:(result:unknown,input:unknown)=>void;onSettled:()=>void}) => ({mutate:(input:unknown) => {
         h.noop(input);
         const channelIds = (input as {channelIds?:number[]}).channelIds ?? [];
@@ -65,7 +72,7 @@ function delay() {
   const policy=h.options.refetchInterval;
   return typeof policy === "function" ? policy({state:{data:h.quote,dataUpdatedAt:h.updated}}) : policy;
 }
-beforeEach(() => {window.sessionStorage.clear(); window.localStorage.clear(); h.preview={}; h.confirmError=undefined; h.recovery=undefined; h.channels=[{id:101,title:"Fixture channel"}]; window.localStorage.setItem("cg-analyst-create-preferences:fixture-analyst", JSON.stringify({channelIds:[101]})); h.deferPreview=false; h.resolvePreview=undefined; vi.stubGlobal("React", React); vi.useFakeTimers(); vi.setSystemTime(start); quote(start,start,10_000);});
+beforeEach(() => {window.sessionStorage.clear(); window.localStorage.clear(); h.preview={}; h.confirmError=undefined; h.recovery=undefined; h.pub=undefined; h.pubInput=undefined; h.pubPolicy=undefined; h.channels=[{id:101,title:"Fixture channel"}]; window.localStorage.setItem("cg-analyst-create-preferences:fixture-analyst", JSON.stringify({channelIds:[101]})); h.deferPreview=false; h.resolvePreview=undefined; vi.stubGlobal("React", React); vi.useFakeTimers(); vi.setSystemTime(start); quote(start,start,10_000);});
 afterEach(() => {cleanup(); vi.unstubAllGlobals(); vi.useRealTimers(); vi.restoreAllMocks(); h.refresh.mockClear(); h.noop.mockClear();});
 
 it("refreshes a visible MARKET workspace well before the hard expiry on each healthy polling cycle", () => {
@@ -341,5 +348,33 @@ it("keeps a matching STOP MARKET review confirmable until its signed expiry", ()
   expect(confirm.disabled).toBe(true);
   expect(screen.getByText(/انتهت صلاحية المعاينة الموقعة/)).toBeTruthy();
   fireEvent.click(confirm);
+  expect(h.noop).not.toHaveBeenCalled();
+});
+
+
+it("keeps polling the saved recommendation while any channel remains in progress despite aggregate FAILED", () => {
+  const ref = "REC-PUBLICATION-EXACT";
+  window.sessionStorage.setItem("cg-create-outcome:fixture-analyst", `preview-v1-${"c".repeat(64)}`);
+  h.recovery = {state:"SAVED", confirmation:{ok:true, entity_type:"RECOMMENDATION", public_ref:ref,
+    publication:{state:"QUEUED", queued_delivery_count:2}, replayed:false}};
+  const row = {channel_id:101, channel_title:"Failed fixture channel", attempts:1, next_attempt_at:null,
+    sent_at:null, failure_code:null, state:"FAILED" as const};
+  const retrying = {...row, channel_id:102, channel_title:"Pending fixture channel", state:"RETRYING" as const};
+  h.pub = {schema_version:"fixture", public_ref:ref, publication:{state:"FAILED", delivery_count:2,
+    delivered_count:0, retrying_count:1, failed_count:1, channels:[row,retrying]}};
+  const view = render(<AnalystWorkspace/>);
+  expect(h.pubInput).toEqual({publicRef:ref});
+  for (const state of ["QUEUED", "PUBLISHING", "RETRYING"] as const) {
+    const publication = {...h.pub.publication, channels:[row,{...retrying,state}]};
+    expect(h.pubPolicy?.({state:{data:{...h.pub,publication}}})).toBe(5000);
+  }
+  expect(screen.getByText("Pending fixture channel")).toBeTruthy();
+  const terminal = {...h.pub.publication, delivered_count:1, retrying_count:0, channels:[row,{...retrying,state:"DELIVERED" as const}]};
+  expect(h.pubPolicy?.({state:{data:{...h.pub,publication:terminal}}})).toBe(false);
+  expect(h.pubPolicy?.({state:{data:{...h.pub,public_ref:"REC-OTHER"}}})).toBe(false);
+  h.pub = {...h.pub,public_ref:"REC-OTHER"};
+  view.rerender(<AnalystWorkspace/>);
+  expect(screen.queryByText("Pending fixture channel")).toBeNull();
+  expect(screen.getByText(/تعذر تحديث حالة التسليم/)).toBeTruthy();
   expect(h.noop).not.toHaveBeenCalled();
 });
