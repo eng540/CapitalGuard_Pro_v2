@@ -26,7 +26,11 @@ function Marker({ kind, x, y }: { kind: Kind; x: number; y: number }) {
   </g>;
 }
 
-export function RecommendationLevels({ entry, stop, targets }: { entry: unknown; stop: unknown; targets: unknown }) {
+type RecordedEvent = { label: string; recordedAt: string };
+
+export function RecommendationLevels({ entry, stop, targets, events }: {
+  entry: unknown; stop: unknown; targets: unknown; events: readonly RecordedEvent[];
+}) {
   const targetList = Array.isArray(targets) ? targets : null;
   const levels: Level[] = [
     { kind: "entry", index: 0, price: readPrice(entry) },
@@ -80,5 +84,14 @@ export function RecommendationLevels({ entry, stop, targets }: { entry: unknown;
       </div>)}
     </dl>
     {!targetList?.length ? <p className="mt-2 text-xs text-muted-foreground">{targetList ? copy.noTargets : copy.unavailable}</p> : null}
+    <section className="mt-4 border-t border-white/10 pt-3 text-xs" aria-label={copy.eventsHeading}>
+      <h3 className="font-medium text-slate-200">{copy.eventsHeading}</h3>
+      <p className="mt-1 leading-relaxed text-muted-foreground">{copy.eventsBasis}</p>
+      {events.length ? <ul className="mt-2 space-y-1.5">
+        {events.map((event, index) => <li key={index} className="flex flex-wrap justify-between gap-x-2 border-b border-white/7 pb-1.5">
+          <span>{event.label}</span><bdi className="text-muted-foreground">{event.recordedAt}</bdi>
+        </li>)}
+      </ul> : <p className="mt-2 text-muted-foreground">{copy.noEvents}</p>}
+    </section>
   </details>;
 }
