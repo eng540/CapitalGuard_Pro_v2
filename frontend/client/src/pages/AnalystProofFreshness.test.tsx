@@ -1,5 +1,5 @@
 import React from "react";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { onlineManager, QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
 import { Route, Router } from "wouter";
@@ -12,7 +12,7 @@ const proofKey = ["fixture-restricted-proof", 71, "AN-1", "Futures", "REC-EXACT"
 vi.mock("@/_core/hooks/useAuth", () => ({ useAuth: () => ({ user: { id: 71, role: "analyst" }, loading: false, error: null }) }));
 vi.mock("@/components/DashboardLayout", () => ({ default: ({children}: {children: React.ReactNode}) => <main>{children}</main> }));
 vi.mock("@/lib/trpc", () => ({ trpc: { capitalguard: { analystProof: { useQuery: (_input: unknown, {enabled, ...opts}: {enabled:boolean}) => {
-  const state = useQuery({ queryKey: proofKey, queryFn: revalidate, enabled, ...opts });
+  const state = useQuery({ queryKey: proofKey, queryFn: () => revalidate(_input), enabled, ...opts });
   Object.assign(lifecycle, {fetchStatus:state.fetchStatus, isSuccess:state.isSuccess, isFetching:state.isFetching});
   return state;
 } } } } }));
@@ -75,4 +75,46 @@ it("removes an already visible proof on real paused revalidation and restores it
   act(() => authorizeAgain(response("REAUTHORIZED")));
   expect(await screen.findByText("REAUTHORIZED")).toBeTruthy();
   expect(screen.queryByText("INITIALLY-AUTHORIZED")).toBeNull();
+});
+
+
+it("retries the same proof request and withholds a mismatched report until fresh matching data arrives", async () => {
+  const client = new QueryClient({defaultOptions:{queries:{retry:false}}});
+  const input = {code:"AN-1", market:"Futures", ref:"REC-EXACT", accountId:71};
+  const wrongAnalyst = response("WRONG-ANALYST-ASSET");
+  wrongAnalyst.report.analyst.code = "AN-OTHER";
+  const wrongMarket = response("WRONG-MARKET-ASSET");
+  wrongMarket.report.scope.market = "Spot";
+  const wrongAudience = response("WRONG-AUDIENCE-ASSET");
+  wrongAudience.report.scope.audience = "OWN_AUTHORIZED";
+  const mismatches = [wrongAnalyst, wrongMarket, wrongAudience];
+  revalidate.mockRejectedValueOnce(new Error("fixture read failure"));
+  for (const mismatch of mismatches) revalidate.mockResolvedValueOnce(mismatch);
+  revalidate.mockResolvedValueOnce(response("MATCHING-FRESH-ASSET"));
+  const route = memoryLocation({path:"/analysts/AN-1/proof/REC-EXACT?market=Futures&days=90", record:true});
+  render(<QueryClientProvider client={client}><Router hook={route.hook} searchHook={route.searchHook}>
+    <Route path="/analysts/:code/proof/:ref"><AnalystProof/></Route>
+  </Router></QueryClientProvider>);
+  await waitFor(() => expect(revalidate.mock.calls).toEqual([[input]]));
+  for (let index = 0; index <= mismatches.length; index++) {
+    const retry = await screen.findByRole("button", {name:"إعادة القراءة"});
+    for (const {report} of mismatches) expect(screen.queryByText(report.recommendations[0].asset)).toBeNull();
+    fireEvent.click(retry);
+    await waitFor(() => expect(revalidate).toHaveBeenCalledTimes(index + 2));
+  }
+  expect(await screen.findByText("MATCHING-FRESH-ASSET")).toBeTruthy();
+  expect(revalidate.mock.calls).toEqual(Array.from({length: mismatches.length + 2}, () => [input]));
+  expect(route.history).toEqual(["/analysts/AN-1/proof/REC-EXACT?market=Futures&days=90"]);
+  expect(screen.queryByRole("button", {name:"إعادة القراءة"})).toBeNull();
+});
+
+it("does not run or offer a retry when the link does not specify a supported market", () => {
+  const client = new QueryClient();
+  const route = memoryLocation({path:"/analysts/AN-1/proof/REC-EXACT"});
+  render(<QueryClientProvider client={client}><Router hook={route.hook} searchHook={route.searchHook}>
+    <Route path="/analysts/:code/proof/:ref"><AnalystProof/></Route>
+  </Router></QueryClientProvider>);
+  expect(screen.getByRole("alert").textContent).toMatch(/الإثبات غير متاح/);
+  expect(screen.queryByRole("button", {name:"إعادة القراءة"})).toBeNull();
+  expect(revalidate).not.toHaveBeenCalled();
 });

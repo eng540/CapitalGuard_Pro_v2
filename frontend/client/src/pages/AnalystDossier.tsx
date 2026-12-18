@@ -65,8 +65,11 @@ export function AnalystProof() {
     && /^REC-[A-Z0-9-]{1,36}$/.test(ref) && (requestedMarket === "Spot" || requestedMarket === "Futures");
   const read = trpc.capitalguard.analystProof.useQuery({ code, market, ref, accountId }, { ...liveRead, enabled });
   const authorized = read.data?.authorization;
+  const result = read.data?.report;
   const report = hasFreshAnalystAuthorization(enabled, read) && authorized?.accountId === accountId
-    && authorized.code === code && authorized.ref === ref && authorized.market === market ? read.data?.report : undefined;
+    && authorized.code === code && authorized.ref === ref && authorized.market === market
+    && result?.analyst?.code === code && result.scope?.market === market
+    && result.scope.audience === "AUTHORIZED_PUBLISHED" ? result : undefined;
   const row = report?.recommendations?.length === 1 && report.recommendations[0]?.ref === ref ? report.recommendations[0] : undefined;
   return <DashboardLayout><main dir="rtl" className="mx-auto max-w-[850px] space-y-5">
     <h1 className="text-3xl font-semibold">إثبات توصية مقيد</h1>
@@ -74,7 +77,7 @@ export function AnalystProof() {
     {enabled && read.isFetching ? <WorkspaceReadState state="loading" message="جارٍ التحقق من الوصول إلى الإثبات…" /> : report && row ? <section className="rounded-3xl border border-white/10 bg-card/70 p-5">
       <h2 className="mb-3 font-semibold">{report.analyst.name} · <bdi>{row.ref}</bdi></h2>
       <Recommendation row={row}/><AnalystScopedMetrics report={report}/>
-    </section> : <WorkspaceReadState state="failure" message="الإثبات غير متاح الآن. ارجع إلى ملف المحلل وحاول فتحه مرة أخرى." />}
+    </section> : <WorkspaceReadState state="failure" message="الإثبات غير متاح الآن." onRetry={enabled && read.fetchStatus === "idle" ? () => { void read.refetch({cancelRefetch: false}); } : undefined} />}
     {validCode(code) ? <Link href={analystScopeLink(`/analysts/${encodeURIComponent(code)}`, market, days, "#analyst-recommendations")} className="inline-block text-sm text-cyan-200 underline">العودة إلى ملف المحلل</Link> : null}
   </main></DashboardLayout>;
 }
