@@ -36,6 +36,7 @@ from capitalguard.infrastructure.observability.swallow import log_swallowed as _
 
 logger = logging.getLogger(__name__)
 
+_DUE_BATCH_LIMIT = 25
 _COMMIT_WAKES = 'publication_due_worker_wakes_v1'
 _COMMIT_PICKUP = 'publication_pickup_samples_v1'
 
@@ -915,7 +916,7 @@ class PublicationOutboxService:
             rec = self.repo.get(session, recommendation_id)
             return self.repo._to_entity(rec) if rec else None
 
-    async def process_due_once(self, limit: int = 25, *, isolate_reads: bool = False) -> int:
+    async def process_due_once(self, limit: int = _DUE_BATCH_LIMIT, *, isolate_reads: bool = False) -> int:
         # The API worker shares its loop with Native Spot. An outbox scan or
         # projection read waiting on the DB must not park that loop. Delivery
         # remains serial here; do not change claims, sends or idempotency.
@@ -956,14 +957,23 @@ class PublicationOutboxService:
         try:
             # Scan on every startup whether or not there was a notification. The interval
             # is only a reconciliation/backoff check for delayed or missed signals.
+            can_continue = True
             while not self._stop_event.is_set():
                 signal.clear()  # before scanning, so a commit during the scan is not lost
+                processed = 0
                 try:
-                    await self.process_due_once(isolate_reads=True)
+                    processed = await self.process_due_once(isolate_reads=True)
                 except Exception as exc:
                     logger.error("Publication outbox worker iteration failed: error_type=%s", type(exc).__name__)
                 if self._stop_event.is_set():
                     break
+                if can_continue and processed >= _DUE_BATCH_LIMIT:
+                    # A full pass can leave work that was already due. Give it one
+                    # immediate serial pass; a blocked row must not cause a hot loop.
+                    can_continue = False
+                    await asyncio.sleep(0)
+                    continue
+                can_continue = True
                 try:
                     await asyncio.wait_for(signal.wait(), timeout=interval_seconds)
                 except asyncio.TimeoutError:
