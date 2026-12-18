@@ -8,6 +8,7 @@ import { localizedUserTradeEventLabel } from "@/lib/user-trade-event-copy";
 import { BellRing, CircleGauge, ListTree, LoaderCircle, X } from "lucide-react";
 import React, { useEffect, useState } from "react";
 import { Link, useLocation, useSearch } from "wouter";
+import type { CoreTraderRecommendation } from "../../../server/core-adapter";
 
 export default function Recommendations() {
   const query = trpc.capitalguard.recommendations.useQuery();
@@ -133,11 +134,11 @@ export default function Recommendations() {
     {!query.isLoading && !query.isError && visibleRows.length > 0 ? <div className="mt-5 grid gap-4 lg:grid-cols-3">{visibleRows.map((row, index) => {
       const side = typeof row.side === "string" ? row.side.trim().toUpperCase() : "";
       const direction = side === "LONG" ? "شراء" : side === "SHORT" ? "بيع" : "اتجاه غير معروف";
-      const source = row.source || row.source_type === "TRACKED_RECOMMENDATION" ? "توصية متتبعة" : "سجل متداول مباشر";
+      const source = sourceDisplay(row);
       return <article key={row.public_ref} className="rounded-3xl border border-white/8 bg-card/70 p-5">
         <div className="flex items-start justify-between"><div><p className="font-mono text-[11px] text-cyan-300"><span className="ml-2 text-muted-foreground">{index + 1}.</span>{row.display_ref}</p><h2 className="mt-2 text-2xl font-semibold">{row.asset}</h2></div><StatusPill value={row.status} /></div>
-        <p className={side === "LONG" ? "mt-3 text-sm text-emerald-300" : side === "SHORT" ? "mt-3 text-sm text-rose-300" : "mt-3 text-sm text-muted-foreground"}>{direction} · {source}</p>
-        {row.source?.public_ref ? <p className="mt-2 text-xs text-muted-foreground">المصدر: <bdi className="font-mono text-cyan-200">{row.source.public_ref}</bdi></p> : null}
+        <p className={side === "LONG" ? "mt-3 text-sm text-emerald-300" : side === "SHORT" ? "mt-3 text-sm text-rose-300" : "mt-3 text-sm text-muted-foreground"}>{direction} · {source.label}</p>
+        {source.ref ? <p className="mt-2 text-xs text-muted-foreground">المصدر: <bdi className="font-mono text-cyan-200">{source.ref}</bdi></p> : null}
         <div className="mt-5 grid grid-cols-2 gap-3"><Cell label="سعر الدخول" value={displayPrice(row.entry)} /><Cell label="وقف الخسارة" value={displayPrice(row.stop_loss)} /></div>
         <p className="mt-3 rounded-2xl bg-white/[.035] p-4 text-sm font-medium">{row.targets.length ? `الأهداف المسجلة: ${row.targets.length}` : "لا أهداف مسجلة"}</p>
         <button type="button" onClick={() => selectRecommendation(row.public_ref)} className="mt-4 rounded-xl border border-cyan-300/25 px-3 py-2 text-xs font-medium text-cyan-100 transition hover:bg-cyan-300/10">عرض التفاصيل</button>
@@ -170,6 +171,7 @@ export default function Recommendations() {
     const partialAvailable = Number.isFinite(remainingOpenSizePercent) && remainingOpenSizePercent > 0;
     const hasPosition = item.status === "ACTIVATED" || item.status === "CLOSED";
     const latest = item.timeline[0];
+    const source = sourceDisplay(item);
     return <TradeDetailSheet reference={ref} onClose={onClose}>
       <p className="mt-3 text-sm"><bdi className="font-semibold">{item.asset}</bdi> · {traderStatusLabel(item.status)}</p>
       <dl className="mt-2 grid grid-cols-2 gap-2">
@@ -184,7 +186,7 @@ export default function Recommendations() {
       </div> : <p className="mt-3 text-sm text-muted-foreground">لا توجد أحداث مسجّلة في القراءة الحالية.</p>}
       <details className="mt-3 rounded-lg border border-white/10 p-3 text-sm">
         <summary className="cursor-pointer font-medium">سجل الأحداث ومصدر القراءة</summary>
-        <p className="mt-2 text-xs text-muted-foreground">المصدر: <bdi>{item.source?.public_ref ?? (item.source || item.source_type === "TRACKED_RECOMMENDATION" ? "توصية متتبعة" : "سجل متداول مباشر")}</bdi> · وقت القراءة: <bdi>{formatReadTime(detail.as_of)}</bdi></p>
+        <p className="mt-2 text-xs text-muted-foreground"><bdi>{source.label}</bdi>{source.ref ? <> · مرجع المصدر: <bdi>{source.ref}</bdi></> : null} · وقت القراءة: <bdi>{formatReadTime(detail.as_of)}</bdi></p>
         {latest ? <>
           <p className="mt-2 text-xs text-muted-foreground">حتى ثمانية أحداث. هذه أوقات تسجيل الأحداث، وليست أوقات تنفيذ أوامر في البورصة.</p>
           <ol className="mt-2 space-y-2">{item.timeline.map((event, index) => <li key={`${event.event_timestamp}-${event.event_type}-${index}`} className="flex flex-wrap justify-between gap-x-2 border-t border-white/10 pt-2"><span>{localizedUserTradeEventLabel(event.event_type)}</span><bdi className="text-xs text-muted-foreground">{formatReadTime(event.event_timestamp)}</bdi></li>)}</ol>
@@ -212,6 +214,18 @@ function DetailMetric({ label, value }: { label: string; value: string }) {
   return <div className="rounded-lg bg-white/[.045] px-2.5 py-2">
     <dt className="text-xs text-muted-foreground">{label}</dt><dd className="text-sm font-semibold"><bdi>{value}</bdi></dd>
   </div>;
+}
+
+function sourceDisplay(row: Pick<CoreTraderRecommendation, "source_type" | "source">) {
+  const ref = typeof row.source?.public_ref === "string" ? row.source.public_ref.trim() : "";
+  switch (row.source_type) {
+    case "TRACKED_RECOMMENDATION": return { label: "توصية متتبعة", ref };
+    case "DIRECT_INPUT":
+    case "TRADER_LOG": return { label: "سجل متداول مباشر", ref };
+    case "FORWARD": return { label: "من رسالة معاد توجيهها", ref };
+    case "CONTINUUM_HANDOFF": return { label: "من متابعة تاريخية", ref };
+    default: return { label: row.source?.entity_type === "RECOMMENDATION" ? "توصية متتبعة" : "المصدر غير معروف", ref };
+  }
 }
 
 function displayPrice(value: number) {
