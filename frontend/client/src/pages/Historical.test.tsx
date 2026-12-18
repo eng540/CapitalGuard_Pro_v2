@@ -188,6 +188,36 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
     expect(retryReplay).not.toHaveBeenCalled();
   });
 
+  it("jumps to the selected batch report without re-reading or replaying it, and removes the shortcut on mismatch", () => {
+    window.history.replaceState(null, "", "/historical?batch=42&keep=source#intake");
+    const original = window.location.href;
+    const batch = {id:42,ref:"HB-42",status:"REPLAYED",source_kind:"MANUAL_ADMIN_IMPORT",items:[],total_records:1,processed_count:1,changed_count:0,result_status:"NO_CHANGE"};
+    const report = {batch_id:42,batch_ref:batch.ref,counts:{},readiness:{},signals:[],next_action:"REPORT_READY"};
+    const refetchDetail = vi.fn(), refetchReport = vi.fn();
+    intakeDetailState = {data:{batch},refetch:refetchDetail};
+    intakeReportState = {isLoading:true,refetch:refetchReport};
+    const view = render(<Historical/>);
+    const name = "اذهب إلى نتيجة التدقيق";
+    expect(screen.queryByRole("button", {name})).toBeNull();
+    intakeReportState = {data:{report},refetch:refetchReport};
+    view.rerender(<Historical/>);
+    const section = screen.getByRole("region", {name:"نتيجة التدقيق التاريخي"});
+    const scroll = vi.fn();
+    section.scrollIntoView = scroll;
+    fireEvent.click(screen.getByRole("button", {name}));
+    expect(document.activeElement).toBe(section);
+    expect(scroll.mock.calls).toEqual([[{block:"start"}]]);
+    expect(window.location.href).toBe(original);
+    expect(refetchDetail).not.toHaveBeenCalled();
+    expect(refetchReport).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
+    expect(retryReplay).not.toHaveBeenCalled();
+    intakeReportState = {data:{report:{...report,batch_ref:"HB-OTHER"}},refetch:refetchReport};
+    view.rerender(<Historical/>);
+    expect(screen.queryByRole("button", {name})).toBeNull();
+    expect(screen.queryByRole("region", {name:"نتيجة التدقيق التاريخي"})).toBeNull();
+  });
+
   it("checks a channel-shaped link locally and prepares metadata only on a separate click", async () => {
     const network = vi.spyOn(globalThis, "fetch");
     try {
