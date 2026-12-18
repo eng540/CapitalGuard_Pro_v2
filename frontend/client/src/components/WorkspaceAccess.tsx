@@ -5,20 +5,27 @@ import { Link } from "wouter";
 import { useAuth } from "@/_core/hooks/useAuth";
 import { canOpenWorkspace, type WorkspaceDestination } from "@shared/workspace-access";
 
-export function LoginEntry({ inactive = false }: { inactive?: boolean }) {
+export function LoginEntry({ inactive = false, recheck }: { inactive?: boolean; recheck?: () => void }) {
   return <main dir="rtl" className="flex min-h-screen items-center justify-center bg-background p-6">
     <section className="w-full max-w-md rounded-2xl border border-white/10 bg-card p-6 text-center">
       <h1 className="text-2xl font-semibold">{inactive ? "الحساب غير مفعّل في Core" : "دخول CapitalGuard"}</h1>
-      <p className="mt-3 text-sm leading-6 text-muted-foreground">{inactive ? "لا تتوفر وجهات العمل لهذا الحساب. فعّل حسابك لدى CapitalGuard ثم افتح التطبيق من Telegram مرة أخرى." : "افتح CapitalGuard من زر التطبيق داخل تيليجرام. للإنشاء، أرسل /newrec في محادثتك الخاصة مع البوت ثم اختر زر الإنشاء داخل الرسالة. لا تُعرض بيانات حساب دون تسجيل دخول مثبت."}</p>
+      <p className="mt-3 text-sm leading-6 text-muted-foreground">{inactive ? "لا تتوفر وجهات العمل لهذا الحساب. فعّل حسابك لدى CapitalGuard ثم افتح التطبيق من Telegram مرة أخرى." : <>
+        {recheck && <>لم تصل بيانات إطلاق Telegram إلى هذه الصفحة بعد. </>}
+        افتح CapitalGuard من زر التطبيق داخل تيليجرام. للإنشاء، أرسل <bdi dir="ltr" className="font-mono">/newrec</bdi> في محادثتك الخاصة مع البوت ثم اختر زر الإنشاء داخل الرسالة. لا تُعرض بيانات حساب دون تسجيل دخول مثبت.
+      </>}</p>
+      {recheck && <button type="button" onClick={recheck} className="mt-4 rounded-xl border border-cyan-300/35 px-4 py-2 text-sm text-cyan-100">تحقق من الإطلاق مجدداً</button>}
     </section>
   </main>;
 }
 
 export function WorkspaceAccess({ destination, children }: { destination: WorkspaceDestination; children: ReactNode }) {
   const launch = useTelegramLaunchGate();
-  if (launch.state === "missing") return <LoginEntry />;
-  if (launch.state === "checking") return <main dir="rtl" role="status" className="p-6">جارٍ التحقق من حساب Telegram الحالي…</main>;
-  if (launch.state === "failed") return <main dir="rtl" role="alert" className="p-6">{TELEGRAM_LAUNCH_REQUIRED}</main>;
+  if (launch.state === "missing") return <LoginEntry recheck={launch.recheck} />;
+  if (launch.state === "checking") return <main dir="rtl" role="status" className="p-6">{launch.stage === "session" ? "جارٍ مطابقة الجلسة مع الحساب وصلاحية Core…" : "جارٍ التحقق من إطلاق Telegram…"}</main>;
+  if (launch.state === "failed") return <main dir="rtl" role="alert" className="p-6">
+    <p>{launch.stage === "session" ? "لم تكتمل مطابقة الجلسة مع الحساب وصلاحية Core." : "لم يكتمل التحقق من إطلاق Telegram."}</p>
+    <p>{TELEGRAM_LAUNCH_REQUIRED}</p>
+  </main>;
   if (launch.state !== "verified") return null;
   return <VerifiedWorkspaceAccess key={launch.actor} actor={launch.actor} destination={destination}>{children}</VerifiedWorkspaceAccess>;
 }

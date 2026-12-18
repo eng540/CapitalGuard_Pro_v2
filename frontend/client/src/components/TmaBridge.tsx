@@ -1,16 +1,19 @@
-import { applyTelegramViewport, getTelegramInitData, getTelegramWebApp } from "@/lib/tma";
+import { applyTelegramViewport, getTelegramInitData, getTelegramWebApp, observeTelegramLaunch } from "@/lib/tma";
 import { trpc } from "@/lib/trpc";
 import { useQueryClient } from "@tanstack/react-query";
 import React, { createContext, useContext, useEffect, useRef, useState } from "react";
 
-export type LaunchGate = { state: "missing" | "checking" | "failed" } | { state: "verified"; actor: string };
+export type LaunchGate = { state: "missing"; recheck?: () => void }
+  | { state: "checking" | "failed"; stage: "verification" | "session" }
+  | { state: "verified"; actor: string };
 export const TelegramLaunchGate = createContext<LaunchGate>({ state: "missing" });
 export const useTelegramLaunchGate = () => useContext(TelegramLaunchGate);
 
 export default function TmaBridge({ children }: { children?: React.ReactNode }) {
   const [launch, observeLaunch] = useState(() => getTelegramInitData().trim());
   const [revision, setRevision] = useState(0);
-  const [checked, setChecked] = useState<{ launch: string; revision: number; actor?: string }>({ launch: "", revision: -1 });
+  const [checked, setChecked] = useState<{ launch: string; revision: number; actor?: string; stage?: "verification" | "session"; failed?: boolean }>({ launch: "", revision: -1 });
+  const discover = useRef<() => void>(() => {});
   const queue = useRef(Promise.resolve());
   const queryClient = useQueryClient();
   const utils = trpc.useUtils();
@@ -19,27 +22,40 @@ export default function TmaBridge({ children }: { children?: React.ReactNode }) 
   actions.current = { login: auth.mutateAsync, identity: utils.auth.me.fetch };
 
   useEffect(() => {
-    const app = getTelegramWebApp();
-    if (app) {
-      app.ready?.();
-      app.expand?.();
-      applyTelegramViewport(app);
-    }
+    let sdk: ReturnType<typeof getTelegramWebApp>;
     const back = () => window.history.back();
-    const recheck = () => observeLaunch(getTelegramInitData().trim());
+    const recheck = () => watcher.recheck();
+    const detach = () => {
+      sdk?.BackButton?.offClick?.(back);
+      sdk?.offEvent?.("activated", recheck);
+    };
+    const watcher = observeTelegramLaunch((proof, app) => {
+      if (app !== sdk) {
+        detach();
+        sdk = app;
+        if (app) {
+          app.ready?.();
+          app.expand?.();
+          applyTelegramViewport(app);
+          app.BackButton?.onClick?.(back);
+          app.onEvent?.("activated", recheck);
+        }
+      }
+      observeLaunch(proof);
+    });
     const restore = (event: PageTransitionEvent) => {
       recheck();
       if (event.persisted) setRevision(value => value + 1);
     };
-    app?.BackButton?.onClick?.(back);
-    app?.onEvent?.("activated", recheck);
+    discover.current = recheck;
     window.addEventListener("pageshow", restore);
     window.addEventListener("focus", recheck);
     document.addEventListener("visibilitychange", recheck);
     recheck();
     return () => {
-      app?.BackButton?.offClick?.(back);
-      app?.offEvent?.("activated", recheck);
+      watcher.stop();
+      discover.current = () => {};
+      detach();
       window.removeEventListener("pageshow", restore);
       window.removeEventListener("focus", recheck);
       document.removeEventListener("visibilitychange", recheck);
@@ -60,23 +76,35 @@ export default function TmaBridge({ children }: { children?: React.ReactNode }) 
         return Array.isArray(path) && (path[0] === "auth" || path[0] === "capitalguard");
       } });
       if (!launch || !active()) return;
+      let session;
       try {
-        const session = await actions.current.login({ initData: launch });
-        if (!active()) return;
+        session = await actions.current.login({ initData: launch });
+      } catch {
+        if (active()) setChecked({ launch, revision, stage: "verification", failed: true });
+        return;
+      }
+      if (!active()) return;
+      setChecked({ launch, revision, stage: "session" });
+      try {
         const user = await actions.current.identity(undefined, { staleTime: 0 });
         if (!active()) return;
-        setChecked({ launch, revision, actor: user?.openId === session.openId ? user.openId : undefined });
+        if (user?.openId && user.openId === session.openId) {
+          setChecked({ launch, revision, actor: user.openId });
+        } else {
+          setChecked({ launch, revision, stage: "session", failed: true });
+        }
       } catch {
-        if (active()) setChecked({ launch, revision });
+        if (active()) setChecked({ launch, revision, stage: "session", failed: true });
       }
     });
     return () => { disposed = true; };
   }, [launch, revision, queryClient]);
 
   const current = getTelegramInitData().trim();
-  const gate: LaunchGate = !current ? { state: "missing" }
-    : checked.launch !== current || checked.revision !== revision ? { state: "checking" }
-    : checked.actor ? { state: "verified", actor: checked.actor } : { state: "failed" };
+  const gate: LaunchGate = !current ? { state: "missing", recheck: () => discover.current() }
+    : checked.launch !== current || checked.revision !== revision ? { state: "checking", stage: "verification" }
+    : checked.actor ? { state: "verified", actor: checked.actor }
+    : { state: checked.failed ? "failed" : "checking", stage: checked.stage ?? "verification" };
   const label = gate.state === "verified" ? "جلسة Telegram مؤمنة"
     : gate.state === "failed" ? "تعذر التحقق من جلسة Telegram" : "جارٍ تأمين جلسة Telegram…";
   return <TelegramLaunchGate.Provider value={gate}>
