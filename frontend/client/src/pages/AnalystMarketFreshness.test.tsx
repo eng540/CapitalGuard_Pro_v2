@@ -296,7 +296,7 @@ it("requires a new LIMIT preview after a manual entry edit is reverted", () => {
 
 it("keeps a matching STOP MARKET review confirmable until its signed expiry", () => {
   h.preview = {order_type:"STOP_MARKET",entry:"100",initial_lifecycle_status:"PENDING",preview_expires_at:new Date(start + 2_000).toISOString()};
-  render(<AnalystWorkspace/>);
+  const { container } = render(<AnalystWorkspace/>);
   fireEvent.click(screen.getByRole("button", {name:/^Stop Market/}));
   fireEvent.change(screen.getByRole("textbox", {name:"سعر التفعيل"}), {target:{value:"100"}});
   fireEvent.change(screen.getByRole("textbox", {name:"وقف الخسارة"}), {target:{value:"90"}});
@@ -306,7 +306,8 @@ it("keeps a matching STOP MARKET review confirmable until its signed expiry", ()
   expect(confirm.disabled).toBe(false);
   const review = screen.getByRole("region", {name:"تفاصيل معاينة Core"});
   expect(review.textContent).toContain("Stop Market");
-  expect(review.textContent).not.toMatch(/STOP_MARKET|PENDING/);
+  expect(container.textContent).not.toMatch(/STOP_MARKET|PENDING/);
+  expect(screen.getByText(/BTCUSDT · .* · LONG · Stop Market/, { selector: "p.font-mono" })).toBeTruthy();
   h.noop.mockClear();
   act(() => vi.advanceTimersByTime(2_000));
   expect(confirm.disabled).toBe(true);
