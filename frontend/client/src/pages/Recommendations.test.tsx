@@ -217,8 +217,14 @@ describe("UserTrade close surface", () => {
     expect(sheet.getByText("الحجم المتبقي").nextSibling?.textContent).toBe("75%");
     expect(sheet.getByText("وقف متحرك")).toBeTruthy();
     expect(sheet.getByText("آخر حدث مسجّل: نقل الوقف إلى التعادل")).toBeTruthy();
-    expect(sheet.getByText("تحقق الهدف 2")).toBeTruthy();
-    expect(sheet.getByText("حدث مسجّل في سجل الصفقة")).toBeTruthy();
+    const scaleDetails = sheet.getByText(copy.heading).closest("details")!;
+    scaleDetails.open = true;
+    const plottedRecord = within(scaleDetails);
+    expect(plottedRecord.getByText("تحقق الهدف 2")).toBeTruthy();
+    expect(plottedRecord.getByText("حدث مسجّل في سجل الصفقة")).toBeTruthy();
+    expect(plottedRecord.getByText(copy.eventsBasis)).toBeTruthy();
+    const eventDetails = sheet.getByText("سجل الأحداث ومصدر القراءة").closest("details")!;
+    expect(within(eventDetails).getByText("تحقق الهدف 2")).toBeTruthy();
     expect(sheet.queryByText(/UNKNOWN_EVENT|TRAILING|TP2/)).toBeNull();
     expect(mutate).not.toHaveBeenCalled();
     expect(partialMutate).not.toHaveBeenCalled();
@@ -238,6 +244,7 @@ describe("UserTrade close surface", () => {
       expect(sheet.queryByText("وقف الخسارة الحالي")).toBeNull();
       expect(sheet.queryByText("طلب إغلاق يدوي كامل")).toBeNull();
       expect(sheet.queryByText(copy.heading)).toBeNull();
+      expect(sheet.queryByText(copy.eventsHeading)).toBeNull();
     };
     expect(sheet.getByRole("status").textContent).toBe("جارٍ تحميل تفاصيل السجل المطلوب…");
     expect(sheet.queryByRole("button", {name:"إعادة القراءة"})).toBeNull();
