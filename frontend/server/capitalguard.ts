@@ -6,7 +6,7 @@ import { webResourceLimits, withRpcPermit } from "./_core/resource-limits";
 import { randomUUID } from "node:crypto";
 import { getWebUserCount } from "./db";
 import { adminProcedure, analystProcedure, ownUserTradeProcedure, protectedProcedure, router, traderProcedure } from "./_core/trpc";
-import {   coreCancelPendingUserTrade, coreCloseUserTrade, coreConfirmAnalystRecommendation, coreCreateHistoricalIntake, coreReadHistoricalIntakeOutcome, coreCorrectHistoricalItem, coreGetAnalystAssets, coreGetAnalystDashboard, coreGetSignalDiscovery, coreListHistoricalIntake, coreGetHistoricalIntakeReport, coreGetAnalystPublicationChannels, coreGetAnalystRecommendationPublication, coreGetAnalysts, coreGetHistoricalIntake, coreGetHistoricalTrustQuality, coreGetHistoricalTrustReadiness, coreGetOperationsFeed, coreGetPrice, coreGetR5Readiness, coreGetSignal, coreGetTraderHistorical, coreGetTraderReadModel, coreGetTraderRecommendationDetail, coreGetTraderRecommendationPaperProof, coreGetTraderRecommendations, coreIngestHistoricalEvidence, coreListOwnerReviewBatches, coreMoveUserTradeStopToBreakeven, corePartialCloseUserTrade, corePreviewAnalystRecommendation, corePreviewHistoricalBatchReview, coreReplayHistoricalSignalFromBinance, coreReplayReviewedBatchFromBinance, coreRetryHistoricalReplay, coreReviewHistoricalBatch, coreUpdatePendingUserTradeEntry, probeCoreHealth } from "./core-adapter";
+import {   coreCancelPendingUserTrade, coreCloseUserTrade, coreConfirmAnalystRecommendation, coreCreateHistoricalIntake, coreReadHistoricalIntakeOutcome, coreCorrectHistoricalItem, coreGetAnalystAssets, coreGetAnalystDashboard, coreGetApprovedSignalDiscovery, coreGetSignalDiscovery, coreListHistoricalIntake, coreGetHistoricalIntakeReport, coreGetAnalystPublicationChannels, coreGetAnalystRecommendationPublication, coreGetAnalysts, coreGetHistoricalIntake, coreGetHistoricalTrustQuality, coreGetHistoricalTrustReadiness, coreGetOperationsFeed, coreGetPrice, coreGetR5Readiness, coreGetSignal, coreGetTraderHistorical, coreGetTraderReadModel, coreGetTraderRecommendationDetail, coreGetTraderRecommendationPaperProof, coreGetTraderRecommendations, coreIngestHistoricalEvidence, coreListOwnerReviewBatches, coreMoveUserTradeStopToBreakeven, corePartialCloseUserTrade, corePreviewAnalystRecommendation, corePreviewHistoricalBatchReview, coreReplayHistoricalSignalFromBinance, coreReplayReviewedBatchFromBinance, coreRetryHistoricalReplay, coreReviewHistoricalBatch, coreUpdatePendingUserTradeEntry, probeCoreHealth } from "./core-adapter";
 import { coreReadPrivateLedgerSummary, coreReadChannelFollowing, coreSetChannelFollowing, coreAssignAnalyst, coreReadRecommendationAttempt, coreReadWorkspaceRole, HISTORICAL_INTAKE_KEY_REQUIRED } from "./core-adapter";
 import { coreGetAnalystDossier, coreCompareAnalysts, coreGetAnalystProof } from "./core-adapter";
 
@@ -145,7 +145,11 @@ export const capitalguardRouter = router({
     const result = await coreGetAnalystProof(telegramIdFromWebSession(ctx.user.openId), input.code, input.market, input.ref);
     return { ...result, authorization: input };
   }),
-  signalDiscovery: protectedProcedure.input(z.object({ asset: z.string().trim().max(24).optional(), windowDays: z.number().int().min(1).max(3650).default(30), minPnlPct: z.number().finite().optional() })).query(({ input }) => coreGetSignalDiscovery(input)),
+  signalDiscovery: protectedProcedure.input(z.object({ asset: z.string().trim().max(24).optional(), windowDays: z.number().int().min(1).max(3650).default(30), minPnlPct: z.number().finite().optional(), approvedScopeOnly: z.literal(true).optional() })).query(async ({ input, ctx }): Promise<Awaited<ReturnType<typeof coreGetApprovedSignalDiscovery>>> => {
+    if (!input.approvedScopeOnly) return coreGetSignalDiscovery(input);
+    ctx.res.setHeader("Cache-Control", "private, no-store");
+    return coreGetApprovedSignalDiscovery(input);
+  }),
   compareAnalysts: protectedProcedure.input(analystComparisonInput).query(async ({ input, ctx }) => {
     if (input.accountId !== ctx.user.id) throw new TRPCError({code: "FORBIDDEN"});
     ctx.res.setHeader("Cache-Control", "private, no-store");

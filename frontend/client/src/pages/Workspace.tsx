@@ -192,7 +192,7 @@ export default function Workspace() {
           <h2 id="analyst-directory-heading" className="font-semibold">ملفات المحللين</h2>
           <p className="mt-1 text-sm text-muted-foreground">قارن الأداء في السوق والفترة نفسيهما، حسب ما يحق لك الاطلاع عليه.</p>
         </div>
-        <Button asChild variant="outline"><Link href="/analysts">ملفات المحللين والمقارنة</Link></Button>
+        <div className="flex flex-wrap gap-2"><Button asChild variant="outline"><Link href="/analysts">ملفات المحللين والمقارنة</Link></Button><Button asChild variant="outline"><Link href="/signal-discovery">اكتشاف الإشارات المنشورة</Link></Button></div>
       </div>
     </section>
     <section className="mt-6 rounded-3xl border border-white/10 bg-card/70 p-5">

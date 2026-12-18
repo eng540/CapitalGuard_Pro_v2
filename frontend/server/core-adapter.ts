@@ -640,6 +640,19 @@ export async function coreGetSignalDiscovery(input: { asset?: string; windowDays
   return result as { as_of: string; window_days: number; items: CoreSignalDiscoveryItem[] };
 }
 
+type ApprovedSignalDiscovery = Awaited<ReturnType<typeof coreGetSignalDiscovery>> & {
+  coverage?: { scope: "APPROVED_PUBLISHED_ONLY" | "UNAVAILABLE"; examined_count: number | null; limit: number };
+};
+
+export async function coreGetApprovedSignalDiscovery(input: { asset?: string; windowDays: number; minPnlPct?: number }, fetchImpl: typeof fetch = fetch, env = process.env): Promise<ApprovedSignalDiscovery> {
+  const params: Record<string, string> = { window_days: String(input.windowDays), approved_scope_only: "true" };
+  if (input.asset?.trim()) params.asset = input.asset.trim().toUpperCase();
+  if (input.minPnlPct !== undefined) params.min_pnl_pct = String(input.minPnlPct);
+  const result = await coreReadOnlyFetch(query("/api/webapp/read-models/signals", params), { cache: "no-store" }, fetchImpl, env);
+  if (!result || typeof result !== "object" || (result as { ok?: unknown }).ok !== true || !Array.isArray((result as { items?: unknown }).items) || !("coverage" in result)) throw new Error("CAPITALGUARD_CORE_APPROVED_SIGNAL_DISCOVERY_INVALID");
+  return result as ApprovedSignalDiscovery;
+}
+
 export async function coreGetAnalysts(actorTelegramId: number, fetchImpl: typeof fetch = fetch, env = process.env) {
   const result = await coreReadOnlyFetch(query("/api/webapp/read-models/analysts", { actor_telegram_id: String(actorTelegramId) }), { cache: "no-store" }, fetchImpl, env);
   if (!result || typeof result !== "object" || (result as { ok?: unknown }).ok !== true || !Array.isArray((result as { items?: unknown }).items)) throw new Error("CAPITALGUARD_CORE_ANALYST_READ_MODEL_INVALID");

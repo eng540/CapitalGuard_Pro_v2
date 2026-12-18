@@ -20,7 +20,8 @@ from urllib.parse import parse_qs
 from fastapi import APIRouter, Request, HTTPException, BackgroundTasks, Header, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select, text
+from sqlalchemy import exists, func, select, text, tuple_
+from sqlalchemy.orm import selectinload
 
 from capitalguard.domain.scalar_crossing import scalar_event_clock
 from capitalguard.config import get_r5_observation_status, settings
@@ -38,6 +39,9 @@ from capitalguard.application.services.trade_service import TradeService
 from capitalguard.application.services.lifecycle_service import LifecycleService
 from capitalguard.application.services.performance_service import PerformanceService
 from capitalguard.application.services.analyst_discovery_service import AnalystDiscoveryService
+from capitalguard.application.services.authorized_analyst_dossier import _actual_publication
+from capitalguard.application.services.summary_contract import _record_result, classify_record
+from capitalguard.infrastructure.db.models.channel_catalog import ChannelCatalog
 from capitalguard.infrastructure.db.plan_projection import (
     is_scalar_recommendation_projection, scalar_recommendation_projection, scalar_user_trade_projection,
 )
@@ -1303,12 +1307,29 @@ def change_channel_following(watch_id: int, body: ChannelFollowingCommand, reque
 
 @router.get("/read-models/signals")
 @workspace_db_read
-def get_public_signal_discovery(request: Request, asset: Optional[str] = None, window_days: int = 30, min_pnl_pct: Optional[float] = None):
+def get_public_signal_discovery(request: Request, asset: Optional[str] = None, window_days: int = 30,
+                                min_pnl_pct: Optional[float] = None, approved_scope_only: bool = False):
     require_core_service_key(request.headers.get("authorization"))
     if window_days < 1 or window_days > 3650:
         raise HTTPException(status_code=422, detail="window_days must be between 1 and 3650")
     normalized_asset = asset.strip().upper() if asset else None
+    scope_pairs = [(analyst, code) for analyst, codes in settings.PUBLIC_EVIDENCE_FILE_APPROVALS.items()
+                   for code in codes] if approved_scope_only else []
+    limit = 200
+    def unavailable():
+        return {"ok": True, "as_of": datetime.utcnow().isoformat() + "Z", "window_days": window_days,
+                "items": [], "coverage": {"scope": "UNAVAILABLE", "examined_count": None, "limit": limit}}
+
+    if approved_scope_only and not scope_pairs:
+        return unavailable()
     with session_scope() as session:
+        if approved_scope_only:
+            eligible = (select(User.id).join(AnalystProfile, AnalystProfile.user_id == User.id)
+                .join(ChannelCatalog, tuple_(User.analyst_code, ChannelCatalog.channel_code).in_(scope_pairs))
+                .where(User.is_active.is_(True), User.user_type == "ANALYST", AnalystProfile.is_public.is_(True),
+                       ChannelCatalog.is_active.is_(True)).limit(1))
+            if session.scalar(eligible) is None:
+                return unavailable()
         query = select(Recommendation, User).join(User, User.id == Recommendation.analyst_id).outerjoin(AnalystProfile, AnalystProfile.user_id == User.id).where(
             Recommendation.is_shadow.is_(False),
             scalar_recommendation_projection(),
@@ -1317,19 +1338,28 @@ def get_public_signal_discovery(request: Request, asset: Optional[str] = None, w
             User.user_type == "ANALYST",
             (AnalystProfile.is_public.is_(True)) | (AnalystProfile.id.is_(None)),
             Recommendation.created_at >= datetime.utcnow() - timedelta(days=window_days),
-        ).order_by(Recommendation.created_at.desc(), Recommendation.id.desc()).limit(200)
+        ).order_by(Recommendation.created_at.desc(), Recommendation.id.desc()).limit(limit)
         if normalized_asset:
             query = query.where(Recommendation.asset == normalized_asset)
+        if approved_scope_only:
+            published = (_actual_publication().join(ChannelCatalog,
+                ChannelCatalog.telegram_channel_id == PublicationDelivery.telegram_channel_id).where(
+                PublicationDelivery.recommendation_id == Recommendation.id,
+                PublicationDelivery.sent_at.is_not(None), ChannelCatalog.is_active.is_(True),
+                tuple_(User.analyst_code, ChannelCatalog.channel_code).in_(scope_pairs)).correlate(Recommendation, User))
+            query = query.where(User.is_active.is_(True), AnalystProfile.is_public.is_(True), exists(published)).add_columns(
+                AnalystProfile.public_name).options(selectinload(Recommendation.events))
         rows = session.execute(query).all()
         items = []
-        for recommendation, analyst in rows:
-            pnl = AnalystDiscoveryService._pnl_pct(recommendation)
+        for recommendation, analyst, *public_names in rows:
+            pnl = (_record_result(recommendation, classify_record(recommendation))[0] if approved_scope_only
+                   else AnalystDiscoveryService._pnl_pct(recommendation))
             if min_pnl_pct is not None and (pnl is None or float(pnl) < min_pnl_pct):
                 continue
             items.append({
                 "public_ref": recommendation.public_ref,
                 "analyst_code": analyst.analyst_code,
-                "analyst_name": analyst.first_name or analyst.username or analyst.analyst_code,
+                "analyst_name": (public_names[0] if approved_scope_only else analyst.first_name or analyst.username or analyst.analyst_code),
                 "asset": recommendation.asset,
                 "side": recommendation.side,
                 "status": getattr(recommendation.status, "value", str(recommendation.status)),
@@ -1337,7 +1367,10 @@ def get_public_signal_discovery(request: Request, asset: Optional[str] = None, w
                 "created_at": recommendation.created_at.isoformat() if recommendation.created_at else None,
                 "closed_at": recommendation.closed_at.isoformat() if recommendation.closed_at else None,
             })
-        return {"ok": True, "as_of": datetime.utcnow().isoformat() + "Z", "window_days": window_days, "items": items}
+        result = {"ok": True, "as_of": datetime.utcnow().isoformat() + "Z", "window_days": window_days, "items": items}
+        if approved_scope_only:
+            result["coverage"] = {"scope": "APPROVED_PUBLISHED_ONLY", "examined_count": len(rows), "limit": limit}
+        return result
 
 
 @router.post("/historical/intake")

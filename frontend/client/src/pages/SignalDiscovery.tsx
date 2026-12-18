@@ -1,17 +1,59 @@
+import React, { useState } from "react";
 import DashboardLayout from "@/components/DashboardLayout";
 import { SectionTitle, StatusPill } from "@/components/finance-ui";
+import { WorkspaceReadState } from "@/components/WorkspaceReadState";
 import { Button } from "@/components/ui/button";
 import { trpc } from "@/lib/trpc";
-import { Search } from "lucide-react";
-import { useState } from "react";
 
 export default function SignalDiscovery() {
   const [asset, setAsset] = useState("");
   const [windowDays, setWindowDays] = useState("30");
   const [minPnlPct, setMinPnlPct] = useState("");
-  const [filters, setFilters] = useState({ asset: undefined as string | undefined, windowDays: 30, minPnlPct: undefined as number | undefined });
-  const signals = trpc.capitalguard.signalDiscovery.useQuery(filters, { refetchOnWindowFocus: true });
-  const apply = () => setFilters({ asset: asset.trim() || undefined, windowDays: Number(windowDays), minPnlPct: minPnlPct.trim() ? Number(minPnlPct) : undefined });
-  return <DashboardLayout><main dir="rtl" className="mx-auto max-w-[1280px]"><header className="mb-8"><p className="mb-2 text-xs font-semibold uppercase tracking-[.2em] text-cyan-300">Signal Discovery</p><h1 className="text-3xl font-semibold">اكتشف الإشارات ضمن سياقها.</h1><p className="mt-2 text-sm text-muted-foreground">هذه قراءة عامة من Core؛ لا تعرض بيانات خاصة ولا تنفذ أو تنشئ توصيات.</p></header><section className="rounded-3xl border border-white/8 bg-card/70 p-5"><SectionTitle title="فلاتر البحث"/><div className="mt-4 grid gap-3 md:grid-cols-[1fr_180px_180px_auto]"><label className="flex items-center gap-2 rounded-xl border border-white/10 bg-slate-950/60 px-3 py-2"><Search className="h-4 w-4 text-muted-foreground"/><input value={asset} onChange={event => setAsset(event.target.value)} placeholder="BTCUSDT أو ETHUSDT" className="w-full bg-transparent text-sm outline-none"/></label><label className="text-xs text-muted-foreground">الفترة بالأيام<input value={windowDays} onChange={event => setWindowDays(event.target.value)} type="number" min="1" max="3650" className="mt-1 w-full rounded-xl border border-white/10 bg-slate-950/60 px-3 py-2 text-sm text-foreground"/></label><label className="text-xs text-muted-foreground">أقل PnL %<input value={minPnlPct} onChange={event => setMinPnlPct(event.target.value)} type="number" step="0.1" className="mt-1 w-full rounded-xl border border-white/10 bg-slate-950/60 px-3 py-2 text-sm text-foreground"/></label><Button onClick={apply} className="self-end bg-cyan-400 text-slate-950 hover:bg-cyan-300">تطبيق</Button></div></section><section className="mt-6 rounded-3xl border border-white/8 bg-card/70 p-5"><SectionTitle eyebrow="Core Public Read Model" title="الإشارات المطابقة" action={signals.data?.as_of ? <span className="text-xs text-muted-foreground">قراءة {new Date(signals.data.as_of).toLocaleString("ar-SA")}</span> : undefined}/>{signals.isLoading ? <p className="mt-5 text-sm text-muted-foreground">جارٍ تحميل الإشارات…</p> : signals.isError ? <p className="mt-5 rounded-xl border border-rose-400/20 bg-rose-400/5 p-4 text-sm text-rose-100">تعذر تحميل الإشارات العامة.</p> : (signals.data?.items.length ?? 0) === 0 ? <p className="mt-5 rounded-xl border border-dashed border-white/10 p-4 text-sm text-muted-foreground">لا توجد إشارات مطابقة للفلاتر الحالية.</p> : <div className="mt-4 grid gap-3 md:grid-cols-2 xl:grid-cols-3">{signals.data?.items.map(signal => <article key={signal.public_ref ?? `${signal.asset}-${signal.created_at}`} className="rounded-2xl border border-white/8 bg-white/[.025] p-4"><div className="flex items-start justify-between gap-3"><div><p className="font-mono text-xs text-cyan-200">{signal.public_ref ?? "—"}</p><h2 className="mt-2 text-lg font-semibold">{signal.asset}</h2><p className={signal.side.toUpperCase() === "LONG" ? "mt-1 text-xs text-emerald-300" : "mt-1 text-xs text-rose-300"}>{signal.side}</p></div><StatusPill value={signal.status}/></div><p className="mt-4 text-xs text-muted-foreground">المحلل: {signal.analyst_name ?? signal.analyst_code ?? "—"}</p><div className="mt-3 grid grid-cols-2 gap-2"><Metric label="PnL" value={signal.pnl_pct == null ? "مفتوحة" : `${signal.pnl_pct.toFixed(2)}%`}/><Metric label="الإنشاء" value={signal.created_at ? new Date(signal.created_at).toLocaleDateString("ar-SA") : "—"}/></div></article>)}</div>}</section></main></DashboardLayout>;
+  const [filters, setFilters] = useState<{ asset?: string; windowDays: number; minPnlPct?: number }>({ windowDays: 30 });
+  const signals = trpc.capitalguard.signalDiscovery.useQuery({...filters, approvedScopeOnly:true}, { refetchOnWindowFocus: true });
+  const coverage = signals.data?.coverage;
+  const unavailable = !signals.isError && signals.data && coverage?.scope === "UNAVAILABLE";
+  const examined = coverage?.examined_count;
+  const items = signals.data?.items;
+  const ready = !signals.isError && signals.fetchStatus !== "paused" && coverage?.scope === "APPROVED_PUBLISHED_ONLY" &&
+    typeof examined === "number" && Number.isSafeInteger(examined) && examined >= 0 &&
+    Number.isSafeInteger(coverage.limit) && coverage.limit > 0 && examined <= coverage.limit &&
+    Array.isArray(items) && items.length <= examined && signals.data?.window_days === filters.windowDays;
+  const apply = (event: React.FormEvent) => {
+    event.preventDefault();
+    setFilters({ asset: asset.trim().toUpperCase() || undefined, windowDays: Number(windowDays),
+      minPnlPct: minPnlPct.trim() ? Number(minPnlPct) : undefined });
+  };
+  const retry = () => { void signals.refetch({cancelRefetch:false}); };
+  return <DashboardLayout><main dir="rtl" className="mx-auto max-w-[1280px]">
+    <header className="mb-8"><h1 className="text-3xl font-semibold">اكتشاف الإشارات المنشورة</h1>
+      <p className="mt-2 text-sm text-muted-foreground">تعرض هذه القراءة إشارات منشورة ضمن نطاق مأذون فقط. لا تنشئ توصيات أو تنفذ صفقات.</p></header>
+    <form onSubmit={apply} className="rounded-3xl border border-white/8 bg-card/70 p-5">
+      <SectionTitle title="فلاتر البحث"/>
+      <div className="mt-4 grid gap-3 md:grid-cols-[1fr_180px_180px_auto]">
+        <label>الأصل<input className="mt-1 w-full rounded-xl border border-white/10 bg-slate-950/60 p-2" maxLength={24} value={asset} onChange={e=>setAsset(e.target.value)} placeholder="BTCUSDT"/></label>
+        <label>الفترة بالأيام<input className="mt-1 w-full rounded-xl border border-white/10 bg-slate-950/60 p-2" value={windowDays} onChange={e=>setWindowDays(e.target.value)} type="number" min="1" max="3650" required/></label>
+        <label>الحد الأدنى للعائد السعري (%)<input className="mt-1 w-full rounded-xl border border-white/10 bg-slate-950/60 p-2" value={minPnlPct} onChange={e=>setMinPnlPct(e.target.value)} type="number" step="any"/></label>
+        <Button type="submit" className="self-end bg-cyan-400 text-slate-950 hover:bg-cyan-300">تطبيق</Button>
+      </div>
+    </form>
+    <section aria-label="الإشارات المطابقة" className="mt-6 rounded-3xl border border-white/8 bg-card/70 p-5">
+      <SectionTitle title="الإشارات المطابقة" action={ready && signals.data?.as_of && Number.isFinite(Date.parse(signals.data.as_of))
+        ? <span className="text-xs text-muted-foreground">وقت القراءة: <bdi>{new Date(signals.data.as_of).toLocaleString("ar-SA")}</bdi></span> : undefined}/>
+      {signals.isLoading ? <WorkspaceReadState state="loading" message="جارٍ تحميل الإشارات…" className="mt-3"/>
+        : unavailable ? <WorkspaceReadState state="failure" message="نطاق الاكتشاف غير متاح. لا يمكن عرض إشارات مأذون بها من هذه القراءة." onRetry={retry} className="mt-3"/>
+        : !ready || !items || !coverage ? <WorkspaceReadState state="failure" message="تعذر تحميل الإشارات أو إثبات نطاق القراءة. لم تُعرض بيانات بديلة." onRetry={retry} className="mt-3"/>
+        : <><p className="mt-3 text-sm text-muted-foreground">المطابقة: {items.length} من {examined} سجلاً قرأها Core ضمن النطاق المأذون والفترة والأصل المحددين (حتى {coverage.limit} سجلاً)، وليس كل السوق. يُطبّق حد العائد بعد هذه القراءة.</p>
+          {items.length === 0 ? <WorkspaceReadState state="empty" message="لا توجد إشارات مطابقة في هذه القراءة." className="mt-3"/>
+            : <div className="mt-4 grid gap-3 md:grid-cols-2 xl:grid-cols-3">{items.map((signal,index) => <article key={signal.public_ref ?? `${signal.asset}-${index}`} className="rounded-2xl border border-white/8 bg-white/[.025] p-4">
+              <div className="flex justify-between gap-3"><div><p className="font-mono text-xs text-cyan-200">{signal.public_ref ?? "غير متاح"}</p><h2 className="mt-2 font-semibold">{signal.asset}</h2>
+                <p className="text-sm">{signal.side === "LONG" ? "شراء" : signal.side === "SHORT" ? "بيع" : "اتجاه غير متاح"}</p></div><StatusPill value={signal.status}/></div>
+              <p className="mt-3 text-sm">المحلل: {signal.analyst_name ?? signal.analyst_code ?? "غير متاح"}</p>
+              <dl className="mt-3 text-sm"><dt>النتيجة السعرية المقاسة (لا عائد رأس مال)</dt>
+                <dd className="font-semibold">{typeof signal.pnl_pct === "number" && Number.isFinite(signal.pnl_pct) ? `${signal.pnl_pct.toFixed(2)}%` : "غير متاحة"}</dd><dt className="mt-2">تاريخ الإنشاء</dt><dd>{signal.created_at && Number.isFinite(Date.parse(signal.created_at))
+                    ? new Date(signal.created_at).toLocaleDateString("ar-SA") : "غير متاح"}</dd></dl>
+            </article>)}</div>}
+        </>}
+    </section>
+  </main></DashboardLayout>;
 }
-function Metric({ label, value }: { label: string; value: string }) { return <div className="rounded-xl bg-white/[.04] p-3"><p className="text-[10px] text-muted-foreground">{label}</p><p className="mt-1 text-sm font-semibold text-cyan-100">{value}</p></div>; }
