@@ -60,6 +60,9 @@ def child(path, phase, stamp, gate=None):
                 session.add(RecommendationEvent(recommendation_id=rec.id, event_type=ELIGIBLE,
                     event_data={'schema': 1, 'revision': 1, 'terms': effective_terms(rec)}))
     db_pause_phase = phase.startswith('db-pause-')
+    promoted_startup = phase == 'startup-success-overflow'
+    prepare_results = []
+    initial_proof_started, release_initial_proof = threading.Event(), threading.Event()
     bounded_read_probe = phase == 'regression-refresh'
     periodic_probe = phase.startswith('periodic-')
     do_periodic_cycle = periodic_probe and '-without-sync-' not in phase
@@ -226,6 +229,13 @@ def child(path, phase, stamp, gate=None):
             observed_order.append(tick['agg_id'])
         return await original_evaluate(key, triggers, tick)
     alert._evaluate_strategy_actions = observe_eval
+    if promoted_startup:
+        original_prepare = alert._prepare_trailing_restart
+        async def observe_prepare(key, point, **kw):
+            reason, fence, tape = await original_prepare(key, point, **kw)
+            prepare_results.append((kw.get('not_after'), reason, fence is not None, len(tape)))
+            return reason, fence, tape
+        alert._prepare_trailing_restart = observe_prepare
     original_dispatch = alert._dispatch_actions
     async def dispatch(actions, triggers, **kw):
         if (phase in ('handoff-manual', 'handoff-still-valid', 'handoff-duplicate', 'regression-refresh')
@@ -261,6 +271,18 @@ def child(path, phase, stamp, gate=None):
         async def receive(self, data):
             await self._handle_price(data, source_market=market)
         async def rest(self, requested_symbol, after, limit):
+            if promoted_startup:
+                assert requested_symbol == symbol
+                if not initial_proof_started.is_set():
+                    initial_proof_started.set()
+                    assert await asyncio.to_thread(release_initial_proof.wait, 5)
+                def price(n):
+                    if n == 11:
+                        return '111'
+                    if n == 12:
+                        return '101.5'  # valid before 120, stale close if replayed after 120
+                    return '110' if n < 1001 else '120'
+                return [{'a':n,'T':stamp+n,'p':price(n)} for n in range(after, min(after+limit,1101))]
             if db_pause_phase:
                 if advancing_probe and not proof_started.is_set():
                     proof_started.set()
@@ -302,8 +324,8 @@ def child(path, phase, stamp, gate=None):
         async def tape(self):
             nonlocal label
             try:
-                if db_pause_phase:
-                    # The test driver below pushes a burst after seeing the pause latch.
+                if db_pause_phase or promoted_startup:
+                    # The test driver controls ingress and coordinates the pause.
                     return
                 if phase == 'bench':
                     await self.emit(10, 109)  # warm channel identity/card refs before counting
@@ -433,6 +455,40 @@ def child(path, phase, stamp, gate=None):
     alert._build_price_streamer = lambda: OfflinePriceStreamer(alert.price_queue, repo)
     alert._price_cache_flush_loop = no_cache
     alert.start()
+    if promoted_startup:
+        until = time.monotonic() + 8
+        while alert.streamer is None or not hasattr(alert.streamer, 'source_client'):
+            assert time.monotonic() < until
+            time.sleep(.01)
+        async def ingress(seq, value):
+            await alert.streamer.source_client._route_tick({'symbol':symbol, 'agg_id':seq,
+                'venue_ts':stamp+seq, 'price':float(value)})
+        def drive(coro):
+            return asyncio.run_coroutine_threadsafe(coro, alert._bg_loop).result(8)
+        drive(ingress(13, 110))
+        assert initial_proof_started.wait(5)
+        async def force_promotion():
+            for seq in range(14,1101):
+                await ingress(seq, 110 if seq < 1001 else 120)
+            await alert.price_queue.join()
+            q = alert._symbol_queues[key]
+            assert 1100-13+1 > q.maxsize and q.qsize() == 0 and q.trailing_check_in_progress
+            pause = q.trailing_db_pause
+            assert (pause.first, pause.through) == (14,1100)
+        drive(force_promotion())
+        assert not prepare_results and not observed_order
+        assert query()[:2] == ('ACTIVE', D(101)) and query()[3:] == ([],0)
+        release_initial_proof.set()
+        async def await_resume():
+            for _ in range(600):
+                if len(observed_order) >= 1089:
+                    break
+                await asyncio.sleep(.01)
+            assert observed_order == list(range(12, 1101)), observed_order[:20]
+            await ingress(1101, 111)
+            await alert.price_queue.join()
+            await alert._symbol_queues[key].join()
+        drive(await_resume())
     if db_pause_phase:
         until = time.monotonic() + 5
         while alert._bg_loop is None or alert.streamer is None or not hasattr(alert.streamer, 'source_client'):
@@ -541,7 +597,15 @@ def child(path, phase, stamp, gate=None):
         release.set()
     assert completed.wait(20) and not exceptions, exceptions
     status, stop, moves, closes, notices = query()
-    if periodic_probe:
+    if promoted_startup:
+        assert prepare_results == [(None,None,True,1), (13,None,True,1088)], prepare_results
+        assert observed_order == list(range(12, 1102)), observed_order[:20]
+        assert status == 'ACTIVE' and stop == D(110) and closes == [] and notices == 0
+        assert [m.get('trailing_resume_seq') for m in moves] == [10,11,1001]
+        print('STARTUP_PROMOTION_ONCE_ORDERED', json.dumps({'checked':prepare_results,
+            'first':observed_order[0],'last':observed_order[-1],'count':len(observed_order),
+            'stop':str(stop),'close_count':notices,'upgrades':[m.get('trailing_resume_seq') for m in moves]}),flush=True)
+    elif periodic_probe:
         print('PERIODIC_REBUILD_KEEPS_TERMS_FENCE', flush=True)
     elif db_pause_phase:
         assert status == 'CLOSED' and len(closes) == notices == 1
@@ -839,6 +903,13 @@ def test_pg_periodic_rebuild_keeps_trailing_terms_fence(pg_target, phase):
     run(pg_target, 'seed-short' if 'short' in phase else 'seed', stamp)
     out, _ = run(pg_target, phase, stamp)
     assert 'PERIODIC_REBUILD_KEEPS_TERMS_FENCE' in out
+
+def test_pg_successful_startup_queue_promotion_resumes_one_ordered_tape(pg_target):
+    stamp = int(time.time() * 1000) + 30000
+    run(pg_target, 'seed', stamp)
+    out, _ = run(pg_target, 'startup-success-overflow', stamp)
+    assert 'STARTUP_PROMOTION_ONCE_ORDERED' in out
+    print(out.strip())
 
 if __name__ == '__main__':
     _, path, phase, stamp, *gate = sys.argv
