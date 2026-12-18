@@ -101,6 +101,12 @@ export default function Historical() {
   const [acquisition, setAcquisition] = React.useState<Acquisition>("PASTE");
   const [rawInput, setRawInput] = React.useState("");
   const [sourceFiles, setSourceFiles] = React.useState<IntakeFile[]>([]);
+  const [readingFiles, setReadingFiles] = React.useState(false);
+  const fileRead = React.useRef<{ revision: number; pending: boolean }>({ revision: 0, pending: false });
+  const supersedeFileRead = () => {
+    fileRead.current = { revision: fileRead.current.revision + 1, pending: false };
+    setReadingFiles(false);
+  };
   const [sourceUri, setSourceUri] = React.useState("");
   const [batchLabel, setBatchLabel] = React.useState("");
   const [isPartial, setIsPartial] = React.useState(false);
@@ -170,24 +176,33 @@ export default function Historical() {
 
   const loadFiles = async (files: FileList | undefined | null) => {
     if (!files?.length) return;
-    if (Array.from(files).reduce((sum, file) => sum + file.size, 0) >= 4 * 1024 * 1024) {
-      toast.error("حجم الملفات أكبر من حد الاستقبال. اختر ملفات أصغر.");
-      return;
-    }
+    const revision = fileRead.current.revision + 1;
+    fileRead.current = { revision, pending: true };
+    setReadingFiles(true);
     try {
+      if (Array.from(files).reduce((sum, file) => sum + file.size, 0) >= 4 * 1024 * 1024) {
+        toast.error("حجم الملفات أكبر من حد الاستقبال. اختر ملفات أصغر.");
+        return;
+      }
       const values = await Promise.all(Array.from(files, async file => ({ name: file.name, text: await file.text() })));
+      if (fileRead.current.revision !== revision) return;
       if (values.some(value => !value.text.trim())) throw new Error("empty file");
       setRawInput(values.length === 1 ? values[0].text : "");
       setAcquisition("UPLOAD");
       setSourceFiles(values.length === 1 ? [] : values);
     } catch {
-      toast.error("تعذرت قراءة الملفات أو كان أحدها فارغًا. لم يُرسل أي محتوى.");
+      if (fileRead.current.revision === revision) toast.error("تعذرت قراءة الملفات أو كان أحدها فارغًا. لم يُرسل أي محتوى.");
+    } finally {
+      if (fileRead.current.revision === revision) {
+        fileRead.current.pending = false;
+        setReadingFiles(false);
+      }
     }
   };
 
   const submitIntake = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!account || pending.current || !recoveredState) return;
+    if (!account || pending.current || fileRead.current.pending || !recoveredState) return;
     pending.current = true;
     let issued = false;
     try {
@@ -246,9 +261,10 @@ export default function Historical() {
         </div>
         <div className="flex flex-wrap gap-2"><label className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-white/10 px-3 py-2 text-xs text-muted-foreground hover:border-cyan-300/40"><Upload className="h-4 w-4"/> اختيار ملفات<input type="file" accept=".txt,.json,.csv" multiple onChange={event => { void loadFiles(event.target.files); }} className="hidden"/></label><span className="inline-flex items-center gap-2 rounded-xl border border-white/10 px-3 py-2 text-xs text-muted-foreground"><ClipboardPaste className="h-4 w-4"/> للرسائل المتعددة استخدم فاصلًا مستقلًا: ---</span></div>
         <label className="block text-sm text-muted-foreground">رابط المصدر (اختياري، لا يجلب محتوى القناة)<input ref={intakeSource} maxLength={500} value={sourceUri} onChange={event => setSourceUri(event.target.value)} placeholder="https://t.me/…" className="mt-2 w-full rounded-xl border border-white/10 bg-slate-950/70 px-3 py-2 text-sm text-foreground"/></label>
-        {sourceFiles.length > 0 && <div className="rounded-xl border border-white/10 p-3 text-sm"><p>ملفات الدفعة</p><ol className="ms-5 list-decimal">{sourceFiles.map((file, index) => <li key={`${file.name}:${index}`}><bdi>{file.name}</bdi></li>)}</ol><Button type="button" variant="ghost" onClick={() => { setSourceFiles([]); setAcquisition("PASTE"); }}>إزالة الملفات</Button></div>}
-        {sourceFiles.length === 0 && <textarea aria-label="نص المحتوى" value={rawInput} onChange={event => { setRawInput(event.target.value); setAcquisition("PASTE"); }} rows={9} placeholder={'ألصق رسالة واحدة، أو افصل الرسائل المتعددة بسطر --- مستقل.\n\nمثال:\n#BTCUSDT LONG\nEntry: 100\nSL: 95\nTP1: 105\n---\nUpdate: move stop to entry 100'} className="w-full rounded-2xl border border-white/10 bg-slate-950/80 p-4 font-mono text-sm leading-6 text-foreground outline-none ring-cyan-300/40 focus:ring-2"/>}
-        <div className="flex flex-wrap items-center gap-3">{recoveredState && <Button type="submit" disabled={createIntake.isPending || (!sourceFiles.length && !rawInput.trim())} className="bg-cyan-400 text-slate-950 hover:bg-cyan-300">{createIntake.isPending ? "جارٍ استقبال الدفعة…" : recoveredState.status === "blocked" ? "أعد المحاولة بنفس البيانات فقط" : "استقبال وتحليل المحتوى"}</Button>}<span className="text-xs text-muted-foreground">يمكن أن تحتوي الدفعة على عنصر واحد أو حتى 5000 عنصر.</span></div>
+        {sourceFiles.length > 0 && <div className="rounded-xl border border-white/10 p-3 text-sm"><p>ملفات الدفعة</p><ol className="ms-5 list-decimal">{sourceFiles.map((file, index) => <li key={`${file.name}:${index}`}><bdi>{file.name}</bdi></li>)}</ol><Button type="button" variant="ghost" onClick={() => { supersedeFileRead(); setSourceFiles([]); setAcquisition("PASTE"); }}>إزالة الملفات</Button></div>}
+        {sourceFiles.length === 0 && <textarea aria-label="نص المحتوى" value={rawInput} onChange={event => { supersedeFileRead(); setRawInput(event.target.value); setAcquisition("PASTE"); }} rows={9} placeholder={'ألصق رسالة واحدة، أو افصل الرسائل المتعددة بسطر --- مستقل.\n\nمثال:\n#BTCUSDT LONG\nEntry: 100\nSL: 95\nTP1: 105\n---\nUpdate: move stop to entry 100'} className="w-full rounded-2xl border border-white/10 bg-slate-950/80 p-4 font-mono text-sm leading-6 text-foreground outline-none ring-cyan-300/40 focus:ring-2"/>}
+        {readingFiles ? <p role="status" className="text-sm text-muted-foreground">جارٍ قراءة الملفات المختارة…</p> : null}
+        <div className="flex flex-wrap items-center gap-3">{recoveredState && <Button type="submit" disabled={createIntake.isPending || readingFiles || (!sourceFiles.length && !rawInput.trim())} className="bg-cyan-400 text-slate-950 hover:bg-cyan-300">{createIntake.isPending ? "جارٍ استقبال الدفعة…" : recoveredState.status === "blocked" ? "أعد المحاولة بنفس البيانات فقط" : "استقبال وتحليل المحتوى"}</Button>}<span className="text-xs text-muted-foreground">يمكن أن تحتوي الدفعة على عنصر واحد أو حتى 5000 عنصر.</span></div>
       </form>
       {batchId !== null ? <Link href={batchesHref} className="mt-5 inline-block text-sm text-cyan-200 underline">العودة إلى دفعاتي الأخيرة</Link> : null}
       {batchId !== null && !intakeBatch ? (batchReadPending

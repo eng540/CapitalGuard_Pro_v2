@@ -1,6 +1,6 @@
 import { channelAuditCopy as channelCopy } from "@shared/arabic-user-copy.generated";
 import React from "react";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 let historicalState: Record<string, unknown>;
@@ -273,6 +273,37 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
     expect(submit).toHaveBeenCalledWith(expect.objectContaining({ idempotencyKey: expect.stringMatching(/^[a-f0-9-]{36}$/),
       items: [expect.objectContaining({ rawText: "Fixture message", sourceUri: "https://t.me/fixture/7", sourceOriginType: "WEB_LINK" })] }));
     expect(refetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["newer file", "manual text"])("keeps %s when an older file read finishes late", async newer => {
+    render(<Historical />);
+    const select = screen.getByLabelText(/اختيار ملفات/);
+    const content = screen.getByRole("textbox", {name:"نص المحتوى"}) as HTMLTextAreaElement;
+    const send = await screen.findByRole("button", {name:"استقبال وتحليل المحتوى"}) as HTMLButtonElement;
+    const draft = "Original draft";
+    fireEvent.change(content, {target:{value:draft}});
+    let resolveOld!: (text: string) => void;
+    const old = new File(["Older file"], "older.txt");
+    Object.defineProperty(old, "text", {value: () => new Promise<string>(resolve => { resolveOld = resolve; })});
+    fireEvent.change(select, {target:{files:[old]}});
+    expect(send.disabled).toBe(true);
+    expect(screen.getByText("جارٍ قراءة الملفات المختارة…")).toBeTruthy();
+    fireEvent.submit(send.form!);
+    expect(submit).not.toHaveBeenCalled();
+    const wanted = "Latest intended content";
+    if (newer === "newer file") {
+      const latest = new File([wanted], "latest.txt");
+      Object.defineProperty(latest, "text", {value: async () => wanted});
+      fireEvent.change(select, {target:{files:[latest]}});
+      await waitFor(() => expect(content.value).toBe(wanted));
+    } else {
+      fireEvent.change(content, {target:{value:wanted}});
+    }
+    await act(async () => { resolveOld("Older file"); });
+    expect(content.value).toBe(wanted);
+    expect(screen.queryByText("جارٍ قراءة الملفات المختارة…")).toBeNull();
+    expect(send.disabled).toBe(false);
+    expect(submit).not.toHaveBeenCalled();
   });
 
   it.each([false, true])("submits the actual two-file form with faithful Core provenance; mixed=%s", async mixed => {
