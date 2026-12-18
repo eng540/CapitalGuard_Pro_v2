@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 let batchesState: Record<string, unknown>;
+let operationsState: Record<string, unknown>;
 const noopMutation = { isPending: false, mutate: vi.fn() };
 let replayMutation = vi.fn();
 let previewState: Record<string, unknown> = {};
@@ -14,15 +15,39 @@ vi.mock("@/components/DashboardLayout", () => ({ default: ({ children }: { child
 vi.mock("@/components/finance-ui", () => ({ KpiCard: ({ label, value }: { label: string; value: string }) => <div>{label}: {value}</div>, PreviewNotice: () => <div>Preview</div>, SectionTitle: ({ title }: { title: string }) => <h2>{title}</h2>, StatusPill: ({ value }: { value: string }) => <span>{value}</span> }));
 vi.mock("@/components/ui/button", () => ({ buttonVariants: () => "", Button: ({ children, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement>) => <button {...props}>{children}</button> }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn() } }));
-vi.mock("@/lib/trpc", () => ({ trpc: { capitalguard: { historicalIntakeDetail: { useQuery: () => ({ isLoading: false, isError: false, data: undefined, refetch: vi.fn() }) }, historicalIntakeReport: { useQuery: () => ({ isLoading: false, isError: false, data: undefined, refetch: vi.fn() }) }, admin: { overview: { useQuery: () => ({ data: { users: 0, channels: 0, pendingReviews: 0 } }) }, historicalReviewBatches: { useQuery: () => batchesState }, operationsFeed: { useQuery: () => ({ ...stableQuery, data: { events: [], summary: { critical: 0, warning: 0, total: 0 } } }) }, r5Readiness: { useQuery: () => stableQuery }, historicalTrustQuality: { useQuery: () => stableQuery }, historicalTrustReadiness: { useQuery: () => stableQuery }, previewHistoricalBatchReview: { useQuery: (input: {batchId: number; page: number}, options: {enabled: boolean}) => previewRead(input, options) }, reviewHistoricalBatch: { useMutation: () => noopMutation }, ingestHistoricalEvidence: { useMutation: () => noopMutation }, replayReviewedBatchFromBinance: { useMutation: () => ({ isPending: false, mutate: replayMutation }) } } } } }));
+vi.mock("@/lib/trpc", () => ({ trpc: { capitalguard: { historicalIntakeDetail: { useQuery: () => ({ isLoading: false, isError: false, data: undefined, refetch: vi.fn() }) }, historicalIntakeReport: { useQuery: () => ({ isLoading: false, isError: false, data: undefined, refetch: vi.fn() }) }, admin: { overview: { useQuery: () => ({ data: { users: 0, channels: 0, pendingReviews: 0 } }) }, historicalReviewBatches: { useQuery: () => batchesState }, operationsFeed: { useQuery: () => operationsState }, r5Readiness: { useQuery: () => stableQuery }, historicalTrustQuality: { useQuery: () => stableQuery }, historicalTrustReadiness: { useQuery: () => stableQuery }, previewHistoricalBatchReview: { useQuery: (input: {batchId: number; page: number}, options: {enabled: boolean}) => previewRead(input, options) }, reviewHistoricalBatch: { useMutation: () => noopMutation }, ingestHistoricalEvidence: { useMutation: () => noopMutation }, replayReviewedBatchFromBinance: { useMutation: () => ({ isPending: false, mutate: replayMutation }) } } } } }));
 
 import Admin from "./Admin";
 
 describe("Admin R4.1 Core read model", () => {
   afterEach(() => cleanup());
-  beforeEach(() => { batchesState = { isLoading: false, isError: false, isSuccess: true, data: [], refetch: vi.fn() }; replayMutation = vi.fn(); previewState = {}; previewRead.mockClear(); noopMutation.mutate.mockClear(); });
+  beforeEach(() => { batchesState = { isLoading: false, isError: false, isSuccess: true, data: [], refetch: vi.fn() }; replayMutation = vi.fn(); previewState = {}; previewRead.mockClear(); noopMutation.mutate.mockClear(); operationsState = { data: { events: [], summary: { critical: 0, warning: 0, total: 0 } }, refetch: vi.fn() }; });
   it("renders an explicit empty owner queue without fallback data", () => { render(<Admin />); expect(screen.getByText("لا توجد دفعات تاريخية مؤهلة للمراجعة حالياً.")).toBeTruthy(); });
   it("does not expose manual signal or UTC replay inputs", () => { render(<Admin />); expect(screen.queryByText(/signal_id|UTC|رقم السجل التاريخي/i)).toBeNull(); });
+  it("does not turn an unavailable operations feed into zero counts and can retry without a write", () => {
+    const refetch = vi.fn();
+    const {rerender} = render(<Admin />);
+    const feed = within(screen.getByRole("heading", {name:"سجل الأحداث التشغيلي"}).closest("section")!);
+    expect(feed.getByText("حرج: 0")).toBeTruthy();
+    operationsState = {...operationsState, isError:true, refetch};
+    rerender(<Admin />);
+    expect(feed.getByRole("alert").textContent).toMatch(/تعذر جلب سجل الأحداث/);
+    expect(feed.queryByText(/حرج:|تحذير:|آخر 100 حدث:|لا توجد أحداث/)).toBeNull();
+    fireEvent.click(feed.getByRole("button", {name:"إعادة القراءة"}));
+    expect(refetch).toHaveBeenCalledWith({cancelRefetch:false});
+    operationsState = {isFetching:true, refetch};
+    rerender(<Admin />);
+    expect(feed.getByRole("status")).toBeTruthy();
+    expect(feed.queryByRole("button", {name:"إعادة القراءة"})).toBeNull();
+    operationsState = {data:{events:[{id:1,severity:"critical",category:"Core",code:"LAB_ALERT",record_ref:"LAB-1",occurred_at:"2026-12-18T01:30:00Z"}],
+      summary:{critical:1,warning:0,total:1}}, refetch};
+    rerender(<Admin />);
+    expect(feed.getByText("حرج: 1")).toBeTruthy();
+    expect(feed.getByText("Core · LAB_ALERT")).toBeTruthy();
+    expect(noopMutation.mutate).not.toHaveBeenCalled();
+    expect(replayMutation).not.toHaveBeenCalled();
+  });
+
   it("shows Replay only for an EVIDENCE_INGESTED batch and sends only its batchId", () => {
     batchesState = { isLoading: false, isError: false, isSuccess: true, refetch: vi.fn(), data: [
       { id: 7, ref: "HB-000007", status: "EVIDENCE_INGESTED", source_kind: "FORWARD", total_records: 1, accepted_records: 1, rejected_records: 0, replay_ready: true, replay_signal_count: 1, replay_block_reason: null },
