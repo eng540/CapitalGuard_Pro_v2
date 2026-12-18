@@ -12,8 +12,9 @@ log = logging.getLogger(__name__)
 def _term(value, *, field):
     try:
         number = Decimal(str(value))
-        if number.is_finite():
-            return number
+        if not number.is_finite():
+            raise InvalidOperation
+        return number
     except (InvalidOperation, ValueError, TypeError) as exc:
         # Log the field/ordinal and input type, not raw data or exception text.
         _log_swallowed(log, 'scalar_target_terms:decimal', exc,
