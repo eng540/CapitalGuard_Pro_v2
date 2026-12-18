@@ -1,5 +1,5 @@
 import React from "react";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 let snapshot: Record<string, unknown>;
@@ -18,7 +18,7 @@ const positionsRegion = () => within(screen.getByRole("region", {name:/المر�
 const planRegion = () => within(screen.getByRole("region", {name:/خطة حجم المركز/}));
 
 describe("Risk Studio display semantics", () => {
-  afterEach(cleanup);
+  afterEach(() => { cleanup(); vi.useRealTimers(); });
   beforeEach(() => { mutate.mockClear(); planner = {}; snapshot = {data:portfolio([])}; });
 
   it("does not show cash totals or cached positions during loading, failure or a confirmed empty read", () => {
@@ -34,7 +34,7 @@ describe("Risk Studio display semantics", () => {
     expect(positionsRegion().queryByText(/USDT/)).toBeNull();
   });
 
-  it("uses only the returned per-position remainder and requires a valid price for live return", () => {
+  it("uses only the returned per-position remainder and never treats an unstamped price as live", () => {
     snapshot = {data:portfolio([position,
       {...position,id:2,asset:"ETHUSDT",open_size_percent:undefined,live_price:2000},
       {...position,id:3,asset:"SOLUSDT",open_size_percent:0,live_price:0},
@@ -42,13 +42,14 @@ describe("Risk Studio display semantics", () => {
     render(<RiskStudio/>);
     const [btc, eth, sol] = positionsRegion().getAllByRole("article").map(card => within(card));
     expect(btc.getByText("25%")).toBeTruthy();
-    expect(btc.getByText("غير متاح")).toBeTruthy();
+    expect(btc.getAllByText("غير متاح")).toHaveLength(2);
     expect(btc.queryByText("0.00%")).toBeNull();
-    expect(eth.getByText("غير متاح")).toBeTruthy();
-    expect(eth.getByText("0.00%")).toBeTruthy();
+    expect(eth.getAllByText("غير متاح")).toHaveLength(2);
+    expect(eth.getByText("غير متاح (حداثة السعر غير مؤكدة)")).toBeTruthy();
+    expect(eth.queryByText("0.00%")).toBeNull();
     expect(eth.queryByText("100%")).toBeNull();
     expect(sol.getByText("0%")).toBeTruthy();
-    expect(sol.getByText("غير متاح")).toBeTruthy();
+    expect(sol.getAllByText("غير متاح")).toHaveLength(2);
     expect(positionsRegion().queryByText(/17,500|70,000| USDT|إجمالي/)).toBeNull();
   });
 
@@ -71,9 +72,30 @@ describe("Risk Studio display semantics", () => {
     expect(cards.getByText("مفعّلة، النوع غير متاح")).toBeTruthy();
     expect(cards.queryByText(/UNKNOWN_|TRAILING|BREAK_EVEN|Futures|SHORT/)).toBeNull();
     expect(cards.getByText(/لا نعرض التعرّض النقدي لأن قراءة Core لا تتضمن كمية المركز/)).toBeTruthy();
-    expect(cards.getByText(/وجود سعر لا يؤكد أنه حديث/)).toBeTruthy();
+    expect(cards.getByText(/لا تبيّن وقت رصد سعر كل مركز/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", {name:"احسب الخطة"}));
     expect(mutate.mock.calls[0][0].side).toBe("long");
+  });
+
+  it("marks an aged snapshot explicitly without using its price for an automatic calculation", () => {
+    vi.useFakeTimers();
+    const now = new Date("2026-12-18T08:00:00Z");
+    vi.setSystemTime(now);
+    snapshot = {data:{...portfolio([{...position, live_price: 70123, pnl_live_pct: 1.78}]), as_of: now.toISOString()}};
+    const view = render(<RiskStudio/>);
+    expect(positionsRegion().getByText("غير متاح (حداثة السعر غير مؤكدة)")).toBeTruthy();
+    expect(positionsRegion().queryByText(/70123|1.78%/)).toBeNull();
+    act(() => vi.advanceTimersByTime(15_000));
+    expect(positionsRegion().getByText("غير متاح (لقطة المراكز قديمة)")).toBeTruthy();
+    expect(positionsRegion().queryByText(/70123|1.78%/)).toBeNull();
+    expect(mutate).not.toHaveBeenCalled();
+    snapshot = {data:{...portfolio([{...position, live_price: 70999, pnl_live_pct: 2.41}]), as_of: new Date().toISOString()}};
+    view.rerender(<RiskStudio/>);
+    expect(positionsRegion().getByText("غير متاح (حداثة السعر غير مؤكدة)")).toBeTruthy();
+    expect(positionsRegion().queryByText(/70999|2.41%/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", {name:"احسب الخطة"}));
+    expect(mutate).toHaveBeenCalledOnce();
+    expect(mutate).toHaveBeenCalledWith({capital:10000,riskPercent:1,riskAmount:undefined,entry:70000,stop:69500,side:"long",leverage:1});
   });
 
   it("shows a valid result only and keeps the same explicit calculate action for recovery", () => {
