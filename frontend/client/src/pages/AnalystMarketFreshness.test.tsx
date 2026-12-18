@@ -521,7 +521,40 @@ it("distinguishes an unavailable channel list from an empty one and preserves th
   expect((area.getByRole("checkbox", {name:"Fixture channel"}) as HTMLInputElement).checked).toBe(true);
   h.channels = [];
   view.rerender(<AnalystWorkspace />);
-  expect(area.getByRole("status").textContent).toContain("لا توجد قنوات نشر متاحة");
+  expect(area.getByText("لا توجد قنوات نشر متاحة لهذا الحساب.")).toBeTruthy();
   expect(area.queryByRole("alert")).toBeNull();
   expect(h.noop).not.toHaveBeenCalled();
+});
+
+it("blocks a stale selected channel after a successful refresh and only removes it on explicit request", () => {
+  h.channels = [{id:101,title:"Fixture channel"},{id:102,title:"Still available"}];
+  const view = openMarket();
+  fireEvent.click(screen.getByRole("checkbox", {name:"Still available"}));
+  const review = screen.getByRole("button", {name:"معاينة آمنة"});
+  fireEvent.click(review);
+  expect(h.noop.mock.lastCall?.[0]).toMatchObject({channelIds:[101,102]});
+  expect(screen.getByRole("button", {name:"تأكيد وإنشاء"}).matches(":disabled")).toBe(false);
+  h.noop.mockClear();
+
+  h.channels = [{id:102,title:"Still available"}];
+  view.rerender(<AnalystWorkspace/>);
+  const confirm = screen.getByRole("button", {name:"تأكيد وإنشاء"});
+  expect(confirm.matches(":disabled")).toBe(true);
+  expect(review.matches(":disabled")).toBe(true);
+  fireEvent.click(confirm);
+  fireEvent.click(review);
+  expect(h.noop).not.toHaveBeenCalled();
+  const publish = within(document.getElementById("cg-publication-channels")!);
+  expect(publish.getByText(/بعض القنوات المختارة لم تعد متاحة/)).toBeTruthy();
+  expect((publish.getByRole("checkbox", {name:"Still available"}) as HTMLInputElement).checked).toBe(true);
+
+  fireEvent.click(publish.getByRole("button", {name:"استبعاد القنوات غير المتاحة"}));
+  expect(publish.queryByText(/بعض القنوات المختارة لم تعد متاحة/)).toBeNull();
+  expect(screen.queryByRole("heading", {name:"المعاينة لا تحفظ توصية"})).toBeNull();
+  expect(confirm.matches(":disabled")).toBe(true);
+  expect(h.noop).not.toHaveBeenCalled();
+  fireEvent.click(review);
+  expect(h.noop.mock.lastCall?.[0]).toMatchObject({channelIds:[102]});
+  expect(h.noop).toHaveBeenCalledTimes(1);
+  expect(confirm.matches(":disabled")).toBe(false);
 });
