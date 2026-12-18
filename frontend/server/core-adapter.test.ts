@@ -8,8 +8,10 @@ describe("CapitalGuard Core adapter", () => {
     const env = {CAPITALGUARD_CORE_BASE_URL:"https://core.example",CAPITALGUARD_CORE_API_KEY:"fixture-only"};
     await coreGetAnalystRecommendationPublication(71, "REC-42", mock as typeof fetch, env);
     await coreGetAnalystRecommendationPublication(71, "REC-42", mock as typeof fetch, env, true);
+    await coreGetAnalystRecommendationPublication(71, "REC-42", mock as typeof fetch, env, true, true);
     expect(mock.mock.calls.map(([url]) => new URL(url).searchParams.toString())).toEqual([
       "actor_telegram_id=71", "actor_telegram_id=71&include_link_evidence=true",
+      "actor_telegram_id=71&include_link_evidence=true&include_post_audit=true",
     ]);
     for (const [url, init] of mock.mock.calls) {
       expect(new URL(url).pathname).toBe("/api/webapp/recommendations/REC-42/publication");

@@ -31,6 +31,7 @@ from capitalguard.infrastructure.db.uow import independent_read_session, session
 from capitalguard.infrastructure.db.repository import UserRepository, ChannelRepository, RecommendationRepository, user_trade_market
 from capitalguard.interfaces.telegram.parsers import parse_targets_list
 from capitalguard.application.services.audit_service import AuditService
+from capitalguard.application.services.channel_post_edit_audit import ALERT as POST_EDIT_ALERT
 from capitalguard.application.services.channel_following import StaleChannelFollowing, list_channel_following, set_channel_following
 from capitalguard.application.services.price_service import PriceService
 from capitalguard.application.services.trade_service import TradeService
@@ -606,7 +607,7 @@ async def get_analyst_recommendation_assets(market: str, request: Request):
 @router.get("/recommendations/{public_ref:path}/publication")
 @workspace_db_read
 def get_analyst_recommendation_publication(public_ref: str, actor_telegram_id: int, request: Request,
-                                          include_link_evidence: bool = False):
+                                          include_link_evidence: bool = False, include_post_audit: bool = False):
     """Return Core-owned, analyst-scoped Outbox delivery state without promising Telegram delivery early."""
     require_core_service_key(request.headers.get("authorization"))
     if actor_telegram_id <= 0:
@@ -630,7 +631,7 @@ def get_analyst_recommendation_publication(public_ref: str, actor_telegram_id: i
             .order_by(PublicationDelivery.telegram_channel_id.asc())
         ).scalars().all()
         link_evidence = None
-        if include_link_evidence:
+        if include_link_evidence or include_post_audit:
             saved_by_channel = {}
             for channel_id, message_id in session.execute(
                 select(PublishedMessage.telegram_channel_id, PublishedMessage.telegram_message_id)
@@ -652,6 +653,26 @@ def get_analyst_recommendation_publication(public_ref: str, actor_telegram_id: i
                 else:
                     conflicts.append(str(channel_id))
             link_evidence = {"matched": matched, "conflicting_channel_ids": conflicts}
+            if include_post_audit:
+                # #935 writes one alert key per private recipient for the same observed event.
+                # Read only its coded identity, never message text or recipient delivery state.
+                edit_pairs = set()
+                for (key,) in session.execute(select(PublicationDelivery.idempotency_key).where(
+                    PublicationDelivery.recommendation_id == recommendation.id,
+                    PublicationDelivery.operation == POST_EDIT_ALERT,
+                )):
+                    event_key = key.partition(":event:")[2]
+                    edit = re.fullmatch(r"post-edit:(-100[1-9][0-9]*):([1-9][0-9]*):[1-9][0-9]*:[0-9a-f]{64}", event_key)
+                    if edit:
+                        edit_pairs.add(edit.groups())  # Excludes the distinct no-baseline warning.
+                known_channels = set(saved_by_channel) | {delivery.telegram_channel_id for delivery in deliveries}
+                link_evidence["post_audit"] = {
+                    "edited": [pair for pair in matched if (pair["channel_id"], pair["message_id"]) in edit_pairs],
+                    "complete": bool(matched) and len(matched) == len(known_channels) and all(
+                        delivery.status == "SENT" and delivery.sent_at and (delivery.telegram_message_id or 0) > 0
+                        for delivery in deliveries
+                    ),
+                }
         channel_titles = {
             channel.telegram_channel_id: channel.title or channel.username or str(channel.telegram_channel_id)
             for channel in session.execute(
@@ -701,7 +722,7 @@ def get_analyst_recommendation_publication(public_ref: str, actor_telegram_id: i
                 "retrying_count": sum(item["state"] == "RETRYING" for item in items),
                 "failed_count": sum(item["state"] == "FAILED" for item in items),
                 "channels": items,
-                **({"link_evidence": link_evidence} if include_link_evidence else {}),
+                **({"link_evidence": link_evidence} if link_evidence is not None else {}),
             },
         }
 

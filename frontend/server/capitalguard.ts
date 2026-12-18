@@ -238,7 +238,7 @@ export const capitalguardRouter = router({
     dashboard: analystProcedure.query(({ ctx }) => coreGetAnalystDashboard(telegramIdFromWebSession(ctx.user.openId))),
     assets: analystProcedure.input(z.object({ market: z.enum(["Spot", "Futures"]) })).query(({ input }) => coreGetAnalystAssets(input.market)),
     publicationChannels: analystProcedure.query(({ ctx }) => coreGetAnalystPublicationChannels(telegramIdFromWebSession(ctx.user.openId))),
-    recommendationPublication: analystProcedure.input(z.object({ publicRef: z.string().trim().min(1).max(80), includeLinkEvidence: z.boolean().optional() })).query(({ ctx, input }) => coreGetAnalystRecommendationPublication(telegramIdFromWebSession(ctx.user.openId), input.publicRef, undefined, undefined, input.includeLinkEvidence)),
+    recommendationPublication: analystProcedure.input(z.object({ publicRef: z.string().trim().min(1).max(80), includeLinkEvidence: z.boolean().optional(), includePostAudit: z.boolean().optional() })).query(({ ctx, input }) => coreGetAnalystRecommendationPublication(telegramIdFromWebSession(ctx.user.openId), input.publicRef, undefined, undefined, input.includeLinkEvidence, input.includePostAudit)),
     previewRecommendation: analystProcedure.input(analystRecommendationInput).mutation(async ({ ctx, input }) => {
       try {
         return await corePreviewAnalystRecommendation({ ...input, actorTelegramId: telegramIdFromWebSession(ctx.user.openId) });

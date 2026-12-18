@@ -35,12 +35,12 @@ export function ChannelAuditLinkCheck({ sourceUri, onUseAsSource, onReadDelivery
     const publicRef = reference.trim();
     const attempt = ++request.current;
     if (!post || !publicRef) {
-      setAudit("syntaxOnly");
+      setAudit("unavailable");
       return;
     }
     if (!/^REC-[a-z0-9-]{1,75}$/i.test(publicRef)) {
       setReference("");
-      setAudit("syntaxOnly");
+      setAudit("unavailable");
       return;
     }
     setAudit("pending");
@@ -48,14 +48,15 @@ export function ChannelAuditLinkCheck({ sourceUri, onUseAsSource, onReadDelivery
       const read = await onReadDelivery(publicRef);
       if (attempt !== request.current) return;
       const evidence = read?.publication?.link_evidence;
-      if (read?.public_ref !== publicRef || !Array.isArray(evidence?.matched) || !Array.isArray(evidence?.conflicting_channel_ids)) {
+      const verdict = evidence?.post_audit;
+      if (read?.public_ref !== publicRef || !Array.isArray(evidence?.matched) || !Array.isArray(evidence?.conflicting_channel_ids)
+        || !Array.isArray(verdict?.edited) || typeof verdict?.complete !== "boolean"
+        || evidence.conflicting_channel_ids.includes(post.channel_id)) {
         setAudit("unavailable");
-      } else if (evidence.conflicting_channel_ids.includes(post.channel_id)) {
-        setAudit("mismatch");
-      } else if (evidence.matched.some(row => row.channel_id === post.channel_id && row.message_id === post.message_id)) {
-        setAudit("verified");
       } else {
-        setAudit(evidence.matched.length ? "mismatch" : "syntaxOnly");
+        const exact = (row: typeof post) => row?.channel_id === post.channel_id && row?.message_id === post.message_id;
+        if (evidence.matched.some(exact)) setAudit(verdict.edited.some(exact) ? "edited" : "verified");
+        else setAudit(verdict.complete ? "absent" : "unavailable");
       }
     } catch {
       if (attempt === request.current) setAudit("unavailable");
@@ -109,7 +110,7 @@ export function ChannelAuditLinkCheck({ sourceUri, onUseAsSource, onReadDelivery
           <Button type="submit" size="sm" variant="outline" disabled={audit === "pending"}>{copy.deliveryAuditAction}</Button>
         </form> : <p className="text-muted-foreground">{copy.deliveryAuditPublic}</p>}
         <p role="status" className="mt-2">
-          {audit === "pending" ? copy.deliveryAuditPending : copy.deliveryAuditStates[audit ?? "syntaxOnly"]}
+          {audit === "pending" ? copy.deliveryAuditPending : copy.deliveryAuditStates[audit ?? "unavailable"]}
         </p>
         {post && !reference.trim() && <p className="text-muted-foreground">{copy.deliveryAuditReferenceNeeded}</p>}
         <p className="mt-1 text-muted-foreground">{copy.deliveryAuditLimit}</p>

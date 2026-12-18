@@ -326,17 +326,25 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
     expect(submit).not.toHaveBeenCalled();
   });
 
+  const exactPair = {channel_id:"-10012345",message_id:"25"};
+  const otherPost = {channel_id:"-10012345",message_id:"26"};
+  const otherChannel = {channel_id:"-10065432",message_id:"25"};
   it.each([
-    {name:"exact sent pair", matched:[{channel_id:"-10012345",message_id:"25"}], conflicts:[], state:"verified"},
-    {name:"other message in the same channel", matched:[{channel_id:"-10012345",message_id:"26"}], conflicts:[], state:"mismatch"},
-    {name:"same message number in another channel", matched:[{channel_id:"-10065432",message_id:"25"}], conflicts:[], state:"mismatch"},
-    {name:"saved and sent records conflict", matched:[], conflicts:["-10012345"], state:"mismatch"},
-    {name:"no delivery evidence", matched:[], conflicts:[], state:"syntaxOnly"},
-    {name:"read failed", matched:null, conflicts:[], state:"unavailable"},
-    {name:"wrong recommendation response", matched:[{channel_id:"-10012345",message_id:"25"}], conflicts:[], state:"unavailable", ref:"REC-OTHER"},
-  ] as const)("classifies a private numeric post against the owned read: $name", async ({matched, conflicts, state, ...rest}) => {
+    {name:"exact sent pair", matched:[exactPair], complete:true, edited:[], conflicts:[], state:"verified"},
+    {name:"material edit to exact pair", matched:[exactPair], complete:true, edited:[exactPair], conflicts:[], state:"edited"},
+    {name:"edit for another pair", matched:[exactPair], complete:true, edited:[otherPost,otherChannel], conflicts:[], state:"verified"},
+    {name:"other message in the same channel", matched:[otherPost], complete:true, edited:[], conflicts:[], state:"absent"},
+    {name:"same message number in another channel", matched:[otherChannel], complete:true, edited:[], conflicts:[], state:"absent"},
+    {name:"saved and sent records conflict", matched:[], complete:false, edited:[], conflicts:["-10012345"], state:"unavailable"},
+    {name:"no delivery evidence", matched:[], complete:false, edited:[], conflicts:[], state:"unavailable"},
+    {name:"pending on another channel", matched:[otherChannel], complete:false, edited:[], conflicts:[], state:"unavailable"},
+    {name:"read failed", matched:null, complete:false, edited:[], conflicts:[], state:"unavailable"},
+    {name:"older Core", matched:[exactPair], complete:null, edited:[], conflicts:[], state:"unavailable"},
+    {name:"wrong recommendation response", matched:[exactPair], complete:true, edited:[exactPair], conflicts:[], state:"unavailable", ref:"REC-OTHER"},
+  ] as const)("shows one owned post audit verdict: $name", async ({matched, complete, edited, conflicts, state, ...rest}) => {
     if (matched) readDelivery.mockResolvedValue({public_ref:"ref" in rest ? rest.ref : "REC-42",
-      publication:{link_evidence:{matched,conflicting_channel_ids:conflicts}}});
+      publication:{link_evidence:{matched,conflicting_channel_ids:conflicts,
+        ...(complete === null ? {} : {post_audit:{complete,edited}})}}});
     else readDelivery.mockRejectedValue(new Error("fixture read unavailable"));
     render(<Historical/>);
     const link = screen.getByRole("textbox", {name:channelCopy.inputLabel}) as HTMLInputElement;
@@ -347,7 +355,7 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
     const compare = screen.getByRole("button", {name:channelCopy.deliveryAuditAction});
     fireEvent.click(compare);
     expect(readDelivery).not.toHaveBeenCalled();
-    expect(screen.getByText(channelCopy.deliveryAuditStates.syntaxOnly)).toBeTruthy();
+    expect(screen.getByText(channelCopy.deliveryAuditStates.unavailable)).toBeTruthy();
     const ref = screen.getByRole("textbox", {name:channelCopy.deliveryAuditLabel}) as HTMLInputElement;
     fireEvent.change(ref, {target:{value:"https://t.me/+Private-Fixture-Token"}});
     fireEvent.click(compare);
@@ -355,8 +363,11 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
     expect(ref.value).toBe("");
     fireEvent.change(ref, {target:{value:"REC-42"}});
     fireEvent.click(compare);
-    expect(readDelivery.mock.calls).toEqual([[{publicRef:"REC-42",includeLinkEvidence:true}]]);
+    expect(readDelivery.mock.calls).toEqual([[{publicRef:"REC-42",includeLinkEvidence:true,includePostAudit:true}]]);
     expect(await screen.findByText(channelCopy.deliveryAuditStates[state])).toBeTruthy();
+    for (const [candidate, text] of Object.entries(channelCopy.deliveryAuditStates)) {
+      if (candidate !== state) expect(screen.queryByText(text)).toBeNull();
+    }
     expect(screen.getByText(channelCopy.deliveryAuditLimit)).toBeTruthy();
     expect((screen.getByRole("textbox", {name:/رابط المصدر/}) as HTMLInputElement).value).toBe("");
     expect(submit).not.toHaveBeenCalled();
@@ -375,9 +386,9 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
     expect(screen.getByText(channelCopy.deliveryAuditPending)).toBeTruthy();
     fireEvent.change(link, {target:{value:"t.me/public_fixture/25"}});
     fireEvent.click(check);
-    await act(async () => resolveRead({public_ref:"REC-42",publication:{link_evidence:{matched:[{channel_id:"-10012345",message_id:"25"}],conflicting_channel_ids:[]}}}));
-    expect(screen.queryByText(channelCopy.deliveryAuditStates.verified)).toBeNull();
-    expect(screen.getByText(channelCopy.deliveryAuditStates.syntaxOnly)).toBeTruthy();
+    await act(async () => resolveRead({public_ref:"REC-42",publication:{link_evidence:{matched:[{channel_id:"-10012345",message_id:"25"}],conflicting_channel_ids:[],post_audit:{complete:true,edited:[exactPair]}}}}));
+    expect(screen.queryByText(channelCopy.deliveryAuditStates.edited)).toBeNull();
+    expect(screen.getByText(channelCopy.deliveryAuditStates.unavailable)).toBeTruthy();
     expect(readDelivery).toHaveBeenCalledTimes(1);
   });
 
