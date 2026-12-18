@@ -38,3 +38,19 @@ python scripts/daily_public_manifest.py \
 ```
 
 A success means the canonical snapshot reproduces exactly from the declared inputs, matches the independent digest, and the response verifies for that exact SHA-256 imprint under the supplied TSA trust. The signed generation time is in the verified response; view it locally with `openssl ts -reply -in response.tsr -text` only after verification. A missing response or trust file, changed bytes, wrong imprint or algorithm, bad chain, and verifier error all fail without a success status. Do not source trust from the received response or treat a test CA, a calendar receipt, or a signed timestamp as proof of release, source truth, completeness, a CapitalGuard signature, or two independent witnesses. Offline verification does not fetch revocation information; production witness selection, trust distribution, revocation policy and the second witness remain separate decisions. The archive bytes and public release flags do not change.
+
+## Offline intake of a detached Bitcoin OpenTimestamps proof
+
+An already-upgraded `.ots` proof can be matched against a separately trusted raw 80-byte Bitcoin block header without an RPC call or any calendar contact. Install the optional, hash-pinned `requirements-archive-bitcoin.txt` wheels into an isolated Linux x86-64 operator environment from an approved wheel directory (`pip install --no-index --require-hashes --find-links WHEELS -r requirements-archive-bitcoin.txt`). Nothing is added to production dependencies. The upstream `ots verify` workflow can query a calendar to upgrade an incomplete proof; this command uses only its local proof parser and does not upgrade or submit anything.
+
+Obtain the raw header, block height and hash from an independently trusted, fully validated Bitcoin mainnet chain after applying the agreed confirmation policy. Do not take the trusted reference from the `.ots` bundle, calendar, snapshot or hosting account. Obtain the approved UTC scopes, capture time and independent **whole snapshot** hash as for the unsigned preflight. Then, with both evidence files already local:
+
+```sh
+python scripts/daily_public_manifest.py --day "$DAY_UTC" --captured-at "$CAPTURE_UTC" \
+  --approved-scopes approved-scopes.json --evidence channel-a.json channel-b.json \
+  --verify-snapshot-bitcoin snapshot.json --expected-sha256 "$INDEPENDENT_SNAPSHOT_SHA256" \
+  --ots-proof snapshot.json.ots --bitcoin-header block.header \
+  --bitcoin-height "$TRUSTED_BLOCK_HEIGHT" --bitcoin-block-hash "$TRUSTED_BLOCK_HASH"
+```
+
+`OTS_PROOF_MATCHES_SUPPLIED_BITCOIN_HEADER` reports the snapshot digest, matched height and block-header time after canonical snapshot verification, SHA-256 imprint verification, separately supplied header hash verification and matching Merkle commitment. A pending calendar proof is not a Bitcoin attestation. This tool does not establish chain membership, finality, witness independence, exact publication time, signature by CapitalGuard or issuer truth; the operator is responsible for obtaining the independently trusted chain reference. No real witness, release, submission, signing or changed v1 state results from a synthetic fixture or a local match alone.
