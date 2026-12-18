@@ -94,3 +94,68 @@ async def test_commit_during_active_scan_is_not_lost(db_session, monkeypatch):
     finally:
         resume.set()
         await asyncio.wait_for(service.stop(), 0.5)
+
+
+@pytest.mark.asyncio
+async def test_startup_continues_one_full_due_batch_without_a_fresh_signal(monkeypatch):
+    service = PublicationOutboxService(Mock(), Mock())
+    due = list(range(1, 27))
+    delivered = []
+    done = asyncio.Event()
+    active = 0
+    scans = []
+
+    def collect(limit):
+        scans.append(limit)
+        return [(row, 7) for row in due[:limit]]
+
+    async def send(delivery, _):
+        nonlocal active
+        active += 1
+        assert active == 1
+        await asyncio.sleep(0)
+        due.remove(delivery)
+        delivered.append(delivery)
+        active -= 1
+        if not due:
+            done.set()
+
+    monkeypatch.setattr(service, '_collect_due_work', collect)
+    monkeypatch.setattr(service, '_load_delivery_entity', lambda _: SimpleNamespace(id=7))
+    monkeypatch.setattr(service, '_deliver_one', send)
+    await service.start(interval_seconds=60)
+    try:
+        await asyncio.wait_for(done.wait(), 0.5)
+        assert delivered == list(range(1, 27))
+        assert scans == [25, 25]
+    finally:
+        await asyncio.wait_for(service.stop(), 0.5)
+
+
+@pytest.mark.asyncio
+async def test_saturated_worker_continuation_is_bounded_per_wake(monkeypatch):
+    service = PublicationOutboxService(Mock(), Mock())
+    first_wake_drained = asyncio.Event()
+    second_wake_drained = asyncio.Event()
+    scans = []
+
+    async def saturated(**kwargs):
+        scans.append(kwargs)
+        if len(scans) == 2:
+            first_wake_drained.set()
+        if len(scans) == 4:
+            second_wake_drained.set()
+        return 25  # No change to eligibility: a durable predecessor could still be pending.
+
+    monkeypatch.setattr(service, 'process_due_once', saturated)
+    await service.start(interval_seconds=60)
+    try:
+        await asyncio.wait_for(first_wake_drained.wait(), 0.5)
+        await asyncio.sleep(0)
+        assert len(scans) == 2
+        service._notify_committed_insert()
+        await asyncio.wait_for(second_wake_drained.wait(), 0.5)
+        await asyncio.sleep(0)
+        assert len(scans) == 4
+    finally:
+        await asyncio.wait_for(service.stop(), 0.5)
