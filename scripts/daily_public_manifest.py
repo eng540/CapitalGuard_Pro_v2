@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import re
+import subprocess
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
@@ -244,6 +245,33 @@ def verify_manifest(manifest_bytes, *, expected_sha256, day, captured_at, approv
     return digest
 
 
+def verify_snapshot_timestamp(snapshot_bytes, *, expected_sha256, response, trusted_ca, **scope):
+    """Check an RFC 3161 response offline for the exact reproduced snapshot.
+
+    The independent digest, complete scope and separately trusted TSA CA are
+    supplied by the operator, not learned from the response or snapshot.
+    """
+    if type(expected_sha256) is not str or not re.fullmatch(r'[a-fA-F0-9]{64}', expected_sha256):
+        raise ValueError('independent snapshot SHA-256 required')
+    reproduced = build_snapshot(**scope)
+    if not hmac.compare_digest(reproduced, snapshot_bytes):
+        raise ValueError('canonical snapshot reconstruction mismatch')
+    digest = hashlib.sha256(reproduced).hexdigest()
+    if not hmac.compare_digest(digest, expected_sha256.lower()):
+        raise ValueError('independent snapshot SHA-256 mismatch')
+    for local_file in (response, trusted_ca):
+        if not local_file.is_file() or not 0 < local_file.stat().st_size <= 1024 * 1024:
+            raise ValueError('bounded local response and separate local trust file required')
+    # Use a locally derived SHA-256 query rather than only comparing the imprint
+    # bytes. This also makes OpenSSL check the token's imprint algorithm.
+    query = subprocess.run(['openssl', 'ts', '-query', '-sha256', '-digest', digest, '-no_nonce'],
+                           check=True, capture_output=True, timeout=10).stdout
+    subprocess.run(['openssl', 'ts', '-verify', '-queryfile', '/dev/stdin',
+                    '-in', str(response.resolve()), '-CAfile', str(trusted_ca.resolve()), '-auth_level', '2'],
+                   input=query, check=True, capture_output=True, timeout=10)
+    return digest
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--day', required=True)
@@ -254,10 +282,17 @@ def main():
     mode.add_argument('--output', help='New manifest path; existing files are never overwritten')
     mode.add_argument('--output-snapshot', help='New complete downloadable JSON snapshot; does not publish it')
     mode.add_argument('--verify-manifest', help='Read an existing unsigned manifest; write nothing')
-    parser.add_argument('--expected-sha256', help='Independent reference digest, required only in verification mode')
+    mode.add_argument('--verify-snapshot-timestamp', type=Path, help='Read an existing canonical snapshot; write nothing')
+    parser.add_argument('--expected-sha256', help='Independent reference digest for the artifact being verified')
+    parser.add_argument('--rfc3161-response', type=Path, help='Detached RFC 3161 TimeStampResp file')
+    parser.add_argument('--trusted-tsa-ca', type=Path, help='Separately trusted local TSA CA PEM file')
     args = parser.parse_args()
-    if bool(args.verify_manifest) != bool(args.expected_sha256):
-        parser.error('--verify-manifest and --expected-sha256 must be provided together')
+    verifying = args.verify_manifest or args.verify_snapshot_timestamp
+    if bool(verifying) != bool(args.expected_sha256):
+        parser.error('verification and --expected-sha256 must be provided together')
+    if bool(args.verify_snapshot_timestamp) != bool(args.rfc3161_response and args.trusted_tsa_ca) or (
+            not args.verify_snapshot_timestamp and (args.rfc3161_response or args.trusted_tsa_ca)):
+        parser.error('snapshot timestamp verification requires both --rfc3161-response and --trusted-tsa-ca')
     try:
         inputs = dict(day=args.day, captured_at=args.captured_at,
                       approved_scopes=load(args.approved_scopes), reports=[load(path) for path in args.evidence])
@@ -265,11 +300,20 @@ def main():
             digest = verify_manifest(Path(args.verify_manifest).read_bytes(), expected_sha256=args.expected_sha256, **inputs)
             print('VERIFIED_UNSIGNED_UNANCHORED', digest)
             return
+        if args.verify_snapshot_timestamp:
+            with args.verify_snapshot_timestamp.open('rb') as snapshot:
+                data = snapshot.read(8 * 1024 * 1024 + 1)
+            digest = verify_snapshot_timestamp(data, expected_sha256=args.expected_sha256,
+                response=args.rfc3161_response, trusted_ca=args.trusted_tsa_ca, **inputs)
+            print('RFC3161_RESPONSE_VERIFIED_FOR_SNAPSHOT_SHA256', digest)
+            return
         data = build_snapshot(**inputs) if args.output_snapshot is not None else canonical(build_manifest(**inputs))
         with Path(args.output_snapshot or args.output).open('xb') as file:
             file.write(data)
-    except (OSError, AttributeError, KeyError, TypeError, ValueError, OverflowError) as error:
+    except (OSError, AttributeError, KeyError, TypeError, ValueError, OverflowError, subprocess.SubprocessError) as error:
         # Keep filenames and any source content out of diagnostics.
+        if args.verify_snapshot_timestamp:
+            parser.exit(2, 'snapshot timestamp unavailable or not verified; no external proof accepted\n')
         if args.verify_manifest:
             parser.exit(2, f'cannot verify unsigned manifest ({type(error).__name__}); check the independent digest and exact scope inputs\n')
         parser.exit(2, f'cannot generate manifest ({type(error).__name__}); verify exact approved inputs and output path\n')
