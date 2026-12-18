@@ -1,3 +1,4 @@
+import { ChannelAuditLinkCheck } from "@/components/ChannelAuditLinkCheck";
 import { WorkspaceReadState } from "@/components/WorkspaceReadState";
 import { withWorkspaceQuery } from "@/lib/workspace-navigation";
 import { Link, useLocation, useSearch } from "wouter";
@@ -107,6 +108,7 @@ export default function Historical() {
   const search = useSearch();
   const batchId = readBatchIdFromLocation(search);
   const latestBatches = React.useRef<HTMLDivElement>(null);
+  const intakeSource = React.useRef<HTMLInputElement>(null);
   const selectBatch = (id: number, replace = false) => {
     navigate(historicalSessionPath(id, window.location.search, window.location.hash), { replace });
   };
@@ -220,6 +222,11 @@ export default function Historical() {
   return <DashboardLayout><div dir="rtl" className="mx-auto min-w-0 max-w-[1380px]">
     <div className="mb-8"><p className="mb-2 text-xs font-semibold uppercase tracking-[.2em] text-violet-300">استقبال وتحليل ومراجعة</p><h1 className="text-3xl font-semibold">التدقيق التاريخي</h1><p className="mt-2 max-w-3xl text-sm leading-6 text-muted-foreground">ألصق رسالة أو ارفع ملفًا. تعرض الصفحة ما استلمه واستخرجه وما يحتاج إلى مراجعة، دون إنشاء توصية أو صفقة حية. استقبال الصور عبر Telegram.</p></div>
 
+    <ChannelAuditLinkCheck key={account} sourceUri={sourceUri} onUseAsSource={uri => {
+      setSourceUri(uri);
+      intakeSource.current?.focus();
+    }} />
+
     <section id="intake" className="mt-6 scroll-mt-6 rounded-3xl border border-cyan-400/20 bg-cyan-400/[.035] p-5">
       <SectionTitle eyebrow="مدخل واحد" title="استقبال وتحليل المحتوى" action={<span className="text-xs text-cyan-200">لن تُنشأ توصية أو صفقة حية</span>}/>
       {recoveredState?.recovered?.map(batch => <p key={batch.id} role="status" className="mt-3 text-sm">عُثر على الدفعة السابقة في Core: <a className="underline" href={historicalSessionPath(batch.id)}><bdi>{batch.ref}</bdi></a></p>)}
@@ -232,7 +239,7 @@ export default function Historical() {
           <label className="flex items-end gap-2 pb-2 text-sm text-muted-foreground"><input type="checkbox" checked={isPartial} onChange={event => setIsPartial(event.target.checked)} className="h-4 w-4"/> دفعة جزئية</label>
         </div>
         <div className="flex flex-wrap gap-2"><label className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-white/10 px-3 py-2 text-xs text-muted-foreground hover:border-cyan-300/40"><Upload className="h-4 w-4"/> اختيار ملفات<input type="file" accept=".txt,.json,.csv" multiple onChange={event => { void loadFiles(event.target.files); }} className="hidden"/></label><span className="inline-flex items-center gap-2 rounded-xl border border-white/10 px-3 py-2 text-xs text-muted-foreground"><ClipboardPaste className="h-4 w-4"/> للرسائل المتعددة استخدم فاصلًا مستقلًا: ---</span></div>
-        <label className="block text-sm text-muted-foreground">رابط المصدر (اختياري، لا يجلب محتوى القناة)<input maxLength={500} value={sourceUri} onChange={event => setSourceUri(event.target.value)} placeholder="https://t.me/…" className="mt-2 w-full rounded-xl border border-white/10 bg-slate-950/70 px-3 py-2 text-sm text-foreground"/></label>
+        <label className="block text-sm text-muted-foreground">رابط المصدر (اختياري، لا يجلب محتوى القناة)<input ref={intakeSource} maxLength={500} value={sourceUri} onChange={event => setSourceUri(event.target.value)} placeholder="https://t.me/…" className="mt-2 w-full rounded-xl border border-white/10 bg-slate-950/70 px-3 py-2 text-sm text-foreground"/></label>
         {sourceFiles.length > 0 && <div className="rounded-xl border border-white/10 p-3 text-sm"><p>ملفات الدفعة</p><ol className="ms-5 list-decimal">{sourceFiles.map((file, index) => <li key={`${file.name}:${index}`}><bdi>{file.name}</bdi></li>)}</ol><Button type="button" variant="ghost" onClick={() => { setSourceFiles([]); setAcquisition("PASTE"); }}>إزالة الملفات</Button></div>}
         {sourceFiles.length === 0 && <textarea aria-label="نص المحتوى" value={rawInput} onChange={event => { setRawInput(event.target.value); setAcquisition("PASTE"); }} rows={9} placeholder={'ألصق رسالة واحدة، أو افصل الرسائل المتعددة بسطر --- مستقل.\n\nمثال:\n#BTCUSDT LONG\nEntry: 100\nSL: 95\nTP1: 105\n---\nUpdate: move stop to entry 100'} className="w-full rounded-2xl border border-white/10 bg-slate-950/80 p-4 font-mono text-sm leading-6 text-foreground outline-none ring-cyan-300/40 focus:ring-2"/>}
         <div className="flex flex-wrap items-center gap-3">{recoveredState && <Button type="submit" disabled={createIntake.isPending || (!sourceFiles.length && !rawInput.trim())} className="bg-cyan-400 text-slate-950 hover:bg-cyan-300">{createIntake.isPending ? "جارٍ استقبال الدفعة…" : recoveredState.status === "blocked" ? "أعد المحاولة بنفس البيانات فقط" : "استقبال وتحليل المحتوى"}</Button>}<span className="text-xs text-muted-foreground">يمكن أن تحتوي الدفعة على عنصر واحد أو حتى 5000 عنصر.</span></div>
