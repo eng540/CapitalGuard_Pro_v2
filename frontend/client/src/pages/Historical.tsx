@@ -245,7 +245,7 @@ export default function Historical() {
     <div className="mb-8"><p className="mb-2 text-xs font-semibold uppercase tracking-[.2em] text-violet-300">استقبال وتحليل ومراجعة</p><h1 className="text-3xl font-semibold">التدقيق التاريخي</h1><p className="mt-2 max-w-3xl text-sm leading-6 text-muted-foreground">ألصق رسالة أو ارفع ملفًا. تعرض الصفحة ما استلمه واستخرجه وما يحتاج إلى مراجعة، دون إنشاء توصية أو صفقة حية. استقبال الصور عبر Telegram.</p></div>
 
     <ChannelAuditLinkCheck key={account} sourceUri={sourceUri} onReadDelivery={publicRef =>
-      api.capitalguard.analyst.recommendationPublication.query({ publicRef, includeLinkEvidence: true })} onUseAsSource={uri => {
+      api.capitalguard.analyst.recommendationPublication.query({ publicRef, includeLinkEvidence: true, includePostAudit: true })} onUseAsSource={uri => {
       setSourceUri(uri);
       intakeSource.current?.focus();
     }} />

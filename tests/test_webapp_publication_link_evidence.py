@@ -52,3 +52,69 @@ def test_owner_scoped_opt_in_requires_agreeing_saved_and_sent_create_rows(db_ses
         get(rec.public_ref, other.telegram_user_id, request, include_link_evidence=True)
     assert failure.value.status_code == 404
     assert (db_session.query(PublicationDelivery).count(), db_session.query(PublishedMessage).count()) == before
+
+
+@pytest.mark.parametrize("case,complete,edited", [
+    ("material", True, [{"channel_id": "-10012345", "message_id": "25"}]),
+    ("no_baseline", True, []),
+    ("wrong_post", True, []),
+    ("other_recommendation", True, []),
+    ("pending", False, []),
+    ("saved_only", False, []),
+    ("conflict", False, []),
+    ("no_records", False, []),
+])
+def test_post_audit_discloses_only_coherent_pairs_and_scoped_material_edit_facts(db_session, monkeypatch, case, complete, edited):
+    from capitalguard.application.services.channel_post_edit_audit import ALERT, observe_edit
+    from capitalguard.application.services.publication_outbox_service import PublicationOutboxService
+    from capitalguard.infrastructure.db.models import Channel
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
+
+    repo = UserRepository(db_session)
+    author = repo.find_or_create(818180, is_active=True, user_type=UserType.ANALYST)
+    stranger = repo.find_or_create(818181, is_active=True, user_type=UserType.ANALYST)
+    monkeypatch.setattr(webapp.settings, "TELEGRAM_ADMIN_CHAT_ID", str(stranger.telegram_user_id))
+    rec = _recommendation(db_session)
+    rec.analyst_id, rec.public_ref = author.id, "REC-CORRECT"
+    db_session.add(Channel(analyst_id=author.id, telegram_channel_id=-10012345, is_active=True))
+    outbox = PublicationOutboxService(RecommendationRepository(), None)
+    if case != "no_records":
+        saved_id = 26 if case == "conflict" else 25
+        db_session.add(PublishedMessage(recommendation_id=rec.id, telegram_channel_id=-10012345, telegram_message_id=saved_id))
+        if case != "saved_only":
+            create, = outbox.enqueue_create_deliveries(db_session, rec.id, [-10012345], wake_worker=False)
+            create.status, create.telegram_message_id = "SENT", 25
+            create.sent_at = datetime.fromtimestamp(1797500000, timezone.utc)
+            if case != "no_baseline":
+                create.payload_json = {"channel_post_edit_evidence":{"system_text":"private original body","system_time":1797500000}}
+    if case == "pending":
+        outbox.enqueue_create_deliveries(db_session, rec.id, [-10088888], wake_worker=False)
+    db_session.flush()
+    if case in {"material", "no_baseline"}:
+        outcome = observe_edit(db_session, outbox, channel_id=-10012345, message_id=25, timestamp=1797500001,
+                               text="private edited body")
+        assert outcome == ("MATERIAL_EDIT" if case == "material" else "NO_BASELINE")
+        for alert in db_session.query(PublicationDelivery).filter_by(operation=ALERT):
+            alert.status = "FAILED"  # The evidence exists even if private notification did not reach its recipient.
+    elif case in {"wrong_post", "other_recommendation"}:
+        wrong = _recommendation(db_session) if case == "other_recommendation" else rec
+        post_id = 25 if case == "other_recommendation" else 88
+        db_session.add(PublicationDelivery(recommendation_id=wrong.id, telegram_channel_id=author.telegram_user_id,
+            operation=ALERT, idempotency_key=f"fixture:event:post-edit:-10012345:{post_id}:1797500001:{'a' * 64}",
+            payload_json={"text":"private edited body"}))
+    db_session.flush()
+    before = db_session.query(PublicationDelivery).count(), db_session.query(PublishedMessage).count()
+    monkeypatch.setattr(webapp, "require_core_service_key", lambda _: None)
+    monkeypatch.setattr(webapp, "session_scope", lambda: nullcontext(db_session))
+    get = unwrap(webapp.get_analyst_recommendation_publication)
+    request = SimpleNamespace(headers={})
+    old = get(rec.public_ref, author.telegram_user_id, request, include_link_evidence=True)
+    assert "post_audit" not in old["publication"]["link_evidence"]
+    answer = get(rec.public_ref, author.telegram_user_id, request, include_link_evidence=True, include_post_audit=True)
+    assert answer["publication"]["link_evidence"]["post_audit"] == {"edited":edited,"complete":complete}
+    for secret in ("private original body", "private edited body", str(stranger.telegram_user_id), "idempotency_key"):
+        assert secret not in str(answer)
+    assert (db_session.query(PublicationDelivery).count(), db_session.query(PublishedMessage).count()) == before
+    with pytest.raises(HTTPException) as failure:
+        get(rec.public_ref, stranger.telegram_user_id, request, include_link_evidence=True, include_post_audit=True)
+    assert failure.value.status_code == 404
