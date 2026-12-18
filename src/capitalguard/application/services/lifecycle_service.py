@@ -46,7 +46,9 @@ from capitalguard.application.services.identity_service import IdentityService
 from capitalguard.application.services.recommendation_audit_evidence import (
     effective_terms, stage_latch_release, stage_terms_amendment,
 )
-from capitalguard.application.services.scalar_target_terms import require_preserved_hit_targets, scalar_target_terms
+from capitalguard.application.services.scalar_target_terms import (
+    require_preserved_hit_targets, scalar_target_terms, target_edit_affected_slots,
+)
 from capitalguard.application.services.trailing_restart import TrailingPoint, TrailingRecoveryFence, checkpoint_payload, latest_event_id
 from capitalguard.domain.native_spot_paper import is_native_spot_paper_revision
 from capitalguard.domain.protection_policy import ProtectionPolicy, describe_trailing_ar
@@ -1253,6 +1255,7 @@ class LifecycleService:
             raise ValueError(f"Invalid Targets: {e}")
              
         before = effective_terms(rec)
+        affected = target_edit_affected_slots(rec.targets, targets_validated)
         rec.targets = [
             {'price': str(t['price']), 'close_percent': t['close_percent']}
             for t in targets_validated
@@ -1261,7 +1264,7 @@ class LifecycleService:
         db_session.add(RecommendationEvent(
             recommendation_id=rec.id,
             event_type="TP_UPDATED",
-            event_data={"mode": "MANUAL"},
+            event_data={"mode": "MANUAL", "affected_target_slots_v1": affected},
         ))
         await self._sync_tracked_trades_from_recommendation(
             db_session,
@@ -1527,24 +1530,25 @@ class LifecycleService:
                     or getattr(rec_orm, 'native_order_kind', None) == 'PLAN'):
                 return
 
-            if trailing_fence is not None:
-                trailing_fence.check_locked(s, rec_orm)
-
             event_type = f"TP{target_index}_HIT"
             if any(e.event_type == event_type for e in rec_orm.events):
                 return
-            current = scalar_target_terms(rec_orm.targets, rec_orm.events)
-            if (not 1 <= target_index <= len(current[1]) or current[1][target_index - 1][0] != price
-                    or (expected_terms is not None and current != expected_terms)):
+            current = scalar_target_terms(rec_orm.targets, rec_orm.events).candidate(target_index)
+            if current is None or current.level[0] != price or (expected_terms is not None and current != expected_terms):
                 return False
+            if trailing_fence is not None:
+                trailing_fence.check_locked(s, rec_orm)
 
             close_percent = _to_decimal(rec_orm.targets[target_index - 1].get('close_percent', 0))
             analyst_uid = str(rec_orm.analyst.telegram_user_id) if rec_orm.analyst else None
             actual = self._recommendation_partial_amount(rec_orm, close_percent) if analyst_uid and close_percent > 0 else Decimal(0)
+            declared = current.level[1]
+            declared = str(declared) if isinstance(declared, Decimal) and 0 <= declared <= 100 else None
             venue_crossing = _scoped_scalar_crossing(rec_orm, venue_crossing)
             self._stage_recommendation_target(s, rec_orm, target_index, price, "AUTO", evidence={
                 **scalar_crossing_fields(venue_crossing),
-                'scalar_target_commit': {'price': str(price), 'partial_close_percent': str(actual)},
+                'scalar_target_commit': {'price': str(price), 'declared_close_percent': declared,
+                                         'partial_close_percent': str(actual)},
             })
             await self.notify_reply(
                 rec_orm.id,
@@ -1562,8 +1566,7 @@ class LifecycleService:
                     **({"venue_crossing": venue_crossing} if venue_crossing is not None else {}),
                 )
 
-            is_final = target_index == len(current[1])
-            should_close = rec_orm.exit_strategy == ExitStrategyEnum.CLOSE_AT_FINAL_TP and is_final
+            should_close = rec_orm.exit_strategy == ExitStrategyEnum.CLOSE_AT_FINAL_TP and current.final
             if (should_close or rec_orm.open_size_percent < Decimal('0.1')) and rec_orm.status == RecommendationStatusEnum.ACTIVE:
                 await self.close_recommendation_async(
                     rec_orm.id, analyst_uid, price, s, "AUTO_FINAL", rebuild_alerts=False, _pending_removals=removals,

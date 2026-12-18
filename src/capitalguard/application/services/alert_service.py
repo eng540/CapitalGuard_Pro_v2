@@ -2435,7 +2435,7 @@ class AlertService:
                         applied = await self.lifecycle_service.process_tp_hit_event(
                             item_id, index, price, **evidence_kw,
                             **({'trailing_fence': trailing_fence} if trailing_fence is not None else {}),
-                            **({'expected_terms': trigger['scalar_target_terms']}
+                            **({'expected_terms': trigger['scalar_target_terms'].candidate(index)}
                                if 'scalar_target_terms' in trigger else {}))
                         if applied is False:
                             # Do not use this same stale snapshot for later targets in the window.

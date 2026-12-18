@@ -35,11 +35,15 @@ def child(url, phase):
     terminal = phase in {'terminal-final-target', 'terminal-full-partial'}
     slot_check = phase.startswith('protected-hit-')
     tp1, tp2 = {'price':'110','close_percent':100 if phase == 'terminal-full-partial' else 40}, {'price':'140','close_percent':60}
+    if phase in ('edit-first-predecessor', 'edit-first-zero-predecessor'):
+        tp1 = {**tp1, 'price':'150', 'close_percent':0 if phase == 'edit-first-zero-predecessor' else 40}
+    if phase == 'capped-declared-share':
+        tp1, tp2 = {**tp1, 'close_percent':70}, {**tp2, 'close_percent':30}
     if phase == 'protected-hit-rounded-price-alias':
         tp1 = {**tp1, 'price':'110.000000000000001'}
     if phase == 'protected-hit-recorded-zero':
         tp1, tp2 = {**tp1, 'close_percent':0}, {**tp2, 'close_percent':100}
-    targets = [tp1] if terminal else [tp1, tp2]
+    targets = [tp1] if terminal or phase == 'edit-first-added-later' else [tp1, tp2]
     if phase == 'protected-hit-legacy-native-ambiguous':
         tp2 = {'price':'110','close_percent':30}
         targets = [tp1, tp2, {'price':'140','close_percent':30}]
@@ -128,7 +132,34 @@ def child(url, phase):
         assert (await alert._evaluate_core_triggers(trigger, D(price), D(price), D(price))) == []
 
     marked, release = threading.Event(), threading.Event()
-    if slot_check:
+    if phase == 'capped-declared-share':
+        from capitalguard.application.services.scalar_target_terms import HIT_TARGET_CHANGED, require_preserved_hit_targets
+        async def reduce_before_target():
+            with uow.session_scope() as session:
+                await editor.partial_close_async(rid,'5021',D(40),D(105),session,triggered_by='MANUAL')
+        asyncio.run(reduce_before_target())
+        assert db()[:3] == ('ACTIVE',D(60),None)
+        asyncio.run(evaluate(old,110))
+        ended = db()
+        assert ended[:3] == ('CLOSED',D(0),D(110)) and ended[3][0]['close_percent'] == 70
+        hit = next(payload for _,kind,payload in ended[4] if kind=='TP1_HIT')
+        assert [(kind,data.get('lifecycle_close_percent')) for kind,data in effect(ended)] == [
+            ('PARTIAL',40),('TP1_HIT',None),('PARTIAL',60),('FINAL_CLOSE',None)]
+        assert ended[4][-1][2]['reason'] == 'PARTIAL_FINAL'
+        assert D(hit['scalar_target_commit']['declared_close_percent']) == 70
+        assert D(hit['scalar_target_commit']['partial_close_percent']) == 60
+        later = {**tp2,'price':'145'}
+        with uow.independent_read_session() as session:
+            events = session.query(RecommendationEvent).filter_by(recommendation_id=rid).all()
+            require_preserved_hit_targets(events,[tp1,later])
+            with pytest.raises(ValueError,match=HIT_TARGET_CHANGED):
+                require_preserved_hit_targets(events,[{**tp1,'close_percent':60},later])
+        # Existing lifecycle contract: closed records still refuse any target edit.
+        for replacement in ([tp1,later],[{**tp1,'close_percent':60},later]):
+            with pytest.raises(ValueError, match='Closed'):
+                edit(replacement)
+            assert db() == ended
+    elif slot_check:
         def edit_snapshot():
             with uow.independent_read_session() as session:
                 row = session.get(Recommendation, rid)
@@ -285,10 +316,23 @@ def child(url, phase):
             return await original(*args, **kwargs)
         lifecycle.process_tp_hit_event = park
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix='tp-writer') as pool:
-            writer = pool.submit(asyncio.run, evaluate(old, 110))
+            writer = pool.submit(asyncio.run, evaluate(old, 140 if phase in ('edit-first-predecessor','edit-first-zero-predecessor') else 110))
             try:
                 assert marked.wait(8)
-                if phase == 'manual-close-first':
+                if phase == 'edit-first-only-later':
+                    new_tp2 = {**tp2,'price':'145'}
+                    edit([tp1,new_tp2])
+                    boundary = db()
+                elif phase == 'edit-first-removed-later':
+                    edit([tp1])
+                    boundary = db()
+                elif phase == 'edit-first-added-later':
+                    edit([tp1,tp2])
+                    boundary = db()
+                elif phase in ('edit-first-predecessor','edit-first-zero-predecessor'):
+                    edit([{**tp1,'price':'135'},tp2])
+                    boundary = db()
+                elif phase == 'manual-close-first':
                     manual_close()
                     boundary = db()
                     assert boundary[:3] == ('CLOSED', D(0), D(125))
@@ -304,6 +348,37 @@ def child(url, phase):
                 release.set()
             writer.result(10)
         after = db()
+        if phase == 'edit-first-only-later':
+            assert boundary[:3] == ('ACTIVE',D(100),None) and not effect(boundary)
+            assert after[:4] == ('ACTIVE',D(60),None,[tp1,new_tp2]), (boundary,after)
+            assert [k for k,_ in effect(after)] == ['TP1_HIT','PARTIAL']
+            assert effect(after)[0][1]['price'] == 110 and effect(after)[1][1]['lifecycle_close_percent'] == 40
+            asyncio.run(alert._refresh_index_if_mutated('BTCUSDT:Futures'))
+            fresh_trigger = alert.active_triggers['BTCUSDT:Futures'][0]
+            asyncio.run(evaluate(fresh_trigger,109))
+            asyncio.run(evaluate(fresh_trigger,140))
+            assert db() == after and not any(k == 'TP2_HIT' for _,k,_ in after[4])
+            print('SCALAR_TARGET_COMMIT_ORDER_PROVEN',phase)
+            return
+        if phase == 'edit-first-zero-predecessor':
+            assert not effect(boundary)
+            assert after[:3] == ('CLOSED',D(0),D(140)), (boundary,after)
+            assert [k for _,k,_ in after[4]] == ['TP_UPDATED','TP2_HIT','PARTIAL','FINAL_CLOSE']
+            assert effect(after)[0][1]['lifecycle_close_percent'] == 60
+            print('SCALAR_TARGET_COMMIT_ORDER_PROVEN',phase)
+            return
+        if phase in ('edit-first-removed-later','edit-first-added-later','edit-first-predecessor'):
+            assert after == boundary and after[:3] == ('ACTIVE',D(100),None) and not effect(after)
+            asyncio.run(alert._refresh_index_if_mutated('BTCUSDT:Futures'))
+            asyncio.run(evaluate(alert.active_triggers['BTCUSDT:Futures'][0],140 if phase=='edit-first-predecessor' else 110))
+            fresh_result = db()
+            if phase == 'edit-first-added-later':
+                assert fresh_result[:3] == ('ACTIVE',D(60),None)
+            else:
+                assert fresh_result[:3] == ('CLOSED',D(0),D(140 if phase=='edit-first-predecessor' else 110))
+            assert fresh_result[4][:len(boundary[4])] == boundary[4]
+            print('SCALAR_TARGET_COMMIT_ORDER_PROVEN',phase)
+            return
         if phase == 'manual-close-first':
             assert after == boundary and [kind for kind, _ in effect(after)] == ['FINAL_CLOSE']
             print('SCALAR_TARGET_COMMIT_ORDER_PROVEN', phase)
@@ -369,6 +444,27 @@ def test_pg_scalar_target_edit_rejects_changed_or_unproven_hit_slot(pg_target, p
     'protected-hit-legacy-native-paired','protected-hit-recorded-zero'])
 def test_pg_scalar_target_edit_preserves_hit_and_accepts_unhit_change(pg_target, phase):
     run(pg_target, phase)
+
+
+def test_pg_scalar_target_edit_later_does_not_invalidate_unchanged_hit(pg_target):
+    run(pg_target,'edit-first-only-later')
+
+
+@pytest.mark.parametrize('phase', ['edit-first-removed-later','edit-first-added-later'])
+def test_pg_scalar_target_edit_invalidates_finality_change(pg_target, phase):
+    run(pg_target,phase)
+
+
+def test_pg_scalar_target_edit_preceding_allocation_invalidates_later_candidate(pg_target):
+    run(pg_target,'edit-first-predecessor')
+
+
+def test_pg_scalar_target_edit_zero_share_predecessor_does_not_invalidate_later_candidate(pg_target):
+    run(pg_target,'edit-first-zero-predecessor')
+
+
+def test_pg_scalar_target_capped_share_preserves_declared_slot_without_reopening_closed(pg_target):
+    run(pg_target,'capped-declared-share')
 
 
 if __name__ == '__main__':

@@ -1,6 +1,7 @@
 """Token for the target terms already read by the scalar price evaluator."""
 import logging
 from collections import defaultdict
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
@@ -22,14 +23,75 @@ def _term(value, *, field):
     return ('INVALID', str(value))
 
 
-def scalar_target_terms(targets, events):
-    # Keep the edit watermark even for an ABA edit. The values also bind the
-    # snapshot if an ORM row and its select-in events were read across a commit.
-    version = max((event.id for event in events if event.id is not None and event.event_type == 'TP_UPDATED'), default=None)
-    return version, tuple((_term(target.get('price'), field=f'targets[{index}].price'),
-                           _term(target.get('close_percent') or 0, field=f'targets[{index}].close_percent'))
-                          for index, target in enumerate(targets or (), 1))
+def _target_levels(targets):
+    return tuple((_term(target.get('price'), field=f'targets[{index}].price'),
+                  _term(target.get('close_percent') or 0, field=f'targets[{index}].close_percent'))
+                 for index, target in enumerate(targets or (), 1))
 
+
+def _can_allocate(level):
+    return level is not None and (not isinstance(level[1], Decimal) or level[1] > 0)
+
+
+def target_edit_affected_slots(old_targets, new_targets):
+    """Compute the scope of a TP_UPDATED event under the editor's row lock."""
+    old, new = _target_levels(old_targets), _target_levels(new_targets)
+    count = max(len(old), len(new))
+    affected, first_allocation_change = set(), None
+    for index in range(1, count + 1):
+        before = old[index - 1] if index <= len(old) else None
+        after = new[index - 1] if index <= len(new) else None
+        if before != after:
+            affected.add(index)
+            if first_allocation_change is None and (_can_allocate(before) or _can_allocate(after)):
+                first_allocation_change = index
+    if first_allocation_change is not None:
+        affected.update(range(first_allocation_change + 1, count + 1))
+    if len(old) != len(new):
+        affected.update(index for index in (len(old), len(new)) if index)
+    return sorted(affected)
+
+
+@dataclass(frozen=True)
+class ScalarTargetTerms:
+    edit_id: int | None
+    level: tuple
+    final: bool
+    earlier_allocating: tuple
+
+
+@dataclass(frozen=True)
+class ScalarTargetSnapshot:
+    levels: tuple
+    edits: tuple
+
+    def candidate(self, index):
+        if not 1 <= index <= len(self.levels):
+            return None
+        offset = index - 1
+        # Bind the actual prefix on candidate selection, not once per slot on
+        # an index rebuild. This also detects an ORM row/select-in edit tear.
+        earlier = tuple((prior, level) for prior, level in enumerate(self.levels[:offset], 1)
+                        if _can_allocate(level))
+        return ScalarTargetTerms(self.edits[offset], self.levels[offset], index == len(self.levels), earlier)
+
+
+def scalar_target_terms(targets, events):
+    levels = _target_levels(targets)
+    slot_edits, legacy_edit = {}, 0
+    for event in events:
+        if event.event_type != 'TP_UPDATED' or event.id is None:
+            continue
+        affected = event.event_data.get('affected_target_slots_v1') if isinstance(event.event_data, dict) else None
+        if not isinstance(affected, list) or any(type(index) is not int or index < 1 for index in affected):
+            # Legacy events have no independently proved affected slots.
+            legacy_edit = max(legacy_edit, event.id)
+            continue
+        for index in affected:
+            slot_edits[index] = max(slot_edits.get(index, 0), event.id)
+
+    return ScalarTargetSnapshot(levels, tuple(max(legacy_edit, slot_edits.get(index, 0)) or None
+                                              for index in range(1, len(levels) + 1)))
 
 HIT_TARGET_CHANGED = 'لا يمكن تعديل أو حذف هدف مصاب. أبقِ سعره وحصته المسجلين كما هما. لم يُحفظ أي تغيير.'
 HIT_TARGET_UNPROVEN = 'لا يمكن تعديل الأهداف لأن سجل إصابة سابقة لا يثبت سعرها وحصتها. لم يُحفظ أي تغيير.'
@@ -66,17 +128,19 @@ def _recorded_slot(hit, native_hits, native_partials):
     if not isinstance(data, dict):
         return None
     if 'scalar_target_commit' in data:
-        # The current scalar writer records its exact applied share and price
-        # in the hit itself, in the same transaction as the exit effects.
+        # Keep the declared slot and the actual partial as separate facts.
+        # Only the declared share is the requested list position's terms.
+        # Both were recorded under the same row lock as the hit and exit.
         entry = data['scalar_target_commit']
         if not isinstance(entry, dict) or data.get('mode') != 'AUTO':
             return None
         price = _exact_text_number(entry.get('price'), field='scalar_target_commit.price')
-        share = _exact_text_number(entry.get('partial_close_percent'), field='scalar_target_commit.partial_close_percent')
-        if (price is None or price <= 0 or share is None or not 0 <= share <= 100
+        actual = _exact_text_number(entry.get('partial_close_percent'), field='scalar_target_commit.partial_close_percent')
+        declared = _exact_text_number(entry.get('declared_close_percent'), field='scalar_target_commit.declared_close_percent')
+        if (price is None or price <= 0 or actual is None or declared is None or not 0 <= actual <= declared <= 100
                 or _term(data.get('price'), field='hit.price') != _term(float(price), field='hit.price_projection')):
             return None
-        return price, share
+        return price, declared
 
     # No inference from position, adjacent rows, rounded shares, or market
     # point alone. A native contract can name two targets at the same price
@@ -103,7 +167,7 @@ def require_preserved_hit_targets(events, new_targets):
     hit_ordinals = {event.id: ordinal for event, ordinal in hits}
     recorded = sorted((event for event in events if event.id is not None), key=lambda event: event.id)
     seen = set()
-    _, replacement = scalar_target_terms(new_targets, ())
+    replacement = _target_levels(new_targets)
     native_hits, native_partials = defaultdict(list), defaultdict(list)
     for row in recorded:
         if row.id in hit_ordinals or row.event_type == 'PARTIAL':
