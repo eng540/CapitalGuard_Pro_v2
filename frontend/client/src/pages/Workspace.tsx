@@ -194,7 +194,8 @@ export default function Workspace() {
   const model = snapshot.data?.ok === true ? snapshot.data : null;
   const positions = model?.portfolio.positions ?? [];
   const performance = model?.performance as Record<string, unknown> | undefined;
-  const snapshotUnavailable = snapshot.isError || snapshot.fetchStatus === "paused";
+  const snapshotPaused = snapshot.fetchStatus === "paused";
+  const snapshotUnavailable = snapshot.isError || snapshotPaused;
   const funnel = snapshotUnavailable || model?.funnel?.error ? undefined : model?.funnel;
   // Stage B: the Web reads the same A1 Core result contract the bot/channel cards render.
   // The headline number keeps its explicit denominator, win-rate numerator, basis mix,
@@ -223,7 +224,7 @@ export default function Workspace() {
   const traderItems = (trackedItems ?? []) as TraderRecommendation[];
   const lifecycleCounts = traderItems.reduce<Record<string, number>>((counts, item) => ({ ...counts, [item.status]: (counts[item.status] ?? 0) + 1 }), {});
   const recentEvents = traderItems.flatMap(item => item.timeline.map(event => ({ ...event, publicRef: item.public_ref, displayRef: item.display_ref, asset: item.asset, status: item.status }))).sort((left, right) => right.event_timestamp.localeCompare(left.event_timestamp)).slice(0, 6);
-  const stale = snapshot.isError && model != null;
+  const stale = model != null && (snapshotUnavailable || snapshot.isFetching);
   const recsNote = recommendations.isLoading ? "جارٍ تحميل حالات المتداول…" : !trackedItems ? "تعذر تحميل حالات المتداول الآن." : null;
   const recsPlaceholder = <p className="mt-4 rounded-2xl border border-white/10 p-4 text-sm text-muted-foreground">{recsNote}</p>;
   const attentionItems = traderItems.filter(item => ["ACTIVATED", "PENDING_ACTIVATION", "WATCHLIST"].includes(item.status));
@@ -249,8 +250,9 @@ export default function Workspace() {
       <SectionTitle eyebrow="سجل خاص" title="نطاق تصدير سجل الأداء" action={<Button aria-expanded={showExportScope} type="button" variant="outline" onClick={() => setShowExportScope(open => !open)}>{showExportScope ? "إخفاء ملخص التصدير" : "عرض ملخص التصدير"}</Button>}/>
       {showExportScope ? <PrivateLedgerSummary/> : null}
     </section>
-    {snapshot.isLoading ? <section className="mt-6 rounded-3xl border border-white/10 bg-card/70 p-6 text-sm text-muted-foreground">جارٍ تحميل مراكزك وتوصياتك…</section> : null}
-    {snapshot.isError || (!snapshot.isLoading && !model) ? <section className="mt-6 rounded-3xl border border-amber-300/20 bg-amber-300/[.05] p-6"><h2 className="font-semibold text-amber-100">تعذر تحميل القراءة الحية</h2><p className="mt-2 text-sm leading-6 text-muted-foreground">{model ? "تعذر تحديث المراكز الآن. أرقام المراكز من آخر قراءة ناجحة وقد تكون قديمة." : "لم تُعرض أي بيانات بديلة للمراكز. يمكنك مراجعة سجلات التتبع إذا نجحت قراءتها."}</p></section> : null}
+    {snapshotPaused ? <section role="status" className="mt-6 rounded-3xl border border-amber-300/20 bg-amber-300/[.05] p-6 text-sm text-amber-100">قراءة المراكز متوقفة مؤقتاً. ستستأنف عند عودة الاتصال.</section> : null}
+    {!snapshotPaused && snapshot.isLoading ? <section className="mt-6 rounded-3xl border border-white/10 bg-card/70 p-6 text-sm text-muted-foreground">جارٍ تحميل مراكزك وتوصياتك…</section> : null}
+    {!snapshotPaused && (snapshot.isError || (!snapshot.isLoading && !model)) ? <section className="mt-6 rounded-3xl border border-amber-300/20 bg-amber-300/[.05] p-6"><h2 className="font-semibold text-amber-100">تعذر تحميل القراءة الحية</h2><p className="mt-2 text-sm leading-6 text-muted-foreground">{model ? "تعذر تحديث المراكز الآن. أرقام المراكز من آخر قراءة ناجحة وقد تكون قديمة." : "لم تُعرض أي بيانات بديلة للمراكز. يمكنك مراجعة سجلات التتبع إذا نجحت قراءتها."}</p></section> : null}
       <section className="mt-6 rounded-3xl border border-amber-300/15 bg-amber-300/[.035] p-5"><SectionTitle eyebrow="الآن" title="ما يحتاج انتباهك" action={<Link href="/recommendations" className="text-xs text-cyan-300 hover:text-cyan-200">عرض التوصيات المتتبعة</Link>} />{recsNote ? recsPlaceholder : attentionItems.length === 0 ? <p className="rounded-2xl border border-dashed border-white/10 p-4 text-sm text-muted-foreground">لا توجد توصيات مفتوحة أو معلقة تحتاج قرارًا الآن.</p> : <div className="grid gap-3 md:grid-cols-3">{attentionItems.slice(0, 3).map(item => { const copy = lifecycleCopy[item.status] ?? lifecycleCopy.WATCHLIST; return <Link key={item.public_ref} href={trackedRecommendationHref(item.public_ref)} className="rounded-2xl border border-amber-300/15 bg-white/[.025] p-4 transition hover:border-cyan-300/35"><div className="flex items-center justify-between gap-3"><span className="font-medium">{item.asset}</span><StatusPill value={item.status} /></div><p className="mt-3 text-xs leading-5 text-muted-foreground">{copy.detail}</p><span className="mt-3 inline-flex items-center text-xs text-cyan-300">عرض سجل الأحداث <ChevronLeft className="mr-1 h-3.5 w-3.5" /></span></Link>; })}</div>}</section>
     {model ? <>
       <div className="mt-6 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
