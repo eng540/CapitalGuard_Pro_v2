@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from .channel_audit_scope import PUBLIC_PREVIEW_SOURCE
 from .historical_signal_service import HistoricalSignalService
 
 
@@ -32,7 +33,7 @@ class ManifestValidationReport:
 
 
 class HistoricalManifestService:
-    SUPPORTED_SOURCE_KINDS = frozenset(HistoricalSignalService.SOURCE_CONFIDENCE)
+    SUPPORTED_SOURCE_KINDS = frozenset(HistoricalSignalService.SOURCE_CONFIDENCE) - {PUBLIC_PREVIEW_SOURCE}
 
     @staticmethod
     def _parse_timestamp(value: Any) -> datetime | None:

@@ -1,3 +1,4 @@
+import { ChannelAuditEntry } from "@/components/ChannelAuditEntry";
 import { ChannelAuditLinkCheck } from "@/components/ChannelAuditLinkCheck";
 import { WorkspaceReadState } from "@/components/WorkspaceReadState";
 import { withWorkspaceQuery } from "@/lib/workspace-navigation";
@@ -246,6 +247,9 @@ export default function Historical() {
 
   return <DashboardLayout><div dir="rtl" className="mx-auto min-w-0 max-w-[1380px]">
     <div className="mb-8"><p className="mb-2 text-xs font-semibold uppercase tracking-[.2em] text-violet-300">استقبال وتحليل ومراجعة</p><h1 className="text-3xl font-semibold">التدقيق التاريخي</h1><p className="mt-2 max-w-3xl text-sm leading-6 text-muted-foreground">ألصق رسالة أو ارفع ملفًا. تعرض الصفحة ما استلمه واستخرجه وما يحتاج إلى مراجعة، دون إنشاء توصية أو صفقة حية. استقبال الصور عبر Telegram.</p></div>
+
+    {account && historical.isFetchedAfterMount && !historical.isError && historical.data?.channel_audit_enabled === true
+      && <ChannelAuditEntry key={`channel-audit-${account}`} scopeKey={account} />}
 
     <ChannelAuditLinkCheck key={account} sourceUri={sourceUri} onReadDelivery={publicRef =>
       api.capitalguard.analyst.recommendationPublication.query({ publicRef, includeLinkEvidence: true, includePostAudit: true })} onUseAsSource={uri => {

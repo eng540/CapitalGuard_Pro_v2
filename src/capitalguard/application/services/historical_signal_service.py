@@ -21,6 +21,8 @@ from capitalguard.infrastructure.db.models import (
     HistoricalSignalEvent,
 )
 
+from .channel_audit_scope import PUBLIC_PREVIEW_BATCH_STATUS, PUBLIC_PREVIEW_SOURCE
+
 
 class HistoricalValidationReason(Enum):
     """Fixed labels safe for the Q9 operator log, without prices or input text."""
@@ -41,6 +43,7 @@ class HistoricalSignalValidationError(ValueError):
 
 class HistoricalSignalService:
     SOURCE_CONFIDENCE = {
+        PUBLIC_PREVIEW_SOURCE: Decimal("0.0000"),
         "LIVE_BOT_UPDATE": Decimal("1.0000"),
         "AUTHORIZED_USER_HISTORY": Decimal("0.9500"),
         "TELEGRAM_EXPORT": Decimal("0.9000"),
@@ -48,6 +51,7 @@ class HistoricalSignalService:
         "MANUAL_ADMIN_IMPORT": Decimal("0.4000"),
     }
     TRUST_TIER = {
+        PUBLIC_PREVIEW_SOURCE: "UNVERIFIED_HISTORY",
         "LIVE_BOT_UPDATE": "VERIFIED_LIVE",
         "AUTHORIZED_USER_HISTORY": "VERIFIED_HISTORY",
         "TELEGRAM_EXPORT": "VERIFIED_HISTORY",
@@ -119,7 +123,7 @@ class HistoricalSignalService:
             channel_catalog_id=channel_catalog_id,
             source_kind=source,
             requested_by_user_id=requested_by_user_id,
-            status="DRY_RUN",
+            status=PUBLIC_PREVIEW_BATCH_STATUS if source == PUBLIC_PREVIEW_SOURCE else "DRY_RUN",
             manifest_hash=hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
             total_records=len(manifest),
             metadata_json=metadata or {},
@@ -168,8 +172,15 @@ class HistoricalSignalService:
         ownership_proof_ref: str | None = None,
         metadata: dict[str, Any] | None = None,
         allow_ingested_batch: bool = False,
+        public_preview_receipt_id: int | None = None,
     ) -> HistoricalSignalEvidence:
         source = source_kind.strip().upper()
+        if source == PUBLIC_PREVIEW_SOURCE:
+            if (not batch_id or not public_preview_receipt_id or channel_catalog_id is not None
+                    or telegram_channel_id is not None or ownership_proof_type is not None or ownership_proof_ref is not None):
+                raise HistoricalSignalValidationError("Public preview requires isolated audit receipt evidence")
+        elif public_preview_receipt_id is not None:
+            raise HistoricalSignalValidationError("Public preview receipt is not valid for this source")
         if source not in self.SOURCE_CONFIDENCE:
             raise HistoricalSignalValidationError(f"Unsupported historical source kind: {source_kind}")
         if message_timestamp is None:
@@ -185,7 +196,8 @@ class HistoricalSignalService:
             # ingestion settles AFTER the batch flipped state. The caller must still prove owner-approval coverage
             # and an unchanged manifest from stored data; every other path keeps the strict VALIDATED requirement.
             status_ok = batch is not None and (
-                batch.status == "VALIDATED" or (allow_ingested_batch and batch.status == "EVIDENCE_INGESTED")
+                batch.status == PUBLIC_PREVIEW_BATCH_STATUS if source == PUBLIC_PREVIEW_SOURCE
+                else batch.status == "VALIDATED" or (allow_ingested_batch and batch.status == "EVIDENCE_INGESTED")
             )
             if not status_ok:
                 raise HistoricalSignalValidationError("Evidence import requires a VALIDATED batch")
@@ -200,6 +212,8 @@ class HistoricalSignalService:
             message_timestamp=timestamp,
             content_hash=content_hash,
         )
+        if source == PUBLIC_PREVIEW_SOURCE:
+            key = f"public-preview:batch:{batch_id}:receipt:{public_preview_receipt_id}:{content_hash}"
         existing = session.execute(
             select(HistoricalSignalEvidence).where(HistoricalSignalEvidence.dedup_key == key)
         ).scalar_one_or_none()

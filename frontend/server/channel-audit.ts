@@ -1,0 +1,65 @@
+import { z } from "zod";
+import { TRPCError } from "@trpc/server";
+import { analystProcedure, router } from "./_core/trpc";
+import { webResourceLimits, withRpcPermit } from "./_core/resource-limits";
+import { coreReadOnlyFetch } from "./core-adapter";
+
+const path = "/api/webapp/historical/channel-audit";
+const count = z.number().int().nonnegative();
+const id = z.number().int().positive();
+const priceSource = z.object({ name: z.string().min(1).nullable(), status: z.string().min(1), as_of: z.string().nullable() });
+const report = z.object({
+  observed: count, denominator: count, excluded: count, non_auditable: count, fully_replayed: count, pending: count,
+  coverage: z.object({ numerator: count, denominator: count }),
+  exclusion_reasons: z.record(z.string(), count), non_auditable_reasons: z.record(z.string(), count),
+  sample_outcomes: z.record(z.string(), count).nullable(),
+}).refine(r => r.excluded + r.denominator === r.observed && r.non_auditable + r.fully_replayed + r.pending === r.denominator
+  && r.coverage.numerator === r.fully_replayed && r.coverage.denominator === r.denominator);
+const publicAudit = z.object({
+  id, link: z.string().regex(/^https:\/\/t\.me\/[a-z][a-z0-9_]{3,31}$/), kind: z.literal("PUBLIC_CHANNEL_PREVIEW"),
+  phase: z.enum(["QUEUED", "READING", "PROCESSING", "FINISHED", "SOURCE_INCOMPLETE", "INTERRUPTED"]),
+  failure: z.string().nullable().optional(), pages: count, max_pages: id, max_posts: id, observed: count,
+  observed_at: z.string().nullable(), scope_start: z.string().nullable(), scope_end: z.string().nullable(),
+  limit_reached: z.boolean(), scope_complete: z.boolean(), window_hours: id, min_sample: id,
+  min_coverage_percent: count.max(100), report, price_sources: z.array(priceSource),
+}).refine(a => a.report.sample_outcomes === null || (a.scope_complete && a.phase === "FINISHED" && a.report.pending === 0 &&
+  a.report.fully_replayed >= a.min_sample && a.report.fully_replayed * 100 >= a.min_coverage_percent * a.report.denominator));
+const forwardAudit = z.object({ kind: z.literal("PROVEN_TELEGRAM_FORWARD"), published_at: z.string(),
+  scope_start: z.string().nullable(), scope_end: z.string().nullable(), report, price_sources: z.array(priceSource),
+}).refine(a => a.report.observed === 1 && a.report.sample_outcomes === null);
+const forwards = z.object({ forwards: z.array(z.object({ id, published_at: z.string() })) });
+const scopeKey = z.string().max(200);
+
+export type PublicChannelAudit = z.infer<typeof publicAudit>;
+export type ForwardChannelAudit = z.infer<typeof forwardAudit>;
+
+export function makeChannelAuditRouter(actorFromSession: (openId: string) => number) {
+  function read(actor: number, address: string, params: Record<string, string> = {}) {
+    const query = new URLSearchParams({ actor_telegram_id: String(actor), ...params });
+    return coreReadOnlyFetch(`${path}${address}?${query}`, { cache: "no-store" });
+  }
+  return router({
+    start: analystProcedure.input(z.strictObject({ link: z.string().trim().min(1).max(250) })).mutation(({ ctx, input }) =>
+      withRpcPermit(ctx.limits ?? webResourceLimits, "intake", ctx.user.openId, ctx.res, async () => {
+        try {
+          const data = await coreReadOnlyFetch(`${path}/public`, { method: "POST", cache: "no-store",
+            headers: { "Content-Type": "application/json" }, body: JSON.stringify({
+              actor_telegram_id: actorFromSession(ctx.user.openId), link: input.link,
+            }) });
+          return z.object({ id }).parse(data);
+        } catch (error) {
+          const code = (error as { code?: string } | null)?.code;
+          if (code === "CHANNEL_AUDIT_BUSY") throw new TRPCError({ code: "TOO_MANY_REQUESTS", message: "هناك تدقيق جارٍ أو بدأ تدقيق مؤخراً. تحقق من آخر نتيجة قبل المحاولة مجدداً." });
+          if (code === "CHANNEL_AUDIT_PUBLIC_LINK_REQUIRED") throw new TRPCError({ code: "BAD_REQUEST", message: "ألصق رابط صفحة قناة عامة على Telegram، وليس رابط منشور أو دعوة." });
+          throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "تعذر تأكيد بدء التدقيق. تحقق من آخر نتيجة محفوظة قبل الإرسال مجدداً." });
+        }
+      })),
+    publicStatus: analystProcedure.input(z.strictObject({ scopeKey, auditId: id.optional() })).query(async ({ ctx, input }) =>
+      z.object({ audit: publicAudit.nullable() }).parse(await read(actorFromSession(ctx.user.openId), "/public",
+        input.auditId ? { audit_id: String(input.auditId) } : {}))),
+    forwardList: analystProcedure.input(z.strictObject({ scopeKey })).query(async ({ctx}) =>
+      forwards.parse(await read(actorFromSession(ctx.user.openId), "/forward"))),
+    forwardStatus: analystProcedure.input(z.strictObject({ scopeKey, receiptId: id })).query(async ({ctx, input}) =>
+      z.object({ forward: forwardAudit }).parse(await read(actorFromSession(ctx.user.openId), "/forward", { receipt_id: String(input.receiptId) }))),
+  });
+}

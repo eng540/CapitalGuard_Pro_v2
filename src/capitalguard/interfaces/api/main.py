@@ -37,6 +37,7 @@ from capitalguard.interfaces.telegram.owner_web_app_menu import (
 from capitalguard.interfaces.telegram.handler_flow import safe_update_error_handler, track_private_events_dispatch
 from capitalguard.interfaces.api.routers import auth as auth_router
 from capitalguard.interfaces.api.routers import webapp as webapp_router
+from capitalguard.interfaces.api.routers import channel_audit as channel_audit_router
 from capitalguard.interfaces.api.routers import public_evidence
 from capitalguard.interfaces.api.routers import v1 as v1_router
 from capitalguard.interfaces.api.metrics import router as metrics_router
@@ -833,6 +834,7 @@ def health_check():
 # ✅ WEBAPP SUPPORT: Include WebApp router
 app.include_router(auth_router.router)
 app.include_router(webapp_router.router)
+app.include_router(channel_audit_router.router)
 app.include_router(public_evidence.router)
 from capitalguard.interfaces.api.routers import preview_values as preview_values_router
 app.include_router(preview_values_router.router)
