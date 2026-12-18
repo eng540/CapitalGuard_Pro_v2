@@ -185,6 +185,7 @@ export default function AnalystWorkspace() {
   );
 
   const availableChannels = channels.data ?? [];
+  // Suggestions are a shortcut, not a replacement for the draft or a venue check.
   const assetSuggestions = assets.data?.map(item => item.symbol) ?? [];
   const [, tickQuoteClock] = useState(0);
   const priceView = analystVenueView(price.data, symbol, market, price.dataUpdatedAt, Date.now());
@@ -224,7 +225,6 @@ export default function AnalystWorkspace() {
       setSelectedChannelIds(ids);
     }
   }, [channels.data, preferencesKey]);
-  useEffect(() => { if (assets.data?.length && !assets.data.some(item => item.symbol === symbol)) setAsset(assets.data[0].symbol); }, [assets.data, symbol]);
 
   const updateTarget = (index: number, key: keyof Target, value: string) => setTargets(items => items.map((item, itemIndex) => itemIndex === index ? { ...item, [key]: value } : item));
   const slippageValid = validSlippagePct(slippage.trim());
