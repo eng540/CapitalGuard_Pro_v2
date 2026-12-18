@@ -58,6 +58,7 @@ describe("UserTrade close surface", () => {
   afterEach(cleanup);
 
   beforeEach(() => {
+    window.history.replaceState(null, "", "/recommendations");
     mutate.mockReset();
     cancelMutate.mockReset();
     partialMutate.mockReset();
@@ -116,6 +117,7 @@ describe("UserTrade close surface", () => {
     expect(screen.getByText("جارٍ تحميل تفاصيل السجل المطلوب…")).toBeTruthy();
     expect(screen.queryByText("وقف الخسارة الحالي")).toBeNull();
     expect(screen.queryByText("طلب إغلاق يدوي كامل")).toBeNull();
+    expect(screen.queryByText(copy.heading)).toBeNull();
   });
 
   it("shows saved prices only from the authorized detail response", () => {
