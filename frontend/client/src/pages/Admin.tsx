@@ -44,6 +44,14 @@ export default function Admin() {
     && Array.isArray(operationsFeed.events) ? operationsFeed : undefined;
   const r5 = trpc.capitalguard.admin.r5Readiness.useQuery(undefined, adminReadOptions);
   const historicalQuality = trpc.capitalguard.admin.historicalTrustQuality.useQuery(undefined, adminReadOptions);
+  const qualityReport = historicalQuality.data;
+  const quality = qualityReport?.quality;
+  const verifiedQuality = !historicalQuality.isError && historicalQuality.fetchStatus !== "paused"
+    && (qualityReport?.status === "HOLD" || qualityReport?.status === "EVIDENCE_READY") && quality
+    && [quality.total_signals, quality.reviewed_attributions, quality.excluded_signals, quality.verified_replay_events,
+      quality.market_evidence_artifacts, quality.pending_attributions].every(value => Number.isSafeInteger(value) && value >= 0)
+    && Number.isFinite(quality.replay_coverage_percent) && quality.replay_coverage_percent >= 0 && quality.replay_coverage_percent <= 100
+    ? qualityReport : undefined;
   const historicalReadiness = trpc.capitalguard.admin.historicalTrustReadiness.useQuery(undefined, adminReadOptions);
   const inspector = trpc.capitalguard.historicalIntakeDetail.useQuery({ batchId: inspectedBatchId ?? 1 }, { enabled: inspectedBatchId !== null, staleTime: 10_000 });
   const inspectorReport = trpc.capitalguard.historicalIntakeReport.useQuery({ batchId: inspectedBatchId ?? 1 }, { enabled: inspectedBatchId !== null, staleTime: 10_000 });
@@ -141,7 +149,29 @@ export default function Admin() {
       </>}
     </section>
     <section className="mt-6 grid gap-4 lg:grid-cols-3"><Rule title="دور المدير" detail="تعتمد الدفعات عبر جلسة Telegram للمالك، ثم يعيد Core فحص هوية المالك ومفتاح الخدمة."/><Rule title="Evidence Ingestion" detail="يبدأ بعد Owner Review؛ يستخدم مفتاح idempotency وسجل تدقيق ولا يحول السجل إلى توصية حية."/><Rule title="حماية السمعة" detail="Financial Mismatch وTimeline Conflict لا يصبحان ranking-eligible تلقائيًا."/></section>
-    <section id="quality" className="mt-6 scroll-mt-6 rounded-3xl border border-cyan-400/20 bg-cyan-400/[.035] p-5"><SectionTitle eyebrow="Historical Trust Quality" title="جودة دليل الثقة التاريخية" action={<StatusPill value={historicalQuality.data?.status ?? "HOLD"}/>}/>{historicalQuality.isLoading ? <p className="py-4 text-sm text-muted-foreground">جارٍ تدقيق جودة العينة ودليل السوق من Core…</p> : historicalQuality.isError ? <p className="rounded-2xl border border-rose-400/20 bg-rose-400/5 p-4 text-sm text-rose-100">تعذر جلب تقرير الجودة. لا يعني ذلك أن العينة صالحة أو أن التصنيف مسموح.</p> : <><p className="text-sm text-cyan-100">لا يُعرض هنا أداء تسويقي؛ هذه قراءة تشغيلية لحجم العينة والإسناد ودليل إعادة البناء فقط.</p><div className="mt-4 grid gap-3 md:grid-cols-4"><KpiCard label="إجمالي السجلات" value={String(historicalQuality.data?.quality.total_signals ?? 0)} icon={<DatabaseZap className="h-4 w-4"/>} tone="cyan"/><KpiCard label="تغطية OHLCV" value={`${historicalQuality.data?.quality.replay_coverage_percent ?? 0}%`} icon={<BadgeCheck className="h-4 w-4"/>} tone="violet"/><KpiCard label="إسنادات مراجعَة" value={String(historicalQuality.data?.quality.reviewed_attributions ?? 0)} icon={<ShieldCheck className="h-4 w-4"/>} tone="emerald"/><KpiCard label="مستبعد من الترتيب" value={String(historicalQuality.data?.quality.excluded_signals ?? 0)} icon={<UsersRound className="h-4 w-4"/>} tone="amber"/></div><div className="mt-4 flex flex-wrap gap-2"><StatusPill value={`REPLAY ${historicalQuality.data?.quality.verified_replay_events ?? 0}`}/><StatusPill value={`ARTIFACTS ${historicalQuality.data?.quality.market_evidence_artifacts ?? 0}`}/><StatusPill value={`PENDING ATTRIBUTION ${historicalQuality.data?.quality.pending_attributions ?? 0}`}/><StatusPill value={historicalQuality.data?.commercial_enabled ? "COMMERCIAL_ENABLED" : "NONCOMMERCIAL"}/></div></>}</section>
+    <section id="quality" className="mt-6 scroll-mt-6 rounded-3xl border border-cyan-400/20 bg-cyan-400/[.035] p-5">
+      <SectionTitle eyebrow="التدقيق التاريخي" title="جودة دليل الثقة التاريخية" />
+      {!verifiedQuality ? (
+        historicalQuality.isLoading || historicalQuality.isFetching
+          ? <WorkspaceReadState state="loading" message="جارٍ تحميل تقرير جودة الدليل التاريخي…" />
+          : <WorkspaceReadState state="failure" message="تعذّر تحميل تقرير جودة الدليل التاريخي. لا يمكن معرفة حالة الدليل من هذه القراءة."
+              onRetry={historicalQuality.fetchStatus === "idle" ? () => { void historicalQuality.refetch({cancelRefetch:false}); } : undefined} />
+      ) : <>
+        <p className="text-sm font-medium text-cyan-100">{verifiedQuality.status === "EVIDENCE_READY" ? "توجد إشارات مؤهلة في تقرير الجودة" : "لا إشارات مؤهلة في تقرير الجودة"}</p>
+        <p className="mt-2 text-sm text-muted-foreground">قراءة تشغيلية غير تجارية. وجود دليل سوق لا يعني اكتمال الشموع أو السماح بالتصنيف العام.</p>
+        <div className="mt-4 grid gap-3 md:grid-cols-4">
+          <KpiCard label="إجمالي السجلات" value={String(verifiedQuality.quality.total_signals)} icon={<DatabaseZap className="h-4 w-4"/>} tone="cyan"/>
+          <KpiCard label="نسبة الإشارات التي لها دليل سوق" value={verifiedQuality.quality.total_signals === 0 ? "لا عينة" : `${verifiedQuality.quality.replay_coverage_percent}%`} icon={<BadgeCheck className="h-4 w-4"/>} tone="violet"/>
+          <KpiCard label="إسنادات مراجعَة" value={String(verifiedQuality.quality.reviewed_attributions)} icon={<ShieldCheck className="h-4 w-4"/>} tone="emerald"/>
+          <KpiCard label="مستبعد من الترتيب" value={String(verifiedQuality.quality.excluded_signals)} icon={<UsersRound className="h-4 w-4"/>} tone="amber"/>
+        </div>
+        <dl className="mt-4 flex flex-wrap gap-3 text-sm text-muted-foreground">
+          <div><dt className="inline">أحداث محاكاة موثقة: </dt><dd className="inline">{verifiedQuality.quality.verified_replay_events}</dd></div>
+          <div><dt className="inline">أدلة سوق مسجّلة: </dt><dd className="inline">{verifiedQuality.quality.market_evidence_artifacts}</dd></div>
+          <div><dt className="inline">إسنادات بانتظار المراجعة: </dt><dd className="inline">{verifiedQuality.quality.pending_attributions}</dd></div>
+        </dl>
+      </>}
+    </section>
     <section className="mt-6 rounded-3xl border border-violet-400/20 bg-violet-400/[.035] p-5"><SectionTitle eyebrow="Historical Public Ranking Gate" title="بوابة اعتماد الثقة التاريخية" action={<StatusPill value={historicalReadiness.data?.status ?? "HOLD"}/>}/>{historicalReadiness.isLoading ? <p className="py-4 text-sm text-muted-foreground">جارٍ فحص بوابة اعتماد التصنيف التاريخي…</p> : historicalReadiness.isError ? <p className="rounded-2xl border border-rose-400/20 bg-rose-400/5 p-4 text-sm text-rose-100">تعذر فحص البوابة؛ يظل التصنيف العام في HOLD ولا يمكن تفسير الخطأ كموافقة.</p> : <><p className="text-sm text-violet-100">هذه البوابة لا تفعّل تجارة أو Copy Trading. التصنيف العام يبقى موقوفاً حتى اكتمال العينة والتغطية ومراجعة الإسناد وقرار التشغيل الصريح.</p><div className="mt-4 grid gap-3 md:grid-cols-4"><KpiCard label="حجم العينة" value={String(historicalReadiness.data?.snapshot.sample_size ?? 0)} icon={<DatabaseZap className="h-4 w-4"/>} tone="violet"/><KpiCard label="تغطية replay" value={`${historicalReadiness.data?.snapshot.replay_coverage_percent ?? 0}%`} icon={<BadgeCheck className="h-4 w-4"/>} tone="cyan"/><KpiCard label="إسنادات مراجعة" value={String(historicalReadiness.data?.snapshot.reviewed_attributions ?? 0)} icon={<ShieldCheck className="h-4 w-4"/>} tone="emerald"/><KpiCard label="مراجعات معلقة" value={String(historicalReadiness.data?.snapshot.pending_attributions ?? 0)} icon={<UsersRound className="h-4 w-4"/>} tone="amber"/></div><div className="mt-4 flex flex-wrap gap-2">{historicalReadiness.data?.reasons.map(reason => <StatusPill key={reason} value={reason}/>)}</div></>}</section>
     <AlertDialog open={decision !== null} onOpenChange={open => { if (!open) setDecision(null); }}>
       {decision && <AlertDialogContent dir="rtl" className="max-h-[85vh] overflow-y-auto text-right">
