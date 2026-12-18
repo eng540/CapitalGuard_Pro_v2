@@ -73,6 +73,28 @@ describe("UserTrade close surface", () => {
     detailState = { isLoading: false, isError: false, data: { as_of: "2026-08-22T12:00:00Z", schema_version: "2026-08-22.1", item: activeItem }, refetch: vi.fn() };
   });
 
+  it("describes the loaded window without changing its count or treating a local miss as an account-wide empty", () => {
+    const { rerender } = render(<Recommendations/>);
+    const heading = screen.getByText("السجلات المعروضة هنا");
+    expect(heading.nextElementSibling?.textContent).toBe("1");
+    expect(screen.queryByText("كل السجلات")).toBeNull();
+    expect(screen.getByText("يقتصر العدّ والبحث والتصفية على أحدث السجلات المعروضة هنا. قد توجد سجلات أقدم غير معروضة.")).toBeTruthy();
+    fireEvent.change(screen.getByRole("textbox", {name:"بحث"}), {target:{value:"NOT-LOADED"}});
+    expect(screen.getByRole("status").textContent).toBe("لا توجد سجلات معروضة هنا تطابق البحث أو التصفية.");
+    expect(heading.nextElementSibling?.textContent).toBe("1");
+    expect(screen.queryByRole("article")).toBeNull();
+    fireEvent.change(screen.getByRole("textbox", {name:"بحث"}), {target:{value:""}});
+    fireEvent.click(screen.getByRole("tab", {name:"ملغاة"}));
+    expect(screen.getByRole("status").textContent).toBe("لا توجد سجلات معروضة هنا تطابق البحث أو التصفية.");
+    expect(heading.nextElementSibling?.textContent).toBe("1");
+    recommendationState = {...recommendationState, data:{items:[]}};
+    rerender(<Recommendations/>);
+    expect(screen.getByRole("status").textContent).toBe("لا توجد سجلات متتبعة في هذه القراءة.");
+    expect(heading.nextElementSibling?.textContent).toBe("0");
+    expect(detailRead.mock.calls.some(([,opts]) => opts.enabled)).toBe(false);
+    for (const action of [mutate, cancelMutate, partialMutate, breakevenMutate, entryUpdateMutate]) expect(action).not.toHaveBeenCalled();
+  });
+
   it("filters cancelled records separately from closed ones without clearing search or opening a write", () => {
     const sameAsset = {...activeItem, asset:"BTCUSDT"};
     const cancelled = {...sameAsset, status:"CANCELLED", public_ref:"USR-000012/T-0010",display_ref:"USR-000012/T-0010"};
