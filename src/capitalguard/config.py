@@ -47,6 +47,8 @@ class Settings(BaseSettings):
 
     # API / Security
     API_KEY: str | None = None
+    # Incident containment: keep off until external launch identity is bound at the authoring boundary.
+    WEB_RECOMMENDATION_CREATION_ENABLED: bool = False
     # Dedicated, diagnostics-only credential for /internal/alert-diagnostics (unset = route returns 503). Never reuse API_KEY.
     ALERT_DIAG_KEY: str | None = None
     ENABLE_LOCAL_AUTH: bool = False

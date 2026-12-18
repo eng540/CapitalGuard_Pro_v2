@@ -760,9 +760,20 @@ def _submitted_web_targets(raw: str):
         raise RecommendationValidationError(str(exc)) from None
 
 
+def require_web_recommendation_creation() -> None:
+    """Fail closed at the shared HTTP boundary; Telegram bot confirmation does not use it."""
+    if not settings.WEB_RECOMMENDATION_CREATION_ENABLED:
+        raise HTTPException(
+            status_code=503,
+            detail="إنشاء التوصيات من الويب متوقف مؤقتاً لحماية هوية الحساب. لم تُحفظ أو تُنشر توصية من هذا الطلب.",
+            headers={"Cache-Control": "no-store"},
+        )
+
+
 @router.post("/recommendations/preview")
 async def preview_recommendation_webapp(payload: WebAppSignal, request: Request):
     """Validate an analyst recommendation without persisting any financial record."""
+    require_web_recommendation_creation()
     try:
         actor_telegram_id = resolve_webapp_actor(payload, request)
         service = request.app.state.services.get("creation_service") if request.app.state.services else None
@@ -811,6 +822,7 @@ def read_recommendation_attempt(payload: RecommendationAttemptRequest, request: 
 @router.post("/recommendations/confirm")
 async def confirm_recommendation_webapp(payload: AnalystRecommendationConfirm, request: Request):
     """Persist one already-reviewed recommendation through the idempotent Core command boundary."""
+    require_web_recommendation_creation()
     try:
         actor_telegram_id = resolve_webapp_actor(payload, request)
         if not payload.preview_token:

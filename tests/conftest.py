@@ -11,6 +11,8 @@ from unittest.mock import MagicMock, AsyncMock
 os.environ["DATABASE_URL"] = "sqlite:///./test.db"
 os.environ["TELEGRAM_BOT_TOKEN"] = "123:fake_token"
 os.environ["ENV"] = "test"
+# Pre-existing authoring contract tests exercise the explicitly enabled, isolated mode.
+os.environ.setdefault("WEB_RECOMMENDATION_CREATION_ENABLED", "true")
 # Legacy candidate-row fixtures predate the one-reading rule; tests of the rule itself set this to "1" (owner 59622091).
 os.environ.setdefault("HISTORICAL_REQUIRE_AI_READING", "0")
 # Test fixtures run on databases that may predate the provider-throttle migration. The opt-out
