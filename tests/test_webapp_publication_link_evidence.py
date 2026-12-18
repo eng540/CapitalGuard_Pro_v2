@@ -118,3 +118,39 @@ def test_post_audit_discloses_only_coherent_pairs_and_scoped_material_edit_facts
     with pytest.raises(HTTPException) as failure:
         get(rec.public_ref, stranger.telegram_user_id, request, include_link_evidence=True, include_post_audit=True)
     assert failure.value.status_code == 404
+
+
+@pytest.mark.parametrize('case', ['duplicate_sent', 'undated_competitor', 'duplicate_saved'])
+def test_ambiguous_receipts_do_not_produce_a_positive_pasted_link_verdict(db_session, monkeypatch, case):
+    analyst = UserRepository(db_session).find_or_create(telegram_id=818190, is_active=True, user_type=UserType.ANALYST)
+    rec = _recommendation(db_session)
+    rec.analyst_id, rec.public_ref = analyst.id, 'REC-CONFLICT'
+    target, clear = -10012345, -10045678
+    now = datetime.now(timezone.utc)
+    for channel_id in (target, clear):
+        db_session.add(PublishedMessage(recommendation_id=rec.id, telegram_channel_id=channel_id, telegram_message_id=25))
+        db_session.add(PublicationDelivery(recommendation_id=rec.id, telegram_channel_id=channel_id,
+            operation='CREATE', status='SENT', sent_at=now, telegram_message_id=25, idempotency_key=f'fixture:{channel_id}'))
+    if case == 'duplicate_saved':
+        db_session.add(PublishedMessage(recommendation_id=rec.id, telegram_channel_id=target, telegram_message_id=25))
+    else:
+        duplicate = case == 'duplicate_sent'
+        db_session.add(PublicationDelivery(recommendation_id=rec.id, telegram_channel_id=target,
+            operation='CREATE', status='SENT', sent_at=now if duplicate else None,
+            telegram_message_id=25 if duplicate else 26, idempotency_key='conflicting-receipt'))
+    db_session.add(PublicationDelivery(recommendation_id=rec.id, telegram_channel_id=analyst.telegram_user_id,
+        operation='POST_EDIT_ALERT', idempotency_key=f'fixture:event:post-edit:{target}:25:1797500001:{"a" * 64}',
+        payload_json={'text':'private fixture text'}))
+    db_session.flush()
+    before = db_session.query(PublicationDelivery).count(), db_session.query(PublishedMessage).count()
+    monkeypatch.setattr(webapp, 'require_core_service_key', lambda _: None)
+    monkeypatch.setattr(webapp, 'session_scope', lambda: nullcontext(db_session))
+    get = unwrap(webapp.get_analyst_recommendation_publication)
+    request = SimpleNamespace(headers={})
+    response = get(rec.public_ref, analyst.telegram_user_id, request, include_link_evidence=True, include_post_audit=True)
+    assert response['publication']['link_evidence'] == {
+        'matched':[{'channel_id':str(clear), 'message_id':'25'}], 'conflicting_channel_ids':[str(target)],
+        'post_audit':{'edited':[], 'complete':False},
+    }
+    assert 'private fixture text' not in str(response)
+    assert (db_session.query(PublicationDelivery).count(), db_session.query(PublishedMessage).count()) == before

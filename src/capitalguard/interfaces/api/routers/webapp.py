@@ -637,19 +637,26 @@ def get_analyst_recommendation_publication(public_ref: str, actor_telegram_id: i
                 select(PublishedMessage.telegram_channel_id, PublishedMessage.telegram_message_id)
                 .where(PublishedMessage.recommendation_id == recommendation.id)
             ):
-                saved_by_channel.setdefault(channel_id, set()).add(message_id)
+                saved_by_channel.setdefault(channel_id, []).append(message_id)
             sent_by_channel = {}
             for delivery in deliveries:
-                if delivery.status == "SENT" and delivery.sent_at and (delivery.telegram_message_id or 0) > 0:
-                    sent_by_channel.setdefault(delivery.telegram_channel_id, set()).add(delivery.telegram_message_id)
+                if delivery.status == "SENT":
+                    sent_by_channel.setdefault(delivery.telegram_channel_id, []).append(delivery)
             matched = []
             conflicts = []
-            for channel_id, sent_ids in sorted(sent_by_channel.items()):
+            for channel_id, sent_rows in sorted(sent_by_channel.items()):
                 saved_ids = saved_by_channel.get(channel_id)
                 if not saved_ids:
                     continue
-                if len(sent_ids) == 1 and sent_ids == saved_ids:
-                    matched.append({"channel_id": str(channel_id), "message_id": str(next(iter(sent_ids)))})
+                # Row identity matters even when two receipts name the same message.
+                if len(sent_rows) != 1 or len(saved_ids) != 1:
+                    conflicts.append(str(channel_id))
+                    continue
+                receipt = sent_rows[0]
+                if not receipt.sent_at or (receipt.telegram_message_id or 0) <= 0:
+                    continue
+                if receipt.telegram_message_id == saved_ids[0]:
+                    matched.append({"channel_id": str(channel_id), "message_id": str(saved_ids[0])})
                 else:
                     conflicts.append(str(channel_id))
             link_evidence = {"matched": matched, "conflicting_channel_ids": conflicts}
