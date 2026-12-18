@@ -148,3 +148,31 @@ it("keeps the selected dossier scope on retry and withholds any mismatched repor
   expect(readDossier.mock.calls).toEqual([[input],[input],[input],[input]]);
   expect(route.history).toEqual(["/analysts/AN-1?market=Futures&days=90"]);
 });
+
+
+it.each([
+  {where:"proof", fields:{state:"ACTIVE",created_at:null,remaining_pct:null,result_pct:null}, visible:["وقت الإنشاء: غير متاح","الحصة المتبقية من الحجم الأصلي: غير متاحة"], hidden:["0%"]},
+  {where:"dossier", fields:{state:"ACTIVE",created_at:"2026-02-30T05:00:00Z",remaining_pct:"101",result_pct:"25"}, visible:["وقت الإنشاء: غير متاح","الحصة المتبقية من الحجم الأصلي: غير متاحة","لا عائد سعري كلي مقاس: النتيجة غير متاحة."], hidden:["101%","25%","2026-02-30T05:00:00Z"]},
+  {where:"proof", fields:{state:"ACTIVE",created_at:"2026-12-17T05:00:00Z",remaining_pct:"0.00",result_pct:null}, visible:["وقت الإنشاء: 2026-12-17T05:00:00Z","الحصة المتبقية من الحجم الأصلي: 0.00%"], hidden:[]},
+  {where:"proof", fields:{state:"CLOSED",created_at:"2026-12-17T05:00:00Z",remaining_pct:null,result_pct:"garbage"}, visible:["لا عائد سعري كلي مقاس: النتيجة غير متاحة."], hidden:["garbage%","الحصة المتبقية من الحجم الأصلي"]},
+  {where:"dossier", fields:{state:"CLOSED",created_at:"2026-12-17T05:00:00.123456+00:00",remaining_pct:null,result_pct:"-1.200",basis:"WEIGHTED_EXITS"}, visible:["-1.200%","خروجات موزونة","وقت الإنشاء: 2026-12-17T05:00:00.123456+00:00"], hidden:[]},
+  {where:"proof", fields:{state:"CLOSED",created_at:"2026-12-17T05:00:00Z",remaining_pct:null,result_pct:"0.00",basis:"WEIGHTED_EXITS"}, visible:["عائد سعري لتوصية مغلقة مقاسة واحدة: 0.00%","خروجات موزونة"], hidden:["لا عائد سعري كلي مقاس"]},
+])("keeps the row evidence honest in the authorized $where view ($fields.state/$fields.result_pct)", async ({where, fields, visible, hidden}) => {
+  const client = new QueryClient({defaultOptions:{queries:{retry:false}}});
+  const fixture = response("EVIDENCE-FIXTURE-ASSET");
+  const row = {...fixture.report.recommendations[0], ...fields};
+  const dossier = where === "dossier";
+  const report = {...fixture.report, scope:{...fixture.report.scope,days:dossier ? 90 : null}, recommendations:[row]};
+  const route = memoryLocation({path:dossier ? "/analysts/AN-1?market=Futures&days=90" : "/analysts/AN-1/proof/REC-EXACT?market=Futures"});
+  if (dossier) readDossier.mockResolvedValue({authorization:{accountId:71,code:"AN-1",market:"Futures",days:90},report});
+  else revalidate.mockResolvedValue({...fixture,report});
+  render(<QueryClientProvider client={client}><Router hook={route.hook} searchHook={route.searchHook}>
+    {dossier ? <Route path="/analysts/:code"><AnalystDossier/></Route>
+      : <Route path="/analysts/:code/proof/:ref"><AnalystProof/></Route>}
+  </Router></QueryClientProvider>);
+  const content = (await screen.findByText("EVIDENCE-FIXTURE-ASSET")).parentElement?.parentElement?.textContent;
+  for (const value of visible) expect(content).toContain(value);
+  for (const value of hidden) expect(content).not.toContain(value);
+  expect(dossier ? readDossier : revalidate).toHaveBeenCalledTimes(1);
+  expect(dossier ? revalidate : readDossier).not.toHaveBeenCalled();
+});

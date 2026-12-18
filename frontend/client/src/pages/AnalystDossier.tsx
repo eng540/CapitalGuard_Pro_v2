@@ -9,12 +9,27 @@ import { Link, useLocation, useParams, useSearch } from "wouter";
 import React, { useEffect, useRef } from "react";
 import type { DossierRecommendation } from "../../../server/core-adapter";
 
+function recordedTime(value: unknown) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value) || !Number.isFinite(Date.parse(value))) return null;
+  const day = value.slice(0, 10);
+  return new Date(`${day}T00:00:00Z`).toISOString().startsWith(day) ? value : null;
+}
+
+function recordedPercent(value: unknown) {
+  return typeof value === "string" && /^[+-]?\d+(?:\.\d+)?$/.test(value) && Number.isFinite(Number(value)) ? value : null;
+}
+
 function Recommendation({ row }: { row: DossierRecommendation }) {
+  const created = recordedTime(row.created_at);
+  const remaining = recordedPercent(row.remaining_pct);
+  const validRemaining = remaining !== null && Number(remaining) >= 0 && Number(remaining) <= 100;
+  const measuredReturn = row.state === "CLOSED" ? recordedPercent(row.result_pct) : null;
   return <div className="space-y-2 text-sm">
     <p><bdi>{row.asset}</bdi> · {row.side === "LONG" ? "شراء" : row.side === "SHORT" ? "بيع" : "اتجاه غير معروف"} · {analystMetricLabel(row.state)}</p>
-    <p className="text-muted-foreground">وقت الإنشاء: <bdi>{row.created_at}</bdi></p>
-    {row.remaining_pct != null ? <p>الحصة المتبقية المسجلة: <bdi>{row.remaining_pct}%</bdi></p> : null}
-    {row.result_pct == null ? <p>لا عائد سعري كلي مقاس: {analystMetricLabel(row.unavailable_reason)}.</p> : <p>عائد سعري لتوصية مغلقة مقاسة واحدة: <bdi>{row.result_pct}%</bdi> · الأساس: {analystMetricLabel(row.basis)}</p>}
+    <p className="text-muted-foreground">وقت الإنشاء: <bdi>{created ?? "غير متاح"}</bdi></p>
+    {row.state === "ACTIVE" ? <p>الحصة المتبقية من الحجم الأصلي: <bdi>{validRemaining ? `${remaining}%` : "غير متاحة"}</bdi></p> : null}
+    {measuredReturn !== null ? <p>عائد سعري لتوصية مغلقة مقاسة واحدة: <bdi>{measuredReturn}%</bdi> · الأساس: {analystMetricLabel(row.basis)}</p>
+      : <p>لا عائد سعري كلي مقاس: {row.result_pct == null ? analystMetricLabel(row.unavailable_reason) : "النتيجة غير متاحة"}.</p>}
   </div>;
 }
 
