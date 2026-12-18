@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 import logging
 import os
 
-from sqlalchemy import select, text
+from sqlalchemy import or_, select, text
 
 from capitalguard.infrastructure.db.models import (
     HistoricalForwardReceipt, HistoricalImportBatch, HistoricalMessageRevision,
@@ -35,8 +35,8 @@ from .historical_web_intake_service import HistoricalWebIntakeService
 _LOG = logging.getLogger(__name__)
 _WINDOW = timedelta(hours=24)
 _COOLDOWN = timedelta(minutes=10)
-_MAX_JOB_AGE = timedelta(minutes=20)
-_ACTIVE = frozenset({"QUEUED", "READING", "PROCESSING"})
+_JOB_TIME_BUDGET = timedelta(minutes=20)
+_TERMINAL = ("FINISHED", "SOURCE_INCOMPLETE", "INTERRUPTED")
 
 
 class ChannelAuditBusy(ValueError):
@@ -118,19 +118,29 @@ def reserve_public_audit(session, *, actor_id: int, source: PublicChannelSource)
         if not session.scalar(text("SELECT pg_try_advisory_xact_lock(1769402119)")):
             raise ChannelAuditBusy("CHANNEL_AUDIT_BUSY")
     session.scalar(select(User.id).where(User.id == actor_id).with_for_update())
-    recent = list(session.scalars(select(HistoricalImportBatch).where(
+    # The durable phase, not the age of a reservation, owns a slot. A worker
+    # may still be inside a market read or a thread after the processing budget.
+    # Release only after a terminal phase is persisted; absent proof, fail closed.
+    phase = HistoricalImportBatch.metadata_json["channel_audit"]["phase"].as_string()
+    active_actors = list(session.scalars(select(HistoricalImportBatch.requested_by_user_id).where(
         HistoricalImportBatch.source_kind == PUBLIC_PREVIEW_SOURCE,
-        HistoricalImportBatch.created_at >= now - _MAX_JOB_AGE,
-    )))
-    active = [row for row in recent if _meta(row).get("phase") in _ACTIVE]
-    if len(active) >= 2 or any(row.requested_by_user_id == actor_id and (
-            _meta(row).get("phase") in _ACTIVE or _utc(row.created_at) > now - _COOLDOWN) for row in recent):
+        or_(phase.is_(None), phase.not_in(_TERMINAL)),
+    ).limit(2)))
+    if len(active_actors) >= 2 or actor_id in active_actors:
         raise ChannelAuditBusy("CHANNEL_AUDIT_BUSY")
-    batch = HistoricalSignalService().create_import_batch(
-        session, source_kind=PUBLIC_PREVIEW_SOURCE, manifest=[], requested_by_user_id=actor_id)
-    _set_meta(batch, phase="QUEUED", link=source.canonical_url, observed_at=None, pages=0,
-              observed=0, scope_start=None, scope_end=None, limit_reached=False, scope_complete=False)
-    return batch
+    recent = session.scalar(select(HistoricalImportBatch.id).where(
+        HistoricalImportBatch.source_kind == PUBLIC_PREVIEW_SOURCE,
+        HistoricalImportBatch.requested_by_user_id == actor_id, HistoricalImportBatch.created_at > now - _COOLDOWN,
+    ).limit(1))
+    if recent is not None:
+        raise ChannelAuditBusy("CHANNEL_AUDIT_BUSY")
+    return HistoricalSignalService().create_import_batch(
+        session, source_kind=PUBLIC_PREVIEW_SOURCE, manifest=[], requested_by_user_id=actor_id,
+        metadata={"channel_audit": {
+            "phase": "QUEUED", "link": source.canonical_url, "observed_at": None, "pages": 0,
+            "observed": 0, "scope_start": None, "scope_end": None, "limit_reached": False, "scope_complete": False,
+        }},
+    )
 
 
 def _receipt_rows(session, batch_id):
@@ -150,11 +160,10 @@ def public_audit_status(session, *, actor_id: int, audit_id: int | None = None):
         return None
     meta = _meta(batch)
     phase = meta.get("phase")
-    expired = phase in _ACTIVE and _utc(batch.created_at) < _now() - _MAX_JOB_AGE
     items = [(row.metadata_json or {}).get("channel_audit_item") or _report_item(
         row.source_message_id, AuditItemState.PENDING, "WAITING") for row in _receipt_rows(session, batch.id)]
     return {"id": batch.id, "link": meta.get("link"), "kind": PUBLIC_PREVIEW_SOURCE,
-            "phase": "INTERRUPTED" if expired else phase, "failure": "WORKER_INTERRUPTED" if expired else meta.get("failure"),
+            "phase": phase, "failure": meta.get("failure"),
             "pages": meta.get("pages", 0), "max_pages": MAX_PUBLIC_PAGES, "max_posts": MAX_PUBLIC_POSTS,
             "observed": meta.get("observed", 0), "observed_at": meta.get("observed_at"),
             "scope_start": meta.get("scope_start"), "scope_end": meta.get("scope_end"),
@@ -244,7 +253,7 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                 return
             source = PublicChannelSource.from_input(_meta(batch)["link"])
             actor_id = batch.requested_by_user_id
-            deadline = _utc(batch.created_at) + _MAX_JOB_AGE
+            deadline = _utc(batch.created_at) + _JOB_TIME_BUDGET
             _set_meta(batch, phase="READING")
         snapshot: PublicChannelSnapshot = await asyncio.to_thread(read_source, source, on_progress=progress)
         with sessions() as session:

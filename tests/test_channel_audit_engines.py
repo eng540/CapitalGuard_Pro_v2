@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -159,3 +160,43 @@ def test_web_import_cannot_self_declare_public_preview(isolated):
             HistoricalWebIntakeService().create_batch(session, requested_by_user_id=1, source_kind=PUBLIC_PREVIEW_SOURCE,
                  input_mode="PASTE", items=[{"raw_text": RAW}])
         assert session.scalars(select(HistoricalImportBatch)).first() is None
+
+
+@pytest.mark.asyncio
+async def test_two_worker_slots_stay_reserved_after_twenty_minutes_until_work_finishes(isolated, monkeypatch):
+    started = asyncio.Event()
+    release = asyncio.Event()
+    active_actors = set()
+    clock = [datetime.now(timezone.utc)]
+    monkeypatch.setattr(audit, "_now", lambda: clock[0])
+
+    def snapshot(source, *, on_progress):
+        return PublicChannelSnapshot(source, clock[0], (PublicPostSnapshot(21, AT, RAW, False, False),), 1, False)
+
+    async def extractor(_text, actor):
+        active_actors.add(actor)
+        if len(active_actors) == 2:
+            started.set()
+        await release.wait()
+        return None, None
+
+    with isolated() as session:
+        session.add(User(id=3, telegram_user_id=333))
+        ids = [audit.reserve_public_audit(session, actor_id=actor, source=SOURCE).id for actor in (1, 2)]
+    jobs = [asyncio.create_task(audit.execute_public_audit(job_id, sessions=isolated, read_source=snapshot,
+                                                        extractor=extractor)) for job_id in ids]
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        clock[0] += timedelta(minutes=21)
+        assert all(not task.done() for task in jobs)
+        with isolated() as session, pytest.raises(audit.ChannelAuditBusy):
+            audit.reserve_public_audit(session, actor_id=3, source=SOURCE)
+        with isolated() as session:
+            for actor, job_id in zip((1, 2), ids):
+                status = audit.public_audit_status(session, actor_id=actor, audit_id=job_id)
+                assert status["phase"] == "PROCESSING" and status["failure"] is None
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*jobs), timeout=5)
+    with isolated() as session:
+        assert audit.reserve_public_audit(session, actor_id=3, source=SOURCE).id not in ids

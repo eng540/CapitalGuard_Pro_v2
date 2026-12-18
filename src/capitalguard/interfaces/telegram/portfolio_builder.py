@@ -18,9 +18,8 @@ from datetime import datetime, timezone
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import CallbackQueryHandler, CommandHandler, ContextTypes
-from sqlalchemy import select
 
-from capitalguard.infrastructure.db.models import ChannelCatalog, HistoricalSignal
+from capitalguard.infrastructure.db.models import ChannelCatalog
 from capitalguard.infrastructure.db.uow import uow_transaction
 from capitalguard.interfaces.telegram.auth import require_active_user
 
@@ -111,7 +110,7 @@ async def portfolio_builder_callback(update: Update, context: ContextTypes.DEFAU
     from capitalguard.application.services.trade_service import TradeService
     from capitalguard.interfaces.telegram.helpers import get_service
     svc = _service()
-    signal = db_session.get(HistoricalSignal, signal_id)
+    signal = svc.get_signal_for_add(db_session, signal_id)
     if signal is None:
         await query.answer("التوصية غير موجودة.", show_alert=True)
         return

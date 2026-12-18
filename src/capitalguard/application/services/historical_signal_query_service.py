@@ -10,7 +10,15 @@ from sqlalchemy.orm import Session
 from capitalguard.infrastructure.db.models import (
     HistoricalSignal,
     HistoricalSignalAttribution,
+    HistoricalSignalEvidence,
 )
+
+from .channel_audit_scope import PUBLIC_PREVIEW_SOURCE
+
+
+def outside_public_channel_preview():
+    """Operational consumers must not adopt private audit evidence as history."""
+    return ~HistoricalSignal.evidence.has(HistoricalSignalEvidence.source_kind == PUBLIC_PREVIEW_SOURCE)
 
 
 class HistoricalSignalQueryService:
@@ -37,7 +45,7 @@ class HistoricalSignalQueryService:
         limit: int = 50,
     ) -> list[HistoricalSignal]:
         limit = max(1, min(int(limit), 200))
-        statement = select(HistoricalSignal)
+        statement = select(HistoricalSignal).where(outside_public_channel_preview())
         if trader_user_id is not None:
             statement = statement.join(
                 HistoricalSignalAttribution,
