@@ -1487,7 +1487,8 @@ class LifecycleService:
                                         event_data={'price': float(price), 'mode': mode, **(evidence or {})},
                                         **({'event_timestamp': event_at} if event_at is not None else {})))
 
-    async def process_tp_hit_event(self, item_id: int, target_index: int, price: Decimal, *, venue_crossing: ScalarCrossing | None = None):
+    async def process_tp_hit_event(self, item_id: int, target_index: int, price: Decimal, *, venue_crossing: ScalarCrossing | None = None,
+                                   trailing_fence: TrailingRecoveryFence | None = None):
         # Refuse an unusable trigger price before any write: notify_reply commits the TP event and queues
         # the notice, so a later refusal in partial_close_async would leave a recorded hit with no close.
         if price is None or not price.is_finite() or price <= 0:
@@ -1497,6 +1498,9 @@ class LifecycleService:
             if (not rec_orm or rec_orm.status != RecommendationStatusEnum.ACTIVE
                     or getattr(rec_orm, 'native_order_kind', None) == 'PLAN'):
                 return
+
+            if trailing_fence is not None:
+                trailing_fence.check_locked(s, rec_orm)
 
             event_type = f"TP{target_index}_HIT"
             if any(e.event_type == event_type for e in (rec_orm.events or [])): 

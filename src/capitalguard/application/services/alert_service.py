@@ -1043,6 +1043,7 @@ class AlertService:
         cold, pending_live, fence = deque(), None, None
         while True:
             replaying = bool(cold)
+            handoff = False
             try:
                 if replaying:
                     payload = cold.popleft()
@@ -1054,32 +1055,36 @@ class AlertService:
                         except Exception as exc:
                             _log_swallowed(log, 'trailing_restart_final_version', exc, level=logging.WARNING)
                             latest, latest_cp = None, None
-                        self._trailing_restore_active.discard(fence.rec_id)
                         if latest != fence.revision or latest_cp is None or latest_cp[0].sequence != fence.sequence:
                             await self._abandon_trailing_restart(key, fence, 'TERMS_VERSION_CHANGED')
-                        fence = None
+                            fence = None
+                        else:
+                            handoff = True
                 else:
                     payload = await queue.get()
                     point = TrailingPoint.from_payload(payload, key)
                     is_first_live = not isinstance(payload, dict) or not (payload.get('control') or payload.get('replay'))
+                    if fence is not None and not (isinstance(payload, dict) and payload.get('control')):
+                        if is_first_live:
+                            pending_live = payload
+                            continue
+                        await self._abandon_trailing_restart(key, fence, 'SCOPE_VERSION_CHANGED')
+                        fence = None
                     if key in self._trailing_startup_pending and is_first_live:
                         self._trailing_startup_pending.discard(key)
                         reason, fence, tape = (await self._prepare_trailing_restart(key, point) if point is not None
                                                else ('SOURCE_POINT_UNPROVEN', None, []))
                         if reason == 'ALREADY_COVERED':
-                            self._trailing_restore_active.discard(fence.rec_id)
-                            fence = None
+                            # Duplicate of the committed anchor; the next actual live
+                            # observation still belongs to the guarded handoff.
                             queue.task_done()
                             continue
                         if reason:
                             self._trailing_gap(key, reason)
-                        elif tape:
+                        else:
                             cold.extend(tape)
                             pending_live = payload
                             continue
-                        else:
-                            self._trailing_restore_active.discard(fence.rec_id)
-                            fence = None
 
 
                 done = (lambda: None) if replaying else queue.task_done
@@ -1171,11 +1176,11 @@ class AlertService:
 
                 async with self._triggers_lock:
                     current = list(self.active_triggers.get(key, []))
-                if replaying:
+                if replaying or handoff:
                     if (len(current) != 1 or current[0].get('id') != fence.rec_id
                             or not self._is_scalar_trailing(current[0])):
                         raise TrailingRecoveryStale('SCOPE_VERSION_CHANGED')
-                    if any(self._is_price_condition_met(str(current[0]['side']), low_price, high_price, t.get('price'), 'TP')
+                    if replaying and any(self._is_price_condition_met(str(current[0]['side']), low_price, high_price, t.get('price'), 'TP')
                            for t in current[0].get('targets', ())):
                         raise TrailingRecoveryStale('TARGET_BOUNDARY_UNPROVEN')
                     triggers_for_key = current
@@ -1283,15 +1288,24 @@ class AlertService:
                 core_actions: List[BaseAction] = []
                 for trig in triggers_for_key:
                     try:
-                        acts = await self._evaluate_core_triggers(trig, high_price, low_price, close_price, **crossing_kw)
+                        acts = await self._evaluate_core_triggers(
+                            trig, high_price, low_price, close_price, **crossing_kw,
+                            **({'trailing_fence': fence} if handoff else {}))
                         if acts:
                             core_actions.extend(acts)
+                    except TrailingRecoveryStale:
+                        raise
                     except Exception as _e:
+                        if handoff:
+                            raise
                         log.error("core_evaluate failed id=%s (%s)", trig.get("id"), type(_e).__name__)
 
                 all_actions = strategy_actions + core_actions
 
                 if not all_actions:
+                    if handoff:
+                        self._trailing_restore_active.discard(fence.rec_id)
+                        fence = None
                     await self._refresh_index_if_mutated(key)
                     self._mark_tick_finished(key)
                     done()
@@ -1303,6 +1317,8 @@ class AlertService:
                         write_kwargs['trailing_fence'] = fence
                         write_kwargs['trailing_point'] = TrailingPoint.from_payload(dict(payload, replay=False), key)
                     else:
+                        if handoff:
+                            write_kwargs['trailing_fence'] = fence
                         live_point = TrailingPoint.from_payload(payload, key)
                         if live_point is not None:
                             write_kwargs['trailing_point'] = live_point
@@ -1310,7 +1326,7 @@ class AlertService:
                         write_kwargs['trailing_states'] = trailing_states
                     await self._dispatch_actions(all_actions, triggers_for_key, **write_kwargs)
                     await self._refresh_index_if_mutated(key)
-                    if replaying and any(isinstance(a, CloseAction) for a in all_actions):
+                    if handoff or (replaying and any(isinstance(a, CloseAction) for a in all_actions)):
                         cold.clear()
                         self._trailing_restore_active.discard(fence.rec_id)
                         fence = None
@@ -1323,15 +1339,22 @@ class AlertService:
                 cold.clear()
                 await self._abandon_trailing_restart(key, fence, str(exc))
                 fence = None
+                if handoff:
+                    # No stale write occurred. Judge this same real observation once with
+                    # the refreshed ordinary live index; do not drop it or wait for another.
+                    pending_live = payload
             except asyncio.CancelledError:
                 log.debug("AlertService: worker cancelled for %s", key)
                 break
             except Exception as _e:
                 log.error("AlertService: unexpected error in worker for %s (%s)", key, type(_e).__name__)
-                if replaying:
+                if replaying or handoff:
                     cold.clear()
                     await self._abandon_trailing_restart(key, fence, 'WRITER_UNVERIFIED')
                     fence = None
+                    if handoff:
+                        # A generic writer failure may be after a commit. Do not re-issue it.
+                        queue.task_done()
 
     def note_committed_mutation(self, asset: Any, market: Any) -> None:
         """Called by the lifecycle right after a COMMIT. Inside a worker tick it records the symbol key, so the worker
@@ -2129,6 +2152,7 @@ class AlertService:
         low_price: Decimal,
         close_price: Optional[Decimal] = None,
         *, venue_crossing: Optional[ScalarCrossing] = None,
+        trailing_fence: TrailingRecoveryFence | None = None,
     ) -> List[BaseAction]:
         actions: List[BaseAction] = []
         item_id         = trigger.get("id")
@@ -2205,7 +2229,9 @@ class AlertService:
                     elif kind == "INVALIDATE":
                         await self.lifecycle_service.process_invalidation_event(item_id)
                     elif kind == "TARGET":
-                        await self.lifecycle_service.process_tp_hit_event(item_id, index, price, **evidence_kw)
+                        await self.lifecycle_service.process_tp_hit_event(
+                            item_id, index, price, **evidence_kw,
+                            **({'trailing_fence': trailing_fence} if trailing_fence is not None else {}))
                     elif kind == "STOP":
                         actions.append(CloseAction(rec_id=item_id, price=price, reason="SL_HIT", venue_crossing=venue_crossing))
                         return actions
@@ -2270,7 +2296,11 @@ class AlertService:
                             await self.lifecycle_service.process_user_trade_tp_hit_event(item_id, i, tp_price)
                             self._mark_mutated(trigger)
 
+        except TrailingRecoveryStale:
+            raise
         except Exception as _e:
+            if trailing_fence is not None:
+                raise
             log.error("Error evaluating trigger for %s id=%s (%s)", item_type, item_id, type(_e).__name__)
 
         return actions

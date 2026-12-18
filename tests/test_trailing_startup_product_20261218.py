@@ -139,11 +139,26 @@ def child(path, phase, stamp, gate=None):
     alert._evaluate_strategy_actions = observe_eval
     original_dispatch = alert._dispatch_actions
     async def dispatch(actions, triggers, **kw):
+        if (phase in ('handoff-manual', 'handoff-still-valid', 'handoff-duplicate')
+                and not nominated.is_set() and any(isinstance(a, CloseAction) for a in actions)):
+            if phase == 'handoff-duplicate':
+                assert kw['trailing_point'].sequence == 12 and observed_order == [12]
+            else:
+                assert kw['trailing_point'].sequence == 13 and observed_order == [12, 13]
+            nominated.set()
+            assert await asyncio.to_thread(release.wait, 10)
         if phase in ('manual', 'manual-aba') and kw.get('trailing_fence') and any(isinstance(a, CloseAction) for a in actions):
             nominated.set()
             assert await asyncio.to_thread(release.wait, 10)
         return await original_dispatch(actions, triggers, **kw)
     alert._dispatch_actions = dispatch
+    original_target = life.process_tp_hit_event
+    async def hold_target(*args, **kwargs):
+        if phase == 'handoff-target-manual' and kwargs.get('trailing_fence') is not None:
+            nominated.set()
+            assert await asyncio.to_thread(release.wait, 10)
+        return await original_target(*args, **kwargs)
+    life.process_tp_hit_event = hold_target
 
     class OfflinePriceStreamer(PriceStreamer):
         def start(self, loop):
@@ -172,7 +187,8 @@ def child(path, phase, stamp, gate=None):
                 return [{'a': after, 'T': stamp + after, 'p': str(px(111 if after == 11 else 110))}]
             if phase == 'deferred-complete':
                 return [{'a': i, 'T': stamp + i, 'p': p} for i, p in [(10, '110'), (11, '111'), (12, '100.5')]]
-            middle = {'safe-flat': '109.5', 'target-boundary': '300'}.get(phase, '101.5' if 'safe' in phase else '100.5')
+            middle = {'safe-flat': '109.5', 'target-boundary': '300', 'handoff-manual': '101.5', 'handoff-close': '101.5',
+                      'handoff-target': '101.5', 'handoff-still-valid': '101.5', 'handoff-target-manual': '101.5'}.get(phase, '101.5' if 'safe' in phase else '100.5')
             return [{'a': 11, 'T': stamp + 11, 'p': str(px(111))}, {'a': 12, 'T': stamp + 12, 'p': str(px(middle))}]
         async def inject(self, n, price):
             await self.source_client._route_tick({'symbol': symbol, 'agg_id': n, 'venue_ts': stamp+n, 'price': float(px(price))})
@@ -206,6 +222,10 @@ def child(path, phase, stamp, gate=None):
                         await self.emit(12, '109.5')  # already observed; did not make a stop change
                 elif phase == 'unanchored':
                     await self.emit(13, 103)
+                elif phase == 'handoff-duplicate':
+                    await self.emit(11, 111)
+                    await self.emit(12, '100.5')
+                    assert query()[:2] == ('ACTIVE', D(98)) and query()[3:] == ([], 0)
                 elif phase == 'buffered-safe':
                     await self.inject(13, 110)
                     await asyncio.wait_for(self.rest_entered.wait(), 5)
@@ -217,7 +237,15 @@ def child(path, phase, stamp, gate=None):
                     await self.drain()
                     assert observed_order == [12, 13, 14]
                 else:
-                    await self.emit(13, '100.5' if phase in ('gap', 'deferred-gap') else 110)
+                    live_price = {'gap': '100.5', 'deferred-gap': '100.5', 'handoff-manual': '100.5',
+                                  'handoff-close': '100.5', 'handoff-target': '300', 'handoff-still-valid': '97', 'handoff-target-manual': '300'}.get(phase, 110)
+                    await self.emit(13, live_price)
+                    if phase == 'handoff-manual':
+                        active, stop, moves, closes, notices = query()
+                        assert (active, stop, closes, notices) == ('ACTIVE', D(98), [], 0), (active, stop, closes, notices)
+                        assert len(moves) == 3 and moves[-1]['mode'] == 'MANUAL'
+                        assert all(move.get('trailing_resume_seq') != 13 for move in moves)
+                        assert persisted_checkpoint()['point']['sequence'] == 11
                     if phase != 'deferred-gap':
                         await self.emit(14, 110)
             except Exception as exc:
@@ -230,12 +258,15 @@ def child(path, phase, stamp, gate=None):
     alert._build_price_streamer = lambda: OfflinePriceStreamer(alert.price_queue, repo)
     alert._price_cache_flush_loop = no_cache
     alert.start()
-    if phase in ('manual', 'manual-aba'):
+    if phase in ('manual', 'manual-aba', 'handoff-manual', 'handoff-still-valid', 'handoff-duplicate', 'handoff-target-manual'):
         assert nominated.wait(10)
         with uow.independent_read_session() as s:
             rid = s.query(Recommendation).one().id
-        if phase == 'manual':
+        if phase in ('manual', 'handoff-manual', 'handoff-still-valid', 'handoff-duplicate', 'handoff-target-manual'):
             asyncio.run(life.update_sl_for_user_async(rid, None, D(98)))
+            assert query()[:2] == ('ACTIVE', D(98))
+            if phase.startswith('handoff-'):
+                assert query()[3:] == ([], 0)
         else:
             for distance in (D(9), D(10)):
                 asyncio.run(life.set_exit_strategy_async(rid, None, 'TRAILING', trailing_value=distance, trailing_unit='price_distance'))
@@ -273,21 +304,37 @@ def child(path, phase, stamp, gate=None):
         state = engine.snapshot_item(1)
         assert D(state['highest']) == max(D(100), px(111)) and D(state['lowest']) == min(D(100), px(111))
         print('OPEN_WITH_PEAK', flush=True)
-    elif phase in ('manual', 'manual-aba'):
+    elif phase in ('manual', 'manual-aba', 'handoff-manual', 'handoff-duplicate'):
         assert status == 'ACTIVE' and not closes and notices == 0
-        if phase == 'manual':
+        if phase in ('manual', 'handoff-manual', 'handoff-duplicate'):
+            if phase == 'handoff-duplicate':
+                assert observed_order == [12, 12]
+            if phase == 'handoff-manual':
+                assert observed_order[:3] == [12, 13, 13]  # same tick, once retried against current terms
             assert any(e.get('mode') == 'MANUAL' and D(e['new']) == D(98) for e in moves)
         else:
             assert persisted_checkpoint() is None
             assert len(moves) == 2 and stop == D(101)
         print('STALE_REPLAY_REFUSED', flush=True)
+    elif phase == 'handoff-still-valid':
+        assert status == 'CLOSED' and stop == D(98) and len(closes) == notices == 1
+        assert closes[0]['price'] == 97 and closes[0]['venue_crossing']['agg_trade_id'] == '13'
+        assert observed_order[:3] == [12, 13, 13]
+        print('ONE_LIVE_CLOSE_AFTER_REFRESH', flush=True)
+    elif phase in ('handoff-target', 'handoff-target-manual'):
+        if phase == 'handoff-target-manual':
+            assert observed_order[:3] == [12, 13, 13]  # target refused under lock and evaluated again live
+        assert status == 'CLOSED' and len(closes) == notices == 1
+        with uow.independent_read_session() as session:
+            assert session.query(RecommendationEvent).filter_by(event_type='TP1_HIT').count() == 1
+        print('ONE_LIVE_TARGET_CLOSE', flush=True)
     elif phase == 'target-boundary':
         assert status == 'ACTIVE' and stop == D(101) and not closes and notices == 0
         print('TARGET_BOUNDARY_FALLBACK', flush=True)
     else:
         assert status == 'CLOSED' and stop == px(101) and len(closes) == notices == 1
         crossing = closes[0]['venue_crossing']
-        expected = ('LIVE_AGGTRADE', '13') if phase == 'gap' else ('ORDERED_REPLAY_AGGTRADE', '12')
+        expected = ('LIVE_AGGTRADE', '13') if phase in ('gap', 'handoff-close') else ('ORDERED_REPLAY_AGGTRADE', '12')
         assert (crossing['source'], crossing['agg_trade_id']) == expected
         print('ONE_CLOSE_' + crossing['source'], flush=True)
     os._exit(0)  # simulate process restart without transferring any in-memory state
@@ -332,7 +379,7 @@ def test_sqlite_real_engine_startup(tmp_path, phase, expected):
     assert 'SEED_PERSISTED' in run(target, 'seed', stamp)[0]
     out, err = run(target, phase, stamp)
     assert expected in out
-    if phase in ('gap', 'manual', 'manual-aba', 'target-boundary'):
+    if phase in ('gap', 'manual', 'manual-aba', 'target-boundary', 'handoff-manual', 'handoff-still-valid', 'handoff-duplicate', 'handoff-target-manual'):
         assert 'TRAILING_RESTART_GAP_UNRECOVERED' in err
 
 
@@ -353,24 +400,28 @@ def pg_target(pg_server):
     ('safe-short', 'OPEN_WITH_PEAK'), ('cross-short', 'ONE_CLOSE_ORDERED_REPLAY_AGGTRADE'),
     ('gap', 'ONE_CLOSE_LIVE_AGGTRADE'), ('manual', 'STALE_REPLAY_REFUSED'),
     ('manual-aba', 'STALE_REPLAY_REFUSED'), ('cross-spot', 'ONE_CLOSE_ORDERED_REPLAY_AGGTRADE'),
-    ('target-boundary', 'TARGET_BOUNDARY_FALLBACK'), ('buffered-safe', 'OPEN_WITH_PEAK')])
+    ('target-boundary', 'TARGET_BOUNDARY_FALLBACK'), ('buffered-safe', 'OPEN_WITH_PEAK'),
+    ('handoff-manual', 'STALE_REPLAY_REFUSED'), ('handoff-close', 'ONE_CLOSE_LIVE_AGGTRADE'),
+    ('handoff-target', 'ONE_LIVE_TARGET_CLOSE'), ('handoff-still-valid', 'ONE_LIVE_CLOSE_AFTER_REFRESH'),
+    ('handoff-duplicate', 'STALE_REPLAY_REFUSED'), ('handoff-target-manual', 'ONE_LIVE_TARGET_CLOSE')])
 def test_pg_real_engine_startup(pg_target, phase, expected):
     stamp = int(time.time() * 1000) + 30000
     assert 'SEED_PERSISTED' in run(pg_target, 'seed-short' if 'short' in phase else 'seed-spot' if 'spot' in phase else 'seed', stamp)[0]
     out, err = run(pg_target, phase, stamp)
     assert expected in out
-    if phase in ('gap', 'manual', 'manual-aba', 'target-boundary'):
+    if phase in ('gap', 'manual', 'manual-aba', 'target-boundary', 'handoff-manual', 'handoff-still-valid', 'handoff-duplicate'):
         assert 'TRAILING_RESTART_GAP_UNRECOVERED' in err
 
 
-def test_pg_workers_race_on_existing_writer(pg_target, tmp_path):
+@pytest.mark.parametrize('phase', ['cross', 'handoff-close'])
+def test_pg_workers_race_on_existing_writer(pg_target, tmp_path, phase):
     stamp = int(time.time() * 1000) + 30000
     run(pg_target, 'seed', stamp)
     gate = tmp_path / 'release'
     processes = []
     try:
         for _ in range(2):
-            p = subprocess.Popen(child_args(pg_target, 'cross', stamp, gate), env=ENV, text=True,
+            p = subprocess.Popen(child_args(pg_target, phase, stamp, gate), env=ENV, text=True,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             processes.append(p)
             with selectors.DefaultSelector() as selector:
