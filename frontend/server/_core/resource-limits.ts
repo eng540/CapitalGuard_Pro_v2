@@ -12,6 +12,7 @@ const policies = {
   login: { perKey: 24, total: 120, concurrent: 8, concurrentPerKey: 4 },
   intake: { perKey: 4, total: 24, concurrent: 4, concurrentPerKey: 1 },
   intakeOutcome: { perKey: 12, total: 60, concurrent: 4, concurrentPerKey: 1 },
+  recommendationChart: { perKey: 12, total: 48, concurrent: 4, concurrentPerKey: 1 },
   miniRead: { perKey: 180, total: 900, concurrent: 24, concurrentPerKey: 10 },
   miniWrite: { perKey: 30, total: 150, concurrent: 12, concurrentPerKey: 6 },
 } as const;

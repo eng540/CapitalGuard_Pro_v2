@@ -57,6 +57,8 @@ from capitalguard.application.services.web_command_service import WebCommandErro
 from capitalguard.interfaces.telegram.helpers import _to_decimal
 from capitalguard.domain.entities import UserType
 from capitalguard.domain.financial_metrics import price_return_pct, effective_entry
+from capitalguard.domain.recommendation_chart import chart_plan
+from capitalguard.application.services.recommendation_chart_market import chart_market
 from capitalguard.infrastructure.db.models import AnalystProfile, Channel, HistoricalImportBatch, HistoricalSignalEvent, PublicationDelivery, PublishedMessage, Recommendation, RecommendationEvent, RecommendationStatusEnum, User, UserTrade, WebCommandAudit
 from capitalguard.infrastructure.market.symbol_catalog import SymbolCatalog
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
@@ -566,6 +568,16 @@ def get_analyst_channels(initData: str, request: Request):
         return {"ok": False, "error": "Unable to load this data now"}
 
 
+@router.get("/recommendation-chart/market")
+async def read_recommendation_chart_market(asset: str, market: str, request: Request):
+    """Read public, venue-specific market data through the authenticated Web service only."""
+    require_core_service_key(request.headers.get("authorization"))
+    if market not in ('Spot', 'Futures') or not re.fullmatch(r'[A-Z0-9]{3,24}', asset):
+        raise HTTPException(status_code=422, detail='A valid symbol and explicit market are required.')
+    result = await chart_market(asset, market, request.app.state.services or {})
+    return JSONResponse(result, headers={'Cache-Control': 'no-store'})
+
+
 @router.get("/recommendations/channels")
 @workspace_db_read
 def get_analyst_recommendation_channels(actor_telegram_id: int, request: Request):
@@ -760,6 +772,9 @@ async def preview_recommendation_webapp(payload: WebAppSignal, request: Request)
                 user_id=str(actor_telegram_id), db_session=session,
                 explicit_channel_selection=True, **recommendation,
             )
+        if all(key in preview for key in ('entry', 'stop_loss', 'side', 'targets')):
+            preview['chart'] = chart_plan(entry=preview['entry'], stop=preview['stop_loss'],
+                                         side=preview['side'], targets=preview['targets'])
         # W4: the confirmation will have to prove it matches THIS previewed content.
         from capitalguard.domain.preview_binding import bind_analyst_preview
         return {"ok": True, **bind_analyst_preview(settings.API_KEY or settings.TELEGRAM_BOT_TOKEN,
@@ -1117,11 +1132,14 @@ def get_owned_trader_recommendation_detail(
         if not trade:
             # Do not reveal that a reference exists for another trader.
             raise HTTPException(status_code=404, detail="Recommendation was not found")
+        item = _serialize_trade_read_model(trade)
+        item['chart'] = chart_plan(entry=trade.entry, stop=trade.stop_loss, side=trade.side,
+                                   targets=trade.targets, events=item.get('timeline', ()))
         return {
             "ok": True,
             "schema_version": TRADER_RECOMMENDATION_SCHEMA_VERSION,
             "as_of": datetime.utcnow().isoformat() + "Z",
-            "item": _serialize_trade_read_model(trade),
+            "item": item,
         }
 
 

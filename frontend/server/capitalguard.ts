@@ -1,3 +1,5 @@
+import { chartAsset, chartMarket } from "../shared/recommendation-chart";
+import { coreGetRecommendationChartMarket } from "./core-adapter";
 import { CoreAnalystConfirmRejected } from "./analyst-confirm-rejection";
 import { CoreAnalystPreviewRejected } from "./analyst-preview-rejection";
 import { z } from "zod";
@@ -116,6 +118,13 @@ export const capitalguardRouter = router({
   setChannelFollowing: protectedProcedure.input(z.object({ watchId: z.number().int().positive(), following: z.boolean(), expectedVersion: z.string().min(1).max(64) })).mutation(({ ctx, input }) =>
     coreSetChannelFollowing(telegramIdFromWebSession(ctx.user.openId), input)),
   recommendations: protectedProcedure.query(({ ctx }) => coreGetTraderRecommendations(telegramIdFromWebSession(ctx.user.openId))),
+  recommendationChartMarket: protectedProcedure.input(z.strictObject({ asset: chartAsset, market: chartMarket }))
+    .query(({ input, ctx }) => {
+      const actor = telegramIdFromWebSession(ctx.user.openId);
+      ctx.res.setHeader("Cache-Control", "private, no-store");
+      return withRpcPermit(ctx.limits ?? webResourceLimits, "recommendationChart", String(actor), ctx.res,
+        () => coreGetRecommendationChartMarket(input.asset, input.market));
+    }),
   recommendationDetail: protectedProcedure
     .input(z.strictObject({ publicRef: z.string().trim().min(1).max(80), paper_proof: z.boolean().optional() })
       .refine(input => !input.paper_proof || /^REC-[0-9A-F]{26}$/.test(input.publicRef), {
