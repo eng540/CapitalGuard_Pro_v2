@@ -46,6 +46,7 @@ from capitalguard.application.services.identity_service import IdentityService
 from capitalguard.application.services.recommendation_audit_evidence import (
     effective_terms, stage_latch_release, stage_terms_amendment,
 )
+from capitalguard.application.services.scalar_target_terms import scalar_target_terms
 from capitalguard.application.services.trailing_restart import TrailingPoint, TrailingRecoveryFence, checkpoint_payload, latest_event_id
 from capitalguard.domain.native_spot_paper import is_native_spot_paper_revision
 from capitalguard.domain.protection_policy import ProtectionPolicy, describe_trailing_ar
@@ -380,9 +381,9 @@ class LifecycleService:
         text: str,
         db_session: Session,
         operation: str = "REPLY",
-        *, measure_pickup: bool = False, show_ref: bool = True,
+        *, measure_pickup: bool = False, show_ref: bool = True, defer_commit: bool = False,
     ):
-        """Queue a channel reply; the financial event never waits on Telegram."""
+        """Queue a channel reply. A compound lifecycle effect may own the commit."""
         rec = self.repo.get(db_session, rec_id)
         if rec and show_ref and "Recommendation:" not in text and "🆔" not in text:
             rec_ref = rec.public_ref or f"REC-{rec.id}"
@@ -411,7 +412,8 @@ class LifecycleService:
                 payload={"text": text},
                 **({'measure_pickup': True} if measure_pickup else {}),
             )
-            db_session.commit()
+            if not defer_commit:
+                db_session.commit()
             return
         
         if msgs:
@@ -535,16 +537,18 @@ class LifecycleService:
         mode: str = "AUTO",
         title: str = "🔄 Source Recommendation Updated",
         defer_index: bool = False,
+        pending_removals: list[tuple[str, int]] | None = None,
     ):
         """Mirror source lifecycle changes into open tracked UserTrade rows."""
         event_data = event_data or {}
         _info0 = getattr(session, "info", None)
-        if isinstance(_info0, dict) and not defer_index:
+        if isinstance(_info0, dict) and not defer_index and pending_removals is None:
             # Notices left by an earlier attempt that failed before reaching the commit are stale: that change
             # never committed, so nobody may be told about it.
             _info0.pop(FOLLOWER_NOTICES_KEY, None)
-        if defer_index:
-            # Native targets and close may share one transaction. Reload the
+        reload_ledger = defer_index or pending_removals is not None
+        if reload_ledger:
+            # A compound target and close share one transaction. Reload the
             # follower's ledger after flushing, not its cached pre-partial list.
             session.flush()
         follower_query = session.query(UserTrade).options(
@@ -556,7 +560,7 @@ class LifecycleService:
             UserTrade.source_type == "TRACKED_RECOMMENDATION",
             UserTrade.status != UserTradeStatusEnum.CLOSED,
         ).with_for_update()
-        followers = (follower_query.populate_existing() if defer_index else follower_query).all()
+        followers = (follower_query.populate_existing() if reload_ledger else follower_query).all()
         for trade in followers:
             if event_type == "SOURCE_CANCELLED":
                 # E-M2: cancel only followers that never activated. An ACTIVATED follower is a live
@@ -586,7 +590,10 @@ class LifecycleService:
                 notification_title = "🚫 Source Recommendation Closed"
                 detail = "Source closed before your entry. No market entry or PnL was recorded."
                 if self.alert_service and not defer_index:
-                    await self.alert_service.remove_single_trigger("user_trade", trade.id)
+                    if pending_removals is None:
+                        await self.alert_service.remove_single_trigger("user_trade", trade.id)
+                    else:
+                        pending_removals.append(("user_trade", trade.id))
             elif event_type == "SOURCE_CLOSED" and trade.status == UserTradeStatusEnum.CANCELLED:
                 continue  # F-36: already terminal and never entered; closing the source must not rewrite it
             elif event_type == "SOURCE_CLOSED":
@@ -614,7 +621,10 @@ class LifecycleService:
                 notification_title = "🏁 Source Recommendation Closed"
                 detail = f"Exit: <code>{_format_price(event_data.get('price'))}</code> · PnL: <b>{pnl:.2f}%</b>"
                 if self.alert_service and not defer_index:
-                    await self.alert_service.remove_single_trigger("user_trade", trade.id)
+                    if pending_removals is None:
+                        await self.alert_service.remove_single_trigger("user_trade", trade.id)
+                    else:
+                        pending_removals.append(("user_trade", trade.id))
             else:
                 if "stop_loss" in event_data:
                     trade.stop_loss = event_data["stop_loss"]
@@ -744,12 +754,18 @@ class LifecycleService:
     async def close_recommendation_async(self, rec_id: int, user_id: Optional[str], exit_price: Decimal, 
                                          db_session: Optional[Session] = None, reason: str = "MANUAL_CLOSE", 
                                          rebuild_alerts: bool = True, *, venue_crossing: ScalarCrossing | None = None,
-                                         trailing_fence: TrailingRecoveryFence | None = None):
-        """✅ FIXED: Added exit_price validation from v106."""
+                                         trailing_fence: TrailingRecoveryFence | None = None,
+                                         _pending_removals: list[tuple[str, int]] | None = None):
+        """Close using the current row lock and scalar ledger.
+
+        The scalar target writer supplies _pending_removals when it owns the
+        compound commit and must not publish notices or remove triggers early.
+        """
         if db_session is None:
              with session_scope() as s: 
                  return await self.close_recommendation_async(rec_id, user_id, exit_price, s, reason, rebuild_alerts,
-                                                              venue_crossing=venue_crossing, trailing_fence=trailing_fence)
+                                                              venue_crossing=venue_crossing, trailing_fence=trailing_fence,
+                                                              _pending_removals=_pending_removals)
         
         rec = self.repo.get_for_update(db_session, rec_id)
         if not rec: 
@@ -821,10 +837,14 @@ class LifecycleService:
             close_event_data,
             mode="AUTO" if is_system else "MANUAL",
             title="🏁 Source Recommendation Closed",
+            **({'pending_removals': _pending_removals} if _pending_removals is not None else {}),
         )
         
         if self.alert_service:
-            await self.alert_service.remove_single_trigger("recommendation", rec.id)
+            if _pending_removals is None:
+                await self.alert_service.remove_single_trigger("recommendation", rec.id)
+            else:
+                _pending_removals.append(("recommendation", rec.id))
 
         # ✅ FIXED: Added await (from v106)
         await self.notify_reply(
@@ -834,11 +854,13 @@ class LifecycleService:
              f"✅ Signal Closed at {_format_price(exit_price)}" + (f"\n{scalar_notice_time(venue_crossing)}" if crossing_fields else "")),
             db_session,
             operation="CLOSE",
+            **({'defer_commit': True} if _pending_removals is not None else {}),
             **({'show_ref': False} if trailing_stop_hit else {}),
             **({'measure_pickup': True} if scalar_exit and venue_crossing is not None
                and venue_crossing.source == 'LIVE_AGGTRADE' else {}),
         )
-        await self._commit_and_dispatch(db_session, rec, rebuild_alerts=rebuild_alerts)
+        if _pending_removals is None:
+            await self._commit_and_dispatch(db_session, rec, rebuild_alerts=rebuild_alerts)
         return self.repo._to_entity(rec)
 
     @staticmethod
@@ -857,8 +879,9 @@ class LifecycleService:
             return False
 
     async def partial_close_async(self, rec_id: int, user_id: str, close_percent: Decimal, 
-                                  price: Decimal, db_session: Session, triggered_by: str = "MANUAL", *, venue_crossing: ScalarCrossing | None = None):
-        """✅ FIXED: Corrected Decimal comparison and actual_close logic from v106."""
+                                  price: Decimal, db_session: Session, triggered_by: str = "MANUAL", *,
+                                  venue_crossing: ScalarCrossing | None = None, _pending_removals: list[tuple[str, int]] | None = None):
+        """Stage the existing partial result; commit unless the target writer owns it."""
         rec = self.repo.get_for_update(db_session, rec_id)
         if not rec: 
             raise ValueError("Rec not found")
@@ -893,16 +916,19 @@ class LifecycleService:
         await self.notify_reply(
             rec.id, 
             f"🎯 Partial Lifecycle Milestone: {actual_close:g}% observed at {_format_price(price)} (Return: {pnl:.2f}%)",
-            db_session
+            db_session,
+            **({'defer_commit': True} if _pending_removals is not None else {}),
         )
         
         # ✅ FIXED: Compare Decimal with Decimal, not float
         if rec.open_size_percent < Decimal('0.1'):
              return await self.close_recommendation_async(
-                 rec.id, user_id, price, db_session, "PARTIAL_FINAL", rebuild_alerts=False
+                 rec.id, user_id, price, db_session, "PARTIAL_FINAL", rebuild_alerts=False,
+                 **({'_pending_removals': _pending_removals} if _pending_removals is not None else {}),
              )
         
-        await self._commit_and_dispatch(db_session, rec, rebuild_alerts=False)
+        if _pending_removals is None:
+            await self._commit_and_dispatch(db_session, rec, rebuild_alerts=False)
         return self.repo._to_entity(rec)
 
     @staticmethod
@@ -1488,9 +1514,8 @@ class LifecycleService:
                                         **({'event_timestamp': event_at} if event_at is not None else {})))
 
     async def process_tp_hit_event(self, item_id: int, target_index: int, price: Decimal, *, venue_crossing: ScalarCrossing | None = None,
-                                   trailing_fence: TrailingRecoveryFence | None = None):
-        # Refuse an unusable trigger price before any write: notify_reply commits the TP event and queues
-        # the notice, so a later refusal in partial_close_async would leave a recorded hit with no close.
+                                   trailing_fence: TrailingRecoveryFence | None = None, expected_terms=None):
+        # An unusable price cannot produce either a target event or its exit effects.
         if price is None or not price.is_finite() or price <= 0:
             raise ValueError("Exit price invalid.")
         with session_scope() as s:
@@ -1503,50 +1528,45 @@ class LifecycleService:
                 trailing_fence.check_locked(s, rec_orm)
 
             event_type = f"TP{target_index}_HIT"
-            if any(e.event_type == event_type for e in (rec_orm.events or [])): 
+            if any(e.event_type == event_type for e in rec_orm.events):
                 return
-            
+            current = scalar_target_terms(rec_orm.targets, rec_orm.events)
+            if (not 1 <= target_index <= len(current[1]) or current[1][target_index - 1][0] != price
+                    or (expected_terms is not None and current != expected_terms)):
+                return False
+
             venue_crossing = _scoped_scalar_crossing(rec_orm, venue_crossing)
             self._stage_recommendation_target(s, rec_orm, target_index, price, "AUTO", evidence=scalar_crossing_fields(venue_crossing))
-            
-            # ✅ FIXED: Added await (from v106)
             await self.notify_reply(
-                rec_orm.id, 
+                rec_orm.id,
                 f"🎯 Hit TP{target_index} at {_format_price(price)}!\n{scalar_notice_time(venue_crossing)}",
-                db_session=s,
+                db_session=s, defer_commit=True,
                 **({'measure_pickup': True} if venue_crossing is not None
                    and venue_crossing.source == 'LIVE_AGGTRADE' else {}),
             )
-            s.flush()
 
-            try: 
-                target_info = rec_orm.targets[target_index - 1]
-            except: 
-                target_info = {}
-            
-            close_percent = _to_decimal(target_info.get("close_percent", 0))
+            close_percent = _to_decimal(rec_orm.targets[target_index - 1].get('close_percent', 0))
             analyst_uid = str(rec_orm.analyst.telegram_user_id) if rec_orm.analyst else None
-            
+            removals = []
             if analyst_uid and close_percent > 0:
                 await self.partial_close_async(
                     rec_orm.id, analyst_uid, close_percent, price, s, triggered_by="AUTO",
-                    **({"venue_crossing": venue_crossing} if venue_crossing is not None else {})
+                    _pending_removals=removals,
+                    **({"venue_crossing": venue_crossing} if venue_crossing is not None else {}),
                 )
-            
-            rec_orm = self.repo.get(s, item_id)
-            if not rec_orm: 
-                return 
 
-            is_final = (target_index == len(rec_orm.targets or []))
-            should_close = (rec_orm.exit_strategy == ExitStrategyEnum.CLOSE_AT_FINAL_TP and is_final)
-            
+            is_final = target_index == len(current[1])
+            should_close = rec_orm.exit_strategy == ExitStrategyEnum.CLOSE_AT_FINAL_TP and is_final
             if (should_close or rec_orm.open_size_percent < Decimal('0.1')) and rec_orm.status == RecommendationStatusEnum.ACTIVE:
-                 await self.close_recommendation_async(
-                     rec_orm.id, analyst_uid, price, s, "AUTO_FINAL", rebuild_alerts=False,
-                     **({"venue_crossing": venue_crossing} if venue_crossing is not None else {})
-                 )
-            elif close_percent <= 0:
-                await self._commit_and_dispatch(s, rec_orm, rebuild_alerts=False)
+                await self.close_recommendation_async(
+                    rec_orm.id, analyst_uid, price, s, "AUTO_FINAL", rebuild_alerts=False, _pending_removals=removals,
+                    **({"venue_crossing": venue_crossing} if venue_crossing is not None else {}),
+                )
+            # The existing lock covers the hit, its authorised exits and their outbox rows.
+            await self._commit_and_dispatch(s, rec_orm, rebuild_alerts=False)
+            if self.alert_service is not None:
+                for kind, item_id in removals:
+                    await self.alert_service.remove_single_trigger(kind, item_id)
 
     async def process_sl_hit_event(self, item_id: int, price: Decimal):
          with session_scope() as s:

@@ -508,6 +508,7 @@ class RecommendationRepository:
 
     def list_all_active_triggers_data(self, session: Session) -> List[Dict[str, Any]]:
         from capitalguard.application.services.native_stage_b_recovery import live_plan_trigger
+        from capitalguard.application.services.scalar_target_terms import scalar_target_terms
 
         # This method returns raw dicts for the engine.
         # It queries based on Enum values. Since we sanitized DB, this is safe.
@@ -539,6 +540,8 @@ class RecommendationRepository:
                     "native_acceptance_revision": getattr(rec, "native_acceptance_revision", None),
                     "processed_events": {e.event_type for e in rec.events},
                     "trailing_version": max((e.id for e in rec.events), default=None),
+                    **({'scalar_target_terms': scalar_target_terms(rec.targets, rec.events)}
+                       if rec.native_order_kind is None else {}),
                     "profit_stop_mode": getattr(rec, 'profit_stop_mode', 'NONE'),
                     # F-75: an unset value is None (as in the incremental path), never Decimal(0).
                     "profit_stop_price": self._opt_decimal(getattr(rec, 'profit_stop_price', None)),

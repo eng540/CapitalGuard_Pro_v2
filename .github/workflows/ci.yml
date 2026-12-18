@@ -299,6 +299,36 @@ jobs:
           if skipped or bad or counts != expected or not names.issuperset(required):
               raise SystemExit(f'Trailing PostgreSQL selection incomplete: {dict(counts)}')
           PY
+      - name: Verify scalar target commit order on PostgreSQL (no skips)
+        timeout-minutes: 5
+        run: |
+          pytest -q -rsx -p no:cacheprovider --junitxml=pg_scalar_target_commit.xml tests/test_scalar_target_commit_order_20261219.py
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+
+          cases = ET.parse('pg_scalar_target_commit.xml').getroot().findall('.//testcase')
+          expected = {
+              'test_pg_scalar_target_hit_first_keeps_committed_partial_and_prevents_retroactive_final',
+              'test_pg_scalar_target_edit_first_rejects_stale_candidate[edit-first-price]',
+              'test_pg_scalar_target_edit_first_rejects_stale_candidate[edit-first-size]',
+              'test_pg_scalar_target_edit_first_rejects_stale_candidate[edit-first-aba]',
+              'test_pg_scalar_target_terminal_effects_share_first_commit[terminal-final-target]',
+              'test_pg_scalar_target_terminal_effects_share_first_commit[terminal-full-partial]',
+              'test_pg_scalar_target_rolls_back_staged_hit_on_partial_failure',
+              'test_pg_scalar_target_unchanged_multi_target_window_keeps_order',
+              'test_pg_scalar_target_respects_manual_close_commit_order[manual-close-after-hit]',
+              'test_pg_scalar_target_respects_manual_close_commit_order[manual-close-first]',
+          }
+          for case in sorted(cases, key=lambda c: c.get('name', '')):
+              status = next((tag for tag in ('skipped', 'failure', 'error') if case.find(tag) is not None), 'passed')
+              print(f"{case.get('classname')}::{case.get('name')}: {status}")
+          skipped = sum(case.find('skipped') is not None for case in cases)
+          bad = sum(case.find('failure') is not None or case.find('error') is not None for case in cases)
+          names = {case.get('name') for case in cases}
+          print(f'Scalar target PostgreSQL: {len(cases)} cases, {skipped} skipped, {bad} failed')
+          if skipped or bad or len(cases) != len(expected) or names != expected:
+              raise SystemExit(f'Scalar target PostgreSQL selection incomplete: {sorted(names)}')
+          PY
       - name: Dump PostgreSQL activity and locks (only if the migrations step failed or timed out)
         if: failure() || cancelled()
         run: |
