@@ -189,3 +189,42 @@ def test_interrupted_alert_processing_is_sealed_without_resend(scene):
     assert outbox.recover_stale_processing() == 1
     assert row.status == "FAILED" and row.last_error == pub.EDIT_SEND_UNCONFIRMED
     notifier.bot.send_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('competing_post', [POST, POST + 1])
+async def test_competing_sent_create_is_diagnostic_only(scene, competing_post, caplog):
+    await deliver_create(scene)
+    db, rec, outbox, notifier, original = scene
+    extra, = outbox.enqueue_operation(db, rec.id, [CHANNEL], 'CREATE', 'fixture-conflict', wake_worker=False)
+    extra.status, extra.telegram_message_id = 'SENT', competing_post
+    extra.sent_at = datetime.fromtimestamp(T, timezone.utc)
+    db.flush()
+    before = audit._state(original)
+    with caplog.at_level('INFO', logger=audit.__name__):
+        assert observe(scene, 'private conflict text', T + 9) == 'AMBIGUOUS_SENT_CREATE'
+    assert 'AMBIGUOUS_SENT_CREATE' in caplog.text and 'private conflict text' not in caplog.text
+    assert audit._state(original) == before
+    assert not alerts(db)
+    assert notifier.bot.send_message.await_count == 1  # initial synthetic CREATE only
+
+
+@pytest.mark.asyncio
+async def test_a_conflicting_sent_create_is_not_a_legacy_missing_baseline(scene):
+    await deliver_create(scene)
+    db, _, _, _, original = scene
+    original.telegram_message_id = POST + 1  # Saved message and SENT CREATE disagree.
+    db.flush()
+    assert observe(scene, 'not attributable to that receipt', T + 9) == 'AMBIGUOUS_SENT_CREATE'
+    assert not alerts(db)
+
+
+@pytest.mark.asyncio
+async def test_a_legacy_saved_post_with_no_sent_create_still_gets_a_no_baseline_notice(scene):
+    db, rec, _, notifier, _ = scene
+    db.add(PublishedMessage(recommendation_id=rec.id, telegram_channel_id=CHANNEL, telegram_message_id=POST))
+    db.flush()
+    assert observe(scene, 'known legacy post changed', T + 9) == 'NO_BASELINE'
+    assert len(alerts(db)) == 2
+    assert all('لا خط أساس' in row.payload_json['text'] for row in alerts(db))
+    notifier.bot.send_message.assert_not_awaited()
