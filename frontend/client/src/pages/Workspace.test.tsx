@@ -285,6 +285,40 @@ describe("Workspace R4.1 live read model", () => {
     expect(within(events).queryByText("لا توجد أحداث متاحة في القراءة الحالية.")).toBeNull();
   });
 
+  it("labels retained portfolio prices, PnL and the Core badge as historical until a paused refresh completes", () => {
+    const prior = queryState;
+    queryState = {...prior,fetchStatus:"paused"};
+    const view = render(<Workspace/>);
+    expect(screen.queryByText("CORE_LIVE")).toBeNull();
+    expect(screen.getByRole("status").textContent).toContain("قراءة المراكز متوقفة مؤقتاً");
+    expect(screen.getByText("CORE_STALE")).toBeTruthy();
+    expect(screen.getByText("السعر (آخر قراءة ناجحة)")).toBeTruthy();
+    expect(screen.queryByText("PnL حي")).toBeNull();
+    expect(screen.getByText("PnL (آخر قراءة ناجحة)")).toBeTruthy();
+    expect(screen.getAllByText("UT-42").length).toBeGreaterThan(0);
+    const events = screen.getByRole("heading",{name:/أحدث أحداثك/}).closest("section")!;
+    expect(within(events).getByRole("link",{name:"TRD-LIVE"})).toBeTruthy();
+    queryState = {...prior,fetchStatus:"fetching",isFetching:true};view.rerender(<Workspace/>);
+    expect(screen.getByText("CORE_STALE")).toBeTruthy();
+    expect(screen.queryByText("CORE_LIVE")).toBeNull();
+    queryState = {...prior,fetchStatus:"idle"};view.rerender(<Workspace/>);
+    expect(screen.getByText("CORE_LIVE")).toBeTruthy();
+    expect(screen.queryByText("CORE_STALE")).toBeNull();
+    expect(screen.getByText("السعر الحي")).toBeTruthy();
+  });
+
+  it("does not invent a portfolio on a first paused snapshot or call a retained empty snapshot current", () => {
+    const empty = {...(queryState.data as object),portfolio:{open_position_count:0,positions:[]}};
+    queryState = {fetchStatus:"paused",isLoading:false};
+    const view = render(<Workspace/>);
+    expect(screen.getByRole("status").textContent).toContain("قراءة المراكز متوقفة مؤقتاً");
+    expect(screen.queryByText(/CORE_(LIVE|STALE)/)).toBeNull();
+    expect(screen.queryByText("تعذر تحميل القراءة الحية")).toBeNull();
+    queryState = {...queryState,data:empty};view.rerender(<Workspace/>);
+    expect(screen.getByText("لا توجد مراكز مفتوحة في آخر قراءة ناجحة.")).toBeTruthy();
+    expect(screen.queryByText("لا توجد مراكز مفتوحة في القراءة الحالية.")).toBeNull();
+  });
+
   it("a failed refresh with cached data is labelled stale, not a silent success", () => {
     queryState = { ...queryState, isError: true };  // react-query keeps the last successful data on a failed refetch
     render(<Workspace />);
