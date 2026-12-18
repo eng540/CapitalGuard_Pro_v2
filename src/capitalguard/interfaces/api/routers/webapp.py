@@ -53,6 +53,9 @@ from capitalguard.application.services.historical_web_intake_identity import is_
 from capitalguard.application.services.historical_web_intake_service import HistoricalWebIntakeError, HistoricalWebIntakeService
 from capitalguard.application.services.historical_trust_release_service import HistoricalTrustReleaseService
 from capitalguard.application.services.creation_service import RecommendationValidationError
+from capitalguard.application.services.market_data_service import (
+    CURRENT_RECOMMENDATION_VENUE, RecommendationVenueSymbolRejected, require_recommendation_venue_symbol,
+)
 from capitalguard.application.services.web_venue_quote import resolve_web_venue_quote
 from capitalguard.application.services.web_command_service import WebCommandError, WebCommandService, WebConfirmationPending, WebMarketPreviewAlreadyUsed, WebMarketReviewChanged
 from capitalguard.interfaces.telegram.helpers import _to_decimal
@@ -768,6 +771,9 @@ async def preview_recommendation_webapp(payload: WebAppSignal, request: Request)
         recommendation = _web_recommendation_from_payload(payload)
         if not recommendation['targets']:
             return {"ok": False, "error": {"code": "INVALID_TARGETS", "message": "At least one valid target is required"}}
+        require_recommendation_venue_symbol(getattr(service, "market_data_service", None),
+                                            venue=CURRENT_RECOMMENDATION_VENUE,
+                                            asset=recommendation['asset'], market=recommendation['market'])
         with session_scope() as session:
             preview = await service.preview_recommendation_async(
                 user_id=str(actor_telegram_id), db_session=session,
@@ -782,6 +788,8 @@ async def preview_recommendation_webapp(payload: WebAppSignal, request: Request)
                                                  actor_telegram_id, recommendation, preview)}
     except HTTPException:
         raise
+    except RecommendationVenueSymbolRejected as exc:
+        return {"ok": False, "error": {"code": exc.code, "message": str(exc)}}
     except (KeyError, ValueError, RuntimeError) as exc:
         return {"ok": False, "error": {"code": "VALIDATION_ERROR", "message": _safe_validation_message(exc)}}
     except Exception as _e:
@@ -826,6 +834,8 @@ async def confirm_recommendation_webapp(payload: AnalystRecommendationConfirm, r
             )
     except HTTPException:
         raise
+    except RecommendationVenueSymbolRejected as exc:
+        return {"ok": False, "error": {"code": exc.code, "message": str(exc)}}
     except WebMarketReviewChanged as exc:
         return {"ok": False, "error": {"code": "MARKET_REVIEW_CHANGED", "message": str(exc)}}
     except WebMarketPreviewAlreadyUsed as exc:

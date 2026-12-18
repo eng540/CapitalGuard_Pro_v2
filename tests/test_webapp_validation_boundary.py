@@ -4,6 +4,7 @@ import logging
 import types
 
 import pytest
+from tests.venue_symbol_fixture import fixture_venue_catalog
 
 from tests.reviewed_creation_fixture import persist_reviewed_fixture
 
@@ -44,6 +45,7 @@ def _payload():
 @pytest.mark.parametrize("raising", [ValueError(SECRET), KeyError(SECRET), RuntimeError(SECRET)])
 async def test_preview_endpoint_bare_exception_static(monkeypatch, raising):
     class Svc:
+        market_data_service = fixture_venue_catalog()
         async def preview_recommendation_async(self, **k):
             raise raising
 
@@ -60,6 +62,7 @@ async def test_preview_endpoint_bare_exception_static(monkeypatch, raising):
 @pytest.mark.asyncio
 async def test_preview_endpoint_domain_error_text_kept(monkeypatch):
     class Svc:
+        market_data_service = fixture_venue_catalog()
         async def preview_recommendation_async(self, **k):
             raise RecommendationValidationError("Entry and SL cannot be equal.")
 
@@ -94,6 +97,7 @@ async def test_all_three_endpoints_bare_exception_static(monkeypatch, which, rai
     from fastapi import Response
 
     class Svc:
+        market_data_service = fixture_venue_catalog()
         async def preview_recommendation_async(self, **k):
             raise raising
 
@@ -225,6 +229,7 @@ async def test_preview_endpoint_h2_stop_rejection_text_displayed(monkeypatch):
     H2_TEXT = "سعر الدخول لأمر STOP_MARKET في الجهة الخاطئة من السعر الحالي، وسيُفعَّل فوراً. استخدم MARKET."
 
     class Svc:
+        market_data_service = fixture_venue_catalog()
         async def preview_recommendation_async(self, **k):
             raise RecommendationValidationError(H2_TEXT)
 

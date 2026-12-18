@@ -1299,6 +1299,14 @@ class WebCommandService:
                     raise WebMarketPreviewAlreadyUsed("This MARKET preview was already used. Read the prior outcome; nothing was saved again.")
                 return existing
 
+        if creation_surface == "web":
+            from capitalguard.application.services.market_data_service import (
+                CURRENT_RECOMMENDATION_VENUE, require_recommendation_venue_symbol,
+            )
+            require_recommendation_venue_symbol(getattr(creation_service, 'market_data_service', None),
+                                                venue=CURRENT_RECOMMENDATION_VENUE,
+                                                asset=fingerprint_payload['asset'], market=fingerprint_payload['market'])
+
         source_draft = None
         draft_ref = recommendation.get('source_draft_ref')
         if draft_ref is not None:

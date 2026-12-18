@@ -1,4 +1,6 @@
 const messages = {
+  UNSUPPORTED_VENUE_SYMBOL: "Core does not list this symbol in the selected market. Nothing was saved.",
+  VENUE_SYMBOL_CATALOG_UNAVAILABLE: "Core could not verify the venue catalog. Nothing was saved.",
   MARKET_REVIEW_CHANGED: "The venue quote or reviewed terms no longer qualify. Recheck the terms and request a new preview.",
   MARKET_PREVIEW_ALREADY_USED: "This signed preview was already used. Check the prior outcome before taking any other action.",
   PREVIEW_REQUIRED: "Request a fresh signed preview before confirming the recommendation.",

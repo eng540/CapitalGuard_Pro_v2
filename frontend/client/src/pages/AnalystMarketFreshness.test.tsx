@@ -8,6 +8,7 @@ const h = vi.hoisted(() => ({
   assets: undefined as undefined | Array<{symbol:string}>,
   refresh: vi.fn(), noop: vi.fn(), preview: {} as Record<string, unknown>,
   confirmError: undefined as undefined | { message: string; data?: unknown },
+  previewError: undefined as undefined | { message: string; data?: unknown },
   recovery: undefined as undefined | {state:string; confirmation?: CoreAnalystRecommendationConfirmation},
   pubRead: {} as Record<string, unknown>, pubRefetch:vi.fn(),
   pub: undefined as CoreAnalystPublicationStatus | undefined,
@@ -31,8 +32,9 @@ vi.mock("@/lib/trpc", () => ({trpc: {
         h.pubInput = input; h.pubPolicy = options.refetchInterval;
         return {data:h.pub, ...h.pubRead, refetch:h.pubRefetch};
       }},
-      previewRecommendation:{useMutation: ({onSuccess,onSettled}: {onSuccess:(result:unknown,input:unknown)=>void;onSettled:()=>void}) => ({mutate:(input:unknown) => {
+      previewRecommendation:{useMutation: ({onSuccess,onSettled}: {onSuccess:(result:unknown,input:unknown)=>void;onSettled:()=>void}) => ({get error() { return h.previewError; }, mutate:(input:unknown) => {
         h.noop(input);
+        if (h.previewError) { onSettled(); return; }
         const channelIds = (input as {channelIds?:number[]}).channelIds ?? [];
         const deliver = () => {
           onSuccess({preview_token:"fixture-preview",asset:"BTCUSDT",market:h.quote?.market,side:"LONG",order_type:"MARKET",
@@ -76,7 +78,7 @@ function delay() {
   const policy=h.options.refetchInterval;
   return typeof policy === "function" ? policy({state:{data:h.quote,dataUpdatedAt:h.updated}}) : policy;
 }
-beforeEach(() => {h.dashboardRead={}; h.dashboardRefetch.mockClear(); window.sessionStorage.clear(); window.localStorage.clear(); h.preview={}; h.confirmError=undefined; h.recovery=undefined; h.assets=undefined; h.pub=undefined; h.pubRead={}; h.pubRefetch.mockClear(); h.pubInput=undefined; h.pubPolicy=undefined; h.channels=[{id:101,title:"Fixture channel"}]; h.channelRead={isError:false,isLoading:false,isFetching:false}; h.channelRefetch.mockClear(); window.localStorage.setItem("cg-analyst-create-preferences:fixture-analyst", JSON.stringify({channelIds:[101]})); h.deferPreview=false; h.resolvePreview=undefined; vi.stubGlobal("React", React); vi.useFakeTimers(); vi.setSystemTime(start); quote(start,start,10_000);});
+beforeEach(() => {h.dashboardRead={}; h.dashboardRefetch.mockClear(); window.sessionStorage.clear(); window.localStorage.clear(); h.preview={}; h.confirmError=undefined; h.previewError=undefined; h.recovery=undefined; h.assets=undefined; h.pub=undefined; h.pubRead={}; h.pubRefetch.mockClear(); h.pubInput=undefined; h.pubPolicy=undefined; h.channels=[{id:101,title:"Fixture channel"}]; h.channelRead={isError:false,isLoading:false,isFetching:false}; h.channelRefetch.mockClear(); window.localStorage.setItem("cg-analyst-create-preferences:fixture-analyst", JSON.stringify({channelIds:[101]})); h.deferPreview=false; h.resolvePreview=undefined; vi.stubGlobal("React", React); vi.useFakeTimers(); vi.setSystemTime(start); quote(start,start,10_000);});
 afterEach(() => {cleanup(); vi.unstubAllGlobals(); vi.useRealTimers(); vi.restoreAllMocks(); h.refresh.mockClear(); h.noop.mockClear();});
 
 const performance = {eligible_for_ranking:false, sample_size:2, win_rate_pct:50, total_pnl_pct:1, profit_factor:1,
@@ -589,4 +591,26 @@ it("blocks a stale selected channel after a successful refresh and only removes 
   expect(h.noop.mock.lastCall?.[0]).toMatchObject({channelIds:[102]});
   expect(h.noop).toHaveBeenCalledTimes(1);
   expect(confirm.matches(":disabled")).toBe(false);
+});
+
+
+it.each(["UNSUPPORTED_VENUE_SYMBOL", "VENUE_SYMBOL_CATALOG_UNAVAILABLE"])("keeps LIMIT confirmation off on a Core catalog refusal %s, not quote absence alone", reason => {
+  h.quote = undefined;
+  h.previewError = {message: "Private upstream reason", data:{analystPreviewReason:reason}};
+  const view = render(<AnalystWorkspace/>);
+  fireEvent.click(screen.getByRole("button", {name:/^بسعر محدد أدخل/}));
+  fireEvent.change(screen.getByRole("textbox", {name:"سعر الدخول"}), {target:{value:"100"}});
+  fireEvent.change(screen.getByRole("textbox", {name:"وقف الخسارة"}), {target:{value:"90"}});
+  fireEvent.change(screen.getByPlaceholderText("هدف 1"), {target:{value:"110"}});
+  fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
+  expect(screen.getByText(/التأكيد معطّل/)).toBeTruthy();
+  expect(screen.queryByText("Private upstream reason")).toBeNull();
+  expect(screen.getByRole("button", {name:"تأكيد وإنشاء"}).matches(":disabled")).toBe(true);
+  expect(h.noop).toHaveBeenCalledTimes(1);
+  h.previewError = undefined;
+  h.preview = {order_type:"LIMIT", entry:"100", initial_lifecycle_status:"PENDING", preview_expires_at:new Date(start+60_000).toISOString()};
+  view.rerender(<AnalystWorkspace/>);
+  fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
+  expect(screen.getByRole("button", {name:"تأكيد وإنشاء"}).matches(":disabled")).toBe(false);
+  expect(h.noop).toHaveBeenCalledTimes(2); // both preview requests, never a confirm
 });
