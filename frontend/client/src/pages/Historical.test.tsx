@@ -16,7 +16,7 @@ const reportRead = vi.fn((_input: {batchId:number}, _options: {enabled:boolean})
 
 vi.mock("@/components/DashboardLayout", () => ({ default: ({ children }: { children: React.ReactNode }) => <main>{children}</main> }));
 vi.mock("@/components/finance-ui", () => ({
-  SectionTitle: ({ title }: { title: string }) => <h2>{title}</h2>,
+  SectionTitle: ({ title, action }: { title: string; action?: React.ReactNode }) => <header><h2>{title}</h2>{action}</header>,
   StatusPill: ({ value }: { value: string }) => <span>{value}</span>,
 }));
 vi.mock("@/components/ui/button", () => ({ Button: ({ children, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement>) => <button {...props}>{children}</button> }));
@@ -70,6 +70,45 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
     historicalState = { isLoading: false, isError: true, data: undefined };
     render(<Historical />);
     expect(screen.getByText("تعذر تحميل سجل المتابعة التاريخي. أعد القراءة للمحاولة مرة أخرى.")).toBeTruthy();
+  });
+
+  it("shows Arabic directions and distinct recorded decision and ledger update times on both layouts", () => {
+    const asOf = "2026-12-18T08:30:00.123456Z";
+    const recorded = "2026-12-17T10:05:00+00:00";
+    const row = { asset: "BTCUSDT", status: "HISTORICAL", trust_tier: "VERIFIED", eligible_for_ranking: false };
+    historicalState = { isLoading: false, isError: false, data: { as_of: asOf, items: [
+      { ...row, public_ref: "HIST-A", side: "LONG", decision_timestamp: recorded },
+      { ...row, public_ref: "HIST-B", side: "SHORT", decision_timestamp: null },
+      { ...row, public_ref: "HIST-C", side: "NEW_SIDE", decision_timestamp: "2026-02-31T10:05:00Z" },
+    ] } };
+    const { container, rerender } = render(<Historical/>);
+    const ledger = screen.getByRole("heading", {name:"سجل المتابعة التاريخي"}).closest("section")!;
+    const card = (ref: string) => within(within(ledger).getAllByText(ref).find(el => el.closest("article"))!.closest("article")!);
+    const tableRow = (ref: string) => within(within(ledger).getAllByText(ref).find(el => el.closest("tr"))!.closest("tr")!);
+    const formatted = new Date(recorded).toLocaleString("ar-SA");
+    expect(card("HIST-A").getByText(/BTCUSDT · شراء/)).toBeTruthy();
+    expect(tableRow("HIST-A").getByText("شراء")).toBeTruthy();
+    expect(card("HIST-B").getByText(/BTCUSDT · بيع/)).toBeTruthy();
+    expect(tableRow("HIST-B").getByText("بيع")).toBeTruthy();
+    expect(card("HIST-C").getByText(/اتجاه غير معروف/)).toBeTruthy();
+    expect(tableRow("HIST-C").getByText("اتجاه غير معروف")).toBeTruthy();
+    expect(card("HIST-A").getByText(formatted).getAttribute("datetime")).toBe(recorded);
+    expect(tableRow("HIST-A").getByText(formatted).getAttribute("datetime")).toBe(recorded);
+    expect(within(ledger).getByText(new Date(asOf).toLocaleString("ar-SA")).getAttribute("datetime")).toBe(asOf);
+    for (const ref of ["HIST-B", "HIST-C"]) {
+      expect(card(ref).getByText("وقت القرار المسجّل: غير متاح")).toBeTruthy();
+      expect(tableRow(ref).getByText("غير متاح")).toBeTruthy();
+    }
+    expect(container.textContent).not.toMatch(/Invalid Date|NEW_SIDE/);
+    for (const bad of [undefined, "0", "not-a-time"]) {
+      historicalState = { isLoading: false, isError: false, data: { as_of: bad, items: [] } };
+      rerender(<Historical/>);
+      expect(screen.getByText("وقت تحديث السجل: غير متاح")).toBeTruthy();
+    }
+    expect(container.textContent).not.toMatch(/Invalid Date|NEW_SIDE/);
+    expect(submit).not.toHaveBeenCalled();
+    expect(outcome).not.toHaveBeenCalled();
+    expect(retryReplay).not.toHaveBeenCalled();
   });
 
   it("shows extracted fields and explains what Core did for a single message", () => {
