@@ -230,6 +230,21 @@ describe("Workspace R4.1 live read model", () => {
     expect(screen.queryByText(/0%/)).toBeNull(); // no bare percentage without a real denominator
   });
 
+  it("links recorded events to their exact tracked reference, including a closed record", () => {
+    const timeline = [{event_type: "TRADE_ACTIVATED", event_timestamp: "2026-08-22T12:01:00Z"}];
+    recommendationsState = {isLoading: false, isError: false, data: {items: [
+      {public_ref: "USR-TEST/T-0003", display_ref: "T-0003", asset: "BTCUSDT", side: "LONG", status: "CLOSED", timeline},
+      {public_ref: "USR-TEST/T-0004", display_ref: "T-0004", asset: "ETHUSDT", side: "SHORT", status: "CANCELLED", timeline},
+    ]}};
+    const view = render(<Workspace />);
+    expect(screen.getByRole("link", {name:"T-0003"}).getAttribute("href")).toBe("/recommendations?ref=USR-TEST%2FT-0003");
+    expect(screen.getByRole("link", {name:"T-0004"}).getAttribute("href")).toBe("/recommendations?ref=USR-TEST%2FT-0004");
+    expect(screen.getAllByRole("link", {name:"التوصيات المتتبعة"}).some(link => link.getAttribute("href") === "/recommendations")).toBe(true);
+    recommendationsState = {...recommendationsState, isError: true};
+    view.rerender(<Workspace />);
+    expect(screen.queryByRole("link", {name:"T-0003"})).toBeNull();
+  });
+
   it("renders Core-backed lifecycle alerts and timeline events", () => {
     render(<Workspace />);
     expect(screen.getByText("حالات سجلاتك")).toBeTruthy();
