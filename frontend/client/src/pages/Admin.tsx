@@ -14,6 +14,7 @@ type ReviewBatch = { id: number; ref: string; status: string; source_kind: strin
 
 type BatchDecision = { batch: ReviewBatch; action: "approve" | "reject" | "ingest" | "replay" };
 const decisionLabels = { approve: "اعتماد الدفعة", reject: "رفض الدفعة", ingest: "إدخال Evidence", replay: "تشغيل Replay Binance" };
+const isCount = (value: number | undefined): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
 export default function Admin() {
   const [decision, setDecision] = React.useState<BatchDecision | null>(null);
@@ -53,6 +54,15 @@ export default function Admin() {
     && Number.isFinite(quality.replay_coverage_percent) && quality.replay_coverage_percent >= 0 && quality.replay_coverage_percent <= 100
     ? qualityReport : undefined;
   const historicalReadiness = trpc.capitalguard.admin.historicalTrustReadiness.useQuery(undefined, adminReadOptions);
+  const readiness = historicalReadiness.data;
+  const readinessSnapshot = readiness?.snapshot;
+  const verifiedReadiness = !historicalReadiness.isError && historicalReadiness.fetchStatus !== "paused"
+    && (readiness?.status === "HOLD" || readiness?.status === "READY_FOR_OWNER_RELEASE") && readinessSnapshot
+    && [readinessSnapshot.sample_size, readinessSnapshot.reviewed_attributions, readinessSnapshot.pending_attributions].every(isCount)
+    && (readinessSnapshot.sample_size === 0 || (Number.isFinite(readinessSnapshot.replay_coverage_percent)
+      && readinessSnapshot.replay_coverage_percent >= 0 && readinessSnapshot.replay_coverage_percent <= 100))
+    && Array.isArray(readiness.reasons) && readiness.reasons.every(reason => typeof reason === "string")
+    ? { status: readiness.status, reasons: readiness.reasons, snapshot: readinessSnapshot } : undefined;
   const inspector = trpc.capitalguard.historicalIntakeDetail.useQuery({ batchId: inspectedBatchId ?? 1 }, { enabled: inspectedBatchId !== null, staleTime: 10_000 });
   const inspectorReport = trpc.capitalguard.historicalIntakeReport.useQuery({ batchId: inspectedBatchId ?? 1 }, { enabled: inspectedBatchId !== null, staleTime: 10_000 });
   const readBatch = inspector.data?.batch;
@@ -82,7 +92,11 @@ export default function Admin() {
       else toast.error("رفض Core تشغيل Replay. لم تتغير أي بيانات.");
     },
   });
-  const values = overview.data ?? { users: 0, channels: 0, pendingReviews: 0, connection: "pending" };
+  const overviewData = !overview.isError && overview.fetchStatus !== "paused" ? overview.data : undefined;
+  const overviewLoading = overview.fetchStatus !== "paused" && overview.isLoading;
+  const queueLoading = batches.fetchStatus !== "paused" && batches.isLoading;
+  const pendingReviews = !batches.isError && batches.fetchStatus !== "paused" && Array.isArray(batches.data)
+    ? batches.data.filter(batch => ["DRY_RUN", "REVIEW_REQUIRED"].includes(batch.status)).length : undefined;
   const liveQueue = batches.data ?? [];
   const needle = queueSearch.trim().toUpperCase();
   const queue = liveQueue.filter(batch => [batch.ref, batch.source_kind, batch.status].some(value => value.toUpperCase().includes(needle)));
@@ -117,7 +131,12 @@ export default function Admin() {
     <div className="mb-6"><p className="mb-2 text-xs font-semibold uppercase tracking-[.2em] text-amber-300">مراجعة المالك</p><h1 className="text-3xl font-semibold">العمليات</h1><p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">ابدأ بمراجعة الدفعات، ثم افحص الأدلة أو أعد التحليل. يُحفظ سبب كل قرار.</p></div><nav aria-label="أقسام العمليات" className="mb-6 grid grid-cols-2 gap-2 rounded-2xl border border-white/8 bg-card/60 p-2 sm:grid-cols-4"><a href="#review-queue" className="rounded-xl px-3 py-2 text-center text-xs text-amber-100 transition hover:bg-amber-300/10">المراجعة</a><a href="#readiness" className="rounded-xl px-3 py-2 text-center text-xs text-amber-100 transition hover:bg-amber-300/10">الجاهزية</a><a href="#operations-feed" className="rounded-xl px-3 py-2 text-center text-xs text-amber-100 transition hover:bg-amber-300/10">الأحداث</a><a href="#quality" className="rounded-xl px-3 py-2 text-center text-xs text-amber-100 transition hover:bg-amber-300/10">الجودة</a></nav>
     <PreviewNotice isLive={hasLiveConnection} />
     {hasLiveConnection && <AnalystAssignment />}
-    <div className="grid gap-4 md:grid-cols-4"><KpiCard label="المستخدمون" value={String(values.users)} icon={<UsersRound className="h-4 w-4"/>} tone="cyan"/><KpiCard label="القنوات" value={String(values.channels)} icon={<DatabaseZap className="h-4 w-4"/>} tone="violet"/><KpiCard label="مراجعات معلّقة" value={String(liveQueue.filter(batch => ["DRY_RUN", "REVIEW_REQUIRED"].includes(batch.status)).length)} icon={<ShieldCheck className="h-4 w-4"/>} tone="amber"/><KpiCard label="حالة الاتصال" value={batches.isSuccess ? "Ready" : batches.isError ? "Error" : "Pending"} icon={<BadgeCheck className="h-4 w-4"/>} tone="emerald"/></div>
+    <section aria-label="نظرة عامة على العمليات" className="grid gap-4 md:grid-cols-4">
+      <KpiCard label="المستخدمون" value={overviewLoading ? "جارٍ التحميل" : isCount(overviewData?.users) ? String(overviewData.users) : "غير متاح"} icon={<UsersRound className="h-4 w-4"/>} tone="cyan"/>
+      <KpiCard label="القنوات" value="غير متاح" change="الملخص لا يقدّم عدداً مقاساً للقنوات" icon={<DatabaseZap className="h-4 w-4"/>} tone="violet"/>
+      <KpiCard label="مراجعات معلّقة" value={queueLoading ? "جارٍ التحميل" : pendingReviews === undefined ? "غير متاح" : String(pendingReviews)} change={!queueLoading && pendingReviews === 0 ? "لا دفعات بانتظار المراجعة في قراءة Core" : undefined} icon={<ShieldCheck className="h-4 w-4"/>} tone="amber"/>
+      <KpiCard label="فحص اتصال Core" value={overviewLoading ? "جارٍ التحقق" : overviewData?.connection === "ready" ? "نجح الفحص" : "تعذّر التحقق"} icon={<BadgeCheck className="h-4 w-4"/>} tone="emerald"/>
+    </section>
     <section id="review-queue" className="mt-6 scroll-mt-6 rounded-3xl border border-white/8 bg-card/70 p-5"><SectionTitle eyebrow="مراجعة الدفعات" title="طابور الاعتماد"/><div className="mb-4 flex flex-wrap gap-3 text-sm"><label className="flex items-center gap-2">بحث <input className="rounded-lg border border-white/15 bg-card px-3 py-2" value={queueSearch} onChange={e => setQueueSearch(e.target.value)} placeholder="المرجع أو الحالة" /></label><label className="flex items-center gap-2">ترتيب <select className="rounded-lg border border-white/15 bg-card px-3 py-2" value={queueSort} onChange={e => setQueueSort(e.target.value)}><option value="core">الترتيب الأصلي</option><option value="reference">حسب المرجع</option><option value="status">حسب الحالة</option></select></label></div>{batches.isLoading ? <p className="py-8 text-sm text-muted-foreground">جارٍ تحميل طابور Core…</p> : batches.isError ? <p className="rounded-2xl border border-rose-400/20 bg-rose-400/5 p-4 text-sm text-rose-100">تعذر جلب طابور Core الحي. لم تُعرض أي بيانات بديلة؛ راجع اتصال API وصلاحية المالك ثم أعد المحاولة.</p> : queue.length === 0 ? <p className="rounded-2xl border border-white/8 bg-white/[.025] p-4 text-sm text-muted-foreground">{needle ? "لا توجد دفعات مطابقة للبحث." : "لا توجد دفعات تاريخية مؤهلة للمراجعة حالياً."}</p> : <div className="space-y-3">{queue.map((batch, index) => <div key={batch.ref} className="grid gap-3 rounded-2xl border border-white/7 bg-white/[.025] p-4 lg:grid-cols-[1.1fr_.9fr_.9fr_1fr_auto] lg:items-center"><div><p className="font-mono text-xs text-amber-200">{index + 1}. {batch.ref}</p><p className="mt-1 text-sm font-medium">{batch.source_kind}</p><p className="mt-1 text-xs text-muted-foreground">مقبول {batch.accepted_records} · مرفوض {batch.rejected_records} · إجمالي {batch.total_records}</p></div><StatusPill value={batch.status}/><span className="text-xs text-muted-foreground">Historical only</span><span className="text-xs text-cyan-200">لا توصية حية ولا UserTrade</span><div className="flex flex-wrap gap-2"><Button size="sm" variant="outline" className="border-violet-400/25 text-violet-100" aria-pressed={inspectedBatchId === batch.id} onClick={() => setInspectedBatch({id:batch.id, ref:batch.ref})}>{inspectedBatchId === batch.id ? "النتائج مفتوحة أدناه" : "استعراض الاستخراج"}</Button>{["DRY_RUN", "REVIEW_REQUIRED"].includes(batch.status) ? <><Button size="sm" className="bg-emerald-400 text-slate-950 hover:bg-emerald-300" disabled={review.isPending} onClick={() => { setSeen(null); setReviewPage(0); setDecision({ batch, action: "approve" }); }}>اعتماد</Button><Button size="sm" variant="outline" className="border-rose-400/25 text-rose-200" disabled={review.isPending} onClick={() => setDecision({ batch, action: "reject" })}>رفض</Button></> : null}{batch.status === "VALIDATED" ? <Button size="sm" className="bg-cyan-400 text-slate-950 hover:bg-cyan-300" disabled={ingest.isPending} onClick={() => setDecision({ batch, action: "ingest" })}>إدخال Evidence</Button> : null}{batch.status === "EVIDENCE_INGESTED" ? batch.replay_ready ? <Button size="sm" className="bg-cyan-400 text-slate-950 hover:bg-cyan-300" disabled={replayBinance.isPending} onClick={() => setDecision({ batch, action: "replay" })}>{replayingBatchId === batch.id ? "جارٍ تشغيل replay…" : `تشغيل Replay Binance (${batch.replay_signal_count})`}</Button> : <span className="rounded-lg border border-amber-400/20 bg-amber-400/5 px-3 py-2 text-xs text-amber-100">{replayBlockMessage(batch)}</span> : null}</div></div>)}</div>}</section>
     {inspectedBatch ? <section ref={inspectorSectionRef} tabIndex={-1} aria-live="polite" aria-busy={batchReadPending} className="mt-6 scroll-mt-6 rounded-3xl border border-violet-400/20 bg-violet-400/[.045] p-5 outline-none">
       <SectionTitle eyebrow="Signals & Results Inspector" title="ما الذي استخرجه النظام؟" action={<Button size="sm" variant="outline" onClick={() => setInspectedBatch(null)}>إغلاق الاستعراض</Button>}/>
@@ -172,7 +191,25 @@ export default function Admin() {
         </dl>
       </>}
     </section>
-    <section className="mt-6 rounded-3xl border border-violet-400/20 bg-violet-400/[.035] p-5"><SectionTitle eyebrow="Historical Public Ranking Gate" title="بوابة اعتماد الثقة التاريخية" action={<StatusPill value={historicalReadiness.data?.status ?? "HOLD"}/>}/>{historicalReadiness.isLoading ? <p className="py-4 text-sm text-muted-foreground">جارٍ فحص بوابة اعتماد التصنيف التاريخي…</p> : historicalReadiness.isError ? <p className="rounded-2xl border border-rose-400/20 bg-rose-400/5 p-4 text-sm text-rose-100">تعذر فحص البوابة؛ يظل التصنيف العام في HOLD ولا يمكن تفسير الخطأ كموافقة.</p> : <><p className="text-sm text-violet-100">هذه البوابة لا تفعّل تجارة أو Copy Trading. التصنيف العام يبقى موقوفاً حتى اكتمال العينة والتغطية ومراجعة الإسناد وقرار التشغيل الصريح.</p><div className="mt-4 grid gap-3 md:grid-cols-4"><KpiCard label="حجم العينة" value={String(historicalReadiness.data?.snapshot.sample_size ?? 0)} icon={<DatabaseZap className="h-4 w-4"/>} tone="violet"/><KpiCard label="تغطية replay" value={`${historicalReadiness.data?.snapshot.replay_coverage_percent ?? 0}%`} icon={<BadgeCheck className="h-4 w-4"/>} tone="cyan"/><KpiCard label="إسنادات مراجعة" value={String(historicalReadiness.data?.snapshot.reviewed_attributions ?? 0)} icon={<ShieldCheck className="h-4 w-4"/>} tone="emerald"/><KpiCard label="مراجعات معلقة" value={String(historicalReadiness.data?.snapshot.pending_attributions ?? 0)} icon={<UsersRound className="h-4 w-4"/>} tone="amber"/></div><div className="mt-4 flex flex-wrap gap-2">{historicalReadiness.data?.reasons.map(reason => <StatusPill key={reason} value={reason}/>)}</div></>}</section>
+    <section aria-label="بوابة اعتماد الثقة التاريخية" className="mt-6 rounded-3xl border border-violet-400/20 bg-violet-400/[.035] p-5">
+      <SectionTitle eyebrow="Historical Public Ranking Gate" title="بوابة اعتماد الثقة التاريخية" action={verifiedReadiness && !historicalReadiness.isLoading ? <span className="rounded-full bg-violet-400/10 px-2.5 py-1 text-center text-[11px] text-violet-100">{verifiedReadiness.status === "HOLD" ? "النشر موقوف" : "بانتظار قرار المالك"}</span> : undefined}/>
+      {historicalReadiness.fetchStatus !== "paused" && (historicalReadiness.isLoading || (!verifiedReadiness && historicalReadiness.isFetching)) ? (
+        <WorkspaceReadState state="loading" message="جارٍ فحص بوابة اعتماد التصنيف التاريخي…" />
+      ) : !verifiedReadiness ? (
+        <WorkspaceReadState state="failure" message="تعذّر فحص بوابة اعتماد التصنيف التاريخي. لا يمكن اعتبار ذلك موافقة على النشر."
+          onRetry={historicalReadiness.fetchStatus !== "paused" ? () => { void historicalReadiness.refetch({cancelRefetch:false}); } : undefined} />
+      ) : <>
+        <p className="text-sm text-violet-100">هذه البوابة لا تفعّل تجارة أو Copy Trading. التصنيف العام يبقى موقوفاً حتى اكتمال العينة والتغطية ومراجعة الإسناد وقرار التشغيل الصريح.</p>
+        <div className="mt-4 grid gap-3 md:grid-cols-4">
+          <KpiCard label="حجم العينة" value={String(verifiedReadiness.snapshot.sample_size)} icon={<DatabaseZap className="h-4 w-4"/>} tone="violet"/>
+          <KpiCard label="نسبة الإشارات التي لها دليل سوق" value={verifiedReadiness.snapshot.sample_size === 0 ? "لا عينة" : `${verifiedReadiness.snapshot.replay_coverage_percent}%`}
+            change={verifiedReadiness.snapshot.sample_size > 0 ? `حجم العينة: ${verifiedReadiness.snapshot.sample_size} إشارة` : "لا إشارات في العينة لقياس التغطية"} icon={<BadgeCheck className="h-4 w-4"/>} tone="cyan"/>
+          <KpiCard label="إسنادات مراجعة" value={String(verifiedReadiness.snapshot.reviewed_attributions)} icon={<ShieldCheck className="h-4 w-4"/>} tone="emerald"/>
+          <KpiCard label="مراجعات معلقة" value={String(verifiedReadiness.snapshot.pending_attributions)} icon={<UsersRound className="h-4 w-4"/>} tone="amber"/>
+        </div>
+        <div className="mt-4 flex flex-wrap gap-2">{verifiedReadiness.reasons.map(reason => <StatusPill key={reason} value={reason}/>)}</div>
+      </>}
+    </section>
     <AlertDialog open={decision !== null} onOpenChange={open => { if (!open) setDecision(null); }}>
       {decision && <AlertDialogContent dir="rtl" className="max-h-[85vh] overflow-y-auto text-right">
         <AlertDialogTitle>{decisionLabels[decision.action]}: {decision.batch.ref}</AlertDialogTitle>

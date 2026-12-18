@@ -2,6 +2,8 @@ import React from "react";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+let overviewState: Record<string, unknown>;
+let readinessState: Record<string, unknown>;
 let batchesState: Record<string, unknown>;
 let operationsState: Record<string, unknown>;
 let qualityState: Record<string, unknown>;
@@ -15,18 +17,73 @@ const stableQuery = { isLoading: false, isError: false, isSuccess: true, data: {
 
 vi.mock("@/components/AnalystAssignment", () => ({ default: () => null }));
 vi.mock("@/components/DashboardLayout", () => ({ default: ({ children }: { children: React.ReactNode }) => <main>{children}</main> }));
-vi.mock("@/components/finance-ui", () => ({ KpiCard: ({ label, value }: { label: string; value: string }) => <div>{label}: {value}</div>, PreviewNotice: () => <div>Preview</div>, SectionTitle: ({ title }: { title: string }) => <h2>{title}</h2>, StatusPill: ({ value }: { value: string }) => <span>{value}</span> }));
+vi.mock("@/components/finance-ui", () => ({ KpiCard: ({ label, value, change }: { label: string; value: string; change?: string }) => <div><span>{label}: {value}</span>{change ? <small>{change}</small> : null}</div>, PreviewNotice: () => <div>Preview</div>, SectionTitle: ({ title, action }: { title: string; action?: React.ReactNode }) => <div><h2>{title}</h2>{action}</div>, StatusPill: ({ value }: { value: string }) => <span>{value}</span> }));
 vi.mock("@/components/ui/button", () => ({ buttonVariants: () => "", Button: ({ children, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement>) => <button {...props}>{children}</button> }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn() } }));
-vi.mock("@/lib/trpc", () => ({ trpc: { capitalguard: { historicalIntakeDetail: { useQuery: () => inspectorDetail }, historicalIntakeReport: { useQuery: () => inspectorReport }, retryHistoricalReplay: { useMutation: () => noopMutation }, admin: { overview: { useQuery: () => ({ data: { users: 0, channels: 0, pendingReviews: 0 } }) }, historicalReviewBatches: { useQuery: () => batchesState }, operationsFeed: { useQuery: () => operationsState }, r5Readiness: { useQuery: () => stableQuery }, historicalTrustQuality: { useQuery: () => qualityState }, historicalTrustReadiness: { useQuery: () => stableQuery }, previewHistoricalBatchReview: { useQuery: (input: {batchId: number; page: number}, options: {enabled: boolean}) => previewRead(input, options) }, reviewHistoricalBatch: { useMutation: () => noopMutation }, ingestHistoricalEvidence: { useMutation: () => noopMutation }, replayReviewedBatchFromBinance: { useMutation: () => ({ isPending: false, mutate: replayMutation }) } } } } }));
+vi.mock("@/lib/trpc", () => ({ trpc: { capitalguard: { historicalIntakeDetail: { useQuery: () => inspectorDetail }, historicalIntakeReport: { useQuery: () => inspectorReport }, retryHistoricalReplay: { useMutation: () => noopMutation }, admin: { overview: { useQuery: () => overviewState }, historicalReviewBatches: { useQuery: () => batchesState }, operationsFeed: { useQuery: () => operationsState }, r5Readiness: { useQuery: () => stableQuery }, historicalTrustQuality: { useQuery: () => qualityState }, historicalTrustReadiness: { useQuery: () => readinessState }, previewHistoricalBatchReview: { useQuery: (input: {batchId: number; page: number}, options: {enabled: boolean}) => previewRead(input, options) }, reviewHistoricalBatch: { useMutation: () => noopMutation }, ingestHistoricalEvidence: { useMutation: () => noopMutation }, replayReviewedBatchFromBinance: { useMutation: () => ({ isPending: false, mutate: replayMutation }) } } } } }));
 
 import Admin from "./Admin";
 
 describe("Admin R4.1 Core read model", () => {
   afterEach(() => cleanup());
-  beforeEach(() => { qualityState = stableQuery; batchesState = { isLoading: false, isError: false, isSuccess: true, data: [], refetch: vi.fn() }; replayMutation = vi.fn(); previewState = {}; previewRead.mockClear(); noopMutation.mutate.mockClear(); operationsState = { data: { events: [], summary: { critical: 0, warning: 0, total: 0 } }, refetch: vi.fn() }; });
+  beforeEach(() => { overviewState = {data:{users:0, channels:0, pendingReviews:0, connection:"ready"}}; readinessState = stableQuery; qualityState = stableQuery; batchesState = { isLoading: false, isError: false, isSuccess: true, data: [], refetch: vi.fn() }; replayMutation = vi.fn(); previewState = {}; previewRead.mockClear(); noopMutation.mutate.mockClear(); operationsState = { data: { events: [], summary: { critical: 0, warning: 0, total: 0 } }, refetch: vi.fn() }; });
   it("renders an explicit empty owner queue without fallback data", () => { render(<Admin />); expect(screen.getByText("لا توجد دفعات تاريخية مؤهلة للمراجعة حالياً.")).toBeTruthy(); });
   it("does not expose manual signal or UTC replay inputs", () => { render(<Admin />); expect(screen.queryByText(/signal_id|UTC|رقم السجل التاريخي/i)).toBeNull(); });
+  it("uses independent source states for overview counts and never treats the channel placeholder as measured", () => {
+    const goodOverview = overviewState.data;
+    const goodBatches = batchesState;
+    overviewState = {isLoading:true}; batchesState = {isLoading:true};
+    const {rerender} = render(<Admin />);
+    const cards = within(screen.getByRole("region", {name:"نظرة عامة على العمليات"}));
+    expect(cards.getByText("المستخدمون: جارٍ التحميل")).toBeTruthy();
+    expect(cards.getByText("مراجعات معلّقة: جارٍ التحميل")).toBeTruthy();
+    expect(cards.getByText("فحص اتصال Core: جارٍ التحقق")).toBeTruthy();
+    overviewState = {isError:true,data:goodOverview}; batchesState = goodBatches;
+    rerender(<Admin />);
+    expect(cards.getByText("المستخدمون: غير متاح")).toBeTruthy();
+    expect(cards.getByText("مراجعات معلّقة: 0")).toBeTruthy();
+    expect(cards.getByText("فحص اتصال Core: تعذّر التحقق")).toBeTruthy();
+    overviewState = {data:goodOverview}; batchesState = {...goodBatches,isError:true};
+    rerender(<Admin />);
+    expect(cards.getByText("المستخدمون: 0")).toBeTruthy();
+    expect(cards.getByText("فحص اتصال Core: نجح الفحص")).toBeTruthy();
+    expect(cards.getByText("مراجعات معلّقة: غير متاح")).toBeTruthy();
+    overviewState = {...overviewState, fetchStatus:"paused"};
+    rerender(<Admin />);
+    expect(cards.getByText("المستخدمون: غير متاح")).toBeTruthy();
+    expect(cards.getByText("القنوات: غير متاح")).toBeTruthy();
+    expect(cards.queryByText("القنوات: 0")).toBeNull();
+  });
+
+  it("withholds coverage and gate status during loading or failure, then distinguishes an empty sample from a measured zero", () => {
+    const refetch = vi.fn();
+    const measured = {...stableQuery.data,status:"READY_FOR_OWNER_RELEASE",snapshot:{...stableQuery.data.snapshot,sample_size:4}};
+    readinessState = {isLoading:true,isFetching:true};
+    const {rerender} = render(<Admin />);
+    const gate = within(screen.getByRole("region", {name:"بوابة اعتماد الثقة التاريخية"}));
+    expect(gate.getByRole("status").textContent).toMatch(/جارٍ فحص/);
+    expect(gate.queryByText(/حجم العينة|النشر موقوف|بانتظار قرار المالك/)).toBeNull();
+    readinessState = {isError:true,data:measured,refetch}; rerender(<Admin />);
+    expect(gate.getByRole("alert").textContent).toMatch(/لا يمكن اعتبار ذلك موافقة/);
+    expect(gate.queryByText(/حجم العينة|بانتظار قرار المالك/)).toBeNull();
+    fireEvent.click(gate.getByRole("button", {name:"إعادة القراءة"}));
+    expect(refetch.mock.calls).toEqual([[{cancelRefetch:false}]]);
+    expect(operationsState.refetch).not.toHaveBeenCalled();
+    expect(noopMutation.mutate).not.toHaveBeenCalled();
+    readinessState = stableQuery; rerender(<Admin />);
+    expect(gate.getByText("حجم العينة: 0")).toBeTruthy();
+    expect(gate.getByText("النشر موقوف")).toBeTruthy();
+    expect(gate.getByText("نسبة الإشارات التي لها دليل سوق: لا عينة")).toBeTruthy();
+    expect(gate.queryByText(/0%/)).toBeNull();
+    readinessState = {data:measured}; rerender(<Admin />);
+    expect(gate.getByText("نسبة الإشارات التي لها دليل سوق: 0%")).toBeTruthy();
+    expect(gate.getByText("حجم العينة: 4 إشارة")).toBeTruthy();
+    expect(gate.getByText("بانتظار قرار المالك")).toBeTruthy();
+    readinessState = {data:{...measured,snapshot:{...measured.snapshot,replay_coverage_percent:undefined}}}; rerender(<Admin />);
+    expect(gate.getByRole("alert")).toBeTruthy();
+    expect(gate.queryByText(/0%|بانتظار قرار المالك/)).toBeNull();
+  });
+
   it("does not turn an unavailable operations feed into zero counts and can retry without a write", () => {
     const refetch = vi.fn();
     const {rerender} = render(<Admin />);
