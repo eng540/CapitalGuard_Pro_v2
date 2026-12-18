@@ -140,3 +140,16 @@ ANALYST_DASHBOARD: Final = {
     "noFirstTargetSample": "لا عيّنة مقاسة لهذا المؤشر.",
     "priceNotCapital": "هذه قراءة لتغيّر السعر، لا لعائد رأس المال.",
 }
+
+
+RECORDED_PRICE_LEVELS: Final = {
+    "heading": "مستويات السعر المسجّلة",
+    "entry": "سعر الدخول المسجّل",
+    "stop": "سعر وقف الخسارة المسجّل",
+    "target": "الهدف",
+    "targetNumber": "الهدف {n}",
+    "unavailable": "غير متاح",
+    "noLevels": "لا توجد مستويات سعر مختلفة تكفي للرسم.",
+    "noTargets": "لا توجد أهداف مسجّلة.",
+    "disclaimer": "يعرض مستويات السجل فقط؛ لا يعرض حركة السوق ولا يثبت تنفيذ أمر.",
+}
