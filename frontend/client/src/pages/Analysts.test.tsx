@@ -76,6 +76,47 @@ describe("authorized analyst Core views", () => {
     view.rerender(<Analysts />);
     expect(screen.queryByRole("meter")).toBeNull();
   });
+  it("keeps the selected comparison and retries it without showing mismatched figures", () => {
+    const two = {code:"AN-2", name:"الثاني", bio:null};
+    const second = {...compareOne, analyst:two, win_rate_pct:29};
+    const authorization = {accountId:71,codes:["AN-1","AN-2"],market:"Futures",days:30};
+    const refetch = vi.fn();
+    const staleResponse = (reports: unknown) => ({isSuccess:true, isFetchedAfterMount:true, fetchStatus:"idle", data:{authorization,reports}, refetch});
+    analystsState = {data:{items:[info,two]}};
+    comparisonState = staleResponse([{...compareOne, analyst:{code:"AN-OTHER",name:"ألّا يظهر"}}, second]);
+    const view = render(<Analysts />);
+    fireEvent.click(screen.getAllByText("أضف للمقارنة")[0]);
+    fireEvent.click(screen.getAllByText("أضف للمقارنة")[0]);
+    for (const badReports of [
+      [{...compareOne, analyst:{code:"AN-OTHER",name:"ألّا يظهر"}}, second],
+      [compareOne],
+      [compareOne,compareOne],
+      [compareOne,second].map(report => ({...report,scope:{...scope,created_from_utc:""}})),
+      [compareOne,{...second, scope:{...scope, market:"Spot"}}],
+      [compareOne,{...second, scope:{...scope, days:90}}],
+      [compareOne,{...second, scope:{...scope, method:"different"}}],
+      [compareOne,{...second, scope:{...scope, audience:"OWN_AUTHORIZED"}}],
+      [compareOne,{...second, scope:{...scope, created_through_utc:"2026-12-16T00:00:00Z"}}],
+    ]) {
+      comparisonState = staleResponse(badReports);
+      view.rerender(<Analysts />);
+      expect(screen.queryByText("ألّا يظهر")).toBeNull();
+      expect(screen.queryByRole("meter")).toBeNull();
+      expect(screen.getByRole("alert").textContent).toBe("تعذر عرض المقارنة.");
+    }
+    fireEvent.click(screen.getByRole("button", {name:"إعادة القراءة"}));
+    expect(refetch.mock.calls).toEqual([[{cancelRefetch:false}]]);
+    expect(compare).toHaveBeenLastCalledWith({codes:["AN-1","AN-2"],market:"Futures",days:30,accountId:71}, expect.objectContaining({enabled:true}));
+    comparisonState = {...comparisonState, isFetching:true, fetchStatus:"fetching"};
+    view.rerender(<Analysts />);
+    expect(screen.queryByRole("button", {name:"إعادة القراءة"})).toBeNull();
+    expect(screen.queryByRole("meter")).toBeNull();
+    comparisonState = staleResponse([compareOne,second]);
+    view.rerender(<Analysts />);
+    expect(screen.getAllByRole("meter")).toHaveLength(2);
+    expect(screen.getByText("73.17%")).toBeTruthy();
+  });
+
   it("links authorized recommendations to an authenticated proof, declaring remaining share and no partial R", () => {
     dossierState = { isSuccess:true, isFetchedAfterMount:true, fetchStatus:"idle", data: { authorization:{accountId:71,code:"AN-1",market:"Futures",days:30}, report: {...compareOne, recommendations:[row]} } };
     render(<Router hook={memoryLocation({ path: "/analysts/AN-1" }).hook}><Route path="/analysts/:code"><AnalystDossier/></Route></Router>);

@@ -24,9 +24,17 @@ export default function Analysts() {
   const enabled = accountId > 0 && auth.user?.role !== "user" && !auth.loading && !auth.error && selected.length >= 2;
   const comparison = trpc.capitalguard.compareAnalysts.useQuery({ codes: selected, market, days, accountId }, { enabled, gcTime: 0, refetchOnMount:"always", refetchOnWindowFocus:"always", retry: false });
   const authorized = comparison.data?.authorization;
+  const reports = comparison.data?.reports;
+  const baseScope = reports?.[0]?.scope;
+  const scopeMatches = Array.isArray(reports) && reports.length === selected.length
+    && baseScope?.method && baseScope.created_from_utc && baseScope.created_through_utc
+    && reports.every((report, i) => report?.analyst?.code === selected[i] && report.scope?.audience === "AUTHORIZED_PUBLISHED"
+      && report.scope.market === market && report.scope.days === days && report.scope.method === baseScope.method
+      && report.scope.created_from_utc === baseScope.created_from_utc && report.scope.created_through_utc === baseScope.created_through_utc);
   const frame = hasFreshAnalystAuthorization(enabled, comparison) && authorized?.accountId === accountId
-    && authorized.market === market && authorized.days === days && authorized.codes.length === selected.length
-    && authorized.codes.every((code, i) => code === selected[i]) ? comparison.data : undefined;
+    && authorized.market === market && authorized.days === days && Array.isArray(authorized.codes)
+    && authorized.codes.length === selected.length && authorized.codes.every((code, i) => code === selected[i])
+    && scopeMatches ? comparison.data : undefined;
   return <DashboardLayout><main dir="rtl" className="mx-auto max-w-[1150px] space-y-6">
     <header><h1 className="text-3xl font-semibold">ملفات المحللين</h1><p className="mt-2 text-muted-foreground">تظهر التوصيات في ملف المحلل حسب صلاحيتك. قارن محللين اثنين أو ثلاثة على السوق والفترة والمنهج نفسه.</p></header>
     <section className="rounded-3xl border border-white/10 bg-card/70 p-5"><SectionTitle title="دليل المحللين"/>
@@ -40,7 +48,7 @@ export default function Analysts() {
     <section className="rounded-3xl border border-white/10 bg-card/70 p-5"><SectionTitle title="مقارنة متكافئة"/>
       <AnalystScopePicker market={market} days={days} onMarket={value => updateScope({ market: value })} onDays={(value: AnalystDays) => updateScope({ days: String(value) })}/>
       <p className="my-4 text-sm text-muted-foreground">لكل طرف تُقارن التوصيات المنشورة التي يحق لك رؤيتها فقط، حتى عند مقارنة ملفك. تُعرض المقامات كما هي بلا ترتيب أو عائد رأس مال.</p>
-      {selected.length < 2 ? <p>اختر محللين للبدء.</p> : enabled && comparison.isFetching ? <p role="status">جارٍ التحقق من الوصول وتحميل المقارنة…</p> : !frame ? <p role="alert">تعذر عرض المقارنة. جرّب فترة أقصر أو اختر محللين آخرين.</p> : <div className="grid gap-3 lg:grid-cols-2">
+      {selected.length < 2 ? <p>اختر محللين للبدء.</p> : enabled && comparison.isFetching ? <WorkspaceReadState state="loading" message="جارٍ التحقق من الوصول وتحميل المقارنة…" /> : !frame ? <WorkspaceReadState state="failure" message="تعذر عرض المقارنة." onRetry={enabled ? () => { void comparison.refetch({cancelRefetch: false}); } : undefined} /> : <div className="grid gap-3 lg:grid-cols-2">
         {frame.reports.map(report => <article key={report.analyst.code} className="min-w-0 rounded-xl border border-white/8 p-4"><h2 className="font-semibold">{report.analyst.name} · <bdi>{report.analyst.code}</bdi></h2><AnalystScopedMetrics report={report} comparison/></article>)}
       </div>}
     </section>
