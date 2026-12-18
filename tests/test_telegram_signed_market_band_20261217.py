@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from capitalguard.config import settings
-from capitalguard.infrastructure.db.models import PublicationDelivery, Recommendation, RecommendationEvent, WebCommandAudit
+from capitalguard.infrastructure.db.models import Channel, PublicationDelivery, Recommendation, RecommendationEvent, WebCommandAudit
 from capitalguard.infrastructure.market.card_quotes import CardObservedQuote
 from capitalguard.interfaces.telegram import conversation_handlers as ch
 from tests.test_p1_unified_activation_20261206 import _service, _analyst, _drain, registry  # noqa: F401
@@ -17,7 +17,7 @@ from tests.test_p1_unified_activation_20261206 import _service, _analyst, _drain
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('market', ['Spot','Futures'])
-@pytest.mark.parametrize('case', ['manual_market','limit','inside','outside','stale','no_venue','channel_changed','picker_review','inside_activation'])
+@pytest.mark.parametrize('case', ['manual_market','limit','inside','outside','stale','no_venue','channel_changed','picker_review','inside_activation','channel_added_after_review','channel_revoked_after_review'])
 async def test_chat_market_proof_and_manual_limit_remain_distinct(registry, monkeypatch, market, case):
     session = registry()
     actor, channel = _analyst(session)
@@ -60,6 +60,24 @@ async def test_chat_market_proof_and_manual_limit_remain_distinct(registry, monk
     q = SimpleNamespace(id='fixture',data=ch.CallbackBuilder.create(ch.CallbackNamespace.RECOMMENDATION,'publish',draft['token'][:12]),
                         from_user=user,answer=AsyncMock(),message=msg,edit_message_text=AsyncMock())
     update.callback_query,update.message=q,None
+    if case == 'channel_added_after_review':
+        assert ch.CHANNEL_PICKER_KEY not in ctx.user_data
+        session.add(Channel(analyst_id=actor.id, telegram_channel_id=channel.telegram_channel_id - 1000,
+                            title='Not on the reviewed card', is_active=True))
+        session.flush()
+    if case == 'channel_revoked_after_review':
+        assert ch.CHANNEL_PICKER_KEY not in ctx.user_data
+        channel.is_active = False
+        session.flush()
+    observed_confirmation_channels = []
+    if case in ('channel_added_after_review', 'channel_revoked_after_review'):
+        original_confirm = ch.WebCommandService.confirm_analyst_recommendation
+
+        async def capture_confirmation(service, db_session, **kwargs):
+            observed_confirmation_channels.append(kwargs['recommendation']['target_channel_ids'])
+            return await original_confirm(service, db_session, **kwargs)
+
+        monkeypatch.setattr(ch.WebCommandService, 'confirm_analyst_recommendation', capture_confirmation)
     if case in ('channel_changed', 'picker_review'):
         ctx.user_data[ch.CHANNEL_PICKER_KEY] = set()
     if case == 'picker_review':
@@ -72,12 +90,19 @@ async def test_chat_market_proof_and_manual_limit_remain_distinct(registry, monk
         refuse.assert_awaited_once_with(update, ctx, '❌ لم يتم اختيار أي قنوات')
     else:
         await inspect.unwrap(ch.review_handler)(update,ctx,db_session=session,db_user=actor)
-    if case in ('outside','stale','channel_changed','picker_review'):
+    if case in ('channel_added_after_review', 'channel_revoked_after_review'):
+        assert observed_confirmation_channels == [{channel.telegram_channel_id}]
+    if case in ('outside','stale','channel_changed','picker_review','channel_revoked_after_review'):
         assert session.query(Recommendation).count()==session.query(RecommendationEvent).count()==session.query(WebCommandAudit).count()==0
+        if case == 'channel_revoked_after_review':
+            assert session.query(PublicationDelivery).count() == 0
         svc.schedule_activation_after_commit.assert_not_called()
         return
     rec = session.query(Recommendation).one()
     assert rec.entry == Decimal('100' if case=='limit' else '104.01')
+    if case == 'channel_added_after_review':
+        delivery = session.query(PublicationDelivery).filter_by(recommendation_id=rec.id).one()
+        assert delivery.telegram_channel_id == channel.telegram_channel_id
     event = session.query(RecommendationEvent).one()
     if case == 'limit':
         assert event.event_type == 'CREATED_PENDING'

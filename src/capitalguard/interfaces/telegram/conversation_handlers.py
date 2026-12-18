@@ -1041,8 +1041,9 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
             if paper:
                 selected_ids = set()
             elif str(draft.get('order_type', '')).upper() == 'MARKET':
-                all_channels = ChannelRepository(db_session).list_by_analyst(db_user.id, only_active=True)
-                selected_ids = set(context.user_data.get(CHANNEL_PICKER_KEY, {ch.telegram_channel_id for ch in all_channels}))
+                # Don't regenerate default destinations after the signed card. An
+                # explicit picker change still goes through the existing guards.
+                selected_ids = set(context.user_data.get(CHANNEL_PICKER_KEY, draft.get('target_channel_ids', ())))
             else:
                 # Send only to the exact set displayed and signed on the new final card.
                 selected_ids = set(draft.get('target_channel_ids', ()))
