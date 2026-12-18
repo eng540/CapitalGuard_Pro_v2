@@ -12,6 +12,7 @@ const h = vi.hoisted(() => ({
   pub: undefined as CoreAnalystPublicationStatus | undefined,
   pubInput: undefined as {publicRef: string} | undefined,
   pubPolicy: undefined as ((query: {state:{data: CoreAnalystPublicationStatus | undefined}}) => number | false) | undefined, channels: undefined as undefined | Array<{id:number;title:string}>,
+  dashboardRead: {} as Record<string, unknown>, dashboardRefetch: vi.fn(),
   channelRead: {isError:false,isLoading:false,isFetching:false}, channelRefetch:vi.fn(),
   deferPreview: false, resolvePreview: undefined as (() => void) | undefined,
 }));
@@ -24,7 +25,7 @@ vi.mock("@/lib/trpc", () => ({trpc: {
       return {data:h.quote, dataUpdatedAt:h.updated, refetch:h.refresh, isLoading:false};
     }}},
     analyst: {
-      dashboard:{useQuery: () => ({})}, assets:{useQuery: () => ({data:h.assets})}, publicationChannels:{useQuery: () => ({data:h.channels,...h.channelRead,refetch:h.channelRefetch})},
+      dashboard:{useQuery: () => ({...h.dashboardRead,refetch:h.dashboardRefetch})}, assets:{useQuery: () => ({data:h.assets})}, publicationChannels:{useQuery: () => ({data:h.channels,...h.channelRead,refetch:h.channelRefetch})},
       recommendationAttempt:{useQuery: () => ({data:h.recovery})}, recommendationPublication:{useQuery: (input: {publicRef:string}, options: {refetchInterval: NonNullable<typeof h.pubPolicy>}) => {
         h.pubInput = input; h.pubPolicy = options.refetchInterval;
         return {data:h.pub, refetch:h.refresh};
@@ -74,8 +75,47 @@ function delay() {
   const policy=h.options.refetchInterval;
   return typeof policy === "function" ? policy({state:{data:h.quote,dataUpdatedAt:h.updated}}) : policy;
 }
-beforeEach(() => {window.sessionStorage.clear(); window.localStorage.clear(); h.preview={}; h.confirmError=undefined; h.recovery=undefined; h.assets=undefined; h.pub=undefined; h.pubInput=undefined; h.pubPolicy=undefined; h.channels=[{id:101,title:"Fixture channel"}]; h.channelRead={isError:false,isLoading:false,isFetching:false}; h.channelRefetch.mockClear(); window.localStorage.setItem("cg-analyst-create-preferences:fixture-analyst", JSON.stringify({channelIds:[101]})); h.deferPreview=false; h.resolvePreview=undefined; vi.stubGlobal("React", React); vi.useFakeTimers(); vi.setSystemTime(start); quote(start,start,10_000);});
+beforeEach(() => {h.dashboardRead={}; h.dashboardRefetch.mockClear(); window.sessionStorage.clear(); window.localStorage.clear(); h.preview={}; h.confirmError=undefined; h.recovery=undefined; h.assets=undefined; h.pub=undefined; h.pubInput=undefined; h.pubPolicy=undefined; h.channels=[{id:101,title:"Fixture channel"}]; h.channelRead={isError:false,isLoading:false,isFetching:false}; h.channelRefetch.mockClear(); window.localStorage.setItem("cg-analyst-create-preferences:fixture-analyst", JSON.stringify({channelIds:[101]})); h.deferPreview=false; h.resolvePreview=undefined; vi.stubGlobal("React", React); vi.useFakeTimers(); vi.setSystemTime(start); quote(start,start,10_000);});
 afterEach(() => {cleanup(); vi.unstubAllGlobals(); vi.useRealTimers(); vi.restoreAllMocks(); h.refresh.mockClear(); h.noop.mockClear();});
+
+it("distinguishes unavailable dashboard data from a genuinely insufficient sample and retries only that read", () => {
+  const health = {eligible_for_ranking:false, sample_size:2, win_rate_pct:50, total_pnl_pct:1, profit_factor:1,
+    max_drawdown_pct:1, risk_exposure_pct:0, signal_health:{avg_minutes_to_first_target:4,target_observation_count:1,reversed_before_entry_count:0}};
+  h.dashboardRead = {isLoading:true,isFetching:true,fetchStatus:"fetching"};
+  const view = openMarket();
+  const summary = screen.getByText("أداء سجل توصياتك");
+  fireEvent.click(summary);
+  const panel = within(summary.closest("details")!);
+  expect(panel.getByRole("status").textContent).toContain("جارٍ تحميل أداء سجل توصياتك");
+  expect(panel.queryByText("عينة غير كافية")).toBeNull();
+
+  h.dashboardRead = {isError:true,fetchStatus:"idle",data:{health}};
+  view.rerender(<AnalystWorkspace/>);
+  expect(panel.getByRole("alert").textContent).toContain("يمكنك متابعة إنشاء التوصية");
+  expect(panel.queryByText("عينة غير كافية")).toBeNull();
+  expect(panel.queryByText("50.0%")).toBeNull();
+  expect(screen.getByRole<HTMLButtonElement>("button", {name:"معاينة آمنة"}).disabled).toBe(false);
+  fireEvent.click(panel.getByRole("button", {name:"إعادة القراءة"}));
+  expect(h.dashboardRefetch.mock.calls).toEqual([[{cancelRefetch:false}]]);
+  expect(h.channelRefetch).not.toHaveBeenCalled();
+  expect(h.noop).not.toHaveBeenCalled();
+
+  h.dashboardRead = {...h.dashboardRead,isFetching:true,fetchStatus:"fetching"};
+  view.rerender(<AnalystWorkspace/>);
+  expect(panel.queryByRole("button", {name:"إعادة القراءة"})).toBeNull();
+  expect(panel.queryByText("عينة غير كافية")).toBeNull();
+  h.dashboardRead = {fetchStatus:"idle",data:{health}};
+  view.rerender(<AnalystWorkspace/>);
+  expect(panel.getByText("عينة غير كافية")).toBeTruthy();
+  expect(panel.getByText("50.0%")).toBeTruthy();
+  expect(screen.getByRole<HTMLInputElement>("textbox", {name:"وقف الخسارة"}).value).toBe("90");
+  expect(screen.getByRole("button", {name:"معاينة آمنة"})).toBeTruthy();
+
+  h.dashboardRead = {fetchStatus:"idle",data:{health:{...health,eligible_for_ranking:true}}};
+  view.rerender(<AnalystWorkspace/>);
+  expect(panel.getByText("مؤهل للترتيب")).toBeTruthy();
+  expect(panel.queryByText("عينة غير كافية")).toBeNull();
+});
 
 it("refreshes a visible MARKET workspace well before the hard expiry on each healthy polling cycle", () => {
   const view=openMarket();
