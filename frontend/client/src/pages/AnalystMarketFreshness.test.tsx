@@ -78,9 +78,11 @@ function delay() {
 beforeEach(() => {h.dashboardRead={}; h.dashboardRefetch.mockClear(); window.sessionStorage.clear(); window.localStorage.clear(); h.preview={}; h.confirmError=undefined; h.recovery=undefined; h.assets=undefined; h.pub=undefined; h.pubInput=undefined; h.pubPolicy=undefined; h.channels=[{id:101,title:"Fixture channel"}]; h.channelRead={isError:false,isLoading:false,isFetching:false}; h.channelRefetch.mockClear(); window.localStorage.setItem("cg-analyst-create-preferences:fixture-analyst", JSON.stringify({channelIds:[101]})); h.deferPreview=false; h.resolvePreview=undefined; vi.stubGlobal("React", React); vi.useFakeTimers(); vi.setSystemTime(start); quote(start,start,10_000);});
 afterEach(() => {cleanup(); vi.unstubAllGlobals(); vi.useRealTimers(); vi.restoreAllMocks(); h.refresh.mockClear(); h.noop.mockClear();});
 
+const performance = {eligible_for_ranking:false, sample_size:2, win_rate_pct:50, total_pnl_pct:1, profit_factor:1,
+  max_drawdown_pct:1, risk_exposure_pct:0, signal_health:{avg_minutes_to_first_target:4,target_observation_count:1,reversed_before_entry_count:0}};
+
 it("distinguishes unavailable dashboard data from a genuinely insufficient sample and retries only that read", () => {
-  const health = {eligible_for_ranking:false, sample_size:2, win_rate_pct:50, total_pnl_pct:1, profit_factor:1,
-    max_drawdown_pct:1, risk_exposure_pct:0, signal_health:{avg_minutes_to_first_target:4,target_observation_count:1,reversed_before_entry_count:0}};
+  const health = performance;
   h.dashboardRead = {isLoading:true,isFetching:true,fetchStatus:"fetching"};
   const view = openMarket();
   const summary = screen.getByText("أداء سجل توصياتك");
@@ -115,6 +117,47 @@ it("distinguishes unavailable dashboard data from a genuinely insufficient sampl
   view.rerender(<AnalystWorkspace/>);
   expect(panel.getByText("مؤهل للترتيب")).toBeTruthy();
   expect(panel.queryByText("عينة غير كافية")).toBeNull();
+});
+
+it("does not display default performance zeros or a ranking judgment for a confirmed empty sample", () => {
+  const zeroResults = {...performance, win_rate_pct:0, total_pnl_pct:0, profit_factor:0, max_drawdown_pct:0,
+    risk_exposure_pct:2.5, signal_health:{avg_minutes_to_first_target:null,target_observation_count:0,reversed_before_entry_count:7}};
+  h.dashboardRead = {fetchStatus:"idle",data:{health:{...zeroResults,sample_size:0}}};
+  const view = openMarket();
+  const summary = screen.getByText("أداء سجل توصياتك");
+  fireEvent.click(summary);
+  const panel = within(summary.closest("details")!);
+  expect(panel.getByRole("status").textContent).toBe("لا نتائج أداء مقاسة. عدد التوصيات المغلقة ذات النتيجة المقاسة: 0.");
+  expect(panel.queryByText("عينة غير كافية")).toBeNull();
+  expect(panel.queryByText("مؤهل للترتيب")).toBeNull();
+  expect(panel.queryByText("0.0%")).toBeNull();
+  expect(panel.queryByText("0.00%")).toBeNull();
+  expect(panel.queryByText("معامل الربح")).toBeNull();
+  expect(panel.queryByRole("button", {name:"إعادة القراءة"})).toBeNull();
+  expect(panel.getByText("مؤشرات خارج عينة الأداء المقاسة")).toBeTruthy();
+  expect(panel.getByText("2.50%")).toBeTruthy();
+  expect(panel.getByText("7")).toBeTruthy();
+  expect(screen.getByRole<HTMLButtonElement>("button", {name:"معاينة آمنة"}).disabled).toBe(false);
+
+  h.dashboardRead = {fetchStatus:"idle",data:{health:{...zeroResults,sample_size:3}}};
+  view.rerender(<AnalystWorkspace/>);
+  expect(panel.queryByText(/لا نتائج أداء مقاسة/)).toBeNull();
+  expect(panel.getByText("عينة غير كافية")).toBeTruthy();
+  expect(panel.getByText("0.0%")).toBeTruthy();
+  expect(panel.getByText("عدد التوصيات المقاسة: 3")).toBeTruthy();
+  expect(panel.getAllByText("0.00%")).toHaveLength(2);
+});
+
+it.each([undefined, -1, 0.5, "0"])("does not turn an invalid sample size (%s) into an empty or measured result", sample_size => {
+  h.dashboardRead = {fetchStatus:"idle",data:{health:{...performance,sample_size}}};
+  openMarket();
+  const summary = screen.getByText("أداء سجل توصياتك");
+  fireEvent.click(summary);
+  const panel = within(summary.closest("details")!);
+  expect(panel.getByRole("alert").textContent).toContain("تعذّر تحميل أداء سجل توصياتك");
+  expect(panel.getByRole("button", {name:"إعادة القراءة"})).toBeTruthy();
+  expect(panel.queryByText(/لا نتائج أداء مقاسة/)).toBeNull();
+  expect(panel.queryByText("50.0%")).toBeNull();
 });
 
 it("refreshes a visible MARKET workspace well before the hard expiry on each healthy polling cycle", () => {

@@ -79,7 +79,8 @@ export default function AnalystWorkspace() {
   const tradeFlow = getAnalystTradeFlow(market, orderType);
   const isMarket = !tradeFlow.manualEntryRequired;
   const dashboard = trpc.capitalguard.analyst.dashboard.useQuery(undefined, { refetchInterval: 30_000, refetchOnWindowFocus: true });
-  const health = dashboard.isError ? undefined : dashboard.data?.health;
+  const healthRead = dashboard.isError ? undefined : dashboard.data?.health;
+  const health = healthRead && Number.isSafeInteger(healthRead.sample_size) && healthRead.sample_size >= 0 ? healthRead : undefined;
   const assets = trpc.capitalguard.analyst.assets.useQuery({ market });
   const channels = trpc.capitalguard.analyst.publicationChannels.useQuery();
   const price = trpc.capitalguard.core.price.useQuery({ symbol, market }, {
@@ -290,15 +291,23 @@ export default function AnalystWorkspace() {
         <WorkspaceReadState state="loading" className="mt-3" message="جارٍ تحميل أداء سجل توصياتك…" /> : !health ?
         <WorkspaceReadState state="failure" className="mt-3" message="تعذّر تحميل أداء سجل توصياتك. يمكنك متابعة إنشاء التوصية."
           onRetry={dashboard.fetchStatus === "idle" ? () => { void dashboard.refetch({ cancelRefetch: false }); } : undefined} /> : <>
-        <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
-          {health.eligible_for_ranking ? <span className="rounded-full bg-emerald-300/10 px-3 py-1 text-xs text-emerald-200">مؤهل للترتيب</span> : <span className="rounded-full bg-amber-300/10 px-3 py-1 text-xs text-amber-200">عينة غير كافية</span>}
-        </div>
-        <AnalystHealthSummary report={health.signal_health} />
-        <div className="mt-4 grid gap-3 sm:grid-cols-3 lg:grid-cols-6">
-          <HealthMetric label="Sample" value={String(health.sample_size)}/><HealthMetric label="Win Rate" value={`${health.win_rate_pct.toFixed(1)}%`}/>
-          <HealthMetric label="PnL" value={`${health.total_pnl_pct.toFixed(2)}%`}/><HealthMetric label="PF" value={health.profit_factor_infinite ? "∞" : health.profit_factor?.toFixed(2) ?? "—"}/>
-          <HealthMetric label="Drawdown" value={`${health.max_drawdown_pct.toFixed(2)}%`}/><HealthMetric label="Exposure" value={`${health.risk_exposure_pct.toFixed(2)}%`}/>
-          <HealthMetric label="Reversed" value={String(health.signal_health.reversed_before_entry_count)}/>
+        {health.sample_size === 0 ? <WorkspaceReadState state="empty" className="mt-3" message="لا نتائج أداء مقاسة. عدد التوصيات المغلقة ذات النتيجة المقاسة: 0." /> : <>
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
+            {health.eligible_for_ranking ? <span className="rounded-full bg-emerald-300/10 px-3 py-1 text-xs text-emerald-200">مؤهل للترتيب</span> : <span className="rounded-full bg-amber-300/10 px-3 py-1 text-xs text-amber-200">عينة غير كافية</span>}
+          </div>
+          <AnalystHealthSummary report={health.signal_health} />
+          <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+            <HealthMetric label="التوصيات المغلقة المقاسة" value={String(health.sample_size)}/>
+            <HealthMetric label="نسبة التوصيات الرابحة" value={`${health.win_rate_pct.toFixed(1)}%`} detail={`عدد التوصيات المقاسة: ${health.sample_size}`}/>
+            <HealthMetric label="مجموع نسب العائد السعري" value={`${health.total_pnl_pct.toFixed(2)}%`}/>
+            <HealthMetric label="معامل الربح" value={health.profit_factor_infinite ? "∞" : health.profit_factor?.toFixed(2) ?? "غير متاح"}/>
+            <HealthMetric label="أقصى تراجع تراكمي" value={`${health.max_drawdown_pct.toFixed(2)}%`}/>
+          </div>
+        </>}
+        <p className="mt-4 text-xs font-semibold text-muted-foreground">مؤشرات خارج عينة الأداء المقاسة</p>
+        <div className="mt-2 grid grid-cols-2 gap-3">
+          <HealthMetric label="مجموع نسب المسافة إلى الوقف للتوصيات المفعّلة" value={`${health.risk_exposure_pct.toFixed(2)}%`}/>
+          <HealthMetric label="إبطال أو انعكاس قبل الدخول" value={String(health.signal_health.reversed_before_entry_count)}/>
         </div>
       </>}
     </details>
@@ -348,7 +357,7 @@ export default function AnalystWorkspace() {
 
 function Step({ title, children }: { title: string; children: React.ReactNode }) { return <div><p className="mb-3 text-xs font-semibold text-cyan-300">{title}</p>{children}</div>; }
 function Metric({ label, value }: { label: string; value: string }) { return <div className="rounded-2xl border border-cyan-300/15 bg-cyan-300/[.04] p-3"><p className="text-xs text-muted-foreground">{label}</p><p className="mt-1 font-mono text-lg text-cyan-200">{value}</p></div>; }
-function HealthMetric({ label, value }: { label: string; value: string }) { return <div className="rounded-xl border border-white/8 bg-white/[.04] p-3"><p className="text-[10px] text-muted-foreground">{label}</p><p className="mt-1 font-mono text-sm text-violet-100">{value}</p></div>; }
+function HealthMetric({ label, value, detail }: { label: string; value: string; detail?: string }) { return <div className="rounded-xl border border-white/8 bg-white/[.04] p-3"><p className="text-xs text-muted-foreground">{label}</p><p className="mt-1 font-mono text-sm text-violet-100"><bdi>{value}</bdi></p>{detail ? <p className="mt-1 text-xs text-muted-foreground">{detail}</p> : null}</div>; }
 function PublicationPanel({ publication, state, tone, isLoading, isError, onRetry }: { publication: CoreAnalystPublicationStatus["publication"] | undefined; state: PublicationState | undefined; tone: { label: string; className: string } | null; isLoading: boolean; isError: boolean; onRetry: () => void }) {
   if (!state) return null;
   if (isLoading && !publication) return <p className="mt-4 text-xs text-cyan-100">جارٍ جلب حالة التسليم من Outbox…</p>;
