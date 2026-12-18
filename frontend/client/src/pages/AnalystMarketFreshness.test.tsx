@@ -1,5 +1,5 @@
 import React from "react";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import type { CoreAnalystPublicationStatus, CoreAnalystRecommendationConfirmation } from "../../../server/core-adapter";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
@@ -12,6 +12,7 @@ const h = vi.hoisted(() => ({
   pub: undefined as CoreAnalystPublicationStatus | undefined,
   pubInput: undefined as {publicRef: string} | undefined,
   pubPolicy: undefined as ((query: {state:{data: CoreAnalystPublicationStatus | undefined}}) => number | false) | undefined, channels: undefined as undefined | Array<{id:number;title:string}>,
+  channelRead: {isError:false,isLoading:false,isFetching:false}, channelRefetch:vi.fn(),
   deferPreview: false, resolvePreview: undefined as (() => void) | undefined,
 }));
 vi.mock("@/components/DashboardLayout", () => ({default: ({children}: {children: React.ReactNode}) => <div>{children}</div>}));
@@ -23,7 +24,7 @@ vi.mock("@/lib/trpc", () => ({trpc: {
       return {data:h.quote, dataUpdatedAt:h.updated, refetch:h.refresh, isLoading:false};
     }}},
     analyst: {
-      dashboard:{useQuery: () => ({})}, assets:{useQuery: () => ({data:h.assets})}, publicationChannels:{useQuery: () => ({data:h.channels})},
+      dashboard:{useQuery: () => ({})}, assets:{useQuery: () => ({data:h.assets})}, publicationChannels:{useQuery: () => ({data:h.channels,...h.channelRead,refetch:h.channelRefetch})},
       recommendationAttempt:{useQuery: () => ({data:h.recovery})}, recommendationPublication:{useQuery: (input: {publicRef:string}, options: {refetchInterval: NonNullable<typeof h.pubPolicy>}) => {
         h.pubInput = input; h.pubPolicy = options.refetchInterval;
         return {data:h.pub, refetch:h.refresh};
@@ -73,7 +74,7 @@ function delay() {
   const policy=h.options.refetchInterval;
   return typeof policy === "function" ? policy({state:{data:h.quote,dataUpdatedAt:h.updated}}) : policy;
 }
-beforeEach(() => {window.sessionStorage.clear(); window.localStorage.clear(); h.preview={}; h.confirmError=undefined; h.recovery=undefined; h.assets=undefined; h.pub=undefined; h.pubInput=undefined; h.pubPolicy=undefined; h.channels=[{id:101,title:"Fixture channel"}]; window.localStorage.setItem("cg-analyst-create-preferences:fixture-analyst", JSON.stringify({channelIds:[101]})); h.deferPreview=false; h.resolvePreview=undefined; vi.stubGlobal("React", React); vi.useFakeTimers(); vi.setSystemTime(start); quote(start,start,10_000);});
+beforeEach(() => {window.sessionStorage.clear(); window.localStorage.clear(); h.preview={}; h.confirmError=undefined; h.recovery=undefined; h.assets=undefined; h.pub=undefined; h.pubInput=undefined; h.pubPolicy=undefined; h.channels=[{id:101,title:"Fixture channel"}]; h.channelRead={isError:false,isLoading:false,isFetching:false}; h.channelRefetch.mockClear(); window.localStorage.setItem("cg-analyst-create-preferences:fixture-analyst", JSON.stringify({channelIds:[101]})); h.deferPreview=false; h.resolvePreview=undefined; vi.stubGlobal("React", React); vi.useFakeTimers(); vi.setSystemTime(start); quote(start,start,10_000);});
 afterEach(() => {cleanup(); vi.unstubAllGlobals(); vi.useRealTimers(); vi.restoreAllMocks(); h.refresh.mockClear(); h.noop.mockClear();});
 
 it("refreshes a visible MARKET workspace well before the hard expiry on each healthy polling cycle", () => {
@@ -402,5 +403,31 @@ it("keeps polling the saved recommendation while any channel remains in progress
   view.rerender(<AnalystWorkspace/>);
   expect(screen.queryByText("Pending fixture channel")).toBeNull();
   expect(screen.getByText(/تعذر تحديث حالة التسليم/)).toBeTruthy();
+  expect(h.noop).not.toHaveBeenCalled();
+});
+
+
+it("distinguishes an unavailable channel list from an empty one and preserves the draft selection on retry", () => {
+  const view = render(<AnalystWorkspace />);
+  const area = within(document.getElementById("cg-publication-channels")!);
+  expect((area.getByRole("checkbox", {name:"Fixture channel"}) as HTMLInputElement).checked).toBe(true);
+  h.channelRead.isError = true;
+  view.rerender(<AnalystWorkspace />);
+  expect(area.getByRole("alert").textContent).toContain("اختيارات المسودة لم تتغير");
+  expect(area.queryByRole("checkbox")).toBeNull();
+  expect(area.getByRole("button", {name:"تحديد الكل"}).matches(":disabled")).toBe(true);
+  fireEvent.click(area.getByRole("button", {name:"إعادة القراءة"}));
+  expect(h.channelRefetch.mock.calls).toEqual([[{cancelRefetch:false}]]);
+  h.channelRead.isFetching = true;
+  view.rerender(<AnalystWorkspace />);
+  expect(area.getByRole("status").textContent).toContain("جارٍ تحميل قنوات النشر");
+  expect(area.queryByRole("button", {name:"إعادة القراءة"})).toBeNull();
+  h.channelRead = {isError:false,isLoading:false,isFetching:false};
+  view.rerender(<AnalystWorkspace />);
+  expect((area.getByRole("checkbox", {name:"Fixture channel"}) as HTMLInputElement).checked).toBe(true);
+  h.channels = [];
+  view.rerender(<AnalystWorkspace />);
+  expect(area.getByRole("status").textContent).toContain("لا توجد قنوات نشر متاحة");
+  expect(area.queryByRole("alert")).toBeNull();
   expect(h.noop).not.toHaveBeenCalled();
 });
