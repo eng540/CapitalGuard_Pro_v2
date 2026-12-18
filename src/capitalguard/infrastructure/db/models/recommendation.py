@@ -75,6 +75,8 @@ class Recommendation(Base):
     profit_stop_price = Column(Numeric(20, 8), nullable=True)
     profit_stop_trailing_value = Column(Numeric(20, 8), nullable=True)
     profit_stop_trailing_unit = Column(String(20), nullable=True)  # F-50: explicit unit; NULL/'legacy_guess' = pre-F-50 rows keep the <=10 heuristic
+    # Active scalar trailing checkpoint; written atomically with the existing stop mutation.
+    trailing_restart_checkpoint = deferred(Column(JSON_TYPE, nullable=True))
     profit_stop_active = Column(Boolean, nullable=False, server_default=sa.text('false'), index=True)
     break_even_after_profit_pct = Column(Numeric(10, 4), nullable=True)
     break_even_buffer = Column(Numeric(20, 8), nullable=False, server_default='0')

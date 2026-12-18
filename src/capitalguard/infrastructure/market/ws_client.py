@@ -632,6 +632,42 @@ class BinanceWSClient:
             "window": window["n"],
         })
 
+    async def verified_restart_prefix(self, symbol, anchor, first):
+        """Read bounded exact pages; no emission or changes to the transport watermark."""
+        pages = self._BACKFILL_COLLAPSE_AFTER_PAGES
+        distance = first['a'] - anchor['a']
+        if distance < 0 or distance > pages * self._BACKFILL_PAGE_LIMIT:
+            return None
+        if not distance:
+            return [] if first == anchor else None
+        next_id, previous_ts = anchor['a'], anchor['T']
+        exact = []
+        for _ in range(pages):
+            rows = await self._rest_get(symbol, next_id, self._BACKFILL_PAGE_LIMIT)
+            if not isinstance(rows, list) or len(rows) > self._BACKFILL_PAGE_LIMIT:
+                return None
+            for row in rows:
+                if (not isinstance(row, dict) or type(row.get('a')) is not int or type(row.get('T')) is not int
+                        or row['T'] < previous_ts or row['a'] != next_id):
+                    return None
+                try:
+                    price = _positive_agg_trade_price(row.get('p'))
+                except (TypeError, ValueError, OverflowError):
+                    return None
+                point = {'a': row['a'], 'T': row['T'], 'p': price}
+                if next_id == anchor['a'] and point != anchor:
+                    return None
+                if next_id == first['a']:
+                    return exact[1:] if point == first else None
+                exact.append(point)
+                next_id += 1
+                previous_ts = row['T']
+            if next_id == first['a']:
+                return exact[1:] if previous_ts <= first['T'] else None
+            if len(rows) < self._BACKFILL_PAGE_LIMIT:
+                return None
+        return None
+
     async def _backfill_symbol(self, symbol: str) -> None:
         """
         Fill the gap [watermark+1 .. head] via fapi aggTrades (fromId inclusive),

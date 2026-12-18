@@ -172,6 +172,16 @@ class StrategyEngine:
             "items": {str(rec_id): item.to_serializable() for rec_id, item in self._state.items()}
         }
 
+    def snapshot_item(self, rec_id: int) -> Optional[Dict[str, Any]]:
+        item = self._state.get(rec_id)
+        return item.to_serializable() if item is not None else None
+
+    def restore_item(self, rec_id: int, snapshot: Dict[str, Any]) -> None:
+        item = _EngineStateItem.from_serializable(snapshot)
+        if item.rec_id != rec_id:
+            raise ValueError('strategy checkpoint identity mismatch')
+        self._state[rec_id] = item
+
     def restore_state(self, blob: Dict[str, Any]) -> None:
         """Restore engine state from serialized blob (as returned by serialize_state)."""
         items = blob.get("items", {})

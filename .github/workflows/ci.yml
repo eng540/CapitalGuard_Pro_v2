@@ -248,6 +248,57 @@ jobs:
         timeout-minutes: 12
         run: |
           pytest -q -rsx -p no:cacheprovider tests/test_pg_alembic_env_url.py tests/test_pg_migrations_roundtrip.py tests/test_pg_migrations_reconcile.py tests/test_pg_migrations_legacy_review_column.py tests/test_pg_dump_restore_historical.py
+      - name: Verify scalar trailing restart on PostgreSQL (no skips)
+        timeout-minutes: 5
+        run: |
+          pytest -q -rsx -p no:cacheprovider --junitxml=pg_trailing_restart.xml tests/test_trailing_startup_product_20261218.py -k test_pg_
+          python - <<'PY'
+          from collections import Counter
+          import xml.etree.ElementTree as ET
+
+          cases = ET.parse('pg_trailing_restart.xml').getroot().findall('.//testcase')
+          for case in sorted(cases, key=lambda c: c.get('name', '')):
+              status = next((tag for tag in ('skipped', 'failure', 'error') if case.find(tag) is not None), 'passed')
+              print(f"{case.get('classname')}::{case.get('name')}: {status}")
+          counts = Counter(case.get('name', '').split('[', 1)[0] for case in cases)
+          expected = {
+              'test_pg_real_engine_startup': 15,
+              'test_pg_trailing_db_pause_bounds_and_resume': 5,
+              'test_pg_trailing_guard_regressions': 2,
+              'test_pg_successful_startup_queue_promotion_resumes_one_ordered_tape': 1,
+              'test_pg_periodic_rebuild_keeps_trailing_terms_fence': 6,
+              'test_pg_workers_race_on_existing_writer': 2,
+              'test_pg_no_stop_move_before_restart': 2,
+              'test_pg_deferring_effect_depends_on_source_coverage': 2,
+              'test_pg_checkpoint_and_upgrade_are_one_transaction': 2,
+              'test_pg_migration_adds_nullable_jsonb_and_refuses_lossy_downgrade': 1,
+          }
+          required = (
+              'test_pg_real_engine_startup[handoff-manual-STALE_REPLAY_REFUSED]',
+              'test_pg_real_engine_startup[handoff-close-ONE_CLOSE_LIVE_AGGTRADE]',
+              'test_pg_workers_race_on_existing_writer[handoff-close]',
+              'test_pg_trailing_db_pause_bounds_and_resume[db-pause-complete]',
+              'test_pg_trailing_db_pause_bounds_and_resume[db-pause-gap]',
+              'test_pg_trailing_db_pause_bounds_and_resume[db-pause-manual]',
+              'test_pg_trailing_db_pause_bounds_and_resume[db-pause-pending-read]',
+              'test_pg_successful_startup_queue_promotion_resumes_one_ordered_tape',
+              'test_pg_trailing_db_pause_bounds_and_resume[db-pause-advancing]',
+              'test_pg_trailing_guard_regressions[regression-refresh-INDEX_FAILURE_DOES_NOT_REEVALUATE_STALE_STOP]',
+              'test_pg_trailing_guard_regressions[regression-no-write-NO_WRITING_FIRST_LIVE_DOES_NOT_DROP_FENCE]',
+              'test_pg_periodic_rebuild_keeps_trailing_terms_fence[periodic-clean]',
+              'test_pg_periodic_rebuild_keeps_trailing_terms_fence[periodic-clean-short]',
+              'test_pg_periodic_rebuild_keeps_trailing_terms_fence[periodic-manual-after-sync]',
+              'test_pg_periodic_rebuild_keeps_trailing_terms_fence[periodic-manual-during-read]',
+              'test_pg_periodic_rebuild_keeps_trailing_terms_fence[periodic-without-sync-clean]',
+              'test_pg_periodic_rebuild_keeps_trailing_terms_fence[periodic-without-sync-manual]',
+          )
+          names = {case.get('name') for case in cases}
+          skipped = sum(case.find('skipped') is not None for case in cases)
+          bad = sum(case.find('failure') is not None or case.find('error') is not None for case in cases)
+          print(f'Trailing PostgreSQL: {len(cases)} cases, {skipped} skipped, {bad} failed')
+          if skipped or bad or counts != expected or not names.issuperset(required):
+              raise SystemExit(f'Trailing PostgreSQL selection incomplete: {dict(counts)}')
+          PY
       - name: Dump PostgreSQL activity and locks (only if the migrations step failed or timed out)
         if: failure() || cancelled()
         run: |

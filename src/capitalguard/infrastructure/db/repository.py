@@ -538,6 +538,7 @@ class RecommendationRepository:
                     "native_order_kind": getattr(rec, "native_order_kind", None),
                     "native_acceptance_revision": getattr(rec, "native_acceptance_revision", None),
                     "processed_events": {e.event_type for e in rec.events},
+                    "trailing_version": max((e.id for e in rec.events), default=None),
                     "profit_stop_mode": getattr(rec, 'profit_stop_mode', 'NONE'),
                     # F-75: an unset value is None (as in the incremental path), never Decimal(0).
                     "profit_stop_price": self._opt_decimal(getattr(rec, 'profit_stop_price', None)),
