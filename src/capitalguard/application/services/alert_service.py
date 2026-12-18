@@ -242,6 +242,8 @@ class AlertService:
         self._trailing_db_pauses: Dict[str, TrailingDBPause] = {}
         self._trailing_check_in_progress: set[str] = set()
         self._trailing_startup_pending: set = set()
+        # Recovery owns memory until its durable terms/anchor change or the item ends.
+        # An index refresh is not evidence of either outcome.
         self._trailing_restore_active: set = set()
         self._replay_horizon_local: Dict[str, set] = {}  # fallback horizon map when no streamer is attached
         # Read-only diagnostics state (written by the background loop, copied under _diag_lock by readers).
@@ -1163,7 +1165,6 @@ class AlertService:
         """
         log.debug("AlertService: worker started for %s", key)
         cold, pending_live, fence = deque(), None, None
-        restored_memory = None
         pause_replay_through = None
         while True:
             replaying = bool(cold)
@@ -1191,18 +1192,12 @@ class AlertService:
                     payload = await queue.get()
                     point = TrailingPoint.from_payload(payload, key)
                     is_first_live = not isinstance(payload, dict) or not (payload.get('control') or payload.get('replay'))
-                    if fence is not None and restored_memory is not None:
-                        if self.strategy_engine.item_identity(fence.rec_id) is not restored_memory:
-                            fence, restored_memory = None, None
                     if fence is not None and not (isinstance(payload, dict) and payload.get('control')):
                         if is_first_live:
-                            if restored_memory is None:
-                                pending_live = payload
-                                continue
                             check_live = True
                         else:
                             refreshed = await self._abandon_trailing_restart(key, fence, 'SCOPE_VERSION_CHANGED')
-                            fence, restored_memory = None, None
+                            fence = None
                             if not refreshed or key in self._trailing_db_pauses:
                                 self._pause_trailing_db(key, queue, payload)
                                 continue
@@ -1245,12 +1240,12 @@ class AlertService:
                     status = await self._check_trailing_live_version(key, fence)
                     if status == 'DB_UNVERIFIED' or key in self._trailing_db_pauses:
                         self._discard_trailing_memory(fence)
-                        fence, restored_memory = None, None
+                        fence = None
                         self._pause_trailing_db(key, queue, payload)
                         continue
                     if status:
                         refreshed = await self._abandon_trailing_restart(key, fence, status)
-                        fence, restored_memory = None, None
+                        fence = None
                         if not refreshed or key in self._trailing_db_pauses:
                             self._pause_trailing_db(key, queue, payload)
                             continue
@@ -1474,9 +1469,6 @@ class AlertService:
                 all_actions = strategy_actions + core_actions
 
                 if not all_actions:
-                    if handoff:
-                        self._trailing_restore_active.discard(fence.rec_id)
-                        restored_memory = self.strategy_engine.item_identity(fence.rec_id)
                     await self._refresh_index_if_mutated(key)
                     self._mark_tick_finished(key)
                     done()
@@ -1501,10 +1493,7 @@ class AlertService:
                     if (handoff or replaying) and terminal:
                         cold.clear()
                         self._trailing_restore_active.discard(fence.rec_id)
-                        fence, restored_memory = None, None
-                    elif handoff:
-                        self._trailing_restore_active.discard(fence.rec_id)
-                        restored_memory = self.strategy_engine.item_identity(fence.rec_id)
+                        fence = None
                 finally:
                     self._mark_tick_finished(key)
 
@@ -1515,7 +1504,7 @@ class AlertService:
                 cold.clear()
                 bounds = (payload['agg_id'], pause_replay_through) if replaying and pause_replay_through is not None else None
                 refreshed = await self._abandon_trailing_restart(key, fence, str(exc), bounds=bounds)
-                fence, restored_memory = None, None
+                fence = None
                 if handoff:
                     # No stale write occurred. Judge this same real observation once with
                     # the refreshed ordinary live index; do not drop it or wait for another.
@@ -1533,7 +1522,7 @@ class AlertService:
                     cold.clear()
                     bounds = (payload['agg_id'], pause_replay_through) if replaying and pause_replay_through is not None else None
                     refreshed = await self._abandon_trailing_restart(key, fence, 'WRITER_UNVERIFIED', bounds=bounds)
-                    fence, restored_memory = None, None
+                    fence = None
                     paused = not refreshed or key in self._trailing_db_pauses
                     if paused:
                         self._pause_trailing_db(key, queue, payload if handoff else pending_live, replay=unresolved)
@@ -2185,15 +2174,25 @@ class AlertService:
                         if t.get("item_type") in {"recommendation", "user_trade"} and t.get("id") not in _state:
                             self.strategy_engine.initialize_state_for_recommendation(t)
                 return
+        # A full refresh may use a snapshot read before a concurrent stop edit,
+        # or see this worker's own commit before its fence has advanced. Neither
+        # snapshot retires the fence. Keep the memory private to recovery; the
+        # worker checks the committed version before the next live evaluation,
+        # and the existing writers lock/check it again before effects.
         restored = {rec_id: self.strategy_engine.snapshot_item(rec_id) for rec_id in self._trailing_restore_active}
         self.strategy_engine.clear_all_states()
+        recovered = set()
         for triggers in new_index.values():
             for t in triggers:
                 if t.get("item_type") in {"recommendation", "user_trade"}:
                     if restored.get(t.get('id')) is not None and self._is_scalar_trailing(t):
-                        self.strategy_engine.restore_item(t['id'], restored[t['id']])
+                        recovered.add(t['id'])
                     else:
                         self.strategy_engine.initialize_state_for_recommendation(t)
+        # Recommendation and user-trade ids are separate DB namespaces. A later
+        # seed from a user trade must not replace the recovered recommendation.
+        for rec_id in recovered:
+            self.strategy_engine.restore_item(rec_id, restored[rec_id])
 
     async def _run_index_sync(self, interval_seconds: int = 600) -> None:
         """شبكة أمان — كل 10 دقائق فقط."""

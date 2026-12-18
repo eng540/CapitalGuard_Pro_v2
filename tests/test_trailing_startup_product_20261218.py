@@ -61,6 +61,10 @@ def child(path, phase, stamp, gate=None):
                     event_data={'schema': 1, 'revision': 1, 'terms': effective_terms(rec)}))
     db_pause_phase = phase.startswith('db-pause-')
     bounded_read_probe = phase == 'regression-refresh'
+    periodic_probe = phase.startswith('periodic-')
+    do_periodic_cycle = periodic_probe and '-without-sync-' not in phase
+    manual_after_snapshot = phase == 'periodic-manual-during-read'
+    periodic_manual = periodic_probe and 'manual' in phase
     hung_read_probe = phase == 'db-pause-pending-read'
     advancing_probe = phase == 'db-pause-advancing'
     if db_pause_phase:
@@ -177,13 +181,48 @@ def child(path, phase, stamp, gate=None):
             return False
         return await original_refresh()
     alert.build_triggers_index_preserving_state = local_refresh
-    observed_order, old_peak_on_next_live = [], []
+    sync_gate = periodic_done = None
+    parked_read, release_read, arm_park = threading.Event(), threading.Event(), threading.Event()
+    if periodic_probe:
+        original_sync = alert._run_index_sync
+        original_build = alert.build_triggers_index
+        original_read = alert._read_trigger_index
+
+        async def scheduled_sync():
+            nonlocal sync_gate, periodic_done
+            sync_gate, periodic_done = asyncio.Event(), asyncio.Event()
+            await sync_gate.wait()
+            await original_sync(interval_seconds=.01)  # real periodic path, test clock only
+
+        def read_with_park():
+            snapshot = original_read()
+            if manual_after_snapshot and arm_park.is_set() and not parked_read.is_set():
+                assert snapshot[key][0]['stop_loss'] == D(101)
+                parked_read.set()
+                assert release_read.wait(5)
+            return snapshot
+
+        async def observe_periodic_build():
+            built = await original_build()
+            if asyncio.current_task() is alert._index_sync_task:
+                assert built
+                periodic_done.set()
+                await asyncio.Future()  # keep the second cycle out of this ordered fixture
+            return built
+
+        alert._run_index_sync = scheduled_sync
+        alert._read_trigger_index = read_with_park
+        alert.build_triggers_index = observe_periodic_build
+    observed_order, old_peak_on_next_live, periodic_peak_on_live = [], [], []
     original_evaluate = alert._evaluate_strategy_actions
     async def observe_eval(key, triggers, tick):
         if key == symbol + ':' + market:
             if phase == 'regression-no-write' and tick['agg_id'] == 14:
                 current_memory = engine.snapshot_item(1)
                 old_peak_on_next_live.append(current_memory is not None and D(current_memory['highest']) >= D(111))
+            if periodic_probe and tick['agg_id'] == 14:
+                state = engine.snapshot_item(1)
+                periodic_peak_on_live.append(D(state['lowest' if short else 'highest']) if state else None)
             observed_order.append(tick['agg_id'])
         return await original_evaluate(key, triggers, tick)
     alert._evaluate_strategy_actions = observe_eval
@@ -249,7 +288,7 @@ def child(path, phase, stamp, gate=None):
             if phase == 'deferred-complete':
                 return [{'a': i, 'T': stamp + i, 'p': p} for i, p in [(10, '110'), (11, '111'), (12, '100.5')]]
             middle = {'safe-flat': '109.5', 'target-boundary': '300', 'handoff-manual': '101.5', 'handoff-close': '101.5',
-                      'handoff-target': '101.5', 'handoff-still-valid': '101.5', 'handoff-target-manual': '101.5', 'regression-refresh': '101.5', 'regression-no-write': '101.5'}.get(phase, '101.5' if 'safe' in phase else '100.5')
+                      'handoff-target': '101.5', 'handoff-still-valid': '101.5', 'handoff-target-manual': '101.5', 'regression-refresh': '101.5', 'regression-no-write': '101.5'}.get(phase, '101.5' if ('safe' in phase or periodic_probe) else '100.5')
             return [{'a': 11, 'T': stamp + 11, 'p': str(px(111))}, {'a': 12, 'T': stamp + 12, 'p': str(px(middle))}]
         async def inject(self, n, price):
             await self.source_client._route_tick({'symbol': symbol, 'agg_id': n, 'venue_ts': stamp+n, 'price': float(px(price))})
@@ -286,6 +325,60 @@ def child(path, phase, stamp, gate=None):
                         await self.emit(12, '109.5')  # already observed; did not make a stop change
                 elif phase == 'unanchored':
                     await self.emit(13, 103)
+                elif periodic_probe:
+                    from capitalguard.application.services.trailing_restart import latest_event_id
+                    def committed_terms():
+                        with uow.independent_read_session() as session:
+                            rec = session.query(Recommendation).filter_by(asset=symbol).one()
+                            return rec.id, latest_event_id(session, rec.id), rec.stop_loss
+
+                    async def edit_after_read():
+                        writer = LifecycleService(repo, notifier, outbox_service=PublicationOutboxService(repo, notifier))
+                        await writer.update_sl_for_user_async(original[0], None, D(98))
+                        after_edit = committed_terms()
+                        assert after_edit[1] > original[1] and after_edit[2] == D(98)
+
+                    await self.emit(13, 110)
+                    original = committed_terms()
+                    restored_peak = 'lowest' if short else 'highest'
+                    assert original[2] == px(101) and D(engine.snapshot_item(1)[restored_peak]) == px(111)
+                    assert observed_order == [12, 13]
+                    assert sync_gate is not None and periodic_done is not None
+                    generation = alert._index_generation
+                    if do_periodic_cycle:
+                        arm_park.set()
+                        sync_gate.set()
+                        if manual_after_snapshot:
+                            assert await asyncio.to_thread(parked_read.wait, 5)
+                            try:
+                                assert committed_terms() == original
+                                await edit_after_read()
+                            finally:
+                                release_read.set()
+                        await asyncio.wait_for(periodic_done.wait(), 5)
+                        assert alert._index_generation > generation
+                        # The older review head lost valid memory here, even if version did not change.
+                        retained_peak = D(engine.snapshot_item(1)[restored_peak])
+                    else:
+                        retained_peak = D(engine.snapshot_item(1)[restored_peak])
+                    if not manual_after_snapshot:
+                        assert committed_terms() == original
+                        if periodic_manual:
+                            await edit_after_read()
+                    if periodic_manual:
+                        # Both edit timings deliberately leave the worker with a stale published index.
+                        assert alert.active_triggers[key][0]['stop_loss'] == D(101)
+                    await self.emit(14, '100.5')
+                    result = query()
+                    if periodic_manual:
+                        assert result[:2] == ('ACTIVE', D(98)) and result[3:] == ([], 0), result
+                        assert periodic_peak_on_live == [D(100)], periodic_peak_on_live
+                    else:
+                        assert result[:2] == ('CLOSED', px(101)) and len(result[3]) == result[4] == 1, result
+                        assert D(str(result[3][0]['price'])) == px('100.5')
+                        assert result[3][0]['venue_crossing']['agg_trade_id'] == '14'
+                        assert periodic_peak_on_live == [px(111)], periodic_peak_on_live
+                    assert retained_peak == px(111), (retained_peak, query())
                 elif phase == 'regression-no-write':
                     await self.emit(13, 110)
                     assert observed_order == [12,13] and query()[:2] == ('ACTIVE', D(101))
@@ -448,7 +541,9 @@ def child(path, phase, stamp, gate=None):
         release.set()
     assert completed.wait(20) and not exceptions, exceptions
     status, stop, moves, closes, notices = query()
-    if db_pause_phase:
+    if periodic_probe:
+        print('PERIODIC_REBUILD_KEEPS_TERMS_FENCE', flush=True)
+    elif db_pause_phase:
         assert status == 'CLOSED' and len(closes) == notices == 1
         assert sum(msg.startswith('TRAILING_DB_PAUSE ') for msg in affected_notices) == 1
         ev = closes[0]['venue_crossing']
@@ -736,6 +831,14 @@ def test_pg_trailing_guard_regressions(pg_target, phase, witness):
     run(pg_target, 'seed', stamp)
     out, _ = run(pg_target, phase, stamp)
     assert witness in out
+
+@pytest.mark.parametrize('phase', ['periodic-clean', 'periodic-clean-short', 'periodic-manual-after-sync',
+    'periodic-manual-during-read', 'periodic-without-sync-clean', 'periodic-without-sync-manual'])
+def test_pg_periodic_rebuild_keeps_trailing_terms_fence(pg_target, phase):
+    stamp = int(time.time() * 1000) + 30000
+    run(pg_target, 'seed-short' if 'short' in phase else 'seed', stamp)
+    out, _ = run(pg_target, phase, stamp)
+    assert 'PERIODIC_REBUILD_KEEPS_TERMS_FENCE' in out
 
 if __name__ == '__main__':
     _, path, phase, stamp, *gate = sys.argv

@@ -265,6 +265,7 @@ jobs:
               'test_pg_real_engine_startup': 15,
               'test_pg_trailing_db_pause_bounds_and_resume': 5,
               'test_pg_trailing_guard_regressions': 2,
+              'test_pg_periodic_rebuild_keeps_trailing_terms_fence': 6,
               'test_pg_workers_race_on_existing_writer': 2,
               'test_pg_no_stop_move_before_restart': 2,
               'test_pg_deferring_effect_depends_on_source_coverage': 2,
@@ -282,6 +283,12 @@ jobs:
               'test_pg_trailing_db_pause_bounds_and_resume[db-pause-advancing]',
               'test_pg_trailing_guard_regressions[regression-refresh-INDEX_FAILURE_DOES_NOT_REEVALUATE_STALE_STOP]',
               'test_pg_trailing_guard_regressions[regression-no-write-NO_WRITING_FIRST_LIVE_DOES_NOT_DROP_FENCE]',
+              'test_pg_periodic_rebuild_keeps_trailing_terms_fence[periodic-clean]',
+              'test_pg_periodic_rebuild_keeps_trailing_terms_fence[periodic-clean-short]',
+              'test_pg_periodic_rebuild_keeps_trailing_terms_fence[periodic-manual-after-sync]',
+              'test_pg_periodic_rebuild_keeps_trailing_terms_fence[periodic-manual-during-read]',
+              'test_pg_periodic_rebuild_keeps_trailing_terms_fence[periodic-without-sync-clean]',
+              'test_pg_periodic_rebuild_keeps_trailing_terms_fence[periodic-without-sync-manual]',
           )
           names = {case.get('name') for case in cases}
           skipped = sum(case.find('skipped') is not None for case in cases)
