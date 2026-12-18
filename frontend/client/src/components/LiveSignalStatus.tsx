@@ -7,14 +7,16 @@ export default function LiveSignalStatus() {
   const signals = trpc.capitalguard.recommendations.useQuery(undefined, { refetchInterval: 15_000, refetchOnWindowFocus: true });
   const rows = signals.isError || signals.fetchStatus === "paused" ? undefined : signals.data?.items;
   const loading = signals.isLoading || (!rows && signals.isFetching);
-  const known = useRef<Set<string>>(new Set());
+  const known = useRef<Set<string> | null>(null);
   const [permission, setPermission] = useState<NotificationPermission | "unsupported">(() => typeof Notification === "undefined" ? "unsupported" : Notification.permission);
   useEffect(() => {
     if (!rows) return;
     const refs: string[] = rows.map(row => row.public_ref).filter(Boolean);
-    if (!known.current.size) { refs.forEach(ref => known.current.add(ref)); return; }
-    const incoming = refs.filter(ref => !known.current.has(ref));
-    incoming.forEach(ref => known.current.add(ref));
+    const baseline = known.current;
+    // An empty successful read is still a baseline for the next update.
+    if (baseline === null) { known.current = new Set(refs); return; }
+    const incoming = refs.filter(ref => !baseline.has(ref));
+    incoming.forEach(ref => baseline.add(ref));
     if (incoming.length && permission === "granted") new Notification("CapitalGuard · إشارة جديدة", { body: `${incoming.length} إشارة جديدة متاحة للمراجعة.` });
   }, [rows, permission]);
   const requestPermission = async () => { if (typeof Notification === "undefined") return; setPermission(await Notification.requestPermission()); };
