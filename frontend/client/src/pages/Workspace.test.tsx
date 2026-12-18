@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 let queryState: Record<string, unknown>;
 let recommendationsState: Record<string, unknown>;
 let channelState: Record<string, unknown>;
+let channelMutationPending: boolean;
+const readChannels = vi.fn((_input: { afterId: number }) => channelState);
 let ledgerState: Record<string, unknown>;
 const ledgerRead = vi.fn((_input?: undefined, _options?: { refetchOnWindowFocus: boolean; retry: boolean }) => ledgerState);
 const setFollowing = vi.fn();
@@ -18,7 +20,7 @@ vi.mock("@/components/finance-ui", () => ({
   StatusPill: ({ value }: { value: string }) => <span>{value}</span>,
 }));
 vi.mock("@/lib/trpc", () => ({
-  trpc: { capitalguard: { core: { traderSnapshot: { useQuery: () => queryState } }, recommendations: { useQuery: () => recommendationsState }, privateLedgerSummary: { useQuery: (...args: Parameters<typeof ledgerRead>) => ledgerRead(...args) }, channelFollowing: { useQuery: () => channelState }, setChannelFollowing: { useMutation: () => ({ mutate: setFollowing }) } } },
+  trpc: { capitalguard: { core: { traderSnapshot: { useQuery: () => queryState } }, recommendations: { useQuery: () => recommendationsState }, privateLedgerSummary: { useQuery: (...args: Parameters<typeof ledgerRead>) => ledgerRead(...args) }, channelFollowing: { useQuery: (input: {afterId: number}) => readChannels(input) }, setChannelFollowing: { useMutation: () => ({ mutate: setFollowing, isPending: channelMutationPending }) } } },
 }));
 
 import Workspace from "./Workspace";
@@ -28,6 +30,8 @@ describe("Workspace R4.1 live read model", () => {
 
   beforeEach(() => {
     setFollowing.mockReset();
+    readChannels.mockClear();
+    channelMutationPending = false;
     ledgerRead.mockClear();
     ledgerState = {data: {row_count: 7, as_of_utc: "2026-12-17T00:00:00+00:00", scope: {kind: "ANALYST_SCALAR_RECOMMENDATIONS"}, outcome: {denominator: 4, wins: 3, losses: 0, breakeven: 1, win_rate_pct: "75.00", method: "summary_c_v1", basis_mix: {WEIGHTED_EXITS: 4}}}};
     channelState = { data: { items: [{ id: 7, title: "Fixture channel", following: true, version: "active-v1" }] } };
@@ -118,6 +122,63 @@ describe("Workspace R4.1 live read model", () => {
     fireEvent.click(screen.getByRole("button", { name: "استئناف المتابعة" }));
     expect(setFollowing).toHaveBeenLastCalledWith({ watchId: 7, following: true, expectedVersion: "paused-v2" });
     expect(screen.getAllByText("UT-42").length).toBeGreaterThan(0);
+  });
+
+  it("retries the same failed channel page or returns to the previous cursor without changing following", () => {
+    const refetch = vi.fn();
+    const page1 = {items:[{id:50,title:"Fixture first",following:true,version:"one"}], next_after_id:50};
+    const page2 = {items:[{id:100,title:"Fixture second",following:true,version:"two"}], next_after_id:100};
+    const page3 = {items:[{id:101,title:"Fixture third",following:true,version:"three"}], next_after_id:null};
+    channelState = {data:page1, fetchStatus:"idle", refetch};
+    const view = render(<Workspace/>);
+    expect(readChannels).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", {name:"إدارة متابعة القنوات"}));
+    expect(readChannels).toHaveBeenLastCalledWith({afterId:0});
+    fireEvent.click(screen.getByRole("button", {name:"المزيد من القنوات"}));
+    expect(readChannels).toHaveBeenLastCalledWith({afterId:50});
+    channelState = {...channelState, data:page2};
+    view.rerender(<Workspace/>);
+    fireEvent.click(screen.getByRole("button", {name:"المزيد من القنوات"}));
+    expect(readChannels).toHaveBeenLastCalledWith({afterId:100});
+    channelState = {...channelState, data:page3, isError:true};
+    view.rerender(<Workspace/>);
+    expect(screen.getByRole("alert").textContent).toContain("تعذر تحميل صفحة متابعة القنوات");
+    expect(screen.queryByText(/Fixture third/)).toBeNull();
+    expect(screen.queryByRole("button", {name:"إيقاف متابعة الإشارات الجديدة"})).toBeNull();
+    fireEvent.click(screen.getByRole("button", {name:"إعادة القراءة"}));
+    expect(refetch.mock.calls).toEqual([[{cancelRefetch:false}]]);
+    expect(readChannels).toHaveBeenLastCalledWith({afterId:100});
+    channelState = {...channelState, isFetching:true, fetchStatus:"fetching"};
+    view.rerender(<Workspace/>);
+    expect(screen.getByText("جارٍ تحميل صفحة متابعة القنوات…")).toBeTruthy();
+    expect(screen.queryByRole("button", {name:"إعادة القراءة"})).toBeNull();
+    fireEvent.click(screen.getByRole("button", {name:"صفحة القنوات السابقة"}));
+    expect(readChannels).toHaveBeenLastCalledWith({afterId:50});
+    channelState = {data:page2, fetchStatus:"idle", refetch};
+    view.rerender(<Workspace/>);
+    expect(screen.getByText(/Fixture second/)).toBeTruthy();
+    expect(setFollowing).not.toHaveBeenCalled();
+  });
+
+  it("keeps a backward route from an empty channel page and disables navigation during a following mutation", () => {
+    channelState = {data:{items:[{id:50,title:"Fixture first",following:true,version:"one"}],next_after_id:50},fetchStatus:"idle"};
+    const view = render(<Workspace/>);
+    fireEvent.click(screen.getByRole("button", {name:"إدارة متابعة القنوات"}));
+    fireEvent.click(screen.getByRole("button", {name:"المزيد من القنوات"}));
+    channelState = {data:{items:[],next_after_id:null},fetchStatus:"idle"};
+    channelMutationPending = true;
+    view.rerender(<Workspace/>);
+    expect(screen.getByText("لا قنوات متابعة في هذه الصفحة.")).toBeTruthy();
+    expect(screen.queryByRole("button", {name:"إعادة القراءة"})).toBeNull();
+    const previous = screen.getByRole<HTMLButtonElement>("button", {name:"صفحة القنوات السابقة"});
+    expect(previous.disabled).toBe(true);
+    fireEvent.click(previous);
+    expect(readChannels).toHaveBeenLastCalledWith({afterId:50});
+    channelMutationPending = false;
+    view.rerender(<Workspace/>);
+    fireEvent.click(previous);
+    expect(readChannels).toHaveBeenLastCalledWith({afterId:0});
+    expect(setFollowing).not.toHaveBeenCalled();
   });
 
   it("renders owned live Core positions without preview portfolio data", () => {
