@@ -61,8 +61,8 @@ function quote(stamp: number, fetched: number, remaining: number, market = "Futu
 }
 function openMarket(market = "Futures") {
   const view = render(<AnalystWorkspace/>);
-  if (market === "Spot") fireEvent.click(screen.getByRole("button", {name:/^Spot شراء/}));
-  fireEvent.click(screen.getByRole("button", {name:/^Market يحتاج/}));
+  if (market === "Spot") fireEvent.click(screen.getByRole("button", {name:/^فوري شراء/}));
+  fireEvent.click(screen.getByRole("button", {name:/^بسعر السوق يحتاج/}));
   for (const [label, value] of [["أدنى دخول MARKET", "103.90"], ["أعلى دخول MARKET", "104.10"]]) {
     const field = screen.queryByLabelText(label);
     if (field) fireEvent.change(field, {target:{value}});
@@ -329,7 +329,7 @@ it("retries an unchanged unresolved attempt, but recovers it by reference after 
 it("never replaces a manually entered asset when a market's suggestions arrive or refresh", () => {
   h.preview = {order_type:"LIMIT", asset:"ADAUSDT", entry:"100", preview_expires_at:new Date(start + 60_000).toISOString()};
   const view = render(<AnalystWorkspace/>);
-  fireEvent.click(screen.getByRole("button", {name:/^Limit أدخل/}));
+  fireEvent.click(screen.getByRole("button", {name:/^بسعر محدد أدخل/}));
   const asset = screen.getByPlaceholderText("مثال BTCUSDT") as HTMLInputElement;
   fireEvent.change(asset, {target:{value:"ADAUSDT"}});
   fireEvent.blur(asset);
@@ -355,7 +355,7 @@ it("shows the authoritative LIMIT expiry and expected pending start without impl
   const expiry = new Date(start + 600_000).toISOString();
   h.preview = { order_type: "LIMIT", entry: "100", initial_lifecycle_status: "PENDING", preview_expires_at: expiry };
   render(<AnalystWorkspace/>);
-  fireEvent.click(screen.getByRole("button", {name:/^Limit أدخل/}));
+  fireEvent.click(screen.getByRole("button", {name:/^بسعر محدد أدخل/}));
   fireEvent.change(screen.getByRole("textbox", {name:"سعر الدخول"}), {target:{value:"100"}});
   fireEvent.change(screen.getByRole("textbox", {name:"وقف الخسارة"}), {target:{value:"90"}});
   fireEvent.change(screen.getByPlaceholderText("هدف 1"), {target:{value:"110"}});
@@ -413,9 +413,9 @@ it.each(["asset", "market", "side", "order", "channel"])("invalidates MARKET rev
   fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
   h.noop.mockClear();
   if (field === "asset") fireEvent.change(screen.getByPlaceholderText("مثال BTCUSDT"), {target:{value:"ETHUSDT"}});
-  if (field === "market") fireEvent.click(screen.getByRole("button", {name:/^Spot شراء/}));
-  if (field === "side") fireEvent.click(screen.getByRole("button", {name:/^SHORT/}));
-  if (field === "order") fireEvent.click(screen.getByRole("button", {name:/^Limit أدخل/}));
+  if (field === "market") fireEvent.click(screen.getByRole("button", {name:/^فوري شراء/}));
+  if (field === "side") fireEvent.click(screen.getByRole("button", {name:/^بيع/}));
+  if (field === "order") fireEvent.click(screen.getByRole("button", {name:/^بسعر محدد أدخل/}));
   if (field === "channel") fireEvent.click(screen.getByRole("checkbox", {name:"Fixture channel"}));
   expect(screen.queryByRole("region", {name:"تفاصيل معاينة Core"})).toBeNull();
   fireEvent.click(screen.getByRole("button", {name:"تأكيد وإنشاء"}));
@@ -425,7 +425,7 @@ it.each(["asset", "market", "side", "order", "channel"])("invalidates MARKET rev
 it("requires a new LIMIT preview after a manual entry edit is reverted", () => {
   h.preview = {order_type:"LIMIT",entry:"100",preview_expires_at:new Date(start + 600_000).toISOString()};
   render(<AnalystWorkspace/>);
-  fireEvent.click(screen.getByRole("button", {name:/^Limit أدخل/}));
+  fireEvent.click(screen.getByRole("button", {name:/^بسعر محدد أدخل/}));
   const entry = screen.getByRole("textbox", {name:"سعر الدخول"});
   fireEvent.change(entry, {target:{value:"100"}});
   fireEvent.change(screen.getByRole("textbox", {name:"وقف الخسارة"}), {target:{value:"90"}});
@@ -442,7 +442,7 @@ it("requires a new LIMIT preview after a manual entry edit is reverted", () => {
 it("keeps a matching STOP MARKET review confirmable until its signed expiry", () => {
   h.preview = {order_type:"STOP_MARKET",entry:"100",initial_lifecycle_status:"PENDING",preview_expires_at:new Date(start + 2_000).toISOString()};
   const { container } = render(<AnalystWorkspace/>);
-  fireEvent.click(screen.getByRole("button", {name:/^Stop Market/}));
+  fireEvent.click(screen.getByRole("button", {name:/^وقف بسعر السوق/}));
   fireEvent.change(screen.getByRole("textbox", {name:"سعر التفعيل"}), {target:{value:"100"}});
   fireEvent.change(screen.getByRole("textbox", {name:"وقف الخسارة"}), {target:{value:"90"}});
   fireEvent.change(screen.getByPlaceholderText("هدف 1"), {target:{value:"110"}});
@@ -450,9 +450,10 @@ it("keeps a matching STOP MARKET review confirmable until its signed expiry", ()
   const confirm = screen.getByRole("button", {name:"تأكيد وإنشاء"}) as HTMLButtonElement;
   expect(confirm.disabled).toBe(false);
   const review = screen.getByRole("region", {name:"تفاصيل معاينة Core"});
-  expect(review.textContent).toContain("Stop Market");
+  expect(review.textContent).toContain("شراء · وقف بسعر السوق");
+  expect(h.noop.mock.lastCall?.[0]).toMatchObject({ market: "Futures", side: "LONG", orderType: "STOP_MARKET" });
   expect(container.textContent).not.toMatch(/STOP_MARKET|PENDING/);
-  expect(screen.getByText(/BTCUSDT · .* · LONG · Stop Market/, { selector: "p.font-mono" })).toBeTruthy();
+  expect(screen.getByText(/BTCUSDT · عقود آجلة · شراء · وقف بسعر السوق/, { selector: "p.font-mono" })).toBeTruthy();
   h.noop.mockClear();
   act(() => vi.advanceTimersByTime(2_000));
   expect(confirm.disabled).toBe(true);
