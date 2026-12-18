@@ -188,6 +188,40 @@ describe("Workspace R4.1 live read model", () => {
     expect(screen.queryByText("إجمالي القيمة")).toBeNull();
   });
 
+  it("localizes the position table and linked cards without turning missing prices into numbers", () => {
+    const data = queryState.data as { portfolio: { positions: object[]; open_position_count: number } };
+    const base = data.portfolio.positions[0];
+    const cases = [
+      { ...base, id: 41, asset: "BTCUSDT", side: "LONG", source_type: "ANALYST_RECOMMENDATION", protection: { active: true, mode: "TRAILING" }, entry: 0, stop_loss: null, targets: [{ price: 0, percent: 28 }, { price: 71234.56789, percent: 72 }, { price: NaN }] },
+      { ...base, id: 42, asset: "ETHUSDT", side: "short", source_type: "TRADER_LOG", protection: { active: true, mode: "BREAK_EVEN" }, entry: 3000.61, stop_loss: 3100.92, targets: [{ price: 2755.13, percent: 100 }] },
+      { ...base, id: 43, asset: "SOLUSDT", side: null, source_type: "NEW_SOURCE", protection: { active: true, mode: "NEW_MODE" }, entry: -2, stop_loss: Infinity, targets: undefined },
+    ];
+    data.portfolio = { open_position_count: cases.length, positions: cases };
+    render(<Workspace />);
+    const table = within(screen.getByRole("table"));
+    expect(table.getByRole("columnheader", { name: "سعر الدخول" })).toBeTruthy();
+    const rows = table.getAllByRole("row").slice(1).map(row => within(row).getAllByRole("cell"));
+    expect(rows.map(cells => [cells[2].textContent, cells[4].textContent, cells[6].textContent])).toEqual([
+      ["غير متاح", "توصية محلل", "وقف متحرك"], ["3000.61", "سجل متداول مباشر", "حماية بالتعادل"], ["غير متاح", "مصدر غير معروف", "نوع الحماية غير متاح"],
+    ]);
+    expect(rows.map(cells => cells[1].textContent)).toEqual(["BTCUSDTشراء", "ETHUSDTبيع", "SOLUSDTاتجاه غير معروف"]);
+    const linked = screen.getByText("التوصيات المتصلة بمراكزك").closest("section")!;
+    const [missing, valid, unknown] = within(linked).getAllByRole("article").map(card => within(card));
+    expect(missing.getByText("شراء · توصية محلل")).toBeTruthy();
+    expect(missing.getByText("سعر الدخول").nextElementSibling?.textContent).toBe("غير متاح");
+    expect(missing.getByText("وقف الخسارة").nextElementSibling?.textContent).toBe("غير متاح");
+    expect(missing.getByText("الأهداف: غير متاح · 71234.56789 · غير متاح")).toBeTruthy();
+    expect(valid.getByText("بيع · سجل متداول مباشر")).toBeTruthy();
+    expect(valid.getByText("3000.61")).toBeTruthy();
+    expect(valid.getByText("3100.92")).toBeTruthy();
+    expect(valid.getByText("الأهداف: 2755.13")).toBeTruthy();
+    expect(valid.getByText("الحماية: حماية بالتعادل")).toBeTruthy();
+    expect(unknown.getByText("اتجاه غير معروف · مصدر غير معروف")).toBeTruthy();
+    expect(unknown.getByText("الأهداف: غير متاح")).toBeTruthy();
+    expect(unknown.getByText("الحماية: نوع الحماية غير متاح")).toBeTruthy();
+    expect(linked.textContent).not.toMatch(/Entry|Stop|Targets|NEW_SOURCE|NEW_MODE|NaN|Infinity|%/);
+  });
+
   it.each([false, true])("distinguishes absent or invalid prices from measured PnL, stale=%s", (stale) => {
     const data = queryState.data as { portfolio: { positions: object[]; open_position_count: number } };
     const base = data.portfolio.positions[0];
