@@ -9,6 +9,7 @@ let intakeDetailState: Record<string, unknown>;
 const submit = vi.fn();
 const outcome = vi.fn();
 const retryReplay = vi.fn();
+const correctItem = vi.fn();
 let intakeReportState: Record<string, unknown>;
 const detailRead = vi.fn((_input: {batchId:number}, _options: {enabled:boolean}) => intakeDetailState);
 const reportRead = vi.fn((_input: {batchId:number}, _options: {enabled:boolean}) => intakeReportState);
@@ -25,7 +26,7 @@ vi.mock("@/lib/trpc", () => ({ trpc: { auth: { me: { useQuery: () => ({ data: { 
   historicalIntakeOutcome: { useMutation: () => ({ mutateAsync: outcome }) },
   historicalIntakeList: { useQuery: () => intakeListState },
   historicalIntake: { useMutation: () => ({ isPending: false, mutateAsync: submit }) },
-  historicalCorrectItem: { useMutation: () => ({ isPending: false, mutate: vi.fn() }) },
+  historicalCorrectItem: { useMutation: () => ({ isPending: false, mutate: correctItem }) },
   historicalIntakeDetail: { useQuery: (input: {batchId:number}, options: {enabled:boolean}) => detailRead(input, options) },
   historicalIntakeReport: { useQuery: (input: {batchId:number}, options: {enabled:boolean}) => reportRead(input, options) },
   retryHistoricalReplay: { useMutation: () => ({ isPending: false, mutate: retryReplay }) },
@@ -369,6 +370,28 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
 
 describe("Historical zero-result presentation", () => {
   afterEach(() => cleanup());
+
+  it("refuses a partial historical correction if any target is malformed, then sends the complete fixed list", () => {
+    correctItem.mockClear();
+    render(<IntakeBatchView batch={{ id:19,ref:"HB-000019",status:"REVIEW_REQUIRED",source_kind:"MANUAL_ADMIN_IMPORT",
+      total_records:1,accepted_records:1,rejected_records:0,processed_count:1,changed_count:0,result_status:"NO_CHANGE",created_at:null,
+      items:[{id:2,order:1,item_key:"fixture-targets",status:"STAGED",semantic_status:"SUCCESS",canonical:{asset:"BTCUSDT",side:"LONG",entry:100,stop_loss:90,targets:[{price:110}]},
+        parse_status:null,source_verification:"UNVERIFIED",source_timestamp:null,raw_text:null,missing_fields:[],conflicting_fields:[],rejection_reason:null}]}} onRefresh={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", {name:"تعديل سريع"}));
+    const targets = screen.getByRole("textbox", {name:/الأهداف/}) as HTMLInputElement;
+    const save = screen.getByRole("button", {name:"حفظ التعديل"});
+    for (const input of ["110@40, typo@60", "110@40, 120@", "110@40, 120@60@1", "110@40, 120@bad", "110@40, 120@110", "110@40, 0@60"]) {
+      fireEvent.change(targets, {target:{value:input}});
+      fireEvent.click(save);
+      expect(screen.getByRole("alert").textContent).toContain("لم يُرسل التعديل");
+      expect(targets.value).toBe(input);
+      expect(correctItem).not.toHaveBeenCalled();
+    }
+    fireEvent.change(targets, {target:{value:"110@0, 120@100 125"}});
+    fireEvent.click(save);
+    expect(correctItem).toHaveBeenCalledOnce();
+    expect(correctItem).toHaveBeenCalledWith(expect.objectContaining({batchId:19,itemId:2,targets:[{price:110,percentage:0},{price:120,percentage:100},{price:125}]}));
+  });
 
   it("shows both ordered Core corrections inside the single original row", () => {
     const at = "2026-12-17T03:40:00Z";
