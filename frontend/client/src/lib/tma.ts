@@ -5,6 +5,8 @@ type TelegramWebApp = {
   expand?: () => void;
   ready?: () => void;
   close?: () => void;
+  onEvent?: (name: string, callback: () => void) => void;
+  offEvent?: (name: string, callback: () => void) => void;
   themeParams?: { bg_color?: string; text_color?: string; button_color?: string; button_text_color?: string };
   safeAreaInset?: { top?: number; bottom?: number; left?: number; right?: number };
   contentSafeAreaInset?: { top?: number; bottom?: number; left?: number; right?: number };

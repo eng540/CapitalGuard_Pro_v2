@@ -56,26 +56,21 @@ describe("Workspace real query boundary (no hook stubs)", () => {
     expect(screen.queryByText(/مراكز مفتوحة: 0/)).toBeNull();
   });
 
-  it("a failed refetch after a successful read shows the cached data flagged stale, not current", async () => {
+  it("a refused refetch withholds the earlier private data rather than rendering a cached snapshot", async () => {
     let fail = false;
     const queryClient = renderWithRealClient(async (url) => {
       const payload = url.includes("traderSnapshot") ? okSnap : okRecs;
-      if (fail && url.includes("traderSnapshot")) return new Response("Internal Server Error", { status: 500 });
+      if (fail && url.includes("traderSnapshot")) return new Response("Private read refused", { status: 503 });
       return Response.json(trpcEnvelope(payload));
     });
     await waitFor(() => expect(screen.getAllByText(/حسب آخر تحديث/).length).toBeGreaterThan(0));
     fail = true;
     await queryClient.invalidateQueries();
     await waitFor(() => expect(screen.getByText("تعذر تحميل القراءة الحية")).toBeTruthy(), { timeout: 5000 });
-    await waitFor(() => {
-      expect(screen.queryByText("محفظتي الحية")).toBeNull();
-      expect(screen.getAllByText(/من آخر قراءة ناجحة/).length).toBeGreaterThan(0);
-    });
-    expect(screen.getAllByText(/مراكز مفتوحة: 1/).length).toBeGreaterThan(0); // cached figure still shown, flagged
-    expect(screen.queryByText("السعر الحي")).toBeNull();  // live-price header must not survive staleness
-    expect(screen.getByText("السعر (آخر قراءة ناجحة)")).toBeTruthy();
-    expect(screen.queryByText("PnL حي")).toBeNull();
-    expect(screen.queryByText("CORE LIVE")).toBeNull();
-    expect(screen.getByText("CORE_STALE")).toBeTruthy();  // the read-model badge tells the truth
+    expect(screen.queryByText(/مراكز مفتوحة: 1/)).toBeNull();
+    expect(screen.queryByText("UT-42")).toBeNull();
+    expect(screen.queryByText("السعر الحي")).toBeNull();
+    expect(screen.queryByText("السعر (آخر قراءة ناجحة)")).toBeNull();
+    expect(screen.queryByText("CORE_STALE")).toBeNull();
   });
 });

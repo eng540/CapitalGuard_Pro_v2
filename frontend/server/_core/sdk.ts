@@ -2,7 +2,8 @@ import { COOKIE_NAME } from "@shared/const";
 import { ForbiddenError } from "@shared/_core/errors";
 import { parse as parseCookieHeader } from "cookie";
 import type { Request } from "express";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { TELEGRAM_LAUNCH_HEADER, TELEGRAM_LAUNCH_MAX_LENGTH } from "../../shared/telegram-launch";
 import { SignJWT, jwtVerify } from "jose";
 import type { User } from "../../drizzle/schema";
 import * as db from "../db";
@@ -11,7 +12,14 @@ export const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
 const SESSION_TTL_SECONDS = SESSION_TTL_MS / 1000;
 const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
-type SessionClaims = { openId: string; appId: string; id: string };
+type SessionClaims = { openId: string; appId: string; id: string; launchBinding?: string };
+const BINDING = /^[0-9a-f]{64}$/;
+
+function launchDigest(value: string | readonly string[] | undefined) {
+  if (typeof value !== "string" || !value.trim() || value.length > TELEGRAM_LAUNCH_MAX_LENGTH) return null;
+  return createHash("sha256").update(value.trim(), "utf8").digest("hex");
+}
+
 
 class SDKServer {
   private parseCookies(cookieHeader: string | undefined) {
@@ -23,12 +31,14 @@ class SDKServer {
     return new Map(Object.entries(parsed));
   }
 
-  async createSessionToken(openId: string): Promise<string> {
+  async createSessionToken(openId: string, verifiedLaunch: string): Promise<string> {
+    const binding = launchDigest(verifiedLaunch);
+    if (!binding) throw new Error("TELEGRAM_LAUNCH_BINDING_REQUIRED");
     const key = requireWebSigningKey();
     const issuedAt = Math.floor(Date.now() / 1000);
     const expiresAt = issuedAt + SESSION_TTL_SECONDS;
     const id = randomUUID();
-    const token = await new SignJWT({})
+    const token = await new SignJWT({ tg_launch: binding })
       .setProtectedHeader({ alg: "HS256", typ: "JWT" })
       .setSubject(openId)
       .setIssuer(ENV.appId)
@@ -48,11 +58,13 @@ class SDKServer {
         algorithms: ["HS256"], typ: "JWT", issuer: ENV.appId, audience: ENV.appId,
         requiredClaims: ["sub", "jti", "iat", "exp"], maxTokenAge: SESSION_TTL_SECONDS,
       });
-      const { sub, jti, iat, exp } = payload;
+      const { sub, jti, iat, exp, tg_launch: launch } = payload;
       if (!sub || sub.length > 128 || !jti || !SESSION_ID.test(jti)
           || typeof iat !== "number" || typeof exp !== "number"
           || exp <= iat || exp - iat > SESSION_TTL_SECONDS) return null;
-      return { openId: sub, appId: ENV.appId, id: jti };
+      if (launch !== undefined && (typeof launch !== "string" || !BINDING.test(launch))) return null;
+      // Older cookies may still be identified for logout, but never authorize work.
+      return { openId: sub, appId: ENV.appId, id: jti, launchBinding: launch };
     } catch {
       return null;
     }
@@ -71,7 +83,10 @@ class SDKServer {
 
   async authenticateRequest(req: Request): Promise<User> {
     const session = await this.verifySessionClaims(this.requestToken(req));
-    if (!session || !await db.hasActiveSession(session.id, session.appId, session.openId)) {
+    const currentLaunch = req.headers[TELEGRAM_LAUNCH_HEADER];
+    if (!session?.launchBinding || typeof currentLaunch !== "string" || !BINDING.test(currentLaunch) ||
+        !timingSafeEqual(Buffer.from(currentLaunch, "hex"), Buffer.from(session.launchBinding, "hex")) ||
+        !await db.hasActiveSession(session.id, session.appId, session.openId)) {
       throw ForbiddenError("Invalid session");
     }
     const user = await db.getUserByOpenId(session.openId);

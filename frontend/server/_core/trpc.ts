@@ -1,4 +1,5 @@
-import { NOT_ADMIN_ERR_MSG, UNAUTHED_ERR_MSG } from '@shared/const';
+import { TELEGRAM_LAUNCH_REQUIRED } from "../../shared/telegram-launch";
+import { NOT_ADMIN_ERR_MSG } from '@shared/const';
 import { initTRPC, TRPCError } from "@trpc/server";
 import superjson from "superjson";
 import { CoreAnalystConfirmRejected } from "../analyst-confirm-rejection";
@@ -24,8 +25,9 @@ export const publicProcedure = t.procedure;
 const requireUser = t.middleware(async opts => {
   const { ctx, next } = opts;
 
+  ctx.res.setHeader?.("Cache-Control", "private, no-store");
   if (!ctx.user || ctx.user.role === "user") {
-    throw new TRPCError({ code: "UNAUTHORIZED", message: UNAUTHED_ERR_MSG });
+    throw new TRPCError({ code: "UNAUTHORIZED", message: TELEGRAM_LAUNCH_REQUIRED });
   }
 
   return next({
@@ -47,7 +49,7 @@ function roleProcedure(roles: Array<"trader" | "analyst" | "admin">) {
     t.middleware(async opts => {
       const user = opts.ctx.user;
       if (!user) {
-        throw new TRPCError({ code: "UNAUTHORIZED", message: UNAUTHED_ERR_MSG });
+        throw new TRPCError({ code: "UNAUTHORIZED", message: TELEGRAM_LAUNCH_REQUIRED });
       }
       if (!canAccessCapitalGuardRole(user.role, roles)) {
         throw new TRPCError({ code: "FORBIDDEN", message: "Your role cannot access this CapitalGuard workspace." });
@@ -66,8 +68,9 @@ export const adminProcedure = t.procedure.use(
   t.middleware(async opts => {
     const { ctx, next } = opts;
 
-    if (!ctx.user || ctx.user.role !== 'admin') {
-      throw new TRPCError({ code: "FORBIDDEN", message: NOT_ADMIN_ERR_MSG });
+    ctx.res.setHeader?.("Cache-Control", "private, no-store");
+  if (!ctx.user || ctx.user.role !== 'admin') {
+      throw new TRPCError({ code: "FORBIDDEN", message: ctx.user ? NOT_ADMIN_ERR_MSG : TELEGRAM_LAUNCH_REQUIRED });
     }
 
     return next({

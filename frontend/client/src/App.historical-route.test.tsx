@@ -3,7 +3,7 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import App from "./App";
 
-vi.mock("./components/TmaBridge", () => ({ default: () => null }));
+vi.mock("./components/TmaBridge", () => ({ default: ({ children }: { children: React.ReactNode }) => <>{children}</> }));
 vi.mock("./components/ui/sonner", () => ({ Toaster: () => null }));
 vi.mock("./components/ErrorBoundary", () => ({ default: ({ children }: { children: React.ReactNode }) => <>{children}</> }));
 vi.mock("./contexts/ThemeContext", () => ({ ThemeProvider: ({ children }: { children: React.ReactNode }) => <>{children}</> }));

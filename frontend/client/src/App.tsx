@@ -65,9 +65,8 @@ function App() {
         // switchable
       >
         <TooltipProvider>
-          <TmaBridge />
           <Toaster />
-          <Suspense fallback={<main dir="rtl" role="status" className="p-6">جارٍ تحميل الصفحة…</main>}><Router /></Suspense>
+          <TmaBridge><Suspense fallback={<main dir="rtl" role="status" className="p-6">جارٍ تحميل الصفحة…</main>}><Router /></Suspense></TmaBridge>
         </TooltipProvider>
       </ThemeProvider>
     </ErrorBoundary>
