@@ -20,7 +20,7 @@ import {
   useSidebar,
 } from "@/components/ui/sidebar";
 import { useIsMobile } from "@/hooks/useMobile";
-import { FileClock, BriefcaseBusiness, Megaphone, ShieldCheck, LogOut, PanelLeft } from "lucide-react";
+import { FileClock, BriefcaseBusiness, Megaphone, ShieldCheck, Gauge, LogOut, PanelLeft } from "lucide-react";
 import { CSSProperties, useEffect, useRef, useState } from "react";
 import { useLocation } from "wouter";
 import { DashboardLayoutSkeleton } from './DashboardLayoutSkeleton';
@@ -28,8 +28,8 @@ import { Button } from "./ui/button";
 
 import { canOpenWorkspace, workspaceDestinations } from "@shared/workspace-access";
 
-const icons = { positions: BriefcaseBusiness, create: Megaphone, audit: FileClock, operations: ShieldCheck };
-const aliases: Record<keyof typeof icons, string[]> = { positions: ["/app", "/recommendations"], create: ["/studio"], audit: [], operations: [] };
+const icons = { positions: BriefcaseBusiness, create: Megaphone, audit: FileClock, operations: ShieldCheck, risk: Gauge };
+const aliases: Record<keyof typeof icons, string[]> = { positions: ["/app", "/recommendations"], create: ["/studio"], audit: [], operations: [], risk: [] };
 
 const SIDEBAR_WIDTH_KEY = "sidebar-width";
 const DEFAULT_WIDTH = 280;

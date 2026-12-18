@@ -7,7 +7,36 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { trpc } from "@/lib/trpc";
 import { Calculator, Gauge, ShieldCheck, Target, Wallet } from "lucide-react";
-import React, { useState } from "react";
+import React, { useId, useState } from "react";
+
+
+function directionLabel(side: string) {
+  switch (side.toUpperCase()) {
+    case "LONG": return "شراء (صعود)";
+    case "SHORT": return "بيع (هبوط)";
+    default: return "اتجاه غير متاح";
+  }
+}
+
+function marketLabel(market: string) {
+  switch (market.toUpperCase()) {
+    case "SPOT": return "سوق فورية";
+    case "FUTURES": return "عقود آجلة";
+    default: return "سوق غير متاحة";
+  }
+}
+
+function protectionLabel(protection?: {mode: string; active: boolean}) {
+  if (!protection) return "غير متاحة";
+  if (!protection.active) return "غير مفعّلة";
+  switch (protection.mode.toUpperCase()) {
+    case "FIXED": return "وقف ثابت";
+    case "TRAILING": return "وقف متحرك";
+    case "BREAK_EVEN": return "حماية بالتعادل";
+    case "TIME_BASED": return "حماية مرتبطة بالوقت";
+    default: return "مفعّلة، النوع غير متاح";
+  }
+}
 
 export default function RiskStudio() {
   const [capital, setCapital] = useState("10000");
@@ -27,11 +56,11 @@ export default function RiskStudio() {
   const run = () => planner.mutate({ capital: Number(capital), riskPercent: Number(risk), riskAmount: riskAmount.trim() ? Number(riskAmount) : undefined, entry: Number(entry), stop: Number(stop), side, leverage: Number(leverage) });
 
   return <DashboardLayout><div dir="rtl" className="mx-auto max-w-[1280px]">
-    <div className="mb-8"><p className="mb-2 text-xs font-semibold uppercase tracking-[.2em] text-cyan-300">Risk Studio</p><h1 className="text-3xl font-semibold">احسب المخاطرة قبل أن تفتح المركز.</h1><p className="mt-2 max-w-3xl text-sm text-muted-foreground">محرك حساب مستقل؛ لا ينفذ صفقة ولا يرسل أوامر لأي وسيط. بيانات المراكز الحالية، إن توفرت، تأتي من Core فقط.</p></div>
+    <div className="mb-8"><p className="mb-2 text-xs font-semibold uppercase tracking-[.2em] text-cyan-300">تخطيط المخاطر</p><h1 className="text-3xl font-semibold">احسب المخاطرة قبل أن تفتح المركز.</h1><p className="mt-2 max-w-3xl text-sm text-muted-foreground">محرك حساب مستقل؛ لا ينفذ صفقة ولا يرسل أوامر لأي وسيط. بيانات المراكز الحالية، إن توفرت، تأتي من Core فقط.</p></div>
     <div className="grid gap-6 lg:grid-cols-[.9fr_1.1fr]">
-      <section className="rounded-3xl border border-white/8 bg-card/70 p-6"><SectionTitle title="مدخلات الخطة"/><div className="grid gap-4 sm:grid-cols-2"><Field label="رأس المال" value={capital} onChange={setCapital}/><Field label="المخاطرة % (fallback)" value={risk} onChange={setRisk}/><Field label="مبلغ المخاطرة المباشر" value={riskAmount} onChange={setRiskAmount}/><Field label="سعر الدخول" value={entry} onChange={setEntry}/><Field label="وقف الخسارة" value={stop} onChange={setStop}/><Field label="الرافعة" value={leverage} onChange={setLeverage}/><div className="space-y-2"><Label>الاتجاه</Label><Select value={side} onValueChange={(value: "long" | "short") => setSide(value)}><SelectTrigger className="border-white/10 bg-white/[.03]"><SelectValue/></SelectTrigger><SelectContent><SelectItem value="long">LONG</SelectItem><SelectItem value="short">SHORT</SelectItem></SelectContent></Select></div></div><Button onClick={run} disabled={planner.isPending} className="mt-6 w-full bg-cyan-400 text-slate-950 hover:bg-cyan-300"><Calculator className="ml-2 h-4 w-4"/>{planner.isPending ? "جاري الحساب" : "احسب الخطة"}</Button></section>
+      <section className="rounded-3xl border border-white/8 bg-card/70 p-6"><SectionTitle title="مدخلات الخطة"/><div className="grid gap-4 sm:grid-cols-2"><Field label="رأس المال" value={capital} onChange={setCapital}/><Field label="نسبة المخاطرة (%) عند عدم تحديد مبلغ" value={risk} onChange={setRisk}/><Field label="مبلغ المخاطرة المباشر" value={riskAmount} onChange={setRiskAmount}/><Field label="سعر الدخول" value={entry} onChange={setEntry}/><Field label="وقف الخسارة" value={stop} onChange={setStop}/><Field label="الرافعة" value={leverage} onChange={setLeverage}/><div className="space-y-2"><Label htmlFor="risk-direction">الاتجاه</Label><Select value={side} onValueChange={(value: "long" | "short") => setSide(value)}><SelectTrigger id="risk-direction" className="border-white/10 bg-white/[.03]"><SelectValue/></SelectTrigger><SelectContent><SelectItem value="long">شراء (صعود)</SelectItem><SelectItem value="short">بيع (هبوط)</SelectItem></SelectContent></Select></div></div><Button onClick={run} disabled={planner.isPending} className="mt-6 w-full bg-cyan-400 text-slate-950 hover:bg-cyan-300"><Calculator className="ml-2 h-4 w-4"/>{planner.isPending ? "جاري الحساب" : "احسب الخطة"}</Button></section>
       <section className="rounded-3xl border border-white/8 bg-card/70 p-6" aria-labelledby="risk-plan-title">
-        <div id="risk-plan-title"><SectionTitle eyebrow="What-If" title="خطة حجم المركز"/></div>
+        <div id="risk-plan-title"><SectionTitle eyebrow="حساب افتراضي" title="خطة حجم المركز"/></div>
         {planner.isPending ? <WorkspaceReadState className="mt-4" state="loading" message="جارٍ حساب الخطة…" />
           : planner.isError || invalidResult ? <WorkspaceReadState className="mt-4" state="failure" message="تعذر حساب خطة حجم المركز. راجع المدخلات ثم أعد الحساب." />
           : invalidDirection ? <WorkspaceReadState className="mt-4" state="failure" message="اتجاه وقف الخسارة لا يناسب اتجاه الصفقة. صحّح سعر الوقف ثم أعد الحساب." />
@@ -52,7 +81,7 @@ export default function RiskStudio() {
         : !positions ? <WorkspaceReadState className="mt-4" state="failure" message="تعذر تحميل المراكز من Core. لم تُعرض بيانات بديلة." />
         : positions.length === 0 ? <WorkspaceReadState className="mt-4" state="empty" message="لا توجد مراكز مفتوحة في قراءة Core الحالية." />
         : <>
-          <p className="mt-2 text-xs text-muted-foreground">النسبة المتبقية من حجم كل مركز كما وردت من Core، وليست قيمة مالية.</p>
+          <p className="mt-2 text-xs text-muted-foreground">النسبة المتبقية من حجم كل مركز كما وردت من Core. لا نعرض التعرّض النقدي لأن قراءة Core لا تتضمن كمية المركز. وجود سعر لا يؤكد أنه حديث.</p>
           <div className="mt-4 grid gap-3 md:grid-cols-2 xl:grid-cols-3">{positions.map(position => {
             const share = position.open_size_percent;
             const remaining = typeof share === "number" && Number.isFinite(share) && share >= 0 && share <= 100 ? `${share}%` : "غير متاح";
@@ -60,11 +89,11 @@ export default function RiskStudio() {
             const hasPrice = typeof price === "number" && Number.isFinite(price) && price > 0;
             const pnl = hasPrice && Number.isFinite(position.pnl_live_pct) ? `${position.pnl_live_pct.toFixed(2)}%` : "غير متاح";
             return <article key={position.id} className="rounded-2xl border border-white/8 bg-white/[.025] p-4">
-              <div className="flex items-center justify-between gap-3"><div><p className="font-semibold">{position.asset}</p><p className="mt-1 text-xs text-muted-foreground">{position.side.toUpperCase()} · {position.market}</p></div><StatusPill value={position.status}/></div>
+              <div className="flex items-center justify-between gap-3"><div><p className="font-semibold">{position.asset}</p><p className="mt-1 text-xs text-muted-foreground">{directionLabel(position.side)} · {marketLabel(position.market)}</p></div><StatusPill value={position.status}/></div>
               <dl className="mt-4 space-y-2 text-xs text-muted-foreground">
                 <div className="flex justify-between gap-3"><dt>نسبة الحجم المتبقي</dt><dd><bdi>{remaining}</bdi></dd></div>
-                <div className="flex justify-between gap-3"><dt>عائد سعري حي</dt><dd><bdi>{pnl}</bdi></dd></div>
-                <div className="flex justify-between gap-3"><dt>الحماية</dt><dd>{position.protection?.active ? `${position.protection.mode} مفعلة` : "غير مفعلة"}</dd></div>
+                <div className="flex justify-between gap-3"><dt>عائد سعري حسب قراءة Core</dt><dd><bdi>{pnl}</bdi></dd></div>
+                <div className="flex justify-between gap-3"><dt>الحماية</dt><dd>{protectionLabel(position.protection)}</dd></div>
               </dl>
             </article>;
           })}</div>
@@ -72,4 +101,4 @@ export default function RiskStudio() {
     </section>
   </div></DashboardLayout>;
 }
-function Field({ label, value, onChange }: { label: string; value: string; onChange: (value: string) => void }) { return <div className="space-y-2"><Label>{label}</Label><Input value={value} onChange={event => onChange(event.target.value)} inputMode="decimal" className="border-white/10 bg-white/[.03]" /></div>; }
+function Field({ label, value, onChange }: { label: string; value: string; onChange: (value: string) => void }) { const id = useId(); return <div className="space-y-2"><Label htmlFor={id}>{label}</Label><Input id={id} value={value} onChange={event => onChange(event.target.value)} inputMode="decimal" className="border-white/10 bg-white/[.03]" /></div>; }
