@@ -131,7 +131,7 @@ function ChannelFollowingControls() {
   const change = trpc.capitalguard.setChannelFollowing.useMutation({
     onSettled: () => { void channels.refetch(); },
   });
-  const page = channels.isError ? undefined : channels.data;
+  const page = channels.isError || channels.fetchStatus === "paused" ? undefined : channels.data;
   const next = page?.next_after_id;
   const loading = channels.isLoading || (!page && channels.isFetching);
   return <div className="mt-3 space-y-3">
@@ -158,7 +158,7 @@ function ChannelFollowingControls() {
 
 function PrivateLedgerSummary() {
   const view = trpc.capitalguard.privateLedgerSummary.useQuery(undefined, { refetchOnWindowFocus: false, retry: false });
-  const summary = view.isError ? undefined : view.data;
+  const summary = view.isError || view.fetchStatus === "paused" ? undefined : view.data;
   if (view.isLoading || (!summary && view.isFetching)) {
     return <WorkspaceReadState state="loading" className="mt-3" message="جارٍ قراءة ملخص التصدير من Core…" />;
   }
@@ -191,7 +191,7 @@ export default function Workspace() {
     staleTime: 10_000,
     refetchOnWindowFocus: false,
   });
-  const model = snapshot.data?.ok === true ? snapshot.data : null;
+  const model = !snapshot.isError && snapshot.fetchStatus !== "paused" && snapshot.data?.ok === true ? snapshot.data : null;
   const positions = model?.portfolio.positions ?? [];
   const performance = model?.performance as Record<string, unknown> | undefined;
   const snapshotPaused = snapshot.fetchStatus === "paused";

@@ -909,8 +909,19 @@ async def create_trade_webapp(
     return await confirm_recommendation_webapp(payload, request)
 
 
+def require_web_personal_reads() -> None:
+    if not settings.WEB_PERSONAL_READS_ENABLED:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "WEB_PERSONAL_READS_PAUSED",
+                    "message": "عرض بيانات الحساب الخاصة متوقف مؤقتاً للتحقق من الهوية."},
+            headers={"Cache-Control": "private, no-store"},
+        )
+
+
 @router.get("/portfolio")
 async def get_user_portfolio(initData: str, request: Request):
+    require_web_personal_reads()
     try:
         user_data = validate_telegram_data(initData, settings.TELEGRAM_BOT_TOKEN)
         telegram_id = user_data['id']
@@ -970,6 +981,7 @@ async def get_trader_read_model(telegram_id: int, request: Request):
     The actual service authorization is evaluated explicitly to keep the endpoint
     inaccessible from browsers while allowing Web to keep its own session model.
     """
+    require_web_personal_reads()
     require_core_service_key(request.headers.get("authorization"))
     trade_service = request.app.state.services.get("trade_service") if request.app.state.services else None
     price_service = request.app.state.services.get("price_service") if request.app.state.services else None
@@ -1019,6 +1031,7 @@ async def get_trader_read_model(telegram_id: int, request: Request):
 @router.get("/read-models/trader/{telegram_id}/recommendations")
 @workspace_db_read
 def get_trader_recommendation_read_model(telegram_id: int, request: Request):
+    require_web_personal_reads()
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
         user = _require_workspace_actor(session, telegram_id)
@@ -1130,6 +1143,7 @@ def get_owned_trader_recommendation_detail(
     The Web service derives telegram_id from its signed session; Core enforces the
     server key and row ownership before returning the detail.
     """
+    require_web_personal_reads()
     require_core_service_key(request.headers.get("authorization"))
     normalized_ref = public_ref.strip()
     if not normalized_ref or len(normalized_ref) > 80:
@@ -1169,6 +1183,7 @@ def get_trader_historical_read_model(telegram_id: int, request: Request):
 @workspace_db_read
 def private_ledger_summary(actor_telegram_id: int, request: Request):
     """The authenticated Web adapter supplies its verified actor, never a requested subject."""
+    require_web_personal_reads()
     require_core_service_key(request.headers.get("authorization"))
     from capitalguard.application.services.private_ledger_export import ExportNotAvailable, read_private_ledger_snapshot
 
@@ -1314,6 +1329,7 @@ def get_analyst_dashboard_read_model(telegram_id: int, request: Request):
 @router.get("/channel-following")
 @workspace_db_read
 def read_channel_following(actor_telegram_id: int, request: Request, after_id: int = 0):
+    require_web_personal_reads()
     require_core_service_key(request.headers.get("authorization"))
     with independent_read_session() as session:
         user = _require_workspace_actor(session, actor_telegram_id)
