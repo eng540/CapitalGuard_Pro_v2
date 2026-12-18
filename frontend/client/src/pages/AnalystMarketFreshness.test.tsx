@@ -102,6 +102,34 @@ it("moves a fresh signed review before the same confirm control, and focuses its
   expect(document.activeElement).toBe(confirm); // A refresh must not steal focus back.
 });
 
+it("moves focus from the signed review to a channel without changing its selection or triggering a write", () => {
+  openMarket();
+  fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
+  const channel = screen.getByRole("checkbox", {name:"Fixture channel"}) as HTMLInputElement;
+  expect(channel.checked).toBe(true);
+  h.noop.mockClear();
+  fireEvent.click(screen.getByRole("button", {name:"تغيير القنوات"}));
+  expect(document.activeElement).toBe(channel);
+  expect(channel.checked).toBe(true);
+  expect(screen.getByRole("region", {name:"تفاصيل معاينة Core"})).toBeTruthy();
+  expect(h.noop).not.toHaveBeenCalled();
+  fireEvent.click(channel);
+  expect(screen.queryByRole("region", {name:"تفاصيل معاينة Core"})).toBeNull();
+  expect((screen.getByRole("button", {name:"تأكيد وإنشاء"}) as HTMLButtonElement).disabled).toBe(true);
+  expect(h.noop).not.toHaveBeenCalled();
+});
+
+it("focuses the publication heading when no eligible channel is available", () => {
+  h.channels = [];
+  openMarket();
+  fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
+  h.noop.mockClear();
+  fireEvent.click(screen.getByRole("button", {name:"تغيير القنوات"}));
+  expect(document.activeElement).toBe(screen.getByRole("heading", {name:"اختر القنوات"}));
+  expect((screen.getByRole("button", {name:"تأكيد وإنشاء"}) as HTMLButtonElement).disabled).toBe(true);
+  expect(h.noop).not.toHaveBeenCalled();
+});
+
 it("fails closed at real expiry when refresh did not deliver a new timestamp", () => {
   openMarket();
   expect(screen.getByText("104")).toBeTruthy();
