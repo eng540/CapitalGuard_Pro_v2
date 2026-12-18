@@ -61,3 +61,25 @@ it("does not add the dossier confidence display to the existing comparison or pr
   expect(screen.getByText("100%")).toBeTruthy();
   expect(screen.queryByText("العينة غير كافية للحكم بعد")).toBeNull();
 });
+
+
+it("requires a valid measured sample and rate even in direct proof mode without a confidence badge", () => {
+  const read = (denominator: number, win_rate_pct: number) => ({ ...report, denominator, wins: 0,
+    losses: denominator > 0 ? denominator : 0, breakeven: 0, win_rate_pct });
+  const { rerender } = render(<AnalystScopedMetrics report={read(0, 0)}/>);
+  expect(screen.getByText(/حُسبت النتائج من 0 توصية مغلقة/)).toBeTruthy();
+  expect(screen.getByText(/نسبة الفوز غير متاحة/)).toBeTruthy();
+  expect(screen.queryByText("0%")).toBeNull();
+  rerender(<AnalystScopedMetrics report={{ ...read(0, 0), denominator: undefined as unknown as number }}/>);
+  expect(screen.getByText(/حجم عينة التوصيات المغلقة القابلة للقياس: غير متاح/)).toBeTruthy();
+  expect(screen.queryByText("0%")).toBeNull();
+  for (const invalid of [NaN, Infinity, -1, 101]) {
+    rerender(<AnalystScopedMetrics report={read(1, invalid)}/>);
+    expect(screen.getByText(/نسبة الفوز غير متاحة/)).toBeTruthy();
+    expect(screen.queryByText(`${invalid}%`)).toBeNull();
+  }
+  rerender(<AnalystScopedMetrics report={read(1, 0)}/>);
+  expect(screen.getByText("0%")).toBeTruthy();
+  expect(screen.getByText(/رابحة 0 من 1/)).toBeTruthy();
+  expect(screen.queryByText(/مدى تقدير نسبة الفوز/)).toBeNull();
+});

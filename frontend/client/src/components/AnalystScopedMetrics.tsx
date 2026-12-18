@@ -43,11 +43,12 @@ export function AnalystScopedMetrics({ report, comparison = false, showWinRateCo
 }) {
   const { scope } = report;
   const rate = report.win_rate_pct;
-  const hasMeasuredRate = report.denominator > 0 && typeof rate === "number" && Number.isFinite(rate) && rate >= 0 && rate <= 100;
+  const hasSampleCount = Number.isSafeInteger(report.denominator) && report.denominator >= 0;
+  const hasMeasuredRate = hasSampleCount && report.denominator > 0 && typeof rate === "number" && Number.isFinite(rate) && rate >= 0 && rate <= 100;
   const confidence = showWinRateConfidence && hasMeasuredRate ? wilson95(report.wins, report.denominator) : null;
   const scopeDetails = <>
     {scope.days != null ? <p className="text-muted-foreground">تاريخ الإنشاء: <span className="inline-block">من <bdi>{scope.created_from_utc}</bdi></span> <span className="inline-block">حتى <bdi>{scope.created_through_utc}</bdi></span></p> : null}
-    <p className="font-semibold">التوصيات المتاحة: {report.received} · حُسبت النتائج من {report.denominator} توصية مغلقة قابلة للقياس</p>
+    <p className="font-semibold">التوصيات المتاحة: {report.received} · {hasSampleCount ? `حُسبت النتائج من ${report.denominator} توصية مغلقة قابلة للقياس` : "حجم عينة التوصيات المغلقة القابلة للقياس: غير متاح"}</p>
   </>;
   const exclusions = <>
     <p className="text-muted-foreground">خارج النطاق: {scope.outside_scope.map(analystMetricLabel).join("، ")}</p>
@@ -73,8 +74,8 @@ export function AnalystScopedMetrics({ report, comparison = false, showWinRateCo
       </details>
     </> : <>
       {scopeDetails}
-      {(rate == null || (showWinRateConfidence && !hasMeasuredRate)) ? <p>نسبة الفوز غير متاحة: لا نتيجة مقاسة في هذا النطاق.</p> : <p>نسبة الفوز <bdi>{rate}%</bdi> · رابحة {report.wins} من {report.denominator} · خاسرة {report.losses} · متعادلة {report.breakeven}</p>}
-      {showWinRateConfidence && report.denominator < MIN_WIN_RATE_SAMPLE ? <p className="text-amber-200">العينة غير كافية للحكم بعد</p> : null}
+      {!hasMeasuredRate ? <p>نسبة الفوز غير متاحة: لا نتيجة مقاسة في هذا النطاق.</p> : <p>نسبة الفوز <bdi>{rate}%</bdi> · رابحة {report.wins} من {report.denominator} · خاسرة {report.losses} · متعادلة {report.breakeven}</p>}
+      {showWinRateConfidence && hasSampleCount && report.denominator < MIN_WIN_RATE_SAMPLE ? <p className="text-amber-200">العينة غير كافية للحكم بعد</p> : null}
       {confidence ? <p className="text-muted-foreground">مدى تقدير نسبة الفوز (ثقة <bdi>95%</bdi>): <bdi>{Math.round(confidence.lower * 100)}%–{Math.round(confidence.upper * 100)}%</bdi></p> : null}
       <p>{scope.method === "summary_c_v1" ? "طريقة الحساب: تغيّر السعر على التوصيات المغلقة القابلة للقياس (الإصدار الأول)." : "طريقة الحساب غير معروفة."} هذه النتيجة ليست ربحًا أو خسارة لرأس المال.</p>
       {exclusions}
