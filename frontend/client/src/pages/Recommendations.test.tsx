@@ -249,6 +249,27 @@ describe("UserTrade close surface", () => {
     expect(screen.getByText("هذا السجل طرفي بالفعل؛ لا يظهر أمر إغلاق أو إلغاء مكرر.")).toBeTruthy();
   });
 
+  it.each(["WATCHLIST", "PENDING_ACTIVATION"])("confirms only the latest requested management action for %s", (status) => {
+    detailState = {...detailState, data: {...(detailState.data as object), item: {...activeItem, status}}};
+    render(<Recommendations />);
+    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    const controls = within(screen.getByRole("group", {name:"إدارة السجل"}));
+    const entry = controls.getByRole("spinbutton", {name:"سعر الدخول الجديد"}) as HTMLInputElement;
+    const button = (name: string) => controls.getByRole("button", {name});
+    fireEvent.change(entry, {target:{value:"70500"}});
+    fireEvent.click(button("طلب تعديل الدخول"));
+    expect(button("تأكيد تعديل الدخول")).toBeTruthy();
+    fireEvent.click(button("طلب إلغاء التتبع"));
+    expect(button("تأكيد الإلغاء")).toBeTruthy();
+    expect(controls.queryByRole("button", {name:"تأكيد تعديل الدخول"})).toBeNull();
+    expect(entry.value).toBe("70500");
+    fireEvent.click(button("طلب تعديل الدخول"));
+    expect(button("تأكيد تعديل الدخول")).toBeTruthy();
+    expect(controls.queryByRole("button", {name:"تأكيد الإلغاء"})).toBeNull();
+    expect(entryUpdateMutate).not.toHaveBeenCalled();
+    expect(cancelMutate).not.toHaveBeenCalled();
+  });
+
   it("offers cancellation without a market price for a pending Core record", () => {
     detailState = { ...detailState, data: { ...(detailState.data as object), item: { ...activeItem, status: "WATCHLIST" } } };
     Object.defineProperty(globalThis, "crypto", { configurable: true, value: { randomUUID: () => "cancel-command-key-0001" } });

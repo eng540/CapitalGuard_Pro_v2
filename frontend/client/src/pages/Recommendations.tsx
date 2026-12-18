@@ -105,7 +105,12 @@ export default function Recommendations() {
     if (!selectedRef || !entryUpdateIdempotencyKey) return;
     entryUpdateMutation.mutate({ publicRef: selectedRef, entry: Number(pendingEntryValue), idempotencyKey: entryUpdateIdempotencyKey });
   };
-  const requestCancelPending = () => { if (selectedRef) { setCancelIdempotencyKey(cancelIdempotencyKey ?? globalThis.crypto.randomUUID()); setCloseNotice("تأكيد مطلوب: سيُلغي Core التتبع المعلق فقط من دون سعر خروج أو PnL."); } };
+  const requestCancelPending = () => {
+    if (!selectedRef) return;
+    setCancelIdempotencyKey(cancelIdempotencyKey ?? globalThis.crypto.randomUUID());
+    setEntryUpdateIdempotencyKey(null);
+    setCloseNotice("تأكيد مطلوب: سيُلغي Core التتبع المعلق فقط من دون سعر خروج أو PnL.");
+  };
   const confirmCancelPending = () => { if (selectedRef && cancelIdempotencyKey) cancelMutation.mutate({ publicRef: selectedRef, idempotencyKey: cancelIdempotencyKey }); };
   const rows = query.data?.items ?? [];
   const statusCounts = rows.reduce<Record<string, number>>((counts, row) => ({ ...counts, [row.status]: (counts[row.status] ?? 0) + 1 }), {});
