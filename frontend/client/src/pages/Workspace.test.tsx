@@ -419,4 +419,44 @@ describe("Workspace R4.1 live read model", () => {
     expect(screen.getByText("TRADE ACTIVATED · BTCUSDT")).toBeTruthy();
     expect(screen.getAllByText("مفعلة").length).toBeGreaterThan(0);
   });
+
+  it("shows only denominated Core funnel rates and localizes known and unknown exclusions", () => {
+    const data = queryState.data as {funnel:Record<string,unknown>; performance:{result_contract:{excluded:Record<string,number>}}};
+    data.funnel = {total_logged:8,activated:4,closed_activated:2,watchlist_to_activated_rate_pct:50,activated_to_closed_rate_pct:50};
+    data.performance.result_contract.excluded = {NO_RESULT:2,PRIVATE_FUTURE_REASON:1};
+    render(<Workspace />);
+    const funnel=within(screen.getByRole("region", {name:"مراحل دورة حياة السجلات"}));
+    expect(funnel.getByText(/50% · 4 مفعّلة من 8 سجلات مسجّلة/)).toBeTruthy();
+    expect(funnel.getByText(/50% · 2 أُغلقت من 4 سجلات مفعّلة/)).toBeTruthy();
+    expect(screen.getByText(/لا توجد نتيجة قابلة للقياس: 2/)).toBeTruthy();
+    expect(screen.getByText(/سبب غير معروف: 1/)).toBeTruthy();
+    expect(screen.queryByText(/Funnel|Read Alerts|PRIVATE_FUTURE_REASON|NO_RESULT/)).toBeNull();
+  });
+
+  it("distinguishes a successful empty read from unavailable funnel, alerts and exclusions", () => {
+    const data = queryState.data as {funnel?:Record<string,unknown>; performance:{result_contract:{excluded?:Record<string,number>}}};
+    data.funnel = {total_logged:0,activated:0,closed_activated:0,watchlist_to_activated_rate_pct:0,activated_to_closed_rate_pct:0};
+    data.performance.result_contract.excluded = {};
+    recommendationsState = {data:{items:[]}};
+    const view=render(<Workspace />);
+    const funnel=() => within(screen.getByRole("region", {name:"مراحل دورة حياة السجلات"}));
+    const alerts=() => within(screen.getByRole("article", {name:"تنبيهات القراءة الحالية"}));
+    expect(funnel().getByText(/لا سجلات في قراءة دورة الحياة الحالية/)).toBeTruthy();
+    expect(funnel().queryByText(/0%/)).toBeNull();
+    expect(alerts().getByText(/لا توجد حالياً سجلات مفتوحة/)).toBeTruthy();
+    expect(screen.getByText("لا استبعادات مسجلة في هذه القراءة.")).toBeTruthy();
+    delete data.funnel;
+    delete data.performance.result_contract.excluded;
+    view.rerender(<Workspace />);
+    expect(funnel().getByText(/دورة الحياة غير متاحة/)).toBeTruthy();
+    expect(screen.getByText(/أسباب الاستبعاد غير متاحة/)).toBeTruthy();
+    queryState = {...queryState,isError:true};
+    recommendationsState = {...recommendationsState,isError:true};
+    view.rerender(<Workspace />);
+    expect(funnel().getByText(/دورة الحياة غير متاحة/)).toBeTruthy();
+    expect(screen.getByText(/أسباب الاستبعاد غير متاحة/)).toBeTruthy();
+    expect(alerts().getByText(/تنبيهات القراءة غير متاحة/)).toBeTruthy();
+    expect(alerts().queryByText(/لا توجد حالياً سجلات/)).toBeNull();
+  });
+
 });
