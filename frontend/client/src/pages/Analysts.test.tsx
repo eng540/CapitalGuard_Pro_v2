@@ -117,6 +117,29 @@ describe("authorized analyst Core views", () => {
     expect(screen.getByText("73.17%")).toBeTruthy();
   });
 
+  it.each([
+    ["2026-12-10T00:00:00Z", "2026-12-17T00:00:00Z"],
+    ["2026-12-17T00:00:00Z", "2026-11-17T00:00:00Z"],
+    ["2026-02-30T00:00:00Z", "2026-04-01T00:00:00Z"],
+  ])("withholds equal analyst ranges when the UTC evidence window is invalid (%s to %s)", (from, through) => {
+    const two = {code:"AN-2",name:"الثاني",bio:null};
+    const authorization = {accountId:71,codes:["AN-1","AN-2"],market:"Futures",days:30};
+    const compareWindow = (created_from_utc: string, created_through_utc: string) => ({authorization, reports:
+      [compareOne, {...compareOne,analyst:two}].map(report => ({...report,scope:{...scope,created_from_utc,created_through_utc}}))});
+    const refetch = vi.fn();
+    analystsState = {data:{items:[info,two]}};
+    comparisonState = {isSuccess:true,isFetchedAfterMount:true,fetchStatus:"idle",refetch,data:compareWindow(from,through)};
+    const view = render(<Analysts/>);
+    for (const add of screen.getAllByRole("button",{name:"أضف للمقارنة"})) fireEvent.click(add);
+    expect(screen.queryAllByRole("meter")).toHaveLength(0);
+    expect(screen.getByRole("alert").textContent).toContain("الفترة المسجّلة لا تطابق فترة المقارنة");
+    fireEvent.click(screen.getByRole("button",{name:"إعادة القراءة"}));
+    expect(refetch).toHaveBeenCalledWith({cancelRefetch:false});
+    comparisonState = {...comparisonState,data:compareWindow("2026-11-17T00:00:00.123456+00:00","2026-12-17T00:00:00.123456+00:00")};
+    view.rerender(<Analysts/>);
+    expect(screen.getAllByRole("meter")).toHaveLength(2);
+  });
+
   it("links authorized recommendations to an authenticated proof, declaring remaining share and no partial R", () => {
     dossierState = { isSuccess:true, isFetchedAfterMount:true, fetchStatus:"idle", data: { authorization:{accountId:71,code:"AN-1",market:"Futures",days:30}, report: {...compareOne, recommendations:[row]} } };
     render(<Router hook={memoryLocation({ path: "/analysts/AN-1" }).hook}><Route path="/analysts/:code"><AnalystDossier/></Route></Router>);
