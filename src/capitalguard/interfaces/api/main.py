@@ -780,7 +780,7 @@ def _update_diag(data) -> tuple:
     if isinstance(cq, dict):
         raw = str(cq.get("data") or "")
         return "callback_query", ":".join(raw.split(":")[:2])[:24]
-    for k in ("message", "edited_message", "channel_post", "my_chat_member"):
+    for k in ("message", "edited_message", "channel_post", "edited_channel_post", "my_chat_member"):
         if k in data:
             return k, ""
     return "other", ""

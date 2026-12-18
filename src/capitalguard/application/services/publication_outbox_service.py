@@ -29,6 +29,9 @@ from capitalguard.infrastructure.observability.metrics import (
     OUTBOX_DELIVERIES_TOTAL,
     OUTBOX_QUEUE_SIZE,
 )
+from capitalguard.application.services.channel_post_edit_audit import (
+    ALERT as CHANNEL_EDIT_ALERT, settle_system_post, telegram_ack,
+)
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 logger = logging.getLogger(__name__)
@@ -111,6 +114,7 @@ _CHANNEL_NOTICE_OPERATIONS = (PublicationDeliveryOperation.REPLY.value, Publicat
 _LIVE_NOTICE_KEY = 'LIFECYCLE_NOTICE'
 LIVE_ANCHOR_BLOCKED = 'LIVE_LIFECYCLE_REPLY_ANCHOR_BLOCKED'
 LIVE_SEND_UNCONFIRMED = 'LIVE_LIFECYCLE_REPLY_UNCONFIRMED'
+EDIT_SEND_UNCONFIRMED = 'POST_EDIT_ALERT_UNCONFIRMED'
 
 
 def _ordered_spot_payload(payload):
@@ -286,12 +290,12 @@ class PublicationOutboxService:
         if cohort is not None and cohort[1] == 'PLAN':
             if reviewed_plan_terms(cohort[1], cohort[0], cohort[2]) is None:
                 return []
-            if operation not in (PublicationDeliveryOperation.CREATE.value, PublicationDeliveryOperation.UPDATE.value):
+            if operation not in (PublicationDeliveryOperation.CREATE.value, PublicationDeliveryOperation.UPDATE.value, CHANNEL_EDIT_ALERT):
                 if operation != PublicationDeliveryOperation.REPLY.value or not self._plan_notice_text(
                         session, recommendation_id, cohort[0], payload, event_key):
                     return []
         normalized_channel_ids = sorted({int(value) for value in channel_ids})
-        if operation != PublicationDeliveryOperation.FOLLOWER_NOTICE.value:
+        if operation not in {PublicationDeliveryOperation.FOLLOWER_NOTICE.value, CHANNEL_EDIT_ALERT}:
             self._ensure_channel_refs(session, recommendation_id, normalized_channel_ids)
         deliveries: List[PublicationDelivery] = []
         live_notice = operation in _CHANNEL_NOTICE_OPERATIONS and not _ordered_spot_payload(payload)
@@ -426,8 +430,8 @@ class PublicationOutboxService:
             plan_text = None
             if cohort is not None and cohort[1] == 'PLAN':
                 if reviewed_plan_terms(cohort[1], cohort[0], cohort[2]) is not None:
-                    if delivery.operation in (PublicationDeliveryOperation.CREATE.value, PublicationDeliveryOperation.UPDATE.value):
-                        plan_text = ''  # Card operations retain the original renderer.
+                    if delivery.operation in (PublicationDeliveryOperation.CREATE.value, PublicationDeliveryOperation.UPDATE.value, CHANNEL_EDIT_ALERT):
+                        plan_text = ''  # Card operations and private edit evidence do not send lifecycle replies.
                     elif delivery.operation == PublicationDeliveryOperation.REPLY.value:
                         prefix = self._key(delivery.recommendation_id, delivery.telegram_channel_id,
                                            _LIVE_NOTICE_KEY, 'plan-event:')
@@ -493,24 +497,26 @@ class PublicationOutboxService:
                     return {"bucket": "skipped", "item": {"channel_id": delivery.telegram_channel_id, "reason": "Recommendation not activated"}}
             ordered_notice = _is_ordered_spot_notice(delivery)
             live_notice = _is_live_channel_notice(delivery)
-            single_send = ordered_notice or live_notice
-            if live_notice and (delivery.attempts or 0) > 0 and delivery.status in (
+            edit_alert = delivery.operation == CHANNEL_EDIT_ALERT
+            single_send = ordered_notice or live_notice or edit_alert
+            if (live_notice or edit_alert) and (delivery.attempts or 0) > 0 and delivery.status in (
                     PublicationDeliveryStatus.PENDING.value, PublicationDeliveryStatus.RETRY.value):
                 # A row left retryable by an older worker may already have reached Telegram.
                 # Seal it without a network call; CAS avoids overriding a concurrent terminal record.
+                terminal_code = EDIT_SEND_UNCONFIRMED if edit_alert else LIVE_SEND_UNCONFIRMED
                 sealed = session.query(PublicationDelivery).filter(
                     PublicationDelivery.id == delivery_id,
                     PublicationDelivery.status.in_((PublicationDeliveryStatus.PENDING.value,
                                                     PublicationDeliveryStatus.RETRY.value)),
                     PublicationDelivery.attempts > 0,
                 ).update({PublicationDelivery.status: PublicationDeliveryStatus.FAILED.value,
-                          PublicationDelivery.last_error: LIVE_SEND_UNCONFIRMED}, synchronize_session=False)
+                          PublicationDelivery.last_error: terminal_code}, synchronize_session=False)
                 session.commit()
                 if sealed:
                     OUTBOX_DELIVERIES_TOTAL.labels(operation=delivery.operation, status="FAILED").inc()
-                    logger.warning("PublicationOutbox delivery_id=%s error=%s", delivery_id, LIVE_SEND_UNCONFIRMED)
+                    logger.warning("PublicationOutbox delivery_id=%s error=%s", delivery_id, terminal_code)
                 return {"bucket": "failed" if sealed else "skipped",
-                        "item": {"delivery_id": delivery_id, "error": LIVE_SEND_UNCONFIRMED}}
+                        "item": {"delivery_id": delivery_id, "error": terminal_code}}
             # Atomic compare-and-set claim: only one worker can move the row from
             # PENDING/RETRY to PROCESSING. A loser (rowcount != 1) must not send.
             claimable = [
@@ -574,6 +580,8 @@ class PublicationOutboxService:
 
         reply_message_id = None
         send_started_at = telegram_confirmed_at = None
+        acknowledgements = []
+        ack_context = telegram_ack.set(acknowledgements if operation in {"CREATE", "UPDATE"} else None)
         try:
             with session_scope() as session:
                 if live_notice:
@@ -630,6 +638,14 @@ class PublicationOutboxService:
                 if not isinstance(result, tuple) or len(result) != 2:
                     raise RuntimeError("Telegram notifier returned no message identifier")
                 target_message_id = result[1]
+            elif operation == CHANNEL_EDIT_ALERT:
+                text = payload.get("text")
+                if not isinstance(text, str) or not text or type(channel_id) is not int or channel_id <= 0:
+                    raise RuntimeError("Invalid private edit alert")
+                sent = await self.notifier.send_private_edit_alert_once(channel_id, text)
+                if not isinstance(sent, tuple) or len(sent) != 2 or sent[0] != channel_id or not _valid_post_id(sent[1]):
+                    raise TelegramNotConfirmed("edit alert not confirmed")
+                target_message_id = sent[1]
             elif operation == PublicationDeliveryOperation.FOLLOWER_NOTICE.value:
                 text = str(payload.get('text') or '')
                 if not text:
@@ -720,6 +736,8 @@ class PublicationOutboxService:
                                     'telegram_confirmed_at': telegram_confirmed_at.isoformat(),
                                 }
                             delivery.payload_json = update_payload
+                        if operation in {"CREATE", "UPDATE"}:
+                            settle_system_post(session, self, delivery, acknowledgements=acknowledgements, message_id=target_message_id)
                         delivery.last_error = None
                         session.commit()
                     recorded = True
@@ -758,6 +776,7 @@ class PublicationOutboxService:
             error_code = ("ORDERED_SPOT_DESTINATION_CHANGED" if destination_changed else
                           "ORDERED_SPOT_SEND_UNCONFIRMED" if ordered_notice else
                           LIVE_ANCHOR_BLOCKED if live_notice and isinstance(exc, NotificationReplyAnchorUnavailable) else
+                          EDIT_SEND_UNCONFIRMED if edit_alert else
                           LIVE_SEND_UNCONFIRMED if live_notice else
                           "CARD_BUILD_FAILED" if card_build_failed else _safe_error_code(exc))
             with session_scope() as session:
@@ -768,6 +787,8 @@ class PublicationOutboxService:
                     delivery.next_attempt_at = datetime.now(timezone.utc) + timedelta(
                         seconds=min(300, 2 ** max(0, attempt - 1))
                     )
+                    if operation == "UPDATE":
+                        settle_system_post(session, self, delivery)
                     session.commit()
             OUTBOX_DELIVERIES_TOTAL.labels(operation=operation, status=next_status).inc()
             logger.warning(
@@ -791,6 +812,8 @@ class PublicationOutboxService:
                     "error": error_code,
                 },
             }
+        finally:
+            telegram_ack.reset(ack_context)
 
     @staticmethod
     def queue_snapshot(session: Session, processing_older_than_seconds: Optional[float] = None) -> Dict[str, Any]:
@@ -833,12 +856,16 @@ class PublicationOutboxService:
                 attempted = (row.attempts or 0) > 0
                 ordered_notice = attempted and _is_ordered_spot_notice(row)
                 live_notice = attempted and _is_live_channel_notice(row)
-                exhausted = ordered_notice or live_notice or (row.attempts or 0) >= self.max_attempts
+                edit_alert = attempted and row.operation == CHANNEL_EDIT_ALERT
+                exhausted = ordered_notice or live_notice or edit_alert or (row.attempts or 0) >= self.max_attempts
                 row.status = (
                     PublicationDeliveryStatus.FAILED.value if exhausted else PublicationDeliveryStatus.RETRY.value
                 )
                 row.last_error = ("ORDERED_SPOT_SEND_UNCONFIRMED" if ordered_notice else
-                                  LIVE_SEND_UNCONFIRMED if live_notice else "STALE_PROCESSING")
+                                  EDIT_SEND_UNCONFIRMED if edit_alert else
+                          LIVE_SEND_UNCONFIRMED if live_notice else "STALE_PROCESSING")
+                if row.operation == "UPDATE":
+                    settle_system_post(session, self, row)
                 row.next_attempt_at = datetime.now(timezone.utc)
                 OUTBOX_DELIVERIES_TOTAL.labels(operation=row.operation, status=row.status).inc()
                 logger.warning(

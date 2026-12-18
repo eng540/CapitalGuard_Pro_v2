@@ -12,6 +12,7 @@ from telegram.ext import Application
 # Import registration functions from each independent handler module.
 from .admin_commands import register_admin_commands
 from .channel_linking_handler import register_channel_linking_handler
+from .channel_post_edits import register_channel_post_edits
 from .conversation_handlers import register_conversation_handlers
 from .forward_parsing_handler import register_forward_parsing_handlers
 from .historical_forwarding_handler import register_historical_forwarding_handlers
@@ -31,6 +32,8 @@ def register_all_handlers(application: Application):
     from .text_signal_handler import register_text_signal_handlers
     # Claim only exact registered preview replies ahead of other group-0 inputs.
     register_text_signal_handlers(application)
+
+    register_channel_post_edits(application)
 
     # --- PRIORITY GROUP 0: ADMIN COMMANDS ---
     register_admin_commands(application) # (Group 0 by default)
