@@ -20,7 +20,7 @@ const denyHeaders = {
   "X-Content-Type-Options": "nosniff",
   "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'",
 };
-const noStyle = "body{max-width:64rem;margin:0 auto;padding:1rem;background:#091321;color:#f1f6fa;font:16px/1.7 system-ui}header{border-bottom:1px solid #415469;padding-bottom:.6rem}a{color:#a8e8f0}section,article{margin:.75rem 0;padding:1rem;background:#13243a;border:1px solid #415469;border-radius:.6rem}h1,h2,h3,p{margin:.2rem 0 .65rem}h1{line-height:1.2}li{margin:.3rem 0}bdi{overflow-wrap:anywhere}.scope-code{white-space:nowrap}.loss{color:#ffb1ad}.metrics{display:flex;gap:1rem;flex-wrap:wrap}.muted{color:#b9cade}";
+const noStyle = "body{max-width:64rem;margin:0 auto;padding:1rem;background:#091321;color:#f1f6fa;font:16px/1.7 system-ui}header{border-bottom:1px solid #415469;padding-bottom:.6rem}a{color:#a8e8f0}section,article{margin:.75rem 0;padding:1rem;background:#13243a;border:1px solid #415469;border-radius:.6rem}h1,h2,h3,p{margin:.2rem 0 .65rem}h1{line-height:1.2}li{margin:.3rem 0}bdi{overflow-wrap:anywhere}a bdi{display:inline-block;max-width:100%}.scope-code{white-space:nowrap}.loss{color:#ffb1ad}.metrics{display:flex;gap:1rem;flex-wrap:wrap}.muted{color:#b9cade}";
 const e = (value: unknown) => String(value ?? "غير متاح").replace(/[&<>"']/g, char => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[char]!);
 const count = (n: unknown) => Number.isSafeInteger(n) && Number(n) >= 0;
 const text = (s: unknown) => typeof s === 'string' && s.length <= 256;
@@ -40,7 +40,7 @@ function page(title: string, content: string) {
 
 export function renderApprovedLedger(payload: unknown, analyst: string, channel?: string, day?: string): string | null {
   const a = obj(payload);
-  if (a?.contract !== 'public_evidence_file_v1' || a.method !== 'summary_c_v1') return null;
+  if (a?.contract !== 'public_evidence_file_v1' || a.method !== 'summary_c_v1' || !code.test(analyst)) return null;
   const scope = obj(a.scope), profile = obj(a.analyst), perf = obj(a.performance);
   if (!scope || !profile || !perf || scope.analyst_code !== analyst || scope.channel_code !== (channel ?? null) ||
       scope.kind !== (channel ? 'channel' : 'analyst') || profile.code !== analyst || !scalarText(profile.public_name) ||
@@ -85,7 +85,12 @@ export function renderApprovedLedger(payload: unknown, analyst: string, channel?
   const scopeTitle=channel ? `ملف القناة ${channel}` : 'ملف المحلل';
   const heading = channel ? `ملف القناة <bdi class="scope-code">${e(channel)}</bdi>` : 'ملف المحلل';
   const exclusions = Object.entries(excluded).map(([k,v])=>`<li>${e(labelFor(copy.reason, k, copy.unknownReason))}: ${e(v)}</li>`).join('');
-  return page(scopeTitle, `<h1>${heading}</h1><p><bdi>${e(profile.public_name ?? analyst)} · ${e(analyst)}</bdi></p><p>النطاق: <bdi>${e(scope.approved_channel_codes.join(' · '))}</bdi> · ${day ? `فوج الإنشاء UTC: <bdi>${e(day)}</bdi>` : 'كل تاريخ النطاق المأذون'}.</p><section><h2>المقام والاستبعادات</h2><div class="metrics"><span>السجل: ${e(perf.received)}</span><span>المقام المقاس: ${e(perf.denominator)}</span><span>رابحة: ${e(perf.wins)}</span><span>خاسرة: ${e(perf.losses)}</span><span>تعادل: ${e(perf.ties)}</span></div><p>${showRate ? `نسبة الفوز: <bdi>${e(perf.win_rate_pct)}%</bdi> من ${e(perf.denominator)} نتيجة مقاسة` : 'عينة غير كافية لإظهار نسبة الفوز أو إصدار حكم.'}</p>${exclusions?`<ul>${exclusions}</ul>`:'<p>لا استبعادات من مقام النتائج في هذا النطاق.</p>'}<p class="muted">هذه نتائج سعرية نموذجية، لا إثبات ملء أو رسوم أو عائد رأس مال. لا يدل هذا الملف على وجود أرشيف موقّع أو مثبت خارجياً.</p></section><h2>السجل الكامل</h2>${rows.join('') || '<p>لا سجلات في هذا النطاق المعتمد.</p>'}`);
+  const analystPath = `/evidence/analysts/${encodeURIComponent(analyst)}`;
+  const dayQuery = day === undefined ? '' : `?day=${encodeURIComponent(day)}`;
+  const scopeLabel = channel ? `<bdi>${e(channel)}</bdi>` : scope.approved_channel_codes.map(channelCode =>
+    `<a href="${analystPath}/channels/${encodeURIComponent(channelCode)}${dayQuery}">ملف القناة <bdi>${e(channelCode)}</bdi></a>`).join(' · ');
+  const parentLink = channel ? `<p><a href="${analystPath}${dayQuery}">ملف المحلل في قنواته المعتمدة</a></p>` : '';
+  return page(scopeTitle, `<h1>${heading}</h1><p><bdi>${e(profile.public_name ?? analyst)} · ${e(analyst)}</bdi></p><p>النطاق: ${scopeLabel} · ${day ? `فوج الإنشاء UTC: <bdi>${e(day)}</bdi>` : 'كل تاريخ النطاق المأذون'}.</p>${parentLink}<section><h2>المقام والاستبعادات</h2><div class="metrics"><span>السجل: ${e(perf.received)}</span><span>المقام المقاس: ${e(perf.denominator)}</span><span>رابحة: ${e(perf.wins)}</span><span>خاسرة: ${e(perf.losses)}</span><span>تعادل: ${e(perf.ties)}</span></div><p>${showRate ? `نسبة الفوز: <bdi>${e(perf.win_rate_pct)}%</bdi> من ${e(perf.denominator)} نتيجة مقاسة` : 'عينة غير كافية لإظهار نسبة الفوز أو إصدار حكم.'}</p>${exclusions?`<ul>${exclusions}</ul>`:'<p>لا استبعادات من مقام النتائج في هذا النطاق.</p>'}<p class="muted">هذه نتائج سعرية نموذجية، لا إثبات ملء أو رسوم أو عائد رأس مال. لا يدل هذا الملف على وجود أرشيف موقّع أو مثبت خارجياً.</p></section><h2>السجل الكامل</h2>${rows.join('') || '<p>لا سجلات في هذا النطاق المعتمد.</p>'}`);
 }
 
 export function registerArabicEvidenceLedger(app: Express, env = process.env, read: typeof fetch = fetch) {

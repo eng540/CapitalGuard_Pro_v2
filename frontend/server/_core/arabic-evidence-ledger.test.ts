@@ -168,6 +168,45 @@ it('does not query Core for an impossible calendar day and keeps a valid empty c
     const html=await response.text();
     expect(html).toContain('لا سجلات في هذا النطاق المعتمد');
     expect(html).toContain('عينة غير كافية');
-    expect(html).not.toContain('0%');
+    expect(html).not.toMatch(/>0(?:\.0+)?%<|نسبة الفوز:/);
   });
+});
+
+it('connects only approved channel files and the analyst file without changing the verified day', async()=>{
+  const analystPath = `/evidence/analysts/${analyst}`;
+  const another = 'CH-000002';
+  const analystPayload = {...dated,scope:{...dated.scope,kind:'analyst',channel_code:null,approved_channel_codes:[channel,another]}};
+  const upstream = vi.fn<typeof fetch>().mockImplementation(async url=>{
+    const route=new URL(String(url));
+    expect(route.searchParams.get('day')).toBe(utcDay);
+    if (route.pathname === `/api/public${analystPath}`) return Response.json(analystPayload);
+    if (route.pathname === `/api/public${path}`) return Response.json(dated);
+    return new Response(null,{status:404});
+  });
+  const hrefs=(html: string)=>[...html.matchAll(/href="([^"]+)"/g)].map(match=>match[1]).filter(url=>url.startsWith('/evidence/'));
+  await withApp(enabled,upstream,async base=>{
+    const first = await fetch(`${base}${analystPath}?day=${utcDay}`);
+    expect(first.status).toBe(200);
+    const links=hrefs(await first.text());
+    expect(links).toEqual([`${path}?day=${utcDay}`,`${analystPath}/channels/${another}?day=${utcDay}`]);
+    expect(upstream).toHaveBeenCalledTimes(1);
+    const selected=await fetch(base+links[0]);
+    expect(selected.status).toBe(200);
+    const returns=hrefs(await selected.text());
+    expect(returns).toEqual([`${analystPath}?day=${utcDay}`]);
+    expect((await fetch(base+returns[0])).status).toBe(200);
+    const stale=await fetch(base+links[1]);
+    expect(stale.status).toBe(404);
+    expect(stale.headers.get('cache-control')).toBe('no-store');
+    expect(hrefs(await stale.text())).toEqual([]);
+    expect(upstream).toHaveBeenCalledTimes(4);
+  });
+});
+
+it('leaves undated navigation undated and rejects a malformed scope before producing links', ()=>{
+  const analystPayload = {...fixture,scope:{...fixture.scope,kind:'analyst',channel_code:null}};
+  expect(renderApprovedLedger(analystPayload,analyst)).toContain(`href="${path}"`);
+  expect(renderApprovedLedger(fixture,analyst,channel)).toContain(`href="/evidence/analysts/${analyst}"`);
+  expect(renderApprovedLedger(analystPayload,analyst)).not.toContain('?day=');
+  expect(renderApprovedLedger({...analystPayload,scope:{...analystPayload.scope,approved_channel_codes:['../outside']}},analyst)).toBeNull();
 });
