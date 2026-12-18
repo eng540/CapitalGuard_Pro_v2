@@ -10,7 +10,7 @@ from capitalguard.application.services.channel_audit_service import (
     read_owned_forward_audit, reserve_public_audit,
 )
 from capitalguard.infrastructure.db.uow import independent_read_session, independent_write_session
-from .webapp import _require_workspace_actor, require_core_service_key
+from .webapp import _require_workspace_actor, require_core_service_key, require_web_personal_reads
 
 router = APIRouter(prefix="/api/webapp/historical/channel-audit", tags=["Historical channel audit"])
 
@@ -48,6 +48,7 @@ def start_public(command: AuditStart, request: Request, response: Response, back
 @router.get("/public")
 def read_public(actor_telegram_id: int, request: Request, response: Response, audit_id: int | None = None):
     _authenticate(request, response)
+    require_web_personal_reads()
     try:
         with independent_read_session() as session:
             actor = _require_workspace_actor(session, actor_telegram_id, audit=True)
@@ -59,6 +60,7 @@ def read_public(actor_telegram_id: int, request: Request, response: Response, au
 @router.get("/forward")
 def read_forwards(actor_telegram_id: int, request: Request, response: Response, receipt_id: int | None = None):
     _authenticate(request, response)
+    require_web_personal_reads()
     try:
         with independent_read_session() as session:
             actor = _require_workspace_actor(session, actor_telegram_id, audit=True)

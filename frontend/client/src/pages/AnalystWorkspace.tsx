@@ -93,7 +93,7 @@ export default function AnalystWorkspace() {
   const tradeFlow = getAnalystTradeFlow(market, orderType);
   const isMarket = !tradeFlow.manualEntryRequired;
   const dashboard = trpc.capitalguard.analyst.dashboard.useQuery(undefined, { refetchInterval: 30_000, refetchOnWindowFocus: true });
-  const healthRead = dashboard.isError ? undefined : dashboard.data?.health;
+  const healthRead = dashboard.isError || dashboard.fetchStatus === "paused" ? undefined : dashboard.data?.health;
   const health = healthRead && Number.isSafeInteger(healthRead.sample_size) && healthRead.sample_size >= 0 ? healthRead : undefined;
   const closedSample = health ? `عدد التوصيات المقاسة: ${health.sample_size}` : undefined;
   // The dashboard returns no activated, valid-entry count. A zero sum alone does not establish a measured exposure.

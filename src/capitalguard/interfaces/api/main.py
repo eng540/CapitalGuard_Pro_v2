@@ -846,7 +846,7 @@ app.include_router(tradingview_router)
 
 @app.get("/dash")
 async def serve_dashboard():
-    return FileResponse("src/capitalguard/interfaces/api/static/signal_dashboard.html")
+    return FileResponse("src/capitalguard/interfaces/api/static/signal_dashboard.html", headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
 
 @app.get("/new")
 async def serve_creator():
@@ -872,5 +872,5 @@ async def serve_preview_values():
 
 @app.get("/portfolio")
 async def serve_portfolio():
-    return FileResponse("src/capitalguard/interfaces/api/static/my_portfolio.html")
+    return FileResponse("src/capitalguard/interfaces/api/static/my_portfolio.html", headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
 #--- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/interfaces/api/main.py ---

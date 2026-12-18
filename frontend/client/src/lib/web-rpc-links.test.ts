@@ -50,3 +50,24 @@ it("does not hold the composer quote behind unrelated boot reads", async () => {
     await Promise.all([slow, market]);
   }
 });
+
+it("sends only the current launch hash to the application's own RPC origin", async () => {
+  const { createHash, webcrypto } = await import("node:crypto");
+  const { TELEGRAM_LAUNCH_HEADER } = await import("@shared/telegram-launch");
+  const launch = "fixture-current-launch-not-a-real-telegram-proof";
+  const windowFixture = { location: new URL("https://same.fixture/app"), Telegram: { WebApp: { initData: launch } }, crypto: webcrypto };
+  vi.stubGlobal("window", windowFixture);
+  const network = vi.fn(async () => Response.json([{ result: { data: { json: { ok: true } } } }]));
+  vi.stubGlobal("fetch", network);
+  const local = createTRPCClient<AppRouter>({ links: webRpcLinks() });
+  const other = createTRPCClient<AppRouter>({ links: webRpcLinks("https://other.fixture/api/trpc") });
+  await local.auth.me.query();
+  await other.auth.me.query();
+  windowFixture.Telegram.WebApp.initData = "";
+  await local.auth.me.query();
+  const headers = network.mock.calls.map(args => (args as unknown as [string, RequestInit])[1].headers as Headers);
+  expect(headers[0].get(TELEGRAM_LAUNCH_HEADER)).toBe(createHash("sha256").update(launch).digest("hex"));
+  expect(headers[0].get(TELEGRAM_LAUNCH_HEADER)).not.toBe(launch);
+  expect(headers[1].get(TELEGRAM_LAUNCH_HEADER)).toBeNull();
+  expect(headers[2].get(TELEGRAM_LAUNCH_HEADER)).toBeNull();
+});

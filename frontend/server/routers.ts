@@ -1,4 +1,5 @@
 import { COOKIE_NAME } from "@shared/const";
+import { TELEGRAM_LAUNCH_MAX_LENGTH } from "../shared/telegram-launch";
 import { z } from "zod";
 import { getSessionCookieOptions } from "./_core/cookies";
 import { sdk, SESSION_TTL_MS } from "./_core/sdk";
@@ -15,6 +16,7 @@ export const appRouter = router({
   system: systemRouter,
   auth: router({
     me: publicProcedure.query(async ({ ctx }) => {
+      ctx.res.setHeader?.("Cache-Control", "private, no-store");
       if (!ctx.user) return null;
       const match = /^telegram:(\d+)$/.exec(ctx.user.openId);
       if (!match) return { ...ctx.user, role: "user" as const, canCreateRecommendation: false };
@@ -23,8 +25,9 @@ export const appRouter = router({
       return { ...ctx.user, ...access };
     }),
     telegram: publicProcedure
-      .input(z.object({ initData: z.string().trim().min(20).max(10_000) }))
+      .input(z.object({ initData: z.string().trim().min(20).max(TELEGRAM_LAUNCH_MAX_LENGTH) }))
       .mutation(({ ctx, input }) => withRpcPermit(ctx.limits ?? webResourceLimits, "login", clientNetworkKey(ctx.req), ctx.res, async () => {
+        ctx.res.setHeader?.("Cache-Control", "private, no-store");
         // Only verification and local initData validation can reject the user:
         // the typed rejection raised inside this block maps to HTTP 403.
         let identity;
@@ -48,7 +51,7 @@ export const appRouter = router({
           if (!user) throw new Error("TELEGRAM_WEB_USER_NOT_PERSISTED");
 
           await sdk.revokeRequestSession(ctx.req);
-          const sessionToken = await sdk.createSessionToken(user.openId);
+          const sessionToken = await sdk.createSessionToken(user.openId, input.initData);
           ctx.res.cookie(COOKIE_NAME, sessionToken, {
             ...getSessionCookieOptions(ctx.req),
             maxAge: SESSION_TTL_MS,

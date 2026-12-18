@@ -15,6 +15,8 @@ def test_analyst_reply_button_routes_to_existing_private_creation_conversation(m
     menu = get_main_menu_keyboard(is_analyst=True)
     assert menu.keyboard[0][0].text == VISUAL_CREATOR_ENTRY_TEXT
     assert menu.keyboard[0][0].web_app is None
+    private_button = get_main_menu_keyboard(is_analyst=True, private=True).keyboard[0][0]
+    assert private_button.text == VISUAL_CREATOR_ENTRY_TEXT and private_button.web_app is None
     trader_labels = {button.text for row in get_main_menu_keyboard().keyboard for button in row}
     assert VISUAL_CREATOR_ENTRY_TEXT not in trader_labels
 
@@ -29,6 +31,7 @@ def test_analyst_reply_button_routes_to_existing_private_creation_conversation(m
         message = Message(10, datetime.now(timezone.utc), Chat(111, chat_type), text=VISUAL_CREATOR_ENTRY_TEXT)
         assert bool(entry.check_update(Update(7, message=message))) is expected
 
+    assert any(getattr(handler, "commands", ()) == {"newrec"} for handler in conversation.entry_points)
     signed = main_creation_keyboard(private=True).inline_keyboard[0][0]
     assert signed.web_app.url == 'https://example.invalid/analyst/workspace'
     assert not any(button.web_app for row in main_creation_keyboard().inline_keyboard for button in row)

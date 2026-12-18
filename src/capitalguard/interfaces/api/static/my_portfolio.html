@@ -100,30 +100,59 @@
     </div>
 
     <script>
-        const tg = window.Telegram.WebApp;
-        tg.ready(); tg.expand();
-        
+        const tg = window.Telegram?.WebApp;
+        tg?.ready?.(); tg?.expand?.();
+
         let allTrades = [];
         let currentFilter = 'ACTIVE';
         let selectedId = null;
+        let lastLaunch = null, readSequence = 0, portfolioAvailable = false;
+        const getInitData = () => tg?.initData?.trim() || '';
 
-        async function getInitData() {
-            if (tg.initData) return tg.initData;
-            await new Promise(r => setTimeout(r, 300));
-            return tg.initData || new URLSearchParams(window.location.hash.slice(1)).get('tgWebAppData');
+        function withholdPortfolio(message) {
+            allTrades = [];
+            portfolioAvailable = false;
+            selectedId = null;
+            document.getElementById('sheetTitle').textContent = '';
+            closeSheet();
+            document.getElementById('totalPnL').textContent = '--';
+            document.getElementById('list').replaceChildren();
+            const loader = document.getElementById('loader');
+            loader.textContent = message;
+            loader.style.display = 'block';
         }
 
         async function fetchPortfolio() {
-            const initData = await getInitData();
-            if(!initData) return;
+            const initData = getInitData();
+            const read = ++readSequence;
+            if (lastLaunch !== initData) withholdPortfolio('جارٍ التحقق من محفظتك…');
+            lastLaunch = initData;
+            if (!initData) {
+                withholdPortfolio('افتح محفظتك من حسابك الموثق داخل Telegram.');
+                return;
+            }
             try {
-                const res = await fetch(`/api/webapp/portfolio?initData=${encodeURIComponent(initData)}`);
-                const data = await res.json();
-                if(data.ok) { allTrades = data.portfolio.items; render(); document.getElementById('loader').style.display='none'; }
-            } catch(e) { console.error(e); }
+                const res = await fetch('/api/webapp/portfolio', {
+                    headers: {'x-capitalguard-portfolio-init-data': initData},
+                    cache: 'no-store', redirect: 'error',
+                });
+                const data = res.ok ? await res.json() : null;
+                if (read !== readSequence) return;
+                if (!data?.ok || initData !== getInitData() || !Array.isArray(data.portfolio?.items)) {
+                    withholdPortfolio('تعذر عرض بيانات محفظتك. لا تُعرض قراءة سابقة.');
+                    return;
+                }
+                allTrades = data.portfolio.items;
+                portfolioAvailable = true;
+                render();
+                document.getElementById('loader').style.display = 'none';
+            } catch {
+                if (read === readSequence) withholdPortfolio('تعذر عرض بيانات محفظتك. لا تُعرض قراءة سابقة.');
+            }
         }
 
         function render() {
+            if (!portfolioAvailable) return;
             // Summary
             let total = 0;
             allTrades.filter(t => t.unified_status === 'ACTIVE').forEach(t => total += parseFloat(t.pnl_live||0));
@@ -221,6 +250,13 @@
             render();
         }
 
+        window.addEventListener("focus", fetchPortfolio);
+        window.addEventListener("pageshow", event => { if (event.persisted) fetchPortfolio(); });
+        window.addEventListener("pagehide", () => {
+            ++readSequence;
+            lastLaunch = null;
+            withholdPortfolio('جارٍ التحقق من محفظتك…');
+        });
         setInterval(fetchPortfolio, 8000);
         fetchPortfolio();
     </script>

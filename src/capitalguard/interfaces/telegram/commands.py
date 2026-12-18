@@ -47,9 +47,10 @@ def get_main_menu_keyboard(is_analyst: bool = False, is_admin: bool = False, *, 
     """Preserve the existing keyboard except in the explicitly opted-in display scope."""
     keyboard = [[KeyboardButton("/admin")]] if is_admin and test_layout else []
     if is_analyst:
-        visual_origin = configured_web_app_origin(settings.TELEGRAM_WEB_APP_URL) if private else None
-        keyboard.append([KeyboardButton(VISUAL_CREATOR_ENTRY_TEXT, web_app=WebAppInfo(url=f'{visual_origin}/analyst/workspace')
-                                        if visual_origin else None)])
+        # A reply-keyboard WebApp launch does not provide the signed user identity.
+        # Send the existing private bot entry text; /newrec's menu then offers the
+        # existing signed inline Web App and all other methods.
+        keyboard.append([KeyboardButton(VISUAL_CREATOR_ENTRY_TEXT)])
         keyboard.append([KeyboardButton("📂 My Portfolio"), KeyboardButton("/channels")])
     else:
         keyboard.append([KeyboardButton("📂 My Portfolio"), KeyboardButton("📱 Web Portfolio")])

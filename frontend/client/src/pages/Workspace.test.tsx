@@ -238,7 +238,7 @@ describe("Workspace R4.1 live read model", () => {
       { price: 70000, priceDisplay: "70000", pnl: Infinity, display: "غير متاح", tone: "text-muted-foreground" },
     ];
     data.portfolio = { open_position_count: cases.length, positions: cases.map(({ price, pnl }, i) => ({ ...base, id: 100 + i, live_price: price, pnl_live_pct: pnl })) };
-    queryState.isError = stale;
+    queryState.isFetching = stale;
     render(<Workspace />);
     const table = within(screen.getByRole("table"));
     expect(table.getByRole("columnheader", { name: stale ? "PnL (آخر قراءة ناجحة)" : "PnL حي" })).toBeTruthy();
@@ -318,76 +318,34 @@ describe("Workspace R4.1 live read model", () => {
     expect(within(events).queryByText("لا توجد أحداث متاحة في القراءة الحالية.")).toBeNull();
   });
 
-  it("labels retained portfolio prices, PnL and the Core badge as historical until a paused refresh completes", () => {
+  it("withholds private snapshot values after a pause or refusal and renders only the next accepted account", () => {
     const prior = queryState;
-    queryState = {...prior,fetchStatus:"paused"};
+    const old = prior.data as {portfolio:{positions:{id:number;asset:string}[]}};
     const view = render(<Workspace/>);
-    expect(screen.queryByText("CORE_LIVE")).toBeNull();
-    expect(screen.getByRole("status").textContent).toContain("قراءة المراكز متوقفة مؤقتاً");
-    expect(screen.getByText("CORE_STALE")).toBeTruthy();
-    expect(screen.getByText("السعر (آخر قراءة ناجحة)")).toBeTruthy();
-    expect(screen.queryByText("PnL حي")).toBeNull();
-    expect(screen.getByText("PnL (آخر قراءة ناجحة)")).toBeTruthy();
     expect(screen.getAllByText("UT-42").length).toBeGreaterThan(0);
-    const events = screen.getByRole("heading",{name:/أحدث أحداثك/}).closest("section")!;
-    expect(within(events).getByRole("link",{name:"TRD-LIVE"})).toBeTruthy();
-    queryState = {...prior,fetchStatus:"fetching",isFetching:true};view.rerender(<Workspace/>);
-    expect(screen.getByText("CORE_STALE")).toBeTruthy();
-    expect(screen.queryByText("CORE_LIVE")).toBeNull();
-    queryState = {...prior,fetchStatus:"idle"};view.rerender(<Workspace/>);
-    expect(screen.getByText("CORE_LIVE")).toBeTruthy();
-    expect(screen.queryByText("CORE_STALE")).toBeNull();
-    expect(screen.getByText("السعر الحي")).toBeTruthy();
+    queryState = {...prior,fetchStatus:"paused"}; view.rerender(<Workspace/>);
+    expect(screen.getByRole("status").textContent).toContain("قراءة المراكز متوقفة مؤقتاً");
+    expect(screen.queryByText("UT-42")).toBeNull();
+    expect(screen.queryByText(/CORE_(LIVE|STALE)/)).toBeNull();
+    queryState = {...prior,fetchStatus:"idle",isError:true}; view.rerender(<Workspace/>);
+    expect(screen.getByText("تعذر تحميل القراءة الحية")).toBeTruthy();
+    expect(screen.queryByText("UT-42")).toBeNull();
+    expect(screen.queryByText("السعر (آخر قراءة ناجحة)")).toBeNull();
+    queryState = {...prior,fetchStatus:"idle",data:{...old,portfolio:{...old.portfolio,positions:[{...old.portfolio.positions[0],id:77,asset:"ETHUSDT"}]}}};
+    view.rerender(<Workspace/>);
+    expect(screen.queryByText("UT-42")).toBeNull();
+    expect(screen.getAllByText("UT-77").length).toBeGreaterThan(0);
   });
 
-  it("does not invent a portfolio on a first paused snapshot or call a retained empty snapshot current", () => {
+  it("does not call a cached empty snapshot current after losing authority", () => {
     const empty = {...(queryState.data as object),portfolio:{open_position_count:0,positions:[]}};
-    queryState = {fetchStatus:"paused",isLoading:false};
+    queryState = {fetchStatus:"paused",isLoading:false,data:empty};
     const view = render(<Workspace/>);
     expect(screen.getByRole("status").textContent).toContain("قراءة المراكز متوقفة مؤقتاً");
-    expect(screen.queryByText(/CORE_(LIVE|STALE)/)).toBeNull();
-    expect(screen.queryByText("تعذر تحميل القراءة الحية")).toBeNull();
-    queryState = {...queryState,data:empty};view.rerender(<Workspace/>);
-    expect(screen.getByText("لا توجد مراكز مفتوحة في آخر قراءة ناجحة.")).toBeTruthy();
-    expect(screen.queryByText("لا توجد مراكز مفتوحة في القراءة الحالية.")).toBeNull();
-  });
-
-  it("a failed refresh with cached data is labelled stale, not a silent success", () => {
-    queryState = { ...queryState, isError: true };  // react-query keeps the last successful data on a failed refetch
-    render(<Workspace />);
+    expect(screen.queryByText(/لا توجد مراكز مفتوحة/)).toBeNull();
+    queryState = {...queryState,fetchStatus:"idle",isError:true}; view.rerender(<Workspace/>);
     expect(screen.getByText("تعذر تحميل القراءة الحية")).toBeTruthy();
-    expect(screen.getAllByText(/من آخر قراءة ناجحة وقد تكون قديمة/).length).toBeGreaterThan(0);
-    expect(screen.queryByText(/لم تُعرض أي بيانات بديلة\. تحقق/)).toBeNull();
-    // stale chrome: nothing on the page may imply the numbers are current
-    expect(screen.queryByText("مراكزي وتوصياتي")).toBeNull();
-    expect(screen.getByText("مراكزي وتوصياتي · آخر قراءة ناجحة")).toBeTruthy();
-    expect(screen.queryByText(/حسب آخر تحديث/)).toBeNull();
-    expect(screen.getAllByText(/من آخر قراءة ناجحة/).length).toBeGreaterThan(0);
-    expect(screen.queryByText("المراكز الشخصية الحية")).toBeNull();
-    // the read-model badge must not claim CORE LIVE on a stale snapshot
-    expect(screen.queryByText("CORE LIVE")).toBeNull();
-    expect(screen.getByText("CORE_STALE")).toBeTruthy();
-    // snapshot-fed live labels must not survive staleness
-    expect(screen.queryByText("السعر الحي")).toBeNull();
-    expect(screen.getByText("السعر (آخر قراءة ناجحة)")).toBeTruthy();
-    expect(screen.queryByText("PnL حي")).toBeNull();
-    expect(screen.getByText("PnL (آخر قراءة ناجحة)")).toBeTruthy();
-    expect(screen.queryByText("نتائج التوصيات الحالية")).toBeNull();
-    expect(screen.getByText("التوصيات المتصلة بمراكزك · آخر قراءة ناجحة")).toBeTruthy();
-    // recommendations-fed panels keep their own fresh wording (the recs query succeeded)
-    expect(screen.getAllByText(/الآن/).length).toBeGreaterThan(0);
-  });
-
-  it("a cached empty portfolio after a failed refetch never reads as a live success", () => {
-    queryState = { isLoading: false, isError: true, data: { ...(queryState.data as object), portfolio: { open_position_count: 0, positions: [] } } };
-    recommendationsState = { isLoading: false, isError: false, data: { items: [] } };
-    render(<Workspace />);
-    expect(screen.getByText("تعذر تحميل القراءة الحية")).toBeTruthy();
-    expect(screen.queryByText("لا توجد مراكز مفتوحة في القراءة الحالية.")).toBeNull();
-    expect(screen.getByText("لا توجد مراكز مفتوحة في آخر قراءة ناجحة.")).toBeTruthy();
-    expect(screen.getByText("لا توجد أحداث متاحة في القراءة الحالية.")).toBeTruthy();  // events are recs-fed and the recs read is fresh
-    expect(screen.getByText("لا توجد توصيات مفعلة في آخر قراءة ناجحة.")).toBeTruthy();  // positions-linked section is snapshot-fed
-    expect(screen.queryByText("مراكزي وتوصياتي")).toBeNull();
+    expect(screen.queryByText(/لا توجد مراكز مفتوحة/)).toBeNull();
   });
 
   it("a fresh successful read keeps the current-data wording", () => {

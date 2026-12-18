@@ -112,22 +112,48 @@
     </div>
 
     <script>
-        const tg = window.Telegram.WebApp;
-        tg.expand();
+        const tg = window.Telegram?.WebApp;
+        tg?.expand?.();
 
         // --- Data ---
         let signalData = null;
+        let renderVersion = 0;
+
+        function resetDashboard() {
+            signalData = null;
+            ++renderVersion;
+            document.getElementById('app').style.display = 'none';
+            document.getElementById('loader').style.display = 'flex';
+            document.getElementById('loader').textContent = 'جارٍ التحقق من الحساب…';
+            for (const id of ['asset', 'side', 'pnl', 'livePrice', 'milestones', 'profitGrid', 'tv_chart_container']) {
+                document.getElementById(id)?.replaceChildren();
+            }
+            document.getElementById('progressBar').style.width = '0%';
+        }
 
         async function init() {
+            resetDashboard();
+            const at = renderVersion;
+            const proof = tg?.initData?.trim();
             const urlParams = new URLSearchParams(window.location.search);
-            const recId = tg.initDataUnsafe?.start_param || urlParams.get('id');
+            const recId = tg?.initDataUnsafe?.start_param || urlParams.get('id');
 
-            if(!recId) { alert("No Signal ID"); return; }
+            if (!proof) {
+                document.getElementById('loader').textContent = 'افتح التحليل في Telegram من حسابك الموثق.';
+                return;
+            }
+            if (!/^[0-9]{1,18}$/.test(recId || '')) {
+                document.getElementById('loader').textContent = 'مرجع التوصية غير متاح.';
+                return;
+            }
 
             try {
-                const res = await fetch(`/api/webapp/signal/${recId}`);
+                const res = await fetch(`/api/webapp/signal/${recId}`, {
+                    headers: {'x-capitalguard-dashboard-init-data': proof}, cache: 'no-store', redirect: 'error',
+                });
                 const json = await res.json();
-                if(json.ok) {
+                if (at !== renderVersion) return;
+                if (json.ok && proof === tg?.initData?.trim()) {
                     signalData = json.signal;
                     render();
                     initChart();
@@ -135,11 +161,10 @@
                     document.getElementById('loader').style.display = 'none';
                     document.getElementById('app').style.display = 'block';
                 } else {
-                    alert(json.error);
+                    document.getElementById('loader').textContent = 'تعذر عرض التوصية. تحقق من حسابك أو أعد فتحها من Telegram.';
                 }
-            } catch(e) {
-                console.error(e);
-                alert("Connection Error");
+            } catch {
+                if (at === renderVersion) document.getElementById('loader').textContent = 'تعذر عرض التوصية.';
             }
         }
 
@@ -235,6 +260,7 @@
         }
 
         function calcProfits() {
+            if (!signalData) return;
             const investment = parseFloat(document.getElementById('investAmt').value) || 0;
             const grid = document.getElementById('profitGrid');
             grid.innerHTML = '';
@@ -255,6 +281,9 @@
         }
 
         // Auto refresh logic could be added here
+        window.addEventListener("focus", init);
+        window.addEventListener("pagehide", resetDashboard);
+        window.addEventListener("pageshow", event => { if (event.persisted) init(); });
         init();
 
     </script>

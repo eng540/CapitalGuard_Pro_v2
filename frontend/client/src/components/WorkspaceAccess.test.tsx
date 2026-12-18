@@ -3,9 +3,10 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { canOpenWorkspace, workspaceDestinations } from "@shared/workspace-access";
 
-const auth = vi.hoisted(() => ({ role: null as string | null, canCreateRecommendation: false,
+const auth = vi.hoisted(() => ({ actor: "telegram:101", role: null as string | null, canCreateRecommendation: false,
   error: null as Error | null, refresh: vi.fn() }));
-vi.mock("@/_core/hooks/useAuth", () => ({ useAuth: () => ({ user: auth.role ? { role: auth.role, canCreateRecommendation: auth.canCreateRecommendation } : null, loading: false, error: auth.error, refresh: auth.refresh }) }));
+vi.mock("@/_core/hooks/useAuth", () => ({ useAuth: () => ({ user: auth.role ? { openId: auth.actor, role: auth.role, canCreateRecommendation: auth.canCreateRecommendation } : null, loading: false, error: auth.error, refresh: auth.refresh }) }));
+vi.mock("./TmaBridge", () => ({ useTelegramLaunchGate: () => ({ state: "verified", actor: "telegram:101" }) }));
 import { WorkspaceAccess } from "./WorkspaceAccess";
 
 afterEach(() => { cleanup(); auth.role = null; auth.error = null; auth.refresh.mockReset(); });
@@ -74,4 +75,15 @@ describe("recovering an unavailable Core account check", () => {
     expect(screen.queryByText("protected-content")).toBeNull();
     expect(auth.refresh).not.toHaveBeenCalled();
   });
+});
+
+
+it("does not mount a private destination with an account different from the bound launch", () => {
+  auth.role = "analyst";
+  auth.actor = "telegram:202";
+  try {
+    render(<WorkspaceAccess destination="positions"><p>private position</p></WorkspaceAccess>);
+    expect(screen.getByRole("alert").textContent).toContain("تعذر التحقق من حساب Telegram الحالي");
+    expect(screen.queryByText("private position")).toBeNull();
+  } finally { auth.actor = "telegram:101"; }
 });

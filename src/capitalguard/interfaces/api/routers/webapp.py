@@ -909,9 +909,27 @@ async def create_trade_webapp(
     return await confirm_recommendation_webapp(payload, request)
 
 
+def require_web_personal_reads() -> None:
+    if not settings.WEB_PERSONAL_READS_ENABLED:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "WEB_PERSONAL_READS_PAUSED",
+                    "message": "عرض بيانات الحساب الخاصة متوقف مؤقتاً للتحقق من الهوية."},
+            headers={"Cache-Control": "private, no-store"},
+        )
+
+
 @router.get("/portfolio")
-async def get_user_portfolio(initData: str, request: Request):
+async def read_legacy_portfolio(request: Request, initData: str | None = None):
+    proof = request.headers.get("x-capitalguard-portfolio-init-data") or initData
+    return JSONResponse(await get_user_portfolio(proof, request), headers={"Cache-Control": "private, no-store"})
+
+
+async def get_user_portfolio(initData: str | None, request: Request):
+    require_web_personal_reads()
     try:
+        if not initData or len(initData) > 10_000:
+            return {"ok": False, "error": "Unable to load this data now"}
         user_data = validate_telegram_data(initData, settings.TELEGRAM_BOT_TOKEN)
         telegram_id = user_data['id']
         trade_service = request.app.state.services.get("trade_service")
@@ -970,6 +988,7 @@ async def get_trader_read_model(telegram_id: int, request: Request):
     The actual service authorization is evaluated explicitly to keep the endpoint
     inaccessible from browsers while allowing Web to keep its own session model.
     """
+    require_web_personal_reads()
     require_core_service_key(request.headers.get("authorization"))
     trade_service = request.app.state.services.get("trade_service") if request.app.state.services else None
     price_service = request.app.state.services.get("price_service") if request.app.state.services else None
@@ -1019,6 +1038,7 @@ async def get_trader_read_model(telegram_id: int, request: Request):
 @router.get("/read-models/trader/{telegram_id}/recommendations")
 @workspace_db_read
 def get_trader_recommendation_read_model(telegram_id: int, request: Request):
+    require_web_personal_reads()
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
         user = _require_workspace_actor(session, telegram_id)
@@ -1130,6 +1150,7 @@ def get_owned_trader_recommendation_detail(
     The Web service derives telegram_id from its signed session; Core enforces the
     server key and row ownership before returning the detail.
     """
+    require_web_personal_reads()
     require_core_service_key(request.headers.get("authorization"))
     normalized_ref = public_ref.strip()
     if not normalized_ref or len(normalized_ref) > 80:
@@ -1157,6 +1178,7 @@ def get_owned_trader_recommendation_detail(
 @router.get("/read-models/trader/{telegram_id}/historical")
 @workspace_db_read
 def get_trader_historical_read_model(telegram_id: int, request: Request):
+    require_web_personal_reads()
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
         user = _require_workspace_actor(session, telegram_id, audit=True)
@@ -1169,6 +1191,7 @@ def get_trader_historical_read_model(telegram_id: int, request: Request):
 @workspace_db_read
 def private_ledger_summary(actor_telegram_id: int, request: Request):
     """The authenticated Web adapter supplies its verified actor, never a requested subject."""
+    require_web_personal_reads()
     require_core_service_key(request.headers.get("authorization"))
     from capitalguard.application.services.private_ledger_export import ExportNotAvailable, read_private_ledger_snapshot
 
@@ -1274,6 +1297,7 @@ async def authorized_analyst_proof(code: str, ref: str, request: Request, actor_
 @workspace_db_read
 def get_analyst_dashboard_read_model(telegram_id: int, request: Request):
     """Return an analyst-owned, read-only dashboard using the canonical discovery metrics."""
+    require_web_personal_reads()
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
         analyst = UserRepository(session).find_by_telegram_id(telegram_id)
@@ -1314,6 +1338,7 @@ def get_analyst_dashboard_read_model(telegram_id: int, request: Request):
 @router.get("/channel-following")
 @workspace_db_read
 def read_channel_following(actor_telegram_id: int, request: Request, after_id: int = 0):
+    require_web_personal_reads()
     require_core_service_key(request.headers.get("authorization"))
     with independent_read_session() as session:
         user = _require_workspace_actor(session, actor_telegram_id)
@@ -1431,6 +1456,7 @@ def create_historical_web_intake(command: HistoricalWebIntakeCommand, request: R
 @router.post("/historical/intake/outcome")
 async def read_historical_intake_outcome(body: HistoricalIntakeOutcomeRequest, request: Request):
     """Authenticated read-only recovery. Keep the opaque attempt key out of URLs."""
+    require_web_personal_reads()
     require_core_service_key(request.headers.get("authorization"))
 
     def read():
@@ -1452,6 +1478,7 @@ async def read_historical_intake_outcome(body: HistoricalIntakeOutcomeRequest, r
 @router.get("/historical/intake")
 @workspace_db_read
 def list_historical_web_intake(actor_telegram_id: int, request: Request, limit: int = 25):
+    require_web_personal_reads()
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
         user = _require_workspace_actor(session, actor_telegram_id, audit=True)
@@ -1468,6 +1495,7 @@ def list_historical_web_intake(actor_telegram_id: int, request: Request, limit: 
 @router.get("/historical/intake/{batch_id}/report")
 @workspace_db_read
 def get_historical_web_intake_report(batch_id: int, actor_telegram_id: int, request: Request):
+    require_web_personal_reads()
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
         user = _require_workspace_actor(session, actor_telegram_id, audit=True)
@@ -1509,6 +1537,7 @@ def correct_historical_web_intake_item(batch_id: int, item_id: int, command: His
 @router.get("/historical/intake/{batch_id}")
 @workspace_db_read
 def get_historical_web_intake(batch_id: int, actor_telegram_id: int, request: Request):
+    require_web_personal_reads()
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
         user = _require_workspace_actor(session, actor_telegram_id, audit=True)
@@ -1893,6 +1922,7 @@ def get_historical_trust_readiness(actor_telegram_id: int, request: Request, ana
 @workspace_db_read
 def get_user_performance(initData: str, request: Request):
     """Return Activated-only closed-trade performance for the authenticated user."""
+    require_web_personal_reads()
     try:
         user_data = validate_telegram_data(initData, settings.TELEGRAM_BOT_TOKEN)
         service = request.app.state.services.get("performance_service")
@@ -1911,6 +1941,7 @@ def get_user_performance(initData: str, request: Request):
 @workspace_db_read
 def get_user_funnel(initData: str, request: Request):
     """Return lifecycle conversion metrics for the authenticated user."""
+    require_web_personal_reads()
     try:
         user_data = validate_telegram_data(initData, settings.TELEGRAM_BOT_TOKEN)
         service = request.app.state.services.get("performance_service")
@@ -2070,7 +2101,27 @@ async def update_owned_pending_user_trade_entry(
 
 # ✅ RESTORED: Full Signal Analytics Endpoint
 @router.get("/signal/{rec_id}")
-async def get_signal_details(rec_id: int, request: Request):
+async def read_owned_legacy_signal_details(rec_id: int, request: Request, actor_telegram_id: int | None = None):
+    """A legacy numeric reference is not an access grant."""
+    require_web_personal_reads()
+    if actor_telegram_id is not None:
+        require_core_service_key(request.headers.get("authorization"))
+        actor = actor_telegram_id
+    else:
+        proof = request.headers.get("x-capitalguard-dashboard-init-data", "").strip()
+        if not proof or len(proof) > 10_000:
+            raise HTTPException(status_code=403, detail="افتح التحليل في Telegram من حسابك الموثق.")
+        try:
+            actor = validate_telegram_data(proof, settings.TELEGRAM_BOT_TOKEN)["id"]
+        except HTTPException as exc:
+            if exc.status_code >= 500:
+                raise
+            raise HTTPException(status_code=403, detail="افتح التحليل في Telegram من حسابك الموثق.") from None
+    result = await get_signal_details(rec_id, request, actor_telegram_id=actor)
+    return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
+
+
+async def get_signal_details(rec_id: int, request: Request, *, actor_telegram_id: int | None = None):
     """
     Provides detailed data for a single signal (for Open Analytics button).
     Includes Live Price, PnL, Targets status, and Event Timeline.
@@ -2081,8 +2132,10 @@ async def get_signal_details(rec_id: int, request: Request):
 
         def load_recommendation():
             with session_scope() as session:
+                user = _require_workspace_actor(session, actor_telegram_id) if actor_telegram_id is not None else None
                 rec_orm = lifecycle.repo.get(session, rec_id)
-                if (not rec_orm or not is_scalar_recommendation_projection(rec_orm)
+                if (not rec_orm or (user is not None and rec_orm.analyst_id != user.id)
+                        or not is_scalar_recommendation_projection(rec_orm)
                         or is_native_spot_paper_revision(getattr(rec_orm, 'native_acceptance_revision', None))):
                     return None
                 rec = lifecycle.repo._to_entity(rec_orm)
@@ -2168,6 +2221,8 @@ async def get_signal_details(rec_id: int, request: Request):
                                                     "denominator_exclusion": EXCLUSION}
         return {"ok": True, "signal": signal_data}
 
+    except HTTPException:
+        raise
     except Exception as e:
         log.error("Signal Detail Error (%s)", type(e).__name__)
         return {"ok": False, "error": "Unable to load this data now"}
