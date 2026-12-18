@@ -67,7 +67,7 @@ describe("recovering an unavailable Core account check", () => {
     expect(screen.getByRole("heading", {name:"دخول CapitalGuard"})).toBeTruthy();
     auth.role = "user";
     view.rerender(React.cloneElement(gate));
-    expect(screen.getByRole("heading", {name:"الحساب غير مفعّل في Core"})).toBeTruthy();
+    expect(screen.getByRole("heading", {name:"حسابك لم يُفعّل بعد"})).toBeTruthy();
     auth.role = "trader";
     view.rerender(React.cloneElement(gate));
     expect(screen.getByRole("heading", {name:"لا يسمح دورك بفتح هذه الوجهة"})).toBeTruthy();
@@ -77,6 +77,20 @@ describe("recovering an unavailable Core account check", () => {
   });
 });
 
+
+it("gives a verified inactive account the existing activation steps, without a link or private data", () => {
+  auth.role = "user";
+  render(<WorkspaceAccess destination="positions"><p>private position</p></WorkspaceAccess>);
+  const steps = screen.getAllByRole("listitem");
+  expect(steps).toHaveLength(3);
+  expect(steps[0].textContent).toContain("/start");
+  expect(steps[1].textContent).toContain("إذا طلب البوت الاشتراك");
+  expect(steps[2].textContent).toContain("بعد أن يؤكد البوت التفعيل");
+  expect(screen.queryByRole("link")).toBeNull();
+  expect(screen.queryByRole("button")).toBeNull();
+  expect(screen.queryByText("private position")).toBeNull();
+  expect(auth.refresh).not.toHaveBeenCalled();
+});
 
 it("does not mount a private destination with an account different from the bound launch", () => {
   auth.role = "analyst";
