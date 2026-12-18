@@ -457,7 +457,7 @@ def child(path, phase, stamp, gate=None):
             await alert.price_queue.join()
             if eth_q := alert._symbol_queues.get('ETHUSDT:Futures'):
                 await eth_q.join()
-            pause = alert._trailing_db_pauses[key]
+            pause = alert._symbol_queues[key].trailing_db_pause
             q = alert._symbol_queues[key]
             assert 1100 - 13 + 1 > q.maxsize
             return pause.first, pause.through, q.qsize(), pause.newest_live['agg_id']
@@ -482,7 +482,7 @@ def child(path, phase, stamp, gate=None):
             async def advance():
                 await ingress(symbol, 1101, '100.5')
                 await alert.price_queue.join()
-                assert alert._trailing_db_pauses[key].through == 1101
+                assert alert._symbol_queues[key].trailing_db_pause.through == 1101
             drive(advance())
             finish_proof.set()
         end = 1101 if advancing_probe else 1100

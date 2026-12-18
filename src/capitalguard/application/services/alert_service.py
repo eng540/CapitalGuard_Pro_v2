@@ -171,6 +171,15 @@ class _IndexSnapshot(dict):
     pending_administrative_notice_ids: frozenset = frozenset()
 
 
+class _SymbolQueue(asyncio.Queue):
+    """A production symbol worker owns this queue and its bounded recovery cursor."""
+
+    def __init__(self, *, maxsize: int):
+        super().__init__(maxsize=maxsize)
+        self.trailing_db_pause: TrailingDBPause | None = None
+        self.trailing_check_in_progress = False
+
+
 class AlertService:
     """
     AlertService v30 — Partitioned Processing.
@@ -239,8 +248,6 @@ class AlertService:
         # A symbol leaves this set only via a consumed resync_done/unsubscribed.
         self._degraded_symbols: set = set()
         self._worker_degraded: set = set()  # keys whose worker consumed resync_start and awaits resync_done
-        self._trailing_db_pauses: Dict[str, TrailingDBPause] = {}
-        self._trailing_check_in_progress: set[str] = set()
         self._trailing_startup_pending: set = set()
         # Recovery owns memory until its durable terms/anchor change or the item ends.
         # An index refresh is not evidence of either outcome.
@@ -497,7 +504,9 @@ class AlertService:
 
     def degraded_symbols(self) -> List[str]:
         """Symbols whose price stream is degraded (evaluation suspended)."""
-        return sorted(self._degraded_symbols | {self._scope_of_key(key) for key in list(self._trailing_db_pauses)})
+        paused = {self._scope_of_key(key) for key, queue in list(self._symbol_queues.items())
+                  if isinstance(queue, _SymbolQueue) and queue.trailing_db_pause is not None}
+        return sorted(self._degraded_symbols | paused)
 
     def symbol_tick_ages(self) -> Dict[str, float]:
         """Per-symbol-key seconds since the last routed tick (monotonic clock)."""
@@ -733,7 +742,7 @@ class AlertService:
                 if isinstance(payload, dict) and payload.get("control"):
                     ctrl = str(payload.get("control"))
                     control_key = f"{str(payload.get('symbol') or '').upper()}:{payload.get('market') or 'Futures'}"
-                    pause = self._trailing_db_pauses.get(control_key)
+                    pause = self._paused_symbol(control_key)
                     if pause is not None:
                         pause.collect(control_key, payload)
                         self.price_queue.task_done()
@@ -816,7 +825,7 @@ class AlertService:
                 async with self._triggers_lock:
                     has_triggers = bool(self.active_triggers.get(key))
 
-                if not has_triggers and not is_replay and key not in self._trailing_db_pauses:
+                if not has_triggers and not is_replay and self._paused_symbol(key) is None:
                     self.price_queue.task_done()
                     continue
 
@@ -857,6 +866,10 @@ class AlertService:
                 _log_swallowed(log, "alert_service:price_cache_flush_loop", _exc, level=logging.WARNING)
                 await asyncio.sleep(1.0)
 
+    def _paused_symbol(self, key: str):
+        queue = self._symbol_queues.get(key)
+        return queue.trailing_db_pause if isinstance(queue, _SymbolQueue) else None
+
     async def _dispatch_to_symbol(self, key: str, payload: Any) -> None:
         """
         يُرسل التيك لـ queue الرمز.
@@ -864,14 +877,13 @@ class AlertService:
         إذا امتلأ الـ queue → يطبّق backpressure ولا يسقط أي تيك.
         """
         async with self._workers_lock:
-            pauses = getattr(self, '_trailing_db_pauses', None)
-            pause = pauses.get(key) if pauses else None
+            pause = self._paused_symbol(key)
             if pause is not None:
                 pause.collect(key, payload)
                 return  # never block the shared router on a paused symbol's queue
             # إنشاء queue + worker عند الحاجة
             if key not in self._symbol_queues:
-                q = asyncio.Queue(maxsize=SYMBOL_QUEUE_SIZE)
+                q = _SymbolQueue(maxsize=SYMBOL_QUEUE_SIZE)
                 self._symbol_queues[key] = q
                 # A worker created mid-resync inherits the symbol's degraded
                 # state until the ordered resync_done reaches it.
@@ -884,7 +896,7 @@ class AlertService:
                 log.debug("AlertService: created worker for %s", key)
 
             q = self._symbol_queues[key]
-            if q.full() and key in getattr(self, '_trailing_check_in_progress', ()):
+            if isinstance(q, _SymbolQueue) and q.trailing_check_in_progress and q.full():
                 # A read may hang before it can report failure. Promote only this
                 # key before a full queue can block the common router on a control.
                 self._pause_trailing_db(key, q).collect(key, payload)
@@ -1084,16 +1096,17 @@ class AlertService:
             self._discard_trailing_memory(fence)
         # A failed read is not permission to decide with the previous index.
         refreshed = await self._trailing_check(key, self.build_triggers_index_preserving_state())
-        if refreshed and key not in self._trailing_db_pauses:
+        if refreshed and self._paused_symbol(key) is None:
             self._trailing_gap(key, reason, bounds=bounds)
         return refreshed
 
     async def _trailing_check(self, key, check):
-        self._trailing_check_in_progress.add(key)
+        queue = self._symbol_queues[key]
+        queue.trailing_check_in_progress = True
         try:
             return await check
         finally:
-            self._trailing_check_in_progress.discard(key)
+            queue.trailing_check_in_progress = False
 
     @staticmethod
     def _drain_paused_symbol(key, queue, pause):
@@ -1102,10 +1115,10 @@ class AlertService:
             queue.task_done()
 
     def _pause_trailing_db(self, key, queue, pending=None, *, replay=()):
-        pause = self._trailing_db_pauses.get(key)
+        pause = queue.trailing_db_pause
         if pause is None:
             pause = TrailingDBPause(market_busy=key in self._worker_degraded)
-            self._trailing_db_pauses[key] = pause
+            queue.trailing_db_pause = pause
             log.warning('TRAILING_DB_PAUSE scope=%s: decision suspended until current stop is verified', key)
         if pending is not None:
             pause.collect(key, pending)
@@ -1146,7 +1159,7 @@ class AlertService:
             if pause.market_busy:
                 return False, None, []
             first, through = pause.first, pause.through
-        self._trailing_db_pauses.pop(key, None)
+        queue.trailing_db_pause = None
         if pause.transport_started:
             self._clear_symbol_resync_state(self._scope_of_key(key))
         if reason is None and fence is not None:
@@ -1171,7 +1184,7 @@ class AlertService:
             replaying = bool(cold)
             handoff = check_live = False
             try:
-                pause = self._trailing_db_pauses.get(key)
+                pause = queue.trailing_db_pause if isinstance(queue, _SymbolQueue) else None
                 if pause is not None:
                     quiet = _TRAILING_DB_RECHECK.set(True)
                     try:
@@ -1199,14 +1212,14 @@ class AlertService:
                         else:
                             refreshed = await self._abandon_trailing_restart(key, fence, 'SCOPE_VERSION_CHANGED')
                             fence = None
-                            if not refreshed or key in self._trailing_db_pauses:
+                            if not refreshed or self._paused_symbol(key) is not None:
                                 self._pause_trailing_db(key, queue, payload)
                                 continue
                     if key in self._trailing_startup_pending and is_first_live:
                         self._trailing_startup_pending.discard(key)
                         reason, fence, tape = (await self._trailing_check(key, self._prepare_trailing_restart(key, point)) if point is not None
                                                else ('SOURCE_POINT_UNPROVEN', None, []))
-                        if reason == 'DB_UNVERIFIED' or key in self._trailing_db_pauses:
+                        if reason == 'DB_UNVERIFIED' or self._paused_symbol(key) is not None:
                             if fence is not None:
                                 self._discard_trailing_memory(fence)
                                 fence = None
@@ -1216,7 +1229,7 @@ class AlertService:
                             # The row changed during proof. Do not judge the held quote
                             # against terms from either side of an unproven boundary.
                             refreshed = await self._abandon_trailing_restart(key, None, reason)
-                            if not refreshed or key in self._trailing_db_pauses:
+                            if not refreshed or self._paused_symbol(key) is not None:
                                 self._pause_trailing_db(key, queue, payload)
                             else:
                                 queue.task_done()
@@ -1239,7 +1252,7 @@ class AlertService:
                     # A live no-op did not make recovered memory ordinary. Verify
                     # before evaluation, and still fence writes against a racing edit.
                     status = await self._check_trailing_live_version(key, fence)
-                    if status == 'DB_UNVERIFIED' or key in self._trailing_db_pauses:
+                    if status == 'DB_UNVERIFIED' or self._paused_symbol(key) is not None:
                         self._discard_trailing_memory(fence)
                         fence = None
                         self._pause_trailing_db(key, queue, payload)
@@ -1247,7 +1260,7 @@ class AlertService:
                     if status:
                         refreshed = await self._abandon_trailing_restart(key, fence, status)
                         fence = None
-                        if not refreshed or key in self._trailing_db_pauses:
+                        if not refreshed or self._paused_symbol(key) is not None:
                             self._pause_trailing_db(key, queue, payload)
                             continue
                     else:
@@ -1510,7 +1523,7 @@ class AlertService:
                     # No stale write occurred. Judge this same real observation once with
                     # the refreshed ordinary live index; do not drop it or wait for another.
                     pending_live = payload
-                if not refreshed or key in self._trailing_db_pauses:
+                if not refreshed or self._paused_symbol(key) is not None:
                     self._pause_trailing_db(key, queue, pending_live, replay=unresolved)
                     pending_live = None
             except asyncio.CancelledError:
@@ -1524,7 +1537,7 @@ class AlertService:
                     bounds = (payload['agg_id'], pause_replay_through) if replaying and pause_replay_through is not None else None
                     refreshed = await self._abandon_trailing_restart(key, fence, 'WRITER_UNVERIFIED', bounds=bounds)
                     fence = None
-                    paused = not refreshed or key in self._trailing_db_pauses
+                    paused = not refreshed or self._paused_symbol(key) is not None
                     if paused:
                         self._pause_trailing_db(key, queue, payload if handoff else pending_live, replay=unresolved)
                         pending_live = None
