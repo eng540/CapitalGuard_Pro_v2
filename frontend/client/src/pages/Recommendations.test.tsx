@@ -386,6 +386,46 @@ describe("UserTrade close surface", () => {
     expect(entryUpdateMutate).toHaveBeenCalledWith({ publicRef: "USR-000012/T-0003", entry: 70125, idempotencyKey: "entry-update-key-0001" });
   });
 
+  it("requires a new review if the first pending-entry confirmation no longer matches the Core read", () => {
+    const next = {...activeItem,status:"WATCHLIST"};
+    detailState = {...detailState,data:{item:next}};
+    const newKey = vi.fn().mockReturnValueOnce("entry-first-key-0001").mockReturnValueOnce("entry-review-key-0002");
+    Object.defineProperty(globalThis,"crypto",{configurable:true,value:{randomUUID:newKey}});
+    const view = render(<Recommendations />);
+    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    const field = screen.getByLabelText("سعر الدخول الجديد") as HTMLInputElement;
+    fireEvent.change(field,{target:{value:"70125"}});
+    fireEvent.click(screen.getByText("طلب تعديل الدخول"));
+    const firstConfirmation = screen.getByRole("button", {name:"تأكيد تعديل الدخول"});
+    detailState = {...detailState,data:{item:{...next,entry:70050}}};
+    view.rerender(<Recommendations />);
+    fireEvent.click(firstConfirmation);
+    const oldAction = screen.queryByRole("button", {name:"تأكيد تعديل الدخول"});
+    if (oldAction) fireEvent.click(oldAction);
+    expect(entryUpdateMutate).not.toHaveBeenCalled();
+    expect(screen.getByText(/تغيّر سعر الدخول المسجّل/)).toBeTruthy();
+    expect(field.value).toBe("70125");
+    fireEvent.click(screen.getByRole("button", {name:"طلب تعديل الدخول"}));
+    expect(entryUpdateMutate).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", {name:"تأكيد تعديل الدخول"}));
+    expect(entryUpdateMutate.mock.calls).toEqual([[{publicRef:next.public_ref, entry:70125, idempotencyKey:"entry-review-key-0002"}]]);
+  });
+
+  it("preserves the exact request and key after a submitted entry update is followed by a newer read", () => {
+    const next = {...activeItem,status:"PENDING_ACTIVATION"};
+    detailState = {...detailState,data:{item:next}};
+    const view = render(<Recommendations />);
+    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    fireEvent.change(screen.getByLabelText("سعر الدخول الجديد"),{target:{value:"70125"}});
+    fireEvent.click(screen.getByRole("button", {name:"طلب تعديل الدخول"}));
+    fireEvent.click(screen.getByRole("button", {name:"تأكيد تعديل الدخول"}));
+    detailState = {...detailState,data:{item:{...next,entry:70125}}};
+    view.rerender(<Recommendations />);
+    fireEvent.click(screen.getByRole("button", {name:/تأكيد تعديل الدخول|أعد المحاولة بنفس التعديل/}));
+    const sent = {publicRef:next.public_ref, entry:70125, idempotencyKey:"close-command-key-0001"};
+    expect(entryUpdateMutate.mock.calls).toEqual([[sent],[sent]]);
+  });
+
   it("rejects an unchanged or non-positive pending entry in the client before an action is requested", () => {
     detailState = { ...detailState, data: { ...(detailState.data as object), item: { ...activeItem, status: "PENDING_ACTIVATION" } } };
     render(<Recommendations />);
