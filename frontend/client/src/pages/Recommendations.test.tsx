@@ -73,6 +73,33 @@ describe("UserTrade close surface", () => {
     detailState = { isLoading: false, isError: false, data: { as_of: "2026-08-22T12:00:00Z", schema_version: "2026-08-22.1", item: activeItem }, refetch: vi.fn() };
   });
 
+  it("filters cancelled records separately from closed ones without clearing search or opening a write", () => {
+    const sameAsset = {...activeItem, asset:"BTCUSDT"};
+    const cancelled = {...sameAsset, status:"CANCELLED", public_ref:"USR-000012/T-0010",display_ref:"USR-000012/T-0010"};
+    const closed = {...sameAsset, status:"CLOSED", public_ref:"USR-000012/T-0011",display_ref:"USR-000012/T-0011"};
+    const other = {...sameAsset, asset:"ETHUSDT", status:"CANCELLED",public_ref:"USR-000012/T-0012",display_ref:"USR-000012/T-0012"};
+    recommendationState = {...recommendationState, data:{items:[sameAsset, cancelled, closed, other]}};
+    detailState = {...detailState, data:{item:cancelled}};
+    render(<Recommendations/>);
+    const search = screen.getByRole("textbox", {name:"بحث"}) as HTMLInputElement;
+    fireEvent.change(search, {target:{value:"BTCUSDT"}});
+    fireEvent.click(screen.getByRole("tab", {name:"مغلقة"}));
+    expect(screen.getByText(closed.display_ref)).toBeTruthy();
+    expect(screen.queryByText(cancelled.display_ref)).toBeNull();
+    fireEvent.click(screen.getByRole("tab", {name:"ملغاة"}));
+    expect(search.value).toBe("BTCUSDT");
+    expect(screen.getByText(cancelled.display_ref)).toBeTruthy();
+    expect(screen.queryByText(closed.display_ref)).toBeNull();
+    expect(screen.queryByText(other.display_ref)).toBeNull();
+    fireEvent.click(screen.getByRole("button", {name:"عرض التفاصيل"}));
+    expect(detailRead).toHaveBeenLastCalledWith({publicRef:cancelled.public_ref},{enabled:true});
+    const detail = within(screen.getByRole("region", {name:"تفاصيل الصفقة والمتابعة"}));
+    expect(detail.getByText(/سجل طرفي/)).toBeTruthy();
+    expect(detail.queryByText(/طلب إغلاق|طلب إلغاء/)).toBeNull();
+    expect(mutate).not.toHaveBeenCalled();
+    expect(cancelMutate).not.toHaveBeenCalled();
+  });
+
   it("does not open an overlong URL reference outside the Core API length limit", () => {
     window.history.replaceState(null, "", `/recommendations?ref=${"r".repeat(81)}`);
     render(<Recommendations />);
