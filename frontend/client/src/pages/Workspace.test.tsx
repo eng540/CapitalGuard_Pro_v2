@@ -322,8 +322,8 @@ describe("Workspace R4.1 live read model", () => {
   it("renders the A1 result contract with explicit denominator, basis mix and exclusions", () => {
     render(<Workspace />);
     expect(screen.getByText("أساس نتيجة الأداء")).toBeTruthy();
-    expect(screen.getByText(/مجموع نسب 4 صفقة مفعلة مغلقة/)).toBeTruthy();
-    expect(screen.getByText(/3 من 4 صفقة مفعلة مغلقة/)).toBeTruthy();
+    expect(screen.getByText(/مجموع نسب العائد السعري للصفقات المغلقة: 1.20%.*4 صفقة مفعّلة مغلقة مقاسة · ليس عائد رأس المال/)).toBeTruthy();
+    expect(screen.getByText(/نسبة الفوز: 75.00%.*3 من 4 صفقة مفعّلة مغلقة مقاسة/)).toBeTruthy();
     expect(screen.getByText(/موزونة الخروجات 3 · آخر خروج قديم 1 · خروجات غير مكتملة 0/)).toBeTruthy();
     expect(screen.getByText(/مستبعدة بلا نتيجة مقاسة: 2/)).toBeTruthy();
     expect(screen.getByText(/ليس عائد رأس مال/)).toBeTruthy();
@@ -337,6 +337,30 @@ describe("Workspace R4.1 live read model", () => {
     expect(screen.getByText("لا نتيجة مقاسة بعد؛ المقام صفر صفقة مفعلة مغلقة.")).toBeTruthy();
     expect(screen.getAllByText(/لا نتيجة/).length).toBeGreaterThanOrEqual(3); // section + both KPI cards
     expect(screen.queryByText(/0%/)).toBeNull(); // no bare percentage without a real denominator
+  });
+
+  it("does not substitute a legacy percentage for missing scoped performance", () => {
+    const data = queryState.data as { performance: Record<string, unknown> };
+    data.performance = { aggregate_score: "0.00%", win_rate_pct: "0.00%" };
+    render(<Workspace />);
+    expect(screen.getByText(/مجموع نسب العائد السعري للصفقات المغلقة: غير متاح/)).toBeTruthy();
+    expect(screen.getByText(/نسبة الفوز: غير متاح/)).toBeTruthy();
+    expect(screen.queryByText(/0.00%|Activated Portfolio Only/)).toBeNull();
+    expect(screen.getByText(/مراكز مفتوحة: 1/)).toBeTruthy();
+  });
+
+  it("keeps a measured zero and does not display a win rate with an inconsistent denominator", () => {
+    const snapshot = queryState.data as { performance: {result_contract: Record<string, unknown>} };
+    const contract = snapshot.performance.result_contract;
+    contract.value = "0.00";
+    contract.win_rate_pct = {value: "0.00", numerator: 0, denominator: 4};
+    const view = render(<Workspace />);
+    expect(screen.getByText(/مجموع نسب العائد السعري للصفقات المغلقة: 0.00%/)).toBeTruthy();
+    expect(screen.getByText(/نسبة الفوز: 0.00%.*0 من 4/)).toBeTruthy();
+    contract.win_rate_pct = {value: "0.00", numerator: 0, denominator: 0};
+    view.rerender(<Workspace />);
+    expect(screen.getByText(/مجموع نسب العائد السعري للصفقات المغلقة: 0.00%/)).toBeTruthy();
+    expect(screen.getByText(/نسبة الفوز: غير متاح/)).toBeTruthy();
   });
 
   it("links recorded events to their exact tracked reference, including a closed record", () => {
