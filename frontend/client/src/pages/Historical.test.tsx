@@ -1,3 +1,4 @@
+import { channelAuditCopy as channelCopy } from "@shared/arabic-user-copy.generated";
 import React from "react";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -144,12 +145,71 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
     expect(submit).not.toHaveBeenCalled();
   });
 
-  it("does not submit or retrieve a Telegram channel when only its link is pasted", async () => {
+  it("checks a channel-shaped link locally and prepares metadata only on a separate click", async () => {
+    const network = vi.spyOn(globalThis, "fetch");
+    try {
+      const { container } = render(<Historical />);
+      const linkCheck = screen.getByRole("textbox", { name: channelCopy.inputLabel });
+      const source = container.querySelector<HTMLInputElement>('#intake input[maxlength="500"]')!;
+      const send = await waitFor(() => {
+        const button = container.querySelector<HTMLButtonElement>('#intake button[type="submit"]');
+        expect(button).not.toBeNull();
+        return button!;
+      });
+      fireEvent.change(linkCheck, { target: { value: "https://t.me/s/CG_Fixture_Channel" } });
+      fireEvent.click(screen.getByRole("button", { name: channelCopy.checkLabel }));
+      expect(screen.getByText(channelCopy.linkShapeOnly.title)).toBeTruthy();
+      expect(screen.getByText(channelCopy.linkShapeOnly.detail)).toBeTruthy();
+      expect(screen.getByText(channelCopy.noAuditedMessages)).toBeTruthy();
+      expect(screen.getByText(channelCopy.notFullChannel)).toBeTruthy();
+      expect(screen.queryByText(channelCopy.suppliedMessages.title)).toBeNull();
+      expect(screen.queryByText(channelCopy.fullChannelWindow.title)).toBeNull();
+      const normalized = screen.getByText("https://t.me/cg_fixture_channel");
+      expect(normalized.closest("a")).toBeNull();
+      expect(source.value).toBe("");
+      fireEvent.click(screen.getByRole("button", { name: channelCopy.useAsSource }));
+      expect(source.value).toBe("https://t.me/cg_fixture_channel");
+      expect(document.activeElement).toBe(source);
+      expect(screen.getByText(channelCopy.sourceAdded)).toBeTruthy();
+      expect(send.disabled).toBe(true);
+      expect(network).not.toHaveBeenCalled();
+      expect(outcome).not.toHaveBeenCalled();
+      expect(submit).not.toHaveBeenCalled();
+
+      intakeListState.refetch = vi.fn();
+      fireEvent.change(container.querySelector<HTMLTextAreaElement>("#intake textarea")!, { target: { value: "Fixture message" } });
+      fireEvent.click(send);
+      await waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
+      expect(submit).toHaveBeenCalledWith(expect.objectContaining({
+        items: [{ itemKey: "item-1", rawText: "Fixture message", sourceUri: "https://t.me/cg_fixture_channel", sourceOriginType: "WEB_LINK" }],
+      }));
+    } finally {
+      network.mockRestore();
+    }
+  });
+
+  it("separates post, invite and unsupported link results without leaking a private token", () => {
     render(<Historical />);
-    fireEvent.change(screen.getByRole("textbox", { name: /رابط المصدر/ }), { target: { value: "https://t.me/cg_fixture_channel" } });
-    const send = await screen.findByRole("button", { name: "استقبال وتحليل المحتوى" });
-    expect((send as HTMLButtonElement).disabled).toBe(true);
-    fireEvent.click(send);
+    const linkCheck = screen.getByRole("textbox", { name: channelCopy.inputLabel }) as HTMLInputElement;
+    const check = () => fireEvent.click(screen.getByRole("button", { name: channelCopy.checkLabel }));
+    const paste = (value: string) => fireEvent.change(linkCheck, { target: { value } });
+
+    paste("https://t.me/cg_fixture_channel/25");
+    check();
+    expect(screen.getByText(channelCopy.messageLink)).toBeTruthy();
+
+    paste("https://t.me/+Private-Fixture-Token");
+    expect(screen.queryByText(channelCopy.messageLink)).toBeNull();
+    check();
+    expect(screen.getByText(channelCopy.privateLink)).toBeTruthy();
+    expect(linkCheck.value).toBe("");
+    expect(screen.queryByRole("button", { name: channelCopy.useAsSource })).toBeNull();
+    expect(screen.queryByText(/Private-Fixture-Token/)).toBeNull();
+
+    paste("https://t.me.example.invalid/cg_fixture_channel");
+    check();
+    expect(screen.getByText(channelCopy.invalidLink)).toBeTruthy();
+    expect(screen.queryByText(channelCopy.noAuditedMessages)).toBeNull();
     expect(submit).not.toHaveBeenCalled();
   });
 
