@@ -5,6 +5,7 @@ No network, DB, key, signing, anchoring, or publication side effects.
 import argparse
 import hashlib
 import hmac
+from io import BytesIO
 import json
 import re
 import subprocess
@@ -274,6 +275,50 @@ def verify_snapshot_timestamp(snapshot_bytes, *, expected_sha256, response, trus
     return digest
 
 
+def verify_snapshot_bitcoin(snapshot_bytes, *, expected_sha256, proof, header, height, block_hash, **scope):
+    """Match a detached OTS proof to an independently trusted local Bitcoin header."""
+    from bitcoin.core import CBlockHeader, b2lx
+    from bitcoin.core.serialize import SerializationError
+    from opentimestamps.core.notary import BitcoinBlockHeaderAttestation, VerificationError
+    from opentimestamps.core.op import OpAppend, OpPrepend, OpSHA256
+    from opentimestamps.core.serialize import DeserializationError, StreamDeserializationContext
+    from opentimestamps.core.timestamp import DetachedTimestampFile
+
+    digest = verify_snapshot(snapshot_bytes, expected_sha256=expected_sha256, **scope)
+    if type(height) is not int or not 0 <= height < 2**32 or not re.fullmatch(r'[a-fA-F0-9]{64}', block_hash):
+        raise ValueError('independent Bitcoin height and block hash required')
+    if not proof.is_file() or not header.is_file():
+        raise ValueError('local proof and header files required')
+    with proof.open('rb') as source:
+        proof_bytes = source.read(64 * 1024 + 1)
+    with header.open('rb') as source:
+        header_bytes = source.read(81)
+    if not 0 < len(proof_bytes) <= 64 * 1024 or len(header_bytes) != 80:
+        raise ValueError('invalid proof or header size')
+    try:
+        detached = DetachedTimestampFile.deserialize(StreamDeserializationContext(BytesIO(proof_bytes)))
+        block = CBlockHeader.deserialize(header_bytes)
+    except (DeserializationError, SerializationError) as error:
+        raise ValueError('malformed proof or header') from error
+    if type(detached.file_hash_op) is not OpSHA256 or not hmac.compare_digest(detached.file_digest, bytes.fromhex(digest)):
+        raise ValueError('incorrect snapshot imprint')
+    if not hmac.compare_digest(b2lx(block.GetHash()), block_hash.lower()):
+        raise ValueError('incorrect independent Bitcoin block hash')
+    # Only concatenate data or hash it with SHA-256 along an accepted Bitcoin path.
+    candidates = [detached.timestamp]
+    while candidates:
+        node = candidates.pop()
+        candidates.extend(child for operation, child in node.ops.items()
+                          if type(operation) in (OpAppend, OpPrepend, OpSHA256))
+        for attestation in node.attestations:
+            if type(attestation) is BitcoinBlockHeaderAttestation and attestation.height == height:
+                try:
+                    return digest, attestation.verify_against_blockheader(node.msg, block)
+                except VerificationError:
+                    continue
+    raise ValueError('no matching Bitcoin block attestation')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--day', required=True)
@@ -286,17 +331,28 @@ def main():
     mode.add_argument('--verify-manifest', help='Read an existing unsigned manifest; write nothing')
     mode.add_argument('--verify-snapshot', type=Path, help='Preflight an existing unsigned snapshot; write nothing')
     mode.add_argument('--verify-snapshot-timestamp', type=Path, help='Read an existing canonical snapshot; write nothing')
+    mode.add_argument('--verify-snapshot-bitcoin', type=Path, help='Match an OTS proof to a local trusted Bitcoin header')
+    parser.add_argument('--ots-proof', type=Path, help='Detached OpenTimestamps proof file, already upgraded')
+    parser.add_argument('--bitcoin-header', type=Path, help='80-byte raw Bitcoin header from a trusted node')
+    parser.add_argument('--bitcoin-height', type=int, help='Separately confirmed Bitcoin block height')
+    parser.add_argument('--bitcoin-block-hash', help='Separately confirmed Bitcoin block hash')
     parser.add_argument('--expected-sha256', help='Independent reference digest for the artifact being verified')
     parser.add_argument('--rfc3161-response', type=Path, help='Detached RFC 3161 TimeStampResp file')
     parser.add_argument('--trusted-tsa-ca', type=Path, help='Separately trusted local TSA CA PEM file')
     args = parser.parse_args()
-    snapshot_path = args.verify_snapshot or args.verify_snapshot_timestamp
+    snapshot_path = args.verify_snapshot or args.verify_snapshot_timestamp or args.verify_snapshot_bitcoin
     verifying = args.verify_manifest or snapshot_path
     if bool(verifying) != bool(args.expected_sha256):
         parser.error('verification and --expected-sha256 must be provided together')
     if bool(args.verify_snapshot_timestamp) != bool(args.rfc3161_response and args.trusted_tsa_ca) or (
             not args.verify_snapshot_timestamp and (args.rfc3161_response or args.trusted_tsa_ca)):
         parser.error('snapshot timestamp verification requires both --rfc3161-response and --trusted-tsa-ca')
+    bitcoin_inputs = (args.ots_proof, args.bitcoin_header, args.bitcoin_height, args.bitcoin_block_hash)
+    if args.verify_snapshot_bitcoin:
+        if any(value is None for value in bitcoin_inputs):
+            parser.error('Bitcoin proof verification requires a local proof and header, independent height and block hash')
+    elif any(value is not None for value in bitcoin_inputs):
+        parser.error('Bitcoin proof options require --verify-snapshot-bitcoin')
     try:
         inputs = dict(day=args.day, captured_at=args.captured_at,
                       approved_scopes=load(args.approved_scopes), reports=[load(path) for path in args.evidence])
@@ -311,6 +367,12 @@ def main():
                 digest = verify_snapshot_timestamp(data, expected_sha256=args.expected_sha256,
                     response=args.rfc3161_response, trusted_ca=args.trusted_tsa_ca, **inputs)
                 print('RFC3161_RESPONSE_VERIFIED_FOR_SNAPSHOT_SHA256', digest)
+            elif args.verify_snapshot_bitcoin:
+                digest, epoch = verify_snapshot_bitcoin(data, expected_sha256=args.expected_sha256,
+                    proof=args.ots_proof, header=args.bitcoin_header, height=args.bitcoin_height,
+                    block_hash=args.bitcoin_block_hash, **inputs)
+                block_time = datetime.fromtimestamp(epoch, UTC).isoformat()
+                print('OTS_PROOF_MATCHES_SUPPLIED_BITCOIN_HEADER', digest, args.bitcoin_height, block_time)
             else:
                 digest = verify_snapshot(data, expected_sha256=args.expected_sha256, **inputs)
                 print('SNAPSHOT_BYTES_VERIFIED_UNSIGNED_UNANCHORED', digest)
@@ -318,8 +380,10 @@ def main():
         data = build_snapshot(**inputs) if args.output_snapshot is not None else canonical(build_manifest(**inputs))
         with Path(args.output_snapshot or args.output).open('xb') as file:
             file.write(data)
-    except (OSError, AttributeError, KeyError, TypeError, ValueError, OverflowError, subprocess.SubprocessError) as error:
+    except (OSError, AttributeError, KeyError, TypeError, ValueError, OverflowError, ImportError, RecursionError, subprocess.SubprocessError) as error:
         # Keep filenames and any source content out of diagnostics.
+        if args.verify_snapshot_bitcoin:
+            parser.exit(2, 'Bitcoin timestamp unavailable or not verified; no external proof accepted\n')
         if args.verify_snapshot_timestamp:
             parser.exit(2, 'snapshot timestamp unavailable or not verified; no external proof accepted\n')
         if args.verify_snapshot:
