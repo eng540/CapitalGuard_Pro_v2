@@ -8,11 +8,15 @@ import { canOpenWorkspace, type WorkspaceDestination } from "@shared/workspace-a
 export function LoginEntry({ inactive = false, recheck }: { inactive?: boolean; recheck?: () => void }) {
   return <main dir="rtl" className="flex min-h-screen items-center justify-center bg-background p-6">
     <section className="w-full max-w-md rounded-2xl border border-white/10 bg-card p-6 text-center">
-      <h1 className="text-2xl font-semibold">{inactive ? "الحساب غير مفعّل في Core" : "دخول CapitalGuard"}</h1>
-      <p className="mt-3 text-sm leading-6 text-muted-foreground">{inactive ? "لا تتوفر وجهات العمل لهذا الحساب. فعّل حسابك لدى CapitalGuard ثم افتح التطبيق من Telegram مرة أخرى." : <>
+      <h1 className="text-2xl font-semibold">{inactive ? "حسابك لم يُفعّل بعد" : "دخول CapitalGuard"}</h1>
+      {inactive ? <ol className="mt-4 list-decimal space-y-2 ps-5 text-start text-sm leading-6 text-muted-foreground">
+        <li>ارجع إلى محادثتك الخاصة مع بوت CapitalGuard في تيليجرام وأرسل <bdi dir="ltr" className="font-mono">/start</bdi>.</li>
+        <li>إذا طلب البوت الاشتراك في قناة التحديثات، انضم إليها ثم اضغط زر التحقق في المحادثة.</li>
+        <li>بعد أن يؤكد البوت التفعيل، افتح التطبيق من قائمته مرة أخرى.</li>
+      </ol> : <p className="mt-3 text-sm leading-6 text-muted-foreground">
         {recheck && <>لم تصل بيانات إطلاق Telegram إلى هذه الصفحة بعد. </>}
         افتح CapitalGuard من زر التطبيق داخل تيليجرام. للإنشاء، أرسل <bdi dir="ltr" className="font-mono">/newrec</bdi> في محادثتك الخاصة مع البوت ثم اختر زر الإنشاء داخل الرسالة. لا تُعرض بيانات حساب دون تسجيل دخول مثبت.
-      </>}</p>
+      </p>}
       {recheck && <button type="button" onClick={recheck} className="mt-4 rounded-xl border border-cyan-300/35 px-4 py-2 text-sm text-cyan-100">تحقق من الإطلاق مجدداً</button>}
     </section>
   </main>;
