@@ -46,6 +46,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 from capitalguard.infrastructure.db.uow import session_scope, independent_read_session
+from capitalguard.application.services.scalar_target_terms import scalar_target_terms
 from capitalguard.application.services.trailing_restart import (
     TrailingDBPause, TrailingPoint, TrailingRecoveryFence, TrailingRecoveryStale, read_checkpoint,
 )
@@ -1743,6 +1744,8 @@ class AlertService:
                     "original_published_at": None,
                     "created_at": getattr(rec, "created_at", None),
                     "trailing_version": max((e.id for e in (getattr(rec, "events", ()) or ()) if e.id is not None), default=None),
+                    **({'scalar_target_terms': scalar_target_terms(rec.targets, rec.events or ())}
+                       if rec.native_order_kind is None else {}),
                 }
 
             elif isinstance(item_orm, UserTrade):
@@ -2429,9 +2432,15 @@ class AlertService:
                     elif kind == "INVALIDATE":
                         await self.lifecycle_service.process_invalidation_event(item_id)
                     elif kind == "TARGET":
-                        await self.lifecycle_service.process_tp_hit_event(
+                        applied = await self.lifecycle_service.process_tp_hit_event(
                             item_id, index, price, **evidence_kw,
-                            **({'trailing_fence': trailing_fence} if trailing_fence is not None else {}))
+                            **({'trailing_fence': trailing_fence} if trailing_fence is not None else {}),
+                            **({'expected_terms': trigger['scalar_target_terms'].candidate(index)}
+                               if 'scalar_target_terms' in trigger else {}))
+                        if applied is False:
+                            # Do not use this same stale snapshot for later targets in the window.
+                            self._mark_mutated(trigger)  # ask the existing worker to refresh the index
+                            return actions
                     elif kind == "STOP":
                         actions.append(CloseAction(rec_id=item_id, price=price, reason="SL_HIT", venue_crossing=venue_crossing))
                         return actions

@@ -58,6 +58,7 @@ from capitalguard.application.services.plan_source_access import authorize_plan_
 from capitalguard.application.services.price_service import PriceService
 from capitalguard.application.services.performance_service import PerformanceService
 from capitalguard.application.services.lifecycle_service import LifecycleService, CARD_UPDATE_FAILED_KEY
+from capitalguard.application.services.scalar_target_terms import HIT_TARGET_CHANGED, HIT_TARGET_UNPROVEN
 # ✅ CENTRAL PARSERS INTEGRATION
 from capitalguard.interfaces.telegram.parsers import parse_number, parse_targets_list, normalize_edit_targets_text, parse_trailing_distance
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
@@ -225,6 +226,8 @@ def _user_error_text(exc: BaseException) -> str:
     if type(exc) not in (ValueError, ProtectionPolicyError):
         return _GENERIC_ERROR_TEXT
     msg = str(exc)
+    if msg in (HIT_TARGET_CHANGED, HIT_TARGET_UNPROVEN):
+        return f"❌ {msg}"
     if msg in _SAFE_VALIDATION_MESSAGES or any(p.fullmatch(msg) for p in _SAFE_VALIDATION_PATTERNS):
         return f"❌ Error: {msg}"
     for prefix, fixed in _WRAPPED_VALIDATION_PREFIXES:
