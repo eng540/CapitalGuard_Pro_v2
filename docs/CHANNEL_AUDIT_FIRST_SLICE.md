@@ -16,9 +16,22 @@ The public path stays `PUBLIC_CHANNEL_PREVIEW` with no ownership proof. Historic
 
 `CHANNEL_AUDIT_ENABLED=1` enables Core's dedicated endpoints. Default is off. The existing Historical read carries the same flag, so the Web doesn't mount the audit section or request audit endpoints while off. No second flag or discovery request is needed. Live use requires the existing no-new-cost historical reader, existing market-data service and PostgreSQL. Progress and settled item counts are saved as the job runs. An interrupted audit is not automatically resubmitted. Disabling the flag blocks requests and hides the section without deleting saved history. No schema migration is required. Roll back by disabling the flag and reverting the audit changes after active jobs stop. Never purge existing batches as part of the revert.
 
-Pending before any flag activation (not part of this merge):
-
-- Verify by targeted research and tests that ranking, wallet, publishing and statistics surfaces never pick up public-preview signals.
-- Fix aged-but-still-running job accounting. Add a progress heartbeat or count active work independently of age so an active audit cannot disappear from the two-job limit after 20 minutes. Prove the cap under overlapping starts before turning on the flag.
-
 The test suite covers an isolated public profile snapshot through real intake, AI routing with a fixture response, G5 and real G6 with fixture candles, plus owner isolation, source failure, denominator arithmetic and lack of a verdict for small samples. In a real-channel smoke test, distinguish source acquisition and a recorded audit from real AI/market evidence; a provider outage or missing credential is not a successful replay.
+
+## Pre-activation candidate: isolation and capacity
+
+The audit's public-preview source remains available to its own bounded G6 path and saved results. Regular historical wallet reads, Portfolio Builder, reputation/quality/readiness and the normal completion worker exclude that source. Publishing remains on its separate recommendation/outbox records. The tests replay a private synthetic observation through the existing audit and compare downstream results against positive ordinary-history controls. No live channel or publication is touched.
+
+The public-preview evidence key starts `public-preview:batch:` and binds to its own receipt and content hash. An ordinary evidence key starts `telegram:` or `content:`. Both ingestion orders are tested with the same post ID, URI, timestamp and content, with and without canonical channel coordinates. Ordinary evidence and statistics remain intact and the preview stays out of those reads. At the earlier receipt/revision layer, public previews lack canonical Telegram coordinates and use an actor/batch-local receipt identity instead of the original Telegram message identity.
+
+The 20-minute processing budget still stops starting new analysis, but age alone never releases a job's slot. The advisory transaction lock covers the count and insert, and `QUEUED` is in the first insert, before the reservation can commit or schedule work. Only a stored `FINISHED`, `SOURCE_INCOMPLETE` or `INTERRUPTED` phase releases capacity. Missing and unknown phases count as occupied. These cases, including invisibility to an independent PostgreSQL transaction before commit, are tested.
+
+### Pre-activation limit: stalled worker recovery
+
+This limit does not block merging with the flag off. A worker that dies before persisting a terminal phase intentionally keeps its slot. Status returns the stored phase, for example `PROCESSING`, with no stall signal. Before enabling the flag:
+
+- Add a status staleness or age signal that leaves the reservation in place.
+- Provide and exercise an executable operator reconciliation path that confirms the worker stopped before releasing its slot. Do not release a slot on elapsed time alone.
+- Check for existing public-preview reservations in `QUEUED`, `READING`, `PROCESSING`, and missing or unknown phases, and reconcile only those proved abandoned.
+
+This change does not add automatic takeover or enable the flag.

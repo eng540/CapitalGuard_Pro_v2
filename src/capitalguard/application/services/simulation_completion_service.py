@@ -22,6 +22,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import func, select
 
+from capitalguard.application.services.historical_signal_query_service import outside_public_channel_preview
 from capitalguard.application.services.historical_signal_service import HistoricalSignalValidationError, HistoricalValidationReason
 from capitalguard.infrastructure.db.models import (
     HistoricalCompletionAttempt, HistoricalMessageRevision, HistoricalRecommendationDraft,
@@ -211,7 +212,7 @@ class SimulationCompletionService:
             return "CAP_UNPROCESSED"
         row = session.execute(
             select(HistoricalSignal.id, entry_rejected_clause(HistoricalSignal.id).label("rej"))
-            .where(HistoricalSignal.id == signal_id)
+            .where(HistoricalSignal.id == signal_id, outside_public_channel_preview())
         ).one_or_none()
         if row is None:
             return "NOT_FOUND"
@@ -256,7 +257,7 @@ class SimulationCompletionService:
         # Nothing outside this scan is seen: candidates beyond the newest CANDIDATE_POOL and
         # rejected signals are never classified here.
         candidates = session.scalars(
-            select(HistoricalSignal).where(~entry_rejected_clause(HistoricalSignal.id))
+            select(HistoricalSignal).where(outside_public_channel_preview(), ~entry_rejected_clause(HistoricalSignal.id))
             .order_by(HistoricalSignal.id.desc()).limit(CANDIDATE_POOL)
         ).all()
         by_id = {signal.id: signal for signal in candidates}
@@ -392,7 +393,7 @@ class SimulationCompletionService:
 
         locked = (
             session.query(HistoricalSignal)
-            .filter(HistoricalSignal.id == signal_id)
+            .filter(HistoricalSignal.id == signal_id, outside_public_channel_preview())
             .with_for_update()
             .populate_existing()
             .one_or_none()

@@ -20,9 +20,11 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, select
 
 from capitalguard.infrastructure.db.models import ChannelCatalog, HistoricalSignal, HistoricalSignalEvent
+
+from .historical_signal_query_service import outside_public_channel_preview
 
 BROWSE_LIMIT = 10          # newest analyzed signals shown per channel page (counts-only bound)
 MAX_CHANNELS = 20          # channels listed per command page
@@ -53,7 +55,8 @@ class PortfolioBuilderService:
         """Active canonical channels with their analyzed-signal counts, most analyzed first."""
         rows = session.execute(
             select(ChannelCatalog, func.count(HistoricalSignal.id))
-            .outerjoin(HistoricalSignal, HistoricalSignal.channel_catalog_id == ChannelCatalog.id)
+            .outerjoin(HistoricalSignal, and_(HistoricalSignal.channel_catalog_id == ChannelCatalog.id,
+                                              outside_public_channel_preview()))
             .where(ChannelCatalog.is_active.is_(True))
             .group_by(ChannelCatalog.id)
             .order_by(func.count(HistoricalSignal.id).desc(), ChannelCatalog.id)
@@ -86,7 +89,7 @@ class PortfolioBuilderService:
         """The newest analyzed signals of one channel with their simulation state, newest first."""
         signals = session.execute(
             select(HistoricalSignal)
-            .where(HistoricalSignal.channel_catalog_id == catalog.id)
+            .where(HistoricalSignal.channel_catalog_id == catalog.id, outside_public_channel_preview())
             .order_by(HistoricalSignal.id.desc())
             .limit(limit)
         ).scalars().all()
@@ -110,6 +113,11 @@ class PortfolioBuilderService:
                 "total_targets": len(targets),
             })
         return out
+
+    def get_signal_for_add(self, session, signal_id: int) -> HistoricalSignal | None:
+        return session.scalar(select(HistoricalSignal).where(
+            HistoricalSignal.id == signal_id, outside_public_channel_preview(),
+        ))
 
     @staticmethod
     def reading_from_signal(signal: HistoricalSignal) -> dict:
