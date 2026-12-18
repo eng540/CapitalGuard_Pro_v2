@@ -75,7 +75,10 @@ export default function RiskStudio() {
   const invalidResult = result?.valid === true && ![result.riskAmount, result.quantity, result.notional, result.marginRequired].every(Number.isFinite);
   const plan = !planner.isPending && !planner.isError && result?.valid === true && !invalidResult ? result : undefined;
   const invalidDirection = result?.valid === false;
-  const positions = !snapshot.isError && snapshot.data?.ok === true ? snapshot.data.portfolio.positions : undefined;
+  const positionsPaused = snapshot.fetchStatus === "paused";
+  const positionsReading = snapshot.isLoading || snapshot.isFetching;
+  const positions = !positionsPaused && !positionsReading && !snapshot.isError && snapshot.data?.ok === true
+    ? snapshot.data.portfolio.positions : undefined;
   const run = () => planner.mutate(input);
 
   return <DashboardLayout><div dir="rtl" className="mx-auto max-w-[1280px]">
@@ -101,7 +104,8 @@ export default function RiskStudio() {
     </div>
     <section className="mt-6 rounded-3xl border border-white/8 bg-card/70 p-6" aria-labelledby="risk-positions-title">
       <div id="risk-positions-title"><SectionTitle eyebrow="Core" title="المراكز المفتوحة من Core"/></div>
-      {snapshot.isLoading ? <WorkspaceReadState className="mt-4" state="loading" message="جارٍ تحميل المراكز من Core…" />
+      {positionsPaused ? <WorkspaceReadState className="mt-4" state="loading" message="قراءة المراكز متوقفة مؤقتاً. ستستأنف عند عودة الاتصال." />
+        : positionsReading ? <WorkspaceReadState className="mt-4" state="loading" message="جارٍ تحميل المراكز من Core…" />
         : !positions ? <WorkspaceReadState className="mt-4" state="failure" message="تعذر تحميل المراكز من Core. لم تُعرض بيانات بديلة." />
         : positions.length === 0 ? <WorkspaceReadState className="mt-4" state="empty" message="لا توجد مراكز مفتوحة في قراءة Core الحالية." />
         : <>
