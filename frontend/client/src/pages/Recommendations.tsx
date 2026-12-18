@@ -125,16 +125,26 @@ export default function Recommendations() {
   </div></DashboardLayout>;
 
   function detailSheet(ref: string) {
-
-    if (detailQuery.isLoading) return <TradeDetailSheet reference={ref} onClose={() => selectRecommendation("")}><p className="mt-4 text-sm text-muted-foreground">جارٍ التحقق من حق الاطلاع وتحميل التفاصيل…</p></TradeDetailSheet>;
-    if (detailQuery.isError || !detailQuery.data || !("item" in detailQuery.data)) return <TradeDetailSheet reference={ref} onClose={() => selectRecommendation("")}><WorkspaceReadState className="mt-4" state="failure" message="تعذر فتح هذه التوصية. أغلق التفاصيل وأعد فتحها من القائمة." /></TradeDetailSheet>;
-    const item = detailQuery.data.item;
-    if (item.public_ref !== ref) return <TradeDetailSheet reference={ref} onClose={() => selectRecommendation("")}><p role="status" className="mt-4 text-sm text-muted-foreground">جارٍ تحميل تفاصيل السجل المطلوب…</p></TradeDetailSheet>;
+    const response = detailQuery.data;
+    const detail = response && "item" in response && response.item.public_ref === ref ? response : null;
+    const failed = detailQuery.isError || !detail;
+    const onClose = () => selectRecommendation("");
+    if (detailQuery.isLoading || (failed && detailQuery.isFetching)) {
+      return <TradeDetailSheet reference={ref} onClose={onClose}>
+        <WorkspaceReadState className="mt-4" state="loading" message="جارٍ تحميل تفاصيل السجل المطلوب…" />
+      </TradeDetailSheet>;
+    }
+    if (detailQuery.isError || !detail) {
+      return <TradeDetailSheet reference={ref} onClose={onClose}>
+        <WorkspaceReadState className="mt-4" state="failure" message="تعذر فتح هذه التوصية." onRetry={() => { void detailQuery.refetch({ cancelRefetch: false }); }} />
+      </TradeDetailSheet>;
+    }
+    const item = detail.item;
     const remainingOpenSizePercent = typeof item.open_size_percent === "number" ? item.open_size_percent : NaN;
     const partialAvailable = Number.isFinite(remainingOpenSizePercent) && remainingOpenSizePercent > 0;
     const hasPosition = item.status === "ACTIVATED" || item.status === "CLOSED";
     const latest = item.timeline[0];
-    return <TradeDetailSheet reference={ref} onClose={() => selectRecommendation("")}>
+    return <TradeDetailSheet reference={ref} onClose={onClose}>
       <p className="mt-3 text-sm"><bdi className="font-semibold">{item.asset}</bdi> · {traderStatusLabel(item.status)}</p>
       <dl className="mt-2 grid grid-cols-2 gap-2">
         <DetailMetric label="سعر الدخول" value={displayPrice(item.entry)} />
@@ -148,7 +158,7 @@ export default function Recommendations() {
       </div> : <p className="mt-3 text-sm text-muted-foreground">لا توجد أحداث مسجّلة في القراءة الحالية.</p>}
       <details className="mt-3 rounded-lg border border-white/10 p-3 text-sm">
         <summary className="cursor-pointer font-medium">سجل الأحداث ومصدر القراءة</summary>
-        <p className="mt-2 text-xs text-muted-foreground">المصدر: <bdi>{item.source?.public_ref ?? (item.source || item.source_type === "TRACKED_RECOMMENDATION" ? "توصية متتبعة" : "سجل متداول مباشر")}</bdi> · وقت القراءة: <bdi>{formatReadTime(detailQuery.data.as_of)}</bdi></p>
+        <p className="mt-2 text-xs text-muted-foreground">المصدر: <bdi>{item.source?.public_ref ?? (item.source || item.source_type === "TRACKED_RECOMMENDATION" ? "توصية متتبعة" : "سجل متداول مباشر")}</bdi> · وقت القراءة: <bdi>{formatReadTime(detail.as_of)}</bdi></p>
         {latest ? <>
           <p className="mt-2 text-xs text-muted-foreground">حتى ثمانية أحداث. هذه أوقات تسجيل الأحداث، وليست أوقات تنفيذ أوامر في البورصة.</p>
           <ol className="mt-2 space-y-2">{item.timeline.map((event, index) => <li key={`${event.event_timestamp}-${event.event_type}-${index}`} className="flex flex-wrap justify-between gap-x-2 border-t border-white/10 pt-2"><span>{localizedUserTradeEventLabel(event.event_type)}</span><bdi className="text-xs text-muted-foreground">{formatReadTime(event.event_timestamp)}</bdi></li>)}</ol>
