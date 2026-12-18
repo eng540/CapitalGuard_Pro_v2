@@ -1032,7 +1032,7 @@ class AlertService:
             self._trailing_restore_active.discard(fence.rec_id)
             self.strategy_engine.clear_state(fence.rec_id)
         # Fail back to the ordinary live index, without resetting other symbols.
-        await self.build_triggers_index_preserving_state()
+        return await self.build_triggers_index_preserving_state()
 
     async def _symbol_worker(self, key: str, queue: asyncio.Queue) -> None:
         """
@@ -1041,6 +1041,7 @@ class AlertService:
         """
         log.debug("AlertService: worker started for %s", key)
         cold, pending_live, fence = deque(), None, None
+        restored_memory, refresh_needed = None, False
         while True:
             replaying = bool(cold)
             handoff = False
@@ -1048,6 +1049,13 @@ class AlertService:
                 if replaying:
                     payload = cold.popleft()
                 elif pending_live is not None:
+                    if refresh_needed:
+                        # Only this guarded observation is pending. A failed read is
+                        # not permission to replay it against the old index.
+                        if not await self.build_triggers_index_preserving_state():
+                            await asyncio.sleep(_REBUILD_RETRY_DELAYS[1])
+                            continue
+                        refresh_needed = False
                     payload, pending_live = pending_live, None
                     if fence is not None:
                         try:
@@ -1056,20 +1064,32 @@ class AlertService:
                             _log_swallowed(log, 'trailing_restart_final_version', exc, level=logging.WARNING)
                             latest, latest_cp = None, None
                         if latest != fence.revision or latest_cp is None or latest_cp[0].sequence != fence.sequence:
-                            await self._abandon_trailing_restart(key, fence, 'TERMS_VERSION_CHANGED')
-                            fence = None
+                            refreshed = await self._abandon_trailing_restart(key, fence, 'TERMS_VERSION_CHANGED')
+                            fence, restored_memory = None, None
+                            if not refreshed:
+                                refresh_needed, pending_live = True, payload
+                                continue
                         else:
                             handoff = True
                 else:
                     payload = await queue.get()
                     point = TrailingPoint.from_payload(payload, key)
                     is_first_live = not isinstance(payload, dict) or not (payload.get('control') or payload.get('replay'))
+                    if fence is not None and restored_memory is not None:
+                        if self.strategy_engine.item_identity(fence.rec_id) is not restored_memory:
+                            fence, restored_memory = None, None
                     if fence is not None and not (isinstance(payload, dict) and payload.get('control')):
                         if is_first_live:
-                            pending_live = payload
-                            continue
-                        await self._abandon_trailing_restart(key, fence, 'SCOPE_VERSION_CHANGED')
-                        fence = None
+                            if restored_memory is None:
+                                pending_live = payload
+                                continue
+                            handoff = True  # retained state, so real writes still take the row guard
+                        else:
+                            refreshed = await self._abandon_trailing_restart(key, fence, 'SCOPE_VERSION_CHANGED')
+                            fence, restored_memory = None, None
+                            if not refreshed:
+                                refresh_needed, pending_live = True, payload
+                                continue
                     if key in self._trailing_startup_pending and is_first_live:
                         self._trailing_startup_pending.discard(key)
                         reason, fence, tape = (await self._prepare_trailing_restart(key, point) if point is not None
@@ -1305,7 +1325,7 @@ class AlertService:
                 if not all_actions:
                     if handoff:
                         self._trailing_restore_active.discard(fence.rec_id)
-                        fence = None
+                        restored_memory = self.strategy_engine.item_identity(fence.rec_id)
                     await self._refresh_index_if_mutated(key)
                     self._mark_tick_finished(key)
                     done()
@@ -1326,10 +1346,14 @@ class AlertService:
                         write_kwargs['trailing_states'] = trailing_states
                     await self._dispatch_actions(all_actions, triggers_for_key, **write_kwargs)
                     await self._refresh_index_if_mutated(key)
-                    if handoff or (replaying and any(isinstance(a, CloseAction) for a in all_actions)):
+                    terminal = any(isinstance(a, CloseAction) for a in all_actions)
+                    if (handoff or replaying) and terminal:
                         cold.clear()
                         self._trailing_restore_active.discard(fence.rec_id)
-                        fence = None
+                        fence, restored_memory = None, None
+                    elif handoff:
+                        self._trailing_restore_active.discard(fence.rec_id)
+                        restored_memory = self.strategy_engine.item_identity(fence.rec_id)
                 finally:
                     self._mark_tick_finished(key)
 
@@ -1337,12 +1361,14 @@ class AlertService:
 
             except TrailingRecoveryStale as exc:
                 cold.clear()
-                await self._abandon_trailing_restart(key, fence, str(exc))
-                fence = None
+                refreshed = await self._abandon_trailing_restart(key, fence, str(exc))
+                fence, restored_memory = None, None
                 if handoff:
                     # No stale write occurred. Judge this same real observation once with
                     # the refreshed ordinary live index; do not drop it or wait for another.
                     pending_live = payload
+                if pending_live is not None:
+                    refresh_needed = not refreshed
             except asyncio.CancelledError:
                 log.debug("AlertService: worker cancelled for %s", key)
                 break
@@ -1350,8 +1376,10 @@ class AlertService:
                 log.error("AlertService: unexpected error in worker for %s (%s)", key, type(_e).__name__)
                 if replaying or handoff:
                     cold.clear()
-                    await self._abandon_trailing_restart(key, fence, 'WRITER_UNVERIFIED')
-                    fence = None
+                    refreshed = await self._abandon_trailing_restart(key, fence, 'WRITER_UNVERIFIED')
+                    fence, restored_memory = None, None
+                    if pending_live is not None:
+                        refresh_needed = not refreshed
                     if handoff:
                         # A generic writer failure may be after a commit. Do not re-issue it.
                         queue.task_done()

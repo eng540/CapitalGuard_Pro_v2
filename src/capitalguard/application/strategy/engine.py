@@ -172,6 +172,10 @@ class StrategyEngine:
             "items": {str(rec_id): item.to_serializable() for rec_id, item in self._state.items()}
         }
 
+    def item_identity(self, rec_id: int):
+        """Opaque identity: rebuilding an item replaces the previously evaluated memory."""
+        return self._state.get(rec_id)
+
     def snapshot_item(self, rec_id: int) -> Optional[Dict[str, Any]]:
         item = self._state.get(rec_id)
         return item.to_serializable() if item is not None else None
