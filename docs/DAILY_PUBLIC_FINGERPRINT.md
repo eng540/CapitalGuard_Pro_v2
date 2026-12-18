@@ -21,6 +21,20 @@ sha256sum manifest.json
 ## External witnesses, proposed only
 
 1. **OpenTimestamps / Bitcoin**: publish a detached proof after upgrade and independently check against a Bitcoin Core node, not just a calendar promise. Two calendars can provide redundancy but are not two independent anchoring mechanisms. Calendar response alone is pending, not verified anchoring. Chain attestation proves existence by the witnessed time, not original publication time, source truth or completeness. See [standard overview](https://opentimestamps.org/) and [upstream verify instructions](https://github.com/opentimestamps/opentimestamps-client).
-2. **Separate RFC 3161 TSA**: submit the same approved manifest digest to an operator independent of the first witness and the hosting account. Keep the detached timestamp token and the certificate chain, verify imprint, TSA signature and validity independently against a separately trusted certificate, and record UTC verification results. It is trust in that issuer, not an indefinite availability or truth guarantee. No vendor, purchase, signing key, submission, or TSA exchange is authorized by this design. See the [RFC 3161 specification](https://www.rfc-editor.org/info/rfc3161/).
+2. **Separate RFC 3161 TSA**: use an operator independent of the first witness and the hosting account. Both witnesses for a downloadable release must attest the same approved snapshot digest, not the digest of its embedded manifest. Keep the detached timestamp token and the certificate chain, verify imprint, TSA signature and validity independently against a separately trusted certificate, and record UTC verification results. It is trust in that issuer, not an indefinite availability or truth guarantee. No vendor, purchase, signing key, submission, or TSA exchange is authorized by this design. See the [RFC 3161 specification](https://www.rfc-editor.org/info/rfc3161/).
 
 Neither witness substitutes for a detached product signature with an approved public key, prospectively declared coverage, or an independent check of the public file set. No status is promoted from design or fixture to live without public bytes, approved disclosure, independent readback and verified proofs.
+
+## Offline intake of a detached RFC 3161 response
+
+The offline intake takes a binary `TimeStampResp`, the existing full snapshot, the independently confirmed **snapshot** SHA-256 (not the manifest-only digest), the original approved scope inputs, and a separately trusted TSA CA PEM. Run on an offline Linux host with OpenSSL 3. The command does not contact a provider, spend money, publish anything, or write files:
+
+```sh
+python scripts/daily_public_manifest.py \
+  --day "$DAY_UTC" --captured-at "$CAPTURE_UTC" \
+  --approved-scopes approved-scopes.json --evidence channel-a.json channel-b.json \
+  --verify-snapshot-timestamp snapshot.json --expected-sha256 "$INDEPENDENT_SNAPSHOT_SHA256" \
+  --rfc3161-response response.tsr --trusted-tsa-ca trusted-tsa-ca.pem
+```
+
+A success means the canonical snapshot reproduces exactly from the declared inputs, matches the independent digest, and the response verifies for that exact SHA-256 imprint under the supplied TSA trust. The signed generation time is in the verified response; view it locally with `openssl ts -reply -in response.tsr -text` only after verification. A missing response or trust file, changed bytes, wrong imprint or algorithm, bad chain, and verifier error all fail without a success status. Do not source trust from the received response or treat a test CA, a calendar receipt, or a signed timestamp as proof of release, source truth, completeness, a CapitalGuard signature, or two independent witnesses. Offline verification does not fetch revocation information; production witness selection, trust distribution, revocation policy and the second witness remain separate decisions. The archive bytes and public release flags do not change.
