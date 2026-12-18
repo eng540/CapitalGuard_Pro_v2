@@ -324,8 +324,12 @@ jobs:
               'test_pg_scalar_target_edit_rejects_changed_or_unproven_hit_slot[protected-hit-rounded-price-alias]',
               'test_pg_scalar_target_edit_rejects_changed_or_unproven_hit_slot[protected-hit-legacy-missing-share]',
               'test_pg_scalar_target_edit_rejects_changed_or_unproven_hit_slot[protected-hit-legacy-interleaved]',
+              'test_pg_scalar_target_edit_rejects_changed_or_unproven_hit_slot[protected-hit-legacy-paired]',
+              'test_pg_scalar_target_edit_rejects_changed_or_unproven_hit_slot[protected-hit-legacy-auto-unrelated]',
+              'test_pg_scalar_target_edit_rejects_changed_or_unproven_hit_slot[protected-hit-legacy-native-missing-link]',
+              'test_pg_scalar_target_edit_rejects_changed_or_unproven_hit_slot[protected-hit-legacy-native-ambiguous]',
+              'test_pg_scalar_target_edit_rejects_changed_or_unproven_hit_slot[protected-hit-legacy-native-rounded-share]',
               'test_pg_scalar_target_edit_preserves_hit_and_accepts_unhit_change[protected-hit-keep-and-edit-next]',
-              'test_pg_scalar_target_edit_preserves_hit_and_accepts_unhit_change[protected-hit-legacy-paired]',
               'test_pg_scalar_target_edit_preserves_hit_and_accepts_unhit_change[protected-hit-legacy-native-paired]',
               'test_pg_scalar_target_edit_preserves_hit_and_accepts_unhit_change[protected-hit-recorded-zero]',
           }
