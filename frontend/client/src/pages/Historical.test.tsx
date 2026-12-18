@@ -73,6 +73,35 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
     expect(screen.getByText("تعذر تحميل سجل المتابعة التاريخي. أعد القراءة للمحاولة مرة أخرى.")).toBeTruthy();
   });
 
+  it.each([false,true])("does not treat a paused retained ledger as current (prior rows: %s)", (hadRows) => {
+    const rows = hadRows ? [{public_ref:"HIST-RETAINED",asset:"BTCUSDT",side:"LONG",status:"HISTORICAL",trust_tier:"VERIFIED",eligible_for_ranking:false,decision_timestamp:null}] : [];
+    const prior = {as_of:"2026-12-18T08:30:00Z",items:rows};
+    const current = {as_of:"2026-12-18T08:40:00Z",items:[{public_ref:"HIST-CONFIRMED",asset:"ETHUSDT",side:"SHORT",status:"HISTORICAL",trust_tier:"VERIFIED",eligible_for_ranking:false,decision_timestamp:null}]};
+    const refetch = vi.fn();
+    historicalState = {fetchStatus:"idle",data:prior,refetch};
+    const view = render(<Historical/>);
+    const ledger = within(screen.getByRole("heading",{name:"سجل المتابعة التاريخي"}).closest("section")!);
+    expect(ledger.getByText(/وقت تحديث السجل/)).toBeTruthy();
+    historicalState = {...historicalState,fetchStatus:"paused"};view.rerender(<Historical/>);
+    expect(ledger.queryByText(/وقت تحديث السجل/)).toBeNull();
+    expect(ledger.queryAllByText("HIST-RETAINED")).toHaveLength(0);
+    expect(ledger.queryByText(/لا توجد إشارات تاريخية/)).toBeNull();
+    expect(ledger.getByRole("status").textContent).toContain("قراءة السجل التاريخي متوقفة مؤقتاً");
+    expect(ledger.queryByRole("button",{name:"إعادة القراءة"})).toBeNull();
+    historicalState = {...historicalState,fetchStatus:"fetching",isFetching:true};view.rerender(<Historical/>);
+    expect(ledger.getByRole("status").textContent).toContain("جارٍ تحميل سجل المتابعة التاريخي");
+    expect(ledger.queryByText(/وقت تحديث السجل/)).toBeNull();
+    expect(ledger.queryAllByText("HIST-RETAINED")).toHaveLength(0);
+    historicalState = {fetchStatus:"idle",isError:true,data:prior,refetch};view.rerender(<Historical/>);
+    fireEvent.click(ledger.getByRole("button",{name:"إعادة القراءة"}));
+    expect(refetch).toHaveBeenCalledWith({cancelRefetch:false});
+    historicalState = {fetchStatus:"idle",data:current,refetch};view.rerender(<Historical/>);
+    expect(ledger.getAllByText("HIST-CONFIRMED")).toHaveLength(2);
+    expect(ledger.getByText(/وقت تحديث السجل/)).toBeTruthy();
+    expect(ledger.queryAllByText("HIST-RETAINED")).toHaveLength(0);
+    expect(submit).not.toHaveBeenCalled();expect(retryReplay).not.toHaveBeenCalled();
+  });
+
   it("shows Arabic directions and distinct recorded decision and ledger update times on both layouts", () => {
     const asOf = "2026-12-18T08:30:00.123456Z";
     const recorded = "2026-12-17T10:05:00+00:00";
