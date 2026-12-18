@@ -1,13 +1,14 @@
 import React from "react";
-import { cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { canOpenWorkspace, workspaceDestinations } from "@shared/workspace-access";
 
-const auth = vi.hoisted(() => ({ role: null as string | null, canCreateRecommendation: false }));
-vi.mock("@/_core/hooks/useAuth", () => ({ useAuth: () => ({ user: auth.role ? { role: auth.role, canCreateRecommendation: auth.canCreateRecommendation } : null, loading: false }) }));
+const auth = vi.hoisted(() => ({ role: null as string | null, canCreateRecommendation: false,
+  error: null as Error | null, refresh: vi.fn() }));
+vi.mock("@/_core/hooks/useAuth", () => ({ useAuth: () => ({ user: auth.role ? { role: auth.role, canCreateRecommendation: auth.canCreateRecommendation } : null, loading: false, error: auth.error, refresh: auth.refresh }) }));
 import { WorkspaceAccess } from "./WorkspaceAccess";
 
-afterEach(cleanup);
+afterEach(() => { cleanup(); auth.role = null; auth.error = null; auth.refresh.mockReset(); });
 describe("governance destinations and direct links", () => {
   it.each([
     ["admin", true, ["positions", "create", "audit", "operations", "risk"]],
@@ -28,5 +29,49 @@ describe("governance destinations and direct links", () => {
       expect(Boolean(screen.queryByText(`mounted-${id}`))).toBe(ids.includes(id));
       view.unmount();
     }
+  });
+});
+
+
+describe("recovering an unavailable Core account check", () => {
+  it("retries the same read once, keeps stale authorization gated, and opens the existing destination only after success", async () => {
+    auth.role = "analyst";
+    auth.canCreateRecommendation = true;
+    auth.error = new Error("SYNTHETIC_INTERNAL_ACCOUNT_CHECK");
+    let finish!: () => void;
+    auth.refresh.mockImplementationOnce(() => new Promise<void>(resolve => {finish = resolve;}));
+    const renderGate = () => <WorkspaceAccess destination="create"><p>protected-content</p></WorkspaceAccess>;
+    const view = render(renderGate());
+    const retry = screen.getByRole("button", {name:"أعد التحقق من الصلاحية"});
+    expect(screen.getByRole("alert").textContent).toContain("تعذر التحقق من صلاحية Core");
+    expect(screen.queryByText(/SYNTHETIC_INTERNAL/)).toBeNull();
+    expect(screen.queryByText("protected-content")).toBeNull();
+    fireEvent.click(retry);
+    fireEvent.click(retry);
+    expect(auth.refresh).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("status").textContent).toContain("جارٍ إعادة التحقق");
+    expect(screen.queryByText("protected-content")).toBeNull();
+    await act(async () => finish());
+    expect(screen.getByRole("button", {name:"أعد التحقق من الصلاحية"})).toBeTruthy();
+    await act(async () => { auth.refresh.mockResolvedValueOnce(undefined); fireEvent.click(screen.getByRole("button", {name:"أعد التحقق من الصلاحية"})); });
+    expect(screen.queryByText("protected-content")).toBeNull();
+    auth.error = null;
+    view.rerender(renderGate());
+    expect(screen.getByText("protected-content")).toBeTruthy();
+  });
+
+  it("does not offer Core retry for valid signed-out, inactive, or unauthorized results", () => {
+    const gate = <WorkspaceAccess destination="create"><p>protected-content</p></WorkspaceAccess>;
+    const view = render(gate);
+    expect(screen.getByRole("heading", {name:"دخول CapitalGuard"})).toBeTruthy();
+    auth.role = "user";
+    view.rerender(React.cloneElement(gate));
+    expect(screen.getByRole("heading", {name:"الحساب غير مفعّل في Core"})).toBeTruthy();
+    auth.role = "trader";
+    view.rerender(React.cloneElement(gate));
+    expect(screen.getByRole("heading", {name:"لا يسمح دورك بفتح هذه الوجهة"})).toBeTruthy();
+    expect(screen.queryByRole("button", {name:"أعد التحقق من الصلاحية"})).toBeNull();
+    expect(screen.queryByText("protected-content")).toBeNull();
+    expect(auth.refresh).not.toHaveBeenCalled();
   });
 });
