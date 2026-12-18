@@ -104,3 +104,70 @@ it('keeps non-measurable closure separate from a real zero result and an unknown
   expect(html?.match(new RegExp(copy.reason.EXITS_INCOMPLETE,'g'))).toHaveLength(2);
   expect(html?.match(new RegExp(copy.closeLabel, 'g'))).toHaveLength(1);
 });
+
+const utcDay = '2026-12-16';
+const dated = {
+  ...fixture,
+  scope: {...fixture.scope, created_from_inclusive:`${utcDay}T00:00:00+00:00`, created_before_exclusive:'2026-12-17T00:00:00+00:00'},
+  records: [{...fixture.records[0],created_at:`${utcDay}T00:00:00+00:00`}, {...fixture.records[1],created_at:`${utcDay}T23:59:59.999999+00:00`}],
+};
+
+it.each([false, true])('serves a complete exact UTC cohort through the existing read for analyst-only=%s',async (analystOnly)=>{
+  const scope = analystOnly ? {...dated.scope,kind:'analyst',channel_code:null} : dated.scope;
+  const payload = {...dated,scope};
+  const target = analystOnly ? `/evidence/analysts/${analyst}` : path;
+  const upstream = vi.fn<typeof fetch>().mockImplementation(async()=>Response.json(payload));
+  await withApp(enabled,upstream,async base=>{
+    const response=await fetch(`${base}${target}?day=${utcDay}`);
+    expect(response.status).toBe(200);
+    const html=await response.text();
+    expect(html).toContain(`فوج الإنشاء UTC: <bdi>${utcDay}</bdi>`);
+    expect(html).toContain('المقام المقاس: 1');
+    expect(html).toContain('عينة غير كافية');
+    expect(html).toContain('-2.15%');
+    expect(html).toContain('23:59:59.999999');
+    expect(upstream).toHaveBeenCalledTimes(1);
+    expect(String(upstream.mock.calls[0][0])).toContain(`${target}?day=${utcDay}`);
+  });
+});
+
+it('withholds any drifted or incomplete UTC cohort behind the same anonymous miss', async()=>{
+  const scopePatches = [
+    {created_from_inclusive:`${utcDay}T00:00:00.000001+00:00`},
+    {created_from_inclusive:`${utcDay}T00:00:00+03:00`},
+    {created_before_exclusive:'2026-12-18T00:00:00+00:00'},
+    {created_before_exclusive:'not a timestamp'},
+    {window_basis:'CLOSED_AT_UTC'},
+  ];
+  const badRows = ['2026-12-15T23:59:59.999999+00:00','2026-12-17T00:00:00+00:00',
+    `${utcDay}T22:00:00-02:00`,`${utcDay}T24:00:00+00:00`,'private malformed value'];
+  const upstream=vi.fn<typeof fetch>();
+  for (const patch of scopePatches) upstream.mockImplementationOnce(async()=>Response.json({...dated,scope:{...dated.scope,...patch}}));
+  for (const created_at of badRows) upstream.mockImplementationOnce(async()=>Response.json({...dated,records:[{...dated.records[0],created_at},dated.records[1]]}));
+  await withApp(enabled,upstream,async base=>{
+    const bodies=[];
+    for (let i=0; i<scopePatches.length+badRows.length; i++) {
+      const result=await fetch(`${base}${path}?day=${utcDay}`);
+      expect(result.status).toBe(404);
+      expect(result.headers.get('cache-control')).toBe('no-store');
+      bodies.push(await result.text());
+    }
+    expect(new Set(bodies).size).toBe(1);
+    expect(bodies[0]).not.toMatch(/R-1|R-2|BTCUSDT|private malformed value|2\.15/);
+  });
+});
+
+it('does not query Core for an impossible calendar day and keeps a valid empty cohort honest', async()=>{
+  const empty = {...dated,records:[],performance:{...dated.performance,received:0,denominator:0,losses:0,exclusions:{}}};
+  const upstream=vi.fn<typeof fetch>().mockImplementation(async()=>Response.json(empty));
+  await withApp(enabled,upstream,async base=>{
+    expect((await fetch(`${base}${path}?day=2026-02-30`)).status).toBe(404);
+    expect(upstream).not.toHaveBeenCalled();
+    const response=await fetch(`${base}${path}?day=${utcDay}`);
+    expect(response.status).toBe(200);
+    const html=await response.text();
+    expect(html).toContain('لا سجلات في هذا النطاق المعتمد');
+    expect(html).toContain('عينة غير كافية');
+    expect(html).not.toContain('0%');
+  });
+});
