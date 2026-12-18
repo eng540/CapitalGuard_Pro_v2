@@ -632,6 +632,34 @@ class BinanceWSClient:
             "window": window["n"],
         })
 
+    async def verified_restart_prefix(self, symbol, anchor, first):
+        """Read one bounded exact prefix without changing socket state or emitting a partial proof."""
+        if first['a'] < anchor['a'] or first['a'] - anchor['a'] > self._BACKFILL_PAGE_LIMIT:
+            return None
+        if first['a'] == anchor['a']:
+            return [] if first == anchor else None
+        rows = await self._rest_get(symbol, anchor['a'], self._BACKFILL_PAGE_LIMIT)
+        exact = []
+        for row in rows:
+            if not isinstance(row, dict) or type(row.get('a')) is not int or type(row.get('T')) is not int or row['T'] <= 0:
+                return None
+            if row['a'] > first['a']:
+                break
+            try:
+                price = _positive_agg_trade_price(row.get('p'))
+            except (TypeError, ValueError, OverflowError):
+                return None
+            exact.append({'a': row['a'], 'T': row['T'], 'p': price})
+        if not exact or exact[0] != anchor:
+            return None
+        if exact[-1]['a'] == first['a'] and exact.pop() != first:
+            return None
+        if (len(exact) != first['a'] - anchor['a']
+                or any(row['a'] != anchor['a'] + i for i, row in enumerate(exact))
+                or any(a['T'] > b['T'] for a, b in zip(exact, exact[1:] + [first]))):
+            return None
+        return exact[1:]
+
     async def _backfill_symbol(self, symbol: str) -> None:
         """
         Fill the gap [watermark+1 .. head] via fapi aggTrades (fromId inclusive),

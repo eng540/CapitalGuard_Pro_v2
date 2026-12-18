@@ -21,7 +21,7 @@ from types import SimpleNamespace
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
-from sqlalchemy import event as _sa_event
+from sqlalchemy import event as _sa_event, null
 from sqlalchemy.orm import Session
 from sqlalchemy.orm import selectinload
 
@@ -46,6 +46,7 @@ from capitalguard.application.services.identity_service import IdentityService
 from capitalguard.application.services.recommendation_audit_evidence import (
     effective_terms, stage_latch_release, stage_terms_amendment,
 )
+from capitalguard.application.services.trailing_restart import TrailingPoint, TrailingRecoveryFence, checkpoint_payload, latest_event_id
 from capitalguard.domain.native_spot_paper import is_native_spot_paper_revision
 from capitalguard.domain.protection_policy import ProtectionPolicy, describe_trailing_ar
 from capitalguard.domain.financial_metrics import price_return_pct, effective_entry
@@ -742,15 +743,19 @@ class LifecycleService:
 
     async def close_recommendation_async(self, rec_id: int, user_id: Optional[str], exit_price: Decimal, 
                                          db_session: Optional[Session] = None, reason: str = "MANUAL_CLOSE", 
-                                         rebuild_alerts: bool = True, *, venue_crossing: ScalarCrossing | None = None):
+                                         rebuild_alerts: bool = True, *, venue_crossing: ScalarCrossing | None = None,
+                                         trailing_fence: TrailingRecoveryFence | None = None):
         """✅ FIXED: Added exit_price validation from v106."""
         if db_session is None:
              with session_scope() as s: 
-                 return await self.close_recommendation_async(rec_id, user_id, exit_price, s, reason, rebuild_alerts, venue_crossing=venue_crossing)
+                 return await self.close_recommendation_async(rec_id, user_id, exit_price, s, reason, rebuild_alerts,
+                                                              venue_crossing=venue_crossing, trailing_fence=trailing_fence)
         
         rec = self.repo.get_for_update(db_session, rec_id)
         if not rec: 
             raise ValueError("Rec not found")
+        if trailing_fence is not None:
+            trailing_fence.check_locked(db_session, rec)
         if rec.status == RecommendationStatusEnum.CLOSED: 
             return self.repo._to_entity(rec)
 
@@ -1113,17 +1118,23 @@ class LifecycleService:
     # --- Recommendation Updates ---
 
     async def update_sl_for_user_async(self, rec_id: int, user_id: str, new_sl: Decimal, 
-                                       db_session: Optional[Session] = None, *, engine_mode: Optional[str] = None):
+                                       db_session: Optional[Session] = None, *, engine_mode: Optional[str] = None,
+                                       trailing_point: TrailingPoint | None = None, trailing_state: dict | None = None,
+                                       trailing_fence: TrailingRecoveryFence | None = None, trailing_expected_version: int | None = None):
         """`engine_mode` ("TRAILING" or "BREAK_EVEN") is passed only by the strategy engine's own stop moves: a profit-protecting
         stop may sit at or beyond entry (protection_policy.py), so the loss-side rule of a manual edit is skipped for it. Every other
         check (positive finite values, targets, closed trade) still runs. A manual edit never sets it."""
         if db_session is None: 
             with session_scope() as s: 
-                return await self.update_sl_for_user_async(rec_id, user_id, new_sl, s, engine_mode=engine_mode)
+                return await self.update_sl_for_user_async(rec_id, user_id, new_sl, s, engine_mode=engine_mode,
+                                                           trailing_point=trailing_point, trailing_state=trailing_state,
+                                                           trailing_fence=trailing_fence, trailing_expected_version=trailing_expected_version)
         
         rec = self.repo.get_for_update(db_session, rec_id)
         if not rec: 
             raise ValueError("Not found")
+        if trailing_fence is not None:
+            trailing_fence.check_locked(db_session, rec)
         _require_rec_owner(db_session, rec, user_id)
         if getattr(rec, 'native_order_kind', None) == 'PLAN':
             raise ValueError('Structured plan terms are immutable after their reviewed acceptance.')
@@ -1143,16 +1154,24 @@ class LifecycleService:
         except ValueError as e:
             raise ValueError(f"Invalid SL: {e}")
 
+        # A live action still uses the unchanged financial writer. Only certify its
+        # checkpoint if the observed index version is still current under the row lock.
+        certify = (engine_mode == 'TRAILING' and trailing_point is not None and trailing_state
+                   and trailing_state.get('rec_id') == rec.id and trailing_state.get('last_trailing_sl') == str(new_sl)
+                   and (trailing_fence is not None or latest_event_id(db_session, rec.id) == trailing_expected_version))
         _sl_mode = engine_mode if engine_mode in _ENGINE_SL_MODES else "MANUAL"
         before = effective_terms(rec)
         rec.stop_loss = new_sl
-        stage_terms_amendment(db_session, rec, before, "SL_UPDATED")
         sl_event_data = {"new": str(new_sl)}
-        db_session.add(RecommendationEvent(
-            recommendation_id=rec.id,
-            event_type="SL_UPDATED",
-            event_data={**sl_event_data, "mode": _sl_mode},
-        ))
+        durable_data = {**sl_event_data, 'mode': _sl_mode}
+        if certify and (trailing_point.market, trailing_point.symbol) == (index_market(rec.market), str(rec.asset).upper()):
+            # Assign before the audit lookup can autoflush the recommendation.
+            # This piggybacks the checkpoint on the stop's existing row UPDATE.
+            rec.trailing_restart_checkpoint = checkpoint_payload(trailing_point, trailing_state, new_sl)
+            durable_data['trailing_resume_seq'] = trailing_point.sequence
+        stage_terms_amendment(db_session, rec, before, 'SL_UPDATED')
+        move_event = RecommendationEvent(recommendation_id=rec.id, event_type='SL_UPDATED', event_data=durable_data)
+        db_session.add(move_event)
         await self._sync_tracked_trades_from_recommendation(
             db_session,
             rec,
@@ -1167,6 +1186,11 @@ class LifecycleService:
         # TRAILING engine moves: the SL_UPDATED event above is the exact record; the channel is told once, when the
         # strategy is set (set_exit_strategy_async), then when the stop is hit or the trade closes. Never per move.
         await self._commit_and_dispatch(db_session, rec, rebuild_alerts=True, post_commit_notify_nonfatal=True)
+        if trailing_fence is not None:
+            # Only the just-committed event advances a replay writer's version.
+            trailing_fence.revision = move_event.id
+            if certify:
+                trailing_fence.sequence = trailing_point.sequence
         return self.repo._to_entity(rec)
 
     async def update_targets_for_user_async(self, rec_id: int, user_id: str, 
@@ -1307,6 +1331,11 @@ class LifecycleService:
             rec.profit_stop_trailing_value = trailing_value
             rec.profit_stop_trailing_unit = trailing_unit if trailing_unit in ("percentage", "price_distance") else "legacy_guess"
 
+        # Legacy rows may not have an audit revision for strategy edits. Invalidate the
+        # in-row marker here as part of the existing update; an ABA edit cannot revive it.
+        if ('TRAILING' in (before['profit_stop_mode'], rec.profit_stop_mode)
+                and before != effective_terms(rec)):
+            rec.trailing_restart_checkpoint = null()
         stage_terms_amendment(session, rec, before, "PROTECTION_UPDATED")
         _strategy_ref = True
         if not active:

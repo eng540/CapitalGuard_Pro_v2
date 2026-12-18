@@ -36,6 +36,7 @@ import logging
 import asyncio
 import contextvars
 from dataclasses import replace
+from collections import deque
 import threading
 import uuid
 from typing import List, Dict, Any, Optional, Union
@@ -45,9 +46,13 @@ import time
 from datetime import datetime, timedelta, timezone
 
 from capitalguard.infrastructure.db.uow import session_scope, independent_read_session
+from capitalguard.application.services.trailing_restart import (
+    TrailingPoint, TrailingRecoveryFence, TrailingRecoveryStale, read_checkpoint,
+)
 from capitalguard.infrastructure.db.repository import RecommendationRepository, user_trade_close_fill_ok, user_trade_market
 from capitalguard.infrastructure.db.models import (
     Recommendation,
+    RecommendationEvent,
     UserTrade,
     RecommendationStatusEnum,
     UserTradeStatusEnum,
@@ -233,6 +238,8 @@ class AlertService:
         # A symbol leaves this set only via a consumed resync_done/unsubscribed.
         self._degraded_symbols: set = set()
         self._worker_degraded: set = set()  # keys whose worker consumed resync_start and awaits resync_done
+        self._trailing_startup_pending: set = set()
+        self._trailing_restore_active: set = set()
         self._replay_horizon_local: Dict[str, set] = {}  # fallback horizon map when no streamer is attached
         # Read-only diagnostics state (written by the background loop, copied under _diag_lock by readers).
         self._diag_lock = threading.Lock()
@@ -637,6 +644,7 @@ class AlertService:
                 except Exception as _exc:
                     _log_swallowed(log, "alert_service:stall_watchdog", _exc, level=logging.WARNING)
 
+                self._arm_trailing_restart()
                 # ── PriceStreamer start ────────────────────────────────────
                 try:
                     self.streamer.start(loop=loop)
@@ -939,15 +947,142 @@ class AlertService:
             {k for k in self.__dict__.get("_no_horizon_warned", set()) if self._scope_of_key(k) == symbol}
         )
 
+    @staticmethod
+    def _is_scalar_trailing(t):
+        return (t.get('item_type') == 'recommendation' and t.get('native_order_kind') is None
+                and t.get('status') == RecommendationStatusEnum.ACTIVE
+                and t.get('profit_stop_active') and t.get('profit_stop_mode') == 'TRAILING')
+
+    def _arm_trailing_restart(self):
+        self._trailing_startup_pending = {key for key, triggers in self.active_triggers.items()
+                                          if any(self._is_scalar_trailing(t) for t in triggers)}
+
+    @staticmethod
+    def _trailing_gap(key, reason):
+        log.warning('TRAILING_RESTART_GAP_UNRECOVERED scope=%s reason=%s', key, reason)
+
+    @staticmethod
+    def _trailing_latest(rec_id):
+        with independent_read_session() as session:
+            rec = session.get(Recommendation, rec_id)
+            if (not rec or rec.status != RecommendationStatusEnum.ACTIVE or not rec.profit_stop_active
+                    or rec.profit_stop_mode != 'TRAILING'):
+                return None, None
+            ev = (session.query(RecommendationEvent).filter_by(recommendation_id=rec_id)
+                  .order_by(RecommendationEvent.id.desc()).first())
+            if ev is None:
+                return None, None
+            data = ev.event_data if isinstance(ev.event_data, dict) else {}
+            if ev.event_type != 'SL_UPDATED' or 'trailing_resume_seq' not in data:
+                return ev.id, None
+            return ev.id, read_checkpoint(ev, rec.trailing_restart_checkpoint, index_market(rec.market),
+                                          str(rec.asset).upper(), rec.stop_loss)
+
+    async def _prepare_trailing_restart(self, key, first):
+        async with self._triggers_lock:
+            scope = list(self.active_triggers.get(key, ()))
+        if len(scope) != 1 or not self._is_scalar_trailing(scope[0]):
+            return 'SCOPE_NOT_PROVEN', None, []
+        if key.endswith(':Spot') and spot_feed_enabled():
+            if self._spot_cutover_held(scope[0], scalar_spot_cutover_utc(), datetime.now(timezone.utc)):
+                return 'SCOPE_NOT_PROVEN', None, []
+        rec_id = scope[0]['id']
+        try:
+            revision, cp = await asyncio.to_thread(self._trailing_latest, rec_id)
+            if cp is None:
+                return 'NO_DURABLE_ANCHOR', None, []
+            anchor, state = cp
+            if (anchor.symbol, anchor.market) != (first.symbol, first.market):
+                return 'ANCHOR_SCOPE_MISMATCH', None, []
+            client = self.streamer.client_for_market(first.market)
+            exact = await client.verified_restart_prefix(first.symbol,
+                {'a': anchor.sequence, 'T': anchor.venue_ms, 'p': float(anchor.price)},
+                {'a': first.sequence, 'T': first.venue_ms, 'p': float(first.price)})
+            if exact is None:
+                return 'SOURCE_PREFIX_UNPROVEN', None, []
+            # Until the existing TP writer carries the same version fence, do not
+            # replay a tape that could run it. Ordinary live target judgment is unchanged.
+            for row in exact:
+                px = Decimal(str(row['p']))
+                if any(self._is_price_condition_met(str(scope[0]['side']), px, px, t.get('price'), 'TP')
+                       for t in scope[0].get('targets', ())):
+                    return 'TARGET_BOUNDARY_UNPROVEN', None, []
+            if not await self.build_triggers_index_preserving_state():
+                return 'INDEX_UNVERIFIED', None, []
+            latest, current_cp = await asyncio.to_thread(self._trailing_latest, rec_id)
+            if latest != revision or current_cp is None or current_cp[0] != anchor:
+                return 'TERMS_VERSION_CHANGED', None, []
+        except Exception as exc:
+            _log_swallowed(log, 'trailing_restart_preflight', exc, level=logging.WARNING)
+            return 'SOURCE_PREFIX_UNPROVEN', None, []
+        self.strategy_engine.restore_item(rec_id, dict(state, rec_id=rec_id))
+        self._trailing_restore_active.add(rec_id)
+        fence = TrailingRecoveryFence(rec_id, revision, anchor.sequence)
+        if not exact and first.sequence == anchor.sequence:
+            return 'ALREADY_COVERED', fence, []
+        return None, fence, [
+            {'symbol': first.symbol, 'market': first.market, 'scalar_source_market': first.market,
+             'low': row['p'], 'high': row['p'], 'close': row['p'], 'replay': True,
+             'venue_ts': row['T'], 'agg_id': row['a']} for row in exact
+        ]
+
+    async def _abandon_trailing_restart(self, key, fence, reason):
+        self._trailing_gap(key, reason)
+        if fence is not None:
+            self._trailing_restore_active.discard(fence.rec_id)
+            self.strategy_engine.clear_state(fence.rec_id)
+        # Fail back to the ordinary live index, without resetting other symbols.
+        await self.build_triggers_index_preserving_state()
+
     async def _symbol_worker(self, key: str, queue: asyncio.Queue) -> None:
         """
         الطبقة 2: معالج مستقل لرمز واحد.
         BTC worker و ETH worker يعملان بالتوازي — لا يحجب أحدهما الآخر.
         """
         log.debug("AlertService: worker started for %s", key)
+        cold, pending_live, fence = deque(), None, None
         while True:
+            replaying = bool(cold)
             try:
-                payload = await queue.get()
+                if replaying:
+                    payload = cold.popleft()
+                elif pending_live is not None:
+                    payload, pending_live = pending_live, None
+                    if fence is not None:
+                        try:
+                            latest, latest_cp = await asyncio.to_thread(self._trailing_latest, fence.rec_id)
+                        except Exception as exc:
+                            _log_swallowed(log, 'trailing_restart_final_version', exc, level=logging.WARNING)
+                            latest, latest_cp = None, None
+                        self._trailing_restore_active.discard(fence.rec_id)
+                        if latest != fence.revision or latest_cp is None or latest_cp[0].sequence != fence.sequence:
+                            await self._abandon_trailing_restart(key, fence, 'TERMS_VERSION_CHANGED')
+                        fence = None
+                else:
+                    payload = await queue.get()
+                    point = TrailingPoint.from_payload(payload, key)
+                    is_first_live = not isinstance(payload, dict) or not (payload.get('control') or payload.get('replay'))
+                    if key in self._trailing_startup_pending and is_first_live:
+                        self._trailing_startup_pending.discard(key)
+                        reason, fence, tape = (await self._prepare_trailing_restart(key, point) if point is not None
+                                               else ('SOURCE_POINT_UNPROVEN', None, []))
+                        if reason == 'ALREADY_COVERED':
+                            self._trailing_restore_active.discard(fence.rec_id)
+                            fence = None
+                            queue.task_done()
+                            continue
+                        if reason:
+                            self._trailing_gap(key, reason)
+                        elif tape:
+                            cold.extend(tape)
+                            pending_live = payload
+                            continue
+                        else:
+                            self._trailing_restore_active.discard(fence.rec_id)
+                            fence = None
+
+
+                done = (lambda: None) if replaying else queue.task_done
 
                 # ── Ordered stream controls (in FIFO with this key's ticks) ──
                 if isinstance(payload, dict) and payload.get("control"):
@@ -978,7 +1113,7 @@ class AlertService:
                         for plan in plans:
                             await self._evaluate_core_triggers(plan, Decimal(0), Decimal(0))
                         await self._refresh_index_if_mutated(key)
-                    queue.task_done()
+                    done()
                     continue
 
                 # ── استخراج بيانات التيك ──────────────────────────────
@@ -989,7 +1124,7 @@ class AlertService:
                     elif len(payload) >= 5:
                         symbol, market, low_raw, high_raw, close_raw = payload[:5]
                     else:
-                        queue.task_done()
+                        done()
                         continue
                 elif isinstance(payload, dict):
                     symbol    = payload.get("symbol")
@@ -998,7 +1133,7 @@ class AlertService:
                     high_raw  = payload.get("high")
                     close_raw = payload.get("close")  # absent -> None, never a manufactured high
                 else:
-                    queue.task_done()
+                    done()
                     continue
 
                 try:
@@ -1006,7 +1141,7 @@ class AlertService:
                     high_price  = Decimal(str(high_raw))
                     close_price = Decimal(str(close_raw)) if close_raw is not None else None
                 except Exception:
-                    queue.task_done()
+                    done()
                     continue
 
                 tick = {
@@ -1031,12 +1166,20 @@ class AlertService:
                 if not is_replay and key in self._worker_degraded:
                     # Ordered gating: a non-replay tick behind a resync_start is
                     # suspended until this worker consumes the resync_done.
-                    queue.task_done()
+                    done()
                     continue
 
                 async with self._triggers_lock:
                     current = list(self.active_triggers.get(key, []))
-                if is_replay:
+                if replaying:
+                    if (len(current) != 1 or current[0].get('id') != fence.rec_id
+                            or not self._is_scalar_trailing(current[0])):
+                        raise TrailingRecoveryStale('SCOPE_VERSION_CHANGED')
+                    if any(self._is_price_condition_met(str(current[0]['side']), low_price, high_price, t.get('price'), 'TP')
+                           for t in current[0].get('targets', ())):
+                        raise TrailingRecoveryStale('TARGET_BOUNDARY_UNPROVEN')
+                    triggers_for_key = current
+                elif is_replay:
                     snapshot = self._replay_snapshot_map()
                     if key in snapshot:
                         horizon_ids = {
@@ -1095,7 +1238,7 @@ class AlertService:
                     triggers_for_key = current
 
                 if not triggers_for_key:
-                    queue.task_done()
+                    done()
                     if is_replay:
                         continue  # replay tick with an empty horizon: skip, keep the worker
                     # لا توصيات نشطة → نظّف الـ worker
@@ -1108,7 +1251,7 @@ class AlertService:
                     if not triggers_for_key:
                         # Keep the symbol worker and its control FIFO healthy;
                         # a held recommendation remains visible in the index.
-                        queue.task_done()
+                        done()
                         continue
 
                 with self._diag_lock:
@@ -1126,6 +1269,8 @@ class AlertService:
                 _TICK_COMMITS.set(set())
                 # ── Evaluation ────────────────────────────────────────
                 strategy_actions = await self._evaluate_strategy_actions(key, triggers_for_key, tick)
+                trailing_states = {a.rec_id: self.strategy_engine.snapshot_item(a.rec_id) for a in strategy_actions
+                                   if isinstance(a, MoveSLAction) and (a.metadata or {}).get('mode') == 'TRAILING'}
                 crossing = ScalarCrossing.from_stream_point(payload, market, symbol, low_price, high_price, close_price) if isinstance(payload, dict) else None
                 crossing_kw = {"venue_crossing": crossing} if crossing is not None else {}
                 if crossing is not None:
@@ -1149,22 +1294,44 @@ class AlertService:
                 if not all_actions:
                     await self._refresh_index_if_mutated(key)
                     self._mark_tick_finished(key)
-                    queue.task_done()
+                    done()
                     continue
 
                 try:
-                    await self._dispatch_actions(all_actions, triggers_for_key)
+                    write_kwargs = {}
+                    if replaying:
+                        write_kwargs['trailing_fence'] = fence
+                        write_kwargs['trailing_point'] = TrailingPoint.from_payload(dict(payload, replay=False), key)
+                    else:
+                        live_point = TrailingPoint.from_payload(payload, key)
+                        if live_point is not None:
+                            write_kwargs['trailing_point'] = live_point
+                    if write_kwargs and trailing_states:
+                        write_kwargs['trailing_states'] = trailing_states
+                    await self._dispatch_actions(all_actions, triggers_for_key, **write_kwargs)
                     await self._refresh_index_if_mutated(key)
+                    if replaying and any(isinstance(a, CloseAction) for a in all_actions):
+                        cold.clear()
+                        self._trailing_restore_active.discard(fence.rec_id)
+                        fence = None
                 finally:
                     self._mark_tick_finished(key)
 
-                queue.task_done()
+                done()
 
+            except TrailingRecoveryStale as exc:
+                cold.clear()
+                await self._abandon_trailing_restart(key, fence, str(exc))
+                fence = None
             except asyncio.CancelledError:
                 log.debug("AlertService: worker cancelled for %s", key)
                 break
             except Exception as _e:
                 log.error("AlertService: unexpected error in worker for %s (%s)", key, type(_e).__name__)
+                if replaying:
+                    cold.clear()
+                    await self._abandon_trailing_restart(key, fence, 'WRITER_UNVERIFIED')
+                    fence = None
 
     def note_committed_mutation(self, asset: Any, market: Any) -> None:
         """Called by the lifecycle right after a COMMIT. Inside a worker tick it records the symbol key, so the worker
@@ -1203,7 +1370,10 @@ class AlertService:
         except Exception as _e:
             log.error("Inline index refresh failed (%s)", type(_e).__name__)
 
-    async def _dispatch_actions(self, all_actions: List[BaseAction], triggers_for_key: List[Dict[str, Any]]) -> None:
+    async def _dispatch_actions(self, all_actions: List[BaseAction], triggers_for_key: List[Dict[str, Any]], *,
+                                trailing_point: TrailingPoint | None = None,
+                                trailing_fence: TrailingRecoveryFence | None = None,
+                                trailing_states: dict | None = None) -> None:
         """Run strategy/core actions. Every action targets a RECOMMENDATION id: an action whose
         id has no recommendation trigger (e.g. a user-trade id) is never applied (F-54)."""
         all_actions = [
@@ -1228,9 +1398,12 @@ class AlertService:
                     exit_price=close_action.price,
                     reason=getattr(close_action, "reason", "CLOSE"),
                     rebuild_alerts=False,
+                    **({"trailing_fence": trailing_fence} if trailing_fence is not None else {}),
                     **({"venue_crossing": close_action.venue_crossing} if close_action.venue_crossing is not None else {}),
                 )
             except Exception as _e:
+                if trailing_fence is not None:
+                    raise
                 log.error("close_recommendation_async failed rec=%s (%s)", close_action.rec_id, type(_e).__name__)
             try:
                 self.strategy_engine.clear_state(close_action.rec_id)
@@ -1249,6 +1422,11 @@ class AlertService:
                         ),
                         new_sl=act.new_sl,
                         engine_mode=(act.metadata or {}).get("mode"),
+                        **({'trailing_point': trailing_point, 'trailing_state': trailing_states.get(act.rec_id),
+                            'trailing_expected_version': triggers_for_key[0].get('trailing_version')}
+                           if trailing_point is not None and trailing_states and len(triggers_for_key) == 1
+                           and 'trailing_version' in triggers_for_key[0] and (act.metadata or {}).get('mode') == 'TRAILING' else {}),
+                        **({'trailing_fence': trailing_fence} if trailing_fence is not None else {}),
                     )
                 elif isinstance(act, AlertAction):
                     if hasattr(self.lifecycle_service, "send_alert_async"):
@@ -1262,6 +1440,8 @@ class AlertService:
                         except Exception as _exc:
                             _log_swallowed(log, "alert_service:454", _exc, level=logging.WARNING)
             except Exception as _e:
+                if trailing_fence is not None:
+                    raise
                 log.error("Action %s failed rec=%s (%s)", type(act), getattr(act, "rec_id", None), type(_e).__name__)
 
     async def _evaluate_strategy_actions(self, key: str, triggers_for_key: List[Dict[str, Any]], tick: Dict[str, Any]) -> List[BaseAction]:
@@ -1350,6 +1530,7 @@ class AlertService:
                     "entry_activation_price": _to_decimal(getattr(rec, "entry_activation_price", None)) if getattr(rec, "entry_activation_price", None) is not None else None,
                     "original_published_at": None,
                     "created_at": getattr(rec, "created_at", None),
+                    "trailing_version": max((e.id for e in (getattr(rec, "events", ()) or ()) if e.id is not None), default=None),
                 }
 
             elif isinstance(item_orm, UserTrade):
@@ -1794,11 +1975,15 @@ class AlertService:
                         if t.get("item_type") in {"recommendation", "user_trade"} and t.get("id") not in _state:
                             self.strategy_engine.initialize_state_for_recommendation(t)
                 return
+        restored = {rec_id: self.strategy_engine.snapshot_item(rec_id) for rec_id in self._trailing_restore_active}
         self.strategy_engine.clear_all_states()
         for triggers in new_index.values():
             for t in triggers:
                 if t.get("item_type") in {"recommendation", "user_trade"}:
-                    self.strategy_engine.initialize_state_for_recommendation(t)
+                    if restored.get(t.get('id')) is not None and self._is_scalar_trailing(t):
+                        self.strategy_engine.restore_item(t['id'], restored[t['id']])
+                    else:
+                        self.strategy_engine.initialize_state_for_recommendation(t)
 
     async def _run_index_sync(self, interval_seconds: int = 600) -> None:
         """شبكة أمان — كل 10 دقائق فقط."""

@@ -1,0 +1,466 @@
+"""Product startup, disposable SQL and injected market data only."""
+import asyncio
+from decimal import Decimal as D
+import os
+from pathlib import Path
+import selectors
+import json
+from collections import Counter
+import subprocess
+import sys
+import threading
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from sqlalchemy import event
+from sqlalchemy.engine import make_url
+from sqlalchemy.sql.dml import Insert, Update, Delete
+
+
+def child(path, phase, stamp, gate=None):
+    if path.startswith('postgresql+psycopg://'):
+        url = make_url(path)
+        assert (not url.host and url.database.startswith('cg_test_restart_')
+                and Path(url.query['host']).is_relative_to('/tmp'))
+    else:
+        path = f'sqlite:///{path}'
+    os.environ.update(ENV='test', TELEGRAM_BOT_TOKEN='123:fake_token', DATABASE_URL=path)
+    from sqlalchemy.orm import Session
+    from capitalguard.application.services.alert_service import AlertService
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    from capitalguard.application.services.publication_outbox_service import PublicationOutboxService
+    from capitalguard.application.strategy.engine import CloseAction, StrategyEngine
+    from capitalguard.infrastructure.db import uow
+    from capitalguard.infrastructure.db.models import PublicationDelivery, PublishedMessage, Recommendation, RecommendationEvent, RecommendationStatusEnum
+    from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
+    from capitalguard.infrastructure.sched.price_streamer import PriceStreamer
+
+    short = 'short' in phase
+    px = lambda n: D(200) - D(n) if short else D(n)
+    market, symbol = ('Spot' if 'spot' in phase else 'Futures'), 'BTCUSDT'
+    if market == 'Spot':
+        os.environ.update(ALERT_SPOT_FEED_ENABLED='1', ALERT_SCALAR_SPOT_CUTOVER_UTC='2026-01-01T00:00:00Z')
+    key = symbol + ':' + market
+    if phase.startswith('seed') or phase == 'bench':
+        uow.create_tables()
+        with uow.session_scope() as session:
+            user = UserRepository(session).find_or_create(telegram_id=7911, first_name='Offline')
+            rec = Recommendation(analyst_id=user.id, asset=symbol, market=market, side='SHORT' if short else 'LONG',
+                                 entry=D(100), stop_loss=px(95), targets=[{'price':'50' if short else '300','close_percent':100}],
+                                 status=RecommendationStatusEnum.ACTIVE, profit_stop_active=True,
+                                 profit_stop_mode='TRAILING', profit_stop_trailing_value=D(10), profit_stop_trailing_unit='price_distance')
+            session.add(rec)
+            session.flush()
+            session.add(PublishedMessage(recommendation_id=rec.id, telegram_channel_id=-1009990001, telegram_message_id=20))
+            if phase == 'bench':
+                from capitalguard.application.services.recommendation_audit_evidence import ELIGIBLE, effective_terms
+                session.add(RecommendationEvent(recommendation_id=rec.id, event_type=ELIGIBLE,
+                    event_data={'schema': 1, 'revision': 1, 'terms': effective_terms(rec)}))
+    def persisted_checkpoint():
+        with uow.independent_read_session() as session:
+            return getattr(session.query(Recommendation).one(), 'trailing_restart_checkpoint', None)
+    def query():
+        with uow.independent_read_session() as session:
+            r = session.query(Recommendation).one()
+            rows = session.query(RecommendationEvent).filter_by(recommendation_id=r.id).order_by(RecommendationEvent.id).all()
+            return (r.status.value, r.stop_loss, [e.event_data for e in rows if e.event_type == 'SL_UPDATED'],
+                    [e.event_data for e in rows if e.event_type == 'FINAL_CLOSE'],
+                    session.query(PublicationDelivery).filter_by(recommendation_id=r.id, operation='CLOSE').count())
+    if phase.startswith('verify-point-'):
+        expected = int(phase.rsplit('-', 1)[1])
+        status, stop, moves, closes, notices = query()
+        assert status == 'ACTIVE' and stop == D(90 + expected) and len(moves) == expected - 9
+        assert persisted_checkpoint()['point']['sequence'] == moves[-1]['trailing_resume_seq'] == expected
+        assert not closes and not notices
+        return
+    if phase in ('seed-crash-before', 'seed-crash-after'):
+        def before_commit(session):
+            # Only interrupt the writer's transaction for the second move.
+            for row in session.identity_map.values():
+                if isinstance(row, Recommendation):
+                    cp = row.__dict__.get('trailing_restart_checkpoint')
+                    if cp and cp['point']['sequence'] == 11:
+                        if phase == 'seed-crash-before':
+                            session.flush()
+                            os._exit(73)
+                        session.info['exit_after_trailing_commit'] = True
+        def after_commit(session):
+            if session.info.get('exit_after_trailing_commit'):
+                os._exit(74)
+        event.listen(Session, 'before_commit', before_commit)
+        event.listen(Session, 'after_commit', after_commit)
+    if phase == 'verify-race':
+        status, stop, moves, closes, n = query()
+        assert status == 'CLOSED' and stop == D(101) and len(moves) == 2 and len(closes) == n == 1
+        return
+    repo = RecommendationRepository()
+    notifier = MagicMock()
+    life = LifecycleService(repo, notifier, outbox_service=PublicationOutboxService(repo, notifier))
+    engine = StrategyEngine(life)
+    alert = AlertService(life, SimpleNamespace(get_cached_price=AsyncMock(return_value=None)), repo, engine)
+    life.alert_service = alert
+    completed = threading.Event()
+    nominated = threading.Event()
+    release = threading.Event()
+    exceptions = []
+    label = None
+    counts = {name: Counter() for name in ('moves', 'flat', 'close')}
+    written = set()
+    if phase == 'bench':
+        def count_statement(conn, cursor, statement, parameters, context, executemany):
+            sql = getattr(context.compiled, 'statement', None)
+            if label and isinstance(sql, (Insert, Update, Delete)):
+                counts[label][f'{type(sql).__name__}:{sql.table.name}'] += 1
+                written.add(conn)
+        def count_commit(conn):
+            if conn in written and label:
+                counts[label]['commits_with_dml'] += 1
+                written.discard(conn)
+        event.listen(uow.engine, 'after_cursor_execute', count_statement)
+        event.listen(uow.engine, 'commit', count_commit)
+    assert asyncio.run(alert.build_triggers_index())
+
+    deferred_peaks = []
+    if phase == 'seed-deferred':
+        original_move = life.update_sl_for_user_async
+        async def omit_one_write(*args, **kwargs):
+            if kwargs.get('new_sl') == D(101):
+                deferred_peaks.append(D(kwargs['trailing_state']['highest']))
+                return None  # counterexample only: no change to product persistence
+            return await original_move(*args, **kwargs)
+        life.update_sl_for_user_async = omit_one_write
+    observed_order = []
+    original_evaluate = alert._evaluate_strategy_actions
+    async def observe_eval(key, triggers, tick):
+        observed_order.append(tick['agg_id'])
+        return await original_evaluate(key, triggers, tick)
+    alert._evaluate_strategy_actions = observe_eval
+    original_dispatch = alert._dispatch_actions
+    async def dispatch(actions, triggers, **kw):
+        if phase in ('manual', 'manual-aba') and kw.get('trailing_fence') and any(isinstance(a, CloseAction) for a in actions):
+            nominated.set()
+            assert await asyncio.to_thread(release.wait, 10)
+        return await original_dispatch(actions, triggers, **kw)
+    alert._dispatch_actions = dispatch
+
+    class OfflinePriceStreamer(PriceStreamer):
+        def start(self, loop):
+            self.source_client = self.client_for_market(market)
+            self.rest_entered, self.release_rest = asyncio.Event(), asyncio.Event()
+            self.source_client._rest_get = self.rest
+            self.source_client.handler = self.receive
+            loop.create_task(self.tape())
+        def stop(self):
+            pass
+        async def receive(self, data):
+            await self._handle_price(data, source_market=market)
+        async def rest(self, requested_symbol, after, limit):
+            assert requested_symbol == symbol and after == (10 if phase.startswith('deferred-') else 11)
+            if gate is not None:
+                print('PREFIX_REQUESTED', flush=True)
+                for _ in range(200):
+                    if Path(gate).exists():
+                        break
+                    await asyncio.sleep(0.05)
+                assert Path(gate).exists()
+            if phase == 'buffered-safe':
+                self.rest_entered.set()
+                await self.release_rest.wait()
+            if phase in ('gap', 'deferred-gap'):
+                return [{'a': after, 'T': stamp + after, 'p': str(px(111 if after == 11 else 110))}]
+            if phase == 'deferred-complete':
+                return [{'a': i, 'T': stamp + i, 'p': p} for i, p in [(10, '110'), (11, '111'), (12, '100.5')]]
+            middle = {'safe-flat': '109.5', 'target-boundary': '300'}.get(phase, '101.5' if 'safe' in phase else '100.5')
+            return [{'a': 11, 'T': stamp + 11, 'p': str(px(111))}, {'a': 12, 'T': stamp + 12, 'p': str(px(middle))}]
+        async def inject(self, n, price):
+            await self.source_client._route_tick({'symbol': symbol, 'agg_id': n, 'venue_ts': stamp+n, 'price': float(px(price))})
+        async def drain(self):
+            await asyncio.wait_for(alert.price_queue.join(), 8)
+            if queue := alert._symbol_queues.get(key):
+                await asyncio.wait_for(queue.join(), 8)
+        async def emit(self, n, price):
+            await self.inject(n, price)
+            await self.drain()
+        async def tape(self):
+            nonlocal label
+            try:
+                if phase == 'bench':
+                    await self.emit(10, 109)  # warm channel identity/card refs before counting
+                    label = 'moves'
+                    for i in range(6):
+                        await self.emit(11+i, D(110) + D(i) / D(10000))
+                    label = 'flat'
+                    for i in range(6):
+                        await self.emit(17+i, '110.0005' if i % 2 else 109)
+                    label = 'close'
+                    await self.emit(23, '99.5')
+                    label = None
+                elif phase == 'seed-unanchored':
+                    await self.emit(10, 104)  # new high, candidate 94 cannot improve the existing stop 95
+                elif phase.startswith('seed'):
+                    await self.emit(10, 110)
+                    await self.emit(11, 111)
+                    if phase == 'seed-flat':
+                        await self.emit(12, '109.5')  # already observed; did not make a stop change
+                elif phase == 'unanchored':
+                    await self.emit(13, 103)
+                elif phase == 'buffered-safe':
+                    await self.inject(13, 110)
+                    await asyncio.wait_for(self.rest_entered.wait(), 5)
+                    await self.inject(14, 110)
+                    await asyncio.wait_for(alert.price_queue.join(), 5)
+                    assert observed_order == []
+                    assert query()[:2] == ('ACTIVE', D(101))
+                    self.release_rest.set()
+                    await self.drain()
+                    assert observed_order == [12, 13, 14]
+                else:
+                    await self.emit(13, '100.5' if phase in ('gap', 'deferred-gap') else 110)
+                    if phase != 'deferred-gap':
+                        await self.emit(14, 110)
+            except Exception as exc:
+                exceptions.append(exc)
+            finally:
+                completed.set()
+
+    async def no_cache():
+        await asyncio.Future()  # No Redis or outbound operations in the fixture
+    alert._build_price_streamer = lambda: OfflinePriceStreamer(alert.price_queue, repo)
+    alert._price_cache_flush_loop = no_cache
+    alert.start()
+    if phase in ('manual', 'manual-aba'):
+        assert nominated.wait(10)
+        with uow.independent_read_session() as s:
+            rid = s.query(Recommendation).one().id
+        if phase == 'manual':
+            asyncio.run(life.update_sl_for_user_async(rid, None, D(98)))
+        else:
+            for distance in (D(9), D(10)):
+                asyncio.run(life.set_exit_strategy_async(rid, None, 'TRAILING', trailing_value=distance, trailing_unit='price_distance'))
+        release.set()
+    assert completed.wait(20) and not exceptions, exceptions
+    status, stop, moves, closes, notices = query()
+    if phase == 'bench':
+        assert status == 'CLOSED' and stop == D('100.0005') and len(moves) == 7 and len(closes) == notices == 1
+        assert closes[0]['venue_crossing']['agg_trade_id'] == '23'
+        print(json.dumps({'measurements': counts, 'outbox_close_rows': notices, 'stop_moves': len(moves),
+                          'final_stop': str(stop), 'exit_price': closes[0]['price'],
+                          'event_json_bytes': sum(len(json.dumps(m, separators=(',', ':')).encode()) for m in moves[1:]),
+                          'current_checkpoint_json_bytes': (len(json.dumps(cp, separators=(',', ':')).encode())
+                                                            if (cp := persisted_checkpoint()) is not None else 0)}, sort_keys=True), flush=True)
+    elif phase in ('seed-unanchored', 'unanchored'):
+        assert status == 'ACTIVE' and stop == D(95) and not closes and not notices and not moves
+        expected_peak = D(104) if phase.startswith('seed') else D(103)
+        assert D(engine.snapshot_item(1)['highest']) == expected_peak
+        print(f'UNANCHORED_PEAK_{expected_peak}', flush=True)
+    elif phase == 'seed-deferred':
+        assert status == 'ACTIVE' and stop == D(100) and len(moves) == 1 and not closes and not notices
+        assert deferred_peaks == [D(111)]
+        assert moves[-1]['trailing_resume_seq'] == persisted_checkpoint()['point']['sequence'] == 10
+        print('DEFERRED_FIXTURE_PERSISTED_ONLY_100', flush=True)
+    elif phase == 'deferred-gap':
+        assert status == 'ACTIVE' and stop == D(100) and len(moves) == 1 and not closes and not notices
+        print('SAME_GAP_AND_LIVE_PRICE_BUT_DEFERRED_STOP_MISSES_CLOSE', flush=True)
+    elif phase.startswith('seed'):
+        assert status == 'ACTIVE' and stop == px(101) and not closes and notices == 0 and len(moves) == 2
+        cp = persisted_checkpoint()
+        assert moves[-1]['trailing_resume_seq'] == cp['point']['sequence'] == 11 and D(cp['highest']) == max(D(100), px(111)) and D(cp['lowest']) == min(D(100), px(111))
+        print('SEED_PERSISTED', flush=True)
+    elif 'safe' in phase:
+        assert status == 'ACTIVE' and stop == px(101) and not closes and notices == 0
+        state = engine.snapshot_item(1)
+        assert D(state['highest']) == max(D(100), px(111)) and D(state['lowest']) == min(D(100), px(111))
+        print('OPEN_WITH_PEAK', flush=True)
+    elif phase in ('manual', 'manual-aba'):
+        assert status == 'ACTIVE' and not closes and notices == 0
+        if phase == 'manual':
+            assert any(e.get('mode') == 'MANUAL' and D(e['new']) == D(98) for e in moves)
+        else:
+            assert persisted_checkpoint() is None
+            assert len(moves) == 2 and stop == D(101)
+        print('STALE_REPLAY_REFUSED', flush=True)
+    elif phase == 'target-boundary':
+        assert status == 'ACTIVE' and stop == D(101) and not closes and notices == 0
+        print('TARGET_BOUNDARY_FALLBACK', flush=True)
+    else:
+        assert status == 'CLOSED' and stop == px(101) and len(closes) == notices == 1
+        crossing = closes[0]['venue_crossing']
+        expected = ('LIVE_AGGTRADE', '13') if phase == 'gap' else ('ORDERED_REPLAY_AGGTRADE', '12')
+        assert (crossing['source'], crossing['agg_trade_id']) == expected
+        print('ONE_CLOSE_' + crossing['source'], flush=True)
+    os._exit(0)  # simulate process restart without transferring any in-memory state
+
+
+@pytest.fixture(scope='module')
+def pg_server(tmp_path_factory):
+    pgserver = pytest.importorskip('pgserver')
+    pytest.importorskip('psycopg')
+    from sqlalchemy import create_engine
+    root = tmp_path_factory.mktemp('product-trailing-pg')
+    server = pgserver.get_server(root, cleanup_mode='stop')
+    url = make_url(server.get_uri()).set(drivername='postgresql+psycopg')
+    assert not url.host and Path(url.query['host']).is_relative_to(root)
+    engine = create_engine(url, isolation_level='AUTOCOMMIT')
+    try:
+        yield url, engine
+    finally:
+        engine.dispose()
+        server.cleanup()
+
+
+def child_args(target, phase, stamp, gate=None):
+    args = [sys.executable, str(Path(__file__).resolve()), target, phase, str(stamp)]
+    return args + [str(gate)] if gate is not None else args
+
+
+ENV = {'PATH': os.environ.get('PATH', ''), 'PYTHONPATH': 'src:.'}
+
+
+def run(target, phase, stamp):
+    proc = subprocess.run(child_args(target, phase, stamp), env=ENV, text=True, capture_output=True, timeout=30)
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    return proc.stdout, proc.stderr
+
+
+@pytest.mark.parametrize('phase, expected', [('cross', 'ONE_CLOSE_ORDERED_REPLAY_AGGTRADE'),
+    ('safe', 'OPEN_WITH_PEAK'), ('gap', 'ONE_CLOSE_LIVE_AGGTRADE'), ('manual', 'STALE_REPLAY_REFUSED')])
+def test_sqlite_real_engine_startup(tmp_path, phase, expected):
+    target = str(tmp_path / 'local.db')
+    stamp = int(time.time() * 1000) + 30000
+    assert 'SEED_PERSISTED' in run(target, 'seed', stamp)[0]
+    out, err = run(target, phase, stamp)
+    assert expected in out
+    if phase in ('gap', 'manual', 'manual-aba', 'target-boundary'):
+        assert 'TRAILING_RESTART_GAP_UNRECOVERED' in err
+
+
+@pytest.fixture
+def pg_target(pg_server):
+    url, engine = pg_server
+    db = 'cg_test_restart_' + os.urandom(8).hex()
+    with engine.connect() as admin:
+        admin.exec_driver_sql(f'CREATE DATABASE {db}')
+    try:
+        yield url.set(database=db).render_as_string(hide_password=False)
+    finally:
+        with engine.connect() as admin:
+            admin.exec_driver_sql(f'DROP DATABASE {db} WITH (FORCE)')
+
+
+@pytest.mark.parametrize('phase, expected', [('cross', 'ONE_CLOSE_ORDERED_REPLAY_AGGTRADE'),
+    ('safe-short', 'OPEN_WITH_PEAK'), ('cross-short', 'ONE_CLOSE_ORDERED_REPLAY_AGGTRADE'),
+    ('gap', 'ONE_CLOSE_LIVE_AGGTRADE'), ('manual', 'STALE_REPLAY_REFUSED'),
+    ('manual-aba', 'STALE_REPLAY_REFUSED'), ('cross-spot', 'ONE_CLOSE_ORDERED_REPLAY_AGGTRADE'),
+    ('target-boundary', 'TARGET_BOUNDARY_FALLBACK'), ('buffered-safe', 'OPEN_WITH_PEAK')])
+def test_pg_real_engine_startup(pg_target, phase, expected):
+    stamp = int(time.time() * 1000) + 30000
+    assert 'SEED_PERSISTED' in run(pg_target, 'seed-short' if 'short' in phase else 'seed-spot' if 'spot' in phase else 'seed', stamp)[0]
+    out, err = run(pg_target, phase, stamp)
+    assert expected in out
+    if phase in ('gap', 'manual', 'manual-aba', 'target-boundary'):
+        assert 'TRAILING_RESTART_GAP_UNRECOVERED' in err
+
+
+def test_pg_workers_race_on_existing_writer(pg_target, tmp_path):
+    stamp = int(time.time() * 1000) + 30000
+    run(pg_target, 'seed', stamp)
+    gate = tmp_path / 'release'
+    processes = []
+    try:
+        for _ in range(2):
+            p = subprocess.Popen(child_args(pg_target, 'cross', stamp, gate), env=ENV, text=True,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            processes.append(p)
+            with selectors.DefaultSelector() as selector:
+                selector.register(p.stdout, selectors.EVENT_READ)
+                assert selector.select(timeout=10) and p.stdout.readline().strip() == 'PREFIX_REQUESTED'
+        gate.touch()
+        outputs = [p.communicate(timeout=30) for p in processes]
+        assert [p.returncode for p in processes] == [0, 0], outputs
+        assert any('TERMS_VERSION_CHANGED' in err or 'SCOPE_VERSION_CHANGED' in err for _, err in outputs)
+        run(pg_target, 'verify-race', stamp)
+    finally:
+        for p in processes:
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=10)
+
+
+@pytest.mark.parametrize('seed_phase, recovery, result', [
+    ('seed-flat', 'safe-flat', 'OPEN_WITH_PEAK'),
+    ('seed-unanchored', 'unanchored', 'UNANCHORED_PEAK_103'),
+])
+def test_pg_no_stop_move_before_restart(pg_target, seed_phase, recovery, result):
+    stamp = int(time.time() * 1000) + 30000
+    out, _ = run(pg_target, seed_phase, stamp)
+    assert ('UNANCHORED_PEAK_104' if seed_phase == 'seed-unanchored' else 'SEED_PERSISTED') in out
+    out, err = run(pg_target, recovery, stamp)
+    assert result in out
+    if recovery == 'unanchored':
+        assert 'NO_DURABLE_ANCHOR' in err
+
+
+def test_recovery_does_not_add_dml_statements_or_remove_existing_writes(tmp_path):
+    out, _ = run(str(tmp_path / 'measure.db'), 'bench', int(time.time() * 1000) + 30000)
+    data = json.loads(out)
+    assert data['measurements']['moves'] == {
+        'Insert:publication_deliveries': 6, 'Insert:recommendation_events': 12,
+        'Update:recommendations': 6, 'commits_with_dml': 12,
+    }
+    assert data['measurements']['flat'] == {} and data['outbox_close_rows'] == 1
+
+
+@pytest.mark.parametrize('coverage, marker', [
+    ('gap', 'SAME_GAP_AND_LIVE_PRICE_BUT_DEFERRED_STOP_MISSES_CLOSE'),
+    ('complete', 'ONE_CLOSE_ORDERED_REPLAY_AGGTRADE'),
+])
+def test_pg_deferring_effect_depends_on_source_coverage(pg_target, coverage, marker):
+    stamp = int(time.time() * 1000) + 30000
+    assert 'DEFERRED_FIXTURE_PERSISTED_ONLY_100' in run(pg_target, 'seed-deferred', stamp)[0]
+    out, err = run(pg_target, 'deferred-' + coverage, stamp)
+    assert marker in out
+    assert ('SOURCE_PREFIX_UNPROVEN' in err) is (coverage == 'gap')
+
+
+@pytest.mark.parametrize('phase, returncode, expected', [('seed-crash-before', 73, 10), ('seed-crash-after', 74, 11)])
+def test_pg_checkpoint_and_upgrade_are_one_transaction(pg_target, phase, returncode, expected):
+    stamp = int(time.time() * 1000) + 30000
+    p = subprocess.run(child_args(pg_target, phase, stamp), env=ENV, text=True, capture_output=True, timeout=30)
+    assert p.returncode == returncode, (p.stdout, p.stderr)
+    run(pg_target, f'verify-point-{expected}', stamp)
+
+
+def test_pg_migration_adds_nullable_jsonb_and_refuses_lossy_downgrade(pg_target):
+    from importlib.util import module_from_spec, spec_from_file_location
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from sqlalchemy import create_engine
+    spec = spec_from_file_location('local_trailing_cp_migration', Path('alembic/versions/20261218_trailing_restart_checkpoint.py'))
+    migration = module_from_spec(spec)
+    spec.loader.exec_module(migration)
+    engine = create_engine(pg_target)
+    try:
+        with engine.begin() as conn:
+            conn.exec_driver_sql('CREATE TABLE recommendations (id integer PRIMARY KEY, stop_loss numeric(20,8))')
+            conn.exec_driver_sql('INSERT INTO recommendations (id, stop_loss) VALUES (1, 95)')
+            with Operations.context(MigrationContext.configure(conn)):
+                migration.upgrade()
+            assert conn.exec_driver_sql('SELECT pg_typeof(trailing_restart_checkpoint)::text, trailing_restart_checkpoint FROM recommendations').one() == ('jsonb', None)
+            assert conn.exec_driver_sql('SELECT stop_loss FROM recommendations WHERE id=1').scalar_one() == D(95)
+            with Operations.context(MigrationContext.configure(conn)):
+                migration.downgrade()  # empty checkpoint permits a clean rollback
+                migration.upgrade()
+            conn.exec_driver_sql("UPDATE recommendations SET trailing_restart_checkpoint = '{\"schema\":1}'::jsonb WHERE id=1")
+        with engine.begin() as conn:
+            with Operations.context(MigrationContext.configure(conn)), pytest.raises(RuntimeError, match='Refusing to remove'):
+                migration.downgrade()
+            assert conn.exec_driver_sql('SELECT trailing_restart_checkpoint FROM recommendations').scalar_one() == {'schema': 1}
+    finally:
+        engine.dispose()
+
+
+if __name__ == '__main__':
+    _, path, phase, stamp, *gate = sys.argv
+    child(path, phase, int(stamp), *gate)
