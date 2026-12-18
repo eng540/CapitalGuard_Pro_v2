@@ -85,6 +85,23 @@ it("refreshes a visible MARKET workspace well before the hard expiry on each hea
   expect(delay()).toBe(1200); // remaining life can shorten, never spin
 });
 
+it("moves a fresh signed review before the same confirm control, and focuses its heading without confirming", () => {
+  const view = openMarket();
+  const confirm = screen.getByRole("button", { name: "تأكيد وإنشاء" }) as HTMLButtonElement;
+  expect(confirm.disabled).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "معاينة آمنة" }));
+  const review = screen.getByRole("region", { name: "تفاصيل معاينة Core" });
+  const heading = screen.getByRole("heading", { name: "المعاينة لا تحفظ توصية" });
+  expect(review.compareDocumentPosition(confirm) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(review.textContent).toMatch(/110.*Fixture channel/);
+  expect(document.activeElement).toBe(heading);
+  expect(confirm.disabled).toBe(false);
+  expect(h.noop).toHaveBeenCalledOnce(); // Preview only; focus never commits.
+  confirm.focus();
+  view.rerender(<AnalystWorkspace/>);
+  expect(document.activeElement).toBe(confirm); // A refresh must not steal focus back.
+});
+
 it("fails closed at real expiry when refresh did not deliver a new timestamp", () => {
   openMarket();
   expect(screen.getByText("104")).toBeTruthy();
@@ -287,6 +304,9 @@ it("keeps a matching STOP MARKET review confirmable until its signed expiry", ()
   fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
   const confirm = screen.getByRole("button", {name:"تأكيد وإنشاء"}) as HTMLButtonElement;
   expect(confirm.disabled).toBe(false);
+  const review = screen.getByRole("region", {name:"تفاصيل معاينة Core"});
+  expect(review.textContent).toContain("Stop Market");
+  expect(review.textContent).not.toMatch(/STOP_MARKET|PENDING/);
   h.noop.mockClear();
   act(() => vi.advanceTimersByTime(2_000));
   expect(confirm.disabled).toBe(true);
