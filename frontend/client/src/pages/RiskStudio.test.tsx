@@ -1,0 +1,75 @@
+import React from "react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+let snapshot: Record<string, unknown>;
+let planner: Record<string, unknown>;
+const mutate = vi.fn();
+vi.mock("@/components/DashboardLayout", () => ({ default: ({children}: {children: React.ReactNode}) => <main>{children}</main> }));
+vi.mock("@/lib/trpc", () => ({ trpc: { capitalguard: {
+  core: { traderSnapshot: { useQuery: () => snapshot } },
+  riskPlan: { useMutation: () => ({ mutate, ...planner }) },
+} } }));
+import RiskStudio from "./RiskStudio";
+const valid = {valid:true, riskAmount:100, quantity:0.2, notional:14000, marginRequired:14000};
+const position = {id:1, asset:"BTCUSDT", entry:70000, open_size_percent:25, side:"LONG", market:"Spot", status:"ACTIVE", live_price:null, pnl_live_pct:0};
+const portfolio = (positions: object[]) => ({ok:true, portfolio:{positions}});
+const positionsRegion = () => within(screen.getByRole("region", {name:/المراكز المفتوحة من Core/}));
+const planRegion = () => within(screen.getByRole("region", {name:/خطة حجم المركز/}));
+
+describe("Risk Studio display semantics", () => {
+  afterEach(cleanup);
+  beforeEach(() => { mutate.mockClear(); planner = {}; snapshot = {data:portfolio([])}; });
+
+  it("does not show cash totals or cached positions during loading, failure or a confirmed empty read", () => {
+    snapshot = {isLoading:true};
+    const view = render(<RiskStudio/>);
+    expect(positionsRegion().getByRole("status").textContent).toMatch(/جارٍ تحميل المراكز/);
+    expect(positionsRegion().queryByText(/USDT/)).toBeNull();
+    snapshot = {isError:true,data:portfolio([position])}; view.rerender(<RiskStudio/>);
+    expect(positionsRegion().getByRole("alert").textContent).toMatch(/تعذر تحميل المراكز/);
+    expect(positionsRegion().queryByText(/BTCUSDT|USDT/)).toBeNull();
+    snapshot = {data:portfolio([])}; view.rerender(<RiskStudio/>);
+    expect(positionsRegion().getByRole("status").textContent).toMatch(/لا توجد مراكز مفتوحة/);
+    expect(positionsRegion().queryByText(/USDT/)).toBeNull();
+  });
+
+  it("uses only the returned per-position remainder and requires a valid price for live return", () => {
+    snapshot = {data:portfolio([position,
+      {...position,id:2,asset:"ETHUSDT",open_size_percent:undefined,live_price:2000},
+      {...position,id:3,asset:"SOLUSDT",open_size_percent:0,live_price:0},
+    ])};
+    render(<RiskStudio/>);
+    const [btc, eth, sol] = positionsRegion().getAllByRole("article").map(card => within(card));
+    expect(btc.getByText("25%")).toBeTruthy();
+    expect(btc.getByText("غير متاح")).toBeTruthy();
+    expect(btc.queryByText("0.00%")).toBeNull();
+    expect(eth.getByText("غير متاح")).toBeTruthy();
+    expect(eth.getByText("0.00%")).toBeTruthy();
+    expect(eth.queryByText("100%")).toBeNull();
+    expect(sol.getByText("0%")).toBeTruthy();
+    expect(sol.getByText("غير متاح")).toBeTruthy();
+    expect(positionsRegion().queryByText(/17,500|70,000| USDT|إجمالي/)).toBeNull();
+  });
+
+  it("shows a valid result only and keeps the same explicit calculate action for recovery", () => {
+    const view = render(<RiskStudio/>);
+    fireEvent.click(screen.getByRole("button", {name:"احسب الخطة"}));
+    expect(mutate).toHaveBeenCalledOnce();
+    expect(mutate).toHaveBeenCalledWith({capital:10000,riskPercent:1,riskAmount:undefined,entry:70000,stop:69500,side:"long",leverage:1});
+    planner = {data:valid}; view.rerender(<RiskStudio/>);
+    expect(planRegion().getByText("100 USDT")).toBeTruthy();
+    planner = {isPending:true,data:valid}; view.rerender(<RiskStudio/>);
+    expect(planRegion().getByRole("status").textContent).toMatch(/جارٍ حساب/);
+    expect(planRegion().queryByText(/USDT/)).toBeNull();
+    planner = {isError:true,data:valid}; view.rerender(<RiskStudio/>);
+    expect(planRegion().getByRole("alert").textContent).toMatch(/تعذر حساب خطة حجم المركز/);
+    expect(planRegion().queryByText(/USDT/)).toBeNull();
+    planner = {data:{valid:false, riskAmount:0, quantity:0, notional:0}}; view.rerender(<RiskStudio/>);
+    expect(planRegion().getByRole("alert").textContent).toMatch(/اتجاه وقف الخسارة/);
+    expect(planRegion().queryByText(/USDT/)).toBeNull();
+    planner = {data:{...valid,notional:Infinity}}; view.rerender(<RiskStudio/>);
+    expect(planRegion().getByRole("alert").textContent).toMatch(/تعذر حساب/);
+    expect(planRegion().queryByText(/USDT/)).toBeNull();
+  });
+});
