@@ -1,5 +1,5 @@
 import React from "react";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 let historicalState: Record<string, unknown>;
@@ -7,6 +7,7 @@ let intakeListState: Record<string, unknown>;
 let intakeDetailState: Record<string, unknown>;
 const submit = vi.fn();
 const outcome = vi.fn();
+const retryReplay = vi.fn();
 let intakeReportState: Record<string, unknown>;
 
 vi.mock("@/components/DashboardLayout", () => ({ default: ({ children }: { children: React.ReactNode }) => <main>{children}</main> }));
@@ -24,10 +25,11 @@ vi.mock("@/lib/trpc", () => ({ trpc: { auth: { me: { useQuery: () => ({ data: { 
   historicalCorrectItem: { useMutation: () => ({ isPending: false, mutate: vi.fn() }) },
   historicalIntakeDetail: { useQuery: () => intakeDetailState },
   historicalIntakeReport: { useQuery: () => intakeReportState },
-  retryHistoricalReplay: { useMutation: () => ({ isPending: false, mutate: vi.fn() }) },
+  retryHistoricalReplay: { useMutation: () => ({ isPending: false, mutate: retryReplay }) },
 } } }));
 
 import Historical, { parseIntakeFiles, parseIntakeText } from "./Historical";
+import { replayEventCopy } from "@shared/arabic-user-copy.generated";
 import { IntakeBatchView } from "@/components/ForwardResultsInspector";
 import { historicalIntakeAttempts } from "@/lib/historical-intake-attempt";
 import { historicalSessionPath, readBatchIdFromLocation } from "@/lib/historical-session";
@@ -37,6 +39,7 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
 
   beforeEach(() => {
     submit.mockReset();
+    retryReplay.mockClear();
     outcome.mockReset();
     outcome.mockResolvedValue({ state: "NOT_VISIBLE" });
     submit.mockResolvedValue({ batch: { id: 42, ref: "W5-42", result_status: "NO_CHANGE" } });
@@ -74,6 +77,49 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
     expect(view.getByText(/نتيجة غامضة/)).toBeTruthy();
     expect(view.getByText("سجل أحداث المحاكاة")).toBeTruthy();
     expect(view.getByText("تعديل سريع")).toBeTruthy();
+  });
+
+  it("puts gaps and sample coverage ahead of evidence, keeps uncertain events conditional and only uses the existing retry", () => {
+    const batch: Parameters<typeof IntakeBatchView>[0]["batch"] = {id: 7, ref: "HB-LAB-7", status: "REPLAYED", source_kind: "MANUAL_ADMIN_IMPORT", total_records: 1, accepted_records: 1, rejected_records: 0, processed_count: 1, changed_count: 0, result_status: "NO_CHANGE", created_at: null, items: []};
+    const report = {counts: {}, readiness: {}, next_action: "REPORT_READY", signals: [{public_ref:"REC-LAB-1", asset:"BTCUSDT", receipt_id: 57, replay_status:"REPLAY_PARTIAL", coverage_status:"GAPPED", coverage_ratio:"0.68", lifecycle_status:"NOT_ACTIVATED", events:1, verified_events:0, timeline:[{event_type:"TP1",replay_status:"INFERRED",event_timestamp:"2026-12-17T13:15:00Z",price:"110"}]}]};
+    const refresh = vi.fn();
+    const { rerender } = render(<IntakeBatchView batch={batch} report={report} onRefresh={refresh}/>);
+    const card = within(screen.getByRole("article", {name:"محاكاة BTCUSDT"}));
+    expect(card.getByText("نتيجة المحاكاة التاريخية ليست نهائية")).toBeTruthy();
+    expect(card.getByText("توجد فترات بلا بيانات أسعار")).toBeTruthy();
+    expect(card.getByRole("meter").getAttribute("aria-valuetext")).toBe("68%");
+    const inferred = within(card.getByRole("listitem"));
+    expect(inferred.getByText(replayEventCopy.targets["1"])).toBeTruthy();
+    expect(inferred.getByText(replayEventCopy.proof.INFERRED)).toBeTruthy();
+    expect(inferred.queryByText(replayEventCopy.proof.VERIFIED)).toBeNull();
+    expect(inferred.getByText(replayEventCopy.proof.INFERRED).compareDocumentPosition(inferred.getByText(replayEventCopy.targets["1"])) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(card.getByText(replayEventCopy.heading).parentElement?.hasAttribute("open")).toBe(true);
+    expect(card.queryByText(/GAPPED|INFERRED|لم يتفعّل تاريخيًا/)).toBeNull();
+    expect(retryReplay).not.toHaveBeenCalled();
+    fireEvent.click(card.getByRole("button", {name:"إعادة جلب البيانات والمحاكاة"}));
+    expect(retryReplay).toHaveBeenCalledTimes(1);
+    expect(retryReplay).toHaveBeenCalledWith({receiptId:57});
+    expect(refresh).not.toHaveBeenCalled();
+    rerender(<IntakeBatchView batch={batch} report={{...report, signals:[{...report.signals[0], receipt_id: false, coverage_status:"UNAVAILABLE", coverage_ratio:null}]}} onRefresh={refresh}/>);
+    expect(card.getByText("لا تتوفر بيانات أسعار تغطي الفترة المطلوبة")).toBeTruthy();
+    expect(within(card.getByRole("region", {name:"نتيجة المحاكاة التاريخية ليست نهائية"})).getByText("غير متاحة")).toBeTruthy();
+    expect(card.queryByRole("meter")).toBeNull();
+    expect(card.queryByRole("button", {name:"إعادة جلب البيانات والمحاكاة"})).toBeNull();
+  });
+
+  it("does not turn complete candle coverage into a definitive replay outcome when an event is ambiguous", () => {
+    const batch: Parameters<typeof IntakeBatchView>[0]["batch"] = {id: 7, ref: "HB-LAB-7", status: "REPLAYED", source_kind: "MANUAL_ADMIN_IMPORT", total_records: 1, accepted_records: 1, rejected_records: 0, processed_count: 1, changed_count: 0, result_status: "NO_CHANGE", created_at: null, items: []};
+    const signal = {public_ref:"REC-LAB-1", asset:"BTCUSDT", receipt_id: 57, replay_status:"COMPLETED_UNVERIFIABLE", coverage_status:"FULL", coverage_ratio:1, lifecycle_status:"AMBIGUOUS", events:1, verified_events:0, timeline:[{event_type:"SL",replay_status:"AMBIGUOUS",event_timestamp:"2026-12-17T13:15:00Z"}]};
+    const report = {counts:{},readiness:{},next_action:"REPORT_READY",signals:[signal]};
+    const { rerender } = render(<IntakeBatchView batch={batch} report={report} onRefresh={vi.fn()}/>);
+    const card = within(screen.getByRole("article", {name:"محاكاة BTCUSDT"}));
+    expect(card.getByText("تعذر حسم نتيجة المحاكاة")).toBeTruthy();
+    expect(card.getByRole("meter").getAttribute("aria-valuetext")).toBe("100%");
+    expect(card.queryByText(/اكتملت جولة|تحقق وقف الخسارة/)).toBeNull();
+    rerender(<IntakeBatchView batch={batch} report={{...report, signals:[{...signal, replay_status:"COMPLETED", lifecycle_status:"CLOSED_TARGETS", verified_events:1, timeline:[{event_type:"TP2", replay_status:"VERIFIED", event_timestamp:"2026-12-17T13:15:00Z"}]}]}} onRefresh={vi.fn()}/>);
+    expect(card.getByText("اكتملت جولة المحاكاة")).toBeTruthy();
+    expect(within(card.getByRole("listitem")).getByText(replayEventCopy.targets["2"])).toBeTruthy();
+    expect(card.queryByText(/عائد مالي مؤكد/)).toBeNull();
   });
 
   it("opens a valid batch session from a stable query deep link and rejects unsafe ids", () => {
