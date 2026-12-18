@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const h = vi.hoisted(() => ({
   quote: undefined as undefined | Record<string, unknown>, updated: 0, options: {} as Record<string, any>,
+  assets: undefined as undefined | Array<{symbol:string}>,
   refresh: vi.fn(), noop: vi.fn(), preview: {} as Record<string, unknown>,
   confirmError: undefined as undefined | { message: string; data?: unknown },
   recovery: undefined as undefined | {state:string; confirmation?: CoreAnalystRecommendationConfirmation},
@@ -22,7 +23,7 @@ vi.mock("@/lib/trpc", () => ({trpc: {
       return {data:h.quote, dataUpdatedAt:h.updated, refetch:h.refresh, isLoading:false};
     }}},
     analyst: {
-      dashboard:{useQuery: () => ({})}, assets:{useQuery: () => ({})}, publicationChannels:{useQuery: () => ({data:h.channels})},
+      dashboard:{useQuery: () => ({})}, assets:{useQuery: () => ({data:h.assets})}, publicationChannels:{useQuery: () => ({data:h.channels})},
       recommendationAttempt:{useQuery: () => ({data:h.recovery})}, recommendationPublication:{useQuery: (input: {publicRef:string}, options: {refetchInterval: NonNullable<typeof h.pubPolicy>}) => {
         h.pubInput = input; h.pubPolicy = options.refetchInterval;
         return {data:h.pub, refetch:h.refresh};
@@ -72,7 +73,7 @@ function delay() {
   const policy=h.options.refetchInterval;
   return typeof policy === "function" ? policy({state:{data:h.quote,dataUpdatedAt:h.updated}}) : policy;
 }
-beforeEach(() => {window.sessionStorage.clear(); window.localStorage.clear(); h.preview={}; h.confirmError=undefined; h.recovery=undefined; h.pub=undefined; h.pubInput=undefined; h.pubPolicy=undefined; h.channels=[{id:101,title:"Fixture channel"}]; window.localStorage.setItem("cg-analyst-create-preferences:fixture-analyst", JSON.stringify({channelIds:[101]})); h.deferPreview=false; h.resolvePreview=undefined; vi.stubGlobal("React", React); vi.useFakeTimers(); vi.setSystemTime(start); quote(start,start,10_000);});
+beforeEach(() => {window.sessionStorage.clear(); window.localStorage.clear(); h.preview={}; h.confirmError=undefined; h.recovery=undefined; h.assets=undefined; h.pub=undefined; h.pubInput=undefined; h.pubPolicy=undefined; h.channels=[{id:101,title:"Fixture channel"}]; window.localStorage.setItem("cg-analyst-create-preferences:fixture-analyst", JSON.stringify({channelIds:[101]})); h.deferPreview=false; h.resolvePreview=undefined; vi.stubGlobal("React", React); vi.useFakeTimers(); vi.setSystemTime(start); quote(start,start,10_000);});
 afterEach(() => {cleanup(); vi.unstubAllGlobals(); vi.useRealTimers(); vi.restoreAllMocks(); h.refresh.mockClear(); h.noop.mockClear();});
 
 it("refreshes a visible MARKET workspace well before the hard expiry on each healthy polling cycle", () => {
@@ -239,6 +240,31 @@ it("retries an unchanged unresolved attempt, but recovers it by reference after 
   fireEvent.click(screen.getByRole("button", {name:"تأكيد وإنشاء"}));
   expect(h.noop).toHaveBeenCalledTimes(2);
   expect(window.sessionStorage.getItem("cg-create-outcome:fixture-analyst")).toBe(ref);
+});
+
+it("never replaces a manually entered asset when a market's suggestions arrive or refresh", () => {
+  h.preview = {order_type:"LIMIT", asset:"ADAUSDT", entry:"100", preview_expires_at:new Date(start + 60_000).toISOString()};
+  const view = render(<AnalystWorkspace/>);
+  fireEvent.click(screen.getByRole("button", {name:/^Limit أدخل/}));
+  const asset = screen.getByPlaceholderText("مثال BTCUSDT") as HTMLInputElement;
+  fireEvent.change(asset, {target:{value:"ADAUSDT"}});
+  fireEvent.blur(asset);
+  fireEvent.change(screen.getByRole("textbox", {name:"سعر الدخول"}), {target:{value:"100"}});
+  fireEvent.change(screen.getByRole("textbox", {name:"وقف الخسارة"}), {target:{value:"90"}});
+  fireEvent.change(screen.getByPlaceholderText("هدف 1"), {target:{value:"110"}});
+  h.assets = [{symbol:"BTCUSDT"},{symbol:"ETHUSDT"}];
+  view.rerender(<AnalystWorkspace/>);
+  expect(asset.value).toBe("ADAUSDT");
+  fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
+  expect(h.noop).toHaveBeenCalledOnce();
+  expect(h.noop).toHaveBeenCalledWith(expect.objectContaining({asset:"ADAUSDT",orderType:"LIMIT",entry:100,stopLoss:90,targetsRaw:"110@100"}));
+  h.assets = [{symbol:"SOLUSDT"}];
+  view.rerender(<AnalystWorkspace/>);
+  expect(asset.value).toBe("ADAUSDT");
+  expect(screen.getByRole("region", {name:"تفاصيل معاينة Core"})).toBeTruthy();
+  fireEvent.change(asset, {target:{value:"SOLUSDT"}});
+  expect(screen.queryByRole("region", {name:"تفاصيل معاينة Core"})).toBeNull();
+  expect(h.noop).toHaveBeenCalledOnce();
 });
 
 it("shows the authoritative LIMIT expiry and expected pending start without implying a saved row", () => {
