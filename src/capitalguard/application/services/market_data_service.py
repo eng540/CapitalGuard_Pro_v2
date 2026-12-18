@@ -31,6 +31,8 @@ import httpx
 from capitalguard.infrastructure.pricing.coingecko_client import CoinGeckoClient
 
 log = logging.getLogger(__name__)
+# The deployed API configures Uvicorn INFO, not this module's ordinary INFO.
+catalog_log = logging.getLogger("uvicorn.error.capitalguard.market_catalog")
 
 BINANCE_ENDPOINTS = {
     "Spot": "https://api.binance.com/api/v3/exchangeInfo",
@@ -138,8 +140,12 @@ class MarketDataService:
 
         successful_fetches = 0
         for market, symbols_list in results:
+            # Metadata only. Never log request bodies, headers, URLs, or provider symbols.
             if not symbols_list:
+                catalog_log.warning("Venue symbol catalog unavailable: venue=binance endpoint=%s", market)
                 continue
+            catalog_log.info("Venue symbol catalog observed: venue=binance endpoint=%s listed=%d trading=%d",
+                             market, len(symbols_list), sum(row.get("status") == "TRADING" for row in symbols_list))
             successful_fetches += 1
             for symbol_data in symbols_list:
                 if symbol_data.get("status") == "TRADING":
