@@ -1,5 +1,5 @@
 import React from "react";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mutate = vi.fn();
@@ -9,6 +9,7 @@ const breakevenMutate = vi.fn();
 const entryUpdateMutate = vi.fn();
 let recommendationState: Record<string, unknown>;
 let detailState: Record<string, unknown>;
+const terminalCallbacks = {closed:vi.fn(),cancelled:vi.fn()};
 let pendingAction: typeof mutate | undefined;
 const detailRead = vi.fn((input: {publicRef: string}, options: {enabled: boolean}) => detailState);
 
@@ -23,8 +24,8 @@ vi.mock("@/lib/trpc", () => ({
       recommendations: { useQuery: () => recommendationState },
       recommendationDetail: { useQuery: (input: {publicRef: string}, options: {enabled: boolean}) => detailRead(input, options) },
       trader: {
-        closeUserTrade: { useMutation: () => ({ mutate, isPending: pendingAction === mutate }) },
-        cancelPendingUserTrade: { useMutation: () => ({ mutate: cancelMutate, isPending: pendingAction === cancelMutate }) },
+        closeUserTrade: { useMutation: (options: unknown) => { terminalCallbacks.closed(options); return { mutate, isPending: pendingAction === mutate }; } },
+        cancelPendingUserTrade: { useMutation: (options: unknown) => { terminalCallbacks.cancelled(options); return { mutate: cancelMutate, isPending: pendingAction === cancelMutate }; } },
         partialCloseUserTrade: { useMutation: () => ({ mutate: partialMutate, isPending: pendingAction === partialMutate }) },
         moveUserTradeStopToBreakeven: { useMutation: () => ({ mutate: breakevenMutate, isPending: pendingAction === breakevenMutate }) },
         updatePendingUserTradeEntry: { useMutation: () => ({ mutate: entryUpdateMutate, isPending: pendingAction === entryUpdateMutate }) },
@@ -330,6 +331,39 @@ describe("UserTrade close surface", () => {
     expect(screen.getByText("تأكيد الإغلاق الكامل")).toBeTruthy();
     fireEvent.click(screen.getByText("تأكيد الإغلاق الكامل"));
     expect(mutate).toHaveBeenCalledWith({ publicRef: "USR-000012/T-0003", idempotencyKey: "close-command-key-0001" });
+  });
+
+  it.each([
+    {kind:"closed", from:"ACTIVATED", to:"CLOSED", other:"CANCELLED", before:"طلب إغلاق يدوي كامل", confirm:"تأكيد الإغلاق الكامل", prefix:"تم إغلاق", detail:"بسعر Core 70200"},
+    {kind:"cancelled", from:"WATCHLIST", to:"CANCELLED", other:"CLOSED", before:"طلب إلغاء التتبع", confirm:"تأكيد الإلغاء", prefix:"تم إلغاء التتبع المعلق", detail:"لم يُسجل سعر خروج أو PnL"},
+  ] as const)("keeps the $kind receipt only on the same matching terminal record", async ({kind,from,to,other,before,confirm,prefix,detail}) => {
+    const showRecord = (status:string, public_ref = activeItem.public_ref) => {
+      detailState = {...detailState,data:{item:{...activeItem,status,public_ref}}};
+    };
+    showRecord(from);
+    const view = render(<Recommendations/>);
+    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    fireEvent.click(screen.getByRole("button",{name:before}));
+    fireEvent.click(screen.getByRole("button",{name:confirm}));
+    const action = kind === "closed" ? mutate : cancelMutate;
+    expect(action).toHaveBeenCalledWith({publicRef:activeItem.public_ref,idempotencyKey:"close-command-key-0001"});
+    const [{onSuccess}] = terminalCallbacks[kind].mock.calls.at(-1)!;
+    const result = {public_ref:activeItem.public_ref, status:to, close_price:kind === "closed" ? 70200 : null, replayed:true};
+    const receipt = `${prefix}${kind === "closed" ? " " : " لـ "}${activeItem.public_ref}${kind === "closed" ? " " : ". "}${detail} (إعادة آمنة).`;
+    await act(async () => {showRecord(to); await onSuccess(result);});
+    expect(screen.getByText(receipt)).toBeTruthy();
+    expect(screen.queryByRole("button",{name:confirm})).toBeNull();
+    showRecord(other);view.rerender(<Recommendations/>);
+    expect(screen.queryByText(receipt)).toBeNull();
+    const otherRef = "USR-000012/T-0004";
+    const nextRow = {...activeItem, public_ref:otherRef, display_ref:otherRef};
+    recommendationState = {...recommendationState,data:{items:[activeItem,nextRow]}};
+    view.rerender(<Recommendations/>);
+    fireEvent.click(screen.getByRole("button",{name:"إغلاق التفاصيل"}));
+    fireEvent.click(screen.getAllByText("عرض التفاصيل")[1]);
+    await act(async () => {showRecord(to,otherRef); await onSuccess(result);});
+    expect(screen.queryByText(receipt)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(1);
   });
 
   it("does not offer a duplicate close action for a Core-closed record", () => {
