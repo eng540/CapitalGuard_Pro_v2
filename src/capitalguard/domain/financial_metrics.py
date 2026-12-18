@@ -49,3 +49,18 @@ def price_return_pct(entry: Any, exit_price: Any, side: Any, *, strict: bool = F
         return _bad("side", strict)
     except (InvalidOperation, TypeError, ValueError, ZeroDivisionError):
         return _bad("unparsable", strict)
+
+
+def planned_reward_risk(entry: Decimal, stop: Decimal, target: Decimal, side: Any) -> Decimal | None:
+    """Unleveraged planned reward over initial adverse risk, not a realized return.
+
+    A stop at entry or already in profit no longer defines an initial risk denominator.
+    """
+    if any(not value.is_finite() or value <= 0 for value in (entry, stop, target)):
+        return None
+    direction = str(getattr(side, "value", side)).upper()
+    if direction == "LONG" and stop < entry < target:
+        return (target - entry) / (entry - stop)
+    if direction == "SHORT" and target < entry < stop:
+        return (entry - target) / (stop - entry)
+    return None

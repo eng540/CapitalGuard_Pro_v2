@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, localcontext
 
+from capitalguard.domain.financial_metrics import planned_reward_risk
+
 PREVIEW_TOKEN_TTL_SECONDS = 600  # 10 minutes: re-preview after that
 _PURPOSE = "cg-preview-binding-v1"
 
@@ -75,9 +77,9 @@ def market_review_terms(raw, entry: Decimal, side: str, stop: Decimal, targets: 
         span = entry * Decimal(pct) / 100
         lower, upper = entry - span, entry + span
         if side == 'LONG' and stop < lower and upper < min(targets):
-            ratio = (min(targets) - upper) / (upper - stop)
+            ratio = planned_reward_risk(upper, stop, min(targets), side)
         elif side == 'SHORT' and max(targets) < lower and upper < stop:
-            ratio = (lower - max(targets)) / (stop - lower)
+            ratio = planned_reward_risk(lower, stop, max(targets), side)
         else:
             raise PreviewBindingError('نطاق الانزلاق يتجاوز الوقف أو أقرب هدف. عدّل الانزلاق أو مستويات الأسعار.')
         return pct, lower, upper, format(ratio.quantize(Decimal('.0001')), 'f')

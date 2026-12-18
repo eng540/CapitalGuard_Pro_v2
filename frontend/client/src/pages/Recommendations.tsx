@@ -1,3 +1,4 @@
+import { RecommendationChart } from "@/components/RecommendationChart";
 import { RecommendationLevels } from "@/components/RecommendationLevels";
 import { WorkspaceReadState } from "@/components/WorkspaceReadState";
 import { withWorkspaceQuery } from "@/lib/workspace-navigation";
@@ -232,9 +233,9 @@ export default function Recommendations() {
           <ol className="mt-2 space-y-2">{item.timeline.map((event, index) => <li key={`${event.event_timestamp}-${event.event_type}-${index}`} className="flex flex-wrap justify-between gap-x-2 border-t border-white/10 pt-2"><span>{localizedUserTradeEventLabel(event.event_type)}</span><bdi className="text-xs text-muted-foreground">{formatReadTime(event.event_timestamp)}</bdi></li>)}</ol>
         </> : null}
       </details>
-      <RecommendationLevels entry={item.entry} stop={item.stop_loss} targets={item.targets}
+      {item.chart ? <RecommendationChart key={item.public_ref} asset={item.asset} market={item.market} plan={item.chart}/> : <RecommendationLevels entry={item.entry} stop={item.stop_loss} targets={item.targets}
         events={item.timeline.slice(0, 8).map(event => ({ label: localizedUserTradeEventLabel(event.event_type),
-          recordedAt: formatReadTime(event.event_timestamp) }))} />
+          recordedAt: formatReadTime(event.event_timestamp) }))} />}
       {managementPending ? <p role="status" className="mt-4 text-sm text-cyan-100">جارٍ تنفيذ الطلب وتحديث السجل…</p> : null}
       {terminalReceipt?.publicRef === item.public_ref && terminalReceipt.status === item.status
         ? <p role="status" className="mt-4 rounded-xl border border-emerald-300/25 bg-emerald-300/5 p-3 text-sm text-emerald-100">{terminalReceipt.message}</p> : null}

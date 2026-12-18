@@ -1,3 +1,4 @@
+import { recommendationChartMarketSchema, type RecommendationChartPlan } from "../shared/recommendation-chart";
 import { CoreAnalystConfirmRejected } from "./analyst-confirm-rejection";
 import { CoreAnalystPreviewRejected } from "./analyst-preview-rejection";
 import type { HistoricalCorrectionEntry } from "@shared/web-intake";
@@ -69,6 +70,7 @@ export type CoreTraderRecommendation = {
   activated_at: string | null;
   closed_at: string | null;
   timeline: Array<{ event_type: string; event_timestamp: string }>;
+  chart?: RecommendationChartPlan;
   protection?: { mode: string; active: boolean; trailing_value: number | null; break_even_after_profit_pct: number | null };
 };
 export type CoreHistoricalRecord = { public_ref: string; asset: string | null; side: string | null; status: string; trust_tier: string; eligible_for_ranking: boolean; decision_timestamp: string | null };
@@ -138,7 +140,7 @@ export type CoreHistoricalIntakeListResponse = { ok: true; batches: CoreHistoric
 export type CoreHistoricalCorrectionFields = { asset?: string; side?: "LONG" | "SHORT"; market?: string; order_type?: string; entry?: string | number; stop_loss?: string | number; targets?: Array<{ price: string | number; percentage?: string | number }> };
 export type CoreHistoricalIntakeReportResponse = { ok: true; report: { batch_id: number; batch_ref: string; status: string; source_kind: string; counts: Record<string, number | string>; readiness: Record<string, boolean>; signals: Array<Record<string, unknown>>; next_action: string } };
 export type CoreAnalystRecommendationInput = { actorTelegramId: number; asset: string; side: "LONG" | "SHORT"; market: string; orderType: "LIMIT" | "MARKET" | "STOP_MARKET"; entry: number; stopLoss: number; targetsRaw: string; notes?: string; leverage?: string; channelIds: number[]; reviewedMarketEntry?: string; marketSlippagePct?: string };
-export type CoreAnalystRecommendationPreview = { schema_version: number; mode: "PREVIEW"; preview_expires_at?: string; initial_lifecycle_status?: "PENDING" | "ACTIVE"; market_entry_band?: { min: string; max: string }; market_review_expires_at?: string; market_slippage_pct?: string; market_review_observed_at?: string; worst_case_reward_risk_ratio?: string; preview_token: string; attempt_ref: string; asset: string; side: "LONG" | "SHORT"; market: string; order_type: "LIMIT" | "MARKET" | "STOP_MARKET"; entry: string; stop_loss: string; targets: Array<{ price: string; close_percent: number }>; live_price: string | null; leverage_x: number | null; notes: string; publication: { state: "NOT_QUEUED"; eligible_channel_count: number; channels: Array<{ id: number; title: string }> } };
+export type CoreAnalystRecommendationPreview = { chart?: RecommendationChartPlan; schema_version: number; mode: "PREVIEW"; preview_expires_at?: string; initial_lifecycle_status?: "PENDING" | "ACTIVE"; market_entry_band?: { min: string; max: string }; market_review_expires_at?: string; market_slippage_pct?: string; market_review_observed_at?: string; worst_case_reward_risk_ratio?: string; preview_token: string; attempt_ref: string; asset: string; side: "LONG" | "SHORT"; market: string; order_type: "LIMIT" | "MARKET" | "STOP_MARKET"; entry: string; stop_loss: string; targets: Array<{ price: string; close_percent: number }>; live_price: string | null; leverage_x: number | null; notes: string; publication: { state: "NOT_QUEUED"; eligible_channel_count: number; channels: Array<{ id: number; title: string }> } };
 export type CoreAnalystRecommendationConfirmation = { ok: true; entity_type: "RECOMMENDATION"; public_ref: string; publication: { state: "SAVED" | "QUEUED"; queued_delivery_count: number }; market_confirmation?: {reviewed_entry: string; venue_price: string; delta_from_reviewed_entry: string; venue_observed_at: string}; replayed: boolean };
 export type CoreAnalystPublicationChannel = { id: number; title: string; username: string | null };
 export type CoreAnalystPublicationStatus = {
@@ -412,6 +414,15 @@ function recommendationDetailPath(telegramId: number, publicRef: string) {
   const normalizedRef = publicRef.trim();
   if (!normalizedRef || normalizedRef.length > 80) throw new Error("CAPITALGUARD_PUBLIC_REF_REQUIRED");
   return `/api/webapp/read-models/trader/${telegramId}/recommendations/${encodeURIComponent(normalizedRef)}`;
+}
+
+export async function coreGetRecommendationChartMarket(asset: string, market: "Spot" | "Futures", fetchImpl: typeof fetch = fetch, env = process.env) {
+  const path = query("/api/webapp/recommendation-chart/market", { asset, market });
+  const result = recommendationChartMarketSchema.safeParse(await coreReadOnlyFetch(path, { cache: "no-store", redirect: "error" }, fetchImpl, env));
+  if (!result.success || result.data.asset !== asset || result.data.market !== market) {
+    throw new Error("CAPITALGUARD_CORE_RECOMMENDATION_CHART_INVALID");
+  }
+  return result.data;
 }
 
 export async function coreGetTraderRecommendationDetail(telegramId: number, publicRef: string, fetchImpl: typeof fetch = fetch, env = process.env): Promise<{ schema_version: string; as_of: string; item: CoreTraderRecommendation }> {
