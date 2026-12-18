@@ -11,6 +11,7 @@ const readDelivery = vi.fn();
 const outcome = vi.fn();
 const retryReplay = vi.fn();
 const correctItem = vi.fn();
+const correctionHandlers = vi.fn();
 const channelAuditStatusRead = vi.hoisted(() => vi.fn(() => ({ data: { audit: null } })));
 let intakeReportState: Record<string, unknown>;
 const detailRead = vi.fn((_input: {batchId:number}, _options: {enabled:boolean}) => intakeDetailState);
@@ -19,7 +20,7 @@ const reportRead = vi.fn((_input: {batchId:number}, _options: {enabled:boolean})
 vi.mock("@/components/DashboardLayout", () => ({ default: ({ children }: { children: React.ReactNode }) => <main>{children}</main> }));
 vi.mock("@/components/finance-ui", () => ({
   SectionTitle: ({ title, action }: { title: string; action?: React.ReactNode }) => <header><h2>{title}</h2>{action}</header>,
-  StatusPill: ({ value }: { value: string }) => <span>{value}</span>,
+  StatusPill: ({ value, label }: { value: string; label?: string }) => <span>{label ?? value}</span>,
 }));
 vi.mock("@/components/ui/button", () => ({ Button: ({ children, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement>) => <button {...props}>{children}</button> }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
@@ -33,7 +34,7 @@ vi.mock("@/lib/trpc", () => ({ trpc: { useUtils: () => ({ client: { capitalguard
   historicalIntakeOutcome: { useMutation: () => ({ mutateAsync: outcome }) },
   historicalIntakeList: { useQuery: () => intakeListState },
   historicalIntake: { useMutation: () => ({ isPending: false, mutateAsync: submit }) },
-  historicalCorrectItem: { useMutation: () => ({ isPending: false, mutate: correctItem }) },
+  historicalCorrectItem: { useMutation: (handlers: unknown) => { correctionHandlers(handlers); return { isPending: false, mutate: correctItem }; } },
   historicalIntakeDetail: { useQuery: (input: {batchId:number}, options: {enabled:boolean}) => detailRead(input, options) },
   historicalIntakeReport: { useQuery: (input: {batchId:number}, options: {enabled:boolean}) => reportRead(input, options) },
   retryHistoricalReplay: { useMutation: () => ({ isPending: false, mutate: retryReplay }) },
@@ -597,6 +598,50 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
 
 describe("Historical zero-result presentation", () => {
   afterEach(() => cleanup());
+
+  it("sends the explicitly chosen market for a PEPE item and refreshes the saved Core result", () => {
+    correctItem.mockClear();
+    const onRefresh = vi.fn();
+    const item = {id:2, order:1, item_key:"item-1", status:"STAGED", semantic_status:"INCOMPLETE", parse_status:null,
+      source_verification:"UNKNOWN", source_timestamp:null, raw_text:"PEPE", missing_fields:["market"], conflicting_fields:[],
+      rejection_reason:null, canonical:{asset:"PEPEUSDT", side:"LONG", entry:"0.01", stop_loss:"0.009", targets:[{index:1, price:"0.012", percentage:100}]}};
+    const batch = {id:19,ref:"HB-000019",status:"REVIEW_REQUIRED",source_kind:"MANUAL_ADMIN_IMPORT", total_records:1,
+      accepted_records:1,rejected_records:0,processed_count:1,changed_count:0,result_status:"UNKNOWN",created_at:null,items:[item]};
+    const {rerender} = render(<IntakeBatchView batch={batch} onRefresh={onRefresh} />);
+    expect(screen.getByText("حقول ناقصة: السوق")).toBeTruthy();
+    expect(screen.queryByText(/item-1|UNKNOWN|index:|price:/)).toBeNull();
+    expect(screen.getByText(/الهدف 1/).textContent).toMatch(/0[.]012.*الحصة 100/);
+    fireEvent.click(screen.getByRole("button", {name:"تعديل سريع"}));
+    const market = screen.getByRole("combobox", {name:"السوق"}) as HTMLSelectElement;
+    expect(market.value).toBe("");
+    expect(within(market).getByRole("option", {name:"السوق الفورية"})).toBeTruthy();
+    expect(within(market).getByRole("option", {name:"العقود الآجلة"})).toBeTruthy();
+    fireEvent.change(market, {target:{value:"SPOT"}});
+    fireEvent.click(screen.getByRole("button", {name:"حفظ التعديل"}));
+    expect(correctItem).toHaveBeenCalledWith(expect.objectContaining({batchId:19, itemId:2, market:"SPOT"}));
+    act(() => correctionHandlers.mock.lastCall?.[0].onSuccess());
+    expect(onRefresh).toHaveBeenCalledOnce();
+    rerender(<IntakeBatchView batch={{...batch, items:[{...item, semantic_status:"SUCCESS", missing_fields:[], canonical:{...item.canonical, market:"SPOT"}}]}} onRefresh={onRefresh} />);
+    expect(screen.queryByText(/حقول ناقصة/)).toBeNull();
+    expect(screen.getByText("استخراج مكتمل")).toBeTruthy();
+    expect(screen.getByText("السوق الفورية")).toBeTruthy();
+  });
+
+  it("offers an input for every missing financial field without guessing direction or market", () => {
+    correctItem.mockClear();
+    const item = {id:2,order:1,item_key:"item-1",status:"STAGED",semantic_status:"INCOMPLETE",parse_status:null,
+      source_verification:"UNKNOWN",source_timestamp:null,raw_text:"PEPE",canonical:{},
+      missing_fields:["asset","side","entry","stop_loss","targets","market"],conflicting_fields:[],rejection_reason:null};
+    render(<IntakeBatchView batch={{id:19,ref:"HB-19",status:"REVIEW_REQUIRED",source_kind:"MANUAL_ADMIN_IMPORT",
+      total_records:1,accepted_records:1,rejected_records:0,processed_count:1,changed_count:0,result_status:"NO_CHANGE",created_at:null,items:[item]}} onRefresh={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", {name:"تعديل سريع"}));
+    for (const name of ["الأصل", "الدخول", "وقف الخسارة", /الأهداف/]) expect(screen.getByRole("textbox", {name})).toBeTruthy();
+    expect((screen.getByRole("combobox", {name:"الاتجاه"}) as HTMLSelectElement).value).toBe("");
+    expect((screen.getByRole("combobox", {name:"السوق"}) as HTMLSelectElement).value).toBe("");
+    fireEvent.change(screen.getByRole("combobox", {name:"السوق"}), {target:{value:"FUTURES"}});
+    fireEvent.click(screen.getByRole("button", {name:"حفظ التعديل"}));
+    expect(correctItem).toHaveBeenCalledWith(expect.objectContaining({market:"FUTURES", side:undefined}));
+  });
 
   it("refuses a partial historical correction if any target is malformed, then sends the complete fixed list", () => {
     correctItem.mockClear();
