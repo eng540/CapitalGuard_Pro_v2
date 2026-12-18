@@ -46,7 +46,7 @@ from capitalguard.application.services.identity_service import IdentityService
 from capitalguard.application.services.recommendation_audit_evidence import (
     effective_terms, stage_latch_release, stage_terms_amendment,
 )
-from capitalguard.application.services.scalar_target_terms import scalar_target_terms
+from capitalguard.application.services.scalar_target_terms import require_preserved_hit_targets, scalar_target_terms
 from capitalguard.application.services.trailing_restart import TrailingPoint, TrailingRecoveryFence, checkpoint_payload, latest_event_id
 from capitalguard.domain.native_spot_paper import is_native_spot_paper_revision
 from capitalguard.domain.protection_policy import ProtectionPolicy, describe_trailing_ar
@@ -697,12 +697,15 @@ class LifecycleService:
         return close_event_data
 
     @staticmethod
+    def _recommendation_partial_amount(rec, close_percent):
+        return min(_to_decimal(close_percent), _to_decimal(rec.open_size_percent))
+
+    @staticmethod
     def _stage_recommendation_partial(session, rec, close_percent, price, *, mode, evidence=None, event_at=None):
         if getattr(rec, 'native_order_kind', None) == 'PLAN' and (mode != 'NATIVE_PLAN' or not (evidence or {}).get('plan_effect')):
             raise ValueError('A structured plan needs an ordered exit proof.')
         curr_pct = _to_decimal(rec.open_size_percent)
-        # ✅ RESTORED: actual_close calculation from v106
-        actual_close = min(_to_decimal(close_percent), curr_pct)
+        actual_close = LifecycleService._recommendation_partial_amount(rec, close_percent)
 
         rec.open_size_percent = curr_pct - actual_close
         pnl = float(price_return_pct(effective_entry(rec), price, rec.side))
@@ -1231,13 +1234,13 @@ class LifecycleService:
         if rec.status == RecommendationStatusEnum.CLOSED: 
             raise ValueError("Closed")
         
-        # ✅ RESTORED: Validation logic from v106
+        targets_validated = [
+            {'price': _to_decimal(t['price']), 'close_percent': t.get('close_percent', 0.0)}
+            for t in new_targets
+        ]
+        # The locked event ledger, not the replaceable list, owns a hit slot.
+        require_preserved_hit_targets(rec.events, targets_validated)
         try:
-            targets_validated = [
-                {'price': _to_decimal(t['price']), 
-                 'close_percent': t.get('close_percent', 0.0)} 
-                for t in new_targets
-            ]
             _validate_recommendation_data(
                 rec.side, _to_decimal(rec.entry), 
                 _to_decimal(rec.stop_loss), targets_validated
@@ -1535,8 +1538,14 @@ class LifecycleService:
                     or (expected_terms is not None and current != expected_terms)):
                 return False
 
+            close_percent = _to_decimal(rec_orm.targets[target_index - 1].get('close_percent', 0))
+            analyst_uid = str(rec_orm.analyst.telegram_user_id) if rec_orm.analyst else None
+            actual = self._recommendation_partial_amount(rec_orm, close_percent) if analyst_uid and close_percent > 0 else Decimal(0)
             venue_crossing = _scoped_scalar_crossing(rec_orm, venue_crossing)
-            self._stage_recommendation_target(s, rec_orm, target_index, price, "AUTO", evidence=scalar_crossing_fields(venue_crossing))
+            self._stage_recommendation_target(s, rec_orm, target_index, price, "AUTO", evidence={
+                **scalar_crossing_fields(venue_crossing),
+                'scalar_target_commit': {'price': str(price), 'partial_close_percent': str(actual)},
+            })
             await self.notify_reply(
                 rec_orm.id,
                 f"🎯 Hit TP{target_index} at {_format_price(price)}!\n{scalar_notice_time(venue_crossing)}",
@@ -1545,8 +1554,6 @@ class LifecycleService:
                    and venue_crossing.source == 'LIVE_AGGTRADE' else {}),
             )
 
-            close_percent = _to_decimal(rec_orm.targets[target_index - 1].get('close_percent', 0))
-            analyst_uid = str(rec_orm.analyst.telegram_user_id) if rec_orm.analyst else None
             removals = []
             if analyst_uid and close_percent > 0:
                 await self.partial_close_async(

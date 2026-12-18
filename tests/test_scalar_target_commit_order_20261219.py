@@ -33,7 +33,12 @@ def child(url, phase):
     from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
 
     terminal = phase in {'terminal-final-target', 'terminal-full-partial'}
+    slot_check = phase.startswith('protected-hit-')
     tp1, tp2 = {'price':'110','close_percent':100 if phase == 'terminal-full-partial' else 40}, {'price':'140','close_percent':60}
+    if phase == 'protected-hit-rounded-price-alias':
+        tp1 = {**tp1, 'price':'110.000000000000001'}
+    if phase == 'protected-hit-recorded-zero':
+        tp1, tp2 = {**tp1, 'close_percent':0}, {**tp2, 'close_percent':100}
     targets = [tp1] if terminal else [tp1, tp2]
     follower_id = None
     uow.create_tables()
@@ -46,6 +51,21 @@ def child(url, phase):
         session.flush()
         rid = rec.id
         session.add(PublishedMessage(recommendation_id=rid, telegram_channel_id=-1005021, telegram_message_id=7))
+        if phase.startswith('protected-hit-legacy-'):
+            hit = {'mode':'AUTO','price':110.0}
+            partial = {**hit,'lifecycle_close_percent':40.0}
+            if phase == 'protected-hit-legacy-native-paired':
+                rec.native_order_kind = 'LIMIT'
+                rec.native_acceptance_revision = 'offline-native-terms'
+                hit = {'mode':'NATIVE_LIMIT','price':110.0,'contract_price':'110','revision':'offline-native-terms',
+                       'sequence':8,'venue_ts_ms':1890000000000}
+                partial = {**hit,'price':'110','original_close_percent':'40','lifecycle_close_percent':40.0}
+            session.add(RecommendationEvent(recommendation_id=rid, event_type='TP1_HIT', event_data=hit))
+            if phase == 'protected-hit-legacy-interleaved':
+                session.add(RecommendationEvent(recommendation_id=rid, event_type='TP_UPDATED', event_data={'mode':'MANUAL'}))
+            if phase != 'protected-hit-legacy-missing-share':
+                rec.open_size_percent = D(60)
+                session.add(RecommendationEvent(recommendation_id=rid, event_type='PARTIAL', event_data=partial))
         if terminal:
             user = UserRepository(session).find_or_create(telegram_id=5022, first_name='Offline follower')
             follower = UserTrade(user_id=user.id, source_recommendation_id=rid, source_type='TRACKED_RECOMMENDATION',
@@ -93,7 +113,50 @@ def child(url, phase):
         assert (await alert._evaluate_core_triggers(trigger, D(price), D(price), D(price))) == []
 
     marked, release = threading.Event(), threading.Event()
-    if phase in {'hit-first', 'manual-close-after-hit'}:
+    if slot_check:
+        def edit_snapshot():
+            with uow.independent_read_session() as session:
+                row = session.get(Recommendation, rid)
+                deliveries = session.query(PublicationDelivery).filter_by(recommendation_id=rid).order_by(PublicationDelivery.id)
+                return db(), row.updated_at, [(d.id, d.operation, d.payload_json) for d in deliveries]
+
+        if not phase.startswith('protected-hit-legacy-'):
+            asyncio.run(evaluate(old, D(tp1['price'])))
+        before = edit_snapshot()
+        first = before[0]
+        assert [kind for kind, _ in effect(first)][0] == 'TP1_HIT'
+        new_tp2 = {'price':'145','close_percent':tp2['close_percent']}
+        proposed = {
+            'protected-hit-different-price': [{**tp1, 'price':'111'}, new_tp2],
+            'protected-hit-rounded-price-alias': [{**tp1, 'price':'110'}, new_tp2],
+            'protected-hit-different-share': [{**tp1, 'close_percent':35}, new_tp2],
+            'protected-hit-removed': [new_tp2],
+        }.get(phase, [tp1, new_tp2])
+        if phase in ('protected-hit-different-price','protected-hit-different-share','protected-hit-removed',
+                     'protected-hit-rounded-price-alias', 'protected-hit-legacy-missing-share', 'protected-hit-legacy-interleaved'):
+            if phase == 'protected-hit-rounded-price-alias':
+                assert effect(first)[0][1]['price'] == 110.0 and D(tp1['price']) != D('110')
+            from capitalguard.interfaces.telegram.management_handlers import _user_error_text
+            with pytest.raises(ValueError) as rejected:
+                edit(proposed)
+            text = _user_error_text(rejected.value)
+            assert 'لا يمكن تعديل' in text and 'لم يُحفظ أي تغيير' in text, text
+            assert edit_snapshot() == before
+        else:
+            edit(proposed)
+            after = edit_snapshot()[0]
+            assert after[3] == proposed and after[4][:len(first[4])] == first[4]
+            assert after[4][-1][1] == 'TP_UPDATED' and effect(after) == effect(first)
+            assert asyncio.run(alert.build_triggers_index())
+            edited = alert.active_triggers['BTCUSDT:Futures'][0]
+            assert 'TP1_HIT' in edited['processed_events'] and 'TP2_HIT' not in edited['processed_events']
+            assert edited['targets'][1]['price'] == D(145)
+            if phase != 'protected-hit-legacy-native-paired':
+                asyncio.run(evaluate(edited, 145))
+                final = db()
+                assert final[:3] == ('CLOSED',D(0),D(145)) and final[4][:len(first[4])] == first[4]
+                assert sum(kind == 'TP2_HIT' for _, kind, _ in final[4]) == 1
+    elif phase in {'hit-first', 'manual-close-after-hit'}:
         def first_commit(_session):
             if threading.current_thread().name.startswith('tp-writer') and not marked.is_set():
                 marked.set()  # PostgreSQL has committed; a second connection can now edit.
@@ -264,6 +327,18 @@ def test_pg_scalar_target_unchanged_multi_target_window_keeps_order(pg_target):
 
 @pytest.mark.parametrize('phase', ['manual-close-after-hit', 'manual-close-first'])
 def test_pg_scalar_target_respects_manual_close_commit_order(pg_target, phase):
+    run(pg_target, phase)
+
+
+@pytest.mark.parametrize('phase', ['protected-hit-different-price','protected-hit-different-share','protected-hit-removed',
+    'protected-hit-rounded-price-alias','protected-hit-legacy-missing-share','protected-hit-legacy-interleaved'])
+def test_pg_scalar_target_edit_rejects_changed_or_unproven_hit_slot(pg_target, phase):
+    run(pg_target, phase)
+
+
+@pytest.mark.parametrize('phase', ['protected-hit-keep-and-edit-next','protected-hit-legacy-paired',
+    'protected-hit-legacy-native-paired','protected-hit-recorded-zero'])
+def test_pg_scalar_target_edit_preserves_hit_and_accepts_unhit_change(pg_target, phase):
     run(pg_target, phase)
 
 
