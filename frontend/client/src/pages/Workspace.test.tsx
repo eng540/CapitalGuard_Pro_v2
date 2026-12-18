@@ -68,6 +68,50 @@ describe("Workspace R4.1 live read model", () => {
     };
   });
 
+  it.each([false,true])("labels retained lifecycle counts and alerts only during refresh (retained rows: %s)", (hasRows) => {
+    const prior = hasRows ? recommendationsState.data : {items:[]};
+    recommendationsState = {fetchStatus:"fetching",isFetching:true,data:prior};
+    const view = render(<Workspace/>);
+    const lifecycle = () => within(screen.getByRole("heading",{name:/حالات سجلاتك/}).closest("article")!);
+    const alerts = () => within(document.getElementById("workspace-read-alerts")!.closest("article")!);
+    expect(alerts().getByRole("heading",{name:"تنبيهات آخر قراءة ناجحة"})).toBeTruthy();
+    expect(lifecycle().getByText("آخر قراءة ناجحة")).toBeTruthy();
+    expect(lifecycle().getAllByText(hasRows ? "1" : "0").length).toBeGreaterThan(0);
+    expect(alerts().queryByText(/لا توجد حالياً/)).toBeNull();
+    if (hasRows) expect(alerts().getByRole("link",{name:/BTCUSDT/}).getAttribute("href")).toBe("/recommendations?ref=TRD-LIVE");
+    else expect(alerts().getByText("لم تُظهر آخر قراءة ناجحة سجلات مفتوحة أو معلقة تحتاج متابعة.")).toBeTruthy();
+
+    recommendationsState = {fetchStatus:"idle",data:prior};view.rerender(<Workspace/>);
+    expect(alerts().getByRole("heading",{name:"تنبيهات القراءة الحالية"})).toBeTruthy();
+    expect(lifecycle().getByText("حالة المتابعة")).toBeTruthy();
+    expect(lifecycle().queryByText("آخر قراءة ناجحة")).toBeNull();
+    expect(lifecycle().getAllByText(hasRows ? "1" : "0").length).toBeGreaterThan(0);
+    if (hasRows) expect(alerts().getByRole("link",{name:/BTCUSDT/})).toBeTruthy();
+    else expect(alerts().getByText("لا توجد حالياً سجلات مفتوحة أو معلقة تحتاج متابعة.")).toBeTruthy();
+  });
+
+  const pauseNotice = /قراءة التوصيات المتتبعة متوقفة مؤقتاً/;
+  it.each([
+    ["paused", false, {fetchStatus:"paused"}, pauseNotice, pauseNotice],
+    ["paused", true, {fetchStatus:"paused"}, pauseNotice, pauseNotice],
+    ["failed", false, {fetchStatus:"idle",isError:true}, /تعذر تحميل حالات المتداول الآن/, /تنبيهات القراءة غير متاحة/],
+    ["failed", true, {fetchStatus:"idle",isError:true}, /تعذر تحميل حالات المتداول الآن/, /تنبيهات القراءة غير متاحة/],
+    ["first load", false, {fetchStatus:"fetching",isFetching:true,data:undefined}, /جارٍ تحميل/, /جارٍ تحميل/],
+  ] as const)("never calls tracked alerts current when %s (retained rows: %s)", (_stateName, hasRows, state, lifecycleNotice, alertsNotice) => {
+    const prior = hasRows ? recommendationsState.data : {items:[]};
+    recommendationsState = {data:prior,...state};
+    render(<Workspace/>);
+    const lifecycle = within(screen.getByRole("heading",{name:/حالات سجلاتك/}).closest("article")!);
+    const alerts = within(document.getElementById("workspace-read-alerts")!.closest("article")!);
+    expect(alerts.getByRole("heading").textContent).not.toContain("الحالية");
+    expect(alerts.getByRole("heading",{name:"تنبيهات السجلات المتتبعة"})).toBeTruthy();
+    expect(lifecycle.queryByText(/^[01]$/)).toBeNull();
+    expect(alerts.queryByRole("link",{name:/BTCUSDT/})).toBeNull();
+    expect(alerts.queryByText(/لا توجد حالياً|لم تُظهر آخر قراءة/)).toBeNull();
+    expect(lifecycle.getByText(lifecycleNotice)).toBeTruthy();
+    expect(alerts.getByText(alertsNotice)).toBeTruthy();
+  });
+
   it("opens the existing analyst directory without opening the private export summary", () => {
     render(<Workspace />);
     const directLink = screen.getByRole("link", {name: "ملفات المحللين والمقارنة"});
@@ -507,7 +551,7 @@ describe("Workspace R4.1 live read model", () => {
     recommendationsState = {data:{items:[]}};
     const view=render(<Workspace />);
     const funnel=() => within(screen.getByRole("region", {name:"مراحل دورة حياة السجلات"}));
-    const alerts=() => within(screen.getByRole("article", {name:"تنبيهات القراءة الحالية"}));
+    const alerts=() => within(document.getElementById("workspace-read-alerts")!.closest("article")!);
     expect(funnel().getByText(/لا سجلات في قراءة دورة الحياة الحالية/)).toBeTruthy();
     expect(funnel().queryByText(/0%/)).toBeNull();
     expect(alerts().getByText(/لا توجد حالياً سجلات مفتوحة/)).toBeTruthy();
