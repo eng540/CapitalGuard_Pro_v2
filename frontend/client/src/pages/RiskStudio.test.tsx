@@ -8,7 +8,7 @@ const mutate = vi.fn();
 vi.mock("@/components/DashboardLayout", () => ({ default: ({children}: {children: React.ReactNode}) => <main>{children}</main> }));
 vi.mock("@/lib/trpc", () => ({ trpc: { capitalguard: {
   core: { traderSnapshot: { useQuery: () => snapshot } },
-  riskPlan: { useMutation: () => ({ mutate, ...planner }) },
+  riskPlan: { useMutation: () => ({ mutate, variables:mutate.mock.lastCall?.[0], ...planner }) },
 } } }));
 import RiskStudio from "./RiskStudio";
 const valid = {valid:true, riskAmount:100, quantity:0.2, notional:14000, marginRequired:14000};
@@ -118,4 +118,33 @@ describe("Risk Studio display semantics", () => {
     expect(planRegion().getByRole("alert").textContent).toMatch(/تعذر حساب/);
     expect(planRegion().queryByText(/USDT/)).toBeNull();
   });
+
+  it("hides a valid old calculation immediately after editing its inputs", () => {
+    const view = render(<RiskStudio />);
+    fireEvent.click(screen.getByRole("button", {name:"احسب الخطة"}));
+    planner = {data:valid}; view.rerender(<RiskStudio />);
+    expect(planRegion().getByText("100 USDT")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("وقف الخسارة"), {target:{value:"69000"}});
+    expect(planRegion().queryByText("100 USDT")).toBeNull();
+    expect(planRegion().getByRole("status").textContent).toMatch(/تغيّرت المدخلات/);
+    expect(mutate).toHaveBeenCalledTimes(1);
+  });
+
+  it("withholds a late result and shows the next explicitly calculated matching inputs", () => {
+    const view = render(<RiskStudio />);
+    const calculate = () => screen.getByRole("button", {name:"احسب الخطة"});
+    fireEvent.click(calculate());
+    planner = {isPending:true}; view.rerender(<RiskStudio />);
+    fireEvent.change(screen.getByLabelText("رأس المال"), {target:{value:"20000"}});
+    planner = {data:valid}; view.rerender(<RiskStudio />);
+    expect(planRegion().queryByText("100 USDT")).toBeNull();
+    expect(planRegion().getByRole("status").textContent).toMatch(/تغيّرت المدخلات/);
+    expect(mutate).toHaveBeenCalledTimes(1);
+    fireEvent.click(calculate());
+    planner = {data:{...valid,riskAmount:200,quantity:0.4}}; view.rerender(<RiskStudio />);
+    expect(mutate.mock.lastCall?.[0]).toMatchObject({capital:20000});
+    expect(planRegion().getByText("200 USDT")).toBeTruthy();
+    expect(planRegion().queryByText("100 USDT")).toBeNull();
+  });
+
 });

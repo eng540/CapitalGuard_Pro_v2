@@ -65,12 +65,18 @@ export default function RiskStudio() {
   const planner = trpc.capitalguard.riskPlan.useMutation();
   const snapshot = trpc.capitalguard.core.traderSnapshot.useQuery(undefined, { refetchInterval: POSITION_SNAPSHOT_REFRESH_MS, refetchOnWindowFocus: true });
   const oldPositionSnapshot = useOldPositionSnapshot(snapshot.data?.as_of);
-  const result = planner.data;
+  const input = { capital: Number(capital), riskPercent: Number(risk), riskAmount: riskAmount.trim() ? Number(riskAmount) : undefined,
+    entry: Number(entry), stop: Number(stop), side, leverage: Number(leverage) };
+  const submitted = planner.variables;
+  const matchesDraft = submitted !== undefined && (Object.keys(input) as (keyof typeof input)[])
+    .every(key => Object.is(input[key], submitted[key]));
+  const draftChanged = submitted !== undefined && !matchesDraft;
+  const result = matchesDraft ? planner.data : undefined;
   const invalidResult = result?.valid === true && ![result.riskAmount, result.quantity, result.notional, result.marginRequired].every(Number.isFinite);
   const plan = !planner.isPending && !planner.isError && result?.valid === true && !invalidResult ? result : undefined;
   const invalidDirection = result?.valid === false;
   const positions = !snapshot.isError && snapshot.data?.ok === true ? snapshot.data.portfolio.positions : undefined;
-  const run = () => planner.mutate({ capital: Number(capital), riskPercent: Number(risk), riskAmount: riskAmount.trim() ? Number(riskAmount) : undefined, entry: Number(entry), stop: Number(stop), side, leverage: Number(leverage) });
+  const run = () => planner.mutate(input);
 
   return <DashboardLayout><div dir="rtl" className="mx-auto max-w-[1280px]">
     <div className="mb-8"><p className="mb-2 text-xs font-semibold uppercase tracking-[.2em] text-cyan-300">تخطيط المخاطر</p><h1 className="text-3xl font-semibold">احسب المخاطرة قبل أن تفتح المركز.</h1><p className="mt-2 max-w-3xl text-sm text-muted-foreground">محرك حساب مستقل بمدخلات يدوية؛ لا يعتمد على أسعار المراكز ولا ينفذ صفقة أو يرسل أوامر لأي وسيط. بيانات المراكز الحالية، إن توفرت، تأتي من Core فقط.</p></div>
@@ -78,7 +84,8 @@ export default function RiskStudio() {
       <section className="rounded-3xl border border-white/8 bg-card/70 p-6"><SectionTitle title="مدخلات الخطة"/><div className="grid gap-4 sm:grid-cols-2"><Field label="رأس المال" value={capital} onChange={setCapital}/><Field label="نسبة المخاطرة (%) عند عدم تحديد مبلغ" value={risk} onChange={setRisk}/><Field label="مبلغ المخاطرة المباشر" value={riskAmount} onChange={setRiskAmount}/><Field label="سعر الدخول" value={entry} onChange={setEntry}/><Field label="وقف الخسارة" value={stop} onChange={setStop}/><Field label="الرافعة" value={leverage} onChange={setLeverage}/><div className="space-y-2"><Label htmlFor="risk-direction">الاتجاه</Label><Select value={side} onValueChange={(value: "long" | "short") => setSide(value)}><SelectTrigger id="risk-direction" className="border-white/10 bg-white/[.03]"><SelectValue/></SelectTrigger><SelectContent><SelectItem value="long">شراء (صعود)</SelectItem><SelectItem value="short">بيع (هبوط)</SelectItem></SelectContent></Select></div></div><Button onClick={run} disabled={planner.isPending} className="mt-6 w-full bg-cyan-400 text-slate-950 hover:bg-cyan-300"><Calculator className="ml-2 h-4 w-4"/>{planner.isPending ? "جاري الحساب" : "احسب الخطة"}</Button></section>
       <section className="rounded-3xl border border-white/8 bg-card/70 p-6" aria-labelledby="risk-plan-title">
         <div id="risk-plan-title"><SectionTitle eyebrow="حساب افتراضي" title="خطة حجم المركز"/></div>
-        {planner.isPending ? <WorkspaceReadState className="mt-4" state="loading" message="جارٍ حساب الخطة…" />
+        {draftChanged ? <WorkspaceReadState className="mt-4" state="empty" message="تغيّرت المدخلات. أعد الحساب لعرض خطة تطابقها." />
+          : planner.isPending ? <WorkspaceReadState className="mt-4" state="loading" message="جارٍ حساب الخطة…" />
           : planner.isError || invalidResult ? <WorkspaceReadState className="mt-4" state="failure" message="تعذر حساب خطة حجم المركز. راجع المدخلات ثم أعد الحساب." />
           : invalidDirection ? <WorkspaceReadState className="mt-4" state="failure" message="اتجاه وقف الخسارة لا يناسب اتجاه الصفقة. صحّح سعر الوقف ثم أعد الحساب." />
           : plan ? <>
