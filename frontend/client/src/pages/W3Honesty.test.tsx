@@ -5,6 +5,7 @@ import { StatusPill } from "@/components/finance-ui";
 import ErrorBoundary from "@/components/ErrorBoundary";
 import NotFound from "./NotFound";
 import Home from "./Home";
+import { TelegramLaunchGate } from "@/components/TmaBridge";
 
 // the vitest JSX transform in this repo is classic: components that do not import React need it global
 (globalThis as unknown as { React: typeof React }).React = React;
@@ -57,7 +58,7 @@ describe("W3 honest surfaces", () => {
   });
 
   it("the landing removes illustrative figures and links the public evidence pages without relabeling private tools", () => {
-    render(<Home />);
+    render(<TelegramLaunchGate.Provider value={{ state: "verified", actor: "telegram:101" }}><Home /></TelegramLaunchGate.Provider>);
     expect(screen.queryByText(/24,860|AN-000001\/R-000012|LIVE REVIEW|Live Signals|Review Queue/)).toBeNull();
     expect(screen.getByRole("link", {name: "اقرأ المنهجية دون تسجيل"}).getAttribute("href")).toBe("/methodology");
     expect(screen.getByRole("link", {name: "تحقق من بصمة ملف"}).getAttribute("href")).toBe("/archive/verify");
