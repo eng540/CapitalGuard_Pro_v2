@@ -418,6 +418,41 @@ describe("UserTrade close surface", () => {
     expect(partialMutate).not.toHaveBeenCalled();
   });
 
+  it("blocks first partial confirmation when a matching refresh makes its requested size invalid", () => {
+    const view = render(<Recommendations />);
+    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    const field = screen.getByLabelText("نسبة الإغلاق الجزئي") as HTMLInputElement;
+    fireEvent.change(field, {target:{value:"25"}});
+    fireEvent.click(screen.getByText("طلب إغلاق جزئي"));
+    expect(screen.getByRole("button", {name:"تأكيد الإغلاق الجزئي"}).matches(":disabled")).toBe(false);
+    detailState = {...detailState, data: {item:{...activeItem,open_size_percent:20}}};
+    view.rerender(<Recommendations />);
+    const confirm = screen.getByRole("button", {name:"تأكيد الإغلاق الجزئي"});
+    fireEvent.click(confirm);
+    expect(partialMutate).not.toHaveBeenCalled();
+    expect(confirm.matches(":disabled")).toBe(true);
+    expect(screen.getByText(/تغيّر الحجم المتبقي\. راجع النسبة/)).toBeTruthy();
+    expect(screen.queryByText(/تأكيد مطلوب: سيغلق Core نسبة 25%/)).toBeNull();
+    expect(field.value).toBe("25");
+    fireEvent.change(field, {target:{value:"10"}});
+    fireEvent.click(screen.getByText("طلب إغلاق جزئي"));
+    fireEvent.click(screen.getByRole("button", {name:"تأكيد الإغلاق الجزئي"}));
+    expect(partialMutate.mock.calls).toEqual([[{publicRef:activeItem.public_ref,closePercent:10,idempotencyKey:"close-command-key-0001"}]]);
+  });
+
+  it("keeps the exact retry key for an already submitted partial confirmation after size falls", () => {
+    const view = render(<Recommendations />);
+    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    fireEvent.change(screen.getByLabelText("نسبة الإغلاق الجزئي"), {target:{value:"25"}});
+    fireEvent.click(screen.getByText("طلب إغلاق جزئي"));
+    fireEvent.click(screen.getByRole("button", {name:"تأكيد الإغلاق الجزئي"}));
+    detailState = {...detailState, data: {item:{...activeItem,open_size_percent:20}}};
+    view.rerender(<Recommendations />);
+    fireEvent.click(screen.getByRole("button", {name:"تأكيد الإغلاق الجزئي"}));
+    const exact = {publicRef:activeItem.public_ref,closePercent:25,idempotencyKey:"close-command-key-0001"};
+    expect(partialMutate.mock.calls).toEqual([[exact],[exact]]);
+  });
+
   it("requires explicit confirmation before moving an activated trade stop to Core-held breakeven", () => {
     Object.defineProperty(globalThis, "crypto", { configurable: true, value: { randomUUID: () => "breakeven-command-01" } });
     render(<Recommendations />);
