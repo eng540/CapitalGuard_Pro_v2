@@ -4,6 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 let batchesState: Record<string, unknown>;
 let operationsState: Record<string, unknown>;
+let inspectorDetail: Record<string, unknown> = {};
+let inspectorReport: Record<string, unknown> = {};
 const noopMutation = { isPending: false, mutate: vi.fn() };
 let replayMutation = vi.fn();
 let previewState: Record<string, unknown> = {};
@@ -15,7 +17,7 @@ vi.mock("@/components/DashboardLayout", () => ({ default: ({ children }: { child
 vi.mock("@/components/finance-ui", () => ({ KpiCard: ({ label, value }: { label: string; value: string }) => <div>{label}: {value}</div>, PreviewNotice: () => <div>Preview</div>, SectionTitle: ({ title }: { title: string }) => <h2>{title}</h2>, StatusPill: ({ value }: { value: string }) => <span>{value}</span> }));
 vi.mock("@/components/ui/button", () => ({ buttonVariants: () => "", Button: ({ children, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement>) => <button {...props}>{children}</button> }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn() } }));
-vi.mock("@/lib/trpc", () => ({ trpc: { capitalguard: { historicalIntakeDetail: { useQuery: () => ({ isLoading: false, isError: false, data: undefined, refetch: vi.fn() }) }, historicalIntakeReport: { useQuery: () => ({ isLoading: false, isError: false, data: undefined, refetch: vi.fn() }) }, admin: { overview: { useQuery: () => ({ data: { users: 0, channels: 0, pendingReviews: 0 } }) }, historicalReviewBatches: { useQuery: () => batchesState }, operationsFeed: { useQuery: () => operationsState }, r5Readiness: { useQuery: () => stableQuery }, historicalTrustQuality: { useQuery: () => stableQuery }, historicalTrustReadiness: { useQuery: () => stableQuery }, previewHistoricalBatchReview: { useQuery: (input: {batchId: number; page: number}, options: {enabled: boolean}) => previewRead(input, options) }, reviewHistoricalBatch: { useMutation: () => noopMutation }, ingestHistoricalEvidence: { useMutation: () => noopMutation }, replayReviewedBatchFromBinance: { useMutation: () => ({ isPending: false, mutate: replayMutation }) } } } } }));
+vi.mock("@/lib/trpc", () => ({ trpc: { capitalguard: { historicalIntakeDetail: { useQuery: () => inspectorDetail }, historicalIntakeReport: { useQuery: () => inspectorReport }, retryHistoricalReplay: { useMutation: () => noopMutation }, admin: { overview: { useQuery: () => ({ data: { users: 0, channels: 0, pendingReviews: 0 } }) }, historicalReviewBatches: { useQuery: () => batchesState }, operationsFeed: { useQuery: () => operationsState }, r5Readiness: { useQuery: () => stableQuery }, historicalTrustQuality: { useQuery: () => stableQuery }, historicalTrustReadiness: { useQuery: () => stableQuery }, previewHistoricalBatchReview: { useQuery: (input: {batchId: number; page: number}, options: {enabled: boolean}) => previewRead(input, options) }, reviewHistoricalBatch: { useMutation: () => noopMutation }, ingestHistoricalEvidence: { useMutation: () => noopMutation }, replayReviewedBatchFromBinance: { useMutation: () => ({ isPending: false, mutate: replayMutation }) } } } } }));
 
 import Admin from "./Admin";
 
@@ -144,6 +146,7 @@ describe("Admin R4.1 Core read model", () => {
 
 
 describe("Historical Inspector interaction", () => {
+  afterEach(() => { cleanup(); inspectorDetail = {}; inspectorReport = {}; });
   it("opens the inspector and gives visible feedback when clicked", () => {
     batchesState = {
       isLoading: false,
@@ -168,5 +171,36 @@ describe("Historical Inspector interaction", () => {
     expect(screen.getByRole("button", { name: "النتائج مفتوحة أدناه" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "ما الذي استخرجه النظام؟" })).toBeTruthy();
     expect(screen.getByText("تعذر تحميل تفاصيل هذه الدفعة من Core. لم تُعرض بيانات بديلة.")).toBeTruthy();
+  });
+
+  it("keeps the owner inspector bound to the selected batch and retries only the unavailable read", () => {
+    const batch = {id:71,ref:"OWNER-EXACT-71",status:"REPLAYED",source_kind:"FORWARD",total_records:1,accepted_records:1,rejected_records:0,processed_count:1,changed_count:0,result_status:"NO_CHANGE",items:[]};
+    const detailRefetch = vi.fn(), reportRefetch = vi.fn();
+    batchesState = {isSuccess:true,data:[batch]};
+    inspectorDetail = {data:{batch:{...batch,ref:"OWNER-WRONG-71"}}, refetch:detailRefetch};
+    inspectorReport = {data:{report:{batch_id:72,batch_ref:batch.ref,counts:{evidence_records:99},next_action:"REPLAY_REVIEW"}}, refetch:reportRefetch};
+    const view = render(<Admin/>);
+    fireEvent.click(screen.getByRole("button", {name:"استعراض الاستخراج"}));
+    const inspector = within(screen.getByRole("heading", {name:"ما الذي استخرجه النظام؟"}).closest("section")!);
+    expect(inspector.queryByText("OWNER-WRONG-71")).toBeNull();
+    fireEvent.click(inspector.getByRole("button", {name:"إعادة القراءة"}));
+    expect(detailRefetch).toHaveBeenCalledWith({cancelRefetch:false});
+    expect(reportRefetch).not.toHaveBeenCalled();
+    inspectorDetail = {data:{batch},refetch:detailRefetch};
+    view.rerender(<Admin/>);
+    expect(inspector.getByText(batch.ref)).toBeTruthy();
+    expect(inspector.queryByText("سجلات الأدلة: 99")).toBeNull();
+    fireEvent.click(inspector.getByRole("button", {name:"إعادة القراءة"}));
+    expect(reportRefetch).toHaveBeenCalledWith({cancelRefetch:false});
+    expect(detailRefetch).toHaveBeenCalledOnce();
+    inspectorReport = {...inspectorReport,data:{report:{batch_id:71,batch_ref:"OWNER-WRONG-71",counts:{evidence_records:99},next_action:"REPLAY_REVIEW"}}};
+    view.rerender(<Admin/>);
+    expect(inspector.queryByText("سجلات الأدلة: 99")).toBeNull();
+    inspectorReport = {...inspectorReport,data:{report:{batch_id:71,batch_ref:batch.ref,counts:{evidence_records:2},next_action:"REPLAY_REVIEW"}}};
+    view.rerender(<Admin/>);
+    expect(inspector.getByText("سجلات الأدلة: 2")).toBeTruthy();
+    expect(noopMutation.mutate).not.toHaveBeenCalled();
+    expect(replayMutation).not.toHaveBeenCalled();
+
   });
 });
