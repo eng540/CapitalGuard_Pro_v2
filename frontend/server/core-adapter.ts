@@ -150,6 +150,7 @@ export type CoreAnalystPublicationStatus = {
     delivered_count: number;
     retrying_count: number;
     failed_count: number;
+    link_evidence?: { matched: Array<{ channel_id: string; message_id: string }>; conflicting_channel_ids: string[] };
     channels: Array<{ channel_id: number; channel_title: string; state: "QUEUED" | "PUBLISHING" | "DELIVERED" | "RETRYING" | "FAILED"; attempts: number; next_attempt_at: string | null; sent_at: string | null; failure_code: "RETRY_SCHEDULED" | "DELIVERY_FAILED" | null }>;
   };
 };
@@ -345,11 +346,11 @@ export async function coreGetAnalystPublicationChannels(actorTelegramId: number,
   return (result as { items: CoreAnalystPublicationChannel[] }).items;
 }
 
-export async function coreGetAnalystRecommendationPublication(actorTelegramId: number, publicRef: string, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CoreAnalystPublicationStatus> {
+export async function coreGetAnalystRecommendationPublication(actorTelegramId: number, publicRef: string, fetchImpl: typeof fetch = fetch, env = process.env, includeLinkEvidence = false): Promise<CoreAnalystPublicationStatus> {
   if (!Number.isSafeInteger(actorTelegramId) || actorTelegramId <= 0) throw new Error("CAPITALGUARD_TMA_TELEGRAM_ID_REQUIRED");
   const normalizedRef = publicRef.trim();
   if (!normalizedRef || normalizedRef.length > 80) throw new Error("CAPITALGUARD_PUBLIC_REF_REQUIRED");
-  const result = await coreReadOnlyFetch(query(`/api/webapp/recommendations/${encodeURIComponent(normalizedRef)}/publication`, { actor_telegram_id: String(actorTelegramId) }), {}, fetchImpl, env);
+  const result = await coreReadOnlyFetch(query(`/api/webapp/recommendations/${encodeURIComponent(normalizedRef)}/publication`, { actor_telegram_id: String(actorTelegramId), ...(includeLinkEvidence ? {include_link_evidence:"true"} : {}) }), {}, fetchImpl, env);
   if (!result || typeof result !== "object" || (result as { ok?: unknown }).ok !== true || (result as { public_ref?: unknown }).public_ref !== normalizedRef || !(result as { publication?: unknown }).publication) {
     throw new Error("CAPITALGUARD_CORE_ANALYST_PUBLICATION_INVALID");
   }

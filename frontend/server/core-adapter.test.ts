@@ -1,7 +1,23 @@
 import { describe, expect, it, vi } from "vitest";
-import { coreCloseUserTrade, coreConfirmAnalystRecommendation, coreCorrectHistoricalItem, coreCreateHistoricalIntake, coreGetAnalystAssets, coreGetAnalysts, coreGetHistoricalTrustReadiness, coreGetSignalDiscovery, coreGetOperationsFeed, coreGetPrice, coreGetR5Readiness, coreGetTraderHistorical, coreGetTraderReadModel, coreGetTraderRecommendationDetail, coreGetTraderRecommendations, coreMoveUserTradeStopToBreakeven, corePartialCloseUserTrade, corePreviewAnalystRecommendation, coreReadOnlyFetch, coreReplayReviewedBatchFromBinance, coreReviewHistoricalBatch, coreUpdatePendingUserTradeEntry, coreVerifyTelegramInitData, getCoreConfig, HISTORICAL_INTAKE_KEY_REQUIRED, probeCoreHealth } from "./core-adapter";
+import { coreCloseUserTrade, coreConfirmAnalystRecommendation, coreCorrectHistoricalItem, coreCreateHistoricalIntake, coreGetAnalystAssets, coreGetAnalystRecommendationPublication, coreGetAnalysts, coreGetHistoricalTrustReadiness, coreGetSignalDiscovery, coreGetOperationsFeed, coreGetPrice, coreGetR5Readiness, coreGetTraderHistorical, coreGetTraderReadModel, coreGetTraderRecommendationDetail, coreGetTraderRecommendations, coreMoveUserTradeStopToBreakeven, corePartialCloseUserTrade, corePreviewAnalystRecommendation, coreReadOnlyFetch, coreReplayReviewedBatchFromBinance, coreReviewHistoricalBatch, coreUpdatePendingUserTradeEntry, coreVerifyTelegramInitData, getCoreConfig, HISTORICAL_INTAKE_KEY_REQUIRED, probeCoreHealth } from "./core-adapter";
 
 describe("CapitalGuard Core adapter", () => {
+  it("opts in to saved link evidence on the existing actor-owned publication GET only", async () => {
+    const response = {ok:true, public_ref:"REC-42", publication:{link_evidence:{matched:[],conflicting_channel_ids:[]}}};
+    const mock = vi.fn(async (_url: string, _init?: RequestInit) => Response.json(response));
+    const env = {CAPITALGUARD_CORE_BASE_URL:"https://core.example",CAPITALGUARD_CORE_API_KEY:"fixture-only"};
+    await coreGetAnalystRecommendationPublication(71, "REC-42", mock as typeof fetch, env);
+    await coreGetAnalystRecommendationPublication(71, "REC-42", mock as typeof fetch, env, true);
+    expect(mock.mock.calls.map(([url]) => new URL(url).searchParams.toString())).toEqual([
+      "actor_telegram_id=71", "actor_telegram_id=71&include_link_evidence=true",
+    ]);
+    for (const [url, init] of mock.mock.calls) {
+      expect(new URL(url).pathname).toBe("/api/webapp/recommendations/REC-42/publication");
+      expect(init?.method ?? "GET").toBe("GET");
+      expect(init?.body).toBeUndefined();
+    }
+  });
+
   it("rejects a missing or insecure Core configuration", () => {
     expect(() => getCoreConfig({})).toThrow("CAPITALGUARD_CORE_NOT_CONFIGURED");
     expect(() => getCoreConfig({ CAPITALGUARD_CORE_BASE_URL: "http://core.local", CAPITALGUARD_CORE_API_KEY: "safe-key" })).toThrow("CAPITALGUARD_CORE_URL_MUST_USE_HTTPS");

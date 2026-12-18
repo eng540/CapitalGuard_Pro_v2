@@ -52,7 +52,7 @@ from capitalguard.application.services.web_command_service import WebCommandErro
 from capitalguard.interfaces.telegram.helpers import _to_decimal
 from capitalguard.domain.entities import UserType
 from capitalguard.domain.financial_metrics import price_return_pct, effective_entry
-from capitalguard.infrastructure.db.models import AnalystProfile, Channel, HistoricalImportBatch, HistoricalSignalEvent, PublicationDelivery, Recommendation, RecommendationEvent, RecommendationStatusEnum, User, UserTrade, WebCommandAudit
+from capitalguard.infrastructure.db.models import AnalystProfile, Channel, HistoricalImportBatch, HistoricalSignalEvent, PublicationDelivery, PublishedMessage, Recommendation, RecommendationEvent, RecommendationStatusEnum, User, UserTrade, WebCommandAudit
 from capitalguard.infrastructure.market.symbol_catalog import SymbolCatalog
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
@@ -605,7 +605,8 @@ async def get_analyst_recommendation_assets(market: str, request: Request):
 
 @router.get("/recommendations/{public_ref:path}/publication")
 @workspace_db_read
-def get_analyst_recommendation_publication(public_ref: str, actor_telegram_id: int, request: Request):
+def get_analyst_recommendation_publication(public_ref: str, actor_telegram_id: int, request: Request,
+                                          include_link_evidence: bool = False):
     """Return Core-owned, analyst-scoped Outbox delivery state without promising Telegram delivery early."""
     require_core_service_key(request.headers.get("authorization"))
     if actor_telegram_id <= 0:
@@ -628,6 +629,29 @@ def get_analyst_recommendation_publication(public_ref: str, actor_telegram_id: i
             )
             .order_by(PublicationDelivery.telegram_channel_id.asc())
         ).scalars().all()
+        link_evidence = None
+        if include_link_evidence:
+            saved_by_channel = {}
+            for channel_id, message_id in session.execute(
+                select(PublishedMessage.telegram_channel_id, PublishedMessage.telegram_message_id)
+                .where(PublishedMessage.recommendation_id == recommendation.id)
+            ):
+                saved_by_channel.setdefault(channel_id, set()).add(message_id)
+            sent_by_channel = {}
+            for delivery in deliveries:
+                if delivery.status == "SENT" and delivery.sent_at and (delivery.telegram_message_id or 0) > 0:
+                    sent_by_channel.setdefault(delivery.telegram_channel_id, set()).add(delivery.telegram_message_id)
+            matched = []
+            conflicts = []
+            for channel_id, sent_ids in sorted(sent_by_channel.items()):
+                saved_ids = saved_by_channel.get(channel_id)
+                if not saved_ids:
+                    continue
+                if len(sent_ids) == 1 and sent_ids == saved_ids:
+                    matched.append({"channel_id": str(channel_id), "message_id": str(next(iter(sent_ids)))})
+                else:
+                    conflicts.append(str(channel_id))
+            link_evidence = {"matched": matched, "conflicting_channel_ids": conflicts}
         channel_titles = {
             channel.telegram_channel_id: channel.title or channel.username or str(channel.telegram_channel_id)
             for channel in session.execute(
@@ -677,6 +701,7 @@ def get_analyst_recommendation_publication(public_ref: str, actor_telegram_id: i
                 "retrying_count": sum(item["state"] == "RETRYING" for item in items),
                 "failed_count": sum(item["state"] == "FAILED" for item in items),
                 "channels": items,
+                **({"link_evidence": link_evidence} if include_link_evidence else {}),
             },
         }
 

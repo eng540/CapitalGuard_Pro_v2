@@ -1,11 +1,21 @@
-import React, { useState, type FormEvent } from "react";
+import React, { useRef, useState, type FormEvent } from "react";
 import { channelAuditCopy as copy } from "@shared/arabic-user-copy.generated";
-import { inspectTelegramAuditLink, type TelegramAuditLink } from "@/lib/telegram-audit-link";
+import { inspectTelegramAuditLink, telegramPostIDs, type TelegramAuditLink } from "@/lib/telegram-audit-link";
 import { Button } from "@/components/ui/button";
+import type { CoreAnalystPublicationStatus } from "../../../server/core-adapter";
 
-export function ChannelAuditLinkCheck({ sourceUri, onUseAsSource }: { sourceUri: string; onUseAsSource: (uri: string) => void }) {
+export function ChannelAuditLinkCheck({ sourceUri, onUseAsSource, onReadDelivery }: {
+  sourceUri: string;
+  onUseAsSource: (uri: string) => void;
+  onReadDelivery: (publicRef: string) => Promise<CoreAnalystPublicationStatus>;
+}) {
   const [value, setValue] = useState("");
   const [result, setResult] = useState<TelegramAuditLink | null>(null);
+  const [post, setPost] = useState<ReturnType<typeof telegramPostIDs>>(null);
+  const [reference, setReference] = useState("");
+  const [audit, setAudit] = useState<keyof typeof copy.deliveryAuditStates | "pending" | null>(null);
+  const request = useRef(0);
+  const resetAudit = () => { request.current++; setAudit(null); };
   const supported = result?.kind === "public-profile" || result?.kind === "public-post";
   const sourceAdded = supported && result.uri === sourceUri;
   const feedback = result?.kind === "invalid" ? copy.invalidLink : result?.kind === "private" ? copy.privateLink : null;
@@ -13,9 +23,43 @@ export function ChannelAuditLinkCheck({ sourceUri, onUseAsSource }: { sourceUri:
   const check = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const inspected = inspectTelegramAuditLink(value);
+    resetAudit();
     setResult(inspected);
+    setPost(inspected.kind === "private" ? telegramPostIDs(value) : null);
     // Do not transfer invite tokens or private post identifiers into the intake form.
     if (inspected.kind === "private") setValue("");
+  };
+
+  const auditDelivery = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const publicRef = reference.trim();
+    const attempt = ++request.current;
+    if (!post || !publicRef) {
+      setAudit("syntaxOnly");
+      return;
+    }
+    if (!/^REC-[a-z0-9-]{1,75}$/i.test(publicRef)) {
+      setReference("");
+      setAudit("syntaxOnly");
+      return;
+    }
+    setAudit("pending");
+    try {
+      const read = await onReadDelivery(publicRef);
+      if (attempt !== request.current) return;
+      const evidence = read?.publication?.link_evidence;
+      if (read?.public_ref !== publicRef || !Array.isArray(evidence?.matched) || !Array.isArray(evidence?.conflicting_channel_ids)) {
+        setAudit("unavailable");
+      } else if (evidence.conflicting_channel_ids.includes(post.channel_id)) {
+        setAudit("mismatch");
+      } else if (evidence.matched.some(row => row.channel_id === post.channel_id && row.message_id === post.message_id)) {
+        setAudit("verified");
+      } else {
+        setAudit(evidence.matched.length ? "mismatch" : "syntaxOnly");
+      }
+    } catch {
+      if (attempt === request.current) setAudit("unavailable");
+    }
   };
 
   return (
@@ -36,7 +80,7 @@ export function ChannelAuditLinkCheck({ sourceUri, onUseAsSource }: { sourceUri:
             maxLength={250}
             placeholder="https://t.me/…"
             value={value}
-            onChange={event => { setValue(event.target.value); setResult(null); }}
+            onChange={event => { setValue(event.target.value); setResult(null); setPost(null); resetAudit(); }}
             className="mt-2 w-full rounded-xl border border-white/10 bg-slate-950/70 px-3 py-2 text-sm text-foreground"
           />
         </label>
@@ -56,6 +100,20 @@ export function ChannelAuditLinkCheck({ sourceUri, onUseAsSource }: { sourceUri:
         </>}
         {sourceAdded && <p className="text-cyan-200">{copy.sourceAdded}</p>}
       </div>
+      {result && result.kind !== "invalid" && <div className="mt-4 border-t border-white/10 pt-3 text-sm">
+        {post ? <form onSubmit={auditDelivery} className="flex flex-col gap-2 sm:flex-row sm:items-end">
+          <label className="min-w-0 flex-1 text-muted-foreground">{copy.deliveryAuditLabel}
+            <input value={reference} onChange={event => { setReference(event.target.value); resetAudit(); }}
+              dir="ltr" autoComplete="off" maxLength={80} className="mt-2 w-full rounded-xl border border-white/10 bg-slate-950/70 px-3 py-2 text-foreground" />
+          </label>
+          <Button type="submit" size="sm" variant="outline" disabled={audit === "pending"}>{copy.deliveryAuditAction}</Button>
+        </form> : <p className="text-muted-foreground">{copy.deliveryAuditPublic}</p>}
+        <p role="status" className="mt-2">
+          {audit === "pending" ? copy.deliveryAuditPending : copy.deliveryAuditStates[audit ?? "syntaxOnly"]}
+        </p>
+        {post && !reference.trim() && <p className="text-muted-foreground">{copy.deliveryAuditReferenceNeeded}</p>}
+        <p className="mt-1 text-muted-foreground">{copy.deliveryAuditLimit}</p>
+      </div>}
       {supported && <Button type="button" size="sm" variant="secondary" className="mt-3" onClick={() => onUseAsSource(result.uri)}>
         {copy.useAsSource}
       </Button>}

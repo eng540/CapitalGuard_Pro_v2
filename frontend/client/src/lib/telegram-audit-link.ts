@@ -39,3 +39,9 @@ export function inspectTelegramAuditLink(raw: string): TelegramAuditLink {
   if (path.length === 2 && postShape.test(path[1])) return { kind: "public-post", uri: `${profileUri}/${path[1]}` };
   return { kind: "invalid" };
 }
+
+// Only a numeric post path names the stored IDs directly. Never resolve a handle or retain an invite token.
+export function telegramPostIDs(raw: string) {
+  const match = /^(?:https:\/\/)?t\.me\/c\/([1-9][0-9]{0,15})\/([1-9][0-9]{0,18})\/?$/i.exec(raw.trim());
+  return match ? { channel_id: `-100${match[1]}`, message_id: match[2] } : null;
+}
