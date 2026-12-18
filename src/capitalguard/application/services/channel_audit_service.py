@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 import logging
 import os
 
-from sqlalchemy import or_, select, text
+from sqlalchemy import String, literal_column, or_, select, text
 
 from capitalguard.infrastructure.db.models import (
     HistoricalForwardReceipt, HistoricalImportBatch, HistoricalMessageRevision,
@@ -19,7 +20,7 @@ from .channel_audit_public_reader import PublicChannelSnapshot, read_public_chan
 from .channel_audit_scope import (
     AuditItemState, MAX_PUBLIC_PAGES, MAX_PUBLIC_POSTS, MIN_FULL_REPLAYS, MIN_REPLAY_COVERAGE_PERCENT,
     PUBLIC_PREVIEW_POLICY, PUBLIC_PREVIEW_SOURCE,
-    PublicChannelSource, summarize_audit_sample,
+    PublicChannelSource, channel_audit_enabled, summarize_audit_sample,
 )
 from .historical_ai_routing import AI_PARSED, NO_LOCAL, PROVIDER_FAILURE, make_http_ai_call
 from .historical_ai_shadow import gate_ai_decision, live_record, make_ai_first_call, read_verified_historical_text
@@ -136,11 +137,64 @@ def list_unreleased_public_audits(session):
                 query.add_columns(phase).order_by(HistoricalImportBatch.created_at, HistoricalImportBatch.id))]
 
 
+def _lock_public_audit_capacity(session):
+    if not session.scalar(text("SELECT pg_try_advisory_xact_lock(1769402119)")):
+        raise ChannelAuditBusy("CHANNEL_AUDIT_BUSY")
+
+
+class ChannelAuditReconciliationRefused(ValueError):
+    pass
+
+
+def inspect_public_audit_reconciliation(session, *, batch_id: int, lock: bool = False):
+    """Return an exact PostgreSQL row version, never a worker liveness verdict."""
+    if session.get_bind().dialect.name != "postgresql":
+        raise ChannelAuditReconciliationRefused("POSTGRESQL_REQUIRED")
+    query = select(HistoricalImportBatch, literal_column("historical_import_batches.xmin").cast(String)).where(
+        HistoricalImportBatch.id == batch_id, HistoricalImportBatch.source_kind == PUBLIC_PREVIEW_SOURCE,
+    ).execution_options(populate_existing=True)
+    if lock:
+        query = query.with_for_update(nowait=True)
+    row = session.execute(query).one_or_none()
+    if row is None:
+        raise ChannelAuditReconciliationRefused("PUBLIC_PREVIEW_RESERVATION_NOT_FOUND")
+    batch, version = row
+    metadata = batch.metadata_json if batch.metadata_json is not None else {}
+    if not isinstance(metadata, dict) or (metadata.get("channel_audit") is not None
+                                          and not isinstance(metadata["channel_audit"], dict)):
+        raise ChannelAuditReconciliationRefused("UNSUPPORTED_RESERVATION_METADATA")
+    phase = _meta(batch).get("phase")
+    token = hashlib.sha256(f"{batch.batch_ref}:{version}".encode()).hexdigest()
+    return batch, {"batch_id": batch.id, "phase": phase, "created_at": _iso(batch.created_at),
+                   "retains_slot": phase not in _TERMINAL, "apply_token": token}
+
+
+def reconcile_stopped_public_audit(session, *, batch_id: int, token: str,
+                                   workers_verified_stopped: bool, stop_evidence: str):
+    """Operator attests verified runtime quiescence; a token or elapsed time alone cannot authorize release."""
+    if channel_audit_enabled():
+        raise ChannelAuditReconciliationRefused("AUDIT_FLAG_MUST_BE_OFF")
+    if not workers_verified_stopped or not stop_evidence:
+        raise ChannelAuditReconciliationRefused("VERIFIED_RUNTIME_STOP_EVIDENCE_REQUIRED")
+    if session.get_bind().dialect.name != "postgresql":
+        raise ChannelAuditReconciliationRefused("POSTGRESQL_REQUIRED")
+    _lock_public_audit_capacity(session)
+    batch, plan = inspect_public_audit_reconciliation(session, batch_id=batch_id, lock=True)
+    if not plan["retains_slot"]:
+        raise ChannelAuditReconciliationRefused("RESERVATION_ALREADY_TERMINAL")
+    if plan["apply_token"] != token:
+        raise ChannelAuditReconciliationRefused("RESERVATION_CHANGED_REVIEW_AGAIN")
+    _set_meta(batch, phase="INTERRUPTED", failure="OPERATOR_VERIFIED_WORKER_STOP", operator_reconciliation={
+        "at": _iso(_now()), "stop_evidence": stop_evidence, "previous_phase": plan["phase"],
+    })
+    session.flush()
+    return {"batch_id": batch_id, "previous_phase": plan["phase"], "phase": "INTERRUPTED", "retains_slot": False}
+
+
 def reserve_public_audit(session, *, actor_id: int, source: PublicChannelSource):
     now = _now()
     if session.get_bind().dialect.name == "postgresql":
-        if not session.scalar(text("SELECT pg_try_advisory_xact_lock(1769402119)")):
-            raise ChannelAuditBusy("CHANNEL_AUDIT_BUSY")
+        _lock_public_audit_capacity(session)
     session.scalar(select(User.id).where(User.id == actor_id).with_for_update())
     # The durable phase, not the age of a reservation, owns a slot. A worker
     # may still be inside a market read or a thread after the processing budget.
