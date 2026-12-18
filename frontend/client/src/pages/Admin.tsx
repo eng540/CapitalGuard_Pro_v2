@@ -1,4 +1,5 @@
 import AnalystAssignment from "@/components/AnalystAssignment";
+import { WorkspaceReadState } from "@/components/WorkspaceReadState";
 import DashboardLayout from "@/components/DashboardLayout";
 import React from "react";
 import { KpiCard, PreviewNotice, SectionTitle, StatusPill } from "@/components/finance-ui";
@@ -68,7 +69,9 @@ export default function Admin() {
   const hasLiveConnection = batches.isSuccess;
   const decisionDetail = trpc.capitalguard.admin.previewHistoricalBatchReview.useQuery({ batchId: decision?.batch.id ?? 1, page: reviewPage }, { enabled: decision?.action === "approve" });
   const reviewBatch = decisionDetail.data;
-  const showPage = decision?.action === "approve" && !decisionDetail.isFetching && !decisionDetail.isError && reviewBatch?.id === decision.batch.id;
+  const reviewReadInFlight = decisionDetail.isFetching || decisionDetail.isLoading;
+  const showPage = decision?.action === "approve" && !reviewReadInFlight && !decisionDetail.isError
+    && reviewBatch?.id === decision.batch.id && reviewBatch.page === reviewPage;
   React.useEffect(() => {
     if (!showPage || !reviewBatch) return;
     setSeen(previous => {
@@ -116,7 +119,8 @@ export default function Admin() {
           </li>)}</ol>
           {reviewBatch.page_count > 1 && <div className="flex items-center justify-between gap-2"><Button type="button" size="sm" variant="outline" disabled={reviewPage === 0} onClick={() => setReviewPage(p => p - 1)}>السابقة</Button><span>صفحة {reviewPage + 1} من {reviewBatch.page_count}</span><Button type="button" size="sm" variant="outline" disabled={reviewPage + 1 >= reviewBatch.page_count} onClick={() => setReviewPage(p => p + 1)}>التالية</Button></div>}
           {!approveReady && <p role="status">{reviewBatch.can_approve ? "افتح كل صفحات هذه اللقطة قبل الاعتماد." : "لا يوجد نطاق اعتماد يمكن التحقق منه لهذه الدفعة."}</p>}
-        </div> : <p role="status" className="text-sm text-amber-200">{decisionDetail.isFetching ? "جارٍ تحميل محتويات الدفعة من Core…" : "تعذر التحقق من محتويات دفعة قابلة للاعتماد. لم يُرسل أي قرار."}</p>)}
+        </div> : reviewReadInFlight ? <WorkspaceReadState state="loading" message="جارٍ تحميل محتويات الدفعة من Core…" />
+          : <WorkspaceReadState state="failure" message="تعذر التحقق من محتويات دفعة قابلة للاعتماد. لم يُرسل أي قرار." onRetry={() => { void decisionDetail.refetch({cancelRefetch: false}); }} />)}
         <AlertDialogFooter><AlertDialogCancel>إلغاء</AlertDialogCancel><AlertDialogAction disabled={decision.action === "approve" && !approveReady} onClick={applyDecision}>تأكيد {decisionLabels[decision.action]}</AlertDialogAction></AlertDialogFooter>
       </AlertDialogContent>}
     </AlertDialog>
