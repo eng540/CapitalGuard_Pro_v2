@@ -142,6 +142,30 @@ describe("Workspace R4.1 live read model", () => {
     expect(screen.queryByText("مراكز مفتوحة: 0 · حسب آخر تحديث")).toBeNull();
   });
 
+  it.each([
+    {isLoading: false, isError: true},
+    {isLoading: false, isError: false, data: {ok:false}},
+    {isLoading: true, isError: false},
+  ])("shows independently read tracked events with an unavailable snapshot (%j)", (snapshot) => {
+    queryState = snapshot;
+    render(<Workspace />);
+    const events = screen.getByRole("heading", {name:/أحدث أحداثك/}).closest("section")!;
+    expect(within(events).getByRole("link", {name:"TRD-LIVE"}).getAttribute("href")).toBe("/recommendations?ref=TRD-LIVE");
+    expect(screen.getByRole("heading", {name:/حالات سجلاتك/})).toBeTruthy();
+    expect(screen.queryByText(/مراكز مفتوحة:|CORE_LIVE|UT-42/)).toBeNull();
+    expect(screen.queryByText("لا توجد مراكز مفتوحة في القراءة الحالية.")).toBeNull();
+  });
+
+  it("does not render cached tracked events or zero assertions when the independent read failed", () => {
+    queryState = {isLoading:false,isError:true};
+    recommendationsState = {...recommendationsState, isError:true};
+    render(<Workspace />);
+    const events = screen.getByRole("heading", {name:/أحدث أحداثك/}).closest("section")!;
+    expect(within(events).getByText("تعذر تحميل حالات المتداول الآن.")).toBeTruthy();
+    expect(within(events).queryByRole("link", {name:"TRD-LIVE"})).toBeNull();
+    expect(within(events).queryByText("لا توجد أحداث متاحة في القراءة الحالية.")).toBeNull();
+  });
+
   it("a failed refresh with cached data is labelled stale, not a silent success", () => {
     queryState = { ...queryState, isError: true };  // react-query keeps the last successful data on a failed refetch
     render(<Workspace />);
