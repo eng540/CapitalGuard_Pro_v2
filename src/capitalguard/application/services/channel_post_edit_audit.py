@@ -144,11 +144,18 @@ def observe_edit(session, outbox, *, channel_id, message_id, timestamp, text):
     if len(matches) != 1:
         log.info("Channel edit diagnostic: UNKNOWN_OR_AMBIGUOUS_POST")
         return "UNKNOWN_POST"
-    delivery = _locked_create(session, matches[0].recommendation_id, channel_id, message_id)
-    if delivery is None:
-        # Legacy saved Telegram IDs may predate the Outbox. Never reconstruct their original text.
+    sent_creates = session.query(PublicationDelivery).filter_by(
+        recommendation_id=matches[0].recommendation_id, telegram_channel_id=channel_id,
+        operation="CREATE", status="SENT",
+    ).order_by(PublicationDelivery.id).limit(2).with_for_update().all()
+    if len(sent_creates) > 1 or (sent_creates and sent_creates[0].telegram_message_id != message_id):
+        log.info("Channel edit diagnostic: AMBIGUOUS_SENT_CREATE")
+        return "AMBIGUOUS_SENT_CREATE"
+    if not sent_creates or sent_creates[0].sent_at is None:
+        # Legacy saved Telegram IDs may lack a dated Outbox receipt. Do not reconstruct text.
         log.info("Channel edit diagnostic: NO_SENT_CREATE_BASELINE")
         return _notify(session, outbox, matches[0], (timestamp, text), {})
+    delivery = sent_creates[0]
     state = _state(delivery)
     processing_update = session.query(PublicationDelivery.id).filter_by(
         recommendation_id=delivery.recommendation_id, telegram_channel_id=channel_id,
