@@ -160,7 +160,13 @@ export default function Historical() {
   const intake = trpc.capitalguard.historicalIntakeDetail.useQuery({ batchId: batchId ?? 1 }, { enabled: batchId !== null, refetchInterval: batchId !== null ? 5_000 : false });
   const intakeReport = trpc.capitalguard.historicalIntakeReport.useQuery({ batchId: batchId ?? 1 }, { enabled: batchId !== null, refetchInterval: batchId !== null ? 5_000 : false });
   const rows = historical.data?.items ?? [];
-  const intakeBatch = intake.isLoading || intake.isError ? undefined : intake.data?.batch;
+  const detail = intake.data?.batch;
+  const intakeBatch = !intake.isLoading && !intake.isError && detail?.id === batchId ? detail : undefined;
+  const report = intakeReport.data?.report;
+  const batchReport = intakeBatch && !intakeReport.isLoading && !intakeReport.isError
+    && report?.batch_id === intakeBatch.id && report.batch_ref === intakeBatch.ref ? report : undefined;
+  const batchReadPending = intake.isLoading || intake.isFetching;
+  const reportReadPending = intakeReport.isLoading || intakeReport.isFetching;
 
   const loadFiles = async (files: FileList | undefined | null) => {
     if (!files?.length) return;
@@ -245,9 +251,13 @@ export default function Historical() {
         <div className="flex flex-wrap items-center gap-3">{recoveredState && <Button type="submit" disabled={createIntake.isPending || (!sourceFiles.length && !rawInput.trim())} className="bg-cyan-400 text-slate-950 hover:bg-cyan-300">{createIntake.isPending ? "جارٍ استقبال الدفعة…" : recoveredState.status === "blocked" ? "أعد المحاولة بنفس البيانات فقط" : "استقبال وتحليل المحتوى"}</Button>}<span className="text-xs text-muted-foreground">يمكن أن تحتوي الدفعة على عنصر واحد أو حتى 5000 عنصر.</span></div>
       </form>
       {batchId !== null ? <Link href={batchesHref} className="mt-5 inline-block text-sm text-cyan-200 underline">العودة إلى دفعاتي الأخيرة</Link> : null}
-      {batchId !== null && intake.isLoading ? <p className="mt-5 rounded-2xl border border-cyan-400/15 bg-cyan-400/[.035] p-4 text-sm text-cyan-100">جارٍ تحميل الدفعة…</p> : null}
-      {batchId !== null && intake.isError ? <p className="mt-5 rounded-2xl border border-rose-400/20 bg-rose-400/[.05] p-4 text-sm text-rose-100">تعذر تحميل هذه الدفعة. ارجع إلى دفعاتك الأخيرة وحاول فتحها مرة أخرى.</p> : null}
-      {intakeBatch ? <IntakeBatchView batch={intakeBatch} report={intakeReport.data?.report} onRefresh={() => { void intake.refetch(); void intakeReport.refetch(); }} /> : null}
+      {batchId !== null && !intakeBatch ? (batchReadPending
+        ? <WorkspaceReadState state="loading" className="mt-5" message="جارٍ تحميل الدفعة…" />
+        : <WorkspaceReadState state="failure" className="mt-5" message="تعذر تحميل هذه الدفعة." onRetry={() => { void intake.refetch({cancelRefetch: false}); }} />) : null}
+      {intakeBatch ? <IntakeBatchView batch={intakeBatch} report={batchReport} onRefresh={() => { void intake.refetch(); void intakeReport.refetch(); }} /> : null}
+      {intakeBatch && !batchReport ? (reportReadPending
+        ? <WorkspaceReadState state="loading" className="mt-4" message="جارٍ تحميل نتيجة التدقيق…" />
+        : <WorkspaceReadState state="failure" className="mt-4" message="تعذر تحميل نتيجة تدقيق هذه الدفعة." onRetry={() => { void intakeReport.refetch({cancelRefetch: false}); }} />) : null}
       <div id="recent-batches" ref={latestBatches} tabIndex={-1} className="mt-5 scroll-mt-6 rounded-2xl border border-white/8 bg-white/[.02] p-4"><div className="flex items-center justify-between gap-3"><h2 className="text-sm font-medium">دفعاتي الأخيرة</h2><span className="text-xs text-muted-foreground">محفوظة في حسابك</span></div>{intakeList.isLoading ? <WorkspaceReadState state="loading" className="mt-3" message="جارٍ تحميل الدفعات…" /> : intakeList.isError || !intakeList.data ? <WorkspaceReadState state="failure" className="mt-3" message="تعذر تحميل دفعاتك السابقة. أعد القراءة للمحاولة مرة أخرى." onRetry={() => { void intakeList.refetch(); }} /> : intakeList.data.batches.length === 0 ? <WorkspaceReadState state="empty" className="mt-3" message="لا توجد دفعات مدخلة بعد." /> : <div className="mt-3 space-y-2">{intakeList.data?.batches.map(batch => <button type="button" key={batch.id} onClick={() => selectBatch(batch.id)} className="flex w-full flex-wrap items-center justify-between gap-2 rounded-xl border border-white/8 bg-white/[.025] px-3 py-2 text-right text-xs hover:border-cyan-300/35"><span className="font-mono text-cyan-200">{batch.ref}</span><span>{batch.total_records} عنصر</span><StatusPill value={batch.status}/><span className="text-muted-foreground">{batch.metadata?.input_mode ? String(batch.metadata.input_mode) : batch.source_kind}</span></button>)}</div>}</div>
     </section>
 
