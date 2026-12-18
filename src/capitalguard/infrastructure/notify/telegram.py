@@ -11,6 +11,7 @@ from telegram.constants import ParseMode
 from telegram.error import BadRequest, Forbidden, RetryAfter, TimedOut, NetworkError
 from telegram.request import HTTPXRequest
 
+from capitalguard.application.services.channel_post_edit_audit import capture_message
 from capitalguard.config import settings
 from capitalguard.domain.entities import Recommendation, RecommendationStatus
 from capitalguard.domain.ports import NotificationReplyAnchorUnavailable
@@ -79,6 +80,7 @@ class TelegramNotifier:
                 parse_mode=ParseMode.HTML,
                 disable_web_page_preview=True
             )
+            capture_message(msg)
             return (msg.chat.id, msg.message_id)
         except RetryAfter as e:
             retry_delay = e.retry_after
@@ -103,7 +105,7 @@ class TelegramNotifier:
     async def _edit_text(self, chat_id: Union[int, str], message_id: int, 
                         text: str, keyboard: Optional[InlineKeyboardMarkup] = None) -> bool:
         try:
-            await self.bot.edit_message_text(
+            edited = await self.bot.edit_message_text(
                 chat_id=chat_id,
                 message_id=message_id,
                 text=text,
@@ -111,6 +113,7 @@ class TelegramNotifier:
                 parse_mode=ParseMode.HTML,
                 disable_web_page_preview=True
             )
+            capture_message(edited)
             return True
         except Exception as e:
             if "message is not modified" in str(e).lower(): return True
@@ -126,6 +129,14 @@ class TelegramNotifier:
     async def send_private_text(self, chat_id: int, text: str,
                                 keyboard: Optional[InlineKeyboardMarkup] = None):
         return await self._send_text(chat_id, text, keyboard)
+
+    async def send_private_edit_alert_once(self, chat_id: int, text: str):
+        # Ambiguous transport results are terminal for this alert, not a reason to post it again.
+        if type(chat_id) is not int or chat_id <= 0:
+            return None
+        msg = await self.bot.send_message(chat_id=chat_id, text=text, parse_mode=ParseMode.HTML,
+                                          disable_web_page_preview=True)
+        return (msg.chat.id, msg.message_id) if msg.chat.id == chat_id else None
 
     async def render_trade_card(self, rec, username, *, is_initial_publish=False, raise_on_error=False,
                                 channel_refresh=False):
