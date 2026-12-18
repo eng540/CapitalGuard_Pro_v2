@@ -9,6 +9,7 @@ const breakevenMutate = vi.fn();
 const entryUpdateMutate = vi.fn();
 let recommendationState: Record<string, unknown>;
 let detailState: Record<string, unknown>;
+let pendingAction: typeof mutate | undefined;
 const detailRead = vi.fn((input: {publicRef: string}, options: {enabled: boolean}) => detailState);
 
 vi.mock("@/components/DashboardLayout", () => ({ default: ({ children }: { children: React.ReactNode }) => <main>{children}</main> }));
@@ -22,11 +23,11 @@ vi.mock("@/lib/trpc", () => ({
       recommendations: { useQuery: () => recommendationState },
       recommendationDetail: { useQuery: (input: {publicRef: string}, options: {enabled: boolean}) => detailRead(input, options) },
       trader: {
-        closeUserTrade: { useMutation: () => ({ mutate, isPending: false }) },
-        cancelPendingUserTrade: { useMutation: () => ({ mutate: cancelMutate, isPending: false }) },
-        partialCloseUserTrade: { useMutation: () => ({ mutate: partialMutate, isPending: false }) },
-        moveUserTradeStopToBreakeven: { useMutation: () => ({ mutate: breakevenMutate, isPending: false }) },
-        updatePendingUserTradeEntry: { useMutation: () => ({ mutate: entryUpdateMutate, isPending: false }) },
+        closeUserTrade: { useMutation: () => ({ mutate, isPending: pendingAction === mutate }) },
+        cancelPendingUserTrade: { useMutation: () => ({ mutate: cancelMutate, isPending: pendingAction === cancelMutate }) },
+        partialCloseUserTrade: { useMutation: () => ({ mutate: partialMutate, isPending: pendingAction === partialMutate }) },
+        moveUserTradeStopToBreakeven: { useMutation: () => ({ mutate: breakevenMutate, isPending: pendingAction === breakevenMutate }) },
+        updatePendingUserTradeEntry: { useMutation: () => ({ mutate: entryUpdateMutate, isPending: pendingAction === entryUpdateMutate }) },
       },
     },
   },
@@ -61,6 +62,7 @@ describe("UserTrade close surface", () => {
   beforeEach(() => {
     window.history.replaceState(null, "", "/recommendations");
     detailRead.mockClear();
+    pendingAction = undefined;
     mutate.mockReset();
     cancelMutate.mockReset();
     partialMutate.mockReset();
@@ -172,6 +174,32 @@ describe("UserTrade close surface", () => {
     fireEvent.click(sheet.getByRole("button", {name:"إعادة القراءة"}));
     expect(refetch.mock.calls).toEqual([[{cancelRefetch:false}]]);
     expect(mutate).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["ACTIVATED", "طلب إغلاق يدوي كامل", partialMutate],
+    ["ACTIVATED", "طلب إغلاق جزئي", mutate],
+    ["ACTIVATED", "طلب إغلاق يدوي كامل", breakevenMutate],
+    ["WATCHLIST", "طلب إلغاء التتبع", entryUpdateMutate],
+    ["PENDING_ACTIVATION", "طلب تعديل الدخول", cancelMutate],
+  ] as const)("locks management while another request is pending for %s", (status, action, pending) => {
+    detailState = { ...detailState, data: { ...(detailState.data as object), item: { ...activeItem, status } } };
+    const {rerender} = render(<Recommendations />);
+    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    const controls = screen.getByRole("group", {name:"إدارة السجل"});
+    pendingAction = pending;
+    rerender(<Recommendations />);
+    expect((controls as HTMLFieldSetElement).disabled).toBe(true);
+    expect(screen.getByRole("status").textContent).toContain("تحديث السجل");
+    const request = within(controls).getByRole("button", {name:action}) as HTMLButtonElement;
+    expect(request.matches(":disabled")).toBe(true);
+    request.click();
+    expect(within(controls).queryByRole("button", {name:/تأكيد/})).toBeNull();
+    expect(screen.getByRole("button", {name:"إغلاق التفاصيل"}).matches(":disabled")).toBe(false);
+    pendingAction = undefined;
+    rerender(<Recommendations />);
+    expect(request.matches(":disabled")).toBe(false);
+    expect(screen.queryByText(/جارٍ تنفيذ الطلب/)).toBeNull();
   });
 
   it("requires explicit confirmation before close and sends only public_ref with an idempotency key", () => {
