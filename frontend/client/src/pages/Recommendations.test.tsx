@@ -100,6 +100,34 @@ describe("UserTrade close surface", () => {
     expect(cancelMutate).not.toHaveBeenCalled();
   });
 
+  it("localizes list cards, preserves measured prices, and does not turn absent prices or an invalid time into data", () => {
+    recommendationState = {...recommendationState,data:{items:[
+      {...activeItem,entry:0,stop_loss:NaN,source:{public_ref:"SRC-123"},timeline:[
+        {event_type:"MANUAL_STOP_MOVED_TO_BREAKEVEN",event_timestamp:"invalid"},
+        {event_type:"UNKNOWN_EVENT",event_timestamp:"2026-08-22T12:00:00Z"},
+      ]},
+      {...activeItem,public_ref:"T-4",display_ref:"T-4",asset:"ETHUSDT",side:"SHORT",source_type:"TRADER_LOG",targets:[{price:2900}],timeline:[]},
+      {...activeItem,public_ref:"T-5",display_ref:"T-5",asset:"SOLUSDT",side:"UNKNOWN_SIDE",source_type:"TRADER_LOG"},
+    ]}};
+    render(<Recommendations/>);
+    const [btc,eth,sol] = screen.getAllByRole("article").map(card => within(card));
+    expect(btc.getByText("شراء · توصية متتبعة")).toBeTruthy();
+    expect(btc.getByText("SRC-123")).toBeTruthy();
+    expect(btc.getByText("سعر الدخول").nextSibling?.textContent).toBe("غير متاح");
+    expect(btc.getByText("وقف الخسارة").nextSibling?.textContent).toBe("غير متاح");
+    expect(btc.getByText("لا أهداف مسجلة")).toBeTruthy();
+    expect(btc.getByText("سجل الأحداث")).toBeTruthy();
+    expect(btc.getByText("نقل الوقف إلى التعادل").nextSibling?.textContent).toBe("غير متاح");
+    expect(btc.getByText("حدث مسجّل في سجل الصفقة")).toBeTruthy();
+    expect(eth.getByText("بيع · سجل متداول مباشر")).toBeTruthy();
+    expect(eth.getByText("سعر الدخول").nextSibling?.textContent).toBe("70000");
+    expect(eth.getByText("الأهداف المسجلة: 1")).toBeTruthy();
+    expect(sol.getByText("اتجاه غير معروف · سجل متداول مباشر")).toBeTruthy();
+    expect(screen.queryByText(/Entry|Stop|Timeline|targets|LONG|SHORT|UNKNOWN_|TRADER_LOG|TRACKED_RECOMMENDATION|Invalid Date/)).toBeNull();
+    expect(detailRead.mock.calls.every(([, options]) => !options.enabled)).toBe(true);
+    expect(mutate).not.toHaveBeenCalled();
+  });
+
   it("does not open an overlong URL reference outside the Core API length limit", () => {
     window.history.replaceState(null, "", `/recommendations?ref=${"r".repeat(81)}`);
     render(<Recommendations />);
