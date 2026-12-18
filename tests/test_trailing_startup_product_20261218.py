@@ -129,7 +129,8 @@ def child(path, phase, stamp, gate=None):
                     if msg.startswith('TRAILING_DB_PAUSE '):
                         notices_seen.set()
         logging.getLogger().addHandler(PauseLog())
-        logging.getLogger('capitalguard.application.services.alert_service').setLevel(logging.INFO)
+        level = logging.INFO if (phase == 'db-pause-complete' or hung_read_probe) else logging.WARNING
+        logging.getLogger('capitalguard.application.services.alert_service').setLevel(level)
     nominated = threading.Event()
     release = threading.Event()
     exceptions = []

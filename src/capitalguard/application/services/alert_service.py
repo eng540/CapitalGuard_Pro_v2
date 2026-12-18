@@ -976,8 +976,12 @@ class AlertService:
                                           if any(self._is_scalar_trailing(t) for t in triggers)}
 
     @staticmethod
-    def _trailing_gap(key, reason):
-        log.warning('TRAILING_RESTART_GAP_UNRECOVERED scope=%s reason=%s', key, reason)
+    def _trailing_gap(key, reason, *, bounds=None):
+        if bounds is None:
+            log.warning('TRAILING_RESTART_GAP_UNRECOVERED scope=%s reason=%s', key, reason)
+        else:
+            log.warning('TRAILING_RESTART_GAP_UNRECOVERED scope=%s first=%s through=%s reason=%s',
+                        key, bounds[0], bounds[1], reason)
 
     @staticmethod
     def _trailing_latest(rec_id):
@@ -1072,13 +1076,13 @@ class AlertService:
         self._trailing_restore_active.discard(fence.rec_id)
         self.strategy_engine.clear_state(fence.rec_id)
 
-    async def _abandon_trailing_restart(self, key, fence, reason):
+    async def _abandon_trailing_restart(self, key, fence, reason, *, bounds=None):
         if fence is not None:
             self._discard_trailing_memory(fence)
         # A failed read is not permission to decide with the previous index.
         refreshed = await self._trailing_check(key, self.build_triggers_index_preserving_state())
         if refreshed and key not in self._trailing_db_pauses:
-            self._trailing_gap(key, reason)
+            self._trailing_gap(key, reason, bounds=bounds)
         return refreshed
 
     async def _trailing_check(self, key, check):
@@ -1148,7 +1152,7 @@ class AlertService:
             tape.append(dict(pause.newest_live, replay=True))
             log.info('TRAILING_DB_PAUSE_REPLAY_PROVEN scope=%s first=%s through=%s', key, first, through)
             return True, fence, tape
-        log.info('TRAILING_RESTART_GAP_UNRECOVERED scope=%s first=%s through=%s reason=%s', key, first, through, reason)
+        self._trailing_gap(key, reason, bounds=(first, through))
         # No replay result or use of a previously held point under new terms.
         return True, None, []
 
@@ -1509,7 +1513,8 @@ class AlertService:
             except TrailingRecoveryStale as exc:
                 unresolved = [payload, *cold] if replaying else ()
                 cold.clear()
-                refreshed = await self._abandon_trailing_restart(key, fence, str(exc))
+                bounds = (payload['agg_id'], pause_replay_through) if replaying and pause_replay_through is not None else None
+                refreshed = await self._abandon_trailing_restart(key, fence, str(exc), bounds=bounds)
                 fence, restored_memory = None, None
                 if handoff:
                     # No stale write occurred. Judge this same real observation once with
@@ -1518,9 +1523,6 @@ class AlertService:
                 if not refreshed or key in self._trailing_db_pauses:
                     self._pause_trailing_db(key, queue, pending_live, replay=unresolved)
                     pending_live = None
-                elif replaying and pause_replay_through is not None:
-                    log.info('TRAILING_RESTART_GAP_UNRECOVERED scope=%s first=%s through=%s reason=%s',
-                             key, payload['agg_id'], pause_replay_through, str(exc))
             except asyncio.CancelledError:
                 log.debug("AlertService: worker cancelled for %s", key)
                 break
@@ -1529,15 +1531,13 @@ class AlertService:
                 if replaying or handoff:
                     unresolved = [payload, *cold] if replaying else ()
                     cold.clear()
-                    refreshed = await self._abandon_trailing_restart(key, fence, 'WRITER_UNVERIFIED')
+                    bounds = (payload['agg_id'], pause_replay_through) if replaying and pause_replay_through is not None else None
+                    refreshed = await self._abandon_trailing_restart(key, fence, 'WRITER_UNVERIFIED', bounds=bounds)
                     fence, restored_memory = None, None
                     paused = not refreshed or key in self._trailing_db_pauses
                     if paused:
                         self._pause_trailing_db(key, queue, payload if handoff else pending_live, replay=unresolved)
                         pending_live = None
-                    if not paused and replaying and pause_replay_through is not None:
-                        log.info('TRAILING_RESTART_GAP_UNRECOVERED scope=%s first=%s through=%s reason=WRITER_UNVERIFIED',
-                                 key, payload['agg_id'], pause_replay_through)
                     if handoff and not paused:
                         # A generic writer failure may be after a commit. Do not re-issue it.
                         queue.task_done()
