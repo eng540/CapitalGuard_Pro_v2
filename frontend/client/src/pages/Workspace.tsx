@@ -1,5 +1,6 @@
 import React from "react";
 import DashboardLayout from "@/components/DashboardLayout";
+import { WorkspaceReadState } from "@/components/WorkspaceReadState";
 import CoreConnectionStatus from "@/components/CoreConnectionStatus";
 import LiveSignalStatus from "@/components/LiveSignalStatus";
 import { KpiCard, SectionTitle, StatusPill } from "@/components/finance-ui";
@@ -74,16 +75,22 @@ function ChannelFollowingControls() {
 
 function PrivateLedgerSummary() {
   const view = trpc.capitalguard.privateLedgerSummary.useQuery(undefined, { refetchOnWindowFocus: false, retry: false });
-  if (view.isLoading) return <p role="status" className="mt-3 text-sm">جارٍ قراءة ملخص التصدير من Core…</p>;
-  if (view.isError || !view.data) return <p role="alert" className="mt-3 text-sm">تعذر قراءة التصدير الكامل من Core؛ لم تُعرض أرقام جزئية.</p>;
-  const { scope, outcome, row_count } = view.data;
+  const summary = view.isError ? undefined : view.data;
+  if (view.isLoading || (!summary && view.isFetching)) {
+    return <WorkspaceReadState state="loading" className="mt-3" message="جارٍ قراءة ملخص التصدير من Core…" />;
+  }
+  if (!summary) {
+    return <WorkspaceReadState state="failure" className="mt-3" message="تعذر قراءة التصدير الكامل من Core؛ لم تُعرض أرقام جزئية."
+      onRetry={() => { void view.refetch({ cancelRefetch: false }); }} />;
+  }
+  const { scope, outcome, row_count } = summary;
   return <div className="mt-3 space-y-2 text-sm">
     <p>{scope.kind === "ANALYST_SCALAR_RECOMMENDATIONS" ? "توصياتي الفردية" : "صفقاتي الشخصية الفردية"} · كامل الفترة · جميع الأسواق</p>
     <p>صفوف النطاق: {row_count} · المقام: {outcome.denominator} مغلقة مقاسة</p>
     <p>نسبة الفوز: {outcome.win_rate_pct == null ? "لا نتيجة مقاسة" : <bdi>{outcome.win_rate_pct}%</bdi>} · رابحة {outcome.wins} · خاسرة {outcome.losses} · متعادلة {outcome.breakeven}</p>
     <p className="text-muted-foreground">المنهج: <bdi>{outcome.method}</bdi> · أساس النتيجة: عائد سعري، لا عائد رأس مال. لا تدخل الخطط المركبة والورقي والسجلات الظلية{scope.kind === "PERSONAL_SCALAR_TRADES" ? " والمراقبة خارج سجل الصفقات" : ""} في هذا النطاق.</p>
     {Object.keys(outcome.basis_mix).length ? <p>مزيج الأسس: {Object.entries(outcome.basis_mix).map(([basis, n]) => <span key={basis} className="me-3 inline-block"><bdi>{({ WEIGHTED_EXITS: "خروجات موزونة", LEGACY_LAST_EXIT: "آخر خروج قديم", EXITS_INCOMPLETE: "خروجات ناقصة" } as Record<string, string>)[basis] ?? basis}</bdi>: {n}</span>)}</p> : null}
-    <p className="text-muted-foreground">لقطة Core: <bdi>{view.data.as_of_utc}</bdi></p>
+    <p className="text-muted-foreground">لقطة Core: <bdi>{summary.as_of_utc}</bdi></p>
     <p className="text-muted-foreground">لملف CSV الكامل لهذا النطاق، أرسل <bdi>/export</bdi> في محادثتك الخاصة مع البوت فقط. <Link href="/analysts" className="text-cyan-200 underline">ملفات المحللين والمقارنة</Link></p>
   </div>;
 }

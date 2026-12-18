@@ -6,7 +6,7 @@ let queryState: Record<string, unknown>;
 let recommendationsState: Record<string, unknown>;
 let channelState: Record<string, unknown>;
 let ledgerState: Record<string, unknown>;
-const ledgerRead = vi.fn(() => ledgerState);
+const ledgerRead = vi.fn((_input?: undefined, _options?: { refetchOnWindowFocus: boolean; retry: boolean }) => ledgerState);
 const setFollowing = vi.fn();
 
 vi.mock("@/components/DashboardLayout", () => ({ default: ({ children }: { children: React.ReactNode }) => <main>{children}</main> }));
@@ -18,7 +18,7 @@ vi.mock("@/components/finance-ui", () => ({
   StatusPill: ({ value }: { value: string }) => <span>{value}</span>,
 }));
 vi.mock("@/lib/trpc", () => ({
-  trpc: { capitalguard: { core: { traderSnapshot: { useQuery: () => queryState } }, recommendations: { useQuery: () => recommendationsState }, privateLedgerSummary: { useQuery: () => ledgerRead() }, channelFollowing: { useQuery: () => channelState }, setChannelFollowing: { useMutation: () => ({ mutate: setFollowing }) } } },
+  trpc: { capitalguard: { core: { traderSnapshot: { useQuery: () => queryState } }, recommendations: { useQuery: () => recommendationsState }, privateLedgerSummary: { useQuery: (...args: Parameters<typeof ledgerRead>) => ledgerRead(...args) }, channelFollowing: { useQuery: () => channelState }, setChannelFollowing: { useMutation: () => ({ mutate: setFollowing }) } } },
 }));
 
 import Workspace from "./Workspace";
@@ -82,6 +82,30 @@ describe("Workspace R4.1 live read model", () => {
     view.rerender(<Workspace />);
     expect(screen.getByText(/نسبة الفوز: لا نتيجة مقاسة/)).toBeTruthy();
     expect(screen.queryByText(/نسبة الفوز: 0%/)).toBeNull();
+  });
+
+  it("retries the same private summary in place and withholds numbers during failure and retry", () => {
+    const successful = ledgerState.data;
+    const refetch = vi.fn();
+    ledgerState = {isError: true, data: successful, refetch};
+    const view = render(<Workspace />);
+    expect(ledgerRead).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", {name: "عرض ملخص التصدير"}));
+    expect(screen.getByRole("alert").textContent).toContain("لم تُعرض أرقام جزئية");
+    expect(screen.queryByText(/صفوف النطاق:/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", {name: "إعادة القراءة"}));
+    expect(refetch.mock.calls).toEqual([[{cancelRefetch:false}]]);
+    expect(ledgerRead).toHaveBeenLastCalledWith(undefined, {refetchOnWindowFocus:false, retry:false});
+    ledgerState = {...ledgerState, isFetching:true};
+    view.rerender(<Workspace />);
+    expect(screen.getByRole("status").textContent).toContain("جارٍ قراءة ملخص التصدير");
+    expect(screen.queryByText(/صفوف النطاق:/)).toBeNull();
+    expect(screen.queryByRole("button", {name:"إعادة القراءة"})).toBeNull();
+    ledgerState = {data:successful};
+    view.rerender(<Workspace />);
+    expect(screen.getByText("صفوف النطاق: 7 · المقام: 4 مغلقة مقاسة")).toBeTruthy();
+    expect(screen.getByRole("button", {name:"إخفاء ملخص التصدير"}).getAttribute("aria-expanded")).toBe("true");
+    expect(setFollowing).not.toHaveBeenCalled();
   });
 
   it("pauses and resumes channel following without changing the shown position", () => {
