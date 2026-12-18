@@ -296,7 +296,10 @@ def verify_snapshot_bitcoin(snapshot_bytes, *, expected_sha256, proof, header, h
     if not 0 < len(proof_bytes) <= 64 * 1024 or len(header_bytes) != 80:
         raise ValueError('invalid proof or header size')
     try:
-        detached = DetachedTimestampFile.deserialize(StreamDeserializationContext(BytesIO(proof_bytes)))
+        proof_stream = BytesIO(proof_bytes)
+        detached = DetachedTimestampFile.deserialize(StreamDeserializationContext(proof_stream))
+        if proof_stream.tell() != len(proof_bytes):
+            raise ValueError('trailing bytes after detached proof')
         block = CBlockHeader.deserialize(header_bytes)
     except (DeserializationError, SerializationError) as error:
         raise ValueError('malformed proof or header') from error
