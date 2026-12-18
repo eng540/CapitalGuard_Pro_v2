@@ -34,6 +34,28 @@ describe("Risk Studio display semantics", () => {
     expect(positionsRegion().queryByText(/USDT/)).toBeNull();
   });
 
+  it.each([false,true])("withholds unconfirmed position state without disturbing the manual plan (retained rows: %s)", (hadRows) => {
+    const prior = portfolio(hadRows ? [position] : []);
+    snapshot = {fetchStatus:"idle",data:prior};
+    const view = render(<RiskStudio/>);
+    fireEvent.click(screen.getByRole("button",{name:"احسب الخطة"}));
+    planner = {data:valid};view.rerender(<RiskStudio/>);
+    expect(planRegion().getByText("100 USDT")).toBeTruthy();
+    snapshot = {fetchStatus:"paused",data:prior};view.rerender(<RiskStudio/>);
+    expect(positionsRegion().queryByText("BTCUSDT")).toBeNull();
+    expect(positionsRegion().queryByText(/لا توجد مراكز مفتوحة/)).toBeNull();
+    expect(positionsRegion().getByRole("status").textContent).toContain("قراءة المراكز متوقفة مؤقتاً");
+    expect(planRegion().getByText("100 USDT")).toBeTruthy();
+    snapshot = {fetchStatus:"fetching",isFetching:true,data:prior};view.rerender(<RiskStudio/>);
+    expect(positionsRegion().getByRole("status").textContent).toContain("جارٍ تحميل المراكز من Core");
+    expect(positionsRegion().queryByText("BTCUSDT")).toBeNull();
+    snapshot = {fetchStatus:"idle",data:portfolio([{...position,id:2,asset:"ETHUSDT",open_size_percent:50}])};view.rerender(<RiskStudio/>);
+    expect(positionsRegion().getByText("ETHUSDT")).toBeTruthy();
+    expect(positionsRegion().getByText("50%")).toBeTruthy();
+    expect(planRegion().getByText("100 USDT")).toBeTruthy();
+    expect(mutate).toHaveBeenCalledTimes(1);
+  });
+
   it("uses only the returned per-position remainder and never treats an unstamped price as live", () => {
     snapshot = {data:portfolio([position,
       {...position,id:2,asset:"ETHUSDT",open_size_percent:undefined,live_price:2000},
