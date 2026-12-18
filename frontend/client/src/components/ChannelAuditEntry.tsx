@@ -45,6 +45,8 @@ export function ChannelAuditResult({ result }: { result: PublicChannelAudit | Fo
       <p className="mt-1 text-muted-foreground">معاينة عامة غير موثقة؛ المحتوى كما ظهر وقت القراءة، وليس تاريخ القناة الكامل أو نص النشر الأصلي المثبت.</p>
       <p className="break-all"><bdi>{result.link}</bdi></p>
       <p role="status" className="my-2 text-cyan-100">{phaseCopy[result.phase]} شوهد {result.observed} منشوراً في {result.pages} من {result.max_pages} صفحات.{!acquiring && ` عولج ${report.observed - report.pending} من ${report.observed} عنصر مُسجّل.`}</p>
+      {active(result.phase) && result.age_warning && result.age_seconds !== undefined &&
+        <p className="mb-2 text-amber-200">مضى {Math.floor(result.age_seconds / 60)} دقيقة على تسجيل الطلب. قد يبقى العمل جارياً، والحجز ما زال قائماً.</p>}
       {acquiring ? <p>تظهر أعداد النطاق والمقام بعد تسجيل المنشورات.</p> : <>
         <p>من تاريخ: <Stamp value={result.scope_start} /></p>
         <p>إلى تاريخ: <Stamp value={result.scope_end} /></p>

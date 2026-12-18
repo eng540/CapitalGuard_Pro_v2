@@ -18,6 +18,7 @@ const report = z.object({
 const publicAudit = z.object({
   id, link: z.string().regex(/^https:\/\/t\.me\/[a-z][a-z0-9_]{3,31}$/), kind: z.literal("PUBLIC_CHANNEL_PREVIEW"),
   phase: z.enum(["QUEUED", "READING", "PROCESSING", "FINISHED", "SOURCE_INCOMPLETE", "INTERRUPTED"]),
+  age_seconds: count.optional(), age_warning: z.boolean().optional(),
   failure: z.string().nullable().optional(), pages: count, max_pages: id, max_posts: id, observed: count,
   observed_at: z.string().nullable(), scope_start: z.string().nullable(), scope_end: z.string().nullable(),
   limit_reached: z.boolean(), scope_complete: z.boolean(), window_hours: id, min_sample: id,

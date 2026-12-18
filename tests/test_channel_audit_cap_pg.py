@@ -109,3 +109,83 @@ def test_pg_reservation_without_proven_terminal_phase_holds_a_slot(pg_engine, ph
         audit._set_meta(s.get(HistoricalImportBatch, old_id), phase="INTERRUPTED")
     with sessions.begin() as s:
         assert audit.reserve_public_audit(s, actor_id=third, source=source).id > old_id
+
+
+def test_pg_age_signal_does_not_change_phase_or_admit_third_job(pg_engine, monkeypatch):
+    sessions = sessionmaker(pg_engine)
+    source = PublicChannelSource.from_input("https://t.me/pg_age_source")
+    with sessions.begin() as s:
+        actors = [User(telegram_user_id=823_940 + i) for i in range(3)]
+        s.add_all(actors)
+        s.flush()
+        first, second, third = (actor.id for actor in actors)
+        running = audit.reserve_public_audit(s, actor_id=first, source=source)
+        audit._set_meta(running, phase="PROCESSING")
+        running_id, created = running.id, running.created_at
+        audit.reserve_public_audit(s, actor_id=second, source=source)
+    clock = [created + timedelta(minutes=19, seconds=59)]
+    monkeypatch.setattr(audit, "_now", lambda: clock[0])
+    with sessions.begin() as s:
+        current = audit.public_audit_status(s, actor_id=first, audit_id=running_id)
+        assert current["age_seconds"] == 1199 and not current["age_warning"]
+        with pytest.raises(audit.ChannelAuditNotFound):
+            audit.public_audit_status(s, actor_id=second, audit_id=running_id)
+    clock[0] += timedelta(seconds=1)
+    with sessions.begin() as s:
+        current = audit.public_audit_status(s, actor_id=first, audit_id=running_id)
+        assert current["age_seconds"] == 1200 and current["age_warning"]
+        assert current["phase"] == "PROCESSING" and current["failure"] is None
+        with pytest.raises(audit.ChannelAuditBusy):
+            audit.reserve_public_audit(s, actor_id=third, source=source)
+        audit._set_meta(s.get(HistoricalImportBatch, running_id), phase="FINISHED")
+    with sessions.begin() as s:
+        current = audit.public_audit_status(s, actor_id=first, audit_id=running_id)
+        assert current["age_seconds"] == 1200 and not current["age_warning"]
+        assert audit.reserve_public_audit(s, actor_id=third, source=source).id > running_id
+
+
+def test_pg_operator_inventory_classifies_and_leaves_rows_untouched(pg_engine, monkeypatch, capsys):
+    import json
+    from capitalguard.application.services.historical_signal_service import HistoricalSignalService
+    from capitalguard.interfaces import channel_audit_inventory as cli
+
+    sessions = sessionmaker(pg_engine)
+    source = PublicChannelSource.from_input("https://t.me/pg_inventory_source")
+    cases = [("QUEUED", "ACTIVE"), ("READING", "ACTIVE"), ("PROCESSING", "ACTIVE"),
+             (None, "MISSING"), ("", "UNKNOWN"), ("UNRECOGNIZED_PHASE", "UNKNOWN")]
+    entries = []
+    clock = datetime.now(timezone.utc).replace(microsecond=0)
+    with sessions.begin() as s:
+        actor = User(telegram_user_id=823_955)
+        s.add(actor)
+        s.flush()
+        for age, (phase, category) in enumerate(cases, start=1201):
+            batch = HistoricalSignalService().create_import_batch(s, source_kind=audit.PUBLIC_PREVIEW_SOURCE,
+                manifest=[], requested_by_user_id=actor.id, metadata={"channel_audit": {"phase": phase, "link": source.canonical_url}})
+            batch.created_at = clock - timedelta(seconds=age)
+            entries.append({"batch_id": batch.id, "phase": phase, "category": category,
+                            "created_at": batch.created_at.isoformat(), "age_seconds": age})
+        for phase in ("FINISHED", "SOURCE_INCOMPLETE", "INTERRUPTED"):
+            HistoricalSignalService().create_import_batch(s, source_kind=audit.PUBLIC_PREVIEW_SOURCE,
+                manifest=[], metadata={"channel_audit": {"phase": phase}})
+        HistoricalSignalService().create_import_batch(s, source_kind="AUTHORIZED_USER_HISTORY",
+            manifest=[], metadata={"channel_audit": {"phase": "PROCESSING"}})
+        batch_rows = list(s.scalars(select(HistoricalImportBatch).order_by(HistoricalImportBatch.id)))
+        before = [(row.id, row.metadata_json) for row in batch_rows]
+    monkeypatch.setattr(audit, "_now", lambda: clock)
+    monkeypatch.setattr(cli, "independent_read_session", sessions)
+    real = cli.list_unreleased_public_audits
+
+    def verify_read_only(session):
+        assert session.scalar(text("SHOW transaction_read_only")) == "on"
+        return real(session)
+
+    monkeypatch.setattr(cli, "list_unreleased_public_audits", verify_read_only)
+    cli.main()
+    output = capsys.readouterr().out
+    assert json.loads(output) == {"count": len(entries), "reservations": list(reversed(entries))}
+    assert source.canonical_url not in output
+    with sessions.begin() as s:
+        assert [(row.id, row.metadata_json) for row in s.scalars(
+            select(HistoricalImportBatch).order_by(HistoricalImportBatch.id)
+        )] == before

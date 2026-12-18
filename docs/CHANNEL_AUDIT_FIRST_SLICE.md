@@ -28,10 +28,8 @@ The 20-minute processing budget still stops starting new analysis, but age alone
 
 ### Pre-activation limit: stalled worker recovery
 
-This limit does not block merging with the flag off. A worker that dies before persisting a terminal phase intentionally keeps its slot. Status returns the stored phase, for example `PROCESSING`, with no stall signal. Before enabling the flag:
+This limit does not block merging with the flag off. A worker that dies before persisting a terminal phase intentionally keeps its slot. The owner-scoped status returns `age_seconds` since reservation creation and sets `age_warning` on known active phases from twenty minutes onward. The UI shows that the job may still be running and is still reserved. Age is not time since last progress, evidence of a dead worker, or permission to release the reservation. The stored phase does not change and normal progress polling continues.
 
-- Add a status staleness or age signal that leaves the reservation in place.
-- Provide and exercise an executable operator reconciliation path that confirms the worker stopped before releasing its slot. Do not release a slot on elapsed time alone.
-- Check for existing public-preview reservations in `QUEUED`, `READING`, `PROCESSING`, and missing or unknown phases, and reconcile only those proved abandoned.
+From the approved Core environment, verify the intended database and run `python -m capitalguard.interfaces.channel_audit_inventory` with operator access and the configured PostgreSQL URL, while the flag is off. The command uses a read-only transaction, needs no audit HTTP call, and returns a count and rows with batch ID, stored phase, category (`ACTIVE`, `MISSING`, or `UNKNOWN`), UTC creation time and age in seconds. It neither prints links or actors nor updates records. A successful empty inventory explicitly reports `count: 0`; an error is not an empty inventory. Save the output privately and re-run after any future approved reconciliation for before/after evidence.
 
-This change does not add automatic takeover or enable the flag.
+Before enabling the flag, actually collect the inventory and provide and exercise an executable reconciliation path that confirms the worker stopped before releasing its slot. Neither reconciliation, automatic takeover nor flag activation is part of this slice.
