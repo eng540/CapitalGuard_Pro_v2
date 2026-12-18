@@ -136,6 +136,14 @@ it("does not display default performance zeros or a ranking judgment for a confi
   expect(panel.queryByRole("button", {name:"إعادة القراءة"})).toBeNull();
   expect(panel.getByText("مؤشرات خارج عينة الأداء المقاسة")).toBeTruthy();
   expect(panel.getByText("2.50%")).toBeTruthy();
+  expect(panel.getByText(/كل مسافة نسبة إلى سعر الدخول الفعلي/)).toBeTruthy();
+  expect(screen.getByText("مساحة عمل المحلل · إنشاء موجّه")).toBeTruthy();
+
+  h.dashboardRead = {fetchStatus:"idle",data:{health:{...zeroResults,sample_size:0,risk_exposure_pct:0,active_recommendations:4}}};
+  view.rerender(<AnalystWorkspace/>);
+  expect(panel.getByText("غير متاح")).toBeTruthy();
+  expect(panel.getByText(/لا عدد موثّق للتوصيات المفعّلة ذات سعر دخول صالح/)).toBeTruthy();
+  expect(panel.queryByText("0.00%")).toBeNull();
   expect(panel.getByText("7")).toBeTruthy();
   expect(screen.getByRole<HTMLButtonElement>("button", {name:"معاينة آمنة"}).disabled).toBe(false);
 
@@ -145,6 +153,8 @@ it("does not display default performance zeros or a ranking judgment for a confi
   expect(panel.getByText("عينة غير كافية")).toBeTruthy();
   expect(panel.getByText("0.0%")).toBeTruthy();
   expect(panel.getByText("عدد التوصيات المقاسة: 3")).toBeTruthy();
+  expect(panel.getByText("عدد التوصيات المقاسة: 3 · مجموع عوائد السعر، لا عائد رأس المال.")).toBeTruthy();
+  expect(panel.getByText("عدد التوصيات المقاسة: 3 · محسوب من مجموع عوائد السعر، لا من رأس المال.")).toBeTruthy();
   expect(panel.getAllByText("0.00%")).toHaveLength(2);
 });
 

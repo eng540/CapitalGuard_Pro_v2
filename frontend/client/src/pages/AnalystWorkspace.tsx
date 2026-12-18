@@ -87,6 +87,10 @@ export default function AnalystWorkspace() {
   const dashboard = trpc.capitalguard.analyst.dashboard.useQuery(undefined, { refetchInterval: 30_000, refetchOnWindowFocus: true });
   const healthRead = dashboard.isError ? undefined : dashboard.data?.health;
   const health = healthRead && Number.isSafeInteger(healthRead.sample_size) && healthRead.sample_size >= 0 ? healthRead : undefined;
+  const closedSample = health ? `عدد التوصيات المقاسة: ${health.sample_size}` : undefined;
+  // The dashboard returns no activated, valid-entry count. A zero sum alone does not establish a measured exposure.
+  const stopExposure = health && Number.isFinite(health.risk_exposure_pct) && health.risk_exposure_pct > 0
+    ? `${health.risk_exposure_pct.toFixed(2)}%` : null;
   const assets = trpc.capitalguard.analyst.assets.useQuery({ market });
   const channels = trpc.capitalguard.analyst.publicationChannels.useQuery();
   const price = trpc.capitalguard.core.price.useQuery({ symbol, market }, {
@@ -290,7 +294,7 @@ export default function AnalystWorkspace() {
   const delta = preview?.order_type === "MARKET" ? exactMarketPriceDelta(preview.entry, liveExact ?? null) : null;
 
 
-  return <DashboardLayout><main dir="rtl" className="mx-auto max-w-5xl space-y-6"><header><p className="text-xs font-semibold uppercase tracking-[.2em] text-cyan-300">Analyst Desk · Guided Flow</p><h1 className="mt-2 text-3xl font-semibold">إنشاء توصية بخطوات واضحة</h1><p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">اتبع التسلسل من السوق إلى الأمر؛ Core هو مصدر السعر والتحقق والنشر.</p></header>
+  return <DashboardLayout><main dir="rtl" className="mx-auto max-w-5xl space-y-6"><header><p className="text-xs font-semibold uppercase tracking-[.2em] text-cyan-300">مساحة عمل المحلل · إنشاء موجّه</p><h1 className="mt-2 text-3xl font-semibold">إنشاء توصية بخطوات واضحة</h1><p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">اتبع التسلسل من السوق إلى الأمر؛ Core هو مصدر السعر والتحقق والنشر.</p></header>
     <details className="rounded-3xl border border-violet-300/15 bg-violet-300/[.04] p-5">
       <summary className="cursor-pointer font-semibold text-violet-100">{analystDashboardCopy.heading}</summary>
       {dashboard.isLoading || (!health && dashboard.isFetching) ?
@@ -304,15 +308,15 @@ export default function AnalystWorkspace() {
           <AnalystHealthSummary report={health.signal_health} />
           <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
             <HealthMetric label="التوصيات المغلقة المقاسة" value={String(health.sample_size)}/>
-            <HealthMetric label="نسبة التوصيات الرابحة" value={`${health.win_rate_pct.toFixed(1)}%`} detail={`عدد التوصيات المقاسة: ${health.sample_size}`}/>
-            <HealthMetric label="مجموع نسب العائد السعري" value={`${health.total_pnl_pct.toFixed(2)}%`}/>
+            <HealthMetric label="نسبة التوصيات الرابحة" value={`${health.win_rate_pct.toFixed(1)}%`} detail={closedSample}/>
+            <HealthMetric label="مجموع نسب العائد السعري" value={`${health.total_pnl_pct.toFixed(2)}%`} detail={`${closedSample} · مجموع عوائد السعر، لا عائد رأس المال.`}/>
             <HealthMetric label="معامل الربح" value={health.profit_factor_infinite ? "∞" : health.profit_factor?.toFixed(2) ?? "غير متاح"}/>
-            <HealthMetric label="أقصى تراجع تراكمي" value={`${health.max_drawdown_pct.toFixed(2)}%`}/>
+            <HealthMetric label="أقصى تراجع تراكمي" value={`${health.max_drawdown_pct.toFixed(2)}%`} detail={`${closedSample} · محسوب من مجموع عوائد السعر، لا من رأس المال.`}/>
           </div>
         </>}
         <p className="mt-4 text-xs font-semibold text-muted-foreground">مؤشرات خارج عينة الأداء المقاسة</p>
         <div className="mt-2 grid grid-cols-2 gap-3">
-          <HealthMetric label="مجموع نسب المسافة إلى الوقف للتوصيات المفعّلة" value={`${health.risk_exposure_pct.toFixed(2)}%`}/>
+          <HealthMetric label="مجموع نسب المسافة إلى الوقف للتوصيات المفعّلة" value={stopExposure ?? "غير متاح"} detail={stopExposure ? "كل مسافة نسبة إلى سعر الدخول الفعلي لتوصيتها؛ ليست نسبة من رأس المال." : "لا عدد موثّق للتوصيات المفعّلة ذات سعر دخول صالح في هذه القراءة."}/>
           <HealthMetric label="إبطال أو انعكاس قبل الدخول" value={String(health.signal_health.reversed_before_entry_count)}/>
         </div>
       </>}
