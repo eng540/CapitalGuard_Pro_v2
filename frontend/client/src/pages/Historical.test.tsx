@@ -10,6 +10,8 @@ const submit = vi.fn();
 const outcome = vi.fn();
 const retryReplay = vi.fn();
 let intakeReportState: Record<string, unknown>;
+const detailRead = vi.fn((_input: {batchId:number}, _options: {enabled:boolean}) => intakeDetailState);
+const reportRead = vi.fn((_input: {batchId:number}, _options: {enabled:boolean}) => intakeReportState);
 
 vi.mock("@/components/DashboardLayout", () => ({ default: ({ children }: { children: React.ReactNode }) => <main>{children}</main> }));
 vi.mock("@/components/finance-ui", () => ({
@@ -24,8 +26,8 @@ vi.mock("@/lib/trpc", () => ({ trpc: { auth: { me: { useQuery: () => ({ data: { 
   historicalIntakeList: { useQuery: () => intakeListState },
   historicalIntake: { useMutation: () => ({ isPending: false, mutateAsync: submit }) },
   historicalCorrectItem: { useMutation: () => ({ isPending: false, mutate: vi.fn() }) },
-  historicalIntakeDetail: { useQuery: () => intakeDetailState },
-  historicalIntakeReport: { useQuery: () => intakeReportState },
+  historicalIntakeDetail: { useQuery: (input: {batchId:number}, options: {enabled:boolean}) => detailRead(input, options) },
+  historicalIntakeReport: { useQuery: (input: {batchId:number}, options: {enabled:boolean}) => reportRead(input, options) },
   retryHistoricalReplay: { useMutation: () => ({ isPending: false, mutate: retryReplay }) },
 } } }));
 
@@ -40,6 +42,7 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
 
   beforeEach(() => {
     submit.mockReset();
+    detailRead.mockClear(); reportRead.mockClear();
     retryReplay.mockClear();
     outcome.mockReset();
     outcome.mockResolvedValue({ state: "NOT_VISIBLE" });
@@ -143,6 +146,45 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
     expect(document.activeElement?.id).toBe("recent-batches");
     expect(screen.queryByRole("link", { name: "العودة إلى دفعاتي الأخيرة" })).toBeNull();
     expect(submit).not.toHaveBeenCalled();
+  });
+
+  it("retries the requested historical batch without rendering a mismatched detail or report", () => {
+    window.history.replaceState(null, "", "/historical?keep=source&batch=42#intake");
+    const original = window.location.href;
+    const refetchDetail = vi.fn(), refetchReport = vi.fn();
+    const batch = {id:42, ref:"HB-FIXTURE-42", status:"REPLAYED", source_kind:"MANUAL_ADMIN_IMPORT", items:[], total_records:1, processed_count:1, changed_count:0, result_status:"NO_CHANGE"};
+    const report = {batch_id:42,batch_ref:batch.ref,counts:{evidence_records:22},readiness:{},signals:[],next_action:""};
+    intakeDetailState = {data:{batch:{...batch,id:81,ref:"HB-MISMATCH"}}, refetch:refetchDetail};
+    intakeReportState = {data:{report:{...report,batch_id:81,counts:{evidence_records:99}}}, refetch:refetchReport};
+    const view = render(<Historical/>);
+    expect(screen.queryByText("HB-MISMATCH")).toBeNull();
+    expect(screen.queryByRole("region", {name:"نتيجة التدقيق التاريخي"})).toBeNull();
+    expect(screen.getByText("تعذر تحميل هذه الدفعة.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", {name:"إعادة القراءة"}));
+    expect(refetchDetail.mock.calls).toEqual([[{cancelRefetch:false}]]);
+    expect(detailRead).toHaveBeenLastCalledWith({batchId:42}, expect.objectContaining({enabled:true}));
+    intakeDetailState = {...intakeDetailState, isFetching:true};
+    view.rerender(<Historical/>);
+    expect(screen.getByText("جارٍ تحميل الدفعة…")).toBeTruthy();
+    expect(screen.queryByRole("button", {name:"إعادة القراءة"})).toBeNull();
+    intakeDetailState = {data:{batch}, refetch:refetchDetail};
+    view.rerender(<Historical/>);
+    expect(screen.getByText(batch.ref)).toBeTruthy();
+    expect(screen.queryByText(/سجلات الأدلة: 99/)).toBeNull();
+    expect(screen.getByText("تعذر تحميل نتيجة تدقيق هذه الدفعة.")).toBeTruthy();
+    intakeReportState = {data:{report:{...report,batch_ref:"HB-MISMATCH"}}, refetch:refetchReport};
+    view.rerender(<Historical/>);
+    expect(screen.queryByRole("region", {name:"نتيجة التدقيق التاريخي"})).toBeNull();
+    fireEvent.click(screen.getByRole("button", {name:"إعادة القراءة"}));
+    expect(refetchReport.mock.calls).toEqual([[{cancelRefetch:false}]]);
+    expect(reportRead).toHaveBeenLastCalledWith({batchId:42}, expect.objectContaining({enabled:true}));
+    intakeReportState = {data:{report}, refetch:refetchReport};
+    view.rerender(<Historical/>);
+    expect(screen.getByRole("region", {name:"نتيجة التدقيق التاريخي"})).toBeTruthy();
+    expect(screen.getByText(/سجلات الأدلة: 22/)).toBeTruthy();
+    expect(window.location.href).toBe(original);
+    expect(submit).not.toHaveBeenCalled();
+    expect(retryReplay).not.toHaveBeenCalled();
   });
 
   it("checks a channel-shaped link locally and prepares metadata only on a separate click", async () => {
