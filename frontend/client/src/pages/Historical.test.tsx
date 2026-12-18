@@ -7,6 +7,7 @@ let historicalState: Record<string, unknown>;
 let intakeListState: Record<string, unknown>;
 let intakeDetailState: Record<string, unknown>;
 const submit = vi.fn();
+const readDelivery = vi.fn();
 const outcome = vi.fn();
 const retryReplay = vi.fn();
 const correctItem = vi.fn();
@@ -21,7 +22,7 @@ vi.mock("@/components/finance-ui", () => ({
 }));
 vi.mock("@/components/ui/button", () => ({ Button: ({ children, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement>) => <button {...props}>{children}</button> }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
-vi.mock("@/lib/trpc", () => ({ trpc: { auth: { me: { useQuery: () => ({ data: { openId: "fixture-owner" } }) } }, capitalguard: {
+vi.mock("@/lib/trpc", () => ({ trpc: { useUtils: () => ({ client: { capitalguard: { analyst: { recommendationPublication: { query: readDelivery } } } } }), auth: { me: { useQuery: () => ({ data: { openId: "fixture-owner" } }) } }, capitalguard: {
   historicalWallet: { useQuery: () => historicalState },
   historicalIntakeOutcome: { useMutation: () => ({ mutateAsync: outcome }) },
   historicalIntakeList: { useQuery: () => intakeListState },
@@ -42,7 +43,7 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
   afterEach(() => cleanup());
 
   beforeEach(() => {
-    submit.mockReset();
+    submit.mockReset(); readDelivery.mockReset();
     detailRead.mockClear(); reportRead.mockClear();
     retryReplay.mockClear();
     outcome.mockReset();
@@ -323,6 +324,61 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
     expect(screen.getByText(channelCopy.invalidLink)).toBeTruthy();
     expect(screen.queryByText(channelCopy.noAuditedMessages)).toBeNull();
     expect(submit).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {name:"exact sent pair", matched:[{channel_id:"-10012345",message_id:"25"}], conflicts:[], state:"verified"},
+    {name:"other message in the same channel", matched:[{channel_id:"-10012345",message_id:"26"}], conflicts:[], state:"mismatch"},
+    {name:"same message number in another channel", matched:[{channel_id:"-10065432",message_id:"25"}], conflicts:[], state:"mismatch"},
+    {name:"saved and sent records conflict", matched:[], conflicts:["-10012345"], state:"mismatch"},
+    {name:"no delivery evidence", matched:[], conflicts:[], state:"syntaxOnly"},
+    {name:"read failed", matched:null, conflicts:[], state:"unavailable"},
+    {name:"wrong recommendation response", matched:[{channel_id:"-10012345",message_id:"25"}], conflicts:[], state:"unavailable", ref:"REC-OTHER"},
+  ] as const)("classifies a private numeric post against the owned read: $name", async ({matched, conflicts, state, ...rest}) => {
+    if (matched) readDelivery.mockResolvedValue({public_ref:"ref" in rest ? rest.ref : "REC-42",
+      publication:{link_evidence:{matched,conflicting_channel_ids:conflicts}}});
+    else readDelivery.mockRejectedValue(new Error("fixture read unavailable"));
+    render(<Historical/>);
+    const link = screen.getByRole("textbox", {name:channelCopy.inputLabel}) as HTMLInputElement;
+    fireEvent.change(link, {target:{value:"https://t.me/c/12345/25"}});
+    fireEvent.click(screen.getByRole("button", {name:channelCopy.checkLabel}));
+    expect(link.value).toBe("");
+    expect(screen.queryByText(/t.me\/c\/12345/)).toBeNull();
+    const compare = screen.getByRole("button", {name:channelCopy.deliveryAuditAction});
+    fireEvent.click(compare);
+    expect(readDelivery).not.toHaveBeenCalled();
+    expect(screen.getByText(channelCopy.deliveryAuditStates.syntaxOnly)).toBeTruthy();
+    const ref = screen.getByRole("textbox", {name:channelCopy.deliveryAuditLabel}) as HTMLInputElement;
+    fireEvent.change(ref, {target:{value:"https://t.me/+Private-Fixture-Token"}});
+    fireEvent.click(compare);
+    expect(readDelivery).not.toHaveBeenCalled();
+    expect(ref.value).toBe("");
+    fireEvent.change(ref, {target:{value:"REC-42"}});
+    fireEvent.click(compare);
+    expect(readDelivery.mock.calls).toEqual([[{publicRef:"REC-42",includeLinkEvidence:true}]]);
+    expect(await screen.findByText(channelCopy.deliveryAuditStates[state])).toBeTruthy();
+    expect(screen.getByText(channelCopy.deliveryAuditLimit)).toBeTruthy();
+    expect((screen.getByRole("textbox", {name:/رابط المصدر/}) as HTMLInputElement).value).toBe("");
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it("does not upgrade evidence after the link changes while a read is pending", async () => {
+    let resolveRead!: (result: unknown) => void;
+    readDelivery.mockImplementation(() => new Promise(resolve => { resolveRead = resolve; }));
+    render(<Historical/>);
+    const link = screen.getByRole("textbox", {name:channelCopy.inputLabel});
+    const check = screen.getByRole("button", {name:channelCopy.checkLabel});
+    fireEvent.change(link, {target:{value:"t.me/c/12345/25"}});
+    fireEvent.click(check);
+    fireEvent.change(screen.getByRole("textbox", {name:channelCopy.deliveryAuditLabel}), {target:{value:"REC-42"}});
+    fireEvent.click(screen.getByRole("button", {name:channelCopy.deliveryAuditAction}));
+    expect(screen.getByText(channelCopy.deliveryAuditPending)).toBeTruthy();
+    fireEvent.change(link, {target:{value:"t.me/public_fixture/25"}});
+    fireEvent.click(check);
+    await act(async () => resolveRead({public_ref:"REC-42",publication:{link_evidence:{matched:[{channel_id:"-10012345",message_id:"25"}],conflicting_channel_ids:[]}}}));
+    expect(screen.queryByText(channelCopy.deliveryAuditStates.verified)).toBeNull();
+    expect(screen.getByText(channelCopy.deliveryAuditStates.syntaxOnly)).toBeTruthy();
+    expect(readDelivery).toHaveBeenCalledTimes(1);
   });
 
   it("uses one keyed submission, preserves optional source details, and opens the returned batch", async () => {
