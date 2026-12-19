@@ -21,6 +21,11 @@ function displayMetric(value: unknown, suffix = "") {
   return `${value}${suffix}`;
 }
 
+function percentText(value: unknown) {
+  return (typeof value === "string" && /^-?\d+(?:\.\d+)?$/.test(value) && Number.isFinite(Number(value)))
+    || (typeof value === "number" && Number.isFinite(value)) ? `${value}%` : null;
+}
+
 function readCount(value: unknown): number | null {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
@@ -111,7 +116,10 @@ function positionMarketCells({ price, pnl }: { price: number | null | undefined;
 
 function PrivateLedgerSummary() {
   const view = trpc.capitalguard.privateLedgerSummary.useQuery(undefined, { refetchOnWindowFocus: false, retry: false });
-  const summary = view.isError || view.fetchStatus === "paused" || recordedUtcTimestamp(view.data?.as_of_utc) === null ? undefined : view.data;
+  const data = view.data;
+  const validScope = (data?.scope?.kind === "ANALYST_SCALAR_RECOMMENDATIONS" || data?.scope?.kind === "PERSONAL_SCALAR_TRADES")
+    && data.scope.period === "ALL" && data.scope.market === "ALL" && data.outcome?.unit === "PRICE_RETURN_PCT";
+  const summary = view.isError || view.fetchStatus === "paused" || !validScope || recordedUtcTimestamp(data?.as_of_utc) === null ? undefined : data;
   if (view.isLoading || (!summary && view.isFetching)) {
     return <WorkspaceReadState state="loading" className="mt-3" message="جارٍ قراءة ملخص التصدير من Core…" />;
   }
@@ -120,12 +128,19 @@ function PrivateLedgerSummary() {
       onRetry={() => { void view.refetch({ cancelRefetch: false }); }} />;
   }
   const { scope, outcome, row_count } = summary;
+  const denominator = readCount(outcome.denominator);
+  const wins = readCount(outcome.wins);
+  const rate = percentText(outcome.win_rate_pct);
+  const winRate = denominator !== null && denominator > 0 && wins !== null && wins <= denominator ? rate : null;
+  const analyst = scope.kind === "ANALYST_SCALAR_RECOMMENDATIONS";
+  const method = (analyst && outcome.method === "summary_c_v1") ? "نتائج التوصيات المغلقة المقاسة" : (!analyst && outcome.method === "PERSONAL_CLOSED_ACTIVATED") ? "نتائج الصفقات المفعّلة المغلقة المقاسة" : "غير متاح";
   return <div className="mt-3 space-y-2 text-sm">
     <CoreReadStamp source="ملخص تصدير السجل الخاص" time={summary.as_of_utc} refreshing={view.isFetching}/>
     <p>{scope.kind === "ANALYST_SCALAR_RECOMMENDATIONS" ? "توصياتي الفردية" : "صفقاتي الشخصية الفردية"} · كامل الفترة · جميع الأسواق</p>
-    <p>صفوف النطاق: {row_count} · المقام: {outcome.denominator} مغلقة مقاسة</p>
-    <p>نسبة الفوز: {outcome.win_rate_pct == null ? "لا نتيجة مقاسة" : <bdi>{outcome.win_rate_pct}%</bdi>} · رابحة {outcome.wins} · خاسرة {outcome.losses} · متعادلة {outcome.breakeven}</p>
-    <p className="text-muted-foreground">المنهج: <bdi>{outcome.method}</bdi> · أساس النتيجة: عائد سعري، لا عائد رأس مال. لا تدخل الخطط المركبة والورقي والسجلات الظلية{scope.kind === "PERSONAL_SCALAR_TRADES" ? " والمراقبة خارج سجل الصفقات" : ""} في هذا النطاق.</p>
+    <p>صفوف النطاق: {showCount(row_count)} · المقام: {denominator ?? "غير متاح"} مغلقة مقاسة</p>
+    <p>نسبة الفوز: {winRate ? <><bdi>{winRate}</bdi> · رابحة {wins} من {denominator}</> : denominator === 0 ? "لا نتيجة مقاسة" : "غير متاح"} · خاسرة {showCount(outcome.losses)} · متعادلة {showCount(outcome.breakeven)}</p>
+    <p className="text-muted-foreground">السجل الكامل يشمل مختلف الحالات ضمن نطاقه، لكن النتيجة من {analyst ? "التوصيات المغلقة المقاسة" : "الصفقات المفعّلة المغلقة المقاسة"} فقط. لا يدخل عائد المركز المفتوح في المقام.</p>
+    <p className="text-muted-foreground">المنهج: {method} · أساس النتيجة: عائد سعري، لا عائد رأس مال. لا تدخل الخطط المركبة والورقي والسجلات الظلية{scope.kind === "PERSONAL_SCALAR_TRADES" ? " والمراقبة خارج سجل الصفقات" : ""} في هذا النطاق.</p>
     {Object.keys(outcome.basis_mix).length ? <p>مزيج الأسس: {Object.entries(outcome.basis_mix).map(([basis, n]) => <span key={basis} className="me-3 inline-block"><bdi>{({ WEIGHTED_EXITS: "خروجات موزونة", LEGACY_LAST_EXIT: "آخر خروج قديم", EXITS_INCOMPLETE: "خروجات ناقصة" } as Record<string, string>)[basis] ?? basis}</bdi>: {n}</span>)}</p> : null}
     <p className="text-muted-foreground">لملف CSV الكامل لهذا النطاق، أرسل <bdi>/export</bdi> في محادثتك الخاصة مع البوت فقط.</p>
   </div>;
@@ -165,7 +180,10 @@ export default function Workspace() {
   // Stage B: the Web reads the same A1 Core result contract the bot/channel cards render.
   // The headline number keeps its explicit denominator, win-rate numerator, basis mix,
   // excluded rows and the not-a-capital-return assumption — never a bare percentage.
-  const contract = (performance?.result_contract ?? null) as {
+  const result = (performance?.result_contract ?? null) as {
+    contract_version?: string;
+    scope?: string;
+    unit?: string;
     value?: string | null;
     availability?: string;
     denominator?: number;
@@ -175,15 +193,16 @@ export default function Workspace() {
     counts?: { winning?: number; losing?: number; breakeven?: number };
     win_rate_pct?: { value?: string | null; numerator?: number; denominator?: number };
   } | null;
-  const denominator = typeof contract?.denominator === "number" && Number.isSafeInteger(contract.denominator) ? contract.denominator : null;
+  const contract = result?.contract_version === "A1" && result.scope === "PERSONAL_CLOSED_ACTIVATED"
+    && result.unit === "PRICE_RETURN_PCT" && result.not_capital_return === true ? result : null;
+  const denominator = readCount(contract?.denominator);
   const measured = contract?.availability === "MEASURED" && denominator !== null && denominator > 0;
   const noSample = contract?.availability === "NO_RESULT" && denominator === 0;
-  const readPercentage = (value: string | null | undefined) => typeof value === "string" && value.trim() && Number.isFinite(Number(value)) ? `${value}%` : null;
-  const priceReturn = measured ? readPercentage(contract?.value) : null;
+  const priceReturn = measured ? percentText(contract?.value) : null;
   const wins = contract?.win_rate_pct;
   const winRate = measured && denominator !== null && wins?.denominator === denominator && typeof wins.numerator === "number"
     && Number.isSafeInteger(wins.numerator) && wins.numerator >= 0 && wins.numerator <= denominator
-    ? readPercentage(wins.value) : null;
+    ? percentText(wins.value) : null;
   // The snapshot and tracked recommendations are independent Core reads.
   const trackedItems = !recommendations.isError && recommendations.fetchStatus !== "paused" &&
     Array.isArray(recommendations.data?.items) ? recommendations.data.items : undefined;
@@ -205,44 +224,65 @@ export default function Workspace() {
         <Button asChild size="sm" variant="outline"><Link href="/recommendations">التوصيات المتتبعة</Link></Button>
         <Button asChild size="sm" variant="outline"><a href="#my-alerts">تنبيهاتي</a></Button>
         <Button asChild size="sm" variant="outline"><a href="#my-channels" onClick={() => setManagingChannels(true)}>قنواتي ومتابعاتي</a></Button>
-        <Button asChild size="sm" variant="outline"><a href="#account-record">سجل الحساب</a></Button>
+        <Button asChild size="sm" variant="outline"><a href="#account-record">تقارير الأداء</a></Button>
         <Button asChild size="sm" variant="ghost"><Link href="/signal-discovery">اكتشاف الإشارات المنشورة</Link></Button>
       </nav>
     </header>
     <MyAlerts/>
     <TodayTracked items={trackedItems} asOf={trackedItems ? recommendations.data?.as_of : undefined} refreshing={Boolean(trackedRefreshing)} readNote={recsNote}/>
     <MyChannelFollowing open={managingChannels} onToggle={() => setManagingChannels(open => !open)}/>
-    <div className={`mt-3 grid gap-3 ${analystMode ? "lg:grid-cols-2" : ""}`}>
-      <TodayDrafts canCreate={canCreate}/>
-      {analystMode ? <TodayAnalyst data={analystData} refreshing={analyst.isFetching} loading={analyst.isLoading || (!analystData && analyst.isFetching)}/> : null}
-    </div>
-    <section id="account-record" aria-labelledby="account-record-heading" className="mt-6 scroll-mt-6 rounded-2xl border border-white/10 bg-card/70 p-4">
-      <h2 id="account-record-heading" className="font-semibold">ملخص سجل الحساب</h2>
-      <p className="mt-1 text-xs text-slate-300">السجل الشخصي، منفصل عن سجل توصيات المحلل. النطاق والمقام كما يردان من Core.</p>
-      <div id="account-record-provenance" className="mt-1"><CoreReadStamp source="قراءة المحفظة ونتيجة سجل الصفقات" time={model?.as_of} refreshing={stale}/></div>
-    </section>
-    {snapshotPaused ? <section role="status" className="mt-6 rounded-3xl border border-amber-300/20 bg-amber-300/[.05] p-6 text-sm text-amber-100">قراءة المراكز متوقفة مؤقتاً. ستستأنف عند عودة الاتصال.</section> : null}
-    {!snapshotPaused && snapshot.isLoading ? <section className="mt-6 rounded-3xl border border-white/10 bg-card/70 p-6 text-sm text-muted-foreground">جارٍ تحميل مراكزك وتوصياتك…</section> : null}
-    {!snapshotPaused && (snapshot.isError || (!snapshot.isLoading && !model)) ? <section className="mt-6 rounded-3xl border border-amber-300/20 bg-amber-300/[.05] p-6"><h2 className="font-semibold text-amber-100">تعذر تحميل القراءة الحية</h2><p className="mt-2 text-sm leading-6 text-muted-foreground">{model ? "تعذر تحديث المراكز الآن. أرقام المراكز من آخر قراءة ناجحة وقد تكون قديمة." : "لم تُعرض أي بيانات بديلة للمراكز. يمكنك مراجعة سجلات التتبع إذا نجحت قراءتها."}</p></section> : null}
-    {model ? <>
-      <div className="mt-3 grid gap-4 sm:grid-cols-2 xl:grid-cols-4" aria-labelledby="account-record-heading" aria-describedby="account-record-provenance">
-        <KpiCard label="مراكز مفتوحة" value={String(showCount(model.portfolio.open_position_count))} change={stale ? "من آخر قراءة ناجحة" : "حسب آخر تحديث"} icon={<WalletCards className="h-4 w-4" />} />
-        <KpiCard label="مجموع نسب العائد السعري للصفقات المغلقة" value={priceReturn ?? (noSample ? "لا نتيجة مقاسة" : "غير متاح")} change={priceReturn ? `${denominator} صفقة مفعّلة مغلقة مقاسة · ليس عائد رأس المال` : noSample ? "لا صفقات مغلقة بنتيجة مقاسة" : "النتيجة ونطاقها غير متاحين في هذه القراءة"} icon={<ArrowUpRight className="h-4 w-4" />} tone="emerald" />
-        <KpiCard label="نسبة الفوز" value={winRate ?? (noSample ? "لا نتيجة مقاسة" : "غير متاح")} change={winRate ? `${wins?.numerator} من ${denominator} صفقة مفعّلة مغلقة مقاسة` : noSample ? "لا صفقات مغلقة بنتيجة مقاسة" : "النسبة أو مقامها غير متاح في هذه القراءة"} icon={<Activity className="h-4 w-4" />} tone="cyan" />
-        <KpiCard label="صفقات مفعلة" value={String(showCount(funnel?.activated))} change="دورة حياة السجلات" icon={<CircleDollarSign className="h-4 w-4" />} tone="violet" />
+    <div className="mt-3"><TodayDrafts canCreate={canCreate}/></div>
+    <section id="account-record" tabIndex={-1} aria-labelledby="performance-reports-heading" className="mt-6 min-w-0 space-y-3 scroll-mt-6 rounded-2xl border border-cyan-300/20 bg-card/70 p-3 outline-none focus-visible:outline-2 focus-visible:outline-cyan-300 sm:p-5">
+      <header>
+        <h2 id="performance-reports-heading" className="text-xl font-semibold text-cyan-100">تقارير الأداء الموحدة</h2>
+        <p className="mt-1 text-xs leading-relaxed text-slate-300">نتيجة سجل الحساب، تقرير المحلل المأذون، ونطاق التصدير في مكان واحد. لكل قراءة نطاق ومقام منفصلان؛ لا نجمع نتائجها.</p>
+      </header>
+      <section aria-labelledby="account-record-heading" className="space-y-2 rounded-xl border border-white/10 bg-slate-950/30 p-3">
+        <h3 id="account-record-heading" className="font-semibold">ملخص سجل الحساب</h3>
+        <p className="text-xs leading-relaxed text-slate-300">كل الفترة · جميع الأسواق · صفقات الحساب الشخصية الفردية. النتيجة السعريّة للصفقات المفعّلة المغلقة ذات القيمة المسجّلة؛ لا تدخل المراكز المفتوحة.</p>
+        <div id="account-record-provenance" className="flex flex-wrap items-center justify-between gap-2">
+          <CoreReadStamp source="قراءة المحفظة ونتيجة سجل الصفقات" time={model?.as_of} refreshing={stale}/>
+          {model ? <StatusPill value={stale ? "CORE_STALE" : "CORE_LIVE"} /> : null}
+        </div>
+        {snapshotPaused ? <section role="status" className="mt-3 rounded-xl border border-amber-300/20 bg-amber-300/[.05] p-6 text-sm text-amber-100">قراءة المراكز متوقفة مؤقتاً. ستستأنف عند عودة الاتصال.</section> : null}
+        {!snapshotPaused && snapshot.isLoading ? <section className="mt-3 rounded-xl border border-white/10 bg-card/70 p-6 text-sm text-muted-foreground">جارٍ تحميل مراكزك وتوصياتك…</section> : null}
+        {!snapshotPaused && (snapshot.isError || (!snapshot.isLoading && !model)) ? <section className="mt-3 rounded-xl border border-amber-300/20 bg-amber-300/[.05] p-6"><h2 className="font-semibold text-amber-100">تعذر تحميل القراءة الحية</h2><p className="mt-2 text-sm leading-6 text-muted-foreground">{model ? "تعذر تحديث المراكز الآن. أرقام المراكز من آخر قراءة ناجحة وقد تكون قديمة." : "لم تُعرض أي بيانات بديلة للمراكز. يمكنك مراجعة سجلات التتبع إذا نجحت قراءتها."}</p></section> : null}
+        {model ? <>
+          <div className="mt-3 grid grid-cols-2 gap-2 xl:grid-cols-4 [&>div]:min-w-0 [&>div]:p-3 sm:[&>div]:p-5" aria-labelledby="account-record-heading" aria-describedby="account-record-provenance">
+            <KpiCard label="مجموع نسب العائد السعري للصفقات المغلقة" value={priceReturn ?? (noSample ? "لا نتيجة مقاسة" : "غير متاح")} change={priceReturn ? `${denominator} صفقة مفعّلة مغلقة مقاسة · ليس عائد رأس المال` : noSample ? "لا صفقات مغلقة بنتيجة مقاسة" : "النتيجة ونطاقها غير متاحين في هذه القراءة"} icon={<ArrowUpRight className="h-4 w-4" />} tone="emerald" />
+            <KpiCard label="نسبة الفوز" value={winRate ?? (noSample ? "لا نتيجة مقاسة" : "غير متاح")} change={winRate ? `${wins?.numerator} من ${denominator} صفقة مفعّلة مغلقة مقاسة` : noSample ? "لا صفقات مغلقة بنتيجة مقاسة" : "النسبة أو مقامها غير متاح في هذه القراءة"} icon={<Activity className="h-4 w-4" />} tone="cyan" />
+            <KpiCard label="مراكز مفتوحة" value={String(showCount(model.portfolio.open_position_count))} change={stale ? "من آخر قراءة ناجحة" : "حسب آخر تحديث"} icon={<WalletCards className="h-4 w-4" />} />
+            <KpiCard label="صفقات مفعلة" value={String(showCount(funnel?.activated))} change="دورة حياة السجلات" icon={<CircleDollarSign className="h-4 w-4" />} tone="violet" />
+          </div>
+          <p className="text-xs leading-relaxed text-slate-300">عداد المراكز من لقطة المتابعة، ويشمل السجلات المعلّقة، وللمحلل قد يشمل توصياته غير المغلقة. ليس مقام نتيجة الحساب.</p>
+          {contract ? <section className="mt-3 rounded-xl border border-white/8 bg-card/70 p-5"><SectionTitle eyebrow="نتيجة الأداء" title="أساس نتيجة الأداء" />{measured ? <div className="mt-4 grid gap-3 text-sm sm:grid-cols-2"><p className="rounded-2xl border border-white/8 bg-white/[.025] p-4">المقام: <span className="font-semibold">{denominator}</span> صفقة مفعلة مغلقة · رابحة {showCount(contract.counts?.winning)} / خاسرة {showCount(contract.counts?.losing)} / تعادل {showCount(contract.counts?.breakeven)}</p><p className="rounded-2xl border border-white/8 bg-white/[.025] p-4">الأساس: موزونة الخروجات {showCount(contract.basis_mix?.WEIGHTED_EXITS)} · آخر خروج قديم {showCount(contract.basis_mix?.LEGACY_LAST_EXIT)} · خروجات غير مكتملة {showCount(contract.basis_mix?.EXITS_INCOMPLETE)}</p></div> : <p className="mt-4 rounded-2xl border border-dashed border-white/10 p-4 text-sm text-muted-foreground">{noSample ? "لا نتيجة مقاسة بعد؛ المقام صفر صفقة مفعلة مغلقة." : "أساس النتيجة غير متاح في هذه القراءة."}</p>}<ExclusionReasons value={snapshotUnavailable ? undefined : contract.excluded}/><p className="mt-3 text-xs text-muted-foreground">مجموع نسب عائد سعري بلا رافعة؛ ليس عائد رأس مال أو محفظة.</p></section> : null}
+        </> : null}
+        {(!model || !contract) && !snapshot.isLoading ? <p className="text-sm text-slate-300">أسباب الاستبعاد غير متاحة. أساس النتيجة: غير متاح.</p> : null}
+        <div className="rounded-lg border border-white/10 bg-slate-950/35 p-3 text-xs leading-relaxed text-slate-300">
+          <p><strong className="text-slate-100">عائد جزئي محقّق للمراكز المفتوحة: غير متاح.</strong> متابعة المراكز تعرض قراءة سعرية حية، لا نتيجة جزئية محققة أو عائداً كلياً مغلقاً.</p>
+          <p className="mt-1">إذا ورد أساس «خروجات غير مكتملة» فهو وصف لقيمة مخزّنة في العينة المغلقة، لا إثبات اكتمال الخروجات.</p>
+          {model ? <a href="#open-positions" className="mt-2 inline-block text-cyan-200 underline underline-offset-2">انتقل إلى لقطة المراكز</a> : null}
+        </div>
+      </section>
+      <div className="grid items-start gap-2 lg:grid-cols-2">
+        {analystMode ? <TodayAnalyst data={analystData} refreshing={analyst.isFetching} loading={analyst.isLoading || (!analystData && analyst.isFetching)}/> : <section aria-labelledby="reports-analyst-limited" className="rounded-xl border border-white/10 bg-slate-950/30 p-3"><h3 id="reports-analyst-limited" className="font-semibold">تقرير المحلل الخاص</h3><p className="mt-1 text-xs text-slate-300">غير متاح لهذا الدور من قراءة لوحة المحلل. لا يُستبدل بنتيجة سجل الحساب.</p></section>}
+        <section aria-labelledby="reports-channel" className="rounded-xl border border-white/10 bg-slate-950/30 p-3">
+          <h3 id="reports-channel" className="font-semibold">أداء قناة بعينها</h3>
+          <p className="mt-1 text-xs leading-relaxed text-slate-300"><strong className="text-slate-100">غير متاح من قراءات Web الحالية.</strong> المتابعة وحالة النشر لا تعيدان مقام أداء قناة. لا تُنسب نتائج المحلل أو الحساب إلى قناة.</p>
+        </section>
       </div>
-      {contract ? <section className="mt-6 rounded-3xl border border-white/8 bg-card/70 p-5"><SectionTitle eyebrow="نتيجة الأداء" title="أساس نتيجة الأداء" /><CoreReadStamp source="نتيجة سجل الصفقات" time={model.as_of} refreshing={stale}/>{measured ? <div className="mt-4 grid gap-3 text-sm sm:grid-cols-2"><p className="rounded-2xl border border-white/8 bg-white/[.025] p-4">المقام: <span className="font-semibold">{denominator}</span> صفقة مفعلة مغلقة · رابحة {showCount(contract.counts?.winning)} / خاسرة {showCount(contract.counts?.losing)} / تعادل {showCount(contract.counts?.breakeven)}</p><p className="rounded-2xl border border-white/8 bg-white/[.025] p-4">الأساس: موزونة الخروجات {showCount(contract.basis_mix?.WEIGHTED_EXITS)} · آخر خروج قديم {showCount(contract.basis_mix?.LEGACY_LAST_EXIT)} · خروجات غير مكتملة {showCount(contract.basis_mix?.EXITS_INCOMPLETE)}</p></div> : <p className="mt-4 rounded-2xl border border-dashed border-white/10 p-4 text-sm text-muted-foreground">{noSample ? "لا نتيجة مقاسة بعد؛ المقام صفر صفقة مفعلة مغلقة." : "أساس النتيجة غير متاح في هذه القراءة."}</p>}<ExclusionReasons value={snapshotUnavailable ? undefined : contract.excluded}/><p className="mt-3 text-xs text-muted-foreground">مجموع نسب عائد سعري غير مدروس الرافعة — ليس عائد رأس مال ولا محفظة.</p></section> : null}
-      <section className="mt-6 rounded-3xl border border-cyan-300/15 bg-cyan-300/[.04] p-5"><div className="flex flex-wrap items-center justify-between gap-3"><div><p className="text-xs font-semibold uppercase tracking-[.16em] text-cyan-300">آخر تحديث</p><h2 className="mt-1 font-semibold">مصدر البيانات ووقت القراءة</h2></div><StatusPill value={stale ? "CORE_STALE" : "CORE_LIVE"} /></div><div className="mt-2"><CoreReadStamp source="لقطة مراكز الحساب" time={model.as_of} refreshing={stale}/></div></section>
-    </> : null}
-    {(!model || !contract) && !snapshot.isLoading ? <section className="mt-6 rounded-3xl border border-white/8 bg-card/70 p-5"><SectionTitle title="أسباب الاستبعاد"/><ExclusionReasons value={undefined}/></section> : null}
-    <FunnelLifecycle value={funnel} loading={snapshot.isLoading} time={model?.as_of} refreshing={stale}/>
-    <section id="private-ledger" className="mt-6 scroll-mt-6 rounded-3xl border border-white/10 bg-card/70 p-5">
-      <SectionTitle eyebrow="سجل خاص" title="نطاق تصدير سجل الأداء" action={<Button aria-expanded={showExportScope} type="button" variant="outline" onClick={() => setShowExportScope(open => !open)}>{showExportScope ? "إخفاء ملخص التصدير" : "عرض ملخص التصدير"}</Button>}/>
-      {showExportScope ? <PrivateLedgerSummary/> : null}
+      <section id="private-ledger" aria-labelledby="performance-export-heading" className="scroll-mt-6 rounded-xl border border-white/10 bg-slate-950/30 p-3">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div><h3 id="performance-export-heading" className="font-semibold">نطاق تصدير سجل الأداء</h3><p className="mt-1 text-xs text-slate-300">قراءة خاصة عند الطلب، بمقامها ووقت قراءتها. ليست قراءة المحفظة الحية.</p></div>
+          <Button aria-expanded={showExportScope} type="button" variant="outline" onClick={() => setShowExportScope(open => !open)}>{showExportScope ? "إخفاء ملخص التصدير" : "عرض ملخص التصدير"}</Button>
+        </div>
+        {showExportScope ? <PrivateLedgerSummary/> : null}
+      </section>
     </section>
+    <FunnelLifecycle value={funnel} loading={snapshot.isLoading} time={model?.as_of} refreshing={stale}/>
     <div className="mt-6 grid gap-2"><CoreConnectionStatus/><LiveSignalStatus/></div>
     {model ? <>
-      <section className="mt-6 rounded-3xl border border-white/8 bg-card/70 p-5"><SectionTitle eyebrow="المراكز" title={stale ? "المراكز الشخصية · آخر قراءة ناجحة" : "المراكز الشخصية الحية"} /><CoreReadStamp source="قراءة المراكز الشخصية" time={model.as_of} refreshing={stale}/>{positions.length === 0 ? <p className="mt-5 rounded-2xl border border-dashed border-white/10 p-5 text-sm text-muted-foreground">{stale ? "لا توجد مراكز مفتوحة في آخر قراءة ناجحة." : "لا توجد مراكز مفتوحة في القراءة الحالية."}</p> : <div className="mt-4 overflow-x-auto"><table className="w-full min-w-[760px] text-right"><thead className="text-[11px] uppercase tracking-[.12em] text-muted-foreground"><tr><th className="pb-3 font-medium">المرجع</th><th className="pb-3 font-medium">الأصل</th><th className="pb-3 font-medium">سعر الدخول</th><th className="pb-3 font-medium">{stale ? "السعر (آخر قراءة ناجحة)" : "السعر الحي"}</th><th className="pb-3 font-medium">المصدر</th><th className="pb-3 font-medium">الحالة</th><th className="pb-3 font-medium">الحماية</th><th className="pb-3 text-left font-medium">{stale ? "PnL (آخر قراءة ناجحة)" : "PnL حي"}</th></tr></thead><tbody>{positions.map(position => { const direction = positionDirection(position.side); const { priceCell, pnlCell } = positionMarketCells({ price: position.live_price, pnl: position.pnl_live_pct }); return <tr key={position.id} className="border-t border-white/6 text-sm"><td className="py-4 font-mono text-xs text-slate-300">UT-{position.id}</td><td className="py-4"><span className="font-medium">{position.asset}</span><span className={`mr-2 text-xs ${direction.tone}`}>{direction.label}</span></td><td className="py-4 text-muted-foreground">{recordedPositionPrice(position.entry)}</td><td className="py-4 text-muted-foreground">{priceCell}</td><td className="py-4 text-xs text-muted-foreground">{positionSourceLabel(position.source_type)}</td><td className="py-4"><StatusPill value={position.status}/></td><td className="py-4 text-xs text-muted-foreground">{positionProtectionLabel(position.protection)}</td>{pnlCell}</tr>; })}</tbody></table></div>}</section>
+      <section id="open-positions" className="mt-6 scroll-mt-6 rounded-3xl border border-white/8 bg-card/70 p-5"><SectionTitle eyebrow="المراكز" title={stale ? "المراكز الشخصية · آخر قراءة ناجحة" : "المراكز الشخصية الحية"} /><CoreReadStamp source="قراءة المراكز الشخصية" time={model.as_of} refreshing={stale}/>{positions.length === 0 ? <p className="mt-5 rounded-2xl border border-dashed border-white/10 p-5 text-sm text-muted-foreground">{stale ? "لا توجد مراكز مفتوحة في آخر قراءة ناجحة." : "لا توجد مراكز مفتوحة في القراءة الحالية."}</p> : <div className="mt-4 overflow-x-auto"><table className="w-full min-w-[760px] text-right"><thead className="text-[11px] uppercase tracking-[.12em] text-muted-foreground"><tr><th className="pb-3 font-medium">المرجع</th><th className="pb-3 font-medium">الأصل</th><th className="pb-3 font-medium">سعر الدخول</th><th className="pb-3 font-medium">{stale ? "السعر (آخر قراءة ناجحة)" : "السعر الحي"}</th><th className="pb-3 font-medium">المصدر</th><th className="pb-3 font-medium">الحالة</th><th className="pb-3 font-medium">الحماية</th><th className="pb-3 text-left font-medium">{stale ? "PnL (آخر قراءة ناجحة)" : "PnL حي"}</th></tr></thead><tbody>{positions.map(position => { const direction = positionDirection(position.side); const { priceCell, pnlCell } = positionMarketCells({ price: position.live_price, pnl: position.pnl_live_pct }); return <tr key={position.id} className="border-t border-white/6 text-sm"><td className="py-4 font-mono text-xs text-slate-300">UT-{position.id}</td><td className="py-4"><span className="font-medium">{position.asset}</span><span className={`mr-2 text-xs ${direction.tone}`}>{direction.label}</span></td><td className="py-4 text-muted-foreground">{recordedPositionPrice(position.entry)}</td><td className="py-4 text-muted-foreground">{priceCell}</td><td className="py-4 text-xs text-muted-foreground">{positionSourceLabel(position.source_type)}</td><td className="py-4"><StatusPill value={position.status}/></td><td className="py-4 text-xs text-muted-foreground">{positionProtectionLabel(position.protection)}</td>{pnlCell}</tr>; })}</tbody></table></div>}</section>
       <section className="mt-6"><SectionTitle eyebrow={stale ? "آخر قراءة ناجحة" : "نتائج التوصيات الحالية"} title={stale ? "التوصيات المتصلة بمراكزك · آخر قراءة ناجحة" : "التوصيات المتصلة بمراكزك"} /><CoreReadStamp source="قراءة المراكز الشخصية" time={model.as_of} refreshing={stale}/>{positions.length === 0 ? <p className="mt-4 text-sm text-muted-foreground">{stale ? "لا توجد توصيات مفعلة في آخر قراءة ناجحة." : "لا توجد توصيات مفعلة لعرضها حالياً."}</p> : <div className="mt-4 grid gap-4 lg:grid-cols-3">{positions.slice(0, 3).map(position => <article key={position.id} className="rounded-3xl border border-white/8 bg-card/70 p-5"><div className="flex items-start justify-between"><div><p className="font-mono text-[11px] text-cyan-300">UT-{position.id}</p><h3 className="mt-2 text-xl font-semibold">{position.asset}</h3></div><StatusPill value={position.status}/></div><p className={`mt-4 text-sm ${positionDirection(position.side).tone}`}>{positionDirection(position.side).label} · {positionSourceLabel(position.source_type)}</p><div className="mt-5 grid grid-cols-2 gap-3 text-xs"><div className="rounded-xl bg-white/[.04] p-3"><p className="text-muted-foreground">سعر الدخول</p><p className="mt-1 font-medium">{recordedPositionPrice(position.entry)}</p></div><div className="rounded-xl bg-white/[.04] p-3"><p className="text-muted-foreground">وقف الخسارة</p><p className="mt-1 font-medium">{recordedPositionPrice(position.stop_loss)}</p></div></div><p className="mt-4 text-xs text-muted-foreground">الأهداف: {Array.isArray(position.targets) && position.targets.length ? position.targets.map(target => recordedPositionPrice(target?.price)).join(" · ") : "غير متاح"}</p><p className="mt-2 text-xs text-muted-foreground">الحماية: {positionProtectionLabel(position.protection)}</p></article>)}</div>}</section>
     </> : null}
   </main></DashboardLayout>;
