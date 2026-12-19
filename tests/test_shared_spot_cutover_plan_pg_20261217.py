@@ -221,13 +221,16 @@ async def test_plan_transition_replies_are_bound_ordered_and_dispatched_once(pla
         assert (await outbox._deliver_one(r.id, repo._to_entity(rec)))['bucket'] == 'skipped'
     calls = notifier.post_notification_reply.await_args_list
     assert len(calls) == 4
-    for call, label, ev in zip(calls, ('تم التفعيل', 'تم ملء رجل الدخول', 'الهدف 1 · إغلاق جزئي', 'إغلاق بالوقف'), events):
+    for call, label, ev in zip(calls, ('تفعّلت التوصية', 'تحقّق مستوى دخول إضافي', 'تحقّق الهدف 1 · إغلاق جزئي', 'تحقّق الوقف · إغلاق كامل'), events):
         assert call.args[:2] == (CHANNEL, 11) and call.kwargs == {'require_reply': True}
-        assert label in call.args[2] and f'الحدث #{ev.id}' in call.args[2]
-        assert f'وقت الحفظ UTC: {ev.event_timestamp.astimezone(timezone.utc).isoformat()}' in call.args[2]
+        text = call.args[2]
+        assert label in text and f'الحدث #{ev.id}' not in text and 'UTC' not in text
+        assert 'الحجم المتبقي' in text and ev.event_timestamp is not None
         if missing_first_clock and ev.event_type == 'ACTIVATED':
             assert 'plan_venue_clock' not in ev.event_data
-            assert 'وقت الحدث في المنصة غير مثبت' in call.args[2]
         else:
-            assert f"وقت رصد المنصة UTC: {ev.event_data['plan_venue_clock']['utc']}" in call.args[2]
+            assert ev.event_data['plan_venue_clock']['utc'] not in text
+        if ev.event_type in ('PARTIAL', 'FINAL_CLOSE'):
+            assert 'عائد سعري' in text and 'الأساس:' in text
+            assert ev.event_data['result_basis'] == 'WEIGHTED_EXITS'
     assert all(r.attempts == 1 and r.sent_at is not None for r in replies)

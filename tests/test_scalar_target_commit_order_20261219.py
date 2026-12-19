@@ -255,7 +255,7 @@ def child(url, phase):
         assert effect(after) == effect(boundary) and after[4][:2] == boundary[4]
         assert effect(after)[1][1]['lifecycle_close_percent'] == 40 and effect(after)[1][1]['price'] == 110
         assert len(after[5]) == 3 and all(kind != 'CLOSE' for kind, _ in after[5]), after
-        assert sum('Hit TP1' in text for _, text in after[5]) == 1
+        assert sum('تحقّق الهدف 1' in text for _, text in after[5]) == 1
         edit([tp1, {'price':'145', 'close_percent':60}])
         assert asyncio.run(alert.build_triggers_index())
         asyncio.run(evaluate(alert.active_triggers['BTCUSDT:Futures'][0], 145))
@@ -393,7 +393,7 @@ def child(url, phase):
         assert accepted[:3] == ('ACTIVE', D(100 - new_tp1['close_percent']), None)
         assert [kind for kind, _ in effect(accepted)] == ['TP1_HIT','PARTIAL']
         assert effect(accepted)[0][1]['price'] == float(new_tp1['price'])
-        assert len(accepted[5]) == len(boundary[5]) + 2 and sum('Hit TP1' in text for _, text in accepted[5]) == 1
+        assert len(accepted[5]) == len(boundary[5]) + 2 and sum('تحقّق الهدف 1' in text for _, text in accepted[5]) == 1
     print('SCALAR_TARGET_COMMIT_ORDER_PROVEN', phase)
 
 

@@ -2,7 +2,6 @@ import asyncio
 import json
 import inspect
 import logging
-from html import escape
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -24,6 +23,7 @@ from capitalguard.domain.native_spot_paper import is_native_spot_paper_revision
 from capitalguard.application.services.publication_pickup_trace import PickupScan, PickupTrace, Stamp, pickup_stamp
 from capitalguard.domain.ports import NotificationReplyAnchorUnavailable, TelegramReplyOriginalNotFound
 from capitalguard.infrastructure.db.uow import session_scope
+from capitalguard.interfaces.formatting.channel_lifecycle import channel_lifecycle_notice
 from capitalguard.infrastructure.observability.metrics import (
     OUTBOX_ATTEMPTS_TOTAL,
     OUTBOX_DELIVERIES_TOTAL,
@@ -243,37 +243,28 @@ class PublicationOutboxService:
         position = effect.get('position')
         if type(position) is not int or position < 0:
             return None
+        kind = None
         if row.event_type in ('ACTIVATED', 'ENTRY_LEG_FILLED') and effect.get('kind') == 'FILL':
             leg = effect.get('leg')
             if type(leg) is not int or not 0 <= leg < 2:
                 return None
-            label = 'تم التفعيل' if row.event_type == 'ACTIVATED' else 'تم ملء رجل الدخول'
-            label += f' · الرجل {leg + 1}'
+            label = ('تفعّلت التوصية' if row.event_type == 'ACTIVATED' else 'تحقّق مستوى دخول إضافي')
+            label += f' · مستوى الدخول {leg + 1}'
         elif row.event_type in ('PARTIAL', 'FINAL_CLOSE') and effect.get('kind') == 'TARGET':
             target = effect.get('target')
             if type(target) is not int or target < 1:
                 return None
-            label = f'الهدف {target} · ' + ('إغلاق جزئي' if row.event_type == 'PARTIAL' else 'إغلاق كامل')
-        elif row.event_type == 'FINAL_CLOSE' and effect.get('kind') == 'STOP':
-            label = 'إغلاق بالوقف'
+            kind = 'partial' if row.event_type == 'PARTIAL' else 'total'
+            label = f'تحقّق الهدف {target} · ' + ('إغلاق جزئي' if kind == 'partial' else 'إغلاق كامل')
+        elif row.event_type in ('PARTIAL', 'FINAL_CLOSE') and effect.get('kind') == 'STOP':
+            kind = 'partial' if row.event_type == 'PARTIAL' else 'total'
+            label = 'تحقّق الوقف · ' + ('إغلاق جزئي' if kind == 'partial' else 'إغلاق كامل')
         else:
             return None
-        when = row.event_timestamp
-        persisted = when.astimezone(timezone.utc).isoformat() if when is not None and when.utcoffset() is not None else 'غير مثبت'
-        clock = data.get('plan_venue_clock')
-        venue_note = 'وقت الحدث في المنصة غير مثبت'
-        if isinstance(clock, dict) and clock.get('basis') in ('VENUE_POINT', 'FINAL_CANDLE_END'):
-            try:
-                stamp = datetime.fromisoformat(clock.get('utc'))
-            except (TypeError, ValueError):
-                stamp = None
-            if stamp is not None and stamp.utcoffset() == timedelta(0):
-                clock_label = 'وقت رصد المنصة UTC' if clock['basis'] == 'VENUE_POINT' else 'وقت حد الشمعة النهائية UTC'
-                venue_note = f'{clock_label}: {stamp.isoformat()}'
-        price = escape(str(effect.get('price', '')))
-        return (f'خطة الدخول · {label} عند {price}\n{venue_note}\n'
-                f'وقت الحفظ UTC: {persisted} · الحدث #{row.id} · الموضع التسلسلي {position}\n'
-                'دورة حياة ورقية؛ تنفيذ الصفقة على المنصة غير مثبت.')
+        return channel_lifecycle_notice(label, price=effect.get('price'), closed_share=effect.get('close_share'),
+                                        remaining=0 if kind == 'total' else data.get('notice_remaining_pct'),
+                                        result=data.get('weighted_price_return_pct'), basis=data.get('result_basis'),
+                                        kind=kind, funded=True)
 
     def enqueue_operation(
         self,
@@ -582,6 +573,7 @@ class PublicationOutboxService:
             )
 
         reply_message_id = None
+        analysis_markup = None
         send_started_at = telegram_confirmed_at = None
         acknowledgements = []
         ack_context = telegram_ack.set(acknowledgements if operation in {"CREATE", "UPDATE"} else None)
@@ -606,6 +598,17 @@ class PublicationOutboxService:
                                                                                or pinned != target_message_id):
                     raise OrderedSpotDestinationChanged()
                 is_plan = getattr(recommendation_entity, 'native_order_kind', None) == 'PLAN'
+                if operation in _CHANNEL_NOTICE_OPERATIONS and getattr(self.notifier, 'supports_channel_notice_markup', False) is True:
+                    # Reuse the existing private analysis link, pinned to the actual CREATE receipt.
+                    # Ordered notices have their own anchor; require the same exact binding for the button.
+                    anchor = source if live_notice else self._original_live_post(session, recommendation_id, channel_id)
+                    username = getattr(self.notifier, 'bot_username', None)
+                    if anchor is not None and anchor[1] == target_message_id and username:
+                        from capitalguard.interfaces.telegram.keyboards import public_channel_keyboard
+                        analysis_markup = public_channel_keyboard(
+                            recommendation_id, username, analysis_only=True,
+                            **({'plan_delivery_id': anchor[0]} if is_plan else {'scalar_delivery_id': anchor[0]}),
+                        )
                 plan_delivery_id = delivery_id if is_plan and operation == PublicationDeliveryOperation.CREATE.value else None
                 scalar_delivery_id = None
                 if is_plan and operation == PublicationDeliveryOperation.UPDATE.value:
@@ -689,6 +692,8 @@ class PublicationOutboxService:
                 fn = self.notifier.post_notification_reply
                 args = (channel_id, target_message_id, text)
                 reply_options = {'require_reply': True} if single_send else {}
+                if analysis_markup is not None:
+                    reply_options['reply_markup'] = analysis_markup
                 send_started_at = datetime.now(timezone.utc)
                 if inspect.iscoroutinefunction(fn):
                     confirmed = await fn(*args, **reply_options)

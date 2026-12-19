@@ -142,7 +142,7 @@ async def test_review_exact_apply_timestamps_partial_size_outbox_and_restart(reg
     rows = env.s.query(PublicationDelivery).filter_by(recommendation_id=env.rec_id).all()
     notices = [r for r in rows if r.operation in ('REPLY', 'CLOSE')]
     assert len(rows) == 5 and len(notices) == 3
-    assert all(r.telegram_channel_id == CHANNEL and 'تأخر الرصد' in r.payload_json['text'] and r.payload_json['ordered_spot_reply_to'] == 20 for r in notices)
+    assert all(r.telegram_channel_id == CHANNEL and 'سُجّل بعد مراجعة أسعار سابقة' in r.payload_json['text'] and 'UTC' not in r.payload_json['text'] and r.payload_json['ordered_spot_reply_to'] == 20 for r in notices)
     assert len({r.idempotency_key for r in rows}) == len(rows)
     recreated = StaleRecommendationClosureService(env.life, MagicMock())
     result = await recreated.ordered_spot(env.rec_id, end=END, apply_key=reviewed['proof_key'], provider=inputs)

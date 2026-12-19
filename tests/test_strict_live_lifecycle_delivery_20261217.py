@@ -38,6 +38,7 @@ async def test_live_channel_notice_never_falls_back_or_resends(db_session, monke
     send = AsyncMock(side_effect=telegram_failure,
                      return_value=SimpleNamespace(message_id=603, chat=SimpleNamespace(id=CHANNEL)))
     notifier.bot = SimpleNamespace(send_message=send)
+    notifier._bot_username = "FixtureBot"
     outbox = PublicationOutboxService(repo, notifier)
     monkeypatch.setattr('capitalguard.application.services.publication_outbox_service.session_scope',
                         lambda: _session_scope_for(db_session))
@@ -87,6 +88,8 @@ async def test_live_channel_notice_never_falls_back_or_resends(db_session, monke
         assert kwargs['reply_parameters'].message_id == 501
         assert kwargs['reply_parameters'].allow_sending_without_reply is False
         assert 'allow_sending_without_reply' not in kwargs
+        button = kwargs['reply_markup'].inline_keyboard[0][0]
+        assert button.text == 'فتح التحليل' and button.url.endswith(f'analysis_post_{create.id}')
     else:
         send.assert_not_awaited()
     if case == 'sent':
@@ -136,6 +139,7 @@ async def test_missing_original_blocks_notice_not_first_tick_financial_commit(re
     send = AsyncMock()
     notifier = TelegramNotifier.__new__(TelegramNotifier)
     notifier.bot = SimpleNamespace(send_message=send)
+    notifier._bot_username = "FixtureBot"
     env.outbox.notifier = notifier
     await env.start()
     try:
