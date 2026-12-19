@@ -112,6 +112,6 @@ export default function RecommendationCandles({ snapshot, plan, freshQuotePrice 
         </BarChart>
       </ResponsiveContainer>
     </div>
-    {placed.length < lines.length ? <p className="text-xs text-slate-300">بعض الخطوط متقاربة أو متطابقة؛ الرقم والحصة والسعر لكل مستوى في القائمة أدناه.</p> : null}
+    {placed.length < lines.length ? <p className="text-xs text-slate-300">بعض الخطوط متقاربة أو متطابقة. راجع رقم كل مستوى وحصته وسعره في قائمة المستويات.</p> : null}
   </>;
 }

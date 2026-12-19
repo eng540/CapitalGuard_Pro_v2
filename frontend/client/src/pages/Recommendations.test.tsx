@@ -16,7 +16,7 @@ const marketRead = vi.fn((_input: unknown, _options: {enabled: boolean}) => ({is
 
 vi.mock("@/components/DashboardLayout", () => ({ default: ({ children }: { children: React.ReactNode }) => <main>{children}</main> }));
 vi.mock("@/components/finance-ui", () => ({
-  SectionTitle: ({ title }: { title: string }) => <h2>{title}</h2>,
+  SectionTitle: ({ title, action }: { title: string; action?: React.ReactNode }) => <header><h2>{title}</h2>{action}</header>,
   StatusPill: ({ value }: { value: string }) => <span>{value}</span>,
 }));
 vi.mock("@/lib/trpc", () => ({
@@ -551,4 +551,69 @@ describe("UserTrade close surface", () => {
     fireEvent.click(screen.getByText("تأكيد التحريك إلى التعادل"));
     expect(breakevenMutate).toHaveBeenCalledWith({ publicRef: "USR-000012/T-0003", idempotencyKey: "breakeven-command-01" });
   });
+  it("shows the stored phase, stop, ordered targets, shares and measured remaining together without deriving a result", () => {
+    const a = {...activeItem, open_size_percent:63.75, targets:[{price:"71500.125",close_percent:"36.25"},{price:72900,percent:50},{price:73500}],
+      timeline:[{event_type:"SOURCE_PARTIAL",event_timestamp:"2026-12-19T05:35:20+03:00"},{event_type:"TP1_HIT",event_timestamp:"2026-12-19T02:34:20Z"}]};
+    const b = {...a,public_ref:"PENDING-COPY",display_ref:"PENDING-COPY",asset:"ETHUSDT",status:"PENDING_ACTIVATION",open_size_percent:100,timeline:[]};
+    const c = {...a,public_ref:"CLOSED-COPY",display_ref:"CLOSED-COPY",asset:"SOLUSDT",status:"CLOSED",open_size_percent:0};
+    recommendationState = {...recommendationState, data:{items:[a,b,c]}};
+    render(<Recommendations/>);
+    const cards = screen.getAllByRole("article");
+    expect(cards.map(card => within(card).getByRole("heading",{level:2}).textContent)).toEqual(["BTCUSDT","ETHUSDT","SOLUSDT"]);
+    const first = within(cards[0]);
+    expect(first.getByText("مرحلة المتابعة المسجّلة")).toBeTruthy();
+    expect(first.getByText("إغلاق جزئي تبعاً للمصدر")).toBeTruthy();
+    expect(first.getByText("2026-12-19 02:35:20 UTC").getAttribute("dir")).toBe("ltr");
+    expect(first.getByText("وقف الخسارة").nextElementSibling?.textContent).toBe("69000");
+    expect(first.getByText("المتبقي من الحجم الأصلي").nextElementSibling?.textContent).toBe("63.75%");
+    const targets = within(first.getByRole("list", {name:"الأهداف بالترتيب المسجّل"})).getAllByRole("listitem");
+    expect(targets.map(target=>target.firstElementChild?.textContent)).toEqual(["الهدف 1","الهدف 2","الهدف 3"]);
+    expect(within(targets[0]).getByText("71500.125")).toBeTruthy();
+    expect(within(targets[0]).getByText("36.25%")).toBeTruthy();
+    expect(within(targets[1]).getByText("50%")).toBeTruthy();
+    expect(within(targets[2]).getByText("الحصة: غير متاحة")).toBeTruthy();
+    expect(first.getByText(/العائد الجزئي أو الكلي: لا ترد القيمة أو أساسها/)).toBeTruthy();
+    expect(within(cards[1]).getByText("المتبقي من الحجم الأصلي").nextElementSibling?.textContent).toBe("لا مركز مفتوح");
+    expect(within(cards[2]).getByText("المتبقي من الحجم الأصلي").nextElementSibling?.textContent).toBe("0%");
+    expect(detailRead.mock.calls.every(([,options])=>!options.enabled)).toBe(true);
+    for (const action of [mutate,cancelMutate,partialMutate,breakevenMutate,entryUpdateMutate]) expect(action).not.toHaveBeenCalled();
+  });
+
+  it("does not invent an amount, target or phase from partial prices and absent fields", () => {
+    const item = {...activeItem,open_size_percent:undefined,stop_loss:0,targets:undefined,timeline:undefined};
+    recommendationState = {...recommendationState,data:{items:[item]}};
+    detailState = {...detailState,data:{item}};
+    render(<Recommendations/>);
+    const card = within(screen.getByRole("article"));
+    expect(card.getByText("المتبقي من الحجم الأصلي").nextElementSibling?.textContent).toBe("غير متاح");
+    expect(card.getByText("وقف الخسارة").nextElementSibling?.textContent).toBe("غير متاح");
+    expect(card.getByText("لا أهداف مسجلة")).toBeTruthy();
+    expect(card.getByText("لا توجد أحداث مسجلة بعد.")).toBeTruthy();
+    fireEvent.click(card.getByRole("button",{name:"عرض التفاصيل"}));
+    const sheet = within(screen.getByRole("region",{name:"تفاصيل الصفقة والمتابعة"}));
+    expect(sheet.getByText("الحجم المتبقي").nextElementSibling?.textContent).toBe("غير متاح");
+    expect(sheet.getByText("لا أحداث مسجّلة في هذه القراءة.")).toBeTruthy();
+    expect(sheet.getByRole("region",{name:"أساس النتيجة"}).textContent).not.toMatch(/0%|100%/);
+  });
+
+  it("refreshes each existing read in place without opening a write or claiming a pending read is current", () => {
+    const listRefresh = vi.fn(); const detailRefresh = vi.fn();
+    recommendationState = {...recommendationState,refetch:listRefresh};
+    detailState = {...detailState,refetch:detailRefresh};
+    const view = render(<Recommendations/>);
+    fireEvent.click(screen.getByRole("button",{name:"تحديث القائمة"}));
+    expect(listRefresh).toHaveBeenCalledWith({cancelRefetch:false});
+    expect(detailRefresh).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button",{name:"عرض التفاصيل"}));
+    const sheet = within(screen.getByRole("region",{name:"تفاصيل الصفقة والمتابعة"}));
+    fireEvent.click(sheet.getByRole("button",{name:"تحديث السجل"}));
+    expect(detailRefresh).toHaveBeenCalledWith({cancelRefetch:false});
+    expect(listRefresh).toHaveBeenCalledTimes(1);
+    detailState = {...detailState,isFetching:true};
+    view.rerender(<Recommendations/>);
+    expect(sheet.getByText(/المعروض من القراءة السابقة/)).toBeTruthy();
+    expect((sheet.getByRole("button",{name:"تحديث السجل"}) as HTMLButtonElement).disabled).toBe(true);
+    for (const action of [mutate,cancelMutate,partialMutate,breakevenMutate,entryUpdateMutate]) expect(action).not.toHaveBeenCalled();
+  });
+
 });
