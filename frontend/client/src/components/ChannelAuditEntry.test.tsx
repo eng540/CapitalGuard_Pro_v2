@@ -18,7 +18,7 @@ const saved: PublicChannelAudit = {
   id: 91, link: "https://t.me/arabic_example", kind: "PUBLIC_CHANNEL_PREVIEW", phase: "FINISHED",
   failure: null, pages: 3, max_pages: 3, max_posts: 60, observed: 60,
   observed_at: "2026-12-18T10:00:00Z", scope_start: "2026-10-17T10:00:00Z", scope_end: "2026-12-16T10:00:00Z",
-  limit_reached: true, scope_complete: true, window_hours: 24, min_sample: 20, min_coverage_percent: 80,
+  limit_reached: true, scope_complete: true, window_hours: 24, min_sample: 30, min_coverage_percent: 80,
   report: { observed: 60, denominator: 53, excluded: 7, non_auditable: 45, fully_replayed: 8, pending: 0,
     coverage: { numerator: 8, denominator: 53 }, exclusion_reasons: { DUPLICATE_TEXT: 7 },
     non_auditable_reasons: { EDIT_MARKER_VISIBLE: 4, STANDALONE_LEVELS_NOT_PROVEN: 41 }, sample_outcomes: null },
@@ -156,12 +156,29 @@ describe("one paste, scope and evidence journey", () => {
     render(<ChannelAuditEntry {...props} />);
     const result = within(screen.getByRole("region", {name: "نتيجة العينة"}));
     expect(result.getByText("المقام بعد الاستبعادات").nextElementSibling?.textContent).toBe("53");
-    expect(result.getByText("تغطية المحاكاة").nextElementSibling?.textContent).toBe("8 / 53");
+    expect(result.getByText("تغطية المحاكاة").nextElementSibling?.textContent).toBe("8 من 53");
     expect(result.getByText(/معاينة عامة غير موثقة/)).toBeTruthy();
     expect(result.getByText(/أساس العينة: النص المتاح/)).toBeTruthy();
     expect(result.getByText(/لا يظهر ملخص أداء/)).toBeTruthy();
     expect(result.getByText("مصدر اختبار")).toBeTruthy();
     expect(result.queryByText(/أُغلقت عند/)).toBeNull();
+  });
+
+  it.each([[29, false], [30, true], [31, true]] as const)("shows Core's %i completed count and only an admitted tally", (completed, qualified) => {
+    mock.publicStatus.mockReturnValue(response({ ...saved, observed: completed, report: {
+      observed: completed, denominator: completed, excluded: 0, non_auditable: 0, fully_replayed: completed, pending: 0,
+      coverage: {numerator: completed, denominator: completed}, exclusion_reasons: {}, non_auditable_reasons: {},
+      sample_outcomes: qualified ? { CLOSED_TARGETS: completed } : null,
+    }}));
+    render(<ChannelAuditEntry {...props} />);
+    const result = within(screen.getByRole("region", {name:"نتيجة العينة"}));
+    expect(result.getByText("تغطية المحاكاة").nextElementSibling?.textContent).toBe(`${completed} من ${completed}`);
+    if (qualified) {
+      expect(result.getByText("نتائج المحاكاة المكتملة في هذه العينة فقط")).toBeTruthy();
+    } else {
+      expect(result.queryByText("نتائج المحاكاة المكتملة في هذه العينة فقط")).toBeNull();
+      expect(result.getByText(/30 محاكاة كاملة على الأقل/)).toBeTruthy();
+    }
   });
 
   it.each([
@@ -190,7 +207,7 @@ describe("one paste, scope and evidence journey", () => {
     render(<ChannelAuditEntry {...props} />);
     const result = within(screen.getByRole("region", {name:"نتيجة العينة"}));
     expect(result.getByText(/فرض Telegram حدّاً على عدد الطلبات/)).toBeTruthy();
-    expect(result.getByText("تغطية المحاكاة").nextElementSibling?.textContent).toBe("8 / 53");
+    expect(result.getByText("تغطية المحاكاة").nextElementSibling?.textContent).toBe("8 من 53");
     expect(result.getByText(/لا حكم على العينة أو القناة/)).toBeTruthy();
     expect(result.queryByText(/نتائج المحاكاة المكتملة في هذه العينة فقط/)).toBeNull();
   });

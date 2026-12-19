@@ -83,7 +83,7 @@ export function ChannelAuditResult({ result }: { result: PublicChannelAudit | Fo
     <dl className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
       {[["المشاهد",report.observed],["المقام بعد الاستبعادات",report.denominator],["المستبعد",report.excluded],
         ["غير قابل للتدقيق",report.non_auditable],["قيد المعالجة",report.pending],["محاكاة مكتملة",report.fully_replayed],
-        ["تغطية المحاكاة",report.coverage.denominator > 0 ? `${report.coverage.numerator} / ${report.coverage.denominator}` : "لا مقام"]].map(([label, value]) =>
+        ["تغطية المحاكاة",report.coverage.denominator > 0 ? `${report.coverage.numerator} من ${report.coverage.denominator}` : "لا مقام"]].map(([label, value]) =>
         <div key={label} className="rounded-lg bg-white/5 px-2 py-2"><dt className="text-muted-foreground">{label}</dt><dd className="font-medium"><bdi>{value}</bdi></dd></div>)}
     </dl>
     {report.excluded > 0 && <><h4 className="mt-3 font-medium">أسباب الاستبعاد</h4><ul>{tallies(report.exclusion_reasons)}</ul></>}
