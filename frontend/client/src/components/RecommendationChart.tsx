@@ -1,4 +1,4 @@
-import React, { Component, lazy, Suspense, useEffect, useState, type ReactNode } from "react";
+import React, { Component, lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
 import { trpc } from "@/lib/trpc";
 import { localizedUserTradeEventLabel } from "@/lib/user-trade-event-copy";
 import { recordedCandleWindow, recordedDecimal, recordedPrice, recordedShare, recordedUtcTimestamp } from "@/lib/recommendation-chart-values";
@@ -7,7 +7,7 @@ import type { RecommendationChartLevel, RecommendationChartPlan } from "@shared/
 const CandlePlot = lazy(() => import("./RecommendationCandles"));
 const levelClass = { entry: "text-cyan-200", stop: "text-rose-200", target: "text-emerald-200" };
 const levelName = (level: RecommendationChartLevel, isTrade: boolean) => level.kind === "entry" ? "سعر الدخول" : level.kind === "stop" ? (isTrade ? "وقف الخسارة الحالي" : "الوقف") : `الهدف ${level.number}`;
-const plotFallback = <p className="p-3 text-xs text-amber-200">تعذّر عرض الرسم. المستويات المسجلة متاحة نصياً أدناه.</p>;
+const plotFallback = <p className="p-3 text-xs text-amber-200">تعذّر عرض الرسم. راجع قائمة المستويات المسجلة.</p>;
 
 class PlotBoundary extends Component<{children: ReactNode}, {failed: boolean}> {
   state = {failed: false};
@@ -18,7 +18,7 @@ class PlotBoundary extends Component<{children: ReactNode}, {failed: boolean}> {
 function UtcTime({ value }: {value: string}) {
   const stamp = recordedUtcTimestamp(value);
   if (stamp === null) return <span>وقت غير متاح</span>;
-  return <time dateTime={value}><bdi dir="ltr">{stamp}</bdi></time>;
+  return <time dateTime={value}><bdi dir="ltr" className="inline-block whitespace-nowrap">{stamp}</bdi></time>;
 }
 
 function Metric({ value, suffix = "" }: {value: string | null; suffix?: string}) {
@@ -30,8 +30,48 @@ export function TradeResultLimit({ compact = false }: { compact?: boolean }) {
   return compact ? <p className="text-xs leading-relaxed text-slate-300">{limit}</p> :
     <section className="rounded-lg border border-white/10 bg-white/[.025] p-2.5 text-xs leading-5" aria-label="أساس النتيجة">
       <h4 className="font-semibold text-slate-100">أساس النتيجة</h4>
-      <p className="text-slate-300">{limit} الحجم المتبقي عند توفره من الحجم الأصلي، وليس عائداً. لا يُستنتج أي عائد من الشموع أو حصص الأهداف.</p>
+      <dl className="my-2 grid gap-1.5 [grid-template-columns:repeat(auto-fit,minmax(min(100%,8rem),1fr))]">
+        {["أساس النتيجة الجزئية", "أساس النتيجة الكلية"].map(label => <div key={label} className="rounded-md bg-slate-950/60 px-2 py-1.5">
+          <dt className="text-slate-300">{label}</dt><dd className="font-semibold text-slate-100">غير متاح</dd>
+        </div>)}
+      </dl>
+      <p className="text-slate-300">{limit} حدث الإغلاق والحجم المتبقي ليسا عائداً، ولا يُستنتج العائد من مستويات الرسم أو الشموع.</p>
     </section>;
+}
+
+type TradeTimeline = RecommendationChartPlan["events"];
+type TradeDetail = {
+  stateLabel: string;
+  remainingLabel: string;
+  protectionLabel: string;
+  source: {label: string; ref: string};
+  timeline: TradeTimeline | null;
+};
+
+function recordedLevelEvidence(timeline: TradeTimeline) {
+  // Core orders recent events newest first, with its DB tie-breaker. Later edits
+  // may replace the price at a numbered slot, without changing older hit events.
+  const targets = new Set<string>();
+  let stopHit = false;
+  let targetsRevised = false;
+  let stopRevised = false;
+  for (const {event_type} of timeline) {
+    switch (event_type) {
+      case "SOURCE_TARGETS_UPDATED": targetsRevised = true; break;
+      case "SOURCE_SL_UPDATED":
+      case "MANUAL_STOP_MOVED_TO_BREAKEVEN": stopRevised = true; break;
+      case "SL_HIT": if (!stopRevised) stopHit = true; break;
+      default:
+        if (!targetsRevised && /^TP[1-9]\d*_HIT$/.test(event_type)) targets.add(event_type);
+    }
+  }
+  return {targets, stopHit};
+}
+
+function LevelEvidence({ label, recorded }: { label: string; recorded: boolean }) {
+  return <span className="flex flex-wrap items-baseline gap-x-1">{label}: <span className={recorded ? "font-semibold text-cyan-200" : "text-slate-300"}>
+    {recorded ? "تحقق مسجّل" : "غير متاح"}
+  </span></span>;
 }
 
 /** Market reads never take part in preview binding, confirmation, or trade actions. */
@@ -40,7 +80,7 @@ export function RecommendationChart({ asset, market, plan, allowMarket = true, t
   market: string;
   plan: RecommendationChartPlan;
   allowMarket?: boolean;
-  trade?: { stateLabel: string; remainingLabel: string; latestEvent?: { label: string; timestamp: string } };
+  trade?: TradeDetail;
 }) {
   const supported = allowMarket && /^[A-Z0-9]{3,24}$/.test(asset) && (market === "Spot" || market === "Futures");
   const read = trpc.capitalguard.recommendationChartMarket.useQuery({asset, market: market === "Spot" ? "Spot" : "Futures"}, {
@@ -75,15 +115,30 @@ export function RecommendationChart({ asset, market, plan, allowMarket = true, t
   const failed = supported && (read.isError || read.fetchStatus === "paused");
   const waiting = supported && read.isLoading;
   const showPlannedMetrics = plan.levels.some(level => level.kind !== "entry" && (level.distance_pct !== null || level.reward_risk !== null));
+  const timeline = trade?.timeline ?? [];
+  const latestEvent = timeline[0];
+  const levelEvidence = trade ? recordedLevelEvidence(timeline) : null;
+  const plotHeading = useRef<HTMLHeadingElement>(null);
+  const timelineHeading = useRef<HTMLHeadingElement>(null);
+  const goTo = (heading: HTMLHeadingElement | null) => {
+    heading?.focus({preventScroll: true});
+    heading?.scrollIntoView?.({block: "start"});
+  };
   const levels = <div className="space-y-2">
     <h4 className="text-xs font-semibold text-slate-100">مستويات التوصية</h4>
+    {trade ? <p className="text-xs leading-relaxed text-slate-300">حالة التحقق من أحداث هذا السجل فقط. «غير متاح» لا يعني عدم التحقق. لا يُنسب حدث أقدم إلى مستوى تغيّر بعده.</p> : null}
     {showPlannedMetrics ? <p className="text-xs leading-relaxed text-slate-300">المسافات والعائد إلى المخاطرة من مستويات الخطة في Core، وليست عائداً محققاً.</p> : null}
     <ul className="grid gap-1.5 sm:grid-cols-2">
-      {plan.levels.map(level => <li key={`${level.kind}-${level.number}`} className="min-w-0 rounded-md border border-white/10 px-2 py-1.5 text-xs">
+      {plan.levels.map((level, index) => <li key={`${level.kind}-${level.number}-${index}`} className="min-w-0 rounded-md border border-white/10 px-2 py-1.5 text-xs">
         <div className="flex flex-wrap justify-between gap-1"><span className={`font-semibold ${levelClass[level.kind]}`}>{levelName(level, Boolean(trade))}</span><Metric value={recordedPrice(level.price)}/></div>
         <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-slate-300">
           {level.kind !== "entry" && showPlannedMetrics ? <span>المسافة: <Metric value={recordedDecimal(level.distance_pct)} suffix="%"/></span> : null}
           {level.kind === "target" ? <><span>الحصة: <Metric value={recordedShare(level.share_pct)} suffix="%"/></span>{showPlannedMetrics ? <span>العائد/المخاطرة: <Metric value={recordedDecimal(level.reward_risk)} suffix="×"/></span> : null}</> : null}
+          {level.kind === "target" && levelEvidence ? <LevelEvidence label="حالة الهدف" recorded={levelEvidence.targets.has(`TP${level.number}_HIT`)}/> : null}
+          {level.kind === "stop" && levelEvidence && trade ? <>
+            <LevelEvidence label="حالة الوقف" recorded={levelEvidence.stopHit}/>
+            <span>الحماية الآلية: <span>{trade.protectionLabel}</span></span>
+          </> : null}
         </div>
       </li>)}
     </ul>
@@ -96,18 +151,22 @@ export function RecommendationChart({ asset, market, plan, allowMarket = true, t
         disabled={read.isFetching || read.fetchStatus === "paused"} onClick={() => void read.refetch({cancelRefetch: false})}>تحديث بيانات الرسم</button> : null}
     </header>
     {trade ? <>
+      <nav aria-label="انتقل داخل تفاصيل التوصية" className="flex flex-wrap gap-1.5 text-xs text-cyan-100">
+        <button className="min-h-10 rounded-lg border border-white/15 px-2.5 hover:bg-white/5" type="button" onClick={() => goTo(plotHeading.current)}>انتقل إلى الرسم الكامل</button>
+        <button className="min-h-10 rounded-lg border border-white/15 px-2.5 hover:bg-white/5" type="button" onClick={() => goTo(timelineHeading.current)}>انتقل إلى خطّ الزمن</button>
+      </nav>
       <dl className="grid grid-cols-2 gap-2 text-xs" aria-label="الحالة والحجم المسجلان">
         <div className="min-w-0 rounded-lg border border-white/10 px-2.5 py-2"><dt className="text-slate-300">الحالة</dt><dd className="mt-1 font-semibold text-slate-100">{trade.stateLabel}</dd></div>
         <div className="min-w-0 rounded-lg border border-white/10 px-2.5 py-2"><dt className="text-slate-300">الحجم المتبقي</dt><dd className="mt-1 font-semibold text-slate-100"><bdi>{trade.remainingLabel}</bdi></dd></div>
       <div className="col-span-full rounded-lg border border-white/10 px-2.5 py-2">
         <dt className="text-slate-300">مرحلة المتابعة المسجّلة</dt>
-        {trade.latestEvent ? <dd className="mt-1 flex flex-wrap justify-between gap-x-2 font-medium text-slate-100">
-          <span>آخر حدث مسجّل: {trade.latestEvent.label}</span><span className="text-slate-300"><UtcTime value={trade.latestEvent.timestamp}/></span>
-        </dd> : <dd className="mt-1 text-slate-300">لا أحداث مسجّلة في هذه القراءة.</dd>}
+        {latestEvent ? <dd className="mt-1 flex flex-wrap justify-between gap-x-2 font-medium text-slate-100">
+          <span>آخر حدث مسجّل: {localizedUserTradeEventLabel(latestEvent.event_type)}</span><span className="text-slate-300"><UtcTime value={latestEvent.event_timestamp}/></span>
+        </dd> : <dd className="mt-1 text-slate-300">لا تظهر محطة مسجّلة في هذه القراءة.</dd>}
       </div>
       </dl>
-      <TradeResultLimit/>
-      {levels}
+      <div className="grid items-start gap-3 lg:grid-cols-[minmax(0,1.75fr)_minmax(0,1fr)]">{levels}<TradeResultLimit/></div>
+      <h4 ref={plotHeading} tabIndex={-1} className="scroll-mt-20 pt-1 text-sm font-semibold text-slate-100">الرسم الكامل</h4>
     </> : null}
     <div className="space-y-1 rounded-lg border border-white/10 px-3 py-2 text-xs">
       {quote ? <>
@@ -135,6 +194,19 @@ export function RecommendationChart({ asset, market, plan, allowMarket = true, t
       {missingLevel ? <p className="text-xs text-slate-300">يعرض الرسم الأسعار المسجّلة فقط؛ المستويات غير المتاحة لا تُرسم ولا تُقدّر.</p> : null}
       {present && plan.events.length ? <p className="text-xs text-violet-300">الخط العمودي البنفسجي: وقت حدث مسجّل داخل شمعة متاحة، لا إثبات لسعر تنفيذه.</p> : null}
     </> : null}
+    {trade ? <section aria-label="الخط الزمني لدورة الحياة" className="space-y-2.5 rounded-xl border border-violet-300/20 bg-violet-300/[.035] p-3">
+      <header>
+        <h4 ref={timelineHeading} tabIndex={-1} className="scroll-mt-20 font-semibold text-violet-100">الخط الزمني لدورة الحياة</h4>
+        <p className="mt-1 text-xs text-slate-300"><bdi>{trade.source.label}</bdi>{trade.source.ref ? <> · مرجع المصدر: <bdi className="break-all">{trade.source.ref}</bdi></> : null}</p>
+      </header>
+      <p className="text-xs leading-relaxed text-slate-300">من الأقدم إلى الأحدث ضمن آخر ثمانية أحداث من Core. الأوقات أوقات تسجيل، وليست إثباتاً لتنفيذ أمر في البورصة.</p>
+      {timeline.length ? <ol className="ms-1.5 space-y-2 border-s border-violet-300/30 ps-3">
+        {timeline.slice().reverse().map((event, index) => <li key={`${event.event_timestamp}-${event.event_type}-${index}`} className="relative flex min-w-0 flex-wrap justify-between gap-x-2 gap-y-0.5 rounded-lg bg-slate-950/55 px-2.5 py-1.5 before:absolute before:-start-[17px] before:top-3 before:size-2 before:rounded-full before:bg-violet-300">
+          <span className="font-medium text-slate-100">{localizedUserTradeEventLabel(event.event_type)}</span>
+          <span className="text-xs text-slate-300"><UtcTime value={event.event_timestamp}/></span>
+        </li>)}
+      </ol> : <p className="text-xs text-slate-300">{trade.timeline === null ? "سجل الأحداث غير متاح في هذه القراءة." : "لا أحداث مسجّلة في هذه القراءة."}</p>}
+    </section> : null}
     {!trade ? levels : null}
     {!trade ? <section className="border-t border-white/10 pt-2 text-xs" aria-label="الأحداث المسجلة في الرسم">
       <h4 className="font-semibold text-slate-100">الأحداث المسجّلة</h4>

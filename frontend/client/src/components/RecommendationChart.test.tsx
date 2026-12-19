@@ -48,7 +48,8 @@ describe("Core recommendation chart", () => {
   it("shows a recorded trade state and separates a missing return from a recorded remaining share", () => {
     trpcMock.useQuery.mockReturnValue(snapshot(unavailableMarket));
     render(<RecommendationChart asset="BTCUSDT" market="Futures" plan={exampleChartPlan} allowMarket={false}
-      trade={{stateLabel: "صفقة مغلقة", remainingLabel: "0%"}} />);
+      trade={{stateLabel: "صفقة مغلقة", remainingLabel: "0%", protectionLabel: "غير متاحة",
+        timeline: [], source: {label:"سجل مباشر", ref:""}}} />);
     expect(screen.getByText("صفقة مغلقة")).toBeTruthy();
     expect(screen.getByText("الحجم المتبقي").nextSibling?.textContent).toBe("0%");
     expect(screen.getByRole("region", {name: "أساس النتيجة"}).textContent).toContain("العائد الجزئي أو الكلي");
