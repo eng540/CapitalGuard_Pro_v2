@@ -7,6 +7,7 @@ let analystState: Record<string, unknown>;
 const analystRead = vi.fn((_input?: undefined, _options?: {enabled: boolean}) => analystState);
 let queryState: Record<string, unknown>;
 let recommendationsState: Record<string, unknown>;
+let alertState: Record<string, unknown>;
 let channelState: Record<string, unknown>;
 let channelMutationPending: boolean;
 const readChannels = vi.fn((_input: { afterId: number }) => channelState);
@@ -24,7 +25,7 @@ vi.mock("@/components/finance-ui", () => ({
   StatusPill: ({ value }: { value: string }) => <span>{value}</span>,
 }));
 vi.mock("@/lib/trpc", () => ({
-  trpc: { capitalguard: { analyst: { dashboard: { useQuery: (...args: Parameters<typeof analystRead>) => analystRead(...args) } }, core: { traderSnapshot: { useQuery: () => queryState } }, recommendations: { useQuery: () => recommendationsState }, privateLedgerSummary: { useQuery: (...args: Parameters<typeof ledgerRead>) => ledgerRead(...args) }, channelFollowing: { useQuery: (input: {afterId: number}) => readChannels(input) }, setChannelFollowing: { useMutation: () => ({ mutate: setFollowing, isPending: channelMutationPending }) } } },
+  trpc: { capitalguard: { analyst: { dashboard: { useQuery: (...args: Parameters<typeof analystRead>) => analystRead(...args) } }, core: { traderSnapshot: { useQuery: () => queryState } }, recommendations: { useQuery: () => recommendationsState }, myAlerts: { useQuery: () => alertState }, privateLedgerSummary: { useQuery: (...args: Parameters<typeof ledgerRead>) => ledgerRead(...args) }, channelFollowing: { useQuery: (input: {afterId: number}) => readChannels(input) }, setChannelFollowing: { useMutation: () => ({ mutate: setFollowing, isPending: channelMutationPending }) } } },
 }));
 
 import Workspace from "./Workspace";
@@ -36,6 +37,7 @@ describe("Workspace R4.1 live read model", () => {
     authUser = {role:"trader", canCreateRecommendation:false};
     analystRead.mockClear();
     analystState = {};
+    alertState = {data:{state:"unavailable"}};
     setFollowing.mockReset();
     readChannels.mockClear();
     channelMutationPending = false;
@@ -453,10 +455,75 @@ describe("Workspace R4.1 live read model", () => {
     render(<Workspace />);
     const events = within(screen.getByRole("region",{name:"أحدث أحداثك المسجّلة"}));
     expect(events.getByText("تفعيل الصفقة ·")).toBeTruthy();
-    expect(events.getByText("سجل تسليم التنبيهات الشخصية: غير متاح.")).toBeTruthy();
+    expect(events.getByText(/ليست إيصالات تنبيه للحساب/)).toBeTruthy();
     expect(events.queryByText(/TRADE ACTIVATED/)).toBeNull();
     expect(screen.getByText("المسودات وما بانتظار المراجعة")).toBeTruthy();
     expect(screen.getByText(/لا تعيد قراءة Core القائمة قائمةً لمسودات/)).toBeTruthy();
+  });
+
+  it("opens the single Arabic My Alerts section on this page with an explicit missing contract", () => {
+    render(<Workspace />);
+    const link = screen.getByRole("link", {name:"تنبيهاتي"});
+    const section = screen.getByRole("region", {name:"تنبيهاتي"});
+    expect(section.id).toBe("my-alerts");
+    expect(link.getAttribute("href")).toBe(`#${section.id}`);
+    expect(section.closest("[dir]")?.getAttribute("dir")).toBe("rtl");
+    expect(within(section).getByText(/سجل تنبيهات هذا الحساب/).textContent).toContain("غير متاح");
+    expect(within(section).getByText("غير متاح",{exact:true})).toBeTruthy();
+    expect(within(section).getByText(/لا يعني ذلك عدم وجود تنبيهات/)).toBeTruthy();
+    expect(within(section).queryByRole("link")).toBeNull();
+    expect(within(section).queryByRole("list")).toBeNull();
+  });
+
+  it("does not change My Alerts when the recommendation read is empty or when another read fails", () => {
+    const view = render(<Workspace />);
+    const section = () => screen.getByRole("region", {name:"تنبيهاتي"});
+    const events = () => within(screen.getByRole("region", {name:"أحدث أحداثك المسجّلة"}));
+    const note = section().textContent;
+    expect(events().getByText("تفعيل الصفقة ·")).toBeTruthy();
+    queryState = {...queryState, data:undefined, isError:true};
+    view.rerender(<Workspace />);
+    expect(screen.getByText("تعذر تحميل القراءة الحية")).toBeTruthy();
+    expect(events().getByText("تفعيل الصفقة ·")).toBeTruthy();
+    expect(section().textContent).toBe(note);
+    recommendationsState = {data:{as_of:"2026-08-22T12:00:00Z",items:[]}};
+    view.rerender(<Workspace />);
+    expect(events().getByText("لا توجد أحداث متاحة في القراءة الحالية.")).toBeTruthy();
+    expect(section().textContent).toBe(note);
+    recommendationsState = {isError:true};
+    view.rerender(<Workspace />);
+    expect(events().getByText("تعذر تحميل حالات المتداول الآن.")).toBeTruthy();
+    expect(section().textContent).toBe(note);
+  });
+
+  it("groups real receipts by the source reference and links only an owned detail; each read fails independently", () => {
+    const receipt = {recommendation_ref:"REC-LAB-A",detail_ref:"USR-LAB/T-1",alert_type:"تنبيه متابعة",source:"مراجعة تاريخية لسجل التوصية",
+      delivery_state:"SENT",delivery_state_label:"إرسال مسجّل",created_at:"2026-08-22T09:01:00Z",sent_at:"2026-08-22T12:04:00+03:00",read_at:null};
+    const read = {as_of:"2026-08-22T09:15:00Z",coverage:{limit:100},items:[receipt,
+      {...receipt, recommendation_ref:"REC-LAB-B", detail_ref:null, alert_type:"رصد تعديل منشور", source:"تدقيق منشور التوصية في تيليجرام", delivery_state:"FAILED", delivery_state_label:"فشل مسجّل",sent_at:null},
+      {...receipt, alert_type:"تعذّر الوصول إلى منشور", delivery_state:"PENDING", delivery_state_label:"بانتظار الإرسال", sent_at:null},
+      {...receipt, recommendation_ref:null, detail_ref:null}]};
+    alertState = {data:{state:"ready",read}};
+    const view=render(<Workspace />);
+    const group = within(screen.getByRole("region",{name:"تنبيهات REC-LAB-A"}));
+    expect(group.getAllByRole("listitem")).toHaveLength(2);
+    expect(group.getByRole("link",{name:"تفاصيل التوصية"}).getAttribute("href")).toBe("/recommendations?ref=USR-LAB%2FT-1");
+    expect(group.getByText("2026-08-22 09:04:00 UTC")).toBeTruthy();
+    expect(group.getAllByText("غير متاح")).toHaveLength(3);
+    const alerts = () => within(screen.getByRole("region",{name:"تنبيهاتي"}));
+    expect(alerts().getByText("2026-08-22 09:15:00 UTC")).toBeTruthy();
+    expect(alerts().getByText("فشل مسجّل")).toBeTruthy();
+    expect(alerts().getAllByText("رابط التفاصيل: غير متاح")).toHaveLength(2);
+    expect(alerts().getByText("مرجع التوصية: غير متاح")).toBeTruthy();
+    expect(alerts().queryByText("SENT")).toBeNull();
+    recommendationsState = {isError:true}; view.rerender(<Workspace/>);
+    expect(alerts().getByText("فشل مسجّل")).toBeTruthy();
+    alertState = {...alertState,isError:true}; view.rerender(<Workspace/>);
+    expect(alerts().getByText("تعذر تحميل إيصالات التنبيهات من Core.")).toBeTruthy();
+    expect(alerts().queryByText("فشل مسجّل")).toBeNull();
+    alertState = {data:{state:"ready",read:{...read,items:[]}}}; view.rerender(<Workspace/>);
+    expect(alerts().getByText(/لا توجد إيصالات تنبيهات مسجّلة لهذا الحساب/)).toBeTruthy();
+    expect(alerts().queryByText(/قراءة إيصالات التنبيهات غير متاحة الآن/)).toBeNull();
   });
 
   it("shows only denominated Core funnel rates and localizes known and unknown exclusions", () => {

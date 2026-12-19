@@ -28,9 +28,12 @@ const okSnap = {
 };
 const okRecs = { items: [] };
 
-function trpcEnvelope(payload: unknown) {
-  return [{ result: { data: { json: payload } } }];
+function trpcEnvelope(url: string, resultFor: (path: string) => unknown) {
+  const paths = new URL(url, "http://local.test").pathname.split("/").at(-1)!.split(",");
+  return paths.map(path => resultFor(path));
 }
+const ok = (payload: unknown) => ({result:{data:{json:payload}}});
+const failed = {error:{json:{message:"Private read refused",code:-32603,data:{code:"INTERNAL_SERVER_ERROR",httpStatus:500}}}};
 
 function renderWithRealClient(fetchImpl: (url: string) => Promise<Response>) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -60,9 +63,11 @@ describe("Workspace real query boundary (no hook stubs)", () => {
   it("a refused refetch withholds the earlier private data rather than rendering a cached snapshot", async () => {
     let fail = false;
     const queryClient = renderWithRealClient(async (url) => {
-      const payload = url.includes("traderSnapshot") ? okSnap : okRecs;
-      if (fail && url.includes("traderSnapshot")) return new Response("Private read refused", { status: 503 });
-      return Response.json(trpcEnvelope(payload));
+      return Response.json(trpcEnvelope(url, path => {
+        if (path.endsWith("traderSnapshot")) return fail ? failed : ok(okSnap);
+        if (path.endsWith("myAlerts")) return ok({state:"unavailable"});
+        return ok(okRecs);
+      }));
     });
     await waitFor(() => expect(screen.getAllByText(/حسب آخر تحديث/).length).toBeGreaterThan(0));
     fail = true;
@@ -74,4 +79,21 @@ describe("Workspace real query boundary (no hook stubs)", () => {
     expect(screen.queryByText("السعر (آخر قراءة ناجحة)")).toBeNull();
     expect(screen.queryByText("CORE_STALE")).toBeNull();
   });
+
+  it("withholds an older alert receipt on a failed read without hiding healthy Core snapshot data", async () => {
+    let fail = false;
+    const queryClient = renderWithRealClient(async url => Response.json(trpcEnvelope(url, path => {
+      if (path.endsWith("myAlerts")) return fail ? failed : ok({state:"ready",read:{as_of:"2026-08-22T12:00:00Z",coverage:{limit:100},items:[{
+        recommendation_ref:"REC-FROM-VERIFIED-READ",detail_ref:null,alert_type:"تنبيه متابعة",source:"مراجعة تاريخية لسجل التوصية",delivery_state_label:"إرسال مسجّل",created_at:null,sent_at:null,read_at:null,
+      }]}});
+      return ok(path.endsWith("traderSnapshot") ? okSnap : okRecs);
+    })));
+    await screen.findByText("REC-FROM-VERIFIED-READ");
+    fail = true;
+    await queryClient.invalidateQueries();
+    await screen.findByText("تعذر تحميل إيصالات التنبيهات من Core.");
+    expect(screen.queryByText("REC-FROM-VERIFIED-READ")).toBeNull();
+    expect(screen.getByText(/مراكز مفتوحة: 1/)).toBeTruthy();
+  });
+
 });

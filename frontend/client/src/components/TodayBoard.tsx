@@ -75,7 +75,7 @@ export function TodayTracked({ items, asOf, refreshing, readNote }: {items: Core
           </div>
         </li>)}
       </ol> : <Note>{eventsIncomplete ? "سجل الأحداث غير متاح في هذه القراءة." : refreshing ? "لا توجد أحداث متاحة في آخر قراءة ناجحة." : "لا توجد أحداث متاحة في القراءة الحالية."}</Note>}
-      <p className="mt-3 border-t border-white/10 pt-2 text-xs text-slate-300"><strong className="text-slate-100">سجل تسليم التنبيهات الشخصية: غير متاح.</strong> أحداث التوصية ليست إيصالات تنبيه؛ إعداد التنبيه في المتصفح باقٍ.</p>
+      <p className="mt-3 border-t border-white/10 pt-2 text-xs text-slate-300">هذه أحداث لدورة حياة التوصية، وليست إيصالات تنبيه للحساب.</p>
     </section>
   </div>;
 }

@@ -5,6 +5,7 @@ import { canOpenWorkspace, workspacePaths } from "@shared/workspace-access";
 import DashboardLayout from "@/components/DashboardLayout";
 import { WorkspaceReadState } from "@/components/WorkspaceReadState";
 import CoreConnectionStatus from "@/components/CoreConnectionStatus";
+import MyAlerts from "@/components/MyAlerts";
 import LiveSignalStatus from "@/components/LiveSignalStatus";
 import { KpiCard, SectionTitle, StatusPill } from "@/components/finance-ui";
 import { Button } from "@/components/ui/button";
@@ -228,10 +229,12 @@ export default function Workspace() {
       <nav aria-label="وجهات لوحة اليوم" className="flex flex-wrap gap-2">
         {canCreate ? <Button asChild size="sm" className="bg-cyan-300 text-slate-950 hover:bg-cyan-200"><Link href={workspacePaths.create}>ابدأ إنشاء توصية</Link></Button> : null}
         <Button asChild size="sm" variant="outline"><Link href="/recommendations">التوصيات المتتبعة</Link></Button>
+        <Button asChild size="sm" variant="outline"><a href="#my-alerts">تنبيهاتي</a></Button>
         <Button asChild size="sm" variant="outline"><a href="#account-record">سجل الحساب</a></Button>
         <Button asChild size="sm" variant="ghost"><Link href="/signal-discovery">اكتشاف الإشارات المنشورة</Link></Button>
       </nav>
     </header>
+    <MyAlerts/>
     <TodayTracked items={trackedItems} asOf={trackedItems ? recommendations.data?.as_of : undefined} refreshing={Boolean(trackedRefreshing)} readNote={recsNote}/>
     <div className={`mt-3 grid gap-3 ${analystMode ? "lg:grid-cols-2" : ""}`}>
       <TodayDrafts canCreate={canCreate}/>
