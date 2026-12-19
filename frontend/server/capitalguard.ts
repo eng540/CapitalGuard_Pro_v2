@@ -1,3 +1,4 @@
+import { calculatePositionRisk } from "../shared/position-risk";
 import { TELEGRAM_LAUNCH_REQUIRED } from "../shared/telegram-launch";
 import { makeChannelAuditRouter } from "./channel-audit";
 import { chartAsset, chartMarket } from "../shared/recommendation-chart";
@@ -57,11 +58,10 @@ const analystRecommendationInput = z.object({
 });
 
 export function calculateRiskPlan(input: z.infer<typeof riskInput>) {
-  const riskAmount = input.riskAmount ?? input.capital * ((input.riskPercent ?? 1) / 100);
-  const priceRisk = Math.abs(input.entry - input.stop);
-  const validDirection = input.side === "long" ? input.stop < input.entry : input.stop > input.entry;
-  if (!validDirection || priceRisk === 0) return { valid: false, reason: "STOP_DIRECTION_INVALID", riskAmount: 0, quantity: 0, notional: 0 };
-  const quantity = riskAmount / priceRisk;
+  const plan = calculatePositionRisk({ capital:input.capital,riskPercent:input.riskPercent ?? 1,entry:input.entry,
+    stop:input.stop,side:input.side,directRiskAmount:input.riskAmount });
+  if (!plan.ok) return { valid: false, reason: "STOP_DIRECTION_INVALID", riskAmount: 0, quantity: 0, notional: 0 };
+  const {riskAmount,quantity}=plan;
   const leverage = input.leverage ?? 1;
   const notional = quantity * input.entry;
   const marginRequired = notional / leverage;

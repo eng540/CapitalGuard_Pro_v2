@@ -1,3 +1,5 @@
+import PositionRiskCalculator, { type PositionRiskSeed } from "@/components/PositionRiskCalculator";
+import { parseRiskInput } from "@/lib/position-risk-input";
 import { RecommendationChart } from "@/components/RecommendationChart";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { WorkspaceReadState } from "@/components/WorkspaceReadState";
@@ -309,6 +311,16 @@ export default function AnalystWorkspace() {
   const delta = preview?.order_type === "MARKET" ? exactMarketPriceDelta(preview.entry, liveExact ?? null) : null;
 
 
+  const calculatorSide = side === "LONG" ? "long" : "short";
+  const riskSeed: PositionRiskSeed | undefined = isMarket
+    ? preview && preview.order_type === "MARKET" && matchingPreview && !marketReviewProblem
+        && parseRiskInput(preview.entry) !== null && parseRiskInput(preview.stop_loss) !== null
+      ? {entry:preview.entry,stop:preview.stop_loss,side:calculatorSide,source:"سعر الدخول والوقف من معاينة Core الموقّعة، لا من سعر تنفيذ.",expiresAt:pendingReviewExpiry}
+      : undefined
+    : entryIsValid && parseRiskInput(entry,true) === normalizeFinancialNumber(entry) && stopValue > 0 && parseRiskInput(stopLoss,true) === stopValue
+      ? {entry,stop:stopLoss,side:calculatorSide,source:orderType === "STOP_MARKET" ? "سعر التفعيل من المسودة كدخول افتراضي، لا كسعر تنفيذ." : "الدخول والوقف من المسودة الحالية."}
+      : undefined;
+
   return <DashboardLayout><main dir="rtl" className={isMarket
     ? "mx-auto max-w-5xl space-y-6 max-md:space-y-1.5 max-md:pb-[calc(5rem+max(var(--tma-safe-bottom,0px),env(safe-area-inset-bottom,0px)))]"
     : "mx-auto max-w-5xl space-y-6 max-md:pb-[calc(5rem+max(var(--tma-safe-bottom,0px),env(safe-area-inset-bottom,0px)))]"}><header><p className="text-xs font-semibold uppercase tracking-[.2em] text-cyan-300">مساحة عمل المحلل · إنشاء موجّه</p><h1 className={isMarket ? "mt-2 text-3xl font-semibold max-md:mt-1 max-md:text-xl" : "mt-2 text-3xl font-semibold"}>إنشاء توصية بخطوات واضحة</h1><p className={isMarket ? "mt-2 max-w-2xl text-sm leading-6 text-muted-foreground max-md:mt-1 max-md:text-xs max-md:leading-4" : "mt-2 max-w-2xl text-sm leading-6 text-muted-foreground"}>اتبع التسلسل من السوق إلى الأمر؛ Core هو مصدر السعر والتحقق والنشر.</p></header>
@@ -377,6 +389,7 @@ export default function AnalystWorkspace() {
       <Metric compact={isMarket} label={priceView && !priceView.timed ? "عرض فقط، ليس بسعر سوق موثّق" : "سعر السوق الحي"} value={priceText}/>
     </section>
     <section className={`grid gap-4 rounded-3xl border border-white/10 bg-card/70 p-5 md:grid-cols-2 ${isMarket ? "max-md:gap-2 max-md:p-3" : ""}`}>{isMarket ? <div className="rounded-2xl border border-dashed border-white/10 bg-white/[.02] p-4 max-md:p-2"><p className="font-medium">سعر الدخول من السوق عند التأكيد</p><label className="mt-3 block space-y-1 max-md:mt-1 max-md:grid max-md:grid-cols-[1fr_5rem] max-md:items-center max-md:gap-2 max-md:space-y-0 max-md:text-sm"><span>الانزلاق المسموح (%)</span><Input inputMode="decimal" value={slippage} onChange={event => setSlippage(event.target.value)} aria-invalid={!slippageValid}/></label>{!slippageValid ? <p role="status" className="text-xs text-rose-300">الانزلاق المسموح: أدخل نسبة بين 0.01% و1.00%، شاملة الطرفين، حتى ست منازل عشرية.</p> : null}<p className="mt-2 text-xs text-muted-foreground max-md:mt-1">نطاق قبول تقديري حسب السعر الحي: {estimate ? <><bdi>{estimate.min}</bdi> إلى <bdi>{estimate.max}</bdi></> : 'غير متاح'}. Core يثبّت النطاق عند المعاينة.</p></div> : <label className="space-y-2 text-sm"><span>{orderType === "STOP_MARKET" ? "سعر التفعيل" : "سعر الدخول"}</span><Input inputMode="decimal" value={entry} onChange={event => setEntry(event.target.value)} placeholder="مثال 77K أو ٧٧٠٠٠"/></label>}<label className="space-y-2 text-sm"><span>وقف الخسارة</span><Input inputMode="decimal" value={stopLoss} onChange={event => setStopLoss(event.target.value)} placeholder="مثال 75K أو ٧٥٠٠٠" aria-invalid={stopInvalid}/>{stopInvalid ? <span role="status" className="block text-xs text-rose-300">وقف الخسارة: أدخل سعراً موجباً {side === "LONG" ? "تحت" : "فوق"} {isMarket ? "نطاق الانزلاق" : "الدخول"}.</span> : null}</label></section>
+    <PositionRiskCalculator seed={riskSeed} unavailableSeedNote={isMarket ? "لا دخول للنسخ من سعر السوق دون معاينة Core مطابقة وسارية. يمكنك إدخال سعر افتراضي بنفسك." : "أدخل دخولاً ووقفاً صالحين في المسودة لإتاحة النسخ، أو أدخل قيماً مستقلة في الحاسبة."}/>
     <section className={`rounded-3xl border border-white/10 bg-card/70 p-5 ${isMarket ? "max-md:p-3" : ""}`}><div className="flex items-center justify-between"><div><p className="text-xs font-semibold text-cyan-300">إدارة الخروج</p><h2 className="mt-1 font-semibold">الأهداف ونسب الإغلاق</h2></div><Button size="sm" variant="outline" onClick={() => setTargets([...targets, { price: "", percent: "" }])}>إضافة هدف</Button></div><div className={isMarket ? "mt-4 space-y-2 max-md:mt-2" : "mt-4 space-y-2"}>{targets.map((target, index) => <div key={index} className="grid grid-cols-[1fr_110px_38px] gap-2"><Input inputMode="decimal" value={target.price} placeholder={`هدف ${index + 1}`} onChange={event => updateTarget(index, "price", event.target.value)}/><Input inputMode="decimal" value={target.percent} placeholder="نسبة %" onChange={event => updateTarget(index, "percent", event.target.value)}/><Button size="icon" variant="ghost" disabled={targets.length === 1} onClick={() => setTargets(targets.filter((_, itemIndex) => itemIndex !== index))}>×</Button>{targetError(index) ? <p role="status" className="col-span-3 text-xs text-rose-300">{targetError(index)}</p> : null}</div>)}</div><p className={Math.abs(targetTotal - 100) < 0.001 ? "mt-3 text-xs text-emerald-300" : "mt-3 text-xs text-amber-200"}>مجموع نسب الإغلاق: {Number.isFinite(targetTotal) ? targetTotal : 0}%</p></section>
     <section aria-label="اختصارات التعبئة" className="space-y-2 rounded-3xl border border-white/10 bg-card/70 p-3">
       <AnalystCreationTemplate market={market} duplicate={lastPreviewSeed?.market === market ? lastPreviewSeed.seed : null} apply={applyCreationSeed}/>

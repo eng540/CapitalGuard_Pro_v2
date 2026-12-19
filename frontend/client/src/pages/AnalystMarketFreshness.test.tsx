@@ -693,3 +693,26 @@ it("refuses publication with no channel, even after getting a signed preview", (
   fireEvent.click(confirm);
   expect(h.noop).toHaveBeenCalledTimes(1);
 });
+
+it("copies a matching signed MARKET entry into the decision aid only, with no preview or confirmation side effects", () => {
+  openMarket();
+  const summary=screen.getByText("حاسبة حجم الصفقة بالمخاطرة");
+  fireEvent.click(summary);
+  const calculator=within(summary.closest("details")!);
+  const copy=()=>calculator.getByRole("button",{name:/انسخ الدخول/});
+  const calcEntry=calculator.getByLabelText<HTMLInputElement>("سعر الدخول الافتراضي");
+  const realStop=screen.getByRole<HTMLInputElement>("textbox",{name:"وقف الخسارة"});
+  expect(calculator.getByText(/لا دخول للنسخ من سعر السوق دون معاينة/)).toBeTruthy();
+  expect(calcEntry.value).toBe("");
+  expect(h.noop).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button",{name:"معاينة آمنة"}));
+  expect(h.noop).toHaveBeenCalledTimes(1);
+  fireEvent.click(copy());
+  expect(calcEntry.value).toBe("104");
+  expect(calculator.getByLabelText<HTMLInputElement>("سعر وقف الخسارة").value).toBe("90");
+  fireEvent.change(calcEntry,{target:{value:"110"}});
+  fireEvent.change(calculator.getByLabelText("سعر وقف الخسارة"),{target:{value:"95"}});
+  expect(realStop.value).toBe("90");
+  expect(h.noop).toHaveBeenCalledTimes(1);
+  expect(screen.getByRole<HTMLButtonElement>("button",{name:"تأكيد وإنشاء"}).disabled).toBe(false);
+});
