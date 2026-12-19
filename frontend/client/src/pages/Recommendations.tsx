@@ -6,6 +6,7 @@ import { withWorkspaceQuery } from "@/lib/workspace-navigation";
 import DashboardLayout from "@/components/DashboardLayout";
 import { SectionTitle, StatusPill } from "@/components/finance-ui";
 import { trpc } from "@/lib/trpc";
+import { traderStatusLabel } from "@/lib/trader-status-copy";
 import { localizedUserTradeEventLabel } from "@/lib/user-trade-event-copy";
 import { BellRing, CircleGauge, ListTree, X } from "lucide-react";
 import React, { useEffect, useRef, useState } from "react";
@@ -152,7 +153,7 @@ export default function Recommendations() {
       const last = events[0];
       const targets = recordedChartPlan({ ...row, timeline: events }).levels.filter(level => level.kind === "target");
       return <article key={row.public_ref} className="min-w-0 rounded-3xl border border-white/8 bg-card/70 p-4 sm:p-5">
-        <div className="flex flex-wrap items-start justify-between gap-2"><div className="min-w-0"><p className="break-all font-mono text-[11px] text-cyan-300"><span className="ml-2 text-muted-foreground">{index + 1}.</span><bdi>{row.display_ref}</bdi></p><h2 className="mt-2 break-all text-2xl font-semibold"><bdi>{row.asset}</bdi></h2></div><StatusPill value={row.status} label={traderStatusLabel(row.status)} /></div>
+        <div className="flex flex-wrap items-start justify-between gap-2"><div className="min-w-0"><p className="break-all font-mono text-[11px] text-cyan-300"><span className="ml-2 text-muted-foreground">{index + 1}.</span><bdi>{row.display_ref}</bdi></p><h2 className="mt-2 break-all text-2xl font-semibold"><bdi>{row.asset}</bdi></h2></div><StatusPill value={row.status} label={traderStatusLabel(row.status)} showTechnicalTitle={false}/></div>
         <p className={side === "LONG" ? "mt-3 text-sm text-emerald-300" : side === "SHORT" ? "mt-3 text-sm text-rose-300" : "mt-3 text-sm text-muted-foreground"}>{direction} · {source.label}</p>
         {source.ref ? <p className="mt-2 text-xs text-muted-foreground">المصدر: <bdi className="font-mono text-cyan-200">{source.ref}</bdi></p> : null}
         <div className="mt-3 rounded-xl border border-white/10 px-3 py-2 text-xs">
@@ -259,17 +260,6 @@ function tradeRemainingLabel(row: Pick<CoreTraderRecommendation, "open_size_perc
   if (row.status !== "ACTIVATED" && row.status !== "CLOSED") return "غير متاح";
   const remaining = recordedShare(row.open_size_percent);
   return remaining === null ? "غير متاح" : `${remaining}%`;
-}
-
-function traderStatusLabel(status: string) {
-  switch (status) {
-    case "WATCHLIST": return "قيد المتابعة";
-    case "PENDING_ACTIVATION": return "بانتظار التفعيل";
-    case "ACTIVATED": return "صفقة مفعّلة";
-    case "CLOSED": return "صفقة مغلقة";
-    case "CANCELLED": return "أُلغي التتبع";
-    default: return "الحالة غير متاحة";
-  }
 }
 
 function protectionLabel(protection: { mode: string; active: boolean } | undefined) {

@@ -3,6 +3,7 @@ import { Link } from "wouter";
 import { ArrowUpLeft, Bell, ClipboardList, Layers3 } from "lucide-react";
 import { StatusPill } from "@/components/finance-ui";
 import { recordedShare, recordedUtcTimestamp } from "@/lib/recommendation-chart-values";
+import { traderStatusLabel } from "@/lib/trader-status-copy";
 import { localizedUserTradeEventLabel } from "@/lib/user-trade-event-copy";
 import type { CoreAnalystDashboard, CoreTraderRecommendation } from "../../../server/core-adapter";
 
@@ -53,7 +54,7 @@ export function TodayTracked({ items, asOf, refreshing, readNote }: {items: Core
           const share = item.status === "ACTIVATED" && recordedUtcTimestamp(asOf) !== null ? recordedShare(item.open_size_percent) : null;
           const remaining = item.status !== "ACTIVATED" ? "لا مركز مفتوح" : share === null ? unavailable : `${share}%`;
           return <li key={item.public_ref}><Link href={tradeHref(item.public_ref)} className={`block min-w-0 space-y-1 rounded-xl border border-white/12 bg-slate-950/45 px-3 py-2.5 hover:border-cyan-300/40 ${focus}`}>
-            <div className="flex flex-wrap items-center justify-between gap-2"><span className="font-semibold"><bdi>{item.asset}</bdi></span><StatusPill value={item.status}/></div>
+            <div className="flex flex-wrap items-center justify-between gap-2"><span className="font-semibold"><bdi>{item.asset}</bdi></span><StatusPill value={item.status} label={traderStatusLabel(item.status)} showTechnicalTitle={false}/></div>
             <p className={muted}>المتبقي من الحجم الأصلي: <bdi className="font-semibold text-slate-100">{remaining}</bdi></p>
             <p className={muted}>آخر حدث مسجّل: {latest && eventValid(latest) ? localizedUserTradeEventLabel(latest.event_type) : unavailable}
               {latest && eventValid(latest) ? <> · <bdi dir="ltr" className="inline-block whitespace-nowrap">{recordedUtcTimestamp(latest.event_timestamp) ?? "وقت غير متاح"}</bdi></> : null}</p>
