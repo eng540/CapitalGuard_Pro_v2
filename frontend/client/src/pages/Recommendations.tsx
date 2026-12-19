@@ -1,5 +1,5 @@
 import { RecommendationChart } from "@/components/RecommendationChart";
-import { RecommendationLevels } from "@/components/RecommendationLevels";
+import { recordedChartPlan } from "@/lib/recommendation-chart-values";
 import { WorkspaceReadState } from "@/components/WorkspaceReadState";
 import { withWorkspaceQuery } from "@/lib/workspace-navigation";
 import DashboardLayout from "@/components/DashboardLayout";
@@ -213,14 +213,14 @@ export default function Recommendations() {
     const hasPosition = item.status === "ACTIVATED" || item.status === "CLOSED";
     const latest = item.timeline[0];
     const source = sourceDisplay(item);
+    const chart = item.chart && Array.isArray(item.chart.levels) && Array.isArray(item.chart.events) ? item.chart : null;
+    const remainingLabel = hasPosition && Number.isFinite(remainingOpenSizePercent) && remainingOpenSizePercent >= 0 && remainingOpenSizePercent <= 100
+      ? `${remainingOpenSizePercent}%` : ["WATCHLIST", "PENDING_ACTIVATION", "CANCELLED"].includes(item.status) ? "لا مركز مفتوح" : "غير متاح";
     return <TradeDetailSheet reference={ref} onClose={onClose}>
-      <p className="mt-3 text-sm"><bdi className="font-semibold">{item.asset}</bdi> · {traderStatusLabel(item.status)}</p>
-      <dl className="mt-2 grid grid-cols-2 gap-2">
-        <DetailMetric label="سعر الدخول" value={displayPrice(item.entry)} />
-        <DetailMetric label="وقف الخسارة الحالي" value={displayPrice(item.stop_loss)} />
-        <DetailMetric label="الحجم المتبقي" value={hasPosition && Number.isFinite(remainingOpenSizePercent) && remainingOpenSizePercent >= 0 && remainingOpenSizePercent <= 100 ? `${remainingOpenSizePercent}%` : hasPosition ? "غير متاح" : "لا مركز مفتوح"} />
-        <DetailMetric label="الحماية الآلية" value={protectionLabel(item.protection)} />
-      </dl>
+      <RecommendationChart key={item.public_ref} asset={item.asset} market={item.market}
+        plan={chart ?? recordedChartPlan(item)} allowMarket={chart !== null}
+        trade={{ stateLabel: traderStatusLabel(item.status), remainingLabel }} />
+      <dl className="mt-3"><DetailMetric label="الحماية الآلية" value={protectionLabel(item.protection)} /></dl>
       {latest ? <div className="mt-3 rounded-lg border-s-2 border-cyan-300/55 bg-cyan-300/5 px-3 py-2 text-sm">
         <p className="font-medium">آخر حدث مسجّل: {localizedUserTradeEventLabel(latest.event_type)}</p>
         <p className="text-xs text-muted-foreground"><bdi>{formatReadTime(latest.event_timestamp)}</bdi></p>
@@ -233,9 +233,6 @@ export default function Recommendations() {
           <ol className="mt-2 space-y-2">{item.timeline.map((event, index) => <li key={`${event.event_timestamp}-${event.event_type}-${index}`} className="flex flex-wrap justify-between gap-x-2 border-t border-white/10 pt-2"><span>{localizedUserTradeEventLabel(event.event_type)}</span><bdi className="text-xs text-muted-foreground">{formatReadTime(event.event_timestamp)}</bdi></li>)}</ol>
         </> : null}
       </details>
-      {item.chart ? <RecommendationChart key={item.public_ref} asset={item.asset} market={item.market} plan={item.chart}/> : <RecommendationLevels entry={item.entry} stop={item.stop_loss} targets={item.targets}
-        events={item.timeline.slice(0, 8).map(event => ({ label: localizedUserTradeEventLabel(event.event_type),
-          recordedAt: formatReadTime(event.event_timestamp) }))} />}
       {managementPending ? <p role="status" className="mt-4 text-sm text-cyan-100">جارٍ تنفيذ الطلب وتحديث السجل…</p> : null}
       {terminalReceipt?.publicRef === item.public_ref && terminalReceipt.status === item.status
         ? <p role="status" className="mt-4 rounded-xl border border-emerald-300/25 bg-emerald-300/5 p-3 text-sm text-emerald-100">{terminalReceipt.message}</p> : null}
@@ -248,7 +245,13 @@ export default function Recommendations() {
 }
 
 function TradeDetailSheet({ reference, onClose, children }: { reference: string; onClose: () => void; children: React.ReactNode }) {
-  return <section className="fixed inset-x-4 bottom-4 z-50 mx-auto max-w-xl rounded-3xl border border-cyan-300/20 max-h-[calc(100dvh-2rem)] overflow-y-auto overscroll-contain bg-slate-950/95 p-4 shadow-2xl backdrop-blur sm:p-5" aria-labelledby="trade-details-title" aria-live="polite"><div className="flex items-start justify-between gap-4"><div><p className="font-mono text-xs text-cyan-300">{reference}</p><h2 id="trade-details-title" className="mt-1 text-lg font-semibold">تفاصيل الصفقة والمتابعة</h2></div><button type="button" onClick={onClose} aria-label="إغلاق التفاصيل" className="rounded-lg p-2 text-muted-foreground hover:bg-white/10"><X className="h-4 w-4" /></button></div>{children}</section>;
+  return <section className="fixed inset-x-4 bottom-4 z-50 mx-auto max-h-[calc(100dvh-2rem)] max-w-3xl overflow-y-auto overscroll-contain scroll-pt-20 rounded-3xl border border-cyan-300/20 bg-slate-950/95 shadow-2xl backdrop-blur" aria-labelledby="trade-details-title" aria-live="polite">
+    <header className="sticky top-0 z-10 flex items-start justify-between gap-2 border-b border-white/10 bg-slate-950 px-4 py-3 sm:px-5">
+      <div className="min-w-0"><bdi className="block break-all font-mono text-xs text-cyan-300">{reference}</bdi><h2 id="trade-details-title" className="mt-1 text-lg font-semibold">تفاصيل الصفقة والمتابعة</h2></div>
+      <button type="button" onClick={onClose} aria-label="إغلاق التفاصيل" className="grid size-11 shrink-0 place-items-center rounded-lg text-muted-foreground hover:bg-white/10 focus-visible:outline-2 focus-visible:outline-cyan-300"><X className="size-4" aria-hidden="true" /></button>
+    </header>
+    <div className="px-4 pb-4 sm:px-5 sm:pb-5">{children}</div>
+  </section>;
 }
 
 function Summary({ label, value, tone }: { label: string; value: number; tone: "cyan" | "amber" | "emerald" | "violet" }) { const colors = { cyan: "text-cyan-200", amber: "text-amber-200", emerald: "text-emerald-200", violet: "text-violet-200" }; return <div className="rounded-2xl border border-white/8 bg-white/[.025] p-3"><p className="text-xs text-muted-foreground">{label}</p><p className={`mt-1 text-2xl font-semibold ${colors[tone]}`}>{value}</p></div>; }
