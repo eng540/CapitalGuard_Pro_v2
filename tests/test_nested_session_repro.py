@@ -81,9 +81,12 @@ async def test_notify_helper_missing_user_sends_nothing_without_error_and_keeps_
         assert sent == []
         assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
         if cls is CreationService:
-            assert not [r for r in caplog.records if r.levelno >= logging.WARNING]  # a removed guard logs a swallowed error here
+            # The helper logs swallowed failures on its own logger. Keep the root ERROR check above,
+            # but don't treat unrelated watchdog health warnings as notification failures.
+            assert not [r for r in caplog.records if r.name == cls.__module__ and r.levelno >= logging.WARNING]
         else:
-            assert [r for r in caplog.records if r.levelno == logging.WARNING and "not found" in r.getMessage()]
+            assert [r for r in caplog.records
+                    if r.name == cls.__module__ and r.levelno == logging.WARNING and "not found" in r.getMessage()]
         assert not sa_inspect(rec_orm).detached
         assert uow.SessionScoped() is session
         assert _committed_is_shadow(db_engine, rec.id) not in (True, 1)

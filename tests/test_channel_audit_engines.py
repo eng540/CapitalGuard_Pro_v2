@@ -97,9 +97,14 @@ async def test_existing_importer_ai_gate_materialization_and_g6_are_used_with_pr
     assert phases == [("READING", 4), ("PROCESSING", 4)]
     assert provider.calls == 1
     with isolated() as session:
+        batch = session.get(HistoricalImportBatch, key)
+        assert batch.status == PUBLIC_PREVIEW_BATCH_STATUS
+        # Compare both status lookups at the same instant without ignoring age_seconds.
+        status_now = batch.created_at + timedelta(seconds=42)
+        monkeypatch.setattr(audit, "_now", lambda: status_now)
         saved = audit.public_audit_status(session, actor_id=1, audit_id=key)
         assert saved["phase"] == "FINISHED" and saved["kind"] == PUBLIC_PREVIEW_SOURCE
-        assert session.get(HistoricalImportBatch, key).status == PUBLIC_PREVIEW_BATCH_STATUS
+        assert saved["age_seconds"] == 42
         report = saved["report"]
         assert {key: report[key] for key in ["observed", "excluded", "denominator", "non_auditable", "fully_replayed", "pending"]} == {
             "observed": 4, "excluded": 1, "denominator": 3, "non_auditable": 2, "fully_replayed": 1, "pending": 0,
