@@ -20,7 +20,21 @@ const denyHeaders = {
   "X-Content-Type-Options": "nosniff",
   "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'",
 };
-const noStyle = "body{max-width:64rem;margin:0 auto;padding:1rem;background:#091321;color:#f1f6fa;font:16px/1.7 system-ui}header{border-bottom:1px solid #415469;padding-bottom:.6rem}a{color:#a8e8f0}section,article{margin:.75rem 0;padding:1rem;background:#13243a;border:1px solid #415469;border-radius:.6rem}h1,h2,h3,p{margin:.2rem 0 .65rem}h1{line-height:1.2}li{margin:.3rem 0}bdi{overflow-wrap:anywhere}a bdi{display:inline-block;max-width:100%}.scope-code{white-space:nowrap}.loss{color:#ffb1ad}.metrics{display:flex;gap:1rem;flex-wrap:wrap}.muted{color:#b9cade}";
+const styles = `
+:root{color-scheme:dark;--base:#0a1421;--panel:#14243a;--line:#34495f;--text:#f2f6fa;--muted:#b9cade;--accent:#a8edf0}
+*{box-sizing:border-box}body{max-width:70rem;margin:0 auto;padding:clamp(.8rem,3vw,1.8rem);background:var(--base);color:var(--text);font:16px/1.6 system-ui}
+header{display:flex;gap:.8rem;padding-bottom:.65rem;border-bottom:1px solid var(--line);font-size:.88rem}
+a{color:var(--accent);text-underline-offset:.2em}a:focus-visible{outline:2px solid var(--accent);outline-offset:.25rem}
+h1,h2,h3,p,dl,dd{margin:0}h1{font-size:clamp(1.6rem,5vw,2.4rem);line-height:1.25}h2{font-size:1.2rem}h3{font-size:1.05rem}
+section,article{background:var(--panel);border:1px solid var(--line);border-radius:.8rem;padding:clamp(.8rem,3vw,1.2rem)}
+main,.identity,.snapshot,.record,.record-list{display:grid;gap:.65rem}main{margin-top:1rem;gap:1rem}.identity{gap:.35rem}
+.record-list{background:transparent;border:0;padding:0}.record{min-width:0;gap:.6rem}.record-head{display:flex;gap:.4rem 1rem;align-items:baseline;justify-content:space-between;flex-wrap:wrap}
+.metrics,.detail,.counts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.5rem}.metrics div{padding:.5rem .7rem;background:#0d1c2d;border-radius:.5rem}.metrics dd{font-weight:700;font-size:1.18rem}
+.kicker,.muted,dt{color:var(--muted)}.small,dt{font-size:.85rem}.kicker{font-size:.83rem}.rate,.result-block{border-inline-start:3px solid #76d9df;background:#0d1c2d;padding:.55rem .75rem;border-radius:.4rem}.rate bdi,.result-block strong{font-weight:750;color:var(--accent)}.result-block .loss{color:#ffb1ad}
+.counts{display:flex;gap:.3rem 1rem;flex-wrap:wrap;font-size:.88rem}.divider{border-top:1px solid var(--line);padding-top:.6rem}ul{margin:.25rem 0 0;padding-inline-start:1.25rem}.channel-links{display:flex;flex-wrap:wrap;gap:.3rem .85rem}
+bdi,time{overflow-wrap:anywhere}.stamp{display:inline-block;max-width:100%;vertical-align:bottom;font-variant-numeric:tabular-nums}.value{display:inline-block;max-width:100%}
+@media(max-width:35rem){.detail{grid-template-columns:1fr}.record{gap:.5rem}}
+`;
 const e = (value: unknown) => String(value ?? "غير متاح").replace(/[&<>"']/g, char => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[char]!);
 const count = (n: unknown) => Number.isSafeInteger(n) && Number(n) >= 0;
 const text = (s: unknown) => typeof s === 'string' && s.length <= 256;
@@ -35,7 +49,20 @@ function labelFor(labels: Readonly<Record<string, string>>, raw: unknown, fallba
 }
 
 function page(title: string, content: string) {
-  return `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>${e(title)} | CapitalGuard</title><style>${noStyle}</style></head><body><header><a href="/">CapitalGuard</a> · <a href="/methodology">منهجية القياس</a></header><main>${content}</main></body></html>`;
+  return `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>${e(title)} | CapitalGuard</title><style>${styles}</style></head><body><header><a href="/">CapitalGuard</a><a href="/methodology">منهجية القياس</a></header><main>${content}</main></body></html>`;
+}
+
+const marketLabel = (value: unknown) => value === 'Spot' ? 'فوري' : value === 'Futures' ? 'عقود آجلة' : 'السوق غير متاح';
+const sideLabel = (value: unknown) => value === 'LONG' ? 'شراء' : value === 'SHORT' ? 'بيع' : 'الاتجاه غير متاح';
+const value = (v: unknown) => `<bdi class="value" dir="ltr">${e(v)}</bdi>`;
+const time = (v: unknown) => typeof v === 'string' && utcCreated.test(v)
+  ? `<time class="stamp" dir="ltr" datetime="${e(v)}">${e(v)}</time>` : 'غير متاح';
+
+function resultCoverage(row: Record<string, unknown>) {
+  if (row.result_pct === null) return 'لا نتيجة كلية مقاسة، والجزء المحقق غير متاح في هذا العقد.';
+  if (row.result_basis === 'WEIGHTED_EXITS' && row.state === 'CLOSED') return 'نتيجة كلية: تغيّر السعر من الدخول، مرجّح بحصص الخروج المسجلة.';
+  if (row.result_basis === 'LEGACY_LAST_EXIT') return 'تغيّر السعر بين الدخول وآخر خروج فقط، وليس نتيجة كلية موزونة.';
+  return 'لا يحدد العقد إن كانت النتيجة جزئية أم كلية، أو السعر المرجعي لهذه القيمة.';
 }
 
 export function renderApprovedLedger(payload: unknown, analyst: string, channel?: string, day?: string): string | null {
@@ -58,7 +85,10 @@ export function renderApprovedLedger(payload: unknown, analyst: string, channel?
   const excluded = obj(perf.exclusions);
   if (!excluded || !Object.values(excluded).every(count) ||
       Number(perf.denominator)+Object.values(excluded).reduce<number>((s,n)=>s+Number(n),0) !== perf.received) return null;
-  const showRate = Number(perf.denominator) >= 30 && perf.sample_status === 'RATIO_AVAILABLE' && typeof perf.win_rate_pct === 'string' && percent.test(perf.win_rate_pct);
+  const showRate = Number(perf.denominator) >= 30 && perf.sample_status === 'RATIO_AVAILABLE' && typeof perf.win_rate_pct === 'string' &&
+    percent.test(perf.win_rate_pct) && Number(perf.win_rate_pct) >= 0 && Number(perf.win_rate_pct) <= 100;
+  const basisMix = obj(perf.basis_mix);
+  const recordedBases = basisMix && Object.values(basisMix).every(count) ? Object.entries(basisMix) : null;
   const rows: string[]=[];
   for (const raw of a.records) {
     const row = obj(raw);
@@ -70,27 +100,59 @@ export function renderApprovedLedger(payload: unknown, analyst: string, channel?
     if (day !== undefined && (typeof row.created_at !== 'string' || !utcCreated.test(row.created_at) ||
         row.created_at.slice(0, 10) !== day)) return null;
     const sources: string[]=[];
-    for (const value of row.lifecycle_price_sources) {
-      const src=obj(value);
+    for (const source of row.lifecycle_price_sources) {
+      const src=obj(source);
       if (!src || src.venue !== 'BINANCE' || !['Spot','Futures'].includes(String(src.market)) ||
           !['LIVE_AGGTRADE','ORDERED_REPLAY_AGGTRADE'].includes(String(src.kind))) return null;
-      sources.push(`<bdi>${e(src.venue)} · ${e(src.market)} · ${src.kind==='LIVE_AGGTRADE'?'صفقة مباشرة':'إعادة مرتبة'}</bdi>`);
+      sources.push(`${value(src.venue)} · ${marketLabel(src.market)} · ${src.kind==='LIVE_AGGTRADE'?'صفقة مباشرة':'إعادة مرتبة'}`);
     }
-    const result = row.result_pct === null ? `لم تُقس نتيجة: <bdi>${e(labelFor(copy.reason, row.result_unavailable_reason, copy.unknownReason))}</bdi>` :
-      `<bdi class="${String(row.result_pct).startsWith('-')?'loss':''}">${e(row.result_pct)}%</bdi> · أساس النتيجة: <bdi>${e(labelFor(copy.basis, row.result_basis, copy.unknownBasis))}</bdi>`;
+    const result = row.result_pct === null
+      ? `لم تُقس نتيجة: ${e(labelFor(copy.reason, row.result_unavailable_reason, copy.unknownReason))}`
+      : `التغير السعري: <strong class="${String(row.result_pct).startsWith('-')?'loss':''}">${value(`${row.result_pct}%`)}</strong> <span class="small muted">لتوصية واحدة</span>`;
+    const basis = row.result_pct !== null || row.result_basis !== null
+      ? `<p>أساس النتيجة: ${e(labelFor(copy.basis, row.result_basis, copy.unknownBasis))}</p>` : '';
     const recordedClose = labelFor(copy.close, row.lifecycle_bucket, '');
-    const closeNote = recordedClose ? `<p class="muted">${e(copy.closeLabel)}: ${e(recordedClose)}</p>` : '';
-    rows.push(`<article><h3><bdi>${e(row.asset)} · ${e(row.market)} · ${e(row.side)}</bdi></h3><p><bdi>${e(row.ref)}</bdi> · ${e(copy.stateLabel)}: ${e(labelFor(copy.state, row.state, copy.unknownState))}</p><p>النتيجة السعرية: ${result}</p>${closeNote}<p>مصدر سعر الأحداث: ${sources.join('، ') || 'لا يوجد مصدر نقطي محفوظ'}</p><p class="muted">الإنشاء (UTC): <bdi>${e(row.created_at)}</bdi></p><p class="muted">الإغلاق (UTC): <bdi>${e(row.closed_at)}</bdi></p></article>`);
+    const closeNote = recordedClose ? `<p class="muted small">${e(copy.closeLabel)}: ${e(recordedClose)}</p>` : '';
+    rows.push(`<article class="record">
+      <div class="record-head"><h3>${value(row.asset)} · ${marketLabel(row.market)} · ${sideLabel(row.side)}</h3><p class="muted small">${row.ref === null ? 'مرجع غير متاح' : value(row.ref)} · ${e(copy.stateLabel)}: ${e(labelFor(copy.state, row.state, copy.unknownState))}</p></div>
+      <div class="result-block">${result}${basis}<p class="small muted">${resultCoverage(row)}</p></div>
+      <p class="small">الحصة المتبقية من الحجم الأصلي: <span class="muted">غير متاحة في هذا العقد.</span></p>
+      ${closeNote}<p class="small">مصدر سعر الأحداث: ${sources.join('، ') || 'لا يوجد مصدر نقطي محفوظ'}</p>
+      <dl class="detail divider small"><div><dt>الإنشاء (UTC)</dt><dd>${time(row.created_at)}</dd></div><div><dt>الإغلاق (UTC)</dt><dd>${time(row.closed_at)}</dd></div></dl>
+    </article>`);
+
   }
-  const scopeTitle=channel ? `ملف القناة ${channel}` : 'ملف المحلل';
-  const heading = channel ? `ملف القناة <bdi class="scope-code">${e(channel)}</bdi>` : 'ملف المحلل';
-  const exclusions = Object.entries(excluded).map(([k,v])=>`<li>${e(labelFor(copy.reason, k, copy.unknownReason))}: ${e(v)}</li>`).join('');
+  const scopeTitle = channel ? `سجل القناة ${channel}` : 'سجل المحلل';
+  const heading = channel ? `سجل القناة ${value(channel)}` : 'سجل المحلل';
+  const exclusions = Object.entries(excluded).sort(([a],[b])=>a<b?-1:a>b?1:0)
+    .map(([k,v])=>`<li>${e(labelFor(copy.reason, k, copy.unknownReason))}: ${e(v)}</li>`).join('');
+  const bases = recordedBases?.sort(([a],[b])=>a<b?-1:a>b?1:0)
+    .map(([k,v])=>`<li>${e(labelFor(copy.basis, k, copy.unknownBasis))}: ${e(v)}</li>`).join('');
   const analystPath = `/evidence/analysts/${encodeURIComponent(analyst)}`;
   const dayQuery = day === undefined ? '' : `?day=${encodeURIComponent(day)}`;
-  const scopeLabel = channel ? `<bdi>${e(channel)}</bdi>` : scope.approved_channel_codes.map(channelCode =>
-    `<a href="${analystPath}/channels/${encodeURIComponent(channelCode)}${dayQuery}">ملف القناة <bdi>${e(channelCode)}</bdi></a>`).join(' · ');
-  const parentLink = channel ? `<p><a href="${analystPath}${dayQuery}">ملف المحلل في قنواته المعتمدة</a></p>` : '';
-  return page(scopeTitle, `<h1>${heading}</h1><p><bdi>${e(profile.public_name ?? analyst)} · ${e(analyst)}</bdi></p><p>النطاق: ${scopeLabel} · ${day ? `فوج الإنشاء UTC: <bdi>${e(day)}</bdi>` : 'كل تاريخ النطاق المأذون'}.</p>${parentLink}<section><h2>المقام والاستبعادات</h2><div class="metrics"><span>السجل: ${e(perf.received)}</span><span>المقام المقاس: ${e(perf.denominator)}</span><span>رابحة: ${e(perf.wins)}</span><span>خاسرة: ${e(perf.losses)}</span><span>تعادل: ${e(perf.ties)}</span></div><p>${showRate ? `نسبة الفوز: <bdi>${e(perf.win_rate_pct)}%</bdi> من ${e(perf.denominator)} نتيجة مقاسة` : 'عينة غير كافية لإظهار نسبة الفوز أو إصدار حكم.'}</p>${exclusions?`<ul>${exclusions}</ul>`:'<p>لا استبعادات من مقام النتائج في هذا النطاق.</p>'}<p class="muted">هذه نتائج سعرية نموذجية، لا إثبات ملء أو رسوم أو عائد رأس مال. لا يدل هذا الملف على وجود أرشيف موقّع أو مثبت خارجياً.</p></section><h2>السجل الكامل</h2>${rows.join('') || '<p>لا سجلات في هذا النطاق المعتمد.</p>'}`);
+  const scopeLabel = channel ? `القناة ${value(channel)} فقط لهذا المحلل` : 'القنوات المعتمدة لهذا المحلل فقط';
+  const scopeLinks = channel
+    ? `<a href="${analystPath}${dayQuery}">سجل المحلل في قنواته المعتمدة</a>`
+    : scope.approved_channel_codes.map(channelCode=>`<a href="${analystPath}/channels/${encodeURIComponent(channelCode)}${dayQuery}">سجل القناة ${value(channelCode)}</a>`).join('');
+  const ratio = showRate
+    ? `نسبة الفوز ${value(`${perf.win_rate_pct}%`)}<br><span class="small">${value(perf.wins)} رابحة من ${value(perf.denominator)} توصية مغلقة ذات نتيجة مقاسة، بما فيها التعادل.</span>`
+    : Number(perf.denominator) < 30
+      ? 'عينة غير كافية لإظهار نسبة الفوز أو إصدار حكم. الحد الأدنى 30 توصية مغلقة ذات نتيجة مقاسة.'
+      : 'نسبة الفوز غير متاحة من Core لهذا المقام.';
+  return page(scopeTitle, `<div class="identity"><p class="kicker">الأدلة المنشورة ضمن النطاق المأذون</p><h1>${heading}</h1>
+    <p>${e(profile.public_name ?? analyst)} · ${value(analyst)}</p>
+    <p class="small muted">النطاق: ${scopeLabel} · ${day ? `فوج الإنشاء (UTC): ${value(day)}` : 'كل تاريخ النطاق المأذون'}.</p>
+    ${scopeLinks ? `<nav class="channel-links small" aria-label="نطاقات السجل المعتمدة">${scopeLinks}</nav>` : ''}</div>
+    <section class="snapshot" aria-labelledby="ledger-measure"><h2 id="ledger-measure">ما الذي دخل في حساب النتيجة؟</h2>
+      <dl class="metrics"><div><dt>التوصيات في السجل</dt><dd>${value(perf.received)}</dd></div><div><dt>المقام: مغلقة ذات نتيجة مقاسة</dt><dd>${value(perf.denominator)}</dd></div></dl>
+      <p class="rate">${ratio}</p>
+      <p class="counts muted"><span>رابحة: ${e(perf.wins)}</span><span>خاسرة: ${e(perf.losses)}</span><span>تعادل: ${e(perf.ties)}</span></p>
+      <div class="divider detail small"><div><h3>لم تدخل المقام</h3>${exclusions?`<ul>${exclusions}</ul>`:'<p>لا استبعادات من مقام النتائج في هذا النطاق.</p>'}</div>
+      <div><h3>أسس القياس داخل المقام</h3>${bases ? `<ul>${bases}</ul>` : recordedBases ? '<p>لا أسس قياس مسجلة في هذه القراءة.</p>' : '<p>توزيع أسس القياس غير متاح من Core.</p>'}</div></div>
+      <p class="muted small">نتائج سعرية لنموذج، لا تثبت تنفيذ الأوامر أو رسومها أو عائد رأس المال. هذا السجل ليس أرشيفاً موقعاً أو مثبتاً خارجياً.</p>
+    </section><section class="record-list" aria-labelledby="ledger-records"><h2 id="ledger-records">السجل الكامل</h2><p class="muted small">بترتيب الإنشاء من الأقدم، كما ورد من Core. لا ترتيب بحسب الربح أو الخسارة.</p>
+    ${rows.join('') || '<p>لا سجلات في هذا النطاق المعتمد.</p>'}</section>`);
+
 }
 
 export function registerArabicEvidenceLedger(app: Express, env = process.env, read: typeof fetch = fetch) {
