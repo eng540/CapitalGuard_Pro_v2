@@ -20,16 +20,21 @@ class ChannelAuditScopeTests(unittest.TestCase):
                 PublicChannelSource.from_input(raw)
 
     def test_coverage_denominator_retains_non_auditable_posts(self):
-        count = summarize_audit_sample([Item.FULL_REPLAY] * 20 + [Item.NON_AUDITABLE] * 5 + [Item.EXCLUDED] * 3, scope_complete=True)
-        self.assertEqual((count.observed, count.excluded, count.non_auditable, count.denominator), (28, 3, 5, 25))
+        count = summarize_audit_sample([Item.FULL_REPLAY] * 32 + [Item.NON_AUDITABLE] * 8 + [Item.EXCLUDED] * 3, scope_complete=True)
+        self.assertEqual((count.observed, count.excluded, count.non_auditable, count.denominator), (43, 3, 8, 40))
         self.assertTrue(count.sufficient_for_sample_result)
+
+    def test_exact_replay_boundary_with_all_other_gates_identical(self):
+        for completed, allowed in [(29, False), (30, True), (31, True)]:
+            with self.subTest(completed=completed):
+                sample = summarize_audit_sample([Item.FULL_REPLAY] * completed, scope_complete=True)
+                self.assertEqual(sample.sufficient_for_sample_result, allowed)
 
     def test_minimum_coverage_completion_and_pending_all_matter(self):
         for states, complete in (
-            ([Item.FULL_REPLAY] * 19, True),
-            ([Item.FULL_REPLAY] * 23 + [Item.NON_AUDITABLE] * 6, True),
-            ([Item.FULL_REPLAY] * 24, False),
-            ([Item.FULL_REPLAY] * 24 + [Item.PENDING], True),
+            ([Item.FULL_REPLAY] * 31 + [Item.NON_AUDITABLE] * 8, True),
+            ([Item.FULL_REPLAY] * 31, False),
+            ([Item.FULL_REPLAY] * 31 + [Item.PENDING], True),
             ([], True),
         ):
             with self.subTest(size=len(states), complete=complete):

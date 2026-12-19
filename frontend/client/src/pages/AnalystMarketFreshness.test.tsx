@@ -201,6 +201,9 @@ it("moves a fresh signed review before the same confirm control, and focuses its
   const heading = screen.getByRole("heading", { name: "مراجعة التوصية قبل النشر" });
   expect(review.contains(confirm)).toBe(true);
   expect(review.textContent).toMatch(/110.*Fixture channel/);
+  expect(within(review).getByText("نوع الدخول").nextElementSibling?.textContent).toBe("بسعر السوق");
+  expect(within(review).getByText("سعر المعاينة الموقّع")).toBeTruthy();
+  expect(review.textContent).not.toMatch(/Entry Type|\bMARKET\b/);
   expect(document.activeElement).toBe(heading);
   expect(confirm.disabled).toBe(false);
   expect(h.noop).toHaveBeenCalledOnce(); // Preview only; focus never commits.
@@ -378,6 +381,10 @@ it("shows the authoritative LIMIT expiry and expected pending start without impl
   expect(screen.getByText("المعاينة لا تحفظ توصية")).toBeTruthy();
   expect(screen.getByText(/حالة البدء المتوقعة بعد التأكيد: معلّقة/)).toBeTruthy();
   expect(screen.getByText(expiry).getAttribute("datetime")).toBe(expiry);
+  const review = screen.getByRole("region", {name:"تفاصيل معاينة Core"});
+  expect(within(review).getByText("نوع الدخول").nextElementSibling?.textContent).toBe("بسعر محدد");
+  expect(within(review).getByText("سعر الدخول")).toBeTruthy();
+  expect(review.textContent).not.toMatch(/Entry Type|\bLIMIT\b/);
   expect(screen.getByRole("button", {name:"تأكيد وإنشاء"}).hasAttribute("disabled")).toBe(false);
   act(() => vi.advanceTimersByTime(600_001));
   expect(screen.getByRole("button", {name:"تأكيد وإنشاء"}).hasAttribute("disabled")).toBe(true);
@@ -466,9 +473,10 @@ it("keeps a matching STOP MARKET review confirmable until its signed expiry", ()
   expect(confirm.disabled).toBe(false);
   const review = screen.getByRole("region", {name:"تفاصيل معاينة Core"});
   expect(within(review).getByText("شراء").tagName).toBe("DD");
-  expect(within(review).getByText("وقف بسعر السوق").tagName).toBe("DD");
+  expect(within(review).getByText("نوع الدخول").nextElementSibling?.textContent).toBe("وقف بسعر السوق");
   expect(h.noop.mock.lastCall?.[0]).toMatchObject({ market: "Futures", side: "LONG", orderType: "STOP_MARKET" });
-  expect(within(review).getByText("STOP_MARKET")).toBeTruthy();
+  expect(within(review).getByText("سعر التفعيل")).toBeTruthy();
+  expect(review.textContent).not.toMatch(/Entry Type|\bSTOP_MARKET\b/);
   expect(within(review).getByText(/سعر التفعيل شرط لبدء أمر الوقف، وليس سعر التنفيذ الفعلي/)).toBeTruthy();
   expect(container.textContent).not.toMatch(/PENDING/);
   expect(screen.getByRole("complementary", {name:"ملخص الإنشاء"}).textContent).toContain("BTCUSDT · عقود آجلة · شراء · وقف بسعر السوق");

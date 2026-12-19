@@ -338,12 +338,15 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
             if snapshot.source != source:
                 raise ValueError("Public audit source identity changed")
             dates = [row.published_at for row in snapshot.posts if row.published_at]
-            _set_meta(batch, phase="PROCESSING", scope_complete=snapshot.scope_complete, failure=snapshot.failure,
+            _set_meta(batch, phase="PROCESSING" if snapshot.posts else "SOURCE_INCOMPLETE",
+                      scope_complete=snapshot.scope_complete if snapshot.posts else False,
+                      failure=snapshot.failure or (None if snapshot.posts else "SOURCE_NO_VISIBLE_POSTS"),
                       pages=snapshot.pages_read, observed=len(snapshot.posts), observed_at=_iso(snapshot.read_at),
                       scope_start=_iso(min(dates)) if dates else None, scope_end=_iso(max(dates)) if dates else None,
                       limit_reached=snapshot.limit_reached)
-            if snapshot.posts:
-                HistoricalWebIntakeService().stage_public_audit_snapshot(session, batch=batch, snapshot=snapshot)
+            if not snapshot.posts:
+                return
+            HistoricalWebIntakeService().stage_public_audit_snapshot(session, batch=batch, snapshot=snapshot)
             receipts = [row.id for row in _receipt_rows(session, batch_id)]
         reader_block = None
         for receipt_id in receipts:

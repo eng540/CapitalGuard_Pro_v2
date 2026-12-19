@@ -159,6 +159,30 @@ async def test_partial_source_and_unavailable_ai_leave_observed_posts_in_denomin
         assert session.scalars(select(HistoricalReplayRun)).first() is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["SOURCE_TIMEOUT", None])
+async def test_zero_observed_is_terminal_with_reason_and_never_runs_extraction(isolated, failure):
+    with isolated() as session:
+        key = audit.reserve_public_audit(session, actor_id=1, source=SOURCE).id
+
+    def read_empty(source, *, on_progress):
+        return PublicChannelSnapshot(source, datetime.now(timezone.utc), (), 0, False, failure)
+
+    async def must_not_extract(*_args):
+        pytest.fail("an unavailable source did not yield an auditable post")
+
+    await audit.execute_public_audit(key, sessions=isolated, read_source=read_empty, extractor=must_not_extract)
+    with isolated() as session:
+        saved = audit.public_audit_status(session, actor_id=1, audit_id=key)
+        assert saved["phase"] == "SOURCE_INCOMPLETE"
+        assert saved["failure"] == (failure or "SOURCE_NO_VISIBLE_POSTS")
+        assert not saved["scope_complete"] and saved["observed"] == saved["pages"] == 0
+        assert saved["scope_start"] is None and saved["scope_end"] is None
+        assert saved["report"]["denominator"] == 0 and saved["report"]["sample_outcomes"] is None
+        assert not audit._receipt_rows(session, key)
+        assert audit.list_unreleased_public_audits(session) == []
+
+
 def test_web_import_cannot_self_declare_public_preview(isolated):
     with isolated() as session:
         with pytest.raises(HistoricalWebIntakeError):
