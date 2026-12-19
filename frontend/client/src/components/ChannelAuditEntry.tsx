@@ -12,9 +12,20 @@ const phaseCopy = {
   READING: "جارٍ قراءة المعاينة العامة.",
   PROCESSING: "جارٍ استخراج التوصيات ومحاكاتها في Core.",
   FINISHED: "اكتملت معالجة العينة المحددة.",
-  SOURCE_INCOMPLETE: "تعذّر إكمال قراءة النطاق. هذه نتيجة جزئية ولا يظهر منها حكم.",
+  SOURCE_INCOMPLETE: "تعذّر إكمال قراءة النطاق؛ لا يظهر منه حكم.",
   INTERRUPTED: "توقف التدقيق قبل اكتماله. تعرض الصفحة ما حُفظ فقط.",
 } as const;
+const sourceFailures = new Map<string, string>([
+  ["SOURCE_TIMEOUT", "انتهت المهلة قبل أن تكتمل استجابة معاينة Telegram العامة."],
+  ["SOURCE_RATE_LIMITED", "فرض Telegram حدّاً على عدد الطلبات؛ لم تُكرّر القراءة بعد هذا الرد."],
+  ["SOURCE_ACCESS_REFUSED", "رفض مصدر المعاينة إتاحة الصفحة العامة لهذا الطلب."],
+  ["SOURCE_PREVIEW_MISSING", "لم يُرجع Telegram قسم معاينة منشورات يمكن التحقق منه."],
+  ["SOURCE_NO_VISIBLE_POSTS", "لم تتضمن المعاينة المستلمة منشورات ظاهرة يمكن التحقق منها."],
+  ["SOURCE_FORMAT_UNSUPPORTED", "لم يُرجع Telegram معاينة HTML بالصيغة المدعومة."],
+  ["SOURCE_PAGE_TOO_LARGE", "تجاوز رد المعاينة الحد المسموح لحجم الصفحة."],
+  ["SOURCE_COVERAGE_UNVERIFIABLE", "تعذّر التحقق من أن المنشورات وحدود الصفحة تطابق القناة والنطاق المطلوبين."],
+  ["SOURCE_UNAVAILABLE", "تعذّر الوصول إلى معاينة Telegram العامة لهذا الطلب."],
+]);
 const reasons: Record<string, string> = {
   REPOST_OUTSIDE_SCOPE: "إعادة نشر خارج النطاق", DUPLICATE_TEXT: "نص مطابق مكرر",
   ANALYSIS_WITHOUT_NUMBERS: "تحليل بلا أرقام", SUCCESS_CLAIM: "منشور يروي نتيجة سابقة",
@@ -40,25 +51,35 @@ export function ChannelAuditResult({ result }: { result: PublicChannelAudit | Fo
   const isPublic = result.kind === "PUBLIC_CHANNEL_PREVIEW";
   const acquiring = isPublic && (result.phase === "QUEUED" || result.phase === "READING");
   const summaryPresent = report.sample_outcomes !== null;
+  const rejected = isPublic && !active(result.phase) && report.observed === 0;
+  const sourceFailure = isPublic && result.phase === "SOURCE_INCOMPLETE"
+    ? sourceFailures.get(result.failure ?? "") ?? "لم يسجّل القارئ سبب تعذّر القراءة."
+    : null;
   const tallies = (values: Record<string, number>) => Object.entries(values).map(([key, n]) => <li key={key}>{reasons[key] ?? "سبب آخر مسجل"}: {n}</li>);
   return <section aria-labelledby="channel-audit-result-title" className="mt-4 rounded-2xl border border-white/10 bg-slate-950/30 p-4 text-sm">
-    <h3 id="channel-audit-result-title" className="text-base font-semibold">{acquiring ? "حالة التدقيق" : "نتيجة العينة"}</h3>
+    <h3 id="channel-audit-result-title" className="text-base font-semibold">{rejected ? "عينة التدقيق غير متاحة" : acquiring ? "حالة التدقيق" : "نتيجة العينة"}</h3>
     {isPublic ? <>
       <p className="mt-1 text-muted-foreground">معاينة عامة غير موثقة؛ المحتوى كما ظهر وقت القراءة، وليس تاريخ القناة الكامل أو نص النشر الأصلي المثبت.</p>
       <p className="break-all"><bdi>{result.link}</bdi></p>
-      <p role="status" className="my-2 text-cyan-100">{phaseCopy[result.phase]}{result.phase !== "QUEUED" && ` شوهد ${result.observed} منشوراً في ${result.pages} من ${result.max_pages} صفحات.`}</p>
+      {rejected ? <>
+        <p role="status" className="my-2 text-amber-200">{sourceFailure ?? (result.phase === "INTERRUPTED" ? "توقف التدقيق قبل تسجيل عينة قابلة للتحقق." : "لم يُسجّل التدقيق عينة قابلة للتحقق.")} لا مقام ولا تغطية ولا حكم لهذه المحاولة.</p>
+        <p>يمكنك اختيار «إعادة توجيه مثبتة» لتدقيق رسالة محفوظة واحدة، لا سجل القناة.</p>
+      </> : <>
+          <p role="status" className="my-2 text-cyan-100">{phaseCopy[result.phase]}{result.phase !== "QUEUED" && ` شوهد ${result.observed} منشوراً في ${result.pages} من ${result.max_pages} صفحات.`}</p>
+          {sourceFailure && <p className="text-amber-200">{sourceFailure} تعرض النتيجة المنشورات المحفوظة فقط.</p>}
+        </>}
       {active(result.phase) && result.age_warning && result.age_seconds !== undefined &&
         <p className="mb-2 text-amber-200">مضى {result.age_seconds} ثانية على تسجيل الطلب. قد يبقى العمل جارياً، والحجز ما زال قائماً.</p>}
-      {acquiring ? <p>تظهر أعداد النطاق والمقام بعد تسجيل المنشورات.</p> : <>
+      {rejected ? null : acquiring ? <p>تظهر أعداد النطاق والمقام بعد تسجيل المنشورات.</p> : <>
         <p>من تاريخ: <Stamp value={result.scope_start} /></p>
         <p>إلى تاريخ: <Stamp value={result.scope_end} /></p>
         <p>وقت قراءة المصدر: <Stamp value={result.observed_at} /></p>
         <p className="mt-2 text-muted-foreground">أساس العينة: النص المتاح من المعاينة وقت القراءة. نافذة المحاكاة {result.window_hours} ساعة من وقت النشر الظاهر، دون وسائط أو تصحيحات لاحقة.</p>
         {!result.scope_complete && <p className="text-amber-200">لم يثبت اكتمال نطاق القراءة؛ لا حكم على العينة أو القناة.</p>}
       </>}
-      {result.limit_reached && <p>بلغت القراءة حدّ العينة الأولى؛ قد توجد منشورات عامة أقدم.</p>}
+      {!rejected && result.limit_reached && <p>بلغت القراءة حدّ العينة الأولى؛ قد توجد منشورات عامة أقدم.</p>}
     </> : <p className="mt-1">إعادة توجيه مثبتة لرسالة واحدة بتاريخ <Stamp value={result.published_at} />؛ لا يشمل سجل القناة. نافذة المحاكاة المسجلة: <Stamp value={result.scope_start} /> إلى <Stamp value={result.scope_end} />.</p>}
-    {!acquiring && <><p className="mt-3 text-muted-foreground">المقام هو عناصر هذه القراءة بعد الاستبعادات؛ تغطية المحاكاة تخص هذا المقام فقط.</p>
+    {!acquiring && !rejected && <><p className="mt-3 text-muted-foreground">المقام هو عناصر هذه القراءة بعد الاستبعادات؛ تغطية المحاكاة تخص هذا المقام فقط.</p>
     <dl className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
       {[["المشاهد",report.observed],["المقام بعد الاستبعادات",report.denominator],["المستبعد",report.excluded],
         ["غير قابل للتدقيق",report.non_auditable],["قيد المعالجة",report.pending],["محاكاة مكتملة",report.fully_replayed],

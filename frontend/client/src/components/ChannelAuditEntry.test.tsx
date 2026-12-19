@@ -164,6 +164,37 @@ describe("one paste, scope and evidence journey", () => {
     expect(result.queryByText(/أُغلقت عند/)).toBeNull();
   });
 
+  it.each([
+    ["SOURCE_TIMEOUT", "انتهت المهلة قبل أن تكتمل استجابة معاينة Telegram العامة"],
+    ["SOURCE_ACCESS_REFUSED", "رفض مصدر المعاينة إتاحة الصفحة العامة لهذا الطلب"],
+    ["SOURCE_PREVIEW_MISSING", "لم يُرجع Telegram قسم معاينة منشورات يمكن التحقق منه"],
+    ["SOURCE_NO_VISIBLE_POSTS", "لم تتضمن المعاينة المستلمة منشورات ظاهرة يمكن التحقق منها"],
+    [null, "لم يسجّل القارئ سبب تعذّر القراءة"],
+  ])("rejects a zero-post %s without presenting a measured sample", (failure, arabic) => {
+    mock.publicStatus.mockReturnValue(response({ ...saved, phase: "SOURCE_INCOMPLETE", failure,
+      observed: 0, pages: 0, limit_reached: false, scope_complete: false, scope_start: null, scope_end: null,
+      report: { observed: 0, denominator: 0, excluded: 0, non_auditable: 0, fully_replayed: 0, pending: 0,
+        coverage: { numerator: 0, denominator: 0 }, exclusion_reasons: {}, non_auditable_reasons: {}, sample_outcomes: null }, price_sources: [] }));
+    render(<ChannelAuditEntry {...props} />);
+    const result = within(screen.getByRole("region", {name:"عينة التدقيق غير متاحة"}));
+    expect(result.getByRole("status").textContent).toContain(arabic);
+    expect(result.getByRole("status").textContent).toContain("لا مقام ولا تغطية ولا حكم");
+    expect(result.queryByText("المقام بعد الاستبعادات")).toBeNull();
+    expect(result.queryByText(/شوهد 0/)).toBeNull();
+    expect(result.queryByText(/من تاريخ/)).toBeNull();
+  });
+
+  it("retains only the stored denominator and tells why a later page failed", () => {
+    mock.publicStatus.mockReturnValue(response({ ...saved, phase: "SOURCE_INCOMPLETE", failure: "SOURCE_RATE_LIMITED",
+      pages: 2, scope_complete: false, limit_reached: false }));
+    render(<ChannelAuditEntry {...props} />);
+    const result = within(screen.getByRole("region", {name:"نتيجة العينة"}));
+    expect(result.getByText(/فرض Telegram حدّاً على عدد الطلبات/)).toBeTruthy();
+    expect(result.getByText("تغطية المحاكاة").nextElementSibling?.textContent).toBe("8 / 53");
+    expect(result.getByText(/لا حكم على العينة أو القناة/)).toBeTruthy();
+    expect(result.queryByText(/نتائج المحاكاة المكتملة في هذه العينة فقط/)).toBeNull();
+  });
+
   it("lists proven forwards privately without transferring a link or starting a public audit", () => {
     mock.forwardList.mockReturnValue({ data: { forwards: [{ id: 22, published_at: "2026-12-16T10:00:00Z" }] } });
     render(<ChannelAuditEntry {...props} />);

@@ -18,6 +18,8 @@ from .channel_audit_scope import MAX_PUBLIC_PAGES, MAX_PUBLIC_POSTS, PublicChann
 _LOG = logging.getLogger(__name__)
 _MAX_PAGE_BYTES = 2_000_000
 _MAX_TEXT = 20_000
+_PUBLIC_READ_BUDGET_SECONDS = 12
+_PUBLIC_PAGE_TIMEOUT_SECONDS = 6
 _ID = re.compile(r"[1-9][0-9]{0,18}", re.ASCII)
 _VOID = frozenset("area base br col embed hr img input link meta param source track wbr".split())
 _NO_TEXT = frozenset({"script", "style", "template"})
@@ -173,9 +175,18 @@ class _ReadFailure(Exception):
 
 def _load_page(client: httpx.Client, handle: str, before: int | None, deadline: float) -> str:
     # Never fetch anchors from Telegram markup, private links, other hosts, media, or redirects.
-    with client.stream("GET", f"https://t.me/s/{handle}", params={"before": before} if before else None) as response:
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise _ReadFailure("SOURCE_TIMEOUT")
+    timeout = min(_PUBLIC_PAGE_TIMEOUT_SECONDS, remaining)
+    with client.stream("GET", f"https://t.me/s/{handle}", params={"before": before} if before else None,
+                       timeout=timeout) as response:
         if response.status_code == 429:
             raise _ReadFailure("SOURCE_RATE_LIMITED")
+        if response.status_code in {401, 403, 451}:
+            raise _ReadFailure("SOURCE_ACCESS_REFUSED")
+        if monotonic() >= deadline:
+            raise _ReadFailure("SOURCE_TIMEOUT")
         if response.status_code != 200:
             raise _ReadFailure("SOURCE_UNAVAILABLE")
         if response.headers.get("content-type", "").split(";", 1)[0].lower().strip() != "text/html":
@@ -205,8 +216,8 @@ def read_public_channel(
     limit_reached = False
     pages = 0
     read_at = datetime.now(timezone.utc)
-    deadline = monotonic() + 12
-    with httpx.Client(transport=transport, follow_redirects=False, timeout=4, trust_env=False,
+    deadline = monotonic() + _PUBLIC_READ_BUDGET_SECONDS
+    with httpx.Client(transport=transport, follow_redirects=False, trust_env=False,
                       headers={"Accept-Language": "en", "Accept-Encoding": "identity"}) as client:
         for _ in range(MAX_PUBLIC_PAGES):
             try:
@@ -218,10 +229,16 @@ def read_public_channel(
                 parser.feed(_load_page(client, source.handle, before, deadline))
                 parser.close()
                 ids = sorted(parser.posts, reverse=True)
-                if (not parser.history or parser.invalid or parser.post or not ids
-                        or (before is not None and ids[0] >= before)
-                        or (parser.before is not None and parser.before != ids[-1])):
+                if monotonic() >= deadline:
+                    raise _ReadFailure("SOURCE_TIMEOUT")
+                if not parser.history:
+                    raise _ReadFailure("SOURCE_PREVIEW_MISSING")
+                if (parser.invalid or parser.post
+                        or (before is not None and ids and ids[0] >= before)
+                        or (parser.before is not None and (not ids or parser.before != ids[-1]))):
                     raise _ReadFailure("SOURCE_COVERAGE_UNVERIFIABLE")
+                if not ids:
+                    raise _ReadFailure("SOURCE_NO_VISIBLE_POSTS")
                 for message_id in ids:
                     if len(observed) >= MAX_PUBLIC_POSTS:
                         break
@@ -245,4 +262,7 @@ def read_public_channel(
             except _ReadFailure as exc:
                 failure = str(exc)
                 break
+    if failure is not None:
+        _LOG.info("Public Telegram sample acquisition incomplete: reason=%s verified_pages=%d observed=%d",
+                  failure, pages, len(observed))
     return PublicChannelSnapshot(source, read_at, tuple(observed.values()), pages, limit_reached, failure)
