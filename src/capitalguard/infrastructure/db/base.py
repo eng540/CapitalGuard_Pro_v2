@@ -9,28 +9,13 @@ Updates:
   Supabase's Transaction Pooler (PgBouncer) which does not support prepared statements.
 """
 
-import json
-from decimal import Decimal
-
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.orm import DeclarativeBase
 
 from capitalguard.config import settings
 
-# --- Custom JSON Serializer ---
-def _custom_json_serializer(obj):
-    """
-    Handles non-serializable types for JSON conversion.
-    Specifically, converts Decimal objects to strings to ensure compatibility
-    with database JSON/JSONB types.
-    """
-    if isinstance(obj, Decimal):
-        # Convert Decimal to string representation, which is JSON-compatible.
-        return str(obj)
-    # For any other type that the default encoder can't handle, raise the standard error.
-    raise TypeError(f"Object of type {obj.__class__.__name__} is not JSON serializable")
-
+from .json_codec import dumps_decimal_json
 
 # --- Database Engine Creation ---
 # Prepare connection arguments
@@ -50,7 +35,7 @@ engine = create_engine(
     connect_args=connect_args,
     
     # Pass the custom serializer
-    json_serializer=lambda obj: json.dumps(obj, default=_custom_json_serializer),
+    json_serializer=dumps_decimal_json,
     
     # Recommended settings for cloud databases to prevent stale connections
     pool_pre_ping=True,
