@@ -213,12 +213,12 @@ export default function Recommendations() {
     const failed = detailQuery.isError || !detail;
     const onClose = () => selectRecommendation("");
     if (detailQuery.isLoading || (failed && detailQuery.isFetching)) {
-      return <TradeDetailSheet reference={ref} onClose={onClose}>
+      return <TradeDetailSheet key={ref} reference={ref} onClose={onClose}>
         <WorkspaceReadState className="mt-4" state="loading" message="جارٍ تحميل تفاصيل السجل المطلوب…" />
       </TradeDetailSheet>;
     }
     if (detailQuery.isError || !detail) {
-      return <TradeDetailSheet reference={ref} onClose={onClose}>
+      return <TradeDetailSheet key={ref} reference={ref} onClose={onClose}>
         <WorkspaceReadState className="mt-4" state="failure" message="تعذر فتح هذه التوصية." onRetry={() => { void detailQuery.refetch({ cancelRefetch: false }); }} />
       </TradeDetailSheet>;
     }
@@ -228,28 +228,17 @@ export default function Recommendations() {
     const partialAvailable = Number.isFinite(remainingOpenSizePercent) && remainingOpenSizePercent > 0 && remainingOpenSizePercent <= 100;
     const firstPartialNoLongerFits = partialCloseIdempotencyKey !== null &&
       submittedPartialCloseKey.current !== partialCloseIdempotencyKey && !partialCloseFits(remainingOpenSizePercent);
-    const timeline = Array.isArray(item.timeline) ? item.timeline : [];
-    const latest = timeline[0];
-    const source = sourceDisplay(item);
+    const timeline = Array.isArray(item.timeline) ? item.timeline.filter(event => typeof event?.event_type === "string" && event.event_type.trim().length > 0) : null;
     const chart = item.chart && Array.isArray(item.chart.levels) && Array.isArray(item.chart.events) ? item.chart : null;
-    return <TradeDetailSheet reference={ref} onClose={onClose}>
+    return <TradeDetailSheet key={ref} reference={ref} onClose={onClose}>
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
         <p>{detailQuery.isFetching ? "جارٍ تحديث السجل. المعروض من القراءة السابقة." : "وقت قراءة السجل من Core:"} <bdi dir="ltr">{formatReadTime(detail.as_of)}</bdi></p>
         <button type="button" disabled={detailQuery.isFetching || managementPending} onClick={() => { void detailQuery.refetch({ cancelRefetch: false }); }} className="min-h-10 rounded-lg border border-white/15 px-3 text-cyan-100 hover:bg-cyan-300/10 disabled:opacity-60">تحديث السجل</button>
       </div>
       <RecommendationChart key={item.public_ref} asset={item.asset} market={item.market}
-        plan={chart ?? recordedChartPlan({ ...item, timeline })} allowMarket={chart !== null}
+        plan={chart ?? recordedChartPlan({ ...item, timeline: timeline ?? [] })} allowMarket={chart !== null}
         trade={{ stateLabel: traderStatusLabel(item.status), remainingLabel: tradeRemainingLabel(item),
-          latestEvent: latest ? { label: localizedUserTradeEventLabel(latest.event_type), timestamp: latest.event_timestamp } : undefined }} />
-      <dl className="mt-3"><DetailMetric label="الحماية الآلية" value={protectionLabel(item.protection)} /></dl>
-      <details className="mt-3 rounded-lg border border-white/10 p-3 text-sm">
-        <summary className="cursor-pointer font-medium">سجل الأحداث ومصدر القراءة</summary>
-        <p className="mt-2 text-xs text-muted-foreground"><bdi>{source.label}</bdi>{source.ref ? <> · مرجع المصدر: <bdi>{source.ref}</bdi></> : null}</p>
-        {latest ? <>
-          <p className="mt-2 text-xs text-muted-foreground">حتى ثمانية أحداث. هذه أوقات تسجيل الأحداث، وليست أوقات تنفيذ أوامر في البورصة.</p>
-          <ol className="mt-2 space-y-2">{timeline.map((event, index) => <li key={`${event.event_timestamp}-${event.event_type}-${index}`} className="flex flex-wrap justify-between gap-x-2 border-t border-white/10 pt-2"><span>{localizedUserTradeEventLabel(event.event_type)}</span><bdi dir="ltr" className="text-xs text-muted-foreground">{formatReadTime(event.event_timestamp)}</bdi></li>)}</ol>
-        </> : null}
-      </details>
+          protectionLabel: protectionLabel(item.protection), source: sourceDisplay(item), timeline }} />
       {managementPending ? <p role="status" className="mt-4 text-sm text-cyan-100">جارٍ تنفيذ الطلب وتحديث السجل…</p> : null}
       {terminalReceipt?.publicRef === item.public_ref && terminalReceipt.status === item.status
         ? <p role="status" className="mt-4 rounded-xl border border-emerald-300/25 bg-emerald-300/5 p-3 text-sm text-emerald-100">{terminalReceipt.message}</p> : null}
@@ -274,12 +263,6 @@ function TradeDetailSheet({ reference, onClose, children }: { reference: string;
 function Summary({ label, value, tone }: { label: string; value: number; tone: "cyan" | "amber" | "emerald" | "violet" }) { const colors = { cyan: "text-cyan-200", amber: "text-amber-200", emerald: "text-emerald-200", violet: "text-violet-200" }; return <div className="rounded-2xl border border-white/8 bg-white/[.025] p-3"><p className="text-xs text-muted-foreground">{label}</p><p className={`mt-1 text-2xl font-semibold ${colors[tone]}`}>{value}</p></div>; }
 function FilterButton({ active, onClick, children }: { active: boolean; onClick: () => void; children: React.ReactNode }) { return <button type="button" role="tab" aria-selected={active} onClick={onClick} className={`rounded-xl border px-3 py-2 text-xs transition ${active ? "border-cyan-300/40 bg-cyan-300/10 text-cyan-100" : "border-white/10 text-muted-foreground hover:border-white/20"}`}>{children}</button>; }
 function Cell({ label, value }: { label: string; value: string }) { return <div className="rounded-xl bg-white/[.04] p-3"><p className="text-[10px] text-muted-foreground">{label}</p><p className="mt-1 break-all text-sm font-medium tabular-nums"><bdi>{value}</bdi></p></div>; }
-
-function DetailMetric({ label, value }: { label: string; value: string }) {
-  return <div className="rounded-lg bg-white/[.045] px-2.5 py-2">
-    <dt className="text-xs text-muted-foreground">{label}</dt><dd className="text-sm font-semibold"><bdi>{value}</bdi></dd>
-  </div>;
-}
 
 function sourceDisplay(row: Pick<CoreTraderRecommendation, "source_type" | "source">) {
   const ref = typeof row.source?.public_ref === "string" ? row.source.public_ref.trim() : "";

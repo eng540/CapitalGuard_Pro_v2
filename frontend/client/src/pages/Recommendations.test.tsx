@@ -224,9 +224,9 @@ describe("UserTrade close surface", () => {
     expect(chart.getByText(/العائد الجزئي أو الكلي/)).toBeTruthy();
     expect(sheet.getByText("وقف متحرك")).toBeTruthy();
     expect(sheet.getByText("آخر حدث مسجّل: نقل الوقف إلى التعادل")).toBeTruthy();
-    const eventDetails = sheet.getByText("سجل الأحداث ومصدر القراءة").closest("details")!;
-    expect(within(eventDetails).getByText("تحقق الهدف 2")).toBeTruthy();
-    expect(within(eventDetails).getByText("حدث مسجّل في سجل الصفقة")).toBeTruthy();
+    const eventTimeline = sheet.getByRole("region", {name:"الخط الزمني لدورة الحياة"});
+    expect(within(eventTimeline).getByText("تحقق الهدف 2")).toBeTruthy();
+    expect(within(eventTimeline).getByText("حدث مسجّل في سجل الصفقة")).toBeTruthy();
     expect(sheet.getAllByText("تحقق الهدف 2")).toHaveLength(1);
     expect(marketRead.mock.calls.every(([,options]) => !options.enabled)).toBe(true);
     expect(sheet.queryByText(/UNKNOWN_EVENT|TRAILING|TP2/)).toBeNull();
@@ -592,8 +592,67 @@ describe("UserTrade close surface", () => {
     fireEvent.click(card.getByRole("button",{name:"عرض التفاصيل"}));
     const sheet = within(screen.getByRole("region",{name:"تفاصيل الصفقة والمتابعة"}));
     expect(sheet.getByText("الحجم المتبقي").nextElementSibling?.textContent).toBe("غير متاح");
-    expect(sheet.getByText("لا أحداث مسجّلة في هذه القراءة.")).toBeTruthy();
+    expect(sheet.getByText("سجل الأحداث غير متاح في هذه القراءة.")).toBeTruthy();
     expect(sheet.getByRole("region",{name:"أساس النتيجة"}).textContent).not.toMatch(/0%|100%/);
+  });
+
+  it("shows only recorded personal level hits and presents Core tie order from oldest to newest", () => {
+    const first = {event_type:"ACTIVATED",event_timestamp:"2026-12-19T02:34:20Z"};
+    const sameInstantOlder = {event_type:"TP1_HIT",event_timestamp:"2026-12-19T05:35:20+03:00"};
+    const sameInstantNewer = {event_type:"SOURCE_PARTIAL",event_timestamp:"2026-12-19T02:35:20Z"};
+    const item = {...activeItem, open_size_percent:63.75, source:{public_ref:"SRC-123"},
+      targets:[{price:71500,close_percent:36.25},{price:72900}], timeline:[sameInstantNewer,sameInstantOlder,first],
+      protection:{mode:"TRAILING",active:true,trailing_value:3,break_even_after_profit_pct:null}};
+    detailState = {...detailState,data:{item}};
+    render(<Recommendations/>);
+    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    const sheet = within(screen.getByRole("region", {name:"تفاصيل الصفقة والمتابعة"}));
+    const firstTarget = within(sheet.getByText("الهدف 1").closest("li")!);
+    expect(firstTarget.getByText("36.25%")).toBeTruthy();
+    expect(firstTarget.getByText("تحقق مسجّل")).toBeTruthy();
+    const secondTarget = within(sheet.getByText("الهدف 2").closest("li")!);
+    expect(secondTarget.getAllByText("غير متاح")).toHaveLength(2);
+    const stop = within(sheet.getByText("وقف الخسارة الحالي").closest("li")!);
+    expect(stop.getByText("غير متاح")).toBeTruthy();
+    expect(stop.getByText("وقف متحرك")).toBeTruthy();
+    const timeline = within(sheet.getByRole("region", {name:"الخط الزمني لدورة الحياة"}));
+    expect(timeline.getByText("SRC-123")).toBeTruthy();
+    expect(timeline.getAllByRole("listitem").map(row=>row.firstElementChild?.textContent)).toEqual([
+      "تفعيل الصفقة", "تحقق الهدف 1", "إغلاق جزئي تبعاً للمصدر",
+    ]);
+    expect(timeline.getAllByText("2026-12-19 02:35:20 UTC")).toHaveLength(2);
+    const result = within(sheet.getByRole("region", {name:"أساس النتيجة"}));
+    for(const title of ["أساس النتيجة الجزئية", "أساس النتيجة الكلية"]) expect(result.getByText(title).nextSibling?.textContent).toBe("غير متاح");
+    expect(sheet.getByText("الحجم المتبقي").nextSibling?.textContent).toBe("63.75%");
+    fireEvent.click(sheet.getByRole("button", {name:"انتقل إلى خطّ الزمن"}));
+    expect(document.activeElement).toBe(timeline.getByRole("heading"));
+    fireEvent.click(sheet.getByRole("button", {name:"انتقل إلى الرسم الكامل"}));
+    expect(document.activeElement).toBe(sheet.getByRole("heading", {name:"الرسم الكامل"}));
+    for (const action of [mutate,cancelMutate,partialMutate,breakevenMutate,entryUpdateMutate]) expect(action).not.toHaveBeenCalled();
+  });
+
+  it("never attaches a hit to levels replaced later, or imports result fields or chart-only events", () => {
+    const time = "2026-12-19T02:35:20Z";
+    const item = {...activeItem, status:"CLOSED", open_size_percent:0,
+      pnl_percentage:12.34, result_basis:"WEIGHTED_EXITS", targets:[{price:71500,close_percent:37.5},{price:72900,close_percent:62.5}],
+      timeline:["MANUAL_CLOSE","TP2_HIT","SOURCE_TARGETS_UPDATED","SOURCE_SL_UPDATED","TP1_HIT","SL_HIT"].map(event_type=>({event_type,event_timestamp:time}))};
+    detailState = {...detailState,data:{item}};
+    const view=render(<Recommendations/>);
+    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    const sheet = within(screen.getByRole("region", {name:"تفاصيل الصفقة والمتابعة"}));
+    expect(within(sheet.getByText("الهدف 1").closest("li")!).getByText("غير متاح")).toBeTruthy();
+    expect(within(sheet.getByText("الهدف 2").closest("li")!).getByText("تحقق مسجّل")).toBeTruthy();
+    expect(within(sheet.getByText("وقف الخسارة الحالي").closest("li")!).getByText("غير متاح")).toBeTruthy();
+    expect(sheet.getByText("تحقق الهدف 1")).toBeTruthy();
+    expect(sheet.getByText("تحقق وقف الخسارة")).toBeTruthy();
+    expect(sheet.getByText("الحجم المتبقي").nextSibling?.textContent).toBe("0%");
+    expect(sheet.queryByText(/12.34|WEIGHTED_EXITS/)).toBeNull();
+    detailState={...detailState,data:{item:{...item,timeline:[{event_type:"SL_HIT",event_timestamp:time}],
+      chart:{...exampleChartPlan,events:[{event_type:"TP1_HIT",event_timestamp:time}]}}}};
+    view.rerender(<Recommendations/>);
+    expect(within(sheet.getByText("الهدف 1").closest("li")!).getByText("غير متاح")).toBeTruthy();
+    expect(within(sheet.getByText("وقف الخسارة الحالي").closest("li")!).getByText("تحقق مسجّل")).toBeTruthy();
+    expect(sheet.queryByText("تحقق الهدف 1")).toBeNull();
   });
 
   it("refreshes each existing read in place without opening a write or claiming a pending read is current", () => {
