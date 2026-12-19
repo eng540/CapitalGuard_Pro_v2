@@ -9,12 +9,26 @@ const count = z.number().int().nonnegative();
 const id = z.number().int().positive();
 const priceSource = z.object({ name: z.string().min(1).nullable(), status: z.string().min(1), as_of: z.string().nullable() });
 const report = z.object({
-  observed: count, denominator: count, excluded: count, non_auditable: count, fully_replayed: count, pending: count,
+  observed: count, denominator: count, coverage_denominator: count.optional(), calculated: count.optional(),
+  excluded: count, non_auditable: count, fully_replayed: count, pending: count,
   coverage: z.object({ numerator: count, denominator: count }),
   exclusion_reasons: z.record(z.string(), count), non_auditable_reasons: z.record(z.string(), count),
   sample_outcomes: z.record(z.string(), count).nullable(),
 }).refine(r => r.excluded + r.denominator === r.observed && r.non_auditable + r.fully_replayed + r.pending === r.denominator
-  && r.coverage.numerator === r.fully_replayed && r.coverage.denominator === r.denominator);
+  && r.coverage.numerator === r.fully_replayed && r.coverage.denominator === r.denominator
+  && (r.coverage_denominator === undefined || r.coverage_denominator === r.denominator)
+  && (r.calculated === undefined || r.calculated === r.fully_replayed));
+const auditItem = z.object({
+  message_id: z.string(), state: z.string(), reason: z.string(),
+  classification: z.string().optional(), risk: z.string().optional(),
+  published_at: z.string().nullable().optional(), source_uri: z.string().optional(),
+  linked_message_id: z.string().optional(), claim_vs_replay: z.string().optional(),
+  claimed_target_index: count.optional(), claim_target_hit_at: z.string().optional(),
+  target_count: count.optional(),
+  replay_target_hits: z.array(z.object({ index: count, at: z.string() })).optional(),
+  replay_activated_at: z.string().optional(),
+  price_source: priceSource.nullable().optional(),
+});
 const publicAudit = z.object({
   id, link: z.string().regex(/^https:\/\/t\.me\/[a-z][a-z0-9_]{3,31}$/), kind: z.literal("PUBLIC_CHANNEL_PREVIEW"),
   phase: z.enum(["QUEUED", "READING", "PROCESSING", "FINISHED", "SOURCE_INCOMPLETE", "INTERRUPTED"]),
@@ -23,6 +37,7 @@ const publicAudit = z.object({
   observed_at: z.string().nullable(), scope_start: z.string().nullable(), scope_end: z.string().nullable(),
   limit_reached: z.boolean(), scope_complete: z.boolean(), window_hours: id, min_sample: id,
   min_coverage_percent: count.max(100), report, price_sources: z.array(priceSource),
+  items: z.array(auditItem).optional(),
 }).refine(a => a.report.sample_outcomes === null || (a.scope_complete && a.phase === "FINISHED" && a.report.pending === 0 &&
   a.report.fully_replayed >= a.min_sample && a.report.fully_replayed * 100 >= a.min_coverage_percent * a.report.denominator));
 const forwardAudit = z.object({ kind: z.literal("PROVEN_TELEGRAM_FORWARD"), published_at: z.string(),

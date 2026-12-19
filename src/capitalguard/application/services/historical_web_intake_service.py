@@ -326,6 +326,7 @@ class HistoricalWebIntakeService:
                 "source_message_id": post.message_id, "source_message_timestamp": post.published_at,
                 "source_origin_type": "PUBLIC_PREVIEW", "source_uri": f"{snapshot.source.canonical_url}/{post.message_id}",
                 "audit_edit_marker": post.edit_marker, "audit_repost": post.is_repost,
+                "source_reply_to_message_id": post.reply_to_message_id,
             } for post in snapshot.posts], _audit_batch=batch,
         )
 

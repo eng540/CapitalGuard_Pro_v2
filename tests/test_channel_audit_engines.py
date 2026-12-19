@@ -13,6 +13,7 @@ from capitalguard.application.services.channel_audit_scope import PUBLIC_PREVIEW
 from capitalguard.application.services.historical_ai_routing import NO_LOCAL
 from capitalguard.application.services.historical_ai_shadow import gate_ai_decision, live_record, read_verified_historical_text
 from capitalguard.application.services.historical_market_replay_service import MarketCandle
+from capitalguard.domain.coverage import CoverageStatus, HistoricalCoverage
 from capitalguard.application.services.historical_web_intake_service import HistoricalWebIntakeError, HistoricalWebIntakeService
 from capitalguard.infrastructure.db.models import (
     Base, HistoricalImportBatch, HistoricalReplayRun, HistoricalSignal, HistoricalSignalEvidence,
@@ -229,3 +230,365 @@ async def test_two_worker_slots_stay_reserved_after_twenty_minutes_until_work_fi
         await asyncio.wait_for(asyncio.gather(*jobs), timeout=5)
     with isolated() as session:
         assert audit.reserve_public_audit(session, actor_id=3, source=SOURCE).id not in ids
+
+
+def test_summarize_names_coverage_denominator_and_calculated_separately():
+    items = [
+        {"state": "FULL_REPLAY", "reason": "CLOSED_TARGETS"},
+        {"state": "NON_AUDITABLE", "reason": "NO_STATED_STOP_UNDEFINED_RISK"},
+        {"state": "EXCLUDED", "reason": "UPDATE_OF_ORIGINAL"},
+        {"state": "EXCLUDED", "reason": "SUCCESS_CLAIM"},
+    ]
+    report = audit._summarize(items, scope_complete=True)
+    assert report["observed"] == 4 and report["coverage_denominator"] == 2
+    assert report["calculated"] == 1 and report["denominator"] == 2
+    assert report["sample_outcomes"] is None  # gate unchanged below 30
+
+
+def test_interrupted_settles_pending_with_named_reason(monkeypatch):
+    from types import SimpleNamespace
+    receipt = SimpleNamespace(source_message_id=7, source_message_timestamp=AT, metadata_json={})
+    monkeypatch.setattr(audit, "_receipt_rows", lambda session, batch_id: [receipt])
+    audit._settle_interrupted(None, 1)
+    item = receipt.metadata_json["channel_audit_item"]
+    assert item["state"] == "NON_AUDITABLE" and item["reason"] == "AUDIT_INTERRUPTED"
+
+
+def test_claim_links_only_on_explicit_reply_evidence(monkeypatch):
+    from types import SimpleNamespace
+
+    def row(message_id, at, text, item, reply_to=None):
+        return SimpleNamespace(source_message_id=message_id, source_message_timestamp=at,
+                               source_reply_to_message_id=reply_to,
+                               raw_text=text, metadata_json={"channel_audit_item": item})
+
+    original = row(1, AT, RAW, {"message_id": "1", "state": "FULL_REPLAY", "reason": "CLOSED_TARGETS",
+                                "classification": "COMPLETE", "asset": "BTCUSDT", "side": "LONG",
+                                "replay_activated_at": (AT + timedelta(minutes=30)).isoformat(),
+                                "replay_target_hits": [{"index": 1, "at": (AT + timedelta(hours=1)).isoformat()}]})
+    # Single matching candidate is not evidence of a relationship.
+    unproven = row(2, AT + timedelta(hours=1), "BTCUSDT LONG target reached",
+                   {"message_id": "2", "state": "EXCLUDED", "reason": "SUCCESS_CLAIM",
+                    "classification": "SUCCESS_CLAIM"})
+    # Explicit reply to the original, published after it: proven link.
+    claim = row(3, AT + timedelta(hours=2), "BTCUSDT LONG target reached",
+                {"message_id": "3", "state": "EXCLUDED", "reason": "SUCCESS_CLAIM",
+                 "classification": "SUCCESS_CLAIM"}, reply_to=1)
+    # Reply evidence but published before the original: no precedence, no link.
+    early = row(4, AT - timedelta(hours=1), "BTCUSDT LONG target reached",
+                {"message_id": "4", "state": "EXCLUDED", "reason": "SUCCESS_CLAIM",
+                 "classification": "SUCCESS_CLAIM"}, reply_to=1)
+    monkeypatch.setattr(audit, "_receipt_rows", lambda session, batch_id: [original, unproven, claim, early])
+    audit._link_updates_and_claims(None, 1)
+    linked = claim.metadata_json["channel_audit_item"]
+    assert linked["linked_message_id"] == "1"
+    assert linked["claim_vs_replay"] == "ORIGINAL_REPLAY_TP1_HIT"
+    for row_ in (unproven, early):
+        item = row_.metadata_json["channel_audit_item"]
+        assert "linked_message_id" not in item
+        assert item["claim_vs_replay"] == "ORIGINAL_NOT_VERIFIED"
+
+
+def test_entry_zone_never_collapses_into_completed_replay(monkeypatch):
+    from types import SimpleNamespace
+    projection = {"status": "SUCCESS", "canonical": {"asset": "BTCUSDT", "side": "LONG", "entry": 100,
+                  "entry_high": 110, "stop_loss": 90, "targets": [{"price": 130}]}}
+    fake = SimpleNamespace(
+        message_foundation=SimpleNamespace(record_receipt=lambda session, receipt: SimpleNamespace(id=1)),
+        semantic_service=SimpleNamespace(materialize_revision=lambda session, revision_id: projection))
+    monkeypatch.setattr(audit, "HistoricalWebIntakeService", lambda: fake)
+    receipt = SimpleNamespace(source_message_id=9, raw_text="BTCUSDT LONG entry 100-110", metadata_json={})
+    session = SimpleNamespace(flush=lambda: None)
+    item = audit._replay_existing_engines(session, batch=None, receipt=receipt, record={})
+    assert item["state"] == "NON_AUDITABLE"
+    assert item["reason"] == "ENTRY_ZONE_EDGE_POLICY_NOT_PROVEN"
+    assert item["entry_zone"] == {"first": "100", "middle": "105", "last": "110"}
+
+
+def test_percent_candidate_explicit_only_and_basis_from_proved_fill():
+    from types import SimpleNamespace
+    explicit_text = "#BTCUSDT LONG SPOT\nEntry: 100\nSL: 90\nTarget price move: 10%"
+    assert audit._percent_candidate_from_text(explicit_text) is not None
+    # A bare percent does not state what it measures; never proven.
+    assert audit._percent_candidate_from_text(
+        "#BTCUSDT LONG SPOT\nEntry: 100\nSL: 90\nTP1: 10%") is None
+    # Explicit beside bare proves neither: no candidate reaches basis/G6.
+    assert audit._percent_candidate_from_text(
+        explicit_text + "\nTP2: 20%") is None
+    assert audit._percent_candidate_from_text(
+        "#BTCUSDT LONG SPOT\nEntry: 100\nSL: 90\nTP1: 10%\nTarget: 20% profit") is None
+
+    class FillProvider:
+        def fetch_with_coverage(self, **kwargs):
+            # G6 relative bound: proof window and limit are 1000, never 1440.
+            assert kwargs["end"] - kwargs["start"] == timedelta(minutes=1000)
+            assert kwargs["limit"] == 1000
+            # Price sits above the written 100 first, then gaps open at 97:
+            # the proved fill is the 97 open, never a 100 touch inside a
+            # candle whose range also crosses the entry.
+            shapes = [(Decimal("101"), Decimal("102"), Decimal("100.5"), Decimal("101")),
+                      (Decimal("97"), Decimal("98"), Decimal("96"), Decimal("97.5"))]
+            shapes += [(Decimal("107"), Decimal("108"), Decimal("106"), Decimal("107"))] * 998
+            bars = [MarketCandle("BTCUSDT", "SPOT", AT + timedelta(minutes=i), o, h, lo, c,
+                                 Decimal("1"), "CORE_FIXTURE_PRICE")
+                    for i, (o, h, lo, c) in enumerate(shapes)]
+            return bars, "fixture", HistoricalCoverage(
+                requested_start=kwargs["start"], requested_end=kwargs["end"],
+                actual_start=bars[0].open_time, actual_end=bars[-1].open_time + timedelta(minutes=1),
+                expected_candles=1000, actual_candles=1000, coverage_ratio=1.0,
+                status=CoverageStatus.FULL)
+
+    receipt = SimpleNamespace(metadata_json={}, raw_text=explicit_text)
+    basis, reuse = audit._prove_percent_basis(receipt, FillProvider(), AT)
+    # Written entry 100 filled at 97: 10% proves 106.7, never 110.
+    assert basis is not None and basis["entry_price"] == "97"
+    assert basis["effective_target"] == "106.7" and reuse is not None
+    assert receipt.metadata_json["target_observation_terms"]["entry"] == "100"
+
+
+def test_public_reader_reply_reaches_snapshot():
+    from capitalguard.application.services.channel_audit_public_reader import _PreviewParser
+    parser = _PreviewParser(SOURCE)
+    parser.feed(
+        '<section class="js-message_history">'
+        '<div class="tgme_widget_message js-widget_message" data-post="arabic_test/7">'
+        '<a class="tgme_widget_message_reply js-reply_to" data-reply-to="3" href="https://t.me/arabic_test/3">'
+        '<div class="tgme_widget_message_text js-message_reply_text">original</div></a>'
+        '<div class="tgme_widget_message_text js-message_text">TP1 hit</div>'
+        '<a class="tgme_widget_message_date"><time datetime="2024-04-03T12:00:00+00:00"></time></a>'
+        '</div></section>')
+    parser.close()
+    post = parser.posts[7]
+    assert post.reply_to_message_id == 3 and post.raw_text == "TP1 hit"
+
+
+@pytest.mark.asyncio
+async def test_explicit_percent_reaches_saved_g6_result_at_106_7(isolated):
+    from types import SimpleNamespace
+    text = "#BTCUSDT LONG SPOT\nEntry: 100\nSL: 90\nTarget price move: 10%"
+    with isolated() as session:
+        key = audit.reserve_public_audit(session, actor_id=1, source=SOURCE).id
+
+    def snapshot(source, *, on_progress):
+        return PublicChannelSnapshot(source, datetime.now(timezone.utc),
+                                     (PublicPostSnapshot(31, AT, text, False, False),), 1, True)
+
+    async def extractor(body, _actor):
+        # The reader ran and found no priced signal; the explicit percent
+        # plan is then proven from the source text, not by the reader. A
+        # reader that never ran (None) stays EXTRACTION_UNAVAILABLE.
+        async def declared_output(_text):
+            return {"status": "success", "data": {}}
+
+        decision, _unread = await read_verified_historical_text(
+            NO_LOCAL, body, declared_output, deadline_seconds=5)
+        assert decision.outcome == "NON_SIGNAL"
+        decision, contract = gate_ai_decision(decision, body, NO_LOCAL)
+        return decision, live_record(decision, body, NO_LOCAL, None, contract)
+
+    class FillProvider:
+        def fetch_with_coverage(self, **kwargs):
+            assert kwargs["end"] - kwargs["start"] == timedelta(minutes=1000)
+            assert kwargs["limit"] == 1000
+            # Price sits above the written 100 first, then gaps open at 97:
+            # the proved fill is the 97 open, never a 100 touch inside a
+            # candle whose range also crosses the entry.
+            shapes = [(Decimal("101"), Decimal("102"), Decimal("100.5"), Decimal("101")),
+                      (Decimal("97"), Decimal("98"), Decimal("96"), Decimal("97.5"))]
+            shapes += [(Decimal("107"), Decimal("108"), Decimal("106"), Decimal("107"))] * 998
+            bars = [MarketCandle("BTCUSDT", "SPOT", AT + timedelta(minutes=i), o, h, lo, c,
+                                 Decimal("1"), "CORE_FIXTURE_PRICE")
+                    for i, (o, h, lo, c) in enumerate(shapes)]
+            return bars, "fixture", HistoricalCoverage(
+                requested_start=kwargs["start"], requested_end=kwargs["end"],
+                actual_start=bars[0].open_time, actual_end=bars[-1].open_time + timedelta(minutes=1),
+                expected_candles=1000, actual_candles=1000, coverage_ratio=1.0,
+                status=CoverageStatus.FULL)
+
+    await audit.execute_public_audit(key, sessions=isolated, read_source=snapshot,
+                                     extractor=extractor, provider=FillProvider())
+    with isolated() as session:
+        saved = audit.public_audit_status(session, actor_id=1, audit_id=key)
+        assert saved["items"][0]["state"] == "FULL_REPLAY"
+        signal = session.scalars(select(HistoricalSignal)).one()
+        assert [str(t["price"]) for t in signal.targets] == ["106.7"]
+        run = session.scalars(select(HistoricalReplayRun)).one()
+        assert run.status == "COMPLETED"
+
+
+def test_claim_comparison_named_target_persists_after_reread(monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    def row(message_id, at, text, item, reply_to=None):
+        return SimpleNamespace(source_message_id=message_id, source_message_timestamp=at,
+                               source_reply_to_message_id=reply_to,
+                               raw_text=text, metadata_json={"channel_audit_item": item})
+
+    hit_at = (AT + timedelta(hours=3)).isoformat()
+    original = row(1, AT, RAW, {"message_id": "1", "state": "FULL_REPLAY", "reason": "CLOSED_TARGETS",
+                                "classification": "COMPLETE", "asset": "BTCUSDT", "side": "LONG",
+                                "target_count": 1,
+                                "replay_target_hits": [{"index": 1, "at": hit_at}]})
+    tp9 = row(2, AT + timedelta(hours=4), "TP9 hit",
+              {"message_id": "2", "state": "EXCLUDED", "reason": "SUCCESS_CLAIM",
+               "classification": "SUCCESS_CLAIM", "claimed_target_index": 9}, reply_to=1)
+    tp1_late_claim = row(3, AT + timedelta(hours=4), "TP1 hit",
+                         {"message_id": "3", "state": "EXCLUDED", "reason": "SUCCESS_CLAIM",
+                          "classification": "SUCCESS_CLAIM", "claimed_target_index": 1}, reply_to=1)
+    tp1_early_claim = row(4, AT + timedelta(hours=1), "TP1 hit",
+                          {"message_id": "4", "state": "EXCLUDED", "reason": "SUCCESS_CLAIM",
+                           "classification": "SUCCESS_CLAIM", "claimed_target_index": 1}, reply_to=1)
+    # Published inside the proof candle (hit at AT+3h, candle closes a
+    # minute later): that candle cannot support the claim yet.
+    tp1_inside_candle = row(5, AT + timedelta(hours=3, seconds=30), "TP1 hit",
+                            {"message_id": "5", "state": "EXCLUDED", "reason": "SUCCESS_CLAIM",
+                             "classification": "SUCCESS_CLAIM", "claimed_target_index": 1}, reply_to=1)
+    tp1_at_close = row(6, AT + timedelta(hours=3, minutes=1), "TP1 hit",
+                       {"message_id": "6", "state": "EXCLUDED", "reason": "SUCCESS_CLAIM",
+                        "classification": "SUCCESS_CLAIM", "claimed_target_index": 1}, reply_to=1)
+    rows = [original, tp9, tp1_late_claim, tp1_early_claim, tp1_inside_candle, tp1_at_close]
+    monkeypatch.setattr(audit, "_receipt_rows", lambda session, batch_id: rows)
+    audit._link_updates_and_claims(None, 1)
+    # Re-read as persisted JSON: summary fields survive the save.
+    reread = {r.source_message_id: json.loads(json.dumps(r.metadata_json))["channel_audit_item"] for r in rows}
+    assert reread[2]["claimed_target_index"] == 9
+    assert reread[2]["claim_vs_replay"] == "ORIGINAL_REPLAY_CLAIM_NOT_SUPPORTED"
+    assert reread[3]["claim_vs_replay"] == "ORIGINAL_REPLAY_TP1_HIT"
+    assert reread[3]["claim_target_hit_at"] == hit_at
+    assert reread[4]["claim_vs_replay"] == "ORIGINAL_REPLAY_CLAIM_NOT_SUPPORTED"
+    assert reread[5]["claim_vs_replay"] == "ORIGINAL_REPLAY_CLAIM_NOT_SUPPORTED"
+    assert reread[6]["claim_vs_replay"] == "ORIGINAL_REPLAY_TP1_HIT"
+
+
+def test_unnumbered_claim_needs_proven_fill_and_closed_hit_candle(monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    def row(message_id, at, text, item, reply_to=None):
+        return SimpleNamespace(source_message_id=message_id, source_message_timestamp=at,
+                               source_reply_to_message_id=reply_to,
+                               raw_text=text, metadata_json={"channel_audit_item": item})
+
+    def original(message_id, **extra):
+        item = {"message_id": str(message_id), "state": "FULL_REPLAY", "reason": "CLOSED_TARGETS",
+                "classification": "COMPLETE", "asset": "BTCUSDT", "side": "LONG", "target_count": 1}
+        item.update(extra)
+        return row(message_id, AT, RAW, item)
+
+    def claim(message_id, at, reply_to):
+        return row(message_id, at, "target reached",
+                   {"message_id": str(message_id), "state": "EXCLUDED", "reason": "SUCCESS_CLAIM",
+                    "classification": "SUCCESS_CLAIM"}, reply_to=reply_to)
+
+    hit_at = AT + timedelta(hours=3)
+    rows = [
+        # Hit recorded but no proven fill: never supported.
+        original(1, replay_target_hits=[{"index": 1, "at": hit_at.isoformat()}]),
+        claim(11, AT + timedelta(hours=4), 1),
+        # Fill proven, hit only after the claim: not supported.
+        original(2, replay_activated_at=(AT + timedelta(minutes=30)).isoformat(),
+                 replay_target_hits=[{"index": 1, "at": hit_at.isoformat()}]),
+        claim(12, AT + timedelta(hours=1), 2),
+        # Claim inside the hit proof candle: candle not closed yet.
+        original(3, replay_activated_at=(AT + timedelta(minutes=30)).isoformat(),
+                 replay_target_hits=[{"index": 1, "at": hit_at.isoformat()}]),
+        claim(13, hit_at + timedelta(seconds=30), 3),
+        # Claim exactly at proof-candle close: supported.
+        original(4, replay_activated_at=(AT + timedelta(minutes=30)).isoformat(),
+                 replay_target_hits=[{"index": 1, "at": hit_at.isoformat()}]),
+        claim(14, hit_at + timedelta(minutes=1), 4),
+        # Fill proven but no target hit at all (e.g. closed on stop).
+        original(5, reason="CLOSED_STOP",
+                 replay_activated_at=(AT + timedelta(minutes=30)).isoformat()),
+        claim(15, AT + timedelta(hours=4), 5),
+        # Never activated: completed replay alone supports nothing.
+        original(6, reason="NOT_ACTIVATED"),
+        claim(16, AT + timedelta(hours=4), 6),
+        # Activation after the recorded hit is not a proven fill before it.
+        original(7, replay_activated_at=(AT + timedelta(hours=4)).isoformat(),
+                 replay_target_hits=[{"index": 1, "at": hit_at.isoformat()}]),
+        claim(17, AT + timedelta(hours=5), 7),
+        # An update (not a success claim) keeps the replay-reason wording.
+        original(8),
+        row(18, AT + timedelta(hours=4), "update",
+            {"message_id": "18", "state": "EXCLUDED", "reason": "UPDATE_OF_ORIGINAL",
+             "classification": "UPDATE"}, reply_to=8),
+    ]
+    monkeypatch.setattr(audit, "_receipt_rows", lambda session, batch_id: rows)
+    audit._link_updates_and_claims(None, 1)
+    reread = {r.source_message_id: json.loads(json.dumps(r.metadata_json))["channel_audit_item"]
+              for r in rows}
+    assert reread[11]["claim_vs_replay"] == "ORIGINAL_REPLAY_CLAIM_NOT_SUPPORTED_NO_FILL_PROVEN"
+    assert reread[12]["claim_vs_replay"] == "ORIGINAL_REPLAY_CLAIM_NOT_SUPPORTED_NO_TARGET_HIT_BEFORE_CLAIM"
+    assert reread[13]["claim_vs_replay"] == "ORIGINAL_REPLAY_CLAIM_NOT_SUPPORTED_NO_TARGET_HIT_BEFORE_CLAIM"
+    assert reread[14]["claim_vs_replay"] == "ORIGINAL_REPLAY_TP1_HIT"
+    assert reread[14]["claim_target_hit_at"] == hit_at.isoformat()
+    assert reread[15]["claim_vs_replay"] == "ORIGINAL_REPLAY_CLAIM_NOT_SUPPORTED_NO_TARGET_HIT_BEFORE_CLAIM"
+    assert reread[16]["claim_vs_replay"] == "ORIGINAL_REPLAY_CLAIM_NOT_SUPPORTED_NO_FILL_PROVEN"
+    assert reread[17]["claim_vs_replay"] == "ORIGINAL_REPLAY_CLAIM_NOT_SUPPORTED_NO_FILL_PROVEN"
+    assert reread[18]["claim_vs_replay"] == "ORIGINAL_REPLAY_CLOSED_TARGETS"
+    for message_id in (11, 12, 13, 15, 16, 17):
+        assert "claim_target_hit_at" not in reread[message_id]
+
+
+def test_reconciliation_never_writes_pending_receipt(monkeypatch):
+    from types import SimpleNamespace
+    batch = SimpleNamespace(id=5, metadata_json={"channel_audit": {"phase": "PROCESSING"}})
+    monkeypatch.setattr(audit, "channel_audit_enabled", lambda: False)
+    monkeypatch.setattr(audit, "_lock_public_audit_capacity", lambda session: None)
+    monkeypatch.setattr(audit, "inspect_public_audit_reconciliation",
+                        lambda session, *, batch_id, lock=False: (batch, {
+                            "retains_slot": True, "apply_token": "tok", "phase": "PROCESSING"}))
+    monkeypatch.setattr(audit, "_settle_interrupted",
+                        lambda *a, **k: pytest.fail("reconciliation settled a pending receipt"))
+    session = SimpleNamespace(get_bind=lambda: SimpleNamespace(dialect=SimpleNamespace(name="postgresql")),
+                              flush=lambda: None)
+    result = audit.reconcile_stopped_public_audit(
+        session, batch_id=5, token="tok", workers_verified_stopped=True, stop_evidence="verified")
+    assert result["phase"] == "INTERRUPTED"
+    assert batch.metadata_json["channel_audit"]["phase"] == "INTERRUPTED"
+
+
+def test_ambiguous_percent_reason_is_specific_before_window_and_reader():
+    from types import SimpleNamespace
+    receipt = SimpleNamespace(
+        metadata_json={}, validation_status="STAGED",
+        raw_text="#BTCUSDT LONG SPOT\nEntry: 100\nSL: 90\nTP1: 10%",
+        source_message_timestamp=AT)
+    # Even inside the unfinished window the named reason is the ambiguity,
+    # never a generic window/reader/levels reason.
+    state, reason, classification = audit._initial_item(receipt, now=AT + timedelta(hours=1))
+    assert state.value == "NON_AUDITABLE" and reason == "PERCENT_TARGET_AMBIGUOUS"
+    assert classification["percent_target_ambiguous"]
+    # Explicit beside bare: the named reason is still the ambiguity, never
+    # a generic window/reader/levels reason behind the explicit line.
+    receipt.raw_text = ("#BTCUSDT LONG SPOT\nEntry: 100\nSL: 90\n"
+                        "Target price move: 10%\nTP2: 20%")
+    state, reason, classification = audit._initial_item(receipt, now=AT + timedelta(hours=1))
+    assert state.value == "NON_AUDITABLE" and reason == "PERCENT_TARGET_AMBIGUOUS"
+    assert classification["percent_target_explicit"]
+    assert classification["percent_target_ambiguous"]
+
+
+@pytest.mark.asyncio
+async def test_claim_comparison_survives_save_and_reread(isolated):
+    with isolated() as session:
+        key = audit.reserve_public_audit(session, actor_id=1, source=SOURCE).id
+
+    def snapshot(source, *, on_progress):
+        return PublicChannelSnapshot(source, datetime.now(timezone.utc), (
+            PublicPostSnapshot(14, AT, RAW, False, False),
+            PublicPostSnapshot(15, AT + timedelta(hours=2), "TP1 hit", False, False,
+                               reply_to_message_id=14),
+        ), 1, True)
+
+    await audit.execute_public_audit(key, sessions=isolated, read_source=snapshot,
+                                     extractor=fixture_reader, provider=PriceFixture())
+    with isolated() as session:
+        saved = audit.public_audit_status(session, actor_id=1, audit_id=key)
+        claim = next(item for item in saved["items"] if item["message_id"] == "15")
+        assert claim["linked_message_id"] == "14"
+        assert claim["claimed_target_index"] == 1
+        assert claim["claim_vs_replay"] == "ORIGINAL_REPLAY_TP1_HIT"
+        assert claim["claim_target_hit_at"]

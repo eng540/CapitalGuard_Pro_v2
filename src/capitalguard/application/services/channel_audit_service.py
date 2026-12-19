@@ -7,8 +7,10 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 import logging
 import os
+import re
 
 from sqlalchemy import String, literal_column, or_, select, text
+from sqlalchemy.orm.attributes import flag_modified
 
 from capitalguard.infrastructure.db.models import (
     HistoricalForwardReceipt, HistoricalImportBatch, HistoricalMessageRevision,
@@ -24,7 +26,9 @@ from .channel_audit_scope import (
 )
 from .historical_ai_routing import AI_PARSED, NO_LOCAL, PROVIDER_FAILURE, make_http_ai_call
 from .historical_ai_shadow import gate_ai_decision, live_record, make_ai_first_call, read_verified_historical_text
-from .historical_channel_classification import ANALYSIS_WITHOUT_NUMBERS, classify_message
+from .historical_channel_classification import ANALYSIS_WITHOUT_NUMBERS, UPDATE, classify_message
+from .historical_target_observations import prove_stopped_relative_basis
+from .historical_target_study_contract import target_terms, validate_target_study_candidate
 from .historical_evidence_ingestion_service import HistoricalEvidenceIngestionService
 from .historical_forwarding_service import HistoricalForwardingService
 from .historical_market_replay_service import HistoricalMarketReplayService
@@ -35,6 +39,7 @@ from .historical_web_intake_service import HistoricalWebIntakeService
 
 _LOG = logging.getLogger(__name__)
 _WINDOW = timedelta(hours=24)
+_RELATIVE_WINDOW = timedelta(minutes=1000)  # G6 relative-study bound: 1000 one-minute candles
 _COOLDOWN = timedelta(minutes=10)
 _JOB_TIME_BUDGET = timedelta(minutes=20)
 _ACTIVE = frozenset({"QUEUED", "READING", "PROCESSING"})
@@ -66,8 +71,21 @@ def _observed_price_source(run):
             "as_of": _iso(run.fetched_at)} if run is not None else None
 
 
-def _report_item(message_id, state, reason, *, run=None):
+def _report_item(message_id, state, reason, *, run=None, classification=None, risk=None, entry_zone=None,
+                 published_at=None, source_uri=None, linked_message_id=None, claim_vs_replay=None,
+                 asset=None, side=None, claimed_target_index=None, replay_target_hits=None,
+                 target_count=None, claim_target_hit_at=None, replay_activated_at=None):
     row = {"message_id": str(message_id), "state": state.value, "reason": reason, "price_source": _observed_price_source(run)}
+    for key, value in (("classification", classification), ("risk", risk), ("entry_zone", entry_zone),
+                       ("published_at", published_at), ("source_uri", source_uri),
+                       ("linked_message_id", linked_message_id), ("claim_vs_replay", claim_vs_replay),
+                       ("asset", asset), ("side", side),
+                       ("claimed_target_index", claimed_target_index),
+                       ("replay_target_hits", replay_target_hits), ("target_count", target_count),
+                       ("claim_target_hit_at", claim_target_hit_at),
+                       ("replay_activated_at", replay_activated_at)):
+        if value is not None:
+            row[key] = value
     if run is not None:
         row["market_coverage"] = {"status": run.coverage_status, "ratio": run.coverage_ratio,
                                   "start": _iso(run.actual_start), "end": _iso(run.actual_end)}
@@ -90,7 +108,9 @@ def _summarize(items, *, scope_complete):
     sample = summarize_audit_sample((AuditItemState(item["state"]) for item in items), scope_complete=scope_complete)
     # Totals are descriptions of this audited sample only, never reputation or rankings.
     return {
-        "observed": sample.observed, "denominator": sample.denominator, "excluded": sample.excluded,
+        "observed": sample.observed, "denominator": sample.denominator,
+        "coverage_denominator": sample.denominator, "calculated": sample.fully_replayed,
+        "excluded": sample.excluded,
         "non_auditable": sample.non_auditable, "fully_replayed": sample.fully_replayed, "pending": sample.pending,
         "coverage": {"numerator": sample.fully_replayed, "denominator": sample.denominator},
         "exclusion_reasons": dict(Counter(item["reason"] for item in items if item["state"] == "EXCLUDED")),
@@ -184,6 +204,8 @@ def reconcile_stopped_public_audit(session, *, batch_id: int, token: str,
         raise ChannelAuditReconciliationRefused("RESERVATION_ALREADY_TERMINAL")
     if plan["apply_token"] != token:
         raise ChannelAuditReconciliationRefused("RESERVATION_CHANGED_REVIEW_AGAIN")
+    # Reconciliation only releases the reservation slot; it never writes a
+    # result onto a pending receipt. Item settlement belongs to the worker.
     _set_meta(batch, phase="INTERRUPTED", failure="OPERATOR_VERIFIED_WORKER_STOP", operator_reconciliation={
         "at": _iso(_now()), "stop_evidence": stop_evidence, "previous_phase": plan["phase"],
     })
@@ -280,12 +302,215 @@ def _initial_item(receipt, *, now):
         return AuditItemState.NON_AUDITABLE, "EDIT_MARKER_VISIBLE"
     if not receipt.raw_text or not receipt.source_message_timestamp or receipt.validation_status != "STAGED":
         return AuditItemState.NON_AUDITABLE, "TEXT_OR_TIMESTAMP_UNAVAILABLE"
+    classification = classify_message(receipt.raw_text)
+    if classification.get("percent_target_ambiguous"):
+        # Text alone proves the ambiguity; no window, reader or budget
+        # outcome may mask it behind a generic reason.
+        return AuditItemState.NON_AUDITABLE, "PERCENT_TARGET_AMBIGUOUS", classification
     if _utc(receipt.source_message_timestamp) + _WINDOW > now:
         return AuditItemState.NON_AUDITABLE, "HISTORICAL_WINDOW_NOT_FINISHED"
-    classification = classify_message(receipt.raw_text).get("kind")
-    if classification in {ANALYSIS_WITHOUT_NUMBERS, "SUCCESS_CLAIM"}:
-        return AuditItemState.EXCLUDED, classification
+    kind = classification.get("kind")
+    if kind == ANALYSIS_WITHOUT_NUMBERS:
+        return AuditItemState.EXCLUDED, kind, classification
+    if kind == UPDATE:
+        return AuditItemState.EXCLUDED, "UPDATE_OF_ORIGINAL", classification
+    if kind == "SUCCESS_CLAIM":
+        return AuditItemState.EXCLUDED, "SUCCESS_CLAIM", classification
     return None
+
+
+_PERCENT_VALUE = re.compile(
+    r"^\s*(?:[-•]\s*)?(?:(?:target\s+price\s+(?:move|change)|حركة\s+سعر\s+الهدف)\s*[:：]?\s*\+?(\d+(?:[.٫]\d+)?)\s*[%٪]"
+    r"|(?:tp|targets?|(?:ال)?هدف)(?:\s*\d{1,2})?\s*[:：]?\s*\+(\d+(?:[.٫]\d+)?)\s*[%٪]\s*(?:profit|ربح)"
+    r"|(?:tp|targets?|(?:ال)?هدف)(?:\s*\d{1,2})?\s*[:：]\s*(\d+(?:[.٫]\d+)?)\s*[%٪]\s+(?:profit|ربح))\s*$",
+    re.I | re.M)
+
+
+def _percent_candidate_from_text(text):
+    """Explicit percent plan proven from the source text alone, or None.
+
+    The existing target study contract verifies every term against labelled
+    source lines; a bare "TP1: 10%" never validates. No AI reading is trusted
+    for these numbers, and none is needed when the text states them plainly.
+    """
+    text = text or ""
+    if classify_message(text).get("percent_target_ambiguous"):
+        # An explicit percent beside a bare one proves neither plan: the
+        # bare percent's meaning is unstated, so no candidate may reach
+        # basis proof or G6 behind the explicit line.
+        return None
+    match = _PERCENT_VALUE.search(text)
+    asset = re.search(r"(?<![\w#$])[#$]([A-Z0-9]{2,15}(?:USDT|USDC))\b", text.upper())
+    asset = asset or re.search(r"(?im)^\s*(?:asset|symbol|الرمز)\s*[:：]\s*([A-Z0-9]{2,15}(?:USDT|USDC))\s*$", text.upper())
+    side = re.search(r"(?i)(?<!\w)(LONG|SHORT|شراء|بيع)(?!\w)", text)
+    market = re.search(r"(?i)(?<!\w)(SPOT|FUTURES|سبوت|فيوتشر)(?!\w)", text)
+    entry = re.search(r"(?im)^\s*(?:entry|الدخول|دخول)\s*[:：]\s*([0-9]+(?:\.[0-9]+)?)\s*$", text)
+    stop = re.search(r"(?im)^\s*(?:sl|stop(?:\s*loss)?|(?:ال)?وقف(?:\s+الخسارة)?|ستوب)\s*[:：]\s*([0-9]+(?:\.[0-9]+)?)\s*$", text)
+    if not all((match, asset, side, market, entry, stop)):
+        return None
+    candidate = {
+        "asset": asset.group(1), "side": {"شراء": "LONG", "بيع": "SHORT"}.get(side.group(1), side.group(1).upper()),
+        "market": {"سبوت": "SPOT", "فيوتشر": "FUTURES"}.get(market.group(1), market.group(1).upper()),
+        "entry": entry.group(1), "stop_state": "STATED", "stop_loss": stop.group(1),
+        "targets": [{"unit": "PRICE_MOVE_PCT",
+                     "value": next(g for g in match.groups() if g).replace("٫", ".")}],
+    }
+    typed = validate_target_study_candidate(text, candidate)
+    return (candidate, typed) if typed else None
+
+
+def _prove_percent_basis(receipt, provider, start):
+    """Prove the relative basis off the actual fill on the G6 candles.
+
+    Written entry 100 filled at 97 with a 10% target proves 106.7, never
+    110: the existing stopped-relative contract measures from the proved
+    fill, and the same fetched candles are handed to G6 unchanged.
+    """
+    proven = _percent_candidate_from_text(receipt.raw_text)
+    if proven is None:
+        return None, None
+    candidate, typed = proven
+    end = start + _RELATIVE_WINDOW
+    try:
+        if provider is None:
+            from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
+            provider = BinanceHistoricalOhlcvProvider(max_pages=2)
+        bars, endpoint, coverage = provider.fetch_with_coverage(
+            asset=typed["asset"], market=typed["market"], interval="1m", start=start, end=end, limit=1000)
+    except Exception:
+        return None, None
+    coverage_label = getattr(getattr(coverage, "status", None), "value", None)
+    basis = prove_stopped_relative_basis(
+        terms=typed, candles=bars, decision_time=start, replay_end=end,
+        evidence_as_of=_now(), interval="1m", coverage=coverage_label)
+    if basis is None:
+        return None, None
+    receipt.metadata_json = {**(receipt.metadata_json or {}), "target_observation_terms": candidate}
+
+    class _ReuseCandles:
+        def fetch_with_coverage(self, **request):
+            if (str(request.get("asset", "")).upper() != typed["asset"]
+                    or str(request.get("market", "")).upper() != typed["market"]
+                    or request.get("interval") != "1m" or request.get("start") != start
+                    or request.get("end") != end):
+                raise ValueError("Relative replay requested different market evidence")
+            return bars, endpoint, coverage
+
+    return basis, _ReuseCandles()
+
+
+def _settle_interrupted(session, batch_id):
+    """No pending item survives an interruption without a named final reason."""
+    for receipt in _receipt_rows(session, batch_id):
+        if not (receipt.metadata_json or {}).get("channel_audit_item"):
+            receipt.metadata_json = {**(receipt.metadata_json or {}), "channel_audit_item": _report_item(
+                receipt.source_message_id, AuditItemState.NON_AUDITABLE, "AUDIT_INTERRUPTED",
+                published_at=_iso(receipt.source_message_timestamp))}
+
+
+def _link_updates_and_claims(session, batch_id):
+    """Link an update/claim only on explicit reply evidence to its original.
+
+    Matching asset/side and a single candidate do not prove a relationship:
+    the later post must explicitly reply to the original message, be
+    published after it, and state no contradicting asset or side. Anything
+    else stays ORIGINAL_NOT_VERIFIED. The original is never modified.
+    """
+    # Copy each item before mutating: mutating the dict nested inside
+    # metadata_json in place also mutates SQLAlchemy's loaded snapshot, so
+    # the reassignment below compares equal and no UPDATE is emitted --
+    # the comparison then vanishes on re-read.
+    rows = [(receipt, dict((receipt.metadata_json or {}).get("channel_audit_item") or {}))
+            for receipt in _receipt_rows(session, batch_id)]
+    originals = {receipt.source_message_id: (receipt, item) for receipt, item in rows
+                 if item.get("classification") in {"COMPLETE", "ENTRY_ZONE", "PERCENT_TARGET"}
+                 and item.get("asset") and item.get("side")
+                 and receipt.source_message_id is not None}
+    for receipt, item in rows:
+        if item.get("classification") not in {UPDATE, "SUCCESS_CLAIM"}:
+            continue
+        text = receipt.raw_text or ""
+        parent_id = getattr(receipt, "source_reply_to_message_id", None)
+        found = originals.get(parent_id) if parent_id is not None else None
+        linked = False
+        if found is not None:
+            other, original = found
+            symbols = set(re.findall(r"\b[A-Z0-9]{2,15}USDT\b", text.upper()))
+            opposite = r"\bSHORT\b|بيع" if original["side"] == "LONG" else r"\bLONG\b|شراء"
+            linked = bool(
+                other.source_message_timestamp and receipt.source_message_timestamp
+                and _utc(other.source_message_timestamp) < _utc(receipt.source_message_timestamp)
+                and (not symbols or str(original["asset"]).upper() in symbols)
+                and not re.search(opposite, text, re.I))
+        claimed = item.get("claimed_target_index")
+        if claimed is None:
+            claimed = classify_message(text).get("claimed_target_index")
+        if claimed is not None:
+            item["claimed_target_index"] = claimed
+        if linked:
+            item["linked_message_id"] = original["message_id"]
+            if claimed is None and item.get("classification") != "SUCCESS_CLAIM":
+                item["claim_vs_replay"] = (f"ORIGINAL_REPLAY_{original['reason']}"
+                                           if original.get("state") == "FULL_REPLAY" else "ORIGINAL_NOT_VERIFIED")
+            elif claimed is None:
+                # An unnumbered "target reached" claim is supported only
+                # when the original provably filled (VERIFIED ACTIVATED
+                # event) and at least one target-hit proof candle had
+                # closed at or before the claim was published. A completed
+                # replay alone -- NOT_ACTIVATED, closed on stop, or a hit
+                # after the claim -- never supports it.
+                claim_at = (_utc(receipt.source_message_timestamp)
+                            if receipt.source_message_timestamp else None)
+                activated_at = original.get("replay_activated_at")
+                activated = (datetime.fromisoformat(activated_at)
+                             if activated_at else None)
+                hits = sorted(
+                    (row for row in original.get("replay_target_hits") or []
+                     if row.get("index") and row.get("at")),
+                    key=lambda row: row["at"])
+                hit = next((row for row in hits
+                            if activated is not None and claim_at is not None
+                            and activated <= datetime.fromisoformat(row["at"])
+                            and datetime.fromisoformat(row["at"]) + timedelta(minutes=1)
+                            <= claim_at), None)
+                if original.get("state") != "FULL_REPLAY":
+                    item["claim_vs_replay"] = "ORIGINAL_NOT_VERIFIED"
+                    item.pop("claim_target_hit_at", None)
+                elif hit is not None:
+                    item["claim_vs_replay"] = f"ORIGINAL_REPLAY_TP{hit['index']}_HIT"
+                    item["claim_target_hit_at"] = hit["at"]
+                elif activated is None or (hits and activated > datetime.fromisoformat(hits[0]["at"])):
+                    item["claim_vs_replay"] = "ORIGINAL_REPLAY_CLAIM_NOT_SUPPORTED_NO_FILL_PROVEN"
+                    item.pop("claim_target_hit_at", None)
+                else:
+                    item["claim_vs_replay"] = "ORIGINAL_REPLAY_CLAIM_NOT_SUPPORTED_NO_TARGET_HIT_BEFORE_CLAIM"
+                    item.pop("claim_target_hit_at", None)
+            else:
+                # A TP9 claim is judged only by a TP9 event whose proof
+                # candle had closed at or before the claim; a later TP1
+                # event never supports it, and a claim published inside
+                # the proof candle (event time is its open, replay is
+                # one-minute) is not supported by that candle.
+                hit = next((row for row in original.get("replay_target_hits") or []
+                            if row.get("index") == claimed and row.get("at")
+                            and receipt.source_message_timestamp
+                            and datetime.fromisoformat(row["at"]) + timedelta(minutes=1)
+                            <= _utc(receipt.source_message_timestamp)), None)
+                if hit is not None:
+                    item["claim_vs_replay"] = f"ORIGINAL_REPLAY_TP{claimed}_HIT"
+                    item["claim_target_hit_at"] = hit["at"]
+                else:
+                    item["claim_vs_replay"] = "ORIGINAL_REPLAY_CLAIM_NOT_SUPPORTED"
+                    item.pop("claim_target_hit_at", None)
+        else:
+            item.pop("linked_message_id", None)
+            item["claim_vs_replay"] = "ORIGINAL_NOT_VERIFIED"
+        receipt.metadata_json = {**(receipt.metadata_json or {}),
+                                 "channel_audit_item": {**item}}
+        if session is not None:
+            flag_modified(receipt, "metadata_json")
+    if session is not None and hasattr(session, "flush"):
+        session.flush()
 
 
 def _replay_existing_engines(session, *, batch, receipt, record, provider=None):
@@ -294,24 +519,81 @@ def _replay_existing_engines(session, *, batch, receipt, record, provider=None):
     intake = HistoricalWebIntakeService()
     revision = intake.message_foundation.record_receipt(session, receipt=receipt)
     projection = intake.semantic_service.materialize_revision(session, revision_id=revision.id)
-    if (projection.get("status") != "SUCCESS" or projection.get("reading_needs_review")
-            or projection.get("reading_provisional") or classify_message(receipt.raw_text, projection)["kind"] != "COMPLETE"):
-        return _report_item(receipt.source_message_id, AuditItemState.NON_AUDITABLE, "STANDALONE_LEVELS_NOT_PROVEN")
+    classification = classify_message(receipt.raw_text, projection)
+    kind = classification["kind"]
+    terms = (projection.get("canonical") or {}) if isinstance(projection, dict) else {}
+    extra = {"classification": kind, "risk": classification.get("risk"),
+             "entry_zone": classification.get("entry_zone_bounds"),
+             "asset": terms.get("asset"), "side": terms.get("side") or terms.get("direction")}
+    if classification.get("percent_target_ambiguous"):
+        return _report_item(receipt.source_message_id, AuditItemState.NON_AUDITABLE,
+                            "PERCENT_TARGET_AMBIGUOUS", **extra)
+    if kind == "NO_STATED_STOP":
+        return _report_item(receipt.source_message_id, AuditItemState.NON_AUDITABLE,
+                            "NO_STATED_STOP_UNDEFINED_RISK", **extra)
+    if kind == "ENTRY_ZONE":
+        # No proven edge policy passes real bounds into G6; collapsing the
+        # zone to one edge would fabricate a completed replay. Bounds are
+        # reported, the item stays non-auditable with a named reason.
+        return _report_item(receipt.source_message_id, AuditItemState.NON_AUDITABLE,
+                            "ENTRY_ZONE_EDGE_POLICY_NOT_PROVEN", **extra)
+    relative_basis = None
+    replay_provider = provider
+    if kind == "PERCENT_TARGET":
+        # The explicit percent plan is proven from source text and proved
+        # fill, not from the AI projection: a needs-review reading of the
+        # percent line must not stop it before G6 with a generic reason.
+        relative_basis, replay_provider = _prove_percent_basis(
+            receipt, provider, _utc(receipt.source_message_timestamp))
+        if relative_basis is None:
+            return _report_item(receipt.source_message_id, AuditItemState.NON_AUDITABLE,
+                                "PERCENT_TARGET_NOT_PROVEN", **extra)
+        extra.update(asset=relative_basis and (receipt.metadata_json or {}).get(
+            "target_observation_terms", {}).get("asset"), side=(receipt.metadata_json or {}).get(
+            "target_observation_terms", {}).get("side"))
+    elif (projection.get("status") != "SUCCESS" or projection.get("reading_needs_review")
+            or projection.get("reading_provisional") or kind != "COMPLETE"):
+        return _report_item(receipt.source_message_id, AuditItemState.NON_AUDITABLE,
+                            "STANDALONE_LEVELS_NOT_PROVEN", **extra)
     draft = session.scalar(select(HistoricalRecommendationDraft).where(
         HistoricalRecommendationDraft.revision_id == revision.id, HistoricalRecommendationDraft.draft_kind == "NEW_RECOMMENDATION"))
+    if draft is None and relative_basis is not None:
+        from .historical_adjudication_service import HistoricalAdjudicationService
+        draft = HistoricalAdjudicationService().adjudicate(session, revision_id=revision.id)
     if draft is None or draft.status not in {"DRAFT", "REVIEW_REQUIRED"}:
         return _report_item(receipt.source_message_id, AuditItemState.NON_AUDITABLE, "REPLAY_GATE_BLOCKED")
     HistoricalEvidenceIngestionService().ingest_public_audit_receipt(session, batch=batch, receipt=receipt, revision=revision)
-    HistoricalForwardingService._accept_automatic_historical_draft(draft, policy=PUBLIC_PREVIEW_POLICY)
-    signal = HistoricalSignalMaterializationService().materialize(session, draft_id=draft.id)
+    HistoricalForwardingService._accept_automatic_historical_draft(
+        draft, policy="HISTORICAL_RELATIVE_STUDY_V1" if relative_basis else PUBLIC_PREVIEW_POLICY)
+    signal = HistoricalSignalMaterializationService().materialize(
+        session, draft_id=draft.id, verified_relative_basis=relative_basis)
     materialization = session.scalar(select(HistoricalSignalMaterialization).where(
         HistoricalSignalMaterialization.draft_id == draft.id, HistoricalSignalMaterialization.signal_id == signal.id))
     if materialization is None or signal.eligible_for_ranking or signal.trust_tier != "UNVERIFIED":
         raise ValueError("Public audit simulation isolation failed")
     start = _utc(signal.decision_timestamp)
     replay = HistoricalMarketReplayService().replay_g6(session, signal_id=signal.id, materialization_id=materialization.id,
-        start=start, replay_end=start + _WINDOW, interval="1m", limit=1500, provider=provider)
-    return _from_replay(receipt.source_message_id, replay.get("run"))
+        start=start, replay_end=start + (_RELATIVE_WINDOW if relative_basis else _WINDOW),
+        interval="1m", limit=1000 if relative_basis else 1500, provider=replay_provider)
+    item = _from_replay(receipt.source_message_id, replay.get("run"))
+    item.update({key: value for key, value in extra.items() if value is not None})
+    hits = [{"index": int(event.event_type[2:]), "at": _iso(event.event_timestamp)}
+            for event in replay.get("events") or []
+            if str(getattr(event, "event_type", "")).startswith("TP")
+            and str(getattr(event, "event_type", ""))[2:].isdigit()
+            and getattr(event, "replay_status", None) == "VERIFIED"
+            and getattr(event, "event_timestamp", None) is not None]
+    if hits:
+        item["replay_target_hits"] = hits
+    activated = next((_iso(event.event_timestamp) for event in replay.get("events") or []
+                      if str(getattr(event, "event_type", "")) == "ACTIVATED"
+                      and getattr(event, "replay_status", None) == "VERIFIED"
+                      and getattr(event, "event_timestamp", None) is not None), None)
+    if activated:
+        item["replay_activated_at"] = activated
+    if signal.targets:
+        item["target_count"] = len(signal.targets)
+    return item
 
 
 async def execute_public_audit(batch_id, *, sessions=independent_write_session, read_source=read_public_channel,
@@ -368,15 +650,25 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                 if decision is None or reason in {"AI_PROVIDER_RATE_LIMITED", "SINGLE_TRUTH_NOT_CONFIGURED", "AI_NOT_CONFIGURED"}:
                     reader_block = "EXTRACTION_RATE_LIMITED" if reason == "AI_PROVIDER_RATE_LIMITED" else "EXTRACTION_UNAVAILABLE"
                 if getattr(decision, "outcome", None) != AI_PARSED or not record or record.get("needs_review"):
-                    row = (AuditItemState.NON_AUDITABLE, reader_block or
-                           ("EXTRACTION_UNAVAILABLE" if getattr(decision, "outcome", None) == PROVIDER_FAILURE else "STANDALONE_LEVELS_NOT_PROVEN"))
+                    if classify_message(raw_text).get("percent_target_ambiguous"):
+                        row = AuditItemState.NON_AUDITABLE, "PERCENT_TARGET_AMBIGUOUS"
+                    elif _percent_candidate_from_text(raw_text) is not None and not reader_block:
+                        row = None  # explicit percent plan: proven in replay, not by the reader
+                    else:
+                        row = (AuditItemState.NON_AUDITABLE, reader_block or
+                               ("EXTRACTION_UNAVAILABLE" if getattr(decision, "outcome", None) == PROVIDER_FAILURE else "STANDALONE_LEVELS_NOT_PROVEN"))
 
             def settle():
                 with sessions() as session:
                     batch = _audit_batch(session, batch_id)
                     receipt = session.get(HistoricalForwardReceipt, receipt_id)
                     if row:
-                        item = _report_item(receipt.source_message_id, *row)
+                        state, reason, *rest = row
+                        classification = rest[0] if rest else {}
+                        item = _report_item(receipt.source_message_id, state, reason,
+                                            classification=classification.get("kind"),
+                                            risk=classification.get("risk"),
+                                            claimed_target_index=classification.get("claimed_target_index"))
                     else:
                         try:
                             with session.begin_nested():
@@ -384,16 +676,22 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                         except Exception as exc:
                             _LOG.warning("Channel audit replay failed: batch=%s exception=%s", batch_id, type(exc).__name__)
                             item = _report_item(receipt.source_message_id, AuditItemState.NON_AUDITABLE, "CORE_REPLAY_UNAVAILABLE")
+                    item.setdefault("published_at", _iso(receipt.source_message_timestamp))
+                    link = _meta(batch).get("link")
+                    if link and receipt.source_message_id is not None:
+                        item.setdefault("source_uri", f"{link}/{receipt.source_message_id}")
                     receipt.metadata_json = {**(receipt.metadata_json or {}), "channel_audit_item": item}
             await asyncio.to_thread(settle)
         with sessions() as session:
             batch = _audit_batch(session, batch_id)
+            _link_updates_and_claims(session, batch_id)
             _set_meta(batch, phase="FINISHED" if snapshot.scope_complete else "SOURCE_INCOMPLETE")
     except Exception as exc:
         _LOG.warning("Channel audit interrupted: batch=%s exception=%s", batch_id, type(exc).__name__)
         with sessions() as session:
             batch = _audit_batch(session, batch_id)
             if batch:
+                _settle_interrupted(session, batch_id)
                 _set_meta(batch, phase="INTERRUPTED", failure="CORE_AUDIT_INTERRUPTED")
 
 

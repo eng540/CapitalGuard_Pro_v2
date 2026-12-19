@@ -32,6 +32,7 @@ class PublicPostSnapshot:
     raw_text: str | None
     edit_marker: bool
     is_repost: bool
+    reply_to_message_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -56,12 +57,14 @@ class _Post:
     published_at: datetime | None = None
     repost: bool = False
     text_size: int = 0
+    reply_to_message_id: int | None = None
 
     def snapshot(self) -> PublicPostSnapshot:
         raw_text = "".join(self.text).strip() if self.text_size <= _MAX_TEXT else None
         return PublicPostSnapshot(
             self.message_id, self.published_at, raw_text or None,
             bool(re.search(r"\bedited\b", " ".join(self.meta), re.IGNORECASE)), self.repost,
+            self.reply_to_message_id,
         )
 
 
@@ -124,6 +127,17 @@ class _PreviewParser(HTMLParser):
             if self.post:
                 if any(cls.startswith("tgme_widget_message_forwarded_from") for cls in classes):
                     self.post.repost = True
+                if "js-reply_to" in classes or "tgme_widget_message_reply" in classes:
+                    # Explicit reply evidence only: the preview's own reply
+                    # block naming the answered message in this channel.
+                    value = options.get("data-reply-to") or ""
+                    href = options.get("href") or ""
+                    match = re.fullmatch(rf"(?:https://t\.me)?/{re.escape(self.source.handle)}/([1-9][0-9]{{0,18}})", href, re.I)
+                    reply_id = int(value) if _ID.fullmatch(value) else int(match.group(1)) if match else None
+                    if reply_id is not None and reply_id != self.post.message_id:
+                        if self.post.reply_to_message_id not in (None, reply_id):
+                            self.invalid = True
+                        self.post.reply_to_message_id = reply_id
                 if tag == "time" and self.depths.get("date"):
                     try:
                         value = datetime.fromisoformat(options.get("datetime") or "")
@@ -245,6 +259,7 @@ def read_public_channel(
                     post = parser.posts[message_id]
                     observed[message_id] = post if not post.published_at or post.published_at <= read_at else PublicPostSnapshot(
                         post.message_id, None, post.raw_text, post.edit_marker, post.is_repost,
+                        post.reply_to_message_id,
                     )
                 pages += 1
                 if on_progress:
