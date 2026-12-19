@@ -453,10 +453,45 @@ describe("Workspace R4.1 live read model", () => {
     render(<Workspace />);
     const events = within(screen.getByRole("region",{name:"أحدث أحداثك المسجّلة"}));
     expect(events.getByText("تفعيل الصفقة ·")).toBeTruthy();
-    expect(events.getByText("سجل تسليم التنبيهات الشخصية: غير متاح.")).toBeTruthy();
+    expect(events.getByText(/ليست إيصالات تنبيه للحساب/)).toBeTruthy();
     expect(events.queryByText(/TRADE ACTIVATED/)).toBeNull();
     expect(screen.getByText("المسودات وما بانتظار المراجعة")).toBeTruthy();
     expect(screen.getByText(/لا تعيد قراءة Core القائمة قائمةً لمسودات/)).toBeTruthy();
+  });
+
+  it("opens the single Arabic My Alerts section on this page with an explicit missing contract", () => {
+    render(<Workspace />);
+    const link = screen.getByRole("link", {name:"تنبيهاتي"});
+    const section = screen.getByRole("region", {name:"تنبيهاتي"});
+    expect(section.id).toBe("my-alerts");
+    expect(link.getAttribute("href")).toBe(`#${section.id}`);
+    expect(section.closest("[dir]")?.getAttribute("dir")).toBe("rtl");
+    expect(within(section).getByText(/سجل تنبيهات هذا الحساب/).textContent).toContain("غير متاح");
+    expect(within(section).getByText("وقت القراءة: غير متاح")).toBeTruthy();
+    expect(within(section).getByText(/هذا لا يعني أنك لم تتلقَّ تنبيهات/)).toBeTruthy();
+    expect(within(section).queryByRole("link")).toBeNull();
+    expect(within(section).queryByRole("list")).toBeNull();
+  });
+
+  it("does not change My Alerts when the recommendation read is empty or when another read fails", () => {
+    const view = render(<Workspace />);
+    const section = () => screen.getByRole("region", {name:"تنبيهاتي"});
+    const events = () => within(screen.getByRole("region", {name:"أحدث أحداثك المسجّلة"}));
+    const note = section().textContent;
+    expect(events().getByText("تفعيل الصفقة ·")).toBeTruthy();
+    queryState = {...queryState, data:undefined, isError:true};
+    view.rerender(<Workspace />);
+    expect(screen.getByText("تعذر تحميل القراءة الحية")).toBeTruthy();
+    expect(events().getByText("تفعيل الصفقة ·")).toBeTruthy();
+    expect(section().textContent).toBe(note);
+    recommendationsState = {data:{as_of:"2026-08-22T12:00:00Z",items:[]}};
+    view.rerender(<Workspace />);
+    expect(events().getByText("لا توجد أحداث متاحة في القراءة الحالية.")).toBeTruthy();
+    expect(section().textContent).toBe(note);
+    recommendationsState = {isError:true};
+    view.rerender(<Workspace />);
+    expect(events().getByText("تعذر تحميل حالات المتداول الآن.")).toBeTruthy();
+    expect(section().textContent).toBe(note);
   });
 
   it("shows only denominated Core funnel rates and localizes known and unknown exclusions", () => {

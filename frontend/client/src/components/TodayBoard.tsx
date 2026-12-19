@@ -75,9 +75,22 @@ export function TodayTracked({ items, asOf, refreshing, readNote }: {items: Core
           </div>
         </li>)}
       </ol> : <Note>{eventsIncomplete ? "سجل الأحداث غير متاح في هذه القراءة." : refreshing ? "لا توجد أحداث متاحة في آخر قراءة ناجحة." : "لا توجد أحداث متاحة في القراءة الحالية."}</Note>}
-      <p className="mt-3 border-t border-white/10 pt-2 text-xs text-slate-300"><strong className="text-slate-100">سجل تسليم التنبيهات الشخصية: غير متاح.</strong> أحداث التوصية ليست إيصالات تنبيه؛ إعداد التنبيه في المتصفح باقٍ.</p>
+      <p className="mt-3 border-t border-white/10 pt-2 text-xs text-slate-300">هذه أحداث لدورة حياة التوصية، وليست إيصالات تنبيه للحساب.</p>
     </section>
   </div>;
+}
+
+// No account-scoped alert receipt read exists. Do not substitute events or browser notifications.
+export function MyAlerts() {
+  return <section id="my-alerts" aria-labelledby="my-alerts-heading" tabIndex={-1}
+    className={`${card} mb-3 scroll-mt-6 outline-none focus-visible:outline-2 focus-visible:outline-cyan-300`}>
+    <h2 id="my-alerts-heading" className="flex items-center gap-2 font-semibold text-cyan-100"><Bell className="size-4" aria-hidden="true"/>تنبيهاتي</h2>
+    <div className="mt-2 flex flex-wrap items-baseline gap-x-2 gap-y-1">
+      <p className="text-sm font-medium text-slate-100">سجل تنبيهات هذا الحساب: <strong>غير متاح</strong></p>
+      <p className={muted}>وقت القراءة: غير متاح</p>
+    </div>
+    <p className={`mt-1 ${muted}`}>لا توفر قراءات Core الحالية إيصالات تنبيهات لهذا الحساب مع مرجع التوصية وحالة التسليم. لذلك لا تُعرض تنبيهات مجمّعة بالتوصية هنا؛ هذا لا يعني أنك لم تتلقَّ تنبيهات.</p>
+  </section>;
 }
 
 export function TodayDrafts({ canCreate }: {canCreate: boolean}) {
