@@ -728,7 +728,15 @@ def build_channel_picker_keyboard(review_token: str, channels: Iterable[Any], se
         logger.error("Error building channel picker: error_type=%s", type(e).__name__)
         return InlineKeyboardMarkup([[InlineKeyboardButton("❌ Error - Back to Review", callback_data=CallbackBuilder.create(CallbackNamespace.PUBLICATION, CallbackAction.BACK, review_token[:12]))]])
 
-def public_channel_keyboard(rec_id: int, bot_username: Optional[str], *, plan_delivery_id: int | None = None, scalar_delivery_id: int | None = None) -> Optional[InlineKeyboardMarkup]:
+CHANNEL_ANALYSIS_LABEL = "فتح التحليل"
+
+
+def has_channel_analysis(keyboard: InlineKeyboardMarkup | None) -> bool:
+    return any(button.text == CHANNEL_ANALYSIS_LABEL and bool(button.url)
+               for row in getattr(keyboard, 'inline_keyboard', ()) for button in row)
+
+
+def public_channel_keyboard(rec_id: int, bot_username: Optional[str], *, plan_delivery_id: int | None = None, scalar_delivery_id: int | None = None, analysis_only: bool = False) -> Optional[InlineKeyboardMarkup]:
     """
     Creates the keyboard for public channel posts.
     ✅ FIX: Added 'Refresh' button alongside 'Track Signal'.
@@ -744,13 +752,21 @@ def public_channel_keyboard(rec_id: int, bot_username: Optional[str], *, plan_de
         else:
             token = f"track_{rec_id}"
         track_url = f"https://t.me/{bot_username}?start={token}"
-        buttons.append(InlineKeyboardButton("📊 Track Signal", url=track_url))
+        buttons.append(InlineKeyboardButton("متابعة التوصية" if plan_delivery_id or scalar_delivery_id else "📊 Track Signal", url=track_url))
     
     # 2. Refresh Button (Callback) - ✅ THE ONLY ADDITION
     refresh_cb = CallbackBuilder.create(CallbackNamespace.RECOMMENDATION, "refresh", rec_id)
-    buttons.append(InlineKeyboardButton("🔄 Refresh", callback_data=refresh_cb))
+    buttons.append(InlineKeyboardButton("تحديث البطاقة" if plan_delivery_id or scalar_delivery_id else "🔄 Refresh", callback_data=refresh_cb))
     
-    return InlineKeyboardMarkup([buttons]) if buttons else None
+    rows = [] if analysis_only else [buttons]
+    delivery = plan_delivery_id if plan_delivery_id is not None else scalar_delivery_id
+    family = 'plan' if plan_delivery_id is not None else 'post'
+    if bot_username and type(delivery) is int and 0 < delivery < 10**18:
+        rows.append([InlineKeyboardButton(
+            CHANNEL_ANALYSIS_LABEL, url=f"https://t.me/{bot_username}?start=analysis_{family}_{delivery}",
+        )])
+    return InlineKeyboardMarkup(rows) if rows else None
+
 
 def build_subscription_keyboard(channel_link: Optional[str]) -> Optional[InlineKeyboardMarkup]:
     if channel_link: 

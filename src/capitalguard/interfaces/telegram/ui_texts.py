@@ -351,10 +351,11 @@ def _plan_decimal_text(value: Decimal) -> str:
     return raw.rstrip('0').rstrip('.') if '.' in raw and 'E' not in raw else raw
 
 
-def _build_plan_strategy_block(rec: Recommendation, plan: EntryPlan | None) -> str:
+def _build_plan_strategy_block(rec: Recommendation, plan: EntryPlan | None, *, icons: bool = True) -> str:
+    door, stop_icon = ('🚪 ', '🛑 ') if icons else ('', '')
     if plan is None:
-        return '🚪 <b>تفاصيل خطة الدخول غير متاحة</b>'
-    lines = ['🚪 <b>الدخول المخطّط</b>']
+        return f'{door}<b>تفاصيل خطة الدخول غير متاحة</b>'
+    lines = [f'{door}<b>الدخول المخطّط</b>']
     for i, leg in enumerate(plan.legs, 1):
         price = f'<code>{_plan_decimal_text(leg.price)}</code>'
         if leg.price_to is not None:
@@ -365,7 +366,7 @@ def _build_plan_strategy_block(rec: Recommendation, plan: EntryPlan | None) -> s
     side = _get_attr(rec, 'side', None)
     side = getattr(side, 'value', side)
     if not stop.is_finite() or stop <= 0 or side not in ('LONG', 'SHORT'):
-        lines.append('🛑 شرط الوقف: غير متاح')
+        lines.append(f'{stop_icon}شرط الوقف: غير متاح')
         return '\n'.join(lines)
     inclusive = plan.close_interval_ms is None or plan.close_inclusive
     relation = ('عند أو دون' if inclusive else 'دون') if side == 'LONG' else (
@@ -376,7 +377,7 @@ def _build_plan_strategy_block(rec: Recommendation, plan: EntryPlan | None) -> s
         interval = plan.close_interval_ms // 60000
         period = f'{interval} دقيقة'
         condition = f'إغلاق شمعة نهائية ({period})'
-    lines.append(f'🛑 الوقف: {condition} {relation} <code>{_plan_decimal_text(stop)}</code>')
+    lines.append(f'{stop_icon}الوقف: {condition} {relation} <code>{_plan_decimal_text(stop)}</code>')
     return '\n'.join(lines)
 
 
@@ -811,6 +812,130 @@ def _build_targets_block(rec: Recommendation, *, planned: bool = False) -> str:
             
         return "\n".join(lines)
     except Exception: return ""
+
+def _channel_price(value) -> str:
+    price = positive_price(_get_attr(value, 'value', value))
+    return f'<code>{_h(_format_price_clean(price))}</code>' if price is not None else 'غير متاح'
+
+
+def _channel_decision_lines(rec) -> list[str]:
+    symbol = _get_attr(rec.asset, 'value', '')
+    if not isinstance(symbol, str) or not re.fullmatch(r'[A-Z0-9]{3,24}', symbol):
+        symbol = 'الأصل غير متاح'
+    side = _get_attr(rec, 'side')
+    side = getattr(side, 'value', side)
+    direction = {'LONG': 'شراء', 'SHORT': 'بيع'}.get(side, 'الاتجاه غير متاح')
+    market = {SPOT: 'السوق الفوري', FUTURES: 'العقود الآجلة'}.get(canonical_market(rec.market), 'السوق غير متاح')
+    status = _get_attr(rec, 'status')
+    status = getattr(status, 'value', status)
+    if status == 'CLOSED' and _terminated_before_entry(rec):
+        state = 'أُلغيت قبل التفعيل'
+    elif status == 'CLOSED' and any(_get_attr(e, 'event_type') == 'ADMINISTRATIVE_CLOSE' for e in rec.events or ()):
+        state = 'إغلاق إداري دون نتيجة سوق'
+    else:
+        state = {'PENDING': 'بانتظار التفعيل', 'ACTIVE': 'توصية مفعّلة', 'CLOSED': 'توصية مغلقة'}.get(status, 'الحالة غير متاحة')
+    lines = [f'<b>{_h(symbol)}</b> · {direction} · {market}', f'<b>{state}</b>']
+    if _has_plan_terms(rec):
+        lines.append(_build_plan_strategy_block(rec, _read_card_entry_plan(rec), icons=False))
+    else:
+        lines += [f'سعر الدخول: {_channel_price(_get_attr(rec, "entry"))}',
+                  f'وقف الخسارة: {_channel_price(_get_attr(rec, "stop_loss"))}']
+    targets = _get_attr(rec, 'targets')
+    values = getattr(targets, 'values', ()) or ()
+    if values:
+        lines.append('<b>الأهداف</b>')
+        for n, target in enumerate(values, 1):
+            price = target.get('price') if isinstance(target, dict) else _get_attr(target, 'price')
+            raw_share = target.get('close_percent') if isinstance(target, dict) else _get_attr(target, 'close_percent')
+            share = _to_decimal(raw_share, default=Decimal('-1'))
+            quota = f'<code>{_plan_decimal_text(share)}%</code>' if share.is_finite() and 0 <= share <= 100 else 'غير متاحة'
+            lines.append(f'الهدف {n}: {_channel_price(price)} · الحصة: {quota}')
+    else:
+        lines.append('لا أهداف مسجّلة.')
+    return lines
+
+
+def build_channel_decision_text(rec) -> str:
+    """Only the published decision; never render account fields, raw notes or results."""
+    return '\n'.join(_channel_decision_lines(rec))
+
+
+def build_channel_analysis_text(rec, *, observed_quote: CardObservedQuote | None = None) -> str:
+    """The authorized source recommendation, without personal or management data."""
+    from capitalguard.application.services.result_card_service import recommendation_recorded_result, stored_result_card_model
+
+    lines = ['<b>تحليل التوصية المسجّلة</b>', *_channel_decision_lines(rec)]
+    status = _get_attr(rec, 'status')
+    status = getattr(status, 'value', status)
+    events = getattr(rec, 'events', None) or ()
+    administrative = any(_get_attr(e, 'event_type') == 'ADMINISTRATIVE_CLOSE' for e in events)
+    if status == 'CLOSED' and not administrative and not _terminated_before_entry(rec):
+        result = recommendation_recorded_result(rec)
+        model = stored_result_card_model(pnl_percentage=result['value'], pnl_basis=result['basis'],
+                                         exit_price=_get_attr(rec, 'exit_price'), close_reason=_close_reason_of(rec),
+                                         market=rec.market, entry=_get_attr(rec, 'entry') if result['derive_allowed'] else None,
+                                         side=_get_attr(rec, 'side') if result['derive_allowed'] else None)
+        measured = _to_decimal(model['value'], default=None)
+        if model['availability'] == 'MEASURED' and measured is not None:
+            lines.append(f'النتيجة الكلية (عائد سعري): <code>{measured:+.2f}%</code> · الأساس: {_h(model["basis_ar"])}')
+            if model['close_reason_ar']:
+                lines.append(f'سبب الإغلاق: {_h(model["close_reason_ar"])}')
+        else:
+            lines.append('النتيجة الكلية وأساسها: لا تتوفر نتيجة موثّقة في هذا السجل.')
+        lines.append(f'سعر الخروج المسجّل: {_channel_price(model["exit_price"])}')
+    else:
+        lines.append('النتيجة الكلية وأساسها: لا توجد نتيجة كلية معروضة.')
+    lines.append('النتيجة الجزئية وأساسها: لا يعرض هذا السجل قيمة جزئية موثّقة مع أساسها.')
+    remaining = _to_decimal(getattr(rec, 'open_size_percent', None), default=Decimal('-1'))
+    if status == 'PENDING' or administrative or _terminated_before_entry(rec):
+        size = 'لا مركز مفتوح'
+    elif remaining.is_finite() and (status == 'ACTIVE' and 0 <= remaining <= 100 or status == 'CLOSED' and remaining == 0):
+        size = f'<code>{_plan_decimal_text(remaining)}%</code> من الحجم الأصلي'
+    else:
+        size = 'غير متاح'
+    lines.append(f'الحجم المتبقي: {size}')
+    if _has_plan_terms(rec):
+        basis = _recorded_plan_basis_line(rec)
+        if basis:
+            lines.append(basis.strip())
+    else:
+        entry, stop = (positive_price(_get_attr(rec, key)) for key in ('entry', 'stop_loss'))
+        side = _get_attr(rec, 'side')
+        if entry is not None and stop is not None:
+            distance = price_return_pct(entry, stop, side, strict=True)
+            if distance is not None:
+                lines.append(f'مسافة وقف الخسارة من الدخول: <code>{abs(distance):.2f}%</code> · ليست نتيجة نهائية')
+    quote = _available_card_quote(rec, _get_attr(rec.asset, 'value', ''), observed_quote) if status != 'CLOSED' else None
+    if quote is not None:
+        utc = quote.observed_at.astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
+        lines.append(f'السعر المرصود: {_channel_price(quote.price)} · <code>{utc}</code>')
+        if status == 'ACTIVE' and not _has_plan_terms(rec):
+            basis_entry = effective_entry(rec)
+            entry = positive_price(_get_attr(basis_entry, 'value', basis_entry))
+            change = price_return_pct(entry, quote.price, _get_attr(rec, 'side'), strict=True) if entry is not None else None
+            if change is not None:
+                lines.append(f'تغيّر السعر من الدخول إلى السعر المرصود: <code>{change:+.2f}%</code> · غير محقّق، وليس نتيجة إغلاق.')
+    leverage = getattr(rec, 'leverage_x', None)
+    if type(leverage) is int and 1 <= leverage <= 125:
+        lines.append(f'الرافعة المسجّلة: <code>{leverage}×</code>')
+    event_labels = {'ACTIVATED': 'تفعيل الدخول', 'SL_HIT': 'بلوغ وقف الخسارة', 'PARTIAL': 'إغلاق جزئي',
+                    'FINAL_CLOSE': 'إغلاق التوصية', 'ADMINISTRATIVE_CLOSE': 'إغلاق إداري'}
+    history = []
+    for event in events:
+        kind = _get_attr(event, 'event_type')
+        if not isinstance(kind, str):
+            continue
+        target = re.fullmatch(r'TP([1-9][0-9]{0,2})_HIT', kind)
+        label = f'تحقّق الهدف {target[1]}' if target else event_labels.get(kind)
+        when = getattr(event, 'event_timestamp', None)
+        if label and isinstance(when, datetime) and when.utcoffset() is not None:
+            history.append((when.astimezone(timezone.utc), label))
+    if history:
+        lines.append('<b>آخر الأحداث المسجّلة</b>')
+        for when, label in sorted(history, reverse=True)[:3]:
+            lines.append(f'{label} · <code>{when:%Y-%m-%d %H:%M:%S} UTC</code>')
+    return '\n'.join(lines)
+
 
 def _build_clean_timeline(rec: Recommendation) -> str:
     try:

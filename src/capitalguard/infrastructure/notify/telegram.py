@@ -15,9 +15,9 @@ from capitalguard.application.services.channel_post_edit_audit import capture_me
 from capitalguard.config import settings
 from capitalguard.domain.entities import Recommendation, RecommendationStatus
 from capitalguard.domain.ports import TelegramReplyOriginalNotFound
-from capitalguard.interfaces.telegram.ui_texts import build_trade_card_text
+from capitalguard.interfaces.telegram.ui_texts import build_channel_decision_text, build_trade_card_text
 from capitalguard.application.services.plan_source_access import carries_plan
-from capitalguard.interfaces.telegram.keyboards import public_channel_keyboard
+from capitalguard.interfaces.telegram.keyboards import has_channel_analysis, public_channel_keyboard
 from capitalguard.infrastructure.market.market_venue import SPOT, canonical_market
 
 log = logging.getLogger(__name__)
@@ -138,8 +138,7 @@ class TelegramNotifier:
                                           disable_web_page_preview=True)
         return (msg.chat.id, msg.message_id) if msg.chat.id == chat_id else None
 
-    async def render_trade_card(self, rec, username, *, is_initial_publish=False, raise_on_error=False,
-                                channel_refresh=False):
+    def observed_trade_card_quote(self, rec, *, channel_refresh=False):
         quote = None
         status = getattr(rec, "status", None)
         if status != RecommendationStatus.CLOSED:
@@ -155,6 +154,13 @@ class TelegramNotifier:
                     native_read = getattr(self, "native_spot_card_quote_reader", None)
                     if native_read is not None:
                         quote = native_read(symbol)
+        return quote
+
+    async def render_trade_card(self, rec, username, *, is_initial_publish=False, raise_on_error=False,
+                                channel_refresh=False, channel_decision=False):
+        if channel_decision:
+            return build_channel_decision_text(rec)
+        quote = self.observed_trade_card_quote(rec, channel_refresh=channel_refresh)
         return await build_trade_card_text(rec, username, is_initial_publish, raise_on_error, observed_quote=quote)
 
     async def post_to_channel(self, channel_id: Union[int, str], rec: Recommendation, 
@@ -164,7 +170,8 @@ class TelegramNotifier:
                 return None
             keyboard = public_channel_keyboard(rec.id, self.bot_username, plan_delivery_id=plan_delivery_id)
         # ✅ CRITICAL FIX: Added 'await' here
-        text = await self.render_trade_card(rec, self.bot_username, is_initial_publish=True, raise_on_error=True)
+        text = await self.render_trade_card(rec, self.bot_username, is_initial_publish=True, raise_on_error=True,
+                                            channel_decision=has_channel_analysis(keyboard))
         
         if keyboard is None:
             keyboard = public_channel_keyboard(rec.id, self.bot_username)
@@ -179,14 +186,11 @@ class TelegramNotifier:
             return False
         uname = bot_username or self.bot_username
         
-        # ✅ CRITICAL FIX: Added 'await' here
-        text = await self.render_trade_card(rec, uname, is_initial_publish=False, raise_on_error=True)
-        
-        keyboard = None
-        if rec.status != RecommendationStatus.CLOSED:
-            keyboard = (public_channel_keyboard(rec.id, uname, plan_delivery_id=plan_delivery_id) if is_plan
-                        else public_channel_keyboard(rec.id, uname, scalar_delivery_id=scalar_delivery_id))
-            
+        keyboard = public_channel_keyboard(rec.id, uname, plan_delivery_id=plan_delivery_id if is_plan else None,
+                                           scalar_delivery_id=scalar_delivery_id if not is_plan else None,
+                                           analysis_only=rec.status == RecommendationStatus.CLOSED)
+        text = await self.render_trade_card(rec, uname, is_initial_publish=False, raise_on_error=True,
+                                            channel_decision=has_channel_analysis(keyboard))
         return await self._edit_text(channel_id, message_id, text, keyboard)
 
     async def post_notification_reply(self, chat_id: int, message_id: int, text: str, *, require_reply: bool = False) -> int | bool:

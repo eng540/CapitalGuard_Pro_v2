@@ -46,7 +46,8 @@ from capitalguard.interfaces.telegram.keyboards import (
     build_partial_close_keyboard, build_exit_management_keyboard,
     public_channel_keyboard
 )
-from capitalguard.interfaces.telegram.ui_texts import build_trade_card_text, PortfolioViews
+from capitalguard.interfaces.telegram.ui_texts import build_channel_decision_text, build_trade_card_text, PortfolioViews
+from capitalguard.interfaces.telegram.keyboards import has_channel_analysis
 from capitalguard.infrastructure.notify.telegram import TelegramNotifier
 from capitalguard.interfaces.telegram.auth import require_active_user, get_db_user
 from capitalguard.infrastructure.db.models import User, UserTradeStatusEnum
@@ -65,7 +66,9 @@ from capitalguard.infrastructure.observability.swallow import log_swallowed as _
 
 log = logging.getLogger(__name__)
 
-async def _render_observed_card(context, rec, *, channel_refresh=False):
+async def _render_observed_card(context, rec, *, channel_refresh=False, channel_decision=False):
+    if channel_decision:
+        return build_channel_decision_text(rec)
     notifier = getattr(context, 'bot_data', {}).get('services', {}).get('notifier')
     if isinstance(notifier, TelegramNotifier):
         if channel_refresh:
@@ -674,17 +677,28 @@ class PortfolioController:
                     await query.answer("⚠️ Signal Not Found")
                     return
             rec_entity = lifecycle.repo._to_entity(rec_orm)
-            text = await _render_observed_card(context, rec_entity, channel_refresh=True)
 
             # Refresh uses only the existing, verified destination.
             if grant:
-                kb = public_channel_keyboard(rec_id, context.bot.username, plan_delivery_id=grant.source.delivery_id)
+                kb = public_channel_keyboard(rec_id, context.bot.username, plan_delivery_id=grant.source.delivery_id,
+                                             analysis_only=getattr(rec_entity, 'status', None) == 'CLOSED')
             else:
                 source = resolve_scalar_source(db_session, rec_id=rec_id, channel_id=query.message.chat_id,
                                                message_id=query.message.message_id)
-                kb = public_channel_keyboard(rec_id, context.bot.username, scalar_delivery_id=source.delivery_id if source else None)
-            
+                delivery_id = source.delivery_id if source else None
+                kb = public_channel_keyboard(rec_id, context.bot.username, scalar_delivery_id=delivery_id,
+                                             analysis_only=bool(delivery_id) and getattr(rec_entity, 'status', None) == 'CLOSED')
+
+            decision = has_channel_analysis(kb)
+            text = await _render_observed_card(context, rec_entity, channel_refresh=True, channel_decision=decision)
             outcome = await _edit_message_outcome(context.bot, query.message.chat_id, query.message.message_id, text, kb)
+            if decision:
+                message = {
+                    _MessageEditOutcome.EDITED: "تم تحديث بطاقة التوصية. افتح التحليل للاطّلاع على التفاصيل.",
+                    _MessageEditOutcome.UNCHANGED: "البطاقة محدثة بالفعل. لم يطرأ تغيير.",
+                }.get(outcome, "تعذّر تحديث بطاقة التوصية.")
+                await query.answer(message)
+                return
             has_price = getattr(rec_entity, "live_price", None) is not None
             status = getattr(rec_entity, "status", None)
             closed = getattr(status, "value", status) == "CLOSED"

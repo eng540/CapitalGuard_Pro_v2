@@ -60,6 +60,12 @@ async def test_public_callback_uses_existing_scoped_quote_or_says_unavailable(mo
     assert lookups == [{"rec_id": 7, "channel_id": -101, "message_id": 87}]
     if case == "same_market":
         assert kwargs["reply_markup"].inline_keyboard[0][0].url.endswith("track_post_88")
+        assert kwargs["reply_markup"].inline_keyboard[1][0].url.endswith("analysis_post_88")
+        assert 'Price:' not in kwargs['text'] and 'Risk:' not in kwargs['text']
+        assert 'سعر الدخول:' in kwargs['text'] and 'وقف الخسارة:' in kwargs['text']
+        assert q.answer.await_args.args[0] == 'تم تحديث بطاقة التوصية. افتح التحليل للاطّلاع على التفاصيل.'
+        price.assert_not_awaited()
+        return
     assert ('Price: <code>92.000</code>' in kwargs['text']) if expected else ('Price: ⚪ غير متاح' in kwargs['text'])
     assert 'Price: <code>100.000</code>' not in kwargs['text']
     price.assert_not_awaited()
