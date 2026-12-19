@@ -7,6 +7,7 @@ import { webRpcLinks } from "@/lib/web-rpc-links";
 
 // No @/lib/trpc mock here: the real tRPC client talks to a stubbed fetch, so an
 // adapter-thrown HTTP failure travels the real query boundary into the component.
+vi.mock("@/_core/hooks/useAuth", () => ({useAuth: () => ({user:{role:"trader",canCreateRecommendation:false}})}));
 vi.mock("@/components/DashboardLayout", () => ({ default: ({ children }: { children: React.ReactNode }) => <main>{children}</main> }));
 vi.mock("@/components/CoreConnectionStatus", () => ({ default: () => null }));
 vi.mock("@/components/LiveSignalStatus", () => ({ default: () => null }));

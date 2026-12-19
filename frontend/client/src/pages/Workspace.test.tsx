@@ -2,6 +2,9 @@ import React from "react";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+let authUser: {role: string; canCreateRecommendation: boolean};
+let analystState: Record<string, unknown>;
+const analystRead = vi.fn((_input?: undefined, _options?: {enabled: boolean}) => analystState);
 let queryState: Record<string, unknown>;
 let recommendationsState: Record<string, unknown>;
 let channelState: Record<string, unknown>;
@@ -11,6 +14,7 @@ let ledgerState: Record<string, unknown>;
 const ledgerRead = vi.fn((_input?: undefined, _options?: { refetchOnWindowFocus: boolean; retry: boolean }) => ledgerState);
 const setFollowing = vi.fn();
 
+vi.mock("@/_core/hooks/useAuth", () => ({useAuth: () => ({user: authUser})}));
 vi.mock("@/components/DashboardLayout", () => ({ default: ({ children }: { children: React.ReactNode }) => <main>{children}</main> }));
 vi.mock("@/components/CoreConnectionStatus", () => ({ default: () => <div>Core connected</div> }));
 vi.mock("@/components/LiveSignalStatus", () => ({ default: () => <div>Signals live</div> }));
@@ -20,7 +24,7 @@ vi.mock("@/components/finance-ui", () => ({
   StatusPill: ({ value }: { value: string }) => <span>{value}</span>,
 }));
 vi.mock("@/lib/trpc", () => ({
-  trpc: { capitalguard: { core: { traderSnapshot: { useQuery: () => queryState } }, recommendations: { useQuery: () => recommendationsState }, privateLedgerSummary: { useQuery: (...args: Parameters<typeof ledgerRead>) => ledgerRead(...args) }, channelFollowing: { useQuery: (input: {afterId: number}) => readChannels(input) }, setChannelFollowing: { useMutation: () => ({ mutate: setFollowing, isPending: channelMutationPending }) } } },
+  trpc: { capitalguard: { analyst: { dashboard: { useQuery: (...args: Parameters<typeof analystRead>) => analystRead(...args) } }, core: { traderSnapshot: { useQuery: () => queryState } }, recommendations: { useQuery: () => recommendationsState }, privateLedgerSummary: { useQuery: (...args: Parameters<typeof ledgerRead>) => ledgerRead(...args) }, channelFollowing: { useQuery: (input: {afterId: number}) => readChannels(input) }, setChannelFollowing: { useMutation: () => ({ mutate: setFollowing, isPending: channelMutationPending }) } } },
 }));
 
 import Workspace from "./Workspace";
@@ -29,6 +33,9 @@ describe("Workspace R4.1 live read model", () => {
   afterEach(() => cleanup());
 
   beforeEach(() => {
+    authUser = {role:"trader", canCreateRecommendation:false};
+    analystRead.mockClear();
+    analystState = {};
     setFollowing.mockReset();
     readChannels.mockClear();
     channelMutationPending = false;
@@ -63,6 +70,7 @@ describe("Workspace R4.1 live read model", () => {
       isLoading: false,
       isError: false,
       data: {
+        as_of:"2026-08-22T12:10:00Z",
         items: [{ public_ref: "TRD-LIVE", display_ref: "TRD-LIVE", asset: "BTCUSDT", side: "LONG", status: "ACTIVATED", timeline: [{ event_type: "TRADE_ACTIVATED", event_timestamp: "2026-08-22T12:01:00Z" }] }],
       },
     };
@@ -86,7 +94,7 @@ describe("Workspace R4.1 live read model", () => {
     expect(screen.getByText("صفوف النطاق: 7 · المقام: 4 مغلقة مقاسة")).toBeTruthy();
     expect(screen.getByText("75.00%")).toBeTruthy();
     expect(screen.getByText(/رابحة 3 · خاسرة 0 · متعادلة 1/)).toBeTruthy();
-    ledgerState = {data: {row_count: 7, scope: {kind: "ANALYST_SCALAR_RECOMMENDATIONS"}, outcome: {denominator: 0, wins: 0, losses: 0, breakeven: 0, win_rate_pct: null, method: "summary_c_v1", basis_mix: {}}}};
+    ledgerState = {data: {row_count: 7, as_of_utc:"2026-12-17T00:00:00Z", scope: {kind: "ANALYST_SCALAR_RECOMMENDATIONS"}, outcome: {denominator: 0, wins: 0, losses: 0, breakeven: 0, win_rate_pct: null, method: "summary_c_v1", basis_mix: {}}}};
     view.rerender(<Workspace />);
     expect(screen.getByText(/نسبة الفوز: لا نتيجة مقاسة/)).toBeTruthy();
     expect(screen.queryByText(/نسبة الفوز: 0%/)).toBeNull();
@@ -274,7 +282,7 @@ describe("Workspace R4.1 live read model", () => {
     render(<Workspace />);
     const events = screen.getByRole("heading", {name:/أحدث أحداثك/}).closest("section")!;
     expect(within(events).getByRole("link", {name:"TRD-LIVE"}).getAttribute("href")).toBe("/recommendations?ref=TRD-LIVE");
-    expect(screen.getByRole("heading", {name:/حالات سجلاتك/})).toBeTruthy();
+    expect(screen.getByRole("heading", {name:/توصياتك المتتبعة/})).toBeTruthy();
     expect(screen.queryByText(/مراكز مفتوحة:|CORE_LIVE|UT-42/)).toBeNull();
     expect(screen.queryByText("لا توجد مراكز مفتوحة في القراءة الحالية.")).toBeNull();
   });
@@ -285,14 +293,14 @@ describe("Workspace R4.1 live read model", () => {
     const view = render(<Workspace/>);
     const attention = () => within(screen.getByRole("heading",{name:/ما يحتاج انتباهك/}).closest("section")!);
     const events = () => within(screen.getByRole("heading",{name:/أحدث أحداثك/}).closest("section")!);
-    expect(attention().getByText("آخر قراءة ناجحة")).toBeTruthy();
-    expect(events().getByText("آخر قراءة ناجحة")).toBeTruthy();
+    expect(attention().getByText(/آخر قراءة ناجحة:/)).toBeTruthy();
+    expect(events().getByText(/آخر قراءة ناجحة:/)).toBeTruthy();
     expect(attention().queryByText("الآن")).toBeNull();
     if(hasRows) {
       expect(attention().getByRole("link",{name:/BTCUSDT/})).toBeTruthy();
       expect(events().getByRole("link",{name:"TRD-LIVE"})).toBeTruthy();
     } else {
-      expect(attention().getByText("لم تُظهر آخر قراءة ناجحة توصيات مفتوحة أو معلقة تحتاج قرارًا.")).toBeTruthy();
+      expect(attention().getByText("لم تُظهر آخر قراءة ناجحة سجلات مفعّلة أو معلقة في هذا النطاق.")).toBeTruthy();
       expect(events().getByText("لا توجد أحداث متاحة في آخر قراءة ناجحة.")).toBeTruthy();
     }
     recommendationsState = {fetchStatus:"paused",data:previous};view.rerender(<Workspace/>);
@@ -306,10 +314,10 @@ describe("Workspace R4.1 live read model", () => {
     expect(attention().queryByText(/لا توجد توصيات|لم تُظهر آخر قراءة/)).toBeNull();
     expect(screen.getByText("CORE_LIVE")).toBeTruthy(); // portfolio snapshot did not fail
     recommendationsState = {fetchStatus:"idle",data:{items:[]}};view.rerender(<Workspace/>);
-    expect(attention().getByText("الآن")).toBeTruthy();
-    expect(attention().getByText("لا توجد توصيات مفتوحة أو معلقة تحتاج قرارًا الآن.")).toBeTruthy();
+    expect(attention().getByText(/وقت القراءة:/)).toBeTruthy();
+    expect(attention().getByText("لا توجد سجلات مفعّلة أو معلقة في القراءة الحالية.")).toBeTruthy();
     expect(events().getByText("لا توجد أحداث متاحة في القراءة الحالية.")).toBeTruthy();
-    expect(events().queryByText("آخر قراءة ناجحة")).toBeNull();
+    expect(events().queryByText(/آخر قراءة ناجحة:/)).toBeNull();
   });
 
   it("does not render cached tracked events or zero assertions when the independent read failed", () => {
@@ -388,7 +396,7 @@ describe("Workspace R4.1 live read model", () => {
     expect(screen.getByText(/مجموع نسب العائد السعري للصفقات المغلقة: 1.20%.*4 صفقة مفعّلة مغلقة مقاسة · ليس عائد رأس المال/)).toBeTruthy();
     expect(screen.getByText(/نسبة الفوز: 75.00%.*3 من 4 صفقة مفعّلة مغلقة مقاسة/)).toBeTruthy();
     expect(screen.getByText(/موزونة الخروجات 3 · آخر خروج قديم 1 · خروجات غير مكتملة 0/)).toBeTruthy();
-    expect(screen.getByText(/مستبعدة بلا نتيجة مقاسة: 2/)).toBeTruthy();
+    expect(screen.getByText(/لا توجد نتيجة قابلة للقياس: 2/)).toBeTruthy();
     expect(screen.getByText(/ليس عائد رأس مال/)).toBeTruthy();
   });
 
@@ -441,12 +449,14 @@ describe("Workspace R4.1 live read model", () => {
     expect(screen.queryByRole("link", {name:"T-0003"})).toBeNull();
   });
 
-  it("renders Core-backed lifecycle alerts and timeline events", () => {
+  it("shows recorded personal events without presenting them as delivered notifications", () => {
     render(<Workspace />);
-    expect(screen.getByText("حالات سجلاتك")).toBeTruthy();
-    expect(screen.getByText("تنبيهات القراءة الحالية")).toBeTruthy();
-    expect(screen.getByText("TRADE ACTIVATED · BTCUSDT")).toBeTruthy();
-    expect(screen.getAllByText("مفعلة").length).toBeGreaterThan(0);
+    const events = within(screen.getByRole("region",{name:"أحدث أحداثك المسجّلة"}));
+    expect(events.getByText("تفعيل الصفقة ·")).toBeTruthy();
+    expect(events.getByText("سجل تسليم التنبيهات الشخصية: غير متاح.")).toBeTruthy();
+    expect(events.queryByText(/TRADE ACTIVATED/)).toBeNull();
+    expect(screen.getByText("المسودات وما بانتظار المراجعة")).toBeTruthy();
+    expect(screen.getByText(/لا تعيد قراءة Core القائمة قائمةً لمسودات/)).toBeTruthy();
   });
 
   it("shows only denominated Core funnel rates and localizes known and unknown exclusions", () => {
@@ -469,10 +479,10 @@ describe("Workspace R4.1 live read model", () => {
     recommendationsState = {data:{items:[]}};
     const view=render(<Workspace />);
     const funnel=() => within(screen.getByRole("region", {name:"مراحل دورة حياة السجلات"}));
-    const alerts=() => within(screen.getByRole("article", {name:"تنبيهات القراءة الحالية"}));
+    const alerts=() => within(screen.getByRole("region", {name:"توصياتك المتتبعة · ما يحتاج انتباهك"}));
     expect(funnel().getByText(/لا سجلات في قراءة دورة الحياة الحالية/)).toBeTruthy();
     expect(funnel().queryByText(/0%/)).toBeNull();
-    expect(alerts().getByText(/لا توجد حالياً سجلات مفتوحة/)).toBeTruthy();
+    expect(alerts().getByText(/لا توجد سجلات مفعّلة أو معلقة/)).toBeTruthy();
     expect(screen.getByText("لا استبعادات مسجلة في هذه القراءة.")).toBeTruthy();
     delete data.funnel;
     delete data.performance.result_contract.excluded;
@@ -484,8 +494,56 @@ describe("Workspace R4.1 live read model", () => {
     view.rerender(<Workspace />);
     expect(funnel().getByText(/دورة الحياة غير متاحة/)).toBeTruthy();
     expect(screen.getByText(/أسباب الاستبعاد غير متاحة/)).toBeTruthy();
-    expect(alerts().getByText(/تنبيهات القراءة غير متاحة/)).toBeTruthy();
-    expect(alerts().queryByText(/لا توجد حالياً سجلات/)).toBeNull();
+    expect(alerts().getByText("تعذر تحميل حالات المتداول الآن.")).toBeTruthy();
+    expect(alerts().queryByText(/لا توجد سجلات مفعّلة أو معلقة/)).toBeNull();
+  });
+
+
+  it("links creation only with the existing role and grant, separates the analyst read, and keeps its scope explicit", () => {
+    analystState={data:{ok:true,as_of:"2026-08-22T10:45:00Z",profile:{analyst_code:"LAB-53"},health:{active_recommendations:19,sample_size:73}}};
+    const view=render(<Workspace/>);
+    expect(analystRead).toHaveBeenLastCalledWith(undefined,expect.objectContaining({enabled:false}));
+    expect(screen.queryByRole("link",{name:"ابدأ إنشاء توصية"})).toBeNull();
+    expect(screen.queryByText("73")).toBeNull();
+    authUser={role:"analyst",canCreateRecommendation:false};view.rerender(<Workspace/>);
+    expect(analystRead).toHaveBeenLastCalledWith(undefined,expect.objectContaining({enabled:true}));
+    const analyst=()=>within(screen.getByRole("region",{name:"سجل توصيات المحلل"}));
+    expect(analyst().getByText("2026-08-22 10:45:00 UTC")).toBeTruthy();
+    expect(analyst().getByText("19")).toBeTruthy();
+    expect(analyst().getByText("73")).toBeTruthy();
+    expect(analyst().getByRole("link",{name:"عرض سجل توصياتي بحسب السوق والفترة"}).getAttribute("href")).toBe("/analysts/LAB-53#analyst-recommendations");
+    expect(analyst().getByText(/تفاصيل توصيات النشر الفردية.*غير متاحة/)).toBeTruthy();
+    expect(screen.queryByRole("link",{name:"ابدأ إنشاء توصية"})).toBeNull();
+    authUser={role:"analyst",canCreateRecommendation:true};view.rerender(<Workspace/>);
+    expect(screen.getByRole("link",{name:"ابدأ إنشاء توصية"}).getAttribute("href")).toBe("/analyst/workspace");
+    analystState={...analystState,isError:true};view.rerender(<Workspace/>);
+    expect(analyst().queryByText("73")).toBeNull();
+    expect(analyst().getByText("قراءة سجل المحلل غير متاحة.")).toBeTruthy();
+    expect(screen.getByText(/مراكز مفتوحة: 1/)).toBeTruthy();
+  });
+
+  it("shows separately timed recorded size, event and ledger data and never treats pending as a position", () => {
+    const row={public_ref:"USR-TEST/T-0003",display_ref:"T-0003",asset:"BTCUSDT",status:"ACTIVATED",open_size_percent:63.75,
+      timeline:[{event_type:"TP1_HIT",event_timestamp:"2026-08-22T12:01:00+03:00"}]};
+    recommendationsState={data:{as_of:"2026-08-22T12:10:00Z",items:[row,
+      {...row,public_ref:"USR-TEST/T-0004",display_ref:"T-0004",asset:"ETHUSDT",status:"PENDING_ACTIVATION",open_size_percent:100,
+        timeline:[{event_type:"MANUAL_PENDING_ENTRY_UPDATED",event_timestamp:"2026-08-22T11:55:00Z"}]},
+      {...row,public_ref:" ",display_ref:"INVALID",asset:"SOLUSDT"}]}};
+    const view=render(<Workspace/>);
+    const attention=()=>within(screen.getByRole("region",{name:"توصياتك المتتبعة · ما يحتاج انتباهك"}));
+    const active=attention().getByRole("link",{name:/BTCUSDT/});
+    expect(active.getAttribute("href")).toBe("/recommendations?ref=USR-TEST%2FT-0003");
+    expect(active.textContent).toMatch(/63.75%.*تحقق الهدف 1.*09:01:00 UTC/);
+    expect(attention().getByText("2026-08-22 12:10:00 UTC")).toBeTruthy();
+    expect(attention().getByRole("link",{name:/ETHUSDT/}).textContent).toMatch(/لا مركز مفتوح/);
+    expect(attention().queryByRole("link",{name:/SOLUSDT/})).toBeNull();
+    const events=within(screen.getByRole("region",{name:"أحدث أحداثك المسجّلة"}));
+    expect(events.getAllByRole("link").map(link=>link.textContent)).toEqual(["T-0004","T-0003"]);
+    const record=within(screen.getByRole("region",{name:"ملخص سجل الحساب"}));
+    expect(record.getByText("2026-08-22 12:00:00 UTC")).toBeTruthy();
+    recommendationsState={data:{items:[row]}};view.rerender(<Workspace/>);
+    expect(attention().getByText("غير متاح",{selector:"bdi"})).toBeTruthy();
+    expect(attention().queryByText("63.75%")).toBeNull();
   });
 
 });
