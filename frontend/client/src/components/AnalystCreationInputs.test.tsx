@@ -33,8 +33,8 @@ it("does not mutate fields on paste or malformed apply and copies only after an 
   vi.stubGlobal("React",React);
   const apply=vi.fn();
   render(<AnalystCreationTemplate market="Futures" apply={apply} duplicate={readCreationTemplate(sample,"Futures")}/>);
-  fireEvent.click(screen.getByText("لصق قالب التوصية"));
   const field=screen.getByLabelText("قالب من ثلاثة أسطر للسوق المختار");
+  expect(field.closest("details")).toBeNull();
   fireEvent.change(field,{target:{value:"NOT A TEMPLATE"}});
   fireEvent.click(screen.getByRole("button",{name:"تعبئة الحقول"}));
   expect(screen.getByRole("status").textContent).toContain("لم تتغير الحقول");
