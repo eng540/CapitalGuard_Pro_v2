@@ -24,7 +24,7 @@ vi.mock("@/components/LiveSignalStatus", () => ({ default: () => <div>Signals li
 vi.mock("@/components/finance-ui", () => ({
   KpiCard: ({ label, value, change }: { label: string; value: string; change?: string }) => <div>{label}: {value} · {change}</div>,
   SectionTitle: ({ eyebrow, title, action }: { eyebrow?: string; title: string; action?: React.ReactNode }) => <div><h2>{eyebrow ? <span>{eyebrow}</span> : null}<span>{title}</span></h2>{action}</div>,
-  StatusPill: ({ value }: { value: string }) => <span>{value}</span>,
+  StatusPill: ({ value, label, showTechnicalTitle = true }: { value: string; label?: string; showTechnicalTitle?: boolean }) => <span title={showTechnicalTitle ? value : undefined}>{label ?? value}</span>,
 }));
 vi.mock("@/lib/trpc", () => ({
   trpc: { capitalguard: { analyst: { dashboard: { useQuery: (...args: Parameters<typeof analystRead>) => analystRead(...args) } }, core: { traderSnapshot: { useQuery: () => queryState } }, recommendations: { useQuery: () => recommendationsState }, myAlerts: { useQuery: () => alertState }, closedResultsArchive: {useQuery: (...args: Parameters<typeof archiveRead>) => archiveRead(...args)}, privateLedgerSummary: { useQuery: (...args: Parameters<typeof ledgerRead>) => ledgerRead(...args) }, channelFollowing: { useQuery: (input: {afterId: number}) => readChannels(input) }, setChannelFollowing: { useMutation: () => ({ mutate: setFollowing, isPending: channelMutationPending }) } } },
@@ -389,6 +389,24 @@ describe("Workspace R4.1 live read model", () => {
     expect(screen.getByRole("heading", {name:/توصياتك المتتبعة/})).toBeTruthy();
     expect(screen.queryByText(/مراكز مفتوحة:|CORE_LIVE|UT-42/)).toBeNull();
     expect(screen.queryByText("لا توجد مراكز مفتوحة في القراءة الحالية.")).toBeNull();
+  });
+
+  it("shows known trader states in Arabic without technical tooltips or changing the tracked links", () => {
+    recommendationsState = {data:{as_of:"2026-08-22T12:10:00Z",items:[
+      {public_ref:"TRD-WATCH",asset:"BTCUSDT",status:"WATCHLIST",timeline:[]},
+      {public_ref:"TRD-PENDING",asset:"ETHUSDT",status:"PENDING_ACTIVATION",timeline:[]},
+      {public_ref:"TRD-ACTIVE",asset:"SOLUSDT",status:"ACTIVATED",open_size_percent:60,timeline:[]},
+    ]}};
+    render(<Workspace/>);
+    const area = within(screen.getByRole("region",{name:/ما يحتاج انتباهك/}));
+    const rows = area.getAllByRole("link");
+    expect(rows.map(row=>row.getAttribute("href"))).toEqual(["/recommendations?ref=TRD-WATCH","/recommendations?ref=TRD-PENDING","/recommendations?ref=TRD-ACTIVE"]);
+    expect(within(rows[0]).getByText("قيد المتابعة")).toBeTruthy();
+    expect(within(rows[0]).getByText("لا مركز مفتوح")).toBeTruthy();
+    expect(within(rows[1]).getByText("بانتظار التفعيل")).toBeTruthy();
+    expect(within(rows[2]).getByText("صفقة مفعّلة")).toBeTruthy();
+    expect(within(rows[2]).getByText("60%")).toBeTruthy();
+    for (const code of ["WATCHLIST","PENDING_ACTIVATION","ACTIVATED"]) expect(area.queryByTitle(code)).toBeNull();
   });
 
   it.each([false,true])("marks retained tracked results during refresh, without reviving paused or failed rows (retained rows: %s)", (hasRows) => {
