@@ -62,6 +62,6 @@ describe("W3 honest surfaces", () => {
     expect(screen.queryByText(/24,860|AN-000001\/R-000012|LIVE REVIEW|Live Signals|Review Queue/)).toBeNull();
     expect(screen.getByRole("link", {name: "اقرأ المنهجية دون تسجيل"}).getAttribute("href")).toBe("/methodology");
     expect(screen.getByRole("link", {name: "تحقق من بصمة ملف"}).getAttribute("href")).toBe("/archive/verify");
-    expect(screen.getByRole("link", {name: "دخول المنصة"}).getAttribute("href")).toBe("/app");
+    expect(screen.getByRole("link", {name: "افتح مساحة العمل"}).getAttribute("href")).toBe("/portfolio");
   });
 });

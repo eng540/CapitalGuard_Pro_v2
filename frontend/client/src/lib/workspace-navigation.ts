@@ -1,5 +1,21 @@
 import type { AnalystDays } from "@/components/AnalystScopedMetrics";
 import type { AnalystMarket } from "../../../server/core-adapter";
+import { workspacePaths, type WorkspaceDestination } from "@shared/workspace-access";
+
+// Exact, same-origin compatibility routes, never inferred from input. Keep deep
+// links to the real feature; each old duplicate goes straight to its one route.
+export const workspaceAliases = [
+  ["/app", workspacePaths.positions],
+  ["/studio", workspacePaths.create],
+  ["/radar", workspacePaths.audit],
+  ["/smart", workspacePaths.audit],
+] as const;
+
+export function workspaceSection(path: string): WorkspaceDestination | undefined {
+  if (path === "/recommendations" || path === "/signal-discovery") return "positions";
+  if (path.startsWith(`${workspacePaths.analysts}/`)) return "analysts";
+  return (Object.keys(workspacePaths) as WorkspaceDestination[]).find(id => workspacePaths[id] === path);
+}
 
 export function withWorkspaceQuery(
   path: string,

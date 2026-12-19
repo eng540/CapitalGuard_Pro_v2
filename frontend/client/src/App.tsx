@@ -2,12 +2,14 @@ import React, { lazy, Suspense } from "react";
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import NotFound from "@/pages/NotFound";
-import { Redirect, Route, Switch, useSearch } from "wouter";
+import { Redirect, Route, Switch } from "wouter";
 import ErrorBoundary from "./components/ErrorBoundary";
 import TmaBridge from "./components/TmaBridge";
 import { ThemeProvider } from "./contexts/ThemeContext";
 import Home from "./pages/Home";
 import { WorkspaceAccess } from "./components/WorkspaceAccess";
+import { workspaceAliases } from "./lib/workspace-navigation";
+import { workspacePaths } from "@shared/workspace-access";
 
 const Workspace = lazy(() => import("./pages/Workspace"));
 const Recommendations = lazy(() => import("./pages/Recommendations"));
@@ -21,30 +23,26 @@ const Analysts = lazy(() => import("./pages/Analysts"));
 const AnalystDossier = lazy(() => import("./pages/AnalystDossier"));
 const AnalystProof = lazy(() => import("./pages/AnalystDossier").then(page => ({default: page.AnalystProof})));
 
-function HistoricalAlias() {
-  const query = useSearch();
-  const hash = typeof window === "undefined" ? "" : window.location.hash;
-  return <Redirect to={`/historical${query ? `?${query}` : ""}${hash}`} replace />;
+function WorkspaceAlias({ to }: { to: string }) {
+  const suffix = typeof window === "undefined" ? "" : `${window.location.search}${window.location.hash}`;
+  return <Redirect to={`${to}${suffix}`} replace />;
 }
 
 function Router() {
   return (
     <Switch>
       <Route path={"/"} component={Home} />
-      <Route path="/app"><WorkspaceAccess destination="positions"><Workspace /></WorkspaceAccess></Route>
-      <Route path="/radar" component={HistoricalAlias} />
-      <Route path="/portfolio"><WorkspaceAccess destination="positions"><Workspace /></WorkspaceAccess></Route>
-      <Route path="/studio"><WorkspaceAccess destination="create"><AnalystWorkspace /></WorkspaceAccess></Route>
+      {workspaceAliases.map(([from, to]) => <Route key={from} path={from}><WorkspaceAlias to={to} /></Route>)}
+      <Route path={workspacePaths.positions}><WorkspaceAccess destination="positions"><Workspace /></WorkspaceAccess></Route>
       <Route path="/recommendations"><WorkspaceAccess destination="positions"><Recommendations /></WorkspaceAccess></Route>
-      <Route path="/analyst/workspace"><WorkspaceAccess destination="create"><AnalystWorkspace /></WorkspaceAccess></Route>
-      <Route path="/historical"><WorkspaceAccess destination="audit"><Historical /></WorkspaceAccess></Route>
+      <Route path={workspacePaths.create}><WorkspaceAccess destination="create"><AnalystWorkspace /></WorkspaceAccess></Route>
+      <Route path={workspacePaths.audit}><WorkspaceAccess destination="audit"><Historical /></WorkspaceAccess></Route>
       <Route path="/signal-discovery"><WorkspaceAccess destination="positions"><SignalDiscovery /></WorkspaceAccess></Route>
-      <Route path="/analysts"><WorkspaceAccess destination="positions"><Analysts /></WorkspaceAccess></Route>
-      <Route path="/analysts/:code/proof/:ref"><WorkspaceAccess destination="positions"><AnalystProof /></WorkspaceAccess></Route>
-      <Route path="/analysts/:code"><WorkspaceAccess destination="positions"><AnalystDossier /></WorkspaceAccess></Route>
-      <Route path="/risk-studio"><WorkspaceAccess destination="risk"><RiskStudio /></WorkspaceAccess></Route>
-      <Route path="/admin"><WorkspaceAccess destination="operations"><Admin /></WorkspaceAccess></Route>
-      <Route path="/smart" component={HistoricalAlias} />
+      <Route path={workspacePaths.analysts}><WorkspaceAccess destination="analysts"><Analysts /></WorkspaceAccess></Route>
+      <Route path={`${workspacePaths.analysts}/:code/proof/:ref`}><WorkspaceAccess destination="analysts"><AnalystProof /></WorkspaceAccess></Route>
+      <Route path={`${workspacePaths.analysts}/:code`}><WorkspaceAccess destination="analysts"><AnalystDossier /></WorkspaceAccess></Route>
+      <Route path={workspacePaths.risk}><WorkspaceAccess destination="risk"><RiskStudio /></WorkspaceAccess></Route>
+      <Route path={workspacePaths.operations}><WorkspaceAccess destination="operations"><Admin /></WorkspaceAccess></Route>
       <Route path={"/404"} component={NotFound} />
       {/* Final fallback route */}
       <Route component={NotFound} />

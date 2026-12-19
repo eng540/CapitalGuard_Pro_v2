@@ -69,6 +69,7 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
     historicalState = { isFetchedAfterMount: true, data: { ...source, channel_audit_enabled: false } };
     const view = render(<Historical />);
     expect(screen.queryByRole("heading", {name: "تدقيق عينة من قناة Telegram"})).toBeNull();
+    expect(screen.getByText(/تدقيق القنوات العامة غير مفعّل الآن/)).toBeTruthy();
     expect(channelAuditStatusRead).not.toHaveBeenCalled();
     for (const state of [
       { isFetchedAfterMount: true, data: source },
@@ -77,6 +78,7 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
     ]) {
       historicalState = state;
       view.rerender(<Historical />);
+      expect(screen.queryByText(/تدقيق القنوات العامة غير مفعّل الآن/)).toBeNull();
       expect(channelAuditStatusRead).not.toHaveBeenCalled();
     }
     historicalState = { isFetchedAfterMount: true, data: { ...source, channel_audit_enabled: true } };

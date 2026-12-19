@@ -5,12 +5,14 @@ const path = 'src/capitalguard/interfaces/api/static/';
 const launch = readFileSync(path+'creator_launch.html','utf8');
 const app = readFileSync('src/capitalguard/interfaces/api/main.py','utf8');
 const router = readFileSync('frontend/client/src/App.tsx','utf8');
+const destinations = readFileSync('frontend/shared/workspace-access.ts','utf8');
 
 test('compatibility launch has one ordinary destination, the guarded React workspace', () => {
   assert.equal(existsSync(path+'create_trade.html'), false);
   assert.match(launch, /CANONICAL_CREATOR_LINK/);
   assert.match(app, /html\.escape\(origin, quote=True\)\}\/analyst\/workspace/);
-  assert.match(router, /path="\/analyst\/workspace"><WorkspaceAccess destination="create"><AnalystWorkspace/);
+  assert.match(destinations, /id:\s*"create",\s*path:\s*"\/analyst\/workspace"/);
+  assert.match(router, /path=\{workspacePaths\.create\}><WorkspaceAccess destination="create"><AnalystWorkspace/);
   assert.doesNotMatch(launch, /marketBandFields|leverageToggle|channelGrid|\bfetch\(|<form/);
 });
 

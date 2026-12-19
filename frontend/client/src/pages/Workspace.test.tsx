@@ -68,10 +68,14 @@ describe("Workspace R4.1 live read model", () => {
     };
   });
 
-  it("opens the existing analyst directory without opening the private export summary", () => {
-    render(<Workspace />);
-    const directLink = screen.getByRole("link", {name: "ملفات المحللين والمقارنة"});
-    expect(directLink.getAttribute("href")).toBe("/analysts");
+  it("offers two distinct position journeys once and does not read the private export until requested", () => {
+    const { container } = render(<Workspace />);
+    expect(screen.getByRole("link", {name: "التوصيات المتتبعة"}).getAttribute("href")).toBe("/recommendations");
+    expect(screen.getByRole("link", {name: "اكتشاف الإشارات المنشورة"}).getAttribute("href")).toBe("/signal-discovery");
+    expect(container.querySelectorAll('a[href="/recommendations"]')).toHaveLength(1);
+    expect(container.querySelectorAll('a[href="/signal-discovery"]')).toHaveLength(1);
+    expect(container.querySelector('a[href="/analysts"]')).toBeNull();
+    expect(screen.queryByRole("button", {name: ""})).toBeNull();
     expect(ledgerRead).not.toHaveBeenCalled();
   });
 
