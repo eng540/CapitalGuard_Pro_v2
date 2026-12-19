@@ -9,7 +9,7 @@ const breakevenMutate = vi.fn();
 const entryUpdateMutate = vi.fn();
 let recommendationState: Record<string, unknown>;
 let detailState: Record<string, unknown>;
-const terminalCallbacks = {closed:vi.fn(),cancelled:vi.fn()};
+const terminalCallbacks = {closed:vi.fn(),cancelled:vi.fn(),partial:vi.fn(),breakeven:vi.fn(),entry:vi.fn()};
 let pendingAction: typeof mutate | undefined;
 const detailRead = vi.fn((input: {publicRef: string}, options: {enabled: boolean}) => detailState);
 const marketRead = vi.fn((_input: unknown, _options: {enabled: boolean}) => ({isLoading:false}));
@@ -28,9 +28,9 @@ vi.mock("@/lib/trpc", () => ({
       trader: {
         closeUserTrade: { useMutation: (options: unknown) => { terminalCallbacks.closed(options); return { mutate, isPending: pendingAction === mutate }; } },
         cancelPendingUserTrade: { useMutation: (options: unknown) => { terminalCallbacks.cancelled(options); return { mutate: cancelMutate, isPending: pendingAction === cancelMutate }; } },
-        partialCloseUserTrade: { useMutation: () => ({ mutate: partialMutate, isPending: pendingAction === partialMutate }) },
-        moveUserTradeStopToBreakeven: { useMutation: () => ({ mutate: breakevenMutate, isPending: pendingAction === breakevenMutate }) },
-        updatePendingUserTradeEntry: { useMutation: () => ({ mutate: entryUpdateMutate, isPending: pendingAction === entryUpdateMutate }) },
+        partialCloseUserTrade: { useMutation: (options: unknown) => { terminalCallbacks.partial(options); return {mutate:partialMutate,isPending:pendingAction === partialMutate}; } },
+        moveUserTradeStopToBreakeven: { useMutation: (options: unknown) => { terminalCallbacks.breakeven(options); return {mutate:breakevenMutate,isPending:pendingAction === breakevenMutate}; } },
+        updatePendingUserTradeEntry: { useMutation: (options: unknown) => { terminalCallbacks.entry(options); return {mutate:entryUpdateMutate,isPending:pendingAction === entryUpdateMutate}; } },
       },
     },
   },
@@ -324,7 +324,7 @@ describe("UserTrade close surface", () => {
     pendingAction = pending;
     rerender(<Recommendations />);
     expect((controls as HTMLFieldSetElement).disabled).toBe(true);
-    expect(screen.getAllByRole("status").some(el => el.textContent?.includes("تحديث السجل"))).toBe(true);
+    expect(screen.getAllByRole("status").some(el => el.textContent?.includes("انتظار الرد وتحديث القراءة"))).toBe(true);
     const request = within(controls).getByRole("button", {name:action}) as HTMLButtonElement;
     expect(request.matches(":disabled")).toBe(true);
     request.click();
@@ -333,7 +333,7 @@ describe("UserTrade close surface", () => {
     pendingAction = undefined;
     rerender(<Recommendations />);
     expect(request.matches(":disabled")).toBe(false);
-    expect(screen.queryByText(/جارٍ تنفيذ الطلب/)).toBeNull();
+    expect(screen.queryByText(/جارٍ انتظار الرد/)).toBeNull();
   });
 
   it("requires explicit confirmation before close and sends only public_ref with an idempotency key", () => {
@@ -350,7 +350,7 @@ describe("UserTrade close surface", () => {
 
   it.each([
     {kind:"closed", from:"ACTIVATED", to:"CLOSED", other:"CANCELLED", before:"طلب إغلاق يدوي كامل", confirm:"تأكيد الإغلاق الكامل", prefix:"تم إغلاق", detail:"بسعر Core 70200"},
-    {kind:"cancelled", from:"WATCHLIST", to:"CANCELLED", other:"CLOSED", before:"طلب إلغاء التتبع", confirm:"تأكيد الإلغاء", prefix:"تم إلغاء التتبع المعلق", detail:"لم يُسجل سعر خروج أو PnL"},
+    {kind:"cancelled", from:"WATCHLIST", to:"CANCELLED", other:"CLOSED", before:"طلب إلغاء التتبع", confirm:"تأكيد الإلغاء", prefix:"تم إلغاء التتبع المعلق", detail:"لم يُسجل سعر خروج أو ربح/خسارة"},
   ] as const)("keeps the $kind receipt only on the same matching terminal record", async ({kind,from,to,other,before,confirm,prefix,detail}) => {
     const showRecord = (status:string, public_ref = activeItem.public_ref) => {
       detailState = {...detailState,data:{item:{...activeItem,status,public_ref}}};
@@ -416,7 +416,7 @@ describe("UserTrade close surface", () => {
     render(<Recommendations />);
     fireEvent.click(screen.getByText("عرض التفاصيل"));
     expect(screen.getByText("طلب إلغاء التتبع")).toBeTruthy();
-    expect(screen.getByText("لا مركز مفتوح")).toBeTruthy();
+    expect(within(screen.getByRole("region",{name:"إدارة التوصية"})).getByText("لا مركز مفتوح")).toBeTruthy();
     expect(screen.queryByText("طلب إغلاق يدوي كامل")).toBeNull();
     fireEvent.click(screen.getByText("طلب إلغاء التتبع"));
     fireEvent.click(screen.getByText("تأكيد الإلغاء"));
@@ -468,9 +468,10 @@ describe("UserTrade close surface", () => {
     fireEvent.change(screen.getByLabelText("سعر الدخول الجديد"),{target:{value:"70125"}});
     fireEvent.click(screen.getByRole("button", {name:"طلب تعديل الدخول"}));
     fireEvent.click(screen.getByRole("button", {name:"تأكيد تعديل الدخول"}));
+    act(() => terminalCallbacks.entry.mock.calls.at(-1)![0].onError(new Error("CAPITALGUARD_CORE_TIMEOUT"), entryUpdateMutate.mock.calls[0][0]));
     detailState = {...detailState,data:{item:{...next,entry:70125}}};
     view.rerender(<Recommendations />);
-    fireEvent.click(screen.getByRole("button", {name:/تأكيد تعديل الدخول|أعد المحاولة بنفس التعديل/}));
+    fireEvent.click(screen.getByRole("button", {name:"أعد المحاولة بنفس الطلب"}));
     const sent = {publicRef:next.public_ref, entry:70125, idempotencyKey:"close-command-key-0001"};
     expect(entryUpdateMutate.mock.calls).toEqual([[sent],[sent]]);
   });
@@ -535,9 +536,10 @@ describe("UserTrade close surface", () => {
     fireEvent.change(screen.getByLabelText("نسبة الإغلاق الجزئي"), {target:{value:"25"}});
     fireEvent.click(screen.getByText("طلب إغلاق جزئي"));
     fireEvent.click(screen.getByRole("button", {name:"تأكيد الإغلاق الجزئي"}));
+    act(() => terminalCallbacks.partial.mock.calls.at(-1)![0].onError(new Error("CAPITALGUARD_CORE_TIMEOUT"), partialMutate.mock.calls[0][0]));
     detailState = {...detailState, data: {item:{...activeItem,open_size_percent:20}}};
     view.rerender(<Recommendations />);
-    fireEvent.click(screen.getByRole("button", {name:"تأكيد الإغلاق الجزئي"}));
+    fireEvent.click(screen.getByRole("button", {name:"أعد المحاولة بنفس الطلب"}));
     const exact = {publicRef:activeItem.public_ref,closePercent:25,idempotencyKey:"close-command-key-0001"};
     expect(partialMutate.mock.calls).toEqual([[exact],[exact]]);
   });
@@ -551,6 +553,72 @@ describe("UserTrade close surface", () => {
     fireEvent.click(screen.getByText("تأكيد التحريك إلى التعادل"));
     expect(breakevenMutate).toHaveBeenCalledWith({ publicRef: "USR-000012/T-0003", idempotencyKey: "breakeven-command-01" });
   });
+  it.each([
+    {status:"ACTIVATED", request:"طلب إغلاق جزئي", confirmation:"تأكيد الإغلاق الجزئي", effect:/25%.*من الحجم الأصلي/, irreversible:/لا يُعاد فتحه/, mutation:partialMutate, input:"نسبة الإغلاق الجزئي", amount:"25"},
+    {status:"ACTIVATED", request:"طلب تحريك الوقف إلى التعادل", confirmation:"تأكيد التحريك إلى التعادل", effect:/69000.*70000/, irreversible:/لا يوجد زر تراجع/, mutation:breakevenMutate},
+    {status:"ACTIVATED", request:"طلب إغلاق يدوي كامل", confirmation:"تأكيد الإغلاق الكامل", effect:/كامل الحجم المتبقي/, irreversible:/لا يمكن إعادة فتحه/, mutation:mutate},
+    {status:"WATCHLIST", request:"طلب تعديل الدخول", confirmation:"تأكيد تعديل الدخول", effect:/70000.*71000/, irreversible:/فقط ما دام السجل غير مفعّل/, mutation:entryUpdateMutate, input:"سعر الدخول الجديد", amount:"71000"},
+    {status:"PENDING_ACTIVATION", request:"طلب إلغاء التتبع", confirmation:"تأكيد الإلغاء", effect:/التتبع المعلق فقط/, irreversible:/لا يوجد استئناف/, mutation:cancelMutate},
+  ])("shows state, size, effect and irreversibility before each write: $request", ({status,request,confirmation,effect,irreversible,mutation,input,amount}) => {
+    detailState={...detailState,data:{as_of:"2026-12-19T02:35:20Z",item:{...activeItem,status,open_size_percent:63.75}}};
+    render(<Recommendations/>);
+    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    const panel=within(screen.getByRole("region",{name:"إدارة التوصية"}));
+    fireEvent.click(screen.getByRole("button",{name:"انتقل إلى إدارة التوصية"}));
+    expect(document.activeElement).toBe(panel.getByRole("heading",{name:"إدارة التوصية"}));
+    if(input) fireEvent.change(panel.getByLabelText(input),{target:{value:amount}});
+    fireEvent.click(panel.getByRole("button",{name:request}));
+    const review=within(panel.getByRole("region",{name:"مراجعة إجراء الإدارة"}));
+    const facts=review.getByText("الحالة عند المراجعة").parentElement!.parentElement!;
+    expect(facts.textContent).toContain(status === "ACTIVATED" ? "صفقة مفعّلة" : status === "WATCHLIST" ? "قيد المتابعة" : "بانتظار التفعيل");
+    expect(facts.textContent).toContain(status === "ACTIVATED" ? "63.75%" : "لا مركز مفتوح");
+    expect(review.getByText("2026-12-19 02:35:20 UTC")).toBeTruthy();
+    expect(review.getByRole("heading").parentElement!.textContent).toMatch(effect);
+    expect(review.getByText(irreversible)).toBeTruthy();
+    expect(review.getByRole("button",{name:confirmation})).toBeTruthy();
+    expect(mutation).not.toHaveBeenCalled();
+  });
+
+  it("blocks full close when reviewed size changes even if the record is still active", () => {
+    const view=render(<Recommendations/>);
+    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    fireEvent.click(screen.getByText("طلب إغلاق يدوي كامل"));
+    detailState={...detailState,data:{item:{...activeItem,open_size_percent:99}}};
+    view.rerender(<Recommendations/>);
+    expect(screen.getByText(/تغيّرت شروط السجل المعروضة/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button",{name:"تأكيد الإغلاق الكامل"}));
+    expect(mutate).not.toHaveBeenCalled();
+  });
+
+  it("distinguishes Core refusal from a lost response and does not echo raw errors", () => {
+    render(<Recommendations/>);
+    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    fireEvent.click(screen.getByText("طلب إغلاق يدوي كامل"));
+    fireEvent.click(screen.getByText("تأكيد الإغلاق الكامل"));
+    fireEvent.click(screen.getByText("تأكيد الإغلاق الكامل"));
+    expect(mutate).toHaveBeenCalledTimes(1);
+    act(() => terminalCallbacks.closed.mock.calls.at(-1)![0].onError(new Error("CAPITALGUARD_CORE_API_409: internal detail"), mutate.mock.calls[0][0]));
+    const panel=within(screen.getByRole("region",{name:"إدارة التوصية"}));
+    expect(panel.getByRole("alert").textContent).toMatch(/رفض Core الطلب/);
+    expect(panel.queryByText(/internal detail/)).toBeNull();
+    expect(panel.queryByRole("button",{name:"أعد المحاولة بنفس الطلب"})).toBeNull();
+  });
+
+  it("keeps the Core partial result visible even if refreshing the detail fails", async () => {
+    detailState = {...detailState,refetch:vi.fn().mockRejectedValue(new Error("Offline"))};
+    const view=render(<Recommendations/>);
+    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    fireEvent.change(screen.getByLabelText("نسبة الإغلاق الجزئي"),{target:{value:"25"}});
+    fireEvent.click(screen.getByText("طلب إغلاق جزئي"));
+    fireEvent.click(screen.getByText("تأكيد الإغلاق الجزئي"));
+    await act(async () => terminalCallbacks.partial.mock.calls.at(-1)![0].onSuccess({public_ref:activeItem.public_ref,closed_percent:25,partial_close_price:71111.123,remaining_open_size_percent:63.75,replayed:false}));
+    expect(screen.getByText(/المتبقي 63.75%/)).toBeTruthy();
+    detailState={...detailState,isError:true};
+    view.rerender(<Recommendations/>);
+    expect(screen.getByText(/سعر Core 71111.123/)).toBeTruthy();
+    expect(screen.getByText("تعذر فتح هذه التوصية.")).toBeTruthy();
+  });
+
   it("shows the stored phase, stop, ordered targets, shares and measured remaining together without deriving a result", () => {
     const a = {...activeItem, open_size_percent:63.75, targets:[{price:"71500.125",close_percent:"36.25"},{price:72900,percent:50},{price:73500}],
       timeline:[{event_type:"SOURCE_PARTIAL",event_timestamp:"2026-12-19T05:35:20+03:00"},{event_type:"TP1_HIT",event_timestamp:"2026-12-19T02:34:20Z"}]};

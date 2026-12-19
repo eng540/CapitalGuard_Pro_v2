@@ -1,12 +1,13 @@
+import { TradeManagement, TradeManagementFeedback, allowedTradeActions, reviewMatches, type ManagementNotice, type ManagementRecord, type ManagementReview, type TradeAction } from "@/components/TradeManagement";
 import { RecommendationChart, TradeResultLimit } from "@/components/RecommendationChart";
-import { recordedChartPlan, recordedShare, recordedUtcTimestamp } from "@/lib/recommendation-chart-values";
+import { recordedChartPlan, recordedPrice, recordedShare, recordedUtcTimestamp } from "@/lib/recommendation-chart-values";
 import { WorkspaceReadState } from "@/components/WorkspaceReadState";
 import { withWorkspaceQuery } from "@/lib/workspace-navigation";
 import DashboardLayout from "@/components/DashboardLayout";
 import { SectionTitle, StatusPill } from "@/components/finance-ui";
 import { trpc } from "@/lib/trpc";
 import { localizedUserTradeEventLabel } from "@/lib/user-trade-event-copy";
-import { BellRing, CircleGauge, ListTree, LoaderCircle, X } from "lucide-react";
+import { BellRing, CircleGauge, ListTree, X } from "lucide-react";
 import React, { useEffect, useRef, useState } from "react";
 import { useLocation, useSearch } from "wouter";
 import type { CoreTraderRecommendation } from "../../../server/core-adapter";
@@ -20,137 +21,108 @@ export default function Recommendations() {
   const [searchText, setSearchText] = useState("");
   const [sort, setSort] = useState("core");
   const [statusFilter, setStatusFilter] = useState("ALL");
-  const [closeIdempotencyKey, setCloseIdempotencyKey] = useState<string | null>(null);
-  const [partialCloseIdempotencyKey, setPartialCloseIdempotencyKey] = useState<string | null>(null);
-  const submittedPartialCloseKey = useRef<string | null>(null);
-  const [breakevenIdempotencyKey, setBreakevenIdempotencyKey] = useState<string | null>(null);
-  const [entryUpdateReview, setEntryUpdateReview] = useState<{
-    publicRef: string; previousEntry: number; entry: number; idempotencyKey: string;
-  } | null>(null);
-  const submittedEntryReview = useRef<string | null>(null);
-  const [cancelIdempotencyKey, setCancelIdempotencyKey] = useState<string | null>(null);
-  const [terminalReceipt, setTerminalReceipt] = useState<{publicRef: string; status: "CLOSED" | "CANCELLED"; message: string} | null>(null);
-  const [closeNotice, setCloseNotice] = useState<string | null>(null);
+  const [review, setReview] = useState<ManagementReview | null>(null);
+  const [notice, setNotice] = useState<ManagementNotice | null>(null);
   const [partialClosePercent, setPartialClosePercent] = useState("");
   const [pendingEntryValue, setPendingEntryValue] = useState("");
+  const sending = useRef<string | null>(null);
   const detailQuery = trpc.capitalguard.recommendationDetail.useQuery({ publicRef: selectedRef ?? "pending" }, { enabled: Boolean(selectedRef) });
 
-  const refreshCoreReads = async () => Promise.all([query.refetch(), detailQuery.refetch()]);
+  const reportReceipt = async (receipt: Omit<ManagementNotice, "kind">) => {
+    setNotice({ ...receipt, kind: "receipt" });
+    setReview(current => current?.record.public_ref === receipt.ref ? null : current);
+    // A failed follow-up read must not erase a confirmed command receipt.
+    try { await Promise.allSettled([query.refetch(), detailQuery.refetch()]); }
+    finally { sending.current = null; }
+  };
+  const reportFailure = (error: {message: string}, input: {publicRef: string; idempotencyKey: string}) => {
+    const denied = /^CAPITALGUARD_CORE_API_(?:400|401|403|404|409|422)(?::|$)/.test(error.message);
+    const previouslyUncertain = notice?.ref === input.publicRef && notice.kind === "uncertain";
+    const refused = denied && !previouslyUncertain;
+    setNotice({ ref: input.publicRef, kind: refused ? "refused" : "uncertain", message: refused
+      ? "رفض Core الطلب. حدّث السجل وراجع الحالة والحجم والصلاحيات قبل طلب مراجعة جديدة."
+      : denied ? "رفض Core إعادة إرسال الطلب؛ نتيجة المحاولة السابقة غير مؤكدة. حدّث السجل ولا ترسل طلباً بديلاً."
+      : "لم يصل إيصال مؤكد من Core. لا يمكن الجزم بتنفيذ الطلب؛ حدّث السجل أو أعد المحاولة بنفس الطلب، ولا تنشئ طلباً بديلاً." });
+    if (refused) setReview(current => current?.key === input.idempotencyKey ? null : current);
+    sending.current = null;
+  };
+  const replayLabel = (replayed: boolean) => replayed ? " (إعادة آمنة)" : "";
   const closeMutation = trpc.capitalguard.trader.closeUserTrade.useMutation({
-    onSuccess: async (result) => {
-      setCloseNotice(null);
-      if (result.status === "CLOSED") setTerminalReceipt({publicRef: result.public_ref, status: result.status,
-        message: `تم إغلاق ${result.public_ref} بسعر Core ${result.close_price}${result.replayed ? " (إعادة آمنة)" : ""}.`});
-      await refreshCoreReads();
-    },
-    onError: () => setCloseNotice("تعذر الإغلاق. لم يُنفذ أي بديل محلي؛ تحقق من حالة التوصية أو أعد المحاولة."),
+    onSuccess: (result, input) => result.status === "CLOSED" ? reportReceipt({ ref: result.public_ref, terminalStatus: "CLOSED",
+      message: `تم إغلاق ${result.public_ref} بسعر Core ${result.close_price}${replayLabel(result.replayed)}.` })
+      : reportFailure({message: "لم يتأكد الإغلاق"}, input),
+    onError: reportFailure,
   });
   const cancelMutation = trpc.capitalguard.trader.cancelPendingUserTrade.useMutation({
-    onSuccess: async (result) => {
-      setCloseNotice(null);
-      setTerminalReceipt({publicRef: result.public_ref, status: result.status,
-        message: `تم إلغاء التتبع المعلق لـ ${result.public_ref}. لم يُسجل سعر خروج أو PnL${result.replayed ? " (إعادة آمنة)" : ""}.`});
-      await refreshCoreReads();
-    },
-    onError: () => setCloseNotice("تعذر إلغاء التتبع المعلق. لم يُنفذ إغلاق سعري؛ تحقق من حالة السجل أو أعد المحاولة."),
+    onSuccess: (result) => reportReceipt({ref: result.public_ref, terminalStatus: "CANCELLED",
+      message: `تم إلغاء التتبع المعلق لـ ${result.public_ref}. لم يُسجل سعر خروج أو ربح/خسارة${replayLabel(result.replayed)}.`}),
+    onError: reportFailure,
   });
   const partialCloseMutation = trpc.capitalguard.trader.partialCloseUserTrade.useMutation({
-    onSuccess: async (result) => { setCloseNotice(`تم إغلاق ${result.closed_percent}% من ${result.public_ref} بسعر Core ${result.partial_close_price}. المتبقي ${result.remaining_open_size_percent}%${result.replayed ? " (إعادة آمنة)" : ""}.`); setPartialCloseIdempotencyKey(null); setPartialClosePercent(""); await refreshCoreReads(); },
-    onError: () => setCloseNotice("تعذر الإغلاق الجزئي. لم يُرسل المتصفح سعراً ولم يُنفذ أي بديل محلي؛ تحقق من النسبة والحالة ثم أعد المحاولة."),
+    onSuccess: (result) => { setPartialClosePercent(""); return reportReceipt({ref: result.public_ref,
+      message: `تم إغلاق ${result.closed_percent}% من ${result.public_ref} بسعر Core ${result.partial_close_price}. المتبقي ${result.remaining_open_size_percent}%${replayLabel(result.replayed)}.`}); },
+    onError: reportFailure,
   });
   const breakevenMutation = trpc.capitalguard.trader.moveUserTradeStopToBreakeven.useMutation({
-    onSuccess: async (result) => { setCloseNotice(`تم تحريك وقف ${result.public_ref} إلى التعادل عند سعر الدخول ${result.stop_loss}${result.replayed ? " (إعادة آمنة)" : ""}.`); setBreakevenIdempotencyKey(null); await refreshCoreReads(); },
-    onError: () => setCloseNotice("تعذر تحريك الوقف إلى التعادل. لم يرسل المتصفح سعراً أو وقفاً؛ تحقق من حالة السجل ثم أعد المحاولة."),
+    onSuccess: (result) => reportReceipt({ref: result.public_ref,
+      message: `تم تحريك وقف ${result.public_ref} إلى التعادل عند سعر الدخول ${result.stop_loss}${replayLabel(result.replayed)}.`}),
+    onError: reportFailure,
   });
   const entryUpdateMutation = trpc.capitalguard.trader.updatePendingUserTradeEntry.useMutation({
-    onSuccess: async (result) => {
-      setCloseNotice(`تم تحديث دخول ${result.public_ref} إلى ${result.entry}${result.replayed ? " (إعادة آمنة)" : ""}. لا يزال السجل غير مفعّل حتى يتحقق شرط السوق.`);
-      setEntryUpdateReview(null);
-      await refreshCoreReads();
-    },
-    onError: () => setCloseNotice("تعذر تعديل الدخول. لم يُعدّل Core أي سجل مفعّل أو طرفي؛ تحقق من السعر والحالة ثم أعد المحاولة."),
+    onSuccess: (result) => { setPendingEntryValue(""); return reportReceipt({ref: result.public_ref,
+      message: `تم تحديث دخول ${result.public_ref} إلى ${result.entry}${replayLabel(result.replayed)}. السجل لا يزال غير مفعّل وفق الإيصال.`}); },
+    onError: reportFailure,
   });
-
-  // A single record can expose several writes; keep them locked through the
-  // active mutation and its awaited read refresh so stale controls cannot queue another write.
   const managementPending = closeMutation.isPending || cancelMutation.isPending || partialCloseMutation.isPending
     || breakevenMutation.isPending || entryUpdateMutation.isPending;
-
   const selectRecommendation = (publicRef: string) => {
     navigate(withWorkspaceQuery(location, search, window.location.hash, { ref: publicRef || null }));
   };
   useEffect(() => {
-    submittedPartialCloseKey.current = null;
-    setTerminalReceipt(null);
-    setCloseIdempotencyKey(null); setPartialCloseIdempotencyKey(null); setBreakevenIdempotencyKey(null); setEntryUpdateReview(null); setCancelIdempotencyKey(null); setPartialClosePercent(""); setPendingEntryValue(""); setCloseNotice(null);
+    setPartialClosePercent(""); setPendingEntryValue("");
+    // Retain an uncertain request if the same detail is closed and reopened.
+    setReview(current => current && (sending.current === current.key || (notice?.ref === current.record.public_ref && notice.kind === "uncertain")) ? current : null);
   }, [selectedRef]);
-  const requestClose = () => {
-    if (!selectedRef) return;
-    setCloseIdempotencyKey(closeIdempotencyKey ?? globalThis.crypto.randomUUID());
-    setPartialCloseIdempotencyKey(null); setBreakevenIdempotencyKey(null);
-    setCloseNotice("تأكيد مطلوب: سيطلب النظام سعراً موثوقاً من Core ثم يغلق صفقتك المتتبعة فقط.");
-  };
-  const confirmClose = () => { if (selectedRef && closeIdempotencyKey) closeMutation.mutate({ publicRef: selectedRef, idempotencyKey: closeIdempotencyKey }); };
-  const requestPartialClose = (remainingOpenSizePercent: number) => {
-    const requestedPercent = Number(partialClosePercent);
-    if (!Number.isFinite(requestedPercent) || requestedPercent <= 0 || requestedPercent >= remainingOpenSizePercent) { setCloseNotice(`أدخل نسبة موجبة أقل من المتبقي (${remainingOpenSizePercent}%). الإغلاق الكامل له إجراء منفصل.`); return; }
-    if (!partialCloseIdempotencyKey) submittedPartialCloseKey.current = null;
-    setPartialCloseIdempotencyKey(partialCloseIdempotencyKey ?? globalThis.crypto.randomUUID());
-    setCloseIdempotencyKey(null); setBreakevenIdempotencyKey(null);
-    setCloseNotice(`تأكيد مطلوب: سيغلق Core نسبة ${requestedPercent}% فقط من الكمية الأصلية، باستخدام سعره الموثوق.`);
-  };
-  const partialCloseFits = (remaining: number) => Number(partialClosePercent) > 0 && Number(partialClosePercent) < remaining;
-  const confirmPartialClose = (remaining: number) => {
-    if (!selectedRef || !partialCloseIdempotencyKey) return;
-    // An already issued command may need a same-key replay of its exact request.
-    if (submittedPartialCloseKey.current !== partialCloseIdempotencyKey && !partialCloseFits(remaining)) return;
-    submittedPartialCloseKey.current = partialCloseIdempotencyKey;
-    partialCloseMutation.mutate({ publicRef: selectedRef, closePercent: Number(partialClosePercent), idempotencyKey: partialCloseIdempotencyKey });
-  };
-  const requestBreakeven = () => {
-    if (!selectedRef) return;
-    setBreakevenIdempotencyKey(breakevenIdempotencyKey ?? globalThis.crypto.randomUUID());
-    setCloseIdempotencyKey(null); setPartialCloseIdempotencyKey(null);
-    setCloseNotice("تأكيد مطلوب: سيستعمل Core سعر الدخول المحفوظ فقط لتحريك وقف هذه الصفقة المفعّلة إلى التعادل.");
-  };
-  const confirmBreakeven = () => { if (selectedRef && breakevenIdempotencyKey) breakevenMutation.mutate({ publicRef: selectedRef, idempotencyKey: breakevenIdempotencyKey }); };
-  const requestPendingEntryUpdate = (currentEntry: number) => {
-    setEntryUpdateReview(null);
-    const nextEntry = Number(pendingEntryValue);
-    if (!Number.isFinite(nextEntry) || nextEntry <= 0) {
-      setCloseNotice("أدخل سعر دخول موجباً قبل طلب التعديل.");
-      return;
+  const requestManagement = (action: TradeAction, item: ManagementRecord, readTime: string) => {
+    if (sending.current || managementPending || detailQuery.isFetching || !allowedTradeActions(item.status).includes(action)) return;
+    if (notice?.ref === item.public_ref && notice.kind === "uncertain") return;
+    const reject = (message: string) => { setReview(null); setNotice({ref: item.public_ref, kind: "input", message}); };
+    let value: number | null = null;
+    const remaining = recordedShare(item.open_size_percent);
+    if (item.status === "ACTIVATED" && remaining === null) { reject("الحجم المتبقي غير متاح. حدّث السجل قبل طلب الإجراء."); return; }
+    if (action === "partial") {
+      value = Number(partialClosePercent);
+      if (!Number.isFinite(value) || value <= 0 || value >= Number(remaining)) {
+        reject(`أدخل نسبة موجبة أقل من المتبقي (${remaining}%). الإغلاق الكامل له إجراء منفصل.`); return;
+      }
     }
-    if (!selectedRef || !Number.isFinite(currentEntry) || currentEntry <= 0) {
-      setCloseNotice("سعر الدخول المسجّل غير متاح. أعد قراءة السجل قبل طلب التعديل.");
-      return;
+    if (action === "entry") {
+      value = Number(pendingEntryValue);
+      if (!Number.isFinite(value) || value <= 0) { reject("أدخل سعر دخول موجباً قبل طلب التعديل."); return; }
+      if (recordedPrice(item.entry) === null) { reject("سعر الدخول المسجّل غير متاح. أعد قراءة السجل قبل طلب التعديل."); return; }
+      if (value === item.entry) { reject("أدخل سعراً مختلفاً عن قيمة الدخول الحالية قبل طلب التعديل."); return; }
     }
-    if (nextEntry === currentEntry) {
-      setCloseNotice("أدخل سعراً مختلفاً عن قيمة الدخول الحالية قبل طلب التعديل.");
-      return;
+    if (action === "breakeven" && (recordedPrice(item.entry) === null || recordedPrice(item.stop_loss) === null)) {
+      reject("سعر الدخول أو الوقف المسجّل غير متاح. أعد قراءة السجل قبل طلب التعادل."); return;
     }
-    submittedEntryReview.current = null;
-    setEntryUpdateReview({publicRef: selectedRef, previousEntry: currentEntry, entry: nextEntry, idempotencyKey: globalThis.crypto.randomUUID()});
-    setCancelIdempotencyKey(null);
-    setCloseNotice(`تأكيد مطلوب: سيعدّل Core دخول السجل غير المفعّل من ${currentEntry} إلى ${nextEntry} بعد التحقق من الوقف والأهداف.`);
+    setNotice(null);
+    setReview({action, record: {...item}, readTime, value, key: globalThis.crypto.randomUUID()});
   };
-  const entryReviewChanged = (currentEntry: number) => entryUpdateReview !== null && (
-    entryUpdateReview.publicRef !== selectedRef ||
-    (submittedEntryReview.current !== entryUpdateReview.idempotencyKey && entryUpdateReview.previousEntry !== currentEntry)
-  );
-  const confirmPendingEntryUpdate = (currentEntry: number) => {
-    if (!entryUpdateReview || entryReviewChanged(currentEntry) || managementPending) return;
-    const {publicRef, entry, idempotencyKey} = entryUpdateReview;
-    submittedEntryReview.current = idempotencyKey;
-    entryUpdateMutation.mutate({publicRef, entry, idempotencyKey});
+  const confirmManagement = (item: ManagementRecord) => {
+    if (!review || review.record.public_ref !== item.public_ref || item.public_ref !== selectedRef || sending.current || managementPending || detailQuery.isFetching || !allowedTradeActions(item.status).includes(review.action)) return;
+    const retry = notice?.ref === item.public_ref && notice.kind === "uncertain";
+    if (!retry && !reviewMatches(item, review)) return;
+    const input = {publicRef: review.record.public_ref, idempotencyKey: review.key};
+    sending.current = review.key;
+    switch (review.action) {
+      case "partial": partialCloseMutation.mutate({...input, closePercent: review.value!}); break;
+      case "breakeven": breakevenMutation.mutate(input); break;
+      case "close": closeMutation.mutate(input); break;
+      case "entry": entryUpdateMutation.mutate({...input, entry: review.value!}); break;
+      case "cancel": cancelMutation.mutate(input); break;
+    }
   };
-  const requestCancelPending = () => {
-    if (!selectedRef) return;
-    setCancelIdempotencyKey(cancelIdempotencyKey ?? globalThis.crypto.randomUUID());
-    setEntryUpdateReview(null);
-    setCloseNotice("تأكيد مطلوب: سيُلغي Core التتبع المعلق فقط من دون سعر خروج أو PnL.");
-  };
-  const confirmCancelPending = () => { if (selectedRef && cancelIdempotencyKey) cancelMutation.mutate({ publicRef: selectedRef, idempotencyKey: cancelIdempotencyKey }); };
+  const managementHeading = useRef<HTMLHeadingElement>(null);
   const data = query.isError || query.fetchStatus === "paused" ? undefined : query.data;
   const rows = data?.items ?? [];
   const statusCounts = rows.reduce<Record<string, number>>((counts, row) => ({ ...counts, [row.status]: (counts[row.status] ?? 0) + 1 }), {});
@@ -212,41 +184,43 @@ export default function Recommendations() {
     const detail = response && "item" in response && response.item.public_ref === ref ? response : null;
     const failed = detailQuery.isError || !detail;
     const onClose = () => selectRecommendation("");
+    const matchingNotice = notice?.ref === ref ? notice : null;
+    const previousCommandResult = matchingNotice && matchingNotice.kind !== "input" ? <div className="mt-3"><TradeManagementFeedback notice={matchingNotice}/></div> : null;
     if (detailQuery.isLoading || (failed && detailQuery.isFetching)) {
       return <TradeDetailSheet key={ref} reference={ref} onClose={onClose}>
+        {previousCommandResult}
         <WorkspaceReadState className="mt-4" state="loading" message="جارٍ تحميل تفاصيل السجل المطلوب…" />
       </TradeDetailSheet>;
     }
     if (detailQuery.isError || !detail) {
       return <TradeDetailSheet key={ref} reference={ref} onClose={onClose}>
+        {previousCommandResult}
         <WorkspaceReadState className="mt-4" state="failure" message="تعذر فتح هذه التوصية." onRetry={() => { void detailQuery.refetch({ cancelRefetch: false }); }} />
       </TradeDetailSheet>;
     }
     const item = detail.item;
-    const entryNeedsNewReview = entryReviewChanged(item.entry);
-    const remainingOpenSizePercent = typeof item.open_size_percent === "number" ? item.open_size_percent : NaN;
-    const partialAvailable = Number.isFinite(remainingOpenSizePercent) && remainingOpenSizePercent > 0 && remainingOpenSizePercent <= 100;
-    const firstPartialNoLongerFits = partialCloseIdempotencyKey !== null &&
-      submittedPartialCloseKey.current !== partialCloseIdempotencyKey && !partialCloseFits(remainingOpenSizePercent);
+    const matchingReview = review?.record.public_ref === ref ? review : null;
+    const changed = matchingReview !== null && !reviewMatches(item, matchingReview);
+    const canRetry = matchingNotice?.kind === "uncertain" && matchingReview !== null && allowedTradeActions(item.status).includes(matchingReview.action);
     const timeline = Array.isArray(item.timeline) ? item.timeline.filter(event => typeof event?.event_type === "string" && event.event_type.trim().length > 0) : null;
     const chart = item.chart && Array.isArray(item.chart.levels) && Array.isArray(item.chart.events) ? item.chart : null;
     return <TradeDetailSheet key={ref} reference={ref} onClose={onClose}>
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
         <p>{detailQuery.isFetching ? "جارٍ تحديث السجل. المعروض من القراءة السابقة." : "وقت قراءة السجل من Core:"} <bdi dir="ltr">{formatReadTime(detail.as_of)}</bdi></p>
-        <button type="button" disabled={detailQuery.isFetching || managementPending} onClick={() => { void detailQuery.refetch({ cancelRefetch: false }); }} className="min-h-10 rounded-lg border border-white/15 px-3 text-cyan-100 hover:bg-cyan-300/10 disabled:opacity-60">تحديث السجل</button>
+        <div className="flex flex-wrap gap-2"><button type="button" disabled={detailQuery.isFetching || managementPending} onClick={() => { void detailQuery.refetch({ cancelRefetch: false }); }} className="min-h-10 rounded-lg border border-white/15 px-3 text-cyan-100 hover:bg-cyan-300/10 disabled:opacity-60">تحديث السجل</button>
+          <button type="button" onClick={() => { managementHeading.current?.focus({preventScroll:true}); managementHeading.current?.scrollIntoView?.({block:"start"}); }} className="min-h-10 rounded-lg border border-cyan-300/30 px-3 text-cyan-100 hover:bg-cyan-300/10">انتقل إلى إدارة التوصية</button></div>
       </div>
       <RecommendationChart key={item.public_ref} asset={item.asset} market={item.market}
         plan={chart ?? recordedChartPlan({ ...item, timeline: timeline ?? [] })} allowMarket={chart !== null}
         trade={{ stateLabel: traderStatusLabel(item.status), remainingLabel: tradeRemainingLabel(item),
           protectionLabel: protectionLabel(item.protection), source: sourceDisplay(item), timeline }} />
-      {managementPending ? <p role="status" className="mt-4 text-sm text-cyan-100">جارٍ تنفيذ الطلب وتحديث السجل…</p> : null}
-      {terminalReceipt?.publicRef === item.public_ref && terminalReceipt.status === item.status
-        ? <p role="status" className="mt-4 rounded-xl border border-emerald-300/25 bg-emerald-300/5 p-3 text-sm text-emerald-100">{terminalReceipt.message}</p> : null}
-      <fieldset aria-label="إدارة السجل" disabled={managementPending} className="min-w-0 border-0 p-0 [&_button:disabled]:cursor-not-allowed [&_button:disabled]:opacity-55 [&_input:disabled]:opacity-60">
-      {["WATCHLIST", "PENDING_ACTIVATION"].includes(item.status) ? <div className="mt-4 space-y-3 rounded-2xl border border-amber-300/20 bg-amber-300/5 p-4"><div><p className="text-sm font-medium text-amber-100">إدارة سجل غير مفعّل بأمان</p><p className="mt-1 text-xs text-muted-foreground">يمكن تعديل الدخول أو إلغاء التتبع فقط. لا يرسل المتصفح سعراً للإغلاق ولا يلمس Core أي سجل مفعّل أو طرفي.</p></div>{entryNeedsNewReview ? <p role="status" className="text-xs text-amber-100">تغيّر سعر الدخول المسجّل أو لم يعد متاحاً. راجع السعر واطلب التعديل من جديد.</p> : closeNotice ? <p className="text-xs text-cyan-100">{closeNotice}</p> : null}<div className="rounded-xl border border-cyan-300/20 bg-cyan-300/5 p-3"><p className="text-xs font-medium text-cyan-100">تعديل سعر الدخول</p><p className="mt-1 text-[11px] text-muted-foreground">أدخل قيمة جديدة موجبة. التحقق النهائي من الوقف والأهداف والاتجاه يتم داخل Core.</p><label className="mt-3 block text-xs text-muted-foreground" htmlFor="pending-entry-price">سعر الدخول الجديد</label><input id="pending-entry-price" aria-label="سعر الدخول الجديد" inputMode="decimal" type="number" min="0.00000001" step="0.00000001" value={pendingEntryValue} onChange={(event) => { setPendingEntryValue(event.target.value); if (entryUpdateReview) setCloseNotice(null); setEntryUpdateReview(null); }} className="mt-1 w-full rounded-xl border border-white/15 bg-slate-950 px-3 py-2 text-sm outline-none ring-cyan-300/50 focus:ring-2" placeholder={`الحالي: ${item.entry}`} />{!entryUpdateReview || entryNeedsNewReview ? <button type="button" onClick={() => requestPendingEntryUpdate(item.entry)} className="mt-3 rounded-xl border border-cyan-300/35 px-3 py-2 text-xs font-medium text-cyan-100 hover:bg-cyan-300/10">طلب تعديل الدخول</button> : <div className="mt-3 flex flex-wrap gap-2"><button type="button" disabled={entryUpdateMutation.isPending} onClick={() => confirmPendingEntryUpdate(item.entry)} className="inline-flex items-center gap-2 rounded-xl bg-cyan-300 px-3 py-2 text-xs font-semibold text-slate-950 disabled:opacity-60">{entryUpdateMutation.isPending ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : null}تأكيد تعديل الدخول</button><button type="button" disabled={entryUpdateMutation.isPending} onClick={() => { setEntryUpdateReview(null); setCloseNotice(null); }} className="rounded-xl border border-white/15 px-3 py-2 text-xs text-muted-foreground">إلغاء</button></div>}</div><div><p className="text-sm font-medium text-amber-100">إلغاء تتبع معلق آمن</p><p className="mt-1 text-xs text-muted-foreground">لم تدخل هذه الصفقة السوق بعد. لن يرسل المتصفح سعراً، ولن يسجل Core سعر خروج أو PnL.</p>{!cancelIdempotencyKey ? <button type="button" onClick={requestCancelPending} className="mt-3 rounded-xl border border-amber-300/35 px-3 py-2 text-xs font-medium text-amber-100 hover:bg-amber-300/10">طلب إلغاء التتبع</button> : <div className="mt-3 flex flex-wrap gap-2"><button type="button" disabled={cancelMutation.isPending} onClick={confirmCancelPending} className="inline-flex items-center gap-2 rounded-xl bg-amber-300 px-3 py-2 text-xs font-semibold text-slate-950 disabled:opacity-60">{cancelMutation.isPending ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : null}تأكيد الإلغاء</button><button type="button" disabled={cancelMutation.isPending} onClick={() => { setCancelIdempotencyKey(null); setCloseNotice(null); }} className="rounded-xl border border-white/15 px-3 py-2 text-xs text-muted-foreground">رجوع</button></div>}</div></div> : null}
-      {item.status === "ACTIVATED" ? <div className="mt-4 space-y-3 rounded-2xl border border-amber-300/20 bg-amber-300/5 p-4"><div><p className="text-sm font-medium text-amber-100">إدارة صفقة مفعّلة بأمان</p><p className="mt-1 text-xs text-muted-foreground">لا يرسل المتصفح سعراً أو وقفاً. Core يفرض الملكية والحالة وسعر الدخول للتعادل.</p></div>{closeNotice && !firstPartialNoLongerFits ? <p className="text-xs text-cyan-100">{closeNotice}</p> : null}<div className="rounded-xl border border-emerald-300/20 bg-emerald-300/5 p-3"><p className="text-xs font-medium text-emerald-100">تحريك الوقف إلى التعادل</p><p className="mt-1 text-[11px] text-muted-foreground">سيستعمل Core سعر الدخول المحفوظ فقط، ويرفض أي تغيير يضعف وقفاً محمياً بالفعل.</p>{!breakevenIdempotencyKey ? <button type="button" onClick={requestBreakeven} className="mt-3 rounded-xl border border-emerald-300/35 px-3 py-2 text-xs font-medium text-emerald-100 hover:bg-emerald-300/10">طلب تحريك الوقف إلى التعادل</button> : <div className="mt-3 flex flex-wrap gap-2"><button type="button" disabled={breakevenMutation.isPending} onClick={confirmBreakeven} className="inline-flex items-center gap-2 rounded-xl bg-emerald-300 px-3 py-2 text-xs font-semibold text-slate-950 disabled:opacity-60">{breakevenMutation.isPending ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : null}تأكيد التحريك إلى التعادل</button><button type="button" disabled={breakevenMutation.isPending} onClick={() => { setBreakevenIdempotencyKey(null); setCloseNotice(null); }} className="rounded-xl border border-white/15 px-3 py-2 text-xs text-muted-foreground">إلغاء</button></div>}</div>{partialAvailable ? <div className="rounded-xl border border-white/10 bg-black/10 p-3"><p className="text-xs font-medium text-cyan-100">إغلاق جزئي</p><p className="mt-1 text-[11px] text-muted-foreground">أدخل نسبة من الكمية الأصلية، موجبة وأقل من المتبقي ({item.open_size_percent}%). الإغلاق الكامل له إجراء مستقل.</p><label className="mt-3 block text-xs text-muted-foreground" htmlFor="partial-close-percent">نسبة الإغلاق الجزئي</label><input id="partial-close-percent" aria-label="نسبة الإغلاق الجزئي" inputMode="decimal" type="number" min="0.01" max={Math.max(0, remainingOpenSizePercent - 0.01)} step="0.01" value={partialClosePercent} onChange={(event) => { setPartialClosePercent(event.target.value); setPartialCloseIdempotencyKey(null); }} className="mt-1 w-full rounded-xl border border-white/15 bg-slate-950 px-3 py-2 text-sm outline-none ring-cyan-300/50 focus:ring-2" placeholder="مثال: 25" />{!partialCloseIdempotencyKey ? <button type="button" onClick={() => requestPartialClose(remainingOpenSizePercent)} className="mt-3 rounded-xl border border-cyan-300/35 px-3 py-2 text-xs font-medium text-cyan-100 hover:bg-cyan-300/10">طلب إغلاق جزئي</button> : <div className="mt-3 flex flex-wrap gap-2"><button type="button" disabled={partialCloseMutation.isPending || firstPartialNoLongerFits} onClick={() => confirmPartialClose(remainingOpenSizePercent)} className="inline-flex items-center gap-2 rounded-xl bg-cyan-300 px-3 py-2 text-xs font-semibold text-slate-950 disabled:opacity-60">{partialCloseMutation.isPending ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : null}تأكيد الإغلاق الجزئي</button><button type="button" disabled={partialCloseMutation.isPending} onClick={() => { setPartialCloseIdempotencyKey(null); setCloseNotice(null); }} className="rounded-xl border border-white/15 px-3 py-2 text-xs text-muted-foreground">إلغاء</button></div>}{firstPartialNoLongerFits ? <p role="status" className="mt-2 text-xs text-amber-100">تغيّر الحجم المتبقي. راجع النسبة واطلب تأكيداً جديداً.</p> : null}</div> : <p className="rounded-xl border border-amber-300/20 p-3 text-xs text-amber-100">لا تتوفر قيمة الحجم المتبقي من Core حالياً؛ أعد تحديث القراءة قبل طلب إغلاق جزئي.</p>}{!closeIdempotencyKey ? <button type="button" onClick={requestClose} className="rounded-xl border border-amber-300/35 px-3 py-2 text-xs font-medium text-amber-100 hover:bg-amber-300/10">طلب إغلاق يدوي كامل</button> : <div className="flex flex-wrap gap-2"><button type="button" disabled={closeMutation.isPending} onClick={confirmClose} className="inline-flex items-center gap-2 rounded-xl bg-amber-300 px-3 py-2 text-xs font-semibold text-slate-950 disabled:opacity-60">{closeMutation.isPending ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : null}تأكيد الإغلاق الكامل</button><button type="button" disabled={closeMutation.isPending} onClick={() => { setCloseIdempotencyKey(null); setCloseNotice(null); }} className="rounded-xl border border-white/15 px-3 py-2 text-xs text-muted-foreground">إلغاء</button></div>}</div> : null}
-      </fieldset>
-      {!['WATCHLIST', 'PENDING_ACTIVATION', 'ACTIVATED'].includes(item.status) ? <p className="mt-4 text-xs text-emerald-200">هذا السجل طرفي بالفعل؛ لا يظهر أمر إغلاق أو إلغاء مكرر.</p> : null}<p className="mt-4 text-xs text-muted-foreground">الواجهة تفرّق بين إلغاء سجل لم يدخل السوق وإجراءات السجل المفعّل؛ لا يوجد تنفيذ سوقي أو تعديل تلقائي.</p></TradeDetailSheet>;
+      <TradeManagement item={item} stateLabel={traderStatusLabel(item.status)} readTime={formatReadTime(detail.as_of)} pending={managementPending}
+        refreshing={detailQuery.isFetching} review={matchingReview} reviewStateLabel={matchingReview ? traderStatusLabel(matchingReview.record.status) : ""}
+        headingRef={managementHeading} notice={matchingNotice} changed={changed} retry={canRetry} partialPercent={partialClosePercent} entry={pendingEntryValue}
+        setPartialPercent={value => { setPartialClosePercent(value); if (matchingReview?.action === "partial") setReview(null); }}
+        setEntry={value => { setPendingEntryValue(value); if (matchingReview?.action === "entry") setReview(null); }}
+        onRequest={action => requestManagement(action, item, formatReadTime(detail.as_of))} onConfirm={() => confirmManagement(item)} onBack={() => setReview(null)}/>
+    </TradeDetailSheet>;
   }
 }
 
