@@ -13,12 +13,13 @@ import asyncio
 import html
 import re
 import time
+from functools import wraps
 from urllib.parse import urlparse
 
 from telegram import ReplyParameters, Update, WebAppInfo, KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove, InlineKeyboardMarkup, InlineKeyboardButton, InputFile
 from telegram.ext import Application, ContextTypes, CommandHandler, MessageHandler, filters, CallbackQueryHandler
 
-from capitalguard.infrastructure.db.uow import uow_transaction
+from capitalguard.infrastructure.db.uow import independent_read_session, uow_transaction
 from .helpers import get_service
 from .handler_flow import EventsRouteStage, set_events_route_stage
 from .keyboards import VISUAL_CREATOR_ENTRY_TEXT
@@ -27,13 +28,14 @@ from .auth import require_active_user, require_analyst_user
 from .privacy_notice import before_start_storage, privacy_cmd, send_privacy_notice
 from . import role_menu
 from capitalguard.application.services.trade_service import TradeService
-from capitalguard.application.services.plan_source_access import authorize_plan_source
+from capitalguard.application.services.plan_source_access import authorize_plan_source, carries_plan
+from capitalguard.domain.native_spot_paper import is_native_spot_paper_revision
 from capitalguard.application.services.scalar_source_access import authorize_scalar_source
 from capitalguard.application.services.audit_service import AuditService
 from capitalguard.application.services.analyst_discovery_service import AnalystDiscoveryService
 from capitalguard.application.services.analyst_profile_service import AnalystProfileService
 from capitalguard.application.services.analyst_comparison_service import AnalystComparisonService
-from capitalguard.infrastructure.db.repository import ChannelRepository, UserRepository
+from capitalguard.infrastructure.db.repository import ChannelRepository, RecommendationRepository, UserRepository
 from capitalguard.infrastructure.db.models import UserType
 from capitalguard.config import settings
 
@@ -294,9 +296,56 @@ async def _start_linked_plan_monitor(update, context, db_session, token):
                                               else _PLAN_TRACK_UNAVAILABLE)
 
 
+_CHANNEL_ANALYSIS = re.compile(r"analysis_(post|plan)_([1-9][0-9]{0,17})")
+_CHANNEL_ANALYSIS_DENIED = "لا يمكن فتح تحليل التوصية. افتح الرابط من محادثتك الخاصة بحساب تيليجرام موثّق ومخوّل لهذه القناة."
+
+
+async def _open_channel_analysis(update, context, token):
+    from .ui_texts import build_channel_analysis_text
+    from capitalguard.infrastructure.notify.telegram import TelegramNotifier
+
+    message = getattr(update, 'effective_message', None)
+    if message is None:
+        return
+    actor = role_menu.private_user(update)
+    match = _CHANNEL_ANALYSIS.fullmatch(token)
+    if not match or actor is None or type(actor.id) is not int or actor.id <= 0:
+        await message.reply_text(_CHANNEL_ANALYSIS_DENIED)
+        return
+
+    family, delivery = match.groups()
+    authorize = authorize_plan_source if family == 'plan' else authorize_scalar_source
+    text = None
+    try:
+        # This branch precedes regular /start registration and never commits.
+        with independent_read_session() as session:
+            account = UserRepository(session).find_by_telegram_id(actor.id)
+            if account and account.is_active and account.telegram_user_id == actor.id:
+                grant = await authorize(session, context.bot, actor_telegram_id=actor.id, delivery_id=int(delivery))
+                if grant and grant.actor_telegram_id == actor.id and grant.source.delivery_id == int(delivery):
+                    session.refresh(account, attribute_names=['is_active', 'telegram_user_id'])
+                    repo = RecommendationRepository()
+                    row = (repo.get(session, grant.source.recommendation_id)
+                           if account.is_active and account.telegram_user_id == actor.id else None)
+                    if (row is not None and row.id == grant.source.recommendation_id and not row.is_shadow
+                            and carries_plan(row) == (family == 'plan')
+                            and not is_native_spot_paper_revision(row.native_acceptance_revision)):
+                        rec = repo._to_entity(row)
+                        if rec is not None:
+                            notifier = getattr(context, 'bot_data', {}).get('services', {}).get('notifier')
+                            quote = notifier.observed_trade_card_quote(rec, channel_refresh=True) if isinstance(notifier, TelegramNotifier) else None
+                            text = build_channel_analysis_text(rec, observed_quote=quote)
+    except Exception as exc:
+        log.warning("Channel recommendation analysis unavailable: %s", type(exc).__name__)
+    if text is None:
+        await message.reply_text(_CHANNEL_ANALYSIS_DENIED)
+    else:
+        await message.reply_html(text)
+
+
 @before_start_storage
 @uow_transaction
-async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, **kwargs):
+async def _standard_start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, **kwargs):
     """
     The Gatekeeper:
     1. Registers after the outer privacy notice when the release flag is on.
@@ -1036,6 +1085,14 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as exc:
         log.error('Private ledger export failed: error_type=%s', type(exc).__name__)
         await update.message.reply_text('تعذر إعداد التصدير. أعد المحاولة لاحقًا.')
+
+
+@wraps(_standard_start_cmd)
+async def start_cmd(update, context, *args, **kwargs):
+    tokens = getattr(context, 'args', None) or ()
+    if tokens and tokens[0].startswith('analysis_'):
+        return await _open_channel_analysis(update, context, tokens[0] if len(tokens) == 1 else '')
+    return await _standard_start_cmd(update, context, *args, **kwargs)
 
 
 def register_commands(app: Application):
