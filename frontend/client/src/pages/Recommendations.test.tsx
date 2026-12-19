@@ -79,6 +79,8 @@ describe("UserTrade close surface", () => {
 
   it("describes the loaded window without changing its count or treating a local miss as an account-wide empty", () => {
     const { rerender } = render(<Recommendations/>);
+    expect(screen.getByText("وقت القراءة:")).toBeTruthy();
+    expect(screen.queryByText(/\bCore\b/)).toBeNull();
     const heading = screen.getByText("السجلات المعروضة هنا");
     expect(heading.nextElementSibling?.textContent).toBe("1");
     expect(screen.queryByText("كل السجلات")).toBeNull();
@@ -110,14 +112,16 @@ describe("UserTrade close surface", () => {
     const search = screen.getByRole("textbox", {name:"بحث"}) as HTMLInputElement;
     fireEvent.change(search, {target:{value:"BTCUSDT"}});
     fireEvent.click(screen.getByRole("tab", {name:"مغلقة"}));
-    expect(screen.getByText(closed.display_ref)).toBeTruthy();
+    expect(screen.getAllByRole("article")).toHaveLength(1);
+    expect(within(screen.getByRole("article")).getByText("CLOSED")).toBeTruthy();
     expect(screen.queryByText(cancelled.display_ref)).toBeNull();
     fireEvent.click(screen.getByRole("tab", {name:"ملغاة"}));
     expect(search.value).toBe("BTCUSDT");
-    expect(screen.getByText(cancelled.display_ref)).toBeTruthy();
+    expect(screen.getAllByRole("article")).toHaveLength(1);
+    expect(within(screen.getByRole("article")).getByText("CANCELLED")).toBeTruthy();
     expect(screen.queryByText(closed.display_ref)).toBeNull();
     expect(screen.queryByText(other.display_ref)).toBeNull();
-    fireEvent.click(screen.getByRole("button", {name:"عرض التفاصيل"}));
+    fireEvent.click(screen.getByRole("button", {name:"فتح التحليل"}));
     expect(detailRead).toHaveBeenLastCalledWith({publicRef:cancelled.public_ref},{enabled:true});
     const detail = within(screen.getByRole("region", {name:"تفاصيل الصفقة والمتابعة"}));
     expect(detail.getByText(/سجل طرفي/)).toBeTruthy();
@@ -138,13 +142,11 @@ describe("UserTrade close surface", () => {
     render(<Recommendations/>);
     const [btc,eth,sol] = screen.getAllByRole("article").map(card => within(card));
     expect(btc.getByText("شراء · توصية متتبعة")).toBeTruthy();
-    expect(btc.getByText("SRC-123")).toBeTruthy();
+    expect(btc.queryByText("SRC-123")).toBeNull();
     expect(btc.getByText("سعر الدخول").nextSibling?.textContent).toBe("غير متاح");
     expect(btc.getByText("وقف الخسارة").nextSibling?.textContent).toBe("غير متاح");
     expect(btc.getByText("لا أهداف مسجلة")).toBeTruthy();
-    expect(btc.getByText("سجل الأحداث")).toBeTruthy();
-    expect(btc.getByText("نقل الوقف إلى التعادل").nextSibling?.textContent).toBe("غير متاح");
-    expect(btc.getByText("حدث مسجّل في سجل الصفقة")).toBeTruthy();
+    expect(btc.queryByText(/سجل الأحداث|مرحلة المتابعة المسجّلة|نقل الوقف إلى التعادل|حدث مسجّل في سجل الصفقة/)).toBeNull();
     expect(eth.getByText("بيع · سجل متداول مباشر")).toBeTruthy();
     expect(eth.getByText("سعر الدخول").nextSibling?.textContent).toBe("70000");
     expect(eth.getByText("الأهداف المسجلة: 1")).toBeTruthy();
@@ -173,7 +175,7 @@ describe("UserTrade close surface", () => {
     render(<Recommendations/>);
     const card = within(screen.getByRole("article"));
     expect(card.getByText(`شراء · ${label}`)).toBeTruthy();
-    fireEvent.click(card.getByRole("button", {name:"عرض التفاصيل"}));
+    fireEvent.click(card.getByRole("button", {name:"فتح التحليل"}));
     const detail = within(screen.getByRole("region", {name:"تفاصيل الصفقة والمتابعة"}));
     expect(detail.getByText(label)).toBeTruthy();
     if (label === "المصدر غير معروف") {
@@ -181,7 +183,7 @@ describe("UserTrade close surface", () => {
       expect(detail.queryByText(/سجل متداول مباشر|توصية متتبعة|FUTURE_SOURCE/)).toBeNull();
     }
     if (source && "public_ref" in source) {
-      expect(card.getByText("SRC-123")).toBeTruthy();
+      expect(card.queryByText("SRC-123")).toBeNull();
       expect(detail.getByText("SRC-123")).toBeTruthy();
     }
     expect(detailRead).toHaveBeenLastCalledWith({publicRef:item.public_ref},{enabled:true});
@@ -215,7 +217,7 @@ describe("UserTrade close surface", () => {
       ]
     } } };
     render(<Recommendations />);
-    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    fireEvent.click(screen.getByText("فتح التحليل"));
     const sheet = within(screen.getByRole("region", {name:"تفاصيل الصفقة والمتابعة"}));
     const chart = within(sheet.getByRole("region", {name:"رسم التوصية"}));
     expect(chart.getByText("وقف الخسارة الحالي").nextSibling?.textContent).toBe("69000");
@@ -239,7 +241,7 @@ describe("UserTrade close surface", () => {
     detailState = { ...detailState, data: { ...(detailState.data as object), item: { ...activeItem, chart: exampleChartPlan } } };
     render(<Recommendations />);
     expect(marketRead).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    fireEvent.click(screen.getByText("فتح التحليل"));
     const chart = within(screen.getByRole("region", {name: "رسم التوصية"}));
     expect(marketRead).toHaveBeenCalledWith({asset:"BTCUSDT", market:"Futures"}, expect.objectContaining({enabled:true}));
     expect(chart.getByText("100")).toBeTruthy();
@@ -292,7 +294,7 @@ describe("UserTrade close surface", () => {
     detailState = { ...detailState, data: { ...(detailState.data as object), item: { ...activeItem, targets: [{ price: "76543.001" }] } } };
     render(<Recommendations />);
     expect(screen.queryByRole("region", {name:"رسم التوصية"})).toBeNull();
-    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    fireEvent.click(screen.getByText("فتح التحليل"));
     const chart = within(screen.getByRole("region", {name:"رسم التوصية"}));
     expect(chart.getByText("76543.001").closest("li")?.textContent).toContain("الهدف 1");
   });
@@ -301,7 +303,7 @@ describe("UserTrade close surface", () => {
     const refetch = vi.fn();
     detailState = { isLoading: false, isError: true, refetch };
     render(<Recommendations />);
-    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    fireEvent.click(screen.getByText("فتح التحليل"));
     const sheet = within(screen.getByRole("region", {name:"تفاصيل الصفقة والمتابعة"}));
     expect(sheet.queryByRole("region", {name:"رسم التوصية"})).toBeNull();
     expect(sheet.getByRole("alert").textContent).toBe("تعذر فتح هذه التوصية.");
@@ -319,7 +321,7 @@ describe("UserTrade close surface", () => {
   ] as const)("locks management while another request is pending for %s", (status, action, pending) => {
     detailState = { ...detailState, data: { ...(detailState.data as object), item: { ...activeItem, status } } };
     const {rerender} = render(<Recommendations />);
-    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    fireEvent.click(screen.getByText("فتح التحليل"));
     const controls = screen.getByRole("group", {name:"إدارة السجل"});
     pendingAction = pending;
     rerender(<Recommendations />);
@@ -338,7 +340,7 @@ describe("UserTrade close surface", () => {
 
   it("requires explicit confirmation before close and sends only public_ref with an idempotency key", () => {
     render(<Recommendations />);
-    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    fireEvent.click(screen.getByText("فتح التحليل"));
     expect(screen.getByText("طلب إغلاق يدوي كامل")).toBeTruthy();
     expect(mutate).not.toHaveBeenCalled();
 
@@ -357,7 +359,7 @@ describe("UserTrade close surface", () => {
     };
     showRecord(from);
     const view = render(<Recommendations/>);
-    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    fireEvent.click(screen.getByText("فتح التحليل"));
     fireEvent.click(screen.getByRole("button",{name:before}));
     fireEvent.click(screen.getByRole("button",{name:confirm}));
     const action = kind === "closed" ? mutate : cancelMutate;
@@ -375,7 +377,7 @@ describe("UserTrade close surface", () => {
     recommendationState = {...recommendationState,data:{items:[activeItem,nextRow]}};
     view.rerender(<Recommendations/>);
     fireEvent.click(screen.getByRole("button",{name:"إغلاق التفاصيل"}));
-    fireEvent.click(screen.getAllByText("عرض التفاصيل")[1]);
+    fireEvent.click(screen.getAllByText("فتح التحليل")[1]);
     await act(async () => {showRecord(to,otherRef); await onSuccess(result);});
     expect(screen.queryByText(receipt)).toBeNull();
     expect(action).toHaveBeenCalledTimes(1);
@@ -384,7 +386,7 @@ describe("UserTrade close surface", () => {
   it("does not offer a duplicate close action for a Core-closed record", () => {
     detailState = { ...detailState, data: { ...(detailState.data as object), item: { ...activeItem, status: "CLOSED" } } };
     render(<Recommendations />);
-    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    fireEvent.click(screen.getByText("فتح التحليل"));
     expect(screen.queryByText("طلب إغلاق يدوي كامل")).toBeNull();
     expect(screen.getByText("هذا السجل طرفي بالفعل؛ لا يظهر أمر إغلاق أو إلغاء مكرر.")).toBeTruthy();
   });
@@ -392,7 +394,7 @@ describe("UserTrade close surface", () => {
   it.each(["WATCHLIST", "PENDING_ACTIVATION"])("confirms only the latest requested management action for %s", (status) => {
     detailState = {...detailState, data: {...(detailState.data as object), item: {...activeItem, status}}};
     render(<Recommendations />);
-    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    fireEvent.click(screen.getByText("فتح التحليل"));
     const controls = within(screen.getByRole("group", {name:"إدارة السجل"}));
     const entry = controls.getByRole("spinbutton", {name:"سعر الدخول الجديد"}) as HTMLInputElement;
     const button = (name: string) => controls.getByRole("button", {name});
@@ -414,7 +416,7 @@ describe("UserTrade close surface", () => {
     detailState = { ...detailState, data: { ...(detailState.data as object), item: { ...activeItem, status: "WATCHLIST" } } };
     Object.defineProperty(globalThis, "crypto", { configurable: true, value: { randomUUID: () => "cancel-command-key-0001" } });
     render(<Recommendations />);
-    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    fireEvent.click(screen.getByText("فتح التحليل"));
     expect(screen.getByText("طلب إلغاء التتبع")).toBeTruthy();
     expect(within(screen.getByRole("region",{name:"إدارة التوصية"})).getByText("لا مركز مفتوح")).toBeTruthy();
     expect(screen.queryByText("طلب إغلاق يدوي كامل")).toBeNull();
@@ -427,7 +429,7 @@ describe("UserTrade close surface", () => {
     detailState = { ...detailState, data: { ...(detailState.data as object), item: { ...activeItem, status: "WATCHLIST" } } };
     Object.defineProperty(globalThis, "crypto", { configurable: true, value: { randomUUID: () => "entry-update-key-0001" } });
     render(<Recommendations />);
-    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    fireEvent.click(screen.getByText("فتح التحليل"));
     fireEvent.change(screen.getByLabelText("سعر الدخول الجديد"), { target: { value: "70125" } });
     fireEvent.click(screen.getByText("طلب تعديل الدخول"));
     expect(entryUpdateMutate).not.toHaveBeenCalled();
@@ -441,7 +443,7 @@ describe("UserTrade close surface", () => {
     const newKey = vi.fn().mockReturnValueOnce("entry-first-key-0001").mockReturnValueOnce("entry-review-key-0002");
     Object.defineProperty(globalThis,"crypto",{configurable:true,value:{randomUUID:newKey}});
     const view = render(<Recommendations />);
-    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    fireEvent.click(screen.getByText("فتح التحليل"));
     const field = screen.getByLabelText("سعر الدخول الجديد") as HTMLInputElement;
     fireEvent.change(field,{target:{value:"70125"}});
     fireEvent.click(screen.getByText("طلب تعديل الدخول"));
@@ -464,7 +466,7 @@ describe("UserTrade close surface", () => {
     const next = {...activeItem,status:"PENDING_ACTIVATION"};
     detailState = {...detailState,data:{item:next}};
     const view = render(<Recommendations />);
-    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    fireEvent.click(screen.getByText("فتح التحليل"));
     fireEvent.change(screen.getByLabelText("سعر الدخول الجديد"),{target:{value:"70125"}});
     fireEvent.click(screen.getByRole("button", {name:"طلب تعديل الدخول"}));
     fireEvent.click(screen.getByRole("button", {name:"تأكيد تعديل الدخول"}));
@@ -479,7 +481,7 @@ describe("UserTrade close surface", () => {
   it("rejects an unchanged or non-positive pending entry in the client before an action is requested", () => {
     detailState = { ...detailState, data: { ...(detailState.data as object), item: { ...activeItem, status: "PENDING_ACTIVATION" } } };
     render(<Recommendations />);
-    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    fireEvent.click(screen.getByText("فتح التحليل"));
     fireEvent.click(screen.getByText("طلب تعديل الدخول"));
     expect(screen.getByText("أدخل سعر دخول موجباً قبل طلب التعديل.")).toBeTruthy();
     fireEvent.change(screen.getByLabelText("سعر الدخول الجديد"), { target: { value: "70000" } });
@@ -491,7 +493,7 @@ describe("UserTrade close surface", () => {
   it("requires an in-range percentage and explicit confirmation before partial close", () => {
     Object.defineProperty(globalThis, "crypto", { configurable: true, value: { randomUUID: () => "partial-command-key-001" } });
     render(<Recommendations />);
-    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    fireEvent.click(screen.getByText("فتح التحليل"));
     fireEvent.change(screen.getByLabelText("نسبة الإغلاق الجزئي"), { target: { value: "25" } });
     fireEvent.click(screen.getByText("طلب إغلاق جزئي"));
     expect(partialMutate).not.toHaveBeenCalled();
@@ -501,7 +503,7 @@ describe("UserTrade close surface", () => {
 
   it("rejects a full or oversized percentage in the client before an action is requested", () => {
     render(<Recommendations />);
-    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    fireEvent.click(screen.getByText("فتح التحليل"));
     fireEvent.change(screen.getByLabelText("نسبة الإغلاق الجزئي"), { target: { value: "100" } });
     fireEvent.click(screen.getByText("طلب إغلاق جزئي"));
     expect(screen.getByText("أدخل نسبة موجبة أقل من المتبقي (100%). الإغلاق الكامل له إجراء منفصل.")).toBeTruthy();
@@ -510,7 +512,7 @@ describe("UserTrade close surface", () => {
 
   it("blocks first partial confirmation when a matching refresh makes its requested size invalid", () => {
     const view = render(<Recommendations />);
-    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    fireEvent.click(screen.getByText("فتح التحليل"));
     const field = screen.getByLabelText("نسبة الإغلاق الجزئي") as HTMLInputElement;
     fireEvent.change(field, {target:{value:"25"}});
     fireEvent.click(screen.getByText("طلب إغلاق جزئي"));
@@ -532,7 +534,7 @@ describe("UserTrade close surface", () => {
 
   it("keeps the exact retry key for an already submitted partial confirmation after size falls", () => {
     const view = render(<Recommendations />);
-    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    fireEvent.click(screen.getByText("فتح التحليل"));
     fireEvent.change(screen.getByLabelText("نسبة الإغلاق الجزئي"), {target:{value:"25"}});
     fireEvent.click(screen.getByText("طلب إغلاق جزئي"));
     fireEvent.click(screen.getByRole("button", {name:"تأكيد الإغلاق الجزئي"}));
@@ -547,7 +549,7 @@ describe("UserTrade close surface", () => {
   it("requires explicit confirmation before moving an activated trade stop to Core-held breakeven", () => {
     Object.defineProperty(globalThis, "crypto", { configurable: true, value: { randomUUID: () => "breakeven-command-01" } });
     render(<Recommendations />);
-    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    fireEvent.click(screen.getByText("فتح التحليل"));
     fireEvent.click(screen.getByText("طلب تحريك الوقف إلى التعادل"));
     expect(breakevenMutate).not.toHaveBeenCalled();
     fireEvent.click(screen.getByText("تأكيد التحريك إلى التعادل"));
@@ -562,7 +564,7 @@ describe("UserTrade close surface", () => {
   ])("shows state, size, effect and irreversibility before each write: $request", ({status,request,confirmation,effect,irreversible,mutation,input,amount}) => {
     detailState={...detailState,data:{as_of:"2026-12-19T02:35:20Z",item:{...activeItem,status,open_size_percent:63.75}}};
     render(<Recommendations/>);
-    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    fireEvent.click(screen.getByText("فتح التحليل"));
     const panel=within(screen.getByRole("region",{name:"إدارة التوصية"}));
     fireEvent.click(screen.getByRole("button",{name:"انتقل إلى إدارة التوصية"}));
     expect(document.activeElement).toBe(panel.getByRole("heading",{name:"إدارة التوصية"}));
@@ -581,7 +583,7 @@ describe("UserTrade close surface", () => {
 
   it("blocks full close when reviewed size changes even if the record is still active", () => {
     const view=render(<Recommendations/>);
-    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    fireEvent.click(screen.getByText("فتح التحليل"));
     fireEvent.click(screen.getByText("طلب إغلاق يدوي كامل"));
     detailState={...detailState,data:{item:{...activeItem,open_size_percent:99}}};
     view.rerender(<Recommendations/>);
@@ -592,7 +594,7 @@ describe("UserTrade close surface", () => {
 
   it("distinguishes Core refusal from a lost response and does not echo raw errors", () => {
     render(<Recommendations/>);
-    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    fireEvent.click(screen.getByText("فتح التحليل"));
     fireEvent.click(screen.getByText("طلب إغلاق يدوي كامل"));
     fireEvent.click(screen.getByText("تأكيد الإغلاق الكامل"));
     fireEvent.click(screen.getByText("تأكيد الإغلاق الكامل"));
@@ -607,7 +609,7 @@ describe("UserTrade close surface", () => {
   it("keeps the Core partial result visible even if refreshing the detail fails", async () => {
     detailState = {...detailState,refetch:vi.fn().mockRejectedValue(new Error("Offline"))};
     const view=render(<Recommendations/>);
-    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    fireEvent.click(screen.getByText("فتح التحليل"));
     fireEvent.change(screen.getByLabelText("نسبة الإغلاق الجزئي"),{target:{value:"25"}});
     fireEvent.click(screen.getByText("طلب إغلاق جزئي"));
     fireEvent.click(screen.getByText("تأكيد الإغلاق الجزئي"));
@@ -629,21 +631,26 @@ describe("UserTrade close surface", () => {
     const cards = screen.getAllByRole("article");
     expect(cards.map(card => within(card).getByRole("heading",{level:2}).textContent)).toEqual(["BTCUSDT","ETHUSDT","SOLUSDT"]);
     const first = within(cards[0]);
-    expect(first.getByText("مرحلة المتابعة المسجّلة")).toBeTruthy();
-    expect(first.getByText("إغلاق جزئي تبعاً للمصدر")).toBeTruthy();
-    expect(first.getByText("2026-12-19 02:35:20 UTC").getAttribute("dir")).toBe("ltr");
+    expect(first.queryByText(/مرحلة المتابعة المسجّلة|إغلاق جزئي تبعاً للمصدر|2026-12-19 02:35:20 UTC|العائد|المخاطرة|USR-000012/)).toBeNull();
     expect(first.getByText("وقف الخسارة").nextElementSibling?.textContent).toBe("69000");
-    expect(first.getByText("المتبقي من الحجم الأصلي").nextElementSibling?.textContent).toBe("63.75%");
+    expect(first.queryByText(/المتبقي/)).toBeNull();
     const targets = within(first.getByRole("list", {name:"الأهداف بالترتيب المسجّل"})).getAllByRole("listitem");
     expect(targets.map(target=>target.firstElementChild?.textContent)).toEqual(["الهدف 1","الهدف 2","الهدف 3"]);
     expect(within(targets[0]).getByText("71500.125")).toBeTruthy();
     expect(within(targets[0]).getByText("36.25%")).toBeTruthy();
     expect(within(targets[1]).getByText("50%")).toBeTruthy();
     expect(within(targets[2]).getByText("الحصة: غير متاحة")).toBeTruthy();
-    expect(first.getByText(/العائد الجزئي أو الكلي: لا ترد القيمة أو أساسها/)).toBeTruthy();
-    expect(within(cards[1]).getByText("المتبقي من الحجم الأصلي").nextElementSibling?.textContent).toBe("لا مركز مفتوح");
-    expect(within(cards[2]).getByText("المتبقي من الحجم الأصلي").nextElementSibling?.textContent).toBe("0%");
+    for (const card of cards) expect(within(card).queryByText(/العائد|المتبقي/)).toBeNull();
     expect(detailRead.mock.calls.every(([,options])=>!options.enabled)).toBe(true);
+    detailState = {...detailState,data:{item:a}};
+    fireEvent.click(first.getByRole("button",{name:"فتح التحليل"}));
+    const detail = within(screen.getByRole("region",{name:"تفاصيل الصفقة والمتابعة"}));
+    const result = within(detail.getByRole("region",{name:"أساس النتيجة"}));
+    expect(result.getByText("الحجم المتبقي").nextElementSibling?.textContent).toBe("63.75%");
+    expect(result.getByText(/العائد الجزئي أو الكلي: لا ترد القيمة أو أساسها/)).toBeTruthy();
+    const timeline = within(detail.getByRole("region",{name:"الخط الزمني لدورة الحياة"}));
+    expect(timeline.getByText("إغلاق جزئي تبعاً للمصدر")).toBeTruthy();
+    expect(timeline.getByText("2026-12-19 02:35:20 UTC").getAttribute("dir")).toBe("ltr");
     for (const action of [mutate,cancelMutate,partialMutate,breakevenMutate,entryUpdateMutate]) expect(action).not.toHaveBeenCalled();
   });
 
@@ -653,11 +660,11 @@ describe("UserTrade close surface", () => {
     detailState = {...detailState,data:{item}};
     render(<Recommendations/>);
     const card = within(screen.getByRole("article"));
-    expect(card.getByText("المتبقي من الحجم الأصلي").nextElementSibling?.textContent).toBe("غير متاح");
+    expect(card.queryByText(/المتبقي/)).toBeNull();
     expect(card.getByText("وقف الخسارة").nextElementSibling?.textContent).toBe("غير متاح");
     expect(card.getByText("لا أهداف مسجلة")).toBeTruthy();
-    expect(card.getByText("لا توجد أحداث مسجلة بعد.")).toBeTruthy();
-    fireEvent.click(card.getByRole("button",{name:"عرض التفاصيل"}));
+    expect(card.queryByText(/أحداث/)).toBeNull();
+    fireEvent.click(card.getByRole("button",{name:"فتح التحليل"}));
     const sheet = within(screen.getByRole("region",{name:"تفاصيل الصفقة والمتابعة"}));
     expect(sheet.getByText("الحجم المتبقي").nextElementSibling?.textContent).toBe("غير متاح");
     expect(sheet.getByText("سجل الأحداث غير متاح في هذه القراءة.")).toBeTruthy();
@@ -673,7 +680,7 @@ describe("UserTrade close surface", () => {
       protection:{mode:"TRAILING",active:true,trailing_value:3,break_even_after_profit_pct:null}};
     detailState = {...detailState,data:{item}};
     render(<Recommendations/>);
-    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    fireEvent.click(screen.getByText("فتح التحليل"));
     const sheet = within(screen.getByRole("region", {name:"تفاصيل الصفقة والمتابعة"}));
     const firstTarget = within(sheet.getByText("الهدف 1").closest("li")!);
     expect(firstTarget.getByText("36.25%")).toBeTruthy();
@@ -706,7 +713,7 @@ describe("UserTrade close surface", () => {
       timeline:["MANUAL_CLOSE","TP2_HIT","SOURCE_TARGETS_UPDATED","SOURCE_SL_UPDATED","TP1_HIT","SL_HIT"].map(event_type=>({event_type,event_timestamp:time}))};
     detailState = {...detailState,data:{item}};
     const view=render(<Recommendations/>);
-    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    fireEvent.click(screen.getByText("فتح التحليل"));
     const sheet = within(screen.getByRole("region", {name:"تفاصيل الصفقة والمتابعة"}));
     expect(within(sheet.getByText("الهدف 1").closest("li")!).getByText("غير متاح")).toBeTruthy();
     expect(within(sheet.getByText("الهدف 2").closest("li")!).getByText("تحقق مسجّل")).toBeTruthy();
@@ -731,7 +738,7 @@ describe("UserTrade close surface", () => {
     fireEvent.click(screen.getByRole("button",{name:"تحديث القائمة"}));
     expect(listRefresh).toHaveBeenCalledWith({cancelRefetch:false});
     expect(detailRefresh).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button",{name:"عرض التفاصيل"}));
+    fireEvent.click(screen.getByRole("button",{name:"فتح التحليل"}));
     const sheet = within(screen.getByRole("region",{name:"تفاصيل الصفقة والمتابعة"}));
     fireEvent.click(sheet.getByRole("button",{name:"تحديث السجل"}));
     expect(detailRefresh).toHaveBeenCalledWith({cancelRefetch:false});
