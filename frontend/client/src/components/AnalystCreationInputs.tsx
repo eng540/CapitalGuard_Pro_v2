@@ -46,17 +46,17 @@ export function draftLevel(reference: number, side: AnalystSide, amount: string,
 export function AnalystCreationTemplate({market, duplicate, apply}: {market:AnalystMarket;duplicate:CreationSeed|null;apply:(seed:CreationSeed)=>void}) {
   const [text,setText] = useState("");
   const [error,setError] = useState(false);
-  return <details className="rounded-xl border border-white/10 p-2 text-sm">
-    <summary className="cursor-pointer text-cyan-200">لصق قالب التوصية</summary>
-    <label htmlFor="cg-creation-template" className="block pt-2">قالب من ثلاثة أسطر للسوق المختار</label>
-    <Textarea id="cg-creation-template" dir="ltr" rows={3} maxLength={1200} placeholder={"ETHUSDT SHORT STOP_MARKET 100\nSTOP 104\nTARGETS 96:50,92:30,88:20"} value={text} onChange={event=>{setText(event.target.value);setError(false);}} />
-    <p className="my-2 text-xs text-muted-foreground">التعبئة تستبدل الأصل والاتجاه ونوع الأمر والدخول والوقف والأهداف فقط. القنوات والملاحظة والرافعة لا تُنسخ. لا تتم المعاينة أو النشر تلقائياً.</p>
+  return <section aria-labelledby="cg-creation-template-title" className="rounded-xl border border-white/10 p-3 text-sm">
+    <h3 id="cg-creation-template-title" className="font-semibold text-cyan-200">لصق قالب التوصية <span className="ms-1 text-xs font-normal text-muted-foreground">اختياري</span></h3>
+    <label htmlFor="cg-creation-template" className="block py-1.5 text-xs">قالب من ثلاثة أسطر للسوق المختار</label>
+    <Textarea id="cg-creation-template" dir="ltr" rows={text ? 3 : 2} maxLength={1200} placeholder={"ETHUSDT SHORT STOP_MARKET 100\nSTOP 104\nTARGETS 96:50,92:30,88:20"} value={text} onChange={event=>{setText(event.target.value);setError(false);}} />
+    <p className="my-2 text-xs text-muted-foreground">تعبئة الحقول تستبدل الأصل والاتجاه ونوع الدخول وسعره والوقف والأهداف في المسودة؛ لا تنسخ القنوات أو الملاحظة أو الرافعة ولا تطلب المعاينة أو النشر.</p>
     <div className="flex flex-wrap gap-2">
       <Button size="sm" variant="outline" disabled={!text.trim()} onClick={()=>{const seed=readCreationTemplate(text,market);if(seed){apply(seed);setError(false);}else setError(true);}}>تعبئة الحقول</Button>
       {duplicate ? <Button size="sm" variant="outline" onClick={()=>{apply(duplicate);setError(false);}}>تكرار مستويات آخر معاينة</Button> : null}
     </div>
     {error ? <p role="status" className="mt-2 text-xs text-rose-300">لم تتغير الحقول. تحقق من صيغة القالب ومجموع الحصص (100%) واتجاه السوق.</p> : null}
-  </details>;
+  </section>;
 }
 
 export function AnalystCreationLevelInput({label,reference,kind,side,stop,apply}: {label:string;reference:number;kind:Parameters<typeof draftLevel>[3];side:AnalystSide;stop?:number;apply:(price:string)=>void}) {
