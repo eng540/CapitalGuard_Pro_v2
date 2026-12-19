@@ -208,3 +208,15 @@ TRADER_RECOMMENDATION_STATUS: Final = {
         "CANCELLED": "أُلغي التتبع",
     },
 }
+
+
+# Display labels for the existing trader position snapshot, not execution data.
+TRADER_POSITION_SNAPSHOT: Final = {
+    "currentHeading": "المراكز الشخصية · القراءة الحالية",
+    "previousHeading": "المراكز الشخصية · آخر قراءة ناجحة",
+    "currentPrice": "السعر في القراءة",
+    "previousPrice": "السعر (آخر قراءة ناجحة)",
+    "currentReturn": "العائد السعري",
+    "previousReturn": "العائد السعري (آخر قراءة ناجحة)",
+    "measurementNote": "العائد السعري يقيس تغيّر السعر من الدخول بحسب اتجاه المركز، ولا يمثّل ربحاً أو خسارة نقدية. وقت القراءة لا يبيّن وقت رصد كل سعر.",
+}

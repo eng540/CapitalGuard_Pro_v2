@@ -166,3 +166,12 @@ export const traderRecommendationStatusCopy = {
     "CANCELLED": "أُلغي التتبع"
   }
 } as const;
+export const traderPositionSnapshotCopy = {
+  "currentHeading": "المراكز الشخصية · القراءة الحالية",
+  "previousHeading": "المراكز الشخصية · آخر قراءة ناجحة",
+  "currentPrice": "السعر في القراءة",
+  "previousPrice": "السعر (آخر قراءة ناجحة)",
+  "currentReturn": "العائد السعري",
+  "previousReturn": "العائد السعري (آخر قراءة ناجحة)",
+  "measurementNote": "العائد السعري يقيس تغيّر السعر من الدخول بحسب اتجاه المركز، ولا يمثّل ربحاً أو خسارة نقدية. وقت القراءة لا يبيّن وقت رصد كل سعر."
+} as const;
