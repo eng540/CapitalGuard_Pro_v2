@@ -35,10 +35,12 @@ vi.mock("@/lib/trpc", () => ({trpc: {
       previewRecommendation:{useMutation: ({onSuccess,onSettled}: {onSuccess:(result:unknown,input:unknown)=>void;onSettled:()=>void}) => ({get error() { return h.previewError; }, mutate:(input:unknown) => {
         h.noop(input);
         if (h.previewError) { onSettled(); return; }
-        const channelIds = (input as {channelIds?:number[]}).channelIds ?? [];
+        const submitted = input as { asset: string; orderType: string; market: string; side: string; notes: string; channelIds: number[] };
+        const channelIds = submitted.channelIds;
         const deliver = () => {
-          onSuccess({preview_token:"fixture-preview",asset:"BTCUSDT",market:h.quote?.market,side:"LONG",order_type:"MARKET",
-            entry:"104",stop_loss:"90",targets:[{price:"110",close_percent:100}],leverage_x:null,notes:"",
+          onSuccess({preview_token:"fixture-preview",asset:submitted.asset,market:submitted.market,side:submitted.side,order_type:submitted.orderType,
+            entry:"104",stop_loss:"90",targets:[{price:"110",close_percent:100}],leverage_x:null,notes:submitted.notes,
+            initial_lifecycle_status:submitted.orderType === "MARKET" ? "ACTIVE" : "PENDING",
             market_slippage_pct:"0.10", market_review_observed_at:new Date(Date.now()).toISOString(),
             market_entry_band:{min:"103.896",max:"104.104"},market_review_expires_at:new Date(Date.now()+10_000).toISOString(),
             publication:{eligible_channel_count:channelIds.length,channels:channelIds.map(id => ({id,title:"Fixture channel"}))},...h.preview},input);
@@ -195,8 +197,8 @@ it("moves a fresh signed review before the same confirm control, and focuses its
   expect(confirm.disabled).toBe(true);
   fireEvent.click(screen.getByRole("button", { name: "معاينة آمنة" }));
   const review = screen.getByRole("region", { name: "تفاصيل معاينة Core" });
-  const heading = screen.getByRole("heading", { name: "المعاينة لا تحفظ توصية" });
-  expect(review.compareDocumentPosition(confirm) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  const heading = screen.getByRole("heading", { name: "مراجعة التوصية قبل النشر" });
+  expect(review.contains(confirm)).toBe(true);
   expect(review.textContent).toMatch(/110.*Fixture channel/);
   expect(document.activeElement).toBe(heading);
   expect(confirm.disabled).toBe(false);
@@ -462,7 +464,8 @@ it("keeps a matching STOP MARKET review confirmable until its signed expiry", ()
   const confirm = screen.getByRole("button", {name:"تأكيد وإنشاء"}) as HTMLButtonElement;
   expect(confirm.disabled).toBe(false);
   const review = screen.getByRole("region", {name:"تفاصيل معاينة Core"});
-  expect(review.textContent).toContain("شراء · وقف بسعر السوق");
+  expect(within(review).getByText("شراء").tagName).toBe("DD");
+  expect(within(review).getByText("وقف بسعر السوق").tagName).toBe("DD");
   expect(h.noop.mock.lastCall?.[0]).toMatchObject({ market: "Futures", side: "LONG", orderType: "STOP_MARKET" });
   expect(container.textContent).not.toMatch(/STOP_MARKET|PENDING/);
   expect(container.querySelector("p.font-mono")?.textContent).toContain("BTCUSDT · عقود آجلة · شراء · وقف بسعر السوق");
@@ -583,7 +586,7 @@ it("blocks a stale selected channel after a successful refresh and only removes 
 
   fireEvent.click(publish.getByRole("button", {name:"استبعاد القنوات غير المتاحة"}));
   expect(publish.queryByText(/بعض القنوات المختارة لم تعد متاحة/)).toBeNull();
-  expect(screen.queryByRole("heading", {name:"المعاينة لا تحفظ توصية"})).toBeNull();
+  expect(screen.queryByRole("heading", {name:"مراجعة التوصية قبل النشر"})).toBeNull();
   expect(confirm.matches(":disabled")).toBe(true);
   expect(h.noop).not.toHaveBeenCalled();
   fireEvent.click(review);
@@ -612,4 +615,81 @@ it.each(["UNSUPPORTED_VENUE_SYMBOL", "VENUE_SYMBOL_CATALOG_UNAVAILABLE"])("keeps
   fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
   expect(screen.getByRole("button", {name:"تأكيد وإنشاء"}).matches(":disabled")).toBe(false);
   expect(h.noop).toHaveBeenCalledTimes(2); // both preview requests, never a confirm
+});
+
+
+it("shows the whole signed review, in Arabic, without guessing risk or targets", () => {
+  const notes = "السطر الأول من الملاحظات\nالسطر الثاني؛ يجب عرضه كاملاً. ".repeat(16);
+  h.preview = { order_type:"LIMIT", entry:"100", preview_expires_at:new Date(start + 60_000).toISOString(),
+    targets:[{price:"110.00",close_percent:35.5},{price:"126.75",close_percent:64.5}], notes,
+    publication:{eligible_channel_count:1,channels:[{id:101,title:"قناة العقد الموقّع"}]} };
+  render(<AnalystWorkspace/>);
+  fireEvent.change(screen.getByRole("combobox", {name:"تبديل نوع الدخول"}), {target:{value:"LIMIT"}});
+  fireEvent.change(screen.getByRole("textbox", {name:"سعر الدخول"}), {target:{value:"100"}});
+  fireEvent.change(screen.getByRole("textbox", {name:"وقف الخسارة"}), {target:{value:"90"}});
+  fireEvent.change(screen.getByPlaceholderText("هدف 1"), {target:{value:"110"}});
+  fireEvent.click(screen.getByRole("button", {name:"إضافة هدف"}));
+  fireEvent.change(screen.getByPlaceholderText("هدف 2"), {target:{value:"126.75"}});
+  fireEvent.change(screen.getAllByPlaceholderText("نسبة %")[0], {target:{value:"35.5"}});
+  fireEvent.change(screen.getAllByPlaceholderText("نسبة %")[1], {target:{value:"64.5"}});
+  fireEvent.change(screen.getByLabelText("ملاحظة اختيارية"), {target:{value:notes}});
+  fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
+  const review = within(screen.getByRole("region", {name:"تفاصيل معاينة Core"}));
+  const targets = review.getByRole("list", {name:"الأهداف بترتيب المعاينة"});
+  expect(within(targets).getAllByRole("listitem").map(item => item.textContent)).toEqual([
+    "هدف 1السعر: 110.00الحصة: 35.5%", "هدف 2السعر: 126.75الحصة: 64.5%",
+  ]);
+  expect(review.getByRole("heading", {name:"الملاحظات"}).nextElementSibling?.textContent).toBe(notes);
+  expect(review.getByText("قناة العقد الموقّع")).toBeTruthy();
+  expect(review.getByRole("heading", {name:"المخاطرة والعائد"}).nextElementSibling?.textContent).toContain("النسبة: غير متاح في المعاينة");
+  expect(review.queryByText(/نطاق القبول/)).toBeNull();
+  expect(review.getByRole("button", {name:"تأكيد وإنشاء"}).hasAttribute("disabled")).toBe(false);
+  expect(h.noop).toHaveBeenCalledTimes(1);
+  fireEvent.click(review.getByRole("button", {name:"تعديل الشروط"}));
+  expect(document.activeElement).toBe(screen.getByRole("heading", {name:"الأصل وطريقة الدخول"}));
+  expect(h.noop).toHaveBeenCalledTimes(1);
+});
+
+it("shows only the MARKET ratio returned by Core, with its basis and band", () => {
+  h.preview = {worst_case_reward_risk_ratio:"1.73"};
+  openMarket();
+  fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
+  const review = within(screen.getByRole("region", {name:"تفاصيل معاينة Core"}));
+  expect(review.getByText("1.73")).toBeTruthy();
+  expect(review.getByText(/عند أسوأ دخول مقبول/)).toBeTruthy();
+  expect(review.getByText("103.896")).toBeTruthy();
+  expect(review.getByText("104.104")).toBeTruthy();
+  expect(review.getByText(/لا قيم منفصلة للمخاطرة والعائد/)).toBeTruthy();
+});
+
+it.each([
+  ["الحصة", {targets:[{price:"110"}]}, /الهدف 1 أو حصته/],
+  ["القناة", {publication:{eligible_channel_count:1}}, /القنوات المختارة/],
+  ["الملاحظات", {notes:undefined}, /الملاحظات/],
+  ["وقت لقطة السوق", {market_review_observed_at:undefined}, /وقت لقطة السوق/],
+] as const)("shows an explicit warning before confirm when the response omits %s", (_field, override, name) => {
+  h.preview = override;
+  openMarket();
+  fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
+  const review = within(screen.getByRole("region", {name:"تفاصيل معاينة Core"}));
+  const warning = review.getByRole("status");
+  const confirm = review.getByRole("button", {name:"تأكيد وإنشاء"}) as HTMLButtonElement;
+  expect(warning.textContent).toMatch(name);
+  expect(warning.compareDocumentPosition(confirm) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(confirm.disabled).toBe(true);
+  fireEvent.click(confirm);
+  expect(h.noop).toHaveBeenCalledTimes(1);
+});
+
+it("refuses publication with no channel, even after getting a signed preview", () => {
+  h.channels = [];
+  openMarket();
+  expect(screen.getByText(/رفض النشر: اختر قناة واحدة/)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
+  const review = within(screen.getByRole("region", {name:"تفاصيل معاينة Core"}));
+  expect(review.getByRole("status").textContent).toMatch(/رفض النشر: لم يتم اختيار أي قنوات/);
+  const confirm = review.getByRole("button", {name:"تأكيد وإنشاء"}) as HTMLButtonElement;
+  expect(confirm.disabled).toBe(true);
+  fireEvent.click(confirm);
+  expect(h.noop).toHaveBeenCalledTimes(1);
 });

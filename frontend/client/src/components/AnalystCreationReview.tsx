@@ -1,0 +1,127 @@
+import type { ReactNode, Ref } from "react";
+import { Button } from "@/components/ui/button";
+import type { CoreAnalystRecommendationPreview } from "../../../server/core-adapter";
+import type { AnalystMarket, AnalystOrderType, AnalystSide } from "@/lib/analyst-trade-flow";
+
+const unavailable = "غير متاح";
+export const orderTitle: Record<AnalystOrderType, string> = { MARKET: "بسعر السوق", LIMIT: "بسعر محدد", STOP_MARKET: "وقف بسعر السوق" };
+export const marketTitle: Record<AnalystMarket, string> = { Spot: "فوري", Futures: "عقود آجلة" };
+export const sideTitle: Record<AnalystSide, string> = { LONG: "شراء", SHORT: "بيع" };
+
+function text(value: unknown): value is string {
+  return typeof value === "string" && value.trim() !== "";
+}
+
+// Checks whether the existing Core fields can be shown, not financial rules or signature validity.
+function decimal(value: unknown): value is string {
+  return typeof value === "string" && /^\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i.test(value);
+}
+
+function timestamp(value: unknown) {
+  return typeof value === "string" && Number.isFinite(Date.parse(value));
+}
+
+function validShare(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 100;
+}
+
+export function reviewDisplayIssues(preview: CoreAnalystRecommendationPreview, selectedIds: number[], submittedNotes: string) {
+  const marketKnown = preview.market === "Spot" || preview.market === "Futures";
+  const orderKnown = preview.order_type === "MARKET" || preview.order_type === "LIMIT" || preview.order_type === "STOP_MARKET";
+  const channels = preview.publication?.channels;
+  const issues: string[] = [];
+  if (!text(preview.asset)) issues.push("الرمز");
+  if (!marketKnown) issues.push("السوق");
+  if (preview.side !== "LONG" && preview.side !== "SHORT") issues.push("الاتجاه");
+  if (!orderKnown || !decimal(preview.entry)) issues.push("نوع الدخول أو سعره");
+  if (!decimal(preview.stop_loss)) issues.push("وقف الخسارة");
+  if (!Array.isArray(preview.targets) || !preview.targets.length) issues.push("الأهداف");
+  else preview.targets.forEach((row, i) => {
+    if (!decimal(row?.price) || !validShare(row?.close_percent)) issues.push(`سعر الهدف ${i + 1} أو حصته`);
+  });
+  if (!Array.isArray(channels) || preview.publication?.eligible_channel_count !== channels.length || channels.length !== selectedIds.length ||
+      new Set(channels.map(row => row?.id)).size !== channels.length ||
+      channels.some(row => !row || !selectedIds.includes(row.id) || !text(row.title))) issues.push("القنوات المختارة");
+  if (typeof preview.notes !== "string" || preview.notes !== submittedNotes) issues.push("الملاحظات");
+  if (preview.order_type === "MARKET" && (!decimal(preview.market_entry_band?.min) || !decimal(preview.market_entry_band?.max) || !decimal(preview.market_slippage_pct))) issues.push("نطاق القبول أو نسبة الانزلاق");
+  if (preview.order_type === "MARKET" && !timestamp(preview.market_review_observed_at)) issues.push("وقت لقطة السوق");
+  if (!timestamp(preview.order_type === "MARKET" ? preview.market_review_expires_at : preview.preview_expires_at)) issues.push("وقت انتهاء المعاينة");
+  return issues;
+}
+
+function Value({ value }: { value: unknown }) {
+  return <bdi>{text(value) ? value : unavailable}</bdi>;
+}
+
+function Utc({ value }: { value: string | undefined }) {
+  if (!timestamp(value)) return <span>{unavailable}</span>;
+  const iso = new Date(value!).toISOString();
+  return <time dir="ltr" className="inline-block max-w-full break-all tabular-nums" dateTime={iso}>{iso}</time>;
+}
+
+function ReviewFact({ label, children, className = "" }: { label: string; children: ReactNode; className?: string }) {
+  return <div className={`min-w-0 rounded-xl bg-background/55 px-3 py-2 [overflow-wrap:anywhere] ${className}`}><dt className="text-xs text-muted-foreground">{label}</dt><dd className="mt-0.5 font-medium tabular-nums">{children}</dd></div>;
+}
+
+export function AnalystCreationReview({ preview, headingRef, liveExact, delta, onEditTerms, onEditChannels }: {
+  preview: CoreAnalystRecommendationPreview; headingRef: Ref<HTMLHeadingElement>;
+  liveExact: string | null; delta: string | null; onEditTerms: () => void; onEditChannels: () => void;
+}) {
+  const marketOrder = preview.order_type === "MARKET";
+  const marketLabel = preview.market === "Spot" || preview.market === "Futures" ? marketTitle[preview.market] : unavailable;
+  const sideLabel = preview.side === "LONG" || preview.side === "SHORT" ? sideTitle[preview.side] : unavailable;
+  const orderLabel = preview.order_type === "MARKET" || preview.order_type === "LIMIT" || preview.order_type === "STOP_MARKET" ? orderTitle[preview.order_type] : unavailable;
+  const targets = Array.isArray(preview.targets) ? preview.targets : [];
+  const channels = Array.isArray(preview.publication?.channels) ? preview.publication.channels : [];
+  const ratio = decimal(preview.worst_case_reward_risk_ratio) ? preview.worst_case_reward_risk_ratio : null;
+  return <>
+    <header className="flex flex-wrap items-start justify-between gap-2">
+      <div className="min-w-0">
+        <p className="text-xs font-semibold text-cyan-300">معاينة Core الموقّعة</p>
+        <h2 ref={headingRef} tabIndex={-1} className="mt-1 scroll-mt-6 text-xl font-semibold text-cyan-100">مراجعة التوصية قبل النشر</h2>
+        <p className="mt-0.5 text-xs text-muted-foreground">المعاينة لا تحفظ توصية</p>
+      </div>
+      <Button size="sm" variant="outline" onClick={onEditTerms}>تعديل الشروط</Button>
+    </header>
+    <dl className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+      <ReviewFact label="الرمز"><Value value={preview.asset}/></ReviewFact>
+      <ReviewFact label="السوق">{marketLabel}</ReviewFact>
+      <ReviewFact label="الاتجاه">{sideLabel}</ReviewFact>
+      <ReviewFact label="نوع الدخول">{orderLabel}</ReviewFact>
+      <ReviewFact label={marketOrder ? "سعر المعاينة الموقّع" : preview.order_type === "STOP_MARKET" ? "سعر التفعيل" : "سعر الدخول"}><Value value={decimal(preview.entry) ? preview.entry : null}/></ReviewFact>
+      <ReviewFact label="وقف الخسارة"><Value value={decimal(preview.stop_loss) ? preview.stop_loss : null}/></ReviewFact>
+      <ReviewFact label="الرافعة">{typeof preview.leverage_x === "number" && Number.isFinite(preview.leverage_x) ? <bdi>{preview.leverage_x}×</bdi> : preview.leverage_x === null ? "غير محددة" : unavailable}</ReviewFact>
+      <ReviewFact label="المنصة بالاسم">غير متاح</ReviewFact>
+      {marketOrder ? <ReviewFact className="col-span-2" label="نطاق القبول (الطرفان مشمولان)">{decimal(preview.market_entry_band?.min) && decimal(preview.market_entry_band?.max) ? <><bdi>{preview.market_entry_band.min}</bdi> إلى <bdi>{preview.market_entry_band.max}</bdi></> : unavailable}</ReviewFact> : null}
+      {marketOrder ? <ReviewFact label="الانزلاق المسموح">{decimal(preview.market_slippage_pct) ? <bdi>{preview.market_slippage_pct}%</bdi> : unavailable}</ReviewFact> : null}
+    </dl>
+    <div className="grid gap-3 sm:grid-cols-2">
+      <div className="min-w-0 space-y-2">
+        <h3 className="font-semibold">الأهداف وحصصها</h3>
+        {targets.length ? <ol className="space-y-1.5" aria-label="الأهداف بترتيب المعاينة">{targets.map((row, index) => <li key={index} className="grid grid-cols-[auto_minmax(0,1fr)_auto] gap-2 rounded-lg bg-background/55 px-3 py-1.5 tabular-nums [overflow-wrap:anywhere]">
+          <span className="text-muted-foreground">هدف {index + 1}</span><span>السعر: <Value value={decimal(row?.price) ? row.price : null}/></span><span>الحصة: {validShare(row?.close_percent) ? <bdi>{row.close_percent}%</bdi> : unavailable}</span>
+        </li>)}</ol> : <p>{unavailable}</p>}
+      </div>
+      <div className="min-w-0 space-y-2">
+        <h3 className="font-semibold">المخاطرة والعائد</h3>
+        <p className="text-muted-foreground">{ratio ? <>العائد إلى المخاطرة عند أسوأ دخول مقبول (أقرب هدف): <bdi className="font-semibold text-foreground">{ratio}</bdi>.</> : <>النسبة: <span className={marketOrder ? "font-medium text-amber-200" : "font-medium text-foreground"}>غير متاح</span> في المعاينة.</>} لا قيم منفصلة للمخاطرة والعائد في العقد.</p>
+        {marketOrder ? <p className="text-muted-foreground">سعر السوق الحي: <Value value={liveExact}/> · الفرق عن المعاينة: <Value value={delta}/></p> : null}
+      </div>
+    </div>
+    <div className="grid gap-3 border-t border-cyan-300/15 pt-3 sm:grid-cols-2">
+      <div className="min-w-0 space-y-1.5">
+        <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1"><h3 className="font-semibold">القنوات المختارة</h3><button type="button" className="text-cyan-200 underline" onClick={onEditChannels}>تغيير القنوات</button></div>
+        {channels.length ? <ul className="list-inside list-disc [overflow-wrap:anywhere]">{channels.map((channel, index) => <li key={index}><Value value={channel?.title}/></li>)}</ul> : <p>{preview.publication?.eligible_channel_count === 0 ? "لا توجد قنوات مختارة" : unavailable}</p>}
+      </div>
+      <div className="min-w-0 space-y-1.5">
+        <h3 className="font-semibold">الملاحظات</h3>
+        <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{typeof preview.notes !== "string" ? unavailable : text(preview.notes) ? preview.notes : "لا توجد ملاحظات"}</p>
+      </div>
+    </div>
+    <div className="space-y-1 text-xs text-muted-foreground">
+      {marketOrder ? <p>وقت لقطة السوق (UTC): <Utc value={preview.market_review_observed_at}/></p> : null}
+      <p>انتهاء المعاينة (UTC): <Utc value={marketOrder ? preview.market_review_expires_at : preview.preview_expires_at}/></p>
+      <p>{marketOrder && preview.initial_lifecycle_status === "ACTIVE" ? "الحالة المتوقعة: مفعّلة فوراً بسعر السوق الموثّق وقت التأكيد، بدون تنفيذ تداول." : preview.initial_lifecycle_status === "PENDING" ? "حالة البدء المتوقعة بعد التأكيد: معلّقة" : "حالة البدء المتوقعة بعد التأكيد غير متاحة."}</p>
+    </div>
+  </>;
+}
