@@ -195,6 +195,57 @@ describe("Workspace R4.1 live read model", () => {
     expect(setFollowing).not.toHaveBeenCalled();
   });
 
+  it("opens one owned channel-follow surface and declares absent links and read time without using row identifiers", () => {
+    channelState = {data:{items:[
+      {id:51,title:"مختبر قناة ألف",following:true,version:"private-version-1"},
+      {id:52,title:"مختبر قناة باء",following:false,version:"private-version-2"},
+      {id:53,title:null,following:undefined,version:"private-version-3"},
+    ],next_after_id:null}};
+    render(<Workspace />);
+    const section = screen.getByRole("region",{name:"قنواتي ومتابعاتي"});
+    const entry = screen.getByRole("link",{name:"قنواتي ومتابعاتي"});
+    expect(entry.getAttribute("href")).toBe("#my-channels");
+    expect(section.closest("[dir]")?.getAttribute("dir")).toBe("rtl");
+    expect(readChannels).not.toHaveBeenCalled();
+    fireEvent.click(entry);
+    const view = within(section);
+    expect(readChannels).toHaveBeenLastCalledWith({afterId:0});
+    expect(view.getByRole("button",{name:"إخفاء المتابعة"}).getAttribute("aria-expanded")).toBe("true");
+    expect(view.getAllByRole("listitem")).toHaveLength(3);
+    expect(view.getByText("المتابعة مستمرة")).toBeTruthy();
+    expect(view.getByText("المتابعة الجديدة متوقفة")).toBeTruthy();
+    expect(view.getByText("اسم القناة: غير متاح")).toBeTruthy();
+    expect(view.getByText("حالة المتابعة: غير متاح")).toBeTruthy();
+    expect(view.getByText("تغيير المتابعة: غير متاح")).toBeTruthy();
+    expect(view.getAllByText("رابط القناة: غير متاح")).toHaveLength(3);
+    expect(view.getByText("غير متاح",{exact:true})).toBeTruthy();
+    expect(view.queryByRole("link")).toBeNull();
+    expect(section.textContent).not.toMatch(/private-version|51|52|53/);
+    expect(setFollowing).not.toHaveBeenCalled();
+  });
+
+  it("opens the existing surface from a direct fragment and withholds a paused page without hiding other reads", () => {
+    const original = window.location.href;
+    window.history.replaceState(null,"","#my-channels");
+    try {
+      channelState = {...channelState,fetchStatus:"paused"};
+      const view = render(<Workspace />);
+      const channels = () => within(screen.getByRole("region",{name:"قنواتي ومتابعاتي"}));
+      expect(readChannels).toHaveBeenLastCalledWith({afterId:0});
+      expect(channels().getByText("قراءة متابعة القنوات غير متاحة دون اتصال.")).toBeTruthy();
+      expect(channels().queryByText("Fixture channel")).toBeNull();
+      expect(screen.getByText(/مراكز مفتوحة: 1/)).toBeTruthy();
+      queryState = {...queryState, data:undefined, isError:true};
+      channelState = {...channelState, fetchStatus:"idle"};
+      view.rerender(<Workspace/>);
+      expect(screen.getByText("تعذر تحميل القراءة الحية")).toBeTruthy();
+      expect(channels().getByText("Fixture channel")).toBeTruthy();
+      expect(setFollowing).not.toHaveBeenCalled();
+    } finally {
+      window.history.replaceState(null,"",original);
+    }
+  });
+
   it("renders owned live Core positions without preview portfolio data", () => {
     render(<Workspace />);
     expect(screen.getAllByText("UT-42").length).toBeGreaterThan(0);

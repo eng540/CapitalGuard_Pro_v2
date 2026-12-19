@@ -6,6 +6,7 @@ import DashboardLayout from "@/components/DashboardLayout";
 import { WorkspaceReadState } from "@/components/WorkspaceReadState";
 import CoreConnectionStatus from "@/components/CoreConnectionStatus";
 import MyAlerts from "@/components/MyAlerts";
+import MyChannelFollowing from "@/components/MyChannelFollowing";
 import LiveSignalStatus from "@/components/LiveSignalStatus";
 import { KpiCard, SectionTitle, StatusPill } from "@/components/finance-ui";
 import { Button } from "@/components/ui/button";
@@ -108,38 +109,6 @@ function positionMarketCells({ price, pnl }: { price: number | null | undefined;
   };
 }
 
-function ChannelFollowingControls() {
-  const [cursors, setCursors] = React.useState([0]);
-  const afterId = cursors[cursors.length - 1];
-  const channels = trpc.capitalguard.channelFollowing.useQuery({ afterId });
-  const change = trpc.capitalguard.setChannelFollowing.useMutation({
-    onSettled: () => { void channels.refetch(); },
-  });
-  const page = channels.isError || channels.fetchStatus === "paused" ? undefined : channels.data;
-  const next = page?.next_after_id;
-  const loading = channels.isLoading || (!page && channels.isFetching);
-  return <div className="mt-3 space-y-3">
-    <p className="text-sm text-muted-foreground">الإيقاف يمنع متابعة الإشارات الجديدة من هذه القناة. سجلاتك ومراكزها الحالية وتنبيهاتها تبقى حتى الإغلاق.</p>
-    {change.isError ? <p role="alert" className="text-sm">لم يتأكد تغيير المتابعة. تحقق من الحالة الحالية قبل إعادة المحاولة.</p> : null}
-    {loading ? <WorkspaceReadState state="loading" message="جارٍ تحميل صفحة متابعة القنوات…" /> : !page ?
-      <WorkspaceReadState state="failure" message="تعذر تحميل صفحة متابعة القنوات. لم تُعرض بيانات من قراءة سابقة."
-        onRetry={channels.fetchStatus === "idle" ? () => { void channels.refetch({ cancelRefetch: false }); } : undefined} /> :
-      page.items.length === 0 ? <WorkspaceReadState state="empty" message="لا قنوات متابعة في هذه الصفحة." /> :
-      page.items.map(row => <div key={row.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 p-3 text-sm">
-        <span>{row.title || "قناة بلا اسم"} · {row.following ? "المتابعة مستمرة" : "المتابعة الجديدة متوقفة"}</span>
-        <Button type="button" size="sm" variant="outline" disabled={change.isPending || channels.isFetching} onClick={() => change.mutate({ watchId: row.id, following: !row.following, expectedVersion: row.version })}>
-          {row.following ? "إيقاف متابعة الإشارات الجديدة" : "استئناف المتابعة"}
-        </Button>
-      </div>)}
-    <div className="flex flex-wrap gap-2">
-      {cursors.length > 1 ? <Button type="button" variant="outline" disabled={change.isPending} onClick={() => setCursors(current => current[current.length - 1] === afterId ? current.slice(0, -1) : current)}>صفحة القنوات السابقة</Button> : null}
-      {cursors.length > 2 ? <Button type="button" variant="ghost" disabled={change.isPending} onClick={() => setCursors([0])}>أول القنوات</Button> : null}
-      {next != null && next > afterId ? <Button type="button" variant="ghost" disabled={change.isPending || channels.isFetching}
-        onClick={() => setCursors(current => current[current.length - 1] === afterId ? [...current, next] : current)}>المزيد من القنوات</Button> : null}
-    </div>
-  </div>;
-}
-
 function PrivateLedgerSummary() {
   const view = trpc.capitalguard.privateLedgerSummary.useQuery(undefined, { refetchOnWindowFocus: false, retry: false });
   const summary = view.isError || view.fetchStatus === "paused" || recordedUtcTimestamp(view.data?.as_of_utc) === null ? undefined : view.data;
@@ -166,7 +135,12 @@ export default function Workspace() {
   const {user} = useAuth();
   const canCreate = canOpenWorkspace(user?.role,"create", user?.canCreateRecommendation);
   const analystMode = user?.role === "analyst";
-  const [managingChannels, setManagingChannels] = React.useState(false);
+  const [managingChannels, setManagingChannels] = React.useState(() => typeof window !== "undefined" && window.location.hash === "#my-channels");
+  React.useEffect(() => {
+    const openFollowingFromAnchor = () => { if (window.location.hash === "#my-channels") setManagingChannels(true); };
+    window.addEventListener("hashchange", openFollowingFromAnchor);
+    return () => window.removeEventListener("hashchange", openFollowingFromAnchor);
+  }, []);
   const [showExportScope, setShowExportScope] = React.useState(false);
   const snapshot = trpc.capitalguard.core.traderSnapshot.useQuery(undefined, {
     refetchInterval: 20_000,
@@ -230,12 +204,14 @@ export default function Workspace() {
         {canCreate ? <Button asChild size="sm" className="bg-cyan-300 text-slate-950 hover:bg-cyan-200"><Link href={workspacePaths.create}>ابدأ إنشاء توصية</Link></Button> : null}
         <Button asChild size="sm" variant="outline"><Link href="/recommendations">التوصيات المتتبعة</Link></Button>
         <Button asChild size="sm" variant="outline"><a href="#my-alerts">تنبيهاتي</a></Button>
+        <Button asChild size="sm" variant="outline"><a href="#my-channels" onClick={() => setManagingChannels(true)}>قنواتي ومتابعاتي</a></Button>
         <Button asChild size="sm" variant="outline"><a href="#account-record">سجل الحساب</a></Button>
         <Button asChild size="sm" variant="ghost"><Link href="/signal-discovery">اكتشاف الإشارات المنشورة</Link></Button>
       </nav>
     </header>
     <MyAlerts/>
     <TodayTracked items={trackedItems} asOf={trackedItems ? recommendations.data?.as_of : undefined} refreshing={Boolean(trackedRefreshing)} readNote={recsNote}/>
+    <MyChannelFollowing open={managingChannels} onToggle={() => setManagingChannels(open => !open)}/>
     <div className={`mt-3 grid gap-3 ${analystMode ? "lg:grid-cols-2" : ""}`}>
       <TodayDrafts canCreate={canCreate}/>
       {analystMode ? <TodayAnalyst data={analystData} refreshing={analyst.isFetching} loading={analyst.isLoading || (!analystData && analyst.isFetching)}/> : null}
@@ -265,10 +241,6 @@ export default function Workspace() {
       {showExportScope ? <PrivateLedgerSummary/> : null}
     </section>
     <div className="mt-6 grid gap-2"><CoreConnectionStatus/><LiveSignalStatus/></div>
-    <section className="mt-6 rounded-3xl border border-white/10 bg-card/70 p-5">
-      <SectionTitle eyebrow="متابعة" title="متابعة القنوات" action={<Button aria-expanded={managingChannels} type="button" variant="outline" onClick={() => setManagingChannels(open => !open)}>{managingChannels ? "إخفاء المتابعة" : "إدارة متابعة القنوات"}</Button>}/>
-      {managingChannels ? <ChannelFollowingControls/> : null}
-    </section>
     {model ? <>
       <section className="mt-6 rounded-3xl border border-white/8 bg-card/70 p-5"><SectionTitle eyebrow="المراكز" title={stale ? "المراكز الشخصية · آخر قراءة ناجحة" : "المراكز الشخصية الحية"} /><CoreReadStamp source="قراءة المراكز الشخصية" time={model.as_of} refreshing={stale}/>{positions.length === 0 ? <p className="mt-5 rounded-2xl border border-dashed border-white/10 p-5 text-sm text-muted-foreground">{stale ? "لا توجد مراكز مفتوحة في آخر قراءة ناجحة." : "لا توجد مراكز مفتوحة في القراءة الحالية."}</p> : <div className="mt-4 overflow-x-auto"><table className="w-full min-w-[760px] text-right"><thead className="text-[11px] uppercase tracking-[.12em] text-muted-foreground"><tr><th className="pb-3 font-medium">المرجع</th><th className="pb-3 font-medium">الأصل</th><th className="pb-3 font-medium">سعر الدخول</th><th className="pb-3 font-medium">{stale ? "السعر (آخر قراءة ناجحة)" : "السعر الحي"}</th><th className="pb-3 font-medium">المصدر</th><th className="pb-3 font-medium">الحالة</th><th className="pb-3 font-medium">الحماية</th><th className="pb-3 text-left font-medium">{stale ? "PnL (آخر قراءة ناجحة)" : "PnL حي"}</th></tr></thead><tbody>{positions.map(position => { const direction = positionDirection(position.side); const { priceCell, pnlCell } = positionMarketCells({ price: position.live_price, pnl: position.pnl_live_pct }); return <tr key={position.id} className="border-t border-white/6 text-sm"><td className="py-4 font-mono text-xs text-slate-300">UT-{position.id}</td><td className="py-4"><span className="font-medium">{position.asset}</span><span className={`mr-2 text-xs ${direction.tone}`}>{direction.label}</span></td><td className="py-4 text-muted-foreground">{recordedPositionPrice(position.entry)}</td><td className="py-4 text-muted-foreground">{priceCell}</td><td className="py-4 text-xs text-muted-foreground">{positionSourceLabel(position.source_type)}</td><td className="py-4"><StatusPill value={position.status}/></td><td className="py-4 text-xs text-muted-foreground">{positionProtectionLabel(position.protection)}</td>{pnlCell}</tr>; })}</tbody></table></div>}</section>
       <section className="mt-6"><SectionTitle eyebrow={stale ? "آخر قراءة ناجحة" : "نتائج التوصيات الحالية"} title={stale ? "التوصيات المتصلة بمراكزك · آخر قراءة ناجحة" : "التوصيات المتصلة بمراكزك"} /><CoreReadStamp source="قراءة المراكز الشخصية" time={model.as_of} refreshing={stale}/>{positions.length === 0 ? <p className="mt-4 text-sm text-muted-foreground">{stale ? "لا توجد توصيات مفعلة في آخر قراءة ناجحة." : "لا توجد توصيات مفعلة لعرضها حالياً."}</p> : <div className="mt-4 grid gap-4 lg:grid-cols-3">{positions.slice(0, 3).map(position => <article key={position.id} className="rounded-3xl border border-white/8 bg-card/70 p-5"><div className="flex items-start justify-between"><div><p className="font-mono text-[11px] text-cyan-300">UT-{position.id}</p><h3 className="mt-2 text-xl font-semibold">{position.asset}</h3></div><StatusPill value={position.status}/></div><p className={`mt-4 text-sm ${positionDirection(position.side).tone}`}>{positionDirection(position.side).label} · {positionSourceLabel(position.source_type)}</p><div className="mt-5 grid grid-cols-2 gap-3 text-xs"><div className="rounded-xl bg-white/[.04] p-3"><p className="text-muted-foreground">سعر الدخول</p><p className="mt-1 font-medium">{recordedPositionPrice(position.entry)}</p></div><div className="rounded-xl bg-white/[.04] p-3"><p className="text-muted-foreground">وقف الخسارة</p><p className="mt-1 font-medium">{recordedPositionPrice(position.stop_loss)}</p></div></div><p className="mt-4 text-xs text-muted-foreground">الأهداف: {Array.isArray(position.targets) && position.targets.length ? position.targets.map(target => recordedPositionPrice(target?.price)).join(" · ") : "غير متاح"}</p><p className="mt-2 text-xs text-muted-foreground">الحماية: {positionProtectionLabel(position.protection)}</p></article>)}</div>}</section>
