@@ -46,7 +46,7 @@ from capitalguard.interfaces.telegram.keyboards import (
     build_partial_close_keyboard, build_exit_management_keyboard,
     public_channel_keyboard
 )
-from capitalguard.interfaces.telegram.ui_texts import build_channel_decision_text, build_trade_card_text, PortfolioViews
+from capitalguard.interfaces.telegram.ui_texts import build_trade_card_text, PortfolioViews
 from capitalguard.interfaces.telegram.keyboards import has_channel_analysis
 from capitalguard.infrastructure.notify.telegram import TelegramNotifier
 from capitalguard.interfaces.telegram.auth import require_active_user, get_db_user
@@ -68,7 +68,7 @@ log = logging.getLogger(__name__)
 
 async def _render_observed_card(context, rec, *, channel_refresh=False, channel_decision=False):
     if channel_decision:
-        return build_channel_decision_text(rec)
+        return await build_trade_card_text(rec, context.bot.username, raise_on_error=True, channel_decision=True)
     notifier = getattr(context, 'bot_data', {}).get('services', {}).get('notifier')
     if isinstance(notifier, TelegramNotifier):
         if channel_refresh:

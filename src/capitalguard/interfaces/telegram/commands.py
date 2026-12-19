@@ -13,6 +13,7 @@ import asyncio
 import html
 import re
 import time
+from functools import wraps
 from urllib.parse import urlparse
 
 from telegram import ReplyParameters, Update, WebAppInfo, KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove, InlineKeyboardMarkup, InlineKeyboardButton, InputFile
@@ -340,13 +341,6 @@ async def _open_channel_analysis(update, context, token):
         await message.reply_text(_CHANNEL_ANALYSIS_DENIED)
     else:
         await message.reply_html(text)
-
-
-async def start_cmd(update, context):
-    args = getattr(context, 'args', None) or ()
-    if args and args[0].startswith('analysis_'):
-        return await _open_channel_analysis(update, context, args[0] if len(args) == 1 else '')
-    return await _standard_start_cmd(update, context)
 
 
 @before_start_storage
@@ -1091,6 +1085,14 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as exc:
         log.error('Private ledger export failed: error_type=%s', type(exc).__name__)
         await update.message.reply_text('تعذر إعداد التصدير. أعد المحاولة لاحقًا.')
+
+
+@wraps(_standard_start_cmd)
+async def start_cmd(update, context, *args, **kwargs):
+    tokens = getattr(context, 'args', None) or ()
+    if tokens and tokens[0].startswith('analysis_'):
+        return await _open_channel_analysis(update, context, tokens[0] if len(tokens) == 1 else '')
+    return await _standard_start_cmd(update, context, *args, **kwargs)
 
 
 def register_commands(app: Application):

@@ -15,7 +15,7 @@ from capitalguard.application.services.channel_post_edit_audit import capture_me
 from capitalguard.config import settings
 from capitalguard.domain.entities import Recommendation, RecommendationStatus
 from capitalguard.domain.ports import TelegramReplyOriginalNotFound
-from capitalguard.interfaces.telegram.ui_texts import build_channel_decision_text, build_trade_card_text
+from capitalguard.interfaces.telegram.ui_texts import build_trade_card_text
 from capitalguard.application.services.plan_source_access import carries_plan
 from capitalguard.interfaces.telegram.keyboards import has_channel_analysis, public_channel_keyboard
 from capitalguard.infrastructure.market.market_venue import SPOT, canonical_market
@@ -159,7 +159,7 @@ class TelegramNotifier:
     async def render_trade_card(self, rec, username, *, is_initial_publish=False, raise_on_error=False,
                                 channel_refresh=False, channel_decision=False):
         if channel_decision:
-            return build_channel_decision_text(rec)
+            return await build_trade_card_text(rec, username, is_initial_publish, raise_on_error, channel_decision=True)
         quote = self.observed_trade_card_quote(rec, channel_refresh=channel_refresh)
         return await build_trade_card_text(rec, username, is_initial_publish, raise_on_error, observed_quote=quote)
 

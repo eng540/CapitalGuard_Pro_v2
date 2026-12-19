@@ -307,10 +307,16 @@ ICON_LONG = "🟢 LONG"
 ICON_SHORT = "🔴 SHORT"
 
 # --- PRO Card Builders ---
-def _build_header(rec: Recommendation, bot_username: str) -> str:
+def _build_header(rec: Recommendation, bot_username: str, *, channel_decision: bool = False) -> str:
     try:
         symbol = _get_attr(rec.asset, 'value', 'SYMBOL')
         side = _get_attr(rec.side, 'value', 'LONG')
+        if channel_decision:
+            if not isinstance(symbol, str) or not re.fullmatch(r'[A-Z0-9]{3,24}', symbol):
+                symbol = 'الأصل غير متاح'
+            direction = {'LONG': 'شراء', 'SHORT': 'بيع'}.get(side, 'الاتجاه غير متاح')
+            market = {SPOT: 'السوق الفوري', FUTURES: 'العقود الآجلة'}.get(canonical_market(rec.market), 'السوق غير متاح')
+            return f'<b>{_h(symbol)}</b> · {direction} · {market}'
         status = _get_attr(rec, 'status')
         
         # Leverage: the stored field is the source of truth; notes parsing is the legacy fallback only.
@@ -328,6 +334,8 @@ def _build_header(rec: Recommendation, bot_username: str) -> str:
         
         return header_line
     except Exception:
+        if channel_decision:
+            raise
         return "📊 <b>SIGNAL</b>"
 
 def _has_plan_terms(rec: Recommendation) -> bool:
@@ -819,13 +827,6 @@ def _channel_price(value) -> str:
 
 
 def _channel_decision_lines(rec) -> list[str]:
-    symbol = _get_attr(rec.asset, 'value', '')
-    if not isinstance(symbol, str) or not re.fullmatch(r'[A-Z0-9]{3,24}', symbol):
-        symbol = 'الأصل غير متاح'
-    side = _get_attr(rec, 'side')
-    side = getattr(side, 'value', side)
-    direction = {'LONG': 'شراء', 'SHORT': 'بيع'}.get(side, 'الاتجاه غير متاح')
-    market = {SPOT: 'السوق الفوري', FUTURES: 'العقود الآجلة'}.get(canonical_market(rec.market), 'السوق غير متاح')
     status = _get_attr(rec, 'status')
     status = getattr(status, 'value', status)
     if status == 'CLOSED' and _terminated_before_entry(rec):
@@ -834,7 +835,7 @@ def _channel_decision_lines(rec) -> list[str]:
         state = 'إغلاق إداري دون نتيجة سوق'
     else:
         state = {'PENDING': 'بانتظار التفعيل', 'ACTIVE': 'توصية مفعّلة', 'CLOSED': 'توصية مغلقة'}.get(status, 'الحالة غير متاحة')
-    lines = [f'<b>{_h(symbol)}</b> · {direction} · {market}', f'<b>{state}</b>']
+    lines = [_build_header(rec, '', channel_decision=True), f'<b>{state}</b>']
     if _has_plan_terms(rec):
         lines.append(_build_plan_strategy_block(rec, _read_card_entry_plan(rec), icons=False))
     else:
@@ -992,10 +993,13 @@ async def build_trade_card_text(
     raise_on_error: bool = False,
     *,
     observed_quote: CardObservedQuote | None = None,
+    channel_decision: bool = False,
 ) -> str:
     """Build the trade card. With raise_on_error=True (public delivery) a build failure raises CardBuildError
     instead of returning the SIGNAL ERROR placeholder, so an error card is never published."""
     try:
+        if channel_decision:
+            return build_channel_decision_text(rec)
         symbol = _get_attr(rec.asset, 'value', 'SYMBOL')
         # Rendering never reads caches or a provider. A scalar price is not
         # proof of source, venue or age, and the entry is not a live quote.
