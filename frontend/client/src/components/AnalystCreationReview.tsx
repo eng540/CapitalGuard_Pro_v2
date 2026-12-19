@@ -87,14 +87,14 @@ export function AnalystCreationReview({ preview, headingRef, liveExact, delta, o
       <ReviewFact label="الرمز"><Value value={preview.asset}/></ReviewFact>
       <ReviewFact label="السوق">{marketLabel}</ReviewFact>
       <ReviewFact label="الاتجاه">{sideLabel}</ReviewFact>
-      <ReviewFact label="نوع الدخول">{orderLabel}</ReviewFact>
+      <ReviewFact label="نوع الدخول · Entry Type">{orderLabel}<bdi className="ms-1">{preview.order_type}</bdi></ReviewFact>
       <ReviewFact label={marketOrder ? "سعر المعاينة الموقّع" : preview.order_type === "STOP_MARKET" ? "سعر التفعيل" : "سعر الدخول"}><Value value={decimal(preview.entry) ? preview.entry : null}/></ReviewFact>
       <ReviewFact label="وقف الخسارة"><Value value={decimal(preview.stop_loss) ? preview.stop_loss : null}/></ReviewFact>
-      <ReviewFact label="الرافعة">{typeof preview.leverage_x === "number" && Number.isFinite(preview.leverage_x) ? <bdi>{preview.leverage_x}×</bdi> : preview.leverage_x === null ? "غير محددة" : unavailable}</ReviewFact>
-      <ReviewFact label="المنصة بالاسم">غير متاح</ReviewFact>
-      {marketOrder ? <ReviewFact className="col-span-2" label="نطاق القبول (الطرفان مشمولان)">{decimal(preview.market_entry_band?.min) && decimal(preview.market_entry_band?.max) ? <><bdi>{preview.market_entry_band.min}</bdi> إلى <bdi>{preview.market_entry_band.max}</bdi></> : unavailable}</ReviewFact> : null}
+      {preview.market === "Futures" ? <ReviewFact label="الرافعة">{typeof preview.leverage_x === "number" && Number.isFinite(preview.leverage_x) ? <bdi>{preview.leverage_x}×</bdi> : preview.leverage_x === null ? "غير محددة" : unavailable}</ReviewFact> : null}
+      {marketOrder ? <ReviewFact className="col-span-2" label="نطاق القبول (الطرفان مشمولان) · سعر السوق">{decimal(preview.market_entry_band?.min) && decimal(preview.market_entry_band?.max) ? <><bdi>{preview.market_entry_band.min}</bdi> إلى <bdi>{preview.market_entry_band.max}</bdi></> : unavailable}</ReviewFact> : null}
       {marketOrder ? <ReviewFact label="الانزلاق المسموح">{decimal(preview.market_slippage_pct) ? <bdi>{preview.market_slippage_pct}%</bdi> : unavailable}</ReviewFact> : null}
     </dl>
+    {preview.order_type === "STOP_MARKET" ? <p className="rounded-lg bg-background/55 px-3 py-2 text-xs text-muted-foreground">سعر التفعيل شرط لبدء أمر الوقف، وليس سعر التنفيذ الفعلي. قد يختلف السعر الفعلي عنه بعد التفعيل؛ لا تنفّذ المعاينة تداولاً.</p> : null}
     <div className="grid gap-3 sm:grid-cols-2">
       <div className="min-w-0 space-y-2">
         <h3 className="font-semibold">الأهداف وحصصها</h3>

@@ -90,9 +90,9 @@ it("distinguishes unavailable dashboard data from a genuinely insufficient sampl
   const health = performance;
   h.dashboardRead = {isLoading:true,isFetching:true,fetchStatus:"fetching"};
   const view = openMarket();
-  const summary = screen.getByText("أداء سجل توصياتك");
+  const summary = screen.getByRole("button", {name:"أداء سجل توصياتك"});
   fireEvent.click(summary);
-  const panel = within(summary.closest("details")!);
+  const panel = within(screen.getByRole("dialog", {name:"أداء سجل توصياتك"}));
   expect(panel.getByRole("status").textContent).toContain("جارٍ تحميل أداء سجل توصياتك");
   expect(panel.queryByText("عينة غير كافية")).toBeNull();
 
@@ -129,9 +129,9 @@ it("does not display default performance zeros or a ranking judgment for a confi
     risk_exposure_pct:2.5, signal_health:{avg_minutes_to_first_target:null,target_observation_count:0,reversed_before_entry_count:7}};
   h.dashboardRead = {fetchStatus:"idle",data:{health:{...zeroResults,sample_size:0}}};
   const view = openMarket();
-  const summary = screen.getByText("أداء سجل توصياتك");
+  const summary = screen.getByRole("button", {name:"أداء سجل توصياتك"});
   fireEvent.click(summary);
-  const panel = within(summary.closest("details")!);
+  const panel = within(screen.getByRole("dialog", {name:"أداء سجل توصياتك"}));
   expect(panel.getByRole("status").textContent).toBe("لا نتائج أداء مقاسة. عدد التوصيات المغلقة ذات النتيجة المقاسة: 0.");
   expect(panel.queryByText("عينة غير كافية")).toBeNull();
   expect(panel.queryByText("مؤهل للترتيب")).toBeNull();
@@ -166,9 +166,9 @@ it("does not display default performance zeros or a ranking judgment for a confi
 it.each([undefined, -1, 0.5, "0"])("does not turn an invalid sample size (%s) into an empty or measured result", sample_size => {
   h.dashboardRead = {fetchStatus:"idle",data:{health:{...performance,sample_size}}};
   openMarket();
-  const summary = screen.getByText("أداء سجل توصياتك");
+  const summary = screen.getByRole("button", {name:"أداء سجل توصياتك"});
   fireEvent.click(summary);
-  const panel = within(summary.closest("details")!);
+  const panel = within(screen.getByRole("dialog", {name:"أداء سجل توصياتك"}));
   expect(panel.getByRole("alert").textContent).toContain("تعذّر تحميل أداء سجل توصياتك");
   expect(panel.getByRole("button", {name:"إعادة القراءة"})).toBeTruthy();
   expect(panel.queryByText(/لا نتائج أداء مقاسة/)).toBeNull();
@@ -344,7 +344,7 @@ it("retries an unchanged unresolved attempt, but recovers it by reference after 
 it("never replaces a manually entered asset when a market's suggestions arrive or refresh", () => {
   h.preview = {order_type:"LIMIT", asset:"ADAUSDT", entry:"100", preview_expires_at:new Date(start + 60_000).toISOString()};
   const view = render(<AnalystWorkspace/>);
-  fireEvent.change(screen.getByRole("combobox", {name:"تبديل نوع الدخول"}), {target:{value:"LIMIT"}});
+  fireEvent.click(screen.getByRole("radio", {name:"LIMIT"}));
   const asset = screen.getByPlaceholderText("مثال BTCUSDT") as HTMLInputElement;
   fireEvent.change(asset, {target:{value:"ADAUSDT"}});
   fireEvent.blur(asset);
@@ -370,7 +370,7 @@ it("shows the authoritative LIMIT expiry and expected pending start without impl
   const expiry = new Date(start + 600_000).toISOString();
   h.preview = { order_type: "LIMIT", entry: "100", initial_lifecycle_status: "PENDING", preview_expires_at: expiry };
   render(<AnalystWorkspace/>);
-  fireEvent.change(screen.getByRole("combobox", {name:"تبديل نوع الدخول"}), {target:{value:"LIMIT"}});
+  fireEvent.click(screen.getByRole("radio", {name:"LIMIT"}));
   fireEvent.change(screen.getByRole("textbox", {name:"سعر الدخول"}), {target:{value:"100"}});
   fireEvent.change(screen.getByRole("textbox", {name:"وقف الخسارة"}), {target:{value:"90"}});
   fireEvent.change(screen.getByPlaceholderText("هدف 1"), {target:{value:"110"}});
@@ -393,7 +393,7 @@ it.each([
   fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
   const field = name === "target" ? screen.getByPlaceholderText("هدف 1") :
     name === "share" ? screen.getByPlaceholderText("نسبة %") :
-    name === "leverage" ? screen.getByPlaceholderText("اتركها فارغة إن لم تحدد رافعة") : screen.getByLabelText(name);
+    name === "leverage" ? screen.getByLabelText("الرافعة · Futures فقط") : screen.getByLabelText(name);
   h.noop.mockClear();
   fireEvent.change(field, {target:{value:changed}});
   expect(screen.queryByRole("region", {name:"تفاصيل معاينة Core"})).toBeNull();
@@ -429,8 +429,8 @@ it.each(["asset", "market", "side", "order", "channel"])("invalidates MARKET rev
   h.noop.mockClear();
   if (field === "asset") fireEvent.change(screen.getByPlaceholderText("مثال BTCUSDT"), {target:{value:"ETHUSDT"}});
   if (field === "market") fireEvent.change(screen.getByRole("combobox", {name:"تبديل السوق"}), {target:{value:"Spot"}});
-  if (field === "side") fireEvent.change(screen.getByRole("combobox", {name:"تبديل الاتجاه"}), {target:{value:"SHORT"}});
-  if (field === "order") fireEvent.change(screen.getByRole("combobox", {name:"تبديل نوع الدخول"}), {target:{value:"LIMIT"}});
+  if (field === "side") fireEvent.click(screen.getByRole("radio", {name:"SHORT"}));
+  if (field === "order") fireEvent.click(screen.getByRole("radio", {name:"LIMIT"}));
   if (field === "channel") fireEvent.click(screen.getByRole("checkbox", {name:"Fixture channel"}));
   expect(screen.queryByRole("region", {name:"تفاصيل معاينة Core"})).toBeNull();
   fireEvent.click(screen.getByRole("button", {name:"تأكيد وإنشاء"}));
@@ -440,7 +440,7 @@ it.each(["asset", "market", "side", "order", "channel"])("invalidates MARKET rev
 it("requires a new LIMIT preview after a manual entry edit is reverted", () => {
   h.preview = {order_type:"LIMIT",entry:"100",preview_expires_at:new Date(start + 600_000).toISOString()};
   render(<AnalystWorkspace/>);
-  fireEvent.change(screen.getByRole("combobox", {name:"تبديل نوع الدخول"}), {target:{value:"LIMIT"}});
+  fireEvent.click(screen.getByRole("radio", {name:"LIMIT"}));
   const entry = screen.getByRole("textbox", {name:"سعر الدخول"});
   fireEvent.change(entry, {target:{value:"100"}});
   fireEvent.change(screen.getByRole("textbox", {name:"وقف الخسارة"}), {target:{value:"90"}});
@@ -457,7 +457,7 @@ it("requires a new LIMIT preview after a manual entry edit is reverted", () => {
 it("keeps a matching STOP MARKET review confirmable until its signed expiry", () => {
   h.preview = {order_type:"STOP_MARKET",entry:"100",initial_lifecycle_status:"PENDING",preview_expires_at:new Date(start + 2_000).toISOString()};
   const { container } = render(<AnalystWorkspace/>);
-  fireEvent.change(screen.getByRole("combobox", {name:"تبديل نوع الدخول"}), {target:{value:"STOP_MARKET"}});
+  fireEvent.click(screen.getByRole("radio", {name:"STOP_MARKET"}));
   fireEvent.change(screen.getByRole("textbox", {name:"سعر التفعيل"}), {target:{value:"100"}});
   fireEvent.change(screen.getByRole("textbox", {name:"وقف الخسارة"}), {target:{value:"90"}});
   fireEvent.change(screen.getByPlaceholderText("هدف 1"), {target:{value:"110"}});
@@ -468,8 +468,10 @@ it("keeps a matching STOP MARKET review confirmable until its signed expiry", ()
   expect(within(review).getByText("شراء").tagName).toBe("DD");
   expect(within(review).getByText("وقف بسعر السوق").tagName).toBe("DD");
   expect(h.noop.mock.lastCall?.[0]).toMatchObject({ market: "Futures", side: "LONG", orderType: "STOP_MARKET" });
-  expect(container.textContent).not.toMatch(/STOP_MARKET|PENDING/);
-  expect(container.querySelector("p.font-mono")?.textContent).toContain("BTCUSDT · عقود آجلة · شراء · وقف بسعر السوق");
+  expect(within(review).getByText("STOP_MARKET")).toBeTruthy();
+  expect(within(review).getByText(/سعر التفعيل شرط لبدء أمر الوقف، وليس سعر التنفيذ الفعلي/)).toBeTruthy();
+  expect(container.textContent).not.toMatch(/PENDING/);
+  expect(screen.getByRole("complementary", {name:"ملخص الإنشاء"}).textContent).toContain("BTCUSDT · عقود آجلة · شراء · وقف بسعر السوق");
   h.noop.mockClear();
   act(() => vi.advanceTimersByTime(2_000));
   expect(confirm.disabled).toBe(true);
@@ -601,7 +603,7 @@ it.each(["UNSUPPORTED_VENUE_SYMBOL", "VENUE_SYMBOL_CATALOG_UNAVAILABLE"])("keeps
   h.quote = undefined;
   h.previewError = {message: "Private upstream reason", data:{analystPreviewReason:reason}};
   const view = render(<AnalystWorkspace/>);
-  fireEvent.change(screen.getByRole("combobox", {name:"تبديل نوع الدخول"}), {target:{value:"LIMIT"}});
+  fireEvent.click(screen.getByRole("radio", {name:"LIMIT"}));
   fireEvent.change(screen.getByRole("textbox", {name:"سعر الدخول"}), {target:{value:"100"}});
   fireEvent.change(screen.getByRole("textbox", {name:"وقف الخسارة"}), {target:{value:"90"}});
   fireEvent.change(screen.getByPlaceholderText("هدف 1"), {target:{value:"110"}});
@@ -625,7 +627,7 @@ it("shows the whole signed review, in Arabic, without guessing risk or targets",
     targets:[{price:"110.00",close_percent:35.5},{price:"126.75",close_percent:64.5}], notes,
     publication:{eligible_channel_count:1,channels:[{id:101,title:"قناة العقد الموقّع"}]} };
   render(<AnalystWorkspace/>);
-  fireEvent.change(screen.getByRole("combobox", {name:"تبديل نوع الدخول"}), {target:{value:"LIMIT"}});
+  fireEvent.click(screen.getByRole("radio", {name:"LIMIT"}));
   fireEvent.change(screen.getByRole("textbox", {name:"سعر الدخول"}), {target:{value:"100"}});
   fireEvent.change(screen.getByRole("textbox", {name:"وقف الخسارة"}), {target:{value:"90"}});
   fireEvent.change(screen.getByPlaceholderText("هدف 1"), {target:{value:"110"}});
@@ -647,7 +649,7 @@ it("shows the whole signed review, in Arabic, without guessing risk or targets",
   expect(review.getByRole("button", {name:"تأكيد وإنشاء"}).hasAttribute("disabled")).toBe(false);
   expect(h.noop).toHaveBeenCalledTimes(1);
   fireEvent.click(review.getByRole("button", {name:"تعديل الشروط"}));
-  expect(document.activeElement).toBe(screen.getByRole("heading", {name:"الأصل وطريقة الدخول"}));
+  expect(document.activeElement).toBe(screen.getByRole("heading", {name:"الأصل والسوق"}));
   expect(h.noop).toHaveBeenCalledTimes(1);
 });
 
@@ -742,13 +744,18 @@ it("copies draft exit terms only on request, rejects invalid terms in Arabic, an
 });
 
 it("presents unmodified exit metrics from the signed MARKET chart only while current", () => {
-  h.preview = {chart:{levels:[
+  h.preview = {worst_case_reward_risk_ratio:"1.73", chart:{levels:[
     {kind:"entry",number:null,price:"104",share_pct:null,distance_pct:"0",reward_risk:null},
     {kind:"stop",number:null,price:"90",share_pct:null,distance_pct:"-13.461538",reward_risk:null},
     {kind:"target",number:1,price:"110",share_pct:"100",distance_pct:"5.769231",reward_risk:"0.4286"},
   ],events:[]}};
   openMarket();
+  const summary = within(screen.getByRole("region", {name:"ملخص مباشر"}));
+  expect(summary.getAllByText("غير متاح")).toHaveLength(4);
   fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
+  expect(summary.getAllByText("غير متاح")).toHaveLength(2);
+  expect(summary.getByText("1.73R")).toBeTruthy();
+  expect(summary.getByText("-13.461538%")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", {name:"عرض سيناريوهات الخروج"}));
   const panel = within(screen.getByText("سيناريوهات الخروج قبل النشر").closest("details")!);
   expect(panel.getByText("0.4286R")).toBeTruthy();
@@ -760,6 +767,46 @@ it("presents unmodified exit metrics from the signed MARKET chart only while cur
   expect(h.noop).toHaveBeenCalledTimes(1);
   act(() => { vi.advanceTimersByTime(10_000); });
   expect(panel.queryByText("0.4286R")).toBeNull();
+  expect(summary.getAllByText("غير متاح")).toHaveLength(4);
   expect(panel.getByRole("status").textContent).toMatch(/غير متاح/);
   expect(h.noop).toHaveBeenCalledTimes(1);
+});
+
+it("places one numbered row per target, focuses newly added price, and edits price, percent and R in the same row", () => {
+  render(<AnalystWorkspace/>);
+  fireEvent.click(screen.getByRole("radio", {name:"LIMIT"}));
+  fireEvent.change(screen.getByRole("textbox", {name:"سعر الدخول"}), {target:{value:"100"}});
+  const stop = screen.getByRole<HTMLInputElement>("textbox", {name:"وقف الخسارة"});
+  fireEvent.change(screen.getByRole("textbox", {name:"نسبة الوقف (%)"}), {target:{value:"10"}});
+  expect(stop.value).toBe("90");
+  const table = within(screen.getByRole("region", {name:"الأهداف وتوزيع الخروج · Targets"})).getByRole("table");
+  const row = within(table).getAllByRole("row")[1];
+  const input = within(row).getByRole<HTMLInputElement>("textbox", {name:"سعر الهدف 1"});
+  fireEvent.change(within(row).getByRole("textbox", {name:"مضاعف المخاطرة للهدف 1"}), {target:{value:"2"}});
+  expect(input.value).toBe("120");
+  fireEvent.click(screen.getByRole("button", {name:"إضافة هدف"}));
+  const next = screen.getByRole<HTMLInputElement>("textbox", {name:"سعر الهدف 2"});
+  expect(document.activeElement).toBe(next);
+  expect(within(table).getAllByRole("rowheader").map(th=>th.textContent)).toEqual(["1","2"]);
+  fireEvent.change(screen.getByRole("textbox", {name:"نسبة الهدف 2"}), {target:{value:"15"}});
+  fireEvent.click(screen.getByRole("radio", {name:"SHORT"}));
+  expect(stop.value).toBe("110");
+  expect(input.value).toBe("120");
+  expect(next.value).toBe("85");
+  expect(within(row).queryByRole("button", {name:/تطبيق/})).toBeNull();
+});
+
+it("leaves an explicit stop and target price unchanged, and preserves a valid relative MARKET price through venue refresh", () => {
+  const view = openMarket();
+  const stop = screen.getByRole<HTMLInputElement>("textbox", {name:"وقف الخسارة"});
+  const target = screen.getByRole<HTMLInputElement>("textbox", {name:"سعر الهدف 1"});
+  fireEvent.change(screen.getByRole("textbox", {name:"نسبة الهدف 1"}), {target:{value:"10"}});
+  expect(target.value).toBe("114.5144");
+  h.quote = {...h.quote,price:105,price_exact:"105"};
+  view.rerender(<AnalystWorkspace/>);
+  expect(target.value).toBe("114.5144");
+  fireEvent.change(target, {target:{value:"115"}});
+  fireEvent.click(screen.getByRole("radio", {name:"SHORT"}));
+  expect(target.value).toBe("115");
+  expect(stop.value).toBe("90");
 });
