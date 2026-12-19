@@ -245,11 +245,16 @@ export default function Historical() {
     }
   };
 
-  return <DashboardLayout><div dir="rtl" className="mx-auto min-w-0 max-w-[1380px]">
+  return <DashboardLayout><main dir="rtl" className="mx-auto min-w-0 max-w-[1380px]">
     <div className="mb-8"><p className="mb-2 text-xs font-semibold uppercase tracking-[.2em] text-violet-300">استقبال وتحليل ومراجعة</p><h1 className="text-3xl font-semibold">التدقيق التاريخي</h1><p className="mt-2 max-w-3xl text-sm leading-6 text-muted-foreground">ألصق رسالة أو ارفع ملفًا. تعرض الصفحة ما استلمه واستخرجه وما يحتاج إلى مراجعة، دون إنشاء توصية أو صفقة حية. استقبال الصور عبر Telegram.</p></div>
 
-    {account && historical.isFetchedAfterMount && !historical.isError && historical.data?.channel_audit_enabled === true
-      && <ChannelAuditEntry key={`channel-audit-${account}`} scopeKey={account} />}
+    {account && historical.isFetchedAfterMount && !historical.isError && (
+      historical.data?.channel_audit_enabled === true
+        ? <ChannelAuditEntry key={`channel-audit-${account}`} scopeKey={account} />
+        : historical.data?.channel_audit_enabled === false
+          ? <p className="mb-4 rounded-xl border border-white/10 bg-card p-3 text-sm text-muted-foreground">تدقيق القنوات العامة غير مفعّل الآن. يمكنك متابعة مسار الاستقبال التاريخي أدناه.</p>
+          : null
+    )}
 
     <ChannelAuditLinkCheck key={account} sourceUri={sourceUri} onReadDelivery={publicRef =>
       api.capitalguard.analyst.recommendationPublication.query({ publicRef, includeLinkEvidence: true, includePostAudit: true })} onUseAsSource={uri => {
@@ -290,7 +295,7 @@ export default function Historical() {
       {ledgerPaused ? <WorkspaceReadState state="loading" className="mt-3" message="قراءة السجل التاريخي متوقفة مؤقتاً. ستستأنف عند عودة الاتصال." />
         : ledgerReading ? <WorkspaceReadState state="loading" className="mt-3" message="جارٍ تحميل سجل المتابعة التاريخي…" />
         : !ledger ? <WorkspaceReadState state="failure" className="mt-3" message="تعذر تحميل سجل المتابعة التاريخي. أعد القراءة للمحاولة مرة أخرى." onRetry={() => { void historical.refetch({cancelRefetch: false}); }} /> : rows.length === 0 ? <WorkspaceReadState state="empty" className="mt-3" message="لا توجد إشارات تاريخية منسوبة إلى هذا الحساب حالياً." /> : <><div className="grid gap-3 md:hidden">{rows.map(record => <HistoryCard key={record.public_ref} record={record}/>)}</div><div className="hidden overflow-x-auto md:block"><table className="w-full min-w-[760px] text-right"><thead className="text-[11px] uppercase tracking-[.12em] text-muted-foreground"><tr><th className="pb-3">السجل</th><th className="pb-3">الأصل</th><th className="pb-3">الاتجاه</th><th className="pb-3">الحالة</th><th className="pb-3">الثقة</th><th className="pb-3">الترتيب</th><th className="pb-3">وقت القرار المسجّل</th></tr></thead><tbody>{rows.map(record => <tr key={record.public_ref} className="border-t border-white/6 text-sm"><td className="py-4 font-mono text-xs text-violet-200">{record.public_ref}</td><td className="py-4 font-medium">{record.asset ?? "—"}</td><td className="py-4">{historyDirection(record.side)}</td><td className="py-4"><StatusPill value={record.status}/></td><td className="py-4"><StatusPill value={record.trust_tier}/></td><td className="py-4">{record.eligible_for_ranking ? "مؤهل" : "غير مؤهل"}</td><td className="py-4 text-xs text-muted-foreground"><HistoryTime value={record.decision_timestamp}/></td></tr>)}</tbody></table></div></>}</section>
-  </div></DashboardLayout>;
+  </main></DashboardLayout>;
 }
 
 function HistoryCard({ record }: { record: { public_ref: string; asset: string | null; side: string | null; status: string; trust_tier: string; eligible_for_ranking: boolean; decision_timestamp: string | null } }) { return <article className="rounded-2xl border border-white/7 bg-white/[.025] p-4"><div className="flex items-start justify-between gap-3"><div><p className="font-mono text-[11px] text-violet-200">{record.public_ref}</p><p className="mt-1 text-sm font-medium">{record.asset ?? "—"} · {historyDirection(record.side)}</p><p className="mt-1 text-xs text-muted-foreground">وقت القرار المسجّل: <HistoryTime value={record.decision_timestamp}/></p></div><StatusPill value={record.status}/></div><div className="mt-3 flex flex-wrap gap-2"><StatusPill value={record.trust_tier}/><span className="text-xs text-muted-foreground">{record.eligible_for_ranking ? "مؤهل للترتيب" : "غير مؤهل"}</span></div></article>; }

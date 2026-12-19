@@ -8,7 +8,7 @@ import { trpc } from "@/lib/trpc";
 import { localizedUserTradeEventLabel } from "@/lib/user-trade-event-copy";
 import { BellRing, CircleGauge, ListTree, LoaderCircle, X } from "lucide-react";
 import React, { useEffect, useRef, useState } from "react";
-import { Link, useLocation, useSearch } from "wouter";
+import { useLocation, useSearch } from "wouter";
 import type { CoreTraderRecommendation } from "../../../server/core-adapter";
 
 export default function Recommendations() {
@@ -160,8 +160,7 @@ export default function Recommendations() {
   if (sort === "asset") visibleRows.sort((a, b) => a.asset.localeCompare(b.asset) || a.public_ref.localeCompare(b.public_ref));
   if (sort === "status") visibleRows.sort((a, b) => a.status.localeCompare(b.status) || a.public_ref.localeCompare(b.public_ref));
 
-  return <DashboardLayout><div dir="rtl" className="mx-auto max-w-[1380px]">
-    <Link href="/portfolio" className="mb-4 inline-block text-sm text-cyan-200 underline">العودة إلى مراكزي وتوصياتي</Link>
+  return <DashboardLayout><main dir="rtl" className="mx-auto max-w-[1380px]">
     <div id="recommendations" className="mb-8 flex flex-col justify-between gap-4 lg:flex-row lg:items-end"><div><p className="mb-2 text-xs font-semibold uppercase tracking-[.2em] text-cyan-300">متابعة المراكز</p><h1 className="text-3xl font-semibold">التوصيات المتتبعة</h1><p className="mt-2 text-sm text-muted-foreground">افتح أي توصية لترى حالتها وأهدافها وما تغيّر فيها.</p></div><div className="flex gap-3 text-xs text-muted-foreground"><span className="inline-flex items-center gap-1"><BellRing className="h-4 w-4 text-cyan-300" />تنبيهات مرئية آمنة</span><span className="inline-flex items-center gap-1"><CircleGauge className="h-4 w-4 text-violet-300" />لا تنفيذ تلقائي</span></div></div>
     <SectionTitle title="سجل الحساب" action={data?.as_of ? <span className="text-xs text-cyan-200">تحديث {new Date(data.as_of).toLocaleString("ar-SA")}</span> : undefined} />
     {!query.isLoading && !query.isError && data ? <section className="mt-5 rounded-3xl border border-white/8 bg-card/70 p-4"><div className="grid gap-3 sm:grid-cols-4"><Summary label="السجلات المعروضة هنا" value={rows.length} tone="cyan"/><Summary label="بانتظار التفعيل" value={(statusCounts.PENDING_ACTIVATION ?? 0) + (statusCounts.WATCHLIST ?? 0)} tone="amber"/><Summary label="مفعلة" value={statusCounts.ACTIVATED ?? 0} tone="emerald"/><Summary label="مغلقة/ملغاة" value={(statusCounts.CLOSED ?? 0) + (statusCounts.CANCELLED ?? 0)} tone="violet"/></div><p className="mt-3 text-xs leading-6 text-muted-foreground">يقتصر العدّ والبحث والتصفية على أحدث السجلات المعروضة هنا. قد توجد سجلات أقدم غير معروضة.</p><div className="mt-4 flex flex-wrap gap-2" role="tablist" aria-label="تصفية التوصيات"><FilterButton active={statusFilter === "ALL"} onClick={() => setStatusFilter("ALL")}>الكل</FilterButton><FilterButton active={statusFilter === "WATCHLIST"} onClick={() => setStatusFilter("WATCHLIST")}>قيد المتابعة</FilterButton><FilterButton active={statusFilter === "PENDING_ACTIVATION"} onClick={() => setStatusFilter("PENDING_ACTIVATION")}>بانتظار التفعيل</FilterButton><FilterButton active={statusFilter === "ACTIVATED"} onClick={() => setStatusFilter("ACTIVATED")}>مفعلة</FilterButton><FilterButton active={statusFilter === "CLOSED"} onClick={() => setStatusFilter("CLOSED")}>مغلقة</FilterButton><FilterButton active={statusFilter === "CANCELLED"} onClick={() => setStatusFilter("CANCELLED")}>ملغاة</FilterButton></div></section> : null}
@@ -188,7 +187,7 @@ export default function Recommendations() {
       </article>;
     })}</div> : null}
     {selectedRef ? detailSheet(selectedRef) : null}
-  </div></DashboardLayout>;
+  </main></DashboardLayout>;
 
   function detailSheet(ref: string) {
     const response = detailQuery.isError || detailQuery.fetchStatus === "paused" ? undefined : detailQuery.data;

@@ -12,11 +12,11 @@ import { WorkspaceAccess } from "./WorkspaceAccess";
 afterEach(() => { cleanup(); auth.role = null; auth.error = null; auth.refresh.mockReset(); });
 describe("governance destinations and direct links", () => {
   it.each([
-    ["admin", true, ["positions", "create", "audit", "operations", "risk"]],
-    ["admin", false, ["positions", "audit", "operations", "risk"]],
-    ["analyst", true, ["positions", "create", "audit", "risk"]],
-    ["analyst", false, ["positions", "audit", "risk"]],
-    ["trader", false, ["positions", "risk"]],
+    ["admin", true, ["positions", "create", "audit", "analysts", "risk", "operations"]],
+    ["admin", false, ["positions", "audit", "analysts", "risk", "operations"]],
+    ["analyst", true, ["positions", "create", "audit", "analysts", "risk"]],
+    ["analyst", false, ["positions", "audit", "analysts", "risk"]],
+    ["trader", false, ["positions", "analysts", "risk"]],
     ["user", false, []],
     ["unknown", true, []],
     [null, false, []],

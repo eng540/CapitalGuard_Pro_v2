@@ -127,7 +127,7 @@ export default function Admin() {
     if (action === "replay") { setReplayingBatchId(batch.id); replayBinance.mutate({ batchId: batch.id }); }
     setDecision(null);
   };
-  return <DashboardLayout><div dir="rtl" className="mx-auto max-w-[1380px]">
+  return <DashboardLayout><main dir="rtl" className="mx-auto max-w-[1380px]">
     <div className="mb-6"><p className="mb-2 text-xs font-semibold uppercase tracking-[.2em] text-amber-300">مراجعة المالك</p><h1 className="text-3xl font-semibold">العمليات</h1><p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">ابدأ بمراجعة الدفعات، ثم افحص الأدلة أو أعد التحليل. يُحفظ سبب كل قرار.</p></div><nav aria-label="أقسام العمليات" className="mb-6 grid grid-cols-2 gap-2 rounded-2xl border border-white/8 bg-card/60 p-2 sm:grid-cols-4"><a href="#review-queue" className="rounded-xl px-3 py-2 text-center text-xs text-amber-100 transition hover:bg-amber-300/10">المراجعة</a><a href="#readiness" className="rounded-xl px-3 py-2 text-center text-xs text-amber-100 transition hover:bg-amber-300/10">الجاهزية</a><a href="#operations-feed" className="rounded-xl px-3 py-2 text-center text-xs text-amber-100 transition hover:bg-amber-300/10">الأحداث</a><a href="#quality" className="rounded-xl px-3 py-2 text-center text-xs text-amber-100 transition hover:bg-amber-300/10">الجودة</a></nav>
     <PreviewNotice isLive={hasLiveConnection} />
     {hasLiveConnection && <AnalystAssignment />}
@@ -231,7 +231,7 @@ export default function Admin() {
         <AlertDialogFooter><AlertDialogCancel>إلغاء</AlertDialogCancel><AlertDialogAction disabled={decision.action === "approve" && !approveReady} onClick={applyDecision}>تأكيد {decisionLabels[decision.action]}</AlertDialogAction></AlertDialogFooter>
       </AlertDialogContent>}
     </AlertDialog>
-  </div></DashboardLayout>;
+  </main></DashboardLayout>;
 }
 
 function Rule({ title, detail }: { title: string; detail: string }) { return <div className="rounded-2xl border border-white/8 bg-white/[.025] p-5"><h3 className="font-semibold">{title}</h3><p className="mt-3 text-xs leading-5 text-muted-foreground">{detail}</p></div>; }
