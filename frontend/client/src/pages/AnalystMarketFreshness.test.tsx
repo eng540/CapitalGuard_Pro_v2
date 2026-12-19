@@ -26,6 +26,7 @@ vi.mock("@/lib/trpc", () => ({trpc: {
       h.options = options;
       return {data:h.quote, dataUpdatedAt:h.updated, refetch:h.refresh, isLoading:false};
     }}},
+    recommendationChartMarket: {useQuery: () => ({})},
     analyst: {
       dashboard:{useQuery: () => ({...h.dashboardRead,refetch:h.dashboardRefetch})}, assets:{useQuery: () => ({data:h.assets})}, publicationChannels:{useQuery: () => ({data:h.channels,...h.channelRead,refetch:h.channelRefetch})},
       recommendationAttempt:{useQuery: () => ({data:h.recovery})}, recommendationPublication:{useQuery: (input: {publicRef:string}, options: {refetchInterval: NonNullable<typeof h.pubPolicy>}) => {
@@ -715,4 +716,50 @@ it("copies a matching signed MARKET entry into the decision aid only, with no pr
   expect(realStop.value).toBe("90");
   expect(h.noop).toHaveBeenCalledTimes(1);
   expect(screen.getByRole<HTMLButtonElement>("button",{name:"تأكيد وإنشاء"}).disabled).toBe(false);
+});
+
+it("copies draft exit terms only on request, rejects invalid terms in Arabic, and never requests Core", () => {
+  openMarket();
+  const summary = screen.getByText("سيناريوهات الخروج قبل النشر");
+  fireEvent.click(summary);
+  const panel = within(summary.closest("details")!);
+  const copy = panel.getByRole("button", {name:"انسخ أسعار وحصص المسودة للعرض"});
+  expect(panel.queryByRole("rowheader", {name:"الهدف 1"})).toBeNull();
+  const target = screen.getByPlaceholderText<HTMLInputElement>("هدف 1");
+  fireEvent.change(target, {target:{value:"100"}});
+  fireEvent.click(copy);
+  expect(panel.getByRole("alert").textContent).toMatch(/رفض النسخ: هدف 1/);
+  fireEvent.change(target, {target:{value:"110"}});
+  fireEvent.click(copy);
+  const row = panel.getByRole("rowheader", {name:"الهدف 1"}).closest("tr")!;
+  expect(within(row).getByText("110")).toBeTruthy();
+  expect(within(row).getByText("100%")).toBeTruthy();
+  expect(within(row).getAllByText("غير متاح")).toHaveLength(2);
+  expect(target.value).toBe("110");
+  fireEvent.change(target, {target:{value:"115"}});
+  expect(panel.queryByText("110")).toBeNull();
+  expect(h.noop).not.toHaveBeenCalled();
+});
+
+it("presents unmodified exit metrics from the signed MARKET chart only while current", () => {
+  h.preview = {chart:{levels:[
+    {kind:"entry",number:null,price:"104",share_pct:null,distance_pct:"0",reward_risk:null},
+    {kind:"stop",number:null,price:"90",share_pct:null,distance_pct:"-13.461538",reward_risk:null},
+    {kind:"target",number:1,price:"110",share_pct:"100",distance_pct:"5.769231",reward_risk:"0.4286"},
+  ],events:[]}};
+  openMarket();
+  fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
+  fireEvent.click(screen.getByRole("button", {name:"عرض سيناريوهات الخروج"}));
+  const panel = within(screen.getByText("سيناريوهات الخروج قبل النشر").closest("details")!);
+  expect(panel.getByText("0.4286R")).toBeTruthy();
+  expect(panel.getByText("5.769231%")).toBeTruthy();
+  const stop = panel.getByRole("rowheader", {name:"الوقف"}).closest("tr")!;
+  expect(within(stop).getByText("-13.461538%")).toBeTruthy();
+  expect(within(stop).getAllByText("غير متاح")).toHaveLength(2);
+  expect(screen.getByRole<HTMLButtonElement>("button",{name:"تأكيد وإنشاء"}).disabled).toBe(false);
+  expect(h.noop).toHaveBeenCalledTimes(1);
+  act(() => { vi.advanceTimersByTime(10_000); });
+  expect(panel.queryByText("0.4286R")).toBeNull();
+  expect(panel.getByRole("status").textContent).toMatch(/غير متاح/);
+  expect(h.noop).toHaveBeenCalledTimes(1);
 });
