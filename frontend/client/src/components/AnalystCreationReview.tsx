@@ -87,7 +87,7 @@ export function AnalystCreationReview({ preview, headingRef, liveExact, delta, o
       <ReviewFact label="الرمز"><Value value={preview.asset}/></ReviewFact>
       <ReviewFact label="السوق">{marketLabel}</ReviewFact>
       <ReviewFact label="الاتجاه">{sideLabel}</ReviewFact>
-      <ReviewFact label="نوع الدخول · Entry Type">{orderLabel}<bdi className="ms-1">{preview.order_type}</bdi></ReviewFact>
+      <ReviewFact label="نوع الدخول">{orderLabel}</ReviewFact>
       <ReviewFact label={marketOrder ? "سعر المعاينة الموقّع" : preview.order_type === "STOP_MARKET" ? "سعر التفعيل" : "سعر الدخول"}><Value value={decimal(preview.entry) ? preview.entry : null}/></ReviewFact>
       <ReviewFact label="وقف الخسارة"><Value value={decimal(preview.stop_loss) ? preview.stop_loss : null}/></ReviewFact>
       {preview.market === "Futures" ? <ReviewFact label="الرافعة">{typeof preview.leverage_x === "number" && Number.isFinite(preview.leverage_x) ? <bdi>{preview.leverage_x}×</bdi> : preview.leverage_x === null ? "غير محددة" : unavailable}</ReviewFact> : null}
