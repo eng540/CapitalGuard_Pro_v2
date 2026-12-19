@@ -14,17 +14,34 @@ import re
 from .closed_result import classify_closed_result
 
 ANALYSIS_WITHOUT_NUMBERS = "ANALYSIS_WITHOUT_NUMBERS"
+UPDATE = "UPDATE"
 REVIEW_REQUIRED = "REVIEW_REQUIRED"
 CLASSIFIED_ONLY = "CLASSIFIED_ONLY"
 TARGET_STUDY = "TARGET_STUDY"
 _MISSING = object()
 _ANALYSIS = re.compile(r"^\s*(?:market\s+|technical\s+)?(?:analysis|outlook|تحليل|نظرة)(?!\w)", re.I)
 _CLAIM = re.compile(r"^\s*(?:tp\s*\d*\s*hit|target\s+(?:hit|reached)|(?:تم\s+تحقيق|تحقق)\s+الهدف)\s*[.!]?\s*$", re.I | re.M)
+# A percent target is proven only when the wording states what the percent
+# measures: an explicit price move, or a signed percent labelled profit.
+# A bare "TP1: 10%" is ambiguous (move, profit, share) and never proven.
 _TARGET_PERCENT = re.compile(
-    r"^\s*(?:[-•]\s*)?(?:tp|targets?|(?:ال)?هدف)(?:\s*\d{1,2})?\s*[:：]\s*[+]?\d+(?:[.٫]\d+)?\s*[%٪]\s*$", re.I | re.M,
+    r"^\s*(?:[-•]\s*)?(?:(?:target\s+price\s+(?:move|change)|حركة\s+سعر\s+الهدف)\s*[:：]?\s*\+?\d+(?:[.٫]\d+)?\s*[%٪]"
+    r"|(?:tp|targets?|(?:ال)?هدف)(?:\s*\d{1,2})?\s*[:：]?\s*\+\d+(?:[.٫]\d+)?\s*[%٪]\s*(?:profit|ربح)"
+    r"|(?:tp|targets?|(?:ال)?هدف)(?:\s*\d{1,2})?\s*[:：]\s*\d+(?:[.٫]\d+)?\s*[%٪]\s+(?:profit|ربح))\s*$", re.I | re.M,
+)
+# Any target-labelled percent that is not explicit wording is ambiguous,
+# wherever it sits on the line ("TP1: 10% 🚀", "Targets: 10%, 20%"). A price
+# target with a parenthetical share ("TP1: 120 (30%)") does not match: the
+# percent there does not immediately follow the target label.
+_TARGET_PERCENT_AMBIGUOUS = re.compile(
+    r"(?:tp|targets?|(?:ال)?هدف)(?:\s*\d{1,2})?\s*[:：]?\s*[+]?\d+(?:[.٫]\d+)?\s*[%٪]", re.I,
+)
+_UPDATE = re.compile(
+    r"(?:^\s*(?:update|تحديث)(?!\w)|(?:\b(?:close|cancel(?:led)?|move\s+(?:sl|stop)|adjust)\b|إغلاق|اغلاق|إلغاء|الغاء|نقل\s+(?:ال)?وقف|تعديل\s+(?:ال)?هدف)"
+    r"[^\n]{0,40}?(?:\b(?:sl|stop|target|position|recommendation)\b|وقف|هدف|صفقة|توصية))", re.I | re.M,
 )
 _STOP = re.compile(r"(?:\b(?:sl|stop(?:\s+loss)?)\b|(?<!\w)(?:ال)?وقف(?!\w)|ستوب)", re.I)
-_CATEGORIES = frozenset({ANALYSIS_WITHOUT_NUMBERS, REVIEW_REQUIRED, "COMPLETE", "ENTRY_ZONE", "NO_STATED_STOP", "PERCENT_TARGET", "SUCCESS_CLAIM"})
+_CATEGORIES = frozenset({ANALYSIS_WITHOUT_NUMBERS, REVIEW_REQUIRED, UPDATE, "COMPLETE", "ENTRY_ZONE", "NO_STATED_STOP", "PERCENT_TARGET", "SUCCESS_CLAIM"})
 _ELIGIBLE_RECEIPTS = frozenset({"STAGED", "INGESTED", "DUPLICATE", "AWAITING_AI_READ", CLASSIFIED_ONLY, TARGET_STUDY})
 
 
@@ -60,17 +77,35 @@ def classify_message(raw_text: str | None, projection: dict | None = None, *, ha
         all(p > max(limit_prices) for p in prices) if side == "LONG" else all(p < min(limit_prices) for p in prices)
     )
     valid_stop = structure and stop is not None and (stop < min(limit_prices) if side == "LONG" else stop > max(limit_prices))
-    percent_target = bool(_TARGET_PERCENT.search(text))
+    # Ambiguity is per percent, not per post: one explicit percent target
+    # never proves a second bare one in the same post ("Target price move:
+    # 10%" beside "TP2: 20%" stays ambiguous), so an ambiguous match counts
+    # unless an explicit match covers that very percent.
+    explicit_spans = [match.span() for match in _TARGET_PERCENT.finditer(text)]
+    percent_target_explicit = bool(explicit_spans)
+    percent_target_ambiguous = any(
+        not any(start <= match.start() and match.end() <= end for start, end in explicit_spans)
+        for match in _TARGET_PERCENT_AMBIGUOUS.finditer(text))
+    # The PERCENT_TARGET label names the form, proven or not (existing
+    # contract); percent_target_ambiguous is what bars simulation.
+    percent_target = percent_target_explicit or percent_target_ambiguous
     missing = proposal.get("missing_fields") or []
     no_stop = bool(structure and (valid_targets or percent_target) and terms.get("stop_loss") in (None, "")
                    and not has_media and not conflicted and not needs_review and not _STOP.search(text)
                    and isinstance(missing, (list, tuple)) and all(field == "stop_loss" for field in missing))
     claim = bool(classify_closed_result(text) or _CLAIM.search(text))
+    claimed = re.search(r"(?i)\btp\s*(\d{1,2})\s*hit\b|(?:الهدف|هدف)\s*(\d{1,2})", text) if claim else None
+    claimed_target_index = int(next(g for g in claimed.groups() if g)) if claimed else None
 
     if claim:
         kind = "SUCCESS_CLAIM"
     elif not has_media and not structure and not any(ch.isnumeric() for ch in text) and _ANALYSIS.match(text):
         kind = ANALYSIS_WITHOUT_NUMBERS
+    elif _UPDATE.search(text) and not (not conflicted and not needs_review
+                                       and proposal.get("status") == "SUCCESS" and valid_targets and valid_stop):
+        # An update references an earlier recommendation; it is never a new
+        # standalone recommendation and never modifies the original.
+        kind = UPDATE
     elif not conflicted and not needs_review and structure and percent_target:
         kind = "PERCENT_TARGET"
     elif no_stop:
@@ -81,13 +116,23 @@ def classify_message(raw_text: str | None, projection: dict | None = None, *, ha
     else:
         kind = REVIEW_REQUIRED
 
+    zone_bounds = None
+    if zone:
+        low, high = min(limit_prices), max(limit_prices)
+        zone_bounds = {"first": format(low, "f"), "middle": format((low + high) / 2, "f"),
+                       "last": format(high, "f")}
     return {
         "kind": kind,
         "entry_zone": zone,
+        "entry_zone_bounds": zone_bounds,
+        "update_of": None,
         "percent_target": percent_target,
+        "percent_target_explicit": percent_target_explicit,
+        "percent_target_ambiguous": percent_target_ambiguous,
         "risk": "UNDEFINED" if no_stop else ("STOP_STATED" if valid_stop and not needs_review and not conflicted else "UNRESOLVED"),
         "full_hit_cohort_candidate": kind in {"COMPLETE", "ENTRY_ZONE"},
         "claim_comparison": "ORIGINAL_NOT_VERIFIED" if claim else None,
+        "claimed_target_index": claimed_target_index,
     }
 
 

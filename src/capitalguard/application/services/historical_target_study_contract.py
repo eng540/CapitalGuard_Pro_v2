@@ -11,7 +11,10 @@ from .historical_target_observations import TargetTerm, _positive
 _NUMBER = r"[0-9]+(?:\.[0-9]+)?"
 _ENTRY = re.compile(rf"(?im)^\s*(?:entry|الدخول|دخول)\s*[:：]\s*({_NUMBER})\s*$")
 _TARGET = re.compile(rf"(?im)^\s*(?:tp\s*[0-9]*|target\s*[0-9]*|(?:ال)?هدف\s*[0-9]*)\s*[:：]\s*({_NUMBER})\s*$")
-_DISTANCE = re.compile(rf"(?im)^\s*(?:target\s+price\s+move|target\s+price\s+change|حركة\s+سعر\s+الهدف)\s*[:：]\s*({_NUMBER})\s*[%٪]\s*$")
+# A percent distance is proven only when the wording states what it measures:
+# an explicit price move, or a signed/labelled profit percent. A bare
+# "TP1: 10%" is ambiguous (move, profit or share) and never proven here.
+_DISTANCE = re.compile(rf"(?im)^\s*(?:(?:target\s+price\s+(?:move|change)|حركة\s+سعر\s+الهدف)\s*[:：]?\s*\+?({_NUMBER})\s*[%٪]|(?:tp\s*[0-9]*|target\s*[0-9]*|(?:ال)?هدف\s*[0-9]*)\s*[:：]?\s*\+({_NUMBER})\s*[%٪]\s*(?:profit|ربح)|(?:tp\s*[0-9]*|target\s*[0-9]*|(?:ال)?هدف\s*[0-9]*)\s*[:：]\s*({_NUMBER})\s*[%٪]\s+(?:profit|ربح))\s*$")
 _PLAIN_STOP = re.compile(rf"(?im)^\s*(?:sl|stop(?:\s*loss)?|(?:ال)?وقف(?:\s+الخسارة)?|ستوب)\s*[:：]\s*({_NUMBER})\s*$")
 _STOP = re.compile(r"(?i)(?<!\w)(?:sl|stop(?:\s*loss)?|(?:ال)?وقف(?:\s+الخسارة)?|ستوب)(?!\w)")
 _DIRECTION = re.compile(r"(?i)(?<!\w)(LONG|SHORT|شراء|بيع)(?!\w)")
@@ -59,7 +62,7 @@ def validate_target_study_candidate(raw_text: str, candidate: object) -> dict | 
         return None
     wanted = []
     for pattern, unit in ((_TARGET, "PRICE"), (_DISTANCE, "PRICE_MOVE_PCT")):
-        wanted.extend((match.start(), unit, _positive(match.group(1))) for match in pattern.finditer(raw_text))
+        wanted.extend((match.start(), unit, _positive(next(g for g in match.groups() if g))) for match in pattern.finditer(raw_text))
     wanted.sort()
     targets = candidate.get("targets")
     if not isinstance(targets, list) or not wanted or len(targets) != len(wanted) or len(wanted) > 16:

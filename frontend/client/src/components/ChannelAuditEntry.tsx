@@ -29,6 +29,12 @@ const sourceFailures = new Map<string, string>([
 const reasons: Record<string, string> = {
   REPOST_OUTSIDE_SCOPE: "إعادة نشر خارج النطاق", DUPLICATE_TEXT: "نص مطابق مكرر",
   ANALYSIS_WITHOUT_NUMBERS: "تحليل بلا أرقام", SUCCESS_CLAIM: "منشور يروي نتيجة سابقة",
+  UPDATE_OF_ORIGINAL: "تحديث على توصية سابقة لا يحسب توصية جديدة",
+  NO_STATED_STOP_UNDEFINED_RISK: "بلا وقف مذكور؛ المخاطرة غير معرفة",
+  PERCENT_TARGET_NOT_PROVEN: "هدف بالنسبة لم يثبت من الدخول المكتوب",
+  PERCENT_TARGET_AMBIGUOUS: "هدف بالنسبة ملتبس: لا يبين هل النسبة حركة سعر أم ربح أم حصة",
+  ENTRY_ZONE_EDGE_POLICY_NOT_PROVEN: "منطقة دخول بلا سياسة حافة مثبتة للمحاكاة",
+  AUDIT_INTERRUPTED: "توقف التدقيق قبل تسوية هذا المنشور",
   EDIT_MARKER_VISIBLE: "تعديل ظاهر في Telegram", TEXT_OR_TIMESTAMP_UNAVAILABLE: "نص أو وقت نشر غير متاح",
   HISTORICAL_WINDOW_NOT_FINISHED: "لم تكتمل نافذة المحاكاة بعد", AUDIT_TIME_BUDGET: "انتهت مهلة التدقيق",
   EXTRACTION_RATE_LIMITED: "بلغ القارئ حد المعدل", EXTRACTION_UNAVAILABLE: "القارئ غير متاح",
@@ -79,9 +85,9 @@ export function ChannelAuditResult({ result }: { result: PublicChannelAudit | Fo
       </>}
       {!rejected && result.limit_reached && <p>بلغت القراءة حدّ العينة الأولى؛ قد توجد منشورات عامة أقدم.</p>}
     </> : <p className="mt-1">إعادة توجيه مثبتة لرسالة واحدة بتاريخ <Stamp value={result.published_at} />؛ لا يشمل سجل القناة. نافذة المحاكاة المسجلة: <Stamp value={result.scope_start} /> إلى <Stamp value={result.scope_end} />.</p>}
-    {!acquiring && !rejected && <><p className="mt-3 text-muted-foreground">المقام هو عناصر هذه القراءة بعد الاستبعادات؛ تغطية المحاكاة تخص هذا المقام فقط.</p>
+    {!acquiring && !rejected && <><p className="mt-3 text-muted-foreground">مقام التغطية هو عناصر هذه القراءة بعد الاستبعادات، والمحسوبة هي المحاكاة المكتملة وحدها؛ لا يختلط المقامان.</p>
     <dl className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
-      {[["المشاهد",report.observed],["المقام بعد الاستبعادات",report.denominator],["المستبعد",report.excluded],
+      {[["المشاهد",report.observed],["المقام بعد الاستبعادات",report.coverage_denominator ?? report.denominator],["المحسوبة",report.calculated ?? report.fully_replayed],["المستبعد",report.excluded],
         ["غير قابل للتدقيق",report.non_auditable],["قيد المعالجة",report.pending],["محاكاة مكتملة",report.fully_replayed],
         ["تغطية المحاكاة",report.coverage.denominator > 0 ? `${report.coverage.numerator} من ${report.coverage.denominator}` : "لا مقام"]].map(([label, value]) =>
         <div key={label} className="rounded-lg bg-white/5 px-2 py-2"><dt className="text-muted-foreground">{label}</dt><dd className="font-medium"><bdi>{value}</bdi></dd></div>)}
@@ -89,7 +95,7 @@ export function ChannelAuditResult({ result }: { result: PublicChannelAudit | Fo
     {report.excluded > 0 && <><h4 className="mt-3 font-medium">أسباب الاستبعاد</h4><ul>{tallies(report.exclusion_reasons)}</ul></>}
     {report.non_auditable > 0 && <><h4 className="mt-3 font-medium">لماذا تعذر التدقيق؟</h4><ul>{tallies(report.non_auditable_reasons)}</ul></>}
     {summaryPresent ? <><h4 className="mt-3 font-medium">نتائج المحاكاة المكتملة في هذه العينة فقط</h4><ul>{tallies(report.sample_outcomes ?? {})}</ul></>
-      : <p className="mt-3 text-muted-foreground">{isPublic ? `لا يظهر ملخص أداء قبل اكتمال النطاق وكفاية العينة: ${result.min_sample} محاكاة كاملة على الأقل وتغطية ${result.min_coverage_percent}٪ من المقام.` : "هذه نتيجة رسالة واحدة؛ لا يصدر منها ملخص أداء لقناة."}</p>}
+      : <p className="mt-3 text-muted-foreground">{isPublic ? `لا يظهر ملخص أداء قبل اكتمال النطاق وكفاية العينة: ${result.min_sample} محاكاة كاملة على الأقل وتغطية ${result.min_coverage_percent}٪ من مقام التغطية.` : "هذه نتيجة رسالة واحدة؛ لا يصدر منها ملخص أداء لقناة."}</p>}
     <details className="mt-3"><summary>مصادر الأسعار من Core</summary>
       {result.price_sources.length ? <ul className="mt-1 list-inside list-disc">{result.price_sources.map((source, i) =>
         <li key={i}><bdi>{source.name ?? "غير معلن"}</bdi> · حالة المصدر: {source.status === "UNVERIFIABLE" ? "غير متحقق زمنياً" : source.status === "VERIFIED" ? "متحقق" : source.status === "UNAVAILABLE" ? "غير متاح" : "حالة غير معلنة"} · وقت الجلب: <Stamp value={source.as_of} /></li>)}</ul> : <p>لم يسجل Core مصدر أسعار لهذه النتيجة.</p>}
