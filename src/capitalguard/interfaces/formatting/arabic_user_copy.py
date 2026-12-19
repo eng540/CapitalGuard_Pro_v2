@@ -195,3 +195,16 @@ CHANNEL_AUDIT: Final = {
     "notFullChannel": "لا نعرض تدقيقاً كاملاً إذا لم تثبت صلاحية القراءة أو اكتمال تغطية الفترة.",
     "noAuditedMessages": "لم تُدقّق أي رسالة بعد.",
 }
+
+
+# Personal recommendation state as shown in the trader's two existing views.
+TRADER_RECOMMENDATION_STATUS: Final = {
+    "unknown": "الحالة غير متاحة",
+    "labels": {
+        "WATCHLIST": "قيد المتابعة",
+        "PENDING_ACTIVATION": "بانتظار التفعيل",
+        "ACTIVATED": "صفقة مفعّلة",
+        "CLOSED": "صفقة مغلقة",
+        "CANCELLED": "أُلغي التتبع",
+    },
+}
