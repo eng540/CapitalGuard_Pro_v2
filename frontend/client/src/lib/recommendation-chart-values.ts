@@ -12,6 +12,16 @@ export function recordedCandleWindow(snapshot: RecommendationChartMarket | null)
   return slots.size > 0 ? { start, end, slots } : null;
 }
 
+/** A recorded instant is UTC or carries an offset. Do not infer a timezone or mix bidi marks with digits. */
+export function recordedUtcTimestamp(value: unknown): string | null {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) return null;
+  const date = value.slice(0, 10);
+  const day = Date.parse(`${date}T00:00:00Z`);
+  if (!Number.isFinite(day) || new Date(day).toISOString().slice(0, 10) !== date) return null;
+  const stamp = Date.parse(value);
+  return Number.isFinite(stamp) ? `${new Date(stamp).toISOString().slice(0, 19).replace("T", " ")} UTC` : null;
+}
+
 /** Preserve a recorded decimal as text. Number conversion only validates it and allows plotting. */
 export function recordedDecimal(value: unknown): string | null {
   const text = typeof value === "string" ? value.trim() : typeof value === "number" ? String(value) : "";
