@@ -20,6 +20,7 @@ def generate(check: bool) -> None:
         "recordedPriceLevelsCopy": "RECORDED_PRICE_LEVELS",
         "channelAuditCopy": "CHANNEL_AUDIT",
         "traderRecommendationStatusCopy": "TRADER_RECOMMENDATION_STATUS",
+        "traderPositionSnapshotCopy": "TRADER_POSITION_SNAPSHOT",
     }
     output = "// Generated from arabic_user_copy.py; do not edit by hand.\n" + "".join(
         f"export const {name} = {json.dumps(dictionary[key], ensure_ascii=False, indent=2)} as const;\n"

@@ -338,7 +338,7 @@ describe("Workspace R4.1 live read model", () => {
     expect(linked.textContent).not.toMatch(/Entry|Stop|Targets|NEW_SOURCE|NEW_MODE|NaN|Infinity|%/);
   });
 
-  it.each([false, true])("distinguishes absent or invalid prices from measured PnL, stale=%s", (stale) => {
+  it.each([false, true])("distinguishes absent or invalid prices from measured price return, stale=%s", (stale) => {
     const data = queryState.data as { portfolio: { positions: object[]; open_position_count: number } };
     const base = data.portfolio.positions[0];
     const cases = [
@@ -356,8 +356,14 @@ describe("Workspace R4.1 live read model", () => {
     data.portfolio = { open_position_count: cases.length, positions: cases.map(({ price, pnl }, i) => ({ ...base, id: 100 + i, live_price: price, pnl_live_pct: pnl })) };
     queryState.isFetching = stale;
     render(<Workspace />);
-    const table = within(screen.getByRole("table"));
-    expect(table.getByRole("columnheader", { name: stale ? "PnL (آخر قراءة ناجحة)" : "PnL حي" })).toBeTruthy();
+    const element = screen.getByRole("table");
+    const table = within(element);
+    expect(table.getByRole("columnheader", { name: stale ? "السعر (آخر قراءة ناجحة)" : "السعر في القراءة" })).toBeTruthy();
+    expect(table.getByRole("columnheader", { name: stale ? "العائد السعري (آخر قراءة ناجحة)" : "العائد السعري" })).toBeTruthy();
+    expect(table.queryByRole("columnheader", { name: /PnL|السعر الحي/ })).toBeNull();
+    const note = screen.getByText("العائد السعري يقيس تغيّر السعر من الدخول بحسب اتجاه المركز، ولا يمثّل ربحاً أو خسارة نقدية. وقت القراءة لا يبيّن وقت رصد كل سعر.");
+    expect(element.getAttribute("aria-describedby")).toBe(note.id);
+    expect(screen.getByText(stale ? "المراكز الشخصية · آخر قراءة ناجحة" : "المراكز الشخصية · القراءة الحالية")).toBeTruthy();
     const rows = table.getAllByRole("row").slice(1);
     expect(rows).toHaveLength(cases.length);
     rows.forEach((row, i) => {
@@ -464,7 +470,8 @@ describe("Workspace R4.1 live read model", () => {
     queryState = {...prior,fetchStatus:"idle",isError:true}; view.rerender(<Workspace/>);
     expect(screen.getByText("تعذر تحميل القراءة الحية")).toBeTruthy();
     expect(screen.queryByText("UT-42")).toBeNull();
-    expect(screen.queryByText("السعر (آخر قراءة ناجحة)")).toBeNull();
+    expect(screen.queryByRole("table")).toBeNull();
+    expect(screen.queryByText(/العائد السعري يقيس تغيّر السعر/)).toBeNull();
     queryState = {...prior,fetchStatus:"idle",data:{...old,portfolio:{...old.portfolio,positions:[{...old.portfolio.positions[0],id:77,asset:"ETHUSDT"}]}}};
     view.rerender(<Workspace/>);
     expect(screen.queryByText("UT-42")).toBeNull();
@@ -486,10 +493,10 @@ describe("Workspace R4.1 live read model", () => {
     render(<Workspace />);
     expect(screen.getByText("مراكزي وتوصياتي")).toBeTruthy();
     expect(screen.getAllByText(/حسب آخر تحديث/).length).toBeGreaterThan(0);
-    expect(screen.getByText("المراكز الشخصية الحية")).toBeTruthy();
+    expect(screen.getByText("المراكز الشخصية · القراءة الحالية")).toBeTruthy();
     expect(screen.getByText("CORE_LIVE")).toBeTruthy();
-    expect(screen.getByText("السعر الحي")).toBeTruthy();
-    expect(screen.getByText("PnL حي")).toBeTruthy();
+    expect(screen.getByText("السعر في القراءة")).toBeTruthy();
+    expect(screen.getByText("العائد السعري")).toBeTruthy();
     expect(screen.getByText("نتائج التوصيات الحالية")).toBeTruthy();
   });
 

@@ -75,8 +75,8 @@ describe("Workspace real query boundary (no hook stubs)", () => {
     await waitFor(() => expect(screen.getByText("تعذر تحميل القراءة الحية")).toBeTruthy(), { timeout: 5000 });
     expect(screen.queryByText(/مراكز مفتوحة: 1/)).toBeNull();
     expect(screen.queryByText("UT-42")).toBeNull();
-    expect(screen.queryByText("السعر الحي")).toBeNull();
-    expect(screen.queryByText("السعر (آخر قراءة ناجحة)")).toBeNull();
+    expect(screen.queryByRole("table")).toBeNull();
+    expect(screen.queryByText(/العائد السعري يقيس تغيّر السعر/)).toBeNull();
     expect(screen.queryByText("CORE_STALE")).toBeNull();
   });
 
