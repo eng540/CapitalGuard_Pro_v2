@@ -79,6 +79,8 @@ describe("UserTrade close surface", () => {
 
   it("describes the loaded window without changing its count or treating a local miss as an account-wide empty", () => {
     const { rerender } = render(<Recommendations/>);
+    expect(screen.getByText("وقت القراءة:")).toBeTruthy();
+    expect(screen.queryByText(/\bCore\b/)).toBeNull();
     const heading = screen.getByText("السجلات المعروضة هنا");
     expect(heading.nextElementSibling?.textContent).toBe("1");
     expect(screen.queryByText("كل السجلات")).toBeNull();
