@@ -18,6 +18,7 @@ from telegram import Update
 from telegram.ext import ContextTypes
 
 from capitalguard.config import settings
+from .json_codec import dumps_decimal_json
 from .models import Base
 from .repository import UserRepository
 
@@ -57,6 +58,7 @@ try:
         pool_pre_ping=True,
         pool_recycle=3600,
         connect_args=_connect_args,
+        json_serializer=dumps_decimal_json,
     )
     
     # Scope sessions by asyncio task when running async code. A thread-only

@@ -272,6 +272,8 @@ jobs:
               'test_pg_deferring_effect_depends_on_source_coverage': 2,
               'test_pg_checkpoint_and_upgrade_are_one_transaction': 2,
               'test_pg_migration_adds_nullable_jsonb_and_refuses_lossy_downgrade': 1,
+              'test_pg_trailing_move_commits_both_followers_and_keeps_card_failure_isolated': 2,
+              'test_pg_source_target_edit_persists_nested_decimal_for_both_followers': 1,
           }
           required = (
               'test_pg_real_engine_startup[handoff-manual-STALE_REPLAY_REFUSED]',
@@ -291,6 +293,9 @@ jobs:
               'test_pg_periodic_rebuild_keeps_trailing_terms_fence[periodic-manual-during-read]',
               'test_pg_periodic_rebuild_keeps_trailing_terms_fence[periodic-without-sync-clean]',
               'test_pg_periodic_rebuild_keeps_trailing_terms_fence[periodic-without-sync-manual]',
+              'test_pg_trailing_move_commits_both_followers_and_keeps_card_failure_isolated[followers]',
+              'test_pg_trailing_move_commits_both_followers_and_keeps_card_failure_isolated[followers-card-failure]',
+              'test_pg_source_target_edit_persists_nested_decimal_for_both_followers',
           )
           names = {case.get('name') for case in cases}
           skipped = sum(case.find('skipped') is not None for case in cases)

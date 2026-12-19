@@ -34,7 +34,7 @@ def child(path, phase, stamp, gate=None):
     from capitalguard.application.services.publication_outbox_service import PublicationOutboxService
     from capitalguard.application.strategy.engine import CloseAction, StrategyEngine
     from capitalguard.infrastructure.db import uow
-    from capitalguard.infrastructure.db.models import PublicationDelivery, PublishedMessage, Recommendation, RecommendationEvent, RecommendationStatusEnum
+    from capitalguard.infrastructure.db.models import PublicationDelivery, PublishedMessage, Recommendation, RecommendationEvent, RecommendationStatusEnum, UserTrade, UserTradeEvent, UserTradeStatusEnum
     from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
     from capitalguard.infrastructure.sched.price_streamer import PriceStreamer
 
@@ -44,7 +44,8 @@ def child(path, phase, stamp, gate=None):
     if market == 'Spot':
         os.environ.update(ALERT_SPOT_FEED_ENABLED='1', ALERT_SCALAR_SPOT_CUTOVER_UTC='2026-01-01T00:00:00Z')
     key = symbol + ':' + market
-    if phase.startswith('seed') or phase == 'bench':
+    follower_case = phase in ('followers', 'followers-card-failure', 'followers-targets')
+    if phase.startswith('seed') or phase == 'bench' or follower_case:
         uow.create_tables()
         with uow.session_scope() as session:
             user = UserRepository(session).find_or_create(telegram_id=7911, first_name='Offline')
@@ -55,6 +56,13 @@ def child(path, phase, stamp, gate=None):
             session.add(rec)
             session.flush()
             session.add(PublishedMessage(recommendation_id=rec.id, telegram_channel_id=-1009990001, telegram_message_id=20))
+            if follower_case:
+                for tg_id in (7912, 7913):
+                    follower = UserRepository(session).find_or_create(telegram_id=tg_id, first_name='Offline follower')
+                    session.add(UserTrade(user_id=follower.id, source_recommendation_id=rec.id,
+                                          source_type='TRACKED_RECOMMENDATION', status=UserTradeStatusEnum.ACTIVATED,
+                                          market=market, asset=symbol, side='LONG', entry=D(100), stop_loss=D(95),
+                                          targets=[{'price': '300', 'close_percent': 100}]))
             if phase == 'bench':
                 from capitalguard.application.services.recommendation_audit_evidence import ELIGIBLE, effective_terms
                 session.add(RecommendationEvent(recommendation_id=rec.id, event_type=ELIGIBLE,
@@ -119,6 +127,32 @@ def child(path, phase, stamp, gate=None):
     engine = StrategyEngine(life)
     alert = AlertService(life, SimpleNamespace(get_cached_price=AsyncMock(return_value=None)), repo, engine)
     life.alert_service = alert
+    if follower_case:
+        notifier.edit_recommendation_card_by_ids = AsyncMock(return_value=True)
+        if phase == 'followers-card-failure':
+            def refuse_card(*args, **kwargs):
+                raise RuntimeError('test: unable to enqueue the card')
+            life.outbox_service.enqueue_operation = refuse_card
+    if phase == 'followers-targets':
+        async def amend_targets():
+            with uow.session_scope() as session:
+                rid = session.query(Recommendation.id).scalar()
+                await life.update_targets_for_user_async(rid, '7911', [
+                    {'price': '250.12345678', 'close_percent': D('14.12345678')},
+                    {'price': '300', 'close_percent': D('85.87654322')},
+                ], session)
+        asyncio.run(amend_targets())
+        with uow.independent_read_session() as session:
+            rec = session.query(Recommendation).one()
+            trades = session.query(UserTrade).order_by(UserTrade.id).all()
+            mirrors = session.query(UserTradeEvent).order_by(UserTradeEvent.user_trade_id).all()
+            expected = [{'price': '250.12345678', 'close_percent': '14.12345678'},
+                        {'price': '300', 'close_percent': '85.87654322'}]
+            assert rec.targets == expected and [t.targets for t in trades] == [expected] * 2
+            assert [(m.user_trade_id, m.event_type, m.event_data['targets']) for m in mirrors] == [
+                (t.id, 'SOURCE_TARGETS_UPDATED', expected) for t in trades]
+        print('ATOMIC_NESTED_DECIMAL_TARGETS', flush=True)
+        return
     completed = threading.Event()
     db_failed = threading.Event()
     pending_read, finish_read = threading.Event(), threading.Event()
@@ -338,6 +372,8 @@ def child(path, phase, stamp, gate=None):
                     label = 'close'
                     await self.emit(23, '99.5')
                     label = None
+                elif follower_case:
+                    await self.emit(10, D('110.12345678'))
                 elif phase == 'seed-unanchored':
                     await self.emit(10, 104)  # new high, candidate 94 cannot improve the existing stop 95
                 elif phase.startswith('seed'):
@@ -638,6 +674,39 @@ def child(path, phase, stamp, gate=None):
         assert persisted_checkpoint()['point']['sequence'] == 11
         assert old_peak_on_next_live == [False]
         print('NO_WRITING_FIRST_LIVE_DOES_NOT_DROP_FENCE', flush=True)
+    elif follower_case:
+        expect_stop = D('100.12345678')
+        with uow.independent_read_session() as session:
+            trades = session.query(UserTrade).order_by(UserTrade.id).all()
+            events = session.query(UserTradeEvent).order_by(UserTradeEvent.user_trade_id).all()
+            deliveries = session.query(PublicationDelivery).order_by(PublicationDelivery.id).all()
+            stored = (status, stop, [t.stop_loss for t in trades])
+            assert stored == ('ACTIVE', expect_stop, [expect_stop] * 2), stored
+            assert len(moves) == 1 and D(moves[0]['new']) == expect_stop and moves[0]['mode'] == 'TRAILING'
+            assert [e.user_trade_id for e in events] == [t.id for t in trades]
+            assert all(e.event_type == 'SOURCE_SL_UPDATED' and
+                       e.event_data == {'source_recommendation_id': t.source_recommendation_id,
+                                        'mode': 'TRAILING', 'stop_loss': str(expect_stop), 'new': str(expect_stop)}
+                       for e, t in zip(events, trades))
+            if phase == 'followers-card-failure':
+                assert deliveries == []  # failing the enqueue cannot roll back the already committed source and follower changes
+            else:
+                assert [(d.operation, d.status) for d in deliveries] == [('UPDATE', 'PENDING')]
+                delivery_id = deliveries[0].id
+                entity = repo._to_entity(repo.get(session, deliveries[0].recommendation_id))
+        if phase == 'followers':
+            result = asyncio.run(life.outbox_service._deliver_one(delivery_id, entity))
+            assert result['bucket'] == 'success', result
+            notifier.edit_recommendation_card_by_ids.assert_awaited_once()
+            edit_args = notifier.edit_recommendation_card_by_ids.await_args.args
+            assert edit_args[:2] == (-1009990001, 20) and edit_args[2].stop_loss.value == expect_stop
+            with uow.independent_read_session() as session:
+                delivery = session.get(PublicationDelivery, delivery_id)
+                assert (delivery.status, delivery.attempts, delivery.telegram_message_id) == ('SENT', 1, 20)
+        else:
+            notifier.edit_recommendation_card_by_ids.assert_not_awaited()
+        assert closes == [] and notices == 0   # no extra channel reply or close
+        print('ATOMIC_FOLLOWER_STOPS_' + phase.upper(), flush=True)
     elif phase == 'bench':
         assert status == 'CLOSED' and stop == D('100.0005') and len(moves) == 7 and len(closes) == notices == 1
         assert closes[0]['venue_crossing']['agg_trade_id'] == '23'
@@ -776,6 +845,19 @@ def test_pg_real_engine_startup(pg_target, phase, expected):
     assert expected in out
     if phase in ('gap', 'manual', 'manual-aba', 'target-boundary', 'handoff-manual', 'handoff-still-valid', 'handoff-duplicate'):
         assert 'TRAILING_RESTART_GAP_UNRECOVERED' in err
+
+
+@pytest.mark.parametrize('phase', ['followers', 'followers-card-failure'])
+def test_pg_trailing_move_commits_both_followers_and_keeps_card_failure_isolated(pg_target, phase):
+    out, err = run(pg_target, phase, int(time.time() * 1000) + 30000)
+    assert 'ATOMIC_FOLLOWER_STOPS_' + phase.upper() in out
+    if phase == 'followers-card-failure':
+        assert 'Stop edit COMMITTED; channel card update failed' in err
+
+
+def test_pg_source_target_edit_persists_nested_decimal_for_both_followers(pg_target):
+    out, _ = run(pg_target, 'followers-targets', int(time.time() * 1000) + 30000)
+    assert 'ATOMIC_NESTED_DECIMAL_TARGETS' in out
 
 
 @pytest.mark.parametrize('phase', ['cross', 'handoff-close'])
