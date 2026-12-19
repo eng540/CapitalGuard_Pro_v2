@@ -4,10 +4,11 @@ import { inspectTelegramAuditLink, telegramPostIDs, type TelegramAuditLink } fro
 import { Button } from "@/components/ui/button";
 import type { CoreAnalystPublicationStatus } from "../../../server/core-adapter";
 
-export function ChannelAuditLinkCheck({ sourceUri, onUseAsSource, onReadDelivery }: {
+export function ChannelAuditLinkCheck({ sourceUri, onUseAsSource, onReadDelivery, onPublicPreview }: {
   sourceUri: string;
   onUseAsSource: (uri: string) => void;
   onReadDelivery: (publicRef: string) => Promise<CoreAnalystPublicationStatus>;
+  onPublicPreview: (uri: string | null) => void;
 }) {
   const [value, setValue] = useState("");
   const [result, setResult] = useState<TelegramAuditLink | null>(null);
@@ -25,6 +26,7 @@ export function ChannelAuditLinkCheck({ sourceUri, onUseAsSource, onReadDelivery
     const inspected = inspectTelegramAuditLink(value);
     resetAudit();
     setResult(inspected);
+    onPublicPreview(inspected.kind === "public-profile" ? inspected.uri : null);
     setPost(inspected.kind === "private" ? telegramPostIDs(value) : null);
     // Do not transfer invite tokens or private post identifiers into the intake form.
     if (inspected.kind === "private") setValue("");
@@ -64,10 +66,8 @@ export function ChannelAuditLinkCheck({ sourceUri, onUseAsSource, onReadDelivery
   };
 
   return (
-    <section aria-labelledby="channel-link-heading" className="rounded-3xl border border-white/10 bg-card/70 p-5">
-      <h2 id="channel-link-heading" className="text-lg font-semibold">{copy.heading}</h2>
-      <p className="mt-2 max-w-3xl text-sm leading-6 text-muted-foreground">{copy.intro}</p>
-      <form onSubmit={check} className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end">
+    <div className="mt-4">
+      <form onSubmit={check} className="flex flex-col gap-3 sm:flex-row sm:items-end">
         <label className="min-w-0 flex-1 text-sm text-muted-foreground">
           {copy.inputLabel}
           <input
@@ -81,43 +81,43 @@ export function ChannelAuditLinkCheck({ sourceUri, onUseAsSource, onReadDelivery
             maxLength={250}
             placeholder="https://t.me/…"
             value={value}
-            onChange={event => { setValue(event.target.value); setResult(null); setPost(null); resetAudit(); }}
+            onChange={event => { setValue(event.target.value); setResult(null); setPost(null); setReference(""); resetAudit(); onPublicPreview(null); }}
             className="mt-2 w-full rounded-xl border border-white/10 bg-slate-950/70 px-3 py-2 text-sm text-foreground"
           />
         </label>
         <Button type="submit" variant="outline" disabled={!value.trim()}>{copy.checkLabel}</Button>
       </form>
-      <div id="channel-link-result" role="status" className={result ? "mt-4 space-y-3 rounded-xl border border-white/10 bg-white/[.025] px-4 py-3 text-sm leading-6" : undefined}>
+      <section id="channel-link-result" aria-label={result ? result.kind === "public-profile" ? "معاينة عينة القناة العامة" : "معاينة نوع الرابط" : undefined}
+        className={result ? "mt-3 space-y-2 rounded-xl border border-white/10 bg-white/[.025] p-3 text-sm leading-5" : undefined} aria-live="polite">
         {feedback && <p>{feedback}</p>}
         {supported && <>
           <p className="font-medium">{copy.linkShapeOnly.title}</p>
           <p>{copy.linkShapeOnly.detail}</p>
-          {result.kind === "public-post" && <p>{copy.messageLink}</p>}
           <p><bdi dir="ltr" className="break-all font-mono text-xs text-cyan-200">{result.uri}</bdi></p>
+          {result.kind === "public-post" ? <><p>{copy.messageLink}</p><p>لا يتسع الطلب تلقائياً إلى القناة.</p></> :
+            <p>إذا أُتيح التدقيق: عينة من الصفحة العامة، حتى 60 منشوراً ظاهراً عبر 3 صفحات. نافذة المحاكاة 24 ساعة من وقت النشر الظاهر. لا وسائط أو تعديلات لاحقة أو قراءة خاصة.</p>}
         </>}
         {result && result.kind !== "invalid" && <>
-          <p>{copy.noAuditedMessages}</p>
-          <p className="text-muted-foreground">{copy.notFullChannel}</p>
+          <p className="text-xs text-muted-foreground"><span>{copy.noAuditedMessages}</span>{" "}<span>{copy.notFullChannel}</span></p>
         </>}
         {sourceAdded && <p className="text-cyan-200">{copy.sourceAdded}</p>}
-      </div>
-      {result && result.kind !== "invalid" && <div className="mt-4 border-t border-white/10 pt-3 text-sm">
-        {post ? <form onSubmit={auditDelivery} className="flex flex-col gap-2 sm:flex-row sm:items-end">
+      </section>
+      {post && <div className="mt-4 rounded-xl border border-white/10 bg-slate-950/30 p-3 text-sm">
+        <p className="mb-2 text-muted-foreground">نطاق المطابقة: رسالة واحدة في سجل تسليم توصية مملوكة، لا تدقيق لمحتوى الرسالة أو للقناة.</p>
+        <form onSubmit={auditDelivery} className="flex flex-col gap-2 sm:flex-row sm:items-end">
           <label className="min-w-0 flex-1 text-muted-foreground">{copy.deliveryAuditLabel}
             <input value={reference} onChange={event => { setReference(event.target.value); resetAudit(); }}
               dir="ltr" autoComplete="off" maxLength={80} className="mt-2 w-full rounded-xl border border-white/10 bg-slate-950/70 px-3 py-2 text-foreground" />
           </label>
           <Button type="submit" size="sm" variant="outline" disabled={audit === "pending"}>{copy.deliveryAuditAction}</Button>
-        </form> : <p className="text-muted-foreground">{copy.deliveryAuditPublic}</p>}
-        <p role="status" className="mt-2">
-          {audit === "pending" ? copy.deliveryAuditPending : copy.deliveryAuditStates[audit ?? "unavailable"]}
-        </p>
-        {post && !reference.trim() && <p className="text-muted-foreground">{copy.deliveryAuditReferenceNeeded}</p>}
+        </form>
+        {audit && <p role="status" className="mt-2">{audit === "pending" ? copy.deliveryAuditPending : copy.deliveryAuditStates[audit]}</p>}
+        {!reference.trim() && <p className="text-muted-foreground">{copy.deliveryAuditReferenceNeeded}</p>}
         <p className="mt-1 text-muted-foreground">{copy.deliveryAuditLimit}</p>
       </div>}
       {supported && <Button type="button" size="sm" variant="secondary" className="mt-3" onClick={() => onUseAsSource(result.uri)}>
         {copy.useAsSource}
       </Button>}
-    </section>
+    </div>
   );
 }
