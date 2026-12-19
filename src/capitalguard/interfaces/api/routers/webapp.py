@@ -33,6 +33,7 @@ from capitalguard.infrastructure.db.repository import UserRepository, ChannelRep
 from capitalguard.interfaces.telegram.parsers import parse_targets_list
 from capitalguard.application.services.audit_service import AuditService
 from capitalguard.application.services.channel_post_edit_audit import ALERT as POST_EDIT_ALERT
+from capitalguard.application.services.personal_alert_receipts import read_personal_alert_receipts
 from capitalguard.application.services.channel_following import StaleChannelFollowing, list_channel_following, set_channel_following
 from capitalguard.application.services.price_service import PriceService
 from capitalguard.application.services.trade_service import TradeService
@@ -1051,6 +1052,35 @@ def get_trader_recommendation_read_model(telegram_id: int, request: Request):
             "as_of": datetime.utcnow().isoformat() + "Z",
             "items": [_serialize_trade_read_model(trade) for trade in trades],
         }
+
+
+@router.get("/read-models/trader/{telegram_id}/alerts")
+@workspace_db_read
+def get_trader_alert_receipts(telegram_id: str, request: Request):
+    """The trusted Web adapter binds its signed actor independently of the path."""
+    require_web_personal_reads()
+    require_core_service_key(request.headers.get("authorization"))
+    private = {"Cache-Control": "private, no-store"}
+    refusal = HTTPException(status_code=403, headers=private, detail={
+        "code": "ALERT_ACTOR_REQUIRED",
+        "message": "تعذر التحقق من هوية حساب التنبيهات. أعد فتح التطبيق من حسابك الموثق.",
+    })
+    if (re.fullmatch(r"[1-9][0-9]{0,15}", telegram_id) is None
+            or int(telegram_id) > 2**53 - 1
+            or request.headers.getlist("x-capitalguard-alert-actor") != [telegram_id]):
+        raise refusal
+    with independent_read_session() as session:
+        if session.get_bind().dialect.name == 'postgresql':
+            session.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY'))
+            # This is an on-demand workspace projection, not a new Outbox polling lane.
+            session.execute(text("SET LOCAL statement_timeout = '2s'"))
+        try:
+            actor = _require_workspace_actor(session, int(telegram_id))
+        except HTTPException as exc:
+            if exc.status_code != 403:
+                raise
+            raise refusal from None
+        return JSONResponse(read_personal_alert_receipts(session, actor), headers=private)
 
 
 _PAPER_EVENT_TYPES = {'CREATED_PENDING', 'ACTIVATED', 'PARTIAL', 'FINAL_CLOSE'}

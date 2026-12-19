@@ -80,19 +80,6 @@ export function TodayTracked({ items, asOf, refreshing, readNote }: {items: Core
   </div>;
 }
 
-// No account-scoped alert receipt read exists. Do not substitute events or browser notifications.
-export function MyAlerts() {
-  return <section id="my-alerts" aria-labelledby="my-alerts-heading" tabIndex={-1}
-    className={`${card} mb-3 scroll-mt-6 outline-none focus-visible:outline-2 focus-visible:outline-cyan-300`}>
-    <h2 id="my-alerts-heading" className="flex items-center gap-2 font-semibold text-cyan-100"><Bell className="size-4" aria-hidden="true"/>تنبيهاتي</h2>
-    <div className="mt-2 flex flex-wrap items-baseline gap-x-2 gap-y-1">
-      <p className="text-sm font-medium text-slate-100">سجل تنبيهات هذا الحساب: <strong>غير متاح</strong></p>
-      <p className={muted}>وقت القراءة: غير متاح</p>
-    </div>
-    <p className={`mt-1 ${muted}`}>لا توفر قراءات Core الحالية إيصالات تنبيهات لهذا الحساب مع مرجع التوصية وحالة التسليم. لذلك لا تُعرض تنبيهات مجمّعة بالتوصية هنا؛ هذا لا يعني أنك لم تتلقَّ تنبيهات.</p>
-  </section>;
-}
-
 export function TodayDrafts({ canCreate }: {canCreate: boolean}) {
   return <section className={card} aria-labelledby="today-drafts-heading">
     <h2 id="today-drafts-heading" className="flex items-center gap-2 font-semibold"><ClipboardList className="size-4 text-cyan-200" aria-hidden="true"/>المسودات وما بانتظار المراجعة</h2>

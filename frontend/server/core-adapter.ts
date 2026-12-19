@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { recommendationChartMarketSchema, type RecommendationChartPlan } from "../shared/recommendation-chart";
 import { CoreAnalystConfirmRejected } from "./analyst-confirm-rejection";
 import { CoreAnalystPreviewRejected } from "./analyst-preview-rejection";
@@ -409,6 +410,33 @@ export async function coreGetTraderRecommendations(telegramId: number, fetchImpl
   const result = await coreReadOnlyFetch(`/api/webapp/read-models/trader/${telegramId}/recommendations`, {}, fetchImpl, env);
   if (!result || typeof result !== "object" || (result as { ok?: unknown }).ok !== true || typeof (result as { schema_version?: unknown }).schema_version !== "string" || !Array.isArray((result as { items?: unknown }).items)) throw new Error("CAPITALGUARD_CORE_RECOMMENDATIONS_INVALID");
   return result as { schema_version: string; as_of: string; items: CoreTraderRecommendation[] };
+}
+
+const alertPublicRef = z.string().min(1).max(40).refine(ref => ref.trim() === ref && !/[\u0000-\u001f\u007f]/.test(ref))
+  .refine(ref => { try { encodeURIComponent(ref); return true; } catch { return false; } });
+const alertInstant = z.iso.datetime({ offset: true });
+const personalAlertsSchema = z.object({
+  ok: z.literal(true), schema_version: z.literal("personal-alert-receipts.1"), as_of: alertInstant,
+  coverage: z.object({ scope: z.literal("ACCOUNT_PRIVATE_OUTBOX"), limit: z.literal(100),
+    order: z.literal("CREATED_DESC_STABLE"), read_receipt_available: z.literal(false) }),
+  items: z.array(z.object({
+    recommendation_ref: alertPublicRef.nullable(), detail_ref: alertPublicRef.nullable(),
+    alert_type: z.string().min(1).max(120), source: z.string().min(1).max(120),
+    delivery_state: z.enum(["PENDING", "PROCESSING", "SENT", "RETRY", "FAILED"]).nullable(),
+    delivery_state_label: z.string().min(1).max(120).nullable(),
+    created_at: alertInstant.nullable(), sent_at: alertInstant.nullable(), read_at: z.null(),
+  }).refine(item => (item.delivery_state === null) === (item.delivery_state_label === null)
+    && (item.recommendation_ref !== null || item.detail_ref === null))).max(100),
+});
+export type CorePersonalAlerts = z.infer<typeof personalAlertsSchema>;
+
+export async function coreGetPersonalAlerts(telegramId: number, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CorePersonalAlerts> {
+  if (!Number.isSafeInteger(telegramId) || telegramId <= 0) throw new Error("CAPITALGUARD_TMA_SESSION_REQUIRED");
+  const actor = String(telegramId);
+  const result = await coreReadOnlyFetch(`/api/webapp/read-models/trader/${actor}/alerts`, {
+    headers: { "X-CapitalGuard-Alert-Actor": actor },
+  }, fetchImpl, env);
+  return personalAlertsSchema.parse(result);
 }
 
 function recommendationDetailPath(telegramId: number, publicRef: string) {

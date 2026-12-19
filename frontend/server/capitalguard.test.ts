@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
-import { calculateRiskPlan } from "./capitalguard";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type {TrpcContext} from "./_core/context";
+import { calculateRiskPlan, capitalguardRouter } from "./capitalguard";
 
 describe("calculateRiskPlan", () => {
   it("calculates a bounded long position from capital and stop distance", () => {
@@ -17,5 +18,66 @@ describe("calculateRiskPlan", () => {
     const result = calculateRiskPlan({ capital: 10_000, riskPercent: 1, entry: 70_000, stop: 69_500, side: "short" });
     expect(result.valid).toBe(false);
     expect(result.reason).toBe("STOP_DIRECTION_INVALID");
+  });
+});
+
+
+describe("personal alert RPC", () => {
+  afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
+  const fixture = { ok:true, schema_version:"personal-alert-receipts.1", as_of:"2026-12-19T05:00:00+00:00",
+    coverage:{scope:"ACCOUNT_PRIVATE_OUTBOX",limit:100,order:"CREATED_DESC_STABLE",read_receipt_available:false},
+    items:[{recommendation_ref:"REC-LAB-A",detail_ref:"USR-LAB/T-1",alert_type:"تنبيه متابعة",source:"مراجعة تاريخية لسجل التوصية",
+      delivery_state:"SENT",delivery_state_label:"إرسال مسجّل",created_at:"2026-12-19T01:00:00+00:00",sent_at:null,read_at:null, telegram_channel_id:71}]};
+
+  function caller(openId: string | null) {
+    const setHeader = vi.fn();
+    const context = {req:{headers:{"x-capitalguard-alert-actor":"99"}}, res:{setHeader}, user:openId ? {role:"trader",openId} : null} as unknown as TrpcContext;
+    return {myAlerts: capitalguardRouter.createCaller(context).myAlerts, setHeader};
+  }
+
+  function core(response: unknown, status = 200) {
+    vi.stubEnv("CAPITALGUARD_CORE_BASE_URL","https://core.example");
+    vi.stubEnv("CAPITALGUARD_CORE_API_KEY","fixture-service-key");
+    const fetch = vi.fn(async (_url: string, _init?: RequestInit) => Response.json(response,{status}));
+    vi.stubGlobal("fetch",fetch);
+    return fetch;
+  }
+
+  it("takes actor from the signed session only, preserves the contract and strips internal fields", async () => {
+    const fetch = core(fixture);
+    const a = caller("telegram:71");
+    const b = caller("telegram:72");
+    const result = await a.myAlerts();
+    await b.myAlerts();
+    expect(a.setHeader).toHaveBeenCalledWith("Cache-Control","private, no-store");
+    expect(result).toMatchObject({state:"ready",read:{items:[{detail_ref:"USR-LAB/T-1",read_at:null,delivery_state:"SENT"}]}});
+    expect(JSON.stringify(result)).not.toContain("telegram_channel_id");
+    expect(fetch.mock.calls.map(([url,init])=>[url,new Headers(init?.headers).get("X-CapitalGuard-Alert-Actor"),init?.body])).toEqual([
+      ["https://core.example/api/webapp/read-models/trader/71/alerts","71",undefined],
+      ["https://core.example/api/webapp/read-models/trader/72/alerts","72",undefined],
+    ]);
+    await expect(a.myAlerts({ actorTelegramId:72 } as never)).rejects.toMatchObject({code:"BAD_REQUEST"});
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("refuses absent or malformed bound identity in Arabic and never reaches Core", async () => {
+    const fetch = core(fixture);
+    await expect(caller(null).myAlerts()).rejects.toMatchObject({code:"UNAUTHORIZED",message:expect.stringContaining("التحقق")});
+    await expect(caller("oauth:71").myAlerts()).rejects.toMatchObject({code:"FORBIDDEN",message:expect.stringContaining("التحقق")});
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("distinguishes unavailable transport, gate pause, identity refusal and bad payload", async () => {
+    const {myAlerts} = caller("telegram:71");
+    core({detail:"Not found"},404);
+    await expect(myAlerts()).resolves.toEqual({state:"unavailable"});
+    core({detail:{code:"WEB_PERSONAL_READS_PAUSED"}},503);
+    await expect(myAlerts()).resolves.toEqual({state:"unavailable"});
+    core({detail:{code:"ALERT_ACTOR_REQUIRED"}},403);
+    await expect(myAlerts()).rejects.toMatchObject({code:"FORBIDDEN",message:expect.stringContaining("التحقق")});
+    core({detail:"Timeout"},503);
+    await expect(myAlerts()).rejects.toMatchObject({code:"INTERNAL_SERVER_ERROR",message:expect.stringContaining("تحميل")});
+    core({...fixture,items:[{...fixture.items[0],read_at:fixture.as_of}]});
+    await expect(myAlerts()).rejects.toMatchObject({code:"INTERNAL_SERVER_ERROR"});
   });
 });

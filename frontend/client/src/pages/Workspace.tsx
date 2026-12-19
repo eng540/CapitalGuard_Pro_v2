@@ -1,10 +1,11 @@
 import React from "react";
 import { useAuth } from "@/_core/hooks/useAuth";
-import { CoreReadStamp, MyAlerts, TodayAnalyst, TodayDrafts, TodayTracked } from "@/components/TodayBoard";
+import { CoreReadStamp, TodayAnalyst, TodayDrafts, TodayTracked } from "@/components/TodayBoard";
 import { canOpenWorkspace, workspacePaths } from "@shared/workspace-access";
 import DashboardLayout from "@/components/DashboardLayout";
 import { WorkspaceReadState } from "@/components/WorkspaceReadState";
 import CoreConnectionStatus from "@/components/CoreConnectionStatus";
+import MyAlerts from "@/components/MyAlerts";
 import LiveSignalStatus from "@/components/LiveSignalStatus";
 import { KpiCard, SectionTitle, StatusPill } from "@/components/finance-ui";
 import { Button } from "@/components/ui/button";

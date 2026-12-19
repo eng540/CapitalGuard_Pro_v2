@@ -1,6 +1,7 @@
+import { TELEGRAM_LAUNCH_REQUIRED } from "../shared/telegram-launch";
 import { makeChannelAuditRouter } from "./channel-audit";
 import { chartAsset, chartMarket } from "../shared/recommendation-chart";
-import { coreGetRecommendationChartMarket } from "./core-adapter";
+import { coreGetRecommendationChartMarket, coreGetPersonalAlerts, type CoreCommandError } from "./core-adapter";
 import { CoreAnalystConfirmRejected } from "./analyst-confirm-rejection";
 import { CoreAnalystPreviewRejected } from "./analyst-preview-rejection";
 import { z } from "zod";
@@ -119,6 +120,23 @@ export const capitalguardRouter = router({
   setChannelFollowing: protectedProcedure.input(z.object({ watchId: z.number().int().positive(), following: z.boolean(), expectedVersion: z.string().min(1).max(64) })).mutation(({ ctx, input }) =>
     coreSetChannelFollowing(telegramIdFromWebSession(ctx.user.openId), input)),
   recommendations: protectedProcedure.query(({ ctx }) => coreGetTraderRecommendations(telegramIdFromWebSession(ctx.user.openId))),
+  myAlerts: protectedProcedure.input(z.void()).query(async ({ ctx }) => {
+    let actor: number;
+    try { actor = telegramIdFromWebSession(ctx.user.openId); }
+    catch { throw new TRPCError({ code: "FORBIDDEN", message: TELEGRAM_LAUNCH_REQUIRED }); }
+    try {
+      return { state: "ready" as const, read: await coreGetPersonalAlerts(actor) };
+    } catch (error) {
+      const refusal = error as CoreCommandError;
+      if (refusal.code === "ALERT_ACTOR_REQUIRED") {
+        throw new TRPCError({ code: "FORBIDDEN", message: TELEGRAM_LAUNCH_REQUIRED });
+      }
+      if (refusal.code === "WEB_PERSONAL_READS_PAUSED" || refusal.status === 404) {
+        return { state: "unavailable" as const };
+      }
+      throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "تعذر تحميل إيصالات التنبيهات من Core." });
+    }
+  }),
   recommendationChartMarket: protectedProcedure.input(z.strictObject({ asset: chartAsset, market: chartMarket }))
     .query(({ input, ctx }) => {
       const actor = telegramIdFromWebSession(ctx.user.openId);
