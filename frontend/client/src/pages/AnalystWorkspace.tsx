@@ -7,7 +7,7 @@ import { RecommendationChart } from "@/components/RecommendationChart";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { WorkspaceReadState } from "@/components/WorkspaceReadState";
 import DashboardLayout from "@/components/DashboardLayout";
-import { AnalystCreationTemplate, draftLevel, exitSharePresets, type CreationSeed } from "@/components/AnalystCreationInputs";
+import { AnalystCreationTemplate, cleanPercentText, freezePendingRelativeLevel, freezeRelativeLevel, moveRelativeLevel, rebasePercentTarget, rebaseRelativeLevel, snapshotEnteredAmounts, exitSharePresets, type CreationSeed, type EnteredAmounts, type FrozenRelativeLevel } from "@/components/AnalystCreationInputs";
 import { AnalystCreationReview, marketTitle, orderTitle, reviewDisplayIssues, sideTitle } from "@/components/AnalystCreationReview";
 import { AnalystHealthSummary } from "@/components/AnalystHealthSummary";
 import { analystDashboardCopy } from "@shared/arabic-user-copy.generated";
@@ -22,8 +22,7 @@ import { trpc } from "@/lib/trpc";
 import type { CoreAnalystPublicationStatus, CoreAnalystRecommendationConfirmation, CoreAnalystRecommendationInput, CoreAnalystRecommendationPreview } from "../../../server/core-adapter";
 type ConfirmRequest = Omit<CoreAnalystRecommendationInput, "actorTelegramId"> & { previewToken: string };
 
-type RelativeLevel = { raw: string; quoteBasis: { min: string; max: string } | null };
-type Target = { price: string; percent: string; relative?: RelativeLevel & { kind: "percent" | "risk" } };
+type Target = { price: string; percent: string; relative?: FrozenRelativeLevel & { kind: "percent" | "risk" } };
 const draftDisplay = (value: number) => Number.isFinite(value) && value >= 0 ? Number(value.toFixed(4)).toString() : "";
 const signedDistance = (value: number, basis: number, side: AnalystSide) => (value - basis) * (side === "LONG" ? 1 : -1);
 const usableBasis = (basis: number) => Number.isFinite(basis) && basis > 0;
@@ -56,7 +55,7 @@ export default function AnalystWorkspace() {
   const [entry, setEntry] = useState("");
   const [slippage, setSlippage] = useState(defaultSlippagePct);
   const [manualStop, setManualStop] = useState("");
-  const [relativeStop, setRelativeStop] = useState<RelativeLevel | null>(null);
+  const [relativeStop, setRelativeStop] = useState<FrozenRelativeLevel | null>(null);
   const [notes, setNotes] = useState("");
   const [leverage, setLeverage] = useState("");
   const [targets, setTargets] = useState<Target[]>([{ price: "", percent: "100" }]);
@@ -70,6 +69,10 @@ export default function AnalystWorkspace() {
     setManualStop(seed.stop); setRelativeStop(null); setTargets(seed.targets.map(target=>({...target})));
   };
   const [preview, setPreview] = useState<CoreAnalystRecommendationPreview | null>(null);
+  // Entered percents captured with the signed preview request; the review
+  // card displays this snapshot, never the live draft fields.
+  const [previewEntered, setPreviewEntered] = useState<EnteredAmounts | null>(null);
+  const pendingPreviewEntered = useRef<EnteredAmounts | null>(null);
   const reviewHeading = useRef<HTMLHeadingElement>(null);
   const exitScenariosPanel = useRef<HTMLDetailsElement>(null);
   const focusExitScenarios = () => {
@@ -206,7 +209,7 @@ export default function AnalystWorkspace() {
         setReviewInvalidated(true);
         return;
       }
-      setPreview(result); setReviewInput(requestedInput); setReviewInvalidated(false);
+      setPreview(result); setPreviewEntered(pendingPreviewEntered.current); setReviewInput(requestedInput); setReviewInvalidated(false);
       const resultMarket = input.market === "Spot" ? "Spot" : "Futures";
       const nextRecent: {market:AnalystMarket;symbol:string} = {market:resultMarket,symbol:input.asset};
       setRecentAsset(nextRecent);
@@ -297,31 +300,83 @@ export default function AnalystWorkspace() {
   const slippageValid = validSlippagePct(slippage.trim());
   const liveExact = priceView?.timed ? priceView.exact : null;
   const estimate = indicativeSlippageBand(liveExact ?? null, slippage.trim());
-  const basisFor = (band: RelativeLevel["quoteBasis"], level: "stop" | "target") => isMarket
-    ? Number(level === "stop" ? (side === "LONG" ? band?.min : band?.max) : (side === "LONG" ? band?.max : band?.min))
-    : normalizeFinancialNumber(entry);
-  const reference = basisFor(estimate, "stop");
-  const targetReference = basisFor(estimate, "target");
-  const stopLoss = relativeStop ? (draftLevel(basisFor(relativeStop.quoteBasis, "stop"), side, relativeStop.raw, "stop-percent") ?? "") : manualStop;
+  // Percent basis is the reference entry price itself at the moment the percent
+  // is entered: the live venue price for MARKET, the typed entry for LIMIT and
+  // the trigger for STOP_MARKET. The entered percent is frozen into a price
+  // then; later quote snapshots never move it. Slippage band edges are
+  // validation bounds only, never the percent basis.
+  const referencePrice = isMarket ? Number(liveExact) : normalizeFinancialNumber(entry);
+  const bandEdge = (level: "stop" | "target") => isMarket
+    ? Number(level === "stop" ? (side === "LONG" ? estimate?.min : estimate?.max) : (side === "LONG" ? estimate?.max : estimate?.min))
+    : referencePrice;
+  const reference = bandEdge("stop");
+  const targetReference = bandEdge("target");
+  const stopLoss = relativeStop ? relativeStop.price : manualStop;
   const stopValue = normalizeFinancialNumber(stopLoss);
-  const targetPrice = (target: Target) => target.relative ? draftLevel(basisFor(target.relative.quoteBasis, "target"), side,
-    target.relative.raw, target.relative.kind === "percent" ? "target-percent" : "target-risk", stopValue) ?? "" : target.price;
+  const targetPrice = (target: Target) => target.relative ? target.relative.price : target.price;
   const changeDirection = (next: AnalystSide) => {
     if (next === side) return;
-    // Only percentages follow direction. Freeze the displayed numeric result of an R input
-    // before flipping; do not silently mirror a typed price or an R-derived price.
-    setTargets(items => items.map(item => item.relative?.kind === "risk" ?
-      {...item, price: targetPrice(item), relative: undefined} : item));
+    // Percent levels move to the new direction's side from their frozen basis;
+    // R levels keep their frozen price as a plain price. Typed prices stay.
+    if (relativeStop) setRelativeStop(moveRelativeLevel(relativeStop, next, "stop-percent"));
+    setTargets(items => items.map(item => !item.relative ? item
+      : item.relative.kind === "risk" ? {...item, price: item.relative.price, relative: undefined}
+      : {...item, relative: {...moveRelativeLevel(item.relative, next, "target-percent"), kind: "percent" as const}}));
     setSide(next);
+  };
+  // A percent typed before any usable reference freezes once, from the first
+  // usable reference; after that snapshots never move it.
+  useEffect(() => {
+    if (!usableBasis(referencePrice)) return;
+    if (relativeStop?.raw && !relativeStop.price) {
+      const frozen = freezePendingRelativeLevel(relativeStop, referencePrice, side, "stop-percent");
+      if (frozen !== relativeStop) setRelativeStop(frozen);
+    }
+    if (targets.some(t => t.relative?.raw && !t.relative.price)) {
+      let changed = false;
+      const next = targets.map(item => {
+        if (!item.relative?.raw || item.relative.price ||
+            (item.relative.kind === "risk" && !(Number.isFinite(stopValue) && stopValue > 0))) return item;
+        const frozen = freezePendingRelativeLevel(item.relative, referencePrice, side,
+          item.relative.kind === "percent" ? "target-percent" : "target-risk", stopValue);
+        if (frozen === item.relative) return item;
+        changed = true;
+        return {...item, relative: {...frozen, kind: item.relative.kind}};
+      });
+      if (changed) setTargets(next);
+    }
+  }, [referencePrice, relativeStop, targets, side, stopValue]);
+  // Typed-entry orders: percent levels follow the typed entry/trigger.
+  // Editing LIMIT entry 100 -> 105 moves a 10% target 110 -> 115.5 and a 5%
+  // stop 95 -> 99.75. MARKET keeps its entry-time frozen basis; R levels and
+  // typed prices never move on an entry edit.
+  useEffect(() => {
+    if (isMarket || !usableBasis(referencePrice)) return;
+    if (relativeStop?.raw && relativeStop.basis !== referencePrice) {
+      setRelativeStop(rebaseRelativeLevel(relativeStop, referencePrice, side, "stop-percent"));
+    }
+    if (targets.some(t => t.relative?.kind === "percent" && t.relative.basis !== referencePrice)) {
+      setTargets(items => items.map(item => rebasePercentTarget(item, referencePrice, side)));
+    }
+  }, [isMarket, referencePrice, relativeStop, targets, side]);
+  const changeOrderType = (next: AnalystOrderType) => {
+    // Switching to MARKET freezes percent levels from the live price now;
+    // switching to a typed entry rebases them once that entry is present.
+    if (next === "MARKET" && usableBasis(Number(liveExact))) {
+      if (relativeStop?.raw) setRelativeStop(rebaseRelativeLevel(relativeStop, Number(liveExact), side, "stop-percent"));
+      setTargets(items => items.map(item => rebasePercentTarget(item, Number(liveExact), side)));
+    }
+    setOrderType(next);
   };
   const targetAmount = (target: Target, kind: "percent" | "risk") => {
     if (target.relative?.kind === kind) return target.relative.raw;
-    const basis = basisFor(target.relative ? target.relative.quoteBasis : estimate, "target");
+    const basis = !isMarket && usableBasis(referencePrice) ? referencePrice
+      : target.relative?.basis ?? referencePrice;
     const distance = signedDistance(normalizeFinancialNumber(targetPrice(target)), basis, side);
     const denominator = kind === "percent" ? basis / 100 : -signedDistance(stopValue, basis, side);
     return usableBasis(denominator) ? draftDisplay(distance / denominator) : "";
   };
-  const stopPercentBasis = relativeStop ? basisFor(relativeStop.quoteBasis, "stop") : reference;
+  const stopPercentBasis = relativeStop?.basis ?? referencePrice;
   const stopPercent = relativeStop?.raw ?? (usableBasis(stopPercentBasis) ? draftDisplay(-100 * signedDistance(stopValue, stopPercentBasis, side) / stopPercentBasis) : "");
   const parsedTargets = targets.map(target => ({ price: normalizeFinancialNumber(targetPrice(target)), percent: normalizeFinancialNumber(target.percent) }));
   const targetTotal = parsedTargets.reduce((sum, target) => sum + (Number.isFinite(target.percent) ? target.percent : 0), 0);
@@ -449,7 +504,7 @@ export default function AnalystWorkspace() {
       </DialogContent>
     </Dialog></header>
     <div className="cg-create-layout">
-    <section aria-labelledby="creation-terms-heading" className="cg-create-card">
+    <section aria-labelledby="creation-terms-heading" className="cg-create-card cg-create-asset">
       <header className="cg-create-section-title"><h2 ref={termsHeading} tabIndex={-1} id="creation-terms-heading">الأصل والسوق</h2><bdi dir="ltr" className="cg-create-status">1 / 4</bdi></header>
       <div className="cg-create-pair">
         <label><span className="cg-create-label">الأصل / الرمز</span><Input list="asset-suggestions" dir="ltr" value={asset} onChange={event => setAsset(event.target.value)} onBlur={() => setAsset(symbol)} placeholder="مثال BTCUSDT"/>
@@ -464,32 +519,32 @@ export default function AnalystWorkspace() {
       </div>
       <div className="cg-create-live"><div><p>{priceView && !priceView.timed ? "عرض فقط، ليس بسعر سوق موثّق" : "سعر السوق الحي"}</p><small>{priceView ? "المصدر: المنصة عبر Core" : "لا توجد لقطة موثّقة حالياً"} {priceView ? <>· {priceView.timed ? "وقت الرصد" : "وقت الاستلام"} (UTC): <time dateTime={new Date(priceView.stamp).toISOString()} dir="ltr">{new Date(priceView.stamp).toISOString()}</time></> : null}</small></div><strong><bdi>{priceText}</bdi></strong></div>
     </section>
-    <section className="cg-create-card" aria-labelledby="cg-create-entry-heading">
+    <section className="cg-create-card cg-create-entry" aria-labelledby="cg-create-entry-heading">
       <header className="cg-create-section-title"><h2 id="cg-create-entry-heading">الاتجاه والدخول</h2><bdi dir="ltr" className="cg-create-status">2 / 4</bdi></header>
       <fieldset className="cg-create-segment"><legend className="sr-only">تبديل الاتجاه</legend>
         {(["LONG","SHORT"] as const).map(option=><label key={option} className={option === "LONG" ? "cg-seg-long" : "cg-seg-short"}><input type="radio" className="sr-only" name="cg-create-side" aria-label={option} checked={side===option} disabled={option==="SHORT" && market==="Spot"} onChange={()=>changeDirection(option)}/><span><span>{sideTitle[option]} / <bdi>{option}</bdi></span></span></label>)}
       </fieldset>
       <fieldset className="cg-create-segment cg-create-segment-three"><legend className="sr-only">تبديل نوع الدخول</legend>
-        {(["MARKET","LIMIT","STOP_MARKET"] as const).map(option=><label key={option}><input type="radio" className="sr-only" name="cg-create-order" aria-label={option} checked={orderType===option} onChange={()=>setOrderType(option)}/><span>{orderTitle[option]}<small><bdi>{option}</bdi></small></span></label>)}
+        {(["MARKET","LIMIT","STOP_MARKET"] as const).map(option=><label key={option}><input type="radio" className="sr-only" name="cg-create-order" aria-label={option} checked={orderType===option} onChange={()=>changeOrderType(option)}/><span>{orderTitle[option]}<small><bdi>{option}</bdi></small></span></label>)}
       </fieldset>
       <div className="cg-create-entry-fields">
-        {isMarket ? <label><span className="cg-create-label">الانزلاق المسموح (%)</span><Input inputMode="decimal" dir="ltr" value={slippage} onChange={event => setSlippage(event.target.value)} aria-invalid={!slippageValid}/></label> : <label><span className="cg-create-label">{tradeFlow.entryLabel}</span><Input inputMode="decimal" dir="ltr" value={entry} onChange={event => setEntry(event.target.value)} placeholder="مثال 77K أو ٧٧٠٠٠"/></label>}
+        {isMarket ? <label><span className="cg-create-label">الانزلاق المسموح (%)</span><Input inputMode="decimal" dir="ltr" value={slippage} onChange={event => setSlippage(cleanPercentText(event.target.value))} aria-invalid={!slippageValid}/></label> : <label><span className="cg-create-label">{tradeFlow.entryLabel}</span><Input inputMode="decimal" dir="ltr" value={entry} onChange={event => setEntry(event.target.value)} placeholder="مثال 77K أو ٧٧٠٠٠"/></label>}
         {isMarket ? <p className="cg-target-note">نطاق قبول تقديري حسب السعر الحي: {estimate ? <><bdi>{estimate.min}</bdi> إلى <bdi>{estimate.max}</bdi></> : 'غير متاح'}. Core يثبّت النطاق عند المعاينة.</p> : <p className="cg-target-note">{orderType === "STOP_MARKET" ? "سعر التفعيل ليس سعر التنفيذ الفعلي." : "الأمر المحدد ينتظر سعر الدخول."}</p>}
         {isMarket && !slippageValid ? <p role="status" className="cg-target-error">الانزلاق المسموح: أدخل نسبة بين 0.01% و1.00%، شاملة الطرفين، حتى ست منازل عشرية.</p> : null}
       </div>
     </section>
-    <section className="cg-create-card" aria-labelledby="cg-create-stop-heading">
+    <section className="cg-create-card cg-create-stop" aria-labelledby="cg-create-stop-heading">
       <header className="cg-create-section-title"><h2 id="cg-create-stop-heading">وقف الخسارة · Stop Loss</h2><span className="cg-create-status">سعر ↔ نسبة</span></header>
-      <div className="cg-create-pair"><label><span className="cg-create-label">سعر الوقف</span><Input aria-label="وقف الخسارة" dir="ltr" inputMode="decimal" value={stopLoss} onChange={event => {setManualStop(event.target.value); setRelativeStop(null);}} placeholder="مثال 75K أو ٧٥٠٠٠" aria-invalid={stopInvalid}/></label><label><span className="cg-create-label">المسافة من الدخول %</span><Input aria-label="نسبة الوقف (%)" dir="ltr" inputMode="decimal" value={stopPercent} onChange={event => {const raw=event.target.value; setRelativeStop(previous=>({raw,quoteBasis:previous?.quoteBasis ?? estimate}));}} placeholder="%"/></label></div>{stopInvalid || (relativeStop?.raw && !stopLoss) ? <span role="status" className="block text-xs text-rose-300">وقف الخسارة: أدخل مستوى موجباً {side === "LONG" ? "تحت" : "فوق"} {isMarket ? "نطاق الانزلاق" : "الدخول"}، وتأكد من توافر مرجع النسبة.</span> : null}
-      <div className="cg-create-chips">{["0.5","1","2","3","5"].map(raw=><Button key={raw} type="button" className="cg-target-preset" variant="outline" disabled={!usableBasis(reference)} onClick={()=>setRelativeStop({raw,quoteBasis:estimate})}><bdi>{raw}%</bdi></Button>)}</div>
-      <p className="cg-target-note">عدّل السعر أو النسبة؛ الحقل الآخر يتحدّث فوراً.</p>
+      <div className="cg-create-pair"><label><span className="cg-create-label">سعر الوقف</span><Input aria-label="وقف الخسارة" dir="ltr" inputMode="decimal" value={stopLoss} onChange={event => {setManualStop(event.target.value); setRelativeStop(null);}} placeholder="مثال 75K أو ٧٥٠٠٠" aria-invalid={stopInvalid}/></label><label><span className="cg-create-label">المسافة من الدخول %</span><Input aria-label="نسبة الوقف (%)" dir="ltr" inputMode="decimal" value={stopPercent} onChange={event => {const raw=event.target.value; setRelativeStop(freezeRelativeLevel(referencePrice, side, cleanPercentText(raw), "stop-percent"));}} placeholder="%"/></label></div>{stopInvalid || (relativeStop?.raw && !stopLoss) ? <span role="status" className="block text-xs text-rose-300">وقف الخسارة: أدخل مستوى موجباً {side === "LONG" ? "تحت" : "فوق"} {isMarket ? "نطاق الانزلاق" : "الدخول"}، وتأكد من توافر مرجع النسبة.</span> : null}
+      <div className="cg-create-chips">{["0.5","1","2","3","5"].map(raw=><Button key={raw} type="button" className="cg-target-preset" variant="outline" disabled={!usableBasis(referencePrice)} onClick={()=>setRelativeStop(freezeRelativeLevel(referencePrice, side, raw, "stop-percent"))}><bdi>{raw}%</bdi></Button>)}</div>
+      <p className="cg-target-note">عدّل السعر أو النسبة؛ الحقل الآخر يتحدّث فوراً. النسبة تحسب من {isMarket ? "السعر الحي لحظة إدخالها وتثبت سعراً؛ لا تتغير بتغير السعر قبل المعاينة" : orderType === "STOP_MARKET" ? "سعر التفعيل وتتحدث أسعارها مع تعديله" : "سعر الدخول المحدد وتتحدث أسعارها مع تعديله"}.</p>
     </section>
-    <section className="cg-create-card" aria-labelledby="cg-create-settings-heading">
+    <section className="cg-create-card cg-create-settings" aria-labelledby="cg-create-settings-heading">
       <header className="cg-create-section-title"><h2 id="cg-create-settings-heading">إعدادات الصفقة</h2><span className="cg-create-status">حسب السوق</span></header>
       <div className="cg-create-pair">{market === "Futures" ? <label><span className="cg-create-label">الرافعة · Futures فقط</span><Input inputMode="numeric" dir="ltr" value={leverage} onChange={event => setLeverage(event.target.value)} placeholder="1–125"/></label> : null}<label><span className="cg-create-label">ملاحظة اختيارية</span><Textarea rows={1} value={notes} onChange={event => setNotes(event.target.value)} /></label></div>
       <p className="cg-target-note">{market === "Futures" ? "العقود الآجلة تدعم الشراء والبيع. لا تُضاف رافعة تلقائياً." : "السوق الفوري (Spot): شراء فقط، بلا رافعة."}</p>
     </section>
-    <section aria-labelledby="cg-target-title" className="cg-create-card cg-create-wide">
+    <section aria-labelledby="cg-target-title" className="cg-create-card cg-create-wide cg-create-targets">
       <header className="cg-create-section-title"><h2 id="cg-target-title">الأهداف وتوزيع الخروج · Targets</h2><p className="cg-create-status">الحصص <bdi>{targetTotal}%</bdi></p></header>
       <div className="cg-target-toolbar"><p>السعر والنسبة متبادلان · R مضاعف المخاطرة</p><div className="cg-target-actions">{exitSharePresets.map((shares,index)=><Button key={shares.join(":")} type="button" variant="outline" className="cg-target-preset" disabled={shares.length<targets.length} onClick={()=>setTargets(items=>shares.map((percent,i)=>({...items[i],price:items[i]?.price ?? "",percent})))}>{["إغلاق كامل","تقسيم متساوٍ","إغلاق متدرج"][index]} <bdi>{shares.join("/")}%</bdi></Button>)}</div></div>
       <div role="table" aria-labelledby="cg-target-title" className="cg-target-scroll">
@@ -497,16 +552,16 @@ export default function AnalystWorkspace() {
         {targets.map((target,index) => <div key={index} role="row" className="cg-target-row">
           <span role="rowheader">{index+1}</span>
           <span role="cell"><Input ref={newTargetFocus.current === index ? newTargetPrice : undefined} aria-label={`سعر الهدف ${index+1}`} dir="ltr" inputMode="decimal" value={targetPrice(target)} placeholder={`هدف ${index+1}`} aria-invalid={Boolean(targetError(index))} onChange={event => {const raw=event.target.value;editTarget(index,item=>({...item,price:raw,relative:undefined}));}}/></span>
-          {(["percent", "risk"] as const).map(kind=><span role="cell" key={kind}><Input aria-label={kind === "percent" ? `نسبة الهدف ${index+1}` : `مضاعف المخاطرة للهدف ${index+1}`} dir="ltr" inputMode="decimal" placeholder={kind === "percent" ? '%' : 'R'} value={targetAmount(target,kind)} onChange={event => {const raw=event.target.value;editTarget(index,item=>({...item,relative:{raw,quoteBasis:item.relative?.quoteBasis ?? estimate,kind}}));}}/></span>)}
-          <span role="cell"><Input aria-label={`حصة الهدف ${index+1}`} dir="ltr" inputMode="decimal" value={target.percent} placeholder="نسبة %" onChange={event=>{const percent=event.target.value;editTarget(index,item=>({...item,percent}));}}/></span>
+          {(["percent", "risk"] as const).map(kind=><span role="cell" key={kind}><Input aria-label={kind === "percent" ? `نسبة الهدف ${index+1}` : `مضاعف المخاطرة للهدف ${index+1}`} dir="ltr" inputMode="decimal" placeholder={kind === "percent" ? '%' : 'R'} value={targetAmount(target,kind)} onChange={event => {const raw=event.target.value;editTarget(index,item=>({...item,relative:{...freezeRelativeLevel(referencePrice, side, cleanPercentText(raw), kind === "percent" ? "target-percent" : "target-risk", stopValue),kind}}));}}/></span>)}
+          <span role="cell"><Input aria-label={`حصة الهدف ${index+1}`} dir="ltr" inputMode="decimal" value={target.percent} placeholder="نسبة %" onChange={event=>{const percent=event.target.value;editTarget(index,item=>({...item,percent:cleanPercentText(percent)}));}}/></span>
           <span role="cell"><Button type="button" size="icon" variant="ghost" className="cg-target-delete" aria-label={`حذف هدف ${index+1}`} disabled={targets.length === 1} onClick={()=>setTargets(items=>items.filter((_,i)=>i!==index))}>×</Button></span>
         </div>)}
       </div>
       <Button aria-label="إضافة هدف" type="button" variant="outline" className="cg-target-add" onClick={addTarget} disabled={targets.length >= 12}>+ هدف</Button>
-      <p className="cg-target-note">تغيير الاتجاه يحافظ على الأسعار وينقل النسب فقط. R تقدير للمسودة؛ Core يتحقق من الأسعار في المعاينة.</p>
+      <p className="cg-target-note">النسبة تحسب من {isMarket ? "السعر الحي لحظة إدخالها وتثبت سعراً؛ لا تتغير بتغير السعر قبل المعاينة" : orderType === "STOP_MARKET" ? "سعر التفعيل وتتحدث أسعارها مع تعديله" : "سعر الدخول المحدد وتتحدث أسعارها مع تعديله"}. تغيير الاتجاه يحافظ على الأسعار وينقل النسب فقط. R تقدير للمسودة؛ Core يتحقق من الأسعار في المعاينة.</p>
       {targets.some((_,i)=>targetError(i)) ? <p role="status" className="cg-target-error">{targets.map((_,i)=>targetError(i)).filter(Boolean).join(" · ")}</p> : null}
     </section>
-    <section className="cg-create-card cg-create-wide" aria-labelledby="cg-create-summary-heading">
+    <section className="cg-create-card cg-create-wide cg-create-summary-card" aria-labelledby="cg-create-summary-heading">
       <header className="cg-create-section-title"><h2 id="cg-create-summary-heading">ملخص مباشر</h2><span className="cg-create-status">{canPreview && selectedChannelIds.length ? "جاهز للمعاينة" : "قيد التحقق"}</span></header>
       <dl className="cg-create-summary">{[
         ["المخاطرة السعرية",null],
@@ -548,7 +603,10 @@ export default function AnalystWorkspace() {
       <Button className="cg-create-cta" onClick={() => {
       if (!busy.current && !pendingConfirm && !recoveryBlocked && !hasUnavailableSelectedChannels && canPreview && marketQuoteIsUsable()) {
         busy.current = true;
+        // Percent/R levels were frozen into prices when entered and keep the
+        // amount as typed, so preview neither moves them nor rewrites them.
         previewRequestedAt.current = currentInput.current.revision;
+        pendingPreviewEntered.current = snapshotEnteredAmounts(relativeStop, targets);
         setPreview(null);
         setReviewInput("");
         previewMutation.mutate(payload());
@@ -565,7 +623,7 @@ export default function AnalystWorkspace() {
     <section aria-label={matchingPreview ? "تفاصيل معاينة Core" : undefined}
       className={matchingPreview ? "space-y-3 rounded-2xl border border-cyan-300/25 bg-cyan-300/[.04] p-3 text-sm sm:p-5" : undefined}>
       {preview && matchingPreview ? <>
-        <AnalystCreationReview preview={preview} headingRef={reviewHeading} liveExact={liveExact} delta={delta}
+        <AnalystCreationReview preview={preview} headingRef={reviewHeading} liveExact={liveExact} delta={delta} enteredStopPercent={previewEntered?.stopPercent ?? null} enteredTargets={previewEntered?.targets}
           onEditTerms={focusTerms} onEditChannels={focusPublicationChannels}/>
         <Button type="button" size="sm" variant="outline" onClick={focusExitScenarios}>عرض سيناريوهات الخروج</Button>
         {pendingReviewUnavailable && !confirmMutation.isPending ? <Button variant="outline" onClick={() => setPendingConfirm(null)}>تحقق من نتيجة التأكيد السابق</Button> : null}
