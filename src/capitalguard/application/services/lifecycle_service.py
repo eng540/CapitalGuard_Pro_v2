@@ -873,10 +873,14 @@ class LifecycleService:
                  'أُغلقت التوصية عند الوقف' if reason in {'SL_HIT', 'PROFIT_STOP_HIT'} else
                  'أُغلقت التوصية عند الهدف الأخير' if reason in {'TP_HIT', 'AUTO_FINAL', 'AUTO_CLOSE_FINAL_TP'} else
                  'أُغلقت التوصية بالكامل')
+        historical = getattr(venue_crossing, "source", None) == "ORDERED_REPLAY_AGGTRADE"
+        # No outbox means no public delivery. Keep the existing notify_reply diagnostic
+        # without making the lifecycle transaction load a result solely for that diagnostic.
+        text = (self._channel_total_notice(db_session, rec, title, historical=historical)
+                if self.outbox_service else channel_lifecycle_notice(title, historical=historical))
         await self.notify_reply(
             rec.id,
-            self._channel_total_notice(db_session, rec, title,
-                                       historical=getattr(venue_crossing, "source", None) == "ORDERED_REPLAY_AGGTRADE"),
+            text,
             db_session,
             operation="CLOSE",
             **({'defer_commit': True} if _pending_removals is not None else {}),
