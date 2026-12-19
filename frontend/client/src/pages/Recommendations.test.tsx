@@ -12,6 +12,7 @@ let detailState: Record<string, unknown>;
 const terminalCallbacks = {closed:vi.fn(),cancelled:vi.fn()};
 let pendingAction: typeof mutate | undefined;
 const detailRead = vi.fn((input: {publicRef: string}, options: {enabled: boolean}) => detailState);
+const marketRead = vi.fn((_input: unknown, _options: {enabled: boolean}) => ({isLoading:false}));
 
 vi.mock("@/components/DashboardLayout", () => ({ default: ({ children }: { children: React.ReactNode }) => <main>{children}</main> }));
 vi.mock("@/components/finance-ui", () => ({
@@ -23,6 +24,7 @@ vi.mock("@/lib/trpc", () => ({
     capitalguard: {
       recommendations: { useQuery: () => recommendationState },
       recommendationDetail: { useQuery: (input: {publicRef: string}, options: {enabled: boolean}) => detailRead(input, options) },
+      recommendationChartMarket: {useQuery: (input: unknown, options: {enabled: boolean}) => marketRead(input, options)},
       trader: {
         closeUserTrade: { useMutation: (options: unknown) => { terminalCallbacks.closed(options); return { mutate, isPending: pendingAction === mutate }; } },
         cancelPendingUserTrade: { useMutation: (options: unknown) => { terminalCallbacks.cancelled(options); return { mutate: cancelMutate, isPending: pendingAction === cancelMutate }; } },
@@ -35,7 +37,7 @@ vi.mock("@/lib/trpc", () => ({
 }));
 
 import Recommendations from "./Recommendations";
-import { recordedPriceLevelsCopy as copy } from "@shared/arabic-user-copy.generated";
+import { exampleChartPlan } from "@/components/__fixtures__/recommendation-chart";
 
 const activeItem = {
   entity_type: "USER_TRADE",
@@ -63,6 +65,7 @@ describe("UserTrade close surface", () => {
   beforeEach(() => {
     window.history.replaceState(null, "", "/recommendations");
     detailRead.mockClear();
+    marketRead.mockClear();
     pendingAction = undefined;
     mutate.mockReset();
     cancelMutate.mockReset();
@@ -214,22 +217,34 @@ describe("UserTrade close surface", () => {
     render(<Recommendations />);
     fireEvent.click(screen.getByText("عرض التفاصيل"));
     const sheet = within(screen.getByRole("region", {name:"تفاصيل الصفقة والمتابعة"}));
-    expect(sheet.getByText("وقف الخسارة الحالي").nextSibling?.textContent).toBe("69000");
-    expect(sheet.getByText("الحجم المتبقي").nextSibling?.textContent).toBe("75%");
+    const chart = within(sheet.getByRole("region", {name:"رسم التوصية"}));
+    expect(chart.getByText("وقف الخسارة الحالي").nextSibling?.textContent).toBe("69000");
+    expect(chart.getByText("الحجم المتبقي").nextSibling?.textContent).toBe("75%");
+    expect(chart.getByText("صفقة مفعّلة")).toBeTruthy();
+    expect(chart.getByText(/العائد الجزئي أو الكلي/)).toBeTruthy();
     expect(sheet.getByText("وقف متحرك")).toBeTruthy();
     expect(sheet.getByText("آخر حدث مسجّل: نقل الوقف إلى التعادل")).toBeTruthy();
-    const scaleDetails = sheet.getByText(copy.heading).closest("details")!;
-    scaleDetails.open = true;
-    const plottedRecord = within(scaleDetails);
-    expect(plottedRecord.getByText("تحقق الهدف 2")).toBeTruthy();
-    expect(plottedRecord.getByText("حدث مسجّل في سجل الصفقة")).toBeTruthy();
-    expect(plottedRecord.getByText(copy.eventsBasis)).toBeTruthy();
     const eventDetails = sheet.getByText("سجل الأحداث ومصدر القراءة").closest("details")!;
     expect(within(eventDetails).getByText("تحقق الهدف 2")).toBeTruthy();
+    expect(within(eventDetails).getByText("حدث مسجّل في سجل الصفقة")).toBeTruthy();
+    expect(sheet.getAllByText("تحقق الهدف 2")).toHaveLength(1);
+    expect(marketRead.mock.calls.every(([,options]) => !options.enabled)).toBe(true);
     expect(sheet.queryByText(/UNKNOWN_EVENT|TRAILING|TP2/)).toBeNull();
     expect(mutate).not.toHaveBeenCalled();
     expect(partialMutate).not.toHaveBeenCalled();
     expect(breakevenMutate).not.toHaveBeenCalled();
+  });
+
+  it("reads market data only after authorizing the requested detail and prefers its Core chart numbers", () => {
+    detailState = { ...detailState, data: { ...(detailState.data as object), item: { ...activeItem, chart: exampleChartPlan } } };
+    render(<Recommendations />);
+    expect(marketRead).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText("عرض التفاصيل"));
+    const chart = within(screen.getByRole("region", {name: "رسم التوصية"}));
+    expect(marketRead).toHaveBeenCalledWith({asset:"BTCUSDT", market:"Futures"}, expect.objectContaining({enabled:true}));
+    expect(chart.getByText("100")).toBeTruthy();
+    expect(chart.getByText("60%")).toBeTruthy();
+    expect(chart.queryByText("70000")).toBeNull();
   });
 
   it("keeps a mismatched read private and retries the same deep link without reopening the sheet", () => {
@@ -244,8 +259,8 @@ describe("UserTrade close surface", () => {
       expect(sheet.queryByText("OTHER-TRADE")).toBeNull();
       expect(sheet.queryByText("وقف الخسارة الحالي")).toBeNull();
       expect(sheet.queryByText("طلب إغلاق يدوي كامل")).toBeNull();
-      expect(sheet.queryByText(copy.heading)).toBeNull();
-      expect(sheet.queryByText(copy.eventsHeading)).toBeNull();
+      expect(sheet.queryByRole("region", {name:"رسم التوصية"})).toBeNull();
+      expect(marketRead).not.toHaveBeenCalled();
     };
     expect(sheet.getByRole("status").textContent).toBe("جارٍ تحميل تفاصيل السجل المطلوب…");
     expect(sheet.queryByRole("button", {name:"إعادة القراءة"})).toBeNull();
@@ -265,7 +280,7 @@ describe("UserTrade close surface", () => {
     detailState = {...detailState, isFetching: false, data:matching};
     view.rerender(<Recommendations />);
     expect(sheet.getByText("وقف الخسارة الحالي")).toBeTruthy();
-    expect(sheet.getByText(copy.heading)).toBeTruthy();
+    expect(sheet.getByRole("region", {name:"رسم التوصية"})).toBeTruthy();
     expect(mutate).not.toHaveBeenCalled();
     expect(cancelMutate).not.toHaveBeenCalled();
     expect(partialMutate).not.toHaveBeenCalled();
@@ -276,10 +291,10 @@ describe("UserTrade close surface", () => {
   it("shows saved prices only from the authorized detail response", () => {
     detailState = { ...detailState, data: { ...(detailState.data as object), item: { ...activeItem, targets: [{ price: "76543.001" }] } } };
     render(<Recommendations />);
-    expect(screen.queryByText(copy.heading)).toBeNull();
+    expect(screen.queryByRole("region", {name:"رسم التوصية"})).toBeNull();
     fireEvent.click(screen.getByText("عرض التفاصيل"));
-    expect(screen.getByText(copy.heading)).toBeTruthy();
-    expect(screen.getAllByText("76543.001").some(el => el.closest("dd"))).toBe(true);
+    const chart = within(screen.getByRole("region", {name:"رسم التوصية"}));
+    expect(chart.getByText("76543.001").closest("li")?.textContent).toContain("الهدف 1");
   });
 
   it("offers an in-place read retry on transport failure and never falls back to list prices", () => {
@@ -288,7 +303,7 @@ describe("UserTrade close surface", () => {
     render(<Recommendations />);
     fireEvent.click(screen.getByText("عرض التفاصيل"));
     const sheet = within(screen.getByRole("region", {name:"تفاصيل الصفقة والمتابعة"}));
-    expect(sheet.queryByText(copy.heading)).toBeNull();
+    expect(sheet.queryByRole("region", {name:"رسم التوصية"})).toBeNull();
     expect(sheet.getByRole("alert").textContent).toBe("تعذر فتح هذه التوصية.");
     fireEvent.click(sheet.getByRole("button", {name:"إعادة القراءة"}));
     expect(refetch.mock.calls).toEqual([[{cancelRefetch:false}]]);
@@ -309,7 +324,7 @@ describe("UserTrade close surface", () => {
     pendingAction = pending;
     rerender(<Recommendations />);
     expect((controls as HTMLFieldSetElement).disabled).toBe(true);
-    expect(screen.getByRole("status").textContent).toContain("تحديث السجل");
+    expect(screen.getAllByRole("status").some(el => el.textContent?.includes("تحديث السجل"))).toBe(true);
     const request = within(controls).getByRole("button", {name:action}) as HTMLButtonElement;
     expect(request.matches(":disabled")).toBe(true);
     request.click();

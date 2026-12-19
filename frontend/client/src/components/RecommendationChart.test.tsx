@@ -32,16 +32,35 @@ describe("Core recommendation chart", () => {
     expect(trpcMock.refetch).not.toHaveBeenCalled();
   });
 
-  it("keeps levels and only recorded events when Core supplies an unavailable fixture", () => {
+  it("draws the recorded levels with no time axis and never invents a quote when Core has no market data", async () => {
     trpcMock.useQuery.mockReturnValue(snapshot(unavailableMarket));
     render(element);
     expect(screen.getByText(/لا تتوفر شموع من Core/)).toBeTruthy();
     expect(screen.getByText(/سعر السوق الحالي غير متاح/)).toBeTruthy();
     expect(screen.getByText("60%")).toBeTruthy();
     expect(screen.getByText("تفعيل الصفقة")).toBeTruthy();
-    expect(screen.queryByTestId("plot")).toBeNull();
+    await act(async () => {});
+    expect(screen.getByTestId("plot").textContent).toBe("no-current-price-line");
     fireEvent.click(screen.getByRole("button", {name: "تحديث بيانات الرسم"}));
     expect(trpcMock.refetch).toHaveBeenCalledWith({cancelRefetch: false});
+  });
+
+  it("shows a recorded trade state and separates a missing return from a recorded remaining share", () => {
+    trpcMock.useQuery.mockReturnValue(snapshot(unavailableMarket));
+    render(<RecommendationChart asset="BTCUSDT" market="Futures" plan={exampleChartPlan} allowMarket={false}
+      trade={{stateLabel: "صفقة مغلقة", remainingLabel: "0%"}} />);
+    expect(screen.getByText("صفقة مغلقة")).toBeTruthy();
+    expect(screen.getByText("الحجم المتبقي").nextSibling?.textContent).toBe("0%");
+    expect(screen.getByRole("region", {name: "أساس النتيجة"}).textContent).toContain("العائد الجزئي أو الكلي");
+    expect(screen.queryByRole("region", {name: "الأحداث المسجلة في الرسم"})).toBeNull();
+    expect(trpcMock.useQuery.mock.calls[0][1].enabled).toBe(false);
+  });
+
+  it("does not show a plot when no levels or market prices were recorded", () => {
+    trpcMock.useQuery.mockReturnValue(snapshot(unavailableMarket));
+    render(<RecommendationChart asset="BTCUSDT" market="Futures" plan={{levels: [], events: []}}/>);
+    expect(screen.getByText(/لا تتوفر شموع أو مستويات سعر قابلة للرسم/)).toBeTruthy();
+    expect(screen.queryByTestId("plot")).toBeNull();
   });
 
   it("refuses an asset/venue mismatch and marks any retained quote non-current on a network failure", () => {
