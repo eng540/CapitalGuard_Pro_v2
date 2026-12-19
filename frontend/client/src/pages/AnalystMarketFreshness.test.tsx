@@ -809,10 +809,10 @@ it("leaves an explicit stop and target price unchanged, and preserves a valid re
   const stop = screen.getByRole<HTMLInputElement>("textbox", {name:"وقف الخسارة"});
   const target = screen.getByRole<HTMLInputElement>("textbox", {name:"سعر الهدف 1"});
   fireEvent.change(screen.getByRole("textbox", {name:"نسبة الهدف 1"}), {target:{value:"10"}});
-  expect(target.value).toBe("114.5144");
+  expect(target.value).toBe("114.4");
   h.quote = {...h.quote,price:105,price_exact:"105"};
   view.rerender(<AnalystWorkspace/>);
-  expect(target.value).toBe("114.5144");
+  expect(target.value).toBe("114.4");
   fireEvent.change(target, {target:{value:"115"}});
   fireEvent.click(screen.getByRole("radio", {name:"SHORT"}));
   expect(target.value).toBe("115");

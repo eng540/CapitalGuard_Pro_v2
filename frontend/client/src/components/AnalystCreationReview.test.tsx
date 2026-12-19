@@ -1,0 +1,32 @@
+// @vitest-environment jsdom
+import React from "react";
+import { cleanup, render, screen } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import { AnalystCreationReview } from "./AnalystCreationReview";
+
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+
+it("shows entered stop/target percents beside signed preview prices and shares", () => {
+  vi.stubGlobal("React", React);
+  const preview = {
+    asset: "BTCUSDT", market: "Futures", side: "LONG", order_type: "MARKET",
+    entry: "104", stop_loss: "98.8", leverage_x: null,
+    market_entry_band: { min: "103.896", max: "104.104" },
+    market_slippage_pct: "0.1",
+    targets: [{ price: "114.4", close_percent: 60 }, { price: "124.8", close_percent: 40 }],
+    publication: { eligible_channel_count: 1, channels: [{ id: 1, title: "قناة" }] },
+    notes: "", worst_case_reward_risk_ratio: "2",
+    market_review_observed_at: "2026-12-19T17:00:00Z",
+    market_review_expires_at: "2026-12-19T17:10:00Z",
+    preview_expires_at: "2026-12-19T17:10:00Z",
+    initial_lifecycle_status: "ACTIVE",
+  } as never;
+  render(<AnalystCreationReview preview={preview} headingRef={null} liveExact="105" delta="1"
+    enteredStopPercent="5"
+    enteredTargets={[{ kind: "percent", raw: "10" }, { kind: "risk", raw: "4" }]}
+    onEditTerms={() => {}} onEditChannels={() => {}} />);
+  expect(screen.getByText("وقف الخسارة").parentElement?.textContent).toContain("نسبة الإدخال: 5%");
+  expect(screen.getByText(/هدف 1/).parentElement?.textContent).toContain("نسبة الإدخال: 10%");
+  expect(screen.getByText(/هدف 1/).parentElement?.textContent).toContain("الحصة: 60%");
+  expect(screen.getByText(/هدف 2/).parentElement?.textContent).toContain("مضاعف الإدخال: 4R");
+});

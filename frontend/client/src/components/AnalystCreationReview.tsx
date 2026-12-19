@@ -63,9 +63,12 @@ function ReviewFact({ label, children, className = "" }: { label: string; childr
   return <div className={`min-w-0 rounded-xl bg-background/55 px-3 py-2 [overflow-wrap:anywhere] ${className}`}><dt className="text-xs text-muted-foreground">{label}</dt><dd className="mt-0.5 font-medium tabular-nums">{children}</dd></div>;
 }
 
-export function AnalystCreationReview({ preview, headingRef, liveExact, delta, onEditTerms, onEditChannels }: {
+export function AnalystCreationReview({ preview, headingRef, liveExact, delta, enteredStopPercent, enteredTargets, onEditTerms, onEditChannels }: {
   preview: CoreAnalystRecommendationPreview; headingRef: Ref<HTMLHeadingElement>;
-  liveExact: string | null; delta: string | null; onEditTerms: () => void; onEditChannels: () => void;
+  liveExact: string | null; delta: string | null;
+  enteredStopPercent?: string | null;
+  enteredTargets?: Array<{ kind: "percent" | "risk"; raw: string } | undefined>;
+  onEditTerms: () => void; onEditChannels: () => void;
 }) {
   const marketOrder = preview.order_type === "MARKET";
   const marketLabel = preview.market === "Spot" || preview.market === "Futures" ? marketTitle[preview.market] : unavailable;
@@ -89,7 +92,7 @@ export function AnalystCreationReview({ preview, headingRef, liveExact, delta, o
       <ReviewFact label="الاتجاه">{sideLabel}</ReviewFact>
       <ReviewFact label="نوع الدخول">{orderLabel}</ReviewFact>
       <ReviewFact label={marketOrder ? "سعر المعاينة الموقّع" : preview.order_type === "STOP_MARKET" ? "سعر التفعيل" : "سعر الدخول"}><Value value={decimal(preview.entry) ? preview.entry : null}/></ReviewFact>
-      <ReviewFact label="وقف الخسارة"><Value value={decimal(preview.stop_loss) ? preview.stop_loss : null}/></ReviewFact>
+      <ReviewFact label="وقف الخسارة"><Value value={decimal(preview.stop_loss) ? preview.stop_loss : null}/>{enteredStopPercent ? <> · نسبة الإدخال: <bdi>{enteredStopPercent}%</bdi></> : null}</ReviewFact>
       {preview.market === "Futures" ? <ReviewFact label="الرافعة">{typeof preview.leverage_x === "number" && Number.isFinite(preview.leverage_x) ? <bdi>{preview.leverage_x}×</bdi> : preview.leverage_x === null ? "غير محددة" : unavailable}</ReviewFact> : null}
       {marketOrder ? <ReviewFact className="col-span-2" label="نطاق القبول (الطرفان مشمولان) · سعر السوق">{decimal(preview.market_entry_band?.min) && decimal(preview.market_entry_band?.max) ? <><bdi>{preview.market_entry_band.min}</bdi> إلى <bdi>{preview.market_entry_band.max}</bdi></> : unavailable}</ReviewFact> : null}
       {marketOrder ? <ReviewFact label="الانزلاق المسموح">{decimal(preview.market_slippage_pct) ? <bdi>{preview.market_slippage_pct}%</bdi> : unavailable}</ReviewFact> : null}
@@ -99,7 +102,7 @@ export function AnalystCreationReview({ preview, headingRef, liveExact, delta, o
       <div className="min-w-0 space-y-2">
         <h3 className="font-semibold">الأهداف وحصصها</h3>
         {targets.length ? <ol className="space-y-1.5" aria-label="الأهداف بترتيب المعاينة">{targets.map((row, index) => <li key={index} className="grid grid-cols-[auto_minmax(0,1fr)_auto] gap-2 rounded-lg bg-background/55 px-3 py-1.5 tabular-nums [overflow-wrap:anywhere]">
-          <span className="text-muted-foreground">هدف {index + 1}</span><span>السعر: <Value value={decimal(row?.price) ? row.price : null}/></span><span>الحصة: {validShare(row?.close_percent) ? <bdi>{row.close_percent}%</bdi> : unavailable}</span>
+          <span className="text-muted-foreground">هدف {index + 1}</span><span>السعر: <Value value={decimal(row?.price) ? row.price : null}/>{enteredTargets?.[index] ? <> · {enteredTargets[index]!.kind === "percent" ? "نسبة الإدخال" : "مضاعف الإدخال"}: <bdi>{enteredTargets[index]!.raw}{enteredTargets[index]!.kind === "percent" ? "%" : "R"}</bdi></> : null}</span><span>الحصة: {validShare(row?.close_percent) ? <bdi>{row.close_percent}%</bdi> : unavailable}</span>
         </li>)}</ol> : <p>{unavailable}</p>}
       </div>
       <div className="min-w-0 space-y-2">
