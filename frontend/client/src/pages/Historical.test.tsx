@@ -68,13 +68,14 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
     const source = { as_of: "2026-12-18T08:30:00Z", items: [] };
     historicalState = { isFetchedAfterMount: true, data: { ...source, channel_audit_enabled: false } };
     const view = render(<Historical />);
-    expect(screen.queryByRole("heading", {name: "تدقيق عينة من قناة Telegram"})).toBeNull();
+    expect(screen.queryByRole("group", {name: "مصدر التدقيق"})).toBeNull();
     expect(screen.getByText(/تدقيق القنوات العامة غير مفعّل الآن/)).toBeTruthy();
     expect(channelAuditStatusRead).not.toHaveBeenCalled();
     for (const state of [
       { isFetchedAfterMount: true, data: source },
       { isFetchedAfterMount: false, data: { ...source, channel_audit_enabled: true } },
       { isFetchedAfterMount: true, isError: true, data: { ...source, channel_audit_enabled: true } },
+      { isFetchedAfterMount: true, fetchStatus: "paused", data: { ...source, channel_audit_enabled: true } },
     ]) {
       historicalState = state;
       view.rerender(<Historical />);
@@ -83,11 +84,11 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
     }
     historicalState = { isFetchedAfterMount: true, data: { ...source, channel_audit_enabled: true } };
     view.rerender(<Historical />);
-    expect(screen.getByRole("heading", {name: "تدقيق عينة من قناة Telegram"})).toBeTruthy();
+    expect(screen.getByRole("group", {name: "مصدر التدقيق"})).toBeTruthy();
     expect(channelAuditStatusRead).toHaveBeenCalledTimes(1);
     historicalState = { isFetchedAfterMount: true, data: { ...source, channel_audit_enabled: false } };
     view.rerender(<Historical />);
-    expect(screen.queryByRole("heading", {name: "تدقيق عينة من قناة Telegram"})).toBeNull();
+    expect(screen.queryByRole("group", {name: "مصدر التدقيق"})).toBeNull();
     expect(channelAuditStatusRead).toHaveBeenCalledTimes(1);
   });
 
@@ -451,7 +452,7 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
     fireEvent.click(check);
     await act(async () => resolveRead({public_ref:"REC-42",publication:{link_evidence:{matched:[{channel_id:"-10012345",message_id:"25"}],conflicting_channel_ids:[],post_audit:{complete:true,edited:[exactPair]}}}}));
     expect(screen.queryByText(channelCopy.deliveryAuditStates.edited)).toBeNull();
-    expect(screen.getByText(channelCopy.deliveryAuditStates.unavailable)).toBeTruthy();
+    expect(screen.queryByText(channelCopy.deliveryAuditStates.unavailable)).toBeNull();
     expect(readDelivery).toHaveBeenCalledTimes(1);
   });
 

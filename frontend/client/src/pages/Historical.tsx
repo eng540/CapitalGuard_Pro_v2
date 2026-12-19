@@ -1,5 +1,4 @@
 import { ChannelAuditEntry } from "@/components/ChannelAuditEntry";
-import { ChannelAuditLinkCheck } from "@/components/ChannelAuditLinkCheck";
 import { WorkspaceReadState } from "@/components/WorkspaceReadState";
 import { withWorkspaceQuery } from "@/lib/workspace-navigation";
 import { Link, useLocation, useSearch } from "wouter";
@@ -245,18 +244,14 @@ export default function Historical() {
     }
   };
 
+  const auditFlag = account && historical.isFetchedAfterMount && !historical.isError && historical.fetchStatus !== "paused"
+    ? historical.data?.channel_audit_enabled : undefined;
+
   return <DashboardLayout><main dir="rtl" className="mx-auto min-w-0 max-w-[1380px]">
     <div className="mb-8"><p className="mb-2 text-xs font-semibold uppercase tracking-[.2em] text-violet-300">استقبال وتحليل ومراجعة</p><h1 className="text-3xl font-semibold">التدقيق التاريخي</h1><p className="mt-2 max-w-3xl text-sm leading-6 text-muted-foreground">ألصق رسالة أو ارفع ملفًا. تعرض الصفحة ما استلمه واستخرجه وما يحتاج إلى مراجعة، دون إنشاء توصية أو صفقة حية. استقبال الصور عبر Telegram.</p></div>
 
-    {account && historical.isFetchedAfterMount && !historical.isError && (
-      historical.data?.channel_audit_enabled === true
-        ? <ChannelAuditEntry key={`channel-audit-${account}`} scopeKey={account} />
-        : historical.data?.channel_audit_enabled === false
-          ? <p className="mb-4 rounded-xl border border-white/10 bg-card p-3 text-sm text-muted-foreground">تدقيق القنوات العامة غير مفعّل الآن. يمكنك متابعة مسار الاستقبال التاريخي أدناه.</p>
-          : null
-    )}
-
-    <ChannelAuditLinkCheck key={account} sourceUri={sourceUri} onReadDelivery={publicRef =>
+    <ChannelAuditEntry key={account} scopeKey={account} availability={auditFlag === true ? "available" : auditFlag === false ? "closed" : "unknown"}
+      sourceUri={sourceUri} onReadDelivery={publicRef =>
       api.capitalguard.analyst.recommendationPublication.query({ publicRef, includeLinkEvidence: true, includePostAudit: true })} onUseAsSource={uri => {
       setSourceUri(uri);
       intakeSource.current?.focus();

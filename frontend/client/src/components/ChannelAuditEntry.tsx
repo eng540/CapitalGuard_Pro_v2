@@ -1,8 +1,10 @@
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { trpc } from "@/lib/trpc";
-import { inspectTelegramAuditLink } from "@/lib/telegram-audit-link";
+import { channelAuditCopy as copy } from "@shared/arabic-user-copy.generated";
+import { ChannelAuditLinkCheck } from "./ChannelAuditLinkCheck";
 import type { ForwardChannelAudit, PublicChannelAudit } from "../../../server/channel-audit";
+import type { CoreAnalystPublicationStatus } from "../../../server/core-adapter";
 
 const active = (phase?: string) => phase === "QUEUED" || phase === "READING" || phase === "PROCESSING";
 const phaseCopy = {
@@ -44,40 +46,81 @@ export function ChannelAuditResult({ result }: { result: PublicChannelAudit | Fo
     {isPublic ? <>
       <p className="mt-1 text-muted-foreground">معاينة عامة غير موثقة؛ المحتوى كما ظهر وقت القراءة، وليس تاريخ القناة الكامل أو نص النشر الأصلي المثبت.</p>
       <p className="break-all"><bdi>{result.link}</bdi></p>
-      <p role="status" className="my-2 text-cyan-100">{phaseCopy[result.phase]} شوهد {result.observed} منشوراً في {result.pages} من {result.max_pages} صفحات.{!acquiring && ` عولج ${report.observed - report.pending} من ${report.observed} عنصر مُسجّل.`}</p>
+      <p role="status" className="my-2 text-cyan-100">{phaseCopy[result.phase]}{result.phase !== "QUEUED" && ` شوهد ${result.observed} منشوراً في ${result.pages} من ${result.max_pages} صفحات.`}</p>
       {active(result.phase) && result.age_warning && result.age_seconds !== undefined &&
-        <p className="mb-2 text-amber-200">مضى {Math.floor(result.age_seconds / 60)} دقيقة على تسجيل الطلب. قد يبقى العمل جارياً، والحجز ما زال قائماً.</p>}
+        <p className="mb-2 text-amber-200">مضى {result.age_seconds} ثانية على تسجيل الطلب. قد يبقى العمل جارياً، والحجز ما زال قائماً.</p>}
       {acquiring ? <p>تظهر أعداد النطاق والمقام بعد تسجيل المنشورات.</p> : <>
         <p>من تاريخ: <Stamp value={result.scope_start} /></p>
         <p>إلى تاريخ: <Stamp value={result.scope_end} /></p>
         <p>وقت قراءة المصدر: <Stamp value={result.observed_at} /></p>
+        <p className="mt-2 text-muted-foreground">أساس العينة: النص المتاح من المعاينة وقت القراءة. نافذة المحاكاة {result.window_hours} ساعة من وقت النشر الظاهر، دون وسائط أو تصحيحات لاحقة.</p>
+        {!result.scope_complete && <p className="text-amber-200">لم يثبت اكتمال نطاق القراءة؛ لا حكم على العينة أو القناة.</p>}
       </>}
       {result.limit_reached && <p>بلغت القراءة حدّ العينة الأولى؛ قد توجد منشورات عامة أقدم.</p>}
     </> : <p className="mt-1">إعادة توجيه مثبتة لرسالة واحدة بتاريخ <Stamp value={result.published_at} />؛ لا يشمل سجل القناة. نافذة المحاكاة المسجلة: <Stamp value={result.scope_start} /> إلى <Stamp value={result.scope_end} />.</p>}
-    {!acquiring && <><dl className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
+    {!acquiring && <><p className="mt-3 text-muted-foreground">المقام هو عناصر هذه القراءة بعد الاستبعادات؛ تغطية المحاكاة تخص هذا المقام فقط.</p>
+    <dl className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
       {[["المشاهد",report.observed],["المقام بعد الاستبعادات",report.denominator],["المستبعد",report.excluded],
-        ["غير قابل للتدقيق",report.non_auditable],["قيد المعالجة",report.pending],["تغطية المحاكاة",report.denominator > 0 ? `${report.coverage.numerator} / ${report.coverage.denominator}` : "لا مقام"]].map(([label, value]) =>
+        ["غير قابل للتدقيق",report.non_auditable],["قيد المعالجة",report.pending],["محاكاة مكتملة",report.fully_replayed],
+        ["تغطية المحاكاة",report.coverage.denominator > 0 ? `${report.coverage.numerator} / ${report.coverage.denominator}` : "لا مقام"]].map(([label, value]) =>
         <div key={label} className="rounded-lg bg-white/5 px-2 py-2"><dt className="text-muted-foreground">{label}</dt><dd className="font-medium"><bdi>{value}</bdi></dd></div>)}
     </dl>
     {report.excluded > 0 && <><h4 className="mt-3 font-medium">أسباب الاستبعاد</h4><ul>{tallies(report.exclusion_reasons)}</ul></>}
     {report.non_auditable > 0 && <><h4 className="mt-3 font-medium">لماذا تعذر التدقيق؟</h4><ul>{tallies(report.non_auditable_reasons)}</ul></>}
     {summaryPresent ? <><h4 className="mt-3 font-medium">نتائج المحاكاة المكتملة في هذه العينة فقط</h4><ul>{tallies(report.sample_outcomes ?? {})}</ul></>
-      : <p className="mt-3 text-muted-foreground">لا يظهر ملخص أداء قبل اكتمال النطاق وكفاية العينة{isPublic ? `: ${result.min_sample} محاكاة كاملة على الأقل وتغطية ${result.min_coverage_percent}٪ من المقام.` : "."}</p>}
+      : <p className="mt-3 text-muted-foreground">{isPublic ? `لا يظهر ملخص أداء قبل اكتمال النطاق وكفاية العينة: ${result.min_sample} محاكاة كاملة على الأقل وتغطية ${result.min_coverage_percent}٪ من المقام.` : "هذه نتيجة رسالة واحدة؛ لا يصدر منها ملخص أداء لقناة."}</p>}
     <details className="mt-3"><summary>مصادر الأسعار من Core</summary>
       {result.price_sources.length ? <ul className="mt-1 list-inside list-disc">{result.price_sources.map((source, i) =>
-        <li key={i}><bdi>{source.name ?? "غير معلن"}</bdi> · حالة المصدر: {source.status === "UNVERIFIABLE" ? "غير متحقق زمنياً" : source.status === "VERIFIED" ? "متحقق" : source.status === "UNAVAILABLE" ? "غير متاح" : <bdi>{source.status}</bdi>} · وقت الجلب: <Stamp value={source.as_of} /></li>)}</ul> : <p>لم يسجل Core مصدر أسعار لهذه النتيجة.</p>}
+        <li key={i}><bdi>{source.name ?? "غير معلن"}</bdi> · حالة المصدر: {source.status === "UNVERIFIABLE" ? "غير متحقق زمنياً" : source.status === "VERIFIED" ? "متحقق" : source.status === "UNAVAILABLE" ? "غير متاح" : "حالة غير معلنة"} · وقت الجلب: <Stamp value={source.as_of} /></li>)}</ul> : <p>لم يسجل Core مصدر أسعار لهذه النتيجة.</p>}
     </details></>}
   </section>;
 }
 
-export function ChannelAuditEntry({ scopeKey }: { scopeKey: string }) {
-  const [mode, setMode] = useState<"public" | "forward">("public");
-  const [link, setLink] = useState("");
-  const [id, setId] = useState<number>();
+type AuditAvailability = "available" | "closed" | "unknown";
+type AuditMode = "public" | "forward";
+
+export function ChannelAuditEntry({ scopeKey, availability, sourceUri, onUseAsSource, onReadDelivery }: {
+  scopeKey: string | undefined;
+  availability: AuditAvailability;
+  sourceUri: string;
+  onUseAsSource: (uri: string) => void;
+  onReadDelivery: (publicRef: string) => Promise<CoreAnalystPublicationStatus>;
+}) {
+  const [mode, setMode] = useState<AuditMode>("public");
+  const [previewUri, setPreviewUri] = useState<string | null>(null);
+  const canReadAudit = availability === "available" && Boolean(scopeKey);
+  const showForward = canReadAudit && mode === "forward";
+  const chooseMode = (next: AuditMode) => {
+    if (next !== mode) setPreviewUri(null);
+    setMode(next);
+  };
+
+  return <section dir="rtl" aria-labelledby="channel-audit-entry-title" className="mb-5 rounded-3xl border border-cyan-400/20 bg-cyan-400/[.035] p-4 sm:p-5">
+    <h2 id="channel-audit-entry-title" className="text-lg font-semibold">{copy.heading}</h2>
+    <p className="mt-1 max-w-3xl text-sm leading-5 text-muted-foreground">الرابط يحدد النطاق فقط. لا يتيح قراءة قناة خاصة، ولا ينشر هذا المسار توصية أو ينفّذ صفقة.</p>
+    <ol aria-label="خطوات تدقيق الرابط" className="mt-3 flex flex-wrap gap-x-4 gap-y-2 text-xs text-cyan-100">
+      <li>١. لصق الرابط</li><li>٢. معاينة النطاق</li><li>٣. النتيجة وحدودها</li>
+    </ol>
+    {availability === "closed" ? <p className="mt-3 rounded-lg border border-white/10 px-3 py-2 text-sm text-muted-foreground">تدقيق القنوات العامة غير مفعّل الآن. يمكنك معاينة نوع الرابط ومتابعة مسار الاستقبال التاريخي أدناه.</p>
+      : !canReadAudit ? <p className="mt-3 text-sm text-muted-foreground">إتاحة عينة القناة غير مؤكدة الآن. يمكنك معاينة نوع الرابط دون بدء تدقيق.</p> : null}
+    {canReadAudit && <div className="my-3 flex flex-wrap gap-2" role="group" aria-label="مصدر التدقيق">
+      <Button variant="outline" type="button" aria-pressed={!showForward} onClick={() => chooseMode("public")}>لصق رابط</Button>
+      <Button variant="outline" type="button" aria-pressed={showForward} onClick={() => chooseMode("forward")}>إعادة توجيه مثبتة</Button>
+    </div>}
+    {!showForward && <ChannelAuditLinkCheck sourceUri={sourceUri} onUseAsSource={onUseAsSource}
+      onReadDelivery={onReadDelivery} onPublicPreview={setPreviewUri} />}
+    {canReadAudit && scopeKey && <EnabledChannelAudit scopeKey={scopeKey} mode={showForward ? "forward" : "public"} previewUri={previewUri} />}
+  </section>;
+}
+
+// Never mount the audit RPC hooks when the existing Historical read does not confirm access.
+function EnabledChannelAudit({ scopeKey, mode, previewUri }: { scopeKey: string; mode: AuditMode; previewUri: string | null }) {
+  const [requested, setRequested] = useState<{ id: number; link: string }>();
   const [receiptId, setReceiptId] = useState(0);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<{link: string; message: string} | null>(null);
+  const submitting = useRef(false);
   const start = trpc.capitalguard.channelAudit.start.useMutation();
-  const status = trpc.capitalguard.channelAudit.publicStatus.useQuery({ scopeKey, auditId: id }, {
+  const status = trpc.capitalguard.channelAudit.publicStatus.useQuery({ scopeKey, auditId: requested?.id }, {
     enabled: mode === "public", retry: false, staleTime: 0,
     refetchInterval: query => active(query.state.data?.audit?.phase) ? 4000 : false,
   });
@@ -85,46 +128,49 @@ export function ChannelAuditEntry({ scopeKey }: { scopeKey: string }) {
   const forward = trpc.capitalguard.channelAudit.forwardStatus.useQuery({ scopeKey, receiptId }, {
     enabled: mode === "forward" && receiptId > 0, retry: false,
   });
-  const audit = status.isError ? null : status.data?.audit;
-  const submit = async (event: React.FormEvent) => {
-    event.preventDefault();
-    setError("");
-    if (start.isPending || active(audit?.phase) || status.isPending || status.isError) return;
-    const inspected = inspectTelegramAuditLink(link);
-    if (inspected.kind !== "public-profile") {setError("ألصق رابط صفحة قناة عامة، وليس رابط منشور أو دعوة خاصة."); return;}
+  const rawAudit = status.isError || status.fetchStatus === "paused" ? null : status.data?.audit;
+  const audit = !requested || (rawAudit?.id === requested.id && rawAudit?.link === requested.link) ? rawAudit : null;
+  const ready = Boolean(previewUri && status.data && !status.isError && status.fetchStatus !== "paused"
+    && !status.isPending && !status.isFetching && !start.isPending && !active(rawAudit?.phase) && (!requested || audit));
+  const submit = async () => {
+    if (!previewUri || !ready || submitting.current) return;
+    submitting.current = true;
+    setError(null);
     try {
-      const saved = await start.mutateAsync({ link: inspected.uri });
-      setId(saved.id);
+      const saved = await start.mutateAsync({ link: previewUri });
+      setRequested({id: saved.id, link: previewUri});
     } catch (err) {
-      setError(err instanceof Error ? err.message : "تعذر تأكيد بدء الطلب. تحقق من آخر نتيجة محفوظة.");
-      setId(undefined);
+      const code = (err as { data?: { code?: string } } | null)?.data?.code;
+      const message = code === "TOO_MANY_REQUESTS"
+        ? "هناك تدقيق جارٍ أو بدأ تدقيق مؤخراً. تحقق من آخر نتيجة قبل المحاولة مجدداً."
+        : "تعذر تأكيد بدء الطلب. تحقق من آخر نتيجة محفوظة قبل المحاولة مجدداً.";
+      setError({ link: previewUri, message });
+      setRequested(undefined);
       void status.refetch();
+    } finally {
+      submitting.current = false;
     }
   };
-  return <section aria-labelledby="channel-audit-entry-title" className="mb-5 rounded-3xl border border-cyan-400/20 bg-cyan-400/[.035] p-4 sm:p-5">
-    <h2 id="channel-audit-entry-title" className="text-lg font-semibold">تدقيق عينة من قناة Telegram</h2>
-    <p className="mt-1 text-sm text-muted-foreground">تدقيق تاريخي خاص بك؛ لا ينشر توصية ولا يرتب القناة ولا ينفذ صفقة.</p>
-    <div className="my-3 flex flex-wrap gap-2" role="group" aria-label="مصدر التدقيق">
-      <Button variant="outline" type="button" aria-pressed={mode === "public"} onClick={() => setMode("public")}>رابط قناة عامة</Button>
-      <Button variant="outline" type="button" aria-pressed={mode === "forward"} onClick={() => setMode("forward")}>إعادة توجيه مثبتة</Button>
-    </div>
+
+  return <div className="mt-4 space-y-3">
     {mode === "public" ? <>
-      <p className="text-sm text-muted-foreground">العينة الأولى: حتى {audit?.max_posts ?? 60} منشوراً ظاهراً عبر {audit?.max_pages ?? 3} صفحات. نحاكي مستويات الدخول والوقف والأهداف للتوصية المستقلة لمدة {audit?.window_hours ?? 24} ساعة من وقت النشر الظاهر. لا نقرأ ملفات الوسائط أو تعديلات الصفقة اللاحقة، ولا نفتح القنوات الخاصة.</p>
-      <form onSubmit={submit} className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-end">
-        <label className="flex-1 text-sm">رابط صفحة القناة
-          <input type="text" inputMode="url" autoComplete="off" dir="ltr" placeholder="https://t.me/…" maxLength={250}
-            className="mt-1 w-full rounded-xl border border-white/10 bg-slate-950/70 px-3 py-2" value={link} onChange={e => { setLink(e.target.value); setError(""); }} />
-        </label>
-        <Button type="submit" disabled={!link.trim() || start.isPending || active(audit?.phase) || status.isError || status.isPending}>{start.isPending ? "جارٍ تسجيل الطلب…" : "ابدأ التدقيق"}</Button>
-      </form>
-      {error && <p role="alert" className="mt-2">{error}</p>}
-      {status.isError && <p role="status" className="mt-2">التدقيق غير متاح حالياً. <button className="underline" type="button" onClick={() => void status.refetch()}>أعد التحقق</button></p>}
-      {!audit && status.isPending && !status.isError && <p role="status" className="mt-2">جارٍ التحقق من آخر تدقيق محفوظ…</p>}
-      {audit && <ChannelAuditResult result={audit} />}
+      {previewUri && <div className="flex flex-wrap items-center gap-2" aria-label="تأكيد النطاق المعروض">
+        <Button type="button" disabled={!ready} onClick={() => void submit()}>{start.isPending ? "جارٍ تسجيل الطلب…" : "ابدأ تدقيق هذه العينة"}</Button>
+        {active(rawAudit?.phase) ? <p className="text-xs text-muted-foreground">هناك عينة قيد التدقيق؛ لا يمكن بدء عينة أخرى الآن.</p> : null}
+      </div>}
+      {error && error.link === previewUri && <p role="alert">{error.message}</p>}
+      {(status.isError || status.fetchStatus === "paused") ? <p role="status">نتيجة عينة القناة غير متاحة حالياً. <button className="underline" type="button" onClick={() => void status.refetch()}>أعد التحقق</button></p>
+        : !audit && status.isPending ? <p role="status">جارٍ التحقق من تدقيق محفوظ…</p>
+        : requested && !audit ? <p role="status">لم يصل بعد سجل مؤكد لهذا الطلب؛ لا تعرض الصفحة نتيجة بديلة. <button className="underline" type="button" onClick={() => void status.refetch()}>أعد التحقق</button></p>
+        : null}
+      {audit && <>
+        {previewUri !== audit.link ? <p className="text-sm text-muted-foreground">هذه عينة محفوظة من طلب سابق{previewUri ? "، وليست نتيجة الرابط الذي تعاينه" : ""}.</p> : null}
+        <ChannelAuditResult result={audit} />
+      </>}
     </> : <>
-      <p className="text-sm text-muted-foreground">أعد توجيه منشور القناة إلى بوت CapitalGuard عبر مسار الاستقبال الحالي في Telegram، ثم اختره هنا. يعرض هذا الخيار محاكاة الرسالة إن كانت مسجلة، ولا يطلب سجل القناة أو يقرأ رابطاً خاصاً.</p>
-      {list.isError ? <p role="status">تعذرت قراءة إعادات التوجيه المحفوظة.</p> : list.isPending ? <p role="status">جارٍ قراءة إعادات التوجيه…</p> : <>
-        <label className="mt-3 block text-sm">رسالة محفوظة
+      <p className="text-sm text-muted-foreground">أعد توجيه منشور القناة إلى بوت CapitalGuard من مسار الاستقبال الحالي في Telegram، ثم اختر الإيصال. النطاق رسالة مثبتة واحدة، لا طلب لسجل القناة أو قراءة لرابط خاص.</p>
+      {list.isError || list.fetchStatus === "paused" ? <p role="status">تعذرت قراءة إعادات التوجيه المحفوظة.</p> : list.isPending ? <p role="status">جارٍ قراءة إعادات التوجيه…</p> : <>
+        <label className="block text-sm">رسالة محفوظة
           <select className="mt-1 block w-full rounded-xl border border-white/10 bg-slate-950/70 p-2" value={receiptId} onChange={e => setReceiptId(Number(e.target.value))}>
             <option value={0}>اختر رسالة من إعادات التوجيه</option>
             {(list.data?.forwards ?? []).map(item => <option key={item.id} value={item.id}>رسالة {item.id} ({new Date(item.published_at).toLocaleDateString("ar-SA-u-ca-gregory", {timeZone: "UTC"})})</option>)}
@@ -132,7 +178,7 @@ export function ChannelAuditEntry({ scopeKey }: { scopeKey: string }) {
         </label>
         {!list.data?.forwards.length && <p role="status">لا توجد إعادة توجيه مثبتة محفوظة لهذا الحساب.</p>}
       </>}
-      {receiptId > 0 && (forward.isError ? <p role="status">تعذر تحميل نتيجة الرسالة المحددة.</p> : forward.data ? <ChannelAuditResult result={forward.data.forward} /> : <p role="status">جارٍ قراءة نتيجة الرسالة…</p>)}
+      {receiptId > 0 && (forward.isError || forward.fetchStatus === "paused" ? <p role="status">تعذر تحميل نتيجة الرسالة المحددة.</p> : forward.data ? <ChannelAuditResult result={forward.data.forward} /> : <p role="status">جارٍ قراءة نتيجة الرسالة…</p>)}
     </>}
-  </section>;
+  </div>;
 }
