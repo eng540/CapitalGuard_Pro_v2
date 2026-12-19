@@ -81,3 +81,40 @@ describe("personal alert RPC", () => {
     await expect(myAlerts()).rejects.toMatchObject({code:"INTERNAL_SERVER_ERROR"});
   });
 });
+
+
+describe("closed-results archive RPC", () => {
+  afterEach(() => { vi.unstubAllEnvs();vi.unstubAllGlobals(); });
+  const read={ok:true,schema_version:"closed-results-archive.1",as_of:"2026-12-19T05:01:00Z",coverage:{order:"CLOSED_DESC_UNTIMED_LAST",limit_per_scope:40},reports:[{scope:"PERSONAL_CLOSED_TRADES",unit:"PRICE_RETURN_PCT",closed_count:0,denominator:0,has_more:false,basis_mix:{},items:[]}]};
+  function caller(openId: string | null) {
+    const setHeader=vi.fn();
+    const c={req:{headers:{"x-capitalguard-archive-actor":"99"}},res:{setHeader},user:openId ? {role:"trader",openId}:null} as unknown as TrpcContext;
+    return {closedResultsArchive:capitalguardRouter.createCaller(c).closedResultsArchive,setHeader};
+  }
+  function core(body: unknown,status=200) {
+    vi.stubEnv("CAPITALGUARD_CORE_BASE_URL","https://core.example");vi.stubEnv("CAPITALGUARD_CORE_API_KEY","fixture-key");
+    const fetch=vi.fn(async(_url:string,_init?:RequestInit)=>Response.json(body,{status}));vi.stubGlobal("fetch",fetch);return fetch;
+  }
+  it("binds only the signed actor, refuses forged input, and has no cache", async()=>{
+    const fetch=core(read);
+    const client=caller("telegram:71");
+    expect(await client.closedResultsArchive()).toEqual({state:"ready",read});
+    expect(client.setHeader).toHaveBeenCalledWith("Cache-Control","private, no-store");
+    const [url,req]=fetch.mock.calls[0];
+    expect(url).toBe("https://core.example/api/webapp/read-models/trader/71/closed-results");
+    expect(new Headers(req?.headers).get("x-capitalguard-archive-actor")).toBe("71");
+    await expect(client.closedResultsArchive({actorTelegramId:99} as never)).rejects.toMatchObject({code:"BAD_REQUEST"});
+    await expect(caller(null).closedResultsArchive()).rejects.toMatchObject({code:"UNAUTHORIZED"});
+    await expect(caller("oauth:71").closedResultsArchive()).rejects.toMatchObject({code:"FORBIDDEN",message:expect.stringContaining("التحقق")});
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+  it("does not treat a gate, invalid scope or unmatched identity as an empty result",async()=>{
+    const loader=caller("telegram:71").closedResultsArchive;
+    core({detail:{code:"WEB_PERSONAL_READS_PAUSED"}},503);
+    await expect(loader()).resolves.toEqual({state:"unavailable"});
+    core({detail:{code:"CLOSED_RESULTS_ACTOR_REQUIRED"}},403);
+    await expect(loader()).rejects.toMatchObject({code:"FORBIDDEN",message:expect.stringContaining("التحقق")});
+    core({...read,reports:[{...read.reports[0],unit:"CAPITAL_RETURN"}]});
+    await expect(loader()).rejects.toMatchObject({code:"INTERNAL_SERVER_ERROR"});
+  });
+});
