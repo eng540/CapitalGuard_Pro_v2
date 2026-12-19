@@ -42,7 +42,7 @@ describe("Workspace R4.1 live read model", () => {
     readChannels.mockClear();
     channelMutationPending = false;
     ledgerRead.mockClear();
-    ledgerState = {data: {row_count: 7, as_of_utc: "2026-12-17T00:00:00+00:00", scope: {kind: "ANALYST_SCALAR_RECOMMENDATIONS"}, outcome: {denominator: 4, wins: 3, losses: 0, breakeven: 1, win_rate_pct: "75.00", method: "summary_c_v1", basis_mix: {WEIGHTED_EXITS: 4}}}};
+    ledgerState = {data: {row_count: 7, as_of_utc: "2026-12-17T00:00:00+00:00", scope: {kind: "ANALYST_SCALAR_RECOMMENDATIONS",period:"ALL",market:"ALL"}, outcome: {unit:"PRICE_RETURN_PCT",denominator: 4, wins: 3, losses: 0, breakeven: 1, win_rate_pct: "75.00", method: "summary_c_v1", basis_mix: {WEIGHTED_EXITS: 4}}}};
     channelState = { data: { items: [{ id: 7, title: "Fixture channel", following: true, version: "active-v1" }] } };
     queryState = {
       isLoading: false,
@@ -55,6 +55,7 @@ describe("Workspace R4.1 live read model", () => {
           total_pnl_pct: 1.2,
           win_rate_pct: 75,
           result_contract: {
+            contract_version:"A1", scope:"PERSONAL_CLOSED_ACTIVATED", unit:"PRICE_RETURN_PCT",
             value: "1.20",
             availability: "MEASURED",
             denominator: 4,
@@ -95,8 +96,8 @@ describe("Workspace R4.1 live read model", () => {
     fireEvent.click(screen.getByRole("button", { name: "عرض ملخص التصدير" }));
     expect(screen.getByText("صفوف النطاق: 7 · المقام: 4 مغلقة مقاسة")).toBeTruthy();
     expect(screen.getByText("75.00%")).toBeTruthy();
-    expect(screen.getByText(/رابحة 3 · خاسرة 0 · متعادلة 1/)).toBeTruthy();
-    ledgerState = {data: {row_count: 7, as_of_utc:"2026-12-17T00:00:00Z", scope: {kind: "ANALYST_SCALAR_RECOMMENDATIONS"}, outcome: {denominator: 0, wins: 0, losses: 0, breakeven: 0, win_rate_pct: null, method: "summary_c_v1", basis_mix: {}}}};
+    expect(screen.getByText(/رابحة 3 من 4 · خاسرة 0 · متعادلة 1/)).toBeTruthy();
+    ledgerState = {data: {row_count: 7, as_of_utc:"2026-12-17T00:00:00Z", scope: {kind: "ANALYST_SCALAR_RECOMMENDATIONS",period:"ALL",market:"ALL"}, outcome: {unit:"PRICE_RETURN_PCT",denominator: 0, wins: 0, losses: 0, breakeven: 0, win_rate_pct: null, method: "summary_c_v1", basis_mix: {}}}};
     view.rerender(<Workspace />);
     expect(screen.getByText(/نسبة الفوز: لا نتيجة مقاسة/)).toBeTruthy();
     expect(screen.queryByText(/نسبة الفوز: 0%/)).toBeNull();
@@ -453,10 +454,48 @@ describe("Workspace R4.1 live read model", () => {
     expect(screen.getByText(/ليس عائد رأس مال/)).toBeTruthy();
   });
 
+  it("unifies account, analyst and channel scopes without substituting open, analyst or channel basis", () => {
+    authUser={role:"analyst",canCreateRecommendation:true};
+    analystState={data:{ok:true,as_of:"2026-08-22T10:45:00Z",profile:{analyst_code:"LAB-53"},health:{active_recommendations:6,sample_size:987,win_rate_pct:12.3,total_pnl_pct:888}}};
+    const view=render(<Workspace/>);
+    const top=screen.getByRole("region",{name:"تقارير الأداء الموحدة"});
+    const report=within(top);
+    expect(screen.getByRole("link",{name:"تقارير الأداء"}).getAttribute("href")).toBe(`#${top.id}`);
+    expect(top.closest("[dir]")?.getAttribute("dir")).toBe("rtl");
+    expect(report.getByText(/عائد جزئي محقّق للمراكز المفتوحة: غير متاح/)).toBeTruthy();
+    expect(report.getByText(/ليس إثبات اكتمال الخروجات|لا إثبات اكتمال الخروجات/)).toBeTruthy();
+    const account = within(report.getByRole("region",{name:"ملخص سجل الحساب"}));
+    expect(account.getByText(/1.20%.*4 صفقة/)).toBeTruthy();
+    const channel = within(report.getByRole("region",{name:"أداء قناة بعينها"}));
+    expect(channel.getByText("غير متاح من قراءات Web الحالية.")).toBeTruthy();
+    expect(channel.queryByText(/1.20|987|12.3|888/)).toBeNull();
+    const analyst=within(report.getByRole("region",{name:"سجل توصيات المحلل"}));
+    expect(analyst.getByText("987")).toBeTruthy();
+    expect(analyst.getByText("2026-08-22 10:45:00 UTC")).toBeTruthy();
+    expect(analyst.getByRole("link",{name:/عرض سجل توصياتي/}).getAttribute("href")).toBe("/analysts/LAB-53#analyst-recommendations");
+    expect(report.queryByText(/12.3%|888%/)).toBeNull();
+    expect(ledgerRead).not.toHaveBeenCalled();
+    fireEvent.click(report.getByRole("button",{name:"عرض ملخص التصدير"}));
+    expect(report.getByRole("region",{name:"نطاق تصدير سجل الأداء"}).textContent).toMatch(/توصياتي الفردية.*كامل الفترة.*4 مغلقة مقاسة/);
+    queryState = {...queryState,isError:true}; view.rerender(<Workspace/>);
+    expect(account.queryByText(/1.20%/)).toBeNull();
+    expect(analyst.getByText("987")).toBeTruthy();
+    expect(report.getByText("75.00%")).toBeTruthy();
+  });
+
+  it("withholds a result labelled as another scope even when Core attached finite numbers", () => {
+    const data=queryState.data as {performance:{result_contract:{scope:string}}};
+    data.performance.result_contract.scope="PERSONAL_CLOSED_ACTIVATED_BY_CHANNEL";
+    render(<Workspace/>);
+    const account=within(screen.getByRole("region",{name:"ملخص سجل الحساب"}));
+    expect(account.queryByText(/1.20%|75.00%/)).toBeNull();
+    expect(account.getByText(/العائد السعري للصفقات المغلقة: غير متاح/)).toBeTruthy();
+  });
+
   it("states an empty denominator when the contract has no measured result", () => {
     const data = queryState.data as { performance: Record<string, unknown> };
     // legacy 0% values are present in the payload but must never surface once the contract exists
-    data.performance = { total_pnl_pct: 0, win_rate_pct: 0, result_contract: { value: null, availability: "NO_RESULT", denominator: 0, not_capital_return: true, basis_mix: { WEIGHTED_EXITS: 0, LEGACY_LAST_EXIT: 0, EXITS_INCOMPLETE: 0 }, excluded: {}, counts: { winning: 0, losing: 0, breakeven: 0 }, win_rate_pct: { value: null, numerator: 0, denominator: 0 } } };
+    data.performance = { total_pnl_pct: 0, win_rate_pct: 0, result_contract: { contract_version:"A1",scope:"PERSONAL_CLOSED_ACTIVATED",unit:"PRICE_RETURN_PCT",value: null, availability: "NO_RESULT", denominator: 0, not_capital_return: true, basis_mix: { WEIGHTED_EXITS: 0, LEGACY_LAST_EXIT: 0, EXITS_INCOMPLETE: 0 }, excluded: {}, counts: { winning: 0, losing: 0, breakeven: 0 }, win_rate_pct: { value: null, numerator: 0, denominator: 0 } } };
     render(<Workspace />);
     expect(screen.getByText("لا نتيجة مقاسة بعد؛ المقام صفر صفقة مفعلة مغلقة.")).toBeTruthy();
     expect(screen.getAllByText(/لا نتيجة/).length).toBeGreaterThanOrEqual(3); // section + both KPI cards

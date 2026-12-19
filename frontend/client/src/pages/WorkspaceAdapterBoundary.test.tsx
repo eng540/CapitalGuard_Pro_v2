@@ -23,7 +23,7 @@ const okSnap = {
   ok: true,
   as_of: "2026-08-22T12:00:00Z",
   portfolio: { open_position_count: 1, positions: [{ id: 42, asset: "BTCUSDT", side: "LONG", entry: 70000, stop_loss: 69000, live_price: 70500, pnl_live_pct: 0.71, status: "ACTIVE", source_type: "RECOMMENDATION", targets: [{ price: 71000, percent: 100, hit: false }] }] },
-  performance: { result_contract: { value: "1.20", availability: "MEASURED", denominator: 4, not_capital_return: true, basis_mix: { WEIGHTED_EXITS: 3, LEGACY_LAST_EXIT: 1, EXITS_INCOMPLETE: 0 }, excluded: { NO_RESULT: 2 }, counts: { winning: 3, losing: 1, breakeven: 0 }, win_rate_pct: { value: "75.00", numerator: 3, denominator: 4 } } },
+  performance: { result_contract: { contract_version:"A1",scope:"PERSONAL_CLOSED_ACTIVATED",unit:"PRICE_RETURN_PCT",value: "1.20", availability: "MEASURED", denominator: 4, not_capital_return: true, basis_mix: { WEIGHTED_EXITS: 3, LEGACY_LAST_EXIT: 1, EXITS_INCOMPLETE: 0 }, excluded: { NO_RESULT: 2 }, counts: { winning: 3, losing: 1, breakeven: 0 }, win_rate_pct: { value: "75.00", numerator: 3, denominator: 4 } } },
   funnel: { activated: 3 },
 };
 const okRecs = { items: [] };
