@@ -48,16 +48,19 @@ class PerformanceRepository:
             return {"total_logged": total_logged, "direct_input_logged": direct_logged, "forward_logged": max(total_logged - direct_logged, 0), "activated": activated, "closed_activated": closed_activated}
         except Exception as e:
             log.error(f"Error calculating funnel metrics for user {user_id} ({type(e).__name__})"); return {"error": "internal"}
-    def get_activated_portfolio_summary(self, user_id: int, watched_channel_id: Optional[int] = None) -> Dict[str, Any]:
+    def get_activated_portfolio_summary(self, user_id: int, watched_channel_id: Optional[int] = None, *,
+                                        closed_record_ids: Optional[list[int]] = None) -> Dict[str, Any]:
         """The one owner of the closed-activated performance selection (CLOSED, activated, priced, personal) and of
         its cumulative sum and basis split. Shadow and native-paper links are outside this population.
         watched_channel_id scopes the SAME selection to one watched channel
-        («محافظ القنوات»); no caller re-implements any part of it."""
+        («محافظ القنوات»). An archive window can narrow it by server-selected IDs; ownership
+        and eligibility remain here, including when that window is empty."""
         try:
             channel_conditions = () if watched_channel_id is None else (UserTrade.watched_channel_id == watched_channel_id,)
+            window_conditions = () if closed_record_ids is None else (UserTrade.id.in_(closed_record_ids),)
             cte = select(UserTrade.pnl_percentage, UserTrade.pnl_basis).where(
                 personal_performance_population(user_id), UserTrade.status == UserTradeStatusEnum.CLOSED,
-                UserTrade.activated_at.isnot(None), UserTrade.pnl_percentage.isnot(None), *channel_conditions,
+                UserTrade.activated_at.isnot(None), UserTrade.pnl_percentage.isnot(None), *channel_conditions, *window_conditions,
             ).cte("activated_closed_trades")
             stmt = select(
                 func.count(cte.c.pnl_percentage).label("total_trades"),
@@ -78,7 +81,7 @@ class PerformanceRepository:
             # denominator and counted separately, with the same channel scoping as the selection.
             unavailable_query = select(func.count(UserTrade.id)).where(
                 personal_performance_population(user_id), UserTrade.status == UserTradeStatusEnum.CLOSED,
-                UserTrade.activated_at.isnot(None), UserTrade.pnl_percentage.is_(None), *channel_conditions,
+                UserTrade.activated_at.isnot(None), UserTrade.pnl_percentage.is_(None), *channel_conditions, *window_conditions,
             )
             unavailable = int(self.session.execute(unavailable_query).scalar_one() or 0)
             if result and result.total_trades > 0:

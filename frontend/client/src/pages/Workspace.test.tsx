@@ -8,6 +8,8 @@ const analystRead = vi.fn((_input?: undefined, _options?: {enabled: boolean}) =>
 let queryState: Record<string, unknown>;
 let recommendationsState: Record<string, unknown>;
 let alertState: Record<string, unknown>;
+let archiveState: Record<string, unknown>;
+const archiveRead=vi.fn((_input?: undefined, _options?: {retry:boolean;refetchOnWindowFocus:boolean})=>archiveState);
 let channelState: Record<string, unknown>;
 let channelMutationPending: boolean;
 const readChannels = vi.fn((_input: { afterId: number }) => channelState);
@@ -25,7 +27,7 @@ vi.mock("@/components/finance-ui", () => ({
   StatusPill: ({ value }: { value: string }) => <span>{value}</span>,
 }));
 vi.mock("@/lib/trpc", () => ({
-  trpc: { capitalguard: { analyst: { dashboard: { useQuery: (...args: Parameters<typeof analystRead>) => analystRead(...args) } }, core: { traderSnapshot: { useQuery: () => queryState } }, recommendations: { useQuery: () => recommendationsState }, myAlerts: { useQuery: () => alertState }, privateLedgerSummary: { useQuery: (...args: Parameters<typeof ledgerRead>) => ledgerRead(...args) }, channelFollowing: { useQuery: (input: {afterId: number}) => readChannels(input) }, setChannelFollowing: { useMutation: () => ({ mutate: setFollowing, isPending: channelMutationPending }) } } },
+  trpc: { capitalguard: { analyst: { dashboard: { useQuery: (...args: Parameters<typeof analystRead>) => analystRead(...args) } }, core: { traderSnapshot: { useQuery: () => queryState } }, recommendations: { useQuery: () => recommendationsState }, myAlerts: { useQuery: () => alertState }, closedResultsArchive: {useQuery: (...args: Parameters<typeof archiveRead>) => archiveRead(...args)}, privateLedgerSummary: { useQuery: (...args: Parameters<typeof ledgerRead>) => ledgerRead(...args) }, channelFollowing: { useQuery: (input: {afterId: number}) => readChannels(input) }, setChannelFollowing: { useMutation: () => ({ mutate: setFollowing, isPending: channelMutationPending }) } } },
 }));
 
 import Workspace from "./Workspace";
@@ -38,6 +40,8 @@ describe("Workspace R4.1 live read model", () => {
     analystRead.mockClear();
     analystState = {};
     alertState = {data:{state:"unavailable"}};
+    archiveState={data:{state:"unavailable"}};
+    archiveRead.mockClear();
     setFollowing.mockReset();
     readChannels.mockClear();
     channelMutationPending = false;
@@ -77,6 +81,52 @@ describe("Workspace R4.1 live read model", () => {
         items: [{ public_ref: "TRD-LIVE", display_ref: "TRD-LIVE", asset: "BTCUSDT", side: "LONG", status: "ACTIVATED", timeline: [{ event_type: "TRADE_ACTIVATED", event_timestamp: "2026-08-22T12:01:00Z" }] }],
       },
     };
+  });
+
+  it("opens one closed-only archive with independently scoped results, actual zero and honest incomplete basis", () => {
+    const row = {public_ref:"USR-LAB/T-1",detail_ref:"USR-LAB/T-1",asset:"BTCUSDT",market:"Spot",closed_at:"2026-12-19T08:40:00+03:00",value:"0.0000",basis:"WEIGHTED_EXITS",coverage:"WEIGHTED_COMPLETE",reason:null};
+    archiveState={data:{state:"ready",read:{as_of:"2026-12-19T05:55:00Z",coverage:{limit_per_scope:40},reports:[
+      {scope:"PERSONAL_CLOSED_TRADES",closed_count:3,denominator:2,basis_mix:{WEIGHTED_EXITS:1,EXITS_INCOMPLETE:1},has_more:true,items:[row,
+       {...row,public_ref:"USR-LAB/T-2",detail_ref:"USR-LAB/T-2",value:"1.25",basis:"EXITS_INCOMPLETE",coverage:"EXITS_INCOMPLETE"},
+       {...row,public_ref:null,detail_ref:null,closed_at:null,value:null,basis:null,coverage:"NO_RESULT",reason:"NOT_ACTIVATED"}]},
+      {scope:"OWN_ANALYST_CLOSED_RECOMMENDATIONS",closed_count:1,denominator:1,basis_mix:{LEGACY_LAST_EXIT:1},items:[{...row,public_ref:"REC-LAB-3",detail_ref:null,value:"12.5",basis:"LEGACY_LAST_EXIT",coverage:"LAST_EXIT_ONLY"}]},
+    ]}}};
+    const view=render(<Workspace/>);
+    const anchor=screen.getByRole("link",{name:"أرشيف نتائجي المغلقة"});
+    expect(anchor.getAttribute("href")).toBe("#closed-results");
+    expect(archiveRead).not.toHaveBeenCalled();
+    fireEvent.click(anchor);
+    const archive=()=>within(screen.getByRole("region",{name:"أرشيف نتائجي المغلقة"}));
+    expect(archive().getByText("2026-12-19 05:55:00 UTC")).toBeTruthy();
+    const own=within(archive().getByRole("region",{name:"صفقاتي الشخصية المغلقة"}));
+    expect(own.getByText("0.0000%")).toBeTruthy();
+    expect(own.getAllByText("2026-12-19 05:40:00 UTC")).toHaveLength(2);
+    expect(own.getByText(/خروجات غير مكتملة؛ الكلي غير متاح/)).toBeTruthy();
+    expect(own.getByText(/لا تفعيل مسجّل/)).toBeTruthy();
+    expect(own.getByText("وقت الإغلاق: غير متاح")).toBeTruthy();
+    expect(own.getAllByRole("link")[0].getAttribute("href")).toBe("/recommendations?ref=USR-LAB%2FT-1");
+    const analyst=within(archive().getByRole("region",{name:"توصياتي المغلقة"}));
+    expect(analyst.getByText("12.5%")).toBeTruthy();
+    expect(analyst.queryByRole("link")).toBeNull();
+    expect(analyst.queryByText("0.0000%")).toBeNull();
+    archiveState={...archiveState,isError:true};view.rerender(<Workspace/>);
+    expect(archive().getByText("تعذر تحميل أرشيف النتائج من Core.")).toBeTruthy();
+    expect(archive().queryByText("0.0000%")).toBeNull();
+    expect(screen.getByText(/مراكز مفتوحة: 1/)).toBeTruthy();
+  });
+
+  it("distinguishes empty archive, gated archive and identity refusal", () => {
+    const view=render(<Workspace/>);
+    fireEvent.click(screen.getByRole("button",{name:"عرض الأرشيف"}));
+    const archive=()=>within(screen.getByRole("region",{name:"أرشيف نتائجي المغلقة"}));
+    expect(archive().getByText("أرشيف النتائج: غير متاح.")).toBeTruthy();
+    archiveState={data:{state:"ready",read:{as_of:"2026-12-19T05:55:00Z",coverage:{limit_per_scope:40},reports:[{scope:"PERSONAL_CLOSED_TRADES",closed_count:0,denominator:0,basis_mix:{},items:[]}]}}};
+    view.rerender(<Workspace/>);
+    expect(archive().getByText("لا سجلات مغلقة في هذا النطاق.")).toBeTruthy();
+    expect(archive().queryByText("أرشيف النتائج: غير متاح.")).toBeNull();
+    archiveState={...archiveState,isError:true,error:{data:{code:"FORBIDDEN"}}};view.rerender(<Workspace/>);
+    expect(archive().getByText(/تعذر التحقق من هوية حساب الأرشيف/)).toBeTruthy();
+    expect(archive().queryByRole("button",{name:"إعادة القراءة"})).toBeNull();
   });
 
   it("offers two distinct position journeys once and does not read the private export until requested", () => {

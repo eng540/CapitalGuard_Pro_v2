@@ -439,6 +439,36 @@ export async function coreGetPersonalAlerts(telegramId: number, fetchImpl: typeo
   return personalAlertsSchema.parse(result);
 }
 
+const archiveRowSchema = z.object({
+  public_ref: alertPublicRef.nullable(), detail_ref: alertPublicRef.nullable(),
+  asset: z.string().min(1).max(80), market: z.string().max(64).nullable(), closed_at: alertInstant.nullable(),
+  value: z.string().max(80).regex(/^-?\d+(?:\.\d+)?$/).nullable(), basis: z.string().max(80).nullable(),
+  coverage: z.enum(["NO_RESULT", "WEIGHTED_COMPLETE", "EXITS_INCOMPLETE", "LAST_EXIT_ONLY", "UNCONFIRMED"]),
+  reason: z.string().max(80).nullable(),
+}).refine(row => (row.value === null) === (row.coverage === "NO_RESULT") && (row.detail_ref === null || row.detail_ref === row.public_ref));
+const archiveScopeSchema = z.object({
+  scope: z.enum(["PERSONAL_CLOSED_TRADES", "OWN_ANALYST_CLOSED_RECOMMENDATIONS"]), unit: z.literal("PRICE_RETURN_PCT"),
+  closed_count: z.int().min(0).max(40), has_more: z.boolean(), denominator: z.int().min(0).max(40),
+  basis_mix: z.record(z.string().max(80), z.int().min(0).max(40)), items: z.array(archiveRowSchema).max(40),
+}).refine(report => report.closed_count === report.items.length && report.denominator <= report.closed_count &&
+  (report.scope === "PERSONAL_CLOSED_TRADES" || report.items.every(row => row.detail_ref === null)));
+const closedArchiveSchema = z.object({
+  ok: z.literal(true), schema_version: z.literal("closed-results-archive.1"), as_of: alertInstant,
+  coverage: z.object({ order: z.literal("CLOSED_DESC_UNTIMED_LAST"), limit_per_scope: z.literal(40) }),
+  reports: z.array(archiveScopeSchema).min(1).max(2),
+}).refine(read => read.reports[0]?.scope === "PERSONAL_CLOSED_TRADES" &&
+  (read.reports.length === 1 || read.reports[1]?.scope === "OWN_ANALYST_CLOSED_RECOMMENDATIONS"));
+export type CoreClosedResults = z.infer<typeof closedArchiveSchema>;
+
+export async function coreGetClosedResultsArchive(telegramId: number, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CoreClosedResults> {
+  if (!Number.isSafeInteger(telegramId) || telegramId <= 0) throw new Error("CAPITALGUARD_TMA_SESSION_REQUIRED");
+  const actor = String(telegramId);
+  const result = await coreReadOnlyFetch(`/api/webapp/read-models/trader/${actor}/closed-results`, {
+    headers: { "X-CapitalGuard-Archive-Actor": actor },
+  }, fetchImpl, env);
+  return closedArchiveSchema.parse(result);
+}
+
 function recommendationDetailPath(telegramId: number, publicRef: string) {
   if (!Number.isSafeInteger(telegramId) || telegramId <= 0) throw new Error("CAPITALGUARD_TMA_TELEGRAM_ID_REQUIRED");
   const normalizedRef = publicRef.trim();

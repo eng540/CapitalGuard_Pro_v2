@@ -5,6 +5,7 @@ import { canOpenWorkspace, workspacePaths } from "@shared/workspace-access";
 import DashboardLayout from "@/components/DashboardLayout";
 import { WorkspaceReadState } from "@/components/WorkspaceReadState";
 import CoreConnectionStatus from "@/components/CoreConnectionStatus";
+import ClosedResultsArchive from "@/components/ClosedResultsArchive";
 import MyAlerts from "@/components/MyAlerts";
 import MyChannelFollowing from "@/components/MyChannelFollowing";
 import LiveSignalStatus from "@/components/LiveSignalStatus";
@@ -157,6 +158,12 @@ export default function Workspace() {
     return () => window.removeEventListener("hashchange", openFollowingFromAnchor);
   }, []);
   const [showExportScope, setShowExportScope] = React.useState(false);
+  const [showArchive, setShowArchive] = React.useState(() => typeof window !== "undefined" && window.location.hash === "#closed-results");
+  React.useEffect(() => {
+    const openArchiveFromAnchor = () => { if (window.location.hash === "#closed-results") setShowArchive(true); };
+    window.addEventListener("hashchange", openArchiveFromAnchor);
+    return () => window.removeEventListener("hashchange", openArchiveFromAnchor);
+  }, []);
   const snapshot = trpc.capitalguard.core.traderSnapshot.useQuery(undefined, {
     refetchInterval: 20_000,
     staleTime: 10_000,
@@ -225,6 +232,7 @@ export default function Workspace() {
         <Button asChild size="sm" variant="outline"><a href="#my-alerts">تنبيهاتي</a></Button>
         <Button asChild size="sm" variant="outline"><a href="#my-channels" onClick={() => setManagingChannels(true)}>قنواتي ومتابعاتي</a></Button>
         <Button asChild size="sm" variant="outline"><a href="#account-record">تقارير الأداء</a></Button>
+        <Button asChild size="sm" variant="outline"><a href="#closed-results" onClick={() => setShowArchive(true)}>أرشيف نتائجي المغلقة</a></Button>
         <Button asChild size="sm" variant="ghost"><Link href="/signal-discovery">اكتشاف الإشارات المنشورة</Link></Button>
       </nav>
     </header>
@@ -279,6 +287,7 @@ export default function Workspace() {
         {showExportScope ? <PrivateLedgerSummary/> : null}
       </section>
     </section>
+    <ClosedResultsArchive open={showArchive} onToggle={() => setShowArchive(open => !open)}/>
     <FunnelLifecycle value={funnel} loading={snapshot.isLoading} time={model?.as_of} refreshing={stale}/>
     <div className="mt-6 grid gap-2"><CoreConnectionStatus/><LiveSignalStatus/></div>
     {model ? <>
