@@ -2,7 +2,7 @@
 import React from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { AnalystCreationLevelInput, AnalystCreationTemplate, draftLevel, exitSharePresets, readCreationTemplate } from "./AnalystCreationInputs";
+import { AnalystCreationTemplate, draftLevel, exitSharePresets, readCreationTemplate } from "./AnalystCreationInputs";
 
 afterEach(() => {cleanup();vi.unstubAllGlobals();});
 const sample = "ETHUSDT SHORT STOP_MARKET 100\nSTOP 104\nTARGETS 96:50,92:30,88:20";
@@ -43,14 +43,4 @@ it("does not mutate fields on paste or malformed apply and copies only after an 
   fireEvent.click(screen.getByRole("button",{name:"تعبئة الحقول"}));
   fireEvent.click(screen.getByRole("button",{name:"تكرار مستويات آخر معاينة"}));
   expect(apply.mock.calls).toEqual([[readCreationTemplate(sample,"Futures")],[readCreationTemplate(sample,"Futures")]]);
-});
-
-it("updates the draft level only after pressing apply",()=>{
-  vi.stubGlobal("React",React);
-  const apply=vi.fn();
-  render(<AnalystCreationLevelInput label="نسبة الوقف (%)" reference={100} kind="stop-percent" side="LONG" apply={apply}/>);
-  fireEvent.change(screen.getByRole("textbox",{name:"نسبة الوقف (%)"}),{target:{value:"2.5"}});
-  expect(apply).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByRole("button",{name:"تطبيق نسبة الوقف (%)"}));
-  expect(apply).toHaveBeenCalledWith("97.5");
 });

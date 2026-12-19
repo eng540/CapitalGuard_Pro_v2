@@ -1,6 +1,5 @@
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { normalizeFinancialNumber } from "@/lib/financial-input";
 import type { AnalystMarket, AnalystOrderType, AnalystSide } from "@/lib/analyst-trade-flow";
@@ -57,13 +56,4 @@ export function AnalystCreationTemplate({market, duplicate, apply}: {market:Anal
     </div>
     {error ? <p role="status" className="mt-2 text-xs text-rose-300">لم تتغير الحقول. تحقق من صيغة القالب ومجموع الحصص (100%) واتجاه السوق.</p> : null}
   </section>;
-}
-
-export function AnalystCreationLevelInput({label,reference,kind,side,stop,apply}: {label:string;reference:number;kind:Parameters<typeof draftLevel>[3];side:AnalystSide;stop?:number;apply:(price:string)=>void}) {
-  const [value,setValue]=useState("");
-  const candidate=draftLevel(reference,side,value,kind,stop);
-  return <div className="flex items-center gap-2 text-xs"><span className="flex-1">{label}</span>
-    <Input aria-label={label} className="w-20" inputMode="decimal" value={value} onChange={event=>setValue(event.target.value)}/>
-    <Button size="sm" variant="outline" aria-label={`تطبيق ${label}`} disabled={!candidate} onClick={()=>{if(candidate)apply(candidate);}}>تطبيق</Button>
-  </div>;
 }
