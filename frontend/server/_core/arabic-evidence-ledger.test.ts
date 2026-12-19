@@ -36,7 +36,7 @@ it('renders losses, exclusions and real source labels from an anonymous Core gra
   await withApp(enabled,upstream,async base=>{
     const r=await fetch(base+path,{headers:{authorization:'Bearer never',cookie:'private=never'}}); expect(r.status).toBe(200);
     const html=await r.text(); expect(html).toContain('lang="ar" dir="rtl"'); expect(html).toContain('&lt;test&gt;');
-    expect(html).toContain('-2.15%'); expect(html).toContain('المقام المقاس: 1'); expect(html).toContain('عينة غير كافية'); expect(html).toContain('BINANCE'); expect(html).not.toContain('Bearer never');
+    expect(html).toContain('-2.15%'); expect(html).toContain('<dt>المقام: مغلقة ذات نتيجة مقاسة</dt><dd><bdi class="value" dir="ltr">1</bdi></dd>'); expect(html).toContain('عينة غير كافية'); expect(html).toContain('BINANCE'); expect(html).not.toContain('Bearer never');
     expect(html).toContain(`${copy.stateLabel}: ${copy.state.CLOSED}`);
     expect(html).toContain(`${copy.closeLabel}: ${copy.close.CLOSED_STOP}`);
     expect(html).toContain(copy.basis.WEIGHTED_EXITS);
@@ -121,8 +121,8 @@ it.each([false, true])('serves a complete exact UTC cohort through the existing 
     const response=await fetch(`${base}${target}?day=${utcDay}`);
     expect(response.status).toBe(200);
     const html=await response.text();
-    expect(html).toContain(`فوج الإنشاء UTC: <bdi>${utcDay}</bdi>`);
-    expect(html).toContain('المقام المقاس: 1');
+    expect(html).toContain(`فوج الإنشاء (UTC): <bdi class="value" dir="ltr">${utcDay}</bdi>`);
+    expect(html).toContain('<dt>المقام: مغلقة ذات نتيجة مقاسة</dt><dd><bdi class="value" dir="ltr">1</bdi></dd>');
     expect(html).toContain('عينة غير كافية');
     expect(html).toContain('-2.15%');
     expect(html).toContain('23:59:59.999999');
@@ -209,4 +209,55 @@ it('leaves undated navigation undated and rejects a malformed scope before produ
   expect(renderApprovedLedger(fixture,analyst,channel)).toContain(`href="/evidence/analysts/${analyst}"`);
   expect(renderApprovedLedger(analystPayload,analyst)).not.toContain('?day=');
   expect(renderApprovedLedger({...analystPayload,scope:{...analystPayload.scope,approved_channel_codes:['../outside']}},analyst)).toBeNull();
+});
+
+function measuredReport(n = 30) {
+  const losses = n - 17;
+  return {...fixture,
+    performance:{received:n + 1,denominator:n,wins:17,losses,ties:0,exclusions:{ACTIVE:1},
+      basis_mix:{WEIGHTED_EXITS:n},sample_status:'RATIO_AVAILABLE',win_rate_pct:'56.6789'},
+    records:[...Array.from({length:n}, (_, i)=>({...fixture.records[0],ref:`REC-MEASURED-${i}`})),fixture.records[1]],
+  };
+}
+
+it('names the exact denominator next to the Core win rate without recomputing or rounding it', () => {
+  const html = renderApprovedLedger(measuredReport(), analyst, channel);
+  expect(html).toContain('56.6789%'); // Not 17/30 rounded in Web.
+  expect(html).toMatch(/<p class="rate">[^]*?17<\/bdi> رابحة من [^]*?30<\/bdi> توصية مغلقة ذات نتيجة مقاسة/);
+  expect(html).toMatch(/المقام: مغلقة ذات نتيجة مقاسة[^]*?30<\/bdi>/);
+  expect(html).toContain('التوصيات في السجل</dt><dd><bdi class="value" dir="ltr">31</bdi>');
+  expect(html).toContain(`${copy.basis.WEIGHTED_EXITS}: 30`);
+  expect(renderApprovedLedger(measuredReport(29), analyst, channel)).not.toContain('56.6789%');
+  const noWins = measuredReport();
+  const zero = renderApprovedLedger({...noWins,performance:{...noWins.performance,wins:0,losses:30,win_rate_pct:'0.00'}}, analyst, channel);
+  expect(zero).toContain('>0.00%</bdi>');
+  expect(zero).toMatch(/0<\/bdi> رابحة من [^]*?30<\/bdi>/);
+
+  for (const win_rate_pct of ['-1', '101', 'NaN', null]) {
+    const good = measuredReport();
+    const notMeasured = renderApprovedLedger({...good,performance:{...good.performance,win_rate_pct}}, analyst, channel);
+    expect(notMeasured).toContain('نسبة الفوز غير متاحة من Core لهذا المقام.');
+  }
+});
+
+it('states weighted whole, legacy basis, and unknown partial or remaining coverage without a default', () => {
+  const records = [fixture.records[0],fixture.records[1],
+    {...fixture.records[0],ref:'REC-LEGACY',result_basis:'LEGACY_LAST_EXIT'},
+    {...fixture.records[0],ref:'REC-UNKNOWN',result_basis:'DECLARED'},
+    {...fixture.records[0],ref:'REC-INCOMPLETE',result_pct:null,result_basis:'EXITS_INCOMPLETE',result_unavailable_reason:'EXITS_INCOMPLETE'},
+  ];
+  const sample = {...fixture, records, performance:{...fixture.performance,received:5,losses:3,denominator:3,
+    exclusions:{ACTIVE:1,EXITS_INCOMPLETE:1}}};
+  const html = renderApprovedLedger(sample, analyst, channel)!;
+  expect(html).toContain('نتيجة كلية: تغيّر السعر من الدخول، مرجّح بحصص الخروج المسجلة.');
+  expect(html).toContain('تغيّر السعر بين الدخول وآخر خروج فقط، وليس نتيجة كلية موزونة.');
+  expect(html).toContain('لا يحدد العقد إن كانت النتيجة جزئية أم كلية، أو السعر المرجعي لهذه القيمة.');
+  expect(html.match(/الجزء المحقق غير متاح في هذا العقد/g)).toHaveLength(2);
+  expect(html.match(/الحصة المتبقية من الحجم الأصلي: <span class="muted">غير متاحة في هذا العقد/g)).toHaveLength(5);
+  expect(html).not.toMatch(/(?:>0(?:\.0+)?%<|>100%<)/);
+  // The HTML uses Core row order, not order of losses, measured status or rendered labels.
+  const order = ['R-1','R-2','REC-LEGACY','REC-UNKNOWN','REC-INCOMPLETE'].map(ref => html.indexOf(`>${ref}</bdi>`));
+  expect(order[0]).toBeGreaterThan(0);
+  expect(order).toEqual([...order].sort((a,b)=>a-b));
+  expect(html).toContain('datetime="2026-12-16T10:00:00+00:00"');
 });
