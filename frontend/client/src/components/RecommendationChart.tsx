@@ -25,15 +25,15 @@ function Metric({ value, suffix = "" }: {value: string | null; suffix?: string})
   return value === null ? <span className="text-slate-400">غير متاح</span> : <bdi dir="ltr" className="break-all font-mono tabular-nums">{value}{suffix}</bdi>;
 }
 
-export function TradeResultLimit({ compact = false }: { compact?: boolean }) {
-  const limit = "العائد الجزئي أو الكلي: لا ترد القيمة أو أساسها في قراءة Core لهذا السجل.";
-  return compact ? <p className="text-xs leading-relaxed text-slate-300">{limit}</p> :
-    <section className="rounded-lg border border-white/10 bg-white/[.025] p-2.5 text-xs leading-5" aria-label="أساس النتيجة">
+function TradeResultLimit({ remainingLabel }: { remainingLabel: string }) {
+  const limit = "العائد الجزئي أو الكلي: لا ترد القيمة أو أساسها في القراءة الحالية لهذا السجل.";
+  return <section className="rounded-lg border border-white/10 bg-white/[.025] p-2.5 text-xs leading-5" aria-label="أساس النتيجة">
       <h4 className="font-semibold text-slate-100">أساس النتيجة</h4>
       <dl className="my-2 grid gap-1.5 [grid-template-columns:repeat(auto-fit,minmax(min(100%,8rem),1fr))]">
         {["أساس النتيجة الجزئية", "أساس النتيجة الكلية"].map(label => <div key={label} className="rounded-md bg-slate-950/60 px-2 py-1.5">
           <dt className="text-slate-300">{label}</dt><dd className="font-semibold text-slate-100">غير متاح</dd>
         </div>)}
+        <div className="rounded-md bg-slate-950/60 px-2 py-1.5"><dt className="text-slate-300">الحجم المتبقي</dt><dd className="font-semibold text-slate-100"><bdi>{remainingLabel}</bdi></dd></div>
       </dl>
       <p className="text-slate-300">{limit} حدث الإغلاق والحجم المتبقي ليسا عائداً، ولا يُستنتج العائد من مستويات الرسم أو الشموع.</p>
     </section>;
@@ -128,7 +128,7 @@ export function RecommendationChart({ asset, market, plan, allowMarket = true, t
     <h4 className="text-xs font-semibold text-slate-100">مستويات التوصية</h4>
     {trade ? <p className="text-xs leading-relaxed text-slate-300">حالة التحقق من أحداث هذا السجل فقط. «غير متاح» لا يعني عدم التحقق. لا يُنسب حدث أقدم إلى مستوى تغيّر بعده.</p> : null}
     {showPlannedMetrics ? <p className="text-xs leading-relaxed text-slate-300">المسافات والعائد إلى المخاطرة من مستويات الخطة في Core، وليست عائداً محققاً.</p> : null}
-    <ul className="grid gap-1.5 sm:grid-cols-2">
+    <ul className={trade ? "grid gap-1.5" : "grid gap-1.5 sm:grid-cols-2"}>
       {plan.levels.map((level, index) => <li key={`${level.kind}-${level.number}-${index}`} className="min-w-0 rounded-md border border-white/10 px-2 py-1.5 text-xs">
         <div className="flex flex-wrap justify-between gap-1"><span className={`font-semibold ${levelClass[level.kind]}`}>{levelName(level, Boolean(trade))}</span><Metric value={recordedPrice(level.price)}/></div>
         <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-slate-300">
@@ -155,9 +155,8 @@ export function RecommendationChart({ asset, market, plan, allowMarket = true, t
         <button className="min-h-10 rounded-lg border border-white/15 px-2.5 hover:bg-white/5" type="button" onClick={() => goTo(plotHeading.current)}>انتقل إلى الرسم الكامل</button>
         <button className="min-h-10 rounded-lg border border-white/15 px-2.5 hover:bg-white/5" type="button" onClick={() => goTo(timelineHeading.current)}>انتقل إلى خطّ الزمن</button>
       </nav>
-      <dl className="grid grid-cols-2 gap-2 text-xs" aria-label="الحالة والحجم المسجلان">
+      <dl className="grid gap-2 text-xs" aria-label="الحالة المسجّلة">
         <div className="min-w-0 rounded-lg border border-white/10 px-2.5 py-2"><dt className="text-slate-300">الحالة</dt><dd className="mt-1 font-semibold text-slate-100">{trade.stateLabel}</dd></div>
-        <div className="min-w-0 rounded-lg border border-white/10 px-2.5 py-2"><dt className="text-slate-300">الحجم المتبقي</dt><dd className="mt-1 font-semibold text-slate-100"><bdi>{trade.remainingLabel}</bdi></dd></div>
       <div className="col-span-full rounded-lg border border-white/10 px-2.5 py-2">
         <dt className="text-slate-300">مرحلة المتابعة المسجّلة</dt>
         {latestEvent ? <dd className="mt-1 flex flex-wrap justify-between gap-x-2 font-medium text-slate-100">
@@ -165,7 +164,7 @@ export function RecommendationChart({ asset, market, plan, allowMarket = true, t
         </dd> : <dd className="mt-1 text-slate-300">لا تظهر محطة مسجّلة في هذه القراءة.</dd>}
       </div>
       </dl>
-      <div className="grid items-start gap-3 lg:grid-cols-[minmax(0,1.75fr)_minmax(0,1fr)]">{levels}<TradeResultLimit/></div>
+      <div className="grid items-start gap-3 lg:grid-cols-[minmax(0,1.75fr)_minmax(0,1fr)]">{levels}<TradeResultLimit remainingLabel={trade.remainingLabel}/></div>
       <h4 ref={plotHeading} tabIndex={-1} className="scroll-mt-20 pt-1 text-sm font-semibold text-slate-100">الرسم الكامل</h4>
     </> : null}
     <div className="space-y-1 rounded-lg border border-white/10 px-3 py-2 text-xs">

@@ -1,5 +1,5 @@
 import { TradeManagement, TradeManagementFeedback, allowedTradeActions, reviewMatches, type ManagementNotice, type ManagementRecord, type ManagementReview, type TradeAction } from "@/components/TradeManagement";
-import { RecommendationChart, TradeResultLimit } from "@/components/RecommendationChart";
+import { RecommendationChart } from "@/components/RecommendationChart";
 import { recordedChartPlan, recordedPrice, recordedShare, recordedUtcTimestamp } from "@/lib/recommendation-chart-values";
 import { WorkspaceReadState } from "@/components/WorkspaceReadState";
 import { withWorkspaceQuery } from "@/lib/workspace-navigation";
@@ -7,8 +7,7 @@ import DashboardLayout from "@/components/DashboardLayout";
 import { SectionTitle, StatusPill } from "@/components/finance-ui";
 import { trpc } from "@/lib/trpc";
 import { traderStatusLabel } from "@/lib/trader-status-copy";
-import { localizedUserTradeEventLabel } from "@/lib/user-trade-event-copy";
-import { BellRing, CircleGauge, ListTree, X } from "lucide-react";
+import { BellRing, CircleGauge, X } from "lucide-react";
 import React, { useEffect, useRef, useState } from "react";
 import { useLocation, useSearch } from "wouter";
 import type { CoreTraderRecommendation } from "../../../server/core-adapter";
@@ -134,7 +133,7 @@ export default function Recommendations() {
   if (sort === "status") visibleRows.sort((a, b) => a.status.localeCompare(b.status) || a.public_ref.localeCompare(b.public_ref));
 
   return <DashboardLayout><main dir="rtl" className="mx-auto max-w-[1380px]">
-    <div id="recommendations" className="mb-8 flex flex-col justify-between gap-4 lg:flex-row lg:items-end"><div><p className="mb-2 text-xs font-semibold uppercase tracking-[.2em] text-cyan-300">متابعة المراكز</p><h1 className="text-3xl font-semibold">التوصيات المتتبعة</h1><p className="mt-2 text-sm text-muted-foreground">راجع الحالة والمرحلة وآخر حجم مسجّل لكل توصية. افتح التفاصيل لمتابعة الرسم والأحداث وإدارة السجل.</p></div><div className="flex gap-3 text-xs text-muted-foreground"><span className="inline-flex items-center gap-1"><BellRing className="h-4 w-4 text-cyan-300" />تنبيهات مرئية آمنة</span><span className="inline-flex items-center gap-1"><CircleGauge className="h-4 w-4 text-violet-300" />لا تنفيذ تلقائي</span></div></div>
+    <div id="recommendations" className="mb-8 flex flex-col justify-between gap-4 lg:flex-row lg:items-end"><div><p className="mb-2 text-xs font-semibold uppercase tracking-[.2em] text-cyan-300">متابعة المراكز</p><h1 className="text-3xl font-semibold">التوصيات المتتبعة</h1><p className="mt-2 text-sm text-muted-foreground">راجع الحالة ومستويات القرار. اختر «فتح التحليل» للاطّلاع على الرسم والأحداث والحجم المتبقي وإدارة السجل.</p></div><div className="flex gap-3 text-xs text-muted-foreground"><span className="inline-flex items-center gap-1"><BellRing className="h-4 w-4 text-cyan-300" />تنبيهات مرئية آمنة</span><span className="inline-flex items-center gap-1"><CircleGauge className="h-4 w-4 text-violet-300" />لا تنفيذ تلقائي</span></div></div>
     <SectionTitle title="سجل الحساب" action={data ? <div className="flex flex-wrap items-center gap-2 text-xs text-cyan-200">
       <span>{query.isFetching ? "جارٍ تحديث القراءة. المعروض من القراءة السابقة." : "وقت قراءة Core:"} <bdi dir="ltr">{formatReadTime(data.as_of)}</bdi></span>
       <button type="button" disabled={query.isFetching} onClick={() => { void query.refetch({ cancelRefetch: false }); }} className="min-h-10 rounded-lg border border-cyan-300/25 px-3 hover:bg-cyan-300/10 disabled:opacity-60">تحديث القائمة</button>
@@ -145,22 +144,17 @@ export default function Recommendations() {
     {!query.isLoading && (query.isError || !data) ? <WorkspaceReadState state="failure" className="mt-5" message="تعذر تحميل توصياتك. أعد القراءة للمحاولة مرة أخرى." onRetry={() => { void query.refetch(); }} /> : null}
     {!query.isLoading && !query.isError && data && rows.length === 0 ? <WorkspaceReadState state="empty" className="mt-5" message="لا توجد سجلات متتبعة في هذه القراءة." /> : null}
     {!query.isLoading && !query.isError && rows.length > 0 && visibleRows.length === 0 ? <WorkspaceReadState state="empty" className="mt-5" message="لا توجد سجلات معروضة هنا تطابق البحث أو التصفية." /> : null}
-    {!query.isLoading && !query.isError && visibleRows.length > 0 ? <div className="mt-5 grid gap-4 md:grid-cols-2">{visibleRows.map((row, index) => {
+    {!query.isLoading && !query.isError && visibleRows.length > 0 ? <div className="mt-5 grid gap-4 md:grid-cols-2">{visibleRows.map(row => {
       const side = typeof row.side === "string" ? row.side.trim().toUpperCase() : "";
       const direction = side === "LONG" ? "شراء" : side === "SHORT" ? "بيع" : "اتجاه غير معروف";
       const source = sourceDisplay(row);
-      const events = Array.isArray(row.timeline) ? row.timeline : [];
-      const last = events[0];
-      const targets = recordedChartPlan({ ...row, timeline: events }).levels.filter(level => level.kind === "target");
+      const market = row.market === "Spot" ? "السوق الفوري" : row.market === "Futures" ? "العقود الآجلة" : "السوق غير متاح";
+      const targets = recordedChartPlan({ ...row, timeline: [] }).levels.filter(level => level.kind === "target");
       return <article key={row.public_ref} className="min-w-0 rounded-3xl border border-white/8 bg-card/70 p-4 sm:p-5">
-        <div className="flex flex-wrap items-start justify-between gap-2"><div className="min-w-0"><p className="break-all font-mono text-[11px] text-cyan-300"><span className="ml-2 text-muted-foreground">{index + 1}.</span><bdi>{row.display_ref}</bdi></p><h2 className="mt-2 break-all text-2xl font-semibold"><bdi>{row.asset}</bdi></h2></div><StatusPill value={row.status} label={traderStatusLabel(row.status)} showTechnicalTitle={false}/></div>
-        <p className={side === "LONG" ? "mt-3 text-sm text-emerald-300" : side === "SHORT" ? "mt-3 text-sm text-rose-300" : "mt-3 text-sm text-muted-foreground"}>{direction} · {source.label}</p>
-        {source.ref ? <p className="mt-2 text-xs text-muted-foreground">المصدر: <bdi className="font-mono text-cyan-200">{source.ref}</bdi></p> : null}
-        <div className="mt-3 rounded-xl border border-white/10 px-3 py-2 text-xs">
-          <p className="text-muted-foreground">مرحلة المتابعة المسجّلة</p>
-          {last ? <p className="mt-1 flex flex-wrap justify-between gap-x-2"><span><span className="sr-only">آخر حدث مسجّل: </span>{localizedUserTradeEventLabel(last.event_type)}</span><bdi dir="ltr" className="text-cyan-200">{formatReadTime(last.event_timestamp)}</bdi></p> : <p className="mt-1">لا توجد أحداث مسجلة بعد.</p>}
-        </div>
-        <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3"><Cell label="سعر الدخول" value={displayPrice(row.entry)} /><Cell label="وقف الخسارة" value={displayPrice(row.stop_loss)} /><Cell label="المتبقي من الحجم الأصلي" value={tradeRemainingLabel(row)} /></div>
+        <div className="flex flex-wrap items-start justify-between gap-2"><h2 className="min-w-0 break-all text-2xl font-semibold"><bdi>{row.asset}</bdi></h2><StatusPill value={row.status} label={traderStatusLabel(row.status)} showTechnicalTitle={false}/></div>
+        <p className={side === "LONG" ? "mt-2 text-sm text-emerald-300" : side === "SHORT" ? "mt-2 text-sm text-rose-300" : "mt-2 text-sm text-muted-foreground"}>{direction} · {source.label}</p>
+        <p className="mt-1 text-xs text-muted-foreground">{market}</p>
+        <div className="mt-3 grid grid-cols-2 gap-2"><Cell label="سعر الدخول" value={displayPrice(row.entry)} /><Cell label="وقف الخسارة" value={displayPrice(row.stop_loss)} /></div>
         <section className="mt-3 rounded-xl border border-white/10 px-3 py-2 text-sm" aria-label="أهداف التوصية وحصصها">
           <h3 className="font-medium">{targets.length ? `الأهداف المسجلة: ${targets.length}` : "لا أهداف مسجلة"}</h3>
           {targets.length ? <ol className="mt-1 grid gap-1" aria-label="الأهداف بالترتيب المسجّل">{targets.map(level =>
@@ -169,12 +163,7 @@ export default function Recommendations() {
               <span className="text-slate-300">الحصة: {level.share_pct === null ? "غير متاحة" : <bdi dir="ltr" className="break-all">{level.share_pct}%</bdi>}</span>
             </li>)}</ol> : null}
         </section>
-        <div className="mt-3"><TradeResultLimit compact/></div>
-        <button type="button" onClick={() => selectRecommendation(row.public_ref)} className="mt-3 min-h-11 rounded-xl border border-cyan-300/25 px-3 text-xs font-medium text-cyan-100 transition hover:bg-cyan-300/10">عرض التفاصيل</button>
-        {events.length > 1 ? <details className="mt-3 border-t border-white/10 pt-3">
-          <summary className="cursor-pointer text-xs font-medium"><ListTree className="me-1 inline size-4 text-violet-300" aria-hidden="true"/>سجل الأحداث</summary>
-          <ul className="mt-2 space-y-2 text-xs text-muted-foreground">{events.slice(1).map((event, eventIndex) => <li key={`${event.event_type}-${event.event_timestamp}-${eventIndex}`} className="flex flex-wrap justify-between gap-x-2"><span>{localizedUserTradeEventLabel(event.event_type)}</span><bdi dir="ltr" className="text-cyan-200">{formatReadTime(event.event_timestamp)}</bdi></li>)}</ul>
-        </details> : null}
+        <button type="button" onClick={() => selectRecommendation(row.public_ref)} className="mt-3 min-h-11 rounded-xl border border-cyan-300/35 bg-cyan-300/10 px-4 text-sm font-semibold text-cyan-100 transition hover:bg-cyan-300/20 focus-visible:outline-2 focus-visible:outline-cyan-300">فتح التحليل</button>
       </article>;
     })}</div> : null}
     {selectedRef ? detailSheet(selectedRef) : null}
