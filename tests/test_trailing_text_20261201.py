@@ -92,10 +92,10 @@ def test_set_trailing_notice_states_value_and_unit():
     assert l.notify_reply.call_args.kwargs["show_ref"] is False
 
 
-def test_cancel_and_fixed_notices_unchanged():
+def test_cancel_and_fixed_notices_are_plain_arabic():
     rec = _rec()
     l = _life_for_notice(rec)
     asyncio.run(l.set_exit_strategy_async(1, "", "FIXED", price=D("110"), active=True, session=MagicMock()))
-    assert l.notify_reply.call_args.args[1] == "📈 Strategy: FIXED"
+    assert l.notify_reply.call_args.args[1] == "تغيّر إعداد وقف الحماية في التوصية."
     asyncio.run(l.set_exit_strategy_async(1, "", "NONE", active=False, session=MagicMock()))
-    assert l.notify_reply.call_args.args[1] == "❌ Strategy Cancelled"
+    assert l.notify_reply.call_args.args[1] == "أُلغي إعداد حماية التوصية."

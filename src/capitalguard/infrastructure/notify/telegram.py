@@ -23,6 +23,7 @@ from capitalguard.infrastructure.market.market_venue import SPOT, canonical_mark
 log = logging.getLogger(__name__)
 
 class TelegramNotifier:
+    supports_channel_notice_markup = True
     def __init__(self, bot_token: str = None):
         self.bot_token = bot_token or settings.TELEGRAM_BOT_TOKEN
         if not self.bot_token:
@@ -193,7 +194,8 @@ class TelegramNotifier:
                                             channel_decision=has_channel_analysis(keyboard))
         return await self._edit_text(channel_id, message_id, text, keyboard)
 
-    async def post_notification_reply(self, chat_id: int, message_id: int, text: str, *, require_reply: bool = False) -> int | bool:
+    async def post_notification_reply(self, chat_id: int, message_id: int, text: str, *, require_reply: bool = False,
+                                      reply_markup: InlineKeyboardMarkup | None = None) -> int | bool:
         """Return the actual Telegram reply ID, not the original anchor or a bool ACK."""
         from telegram import ReplyParameters
 
@@ -201,6 +203,8 @@ class TelegramNotifier:
             return False
         options = ({'reply_parameters': ReplyParameters(message_id=message_id, allow_sending_without_reply=False)}
                    if require_reply else {'reply_to_message_id': message_id, 'allow_sending_without_reply': True})
+        if reply_markup is not None:
+            options['reply_markup'] = reply_markup
         try:
             sent = await self.bot.send_message(chat_id=chat_id, text=text, parse_mode=ParseMode.HTML, **options)
             reply_id = getattr(sent, 'message_id', None)

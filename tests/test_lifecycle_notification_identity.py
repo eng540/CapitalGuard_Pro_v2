@@ -24,7 +24,7 @@ class CaptureOutbox:
         })
 
 
-async def test_channel_lifecycle_reply_contains_recommendation_identity(db_session):
+async def test_channel_lifecycle_reply_uses_bound_route_without_appending_identity(db_session):
     repo = MagicMock()
     repo.get.return_value = SimpleNamespace(
         id=41,
@@ -37,12 +37,12 @@ async def test_channel_lifecycle_reply_contains_recommendation_identity(db_sessi
     outbox = CaptureOutbox()
     service = LifecycleService(repo=repo, notifier=MagicMock(), outbox_service=outbox)
 
-    await service.notify_reply(41, "🎯 Hit TP2 at 65500", db_session)
+    await service.notify_reply(41, "تحقّق الهدف 2", db_session, show_ref=True)
 
     assert len(outbox.calls) == 1
     payload_text = outbox.calls[0]["payload"]["text"]
-    assert "REC-TEST-41" in payload_text
-    assert "AN-000041" in payload_text
+    assert payload_text == "تحقّق الهدف 2"
+    assert outbox.calls[0]["channel_ids"] == [-10041]
 
 
 async def test_private_trade_event_contains_trade_source_and_mode(db_session):

@@ -10,8 +10,10 @@ import pytest
 
 from capitalguard.application.services.alert_service import AlertService
 from capitalguard.application.services.lifecycle_service import LifecycleService
+from capitalguard.application.services.publication_outbox_service import PublicationOutboxService
 from capitalguard.infrastructure.db.models import (
-    Recommendation, RecommendationEvent, RecommendationStatusEnum, UserTrade, UserTradeEvent, UserTradeStatusEnum,
+    PublicationDelivery, PublishedMessage, Recommendation, RecommendationEvent, RecommendationStatusEnum,
+    UserTrade, UserTradeEvent, UserTradeStatusEnum,
 )
 from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
 from tests.test_reconcile_independent_session import registry  # noqa: F401
@@ -148,15 +150,30 @@ def test_cancel_skips_already_cancelled_follower(registry):
     assert _cancelled_events(s, trade.id) == 0
 
 
-def test_cancel_removes_source_trigger_and_notifies_analyst(registry):
+def test_cancel_removes_source_trigger_and_queues_arabic_channel_reply(registry):
     s = registry()
     user, rec = _pending_rec(s, 991012)
+    channel_id, post_id = -1001234000, 501
     life = _lifecycle(RecommendationRepository())
-    life.notify_reply = AsyncMock()
+    life.outbox_service = PublicationOutboxService(life.repo, life.notifier)
+    s.add(PublishedMessage(recommendation_id=rec.id, telegram_channel_id=channel_id, telegram_message_id=post_id))
+    create, = life.outbox_service.enqueue_create_deliveries(s, rec.id, [channel_id])
+    create.status, create.telegram_message_id = "SENT", post_id
+    s.commit()
+
     asyncio.run(life.close_recommendation_async(rec.id, str(user.telegram_user_id), D("60000"), s, reason="MANUAL_CLOSE"))
+
     life.alert_service.remove_single_trigger.assert_any_await("recommendation", rec.id)
-    texts = [c.args[1] for c in life.notify_reply.await_args_list]
-    assert any("cancelled before activation" in t for t in texts)
+    reply = s.query(PublicationDelivery).filter_by(recommendation_id=rec.id, operation="CLOSE").one()
+    assert reply.telegram_channel_id == channel_id
+    assert reply.status == "PENDING"
+    assert reply.payload_json["lifecycle_reply_to"] == post_id
+    assert reply.payload_json["lifecycle_reply_create_id"] == create.id
+    text = reply.payload_json["text"]
+    assert "أُلغيت التوصية قبل التفعيل؛ لم يُسجّل دخول أو خروج" in text
+    assert "الحجم المتبقي: لا مركز مفتوح" in text
+    assert "60000" not in text and "%" not in text and "النتيجة الكلية" not in text
+    life.notifier.send_private_text.assert_not_called()
 
 
 def test_cancel_covers_watchlist_follower_and_removes_its_trigger(registry):

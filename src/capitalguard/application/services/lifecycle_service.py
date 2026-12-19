@@ -38,7 +38,7 @@ from capitalguard.infrastructure.db.models import (
 from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository, user_trade_market
 from capitalguard.infrastructure.market.market_venue import index_market
 from capitalguard.domain.value_objects import close_percent_total_is_valid
-from capitalguard.domain.scalar_crossing import ScalarCrossing, scalar_crossing_fields, scalar_notice_time
+from capitalguard.domain.scalar_crossing import ScalarCrossing, scalar_crossing_fields
 from capitalguard.domain.entities import (
     Recommendation as RecommendationEntity,
 )
@@ -54,6 +54,8 @@ from capitalguard.domain.native_spot_paper import is_native_spot_paper_revision
 from capitalguard.domain.protection_policy import ProtectionPolicy, describe_trailing_ar
 from capitalguard.domain.financial_metrics import price_return_pct, effective_entry
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
+
+from capitalguard.interfaces.formatting.channel_lifecycle import channel_lifecycle_notice
 
 # Type-only imports
 if False:
@@ -383,17 +385,12 @@ class LifecycleService:
         text: str,
         db_session: Session,
         operation: str = "REPLY",
-        *, measure_pickup: bool = False, show_ref: bool = True, defer_commit: bool = False,
+        *, measure_pickup: bool = False, show_ref: bool = False, defer_commit: bool = False,
     ):
-        """Queue a channel reply. A compound lifecycle effect may own the commit."""
-        rec = self.repo.get(db_session, rec_id)
-        if rec and show_ref and "Recommendation:" not in text and "🆔" not in text:
-            rec_ref = rec.public_ref or f"REC-{rec.id}"
-            analyst_code = getattr(getattr(rec, "analyst", None), "analyst_code", None)
-            suffix = f"\n🆔 Recommendation: <code>{rec_ref}</code>"
-            if analyst_code:
-                suffix += f" · {analyst_code}"
-            text = f"{text}{suffix}"
+        """Queue public-safe copy without adding references. The event may own the commit.
+
+        `show_ref` is retained for older callers and never exposes public/internal record IDs.
+        """
         msgs = self.repo.get_published_messages(db_session, rec_id)
         if self.outbox_service:
             digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
@@ -699,6 +696,27 @@ class LifecycleService:
         return close_event_data
 
     @staticmethod
+    def _channel_total_notice(session, rec, title, *, historical=False):
+        from capitalguard.application.services.result_card_service import recommendation_recorded_result, stored_result_card_model
+
+        # A staged PARTIAL may not yet be present on an already loaded relationship.
+        # Read the existing ledger after flush; use the canonical outcome, not a second formula.
+        session.flush()
+        events = session.query(RecommendationEvent).filter_by(recommendation_id=rec.id).all()
+        basis_record = SimpleNamespace(entry=effective_entry(rec), side=rec.side, exit_price=rec.exit_price,
+                                       events=events, native_order_kind=getattr(rec, 'native_order_kind', None),
+                                       native_acceptance_revision=getattr(rec, 'native_acceptance_revision', None),
+                                       pnl_percentage=getattr(rec, 'pnl_percentage', None), pnl_basis=getattr(rec, 'pnl_basis', None))
+        outcome = recommendation_recorded_result(basis_record)
+        model = stored_result_card_model(pnl_percentage=outcome['value'], pnl_basis=outcome['basis'],
+                                         exit_price=rec.exit_price, close_reason=None, market=rec.market,
+                                         entry=basis_record.entry if outcome['derive_allowed'] else None,
+                                         side=rec.side if outcome['derive_allowed'] else None)
+        return channel_lifecycle_notice(title, price=rec.exit_price, remaining=rec.open_size_percent,
+                                        result=model['value'] if model['availability'] == 'MEASURED' else None,
+                                        basis=model['basis'], kind='total', historical=historical)
+
+    @staticmethod
     def _recommendation_partial_amount(rec, close_percent):
         return min(_to_decimal(close_percent), _to_decimal(rec.open_size_percent))
 
@@ -822,7 +840,7 @@ class LifecycleService:
                 await self.alert_service.remove_single_trigger("recommendation", rec.id)
             await self.notify_reply(
                 rec.id,
-                "🚫 Signal cancelled before activation. No entry or result was recorded.",
+                channel_lifecycle_notice("أُلغيت التوصية قبل التفعيل؛ لم يُسجّل دخول أو خروج", no_position=True),
                 db_session,
                 operation="CLOSE",
             )
@@ -851,12 +869,18 @@ class LifecycleService:
             else:
                 _pending_removals.append(("recommendation", rec.id))
 
-        # ✅ FIXED: Added await (from v106)
+        title = ('تحقق الوقف المتحرك وأُغلقت التوصية' if trailing_stop_hit else
+                 'أُغلقت التوصية عند الوقف' if reason in {'SL_HIT', 'PROFIT_STOP_HIT'} else
+                 'أُغلقت التوصية عند الهدف الأخير' if reason in {'TP_HIT', 'AUTO_FINAL', 'AUTO_CLOSE_FINAL_TP'} else
+                 'أُغلقت التوصية بالكامل')
+        historical = getattr(venue_crossing, "source", None) == "ORDERED_REPLAY_AGGTRADE"
+        # No outbox means no public delivery. Keep the existing notify_reply diagnostic
+        # without making the lifecycle transaction load a result solely for that diagnostic.
+        text = (self._channel_total_notice(db_session, rec, title, historical=historical)
+                if self.outbox_service else channel_lifecycle_notice(title, historical=historical))
         await self.notify_reply(
             rec.id,
-            (f"🛑 تحقق الوقف المتحرك\nأُغلقت التوصية عند {_format_price(exit_price)}."
-             if trailing_stop_hit else
-             f"✅ Signal Closed at {_format_price(exit_price)}" + (f"\n{scalar_notice_time(venue_crossing)}" if crossing_fields else "")),
+            text,
             db_session,
             operation="CLOSE",
             **({'defer_commit': True} if _pending_removals is not None else {}),
@@ -904,7 +928,7 @@ class LifecycleService:
              if not user or rec.analyst_id != user.id: 
                  raise ValueError("Access Denied")
             
-        actual_close, pnl, partial_event_data = self._stage_recommendation_partial(
+        actual_close, _, partial_event_data = self._stage_recommendation_partial(
             db_session, rec, close_percent, price, mode=triggered_by,
             evidence=scalar_crossing_fields(_scoped_scalar_crossing(rec, venue_crossing)) if triggered_by == "AUTO" else None,
         )
@@ -920,7 +944,11 @@ class LifecycleService:
         # ✅ FIXED: Added await (from v106)
         await self.notify_reply(
             rec.id, 
-            f"🎯 Partial Lifecycle Milestone: {actual_close:g}% observed at {_format_price(price)} (Return: {pnl:.2f}%)",
+            channel_lifecycle_notice('أُغلق جزء من التوصية', price=price, closed_share=actual_close,
+                                     remaining=rec.open_size_percent,
+                                     result=price_return_pct(effective_entry(rec), price, rec.side, strict=True),
+                                     basis='PRICE_CHANGE', kind='partial',
+                                     historical=getattr(venue_crossing, 'source', None) == 'ORDERED_REPLAY_AGGTRADE'),
             db_session,
             **({'defer_commit': True} if _pending_removals is not None else {}),
         )
@@ -1017,7 +1045,7 @@ class LifecycleService:
             'candles_sha256': digest, 'count': len(rows), 'execution_evidence': False,
         }))
         if channels:
-            text = 'Lifecycle closed by historical review. No actual execution was verified.'
+            text = self._channel_total_notice(session, rec, 'أُغلقت التوصية بعد مراجعة تاريخية', historical=True)
             self.outbox_service.enqueue_operation(session, rec.id, channels, 'CLOSE', evidence_key,
                                                   payload={'text': text})
             self.outbox_service.enqueue_operation(session, rec.id, channels, 'UPDATE', evidence_key)
@@ -1093,10 +1121,7 @@ class LifecycleService:
         mode = 'HISTORICAL_REPLAY'
         detected = datetime.now(timezone.utc)
 
-        def notify(sequence, label, effect, *, suffix='', operation='REPLY'):
-            at = effect.trade.observed_at.isoformat()
-            text = (f'مصالحة بتأخر الرصد: {label} · {at} UTC\n'
-                    'أول طباعة سوق مؤهلة وفق السجل؛ لا تنفيذ صفقة مثبت.')
+        def notify(sequence, text, *, suffix='', operation='REPLY'):
             for channel_id, message_id in destinations:
                 self.outbox_service.enqueue_operation(
                     session, rec.id, [channel_id], operation, f'{key}:{sequence}{suffix}',
@@ -1114,27 +1139,29 @@ class LifecycleService:
                     rec.entry_activation_late = effect.late_activation
                     evidence.update(activation_price=str(effect.price), late=effect.late_activation)
                 self._stage_pending_recommendation_activation(session, rec, {'mode': mode, **evidence}, event_at=at)
-                notify(sequence, 'تفعيل عند لمس الدخول', effect)
+                notify(sequence, channel_lifecycle_notice('تفعّلت التوصية عند بلوغ الدخول', price=effect.price, remaining=rec.open_size_percent, historical=True))
             elif effect.kind == 'INVALIDATE':
                 self._stage_pending_recommendation_invalidation(session, rec, {'mode': mode, **evidence}, event_at=at)
-                notify(sequence, 'إلغاء بالوقف قبل التفعيل', effect, operation='CLOSE')
+                notify(sequence, channel_lifecycle_notice('أُلغيت التوصية بالوقف قبل التفعيل', no_position=True, historical=True), operation='CLOSE')
             elif effect.kind == 'TARGET':
                 self._stage_recommendation_target(session, rec, effect.target, effect.price, mode,
                                                   evidence=evidence, event_at=at)
-                notify(sequence, f'إصابة الهدف {effect.target}', effect)
+                notify(sequence, channel_lifecycle_notice(f'تحقّق الهدف {effect.target}', price=effect.price, remaining=rec.open_size_percent, historical=True))
                 amount = Decimal(terms['targets'][effect.target - 1]['close_percent'])
                 if amount > 0:
                     actual, _, _ = self._stage_recommendation_partial(session, rec, amount, effect.price, mode=mode,
-                                                                       evidence=evidence, event_at=at)
-                    notify(sequence, f'حصة إغلاق مسجلة {actual:g}%', effect, suffix=':partial')
+                                                                         evidence=evidence, event_at=at)
+                    notify(sequence, channel_lifecycle_notice('أُغلق جزء من التوصية', price=effect.price, closed_share=actual,
+                           remaining=rec.open_size_percent, result=price_return_pct(effective_entry(rec), effect.price, rec.side, strict=True),
+                           basis='PRICE_CHANGE', kind='partial', historical=True), suffix=':partial')
             else:
                 if effect.kind not in ('STOP', 'FINAL_TARGET'):
                     raise ValueError('Unrecognized ordered Spot effect')
                 reason = 'SL_HIT' if effect.kind == 'STOP' else 'AUTO_FINAL'
                 self._stage_recommendation_close(session, rec, effect.price, reason=reason, mode=mode,
                                                  evidence=evidence, event_at=at)
-                notify(sequence, 'إغلاق بالوقف' if effect.kind == 'STOP' else 'إغلاق عند الهدف الأخير', effect,
-                       operation='CLOSE')
+                notify(sequence, self._channel_total_notice(session, rec, 'أُغلقت التوصية عند الوقف' if effect.kind == 'STOP'
+                       else 'أُغلقت التوصية عند الهدف الأخير', historical=True), operation='CLOSE')
         if rec.status != RecommendationStatusEnum.CLOSED:
             raise ValueError('Ordered Spot repair requires a terminal plan')
         session.add(RecommendationEvent(recommendation_id=rec.id, event_type='VERIFIED_ORDERED_SPOT_RECONCILIATION',
@@ -1213,7 +1240,7 @@ class LifecycleService:
         
         # ✅ FIXED: Added await (from v106)
         if _sl_mode != "TRAILING":
-            await self.notify_reply(rec.id, f"⚠️ SL Updated to {_format_price(new_sl)}", db_session)
+            await self.notify_reply(rec.id, f"تغيّر سعر وقف الخسارة إلى <code>{_format_price(new_sl)}</code>.", db_session)
         # TRAILING engine moves: the SL_UPDATED event above is the exact record; the channel is told once, when the
         # strategy is set (set_exit_strategy_async), then when the stop is hit or the trade closes. Never per move.
         await self._commit_and_dispatch(db_session, rec, rebuild_alerts=True, post_commit_notify_nonfatal=True)
@@ -1276,7 +1303,7 @@ class LifecycleService:
         
         # ✅ FIXED: Added await (from v106)
 
-        await self.notify_reply(rec.id, "🎯 Targets Updated", db_session)
+        await self.notify_reply(rec.id, "تم تحديث أهداف التوصية.", db_session)
         await self._commit_and_dispatch(db_session, rec, rebuild_alerts=True)
         return self.repo._to_entity(rec)
     
@@ -1320,7 +1347,7 @@ class LifecycleService:
                 event_type="DATA_UPDATED"
             ))
             # ✅ FIXED: Added await (from v106)
-            await self.notify_reply(rec.id, "✏️ Data Updated", db_session)
+            await self.notify_reply(rec.id, "تم تحديث بيانات التوصية.", db_session)
             await self._commit_and_dispatch(db_session, rec, rebuild_alerts=True)
         return self.repo._to_entity(rec)
     
@@ -1371,14 +1398,14 @@ class LifecycleService:
         stage_terms_amendment(session, rec, before, "PROTECTION_UPDATED")
         _strategy_ref = True
         if not active:
-            msg = "❌ Strategy Cancelled"
+            msg = "أُلغي إعداد حماية التوصية."
         elif rec.profit_stop_mode == "TRAILING":
             msg = ("📈 تم تفعيل الوقف المتحرك\n"
                    + describe_trailing_ar(_to_decimal(rec.profit_stop_trailing_value), rec.side, unit=rec.profit_stop_trailing_unit)
                    + "\nيُتابَع الوقف داخلياً دون إشعار عند كل حركة صغيرة؛ يصلك إشعار عند تحقق الوقف أو الإغلاق.")
             _strategy_ref = False
         else:
-            msg = f"📈 Strategy: {rec.profit_stop_mode}"
+            msg = "تغيّر إعداد وقف الحماية في التوصية."
         
         # ✅ FIXED: Added await (from v106)
         await self.notify_reply(rec.id, msg, session, show_ref=_strategy_ref)
@@ -1507,7 +1534,7 @@ class LifecycleService:
         ))
         
         # ✅ FIXED: Added await (from v106)
-        await self.notify_reply(rec.id, f"🛡️ Moved to Break-Even: {_format_price(new_sl)}", db_session)
+        await self.notify_reply(rec.id, f"نُقل وقف الخسارة إلى سعر التعادل: <code>{_format_price(new_sl)}</code>.", db_session)
         await self._commit_and_dispatch(db_session, rec, rebuild_alerts=True, post_commit_notify_nonfatal=True)
         return self.repo._to_entity(rec)
 
@@ -1552,7 +1579,8 @@ class LifecycleService:
             })
             await self.notify_reply(
                 rec_orm.id,
-                f"🎯 Hit TP{target_index} at {_format_price(price)}!\n{scalar_notice_time(venue_crossing)}",
+                channel_lifecycle_notice(f"تحقّق الهدف {target_index}", price=price, remaining=rec_orm.open_size_percent,
+                                         historical=getattr(venue_crossing, 'source', None) == 'ORDERED_REPLAY_AGGTRADE'),
                 db_session=s, defer_commit=True,
                 **({'measure_pickup': True} if venue_crossing is not None
                    and venue_crossing.source == 'LIVE_AGGTRADE' else {}),
@@ -2298,7 +2326,7 @@ class LifecycleService:
                     await self._sync_tracked_trades_from_recommendation(
                         session, rec, 'SOURCE_PARTIAL', partial, mode=mode, defer_index=True,
                     )
-                    self._enqueue_native_exit_notice(session, rec, channels, item, 'REPLY')
+                    self._enqueue_native_exit_notice(session, rec, channels, item, 'REPLY', result, allocated)
                     continue
                 # The terminal target milestone records no allocation itself.
                 # FINAL_CLOSE owns the full remaining share, including for
@@ -2314,7 +2342,7 @@ class LifecycleService:
             await self._sync_tracked_trades_from_recommendation(
                 session, rec, 'SOURCE_CLOSED', terminal, mode=mode, defer_index=True,
             )
-            self._enqueue_native_exit_notice(session, rec, channels, item, 'CLOSE')
+            self._enqueue_native_exit_notice(session, rec, channels, item, 'CLOSE', result, allocated)
             break
         rec.native_entry_progress = {**previous, 'verified_through': through, 'verified_prefix_sha256': digest,
                                      'checkpoint': point_record(last),
@@ -2413,6 +2441,7 @@ class LifecycleService:
                                       last_exit_price_return_pct=str(quantize_native_return(result['last_exit_price_return_pct'])))
                 detail = {'revision': revision, 'plan_effect': event.as_record(), 'price': str(event.price),
                           'entry_basis': str(state.entry_basis), 'funded_share': str(state.funded_share),
+                          'notice_remaining_pct': str(remaining),
                           'cancelled_entry_legs': list(state.cancelled), **accounting}
                 point = points_by_position.get(event.position)
                 if event.final_candle is not None:
@@ -2465,11 +2494,16 @@ class LifecycleService:
                     f'plan:{revision}:{staged[-1][0].position}')
         return True
 
-    def _enqueue_native_exit_notice(self, session, rec, channels, item, operation):
+    def _enqueue_native_exit_notice(self, session, rec, channels, item, operation, result, allocated):
         if channels:
             key = f'native:{rec.native_acceptance_revision}:{item.observation.sequence}:{item.target_index or "stop"}'
-            self.outbox_service.enqueue_operation(session, rec.id, channels, operation, key,
-                                                  payload={'text': f'{item.kind} at {_format_price(item.written_price)}'})
+            title = 'أُغلقت التوصية عند الوقف' if item.kind == 'STOP' else (
+                f'تحقّق الهدف {item.target_index} وأُغلقت التوصية' if operation == 'CLOSE' else
+                f'تحقّق الهدف {item.target_index} وأُغلق جزء من التوصية')
+            text = channel_lifecycle_notice(title, price=item.written_price, closed_share=allocated,
+                                            remaining=result['open_pct'], result=result['weighted_price_return_pct'],
+                                            basis=result['basis'], kind='total' if operation == 'CLOSE' else 'partial')
+            self.outbox_service.enqueue_operation(session, rec.id, channels, operation, key, payload={'text': text})
 
     @staticmethod
     def _stage_pending_recommendation_activation(session: Session, rec: Recommendation, event_data: dict, *, event_at=None) -> None:
@@ -2496,7 +2530,9 @@ class LifecycleService:
             _alerts = getattr(self, "alert_service", None)
             if _alerts:
                 _alerts.reseed_engine_state_for_recommendation(rec)
-            await self.notify_reply(rec.id, f"▶️ ACTIVE!\n{scalar_notice_time(venue_crossing)}", db_session=s)
+            await self.notify_reply(rec.id, channel_lifecycle_notice(
+                "تفعّلت التوصية", price=getattr(rec, "entry_activation_price", None), remaining=rec.open_size_percent,
+                historical=getattr(venue_crossing, 'source', None) == 'ORDERED_REPLAY_AGGTRADE'), db_session=s)
             await self._commit_and_dispatch(s, rec, rebuild_alerts=True)
 
     @staticmethod
@@ -2513,7 +2549,7 @@ class LifecycleService:
                  self._stage_pending_recommendation_invalidation(s, rec, {"mode": "AUTO"})
                  
                  # ✅ FIXED: Added await (from v106)
-                 await self.notify_reply(rec.id, f"❌ Invalidated", db_session=s)
+                 await self.notify_reply(rec.id, channel_lifecycle_notice("أُبطلت التوصية قبل التفعيل", no_position=True), db_session=s)
                  
                  if self.alert_service: 
                      await self.alert_service.remove_single_trigger("recommendation", rec.id)

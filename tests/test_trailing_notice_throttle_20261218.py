@@ -87,10 +87,10 @@ def test_manual_and_breakeven_paths_keep_their_existing_notice(monkeypatch):
     s = _FakeSession()
     rec.stop_loss = D("44000")
     _move(life, s, "39000", mode=None)
-    assert life.notify_reply.await_args.args[1].startswith("⚠️ SL Updated to")
+    assert life.notify_reply.await_args.args[1].startswith("تغيّر سعر وقف الخسارة")
     life.notify_reply.reset_mock()
     _move(life, s, "44500", mode="BREAK_EVEN")
-    assert life.notify_reply.await_args.args[1].startswith("⚠️ SL Updated to")
+    assert life.notify_reply.await_args.args[1].startswith("تغيّر سعر وقف الخسارة")
 
 
 def test_arabic_rule_text_follows_the_engine_unit_rule():
@@ -112,7 +112,7 @@ def test_notify_reply_show_ref_false_omits_the_internal_ids():
     asyncio.run(life.notify_reply(5, "text", sess))
     texts = [c.kwargs["payload"]["text"] for c in life.outbox_service.enqueue_operation.call_args_list]
     assert texts[0] == "نص"
-    assert "REC-ABC" in texts[1]  # default behaviour for every other notice is unchanged
+    assert texts[1] == "text"  # channel copy never gets record or analyst identifiers
 
 
 def test_chain_then_strategy_change_then_chain_is_one_message_total(monkeypatch):
@@ -155,6 +155,7 @@ def test_full_sequence_switch_then_micro_moves_then_real_stop_hit_then_reevaluat
         def _to_entity(self, r): return r
 
     class Sess(_FakeSession):
+        def flush(self): pass
         def commit(self): pass
         def query(self, model):
             q = super().query(model)
@@ -201,6 +202,11 @@ def test_plain_stop_hit_without_trailing_keeps_the_existing_close_notice():
     svc._sync_tracked_trades_from_recommendation = AsyncMock()
     svc._commit_and_dispatch = AsyncMock()
     svc.notify_reply = AsyncMock()
-    asyncio.run(svc.close_recommendation_async(1, None, D("90"), _FS(), "SL_HIT"))
-    assert svc.notify_reply.await_args.args[1].startswith("✅ Signal Closed at")
+    class Sess(_FS):
+        def flush(self): pass
+        def query(self, _model):
+            return SimpleNamespace(filter_by=lambda **_: SimpleNamespace(all=lambda: self.added))
+
+    asyncio.run(svc.close_recommendation_async(1, None, D("90"), Sess(), "SL_HIT"))
+    assert svc.notify_reply.await_args.args[1].startswith("<b>أُغلقت التوصية عند الوقف</b>")
     assert "show_ref" not in svc.notify_reply.await_args.kwargs
