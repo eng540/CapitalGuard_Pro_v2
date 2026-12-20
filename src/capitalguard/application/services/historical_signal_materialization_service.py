@@ -239,6 +239,7 @@ class HistoricalSignalMaterializationService:
             if canonical_market and str(resolution.get("source") or "").upper() in {"EXPLICIT", "INFERRED_FROM_LEVERAGE"}:
                 stated_market = str(canonical_market).strip().upper()
         stop_close = None
+        entry_levels = None
         if st_projection is not None:
             # The stored AI reading is the only value source. Regex candidates remain provenance, never inputs to G5.
             r = st_record["reading"]
@@ -252,6 +253,7 @@ class HistoricalSignalMaterializationService:
                 assume_equal_split(target_values, revision.raw_text)
             stated_market = r.get("market")
             stop_close = r.get("stop_close")
+            entry_levels = r.get("entry_levels") if isinstance(r.get("entry_levels"), list) and len(r.get("entry_levels")) == 2 else None
         if stop_close is None and st_projection is None:
             # Image receipt: owner 63130801 — the system never guesses or injects a stop the vision reader did not
             # read. A frame-stated stop in the caption stays UNREAD and is flagged in provenance (was regex-injected
@@ -300,6 +302,7 @@ class HistoricalSignalMaterializationService:
                     "stop_close_frame_unread": frame_flag,  # owner 63130801: flagged, never injected
                     "decision_timestamp": decision_time.isoformat(),
                     **({"stop_close": stop_close} if stop_close else {}),
+                    **({"entry_levels": entry_levels} if entry_levels else {}),
                     **({"relative_target_basis": relative_basis} if relative_basis is not None else {}),
                 },
             )

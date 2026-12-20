@@ -12,12 +12,18 @@ from capitalguard.application.services.stop_close_evidence import (
 
 _NUMBER = r"(?:\d{1,12}(?:\.\d{1,18})?)"
 _PRICE = rf"(?:{_NUMBER}|[0-9]{{1,3}}(?:,[0-9]{{3}}){{1,3}}(?:\.[0-9]{{1,18}})?)"
+_DECOR = r"(?:[^\w\s]+\s*)?"
 _LEG = re.compile(
-    rf"^\s*(?:entry|الدخول|دخول)\s*(?P<leg>[1-9][0-9]?)\s*[-:.–]\s*\$?"
+    rf"^\s*{_DECOR}(?:entry|الدخول|دخول)\s*(?P<leg>[1-9][0-9]?)\s*[-:.–]\s*\$?"
     rf"(?P<price>{_NUMBER})(?:\s+(?P<cmp>CMP))?\s*"
     rf"(?:\(?\s*(?P<weight>{_NUMBER})\s*%\s*\)?)?\s*$", re.IGNORECASE,
 )
-_INDEXED = re.compile(r"^\s*(?:entry|الدخول|دخول)\s*([1-9][0-9]?)\s*[-:.–]", re.IGNORECASE | re.MULTILINE)
+_INDEXED = re.compile(rf"^\s*{_DECOR}(?:entry|الدخول|دخول)\s*([1-9][0-9]?)\s*[-:.–]", re.IGNORECASE | re.MULTILINE)
+# The corrected-draft rendering: an unindexed first leg plus an indexed second leg, each weighted.
+_FIRST_LEG = re.compile(
+    rf"^\s*{_DECOR}(?:entry|الدخول|دخول)\s*[-:.–]\s*\$?(?P<price>{_NUMBER})\s*\(\s*(?P<weight>{_NUMBER})\s*%\s*\)\s*$",
+    re.IGNORECASE,
+)
 _TARGET_SHARE = re.compile(rf"(?<![\w.+-])({_NUMBER})\s*%\s*(?:each\b|per\s+target\b|لكل\s+هدف)", re.IGNORECASE)
 _TARGET_PREFIX = r"[ \t]*(?:TP|target|الهدف)[ \t]*([1-9][0-9]?)(?![0-9])"
 _TARGET_INDEX = re.compile(r"^" + _TARGET_PREFIX + r"(?=[ \t:.–-]|$)", re.IGNORECASE)
@@ -114,6 +120,40 @@ def single_full_target_share_is_stated(text: str, targets: list) -> bool:
     return verified
 
 
+def resolved_weighted_entry_legs(entries: list, reading: dict) -> list:
+    """The two weighted entry legs when the source resolves them completely, else [].
+
+    Resolved means exactly legs 1 and 2, distinct prices, each weight in (0, 100] summing to
+    100, the reading's scalar entry is leg 1, and leg 2 sits between leg 1 and the stop
+    (LONG: stop < leg2 < leg1; SHORT: leg1 < leg2 < stop) with every target beyond leg 1.
+    Anything else stays a MULTI_ENTRY hard hold: never simulate one leg of an unresolved plan.
+    """
+    if len(entries) != 2 or [e.get("n") for e in entries] != [1, 2]:
+        return []
+    try:
+        prices = [Decimal(str(e["price"])) for e in entries]
+        weights = [Decimal(str(e["weight_pct"])) for e in entries]
+        side = str(reading.get("side") or "").upper()
+        stop = Decimal(str(reading["stop_loss"])) if reading.get("stop_loss") not in (None, "") else None
+        entry = Decimal(str(reading["entry"])) if reading.get("entry") not in (None, "") else None
+        targets = [Decimal(str(t["price"])) for t in reading.get("targets") or []
+                   if isinstance(t, dict) and t.get("price") not in (None, "")]
+    except (InvalidOperation, ValueError, TypeError, KeyError):
+        return []
+    if (prices[0] == prices[1] or any(p <= 0 for p in prices)
+            or any(not 0 < w <= 100 for w in weights) or sum(weights) != 100
+            or entry != prices[0] or stop is None or not targets):
+        return []
+    if side == "LONG" and not (stop < prices[1] < prices[0] < min(targets)):
+        return []
+    if side == "SHORT" and not (max(targets) < prices[0] < prices[1] < stop):
+        return []
+    if side not in ("LONG", "SHORT"):
+        return []
+    return [{"price": format(p.normalize(), "f"), "weight_pct": format(w.normalize(), "f")}
+            for p, w in zip(prices, weights)]
+
+
 def source_review(record: dict, raw_text: str) -> dict:
     """Only structured context and named hard holds, never canonical execution values."""
     text = raw_text or ""
@@ -132,9 +172,16 @@ def source_review(record: dict, raw_text: str) -> dict:
             leg = match.groupdict()
             entries.append({"n": int(leg["leg"]), "price": leg["price"],
                             "weight_pct": leg["weight"], "cmp": bool(leg["cmp"])})
+        elif (first := _FIRST_LEG.fullmatch(line)) and not any(e["n"] == 1 for e in entries):
+            entries.append({"n": 1, "price": first.group("price"),
+                            "weight_pct": first.group("weight"), "cmp": False})
         if len(entries) >= 8:
             break
-    if len(seen_indices) > 1 or str(reading.get("entry_kind") or (record.get("ai_candidate") or {}).get("entry_kind") or "").upper() == "LADDER":
+    entries.sort(key=lambda e: e["n"])
+    entry_levels = resolved_weighted_entry_legs(entries, reading)
+    multi_entry = len(seen_indices) > 1 or len(entries) > 1 or str(
+        reading.get("entry_kind") or (record.get("ai_candidate") or {}).get("entry_kind") or "").upper() == "LADDER"
+    if multi_entry and not entry_levels:
         issues.append(("MULTI_ENTRY", "entry"))
     frames = stop_line_close_frames(text)
     direction = str(reading.get("side") or "").upper()
@@ -158,7 +205,8 @@ def source_review(record: dict, raw_text: str) -> dict:
     weights_verified, each_claim, share_total = _verified_target_shares(text, reading)
     if not weights_verified:
         issues.append(("SHARES_NOT_CARRIED", "targets"))
-    info = {"issues": issues, "entry_legs": entries if len(seen_indices) > 1 else [],
+    info = {"issues": issues, "entry_legs": entries if len(entries) > 1 else [],
+            "entry_levels": entry_levels,
             "stop_close_frames": sorted(frames), "stop_close_predicate": predicate, "target_share_each": each_claim,
             "explicit_target_shares_matched": weights_verified and (each_claim is not None or any(
                 "%" in line and _TARGET_INDEX.match(line) for line in text.splitlines())),

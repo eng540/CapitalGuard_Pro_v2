@@ -6,7 +6,7 @@
   const draft = new URLSearchParams(location.search).get('draft');
   const form = $('editor');
   const frameNames = {'1m':'دقيقة','3m':'٣ دقائق','5m':'٥ دقائق','15m':'١٥ دقيقة','30m':'٣٠ دقيقة','1h':'ساعة','2h':'ساعتان','4h':'٤ ساعات','6h':'٦ ساعات','8h':'٨ ساعات','12h':'١٢ ساعة','1d':'يوم'};
-  let baseline, busy = false, saved = false;
+  let baseline, busy = false, saved = false, correction = false;
   function message(text) { const el = $('status'); el.textContent = text; el.hidden = !text; }
   function option(select, value, label) {
     if (value && !Array.from(select.options).some(e => e.value === value)) select.add(new Option(label || value, value));
@@ -54,7 +54,8 @@
     return {mode, price:el.querySelector('.price').value.trim()};
   }
   function fields() {
-    return {...Object.fromEntries(baseFields.map(key => [key, key==='market_slippage_pct' ? norm($(key).value.trim()) : $(key).value.trim()])), entry:entryValues(), targets:targets(),
+    const keys = correction ? baseFields.filter(k => !['order_type','market_slippage_pct'].includes(k)) : baseFields;
+    return {...Object.fromEntries(keys.map(key => [key, key==='market_slippage_pct' ? norm($(key).value.trim()) : $(key).value.trim()])), entry:entryValues(), targets:targets(),
       stop_condition:$('stop-condition').value === 'close' ? $('stop-frame').value : $('stop-condition').value};
   }
   const equal = (a,b) => JSON.stringify(a) === JSON.stringify(b);
@@ -112,16 +113,16 @@
     const error = useText ? '' : issue(current, changes, tSum, eSum);
     const missing = [];
     if (!useText) {
-      if (!current.market) missing.push('السوق');
-      if (!current.order_type) missing.push('نوع الطلب');
+      if (!current.market) missing.push('السوق Market');
+      if (!correction && !current.order_type) missing.push('نوع الطلب');
     }
     const hasChanges = useText ? !!$('fallback-text').value.trim() : !!Object.keys(changes).length;
     const gaps = missing.length ? `ينقص قبل الحفظ: ${missing.join('، ')}.` : '';
     $('fallback-text').disabled = !useText;
     $('validation').textContent = [gaps, error].filter(Boolean).join(' ') || (busy ? 'جارٍ الحفظ…' :
-      hasChanges ? 'الحفظ يحدّث البطاقة دون نشر.' : useText ? 'أدخل التعديل النصي أولاً.' : 'لا توجد تغييرات للحفظ.');
+      correction ? 'التأكيد يعيد التحقق ويتابع المحاكاة التاريخية.' : hasChanges ? 'الحفظ يحدّث البطاقة دون نشر.' : useText ? 'أدخل التعديل النصي أولاً.' : 'لا توجد تغييرات للحفظ.');
     $('validation').classList.toggle('error', !!error || !!gaps);
-    $('save').disabled = busy || saved || !!error || !!gaps || !hasChanges;
+    $('save').disabled = busy || saved || !!error || !!gaps || (!correction && !hasChanges);
   }
   async function request(method, payload = {}) {
     const response = await fetch('/api/webapp/preview-values', {method, headers:{'Content-Type':'application/json'}, body:JSON.stringify({draft,initData:app.initData,...payload}), cache:'no-store'});
@@ -135,13 +136,13 @@
   $('fallback').addEventListener('toggle', refresh); form.addEventListener('input', refresh); form.addEventListener('change', refresh);
   form.addEventListener('submit', async event => {
     event.preventDefault(); if ($('save').disabled) return;
-    const payload = $('fallback').open ? {fallback:$('fallback-text').value} : {fields:delta(fields())};
-    busy=true; message('جارٍ حفظ التغييرات في البطاقة…'); refresh();
+    const payload = correction ? {fields:delta(fields()), confirm:true} : $('fallback').open ? {fallback:$('fallback-text').value} : {fields:delta(fields())};
+    busy=true; message(correction ? 'جارٍ التأكيد ومتابعة المحاكاة…' : 'جارٍ حفظ التغييرات في البطاقة…'); refresh();
     try {
       await request('PUT', payload); saved=true; form.hidden=true;
-      message('تم تحديث بطاقة المعاينة. لم تُنشر توصية.');
+      message(correction ? 'تم التأكيد وبدأت متابعة المحاكاة في البوت.' : 'تم تحديث بطاقة المعاينة. لم تُنشر توصية.');
       if (typeof app.close === 'function') app.close();
-    } catch(error) { message(error.message || 'تعذّر تحديث البطاقة.'); }
+    } catch(error) { message(error.message || (correction ? 'تعذّر التأكيد. المسودة باقية.' : 'تعذّر تحديث البطاقة.')); }
     finally {busy=false; refresh();}
   });
   (async () => {
@@ -149,6 +150,13 @@
     if (typeof app.ready === 'function') app.ready();
     try {
       const data=await request('POST');
+      correction = data.mode === 'correction';
+      if (correction) {
+        $('page-title').textContent = 'تعديل القيم عبر صفحة Web';
+        $('page-note').textContent = 'عدّل كل القيم هنا أو من أزرار البوت، ثم أكّد لمتابعة المحاكاة التاريخية.';
+        $('order-type-label').hidden = true; $('fallback').hidden = true;
+        $('save').textContent = '✅ تأكيد القيم ومتابعة المحاكاة';
+      }
       baseFields.forEach(key=>setValue($(key),data[key]));
       const frame=$('stop-frame'); frame.add(new Option('اختر الإطار','')); Object.entries(frameNames).forEach(([value,label])=>option(frame,value,label));
       const close = data.stop_condition && data.stop_condition!=='touch';

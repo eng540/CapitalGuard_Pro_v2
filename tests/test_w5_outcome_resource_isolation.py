@@ -67,15 +67,15 @@ async def test_saturating_outcome_cannot_starve_real_health_or_readiness(app, mo
         try:
             # A finite test-only rescue timeout prevents a deadlock on old code.
             release.wait(3)
-            yield SimpleNamespace(thread=thread, get_bind=lambda: SimpleNamespace(dialect=SimpleNamespace(name="sqlite")))
+            yield SimpleNamespace(thread=thread, get=lambda model, key, populate_existing=False: None, get_bind=lambda: SimpleNamespace(dialect=SimpleNamespace(name="sqlite")))
         finally:
             assert get_ident() == thread
             with lock:
                 closed += 1
                 active -= 1
 
-    def authorize(session, actor, *, audit):
-        assert session.thread == get_ident() != root and actor == 42 and audit
+    def authorize(session, actor, *, surface=None):
+        assert session.thread == get_ident() != root and actor == 42 and surface == "historical_intake"
         return SimpleNamespace(id=17)
 
     def outcome(_self, session, *, actor_id, operation_key):
@@ -155,7 +155,7 @@ async def test_started_outcome_keeps_success_past_queue_deadline(app, monkeypatc
     def sql():
         entered.set()
         assert unblock.wait(2)
-        yield SimpleNamespace(get_bind=lambda: SimpleNamespace(dialect=SimpleNamespace(name="sqlite")))
+        yield SimpleNamespace(get=lambda model, key, populate_existing=False: None, get_bind=lambda: SimpleNamespace(dialect=SimpleNamespace(name="sqlite")))
 
     monkeypatch.setattr(workspace_worker.to_thread, "run_sync", observe_dispatch)
     monkeypatch.setattr(webapp, "independent_read_session", sql)

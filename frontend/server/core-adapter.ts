@@ -91,7 +91,22 @@ export type CoreHistoricalBinanceReplayInput = { actorTelegramId: number; signal
 export type CoreHistoricalBinanceReplayConfirmation = { ok: true; signal_id: number; event_count: number; replayed: boolean; commercial_enabled: false };
 export type CoreHistoricalBatchBinanceReplayInput = { actorTelegramId: number; batchId: number; idempotencyKey: string };
 export type CoreHistoricalBatchBinanceReplayConfirmation = { ok: true; batch_id: number; signal_ids: number[]; event_count: number; window: string; replayed: boolean; commercial_enabled: false };
-export type CoreCommandError = Error & { code?: string; status?: number };
+export type CoreCommandError = Error & { code?: string; status?: number; detailMessage?: string };
+
+// Owner-restriction refusals from Core carry a declared Arabic reason
+// (detail.message). Every Web path that can hit one -- start, status,
+// history, forwards, comparison, historical intake, personal reads --
+// must surface that reason, never a generic failure. Returns the
+// message to show, or null when the error is not an owner restriction.
+export const OWNER_RESTRICTION_CODES = [
+  "SURFACE_RESTRICTED_BY_OWNER", "WEB_PERSONAL_READS_PAUSED",
+  "OWNER_CONTROL_UNAVAILABLE", "OWNER_CONTROL_SCHEMA_INCOMPATIBLE",
+] as const;
+export function ownerRestrictionMessage(error: unknown): string | null {
+  const { code, detailMessage } = (error ?? {}) as CoreCommandError;
+  if (!code || !(OWNER_RESTRICTION_CODES as readonly string[]).includes(code)) return null;
+  return detailMessage?.trim() ? detailMessage : "هذا السطح مقيد حالياً بقرار المالك.";
+}
 export type CoreHistoricalIntakeItem = {
   itemKey?: string;
   rawText?: string | null;
@@ -232,11 +247,16 @@ export async function coreReadOnlyFetch(path: string, init: RequestInit = {}, fe
     });
     if (!response.ok) {
       let errorCode: string | undefined;
+      let detailMessage: string | undefined;
       try {
         const errorPayload = await response.clone().json() as { detail?: unknown; code?: unknown };
         const detail = errorPayload.detail;
         if (detail && typeof detail === "object" && typeof (detail as { code?: unknown }).code === "string") {
           errorCode = (detail as { code: string }).code;
+          // Declared Arabic reason (e.g. an owner restriction) travels
+          // with the code so the UI shows it instead of a generic error.
+          const message = (detail as { message?: unknown }).message;
+          if (typeof message === "string" && message.trim() && message.length <= 600) detailMessage = message;
         } else if (typeof errorPayload.code === "string") {
           errorCode = errorPayload.code;
         } else if (typeof detail === "string") {
@@ -248,6 +268,7 @@ export async function coreReadOnlyFetch(path: string, init: RequestInit = {}, fe
       const error = new Error(`CAPITALGUARD_CORE_API_${response.status}${errorCode ? `:${errorCode}` : ""}`) as CoreCommandError;
       error.code = errorCode;
       error.status = response.status;
+      error.detailMessage = detailMessage;
       throw error;
     }
     return await response.json() as unknown; // Keep the deadline active through the body read.
@@ -400,6 +421,28 @@ export async function coreListOwnerReviewBatches(actorTelegramId: number, fetchI
     throw new Error("CAPITALGUARD_CORE_OWNER_BATCHES_INVALID");
   }
   return (result as { batches: CoreOwnerReviewBatch[] }).batches;
+}
+
+export type CoreOwnerControl = { key: string; label: string; state: "open" | "restricted" | "paused";
+  toggleable: boolean; restricted_roles: string[]; reason: string };
+const ownerControlShape = (v: unknown): v is CoreOwnerControl => !!v && typeof v === "object"
+  && typeof (v as CoreOwnerControl).key === "string" && typeof (v as CoreOwnerControl).label === "string"
+  && ["open", "restricted", "paused"].includes((v as CoreOwnerControl).state)
+  && typeof (v as CoreOwnerControl).toggleable === "boolean" && typeof (v as CoreOwnerControl).reason === "string";
+export async function coreListOwnerControls(actorTelegramId: number, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CoreOwnerControl[]> {
+  const result = await coreReadOnlyFetch(query("/api/webapp/admin/owner-controls", { actor_telegram_id: String(actorTelegramId) }), {}, fetchImpl, env);
+  if (!result || typeof result !== "object" || (result as { ok?: unknown }).ok !== true
+    || !Array.isArray((result as { controls?: unknown }).controls)
+    || !(result as { controls: unknown[] }).controls.every(ownerControlShape)) throw new Error("CAPITALGUARD_CORE_OWNER_CONTROLS_INVALID");
+  return (result as { controls: CoreOwnerControl[] }).controls;
+}
+export async function coreSetOwnerControl(input: { actorTelegramId: number; surface: string; state: "open" | "restricted" | "paused"; reason: string }, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CoreOwnerControl> {
+  const result = await coreReadOnlyFetch("/api/webapp/admin/owner-controls", { method: "POST", cache: "no-store",
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify({
+      actor_telegram_id: input.actorTelegramId, surface: input.surface, state: input.state, reason: input.reason }) }, fetchImpl, env);
+  if (!result || typeof result !== "object" || (result as { ok?: unknown }).ok !== true
+    || !ownerControlShape((result as { control?: unknown }).control)) throw new Error("CAPITALGUARD_CORE_OWNER_CONTROL_INVALID");
+  return (result as { control: CoreOwnerControl }).control;
 }
 
 export async function coreGetOperationsFeed(actorTelegramId: number, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CoreOperationsFeed> {

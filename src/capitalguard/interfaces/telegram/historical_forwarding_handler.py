@@ -393,13 +393,18 @@ def _edit_offer_for_single_card(session, parsed_results, source_label, *, semant
         "targets": targets,
         "market": data.get("market"), "entry_kind": data.get("entry_kind"),
         "stop_close": data.get("stop_close"), "leverage": data.get("leverage"),
+        "entry_terms": data.get("entry_terms"), "entry_high": data.get("entry_high"),
     }
     reading = {k: (str(v) if v is not None and k in ("entry", "stop_loss") else v) for k, v in reading.items()}
     channel = {"id": channel_id, "title": (meta.get("source_title") or source_label or "المصدر")} if channel_id else None
+    if channel is not None and getattr(receipt, "source_message_id", None) is not None:
+        channel["message_id"] = receipt.source_message_id
     if not semantic_review:
-        return {"reading": reading, "published_at": published, "raw_text": raw_text, "channel": channel}
+        return {"reading": reading, "published_at": published, "raw_text": raw_text, "channel": channel,
+                "source_message_id": getattr(receipt, "source_message_id", None)}
     projection = meta.get("semantic_projection") or {}
     return {"reading": reading, "published_at": published, "channel": channel, "receipt_id": int(rid),
+            "source_message_id": getattr(receipt, "source_message_id", None),
             "review_only": True, "missing_fields": projection.get("missing_fields") or [],
             "conflicting_fields": projection.get("conflicting_fields") or [],
             "structured_review": projection.get("structured_review") or {},
@@ -1430,6 +1435,11 @@ async def direct_historical_forward_handler(
     **kwargs,
 ):
     """Frictionless default: any genuine private channel forward becomes historical staging."""
+    # When this delivery is a corrected-draft confirm, the caller mints the correction
+    # request identity; it is carried into the result job's data and echoed in the
+    # duplicate acknowledgement so only this request can acknowledge that draft.
+    _raw_request_id = kwargs.get("correction_request_id")
+    correction_request_id = _raw_request_id if isinstance(_raw_request_id, str) and _raw_request_id else None
     message = update.message
     if not message or not update.effective_chat or update.effective_chat.type != "private":
         return
@@ -1768,7 +1778,13 @@ async def direct_historical_forward_handler(
         **({"preauthorized_study": True} if decision is not None and decision.outcome == TARGET_OBSERVATION else {}),
     )
     if not created:
-        return
+        # Idempotent redelivery of an already-staged AUTO receipt: return the existing
+        # receipt/result identity as the explicit acknowledgement. Never a second run and
+        # never a second presentation scheduling — re-queueing here showed the same result
+        # twice for one receipt (paper-forwarding and PostgreSQL duplicate evidence).
+        return {"accepted": True, "duplicate": True,
+                "batch_id": batch.id, "receipt_id": receipt.id,
+                "correction_request_id": correction_request_id}
     if decision is not None and decision.outcome == TARGET_OBSERVATION:
         from capitalguard.application.services.historical_channel_classification import TARGET_STUDY
         from capitalguard.application.services.historical_target_study_contract import validate_target_study_candidate
@@ -1786,10 +1802,15 @@ async def direct_historical_forward_handler(
         db_session.flush()
 
         async def present_target_study():
-            await _queue_direct_intake_result(context, message, batch.id)
+            await _queue_direct_intake_result(context, message, batch.id,
+                                              correction_request_id=correction_request_id)
 
         if not queue_telegram_after_commit(db_session, present_target_study):
             await present_target_study()
+        if correction_request_id:
+            return {"accepted": True, "duplicate": False, "batch_id": batch.id,
+                    "receipt_id": receipt.id,
+                    "correction_request_id": correction_request_id}
         return
     # Allocation provenance is a receipt-side fact, not a reader decision. Keep it out of generic
     # previews, source eligibility, and both pre-stage market lookups. Never upgrade an unresolved entry.
@@ -1858,10 +1879,15 @@ async def direct_historical_forward_handler(
     batch_id = batch.id
 
     async def present():
-        await _queue_direct_intake_result(context, message, batch_id)
+        await _queue_direct_intake_result(context, message, batch_id,
+                                          correction_request_id=correction_request_id)
 
     if not queue_telegram_after_commit(db_session, present):
         await present()
+    if correction_request_id:
+        return {"accepted": True, "duplicate": False, "batch_id": batch_id,
+                "receipt_id": receipt.id,
+                "correction_request_id": correction_request_id}
 
 
 async def _acknowledge_classified_analysis(db_session, message):
@@ -1876,7 +1902,7 @@ async def _acknowledge_classified_analysis(db_session, message):
         await acknowledge()
 
 
-async def _queue_direct_intake_result(context, message, batch_id):
+async def _queue_direct_intake_result(context, message, batch_id, correction_request_id=None):
     context.user_data[AUTO_BATCH_KEY] = batch_id
     _slots = _auto_slots(context)
     _slot = _slots.setdefault(batch_id, {})
@@ -1892,10 +1918,16 @@ async def _queue_direct_intake_result(context, message, batch_id):
     job_name = _auto_job_name(message.chat_id, batch_id)
     for job in context.job_queue.get_jobs_by_name(job_name):
         job.schedule_removal()
+    # The job name stays chat:batch (one debounced finalize per batch, never a second
+    # presentation); the correction request identity rides in the job data so the
+    # confirming caller can tell its own result job from another request's.
+    job_data = {"batch_id": batch_id, "chat_id": message.chat_id}
+    if correction_request_id:
+        job_data["correction_request_id"] = correction_request_id
     context.job_queue.run_once(
         _finalize_auto_batch_job,
         when=AUTO_DEBOUNCE_SECONDS,
-        data={"batch_id": batch_id, "chat_id": message.chat_id},
+        data=job_data,
         name=job_name,
         chat_id=message.chat_id,
         user_id=message.from_user.id if message.from_user else None,
@@ -2754,10 +2786,11 @@ def record_forward_edit(db_session, db_user, preview: dict) -> bool:
         return False
 
 
-async def _open_forward_editor(message, context, preview) -> None:
-    """One display route for a legacy edit offer or the private, non-actionable review preview."""
+async def _open_forward_editor(message, context, preview, actor_id=None) -> None:
+    """One display route for a legacy edit offer or the private, non-actionable review preview.
+    actor_id is the pressing user when reopening from a bot card (never the bot author)."""
     from capitalguard.interfaces.telegram import text_signal_handler as tsh
-    await tsh.show_forward_draft(message, context, preview)
+    await tsh.show_forward_draft(message, context, preview, **({'actor_id': actor_id} if actor_id else {}))
 
 
 async def _edit_press(query, context, db_session, db_user, batch_id: int) -> None:
@@ -2796,7 +2829,9 @@ async def _edit_press(query, context, db_session, db_user, batch_id: int) -> Non
     else:
         preview["edit_batch_id"] = batch_id
         preview["prior_values"] = _plain(offer.get("reading") or {})
-    await _open_forward_editor(query.message, context, preview)
+    preview["source_message_id"] = offer.get("source_message_id") or (offer.get("channel") or {}).get("message_id")
+    await _open_forward_editor(query.message, context, preview,
+                               actor_id=getattr(getattr(query, 'from_user', None), 'id', None))
     if not review_only:
         await tsh.send_edit_reason_prompt(query.message, preview)
 

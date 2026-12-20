@@ -105,8 +105,21 @@ def execution_scope_limits(meta: dict) -> tuple[dict, str]:
     return capped, SCOPE_LIMITS_LEGACY_UNRECORDED
 
 
-def channel_audit_enabled() -> bool:
-    return os.getenv("CHANNEL_AUDIT_ENABLED", "0") == "1"
+def channel_audit_enabled(session) -> bool:
+    """True unless the owner paused channel audit for everyone.
+
+    Decided from the persisted owner control in ``session`` on every
+    call; CHANNEL_AUDIT_ENABLED no longer blocks anyone silently, and a
+    trader-only restriction (analyst/owner still able) is not a stop.
+    """
+    from capitalguard.application.services.owner_controls import globally_paused
+    return not globally_paused("channel_audit", session)
+
+
+def channel_audit_globally_paused(session) -> bool:
+    """The only state that is a global stop, read from the database."""
+    from capitalguard.application.services.owner_controls import globally_paused
+    return globally_paused("channel_audit", session)
 
 
 _PUBLIC_CHANNEL = re.compile(r"(?:https://)?t\.me/(?:s/)?([a-z][a-z0-9_]{3,31})/?", re.ASCII | re.IGNORECASE)

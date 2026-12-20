@@ -36,7 +36,14 @@ async def read(text, data=None):
 async def test_baseline_flattening_and_distinct_label_boundaries(db_session):
     decision, record = await read(TEXT)
     assert '7.7' in record['unread_numbers']
-    assert ('MULTI_ENTRY','entry') in adapter.blockers(record,TEXT)
+    # Weighted-entry contract (approved): 50/50 legs summing to 100 with
+    # stop 7.2 < leg2 7.7 < leg1 8.1 < targets resolve as weighted entry,
+    # so MULTI_ENTRY no longer holds; the unresolved stop-close and the
+    # uncarried target shares below still block any simulation.
+    assert ('MULTI_ENTRY','entry') not in adapter.blockers(record,TEXT)
+    from capitalguard.application.services.historical_structured_review import source_review as _sr
+    assert _sr(record, TEXT)['entry_levels'] == [
+        {'price': '8.1', 'weight_pct': '50'}, {'price': '7.7', 'weight_pct': '50'}]
     assert [t['pct_observed'] for t in decision.data['targets']] == [False]*4
     assert 'stop_close' not in decision.data
     marked = handler._json_safe_reading(decision.data)
@@ -54,18 +61,21 @@ async def test_baseline_flattening_and_distinct_label_boundaries(db_session):
     assert db_session.execute(select(Recommendation)).scalars().all() == []
     card = build_single_result_card(handler._mark_market_assumption(handler._card_data_with_reading({},
         projection.get('canonical'), marked, projection.get('status')), projection), substatus=projection.get('status'),
-        needs_review=True, review_reasons=tuple(adapter.review_reason_lines(record)),
+        needs_review=True, review_reasons=tuple(adapter.review_reason_lines(record, TEXT)),
         allowed_actions=['EDIT', 'DISMISS'], callback_data_factory=lambda a: 'fixture:' + a,
         provenance={key:projection[key] for key in ('structured_review','missing_fields','conflicting_fields')},
         replay_result={'replay_status':'BLOCKED','reason':'SEMANTIC_REVIEW_REQUIRED'})
-    assert 'الدخول: أوامر متعددة' in card.text and 'الدخول: <code>8.1' not in card.text
+    # Resolved weighted entry is shown as both weighted legs, never as
+    # the scalar first price alone.
+    assert 'الموزون' in card.text and '8.1' in card.text and '7.7' in card.text
+    assert 'الدخول: <code>8.1</code>' not in card.text
     assert 'وقف الخسارة: إغلاق شمعة 1H تحت 7.2' in card.text
     assert 'حقول ناقصة: سعر الوقف' not in card.text and 'حقول تحتاج تصحيحًا:' in card.text
     assert 'المحاكاة التاريخية مؤجلة' in card.text and 'نتيجة المحاكاة أدناه مؤقتة' not in card.text
 
 
 @pytest.mark.asyncio
-async def test_fully_read_ladder_is_still_not_the_first_order_or_a_range():
+async def test_fully_read_ladder_resolves_as_weighted_entry_not_first_order_or_range():
     supplied = deepcopy(REPLY)
     supplied['data']['entry_high'] = '7.7'
     supplied['data']['stop_close'] = '1h'
@@ -75,8 +85,15 @@ async def test_fully_read_ladder_is_still_not_the_first_order_or_a_range():
     assert record['unread_numbers'] == []
     assert record['final_reading']['entry_kind'] == 'LADDER'
     assert [t['pct_observed'] for t in decision.data['targets']] == [True]*4
-    assert adapter.blockers(record, TEXT) == [('MULTI_ENTRY', 'entry')]
-    assert adapter.adapt(record,TEXT) is None
+    # Fully resolved weighted ladder (50/50, stop/targets consistent,
+    # stop-close and shares carried) is accepted as weighted entry --
+    # never flattened to the first order or a range: both legs and
+    # their weights are carried into the adapted reading.
+    assert adapter.blockers(record, TEXT) == []
+    adapted = adapter.adapt(record,TEXT)
+    assert adapted is not None
+    assert adapted['reading']['entry_levels'] == [
+        {'price': '8.1', 'weight_pct': '50'}, {'price': '7.7', 'weight_pct': '50'}]
     from capitalguard.application.services.historical_structured_review import source_review
     info = source_review(record, TEXT)
     assert info['entry_legs'] == [{'n':1,'price':'8.1','weight_pct':'50','cmp':True},
@@ -283,8 +300,18 @@ async def test_spaced_slash_clauses_bind_evidence_without_changing_replay(varian
         t = t.replace(' / Stoploss', ' / Targets - 8.9 - 9.4 (50% Each) / Stoploss')
     decision, record = await read(t, data)
     evidence = source_review(record, t)
-    assert set(adapter.blockers(record, t)) == {('MULTI_ENTRY', 'entry')} | extra
-    assert adapter.adapt(record, t) is None
+    # 40/60 weighted legs (sum 100, stop 7.2 < 7.7 < 8.1 < targets)
+    # resolve under the weighted-entry contract in every variant; only
+    # the variant's own defect (unbound/reversed shares, wrong stop
+    # close) still blocks, and exact adapts with both legs carried.
+    assert set(adapter.blockers(record, t)) == extra
+    if extra:
+        assert adapter.adapt(record, t) is None
+    else:
+        adapted = adapter.adapt(record, t)
+        assert adapted is not None
+        assert adapted['reading']['entry_levels'] == [
+            {'price': '8.1', 'weight_pct': '40'}, {'price': '7.7', 'weight_pct': '60'}]
     assert evidence['entry_legs'] == [{'n': 1, 'price': '8.1', 'weight_pct': '40', 'cmp': True},
                                     {'n': 2, 'price': '7.7', 'weight_pct': '60', 'cmp': False}]
     assert evidence['source_leverage'] == '7'
@@ -295,7 +322,7 @@ async def test_spaced_slash_clauses_bind_evidence_without_changing_replay(varian
         preview.update(review_only=True, review_structure=evidence, stop_close=decision.data['stop_close'])
         card = tsh.render_preview_card(preview)
         assert preview['leverage'] is None and preview['channel_info'] is None and preview['message_date'] is None
-        for marker in ('أوامر متعددة', 'الوزن 40%', 'الوزن 60%', 'وسم CMP', 'إغلاق شمعة 1H دون 7.2', '7x', 'الحصة المكتوبة لكل هدف: 50%', 'قناة المصدر'):
+        for marker in ('الدخول الموزون', '40%', '60%', 'وسم CMP', 'إغلاق شمعة 1H دون 7.2', '7x', 'الحصة المكتوبة لكل هدف: 50%', 'قناة المصدر'):
             assert marker in card
         assert '@test_evidence' not in card
         buttons = [b.callback_data for row in tsh.preview_keyboard(preview).inline_keyboard for b in row]
@@ -311,3 +338,31 @@ def test_spaced_slash_does_not_admit_a_single_entry_or_break_stop_frame():
     assert evidence['entry_legs'] == []
     assert evidence['stop_close_frames'] == ['1h']
     assert ('SHARES_NOT_CARRIED', 'targets') in evidence['issues']
+
+
+@pytest.mark.parametrize('text,reading_patch', [
+    # weights do not sum to 100
+    (TEXT.replace('Entry 2 - 7.7 (50%)', 'Entry 2 - 7.7 (40%)'), {}),
+    # a leg weight is missing
+    (TEXT.replace('Entry 2 - 7.7 (50%)', 'Entry 2 - 7.7'), {}),
+    # leg 2 beyond the stop (LONG stop 7.2): inconsistent plan
+    (TEXT.replace('Entry 2 - 7.7 (50%)', 'Entry 2 - 7.0 (50%)'), {}),
+    # leg 2 on the wrong side of leg 1 for LONG
+    (TEXT.replace('Entry 2 - 7.7 (50%)', 'Entry 2 - 8.5 (50%)'), {}),
+    # three legs: not the resolved two-leg weighted contract
+    (TEXT.replace('TP1 8.9', 'Entry 3 - 7.4 (0%)\nTP1 8.9'), {}),
+    # scalar reading entry is not leg 1
+    (TEXT, {'entry': '7.7'}),
+    # a target inside the entry/stop band: inconsistent with LONG legs
+    (TEXT, {'targets': [{'price': '8.0'}]}),
+])
+def test_unresolved_or_inconsistent_multi_entry_stays_multi_entry(text, reading_patch):
+    from capitalguard.application.services.historical_structured_review import source_review
+    reading = {'asset': 'LINKUSDT', 'side': 'LONG', 'entry': '8.1', 'entry_kind': 'LADDER',
+               'stop_loss': '7.2', 'stop_close': '1h',
+               'targets': [{'price': p, 'close_percent': 25, 'pct_observed': True}
+                           for p in ('8.9', '9.4', '9.8', '10.2')]}
+    reading.update(reading_patch)
+    review = source_review({'final_reading': reading}, text)
+    assert review['entry_levels'] == []
+    assert ('MULTI_ENTRY', 'entry') in review['issues']

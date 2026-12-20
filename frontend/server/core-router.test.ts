@@ -224,6 +224,64 @@ describe("Arabic refusal for an outdated analyst viewing scope", () => {
   });
 });
 
+describe("channel audit start owner restriction", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("shows the owner's declared Arabic reason instead of a generic error", async () => {
+    const reason = "تدقيق القناة مقيد حالياً بقرار المالك: صيانة مجدولة حتى الغد";
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      detail: { code: "SURFACE_RESTRICTED_BY_OWNER", surface: "channel_audit", message: reason },
+    }), { status: 403 })));
+    const context = coreContext();
+    const caller = appRouter.createCaller({ ...context, user: { ...context.user!, openId: "telegram:123456", role: "trader" } });
+    await expect(caller.capitalguard.channelAudit.start({ link: "https://t.me/example_channel" }))
+      .rejects.toMatchObject({ code: "FORBIDDEN", message: reason });
+  });
+
+  it("declares the same reason on status, history, forwards and comparison", async () => {
+    const reason = "تدقيق القناة مقيد حالياً بقرار المالك: صيانة مجدولة حتى الغد";
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      detail: { code: "SURFACE_RESTRICTED_BY_OWNER", surface: "channel_audit", message: reason },
+    }), { status: 403 })));
+    const context = coreContext();
+    const caller = appRouter.createCaller({ ...context,
+      res: { ...context.res, setHeader: vi.fn() } as TrpcContext["res"],
+      user: { ...context.user!, openId: "telegram:123456", role: "trader" } });
+    const audit = caller.capitalguard.channelAudit;
+    await expect(audit.publicStatus({ scopeKey: "telegram:123456" }))
+      .rejects.toMatchObject({ code: "FORBIDDEN", message: reason });
+    await expect(audit.publicHistory({ scopeKey: "telegram:123456" }))
+      .rejects.toMatchObject({ code: "FORBIDDEN", message: reason });
+    await expect(audit.forwardList({ scopeKey: "telegram:123456" }))
+      .rejects.toMatchObject({ code: "FORBIDDEN", message: reason });
+    await expect(audit.forwardStatus({ scopeKey: "telegram:123456", receiptId: 7 }))
+      .rejects.toMatchObject({ code: "FORBIDDEN", message: reason });
+    // Saved-comparison re-read: the bound path must not mask the
+    // restriction behind its generic re-read failure.
+    await expect(audit.publicStatus({ scopeKey: "telegram:123456", auditId: 7, compareSaved: true }))
+      .rejects.toMatchObject({ code: "FORBIDDEN", message: reason });
+    await expect(audit.publicStatus({ scopeKey: "telegram:123456", auditId: 7, comparisonEvidence: true }))
+      .rejects.toMatchObject({ code: "FORBIDDEN", message: reason });
+  });
+
+  it("declares the reason on historical intake reads and personal reads", async () => {
+    const reason = "الاستقبال التاريخي مقيد حالياً بقرار المالك: مراجعة داخلية";
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      detail: { code: "SURFACE_RESTRICTED_BY_OWNER", surface: "historical_intake", message: reason },
+    }), { status: 403 })));
+    const context = coreContext();
+    const caller = appRouter.createCaller({ ...context,
+      res: { ...context.res, setHeader: vi.fn() } as TrpcContext["res"],
+      user: { ...context.user!, openId: "telegram:123456", role: "trader" } });
+    await expect(caller.capitalguard.historicalIntakeList())
+      .rejects.toMatchObject({ code: "FORBIDDEN", message: reason });
+    await expect(caller.capitalguard.historicalBatches())
+      .rejects.toMatchObject({ code: "FORBIDDEN", message: reason });
+    await expect(caller.capitalguard.privateLedgerSummary())
+      .rejects.toMatchObject({ code: "FORBIDDEN", message: reason });
+  });
+});
+
 describe("public audit status profile casing", () => {
   afterEach(() => vi.unstubAllGlobals());
   it("preserves an exact mixed-case stored public profile and item links in the authenticated read", async () => {

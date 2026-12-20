@@ -18,7 +18,7 @@ describe("one workspace navigation", () => {
     ["admin", false, ["مراكزي", "تدقيق قناة", "محللون", "مخاطر", "إدارة"]],
     ["analyst", true, ["مراكزي", "إنشاء توصية", "تدقيق قناة", "محللون", "مخاطر"]],
     ["analyst", false, ["مراكزي", "تدقيق قناة", "محللون", "مخاطر"]],
-    ["trader", false, ["مراكزي", "محللون", "مخاطر"]],
+    ["trader", false, ["مراكزي", "تدقيق قناة", "محللون", "مخاطر"]],
   ] as const)("renders role %s, composer capability %s", (role, capability, labels) => {
     state.role = role;
     state.canCreateRecommendation = capability;

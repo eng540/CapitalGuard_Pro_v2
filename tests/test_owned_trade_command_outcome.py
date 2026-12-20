@@ -126,8 +126,8 @@ def test_route_uses_post_body_with_existing_service_permission_and_personal_read
     missing = client.post(path, headers=headers, json=body)
     assert missing.status_code == 404 and missing.headers['cache-control'] == 'private, no-store'
     monkeypatch.setattr(webapp.settings, 'WEB_PERSONAL_READS_ENABLED', False)
-    paused = client.post(path, headers=headers, json=body)
-    assert paused.status_code == 503 and paused.json()['detail']['code'] == 'WEB_PERSONAL_READS_PAUSED'
+    # Legacy env flag no longer gates; persisted owner policy (open) decides.
+    assert client.post(path, headers=headers, json=body).status_code == 404
 
 
 @pytest.mark.asyncio

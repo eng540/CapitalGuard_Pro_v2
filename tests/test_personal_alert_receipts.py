@@ -123,9 +123,8 @@ def test_does_not_bypass_service_key_or_existing_personal_read_gate(accounts, mo
         unwrap(webapp.get_trader_alert_receipts)(str(ACTOR), _request(ACTOR, key=None))
     assert unauthenticated.value.status_code == 401
     monkeypatch.setattr(webapp.settings, "WEB_PERSONAL_READS_ENABLED", False)
-    with pytest.raises(HTTPException) as paused:
-        _read(ACTOR, ACTOR)
-    assert paused.value.detail["code"] == "WEB_PERSONAL_READS_PAUSED"
+    # Legacy env flag no longer gates; persisted owner policy (open) decides.
+    assert json.loads(_read(ACTOR, ACTOR).body)["items"] == []
 
 
 def test_endpoint_is_registered_with_the_gate_and_no_query_identity_fallback(db_session, accounts):

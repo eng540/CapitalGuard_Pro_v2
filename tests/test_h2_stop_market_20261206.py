@@ -283,7 +283,19 @@ def test_webapp_portfolio_uses_activation_price(monkeypatch):
     from unittest.mock import AsyncMock
     webapp = webapp_mod()
     monkeypatch.setattr(webapp, "validate_telegram_data", lambda data, token: {"id": 1})
-    monkeypatch.setattr(webapp, "session_scope", lambda: contextlib.nullcontext(object()))
+
+    class _OpenPolicySession:
+        """Database session as the owner-controls gate reads it: no
+        persisted restriction row, so web personal reads are open."""
+
+        def get(self, model, key, populate_existing=False):
+            return None
+
+        def rollback(self):
+            pass
+
+    monkeypatch.setattr(webapp, "session_scope",
+                        lambda: contextlib.nullcontext(_OpenPolicySession()))
     monkeypatch.setattr(webapp, "_require_workspace_actor", lambda *_: object())
     trade = _rec = None
     class TS:
@@ -302,6 +314,19 @@ def test_webapp_portfolio_uses_activation_price(monkeypatch):
     out2 = asyncio.run(webapp.get_user_portfolio("x", _req({"trade_service": TS2(), "price_service": PS()})))
     item2 = out2["portfolio"]["items"][0]
     assert item2["pnl_live"] == pytest.approx(1.0) and item2["entry"] == 100.0
+    # An unreadable owner policy still refuses declared (503), never a
+    # guessed open: the price check above must not weaken the gate.
+    class _BrokenPolicySession(_OpenPolicySession):
+        def get(self, model, key, populate_existing=False):
+            raise RuntimeError("connection lost")
+
+    monkeypatch.setattr(webapp, "session_scope",
+                        lambda: contextlib.nullcontext(_BrokenPolicySession()))
+    with pytest.raises(webapp.HTTPException) as refused:
+        asyncio.run(webapp.get_user_portfolio(
+            "x", _req({"trade_service": TS(), "price_service": PS()})))
+    assert refused.value.status_code == 503
+    assert refused.value.detail["code"] == "OWNER_CONTROL_UNAVAILABLE"
 
 
 def test_webapp_signal_details_uses_activation_price(monkeypatch):

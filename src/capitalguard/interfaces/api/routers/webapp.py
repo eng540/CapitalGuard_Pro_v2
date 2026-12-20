@@ -51,7 +51,7 @@ from capitalguard.infrastructure.db.plan_projection import (
     is_scalar_recommendation_projection, owned_personal_scalar_user_trade, scalar_recommendation_projection, scalar_user_trade_projection,
 )
 from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX, is_native_spot_paper_revision
-from capitalguard.application.services.channel_audit_scope import channel_audit_enabled
+from capitalguard.application.services import owner_controls
 from capitalguard.application.services.historical_reputation_service import HistoricalReputationService
 from capitalguard.application.services.historical_signal_query_service import HistoricalSignalQueryService
 from capitalguard.application.services.historical_web_intake_identity import is_historical_web_intake_key
@@ -374,6 +374,54 @@ def assign_web_analyst(command: AnalystRoleAssignment, request: Request):
         raise HTTPException(status_code=403, detail=str(exc)) from None
 
 
+class OwnerControlChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    actor_telegram_id: int = Field(gt=0, le=2**53 - 1, strict=True)
+    surface: str = Field(min_length=1, max_length=64)
+    state: str = Field(pattern="^(open|restricted|paused)$")
+    reason: str = Field(default="", max_length=500)
+
+
+def _require_owner(session, telegram_id: int):
+    user = UserRepository(session).find_by_telegram_id(telegram_id)
+    if _workspace_role(user, telegram_id) != "admin":
+        raise HTTPException(status_code=403, detail="Owner role required")
+    return user
+
+
+def _owner_control_unavailable(exc) -> HTTPException:
+    return HTTPException(status_code=503, detail={
+        "code": exc.code, "message": exc.message})
+
+
+@router.get("/admin/owner-controls")
+@workspace_db_read
+def read_owner_controls(actor_telegram_id: int, request: Request):
+    require_core_service_key(request.headers.get("authorization"))
+    with session_scope() as session:
+        _require_owner(session, actor_telegram_id)
+        try:
+            return {"ok": True, "controls": owner_controls.list_controls(session)}
+        except owner_controls.OwnerControlUnavailable as exc:
+            raise _owner_control_unavailable(exc) from None
+
+
+@router.post("/admin/owner-controls")
+@workspace_db_command
+def change_owner_control(command: OwnerControlChange, request: Request):
+    require_core_service_key(request.headers.get("authorization"))
+    with session_scope() as session:
+        _require_owner(session, command.actor_telegram_id)
+        try:
+            control = owner_controls.set_control(
+                session, command.surface, command.state, command.reason, command.actor_telegram_id)
+        except owner_controls.OwnerControlUnavailable as exc:
+            raise _owner_control_unavailable(exc) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        return {"ok": True, "control": control}
+
+
 def _workspace_role(user, telegram_id: int) -> str:
     if user is None or not user.is_active:
         return "user"  # Existing Web identity tier: login only, no workspace.
@@ -382,11 +430,32 @@ def _workspace_role(user, telegram_id: int) -> str:
     return "analyst" if user.user_type == UserType.ANALYST else "trader"
 
 
-def _require_workspace_actor(session, telegram_id: int, *, audit: bool = False):
+def _require_workspace_actor(session, telegram_id: int, *, audit: bool = False, surface: str | None = None):
+    """Authenticated workspace actor; identity/isolation unchanged.
+
+    ``surface`` (or legacy ``audit=True`` = channel audit) checks the owner
+    control for that surface: open to every workspace role by default, or
+    restricted by the owner from the admin panel with a declared reason.
+    """
     user = UserRepository(session).find_by_telegram_id(telegram_id)
     role = _workspace_role(user, telegram_id)
-    if role == "user" or (audit and role not in ("admin", "analyst")):
+    if role == "user":
         raise HTTPException(status_code=403, detail="Workspace role required")
+    key = surface or ("channel_audit" if audit else None)
+    if key:
+        try:
+            control = owner_controls.effective(key, session)
+        except owner_controls.OwnerControlUnavailable as exc:
+            raise HTTPException(status_code=503, detail={
+                "code": exc.code, "surface": key,
+                "message": exc.message}) from None
+        allowed = control["state"] == owner_controls.OPEN or (
+            control["state"] == owner_controls.RESTRICTED
+            and role in control["restricted_roles"])
+        if not allowed:
+            raise HTTPException(status_code=403, detail={
+                "code": "SURFACE_RESTRICTED_BY_OWNER", "surface": key,
+                "message": f"{control['label']} مقيد حالياً بقرار المالك: {control['reason']}"})
     return user
 
 
@@ -922,14 +991,43 @@ async def create_trade_webapp(
     return await confirm_recommendation_webapp(payload, request)
 
 
-def require_web_personal_reads() -> None:
-    if not settings.WEB_PERSONAL_READS_ENABLED:
+def require_web_personal_reads(session, telegram_id: int) -> None:
+    """Personal-reads gate, decided from the persisted owner policy.
+
+    Open by default (owner decision 2026-12-20). A restriction pauses
+    personal reads for everyone except the owner (the surface's declared
+    restricted role); a global pause pauses the owner too. The decision
+    is read from the database in ``session`` on every request -- never
+    from process memory -- and WEB_PERSONAL_READS_ENABLED no longer
+    blocks silently.
+    """
+    try:
+        control = owner_controls.effective("web_personal_reads", session)
+    except owner_controls.OwnerControlUnavailable as exc:
         raise HTTPException(
             status_code=503,
-            detail={"code": "WEB_PERSONAL_READS_PAUSED",
-                    "message": "عرض بيانات الحساب الخاصة متوقف مؤقتاً للتحقق من الهوية."},
+            detail={"code": exc.code, "surface": "web_personal_reads",
+                    "message": exc.message},
             headers={"Cache-Control": "private, no-store"},
-        )
+        ) from None
+    if control["state"] == owner_controls.OPEN:
+        return
+    role = _workspace_role(UserRepository(session).find_by_telegram_id(telegram_id), telegram_id)
+    if control["state"] == owner_controls.RESTRICTED and role in control["restricted_roles"]:
+        return  # Declared owner exception.
+    raise HTTPException(
+        status_code=503,
+        detail={"code": "WEB_PERSONAL_READS_PAUSED",
+                "message": f"عرض بيانات الحساب الخاصة مقيد حالياً بقرار المالك: {control['reason']}"},
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
+def require_web_personal_reads_for_actor(telegram_id: int) -> None:
+    """Gate for endpoints without an open session yet; still one fresh
+    database decision per request, in its own read session."""
+    with independent_read_session() as session:
+        require_web_personal_reads(session, telegram_id)
 
 
 @router.get("/portfolio")
@@ -939,7 +1037,6 @@ async def read_legacy_portfolio(request: Request, initData: str | None = None):
 
 
 async def get_user_portfolio(initData: str | None, request: Request):
-    require_web_personal_reads()
     try:
         if not initData or len(initData) > 10_000:
             return {"ok": False, "error": "Unable to load this data now"}
@@ -953,6 +1050,7 @@ async def get_user_portfolio(initData: str | None, request: Request):
 
         def load_positions():
             with session_scope() as session:
+                require_web_personal_reads(session, telegram_id)
                 _require_workspace_actor(session, telegram_id)
                 return trade_service.get_open_positions_for_user(session, str(telegram_id), scalar_web_only=True)
 
@@ -989,6 +1087,8 @@ async def get_user_portfolio(initData: str | None, request: Request):
                 "targets": targets_ui
             })
         return {"ok": True, "portfolio": {"items": out_items}}
+    except HTTPException:
+        raise
     except Exception as e:
         log.error("Portfolio Error (%s)", type(e).__name__)
         return {"ok": False, "error": "Unable to load this data now"}
@@ -1001,7 +1101,6 @@ async def get_trader_read_model(telegram_id: int, request: Request):
     The actual service authorization is evaluated explicitly to keep the endpoint
     inaccessible from browsers while allowing Web to keep its own session model.
     """
-    require_web_personal_reads()
     require_core_service_key(request.headers.get("authorization"))
     trade_service = request.app.state.services.get("trade_service") if request.app.state.services else None
     price_service = request.app.state.services.get("price_service") if request.app.state.services else None
@@ -1011,6 +1110,7 @@ async def get_trader_read_model(telegram_id: int, request: Request):
 
     def read_snapshot():
         with session_scope() as session:
+            require_web_personal_reads(session, telegram_id)
             user = _require_workspace_actor(session, telegram_id)
             positions = trade_service.get_open_positions_for_user(session, str(telegram_id), scalar_web_only=True)
             performance = performance_service.get_trader_performance_report(session, user.id)
@@ -1051,9 +1151,9 @@ async def get_trader_read_model(telegram_id: int, request: Request):
 @router.get("/read-models/trader/{telegram_id}/recommendations")
 @workspace_db_read
 def get_trader_recommendation_read_model(telegram_id: int, request: Request):
-    require_web_personal_reads()
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
+        require_web_personal_reads(session, telegram_id)
         user = _require_workspace_actor(session, telegram_id)
         trades = session.execute(
             select(UserTrade).where(UserTrade.user_id == user.id, UserTrade.is_personal, scalar_user_trade_projection()).order_by(UserTrade.created_at.desc(), UserTrade.id.desc()).limit(100)
@@ -1070,7 +1170,6 @@ def get_trader_recommendation_read_model(telegram_id: int, request: Request):
 @workspace_db_read
 def get_trader_alert_receipts(telegram_id: str, request: Request):
     """The trusted Web adapter binds its signed actor independently of the path."""
-    require_web_personal_reads()
     require_core_service_key(request.headers.get("authorization"))
     private = {"Cache-Control": "private, no-store"}
     refusal = HTTPException(status_code=403, headers=private, detail={
@@ -1086,6 +1185,7 @@ def get_trader_alert_receipts(telegram_id: str, request: Request):
             session.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY'))
             # This is an on-demand workspace projection, not a new Outbox polling lane.
             session.execute(text("SET LOCAL statement_timeout = '2s'"))
+        require_web_personal_reads(session, int(telegram_id))
         try:
             actor = _require_workspace_actor(session, int(telegram_id))
         except HTTPException as exc:
@@ -1099,7 +1199,6 @@ def get_trader_alert_receipts(telegram_id: str, request: Request):
 @workspace_db_read
 def get_closed_results_archive(telegram_id: str, request: Request):
     """One read, no browser-supplied subject and no cross-account access."""
-    require_web_personal_reads()
     require_core_service_key(request.headers.get("authorization"))
     private = {"Cache-Control": "private, no-store"}
     refusal = HTTPException(status_code=403, headers=private, detail={
@@ -1118,6 +1217,7 @@ def get_closed_results_archive(telegram_id: str, request: Request):
         if session.get_bind().dialect.name == 'postgresql':
             session.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY'))
             session.execute(text("SET LOCAL statement_timeout = '2s'"))
+        require_web_personal_reads(session, int(telegram_id))
         try:
             actor = _require_workspace_actor(session, int(telegram_id))
         except HTTPException as exc:
@@ -1194,6 +1294,7 @@ def _read_owned_paper_proof(telegram_id, public_ref, request):
         analyst = UserRepository(session).find_by_telegram_id(telegram_id)
         if not analyst or not analyst.is_active or analyst.user_type.value != 'ANALYST':
             raise not_found
+        require_web_personal_reads(session, telegram_id)
         rec = session.execute(select(Recommendation).where(
             Recommendation.analyst_id == analyst.id, Recommendation.public_ref == public_ref,
             Recommendation.asset == 'BTCUSDT', Recommendation.market == 'Spot',
@@ -1227,7 +1328,6 @@ def _read_owned_paper_proof(telegram_id, public_ref, request):
 @workspace_db_read
 def read_owned_user_trade_command_outcome(telegram_id: int, body: UserTradeOutcomeRequest, request: Request):
     """Authenticated read-only recovery; the attempt key is never put in a URL."""
-    require_web_personal_reads()
     require_core_service_key(request.headers.get("authorization"))
     private = {"Cache-Control": "private, no-store"}
     if body.actor_telegram_id != telegram_id:
@@ -1236,6 +1336,7 @@ def read_owned_user_trade_command_outcome(telegram_id: int, body: UserTradeOutco
         if session.get_bind().dialect.name == 'postgresql':
             session.execute(text("SET TRANSACTION READ ONLY"))
             session.execute(text("SET LOCAL statement_timeout = '2s'"))
+        require_web_personal_reads(session, telegram_id)
         actor = _require_workspace_actor(session, telegram_id)
         trade = _find_owned_user_trade_by_public_ref(session, actor.id, body.public_ref.strip())
         if trade is None:
@@ -1255,7 +1356,6 @@ def get_owned_trader_recommendation_detail(
     The Web service derives telegram_id from its signed session; Core enforces the
     server key and row ownership before returning the detail.
     """
-    require_web_personal_reads()
     require_core_service_key(request.headers.get("authorization"))
     normalized_ref = public_ref.strip()
     if not normalized_ref or len(normalized_ref) > 80:
@@ -1264,6 +1364,7 @@ def get_owned_trader_recommendation_detail(
         return JSONResponse(_read_owned_paper_proof(telegram_id, normalized_ref, request),
                             headers={'Cache-Control': 'no-store'})
     with session_scope() as session:
+        require_web_personal_reads(session, telegram_id)
         user = _require_workspace_actor(session, telegram_id)
         trade = _find_owned_user_trade_by_public_ref(session, user.id, normalized_ref)
         if not trade:
@@ -1286,21 +1387,24 @@ def get_owned_trader_recommendation_detail(
 @router.get("/read-models/trader/{telegram_id}/historical")
 @workspace_db_read
 def get_trader_historical_read_model(telegram_id: int, request: Request):
-    require_web_personal_reads()
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
-        user = _require_workspace_actor(session, telegram_id, audit=True)
+        require_web_personal_reads(session, telegram_id)
+        # Own records only (scoped to this actor); the audit flag below
+        # reports the owner control state for the audit entry surface.
+        user = _require_workspace_actor(session, telegram_id)
         records = HistoricalSignalQueryService().search(session, trader_user_id=user.id, limit=100)
         return {"ok": True, "as_of": datetime.utcnow().isoformat() + "Z", "items": [_serialize_historical_signal_read_model(signal) for signal in records],
-                "channel_audit_enabled": channel_audit_enabled()}
+                "channel_audit_enabled": owner_controls.role_allowed(
+                    "channel_audit", _workspace_role(user, telegram_id), session)}
 
 
 @router.get("/read-models/private-ledger-summary")
 @workspace_db_read
 def private_ledger_summary(actor_telegram_id: int, request: Request):
     """The authenticated Web adapter supplies its verified actor, never a requested subject."""
-    require_web_personal_reads()
     require_core_service_key(request.headers.get("authorization"))
+    require_web_personal_reads_for_actor(actor_telegram_id)
     from capitalguard.application.services.private_ledger_export import ExportNotAvailable, read_private_ledger_snapshot
 
     try:
@@ -1461,9 +1565,9 @@ async def authorized_analyst_proof(code: str, ref: str, request: Request, actor_
 @workspace_db_read
 def get_analyst_dashboard_read_model(telegram_id: int, request: Request):
     """Return an analyst-owned, read-only dashboard using the canonical discovery metrics."""
-    require_web_personal_reads()
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
+        require_web_personal_reads(session, telegram_id)
         analyst = UserRepository(session).find_by_telegram_id(telegram_id)
         if not analyst or not analyst.is_active or analyst.user_type != UserType.ANALYST:
             raise HTTPException(status_code=403, detail="Analyst role required")
@@ -1502,9 +1606,9 @@ def get_analyst_dashboard_read_model(telegram_id: int, request: Request):
 @router.get("/channel-following")
 @workspace_db_read
 def read_channel_following(actor_telegram_id: int, request: Request, after_id: int = 0):
-    require_web_personal_reads()
     require_core_service_key(request.headers.get("authorization"))
     with independent_read_session() as session:
+        require_web_personal_reads(session, actor_telegram_id)
         user = _require_workspace_actor(session, actor_telegram_id)
         return {"ok": True, **list_channel_following(session, user.id, after_id=max(0, after_id))}
 
@@ -1616,7 +1720,7 @@ def create_historical_web_intake(command: HistoricalWebIntakeCommand, request: R
         ))
     try:
         with session_scope() as session:
-            user = _require_workspace_actor(session, command.actor_telegram_id, audit=True)
+            user = _require_workspace_actor(session, command.actor_telegram_id, surface="historical_intake")
             return HistoricalWebIntakeService().create_batch_once(
                 session, actor_id=user.id, operation_key=key,
                 payload=command.model_dump(mode="json", exclude={"actor_telegram_id", "idempotency_key"}),
@@ -1628,7 +1732,6 @@ def create_historical_web_intake(command: HistoricalWebIntakeCommand, request: R
 @router.post("/historical/intake/outcome")
 async def read_historical_intake_outcome(body: HistoricalIntakeOutcomeRequest, request: Request):
     """Authenticated read-only recovery. Keep the opaque attempt key out of URLs."""
-    require_web_personal_reads()
     require_core_service_key(request.headers.get("authorization"))
 
     def read():
@@ -1636,7 +1739,8 @@ async def read_historical_intake_outcome(body: HistoricalIntakeOutcomeRequest, r
             if session.get_bind().dialect.name == "postgresql":
                 session.execute(text("SET LOCAL statement_timeout = 2000"))
                 session.execute(text("SET LOCAL lock_timeout = 500"))
-            user = _require_workspace_actor(session, body.actor_telegram_id, audit=True)
+            require_web_personal_reads(session, body.actor_telegram_id)
+            user = _require_workspace_actor(session, body.actor_telegram_id, surface="historical_intake")
             return HistoricalWebIntakeService().read_intake_outcome(session, actor_id=user.id, operation_key=body.operation_key)
 
     try:
@@ -1650,10 +1754,10 @@ async def read_historical_intake_outcome(body: HistoricalIntakeOutcomeRequest, r
 @router.get("/historical/intake")
 @workspace_db_read
 def list_historical_web_intake(actor_telegram_id: int, request: Request, limit: int = 25):
-    require_web_personal_reads()
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
-        user = _require_workspace_actor(session, actor_telegram_id, audit=True)
+        require_web_personal_reads(session, actor_telegram_id)
+        user = _require_workspace_actor(session, actor_telegram_id, surface="historical_intake")
         try:
             return HistoricalWebIntakeService().list_batches(
                 session,
@@ -1667,10 +1771,10 @@ def list_historical_web_intake(actor_telegram_id: int, request: Request, limit: 
 @router.get("/historical/intake/{batch_id}/report")
 @workspace_db_read
 def get_historical_web_intake_report(batch_id: int, actor_telegram_id: int, request: Request):
-    require_web_personal_reads()
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
-        user = _require_workspace_actor(session, actor_telegram_id, audit=True)
+        require_web_personal_reads(session, actor_telegram_id)
+        user = _require_workspace_actor(session, actor_telegram_id, surface="historical_intake")
         try:
             return HistoricalWebIntakeService().batch_report(
                 session,
@@ -1689,7 +1793,7 @@ def correct_historical_web_intake_item(batch_id: int, item_id: int, command: His
     if item_id != command.item_id or len(command.idempotency_key.strip()) < 16:
         raise HTTPException(status_code=422, detail="Invalid historical correction command")
     with session_scope() as session:
-        user = _require_workspace_actor(session, command.actor_telegram_id, audit=True)
+        user = _require_workspace_actor(session, command.actor_telegram_id, surface="historical_intake")
         try:
             return HistoricalWebIntakeService().correct_item(
                 session,
@@ -1709,10 +1813,10 @@ def correct_historical_web_intake_item(batch_id: int, item_id: int, command: His
 @router.get("/historical/intake/{batch_id}")
 @workspace_db_read
 def get_historical_web_intake(batch_id: int, actor_telegram_id: int, request: Request):
-    require_web_personal_reads()
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
-        user = _require_workspace_actor(session, actor_telegram_id, audit=True)
+        require_web_personal_reads(session, actor_telegram_id)
+        user = _require_workspace_actor(session, actor_telegram_id, surface="historical_intake")
         try:
             return HistoricalWebIntakeService().get_batch(
                 session,
@@ -2094,16 +2198,18 @@ def get_historical_trust_readiness(actor_telegram_id: int, request: Request, ana
 @workspace_db_read
 def get_user_performance(initData: str, request: Request):
     """Return Activated-only closed-trade performance for the authenticated user."""
-    require_web_personal_reads()
     try:
         user_data = validate_telegram_data(initData, settings.TELEGRAM_BOT_TOKEN)
         service = request.app.state.services.get("performance_service")
         if not service:
             return {"ok": False, "error": "Performance service unavailable"}
         with session_scope() as session:
+            require_web_personal_reads(session, user_data["id"])
             user = _require_workspace_actor(session, user_data["id"])
             report = service.get_trader_performance_report(session, user.id)
             return {"ok": "error" not in report, "report": report}
+    except HTTPException:
+        raise
     except Exception as e:
         log.error("Performance Error (%s)", type(e).__name__)
         return {"ok": False, "error": "Unable to load this data now"}
@@ -2113,16 +2219,18 @@ def get_user_performance(initData: str, request: Request):
 @workspace_db_read
 def get_user_funnel(initData: str, request: Request):
     """Return lifecycle conversion metrics for the authenticated user."""
-    require_web_personal_reads()
     try:
         user_data = validate_telegram_data(initData, settings.TELEGRAM_BOT_TOKEN)
         service = request.app.state.services.get("performance_service")
         if not service:
             return {"ok": False, "error": "Performance service unavailable"}
         with session_scope() as session:
+            require_web_personal_reads(session, user_data["id"])
             user = _require_workspace_actor(session, user_data["id"])
             metrics = service.get_trader_funnel_metrics(session, user.id)
             return {"ok": "error" not in metrics, "metrics": metrics}
+    except HTTPException:
+        raise
     except Exception as e:
         log.error("Funnel Error (%s)", type(e).__name__)
         return {"ok": False, "error": "Unable to load this data now"}
@@ -2286,7 +2394,6 @@ async def update_owned_pending_user_trade_entry(
 @router.get("/signal/{rec_id}")
 async def read_owned_legacy_signal_details(rec_id: int, request: Request, actor_telegram_id: int | None = None):
     """A legacy numeric reference is not an access grant."""
-    require_web_personal_reads()
     if actor_telegram_id is not None:
         require_core_service_key(request.headers.get("authorization"))
         actor = actor_telegram_id
@@ -2315,6 +2422,8 @@ async def get_signal_details(rec_id: int, request: Request, *, actor_telegram_id
 
         def load_recommendation():
             with session_scope() as session:
+                if actor_telegram_id is not None:
+                    require_web_personal_reads(session, actor_telegram_id)
                 user = _require_workspace_actor(session, actor_telegram_id) if actor_telegram_id is not None else None
                 rec_orm = lifecycle.repo.get(session, rec_id)
                 if (not rec_orm or (user is not None and rec_orm.analyst_id != user.id)

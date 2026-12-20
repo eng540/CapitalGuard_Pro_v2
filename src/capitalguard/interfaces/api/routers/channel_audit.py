@@ -4,7 +4,7 @@ from __future__ import annotations
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from capitalguard.application.services.channel_audit_scope import PublicChannelSource, channel_audit_enabled
+from capitalguard.application.services.channel_audit_scope import PublicChannelSource
 from capitalguard.application.services.channel_audit_service import (
     ChannelAuditBusy, ChannelAuditNotFound, execute_public_audit, list_owned_audit_forwards,
     list_owned_public_audits, public_audit_status, read_owned_forward_audit, reserve_public_audit,
@@ -34,8 +34,8 @@ class AuditStart(BaseModel):
 def _authenticate(request: Request, response: Response):
     require_core_service_key(request.headers.get("authorization"))
     response.headers["Cache-Control"] = "no-store"
-    if not channel_audit_enabled():
-        raise HTTPException(503, detail="CHANNEL_AUDIT_DISABLED")
+    # Open to every workspace role by default; an owner restriction is
+    # enforced (with its declared reason) in _require_workspace_actor.
 
 
 @router.post("/public", status_code=202)
@@ -62,9 +62,9 @@ def start_public(command: AuditStart, request: Request, response: Response, back
 @router.get("/public")
 def read_public(actor_telegram_id: int, request: Request, response: Response, audit_id: int | None = None):
     _authenticate(request, response)
-    require_web_personal_reads()
     try:
         with independent_read_session() as session:
+            require_web_personal_reads(session, actor_telegram_id)
             actor = _require_workspace_actor(session, actor_telegram_id, audit=True)
             return {"audit": public_audit_status(session, actor_id=actor.id, audit_id=audit_id)}
     except ChannelAuditNotFound as exc:
@@ -75,8 +75,8 @@ def read_public(actor_telegram_id: int, request: Request, response: Response, au
 def read_public_history(actor_telegram_id: int, request: Request, response: Response,
                         before_id: int | None = Query(default=None, gt=0, le=2_147_483_647)):
     _authenticate(request, response)
-    require_web_personal_reads()
     with independent_read_session() as session:
+        require_web_personal_reads(session, actor_telegram_id)
         actor = _require_workspace_actor(session, actor_telegram_id, audit=True)
         return list_owned_public_audits(session, actor_id=actor.id, before_id=before_id)
 
@@ -84,9 +84,9 @@ def read_public_history(actor_telegram_id: int, request: Request, response: Resp
 @router.get("/forward")
 def read_forwards(actor_telegram_id: int, request: Request, response: Response, receipt_id: int | None = None):
     _authenticate(request, response)
-    require_web_personal_reads()
     try:
         with independent_read_session() as session:
+            require_web_personal_reads(session, actor_telegram_id)
             actor = _require_workspace_actor(session, actor_telegram_id, audit=True)
             if receipt_id is None:
                 return {"forwards": list_owned_audit_forwards(session, actor_id=actor.id)}

@@ -573,7 +573,7 @@ def test_unnumbered_claim_needs_proven_fill_and_closed_hit_candle(monkeypatch):
 def test_reconciliation_never_writes_pending_receipt(monkeypatch):
     from types import SimpleNamespace
     batch = SimpleNamespace(id=5, metadata_json={"channel_audit": {"phase": "PROCESSING"}})
-    monkeypatch.setattr(audit, "channel_audit_enabled", lambda: False)
+    monkeypatch.setattr(audit, "channel_audit_globally_paused", lambda session: True)
     monkeypatch.setattr(audit, "_lock_public_audit_capacity", lambda session: None)
     monkeypatch.setattr(audit, "inspect_public_audit_reconciliation",
                         lambda session, *, batch_id, lock=False: (batch, {

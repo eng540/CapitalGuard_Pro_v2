@@ -131,9 +131,11 @@ def blockers(record: Any, raw_text: Optional[str] = None) -> list:
     for reason in record.get("unresolved_reasons") or []:
         if reason not in ALLOCATION_ONLY and not (reason == "AI_LOCAL_CONFLICT" and record.get("conflicts")):
             out.append(("UNRESOLVED", str(reason)))
+    from capitalguard.application.services.historical_structured_review import source_review as _source_review
+    _resolved_levels = _source_review(record, raw_text or "")["entry_levels"]
     _legs = entry_leg_numbers(record, raw_text)
     for _n in record.get("unread_numbers") or []:
-        if str(_n) in _legs:   # D28/59-owner: only a possible further entry leg blocks; other unread numbers are shown as information (assumption_lines)
+        if str(_n) in _legs and not _resolved_levels:   # D28/59-owner: only a possible further entry leg blocks; other unread numbers are shown as information (assumption_lines)
             out.append(("MULTI_ENTRY", "entry"))
         elif str(_n).endswith("."):
             out.append(("UNREAD", "reading"))   # a price cut off at its decimal point holds no value: still named for review
@@ -277,6 +279,8 @@ def adapt(record: Any, raw_text: Optional[str], leverage: Optional[str] = None, 
         provisional = True
         extra_reasons.append(REASON_AR["SHARES_NOT_CARRIED"])
     reading = record["final_reading"]
+    from capitalguard.application.services.historical_structured_review import source_review as _sr
+    _entry_levels = _sr(record, raw_text or "")["entry_levels"]
     prices = [_plain(t.get("price")) for t in reading["targets"] if isinstance(t, dict)]
     side_field = ((record.get("contract") or {}).get("fields") or {}).get("side") or {}
     side_stated = bool((side_field.get("source") or {}).get("span"))  # a written word; a geometry-proven side is PRICE_ORDER
@@ -299,6 +303,7 @@ def adapt(record: Any, raw_text: Optional[str], leverage: Optional[str] = None, 
             "target_levels": [{"price": p, "price_to": None, "pct": (stated_shares[i] if stated_shares else None)} for i, p in enumerate(prices)],
             "market": stated_market(raw_text),
             "entry_high": _plain(reading.get("entry_high")) if reading.get("entry_high") not in (None, "") else None,
+            **({"entry_levels": _entry_levels} if _entry_levels else {}),
             "leverage": leverage,
             **_verified_stop_close(reading, raw_text),
         },
@@ -363,6 +368,7 @@ def authoritative_record(record: dict, raw_text: str) -> Optional[dict]:
             "reading": {"asset": original.get("asset"), "side": original.get("side"), "entry": _plain(original.get("entry")),
                         "stop_loss": _plain(original.get("stop_loss")), "targets": prices, "target_levels": levels,
                         "market": market, "entry_high": _plain(original.get("entry_high")),
+                        **({"entry_levels": structure["entry_levels"]} if structure.get("entry_levels") else {}),
                         "leverage": original.get("leverage"), "stop_close": original.get("stop_close")}}
 
 def review_reason_lines(record: Any, raw_text: Optional[str] = None) -> list:

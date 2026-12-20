@@ -250,6 +250,8 @@ def projection_from_record(record: dict, base: dict, default_market: Optional[st
                  "stop_loss": r.get("stop_loss"), "targets": list(r.get("targets") or []), "leverage": r.get("leverage")}
     if r.get("entry_high"):
         canonical["entry_high"] = r["entry_high"]
+    if r.get("entry_levels"):
+        canonical["entry_levels"] = r["entry_levels"]
     if r.get("stop_close"):
         canonical["stop_close"] = r["stop_close"]
     missing = [k for k in _REQUIRED if not canonical.get(k)]

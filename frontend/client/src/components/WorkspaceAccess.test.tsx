@@ -16,7 +16,7 @@ describe("governance destinations and direct links", () => {
     ["admin", false, ["positions", "audit", "analysts", "risk", "operations"]],
     ["analyst", true, ["positions", "create", "audit", "analysts", "risk"]],
     ["analyst", false, ["positions", "audit", "analysts", "risk"]],
-    ["trader", false, ["positions", "analysts", "risk"]],
+    ["trader", false, ["positions", "audit", "analysts", "risk"]],
     ["user", false, []],
     ["unknown", true, []],
     [null, false, []],

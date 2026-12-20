@@ -340,6 +340,19 @@ async def on_startup():
     except Exception as e:
         raise RuntimeError("Could not connect to Redis; refusing to start.") from e
 
+    # Version/schema compatibility: refuse to serve an incompatible
+    # pair (downgraded schema, or schema newer than this binary after
+    # an official rollback) with a declared Arabic reason, before any
+    # surface can be served without the owner restrictions.
+    from capitalguard.application.services import owner_controls as _owner_controls
+    from capitalguard.infrastructure.db.uow import session_scope as _compat_session_scope
+    try:
+        with _compat_session_scope() as _compat_session:
+            _owner_controls.check_schema_compatibility(_compat_session)
+    except _owner_controls.OwnerControlUnavailable as _compat_exc:
+        raise RuntimeError(_owner_controls.SCHEMA_INCOMPATIBLE_MESSAGE) from _compat_exc
+    log.info("Version/schema compatibility verified.")
+
     # CRITICAL FIX: Correctly clear all persisted conversation states.
     log.warning("Clearing all persisted conversation states to ensure a clean start...")
     redis_client.delete(persistence.conversations_key)

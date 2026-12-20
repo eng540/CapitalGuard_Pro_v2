@@ -10,6 +10,7 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import sessionmaker
 
 from capitalguard.application.services import channel_audit_service as audit
+from capitalguard.application.services import owner_controls
 from capitalguard.application.services.channel_audit_scope import PUBLIC_PREVIEW_BATCH_STATUS, PublicChannelSource
 from capitalguard.infrastructure.db.models import HistoricalForwardReceipt, HistoricalImportBatch, User
 from capitalguard.interfaces import channel_audit_reconcile as cli
@@ -19,7 +20,7 @@ from tests.test_publication_outbox_pg_concurrency import pg_engine, pg_url  # no
 @pytest.fixture
 def local_cli(pg_engine, monkeypatch):
     with pg_engine.begin() as conn:
-        conn.execute(text("TRUNCATE historical_import_batches, users CASCADE"))
+        conn.execute(text("TRUNCATE historical_import_batches, users, owner_surface_controls CASCADE"))
     sessions = sessionmaker(pg_engine)
 
     @contextmanager
@@ -84,11 +85,25 @@ def test_drill_requires_operator_proof_and_retains_data_and_other_slot(local_cli
     finally:
         worker.communicate(timeout=5)
     assert worker.returncode == 0
+    # Neither the legacy env flag (fixture sets it "0") nor a trader-only
+    # restriction is a global stop: analyst/owner could still start audits.
+    with pytest.raises(SystemExit, match="AUDIT_MUST_BE_GLOBALLY_PAUSED_BY_OWNER"):
+        cli.main(_apply_args(batch_id, plan["apply_token"]))
+    with s_factory.begin() as s:
+        owner_controls.set_control(s, "channel_audit", owner_controls.RESTRICTED,
+                                   "تقييد المتداول فقط", 814_000)
+    with monkeypatch.context() as patch:
+        patch.setenv("CHANNEL_AUDIT_ENABLED", "0")
+        with pytest.raises(SystemExit, match="AUDIT_MUST_BE_GLOBALLY_PAUSED_BY_OWNER"):
+            cli.main(_apply_args(batch_id, plan["apply_token"]))
+    # Only the owner's persisted global pause authorizes reconciliation,
+    # whatever the legacy flag says.
+    with s_factory.begin() as s:
+        owner_controls.set_control(s, "channel_audit", owner_controls.PAUSED,
+                                   "إيقاف عام للمصالحة", 814_000)
     with monkeypatch.context() as patch:
         patch.setenv("CHANNEL_AUDIT_ENABLED", "1")
-        with pytest.raises(SystemExit, match="AUDIT_FLAG_MUST_BE_OFF"):
-            cli.main(_apply_args(batch_id, plan["apply_token"]))
-    cli.main(_apply_args(batch_id, plan["apply_token"]))
+        cli.main(_apply_args(batch_id, plan["apply_token"]))
     applied = json.loads(capsys.readouterr().out)
     assert applied == {"mode": "APPLIED", "batch_id": batch_id, "previous_phase": "PROCESSING",
                        "phase": "INTERRUPTED", "retains_slot": False}
@@ -110,6 +125,8 @@ def test_drill_requires_operator_proof_and_retains_data_and_other_slot(local_cli
 def test_exact_version_lock_and_terminal_guards_on_legacy_rows(local_cli, capsys, phase):
     with local_cli.begin() as s:
         _, _, batch_id, _ = _provision(s, phase=phase)
+        owner_controls.set_control(s, "channel_audit", owner_controls.PAUSED,
+                                   "إيقاف عام للمصالحة", 814_000)
     cli.main([str(batch_id)])
     plan = json.loads(capsys.readouterr().out)
     with local_cli.begin() as s:

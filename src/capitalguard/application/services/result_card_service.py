@@ -114,6 +114,8 @@ def measurement_card_model(measurement: Mapping[str, Any], *, shares: Optional[S
         "unallocated_pct": contract.get("unallocated_pct", measurement.get("unallocated_pct")),
         "complete": contract.get("complete"),
         "entry_planned": measurement.get("entry_planned"),
+        "entry_levels": measurement.get("entry_levels"),
+        "funded_pct": measurement.get("funded_pct"),
         "entry_price": measurement.get("entry_price"),
         "stop": measurement.get("stop"),
         "targets": targets,
