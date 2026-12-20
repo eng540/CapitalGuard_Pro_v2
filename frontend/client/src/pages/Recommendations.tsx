@@ -128,6 +128,7 @@ function RecommendationsWorkspace({ accountId }: { accountId: number | undefined
     const replaceKey = resolvedAttempt && recoveryState.phase === "attempt" ? recoveryState.attempt.idempotencyKey : null;
     try {
       if (!saveTradeCommandAttempt(window.sessionStorage, accountId, { ...input, action: review.action, ...(review.value === null ? {} : { reviewValue: review.value }) }, replaceKey)) {
+        setNotice({ref: item.public_ref, kind: "input", message: "تغيّر مرجع المحاولة في هذه الصفحة. لم يُرسل الأمر؛ تحقق من الإيصال قبل طلب آخر."});
         recovery.recheck();
         return;
       }
@@ -232,7 +233,7 @@ function RecommendationsWorkspace({ accountId }: { accountId: number | undefined
           protectionLabel: protectionLabel(item.protection), source: sourceDisplay(item), timeline, recordedResult: item.recorded_result }} />
       <TradeManagement item={item} stateLabel={traderStatusLabel(item.status)} readTime={formatReadTime(detail.as_of)} pending={managementPending}
         refreshing={detailQuery.isFetching} review={matchingReview} reviewStateLabel={matchingReview ? traderStatusLabel(matchingReview.record.status) : ""}
-        headingRef={managementHeading} notice={recordedPanel ? null : matchingNotice} receipt={recordedPanel} held={managementHeld} changed={changed} partialPercent={partialClosePercent} entry={pendingEntryValue}
+        headingRef={managementHeading} notice={matchingNotice?.kind === "input" || !recordedPanel ? matchingNotice : null} receipt={recordedPanel} held={managementHeld} changed={changed} partialPercent={partialClosePercent} entry={pendingEntryValue}
         setPartialPercent={value => { setPartialClosePercent(value); if (matchingReview?.action === "partial") setReview(null); }}
         setEntry={value => { setPendingEntryValue(value); if (matchingReview?.action === "entry") setReview(null); }}
         onRequest={action => requestManagement(action, item, formatReadTime(detail.as_of))} onConfirm={() => confirmManagement(item)} onBack={() => setReview(null)}/>

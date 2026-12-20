@@ -100,7 +100,8 @@ export function TradeManagement({ item, stateLabel, readTime, pending, refreshin
     </dl>
     {refreshing ? <p role="status" className="text-xs text-amber-200">جارٍ تحديث الحالة والحجم. انتظر القراءة قبل تأكيد طلب جديد.</p> : <p className="text-xs text-slate-300">وقت قراءة الحالة والحجم: <bdi dir="ltr" className="inline-block whitespace-nowrap">{readTime}</bdi></p>}
     {pending ? <p role="status" className="text-xs text-cyan-200">{notice?.kind === "receipt" ? "وصل إيصال Core. جارٍ تحديث القراءة؛ الإجراءات الأخرى موقوفة." : "أُرسل الطلب إلى Core. جارٍ انتظار الرد وتحديث القراءة؛ لا ترسل طلباً آخر."}</p> : null}
-    {receipt ?? (notice && visibleReceipt ? <TradeManagementFeedback notice={notice}/> : null)}
+    {notice && visibleReceipt ? <TradeManagementFeedback notice={notice}/> : null}
+    {receipt}
     {allowed.length ? <fieldset aria-label="إدارة السجل" disabled={pending || refreshing} className="grid min-w-0 items-start gap-3 border-0 p-0 [&_button:disabled]:opacity-50 [&_input:disabled]:opacity-50 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
       <div className="space-y-2">
         {allowed.map(action => <div key={action} className="space-y-1.5 rounded-lg border border-white/10 bg-slate-950/45 p-2.5">

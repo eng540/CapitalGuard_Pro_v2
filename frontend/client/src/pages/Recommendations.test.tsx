@@ -41,6 +41,7 @@ vi.mock("@/lib/trpc", () => ({
 }));
 
 import Recommendations from "./Recommendations";
+import { saveTradeCommandAttempt } from "@/lib/trade-command-attempt";
 import { exampleChartPlan } from "@/components/__fixtures__/recommendation-chart";
 
 const activeItem = {
@@ -82,6 +83,42 @@ describe("UserTrade close surface", () => {
     Object.defineProperty(globalThis, "crypto", { configurable: true, value: { randomUUID: () => "close-command-key-0001" } });
     recommendationState = { isLoading: false, isError: false, data: { as_of: "2026-08-22T12:00:00Z", items: [activeItem] }, refetch: vi.fn() };
     detailState = { isLoading: false, isError: false, data: { as_of: "2026-08-22T12:00:00Z", schema_version: "2026-08-22.1", item: activeItem }, refetch: vi.fn() };
+  });
+
+  it.each([
+    {state:"CONFIRMED", action:"partial", status:"ACTIVATED", result:{status:"ACTIVATED",closed_percent:25,remaining_open_size_percent:75,partial_close_price:110},
+      title:"الحالة: مؤكد من Core", field:"نسبة الإغلاق الجزئي", button:"طلب إغلاق جزئي", value:"100", error:"أدخل نسبة موجبة أقل من المتبقي (100%). الإغلاق الكامل له إجراء منفصل."},
+    {state:"REFUSED", action:"entry", status:"PENDING_ACTIVATION", result:null, title:"الحالة: مرفوض من Core",
+      field:"سعر الدخول الجديد", button:"طلب تعديل الدخول", value:"0", error:"أدخل سعر دخول موجباً قبل طلب التعديل."},
+  ] as const)("keeps a $state receipt while announcing the next review input error", async ({state, action, status, result, title, field, button, value, error}) => {
+    detailState = {...detailState, data:{item:{...activeItem,status}}};
+    saveTradeCommandAttempt(sessionStorage, 1, {publicRef:activeItem.public_ref,action,reviewValue:action === "partial" ? 25 : 70100,idempotencyKey:"prior-owned-attempt-key"}, null);
+    readCommandOutcome.mockResolvedValue({state,action,receipt:result});
+    render(<Recommendations/>);
+    fireEvent.click(screen.getByText("فتح التحليل"));
+    await screen.findByText(title);
+    fireEvent.change(screen.getByLabelText(field), {target:{value}});
+    fireEvent.click(screen.getByRole("button", {name:button}));
+    const message = screen.getByText(error);
+    expect(message.closest('[role="alert"]')).toBeTruthy();
+    expect(screen.getByText(title)).toBeTruthy();
+    expect(partialMutate).not.toHaveBeenCalled();
+    expect(entryUpdateMutate).not.toHaveBeenCalled();
+  });
+
+  it("keeps the confirmed receipt and announces that a failed pointer save did not send the new order", async () => {
+    saveTradeCommandAttempt(sessionStorage, 1, {publicRef:activeItem.public_ref,action:"partial",reviewValue:25,idempotencyKey:"prior-owned-attempt-key"}, null);
+    readCommandOutcome.mockResolvedValue({state:"CONFIRMED",action:"partial",receipt:{status:"ACTIVATED",closed_percent:25,remaining_open_size_percent:75,partial_close_price:110}});
+    render(<Recommendations/>);
+    fireEvent.click(screen.getByText("فتح التحليل"));
+    await screen.findByText("الحالة: مؤكد من Core");
+    fireEvent.click(screen.getByRole("button", {name:"طلب إغلاق يدوي كامل"}));
+    const save = vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(() => { throw new Error("storage denied"); });
+    try { fireEvent.click(screen.getByRole("button", {name:"تأكيد الإغلاق الكامل"})); }
+    finally { save.mockRestore(); }
+    expect(screen.getByText("تعذر حفظ مرجع المحاولة في هذه الصفحة. لم يُرسل الأمر.").closest('[role="alert"]')).toBeTruthy();
+    expect(screen.getByText("الحالة: مؤكد من Core")).toBeTruthy();
+    expect(mutate).not.toHaveBeenCalled();
   });
 
   it.each([
