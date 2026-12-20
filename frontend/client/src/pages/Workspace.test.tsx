@@ -21,7 +21,7 @@ let ledgerState: Record<string, unknown>;
 const ledgerRead = vi.fn((_input?: undefined, _options?: { refetchOnWindowFocus: boolean; retry: boolean }) => ledgerState);
 const setFollowing = vi.fn();
 
-vi.mock("@/_core/hooks/useAuth", () => ({useAuth: () => ({user: {id:71,...authUser}})}));
+vi.mock("@/_core/hooks/useAuth", () => ({useAuth: () => ({user: {id:71,openId:"telegram:10171",...authUser}})}));
 vi.mock("@/components/DashboardLayout", () => ({ default: ({ children }: { children: React.ReactNode }) => <main>{children}</main> }));
 vi.mock("@/components/CoreConnectionStatus", () => ({ default: () => <div>Core connected</div> }));
 vi.mock("@/components/LiveSignalStatus", () => ({ default: () => <div>Signals live</div> }));
@@ -31,7 +31,7 @@ vi.mock("@/components/finance-ui", () => ({
   StatusPill: ({ value, label, showTechnicalTitle = true }: { value: string; label?: string; showTechnicalTitle?: boolean }) => <span title={showTechnicalTitle ? value : undefined}>{label ?? value}</span>,
 }));
 vi.mock("@/lib/trpc", () => ({
-  trpc: { capitalguard: { analyst: { dashboard: { useQuery: (...args: Parameters<typeof analystRead>) => analystRead(...args) } }, core: { traderSnapshot: { useQuery: () => queryState } }, recommendations: { useQuery: () => recommendationsState }, myAlerts: { useQuery: () => alertState }, closedResultsArchive: {useQuery: (...args: Parameters<typeof archiveRead>) => archiveRead(...args)}, privateLedgerSummary: { useQuery: (...args: Parameters<typeof ledgerRead>) => ledgerRead(...args) }, channelFollowing: { useQuery: (input: {afterId: number}) => readChannels(input) }, setChannelFollowing: { useMutation: () => ({ mutate: setFollowing, isPending: channelMutationPending }) } } },
+  trpc: { capitalguard: { analyst: { dashboard: { useQuery: (...args: Parameters<typeof analystRead>) => analystRead(...args) } }, core: { traderSnapshot: { useQuery: () => ({...queryState,data:queryState.data ? {authorization:{accountId:71},user:{telegram_id:10171},...(queryState.data as object)} : undefined}) } }, recommendations: { useQuery: () => recommendationsState }, myAlerts: { useQuery: () => alertState }, closedResultsArchive: {useQuery: (...args: Parameters<typeof archiveRead>) => archiveRead(...args)}, privateLedgerSummary: { useQuery: (...args: Parameters<typeof ledgerRead>) => ledgerRead(...args) }, channelFollowing: { useQuery: (input: {afterId: number}) => readChannels(input) }, setChannelFollowing: { useMutation: () => ({ mutate: setFollowing, isPending: channelMutationPending }) } } },
 }));
 
 import Workspace from "./Workspace";

@@ -2,7 +2,7 @@ import { cn } from "@/lib/utils";
 import { CheckCircle2, Clock3, ShieldAlert, Sparkles, CircleAlert, LoaderCircle } from "lucide-react";
 import React, { type ReactNode } from "react";
 
-export function KpiCard({ label, value, change, icon, tone = "cyan" }: { label: string; value: string; change?: string; icon: ReactNode; tone?: "cyan" | "violet" | "emerald" | "amber" }) {
+export function KpiCard({ label, value, change, icon, tone = "cyan" }: { label: string; value: ReactNode; change?: string; icon: ReactNode; tone?: "cyan" | "violet" | "emerald" | "amber" }) {
   const tones = {
     cyan: "from-cyan-400/20 to-cyan-400/0 text-cyan-300 border-cyan-400/15",
     violet: "from-violet-400/20 to-violet-400/0 text-violet-300 border-violet-400/15",

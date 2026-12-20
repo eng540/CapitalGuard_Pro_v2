@@ -314,7 +314,21 @@ export const capitalguardRouter = router({
     health: protectedProcedure.query(() => probeCoreHealth()),
     price: protectedProcedure.input(z.object({ symbol: z.string().trim().min(3).max(24).regex(/^[A-Z0-9]+$/), market: z.enum(["Spot", "Futures"]).optional() })).query(({ input }) => coreGetPrice(input.symbol, undefined, undefined, input.market)),
     signal: protectedProcedure.input(z.object({ recId: z.number().int().positive() })).query(({ ctx, input }) => coreGetSignal(input.recId, telegramIdFromWebSession(ctx.user.openId))),
-    traderSnapshot: protectedProcedure.query(({ ctx }) => coreGetTraderReadModel(telegramIdFromWebSession(ctx.user.openId))),
+    traderSnapshot: protectedProcedure.input(z.strictObject({accountId:z.number().int().positive()}).optional()).query(async ({ctx,input}) => {
+      if (input && input.accountId !== ctx.user.id) throw new TRPCError({code:"FORBIDDEN",message:TELEGRAM_LAUNCH_REQUIRED});
+      const actor = telegramIdFromWebSession(ctx.user.openId);
+      if (!input) return await coreGetTraderReadModel(actor) as Awaited<ReturnType<typeof coreGetTraderReadModel>> & {authorization?:{accountId:number}};
+      ctx.res.setHeader("Cache-Control", "private, no-store");
+      try {
+        const read = await coreGetTraderReadModel(actor);
+        if (read.user?.telegram_id !== actor) throw new Error("CAPITALGUARD_POSITION_SCOPE_MISMATCH");
+        return {...read,authorization:{accountId:ctx.user.id}};
+      } catch (error) {
+        const {status} = (error ?? {}) as CoreCommandError;
+        if (status === 403 || status === 404) throw new TRPCError({code:"FORBIDDEN",message:"قراءة المراكز غير متاحة لهذا الحساب."});
+        throw new TRPCError({code:"SERVICE_UNAVAILABLE",message:"تعذّر التحقق من قراءة المراكز لهذا الحساب."});
+      }
+    }),
   }),
   riskPlan: protectedProcedure.input(riskInput).mutation(({ input }) => calculateRiskPlan(input)),
   trader: router({
