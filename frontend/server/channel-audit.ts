@@ -105,15 +105,29 @@ export function makeChannelAuditRouter(actorFromSession: (openId: string) => num
           throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "تعذر تأكيد بدء التدقيق. تحقق من آخر نتيجة محفوظة قبل الإرسال مجدداً." });
         }
       })),
-    publicStatus: analystProcedure.input(z.strictObject({ scopeKey, auditId: id.optional() })).query(async ({ ctx, input }) => {
+    publicStatus: analystProcedure.input(z.strictObject({ scopeKey, auditId:id.optional(), compareSaved:z.literal(true).optional(),
+      comparisonEvidence:z.literal(true).optional() }).refine(input => (!input.compareSaved && !input.comparisonEvidence)
+        || (input.auditId !== undefined && !(input.compareSaved && input.comparisonEvidence))))
+      .query(async ({ctx,input}) => {
+      const bound = input.compareSaved || input.comparisonEvidence;
+      if (bound && input.scopeKey !== ctx.user.openId) throw new TRPCError({code:"FORBIDDEN",message:"تعذّر التحقق من الحساب الذي اختار الإيصالين."});
+      if (bound) ctx.res.setHeader("Cache-Control","private, no-store");
       try {
-        return z.object({ audit: publicAudit.nullable() }).parse(await read(actorFromSession(ctx.user.openId), "/public",
+        const data = z.object({ audit: publicAudit.nullable() }).parse(await read(actorFromSession(ctx.user.openId), "/public",
           input.auditId ? { audit_id: String(input.auditId) } : {}));
+        if (!bound) return data as typeof data & {authorization?:{scopeKey:string;auditId:number}};
+        if (!data.audit || data.audit.id !== input.auditId) {
+          throw new TRPCError({code:"NOT_FOUND",message:"لم يُعثر على نتيجة التدقيق المطلوبة لهذا الحساب."});
+        }
+        const {items,...summary} = data.audit;
+        return {audit:input.compareSaved ? summary : {...summary,items},authorization:{scopeKey:ctx.user.openId,auditId:data.audit.id}};
       } catch (error) {
         const upstream = error as { status?: number; code?: string } | null;
         if (input.auditId && upstream?.status === 404 && upstream.code === "CHANNEL_AUDIT_NOT_FOUND") {
           throw new TRPCError({ code: "NOT_FOUND", message: "لم يُعثر على نتيجة التدقيق المطلوبة لهذا الحساب." });
         }
+        if (bound && error instanceof TRPCError) throw error;
+        if (bound) throw new TRPCError({code:"SERVICE_UNAVAILABLE",message:"تعذّرت إعادة قراءة التدقيقين المحفوظين."});
         throw error;
       }
     }),
