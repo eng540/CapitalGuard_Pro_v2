@@ -1,8 +1,10 @@
 import React from "react";
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mutate = vi.fn();
+const readCommandOutcome = vi.fn();
+let authState: Record<string, unknown>;
 const cancelMutate = vi.fn();
 const partialMutate = vi.fn();
 const breakevenMutate = vi.fn();
@@ -21,11 +23,13 @@ vi.mock("@/components/finance-ui", () => ({
 }));
 vi.mock("@/lib/trpc", () => ({
   trpc: {
+    auth: { me: { useQuery: () => authState } },
     capitalguard: {
       recommendations: { useQuery: () => recommendationState },
       recommendationDetail: { useQuery: (input: {publicRef: string}, options: {enabled: boolean}) => detailRead(input, options) },
       recommendationChartMarket: {useQuery: (input: unknown, options: {enabled: boolean}) => marketRead(input, options)},
       trader: {
+        userTradeCommandOutcome: { useMutation: () => ({ mutateAsync: readCommandOutcome, isPending: false }) },
         closeUserTrade: { useMutation: (options: unknown) => { terminalCallbacks.closed(options); return { mutate, isPending: pendingAction === mutate }; } },
         cancelPendingUserTrade: { useMutation: (options: unknown) => { terminalCallbacks.cancelled(options); return { mutate: cancelMutate, isPending: pendingAction === cancelMutate }; } },
         partialCloseUserTrade: { useMutation: (options: unknown) => { terminalCallbacks.partial(options); return {mutate:partialMutate,isPending:pendingAction === partialMutate}; } },
@@ -37,6 +41,7 @@ vi.mock("@/lib/trpc", () => ({
 }));
 
 import Recommendations from "./Recommendations";
+import { saveTradeCommandAttempt } from "@/lib/trade-command-attempt";
 import { exampleChartPlan } from "@/components/__fixtures__/recommendation-chart";
 
 const activeItem = {
@@ -64,6 +69,9 @@ describe("UserTrade close surface", () => {
 
   beforeEach(() => {
     window.history.replaceState(null, "", "/recommendations");
+    sessionStorage.clear();
+    authState = {data:{id:1,openId:"tg_123"}};
+    readCommandOutcome.mockReset().mockResolvedValue({state:"UNCONFIRMED",action:"partial",receipt:null});
     detailRead.mockClear();
     marketRead.mockClear();
     pendingAction = undefined;
@@ -75,6 +83,113 @@ describe("UserTrade close surface", () => {
     Object.defineProperty(globalThis, "crypto", { configurable: true, value: { randomUUID: () => "close-command-key-0001" } });
     recommendationState = { isLoading: false, isError: false, data: { as_of: "2026-08-22T12:00:00Z", items: [activeItem] }, refetch: vi.fn() };
     detailState = { isLoading: false, isError: false, data: { as_of: "2026-08-22T12:00:00Z", schema_version: "2026-08-22.1", item: activeItem }, refetch: vi.fn() };
+  });
+
+  it.each([
+    {state:"CONFIRMED", action:"partial", status:"ACTIVATED", result:{status:"ACTIVATED",closed_percent:25,remaining_open_size_percent:75,partial_close_price:110},
+      title:"الحالة: مؤكد من Core", field:"نسبة الإغلاق الجزئي", button:"طلب إغلاق جزئي", value:"100", error:"أدخل نسبة موجبة أقل من المتبقي (100%). الإغلاق الكامل له إجراء منفصل."},
+    {state:"REFUSED", action:"entry", status:"PENDING_ACTIVATION", result:null, title:"الحالة: مرفوض من Core",
+      field:"سعر الدخول الجديد", button:"طلب تعديل الدخول", value:"0", error:"أدخل سعر دخول موجباً قبل طلب التعديل."},
+  ] as const)("keeps a $state receipt while announcing the next review input error", async ({state, action, status, result, title, field, button, value, error}) => {
+    detailState = {...detailState, data:{item:{...activeItem,status}}};
+    saveTradeCommandAttempt(sessionStorage, 1, {publicRef:activeItem.public_ref,action,reviewValue:action === "partial" ? 25 : 70100,idempotencyKey:"prior-owned-attempt-key"}, null);
+    readCommandOutcome.mockResolvedValue({state,action,receipt:result});
+    render(<Recommendations/>);
+    fireEvent.click(screen.getByText("فتح التحليل"));
+    await screen.findByText(title);
+    fireEvent.change(screen.getByLabelText(field), {target:{value}});
+    fireEvent.click(screen.getByRole("button", {name:button}));
+    const message = screen.getByText(error);
+    expect(message.closest('[role="alert"]')).toBeTruthy();
+    expect(screen.getByText(title)).toBeTruthy();
+    expect(partialMutate).not.toHaveBeenCalled();
+    expect(entryUpdateMutate).not.toHaveBeenCalled();
+  });
+
+  it("keeps the confirmed receipt and announces that a failed pointer save did not send the new order", async () => {
+    saveTradeCommandAttempt(sessionStorage, 1, {publicRef:activeItem.public_ref,action:"partial",reviewValue:25,idempotencyKey:"prior-owned-attempt-key"}, null);
+    readCommandOutcome.mockResolvedValue({state:"CONFIRMED",action:"partial",receipt:{status:"ACTIVATED",closed_percent:25,remaining_open_size_percent:75,partial_close_price:110}});
+    render(<Recommendations/>);
+    fireEvent.click(screen.getByText("فتح التحليل"));
+    await screen.findByText("الحالة: مؤكد من Core");
+    fireEvent.click(screen.getByRole("button", {name:"طلب إغلاق يدوي كامل"}));
+    const save = vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(() => { throw new Error("storage denied"); });
+    try { fireEvent.click(screen.getByRole("button", {name:"تأكيد الإغلاق الكامل"})); }
+    finally { save.mockRestore(); }
+    expect(screen.getByText("تعذر حفظ مرجع المحاولة في هذه الصفحة. لم يُرسل الأمر.").closest('[role="alert"]')).toBeTruthy();
+    expect(screen.getByText("الحالة: مؤكد من Core")).toBeTruthy();
+    expect(mutate).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["ACTIVATED", "نسبة الإغلاق الجزئي", "طلب إغلاق جزئي", "0.004", "استخدم منزلتين عشريتين على الأكثر لنسبة الإغلاق الجزئي."],
+    ["PENDING_ACTIVATION", "سعر الدخول الجديد", "طلب تعديل الدخول", "70000.000000004", "استخدم سعر دخول قابلًا للحفظ، بثماني منازل عشرية على الأكثر."],
+  ])("does not stage a review with unstorable precision in %s", (status, field, action, value, message) => {
+    detailState = {...detailState, data:{item:{...activeItem,status}}};
+    render(<Recommendations/>);
+    fireEvent.click(screen.getByText("فتح التحليل"));
+    fireEvent.change(screen.getByLabelText(field), {target:{value}});
+    fireEvent.click(screen.getByText(action));
+    expect(screen.getByText(message)).toBeTruthy();
+    expect(screen.queryByRole("region", {name:"مراجعة إجراء الإدارة"})).toBeNull();
+    expect(sessionStorage.length).toBe(0);
+    expect(partialMutate).not.toHaveBeenCalled();
+    expect(entryUpdateMutate).not.toHaveBeenCalled();
+  });
+
+  it("does not submit or read a receipt when the page refreshes before confirmation", async () => {
+    const first = render(<Recommendations/>);
+    fireEvent.click(screen.getByText("فتح التحليل"));
+    fireEvent.change(screen.getByLabelText("نسبة الإغلاق الجزئي"), {target:{value:"25"}});
+    fireEvent.click(screen.getByText("طلب إغلاق جزئي"));
+    expect(sessionStorage.length).toBe(0);
+    first.unmount();
+    await act(async () => { render(<Recommendations/>); });
+    expect(screen.queryByRole("region", {name:"إيصال محاولة إدارة الصفقة"})).toBeNull();
+    expect(partialMutate).not.toHaveBeenCalled();
+    expect(readCommandOutcome).not.toHaveBeenCalled();
+  });
+
+  it("recovers exact authoritative partial receipt after close/reopen and reload, never from current size", async () => {
+    const first = render(<Recommendations/>);
+    fireEvent.click(screen.getByText("فتح التحليل"));
+    fireEvent.change(screen.getByLabelText("نسبة الإغلاق الجزئي"), {target:{value:"25"}});
+    fireEvent.click(screen.getByText("طلب إغلاق جزئي"));
+    fireEvent.click(screen.getByText("تأكيد الإغلاق الجزئي"));
+    expect(partialMutate).toHaveBeenCalledTimes(1);
+    act(() => terminalCallbacks.partial.mock.calls.at(-1)![0].onError(new Error("CAPITALGUARD_CORE_TIMEOUT"), partialMutate.mock.calls[0][0]));
+    fireEvent.click(screen.getByRole("button", {name:"إغلاق التفاصيل"}));
+    detailState = {...detailState, data:{item:{...activeItem,open_size_percent:31}}};
+    readCommandOutcome.mockResolvedValue({state:"CONFIRMED",action:"partial",receipt:{status:"ACTIVATED",closed_percent:25,remaining_open_size_percent:75,partial_close_price:71111.125}});
+    fireEvent.click(screen.getByText("فتح التحليل"));
+    let receipt = within(await screen.findByRole("region", {name:"إيصال محاولة إدارة الصفقة"}));
+    await waitFor(() => expect(receipt.getByText("الحالة: مؤكد من Core")).toBeTruthy());
+    first.unmount();
+    render(<Recommendations/>);
+    receipt = within(await screen.findByRole("region", {name:"إيصال محاولة إدارة الصفقة"}));
+    await waitFor(() => expect(receipt.getByText(/المتبقي بعد المحاولة 75%/)).toBeTruthy());
+    expect(receipt.queryByText(/31%|USR-000012|close-command-key/)).toBeNull();
+    expect(readCommandOutcome).toHaveBeenLastCalledWith({accountId:1,publicRef:activeItem.public_ref,action:"partial",reviewValue:25,idempotencyKey:"close-command-key-0001"});
+    expect(partialMutate).toHaveBeenCalledTimes(1);
+  });
+
+  it("rechecks only the original Core outcome and distinguishes a conflict without resubmitting", async () => {
+    const first = render(<Recommendations/>);
+    fireEvent.click(screen.getByText("فتح التحليل"));
+    fireEvent.change(screen.getByLabelText("نسبة الإغلاق الجزئي"), {target:{value:"25"}});
+    fireEvent.click(screen.getByText("طلب إغلاق جزئي"));
+    fireEvent.click(screen.getByText("تأكيد الإغلاق الجزئي"));
+    first.unmount();
+    render(<Recommendations/>);
+    await screen.findByText("الحالة: غير مؤكدة");
+    const original = {accountId:1,publicRef:activeItem.public_ref,action:"partial",reviewValue:25,idempotencyKey:"close-command-key-0001"};
+    expect(readCommandOutcome).toHaveBeenLastCalledWith(original);
+    readCommandOutcome.mockResolvedValue({state:"CONFLICT",action:"partial",receipt:null});
+    fireEvent.click(screen.getByRole("button", {name:"تحقق من إيصال المحاولة دون إعادة إرسال الأمر"}));
+    await screen.findByText("الحالة: تعارض في المحاولة");
+    expect(readCommandOutcome).toHaveBeenLastCalledWith(original);
+    expect(partialMutate).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", {name:"طلب إغلاق يدوي كامل"}).matches(":disabled")).toBe(true);
   });
 
   it("describes the loaded window without changing its count or treating a local miss as an account-wide empty", () => {
@@ -462,7 +577,7 @@ describe("UserTrade close surface", () => {
     expect(entryUpdateMutate.mock.calls).toEqual([[{publicRef:next.public_ref, entry:70125, idempotencyKey:"entry-review-key-0002"}]]);
   });
 
-  it("preserves the exact request and key after a submitted entry update is followed by a newer read", () => {
+  it("only rechecks the exact entry attempt after a newer read", async () => {
     const next = {...activeItem,status:"PENDING_ACTIVATION"};
     detailState = {...detailState,data:{item:next}};
     const view = render(<Recommendations />);
@@ -473,9 +588,11 @@ describe("UserTrade close surface", () => {
     act(() => terminalCallbacks.entry.mock.calls.at(-1)![0].onError(new Error("CAPITALGUARD_CORE_TIMEOUT"), entryUpdateMutate.mock.calls[0][0]));
     detailState = {...detailState,data:{item:{...next,entry:70125}}};
     view.rerender(<Recommendations />);
-    fireEvent.click(screen.getByRole("button", {name:"أعد المحاولة بنفس الطلب"}));
-    const sent = {publicRef:next.public_ref, entry:70125, idempotencyKey:"close-command-key-0001"};
-    expect(entryUpdateMutate.mock.calls).toEqual([[sent],[sent]]);
+    await screen.findByText("الحالة: غير مؤكدة");
+    readCommandOutcome.mockClear();
+    fireEvent.click(screen.getByRole("button", {name:"تحقق من إيصال المحاولة دون إعادة إرسال الأمر"}));
+    await waitFor(() => expect(readCommandOutcome).toHaveBeenCalledWith({accountId:1,publicRef:activeItem.public_ref,action:"entry",reviewValue:70125,idempotencyKey:"close-command-key-0001"}));
+    expect(entryUpdateMutate).toHaveBeenCalledTimes(1);
   });
 
   it("rejects an unchanged or non-positive pending entry in the client before an action is requested", () => {
@@ -532,7 +649,7 @@ describe("UserTrade close surface", () => {
     expect(partialMutate.mock.calls).toEqual([[{publicRef:activeItem.public_ref,closePercent:10,idempotencyKey:"close-command-key-0001"}]]);
   });
 
-  it("keeps the exact retry key for an already submitted partial confirmation after size falls", () => {
+  it("only rechecks the exact partial attempt after size falls", async () => {
     const view = render(<Recommendations />);
     fireEvent.click(screen.getByText("فتح التحليل"));
     fireEvent.change(screen.getByLabelText("نسبة الإغلاق الجزئي"), {target:{value:"25"}});
@@ -541,9 +658,11 @@ describe("UserTrade close surface", () => {
     act(() => terminalCallbacks.partial.mock.calls.at(-1)![0].onError(new Error("CAPITALGUARD_CORE_TIMEOUT"), partialMutate.mock.calls[0][0]));
     detailState = {...detailState, data: {item:{...activeItem,open_size_percent:20}}};
     view.rerender(<Recommendations />);
-    fireEvent.click(screen.getByRole("button", {name:"أعد المحاولة بنفس الطلب"}));
-    const exact = {publicRef:activeItem.public_ref,closePercent:25,idempotencyKey:"close-command-key-0001"};
-    expect(partialMutate.mock.calls).toEqual([[exact],[exact]]);
+    await screen.findByText("الحالة: غير مؤكدة");
+    readCommandOutcome.mockClear();
+    fireEvent.click(screen.getByRole("button", {name:"تحقق من إيصال المحاولة دون إعادة إرسال الأمر"}));
+    await waitFor(() => expect(readCommandOutcome).toHaveBeenCalledWith({accountId:1,publicRef:activeItem.public_ref,action:"partial",reviewValue:25,idempotencyKey:"close-command-key-0001"}));
+    expect(partialMutate).toHaveBeenCalledTimes(1);
   });
 
   it("requires explicit confirmation before moving an activated trade stop to Core-held breakeven", () => {
@@ -592,18 +711,23 @@ describe("UserTrade close surface", () => {
     expect(mutate).not.toHaveBeenCalled();
   });
 
-  it("distinguishes Core refusal from a lost response and does not echo raw errors", () => {
+  it("shows a journaled refusal after reload, without leaking raw backend text", async () => {
     render(<Recommendations/>);
     fireEvent.click(screen.getByText("فتح التحليل"));
     fireEvent.click(screen.getByText("طلب إغلاق يدوي كامل"));
     fireEvent.click(screen.getByText("تأكيد الإغلاق الكامل"));
     fireEvent.click(screen.getByText("تأكيد الإغلاق الكامل"));
     expect(mutate).toHaveBeenCalledTimes(1);
-    act(() => terminalCallbacks.closed.mock.calls.at(-1)![0].onError(new Error("CAPITALGUARD_CORE_API_409: internal detail"), mutate.mock.calls[0][0]));
-    const panel=within(screen.getByRole("region",{name:"إدارة التوصية"}));
-    expect(panel.getByRole("alert").textContent).toMatch(/رفض Core الطلب/);
+    readCommandOutcome.mockResolvedValue({state:"REFUSED",action:"close",receipt:null,reason:"internal detail"});
+    act(() => terminalCallbacks.closed.mock.calls.at(-1)![0].onError(new Error("CAPITALGUARD_CORE_API_409:OWNED_TRADE_ATTEMPT_REFUSED"), mutate.mock.calls[0][0]));
+    await screen.findByText("الحالة: مرفوض من Core");
+    fireEvent.click(screen.getByRole("button", {name:"إغلاق التفاصيل"}));
+    fireEvent.click(screen.getByText("فتح التحليل"));
+    await screen.findByText("الحالة: مرفوض من Core");
+    const panel=within(screen.getByRole("region",{name:"إيصال محاولة إدارة الصفقة"}));
     expect(panel.queryByText(/internal detail/)).toBeNull();
     expect(panel.queryByRole("button",{name:"أعد المحاولة بنفس الطلب"})).toBeNull();
+    expect(mutate).toHaveBeenCalledTimes(1);
   });
 
   it("keeps the Core partial result visible even if refreshing the detail fails", async () => {

@@ -1,8 +1,9 @@
-import React, { useEffect, useRef, type Ref } from "react";
+import React, { useEffect, useRef, type ReactNode, type Ref } from "react";
 import { recordedPrice, recordedShare } from "@/lib/recommendation-chart-values";
+import type { TradeCommandAction } from "@shared/trade-command-outcome";
 import type { CoreTraderRecommendation } from "../../../server/core-adapter";
 
-export type TradeAction = "partial" | "breakeven" | "close" | "entry" | "cancel";
+export type TradeAction = TradeCommandAction;
 export type ManagementRecord = Pick<CoreTraderRecommendation, "public_ref" | "status" | "open_size_percent" | "entry" | "stop_loss">;
 export type ManagementReview = {
   action: TradeAction; record: ManagementRecord; readTime: string; key: string; value: number | null;
@@ -19,6 +20,8 @@ const actions = {
   entry: { title: "تعديل دخول معلّق", request: "طلب تعديل الدخول", confirm: "تأكيد تعديل الدخول", irreversible: "يستبدل سعر الدخول المحفوظ ولا يوجد تراجع بضغطة. يمكن طلب تعديل آخر فقط ما دام السجل غير مفعّل." },
   cancel: { title: "إلغاء التتبع المعلق", request: "طلب إلغاء التتبع", confirm: "تأكيد الإلغاء", irreversible: "يتوقف التتبع نهائياً لهذا السجل؛ لا يوجد استئناف من هنا." },
 } as const;
+export function tradeActionLabel(action: TradeAction) { return actions[action].title; }
+
 const activeActions: TradeAction[] = ["partial", "breakeven", "close"];
 const pendingActions: TradeAction[] = ["entry", "cancel"];
 const pendingStatus = (status: string) => status === "WATCHLIST" || status === "PENDING_ACTIVATION";
@@ -57,7 +60,7 @@ function Fact({ label, value }: { label: string; value: string }) {
 
 const actionButton = "min-h-10 rounded-lg border border-cyan-300/30 px-2.5 text-xs font-medium text-cyan-100 hover:bg-cyan-300/10";
 
-export function TradeManagementFeedback({ notice, retry = false }: {notice: ManagementNotice; retry?: boolean}) {
+export function TradeManagementFeedback({ notice }: {notice: ManagementNotice}) {
   const feedback = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (notice.kind === "input") return;
@@ -67,15 +70,15 @@ export function TradeManagementFeedback({ notice, retry = false }: {notice: Mana
   return <div ref={feedback} tabIndex={-1} role={notice.kind === "receipt" ? "status" : "alert"} className={`scroll-mt-20 rounded-lg border p-2.5 text-xs leading-relaxed [overflow-wrap:anywhere] ${notice.kind === "receipt" ? "border-emerald-300/30 bg-emerald-300/10 text-emerald-100" : "border-amber-300/30 bg-amber-300/10 text-amber-100"}`}>
     <p className="font-semibold">{notice.kind === "receipt" ? "إيصال Core" : notice.kind === "refused" ? "رفض الطلب" : notice.kind === "uncertain" ? "النتيجة غير مؤكدة" : "راجع المدخلات"}</p>
     <p className="mt-0.5">{notice.message}</p>
-    {notice.kind === "uncertain" && !retry ? <p>حدّث السجل وراجعه قبل اتخاذ أي إجراء؛ لا يمكنك إعادة المحاولة من هذه الحالة.</p> : null}
+    {notice.kind === "uncertain" ? <p>حدّث السجل وراجعه قبل اتخاذ أي إجراء؛ لا يمكنك إعادة المحاولة من هذه الحالة.</p> : null}
   </div>;
 }
 
-export function TradeManagement({ item, stateLabel, readTime, pending, refreshing, review, reviewStateLabel, notice, headingRef,
-  changed, retry, partialPercent, entry, setPartialPercent, setEntry, onRequest, onConfirm, onBack }: {
+export function TradeManagement({ item, stateLabel, readTime, pending, refreshing, review, reviewStateLabel, notice, receipt, held, headingRef,
+  changed, partialPercent, entry, setPartialPercent, setEntry, onRequest, onConfirm, onBack }: {
   item: ManagementRecord; stateLabel: string; readTime: string; pending: boolean; refreshing: boolean;
-  review: ManagementReview | null; reviewStateLabel: string; notice: ManagementNotice | null;
-  headingRef: Ref<HTMLHeadingElement>; changed: boolean; retry: boolean; partialPercent: string; entry: string;
+  review: ManagementReview | null; reviewStateLabel: string; notice: ManagementNotice | null; receipt: ReactNode; held: boolean;
+  headingRef: Ref<HTMLHeadingElement>; changed: boolean; partialPercent: string; entry: string;
   setPartialPercent: (value: string) => void; setEntry: (value: string) => void;
   onRequest: (action: TradeAction) => void; onConfirm: () => void; onBack: () => void;
 }) {
@@ -88,7 +91,6 @@ export function TradeManagement({ item, stateLabel, readTime, pending, refreshin
     reviewHeading.current?.scrollIntoView?.({ block: "nearest" });
   }, [reviewKey]);
   const sizeKnown = itemSize(item) !== "غير متاح";
-  const held = notice?.kind === "uncertain";
   const visibleReceipt = notice?.kind !== "receipt" || !notice.terminalStatus || notice.terminalStatus === item.status || allowed.length > 0;
   const inputClass = "min-h-10 min-w-0 w-full rounded-lg border border-white/15 bg-slate-950 px-2.5 text-sm outline-none focus:ring-2 focus:ring-cyan-300/50";
   return <section className="mt-4 space-y-3 rounded-2xl border border-cyan-300/25 bg-slate-900/80 p-3 text-sm sm:p-4" aria-labelledby="trade-management-title">
@@ -98,7 +100,8 @@ export function TradeManagement({ item, stateLabel, readTime, pending, refreshin
     </dl>
     {refreshing ? <p role="status" className="text-xs text-amber-200">جارٍ تحديث الحالة والحجم. انتظر القراءة قبل تأكيد طلب جديد.</p> : <p className="text-xs text-slate-300">وقت قراءة الحالة والحجم: <bdi dir="ltr" className="inline-block whitespace-nowrap">{readTime}</bdi></p>}
     {pending ? <p role="status" className="text-xs text-cyan-200">{notice?.kind === "receipt" ? "وصل إيصال Core. جارٍ تحديث القراءة؛ الإجراءات الأخرى موقوفة." : "أُرسل الطلب إلى Core. جارٍ انتظار الرد وتحديث القراءة؛ لا ترسل طلباً آخر."}</p> : null}
-    {notice && visibleReceipt ? <TradeManagementFeedback notice={notice} retry={retry}/> : null}
+    {notice && visibleReceipt ? <TradeManagementFeedback notice={notice}/> : null}
+    {receipt}
     {allowed.length ? <fieldset aria-label="إدارة السجل" disabled={pending || refreshing} className="grid min-w-0 items-start gap-3 border-0 p-0 [&_button:disabled]:opacity-50 [&_input:disabled]:opacity-50 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
       <div className="space-y-2">
         {allowed.map(action => <div key={action} className="space-y-1.5 rounded-lg border border-white/10 bg-slate-950/45 p-2.5">
@@ -122,11 +125,10 @@ export function TradeManagement({ item, stateLabel, readTime, pending, refreshin
           <Fact label="الحالة عند المراجعة" value={reviewStateLabel}/><Fact label="المتبقي عند المراجعة" value={itemSize(review.record)}/>
         </dl>
         <p className="text-slate-300">السجل: <bdi>{review.record.public_ref}</bdi> · قراءة Core: <bdi dir="ltr" className="inline-block whitespace-nowrap">{review.readTime}</bdi></p>
-        {changed && !retry ? <p role="alert" className="text-amber-100">{review.action === "entry" ? "تغيّر سعر الدخول المسجّل أو حالة السجل. راجع القراءة واطلب مراجعة جديدة." : review.action === "partial" ? "تغيّر الحجم المتبقي. راجع النسبة واطلب تأكيداً جديداً." : "تغيّرت شروط السجل المعروضة. راجع القراءة واطلب تأكيداً جديداً."}</p> : <p>{reviewDescription(review)}</p>}
+        {changed ? <p role="alert" className="text-amber-100">{review.action === "entry" ? "تغيّر سعر الدخول المسجّل أو حالة السجل. راجع القراءة واطلب مراجعة جديدة." : review.action === "partial" ? "تغيّر الحجم المتبقي. راجع النسبة واطلب تأكيداً جديداً." : "تغيّرت شروط السجل المعروضة. راجع القراءة واطلب تأكيداً جديداً."}</p> : <p>{reviewDescription(review)}</p>}
         <p className="text-amber-100">{actions[review.action].irreversible}</p>
-        {retry ? <p className="text-amber-100">تعيد المحاولة نفس الطلب ونفس المفتاح؛ لا تنشئ طلباً جديداً من القراءة الحالية.</p> : null}
         <div className="flex flex-wrap gap-2">
-          <button type="button" className="min-h-11 rounded-lg bg-amber-200 px-3 font-semibold text-slate-950" disabled={(!retry && changed) || !allowed.includes(review.action) || (held && !retry)} onClick={onConfirm}>{retry ? "أعد المحاولة بنفس الطلب" : actions[review.action].confirm}</button>
+          <button type="button" className="min-h-11 rounded-lg bg-amber-200 px-3 font-semibold text-slate-950" disabled={changed || !allowed.includes(review.action) || held} onClick={onConfirm}>{actions[review.action].confirm}</button>
           {!held ? <button type="button" className="min-h-11 rounded-lg border border-white/15 px-3 text-slate-200" onClick={onBack}>رجوع دون تأكيد</button> : null}
         </div>
       </section> : <p className="rounded-lg border border-dashed border-white/15 p-3 text-xs text-slate-300">اختر إجراءً لمراجعة أثره والحجم والحالة قبل التأكيد. الاختيار وحده لا يرسل طلباً.</p>}

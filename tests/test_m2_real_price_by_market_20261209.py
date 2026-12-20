@@ -10,7 +10,7 @@ import pytest
 from capitalguard.application.services import price_service as ps
 from capitalguard.application.services.price_service import PriceService
 from capitalguard.application.services.web_command_service import WebCommandService
-from capitalguard.infrastructure.db.models import UserTradeStatus
+from capitalguard.infrastructure.db.models import UserTrade, UserTradeStatus
 from tests.test_spot_user_trade_price_market_20261208 import _trade
 
 SPOT_PRICE, FUTURES_PRICE = 100.0, 200.0
@@ -32,9 +32,12 @@ def two_prices(monkeypatch):
 def _recorder():
     got = {}
 
-    async def close(actor, trade_id, price, session):
+    async def close(actor, trade_id, price, session, **_kw):
         got["price"] = price
-        return SimpleNamespace(public_ref="x", status="CLOSED", close_price=price)
+        row = session.get(UserTrade, trade_id)
+        row.status = UserTradeStatus.CLOSED
+        row.close_price = price
+        return row
     return got, SimpleNamespace(close_user_trade_async=close)
 
 

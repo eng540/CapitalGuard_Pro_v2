@@ -18,7 +18,7 @@ const store = vi.hoisted(() => ({
 vi.mock("./db", async importOriginal => ({
   ...await importOriginal<typeof import("./db")>(),
   async upsertUser(row: { openId: string }) {
-    store.users.set(row.openId, { ...store.users.get(row.openId), ...row });
+    store.users.set(row.openId, { id: store.users.size + 1, ...store.users.get(row.openId), ...row });
   },
   async getUserByOpenId(openId: string) { return store.users.get(openId); },
   async insertSession(row: { id: string; openId: string; appId: string; expiresAt: Date }) {
@@ -84,6 +84,12 @@ beforeEach(async () => {
       const collection = `/api/webapp/read-models/trader/${id}/recommendations`;
       if (url.pathname === collection) {
         return Response.json({ ok: true, schema_version: "gate-a-fixture", items: [{ public_ref: ref }] });
+      }
+      if (url.pathname === `/api/webapp/read-models/trader/${id}/trade-command-outcome`) {
+        expect(init?.method).toBe("POST");
+        expect(body).toMatchObject({actor_telegram_id: id, public_ref: ref, action:"partial"});
+        return Response.json({state:"CONFIRMED", action:"partial", receipt:{status:"ACTIVATED", closed_percent:25,
+          remaining_open_size_percent:75, partial_close_price:110}});
       }
       if (url.pathname === `${collection}/${ref}/commands/cancel`) {
         expect(body.actor_telegram_id).toBe(id);
@@ -193,6 +199,26 @@ describe("Gate A: one browser switches from owner to analyst", () => {
     expect(upstream.mock.calls.map(([url]) => url).sort()).toEqual([scope, `${scope}/${analyst.ref}/commands/cancel`]);
     const call = upstream.mock.calls.find(([, init]) => init?.method === "POST");
     expect(JSON.parse(String(call?.[1]?.body))).toEqual({ actor_telegram_id: analyst.id, idempotency_key: "synthetic-gate-a-cancel" });
+  });
+
+  it("requires the current account and matching launch to read an attempt by POST", async () => {
+    const ownerCookie = await signIn(ownerLaunch);
+    const analystCookie = await signIn(analystLaunch, ownerCookie);
+    const request = (cookie: string, proof: string, accountId: number, publicRef: string) => rpc("capitalguard.trader.userTradeCommandOutcome", {
+      cookie, proof, input: {accountId,publicRef,action:"partial",reviewValue:25,idempotencyKey:"synthetic-gate-a-attempt"}, mutation:true,
+    });
+    upstream.mockClear();
+    expectLaunchRefusal(await request(ownerCookie, fingerprint(analystLaunch), 1, owner.ref), 401, "UNAUTHORIZED");
+    expectLaunchRefusal(await request(analystCookie, fingerprint(analystLaunch), 1, owner.ref), 403, "FORBIDDEN");
+    expect(upstream).not.toHaveBeenCalled();
+    const response = await request(analystCookie, fingerprint(analystLaunch), 2, analyst.ref);
+    expect(response.response.status).toBe(200);
+    expect(response.response.headers.get("cache-control")).toBe("private, no-store");
+    expect(response.body.result.data.json).toEqual({state:"CONFIRMED",action:"partial",receipt:{status:"ACTIVATED",
+      closed_percent:25,remaining_open_size_percent:75,partial_close_price:110}});
+    expect(upstream.mock.calls.map(([url]) => url)).toEqual([
+      `https://core-gate-a.invalid/api/webapp/read-models/trader/${analyst.id}/trade-command-outcome`,
+    ]);
   });
 
   it("fails closed in Arabic with an absent launch or a refused identity, without recovering the previous owner", async () => {

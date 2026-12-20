@@ -19,7 +19,7 @@ from urllib.parse import parse_qs
 
 from fastapi import APIRouter, Request, HTTPException, BackgroundTasks, Header, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import exists, func, select, text, tuple_
 from sqlalchemy.orm import selectinload
 
@@ -36,6 +36,7 @@ from capitalguard.application.services.channel_post_edit_audit import ALERT as P
 from capitalguard.application.services.personal_alert_receipts import read_personal_alert_receipts
 from capitalguard.application.services.closed_results_archive import ArchiveUnavailable, read_closed_results_archive
 from capitalguard.application.services.recorded_trade_chart_result import recorded_trade_chart_result
+from capitalguard.application.services.user_trade_command_outcome import TradeCommandAction, read_user_trade_command_outcome
 from capitalguard.application.services.channel_following import StaleChannelFollowing, list_channel_following, set_channel_following
 from capitalguard.application.services.price_service import PriceService
 from capitalguard.application.services.trade_service import TradeService
@@ -46,7 +47,7 @@ from capitalguard.application.services.authorized_analyst_dossier import _actual
 from capitalguard.application.services.summary_contract import _record_result, classify_record
 from capitalguard.infrastructure.db.models.channel_catalog import ChannelCatalog
 from capitalguard.infrastructure.db.plan_projection import (
-    is_scalar_recommendation_projection, scalar_recommendation_projection, scalar_user_trade_projection,
+    is_scalar_recommendation_projection, owned_personal_scalar_user_trade, scalar_recommendation_projection, scalar_user_trade_projection,
 )
 from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX, is_native_spot_paper_revision
 from capitalguard.application.services.channel_audit_scope import channel_audit_enabled
@@ -60,7 +61,7 @@ from capitalguard.application.services.market_data_service import (
     CURRENT_RECOMMENDATION_VENUE, RecommendationVenueSymbolRejected, require_recommendation_venue_symbol,
 )
 from capitalguard.application.services.web_venue_quote import resolve_web_venue_quote
-from capitalguard.application.services.web_command_service import WebCommandError, WebCommandService, WebConfirmationPending, WebMarketPreviewAlreadyUsed, WebMarketReviewChanged
+from capitalguard.application.services.web_command_service import WebCommandError, WebCommandService, WebConfirmationPending, WebMarketPreviewAlreadyUsed, WebMarketReviewChanged, WebTradeAttemptConflict, WebTradeAttemptRefused, WebTradeAttemptUnconfirmed
 from capitalguard.interfaces.telegram.helpers import _to_decimal
 from capitalguard.domain.entities import UserType
 from capitalguard.domain.financial_metrics import price_return_pct, effective_entry
@@ -139,6 +140,21 @@ class UserTradePartialCloseCommand(UserTradeCloseCommand):
 
 class UserTradeEntryUpdateCommand(UserTradeCloseCommand):
     entry: Decimal
+
+
+class UserTradeOutcomeRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    actor_telegram_id: int = Field(gt=0)
+    public_ref: str = Field(min_length=1, max_length=80)
+    action: TradeCommandAction
+    review_value: Decimal | None = Field(default=None, gt=0)
+    idempotency_key: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{15,127}$")
+
+    @model_validator(mode="after")
+    def require_applicable_review_value(self):
+        if (self.action in ("partial", "entry")) != (self.review_value is not None):
+            raise ValueError("Supply the exact review value only for partial close or pending entry")
+        return self
 
 
 class UserTradeCancelCommand(BaseModel):
@@ -482,14 +498,7 @@ def _serialize_trade_read_model(trade: UserTrade) -> dict[str, Any]:
 
 def _find_owned_user_trade_by_public_ref(session: Any, user_id: int, public_ref: str) -> UserTrade | None:
     """Resolve a trader-owned read model without exposing numeric-ID lookups."""
-    return session.execute(
-        select(UserTrade).where(
-            UserTrade.user_id == user_id,
-            UserTrade.public_ref == public_ref,
-            scalar_user_trade_projection(),
-            UserTrade.is_personal,  # M3: a tracked (WATCH) item is not a personal trade; 404 like the list, until a watch view exists
-        )
-    ).scalar_one_or_none()
+    return session.execute(owned_personal_scalar_user_trade(user_id, public_ref)).scalar_one_or_none()
 
 
 def _serialize_signal_health(value: Any) -> dict[str, Any]:
@@ -1204,6 +1213,28 @@ def _read_owned_paper_proof(telegram_id, public_ref, request):
             'paper_proof': {**proof, 'unavailable_reason': reason} if reason else proof,
             'events': committed_events,
         }
+
+
+@router.post("/read-models/trader/{telegram_id}/trade-command-outcome")
+@workspace_db_read
+def read_owned_user_trade_command_outcome(telegram_id: int, body: UserTradeOutcomeRequest, request: Request):
+    """Authenticated read-only recovery; the attempt key is never put in a URL."""
+    require_web_personal_reads()
+    require_core_service_key(request.headers.get("authorization"))
+    private = {"Cache-Control": "private, no-store"}
+    if body.actor_telegram_id != telegram_id:
+        raise HTTPException(status_code=403, detail="Command actor does not match the trader scope", headers=private)
+    with independent_read_session() as session:
+        if session.get_bind().dialect.name == 'postgresql':
+            session.execute(text("SET TRANSACTION READ ONLY"))
+            session.execute(text("SET LOCAL statement_timeout = '2s'"))
+        actor = _require_workspace_actor(session, telegram_id)
+        trade = _find_owned_user_trade_by_public_ref(session, actor.id, body.public_ref.strip())
+        if trade is None:
+            raise HTTPException(status_code=404, detail="Recommendation was not found", headers=private)
+        outcome = read_user_trade_command_outcome(session, actor_id=actor.id, actor_telegram_id=telegram_id, trade=trade,
+            action=body.action, idempotency_key=body.idempotency_key, review_value=body.review_value)
+        return JSONResponse(outcome, headers=private)
 
 
 @router.get("/read-models/trader/{telegram_id}/recommendations/{public_ref:path}")
@@ -2031,6 +2062,17 @@ async def retired_legacy_trade_action():
     raise HTTPException(status_code=410, detail="Legacy trade action endpoint is retired")
 
 
+def _owned_trade_command_error(error: WebCommandError) -> HTTPException:
+    for error_type, code in (
+        (WebTradeAttemptUnconfirmed, "OWNED_TRADE_ATTEMPT_UNCONFIRMED"),
+        (WebTradeAttemptConflict, "OWNED_TRADE_ATTEMPT_CONFLICT"),
+        (WebTradeAttemptRefused, "OWNED_TRADE_ATTEMPT_REFUSED"),
+    ):
+        if isinstance(error, error_type):
+            return HTTPException(status_code=409, detail={"code": code})
+    return HTTPException(status_code=409, detail=str(error))
+
+
 @router.post("/read-models/trader/{telegram_id}/recommendations/{public_ref:path}/commands/close")
 async def close_owned_user_trade(
     telegram_id: int,
@@ -2057,7 +2099,7 @@ async def close_owned_user_trade(
                 price_service=price_service,
             )
     except WebCommandError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+        raise _owned_trade_command_error(error) from error
 
 
 @router.post("/read-models/trader/{telegram_id}/recommendations/{public_ref:path}/commands/cancel")
@@ -2083,7 +2125,7 @@ async def cancel_owned_pending_user_trade(
                 lifecycle_service=lifecycle,
             )
     except WebCommandError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+        raise _owned_trade_command_error(error) from error
 
 
 @router.post("/read-models/trader/{telegram_id}/recommendations/{public_ref:path}/commands/partial-close")
@@ -2113,7 +2155,7 @@ async def partial_close_owned_user_trade(
                 price_service=price_service,
             )
     except WebCommandError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+        raise _owned_trade_command_error(error) from error
 
 
 @router.post("/read-models/trader/{telegram_id}/recommendations/{public_ref:path}/commands/move-stop-to-breakeven")
@@ -2139,7 +2181,7 @@ async def move_owned_user_trade_stop_to_breakeven(
                 lifecycle_service=lifecycle,
             )
     except WebCommandError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+        raise _owned_trade_command_error(error) from error
 
 
 @router.post("/read-models/trader/{telegram_id}/recommendations/{public_ref:path}/commands/update-entry")
@@ -2166,7 +2208,7 @@ async def update_owned_pending_user_trade_entry(
                 lifecycle_service=lifecycle,
             )
     except WebCommandError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+        raise _owned_trade_command_error(error) from error
 
 # ✅ RESTORED: Full Signal Analytics Endpoint
 @router.get("/signal/{rec_id}")

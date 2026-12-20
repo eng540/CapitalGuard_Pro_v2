@@ -1,3 +1,4 @@
+import { tradeCommandOutcomeInput } from "../shared/trade-command-outcome";
 import { historicalIntakeItemReason } from "@shared/web-intake";
 import type { CoreHistoricalIntakeBatch, CoreHistoricalIntakeResponse } from "./core-adapter";
 import { calculatePositionRisk } from "../shared/position-risk";
@@ -13,7 +14,7 @@ import { webResourceLimits, withRpcPermit } from "./_core/resource-limits";
 import { randomUUID } from "node:crypto";
 import { getWebUserCount } from "./db";
 import { adminProcedure, analystProcedure, ownUserTradeProcedure, protectedProcedure, router, traderProcedure } from "./_core/trpc";
-import {   coreCancelPendingUserTrade, coreCloseUserTrade, coreConfirmAnalystRecommendation, coreCreateHistoricalIntake, coreReadHistoricalIntakeOutcome, coreCorrectHistoricalItem, coreGetAnalystAssets, coreGetAnalystDashboard, coreGetApprovedSignalDiscovery, coreGetSignalDiscovery, coreListHistoricalIntake, coreGetHistoricalIntakeReport, coreGetAnalystPublicationChannels, coreGetAnalystRecommendationPublication, coreGetAnalysts, coreGetHistoricalIntake, coreGetHistoricalTrustQuality, coreGetHistoricalTrustReadiness, coreGetOperationsFeed, coreGetPrice, coreGetR5Readiness, coreGetSignal, coreGetTraderHistorical, coreGetTraderReadModel, coreGetTraderRecommendationDetail, coreGetTraderRecommendationPaperProof, coreGetTraderRecommendations, coreIngestHistoricalEvidence, coreListOwnerReviewBatches, coreMoveUserTradeStopToBreakeven, corePartialCloseUserTrade, corePreviewAnalystRecommendation, corePreviewHistoricalBatchReview, coreReplayHistoricalSignalFromBinance, coreReplayReviewedBatchFromBinance, coreRetryHistoricalReplay, coreReviewHistoricalBatch, coreUpdatePendingUserTradeEntry, probeCoreHealth } from "./core-adapter";
+import {   coreCancelPendingUserTrade, coreCloseUserTrade, coreConfirmAnalystRecommendation, coreCreateHistoricalIntake, coreReadHistoricalIntakeOutcome, coreReadUserTradeCommandOutcome, coreCorrectHistoricalItem, coreGetAnalystAssets, coreGetAnalystDashboard, coreGetApprovedSignalDiscovery, coreGetSignalDiscovery, coreListHistoricalIntake, coreGetHistoricalIntakeReport, coreGetAnalystPublicationChannels, coreGetAnalystRecommendationPublication, coreGetAnalysts, coreGetHistoricalIntake, coreGetHistoricalTrustQuality, coreGetHistoricalTrustReadiness, coreGetOperationsFeed, coreGetPrice, coreGetR5Readiness, coreGetSignal, coreGetTraderHistorical, coreGetTraderReadModel, coreGetTraderRecommendationDetail, coreGetTraderRecommendationPaperProof, coreGetTraderRecommendations, coreIngestHistoricalEvidence, coreListOwnerReviewBatches, coreMoveUserTradeStopToBreakeven, corePartialCloseUserTrade, corePreviewAnalystRecommendation, corePreviewHistoricalBatchReview, coreReplayHistoricalSignalFromBinance, coreReplayReviewedBatchFromBinance, coreRetryHistoricalReplay, coreReviewHistoricalBatch, coreUpdatePendingUserTradeEntry, probeCoreHealth } from "./core-adapter";
 import { coreReadPrivateLedgerSummary, coreReadChannelFollowing, coreSetChannelFollowing, coreAssignAnalyst, coreReadRecommendationAttempt, coreReadWorkspaceRole, HISTORICAL_INTAKE_KEY_REQUIRED } from "./core-adapter";
 import { coreGetAnalystDossier, coreCompareAnalysts, coreGetAnalystProof } from "./core-adapter";
 
@@ -277,6 +278,18 @@ export const capitalguardRouter = router({
   riskPlan: protectedProcedure.input(riskInput).mutation(({ input }) => calculateRiskPlan(input)),
   trader: router({
     portfolio: traderProcedure.query(() => coreOwnedSnapshot()),
+    // POST keeps attempt keys out of request URLs; this procedure can only read the command journal.
+    userTradeCommandOutcome: ownUserTradeProcedure.input(tradeCommandOutcomeInput.extend({ accountId: z.number().int().positive() })
+      .refine(input => (input.action === "partial" || input.action === "entry") === (input.reviewValue !== undefined)))
+      .mutation(async ({ ctx, input: { accountId, ...input } }) => {
+        ctx.res.setHeader("Cache-Control", "private, no-store");
+        if (accountId !== ctx.user.id) throw new TRPCError({ code: "FORBIDDEN", message: TELEGRAM_LAUNCH_REQUIRED });
+        try {
+          return await coreReadUserTradeCommandOutcome({ actorTelegramId: telegramIdFromWebSession(ctx.user.openId), ...input });
+        } catch {
+          throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "تعذرت قراءة إيصال الأمر من Core." });
+        }
+      }),
     closeUserTrade: ownUserTradeProcedure.input(z.object({ publicRef: z.string().trim().min(1).max(80), idempotencyKey: z.string().trim().min(16).max(128) })).mutation(({ ctx, input }) => coreCloseUserTrade({
       actorTelegramId: telegramIdFromWebSession(ctx.user.openId),
       publicRef: input.publicRef,

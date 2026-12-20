@@ -4,21 +4,25 @@ import logging
 
 import hashlib
 import json
+import math
 import re
 from datetime import datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from capitalguard.application.services.continuum_handoff_gate import ContinuumHandoffFacts, ContinuumHandoffGate
 from capitalguard.application.services.historical_evidence_ingestion_service import HistoricalEvidenceIngestionService
 from capitalguard.application.services.historical_owner_review_service import HistoricalOwnerReviewService
+from capitalguard.application.services.lifecycle_service import UserTradeManagementRejected
 from capitalguard.application.services.operational_admission_service import OperationalAdmissionService
 from capitalguard.application.services.operational_decision_service import OperationalDecisionService
 from capitalguard.config import settings
 from capitalguard.domain.entities import UserType
 from capitalguard.infrastructure.db.models import HistoricalForwardReceipt, HistoricalImportBatch, HistoricalSignal, HistoricalSignalEvidence, HistoricalSignalMaterialization, User, UserTrade, UserTradeStatusEnum, WebCommandAudit
+from capitalguard.infrastructure.db.plan_projection import owned_personal_scalar_user_trade
 from capitalguard.infrastructure.db.repository import UserRepository, user_trade_market
 
 
@@ -33,6 +37,18 @@ _BE_GUARD_REFUSALS = frozenset({
 
 class WebCommandError(ValueError):
     """Raised when a privileged Web command violates the Core command boundary."""
+
+
+class WebTradeAttemptUnconfirmed(WebCommandError):
+    """The reserved attempt has no committed terminal outcome; never execute it again."""
+
+
+class WebTradeAttemptConflict(WebCommandError):
+    """A reserved or existing key was submitted with a different request."""
+
+
+class WebTradeAttemptRefused(WebCommandError):
+    """A checked business refusal was committed without a trade mutation."""
 
 
 class WebMarketReviewChanged(WebCommandError):
@@ -827,6 +843,113 @@ class WebCommandService:
         )
         return response
 
+    async def _run_owned_trade_command(self, session, *, actor_telegram_id, public_ref, idempotency_key, command_type,
+                                       payload, apply, prepare=None):
+        key = self._validate_idempotency_key(idempotency_key)
+        actor = UserRepository(session).find_by_telegram_id(actor_telegram_id)
+        if actor is None or not actor.is_active:
+            raise WebCommandError("Active trader authorization required")
+        ref = public_ref.strip()
+        if not ref:
+            raise WebCommandError("UserTrade public reference is required")
+        actor_id = actor.id
+        owned = owned_personal_scalar_user_trade(actor_id, ref)
+        trade_id = session.scalar(owned.with_only_columns(UserTrade.id))
+        if trade_id is None:
+            raise WebCommandError("UserTrade was not found")
+        fingerprint = self._fingerprint(command_type, actor_telegram_id, "USER_TRADE", trade_id, {"public_ref": ref, **payload})
+        lookup = select(WebCommandAudit).where(WebCommandAudit.idempotency_key == key)
+        existing = session.scalar(lookup)
+        if existing is None:
+            try:
+                # Flush under a savepoint so a unique-key race cannot roll back an outer
+                # unit of work. The sole successful inserter owns the one execution.
+                with session.begin_nested():
+                    self._record(session, idempotency_key=key, command_type=command_type, actor_user_id=actor_id,
+                        target_type="USER_TRADE", target_id=trade_id, request_hash=fingerprint, response={}, status="PENDING")
+            except IntegrityError:
+                existing = session.scalar(lookup)
+                if existing is None:
+                    raise
+        if existing is not None:
+            if (existing.request_hash != fingerprint or existing.actor_user_id != actor_id
+                    or existing.target_type != "USER_TRADE" or existing.target_id != trade_id or existing.command_type != command_type):
+                raise WebTradeAttemptConflict("Idempotency key cannot be reused with a different command")
+            recorded = dict(existing.response_json or {})
+            recorded.pop("_meta", None)
+            if existing.status == "COMPLETED":
+                return recorded
+            if existing.status == "REFUSED":
+                raise WebTradeAttemptRefused(recorded.get("message", "Command rejected"))
+            raise WebTradeAttemptUnconfirmed("No committed outcome for this attempt")
+
+        # Boundary 1: the reservation survives a crash. A retry can read it but
+        # never acquire the right to execute it, even if we did not start applying.
+        session.commit()
+        after_commit = []
+        refusal = None
+        try:
+            prepared = await prepare(actor_id, trade_id) if prepare is not None else None
+            audit = session.scalar(lookup.with_for_update().execution_options(populate_existing=True))
+            if audit is None or audit.status != "PENDING" or audit.request_hash != fingerprint:
+                raise RuntimeError("Missing or changed trade command reservation")
+            try:
+                # A named business refusal rolls back the entire mutation block
+                # before we store its outcome. Infrastructure errors remain pending.
+                with session.begin_nested():
+                    if not session.scalar(select(User.is_active).where(User.id == actor_id)):
+                        raise WebCommandError("Active trader authorization required")
+                    trade = session.scalar(owned.where(UserTrade.id == trade_id).with_for_update().execution_options(populate_existing=True))
+                    if trade is None:
+                        raise WebCommandError("UserTrade was not found")
+                    response = await apply(trade, after_commit, prepared)
+            except (WebCommandError, UserTradeManagementRejected) as exc:
+                public_error = _wrap_command_error(exc) if isinstance(exc, UserTradeManagementRejected) else exc
+                refusal = WebTradeAttemptRefused(str(public_error))
+                response = {"ok": False, "reason": "COMMAND_REFUSED", "message": str(refusal)}
+            audit.status = "REFUSED" if refusal is not None else "COMPLETED"
+            audit.response_json = {**response, "_meta": audit.response_json["_meta"]}
+            # Boundary 2: lifecycle row, lifecycle event and terminal receipt
+            # are committed by this one transaction, before any side effects.
+            session.commit()
+        except BaseException:
+            session.rollback()
+            raise
+        if refusal is not None:
+            raise refusal
+        for dispatch in after_commit:
+            try:
+                await dispatch()
+            except Exception as exc:
+                logger.warning("UserTrade post-commit dispatch failed (%s)", type(exc).__name__)
+        return response
+
+    @staticmethod
+    def _owned_trade_stored_price(price):
+        value = Decimal(str(price))
+        if not value.is_finite() or not 0 < value < Decimal("1e12"):
+            raise WebCommandError("Price cannot be stored at the trade price precision")
+        stored = value.quantize(Decimal("0.00000001"), rounding=ROUND_HALF_UP)
+        if not 0 < stored < Decimal("1e12"):
+            raise WebCommandError("Price cannot be stored at the trade price precision")
+        return stored
+
+    @staticmethod
+    def _owned_entry_review_term(value: Decimal) -> str:
+        # Decimal.normalize() can drop significant digits via the ambient
+        # context. Keep terms exact, including inputs Core will refuse.
+        if not value.is_finite() or abs(value.adjusted()) > 100:
+            return str(value)
+        if value.is_zero():
+            return "0"
+        text = format(value, "f")
+        return text.rstrip("0").rstrip(".") if "." in text else text
+
+    @staticmethod
+    def _owned_trade_flush_receipt(session, trade, *fields):
+        session.flush()
+        session.refresh(trade, attribute_names=list(fields))
+
     async def close_user_trade(
         self,
         session: Session,
@@ -837,68 +960,36 @@ class WebCommandService:
         lifecycle_service,
         price_service,
     ) -> dict:
-        """Close only the caller-owned UserTrade using a Core-derived market price.
+        async def apply(trade, after_commit, _prepared):
+            if trade.status == UserTradeStatusEnum.CLOSED:
+                raise WebCommandError("UserTrade is already closed")
+            if trade.status == UserTradeStatusEnum.CANCELLED:
+                raise WebCommandError("UserTrade is already cancelled")
+            if trade.status != UserTradeStatusEnum.ACTIVATED:
+                raise WebCommandError("Pending UserTrade must be cancelled without a market price")
+            live_price = await price_service.get_cached_price(trade.asset, user_trade_market(trade), force_refresh=True, allow_coingecko=False)
+            if not isinstance(live_price, (int, float)) or not math.isfinite(live_price) or live_price <= 0:
+                raise WebCommandError("Trusted market price is unavailable; UserTrade was not changed")
+            closed_trade = await lifecycle_service.close_user_trade_async(
+                str(actor_telegram_id),
+                trade.id,
+                self._owned_trade_stored_price(live_price),
+                session, after_commit=after_commit,
+            )
+            self._owned_trade_flush_receipt(session, closed_trade, "status", "close_price")
+            response = {
+                "ok": True,
+                "entity_type": "USER_TRADE",
+                "public_ref": closed_trade.public_ref,
+                "status": getattr(closed_trade.status, "value", str(closed_trade.status)),
+                "close_price": float(closed_trade.close_price),
+                "replayed": False,
+            }
+            return response
 
-        Numeric identifiers never cross the command boundary.  The row is locked
-        and scoped by owner before lifecycle invocation; the completed outcome is
-        retained in WebCommandAudit for deterministic retries.
-        """
-        actor = UserRepository(session).find_by_telegram_id(actor_telegram_id)
-        if actor is None or not actor.is_active:
-            raise WebCommandError("Active trader authorization required")
-        normalized_ref = public_ref.strip()
-        if not normalized_ref:
-            raise WebCommandError("UserTrade public reference is required")
-        trade = session.query(UserTrade).filter(
-            UserTrade.user_id == actor.id,
-            UserTrade.public_ref == normalized_ref,
-        ).with_for_update().first()
-        if trade is None:
-            raise WebCommandError("UserTrade was not found")
-        request_hash = self._fingerprint(
-            self.CLOSE_USER_TRADE,
-            actor_telegram_id,
-            "USER_TRADE",
-            trade.id,
-            {"public_ref": normalized_ref},
-        )
-        existing = self._replay_or_reject(session, idempotency_key=idempotency_key, request_hash=request_hash)
-        if existing is not None:
-            return existing
-        if trade.status == UserTradeStatusEnum.CLOSED:
-            raise WebCommandError("UserTrade is already closed")
-        if trade.status == UserTradeStatusEnum.CANCELLED:
-            raise WebCommandError("UserTrade is already cancelled")
-        if trade.status != UserTradeStatusEnum.ACTIVATED:
-            raise WebCommandError("Pending UserTrade must be cancelled without a market price")
-        live_price = await price_service.get_cached_price(trade.asset, user_trade_market(trade), force_refresh=True, allow_coingecko=False)
-        if not isinstance(live_price, (int, float)) or live_price <= 0:
-            raise WebCommandError("Trusted market price is unavailable; UserTrade was not changed")
-        closed_trade = await lifecycle_service.close_user_trade_async(
-            str(actor_telegram_id),
-            trade.id,
-            Decimal(str(live_price)),
-            session,
-        )
-        response = {
-            "ok": True,
-            "entity_type": "USER_TRADE",
-            "public_ref": closed_trade.public_ref,
-            "status": getattr(closed_trade.status, "value", str(closed_trade.status)),
-            "close_price": float(closed_trade.close_price),
-            "replayed": False,
-        }
-        self._record(
-            session,
-            idempotency_key=idempotency_key,
-            command_type=self.CLOSE_USER_TRADE,
-            actor_user_id=actor.id,
-            target_type="USER_TRADE",
-            target_id=trade.id,
-            request_hash=request_hash,
-            response=response,
-        )
-        return response
+        return await self._run_owned_trade_command(session, actor_telegram_id=actor_telegram_id,
+            public_ref=public_ref, idempotency_key=idempotency_key, command_type=self.CLOSE_USER_TRADE,
+            payload={}, apply=apply)
 
     async def cancel_pending_user_trade(
         self,
@@ -909,58 +1000,31 @@ class WebCommandService:
         idempotency_key: str,
         lifecycle_service,
     ) -> dict:
-        actor = UserRepository(session).find_by_telegram_id(actor_telegram_id)
-        if actor is None or not actor.is_active:
-            raise WebCommandError("Active trader authorization required")
-        normalized_ref = public_ref.strip()
-        if not normalized_ref:
-            raise WebCommandError("UserTrade public reference is required")
-        trade = session.query(UserTrade).filter(
-            UserTrade.user_id == actor.id,
-            UserTrade.public_ref == normalized_ref,
-        ).with_for_update().first()
-        if trade is None:
-            raise WebCommandError("UserTrade was not found")
-        request_hash = self._fingerprint(
-            self.CANCEL_USER_TRADE,
-            actor_telegram_id,
-            "USER_TRADE",
-            trade.id,
-            {"public_ref": normalized_ref},
-        )
-        existing = self._replay_or_reject(session, idempotency_key=idempotency_key, request_hash=request_hash)
-        if existing is not None:
-            return existing
-        if trade.status == UserTradeStatusEnum.CANCELLED:
-            raise WebCommandError("UserTrade is already cancelled")
-        if trade.status not in (UserTradeStatusEnum.WATCHLIST, UserTradeStatusEnum.PENDING_ACTIVATION):
-            raise WebCommandError("Only a pending UserTrade can be cancelled")
-        try:
+        async def apply(trade, after_commit, _prepared):
+            if trade.status == UserTradeStatusEnum.CANCELLED:
+                raise WebCommandError("UserTrade is already cancelled")
+            if trade.status not in (UserTradeStatusEnum.WATCHLIST, UserTradeStatusEnum.PENDING_ACTIVATION):
+                raise WebCommandError("Only a pending UserTrade can be cancelled")
             cancelled_trade = await lifecycle_service.cancel_pending_user_trade_async(
-                str(actor_telegram_id), trade.id, session,
+                str(actor_telegram_id), trade.id, session, after_commit=after_commit,
             )
-        except ValueError as exc:
-            raise _wrap_command_error(exc) from exc
-        response = {
-            "ok": True,
-            "entity_type": "USER_TRADE",
-            "public_ref": cancelled_trade.public_ref,
-            "status": getattr(cancelled_trade.status, "value", str(cancelled_trade.status)),
-            "close_price": None,
-            "pnl_percentage": None,
-            "replayed": False,
-        }
-        self._record(
-            session,
-            idempotency_key=idempotency_key,
-            command_type=self.CANCEL_USER_TRADE,
-            actor_user_id=actor.id,
-            target_type="USER_TRADE",
-            target_id=trade.id,
-            request_hash=request_hash,
-            response=response,
-        )
-        return response
+            self._owned_trade_flush_receipt(session, cancelled_trade, "status", "close_price", "pnl_percentage")
+            if cancelled_trade.close_price is not None or cancelled_trade.pnl_percentage is not None:
+                raise RuntimeError("Pending cancellation did not store a no-fill result")
+            response = {
+                "ok": True,
+                "entity_type": "USER_TRADE",
+                "public_ref": cancelled_trade.public_ref,
+                "status": getattr(cancelled_trade.status, "value", str(cancelled_trade.status)),
+                "close_price": None,
+                "pnl_percentage": None,
+                "replayed": False,
+            }
+            return response
+
+        return await self._run_owned_trade_command(session, actor_telegram_id=actor_telegram_id,
+            public_ref=public_ref, idempotency_key=idempotency_key, command_type=self.CANCEL_USER_TRADE,
+            payload={}, apply=apply)
 
     async def partial_close_user_trade(
         self,
@@ -973,72 +1037,54 @@ class WebCommandService:
         lifecycle_service,
         price_service,
     ) -> dict:
-        """Partially close an owned activated UserTrade using a Core market price only."""
-        actor = UserRepository(session).find_by_telegram_id(actor_telegram_id)
-        if actor is None or not actor.is_active:
-            raise WebCommandError("Active trader authorization required")
-        normalized_ref = public_ref.strip()
-        if not normalized_ref:
-            raise WebCommandError("UserTrade public reference is required")
         requested_percent = Decimal(str(close_percent))
-        if not requested_percent.is_finite() or requested_percent <= Decimal("0"):
-            raise WebCommandError("Partial close percentage must be a positive finite value")
-        trade = session.query(UserTrade).filter(
-            UserTrade.user_id == actor.id,
-            UserTrade.public_ref == normalized_ref,
-        ).with_for_update().first()
-        if trade is None:
-            raise WebCommandError("UserTrade was not found")
-        request_hash = self._fingerprint(
-            self.PARTIAL_CLOSE_USER_TRADE,
-            actor_telegram_id,
-            "USER_TRADE",
-            trade.id,
-            {"public_ref": normalized_ref, "close_percent": str(requested_percent)},
-        )
-        existing = self._replay_or_reject(session, idempotency_key=idempotency_key, request_hash=request_hash)
-        if existing is not None:
-            return existing
-        if trade.status == UserTradeStatusEnum.CLOSED:
-            raise WebCommandError("UserTrade is already closed")
-        if trade.status == UserTradeStatusEnum.CANCELLED:
-            raise WebCommandError("UserTrade is already cancelled")
-        if trade.status != UserTradeStatusEnum.ACTIVATED:
-            raise WebCommandError("Only an activated UserTrade can be partially closed at a market price")
-        remaining_percent = Decimal(str(trade.open_size_percent))
-        if requested_percent >= remaining_percent:
-            raise WebCommandError("Partial close percentage must be less than the remaining open size; use full close")
-        live_price = await price_service.get_cached_price(trade.asset, user_trade_market(trade), force_refresh=True, allow_coingecko=False)
-        if not isinstance(live_price, (int, float)) or live_price <= 0:
-            raise WebCommandError("Trusted market price is unavailable; UserTrade was not changed")
-        updated_trade = await lifecycle_service.partial_close_user_trade_async(
-            str(actor_telegram_id),
-            trade.id,
-            requested_percent,
-            Decimal(str(live_price)),
-            session,
-        )
-        response = {
-            "ok": True,
-            "entity_type": "USER_TRADE",
-            "public_ref": updated_trade.public_ref,
-            "status": getattr(updated_trade.status, "value", str(updated_trade.status)),
-            "closed_percent": float(requested_percent),
-            "remaining_open_size_percent": float(updated_trade.open_size_percent),
-            "partial_close_price": float(live_price),
-            "replayed": False,
-        }
-        self._record(
-            session,
-            idempotency_key=idempotency_key,
-            command_type=self.PARTIAL_CLOSE_USER_TRADE,
-            actor_user_id=actor.id,
-            target_type="USER_TRADE",
-            target_id=trade.id,
-            request_hash=request_hash,
-            response=response,
-        )
-        return response
+        async def apply(trade, after_commit, _prepared):
+            if not requested_percent.is_finite() or requested_percent <= 0:
+                raise WebCommandError("Partial close percentage must be a positive finite value")
+            if trade.status == UserTradeStatusEnum.CLOSED:
+                raise WebCommandError("UserTrade is already closed")
+            if trade.status == UserTradeStatusEnum.CANCELLED:
+                raise WebCommandError("UserTrade is already cancelled")
+            if trade.status != UserTradeStatusEnum.ACTIVATED:
+                raise WebCommandError("Only an activated UserTrade can be partially closed at a market price")
+            remaining_percent = Decimal(str(trade.open_size_percent))
+            if requested_percent >= remaining_percent:
+                raise WebCommandError("Partial close percentage must be less than the remaining open size; use full close")
+            effective_percent = requested_percent.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            if effective_percent != requested_percent:
+                raise WebCommandError("Reviewed partial close percentage exceeds stored precision")
+            if not 0 < effective_percent < remaining_percent:
+                raise WebCommandError("Partial close does not change a storable portion below the remaining size")
+            live_price = await price_service.get_cached_price(trade.asset, user_trade_market(trade), force_refresh=True, allow_coingecko=False)
+            if not isinstance(live_price, (int, float)) or not math.isfinite(live_price) or live_price <= 0:
+                raise WebCommandError("Trusted market price is unavailable; UserTrade was not changed")
+            stored_price = self._owned_trade_stored_price(live_price)
+            updated_trade = await lifecycle_service.partial_close_user_trade_async(
+                str(actor_telegram_id),
+                trade.id,
+                effective_percent,
+                stored_price,
+                session, after_commit=after_commit,
+            )
+            self._owned_trade_flush_receipt(session, updated_trade, "status", "open_size_percent")
+            actual_percent = remaining_percent - updated_trade.open_size_percent
+            if actual_percent != effective_percent:
+                raise RuntimeError("Stored partial close does not match its event")
+            response = {
+                "ok": True,
+                "entity_type": "USER_TRADE",
+                "public_ref": updated_trade.public_ref,
+                "status": getattr(updated_trade.status, "value", str(updated_trade.status)),
+                "closed_percent": float(actual_percent),
+                "remaining_open_size_percent": float(updated_trade.open_size_percent),
+                "partial_close_price": float(stored_price),
+                "replayed": False,
+            }
+            return response
+
+        return await self._run_owned_trade_command(session, actor_telegram_id=actor_telegram_id,
+            public_ref=public_ref, idempotency_key=idempotency_key, command_type=self.PARTIAL_CLOSE_USER_TRADE,
+            payload={"close_percent": str(requested_percent)}, apply=apply)
 
     async def move_user_trade_stop_to_breakeven(
         self,
@@ -1049,77 +1095,44 @@ class WebCommandService:
         idempotency_key: str,
         lifecycle_service,
     ) -> dict:
-        """Move a caller-owned activated UserTrade stop to its Core-held entry only."""
-        actor = UserRepository(session).find_by_telegram_id(actor_telegram_id)
-        if actor is None or not actor.is_active:
-            raise WebCommandError("Active trader authorization required")
-        normalized_ref = public_ref.strip()
-        if not normalized_ref:
-            raise WebCommandError("UserTrade public reference is required")
-        # BE price guard: the external price fetch happens BEFORE the row lock below (plain column read, no lock).
-        be_snapshot = None
-        snapshot_fn = getattr(lifecycle_service, "snapshot_breakeven_price_async", None)
-        if snapshot_fn is not None:
-            identity_fn = getattr(lifecycle_service, "user_trade_be_identity", None)
-            if identity_fn is not None:
-                pre_identity = identity_fn(session, UserTrade.user_id == actor.id, UserTrade.public_ref == normalized_ref)
-            else:
-                pre_identity = session.query(UserTrade.asset).filter(
-                    UserTrade.user_id == actor.id,
-                    UserTrade.public_ref == normalized_ref,
-                ).scalar()
-            be_snapshot = await snapshot_fn(pre_identity)
-        trade = session.query(UserTrade).filter(
-            UserTrade.user_id == actor.id,
-            UserTrade.public_ref == normalized_ref,
-        ).with_for_update().first()
-        if trade is None:
-            raise WebCommandError("UserTrade was not found")
-        request_hash = self._fingerprint(
-            self.MOVE_USER_TRADE_STOP_TO_BREAKEVEN,
-            actor_telegram_id,
-            "USER_TRADE",
-            trade.id,
-            {"public_ref": normalized_ref},
-        )
-        existing = self._replay_or_reject(session, idempotency_key=idempotency_key, request_hash=request_hash)
-        if existing is not None:
-            return existing
-        if trade.status == UserTradeStatusEnum.CLOSED:
-            raise WebCommandError("UserTrade is already closed")
-        if trade.status == UserTradeStatusEnum.CANCELLED:
-            raise WebCommandError("UserTrade is already cancelled")
-        if trade.status != UserTradeStatusEnum.ACTIVATED:
-            raise WebCommandError("Only an activated UserTrade can move its stop to breakeven")
-        try:
-            snapshot_kw = {"be_price_snapshot": be_snapshot} if be_snapshot is not None else {}
-            updated_trade = await lifecycle_service.move_user_trade_stop_to_breakeven_async(
-                str(actor_telegram_id), trade.id, session, **snapshot_kw,
-            )
-        except ValueError as exc:
-            # Only the BE price guard's two static refusals are surfaced; any other ValueError keeps propagating.
-            if str(exc) in _BE_GUARD_REFUSALS:
-                raise WebCommandError(str(exc)) from exc
-            raise
-        response = {
-            "ok": True,
-            "entity_type": "USER_TRADE",
-            "public_ref": updated_trade.public_ref,
-            "status": getattr(updated_trade.status, "value", str(updated_trade.status)),
-            "stop_loss": float(updated_trade.stop_loss),
-            "replayed": False,
-        }
-        self._record(
-            session,
-            idempotency_key=idempotency_key,
-            command_type=self.MOVE_USER_TRADE_STOP_TO_BREAKEVEN,
-            actor_user_id=actor.id,
-            target_type="USER_TRADE",
-            target_id=trade.id,
-            request_hash=request_hash,
-            response=response,
-        )
-        return response
+        async def prepare(actor_id, trade_id):
+            snapshot = getattr(lifecycle_service, "snapshot_breakeven_price_async", None)
+            if snapshot is None:
+                return None
+            identity = lifecycle_service.user_trade_be_identity(session, UserTrade.user_id == actor_id, UserTrade.id == trade_id)
+            return await snapshot(identity)
+
+        async def apply(trade, after_commit, be_snapshot):
+            if trade.status == UserTradeStatusEnum.CLOSED:
+                raise WebCommandError("UserTrade is already closed")
+            if trade.status == UserTradeStatusEnum.CANCELLED:
+                raise WebCommandError("UserTrade is already cancelled")
+            if trade.status != UserTradeStatusEnum.ACTIVATED:
+                raise WebCommandError("Only an activated UserTrade can move its stop to breakeven")
+            try:
+                snapshot_kw = {"be_price_snapshot": be_snapshot} if be_snapshot is not None else {}
+                updated_trade = await lifecycle_service.move_user_trade_stop_to_breakeven_async(
+                    str(actor_telegram_id), trade.id, session, after_commit=after_commit, **snapshot_kw,
+                )
+            except ValueError as exc:
+                # Only the BE price guard's two static refusals are surfaced; any other ValueError keeps propagating.
+                if str(exc) in _BE_GUARD_REFUSALS:
+                    raise WebCommandError(str(exc)) from exc
+                raise
+            self._owned_trade_flush_receipt(session, updated_trade, "status", "stop_loss")
+            response = {
+                "ok": True,
+                "entity_type": "USER_TRADE",
+                "public_ref": updated_trade.public_ref,
+                "status": getattr(updated_trade.status, "value", str(updated_trade.status)),
+                "stop_loss": float(updated_trade.stop_loss),
+                "replayed": False,
+            }
+            return response
+
+        return await self._run_owned_trade_command(session, actor_telegram_id=actor_telegram_id,
+            public_ref=public_ref, idempotency_key=idempotency_key, command_type=self.MOVE_USER_TRADE_STOP_TO_BREAKEVEN,
+            payload={}, apply=apply, prepare=prepare)
 
     async def update_pending_user_trade_entry(
         self,
@@ -1131,58 +1144,37 @@ class WebCommandService:
         idempotency_key: str,
         lifecycle_service,
     ) -> dict:
-        actor = UserRepository(session).find_by_telegram_id(actor_telegram_id)
-        if actor is None or not actor.is_active:
-            raise WebCommandError("Active trader authorization required")
-        normalized_ref = public_ref.strip()
         requested_entry = Decimal(str(entry))
-        if not normalized_ref:
-            raise WebCommandError("UserTrade public reference is required")
-        if not requested_entry.is_finite() or requested_entry <= Decimal("0"):
-            raise WebCommandError("UserTrade entry must be a positive finite value")
-        trade = session.query(UserTrade).filter(
-            UserTrade.user_id == actor.id,
-            UserTrade.public_ref == normalized_ref,
-        ).with_for_update().first()
-        if trade is None:
-            raise WebCommandError("UserTrade was not found")
-        request_hash = self._fingerprint(
-            self.UPDATE_PENDING_USER_TRADE_ENTRY,
-            actor_telegram_id,
-            "USER_TRADE",
-            trade.id,
-            {"public_ref": normalized_ref, "entry": format(requested_entry.normalize(), "f")},
-        )
-        existing = self._replay_or_reject(session, idempotency_key=idempotency_key, request_hash=request_hash)
-        if existing is not None:
-            return existing
-        if trade.status not in (UserTradeStatusEnum.WATCHLIST, UserTradeStatusEnum.PENDING_ACTIVATION):
-            raise WebCommandError("Only a non-activated UserTrade entry can be amended")
-        try:
+        async def apply(trade, after_commit, _prepared):
+            if not requested_entry.is_finite() or requested_entry <= 0:
+                raise WebCommandError("UserTrade entry must be a positive finite value")
+            if trade.status not in (UserTradeStatusEnum.WATCHLIST, UserTradeStatusEnum.PENDING_ACTIVATION):
+                raise WebCommandError("Only a non-activated UserTrade entry can be amended")
+            previous_entry = trade.entry
+            stored_entry = self._owned_trade_stored_price(requested_entry)
+            if stored_entry != requested_entry:
+                raise WebCommandError("Reviewed pending entry exceeds stored precision")
+            if previous_entry == stored_entry:
+                raise WebCommandError("Pending entry does not change at the stored price precision")
             updated_trade = await lifecycle_service.update_pending_user_trade_entry_async(
-                str(actor_telegram_id), trade.id, requested_entry, session,
+                str(actor_telegram_id), trade.id, stored_entry, session, after_commit=after_commit,
             )
-        except ValueError as exc:
-            raise _wrap_command_error(exc) from exc
-        response = {
-            "ok": True,
-            "entity_type": "USER_TRADE",
-            "public_ref": updated_trade.public_ref,
-            "status": getattr(updated_trade.status, "value", str(updated_trade.status)),
-            "entry": float(updated_trade.entry),
-            "replayed": False,
-        }
-        self._record(
-            session,
-            idempotency_key=idempotency_key,
-            command_type=self.UPDATE_PENDING_USER_TRADE_ENTRY,
-            actor_user_id=actor.id,
-            target_type="USER_TRADE",
-            target_id=trade.id,
-            request_hash=request_hash,
-            response=response,
-        )
-        return response
+            self._owned_trade_flush_receipt(session, updated_trade, "status", "entry")
+            if updated_trade.entry == previous_entry or updated_trade.entry != stored_entry:
+                raise RuntimeError("Stored pending entry does not match its event")
+            response = {
+                "ok": True,
+                "entity_type": "USER_TRADE",
+                "public_ref": updated_trade.public_ref,
+                "status": getattr(updated_trade.status, "value", str(updated_trade.status)),
+                "entry": float(updated_trade.entry),
+                "replayed": False,
+            }
+            return response
+
+        return await self._run_owned_trade_command(session, actor_telegram_id=actor_telegram_id,
+            public_ref=public_ref, idempotency_key=idempotency_key, command_type=self.UPDATE_PENDING_USER_TRADE_ENTRY,
+            payload={"entry": self._owned_entry_review_term(requested_entry)}, apply=apply)
 
     def recommendation_attempt(self, session: Session, *, actor_telegram_id: int, attempt_ref: str) -> dict:
         actor = self.require_analyst(session, actor_telegram_id)
