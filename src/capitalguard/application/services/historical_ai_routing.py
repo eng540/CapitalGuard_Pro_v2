@@ -124,7 +124,10 @@ def _hydrate(raw: Any, *, retain_missing_stop: bool = False) -> Optional[dict[st
     elif not asset.endswith(("USDT", "USDC")):
         asset += "USDT"   # a bare base (XRP) is the USDT pair; the contract still matches the written base in the text
     out = {"asset": asset, "side": side, "entry": entry, "stop_loss": stop, "targets": targets}
-    market = str(raw.get("market") or "").upper()
+    raw_market = str(raw.get("market") or "").strip().upper()
+    market = {"FUTURE": "FUTURES", "PERP": "FUTURES", "PERPETUAL": "FUTURES",
+              "العقود الآجلة": "FUTURES", "عقود آجلة": "FUTURES", "فيوتشر": "FUTURES",
+              "السوق الفوري": "SPOT", "فوري": "SPOT", "سبوت": "SPOT"}.get(raw_market, raw_market)
     if market in {"SPOT", "FUTURES"}:
         out["market"] = market
     high = _dec(raw.get("entry_high")) if raw.get("entry_high") not in (None, "") else None

@@ -344,6 +344,7 @@ class HistoricalForwardingService:
             )
             .where(
                 HistoricalMessageRevision.message_id == canonical.id,
+                HistoricalSignalMaterialization.materialization_kind != "USER_CORRECTED_RECOMMENDATION",
             )
             .order_by(HistoricalReplayRun.id.desc())  # newest run; completed_at is NULL on FAILED runs and sorts first in Postgres DESC
         ).scalars().first()
@@ -968,7 +969,7 @@ class HistoricalForwardingService:
                 # fallback note when the Futures series was unavailable), else explicit missing provenance.
                 _market = getattr(signal, "market", None)
                 if _market:
-                    _m, _mb = str(_market), "WRITTEN"
+                    _m, _mb = str(_market), ("USER_CONFIRMED" if item.get("market_source") == "USER_CONFIRMED" else "WRITTEN")
                 elif replay.get("assumed_market"):
                     _m, _mb = str(replay["assumed_market"]), "ASSUMED"
                 else:
@@ -1028,7 +1029,8 @@ class HistoricalForwardingService:
         materialization = None
         if revision is not None:
             materialization = session.execute(
-                select(HistoricalSignalMaterialization).where(HistoricalSignalMaterialization.revision_id == revision.id)
+                select(HistoricalSignalMaterialization).where(HistoricalSignalMaterialization.revision_id == revision.id,
+                    HistoricalSignalMaterialization.materialization_kind != "USER_CORRECTED_RECOMMENDATION")
             ).scalars().first()
         if materialization is None:
             # Nothing was ever materialized for this receipt. It is shown with its reason; it is not queued for review.
@@ -1209,6 +1211,60 @@ class HistoricalForwardingService:
                 "replay_status": replay.get("status"),
             }
         return report
+
+    def run_confirmed_correction(self, session, *, batch_id, receipt_id, chat_id, request_id,
+                                 replay_end=None, provider=None):
+        """Same G5/G6 engines, but scoped to a single private, already-approved G4 record.
+
+        The original batch's preview, classifier, recommendation and metrics do not acquire the user's edits.
+        """
+        from .historical_confirmed_correction import bind_source, find_correction, source_binding
+        from .historical_single_truth import single_truth_record, projection_from_record
+
+        receipt = session.scalar(select(HistoricalForwardReceipt).where(
+            HistoricalForwardReceipt.id == receipt_id).with_for_update())
+        if receipt is None or receipt.batch_id != batch_id:
+            raise HistoricalSignalValidationError("Correction receipt no longer available")
+        batch, receipt, revision = bind_source(
+            session, binding=source_binding(receipt), owner_id=receipt.forwarding_user_id,
+            receiver_chat_id=chat_id, source_chat_id=receipt.source_chat_id,
+            source_message_id=receipt.source_message_id, source_time=receipt.source_message_timestamp)
+        draft = find_correction(session, revision_id=revision.id, request_id=request_id, lock=True)
+        reading = single_truth_record(session, receipt.id, HistoricalForwardReceipt, correction_draft=draft) if draft else None
+        if not reading or not self._canonical_auto_batch(session, batch):
+            raise HistoricalSignalValidationError("Correction provenance no longer available")
+        projection = projection_from_record(reading, {}, None)
+        if (draft.evidence_chain_json or {}).get("replay_item") is not None:
+            return receipt, reading, projection, draft.evidence_chain_json["replay_item"]
+        evidence = self.evidence_ingestion_service.ingest_automatic_forward_receipt(
+            session, batch_id=batch.id, receipt=receipt, policy_version=self.AUTO_PROGRESS_POLICY)
+        if evidence is None or revision.evidence_id != evidence.id or evidence.raw_text != receipt.raw_text:
+            raise HistoricalSignalMaterializationBlocked("MATERIALIZATION_BLOCKED:CORRECTION_EVIDENCE_REQUIRED")
+        signal = self.materialization_service.materialize(session, draft_id=draft.id)
+        bridge = session.scalar(select(HistoricalSignalMaterialization).where(
+            HistoricalSignalMaterialization.draft_id == draft.id))
+        start = self._utc(signal.decision_timestamp)
+        end = self._utc(replay_end) or datetime.now(timezone.utc)
+        interval = self._auto_replay_interval(start, end)
+        if interval == "1d":
+            interval = "1m"
+        item = {"receipt_id": receipt.id, "correction_request_id": request_id, "market_source": "USER_CONFIRMED",
+                "materialization_status": "MATERIALIZED", "signal_id": signal.id, "source_timestamp": start.isoformat()}
+        with session.begin_nested():
+            replay = self.replay_service.replay_g6(session, signal_id=signal.id, materialization_id=bridge.id,
+                                                  start=start, replay_end=end, interval=interval, provider=provider)
+            run = replay.get("run")
+            events = replay.get("events") or []
+            status = replay.get("status") or "FAILED"
+            item.update(status="REPLAYED" if status in {"COMPLETED", "COMPLETED_UNVERIFIABLE"} else status,
+                        replay_status=status, replay_run_id=getattr(run, "id", None), event_count=len(events),
+                        last_event=getattr(events[-1], "event_type", None) if events else None,
+                        interval=interval, coverage_status=getattr(run, "coverage_status", None),
+                        lifecycle_status=self._lifecycle_status(signal, events))
+            self._attach_measurement(item, signal, events, replay, status, start)
+        draft.evidence_chain_json = {**draft.evidence_chain_json, "replay_item": self._persistable_items([item])[0]}
+        session.flush()
+        return receipt, reading, projection, item
 
     def auto_progress_canonical_batch(
         self,

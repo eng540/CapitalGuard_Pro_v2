@@ -56,6 +56,26 @@ jobs:
       - name: G6 and Core tests
         run: pytest -q
 
+  ai-service-image-boot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Detect ai-service changes
+        id: ai-change
+        env:
+          BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          AFTER: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if ! git cat-file -e "${BEFORE:-none}^{commit}" 2>/dev/null || ! git diff --quiet "$BEFORE" "$AFTER" -- ai_service; then
+            echo 'needed=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build and boot the ai-service image without provider access
+        if: steps.ai-change.outputs.needed == 'true'
+        run: bash scripts/verify_ai_service_image_boot.sh
+
   fresh-postgres-migration:
     runs-on: ubuntu-latest
     services:
@@ -385,6 +405,10 @@ jobs:
           if skipped or bad or len(cases) != len(expected) or names != expected:
               raise SystemExit(f'Channel-audit reconciliation PostgreSQL selection incomplete: {sorted(names)}')
           PY_XML
+      - name: Confirmed Bot and Web replay on PostgreSQL
+        env:
+          CG_TEST_PG_CORRECTION_URL: postgresql+psycopg2://postgres@127.0.0.1:5432/cg_test_ci
+        run: pytest -q tests/test_confirmed_market_reading_v3.py
       - name: Dump PostgreSQL activity and locks (only if the migrations step failed or timed out)
         if: failure() || cancelled()
         run: |

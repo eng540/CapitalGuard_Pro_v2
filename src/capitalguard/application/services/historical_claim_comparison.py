@@ -80,6 +80,7 @@ def compare_claim_to_reviewed_original(session, *, receipt: HistoricalForwardRec
         HistoricalSignalMaterialization, HistoricalSignalMaterialization.id == HistoricalReplayRun.materialization_id,
     ).where(
         HistoricalSignalMaterialization.revision_id == latest[0],
+        HistoricalSignalMaterialization.materialization_kind != "USER_CORRECTED_RECOMMENDATION",
         HistoricalSignalMaterialization.materialization_kind == "NEW_RECOMMENDATION",
     ).order_by(HistoricalReplayRun.id.desc()).limit(1)).first()
     if (run is None or run.status != "COMPLETED" or run.coverage_status != "FULL" or run.ambiguity_status != "NONE"

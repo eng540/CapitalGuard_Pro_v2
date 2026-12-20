@@ -45,7 +45,7 @@ _CLOSE_REASON_AR = {
 
 _SIGN_AR = {"WIN": "ربح", "LOSS": "خسارة", "BREAKEVEN": "تعادل", "NONE": ""}
 
-_MARKET_BASIS_AR = {"WRITTEN": "مذكور", "INFERRED": "مستنتج", "ASSUMED": "افتراضي"}
+_MARKET_BASIS_AR = {"WRITTEN": "مذكور", "INFERRED": "مستنتج", "ASSUMED": "افتراضي", "USER_CONFIRMED": "مصحح بتأكيد المستخدم"}
 
 # A marking only: no renderer drops lines by it and there is no channel variant. It records that
 # the measurement (simulation) card is intended for private surfaces; actual surface selection

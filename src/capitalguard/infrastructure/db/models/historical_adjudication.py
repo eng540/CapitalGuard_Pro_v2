@@ -3,11 +3,12 @@ from .base import Base, JSON_TYPE
 
 class HistoricalRecommendationDraft(Base):
     __tablename__ = "historical_recommendation_drafts"
-    __table_args__ = (UniqueConstraint("revision_id", "draft_kind", name="uq_hist_draft_revision_kind"),)
+    __table_args__ = (UniqueConstraint("revision_id", "draft_kind", "correction_request_id", name="uq_hist_draft_revision_kind_request"),)
     id = Column(Integer, primary_key=True)
     revision_id = Column(Integer, ForeignKey("historical_message_revisions.id", ondelete="CASCADE"), nullable=False, index=True)
     related_draft_id = Column(Integer, ForeignKey("historical_recommendation_drafts.id", ondelete="SET NULL"), nullable=True, index=True)
     draft_kind = Column(String(40), nullable=False, index=True)
+    correction_request_id = Column(String(40), nullable=False, server_default="")
     confidence_score = Column(Numeric(5,4), nullable=False)
     status = Column(String(24), nullable=False, server_default="DRAFT", index=True)
     evidence_chain_json = Column(JSON_TYPE, nullable=False)

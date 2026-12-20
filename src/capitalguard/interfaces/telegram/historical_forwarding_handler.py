@@ -401,7 +401,7 @@ def _edit_offer_for_single_card(session, parsed_results, source_label, *, semant
         channel["message_id"] = receipt.source_message_id
     if not semantic_review:
         return {"reading": reading, "published_at": published, "raw_text": raw_text, "channel": channel,
-                "source_message_id": getattr(receipt, "source_message_id", None)}
+                "receipt_id": receipt.id if receipt else None, "source_message_id": getattr(receipt, "source_message_id", None)}
     projection = meta.get("semantic_projection") or {}
     return {"reading": reading, "published_at": published, "channel": channel, "receipt_id": int(rid),
             "source_message_id": getattr(receipt, "source_message_id", None),
@@ -625,7 +625,10 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
     if not batch_id or not chat_id:
         return
     _cancel = threading.Event()
-    _slot = _auto_slots(context).setdefault(batch_id, {})
+    correction_id = data.get("correction_request_id")
+    correction_receipt_id = data.get("correction_receipt_id")
+    slot_key = (batch_id, correction_id) if correction_receipt_id is not None else batch_id
+    _slot = _auto_slots(context).setdefault(slot_key, {})
     _slot["started"] = True  # a forward arriving from now on opens its own batch and its own reply target
 
     @contextmanager
@@ -640,6 +643,18 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
         # Synchronous DB, gate and replay work. It runs in a worker thread so a slow provider or query can never freeze the
         # update loop, /ready or other users; the caller bounds it with FINALIZE_TIMEOUT_SECONDS.
         with _finalize_transaction() as session:
+            if correction_receipt_id is not None:
+                receipt, record, projection, result = HistoricalForwardingService().run_confirmed_correction(
+                    session, batch_id=batch_id, receipt_id=correction_receipt_id, chat_id=chat_id,
+                    request_id=correction_id)
+                values = projection["canonical"]
+                values = {**values, "targets": [{"price": t["price"], "close_percent": t["pct"]}
+                                                for t in record["reading"]["target_levels"]]}
+                card = build_single_result_card(values, temporal_route="HISTORICAL_CANDIDATE", internal_status="SUCCESS",
+                    source_timestamp=receipt.source_message_timestamp, source_title=(receipt.metadata_json or {}).get("source_title"),
+                    provenance=projection, replay_result=result, allowed_actions=[],
+                    callback_data_factory=lambda action: f"{PREVIEW_ACTION_PREFIX}:{batch_id}:{action}")
+                return card.text, card.reply_markup
             preview = FrictionlessIngestionService().preview(session, batch_id=batch_id)
             parsed_count = 0
             partial_count = 0
@@ -1050,8 +1065,8 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
         if not edited:
             await context.bot.send_message(chat_id=chat_id, text=error_text, reply_to_message_id=_slot.get("reply_to"), allow_sending_without_reply=True)
     finally:
-        _auto_slots(context).pop(batch_id, None)
-        if context.user_data.get(AUTO_BATCH_KEY) == batch_id:
+        _auto_slots(context).pop(slot_key, None)
+        if correction_receipt_id is None and context.user_data.get(AUTO_BATCH_KEY) == batch_id:
             context.user_data.pop(AUTO_BATCH_KEY, None)
 
 
@@ -1445,6 +1460,41 @@ async def direct_historical_forward_handler(
         return
 
     details = _origin_details(message)
+    if correction_request_id:
+        from capitalguard.application.services.historical_confirmed_correction import (
+            bind_source, confirmed_record, store_confirmation,
+        )
+        from capitalguard.interfaces.telegram.text_signal_handler import correction_blockers
+
+        values = kwargs.get("corrected_reading")
+        blockers = correction_blockers(values) if isinstance(values, dict) else ["لا توجد قراءة مصححة مؤكدة."]
+        if blockers:
+            await message.reply_text(blockers[0])
+            return {"accepted": False}
+        try:
+            batch, receipt, revision = bind_source(
+                db_session, binding=kwargs.get("original_source"), owner_id=db_user.id,
+                receiver_chat_id=message.chat_id, source_chat_id=details["source_chat_id"],
+                source_message_id=details["source_message_id"], source_time=details["source_timestamp"], nowait=True)
+            if not HistoricalForwardingService()._canonical_auto_batch(db_session, batch):
+                raise ValueError("Original batch cannot reach the replay gate")
+            _, created = store_confirmation(db_session, batch=batch, receipt=receipt, revision=revision,
+                                            owner_id=db_user.id, request_id=correction_request_id,
+                                            record=confirmed_record(values))
+        except ValueError:
+            await message.reply_text("تعذّر ربط التصحيح بالأصل الموثّق لهذه الرسالة.")
+            return {"accepted": False}
+        batch_id, receipt_id = batch.id, receipt.id
+
+        async def present_correction():
+            await _queue_direct_intake_result(context, message, batch_id, correction_request_id=correction_request_id,
+                                              correction_receipt_id=receipt_id)
+
+        if not queue_telegram_after_commit(db_session, present_correction):
+            await present_correction()
+        return {"accepted": True, "duplicate": not created, "batch_id": batch_id, "receipt_id": receipt_id,
+                "correction_request_id": correction_request_id}
+
     forwarded_input = _forwarded_input(message, user_id=db_user.id, details=details)
     direct_study_batch = _reusable_auto_batch(context)
     history_batch = db_session.get(HistoricalImportBatch, direct_study_batch) if direct_study_batch else None
@@ -1902,7 +1952,31 @@ async def _acknowledge_classified_analysis(db_session, message):
         await acknowledge()
 
 
-async def _queue_direct_intake_result(context, message, batch_id, correction_request_id=None):
+async def _queue_direct_intake_result(context, message, batch_id, correction_request_id=None, *, correction_receipt_id=None):
+    if correction_receipt_id is not None:
+        # Keep a correction separate from a normal batch or another draft on the same batch.
+        name = f"{_auto_job_name(message.chat_id, batch_id)}:correction:{correction_request_id}"
+        if context.job_queue.get_jobs_by_name(name):
+            return
+        slot = _auto_slots(context).setdefault((batch_id, correction_request_id), {})
+        slot["reply_to"] = message.message_id
+        try:
+            context.job_queue.run_once(
+                _finalize_auto_batch_job, when=AUTO_DEBOUNCE_SECONDS, name=name,
+                data={"batch_id": batch_id, "chat_id": message.chat_id, "correction_request_id": correction_request_id,
+                      "correction_receipt_id": correction_receipt_id},
+                chat_id=message.chat_id, user_id=message.from_user.id, job_kwargs=MISFIRE_KWARGS,
+            )
+        except Exception:
+            _auto_slots(context).pop((batch_id, correction_request_id), None)
+            raise
+        try:
+            progress = await message.reply_text("📥 جارٍ تجهيز المحاكاة بالقيم المصححة بتأكيدك…",
+                reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
+            slot["progress"] = progress.message_id
+        except Exception as exc:
+            log.warning("Historical correction progress notice failed: error_type=%s", type(exc).__name__)
+        return
     context.user_data[AUTO_BATCH_KEY] = batch_id
     _slots = _auto_slots(context)
     _slot = _slots.setdefault(batch_id, {})
@@ -2803,8 +2877,8 @@ async def _edit_press(query, context, db_session, db_user, batch_id: int) -> Non
         await query.answer("لا يوجد تعديل متاح لهذه الرسالة.", show_alert=True)
         return
     review_only = offer.get("review_only") is True
+    receipt = db_session.get(HistoricalForwardReceipt, offer["receipt_id"]) if offer.get("receipt_id") else None
     if review_only:
-        receipt = db_session.get(HistoricalForwardReceipt, offer.get("receipt_id"))
         if (getattr(query.message, "chat", None) is None or query.message.chat.type != "private"
                 or receipt is None or receipt.batch_id != batch_id or receipt.forwarding_user_id != db_user.id
                 or receipt.receiver_chat_id != query.message.chat_id or batch.status == "DISMISSED"):
@@ -2830,6 +2904,10 @@ async def _edit_press(query, context, db_session, db_user, batch_id: int) -> Non
         preview["edit_batch_id"] = batch_id
         preview["prior_values"] = _plain(offer.get("reading") or {})
     preview["source_message_id"] = offer.get("source_message_id") or (offer.get("channel") or {}).get("message_id")
+    if (receipt and receipt.batch_id == batch_id and receipt.forwarding_user_id == db_user.id
+            and receipt.receiver_chat_id == query.message.chat_id):
+        from capitalguard.application.services.historical_confirmed_correction import source_binding
+        preview["original_source"] = source_binding(receipt)
     await _open_forward_editor(query.message, context, preview,
                                actor_id=getattr(getattr(query, 'from_user', None), 'id', None))
     if not review_only:
