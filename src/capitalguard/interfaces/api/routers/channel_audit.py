@@ -1,13 +1,13 @@
 """Private historical channel audit API; no production trade or publishing commands."""
 from __future__ import annotations
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from capitalguard.application.services.channel_audit_scope import PublicChannelSource, channel_audit_enabled
 from capitalguard.application.services.channel_audit_service import (
-    ChannelAuditBusy, ChannelAuditNotFound, execute_public_audit, list_owned_audit_forwards, public_audit_status,
-    read_owned_forward_audit, reserve_public_audit,
+    ChannelAuditBusy, ChannelAuditNotFound, execute_public_audit, list_owned_audit_forwards,
+    list_owned_public_audits, public_audit_status, read_owned_forward_audit, reserve_public_audit,
 )
 from capitalguard.infrastructure.db.uow import independent_read_session, independent_write_session
 from .webapp import _require_workspace_actor, require_core_service_key, require_web_personal_reads
@@ -55,6 +55,16 @@ def read_public(actor_telegram_id: int, request: Request, response: Response, au
             return {"audit": public_audit_status(session, actor_id=actor.id, audit_id=audit_id)}
     except ChannelAuditNotFound as exc:
         raise HTTPException(404, detail="CHANNEL_AUDIT_NOT_FOUND") from exc
+
+
+@router.get("/public/history")
+def read_public_history(actor_telegram_id: int, request: Request, response: Response,
+                        before_id: int | None = Query(default=None, gt=0, le=2_147_483_647)):
+    _authenticate(request, response)
+    require_web_personal_reads()
+    with independent_read_session() as session:
+        actor = _require_workspace_actor(session, actor_telegram_id, audit=True)
+        return list_owned_public_audits(session, actor_id=actor.id, before_id=before_id)
 
 
 @router.get("/forward")

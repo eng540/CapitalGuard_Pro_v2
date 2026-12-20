@@ -264,6 +264,25 @@ describe("saved public audit receipt isolation", () => {
   });
 });
 
+describe("public audit history Web contract", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it("reads actor from session and exposes only the bounded Core summary", async () => {
+    const entry = {id: 70, link: "https://t.me/saved_example", observed_at: null, phase: "FINISHED",
+      coverage_denominator: 2, coverage: {numerator: 1, denominator: 2}};
+    const backend = vi.fn(async (_url: string, _init?: RequestInit) => Response.json({limit: 20, next_before_id: null,
+      audits: [{...entry, raw_text: "not projected", requested_by_user_id: 555}]}));
+    vi.stubGlobal("fetch", backend);
+    const context = coreContext();
+    const caller = appRouter.createCaller({ ...context, user: { ...context.user!, openId: "telegram:123456", role: "analyst" } });
+    await expect(caller.capitalguard.channelAudit.publicHistory({scopeKey: "telegram:654321", beforeId: 91}))
+      .resolves.toEqual({limit: 20, next_before_id: null, audits: [entry]});
+    expect(backend).toHaveBeenCalledTimes(1);
+    expect(backend.mock.calls[0][0]).toBe("https://core.example/api/webapp/historical/channel-audit/public/history?actor_telegram_id=123456&before_id=91");
+    expect(backend.mock.calls[0][1]).toMatchObject({cache: "no-store"});
+    expect(backend.mock.calls[0][1]?.method).toBeUndefined();
+  });
+});
+
 describe("saved audit item evidence contract", () => {
   afterEach(() => vi.unstubAllGlobals());
   const timestamp = "2026-12-16T08:00:00Z";

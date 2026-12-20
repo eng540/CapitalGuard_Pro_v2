@@ -5,11 +5,11 @@ import { channelAuditCopy as copy } from "@shared/arabic-user-copy.generated";
 import type { PublicChannelAudit } from "../../../server/channel-audit";
 
 const mock = vi.hoisted(() => ({
-  start: vi.fn(), publicStatus: vi.fn(), forwardList: vi.fn(), forwardStatus: vi.fn(), refresh: vi.fn(),
+  start: vi.fn(), publicStatus: vi.fn(), publicHistory: vi.fn(), forwardList: vi.fn(), forwardStatus: vi.fn(), refresh: vi.fn(),
 }));
 vi.mock("@/lib/trpc", () => ({ trpc: { capitalguard: { channelAudit: {
   start: { useMutation: () => ({ mutateAsync: mock.start, isPending: false }) },
-  publicStatus: { useQuery: mock.publicStatus }, forwardList: { useQuery: mock.forwardList },
+  publicStatus: { useQuery: mock.publicStatus }, publicHistory: { useQuery: mock.publicHistory }, forwardList: { useQuery: mock.forwardList },
   forwardStatus: { useQuery: mock.forwardStatus },
 } } } }));
 import { ChannelAuditEntry } from "./ChannelAuditEntry";
@@ -35,6 +35,7 @@ const response = (audit: PublicChannelAudit | null = null) => ({ data: { audit }
 beforeEach(() => {
   vi.clearAllMocks();
   mock.publicStatus.mockReturnValue(response());
+  mock.publicHistory.mockReturnValue({isPending: true});
   mock.forwardList.mockReturnValue({ data: { forwards: [] } });
   mock.forwardStatus.mockReturnValue({});
   mock.start.mockResolvedValue({ id: 91 });
@@ -104,6 +105,63 @@ describe("saved public audit receipt navigation", () => {
     paste(saved.link);
     preview();
     expect((screen.getByRole("button", {name: startLabel}) as HTMLButtonElement).disabled).toBe(false);
+  });
+});
+
+describe("owned saved audit history", () => {
+  const open = () => fireEvent.click(screen.getByRole("button", {name: "سجل تدقيقاتي المحفوظة"}));
+  const audited = {id: 70, link: "https://t.me/saved_example", phase: "FINISHED", observed_at: saved.observed_at,
+    coverage_denominator: 53, coverage: {numerator: 8, denominator: 53}};
+  const queued = {id: 73, link: "https://t.me/queued_example", phase: "QUEUED", observed_at: null,
+    coverage_denominator: null, coverage: null};
+  const page = (audits: unknown[], next_before_id: number | null = null) => ({data: {audits, limit: 20, next_before_id}, refetch: mock.refresh});
+  it("reads on open, renders stored numbers and exact receipt links, and never starts an audit", () => {
+    mock.publicHistory.mockReturnValue(page([queued, audited]));
+    render(<ChannelAuditEntry {...props} />);
+    expect(mock.publicHistory).not.toHaveBeenCalled();
+    open();
+    expect(mock.publicHistory).toHaveBeenCalledWith({scopeKey: props.scopeKey, beforeId: undefined}, expect.anything());
+    const row = screen.getByText(audited.link).closest("li")!;
+    expect(within(row).getByText("8 من 53")).toBeTruthy();
+    expect(within(row).getByText("53")).toBeTruthy();
+    expect(within(row).getByRole("link", {name: "فتح إيصال التدقيق 70"}).getAttribute("href")).toBe("/historical?audit=70#public-audit-result");
+    const waiting = screen.getByText(queued.link).closest("li")!;
+    expect(within(waiting).getByText("لم يُسجّل وقت القراءة بعد.")).toBeTruthy();
+    expect(within(waiting).getByText("لم يُسجّل مقام أو تغطية لهذه المحاولة.")).toBeTruthy();
+    expect(mock.start).not.toHaveBeenCalled();
+  });
+  it("distinguishes an empty account from an unavailable read", () => {
+    mock.publicHistory.mockReturnValue(page([]));
+    const {rerender}=render(<ChannelAuditEntry {...props} />);
+    open();
+    expect(screen.getByText("لا توجد تدقيقات لقنوات عامة محفوظة لهذا الحساب.")).toBeTruthy();
+    mock.publicHistory.mockReturnValue({...page([audited]), isError: true});
+    rerender(<ChannelAuditEntry {...props} />);
+    expect(screen.getByText(/تعذرت قراءة سجل التدقيق/)).toBeTruthy();
+    expect(screen.queryByText(audited.link)).toBeNull();
+    expect(screen.queryByText(/لا توجد تدقيقات/)).toBeNull();
+  });
+  it("drops displayed history on account switch and opens only the new account's list", () => {
+    mock.publicHistory.mockImplementation(({scopeKey}: {scopeKey:string}) => scopeKey === props.scopeKey ? page([audited]) : page([]));
+    const {rerender}=render(<ChannelAuditEntry {...props} />);
+    open();
+    expect(screen.getByText(audited.link)).toBeTruthy();
+    rerender(<ChannelAuditEntry {...props} scopeKey="another-fixture-actor" />);
+    expect(screen.queryByText(audited.link)).toBeNull();
+    open();
+    expect(mock.publicHistory).toHaveBeenLastCalledWith({scopeKey: "another-fixture-actor", beforeId: undefined}, expect.anything());
+    expect(screen.getByText(/لا توجد تدقيقات/)).toBeTruthy();
+  });
+  it("requests an older bounded page with Core’s cursor and can return to the latest page", () => {
+    mock.publicHistory.mockImplementation(({beforeId}: {beforeId?:number}) => beforeId === 73 ? page([audited]) : page([queued], 73));
+    render(<ChannelAuditEntry {...props} />);
+    open();
+    fireEvent.click(screen.getByRole("button", {name: "عرض التدقيقات الأقدم"}));
+    expect(mock.publicHistory).toHaveBeenLastCalledWith({scopeKey: props.scopeKey, beforeId: 73}, expect.anything());
+    expect(screen.queryByText(queued.link)).toBeNull();
+    expect(screen.getByText(audited.link)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", {name: "العودة إلى الصفحة السابقة"}));
+    expect(screen.getByText(queued.link)).toBeTruthy();
   });
 });
 

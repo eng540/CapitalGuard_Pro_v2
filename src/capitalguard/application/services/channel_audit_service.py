@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 import logging
 import os
@@ -44,6 +44,7 @@ _COOLDOWN = timedelta(minutes=10)
 _JOB_TIME_BUDGET = timedelta(minutes=20)
 _ACTIVE = frozenset({"QUEUED", "READING", "PROCESSING"})
 _TERMINAL = ("FINISHED", "SOURCE_INCOMPLETE", "INTERRUPTED")
+_PUBLIC_HISTORY_PAGE_SIZE = 20
 
 
 class ChannelAuditBusy(ValueError):
@@ -245,9 +246,49 @@ def _receipt_rows(session, batch_id):
                   .order_by(HistoricalForwardReceipt.id)))
 
 
-def public_audit_status(session, *, actor_id: int, audit_id: int | None = None):
-    query = select(HistoricalImportBatch).where(HistoricalImportBatch.source_kind == PUBLIC_PREVIEW_SOURCE,
+def _owned_public_audits(actor_id):
+    return select(HistoricalImportBatch).where(HistoricalImportBatch.source_kind == PUBLIC_PREVIEW_SOURCE,
                                                HistoricalImportBatch.requested_by_user_id == actor_id)
+
+
+def _saved_public_item(message_id, saved_item):
+    return saved_item or _report_item(message_id, AuditItemState.PENDING, "WAITING")
+
+
+def _public_sample_report(items, meta):
+    return _summarize(items, scope_complete=meta.get("phase") == "FINISHED" and bool(meta.get("scope_complete")))
+
+
+def list_owned_public_audits(session, *, actor_id: int, before_id: int | None = None):
+    # The cursor is only an upper bound, never an authorization or a foreign row lookup.
+    query = _owned_public_audits(actor_id)
+    if before_id is not None:
+        query = query.where(HistoricalImportBatch.id < before_id)
+    batches = list(session.scalars(query.order_by(HistoricalImportBatch.id.desc()).limit(_PUBLIC_HISTORY_PAGE_SIZE + 1)))
+    page = batches[:_PUBLIC_HISTORY_PAGE_SIZE]
+    items_by_batch = defaultdict(list)
+    if page:
+        receipt = HistoricalForwardReceipt
+        projection = select(receipt.batch_id, receipt.source_message_id, receipt.metadata_json["channel_audit_item"]).where(
+            receipt.batch_id.in_(batch.id for batch in page))
+        for batch_id, message_id, saved_item in session.execute(projection):
+            items_by_batch[batch_id].append(_saved_public_item(message_id, saved_item))
+    summaries = []
+    for batch in page:
+        meta = _meta(batch)
+        phase = meta.get("phase")
+        items = items_by_batch[batch.id]
+        report = _public_sample_report(items, meta) if items and phase not in {"QUEUED", "READING"} else None
+        summaries.append({"id": batch.id, "link": meta.get("link"), "phase": phase,
+                          "observed_at": meta.get("observed_at"),
+                          "coverage_denominator": report["coverage_denominator"] if report else None,
+                          "coverage": report["coverage"] if report else None})
+    return {"audits": summaries, "limit": _PUBLIC_HISTORY_PAGE_SIZE,
+            "next_before_id": page[-1].id if len(batches) > len(page) else None}
+
+
+def public_audit_status(session, *, actor_id: int, audit_id: int | None = None):
+    query = _owned_public_audits(actor_id)
     if audit_id is not None:
         query = query.where(HistoricalImportBatch.id == audit_id)
     batch = session.scalar(query.order_by(HistoricalImportBatch.id.desc()).limit(1))
@@ -258,8 +299,8 @@ def public_audit_status(session, *, actor_id: int, audit_id: int | None = None):
     meta = _meta(batch)
     phase = meta.get("phase")
     age_seconds = _audit_age_seconds(batch.created_at, _now())
-    items = [(row.metadata_json or {}).get("channel_audit_item") or _report_item(
-        row.source_message_id, AuditItemState.PENDING, "WAITING") for row in _receipt_rows(session, batch.id)]
+    items = [_saved_public_item(row.source_message_id, (row.metadata_json or {}).get("channel_audit_item"))
+             for row in _receipt_rows(session, batch.id)]
     return {"id": batch.id, "link": meta.get("link"), "kind": PUBLIC_PREVIEW_SOURCE,
             "phase": phase, "failure": meta.get("failure"), "age_seconds": age_seconds,
             "age_warning": phase in _ACTIVE and age_seconds >= _JOB_TIME_BUDGET.total_seconds(),
@@ -268,7 +309,7 @@ def public_audit_status(session, *, actor_id: int, audit_id: int | None = None):
             "scope_start": meta.get("scope_start"), "scope_end": meta.get("scope_end"),
             "limit_reached": bool(meta.get("limit_reached")), "scope_complete": bool(meta.get("scope_complete")),
             "window_hours": 24, "min_sample": MIN_FULL_REPLAYS, "min_coverage_percent": MIN_REPLAY_COVERAGE_PERCENT,
-            "report": _summarize(items, scope_complete=phase == "FINISHED" and bool(meta.get("scope_complete"))),
+            "report": _public_sample_report(items, meta),
             "price_sources": list({(entry["name"], entry["status"], entry["as_of"]): entry
                                    for item in items if (entry := item.get("price_source"))}.values()),
             "items": [{**item, "reason": "REPLAY_MEASURED"} if item["state"] == "FULL_REPLAY" else item for item in items]}
