@@ -678,3 +678,22 @@ describe("per-post evidence from the existing saved sample", () => {
     expect(ledger().queryByText(/INTERNAL_DIAGNOSTIC|NEW_STATE/)).toBeNull();
   });
 });
+
+it("explains why an item has no verdict without guessing a failure for older receipts", () => {
+  mock.publicStatus.mockReturnValue(response(resultWith([
+    { message_id: "61", state: "NON_AUDITABLE", reason: "EXTRACTION_UNAVAILABLE", audit_detail: "READER_OUTPUT_UNUSABLE" },
+    { message_id: "62", state: "NON_AUDITABLE", reason: "EXTRACTION_UNAVAILABLE", audit_detail: "READ_SKIPPED_UNAVAILABLE" },
+    { message_id: "63", state: "NON_AUDITABLE", reason: "TEXT_OR_TIMESTAMP_UNAVAILABLE", audit_detail: "PUBLIC_TEXT_MISSING" },
+    { message_id: "64", state: "NON_AUDITABLE", reason: "EXTRACTION_UNAVAILABLE" },
+    { message_id: "65", state: "NON_AUDITABLE", reason: "STANDALONE_LEVELS_NOT_PROVEN" },
+  ])));
+  render(<ChannelAuditEntry {...props} />);
+  const ledger = within(screen.getByRole("region", { name: itemEvidenceHeading }));
+  const row = (id: string) => within(document.getElementById(`audit-${saved.id}-post-${id}`)!);
+  expect(row("61").getByText(/وصل رد لا يصلح لإثبات شروط الصفقة/)).toBeTruthy();
+  expect(row("62").getByText(/لم يُرسل هذا المنشور للقراءة/)).toBeTruthy();
+  expect(row("63").getByText(/لم يظهر نص المنشور في المعاينة العامة/)).toBeTruthy();
+  expect(row("64").getByText(/لم يحفظ هذا الإيصال سبب التعذّر بالتفصيل/)).toBeTruthy();
+  expect(row("65").getByText(/الأصل والاتجاه والدخول والوقف والأهداف/)).toBeTruthy();
+  expect(ledger.queryByText(/READER_OUTPUT_UNUSABLE|READ_SKIPPED_UNAVAILABLE|PUBLIC_TEXT_MISSING/)).toBeNull();
+});

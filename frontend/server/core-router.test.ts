@@ -313,6 +313,15 @@ describe("saved audit item evidence contract", () => {
       .resolves.toEqual({audit:{...audit,items:[{...baseItem,claim_unresolved_reason:undefined}]}});
   });
 
+  it("passes bounded audit explanations, strips raw reader output and leaves older rows unchanged", async () => {
+    const saved = { ...fullItem, reason: "EXTRACTION_UNAVAILABLE" };
+    await expect(status({ ...saved, audit_detail: "READER_OUTPUT_UNUSABLE", reader_output: "not contract data" }))
+      .resolves.toEqual({ audit: { ...audit, items: [{ ...saved, audit_detail: "READER_OUTPUT_UNUSABLE" }] } });
+    await expect(status({ ...saved, audit_detail: "unbounded provider reply" }))
+      .resolves.toEqual({ audit: { ...audit, items: [saved] } });
+    await expect(status(saved)).resolves.toEqual({ audit: { ...audit, items: [saved] } });
+  });
+
   it("omits malformed or unknown optional evidence without losing the saved row, valid window bounds or counts", async () => {
     await expect(status({ ...fullItem, side: "UNKNOWN_SIDE", market_coverage: { status: "GAPPED", ratio: -1, start: timestamp, end: null } }))
       .resolves.toEqual({ audit: { ...audit, items: [{ ...fullItem, side: undefined, market_coverage: { status: "GAPPED", ratio: undefined, start: timestamp, end: null } }] } });
