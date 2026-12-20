@@ -82,7 +82,7 @@ async def test_normal_channel_admission_and_server_owned_paper_mode(db_session, 
     ("admin_analyst", (True, True, True, True)),
     ("admin", (True, False, True, True)),  # owner not automatically an analyst in Core
     ("analyst", (True, True, True, False)),
-    ("trader", (True, False, False, False)),
+    ("trader", (True, False, True, False)),  # historical intake open to all; creation/ops stay role-bound
     ("inactive", (False, False, False, False)),
     ("missing", (False, False, False, False)),
 ])

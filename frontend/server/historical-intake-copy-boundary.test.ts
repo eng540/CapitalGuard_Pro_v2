@@ -77,11 +77,17 @@ describe("historical intake browser response copy", () => {
     expect(response.body.error.json.data.stack).toBeUndefined();
   });
 
-  it("keeps the existing workspace refusal and performs no Core call", async () => {
+  it("lets a trader submit historical intake (open to all; Core enforces owner controls)", async () => {
+    upstream.mockResolvedValue(Response.json({ ok: true, batch }));
     const response = await rpc("historicalIntake", input, "POST", "trader");
-    failed(response, 403, "FORBIDDEN");
-    expect(response.body.error.json.message).toBe(roleCopy);
-    expect(response.text).not.toContain("Your role cannot access");
+    expect(response.status).toBe(200);
+    expect(upstream).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(upstream.mock.calls[0][1]?.body))).toMatchObject({ actor_telegram_id: 123456 });
+  });
+
+  it("keeps the refusal for a session without a workspace role and performs no Core call", async () => {
+    const response = await rpc("historicalIntake", input, "POST", null);
+    expect(response.status).toBe(401);
     expect(upstream).not.toHaveBeenCalled();
   });
 

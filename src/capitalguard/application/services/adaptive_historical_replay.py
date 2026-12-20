@@ -33,6 +33,7 @@ class LifecycleState:
     lifecycle_state: str = PENDING_ORDER
     last_processed_timestamp: datetime | None = None
     reference_price: object | None = None  # open of the decision candle; fixed once per run (owner fill rule)
+    entry2_filled: bool = False  # weighted second entry leg filled (only when entry_levels are stated)
 
 
 class AdaptiveReplayProvider(Protocol):
@@ -128,8 +129,13 @@ class AdaptiveHistoricalReplayPlanner:
         activated = state.activated
         lifecycle = state.lifecycle_state
         current_stop = state.current_stop if stop is None else stop
+        entry2_filled = state.entry2_filled
         if event_type == "ACTIVATED":
             activated = True
+            lifecycle = ACTIVE_POSITION
+        elif event_type == "ENTRY2":
+            activated = True
+            entry2_filled = True
             lifecycle = ACTIVE_POSITION
         elif event_type.startswith("TP") and target_index is not None:
             activated = True
@@ -152,6 +158,7 @@ class AdaptiveHistoricalReplayPlanner:
             lifecycle_state=lifecycle,
             last_processed_timestamp=timestamp or state.last_processed_timestamp,
             reference_price=state.reference_price,
+            entry2_filled=entry2_filled,
         )
 
     @staticmethod

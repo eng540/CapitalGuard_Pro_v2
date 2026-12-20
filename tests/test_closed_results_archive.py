@@ -122,8 +122,8 @@ def test_actual_get_and_existing_core_flag_and_key(accounts, monkeypatch):
     assert client.get(path, headers={'Authorization':'Bearer fixture-key'}, params={'actor':ACTOR}).status_code == 403
     assert client.get(path, headers=headers).json()['reports'][0]['items'] == []
     monkeypatch.setattr(webapp.settings,'WEB_PERSONAL_READS_ENABLED',False)
-    paused = client.get(path,headers=headers)
-    assert paused.status_code == 503 and paused.json()['detail']['code'] == 'WEB_PERSONAL_READS_PAUSED'
+    # Legacy env flag no longer gates; persisted owner policy (open) decides.
+    assert client.get(path,headers=headers).status_code == 200
 
 
 def test_exact_closed_evidence_preserves_archive_result_and_isolates_both_scopes(db_session, accounts):

@@ -7,6 +7,7 @@ let readinessState: Record<string, unknown>;
 let batchesState: Record<string, unknown>;
 let operationsState: Record<string, unknown>;
 let qualityState: Record<string, unknown>;
+let ownerControlsState: Record<string, unknown>;
 let inspectorDetail: Record<string, unknown> = {};
 let inspectorReport: Record<string, unknown> = {};
 const noopMutation = { isPending: false, mutate: vi.fn() };
@@ -20,14 +21,22 @@ vi.mock("@/components/DashboardLayout", () => ({ default: ({ children }: { child
 vi.mock("@/components/finance-ui", () => ({ KpiCard: ({ label, value, change }: { label: string; value: string; change?: string }) => <div><span>{label}: {value}</span>{change ? <small>{change}</small> : null}</div>, PreviewNotice: () => <div>Preview</div>, SectionTitle: ({ title, action }: { title: string; action?: React.ReactNode }) => <div><h2>{title}</h2>{action}</div>, StatusPill: ({ value }: { value: string }) => <span>{value}</span> }));
 vi.mock("@/components/ui/button", () => ({ buttonVariants: () => "", Button: ({ children, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement>) => <button {...props}>{children}</button> }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn() } }));
-vi.mock("@/lib/trpc", () => ({ trpc: { capitalguard: { historicalIntakeDetail: { useQuery: () => inspectorDetail }, historicalIntakeReport: { useQuery: () => inspectorReport }, retryHistoricalReplay: { useMutation: () => noopMutation }, admin: { overview: { useQuery: () => overviewState }, historicalReviewBatches: { useQuery: () => batchesState }, operationsFeed: { useQuery: () => operationsState }, r5Readiness: { useQuery: () => stableQuery }, historicalTrustQuality: { useQuery: () => qualityState }, historicalTrustReadiness: { useQuery: () => readinessState }, previewHistoricalBatchReview: { useQuery: (input: {batchId: number; page: number}, options: {enabled: boolean}) => previewRead(input, options) }, reviewHistoricalBatch: { useMutation: () => noopMutation }, ingestHistoricalEvidence: { useMutation: () => noopMutation }, replayReviewedBatchFromBinance: { useMutation: () => ({ isPending: false, mutate: replayMutation }) } } } } }));
+vi.mock("@/lib/trpc", () => ({ trpc: { capitalguard: { historicalIntakeDetail: { useQuery: () => inspectorDetail }, historicalIntakeReport: { useQuery: () => inspectorReport }, retryHistoricalReplay: { useMutation: () => noopMutation }, admin: { ownerControls: { useQuery: () => ownerControlsState }, setOwnerControl: { useMutation: () => noopMutation }, overview: { useQuery: () => overviewState }, historicalReviewBatches: { useQuery: () => batchesState }, operationsFeed: { useQuery: () => operationsState }, r5Readiness: { useQuery: () => stableQuery }, historicalTrustQuality: { useQuery: () => qualityState }, historicalTrustReadiness: { useQuery: () => readinessState }, previewHistoricalBatchReview: { useQuery: (input: {batchId: number; page: number}, options: {enabled: boolean}) => previewRead(input, options) }, reviewHistoricalBatch: { useMutation: () => noopMutation }, ingestHistoricalEvidence: { useMutation: () => noopMutation }, replayReviewedBatchFromBinance: { useMutation: () => ({ isPending: false, mutate: replayMutation }) } } } } }));
 
 import Admin from "./Admin";
 
 describe("Admin R4.1 Core read model", () => {
   afterEach(() => cleanup());
-  beforeEach(() => { overviewState = {data:{users:0, channels:0, pendingReviews:0, connection:"ready"}}; readinessState = stableQuery; qualityState = stableQuery; batchesState = { isLoading: false, isError: false, isSuccess: true, data: [], refetch: vi.fn() }; replayMutation = vi.fn(); previewState = {}; previewRead.mockClear(); noopMutation.mutate.mockClear(); operationsState = { data: { events: [], summary: { critical: 0, warning: 0, total: 0 } }, refetch: vi.fn() }; });
+  beforeEach(() => { overviewState = {data:{users:0, channels:0, pendingReviews:0, connection:"ready"}}; readinessState = stableQuery; qualityState = stableQuery; batchesState = { isLoading: false, isError: false, isSuccess: true, data: [], refetch: vi.fn() }; replayMutation = vi.fn(); previewState = {}; previewRead.mockClear(); noopMutation.mutate.mockClear(); operationsState = { data: { events: [], summary: { critical: 0, warning: 0, total: 0 } }, refetch: vi.fn() }; ownerControlsState = { isLoading: false, isError: false, data: [{ key: "channel_audit", label: "تدقيق القناة", state: "open", toggleable: true, restricted_roles: ["analyst", "admin"], reason: "مفتوح للجميع" }, { key: "billing_and_execution", label: "الدفع والتنفيذ", state: "restricted", toggleable: false, restricted_roles: [], reason: "غير منفذة" }], refetch: vi.fn() }; });
   it("renders an explicit empty owner queue without fallback data", () => { render(<Admin />); expect(screen.getByText("لا توجد دفعات تاريخية مؤهلة للمراجعة حالياً.")).toBeTruthy(); });
+  it("renders owner surface controls with state, reason and pause action", () => {
+    render(<Admin />);
+    expect(screen.getByText("قيود الأسطح بيد المالك")).toBeTruthy();
+    expect(screen.getAllByText(/تدقيق القناة/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/مفتوح للجميع/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText("إيقاف عام بالسبب أعلاه").length).toBeGreaterThan(0);
+    expect(screen.getByText(/لا يُفتح من هنا/)).toBeTruthy();
+  });
   it("does not expose manual signal or UTC replay inputs", () => { render(<Admin />); expect(screen.queryByText(/signal_id|UTC|رقم السجل التاريخي/i)).toBeNull(); });
   it("uses independent source states for overview counts and never treats the channel placeholder as measured", () => {
     const goodOverview = overviewState.data;

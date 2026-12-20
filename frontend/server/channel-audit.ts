@@ -1,9 +1,9 @@
 import { PUBLIC_AUDIT_PROFILE_URL } from "../shared/public-audit-link";
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
-import { analystProcedure, router } from "./_core/trpc";
+import { protectedProcedure, router } from "./_core/trpc";
 import { webResourceLimits, withRpcPermit } from "./_core/resource-limits";
-import { coreReadOnlyFetch } from "./core-adapter";
+import { coreReadOnlyFetch, ownerRestrictionMessage } from "./core-adapter";
 
 const path = "/api/webapp/historical/channel-audit";
 const count = z.number().int().nonnegative();
@@ -92,12 +92,20 @@ export type PublicChannelAudit = z.infer<typeof publicAudit>;
 export type ForwardChannelAudit = z.infer<typeof forwardAudit>;
 
 export function makeChannelAuditRouter(actorFromSession: (openId: string) => number) {
-  function read(actor: number, address: string, params: Record<string, string> = {}) {
+  async function read(actor: number, address: string, params: Record<string, string> = {}) {
     const query = new URLSearchParams({ actor_telegram_id: String(actor), ...params });
-    return coreReadOnlyFetch(`${path}${address}?${query}`, { cache: "no-store" });
+    try {
+      return await coreReadOnlyFetch(`${path}${address}?${query}`, { cache: "no-store" });
+    } catch (error) {
+      // Status, history and forwarded-audit reads declare the owner's
+      // Arabic reason exactly like start does; never a generic error.
+      const restricted = ownerRestrictionMessage(error);
+      if (restricted) throw new TRPCError({ code: "FORBIDDEN", message: restricted });
+      throw error;
+    }
   }
   return router({
-    start: analystProcedure.input(z.strictObject({ link: z.string().trim().min(1).max(250),
+    start: protectedProcedure.input(z.strictObject({ link: z.string().trim().min(1).max(250),
       // The window shown to and confirmed by the user; absent only from an
       // older client, which Core caps at the legacy declared window.
       scopeLimits: z.strictObject({ maxPosts: id, maxPages: id, readBudgetSeconds: id }).optional(),
@@ -114,13 +122,15 @@ export function makeChannelAuditRouter(actorFromSession: (openId: string) => num
           return z.object({ id }).parse(data);
         } catch (error) {
           const code = (error as { code?: string } | null)?.code;
+          const restricted = ownerRestrictionMessage(error);
+          if (restricted) throw new TRPCError({ code: "FORBIDDEN", message: restricted });
           if (code === "CHANNEL_AUDIT_BUSY") throw new TRPCError({ code: "TOO_MANY_REQUESTS", message: "هناك تدقيق جارٍ أو بدأ تدقيق مؤخراً. تحقق من آخر نتيجة قبل المحاولة مجدداً." });
           if (code === "CHANNEL_AUDIT_SCOPE_NOT_CONFIRMED") throw new TRPCError({ code: "BAD_REQUEST", message: "تغيّر نطاق عينة التدقيق عمّا عُرض عليك. حدّث الصفحة وأكّد النطاق المعروض قبل البدء." });
           if (code === "CHANNEL_AUDIT_PUBLIC_LINK_REQUIRED") throw new TRPCError({ code: "BAD_REQUEST", message: "ألصق رابط صفحة قناة عامة على Telegram، وليس رابط منشور أو دعوة." });
           throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "تعذر تأكيد بدء التدقيق. تحقق من آخر نتيجة محفوظة قبل الإرسال مجدداً." });
         }
       })),
-    publicStatus: analystProcedure.input(z.strictObject({ scopeKey, auditId:id.optional(), compareSaved:z.literal(true).optional(),
+    publicStatus: protectedProcedure.input(z.strictObject({ scopeKey, auditId:id.optional(), compareSaved:z.literal(true).optional(),
       comparisonEvidence:z.literal(true).optional() }).refine(input => (!input.compareSaved && !input.comparisonEvidence)
         || (input.auditId !== undefined && !(input.compareSaved && input.comparisonEvidence))))
       .query(async ({ctx,input}) => {
@@ -137,6 +147,8 @@ export function makeChannelAuditRouter(actorFromSession: (openId: string) => num
         const {items,...summary} = data.audit;
         return {audit:input.compareSaved ? summary : {...summary,items},authorization:{scopeKey:ctx.user.openId,auditId:data.audit.id}};
       } catch (error) {
+        const restricted = ownerRestrictionMessage(error);
+        if (restricted) throw new TRPCError({ code: "FORBIDDEN", message: restricted });
         const upstream = error as { status?: number; code?: string } | null;
         if (input.auditId && upstream?.status === 404 && upstream.code === "CHANNEL_AUDIT_NOT_FOUND") {
           throw new TRPCError({ code: "NOT_FOUND", message: "لم يُعثر على نتيجة التدقيق المطلوبة لهذا الحساب." });
@@ -146,12 +158,12 @@ export function makeChannelAuditRouter(actorFromSession: (openId: string) => num
         throw error;
       }
     }),
-    publicHistory: analystProcedure.input(z.strictObject({ scopeKey, beforeId: historyCursor.optional() })).query(async ({ ctx, input }) =>
+    publicHistory: protectedProcedure.input(z.strictObject({ scopeKey, beforeId: historyCursor.optional() })).query(async ({ ctx, input }) =>
       publicHistory.parse(await read(actorFromSession(ctx.user.openId), "/public/history",
         input.beforeId ? { before_id: String(input.beforeId) } : {}))),
-    forwardList: analystProcedure.input(z.strictObject({ scopeKey })).query(async ({ctx}) =>
+    forwardList: protectedProcedure.input(z.strictObject({ scopeKey })).query(async ({ctx}) =>
       forwards.parse(await read(actorFromSession(ctx.user.openId), "/forward"))),
-    forwardStatus: analystProcedure.input(z.strictObject({ scopeKey, receiptId: id })).query(async ({ctx, input}) =>
+    forwardStatus: protectedProcedure.input(z.strictObject({ scopeKey, receiptId: id })).query(async ({ctx, input}) =>
       z.object({ forward: forwardAudit }).parse(await read(actorFromSession(ctx.user.openId), "/forward", { receipt_id: String(input.receiptId) }))),
   });
 }

@@ -69,6 +69,6 @@ export default function MyAlerts() {
         </div> : <p className={`mt-2 ${muted}`}>لا توجد إيصالات تنبيهات مسجّلة لهذا الحساب في نطاق القراءة.</p>}
       </>
     : query.isLoading ? <p role="status" className={`mt-2 ${muted}`}>جارٍ قراءة تنبيهات هذا الحساب…</p>
-    : <p className={`mt-2 ${muted}`}><strong>سجل تنبيهات هذا الحساب: غير متاح.</strong> قراءة إيصالات التنبيهات غير متاحة الآن من Core؛ لا يعني ذلك عدم وجود تنبيهات.</p>}
+    : <p className={`mt-2 ${muted}`}><strong>سجل تنبيهات هذا الحساب: غير متاح.</strong> {query.data?.state === "unavailable" && "reason" in query.data && query.data.reason ? query.data.reason : "قراءة إيصالات التنبيهات غير متاحة الآن من Core؛ لا يعني ذلك عدم وجود تنبيهات."}</p>}
   </section>;
 }

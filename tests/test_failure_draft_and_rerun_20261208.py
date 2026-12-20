@@ -68,7 +68,7 @@ def test_rendered_text_carries_the_edited_values():
 
 
 def _ctx():
-    return SimpleNamespace(user_data={}, bot=SimpleNamespace(send_message=AsyncMock()))
+    return SimpleNamespace(user_data={}, bot=SimpleNamespace(send_message=AsyncMock()), job_queue=SimpleNamespace(run_once=lambda *a, **k: None))
 
 
 def _upd():
@@ -79,8 +79,9 @@ def _upd():
 def test_rerun_hands_the_edited_values_to_the_historical_path_with_the_original_channel_and_time(monkeypatch):
     seen = {}
 
-    async def fake(update, context, db_session, db_user, **kw):
+    async def fake(update, context, db_session=None, db_user=None, **kw):
         seen["details"] = hfh._origin_details(update.message)
+        await update.message.reply_text("📥")  # acknowledged receipt
         seen["text"] = update.message.text
         seen["date"] = update.message.date
 
@@ -147,7 +148,7 @@ def test_rr_callback_refuses_a_typed_preview_and_a_blocked_forward(monkeypatch):
 def test_edit_press_shows_the_draft_from_the_stored_reading(monkeypatch):
     shown = {}
 
-    async def fake_show(message, context, preview):
+    async def fake_show(message, context, preview, **kw):
         shown["preview"] = preview
 
     monkeypatch.setattr(tsh, "show_forward_draft", fake_show)
@@ -204,7 +205,7 @@ def _batch_session(md=None, owner=1):
 def test_edit_press_remembers_the_batch_and_the_prior_values():
     shown = {}
 
-    async def fake_show(message, context, preview):
+    async def fake_show(message, context, preview, **kw):
         shown["p"] = preview
     offer = {"reading": READING, "published_at": PUB.isoformat(), "raw_text": "raw", "channel": CH}
     s, _ = _batch_session({"edit_offer": offer})
@@ -250,8 +251,9 @@ def test_rerun_records_the_edit_before_it_replays(monkeypatch):
     order = []
     monkeypatch.setattr(hfh, "record_forward_edit", lambda *a, **k: order.append("log") or True)
 
-    async def fake(update, context, db_session, db_user, **kw):
+    async def fake(update, context, db_session=None, db_user=None, **kw):
         order.append("replay")
+        await update.message.reply_text("📥")  # acknowledged receipt
     monkeypatch.setattr(hfh, "direct_historical_forward_handler", fake)
     upd, q = _upd()
     asyncio.run(tsh._handoff_to_historical(upd, _ctx(), MagicMock(), SimpleNamespace(id=1), _preview(edit_batch_id=11)))

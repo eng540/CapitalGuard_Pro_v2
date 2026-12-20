@@ -141,12 +141,21 @@ def render_result_card(model: Mapping[str, Any]) -> str:
         lines.append(f"على الهامش ({_lev}x، قبل الرسوم والتمويل): <code>{_n(_pnl * _lev, '%', True)}</code> (الرافعة كما ذُكرت في المنشور؛ العائد أعلاه سعري بلا رافعة)")
     if model.get("planned_rr") is not None:
         lines.append(f"R:R المخطط (حتى آخر هدف): <code>{_n(model.get('planned_rr'), 'R')}</code> · المتحقق: <code>{_n(model.get('r_value'), 'R', True)}</code>")
+    if model.get("entry_levels"):
+        legs = " · ".join(
+            f"دخول {i}: <code>{escape(str(leg.get('price')))}</code> بحصة {escape(str(leg.get('weight_pct')))}%"
+            + (f" (نُفّذ عند <code>{escape(str(leg.get('fill_price')))}</code>)"
+               if leg.get("filled") and leg.get("fill_price")
+               and str(leg.get("fill_price")) != str(leg.get("price"))
+               else " (نُفّذ)" if leg.get("filled") else " (لم يُنفّذ)")
+            for i, leg in enumerate(model["entry_levels"], 1))
+        lines.append(f"الدخول الموزون: {legs} · المموّل <code>{escape(str(model.get('funded_pct')))}%</code> من المركز المخطط")
     if model.get("entry_planned") and model.get("entry_price") and str(model["entry_planned"]) != str(model["entry_price"]):
         lines.append(f"الدخول: المكتوب <code>{escape(str(model['entry_planned']))}</code> · المنفذ <code>{escape(str(model['entry_price']))}</code>")
     lines.append(f"المدة من الدخول: <code>{_dur(model.get('duration_min'))}</code> · الوصول للدخول بعد <code>{_dur(model.get('time_to_entry_min'))}</code> من النشر")
     lines += ["", "<b>الأحداث (من المحاكاة، UTC):</b>"]
     for e in model.get("timeline") or []:
-        name = {"ENTRY": "🚪 الدخول", "SL": "🛑 وقف الخسارة"}.get(e["event"], f"🎯 {e['event']}")
+        name = {"ENTRY": "🚪 الدخول", "ENTRY2": "🚪 الدخول الثاني", "SL": "🛑 وقف الخسارة"}.get(e["event"], f"🎯 {e['event']}")
         planned_tag = " (سعر مخطط)" if e.get("planned") else ""
         lines.append(f"{_hm(e.get('time'))} {name} <code>{escape(str(e.get('price') or '—'))}</code>{planned_tag}")
     if model.get("targets"):

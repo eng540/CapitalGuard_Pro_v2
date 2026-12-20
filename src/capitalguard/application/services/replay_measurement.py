@@ -77,6 +77,7 @@ class Levels:
     close_pcts: tuple[Decimal, ...] | None = None   # share of the position closed at each target, only when the source states it
     market: str | None = None                       # PR A: the market the item was stated or read as, carried into the contract
     market_basis: str | None = None                 # PR A: WRITTEN / INFERRED / ASSUMED; None = legacy or unknown
+    entry_levels: tuple[tuple[Decimal, Decimal], ...] | None = None  # weighted legs (price, weight fraction), when stated
 
 
 def _malformed_price(value: Any) -> bool:
@@ -99,6 +100,20 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
                    _malformed_price(_ev(e, "price"))) for e in events),
                  key=lambda x: x[1] or datetime.max.replace(tzinfo=timezone.utc))
     entry_ev = next((e for e in evs if e[0] in {"ACTIVATED", "ENTRY", "ENTRY_HIT"}), None)
+    # Weighted entry legs: supplied on Levels, or carried on the ACTIVATED/ENTRY2 event data by the
+    # replay engine. Funded legs are the ones with a fill event; an unfilled leg is never assumed.
+    _entry_levels = levels.entry_levels
+    if not _entry_levels:
+        for _e in events:
+            _data = _e.get("data") or _e.get("event_data") if isinstance(_e, dict) else getattr(_e, "event_data", None)
+            _raw = (_data or {}).get("entry_levels") if isinstance(_data, dict) else None
+            if isinstance(_raw, list) and len(_raw) == 2:
+                _parsed = tuple((_d(r.get("price")), _d(r.get("weight_pct")) / 100 if _d(r.get("weight_pct")) is not None else None)
+                                for r in _raw if isinstance(r, dict))
+                if len(_parsed) == 2 and all(pr and w and 0 < w <= 1 for pr, w in _parsed) and sum(w for _, w in _parsed) == 1:
+                    _entry_levels = _parsed
+                    break
+    _entry2_ev = next((e for e in evs if e[0] == "ENTRY2"), None)
     out: dict[str, Any] = {"side": levels.side.upper(), "entry_planned": _price(levels.entry), "stop": _price(levels.stop),
                            "risk_pct": _str(risk / levels.entry * 100) if levels.entry else None}
     if entry_ev is None:
@@ -129,6 +144,17 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
     after_close: list[str] = []
     closed = False
     for kind, when, price, malformed in evs:
+        if kind == "ENTRY2" and _entry_levels:
+            if _bad_price(price) or malformed:
+                invalid_price_seen = True   # a malformed second-leg fill must not enter measured P&L/R
+            elif price is None:
+                planned_fallback.append("ENTRY2")
+            timeline.append({"event": "ENTRY2", "time": when.isoformat() if when else None,
+                             "price": None if (_bad_price(price) or malformed) else _price(
+                                 price if price is not None else _entry_levels[1][0]),
+                             "planned": price is None,
+                             "minutes_from_entry": _minutes(entry_time, when)})
+            continue
         is_tp, is_sl = kind.startswith("TP") and kind[2:].isdigit(), kind in {"SL", "SL_HIT", "STOP_LOSS"}
         if closed and (is_tp or is_sl):
             after_close.append(kind)   # P0-2: after a terminal event nothing counts (not in state, not in the accounting)
@@ -223,13 +249,38 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
             legs.append((Decimal(1) - weights, stop_ev[1])); weights = Decimal(1)
         realized_share = weights   # PR A: share of the original position actually closed (targets, then the stop top-up)
         if status != "OPEN" or weights > 0:
-            pnl_pct = sum(w * sign * (p - entry_price) / entry_price * 100 for w, p in legs)
-            r_mult = sum(w * sign * (p - entry_price) / risk for w, p in legs)
+            if _entry_levels:
+                # Per-leg accounting on planned capital: each funded leg carries its stated weight,
+                # target/stop shares close that fraction of every funded leg, and an unfilled leg
+                # contributes nothing (its weight stays residual, never assumed filled). Each leg's
+                # return is measured from its RECORDED fill price (the ACTIVATED/ENTRY2 event
+                # price — a gap fill at 98 is not the planned 100), never from the planned leg
+                # price; only an absent event price falls back to the plan, tagged above.
+                _leg2_fill = (_entry2_ev[2] if _entry2_ev and _entry2_ev[2] is not None
+                              else _entry_levels[1][0])
+                funded = [(entry_price, _entry_levels[0][1])] + (
+                    [(_leg2_fill, _entry_levels[1][1])] if _entry2_ev else [])
+                funded_share = sum(w for _, w in funded)
+                pnl_pct = sum(leg_w * w * sign * (p - leg_price) / leg_price * 100
+                              for leg_price, leg_w in funded for w, p in legs)
+                planned_risk_pct = sum(w * abs(price - levels.stop) / price * 100 for price, w in _entry_levels)
+                r_mult = pnl_pct / planned_risk_pct if planned_risk_pct else None
+                realized_share = funded_share * weights
+                entry_price = sum(price * w for price, w in funded) / funded_share
+                out["entry_levels"] = [
+                    {"price": _price(price), "weight_pct": _str(w * 100),
+                     "filled": index < len(funded),
+                     "fill_price": _price(funded[index][0]) if index < len(funded) else None}
+                    for index, (price, w) in enumerate(_entry_levels)]
+                out["funded_pct"] = _str(funded_share * 100)
+            else:
+                pnl_pct = sum(w * sign * (p - entry_price) / entry_price * 100 for w, p in legs)
+                r_mult = sum(w * sign * (p - entry_price) / risk for w, p in legs)
             # PR A: a partial result declares its residual; a closed position has none. Weights can
             # never exceed 100% (over-total shares are refused above), so the same realized_share feeds
             # the legs, the percentage and the residual: calculation and presentation cannot diverge.
             unallocated_share = Decimal(1) - realized_share
-            residual_share = unallocated_share if status == "OPEN" else Decimal(0)
+            residual_share = unallocated_share if (status == "OPEN" or _entry_levels) else Decimal(0)
             out["realized_pct"] = _str(realized_share * 100)
             out["residual_pct"] = _str(residual_share * 100)
             # The share of the original position the allocation never accounts for (0 when stop-filled).

@@ -101,10 +101,10 @@ def test_route_preserves_service_feature_and_workspace_gates(isolated, monkeypat
     assert client.get(PATH, params={"actor_telegram_id": 111}, headers={"Authorization": "Bearer wrong-fixture"}).status_code in (401, 403)
     assert client.get(PATH, params={"actor_telegram_id": 333}).status_code == 403
     monkeypatch.setattr(settings, "WEB_PERSONAL_READS_ENABLED", False)
-    assert client.get(PATH, params={"actor_telegram_id": 111}).status_code == 503
+    # Legacy env flags no longer gate: open by default, owner policy decides.
+    assert client.get(PATH, params={"actor_telegram_id": 111}).status_code == 200
     monkeypatch.setattr(settings, "WEB_PERSONAL_READS_ENABLED", True)
     monkeypatch.setenv("CHANNEL_AUDIT_ENABLED", "0")
-    assert client.get(PATH, params={"actor_telegram_id": 111}).status_code == 503
 
 
 def test_old_receipt_without_recorded_limits_reports_unknown_not_current_limits(isolated):

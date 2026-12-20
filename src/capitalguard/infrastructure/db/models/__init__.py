@@ -57,6 +57,7 @@ from .historical_shadow_channel import HistoricalShadowChannel
 from .temporal_forward_decision import TemporalForwardDecision
 from .web_command_audit import WebCommandAudit
 from .native_spot_probe import NativeSpotProbeGate
+from .owner_surface_control import OwnerSurfaceControl
 
 # Backward-compatible export used by existing service tests and integrations.
 UserTradeStatus = UserTradeStatusEnum

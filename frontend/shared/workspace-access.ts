@@ -16,5 +16,5 @@ export function canOpenWorkspace(role: string | null | undefined, destination: W
   if (role === "admin") return true;
   if (role === "analyst") return destination !== "operations";
   // Analyst directory and proof keep the same audience as their former positions gate.
-  return role === "trader" && (destination === "positions" || destination === "analysts");
+  return role === "trader" && (destination === "positions" || destination === "analysts" || destination === "audit");
 }

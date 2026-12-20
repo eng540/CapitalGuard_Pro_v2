@@ -23,7 +23,7 @@ Status: DONE (implemented + test), TODO (decided, implementation open, strict xf
 | D11 | DONE | tests/test_share_validation_20261204.py::test_shares_sum_not_one_refused |
 | D12 | DONE | tests/test_golden_external_20261204.py |
 | D13 | DONE | tests/test_closed_btc_shares_20261204.py::test_printed_shares_reach_the_projection |
-| D14 | DONE | tests/test_multi_entry_icp_20261204.py::test_second_entry_leg_blocks_the_simulation_with_a_specific_reason |
+| D14 | DONE | tests/test_multi_entry_icp_20261204.py::test_unweighted_second_leg_still_blocks_with_a_specific_reason |
 | D15 | DONE | tests/test_stop_close_ai_first_20261204.py::test_ai_first_reading_carries_a_verified_stop_close_to_the_projection |
 | D16 | DONE | tests/test_decisions_register_20261204.py::test_d16_stop_on_a_frame_means_candle_close_on_that_frame |
 | D17 | DONE | tests/test_analyst_upgrade_flow_20261204.py |

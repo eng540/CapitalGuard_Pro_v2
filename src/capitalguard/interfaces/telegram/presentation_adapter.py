@@ -366,6 +366,10 @@ def build_card(
     structure = provenance.get("structured_review") or {}
     reasons = {code for code, _ in (structure.get("issues") or [])}
     ladder = "MULTI_ENTRY" in reasons
+    weighted_levels = structure.get("entry_levels") or _value(candidate, "entry_levels") or []
+    weighted_line = " | ".join(
+        f"<code>{_text(level.get('price'))}</code> ({_text(level.get('weight_pct'))}%)"
+        for level in weighted_levels if isinstance(level, dict))
     close_frames = [str(frame).upper() for frame in structure.get("stop_close_frames") or []]
     close_predicate = structure.get("stop_close_predicate") or {}
     historical = normalized_route == "HISTORICAL_CANDIDATE"
@@ -412,7 +416,8 @@ def build_card(
         "",
         f"الأصل: <code>{_text(asset)}</code>",
         *identity_lines,
-        (f"{entry_label}: أوامر متعددة، ليست سعرًا واحدًا" if ladder else
+        (f"{entry_label} الموزون: {weighted_line}" if weighted_line else
+         f"{entry_label}: أوامر متعددة، ليست سعرًا واحدًا" if ladder else
          f"{entry_label}: <code>{_text(entry)}</code>" if not _value(candidate, "entry_high") else
          f"{entry_label}: <code>{_text(entry)} - {_text(_value(candidate, 'entry_high'))}</code> (نطاق دخول، المسجّل هو الحد الأول)"),
         f"الأهداف:\n<code>{_format_targets(targets, arabic=historical)}</code>",

@@ -27,7 +27,7 @@ from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, WebAppInfo
+from telegram import Chat, InlineKeyboardButton, InlineKeyboardMarkup, MessageOriginChannel, Update, WebAppInfo
 from .owner_web_app_menu import configured_web_app_origin
 from telegram.ext import Application, ApplicationHandlerStop, CallbackQueryHandler, ContextTypes, MessageHandler, filters
 
@@ -37,6 +37,7 @@ PREVIEW_KEY = "txtsig_preview"
 PREVIEW_TTL_SECONDS = 1800  # matches CONVERSATION_TIMEOUT_CREATION
 CALLBACK_PREFIX = "txtrec"
 _VALUE_SAVES: set[str] = set()
+_HANDOFF_CLAIMS: set[str] = set()  # one in-flight (then retired) handoff claim per draft pid, shared by bot and Web
 
 _EDITABLE_FIELDS = ("asset", "side", "entry", "stop_loss", "targets", "leverage", "notes")
 _FIELD_LABELS = {
@@ -65,7 +66,25 @@ def _unregister_edit_prompt(chat_id: int, message_id: int) -> None:
 
 
 def preview_edit_in_progress(pid: str) -> bool:
-    return pid in _VALUE_SAVES or any(prompt.get("pid") == pid and prompt.get("saving") for prompt in _EDIT_REGISTRY.values())
+    return (pid in _VALUE_SAVES or pid in _HANDOFF_CLAIMS
+            or any(prompt.get("pid") == pid and prompt.get("saving") for prompt in _EDIT_REGISTRY.values()))
+
+
+def claim_preview_handoff(pid: str) -> bool:
+    """Atomically claim one draft version for handoff (no await between check and add, one event
+    loop). Bot and Web share this claim, so two confirms of the same pid cannot both deliver and
+    no edit is accepted while delivery runs. A successful claim stays retired with its pid."""
+    if not pid or pid in _HANDOFF_CLAIMS:
+        return False
+    if len(_HANDOFF_CLAIMS) > 5000:
+        _HANDOFF_CLAIMS.clear()  # retired pids of long-gone drafts; live drafts re-claim below
+    _HANDOFF_CLAIMS.add(pid)
+    return True
+
+
+def release_preview_handoff(pid: str) -> None:
+    """Release a claim after a failed handoff so the kept draft can be retried."""
+    _HANDOFF_CLAIMS.discard(pid)
 
 
 def _unregister_pid(pid: str) -> None:
@@ -402,6 +421,90 @@ def _review_actor_matches(preview, actor, message) -> bool:
             and getattr(getattr(message, "chat", None), "type", None) == "private")
 
 
+def correction_blockers(preview: Dict[str, Any]) -> List[str]:
+    """One Arabic reason a corrected reading cannot enter historical simulation yet."""
+    missing = [lbl for key, lbl in (("asset", "الأصل"), ("side", "الاتجاه"), ("entry", "الدخول"),
+                                    ("stop_loss", "الوقف"), ("targets", "الأهداف"))
+               if preview.get(key) in (None, "", [])]
+    if missing:
+        return ["حقول ناقصة: " + "، ".join(missing) + ". أكملها ثم أكّد."]
+    if str(preview.get("side") or "").upper() not in {"LONG", "SHORT"}:
+        return ["الاتجاه غير محدد. اختر شراء LONG أو بيع SHORT ثم أكّد."]
+    if not preview.get("market"):
+        return ["السوق غير محدد. اختر فوري Spot أو العقود الآجلة Futures ثم أكّد."]
+    if _is_spot(preview) and str(preview.get("side")).upper() == "SHORT":
+        return ["فوري Spot يدعم شراء LONG فقط. عدّل الاتجاه أو السوق ثم أكّد."]
+    if _is_spot(preview) and _has_leverage(preview):
+        return ["الرافعة Leverage للعقود الآجلة Futures فقط. احذفها أو غيّر السوق ثم أكّد."]
+    structural = _correction_structure_blocker(preview)
+    if structural:
+        return [structural]
+    # source=None so weighted entry terms are level-checked too (the forward path skips them).
+    levels = _level_blockers(dict(preview, source=None, values_edited=True, order_type="LIMIT"))
+    if levels:
+        return levels[:1]
+    if not (preview.get("channel_info") or {}).get("id") or not preview.get("message_date"):
+        return ["سياق المصدر غير مكتمل: قناة المصدر أو وقت النشر الأصلي غير مثبت، فلا محاكاة تاريخية."]
+    return []
+
+
+def _positive_decimal(value):
+    try:
+        number = Decimal(str(value))
+    except (ArithmeticError, TypeError, ValueError):
+        return None
+    return number if number.is_finite() and number > 0 else None
+
+
+def _correction_structure_blocker(preview: Dict[str, Any]):
+    """Full structure gate: every share positive, a resolved second entry kept with its share,
+    an unresolved two-price entry refused instead of silently sending one price."""
+    if _positive_decimal(preview.get("entry")) is None or _positive_decimal(preview.get("stop_loss")) is None:
+        return "سعر الدخول Entry أو وقف الخسارة Stop Loss غير صالح. صحّحهما ثم أكّد."
+    targets = preview.get("targets") or []
+    shares = []
+    for target in targets:
+        if not isinstance(target, dict) or _positive_decimal(target.get("price")) is None:
+            return "أحد أسعار الأهداف Targets غير صالح. صحّحه ثم أكّد."
+        share = _positive_decimal(target.get("close_percent"))
+        if share is None or share > 100:
+            return "حصة كل هدف TP يجب أن تكون أكبر من صفر ولا تتجاوز 100%. صحّح الحصص ثم أكّد."
+        shares.append(share)
+    if sum(shares, Decimal(0)) != 100:
+        return "مجموع حصص الأهداف يجب أن يكون 100%."
+    terms = preview.get("entry_terms") or []
+    kind = str(preview.get("entry_kind") or "").upper()
+    if preview.get("entry_unread") or preview.get("entry_high") is not None or kind == "ZONE" \
+            or any(isinstance(t, dict) and t.get("price_to") is not None for t in terms):
+        return ("الدخول Entry غير محسوم بسعرين (نطاق Zone). حدّد سعر دخول واحداً أو دخولين "
+                "موزّعين Weighted بحصص، ثم أكّد.")
+    if kind == "LADDER" and len(terms) != 2:
+        return "الدخول الموزّع Weighted غير مكتمل: يلزم سعران بحصتين مجموعهما 100%."
+    if len(terms) > 2:
+        return "الدخول Entry بأكثر من سعرين غير مدعوم في المحاكاة. حدّد سعراً واحداً أو دخولين موزّعين."
+    if len(terms) == 2:
+        weights = []
+        for term in terms:
+            if not isinstance(term, dict) or _positive_decimal(term.get("price")) is None:
+                return "أحد سعري الدخول الموزّع Weighted غير صالح. صحّحه ثم أكّد."
+            weight = _positive_decimal(term.get("weight"))
+            if weight is None or weight > 100:
+                return "حصة كل دخول موزّع Weighted يجب أن تكون أكبر من صفر ولا تتجاوز 100%."
+            weights.append(weight)
+        if sum(weights, Decimal(0)) != 100:
+            return "مجموع حصص الدخول الموزّع Weighted يجب أن يكون 100%."
+        if _positive_decimal(terms[0].get("price")) != _positive_decimal(preview.get("entry")):
+            return "قيم الدخول Entry غير متسقة بين السعر الأول والدخول الموزّع Weighted. صحّحها ثم أكّد."
+    elif len(terms) == 1:
+        term = terms[0]
+        if not isinstance(term, dict) or _positive_decimal(term.get("price")) is None:
+            return "سعر الدخول Entry غير صالح. صحّحه ثم أكّد."
+        weight = term.get("weight")
+        if weight is not None and _positive_decimal(weight) != 100:
+            return "حصة الدخول الواحد Entry يجب أن تكون 100% أو دخولين موزّعين Weighted بحصص."
+    return None
+
+
 def render_preview_card(preview: Dict[str, Any]) -> str:
     side = str(preview.get("side") or "").upper()
     icon = "🟢" if side == "LONG" else "🔴" if side == "SHORT" else "⚪"
@@ -412,6 +515,10 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
     review_only = preview.get("review_only") is True
     structure = preview.get("review_structure") or {} if review_only else {}
     ladder = any(code == "MULTI_ENTRY" for code, _ in structure.get("issues") or [])
+    weighted_levels = structure.get("entry_levels") or []
+    weighted_line = " | ".join(
+        f"<code>{_fmt(level.get('price'))}</code> ({_fmt(level.get('weight_pct'))}%)"
+        for level in weighted_levels if isinstance(level, dict))
     conditional_stop = bool(structure.get("stop_close_frames"))
     terms = preview.get("entry_terms") or []
     if terms and not fwd and not review_only:
@@ -442,7 +549,7 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
             direction = "دون" if side == "LONG" else "فوق" if side == "SHORT" else None
         stop_line = f"الوقف: إغلاق شمعة {_fmt(close)} {direction or 'عند المستوى'} <code>{stop}</code>"
     lines = [
-        ("🔎 <b>معاينة تصحيح القراءة فقط، من دون حفظ أو محاكاة</b>" if review_only else "🔎 <b>معاينة رسالة محوّلة — «متابعة» تتبّعها فقط ولا تنشر شيئًا</b>" if fwd
+        ("🔎 <b>معاينة تصحيح القراءة — أكّد القيم لمتابعة المحاكاة</b>" if review_only else "🔎 <b>معاينة رسالة محوّلة — «متابعة» تتبّعها فقط ولا تنشر شيئًا</b>" if fwd
          else "🔎 <b>معاينة فقط — لن يُنشر شيء قبل اعتمادك</b>"),
         *([f"📣 القناة: <b>{_h(str((preview.get('channel_info') or {}).get('title') or 'غير معروفة'))}</b>"] if fwd else []),
         *(["🖼 مسودة من صورة شارت: يظهر فقط ما كان مكتوبًا عليها، والباقي فارغ لتكمله من «تعديل القيم نصياً»."]
@@ -452,7 +559,8 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
         f"الاتجاه: {icon} <b>{side_label}</b>",
         f"السوق: <b>{market_label}</b>",
         *([] if historical_labels else [f"نوع الطلب: <b>{_fmt(preview.get('order_type'))}</b>"]),
-        (f"الدخول: أوامر متعددة. قيمة الحقل للتحرير فقط: <code>{entry}</code>" if ladder
+        (f"الدخول الموزون: {weighted_line}" if weighted_line else
+         f"الدخول: أوامر متعددة. قيمة الحقل للتحرير فقط: <code>{entry}</code>" if ladder
          else f"السعر المستخرج من النص (غير موثّق، لن يُسجّل دخول MARKET): <code>{entry}</code>"
          if not fwd and str(preview.get('order_type')).upper() == 'MARKET' else f"الدخول: <code>{entry}</code>"),
     ]
@@ -494,7 +602,7 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
             lines.append("⚠️ سياق المصدر غير مكتمل: قناة المصدر أو وقت النشر الأصلي غير مثبت.")
         if preview.get("stop_close"):
             lines.append("شرط الوقف المقروء: إغلاق شمعة " + _fmt(preview["stop_close"]))
-        lines.append("المحاكاة والمتابعة غير متاحتين من مسودة التصحيح هذه.")
+        lines.append("عدّل ما يلزم ثم اضغط «تأكيد القيم ومتابعة المحاكاة».")
     blockers = [] if review_only else preview_blockers(preview)
     if blockers:
         lines.append("")
@@ -556,7 +664,9 @@ def preview_keyboard(preview: Dict[str, Any]) -> InlineKeyboardMarkup:
     cancel_btn = InlineKeyboardButton("❌ إلغاء", callback_data=f"txtrec:no:{pid}")
     if preview.get("review_only") is True:
         stop_btn = InlineKeyboardButton("✏️ شرط الوقف", callback_data=f"txtrec:ed:stop_close:{pid}")
-        return InlineKeyboardMarkup([mk_row] + edit_rows + [[stop_btn], [cancel_btn]])
+        confirm_btn = InlineKeyboardButton("✅ تأكيد القيم ومتابعة المحاكاة", callback_data=f"txtrec:cf:{pid}")
+        web_rows = [[InlineKeyboardButton("🌐 تعديل عبر صفحة Web", web_app=WebAppInfo(url=form_url))]] if (form_url := _preview_form_url(preview)) else []
+        return InlineKeyboardMarkup([mk_row] + edit_rows + [[stop_btn]] + web_rows + [[confirm_btn], [cancel_btn]])
     if _is_forward(preview):
         return InlineKeyboardMarkup([mk_row] + edit_rows + [
             [InlineKeyboardButton("🔁 إعادة المحاكاة", callback_data=f"txtrec:rr:{pid}"),
@@ -805,6 +915,13 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         value = parts[2]
         if value in _MARKETS:
             preview["market"] = value
+            if preview.get("review_only") is True:
+                preview["review_missing"] = [f for f in preview.get("review_missing") or [] if f != "market"]
+                preview["review_conflicts"] = [f for f in preview.get("review_conflicts") or [] if f != "market"]
+                structure = dict(preview.get("review_structure") or {})
+                structure["issues"] = [[c, f] for c, f in structure.get("issues") or []
+                                       if not (f == "market" and c in {"MARKET_NOT_CARRIED", "MARKET_CONFLICT", "MISSING"})]
+                preview["review_structure"] = structure
         await query.answer()
         await query.edit_message_text(render_preview_card(preview), parse_mode="HTML", reply_markup=preview_keyboard(preview))
         return
@@ -847,6 +964,19 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         except Exception as exc:
             log.debug("text-signal edit-prompt delete failed: error_type=%s", type(exc).__name__)
         return
+    if action == "cf":
+        if preview.get("review_only") is not True:
+            await query.answer("⚠️ التأكيد لمسودة تصحيح القراءة فقط.", show_alert=True)
+            return
+        blockers = correction_blockers(preview)
+        if blockers:
+            await query.answer("⚠️ " + blockers[0], show_alert=True)
+            return
+        if db_session is None or db_user is None:
+            await query.answer("⚠️ تعذّرت متابعة المحاكاة الآن. المسودة باقية، أعد المحاولة.", show_alert=True)
+            return
+        await _handoff_to_historical(update, context, db_session, db_user, preview)
+        return
     if preview.get("review_only") is True and action in {"rr", "fw"}:
         await query.answer("⚠️ هذه مسودة تصحيح غير قابلة للمحاكاة أو المتابعة.", show_alert=True)
         return
@@ -876,11 +1006,21 @@ _FOLLOW_REFUSALS = {
 }
 
 
-async def show_forward_draft(message, context: ContextTypes.DEFAULT_TYPE, preview: Dict[str, Any]) -> None:
-    """The one place a forwarded draft card is shown (built from the stored reading of a failed simulation)."""
+async def show_forward_draft(message, context: ContextTypes.DEFAULT_TYPE, preview: Dict[str, Any],
+                             actor_id=None) -> None:
+    """The one place a forwarded draft card is shown (built from the stored reading of a failed simulation).
+
+    actor_id is the pressing user when the card is reopened from a bot message: identity binds to
+    the presser, never to the bot author of the card message (that hid the Web edit button)."""
     if (current := get_preview(context)) and preview_edit_in_progress(current["pid"]):
         await message.reply_text("انتظر حتى يكتمل حفظ المعاينة الحالية.")
         return
+    actor = _private_editor_actor(SimpleNamespace(id=actor_id) if actor_id else getattr(message, "from_user", None), message)
+    if actor and (preview.get("review_only") is not True
+                  or (actor == preview.get("review_actor") and message.chat_id == preview.get("review_chat"))):
+        preview["form_actor"] = actor
+        if not _preview_form_url(preview):
+            preview.pop("form_actor")
     clear_preview(context)
     context.user_data[PREVIEW_KEY] = preview
     sent = await message.reply_html(render_preview_card(preview), reply_markup=preview_keyboard(preview))
@@ -912,20 +1052,30 @@ def render_forward_text(preview: Dict[str, Any]) -> str:
     lines = [f"{preview.get('asset') or ''} {preview.get('side') or ''}".strip()]
     if preview.get("market"):
         lines.append(f"Market: {preview['market']}")
-    lines.append(f"Entry: {preview.get('entry')}")
+    terms = [t for t in (preview.get("entry_terms") or []) if isinstance(t, dict) and t.get("price") is not None]
+    if len(terms) == 2 and all(t.get("weight") is not None and not t.get("price_to") for t in terms):
+        lines.append(f"Entry: {terms[0]['price']} ({terms[0]['weight']}%)")
+        lines.append(f"Entry 2: {terms[1]['price']} ({terms[1]['weight']}%)")
+    else:
+        lines.append(f"Entry: {preview.get('entry')}")
     lines.append(f"SL: {preview.get('stop_loss')}")
+    if preview.get("leverage") not in (None, "", 0):
+        lines.append(f"Leverage: {preview['leverage']}x")
     for i, t in enumerate(preview.get("targets") or [], start=1):
         price = t.get("price") if isinstance(t, dict) else t
-        lines.append(f"TP{i}: {price}")
+        share = t.get("close_percent") if isinstance(t, dict) else None
+        lines.append(f"TP{i}: {price}" + (f" ({share}%)" if share is not None else ""))
+    if preview.get("stop_close"):
+        lines.append(f"Stop close: {preview['stop_close']}")
     return "\n".join(lines)
 
 
 class _ChannelOrigin:
     """Carries the stored channel and ORIGINAL publish time into the historical handler (its origin reader needs these)."""
-    def __init__(self, chat_id, title, published_at):
+    def __init__(self, chat_id, title, published_at, message_id=None):
         self.chat = SimpleNamespace(id=chat_id, title=title, username=None)
         self.date = published_at
-        self.message_id = None
+        self.message_id = message_id
 
 
 async def _follow_forward_preview(query, context, db_session, db_user, preview: Dict[str, Any]) -> None:
@@ -974,60 +1124,189 @@ async def _follow_forward_preview(query, context, db_session, db_user, preview: 
         log.debug("text-signal follow card edit failed: error_type=%s", type(exc).__name__)
 
 
+class HandoffNotAcknowledged(RuntimeError):
+    """Delivery finished without a proven receipt/result reply; the draft must be kept."""
+
+
 async def _handoff_to_historical(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, preview: Dict[str, Any]) -> None:
     """Explicit analyst choice: replay the stored text through today's historical audit path.
-    A minimal message/update proxy carries only the already verified forwarded fields."""
+    A minimal message/update proxy carries only the already verified forwarded fields.
+
+    The corrected draft is kept until the simulation receipt is acknowledged; a failed handoff
+    restores the card for edit/retry and never loses the corrected values."""
     query = update.callback_query
     if not _is_forward(preview):
         await query.answer("⚠️ المحاكاة متاحة في المسار التاريخي فقط.", show_alert=True)
         return
     if db_session is None or db_user is None:
-        await query.answer("⚠️ تعذّر التحويل الآن. أعد إرسال النص.", show_alert=True)
+        await query.answer("⚠️ تعذّر التحويل الآن. المسودة باقية، أعد المحاولة.", show_alert=True)
         return
-    clear_preview(context)
-    _unregister_pid(preview.get("pid"))
+    if not claim_preview_handoff(preview.get("pid")):
+        await query.answer("انتظر حتى يكتمل تسليم هذه المسودة.", show_alert=True)
+        return
     await query.answer()
     try:
         await query.edit_message_text("🕓 يُعامل النص الآن كتدقيق تاريخي…")
     except Exception as exc:
         log.debug("text-signal hist handoff notice edit failed: error_type=%s", type(exc).__name__)
     try:
-        msg_date = None
-        if preview.get("message_date"):
-            msg_date = datetime.fromisoformat(str(preview["message_date"]))
-        bot = context.bot
-        chat = update.effective_chat
-
-        async def _reply_text(text, **kw):
-            return await bot.send_message(chat_id=chat.id, text=text, **kw)
-
-        ci = preview.get("channel_info") or {}
-        if not ci.get("id") or not msg_date:
-            raise ValueError("forward preview has no stored channel or publish time")
-        origin = _ChannelOrigin(ci["id"], ci.get("title"), msg_date)
-        text = render_forward_text(preview)
-        from capitalguard.interfaces.telegram.historical_forwarding_handler import record_forward_edit
-        record_forward_edit(db_session, db_user, preview)
-        proxy_message = SimpleNamespace(
-            text=text,
-            caption=None,
-            photo=[],
-            forward_origin=origin,
-            chat=chat,
-            chat_id=chat.id,
-            from_user=update.effective_user,
-            message_id=preview.get("message_id") or query.message.message_id,
-            date=msg_date,
-            edit_date=None,
-            reply_to_message=None,
-            reply_text=_reply_text,
-        )
-        proxy_update = SimpleNamespace(message=proxy_message, effective_chat=chat, effective_user=update.effective_user)
-        from capitalguard.interfaces.telegram.historical_forwarding_handler import direct_historical_forward_handler
-        await direct_historical_forward_handler(proxy_update, context, db_session, db_user)
+        await run_historical_handoff(context.bot, update.effective_chat.id, update.effective_user,
+                                     db_session, db_user, preview, context=context, claimed=True,
+                                     fallback_message_id=query.message.message_id)
     except Exception as exc:
+        release_preview_handoff(preview.get("pid"))
         log.warning("text-signal historical handoff failed: error_type=%s", type(exc).__name__)
-        await context.bot.send_message(chat_id=update.effective_chat.id, text="⚠️ تعذّر التحويل للتدقيق التاريخي. أعد إرسال النص مباشرة.")
+        reason = str(exc) if isinstance(exc, HandoffNotAcknowledged) else \
+            "تعذّر تسليم القيم المصححة للمحاكاة. المسودة باقية بقيمها، أعد المحاولة."
+        try:
+            await query.edit_message_text(render_preview_card(preview), parse_mode="HTML",
+                                          reply_markup=preview_keyboard(preview))
+        except Exception as edit_exc:
+            log.debug("text-signal handoff card restore failed: error_type=%s", type(edit_exc).__name__)
+        await context.bot.send_message(chat_id=update.effective_chat.id, text="⚠️ " + reason)
+        return
+    # Acknowledged receipt only now: the draft version is consumed exactly once.
+    if get_preview(context) is preview:
+        clear_preview(context)
+    _unregister_pid(preview.get("pid"))
+    try:
+        await query.edit_message_text("✅ تم استلام القيم المصححة وبدأت المحاكاة التاريخية.")
+    except Exception as exc:
+        log.debug("text-signal handoff receipt edit failed: error_type=%s", type(exc).__name__)
+
+
+async def run_historical_handoff(bot, chat_id, actor, db_session, db_user, preview, *, context=None,
+                                 fallback_message_id=None, claimed=False) -> Dict[str, Any]:
+    """The one historical-simulation handoff, shared by the bot confirm button and the Web edit page.
+
+    Contract: db_session/db_user are passed to the decorated handler BY NAME (its transaction
+    layer injects them by name; positional passing collides and raised TypeError/502). The
+    context must carry the real job_queue so the direct-path result is scheduled. Success
+    requires an EXPLICIT receipt or scheduling proof bound to THIS correction request: a
+    fresh correction_request_id is minted per confirm attempt and passed to the handler,
+    which carries it into the result job's data and into its duplicate acknowledgement.
+    Only the progress receipt reply / queued-retry note sent through this request's own
+    proxy message, a newly scheduled result job whose data carries this exact request id
+    (observed only through the queue's public jobs() interface — the real
+    python-telegram-bot JobQueue has __slots__ and must never be monkeypatched or vars()-ed),
+    or a duplicate acknowledgement echoing this exact request id counts. A result job
+    scheduled for another request in the same chat during this call is NOT an
+    acknowledgement for this draft. Any other reply is a refusal: it is held back (never
+    shown as a start), the draft is kept with its latest values, and one Arabic reason is
+    raised for the caller."""
+    msg_date = datetime.fromisoformat(str(preview["message_date"])) if preview.get("message_date") else None
+    ci = preview.get("channel_info") or {}
+    if not ci.get("id") or not msg_date:
+        raise HandoffNotAcknowledged("سياق المصدر غير مكتمل: قناة المصدر أو وقت النشر الأصلي غير مثبت، فلا محاكاة تاريخية.")
+    if context is None or not callable(getattr(getattr(context, "job_queue", None), "run_once", None)):
+        raise HandoffNotAcknowledged("تعذّرت متابعة المحاكاة الآن: مجدول النتيجة غير متاح. المسودة باقية، أعد المحاولة.")
+    if not claimed and not claim_preview_handoff(preview.get("pid")):
+        raise HandoffNotAcknowledged("هذه المسودة قيد التسليم أو سُلّمت. انتظر نتيجتها.")
+    if not hasattr(actor, "first_name") or not hasattr(actor, "username"):
+        # Web confirm carries only the verified Telegram id; the auth layer reads these fields.
+        actor = SimpleNamespace(id=actor.id, first_name=getattr(actor, "first_name", None),
+                                username=getattr(actor, "username", None))
+    chat = SimpleNamespace(id=chat_id, type="private")
+    replies, held_replies, scheduled = [], [], []
+
+    def _is_receipt(text) -> bool:
+        # The only explicit receipt replies the simulation path sends: progress (result queued)
+        # and the queued-retry processing note. Everything else is a refusal/review reply.
+        return str(text or "").startswith("📥") or "جارٍ معالجة الرسالة" in str(text or "")
+
+    async def _reply_text(text, **kw):
+        replies.append(text)
+        if _is_receipt(text):
+            return await bot.send_message(chat_id=chat_id, text=text, **kw)
+        held_replies.append((text, kw))  # a refusal is not forwarded as if it were a start
+        return SimpleNamespace(message_id=None)
+
+    source_message_id = preview.get("source_message_id") or ci.get("message_id")
+    if isinstance(source_message_id, int) and source_message_id > 0:
+        # The real channel origin (channel + source post + original time), so source identity,
+        # dedup and the direct-path gates see exactly what a genuine forward carries.
+        origin = MessageOriginChannel(
+            chat=Chat(id=ci["id"], type="channel", title=ci.get("title")),
+            message_id=source_message_id, date=msg_date)
+    else:
+        origin = _ChannelOrigin(ci["id"], ci.get("title"), msg_date)
+    from capitalguard.interfaces.telegram.historical_forwarding_handler import (
+        direct_historical_forward_handler, record_forward_edit)
+    record_forward_edit(db_session, db_user, preview)
+    proxy_message = SimpleNamespace(
+        text=render_forward_text(preview), caption=None, photo=[], forward_origin=origin,
+        chat=chat, chat_id=chat_id, from_user=actor,
+        # Stable receiver identity across bot/Web/retry: the same draft redelivers to the same
+        # receipt (dedup), never a second run.
+        message_id=preview.get("card_message_id") or fallback_message_id or preview.get("message_id"),
+        date=msg_date, edit_date=None, reply_to_message=None,
+        reply_text=_reply_text, reply_html=_reply_text)
+    proxy_update = SimpleNamespace(message=proxy_message, effective_chat=chat,
+                                   effective_user=actor, effective_message=proxy_message,
+                                   callback_query=None)
+    job_queue = context.job_queue
+    # Identity of this correction request itself (one confirm attempt of this draft).
+    # The handler must echo it in the result job's data / duplicate acknowledgement;
+    # anything scheduled for another request in this chat cannot acknowledge this draft.
+    correction_request_id = uuid.uuid4().hex
+
+    def _job_snapshot() -> Dict[int, Any]:
+        # Public interface only: JobQueue.jobs() in python-telegram-bot. The real queue object
+        # has __slots__ (no __dict__), so wrapping run_once or reading vars() raises TypeError
+        # before the handler even runs; a before/after snapshot of public jobs proves scheduling.
+        jobs = getattr(job_queue, "jobs", None)
+        if not callable(jobs):
+            return {}
+        try:
+            snapshot = {}
+            for job in jobs():
+                data = getattr(job, "data", None)
+                snapshot[id(job)] = (
+                    str(getattr(job, "name", "") or ""),
+                    data.get("correction_request_id") if isinstance(data, dict) else None,
+                )
+            return snapshot
+        except Exception:
+            return {}
+
+    _jobs_before = _job_snapshot()
+    try:
+        handler_result = await direct_historical_forward_handler(
+            proxy_update, context, db_session=db_session, db_user=db_user,
+            correction_request_id=correction_request_id)
+    except Exception:
+        if not claimed:
+            release_preview_handoff(preview.get("pid"))
+        raise
+    scheduled.extend(name for job_id, (name, request_id) in _job_snapshot().items()
+                     if job_id not in _jobs_before
+                     and request_id == correction_request_id
+                     and name.startswith(f"frictionless-historical:{chat_id}:"))
+    duplicate_ack = (isinstance(handler_result, dict)
+                     and handler_result.get("accepted") is True
+                     and handler_result.get("duplicate") is True
+                     and handler_result.get("correction_request_id") == correction_request_id)
+    acknowledged = duplicate_ack or any(_is_receipt(t) for t in replies) or bool(scheduled)
+    if not acknowledged:
+        if not claimed:
+            release_preview_handoff(preview.get("pid"))
+        reason = ""
+        if held_replies:
+            first = str(held_replies[0][0] or "").strip().splitlines()
+            candidate = first[0].strip().lstrip("⚠️ℹ️🚫 ").strip() if first else ""
+            if any("\u0600" <= ch <= "\u06ff" for ch in candidate):
+                reason = candidate[:300]
+        raise HandoffNotAcknowledged(
+            (reason + " " if reason else "")
+            + "المسودة باقية بقيمها المصححة، عدّلها أو أعد المحاولة.")
+    for text, kw in held_replies:  # accepted after all: nothing the path said is swallowed
+        await bot.send_message(chat_id=chat_id, text=text, **kw)
+    return {"accepted": True, "correction_request_id": correction_request_id,
+            "replies": len(replies), "scheduled": scheduled,
+            "duplicate": duplicate_ack,
+            "batch_id": handler_result.get("batch_id") if duplicate_ack else None,
+            "receipt_id": handler_result.get("receipt_id") if duplicate_ack else None,
+            "source_message_id": source_message_id if isinstance(source_message_id, int) else None}
 
 
 # ---------- field correction (preview-specific; shares only validation helpers) ----------
@@ -1294,6 +1573,9 @@ async def text_signal_correction(update: Update, context: ContextTypes.DEFAULT_T
     if not entry or entry.get("saving"):
         return
     preview = get_preview(context)
+    if preview and pid_matches(preview, entry["pid"]) and preview_edit_in_progress(entry["pid"]):
+        await message.reply_text("انتظر حتى يكتمل تسليم هذه المسودة.")
+        return
     if not preview or not pid_matches(preview, entry["pid"]) or not preview_is_fresh(preview):
         _unregister_edit_prompt(message.chat_id, reply_to.message_id)
         await message.reply_text("⌛ هذه المعاينة لم تعد صالحة. أعد إرسال النص.")
@@ -1366,7 +1648,7 @@ def register_text_signal_handlers(app: Application) -> None:
     from capitalguard.infrastructure.db.uow import uow_transaction
     from capitalguard.interfaces.telegram.auth import require_active_user
     guarded = uow_transaction(require_active_user(text_signal_callback))
-    app.add_handler(CallbackQueryHandler(guarded, pattern=r"^txtrec:(ed|ot|mk|back|skip|hist|no|fw|rr):"), group=1)
+    app.add_handler(CallbackQueryHandler(guarded, pattern=r"^txtrec:(ed|ot|mk|back|skip|hist|no|fw|rr|cf):"), group=1)
     async def consume_registered_reply(update, context):
         await text_signal_correction(update, context)
         raise ApplicationHandlerStop
