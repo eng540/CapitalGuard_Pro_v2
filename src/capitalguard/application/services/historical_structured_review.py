@@ -159,6 +159,8 @@ def source_review(record: dict, raw_text: str) -> dict:
         issues.append(("SHARES_NOT_CARRIED", "targets"))
     info = {"issues": issues, "entry_legs": entries if len(seen_indices) > 1 else [],
             "stop_close_frames": sorted(frames), "stop_close_predicate": predicate, "target_share_each": each_claim,
+            "explicit_target_shares_matched": weights_verified and (each_claim is not None or any(
+                "%" in line and _TARGET_INDEX.match(line) for line in text.splitlines())),
             **({"invalid_target_share_total": share_total} if share_total is not None else {})}
     # Display only: this is a label in the source, not the AI field or a market decision.
     leverage = [m[1] for line in text.splitlines() if (m := _LEVERAGE_CLAUSE.fullmatch(line))]

@@ -1409,6 +1409,51 @@ async def market_entry_price_waiting(raw_text, post_time, attempts=4, pause=20, 
     return None
 
 
+def _known_system_publication(session, details):
+    if not isinstance(details.get("origin"), MessageOriginChannel):
+        return False, None
+    from capitalguard.application.services.scalar_source_access import system_forward_source
+    return system_forward_source(session, channel_id=details.get("source_chat_id"), message_id=details.get("source_message_id"))
+
+
+async def _reply_system_publication_test(update, context, session, db_user, details, forwarded, source, decision=None, record=None):
+    from capitalguard.application.services.historical_system_publication_test import compare_system_publication, system_test_reading
+    from capitalguard.application.services.scalar_source_access import authorize_scalar_source
+    from capitalguard.infrastructure.db.models import Recommendation
+
+    if verdict_already_sent(session):
+        return
+    mark_retry_done(session)
+    actor_id = getattr(getattr(update, "effective_user", None), "id", None)
+    caption = "اختبار من منشور النظام نفسه"
+    unavailable = "لم يُضف هذا المنشور إلى التدقيق الخارجي أو سجل الأداء."
+    if source is None:
+        text = f"{caption}\nتعذّر ربط المنشور بإيصال وحيد لتوصية قابلة للمقارنة.\n{unavailable}"
+    else:
+        grant = (await authorize_scalar_source(session, context.bot, actor_telegram_id=actor_id, delivery_id=source.delivery_id)
+                 if actor_id is not None and actor_id == db_user.telegram_user_id else None)
+        original = session.get(Recommendation, source.recommendation_id, populate_existing=True) if grant and grant.source == source else None
+        if original is None:
+            text = f"{caption}\nتعذّر التحقق من صلاحية مقارنة الأصل المسجّل.\n{unavailable}"
+        elif decision is None or not decision.stage or not decision.data:
+            text = f"{caption}\nلم تكتمل قراءة نص المنشور للمقارنة؛ أعد توجيهه كنص من القناة.\n{unavailable}"
+        else:
+            reading = system_test_reading(_json_safe_reading(decision.data), record)
+            test = compare_system_publication(forwarded.raw_text, reading, original, extraction=(record or {}).get("contract"))
+            present = {**reading, "market": test["market"]}
+            missing = [field for field, index, status in test["rows"]
+                       if index is None and status == "UNAVAILABLE" and field in {"asset", "side", "entry", "stop_loss"}
+                       and reading.get(field) is None]
+            text = build_single_result_card(
+                present, temporal_route="HISTORICAL_CANDIDATE", source_title=details.get("source_title"),
+                source_timestamp=forwarded.source_message_timestamp, internal_status=decision.parse_status,
+                provenance={"system_publication_test": test, "structured_review": test["structured_review"],
+                            "missing_fields": missing},
+            ).text
+    await update.message.reply_text(text, parse_mode="HTML",
+        reply_parameters=ReplyParameters(message_id=update.message.message_id, allow_sending_without_reply=True))
+
+
 @uow_transaction
 @require_active_user
 async def direct_historical_forward_handler(
@@ -1418,17 +1463,25 @@ async def direct_historical_forward_handler(
     db_user,
     **kwargs,
 ):
-    """Frictionless default: any genuine private channel forward becomes historical staging."""
+    """Frictionless default for a genuine private channel forward."""
+    return await _process_direct_historical_forward(update, context, db_session, db_user)
+
+
+async def _process_direct_historical_forward(update, context, db_session, db_user, *, source_lookup=None):
     message = update.message
     if not message or not update.effective_chat or update.effective_chat.type != "private":
         return
 
     details = _origin_details(message)
     forwarded_input = _forwarded_input(message, user_id=db_user.id, details=details)
+    system_post, system_source = source_lookup if source_lookup is not None else _known_system_publication(db_session, details)
+    if system_post and (system_source is None or not forwarded_input.raw_text or (forwarded_input.metadata or {}).get("media")):
+        await _reply_system_publication_test(update, context, db_session, db_user, details, forwarded_input, system_source)
+        return
     direct_study_batch = _reusable_auto_batch(context)
     history_batch = db_session.get(HistoricalImportBatch, direct_study_batch) if direct_study_batch else None
     history_scope = bool(
-        history_batch and history_batch.requested_by_user_id == db_user.id and history_batch.status == "STAGING"
+        not system_post and history_batch and history_batch.requested_by_user_id == db_user.id and history_batch.status == "STAGING"
         and history_batch.source_kind == HistoricalForwardingService.SOURCE_KIND
         and (history_batch.metadata_json or {}).get("mode") == "AUTO"
         and (history_batch.metadata_json or {}).get("source_chat_id") == details["source_chat_id"]
@@ -1436,7 +1489,7 @@ async def direct_historical_forward_handler(
         and not (forwarded_input.metadata or {}).get("media")
     )
     preauthorized_auto_study = bool(
-        not history_scope and isinstance(details.get("origin"), MessageOriginChannel)
+        not system_post and not history_scope and isinstance(details.get("origin"), MessageOriginChannel)
         and not (forwarded_input.metadata or {}).get("media") and forwarded_input.raw_text
         and FrictionlessIngestionService().preauthorized_study_source(db_session, message=forwarded_input) is not None
     )
@@ -1503,7 +1556,7 @@ async def direct_historical_forward_handler(
                 _d = decision.data if isinstance(decision.data, dict) else {}
                 from capitalguard.application.services.historical_structured_review import source_review
                 _structure_hold = source_review({"final_reading": _d}, forwarded_input.raw_text)["issues"]
-                if (decision.stage and details.get("source_chat_id") is not None and not _structure_hold
+                if (not system_post and decision.stage and details.get("source_chat_id") is not None and not _structure_hold
                         and _d.get("entry") is None and str(_d.get("entry_kind") or "").upper() in {"MARKET", "ZONE"}):
                     # The model decides (register D04, removal plan 59996907): entry at the current price with no number.
                     # No text regex: the reading says MARKET/ZONE, and only then is the post-time candle price fetched.
@@ -1541,6 +1594,10 @@ async def direct_historical_forward_handler(
                     live_rec["entry_legs"] = sorted(entry_leg_numbers(live_rec, forwarded_input.raw_text))
                     live_rec["needs_review"] = True
         diagnostic.read("text", decision.outcome, decision.failure_class)
+        if system_post:
+            await _reply_system_publication_test(update, context, db_session, db_user, details, forwarded_input,
+                                                 system_source, decision, live_rec)
+            return
         if live_rec and not decision.stage and decision.failure_class == "SINGLE_TRUTH_REVIEW":
             # A suspect NOT_SIGNAL is a review notice, not a new recommendation. Nothing is staged, even with empty values.
             mark_retry_done(db_session)
@@ -2994,10 +3051,15 @@ async def historical_forward_message_handler(update: Update, context: ContextTyp
             )
         return STAGING
 
+    details = _origin_details(message)
+    system_source = _known_system_publication(db_session, details)
+    if system_source[0]:
+        await _process_direct_historical_forward(update, context, db_session, db_user, source_lookup=system_source)
+        return STAGING
     receipt = HistoricalForwardingService().stage_message(
         db_session,
         batch_id=batch_id,
-        message=_forwarded_input(message, user_id=db_user.id, details=_origin_details(message), direct=False),
+        message=_forwarded_input(message, user_id=db_user.id, details=details, direct=False),
     )
     await _materialize_historical_content(db_session, db_user, receipt)
     batch = db_session.get(HistoricalImportBatch, batch_id)

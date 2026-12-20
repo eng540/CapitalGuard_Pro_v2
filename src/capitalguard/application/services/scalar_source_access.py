@@ -52,6 +52,28 @@ def resolve_scalar_source(session, *, delivery_id: int | None = None, rec_id: in
     return ScalarPublicationSource(*matches[0]) if len(matches) == 1 else None
 
 
+def system_forward_source(session, *, channel_id: int, message_id: int) -> tuple[bool, ScalarPublicationSource | None]:
+    """Recognize a system post by exact Telegram coordinates, without granting access.
+
+    A known legacy or ambiguous publication stays out of external intake even when
+    there is no uniquely bound, confirmed scalar CREATE available for comparison.
+    """
+    if type(channel_id) is not int or type(message_id) is not int or channel_id >= 0 or message_id <= 0:
+        return False, None
+    post, delivery = PublishedMessage, PublicationDelivery
+    rows = session.execute(select(post.recommendation_id, delivery.id).outerjoin(delivery, and_(
+        delivery.recommendation_id == post.recommendation_id,
+        delivery.telegram_channel_id == post.telegram_channel_id,
+        delivery.telegram_message_id == post.telegram_message_id,
+        delivery.operation == "CREATE", delivery.status == "SENT", delivery.sent_at.is_not(None),
+    )).where(post.telegram_channel_id == channel_id, post.telegram_message_id == message_id).limit(2)).all()
+    if len(rows) != 1 or rows[0][1] is None:
+        return bool(rows), None
+    recommendation_id, delivery_id = rows[0]
+    return True, resolve_scalar_source(session, delivery_id=delivery_id, rec_id=recommendation_id,
+                                       channel_id=channel_id, message_id=message_id)
+
+
 async def authorize_scalar_source(session, bot, *, actor_telegram_id: int,
                                   delivery_id: int | None = None, rec_id: int | None = None) -> ScalarSourceGrant | None:
     if type(actor_telegram_id) is not int or actor_telegram_id <= 0:

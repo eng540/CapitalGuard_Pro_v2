@@ -8,8 +8,10 @@ from capitalguard.interfaces.telegram.presentation_adapter import (
 
 
 def test_build_card_is_user_facing_and_hides_operational_metadata():
-    view = build_card({"asset":"BTCUSDT","side":"LONG","entry":"64200","stop_loss":"63100","targets":[{"price":"65500","percentage":50},{"price":"67000","percentage":50}]}, temporal_route="HISTORICAL_CANDIDATE", source_timestamp="2026-08-26T10:00:00+00:00", source_title="Signals", allowed_actions=["IMPORT_HISTORICAL","EDIT","DISMISS"], callback_data_factory=lambda action:f"forward:{action}")
+    view = build_card({"asset":"BTCUSDT","side":"LONG","market":"SPOT","entry":"64200","stop_loss":"63100","targets":[{"price":"65500","percentage":50},{"price":"67000","percentage":50}]}, temporal_route="HISTORICAL_CANDIDATE", source_timestamp="2026-08-26T10:00:00+00:00", source_title="Signals", allowed_actions=["IMPORT_HISTORICAL","EDIT","DISMISS"], callback_data_factory=lambda action:f"forward:{action}")
     assert view.visual_state is VisualCardState.COMPLETE and "BTCUSDT" in view.text and "64200" in view.text and "الهدف 1" in view.text and "65500" in view.text
+    plain = view.text.translate(dict.fromkeys(map(ord, "\u2066\u2069")))
+    assert "شراء LONG · فوري Spot" in plain and "الهدف 1 TP1" in plain
     assert "batch_id" not in view.text and "claim_status" not in view.text and "receipt_id" not in view.text and "replay_gate" not in view.text
     assert view.actions==(CardAction.IMPORT_HISTORICAL.value,CardAction.EDIT.value,CardAction.DISMISS.value)
     assert view.reply_markup is not None

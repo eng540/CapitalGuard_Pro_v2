@@ -230,6 +230,11 @@ def _route_badge(route: Any) -> str:
     }.get(normalized, "الحالة محدثة")
 
 
+
+def _historical_market_label(market: Any) -> str:
+    return {"SPOT": "فوري \u2066Spot\u2069", "FUTURES": "العقود الآجلة \u2066Futures\u2069"}.get(
+        str(market or "").upper(), "السوق غير محدد")
+
 def _format_targets(targets: Any, *, arabic: bool = False) -> str:
     if not targets:
         return "—"
@@ -241,7 +246,7 @@ def _format_targets(targets: Any, *, arabic: bool = False) -> str:
         return _text(targets)
     rendered: list[str] = []
     for index, target in enumerate(targets, start=1):
-        label = f"الهدف {index}" if arabic else f"TP{index}"
+        label = f"الهدف {index} \u2066TP{index}\u2069" if arabic else f"TP{index}"
         if isinstance(target, Mapping):
             price = target.get("price", target.get("value", target.get("target")))
             percentage = target.get("percentage", target.get("allocation"))
@@ -351,7 +356,7 @@ def build_card(
         VisualCardState.INCOMPLETE: "تم الاستخراج ويحتاج استكمالًا بسيطًا",
         VisualCardState.UNAVAILABLE: "تعذر تجهيز التوصية مؤقتًا",
     }[state]
-    route_label = _route_badge(temporal_route)
+    route_label = ("اختبار من منشور النظام نفسه" if provenance.get("system_publication_test") else _route_badge(temporal_route))
     asset = _value(candidate, "asset", _value(candidate, "symbol"))
     side = _value(candidate, "side", _value(candidate, "direction"))
     entry = _value(candidate, "entry", _value(candidate, "entry_price"))
@@ -363,17 +368,19 @@ def build_card(
     ladder = "MULTI_ENTRY" in reasons
     close_frames = [str(frame).upper() for frame in structure.get("stop_close_frames") or []]
     close_predicate = structure.get("stop_close_predicate") or {}
-    close_line = "وقف الخسارة: إغلاق شمعة " + _text(" / ".join(close_frames))
+    historical = normalized_route == "HISTORICAL_CANDIDATE"
+    stop_label = "وقف الخسارة \u2066Stop Loss\u2069" if historical else "وقف الخسارة"
+    entry_label = "الدخول \u2066Entry\u2069" if historical else "الدخول"
+    close_line = f"{stop_label}: إغلاق شمعة " + _text(" / ".join(close_frames))
     if close_predicate.get("operator") in {"above", "below"} and close_predicate.get("level"):
         close_line += " " + ("فوق" if close_predicate["operator"] == "above" else "تحت") + " " + _text(close_predicate["level"])
-    historical = normalized_route == "HISTORICAL_CANDIDATE"
     missing, corrections = _review_card_fields(candidate, provenance)
     conflicting = [] if historical else review_field_labels(provenance.get("conflicting_fields"))
     market_source = _value(candidate, "market_source")
-    market_text = {"SPOT": "السوق الفوري", "FUTURES": "العقود الآجلة"}.get(str(market or "").upper(), "السوق غير محدد")
+    market_text = _historical_market_label(market)
     market_note = {"ASSUMED": " (افتراضي، غير مذكور في الرسالة)", "INFERRED_LEVERAGE": " (مستنتج من ذكر الرافعة)",
                    "IMAGE": " (مذكور في الصورة)"}.get(market_source, "")
-    direction = {"LONG": "شراء", "SHORT": "بيع"}.get(str(side or "").upper(), "اتجاه غير محدد")
+    direction = {"LONG": "شراء \u2066LONG\u2069", "SHORT": "بيع \u2066SHORT\u2069"}.get(str(side or "").upper(), "اتجاه غير محدد")
     identity_lines = ([f"{direction} · {market_text}{market_note}"] if historical else
                       [f"الاتجاه: <code>{_text(side)}</code>", f"السوق: <code>{_text(market) if market else 'غير محدد'}</code>{market_note}"])
 
@@ -386,12 +393,12 @@ def build_card(
         "",
         f"الأصل: <code>{_text(asset)}</code>",
         *identity_lines,
-        ("الدخول: أوامر متعددة، ليست سعرًا واحدًا" if ladder else
-         f"الدخول: <code>{_text(entry)}</code>" if not _value(candidate, "entry_high") else
-         f"الدخول: <code>{_text(entry)} - {_text(_value(candidate, 'entry_high'))}</code> (نطاق دخول، المسجّل هو الحد الأول)"),
+        (f"{entry_label}: أوامر متعددة، ليست سعرًا واحدًا" if ladder else
+         f"{entry_label}: <code>{_text(entry)}</code>" if not _value(candidate, "entry_high") else
+         f"{entry_label}: <code>{_text(entry)} - {_text(_value(candidate, 'entry_high'))}</code> (نطاق دخول، المسجّل هو الحد الأول)"),
         f"الأهداف:\n<code>{_format_targets(targets, arabic=historical)}</code>",
         (close_line + "، لا وقف باللمس" if close_frames
-         else f"وقف الخسارة: <code>{_text(stop_loss)}</code>"),
+         else f"{stop_label}: <code>{_text(stop_loss)}</code>"),
     ]
     _sc = str(_value(candidate, "stop_close") or "").lower()
     if _sc and not close_frames and _sc[:-1].isdigit() and _sc[-1] in "mhd":
@@ -477,6 +484,26 @@ def _review_card_fields(candidate: Any, provenance: Mapping[str, Any]) -> tuple[
         if field != "targets" and labels and len(values) > 1:
             details.append(f"{labels[0]}: ظهرت له قيم مختلفة في المصدر")
     return review_field_labels(missing), list(dict.fromkeys(details))
+
+
+def _system_publication_test_lines(report: Mapping[str, Any]) -> list[str]:
+    states = {"MATCH": "مطابق", "DIFFERENT": "مختلف عن المسجّل", "UNAVAILABLE": "غير متاح للمقارنة",
+              "UNVERIFIED": "لم يتأكد من نص المنشور"}
+    names = {"asset": "الأصل", "side": "الاتجاه", "market": "السوق", "entry": "الدخول \u2066Entry\u2069",
+             "stop_loss": "وقف الخسارة \u2066Stop Loss\u2069", "target_count": "عدد الأهداف", "leverage": "الرافعة \u2066Leverage\u2069"}
+    headline = "مطابقة كاملة مع التوصية الأصلية المسجّلة" if report.get("complete") else "لم تثبت المطابقة الكاملة"
+    lines = ["", f"<b>{headline}</b>"]
+    for field, index, result in report.get("rows") or []:
+        if field in ("target_price", "target_share"):
+            metric = "السعر" if field == "target_price" else "الحصة"
+            label = f"الهدف {index} \u2066TP{index}\u2069 ({metric})"
+        else:
+            label = names[field]
+        lines.append(f"{label}: {states[result]}")
+    if report.get("truncated"):
+        lines.append("الجدول يعرض أول 12 هدفًا؛ بقية الأهداف لم تُراجع في هذه البطاقة.")
+    lines.append("المقارنة تقرأ حقول التوصية المسجّلة وقت الاختبار. لا تدخل في التدقيق الخارجي ولا تضيف نتيجة أداء.")
+    return lines
 
 def structured_review_card_lines(structure: dict, *, include_terms=True) -> list[str]:
     lines = []
@@ -575,6 +602,11 @@ def build_single_result_card(
         callback_data_factory=callback_data_factory,
     )
     lines = [base.text]
+    system_test = (provenance or {}).get("system_publication_test")
+    if system_test:
+        return TelegramCardView("\n".join([*lines, *_system_publication_test_lines(system_test)]),
+                                base.reply_markup, base.visual_state, base.actions)
+    historical = str(temporal_route or "").strip().upper() == "HISTORICAL_CANDIDATE"
     replay = replay_result or {}
     duplicate = bool(replay.get("duplicate")) or str(replay.get("status") or "").upper() == "ALREADY_REGISTERED" or bool(_value(candidate, "_duplicate_resolution"))
     if duplicate:
@@ -606,12 +638,14 @@ def build_single_result_card(
     if outcome.get("exit_price") is None:
         outcome["exit_price"] = _value(candidate, "exit_price")
     replay_status = str(replay.get("replay_status") or "").upper()
+    assumed_series = "SPOT" if str(replay.get("assumed_market") or "").upper() == "SPOT" else "FUTURES"
+    series = (_historical_market_label(assumed_series) if historical else
+              "السوق الفوري" if assumed_series == "SPOT" else "العقود الآجلة")
     _ez = replay.get("zones")
     if isinstance(_ez, dict) and _ez.get("mode") == "EDGE_ORDER" and _ez.get("status") == "OK":
         # D27: the whole result comes from the zone order at its touched edge. The entry-price replay below it would
         # show another entry, events and P/L for the same post, so it is not shown.
         if replay.get("market_assumed"):
-            series = "السوق الفوري" if str(replay.get("assumed_market") or "").upper() == "SPOT" else "العقود الآجلة"
             lines.append(f"ℹ️ المحاكاة استخدمت سلسلة أسعار {series} (افتراضي، السوق غير مذكور)")
     elif replay.get("measurement"):
         from .measurement_card import measurement_card
@@ -655,7 +689,6 @@ def build_single_result_card(
                                       caveats=tuple(_caveats), stated_pct=(_claim or {}).get("stated_pct"),
                                       leverage=_value(candidate, "leverage"), shares=_shares))
         if replay.get("market_assumed"):
-            series = "السوق الفوري" if str(replay.get("assumed_market") or "").upper() == "SPOT" else "العقود الآجلة"
             if replay.get("market_fallback"):
                 lines.append(f"ℹ️ المحاكاة استخدمت سلسلة أسعار {series} لأن بيانات العقود الآجلة لم تتوفر (افتراضي، السوق غير مذكور)")
             else:
@@ -674,7 +707,6 @@ def build_single_result_card(
         if _start_line:
             lines.append(_start_line)
         if replay.get("market_assumed"):
-            series = "السوق الفوري" if str(replay.get("assumed_market") or "").upper() == "SPOT" else "العقود الآجلة"
             if replay.get("market_fallback"):
                 lines.append(f"ℹ️ المحاكاة استخدمت سلسلة أسعار {series} لأن بيانات العقود الآجلة لم تتوفر (افتراضي، السوق غير مذكور)")
             else:
@@ -695,7 +727,7 @@ def build_single_result_card(
         }.get(replay_status, "المحاكاة التاريخية لم تكتمل بعد؛ تم حفظ الاستخراج.")
         if review_blocked:
             missing, corrections = _review_card_fields(candidate, provenance or {})
-            if str(temporal_route or "").upper() == "HISTORICAL_CANDIDATE" and (missing or corrections):
+            if historical and (missing or corrections):
                 replay_message = ("لا محاكاة بعد: استكمل الحقول الناقصة أعلاه." if missing else
                                   "لا محاكاة بعد: راجع سبب التصحيح أعلاه.")
             else:
