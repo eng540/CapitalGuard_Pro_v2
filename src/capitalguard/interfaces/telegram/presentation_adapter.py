@@ -386,14 +386,20 @@ def build_card(
 
 
     reading_source = provenance.get("reading_source")
-    in_verified_scope = (provenance.get("intake_scope") == "VERIFIED_DIRECT_CHANNEL_TEXT"
-                         or reading_source in {"ai", "local_fallback"})
+    # Only the materializer's intake_scope proves DIRECT_AUTO channel+message
+    # attribution; a reading_source alone (paste/batch/image paths also carry
+    # one) must never be presented as a verified direct channel post.
+    in_verified_scope = provenance.get("intake_scope") == "VERIFIED_DIRECT_CHANNEL_TEXT"
     if in_verified_scope and provenance.get("intake_read_available") is False:
         scope_line = "طريقة القراءة: منشور قناة موثّق؛ لم تتوفر قراءة قابلة للاعتماد."
-    elif reading_source == "local_fallback":
+    elif in_verified_scope and reading_source == "local_fallback":
         scope_line = "طريقة القراءة: بديل محلي لمنشور قناة موثّق؛ لم تتوفر قراءة الذكاء الاصطناعي."
     elif in_verified_scope and reading_source in {"ai", "single_truth"}:
         scope_line = "طريقة القراءة: قراءة الذكاء الاصطناعي لمنشور قناة موثّق (القناة والرسالة)."
+    elif in_verified_scope:
+        scope_line = "طريقة القراءة: منشور قناة موثّق (القناة والرسالة)."
+    elif reading_source == "local_fallback":
+        scope_line = "طريقة القراءة: بديل محلي؛ لم تتوفر قراءة الذكاء الاصطناعي. التحقق الخاص بمنشور القناة المباشر لا ينطبق هنا."
     else:
         scope_line = "طريقة القراءة: مسار تاريخي آخر؛ التحقق الخاص بمنشور القناة المباشر لا ينطبق هنا."
 
@@ -424,7 +430,8 @@ def build_card(
         lines.append("ℹ️ نسبة الإغلاق عند كل هدف غير مؤكدة من الرسالة")
     leverage = _value(candidate, "leverage")
     if leverage:
-        lines.append(f"الرافعة: <code>{_text(leverage)}</code>")
+        leverage_label = "الرافعة \u2066Leverage\u2069" if historical else "الرافعة"
+        lines.append(f"{leverage_label}: <code>{_text(leverage)}</code>")
     can_edit = CardAction.EDIT.value in actions
     if missing or conflicting or (historical and corrections):
         lines.append("")
@@ -528,7 +535,7 @@ def structured_review_card_lines(structure: dict, *, include_terms=True) -> list
     if include_terms and structure.get("target_share_each") is not None:
         lines.append(f"الحصة المكتوبة لكل هدف: {structure['target_share_each']}%")
     if include_terms and structure.get("source_leverage"):
-        lines.append(f"الرافعة المكتوبة في النص (للمراجعة): {structure['source_leverage']}x")
+        lines.append(f"الرافعة \u2066Leverage\u2069 المكتوبة في النص (للمراجعة): {structure['source_leverage']}x")
     frames = structure.get("stop_close_frames") or []
     if include_terms and frames:
         condition = "شرط الوقف المكتوب: إغلاق شمعة " + " / ".join(str(tf).upper() for tf in frames)

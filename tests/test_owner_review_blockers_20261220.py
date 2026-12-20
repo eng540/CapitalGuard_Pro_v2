@@ -37,14 +37,21 @@ def test_incomplete_basis_is_projected_and_kept_separate(db_session):
 def test_card_discloses_verified_source_scope():
     from capitalguard.interfaces.telegram.presentation_adapter import build_single_result_card
     data = {'asset': 'BTCUSDT', 'side': 'LONG', 'entry': '100', 'stop_loss': '95', 'targets': [{'price': '110'}]}
-    for source, expected in [('ai', 'قراءة الذكاء الاصطناعي لمنشور قناة موثّق'),
-                             ('local_fallback', 'بديل محلي لمنشور قناة موثّق'),
-                             ('single_truth', 'التحقق الخاص بمنشور القناة المباشر لا ينطبق هنا'),
-                             (None, 'التحقق الخاص بمنشور القناة المباشر لا ينطبق هنا')]:
+    # A reading_source alone never proves DIRECT_AUTO channel+message
+    # attribution (paste/batch/image paths carry one too): without
+    # intake_scope the card must not claim a verified channel post.
+    for source in ('ai', 'local_fallback', 'single_truth', None):
         card = build_single_result_card(data, temporal_route='HISTORICAL_CANDIDATE',
             provenance={'reading_source': source}).text
-        assert expected in card
+        assert 'التحقق الخاص بمنشور القناة المباشر لا ينطبق هنا' in card
+        assert 'منشور قناة موثّق' not in card
         assert 'DIRECT_AUTO' not in card
+    for source, expected in [('ai', 'قراءة الذكاء الاصطناعي لمنشور قناة موثّق'),
+                             ('local_fallback', 'بديل محلي لمنشور قناة موثّق')]:
+        card = build_single_result_card(data, temporal_route='HISTORICAL_CANDIDATE',
+            provenance={'intake_scope': 'VERIFIED_DIRECT_CHANNEL_TEXT',
+                        'reading_source': source}).text
+        assert expected in card
     scoped = {'intake_scope': 'VERIFIED_DIRECT_CHANNEL_TEXT', 'reading_source': 'single_truth'}
     reading = build_single_result_card(data, temporal_route='HISTORICAL_CANDIDATE', provenance=scoped).text
     unavailable = build_single_result_card(data, temporal_route='HISTORICAL_CANDIDATE',
@@ -98,3 +105,14 @@ def test_interrupted_and_failed_backup_get_bounded_retry(monkeypatch, tmp_path):
     assert bs._next_backup(retry_at + 9) == (retry_at + 8 + 43200, None, None)
     with base.SessionLocal.begin() as db:
         assert db.scalar(select(BackupSchedule.delivered_epoch)) == retry_at + 8
+
+
+def test_historical_card_leverage_label_is_bilingual():
+    from capitalguard.interfaces.telegram.presentation_adapter import (
+        build_single_result_card, structured_review_card_lines)
+    data = {'asset': 'BTCUSDT', 'side': 'SHORT', 'entry': '100', 'stop_loss': '105',
+            'targets': [{'price': '90'}], 'leverage': '20x', 'market': 'FUTURES'}
+    card = build_single_result_card(data, temporal_route='HISTORICAL_CANDIDATE').text
+    assert 'الرافعة \u2066Leverage\u2069: <code>20x</code>' in card
+    lines = structured_review_card_lines({'source_leverage': '20'})
+    assert any('الرافعة \u2066Leverage\u2069 المكتوبة' in line for line in lines)
