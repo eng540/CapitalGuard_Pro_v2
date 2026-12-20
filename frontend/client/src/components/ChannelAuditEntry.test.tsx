@@ -686,10 +686,16 @@ it("explains why an item has no verdict without guessing a failure for older rec
     { message_id: "63", state: "NON_AUDITABLE", reason: "TEXT_OR_TIMESTAMP_UNAVAILABLE", audit_detail: "PUBLIC_TEXT_MISSING" },
     { message_id: "64", state: "NON_AUDITABLE", reason: "EXTRACTION_UNAVAILABLE" },
     { message_id: "65", state: "NON_AUDITABLE", reason: "STANDALONE_LEVELS_NOT_PROVEN" },
+    { message_id: "66", state: "NON_AUDITABLE", reason: "EXTRACTION_UNAVAILABLE", audit_detail: "READER_TIMED_OUT" },
   ])));
   render(<ChannelAuditEntry {...props} />);
   const ledger = within(screen.getByRole("region", { name: itemEvidenceHeading }));
   const row = (id: string) => within(document.getElementById(`audit-${saved.id}-post-${id}`)!);
+  for (const id of ["61", "62", "64", "66"]) {
+    expect(row(id).getByText("لم تتوفر نتيجة قراءة")).toBeTruthy();
+    expect(row(id).queryByText("القارئ غير متاح")).toBeNull();
+  }
+  expect(row("66").getByText(/انتهت مهلة قراءة المنشور قبل الحصول على نتيجة/)).toBeTruthy();
   expect(row("61").getByText(/وصل رد لا يصلح لإثبات شروط الصفقة/)).toBeTruthy();
   expect(row("62").getByText(/لم يُرسل هذا المنشور للقراءة/)).toBeTruthy();
   expect(row("63").getByText(/لم يظهر نص المنشور في المعاينة العامة/)).toBeTruthy();

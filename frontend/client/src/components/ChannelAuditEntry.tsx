@@ -40,7 +40,7 @@ const reasons: Record<string, string> = {
   AUDIT_INTERRUPTED: "توقف التدقيق قبل تسوية هذا المنشور",
   EDIT_MARKER_VISIBLE: "تعديل ظاهر في Telegram", TEXT_OR_TIMESTAMP_UNAVAILABLE: "نص أو وقت نشر غير متاح",
   HISTORICAL_WINDOW_NOT_FINISHED: "لم تكتمل نافذة المحاكاة بعد", AUDIT_TIME_BUDGET: "انتهت مهلة التدقيق",
-  EXTRACTION_RATE_LIMITED: "بلغ القارئ حد المعدل", EXTRACTION_UNAVAILABLE: "القارئ غير متاح",
+  EXTRACTION_RATE_LIMITED: "بلغ القارئ حد المعدل", EXTRACTION_UNAVAILABLE: "لم تتوفر نتيجة قراءة",
   STANDALONE_LEVELS_NOT_PROVEN: "تعذر إثبات مستويات توصية مستقلة",
   REPLAY_GATE_BLOCKED: "لم يجتز شروط المحاكاة", CORE_REPLAY_UNAVAILABLE: "تعذّرت المحاكاة",
   REPLAY_NOT_FULLY_RESOLVED: "بيانات أو نتيجة المحاكاة غير مكتملة", NO_REPLAY_RECORDED: "لا توجد محاكاة مسجلة",

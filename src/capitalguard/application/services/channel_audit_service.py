@@ -769,6 +769,7 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
             HistoricalWebIntakeService().stage_public_audit_snapshot(session, batch=batch, snapshot=snapshot)
             receipts = [row.id for row in _receipt_rows(session, batch_id)]
         reader_block = None
+        reader_disabled = False
         for receipt_id in receipts:
             with sessions() as session:
                 receipt = session.get(HistoricalForwardReceipt, receipt_id)
@@ -782,9 +783,13 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
             elif _now() >= deadline:
                 row = AuditItemState.NON_AUDITABLE, "AUDIT_TIME_BUDGET"
             elif reader_block:
-                row = AuditItemState.NON_AUDITABLE, reader_block
-                detail = ("READ_SKIPPED_REQUEST_LIMIT" if reader_block == "EXTRACTION_RATE_LIMITED"
-                          else "READ_SKIPPED_UNAVAILABLE")
+                # A disabled single-truth reader never supplies a record. Keep
+                # the source-only percent path it previously reached, without
+                # calling the disabled reader again. Other stop policies stay.
+                if not reader_disabled or _percent_candidate_from_text(raw_text) is None:
+                    row = AuditItemState.NON_AUDITABLE, reader_block
+                    detail = ("READ_SKIPPED_REQUEST_LIMIT" if reader_block == "EXTRACTION_RATE_LIMITED"
+                              else "READ_SKIPPED_UNAVAILABLE")
             else:
                 decision, record = await extractor(raw_text, actor_id)
                 code = getattr(decision, "failure_class", None)
@@ -794,12 +799,13 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                     detail = "READER_REQUEST_LIMIT"
                 elif decision is None or code in _READER_STOP_CODES:
                     reader_block = "EXTRACTION_UNAVAILABLE"
+                    reader_disabled = code == "SINGLE_TRUTH_READER_DISABLED"
                     detail = "READER_NOT_AVAILABLE"
                 if outcome != AI_PARSED or not record or record.get("needs_review"):
                     if classify_message(raw_text).get("percent_target_ambiguous"):
                         row = AuditItemState.NON_AUDITABLE, "PERCENT_TARGET_AMBIGUOUS"
                         detail = None
-                    elif _percent_candidate_from_text(raw_text) is not None and not reader_block:
+                    elif (not reader_block or reader_disabled) and _percent_candidate_from_text(raw_text) is not None:
                         row = None  # explicit percent plan: proven in replay, not by the reader
                     elif reader_block:
                         row = AuditItemState.NON_AUDITABLE, reader_block
