@@ -15,10 +15,20 @@ from .webapp import _require_workspace_actor, require_core_service_key, require_
 router = APIRouter(prefix="/api/webapp/historical/channel-audit", tags=["Historical channel audit"])
 
 
+class AuditScopeLimits(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    max_posts: int = Field(gt=0)
+    max_pages: int = Field(gt=0)
+    read_budget_seconds: int = Field(gt=0)
+
+
 class AuditStart(BaseModel):
     model_config = ConfigDict(extra="forbid")
     actor_telegram_id: int = Field(gt=0)
     link: str = Field(min_length=1, max_length=250)
+    # The window the user was shown and confirmed. Absent only from an older
+    # Web build, which promised the legacy window; Core caps it there.
+    scope_limits: AuditScopeLimits | None = None
 
 
 def _authenticate(request: Request, response: Response):
@@ -38,7 +48,11 @@ def start_public(command: AuditStart, request: Request, response: Response, back
     try:
         with independent_write_session() as session:
             actor = _require_workspace_actor(session, command.actor_telegram_id, audit=True)
-            audit_id = reserve_public_audit(session, actor_id=actor.id, source=source).id
+            audit_id = reserve_public_audit(
+                session, actor_id=actor.id, source=source,
+                agreed_limits=command.scope_limits.model_dump() if command.scope_limits else None).id
+    except ValueError as exc:
+        raise HTTPException(422, detail="CHANNEL_AUDIT_SCOPE_NOT_CONFIRMED") from exc
     except ChannelAuditBusy as exc:
         raise HTTPException(429, detail="CHANNEL_AUDIT_BUSY") from exc
     background.add_task(execute_public_audit, audit_id)

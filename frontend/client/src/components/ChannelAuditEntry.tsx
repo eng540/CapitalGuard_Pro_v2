@@ -7,6 +7,7 @@ import { recordedUtcTimestamp } from "@/lib/recommendation-chart-values";
 import { WorkspaceReadState } from "./WorkspaceReadState";
 import { trpc } from "@/lib/trpc";
 import { channelAuditCopy as copy } from "@shared/arabic-user-copy.generated";
+import { channelAuditScopeLimits } from "@shared/channel-audit-limits.generated";
 import { PUBLIC_AUDIT_PROFILE_URL } from "@shared/public-audit-link";
 import { ReplayCoverageReading } from "./ReplayCoverageNotice";
 import { ChannelAuditLinkCheck } from "./ChannelAuditLinkCheck";
@@ -346,7 +347,14 @@ export function ChannelAuditResult({ result }: { result: PublicChannelAudit | Fo
         <p role="status" className="my-2 text-amber-200">{sourceFailure ?? (result.phase === "INTERRUPTED" ? "توقف التدقيق قبل تسجيل عينة قابلة للتحقق." : "لم يُسجّل التدقيق عينة قابلة للتحقق.")} لا مقام ولا تغطية ولا حكم لهذه المحاولة.</p>
         <p>يمكنك اختيار «إعادة توجيه مثبتة» لتدقيق رسالة محفوظة واحدة، لا سجل القناة.</p>
       </> : <>
-          <p role="status" className="my-2 text-cyan-100">{phaseCopy[result.phase]}{result.phase !== "QUEUED" && ` شوهد ${result.observed} منشوراً في ${result.pages} من ${result.max_pages} صفحات.`}</p>
+          <p role="status" className="my-2 text-cyan-100">{phaseCopy[result.phase]}{result.phase !== "QUEUED" && ` شوهد ${result.observed} منشوراً في ${result.pages} صفحات.`}</p>
+          <p className="mt-1 text-muted-foreground">{result.max_posts !== null && result.max_pages !== null
+            ? `حدود عينة هذا الإيصال المنفّذة فعلاً: حتى ${result.max_posts} منشوراً عبر ${result.max_pages} صفحات${result.read_budget_seconds != null ? ` خلال مهلة قراءة ${result.read_budget_seconds} ثانية` : ""}${result.scope_limits_source === "LEGACY_LINK_ONLY"
+              ? "؛ وصل الطلب دون حدود مؤكدة فاقتصر على النطاق القديم المعلن ولم يتسع لحدود اليوم"
+              : result.scope_limits_source === "LEGACY_UNRECORDED_RESERVATION"
+              ? "؛ حُجز قبل حفظ الحدود فاقتصر تنفيذه على النطاق القديم المعلن ولم يتسع لحدود اليوم"
+              : " كما أُكّدت عند إنشائه"}. المقام والتغطية على هذا الأساس.`
+            : "حدود عينة هذا الإيصال: غير معروفة؛ لم تُحفظ عند إنشائه، ولا تُستبدل بحدود اليوم."}</p>
           {sourceFailure && <p className="text-amber-200">{sourceFailure} تعرض النتيجة المنشورات المحفوظة فقط.</p>}
         </>}
       {active(result.phase) && result.age_warning && result.age_seconds !== undefined &&
@@ -573,7 +581,7 @@ function SavedAuditHistoryPage({ scopeKey, position, heading, onPage, onOpenRece
   </div>;
 }
 
-function comparableAuditPair(a:PublicChannelAudit,b:PublicChannelAudit) {
+export function comparableAuditPair(a:PublicChannelAudit,b:PublicChannelAudit) {
   const bounds = (audit:PublicChannelAudit) => recordedUtcTimestamp(audit.scope_start) !== null
     && recordedUtcTimestamp(audit.scope_end) !== null && Date.parse(audit.scope_start!) <= Date.parse(audit.scope_end!);
   const sufficient = (audit:PublicChannelAudit) => audit.phase === "FINISHED" && audit.scope_complete
@@ -583,9 +591,14 @@ function comparableAuditPair(a:PublicChannelAudit,b:PublicChannelAudit) {
   }
   if (!bounds(a) || !bounds(b)) return "لا قراءة أداء مشتركة: حدود الفترة غير مثبتة في أحد الإيصالين.";
   if (!sufficient(a) || !sufficient(b)) return "لا قراءة أداء مشتركة: إحدى العينتين لا تعرض ملخص أداء مؤهلًا من Core.";
+  if (a.max_posts === null || a.max_pages === null || a.read_budget_seconds == null
+      || b.max_posts === null || b.max_pages === null || b.read_budget_seconds == null) {
+    return "حدود عينة أحد الإيصالين غير معروفة؛ لم تُحفظ عند إنشائه، لذلك لا قراءة أداء مشتركة. اقرأ كل عينة مستقلة.";
+  }
   if (a.scope_start !== b.scope_start || a.scope_end !== b.scope_end || a.window_hours !== b.window_hours
       || a.min_sample !== b.min_sample || a.min_coverage_percent !== b.min_coverage_percent
-      || a.max_pages !== b.max_pages || a.max_posts !== b.max_posts) {
+      || a.max_pages !== b.max_pages || a.max_posts !== b.max_posts
+      || a.read_budget_seconds !== b.read_budget_seconds) {
     return "تختلف حدود العينتين أو شروط القياس، لذلك لا قراءة أداء مشتركة. اقرأ كل عينة مستقلة.";
   }
   return "تطابق الإطار المسجّل وشروطه، وكل عينة مؤهلة لقراءة نتائجها من إيصالها. لا ترتيب للقنوات هنا.";
@@ -630,7 +643,9 @@ function SavedAuditComparison({ids,scopeKey,onOpenReceipt,onCloseCompare}: Histo
             <p>نافذة المحاكاة من وقت النشر: <bdi>{audit.window_hours}</bdi> ساعة.</p>
             {audit.limit_reached ? <p className="text-amber-200">بلغت القراءة حدّ العينة؛ قد توجد منشورات أقدم.</p> : null}
             <details className="text-xs text-muted-foreground"><summary className="py-1">حدود العينة وشروطها</summary>
-              <p>حتى {audit.max_posts} منشورًا في {audit.max_pages} صفحات. لقراءة نتائج العينة: {audit.min_sample} محاكاة كاملة وتغطية {audit.min_coverage_percent}٪ على الأقل.</p>
+              <p>{audit.max_posts !== null && audit.max_pages !== null
+                ? `حتى ${audit.max_posts} منشورًا في ${audit.max_pages} صفحات كما سُجّلت عند إنشاء الإيصال.`
+                : "حدود العينة غير معروفة؛ لم تُحفظ عند إنشاء هذا الإيصال."} لقراءة نتائج العينة: {audit.min_sample} محاكاة كاملة وتغطية {audit.min_coverage_percent}٪ على الأقل.</p>
             </details>
             {visibleCounts ? <AuditCoverageCounts report={report} compact/> : <p>لا مقام أو تغطية قابلة للعرض في هذه القراءة.</p>}
             <Button type="button" asChild variant="outline" className="min-h-11"><a href={savedAuditPath(audit.id)}
@@ -724,7 +739,7 @@ function EnabledChannelAudit({ scopeKey, mode, previewUri }: { scopeKey: string;
     submitting.current = true;
     setError(null);
     try {
-      const saved = await start.mutateAsync({ link: previewUri });
+      const saved = await start.mutateAsync({ link: previewUri, scopeLimits: channelAuditScopeLimits });
       setRequested({id: saved.id, link: previewUri});
     } catch (err) {
       const code = (err as { data?: { code?: string } } | null)?.data?.code;

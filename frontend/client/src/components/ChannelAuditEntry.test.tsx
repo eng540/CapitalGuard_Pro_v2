@@ -2,6 +2,7 @@ import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { channelAuditCopy as copy } from "@shared/arabic-user-copy.generated";
+import { channelAuditScopeLimits } from "@shared/channel-audit-limits.generated";
 import type { PublicChannelAudit } from "../../../server/channel-audit";
 
 const mock = vi.hoisted(() => ({
@@ -12,11 +13,11 @@ vi.mock("@/lib/trpc", () => ({ trpc: { capitalguard: { channelAudit: {
   publicStatus: { useQuery: mock.publicStatus }, publicHistory: { useQuery: mock.publicHistory }, forwardList: { useQuery: mock.forwardList },
   forwardStatus: { useQuery: mock.forwardStatus },
 } } } }));
-import { ChannelAuditEntry } from "./ChannelAuditEntry";
+import { ChannelAuditEntry, ChannelAuditResult, comparableAuditPair } from "./ChannelAuditEntry";
 
 const saved: PublicChannelAudit = {
   id: 91, link: "https://t.me/arabic_example", kind: "PUBLIC_CHANNEL_PREVIEW", phase: "FINISHED",
-  failure: null, pages: 3, max_pages: 3, max_posts: 60, observed: 60,
+  failure: null, pages: 3, max_pages: 3, max_posts: 60, read_budget_seconds: 12, observed: 60,
   observed_at: "2026-12-18T10:00:00Z", scope_start: "2026-10-17T10:00:00Z", scope_end: "2026-12-16T10:00:00Z",
   limit_reached: true, scope_complete: true, window_hours: 24, min_sample: 30, min_coverage_percent: 80,
   report: { observed: 60, denominator: 53, excluded: 7, non_auditable: 45, fully_replayed: 8, pending: 0,
@@ -253,14 +254,17 @@ describe("one paste, scope and evidence journey", () => {
     expect(screen.queryByRole("button", {name:startLabel})).toBeNull();
     paste("t.me/s/Arabic_Example");
     preview();
-    expect(screen.getByRole("region", {name: previewLabel}).textContent).toMatch(/60 منشوراً ظاهراً عبر 3 صفحات.*24 ساعة/);
+    // The promise announces the generated mirror of the reader's own limits.
+    expect(channelAuditScopeLimits).toEqual({maxPosts: 200, maxPages: 10, readBudgetSeconds: 45});
+    expect(screen.getByRole("region", {name: previewLabel}).textContent)
+      .toMatch(new RegExp(`${channelAuditScopeLimits.maxPosts} منشوراً ظاهراً عبر ${channelAuditScopeLimits.maxPages} صفحات خلال مهلة قراءة ${channelAuditScopeLimits.readBudgetSeconds} ثانية.*24 ساعة`));
     expect(screen.getByText(saved.link).closest("a")).toBeNull();
     expect(mock.start).not.toHaveBeenCalled();
     expect(props.onUseAsSource).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", {name:startLabel}));
     fireEvent.click(screen.getByRole("button", {name:startLabel}));
     await waitFor(() => expect(mock.publicStatus).toHaveBeenLastCalledWith({ scopeKey: "fixture-actor", auditId: 91 }, expect.anything()));
-    expect(mock.start.mock.calls).toEqual([[{link:saved.link}]]);
+    expect(mock.start.mock.calls).toEqual([[{link:saved.link, scopeLimits: channelAuditScopeLimits}]]);
   });
 
   it("withdraws confirmation when the supplied link changes", () => {
@@ -702,4 +706,42 @@ it("explains why an item has no verdict without guessing a failure for older rec
   expect(row("64").getByText(/لم يحفظ هذا الإيصال سبب التعذّر بالتفصيل/)).toBeTruthy();
   expect(row("65").getByText(/الأصل والاتجاه والدخول والوقف والأهداف/)).toBeTruthy();
   expect(ledger.queryByText(/READER_OUTPUT_UNUSABLE|READ_SKIPPED_UNAVAILABLE|PUBLIC_TEXT_MISSING/)).toBeNull();
+});
+
+describe("recorded receipt scope limits", () => {
+  it("shows the limits recorded on the receipt, not today's window", () => {
+    render(<ChannelAuditResult result={saved} />);
+    expect(screen.getByText(/حدود عينة هذا الإيصال المنفّذة فعلاً: حتى 60 منشوراً عبر 3 صفحات خلال مهلة قراءة 12 ثانية/)).toBeTruthy();
+  });
+  it("announces the legacy cap when the request carried no confirmed limits", () => {
+    render(<ChannelAuditResult result={{...saved, read_budget_seconds: 12,
+      scope_limits_source: "LEGACY_LINK_ONLY"}} />);
+    expect(screen.getByText(/اقتصر على النطاق القديم المعلن ولم يتسع لحدود اليوم.*المقام والتغطية على هذا الأساس/)).toBeTruthy();
+  });
+  it("shows unknown for a receipt created before limits were recorded", () => {
+    render(<ChannelAuditResult result={{...saved, max_posts: null, max_pages: null, read_budget_seconds: null}} />);
+    expect(screen.getByText(/حدود عينة هذا الإيصال: غير معروفة/)).toBeTruthy();
+    expect(screen.queryByText(/حتى 200 منشوراً عبر 10 صفحات/)).toBeNull();
+  });
+});
+
+
+describe("recorded frame comparison requires all three limits", () => {
+  const eligible = (limits: Partial<PublicChannelAudit>): PublicChannelAudit => ({
+    ...saved, limit_reached: false, max_posts: 200, max_pages: 10, read_budget_seconds: 45,
+    report: {...saved.report, sample_outcomes: {CLOSED_TARGETS: 8}}, ...limits,
+  });
+  it("matches only when posts, pages and budget are all known and equal", () => {
+    expect(comparableAuditPair(eligible({}), eligible({id: 92}))).toMatch(/تطابق الإطار المسجّل/);
+  });
+  it("never matches when either budget is unknown", () => {
+    expect(comparableAuditPair(eligible({read_budget_seconds: null}), eligible({id: 92})))
+      .toMatch(/حدود عينة أحد الإيصالين غير معروفة/);
+    expect(comparableAuditPair(eligible({}), eligible({id: 92, read_budget_seconds: undefined})))
+      .not.toMatch(/تطابق الإطار المسجّل/);
+  });
+  it("never matches when budgets differ", () => {
+    expect(comparableAuditPair(eligible({}), eligible({id: 92, read_budget_seconds: 12})))
+      .toMatch(/تختلف حدود العينتين/);
+  });
 });

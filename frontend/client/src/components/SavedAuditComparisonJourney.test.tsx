@@ -16,7 +16,7 @@ const account="telegram:10071";
 const origin="2026-11-20T10:00:00Z", end="2026-12-10T10:00:00Z", read="2026-12-11T10:00:00Z";
 function receipt(id:number, patch:Partial<PublicChannelAudit>={}) : PublicChannelAudit {
   const observed = id === 92 ? 45 : 65, denominator = observed-5, calculated = denominator-4;
-  return {id,link:`https://t.me/audit_${id}`,kind:"PUBLIC_CHANNEL_PREVIEW",phase:"FINISHED",pages:1,max_pages:5,max_posts:100,
+  return {id,link:`https://t.me/audit_${id}`,kind:"PUBLIC_CHANNEL_PREVIEW",phase:"FINISHED",pages:1,max_pages:10,max_posts:200,read_budget_seconds:45,
     observed,observed_at:read,scope_start:origin,scope_end:end,limit_reached:false,scope_complete:true,window_hours:24,min_sample:30,min_coverage_percent:80,
     price_sources:[],report:{observed,denominator,coverage_denominator:denominator,excluded:5,non_auditable:4,fully_replayed:calculated,pending:0,
       coverage:{numerator:calculated,denominator},exclusion_reasons:{DUPLICATE_TEXT:5},non_auditable_reasons:{EDIT_MARKER_VISIBLE:4},
@@ -69,17 +69,21 @@ it("selects across pages, reads exact scopes in order, opens current evidence an
   expect(start).not.toHaveBeenCalled();
 });
 
-it.each(["incomplete","different","missing","bounded"])("declares a %s frame and never displays a performance comparison",async(kind)=>{
+it.each(["incomplete","different","missing","bounded","unknown-budget","different-budget"])("declares a %s frame and never displays a performance comparison",async(kind)=>{
   fixture();
   readAudit.mockImplementation(async (input:StatusInput)=>{
     const selected=input.auditId;
     let audit = selected ? receipt(selected) : null;
     if (selected===89 && audit) audit = kind==="incomplete" ? {...audit,scope_complete:false,report:{...audit.report,sample_outcomes:null}}
-      : kind==="different" ? {...audit,window_hours:48} : kind==="bounded" ? {...audit,limit_reached:true} : {...audit,scope_end:null};
+      : kind==="different" ? {...audit,window_hours:48} : kind==="bounded" ? {...audit,limit_reached:true}
+      : kind==="unknown-budget" ? {...audit,read_budget_seconds:null}
+      : kind==="different-budget" ? {...audit,read_budget_seconds:12} : {...audit,scope_end:null};
     return {audit,authorization:{scopeKey:input.scopeKey,auditId:selected}};
   });
   await selectBoth();
-  expect(await panel().findByText(kind === "different" ? /تختلف حدود العينتين/ : /لا قراءة أداء مشتركة/)).toBeTruthy();
+  expect(await panel().findByText(kind === "different" || kind === "different-budget" ? /تختلف حدود العينتين/
+    : kind === "unknown-budget" ? /حدود عينة أحد الإيصالين غير معروفة/ : /لا قراءة أداء مشتركة/)).toBeTruthy();
+  expect(panel().queryByText(/تطابق الإطار المسجّل/)).toBeNull();
   expect(panel().getByText("56 من 60")).toBeTruthy();
   expect(panel().queryByText(/أُغلقت عند الوقف|ترتيب القنوات حسب/)).toBeNull();
   expect(start).not.toHaveBeenCalled();
