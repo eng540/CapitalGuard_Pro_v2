@@ -222,3 +222,107 @@ describe("one paste, scope and evidence journey", () => {
     expect(mock.start).not.toHaveBeenCalled();
   });
 });
+
+
+const claimHeading = "مقارنة الادعاءات بالأصل";
+const observedHit = "2026-12-16T08:01:00Z";
+const original = { message_id: "70", state: "FULL_REPLAY", reason: "REPLAY_MEASURED", classification: "COMPLETE", source_uri: `${saved.link}/70`, published_at: "2026-12-16T08:00:00Z" };
+const claim = { message_id: "71", state: "EXCLUDED", reason: "SUCCESS_CLAIM", classification: "SUCCESS_CLAIM", linked_message_id: "70", source_uri: `${saved.link}/71`, published_at: "2026-12-16T10:00:00Z" };
+const resultWith = (items: PublicChannelAudit["items"], phase = saved.phase) => ({ ...saved, phase, items });
+
+function showComparisons(items: PublicChannelAudit["items"]) {
+  mock.publicStatus.mockReturnValue(response(resultWith(items)));
+  render(<ChannelAuditEntry {...props} />);
+  return within(screen.getByRole("region", { name: claimHeading }));
+}
+
+describe("per-post claim evidence in the public audit result", () => {
+  it("shows every linked claim separately, including the confirmed hit time, without changing the sample figures", () => {
+    const list = showComparisons([original, { ...claim, claimed_target_index: 1, claim_vs_replay: "ORIGINAL_REPLAY_TP1_HIT", claim_target_hit_at: observedHit },
+      { ...claim, message_id: "72", source_uri: `${saved.link}/72`, claimed_target_index: 2, claim_vs_replay: "ORIGINAL_REPLAY_CLAIM_NOT_SUPPORTED" }]);
+    const rows = list.getAllByRole("listitem").map(row => within(row));
+    expect(rows).toHaveLength(2);
+    expect(rows[0].getByText("ادعاء بلوغ الهدف 1")).toBeTruthy();
+    expect(rows[0].getByRole("link", { name: "منشور الادعاء 71" }).getAttribute("href")).toBe(`${saved.link}/71`);
+    expect(rows[0].getByRole("link", { name: "المنشور الأصلي 70" }).getAttribute("href")).toBe(`${saved.link}/70`);
+    expect(rows[0].getByText("مدعوم")).toBeTruthy();
+    expect(rows[0].getByText("سجّلت المحاكاة إصابة الهدف 1 بحلول وقت نشر الادعاء.")).toBeTruthy();
+    expect(rows[0].getByText("وقت الإصابة المسجّل:").querySelector("time")?.dateTime).toBe(observedHit);
+    expect(rows[1].getByText("ادعاء بلوغ الهدف 2")).toBeTruthy();
+    expect(rows[1].getByText("غير مدعوم")).toBeTruthy();
+    expect(rows[1].getByText("لم تثبت المحاكاة إصابة الهدف المذكور بحلول وقت نشر الادعاء.")).toBeTruthy();
+    expect(rows[1].queryByText("وقت الإصابة المسجّل:")).toBeNull();
+    expect(screen.getByText("المقام بعد الاستبعادات").nextElementSibling?.textContent).toBe("53");
+    expect(screen.getByText("تغطية المحاكاة").nextElementSibling?.textContent).toBe("8 من 53");
+    expect(mock.start).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["ORIGINAL_REPLAY_CLAIM_NOT_SUPPORTED_NO_FILL_PROVEN", "غير مدعوم", "لم يثبت تفعّل دخول التوصية الأصلية."],
+    ["ORIGINAL_REPLAY_CLAIM_NOT_SUPPORTED_NO_TARGET_HIT_BEFORE_CLAIM", "غير مدعوم", "لم تثبت إصابة أي هدف بحلول وقت نشر الادعاء."],
+    ["ORIGINAL_NOT_VERIFIED", "لا حكم مؤكد", "لم تُثبت المحاكاة نتيجة يمكن مقارنتها بالادعاء."],
+    ["PRIVATE_TECHNICAL_CODE", "لا حكم مؤكد", "لم تُسجّل نتيجة مقارنة معروفة لهذا المنشور."],
+  ])("uses an honest Arabic reason for recorded code %s and never echoes it", (code, label, reason) => {
+    const list = showComparisons([original, { ...claim, claim_vs_replay: code, claim_target_hit_at: observedHit }]);
+    expect(list.getByText(label)).toBeTruthy();
+    expect(list.getByText(reason)).toBeTruthy();
+    expect(list.queryByText(code)).toBeNull();
+    expect(list.queryByText("وقت الإصابة المسجّل:")).toBeNull();
+  });
+
+  it("does not infer a hit time from the claim's publication or another target and does not invent source links", () => {
+    const list = showComparisons([original, { ...claim, source_uri: "https://elsewhere.test/fake", claimed_target_index: 1,
+      claim_vs_replay: "ORIGINAL_REPLAY_TP1_HIT", claim_target_hit_at: "invalid-date" },
+      { ...claim, message_id: "75", source_uri: undefined, claimed_target_index: 1, claim_vs_replay: "ORIGINAL_REPLAY_TP2_HIT", claim_target_hit_at: observedHit }]);
+    expect(list.getByText("مدعوم")).toBeTruthy();
+    expect(list.getByText("لا حكم مؤكد")).toBeTruthy();
+    expect(list.queryByText("وقت الإصابة المسجّل:")).toBeNull();
+    expect(list.queryByRole("link", { name: "منشور الادعاء 71" })).toBeNull();
+    expect(list.queryByRole("link", { name: "منشور الادعاء 75" })).toBeNull();
+    expect(list.queryByText("ORIGINAL_REPLAY_TP2_HIT")).toBeNull();
+  });
+
+  it("preserves a linked update without treating the original's lifecycle as a claim verdict", () => {
+    const list = showComparisons([original, { ...claim, classification: "UPDATE", claim_vs_replay: "ORIGINAL_REPLAY_CLOSED_STOP" }]);
+    expect(list.getByText("تحديث مرتبط بالأصل")).toBeTruthy();
+    expect(list.getByText("لا حكم مؤكد")).toBeTruthy();
+    expect(list.queryByText("مدعوم")).toBeNull();
+    expect(list.queryByText("غير مدعوم")).toBeNull();
+  });
+
+  it("withholds comparisons while the public audit is still processing or the status read is unavailable", () => {
+    const items = [original, { ...claim, claim_vs_replay: "ORIGINAL_REPLAY_TP1_HIT", claim_target_hit_at: observedHit }];
+    mock.publicStatus.mockReturnValue(response(resultWith(items, "PROCESSING")));
+    const view = render(<ChannelAuditEntry {...props} />);
+    expect(screen.queryByRole("region", { name: claimHeading })).toBeNull();
+    mock.publicStatus.mockReturnValue({ ...response(resultWith(items)), isError: true });
+    view.rerender(<ChannelAuditEntry {...props} />);
+    expect(screen.queryByRole("region", { name: claimHeading })).toBeNull();
+    expect(mock.start).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [undefined, "تفاصيل المقارنة لكل منشور غير متاحة لهذه النتيجة."],
+    [[original, { ...claim, linked_message_id: undefined, claim_vs_replay: "ORIGINAL_NOT_VERIFIED" }], "لا توجد عناصر مرتبطة بمنشور أصلي في النتيجة المحفوظة."],
+  ] as const)("does not manufacture a match from missing or unlinked data", (items, message) => {
+    const list = showComparisons(items ? [...items] : undefined);
+    expect(list.getByText(message)).toBeTruthy();
+    expect(list.queryByRole("listitem")).toBeNull();
+  });
+});
+
+describe("stored profile with Telegram handle casing", () => {
+  const mixed = "https://t.me/CryptoBTCTestLab";
+  it("links both exact stored mixed-case post URLs without treating differently cased source_uri as an exact match", () => {
+    mock.publicStatus.mockReturnValue(response({ ...saved, link: mixed, items: [
+      { ...original, source_uri: `${mixed}/70` },
+      { ...claim, source_uri: `${mixed}/71`, claim_vs_replay: "ORIGINAL_REPLAY_TP1_HIT" },
+      { ...claim, message_id: "72", source_uri: "https://t.me/cryptobtctestlab/72", claim_vs_replay: "ORIGINAL_REPLAY_CLAIM_NOT_SUPPORTED" },
+    ] }));
+    render(<ChannelAuditEntry {...props} />);
+    const rows = within(screen.getByRole("region", { name: claimHeading })).getAllByRole("listitem").map(row => within(row));
+    expect(rows[1].queryByRole("link", { name: "منشور الادعاء 72" })).toBeNull();
+    expect(rows[0].getByRole("link", { name: "منشور الادعاء 71" }).getAttribute("href")).toBe(`${mixed}/71`);
+    expect(rows[0].getByRole("link", { name: "المنشور الأصلي 70" }).getAttribute("href")).toBe(`${mixed}/70`);
+  });
+});

@@ -2,6 +2,7 @@ import React, { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { trpc } from "@/lib/trpc";
 import { channelAuditCopy as copy } from "@shared/arabic-user-copy.generated";
+import { PUBLIC_AUDIT_PROFILE_URL } from "@shared/public-audit-link";
 import { ChannelAuditLinkCheck } from "./ChannelAuditLinkCheck";
 import type { ForwardChannelAudit, PublicChannelAudit } from "../../../server/channel-audit";
 import type { CoreAnalystPublicationStatus } from "../../../server/core-adapter";
@@ -52,6 +53,80 @@ function Stamp({ value }: { value: string | null }) {
   return <time dateTime={value}>{date.toLocaleString("ar-SA-u-ca-gregory", {timeZone: "UTC", dateStyle: "medium", timeStyle: "short"})} UTC</time>;
 }
 
+type PublicAuditItem = NonNullable<PublicChannelAudit["items"]>[number];
+const postId = /^[1-9][0-9]{0,18}$/;
+const comparisonCopy = {
+  heading: "مقارنة الادعاءات بالأصل",
+  supported: "مدعوم",
+  unsupported: "غير مدعوم",
+  uncertain: "لا حكم مؤكد",
+  recordedReasons: new Map<string, string>([
+    ["ORIGINAL_REPLAY_CLAIM_NOT_SUPPORTED", "لم تثبت المحاكاة إصابة الهدف المذكور بحلول وقت نشر الادعاء."],
+    ["ORIGINAL_REPLAY_CLAIM_NOT_SUPPORTED_NO_FILL_PROVEN", "لم يثبت تفعّل دخول التوصية الأصلية."],
+    ["ORIGINAL_REPLAY_CLAIM_NOT_SUPPORTED_NO_TARGET_HIT_BEFORE_CLAIM", "لم تثبت إصابة أي هدف بحلول وقت نشر الادعاء."],
+  ]),
+} as const;
+
+function claimComparison(item: PublicAuditItem) {
+  // Translate the saved disposition only; never compare prices or recompute a replay in Web.
+  const code = item.claim_vs_replay ?? "";
+  const hit = /^ORIGINAL_REPLAY_TP([1-9][0-9]*)_HIT$/.exec(code);
+  if (hit && Number.isSafeInteger(Number(hit[1])) && (item.claimed_target_index === undefined || Number(hit[1]) === item.claimed_target_index)) {
+    const at = item.claim_target_hit_at;
+    return { label: comparisonCopy.supported, reason: `سجّلت المحاكاة إصابة الهدف ${hit[1]} بحلول وقت نشر الادعاء.`,
+      hitAt: at && /(?:Z|[+-]\d{2}:\d{2})$/.test(at) && Number.isFinite(Date.parse(at)) ? at : null };
+  }
+  const recorded = comparisonCopy.recordedReasons.get(code);
+  if (recorded) return { label: comparisonCopy.unsupported, reason: recorded, hitAt: null };
+  return { label: comparisonCopy.uncertain, hitAt: null, reason: code === "ORIGINAL_NOT_VERIFIED"
+    ? "لم تُثبت المحاكاة نتيجة يمكن مقارنتها بالادعاء."
+    : item.classification === "UPDATE" && item.claimed_target_index === undefined
+      ? "لم يُسجّل حكم على هذا التحديث."
+      : "لم تُسجّل نتيجة مقارنة معروفة لهذا المنشور." };
+}
+
+function AuditPostReference({ id, label, source, channel }: { id: string; label: string; source?: string; channel: string }) {
+  const text = <>{label} <bdi>{id}</bdi></>;
+  // Use only a recorded public link for this exact post and audited channel.
+  return PUBLIC_AUDIT_PROFILE_URL.test(channel) && source === `${channel}/${id}`
+    ? <a href={source} className="text-cyan-100 underline underline-offset-2">{text}</a> : <span>{text}</span>;
+}
+
+function ClaimComparisons({ result }: { result: PublicChannelAudit }) {
+  const byId = new Map(result.items?.map(item => [item.message_id, item]));
+  const linked = Array.from(byId.values()).flatMap(item => {
+    const id = item.linked_message_id;
+    return id && postId.test(id) && postId.test(item.message_id) && id !== item.message_id ? [{ item, id }] : [];
+  });
+  return <section aria-labelledby="channel-audit-claim-heading" className="mt-4 border-t border-white/10 pt-3">
+    <h4 id="channel-audit-claim-heading" className="font-semibold">{comparisonCopy.heading}</h4>
+    {!result.items ? <p className="mt-1 text-muted-foreground">تفاصيل المقارنة لكل منشور غير متاحة لهذه النتيجة.</p>
+      : linked.length === 0 ? <p className="mt-1 text-muted-foreground">لا توجد عناصر مرتبطة بمنشور أصلي في النتيجة المحفوظة.</p>
+      : <>
+        <p className="mt-1 text-xs text-muted-foreground">تخص المقارنة المنشورات المرتبطة في هذه العينة، ولا تثبت عائداً أو أداء القناة.</p>
+        <ol className="mt-2 space-y-2">
+          {linked.map(({ item, id }) => {
+            const comparison = claimComparison(item);
+            const target = item.claimed_target_index;
+            const claim = target !== undefined && Number.isSafeInteger(target) && target > 0 ? `ادعاء بلوغ الهدف ${target}`
+              : item.classification === "SUCCESS_CLAIM" ? "ادعاء بلوغ هدف دون تحديد رقمه"
+                : item.classification === "UPDATE" ? "تحديث مرتبط بالأصل" : "منشور مرتبط بالأصل";
+            return <li key={item.message_id} className="rounded-xl border border-white/10 p-3">
+              <h5 className="font-medium">{claim}</h5>
+              <p className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
+                <AuditPostReference id={item.message_id} label={item.classification === "SUCCESS_CLAIM" ? "منشور الادعاء" : "المنشور المرتبط"} source={item.source_uri} channel={result.link} />
+                <AuditPostReference id={id} label="المنشور الأصلي" source={byId.get(id)?.source_uri} channel={result.link} />
+              </p>
+              <p className="mt-2 font-medium">{comparison.label}</p>
+              <p className="text-muted-foreground">{comparison.reason}</p>
+              {comparison.hitAt && <p className="mt-1 text-xs text-muted-foreground">وقت الإصابة المسجّل: <Stamp value={comparison.hitAt} /></p>}
+            </li>;
+          })}
+        </ol>
+      </>}
+  </section>;
+}
+
 export function ChannelAuditResult({ result }: { result: PublicChannelAudit | ForwardChannelAudit }) {
   const report = result.report;
   const isPublic = result.kind === "PUBLIC_CHANNEL_PREVIEW";
@@ -99,7 +174,9 @@ export function ChannelAuditResult({ result }: { result: PublicChannelAudit | Fo
     <details className="mt-3"><summary>مصادر الأسعار من Core</summary>
       {result.price_sources.length ? <ul className="mt-1 list-inside list-disc">{result.price_sources.map((source, i) =>
         <li key={i}><bdi>{source.name ?? "غير معلن"}</bdi> · حالة المصدر: {source.status === "UNVERIFIABLE" ? "غير متحقق زمنياً" : source.status === "VERIFIED" ? "متحقق" : source.status === "UNAVAILABLE" ? "غير متاح" : "حالة غير معلنة"} · وقت الجلب: <Stamp value={source.as_of} /></li>)}</ul> : <p>لم يسجل Core مصدر أسعار لهذه النتيجة.</p>}
-    </details></>}
+    </details>
+    {isPublic && !active(result.phase) && <ClaimComparisons result={result} />}
+    </>}
   </section>;
 }
 

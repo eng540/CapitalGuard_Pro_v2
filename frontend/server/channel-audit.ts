@@ -1,3 +1,4 @@
+import { PUBLIC_AUDIT_PROFILE_URL } from "../shared/public-audit-link";
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
 import { analystProcedure, router } from "./_core/trpc";
@@ -30,7 +31,7 @@ const auditItem = z.object({
   price_source: priceSource.nullable().optional(),
 });
 const publicAudit = z.object({
-  id, link: z.string().regex(/^https:\/\/t\.me\/[a-z][a-z0-9_]{3,31}$/), kind: z.literal("PUBLIC_CHANNEL_PREVIEW"),
+  id, link: z.string().regex(PUBLIC_AUDIT_PROFILE_URL), kind: z.literal("PUBLIC_CHANNEL_PREVIEW"),
   phase: z.enum(["QUEUED", "READING", "PROCESSING", "FINISHED", "SOURCE_INCOMPLETE", "INTERRUPTED"]),
   age_seconds: count.optional(), age_warning: z.boolean().optional(),
   failure: z.string().nullable().optional(), pages: count, max_pages: id, max_posts: id, observed: count,
