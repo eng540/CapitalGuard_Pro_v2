@@ -47,7 +47,7 @@ class Settings(BaseSettings):
 
     # API / Security
     API_KEY: str | None = None
-    # Hold Web personal financial reads until launch identity checks can be verified.
+    # Legacy: owner control web_personal_reads (open by default) is the gate; this env no longer blocks.
     WEB_PERSONAL_READS_ENABLED: bool = False
     # Dedicated, diagnostics-only credential for /internal/alert-diagnostics (unset = route returns 503). Never reuse API_KEY.
     ALERT_DIAG_KEY: str | None = None

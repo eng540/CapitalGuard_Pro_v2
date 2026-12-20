@@ -110,7 +110,7 @@ function ArchiveRead({ accountId }: {accountId:number}) {
             ? <p role="status" className={muted}>السجل المطلوب غير متاح في قراءة الأرشيف الحالية.</p> : null}
           <div className="grid items-start gap-2 lg:grid-cols-2">{read.reports.map(report => <ArchiveScope key={report.scope} report={report}
             selection={selection} evidence={read.evidence_version === closedResultEvidenceVersion}/>)}</div>
-        </> : <p className={muted}><strong>أرشيف النتائج: غير متاح.</strong> هذا لا يعني أن السجل خالٍ من المغلقات.</p>}
+        </> : <p className={muted}><strong>أرشيف النتائج: غير متاح.</strong> {query.data?.state === "unavailable" && "reason" in query.data && query.data.reason ? query.data.reason : "هذا لا يعني أن السجل خالٍ من المغلقات."}</p>}
   </div>;
 }
 

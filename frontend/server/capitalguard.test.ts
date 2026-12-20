@@ -71,8 +71,8 @@ describe("personal alert RPC", () => {
     const {myAlerts} = caller("telegram:71");
     core({detail:"Not found"},404);
     await expect(myAlerts()).resolves.toEqual({state:"unavailable"});
-    core({detail:{code:"WEB_PERSONAL_READS_PAUSED"}},503);
-    await expect(myAlerts()).resolves.toEqual({state:"unavailable"});
+    core({detail:{code:"WEB_PERSONAL_READS_PAUSED",message:"قراءة بيانات الحساب الخاصة مقيدة حالياً بقرار المالك: صيانة"}},503);
+    await expect(myAlerts()).resolves.toEqual({state:"unavailable",reason:"قراءة بيانات الحساب الخاصة مقيدة حالياً بقرار المالك: صيانة"});
     core({detail:{code:"ALERT_ACTOR_REQUIRED"}},403);
     await expect(myAlerts()).rejects.toMatchObject({code:"FORBIDDEN",message:expect.stringContaining("التحقق")});
     core({detail:"Timeout"},503);
@@ -135,8 +135,8 @@ describe("closed-results archive RPC", () => {
   });
   it("does not treat a gate, invalid scope or unmatched identity as an empty result",async()=>{
     const loader=caller("telegram:71").closedResultsArchive;
-    core({detail:{code:"WEB_PERSONAL_READS_PAUSED"}},503);
-    await expect(loader()).resolves.toEqual({state:"unavailable"});
+    core({detail:{code:"WEB_PERSONAL_READS_PAUSED",message:"قراءة بيانات الحساب الخاصة مقيدة حالياً بقرار المالك: صيانة"}},503);
+    await expect(loader()).resolves.toEqual({state:"unavailable",reason:"قراءة بيانات الحساب الخاصة مقيدة حالياً بقرار المالك: صيانة"});
     core({detail:{code:"CLOSED_RESULTS_ACTOR_REQUIRED"}},403);
     await expect(loader()).rejects.toMatchObject({code:"FORBIDDEN",message:expect.stringContaining("التحقق")});
     core({...read,reports:[{...read.reports[0],unit:"CAPITAL_RETURN"}]});

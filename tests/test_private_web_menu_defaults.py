@@ -71,7 +71,7 @@ async def test_readback_mismatch_is_not_success_and_logs_no_provider_payload(cap
 @pytest.mark.asyncio
 @pytest.mark.parametrize('telegram_id,role,create,audit,ops', [
     (OWNER,'admin',True,True,True),(1002,'analyst',True,True,False),
-    (1003,'trader',False,False,False),(1004,'user',False,False,False),
+    (1003,'trader',False,True,False)  # channel audit open to all; creation/ops stay role-bound,(1004,'user',False,False,False),
 ])
 async def test_default_entry_and_actual_signed_core_session_return_role_with_separate_command_gates(monkeypatch,telegram_id,role,create,audit,ops):
     bot=Provider()
@@ -81,8 +81,9 @@ async def test_default_entry_and_actual_signed_core_session_return_role_with_sep
     monkeypatch.setattr(settings,'API_KEY','synthetic-menu-auth-key')
     monkeypatch.setattr(settings,'TELEGRAM_BOT_TOKEN',TOK)
     monkeypatch.setattr(settings,'TELEGRAM_ADMIN_CHAT_ID',str(OWNER))
-    monkeypatch.setattr(webapp,'independent_read_session',nullcontext)
-    monkeypatch.setattr(webapp,'session_scope',nullcontext)
+    policy=SimpleNamespace(get=lambda model,key,populate_existing=False: None)
+    monkeypatch.setattr(webapp,'independent_read_session',lambda:nullcontext(policy))
+    monkeypatch.setattr(webapp,'session_scope',lambda:nullcontext(policy))
     monkeypatch.setattr(webapp.UserRepository,'find_by_telegram_id',lambda _,uid:actors.get(uid))
     app=FastAPI(); app.include_router(webapp.router)
     headers={'Authorization':'Bearer synthetic-menu-auth-key'}
@@ -101,9 +102,9 @@ async def test_default_entry_and_actual_signed_core_session_return_role_with_sep
     if ops: assert commands.require_active_owner(None,telegram_id) is actors[telegram_id]
     else:
         with pytest.raises(WebCommandError): commands.require_active_owner(None,telegram_id)
-    if role!='user': assert webapp._require_workspace_actor(None,telegram_id) is actors[telegram_id]
+    if role!='user': assert webapp._require_workspace_actor(policy,telegram_id) is actors[telegram_id]
     else:
-        with pytest.raises(HTTPException): webapp._require_workspace_actor(None,telegram_id)
-    if audit: assert webapp._require_workspace_actor(None,telegram_id,audit=True) is actors[telegram_id]
+        with pytest.raises(HTTPException): webapp._require_workspace_actor(policy,telegram_id)
+    if audit: assert webapp._require_workspace_actor(policy,telegram_id,audit=True) is actors[telegram_id]
     else:
-        with pytest.raises(HTTPException): webapp._require_workspace_actor(None,telegram_id,audit=True)
+        with pytest.raises(HTTPException): webapp._require_workspace_actor(policy,telegram_id,audit=True)

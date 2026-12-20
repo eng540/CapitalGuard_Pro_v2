@@ -23,7 +23,7 @@ from .channel_audit_scope import (
     AuditItemState, MIN_FULL_REPLAYS, MIN_REPLAY_COVERAGE_PERCENT,
     PUBLIC_PREVIEW_POLICY, PUBLIC_PREVIEW_SOURCE,
     SCOPE_LIMITS_CONFIRMED, SCOPE_LIMITS_LEGACY_LINK_ONLY, SCOPE_LIMITS_SOURCES,
-    PublicChannelSource, channel_audit_enabled, execution_scope_limits, legacy_scope_limits,
+    PublicChannelSource, channel_audit_globally_paused, execution_scope_limits, legacy_scope_limits,
     recorded_scope_limits, resolve_confirmed_scope_limits, summarize_audit_sample,
 )
 from .historical_ai_routing import AI_PARSED, NON_SIGNAL, NO_LOCAL, PROVIDER_FAILURE, make_http_ai_call
@@ -194,9 +194,15 @@ def inspect_public_audit_reconciliation(session, *, batch_id: int, lock: bool = 
 
 def reconcile_stopped_public_audit(session, *, batch_id: int, token: str,
                                    workers_verified_stopped: bool, stop_evidence: str):
-    """Operator attests verified runtime quiescence; a token or elapsed time alone cannot authorize release."""
-    if channel_audit_enabled():
-        raise ChannelAuditReconciliationRefused("AUDIT_FLAG_MUST_BE_OFF")
+    """Operator attests verified runtime quiescence; a token or elapsed time alone cannot authorize release.
+
+    The stop must be the owner's persisted global pause, read from the
+    database in this session: a trader-only restriction still lets the
+    analyst/owner start audits, and neither worker memory nor the
+    legacy CHANNEL_AUDIT_ENABLED flag is a stop.
+    """
+    if not channel_audit_globally_paused(session):
+        raise ChannelAuditReconciliationRefused("AUDIT_MUST_BE_GLOBALLY_PAUSED_BY_OWNER")
     if not workers_verified_stopped or not stop_evidence:
         raise ChannelAuditReconciliationRefused("VERIFIED_RUNTIME_STOP_EVIDENCE_REQUIRED")
     if session.get_bind().dialect.name != "postgresql":

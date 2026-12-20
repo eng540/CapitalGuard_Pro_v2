@@ -20,6 +20,7 @@ import { adminProcedure, analystProcedure, ownUserTradeProcedure, protectedProce
 import {   coreCancelPendingUserTrade, coreCloseUserTrade, coreConfirmAnalystRecommendation, coreCreateHistoricalIntake, coreReadHistoricalIntakeOutcome, coreReadUserTradeCommandOutcome, coreCorrectHistoricalItem, coreGetAnalystAssets, coreGetAnalystDashboard, coreGetApprovedSignalDiscovery, coreGetSignalDiscovery, coreListHistoricalIntake, coreGetHistoricalIntakeReport, coreGetAnalystPublicationChannels, coreGetAnalystRecommendationPublication, coreGetAnalysts, coreGetHistoricalIntake, coreGetHistoricalTrustQuality, coreGetHistoricalTrustReadiness, coreGetOperationsFeed, coreGetPrice, coreGetR5Readiness, coreGetSignal, coreGetTraderHistorical, coreGetTraderReadModel, coreGetTraderRecommendationDetail, coreGetTraderRecommendationPaperProof, coreGetTraderRecommendations, coreIngestHistoricalEvidence, coreListOwnerReviewBatches, coreMoveUserTradeStopToBreakeven, corePartialCloseUserTrade, corePreviewAnalystRecommendation, corePreviewHistoricalBatchReview, coreReplayHistoricalSignalFromBinance, coreReplayReviewedBatchFromBinance, coreRetryHistoricalReplay, coreReviewHistoricalBatch, coreUpdatePendingUserTradeEntry, probeCoreHealth } from "./core-adapter";
 import { coreReadPrivateLedgerSummary, coreReadChannelFollowing, coreSetChannelFollowing, coreAssignAnalyst, coreReadRecommendationAttempt, coreReadWorkspaceRole, HISTORICAL_INTAKE_KEY_REQUIRED } from "./core-adapter";
 import { coreGetAnalystDossier, coreCompareAnalysts, coreGetAnalystProof, comparisonExplanation } from "./core-adapter";
+import { coreListOwnerControls, coreSetOwnerControl, ownerRestrictionMessage } from "./core-adapter";
 
 const riskInput = z.object({
   capital: z.number().positive(),
@@ -133,15 +134,27 @@ function displayIntakeResponse(result: CoreHistoricalIntakeResponse): CoreHistor
   return { ...result, batch: displayIntakeBatch(result.batch) };
 }
 
+// An owner restriction must reach the user with its declared Arabic
+// reason on every surface, never as a generic Core failure.
+async function withOwnerReason<T>(read: Promise<T>): Promise<T> {
+  try {
+    return await read;
+  } catch (error) {
+    const restricted = ownerRestrictionMessage(error);
+    if (restricted) throw new TRPCError({ code: "FORBIDDEN", message: restricted });
+    throw error;
+  }
+}
+
 export const capitalguardRouter = router({
   workspace: protectedProcedure.query(() => coreOwnedSnapshot()),
   privateLedgerSummary: protectedProcedure.query(({ ctx }) =>
-    coreReadPrivateLedgerSummary(telegramIdFromWebSession(ctx.user.openId))),
+    withOwnerReason(coreReadPrivateLedgerSummary(telegramIdFromWebSession(ctx.user.openId)))),
   channelFollowing: protectedProcedure.input(z.object({ afterId: z.number().int().nonnegative().default(0) })).query(({ ctx, input }) =>
-    coreReadChannelFollowing(telegramIdFromWebSession(ctx.user.openId), input.afterId)),
+    withOwnerReason(coreReadChannelFollowing(telegramIdFromWebSession(ctx.user.openId), input.afterId))),
   setChannelFollowing: protectedProcedure.input(z.object({ watchId: z.number().int().positive(), following: z.boolean(), expectedVersion: z.string().min(1).max(64) })).mutation(({ ctx, input }) =>
     coreSetChannelFollowing(telegramIdFromWebSession(ctx.user.openId), input)),
-  recommendations: protectedProcedure.query(({ ctx }) => coreGetTraderRecommendations(telegramIdFromWebSession(ctx.user.openId))),
+  recommendations: protectedProcedure.query(({ ctx }) => withOwnerReason(coreGetTraderRecommendations(telegramIdFromWebSession(ctx.user.openId)))),
   myAlerts: protectedProcedure.input(z.void()).query(async ({ ctx }) => {
     let actor: number;
     try { actor = telegramIdFromWebSession(ctx.user.openId); }
@@ -153,7 +166,9 @@ export const capitalguardRouter = router({
       if (refusal.code === "ALERT_ACTOR_REQUIRED") {
         throw new TRPCError({ code: "FORBIDDEN", message: TELEGRAM_LAUNCH_REQUIRED });
       }
-      if (refusal.code === "WEB_PERSONAL_READS_PAUSED" || refusal.status === 404) {
+      const restricted = ownerRestrictionMessage(error);
+      if (restricted) return { state: "unavailable" as const, reason: restricted };
+      if (refusal.status === 404) {
         return { state: "unavailable" as const };
       }
       throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "تعذر تحميل إيصالات التنبيهات من Core." });
@@ -173,7 +188,9 @@ export const capitalguardRouter = router({
       if (refusal.code === "CLOSED_RESULTS_ACTOR_REQUIRED") {
         throw new TRPCError({ code: "FORBIDDEN", message: TELEGRAM_LAUNCH_REQUIRED });
       }
-      if (refusal.code === "WEB_PERSONAL_READS_PAUSED" || refusal.status === 404) return { state: "unavailable" as const };
+      const restricted = ownerRestrictionMessage(error);
+      if (restricted) return { state: "unavailable" as const, reason: restricted };
+      if (refusal.status === 404) return { state: "unavailable" as const };
       throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "تعذر تحميل أرشيف النتائج من Core." });
     }
   }),
@@ -187,6 +204,8 @@ export const capitalguardRouter = router({
       const read = await coreGetClosedResultEvidence(actor, input.scope, input.ref);
       return { read, authorization: input };
     } catch (error) {
+      const restricted = ownerRestrictionMessage(error);
+      if (restricted) throw new TRPCError({ code: "FORBIDDEN", message: restricted });
       const refusal = error as CoreCommandError;
       if (refusal.status === 403 || refusal.status === 404) throw new TRPCError({ code: "NOT_FOUND", message: closedResultMissing });
       throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "تعذرت قراءة دليل النتيجة من Core." });
@@ -230,6 +249,8 @@ export const capitalguardRouter = router({
       const result = await coreGetAnalystProof(actor, input.code, input.market, input.ref);
       return { ...result, authorization: input };
     } catch (error) {
+      const restricted = ownerRestrictionMessage(error);
+      if (restricted) throw new TRPCError({ code: "FORBIDDEN", message: restricted });
       const { status } = (error ?? {}) as CoreCommandError;
       if (status === 403 || status === 404) throw new TRPCError({ code: "NOT_FOUND", message: ANALYST_PROOF_NOT_ACCESSIBLE });
       throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "تعذر التحقق من صلاحية عرض الإثبات الآن." });
@@ -251,6 +272,8 @@ export const capitalguardRouter = router({
       const result = await coreCompareAnalysts(actor, input.codes, input.market, input.days, undefined, undefined, input.explanation);
       return { ...result, authorization: input };
     } catch (error) {
+      const restricted = ownerRestrictionMessage(error);
+      if (restricted) throw new TRPCError({ code: "FORBIDDEN", message: restricted });
       if (!input.explanation) throw error;
       const {status, code} = (error ?? {}) as CoreCommandError;
       if (status === 409 && code === "COMPARISON_FRAME_CHANGED") throw new TRPCError({ code:"CONFLICT", message:"تغيّرت القراءة المأذونة. لم نعرض دليلاً من إطار المقارنة السابق." });
@@ -258,9 +281,9 @@ export const capitalguardRouter = router({
       throw new TRPCError({ code:"SERVICE_UNAVAILABLE", message:"تعذرت إعادة التحقق من دليل المقارنة." });
     }
   }),
-  historicalBatches: analystProcedure.query(({ ctx }) => coreGetTraderHistorical(telegramIdFromWebSession(ctx.user.openId))),
-  historicalWallet: analystProcedure.query(({ ctx }) => coreGetTraderHistorical(telegramIdFromWebSession(ctx.user.openId))),
-  historicalCorrectItem: analystProcedure.input(historicalCorrectionInput).mutation(({ ctx, input }) => coreCorrectHistoricalItem({
+  historicalBatches: protectedProcedure.query(({ ctx }) => withOwnerReason(coreGetTraderHistorical(telegramIdFromWebSession(ctx.user.openId)))),
+  historicalWallet: protectedProcedure.query(({ ctx }) => withOwnerReason(coreGetTraderHistorical(telegramIdFromWebSession(ctx.user.openId)))),
+  historicalCorrectItem: protectedProcedure.input(historicalCorrectionInput).mutation(({ ctx, input }) => coreCorrectHistoricalItem({
     actorTelegramId: telegramIdFromWebSession(ctx.user.openId),
     batchId: input.batchId,
     itemId: input.itemId,
@@ -274,9 +297,13 @@ export const capitalguardRouter = router({
     },
     idempotencyKey: input.idempotencyKey,
     note: input.note,
-  }).then(displayIntakeResponse)),
+  }).then(displayIntakeResponse).catch((error: unknown) => {
+    const restricted = ownerRestrictionMessage(error);
+    if (restricted) throw new TRPCError({ code: "FORBIDDEN", message: restricted });
+    throw error;
+  })),
   channelAudit: makeChannelAuditRouter(telegramIdFromWebSession),
-  historicalIntake: analystProcedure.input(z.object({
+  historicalIntake: protectedProcedure.input(z.object({
     idempotencyKey: z.uuid({ error: HISTORICAL_INTAKE_KEY_REQUIRED }),
     sourceKind: z.enum(["TELEGRAM_EXPORT", "MANUAL_ADMIN_IMPORT"]),
     inputMode: z.enum(["PASTE", "UPLOAD", "TELEGRAM_EXPORT"]),
@@ -297,18 +324,18 @@ export const capitalguardRouter = router({
     batchLabel: z.string().trim().max(255).optional(),
   })).mutation(({ ctx, input }) => {
     const actorTelegramId = telegramIdFromWebSession(ctx.user.openId);
-    return withRpcPermit(ctx.limits ?? webResourceLimits, "intake", ctx.user.openId, ctx.res,
-      () => coreCreateHistoricalIntake({ actorTelegramId, ...input })).then(displayIntakeResponse);
+    return withOwnerReason(withRpcPermit(ctx.limits ?? webResourceLimits, "intake", ctx.user.openId, ctx.res,
+      () => coreCreateHistoricalIntake({ actorTelegramId, ...input })).then(displayIntakeResponse));
   }),
-  historicalIntakeOutcome: analystProcedure.input(z.object({ operationKey: z.uuid() })).mutation(({ ctx, input }) =>
-    withRpcPermit(ctx.limits ?? webResourceLimits, "intakeOutcome", ctx.user.openId, ctx.res,
-      () => coreReadHistoricalIntakeOutcome(telegramIdFromWebSession(ctx.user.openId), input.operationKey))),
-  historicalIntakeList: analystProcedure.query(async ({ ctx }) => {
-    const result = await coreListHistoricalIntake(telegramIdFromWebSession(ctx.user.openId));
+  historicalIntakeOutcome: protectedProcedure.input(z.object({ operationKey: z.uuid() })).mutation(({ ctx, input }) =>
+    withOwnerReason(withRpcPermit(ctx.limits ?? webResourceLimits, "intakeOutcome", ctx.user.openId, ctx.res,
+      () => coreReadHistoricalIntakeOutcome(telegramIdFromWebSession(ctx.user.openId), input.operationKey)))),
+  historicalIntakeList: protectedProcedure.query(async ({ ctx }) => {
+    const result = await withOwnerReason(coreListHistoricalIntake(telegramIdFromWebSession(ctx.user.openId)));
     return { ...result, batches: result.batches.map(displayIntakeBatch) };
   }),
-  historicalIntakeReport: analystProcedure.input(z.object({ batchId: z.number().int().positive() })).query(({ ctx, input }) => coreGetHistoricalIntakeReport(input.batchId, telegramIdFromWebSession(ctx.user.openId))),
-  historicalIntakeDetail: analystProcedure.input(z.object({ batchId: z.number().int().positive() })).query(({ ctx, input }) => coreGetHistoricalIntake(input.batchId, telegramIdFromWebSession(ctx.user.openId)).then(displayIntakeResponse)),
+  historicalIntakeReport: protectedProcedure.input(z.object({ batchId: z.number().int().positive() })).query(({ ctx, input }) => withOwnerReason(coreGetHistoricalIntakeReport(input.batchId, telegramIdFromWebSession(ctx.user.openId)))),
+  historicalIntakeDetail: protectedProcedure.input(z.object({ batchId: z.number().int().positive() })).query(({ ctx, input }) => withOwnerReason(coreGetHistoricalIntake(input.batchId, telegramIdFromWebSession(ctx.user.openId)).then(displayIntakeResponse))),
     retryHistoricalReplay: adminProcedure.input(z.object({ receiptId: z.number().int().positive() })).mutation(({ ctx, input }) => coreRetryHistoricalReplay({ actorTelegramId: telegramIdFromWebSession(ctx.user.openId), receiptId: input.receiptId, idempotencyKey: randomUUID() })),
   core: router({
     health: protectedProcedure.query(() => probeCoreHealth()),
@@ -394,6 +421,14 @@ export const capitalguardRouter = router({
     }),
   }),
   admin: router({
+    ownerControls: adminProcedure.query(({ ctx }) => coreListOwnerControls(telegramIdFromWebSession(ctx.user.openId))),
+    setOwnerControl: adminProcedure.input(z.object({
+      surface: z.string().trim().min(1).max(64),
+      state: z.enum(["open", "restricted", "paused"]),
+      reason: z.string().trim().max(500).default(""),
+    }).strict()).mutation(({ ctx, input }) => coreSetOwnerControl({
+      ...input, actorTelegramId: telegramIdFromWebSession(ctx.user.openId),
+    })),
     assignAnalyst: adminProcedure.input(z.object({
       targetTelegramId: z.number().int().positive(),
       idempotencyKey: z.uuid(),

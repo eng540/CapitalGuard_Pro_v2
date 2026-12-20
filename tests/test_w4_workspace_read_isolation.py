@@ -189,7 +189,7 @@ async def test_mixed_read_routes_dispatch_sql_off_the_api_loop(path, monkeypatch
         visited.append(get_ident())
         in_sql = True
         try:
-            yield object()
+            yield SimpleNamespace(get=lambda model, key, populate_existing=False: None)
         finally:
             in_sql = False
 
@@ -232,7 +232,7 @@ async def test_signal_detail_distinguishes_absence_from_mapper_failure(has_eligi
     row = SimpleNamespace(id=7, analyst_id=17, targets=[]) if has_eligible_row else None
     monkeypatch.setattr(webapp.settings, "API_KEY", "isolated-signal-fixture-key")
     monkeypatch.setattr(webapp, "_require_workspace_actor", lambda _session, _actor: SimpleNamespace(id=17))
-    monkeypatch.setattr(webapp, "session_scope", lambda: nullcontext(object()))
+    monkeypatch.setattr(webapp, "session_scope", lambda: nullcontext(SimpleNamespace(get=lambda model, key, populate_existing=False: None)))
     app = FastAPI()
     app.include_router(webapp.router)
     app.state.services = {
