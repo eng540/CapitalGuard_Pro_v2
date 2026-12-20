@@ -425,7 +425,15 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
         entry += f" | {_fmt(preview['entry_high'])}"
     close = preview.get("stop_close") if not fwd else None
     stop = _fmt(preview.get('stop_loss'))
-    stop_line = f"الوقف: <code>{stop}</code>"
+    historical_labels = fwd or review_only
+    stop_label = "وقف الخسارة \u2066Stop Loss\u2069" if historical_labels else "الوقف"
+    stop_line = f"{stop_label}: <code>{stop}</code>"
+    market_label = _fmt(preview.get("market"))
+    side_label = _fmt(preview.get("side"))
+    if historical_labels:
+        from capitalguard.interfaces.telegram.presentation_adapter import _historical_market_label
+        market_label = _historical_market_label(preview.get("market"))
+        side_label = {"LONG": "شراء \u2066LONG\u2069", "SHORT": "بيع \u2066SHORT\u2069"}.get(side, "غير محدد")
     if not fwd and preview.get("stop_condition_unread"):
         stop_line += " (شرط الوقف غير مقروء)"
     if close:
@@ -441,9 +449,9 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
           if preview.get("source") == "image" else []),
         "",
         f"💎 الأصل: <b>{_fmt(preview.get('asset'))}</b>",
-        f"الاتجاه: {icon} <b>{_fmt(preview.get('side'))}</b>",
-        f"السوق: <b>{_fmt(preview.get('market'))}</b>",
-        *([] if fwd else [f"نوع الطلب: <b>{_fmt(preview.get('order_type'))}</b>"]),
+        f"الاتجاه: {icon} <b>{side_label}</b>",
+        f"السوق: <b>{market_label}</b>",
+        *([] if historical_labels else [f"نوع الطلب: <b>{_fmt(preview.get('order_type'))}</b>"]),
         (f"الدخول: أوامر متعددة. قيمة الحقل للتحرير فقط: <code>{entry}</code>" if ladder
          else f"السعر المستخرج من النص (غير موثّق، لن يُسجّل دخول MARKET): <code>{entry}</code>"
          if not fwd and str(preview.get('order_type')).upper() == 'MARKET' else f"الدخول: <code>{entry}</code>"),
@@ -457,26 +465,37 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
         lines.append("ℹ️ الدخول مأخوذ من سعر السوق وقت الرسالة (شمعة)، وليس من النص. يمكن تغييره من التعديل.")
     if preview.get("entry_note") and not (preview.get("entry_terms") and not fwd):
         lines.append(f"ℹ️ {_h(str(preview['entry_note']))}")
-    lines += [
-        (f"الوقف الشرطي: سعر للتحرير فقط <code>{_fmt(preview.get('stop_loss'))}</code>" if conditional_stop else stop_line),
-        f"الأهداف: {_fmt_targets(preview.get('targets') or [])}",
-        f"الرافعة: <b>{(_fmt(str(preview['leverage']) + 'x') if _has_leverage(preview) else '—')}</b>",
-        f"الملاحظات: {_fmt(preview.get('notes'))}",
-    ]
+    lines.append(f"{stop_label} الشرطي: سعر للتحرير فقط <code>{stop}</code>" if conditional_stop else stop_line)
+    targets = preview.get("targets") or []
+    if historical_labels:
+        lines.extend(f"الهدف {i} \u2066TP{i}\u2069: {_fmt_targets([target])}" for i, target in enumerate(targets, 1))
+        if not targets:
+            lines.append("الأهداف Targets: —")
+    else:
+        lines.append(f"الأهداف: {_fmt_targets(targets)}")
+    if not historical_labels or _has_leverage(preview):
+        label = "الرافعة \u2066Leverage\u2069" if historical_labels else "الرافعة"
+        lines.append(f"{label}: <b>{_fmt(str(preview['leverage']) + 'x') if _has_leverage(preview) else '—'}</b>")
+    if not historical_labels or preview.get("notes"):
+        lines.append(f"الملاحظات: {_fmt(preview.get('notes'))}")
     if review_only:
-        from capitalguard.interfaces.telegram.presentation_adapter import review_field_labels, structured_review_card_lines
+        from capitalguard.interfaces.telegram.presentation_adapter import _review_card_fields, structured_review_card_lines
         lines.extend(_h(value) for value in structured_review_card_lines(structure))
-        for key, title in (("review_missing", "حقول ناقصة في القراءة الأصلية"),
-                           ("review_conflicts", "حقول متعارضة في القراءة الأصلية")):
-            labels = review_field_labels(preview.get(key))
-            if labels:
-                lines.append("⚠️ " + title + ": " + "، ".join(labels))
+        missing, reasons = _review_card_fields(preview, {
+            "missing_fields": preview.get("review_missing"), "conflicting_fields": preview.get("review_conflicts"),
+            "structured_review": structure, "field_evidence": preview.get("review_field_evidence"),
+            "market_resolution": preview.get("review_market_resolution"),
+        })
+        if missing:
+            lines.append("⚠️ حقول ناقصة: " + _h("، ".join(missing)))
+        if reasons:
+            lines.append("⚠️ تحتاج مراجعة: " + _h("؛ ".join(reasons)))
         if not preview.get("channel_info") or not preview.get("message_date"):
             lines.append("⚠️ سياق المصدر غير مكتمل: قناة المصدر أو وقت النشر الأصلي غير مثبت.")
         if preview.get("stop_close"):
             lines.append("شرط الوقف المقروء: إغلاق شمعة " + _fmt(preview["stop_close"]))
         lines.append("المحاكاة والمتابعة غير متاحتين من مسودة التصحيح هذه.")
-    blockers = preview_blockers(preview)
+    blockers = [] if review_only else preview_blockers(preview)
     if blockers:
         lines.append("")
         lines.extend("⚠️ " + b for b in blockers)
@@ -525,7 +544,9 @@ async def send_creation_preview(message, context, preview, **reply_kwargs):
 def preview_keyboard(preview: Dict[str, Any]) -> InlineKeyboardMarkup:
     pid = preview["pid"]
     mk = str(preview.get("market") or "").strip().lower()
-    mk_row = [InlineKeyboardButton(("✅ " if mk == v.lower() else "") + v, callback_data=f"txtrec:mk:{v}:{pid}") for v in _MARKETS]
+    market_labels = {"Futures": "العقود الآجلة Futures", "Spot": "فوري Spot"}
+    mk_row = [InlineKeyboardButton(("✅ " if mk == v.lower() else "") + market_labels[v],
+                                   callback_data=f"txtrec:mk:{v}:{pid}") for v in _MARKETS]
     edit_rows = ([
         [InlineKeyboardButton(f"✏️ {_FIELD_LABELS[f]}", callback_data=f"txtrec:ed:{f}:{pid}") for f in chunk]
         for chunk in (_EDITABLE_FIELDS[:4], _EDITABLE_FIELDS[4:])

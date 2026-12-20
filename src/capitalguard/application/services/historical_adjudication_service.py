@@ -8,10 +8,21 @@ from capitalguard.infrastructure.db.models import HistoricalFinancialCandidate, 
 
 class HistoricalAdjudicationService:
     REQUIRED_NEW = {"ASSET", "DIRECTION", "ENTRY"}
-    def adjudicate(self, session: Session, *, revision_id: int):
-        candidates = session.execute(select(HistoricalFinancialCandidate).join(HistoricalFinancialCandidate.interpretation).where(HistoricalFinancialCandidate.interpretation.has(revision_id=revision_id))).scalars().all()
+    def adjudicate(self, session: Session, *, revision_id: int, selected_reading_status: str | None = None):
         existing = session.execute(select(HistoricalRecommendationDraft).where(HistoricalRecommendationDraft.revision_id == revision_id, HistoricalRecommendationDraft.draft_kind == "NEW_RECOMMENDATION")).scalar_one_or_none()
+        if selected_reading_status is not None:
+            status = "DRAFT" if selected_reading_status == "SUCCESS" else "REVIEW_REQUIRED"
+            reason = None if status == "DRAFT" else "SELECTED_READING_REVIEW_REQUIRED"
+            if existing is None:
+                existing = HistoricalRecommendationDraft(revision_id=revision_id, draft_kind="NEW_RECOMMENDATION",
+                    confidence_score=Decimal("0.0000"), evidence_chain_json={}, status=status, adjudication_reason=reason)
+                session.add(existing)
+            elif existing.status in {"DRAFT", "REVIEW_REQUIRED"}:
+                existing.status, existing.adjudication_reason = status, reason
+            session.flush()
+            return existing
         if existing: return existing
+        candidates = session.execute(select(HistoricalFinancialCandidate).join(HistoricalFinancialCandidate.interpretation).where(HistoricalFinancialCandidate.interpretation.has(revision_id=revision_id))).scalars().all()
         by_field = {}
         for item in candidates: by_field.setdefault(item.field_type, []).append(item)
         accepted = {field: rows for field, rows in by_field.items() if len(rows) == 1 and rows[0].review_status == "ACCEPTED" and rows[0].status == "CANDIDATE"}

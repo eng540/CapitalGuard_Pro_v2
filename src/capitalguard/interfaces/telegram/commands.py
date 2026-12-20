@@ -418,48 +418,48 @@ async def commands_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_se
     is_analyst = db_user.user_type == UserType.ANALYST
     is_admin = str(db_user.telegram_user_id) == str(getattr(settings, "TELEGRAM_ADMIN_CHAT_ID", ""))
     lines = [
-        "<b>📚 CapitalGuard Command Directory</b>",
+        "<b>📚 دليل أوامر CapitalGuard</b>",
         "",
-        "<b>Common</b>",
+        "<b>الأوامر العامة</b>",
         "/start — إعادة التشغيل والتحقق",
-        "/myportfolio — المحفظة",
-        "/mytrades — صفقاتي",
-        "/portfolio — Web Portfolio",
+        "/myportfolio: المحفظة وإدارة العناصر",
+        "/mytrades: ملخص صفقاتي الشخصية",
+        "/portfolio: فتح محفظة الويب",
         "/export — تصدير CSV",
         "/help — مساعدة مختصرة",
         "/find_analysts — اكتشاف المحللين ومقارنة المؤهلين",
-        "/compare_analyst CODE — مقارنة المحلل حسب القناة",
+        "/compare_analyst — مقارنة المحلل حسب القناة",
         "أرسل أي رسالة قناة معاد توجيهها هنا — تدقيق تاريخي تلقائي",
-        "/historical_channels — عرض القنوات canonical والظلية المكتشفة",
+        "/historical_channels — عرض قنوات التدقيق التاريخي",
         "/historical_forward_status — حالة الدفعة اليدوية الحالية",
-        "/historical_forward_start CODE — مسار مراجعة تاريخية مضبوط",
+        "/historical_forward_start — مسار مراجعة تاريخية مضبوط",
 
     ]
     if is_analyst:
         lines.extend([
             "",
-            "<b>Analyst</b>",
+            "<b>المحلل</b>",
             "/newrec — إنشاء توصية محلل",
             "/channels — إدارة القنوات",
-            "/events &lt;id&gt; — أحداث توصية محددة",
+            "/events — أحداث توصية محددة",
             "/analyst_profile — عرض/تعديل ملف المحلل",
-            "/historical_forward_one CODE — استقبال رسالة واحدة مضبوط",
-            "/historical_forward_finish — إنشاء Dry-Run",
-            "/historical_forward_cancel — إلغاء staging دون إدخال بيانات",
+            "/historical_forward_one — استقبال رسالة واحدة مضبوط",
+            "/historical_forward_finish — مراجعة تجريبية دون إدخال",
+            "/historical_forward_cancel — إلغاء الدفعة دون إدخال بيانات",
         ])
     else:
         lines.extend([
             "",
-            "<b>Trader</b>",
+            "<b>المتداول</b>",
             "/log — تسجيل صفقة شخصية",
-            "My Logs — صفقات الإدخال المباشر",
-            "Tracked Signals — توصيات المحللين المتابعة",
-            "/events &lt;UserTrade ID&gt; — سجل أحداث صفقة المتداول",
+            "سجل صفقاتي — صفقات الإدخال المباشر",
+            "توصيات أتابعها — توصيات المحللين المتابعة",
+            "/events — سجل أحداث صفقة المتداول",
         ])
     if is_admin:
         lines.extend([
             "",
-            "<b>Administration</b>",
+            "<b>الإدارة</b>",
             "/admin — لوحة الإدارة",
             "/grantaccess &lt;user_id&gt;",
             "/revokeaccess &lt;user_id&gt;",
@@ -472,9 +472,9 @@ async def commands_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_se
     if _is_admin_private_user(update):
         lines.extend([
             "",
-            "<b>Historical owner actions</b>",
-            "/historical_forward_review BATCH approve|reject: قرار المالك قبل الإدخال",
-            "/historical_forward_ingest BATCH: إدخال الأدلة المعتمدة فقط",
+            "<b>مراجعة المالك للسجل التاريخي</b>",
+            "/historical_forward_review: قرار المالك قبل الإدخال",
+            "/historical_forward_ingest: إدخال الأدلة المعتمدة فقط",
         ])
     await update.message.reply_html("\n".join(lines))
 
@@ -645,7 +645,8 @@ async def portfolio_webapp_handler(update: Update, context: ContextTypes.DEFAULT
 HELP_TEXT = (
     "<b>المساعدة وطريقة إرسال توصية</b>\n"
     "أعد توجيه التوصية من قناتها الأصلية، نصًا أو صورة، للحصول على القراءة والتحليل.\n"
-    "يمكنك أيضًا إرسال نص أو صورة مباشرة؛ ستصلك قراءة فقط دون حفظ توصية أو تنفيذ تداول.\n\n"
+    "ألصق نص توصيتك مباشرة إذا كان حسابك مخوّلاً: تفتح معاينة قابلة للتعديل، ولا يُحفظ أو يُنشر شيء قبل اعتمادك.\n"
+    "للقراءة فقط استخدم /audit_text قبل إرسال النص. وإعادة التوجيه تبقى للتدقيق؛ والصورة المباشرة للقراءة فقط.\n\n"
     "مثال نصي:\n"
     "<code>BTCUSDT LONG entry 60000 stop 59500 tp 60500 61000</code>\n"
     "اذكر الأصل والاتجاه والدخول ووقف الخسارة والأهداف.\n"

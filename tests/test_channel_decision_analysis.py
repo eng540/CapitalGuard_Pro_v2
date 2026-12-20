@@ -67,7 +67,7 @@ async def test_private_start_reads_published_source_for_a_verified_nonowner_with
     message.reply_html.assert_awaited_once()
     text = message.reply_html.await_args.args[0]
     assert 'تحليل التوصية المسجّلة' in text and 'BTCUSDT' in text and '62.5%' in text
-    assert 'النتيجة الجزئية وأساسها' in text and 'النتيجة الكلية وأساسها' in text
+    assert 'مخارج الأهداف' in text and 'النتيجة الكلية وأساسها' in text
     assert 'الحجم المتبقي' in text
     assert 'PRIVATE NOTE' not in text and 'test publisher' not in text and str(actor_id) not in text
     assert not message.reply_html.await_args.kwargs and 'start=' not in text

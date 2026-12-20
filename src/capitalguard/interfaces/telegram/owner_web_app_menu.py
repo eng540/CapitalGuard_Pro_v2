@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 from telegram import Bot, MenuButtonWebApp, WebAppInfo
 
 _log = logging.getLogger("uvicorn.error.capitalguard.telegram_owner_web_app_menu")
-_LABEL = "Open CapitalGuard Web"
+_LABEL = "فتح CapitalGuard Web"
 _HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\Z", re.ASCII)
 
 

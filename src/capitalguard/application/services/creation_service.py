@@ -64,10 +64,10 @@ logger = logging.getLogger(__name__)
 
 def build_pin_success_message(asset, status_str, state_emoji) -> str:
     """Telegram HTML text (the notifier sends HTML mode); values are escaped."""
-    return (
-        f"✅ <b>تم التثبيت بنجاح!</b>\nالصفقة #{html.escape(str(asset))} أصبحت حقيقية.\n"
-        f"الحالة: {state_emoji} <b>{html.escape(str(status_str))}</b>"
-    )
+    label = {"ACTIVE": "مفعّلة", "PENDING": "بانتظار الدخول"}.get(str(status_str), "محفوظة")
+    return (f"✅ <b>تم تثبيت التوصية</b>\nالأصل: <b>{html.escape(str(asset))}</b>\n"
+            f"الحالة: {state_emoji} <b>{label}</b>")
+
 
 class RecommendationValidationError(ValueError):
     """Static, user-safe validation text raised only by this service's own checks.
@@ -940,7 +940,6 @@ class CreationService:
                 try:
                     state_emoji = "▶️" if status_str == "ACTIVE" else "⏳"
                     msg = build_pin_success_message(rec_orm.asset, status_str, state_emoji)
-                    msg += "\n📤 تسليم القنوات تتم معالجته عبر Publication Outbox؛ حالة QUEUED ليست تأكيداً بالتسليم."
                     
                     await self._notify_user_trade_update(user_id=user_db_id, text=msg)
                 except Exception as _exc: _log_swallowed(logger, "creation_service:467", _exc, level=logging.WARNING)

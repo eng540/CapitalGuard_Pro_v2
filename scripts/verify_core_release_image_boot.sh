@@ -51,6 +51,8 @@ SQL
 snapshot() {
   if [[ "$expected_revision" == '20261215d_rec_entry_plan' ]]; then
     psql -Atc "SELECT to_jsonb(r) - 'entry_plan_terms' FROM recommendations AS r ORDER BY id"
+  elif [[ "$expected_revision" == '20261220_backup_schedule' ]]; then
+    psql -Atc "SELECT to_jsonb(r) - 'entry_plan_terms' - 'trailing_restart_checkpoint' FROM recommendations AS r ORDER BY id"
   else
     psql -Atc 'SELECT to_jsonb(r) FROM recommendations AS r ORDER BY id'
   fi
@@ -81,5 +83,9 @@ if [[ "$expected_revision" == '20261215d_rec_entry_plan' ]]; then
   test "$(psql -Atc "SELECT count(*) FROM recommendations AS r WHERE id IN (1,2) AND entry_plan_terms IS NULL AND (to_jsonb(r)->'entry_plan_terms') = 'null'::jsonb")" = 2
 fi
 test "$(psql -Atc 'SELECT version_num FROM alembic_version')" = "$expected_revision"
+if [[ "$expected_revision" == '20261220_backup_schedule' ]]; then
+  test "$(psql -Atc 'SELECT count(*) FROM backup_schedule WHERE id=1 AND due_epoch=0 AND last_notice_kind IS NULL AND lease_token IS NULL AND lease_until IS NULL AND delivered_epoch IS NULL')" = 1
+  test "$(psql -Atc 'SELECT count(*) FROM recommendations WHERE entry_plan_terms IS NULL AND trailing_restart_checkpoint IS NULL')" = 2
+fi
 test "$(psql -Atc 'SELECT count(*) FROM native_spot_probe_gate WHERE id=1 AND claim IS NULL AND not_before IS NULL AND claim_expires_at IS NULL')" = 1
 printf 'Exact Dockerfile image %s: entrypoint, migrated PG%s rows and %s, /health, /ready; internal Docker network; Telegram stub only.\n' "$head" "$pg_major" "$expected_revision"

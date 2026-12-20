@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from capitalguard.infrastructure.db.models import HistoricalMarketEvidence, HistoricalSignal, HistoricalSignalAttribution, HistoricalSignalEvent, HistoricalSignalEvidence
 
-from .historical_signal_query_service import outside_public_channel_preview
+from .historical_signal_query_service import outside_own_system_publication, outside_public_channel_preview
 
 
 @dataclass(frozen=True)
@@ -95,7 +95,7 @@ class HistoricalReputationService:
         analyst_id: int | None = None,
         channel_id: int | None = None,
     ) -> HistoricalReputationSummary:
-        statement = select(HistoricalSignal).where(outside_public_channel_preview())
+        statement = select(HistoricalSignal).where(outside_public_channel_preview(), outside_own_system_publication())
         if analyst_id is not None:
             statement = statement.where(HistoricalSignal.analyst_id == analyst_id)
         if channel_id is not None:
@@ -191,7 +191,7 @@ class HistoricalReputationService:
         channel_id: int | None = None,
     ) -> HistoricalTrustQualityReport:
         summary = cls.summarize(session, analyst_id=analyst_id, channel_id=channel_id)
-        statement = select(HistoricalSignal.id).where(outside_public_channel_preview())
+        statement = select(HistoricalSignal.id).where(outside_public_channel_preview(), outside_own_system_publication())
         if analyst_id is not None:
             statement = statement.where(HistoricalSignal.analyst_id == analyst_id)
         if channel_id is not None:

@@ -52,7 +52,7 @@ def test_counts_each_state_and_never_counts_watch_or_other_users(db_session):
     assert "بانتظار التفعيل: 2" in text
     assert "مفعّلة: 1" in text
     assert "مغلقة بعد التفعيل: 2" in text and "رابحة 1 / خاسرة 1" in text
-    assert "مجموع نسب الصفقات المغلقة: 1.00%" in text                                     # 1.5 - 0.5 over the two closed-activated rows
+    assert "آخر خروج Last Exit: 1.00% (المقام: 2)" in text                                     # 1.5 - 0.5 over the two closed-activated rows
     assert "بانتظار التفعيل: 3" not in text and "مفعّلة: 2" not in text          # the WATCH item and the other user's row
 
 

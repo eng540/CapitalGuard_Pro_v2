@@ -94,10 +94,11 @@ def test_management_prompt_pending_gets_no_hint():
     assert bot._out == []
 
 
-def test_forward_and_command_get_no_hint():
+def test_forward_ignored_unknown_command_gets_one_help_reply():
     app, bot = _build()
-    _run(app, _update(app, "BTC long", forwarded=True), _update(app, "/unknowncmd"))
-    assert bot._out == []
+    _run(app, _update(app, "BTC long", forwarded=True), _update(app, "/unknowncmd"),
+         _update(app, "/unknowncmd@unrelated_bot"))
+    assert len(bot._out) == 1 and "/help" in bot._out[0] and "/commands" in bot._out[0]
 
 
 def test_snapshot_failure_means_silent():
@@ -123,7 +124,7 @@ def test_registered_last_in_the_real_app_without_changing_other_groups():
         return {g: len(h) for g, h in app.handlers.items()}
 
     real = groups(True)
-    assert real.get(-1) == 1 and real.get(3) == 3
+    assert real.get(-1) == 1 and real.get(3) == 4
     assert max(g for g in real) == 3 and min(g for g in real) == -1
     assert real.get(2) == 1 and real.get(0, 0) > 5 and real.get(1, 0) >= 2
 

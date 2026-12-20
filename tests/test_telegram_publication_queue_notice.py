@@ -7,8 +7,8 @@ def test_publication_queue_notice_never_claims_immediate_delivery():
     normalized = _normalize_publication_queue_notice(message)
 
     assert normalized is not None
-    assert "Publication Outbox" in normalized
-    assert "QUEUED" in normalized
+    assert "بانتظار تسليم" in normalized and "Publication Outbox" not in normalized
+    assert "QUEUED" not in normalized
     assert "لم يتأكد التسليم بعد" in normalized
     assert "جاري النشر الآن" not in normalized
 

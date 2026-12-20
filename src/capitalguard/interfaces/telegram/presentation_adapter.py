@@ -114,8 +114,7 @@ def _simulation_start_line(replay: dict) -> str:
 def _partial_reason_line(replay: dict) -> str:
     """One specific Arabic reason for a replay that has no final result. Never the generic 'not finished' line."""
     if str(replay.get("status") or "").upper() == "REVIEW_REQUIRED" or str(replay.get("materialization_status") or "").upper() == "BLOCKED":
-        _why = str(replay.get("reason") or "").split()[0][:80] if str(replay.get("reason") or "").strip() else ""
-        return ("لا محاكاة بعد: القراءة تحتاج مراجعة قبل المحاكاة." + (f" سبب الحجب المسجَّل: {_why}" if _why else " سبب الحجب غير مسجَّل في هذه البطاقة."))
+        return "لا محاكاة بعد: تعذّر تأكيد مطابقة القيم المقروءة للنص."
     reason = str(replay.get("failure_reason") or "")
     termination = str(replay.get("termination_reason") or "")
     if "no evidence" in reason:
@@ -165,7 +164,7 @@ def _text(value: Any, default: str = "—") -> str:
     return escape(str(value))
 
 
-def _source_time_text(value: Any) -> str:
+def _source_time_text(value: Any, *, aden: bool = False) -> str:
     """Render source T0 clearly while preserving the stored timestamp."""
     if value is None or value == "":
         return "—"
@@ -173,6 +172,11 @@ def _source_time_text(value: Any) -> str:
         from datetime import datetime, timezone
 
         parsed = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if aden:
+            from zoneinfo import ZoneInfo
+            parsed = parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+            local = parsed.astimezone(ZoneInfo("Asia/Aden")).strftime("%Y-%m-%d %H:%M:%S")
+            return f"\u2066{escape(local)}\u2069 (توقيت عدن)"
         if parsed.tzinfo is None:
             return escape(parsed.strftime("%Y-%m-%d %H:%M:%S UTC"))
         return escape(parsed.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"))
@@ -226,7 +230,12 @@ def _route_badge(route: Any) -> str:
     }.get(normalized, "الحالة محدثة")
 
 
-def _format_targets(targets: Any) -> str:
+
+def _historical_market_label(market: Any) -> str:
+    return {"SPOT": "فوري \u2066Spot\u2069", "FUTURES": "العقود الآجلة \u2066Futures\u2069"}.get(
+        str(market or "").upper(), "السوق غير محدد")
+
+def _format_targets(targets: Any, *, arabic: bool = False) -> str:
     if not targets:
         return "—"
     if isinstance(targets, Mapping):
@@ -237,6 +246,7 @@ def _format_targets(targets: Any) -> str:
         return _text(targets)
     rendered: list[str] = []
     for index, target in enumerate(targets, start=1):
+        label = f"الهدف {index} \u2066TP{index}\u2069" if arabic else f"TP{index}"
         if isinstance(target, Mapping):
             price = target.get("price", target.get("value", target.get("target")))
             percentage = target.get("percentage", target.get("allocation"))
@@ -251,10 +261,10 @@ def _format_targets(targets: Any) -> str:
                         percentage = f"{_cp:g}"  # a share the message itself stated
                 except (TypeError, ValueError) as _exc:
                     _log_swallowed(log, "presentation_adapter:share", _exc, level=logging.DEBUG)
-            suffix = f" ({_text(percentage)}%)" if percentage is not None else ""
-            rendered.append(f"TP{index}: {_text(price)}{suffix}")
+            suffix = (f" (\u2066{_text(percentage)}%\u2069)" if arabic else f" ({_text(percentage)}%)") if percentage is not None else ""
+            rendered.append(f"{label}: {_text(price)}{suffix}")
         else:
-            rendered.append(f"TP{index}: {_text(target)}")
+            rendered.append(f"{label}: {_text(target)}")
     return "\n".join(rendered) or "—"
 
 
@@ -358,27 +368,56 @@ def build_card(
     ladder = "MULTI_ENTRY" in reasons
     close_frames = [str(frame).upper() for frame in structure.get("stop_close_frames") or []]
     close_predicate = structure.get("stop_close_predicate") or {}
-    close_line = "وقف الخسارة: إغلاق شمعة " + _text(" / ".join(close_frames))
+    historical = normalized_route == "HISTORICAL_CANDIDATE"
+    stop_label = "وقف الخسارة \u2066Stop Loss\u2069" if historical else "وقف الخسارة"
+    entry_label = "الدخول \u2066Entry\u2069" if historical else "الدخول"
+    close_line = f"{stop_label}: إغلاق شمعة " + _text(" / ".join(close_frames))
     if close_predicate.get("operator") in {"above", "below"} and close_predicate.get("level"):
         close_line += " " + ("فوق" if close_predicate["operator"] == "above" else "تحت") + " " + _text(close_predicate["level"])
-    missing = review_field_labels(provenance.get("missing_fields"))
-    conflicting = review_field_labels(provenance.get("conflicting_fields"))
+    missing, corrections = _review_card_fields(candidate, provenance)
+    conflicting = [] if historical else review_field_labels(provenance.get("conflicting_fields"))
+    market_source = _value(candidate, "market_source")
+    market_text = _historical_market_label(market)
+    market_note = {"ASSUMED": " (افتراضي، غير مذكور في الرسالة)", "INFERRED_LEVERAGE": " (مستنتج من ذكر الرافعة)",
+                   "IMAGE": " (مذكور في الصورة)"}.get(market_source, "")
+    direction = {"LONG": "شراء \u2066LONG\u2069", "SHORT": "بيع \u2066SHORT\u2069"}.get(str(side or "").upper(), "اتجاه غير محدد")
+    identity_lines = ([f"{direction} · {market_text}{market_note}"] if historical else
+                      [f"الاتجاه: <code>{_text(side)}</code>", f"السوق: <code>{_text(market) if market else 'غير محدد'}</code>{market_note}"])
+
+
+    reading_source = provenance.get("reading_source")
+    # Only the materializer's intake_scope proves DIRECT_AUTO channel+message
+    # attribution; a reading_source alone (paste/batch/image paths also carry
+    # one) must never be presented as a verified direct channel post.
+    in_verified_scope = provenance.get("intake_scope") == "VERIFIED_DIRECT_CHANNEL_TEXT"
+    if in_verified_scope and provenance.get("intake_read_available") is False:
+        scope_line = "طريقة القراءة: منشور قناة موثّق؛ لم تتوفر قراءة قابلة للاعتماد."
+    elif in_verified_scope and reading_source == "local_fallback":
+        scope_line = "طريقة القراءة: بديل محلي لمنشور قناة موثّق؛ لم تتوفر قراءة الذكاء الاصطناعي."
+    elif in_verified_scope and reading_source in {"ai", "single_truth"}:
+        scope_line = "طريقة القراءة: قراءة الذكاء الاصطناعي لمنشور قناة موثّق (القناة والرسالة)."
+    elif in_verified_scope:
+        scope_line = "طريقة القراءة: منشور قناة موثّق (القناة والرسالة)."
+    elif reading_source == "local_fallback":
+        scope_line = "طريقة القراءة: بديل محلي؛ لم تتوفر قراءة الذكاء الاصطناعي. التحقق الخاص بمنشور القناة المباشر لا ينطبق هنا."
+    else:
+        scope_line = "طريقة القراءة: مسار تاريخي آخر؛ التحقق الخاص بمنشور القناة المباشر لا ينطبق هنا."
 
     lines = [
         f"<b>{status_title}</b>",
         f"الحالة: {_text(route_label)}",
         f"المصدر: {_text(source_title)}",
-        f"وقت النشر: {_source_time_text(source_timestamp)}",
+        *([scope_line] if historical else []),
+        f"وقت النشر: {_source_time_text(source_timestamp, aden=historical)}",
         "",
         f"الأصل: <code>{_text(asset)}</code>",
-        f"الاتجاه: <code>{_text(side)}</code>",
-        f"السوق: <code>{_text(market) if market else 'غير محدد'}</code>" + (" (افتراضي، غير مذكور في الرسالة)" if _value(candidate, "market_source") == "ASSUMED" else (" (مستنتج من ذكر الرافعة)" if _value(candidate, "market_source") == "INFERRED_LEVERAGE" else None) or (" (مذكور في الصورة)" if _value(candidate, "market_source") == "IMAGE" else "")),
-        ("الدخول: أوامر متعددة، ليست سعرًا واحدًا" if ladder else
-         f"الدخول: <code>{_text(entry)}</code>" if not _value(candidate, "entry_high") else
-         f"الدخول: <code>{_text(entry)} - {_text(_value(candidate, 'entry_high'))}</code> (نطاق دخول، المسجّل هو الحد الأول)"),
-        f"الأهداف:\n<code>{_format_targets(targets)}</code>",
+        *identity_lines,
+        (f"{entry_label}: أوامر متعددة، ليست سعرًا واحدًا" if ladder else
+         f"{entry_label}: <code>{_text(entry)}</code>" if not _value(candidate, "entry_high") else
+         f"{entry_label}: <code>{_text(entry)} - {_text(_value(candidate, 'entry_high'))}</code> (نطاق دخول، المسجّل هو الحد الأول)"),
+        f"الأهداف:\n<code>{_format_targets(targets, arabic=historical)}</code>",
         (close_line + "، لا وقف باللمس" if close_frames
-         else f"وقف الخسارة: <code>{_text(stop_loss)}</code>"),
+         else f"{stop_label}: <code>{_text(stop_loss)}</code>"),
     ]
     _sc = str(_value(candidate, "stop_close") or "").lower()
     if _sc and not close_frames and _sc[:-1].isdigit() and _sc[-1] in "mhd":
@@ -387,20 +426,23 @@ def build_card(
         lines.append(f"الحصة المكتوبة لكل هدف: {_text(structure['target_share_each'])}%")
     elif _split_assumed(targets):
         lines.append("ℹ️ نسب الإغلاق مفترضة (متساوية بين الأهداف) لأن الرسالة لم تذكرها")
-    elif _split_not_stated(targets):
+    elif _split_not_stated(targets) and not (historical and "SHARES_NOT_CARRIED" in reasons):
         lines.append("ℹ️ نسبة الإغلاق عند كل هدف غير مؤكدة من الرسالة")
     leverage = _value(candidate, "leverage")
     if leverage:
-        lines.append(f"الرافعة: <code>{_text(leverage)}</code>")
+        leverage_label = "الرافعة \u2066Leverage\u2069" if historical else "الرافعة"
+        lines.append(f"{leverage_label}: <code>{_text(leverage)}</code>")
     can_edit = CardAction.EDIT.value in actions
-    if missing or conflicting:
+    if missing or conflicting or (historical and corrections):
         lines.append("")
         if missing:
             lines.append("حقول ناقصة: " + "، ".join(missing))
-        if conflicting:
+        if historical and corrections:
+            lines.append("حقول تحتاج تصحيحًا: " + _text("؛ ".join(corrections)))
+        elif conflicting:
             lines.append("حقول تحتاج تصحيحًا: " + "، ".join(conflicting))
         lines.append("اختر «تعديل القيم» للمراجعة." if can_edit else "أعد إرسال القيم الصحيحة مكتوبة بوضوح.")
-    elif conflict:
+    elif conflict and not historical:
         lines.extend(["", "توجد قيم متعارضة. اختر «تعديل القيم» لمراجعتها." if can_edit
                       else "توجد قيم متعارضة. أعد إرسال الرسالة بالقيم الصحيحة مكتوبة بوضوح."])
     elif state == VisualCardState.INCOMPLETE:
@@ -420,9 +462,67 @@ def build_card(
 def review_field_labels(fields) -> list[str]:
     labels = {"asset": "الأصل", "direction": "الاتجاه", "side": "الاتجاه", "market": "السوق",
               "entry": "الدخول", "entry_high": "الدخول", "stop_loss": "سعر الوقف", "stop_close": "شرط إغلاق الوقف",
-              "targets": "الأهداف ونسب الإغلاق", "leverage": "الرافعة", "semantic_sanity": "اتساق مستويات الخطة"}
+              "targets": "الأهداف ونسب الإغلاق", "target": "الأهداف ونسب الإغلاق", "leverage": "الرافعة", "semantic_sanity": "اتساق مستويات الخطة"}
     return list(dict.fromkeys(labels[field.split("[")[0]] for field in (fields or [])
                              if isinstance(field, str) and field.split("[")[0] in labels))
+
+
+
+def _review_card_fields(candidate: Any, provenance: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    """The displayed values own completeness; verified evidence owns corrections."""
+    value_keys = {"asset": ("asset", "symbol"), "direction": ("side", "direction"), "side": ("side", "direction"),
+                  "entry": ("entry", "entry_price"), "stop_loss": ("stop_loss", "sl"),
+                  "targets": ("targets", "take_profits"), "target": ("targets", "take_profits")}
+    missing = []
+    for field in provenance.get("missing_fields") or []:
+        if not isinstance(field, str):
+            continue
+        root = field.split("[")[0]
+        if not any(_value(candidate, key) not in (None, "", [], ()) for key in value_keys.get(root, (root,))):
+            missing.append(field)
+    review = provenance.get("structured_review") or {}
+    if (review.get("stop_close_predicate") or {}).get("level"):
+        missing = [f for f in missing if f != "stop_loss"]
+    details = []
+    for code, _ in review.get("issues") or []:
+        if code == "SHARES_NOT_CARRIED":
+            total = review.get("invalid_target_share_total")
+            details.append(f"مجموع الحصص المكتوبة \u2066{total}%\u2069 بدلًا من \u2066100%\u2069" if total is not None else
+                           "تعذّر ربط كل حصة مكتوبة بالهدف المقابل لها في القراءة")
+        elif code == "STOP_CLOSE_UNRESOLVED":
+            details.append("شرط إغلاق شمعة الوقف لا يطابق الشرط المكتوب أو لم يُقرأ كاملًا")
+        elif code == "MULTI_ENTRY":
+            details.append("المصدر يذكر أكثر من سعر دخول؛ لا تكفي قراءة سعر واحد")
+    geometric = {
+        "LONG_STOP_MUST_BE_BELOW_ENTRY": "وقف الخسارة يجب أن يكون أدنى من الدخول في توصية شراء",
+        "SHORT_STOP_MUST_BE_ABOVE_ENTRY": "وقف الخسارة يجب أن يكون أعلى من الدخول في توصية بيع",
+        "LONG_TARGET_MUST_BE_ABOVE_ENTRY": "أهداف الشراء يجب أن تكون أعلى من سعر الدخول",
+        "SHORT_TARGET_MUST_BE_BELOW_ENTRY": "أهداف البيع يجب أن تكون أدنى من سعر الدخول",
+        "LONG_TARGETS_NOT_ASCENDING": "أسعار أهداف الشراء ليست مرتّبة تصاعديًا",
+        "SHORT_TARGETS_NOT_DESCENDING": "أسعار أهداف البيع ليست مرتّبة تنازليًا",
+        "TARGET_CLOSE_PERCENT_INVALID": "حصة هدف خارج المجال من صفر إلى 100%",
+        "TARGET_CLOSE_PERCENT_OVER_100": "مجموع حصص الأهداف يتجاوز 100%",
+        "MARKET_CONFLICT": "السوق المقروء لا يطابق التصريح الواضح في النص أو أن النص يذكر سوقين",
+        "MARKET_NOT_CARRIED": "النص يصرّح بالسوق، لكن القراءة لم تنقل السوق المذكور",
+        "SOURCE_CHANGED": "النص الحالي ليس النص الذي قرأه القارئ",
+    }
+    details.extend(geometric[code] for code, _ in review.get("issues") or []
+                   if code in geometric and not (code == "TARGET_CLOSE_PERCENT_OVER_100" and review.get("invalid_target_share_total")))
+    if (provenance.get("market_resolution") or {}).get("source") == "CONFLICT" and not any(
+            code == "MARKET_CONFLICT" for code, _ in review.get("issues") or []):
+        details.append("المصدر يذكر سوقين مختلفين")
+    for field in provenance.get("conflicting_fields") or []:
+        if not isinstance(field, str):
+            continue
+        rows = (provenance.get("field_evidence") or {}).get(field) or []
+        values = {str(row.get("normalized_value")) for row in rows if row.get("normalized_value") is not None}
+        labels = review_field_labels([field])
+        if field != "targets" and labels and len(values) > 1:
+            details.append(f"{labels[0]}: ظهرت له قيم مختلفة في المصدر")
+        elif labels and not any(issue_field == field or {str(issue_field), field} <= {"target", "targets"}
+                                 for _, issue_field in review.get("issues") or []):
+            details.append(f"{labels[0]}: تعذّر توثيق التعارض من القيم المتاحة")
+    return review_field_labels(missing), list(dict.fromkeys(details))
 
 
 def structured_review_card_lines(structure: dict, *, include_terms=True) -> list[str]:
@@ -435,7 +535,7 @@ def structured_review_card_lines(structure: dict, *, include_terms=True) -> list
     if include_terms and structure.get("target_share_each") is not None:
         lines.append(f"الحصة المكتوبة لكل هدف: {structure['target_share_each']}%")
     if include_terms and structure.get("source_leverage"):
-        lines.append(f"الرافعة المكتوبة في النص (للمراجعة): {structure['source_leverage']}x")
+        lines.append(f"الرافعة \u2066Leverage\u2069 المكتوبة في النص (للمراجعة): {structure['source_leverage']}x")
     frames = structure.get("stop_close_frames") or []
     if include_terms and frames:
         condition = "شرط الوقف المكتوب: إغلاق شمعة " + " / ".join(str(tf).upper() for tf in frames)
@@ -522,11 +622,14 @@ def build_single_result_card(
         callback_data_factory=callback_data_factory,
     )
     lines = [base.text]
+    historical = str(temporal_route or "").strip().upper() == "HISTORICAL_CANDIDATE"
     replay = replay_result or {}
     duplicate = bool(replay.get("duplicate")) or str(replay.get("status") or "").upper() == "ALREADY_REGISTERED" or bool(_value(candidate, "_duplicate_resolution"))
     if duplicate:
         lines.append("♻️ سبق تسجيل هذه الرسالة من المصدر نفسه. لم تُنشأ توصية جديدة؛ النتيجة أدناه تخص السجل السابق.")
-    if needs_review:
+    review_blocked = (str(replay.get("status") or "").upper() == "REVIEW_REQUIRED" or
+                      str(replay.get("materialization_status") or "").upper() == "BLOCKED")
+    if needs_review and not review_blocked:
         if review_reasons:
             lines.append("⚠️ تحتاج مراجعة:")
             lines.extend(f"• {_text(r)}" for r in review_reasons[:6])
@@ -551,12 +654,14 @@ def build_single_result_card(
     if outcome.get("exit_price") is None:
         outcome["exit_price"] = _value(candidate, "exit_price")
     replay_status = str(replay.get("replay_status") or "").upper()
+    assumed_series = "SPOT" if str(replay.get("assumed_market") or "").upper() == "SPOT" else "FUTURES"
+    series = (_historical_market_label(assumed_series) if historical else
+              "السوق الفوري" if assumed_series == "SPOT" else "العقود الآجلة")
     _ez = replay.get("zones")
     if isinstance(_ez, dict) and _ez.get("mode") == "EDGE_ORDER" and _ez.get("status") == "OK":
         # D27: the whole result comes from the zone order at its touched edge. The entry-price replay below it would
         # show another entry, events and P/L for the same post, so it is not shown.
         if replay.get("market_assumed"):
-            series = "السوق الفوري" if str(replay.get("assumed_market") or "").upper() == "SPOT" else "العقود الآجلة"
             lines.append(f"ℹ️ المحاكاة استخدمت سلسلة أسعار {series} (افتراضي، السوق غير مذكور)")
     elif replay.get("measurement"):
         from .measurement_card import measurement_card
@@ -600,7 +705,6 @@ def build_single_result_card(
                                       caveats=tuple(_caveats), stated_pct=(_claim or {}).get("stated_pct"),
                                       leverage=_value(candidate, "leverage"), shares=_shares))
         if replay.get("market_assumed"):
-            series = "السوق الفوري" if str(replay.get("assumed_market") or "").upper() == "SPOT" else "العقود الآجلة"
             if replay.get("market_fallback"):
                 lines.append(f"ℹ️ المحاكاة استخدمت سلسلة أسعار {series} لأن بيانات العقود الآجلة لم تتوفر (افتراضي، السوق غير مذكور)")
             else:
@@ -619,7 +723,6 @@ def build_single_result_card(
         if _start_line:
             lines.append(_start_line)
         if replay.get("market_assumed"):
-            series = "السوق الفوري" if str(replay.get("assumed_market") or "").upper() == "SPOT" else "العقود الآجلة"
             if replay.get("market_fallback"):
                 lines.append(f"ℹ️ المحاكاة استخدمت سلسلة أسعار {series} لأن بيانات العقود الآجلة لم تتوفر (افتراضي، السوق غير مذكور)")
             else:
@@ -638,7 +741,14 @@ def build_single_result_card(
             "PARTIAL": "المحاكاة التاريخية جزئية؛ تم حفظ ما توفر.",
             "NOT_MATERIALIZED": "لم تُنشأ إشارة لهذه الرسالة بعد؛ تم حفظ الاستخراج.",
         }.get(replay_status, "المحاكاة التاريخية لم تكتمل بعد؛ تم حفظ الاستخراج.")
-        if replay_status in {"REPLAY_PARTIAL", ""} or replay_status not in _KNOWN_REPLAY_STATUSES:
+        if review_blocked:
+            missing, corrections = _review_card_fields(candidate, provenance or {})
+            if historical and (missing or corrections):
+                replay_message = ("لا محاكاة بعد: استكمل الحقول الناقصة أعلاه." if missing else
+                                  "لا محاكاة بعد: راجع سبب التصحيح أعلاه.")
+            else:
+                replay_message = _partial_reason_line(replay)
+        elif replay_status in {"REPLAY_PARTIAL", ""} or replay_status not in _KNOWN_REPLAY_STATUSES:
             replay_message = _partial_reason_line(replay)
         if not _value(candidate, "asset") and replay_status != "ALREADY_REGISTERED":
             # No signal can exist without a confirmed asset, so no replay was ever possible: say that, not "failed".
@@ -646,7 +756,7 @@ def build_single_result_card(
         lines.append(replay_message)
         if not _value(candidate, "asset") and replay_status == "ALREADY_REGISTERED":
             lines.append(NO_ASSET_REPLAY_LINE)
-        if replay.get("failure_reason") and replay_status in {"FAILED", "REPLAY_FAILED", "PROVIDER_UNAVAILABLE"} and _value(candidate, "asset"):
+        if not review_blocked and replay.get("failure_reason") and replay_status in {"FAILED", "REPLAY_FAILED", "PROVIDER_UNAVAILABLE"} and _value(candidate, "asset"):
             lines.append(f"السبب: <code>{_text(replay.get('failure_reason'))}</code>")
         if replay_status in {"PARTIAL_WINDOW", "REPLAY_PARTIAL"} and _value(candidate, "asset"):
             lines.extend(_coverage_notice_lines(replay, replay_status))

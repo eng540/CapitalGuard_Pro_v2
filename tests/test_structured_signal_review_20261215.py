@@ -60,7 +60,7 @@ async def test_baseline_flattening_and_distinct_label_boundaries(db_session):
         replay_result={'replay_status':'BLOCKED','reason':'SEMANTIC_REVIEW_REQUIRED'})
     assert 'الدخول: أوامر متعددة' in card.text and 'الدخول: <code>8.1' not in card.text
     assert 'وقف الخسارة: إغلاق شمعة 1H تحت 7.2' in card.text
-    assert 'حقول ناقصة: سعر الوقف' in card.text and 'حقول تحتاج تصحيحًا:' in card.text
+    assert 'حقول ناقصة: سعر الوقف' not in card.text and 'حقول تحتاج تصحيحًا:' in card.text
     assert 'المحاكاة التاريخية مؤجلة' in card.text and 'نتيجة المحاكاة أدناه مؤقتة' not in card.text
 
 
@@ -167,7 +167,7 @@ async def test_semantic_review_edit_offer_and_owned_preview(failure):
     await tsh.text_signal_callback(foreign, ctx, session, NS(id=7))
     assert preview['market'] is None
     text = message.reply_html.await_args.args[0]
-    assert 'متعارضة' in text and 'إغلاق شمعة 1h' in text
+    assert 'تعذّر توثيق التعارض' in text and 'إغلاق شمعة 1h' in text
 
 
 @pytest.mark.asyncio

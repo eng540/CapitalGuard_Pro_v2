@@ -116,13 +116,15 @@ def render_result_card(model: Mapping[str, Any]) -> str:
         lines.append(f"الربح/الخسارة: غير محسومة (أوزان المستويات غير مذكورة في المصدر) · أول مستوى لُمس وحده: <code>{_n(model.get('value'), '%', True)}</code> · <code>{_n(model.get('r_value'), 'R', True)}</code>")
     elif availability in {"MEASURED", "PARTIAL_REALIZED_ONLY"}:
         # B: the result and its basis, second. The close reason is stated separately from the sign.
-        result_line = f"الربح/الخسارة: <code>{_n(model.get('value'), '%', True)}</code> · <code>{_n(model.get('r_value'), 'R', True)}</code>"
+        result_line = f"الربح/الخسارة: \u2066<code>{_n(model.get('value'), '%', True)}</code>\u2069 · \u2066<code>{_n(model.get('r_value'), 'R', True)}</code>\u2069"
         if model.get("r_partial"):
             result_line += " (الجزء المحقق فقط)"
         result_line += f"\nالأساس: {model['basis_ar']}"
         if model.get("close_reason_ar") and model["close_reason"] not in {"OPEN", "NOT_ENTERED"}:
             result_line += f" · {model['close_reason_ar']}"
         lines.append(result_line)
+        if model.get("denominator") == 1:
+            lines.append("المقام: توصية واحدة بنتيجة مقاسة")
         if model.get("residual_pct") not in (None, "0.00") and model.get("r_partial"):
             lines.append(f"المتبقي: <code>{model['residual_pct']}%</code> من المركز الأصلي (مفتوح، غير محسوم)")
         elif model.get("unallocated_pct") not in (None, "0.00"):
@@ -153,7 +155,7 @@ def render_result_card(model: Mapping[str, Any]) -> str:
             mark = f"✅ بعد {_dur(t.get('minutes_from_entry'))}" if t.get("hit") else "⏳ لم يُلمس"
             share = f" · الحصة {t['share_pct']}%" if t.get("share_pct") is not None else ""
             planned_tag = " (سعر مخطط)" if t.get("planned") else ""
-            lines.append(f"TP{t['n']} <code>{escape(str(t['level']))}</code> ({_n(t.get('planned_pct'), '%', True)} · {_n(t.get('planned_r'), 'R', True)}){share} {mark}{planned_tag}")
+            lines.append(f"الهدف {t['n']} \u2066TP{t['n']}\u2069 <code>{escape(str(t['level']))}</code> ({_n(t.get('planned_pct'), '%', True)} · {_n(t.get('planned_r'), 'R', True)}){share} {mark}{planned_tag}")
     if model.get("targets_renumbered"):
         lines.append("ℹ️ بعض الأهداف في المصدر بلا سعر أو مكررة؛ تُرقَّم الأهداف أعلاه بعد استبعادها")
     if model.get("candles_used"):

@@ -58,7 +58,7 @@ class PerformanceRepository:
         try:
             channel_conditions = () if watched_channel_id is None else (UserTrade.watched_channel_id == watched_channel_id,)
             window_conditions = () if closed_record_ids is None else (UserTrade.id.in_(closed_record_ids),)
-            cte = select(UserTrade.pnl_percentage, UserTrade.pnl_basis).where(
+            cte = select(UserTrade.pnl_percentage, UserTrade.pnl_basis, UserTrade.closed_at).where(
                 personal_performance_population(user_id), UserTrade.status == UserTradeStatusEnum.CLOSED,
                 UserTrade.activated_at.isnot(None), UserTrade.pnl_percentage.isnot(None), *channel_conditions, *window_conditions,
             ).cte("activated_closed_trades")
@@ -75,6 +75,11 @@ class PerformanceRepository:
                 func.sum(case((cte.c.pnl_basis == "WEIGHTED_EXITS", 1), else_=0)).label("weighted_trades"),
                 func.sum(case((cte.c.pnl_basis.is_(None), 1), else_=0)).label("legacy_trades"),
                 func.sum(case((cte.c.pnl_basis == "EXITS_INCOMPLETE", 1), else_=0)).label("incomplete_trades"),
+                func.sum(case((cte.c.pnl_basis == "WEIGHTED_EXITS", cte.c.pnl_percentage))).label("weighted_sum"),
+                func.sum(case((cte.c.pnl_basis.is_(None), cte.c.pnl_percentage))).label("legacy_sum"),
+                func.sum(case((cte.c.pnl_basis == "EXITS_INCOMPLETE", cte.c.pnl_percentage))).label("incomplete_sum"),
+                func.min(cte.c.closed_at).label("first_closed_at"), func.max(cte.c.closed_at).label("last_closed_at"),
+                func.count(cte.c.closed_at).label("dated_trades"),
             ).select_from(cte)
             result = self.session.execute(stmt).first()
             # PR A follow-up: closed-activated rows without a stored result are excluded from every

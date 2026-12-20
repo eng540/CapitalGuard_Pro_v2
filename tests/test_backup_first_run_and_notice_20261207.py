@@ -48,24 +48,61 @@ def test_failed_backup_notifies_admin_and_does_not_raise(monkeypatch, rec):
     assert len(rec["notice"]) == 1 and "فشلت" in rec["notice"][0]
 
 
-def test_first_wait_is_short_then_twelve_hours(monkeypatch):
-    monkeypatch.setattr(bs.settings, "TELEGRAM_BOT_TOKEN", "t", raising=False)
-    monkeypatch.setattr(bs.settings, "TELEGRAM_ADMIN_CHAT_ID", "1", raising=False)
-    sleeps, cycles = [], []
+def test_restarts_do_not_rearm_the_first_delay(monkeypatch, tmp_path):
+    from sqlalchemy import create_engine, insert
+    from sqlalchemy.orm import sessionmaker
+    from capitalguard.infrastructure.db.models import base
+    from capitalguard.infrastructure.db.models.backup_schedule import BackupSchedule
 
-    async def fake_sleep(sec):
-        sleeps.append(sec)
-        if len(sleeps) == 3:
-            raise asyncio.CancelledError
+    db = create_engine(f"sqlite:///{tmp_path / 'schedule.db'}")
+    BackupSchedule.__table__.create(db)
+    with db.begin() as conn:
+        conn.execute(insert(BackupSchedule).values(id=1, due_epoch=0))
+    monkeypatch.setattr(base, "SessionLocal", sessionmaker(db))
+    start = 1700000000
+    due = start + 30 * 60
+    assert bs._next_backup(start) == (due, None, None)
+    assert bs._next_backup(start + 123) == (due, None, None)
+    lease_until, token, _ = bs._next_backup(due)
+    assert token and lease_until == due + 30 * 60
+    assert bs._next_backup(due) == (lease_until, None, None)
+    assert bs._next_backup(due + 133) == (lease_until, None, None)
+    delivered = due + 135
+    assert bs._finish_backup(token, delivered, None) == delivered + 12 * 3600
+    assert bs._next_backup(delivered + 1) == (delivered + 12 * 3600, None, None)
 
-    async def fake_cycle(token, admin_id):
-        cycles.append(1)
 
-    monkeypatch.setattr(bs.asyncio, "sleep", fake_sleep)
-    monkeypatch.setattr(bs, "run_backup_cycle", fake_cycle)
-    with pytest.raises(asyncio.CancelledError):
-        asyncio.run(bs.auto_backup_loop())
-    assert sleeps == [30 * 60, 12 * 3600, 12 * 3600] and len(cycles) == 2
+@pytest.mark.parametrize("fail_second", [False, True])
+def test_multipart_backup_manifest_proves_exact_reassembly(tmp_path, monkeypatch, fail_second):
+    import hashlib
+    archive = tmp_path / "backup_pg_test.sql.gz"
+    data = b"0123456789abcdefghijk"
+    archive.write_bytes(data)
+    monkeypatch.setattr(bs, "MAX_TELEGRAM_SIZE", 8)
+    sent = []
+
+    class Client:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+        async def post(self, url, *, data, files):
+            from types import SimpleNamespace
+            assert data["chat_id"] == "1"
+            name, payload, _ = files["document"]
+            sent.append((name, payload))
+            return SimpleNamespace(status_code=503 if fail_second and len(sent) == 2 else 200,
+                                   json=lambda: {"ok": True, "result": {"message_id": len(sent)}})
+
+    monkeypatch.setattr(bs.httpx, "AsyncClient", lambda **_: Client())
+    ok = asyncio.run(bs.BackupService.send_backup_to_telegram(str(archive), "test", "1"))
+    assert ok is not fail_second
+    if fail_second:
+        assert len(sent) == 2 and all(".complete" not in name for name, _ in sent)
+    else:
+        assert len(sent) == 4
+        assert b"".join(blob for _, blob in sent[:3]) == data
+        assert all(len(blob) <= 8 for _, blob in sent[:3])
+        assert sent[-1][0].endswith(".complete.txt")
+        assert hashlib.sha256(data).hexdigest().encode() in sent[-1][1]
 
 
 def test_notice_failure_never_raises(monkeypatch):
@@ -104,6 +141,7 @@ def test_sent_line_uses_the_visible_logger(monkeypatch, caplog, tmp_path):
 
     class Resp:
         status_code = 200
+        def json(self): return {"ok": True, "result": {"message_id": 902}}
 
     class Client:
         async def __aenter__(self):

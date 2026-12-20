@@ -477,6 +477,8 @@ class HistoricalSignalService:
             and (signal.analyst_id is None or attribution.analyst_id == signal.analyst_id)
             for attribution in signal.attributions
         )
+        from .historical_signal_query_service import outside_own_system_publication
+
         eligible = (
             signal.analyst_id is not None
             and signal.trust_tier in self.RANKABLE_TRUST_TIERS
@@ -485,6 +487,8 @@ class HistoricalSignalService:
             and has_activation
             and has_terminal_outcome
             and verified_attribution
+            and session.scalar(select(HistoricalSignal.id).where(HistoricalSignal.id == signal.id,
+                                                                  outside_own_system_publication())) == signal.id
         )
         signal.eligible_for_ranking = eligible
         signal.status = "REPLAYED" if verified_events else signal.status

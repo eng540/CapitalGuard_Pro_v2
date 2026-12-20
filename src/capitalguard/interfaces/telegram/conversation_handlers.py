@@ -253,10 +253,10 @@ def _normalize_publication_queue_notice(text: Optional[str]) -> Optional[str]:
         return text
     return text.replace(
         "جاري النشر الآن في",
-        "📤 تم وضع التسليمات في Publication Outbox: ",
+        "📤 بانتظار تسليم التوصية إلى ",
     ).replace(
         "قناة...",
-        "قناة (QUEUED؛ لم يتأكد التسليم بعد).",
+        "قناة (لم يتأكد التسليم بعد).",
     )
 
 

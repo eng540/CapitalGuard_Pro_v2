@@ -151,7 +151,9 @@ class HistoricalSignalMaterializationService:
             from capitalguard.application.services.historical_structured_review import source_review
             receipt = session.get(HistoricalForwardReceipt, revision.receipt_id)
             routing = ((getattr(receipt, "metadata_json", None) or {}).get("ai_routing") or {})
-            if routing.get("mode") == "AI_FIRST" and source_review(routing, revision.raw_text or "")["issues"]:
+            from capitalguard.application.services.historical_ai_first_adapter import authoritative_receipt
+            if (not authoritative_receipt(receipt) and routing.get("mode") == "AI_FIRST"
+                    and source_review(routing, revision.raw_text or "")["issues"]):
                 raise HistoricalSignalMaterializationBlocked("MATERIALIZATION_BLOCKED:SEMANTIC_REVIEW_REQUIRED")
         st_record = single_truth_record(session, revision.receipt_id, HistoricalForwardReceipt)
         relative_basis = None

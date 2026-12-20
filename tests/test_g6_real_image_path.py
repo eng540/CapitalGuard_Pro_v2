@@ -173,13 +173,20 @@ async def test_historical_handler_helper_preserves_text_image_conflict(db_sessio
 
 
 @pytest.mark.asyncio
-async def test_historical_handler_defaults_market_for_direct_auto_without_market(db_session):
+async def test_historical_handler_defaults_market_for_direct_auto_without_market(db_session, monkeypatch):
+    from capitalguard.config import settings
+    monkeypatch.setattr(settings, "HISTORICAL_ASSUMED_MARKET_REPLAY_ENABLED", True)
     from types import SimpleNamespace
     from capitalguard.interfaces.telegram.historical_forwarding_handler import _materialize_historical_content
     _, receipt = make_reviewed_batch(db_session)
     receipt.raw_text = "#BTCUSDT LONG Entry 77000 SL 76000 TP 78000"
-    receipt.metadata_json = {"intake_mode": "DIRECT_AUTO"}
+    from capitalguard.application.services.historical_ai_routing_record import raw_text_sha256
+    receipt.metadata_json = {"intake_mode": "DIRECT_AUTO", "ai_routing": {
+        "mode": "AI_FIRST", "raw_text_sha256": raw_text_sha256(receipt.raw_text),
+        "final_reading": {"asset": "BTCUSDT", "side": "LONG", "entry": "77000", "stop_loss": "76000",
+                          "targets": [{"price": "78000"}]},
+    }}
     result = await _materialize_historical_content(db_session, SimpleNamespace(id=99), receipt)
-    assert result["status"] == "SUCCESS"
+    assert result["status"] == "SUCCESS" and result["reading_source"] == "ai"
     assert result["canonical"]["market"] == "FUTURES"
     assert result["market_resolution"] == {"value": "FUTURES", "source": "POLICY_DEFAULT"}

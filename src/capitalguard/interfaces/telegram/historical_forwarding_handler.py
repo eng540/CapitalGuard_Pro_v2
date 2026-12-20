@@ -244,6 +244,9 @@ def _receipt_review_reasons(session, receipt_id) -> list:
             return []
         receipt = session.get(HistoricalForwardReceipt, int(receipt_id))
         md = dict(getattr(receipt, "metadata_json", None) or {})
+        projection = md.get("semantic_projection") or {}
+        if projection.get("reading_source") in {"ai", "local_fallback"}:
+            return []  # the card renders the named validation facts of the selected reading; no shadow hints
         record = md.get("ai_routing")
         reasons = review_reasons_ar(record)
         if not reasons and isinstance(record, dict) and record.get("failure_class") in PROVIDER_FAILURE_CLASSES:
@@ -265,6 +268,9 @@ def _receipt_needs_review(session, receipt_id) -> bool:
             return False
         receipt = session.get(HistoricalForwardReceipt, int(receipt_id))
         md = dict(getattr(receipt, "metadata_json", None) or {})
+        projection = md.get("semantic_projection") or {}
+        if projection.get("reading_source") in {"ai", "local_fallback"}:
+            return projection.get("status") != "SUCCESS"
         if md.get("needs_review") is True:
             return True
         rec = md.get("ai_routing")
@@ -396,7 +402,9 @@ def _edit_offer_for_single_card(session, parsed_results, source_label, *, semant
     return {"reading": reading, "published_at": published, "channel": channel, "receipt_id": int(rid),
             "review_only": True, "missing_fields": projection.get("missing_fields") or [],
             "conflicting_fields": projection.get("conflicting_fields") or [],
-            "structured_review": projection.get("structured_review") or {}}
+            "structured_review": projection.get("structured_review") or {},
+            "field_evidence": projection.get("field_evidence") or {},
+            "market_resolution": projection.get("market_resolution") or {}}
 
 
 def _watch_offer_for_single_card(session, parsed_results, source_label, progression_item=None) -> dict | None:
@@ -956,7 +964,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                                 "reason": auto_progression.get("reason"),
                             }
                 semantic_review = _semantic_review_block(replay_result or {})
-                review_projection = (single_metadata.get("semantic_projection") or {}) if semantic_review else {}
+                review_projection = single_metadata.get("semantic_projection") or {}
                 summary_view = build_single_result_card(
                     single_data,
                     temporal_route=temporal_decision.get("route"),
@@ -965,7 +973,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                     internal_status=single_status,
                     substatus=(single_status if semantic_review else single_data.get("semantic_status")),
                     provenance={key: review_projection.get(key) for key in
-                                ("missing_fields", "conflicting_fields", "structured_review")},
+                                ("missing_fields", "conflicting_fields", "structured_review", "market_resolution", "field_evidence", "reading_source", "intake_scope", "intake_read_available")},
                     financial_outcome=single_data.get("financial_outcome"),
                     replay_result=replay_result,
                     allowed_actions=allowed_actions,
@@ -1146,6 +1154,9 @@ def _mark_market_assumption(parsed_data: dict, semantic_projection: dict) -> dic
     resolution = (semantic_projection or {}).get("market_resolution") or {}
     source = str(resolution.get("source") or "").upper()
     market = parsed_data.get("market")
+    if semantic_projection.get("reading_source") in {"ai", "local_fallback"}:
+        market = (semantic_projection.get("canonical") or {}).get("market")
+        parsed_data = {**parsed_data, "market": market}
     if source == "INFERRED_FROM_LEVERAGE":
         return {**parsed_data, "market": "FUTURES", "market_source": "INFERRED_LEVERAGE"}
     if source == "EXPLICIT" and resolution.get("note") == "SPOT_WITH_LEVERAGE":
@@ -1496,7 +1507,8 @@ async def direct_historical_forward_handler(
                     # Context for the existing historical reader, not a change to its verdict or a source grant.
                     reading_context["direct_historical_text"] = True
                 _call, _model_info = make_ai_first_call(make_http_ai_call(ai_url, db_user.id, ai_only=True, **reading_context))
-                decision, _unread = await route_text_ai_first_verified(NO_LOCAL, forwarded_input.raw_text, _call, **_study)
+                decision, _unread = await route_text_ai_first_verified(
+                    NO_LOCAL, forwarded_input.raw_text, _call, retain_missing_stop=bool(reading_context.get("direct_historical_text")), **_study)
                 diagnostic.read("text", decision.outcome, decision.failure_class)
                 _market_entry = None
                 _d = decision.data if isinstance(decision.data, dict) else {}
@@ -1540,6 +1552,27 @@ async def direct_historical_forward_handler(
                     live_rec["entry_legs"] = sorted(entry_leg_numbers(live_rec, forwarded_input.raw_text))
                     live_rec["needs_review"] = True
         diagnostic.read("text", decision.outcome, decision.failure_class)
+        if (decision.outcome == PROVIDER_FAILURE and not decision.stage and not decision.data
+                and decision.failure_class in PROVIDER_FAILURE_CLASSES | {"SINGLE_TRUTH_PENDING", "SINGLE_TRUTH_NOT_CONFIGURED",
+                                                                          "SINGLE_TRUTH_READER_DISABLED"}
+                and isinstance(details.get("origin"), MessageOriginChannel)
+                and details.get("source_chat_id") is not None and details.get("source_message_id") is not None
+                and not (forwarded_input.metadata or {}).get("media")):
+            # The only local extraction path here: no AI reading exists. A partial or contrary AI reading is not replaced.
+            try:
+                fallback = HistoricalParserService(ParsingService(ParsingRepository)).parse(forwarded_input.raw_text)
+            except Exception as exc:
+                log.warning("Historical local fallback unavailable error_type=%s", type(exc).__name__)
+            else:
+                if fallback.parse_status == "PARSED":
+                    from capitalguard.application.services.historical_ai_routing_record import raw_text_sha256
+                    from capitalguard.application.services.historical_ai_first_adapter import stated_market
+                    fallback_data = {**fallback.data, "market": stated_market(forwarded_input.raw_text)}
+                    reading = _json_safe_reading(fallback_data)
+                    provider_failure = decision.failure_class
+                    decision = RoutingDecision("LOCAL_FALLBACK", True, "PARSED", fallback.parser_path, fallback_data)
+                    live_rec = {"mode": "LOCAL_FALLBACK", "final_reading": reading,
+                                "raw_text_sha256": raw_text_sha256(forwarded_input.raw_text), "failure_class": provider_failure}
         if live_rec and not decision.stage and decision.failure_class == "SINGLE_TRUTH_REVIEW":
             # A suspect NOT_SIGNAL is a review notice, not a new recommendation. Nothing is staged, even with empty values.
             mark_retry_done(db_session)
@@ -2757,6 +2790,8 @@ async def _edit_press(query, context, db_session, db_user, batch_id: int) -> Non
         preview.update(review_only=True, review_actor=query.from_user.id, review_chat=query.message.chat_id,
                        review_structure=offer.get("structured_review") or {}, review_missing=offer.get("missing_fields") or [],
                        review_conflicts=offer.get("conflicting_fields") or [],
+                       review_field_evidence=offer.get("field_evidence") or {},
+                       review_market_resolution=offer.get("market_resolution") or {},
                        stop_close=(offer.get("reading") or {}).get("stop_close"))
     else:
         preview["edit_batch_id"] = batch_id
@@ -2838,10 +2873,10 @@ def _catalog_label(catalog: ChannelCatalog) -> str:
 @uow_transaction
 @require_active_user
 async def historical_channels_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
-    """Show the allow-listed channel codes and exact Telegram IDs used for matching."""
+    """Show readable channel titles without exposing internal routing identifiers."""
     if not update.message or not db_user:
         if update.message:
-            await update.message.reply_text("🚫 An active account is required to inspect historical sources.")
+            await update.message.reply_text("🚫 يلزم حساب نشط لعرض مصادر التدقيق التاريخي.")
         return
 
     catalogs = db_session.execute(
@@ -2854,21 +2889,19 @@ async def historical_channels_cmd(update: Update, context: ContextTypes.DEFAULT_
         .order_by(HistoricalShadowChannel.last_seen_at.desc(), HistoricalShadowChannel.id.desc())
     ).scalars().all()
     if not catalogs and not shadows:
-        await update.message.reply_text("📭 No canonical or shadow historical channels have been discovered yet.")
+        await update.message.reply_text("📭 لا توجد قنوات تدقيق تاريخي معروضة بعد.")
         return
 
-    lines = ["📚 Historical sources:"]
-    lines.extend(f"{index}. {_catalog_label(catalog)} | CANONICAL" for index, catalog in enumerate(catalogs, start=1))
-    offset = len(catalogs)
-    # A channel already listed as CANONICAL is not listed again as a shadow row (same Telegram id).
+    lines = ["📚 مصادر التدقيق التاريخي"]
+    lines.extend(f"{index}. {catalog.title or 'قناة بلا اسم'} | مصدر معتمد"
+                 for index, catalog in enumerate(catalogs, start=1))
     listed_ids = {catalog.telegram_channel_id for catalog in catalogs}
     shadows = [shadow for shadow in shadows if shadow.telegram_channel_id not in listed_ids]
-    lines.extend(
-        f"{offset + index}. {shadow.title or 'Untitled shadow'} | "
-        f"telegram_channel_id={shadow.telegram_channel_id} | {shadow.claim_status}"
-        for index, shadow in enumerate(shadows, start=1)
-    )
-    lines.append("\nThe direct path discovers new channels automatically; start/finish remains available for controlled review.")
+    statuses = {"UNCLAIMED": "مكتشفة، لم تُنسب بعد", "CLAIMED": "مكتشفة، أُسندت"}
+    lines.extend(f"{len(catalogs) + index}. {shadow.title or 'قناة بلا اسم'} | "
+                 f"{statuses.get(shadow.claim_status, 'مكتشفة، الحالة غير متاحة')}"
+                 for index, shadow in enumerate(shadows, start=1))
+    lines.append("\nأعد توجيه رسالة القناة الأصلية للتدقيق. وتبقى مراجعة الدفعات متاحة عند الحاجة.")
     await update.message.reply_text("\n".join(lines))
 
 

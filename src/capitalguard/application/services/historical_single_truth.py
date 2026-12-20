@@ -200,6 +200,9 @@ def single_truth_record(session: Any, receipt_id: Any, receipt_model: Any) -> Op
         rec = dict(getattr(receipt, "metadata_json", None) or {}).get("ai_routing")
         if isinstance(rec, dict) and rec.get("mode") == RECORD_MODE:
             return rec
+        from capitalguard.application.services.historical_ai_first_adapter import authoritative_receipt, authoritative_record
+        if isinstance(rec, dict) and authoritative_receipt(receipt) and rec.get("mode") in {"AI_FIRST", "SHADOW", "LOCAL_FALLBACK"}:
+            return authoritative_record(rec, getattr(receipt, "raw_text", None) or "")
         if not (isinstance(rec, dict) and rec.get("mode") in ("AI_FIRST", "SHADOW")):
             # Names only: says why no AI reading was available for this receipt.
             log.warning("AI reading not consumed: receipt_id=%s record=%s mode=%s", receipt_id,
@@ -270,5 +273,14 @@ def projection_from_record(record: dict, base: dict, default_market: Optional[st
     out.update({"status": status, "canonical": canonical, "field_evidence": evidence, "missing_fields": missing,
                 "unspecified_fields": [], "conflicting_fields": [], "market_resolution": resolution, "reading_source": "single_truth",
                 "reading_needs_review": bool(record.get("needs_review")), "reading_provisional": bool(record.get("provisional"))})
+    if record.get("authoritative_projection"):
+        structure = record.get("structured_review") or {}
+        conflicts = [field for _, field in (structure.get("issues") or []) if field not in {"text"}]
+        out.update({"reading_source": record["reading_source"], "structured_review": structure,
+                    "conflicting_fields": list(dict.fromkeys(conflicts))})
+        market_issues = {code for code, field in structure.get("issues") or [] if field == "market"}
+        if market_issues & {"MARKET_CONFLICT", "MARKET_NOT_CARRIED"}:
+            out["canonical"]["market"] = None
+            out["market_resolution"] = {"value": None, "source": "CONFLICT" if "MARKET_CONFLICT" in market_issues else "NOT_CARRIED"}
     out.pop("asset_source_issue", None)
     return out
