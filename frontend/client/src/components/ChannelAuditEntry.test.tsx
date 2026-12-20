@@ -310,3 +310,19 @@ describe("per-post claim evidence in the public audit result", () => {
     expect(list.queryByRole("listitem")).toBeNull();
   });
 });
+
+describe("stored profile with Telegram handle casing", () => {
+  const mixed = "https://t.me/CryptoBTCTestLab";
+  it("links both exact stored mixed-case post URLs without treating differently cased source_uri as an exact match", () => {
+    mock.publicStatus.mockReturnValue(response({ ...saved, link: mixed, items: [
+      { ...original, source_uri: `${mixed}/70` },
+      { ...claim, source_uri: `${mixed}/71`, claim_vs_replay: "ORIGINAL_REPLAY_TP1_HIT" },
+      { ...claim, message_id: "72", source_uri: "https://t.me/cryptobtctestlab/72", claim_vs_replay: "ORIGINAL_REPLAY_CLAIM_NOT_SUPPORTED" },
+    ] }));
+    render(<ChannelAuditEntry {...props} />);
+    const rows = within(screen.getByRole("region", { name: claimHeading })).getAllByRole("listitem").map(row => within(row));
+    expect(rows[1].queryByRole("link", { name: "منشور الادعاء 72" })).toBeNull();
+    expect(rows[0].getByRole("link", { name: "منشور الادعاء 71" }).getAttribute("href")).toBe(`${mixed}/71`);
+    expect(rows[0].getByRole("link", { name: "المنشور الأصلي 70" }).getAttribute("href")).toBe(`${mixed}/70`);
+  });
+});

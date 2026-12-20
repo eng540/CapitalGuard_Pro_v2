@@ -223,3 +223,27 @@ describe("Arabic refusal for an outdated analyst viewing scope", () => {
     expect(rejection).toMatchObject({ message: TELEGRAM_LAUNCH_REQUIRED });
   });
 });
+
+describe("public audit status profile casing", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it("preserves an exact mixed-case stored public profile and item links in the authenticated read", async () => {
+    const link = "https://t.me/CryptoBTCTestLab";
+    const audit = {
+      id: 91, link, kind: "PUBLIC_CHANNEL_PREVIEW", phase: "FINISHED", pages: 1, max_pages: 3, max_posts: 60, observed: 2,
+      observed_at: null, scope_start: null, scope_end: null, limit_reached: false, scope_complete: true,
+      window_hours: 24, min_sample: 30, min_coverage_percent: 80,
+      report: { observed: 2, denominator: 1, excluded: 1, non_auditable: 0, fully_replayed: 1, pending: 0,
+        coverage: { numerator: 1, denominator: 1 }, exclusion_reasons: { SUCCESS_CLAIM: 1 }, non_auditable_reasons: {}, sample_outcomes: null },
+      price_sources: [], items: [
+        { message_id: "70", state: "FULL_REPLAY", reason: "REPLAY_MEASURED", source_uri: `${link}/70` },
+        { message_id: "71", state: "EXCLUDED", reason: "SUCCESS_CLAIM", linked_message_id: "70", source_uri: `${link}/71`, claim_vs_replay: "ORIGINAL_REPLAY_TP1_HIT" },
+      ],
+    };
+    const upstream = vi.fn(async (_url: string, _init?: RequestInit) => Response.json({ audit }));
+    vi.stubGlobal("fetch", upstream);
+    const context = coreContext();
+    const caller = appRouter.createCaller({ ...context, user: { ...context.user!, openId: "telegram:123456", role: "analyst" } });
+    await expect(caller.capitalguard.channelAudit.publicStatus({ scopeKey: "fixture", auditId: 91 })).resolves.toEqual({ audit });
+    expect(String(upstream.mock.calls[0][0])).toBe("https://core.example/api/webapp/historical/channel-audit/public?actor_telegram_id=123456&audit_id=91");
+  });
+});

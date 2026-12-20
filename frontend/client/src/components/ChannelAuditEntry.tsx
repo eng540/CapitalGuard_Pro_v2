@@ -2,6 +2,7 @@ import React, { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { trpc } from "@/lib/trpc";
 import { channelAuditCopy as copy } from "@shared/arabic-user-copy.generated";
+import { PUBLIC_AUDIT_PROFILE_URL } from "@shared/public-audit-link";
 import { ChannelAuditLinkCheck } from "./ChannelAuditLinkCheck";
 import type { ForwardChannelAudit, PublicChannelAudit } from "../../../server/channel-audit";
 import type { CoreAnalystPublicationStatus } from "../../../server/core-adapter";
@@ -54,7 +55,6 @@ function Stamp({ value }: { value: string | null }) {
 
 type PublicAuditItem = NonNullable<PublicChannelAudit["items"]>[number];
 const postId = /^[1-9][0-9]{0,18}$/;
-const publicProfile = /^https:\/\/t\.me\/[a-z][a-z0-9_]{3,31}$/;
 const comparisonCopy = {
   heading: "مقارنة الادعاءات بالأصل",
   supported: "مدعوم",
@@ -88,7 +88,7 @@ function claimComparison(item: PublicAuditItem) {
 function AuditPostReference({ id, label, source, channel }: { id: string; label: string; source?: string; channel: string }) {
   const text = <>{label} <bdi>{id}</bdi></>;
   // Use only a recorded public link for this exact post and audited channel.
-  return publicProfile.test(channel) && source === `${channel}/${id}`
+  return PUBLIC_AUDIT_PROFILE_URL.test(channel) && source === `${channel}/${id}`
     ? <a href={source} className="text-cyan-100 underline underline-offset-2">{text}</a> : <span>{text}</span>;
 }
 
