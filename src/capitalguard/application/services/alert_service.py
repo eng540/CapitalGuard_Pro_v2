@@ -974,15 +974,16 @@ class AlertService:
     def _symbol_worker_finished(self, key: str, queue: asyncio.Queue, task: asyncio.Task) -> None:
         if self._stopping or self._symbol_workers.get(key) is not task:
             return  # shutdown or ordinary, already unregistered retirement
-        scope = self._scope_of_key(key)
         if task.cancelled():
-            if not queue.empty() or key in self._pending_resync_completion.get(scope, ()):
-                # Cancellation before the next dequeue is safe. A replacement owns
-                # the SAME FIFO and can acknowledge only the latest completion.
+            # No observation or local fence was lost. A replacement owns the
+            # SAME FIFO, whether or not the router has seen its completion yet.
+            if queue.empty():
+                self._unregister_symbol_worker(key)
+            else:
                 self._start_symbol_worker(key, queue)
         else:
             # An interrupted in-flight observation is not proof of recovery.
-            # A newer routed boundary cannot turn the failed task into a safe ack.
+            # A routed boundary cannot turn the failed task into a safe ack.
             self._on_critical_task_done(task)
 
     def _replay_snapshot_map(self) -> Dict[str, frozenset]:
@@ -1580,12 +1581,11 @@ class AlertService:
                     pending_live = None
             except asyncio.CancelledError:
                 log.debug("AlertService: worker cancelled for %s", key)
-                scope = self._scope_of_key(key)
-                if not self._stopping and key in self._pending_resync_completion.get(scope, ()):
-                    if waiting_without_fence:
-                        raise  # no observation removed and no local proof state to recover
-                    raise RuntimeError("RESYNC_WORKER_OBSERVATION_UNSETTLED") from None
-                break
+                if self._stopping:
+                    break
+                if waiting_without_fence:
+                    raise  # no observation removed and no local proof state to recover
+                raise RuntimeError("RESYNC_WORKER_OBSERVATION_UNSETTLED") from None
             except Exception as _e:
                 log.error("AlertService: unexpected error in worker for %s (%s)", key, type(_e).__name__)
                 if replaying or handoff:
@@ -1735,12 +1735,17 @@ class AlertService:
         async with self._workers_lock:
             if self._symbol_queues.get(key) is not queue or not queue.empty() or self.active_triggers.get(key):
                 return False
-            self._symbol_queues.pop(key)
-            self._symbol_workers.pop(key, None)
-            with self._diag_lock:
-                self._workers_cleaned += 1
-        log.debug("AlertService: worker cleaned up for %s", key)
+            self._unregister_symbol_worker(key)
         return True
+
+    def _unregister_symbol_worker(self, key: str) -> None:
+        # Registry writes have no suspension point; the worker and its done
+        # callback run on the same loop as the router.
+        self._symbol_queues.pop(key)
+        self._symbol_workers.pop(key, None)
+        with self._diag_lock:
+            self._workers_cleaned += 1
+        log.debug("AlertService: worker cleaned up for %s", key)
 
     # ─────────────────────────────────────────────────────────────────────────
     # Index builders — thread-safe
