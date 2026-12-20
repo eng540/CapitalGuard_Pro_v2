@@ -2,7 +2,13 @@
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from capitalguard.application.services.channel_audit_service import public_audit_status
+from capitalguard.application.services.channel_audit_scope import (
+    PublicChannelSource, current_scope_limits, legacy_scope_limits,
+)
+from capitalguard.application.services.channel_audit_public_reader import PublicChannelSnapshot
+from capitalguard.application.services.channel_audit_service import (
+    execute_public_audit, public_audit_status, reserve_public_audit,
+)
 from capitalguard.application.services.historical_signal_service import HistoricalSignalService
 from capitalguard.config import settings
 from capitalguard.domain.entities import UserType
@@ -15,10 +21,11 @@ PATH = "/api/webapp/historical/channel-audit/public/history"
 PAGE = 20
 
 
-def _batch(session, actor, *, source="PUBLIC_CHANNEL_PREVIEW", phase="FINISHED", observed_at=AT.isoformat()):
+def _batch(session, actor, *, source="PUBLIC_CHANNEL_PREVIEW", phase="FINISHED", observed_at=AT.isoformat(), limits=None):
     return HistoricalSignalService().create_import_batch(session, source_kind=source, manifest=[], requested_by_user_id=actor,
         metadata={"channel_audit": {"link": SOURCE.canonical_url, "phase": phase, "observed_at": observed_at,
-                                   "scope_complete": phase == "FINISHED", "raw_text": "never returned"}})
+                                   "scope_complete": phase == "FINISHED", "raw_text": "never returned",
+                                   **(limits or {})}})
 
 
 def _client(isolated, monkeypatch):
@@ -98,3 +105,106 @@ def test_route_preserves_service_feature_and_workspace_gates(isolated, monkeypat
     monkeypatch.setattr(settings, "WEB_PERSONAL_READS_ENABLED", True)
     monkeypatch.setenv("CHANNEL_AUDIT_ENABLED", "0")
     assert client.get(PATH, params={"actor_telegram_id": 111}).status_code == 503
+
+
+def test_old_receipt_without_recorded_limits_reports_unknown_not_current_limits(isolated):
+    with isolated() as session:
+        old = _batch(session, 1)  # created under the former window, no limits saved
+        status = public_audit_status(session, actor_id=1, audit_id=old.id)
+    assert status["max_posts"] is None and status["max_pages"] is None
+    assert status["read_budget_seconds"] is None
+    assert (status["max_posts"], status["max_pages"]) != (200, 10)
+
+
+def test_receipt_displays_the_limits_recorded_at_its_creation(isolated):
+    with isolated() as session:
+        recorded = _batch(session, 1, limits={"max_posts": 60, "max_pages": 3, "read_budget_seconds": 12})
+        status = public_audit_status(session, actor_id=1, audit_id=recorded.id)
+    assert (status["max_posts"], status["max_pages"], status["read_budget_seconds"]) == (60, 3, 12)
+
+
+def test_explicitly_confirmed_limits_are_reserved_and_executed(isolated):
+    import asyncio
+    from datetime import datetime, timezone
+    seen = {}
+    def read_source(source, *, on_progress=None, limits=None):
+        seen["limits"] = limits
+        return PublicChannelSnapshot(source, datetime.now(timezone.utc), (), 0, False, "SOURCE_NO_VISIBLE_POSTS")
+    with isolated() as session:
+        batch = reserve_public_audit(session, actor_id=1,
+                                     source=PublicChannelSource.from_input(SOURCE.canonical_url),
+                                     agreed_limits=current_scope_limits())
+        batch_id = batch.id
+        status = public_audit_status(session, actor_id=1, audit_id=batch_id)
+    assert current_scope_limits() == {"max_posts": 200, "max_pages": 10, "read_budget_seconds": 45}
+    assert (status["max_posts"], status["max_pages"], status["read_budget_seconds"]) == (200, 10, 45)
+    assert status["scope_limits_source"] == "CONFIRMED"
+    asyncio.run(execute_public_audit(batch_id, sessions=isolated, read_source=read_source))
+    assert seen["limits"] == current_scope_limits()
+
+
+def test_link_only_reservation_is_capped_at_the_legacy_window(isolated):
+    import asyncio
+    from datetime import datetime, timezone
+    seen = {}
+    def read_source(source, *, on_progress=None, limits=None):
+        seen["limits"] = limits
+        return PublicChannelSnapshot(source, datetime.now(timezone.utc), (), 0, False, "SOURCE_NO_VISIBLE_POSTS")
+    with isolated() as session:
+        # An older Web build sends the link alone; it promised only 60/3/12.
+        batch = reserve_public_audit(session, actor_id=1,
+                                     source=PublicChannelSource.from_input(SOURCE.canonical_url))
+        batch_id = batch.id
+        status = public_audit_status(session, actor_id=1, audit_id=batch_id)
+    assert (status["max_posts"], status["max_pages"], status["read_budget_seconds"]) == (60, 3, 12)
+    assert status["scope_limits_source"] == "LEGACY_LINK_ONLY"
+    asyncio.run(execute_public_audit(batch_id, sessions=isolated, read_source=read_source))
+    assert seen["limits"] == legacy_scope_limits()
+
+
+def test_undeclared_confirmed_scope_is_refused_before_reservation(isolated):
+    import pytest
+    with isolated() as session, pytest.raises(ValueError):
+        reserve_public_audit(session, actor_id=1,
+                             source=PublicChannelSource.from_input(SOURCE.canonical_url),
+                             agreed_limits={"max_posts": 500, "max_pages": 25,
+                                            "read_budget_seconds": 90})
+
+
+def test_execution_runs_under_reservation_limits_not_newer_ones(isolated):
+    import asyncio
+    from datetime import datetime, timezone
+    promised = {"max_posts": 60, "max_pages": 3, "read_budget_seconds": 12}
+    seen = {}
+    def read_source(source, *, on_progress=None, limits=None):
+        seen["limits"] = limits
+        return PublicChannelSnapshot(source, datetime.now(timezone.utc), (), 0, False, "SOURCE_NO_VISIBLE_POSTS")
+    with isolated() as session:
+        batch = _batch(session, 1, phase="QUEUED", limits=promised)
+        batch_id = batch.id
+    asyncio.run(execute_public_audit(batch_id, sessions=isolated, read_source=read_source))
+    assert seen["limits"] == promised  # the original promise, not today's 200/10/45
+    with isolated() as session:
+        status = public_audit_status(session, actor_id=1, audit_id=batch_id)
+    assert (status["max_posts"], status["max_pages"], status["read_budget_seconds"]) == (60, 3, 12)
+
+
+def test_queued_reservation_without_recorded_limits_executes_at_legacy_cap(isolated):
+    import asyncio
+    from datetime import datetime, timezone
+    seen = {}
+    def read_source(source, *, on_progress=None, limits=None):
+        seen["limits"] = limits
+        return PublicChannelSnapshot(source, datetime.now(timezone.utc), (), 0, False, "SOURCE_NO_VISIBLE_POSTS")
+    with isolated() as session:
+        batch = _batch(session, 1, phase="QUEUED")  # reserved before limits were recorded
+        batch_id = batch.id
+    asyncio.run(execute_public_audit(batch_id, sessions=isolated, read_source=read_source))
+    # Capped at the window it was promised; the 61st post is never read and
+    # the receipt basis announces the limits that actually executed.
+    assert seen["limits"] == legacy_scope_limits() == {"max_posts": 60, "max_pages": 3,
+                                                       "read_budget_seconds": 12}
+    with isolated() as session:
+        status = public_audit_status(session, actor_id=1, audit_id=batch_id)
+    assert (status["max_posts"], status["max_pages"], status["read_budget_seconds"]) == (60, 3, 12)
+    assert status["scope_limits_source"] == "LEGACY_UNRECORDED_RESERVATION"

@@ -5,7 +5,10 @@ import httpx
 import pytest
 
 from capitalguard.application.services.channel_audit_public_reader import read_public_channel
-from capitalguard.application.services.channel_audit_scope import PublicChannelSource
+from capitalguard.application.services.channel_audit_scope import (
+    MAX_PUBLIC_PAGES, MAX_PUBLIC_POSTS, PUBLIC_READ_BUDGET_SECONDS, PublicChannelSource,
+    legacy_scope_limits,
+)
 
 
 SOURCE = PublicChannelSource.from_input("https://t.me/arabic_example")
@@ -67,8 +70,8 @@ def test_declared_page_and_post_boundaries_are_never_exceeded():
         return page([post(i) for i in range(before - 20, before)], before=before - 20)
 
     result = read_public_channel(SOURCE, transport=httpx.MockTransport(fetch))
-    assert seen == [1000, 980, 960]
-    assert result.limit_reached and result.scope_complete and len(result.posts) == 60
+    assert seen == [1000 - 20 * page for page in range(MAX_PUBLIC_PAGES)]
+    assert result.limit_reached and result.scope_complete and len(result.posts) == MAX_PUBLIC_POSTS
 
 
 @pytest.mark.parametrize("later, failure", [
@@ -136,18 +139,19 @@ def test_page_timeout_uses_at_most_remaining_budget_without_retry(monkeypatch):
     monkeypatch.setattr(reader, "monotonic", lambda: clock[0])
     seen = []
 
+    budget = PUBLIC_READ_BUDGET_SECONDS  # derived from the single reference, never assumed
     def fetch(request):
         seen.append((request.url.params.get("before"), request.extensions["timeout"]["read"]))
         if len(seen) == 1:
-            clock[0] += 5  # A valid but slow response should not spend the whole budget or retry.
+            clock[0] += budget - 9  # Slow pages leave exactly 9s of the declared budget.
             return page([post(100)], before=100)
         if len(seen) == 2:
-            clock[0] += 4
+            clock[0] += 6
             return page([post(99)], before=99)
         raise httpx.ReadTimeout("test-only")
 
     result = read_public_channel(SOURCE, transport=httpx.MockTransport(fetch))
-    assert seen == [(None, 6.0), ("100", 6.0), ("99", 3.0)]
+    assert seen == [(None, 6.0), ("100", 6.0), ("99", float(budget - (budget - 9) - 6))]
     assert result.failure == "SOURCE_TIMEOUT" and not result.scope_complete
     assert result.pages_read == 2 and [p.message_id for p in result.posts] == [100, 99]
 
@@ -176,3 +180,28 @@ def test_failed_first_page_is_not_a_sample_and_is_not_retried(response, reason, 
 def test_no_network_on_directly_constructed_bad_handle():
     with pytest.raises(ValueError, match="public channel"):
         read_public_channel(PublicChannelSource("bad/foo"), transport=httpx.MockTransport(lambda _: pytest.fail("unexpected request")))
+
+
+def test_reserved_limits_bound_the_read_not_current_constants():
+    seen = []
+    def fetch(request):
+        seen.append(request.url.params.get("before"))
+        return page([post(i) for i in range(100, 80, -1)], before=81)
+    result = read_public_channel(SOURCE, transport=httpx.MockTransport(fetch),
+                                 limits={"max_posts": 2, "max_pages": 1, "read_budget_seconds": 5})
+    assert seen == [None] and len(result.posts) == 2 and result.limit_reached
+
+
+def test_legacy_limits_never_reach_the_sixty_first_post():
+    seen = []
+
+    def fetch(request):
+        before = int(request.url.params.get("before", "1000"))
+        seen.append(before)
+        return page([post(i) for i in range(before - 20, before)], before=before - 20)
+
+    result = read_public_channel(SOURCE, transport=httpx.MockTransport(fetch),
+                                 limits=legacy_scope_limits())
+    assert len(seen) == 3 and result.pages_read == 3
+    assert len(result.posts) == 60 and result.limit_reached
+    assert min(row.message_id for row in result.posts) == 940  # 61st post (939) unread

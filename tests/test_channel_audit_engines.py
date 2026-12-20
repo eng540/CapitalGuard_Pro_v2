@@ -78,7 +78,7 @@ async def test_existing_importer_ai_gate_materialization_and_g6_are_used_with_pr
         with pytest.raises(audit.ChannelAuditBusy):
             audit.reserve_public_audit(session, actor_id=1, source=SOURCE)
 
-    def snapshot(source, *, on_progress):
+    def snapshot(source, *, on_progress, limits=None):
         on_progress(1, 4)
         with isolated() as session:
             current = audit.public_audit_status(session, actor_id=1, audit_id=key)
@@ -145,7 +145,7 @@ async def test_partial_source_and_unavailable_ai_leave_observed_posts_in_denomin
     with isolated() as session:
         key = audit.reserve_public_audit(session, actor_id=1, source=SOURCE).id
 
-    def snapshot(source, *, on_progress):
+    def snapshot(source, *, on_progress, limits=None):
         return PublicChannelSnapshot(source, datetime.now(timezone.utc), (PublicPostSnapshot(19, AT, RAW, False, False),),
                                      1, False, "SOURCE_RATE_LIMITED")
 
@@ -168,7 +168,7 @@ async def test_zero_observed_is_terminal_with_reason_and_never_runs_extraction(i
     with isolated() as session:
         key = audit.reserve_public_audit(session, actor_id=1, source=SOURCE).id
 
-    def read_empty(source, *, on_progress):
+    def read_empty(source, *, on_progress, limits=None):
         return PublicChannelSnapshot(source, datetime.now(timezone.utc), (), 0, False, failure)
 
     async def must_not_extract(*_args):
@@ -202,7 +202,7 @@ async def test_two_worker_slots_stay_reserved_after_twenty_minutes_until_work_fi
     clock = [datetime.now(timezone.utc)]
     monkeypatch.setattr(audit, "_now", lambda: clock[0])
 
-    def snapshot(source, *, on_progress):
+    def snapshot(source, *, on_progress, limits=None):
         return PublicChannelSnapshot(source, clock[0], (PublicPostSnapshot(21, AT, RAW, False, False),), 1, False)
 
     async def extractor(_text, actor):
@@ -384,7 +384,7 @@ async def test_explicit_percent_source_reaches_existing_replay_gate(isolated, mo
 
     monkeypatch.setattr(audit.HistoricalEvidenceIngestionService, "ingest_public_audit_receipt", observe_ingestion)
 
-    def snapshot(source, *, on_progress):
+    def snapshot(source, *, on_progress, limits=None):
         prefix = (PublicPostSnapshot(32, AT, first_plain, False, False),) if reader_mode == "disabled_on_previous_post" else ()
         return PublicChannelSnapshot(source, datetime.now(timezone.utc),
                                      (*prefix, PublicPostSnapshot(31, AT, text, False, False)), 1, True)
@@ -614,7 +614,7 @@ async def test_claim_comparison_survives_save_and_reread(isolated):
     with isolated() as session:
         key = audit.reserve_public_audit(session, actor_id=1, source=SOURCE).id
 
-    def snapshot(source, *, on_progress):
+    def snapshot(source, *, on_progress, limits=None):
         return PublicChannelSnapshot(source, datetime.now(timezone.utc), (
             PublicPostSnapshot(14, AT, RAW, False, False),
             PublicPostSnapshot(15, AT + timedelta(hours=2), "TP1 hit", False, False,
@@ -638,7 +638,7 @@ async def test_proven_profit_claim_rows_survive_ownership_history_without_invent
     from types import SimpleNamespace
     with isolated() as session:
         key = audit.reserve_public_audit(session, actor_id=1, source=SOURCE).id
-    def snapshot(source, *, on_progress):
+    def snapshot(source, *, on_progress, limits=None):
         later = AT + timedelta(hours=2)
         return PublicChannelSnapshot(source, datetime.now(timezone.utc), (
             PublicPostSnapshot(14, AT, RAW, False, False),
@@ -734,7 +734,7 @@ async def test_public_profit_note_does_not_exclude_a_complete_new_recommendation
     mixed = 'تم تحقيق ربح في الصفقة السابقة\n' + RAW
     with isolated() as session:
         key = audit.reserve_public_audit(session, actor_id=1, source=SOURCE).id
-    def snapshot(source, *, on_progress):
+    def snapshot(source, *, on_progress, limits=None):
         return PublicChannelSnapshot(source, datetime.now(timezone.utc), (
             PublicPostSnapshot(1, AT, mixed, False, False),
         ), 1, True)
@@ -765,7 +765,7 @@ async def test_same_minute_touch_is_unresolved_after_saved_read(isolated, claim_
     with isolated() as session:
         key = audit.reserve_public_audit(session, actor_id=1, source=SOURCE).id
 
-    def snapshot(source, *, on_progress):
+    def snapshot(source, *, on_progress, limits=None):
         return PublicChannelSnapshot(source, datetime.now(timezone.utc), (
             PublicPostSnapshot(1, AT, RAW, False, False),
             PublicPostSnapshot(2, AT + timedelta(hours=2), claim_text, False, False, reply_to_message_id=1),
@@ -981,7 +981,7 @@ async def test_duplicate_success_claim_remains_visible_without_a_second_proven_h
     with isolated() as session:
         key = audit.reserve_public_audit(session, actor_id=1, source=SOURCE).id
 
-    def snapshot(source, *, on_progress):
+    def snapshot(source, *, on_progress, limits=None):
         return PublicChannelSnapshot(source, datetime.now(timezone.utc), (
             PublicPostSnapshot(1, AT, RAW, False, False),
             PublicPostSnapshot(2, AT + timedelta(hours=2), "TP1 hit", False, False, reply_to_message_id=1),
@@ -1019,7 +1019,7 @@ async def test_reader_contract_failure_is_saved_per_post_and_does_not_stop_next_
     )
     calls = []
 
-    def snapshot(source, *, on_progress):
+    def snapshot(source, *, on_progress, limits=None):
         return PublicChannelSnapshot(source, datetime.now(timezone.utc), posts, 1, True)
 
     async def extractor(body, _actor):
@@ -1056,7 +1056,7 @@ async def test_explicit_reader_stop_marks_which_subsequent_posts_never_reached_i
     with isolated() as session:
         key = audit.reserve_public_audit(session, actor_id=1, source=SOURCE).id
 
-    def snapshot(source, *, on_progress):
+    def snapshot(source, *, on_progress, limits=None):
         return PublicChannelSnapshot(source, datetime.now(timezone.utc), (
             PublicPostSnapshot(33, AT, "#AAA", False, False),
             PublicPostSnapshot(32, AT, "#BBB", False, False),

@@ -29,7 +29,7 @@ from tests.test_q10_descriptive_divergence_20261215 import _eligible_signal
 
 @pytest_asyncio.fixture
 async def actual_preview(isolated):
-    def source_channel(source, *, on_progress):
+    def source_channel(source, *, on_progress, limits=None):
         return PublicChannelSnapshot(source, datetime.now(timezone.utc), (PublicPostSnapshot(15, AT, RAW, False, False),), 1, False)
 
     async def run():

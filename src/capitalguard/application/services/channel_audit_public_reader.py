@@ -13,12 +13,11 @@ import httpx
 
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
-from .channel_audit_scope import MAX_PUBLIC_PAGES, MAX_PUBLIC_POSTS, PublicChannelSource
+from .channel_audit_scope import MAX_PUBLIC_PAGES, MAX_PUBLIC_POSTS, PUBLIC_READ_BUDGET_SECONDS, PublicChannelSource
 
 _LOG = logging.getLogger(__name__)
 _MAX_PAGE_BYTES = 2_000_000
 _MAX_TEXT = 20_000
-_PUBLIC_READ_BUDGET_SECONDS = 12
 _PUBLIC_PAGE_TIMEOUT_SECONDS = 6
 _ID = re.compile(r"[1-9][0-9]{0,18}", re.ASCII)
 _VOID = frozenset("area base br col embed hr img input link meta param source track wbr".split())
@@ -224,20 +223,31 @@ def _load_page(client: httpx.Client, handle: str, before: int | None, deadline: 
 
 def read_public_channel(
     source: PublicChannelSource, *, on_progress: Callable[[int, int], None] | None = None,
-    transport: httpx.BaseTransport | None = None,
+    transport: httpx.BaseTransport | None = None, limits: dict | None = None,
 ) -> PublicChannelSnapshot:
     # Revalidate even when this service is called with a directly constructed object.
     source = PublicChannelSource.from_input(source.canonical_url)
+    # A reserved receipt runs under the limits it was promised at reservation,
+    # even if the declared window changed before reading started. Only a
+    # direct call without a reservation uses the current declared window.
+    if limits is None:
+        limits = {"max_posts": MAX_PUBLIC_POSTS, "max_pages": MAX_PUBLIC_PAGES,
+                  "read_budget_seconds": PUBLIC_READ_BUDGET_SECONDS}
+    max_posts, max_pages = limits["max_posts"], limits["max_pages"]
+    read_budget = limits["read_budget_seconds"]
+    if not all(isinstance(v, int) and not isinstance(v, bool) and v > 0
+               for v in (max_posts, max_pages, read_budget)):
+        raise ValueError("Public audit scope limits must be positive integers")
     observed: dict[int, PublicPostSnapshot] = {}
     before = None
     failure = None
     limit_reached = False
     pages = 0
     read_at = datetime.now(timezone.utc)
-    deadline = monotonic() + _PUBLIC_READ_BUDGET_SECONDS
+    deadline = monotonic() + read_budget
     with httpx.Client(transport=transport, follow_redirects=False, trust_env=False,
                       headers={"Accept-Language": "en", "Accept-Encoding": "identity"}) as client:
-        for _ in range(MAX_PUBLIC_PAGES):
+        for _ in range(max_pages):
             try:
                 if monotonic() >= deadline:
                     raise _ReadFailure("SOURCE_TIMEOUT")
@@ -258,7 +268,7 @@ def read_public_channel(
                 if not ids:
                     raise _ReadFailure("SOURCE_NO_VISIBLE_POSTS")
                 for message_id in ids:
-                    if len(observed) >= MAX_PUBLIC_POSTS:
+                    if len(observed) >= max_posts:
                         break
                     post = parser.posts[message_id]
                     observed[message_id] = post if not post.published_at or post.published_at <= read_at else PublicPostSnapshot(
@@ -269,7 +279,7 @@ def read_public_channel(
                 if on_progress:
                     on_progress(pages, len(observed))
                 before = parser.before
-                limit_reached = len(observed) >= MAX_PUBLIC_POSTS or (before is not None and pages == MAX_PUBLIC_PAGES)
+                limit_reached = len(observed) >= max_posts or (before is not None and pages == max_pages)
                 if limit_reached or before is None:
                     break
             except httpx.TimeoutException:

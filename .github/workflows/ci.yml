@@ -50,6 +50,9 @@ jobs:
       - name: Verify single Alembic head
         run: PYTHONPATH=src python scripts/verify_alembic_single_head.py
 
+      - name: Channel audit limits mirror matches its single reference
+        run: python scripts/generate_channel_audit_limits.py --check
+
       - name: G6 and Core tests
         run: pytest -q
 

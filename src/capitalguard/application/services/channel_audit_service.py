@@ -20,9 +20,11 @@ from capitalguard.infrastructure.db.uow import independent_write_session
 
 from .channel_audit_public_reader import PublicChannelSnapshot, read_public_channel
 from .channel_audit_scope import (
-    AuditItemState, MAX_PUBLIC_PAGES, MAX_PUBLIC_POSTS, MIN_FULL_REPLAYS, MIN_REPLAY_COVERAGE_PERCENT,
+    AuditItemState, MIN_FULL_REPLAYS, MIN_REPLAY_COVERAGE_PERCENT,
     PUBLIC_PREVIEW_POLICY, PUBLIC_PREVIEW_SOURCE,
-    PublicChannelSource, channel_audit_enabled, summarize_audit_sample,
+    SCOPE_LIMITS_CONFIRMED, SCOPE_LIMITS_LEGACY_LINK_ONLY, SCOPE_LIMITS_SOURCES,
+    PublicChannelSource, channel_audit_enabled, execution_scope_limits, legacy_scope_limits,
+    recorded_scope_limits, resolve_confirmed_scope_limits, summarize_audit_sample,
 )
 from .historical_ai_routing import AI_PARSED, NON_SIGNAL, NO_LOCAL, PROVIDER_FAILURE, make_http_ai_call
 from .historical_ai_shadow import gate_ai_decision, live_record, make_ai_first_call, read_verified_historical_text
@@ -214,7 +216,15 @@ def reconcile_stopped_public_audit(session, *, batch_id: int, token: str,
     return {"batch_id": batch_id, "previous_phase": plan["phase"], "phase": "INTERRUPTED", "retains_slot": False}
 
 
-def reserve_public_audit(session, *, actor_id: int, source: PublicChannelSource):
+def reserve_public_audit(session, *, actor_id: int, source: PublicChannelSource, agreed_limits=None):
+    # Consent travels with the request: explicit limits are the window the
+    # user was shown and confirmed. A link-only request (an older Web build
+    # during a mixed-version rollout) confirmed only the legacy declared
+    # window, so it is reserved under that ceiling, never today's wider one.
+    if agreed_limits is None:
+        limits, limits_source = legacy_scope_limits(), SCOPE_LIMITS_LEGACY_LINK_ONLY
+    else:
+        limits, limits_source = resolve_confirmed_scope_limits(agreed_limits), SCOPE_LIMITS_CONFIRMED
     now = _now()
     if session.get_bind().dialect.name == "postgresql":
         _lock_public_audit_capacity(session)
@@ -237,6 +247,9 @@ def reserve_public_audit(session, *, actor_id: int, source: PublicChannelSource)
         metadata={"channel_audit": {
             "phase": "QUEUED", "link": source.canonical_url, "observed_at": None, "pages": 0,
             "observed": 0, "scope_start": None, "scope_end": None, "limit_reached": False, "scope_complete": False,
+            # The receipt owns the agreed limits and where they came from;
+            # reopening it after a later window change must not rewrite them.
+            **limits, "scope_limits_source": limits_source,
         }},
     )
 
@@ -304,7 +317,12 @@ def public_audit_status(session, *, actor_id: int, audit_id: int | None = None):
     return {"id": batch.id, "link": meta.get("link"), "kind": PUBLIC_PREVIEW_SOURCE,
             "phase": phase, "failure": meta.get("failure"), "age_seconds": age_seconds,
             "age_warning": phase in _ACTIVE and age_seconds >= _JOB_TIME_BUDGET.total_seconds(),
-            "pages": meta.get("pages", 0), "max_pages": MAX_PUBLIC_PAGES, "max_posts": MAX_PUBLIC_POSTS,
+            "pages": meta.get("pages", 0),
+            # Recorded/executed receipt limits only; None (unknown) for a
+            # finished receipt that predates recording, never today's window.
+            **recorded_scope_limits(meta),
+            "scope_limits_source": (meta.get("scope_limits_source")
+                                    if meta.get("scope_limits_source") in SCOPE_LIMITS_SOURCES else None),
             "observed": meta.get("observed", 0), "observed_at": meta.get("observed_at"),
             "scope_start": meta.get("scope_start"), "scope_end": meta.get("scope_end"),
             "limit_reached": bool(meta.get("limit_reached")), "scope_complete": bool(meta.get("scope_complete")),
@@ -751,8 +769,16 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
             source = PublicChannelSource.from_input(_meta(batch)["link"])
             actor_id = batch.requested_by_user_id
             deadline = _utc(batch.created_at) + _JOB_TIME_BUDGET
-            _set_meta(batch, phase="READING")
-        snapshot: PublicChannelSnapshot = await asyncio.to_thread(read_source, source, on_progress=progress)
+            # The reservation is the promise: execute under its recorded
+            # limits, never overwrite them with newer ones at read start. A
+            # queued reservation without recorded limits predates recording
+            # and was promised only the legacy declared window, so it is
+            # capped there; stamping the executed limits and their source
+            # makes the denominator basis announce what actually ran.
+            limits, limits_source = execution_scope_limits(_meta(batch))
+            _set_meta(batch, phase="READING", **limits, scope_limits_source=limits_source)
+        snapshot: PublicChannelSnapshot = await asyncio.to_thread(
+            read_source, source, on_progress=progress, limits=limits)
         with sessions() as session:
             batch = _audit_batch(session, batch_id)
             if snapshot.source != source:

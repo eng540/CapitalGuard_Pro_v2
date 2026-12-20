@@ -229,7 +229,7 @@ describe("public audit status profile casing", () => {
   it("preserves an exact mixed-case stored public profile and item links in the authenticated read", async () => {
     const link = "https://t.me/CryptoBTCTestLab";
     const audit = {
-      id: 91, link, kind: "PUBLIC_CHANNEL_PREVIEW", phase: "FINISHED", pages: 1, max_pages: 3, max_posts: 60, observed: 2,
+      id: 91, link, kind: "PUBLIC_CHANNEL_PREVIEW", phase: "FINISHED", pages: 1, max_pages: 3, max_posts: 60, read_budget_seconds: 12, observed: 2,
       observed_at: null, scope_start: null, scope_end: null, limit_reached: false, scope_complete: true,
       window_hours: 24, min_sample: 30, min_coverage_percent: 80,
       report: { observed: 2, denominator: 1, excluded: 1, non_auditable: 0, fully_replayed: 1, pending: 0,
@@ -245,6 +245,25 @@ describe("public audit status profile casing", () => {
     const caller = appRouter.createCaller({ ...context, user: { ...context.user!, openId: "telegram:123456", role: "analyst" } });
     await expect(caller.capitalguard.channelAudit.publicStatus({ scopeKey: "fixture", auditId: 91 })).resolves.toEqual({ audit });
     expect(String(upstream.mock.calls[0][0])).toBe("https://core.example/api/webapp/historical/channel-audit/public?actor_telegram_id=123456&audit_id=91");
+  });
+});
+
+describe("public audit recorded scope limits contract", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it("passes unknown (null) limits of an old receipt through unchanged", async () => {
+    const audit = {
+      id: 91, link: "https://t.me/CryptoBTCTestLab", kind: "PUBLIC_CHANNEL_PREVIEW", phase: "FINISHED",
+      pages: 3, max_pages: null, max_posts: null, read_budget_seconds: null, observed: 60,
+      observed_at: null, scope_start: null, scope_end: null, limit_reached: true, scope_complete: true,
+      window_hours: 24, min_sample: 30, min_coverage_percent: 80,
+      report: { observed: 60, denominator: 49, excluded: 11, non_auditable: 49, fully_replayed: 0, pending: 0,
+        coverage: { numerator: 0, denominator: 49 }, exclusion_reasons: {}, non_auditable_reasons: {}, sample_outcomes: null },
+      price_sources: [], items: [],
+    };
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ audit })));
+    const context = coreContext();
+    const caller = appRouter.createCaller({ ...context, user: { ...context.user!, openId: "telegram:123456", role: "analyst" } });
+    await expect(caller.capitalguard.channelAudit.publicStatus({ scopeKey: "fixture", auditId: 91 })).resolves.toEqual({ audit });
   });
 });
 
@@ -289,7 +308,7 @@ describe("saved audit item evidence contract", () => {
   const fullItem = { message_id: "70", state: "NON_AUDITABLE", reason: "REPLAY_NOT_FULLY_RESOLVED", asset: "BTCUSDT", side: "LONG",
     entry_zone: { first: "100", middle: "102", last: "104" }, market_coverage: { status: "GAPPED", ratio: 0.25, start: timestamp, end: null } };
   const audit = {
-    id: 91, link: "https://t.me/CryptoBTCTestLab", kind: "PUBLIC_CHANNEL_PREVIEW", phase: "FINISHED", pages: 1, max_pages: 3, max_posts: 60, observed: 1,
+    id: 91, link: "https://t.me/CryptoBTCTestLab", kind: "PUBLIC_CHANNEL_PREVIEW", phase: "FINISHED", pages: 1, max_pages: 3, max_posts: 60, read_budget_seconds: 12, observed: 1,
     observed_at: null, scope_start: null, scope_end: null, limit_reached: false, scope_complete: true,
     window_hours: 24, min_sample: 30, min_coverage_percent: 80,
     report: { observed: 1, denominator: 1, excluded: 0, non_auditable: 1, fully_replayed: 0, pending: 0,
@@ -435,7 +454,7 @@ describe("comparison of owned saved audit receipts", () => {
       res:{...ctx.res,setHeader} as unknown as TrpcContext["res"]})};
   };
   const input = {scopeKey:"telegram:123456",auditId:91,compareSaved:true as const};
-  const audit = {id:91,link:"https://t.me/AuditFixture",kind:"PUBLIC_CHANNEL_PREVIEW",phase:"FINISHED",pages:1,max_pages:3,max_posts:60,observed:1,
+  const audit = {id:91,link:"https://t.me/AuditFixture",kind:"PUBLIC_CHANNEL_PREVIEW",phase:"FINISHED",pages:1,max_pages:3,max_posts:60,read_budget_seconds:12,observed:1,
     observed_at:null,scope_start:null,scope_end:null,limit_reached:false,scope_complete:false,window_hours:24,min_sample:30,min_coverage_percent:80,
     report:{observed:1,denominator:1,excluded:0,non_auditable:1,fully_replayed:0,pending:0,coverage:{numerator:0,denominator:1},
       exclusion_reasons:{},non_auditable_reasons:{WAITING:1},sample_outcomes:null},price_sources:[],items:[{message_id:"91",state:"NON_AUDITABLE",reason:"WAITING"}]};

@@ -59,7 +59,14 @@ const publicAudit = z.object({
   id, link: z.string().regex(PUBLIC_AUDIT_PROFILE_URL), kind: z.literal("PUBLIC_CHANNEL_PREVIEW"),
   phase: auditPhase,
   age_seconds: count.optional(), age_warning: z.boolean().optional(),
-  failure: z.string().nullable().optional(), pages: count, max_pages: id, max_posts: id, observed: count,
+  failure: z.string().nullable().optional(), pages: count,
+  // Limits recorded on the receipt at creation; null = unknown for receipts
+  // that predate recording, never substituted with current limits.
+  max_pages: id.nullable(), max_posts: id.nullable(),
+  read_budget_seconds: id.nullable().optional(),
+  // Where the executed limits came from; legacy sources announce the cap.
+  scope_limits_source: z.enum(["CONFIRMED", "LEGACY_LINK_ONLY", "LEGACY_UNRECORDED_RESERVATION"])
+    .nullable().optional(), observed: count,
   observed_at: z.string().nullable(), scope_start: z.string().nullable(), scope_end: z.string().nullable(),
   limit_reached: z.boolean(), scope_complete: z.boolean(), window_hours: id, min_sample: id,
   min_coverage_percent: count.max(100), report, price_sources: z.array(priceSource),
@@ -90,17 +97,25 @@ export function makeChannelAuditRouter(actorFromSession: (openId: string) => num
     return coreReadOnlyFetch(`${path}${address}?${query}`, { cache: "no-store" });
   }
   return router({
-    start: analystProcedure.input(z.strictObject({ link: z.string().trim().min(1).max(250) })).mutation(({ ctx, input }) =>
+    start: analystProcedure.input(z.strictObject({ link: z.string().trim().min(1).max(250),
+      // The window shown to and confirmed by the user; absent only from an
+      // older client, which Core caps at the legacy declared window.
+      scopeLimits: z.strictObject({ maxPosts: id, maxPages: id, readBudgetSeconds: id }).optional(),
+    })).mutation(({ ctx, input }) =>
       withRpcPermit(ctx.limits ?? webResourceLimits, "intake", ctx.user.openId, ctx.res, async () => {
         try {
           const data = await coreReadOnlyFetch(`${path}/public`, { method: "POST", cache: "no-store",
             headers: { "Content-Type": "application/json" }, body: JSON.stringify({
               actor_telegram_id: actorFromSession(ctx.user.openId), link: input.link,
+              ...(input.scopeLimits ? { scope_limits: {
+                max_posts: input.scopeLimits.maxPosts, max_pages: input.scopeLimits.maxPages,
+                read_budget_seconds: input.scopeLimits.readBudgetSeconds } } : {}),
             }) });
           return z.object({ id }).parse(data);
         } catch (error) {
           const code = (error as { code?: string } | null)?.code;
           if (code === "CHANNEL_AUDIT_BUSY") throw new TRPCError({ code: "TOO_MANY_REQUESTS", message: "هناك تدقيق جارٍ أو بدأ تدقيق مؤخراً. تحقق من آخر نتيجة قبل المحاولة مجدداً." });
+          if (code === "CHANNEL_AUDIT_SCOPE_NOT_CONFIRMED") throw new TRPCError({ code: "BAD_REQUEST", message: "تغيّر نطاق عينة التدقيق عمّا عُرض عليك. حدّث الصفحة وأكّد النطاق المعروض قبل البدء." });
           if (code === "CHANNEL_AUDIT_PUBLIC_LINK_REQUIRED") throw new TRPCError({ code: "BAD_REQUEST", message: "ألصق رابط صفحة قناة عامة على Telegram، وليس رابط منشور أو دعوة." });
           throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "تعذر تأكيد بدء التدقيق. تحقق من آخر نتيجة محفوظة قبل الإرسال مجدداً." });
         }

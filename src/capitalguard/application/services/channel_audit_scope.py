@@ -16,10 +16,94 @@ PUBLIC_PREVIEW_SOURCE = "PUBLIC_CHANNEL_PREVIEW"
 PUBLIC_PREVIEW_MODE = "CHANNEL_AUDIT_PUBLIC_SNAPSHOT"
 PUBLIC_PREVIEW_POLICY = "PUBLIC_PREVIEW_SIMULATION_V1"
 PUBLIC_PREVIEW_BATCH_STATUS = "AUDIT_SCOPE"
-MAX_PUBLIC_POSTS = 60
-MAX_PUBLIC_PAGES = 3
+# Single declared sample window for every consumer: the public reader, the
+# receipt record and (through the generated Web mirror) the pre-audit UI
+# promise. Receipt 823 proved the former latest-60/3-page window can hold
+# zero standalone trade plans on a commentary-heavy channel (60 observed,
+# denominator 49, coverage 0/49) while structured plans exist deeper in the
+# same public history. Widening the window does not change the denominator:
+# every observed post still enters it unless excluded with a named reason,
+# and limit_reached/scope_complete keep reporting truncation. The read
+# budget must be able to reach ten pages at the per-page timeout; a timeout
+# still settles as SOURCE_TIMEOUT with scope_complete false, never as a
+# complete sample.
+MAX_PUBLIC_POSTS = 200
+MAX_PUBLIC_PAGES = 10
+PUBLIC_READ_BUDGET_SECONDS = 45
 MIN_FULL_REPLAYS = 30
 MIN_REPLAY_COVERAGE_PERCENT = 80
+
+def current_scope_limits() -> dict:
+    """Limits a new audit run is created and read under, for its receipt."""
+    return {"max_posts": MAX_PUBLIC_POSTS, "max_pages": MAX_PUBLIC_PAGES,
+            "read_budget_seconds": PUBLIC_READ_BUDGET_SECONDS}
+
+
+def recorded_scope_limits(meta: dict) -> dict:
+    """Limits saved on one receipt at creation; unknown stays unknown.
+
+    Receipts created before limits were recorded carry none of these keys.
+    They must display as unknown, never as whatever the current constants
+    happen to be when the old receipt is reopened.
+    """
+    def known(value):
+        return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+    return {"max_posts": known(meta.get("max_posts")), "max_pages": known(meta.get("max_pages")),
+            "read_budget_seconds": known(meta.get("read_budget_seconds"))}
+
+
+# The only window declared before limits were recorded on the receipt and
+# confirmed in the start request. It is a closed historical fact, not a
+# guess: every reservation or start request without recorded/confirmed
+# limits was promised exactly this window, so transition work is capped at
+# it and never widened to the current window nobody agreed to.
+LEGACY_SCOPE_LIMITS = {"max_posts": 60, "max_pages": 3, "read_budget_seconds": 12}
+SCOPE_LIMITS_CONFIRMED = "CONFIRMED"
+SCOPE_LIMITS_LEGACY_LINK_ONLY = "LEGACY_LINK_ONLY"
+SCOPE_LIMITS_LEGACY_UNRECORDED = "LEGACY_UNRECORDED_RESERVATION"
+SCOPE_LIMITS_SOURCES = frozenset({
+    SCOPE_LIMITS_CONFIRMED, SCOPE_LIMITS_LEGACY_LINK_ONLY, SCOPE_LIMITS_LEGACY_UNRECORDED,
+})
+
+
+def legacy_scope_limits() -> dict:
+    """Declared pre-recording window; the ceiling for unconfirmed scope."""
+    return dict(LEGACY_SCOPE_LIMITS)
+
+
+def resolve_confirmed_scope_limits(value) -> dict:
+    """Validate limits the user confirmed in the start request.
+
+    Only a declared window (current or legacy) is a scope anyone was shown;
+    anything else was never promised and is refused instead of executed.
+    """
+    if not isinstance(value, dict):
+        raise ValueError("Confirmed channel audit scope limits are required")
+    limits = recorded_scope_limits(value)
+    if limits not in (current_scope_limits(), legacy_scope_limits()):
+        raise ValueError("Confirmed channel audit scope is not a declared window")
+    return limits
+
+
+def execution_scope_limits(meta: dict) -> tuple[dict, str]:
+    """Limits one queued reservation executes under, and their source.
+
+    Recorded limits execute exactly as reserved. A reservation with no (or
+    incomplete) recorded limits predates recording, when the only declared
+    window was the legacy one, so it is capped there -- per missing field,
+    never above a recorded value -- instead of widening to today's window.
+    The caller stamps the executed limits and source on the receipt, so the
+    denominator basis announces what actually ran.
+    """
+    recorded = recorded_scope_limits(meta)
+    if all(value is not None for value in recorded.values()):
+        source = meta.get("scope_limits_source")
+        return recorded, source if source in SCOPE_LIMITS_SOURCES else SCOPE_LIMITS_CONFIRMED
+    legacy = legacy_scope_limits()
+    capped = {key: min(recorded[key], legacy[key]) if recorded[key] is not None else legacy[key]
+              for key in legacy}
+    return capped, SCOPE_LIMITS_LEGACY_UNRECORDED
+
 
 def channel_audit_enabled() -> bool:
     return os.getenv("CHANNEL_AUDIT_ENABLED", "0") == "1"
