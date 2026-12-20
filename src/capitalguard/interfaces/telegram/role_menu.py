@@ -143,6 +143,110 @@ def persisted_menu(telegram_id, read=None):
         return Menu(), False
 
 
+def _bot_id(bot):
+    bot_id = bot.id  # PTB resolves this from the initialized bot, not from config or a token string.
+    if type(bot_id) is not int or bot_id <= 0:
+        raise ValueError('Missing initialized bot identity')
+    return bot_id
+
+
+def _record_scope(bot_id, chat_id, language):
+    from capitalguard.infrastructure.db.models import RoleMenuScope
+    from capitalguard.infrastructure.db.uow import independent_write_session
+
+    with independent_write_session() as session:
+        dialect = session.get_bind().dialect.name
+        if dialect == 'sqlite':
+            from sqlalchemy.dialects.sqlite import insert
+        elif dialect == 'postgresql':
+            from sqlalchemy.dialects.postgresql import insert
+        else:
+            raise RuntimeError('Unsupported role-menu scope store')
+        session.execute(insert(RoleMenuScope).values(bot_id=bot_id, chat_id=chat_id, language=language)
+                        .on_conflict_do_nothing(index_elements=['bot_id', 'chat_id', 'language']))
+
+
+def _stored_scopes(bot_id):
+    from sqlalchemy import select
+    from capitalguard.infrastructure.db.models import RoleMenuScope
+    from capitalguard.infrastructure.db.uow import independent_read_session
+
+    with independent_read_session() as session:
+        return session.execute(select(RoleMenuScope.chat_id, RoleMenuScope.language)
+                               .where(RoleMenuScope.bot_id == bot_id)
+                               .order_by(RoleMenuScope.chat_id, RoleMenuScope.language)).all()
+
+
+def _forget_scope(bot_id, chat_id, language):
+    from sqlalchemy import delete
+    from capitalguard.infrastructure.db.models import RoleMenuScope
+    from capitalguard.infrastructure.db.uow import independent_write_session
+
+    with independent_write_session() as session:
+        session.execute(delete(RoleMenuScope).where(RoleMenuScope.bot_id == bot_id,
+                                                     RoleMenuScope.chat_id == chat_id,
+                                                     RoleMenuScope.language == language))
+
+
+async def _write_scope(bot, chat_id, scope, commands, language=''):
+    # The original single test ID keeps its legacy lifecycle. Only the added cohort
+    # needs a durable cleanup obligation, committed BEFORE a provider write can land.
+    additional = chat_id != settings.TELEGRAM_ROLE_MENU_TEST_CHAT_ID
+    if additional:
+        await asyncio.to_thread(_record_scope, _bot_id(bot), chat_id, language)
+    ack = await bot.set_my_commands(commands, scope=scope, **({'language_code': language} if language else {}))
+    return ack is True if additional else True
+
+
+async def reconcile_removed_test_scopes(bot):
+    """Restore fallback commands for removed IDs, using only this bot's write journal."""
+    try:
+        bot_id = _bot_id(bot)
+        scopes = await asyncio.to_thread(_stored_scopes, bot_id)
+    except Exception as exc:
+        log.warning('Role menu scope journal unavailable: error_type=%s', type(exc).__name__)
+        return
+
+    restored = failed = 0
+    for chat_id, language in scopes:
+        if is_test_menu_actor(chat_id):
+            continue
+        async with _display_order(chat_id):
+            if is_test_menu_actor(chat_id):
+                continue
+            try:
+                ack = await bot.delete_my_commands(scope=BotCommandScopeChat(chat_id),
+                                                    **({'language_code': language} if language else {}))
+                if ack is not True:
+                    failed += 1
+                    continue
+                await asyncio.to_thread(_forget_scope, bot_id, chat_id, language)
+                restored += 1
+            except Exception as exc:
+                # Provider may have done the work despite an ambiguous reply. Retrying
+                # scoped deletion is safe; don't lose the durable obligation.
+                log.warning('Role menu scope cleanup failed: error_type=%s', type(exc).__name__)
+                failed += 1
+    if failed:
+        log.warning('Role menu scope cleanup incomplete: restored=%d pending=%d', restored, failed)
+    elif restored:
+        log.info('Role menu scope cleanup: restored=%d', restored)
+
+
+async def _reconcile_test_menu_job(context):
+    await reconcile_removed_test_scopes(context.bot)
+
+
+def register_test_menu_cleanup(application):
+    """Use the existing PTB lifecycle, even with an empty configured list."""
+    jq = application.job_queue
+    if jq is None:
+        raise RuntimeError('Role menu scope cleanup requires the Telegram job queue')
+    jq.run_repeating(_reconcile_test_menu_job, interval=60, first=1,
+                     name='role-menu-test-scope-cleanup',
+                     job_kwargs={'max_instances': 1, 'coalesce': True, 'misfire_grace_time': 60})
+
+
 async def _set_native(bot, telegram_id, menu, language):
     if not is_test_menu_actor(telegram_id):
         return False
@@ -152,10 +256,13 @@ async def _set_native(bot, telegram_id, menu, language):
     if re.fullmatch('[a-z]{2}', language):
         languages.add(language)
     try:
-        await bot.set_my_commands(native_commands(menu), scope=scope)
+        commands = native_commands(menu)
+        if not await _write_scope(bot, telegram_id, scope, commands):
+            return False
         for code in sorted(languages):
             if await bot.get_my_commands(scope=scope, language_code=code):
-                await bot.set_my_commands(native_commands(menu), scope=scope, language_code=code)
+                if not await _write_scope(bot, telegram_id, scope, commands, code):
+                    return False
     except Exception as exc:
         log.warning('Menu sync failed: %s', type(exc).__name__)
         return False
