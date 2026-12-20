@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Run the deployment Dockerfile with its actual command, as its bundled unprivileged user.
+# Startup must not need any credentials or contact a real provider.
+image="capitalguard-ai-service-smoke:${GITHUB_RUN_ID:-local}"
+container="capitalguard-ai-service-smoke-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}"
+trap 'docker rm -f "$container"' EXIT
+docker build -f ai_service/Dockerfile -t "$image" ai_service
+docker run -d --name "$container" --network none -e AI_ROUTER_ENABLED=0 "$image"
+for _ in {1..35}; do
+    if docker exec "$container" curl -fsS http://127.0.0.1:8001/health; then
+        break
+    fi
+    sleep 1
+done
+docker exec "$container" curl -fsS http://127.0.0.1:8001/health | grep -F '"status":"ok"'
+docker exec "$container" curl -fsS http://127.0.0.1:8001/live | grep -F '"service":"ai-parsing"'
+docker exec "$container" curl -fsS http://127.0.0.1:8001/ready | grep -F '"router_enabled":false'

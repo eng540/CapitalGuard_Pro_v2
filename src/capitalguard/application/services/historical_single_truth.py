@@ -191,12 +191,28 @@ def entry_note_from_record(record: Any) -> Optional[str]:
     return record.get("entry_note") if isinstance(record, dict) and record.get("mode") == RECORD_MODE else None
 
 
-def single_truth_record(session: Any, receipt_id: Any, receipt_model: Any) -> Optional[dict]:
+def single_truth_record(session: Any, receipt_id: Any, receipt_model: Any, *, correction_draft=None) -> Optional[dict]:
     """The stored single-truth record of a receipt, or None (other modes, missing receipt, any error)."""
     try:
         if not receipt_id:
             return None
         receipt = session.get(receipt_model, int(receipt_id))
+        if correction_draft is not None:
+            # This private, per-request record wins only in its own simulation. Never expose
+            # it through the ordinary forward/dedup reader or fall back to the author's reading.
+            from .historical_confirmed_correction import CORRECTION_KIND, source_binding
+            chain = correction_draft.evidence_chain_json or {}
+            link = chain.get("original_source") or {}
+            binding = source_binding(receipt)
+            record = chain.get("confirmed_reading") or {}
+            if (binding and all(link.get(k) == v for k, v in binding.items())
+                    and correction_draft.draft_kind == CORRECTION_KIND and correction_draft.status == "ACCEPTED"
+                    and correction_draft.revision_id == link.get("revision_id")
+                    and receipt.batch_id == link.get("batch_id")
+                    and receipt.forwarding_user_id == correction_draft.reviewed_by_user_id == link.get("user_id")
+                    and record.get("mode") == "CORRECTED_DRAFT" and record.get("needs_review") is False):
+                return record
+            return None
         rec = dict(getattr(receipt, "metadata_json", None) or {}).get("ai_routing")
         if isinstance(rec, dict) and rec.get("mode") == RECORD_MODE:
             return rec
@@ -262,9 +278,13 @@ def projection_from_record(record: dict, base: dict, default_market: Optional[st
     market = explicit or ("FUTURES" if inferred else assumed_market(default_market))
     canonical["market"] = market
     resolution = {"value": market, "source": "EXPLICIT" if explicit else ("INFERRED_FROM_LEVERAGE" if inferred else ("POLICY_DEFAULT" if market else None))}
+    corrected = record.get("mode") == "CORRECTED_DRAFT"
+    if corrected and explicit:
+        resolution["source"] = "USER_CONFIRMED"
+        canonical["market_source"] = "USER_CONFIRMED"
     if str(explicit or "").upper() == "SPOT" and has_lev:
         resolution["note"] = "SPOT_WITH_LEVERAGE"
-    if explicit:
+    if explicit and not corrected:
         resolution["stated_in"] = "TEXT"
     if market is None:
         missing.append("market")
@@ -273,7 +293,7 @@ def projection_from_record(record: dict, base: dict, default_market: Optional[st
     out = dict(base)
     evidence = {k: [dict(e, final_semantic_status=status) for e in v] for k, v in (base.get("field_evidence") or {}).items()}
     out.update({"status": status, "canonical": canonical, "field_evidence": evidence, "missing_fields": missing,
-                "unspecified_fields": [], "conflicting_fields": [], "market_resolution": resolution, "reading_source": "single_truth",
+                "unspecified_fields": [], "conflicting_fields": [], "market_resolution": resolution, "reading_source": "user_corrected" if corrected else "single_truth",
                 "reading_needs_review": bool(record.get("needs_review")), "reading_provisional": bool(record.get("provisional"))})
     if record.get("authoritative_projection"):
         structure = record.get("structured_review") or {}

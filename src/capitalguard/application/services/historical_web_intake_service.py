@@ -143,7 +143,8 @@ class HistoricalWebIntakeService:
             return None
         draft = session.execute(
             select(HistoricalRecommendationDraft)
-            .where(HistoricalRecommendationDraft.revision_id == revision.id)
+            .where(HistoricalRecommendationDraft.revision_id == revision.id,
+                   HistoricalRecommendationDraft.draft_kind != "USER_CORRECTED_RECOMMENDATION")
             .order_by(HistoricalRecommendationDraft.id.desc())
         ).scalars().first()
         chain = (draft.evidence_chain_json or {}) if draft is not None else {}

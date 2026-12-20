@@ -106,7 +106,7 @@ def _serialize_data_for_response(data: Dict[str, Any]) -> Dict[str, Any]:
             } for t in targets
         ],
         "leverage": str(data.get("leverage")) if data.get("leverage") is not None else None,
-        "market": data.get("market"),  # None when the source does not state it
+        "market": _enum_or_none(data.get("market"), {"SPOT", "FUTURES"}),  # None when the source does not state it
         "order_type": data.get("order_type"),  # None unless the source states it: never a default (owner direction 2026-12-07)
         "notes": data.get("notes"),
         "hold_target": data.get("hold_target") if isinstance(data.get("hold_target"), dict) else None,

@@ -383,7 +383,8 @@ def build_card(
     market_source = _value(candidate, "market_source")
     market_text = _historical_market_label(market)
     market_note = {"ASSUMED": " (افتراضي، غير مذكور في الرسالة)", "INFERRED_LEVERAGE": " (مستنتج من ذكر الرافعة)",
-                   "IMAGE": " (مذكور في الصورة)"}.get(market_source, "")
+                   "IMAGE": " (مذكور في الصورة)",
+                   "USER_CONFIRMED": " (بتأكيدك، مصدره القيم المصححة)"}.get(market_source, "")
     direction = {"LONG": "شراء \u2066LONG\u2069", "SHORT": "بيع \u2066SHORT\u2069"}.get(str(side or "").upper(), "اتجاه غير محدد")
     identity_lines = ([f"{direction} · {market_text}{market_note}"] if historical else
                       [f"الاتجاه: <code>{_text(side)}</code>", f"السوق: <code>{_text(market) if market else 'غير محدد'}</code>{market_note}"])
@@ -398,6 +399,8 @@ def build_card(
         scope_line = "طريقة القراءة: منشور قناة موثّق؛ لم تتوفر قراءة قابلة للاعتماد."
     elif in_verified_scope and reading_source == "local_fallback":
         scope_line = "طريقة القراءة: بديل محلي لمنشور قناة موثّق؛ لم تتوفر قراءة الذكاء الاصطناعي."
+    elif reading_source == "user_corrected":
+        scope_line = "طريقة القراءة: المحاكاة تستخدم القيم المصححة التي أكّدتها، والسوق من تأكيدك."
     elif in_verified_scope and reading_source in {"ai", "single_truth"}:
         scope_line = "طريقة القراءة: قراءة الذكاء الاصطناعي لمنشور قناة موثّق (القناة والرسالة)."
     elif in_verified_scope:

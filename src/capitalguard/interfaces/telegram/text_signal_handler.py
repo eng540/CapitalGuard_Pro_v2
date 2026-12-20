@@ -430,7 +430,7 @@ def correction_blockers(preview: Dict[str, Any]) -> List[str]:
         return ["حقول ناقصة: " + "، ".join(missing) + ". أكملها ثم أكّد."]
     if str(preview.get("side") or "").upper() not in {"LONG", "SHORT"}:
         return ["الاتجاه غير محدد. اختر شراء LONG أو بيع SHORT ثم أكّد."]
-    if not preview.get("market"):
+    if str(preview.get("market") or "").strip().upper() not in {"FUTURES", "SPOT"}:
         return ["السوق غير محدد. اختر فوري Spot أو العقود الآجلة Futures ثم أكّد."]
     if _is_spot(preview) and str(preview.get("side")).upper() == "SHORT":
         return ["فوري Spot يدعم شراء LONG فقط. عدّل الاتجاه أو السوق ثم أكّد."]
@@ -1230,11 +1230,10 @@ async def run_historical_handoff(bot, chat_id, actor, db_session, db_user, previ
             message_id=source_message_id, date=msg_date)
     else:
         origin = _ChannelOrigin(ci["id"], ci.get("title"), msg_date)
-    from capitalguard.interfaces.telegram.historical_forwarding_handler import (
-        direct_historical_forward_handler, record_forward_edit)
-    record_forward_edit(db_session, db_user, preview)
+    from capitalguard.interfaces.telegram.historical_forwarding_handler import direct_historical_forward_handler
+    # No synthesized source text. The handler retrieves and verifies the exact original from its receipt.
     proxy_message = SimpleNamespace(
-        text=render_forward_text(preview), caption=None, photo=[], forward_origin=origin,
+        text=None, caption=None, photo=[], forward_origin=origin,
         chat=chat, chat_id=chat_id, from_user=actor,
         # Stable receiver identity across bot/Web/retry: the same draft redelivers to the same
         # receipt (dedup), never a second run.
@@ -1273,7 +1272,8 @@ async def run_historical_handoff(bot, chat_id, actor, db_session, db_user, previ
     try:
         handler_result = await direct_historical_forward_handler(
             proxy_update, context, db_session=db_session, db_user=db_user,
-            correction_request_id=correction_request_id)
+            correction_request_id=correction_request_id,
+            original_source=preview.get("original_source"), corrected_reading=preview)
     except Exception:
         if not claimed:
             release_preview_handoff(preview.get("pid"))
@@ -1286,7 +1286,14 @@ async def run_historical_handoff(bot, chat_id, actor, db_session, db_user, previ
                      and handler_result.get("accepted") is True
                      and handler_result.get("duplicate") is True
                      and handler_result.get("correction_request_id") == correction_request_id)
-    acknowledged = duplicate_ack or any(_is_receipt(t) for t in replies) or bool(scheduled)
+    if preview.get("original_source"):
+        acknowledged = bool(scheduled) and isinstance(handler_result, dict) and (
+            handler_result.get("accepted") is True
+            and handler_result.get("correction_request_id") == correction_request_id
+            and handler_result.get("receipt_id") == preview["original_source"].get("receipt_id"))
+    else:
+        # Legacy caller/mocks; real Direct refuses a correction lacking a persisted source binding.
+        acknowledged = duplicate_ack or any(_is_receipt(t) for t in replies) or bool(scheduled)
     if not acknowledged:
         if not claimed:
             release_preview_handoff(preview.get("pid"))
@@ -1304,8 +1311,8 @@ async def run_historical_handoff(bot, chat_id, actor, db_session, db_user, previ
     return {"accepted": True, "correction_request_id": correction_request_id,
             "replies": len(replies), "scheduled": scheduled,
             "duplicate": duplicate_ack,
-            "batch_id": handler_result.get("batch_id") if duplicate_ack else None,
-            "receipt_id": handler_result.get("receipt_id") if duplicate_ack else None,
+            "batch_id": handler_result.get("batch_id") if isinstance(handler_result, dict) else None,
+            "receipt_id": handler_result.get("receipt_id") if isinstance(handler_result, dict) else None,
             "source_message_id": source_message_id if isinstance(source_message_id, int) else None}
 
 

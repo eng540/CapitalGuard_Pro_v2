@@ -83,6 +83,8 @@ def test_rerun_hands_the_edited_values_to_the_historical_path_with_the_original_
         seen["details"] = hfh._origin_details(update.message)
         await update.message.reply_text("📥")  # acknowledged receipt
         seen["text"] = update.message.text
+        seen["corrected"] = kw["corrected_reading"]
+        seen["request"] = kw["correction_request_id"]
         seen["date"] = update.message.date
 
     monkeypatch.setattr(hfh, "direct_historical_forward_handler", fake)
@@ -92,7 +94,8 @@ def test_rerun_hands_the_edited_values_to_the_historical_path_with_the_original_
     d = seen["details"]
     assert d["source_chat_id"] == -1001 and d["source_title"] == "Gold Channel"
     assert d["origin_type"] == "CHANNEL" and d["source_timestamp"] == PUB
-    assert "Entry: 47500" in seen["text"] and seen["date"] == PUB
+    assert seen["text"] is None and seen["date"] == PUB
+    assert Decimal(str(seen["corrected"]["entry"])) == Decimal("47500") and seen["request"]
 
 
 def test_rerun_without_a_stored_channel_is_refused_not_guessed(monkeypatch):
@@ -248,16 +251,24 @@ def test_record_forward_edit_writes_nothing_without_a_batch_or_for_another_user(
 
 
 def test_rerun_records_the_edit_before_it_replays(monkeypatch):
-    order = []
-    monkeypatch.setattr(hfh, "record_forward_edit", lambda *a, **k: order.append("log") or True)
+    from capitalguard.application.services import historical_confirmed_correction as corrections
 
-    async def fake(update, context, db_session=None, db_user=None, **kw):
+    order = []
+    monkeypatch.setattr(corrections, "bind_source", lambda *a, **k: (SimpleNamespace(id=11), SimpleNamespace(id=12), object()))
+    monkeypatch.setattr(corrections, "confirmed_record", lambda values: values)
+    monkeypatch.setattr(corrections, "store_confirmation", lambda *a, **k: (order.append("store") or object(), True))
+    monkeypatch.setattr(tsh, "correction_blockers", lambda values: [])
+    monkeypatch.setattr(hfh.HistoricalForwardingService, "_canonical_auto_batch", lambda *a: True)
+    monkeypatch.setattr(hfh, "record_forward_edit", lambda *a, **k: order.append("log") or True)
+    async def queue(*args, **kwargs):
         order.append("replay")
-        await update.message.reply_text("📥")  # acknowledged receipt
-    monkeypatch.setattr(hfh, "direct_historical_forward_handler", fake)
-    upd, q = _upd()
-    asyncio.run(tsh._handoff_to_historical(upd, _ctx(), MagicMock(), SimpleNamespace(id=1), _preview(edit_batch_id=11)))
-    assert order == ["log", "replay"]
+    monkeypatch.setattr(hfh, "_queue_direct_intake_result", queue)
+    result = asyncio.run(hfh._accept_confirmed_correction(
+        object(), SimpleNamespace(chat_id=3), object(), SimpleNamespace(id=1),
+        dict(source_chat_id=-1001, source_message_id=5, source_timestamp=PUB), "a" * 32,
+        binding={}, values=_preview(edit_batch_id=11)))
+    assert result["receipt_id"] == 12 and result["correction_request_id"] == "a" * 32
+    assert order == ["store", "log", "replay"]
 
 
 def test_edit_log_entry_carries_the_outcome_before_and_an_optional_reason():

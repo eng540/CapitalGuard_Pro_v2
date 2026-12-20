@@ -138,7 +138,7 @@ async def test_real_handoff_contract_source_scheduler_ack(db_session, monkeypatc
     @require_active_user
     async def direct(update, context, db_session, db_user, **kwargs):
         # The real transaction/auth contract: db_session/db_user arrive by name, never positional.
-        seen.append((update, context, db_session, db_user))
+        seen.append((update, context, db_session, db_user, kwargs))
         context.job_queue.run_once(lambda c: None, when=0, name="result")
         await update.message.reply_text("📥 جارٍ استخراج القيم وتجهيز النتيجة…")
     monkeypatch.setattr(hfh, "direct_historical_forward_handler", direct)
@@ -159,11 +159,12 @@ async def test_real_handoff_contract_source_scheduler_ack(db_session, monkeypatc
         SessionScoped.remove()
     assert ack["accepted"] is True and ack["source_message_id"] == 777
     assert len(seen) == 1 and scheduled == ["result"]  # one receipt, scheduler provided
-    update, context, _sess, user = seen[0]
+    update, context, _sess, user, supplied = seen[0]
     origin = update.message.forward_origin
     assert origin.chat.id == -1009999999999 and origin.message_id == 777
     assert origin.date == datetime(2026, 12, 20, 8, 28, 1, tzinfo=timezone.utc)
-    assert "Entry 2: 46650 (40%)" in update.message.text
+    assert update.message.text is None
+    assert supplied["corrected_reading"]["entry_terms"][1] == {"price": "46650", "weight": 40}
     assert update.message.message_id == 901  # stable receiver identity for dedup retry
     assert user.telegram_user_id == ACTOR
 

@@ -155,7 +155,13 @@ class HistoricalSignalMaterializationService:
             if (not authoritative_receipt(receipt) and routing.get("mode") == "AI_FIRST"
                     and source_review(routing, revision.raw_text or "")["issues"]):
                 raise HistoricalSignalMaterializationBlocked("MATERIALIZATION_BLOCKED:SEMANTIC_REVIEW_REQUIRED")
-        st_record = single_truth_record(session, revision.receipt_id, HistoricalForwardReceipt)
+        from .historical_confirmed_correction import CORRECTION_KIND
+        if draft.draft_kind == CORRECTION_KIND:
+            st_record = single_truth_record(session, revision.receipt_id, HistoricalForwardReceipt, correction_draft=draft)
+            if st_record is None:
+                raise HistoricalSignalMaterializationBlocked("MATERIALIZATION_BLOCKED:CORRECTION_PROVENANCE_REQUIRED")
+        else:
+            st_record = single_truth_record(session, revision.receipt_id, HistoricalForwardReceipt)
         relative_basis = None
         if verified_relative_basis is not None:
             from .historical_target_study_contract import target_terms, validate_target_study_candidate
@@ -301,6 +307,10 @@ class HistoricalSignalMaterializationService:
                     "decision_time_source": decision_time_source,
                     "stop_close_frame_unread": frame_flag,  # owner 63130801: flagged, never injected
                     "decision_timestamp": decision_time.isoformat(),
+                    **({"reading_source": "USER_CONFIRMED", "market_source": "USER_CONFIRMED",
+                        "correction_request_id": draft.correction_request_id,
+                        "original_source": draft.evidence_chain_json["original_source"]}
+                       if draft.draft_kind == CORRECTION_KIND else {}),
                     **({"stop_close": stop_close} if stop_close else {}),
                     **({"entry_levels": entry_levels} if entry_levels else {}),
                     **({"relative_target_basis": relative_basis} if relative_basis is not None else {}),

@@ -68,6 +68,7 @@ Mapping Rules:
 Output Format (Strict JSON):
 {
   "asset": "BTCUSDT",
+  "market": "FUTURES", // "FUTURES" | "SPOT" | null; only when explicitly written
   "side": "LONG",      // Must be LONG or SHORT
   "entry": 50000.0,    // Number only (null only when entry_kind is MARKET)
   "stop_loss": 49000.0,// Number only
@@ -163,6 +164,10 @@ def _normalize_llm_output(raw: str, *, direct_historical_text: bool = False) -> 
             return None
         if _present(data.get("side")) and _canonical_side(data["side"]):
             data["side"] = _canonical_side(data["side"])
+        market = data.get("market")
+        if market is not None and canonical_market(market) is None:
+            return None
+        data["market"] = canonical_market(market)
         data["targets"] = normalize_targets(data.get("targets"))
         # Owner 63130801: the conflict check never voids the model's reading; it stamps named REVIEW flags and the
         # reading travels on (the bot gate names the conflict and decides provisional/review).
@@ -207,6 +212,17 @@ def _canonical_side(value):
     return _SIDE_ALIASES.get(str(value).strip().upper()) if value is not None else None
 
 
+_MARKET_ALIASES = {
+    "FUTURES": "FUTURES", "FUTURE": "FUTURES", "PERPETUAL": "FUTURES", "PERP": "FUTURES",
+    "العقود الآجلة": "FUTURES", "عقود آجلة": "FUTURES", "فيوتشر": "FUTURES",
+    "SPOT": "SPOT", "السوق الفوري": "SPOT", "فوري": "SPOT", "سبوت": "SPOT",
+}
+
+
+def canonical_market(value):
+    return _MARKET_ALIASES.get(value.strip().upper()) if isinstance(value, str) else None
+
+
 def _schema_ok(data: Dict[str, Any]) -> bool:
     """The fixed signal schema. Every field may be null or missing (a partial signal still saves); a field that IS
     present must have the right type: asset string, side LONG or SHORT, entry and stop_loss finite numbers, targets a
@@ -216,6 +232,8 @@ def _schema_ok(data: Dict[str, Any]) -> bool:
     if _present(data.get("asset")) and not (isinstance(data["asset"], str) and data["asset"].strip()):
         return False
     if _present(data.get("side")) and _canonical_side(data["side"]) is None:
+        return False
+    if data.get("market") is not None and canonical_market(data["market"]) is None:
         return False
     for key in ("entry", "stop_loss"):
         if _present(data.get(key)) and not _is_number(data[key]):
@@ -259,6 +277,8 @@ def _classify_llm_output(raw: str, *, historical_study: bool = False, direct_his
         return "target_observation", data["historical_target_observation"]
     if data == {"message_kind": "ANALYSIS"}:
         return "analysis", None  # explicit content-only verdict; no trade terms or model prose to pass along
+    if data.get("market") is not None and canonical_market(data["market"]) is None:
+        return "malformed", None
     if _all_null(data):
         return "content", None
     if _is_number(data.get("signal_count")) and float(data["signal_count"]) >= 2:
