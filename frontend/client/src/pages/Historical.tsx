@@ -1,3 +1,6 @@
+import { historicalIntakeCopy as intakeCopy } from "@shared/arabic-user-copy.generated";
+import { historicalIntakeSubmitMessage } from "@shared/web-intake";
+import { TRPCClientError } from "@trpc/client";
 import { ChannelAuditEntry } from "@/components/ChannelAuditEntry";
 import { WorkspaceReadState } from "@/components/WorkspaceReadState";
 import { withWorkspaceQuery } from "@/lib/workspace-navigation";
@@ -34,7 +37,7 @@ type SourceKind = "TELEGRAM_EXPORT" | "MANUAL_ADMIN_IMPORT";
 
 export function parseIntakeText(value: string, acquisition: Acquisition): { sourceKind: SourceKind; items: IntakeItem[] } {
   const text = value.trim();
-  if (!text) throw new Error("أدخل محتوى واحدًا على الأقل.");
+  if (!text) throw new Error(intakeCopy.submit.empty);
 
   const manualOrigin = acquisition === "PASTE" ? "WEB_PASTE" : "WEB_UPLOAD";
   let parsed: unknown;
@@ -238,7 +241,9 @@ export default function Historical() {
     } catch (error) {
       if (accountNow.current !== account) return;
       if (issued) startRecovery();
-      toast.error(error instanceof Error ? error.message : "صيغة الإدخال غير صالحة.");
+      const message = error instanceof Error ? error.message : undefined;
+      toast.error(issued ? historicalIntakeSubmitMessage(message, error instanceof TRPCClientError ? error.data?.code : undefined)
+        : message === intakeCopy.submit.empty ? message : intakeCopy.submit.invalid);
     } finally {
       pending.current = false;
     }

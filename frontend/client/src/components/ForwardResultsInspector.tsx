@@ -1,3 +1,4 @@
+import { historicalIntakeItemReason } from "@shared/web-intake";
 import type { HistoricalCorrectionEntry } from "@shared/web-intake";
 import React from "react";
 import { useEffect, useRef, useState } from "react";
@@ -180,7 +181,7 @@ function ExtractedItemCard({ batchId, item, correctionsOpen, onSaved }: { batchI
     {missing.length > 0 && <p className="mt-2 text-xs text-amber-200">حقول ناقصة: {missing.map(field => correctionLabels[field]).join("، ")}</p>}
     {item.missing_fields.some(field => !isCorrectionField(field)) && <p className="mt-2 text-xs text-amber-200">هناك خطوة في قراءة المصدر لم تكتمل. حدّث النتائج لمتابعة حالتها.</p>}
     {conflicts.length > 0 && <p className="mt-2 text-xs text-rose-200">تعارض يحتاج قرارًا: {conflicts.map(field => isCorrectionField(field) ? correctionLabels[field] : "اتساق القيم المستخرجة").join("، ")}</p>}
-    {item.rejection_reason && <p className="mt-2 text-xs text-rose-200">سبب الاستبعاد: {item.rejection_reason}</p>}
+    {item.rejection_reason && <p className="mt-2 text-xs text-rose-200">سبب الاستبعاد: {historicalIntakeItemReason(item.rejection_reason)}</p>}
     {editing && <div className="mt-3 rounded-lg border border-cyan-300/15 bg-cyan-300/[.03] p-3">
       <p className="text-xs font-medium text-cyan-100">عدّل القيم ثم احفظها</p>
       <div className="mt-3 grid gap-2 sm:grid-cols-2">

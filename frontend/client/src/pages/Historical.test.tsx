@@ -41,6 +41,7 @@ vi.mock("@/lib/trpc", () => ({ trpc: { useUtils: () => ({ client: { capitalguard
 } } }));
 
 import Historical, { parseIntakeFiles, parseIntakeText } from "./Historical";
+import { toast } from "sonner";
 import { replayEventCopy } from "@shared/arabic-user-copy.generated";
 import { IntakeBatchView } from "@/components/ForwardResultsInspector";
 import { historicalIntakeAttempts } from "@/lib/historical-intake-attempt";
@@ -454,6 +455,43 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
     expect(screen.queryByText(channelCopy.deliveryAuditStates.edited)).toBeNull();
     expect(screen.queryByText(channelCopy.deliveryAuditStates.unavailable)).toBeNull();
     expect(readDelivery).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["CAPITALGUARD_CORE_API_403:Workspace role required", "لا يملك هذا الحساب صلاحية إرسال دفعات تاريخية. افتح حساب المحلل المخوّل."],
+    ["CAPITALGUARD_CORE_TIMEOUT", "لم تصل نتيجة الإرسال في الوقت المحدد. تحقّق من الدفعات الأخيرة قبل إعادة إرسال المحتوى نفسه."],
+    ["unexpected internal detail", "تعذّر تأكيد نتيجة الإرسال. تحقّق من الدفعات الأخيرة قبل إعادة إرسال المحتوى نفسه."],
+  ])("localizes a rejected send without confirming it or changing its recovery key (%s)", async (raw, arabic) => {
+    vi.mocked(toast.error).mockClear();
+    vi.mocked(toast.success).mockClear();
+    submit.mockRejectedValueOnce(new Error(raw));
+    render(<Historical />);
+    fireEvent.change(screen.getByRole("textbox", { name: "نص المحتوى" }), { target: { value: "Fixture message" } });
+    fireEvent.click(await screen.findByRole("button", { name: "استقبال وتحليل المحتوى" }));
+    await waitFor(() => expect(outcome).toHaveBeenCalledWith({ operationKey: submit.mock.calls[0][0].idempotencyKey }));
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(window.location.search).not.toContain("batch=");
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalledWith(arabic);
+    expect(toast.error).not.toHaveBeenCalledWith(raw);
+  });
+
+  it.each([
+    ["REJECTED", "raw_text exceeds 50000 characters; item not read", "النص أطول من خمسين ألف حرف، لذلك لم يُقرأ. قسّمه إلى رسائل أقصر.", "لم يُسجل"],
+    ["DUPLICATE", "Duplicate content within intake batch", "المحتوى مكرر داخل الدفعة نفسها، فلم يُسجّل مرة أخرى.", "مكرر"],
+    ["REJECTED", "PRIVATE_DIAGNOSTIC", "لم يُسجّل هذا العنصر. راجع محتواه ومصدره.", "لم يُسجل"],
+  ])("renders the saved %s status and an Arabic reason only", (status, raw, arabic, statusLabel) => {
+    const batch: Parameters<typeof IntakeBatchView>[0]["batch"] = {id: 7, ref: "HB-LAB-7", status: "REVIEW_REQUIRED", source_kind: "MANUAL_ADMIN_IMPORT", total_records: 1, accepted_records: 0, rejected_records: 1, processed_count: 1, changed_count: 0, result_status: "NO_CHANGE", created_at: null, items: [{
+      id: 31, order: 1, item_key: "item-1", status, semantic_status: status, parse_status: null,
+      source_verification: "UNVERIFIED", source_timestamp: null, raw_text: "Fixture item", missing_fields: [], conflicting_fields: [], canonical: {}, rejection_reason: raw,
+    }]};
+    const { container } = render(<IntakeBatchView batch={batch} onRefresh={vi.fn()} />);
+    expect(screen.getByText("مكرر/مرفوض: 1")).toBeTruthy();
+    expect(screen.getByText("نتيجة: لا تغيير")).toBeTruthy();
+    expect(screen.getAllByText(new RegExp(`^${statusLabel}`)).length).toBeGreaterThan(0);
+    expect(screen.getByText(`سبب الاستبعاد: ${arabic}`)).toBeTruthy();
+    expect(container.textContent).not.toContain(raw);
+    expect(batch.items[0]).toMatchObject({ status, rejection_reason: raw });
   });
 
   it("uses one keyed submission, preserves optional source details, and opens the returned batch", async () => {
