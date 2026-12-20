@@ -342,28 +342,37 @@ _PUBLIC_PROFIT_CLAIM = re.compile(
 # Normalize only the conservative veto markers. The opening claim and all
 # input passed to the actual historical classifier/reader stay untouched.
 _PUBLIC_MARKER_FOLD = str.maketrans("ىة", "يه", "ـًٌٍَُِّْٰ")
-# These are grammatical markers, not a recommendation extractor. Keep the
-# conditional particles, article/preposition forms and inflected stems together.
-_PUBLIC_NON_STATEMENT = re.compile(
-    r"[؟?]|(?<!\w)(?:إذا|اذا|إن|لو|لم|لن|ليس|ليست|هل|عندما|متي|حينما|حين|كلما|حالما"
-    r"|(?:في\s+|ب)(?:ال)?حال(?:ه)?|علي\s+[أا]ن|(?:ب|ال)?شرط(?:ا)?|شريطه"
-    r"|مشروط(?:ا|ه|ان|ين|ون|ات)?)(?!\w)"
+# Grammatical markers only. Conjunctions attach to either Arabic family;
+# nominal markers also take a preposition/article and a possessive ending.
+_PUBLIC_AR_CONNECTOR = r"[وف]?"
+_PUBLIC_AR_NOMINAL_PREFIX = r"(?:[بك]?(?:ال)?|ل(?:ل)?)"
+_PUBLIC_AR_POSSESSIVE = r"(?:نا|هما|هم|هن|ها|ه|كما|كم|كن|ك|ي)?"
+_PUBLIC_AR_CONDITION = (
+    # The two idioms exclude only their own token, not later conditions.
+    r"(?:[إا]ذا|إن(?!\s+شاء\s+الله(?!\w))|لو|لم|لن|ليس|ليست|هل|عندما|متي|حينما|حين|كلما|حالما|حتي|طالما"
+    r"|في\s+(?!الحال(?!\w))(?:ال)?حاله?|ب(?:ال)?حاله?|علي\s+[أا]ن"
+    rf"|{_PUBLIC_AR_NOMINAL_PREFIX}(?:شرط|شريطه|[اأإ]فتراض|رهن)(?:ا|{_PUBLIC_AR_POSSESSIVE})"
+    rf"|{_PUBLIC_AR_NOMINAL_PREFIX}مجرد\s+[أا]ن|مشروط(?:ا|ه|ان|ين|ون|ات)?)"
 )
+_PUBLIC_NON_STATEMENT = re.compile(rf"[؟?]|(?<!\w){_PUBLIC_AR_CONNECTOR}{_PUBLIC_AR_CONDITION}(?!\w)")
+
 # Level syntax = label, separator, optional modifier tokens, then a number
-# marker. Separators work on either side of modifiers (e.g. Entry: price vs
-# Entry price:). Bounded modifier tokens cannot consume ordinary prose.
-_PUBLIC_LEVEL_LABEL = (
-    r"(?:entr(?:y|ies)|sl|stop(?:[-\s]+loss)?|tp(?:[ \t]*[0-9]{1,2})?|targets?|take[-\s]+profit"
-    r"|(?:ال)?(?:دخول|وقف|هدف|[أا]هداف)(?:نا)?|(?:ال)?وقف\s+الخساره|ستوب)"
+# marker. Underscores are structural separators, not part of a word here.
+_PUBLIC_LEVEL_AR = (
+    rf"{_PUBLIC_AR_CONNECTOR}{_PUBLIC_AR_NOMINAL_PREFIX}"
+    rf"(?:(?:دخول|وقف|هدف|[أا]هداف|شراء|بيع|خروج|ستوب){_PUBLIC_AR_POSSESSIVE}|"
+    r"(?:(?:وقف|[إا]يقاف)\s+(?:ال)?خساره|(?:جني|[أا]خذ)\s+(?:ال)?ربح))"
 )
-_PUBLIC_LEVEL_SEPARATOR = r"(?:\s*(?:[:=：@–—-]\s*){1,3}|\s+)"
+_PUBLIC_LEVEL_EN = r"(?:entr(?:y|ies)|buy|sell|exit|sl|stop(?:[-_\s]+loss)?|tp|targets?|take[-_\s]+profit)(?:[0-9]{1,2})?"
+_PUBLIC_LEVEL_SEPARATOR = r"(?:\s*(?:[:=：@_–—-]\s*){1,3}|\s+)"
 _PUBLIC_LEVEL_MODIFIER = (
-    r"(?:عند|علي|من|[إا]لي|بسعر|(?:ال)?(?:سعر|مستوي|[أا]ول|ثاني|ثالث|رابع|خامس|سادس|سابع|ثامن|تاسع|عاشر)"
-    r"|at|(?:a|the)\s+(?:price|level)|price|level|of|from|to|first|second|third)"
+    r"(?:عند|علي|من|[إا]لي|بسعر|(?:ال)?(?:سعر|مستوي|منطقه|نقطه|[أا]ول|ثاني|ثالث|رابع|خامس|سادس|سابع|ثامن|تاسع|عاشر)"
+    r"|at|(?:a|the)\s+(?:price|level)|price|level|zone|point|of|from|to|first|second|third"
+    r"|(?:رقم|number|no\.?)\s*[0-9]{1,2})"
 )
 _PUBLIC_WRITTEN_LEVEL = re.compile(
-    rf"(?<!\w){_PUBLIC_LEVEL_LABEL}(?!\w){_PUBLIC_LEVEL_SEPARATOR}"
-    rf"(?:{_PUBLIC_LEVEL_MODIFIER}(?!\w){_PUBLIC_LEVEL_SEPARATOR}){{0,4}}[$€£]?\d", re.I,
+    rf"(?<![^\W_])(?:{_PUBLIC_LEVEL_AR}|{_PUBLIC_LEVEL_EN})(?![^\W_]){_PUBLIC_LEVEL_SEPARATOR}"
+    rf"(?:{_PUBLIC_LEVEL_MODIFIER}(?![^\W_]){_PUBLIC_LEVEL_SEPARATOR}){{0,4}}[$€£]?\d", re.I,
 )
 
 

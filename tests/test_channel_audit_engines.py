@@ -828,6 +828,51 @@ def test_plain_retrospective_profit_claim_remains_a_saved_exclusion(text):
     assert state.value == "EXCLUDED" and reason == label["kind"] == "SUCCESS_CLAIM"
 
 
+@pytest.mark.parametrize("suffix", [
+    "وبشرط الإغلاق الآن", "فإذا أغلقنا", "ولو أغلقنا", "وعندما نغلق", "وفي حاله الإغلاق",
+    "بالشرط أن نغلق", "بافتراض الإغلاق الآن", "رهناً بالإغلاق", "بمجرد أن نغلق",
+    "حتى نغلق الآن", "طالما أغلقنا الآن",
+])
+def test_public_profit_veto_composes_arabic_connectors_and_condition_families(suffix):
+    assert not audit._public_profit_claim(f"تم تحقيق ربح {suffix}")
+
+
+@pytest.mark.parametrize("level", [
+    "والدخول عند 100", "وهدفنا 110", "هدفه 110", "الستوب: 98", "جني الربح: 110",
+    "إيقاف الخسارة: 98", "الشراء عند 100", "الخروج عند 110", "الهدف رقم 1: 110",
+    "stop_loss: 98", "take_profit: 110", "entry_price: 100", "target1: 110",
+    "entry zone: 100", "entry point: 100", "buy at 100", "exit price 110",
+])
+def test_public_profit_veto_composes_written_level_labels_and_notation(level):
+    assert not audit._public_profit_claim(f"تم تحقيق ربح في الصفقة السابقة / {level}")
+
+
+@pytest.mark.parametrize("suffix", ["في الحال", "بنسبة 20% إن شاء الله"])
+def test_public_profit_completed_outcome_idioms_are_not_conditions(suffix):
+    from types import SimpleNamespace
+    receipt = SimpleNamespace(raw_text=f"تم تحقيق ربح {suffix}", metadata_json={},
+                              validation_status="STAGED", source_message_timestamp=AT)
+    state, reason, label = audit._initial_item(receipt, now=AT + timedelta(days=2))
+    assert state.value == "EXCLUDED" and reason == label["kind"] == "SUCCESS_CLAIM"
+
+
+@pytest.mark.parametrize("suffix", ["في الحال إذا أغلقنا", "إن شاء الله ولو أغلقنا", "وإن شاء الله وبشرط الإغلاق"])
+def test_public_profit_idiom_does_not_hide_an_independent_condition(suffix):
+    assert not audit._public_profit_claim(f"تم تحقيق ربح {suffix}")
+
+
+
+def test_public_profit_veto_is_compositional_for_affixes_and_structured_aliases():
+    for stem in ("شرط", "افتراض", "رهن"):
+        for prefix in ("", "ال", "و", "فال", "ب", "بال", "وب", "فب", "ل", "لل", "ك", "كال"):
+            assert not audit._public_profit_claim(f"تم تحقيق ربح {prefix}{stem} الإغلاق")
+    for stem in ("دخول", "هدف", "وقف", "خروج", "شراء", "بيع"):
+        for label in (f"وال{stem}", f"فبال{stem}", f"و{stem}ها", f"ف{stem}هم", f"ب{stem}نا"):
+            assert not audit._public_profit_claim(f"تم تحقيق ربح في الصفقة السابقة / {label} عند 110")
+    for level in ("sell_at 100", "sell_price: 100", "exit_point 110", "stop_loss@98", "target2 level: 120"):
+        assert not audit._public_profit_claim(f"تم تحقيق ربح إن شاء الله / {level}")
+
+
 def test_regular_public_audit_price_fixture_has_valid_ohlc():
     candles, _ = PriceFixture().fetch()
     assert all(c.low <= min(c.open, c.close) <= max(c.open, c.close) <= c.high for c in candles)
