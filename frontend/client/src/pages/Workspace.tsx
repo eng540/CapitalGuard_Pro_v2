@@ -148,7 +148,7 @@ function PrivateLedgerSummary() {
 }
 
 export default function Workspace() {
-  const {user} = useAuth();
+  const {user, loading: authLoading, error: authError} = useAuth();
   const canCreate = canOpenWorkspace(user?.role,"create", user?.canCreateRecommendation);
   const analystMode = user?.role === "analyst";
   const [managingChannels, setManagingChannels] = React.useState(() => typeof window !== "undefined" && window.location.hash === "#my-channels");
@@ -287,7 +287,8 @@ export default function Workspace() {
         {showExportScope ? <PrivateLedgerSummary/> : null}
       </section>
     </section>
-    <ClosedResultsArchive open={showArchive} onToggle={() => setShowArchive(open => !open)}/>
+    <ClosedResultsArchive open={showArchive} onToggle={() => setShowArchive(open => !open)}
+      accountId={!authLoading && !authError ? user?.id : undefined}/>
     <FunnelLifecycle value={funnel} loading={snapshot.isLoading} time={model?.as_of} refreshing={stale}/>
     <div className="mt-6 grid gap-2"><CoreConnectionStatus/><LiveSignalStatus/></div>
     {model ? <>

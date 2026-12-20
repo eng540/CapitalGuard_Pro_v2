@@ -5,20 +5,110 @@ import { useTradeCommandReceipt } from "@/lib/use-trade-command-receipt";
 import { RecommendationChart } from "@/components/RecommendationChart";
 import { recordedChartPlan, recordedPrice, recordedShare, recordedUtcTimestamp } from "@/lib/recommendation-chart-values";
 import { WorkspaceReadState } from "@/components/WorkspaceReadState";
-import { withWorkspaceQuery } from "@/lib/workspace-navigation";
+import { closedArchiveReturnHref, closedArchiveSelection, withWorkspaceQuery } from "@/lib/workspace-navigation";
+import { usePrivateReadOnline } from "@/lib/private-read-online";
+import { hasFreshAnalystAuthorization as hasFreshAuthorization } from "@/lib/analyst-authorization-freshness";
+import { ClosedResultFacts } from "@/components/ClosedResultsArchive";
+import { CoreReadStamp } from "@/components/TodayBoard";
+import { analystClosedScope, closedResultMissing, personalClosedScope } from "@shared/closed-results";
 import DashboardLayout from "@/components/DashboardLayout";
 import { SectionTitle, StatusPill } from "@/components/finance-ui";
 import { trpc } from "@/lib/trpc";
 import { traderStatusLabel } from "@/lib/trader-status-copy";
 import { BellRing, CircleGauge, X } from "lucide-react";
 import React, { useEffect, useRef, useState } from "react";
-import { useLocation, useSearch } from "wouter";
+import { skipToken } from "@tanstack/react-query";
+import { Link, useLocation, useSearch } from "wouter";
 import type { CoreTraderRecommendation } from "../../../server/core-adapter";
 
 export default function Recommendations() {
   const identity = trpc.auth.me.useQuery(undefined, { retry: false });
+  const search = useSearch();
   const accountId = identity.isError || identity.fetchStatus === "paused" ? undefined : identity.data?.id;
+  if (new URLSearchParams(search).has("closedScope")) {
+    return <ClosedResultJourney key={`${accountId ?? "unverified"}:${search}`} selection={closedArchiveSelection(search)}
+      accountId={accountId} verifying={identity.isFetching} analyst={identity.data?.role === "analyst"}/>;
+  }
   return <RecommendationsWorkspace key={accountId ?? "unverified"} accountId={accountId}/>;
+}
+
+const closureEventNames: Readonly<Record<string, string>> = {
+  ACTIVATED: "تفعيل مسجّل", TRADE_ACTIVATED: "تفعيل مسجّل", CREATED_ACTIVE: "إنشاء في حالة مفعّلة", CREATED_PENDING: "إنشاء بانتظار التفعيل",
+  FINAL_CLOSE: "إغلاق نهائي مسجّل", CLOSED: "إغلاق مسجّل", TRADE_CLOSED: "إغلاق مسجّل", MANUAL_CLOSE: "إغلاق يدوي مسجّل",
+  SOURCE_CLOSED: "إغلاق مسجّل من المصدر", PARTIAL: "خروج جزئي مسجّل", PARTIAL_EXIT: "خروج جزئي مسجّل",
+  MANUAL_PARTIAL_CLOSE: "خروج جزئي يدوي مسجّل", SOURCE_PARTIAL: "خروج جزئي مسجّل من المصدر",
+  SL_HIT: "بلوغ الوقف حسب السجل", STOP_LOSS_HIT: "بلوغ الوقف حسب السجل", SL_UPDATED: "تحديث الوقف", TP_UPDATED: "تحديث الأهداف",
+  ADMINISTRATIVELY_CLOSED: "إغلاق إداري مسجّل",
+};
+function closureEventLabel(kind: string) {
+  const target = /^TP([1-9][0-9]?)_HIT$/.exec(kind);
+  return target ? `بلوغ الهدف ${target[1]} حسب السجل` : (closureEventNames[kind] ?? "حدث مسجّل غير مصنّف هنا");
+}
+
+type ClosedJourneyProps = {
+  selection:ReturnType<typeof closedArchiveSelection>; accountId?:number; verifying:boolean; analyst:boolean;
+};
+function ClosedResultJourney(props: ClosedJourneyProps) {
+  const online = usePrivateReadOnline();
+  return <DashboardLayout><main dir="rtl" className="mx-auto max-w-[850px]">
+    <h1 className="text-2xl font-semibold">نتائجي المغلقة</h1>
+    {online ? <ClosedResultRead {...props}/>
+      : <ClosedJourneySheet><WorkspaceReadState state="failure" message="القراءة غير متاحة دون اتصال. لم نعرض نسخة قديمة."/></ClosedJourneySheet>}
+  </main></DashboardLayout>;
+}
+
+function ClosedResultRead({ selection, accountId, verifying, analyst }: ClosedJourneyProps) {
+  // Remount on reconnect. A cached success must not paint before the new read starts.
+  const input = !verifying && accountId && selection && (selection.scope === personalClosedScope || analyst)
+    ? {...selection, accountId} : skipToken;
+  const enabled = input !== skipToken;
+  const read = trpc.capitalguard.closedResultEvidence.useQuery(input, {enabled, retry:false, gcTime:0,
+    refetchOnMount:"always", refetchOnReconnect:"always", refetchOnWindowFocus:"always"});
+  const authorization = read.data?.authorization;
+  const frame = read.data?.read;
+  const current = hasFreshAuthorization(enabled, read) && selection && authorization?.accountId === accountId
+    && authorization && selection.scope === frame?.scope && authorization.scope === frame.scope
+    && selection.ref === frame.row.public_ref && authorization.ref === selection.ref ? frame : undefined;
+  const denied = read.error?.data?.code === "NOT_FOUND" || read.error?.data?.code === "FORBIDDEN";
+  const title = current?.scope === analystClosedScope ? "دليل نتيجة توصية المحلل" : current ? "دليل نتيجة الصفقة الشخصية" : undefined;
+  return <ClosedJourneySheet title={title} reference={current?.row.public_ref ?? undefined} selection={current ? selection : null}>
+    {read.fetchStatus === "paused" ? <WorkspaceReadState state="failure" message="القراءة غير متاحة دون اتصال. لم نعرض نسخة قديمة."/>
+      : verifying || (enabled && read.isFetching) ? <WorkspaceReadState state="loading" message="جارٍ التحقق من الحساب ودليل السجل…"/>
+      : !enabled || denied ? <WorkspaceReadState state="failure" message={closedResultMissing}/>
+      : !current ? <WorkspaceReadState state="failure" message="تعذرت قراءة دليل النتيجة. لم نعرض بيانات بديلة."
+          onRetry={() => { void read.refetch({cancelRefetch:false}); }}/>
+      : <>
+        <CoreReadStamp source="سجل إغلاق Core" time={current.as_of}/>
+        <section aria-label="النتيجة المسجلة" className="space-y-2 rounded-xl border border-white/10 p-3">
+          <ClosedResultFacts row={current.row}/>
+          <p className="text-xs text-muted-foreground">عائد سعري، لا عائد رأس مال. هذه قراءة فقط، ولا تعني أمر تداول أو إثبات تنفيذ لدى وسيط.</p>
+        </section>
+        <section aria-label="أحداث السجل" className="space-y-2">
+          <h3 className="font-semibold">الأحداث المسجّلة</h3>
+          {current.events.length ? <ol className="space-y-1 text-sm">{current.events.map((event, index) => {
+            const time = recordedUtcTimestamp(event.event_timestamp);
+            return <li key={index} className="flex flex-wrap justify-between gap-1 rounded-lg bg-white/[.035] p-2">
+              <span>{closureEventLabel(event.event_type)}</span>{time ? <time dateTime={event.event_timestamp ?? undefined}><bdi dir="ltr">{time}</bdi></time> : <span>وقت الحدث غير متاح</span>}
+            </li>;
+          })}</ol> : <p className="text-sm text-muted-foreground">لا توجد أحداث مسجّلة متاحة لهذا الصف.</p>}
+          {current.has_more_events ? <p className="text-xs text-muted-foreground">تظهر أحدث 40 حدثًا فقط.</p> : null}
+        </section>
+      </>}
+  </ClosedJourneySheet>;
+}
+
+function ClosedJourneySheet({ title = "دليل النتيجة المغلقة", reference, selection = null, children }: {
+  title?:string; reference?:string; selection?:ClosedJourneyProps["selection"]; children:React.ReactNode;
+}) {
+  const [, navigate] = useLocation();
+  const returnHref = closedArchiveReturnHref(selection);
+  return <TradeDetailSheet title={title} reference={reference} onClose={() => navigate(returnHref)}>
+    <div className="space-y-4 pt-4">{children}
+      <Link className="inline-flex min-h-11 items-center rounded-lg border border-cyan-300/35 px-3 text-sm text-cyan-100" href={returnHref}>
+        {selection ? "العودة إلى نفس الصف في الأرشيف" : "العودة إلى أرشيف نتائجي"}
+      </Link>
+    </div>
+  </TradeDetailSheet>;
 }
 
 function RecommendationsWorkspace({ accountId }: { accountId: number | undefined }) {
@@ -241,10 +331,10 @@ function RecommendationsWorkspace({ accountId }: { accountId: number | undefined
   }
 }
 
-function TradeDetailSheet({ reference, onClose, children }: { reference: string; onClose: () => void; children: React.ReactNode }) {
+function TradeDetailSheet({ reference, title = "تفاصيل الصفقة والمتابعة", onClose, children }: { reference?: string; title?:string; onClose: () => void; children: React.ReactNode }) {
   return <section className="fixed inset-x-4 bottom-4 z-50 mx-auto max-h-[calc(100dvh-2rem)] max-w-3xl overflow-y-auto overscroll-contain scroll-pt-20 rounded-3xl border border-cyan-300/20 bg-slate-950/95 shadow-2xl backdrop-blur" aria-labelledby="trade-details-title" aria-live="polite">
     <header className="sticky top-0 z-10 flex items-start justify-between gap-2 border-b border-white/10 bg-slate-950 px-4 py-3 sm:px-5">
-      <div className="min-w-0"><bdi className="block break-all font-mono text-xs text-cyan-300">{reference}</bdi><h2 id="trade-details-title" className="mt-1 text-lg font-semibold">تفاصيل الصفقة والمتابعة</h2></div>
+      <div className="min-w-0">{reference ? <bdi className="block break-all font-mono text-xs text-cyan-300">{reference}</bdi> : null}<h2 id="trade-details-title" className="mt-1 text-lg font-semibold">{title}</h2></div>
       <button type="button" onClick={onClose} aria-label="إغلاق التفاصيل" className="grid size-11 shrink-0 place-items-center rounded-lg text-muted-foreground hover:bg-white/10 focus-visible:outline-2 focus-visible:outline-cyan-300"><X className="size-4" aria-hidden="true" /></button>
     </header>
     <div className="px-4 pb-4 sm:px-5 sm:pb-5">{children}</div>

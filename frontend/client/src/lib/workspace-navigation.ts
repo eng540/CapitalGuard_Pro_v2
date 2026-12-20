@@ -1,3 +1,4 @@
+import { analystClosedScope, personalClosedScope, type ClosedResultScope } from "@shared/closed-results";
 import type { AnalystDays } from "@/components/AnalystScopedMetrics";
 import type { AnalystMarket } from "../../../server/core-adapter";
 import { workspacePaths, type WorkspaceDestination } from "@shared/workspace-access";
@@ -55,4 +56,23 @@ export function analystProofHref(code: unknown, ref: unknown, market: unknown, d
     || (market !== "Spot" && market !== "Futures")) return null;
   const path = `${workspacePaths.analysts}/${encodeURIComponent(code)}/proof/${encodeURIComponent(ref)}`;
   return days === undefined ? withWorkspaceQuery(path, "", "", {market}) : analystScopeLink(path, market, days);
+}
+
+
+export function closedArchiveSelection(search: string): {scope:ClosedResultScope; ref:string} | null {
+  const params = new URLSearchParams(search);
+  const scopes = params.getAll("closedScope"), refs = params.getAll("ref");
+  const scope = scopes[0], ref = refs[0];
+  return scopes.length === 1 && refs.length === 1 && (scope === personalClosedScope || scope === analystClosedScope)
+    && ref && ref.length <= 40 && ref.trim() === ref && !/[\u0000-\u001f\u007f]/.test(ref) ? {scope, ref} : null;
+}
+
+export function closedArchiveDetailHref(scope: ClosedResultScope, ref: string) {
+  return withWorkspaceQuery("/recommendations", "", "", {ref, closedScope: scope});
+}
+
+export function closedArchiveReturnHref(selection: ReturnType<typeof closedArchiveSelection>) {
+  return withWorkspaceQuery(workspacePaths.positions, "", "#closed-results", {
+    closedScope: selection?.scope ?? null, ref: selection?.ref ?? null,
+  });
 }

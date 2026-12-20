@@ -9,7 +9,11 @@ let queryState: Record<string, unknown>;
 let recommendationsState: Record<string, unknown>;
 let alertState: Record<string, unknown>;
 let archiveState: Record<string, unknown>;
-const archiveRead=vi.fn((_input?: undefined, _options?: {retry:boolean;refetchOnWindowFocus:boolean})=>archiveState);
+const archiveRead=vi.fn((input?: {accountId:number}, _options?: {retry:boolean;refetchOnWindowFocus:unknown})=>({
+  fetchStatus:"idle", isFetchedAfterMount:true, isSuccess:!archiveState.isError, isPending:false,
+  ...archiveState,
+  data:archiveState.data ? {accountId:input?.accountId, ...(archiveState.data as object)} : undefined,
+}));
 let channelState: Record<string, unknown>;
 let channelMutationPending: boolean;
 const readChannels = vi.fn((_input: { afterId: number }) => channelState);
@@ -17,7 +21,7 @@ let ledgerState: Record<string, unknown>;
 const ledgerRead = vi.fn((_input?: undefined, _options?: { refetchOnWindowFocus: boolean; retry: boolean }) => ledgerState);
 const setFollowing = vi.fn();
 
-vi.mock("@/_core/hooks/useAuth", () => ({useAuth: () => ({user: authUser})}));
+vi.mock("@/_core/hooks/useAuth", () => ({useAuth: () => ({user: {id:71,...authUser}})}));
 vi.mock("@/components/DashboardLayout", () => ({ default: ({ children }: { children: React.ReactNode }) => <main>{children}</main> }));
 vi.mock("@/components/CoreConnectionStatus", () => ({ default: () => <div>Core connected</div> }));
 vi.mock("@/components/LiveSignalStatus", () => ({ default: () => <div>Signals live</div> }));

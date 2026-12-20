@@ -34,7 +34,8 @@ from capitalguard.interfaces.telegram.parsers import parse_targets_list
 from capitalguard.application.services.audit_service import AuditService
 from capitalguard.application.services.channel_post_edit_audit import ALERT as POST_EDIT_ALERT
 from capitalguard.application.services.personal_alert_receipts import read_personal_alert_receipts
-from capitalguard.application.services.closed_results_archive import ArchiveUnavailable, read_closed_results_archive
+from capitalguard.application.services.closed_results_archive import (ArchiveUnavailable, read_closed_results_archive,
+    read_closed_result_evidence)
 from capitalguard.application.services.recorded_trade_chart_result import recorded_trade_chart_result
 from capitalguard.application.services.user_trade_command_outcome import TradeCommandAction, read_user_trade_command_outcome
 from capitalguard.application.services.channel_following import StaleChannelFollowing, list_channel_following, set_channel_following
@@ -1109,6 +1110,10 @@ def get_closed_results_archive(telegram_id: str, request: Request):
             or int(telegram_id) > 2**53 - 1
             or request.headers.getlist("x-capitalguard-archive-actor") != [telegram_id]):
         raise refusal
+    scopes = request.query_params.getlist("scope")
+    refs = request.query_params.getlist("ref")
+    if (scopes or refs) and (len(scopes) != 1 or len(refs) != 1):
+        raise HTTPException(status_code=404, headers=private, detail="NOT_FOUND")
     with independent_read_session() as session:
         if session.get_bind().dialect.name == 'postgresql':
             session.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY'))
@@ -1120,11 +1125,14 @@ def get_closed_results_archive(telegram_id: str, request: Request):
                 raise
             raise refusal from None
         try:
-            archive = read_closed_results_archive(session, actor)
+            archive = (read_closed_result_evidence(session, actor, scopes[0], refs[0])
+                       if scopes else read_closed_results_archive(session, actor))
         except ArchiveUnavailable:
             raise HTTPException(status_code=503, headers=private, detail={
                 "code": "CLOSED_RESULTS_UNAVAILABLE", "message": "تعذرت قراءة أرشيف النتائج المتسق من Core.",
             }) from None
+        if archive is None:
+            raise HTTPException(status_code=404, headers=private, detail="NOT_FOUND")
         return JSONResponse(archive, headers=private)
 
 
