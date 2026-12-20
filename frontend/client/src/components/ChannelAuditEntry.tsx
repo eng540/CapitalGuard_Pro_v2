@@ -71,6 +71,7 @@ const comparisonCopy = {
 } as const;
 
 const unresolvedClaimCopy = new Map<string, string>([
+  ["CLAIM_DUPLICATE_TEXT", "نص الادعاء مكرر في هذه العينة ولا يُعد دليلاً مستقلاً."],
   ["CLAIM_POST_NOT_USABLE", "بيانات منشور الادعاء لا تكفي للتحقق منه أو أنه خارج النطاق."],
   ["ORIGINAL_REPLY_NOT_OBSERVED", "لم يظهر رد صريح يربط هذا الادعاء بمنشور أصلي."],
   ["ORIGINAL_NOT_IN_SAMPLE", "المنشور المشار إليه غير موجود ضمن هذه العينة المحفوظة."],
@@ -79,6 +80,7 @@ const unresolvedClaimCopy = new Map<string, string>([
   ["ORIGINAL_TERMS_NOT_PROVEN", "المنشور المشار إليه لا يحتوي شروط توصية مثبتة للمقارنة."],
   ["ORIGINAL_REPLAY_NOT_VERIFIED", "لم تكتمل محاكاة موثقة للمنشور الأصلي."],
   ["ORIGINAL_REPLAY_OUTSIDE_CLAIM_WINDOW", "وقت نشر الادعاء بعد نهاية نافذة المحاكاة المسجّلة."],
+  ["ORIGINAL_REPLAY_INTRACANDLE_ORDER_NOT_PROVEN", "لم يثبت ترتيب تعبئة الدخول وإصابة الهدف داخل الشمعة نفسها."],
   ["CLAIM_PROFIT_BASIS_NOT_PROVEN", "إصابة هدف سعري لا تثبت الربح المعلن؛ لم يُسجّل أساس قابل للمقارنة لهذا الربح."],
 ]);
 

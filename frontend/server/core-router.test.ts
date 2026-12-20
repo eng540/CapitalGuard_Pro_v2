@@ -305,10 +305,10 @@ describe("saved audit item evidence contract", () => {
     await expect(status({ ...fullItem, raw_text: "not part of the audit projection" })).resolves.toEqual({ audit: { ...audit, items: [fullItem] } });
   });
 
-  it("keeps the saved unresolved claim reason without passing private fields or free-form text", async () => {
+  it.each(["ORIGINAL_REPLY_NOT_OBSERVED", "ORIGINAL_REPLAY_INTRACANDLE_ORDER_NOT_PROVEN", "CLAIM_DUPLICATE_TEXT"])("keeps saved reason %s without passing private fields or free-form text", async reason => {
     const baseItem = {...fullItem, classification:"SUCCESS_CLAIM", claim_vs_replay:"ORIGINAL_NOT_VERIFIED"};
-    await expect(status({...baseItem, claim_unresolved_reason:"ORIGINAL_REPLY_NOT_OBSERVED", raw_text:"private"}))
-      .resolves.toEqual({audit:{...audit, items:[{...baseItem,claim_unresolved_reason:"ORIGINAL_REPLY_NOT_OBSERVED"}]}});
+    await expect(status({...baseItem, claim_unresolved_reason:reason, raw_text:"private"}))
+      .resolves.toEqual({audit:{...audit, items:[{...baseItem,claim_unresolved_reason:reason}]}});
     await expect(status({...baseItem, claim_unresolved_reason:"private unexpected text"}))
       .resolves.toEqual({audit:{...audit,items:[{...baseItem,claim_unresolved_reason:undefined}]}});
   });

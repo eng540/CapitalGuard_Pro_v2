@@ -339,11 +339,13 @@ _PUBLIC_PROFIT_CLAIM = re.compile(
     r"\A\s*(?:(?:#[A-Z0-9]{2,24}|[A-Z0-9]{2,15}USDT)\s+)*(?:عملات\s+)?(?:تم\s+تحقيق|حققنا)\s+(?:ال)?ربح[ًا]*(?!\w)",
     re.I,
 )
-_PUBLIC_NON_STATEMENT = re.compile(r"[؟?]|(?<!\w)(?:إذا|اذا|إن|لو|لم|لن|ليس|ليست|هل)(?!\w)")
+_PUBLIC_NON_STATEMENT = re.compile(
+    r"[؟?]|(?<!\w)(?:إذا|اذا|إن|لو|لم|لن|ليس|ليست|هل|بشرط|شريطة|في\s+حال(?:ة)?|على\s+أن)(?!\w)"
+)
 _PUBLIC_WRITTEN_LEVEL = re.compile(
     r"(?<!\w)(?:entr(?:y|ies)|sl|stop(?:[ \t]+loss)?|tp(?:[ \t]*[0-9]{1,2}(?=[ \t]*[:=：-]|[ \t]+\d))?"
     r"|targets?|(?:ال)?دخول|(?:ال)?وقف(?:[ \t]+الخسارة)?|ستوب|(?:ال)?هدف|(?:ال)?[أا]هداف)"
-    r"(?:[ \t]*[:=：–-][ \t]*|[ \t]+)\$?\d", re.I,
+    r"(?:[ \t]*[:=：–-][ \t]*|[ \t]+)(?:(?:عند(?:[ \t]+مستوى)?|بسعر|على|at)[ \t]+)?\$?\d", re.I,
 )
 
 
@@ -502,15 +504,18 @@ def _apply_saved_claim_comparison(item, original, *, text, claim_at):
     hits = sorted((r for r in original.get("replay_target_hits") or [] if r.get("index") and r.get("at")), key=lambda row: row["at"])
     activated_at = original.get("replay_activated_at")
     activated = datetime.fromisoformat(activated_at) if activated_at else None
-    # Both numbered and unnumbered claims require the same verified fill
-    # before the hit and a proof candle closed by the time of the claim.
+    # Both claim forms require a strictly earlier verified fill. Equal OHLCV
+    # timestamps can be the same candle open, not proof of touch order.
+    # Do not treat event list order or candle closure as independent evidence.
     observed_hits = [(r, datetime.fromisoformat(r["at"])) for r in hits
                      if claimed is None or r["index"] == claimed]
     prior_hits = [(r, at) for r, at in observed_hits if at + timedelta(minutes=1) <= claim_at]
-    hit = next((r for r, at in prior_hits if activated is not None and activated <= at), None)
+    hit = next((r for r, at in prior_hits if activated is not None and activated < at), None)
     if hit is not None:
         item["claim_vs_replay"] = f"ORIGINAL_REPLAY_TP{hit['index']}_HIT"
         item["claim_target_hit_at"] = hit["at"]
+    elif activated is not None and any(activated == at for _, at in prior_hits):
+        item["claim_unresolved_reason"] = "ORIGINAL_REPLAY_INTRACANDLE_ORDER_NOT_PROVEN"
     elif _claim_outside_replay_window(original, claim_at):
         item["claim_unresolved_reason"] = "ORIGINAL_REPLAY_OUTSIDE_CLAIM_WINDOW"
     elif activated is None or activated > claim_at or prior_hits:
@@ -543,7 +548,9 @@ def _link_updates_and_claims(session, batch_id):
             claimed = classify_message(text).get("claimed_target_index")
             if claimed is not None:
                 item["claimed_target_index"] = claimed
-        if item.get("reason") in {"EDIT_MARKER_VISIBLE", "REPOST_OUTSIDE_SCOPE", "TEXT_OR_TIMESTAMP_UNAVAILABLE"}:
+        if item.get("reason") == "DUPLICATE_TEXT":
+            item["claim_unresolved_reason"] = "CLAIM_DUPLICATE_TEXT"
+        elif item.get("reason") in {"EDIT_MARKER_VISIBLE", "REPOST_OUTSIDE_SCOPE", "TEXT_OR_TIMESTAMP_UNAVAILABLE"}:
             item["claim_unresolved_reason"] = "CLAIM_POST_NOT_USABLE"
         elif parent_id is None:
             item["claim_unresolved_reason"] = "ORIGINAL_REPLY_NOT_OBSERVED"

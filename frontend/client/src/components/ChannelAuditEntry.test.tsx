@@ -495,6 +495,19 @@ describe("per-post claim evidence in the public audit result", () => {
     expect(list.queryByText("وقت الإصابة المسجّل:")).toBeNull();
   });
 
+  it.each([
+    ["ORIGINAL_REPLAY_INTRACANDLE_ORDER_NOT_PROVEN", "لم يثبت ترتيب تعبئة الدخول وإصابة الهدف داخل الشمعة نفسها."],
+    ["CLAIM_DUPLICATE_TEXT", "نص الادعاء مكرر في هذه العينة ولا يُعد دليلاً مستقلاً."],
+  ] as const)("shows the named uncertainty %s without a supported hit or a hit time", (code, reason) => {
+    const list = showComparisons([original, { ...claim, claimed_target_index: 1,
+      linked_message_id: code === "CLAIM_DUPLICATE_TEXT" ? undefined : original.message_id,
+      claim_vs_replay: "ORIGINAL_NOT_VERIFIED", claim_unresolved_reason: code, claim_target_hit_at: observedHit }]);
+    expect(list.getByText("لا حكم مؤكد")).toBeTruthy();
+    expect(list.getByText(reason)).toBeTruthy();
+    expect(list.queryByText("وقت الإصابة المسجّل:")).toBeNull();
+    expect(list.queryByText(code)).toBeNull();
+  });
+
   it("does not infer a hit time from the claim's publication or another target and does not invent source links", () => {
     const list = showComparisons([original, { ...claim, source_uri: "https://elsewhere.test/fake", claimed_target_index: 1,
       claim_vs_replay: "ORIGINAL_REPLAY_TP1_HIT", claim_target_hit_at: "invalid-date" },

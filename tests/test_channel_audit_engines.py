@@ -16,7 +16,7 @@ from capitalguard.application.services.historical_market_replay_service import M
 from capitalguard.domain.coverage import CoverageStatus, HistoricalCoverage
 from capitalguard.application.services.historical_web_intake_service import HistoricalWebIntakeError, HistoricalWebIntakeService
 from capitalguard.infrastructure.db.models import (
-    Base, HistoricalImportBatch, HistoricalReplayRun, HistoricalSignal, HistoricalSignalEvidence,
+    Base, HistoricalImportBatch, HistoricalReplayRun, HistoricalSignal, HistoricalSignalEvidence, HistoricalSignalEvent,
     HistoricalSignalMaterialization, Recommendation, User, UserTrade,
 )
 
@@ -47,7 +47,8 @@ class PriceFixture:
 
     def fetch(self, **_kwargs):
         self.calls += 1
-        return [MarketCandle("BTCUSDT", "Spot", AT + timedelta(minutes=i), Decimal("100"), Decimal("111"),
+        # Entry fills on the first candle; the target needs a later one.
+        return [MarketCandle("BTCUSDT", "Spot", AT + timedelta(minutes=i), Decimal("100"), Decimal("106" if i == 0 else "111"),
                              Decimal("98"), Decimal("110"), Decimal("1"), "CORE_FIXTURE_PRICE") for i in range(1441)], "fixture"
 
 
@@ -592,7 +593,8 @@ async def test_claim_comparison_survives_save_and_reread(isolated):
         assert claim["linked_message_id"] == "14"
         assert claim["claimed_target_index"] == 1
         assert claim["claim_vs_replay"] == "ORIGINAL_REPLAY_TP1_HIT"
-        assert claim["claim_target_hit_at"]
+        original = next(item for item in saved["items"] if item["message_id"] == "14")
+        assert datetime.fromisoformat(original["replay_activated_at"]) < datetime.fromisoformat(claim["claim_target_hit_at"])
 
 
 @pytest.mark.asyncio
@@ -710,3 +712,80 @@ async def test_public_profit_note_does_not_exclude_a_complete_new_recommendation
     assert result['items'][0]['classification'] == 'COMPLETE'
     assert result['report']['excluded'] == 0
     assert result['report']['coverage'] == history['coverage'] == {'numerator':1,'denominator':1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("claim_text, target_index", [("TP1 hit", 1), ("target reached", None)],
+                         ids=["numbered", "unnumbered"])
+async def test_same_minute_touch_is_unresolved_after_saved_read(isolated, claim_text, target_index):
+    class TouchProvider:
+        def fetch(self, **_kwargs):
+            bars = [MarketCandle("BTCUSDT", "Spot", AT + timedelta(minutes=i), Decimal("105"),
+                                 Decimal("106" if i == 0 else "111"),
+                                 Decimal("102" if i == 0 else "99"), Decimal("105"), Decimal("1"),
+                                 "CORE_FIXTURE_PRICE") for i in range(1441)]
+            return bars, "fixture"
+
+    with isolated() as session:
+        key = audit.reserve_public_audit(session, actor_id=1, source=SOURCE).id
+
+    def snapshot(source, *, on_progress):
+        return PublicChannelSnapshot(source, datetime.now(timezone.utc), (
+            PublicPostSnapshot(1, AT, RAW, False, False),
+            PublicPostSnapshot(2, AT + timedelta(hours=2), claim_text, False, False, reply_to_message_id=1),
+        ), 1, True)
+
+    await audit.execute_public_audit(key, sessions=isolated, read_source=snapshot,
+                                     extractor=fixture_reader, provider=TouchProvider())
+    with isolated() as session:
+        result = audit.public_audit_status(session, actor_id=1, audit_id=key)
+        events = {event.event_type: event for event in session.scalars(select(HistoricalSignalEvent))}
+        assert events["ACTIVATED"].event_data["fill_kind"] == "TOUCH"
+        assert events["ACTIVATED"].event_timestamp == events["TP1"].event_timestamp
+        assert all(events[k].replay_status == "VERIFIED" for k in ("ACTIVATED", "TP1"))
+    claim = next(item for item in result["items"] if item["message_id"] == "2")
+    assert claim.get("claimed_target_index") == target_index
+    assert claim["linked_message_id"] == "1"
+    assert claim["claim_vs_replay"] == "ORIGINAL_NOT_VERIFIED"
+    assert claim["claim_unresolved_reason"] == "ORIGINAL_REPLAY_INTRACANDLE_ORDER_NOT_PROVEN"
+    assert "claim_target_hit_at" not in claim
+    assert result["report"]["coverage"] == {"numerator": 1, "denominator": 1}
+
+
+@pytest.mark.parametrize("text", [
+    "تم تحقيق ربح في الصفقة السابقة / الدخول عند 100، الوقف عند 98، الهدف عند 110",
+    "تم تحقيق ربح في الصفقة السابقة / Entry at 100 / Stop loss at 98 / Target at 110",
+    "تم تحقيق ربح في حال أغلقنا الآن",
+    "تم تحقيق ربح بشرط\nأن نغلق الآن",
+], ids=["arabic-level-at", "english-level-at", "in-case", "provided-that"])
+def test_profit_fallback_does_not_exclude_open_plans_or_conditional_text(text):
+    from types import SimpleNamespace
+    receipt = SimpleNamespace(raw_text=text, metadata_json={}, validation_status="STAGED", source_message_timestamp=AT)
+    assert audit._initial_item(receipt, now=AT + timedelta(days=2)) is None
+
+
+@pytest.mark.asyncio
+async def test_duplicate_success_claim_remains_visible_without_a_second_proven_hit(isolated):
+    with isolated() as session:
+        key = audit.reserve_public_audit(session, actor_id=1, source=SOURCE).id
+
+    def snapshot(source, *, on_progress):
+        return PublicChannelSnapshot(source, datetime.now(timezone.utc), (
+            PublicPostSnapshot(1, AT, RAW, False, False),
+            PublicPostSnapshot(2, AT + timedelta(hours=2), "TP1 hit", False, False, reply_to_message_id=1),
+            PublicPostSnapshot(3, AT + timedelta(hours=3), "TP1 hit", False, False, reply_to_message_id=1),
+        ), 1, True)
+
+    await audit.execute_public_audit(key, sessions=isolated, read_source=snapshot,
+                                     extractor=fixture_reader, provider=PriceFixture())
+    with isolated() as session:
+        result = audit.public_audit_status(session, actor_id=1, audit_id=key)
+    items = {item["message_id"]: item for item in result["items"]}
+    duplicate = next(item for item in items.values() if item["reason"] == "DUPLICATE_TEXT")
+    first = next(item for item in items.values() if item["reason"] == "SUCCESS_CLAIM")
+    assert first["claim_vs_replay"] == "ORIGINAL_REPLAY_TP1_HIT" and first["claim_target_hit_at"]
+    assert duplicate["classification"] == "SUCCESS_CLAIM"
+    assert duplicate["claim_vs_replay"] == "ORIGINAL_NOT_VERIFIED"
+    assert duplicate["claim_unresolved_reason"] == "CLAIM_DUPLICATE_TEXT"
+    assert "claim_target_hit_at" not in duplicate
+    assert result["report"]["coverage"] == {"numerator": 1, "denominator": 1}
