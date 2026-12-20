@@ -112,7 +112,7 @@ def test_concurrent_sl_hit_events_apply_exactly_once(factory, monkeypatch):
 
 
 def test_concurrent_close_user_trade_same_idempotency_key_closes_once(factory):
-    from capitalguard.application.services.web_command_service import WebCommandService
+    from capitalguard.application.services.web_command_service import WebCommandService, WebTradeAttemptUnconfirmed
     from capitalguard.infrastructure.db.models import UserTrade, UserTradeStatusEnum, WebCommandAudit
 
     _, trade_id = _seed(factory)
@@ -131,7 +131,7 @@ def test_concurrent_close_user_trade_same_idempotency_key_closes_once(factory):
             return 101.0
 
     class Lifecycle:
-        async def close_user_trade_async(self, user_id, tid, price, session):
+        async def close_user_trade_async(self, user_id, tid, price, session, **_kw):
             calls.append(tid)
             t = session.get(UserTrade, tid)
             t.status = UserTradeStatusEnum.CLOSED
@@ -159,8 +159,10 @@ def test_concurrent_close_user_trade_same_idempotency_key_closes_once(factory):
     results = _run_two(go)
     assert len(calls) == 1, "lifecycle close executed more than once"
     ok = [r for r in results if isinstance(r, dict)]
-    assert len(ok) == 2, results  # second caller gets the replayed result, not an error
-    assert sorted(r["replayed"] for r in ok) == [False, False] or sorted(r["replayed"] for r in ok) == [False, True]
+    assert len(ok) >= 1 and len(results) == 2, results
+    assert all(isinstance(value, (dict, WebTradeAttemptUnconfirmed)) for value in results), results
+    assert asyncio.run(go(None)) == ok[0]  # terminal same-key retry is the original receipt
+    assert len(calls) == 1
     s = factory()
     try:
         assert s.query(WebCommandAudit).filter_by(idempotency_key="idem-key-0001").count() == 1

@@ -1,4 +1,7 @@
 import { TradeManagement, TradeManagementFeedback, allowedTradeActions, reviewMatches, type ManagementNotice, type ManagementRecord, type ManagementReview, type TradeAction } from "@/components/TradeManagement";
+import { TradeCommandReceipt } from "@/components/TradeCommandReceipt";
+import { saveTradeCommandAttempt } from "@/lib/trade-command-attempt";
+import { useTradeCommandReceipt } from "@/lib/use-trade-command-receipt";
 import { RecommendationChart } from "@/components/RecommendationChart";
 import { recordedChartPlan, recordedPrice, recordedShare, recordedUtcTimestamp } from "@/lib/recommendation-chart-values";
 import { WorkspaceReadState } from "@/components/WorkspaceReadState";
@@ -13,6 +16,12 @@ import { useLocation, useSearch } from "wouter";
 import type { CoreTraderRecommendation } from "../../../server/core-adapter";
 
 export default function Recommendations() {
+  const identity = trpc.auth.me.useQuery(undefined, { retry: false });
+  const accountId = identity.isError || identity.fetchStatus === "paused" ? undefined : identity.data?.id;
+  return <RecommendationsWorkspace key={accountId ?? "unverified"} accountId={accountId}/>;
+}
+
+function RecommendationsWorkspace({ accountId }: { accountId: number | undefined }) {
   const query = trpc.capitalguard.recommendations.useQuery();
   const [location, navigate] = useLocation();
   const search = useSearch();
@@ -28,23 +37,27 @@ export default function Recommendations() {
   const sending = useRef<string | null>(null);
   const detailQuery = trpc.capitalguard.recommendationDetail.useQuery({ publicRef: selectedRef ?? "pending" }, { enabled: Boolean(selectedRef) });
 
+  const outcomeRead = trpc.capitalguard.trader.userTradeCommandOutcome.useMutation({ retry: false });
+  const recovery = useTradeCommandReceipt(accountId, selectedRef, outcomeRead.mutateAsync, sending.current !== null);
+  const recoveryState = recovery.state;
+  const resolvedAttempt = recoveryState.phase === "attempt" && (recoveryState.result?.state === "CONFIRMED" || recoveryState.result?.state === "REFUSED");
+  const managementHeld = !accountId || (recoveryState.phase !== "clear" && !resolvedAttempt);
+
   const reportReceipt = async (receipt: Omit<ManagementNotice, "kind">) => {
     setNotice({ ...receipt, kind: "receipt" });
     setReview(current => current?.record.public_ref === receipt.ref ? null : current);
     // A failed follow-up read must not erase a confirmed command receipt.
     try { await Promise.allSettled([query.refetch(), detailQuery.refetch()]); }
-    finally { sending.current = null; }
+    finally { sending.current = null; recovery.recheck(); }
   };
   const reportFailure = (error: {message: string}, input: {publicRef: string; idempotencyKey: string}) => {
-    const denied = /^CAPITALGUARD_CORE_API_(?:400|401|403|404|409|422)(?::|$)/.test(error.message);
-    const previouslyUncertain = notice?.ref === input.publicRef && notice.kind === "uncertain";
-    const refused = denied && !previouslyUncertain;
-    setNotice({ ref: input.publicRef, kind: refused ? "refused" : "uncertain", message: refused
-      ? "رفض Core الطلب. حدّث السجل وراجع الحالة والحجم والصلاحيات قبل طلب مراجعة جديدة."
-      : denied ? "رفض Core إعادة إرسال الطلب؛ نتيجة المحاولة السابقة غير مؤكدة. حدّث السجل ولا ترسل طلباً بديلاً."
-      : "لم يصل إيصال مؤكد من Core. لا يمكن الجزم بتنفيذ الطلب؛ حدّث السجل أو أعد المحاولة بنفس الطلب، ولا تنشئ طلباً بديلاً." });
-    if (refused) setReview(current => current?.key === input.idempotencyKey ? null : current);
+    const denied = error.message === "CAPITALGUARD_CORE_API_409:OWNED_TRADE_ATTEMPT_REFUSED";
+    setNotice({ ref: input.publicRef, kind: denied ? "refused" : "uncertain", message: denied
+      ? "سجّل Core رفض الطلب دون تطبيق تغيير."
+      : "لم يصل إيصال مؤكد من Core. لا يمكن الجزم بتنفيذ الطلب؛ تحقق من إيصال المحاولة دون إعادة إرسالها." });
+    setReview(current => current?.key === input.idempotencyKey ? null : current);
     sending.current = null;
+    recovery.recheck();
   };
   const replayLabel = (replayed: boolean) => replayed ? " (إعادة آمنة)" : "";
   const closeMutation = trpc.capitalguard.trader.closeUserTrade.useMutation({
@@ -80,12 +93,10 @@ export default function Recommendations() {
   };
   useEffect(() => {
     setPartialClosePercent(""); setPendingEntryValue("");
-    // Retain an uncertain request if the same detail is closed and reopened.
-    setReview(current => current && (sending.current === current.key || (notice?.ref === current.record.public_ref && notice.kind === "uncertain")) ? current : null);
+    setReview(null);
   }, [selectedRef]);
   const requestManagement = (action: TradeAction, item: ManagementRecord, readTime: string) => {
-    if (sending.current || managementPending || detailQuery.isFetching || !allowedTradeActions(item.status).includes(action)) return;
-    if (notice?.ref === item.public_ref && notice.kind === "uncertain") return;
+    if (managementHeld || sending.current || managementPending || detailQuery.isFetching || !allowedTradeActions(item.status).includes(action)) return;
     const reject = (message: string) => { setReview(null); setNotice({ref: item.public_ref, kind: "input", message}); };
     let value: number | null = null;
     const remaining = recordedShare(item.open_size_percent);
@@ -110,10 +121,20 @@ export default function Recommendations() {
   };
   const confirmManagement = (item: ManagementRecord) => {
     if (!review || review.record.public_ref !== item.public_ref || item.public_ref !== selectedRef || sending.current || managementPending || detailQuery.isFetching || !allowedTradeActions(item.status).includes(review.action)) return;
-    const retry = notice?.ref === item.public_ref && notice.kind === "uncertain";
-    if (!retry && !reviewMatches(item, review)) return;
+    if (!accountId || managementHeld || !reviewMatches(item, review)) return;
     const input = {publicRef: review.record.public_ref, idempotencyKey: review.key};
+    const replaceKey = resolvedAttempt && recoveryState.phase === "attempt" ? recoveryState.attempt.idempotencyKey : null;
+    try {
+      if (!saveTradeCommandAttempt(window.sessionStorage, accountId, { ...input, action: review.action, ...(review.value === null ? {} : { reviewValue: review.value }) }, replaceKey)) {
+        recovery.recheck();
+        return;
+      }
+    } catch {
+      setNotice({ref: item.public_ref, kind: "input", message: "تعذر حفظ مرجع المحاولة في هذه الصفحة. لم يُرسل الأمر."});
+      return;
+    }
     sending.current = review.key;
+    setNotice(null);
     switch (review.action) {
       case "partial": partialCloseMutation.mutate({...input, closePercent: review.value!}); break;
       case "breakeven": breakevenMutation.mutate(input); break;
@@ -175,7 +196,11 @@ export default function Recommendations() {
     const failed = detailQuery.isError || !detail;
     const onClose = () => selectRecommendation("");
     const matchingNotice = notice?.ref === ref ? notice : null;
-    const previousCommandResult = matchingNotice && matchingNotice.kind !== "input" ? <div className="mt-3"><TradeManagementFeedback notice={matchingNotice}/></div> : null;
+    const liveReceipt = matchingNotice?.kind === "receipt" ? matchingNotice : null;
+    const recordedPanel = recoveryState.phase === "attempt" && (!liveReceipt || recoveryState.result?.state === "CONFIRMED") ? <TradeCommandReceipt attempt={recoveryState.attempt}
+      result={recoveryState.result} error={recoveryState.error} checking={!recoveryState.result && !recoveryState.error}
+      onRecheck={recovery.recheck}/> : recoveryState.phase === "blocked-storage" ? <p role="alert" className="mt-3 text-amber-100">تعذر التحقق من مرجع المحاولة لهذه الصفحة. لم يُرسل أمر آخر.</p> : null;
+    const previousCommandResult = recordedPanel ?? (matchingNotice && matchingNotice.kind !== "input" ? <div className="mt-3"><TradeManagementFeedback notice={matchingNotice}/></div> : null);
     if (detailQuery.isLoading || (failed && detailQuery.isFetching)) {
       return <TradeDetailSheet key={ref} reference={ref} onClose={onClose}>
         {previousCommandResult}
@@ -191,7 +216,6 @@ export default function Recommendations() {
     const item = detail.item;
     const matchingReview = review?.record.public_ref === ref ? review : null;
     const changed = matchingReview !== null && !reviewMatches(item, matchingReview);
-    const canRetry = matchingNotice?.kind === "uncertain" && matchingReview !== null && allowedTradeActions(item.status).includes(matchingReview.action);
     const timeline = Array.isArray(item.timeline) ? item.timeline.filter(event => typeof event?.event_type === "string" && event.event_type.trim().length > 0) : null;
     const chart = item.chart && Array.isArray(item.chart.levels) && Array.isArray(item.chart.events) ? item.chart : null;
     return <TradeDetailSheet key={ref} reference={ref} onClose={onClose}>
@@ -206,7 +230,7 @@ export default function Recommendations() {
           protectionLabel: protectionLabel(item.protection), source: sourceDisplay(item), timeline, recordedResult: item.recorded_result }} />
       <TradeManagement item={item} stateLabel={traderStatusLabel(item.status)} readTime={formatReadTime(detail.as_of)} pending={managementPending}
         refreshing={detailQuery.isFetching} review={matchingReview} reviewStateLabel={matchingReview ? traderStatusLabel(matchingReview.record.status) : ""}
-        headingRef={managementHeading} notice={matchingNotice} changed={changed} retry={canRetry} partialPercent={partialClosePercent} entry={pendingEntryValue}
+        headingRef={managementHeading} notice={recordedPanel ? null : matchingNotice} receipt={recordedPanel} held={managementHeld} changed={changed} partialPercent={partialClosePercent} entry={pendingEntryValue}
         setPartialPercent={value => { setPartialClosePercent(value); if (matchingReview?.action === "partial") setReview(null); }}
         setEntry={value => { setPendingEntryValue(value); if (matchingReview?.action === "entry") setReview(null); }}
         onRequest={action => requestManagement(action, item, formatReadTime(detail.as_of))} onConfirm={() => confirmManagement(item)} onBack={() => setReview(null)}/>

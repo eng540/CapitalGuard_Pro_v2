@@ -1,5 +1,6 @@
 import { historicalIntakeCopy as historicalCopy } from "@shared/arabic-user-copy.generated";
 import { z } from "zod";
+import { tradeCommandOutcomeSchema, type TradeCommandAction, type TradeCommandOutcome } from "../shared/trade-command-outcome";
 import { recommendationChartMarketSchema, type RecommendationChartPlan } from "../shared/recommendation-chart";
 import { CoreAnalystConfirmRejected } from "./analyst-confirm-rejection";
 import { CoreAnalystPreviewRejected } from "./analyst-preview-rejection";
@@ -528,6 +529,19 @@ export async function coreGetTraderRecommendationPaperProof(telegramId: number, 
     ? { committed_lifecycle: { latest_event: lifecycle.latest_event, event_count: lifecycle.event_count } }
     : {};
   return { ok, schema_version, public_ref, status, open_size_percent, paper_proof, events, ...lifecycleFields };
+}
+
+export async function coreReadUserTradeCommandOutcome(
+  input: CoreUserTradeCloseInput & { action: TradeCommandAction; reviewValue?: number }, fetchImpl: typeof fetch = fetch, env = process.env,
+): Promise<TradeCommandOutcome> {
+  if (!Number.isSafeInteger(input.actorTelegramId) || input.actorTelegramId <= 0) throw new Error("CAPITALGUARD_TMA_TELEGRAM_ID_REQUIRED");
+  const raw = await coreCommandResponse(`/api/webapp/read-models/trader/${input.actorTelegramId}/trade-command-outcome`, {
+    actor_telegram_id: input.actorTelegramId, public_ref: input.publicRef, action: input.action, idempotency_key: input.idempotencyKey,
+    ...(input.reviewValue === undefined ? {} : { review_value: input.reviewValue }),
+  }, fetchImpl, env);
+  const parsed = tradeCommandOutcomeSchema.safeParse(raw);
+  if (!parsed.success || parsed.data.action !== input.action) throw new Error("CAPITALGUARD_CORE_USER_TRADE_OUTCOME_INVALID");
+  return parsed.data;
 }
 
 export async function coreCloseUserTrade(input: CoreUserTradeCloseInput, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CoreUserTradeCloseConfirmation> {

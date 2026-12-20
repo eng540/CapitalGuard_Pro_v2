@@ -32,7 +32,7 @@ def two_prices(monkeypatch):
 def _recorder():
     got = {}
 
-    async def close(actor, trade_id, price, session):
+    async def close(actor, trade_id, price, session, **_kw):
         got["price"] = price
         return SimpleNamespace(public_ref="x", status="CLOSED", close_price=price)
     return got, SimpleNamespace(close_user_trade_async=close)

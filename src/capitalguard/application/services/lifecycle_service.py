@@ -183,6 +183,10 @@ def _validate_recommendation_data(side: str, entry: Decimal, stop_loss: Decimal,
 
 # session.info flag set when a stop edit COMMITTED but the channel card update failed (read by the handlers).
 CARD_UPDATE_FAILED_KEY = "cg_card_update_failed"
+
+
+class UserTradeManagementRejected(ValueError):
+    """A known trade-management precondition refused the request before success."""
 FOLLOWER_NOTICES_KEY = "cg_follower_notices"
 
 
@@ -3253,11 +3257,38 @@ class LifecycleService:
             await self._commit_and_dispatch(s, trade, rebuild_alerts=True)
             return "CLOSED"
 
+    async def _finish_user_trade_management(self, session, trade, title, detail, *, after_commit, rebuild, remove_trigger):
+        if after_commit is None:
+            # Non-Web callers still own their original lifecycle contract.
+            if remove_trigger and self.alert_service:
+                await self.alert_service.remove_single_trigger("user_trade", trade.id)
+            await self._commit_and_dispatch(session, trade, rebuild_alerts=rebuild)
+            await self._notify_trade_event(session, trade, title, detail, mode="MANUAL")
+            return
+
+        # Web owns the commit: alerts and notifications run only after both writes commit.
+        snapshot = self._stop_snapshot(session, trade) if rebuild and self.alert_service else None
+        identity = (trade.id, trade.asset, user_trade_market(trade))
+
+        async def dispatch():
+            if self.alert_service:
+                try:
+                    self.alert_service.note_committed_mutation(identity[1], identity[2])
+                    if remove_trigger:
+                        await self.alert_service.remove_single_trigger("user_trade", identity[0])
+                    if rebuild:
+                        self._refresh_alert_index_after_commit(snapshot)
+                except Exception as exc:
+                    logger.warning("UserTrade post-commit alert update failed (%s)", type(exc).__name__)
+            await self._notify_trade_event(session, trade, title, detail, mode="MANUAL")
+
+        after_commit.append(dispatch)
+
     async def close_user_trade_async(self, user_id: str, trade_id: int, exit_price: Decimal, 
-                                     db_session: Session) -> Optional[UserTrade]:
+                                     db_session: Session, *, after_commit=None) -> Optional[UserTrade]:
         user = UserRepository(db_session).find_by_telegram_id(_parse_int_user_id(user_id))
         if not user: 
-            raise ValueError("User not found.")
+            raise UserTradeManagementRejected("User not found.")
         
         trade = db_session.query(UserTrade).filter(
             UserTrade.id == trade_id, 
@@ -3265,12 +3296,12 @@ class LifecycleService:
         ).with_for_update().first()
         
         if not trade: 
-            raise ValueError(f"Trade #{trade_id} not found")
+            raise UserTradeManagementRejected(f"Trade #{trade_id} not found")
         
         if trade.status == UserTradeStatusEnum.CLOSED: 
             return trade
         if trade.status != UserTradeStatusEnum.ACTIVATED:
-            raise ValueError("Only an activated UserTrade can be closed at a market price")
+            raise UserTradeManagementRejected("Only an activated UserTrade can be closed at a market price")
         
         pnl = 0.0
         if trade.status == UserTradeStatusEnum.ACTIVATED:
@@ -3292,16 +3323,12 @@ class LifecycleService:
             event_data={"price": str(exit_price), "pnl": pnl, "mode": "MANUAL"}
         ))
         
-        if self.alert_service:
-            await self.alert_service.remove_single_trigger("user_trade", trade.id)
-            
-        await self._commit_and_dispatch(db_session, trade, rebuild_alerts=False)
-        await self._notify_trade_event(
+        await self._finish_user_trade_management(
             db_session,
             trade,
             "✋ Trade Closed Manually",
             f"Asset: <b>#{trade.asset}</b> · Exit: <code>{_format_price(exit_price)}</code> · PnL: <b>{pnl:.2f}%</b>",
-            mode="MANUAL",
+            after_commit=after_commit, rebuild=False, remove_trigger=True,
         )
         return trade
 
@@ -3312,6 +3339,7 @@ class LifecycleService:
         close_percent: Decimal,
         exit_price: Decimal,
         db_session: Session,
+        *, after_commit=None,
     ) -> Optional[UserTrade]:
         """Close a strict portion of an activated, caller-owned UserTrade.
 
@@ -3321,26 +3349,26 @@ class LifecycleService:
         """
         user = UserRepository(db_session).find_by_telegram_id(_parse_int_user_id(user_id))
         if not user:
-            raise ValueError("User not found.")
+            raise UserTradeManagementRejected("User not found.")
         trade = db_session.query(UserTrade).filter(
             UserTrade.id == trade_id,
             UserTrade.user_id == user.id,
         ).with_for_update().first()
         if not trade:
-            raise ValueError(f"Trade #{trade_id} not found")
+            raise UserTradeManagementRejected(f"Trade #{trade_id} not found")
         if trade.status != UserTradeStatusEnum.ACTIVATED:
-            raise ValueError("Only an activated UserTrade can be partially closed at a market price")
+            raise UserTradeManagementRejected("Only an activated UserTrade can be partially closed at a market price")
 
         requested_percent = _to_decimal(close_percent)
         remaining_percent = _to_decimal(trade.open_size_percent)
         if requested_percent <= Decimal("0"):
-            raise ValueError("Partial close percentage must be positive")
+            raise UserTradeManagementRejected("Partial close percentage must be positive")
         if remaining_percent <= Decimal("0"):
-            raise ValueError("UserTrade has no remaining open size")
+            raise UserTradeManagementRejected("UserTrade has no remaining open size")
         if requested_percent >= remaining_percent:
-            raise ValueError("Partial close percentage must be less than the remaining open size; use full close")
+            raise UserTradeManagementRejected("Partial close percentage must be less than the remaining open size; use full close")
         if not exit_price.is_finite() or exit_price <= Decimal("0"):
-            raise ValueError("Trusted market price is unavailable")
+            raise UserTradeManagementRejected("Trusted market price is unavailable")
 
         pnl = float(price_return_pct(trade.entry, exit_price, trade.side))
         trade.open_size_percent = remaining_percent - requested_percent
@@ -3355,8 +3383,7 @@ class LifecycleService:
                 "mode": "MANUAL",
             },
         ))
-        await self._commit_and_dispatch(db_session, trade, rebuild_alerts=False)
-        await self._notify_trade_event(
+        await self._finish_user_trade_management(
             db_session,
             trade,
             "💰 Trade Partially Closed Manually",
@@ -3365,7 +3392,7 @@ class LifecycleService:
                 f"· Closed: <b>{requested_percent:g}%</b> · Remaining: <b>{trade.open_size_percent:g}%</b> "
                 f"· PnL: <b>{pnl:.2f}%</b>"
             ),
-            mode="MANUAL",
+            after_commit=after_commit, rebuild=False, remove_trigger=False,
         )
         return trade
 
@@ -3375,6 +3402,7 @@ class LifecycleService:
         trade_id: int,
         db_session: Session,
         be_price_snapshot: Optional[tuple] = None,
+        *, after_commit=None,
     ) -> Optional[UserTrade]:
         """Move an owned activated UserTrade stop exactly to its stored entry.
 
@@ -3384,7 +3412,7 @@ class LifecycleService:
         """
         user = UserRepository(db_session).find_by_telegram_id(_parse_int_user_id(user_id))
         if not user:
-            raise ValueError("User not found.")
+            raise UserTradeManagementRejected("User not found.")
         # BE guard: fetch the Binance price BEFORE taking the row lock (no network call under the lock).
         if be_price_snapshot is not None:
             pre_asset, be_price = be_price_snapshot  # taken by the caller before it locked the row
@@ -3396,23 +3424,23 @@ class LifecycleService:
             UserTrade.user_id == user.id,
         ).with_for_update().first()
         if not trade:
-            raise ValueError(f"Trade #{trade_id} not found")
+            raise UserTradeManagementRejected(f"Trade #{trade_id} not found")
         if trade.status != UserTradeStatusEnum.ACTIVATED:
-            raise ValueError("Only an activated UserTrade can move its stop to breakeven")
+            raise UserTradeManagementRejected("Only an activated UserTrade can move its stop to breakeven")
 
         entry = _to_decimal(trade.entry)
         current_stop = _to_decimal(trade.stop_loss)
         side = str(trade.side).upper()
         if entry <= Decimal("0") or current_stop <= Decimal("0"):
-            raise ValueError("UserTrade entry and stop loss must be positive")
+            raise UserTradeManagementRejected("UserTrade entry and stop loss must be positive")
         if side == "LONG":
             if current_stop >= entry:
-                raise ValueError("UserTrade stop loss is already at or beyond breakeven")
+                raise UserTradeManagementRejected("UserTrade stop loss is already at or beyond breakeven")
         elif side == "SHORT":
             if current_stop <= entry:
-                raise ValueError("UserTrade stop loss is already at or beyond breakeven")
+                raise UserTradeManagementRejected("UserTrade stop loss is already at or beyond breakeven")
         else:
-            raise ValueError("UserTrade side is invalid")
+            raise UserTradeManagementRejected("UserTrade side is invalid")
 
         if self._user_trade_identity(db_session, trade.asset, trade.source_recommendation_id, trade.source_type) != tuple(pre_asset):
             be_price = None  # the row (asset or source market) changed between the price fetch and the lock: refuse
@@ -3430,13 +3458,12 @@ class LifecycleService:
                 "mode": "MANUAL",
             },
         ))
-        await self._commit_and_dispatch(db_session, trade, rebuild_alerts=True)
-        await self._notify_trade_event(
+        await self._finish_user_trade_management(
             db_session,
             trade,
             "🛡️ Stop Loss Moved to Break-Even",
             f"Asset: <b>#{trade.asset}</b> · Stop: <code>{_format_price(entry)}</code> · Entry protected.",
-            mode="MANUAL",
+            after_commit=after_commit, rebuild=True, remove_trigger=False,
         )
         return trade
 
@@ -3446,43 +3473,44 @@ class LifecycleService:
         trade_id: int,
         new_entry: Decimal,
         db_session: Session,
+        *, after_commit=None,
     ) -> Optional[UserTrade]:
         """Amend entry before activation only; active and terminal history is immutable."""
         user = UserRepository(db_session).find_by_telegram_id(_parse_int_user_id(user_id))
         if not user:
-            raise ValueError("User not found.")
+            raise UserTradeManagementRejected("User not found.")
         trade = db_session.query(UserTrade).filter(
             UserTrade.id == trade_id,
             UserTrade.user_id == user.id,
         ).with_for_update().first()
         if not trade:
-            raise ValueError(f"Trade #{trade_id} not found")
+            raise UserTradeManagementRejected(f"Trade #{trade_id} not found")
         if not trade.is_personal:
             # A tracked (WATCH) item keeps the original signal's entry: the measured result is of what the publisher said.
-            raise ValueError("A tracked (WATCH) item's entry cannot be amended")
+            raise UserTradeManagementRejected("A tracked (WATCH) item's entry cannot be amended")
         if trade.status not in (UserTradeStatusEnum.WATCHLIST, UserTradeStatusEnum.PENDING_ACTIVATION):
-            raise ValueError("Only a non-activated UserTrade entry can be amended")
+            raise UserTradeManagementRejected("Only a non-activated UserTrade entry can be amended")
 
         entry = _to_decimal(new_entry)
         stop_loss = _to_decimal(trade.stop_loss)
         side = str(trade.side).upper()
         if entry <= Decimal("0") or stop_loss <= Decimal("0"):
-            raise ValueError("UserTrade entry and stop loss must be positive")
+            raise UserTradeManagementRejected("UserTrade entry and stop loss must be positive")
         target_prices = [_to_decimal(target.get("price")) for target in (trade.targets or []) if isinstance(target, dict)]
         if any(price <= Decimal("0") for price in target_prices):
-            raise ValueError("UserTrade targets must be positive")
+            raise UserTradeManagementRejected("UserTrade targets must be positive")
         if side == "LONG":
             if stop_loss >= entry or any(price <= entry for price in target_prices):
-                raise ValueError("LONG entry must remain above stop loss and below all targets")
+                raise UserTradeManagementRejected("LONG entry must remain above stop loss and below all targets")
         elif side == "SHORT":
             if stop_loss <= entry or any(price >= entry for price in target_prices):
-                raise ValueError("SHORT entry must remain below stop loss and above all targets")
+                raise UserTradeManagementRejected("SHORT entry must remain below stop loss and above all targets")
         else:
-            raise ValueError("UserTrade side is invalid")
+            raise UserTradeManagementRejected("UserTrade side is invalid")
 
         previous_entry = _to_decimal(trade.entry)
         if entry == previous_entry:
-            raise ValueError("UserTrade entry is already set to this value")
+            raise UserTradeManagementRejected("UserTrade entry is already set to this value")
         trade.entry = entry
         db_session.add(UserTradeEvent(
             user_trade_id=trade.id,
@@ -3493,34 +3521,33 @@ class LifecycleService:
                 "mode": "MANUAL",
             },
         ))
-        await self._commit_and_dispatch(db_session, trade, rebuild_alerts=True)
-        await self._notify_trade_event(
+        await self._finish_user_trade_management(
             db_session,
             trade,
             "✏️ Pending Trade Entry Updated",
             f"Asset: <b>#{trade.asset}</b> · Entry: <code>{_format_price(entry)}</code> · Awaiting activation.",
-            mode="MANUAL",
+            after_commit=after_commit, rebuild=True, remove_trigger=False,
         )
         return trade
 
-    async def cancel_pending_user_trade_async(self, user_id: str, trade_id: int, db_session: Session) -> Optional[UserTrade]:
+    async def cancel_pending_user_trade_async(self, user_id: str, trade_id: int, db_session: Session, *, after_commit=None) -> Optional[UserTrade]:
         """Cancel a watchlist or pending-activation record without a market exit or PnL."""
         user = UserRepository(db_session).find_by_telegram_id(_parse_int_user_id(user_id))
         if not user:
-            raise ValueError("User not found.")
+            raise UserTradeManagementRejected("User not found.")
         trade = db_session.query(UserTrade).filter(
             UserTrade.id == trade_id,
             UserTrade.user_id == user.id,
         ).with_for_update().first()
         if not trade:
-            raise ValueError(f"Trade #{trade_id} not found")
+            raise UserTradeManagementRejected(f"Trade #{trade_id} not found")
         if not trade.is_personal:
             # A tracked (WATCH) item ends only through its named WATCH_* terminal events, never by a manual cancel.
-            raise ValueError("A tracked (WATCH) item cannot be cancelled manually")
+            raise UserTradeManagementRejected("A tracked (WATCH) item cannot be cancelled manually")
         if trade.status == UserTradeStatusEnum.CANCELLED:
             return trade
         if trade.status not in (UserTradeStatusEnum.WATCHLIST, UserTradeStatusEnum.PENDING_ACTIVATION):
-            raise ValueError("Only a pending UserTrade can be cancelled")
+            raise UserTradeManagementRejected("Only a pending UserTrade can be cancelled")
 
         prior_status = trade.status.value
         trade.status = UserTradeStatusEnum.CANCELLED
@@ -3533,15 +3560,12 @@ class LifecycleService:
             event_type="PENDING_CANCELLED",
             event_data={"mode": "MANUAL", "prior_status": prior_status, "reason": "USER_CANCELLED_BEFORE_ACTIVATION"},
         ))
-        if self.alert_service:
-            await self.alert_service.remove_single_trigger("user_trade", trade.id)
-        await self._commit_and_dispatch(db_session, trade, rebuild_alerts=False)
-        await self._notify_trade_event(
+        await self._finish_user_trade_management(
             db_session,
             trade,
             "🚫 Pending Trade Cancelled",
             f"Asset: <b>#{trade.asset}</b> · No market entry or PnL was recorded.",
-            mode="MANUAL",
+            after_commit=after_commit, rebuild=False, remove_trigger=True,
         )
         return trade
 

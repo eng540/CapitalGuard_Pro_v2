@@ -771,7 +771,8 @@ async def test_web_be_ambiguous_source_market_is_refused_with_real_lifecycle(tra
     db_session.refresh(trade)
     assert trade.stop_loss == Decimal("95")
     assert db_session.query(UserTradeEvent).filter(UserTradeEvent.user_trade_id == trade.id).count() == events_before
-    assert db_session.query(WebCommandAudit).filter(WebCommandAudit.idempotency_key == f"be-ambiguous-{tg}").count() == 0
+    audit = db_session.query(WebCommandAudit).filter(WebCommandAudit.idempotency_key == f"be-ambiguous-{tg}").one()
+    assert audit.status == "REFUSED" and audit.response_json["reason"] == "COMMAND_REFUSED"
 
 
 def test_real_trigger_builder_flags_close_fill_by_source_venue(db_session):
