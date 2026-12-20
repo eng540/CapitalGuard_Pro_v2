@@ -395,3 +395,34 @@ describe("authorized published analyst comparison evidence", () => {
     await expect(caller().capitalguard.compareAnalysts(input)).rejects.toMatchObject({code:"SERVICE_UNAVAILABLE",message:"تعذرت إعادة التحقق من دليل المقارنة."});
   });
 });
+
+describe("owned position snapshot for risk assumptions", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const context = () => {
+    const ctx = coreContext();
+    const setHeader = vi.fn();
+    return {setHeader, caller:appRouter.createCaller({...ctx,user:{...ctx.user!,openId:"telegram:123456",role:"trader"},
+      res:{...ctx.res,setHeader} as unknown as TrpcContext["res"]})};
+  };
+  it("rejects the previous Web account before reading Core", async () => {
+    const fetch = vi.fn(); vi.stubGlobal("fetch",fetch);
+    await expect(context().caller.capitalguard.core.traderSnapshot({accountId:102})).rejects.toMatchObject({code:"FORBIDDEN",message:TELEGRAM_LAUNCH_REQUIRED});
+    expect(fetch).not.toHaveBeenCalled();
+  });
+  it.each([999999, undefined])("withholds the Core snapshot when the subject is wrong or missing (%s)", async telegram_id => {
+    vi.stubGlobal("fetch",vi.fn(async () => Response.json({ok:true,user:{telegram_id},portfolio:{positions:[{asset:"PRIVATE-FIXTURE"}]}})));
+    const error = await context().caller.capitalguard.core.traderSnapshot({accountId:101}).then(() => null, error => error);
+    expect(error).toMatchObject({code:"SERVICE_UNAVAILABLE",message:"تعذّر التحقق من قراءة المراكز لهذا الحساب."});
+    expect(JSON.stringify(error)).not.toContain("PRIVATE-FIXTURE");
+  });
+  it("uses the signed Telegram account and binds the read to the same Web account without a write", async () => {
+    const fetch = vi.fn(async (_url:string,_init?:RequestInit) => Response.json({ok:true,user:{telegram_id:123456},portfolio:{positions:[]}}));
+    vi.stubGlobal("fetch",fetch);
+    const {caller,setHeader} = context();
+    await expect(caller.capitalguard.core.traderSnapshot({accountId:101})).resolves.toMatchObject({ok:true,user:{telegram_id:123456},authorization:{accountId:101}});
+    expect(fetch.mock.calls[0][0]).toBe("https://core.example/api/webapp/read-models/trader/123456");
+    expect(fetch.mock.calls[0][1]).toMatchObject({cache:"no-store"});
+    expect(fetch.mock.calls[0][1]?.method).toBeUndefined();
+    expect(setHeader).toHaveBeenCalledWith("Cache-Control","private, no-store");
+  });
+});

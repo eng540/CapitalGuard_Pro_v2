@@ -7,7 +7,7 @@ import { webRpcLinks } from "@/lib/web-rpc-links";
 
 // No @/lib/trpc mock here: the real tRPC client talks to a stubbed fetch, so an
 // adapter-thrown HTTP failure travels the real query boundary into the component.
-vi.mock("@/_core/hooks/useAuth", () => ({useAuth: () => ({user:{role:"trader",canCreateRecommendation:false}})}));
+vi.mock("@/_core/hooks/useAuth", () => ({useAuth: () => ({user:{id:71,openId:"telegram:10171",role:"trader",canCreateRecommendation:false}})}));
 vi.mock("@/components/DashboardLayout", () => ({ default: ({ children }: { children: React.ReactNode }) => <main>{children}</main> }));
 vi.mock("@/components/CoreConnectionStatus", () => ({ default: () => null }));
 vi.mock("@/components/LiveSignalStatus", () => ({ default: () => null }));
@@ -21,6 +21,7 @@ import Workspace from "./Workspace";
 
 const okSnap = {
   ok: true,
+  user:{telegram_id:10171}, authorization:{accountId:71},
   as_of: "2026-08-22T12:00:00Z",
   portfolio: { open_position_count: 1, positions: [{ id: 42, asset: "BTCUSDT", side: "LONG", entry: 70000, stop_loss: 69000, live_price: 70500, pnl_live_pct: 0.71, status: "ACTIVE", source_type: "RECOMMENDATION", targets: [{ price: 71000, percent: 100, hit: false }] }] },
   performance: { result_contract: { contract_version:"A1",scope:"PERSONAL_CLOSED_ACTIVATED",unit:"PRICE_RETURN_PCT",value: "1.20", availability: "MEASURED", denominator: 4, not_capital_return: true, basis_mix: { WEIGHTED_EXITS: 3, LEGACY_LAST_EXIT: 1, EXITS_INCOMPLETE: 0 }, excluded: { NO_RESULT: 2 }, counts: { winning: 3, losing: 1, breakeven: 0 }, win_rate_pct: { value: "75.00", numerator: 3, denominator: 4 } } },

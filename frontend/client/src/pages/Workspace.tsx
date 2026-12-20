@@ -5,6 +5,10 @@ import { canOpenWorkspace, workspacePaths } from "@shared/workspace-access";
 import DashboardLayout from "@/components/DashboardLayout";
 import { WorkspaceReadState } from "@/components/WorkspaceReadState";
 import CoreConnectionStatus from "@/components/CoreConnectionStatus";
+import OwnedPositionRisk, {type RiskPosition} from "@/components/OwnedPositionRisk";
+import { usePrivateReadOnline } from "@/lib/private-read-online";
+import { POSITION_SNAPSHOT_REFRESH_MS, usePositionSnapshotAge } from "@/lib/position-snapshot";
+import type { CoreTraderReadModel } from "../../../server/core-adapter";
 import ClosedResultsArchive from "@/components/ClosedResultsArchive";
 import MyAlerts from "@/components/MyAlerts";
 import MyChannelFollowing from "@/components/MyChannelFollowing";
@@ -148,8 +152,27 @@ function PrivateLedgerSummary() {
   </div>;
 }
 
+function riskPosition(row:CoreTraderReadModel["portfolio"]["positions"][number]):RiskPosition | null {
+  if (!row || !Number.isSafeInteger(row.id) || row.id <= 0 || typeof row.asset !== "string" || !row.asset.trim()
+    || row.source_type !== "TRADER_LOG" || row.status !== "ACTIVE" || (row.side !== "LONG" && row.side !== "SHORT")
+    || (row.market !== "Spot" && row.market !== "Futures")
+    || ![row.entry,row.stop_loss].every(value => typeof value === "number" && Number.isFinite(value) && value > 0)) return null;
+  return {id:row.id,asset:row.asset,side:row.side === "LONG" ? "long" : "short",market:row.market,entry:row.entry,stop:row.stop_loss};
+}
+
 export default function Workspace() {
-  const {user, loading: authLoading, error: authError} = useAuth();
+  const auth = useAuth();
+  return <WorkspaceReads key={auth.user ? `${auth.user.id}:${auth.user.openId}` : "unverified"} auth={auth}/>;
+}
+
+function WorkspaceReads({auth}: {auth:ReturnType<typeof useAuth>}) {
+  const {user,loading:authLoading,error:authError} = auth;
+  const [ownedRisk,setOwnedRisk] = React.useState<RiskPosition|null>(null);
+  const [returnPosition,setReturnPosition] = React.useState<number|null>(null);
+  const positionHeading = React.useRef<HTMLElement>(null);
+  const workspaceHeading = React.useRef<HTMLHeadingElement>(null);
+  const online = usePrivateReadOnline();
+  const accountId = !authLoading && !authError && user?.role !== "user" && user?.id ? user.id : undefined;
   const canCreate = canOpenWorkspace(user?.role,"create", user?.canCreateRecommendation);
   const analystMode = user?.role === "analyst";
   const [managingChannels, setManagingChannels] = React.useState(() => typeof window !== "undefined" && window.location.hash === "#my-channels");
@@ -165,11 +188,17 @@ export default function Workspace() {
   React.useEffect(() => {
     if (archiveReturnKey !== null) setShowArchive(true);
   }, [archiveReturnKey]);
-  const snapshot = trpc.capitalguard.core.traderSnapshot.useQuery(undefined, {
-    refetchInterval: 20_000,
-    staleTime: 10_000,
+  const snapshot = trpc.capitalguard.core.traderSnapshot.useQuery(accountId ? {accountId} : undefined, {
+    enabled:Boolean(accountId), gcTime:0,
+    refetchInterval: ownedRisk ? POSITION_SNAPSHOT_REFRESH_MS : 20_000,
+    staleTime: 10_000, refetchOnMount: "always", refetchOnReconnect:"always",
     refetchOnWindowFocus: false,
   });
+  const [offlineRead,setOfflineRead] = React.useState<number|null>(null);
+  React.useLayoutEffect(() => {
+    if (!online) setOfflineRead(snapshot.dataUpdatedAt);
+  }, [online,snapshot.dataUpdatedAt]);
+  const renewedAfterOffline = offlineRead === null || snapshot.dataUpdatedAt > offlineRead;
   const recommendations = trpc.capitalguard.recommendations.useQuery(undefined, {
     refetchInterval: 20_000,
     staleTime: 10_000,
@@ -179,7 +208,10 @@ export default function Workspace() {
     enabled: analystMode, refetchOnWindowFocus: false, retry: false,
   });
   const analystData = analystMode && !analyst.isError && analyst.fetchStatus !== "paused" ? analyst.data : undefined;
-  const model = !snapshot.isError && snapshot.fetchStatus !== "paused" && snapshot.data?.ok === true && Array.isArray(snapshot.data.portfolio?.positions) && recordedUtcTimestamp(snapshot.data.as_of) !== null ? snapshot.data : null;
+  const signedActor = typeof user?.openId === "string" && /^telegram:\d+$/.test(user.openId) ? Number(user.openId.slice(9)) : null;
+  const matchingAccount = Boolean(accountId && signedActor && snapshot.data?.authorization?.accountId === accountId
+    && snapshot.data.user?.telegram_id === signedActor);
+  const model = matchingAccount && !snapshot.isError && snapshot.fetchStatus !== "paused" && snapshot.data?.ok === true && Array.isArray(snapshot.data.portfolio?.positions) && snapshot.data.portfolio.positions.every(position => position && Number.isSafeInteger(position.id) && position.id > 0) && recordedUtcTimestamp(snapshot.data.as_of) !== null ? snapshot.data : null;
   const positions = model?.portfolio.positions ?? [];
   const performance = model?.performance as Record<string, unknown> | undefined;
   const snapshotPaused = snapshot.fetchStatus === "paused";
@@ -215,16 +247,49 @@ export default function Workspace() {
   const trackedItems = !recommendations.isError && recommendations.fetchStatus !== "paused" &&
     Array.isArray(recommendations.data?.items) ? recommendations.data.items : undefined;
   const stale = model != null && (snapshotUnavailable || snapshot.isFetching);
+  const snapshotAge = usePositionSnapshotAge(model?.as_of);
+  const completePortfolio = model !== null && model.portfolio.open_position_count === positions.length;
+  const safeToReadPosition = matchingAccount && completePortfolio && online && renewedAfterOffline && snapshotAge === "fresh" && snapshot.isFetchedAfterMount
+    && !snapshot.isError && snapshot.fetchStatus === "idle";
+  const occurrences = new Map<number,number>();
+  if (safeToReadPosition) for (const row of positions) if (row) occurrences.set(row.id,(occurrences.get(row.id) ?? 0)+1);
+  const eligible = safeToReadPosition ? positions.flatMap(row => {
+    const projected = riskPosition(row);
+    return projected && occurrences.get(projected.id) === 1 ? [projected] : [];
+  }) : [];
+  const selectedPosition = ownedRisk && eligible.find(item => item.id === ownedRisk.id);
+  const unchangedPosition = Boolean(ownedRisk && selectedPosition && selectedPosition.asset === ownedRisk.asset
+    && selectedPosition.side === ownedRisk.side && selectedPosition.market === ownedRisk.market
+    && selectedPosition.entry === ownedRisk.entry && selectedPosition.stop === ownedRisk.stop);
+  React.useEffect(() => {
+    if (ownedRisk || returnPosition === null) return;
+    const target = document.getElementById(`owned-risk-${returnPosition}`);
+    (target ?? positionHeading.current ?? workspaceHeading.current)?.focus();
+    if (target || (snapshot.fetchStatus === "idle" && !snapshot.isLoading)) setReturnPosition(null);
+  }, [ownedRisk,returnPosition,snapshot.fetchStatus,snapshot.isLoading,eligible.length]);
   const trackedPaused = recommendations.fetchStatus === "paused";
   const trackedRefreshing = trackedItems !== undefined && recommendations.isFetching;
   const recsNote = trackedPaused ? "قراءة التوصيات المتتبعة متوقفة مؤقتاً. ستستأنف عند عودة الاتصال."
     : recommendations.isLoading || (!trackedItems && recommendations.isFetching) ? "جارٍ تحميل حالات المتداول…"
     : !trackedItems ? "تعذر تحميل حالات المتداول الآن." : null;
 
+  if (ownedRisk) {
+    const waiting = online && (snapshot.isLoading || snapshot.isFetching);
+    const message = waiting ? "جارٍ التحقق من لقطة المركز المأذونة…"
+      : !online ? "لا اتصال لإعادة التحقق من المركز. لم نعرض بيانات سابقة."
+      : !matchingAccount || snapshot.isError ? "لا تتوفر قراءة مركز مأذونة من هذا الحساب. لم نعرض بيانات سابقة."
+      : !completePortfolio || !renewedAfterOffline || snapshotAge !== "fresh" ? "لقطة المركز ناقصة أو قديمة. لم نعرض المركز أو نفترض أي رقم."
+      : !unchangedPosition ? "لا يتطابق المركز مع القراءة الحالية. عُد إلى مراكزي للاختيار من جديد."
+      : undefined;
+    return <DashboardLayout><main dir="rtl"><OwnedPositionRisk position={ownedRisk} asOf={model?.as_of} waiting={waiting} message={message}
+      onRetry={() => {if (online && accountId) void snapshot.refetch({cancelRefetch:false});}}
+      onReturn={() => {setReturnPosition(ownedRisk.id);setOwnedRisk(null);}}/></main></DashboardLayout>;
+  }
+
   return <DashboardLayout><main dir="rtl" className="mx-auto max-w-[1500px]">
     <header className="mb-4 grid gap-3 rounded-2xl border border-cyan-300/20 bg-cyan-300/[.045] p-4 sm:p-5 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-start">
       <div><p className="mb-1 text-xs font-semibold text-cyan-300">مراكزي وتوصياتي</p>
-        <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">لوحة اليوم</h1>
+        <h1 ref={workspaceHeading} tabIndex={-1} className="text-2xl font-semibold tracking-tight sm:text-3xl">لوحة اليوم</h1>
         <p className="mt-1 max-w-2xl text-xs leading-5 text-slate-300 sm:text-sm">ابدأ من آخر قراءة مسجّلة وانتقل إلى العمل الذي تريده. «اليوم» اسم نقطة البداية، لا نطاق زمني لنتائج السجل.</p>
       </div>
       <nav aria-label="وجهات لوحة اليوم" className="flex flex-wrap gap-2">
@@ -293,7 +358,12 @@ export default function Workspace() {
     <FunnelLifecycle value={funnel} loading={snapshot.isLoading} time={model?.as_of} refreshing={stale}/>
     <div className="mt-6 grid gap-2"><CoreConnectionStatus/><LiveSignalStatus/></div>
     {model ? <>
-      <section id="open-positions" className="mt-6 scroll-mt-6 rounded-3xl border border-white/8 bg-card/70 p-5"><SectionTitle eyebrow="المراكز" title={stale ? traderPositionSnapshotCopy.previousHeading : traderPositionSnapshotCopy.currentHeading} /><CoreReadStamp source="قراءة المراكز الشخصية" time={model.as_of} refreshing={stale}/>{positions.length === 0 ? <p className="mt-5 rounded-2xl border border-dashed border-white/10 p-5 text-sm text-muted-foreground">{stale ? "لا توجد مراكز مفتوحة في آخر قراءة ناجحة." : "لا توجد مراكز مفتوحة في القراءة الحالية."}</p> : <><p id="trader-position-measurement" className="mt-3 text-xs leading-relaxed text-muted-foreground">{traderPositionSnapshotCopy.measurementNote}</p><div className="mt-4 overflow-x-auto"><table aria-describedby="trader-position-measurement" className="w-full min-w-[760px] text-right"><thead className="text-[11px] uppercase tracking-[.12em] text-muted-foreground"><tr><th className="pb-3 font-medium">المرجع</th><th className="pb-3 font-medium">الأصل</th><th className="pb-3 font-medium">سعر الدخول</th><th className="pb-3 font-medium">{stale ? traderPositionSnapshotCopy.previousPrice : traderPositionSnapshotCopy.currentPrice}</th><th className="pb-3 font-medium">المصدر</th><th className="pb-3 font-medium">الحالة</th><th className="pb-3 font-medium">الحماية</th><th className="pb-3 text-left font-medium">{stale ? traderPositionSnapshotCopy.previousReturn : traderPositionSnapshotCopy.currentReturn}</th></tr></thead><tbody>{positions.map(position => { const direction = positionDirection(position.side); const { priceCell, pnlCell } = positionMarketCells({ price: position.live_price, pnl: position.pnl_live_pct }); return <tr key={position.id} className="border-t border-white/6 text-sm"><td className="py-4 font-mono text-xs text-slate-300">UT-{position.id}</td><td className="py-4"><span className="font-medium">{position.asset}</span><span className={`mr-2 text-xs ${direction.tone}`}>{direction.label}</span></td><td className="py-4 text-muted-foreground">{recordedPositionPrice(position.entry)}</td><td className="py-4 text-muted-foreground">{priceCell}</td><td className="py-4 text-xs text-muted-foreground">{positionSourceLabel(position.source_type)}</td><td className="py-4"><StatusPill value={position.status}/></td><td className="py-4 text-xs text-muted-foreground">{positionProtectionLabel(position.protection)}</td>{pnlCell}</tr>; })}</tbody></table></div></>}</section>
+      <section id="open-positions" ref={positionHeading} tabIndex={-1} className="mt-6 scroll-mt-6 rounded-3xl border border-white/8 bg-card/70 p-5"><SectionTitle eyebrow="المراكز" title={stale ? traderPositionSnapshotCopy.previousHeading : traderPositionSnapshotCopy.currentHeading} /><CoreReadStamp source="قراءة المراكز الشخصية" time={model.as_of} refreshing={stale}/>
+      {eligible.length ? <div className="mt-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">{eligible.map(position =>
+        <Button key={position.id} id={`owned-risk-${position.id}`} type="button" variant="outline" className="min-h-11 justify-start whitespace-normal"
+          onClick={() => {setReturnPosition(null);setOwnedRisk(position);}}>افتراضا مخاطر <bdi>{position.asset}</bdi><span className="text-xs text-muted-foreground"><bdi>UT-{position.id}</bdi></span></Button>)}</div>
+        : positions.length ? <p className="mt-3 text-xs text-muted-foreground">افتراضا المخاطر غير متاحين دون لقطة حديثة ومكتملة لمركز مأذون.</p> : null}
+      {positions.length === 0 ? <p className="mt-5 rounded-2xl border border-dashed border-white/10 p-5 text-sm text-muted-foreground">{stale ? "لا توجد مراكز مفتوحة في آخر قراءة ناجحة." : "لا توجد مراكز مفتوحة في القراءة الحالية."}</p> : <><p id="trader-position-measurement" className="mt-3 text-xs leading-relaxed text-muted-foreground">{traderPositionSnapshotCopy.measurementNote}</p><div className="mt-4 overflow-x-auto"><table aria-describedby="trader-position-measurement" className="w-full min-w-[760px] text-right"><thead className="text-[11px] uppercase tracking-[.12em] text-muted-foreground"><tr><th className="pb-3 font-medium">المرجع</th><th className="pb-3 font-medium">الأصل</th><th className="pb-3 font-medium">سعر الدخول</th><th className="pb-3 font-medium">{stale ? traderPositionSnapshotCopy.previousPrice : traderPositionSnapshotCopy.currentPrice}</th><th className="pb-3 font-medium">المصدر</th><th className="pb-3 font-medium">الحالة</th><th className="pb-3 font-medium">الحماية</th><th className="pb-3 text-left font-medium">{stale ? traderPositionSnapshotCopy.previousReturn : traderPositionSnapshotCopy.currentReturn}</th></tr></thead><tbody>{positions.map(position => { const direction = positionDirection(position.side); const { priceCell, pnlCell } = positionMarketCells({ price: position.live_price, pnl: position.pnl_live_pct }); return <tr key={position.id} className="border-t border-white/6 text-sm"><td className="py-4 font-mono text-xs text-slate-300">UT-{position.id}</td><td className="py-4"><span className="font-medium">{position.asset}</span><span className={`mr-2 text-xs ${direction.tone}`}>{direction.label}</span></td><td className="py-4 text-muted-foreground">{recordedPositionPrice(position.entry)}</td><td className="py-4 text-muted-foreground">{priceCell}</td><td className="py-4 text-xs text-muted-foreground">{positionSourceLabel(position.source_type)}</td><td className="py-4"><StatusPill value={position.status}/></td><td className="py-4 text-xs text-muted-foreground">{positionProtectionLabel(position.protection)}</td>{pnlCell}</tr>; })}</tbody></table></div></>}</section>
       <section className="mt-6"><SectionTitle eyebrow={stale ? "آخر قراءة ناجحة" : "نتائج التوصيات الحالية"} title={stale ? "التوصيات المتصلة بمراكزك · آخر قراءة ناجحة" : "التوصيات المتصلة بمراكزك"} /><CoreReadStamp source="قراءة المراكز الشخصية" time={model.as_of} refreshing={stale}/>{positions.length === 0 ? <p className="mt-4 text-sm text-muted-foreground">{stale ? "لا توجد توصيات مفعلة في آخر قراءة ناجحة." : "لا توجد توصيات مفعلة لعرضها حالياً."}</p> : <div className="mt-4 grid gap-4 lg:grid-cols-3">{positions.slice(0, 3).map(position => <article key={position.id} className="rounded-3xl border border-white/8 bg-card/70 p-5"><div className="flex items-start justify-between"><div><p className="font-mono text-[11px] text-cyan-300">UT-{position.id}</p><h3 className="mt-2 text-xl font-semibold">{position.asset}</h3></div><StatusPill value={position.status}/></div><p className={`mt-4 text-sm ${positionDirection(position.side).tone}`}>{positionDirection(position.side).label} · {positionSourceLabel(position.source_type)}</p><div className="mt-5 grid grid-cols-2 gap-3 text-xs"><div className="rounded-xl bg-white/[.04] p-3"><p className="text-muted-foreground">سعر الدخول</p><p className="mt-1 font-medium">{recordedPositionPrice(position.entry)}</p></div><div className="rounded-xl bg-white/[.04] p-3"><p className="text-muted-foreground">وقف الخسارة</p><p className="mt-1 font-medium">{recordedPositionPrice(position.stop_loss)}</p></div></div><p className="mt-4 text-xs text-muted-foreground">الأهداف: {Array.isArray(position.targets) && position.targets.length ? position.targets.map(target => recordedPositionPrice(target?.price)).join(" · ") : "غير متاح"}</p><p className="mt-2 text-xs text-muted-foreground">الحماية: {positionProtectionLabel(position.protection)}</p></article>)}</div>}</section>
     </> : null}
   </main></DashboardLayout>;

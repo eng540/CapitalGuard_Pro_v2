@@ -1,30 +1,15 @@
 import DashboardLayout from "@/components/DashboardLayout";
-import { KpiCard, SectionTitle, StatusPill } from "@/components/finance-ui";
+import { SectionTitle, StatusPill } from "@/components/finance-ui";
 import { WorkspaceReadState } from "@/components/WorkspaceReadState";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { RiskField as Field, RiskPlanResult, useRiskPlan } from "@/components/RiskPlan";
+import { POSITION_SNAPSHOT_REFRESH_MS, usePositionSnapshotAge } from "@/lib/position-snapshot";
 import { trpc } from "@/lib/trpc";
-import { Calculator, Gauge, ShieldCheck, Target, Wallet } from "lucide-react";
-import React, { useEffect, useId, useState } from "react";
+import { Calculator } from "lucide-react";
+import React, { useState } from "react";
 
-
-const POSITION_SNAPSHOT_REFRESH_MS = 15_000;
-
-function useOldPositionSnapshot(asOf: string | undefined) {
-  const [checkedAt, setCheckedAt] = useState(0);
-  // This is the age of the snapshot, not the age of a market price.
-  const stamp = typeof asOf === "string" && /^\d{4}-\d{2}-\d{2}T/.test(asOf) ? Date.parse(asOf) : NaN;
-  const deadline = stamp + POSITION_SNAPSHOT_REFRESH_MS;
-  useEffect(() => {
-    const remaining = deadline - Date.now();
-    if (!Number.isFinite(remaining) || remaining <= 0 || remaining > POSITION_SNAPSHOT_REFRESH_MS) return;
-    const timer = window.setTimeout(() => setCheckedAt(Date.now()), remaining);
-    return () => window.clearTimeout(timer);
-  }, [deadline]);
-  return Number.isFinite(deadline) && deadline <= Math.max(checkedAt, Date.now());
-}
 
 function directionLabel(side: string) {
   switch (side.toUpperCase()) {
@@ -62,44 +47,23 @@ export default function RiskStudio() {
   const [stop, setStop] = useState("69500");
   const [leverage, setLeverage] = useState("1");
   const [side, setSide] = useState<"long" | "short">("long");
-  const planner = trpc.capitalguard.riskPlan.useMutation();
   const snapshot = trpc.capitalguard.core.traderSnapshot.useQuery(undefined, { refetchInterval: POSITION_SNAPSHOT_REFRESH_MS, refetchOnWindowFocus: true });
-  const oldPositionSnapshot = useOldPositionSnapshot(snapshot.data?.as_of);
+  const oldPositionSnapshot = usePositionSnapshotAge(snapshot.data?.as_of) === "old";
   const input = { capital: Number(capital), riskPercent: Number(risk), riskAmount: riskAmount.trim() ? Number(riskAmount) : undefined,
     entry: Number(entry), stop: Number(stop), side, leverage: Number(leverage) };
-  const submitted = planner.variables;
-  const matchesDraft = submitted !== undefined && (Object.keys(input) as (keyof typeof input)[])
-    .every(key => Object.is(input[key], submitted[key]));
-  const draftChanged = submitted !== undefined && !matchesDraft;
-  const result = matchesDraft ? planner.data : undefined;
-  const invalidResult = result?.valid === true && ![result.riskAmount, result.quantity, result.notional, result.marginRequired].every(Number.isFinite);
-  const plan = !planner.isPending && !planner.isError && result?.valid === true && !invalidResult ? result : undefined;
-  const invalidDirection = result?.valid === false;
+  const plan = useRiskPlan(input);
   const positionsPaused = snapshot.fetchStatus === "paused";
   const positionsReading = snapshot.isLoading || snapshot.isFetching;
   const positions = !positionsPaused && !positionsReading && !snapshot.isError && snapshot.data?.ok === true
     ? snapshot.data.portfolio.positions : undefined;
-  const run = () => planner.mutate(input);
 
   return <DashboardLayout><main dir="rtl" className="mx-auto max-w-[1280px]">
     <div className="mb-8"><p className="mb-2 text-xs font-semibold uppercase tracking-[.2em] text-cyan-300">تخطيط المخاطر</p><h1 className="text-3xl font-semibold">احسب المخاطرة قبل أن تفتح المركز.</h1><p className="mt-2 max-w-3xl text-sm text-muted-foreground">محرك حساب مستقل بمدخلات يدوية؛ لا يعتمد على أسعار المراكز ولا ينفذ صفقة أو يرسل أوامر لأي وسيط. بيانات المراكز الحالية، إن توفرت، تأتي من Core فقط.</p></div>
     <div className="grid gap-6 lg:grid-cols-[.9fr_1.1fr]">
-      <section className="rounded-3xl border border-white/8 bg-card/70 p-6"><SectionTitle title="مدخلات الخطة"/><div className="grid gap-4 sm:grid-cols-2"><Field label="رأس المال" value={capital} onChange={setCapital}/><Field label="نسبة المخاطرة (%) عند عدم تحديد مبلغ" value={risk} onChange={setRisk}/><Field label="مبلغ المخاطرة المباشر" value={riskAmount} onChange={setRiskAmount}/><Field label="سعر الدخول" value={entry} onChange={setEntry}/><Field label="وقف الخسارة" value={stop} onChange={setStop}/><Field label="الرافعة" value={leverage} onChange={setLeverage}/><div className="space-y-2"><Label htmlFor="risk-direction">الاتجاه</Label><Select value={side} onValueChange={(value: "long" | "short") => setSide(value)}><SelectTrigger id="risk-direction" className="border-white/10 bg-white/[.03]"><SelectValue/></SelectTrigger><SelectContent><SelectItem value="long">شراء (صعود)</SelectItem><SelectItem value="short">بيع (هبوط)</SelectItem></SelectContent></Select></div></div><Button onClick={run} disabled={planner.isPending} className="mt-6 w-full bg-cyan-400 text-slate-950 hover:bg-cyan-300"><Calculator className="ml-2 h-4 w-4"/>{planner.isPending ? "جاري الحساب" : "احسب الخطة"}</Button></section>
+      <section className="rounded-3xl border border-white/8 bg-card/70 p-6"><SectionTitle title="مدخلات الخطة"/><div className="grid gap-4 sm:grid-cols-2"><Field label="رأس المال" value={capital} onChange={setCapital}/><Field label="نسبة المخاطرة (%) عند عدم تحديد مبلغ" value={risk} onChange={setRisk}/><Field label="مبلغ المخاطرة المباشر" value={riskAmount} onChange={setRiskAmount}/><Field label="سعر الدخول" value={entry} onChange={setEntry}/><Field label="وقف الخسارة" value={stop} onChange={setStop}/><Field label="الرافعة" value={leverage} onChange={setLeverage}/><div className="space-y-2"><Label htmlFor="risk-direction">الاتجاه</Label><Select value={side} onValueChange={(value: "long" | "short") => setSide(value)}><SelectTrigger id="risk-direction" className="border-white/10 bg-white/[.03]"><SelectValue/></SelectTrigger><SelectContent><SelectItem value="long">شراء (صعود)</SelectItem><SelectItem value="short">بيع (هبوط)</SelectItem></SelectContent></Select></div></div><Button onClick={plan.run} disabled={plan.pending} className="mt-6 w-full bg-cyan-400 text-slate-950 hover:bg-cyan-300"><Calculator className="ml-2 h-4 w-4"/>{plan.pending ? "جاري الحساب" : "احسب الخطة"}</Button></section>
       <section className="rounded-3xl border border-white/8 bg-card/70 p-6" aria-labelledby="risk-plan-title">
         <div id="risk-plan-title"><SectionTitle eyebrow="حساب افتراضي" title="خطة حجم المركز"/></div>
-        {draftChanged ? <WorkspaceReadState className="mt-4" state="empty" message="تغيّرت المدخلات. أعد الحساب لعرض خطة تطابقها." />
-          : planner.isPending ? <WorkspaceReadState className="mt-4" state="loading" message="جارٍ حساب الخطة…" />
-          : planner.isError || invalidResult ? <WorkspaceReadState className="mt-4" state="failure" message="تعذر حساب خطة حجم المركز. راجع المدخلات ثم أعد الحساب." />
-          : invalidDirection ? <WorkspaceReadState className="mt-4" state="failure" message="اتجاه وقف الخسارة لا يناسب اتجاه الصفقة. صحّح سعر الوقف ثم أعد الحساب." />
-          : plan ? <>
-            <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-              <KpiCard label="المخاطرة القصوى" value={`${plan.riskAmount} USDT`} icon={<ShieldCheck className="h-4 w-4"/>} tone="amber"/>
-              <KpiCard label="حجم المركز" value={String(plan.quantity)} icon={<Target className="h-4 w-4"/>}/>
-              <KpiCard label="القيمة الاسمية" value={`${plan.notional} USDT`} icon={<Wallet className="h-4 w-4"/>} tone="violet"/>
-              <KpiCard label="الهامش التقريبي" value={`${plan.marginRequired} USDT`} icon={<Gauge className="h-4 w-4"/>} tone="cyan"/>
-            </div>
-            <p className="mt-6 rounded-xl border border-white/8 bg-white/[.03] p-4 text-sm leading-6 text-muted-foreground">{plan.liquidationBufferNote === "HIGH_LEVERAGE_REVIEW_REQUIRED" ? "الرافعة مرتفعة؛ راجع هامش التصفية والرسوم يدويًا قبل أي قرار." : "تُعرض النتائج كمساعدة قرار فقط. تحقق من السيولة والرسوم والرافعة قبل أي تنفيذ يدوي."}</p>
-          </> : <WorkspaceReadState className="mt-4" state="empty" message="أدخل بياناتك واحسب الخطة لعرض النتيجة." />}
+        <RiskPlanResult calculation={plan}/>
       </section>
     </div>
     <section className="mt-6 rounded-3xl border border-white/8 bg-card/70 p-6" aria-labelledby="risk-positions-title">
@@ -131,4 +95,3 @@ export default function RiskStudio() {
     </section>
   </main></DashboardLayout>;
 }
-function Field({ label, value, onChange }: { label: string; value: string; onChange: (value: string) => void }) { const id = useId(); return <div className="space-y-2"><Label htmlFor={id}>{label}</Label><Input id={id} value={value} onChange={event => onChange(event.target.value)} inputMode="decimal" className="border-white/10 bg-white/[.03]" /></div>; }

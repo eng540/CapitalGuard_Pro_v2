@@ -280,7 +280,7 @@ export async function coreGetSignal(recId: number, actorTelegramId: number, fetc
 
 export async function coreGetTraderReadModel(telegramId: number, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CoreTraderReadModel> {
   if (!Number.isSafeInteger(telegramId) || telegramId <= 0) throw new Error("CAPITALGUARD_TMA_TELEGRAM_ID_REQUIRED");
-  const payload = await coreReadOnlyFetch(`/api/webapp/read-models/trader/${telegramId}`, {}, fetchImpl, env);
+  const payload = await coreReadOnlyFetch(`/api/webapp/read-models/trader/${telegramId}`, {cache:"no-store"}, fetchImpl, env);
   if (!payload || typeof payload !== "object" || (payload as { ok?: unknown }).ok !== true) {
     throw new Error("CAPITALGUARD_CORE_READ_MODEL_INVALID");
   }
