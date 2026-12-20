@@ -248,6 +248,22 @@ describe("public audit status profile casing", () => {
   });
 });
 
+describe("saved public audit receipt isolation", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it.each([91, 99999])("uses session actor and gives the same reply for another actor’s receipt or an unknown receipt (%s)", async auditId => {
+    const upstream = vi.fn(async (_url: string, _init?: RequestInit) => Response.json({detail: "CHANNEL_AUDIT_NOT_FOUND"}, {status: 404}));
+    vi.stubGlobal("fetch", upstream);
+    const context = coreContext();
+    const caller = appRouter.createCaller({ ...context, user: { ...context.user!, openId: "telegram:123456", role: "analyst" } });
+    await expect(caller.capitalguard.channelAudit.publicStatus({ scopeKey: "telegram:654321", auditId })).rejects.toMatchObject({
+      code: "NOT_FOUND", message: "لم يُعثر على نتيجة التدقيق المطلوبة لهذا الحساب.",
+    });
+    expect(upstream).toHaveBeenCalledTimes(1);
+    expect(String(upstream.mock.calls[0][0])).toBe(`https://core.example/api/webapp/historical/channel-audit/public?actor_telegram_id=123456&audit_id=${auditId}`);
+    expect(upstream.mock.calls[0][1]?.method).toBeUndefined();
+  });
+});
+
 describe("saved audit item evidence contract", () => {
   afterEach(() => vi.unstubAllGlobals());
   const timestamp = "2026-12-16T08:00:00Z";

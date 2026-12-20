@@ -85,9 +85,18 @@ export function makeChannelAuditRouter(actorFromSession: (openId: string) => num
           throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "تعذر تأكيد بدء التدقيق. تحقق من آخر نتيجة محفوظة قبل الإرسال مجدداً." });
         }
       })),
-    publicStatus: analystProcedure.input(z.strictObject({ scopeKey, auditId: id.optional() })).query(async ({ ctx, input }) =>
-      z.object({ audit: publicAudit.nullable() }).parse(await read(actorFromSession(ctx.user.openId), "/public",
-        input.auditId ? { audit_id: String(input.auditId) } : {}))),
+    publicStatus: analystProcedure.input(z.strictObject({ scopeKey, auditId: id.optional() })).query(async ({ ctx, input }) => {
+      try {
+        return z.object({ audit: publicAudit.nullable() }).parse(await read(actorFromSession(ctx.user.openId), "/public",
+          input.auditId ? { audit_id: String(input.auditId) } : {}));
+      } catch (error) {
+        const upstream = error as { status?: number; code?: string } | null;
+        if (input.auditId && upstream?.status === 404 && upstream.code === "CHANNEL_AUDIT_NOT_FOUND") {
+          throw new TRPCError({ code: "NOT_FOUND", message: "لم يُعثر على نتيجة التدقيق المطلوبة لهذا الحساب." });
+        }
+        throw error;
+      }
+    }),
     forwardList: analystProcedure.input(z.strictObject({ scopeKey })).query(async ({ctx}) =>
       forwards.parse(await read(actorFromSession(ctx.user.openId), "/forward"))),
     forwardStatus: analystProcedure.input(z.strictObject({ scopeKey, receiptId: id })).query(async ({ctx, input}) =>

@@ -1,4 +1,5 @@
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { useSearch } from "wouter";
 import { Button } from "@/components/ui/button";
 import { trpc } from "@/lib/trpc";
 import { channelAuditCopy as copy } from "@shared/arabic-user-copy.generated";
@@ -112,18 +113,21 @@ const classificationCopy = new Map<string, string>([
 const riskCopy = new Map<string, string>([["STOP_STATED", "الوقف مذكور"], ["UNDEFINED", "المخاطرة غير محددة"], ["UNRESOLVED", "المخاطرة غير محسومة"]]);
 
 const evidenceId = (auditId: number, messageId: string) => `audit-${auditId}-post-${messageId}`;
-function AuditEvidenceLink({ auditId, messageId, label }: { auditId: number; messageId: string; label: string }) {
-  const id = evidenceId(auditId, messageId);
-  return <a href={`#${id}`} className="text-cyan-100 underline underline-offset-2" onClick={event => {
-    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-    const row = document.getElementById(id);
-    if (!row) return;
-    const group = row.closest("details");
-    const evidence = row.querySelector("details");
-    if (group) group.open = true;
-    if (evidence) evidence.open = true;
-    row.focus();
-  }}>{label}</a>;
+const savedAuditUnavailable = "لم يُعثر على نتيجة التدقيق المطلوبة لهذا الحساب.";
+const savedAuditPath = (id: number, hash = "#public-audit-result") => `/historical?audit=${id}${hash}`;
+
+// An absent selector means latest. An invalid selector is never a latest read.
+function readSavedAuditId(search: string): number | null | undefined {
+  const values = new URLSearchParams(search).getAll("audit");
+  if (!values.length) return undefined;
+  if (values.length !== 1 || !/^[1-9][0-9]*$/.test(values[0])) return null;
+  const id = Number(values[0]);
+  return Number.isSafeInteger(id) ? id : null;
+}
+
+function AuditEvidenceLink({ auditId, messageId, label }: { auditId: number, messageId: string, label: string }) {
+  return <a href={savedAuditPath(auditId, `#${evidenceId(auditId, messageId)}`)}
+    className="text-cyan-100 underline underline-offset-2">{label}</a>;
 }
 
 function hasRecordedTime(value: string | null | undefined): value is string {
@@ -244,9 +248,13 @@ export function ChannelAuditResult({ result }: { result: PublicChannelAudit | Fo
     ? sourceFailures.get(result.failure ?? "") ?? "لم يسجّل القارئ سبب تعذّر القراءة."
     : null;
   const tallies = (values: Record<string, number>) => Object.entries(values).map(([key, n]) => <li key={key}>{reasons[key] ?? "سبب آخر مسجل"}: {n}</li>);
-  return <section aria-labelledby="channel-audit-result-title" className="mt-4 rounded-2xl border border-white/10 bg-slate-950/30 p-4 text-sm">
+  return <section id={isPublic ? "public-audit-result" : undefined} aria-labelledby="channel-audit-result-title" className="mt-4 scroll-mt-16 rounded-2xl border border-white/10 bg-slate-950/30 p-4 text-sm">
     <h3 id="channel-audit-result-title" className="text-base font-semibold">{rejected ? "عينة التدقيق غير متاحة" : acquiring ? "حالة التدقيق" : "نتيجة العينة"}</h3>
     {isPublic ? <>
+      <p className="mt-2 flex flex-wrap items-baseline gap-x-3 gap-y-1">
+        <span>إيصال التدقيق: <bdi className="font-semibold">{result.id}</bdi></span>
+        <a href={savedAuditPath(result.id)} className="text-cyan-100 underline underline-offset-2">رابط هذه النتيجة المحفوظة</a>
+      </p>
       <p className="mt-1 text-muted-foreground">معاينة عامة غير موثقة؛ المحتوى كما ظهر وقت القراءة، وليس تاريخ القناة الكامل أو نص النشر الأصلي المثبت.</p>
       <p className="break-all"><bdi>{result.link}</bdi></p>
       {rejected ? <>
@@ -300,6 +308,7 @@ export function ChannelAuditEntry({ scopeKey, availability, sourceUri, onUseAsSo
 }) {
   const [mode, setMode] = useState<AuditMode>("public");
   const [previewUri, setPreviewUri] = useState<string | null>(null);
+  const savedId = readSavedAuditId(useSearch());
   const canReadAudit = availability === "available" && Boolean(scopeKey);
   const showForward = canReadAudit && mode === "forward";
   const chooseMode = (next: AuditMode) => {
@@ -315,14 +324,63 @@ export function ChannelAuditEntry({ scopeKey, availability, sourceUri, onUseAsSo
     </ol>
     {availability === "closed" ? <p className="mt-3 rounded-lg border border-white/10 px-3 py-2 text-sm text-muted-foreground">تدقيق القنوات العامة غير مفعّل الآن. يمكنك معاينة نوع الرابط ومتابعة مسار الاستقبال التاريخي أدناه.</p>
       : !canReadAudit ? <p className="mt-3 text-sm text-muted-foreground">إتاحة عينة القناة غير مؤكدة الآن. يمكنك معاينة نوع الرابط دون بدء تدقيق.</p> : null}
-    {canReadAudit && <div className="my-3 flex flex-wrap gap-2" role="group" aria-label="مصدر التدقيق">
-      <Button variant="outline" type="button" aria-pressed={!showForward} onClick={() => chooseMode("public")}>لصق رابط</Button>
-      <Button variant="outline" type="button" aria-pressed={showForward} onClick={() => chooseMode("forward")}>إعادة توجيه مثبتة</Button>
+    {savedId === undefined ? <>
+      {canReadAudit && <div className="my-3 flex flex-wrap gap-2" role="group" aria-label="مصدر التدقيق">
+        <Button variant="outline" type="button" aria-pressed={!showForward} onClick={() => chooseMode("public")}>لصق رابط</Button>
+        <Button variant="outline" type="button" aria-pressed={showForward} onClick={() => chooseMode("forward")}>إعادة توجيه مثبتة</Button>
+      </div>}
+      {!showForward && <ChannelAuditLinkCheck sourceUri={sourceUri} onUseAsSource={onUseAsSource}
+        onReadDelivery={onReadDelivery} onPublicPreview={setPreviewUri} />}
+      {canReadAudit && scopeKey && <EnabledChannelAudit scopeKey={scopeKey} mode={showForward ? "forward" : "public"} previewUri={previewUri} />}
+    </> : <div className="mt-4 space-y-3">
+      <a href="/historical" className="text-cyan-100 underline underline-offset-2">العودة إلى أحدث تدقيق للحساب</a>
+      {canReadAudit && scopeKey && (savedId === null ? <p role="status">{savedAuditUnavailable}</p>
+        : <SavedPublicAudit key={`${scopeKey}:${savedId}`} scopeKey={scopeKey} auditId={savedId} />)}
     </div>}
-    {!showForward && <ChannelAuditLinkCheck sourceUri={sourceUri} onUseAsSource={onUseAsSource}
-      onReadDelivery={onReadDelivery} onPublicPreview={setPreviewUri} />}
-    {canReadAudit && scopeKey && <EnabledChannelAudit scopeKey={scopeKey} mode={showForward ? "forward" : "public"} previewUri={previewUri} />}
   </section>;
+}
+
+// Reading a pinned receipt cannot start or unblock a new audit. All starts and
+// their latest/active guard stay in the existing unpinned journey.
+function SavedPublicAudit({ scopeKey, auditId }: { scopeKey: string; auditId: number }) {
+  const status = trpc.capitalguard.channelAudit.publicStatus.useQuery({ scopeKey, auditId }, {
+    retry: false, staleTime: 0,
+    refetchInterval: query => active(query.state.data?.audit?.phase) ? 4000 : false,
+  });
+  const paused = status.fetchStatus === "paused";
+  const audit = status.data?.audit;
+  const exact = !status.isError && !paused && audit?.id === auditId ? audit : null;
+  const [hash, setHash] = useState(() => window.location.hash);
+  const revealed = useRef<{ hash: string; node: HTMLElement } | undefined>(undefined);
+
+  useEffect(() => {
+    const readHash = () => setHash(window.location.hash);
+    window.addEventListener("hashchange", readHash);
+    return () => window.removeEventListener("hashchange", readHash);
+  }, []);
+  useEffect(() => {
+    if (revealed.current?.hash !== hash) revealed.current = undefined;
+    if (!exact) return;
+    const match = /^#audit-([1-9][0-9]*)-post-([1-9][0-9]{0,18})$/.exec(hash);
+    const renderedId = match?.[1] === String(auditId) ? evidenceId(auditId, match[2]) : hash === "#public-audit-result" ? hash.slice(1) : null;
+    const target = renderedId ? document.getElementById(renderedId) : null;
+    if (!target || revealed.current?.node === target) return;
+    revealed.current = { hash, node: target };
+    if (match) {
+      const group = target.closest("details");
+      const evidence = target.querySelector("details");
+      if (group) group.open = true;
+      if (evidence) evidence.open = true;
+      target.focus({ preventScroll: true });
+    }
+    target.scrollIntoView?.({ block: "start" });
+  }, [auditId, exact, hash]);
+
+  if (exact) return <ChannelAuditResult result={exact} />;
+  if (status.error?.data?.code === "NOT_FOUND" || (!status.isError && !paused && status.data && !audit))
+    return <p role="status">{savedAuditUnavailable}</p>;
+  if (status.isError || paused || audit) return <p role="status">تعذرت قراءة نتيجة التدقيق المحددة. <button className="underline" type="button" onClick={() => void status.refetch()}>أعد التحقق</button></p>;
+  return <p role="status">جارٍ قراءة نتيجة التدقيق المحددة…</p>;
 }
 
 // Never mount the audit RPC hooks when the existing Historical read does not confirm access.
