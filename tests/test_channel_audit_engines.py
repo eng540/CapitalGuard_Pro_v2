@@ -782,6 +782,52 @@ def test_public_profit_fallback_keeps_common_conditional_spellings_out_of_claims
     assert audit._initial_item(receipt, now=AT + timedelta(days=2)) is None
 
 
+@pytest.mark.parametrize(("variant", "phrase"), [
+    ("article-ta", "في الحالة الإغلاق الآن"), ("article-ha", "في الحاله الإغلاق الآن"),
+    ("attached-article", "بالحالة الإغلاق الآن"), ("on-condition", "على شرط الإغلاق"),
+    ("bare-condition", "شرط الإغلاق"), ("conditional-adjective", "مشروطاً بالإغلاق"),
+    ("when", "عندما نغلق"), ("once", "متى أغلقنا"),
+], ids=lambda value: value if value.isascii() else "")
+def test_review_matrix_condition_markers_preserve_the_normal_pipeline(variant, phrase):
+    from types import SimpleNamespace
+    receipt = SimpleNamespace(raw_text=f"تم تحقيق ربح {phrase}", metadata_json={},
+                              validation_status="STAGED", source_message_timestamp=AT)
+    assert audit._initial_item(receipt, now=AT + timedelta(days=2)) is None, variant
+
+
+@pytest.mark.parametrize(("variant", "line"), [
+    ("entry-colon-price", "Entry: price 100"), ("entry-price", "entry price 100"),
+    ("entry-price-colon", "entry price: 100"), ("target-price", "target price 110"),
+    ("target-price-colon", "target price: 110"), ("stop-price", "stop price 98"),
+    ("entry-level", "entry level 100"), ("target-level", "target level 110"),
+    ("stop-loss", "stop-loss: 98"), ("take-profit", "take-profit: 110"),
+    ("take-profit-spaced", "take profit 110"), ("entry-at-sign", "Entry @ 100"),
+    ("tp-at-sign", "TP @ 110"), ("sl-at-sign", "SL @98"),
+    ("ar-definite-ordinal", "الهدف الأول: 110"), ("ar-ordinal", "هدف أول 110"),
+    ("our-target", "هدفنا 110"), ("our-entry", "دخولنا عند 100"), ("our-stop", "وقفنا 98"),
+    ("ar-price-colon", "الدخول سعر: 100"), ("ar-from-price", "الدخول من سعر 100"),
+    ("ar-to", "الهدف إلى 110"),
+], ids=lambda value: value if value.isascii() else "")
+def test_review_matrix_written_levels_preserve_the_normal_pipeline(variant, line):
+    from types import SimpleNamespace
+    receipt = SimpleNamespace(raw_text=f"تم تحقيق ربح في الصفقة السابقة / {line}", metadata_json={},
+                              validation_status="STAGED", source_message_timestamp=AT)
+    assert audit._initial_item(receipt, now=AT + timedelta(days=2)) is None, variant
+
+
+@pytest.mark.parametrize("suffix", [" في حاله الإغلاق", " بشرط الإغلاق", " / الدخول عند سعر 100", " / Entry: 100"])
+def test_prior_profit_guard_controls_remain_unpromoted(suffix):
+    assert not audit._public_profit_claim("تم تحقيق ربح" + suffix)
+
+
+@pytest.mark.parametrize("text", ["تم تحقيق ربح بنسبة 20% في الصفقة السابقة", "#BTCUSDT\nتم تحقيق ربح بنسبة 20%"])
+def test_plain_retrospective_profit_claim_remains_a_saved_exclusion(text):
+    from types import SimpleNamespace
+    receipt = SimpleNamespace(raw_text=text, metadata_json={}, validation_status="STAGED", source_message_timestamp=AT)
+    state, reason, label = audit._initial_item(receipt, now=AT + timedelta(days=2))
+    assert state.value == "EXCLUDED" and reason == label["kind"] == "SUCCESS_CLAIM"
+
+
 def test_regular_public_audit_price_fixture_has_valid_ohlc():
     candles, _ = PriceFixture().fetch()
     assert all(c.low <= min(c.open, c.close) <= max(c.open, c.close) <= c.high for c in candles)

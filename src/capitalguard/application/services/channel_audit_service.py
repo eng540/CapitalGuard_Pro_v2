@@ -342,17 +342,28 @@ _PUBLIC_PROFIT_CLAIM = re.compile(
 # Normalize only the conservative veto markers. The opening claim and all
 # input passed to the actual historical classifier/reader stay untouched.
 _PUBLIC_MARKER_FOLD = str.maketrans("ىة", "يه", "ـًٌٍَُِّْٰ")
+# These are grammatical markers, not a recommendation extractor. Keep the
+# conditional particles, article/preposition forms and inflected stems together.
 _PUBLIC_NON_STATEMENT = re.compile(
-    r"[؟?]|(?<!\w)(?:إذا|اذا|إن|لو|لم|لن|ليس|ليست|هل|بشرط|شريطه|(?:في\s+|ب)حال(?:ه)?|علي\s+[أا]ن)(?!\w)"
+    r"[؟?]|(?<!\w)(?:إذا|اذا|إن|لو|لم|لن|ليس|ليست|هل|عندما|متي|حينما|حين|كلما|حالما"
+    r"|(?:في\s+|ب)(?:ال)?حال(?:ه)?|علي\s+[أا]ن|(?:ب|ال)?شرط(?:ا)?|شريطه"
+    r"|مشروط(?:ا|ه|ان|ين|ون|ات)?)(?!\w)"
 )
-_PUBLIC_LEVEL_QUALIFIER = (
-    r"(?:(?:(?:عند|علي)\s+)?(?:ال)?(?:مستوي(?:\s+(?:ال)?سعر)?|سعر)|عند|علي|بسعر"
-    r"|at(?:\s+(?:(?:a|the)\s+)?(?:price|level)(?:\s+of)?)?)"
+# Level syntax = label, separator, optional modifier tokens, then a number
+# marker. Separators work on either side of modifiers (e.g. Entry: price vs
+# Entry price:). Bounded modifier tokens cannot consume ordinary prose.
+_PUBLIC_LEVEL_LABEL = (
+    r"(?:entr(?:y|ies)|sl|stop(?:[-\s]+loss)?|tp(?:[ \t]*[0-9]{1,2})?|targets?|take[-\s]+profit"
+    r"|(?:ال)?(?:دخول|وقف|هدف|[أا]هداف)(?:نا)?|(?:ال)?وقف\s+الخساره|ستوب)"
+)
+_PUBLIC_LEVEL_SEPARATOR = r"(?:\s*(?:[:=：@–—-]\s*){1,3}|\s+)"
+_PUBLIC_LEVEL_MODIFIER = (
+    r"(?:عند|علي|من|[إا]لي|بسعر|(?:ال)?(?:سعر|مستوي|[أا]ول|ثاني|ثالث|رابع|خامس|سادس|سابع|ثامن|تاسع|عاشر)"
+    r"|at|(?:a|the)\s+(?:price|level)|price|level|of|from|to|first|second|third)"
 )
 _PUBLIC_WRITTEN_LEVEL = re.compile(
-    r"(?<!\w)(?:entr(?:y|ies)|sl|stop(?:\s+loss)?|tp(?:[ \t]*[0-9]{1,2}(?=[ \t]*[:=：-]|\s+\d))?"
-    r"|targets?|(?:ال)?دخول|(?:ال)?وقف(?:\s+الخساره)?|ستوب|(?:ال)?هدف|(?:ال)?[أا]هداف)"
-    rf"(?:\s*[:=：–-]\s*|\s+)(?:{_PUBLIC_LEVEL_QUALIFIER}\s+)?\$?\d", re.I,
+    rf"(?<!\w){_PUBLIC_LEVEL_LABEL}(?!\w){_PUBLIC_LEVEL_SEPARATOR}"
+    rf"(?:{_PUBLIC_LEVEL_MODIFIER}(?!\w){_PUBLIC_LEVEL_SEPARATOR}){{0,4}}[$€£]?\d", re.I,
 )
 
 
