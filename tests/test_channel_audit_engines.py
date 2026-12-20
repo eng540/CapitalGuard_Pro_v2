@@ -592,3 +592,74 @@ async def test_claim_comparison_survives_save_and_reread(isolated):
         assert claim["claimed_target_index"] == 1
         assert claim["claim_vs_replay"] == "ORIGINAL_REPLAY_TP1_HIT"
         assert claim["claim_target_hit_at"]
+
+
+@pytest.mark.asyncio
+async def test_proven_profit_claim_rows_survive_ownership_history_without_inventing_results(isolated):
+    from types import SimpleNamespace
+    with isolated() as session:
+        key = audit.reserve_public_audit(session, actor_id=1, source=SOURCE).id
+    def snapshot(source, *, on_progress):
+        later = AT + timedelta(hours=2)
+        return PublicChannelSnapshot(source, datetime.now(timezone.utc), (
+            PublicPostSnapshot(14, AT, RAW, False, False),
+            PublicPostSnapshot(15, AT, '#SAMPLE', False, False),
+            PublicPostSnapshot(16, later, '#SAMPLE تم تحقيق ربح بنسبة 150%', False, False, reply_to_message_id=15),
+            PublicPostSnapshot(17, later, '#OTHER تم تحقيق ربح بنسبة 60%', False, False),
+            PublicPostSnapshot(18, later, 'BTCUSDT تم تحقيق ربح بنسبة 80%', False, False, reply_to_message_id=14),
+            PublicPostSnapshot(19, later, 'TP1 hit', False, False, reply_to_message_id=14),
+        ), 1, True)
+    seen = []
+    async def reader(text, actor):
+        seen.append(text)
+        return await fixture_reader(text, actor) if text == RAW else (SimpleNamespace(outcome='NON_SIGNAL'), None)
+    await audit.execute_public_audit(key, sessions=isolated, read_source=snapshot, extractor=reader, provider=PriceFixture())
+    with isolated() as session:
+        result = audit.public_audit_status(session, actor_id=1, audit_id=key)
+        history = audit.list_owned_public_audits(session, actor_id=1)['audits'][0]
+    claim = {i['message_id']: i for i in result['items'] if i.get('classification') == 'SUCCESS_CLAIM'}
+    assert set(claim) == {'16','17','18','19'}
+    assert claim['16']['linked_message_id'] == '15' and claim['16']['claim_unresolved_reason'] == 'ORIGINAL_TERMS_NOT_PROVEN'
+    assert 'linked_message_id' not in claim['17'] and claim['17']['claim_unresolved_reason'] == 'ORIGINAL_REPLY_NOT_OBSERVED'
+    assert claim['18']['linked_message_id'] == '14' and claim['18']['claim_unresolved_reason'] == 'CLAIM_PROFIT_BASIS_NOT_PROVEN'
+    for identifier in ('16','17','18'):
+        assert claim[identifier]['claim_vs_replay'] == 'ORIGINAL_NOT_VERIFIED' and 'claim_target_hit_at' not in claim[identifier]
+    assert claim['19']['claim_vs_replay'] == 'ORIGINAL_REPLAY_TP1_HIT'
+    assert set(seen) == {RAW,'#SAMPLE'}  # A claim never enters the AI reader or the replay denominator.
+    assert result['report']['coverage'] == history['coverage'] == {'numerator':1,'denominator':2}
+    assert result['report']['excluded'] == 4 and result['report']['sample_outcomes'] is None
+
+
+def test_cross_channel_forwarded_reply_id_does_not_bind_to_local_post():
+    from capitalguard.application.services.channel_audit_public_reader import _PreviewParser
+    parser = _PreviewParser(SOURCE)
+    parser.feed('<section class="js-message_history"><div class="js-widget_message" data-post="arabic_test/7">'
+        '<a class="tgme_widget_message_reply js-reply_to" data-reply-to="3" href="https://t.me/other_source/3">orig</a>'
+        '<div class="js-message_text">TP1 hit</div></div></section>')
+    parser.close()
+    assert parser.posts[7].reply_to_message_id is None
+
+
+def test_saved_partial_replay_or_short_window_does_not_become_a_negative_verdict(monkeypatch):
+    from types import SimpleNamespace
+    def row(i, classification, state, reason, at=AT, parent=None, **fields):
+        return SimpleNamespace(source_message_id=i, source_message_timestamp=at, source_reply_to_message_id=parent,
+            raw_text='TP1 hit' if parent else RAW, metadata_json={'channel_audit_item': {
+            'message_id':str(i),'classification':classification,'state':state,'reason':reason,**fields}})
+    partial = row(1, 'COMPLETE', 'NON_AUDITABLE', 'REPLAY_NOT_FULLY_RESOLVED', asset='BTCUSDT',side='LONG')
+    short = row(2, 'COMPLETE', 'FULL_REPLAY', 'FINAL_CLOSE', asset='BTCUSDT',side='LONG',
+        market_coverage={'end':(AT + timedelta(hours=24)).isoformat()})
+    a = row(3,'SUCCESS_CLAIM','EXCLUDED','SUCCESS_CLAIM', AT+timedelta(hours=2),1)
+    b = row(4,'SUCCESS_CLAIM','EXCLUDED','SUCCESS_CLAIM', AT+timedelta(hours=25),2)
+    monkeypatch.setattr(audit, '_receipt_rows', lambda *_: [partial,short,a,b])
+    audit._link_updates_and_claims(None,1)
+    for item, expected in ((a,'ORIGINAL_REPLAY_NOT_VERIFIED'),(b,'ORIGINAL_REPLAY_OUTSIDE_CLAIM_WINDOW')):
+        saved = item.metadata_json['channel_audit_item']
+        assert saved['claim_vs_replay'] == 'ORIGINAL_NOT_VERIFIED'
+        assert saved['claim_unresolved_reason'] == expected
+        assert 'claim_target_hit_at' not in saved
+
+
+@pytest.mark.parametrize('text', ['إذا تم تحقيق ربح بنسبة 100% سننتظر', 'هدف الربح المرتقب 100%', 'لم يتم تحقيق ربح'])
+def test_public_claim_detection_does_not_turn_a_plan_or_negation_into_a_claim(text):
+    assert audit._PUBLIC_PROFIT_CLAIM.search(text) is None

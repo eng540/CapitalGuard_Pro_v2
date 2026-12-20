@@ -305,6 +305,14 @@ describe("saved audit item evidence contract", () => {
     await expect(status({ ...fullItem, raw_text: "not part of the audit projection" })).resolves.toEqual({ audit: { ...audit, items: [fullItem] } });
   });
 
+  it("keeps the saved unresolved claim reason without passing private fields or free-form text", async () => {
+    const baseItem = {...fullItem, classification:"SUCCESS_CLAIM", claim_vs_replay:"ORIGINAL_NOT_VERIFIED"};
+    await expect(status({...baseItem, claim_unresolved_reason:"ORIGINAL_REPLY_NOT_OBSERVED", raw_text:"private"}))
+      .resolves.toEqual({audit:{...audit, items:[{...baseItem,claim_unresolved_reason:"ORIGINAL_REPLY_NOT_OBSERVED"}]}});
+    await expect(status({...baseItem, claim_unresolved_reason:"private unexpected text"}))
+      .resolves.toEqual({audit:{...audit,items:[{...baseItem,claim_unresolved_reason:undefined}]}});
+  });
+
   it("omits malformed or unknown optional evidence without losing the saved row, valid window bounds or counts", async () => {
     await expect(status({ ...fullItem, side: "UNKNOWN_SIDE", market_coverage: { status: "GAPPED", ratio: -1, start: timestamp, end: null } }))
       .resolves.toEqual({ audit: { ...audit, items: [{ ...fullItem, side: undefined, market_coverage: { status: "GAPPED", ratio: undefined, start: timestamp, end: null } }] } });

@@ -333,30 +333,42 @@ async def _read_existing_extractor(raw_text, actor_id):
     return decision, record
 
 
+# A public claim is a statement about something said to have happened, not a
+# recommendation or paper return. Keep this audited-feed wording narrow.
+_PUBLIC_PROFIT_CLAIM = re.compile(
+    r"^\s*(?:(?:#[A-Z0-9]{2,24}|[A-Z0-9]{2,15}USDT)\s+)*(?:عملات\s+)?(?:تم\s+تحقيق|حققنا)\s+(?:ال)?ربح[ًا]*(?!\w)",
+    re.I | re.M,
+)
+
+
 def _initial_item(receipt, *, now):
     meta = receipt.metadata_json or {}
+    raw = receipt.raw_text or ""
+    classification = classify_message(raw)
+    if _PUBLIC_PROFIT_CLAIM.search(raw):
+        classification = {**classification, "kind": "SUCCESS_CLAIM", "claimed_target_index": None}
+    kind = classification.get("kind")
+    # Even when the post has to be excluded or withheld, preserve a recognized
+    # statement as evidence, without promoting it into the replay denominator.
+    claim = (classification,) if kind == "SUCCESS_CLAIM" else ()
     if meta.get("audit_repost"):
-        return AuditItemState.EXCLUDED, "REPOST_OUTSIDE_SCOPE"
+        return AuditItemState.EXCLUDED, "REPOST_OUTSIDE_SCOPE", *claim
     if receipt.validation_status == "DUPLICATE" and not meta.get("audit_edit_marker"):
-        return AuditItemState.EXCLUDED, "DUPLICATE_TEXT"
+        return AuditItemState.EXCLUDED, "DUPLICATE_TEXT", *claim
     if meta.get("audit_edit_marker"):
-        return AuditItemState.NON_AUDITABLE, "EDIT_MARKER_VISIBLE"
-    if not receipt.raw_text or not receipt.source_message_timestamp or receipt.validation_status != "STAGED":
-        return AuditItemState.NON_AUDITABLE, "TEXT_OR_TIMESTAMP_UNAVAILABLE"
-    classification = classify_message(receipt.raw_text)
+        return AuditItemState.NON_AUDITABLE, "EDIT_MARKER_VISIBLE", *claim
+    if not raw or not receipt.source_message_timestamp or receipt.validation_status != "STAGED":
+        return AuditItemState.NON_AUDITABLE, "TEXT_OR_TIMESTAMP_UNAVAILABLE", *claim
+    if kind == "SUCCESS_CLAIM":
+        return AuditItemState.EXCLUDED, "SUCCESS_CLAIM", classification
     if classification.get("percent_target_ambiguous"):
-        # Text alone proves the ambiguity; no window, reader or budget
-        # outcome may mask it behind a generic reason.
         return AuditItemState.NON_AUDITABLE, "PERCENT_TARGET_AMBIGUOUS", classification
     if _utc(receipt.source_message_timestamp) + _WINDOW > now:
         return AuditItemState.NON_AUDITABLE, "HISTORICAL_WINDOW_NOT_FINISHED"
-    kind = classification.get("kind")
     if kind == ANALYSIS_WITHOUT_NUMBERS:
         return AuditItemState.EXCLUDED, kind, classification
     if kind == UPDATE:
         return AuditItemState.EXCLUDED, "UPDATE_OF_ORIGINAL", classification
-    if kind == "SUCCESS_CLAIM":
-        return AuditItemState.EXCLUDED, "SUCCESS_CLAIM", classification
     return None
 
 
@@ -449,105 +461,97 @@ def _settle_interrupted(session, batch_id):
                 published_at=_iso(receipt.source_message_timestamp))}
 
 
-def _link_updates_and_claims(session, batch_id):
-    """Link an update/claim only on explicit reply evidence to its original.
+def _claim_outside_replay_window(original, claim_at):
+    # A replay that ends by its observation limit, not a proven terminal
+    # event, cannot rule out a later hit claimed outside that window.
+    end = (original.get("market_coverage") or {}).get("end")
+    return bool(end and original.get("reason") not in {"CLOSED_STOP", "CLOSED_TARGETS"}
+                and datetime.fromisoformat(end) < claim_at)
 
-    Matching asset/side and a single candidate do not prove a relationship:
-    the later post must explicitly reply to the original message, be
-    published after it, and state no contradicting asset or side. Anything
-    else stays ORIGINAL_NOT_VERIFIED. The original is never modified.
-    """
-    # Copy each item before mutating: mutating the dict nested inside
-    # metadata_json in place also mutates SQLAlchemy's loaded snapshot, so
-    # the reassignment below compares equal and no UPDATE is emitted --
-    # the comparison then vanishes on re-read.
+
+def _apply_saved_claim_comparison(item, original, *, text, claim_at):
+    """Compare to the existing verified replay only; never infer a profit metric."""
+    claimed = item.get("claimed_target_index")
+    if claimed is None and item["classification"] == UPDATE:
+        if original.get("state") == "FULL_REPLAY":
+            item["claim_vs_replay"] = f"ORIGINAL_REPLAY_{original['reason']}"
+        else:
+            item["claim_unresolved_reason"] = "ORIGINAL_REPLAY_NOT_VERIFIED"
+        return
+    if _PUBLIC_PROFIT_CLAIM.search(text):
+        item["claim_unresolved_reason"] = "CLAIM_PROFIT_BASIS_NOT_PROVEN"
+        return
+    if original.get("state") != "FULL_REPLAY":
+        item["claim_unresolved_reason"] = "ORIGINAL_REPLAY_NOT_VERIFIED"
+        return
+    hits = sorted((r for r in original.get("replay_target_hits") or [] if r.get("index") and r.get("at")), key=lambda row: row["at"])
+    activated_at = original.get("replay_activated_at")
+    activated = datetime.fromisoformat(activated_at) if activated_at else None
+    # The replay emits only verified hits; the minute candle must already
+    # have closed by the time the public claim was published.
+    hit = next((r for r in hits if (r["index"] == claimed if claimed is not None
+               else activated is not None and activated <= datetime.fromisoformat(r["at"]))
+               and datetime.fromisoformat(r["at"]) + timedelta(minutes=1) <= claim_at), None)
+    if hit is not None:
+        item["claim_vs_replay"] = f"ORIGINAL_REPLAY_TP{hit['index']}_HIT"
+        item["claim_target_hit_at"] = hit["at"]
+    elif _claim_outside_replay_window(original, claim_at):
+        item["claim_unresolved_reason"] = "ORIGINAL_REPLAY_OUTSIDE_CLAIM_WINDOW"
+    elif claimed is not None:
+        item["claim_vs_replay"] = "ORIGINAL_REPLAY_CLAIM_NOT_SUPPORTED"
+    elif activated is None or (hits and activated > datetime.fromisoformat(hits[0]["at"])):
+        item["claim_vs_replay"] = "ORIGINAL_REPLAY_CLAIM_NOT_SUPPORTED_NO_FILL_PROVEN"
+    else:
+        item["claim_vs_replay"] = "ORIGINAL_REPLAY_CLAIM_NOT_SUPPORTED_NO_TARGET_HIT_BEFORE_CLAIM"
+
+
+def _link_updates_and_claims(session, batch_id):
+    """Persist each claim's disposition even where no original can be proven."""
+    # Copy nested JSON before changing it so a fresh session sees the verdict.
     rows = [(receipt, dict((receipt.metadata_json or {}).get("channel_audit_item") or {}))
             for receipt in _receipt_rows(session, batch_id)]
-    originals = {receipt.source_message_id: (receipt, item) for receipt, item in rows
-                 if item.get("classification") in {"COMPLETE", "ENTRY_ZONE", "PERCENT_TARGET"}
-                 and item.get("asset") and item.get("side")
-                 and receipt.source_message_id is not None}
+    by_id = {receipt.source_message_id: (receipt, item) for receipt, item in rows if receipt.source_message_id is not None}
     for receipt, item in rows:
-        if item.get("classification") not in {UPDATE, "SUCCESS_CLAIM"}:
+        kind = item.get("classification")
+        if kind not in {UPDATE, "SUCCESS_CLAIM"}:
             continue
-        text = receipt.raw_text or ""
+        for stale in ("linked_message_id", "claim_target_hit_at", "claim_unresolved_reason"):
+            item.pop(stale, None)
+        item["claim_vs_replay"] = "ORIGINAL_NOT_VERIFIED"
         parent_id = getattr(receipt, "source_reply_to_message_id", None)
-        found = originals.get(parent_id) if parent_id is not None else None
-        linked = False
-        if found is not None:
-            other, original = found
-            symbols = set(re.findall(r"\b[A-Z0-9]{2,15}USDT\b", text.upper()))
-            opposite = r"\bSHORT\b|بيع" if original["side"] == "LONG" else r"\bLONG\b|شراء"
-            linked = bool(
-                other.source_message_timestamp and receipt.source_message_timestamp
-                and _utc(other.source_message_timestamp) < _utc(receipt.source_message_timestamp)
-                and (not symbols or str(original["asset"]).upper() in symbols)
-                and not re.search(opposite, text, re.I))
-        claimed = item.get("claimed_target_index")
-        if claimed is None:
+        found = by_id.get(parent_id) if parent_id is not None else None
+        text = receipt.raw_text or ""
+        if item.get("claimed_target_index") is None and not _PUBLIC_PROFIT_CLAIM.search(text):
             claimed = classify_message(text).get("claimed_target_index")
-        if claimed is not None:
-            item["claimed_target_index"] = claimed
-        if linked:
-            item["linked_message_id"] = original["message_id"]
-            if claimed is None and item.get("classification") != "SUCCESS_CLAIM":
-                item["claim_vs_replay"] = (f"ORIGINAL_REPLAY_{original['reason']}"
-                                           if original.get("state") == "FULL_REPLAY" else "ORIGINAL_NOT_VERIFIED")
-            elif claimed is None:
-                # An unnumbered "target reached" claim is supported only
-                # when the original provably filled (VERIFIED ACTIVATED
-                # event) and at least one target-hit proof candle had
-                # closed at or before the claim was published. A completed
-                # replay alone -- NOT_ACTIVATED, closed on stop, or a hit
-                # after the claim -- never supports it.
-                claim_at = (_utc(receipt.source_message_timestamp)
-                            if receipt.source_message_timestamp else None)
-                activated_at = original.get("replay_activated_at")
-                activated = (datetime.fromisoformat(activated_at)
-                             if activated_at else None)
-                hits = sorted(
-                    (row for row in original.get("replay_target_hits") or []
-                     if row.get("index") and row.get("at")),
-                    key=lambda row: row["at"])
-                hit = next((row for row in hits
-                            if activated is not None and claim_at is not None
-                            and activated <= datetime.fromisoformat(row["at"])
-                            and datetime.fromisoformat(row["at"]) + timedelta(minutes=1)
-                            <= claim_at), None)
-                if original.get("state") != "FULL_REPLAY":
-                    item["claim_vs_replay"] = "ORIGINAL_NOT_VERIFIED"
-                    item.pop("claim_target_hit_at", None)
-                elif hit is not None:
-                    item["claim_vs_replay"] = f"ORIGINAL_REPLAY_TP{hit['index']}_HIT"
-                    item["claim_target_hit_at"] = hit["at"]
-                elif activated is None or (hits and activated > datetime.fromisoformat(hits[0]["at"])):
-                    item["claim_vs_replay"] = "ORIGINAL_REPLAY_CLAIM_NOT_SUPPORTED_NO_FILL_PROVEN"
-                    item.pop("claim_target_hit_at", None)
-                else:
-                    item["claim_vs_replay"] = "ORIGINAL_REPLAY_CLAIM_NOT_SUPPORTED_NO_TARGET_HIT_BEFORE_CLAIM"
-                    item.pop("claim_target_hit_at", None)
-            else:
-                # A TP9 claim is judged only by a TP9 event whose proof
-                # candle had closed at or before the claim; a later TP1
-                # event never supports it, and a claim published inside
-                # the proof candle (event time is its open, replay is
-                # one-minute) is not supported by that candle.
-                hit = next((row for row in original.get("replay_target_hits") or []
-                            if row.get("index") == claimed and row.get("at")
-                            and receipt.source_message_timestamp
-                            and datetime.fromisoformat(row["at"]) + timedelta(minutes=1)
-                            <= _utc(receipt.source_message_timestamp)), None)
-                if hit is not None:
-                    item["claim_vs_replay"] = f"ORIGINAL_REPLAY_TP{claimed}_HIT"
-                    item["claim_target_hit_at"] = hit["at"]
-                else:
-                    item["claim_vs_replay"] = "ORIGINAL_REPLAY_CLAIM_NOT_SUPPORTED"
-                    item.pop("claim_target_hit_at", None)
+            if claimed is not None:
+                item["claimed_target_index"] = claimed
+        if item.get("reason") in {"EDIT_MARKER_VISIBLE", "REPOST_OUTSIDE_SCOPE", "TEXT_OR_TIMESTAMP_UNAVAILABLE"}:
+            item["claim_unresolved_reason"] = "CLAIM_POST_NOT_USABLE"
+        elif parent_id is None:
+            item["claim_unresolved_reason"] = "ORIGINAL_REPLY_NOT_OBSERVED"
+        elif found is None:
+            item["claim_unresolved_reason"] = "ORIGINAL_NOT_IN_SAMPLE"
         else:
-            item.pop("linked_message_id", None)
-            item["claim_vs_replay"] = "ORIGINAL_NOT_VERIFIED"
-        receipt.metadata_json = {**(receipt.metadata_json or {}),
-                                 "channel_audit_item": {**item}}
+            other, original = found
+            claim_at = _utc(receipt.source_message_timestamp) if receipt.source_message_timestamp else None
+            original_at = _utc(other.source_message_timestamp) if other.source_message_timestamp else None
+            asset, side = original.get("asset"), original.get("side")
+            symbols = set(re.findall(r"\b[A-Z0-9]{2,15}USDT\b", text.upper()))
+            opposite = r"\bSHORT\b|بيع" if side == "LONG" else r"\bLONG\b|شراء" if side == "SHORT" else None
+            if not claim_at or not original_at or original_at >= claim_at:
+                item["claim_unresolved_reason"] = "ORIGINAL_CHRONOLOGY_NOT_PROVEN"
+            elif (asset and symbols and str(asset).upper() not in symbols) or (opposite and re.search(opposite, text, re.I)):
+                item["claim_unresolved_reason"] = "ORIGINAL_LINK_CONFLICT"
+            elif not original.get("message_id"):
+                item["claim_unresolved_reason"] = "ORIGINAL_TERMS_NOT_PROVEN"
+            else:
+                # This is the proven reply target, not a claim of trade eligibility.
+                item["linked_message_id"] = original["message_id"]
+                if original.get("classification") not in {"COMPLETE", "ENTRY_ZONE", "PERCENT_TARGET"} or not asset or not side:
+                    item["claim_unresolved_reason"] = "ORIGINAL_TERMS_NOT_PROVEN"
+                else:
+                    _apply_saved_claim_comparison(item, original, text=text, claim_at=claim_at)
+        receipt.metadata_json = {**(receipt.metadata_json or {}), "channel_audit_item": item}
         if session is not None:
             flag_modified(receipt, "metadata_json")
     if session is not None and hasattr(session, "flush"):

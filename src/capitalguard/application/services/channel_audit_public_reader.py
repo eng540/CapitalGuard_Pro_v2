@@ -133,7 +133,11 @@ class _PreviewParser(HTMLParser):
                     value = options.get("data-reply-to") or ""
                     href = options.get("href") or ""
                     match = re.fullmatch(rf"(?:https://t\.me)?/{re.escape(self.source.handle)}/([1-9][0-9]{{0,18}})", href, re.I)
-                    reply_id = int(value) if _ID.fullmatch(value) else int(match.group(1)) if match else None
+                    attribute_id = int(value) if _ID.fullmatch(value) else None
+                    href_id = int(match.group(1)) if match else None
+                    # A foreign or mismatched link cannot be rescued by a bare
+                    # numeric attribute; message IDs are only channel-scoped.
+                    reply_id = (href_id if not value or href_id == attribute_id else None) if href else attribute_id
                     if reply_id is not None and reply_id != self.post.message_id:
                         if self.post.reply_to_message_id not in (None, reply_id):
                             self.invalid = True

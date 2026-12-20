@@ -442,6 +442,26 @@ function showComparisons(items: PublicChannelAudit["items"]) {
 }
 
 describe("per-post claim evidence in the public audit result", () => {
+  it("shows every saved claim including an unlinked item with a named reason, without changing coverage", () => {
+    const list = showComparisons([original,
+      {...claim, linked_message_id:undefined, claim_vs_replay:"ORIGINAL_NOT_VERIFIED", claim_unresolved_reason:"ORIGINAL_REPLY_NOT_OBSERVED"},
+      {...claim, message_id:"72", source_uri:`${saved.link}/72`, claim_vs_replay:"ORIGINAL_NOT_VERIFIED", claim_unresolved_reason:"ORIGINAL_TERMS_NOT_PROVEN"},
+    ] as PublicChannelAudit["items"]);
+    const rows = list.getAllByRole("listitem").map(row => within(row));
+    expect(rows).toHaveLength(2);
+    expect(rows[0].getByRole("link", {name:"منشور الادعاء 71"})).toBeTruthy();
+    expect(rows[0].queryByText(/المنشور الأصلي/)).toBeNull();
+    expect(rows[0].getByText("لم يظهر رد صريح يربط هذا الادعاء بمنشور أصلي.")).toBeTruthy();
+    expect(rows[1].getByText("المنشور المشار إليه لا يحتوي شروط توصية مثبتة للمقارنة.")).toBeTruthy();
+    expect(screen.getByText("تغطية المحاكاة").nextElementSibling?.textContent).toBe("8 من 53");
+  });
+
+  it("distinguishes a legacy receipt with no claim classification from a saved result with no claims", () => {
+    const list = showComparisons([{message_id:"70",state:"NON_AUDITABLE",reason:"EXTRACTION_UNAVAILABLE"}]);
+    expect(list.getByText("لا تتوفر بيانات تصنيف الادعاءات المحفوظة لهذه العينة.")).toBeTruthy();
+    expect(list.queryByRole("listitem")).toBeNull();
+  });
+
   it("shows every linked claim separately, including the confirmed hit time, without changing the sample figures", () => {
     const list = showComparisons([original, { ...claim, claimed_target_index: 1, claim_vs_replay: "ORIGINAL_REPLAY_TP1_HIT", claim_target_hit_at: observedHit },
       { ...claim, message_id: "72", source_uri: `${saved.link}/72`, claimed_target_index: 2, claim_vs_replay: "ORIGINAL_REPLAY_CLAIM_NOT_SUPPORTED" }]);
@@ -487,6 +507,14 @@ describe("per-post claim evidence in the public audit result", () => {
     expect(list.queryByText("ORIGINAL_REPLAY_TP2_HIT")).toBeNull();
   });
 
+  it("does not display a stored success when the exact referenced item is missing", () => {
+    const list = showComparisons([{ ...claim, claim_vs_replay:"ORIGINAL_REPLAY_TP1_HIT", claim_target_hit_at:observedHit }]);
+    expect(list.getByText("لا حكم مؤكد")).toBeTruthy();
+    expect(list.getByText("المنشور المشار إليه غير موجود ضمن هذه العينة المحفوظة.")).toBeTruthy();
+    expect(list.queryByText("مدعوم")).toBeNull();
+    expect(list.queryByText("وقت الإصابة المسجّل:")).toBeNull();
+  });
+
   it("preserves a linked update without treating the original's lifecycle as a claim verdict", () => {
     const list = showComparisons([original, { ...claim, classification: "UPDATE", claim_vs_replay: "ORIGINAL_REPLAY_CLOSED_STOP" }]);
     expect(list.getByText("تحديث مرتبط بالأصل")).toBeTruthy();
@@ -508,7 +536,7 @@ describe("per-post claim evidence in the public audit result", () => {
 
   it.each([
     [undefined, "تفاصيل المقارنة لكل منشور غير متاحة لهذه النتيجة."],
-    [[original, { ...claim, linked_message_id: undefined, claim_vs_replay: "ORIGINAL_NOT_VERIFIED" }], "لا توجد عناصر مرتبطة بمنشور أصلي في النتيجة المحفوظة."],
+    [[original], "لا توجد ادعاءات محفوظة قابلة للعرض في هذه النتيجة."],
   ] as const)("does not manufacture a match from missing or unlinked data", (items, message) => {
     const list = showComparisons(items ? [...items] : undefined);
     expect(list.getByText(message)).toBeTruthy();
