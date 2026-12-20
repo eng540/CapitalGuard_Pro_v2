@@ -249,11 +249,13 @@ class AlertService:
         # A symbol leaves this set only via a consumed resync_done/unsubscribed.
         self._degraded_symbols: set = set()
         self._worker_degraded: set = set()  # keys whose worker consumed resync_start and awaits resync_done
+        # End of the latest routed episode, awaiting its own worker acknowledgments.
+        self._pending_resync_completion: Dict[str, set] = {}
         self._trailing_startup_pending: set = set()
         # Recovery owns memory until its durable terms/anchor change or the item ends.
         # An index refresh is not evidence of either outcome.
         self._trailing_restore_active: set = set()
-        self._replay_horizon_local: Dict[str, set] = {}  # fallback horizon map when no streamer is attached
+        self._replay_horizon_local: Dict[str, frozenset] = {}  # fallback horizon map when no streamer is attached
         # Read-only diagnostics state (written by the background loop, copied under _diag_lock by readers).
         self._diag_lock = threading.Lock()
         self._instance_id: str = uuid.uuid4().hex
@@ -757,6 +759,8 @@ class AlertService:
                         gap_mono = payload.get("gap_started_mono")
                         async with self._triggers_lock:
                             horizons = self._compute_symbol_horizon(sym, gap_mono)
+                        self._pending_resync_completion.pop(sym, None)
+                        self._clear_routed_horizon(sym)
                         self._replay_snapshot_map().update(horizons)
                         self._degraded_symbols.add(sym)
                         log.critical(
@@ -774,8 +778,14 @@ class AlertService:
                     elif ctrl in ("resync_done", "unsubscribed") and sym:
                         keys = [k for k in list(self._symbol_queues) if self._scope_of_key(k) == sym]
                         if keys:
+                            # Close the router's horizon at this FIFO boundary.
+                            # Already-queued replay retains the immutable set it
+                            # was dispatched with; later replay cannot borrow it.
+                            self._clear_routed_horizon(sym)
+                            completion = set(keys)
+                            self._pending_resync_completion[sym] = completion
                             for k in keys:
-                                await self._dispatch_to_symbol(k, payload)
+                                await self._dispatch_to_symbol(k, {**payload, "_resync_completion": completion})
                         else:
                             self._clear_symbol_resync_state(sym)
                     self.price_queue.task_done()
@@ -832,6 +842,13 @@ class AlertService:
 
                 # ── توجيه للـ Symbol Worker ────────────────────────────
                 try:
+                    if is_replay:
+                        horizon = self._replay_snapshot_map().get(key)
+                        # None is out-of-band, whereas an empty set is a proven
+                        # in-cycle horizon containing no eligible trigger IDs.
+                        if horizon is not None and not isinstance(horizon, frozenset):
+                            horizon = frozenset(e.get("id") if isinstance(e, dict) else e for e in horizon)
+                        payload = {**payload, "_routed_replay_horizon": horizon}
                     await self._dispatch_to_symbol(key, payload)
                 finally:
                     self.price_queue.task_done()
@@ -888,7 +905,8 @@ class AlertService:
                 self._symbol_queues[key] = q
                 # A worker created mid-resync inherits the symbol's degraded
                 # state until the ordered resync_done reaches it.
-                if self._scope_of_key(key) in self._degraded_symbols:
+                scope = self._scope_of_key(key)
+                if scope in self._degraded_symbols and scope not in self._pending_resync_completion:
                     self._worker_degraded.add(key)
                 task = asyncio.ensure_future(self._symbol_worker(key, q))
                 self._symbol_workers[key] = task
@@ -918,6 +936,7 @@ class AlertService:
             # ask the stream to resync from the dropped tick's id so the gap
             # is backfilled and replayed instead of silently continuing.
             symbol = self._scope_of_key(key)
+            self._pending_resync_completion.pop(symbol, None)
             self._degraded_symbols.add(symbol)
             try:
                 agg_id = payload.get("agg_id") if isinstance(payload, dict) else None
@@ -939,9 +958,8 @@ class AlertService:
     # Tier 2 — Per-Symbol Worker
     # ─────────────────────────────────────────────────────────────────────────
 
-    def _replay_snapshot_map(self) -> Dict[str, set]:
-        """The live per-key replay-horizon map (id sets), on the streamer when
-        one is attached, else a service-local fallback."""
+    def _replay_snapshot_map(self) -> Dict[str, frozenset]:
+        """Router-owned horizons for open cycles, on the streamer if attached."""
         if self.streamer is not None:
             snap = getattr(self.streamer, "replay_snapshot", None)
             if isinstance(snap, dict):
@@ -953,11 +971,11 @@ class AlertService:
                 _log_swallowed(log, "alert_service:replay_snapshot_map", _exc, level=logging.WARNING)
         return self._replay_horizon_local
 
-    def _compute_symbol_horizon(self, symbol: str, gap_mono: Optional[float]) -> Dict[str, set]:
+    def _compute_symbol_horizon(self, symbol: str, gap_mono: Optional[float]) -> Dict[str, frozenset]:
         """Per-key SET OF TRIGGER IDS loaded into the index at or before the
         gap start. Callers hold _triggers_lock. An id whose load time is
         unknown is included (fail-open beats a silently skipped evaluation)."""
-        horizons: Dict[str, set] = {}
+        horizons: Dict[str, frozenset] = {}
         for k, trigs in self.active_triggers.items():
             if self._scope_of_key(k) != symbol:
                 continue
@@ -967,13 +985,17 @@ class AlertService:
                 if gap_mono is not None and loaded is not None and loaded[2] > gap_mono:
                     continue  # created/loaded during the gap: outside the horizon
                 ids.add(t.get("id"))
-            horizons[k] = ids
+            horizons[k] = frozenset(ids)
         return horizons
 
-    def _clear_symbol_resync_state(self, symbol: str) -> None:
+    def _clear_routed_horizon(self, symbol: str) -> None:
         snap = self._replay_snapshot_map()
         for k in [k for k in snap if self._scope_of_key(k) == symbol]:
             snap.pop(k, None)
+
+    def _clear_symbol_resync_state(self, symbol: str) -> None:
+        self._clear_routed_horizon(symbol)
+        self._pending_resync_completion.pop(symbol, None)
         for k in [k for k in self._worker_degraded if self._scope_of_key(k) == symbol]:
             self._worker_degraded.discard(k)
         self._degraded_symbols.discard(symbol)
@@ -1276,19 +1298,20 @@ class AlertService:
                     sym = self._scope_of_key(key)
                     if ctrl == "resync_start":
                         self._worker_degraded.add(key)
-                    elif ctrl == "resync_done":
-                        self._replay_snapshot_map().pop(key, None)
+                    elif ctrl in ("resync_done", "unsubscribed"):
                         self._worker_degraded.discard(key)
                         self.__dict__.get("_no_horizon_warned", set()).discard(key)
-                        if self.unverified_windows():
+                        if ctrl == "resync_done" and self.unverified_windows():
                             log.warning(
                                 "AlertService: %s resync complete with %d unverified replay window(s) so far; review stop edits made during the outage.",
                                 key, self.unverified_windows(),
                             )
-                        if not any(self._scope_of_key(k) == sym for k in self._replay_snapshot_map()):
-                            self._degraded_symbols.discard(sym)
-                    elif ctrl == "unsubscribed":
-                        self._clear_symbol_resync_state(sym)
+                        completion = payload.get("_resync_completion")
+                        if completion is not None and completion is self._pending_resync_completion.get(sym):
+                            completion.discard(key)
+                            if not completion:
+                                self._pending_resync_completion.pop(sym, None)
+                                self._degraded_symbols.discard(sym)
                     elif ctrl == "plan_candle_ready" and key not in self._worker_degraded:
                         _TICK_COMMITS.set(set())
                         async with self._triggers_lock:
@@ -1366,12 +1389,8 @@ class AlertService:
                         raise TrailingRecoveryStale('TARGET_BOUNDARY_UNPROVEN')
                     triggers_for_key = current
                 elif is_replay:
-                    snapshot = self._replay_snapshot_map()
-                    if key in snapshot:
-                        horizon_ids = {
-                            (e.get("id") if isinstance(e, dict) else e)
-                            for e in (snapshot.get(key) or set())
-                        }
+                    horizon_ids = payload.get("_routed_replay_horizon")
+                    if horizon_ids is not None:
                         triggers_for_key = [t for t in current if t.get("id") in horizon_ids]
                     else:
                         # No horizon information (out-of-band replay): never

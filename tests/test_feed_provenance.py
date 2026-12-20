@@ -426,6 +426,56 @@ async def test_degraded_symbol_skips_evaluation_until_resync_done(monkeypatch):
     assert len(svc.core_eval_calls) == 2
 
 
+async def test_queued_replay_cycles_keep_their_own_horizon_until_worker_catches_up(monkeypatch, caplog):
+    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
+    svc = _svc()
+    key = "BTCUSDT:Futures"
+    entered, release = asyncio.Event(), asyncio.Event()
+    evaluated = []
+    svc.streamer = SimpleNamespace(replay_snapshot={})
+    svc.active_triggers = {key: [_trig(i) for i in (1, 2, 3)]}
+    svc._trigger_loaded = {("recommendation", i): (1, "fixture", stamp) for i, stamp in [(1, 1), (2, 20), (3, 40)]}
+
+    async def evaluate(trigger, *args, **kwargs):
+        if not entered.is_set():
+            entered.set()
+            await release.wait()
+        evaluated.append((trigger["id"], args[0], svc.degraded_symbols()))
+        return []
+
+    svc._evaluate_core_triggers.side_effect = evaluate
+    live = {"symbol": "BTCUSDT", "market": "Futures", "low": 99, "high": 99, "close": 99}
+    first = {"control": "resync_start", "symbol": "BTCUSDT", "gap_started_mono": 10}
+    second = {**first, "gap_started_mono": 30}
+    done = {"control": "resync_done", "symbol": "BTCUSDT"}
+
+    def replay(agg_id, price):
+        return {**live, "replay": True, "venue_ts": 100, "agg_id": agg_id, "low": price, "high": price, "close": price}
+
+    try:
+        await _run_router(svc, [live], drain_workers=False)
+        await asyncio.wait_for(entered.wait(), 2)
+        # A chain-checked straggler can arrive after completion and before the
+        # next start. It stays out-of-band even while both episodes are queued.
+        await _run_router(svc, [first, replay(11, 91), done, replay(12, 93),
+                                second, replay(13, 92), done], drain_workers=False)
+        assert svc.degraded_symbols() == ["BTCUSDT"]
+        release.set()
+        await _run_router(svc, [])
+        assert [(i, price) for i, price, _ in evaluated[3:]] == [
+            (1, 91), (1, 93), (2, 93), (3, 93), (1, 92), (2, 92),
+        ]
+        assert all(symbols == ["BTCUSDT"] for _, _, symbols in evaluated[3:])
+        assert sum("without a horizon entry" in r.message for r in caplog.records) == 1  # straggler only
+        assert svc.degraded_symbols() == []
+    finally:
+        release.set()
+        workers = list(svc._symbol_workers.values())
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+
+
 async def test_replay_evaluates_current_index_entries_for_horizon_ids(monkeypatch):
     """The horizon is a set of ids; evaluation uses the CURRENT committed index
     entry (stale copies would re-open the MON race the review caught)."""
