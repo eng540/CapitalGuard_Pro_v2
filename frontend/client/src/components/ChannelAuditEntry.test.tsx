@@ -39,7 +39,73 @@ beforeEach(() => {
   mock.forwardStatus.mockReturnValue({});
   mock.start.mockResolvedValue({ id: 91 });
 });
-afterEach(cleanup);
+afterEach(() => { cleanup(); window.history.replaceState(null, "", "/historical"); });
+
+describe("saved public audit receipt navigation", () => {
+  const old = { ...saved, id: 70, link: "https://t.me/saved_example" };
+  const unavailable = "لم يُعثر على نتيجة التدقيق المطلوبة لهذا الحساب.";
+  it("reopens only the requested audit on a fresh visit, not the account latest", () => {
+    window.history.replaceState(null, "", "/historical?audit=70");
+    mock.publicStatus.mockImplementation(({auditId}: {auditId?:number}) => response(auditId === 70 ? old : saved));
+    render(<ChannelAuditEntry {...props} />);
+    expect(screen.getByText(old.link)).toBeTruthy();
+    expect(screen.queryByText(saved.link)).toBeNull();
+    expect(mock.publicStatus.mock.calls.map(([input]) => input)).toEqual([{scopeKey: props.scopeKey, auditId: 70}]);
+    expect(screen.getByRole("link", {name: "رابط هذه النتيجة المحفوظة"}).getAttribute("href")).toBe("/historical?audit=70#public-audit-result");
+    expect(screen.queryByRole("button", {name: startLabel})).toBeNull();
+    expect(mock.start).not.toHaveBeenCalled();
+  });
+
+  it.each(["unknown", "different account"])("does not reveal or substitute data for %s", () => {
+    window.history.replaceState(null, "", "/historical?audit=70");
+    mock.publicStatus.mockImplementation(({auditId}: {auditId?:number}) => auditId === 70
+      ? {isError: true, error: {data: {code: "NOT_FOUND"}}, refetch: mock.refresh} : response(saved));
+    render(<ChannelAuditEntry {...props} />);
+    expect(screen.getByText(unavailable)).toBeTruthy();
+    expect(screen.queryByText(saved.link)).toBeNull();
+    expect(screen.queryByRole("region", {name: "نتيجة العينة"})).toBeNull();
+    expect(mock.publicStatus.mock.calls.every(([input]) => input.auditId === 70)).toBe(true);
+  });
+
+  it("does not display another receipt or error payload on an exact-route service mismatch", () => {
+    window.history.replaceState(null, "", "/historical?audit=70");
+    mock.publicStatus.mockReturnValue(response(saved));
+    render(<ChannelAuditEntry {...props} />);
+    expect(screen.getByText(/تعذرت قراءة نتيجة التدقيق المحددة/)).toBeTruthy();
+    expect(screen.queryByText(saved.link)).toBeNull();
+  });
+
+  it("reads again under the new account and drops the previously visible receipt", () => {
+    window.history.replaceState(null, "", "/historical?audit=70");
+    mock.publicStatus.mockImplementation(({scopeKey}: {scopeKey:string}) => scopeKey === props.scopeKey ? response(old)
+      : {isError: true, error: {data: {code: "NOT_FOUND"}}, refetch: mock.refresh});
+    const {rerender} = render(<ChannelAuditEntry {...props} />);
+    expect(screen.getByText(old.link)).toBeTruthy();
+    rerender(<ChannelAuditEntry {...props} scopeKey="another-fixture-actor" />);
+    expect(screen.queryByText(old.link)).toBeNull();
+    expect(screen.getByText(unavailable)).toBeTruthy();
+    expect(mock.publicStatus).toHaveBeenLastCalledWith({scopeKey: "another-fixture-actor", auditId: 70}, expect.anything());
+  });
+
+  it.each(["", "0", "12e3", "9007199254740992", "70&audit=91"])("does not treat an invalid explicit selector (%s) as latest", raw => {
+    window.history.replaceState(null, "", `/historical?audit=${raw}`);
+    mock.publicStatus.mockReturnValue(response(saved));
+    render(<ChannelAuditEntry {...props} />);
+    expect(screen.getByText(unavailable)).toBeTruthy();
+    expect(screen.queryByText(saved.link)).toBeNull();
+    expect(mock.publicStatus).not.toHaveBeenCalled();
+  });
+
+  it("keeps the latest path and existing start controls when there is no receipt id", () => {
+    mock.publicStatus.mockReturnValue(response(saved));
+    render(<ChannelAuditEntry {...props} />);
+    expect(screen.getByText(saved.link)).toBeTruthy();
+    expect(mock.publicStatus).toHaveBeenCalledWith({scopeKey: props.scopeKey, auditId: undefined}, expect.anything());
+    paste(saved.link);
+    preview();
+    expect((screen.getByRole("button", {name: startLabel}) as HTMLButtonElement).disabled).toBe(false);
+  });
+});
 
 describe("one paste, scope and evidence journey", () => {
   it("starts the exact reviewed public scope once, only after a separate confirmation", async () => {
@@ -376,8 +442,14 @@ describe("per-post evidence from the existing saved sample", () => {
     render(<ChannelAuditEntry {...props} />);
     const claimPanel = within(screen.getByRole("region", { name: claimHeading }));
     const evidence = claimPanel.getByRole("link", { name: "عرض دليل المنشور الأصلي 70 في العينة" });
-    fireEvent.click(evidence);
-    const row = document.getElementById(evidence.getAttribute("href")!.slice(1))!;
+    const href = evidence.getAttribute("href")!;
+    expect(href).toBe("/historical?audit=91#audit-91-post-70");
+    expect(claimPanel.getByRole("link", { name: "عرض دليل المنشور 71 في العينة" }).getAttribute("href")).toBe("/historical?audit=91#audit-91-post-71");
+    cleanup();
+    window.history.replaceState(null, "", href);
+    render(<ChannelAuditEntry {...props} />);
+    expect(mock.publicStatus).toHaveBeenLastCalledWith({scopeKey: props.scopeKey, auditId: 91}, expect.anything());
+    const row = document.getElementById("audit-91-post-70")!;
     expect(row.closest("details")?.open).toBe(true);
     expect(row.querySelector("details")?.open).toBe(true);
     const content = within(row);
