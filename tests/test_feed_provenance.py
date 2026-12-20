@@ -476,6 +476,72 @@ async def test_queued_replay_cycles_keep_their_own_horizon_until_worker_catches_
         await asyncio.gather(*workers, return_exceptions=True)
 
 
+@pytest.mark.parametrize("market", ["Futures", "Spot"])
+async def test_open_resync_freezes_an_empty_horizon_for_a_key_loaded_later(monkeypatch, caplog, market):
+    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
+    svc = _svc()
+    key = f"BTCUSDT:{market}"
+    tick = {"symbol": "BTCUSDT", "market": market, "low": 99, "high": 99, "close": 99}
+    replay = {**tick, "replay": True, "venue_ts": 100, "agg_id": 11}
+    try:
+        await _run_router(svc, [{**tick, "control": "resync_start", "gap_started_mono": 10}], key=key)
+        svc.active_triggers[key] = [dict(_trig(), market=market)]
+        svc._trigger_loaded[("recommendation", 1)] = (1, "fixture", 20)
+        await _run_router(svc, [replay], key=key)
+        assert not svc.core_eval_calls
+        assert not any("without a horizon entry" in r.message for r in caplog.records)
+        await _run_router(svc, [{**tick, "control": "resync_done"}, dict(replay, agg_id=12)], key=key)
+        assert len(svc.core_eval_calls) == 1
+        assert sum("without a horizon entry" in r.message for r in caplog.records) == 1
+        assert svc.degraded_symbols() == []
+    finally:
+        workers = list(svc._symbol_workers.values())
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+
+
+async def test_worker_with_no_remaining_triggers_drains_queued_resync_ack(monkeypatch):
+    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
+    svc = _svc()
+    key = "BTCUSDT:Futures"
+    svc.active_triggers[key] = [_trig()]
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def evaluate(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return []
+
+    svc._evaluate_core_triggers.side_effect = evaluate
+    live = {"symbol": "BTCUSDT", "market": "Futures", "low": 99, "high": 99, "close": 99}
+    try:
+        await _run_router(svc, [live], drain_workers=False)
+        await asyncio.wait_for(entered.wait(), 2)
+        queue = svc._symbol_queues[key]
+        task = svc._symbol_workers[key]
+        # A second ordinary tick reaches the queue before either control.
+        # Its recommendation disappears before that tick reaches the worker.
+        await _run_router(svc, [live, {**live, "control": "resync_start"},
+                                {**live, "control": "resync_done"}], drain_workers=False)
+        svc.active_triggers.clear()
+        assert svc.degraded_symbols() == ["BTCUSDT"]
+        release.set()
+        joined = asyncio.create_task(queue.join())
+        done, _ = await asyncio.wait({task, joined}, return_when=asyncio.FIRST_COMPLETED, timeout=2)
+        assert joined in done, "worker exited leaving ordered resync controls unconsumed"
+        assert svc.degraded_symbols() == []
+        assert not svc._pending_resync_completion
+    finally:
+        release.set()
+        workers = list(svc._symbol_workers.values())
+        if 'joined' in locals():
+            workers.append(joined)
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+
+
 async def test_replay_evaluates_current_index_entries_for_horizon_ids(monkeypatch):
     """The horizon is a set of ids; evaluation uses the CURRENT committed index
     entry (stale copies would re-open the MON race the review caught)."""

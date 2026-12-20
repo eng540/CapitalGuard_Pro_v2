@@ -759,6 +759,9 @@ class AlertService:
                         gap_mono = payload.get("gap_started_mono")
                         async with self._triggers_lock:
                             horizons = self._compute_symbol_horizon(sym, gap_mono)
+                        # The exact venue key is known even before it has index
+                        # rows or a worker. An empty in-cycle horizon is real.
+                        horizons.setdefault(control_key, frozenset())
                         self._pending_resync_completion.pop(sym, None)
                         self._clear_routed_horizon(sym)
                         self._replay_snapshot_map().update(horizons)
@@ -1323,6 +1326,8 @@ class AlertService:
                             await self._evaluate_core_triggers(plan, Decimal(0), Decimal(0))
                         await self._refresh_index_if_mutated(key)
                     done()
+                    if ctrl in ("resync_done", "unsubscribed") and await self._cleanup_worker_if_idle(key, queue):
+                        return
                     continue
 
                 # ── استخراج بيانات التيك ──────────────────────────────
@@ -1446,9 +1451,9 @@ class AlertService:
                     done()
                     if is_replay:
                         continue  # replay tick with an empty horizon: skip, keep the worker
-                    # لا توصيات نشطة → نظّف الـ worker
-                    await self._cleanup_worker(key)
-                    return
+                    if await self._cleanup_worker_if_idle(key, queue):
+                        return
+                    continue  # newer queued ticks/controls still belong to this worker
 
                 if key.endswith(':Spot') and spot_feed_enabled():
                     cutoff, now = scalar_spot_cutover_utc(), datetime.now(timezone.utc)
@@ -1693,16 +1698,17 @@ class AlertService:
                 log.error("evaluate_batch failed key=%s (%s)", key, type(_e).__name__)
         return strategy_actions
 
-    async def _cleanup_worker(self, key: str) -> None:
-        """يُزيل worker رمز ليس له triggers نشطة."""
+    async def _cleanup_worker_if_idle(self, key: str, queue: asyncio.Queue) -> bool:
+        """Retire an empty, inactive worker without losing ordered controls."""
         async with self._workers_lock:
-            self._symbol_queues.pop(key, None)
+            if self._symbol_queues.get(key) is not queue or not queue.empty() or self.active_triggers.get(key):
+                return False
+            self._symbol_queues.pop(key)
+            self._symbol_workers.pop(key, None)
             with self._diag_lock:
                 self._workers_cleaned += 1
-            task = self._symbol_workers.pop(key, None)
-            if task and not task.done():
-                task.cancel()
         log.debug("AlertService: worker cleaned up for %s", key)
+        return True
 
     # ─────────────────────────────────────────────────────────────────────────
     # Index builders — thread-safe
