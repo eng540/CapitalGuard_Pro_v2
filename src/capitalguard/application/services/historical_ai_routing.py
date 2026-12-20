@@ -125,7 +125,7 @@ def _hydrate(raw: Any, *, retain_missing_stop: bool = False) -> Optional[dict[st
         asset += "USDT"   # a bare base (XRP) is the USDT pair; the contract still matches the written base in the text
     out = {"asset": asset, "side": side, "entry": entry, "stop_loss": stop, "targets": targets}
     market = str(raw.get("market") or "").upper()
-    if retain_missing_stop and market in {"SPOT", "FUTURES"}:
+    if market in {"SPOT", "FUTURES"}:
         out["market"] = market
     high = _dec(raw.get("entry_high")) if raw.get("entry_high") not in (None, "") else None
     if high is not None and high > 0 and high != entry:
@@ -528,7 +528,7 @@ async def route_text_ai_first_verified(local, text, ai_call, consistency=None, d
     from capitalguard.application.services.historical_reading_completeness import unread_numbers
     from capitalguard.application.services.historical_ai_first_adapter import market_statement
 
-    explicit_market = market_statement(text) if retain_missing_stop else None
+    explicit_market = market_statement(text)
     def market_carried(decision):
         return explicit_market not in {"SPOT", "FUTURES"} or decision.data.get("market") == explicit_market
 
