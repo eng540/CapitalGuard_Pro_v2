@@ -77,29 +77,42 @@ export default function AnalystDossier() {
   </main></DashboardLayout>;
 }
 
-export function AnalystProof() {
-  const { code = "", ref = "" } = useParams<{ code: string; ref: string }>();
-  const { market, days, requestedMarket } = readAnalystScope(useSearch());
-  const auth = useAuth();
-  const accountId = auth.user?.id ?? 0;
-  const enabled = accountId > 0 && auth.user?.role !== "user" && !auth.loading && !auth.error && validCode(code)
-    && /^REC-[A-Z0-9-]{1,36}$/.test(ref) && (requestedMarket === "Spot" || requestedMarket === "Futures");
-  const read = trpc.capitalguard.analystProof.useQuery({ code, market, ref, accountId }, { ...liveRead, enabled });
+export type ProofSelection = {code:string;ref:string;market:"Spot"|"Futures"};
+
+export function useAuthorizedProof({code,ref,market}:ProofSelection,accountId:number,allow:boolean) {
+  const enabled = allow && accountId > 0 && validCode(code) && /^REC-[A-Z0-9-]{1,36}$/.test(ref);
+  const read = trpc.capitalguard.analystProof.useQuery({code,market,ref,accountId},{...liveRead,enabled});
   const authorized = read.data?.authorization;
   const result = read.data?.report;
-  const report = hasFreshAnalystAuthorization(enabled, read) && authorized?.accountId === accountId
+  const report = hasFreshAnalystAuthorization(enabled,read) && authorized?.accountId === accountId
     && authorized.code === code && authorized.ref === ref && authorized.market === market
     && result?.analyst?.code === code && result.scope?.market === market
     && result.scope.audience === "AUTHORIZED_PUBLISHED" ? result : undefined;
   const row = report?.recommendations?.length === 1 && report.recommendations[0]?.ref === ref ? report.recommendations[0] : undefined;
   const denied = enabled && read.isError && (read.error?.data?.code === "NOT_FOUND" || read.error?.data?.code === "FORBIDDEN");
+  return {enabled,read,report,row,denied};
+}
+
+export function AuthorizedProofContent({verification}: {verification:ReturnType<typeof useAuthorizedProof>}) {
+  const {enabled,read,report,row,denied} = verification;
+  return enabled && read.isFetching ? <WorkspaceReadState state="loading" message="جارٍ التحقق من الوصول إلى الإثبات…"/> : report && row ?
+    <section className="rounded-3xl border border-white/10 bg-card/70 p-5">
+      <h2 className="mb-3 font-semibold">{report.analyst.name} · <bdi>{row.ref}</bdi></h2>
+      <AnalystRecommendation row={row}/><AnalystScopedMetrics report={report}/>
+    </section> : <WorkspaceReadState state="failure" message={denied ? ANALYST_PROOF_NOT_ACCESSIBLE : "الإثبات غير متاح الآن."}
+      onRetry={!denied && enabled && read.fetchStatus === "idle" ? () => {void read.refetch({cancelRefetch:false});} : undefined}/>;
+}
+
+export function AnalystProof() {
+  const {code="",ref=""} = useParams<{code:string;ref:string}>();
+  const {market,days,requestedMarket} = readAnalystScope(useSearch());
+  const auth = useAuth();
+  const proof = useAuthorizedProof({code,ref,market},auth.user?.id ?? 0,
+    auth.user?.role !== "user" && !auth.loading && !auth.error && (requestedMarket === "Spot" || requestedMarket === "Futures"));
   return <DashboardLayout><main dir="rtl" className="mx-auto max-w-[850px] space-y-5">
     <h1 className="text-3xl font-semibold">إثبات توصية مقيد</h1>
     <p className="text-sm text-muted-foreground">الرابط لا يمنح وصولًا إلى البيانات. تُفحص صلاحية حسابك عند فتحه.</p>
-    {enabled && read.isFetching ? <WorkspaceReadState state="loading" message="جارٍ التحقق من الوصول إلى الإثبات…" /> : report && row ? <section className="rounded-3xl border border-white/10 bg-card/70 p-5">
-      <h2 className="mb-3 font-semibold">{report.analyst.name} · <bdi>{row.ref}</bdi></h2>
-      <AnalystRecommendation row={row}/><AnalystScopedMetrics report={report}/>
-    </section> : <WorkspaceReadState state="failure" message={denied ? ANALYST_PROOF_NOT_ACCESSIBLE : "الإثبات غير متاح الآن."} onRetry={!denied && enabled && read.fetchStatus === "idle" ? () => { void read.refetch({cancelRefetch: false}); } : undefined} />}
-    {!denied && validCode(code) ? <Link href={analystScopeLink(`/analysts/${encodeURIComponent(code)}`, market, days, "#analyst-recommendations")} className="inline-block text-sm text-cyan-200 underline">العودة إلى ملف المحلل</Link> : null}
+    <AuthorizedProofContent verification={proof}/>
+    {!proof.denied && validCode(code) ? <Link href={analystScopeLink(`/analysts/${encodeURIComponent(code)}`, market, days, "#analyst-recommendations")} className="inline-block text-sm text-cyan-200 underline">العودة إلى ملف المحلل</Link> : null}
   </main></DashboardLayout>;
 }
