@@ -346,33 +346,53 @@ _PUBLIC_MARKER_FOLD = str.maketrans("ىة", "يه", "ـًٌٍَُِّْٰ")
 # nominal markers also take a preposition/article and a possessive ending.
 _PUBLIC_AR_CONNECTOR = r"[وف]?"
 _PUBLIC_AR_NOMINAL_PREFIX = r"(?:[بك]?(?:ال)?|ل(?:ل)?)"
-_PUBLIC_AR_POSSESSIVE = r"(?:نا|هما|هم|هن|ها|ه|كما|كم|كن|ك|ي)?"
+_PUBLIC_AR_POSSESSIVE = r"(?:نا|هما|هم|هن|ها|ه|كما|كم|كن|ك|ي)"
+# These unbound nouns end in ة (folded to ه); a possessive
+# construction uses ت before the pronoun. Do not append to the folded ه.
+_PUBLIC_AR_TA_ENDING = rf"(?:ه|ت{_PUBLIC_AR_POSSESSIVE})"
+_PUBLIC_AR_CLOSURE = rf"(?:(?:ال)[إا]غلاق|[إا]غلاق{_PUBLIC_AR_POSSESSIVE}?)"
 _PUBLIC_AR_CONDITION = (
     # The two idioms exclude only their own token, not later conditions.
     r"(?:[إا]ذا|إن(?!\s+شاء\s+الله(?!\w))|لو|لم|لن|ليس|ليست|هل|عندما|متي|حينما|حين|كلما|حالما|حتي|طالما"
-    r"|في\s+(?!الحال(?!\w))(?:ال)?حاله?|ب(?:ال)?حاله?|علي\s+[أا]ن"
-    rf"|{_PUBLIC_AR_NOMINAL_PREFIX}(?:شرط|شريطه|[اأإ]فتراض|رهن)(?:ا|{_PUBLIC_AR_POSSESSIVE})"
-    rf"|{_PUBLIC_AR_NOMINAL_PREFIX}مجرد\s+[أا]ن|مشروط(?:ا|ه|ان|ين|ون|ات)?)"
+    r"|في\s+(?!الحال(?!\w))(?:ال)?حاله?|ب(?:ال)?حاله?|(?:علي|بعد|قبل)\s+[أا]ن"
+    rf"|(?:عند|حال|لدي)\s+{_PUBLIC_AR_CLOSURE}|(?:ب|في\s+)(?:ال)?انتظار{_PUBLIC_AR_POSSESSIVE}?\s+{_PUBLIC_AR_CLOSURE}"
+    r"|(?:مرهون(?:ه|ان|ين|ون|ات)?|(?:م|ي|ت)توقف(?:ه|ان|ين|ون|ات)?)(?=\s+(?:ب(?=\w)|علي\s+))"
+    rf"|{_PUBLIC_AR_NOMINAL_PREFIX}(?:(?:شرط|[اأإ]فتراض|رهن|[اأإ]شتراط)(?:ا|{_PUBLIC_AR_POSSESSIVE})?"
+    rf"|(?:شريط|شرطي){_PUBLIC_AR_TA_ENDING})"
+    rf"|{_PUBLIC_AR_NOMINAL_PREFIX}مجرد\s+(?:[أا]ن|ما|{_PUBLIC_AR_CLOSURE})|مشروط(?:ا|ه|ان|ين|ون|ات)?)"
 )
-_PUBLIC_NON_STATEMENT = re.compile(rf"[؟?]|(?<!\w){_PUBLIC_AR_CONNECTOR}{_PUBLIC_AR_CONDITION}(?!\w)")
+_PUBLIC_EN_CONDITION = (
+    r"(?:if|when|unless|provided\s+that|assuming|subject\s+to|in\s+case|once|until|as\s+long\s+as"
+    r"|on\s+condition\s+that|pending)"
+)
+_PUBLIC_NON_STATEMENT = re.compile(
+    rf"[؟?]|(?<!\w)(?:{_PUBLIC_AR_CONNECTOR}{_PUBLIC_AR_CONDITION}|{_PUBLIC_EN_CONDITION})(?!\w)", re.I,
+)
 
 # Level syntax = label, separator, optional modifier tokens, then a number
-# marker. Underscores are structural separators, not part of a word here.
+# marker. Underscores and punctuation in this grammar are structural.
 _PUBLIC_LEVEL_AR = (
     rf"{_PUBLIC_AR_CONNECTOR}{_PUBLIC_AR_NOMINAL_PREFIX}"
-    rf"(?:(?:دخول|وقف|هدف|[أا]هداف|شراء|بيع|خروج|ستوب){_PUBLIC_AR_POSSESSIVE}|"
-    r"(?:(?:وقف|[إا]يقاف)\s+(?:ال)?خساره|(?:جني|[أا]خذ)\s+(?:ال)?ربح))"
+    rf"(?:(?:دخول|وقف|هدف|[أا]هداف|شراء|شراؤ|بيع|خروج|ستوب|[إا]غلاق){_PUBLIC_AR_POSSESSIVE}?|"
+    rf"تصفي{_PUBLIC_AR_TA_ENDING}|"
+    # A compound attaches possession to its second noun, not the outer label.
+    rf"(?:وقف|[إا]يقاف)\s+(?:الخساره|خسار{_PUBLIC_AR_TA_ENDING})|"
+    rf"(?:جني|[أا]خذ)\s+(?:(?:ال)?(?:ربح|[أا]رباح)|(?:ربح|[أا]رباح){_PUBLIC_AR_POSSESSIVE})|"
+    r"تيك[-_\s]+بروفيت|ستوب[-_\s]+لوس)"
 )
-_PUBLIC_LEVEL_EN = r"(?:entr(?:y|ies)|buy|sell|exit|sl|stop(?:[-_\s]+loss)?|tp|targets?|take[-_\s]+profit)(?:[0-9]{1,2})?"
-_PUBLIC_LEVEL_SEPARATOR = r"(?:\s*(?:[:=：@_–—-]\s*){1,3}|\s+)"
+_PUBLIC_LEVEL_EN = r"(?:entr(?:y|ies)|buy(?:ing)?|sell(?:ing)?|exit|sl|stop(?:[-_\s]*loss)?|tp|targets?|take[-_\s]*profit)"
+_PUBLIC_LEVEL_SEPARATOR = r"(?:\s*(?:[:=：@_–—|/~(-]\s*){1,3}|\s+)"
+_PUBLIC_LEVEL_ORDINAL = r"(?:رقم|number|no\.?)\s*(?:\d{1,2}|واحد|اثنين|ثلاثه|one|two|three|four|five)"
 _PUBLIC_LEVEL_MODIFIER = (
     r"(?:عند|علي|من|[إا]لي|بسعر|(?:ال)?(?:سعر|مستوي|منطقه|نقطه|[أا]ول|ثاني|ثالث|رابع|خامس|سادس|سابع|ثامن|تاسع|عاشر)"
-    r"|at|(?:a|the)\s+(?:price|level)|price|level|zone|point|of|from|to|first|second|third"
-    r"|(?:رقم|number|no\.?)\s*[0-9]{1,2})"
+    rf"|at|(?:a|the)\s+(?:price|level)|price|level|zone|point|range|is|of|from|to|first|second|third|{_PUBLIC_LEVEL_ORDINAL})"
 )
 _PUBLIC_WRITTEN_LEVEL = re.compile(
-    rf"(?<![^\W_])(?:{_PUBLIC_LEVEL_AR}|{_PUBLIC_LEVEL_EN})(?![^\W_]){_PUBLIC_LEVEL_SEPARATOR}"
-    rf"(?:{_PUBLIC_LEVEL_MODIFIER}(?![^\W_]){_PUBLIC_LEVEL_SEPARATOR}){{0,4}}[$€£]?\d", re.I,
+    rf"(?<![^\W_])(?:{_PUBLIC_LEVEL_AR}|{_PUBLIC_LEVEL_EN})(?:"
+    # A bare attached number must end its field; `TP1 hit` is not a written price.
+    r"\d+(?:[.,٫]\d+)?(?=[ \t]*(?:$|[\n،,;؛|/)\]]))|"
+    rf"\d{{0,2}}(?![^\W_]){_PUBLIC_LEVEL_SEPARATOR}"
+    rf"(?:{_PUBLIC_LEVEL_MODIFIER}(?![^\W_]){_PUBLIC_LEVEL_SEPARATOR}){{0,4}}[$€£]?\d)", re.I,
 )
 
 

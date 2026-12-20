@@ -861,7 +861,6 @@ def test_public_profit_idiom_does_not_hide_an_independent_condition(suffix):
     assert not audit._public_profit_claim(f"تم تحقيق ربح {suffix}")
 
 
-
 def test_public_profit_veto_is_compositional_for_affixes_and_structured_aliases():
     for stem in ("شرط", "افتراض", "رهن"):
         for prefix in ("", "ال", "و", "فال", "ب", "بال", "وب", "فب", "ل", "لل", "ك", "كال"):
@@ -871,6 +870,70 @@ def test_public_profit_veto_is_compositional_for_affixes_and_structured_aliases(
             assert not audit._public_profit_claim(f"تم تحقيق ربح في الصفقة السابقة / {label} عند 110")
     for level in ("sell_at 100", "sell_price: 100", "exit_point 110", "stop_loss@98", "target2 level: 120"):
         assert not audit._public_profit_claim(f"تم تحقيق ربح إن شاء الله / {level}")
+
+
+@pytest.mark.parametrize("suffix", [
+    "بشريطتنا أن نغلق", "وبشريطته أن نغلق", "فبشريطتها أن نغلق", "بشريطتهم أن نغلق",
+])
+def test_public_profit_veto_uses_ta_construct_before_possessive_condition(suffix):
+    from types import SimpleNamespace
+    receipt = SimpleNamespace(raw_text=f"تم تحقيق ربح {suffix}", metadata_json={},
+                              validation_status="STAGED", source_message_timestamp=AT)
+    assert audit._initial_item(receipt, now=AT + timedelta(days=2)) is None
+
+
+@pytest.mark.parametrize("level", [
+    "إيقاف خسارتنا: 98", "وإيقاف خسارته عند 98", "وقف خسارتها 98", "فوقف خسارتهم: 98",
+    "جني ربحنا: 110", "وجني ربحها عند 110", "أخذ ربحهم: 110", "أخذ ربحه: 110",
+])
+def test_public_profit_veto_keeps_possessives_on_compound_level_nouns(level):
+    from types import SimpleNamespace
+    receipt = SimpleNamespace(raw_text=f"تم تحقيق ربح في الصفقة السابقة / {level}", metadata_json={},
+                              validation_status="STAGED", source_message_timestamp=AT)
+    assert audit._initial_item(receipt, now=AT + timedelta(days=2)) is None
+
+
+@pytest.mark.parametrize("marker", ["if", "when", "unless", "provided that", "assuming", "subject to", "in case",
+                                    "once", "until", "as long as", "on condition that", "pending"])
+def test_public_profit_veto_checks_english_conditional_families(marker):
+    assert not audit._public_profit_claim(f"تم تحقيق ربح {marker} إغلاق")
+
+
+@pytest.mark.parametrize("clause", [
+    "بمجرد الإغلاق", "بمجرد ما نغلق", "عند الإغلاق", "وعند الإغلاق", "فعند الإغلاق", "بعد أن نغلق", "قبل أن نغلق",
+    "مرهون على الإغلاق", "متوقف على الإغلاق", "يتوقف على الإغلاق", "اشتراط الإغلاق", "بشرطية الإغلاق", "حال الإغلاق",
+    "لدى الإغلاق", "بانتظار الإغلاق", "في انتظار الإغلاق", "وشريطتنا أن نغلق", "شريطته أن نغلق",
+])
+def test_public_profit_veto_checks_arabic_timing_and_dependency_families(clause):
+    assert not audit._public_profit_claim(f"تم تحقيق ربح {clause}")
+
+
+@pytest.mark.parametrize("level", [
+    "إيقاف خسارتنا: 98", "وقف خسارتنا: 98", "جني ربحنا: 110", "أخذ ربحنا: 110", "شراؤنا عند 100",
+    "جني الأرباح: 110", "أخذ الأرباح: 110", "التيك بروفيت: 110", "الستوب لوس: 98", "الإغلاق عند 110",
+    "تصفية عند 110", "الهدف رقم واحد: 110",
+])
+def test_public_profit_veto_checks_compound_level_alias_families(level):
+    assert not audit._public_profit_claim(f"تم تحقيق ربح في الصفقة السابقة / {level}")
+
+
+@pytest.mark.parametrize("level", [
+    "هدف1: 110", "دخول100", "entry100", "sl98", "tp110", "target110", "هدف (110)", "entry (100)",
+    "هدف|110", "هدف/110", "هدف ~110", "entry ~100",
+])
+def test_public_profit_veto_checks_attached_numbers_and_level_separators(level):
+    assert not audit._public_profit_claim(f"تم تحقيق ربح في الصفقة السابقة / {level}")
+
+
+@pytest.mark.parametrize("level", ["stoploss: 98", "takeprofit: 110", "buying at 100", "entry range: 100",
+                                    "entry is 100", "target is 100", "stop is 100", "target number one: 110"])
+def test_public_profit_veto_checks_english_structured_level_families(level):
+    assert not audit._public_profit_claim(f"تم تحقيق ربح في الصفقة السابقة / {level}")
+
+
+
+def test_public_profit_separate_waiting_status_is_not_a_closing_condition():
+    assert audit._public_profit_claim("#BTCUSDT #ETHUSDT\nتم تحقيق ربح في بعضها والبقية في الانتظار")
 
 
 def test_regular_public_audit_price_fixture_has_valid_ohlc():
