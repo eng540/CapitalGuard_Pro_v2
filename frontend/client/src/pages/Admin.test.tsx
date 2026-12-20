@@ -175,6 +175,34 @@ describe("Admin R4.1 Core read model", () => {
     fireEvent.click(screen.getByRole("button", { name: /تأكيد اعتماد الدفعة/ }));
     expect(noopMutation.mutate).toHaveBeenCalledWith(expect.objectContaining({ batchId: 17, reviewedSnapshot: snapshot }));
   });
+  it.each([
+    ["REJECTED", "raw_text exceeds 50000 characters; item not read", "النص أطول من خمسين ألف حرف، لذلك لم يُقرأ. قسّمه إلى رسائل أقصر."],
+    ["DUPLICATE", "Duplicate content within intake batch", "المحتوى مكرر داخل الدفعة نفسها، فلم يُسجّل مرة أخرى."],
+    ["REJECTED_ORIGIN", "Missing or hidden channel origin", "لم يُسجّل هذا العنصر. راجع محتواه ومصدره."],
+    ["REJECTED", "PRIVATE_DIAGNOSTIC", "لم يُسجّل هذا العنصر. راجع محتواه ومصدره."],
+  ])("localizes the %s row without including it in the original approval snapshot (%s)", (status, raw, expected) => {
+    const batch = { id: 17, ref: "HIMP-000017", status: "REVIEW_REQUIRED", source_kind: "MANUAL_ADMIN_IMPORT", total_records: 2, accepted_records: 1, rejected_records: 1 };
+    batchesState.data = [batch];
+    const snapshot = "a".repeat(64);
+    previewState = { data: { ...batch, can_approve: true, snapshot, page: 0, page_count: 1, receipt_ids: [40], contents: [
+      { id: 40, status: "STAGED", raw_text: "Fixture accepted", rejection_reason: null },
+      { id: 41, status, raw_text: "Fixture not included", rejection_reason: raw },
+    ] } };
+    render(<Admin />);
+    fireEvent.click(screen.getByRole("button", { name: "اعتماد" }));
+    const dialog = within(screen.getByRole("alertdialog"));
+    const included = within(dialog.getByText("Fixture accepted").closest("li")!);
+    const excluded = within(dialog.getByText("Fixture not included").closest("li")!);
+    expect(included.getByText(/يشمله الاعتماد/)).toBeTruthy();
+    expect(included.queryByText(expected)).toBeNull();
+    expect(excluded.getByText(/لا يشمله الاعتماد/)).toBeTruthy();
+    expect(excluded.getByText(expected)).toBeTruthy();
+    expect(excluded.queryByText(raw)).toBeNull();
+    expect(noopMutation.mutate).not.toHaveBeenCalled();
+    fireEvent.click(dialog.getByRole("button", { name: "تأكيد اعتماد الدفعة" }));
+    expect(noopMutation.mutate).toHaveBeenCalledTimes(1);
+    expect(noopMutation.mutate).toHaveBeenCalledWith(expect.objectContaining({ batchId: 17, approved: true, reviewedSnapshot: snapshot }));
+  });
   it("requires every page of the same snapshot before enabling approval", () => {
     const batch = { id: 18, ref: "HIMP-000018", status: "DRY_RUN", source_kind: "FORWARD", total_records: 11, accepted_records: 11, rejected_records: 0 };
     batchesState.data = [batch];

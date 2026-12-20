@@ -19,7 +19,7 @@ beforeEach(() => {
 });
 afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 
-async function rpc(procedure: string, payload: unknown, method = "POST", role: "analyst" | "trader" | null = "analyst") {
+async function rpc(procedure: string, payload: unknown, method = "POST", role: "analyst" | "trader" | "admin" | null = "analyst") {
   const wire = JSON.stringify(superjson.serialize(payload));
   const base = "https://web.example/api/trpc/capitalguard." + procedure;
   const response = await fetchRequestHandler({
@@ -113,5 +113,37 @@ describe("historical intake browser response copy", () => {
     for (const { reason } of reasons) expect(response.text).not.toContain(reason);
     expect(upstream).toHaveBeenCalledTimes(1);
     expect(batch.items.map(item => item.rejection_reason)).toEqual([...reasons.map(item => item.reason), null]);
+  });
+});
+
+
+describe("owner historical approval preview copy", () => {
+  const snapshot = "a".repeat(64);
+  const preview = {
+    id: 7, ref: "HB-LAB-7", status: "REVIEW_REQUIRED", source_kind: "MANUAL_ADMIN_IMPORT", total_records: 4,
+    accepted_records: 1, rejected_records: 3, can_approve: true, snapshot, page: 0, page_count: 1, receipt_ids: [4],
+    contents: batch.items.map(item => ({ ...item, raw_text: "Fixture source", content_basis: null })),
+  };
+
+  it("localizes only the owner preview reason, preserving the original snapshot, receipt IDs and status", async () => {
+    upstream.mockResolvedValue(Response.json({ ok: true, batch: preview }));
+    const response = await rpc("admin.previewHistoricalBatchReview", { batchId: 7, page: 0 }, "GET", "admin");
+    expect(response.status).toBe(200);
+    expect(upstream).toHaveBeenCalledTimes(1);
+    const wire = new URL(upstream.mock.calls[0][0]);
+    expect(wire.pathname).toBe("/api/webapp/owner/review-batches/7/preview");
+    expect(wire.searchParams.get("actor_telegram_id")).toBe("123456");
+    expect(wire.searchParams.get("page")).toBe("0");
+    expect(response.body.result.data.json).toEqual({ ...preview,
+      contents: preview.contents.map((item, i) => ({ ...item, rejection_reason: reasons[i]?.label ?? null })),
+    });
+    for (const { reason } of reasons) expect(response.text).not.toContain(reason);
+    expect(preview.contents.map(item => item.rejection_reason)).toEqual([...reasons.map(item => item.reason), null]);
+  });
+
+  it("preserves the existing admin gate before any Core call", async () => {
+    const response = await rpc("admin.previewHistoricalBatchReview", { batchId: 7, page: 0 }, "GET", "analyst");
+    failed(response, 403, "FORBIDDEN");
+    expect(upstream).not.toHaveBeenCalled();
   });
 });

@@ -1,3 +1,4 @@
+import { historicalIntakeItemReason } from "@shared/web-intake";
 import AnalystAssignment from "@/components/AnalystAssignment";
 import { WorkspaceReadState } from "@/components/WorkspaceReadState";
 import DashboardLayout from "@/components/DashboardLayout";
@@ -222,7 +223,7 @@ export default function Admin() {
             {item.source_message_id != null && <div className="text-xs text-muted-foreground">الرسالة {item.source_message_id} · مراجعة {item.source_message_revision}</div>}
             {item.raw_text !== null ? <p dir="auto" className="whitespace-pre-wrap text-xs">{item.raw_text}</p> : <p className="text-xs text-muted-foreground">لا يوجد نص محفوظ لهذا السجل.</p>}
             {item.content_basis && <details><summary>قيم الاستخراج من Core</summary><pre dir="auto" className="whitespace-pre-wrap text-xs">{JSON.stringify(item.content_basis, null, 2)}</pre></details>}
-            {item.rejection_reason && <div className="text-xs text-muted-foreground">{item.rejection_reason}</div>}
+            {item.rejection_reason && <div className="text-xs text-muted-foreground">{historicalIntakeItemReason(item.rejection_reason)}</div>}
           </li>)}</ol>
           {reviewBatch.page_count > 1 && <div className="flex items-center justify-between gap-2"><Button type="button" size="sm" variant="outline" disabled={reviewPage === 0} onClick={() => setReviewPage(p => p - 1)}>السابقة</Button><span>صفحة {reviewPage + 1} من {reviewBatch.page_count}</span><Button type="button" size="sm" variant="outline" disabled={reviewPage + 1 >= reviewBatch.page_count} onClick={() => setReviewPage(p => p + 1)}>التالية</Button></div>}
           {!approveReady && <p role="status">{reviewBatch.can_approve ? "افتح كل صفحات هذه اللقطة قبل الاعتماد." : "لا يوجد نطاق اعتماد يمكن التحقق منه لهذه الدفعة."}</p>}

@@ -114,10 +114,14 @@ export function telegramIdFromWebSession(openId: string): number {
 }
 
 // Browser-facing copy only. Core's stored reason and receipt facts stay unchanged.
+function displayHistoricalReceiptReason<T extends { rejection_reason: string | null }>(item: T) {
+  return item && typeof item === "object" && "rejection_reason" in item
+    ? { ...item, rejection_reason: historicalIntakeItemReason(item.rejection_reason) } : item;
+}
+
 function displayIntakeBatch(batch: CoreHistoricalIntakeBatch): CoreHistoricalIntakeBatch {
   if (!Array.isArray(batch?.items)) return batch;
-  return { ...batch, items: batch.items.map(item => item && typeof item === "object" && "rejection_reason" in item
-    ? { ...item, rejection_reason: historicalIntakeItemReason(item.rejection_reason) } : item) };
+  return { ...batch, items: batch.items.map(displayHistoricalReceiptReason) };
 }
 
 function displayIntakeResponse(result: CoreHistoricalIntakeResponse): CoreHistoricalIntakeResponse {
@@ -373,7 +377,10 @@ export const capitalguardRouter = router({
         throw new Error("CAPITALGUARD_HISTORICAL_TRUST_READINESS_UNAVAILABLE");
       }
     }),
-    previewHistoricalBatchReview: adminProcedure.input(z.object({ batchId: z.number().int().positive(), page: z.number().int().nonnegative().default(0) })).query(({ ctx, input }) => corePreviewHistoricalBatchReview(telegramIdFromWebSession(ctx.user.openId), input.batchId, input.page)),
+    previewHistoricalBatchReview: adminProcedure.input(z.object({ batchId: z.number().int().positive(), page: z.number().int().nonnegative().default(0) })).query(async ({ ctx, input }) => {
+      const batch = await corePreviewHistoricalBatchReview(telegramIdFromWebSession(ctx.user.openId), input.batchId, input.page);
+      return { ...batch, contents: batch.contents.map(displayHistoricalReceiptReason) };
+    }),
     reviewHistoricalBatch: adminProcedure.input(z.object({ batchId: z.number().int().positive(), approved: z.boolean(), note: z.string().trim().max(1_000).optional(), reviewedSnapshot: z.string().regex(/^[a-f0-9]{64}$/).optional() })).mutation(({ ctx, input }) => coreReviewHistoricalBatch({
       actorTelegramId: telegramIdFromWebSession(ctx.user.openId),
       batchId: input.batchId,
