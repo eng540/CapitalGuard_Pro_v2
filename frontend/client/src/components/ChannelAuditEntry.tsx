@@ -154,7 +154,7 @@ function AuditItemRow({ result, item, knownState }: { result: PublicChannelAudit
         {item.target_count !== undefined && <div><dt className="inline">عدد الأهداف المسجّل: </dt><dd className="inline">{item.target_count}</dd></div>}
         {item.price_source && <div><dt className="inline">مصدر الأسعار: </dt><dd className="inline"><bdi>{item.price_source.name ?? "غير معلن"}</bdi> · <span>{sourceTimingLabel(item.price_source.status)}</span> · وقت الجلب: <Stamp value={hasRecordedTime(item.price_source.as_of) ? item.price_source.as_of : null}/></dd></div>}
       </dl>
-      {zone && <p className="mt-2">الحدود المكتوبة لمنطقة الدخول، وليست دخولاً مثبتاً: <bdi>{zone.first}</bdi> / <bdi>{zone.middle}</bdi> / <bdi>{zone.last}</bdi></p>}
+      {zone && <p className="mt-2">الحدود المكتوبة لمنطقة الدخول، وليست دخولاً مثبتاً: <bdi dir="ltr" className="whitespace-nowrap"><span>{zone.first}</span> / <span>{zone.middle}</span> / <span>{zone.last}</span></bdi></p>}
       {coverage && <div className="mt-2 border-t border-white/10 pt-2">
         <p className="font-medium">تغطية أسعار هذا المنشور، لا تغطية العينة</p>
         <ReplayCoverageReading status={coverage.status ?? null} ratio={coverage.status && ["FULL", "PARTIAL_WINDOW", "GAPPED"].includes(coverage.status) ? coverage.ratio : null} />
