@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 let historicalState: Record<string, unknown>;
+let identityState: Record<string, unknown>;
 let intakeListState: Record<string, unknown>;
 let intakeDetailState: Record<string, unknown>;
 const submit = vi.fn();
@@ -24,7 +25,7 @@ vi.mock("@/components/finance-ui", () => ({
 }));
 vi.mock("@/components/ui/button", () => ({ Button: ({ children, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement>) => <button {...props}>{children}</button> }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
-vi.mock("@/lib/trpc", () => ({ trpc: { useUtils: () => ({ client: { capitalguard: { analyst: { recommendationPublication: { query: readDelivery } } } } }), auth: { me: { useQuery: () => ({ data: { openId: "fixture-owner" } }) } }, capitalguard: {
+vi.mock("@/lib/trpc", () => ({ trpc: { useUtils: () => ({ client: { capitalguard: { analyst: { recommendationPublication: { query: readDelivery } } } } }), auth: { me: { useQuery: () => identityState } }, capitalguard: {
   historicalWallet: { useQuery: () => historicalState },
   channelAudit: {
     start: { useMutation: () => ({ isPending: false }) },
@@ -59,10 +60,22 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
     submit.mockResolvedValue({ batch: { id: 42, ref: "W5-42", result_status: "NO_CHANGE" } });
     sessionStorage.clear();
     window.history.replaceState(null, "", "/historical");
+    identityState = { data: {openId: "fixture-owner"} };
     historicalState = { isLoading: false, isError: false, data: { as_of: "2026-08-23T00:00:00Z", items: [] } };
     intakeListState = { isLoading: false, isError: false, data: { batches: [] } };
     intakeDetailState = { isLoading: false, isError: false, data: undefined };
     intakeReportState = { isLoading: false, isError: false, data: undefined, refetch: vi.fn() };
+  });
+
+  it("withdraws audit reads when identity verification fails with a cached openId", () => {
+    historicalState = {isFetchedAfterMount: true, data: {as_of: "2026-12-18T08:30:00Z", items: [], channel_audit_enabled: true}};
+    const view = render(<Historical />);
+    expect(screen.getByRole("button", {name:"سجل تدقيقاتي المحفوظة"})).toBeTruthy();
+    expect(channelAuditStatusRead).toHaveBeenCalledTimes(1);
+    identityState = {...identityState, isError: true};
+    view.rerender(<Historical />);
+    expect(screen.queryByRole("button", {name:"سجل تدقيقاتي المحفوظة"})).toBeNull();
+    expect(channelAuditStatusRead).toHaveBeenCalledTimes(1);
   });
 
   it("does not mount or query the channel audit until the existing Historical read freshly says enabled", () => {
