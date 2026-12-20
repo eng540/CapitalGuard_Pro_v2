@@ -935,6 +935,17 @@ class WebCommandService:
         return stored
 
     @staticmethod
+    def _owned_entry_review_term(value: Decimal) -> str:
+        # Decimal.normalize() can drop significant digits via the ambient
+        # context. Keep terms exact, including inputs Core will refuse.
+        if not value.is_finite() or abs(value.adjusted()) > 100:
+            return str(value)
+        if value.is_zero():
+            return "0"
+        text = format(value, "f")
+        return text.rstrip("0").rstrip(".") if "." in text else text
+
+    @staticmethod
     def _owned_trade_flush_receipt(session, trade, *fields):
         session.flush()
         session.refresh(trade, attribute_names=list(fields))
@@ -1040,6 +1051,8 @@ class WebCommandService:
             if requested_percent >= remaining_percent:
                 raise WebCommandError("Partial close percentage must be less than the remaining open size; use full close")
             effective_percent = requested_percent.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            if effective_percent != requested_percent:
+                raise WebCommandError("Reviewed partial close percentage exceeds stored precision")
             if not 0 < effective_percent < remaining_percent:
                 raise WebCommandError("Partial close does not change a storable portion below the remaining size")
             live_price = await price_service.get_cached_price(trade.asset, user_trade_market(trade), force_refresh=True, allow_coingecko=False)
@@ -1139,6 +1152,8 @@ class WebCommandService:
                 raise WebCommandError("Only a non-activated UserTrade entry can be amended")
             previous_entry = trade.entry
             stored_entry = self._owned_trade_stored_price(requested_entry)
+            if stored_entry != requested_entry:
+                raise WebCommandError("Reviewed pending entry exceeds stored precision")
             if previous_entry == stored_entry:
                 raise WebCommandError("Pending entry does not change at the stored price precision")
             updated_trade = await lifecycle_service.update_pending_user_trade_entry_async(
@@ -1159,7 +1174,7 @@ class WebCommandService:
 
         return await self._run_owned_trade_command(session, actor_telegram_id=actor_telegram_id,
             public_ref=public_ref, idempotency_key=idempotency_key, command_type=self.UPDATE_PENDING_USER_TRADE_ENTRY,
-            payload={"entry": format(requested_entry.normalize(), "f")}, apply=apply)
+            payload={"entry": self._owned_entry_review_term(requested_entry)}, apply=apply)
 
     def recommendation_attempt(self, session: Session, *, actor_telegram_id: int, attempt_ref: str) -> dict:
         actor = self.require_analyst(session, actor_telegram_id)

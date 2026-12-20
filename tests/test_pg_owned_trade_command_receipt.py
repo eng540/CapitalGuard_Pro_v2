@@ -124,10 +124,10 @@ def test_committed_refusal_survives_new_session_and_changed_provider(factory, mo
 
 @pytest.mark.parametrize('action,method,status,review,receipt,event_type,event_fields', [
     ('close','close_user_trade','ACTIVATED',None,{'status':'CLOSED','close_price':110.12345679},'MANUAL_CLOSE', {'price':'110.12345679'}),
-    ('partial','partial_close_user_trade','ACTIVATED',Decimal('24.995'),{'status':'ACTIVATED','closed_percent':25,'remaining_open_size_percent':75,'partial_close_price':110.12345679},
+    ('partial','partial_close_user_trade','ACTIVATED',Decimal('25.00'),{'status':'ACTIVATED','closed_percent':25,'remaining_open_size_percent':75,'partial_close_price':110.12345679},
         'MANUAL_PARTIAL_CLOSE', {'amount':25, 'remaining_open_size_percent':75, 'price':'110.12345679'}),
     ('breakeven','move_user_trade_stop_to_breakeven','ACTIVATED',None,{'status':'ACTIVATED','stop_loss':100},'MANUAL_STOP_MOVED_TO_BREAKEVEN', {'new_stop_loss':'100'}),
-    ('entry','update_pending_user_trade_entry','PENDING_ACTIVATION',Decimal('101.000000005'),{'status':'PENDING_ACTIVATION','entry':101.00000001},
+    ('entry','update_pending_user_trade_entry','PENDING_ACTIVATION',Decimal('101.00000001'),{'status':'PENDING_ACTIVATION','entry':101.00000001},
         'MANUAL_PENDING_ENTRY_UPDATED',{'new_entry':'101.00000001'}),
     ('cancel','cancel_pending_user_trade','PENDING_ACTIVATION',None,{'status':'CANCELLED'},'PENDING_CANCELLED', {'prior_status':'PENDING_ACTIVATION'}),
 ])
@@ -220,3 +220,41 @@ def test_execution_rechecks_row_eligibility_after_durable_reservation(factory, m
     assert snapshot() == ('REFUSED', Decimal(100), 0)
     prices.assert_not_awaited()
     notices.assert_not_awaited()
+
+
+@pytest.mark.parametrize('action,method,status,review,rounded,field', [
+    ('partial', 'partial_close_user_trade', 'ACTIVATED', Decimal('24.995'), Decimal('25.00'), 'close_percent'),
+    ('entry', 'update_pending_user_trade_entry', 'PENDING_ACTIVATION', Decimal('101.000000005'), Decimal('101.00000001'), 'entry'),
+    ('entry', 'update_pending_user_trade_entry', 'PENDING_ACTIVATION', Decimal('101.000000010000000000000000000001'), Decimal('101.00000001'), 'entry'),
+])
+def test_unrepresentable_positive_review_is_not_replaced_with_a_rounded_trade(factory, monkeypatch, action, method, status, review, rounded, field):
+    _, trade_id = _seed(factory, status=status)
+    lifecycle = LifecycleService(None, notifier=None)
+    lifecycle._notify_trade_event = AsyncMock()
+    price = AsyncMock(return_value=110.0)
+    run = getattr(WebCommandService(), method)
+    args = dict(actor_telegram_id=ACTOR, public_ref=REF, idempotency_key=KEY, lifecycle_service=lifecycle, **{field: review})
+    if action == 'partial':
+        args['price_service'] = SimpleNamespace(get_cached_price=price)
+    for _ in range(2):
+        with factory() as session, pytest.raises(commands.WebTradeAttemptRefused):
+            asyncio.run(run(session, **args))
+    with factory() as session, pytest.raises(commands.WebTradeAttemptConflict):
+        asyncio.run(run(session, **{**args, field: rounded}))
+    with factory() as observer:
+        trade = observer.get(UserTrade, trade_id)
+        assert (trade.open_size_percent, trade.entry, trade.status.value) == (Decimal(100), Decimal(100), status)
+        assert observer.scalar(select(func.count(UserTradeEvent.id)).where(UserTradeEvent.user_trade_id == trade_id)) == 0
+        assert observer.scalar(select(WebCommandAudit.status).where(WebCommandAudit.idempotency_key == KEY)) == 'REFUSED'
+    monkeypatch.setattr(webapp.settings, 'API_KEY', 'fixture-key')
+    monkeypatch.setattr(webapp.settings, 'WEB_PERSONAL_READS_ENABLED', True)
+    monkeypatch.setattr(webapp, 'independent_read_session', factory)
+    pointer = webapp.UserTradeOutcomeRequest(actor_telegram_id=ACTOR, public_ref=REF, action=action,
+        idempotency_key=KEY, review_value=review)
+    reader = unwrap(webapp.read_owned_user_trade_command_outcome)
+    assert json.loads(reader(ACTOR, pointer, _request()).body) == {'state':'REFUSED','action':action,'receipt':None}
+    assert json.loads(reader(ACTOR, pointer.model_copy(update={'review_value': rounded}), _request()).body) == {
+        'state':'CONFLICT','action':action,'receipt':None,
+    }
+    price.assert_not_awaited()
+    lifecycle._notify_trade_event.assert_not_awaited()

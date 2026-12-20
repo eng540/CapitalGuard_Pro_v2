@@ -74,7 +74,7 @@ def read_user_trade_command_outcome(session, *, actor_id: int, actor_telegram_id
         if action == 'partial':
             payload['close_percent'] = str(review_value)
         elif action == 'entry':
-            payload['entry'] = format(review_value.normalize(), 'f')
+            payload['entry'] = WebCommandService._owned_entry_review_term(review_value)
         else:
             return _result(action, 'CONFLICT')
         expected = WebCommandService._fingerprint(row.command_type, actor_telegram_id, 'USER_TRADE', trade.id, payload)
