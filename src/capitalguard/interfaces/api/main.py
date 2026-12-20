@@ -436,6 +436,8 @@ async def on_startup():
         )
         log.info(f"Webhook set to {settings.TELEGRAM_WEBHOOK_URL}")
 
+    from capitalguard.interfaces.telegram.role_menu import register_test_menu_cleanup
+    register_test_menu_cleanup(ptb_app)
     await ptb_app.start()
     log.info("Telegram bot started.")
     if ptb_app.bot:

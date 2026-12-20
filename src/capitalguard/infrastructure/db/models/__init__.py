@@ -58,6 +58,7 @@ from .temporal_forward_decision import TemporalForwardDecision
 from .web_command_audit import WebCommandAudit
 from .native_spot_probe import NativeSpotProbeGate
 from .owner_surface_control import OwnerSurfaceControl
+from .role_menu_scope import RoleMenuScope
 
 # Backward-compatible export used by existing service tests and integrations.
 UserTradeStatus = UserTradeStatusEnum
@@ -119,5 +120,6 @@ __all__ = [
     "TemporalForwardDecision",
     "WebCommandAudit",
     "NativeSpotProbeGate",
+    "RoleMenuScope",
 ]
 # --- END of models init ---
