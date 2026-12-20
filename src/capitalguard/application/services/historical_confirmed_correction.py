@@ -20,10 +20,12 @@ def _utc(value):
 
 def source_binding(receipt):
     """Server-side draft producer: bind exact text, not editable values or a reconstructed post."""
-    if receipt is None or not receipt.raw_text or not receipt.content_hash:
+    rid = getattr(receipt, 'id', None)
+    raw = getattr(receipt, 'raw_text', None)
+    content_hash = getattr(receipt, 'content_hash', None)
+    if type(rid) is not int or not raw or not content_hash:
         return None
-    return {'receipt_id': receipt.id, 'content_hash': receipt.content_hash,
-            'text_sha256': raw_text_sha256(receipt.raw_text)}
+    return {'receipt_id': rid, 'content_hash': content_hash, 'text_sha256': raw_text_sha256(raw)}
 
 
 def bind_source(session, *, binding, owner_id, receiver_chat_id, source_chat_id, source_message_id, source_time, nowait=False):

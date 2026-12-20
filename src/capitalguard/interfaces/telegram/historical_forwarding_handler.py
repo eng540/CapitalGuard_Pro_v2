@@ -401,7 +401,7 @@ def _edit_offer_for_single_card(session, parsed_results, source_label, *, semant
         channel["message_id"] = receipt.source_message_id
     if not semantic_review:
         return {"reading": reading, "published_at": published, "raw_text": raw_text, "channel": channel,
-                "receipt_id": receipt.id if receipt else None, "source_message_id": getattr(receipt, "source_message_id", None)}
+                "receipt_id": int(rid) if receipt is not None else None, "source_message_id": getattr(receipt, "source_message_id", None)}
     projection = meta.get("semantic_projection") or {}
     return {"reading": reading, "published_at": published, "channel": channel, "receipt_id": int(rid),
             "source_message_id": getattr(receipt, "source_message_id", None),
@@ -618,6 +618,11 @@ def _batch_review_view(session, batch):
     }, contract=contract)
 
 
+def _build_auto_single_result_card(candidate, **kwargs):
+    """One card builder for accepted regular and corrected readings."""
+    return build_single_result_card(candidate, **kwargs)
+
+
 async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
     data = context.job.data or {}
     batch_id = data.get("batch_id")
@@ -650,7 +655,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                 values = projection["canonical"]
                 values = {**values, "targets": [{"price": t["price"], "close_percent": t["pct"]}
                                                 for t in record["reading"]["target_levels"]]}
-                card = build_single_result_card(values, temporal_route="HISTORICAL_CANDIDATE", internal_status="SUCCESS",
+                card = _build_auto_single_result_card(values, temporal_route="HISTORICAL_CANDIDATE", internal_status="SUCCESS",
                     source_timestamp=receipt.source_message_timestamp, source_title=(receipt.metadata_json or {}).get("source_title"),
                     provenance=projection, replay_result=result, allowed_actions=[],
                     callback_data_factory=lambda action: f"{PREVIEW_ACTION_PREFIX}:{batch_id}:{action}")
@@ -985,7 +990,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                             }
                 semantic_review = _semantic_review_block(replay_result or {})
                 review_projection = single_metadata.get("semantic_projection") or {}
-                summary_view = build_single_result_card(
+                summary_view = _build_auto_single_result_card(
                     single_data,
                     temporal_route=temporal_decision.get("route"),
                     source_timestamp=single_metadata.get("source_message_timestamp") or single_metadata.get("source_timestamp"),
@@ -1440,6 +1445,44 @@ async def market_entry_price_waiting(raw_text, post_time, attempts=4, pause=20, 
     return None
 
 
+async def _accept_confirmed_correction(context, message, db_session, db_user, details, correction_request_id,
+                                       *, binding, values):
+    from capitalguard.application.services.historical_confirmed_correction import (
+        bind_source, confirmed_record, store_confirmation,
+    )
+    from capitalguard.interfaces.telegram.text_signal_handler import correction_blockers
+
+    blockers = correction_blockers(values) if isinstance(values, dict) else ["لا توجد قراءة مصححة مؤكدة."]
+    if blockers:
+        await message.reply_text(blockers[0])
+        return {"accepted": False}
+    try:
+        batch, receipt, revision = bind_source(
+            db_session, binding=binding, owner_id=db_user.id,
+            receiver_chat_id=message.chat_id, source_chat_id=details["source_chat_id"],
+            source_message_id=details["source_message_id"], source_time=details["source_timestamp"], nowait=True)
+        if not HistoricalForwardingService()._canonical_auto_batch(db_session, batch):
+            raise ValueError("Original batch cannot reach the replay gate")
+        _, created = store_confirmation(db_session, batch=batch, receipt=receipt, revision=revision,
+                                        owner_id=db_user.id, request_id=correction_request_id,
+                                        record=confirmed_record(values))
+    except ValueError:
+        await message.reply_text("تعذّر ربط التصحيح بالأصل الموثّق لهذه الرسالة.")
+        return {"accepted": False}
+    if created and values.get("edit_batch_id") == batch.id:
+        record_forward_edit(db_session, db_user, values)
+    batch_id, receipt_id = batch.id, receipt.id
+
+    async def present_correction():
+        await _queue_direct_intake_result(context, message, batch_id, correction_request_id=correction_request_id,
+                                          correction_receipt_id=receipt_id)
+
+    if not queue_telegram_after_commit(db_session, present_correction):
+        await present_correction()
+    return {"accepted": True, "duplicate": not created, "batch_id": batch_id, "receipt_id": receipt_id,
+            "correction_request_id": correction_request_id}
+
+
 @uow_transaction
 @require_active_user
 async def direct_historical_forward_handler(
@@ -1461,40 +1504,9 @@ async def direct_historical_forward_handler(
 
     details = _origin_details(message)
     if correction_request_id:
-        from capitalguard.application.services.historical_confirmed_correction import (
-            bind_source, confirmed_record, store_confirmation,
-        )
-        from capitalguard.interfaces.telegram.text_signal_handler import correction_blockers
-
-        values = kwargs.get("corrected_reading")
-        blockers = correction_blockers(values) if isinstance(values, dict) else ["لا توجد قراءة مصححة مؤكدة."]
-        if blockers:
-            await message.reply_text(blockers[0])
-            return {"accepted": False}
-        try:
-            batch, receipt, revision = bind_source(
-                db_session, binding=kwargs.get("original_source"), owner_id=db_user.id,
-                receiver_chat_id=message.chat_id, source_chat_id=details["source_chat_id"],
-                source_message_id=details["source_message_id"], source_time=details["source_timestamp"], nowait=True)
-            if not HistoricalForwardingService()._canonical_auto_batch(db_session, batch):
-                raise ValueError("Original batch cannot reach the replay gate")
-            _, created = store_confirmation(db_session, batch=batch, receipt=receipt, revision=revision,
-                                            owner_id=db_user.id, request_id=correction_request_id,
-                                            record=confirmed_record(values))
-        except ValueError:
-            await message.reply_text("تعذّر ربط التصحيح بالأصل الموثّق لهذه الرسالة.")
-            return {"accepted": False}
-        batch_id, receipt_id = batch.id, receipt.id
-
-        async def present_correction():
-            await _queue_direct_intake_result(context, message, batch_id, correction_request_id=correction_request_id,
-                                              correction_receipt_id=receipt_id)
-
-        if not queue_telegram_after_commit(db_session, present_correction):
-            await present_correction()
-        return {"accepted": True, "duplicate": not created, "batch_id": batch_id, "receipt_id": receipt_id,
-                "correction_request_id": correction_request_id}
-
+        return await _accept_confirmed_correction(
+            context, message, db_session, db_user, details, correction_request_id,
+            binding=kwargs.get("original_source"), values=kwargs.get("corrected_reading"))
     forwarded_input = _forwarded_input(message, user_id=db_user.id, details=details)
     direct_study_batch = _reusable_auto_batch(context)
     history_batch = db_session.get(HistoricalImportBatch, direct_study_batch) if direct_study_batch else None
