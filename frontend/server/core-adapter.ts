@@ -793,9 +793,54 @@ export async function coreGetAnalystDossier(actor: number, code: string, market:
   return coreReadOnlyFetch(url, { cache: "no-store" }, fetchImpl, env) as Promise<{ ok: true; report: AnalystScopedReport }>;
 }
 
-export async function coreCompareAnalysts(actor: number, codes: string[], market: AnalystMarket, days: number, fetchImpl: typeof fetch = fetch, env = process.env) {
-  const url = query("/api/webapp/read-models/analyst-comparison", { actor_telegram_id: String(actor), codes: codes.join(","), market, days: String(days) });
-  return coreReadOnlyFetch(url, { cache: "no-store" }, fetchImpl, env) as Promise<{ ok: true; reports: AnalystScopedReport[] }>;
+export const comparisonFrameToken = z.string().regex(/^[0-9a-f]{64}$/);
+export const comparisonExplanation = z.strictObject({
+  code: z.string().regex(/^[A-Z0-9-]{1,40}$/), through: alertInstant.max(35), token: comparisonFrameToken,
+});
+export type ComparisonExplanation = z.infer<typeof comparisonExplanation>;
+const comparisonEvidenceRow = z.strictObject({
+  ref: z.string().regex(/^REC-[A-Z0-9-]{1,36}$/), proof_link: z.literal(true), asset: z.string().min(1).max(80),
+  side: z.string().max(30), state: z.literal("CLOSED"), lifecycle_bucket: z.enum(["closed_targets", "closed_stop", "closed_manual"]),
+  created_at: alertInstant, closed_at: alertInstant.nullable(), remaining_pct: z.null(), result_pct: recordedReturnValue,
+  basis: z.string().max(80).nullable(), unavailable_reason: z.null(),
+});
+const comparisonEvidenceRecord = z.strictObject({code: z.string().regex(/^[A-Z0-9-]{1,40}$/), row:comparisonEvidenceRow});
+export type ComparisonEvidence = z.infer<typeof comparisonEvidenceRecord>;
+export type CoreAnalystComparison = {
+  ok: true; reports: (AnalystScopedReport & {evidence_available?: boolean})[];
+  comparison_frame?: string; comparison_revision?: string; comparison_evidence?: ComparisonEvidence | null;
+};
+
+export async function coreCompareAnalysts(actor: number, codes: string[], market: AnalystMarket, days: number,
+  fetchImpl: typeof fetch = fetch, env = process.env, explanation?: ComparisonExplanation): Promise<CoreAnalystComparison> {
+  const params = { actor_telegram_id:String(actor), codes:codes.join(","), market, days:String(days), include_evidence:"true",
+    ...(explanation ? {explain_code:explanation.code, frame_through:explanation.through, frame_token:explanation.token} : {}) };
+  const result = await coreReadOnlyFetch(query("/api/webapp/read-models/analyst-comparison", params), {cache:"no-store"}, fetchImpl, env) as CoreAnalystComparison;
+  if (result?.ok !== true || !Array.isArray(result.reports) || result.reports.length !== codes.length || result.reports.some(
+    (report, index) => report?.analyst?.code !== codes[index] || report?.scope?.audience !== "AUTHORIZED_PUBLISHED"
+      || report.scope.market !== market || report.scope.days !== days || "recommendations" in report)) {
+    throw new Error("CAPITALGUARD_COMPARISON_INVALID");
+  }
+  if (result.comparison_frame !== undefined || result.comparison_revision !== undefined || explanation) {
+    comparisonFrameToken.parse(result.comparison_frame);
+    comparisonFrameToken.parse(result.comparison_revision);
+    if (result.reports.some(report => typeof report.evidence_available !== "boolean")) throw new Error("CAPITALGUARD_COMPARISON_INVALID");
+  }
+  if (explanation) {
+    if (result.comparison_frame !== explanation.token || result.reports.some(report => report.scope.created_through_utc !== explanation.through)) {
+      throw new Error("CAPITALGUARD_COMPARISON_INVALID");
+    }
+    const evidence = comparisonEvidenceRecord.nullable().parse(result.comparison_evidence);
+    const target = result.reports.find(report => report.analyst.code === explanation.code);
+    if (!target || target.evidence_available !== Boolean(evidence) || (evidence && (evidence.code !== explanation.code
+      || Date.parse(evidence.row.created_at) < Date.parse(target.scope.created_from_utc)
+      || Date.parse(evidence.row.created_at) > Date.parse(target.scope.created_through_utc)))) {
+      throw new Error("CAPITALGUARD_COMPARISON_INVALID");
+    }
+    return {...result, comparison_evidence:evidence};
+  }
+  if ("comparison_evidence" in result) throw new Error("CAPITALGUARD_COMPARISON_INVALID");
+  return result;
 }
 
 export async function coreGetAnalystProof(actor: number, code: string, market: AnalystMarket, ref: string, fetchImpl: typeof fetch = fetch, env = process.env) {

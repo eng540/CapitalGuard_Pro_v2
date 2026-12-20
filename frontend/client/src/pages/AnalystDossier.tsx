@@ -20,7 +20,7 @@ function recordedPercent(value: unknown) {
   return typeof value === "string" && /^[+-]?\d+(?:\.\d+)?$/.test(value) && Number.isFinite(Number(value)) ? value : null;
 }
 
-function Recommendation({ row }: { row: DossierRecommendation }) {
+export function AnalystRecommendation({ row }: { row: DossierRecommendation }) {
   const created = recordedTime(row.created_at);
   const remaining = recordedPercent(row.remaining_pct);
   const validRemaining = remaining !== null && Number(remaining) >= 0 && Number(remaining) <= 100;
@@ -70,7 +70,7 @@ export default function AnalystDossier() {
         <h2 className="text-xl font-semibold">التوصيات المأذونة</h2>
         {frame.recommendations?.length ? frame.recommendations.map((row, index) => {
           const href = row.proof_link ? analystProofHref(frame.analyst.code, row.ref, market, days) : null;
-          return <article key={row.ref ?? index} className="rounded-xl border border-white/8 bg-card/70 p-4"><Recommendation row={row}/>{href ? <Link href={href} className="mt-3 inline-block text-sm text-cyan-200 underline">فتح رابط الإثبات المقيد</Link> : <p className="mt-3 text-sm text-muted-foreground">لا رابط إثبات: يتطلب الإثبات نشرًا مثبتًا ومرجعًا ثابتًا.</p>}</article>;
+          return <article key={row.ref ?? index} className="rounded-xl border border-white/8 bg-card/70 p-4"><AnalystRecommendation row={row}/>{href ? <Link href={href} className="mt-3 inline-block text-sm text-cyan-200 underline">فتح رابط الإثبات المقيد</Link> : <p className="mt-3 text-sm text-muted-foreground">لا رابط إثبات: يتطلب الإثبات نشرًا مثبتًا ومرجعًا ثابتًا.</p>}</article>;
         }) : <WorkspaceReadState state="empty" message="لا توصيات مأذونة ضمن هذه الفترة والسوق." />}
       </>}
     </section>
@@ -98,7 +98,7 @@ export function AnalystProof() {
     <p className="text-sm text-muted-foreground">الرابط لا يمنح وصولًا إلى البيانات. تُفحص صلاحية حسابك عند فتحه.</p>
     {enabled && read.isFetching ? <WorkspaceReadState state="loading" message="جارٍ التحقق من الوصول إلى الإثبات…" /> : report && row ? <section className="rounded-3xl border border-white/10 bg-card/70 p-5">
       <h2 className="mb-3 font-semibold">{report.analyst.name} · <bdi>{row.ref}</bdi></h2>
-      <Recommendation row={row}/><AnalystScopedMetrics report={report}/>
+      <AnalystRecommendation row={row}/><AnalystScopedMetrics report={report}/>
     </section> : <WorkspaceReadState state="failure" message={denied ? ANALYST_PROOF_NOT_ACCESSIBLE : "الإثبات غير متاح الآن."} onRetry={!denied && enabled && read.fetchStatus === "idle" ? () => { void read.refetch({cancelRefetch: false}); } : undefined} />}
     {!denied && validCode(code) ? <Link href={analystScopeLink(`/analysts/${encodeURIComponent(code)}`, market, days, "#analyst-recommendations")} className="inline-block text-sm text-cyan-200 underline">العودة إلى ملف المحلل</Link> : null}
   </main></DashboardLayout>;

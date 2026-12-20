@@ -223,3 +223,92 @@ async def test_comparison_withholds_every_result_if_any_membership_is_indetermin
         assert denied.status_code == 503 and denied.json() == {'detail':'MEMBERSHIP_UNAVAILABLE'}
         assert 'MATCHED' not in denied.text and 'reports' not in denied.json()
         assert world.member.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('number', [2, 3])
+async def test_comparison_explains_only_the_same_published_measured_frame_even_for_own_profile(world, number):
+    db, owner, second, viewer = world.db, world.owner, world.second, world.owner
+    _publish(db, _rec(db, owner, 'OWN-MEASURED'), -1001, 501)
+    _publish(db, _rec(db, owner, 'OWN-ACTIVE', closed=False), -1001, 502)
+    _rec(db, owner, 'OWN-PRIVATE-LATER', at=END, exit_price='150')
+    _publish(db, _rec(db, second, 'SECOND-MEASURED'), -1001, 503)
+    codes = [owner.analyst_code, second.analyst_code]
+    if number == 3:
+        third = _user(db, 54401)
+        _publish(db, _rec(db, third, 'THIRD-NO-RESULT', exit_price=None), -1001, 504)
+        codes.append(third.analyst_code)
+    path = '/api/webapp/read-models/analyst-comparison'
+    params = _params(viewer, codes=','.join(codes), include_evidence='true')
+    async with _client(world) as client:
+        first = await client.get(path, params=params)
+        assert first.status_code == 200, first.text
+        body = first.json()
+        assert len(body['comparison_frame']) == 64 and len(body['comparison_revision']) == 64
+        assert [item['analyst']['code'] for item in body['reports']] == codes
+        assert [item['denominator'] for item in body['reports']] == ([1,1] if number == 2 else [1,1,0])
+        assert body['reports'][0]['received'] == 2
+        assert [item['evidence_available'] for item in body['reports']] == ([True,True] if number == 2 else [True,True,False])
+        assert 'REC-' not in first.text and 'OWN-PRIVATE' not in first.text
+        assert not any('recommendations' in item for item in body['reports'])
+        drill = {**params,'explain_code':codes[0],'frame_through':body['reports'][0]['scope']['created_through_utc'],
+                 'frame_token':body['comparison_frame']}
+        proof = await client.get(path, params=drill)
+        assert proof.status_code == 200, proof.text
+        assert proof.headers['cache-control'] == 'private, no-store'
+        verified = proof.json()
+        assert verified['reports'] == body['reports']
+        assert verified['comparison_frame'] == body['comparison_frame']
+        assert verified['comparison_evidence']['code'] == codes[0]
+        assert verified['comparison_evidence']['row']['ref'] == 'REC-OWN-MEASURED'
+        assert verified['comparison_evidence']['row']['result_pct'] is not None
+        assert 'OWN-PRIVATE' not in proof.text and 'REC-SECOND-MEASURED' not in proof.text
+        if number == 3:
+            unavailable = (await client.get(path, params={**drill,'explain_code':codes[2]})).json()
+            assert unavailable['comparison_evidence'] is None
+        denied_reuse = await client.get(path, params={**drill, 'actor_telegram_id':world.visitor.telegram_user_id})
+        assert denied_reuse.status_code == 409 and denied_reuse.json() == {'detail':'COMPARISON_FRAME_CHANGED'}
+        invalid = await client.get(path, params={**drill,'explain_code':'AN-MISSING'})
+        assert invalid.status_code == 404 and invalid.json() == {'detail':'NOT_FOUND'}
+        world.member.side_effect = None
+        world.member.return_value = SimpleNamespace(user=SimpleNamespace(id=viewer.telegram_user_id),status='left')
+        revoked = await client.get(path, params=drill)
+        assert revoked.status_code == 409 and revoked.json() == denied_reuse.json()
+        assert 'REC-' not in revoked.text
+        refreshed = (await client.get(path, params=params)).json()
+        assert refreshed['comparison_revision'] != body['comparison_revision']
+        assert [item['denominator'] for item in refreshed['reports']] == [0] * number
+        assert 'REC-' not in str(refreshed)
+
+
+@pytest.mark.asyncio
+async def test_comparison_frame_changes_on_same_count_replacement_and_expires_without_disclosure(world, monkeypatch):
+    path = '/api/webapp/read-models/analyst-comparison'
+    db, author, other, viewer = world.db, world.owner, world.second, world.visitor
+    _publish(db, _rec(db, author, 'FIRST-SAMPLE'), -1001, 601)
+    _publish(db, _rec(db, author, 'EQUAL-SAMPLE'), -1002, 602)
+    params = _params(viewer, codes=f'{author.analyst_code},{other.analyst_code}', include_evidence='true')
+    async with _client(world) as client:
+        first = (await client.get(path, params=params)).json()
+        drill = {**params, 'explain_code': author.analyst_code, 'frame_through': first['reports'][0]['scope']['created_through_utc'],
+                 'frame_token': first['comparison_frame']}
+        assert (await client.get(path, params=drill)).json()['comparison_evidence']['row']['ref'] == 'REC-FIRST-SAMPLE'
+
+        async def other_channel(chat_id, user_id):
+            return SimpleNamespace(user=SimpleNamespace(id=user_id), status='member' if chat_id == -1002 else 'left')
+        world.member.side_effect = other_channel
+        second = (await client.get(path, params=params)).json()
+        assert second['reports'] == first['reports']
+        assert second['comparison_revision'] != first['comparison_revision']
+        replaced = await client.get(path, params=drill)
+        assert replaced.status_code == 409 and replaced.json() == {'detail':'COMPARISON_FRAME_CHANGED'}
+        assert 'REC-' not in replaced.text
+        assert (await client.get(path, params={**drill,'frame_token':second['comparison_frame']})).json()['comparison_evidence']['row']['ref'] == 'REC-EQUAL-SAMPLE'
+
+        later = END + timedelta(minutes=15, microseconds=1)
+        monkeypatch.setattr(DossierScope, 'current', classmethod(lambda cls, market, days: cls(market, later - timedelta(days=days), later, days)))
+        world.member.reset_mock()
+        expired = await client.get(path, params={**drill,'frame_token':second['comparison_frame']})
+        assert expired.status_code == 409 and expired.json() == replaced.json()
+        assert 'REC-' not in expired.text
+        world.member.assert_not_awaited()

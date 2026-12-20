@@ -44,7 +44,7 @@ from capitalguard.application.services.trade_service import TradeService
 from capitalguard.application.services.lifecycle_service import LifecycleService
 from capitalguard.application.services.performance_service import PerformanceService
 from capitalguard.application.services.analyst_discovery_service import AnalystDiscoveryService
-from capitalguard.application.services.authorized_analyst_dossier import _actual_publication
+from capitalguard.application.services.authorized_analyst_dossier import DOSSIER_PROOF_REF, _actual_publication
 from capitalguard.application.services.summary_contract import _record_result, classify_record
 from capitalguard.infrastructure.db.models.channel_catalog import ChannelCatalog
 from capitalguard.infrastructure.db.plan_projection import (
@@ -1329,7 +1329,8 @@ def get_analyst_read_model(request: Request, actor_telegram_id: int = 0):
 
 def _dossier_error(code: str):
     status = {"ACTOR_NOT_ACTIVE": 403, "ANALYST_NOT_FOUND": 404, "PROOF_NOT_FOUND": 404,
-              "DUPLICATE_ANALYST": 422, "SCOPE_TOO_LARGE": 413, "MEMBERSHIP_UNAVAILABLE": 503}.get(code, 503)
+              "DUPLICATE_ANALYST": 422, "SCOPE_TOO_LARGE": 413, "MEMBERSHIP_UNAVAILABLE": 503,
+              "COMPARISON_FRAME_CHANGED": 409}.get(code, 503)
     # Unknown, mismatched and forbidden subjects/references are intentionally indistinguishable.
     return HTTPException(status_code=status, detail="NOT_FOUND" if status == 404 else code)
 
@@ -1339,7 +1340,6 @@ def _private_dossier_response(body: dict):
 
 
 _DOSSIER_CODE = re.compile(r"[A-Z0-9-]{1,40}")
-_DOSSIER_REF = re.compile(r"REC-[A-Z0-9-]{1,36}")
 
 
 def _dossier_code(raw: str) -> str:
@@ -1349,7 +1349,17 @@ def _dossier_code(raw: str) -> str:
     return code
 
 
-async def _read_authorized_dossier(request, actor_telegram_id, codes, market, days, *, comparison=False, ref=None):
+def _comparison_stamp(label: str, value) -> str:
+    # An opaque equality marker, not an access grant. Never expose the source
+    # row identities or authorize based on the marker alone.
+    encoded = json.dumps(value, ensure_ascii=False, separators=(',', ':'), sort_keys=True, default=str)
+    key = settings.API_KEY.encode('utf-8')  # prevalidated by require_core_service_key
+    message = f"capitalguard/analyst-comparison/{label}/1\0{encoded}".encode('utf-8')
+    return hmac.new(key, message, hashlib.sha256).hexdigest()
+
+
+async def _read_authorized_dossier(request, actor_telegram_id, codes, market, days, *, comparison=False, ref=None,
+                                   include_evidence=False, explain_code=None, frame_through=None, frame_token=None):
     from capitalguard.application.services.authorized_analyst_dossier import (
         DossierScope, DossierUnavailable, membership_targets, read_authorized, verified_memberships,
     )
@@ -1360,8 +1370,23 @@ async def _read_authorized_dossier(request, actor_telegram_id, codes, market, da
     if len(set(normalized)) != len(normalized):
         raise HTTPException(status_code=422, detail="DUPLICATE_ANALYST")
     scope = DossierScope.current(market, days)
+    explaining = any(value is not None for value in (explain_code, frame_through, frame_token))
+    if explaining:
+        if (not comparison or not include_evidence or not all((explain_code, frame_through, frame_token))
+                or len(frame_through) > 35 or not re.fullmatch(r"[0-9a-f]{64}", frame_token)):
+            raise _dossier_error('PROOF_NOT_FOUND')
+        explain_code = _dossier_code(explain_code)
+        if explain_code not in normalized:
+            raise _dossier_error('PROOF_NOT_FOUND')
+        try:
+            through = datetime.fromisoformat(frame_through.replace('Z', '+00:00'))
+        except ValueError:
+            raise _dossier_error('PROOF_NOT_FOUND') from None
+        if through.utcoffset() != timedelta(0) or through > scope.until or scope.until - through > timedelta(minutes=15):
+            raise _dossier_error('COMPARISON_FRAME_CHANGED')
+        scope = DossierScope(market, through - timedelta(days=days), through, days)
     if ref is not None:
-        if not _DOSSIER_REF.fullmatch(ref):
+        if not DOSSIER_PROOF_REF.fullmatch(ref):
             raise HTTPException(status_code=404, detail="NOT_FOUND")
         # A record proof is durable rather than disappearing when a comparison window rolls.
         scope = DossierScope(market, datetime(1970, 1, 1, tzinfo=timezone.utc), scope.until, None)
@@ -1373,7 +1398,8 @@ async def _read_authorized_dossier(request, actor_telegram_id, codes, market, da
     def materialize(channels):
         with independent_read_session() as session:
             return read_authorized(session, actor_telegram_id, normalized, scope, channels=channels,
-                                   published_only=comparison, ref=ref)
+                                   published_only=comparison, ref=ref,
+                                   comparison_context=include_evidence, explain_code=explain_code)
 
     try:
         targets = await run_workspace_db_read(request, planning)
@@ -1382,17 +1408,43 @@ async def _read_authorized_dossier(request, actor_telegram_id, codes, market, da
         reports = await run_workspace_db_read(request, materialize, approved_channels)
     except DossierUnavailable as exc:
         raise _dossier_error(exc.code) from None
-    return _private_dossier_response({"reports": reports} if comparison else {"report": reports[0]})
+    if not comparison:
+        return _private_dossier_response({"report": reports[0]})
+    response = {"reports": reports}
+    if include_evidence:
+        members = [report.pop('_comparison_population') for report in reports]
+        evidence = None
+        if explaining:
+            for report in reports:
+                row = report.pop('_comparison_evidence', None)
+                if row is not None:
+                    evidence = {"code": report['analyst']['code'], "row": row}
+        metrics = [{key: value for key, value in report.items() if key != 'scope'} for report in reports]
+        revision = _comparison_stamp('population', [actor_telegram_id, normalized, market, days, members, metrics])
+        token = _comparison_stamp('frame', [revision, scope.since.isoformat(), scope.until.isoformat()])
+        if explaining and not hmac.compare_digest(frame_token, token):
+            raise _dossier_error('COMPARISON_FRAME_CHANGED')
+        response.update(comparison_revision=revision, comparison_frame=token)
+        if explaining:
+            response['comparison_evidence'] = evidence
+    return _private_dossier_response(response)
 
 
 @router.get("/read-models/analyst-comparison")
 async def scoped_analyst_comparison(request: Request, actor_telegram_id: int, codes: str,
-                                     market: str, days: int):
+                                     market: str, days: int, include_evidence: bool = False,
+                                     explain_code: str | None = None, frame_through: str | None = None,
+                                     frame_token: str | None = None):
     require_core_service_key(request.headers.get("authorization"))
     selected = codes.split(",")
     if not 2 <= len(selected) <= 3:
         raise HTTPException(status_code=422, detail="SELECT_TWO_OR_THREE_ANALYSTS")
-    return await _read_authorized_dossier(request, actor_telegram_id, selected, market, days, comparison=True)
+    if any(len(request.query_params.getlist(name)) > 1 for name in
+           ('actor_telegram_id', 'codes', 'market', 'days', 'include_evidence', 'explain_code', 'frame_through', 'frame_token')):
+        raise _dossier_error('PROOF_NOT_FOUND')
+    return await _read_authorized_dossier(request, actor_telegram_id, selected, market, days, comparison=True,
+                                          include_evidence=include_evidence, explain_code=explain_code,
+                                          frame_through=frame_through, frame_token=frame_token)
 
 
 @router.get("/read-models/analysts/{code}/dossier")
@@ -1528,7 +1580,7 @@ def get_public_signal_discovery(request: Request, asset: Optional[str] = None, w
             # still check the requesting viewer and exact post again.
             proof_market = None
             if (approved_scope_only and _DOSSIER_CODE.fullmatch(analyst.analyst_code or "")
-                    and _DOSSIER_REF.fullmatch(recommendation.public_ref or "")):
+                    and DOSSIER_PROOF_REF.fullmatch(recommendation.public_ref or "")):
                 proof_market = {"spot": "Spot", "futures": "Futures"}.get(str(recommendation.market).lower())
             items.append({
                 "public_ref": recommendation.public_ref,
