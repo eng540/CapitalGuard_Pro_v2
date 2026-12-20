@@ -3,6 +3,7 @@ import { Button } from "@/components/ui/button";
 import { trpc } from "@/lib/trpc";
 import { channelAuditCopy as copy } from "@shared/arabic-user-copy.generated";
 import { PUBLIC_AUDIT_PROFILE_URL } from "@shared/public-audit-link";
+import { ReplayCoverageReading } from "./ReplayCoverageNotice";
 import { ChannelAuditLinkCheck } from "./ChannelAuditLinkCheck";
 import type { ForwardChannelAudit, PublicChannelAudit } from "../../../server/channel-audit";
 import type { CoreAnalystPublicationStatus } from "../../../server/core-adapter";
@@ -44,6 +45,7 @@ const reasons: Record<string, string> = {
   REPLAY_NOT_FULLY_RESOLVED: "بيانات أو نتيجة المحاكاة غير مكتملة", NO_REPLAY_RECORDED: "لا توجد محاكاة مسجلة",
   CLOSED_STOP: "أُغلقت عند الوقف", CLOSED_TARGETS: "أُغلقت عند الأهداف", FINAL_CLOSE: "إغلاق نهائي مسجل",
   NOT_ACTIVATED: "لم يتفعّل الدخول",
+  WAITING: "بانتظار المعالجة", REPLAY_MEASURED: "اكتملت المحاكاة المسجّلة",
 };
 
 function Stamp({ value }: { value: string | null }) {
@@ -92,6 +94,107 @@ function AuditPostReference({ id, label, source, channel }: { id: string; label:
     ? <a href={source} className="text-cyan-100 underline underline-offset-2">{text}</a> : <span>{text}</span>;
 }
 
+function sourceTimingLabel(status: string) {
+  return status === "UNVERIFIABLE" ? "غير متحقق زمنياً" : status === "VERIFIED" ? "متحقق" : status === "UNAVAILABLE" ? "غير متاح" : "حالة غير معلنة";
+}
+
+const auditGroups = [
+  { state: "EXCLUDED", label: "مستبعد", count: "excluded" },
+  { state: "NON_AUDITABLE", label: "غير قابل للتدقيق", count: "non_auditable" },
+  { state: "PENDING", label: "قيد المعالجة", count: "pending" },
+  { state: "FULL_REPLAY", label: "محاكاة مكتملة", count: "fully_replayed" },
+] as const;
+const classificationCopy = new Map<string, string>([
+  ["COMPLETE", "توصية بمستويات مكتوبة"], ["ENTRY_ZONE", "منطقة دخول"], ["PERCENT_TARGET", "هدف نسبي"],
+  ["NO_STATED_STOP", "بلا وقف مذكور"], ["UPDATE", "تحديث"], ["SUCCESS_CLAIM", "ادعاء نتيجة"],
+  ["ANALYSIS_WITHOUT_NUMBERS", "تحليل بلا أرقام"], ["REVIEW_REQUIRED", "يحتاج مراجعة"],
+]);
+const riskCopy = new Map<string, string>([["STOP_STATED", "الوقف مذكور"], ["UNDEFINED", "المخاطرة غير محددة"], ["UNRESOLVED", "المخاطرة غير محسومة"]]);
+
+const evidenceId = (auditId: number, messageId: string) => `audit-${auditId}-post-${messageId}`;
+function AuditEvidenceLink({ auditId, messageId, label }: { auditId: number; messageId: string; label: string }) {
+  const id = evidenceId(auditId, messageId);
+  return <a href={`#${id}`} className="text-cyan-100 underline underline-offset-2" onClick={event => {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const row = document.getElementById(id);
+    if (!row) return;
+    const group = row.closest("details");
+    const evidence = row.querySelector("details");
+    if (group) group.open = true;
+    if (evidence) evidence.open = true;
+    row.focus();
+  }}>{label}</a>;
+}
+
+function hasRecordedTime(value: string | null | undefined): value is string {
+  return typeof value === "string" && /(?:Z|[+-]\d{2}:\d{2})$/.test(value) && Number.isFinite(Date.parse(value));
+}
+
+function AuditItemRow({ result, item, knownState }: { result: PublicChannelAudit; item: PublicAuditItem; knownState: boolean }) {
+  const validId = postId.test(item.message_id);
+  const zone = item.entry_zone;
+  const coverage = item.market_coverage;
+  const hits = (item.replay_target_hits ?? []).filter(hit => hit.index > 0 && hasRecordedTime(hit.at));
+  const activated = hasRecordedTime(item.replay_activated_at);
+  const anyEvidence = Boolean(item.price_source || coverage || activated || hits.length);
+  return <li id={validId ? evidenceId(result.id, item.message_id) : undefined} tabIndex={-1} className="scroll-mt-4 rounded-lg border border-white/10 p-3">
+    <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1">
+      <span className="font-medium">{validId ? <AuditPostReference id={item.message_id} label="المنشور" source={item.source_uri} channel={result.link}/> : "منشور بلا معرّف متاح"}</span>
+      <span className="text-xs text-muted-foreground">{!knownState ? "دخوله في مقام التغطية غير مؤكد" : item.state === "EXCLUDED" ? "خارج مقام التغطية" : "داخل مقام التغطية"}</span>
+    </div>
+    <p className="mt-1 text-muted-foreground">{Object.hasOwn(reasons, item.reason) ? reasons[item.reason] : "سبب آخر مسجل"}</p>
+    <details className="mt-2 text-xs text-muted-foreground">
+      <summary className="cursor-pointer font-medium text-cyan-100">الدليل المسجّل</summary>
+      <dl className="mt-2 space-y-1">
+        <div><dt className="inline">وقت النشر: </dt><dd className="inline"><Stamp value={hasRecordedTime(item.published_at) ? item.published_at : null}/></dd></div>
+        {item.classification && <div><dt className="inline">التصنيف: </dt><dd className="inline">{classificationCopy.get(item.classification) ?? "تصنيف غير معروف"}</dd></div>}
+        {item.asset && <div><dt className="inline">الأصل: </dt><dd className="inline"><bdi>{item.asset}</bdi></dd></div>}
+        {item.side && <div><dt className="inline">الاتجاه: </dt><dd className="inline">{item.side === "LONG" ? "شراء" : "بيع"}</dd></div>}
+        {item.risk && <div><dt className="inline">المخاطرة: </dt><dd className="inline">{riskCopy.get(item.risk) ?? "المخاطرة غير متاحة"}</dd></div>}
+        {item.target_count !== undefined && <div><dt className="inline">عدد الأهداف المسجّل: </dt><dd className="inline">{item.target_count}</dd></div>}
+        {item.price_source && <div><dt className="inline">مصدر الأسعار: </dt><dd className="inline"><bdi>{item.price_source.name ?? "غير معلن"}</bdi> · <span>{sourceTimingLabel(item.price_source.status)}</span> · وقت الجلب: <Stamp value={hasRecordedTime(item.price_source.as_of) ? item.price_source.as_of : null}/></dd></div>}
+      </dl>
+      {zone && <p className="mt-2">الحدود المكتوبة لمنطقة الدخول، وليست دخولاً مثبتاً: <bdi dir="ltr" className="whitespace-nowrap"><span>{zone.first}</span> / <span>{zone.middle}</span> / <span>{zone.last}</span></bdi></p>}
+      {coverage && <div className="mt-2 border-t border-white/10 pt-2">
+        <p className="font-medium">تغطية أسعار هذا المنشور، لا تغطية العينة</p>
+        <ReplayCoverageReading status={coverage.status ?? null} ratio={coverage.status && ["FULL", "PARTIAL_WINDOW", "GAPPED"].includes(coverage.status) ? coverage.ratio : null} />
+        {hasRecordedTime(coverage.start) && <p>بداية تغطية الأسعار: <Stamp value={coverage.start}/></p>}
+        {hasRecordedTime(coverage.end) && <p>نهاية تغطية الأسعار: <Stamp value={coverage.end}/></p>}
+      </div>}
+      {activated && <p className="mt-2">تفعّل الدخول المسجّل: <Stamp value={item.replay_activated_at ?? null}/></p>}
+      {hits.length > 0 && <ul className="mt-2 list-inside list-disc">{hits.map((hit, index) =>
+        <li key={`${hit.index}:${hit.at}:${index}`}>إصابة الهدف {hit.index}: <Stamp value={hit.at}/></li>)}</ul>}
+      {!anyEvidence && <p className="mt-2">لا يوجد دليل أسعار أو أحداث محاكاة مسجّل لهذا المنشور.</p>}
+    </details>
+  </li>;
+}
+
+function AuditItemEvidence({ result }: { result: PublicChannelAudit }) {
+  const items = result.items;
+  const unknown = items?.filter(item => !auditGroups.some(group => group.state === item.state)) ?? [];
+  return <section aria-labelledby="audit-item-evidence-title" className="mt-4 border-t border-white/10 pt-3">
+    <h4 id="audit-item-evidence-title" className="font-semibold">كشف عناصر عينة التدقيق وأدلتها</h4>
+    {!result.scope_complete && <p className="mt-1 text-xs text-amber-200">نطاق القراءة غير مكتمل؛ تظهر أدناه المنشورات المحفوظة فقط.</p>}
+    {!items ? <p className="mt-1 text-muted-foreground">لم تُعد تفاصيل المنشورات لهذه العينة.</p> : <>
+      {items.length < result.report.observed && <p className="mt-1 text-xs text-muted-foreground">لا تتوفر تفاصيل كل المنشورات؛ المجاميع كما سجّلها Core.</p>}
+      <div className="mt-2 space-y-2">
+        {auditGroups.map(({ state, label, count }) => {
+          const rows = items.filter(item => item.state === state);
+          return <details key={state} className="rounded-xl border border-white/10 p-2">
+            <summary className="cursor-pointer px-1 font-medium">{`${label}: ${result.report[count]}`}</summary>
+            {rows.length ? <ol className="mt-2 space-y-2">{rows.map((item, i) => <AuditItemRow key={`${item.message_id}:${i}`} result={result} item={item} knownState/>)}</ol>
+              : <p className="mt-2 px-1 text-xs text-muted-foreground">{result.report[count] > 0 ? "تفاصيل منشورات هذه المجموعة غير متاحة." : "لا منشورات محفوظة في هذه المجموعة."}</p>}
+          </details>;
+        })}
+        {unknown.length > 0 && <details className="rounded-xl border border-white/10 p-2">
+          <summary className="cursor-pointer px-1 font-medium">حالة غير معروفة</summary>
+          <ol className="mt-2 space-y-2">{unknown.map((item, i) => <AuditItemRow key={`${item.message_id}:${i}`} result={result} item={item} knownState={false}/>)}</ol>
+        </details>}
+      </div>
+    </>}
+  </section>;
+}
+
 function ClaimComparisons({ result }: { result: PublicChannelAudit }) {
   const byId = new Map(result.items?.map(item => [item.message_id, item]));
   const linked = Array.from(byId.values()).flatMap(item => {
@@ -116,6 +219,10 @@ function ClaimComparisons({ result }: { result: PublicChannelAudit }) {
               <p className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
                 <AuditPostReference id={item.message_id} label={item.classification === "SUCCESS_CLAIM" ? "منشور الادعاء" : "المنشور المرتبط"} source={item.source_uri} channel={result.link} />
                 <AuditPostReference id={id} label="المنشور الأصلي" source={byId.get(id)?.source_uri} channel={result.link} />
+              </p>
+              <p className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-xs">
+                <AuditEvidenceLink auditId={result.id} messageId={item.message_id} label={`عرض دليل المنشور ${item.message_id} في العينة`} />
+                {byId.has(id) && <AuditEvidenceLink auditId={result.id} messageId={id} label={`عرض دليل المنشور الأصلي ${id} في العينة`} />}
               </p>
               <p className="mt-2 font-medium">{comparison.label}</p>
               <p className="text-muted-foreground">{comparison.reason}</p>
@@ -173,9 +280,10 @@ export function ChannelAuditResult({ result }: { result: PublicChannelAudit | Fo
       : <p className="mt-3 text-muted-foreground">{isPublic ? `لا يظهر ملخص أداء قبل اكتمال النطاق وكفاية العينة: ${result.min_sample} محاكاة كاملة على الأقل وتغطية ${result.min_coverage_percent}٪ من مقام التغطية.` : "هذه نتيجة رسالة واحدة؛ لا يصدر منها ملخص أداء لقناة."}</p>}
     <details className="mt-3"><summary>مصادر الأسعار من Core</summary>
       {result.price_sources.length ? <ul className="mt-1 list-inside list-disc">{result.price_sources.map((source, i) =>
-        <li key={i}><bdi>{source.name ?? "غير معلن"}</bdi> · حالة المصدر: {source.status === "UNVERIFIABLE" ? "غير متحقق زمنياً" : source.status === "VERIFIED" ? "متحقق" : source.status === "UNAVAILABLE" ? "غير متاح" : "حالة غير معلنة"} · وقت الجلب: <Stamp value={source.as_of} /></li>)}</ul> : <p>لم يسجل Core مصدر أسعار لهذه النتيجة.</p>}
+        <li key={i}><bdi>{source.name ?? "غير معلن"}</bdi> · حالة المصدر: {sourceTimingLabel(source.status)} · وقت الجلب: <Stamp value={source.as_of} /></li>)}</ul> : <p>لم يسجل Core مصدر أسعار لهذه النتيجة.</p>}
     </details>
     {isPublic && !active(result.phase) && <ClaimComparisons result={result} />}
+    {isPublic && <AuditItemEvidence key={result.id} result={result} />}
     </>}
   </section>;
 }

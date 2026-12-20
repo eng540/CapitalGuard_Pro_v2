@@ -326,3 +326,103 @@ describe("stored profile with Telegram handle casing", () => {
     expect(rows[0].getByRole("link", { name: "المنشور الأصلي 70" }).getAttribute("href")).toBe(`${mixed}/70`);
   });
 });
+
+const itemEvidenceHeading = "كشف عناصر عينة التدقيق وأدلتها";
+const detailStart = "2026-12-16T08:00:00Z";
+const detailEnd = "2026-12-16T09:00:00Z";
+const mixedAudit: PublicChannelAudit = {
+  ...saved, phase: "SOURCE_INCOMPLETE", scope_complete: false, observed: 4,
+  report: { ...saved.report, observed: 4, denominator: 3, coverage_denominator: 3, excluded: 1, non_auditable: 1, fully_replayed: 1, pending: 1,
+    coverage: { numerator: 1, denominator: 3 }, exclusion_reasons: { SUCCESS_CLAIM: 1 }, non_auditable_reasons: { REPLAY_NOT_FULLY_RESOLVED: 1 } },
+  items: [
+    { ...original, published_at: detailStart, replay_activated_at: detailStart, target_count: 2,
+      replay_target_hits: [{ index: 1, at: observedHit }], price_source: { name: "مزود تجريبي", status: "UNVERIFIABLE", as_of: detailEnd } },
+    { ...claim, claimed_target_index: 1, claim_vs_replay: "ORIGINAL_REPLAY_TP1_HIT", claim_target_hit_at: observedHit },
+    { message_id: "72", state: "NON_AUDITABLE", reason: "REPLAY_NOT_FULLY_RESOLVED", source_uri: `${saved.link}/72`,
+      market_coverage: { status: "GAPPED", ratio: 0.25, start: detailStart, end: detailEnd },
+      entry_zone: { first: "100", middle: "102", last: "104" }, asset: "BTCUSDT", side: "LONG", risk: "STOP_STATED" },
+    { message_id: "73", state: "PENDING", reason: "WAITING" },
+  ],
+};
+
+describe("per-post evidence from the existing saved sample", () => {
+  it("opens each original group on demand and explains denominator membership without touching the overall counts", () => {
+    mock.publicStatus.mockReturnValue(response(mixedAudit));
+    render(<ChannelAuditEntry {...props} />);
+    const ledger = within(screen.getByRole("region", { name: itemEvidenceHeading }));
+    expect(ledger.getByText(/نطاق القراءة غير مكتمل/)).toBeTruthy();
+    const expected = [
+      ["مستبعد", "71", "خارج مقام التغطية", "منشور يروي نتيجة سابقة"],
+      ["غير قابل للتدقيق", "72", "داخل مقام التغطية", "بيانات أو نتيجة المحاكاة غير مكتملة"],
+      ["قيد المعالجة", "73", "داخل مقام التغطية", "بانتظار المعالجة"],
+      ["محاكاة مكتملة", "70", "داخل مقام التغطية", "اكتملت المحاكاة المسجّلة"],
+    ];
+    for (const [label, id, denominator, reason] of expected) {
+      const group = ledger.getByText(`${label}: 1`).closest("details")!;
+      fireEvent.click(ledger.getByText(`${label}: 1`));
+      expect(group.open).toBe(true);
+      const row = group.querySelector<HTMLLIElement>(`#audit-91-post-${id}`)!;
+      expect(row).toBeTruthy();
+      expect(within(row).getByText(denominator)).toBeTruthy();
+      expect(within(row).getByText(reason)).toBeTruthy();
+    }
+    expect(screen.getByText("المقام بعد الاستبعادات").nextElementSibling?.textContent).toBe("3");
+    expect(screen.getByText("تغطية المحاكاة").nextElementSibling?.textContent).toBe("1 من 3");
+    expect(mock.start).not.toHaveBeenCalled();
+  });
+
+  it("opens the same original evidence row from a claim and only shows its recorded timestamps and price source", () => {
+    mock.publicStatus.mockReturnValue(response(mixedAudit));
+    render(<ChannelAuditEntry {...props} />);
+    const claimPanel = within(screen.getByRole("region", { name: claimHeading }));
+    const evidence = claimPanel.getByRole("link", { name: "عرض دليل المنشور الأصلي 70 في العينة" });
+    fireEvent.click(evidence);
+    const row = document.getElementById(evidence.getAttribute("href")!.slice(1))!;
+    expect(row.closest("details")?.open).toBe(true);
+    expect(row.querySelector("details")?.open).toBe(true);
+    const content = within(row);
+    expect(content.getByText("مزود تجريبي")).toBeTruthy();
+    expect(content.getByText("غير متحقق زمنياً")).toBeTruthy();
+    expect(content.getByText("تفعّل الدخول المسجّل:").querySelector("time")?.dateTime).toBe(detailStart);
+    expect(content.getByText("إصابة الهدف 1:").querySelector("time")?.dateTime).toBe(observedHit);
+    expect(content.queryByText("إصابة الهدف 2:")).toBeNull();
+    expect(content.getByRole("link", { name: "المنشور 70" }).getAttribute("href")).toBe(`${saved.link}/70`);
+  });
+
+  it("distinguishes recorded market coverage and entry-zone bounds from sample coverage and entry fills", () => {
+    mock.publicStatus.mockReturnValue(response(mixedAudit));
+    render(<ChannelAuditEntry {...props} />);
+    const ledger = within(screen.getByRole("region", { name: itemEvidenceHeading }));
+    const group = ledger.getByText("غير قابل للتدقيق: 1");
+    fireEvent.click(group);
+    const row = within(group.closest("details")!).getByRole("link", { name: "المنشور 72" }).closest("li")!;
+    fireEvent.click(within(row).getByText("الدليل المسجّل"));
+    const evidence = within(row);
+    expect(evidence.getByText("توجد فترات بلا بيانات أسعار")).toBeTruthy();
+    expect(evidence.getByRole("meter").getAttribute("aria-valuetext")).toBe("25%");
+    expect(evidence.getByText("بداية تغطية الأسعار:").querySelector("time")?.dateTime).toBe(detailStart);
+    expect(evidence.getByText("نهاية تغطية الأسعار:").querySelector("time")?.dateTime).toBe(detailEnd);
+    expect(evidence.getByText(/الحدود المكتوبة لمنطقة الدخول/)).toBeTruthy();
+    expect(evidence.getByText("102")).toBeTruthy();
+    expect(evidence.getByText("BTCUSDT")).toBeTruthy();
+    expect(evidence.getByText("شراء")).toBeTruthy();
+    expect(evidence.queryByText("تفعّل الدخول المسجّل:")).toBeNull();
+    expect(screen.getByText("تغطية المحاكاة").nextElementSibling?.textContent).toBe("1 من 3");
+  });
+
+  it("does not invent details, links or denominator membership for missing and unknown records", () => {
+    mock.publicStatus.mockReturnValue(response({ ...mixedAudit, items: undefined }));
+    const view = render(<ChannelAuditEntry {...props} />);
+    const ledger = () => within(screen.getByRole("region", { name: itemEvidenceHeading }));
+    expect(ledger().getByText("لم تُعد تفاصيل المنشورات لهذه العينة.")).toBeTruthy();
+    expect(ledger().queryByRole("listitem")).toBeNull();
+    mock.publicStatus.mockReturnValue(response({ ...mixedAudit, items: [{ message_id: "73", state: "NEW_STATE", reason: "INTERNAL_DIAGNOSTIC", source_uri: "https://t.me/another_example/73" }] }));
+    view.rerender(<ChannelAuditEntry {...props} />);
+    fireEvent.click(ledger().getByText("حالة غير معروفة"));
+    const row = document.getElementById("audit-91-post-73")!;
+    expect(within(row).getByText("دخوله في مقام التغطية غير مؤكد")).toBeTruthy();
+    expect(within(row).getByText("سبب آخر مسجل")).toBeTruthy();
+    expect(within(row).queryByRole("link")).toBeNull();
+    expect(ledger().queryByText(/INTERNAL_DIAGNOSTIC|NEW_STATE/)).toBeNull();
+  });
+});
