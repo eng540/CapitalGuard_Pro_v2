@@ -1,6 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useLocation, useSearch } from "wouter";
 import { Button } from "@/components/ui/button";
+import { hasFreshAnalystAuthorization } from "@/lib/analyst-authorization-freshness";
+import { usePrivateReadOnline } from "@/lib/private-read-online";
+import { recordedUtcTimestamp } from "@/lib/recommendation-chart-values";
+import { WorkspaceReadState } from "./WorkspaceReadState";
 import { trpc } from "@/lib/trpc";
 import { channelAuditCopy as copy } from "@shared/arabic-user-copy.generated";
 import { PUBLIC_AUDIT_PROFILE_URL } from "@shared/public-audit-link";
@@ -306,6 +310,19 @@ function ClaimComparisons({ result }: { result: PublicChannelAudit }) {
   </section>;
 }
 
+function AuditCoverageCounts({report,compact=false}: {report:PublicChannelAudit["report"];compact?:boolean}) {
+  const summary = [["المشاهد",report.observed],["المستبعد",report.excluded],
+    ["المقام بعد الاستبعادات",report.coverage_denominator ?? report.denominator],
+    ["تغطية المحاكاة",report.coverage.denominator > 0 ? `${report.coverage.numerator} من ${report.coverage.denominator}` : "لا مقام"]] as const;
+  const metrics = compact ? summary : [summary[0],summary[2],["المحسوبة",report.calculated ?? report.fully_replayed],summary[1],
+    ["غير قابل للتدقيق",report.non_auditable],["قيد المعالجة",report.pending],["محاكاة مكتملة",report.fully_replayed],summary[3]];
+  return <dl className={compact ? "grid grid-cols-2 gap-2" : "mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3"}>
+    {metrics.map(([label,value]) => <div key={label} className="rounded-lg bg-white/5 px-2 py-2">
+      <dt className="text-muted-foreground">{label}</dt><dd className="font-medium"><bdi>{value}</bdi></dd>
+    </div>)}
+  </dl>;
+}
+
 export function ChannelAuditResult({ result }: { result: PublicChannelAudit | ForwardChannelAudit }) {
   const report = result.report;
   const isPublic = result.kind === "PUBLIC_CHANNEL_PREVIEW";
@@ -344,12 +361,7 @@ export function ChannelAuditResult({ result }: { result: PublicChannelAudit | Fo
       {!rejected && result.limit_reached && <p>بلغت القراءة حدّ العينة الأولى؛ قد توجد منشورات عامة أقدم.</p>}
     </> : <p className="mt-1">إعادة توجيه مثبتة لرسالة واحدة بتاريخ <Stamp value={result.published_at} />؛ لا يشمل سجل القناة. نافذة المحاكاة المسجلة: <Stamp value={result.scope_start} /> إلى <Stamp value={result.scope_end} />.</p>}
     {!acquiring && !rejected && <><p className="mt-3 text-muted-foreground">مقام التغطية هو عناصر هذه القراءة بعد الاستبعادات، والمحسوبة هي المحاكاة المكتملة وحدها؛ لا يختلط المقامان.</p>
-    <dl className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
-      {[["المشاهد",report.observed],["المقام بعد الاستبعادات",report.coverage_denominator ?? report.denominator],["المحسوبة",report.calculated ?? report.fully_replayed],["المستبعد",report.excluded],
-        ["غير قابل للتدقيق",report.non_auditable],["قيد المعالجة",report.pending],["محاكاة مكتملة",report.fully_replayed],
-        ["تغطية المحاكاة",report.coverage.denominator > 0 ? `${report.coverage.numerator} من ${report.coverage.denominator}` : "لا مقام"]].map(([label, value]) =>
-        <div key={label} className="rounded-lg bg-white/5 px-2 py-2"><dt className="text-muted-foreground">{label}</dt><dd className="font-medium"><bdi>{value}</bdi></dd></div>)}
-    </dl>
+    <AuditCoverageCounts report={report}/>
     {report.excluded > 0 && <><h4 className="mt-3 font-medium">أسباب الاستبعاد</h4><ul>{tallies(report.exclusion_reasons)}</ul></>}
     {report.non_auditable > 0 && <><h4 className="mt-3 font-medium">لماذا تعذر التدقيق؟</h4><ul>{tallies(report.non_auditable_reasons)}</ul></>}
     {summaryPresent ? <><h4 className="mt-3 font-medium">نتائج المحاكاة المكتملة في هذه العينة فقط</h4><ul>{tallies(report.sample_outcomes ?? {})}</ul></>
@@ -367,7 +379,10 @@ export function ChannelAuditResult({ result }: { result: PublicChannelAudit | Fo
 type AuditAvailability = "available" | "closed" | "unknown";
 type AuditMode = "public" | "forward";
 
-type AuditHistoryPosition = { account: string; cursors: number[]; receiptId?: number };
+type AuditHistoryPosition = {account:string;cursors:number[];receiptId?:number;selected?:number[];comparing?:boolean;backToHistory?:boolean};
+const compareHeading = "مراجعة تدقيقين محفوظين";
+const compareUnavailable = "تعذّر تأكيد الإيصالين لهذا الحساب. لم تُعرض أيّ من القراءتين.";
+const freshComparison = {retry:false,gcTime:0,refetchOnMount:"always",refetchOnWindowFocus:"always",refetchOnReconnect:"always"} as const;
 
 function sameTabClick(event: React.MouseEvent<HTMLAnchorElement>) {
   return event.button === 0 && !event.defaultPrevented && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
@@ -389,14 +404,36 @@ export function ChannelAuditEntry({ scopeKey, availability, sourceUri, onUseAsSo
   const canReadAudit = availability === "available" && Boolean(scopeKey);
   const showForward = canReadAudit && mode === "forward";
   // This is same-tab navigation state only. Never serialize it into receipt links.
-  const [position, setPosition] = useState<AuditHistoryPosition>();
+  const [position,setPosition] = useState<AuditHistoryPosition>();
+  const [comparisonLost,setComparisonLost] = useState(false);
   const scopedPosition = canReadAudit && position?.account === scopeKey ? position : undefined;
   const returning = savedId !== undefined && savedId !== null && scopedPosition?.receiptId === savedId;
   const discardPosition = useCallback(() => setPosition(undefined), []);
-  const markRestored = useCallback(() => setPosition(value => value?.receiptId !== undefined ? {...value, receiptId: undefined} : value), []);
+  const comparisonVisible = scopedPosition?.comparing && scopedPosition.selected?.length === 2;
+  const lostPair = Boolean(position?.comparing && !scopedPosition);
+  const markRestored = useCallback(() => setPosition(value => value && (value.receiptId !== undefined || value.backToHistory)
+    ? {...value,receiptId:undefined,backToHistory:false} : value), []);
+  const openReceipt = (event:React.MouseEvent<HTMLAnchorElement>,receiptId:number) => {
+    if (!scopedPosition || !sameTabClick(event)) return;
+    event.preventDefault();
+    setPosition({...scopedPosition,receiptId});
+    navigate(savedAuditPath(receiptId));
+  };
+  const toggleHistory = () => {
+    setComparisonLost(false);
+    if (scopedPosition) discardPosition();
+    else if (scopeKey) setPosition({account:scopeKey,cursors:[]});
+  };
+  const select = (id:number) => setPosition(current => {
+    if (!current || current.account !== scopeKey || current.comparing) return current;
+    const selection = current.selected ?? [];
+    const selected = selection.includes(id) ? selection.filter(item=>item!==id) : selection.length<2 ? [...selection,id] : selection;
+    return {...current,selected};
+  });
   useEffect(() => {
+    if (lostPair) setComparisonLost(true);
     if (position && (!scopedPosition || (savedId !== undefined && !returning))) discardPosition();
-  }, [position, scopedPosition, savedId, returning, discardPosition]);
+  }, [position, scopedPosition, savedId, returning, discardPosition, lostPair]);
   const chooseMode = (next: AuditMode) => {
     if (next !== mode) setPreviewUri(null);
     if (next === "forward") discardPosition();
@@ -411,32 +448,31 @@ export function ChannelAuditEntry({ scopeKey, availability, sourceUri, onUseAsSo
     </ol>
     {availability === "closed" ? <p className="mt-3 rounded-lg border border-white/10 px-3 py-2 text-sm text-muted-foreground">تدقيق القنوات العامة غير مفعّل الآن. يمكنك معاينة نوع الرابط ومتابعة مسار الاستقبال التاريخي أدناه.</p>
       : !canReadAudit ? <p className="mt-3 text-sm text-muted-foreground">إتاحة عينة القناة غير مؤكدة الآن. يمكنك معاينة نوع الرابط دون بدء تدقيق.</p> : null}
+    {comparisonLost || lostPair ? <WorkspaceReadState state="failure" className="mt-3" message="تبدّل الحساب أو تعذّر التحقق منه. لم نعرض المقارنة السابقة."/> : null}
     {savedId === undefined ? <>
-      {canReadAudit && <div className="my-3 flex flex-wrap gap-2" role="group" aria-label="مصدر التدقيق">
+      {canReadAudit && !comparisonVisible && <div className="my-3 flex flex-wrap gap-2" role="group" aria-label="مصدر التدقيق">
         <Button variant="outline" type="button" aria-pressed={!showForward} onClick={() => chooseMode("public")}>لصق رابط</Button>
         <Button variant="outline" type="button" aria-pressed={showForward} onClick={() => chooseMode("forward")}>إعادة توجيه مثبتة</Button>
       </div>}
-      {!showForward && <ChannelAuditLinkCheck sourceUri={sourceUri} onUseAsSource={onUseAsSource}
+      {!showForward && !comparisonVisible && <ChannelAuditLinkCheck sourceUri={sourceUri} onUseAsSource={onUseAsSource}
         onReadDelivery={onReadDelivery} onPublicPreview={setPreviewUri} />}
       {canReadAudit && scopeKey && !showForward && <SavedAuditHistory key={scopeKey} scopeKey={scopeKey} position={scopedPosition}
-        onToggle={() => scopedPosition ? discardPosition() : setPosition({account: scopeKey, cursors: []})}
-        onPage={cursors => setPosition({account: scopeKey, cursors})}
-        onOpenReceipt={(event, receiptId) => {
-          if (!scopedPosition || !sameTabClick(event)) return;
-          event.preventDefault();
-          setPosition({...scopedPosition, receiptId});
-          navigate(savedAuditPath(receiptId));
-        }} onRestored={markRestored} onIdentityLost={discardPosition} />}
-      {canReadAudit && scopeKey && <EnabledChannelAudit scopeKey={scopeKey} mode={showForward ? "forward" : "public"} previewUri={previewUri} />}
+        onToggle={toggleHistory} onSelect={select}
+        onPage={cursors => setPosition(current => current?.account === scopeKey ? {...current,cursors} : current)}
+        onCompare={() => setPosition(current => current?.account === scopeKey && current.selected?.length===2 ? {...current,comparing:true} : current)}
+        onCloseCompare={() => setPosition(current => current ? {...current,comparing:false,backToHistory:true,receiptId:undefined} : current)}
+        onOpenReceipt={openReceipt} onRestored={markRestored} onIdentityLost={discardPosition} />}
+      {canReadAudit && scopeKey && !comparisonVisible && <EnabledChannelAudit scopeKey={scopeKey} mode={showForward ? "forward" : "public"} previewUri={previewUri} />}
     </> : <div className="mt-4 space-y-3">
       {returning ? <a href="/historical" className="text-cyan-100 underline underline-offset-2" onClick={event => {
         if (!sameTabClick(event)) return;
         event.preventDefault();
         navigate("/historical", {replace: true});
-      }}>العودة إلى سجل تدقيقاتي</a>
+      }}>{returning && comparisonVisible ? "العودة إلى نفس المقارنة" : "العودة إلى سجل تدقيقاتي"}</a>
         : <a href="/historical" className="text-cyan-100 underline underline-offset-2">العودة إلى أحدث تدقيق للحساب</a>}
       {canReadAudit && scopeKey && (savedId === null ? <p role="status">{savedAuditUnavailable}</p>
-        : <SavedPublicAudit key={`${scopeKey}:${savedId}`} scopeKey={scopeKey} auditId={savedId} onIdentityLost={discardPosition} />)}
+        : <SavedPublicAudit key={`${scopeKey}:${savedId}`} scopeKey={scopeKey} auditId={savedId}
+            fromComparison={Boolean(returning && comparisonVisible)} onIdentityLost={discardPosition} />)}
     </div>}
   </section>;
 }
@@ -444,7 +480,10 @@ export function ChannelAuditEntry({ scopeKey, availability, sourceUri, onUseAsSo
 type HistoryNavigation = {
   scopeKey: string;
   onPage: (cursors: number[]) => void;
-  onOpenReceipt: (event: React.MouseEvent<HTMLAnchorElement>, id: number) => void;
+  onOpenReceipt: (event:React.MouseEvent<HTMLAnchorElement>,id:number)=>void;
+  onSelect:(id:number)=>void;
+  onCompare:()=>void;
+  onCloseCompare:()=>void;
   onRestored: () => void;
   onIdentityLost: () => void;
 };
@@ -454,6 +493,7 @@ function SavedAuditHistory({ position, onToggle, ...navigation }: HistoryNavigat
 }) {
   const heading = useRef<HTMLHeadingElement>(null);
   const open = Boolean(position);
+  const online = usePrivateReadOnline();
   return <section className="mt-4 rounded-2xl border border-white/10 bg-slate-950/30 p-3" aria-labelledby="saved-audit-history-title">
     <h3 id="saved-audit-history-title" tabIndex={-1} ref={heading}>
       <Button type="button" variant="outline" aria-expanded={open} aria-controls="saved-audit-history-content" onClick={onToggle}>
@@ -461,15 +501,21 @@ function SavedAuditHistory({ position, onToggle, ...navigation }: HistoryNavigat
       </Button>
     </h3>
     <div id="saved-audit-history-content" hidden={!open}>
-      {position && <SavedAuditHistoryPage {...navigation} position={position} heading={heading} />}
+      {position && (position.comparing && position.selected?.length === 2
+        ? online ? <SavedAuditComparison {...navigation} ids={[position.selected[0],position.selected[1]]}/>
+          : <div className="mt-3 space-y-2"><WorkspaceReadState state="failure" message="لا اتصال لإعادة قراءة التدقيقين. لم تُعرض أي بيانات سابقة."/>
+              <Button variant="outline" onClick={navigation.onCloseCompare}>العودة إلى صفحة السجل</Button></div>
+        : <SavedAuditHistoryPage {...navigation} position={position} heading={heading}/>)}
     </div>
   </section>;
 }
 
-function SavedAuditHistoryPage({ scopeKey, position, heading, onPage, onOpenReceipt, onRestored, onIdentityLost }: HistoryNavigation & {
+function SavedAuditHistoryPage({ scopeKey, position, heading, onPage, onOpenReceipt, onRestored, onIdentityLost, onSelect, onCompare }: HistoryNavigation & {
   position: AuditHistoryPosition; heading: React.RefObject<HTMLHeadingElement | null>;
 }) {
-  const { cursors, receiptId } = position;
+  const {cursors,receiptId,backToHistory} = position;
+  const selected = position.selected ?? [];
+  const compareButton = useRef<HTMLButtonElement>(null);
   const beforeId = cursors.at(-1);
   const history = trpc.capitalguard.channelAudit.publicHistory.useQuery({ scopeKey, beforeId }, { retry: false, staleTime: 0 });
   const denied = lostAuditIdentity(history.error?.data?.code);
@@ -479,18 +525,22 @@ function SavedAuditHistoryPage({ scopeKey, position, heading, onPage, onOpenRece
     if (denied) onIdentityLost();
   }, [denied, onIdentityLost]);
   useEffect(() => {
-    if (receiptId === undefined || denied || (!page && !failed) || history.isFetching) return;
-    const anchor = page?.audits.some(audit => audit.id === receiptId) ? document.getElementById(`saved-audit-history-receipt-${receiptId}`) : null;
+    if ((receiptId === undefined && !backToHistory) || denied || (!page && !failed) || history.isFetching) return;
+    const anchor = backToHistory ? compareButton.current : page?.audits.some(audit => audit.id === receiptId) ? document.getElementById(`saved-audit-history-receipt-${receiptId}`) : null;
     const target = anchor ?? heading.current;
     target?.focus({preventScroll: true});
     target?.scrollIntoView?.({block: "nearest"});
     onRestored();
-  }, [receiptId, denied, page, failed, history.isFetching, heading, onRestored]);
+  }, [receiptId,backToHistory,denied,page,failed,history.isFetching,heading,onRestored]);
   const previousPage = () => onPage(cursors.slice(0, -1));
   return <div className="mt-3 space-y-3 text-sm">
     {failed ? <p role="status">تعذرت قراءة سجل التدقيق. <button className="underline" type="button" onClick={() => void history.refetch()}>أعد التحقق</button></p>
       : !page ? <p role="status">جارٍ قراءة سجل التدقيق…</p> : <>
       <p className="text-muted-foreground">تدقيقات القنوات العامة لهذا الحساب، من الأحدث إلى الأقدم. حتى <bdi>{page.limit}</bdi> إيصالًا في الصفحة.</p>
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 p-3">
+        <p>اختر إيصالين، حتى من صفحتين مختلفتين. <span aria-live="polite">المحدد: {selected.length} من 2.</span></p>
+        <Button ref={compareButton} type="button" variant="outline" disabled={selected.length !== 2 || history.isFetching} onClick={onCompare}>راجع الإيصالين</Button>
+      </div>
       {!page.audits.length ? <p role="status">{beforeId === undefined ? "لا توجد تدقيقات لقنوات عامة محفوظة لهذا الحساب." : "لا توجد تدقيقات أقدم متاحة في هذه الصفحة."}</p>
         : <ol className="space-y-2">
           {page.audits.map(audit => <li key={audit.id} className="min-w-0 space-y-1 rounded-xl border border-white/10 p-3">
@@ -499,6 +549,10 @@ function SavedAuditHistoryPage({ scopeKey, position, heading, onPage, onOpenRece
               <a id={`saved-audit-history-receipt-${audit.id}`} href={savedAuditPath(audit.id)} onClick={event => onOpenReceipt(event, audit.id)}
                 className="text-cyan-100 underline underline-offset-2">فتح إيصال التدقيق <bdi>{audit.id}</bdi></a>
             </div>
+            <Button type="button" size="sm" variant="outline" aria-pressed={selected.includes(audit.id)}
+              disabled={history.isFetching || (selected.length === 2 && !selected.includes(audit.id))} onClick={() => onSelect(audit.id)}>
+              {selected.includes(audit.id) ? `أزل الإيصال ${audit.id} من المقارنة` : `اختر الإيصال ${audit.id} للمقارنة`}
+            </Button>
             <p className="text-muted-foreground">{phaseCopy[audit.phase]}</p>
             <p>{audit.observed_at === null ? "لم يُسجّل وقت القراءة بعد." : <>وقت قراءة المصدر: <Stamp value={audit.observed_at} /></>}</p>
             {audit.coverage === null ? <p>لم يُسجّل مقام أو تغطية لهذه المحاولة.</p>
@@ -519,20 +573,99 @@ function SavedAuditHistoryPage({ scopeKey, position, heading, onPage, onOpenRece
   </div>;
 }
 
+function comparableAuditPair(a:PublicChannelAudit,b:PublicChannelAudit) {
+  const bounds = (audit:PublicChannelAudit) => recordedUtcTimestamp(audit.scope_start) !== null
+    && recordedUtcTimestamp(audit.scope_end) !== null && Date.parse(audit.scope_start!) <= Date.parse(audit.scope_end!);
+  const sufficient = (audit:PublicChannelAudit) => audit.phase === "FINISHED" && audit.scope_complete
+    && audit.report.pending === 0 && audit.report.coverage.denominator > 0 && audit.report.sample_outcomes !== null;
+  if (a.limit_reached || b.limit_reached) {
+    return "لا قراءة أداء مشتركة: إحدى القراءتين بلغت حدّ العينة، وقد توجد منشورات أقدم.";
+  }
+  if (!bounds(a) || !bounds(b)) return "لا قراءة أداء مشتركة: حدود الفترة غير مثبتة في أحد الإيصالين.";
+  if (!sufficient(a) || !sufficient(b)) return "لا قراءة أداء مشتركة: إحدى العينتين لا تعرض ملخص أداء مؤهلًا من Core.";
+  if (a.scope_start !== b.scope_start || a.scope_end !== b.scope_end || a.window_hours !== b.window_hours
+      || a.min_sample !== b.min_sample || a.min_coverage_percent !== b.min_coverage_percent
+      || a.max_pages !== b.max_pages || a.max_posts !== b.max_posts) {
+    return "تختلف حدود العينتين أو شروط القياس، لذلك لا قراءة أداء مشتركة. اقرأ كل عينة مستقلة.";
+  }
+  return "تطابق الإطار المسجّل وشروطه، وكل عينة مؤهلة لقراءة نتائجها من إيصالها. لا ترتيب للقنوات هنا.";
+}
+
+function SavedAuditComparison({ids,scopeKey,onOpenReceipt,onCloseCompare}: HistoryNavigation & {ids:[number,number]}) {
+  const first = trpc.capitalguard.channelAudit.publicStatus.useQuery({scopeKey,auditId:ids[0],compareSaved:true},freshComparison);
+  const second = trpc.capitalguard.channelAudit.publicStatus.useQuery({scopeKey,auditId:ids[1],compareSaved:true},freshComparison);
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {heading.current?.focus();},[]);
+  const waiting = first.isFetching || second.isFetching || first.isPending || second.isPending;
+  const failed = first.isError || second.isError;
+  const ready = hasFreshAnalystAuthorization(true,first) && hasFreshAnalystAuthorization(true,second)
+    && first.data?.authorization?.scopeKey === scopeKey && second.data?.authorization?.scopeKey === scopeKey
+    && first.data.authorization.auditId === ids[0] && second.data.authorization.auditId === ids[1]
+    && first.data.audit?.id === ids[0] && second.data.audit?.id === ids[1];
+  const a = ready ? first.data?.audit : null;
+  const b = ready ? second.data?.audit : null;
+  const retry = () => {void first.refetch({cancelRefetch:false});void second.refetch({cancelRefetch:false});};
+  return <section className="mt-4 space-y-3 text-sm" aria-labelledby="saved-audit-comparison-title">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <h3 id="saved-audit-comparison-title" ref={heading} tabIndex={-1} className="text-base font-semibold">{compareHeading}</h3>
+      <Button type="button" variant="outline" className="min-h-11" onClick={onCloseCompare}>العودة إلى صفحة السجل</Button>
+    </div>
+    {failed ? <WorkspaceReadState state="failure" message={compareUnavailable} onRetry={waiting ? undefined : retry}/>
+      : waiting ? <WorkspaceReadState state="loading" message="جارٍ إعادة التحقق من الإيصالين المحفوظين…"/>
+      : !a || !b ? <WorkspaceReadState state="failure" message={compareUnavailable} onRetry={retry}/>
+      : <>
+        <p className="text-muted-foreground">لكل إيصال عينته المسجّلة من المعاينة العامة، لا تاريخ القناة كله. لم نبدأ أي تدقيق جديد، ولا نرتب القنوات.</p>
+        <div className="rounded-xl border border-cyan-400/20 bg-cyan-400/[.04] p-3" role="status">{comparableAuditPair(a,b)}</div>
+        <div className="grid gap-3 lg:grid-cols-2">{[a,b].map((audit,index) => {
+          const report = audit.report;
+          const visibleCounts = audit.phase !== "QUEUED" && audit.phase !== "READING" && report.observed > 0;
+          return <article key={audit.id} aria-label={index === 0 ? "الإيصال الأول" : "الإيصال الثاني"} className="min-w-0 space-y-2 rounded-xl border border-white/10 bg-slate-950/45 p-4">
+            <h4 className="font-semibold">{index === 0 ? "الإيصال الأول" : "الإيصال الثاني"} · <bdi>{audit.id}</bdi></h4>
+            <p className="break-all"><bdi>{audit.link}</bdi></p>
+            <p className="text-muted-foreground">{phaseCopy[audit.phase]}</p>
+            <dl className="grid gap-1 text-xs text-muted-foreground">
+              {([["بداية العينة",audit.scope_start],["نهاية العينة",audit.scope_end],["وقت قراءة المصدر",audit.observed_at]] as const).map(([label,value]) =>
+                <div key={label} className="flex flex-wrap gap-x-2"><dt>{label}:</dt><dd><bdi>{recordedUtcTimestamp(value) ?? "غير متاح"}</bdi></dd></div>)}
+            </dl>
+            <p>نافذة المحاكاة من وقت النشر: <bdi>{audit.window_hours}</bdi> ساعة.</p>
+            {audit.limit_reached ? <p className="text-amber-200">بلغت القراءة حدّ العينة؛ قد توجد منشورات أقدم.</p> : null}
+            <details className="text-xs text-muted-foreground"><summary className="py-1">حدود العينة وشروطها</summary>
+              <p>حتى {audit.max_posts} منشورًا في {audit.max_pages} صفحات. لقراءة نتائج العينة: {audit.min_sample} محاكاة كاملة وتغطية {audit.min_coverage_percent}٪ على الأقل.</p>
+            </details>
+            {visibleCounts ? <AuditCoverageCounts report={report} compact/> : <p>لا مقام أو تغطية قابلة للعرض في هذه القراءة.</p>}
+            <Button type="button" asChild variant="outline" className="min-h-11"><a href={savedAuditPath(audit.id)}
+              onClick={event=>onOpenReceipt(event,audit.id)}>فتح دليل الإيصال <bdi>{audit.id}</bdi></a></Button>
+          </article>;
+        })}</div>
+      </>}
+  </section>;
+}
+
 // Reading a pinned receipt cannot start or unblock a new audit. All starts and
 // their latest/active guard stay in the existing unpinned journey.
-function SavedPublicAudit({ scopeKey, auditId, onIdentityLost }: { scopeKey: string; auditId: number; onIdentityLost: () => void }) {
-  const status = trpc.capitalguard.channelAudit.publicStatus.useQuery({ scopeKey, auditId }, {
-    retry: false, staleTime: 0,
-    refetchInterval: query => active(query.state.data?.audit?.phase) ? 4000 : false,
+function SavedPublicAudit(props: {scopeKey:string;auditId:number;fromComparison:boolean;onIdentityLost:()=>void}) {
+  const online = usePrivateReadOnline();
+  return props.fromComparison && !online
+    ? <WorkspaceReadState state="failure" message="لا اتصال لإعادة قراءة إيصال التدقيق. لم تُعرض بيانات سابقة."/>
+    : <SavedPublicAuditRead {...props}/>;
+}
+
+function SavedPublicAuditRead({scopeKey,auditId,onIdentityLost,fromComparison}: {
+  scopeKey:string;auditId:number;fromComparison:boolean;onIdentityLost:()=>void;
+}) {
+  const status = trpc.capitalguard.channelAudit.publicStatus.useQuery(fromComparison ? {scopeKey,auditId,comparisonEvidence:true} : {scopeKey,auditId}, {
+    retry:false,staleTime:0,...(fromComparison ? freshComparison : {}),
+    refetchInterval: query => !fromComparison && active(query.state.data?.audit?.phase) ? 4000 : false,
   });
   const denied = lostAuditIdentity(status.error?.data?.code);
   useEffect(() => {
-    if (denied) onIdentityLost();
-  }, [denied, onIdentityLost]);
+    if (denied && !fromComparison) onIdentityLost();
+  }, [denied, fromComparison, onIdentityLost]);
   const paused = status.fetchStatus === "paused";
   const audit = status.data?.audit;
-  const exact = !status.isError && !paused && audit?.id === auditId ? audit : null;
+  const auth = status.data?.authorization;
+  const fresh = !fromComparison || (hasFreshAnalystAuthorization(true,status) && auth?.scopeKey === scopeKey && auth.auditId === auditId);
+  const exact = fresh && !status.isError && !paused && audit?.id === auditId ? audit : null;
   const [hash, setHash] = useState(() => window.location.hash);
   const revealed = useRef<{ hash: string; node: HTMLElement } | undefined>(undefined);
 
@@ -560,6 +693,7 @@ function SavedPublicAudit({ scopeKey, auditId, onIdentityLost }: { scopeKey: str
   }, [auditId, exact, hash]);
 
   if (exact) return <ChannelAuditResult result={exact} />;
+  if (fromComparison && status.isFetching) return <WorkspaceReadState state="loading" message="جارٍ إعادة التحقق من الإيصال المأذون…"/>;
   if (status.error?.data?.code === "NOT_FOUND" || (!status.isError && !paused && status.data && !audit))
     return <p role="status">{savedAuditUnavailable}</p>;
   if (status.isError || paused || audit) return <p role="status">تعذرت قراءة نتيجة التدقيق المحددة. <button className="underline" type="button" onClick={() => void status.refetch()}>أعد التحقق</button></p>;

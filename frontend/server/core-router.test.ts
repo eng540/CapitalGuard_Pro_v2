@@ -426,3 +426,39 @@ describe("owned position snapshot for risk assumptions", () => {
     expect(setHeader).toHaveBeenCalledWith("Cache-Control","private, no-store");
   });
 });
+
+describe("comparison of owned saved audit receipts", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const caller = () => {
+    const ctx=coreContext(); const setHeader=vi.fn();
+    return {setHeader,client:appRouter.createCaller({...ctx,user:{...ctx.user!,openId:"telegram:123456",role:"analyst"},
+      res:{...ctx.res,setHeader} as unknown as TrpcContext["res"]})};
+  };
+  const input = {scopeKey:"telegram:123456",auditId:91,compareSaved:true as const};
+  const audit = {id:91,link:"https://t.me/AuditFixture",kind:"PUBLIC_CHANNEL_PREVIEW",phase:"FINISHED",pages:1,max_pages:3,max_posts:60,observed:1,
+    observed_at:null,scope_start:null,scope_end:null,limit_reached:false,scope_complete:false,window_hours:24,min_sample:30,min_coverage_percent:80,
+    report:{observed:1,denominator:1,excluded:0,non_auditable:1,fully_replayed:0,pending:0,coverage:{numerator:0,denominator:1},
+      exclusion_reasons:{},non_auditable_reasons:{WAITING:1},sample_outcomes:null},price_sources:[],items:[{message_id:"91",state:"NON_AUDITABLE",reason:"WAITING"}]};
+  it("uses the exact existing read, binds its account and omits post-level data in the comparison", async () => {
+    const fetch=vi.fn(async (_url:string,_init?:RequestInit)=>Response.json({audit})); vi.stubGlobal("fetch",fetch);
+    const {client,setHeader}=caller();
+    const result=await client.capitalguard.channelAudit.publicStatus(input);
+    expect(result).toMatchObject({authorization:{scopeKey:input.scopeKey,auditId:input.auditId},audit:{id:91,report:audit.report}});
+    expect(result.audit).not.toHaveProperty("items");
+    expect(fetch.mock.calls[0][0]).toBe("https://core.example/api/webapp/historical/channel-audit/public?actor_telegram_id=123456&audit_id=91");
+    expect(fetch.mock.calls[0][1]).toMatchObject({cache:"no-store"});
+    expect(fetch.mock.calls[0][1]?.method).toBeUndefined();
+    expect(setHeader).toHaveBeenCalledWith("Cache-Control","private, no-store");
+  });
+  it("does not read Core for a previous account or an unpinned comparison", async () => {
+    const fetch=vi.fn();vi.stubGlobal("fetch",fetch);
+    const {client}=caller();
+    await expect(client.capitalguard.channelAudit.publicStatus({...input,scopeKey:"telegram:123457"})).rejects.toMatchObject({code:"FORBIDDEN"});
+    await expect(client.capitalguard.channelAudit.publicStatus({...input,auditId:undefined})).rejects.toMatchObject({code:"BAD_REQUEST"});
+    expect(fetch).not.toHaveBeenCalled();
+  });
+  it.each([null,{...audit,id:92}])("withholds null and mismatched results", async wrong => {
+    vi.stubGlobal("fetch",vi.fn(async()=>Response.json({audit:wrong})));
+    await expect(caller().client.capitalguard.channelAudit.publicStatus(input)).rejects.toMatchObject({code:"NOT_FOUND",message:"لم يُعثر على نتيجة التدقيق المطلوبة لهذا الحساب."});
+  });
+});
