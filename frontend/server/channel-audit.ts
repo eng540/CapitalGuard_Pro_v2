@@ -34,6 +34,11 @@ const marketCoverage = z.object({
 const auditItem = z.object({
   message_id: z.string(), state: z.string(), reason: z.string(),
   classification: z.string().optional(), risk: z.string().optional(),
+  audit_detail: z.enum([
+    "PUBLIC_TEXT_MISSING", "PUBLISH_TIME_MISSING", "PUBLIC_TEXT_AND_TIME_MISSING", "SOURCE_RECORD_UNUSABLE",
+    "READER_NOT_AVAILABLE", "READ_SKIPPED_UNAVAILABLE", "READER_REQUEST_LIMIT", "READ_SKIPPED_REQUEST_LIMIT",
+    "READER_OUTPUT_UNUSABLE", "READER_TIMED_OUT", "READER_NOT_COMPLETED", "READER_NO_STANDALONE_PLAN", "READER_TERMS_NOT_VERIFIED",
+  ]).optional().catch(undefined),
   published_at: z.string().nullable().optional(), source_uri: z.string().optional(),
   linked_message_id: z.string().optional(), claim_vs_replay: z.string().optional(),
   claim_unresolved_reason: z.enum(["CLAIM_POST_NOT_USABLE", "ORIGINAL_REPLY_NOT_OBSERVED", "ORIGINAL_NOT_IN_SAMPLE",

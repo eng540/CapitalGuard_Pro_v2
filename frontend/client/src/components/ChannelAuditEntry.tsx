@@ -40,9 +40,9 @@ const reasons: Record<string, string> = {
   AUDIT_INTERRUPTED: "توقف التدقيق قبل تسوية هذا المنشور",
   EDIT_MARKER_VISIBLE: "تعديل ظاهر في Telegram", TEXT_OR_TIMESTAMP_UNAVAILABLE: "نص أو وقت نشر غير متاح",
   HISTORICAL_WINDOW_NOT_FINISHED: "لم تكتمل نافذة المحاكاة بعد", AUDIT_TIME_BUDGET: "انتهت مهلة التدقيق",
-  EXTRACTION_RATE_LIMITED: "بلغ القارئ حد المعدل", EXTRACTION_UNAVAILABLE: "القارئ غير متاح",
+  EXTRACTION_RATE_LIMITED: "بلغ القارئ حد المعدل", EXTRACTION_UNAVAILABLE: "لم تتوفر نتيجة قراءة",
   STANDALONE_LEVELS_NOT_PROVEN: "تعذر إثبات مستويات توصية مستقلة",
-  REPLAY_GATE_BLOCKED: "لم يجتز شروط المحاكاة", CORE_REPLAY_UNAVAILABLE: "تعذرت محاكاة Core",
+  REPLAY_GATE_BLOCKED: "لم يجتز شروط المحاكاة", CORE_REPLAY_UNAVAILABLE: "تعذّرت المحاكاة",
   REPLAY_NOT_FULLY_RESOLVED: "بيانات أو نتيجة المحاكاة غير مكتملة", NO_REPLAY_RECORDED: "لا توجد محاكاة مسجلة",
   CLOSED_STOP: "أُغلقت عند الوقف", CLOSED_TARGETS: "أُغلقت عند الأهداف", FINAL_CLOSE: "إغلاق نهائي مسجل",
   NOT_ACTIVATED: "لم يتفعّل الدخول",
@@ -153,9 +153,53 @@ function hasRecordedTime(value: string | null | undefined): value is string {
   return typeof value === "string" && /(?:Z|[+-]\d{2}:\d{2})$/.test(value) && Number.isFinite(Date.parse(value));
 }
 
+const requiredTradeTerms = "الأصل والاتجاه والدخول والوقف والأهداف";
+const detailedAuditReasons = {
+  PUBLIC_TEXT_MISSING: ["TEXT_OR_TIMESTAMP_UNAVAILABLE", "لم يظهر نص المنشور في المعاينة العامة، فلا نص يمكن التحقق من شروطه."],
+  PUBLISH_TIME_MISSING: ["TEXT_OR_TIMESTAMP_UNAVAILABLE", "وقت النشر غير مثبت؛ لا يمكن معرفة متى تبدأ المحاكاة."],
+  PUBLIC_TEXT_AND_TIME_MISSING: ["TEXT_OR_TIMESTAMP_UNAVAILABLE", "لم يظهر النص أو وقت النشر في المعاينة العامة؛ لا شروط مكتوبة ولا وقت مثبت لبدء المحاكاة."],
+  SOURCE_RECORD_UNUSABLE: ["TEXT_OR_TIMESTAMP_UNAVAILABLE", "ظهر نص ووقت، لكن لم تثبت صلاحية سجل المنشور للمحاكاة."],
+  READER_NOT_AVAILABLE: ["EXTRACTION_UNAVAILABLE", "لم تتوفر قراءة لهذا المنشور. لا يمكن الحكم على شروطه من هذه المحاولة."],
+  READ_SKIPPED_UNAVAILABLE: ["EXTRACTION_UNAVAILABLE", "لم يُرسل هذا المنشور للقراءة بعد أن توقفت خدمة القراءة لبقية العينة. لم يُحكم على محتواه."],
+  READER_REQUEST_LIMIT: ["EXTRACTION_RATE_LIMITED", "رُفض طلب قراءة هذا المنشور بسبب حد الطلبات. لم يُحكم على محتواه."],
+  READ_SKIPPED_REQUEST_LIMIT: ["EXTRACTION_RATE_LIMITED", "لم يُرسل هذا المنشور للقراءة بعد بلوغ حد الطلبات. لم يُحكم على محتواه."],
+  READER_OUTPUT_UNUSABLE: ["EXTRACTION_UNAVAILABLE", "وصل رد لا يصلح لإثبات شروط الصفقة. تعذّر على التدقيق التحقق منها؛ هذا ليس حكمًا على النص."],
+  READER_TIMED_OUT: ["EXTRACTION_UNAVAILABLE", "انتهت مهلة قراءة المنشور قبل الحصول على نتيجة. لم يُحكم على محتواه."],
+  READER_NOT_COMPLETED: ["EXTRACTION_UNAVAILABLE", "لم تكتمل محاولة القراءة بنتيجة يمكن استخدامها. لم يُحكم على محتوى المنشور."],
+  READER_NO_STANDALONE_PLAN: ["STANDALONE_LEVELS_NOT_PROVEN", `لم تُقرأ من المنشور توصية مستقلة تجمع ${requiredTradeTerms}. لا محاكاة ولا حكم على الأداء.`],
+  READER_TERMS_NOT_VERIFIED: ["STANDALONE_LEVELS_NOT_PROVEN", `لم يثبت من المنشور كل ما تحتاجه المحاكاة: ${requiredTradeTerms}. لا حكم على الأداء.`],
+} as const satisfies Record<NonNullable<PublicAuditItem["audit_detail"]>, readonly [string, string]>;
+
+const whyNoVerdict = new Map<string, string>([
+  ["EDIT_MARKER_VISIBLE", "لا توجد نسخة أصلية غير معدلة محفوظة تكفي لإثبات شروط المنشور وقت نشره."],
+  ["TEXT_OR_TIMESTAMP_UNAVAILABLE", "لم يحفظ هذا الإيصال ما إذا كان الناقص هو النص أو وقت النشر أو كلاهما."],
+  ["EXTRACTION_UNAVAILABLE", "لم يحفظ هذا الإيصال سبب التعذّر بالتفصيل. لا يمكن اعتباره حكماً على المحتوى."],
+  ["EXTRACTION_RATE_LIMITED", "بلغت خدمة القراءة حد الطلبات. لا يسجل هذا الإيصال هل أُرسل هذا المنشور إليها."],
+  ["STANDALONE_LEVELS_NOT_PROVEN", `تحتاج المحاكاة إلى ${requiredTradeTerms}. لا يحدد هذا الإيصال أي الشروط لم تثبت.`],
+  ["NO_STATED_STOP_UNDEFINED_RISK", "الناقص هو وقف الخسارة المكتوب. لا يمكن إثبات حدود المخاطرة."],
+  ["PERCENT_TARGET_NOT_PROVEN", "لا يوجد دخول مثبت يصلح لتحويل النسبة إلى هدف سعري."],
+  ["PERCENT_TARGET_AMBIGUOUS", "تحتاج المحاكاة إلى هدف سعري أو إلى نسبة تحدد صراحة ما تقيسه ومن أي دخول."],
+  ["ENTRY_ZONE_EDGE_POLICY_NOT_PROVEN", "ورد نطاق للدخول، لكن لم تثبت طريقة اختيار سعر الدخول منه."],
+  ["HISTORICAL_WINDOW_NOT_FINISHED", "لم يمر الوقت المطلوب بعد نشر التوصية لقراءة نتيجة المحاكاة كاملة."],
+  ["AUDIT_TIME_BUDGET", "انتهى الوقت قبل اكتمال فحص هذا المنشور."],
+  ["AUDIT_INTERRUPTED", "توقّف التدقيق قبل اكتمال فحص هذا المنشور."],
+  ["REPLAY_GATE_BLOCKED", "لم تتوفر شروط مثبتة كافية لبدء المحاكاة. لم يسجّل الإيصال تفصيلاً أدق."],
+  ["CORE_REPLAY_UNAVAILABLE", "تعذّر إكمال المحاكاة؛ لم يحفظ الإيصال نتيجة يمكن التحقق منها."],
+  ["REPLAY_NOT_FULLY_RESOLVED", "لم تكتمل بيانات الأسعار أو نتيجة المحاكاة بما يكفي لحكم موثق."],
+  ["NO_REPLAY_RECORDED", "لم يُسجّل لهذا المنشور دليل محاكاة يتيح الحكم على الأداء."],
+]);
+
+function auditItemExplanation(item: PublicAuditItem) {
+  if (item.state !== "NON_AUDITABLE" && item.state !== "PENDING") return undefined;
+  const detail = item.audit_detail && Object.hasOwn(detailedAuditReasons, item.audit_detail)
+    ? detailedAuditReasons[item.audit_detail] : undefined;
+  return detail?.[0] === item.reason ? detail[1] : whyNoVerdict.get(item.reason);
+}
+
 function AuditItemRow({ result, item, knownState }: { result: PublicChannelAudit; item: PublicAuditItem; knownState: boolean }) {
   const validId = postId.test(item.message_id);
   const zone = item.entry_zone;
+  const explanation = auditItemExplanation(item);
   const coverage = item.market_coverage;
   const hits = (item.replay_target_hits ?? []).filter(hit => hit.index > 0 && hasRecordedTime(hit.at));
   const activated = hasRecordedTime(item.replay_activated_at);
@@ -166,6 +210,7 @@ function AuditItemRow({ result, item, knownState }: { result: PublicChannelAudit
       <span className="text-xs text-muted-foreground">{!knownState ? "دخوله في مقام التغطية غير مؤكد" : item.state === "EXCLUDED" ? "خارج مقام التغطية" : "داخل مقام التغطية"}</span>
     </div>
     <p className="mt-1 text-muted-foreground">{Object.hasOwn(reasons, item.reason) ? reasons[item.reason] : "سبب آخر مسجل"}</p>
+    {explanation && <p className="mt-1 text-sm text-muted-foreground">{explanation}</p>}
     <details className="mt-2 text-xs text-muted-foreground">
       <summary className="cursor-pointer font-medium text-cyan-100">الدليل المسجّل</summary>
       <dl className="mt-2 space-y-1">

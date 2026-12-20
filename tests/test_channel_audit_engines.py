@@ -365,17 +365,35 @@ def test_public_reader_reply_reaches_snapshot():
 
 
 @pytest.mark.asyncio
-async def test_explicit_percent_reaches_saved_g6_result_at_106_7(isolated):
-    from types import SimpleNamespace
+@pytest.mark.parametrize("reader_mode", ["answered", "disabled_on_plan", "disabled_on_previous_post"])
+async def test_explicit_percent_source_reaches_existing_replay_gate(isolated, monkeypatch, reader_mode):
+    from capitalguard.application.services.historical_ai_routing import PROVIDER_FAILURE, RoutingDecision
     text = "#BTCUSDT LONG SPOT\nEntry: 100\nSL: 90\nTarget price move: 10%"
     with isolated() as session:
         key = audit.reserve_public_audit(session, actor_id=1, source=SOURCE).id
 
+    calls = []
+    market_reads = []
+    ingestion_attempts = []
+    first_plain = "#WATCH"
+    ingest = audit.HistoricalEvidenceIngestionService.ingest_public_audit_receipt
+
+    def observe_ingestion(self, session, *, batch, receipt, revision):
+        ingestion_attempts.append((receipt.source_message_id, receipt.metadata_json.get("ai_routing")))
+        return ingest(self, session, batch=batch, receipt=receipt, revision=revision)
+
+    monkeypatch.setattr(audit.HistoricalEvidenceIngestionService, "ingest_public_audit_receipt", observe_ingestion)
+
     def snapshot(source, *, on_progress):
+        prefix = (PublicPostSnapshot(32, AT, first_plain, False, False),) if reader_mode == "disabled_on_previous_post" else ()
         return PublicChannelSnapshot(source, datetime.now(timezone.utc),
-                                     (PublicPostSnapshot(31, AT, text, False, False),), 1, True)
+                                     (*prefix, PublicPostSnapshot(31, AT, text, False, False)), 1, True)
 
     async def extractor(body, _actor):
+        calls.append(body)
+        if reader_mode != "answered":
+            assert len(calls) == 1, "The known-disabled reader must not receive a second request"
+            return RoutingDecision(PROVIDER_FAILURE, False, "UNPARSED", "fixture", {}, "SINGLE_TRUTH_READER_DISABLED"), None
         # The reader ran and found no priced signal; the explicit percent
         # plan is then proven from the source text, not by the reader. A
         # reader that never ran (None) stays EXTRACTION_UNAVAILABLE.
@@ -390,6 +408,7 @@ async def test_explicit_percent_reaches_saved_g6_result_at_106_7(isolated):
 
     class FillProvider:
         def fetch_with_coverage(self, **kwargs):
+            market_reads.append(kwargs["asset"])
             assert kwargs["end"] - kwargs["start"] == timedelta(minutes=1000)
             assert kwargs["limit"] == 1000
             # Price sits above the written 100 first, then gaps open at 97:
@@ -411,7 +430,23 @@ async def test_explicit_percent_reaches_saved_g6_result_at_106_7(isolated):
                                      extractor=extractor, provider=FillProvider())
     with isolated() as session:
         saved = audit.public_audit_status(session, actor_id=1, audit_id=key)
-        assert saved["items"][0]["state"] == "FULL_REPLAY"
+        by_id = {r["message_id"]: r for r in saved["items"]}
+        assert calls == [first_plain if reader_mode == "disabled_on_previous_post" else text]
+        assert market_reads == ["BTCUSDT"], "The explicit source must reach the existing fill-proof gate"
+        assert [post_id for post_id, _ in ingestion_attempts] == [31]
+        assert "audit_detail" not in by_id["31"]
+        if reader_mode == "disabled_on_previous_post":
+            assert by_id["32"]["audit_detail"] == "READER_NOT_AVAILABLE"
+        if reader_mode != "answered":
+            assert ingestion_attempts == [(31, None)]
+            assert by_id["31"]["reason"] == "CORE_REPLAY_UNAVAILABLE"
+            assert saved["report"]["coverage"] == {"numerator": 0, "denominator": len(by_id)}
+            assert by_id["31"]["price_source"] is None and "replay_activated_at" not in by_id["31"]
+            assert session.scalars(select(HistoricalSignal)).first() is None
+            assert session.scalars(select(HistoricalReplayRun)).first() is None
+            return
+        assert by_id["31"]["state"] == "FULL_REPLAY"
+        assert saved["report"]["coverage"] == {"numerator": 1, "denominator": 1}
         signal = session.scalars(select(HistoricalSignal)).one()
         assert [str(t["price"]) for t in signal.targets] == ["106.7"]
         run = session.scalars(select(HistoricalReplayRun)).one()
@@ -966,3 +1001,76 @@ async def test_duplicate_success_claim_remains_visible_without_a_second_proven_h
     assert duplicate["claim_unresolved_reason"] == "CLAIM_DUPLICATE_TEXT"
     assert "claim_target_hit_at" not in duplicate
     assert result["report"]["coverage"] == {"numerator": 1, "denominator": 1}
+
+
+@pytest.mark.asyncio
+async def test_reader_contract_failure_is_saved_per_post_and_does_not_stop_next_post(isolated):
+    from capitalguard.application.services.historical_ai_routing import NON_SIGNAL, PROVIDER_FAILURE, RoutingDecision
+
+    with isolated() as session:
+        key = audit.reserve_public_audit(session, actor_id=1, source=SOURCE).id
+
+    posts = (
+        PublicPostSnapshot(29, AT, "#ISLAND", False, False),
+        PublicPostSnapshot(28, AT, "رسالة عامة عن السوق", False, False),
+        PublicPostSnapshot(27, AT, "رد على أخبار السوق", False, False),
+        PublicPostSnapshot(26, AT, None, False, False),
+        PublicPostSnapshot(25, None, "غياب وقت النشر", False, False),
+    )
+    calls = []
+
+    def snapshot(source, *, on_progress):
+        return PublicChannelSnapshot(source, datetime.now(timezone.utc), posts, 1, True)
+
+    async def extractor(body, _actor):
+        calls.append(body)
+        n = len(calls)
+        outcome, failure = [(NON_SIGNAL, "AI_MALFORMED_OUTPUT"), (PROVIDER_FAILURE, "AI_DEADLINE"), (NON_SIGNAL, "AI_NO_SIGNAL")][n - 1]
+        return RoutingDecision(outcome, False, "UNPARSED", "fixture", {}, failure), None
+
+    await audit.execute_public_audit(key, sessions=isolated, read_source=snapshot, extractor=extractor)
+    assert calls == [post.raw_text for post in posts[:3]]
+    with isolated() as session:
+        saved = audit.public_audit_status(session, actor_id=1, audit_id=key)
+        assert saved["phase"] == "FINISHED"
+        assert saved["report"]["coverage"] == {"numerator": 0, "denominator": 5}
+        assert [(r["reason"], r["audit_detail"]) for r in saved["items"]] == [
+            ("EXTRACTION_UNAVAILABLE", "READER_OUTPUT_UNUSABLE"),
+            ("EXTRACTION_UNAVAILABLE", "READER_TIMED_OUT"),
+            ("STANDALONE_LEVELS_NOT_PROVEN", "READER_NO_STANDALONE_PLAN"),
+            ("TEXT_OR_TIMESTAMP_UNAVAILABLE", "PUBLIC_TEXT_MISSING"),
+            ("TEXT_OR_TIMESTAMP_UNAVAILABLE", "PUBLISH_TIME_MISSING"),
+        ]
+        assert all(r["price_source"] is None and "replay_activated_at" not in r for r in saved["items"])
+        assert session.scalars(select(HistoricalReplayRun)).first() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure,reason,first,second", [
+    ("SINGLE_TRUTH_READER_DISABLED", "EXTRACTION_UNAVAILABLE", "READER_NOT_AVAILABLE", "READ_SKIPPED_UNAVAILABLE"),
+    ("AI_PROVIDER_RATE_LIMITED", "EXTRACTION_RATE_LIMITED", "READER_REQUEST_LIMIT", "READ_SKIPPED_REQUEST_LIMIT"),
+])
+async def test_explicit_reader_stop_marks_which_subsequent_posts_never_reached_it(isolated, failure, reason, first, second):
+    from capitalguard.application.services.historical_ai_routing import PROVIDER_FAILURE, RoutingDecision
+
+    with isolated() as session:
+        key = audit.reserve_public_audit(session, actor_id=1, source=SOURCE).id
+
+    def snapshot(source, *, on_progress):
+        return PublicChannelSnapshot(source, datetime.now(timezone.utc), (
+            PublicPostSnapshot(33, AT, "#AAA", False, False),
+            PublicPostSnapshot(32, AT, "#BBB", False, False),
+        ), 1, True)
+
+    called = []
+
+    async def extractor(body, _actor):
+        called.append(body)
+        return RoutingDecision(PROVIDER_FAILURE, False, "UNPARSED", "fixture", {}, failure), None
+
+    await audit.execute_public_audit(key, sessions=isolated, read_source=snapshot, extractor=extractor)
+    assert called == ["#AAA"]
+    with isolated() as session:
+        saved = audit.public_audit_status(session, actor_id=1, audit_id=key)
+        assert saved["report"]["coverage"] == {"numerator": 0, "denominator": 2}
+        assert [(item["reason"], item["audit_detail"]) for item in saved["items"]] == [(reason, first), (reason, second)]

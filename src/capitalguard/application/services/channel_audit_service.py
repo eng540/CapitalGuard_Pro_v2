@@ -24,7 +24,7 @@ from .channel_audit_scope import (
     PUBLIC_PREVIEW_POLICY, PUBLIC_PREVIEW_SOURCE,
     PublicChannelSource, channel_audit_enabled, summarize_audit_sample,
 )
-from .historical_ai_routing import AI_PARSED, NO_LOCAL, PROVIDER_FAILURE, make_http_ai_call
+from .historical_ai_routing import AI_PARSED, NON_SIGNAL, NO_LOCAL, PROVIDER_FAILURE, make_http_ai_call
 from .historical_ai_shadow import gate_ai_decision, live_record, make_ai_first_call, read_verified_historical_text
 from .historical_channel_classification import ANALYSIS_WITHOUT_NUMBERS, REVIEW_REQUIRED, UPDATE, classify_message
 from .historical_target_observations import prove_stopped_relative_basis
@@ -715,6 +715,25 @@ def _replay_existing_engines(session, *, batch, receipt, record, provider=None):
     return item
 
 
+# Existing reader outcomes, not a new extraction or qualification path. Only
+# bounded facts reach the saved audit; no provider payload, trace or text.
+_READER_STOP_CODES = frozenset({"SINGLE_TRUTH_NOT_CONFIGURED", "SINGLE_TRUTH_READER_DISABLED", "AI_NOT_CONFIGURED"})
+_UNUSABLE_READER_OUTPUT = frozenset({"AI_MALFORMED_OUTPUT", "BAD_REPLY", "AI_UNUSABLE_DATA",
+                                     "AI_INCONSISTENT_DATA", "SINGLE_TRUTH_UNREADABLE"})
+
+
+def _missing_public_source(receipt):
+    has_text = bool(receipt.raw_text)
+    has_time = receipt.source_message_timestamp is not None
+    if not has_text and not has_time:
+        return "PUBLIC_TEXT_AND_TIME_MISSING"
+    if not has_text:
+        return "PUBLIC_TEXT_MISSING"
+    if not has_time:
+        return "PUBLISH_TIME_MISSING"
+    return "SOURCE_RECORD_UNUSABLE"
+
+
 async def execute_public_audit(batch_id, *, sessions=independent_write_session, read_source=read_public_channel,
                                extractor=_read_existing_extractor, provider=None):
     """Run one reserved job outside the request, with checkpoints that survive navigation."""
@@ -750,6 +769,7 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
             HistoricalWebIntakeService().stage_public_audit_snapshot(session, batch=batch, snapshot=snapshot)
             receipts = [row.id for row in _receipt_rows(session, batch_id)]
         reader_block = None
+        reader_disabled = False
         for receipt_id in receipts:
             with sessions() as session:
                 receipt = session.get(HistoricalForwardReceipt, receipt_id)
@@ -757,25 +777,48 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                 raw_text = receipt.raw_text
             row = None
             record = None
+            detail = None
             if already:
                 row = already
             elif _now() >= deadline:
                 row = AuditItemState.NON_AUDITABLE, "AUDIT_TIME_BUDGET"
             elif reader_block:
-                row = AuditItemState.NON_AUDITABLE, reader_block
+                # A disabled single-truth reader never supplies a record. Keep
+                # the source-only percent path it previously reached, without
+                # calling the disabled reader again. Other stop policies stay.
+                if not reader_disabled or _percent_candidate_from_text(raw_text) is None:
+                    row = AuditItemState.NON_AUDITABLE, reader_block
+                    detail = ("READ_SKIPPED_REQUEST_LIMIT" if reader_block == "EXTRACTION_RATE_LIMITED"
+                              else "READ_SKIPPED_UNAVAILABLE")
             else:
                 decision, record = await extractor(raw_text, actor_id)
-                reason = getattr(decision, "failure_class", None)
-                if decision is None or reason in {"AI_PROVIDER_RATE_LIMITED", "SINGLE_TRUTH_NOT_CONFIGURED", "AI_NOT_CONFIGURED"}:
-                    reader_block = "EXTRACTION_RATE_LIMITED" if reason == "AI_PROVIDER_RATE_LIMITED" else "EXTRACTION_UNAVAILABLE"
-                if getattr(decision, "outcome", None) != AI_PARSED or not record or record.get("needs_review"):
+                code = getattr(decision, "failure_class", None)
+                outcome = getattr(decision, "outcome", None)
+                if code == "AI_PROVIDER_RATE_LIMITED":
+                    reader_block = "EXTRACTION_RATE_LIMITED"
+                    detail = "READER_REQUEST_LIMIT"
+                elif decision is None or code in _READER_STOP_CODES:
+                    reader_block = "EXTRACTION_UNAVAILABLE"
+                    reader_disabled = code == "SINGLE_TRUTH_READER_DISABLED"
+                    detail = "READER_NOT_AVAILABLE"
+                if outcome != AI_PARSED or not record or record.get("needs_review"):
                     if classify_message(raw_text).get("percent_target_ambiguous"):
                         row = AuditItemState.NON_AUDITABLE, "PERCENT_TARGET_AMBIGUOUS"
-                    elif _percent_candidate_from_text(raw_text) is not None and not reader_block:
+                        detail = None
+                    elif (not reader_block or reader_disabled) and _percent_candidate_from_text(raw_text) is not None:
                         row = None  # explicit percent plan: proven in replay, not by the reader
+                    elif reader_block:
+                        row = AuditItemState.NON_AUDITABLE, reader_block
+                    elif code in _UNUSABLE_READER_OUTPUT:
+                        row = AuditItemState.NON_AUDITABLE, "EXTRACTION_UNAVAILABLE"
+                        detail = "READER_OUTPUT_UNUSABLE"
+                    elif outcome == PROVIDER_FAILURE:
+                        row = AuditItemState.NON_AUDITABLE, "EXTRACTION_UNAVAILABLE"
+                        detail = "READER_TIMED_OUT" if code == "AI_DEADLINE" else "READER_NOT_COMPLETED"
                     else:
-                        row = (AuditItemState.NON_AUDITABLE, reader_block or
-                               ("EXTRACTION_UNAVAILABLE" if getattr(decision, "outcome", None) == PROVIDER_FAILURE else "STANDALONE_LEVELS_NOT_PROVEN"))
+                        row = AuditItemState.NON_AUDITABLE, "STANDALONE_LEVELS_NOT_PROVEN"
+                        detail = ("READER_NO_STANDALONE_PLAN" if outcome == NON_SIGNAL and code == "AI_NO_SIGNAL"
+                                  else "READER_TERMS_NOT_VERIFIED")
 
             def settle():
                 with sessions() as session:
@@ -795,6 +838,10 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                         except Exception as exc:
                             _LOG.warning("Channel audit replay failed: batch=%s exception=%s", batch_id, type(exc).__name__)
                             item = _report_item(receipt.source_message_id, AuditItemState.NON_AUDITABLE, "CORE_REPLAY_UNAVAILABLE")
+                    if item["reason"] == "TEXT_OR_TIMESTAMP_UNAVAILABLE":
+                        item["audit_detail"] = _missing_public_source(receipt)
+                    elif row and detail:
+                        item["audit_detail"] = detail
                     item.setdefault("published_at", _iso(receipt.source_message_timestamp))
                     link = _meta(batch).get("link")
                     if link and receipt.source_message_id is not None:
