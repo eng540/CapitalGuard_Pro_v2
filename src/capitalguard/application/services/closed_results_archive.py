@@ -1,4 +1,5 @@
 """Owner-only recent closed rows and their existing Core measurement bases."""
+import re
 from datetime import datetime, timezone
 from decimal import Decimal
 
@@ -7,11 +8,22 @@ from sqlalchemy.orm import noload, selectinload
 
 from capitalguard.application.services.summary_contract import analyst_record_scope, summarize_records
 from capitalguard.domain.entities import UserType
-from capitalguard.infrastructure.db.models import Recommendation, RecommendationStatusEnum, UserTrade, UserTradeStatusEnum
+from capitalguard.infrastructure.db.models import (
+    Recommendation, RecommendationEvent, RecommendationStatusEnum, UserTrade, UserTradeEvent, UserTradeStatusEnum,
+)
 from capitalguard.infrastructure.db.performance_repository import PerformanceRepository, personal_performance_population
 
 ARCHIVE_SCHEMA = "closed-results-archive.1"
 ARCHIVE_LIMIT = 40
+EVIDENCE_SCHEMA = "closed-result-evidence.1"
+EVIDENCE_EVENT_LIMIT = 40
+PERSONAL_SCOPE = "PERSONAL_CLOSED_TRADES"
+ANALYST_SCOPE = "OWN_ANALYST_CLOSED_RECOMMENDATIONS"
+_NAMED_EVENTS = frozenset({"ACTIVATED", "TRADE_ACTIVATED", "FINAL_CLOSE", "CLOSED", "TRADE_CLOSED",
+    "PARTIAL", "PARTIAL_EXIT", "MANUAL_PARTIAL_CLOSE", "MANUAL_CLOSE", "SOURCE_PARTIAL", "SOURCE_CLOSED",
+    "SL_HIT", "STOP_LOSS_HIT", "SL_UPDATED", "TP_UPDATED", "ADMINISTRATIVELY_CLOSED",
+    "CREATED_ACTIVE", "CREATED_PENDING"})
+_TARGET_EVENT = re.compile(r"TP[1-9][0-9]?_HIT")
 
 
 class ArchiveUnavailable(ValueError):
@@ -82,11 +94,11 @@ def _personal(session, actor):
     if measured.get("error"):
         raise ArchiveUnavailable("Personal measurement unavailable")
     rows = [_row(row, result=personal_stored_closed_result(row), personal=True) for row in records]
-    return _scope("PERSONAL_CLOSED_TRADES", rows, more=more, denominator=measured["total_trades"], basis_mix={
+    return _scope(PERSONAL_SCOPE, rows, more=more, denominator=measured["total_trades"], basis_mix={
         "WEIGHTED_EXITS": int(measured["weighted_trades"]),
         "LEGACY_LAST_EXIT": int(measured["legacy_trades"]),
         "EXITS_INCOMPLETE": int(measured["incomplete_trades"]),
-    })
+    }), records
 
 
 def _analyst(session, actor):
@@ -97,13 +109,44 @@ def _analyst(session, actor):
     measured = summarize_records(records, scope=scope, result_rows=results)["outcome"]["measurable"]
     rows = [_row(row, result=_stored_fields(value=value, basis=basis, reason=reason), personal=False)
             for row, (_, value, basis, reason) in zip(records, results, strict=True)]
-    return _scope("OWN_ANALYST_CLOSED_RECOMMENDATIONS", rows, more=more, denominator=measured["count"],
-                  basis_mix=measured["basis_mix"])
+    return _scope(ANALYST_SCOPE, rows, more=more, denominator=measured["count"],
+                  basis_mix=measured["basis_mix"]), records
 
 
 def read_closed_results_archive(session, actor):
-    scopes = [_personal(session, actor)]
+    personal, _ = _personal(session, actor)
+    scopes = [personal]
     if actor.user_type == UserType.ANALYST:
-        scopes.append(_analyst(session, actor))
-    return {"ok": True, "schema_version": ARCHIVE_SCHEMA, "as_of": _utc(datetime.now(timezone.utc)),
+        analyst, _ = _analyst(session, actor)
+        scopes.append(analyst)
+    return {"ok": True, "schema_version": ARCHIVE_SCHEMA, "evidence_version": EVIDENCE_SCHEMA,
+            "as_of": _utc(datetime.now(timezone.utc)),
             "coverage": {"order": "CLOSED_DESC_UNTIMED_LAST", "limit_per_scope": ARCHIVE_LIMIT}, "reports": scopes}
+
+
+def read_closed_result_evidence(session, actor, scope, reference):
+    """Reopen one row of the same current archive population, without a new formula or an unscoped event read."""
+    if _public_ref(reference) is None:
+        return None
+    if scope == PERSONAL_SCOPE:
+        report, records = _personal(session, actor)
+        event_model, foreign_key = UserTradeEvent, UserTradeEvent.user_trade_id
+    elif scope == ANALYST_SCOPE and actor.user_type == UserType.ANALYST:
+        report, records = _analyst(session, actor)
+        event_model, foreign_key = RecommendationEvent, RecommendationEvent.recommendation_id
+    else:
+        return None
+    matches = [(row, record.id) for row, record in zip(report["items"], records, strict=True)
+               if (row["detail_ref"] if scope == PERSONAL_SCOPE else row["public_ref"]) == reference]
+    if len(matches) != 1:
+        return None
+    row, source_id = matches[0]
+    events = list(session.execute(select(event_model.event_type, event_model.event_timestamp)
+                  .where(foreign_key == source_id)
+                  .order_by(event_model.event_timestamp.desc().nulls_last(), event_model.id.desc())
+                  .limit(EVIDENCE_EVENT_LIMIT + 1)))
+    return {"ok": True, "schema_version": EVIDENCE_SCHEMA, "scope": scope, "row": row,
+            "as_of": _utc(datetime.now(timezone.utc)), "has_more_events": len(events) > EVIDENCE_EVENT_LIMIT,
+            "events": [{"event_type": (kind if (kind in _NAMED_EVENTS or
+                        (isinstance(kind, str) and _TARGET_EVENT.fullmatch(kind))) else "OTHER_RECORDED"),
+                        "event_timestamp": _utc(when)} for kind, when in events[:EVIDENCE_EVENT_LIMIT]]}

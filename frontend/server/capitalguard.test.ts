@@ -88,8 +88,9 @@ describe("closed-results archive RPC", () => {
   const read={ok:true,schema_version:"closed-results-archive.1",as_of:"2026-12-19T05:01:00Z",coverage:{order:"CLOSED_DESC_UNTIMED_LAST",limit_per_scope:40},reports:[{scope:"PERSONAL_CLOSED_TRADES",unit:"PRICE_RETURN_PCT",closed_count:0,denominator:0,has_more:false,basis_mix:{},items:[]}]};
   function caller(openId: string | null) {
     const setHeader=vi.fn();
-    const c={req:{headers:{"x-capitalguard-archive-actor":"99"}},res:{setHeader},user:openId ? {role:"trader",openId}:null} as unknown as TrpcContext;
-    return {closedResultsArchive:capitalguardRouter.createCaller(c).closedResultsArchive,setHeader};
+    const c={req:{headers:{"x-capitalguard-archive-actor":"99"}},res:{setHeader},user:openId ? {role:"trader",openId,id:112}:null} as unknown as TrpcContext;
+    const caller = capitalguardRouter.createCaller(c);
+    return {closedResultsArchive:caller.closedResultsArchive, closedResultEvidence:caller.closedResultEvidence,setHeader};
   }
   function core(body: unknown,status=200) {
     vi.stubEnv("CAPITALGUARD_CORE_BASE_URL","https://core.example");vi.stubEnv("CAPITALGUARD_CORE_API_KEY","fixture-key");
@@ -107,6 +108,30 @@ describe("closed-results archive RPC", () => {
     await expect(caller(null).closedResultsArchive()).rejects.toMatchObject({code:"UNAUTHORIZED"});
     await expect(caller("oauth:71").closedResultsArchive()).rejects.toMatchObject({code:"FORBIDDEN",message:expect.stringContaining("التحقق")});
     expect(fetch).toHaveBeenCalledTimes(1);
+  });
+  it("revalidates account-bound archive reads and forwards only an exact scoped evidence reference",async()=>{
+    const client=caller("telegram:71");
+    const fetch=core(read);
+    await expect(client.closedResultsArchive({accountId:999})).rejects.toMatchObject({code:"FORBIDDEN"});
+    expect(fetch).not.toHaveBeenCalled();
+    await expect(client.closedResultsArchive({accountId:112})).resolves.toEqual({state:"ready",read,accountId:112});
+    const data={ok:true,schema_version:"closed-result-evidence.1",as_of:read.as_of,scope:"PERSONAL_CLOSED_TRADES",
+      row:{public_ref:"TRD-A/B",detail_ref:"TRD-A/B",asset:"OWNED-ONLY",market:"Spot",closed_at:read.as_of,value:"0.00",basis:"WEIGHTED_EXITS",coverage:"WEIGHTED_COMPLETE",reason:null},events:[],has_more_events:false};
+    const evidenceFetch=core(data);
+    const inputs={scope:"PERSONAL_CLOSED_TRADES",ref:"TRD-A/B",accountId:112} as const;
+    await expect(client.closedResultEvidence({...inputs,accountId:113})).rejects.toMatchObject({code:"FORBIDDEN"});
+    expect(evidenceFetch).not.toHaveBeenCalled();
+    await expect(client.closedResultEvidence(inputs)).resolves.toEqual({read:data,authorization:inputs});
+    const [url,req]=evidenceFetch.mock.calls[0];
+    expect(url).toBe("https://core.example/api/webapp/read-models/trader/71/closed-results?scope=PERSONAL_CLOSED_TRADES&ref=TRD-A%2FB");
+    expect(new Headers(req?.headers).get("x-capitalguard-archive-actor")).toBe("71");
+    expect(req?.cache).toBe("no-store");
+    core({...data,scope:"OWN_ANALYST_CLOSED_RECOMMENDATIONS"});
+    await expect(client.closedResultEvidence(inputs)).rejects.toMatchObject({code:"SERVICE_UNAVAILABLE"});
+    for (const status of [403,404]) {
+      core({detail:"RAW-PRIVATE-REF"},status);
+      await expect(client.closedResultEvidence(inputs)).rejects.toMatchObject({code:"NOT_FOUND",message:"لا يوجد دليل متاح لهذا السجل من هذا الحساب."});
+    }
   });
   it("does not treat a gate, invalid scope or unmatched identity as an empty result",async()=>{
     const loader=caller("telegram:71").closedResultsArchive;

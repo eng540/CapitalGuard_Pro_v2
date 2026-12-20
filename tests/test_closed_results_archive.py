@@ -22,7 +22,7 @@ OTHER = 810022
 def _request(*proof, key='fixture-key'):
     h = [(b'authorization', f'Bearer {key}'.encode())] if key else []
     h.extend((b'x-capitalguard-archive-actor', str(actor).encode()) for actor in proof)
-    return Request({'type': 'http', 'headers': h})
+    return Request({'type': 'http', 'headers': h, 'query_string': b''})
 
 
 @pytest.fixture
@@ -124,3 +124,77 @@ def test_actual_get_and_existing_core_flag_and_key(accounts, monkeypatch):
     monkeypatch.setattr(webapp.settings,'WEB_PERSONAL_READS_ENABLED',False)
     paused = client.get(path,headers=headers)
     assert paused.status_code == 503 and paused.json()['detail']['code'] == 'WEB_PERSONAL_READS_PAUSED'
+
+
+def test_exact_closed_evidence_preserves_archive_result_and_isolates_both_scopes(db_session, accounts):
+    from capitalguard.infrastructure.db.models import UserTradeEvent
+
+    mine, other = accounts
+    _trade(db_session, mine, 'SAME-REF', value='0', basis='WEIGHTED_EXITS')
+    _trade(db_session, mine, None, value=None, active=None)
+    _trade(db_session, other, 'ONLY-OTHER', value='19')
+    rec = _rec(db_session, mine.id, RecommendationStatus.CLOSED, exit_price=Decimal('110'),
+               events=('ACTIVATED', 'FINAL_CLOSE'))
+    rec.public_ref, rec.closed_at, rec.asset = 'SAME-REF', AT, 'ANALYST-ASSET'
+    rec.notes = 'RESTRICTED-RAW-NOTES'
+    db_session.flush()
+    trade = db_session.query(UserTrade).filter_by(user_id=mine.id, public_ref='SAME-REF').one()
+    db_session.add(UserTradeEvent(user_trade_id=trade.id, event_type='PARTIAL_EXIT', event_timestamp=AT,
+                                  event_data={'raw':'RESTRICTED-EVENT-BODY'}))
+    db_session.flush()
+    app = FastAPI(); app.include_router(webapp.router)
+    client = TestClient(app)
+    path = f'/api/webapp/read-models/trader/{ACTOR}/closed-results'
+    headers = {'Authorization':'Bearer fixture-key','X-CapitalGuard-Archive-Actor':str(ACTOR)}
+    before = client.get(path, headers=headers).json()
+    assert before['evidence_version'] == 'closed-result-evidence.1'
+    personal, owned = before['reports']
+    assert personal['closed_count'] == 2 and personal['denominator'] == 1
+    assert owned['closed_count'] == 1 and owned['denominator'] == 1
+    assert personal['items'][0]['detail_ref'] == 'SAME-REF' or personal['items'][1]['detail_ref'] == 'SAME-REF'
+    assert owned['items'][0]['detail_ref'] is None
+    scopes = ['PERSONAL_CLOSED_TRADES', 'OWN_ANALYST_CLOSED_RECOMMENDATIONS']
+    for scope, asset, kinds in zip(scopes, ['BTCUSDT','ANALYST-ASSET'], [['PARTIAL_EXIT'],['ACTIVATED','FINAL_CLOSE']], strict=True):
+        params = {'scope': scope, 'ref': 'SAME-REF'}
+        result = client.get(path, headers=headers, params=params)
+        assert result.status_code == 200, result.text
+        assert result.headers['cache-control'] == 'private, no-store'
+        data = result.json()
+        assert data['scope'] == scope and data['row']['asset'] == asset
+        source = next(report for report in before['reports'] if report['scope'] == scope)
+        assert data['row'] == next(row for row in source['items'] if row['public_ref'] == 'SAME-REF')
+        assert sorted(e['event_type'] for e in data['events']) == sorted(kinds)
+        assert all(set(e) == {'event_type','event_timestamp'} for e in data['events'])
+        assert 'RESTRICTED-' not in result.text
+        wrong_headers = {**headers, 'X-CapitalGuard-Archive-Actor':str(OTHER)}
+        other_path = path.replace(str(ACTOR), str(OTHER))
+        wrong = client.get(other_path, headers=wrong_headers, params=params)
+        absent = client.get(other_path, headers=wrong_headers, params={**params,'ref':'DOES-NOT-EXIST'})
+        assert wrong.status_code == absent.status_code == 404 and wrong.json() == absent.json()
+        assert 'ANALYST-ASSET' not in wrong.text and 'SAME-REF' not in wrong.text
+        assert client.get(path, headers=wrong_headers, params=params).status_code == 403
+    unknown = client.get(path, headers=headers, params={'scope':scopes[0],'ref':'ONLY-OTHER'})
+    assert unknown.status_code == 404 and 'ONLY-OTHER' not in unknown.text
+    after = client.get(path, headers=headers).json()
+    assert after['reports'] == before['reports'] and after['coverage'] == before['coverage']
+    assert trade.pnl_percentage == Decimal(0) and rec.exit_price == Decimal('110')
+
+
+def test_closed_evidence_rejects_ambiguous_or_outside_archive_scope(db_session, accounts, monkeypatch):
+    mine, _ = accounts
+    monkeypatch.setattr(archive, 'ARCHIVE_LIMIT', 1)
+    _trade(db_session, mine, 'OUTSIDE-WINDOW', value='9', end=AT-timedelta(minutes=1))
+    _trade(db_session, mine, 'IN-WINDOW', value='0', end=AT)
+    db_session.flush()
+    app = FastAPI(); app.include_router(webapp.router)
+    client = TestClient(app)
+    path = f'/api/webapp/read-models/trader/{ACTOR}/closed-results'
+    headers = {'Authorization':'Bearer fixture-key','X-CapitalGuard-Archive-Actor':str(ACTOR)}
+    base_params = {'scope':'PERSONAL_CLOSED_TRADES'}
+    inside = client.get(path, headers=headers, params={**base_params,'ref':'IN-WINDOW'}).json()
+    assert inside['events'] == [] and inside['has_more_events'] is False
+    assert inside['row']['value'] is not None
+    for params in ([('scope','PERSONAL_CLOSED_TRADES'), ('ref','IN-WINDOW'), ('ref','IN-WINDOW')],
+                   {'ref':'IN-WINDOW'}, {**base_params,'ref':'OUTSIDE-WINDOW'}, {**base_params,'ref':'ABSENT'}):
+        denied = client.get(path, headers=headers, params=params)
+        assert denied.status_code == 404 and denied.json() == {'detail':'NOT_FOUND'}

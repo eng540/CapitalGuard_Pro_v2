@@ -1,3 +1,5 @@
+import { closedResultMissing } from "../shared/closed-results";
+import { closedResultEvidenceInput, coreGetClosedResultEvidence } from "./core-adapter";
 import { ANALYST_PROOF_NOT_ACCESSIBLE } from "../shared/analyst-proof";
 import { tradeCommandOutcomeInput } from "../shared/trade-command-outcome";
 import { historicalIntakeItemReason } from "@shared/web-intake";
@@ -156,12 +158,15 @@ export const capitalguardRouter = router({
       throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "تعذر تحميل إيصالات التنبيهات من Core." });
     }
   }),
-  closedResultsArchive: protectedProcedure.input(z.void()).query(async ({ ctx }) => {
+  closedResultsArchive: protectedProcedure.input(z.strictObject({accountId:z.int().positive()}).optional()).query(async ({ input, ctx }) => {
+    ctx.res.setHeader("Cache-Control", "private, no-store");
+    if (input && input.accountId !== ctx.user.id) throw new TRPCError({ code: "FORBIDDEN", message: TELEGRAM_LAUNCH_REQUIRED });
     let actor: number;
     try { actor = telegramIdFromWebSession(ctx.user.openId); }
     catch { throw new TRPCError({ code: "FORBIDDEN", message: TELEGRAM_LAUNCH_REQUIRED }); }
     try {
-      return { state: "ready" as const, read: await coreGetClosedResultsArchive(actor) };
+      const read = await coreGetClosedResultsArchive(actor);
+      return { state: "ready" as const, read, ...(input ? { accountId: ctx.user.id } : {}) };
     } catch (error) {
       const refusal = error as CoreCommandError;
       if (refusal.code === "CLOSED_RESULTS_ACTOR_REQUIRED") {
@@ -169,6 +174,21 @@ export const capitalguardRouter = router({
       }
       if (refusal.code === "WEB_PERSONAL_READS_PAUSED" || refusal.status === 404) return { state: "unavailable" as const };
       throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "تعذر تحميل أرشيف النتائج من Core." });
+    }
+  }),
+  closedResultEvidence: protectedProcedure.input(closedResultEvidenceInput).query(async ({ input, ctx }) => {
+    ctx.res.setHeader("Cache-Control", "private, no-store");
+    if (input.accountId !== ctx.user.id) throw new TRPCError({ code: "FORBIDDEN", message: TELEGRAM_LAUNCH_REQUIRED });
+    let actor: number;
+    try { actor = telegramIdFromWebSession(ctx.user.openId); }
+    catch { throw new TRPCError({ code: "FORBIDDEN", message: TELEGRAM_LAUNCH_REQUIRED }); }
+    try {
+      const read = await coreGetClosedResultEvidence(actor, input.scope, input.ref);
+      return { read, authorization: input };
+    } catch (error) {
+      const refusal = error as CoreCommandError;
+      if (refusal.status === 403 || refusal.status === 404) throw new TRPCError({ code: "NOT_FOUND", message: closedResultMissing });
+      throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "تعذرت قراءة دليل النتيجة من Core." });
     }
   }),
   recommendationChartMarket: protectedProcedure.input(z.strictObject({ asset: chartAsset, market: chartMarket }))
