@@ -51,7 +51,7 @@ from capitalguard.infrastructure.db.plan_projection import (
     is_scalar_recommendation_projection, owned_personal_scalar_user_trade, scalar_recommendation_projection, scalar_user_trade_projection,
 )
 from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX, is_native_spot_paper_revision
-from capitalguard.application.services.channel_audit_scope import channel_audit_enabled
+from capitalguard.application.services.feature_policy import CustomerFeature, feature_open
 from capitalguard.application.services.historical_reputation_service import HistoricalReputationService
 from capitalguard.application.services.historical_signal_query_service import HistoricalSignalQueryService
 from capitalguard.application.services.historical_web_intake_identity import is_historical_web_intake_key
@@ -382,10 +382,10 @@ def _workspace_role(user, telegram_id: int) -> str:
     return "analyst" if user.user_type == UserType.ANALYST else "trader"
 
 
-def _require_workspace_actor(session, telegram_id: int, *, audit: bool = False):
+def _require_workspace_actor(session, telegram_id: int):
     user = UserRepository(session).find_by_telegram_id(telegram_id)
     role = _workspace_role(user, telegram_id)
-    if role == "user" or (audit and role not in ("admin", "analyst")):
+    if role == "user":
         raise HTTPException(status_code=403, detail="Workspace role required")
     return user
 
@@ -1289,10 +1289,10 @@ def get_trader_historical_read_model(telegram_id: int, request: Request):
     require_web_personal_reads()
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
-        user = _require_workspace_actor(session, telegram_id, audit=True)
+        user = _require_workspace_actor(session, telegram_id)
         records = HistoricalSignalQueryService().search(session, trader_user_id=user.id, limit=100)
         return {"ok": True, "as_of": datetime.utcnow().isoformat() + "Z", "items": [_serialize_historical_signal_read_model(signal) for signal in records],
-                "channel_audit_enabled": channel_audit_enabled()}
+                "channel_audit_enabled": feature_open(session, CustomerFeature.CHANNEL_AUDIT)}
 
 
 @router.get("/read-models/private-ledger-summary")
@@ -1616,7 +1616,7 @@ def create_historical_web_intake(command: HistoricalWebIntakeCommand, request: R
         ))
     try:
         with session_scope() as session:
-            user = _require_workspace_actor(session, command.actor_telegram_id, audit=True)
+            user = _require_workspace_actor(session, command.actor_telegram_id)
             return HistoricalWebIntakeService().create_batch_once(
                 session, actor_id=user.id, operation_key=key,
                 payload=command.model_dump(mode="json", exclude={"actor_telegram_id", "idempotency_key"}),
@@ -1636,7 +1636,7 @@ async def read_historical_intake_outcome(body: HistoricalIntakeOutcomeRequest, r
             if session.get_bind().dialect.name == "postgresql":
                 session.execute(text("SET LOCAL statement_timeout = 2000"))
                 session.execute(text("SET LOCAL lock_timeout = 500"))
-            user = _require_workspace_actor(session, body.actor_telegram_id, audit=True)
+            user = _require_workspace_actor(session, body.actor_telegram_id)
             return HistoricalWebIntakeService().read_intake_outcome(session, actor_id=user.id, operation_key=body.operation_key)
 
     try:
@@ -1653,7 +1653,7 @@ def list_historical_web_intake(actor_telegram_id: int, request: Request, limit: 
     require_web_personal_reads()
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
-        user = _require_workspace_actor(session, actor_telegram_id, audit=True)
+        user = _require_workspace_actor(session, actor_telegram_id)
         try:
             return HistoricalWebIntakeService().list_batches(
                 session,
@@ -1670,7 +1670,7 @@ def get_historical_web_intake_report(batch_id: int, actor_telegram_id: int, requ
     require_web_personal_reads()
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
-        user = _require_workspace_actor(session, actor_telegram_id, audit=True)
+        user = _require_workspace_actor(session, actor_telegram_id)
         try:
             return HistoricalWebIntakeService().batch_report(
                 session,
@@ -1689,7 +1689,7 @@ def correct_historical_web_intake_item(batch_id: int, item_id: int, command: His
     if item_id != command.item_id or len(command.idempotency_key.strip()) < 16:
         raise HTTPException(status_code=422, detail="Invalid historical correction command")
     with session_scope() as session:
-        user = _require_workspace_actor(session, command.actor_telegram_id, audit=True)
+        user = _require_workspace_actor(session, command.actor_telegram_id)
         try:
             return HistoricalWebIntakeService().correct_item(
                 session,
@@ -1712,7 +1712,7 @@ def get_historical_web_intake(batch_id: int, actor_telegram_id: int, request: Re
     require_web_personal_reads()
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
-        user = _require_workspace_actor(session, actor_telegram_id, audit=True)
+        user = _require_workspace_actor(session, actor_telegram_id)
         try:
             return HistoricalWebIntakeService().get_batch(
                 session,

@@ -6,6 +6,7 @@ models are discoverable by Alembic and the application.
 """
 
 from .base import Base 
+from .feature_policy import FeaturePolicy
 from .auth import User, UserType 
 from .recommendation import (
     RecommendationStatusEnum,
@@ -117,5 +118,6 @@ __all__ = [
     "TemporalForwardDecision",
     "WebCommandAudit",
     "NativeSpotProbeGate",
+    "FeaturePolicy",
 ]
 # --- END of models init ---

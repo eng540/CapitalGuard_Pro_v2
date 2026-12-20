@@ -5,7 +5,6 @@ only validates the public source and reports the size of the actual cohort.
 """
 from __future__ import annotations
 
-import os
 import re
 from dataclasses import dataclass
 from enum import Enum
@@ -20,9 +19,6 @@ MAX_PUBLIC_POSTS = 60
 MAX_PUBLIC_PAGES = 3
 MIN_FULL_REPLAYS = 30
 MIN_REPLAY_COVERAGE_PERCENT = 80
-
-def channel_audit_enabled() -> bool:
-    return os.getenv("CHANNEL_AUDIT_ENABLED", "0") == "1"
 
 
 _PUBLIC_CHANNEL = re.compile(r"(?:https://)?t\.me/(?:s/)?([a-z][a-z0-9_]{3,31})/?", re.ASCII | re.IGNORECASE)

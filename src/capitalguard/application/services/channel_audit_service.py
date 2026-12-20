@@ -18,11 +18,12 @@ from capitalguard.infrastructure.db.models import (
 )
 from capitalguard.infrastructure.db.uow import independent_write_session
 
+from .feature_policy import CustomerFeature, feature_open, require_feature_open
 from .channel_audit_public_reader import PublicChannelSnapshot, read_public_channel
 from .channel_audit_scope import (
     AuditItemState, MAX_PUBLIC_PAGES, MAX_PUBLIC_POSTS, MIN_FULL_REPLAYS, MIN_REPLAY_COVERAGE_PERCENT,
     PUBLIC_PREVIEW_POLICY, PUBLIC_PREVIEW_SOURCE,
-    PublicChannelSource, channel_audit_enabled, summarize_audit_sample,
+    PublicChannelSource, summarize_audit_sample,
 )
 from .historical_ai_routing import AI_PARSED, NON_SIGNAL, NO_LOCAL, PROVIDER_FAILURE, make_http_ai_call
 from .historical_ai_shadow import gate_ai_decision, live_record, make_ai_first_call, read_verified_historical_text
@@ -158,7 +159,7 @@ def list_unreleased_public_audits(session):
                 query.add_columns(phase).order_by(HistoricalImportBatch.created_at, HistoricalImportBatch.id))]
 
 
-def _lock_public_audit_capacity(session):
+def lock_public_audit_capacity(session):
     if not session.scalar(text("SELECT pg_try_advisory_xact_lock(1769402119)")):
         raise ChannelAuditBusy("CHANNEL_AUDIT_BUSY")
 
@@ -193,13 +194,13 @@ def inspect_public_audit_reconciliation(session, *, batch_id: int, lock: bool = 
 def reconcile_stopped_public_audit(session, *, batch_id: int, token: str,
                                    workers_verified_stopped: bool, stop_evidence: str):
     """Operator attests verified runtime quiescence; a token or elapsed time alone cannot authorize release."""
-    if channel_audit_enabled():
-        raise ChannelAuditReconciliationRefused("AUDIT_FLAG_MUST_BE_OFF")
     if not workers_verified_stopped or not stop_evidence:
         raise ChannelAuditReconciliationRefused("VERIFIED_RUNTIME_STOP_EVIDENCE_REQUIRED")
     if session.get_bind().dialect.name != "postgresql":
         raise ChannelAuditReconciliationRefused("POSTGRESQL_REQUIRED")
-    _lock_public_audit_capacity(session)
+    lock_public_audit_capacity(session)
+    if feature_open(session, CustomerFeature.CHANNEL_AUDIT):
+        raise ChannelAuditReconciliationRefused("AUDIT_POLICY_MUST_BE_RESTRICTED")
     batch, plan = inspect_public_audit_reconciliation(session, batch_id=batch_id, lock=True)
     if not plan["retains_slot"]:
         raise ChannelAuditReconciliationRefused("RESERVATION_ALREADY_TERMINAL")
@@ -217,7 +218,8 @@ def reconcile_stopped_public_audit(session, *, batch_id: int, token: str,
 def reserve_public_audit(session, *, actor_id: int, source: PublicChannelSource):
     now = _now()
     if session.get_bind().dialect.name == "postgresql":
-        _lock_public_audit_capacity(session)
+        lock_public_audit_capacity(session)
+    require_feature_open(session, CustomerFeature.CHANNEL_AUDIT)
     session.scalar(select(User.id).where(User.id == actor_id).with_for_update())
     # The durable phase, not the age of a reservation, owns a slot. A worker
     # may still be inside a market read or a thread after the processing budget.
