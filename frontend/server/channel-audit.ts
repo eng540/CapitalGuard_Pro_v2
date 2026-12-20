@@ -8,11 +8,13 @@ import { coreReadOnlyFetch } from "./core-adapter";
 const path = "/api/webapp/historical/channel-audit";
 const count = z.number().int().nonnegative();
 const id = z.number().int().positive();
+const coverage = z.object({ numerator: count, denominator: count });
+const auditPhase = z.enum(["QUEUED", "READING", "PROCESSING", "FINISHED", "SOURCE_INCOMPLETE", "INTERRUPTED"]);
 const priceSource = z.object({ name: z.string().min(1).nullable(), status: z.string().min(1), as_of: z.string().nullable() });
 const report = z.object({
   observed: count, denominator: count, coverage_denominator: count.optional(), calculated: count.optional(),
   excluded: count, non_auditable: count, fully_replayed: count, pending: count,
-  coverage: z.object({ numerator: count, denominator: count }),
+  coverage,
   exclusion_reasons: z.record(z.string(), count), non_auditable_reasons: z.record(z.string(), count),
   sample_outcomes: z.record(z.string(), count).nullable(),
 }).refine(r => r.excluded + r.denominator === r.observed && r.non_auditable + r.fully_replayed + r.pending === r.denominator
@@ -46,7 +48,7 @@ const auditItem = z.object({
 });
 const publicAudit = z.object({
   id, link: z.string().regex(PUBLIC_AUDIT_PROFILE_URL), kind: z.literal("PUBLIC_CHANNEL_PREVIEW"),
-  phase: z.enum(["QUEUED", "READING", "PROCESSING", "FINISHED", "SOURCE_INCOMPLETE", "INTERRUPTED"]),
+  phase: auditPhase,
   age_seconds: count.optional(), age_warning: z.boolean().optional(),
   failure: z.string().nullable().optional(), pages: count, max_pages: id, max_posts: id, observed: count,
   observed_at: z.string().nullable(), scope_start: z.string().nullable(), scope_end: z.string().nullable(),
@@ -55,6 +57,15 @@ const publicAudit = z.object({
   items: z.array(auditItem).optional(),
 }).refine(a => a.report.sample_outcomes === null || (a.scope_complete && a.phase === "FINISHED" && a.report.pending === 0 &&
   a.report.fully_replayed >= a.min_sample && a.report.fully_replayed * 100 >= a.min_coverage_percent * a.report.denominator));
+const historyCursor = id.max(2_147_483_647);
+const publicHistory = z.object({
+  limit: id.max(20), next_before_id: historyCursor.nullable(),
+  audits: z.array(z.object({
+    id: historyCursor, link: z.string().regex(PUBLIC_AUDIT_PROFILE_URL), phase: auditPhase,
+    observed_at: z.string().nullable(), coverage_denominator: count.nullable(), coverage: coverage.nullable(),
+  }).refine(a => a.coverage === null ? a.coverage_denominator === null
+    : a.coverage.denominator === a.coverage_denominator && a.coverage.numerator <= a.coverage.denominator)).max(20),
+});
 const forwardAudit = z.object({ kind: z.literal("PROVEN_TELEGRAM_FORWARD"), published_at: z.string(),
   scope_start: z.string().nullable(), scope_end: z.string().nullable(), report, price_sources: z.array(priceSource),
 }).refine(a => a.report.observed === 1 && a.report.sample_outcomes === null);
@@ -97,6 +108,9 @@ export function makeChannelAuditRouter(actorFromSession: (openId: string) => num
         throw error;
       }
     }),
+    publicHistory: analystProcedure.input(z.strictObject({ scopeKey, beforeId: historyCursor.optional() })).query(async ({ ctx, input }) =>
+      publicHistory.parse(await read(actorFromSession(ctx.user.openId), "/public/history",
+        input.beforeId ? { before_id: String(input.beforeId) } : {}))),
     forwardList: analystProcedure.input(z.strictObject({ scopeKey })).query(async ({ctx}) =>
       forwards.parse(await read(actorFromSession(ctx.user.openId), "/forward"))),
     forwardStatus: analystProcedure.input(z.strictObject({ scopeKey, receiptId: id })).query(async ({ctx, input}) =>

@@ -331,6 +331,7 @@ export function ChannelAuditEntry({ scopeKey, availability, sourceUri, onUseAsSo
       </div>}
       {!showForward && <ChannelAuditLinkCheck sourceUri={sourceUri} onUseAsSource={onUseAsSource}
         onReadDelivery={onReadDelivery} onPublicPreview={setPreviewUri} />}
+      {canReadAudit && scopeKey && !showForward && <SavedAuditHistory key={scopeKey} scopeKey={scopeKey} />}
       {canReadAudit && scopeKey && <EnabledChannelAudit scopeKey={scopeKey} mode={showForward ? "forward" : "public"} previewUri={previewUri} />}
     </> : <div className="mt-4 space-y-3">
       <a href="/historical" className="text-cyan-100 underline underline-offset-2">العودة إلى أحدث تدقيق للحساب</a>
@@ -338,6 +339,58 @@ export function ChannelAuditEntry({ scopeKey, availability, sourceUri, onUseAsSo
         : <SavedPublicAudit key={`${scopeKey}:${savedId}`} scopeKey={scopeKey} auditId={savedId} />)}
     </div>}
   </section>;
+}
+
+function SavedAuditHistory({ scopeKey }: { scopeKey: string }) {
+  const [open, setOpen] = useState(false);
+  return <section className="mt-4 rounded-2xl border border-white/10 bg-slate-950/30 p-3" aria-labelledby="saved-audit-history-title">
+    <h3 id="saved-audit-history-title">
+      <Button type="button" variant="outline" aria-expanded={open} aria-controls="saved-audit-history-content" onClick={() => setOpen(value => !value)}>
+        سجل تدقيقاتي المحفوظة
+      </Button>
+    </h3>
+    <div id="saved-audit-history-content" hidden={!open}>
+      {open && <SavedAuditHistoryPage scopeKey={scopeKey} />}
+    </div>
+  </section>;
+}
+
+function SavedAuditHistoryPage({ scopeKey }: { scopeKey: string }) {
+  const [cursors, setCursors] = useState<number[]>([]);
+  const beforeId = cursors.at(-1);
+  const history = trpc.capitalguard.channelAudit.publicHistory.useQuery({ scopeKey, beforeId }, { retry: false, staleTime: 0 });
+  const page = history.isError || history.fetchStatus === "paused" ? null : history.data;
+  const failed = page === null;
+  const previousPage = () => setCursors(values => values.slice(0, -1));
+  return <div className="mt-3 space-y-3 text-sm">
+    {failed ? <p role="status">تعذرت قراءة سجل التدقيق. <button className="underline" type="button" onClick={() => void history.refetch()}>أعد التحقق</button></p>
+      : !page ? <p role="status">جارٍ قراءة سجل التدقيق…</p> : <>
+      <p className="text-muted-foreground">تدقيقات القنوات العامة لهذا الحساب، من الأحدث إلى الأقدم. حتى <bdi>{page.limit}</bdi> إيصالًا في الصفحة.</p>
+      {!page.audits.length ? <p role="status">{beforeId === undefined ? "لا توجد تدقيقات لقنوات عامة محفوظة لهذا الحساب." : "لا توجد تدقيقات أقدم متاحة في هذه الصفحة."}</p>
+        : <ol className="space-y-2">
+          {page.audits.map(audit => <li key={audit.id} className="min-w-0 space-y-1 rounded-xl border border-white/10 p-3">
+            <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+              <bdi className="break-all">{audit.link}</bdi>
+              <a href={savedAuditPath(audit.id)} className="text-cyan-100 underline underline-offset-2">فتح إيصال التدقيق <bdi>{audit.id}</bdi></a>
+            </div>
+            <p className="text-muted-foreground">{phaseCopy[audit.phase]}</p>
+            <p>{audit.observed_at === null ? "لم يُسجّل وقت القراءة بعد." : <>وقت قراءة المصدر: <Stamp value={audit.observed_at} /></>}</p>
+            {audit.coverage === null ? <p>لم يُسجّل مقام أو تغطية لهذه المحاولة.</p>
+              : <dl className="flex flex-wrap gap-x-4 gap-y-1">
+                <div><dt className="inline text-muted-foreground">مقام التغطية: </dt><dd className="inline"><bdi>{audit.coverage_denominator}</bdi></dd></div>
+                <div><dt className="inline text-muted-foreground">تغطية المحاكاة: </dt><dd className="inline"><bdi>{audit.coverage.denominator > 0 ? `${audit.coverage.numerator} من ${audit.coverage.denominator}` : "لا مقام"}</bdi></dd></div>
+              </dl>}
+          </li>)}
+        </ol>}
+    </>}
+    {(beforeId !== undefined || page?.next_before_id != null) && <nav className="flex flex-wrap gap-2" aria-label="صفحات سجل التدقيق">
+      {beforeId !== undefined && <Button type="button" variant="outline" onClick={previousPage}>العودة إلى الصفحة السابقة</Button>}
+      {page?.next_before_id != null && <Button type="button" variant="outline" onClick={() => {
+        const next = page.next_before_id;
+        if (next !== null) setCursors(values => [...values, next]);
+      }}>عرض التدقيقات الأقدم</Button>}
+    </nav>}
+  </div>;
 }
 
 // Reading a pinned receipt cannot start or unblock a new audit. All starts and
