@@ -327,3 +327,19 @@ describe("saved audit item evidence contract", () => {
       .resolves.toEqual({ audit: { ...audit, items: [{ ...fullItem, side: undefined, market_coverage: { status: "GAPPED", ratio: undefined, start: timestamp, end: null } }] } });
   });
 });
+
+
+describe("restricted proof refusal issued at every request", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it.each([403,404])("uses one Arabic non-disclosing response for Core %s", async status => {
+    const upstream=vi.fn(async (_url: string | URL | Request, _init?: RequestInit) =>
+      Response.json({detail:"PRIVATE-DETAIL", report:{asset:"PRIVATE-ASSET"}}, {status}));
+    vi.stubGlobal("fetch", upstream);
+    const ctx=coreContext();
+    const caller=appRouter.createCaller({...ctx,res:{...ctx.res,setHeader:vi.fn()} as TrpcContext["res"],user:{...ctx.user!,openId:"telegram:123456",role:"trader"}});
+    await expect(caller.capitalguard.analystProof({code:"AN-FIXTURE",ref:"REC-FIXTURE",market:"Spot",accountId:101}))
+      .rejects.toMatchObject({code:"NOT_FOUND",message:"لا يمكنك فتح هذا الإثبات من هذا الحساب. قد لا يكون متاحًا أو لا تملك صلاحية عرضه."});
+    expect(upstream.mock.calls[0][0]).toBe("https://core.example/api/webapp/read-models/analysts/AN-FIXTURE/proof/REC-FIXTURE?actor_telegram_id=123456&market=Spot");
+    expect(upstream.mock.calls[0][1]).toMatchObject({cache:"no-store"});
+  });
+});

@@ -176,3 +176,17 @@ it.each([
   expect(dossier ? readDossier : revalidate).toHaveBeenCalledTimes(1);
   expect(dossier ? revalidate : readDossier).not.toHaveBeenCalled();
 });
+
+
+it("does not display cached proof data after the current account is denied", async () => {
+  const client = new QueryClient({defaultOptions:{queries:{retry:false}}});
+  client.setQueryData(proofKey, response("PRIVATE-CACHED-ASSET"));
+  revalidate.mockRejectedValueOnce(Object.assign(new Error("PRIVATE-UPSTREAM-DETAIL"),{data:{code:"NOT_FOUND"}}));
+  const route=memoryLocation({path:"/analysts/AN-1/proof/REC-EXACT?market=Futures"});
+  render(<QueryClientProvider client={client}><Router hook={route.hook} searchHook={route.searchHook}>
+    <Route path="/analysts/:code/proof/:ref"><AnalystProof/></Route>
+  </Router></QueryClientProvider>);
+  expect(await screen.findByText("لا يمكنك فتح هذا الإثبات من هذا الحساب. قد لا يكون متاحًا أو لا تملك صلاحية عرضه.")).toBeTruthy();
+  expect(screen.queryByText(/PRIVATE-CACHED-ASSET|PRIVATE-UPSTREAM-DETAIL/)).toBeNull();
+  expect(screen.queryByRole("button",{name:"إعادة القراءة"})).toBeNull();
+});

@@ -46,3 +46,13 @@ export function readAnalystScope(search: string) {
 export function analystScopeLink(path: string, market: AnalystMarket, days: AnalystDays, hash = "") {
   return withWorkspaceQuery(path, "", hash, { market, days: String(days) });
 }
+
+
+// Reuse the one proof route; accepts only trusted-shape coordinates, no return URL.
+export function analystProofHref(code: unknown, ref: unknown, market: unknown, days?: AnalystDays) {
+  if (typeof code !== "string" || !/^[A-Z0-9-]{1,40}$/.test(code)
+    || typeof ref !== "string" || !/^REC-[A-Z0-9-]{1,36}$/.test(ref)
+    || (market !== "Spot" && market !== "Futures")) return null;
+  const path = `${workspacePaths.analysts}/${encodeURIComponent(code)}/proof/${encodeURIComponent(ref)}`;
+  return days === undefined ? withWorkspaceQuery(path, "", "", {market}) : analystScopeLink(path, market, days);
+}

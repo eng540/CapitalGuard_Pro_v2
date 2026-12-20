@@ -1330,9 +1330,13 @@ def _private_dossier_response(body: dict):
     return JSONResponse({"ok": True, **body}, headers={"Cache-Control": "private, no-store"})
 
 
+_DOSSIER_CODE = re.compile(r"[A-Z0-9-]{1,40}")
+_DOSSIER_REF = re.compile(r"REC-[A-Z0-9-]{1,36}")
+
+
 def _dossier_code(raw: str) -> str:
     code = raw.strip().upper()
-    if not re.fullmatch(r"[A-Z0-9-]{1,40}", code):
+    if not _DOSSIER_CODE.fullmatch(code):
         raise HTTPException(status_code=404, detail="NOT_FOUND")
     return code
 
@@ -1349,7 +1353,7 @@ async def _read_authorized_dossier(request, actor_telegram_id, codes, market, da
         raise HTTPException(status_code=422, detail="DUPLICATE_ANALYST")
     scope = DossierScope.current(market, days)
     if ref is not None:
-        if not re.fullmatch(r"REC-[A-Z0-9-]{1,36}", ref):
+        if not _DOSSIER_REF.fullmatch(ref):
             raise HTTPException(status_code=404, detail="NOT_FOUND")
         # A record proof is durable rather than disappearing when a comparison window rolls.
         scope = DossierScope(market, datetime(1970, 1, 1, tzinfo=timezone.utc), scope.until, None)
@@ -1511,6 +1515,13 @@ def get_public_signal_discovery(request: Request, asset: Optional[str] = None, w
                    else AnalystDiscoveryService._pnl_pct(recommendation))
             if min_pnl_pct is not None and (pnl is None or float(pnl) < min_pnl_pct):
                 continue
+            # Approved discovery already proves an exact sent publication. This
+            # coordinate is not membership; opening the existing proof must
+            # still check the requesting viewer and exact post again.
+            proof_market = None
+            if (approved_scope_only and _DOSSIER_CODE.fullmatch(analyst.analyst_code or "")
+                    and _DOSSIER_REF.fullmatch(recommendation.public_ref or "")):
+                proof_market = {"spot": "Spot", "futures": "Futures"}.get(str(recommendation.market).lower())
             items.append({
                 "public_ref": recommendation.public_ref,
                 "analyst_code": analyst.analyst_code,
@@ -1521,6 +1532,7 @@ def get_public_signal_discovery(request: Request, asset: Optional[str] = None, w
                 "pnl_pct": float(pnl) if pnl is not None else None,
                 "created_at": recommendation.created_at.isoformat() if recommendation.created_at else None,
                 "closed_at": recommendation.closed_at.isoformat() if recommendation.closed_at else None,
+                **({"proof_market": proof_market} if proof_market else {}),
             })
         result = {"ok": True, "as_of": datetime.utcnow().isoformat() + "Z", "window_days": window_days, "items": items}
         if approved_scope_only:
