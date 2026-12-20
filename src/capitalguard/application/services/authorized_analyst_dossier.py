@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -16,6 +17,7 @@ from capitalguard.infrastructure.db.models import AnalystProfile, PublicationDel
 
 MAX_ROWS = 1_000
 MAX_CHANNELS = 16
+DOSSIER_PROOF_REF = re.compile(r"REC-[A-Z0-9-]{1,36}")
 
 
 class DossierUnavailable(Exception):
@@ -185,7 +187,8 @@ def _display_rows(records, details, proof_ids):
     return result
 
 
-def read_authorized(session, actor_telegram_id, codes, scope, *, channels, published_only=False, ref=None):
+def read_authorized(session, actor_telegram_id, codes, scope, *, channels, published_only=False, ref=None,
+                    comparison_context=False, explain_code=None):
     actor = _actor(session, actor_telegram_id)  # recheck after member lookup
     subjects = _direct_subjects(session, actor.id, codes)
     reports = []
@@ -196,7 +199,8 @@ def read_authorized(session, actor_telegram_id, codes, scope, *, channels, publi
         if ref is not None and len(records) != 1:
             raise DossierUnavailable('PROOF_NOT_FOUND')
         details: list[Any] = []
-        summary = summarize_records(records, scope=declared_scope, result_rows=None if published_only else details)
+        summary = summarize_records(records, scope=declared_scope,
+                                    result_rows=details if not published_only or comparison_context else None)
         measured = summary['outcome']['measurable']
         excluded = {k: n for k, n in summary['inputs']['breakdown'].items() if n and k not in
                     {'closed_targets', 'closed_stop', 'closed_manual'}}
@@ -214,5 +218,17 @@ def read_authorized(session, actor_telegram_id, codes, scope, *, channels, publi
                 proof_ids = set(session.scalars(_actual_publication().with_only_columns(
                     PublicationDelivery.recommendation_id).where(PublicationDelivery.recommendation_id.in_(proof_ids))))
             report['recommendations'] = _display_rows(records, details, proof_ids)
+        if comparison_context and published_only:
+            eligible = next(((rec, result) for rec, result in reversed(list(zip(records, details, strict=True)))
+                             if result[1] is not None and rec.status.value == 'CLOSED'
+                             and DOSSIER_PROOF_REF.fullmatch(rec.public_ref or '')), None)
+            report['evidence_available'] = eligible is not None
+            # Keep the exact ordered population and measurement inputs local to Core.
+            report['_comparison_population'] = [(rec.id, rec.public_ref, rec.asset, rec.side, rec.status.value,
+                                                  _date(rec.created_at), _date(rec.closed_at), result)
+                                                 for rec, result in zip(records, details, strict=True)]
+            if explain_code == report['analyst']['code']:
+                report['_comparison_evidence'] = (_display_rows([eligible[0]], [eligible[1]], {eligible[0].id})[0]
+                                                   if eligible else None)
         reports.append(report)
     return reports

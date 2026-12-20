@@ -343,3 +343,55 @@ describe("restricted proof refusal issued at every request", () => {
     expect(upstream.mock.calls[0][1]).toMatchObject({cache:"no-store"});
   });
 });
+
+describe("authorized published analyst comparison evidence", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const through = "2026-12-20T10:00:00.123456+00:00", from = "2026-12-13T10:00:00.123456+00:00";
+  const codes = ["AN-SECOND", "AN-FIRST", "AN-THIRD"];
+  const token = "a".repeat(64), revision = "b".repeat(64);
+  const input = {accountId:101,market:"Spot" as const,days:7 as const,codes,explanation:{code:codes[0],through,token}};
+  const row = {ref:"REC-EXACT-ROW",proof_link:true,asset:"BTCUSDT",side:"LONG",state:"CLOSED",lifecycle_bucket:"closed_manual",
+    created_at:"2026-12-15T00:00:00Z",closed_at:through,remaining_pct:null,result_pct:"1.25",basis:"WEIGHTED_EXITS",unavailable_reason:null};
+  const response = {ok:true,comparison_frame:token,comparison_revision:revision,comparison_evidence:{code:codes[0],row},
+    reports:codes.map((code,i) => ({analyst:{code,name:code},scope:{audience:"AUTHORIZED_PUBLISHED",market:"Spot",days:7,created_from_utc:from,created_through_utc:through},evidence_available:i===0}))};
+  const caller = () => {
+    const ctx = coreContext();
+    return appRouter.createCaller({...ctx,user:{...ctx.user!,openId:"telegram:123456",role:"analyst"},
+      res:{...ctx.res,setHeader:vi.fn()} as unknown as TrpcContext["res"]});
+  };
+  it("proxies the selected frame without a supplied row reference and derives the Core identity from the session", async () => {
+    const upstream = vi.fn(async (_url:string,_init?:RequestInit) => Response.json(response));
+    vi.stubGlobal("fetch",upstream);
+    await expect(caller().capitalguard.compareAnalysts(input)).resolves.toEqual({...response,authorization:input});
+    const [url,init] = upstream.mock.calls[0];
+    const parsed = new URL(url);
+    expect(parsed.pathname).toBe("/api/webapp/read-models/analyst-comparison");
+    expect(Object.fromEntries(parsed.searchParams)).toEqual({actor_telegram_id:"123456",codes:codes.join(","), market:"Spot", days:"7",
+      include_evidence:"true", explain_code:codes[0],frame_through:through,frame_token:token});
+    expect(init).toMatchObject({cache:"no-store",headers:{Authorization:"Bearer private-service-key"}});
+    expect(init?.method).toBeUndefined();
+  });
+  it("refuses stale and unselected identities before the Core read", async () => {
+    const upstream = vi.fn(); vi.stubGlobal("fetch",upstream);
+    await expect(caller().capitalguard.compareAnalysts({...input,accountId:102})).rejects.toMatchObject({code:"FORBIDDEN",message:TELEGRAM_LAUNCH_REQUIRED});
+    await expect(caller().capitalguard.compareAnalysts({...input,explanation:{...input.explanation,code:"AN-OTHER"}})).rejects.toMatchObject({code:"NOT_FOUND"});
+    expect(upstream).not.toHaveBeenCalled();
+  });
+  it.each([403,404,409,503])("returns a localized refusal with no record or upstream text on Core %s", async status => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({detail:status === 409 ? "COMPARISON_FRAME_CHANGED" : "REC-PRIVATE-UPSTREAM",ref:"REC-PRIVATE-UPSTREAM"},{status})));
+    const failure = await caller().capitalguard.compareAnalysts(input).then(() => null,error => error);
+    expect(failure).toMatchObject({code:status === 409 ? "CONFLICT" : status === 503 ? "SERVICE_UNAVAILABLE" : "NOT_FOUND"});
+    expect(failure.message).toMatch(/[\u0600-\u06ff]/);
+    expect(JSON.stringify(failure)).not.toContain("REC-PRIVATE-UPSTREAM");
+  });
+  it.each([
+    {...response,comparison_frame:"e".repeat(64)},
+    {...response,comparison_evidence:{code:codes[1],row}},
+    {...response,comparison_evidence:{code:codes[0],row:{...row,created_at:"2025-12-20T10:00:00Z"}}},
+    {...response,comparison_evidence:{code:codes[0],row:{...row,state:"ACTIVE"}}},
+    {...response,reports:response.reports.map(report => ({...report,scope:{...report.scope,audience:"OWN_AUTHORIZED"}}))},
+  ])("rejects inconsistent Core evidence or audience instead of displaying it", async invalid => {
+    vi.stubGlobal("fetch",vi.fn(async () => Response.json(invalid)));
+    await expect(caller().capitalguard.compareAnalysts(input)).rejects.toMatchObject({code:"SERVICE_UNAVAILABLE",message:"تعذرت إعادة التحقق من دليل المقارنة."});
+  });
+});

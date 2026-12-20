@@ -19,7 +19,7 @@ import { getWebUserCount } from "./db";
 import { adminProcedure, analystProcedure, ownUserTradeProcedure, protectedProcedure, router, traderProcedure } from "./_core/trpc";
 import {   coreCancelPendingUserTrade, coreCloseUserTrade, coreConfirmAnalystRecommendation, coreCreateHistoricalIntake, coreReadHistoricalIntakeOutcome, coreReadUserTradeCommandOutcome, coreCorrectHistoricalItem, coreGetAnalystAssets, coreGetAnalystDashboard, coreGetApprovedSignalDiscovery, coreGetSignalDiscovery, coreListHistoricalIntake, coreGetHistoricalIntakeReport, coreGetAnalystPublicationChannels, coreGetAnalystRecommendationPublication, coreGetAnalysts, coreGetHistoricalIntake, coreGetHistoricalTrustQuality, coreGetHistoricalTrustReadiness, coreGetOperationsFeed, coreGetPrice, coreGetR5Readiness, coreGetSignal, coreGetTraderHistorical, coreGetTraderReadModel, coreGetTraderRecommendationDetail, coreGetTraderRecommendationPaperProof, coreGetTraderRecommendations, coreIngestHistoricalEvidence, coreListOwnerReviewBatches, coreMoveUserTradeStopToBreakeven, corePartialCloseUserTrade, corePreviewAnalystRecommendation, corePreviewHistoricalBatchReview, coreReplayHistoricalSignalFromBinance, coreReplayReviewedBatchFromBinance, coreRetryHistoricalReplay, coreReviewHistoricalBatch, coreUpdatePendingUserTradeEntry, probeCoreHealth } from "./core-adapter";
 import { coreReadPrivateLedgerSummary, coreReadChannelFollowing, coreSetChannelFollowing, coreAssignAnalyst, coreReadRecommendationAttempt, coreReadWorkspaceRole, HISTORICAL_INTAKE_KEY_REQUIRED } from "./core-adapter";
-import { coreGetAnalystDossier, coreCompareAnalysts, coreGetAnalystProof } from "./core-adapter";
+import { coreGetAnalystDossier, coreCompareAnalysts, coreGetAnalystProof, comparisonExplanation } from "./core-adapter";
 
 const riskInput = z.object({
   capital: z.number().positive(),
@@ -89,6 +89,7 @@ const analystAccountId = z.number().int().positive();
 const analystDays = z.union([z.literal(7), z.literal(30), z.literal(90), z.literal(365)]);
 const analystComparisonInput = z.strictObject({
   codes: z.array(analystCode).min(2).max(3), market: analystMarket, days: analystDays, accountId: analystAccountId,
+  explanation: comparisonExplanation.optional(),
 }).refine(value => new Set(value.codes).size === value.codes.length, { path: ["codes"], message: "Analyst codes must be unique" });
 
 /**
@@ -242,8 +243,20 @@ export const capitalguardRouter = router({
   compareAnalysts: protectedProcedure.input(analystComparisonInput).query(async ({ input, ctx }) => {
     if (input.accountId !== ctx.user.id) throw new TRPCError({ code: "FORBIDDEN", message: TELEGRAM_LAUNCH_REQUIRED });
     ctx.res.setHeader("Cache-Control", "private, no-store");
-    const result = await coreCompareAnalysts(telegramIdFromWebSession(ctx.user.openId), input.codes, input.market, input.days);
-    return { ...result, authorization: input };
+    if (input.explanation && !input.codes.includes(input.explanation.code)) {
+      throw new TRPCError({ code:"NOT_FOUND", message:ANALYST_PROOF_NOT_ACCESSIBLE });
+    }
+    const actor = telegramIdFromWebSession(ctx.user.openId);
+    try {
+      const result = await coreCompareAnalysts(actor, input.codes, input.market, input.days, undefined, undefined, input.explanation);
+      return { ...result, authorization: input };
+    } catch (error) {
+      if (!input.explanation) throw error;
+      const {status, code} = (error ?? {}) as CoreCommandError;
+      if (status === 409 && code === "COMPARISON_FRAME_CHANGED") throw new TRPCError({ code:"CONFLICT", message:"تغيّرت القراءة المأذونة. لم نعرض دليلاً من إطار المقارنة السابق." });
+      if (status === 403 || status === 404) throw new TRPCError({ code:"NOT_FOUND", message:ANALYST_PROOF_NOT_ACCESSIBLE });
+      throw new TRPCError({ code:"SERVICE_UNAVAILABLE", message:"تعذرت إعادة التحقق من دليل المقارنة." });
+    }
   }),
   historicalBatches: analystProcedure.query(({ ctx }) => coreGetTraderHistorical(telegramIdFromWebSession(ctx.user.openId))),
   historicalWallet: analystProcedure.query(({ ctx }) => coreGetTraderHistorical(telegramIdFromWebSession(ctx.user.openId))),
