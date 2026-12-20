@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { telegramIdFromWebSession } from "./capitalguard";
 import { HISTORICAL_INTAKE_KEY_REQUIRED } from "./core-adapter";
+import { TELEGRAM_LAUNCH_REQUIRED } from "../shared/telegram-launch";
 import { appRouter } from "./routers";
 import type { TrpcContext } from "./_core/context";
 
@@ -196,5 +197,29 @@ describe("W4 request-time Web-only authority", () => {
     await expect(caller.capitalguard.admin.overview()).rejects.toMatchObject({ code: "FORBIDDEN" });
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(String(fetch.mock.calls[0])).toContain("/identity/workspace-role");
+  });
+});
+
+
+describe("Arabic refusal for an outdated analyst viewing scope", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each(["dossier", "proof", "comparison"] as const)("keeps a stale %s scope closed and explains the refusal in Arabic", async view => {
+    const upstream = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", upstream);
+    const ctx = coreContext();
+    const caller = appRouter.createCaller({ ...ctx,
+      user: { ...ctx.user!, openId: "telegram:123456", role: "analyst" },
+    });
+    const previousView = { accountId: 102, market: "Spot" as const };
+    const result = view === "dossier"
+      ? caller.capitalguard.analystDossier({ ...previousView, code: "AN-FIXTURE", days: 30 })
+      : view === "proof"
+        ? caller.capitalguard.analystProof({ ...previousView, code: "AN-FIXTURE", ref: "REC-FIXTURE" })
+        : caller.capitalguard.compareAnalysts({ ...previousView, codes: ["AN-FIXTURE", "AN-SECOND"], days: 30 });
+    const rejection = await result.then(() => null, error => error);
+    expect(rejection).toMatchObject({ code: "FORBIDDEN" });
+    expect(upstream).not.toHaveBeenCalled();
+    expect(rejection).toMatchObject({ message: TELEGRAM_LAUNCH_REQUIRED });
   });
 });

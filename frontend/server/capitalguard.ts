@@ -177,13 +177,13 @@ export const capitalguardRouter = router({
     return coreGetAnalysts(telegramIdFromWebSession(ctx.user.openId));
   }),
   analystDossier: protectedProcedure.input(z.strictObject({ code: analystCode, market: analystMarket, days: analystDays, accountId: analystAccountId })).query(async ({ input, ctx }) => {
-    if (input.accountId !== ctx.user.id) throw new TRPCError({code: "FORBIDDEN"});
+    if (input.accountId !== ctx.user.id) throw new TRPCError({ code: "FORBIDDEN", message: TELEGRAM_LAUNCH_REQUIRED });
     ctx.res.setHeader("Cache-Control", "private, no-store");
     const result = await coreGetAnalystDossier(telegramIdFromWebSession(ctx.user.openId), input.code, input.market, input.days);
     return { ...result, authorization: input };
   }),
   analystProof: protectedProcedure.input(z.strictObject({ code: analystCode, market: analystMarket, ref: z.string().regex(/^REC-[A-Z0-9-]{1,36}$/), accountId: analystAccountId })).query(async ({ input, ctx }) => {
-    if (input.accountId !== ctx.user.id) throw new TRPCError({code: "FORBIDDEN"});
+    if (input.accountId !== ctx.user.id) throw new TRPCError({ code: "FORBIDDEN", message: TELEGRAM_LAUNCH_REQUIRED });
     ctx.res.setHeader("Cache-Control", "private, no-store");
     const result = await coreGetAnalystProof(telegramIdFromWebSession(ctx.user.openId), input.code, input.market, input.ref);
     return { ...result, authorization: input };
@@ -194,7 +194,7 @@ export const capitalguardRouter = router({
     return coreGetApprovedSignalDiscovery(input);
   }),
   compareAnalysts: protectedProcedure.input(analystComparisonInput).query(async ({ input, ctx }) => {
-    if (input.accountId !== ctx.user.id) throw new TRPCError({code: "FORBIDDEN"});
+    if (input.accountId !== ctx.user.id) throw new TRPCError({ code: "FORBIDDEN", message: TELEGRAM_LAUNCH_REQUIRED });
     ctx.res.setHeader("Cache-Control", "private, no-store");
     const result = await coreCompareAnalysts(telegramIdFromWebSession(ctx.user.openId), input.codes, input.market, input.days);
     return { ...result, authorization: input };
