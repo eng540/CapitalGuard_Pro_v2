@@ -224,6 +224,7 @@ class AlertService:
         # يُنشأ ديناميكياً عند أول تيك لكل رمز
         self._symbol_queues: Dict[str, asyncio.Queue] = {}
         self._symbol_workers: Dict[str, asyncio.Task] = {}
+        self._stopping = False
 
         # ── Thread Safety ─────────────────────────────────────────────────
         self._sync_lock = threading.RLock()
@@ -619,6 +620,7 @@ class AlertService:
         if self._bg_thread and self._bg_thread.is_alive():
             log.warning("AlertService already running.")
             return
+        self._stopping = False
 
         def _bg_runner():
             try:
@@ -846,7 +848,12 @@ class AlertService:
                 # ── توجيه للـ Symbol Worker ────────────────────────────
                 try:
                     if is_replay:
-                        horizon = self._replay_snapshot_map().get(key)
+                        snapshot = self._replay_snapshot_map()
+                        horizon = snapshot.get(key)
+                        scope = self._scope_of_key(key)
+                        canonical = scope if ":" in scope else f"{scope}:Futures"
+                        if horizon is None and canonical in snapshot:
+                            horizon = frozenset()  # another key within this known cycle
                         # None is out-of-band, whereas an empty set is a proven
                         # in-cycle horizon containing no eligible trigger IDs.
                         if horizon is not None and not isinstance(horizon, frozenset):
@@ -911,11 +918,7 @@ class AlertService:
                 scope = self._scope_of_key(key)
                 if scope in self._degraded_symbols and scope not in self._pending_resync_completion:
                     self._worker_degraded.add(key)
-                task = asyncio.ensure_future(self._symbol_worker(key, q))
-                self._symbol_workers[key] = task
-                with self._diag_lock:
-                    self._workers_started += 1
-                log.debug("AlertService: created worker for %s", key)
+                self._start_symbol_worker(key, q)
 
             q = self._symbol_queues[key]
             if isinstance(q, _SymbolQueue) and q.trailing_check_in_progress and q.full():
@@ -960,6 +963,27 @@ class AlertService:
     # ─────────────────────────────────────────────────────────────────────────
     # Tier 2 — Per-Symbol Worker
     # ─────────────────────────────────────────────────────────────────────────
+
+    def _start_symbol_worker(self, key: str, queue: asyncio.Queue) -> None:
+        task = asyncio.create_task(self._symbol_worker(key, queue), name=f"alert-worker:{key}")
+        self._symbol_workers[key] = task
+        task.add_done_callback(lambda finished: self._symbol_worker_finished(key, queue, finished))
+        with self._diag_lock:
+            self._workers_started += 1
+
+    def _symbol_worker_finished(self, key: str, queue: asyncio.Queue, task: asyncio.Task) -> None:
+        if self._stopping or self._symbol_workers.get(key) is not task:
+            return  # shutdown or ordinary, already unregistered retirement
+        scope = self._scope_of_key(key)
+        if task.cancelled():
+            if not queue.empty() or key in self._pending_resync_completion.get(scope, ()):
+                # Cancellation before the next dequeue is safe. A replacement owns
+                # the SAME FIFO and can acknowledge only the latest completion.
+                self._start_symbol_worker(key, queue)
+        else:
+            # An interrupted in-flight observation is not proof of recovery.
+            # A newer routed boundary cannot turn the failed task into a safe ack.
+            self._on_critical_task_done(task)
 
     def _replay_snapshot_map(self) -> Dict[str, frozenset]:
         """Router-owned horizons for open cycles, on the streamer if attached."""
@@ -1209,6 +1233,7 @@ class AlertService:
         while True:
             replaying = bool(cold)
             handoff = check_live = False
+            waiting_without_fence = False
             try:
                 pause = queue.trailing_db_pause if isinstance(queue, _SymbolQueue) else None
                 if pause is not None:
@@ -1229,7 +1254,9 @@ class AlertService:
                     payload, pending_live = pending_live, None
                     check_live = fence is not None
                 else:
+                    waiting_without_fence = fence is None
                     payload = await queue.get()
+                    waiting_without_fence = False
                     point = TrailingPoint.from_payload(payload, key)
                     is_first_live = not isinstance(payload, dict) or not (payload.get('control') or payload.get('replay'))
                     if fence is not None and not (isinstance(payload, dict) and payload.get('control')):
@@ -1553,6 +1580,11 @@ class AlertService:
                     pending_live = None
             except asyncio.CancelledError:
                 log.debug("AlertService: worker cancelled for %s", key)
+                scope = self._scope_of_key(key)
+                if not self._stopping and key in self._pending_resync_completion.get(scope, ()):
+                    if waiting_without_fence:
+                        raise  # no observation removed and no local proof state to recover
+                    raise RuntimeError("RESYNC_WORKER_OBSERVATION_UNSETTLED") from None
                 break
             except Exception as _e:
                 log.error("AlertService: unexpected error in worker for %s (%s)", key, type(_e).__name__)
@@ -2555,6 +2587,7 @@ class AlertService:
         return None
 
     def stop(self) -> None:
+        self._stopping = True
         try:
             if self.streamer and hasattr(self.streamer, "stop"):
                 self.streamer.stop()

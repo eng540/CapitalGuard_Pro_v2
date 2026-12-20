@@ -476,21 +476,21 @@ async def test_queued_replay_cycles_keep_their_own_horizon_until_worker_catches_
         await asyncio.gather(*workers, return_exceptions=True)
 
 
-@pytest.mark.parametrize("market", ["Futures", "Spot"])
-async def test_open_resync_freezes_an_empty_horizon_for_a_key_loaded_later(monkeypatch, caplog, market):
+@pytest.mark.parametrize(("market", "market_key"), [("Futures", "Futures"), ("Spot", "Spot"), ("Futures", "")])
+async def test_open_resync_freezes_an_empty_horizon_for_a_key_loaded_later(monkeypatch, caplog, market, market_key):
     monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
     svc = _svc()
-    key = f"BTCUSDT:{market}"
-    tick = {"symbol": "BTCUSDT", "market": market, "low": 99, "high": 99, "close": 99}
+    key = f"BTCUSDT:{market_key}"
+    tick = {"symbol": "BTCUSDT", "market": market_key, "low": 99, "high": 99, "close": 99}
     replay = {**tick, "replay": True, "venue_ts": 100, "agg_id": 11}
     try:
-        await _run_router(svc, [{**tick, "control": "resync_start", "gap_started_mono": 10}], key=key)
+        await _run_router(svc, [{**tick, "market": market, "control": "resync_start", "gap_started_mono": 10}], key=key)
         svc.active_triggers[key] = [dict(_trig(), market=market)]
         svc._trigger_loaded[("recommendation", 1)] = (1, "fixture", 20)
         await _run_router(svc, [replay], key=key)
         assert not svc.core_eval_calls
         assert not any("without a horizon entry" in r.message for r in caplog.records)
-        await _run_router(svc, [{**tick, "control": "resync_done"}, dict(replay, agg_id=12)], key=key)
+        await _run_router(svc, [{**tick, "market": market, "control": "resync_done"}, dict(replay, agg_id=12)], key=key)
         assert len(svc.core_eval_calls) == 1
         assert sum("without a horizon entry" in r.message for r in caplog.records) == 1
         assert svc.degraded_symbols() == []
@@ -540,6 +540,80 @@ async def test_worker_with_no_remaining_triggers_drains_queued_resync_ack(monkey
         for worker in workers:
             worker.cancel()
         await asyncio.gather(*workers, return_exceptions=True)
+
+
+async def test_cancelled_waiting_worker_transfers_queued_resync_ack_to_new_worker(monkeypatch):
+    from capitalguard.application.services import alert_service as alerts
+
+    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
+    svc = _svc()
+    key = "BTCUSDT:Futures"
+    svc.active_triggers[key] = [_trig()]
+    waiting = asyncio.Event()
+    original_get = alerts._SymbolQueue.get
+
+    async def first_get(q):
+        if not waiting.is_set():
+            waiting.set()
+            await asyncio.Future()  # safely cancel before the queue pops a payload
+        return await original_get(q)
+
+    monkeypatch.setattr(alerts._SymbolQueue, "get", first_get)
+    live = {"symbol": "BTCUSDT", "market": "Futures", "low": 99, "high": 99, "close": 99}
+    try:
+        await _run_router(svc, [live], drain_workers=False)
+        await asyncio.wait_for(waiting.wait(), 2)
+        queue = svc._symbol_queues[key]
+        retired = svc._symbol_workers[key]
+        await _run_router(svc, [{**live, "control": "resync_start"},
+                                {**live, "control": "resync_done"},
+                                {**live, "control": "resync_start"},
+                                {**live, "replay": True, "venue_ts": 100, "agg_id": 42},
+                                {**live, "control": "resync_done"}], drain_workers=False)
+        states = []
+        svc._evaluate_core_triggers.side_effect = lambda *args, **kwargs: states.append(svc.degraded_symbols()) or []
+        assert svc.degraded_symbols() == ["BTCUSDT"]
+        retired.cancel()
+        await asyncio.gather(retired, return_exceptions=True)
+        assert svc._symbol_workers[key] is not retired
+        assert svc._symbol_queues[key] is queue
+        await asyncio.wait_for(queue.join(), 2)
+        assert states == [["BTCUSDT"], ["BTCUSDT"]]  # only the latest ack may clear
+        assert svc.degraded_symbols() == []
+        assert not svc._pending_resync_completion
+    finally:
+        workers = list(svc._symbol_workers.values())
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+
+
+async def test_cancelled_inflight_worker_does_not_ack_or_repeat_uncertain_evaluation(monkeypatch):
+    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
+    svc = _svc()
+    key = "BTCUSDT:Futures"
+    svc.active_triggers[key] = [_trig()]
+    started = asyncio.Event()
+    critical = []
+    monkeypatch.setattr(svc, "_on_critical_task_done", lambda task: critical.append(task.exception()))
+
+    async def evaluate(*args, **kwargs):
+        started.set()
+        await asyncio.Future()  # evaluation started; its durable outcome is unproven
+
+    svc._evaluate_core_triggers.side_effect = evaluate
+    live = {"symbol": "BTCUSDT", "market": "Futures", "low": 99, "high": 99, "close": 99}
+    await _run_router(svc, [live], drain_workers=False)
+    await asyncio.wait_for(started.wait(), 2)
+    await _run_router(svc, [{**live, "control": "resync_start"}, {**live, "control": "resync_done"}], drain_workers=False)
+    worker = svc._symbol_workers[key]
+    worker.cancel()
+    await asyncio.gather(worker, return_exceptions=True)
+    assert [str(exc) for exc in critical] == ["RESYNC_WORKER_OBSERVATION_UNSETTLED"]
+    assert svc._symbol_workers[key] is worker
+    assert svc._evaluate_core_triggers.await_count == 1
+    assert svc.degraded_symbols() == ["BTCUSDT"]
+    assert svc._pending_resync_completion["BTCUSDT"] == {key}
 
 
 async def test_replay_evaluates_current_index_entries_for_horizon_ids(monkeypatch):

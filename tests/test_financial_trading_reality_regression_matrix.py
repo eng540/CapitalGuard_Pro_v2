@@ -110,11 +110,9 @@ def test_c09_partial_lifecycle_milestone_is_not_execution_fill():
 
 
 def test_c05_symbol_queue_saturation_is_visible_not_silent():
-    service = AlertService.__new__(AlertService)
+    service = AlertService(None, None, None, None)
     service._symbol_queues = {"BTCUSDT:Futures": asyncio.Queue(maxsize=1)}
-    service._symbol_workers = {}
     service._workers_lock = asyncio.Lock()
-    service._degraded_symbols = set()
     service._symbol_queues["BTCUSDT:Futures"].put_nowait({"symbol": "BTCUSDT"})
 
     async def run():
@@ -125,3 +123,4 @@ def test_c05_symbol_queue_saturation_is_visible_not_silent():
         return False
 
     assert asyncio.run(run()) is True
+    assert service.degraded_symbols() == ["BTCUSDT"]
