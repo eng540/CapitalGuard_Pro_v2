@@ -195,16 +195,17 @@ def blockers(record: Any, raw_text: Optional[str] = None) -> list:
     return unique
 
 
-def stated_market(raw_text: Optional[str]) -> Optional[str]:
-    """SPOT or FUTURES only when the message names exactly one of them; otherwise None (the policy default applies)."""
+def market_statement(raw_text: Optional[str]) -> Optional[str]:
+    """Report explicit market words only; two named markets stay a conflict."""
     text = raw_text or ""
-    spot = re.search(r"(?<![A-Za-z])spot(?![A-Za-z])|سبوت|فوري", text, re.IGNORECASE)
-    fut = re.search(r"(?<![A-Za-z])(?:futures?|perp(?:etual)?s?)(?![A-Za-z])|فيوتشر|عقود\s*آجلة", text, re.IGNORECASE)
-    if spot and not fut:
-        return "SPOT"
-    if fut and not spot:
-        return "FUTURES"
-    return None
+    spot = re.search(r"(?<![\w])(?:spot|سبوت|(?:السوق\s+)?الفوري|فوري)(?![\w])", text, re.IGNORECASE)
+    fut = re.search(r"\b(?:futures?|perp(?:etual)?s?)\b|(?<=[A-Z0-9])_PERP\b|فيوتشر|(?<![\w])(?:ال)?عقود\s*(?:ال)?آجلة(?![\w])", text, re.IGNORECASE)
+    return "BOTH" if spot and fut else "SPOT" if spot else "FUTURES" if fut else None
+
+
+def stated_market(raw_text: Optional[str]) -> Optional[str]:
+    statement = market_statement(raw_text)
+    return statement if statement != "BOTH" else None
 
 
 def _plain(value: Any) -> Optional[str]:

@@ -60,7 +60,7 @@ async def test_baseline_flattening_and_distinct_label_boundaries(db_session):
         replay_result={'replay_status':'BLOCKED','reason':'SEMANTIC_REVIEW_REQUIRED'})
     assert 'الدخول: أوامر متعددة' in card.text and 'الدخول: <code>8.1' not in card.text
     assert 'وقف الخسارة: إغلاق شمعة 1H تحت 7.2' in card.text
-    assert 'حقول ناقصة: سعر الوقف' in card.text and 'حقول تحتاج تصحيحًا:' in card.text
+    assert 'حقول ناقصة: سعر الوقف' not in card.text and 'حقول تحتاج تصحيحًا:' in card.text
     assert 'المحاكاة التاريخية مؤجلة' in card.text and 'نتيجة المحاكاة أدناه مؤقتة' not in card.text
 
 

@@ -11,6 +11,7 @@ from capitalguard.application.services.stop_close_evidence import (
 )
 
 _NUMBER = r"(?:\d{1,12}(?:\.\d{1,18})?)"
+_PRICE = rf"(?:{_NUMBER}|[0-9]{{1,3}}(?:,[0-9]{{3}}){{1,3}}(?:\.[0-9]{{1,18}})?)"
 _LEG = re.compile(
     rf"^\s*(?:entry|الدخول|دخول)\s*(?P<leg>[1-9][0-9]?)\s*[-:.–]\s*\$?"
     rf"(?P<price>{_NUMBER})(?:\s+(?P<cmp>CMP))?\s*"
@@ -21,8 +22,8 @@ _TARGET_SHARE = re.compile(rf"(?<![\w.+-])({_NUMBER})\s*%\s*(?:each\b|per\s+targ
 _TARGET_PREFIX = r"[ \t]*(?:TP|target|الهدف)[ \t]*([1-9][0-9]?)(?![0-9])"
 _TARGET_INDEX = re.compile(r"^" + _TARGET_PREFIX + r"(?=[ \t:.–-]|$)", re.IGNORECASE)
 _TARGET_ROW = re.compile(
-    rf"^{_TARGET_PREFIX}(?:[ \t]*[:.–-][ \t]*|[ \t]+)\$?({_NUMBER})"
-    rf"(?:[ \t]*(?:\(({_NUMBER})[ \t]*%\)|({_NUMBER})[ \t]*%))?[ \t]*$", re.IGNORECASE,
+    rf"^{_TARGET_PREFIX}(?:[ \t]*[:.–-][ \t]*|[ \t]+)\$?({_PRICE})"
+    rf"(?:[ \t]*(?:\(({_NUMBER})[ \t]*%\)|(?:·[ \t]*الحصة[ \t]*:[ \t]*)?({_NUMBER})[ \t]*%))?[ \t]*$", re.IGNORECASE,
 )
 _COMPACT_TARGETS = re.compile(
     rf"^[ \t]*(?:🎯[ \t]*)?(?:targets|أهداف|الأهداف)[ \t]*[:–-][ \t]*"
@@ -44,7 +45,7 @@ _ABOVE = re.compile(r"\b(?:above|over)\b|فوق|أعلى|أكثر", re.IGNORECAS
 _THRESHOLD = re.compile(rf"(?:\b(?:below|under|above|over)\b|تحت|أقل من|فوق|أعلى من)\s+\$?({_NUMBER})(?![\d.])", re.IGNORECASE)
 
 
-def _verified_target_shares(text: str, reading: dict) -> tuple[bool, str | None]:
+def _verified_target_shares(text: str, reading: dict) -> tuple[bool, str | None, str | None]:
     """Review check: each source row must bind one index/price/share to the same carried target.
 
     This does not parse a new executable target or reorder the AI record. Missing markers, mixed forms,
@@ -54,42 +55,46 @@ def _verified_target_shares(text: str, reading: dict) -> tuple[bool, str | None]
     each = _TARGET_SHARE.findall(text)
     each_claim = each[0] if len(each) == 1 else None
     if not each and not any("%" in line for line in lines):
-        return True, None
+        return True, None, None
     if len(each) > 1:
-        return False, None
+        return False, None, None
     matches = [_TARGET_ROW.fullmatch(line) for line in lines]
     if any(match is None for match in matches):
-        return False, each_claim
+        return False, each_claim, None
     rows = [match.groups() for match in matches]
     compact = [m for line in text.splitlines() if (m := _COMPACT_TARGETS.fullmatch(line))]
     if compact:
         if rows or len(compact) != 1 or not each_claim or _TARGET_SHARE.fullmatch(compact[0][2]) is None:
-            return False, each_claim
+            return False, each_claim, None
         # Compare this literal list in written order; we do not emit synthetic TP indexes or sort the source.
         rows = [(str(index), value, None, None)
                 for index, value in enumerate(re.split(r"[ \t]+[–-][ \t]+", compact[0][1]), 1)]
     targets = reading.get("targets") or []
     if not rows or len(rows) != len(targets):
-        return False, each_claim
+        return False, each_claim, None
+    # Report the written sum even if the reader withheld an invalid allocation.
+    source_weights = [Decimal(row[2] or row[3] or each_claim) for row in rows if row[2] or row[3] or each_claim]
+    if len(source_weights) == len(rows) and sum(source_weights) != 100:
+        return False, each_claim, format(sum(source_weights).normalize(), "f")
     prices, weights = set(), []
     try:
         for index, (row, target) in enumerate(zip(rows, targets), 1):
             marker, raw_price, bracket_pct, bare_pct = row
             raw_pct = bracket_pct or bare_pct
             if int(marker) != index or bool(raw_pct) == bool(each_claim):
-                return False, each_claim
-            source_price = Decimal(raw_price)
+                return False, each_claim, None
+            source_price = Decimal(raw_price.replace(",", ""))
             source_pct = Decimal(raw_pct or each_claim)
             if (source_price in prices or source_price <= 0 or not 0 < source_pct <= 100
                     or not isinstance(target, dict) or target.get("pct_observed") is not True
                     or Decimal(str(target.get("price"))) != source_price
                     or Decimal(str(target.get("close_percent"))) != source_pct):
-                return False, each_claim
+                return False, each_claim, None
             prices.add(source_price)
             weights.append(source_pct)
     except (ValueError, InvalidOperation, TypeError):
-        return False, each_claim
-    return sum(weights) == 100, each_claim
+        return False, each_claim, None
+    return sum(weights) == 100, each_claim, None
 
 
 def single_full_target_share_is_stated(text: str, targets: list) -> bool:
@@ -104,7 +109,7 @@ def single_full_target_share_is_stated(text: str, targets: list) -> bool:
     rows = [line for line in text.splitlines() if _TARGET_INDEX.match(line)]
     if len(rows) != 1 or "%" not in rows[0]:
         return False
-    verified, _ = _verified_target_shares(text, {"targets": [{**targets[0], "pct_observed": True}]})
+    verified, _, _ = _verified_target_shares(text, {"targets": [{**targets[0], "pct_observed": True}]})
     return verified
 
 
@@ -149,11 +154,12 @@ def source_review(record: dict, raw_text: str) -> dict:
         if (len(frames) != 1 or len(levels) > 1 or model_frame not in frames or (up and down) or differs
                 or (up and direction != "SHORT") or (down and direction != "LONG")):
             issues.append(("STOP_CLOSE_UNRESOLVED", "stop_close"))
-    weights_verified, each_claim = _verified_target_shares(text, reading)
+    weights_verified, each_claim, share_total = _verified_target_shares(text, reading)
     if not weights_verified:
         issues.append(("SHARES_NOT_CARRIED", "targets"))
     info = {"issues": issues, "entry_legs": entries if len(seen_indices) > 1 else [],
-            "stop_close_frames": sorted(frames), "stop_close_predicate": predicate, "target_share_each": each_claim}
+            "stop_close_frames": sorted(frames), "stop_close_predicate": predicate, "target_share_each": each_claim,
+            **({"invalid_target_share_total": share_total} if share_total is not None else {})}
     # Display only: this is a label in the source, not the AI field or a market decision.
     leverage = [m[1] for line in text.splitlines() if (m := _LEVERAGE_CLAUSE.fullmatch(line))]
     if len(leverage) == 1 and 1 <= int(leverage[0]) <= 125:

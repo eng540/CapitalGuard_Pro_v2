@@ -84,7 +84,7 @@ def _dec(value: Any) -> Optional[Decimal]:
     return d if d.is_finite() and d > 0 else None
 
 
-def _hydrate(raw: Any) -> Optional[dict[str, Any]]:
+def _hydrate(raw: Any, *, retain_missing_stop: bool = False) -> Optional[dict[str, Any]]:
     if not isinstance(raw, dict):
         return None
     asset = raw.get("asset")
@@ -108,7 +108,9 @@ def _hydrate(raw: Any) -> Optional[dict[str, Any]]:
         if not math.isfinite(pct):  # NaN/inf close_percent would crash or fool the consistency arithmetic
             return None
         targets.append({"price": price, "close_percent": pct})
-    if not (isinstance(asset, str) and asset.strip()) or side not in {"LONG", "SHORT"} or (entry is None and not market_pending) or stop is None or not targets:
+    missing_stop_allowed = retain_missing_stop and entry is not None and raw.get("stop_loss") in (None, "")
+    if (not isinstance(asset, str) or not asset.strip() or side not in {"LONG", "SHORT"}
+            or (entry is None and not market_pending) or (stop is None and not missing_stop_allowed) or not targets):
         return None
     asset = asset.strip().upper().replace("/", "").replace("-", "").replace(" ", "")
     if asset.endswith((".P", ".PERP")):
@@ -299,7 +301,7 @@ async def route_text_ai_first(
     ai_call: Optional[Callable[[str], Awaitable[dict]]],
     consistency: FinancialConsistencyService | None = None,
     deadline_seconds: float = AI_TOTAL_DEADLINE_SECONDS,
-    *, historical_study: bool = False,
+    *, historical_study: bool = False, retain_missing_stop: bool = False,
 ) -> RoutingDecision:
     """AI-primary routing for historical-intake TEXT, the only reading path (owner direction 2026-11-30: AI first
     for understanding, deterministic engines validate; owner orders 2026-12-02 / 50594998 and 2026-12-05: the local
@@ -363,17 +365,18 @@ async def route_text_ai_first(
             # Anything that is not an explicit "no signal" answer (known or unknown code, or no code) is an AI failure.
             return failed("AI_" + (code.upper() if code and code.replace("_", "").isalnum() and len(code) <= 40 else "UNKNOWN_ERROR"))
         return RoutingDecision(NON_SIGNAL, False, "UNPARSED", local.parser_path, {}, "AI_NO_SIGNAL")
-    hydrated = _hydrate(reply.get("data"))
+    hydrated = _hydrate(reply.get("data"), retain_missing_stop=retain_missing_stop)
     if hydrated is not None:
         hydrated = _apply_unit_fix(text, hydrated)
     if hydrated is None:
         return failed("AI_UNUSABLE_DATA")
     market_pending = hydrated.get("entry") is None  # MARKET/ZONE with no number: consistency runs after the handler fills the candle price
-    report = None if market_pending else _consistency_report(consistency, hydrated)
+    stop_missing = hydrated.get("stop_loss") is None
+    report = None if market_pending or stop_missing else _consistency_report(consistency, hydrated)
     _unusable = {"SIDE_INVALID", "ENTRY_INVALID", "STOP_INVALID", "TARGETS_INVALID"}
-    if not market_pending and (report is None or (not report.is_consistent and _unusable & set(report.errors))):
+    if not market_pending and not stop_missing and (report is None or (not report.is_consistent and _unusable & set(report.errors))):
         return failed("AI_INCONSISTENT_DATA")   # a value that is not a number at all stays unread (D28b)
-    _logic_flags = [] if (market_pending or report is None or report.is_consistent) else list(report.errors)
+    _logic_flags = [] if (market_pending or stop_missing or report is None or report.is_consistent) else list(report.errors)
     _kind = str(hydrated.get("message_kind") or "").strip().upper()
     _chart_basis = hydrated.get("values_basis") == "CHART"
     if _kind in {"ANALYSIS", "TEST", "SHOWCASE"} and not (_kind == "ANALYSIS" and _chart_basis):
@@ -391,8 +394,10 @@ async def route_text_ai_first(
         # the model's reading. It travels named; the simulator's own sanity rule decides whether a result exists.
         record["review_flags"] = sorted(set(list(record.get("review_flags") or []) + _logic_flags))
         record["needs_review"] = True
-    record["financial_consistency"] = {"is_consistent": not market_pending and not _logic_flags, "errors": ["MARKET_ENTRY_PENDING"] if market_pending else _logic_flags, "warnings": [] if market_pending else list(report.warnings)}
-    return RoutingDecision(AI_PARSED, True, "PARSED", "ai_service", record)
+    pending_errors = ["STOP_MISSING"] if stop_missing else ["MARKET_ENTRY_PENDING"] if market_pending else _logic_flags
+    record["financial_consistency"] = {"is_consistent": not pending_errors, "errors": pending_errors,
+                                       "warnings": list(report.warnings) if report else []}
+    return RoutingDecision(AI_PARSED, True, "PARTIAL" if stop_missing else "PARSED", "ai_service", record)
 
 
 def make_http_ai_call(url: str, user_id: int, timeout: float = 20.0, ai_only: bool = False, *, historical_study: bool = False,
@@ -512,7 +517,7 @@ MIN_REREAD_SECONDS = 8.0
 
 
 async def route_text_ai_first_verified(local, text, ai_call, consistency=None, deadline_seconds: float = AI_TOTAL_DEADLINE_SECONDS * 1.6,
-                                       *, historical_study: bool = False):
+                                       *, historical_study: bool = False, retain_missing_stop: bool = False):
     """Ask the AI, then check the reading against the post: every decimal price written in the post must be carried by
     the record. A reading that left one out is asked again (up to READ_ATTEMPTS); the fullest reading is kept. Returns
     (decision, unread) where `unread` lists the numbers still not carried (empty when the reading is complete).
@@ -528,7 +533,8 @@ async def route_text_ai_first_verified(local, text, ai_call, consistency=None, d
         if attempt_no and remaining < MIN_REREAD_SECONDS:
             break  # one shared overall deadline: no new attempt without time to finish it
         decision = await route_text_ai_first(local, text, ai_call, consistency=consistency, deadline_seconds=max(remaining, 1.0),
-                                             **({"historical_study": True} if historical_study else {}))
+                                             **({"historical_study": True} if historical_study else {}),
+                                             **({"retain_missing_stop": True} if retain_missing_stop else {}))
         if decision.outcome != AI_PARSED:
             if best is None or best.outcome != AI_PARSED:
                 best, best_unread = decision, []
@@ -536,8 +542,10 @@ async def route_text_ai_first_verified(local, text, ai_call, consistency=None, d
                 continue  # the model answered but left a required field empty (stop, targets): ask again
             break  # failure or no-signal: the retry queue and the sweeper own the next attempt
         unread = unread_numbers(text, decision.data)
-        if best is None or best.outcome != AI_PARSED or len(unread) < len(best_unread):
+        if (best is None or best.outcome != AI_PARSED
+                or (decision.data.get("stop_loss") is not None, -len(unread)) >
+                   (best.data.get("stop_loss") is not None, -len(best_unread))):
             best, best_unread = decision, unread
-        if not unread:
+        if not unread and decision.data.get("stop_loss") is not None:
             break
     return best, list(best_unread or [])

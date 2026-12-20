@@ -965,7 +965,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                     internal_status=single_status,
                     substatus=(single_status if semantic_review else single_data.get("semantic_status")),
                     provenance={key: review_projection.get(key) for key in
-                                ("missing_fields", "conflicting_fields", "structured_review")},
+                                ("missing_fields", "conflicting_fields", "structured_review", "market_resolution", "field_evidence")},
                     financial_outcome=single_data.get("financial_outcome"),
                     replay_result=replay_result,
                     allowed_actions=allowed_actions,
@@ -1496,7 +1496,8 @@ async def direct_historical_forward_handler(
                     # Context for the existing historical reader, not a change to its verdict or a source grant.
                     reading_context["direct_historical_text"] = True
                 _call, _model_info = make_ai_first_call(make_http_ai_call(ai_url, db_user.id, ai_only=True, **reading_context))
-                decision, _unread = await route_text_ai_first_verified(NO_LOCAL, forwarded_input.raw_text, _call, **_study)
+                decision, _unread = await route_text_ai_first_verified(
+                    NO_LOCAL, forwarded_input.raw_text, _call, retain_missing_stop=bool(reading_context.get("direct_historical_text")), **_study)
                 diagnostic.read("text", decision.outcome, decision.failure_class)
                 _market_entry = None
                 _d = decision.data if isinstance(decision.data, dict) else {}

@@ -355,12 +355,8 @@ class HistoricalSemanticMaterializationService:
         image_market = str((image_payload or {}).get("market") or "").strip().upper()
         image = "SPOT" if image_market == "SPOT" else (
             "FUTURES" if image_market in ("FUTURES", "FUTURE", "PERP", "PERPETUAL", "USDM", "USD-M") else None)
-        text = (raw_text or "").upper()
-        futures_word = bool(re.search(r"\bFUTURES\b|\b(?:PERP|PERPS|PERPETUAL)\b|(?<=[A-Z0-9])_PERP\b", text))
-        spot_word = bool(re.search(r"\bSPOT\b", text))
-        # a caption that names both markets disagrees with itself: BOTH is a conflict, never settled by order of checks
-        caption = "BOTH" if (futures_word and spot_word) else ("FUTURES" if futures_word else ("SPOT" if spot_word else None))
-        return image, caption
+        from capitalguard.application.services.historical_ai_first_adapter import market_statement
+        return image, market_statement(raw_text)
 
     @classmethod
     def _market_value(
@@ -594,6 +590,12 @@ class HistoricalSemanticMaterializationService:
             receipt = session.get(HistoricalForwardReceipt, revision.receipt_id)
             routing = ((getattr(receipt, "metadata_json", None) or {}).get("ai_routing") or {})
             if routing.get("mode") == "AI_FIRST":
+                reading = routing.get("final_reading") or {}
+                if reading and reading.get("stop_loss") in (None, ""):
+                    # The historical reader's partial value is the one shown and cannot be backfilled by candidate rows.
+                    projection = {**projection, "status": "INCOMPLETE",
+                                  "canonical": {**projection["canonical"], "stop_loss": None},
+                                  "missing_fields": list(dict.fromkeys([*projection["missing_fields"], "stop_loss"]))}
                 review = source_review(routing, revision.raw_text or "")
                 if review["issues"]:
                     status = "CONFLICT" if projection.get("conflicting_fields") else "AMBIGUOUS"
