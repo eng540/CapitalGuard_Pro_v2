@@ -706,6 +706,22 @@ describe("UserTrade close surface", () => {
     for (const action of [mutate,cancelMutate,partialMutate,breakevenMutate,entryUpdateMutate]) expect(action).not.toHaveBeenCalled();
   });
 
+  it("passes the exact trade's optional recorded outcome to the existing chart without taking any action", () => {
+    const item = {...activeItem, status:"CLOSED", open_size_percent:0, recorded_result:{
+      closed:{value:"-1.2300",basis:"WEIGHTED_EXITS",coverage:"WEIGHTED_COMPLETE",reason:null},
+      partial_exit:null, target_exits:[],
+    }};
+    detailState = {...detailState,data:{item}};
+    render(<Recommendations/>);
+    fireEvent.click(screen.getByText("فتح التحليل"));
+    const sheet = within(screen.getByRole("region", {name:"تفاصيل الصفقة والمتابعة"}));
+    const result = within(sheet.getByRole("region", {name:"أساس النتيجة"}));
+    expect(result.getByText("-1.2300%")).toBeTruthy();
+    expect(result.getByText(/خروجات موزونة/)).toBeTruthy();
+    expect(result.getByText("الحجم المتبقي").nextElementSibling?.textContent).toBe("0%");
+    for (const action of [mutate,cancelMutate,partialMutate,breakevenMutate,entryUpdateMutate]) expect(action).not.toHaveBeenCalled();
+  });
+
   it("never attaches a hit to levels replaced later, or imports result fields or chart-only events", () => {
     const time = "2026-12-19T02:35:20Z";
     const item = {...activeItem, status:"CLOSED", open_size_percent:0,

@@ -36,19 +36,30 @@ def _page(session, query, model):
     return candidates[:ARCHIVE_LIMIT], len(candidates) > ARCHIVE_LIMIT
 
 
-def _row(record, *, value, basis, reason, personal):
+def _stored_fields(*, value, basis, reason):
     if value is not None and (not isinstance(value, Decimal) or not value.is_finite()):
         raise ArchiveUnavailable("Unusable measured value")
-    ref = _public_ref(record.public_ref)
     coverage = ("NO_RESULT" if value is None else "WEIGHTED_COMPLETE" if basis == "WEIGHTED_EXITS"
                 else "EXITS_INCOMPLETE" if basis == "EXITS_INCOMPLETE" else
                 "LAST_EXIT_ONLY" if basis == "LEGACY_LAST_EXIT" else "UNCONFIRMED")
+    return {"value": format(value, "f") if value is not None else None,
+            "basis": basis, "coverage": coverage, "reason": reason}
+
+
+def personal_stored_closed_result(record):
+    value = record.pnl_percentage if record.activated_at is not None else None
+    basis = record.pnl_basis or ("LEGACY_LAST_EXIT" if value is not None else None)
+    reason = None if value is not None else "NOT_ACTIVATED" if record.activated_at is None else "NO_RECORDED_RESULT"
+    return _stored_fields(value=value, basis=basis, reason=reason)
+
+
+def _row(record, *, result, personal):
+    ref = _public_ref(record.public_ref)
     return {
         "public_ref": ref,
         "detail_ref": ref if personal else None,
         "asset": record.asset, "market": record.market,
-        "closed_at": _utc(record.closed_at), "value": format(value, "f") if value is not None else None,
-        "basis": basis, "coverage": coverage, "reason": reason,
+        "closed_at": _utc(record.closed_at), **result,
     }
 
 
@@ -70,12 +81,7 @@ def _personal(session, actor):
     )
     if measured.get("error"):
         raise ArchiveUnavailable("Personal measurement unavailable")
-    rows = []
-    for row in records:
-        value = row.pnl_percentage if row.activated_at is not None else None
-        basis = row.pnl_basis or ("LEGACY_LAST_EXIT" if value is not None else None)
-        reason = None if value is not None else "NOT_ACTIVATED" if row.activated_at is None else "NO_RECORDED_RESULT"
-        rows.append(_row(row, value=value, basis=basis, reason=reason, personal=True))
+    rows = [_row(row, result=personal_stored_closed_result(row), personal=True) for row in records]
     return _scope("PERSONAL_CLOSED_TRADES", rows, more=more, denominator=measured["total_trades"], basis_mix={
         "WEIGHTED_EXITS": int(measured["weighted_trades"]),
         "LEGACY_LAST_EXIT": int(measured["legacy_trades"]),
@@ -89,7 +95,7 @@ def _analyst(session, actor):
                           .options(selectinload(Recommendation.events)), Recommendation)
     results: list = []
     measured = summarize_records(records, scope=scope, result_rows=results)["outcome"]["measurable"]
-    rows = [_row(row, value=value, basis=basis, reason=reason, personal=False)
+    rows = [_row(row, result=_stored_fields(value=value, basis=basis, reason=reason), personal=False)
             for row, (_, value, basis, reason) in zip(records, results, strict=True)]
     return _scope("OWN_ANALYST_CLOSED_RECOMMENDATIONS", rows, more=more, denominator=measured["count"],
                   basis_mix=measured["basis_mix"])

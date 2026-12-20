@@ -203,7 +203,7 @@ export default function Recommendations() {
       <RecommendationChart key={item.public_ref} asset={item.asset} market={item.market}
         plan={chart ?? recordedChartPlan({ ...item, timeline: timeline ?? [] })} allowMarket={chart !== null}
         trade={{ stateLabel: traderStatusLabel(item.status), remainingLabel: tradeRemainingLabel(item),
-          protectionLabel: protectionLabel(item.protection), source: sourceDisplay(item), timeline }} />
+          protectionLabel: protectionLabel(item.protection), source: sourceDisplay(item), timeline, recordedResult: item.recorded_result }} />
       <TradeManagement item={item} stateLabel={traderStatusLabel(item.status)} readTime={formatReadTime(detail.as_of)} pending={managementPending}
         refreshing={detailQuery.isFetching} review={matchingReview} reviewStateLabel={matchingReview ? traderStatusLabel(matchingReview.record.status) : ""}
         headingRef={managementHeading} notice={matchingNotice} changed={changed} retry={canRetry} partialPercent={partialClosePercent} entry={pendingEntryValue}
