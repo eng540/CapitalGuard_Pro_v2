@@ -55,6 +55,9 @@ def _receipt(response, *, action, public_ref):
 
 def read_user_trade_command_outcome(session, *, actor_id: int, actor_telegram_id: int, trade,
                                     action: TradeCommandAction, idempotency_key: str, review_value: Decimal | None = None):
+    # Fail closed even for a non-HTTP caller bypassing Pydantic validation.
+    if (action in ('partial', 'entry')) != (review_value is not None):
+        return _result(action, 'CONFLICT')
     row = session.scalar(select(WebCommandAudit).where(
         WebCommandAudit.idempotency_key == idempotency_key,
         WebCommandAudit.actor_user_id == actor_id,

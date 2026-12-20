@@ -29,9 +29,11 @@ def _trade(session, user, ref):
     return trade
 
 
-def _outcome(session, monkeypatch, *, ref, action='partial', key=KEY, actor=ACTOR, route_actor=None):
+def _outcome(session, monkeypatch, *, ref, action='partial', key=KEY, actor=ACTOR, route_actor=None, value=None):
     monkeypatch.setattr(webapp, 'independent_read_session', lambda: nullcontext(session))
-    body = webapp.UserTradeOutcomeRequest(actor_telegram_id=actor, public_ref=ref, action=action, idempotency_key=key)
+    if value is None and action in ("partial", "entry"):
+        value = Decimal(25 if action == "partial" else 101)
+    body = webapp.UserTradeOutcomeRequest(actor_telegram_id=actor, public_ref=ref, action=action, idempotency_key=key, review_value=value)
     response = unwrap(webapp.read_owned_user_trade_command_outcome)(route_actor or actor, body, _request())
     assert response.headers['cache-control'] == 'private, no-store'
     return json.loads(response.body)
@@ -97,8 +99,12 @@ def test_receipt_projection_includes_only_saved_command_specific_values(db_sessi
     mine, _ = accounts
     trade = _trade(db_session, mine, 'TR-RECEIPT')
     cancellation = {'close_price': None, 'pnl_percentage': None} if action == 'cancel' else {}
+    payload = {'public_ref': trade.public_ref}
+    if action == 'entry':
+        payload['entry'] = '101'
+    request_hash = WebCommandService._fingerprint(command, ACTOR, 'USER_TRADE', trade.id, payload)
     WebCommandService._record(db_session, idempotency_key=KEY, command_type=command,
-        actor_user_id=mine.id, target_type='USER_TRADE', target_id=trade.id, request_hash='f'*64,
+        actor_user_id=mine.id, target_type='USER_TRADE', target_id=trade.id, request_hash=request_hash,
         response={'ok': True, 'entity_type': 'USER_TRADE', 'public_ref': trade.public_ref, 'replayed': False,
             '_meta': {'private': 77}, 'entry_from_current_trade': 322, **cancellation, **safe})
     assert _outcome(db_session, monkeypatch, ref=trade.public_ref, action=action) == {
@@ -143,3 +149,58 @@ async def test_legacy_receipt_remains_replayable_and_readable(db_session, accoun
         'state':'CONFIRMED','action':'close','receipt':{'status':'CLOSED','close_price':110.0},
     }
     price.assert_not_awaited()
+
+
+@pytest.mark.parametrize('action', ['partial', 'entry'])
+def test_core_rejects_a_recovery_pointer_without_required_review_terms(action):
+    from pydantic import ValidationError
+    with pytest.raises(ValidationError):
+        webapp.UserTradeOutcomeRequest(actor_telegram_id=ACTOR, public_ref='TR-OWNED',
+            action=action, idempotency_key=KEY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('excluded', ['watch', 'plan'])
+async def test_ineligible_owned_row_cannot_create_a_web_management_intent(db_session, accounts, excluded):
+    from capitalguard.application.services.web_command_service import WebCommandError
+    mine, _ = accounts
+    trade = _trade(db_session, mine, 'TR-EXCLUDED')
+    if excluded == 'watch':
+        trade.tracking_kind = 'WATCH'
+    else:
+        trade.entry_plan_terms = {'fixture': 'withheld'}
+    db_session.flush()
+    prices = AsyncMock(return_value=110.0)
+    lifecycle = LifecycleService(None, notifier=None)
+    lifecycle._notify_trade_event = AsyncMock()
+    with pytest.raises(WebCommandError, match='not found'):
+        await WebCommandService().close_user_trade(db_session, actor_telegram_id=ACTOR, public_ref=trade.public_ref,
+            idempotency_key=KEY, lifecycle_service=lifecycle, price_service=SimpleNamespace(get_cached_price=prices))
+    assert db_session.scalar(select(func.count(WebCommandAudit.id))) == 0
+    prices.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('action', ['partial', 'entry'])
+async def test_subprecision_change_is_refused_before_any_effect(db_session, accounts, action):
+    from capitalguard.application.services.web_command_service import WebTradeAttemptRefused
+    mine, _ = accounts
+    trade = _trade(db_session, mine, 'TR-TINY-CHANGE')
+    if action == 'entry':
+        trade.status = UserTradeStatus.WATCHLIST
+    tid = trade.id
+    lifecycle = LifecycleService(None, notifier=None)
+    lifecycle._notify_trade_event = AsyncMock()
+    svc = WebCommandService()
+    common = dict(actor_telegram_id=ACTOR, public_ref=trade.public_ref, idempotency_key=KEY, lifecycle_service=lifecycle)
+    with pytest.raises(WebTradeAttemptRefused):
+        if action == 'partial':
+            await svc.partial_close_user_trade(db_session, close_percent=Decimal('0.004'),
+                price_service=SimpleNamespace(get_cached_price=AsyncMock(return_value=110.0)), **common)
+        else:
+            await svc.update_pending_user_trade_entry(db_session, entry=Decimal('100.000000004'), **common)
+    assert db_session.get(UserTrade, tid).entry == Decimal(100)
+    assert db_session.get(UserTrade, tid).open_size_percent == Decimal(100)
+    assert db_session.scalar(select(func.count(UserTradeEvent.id)).where(UserTradeEvent.user_trade_id == tid)) == 0
+    assert db_session.scalar(select(WebCommandAudit.status)) == 'REFUSED'
+    lifecycle._notify_trade_event.assert_not_awaited()

@@ -19,7 +19,7 @@ from urllib.parse import parse_qs
 
 from fastapi import APIRouter, Request, HTTPException, BackgroundTasks, Header, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import exists, func, select, text, tuple_
 from sqlalchemy.orm import selectinload
 
@@ -47,7 +47,7 @@ from capitalguard.application.services.authorized_analyst_dossier import _actual
 from capitalguard.application.services.summary_contract import _record_result, classify_record
 from capitalguard.infrastructure.db.models.channel_catalog import ChannelCatalog
 from capitalguard.infrastructure.db.plan_projection import (
-    is_scalar_recommendation_projection, scalar_recommendation_projection, scalar_user_trade_projection,
+    is_scalar_recommendation_projection, owned_personal_scalar_user_trade, scalar_recommendation_projection, scalar_user_trade_projection,
 )
 from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX, is_native_spot_paper_revision
 from capitalguard.application.services.channel_audit_scope import channel_audit_enabled
@@ -149,6 +149,12 @@ class UserTradeOutcomeRequest(BaseModel):
     action: TradeCommandAction
     review_value: Decimal | None = Field(default=None, gt=0)
     idempotency_key: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{15,127}$")
+
+    @model_validator(mode="after")
+    def require_applicable_review_value(self):
+        if (self.action in ("partial", "entry")) != (self.review_value is not None):
+            raise ValueError("Supply the exact review value only for partial close or pending entry")
+        return self
 
 
 class UserTradeCancelCommand(BaseModel):
@@ -492,14 +498,7 @@ def _serialize_trade_read_model(trade: UserTrade) -> dict[str, Any]:
 
 def _find_owned_user_trade_by_public_ref(session: Any, user_id: int, public_ref: str) -> UserTrade | None:
     """Resolve a trader-owned read model without exposing numeric-ID lookups."""
-    return session.execute(
-        select(UserTrade).where(
-            UserTrade.user_id == user_id,
-            UserTrade.public_ref == public_ref,
-            scalar_user_trade_projection(),
-            UserTrade.is_personal,  # M3: a tracked (WATCH) item is not a personal trade; 404 like the list, until a watch view exists
-        )
-    ).scalar_one_or_none()
+    return session.execute(owned_personal_scalar_user_trade(user_id, public_ref)).scalar_one_or_none()
 
 
 def _serialize_signal_health(value: Any) -> dict[str, Any]:

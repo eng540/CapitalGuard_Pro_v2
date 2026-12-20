@@ -106,10 +106,12 @@ function RecommendationsWorkspace({ accountId }: { accountId: number | undefined
       if (!Number.isFinite(value) || value <= 0 || value >= Number(remaining)) {
         reject(`أدخل نسبة موجبة أقل من المتبقي (${remaining}%). الإغلاق الكامل له إجراء منفصل.`); return;
       }
+      if (Number(value.toFixed(2)) !== value) { reject("استخدم منزلتين عشريتين على الأكثر لنسبة الإغلاق الجزئي."); return; }
     }
     if (action === "entry") {
       value = Number(pendingEntryValue);
       if (!Number.isFinite(value) || value <= 0) { reject("أدخل سعر دخول موجباً قبل طلب التعديل."); return; }
+      if (value >= 1e12 || Number(value.toFixed(8)) !== value) { reject("استخدم سعر دخول قابلًا للحفظ، بثماني منازل عشرية على الأكثر."); return; }
       if (recordedPrice(item.entry) === null) { reject("سعر الدخول المسجّل غير متاح. أعد قراءة السجل قبل طلب التعديل."); return; }
       if (value === item.entry) { reject("أدخل سعراً مختلفاً عن قيمة الدخول الحالية قبل طلب التعديل."); return; }
     }

@@ -32,9 +32,12 @@ def _lifecycle(trade):
     async def _ret(*_a, **_k):
         trade.close_price = Decimal("101")
         return trade
+    async def _partial(_actor, _id, percent, _price, _session, **_kw):
+        trade.open_size_percent -= percent
+        return trade
     return SimpleNamespace(activate_pending_user_trade_async=AsyncMock(side_effect=_ret),
                            close_user_trade_async=AsyncMock(side_effect=_ret),
-                           partial_close_user_trade_async=AsyncMock(side_effect=_ret))
+                           partial_close_user_trade_async=AsyncMock(side_effect=_partial))
 
 
 @pytest.mark.asyncio

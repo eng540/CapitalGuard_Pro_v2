@@ -76,6 +76,7 @@ STATUS_WRITES = {
     "application/services/frictionless_ingestion_service.py": 1,
     "application/services/historical_import_service.py": 1,
     "application/services/tradingview_intake.py": 1,  # Consumes one WebCommandAudit source draft, not a trade or recommendation.
+    "application/services/web_command_service.py": 1,  # One WebCommandAudit terminal write; no trade or recommendation status write.
     "application/services/historical_web_intake_service.py": 4,  # +1: WebCommandAudit completion; no trade write
     "application/services/historical_evidence_ingestion_service.py": 1,
     "application/services/publication_outbox_service.py": 4,

@@ -7,7 +7,7 @@ import json
 import math
 import re
 from datetime import datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -22,6 +22,7 @@ from capitalguard.application.services.operational_decision_service import Opera
 from capitalguard.config import settings
 from capitalguard.domain.entities import UserType
 from capitalguard.infrastructure.db.models import HistoricalForwardReceipt, HistoricalImportBatch, HistoricalSignal, HistoricalSignalEvidence, HistoricalSignalMaterialization, User, UserTrade, UserTradeStatusEnum, WebCommandAudit
+from capitalguard.infrastructure.db.plan_projection import owned_personal_scalar_user_trade
 from capitalguard.infrastructure.db.repository import UserRepository, user_trade_market
 
 
@@ -852,8 +853,8 @@ class WebCommandService:
         if not ref:
             raise WebCommandError("UserTrade public reference is required")
         actor_id = actor.id
-        owned = (UserTrade.user_id == actor_id, UserTrade.public_ref == ref)
-        trade_id = session.scalar(select(UserTrade.id).where(*owned))
+        owned = owned_personal_scalar_user_trade(actor_id, ref)
+        trade_id = session.scalar(owned.with_only_columns(UserTrade.id))
         if trade_id is None:
             raise WebCommandError("UserTrade was not found")
         fingerprint = self._fingerprint(command_type, actor_telegram_id, "USER_TRADE", trade_id, {"public_ref": ref, **payload})
@@ -898,8 +899,7 @@ class WebCommandService:
                 with session.begin_nested():
                     if not session.scalar(select(User.is_active).where(User.id == actor_id)):
                         raise WebCommandError("Active trader authorization required")
-                    trade = session.scalar(select(UserTrade).where(UserTrade.id == trade_id, *owned)
-                        .with_for_update().execution_options(populate_existing=True))
+                    trade = session.scalar(owned.where(UserTrade.id == trade_id).with_for_update().execution_options(populate_existing=True))
                     if trade is None:
                         raise WebCommandError("UserTrade was not found")
                     response = await apply(trade, after_commit, prepared)
@@ -924,6 +924,21 @@ class WebCommandService:
                 logger.warning("UserTrade post-commit dispatch failed (%s)", type(exc).__name__)
         return response
 
+    @staticmethod
+    def _owned_trade_stored_price(price):
+        value = Decimal(str(price))
+        if not value.is_finite() or not 0 < value < Decimal("1e12"):
+            raise WebCommandError("Price cannot be stored at the trade price precision")
+        stored = value.quantize(Decimal("0.00000001"), rounding=ROUND_HALF_UP)
+        if not 0 < stored < Decimal("1e12"):
+            raise WebCommandError("Price cannot be stored at the trade price precision")
+        return stored
+
+    @staticmethod
+    def _owned_trade_flush_receipt(session, trade, *fields):
+        session.flush()
+        session.refresh(trade, attribute_names=list(fields))
+
     async def close_user_trade(
         self,
         session: Session,
@@ -947,9 +962,10 @@ class WebCommandService:
             closed_trade = await lifecycle_service.close_user_trade_async(
                 str(actor_telegram_id),
                 trade.id,
-                Decimal(str(live_price)),
+                self._owned_trade_stored_price(live_price),
                 session, after_commit=after_commit,
             )
+            self._owned_trade_flush_receipt(session, closed_trade, "status", "close_price")
             response = {
                 "ok": True,
                 "entity_type": "USER_TRADE",
@@ -981,6 +997,9 @@ class WebCommandService:
             cancelled_trade = await lifecycle_service.cancel_pending_user_trade_async(
                 str(actor_telegram_id), trade.id, session, after_commit=after_commit,
             )
+            self._owned_trade_flush_receipt(session, cancelled_trade, "status", "close_price", "pnl_percentage")
+            if cancelled_trade.close_price is not None or cancelled_trade.pnl_percentage is not None:
+                raise RuntimeError("Pending cancellation did not store a no-fill result")
             response = {
                 "ok": True,
                 "entity_type": "USER_TRADE",
@@ -1020,24 +1039,32 @@ class WebCommandService:
             remaining_percent = Decimal(str(trade.open_size_percent))
             if requested_percent >= remaining_percent:
                 raise WebCommandError("Partial close percentage must be less than the remaining open size; use full close")
+            effective_percent = requested_percent.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            if not 0 < effective_percent < remaining_percent:
+                raise WebCommandError("Partial close does not change a storable portion below the remaining size")
             live_price = await price_service.get_cached_price(trade.asset, user_trade_market(trade), force_refresh=True, allow_coingecko=False)
             if not isinstance(live_price, (int, float)) or not math.isfinite(live_price) or live_price <= 0:
                 raise WebCommandError("Trusted market price is unavailable; UserTrade was not changed")
+            stored_price = self._owned_trade_stored_price(live_price)
             updated_trade = await lifecycle_service.partial_close_user_trade_async(
                 str(actor_telegram_id),
                 trade.id,
-                requested_percent,
-                Decimal(str(live_price)),
+                effective_percent,
+                stored_price,
                 session, after_commit=after_commit,
             )
+            self._owned_trade_flush_receipt(session, updated_trade, "status", "open_size_percent")
+            actual_percent = remaining_percent - updated_trade.open_size_percent
+            if actual_percent != effective_percent:
+                raise RuntimeError("Stored partial close does not match its event")
             response = {
                 "ok": True,
                 "entity_type": "USER_TRADE",
                 "public_ref": updated_trade.public_ref,
                 "status": getattr(updated_trade.status, "value", str(updated_trade.status)),
-                "closed_percent": float(requested_percent),
+                "closed_percent": float(actual_percent),
                 "remaining_open_size_percent": float(updated_trade.open_size_percent),
-                "partial_close_price": float(live_price),
+                "partial_close_price": float(stored_price),
                 "replayed": False,
             }
             return response
@@ -1059,10 +1086,8 @@ class WebCommandService:
             snapshot = getattr(lifecycle_service, "snapshot_breakeven_price_async", None)
             if snapshot is None:
                 return None
-            identity = getattr(lifecycle_service, "user_trade_be_identity", None)
-            owned = (UserTrade.user_id == actor_id, UserTrade.id == trade_id)
-            lookup = identity(session, *owned) if identity is not None else session.scalar(select(UserTrade.asset).where(*owned))
-            return await snapshot(lookup)
+            identity = lifecycle_service.user_trade_be_identity(session, UserTrade.user_id == actor_id, UserTrade.id == trade_id)
+            return await snapshot(identity)
 
         async def apply(trade, after_commit, be_snapshot):
             if trade.status == UserTradeStatusEnum.CLOSED:
@@ -1081,6 +1106,7 @@ class WebCommandService:
                 if str(exc) in _BE_GUARD_REFUSALS:
                     raise WebCommandError(str(exc)) from exc
                 raise
+            self._owned_trade_flush_receipt(session, updated_trade, "status", "stop_loss")
             response = {
                 "ok": True,
                 "entity_type": "USER_TRADE",
@@ -1111,9 +1137,16 @@ class WebCommandService:
                 raise WebCommandError("UserTrade entry must be a positive finite value")
             if trade.status not in (UserTradeStatusEnum.WATCHLIST, UserTradeStatusEnum.PENDING_ACTIVATION):
                 raise WebCommandError("Only a non-activated UserTrade entry can be amended")
+            previous_entry = trade.entry
+            stored_entry = self._owned_trade_stored_price(requested_entry)
+            if previous_entry == stored_entry:
+                raise WebCommandError("Pending entry does not change at the stored price precision")
             updated_trade = await lifecycle_service.update_pending_user_trade_entry_async(
-                str(actor_telegram_id), trade.id, requested_entry, session, after_commit=after_commit,
+                str(actor_telegram_id), trade.id, stored_entry, session, after_commit=after_commit,
             )
+            self._owned_trade_flush_receipt(session, updated_trade, "status", "entry")
+            if updated_trade.entry == previous_entry or updated_trade.entry != stored_entry:
+                raise RuntimeError("Stored pending entry does not match its event")
             response = {
                 "ok": True,
                 "entity_type": "USER_TRADE",

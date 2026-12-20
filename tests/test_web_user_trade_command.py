@@ -394,6 +394,7 @@ async def test_breakeven_web_price_snapshot_is_taken_before_the_row_lock_and_pas
         order.append(("snapshot", asset))
         return (asset, _D("105"))
     lifecycle.snapshot_breakeven_price_async = snapshot
+    lifecycle.user_trade_be_identity = lambda *_args: trade.asset
     real = Select.with_for_update
 
     def spy(self, *a, **k):

@@ -120,3 +120,103 @@ def test_committed_refusal_survives_new_session_and_changed_provider(factory, mo
     assert json.loads(read(ACTOR, pointer, _request()).body) == {'state':'REFUSED','action':'partial','receipt':None}
     price.assert_awaited_once()
     notified.assert_not_awaited()
+
+
+@pytest.mark.parametrize('action,method,status,review,receipt,event_type,event_fields', [
+    ('close','close_user_trade','ACTIVATED',None,{'status':'CLOSED','close_price':110.12345679},'MANUAL_CLOSE', {'price':'110.12345679'}),
+    ('partial','partial_close_user_trade','ACTIVATED',Decimal('24.995'),{'status':'ACTIVATED','closed_percent':25,'remaining_open_size_percent':75,'partial_close_price':110.12345679},
+        'MANUAL_PARTIAL_CLOSE', {'amount':25, 'remaining_open_size_percent':75, 'price':'110.12345679'}),
+    ('breakeven','move_user_trade_stop_to_breakeven','ACTIVATED',None,{'status':'ACTIVATED','stop_loss':100},'MANUAL_STOP_MOVED_TO_BREAKEVEN', {'new_stop_loss':'100'}),
+    ('entry','update_pending_user_trade_entry','PENDING_ACTIVATION',Decimal('101.000000005'),{'status':'PENDING_ACTIVATION','entry':101.00000001},
+        'MANUAL_PENDING_ENTRY_UPDATED',{'new_entry':'101.00000001'}),
+    ('cancel','cancel_pending_user_trade','PENDING_ACTIVATION',None,{'status':'CANCELLED'},'PENDING_CANCELLED', {'prior_status':'PENDING_ACTIVATION'}),
+])
+def test_each_real_lifecycle_stores_one_effect_event_and_exact_receipt_after_response_loss(
+    factory, monkeypatch, action, method, status, review, receipt, event_type, event_fields):
+    _, trade_id = _seed(factory, status=status)
+    life = LifecycleService(None, notifier=None)
+    # Only downstream quote and notification transports are doubled.
+    life._fetch_breakeven_price = AsyncMock(return_value=Decimal(110))
+    life._notify_trade_event = AsyncMock()
+    price = AsyncMock(return_value=110.123456785)
+    run = getattr(WebCommandService(), method)
+    args = dict(actor_telegram_id=ACTOR, public_ref=REF, idempotency_key=KEY, lifecycle_service=life)
+    if action in ('close', 'partial'):
+        args['price_service'] = SimpleNamespace(get_cached_price=price)
+    if action == 'partial':
+        args['close_percent'] = review
+    if action == 'entry':
+        args['entry'] = review
+
+    def snapshot():
+        with factory() as observer:
+            trade = observer.get(UserTrade, trade_id)
+            events = observer.scalars(select(UserTradeEvent).where(UserTradeEvent.user_trade_id == trade_id)).all()
+            row = observer.scalar(select(WebCommandAudit).where(WebCommandAudit.idempotency_key == KEY))
+            return (trade.entry, trade.stop_loss, trade.open_size_percent, trade.close_price, trade.status.value), events, row
+
+    initial, _, _ = snapshot()
+    with factory() as writing:
+        original_commit = writing.commit
+        commits = 0
+        def lose_response():
+            nonlocal commits
+            commits += 1
+            if commits == 1:
+                original_commit()
+                unchanged, none, reservation = snapshot()
+                assert unchanged == initial and not none and reservation.status == 'PENDING'
+                return
+            assert commits == 2
+            writing.flush()
+            unchanged, none, reservation = snapshot()
+            assert unchanged == initial and not none and reservation.status == 'PENDING'
+            original_commit()
+            raise SimulatedDisconnect('committed before response')
+        monkeypatch.setattr(writing, 'commit', lose_response)
+        with pytest.raises(SimulatedDisconnect, match='committed before response'):
+            asyncio.run(run(writing, **args))
+
+    final, events, result = snapshot()
+    assert final != initial and final[-1] == receipt['status']
+    for position, key in enumerate(('entry', 'stop_loss', 'remaining_open_size_percent', 'close_price')):
+        if key in receipt:
+            assert final[position] == Decimal(str(receipt[key]))
+    assert len(events) == 1 and events[0].event_type == event_type
+    for key, value in event_fields.items():
+        assert events[0].event_data[key] == value
+    assert result.status == 'COMPLETED'
+    monkeypatch.setattr(webapp.settings, 'API_KEY', 'fixture-key')
+    monkeypatch.setattr(webapp.settings, 'WEB_PERSONAL_READS_ENABLED', True)
+    monkeypatch.setattr(webapp, 'independent_read_session', factory)
+    pointer = webapp.UserTradeOutcomeRequest(actor_telegram_id=ACTOR, public_ref=REF,
+        action=action, idempotency_key=KEY, review_value=review)
+    read = unwrap(webapp.read_owned_user_trade_command_outcome)
+    assert json.loads(read(ACTOR, pointer, _request()).body) == {'state':'CONFIRMED','action':action,'receipt':receipt}
+    with factory() as again:
+        assert asyncio.run(run(again, **args)) == {k:v for k,v in result.response_json.items() if k != '_meta'}
+    assert len(snapshot()[1]) == 1
+    assert price.await_count == (1 if action in ('partial','close') else 0)
+    assert life._fetch_breakeven_price.await_count == (1 if action == 'breakeven' else 0)
+    life._notify_trade_event.assert_not_awaited()  # Simulated disconnect precedes dispatch.
+
+
+def test_execution_rechecks_row_eligibility_after_durable_reservation(factory, monkeypatch):
+    _, trade_id = _seed(factory)
+    run, args, prices, notices, snapshot = _command(factory, trade_id)
+    with factory() as writing:
+        original = writing.commit
+        phase = 0
+        def commit_and_change_eligibility():
+            nonlocal phase
+            phase += 1
+            original()
+            if phase == 1:
+                with factory.begin() as other:
+                    other.get(UserTrade, trade_id).tracking_kind = 'WATCH'
+        monkeypatch.setattr(writing, 'commit', commit_and_change_eligibility)
+        with pytest.raises(commands.WebTradeAttemptRefused):
+            asyncio.run(run(writing, **args))
+    assert snapshot() == ('REFUSED', Decimal(100), 0)
+    prices.assert_not_awaited()
+    notices.assert_not_awaited()

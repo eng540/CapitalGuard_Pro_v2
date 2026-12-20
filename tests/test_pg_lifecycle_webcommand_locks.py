@@ -112,59 +112,55 @@ def test_concurrent_sl_hit_events_apply_exactly_once(factory, monkeypatch):
 
 
 def test_concurrent_close_user_trade_same_idempotency_key_closes_once(factory):
+    from unittest.mock import AsyncMock
+    from capitalguard.application.services.lifecycle_service import LifecycleService
     from capitalguard.application.services.web_command_service import WebCommandService, WebTradeAttemptUnconfirmed
-    from capitalguard.infrastructure.db.models import UserTrade, UserTradeStatusEnum, WebCommandAudit
+    from capitalguard.infrastructure.db.models import UserTrade, UserTradeEvent, UserTradeStatusEnum, WebCommandAudit
 
     _, trade_id = _seed(factory)
-    calls = []
-    arrived = threading.Event()
-    lock = threading.Lock()
+    seen = threading.Event()
+    release = threading.Event()
+    notices = []
 
-    class Price:
-        async def get_cached_price(self, *a, **k):
-            with lock:
-                first = len(calls) == 0 and not arrived.is_set()
-            if first:
-                arrived.wait(1.5)
-            else:
-                arrived.set()
-            return 101.0
+    async def quote(*_args, **_kwargs):
+        seen.set()
+        assert release.wait(10), "duplicate did not reach Core"
+        return 101.0
 
-    class Lifecycle:
-        async def close_user_trade_async(self, user_id, tid, price, session, **_kw):
-            calls.append(tid)
-            t = session.get(UserTrade, tid)
-            t.status = UserTradeStatusEnum.CLOSED
-            t.close_price = price
-            session.flush()
-            return t
+    async def notify(*_args, **_kwargs):
+        notices.append(1)
 
+    life = LifecycleService(None, notifier=None)
+    life._notify_trade_event = AsyncMock(side_effect=notify)
+    price = SimpleNamespace(get_cached_price=AsyncMock(side_effect=quote))
     svc = WebCommandService()
+    results = []
 
-    async def go(_):
-        s = factory()
+    async def run():
+        with factory() as session:
+            return await svc.close_user_trade(session, actor_telegram_id=4242, public_ref="TRD-TESTLOCK0000000000000001",
+                idempotency_key="idem-key-0001", lifecycle_service=life, price_service=price)
+
+    def first():
         try:
-            out = await svc.close_user_trade(
-                s, actor_telegram_id=4242, public_ref="TRD-TESTLOCK0000000000000001",
-                idempotency_key="idem-key-0001", lifecycle_service=Lifecycle(), price_service=Price(),
-            )
-            s.commit()
-            return out
-        except Exception:
-            s.rollback()
-            raise
-        finally:
-            s.close()
+            results.append(asyncio.run(run()))
+        except Exception as exc:
+            results.append(exc)
 
-    results = _run_two(go)
-    assert len(calls) == 1, "lifecycle close executed more than once"
-    ok = [r for r in results if isinstance(r, dict)]
-    assert len(ok) >= 1 and len(results) == 2, results
-    assert all(isinstance(value, (dict, WebTradeAttemptUnconfirmed)) for value in results), results
-    assert asyncio.run(go(None)) == ok[0]  # terminal same-key retry is the original receipt
-    assert len(calls) == 1
-    s = factory()
+    worker = threading.Thread(target=first)
+    worker.start()
     try:
-        assert s.query(WebCommandAudit).filter_by(idempotency_key="idem-key-0001").count() == 1
+        assert seen.wait(10), results
+        with pytest.raises(WebTradeAttemptUnconfirmed):
+            asyncio.run(run())
     finally:
-        s.close()
+        release.set()
+        worker.join(10)
+    assert not worker.is_alive() and len(results) == 1 and isinstance(results[0], dict), results
+    assert asyncio.run(run()) == results[0]
+    price.get_cached_price.assert_awaited_once()
+    assert notices == [1]
+    with factory() as session:
+        assert session.get(UserTrade, trade_id).status == UserTradeStatusEnum.CLOSED
+        assert session.query(UserTradeEvent).filter_by(user_trade_id=trade_id, event_type="MANUAL_CLOSE").count() == 1
+        assert session.query(WebCommandAudit).filter_by(idempotency_key="idem-key-0001", status="COMPLETED").count() == 1

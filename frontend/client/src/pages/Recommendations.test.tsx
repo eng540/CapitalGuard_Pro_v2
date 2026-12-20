@@ -84,6 +84,22 @@ describe("UserTrade close surface", () => {
     detailState = { isLoading: false, isError: false, data: { as_of: "2026-08-22T12:00:00Z", schema_version: "2026-08-22.1", item: activeItem }, refetch: vi.fn() };
   });
 
+  it.each([
+    ["ACTIVATED", "نسبة الإغلاق الجزئي", "طلب إغلاق جزئي", "0.004", "استخدم منزلتين عشريتين على الأكثر لنسبة الإغلاق الجزئي."],
+    ["PENDING_ACTIVATION", "سعر الدخول الجديد", "طلب تعديل الدخول", "70000.000000004", "استخدم سعر دخول قابلًا للحفظ، بثماني منازل عشرية على الأكثر."],
+  ])("does not stage a review with unstorable precision in %s", (status, field, action, value, message) => {
+    detailState = {...detailState, data:{item:{...activeItem,status}}};
+    render(<Recommendations/>);
+    fireEvent.click(screen.getByText("فتح التحليل"));
+    fireEvent.change(screen.getByLabelText(field), {target:{value}});
+    fireEvent.click(screen.getByText(action));
+    expect(screen.getByText(message)).toBeTruthy();
+    expect(screen.queryByRole("region", {name:"مراجعة إجراء الإدارة"})).toBeNull();
+    expect(sessionStorage.length).toBe(0);
+    expect(partialMutate).not.toHaveBeenCalled();
+    expect(entryUpdateMutate).not.toHaveBeenCalled();
+  });
+
   it("does not submit or read a receipt when the page refreshes before confirmation", async () => {
     const first = render(<Recommendations/>);
     fireEvent.click(screen.getByText("فتح التحليل"));

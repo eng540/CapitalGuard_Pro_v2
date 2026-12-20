@@ -1,7 +1,7 @@
 """Generic scalar readers do not have entitlement to channel-specific PLAN evidence."""
 from typing import Any
 
-from sqlalchemy import Text, and_, cast, or_
+from sqlalchemy import Text, and_, cast, or_, select
 
 from capitalguard.infrastructure.db.models import Recommendation, UserTrade
 
@@ -44,3 +44,9 @@ def scalar_user_trade_projection():
     """Exclude both marked copies and damaged/unmarked links to a PLAN source."""
     return (_absent_terms(UserTrade.entry_plan_terms)
             & ~UserTrade.source_recommendation.has(~scalar_recommendation_projection()))
+
+
+def owned_personal_scalar_user_trade(user_id: int, public_ref: str):
+    """Shared eligible query for owned Web trade details, commands and receipts."""
+    return select(UserTrade).where(UserTrade.user_id == user_id, UserTrade.public_ref == public_ref,
+                                  UserTrade.is_personal, scalar_user_trade_projection())
