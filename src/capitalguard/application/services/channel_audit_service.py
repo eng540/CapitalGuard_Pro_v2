@@ -26,7 +26,7 @@ from .channel_audit_scope import (
 )
 from .historical_ai_routing import AI_PARSED, NO_LOCAL, PROVIDER_FAILURE, make_http_ai_call
 from .historical_ai_shadow import gate_ai_decision, live_record, make_ai_first_call, read_verified_historical_text
-from .historical_channel_classification import ANALYSIS_WITHOUT_NUMBERS, UPDATE, classify_message
+from .historical_channel_classification import ANALYSIS_WITHOUT_NUMBERS, REVIEW_REQUIRED, UPDATE, classify_message
 from .historical_target_observations import prove_stopped_relative_basis
 from .historical_target_study_contract import target_terms, validate_target_study_candidate
 from .historical_evidence_ingestion_service import HistoricalEvidenceIngestionService
@@ -336,16 +336,31 @@ async def _read_existing_extractor(raw_text, actor_id):
 # A public claim is a statement about something said to have happened, not a
 # recommendation or paper return. Keep this audited-feed wording narrow.
 _PUBLIC_PROFIT_CLAIM = re.compile(
-    r"^\s*(?:(?:#[A-Z0-9]{2,24}|[A-Z0-9]{2,15}USDT)\s+)*(?:عملات\s+)?(?:تم\s+تحقيق|حققنا)\s+(?:ال)?ربح[ًا]*(?!\w)",
-    re.I | re.M,
+    r"\A\s*(?:(?:#[A-Z0-9]{2,24}|[A-Z0-9]{2,15}USDT)\s+)*(?:عملات\s+)?(?:تم\s+تحقيق|حققنا)\s+(?:ال)?ربح[ًا]*(?!\w)",
+    re.I,
 )
+_PUBLIC_NON_STATEMENT = re.compile(r"[؟?]|(?<!\w)(?:إذا|اذا|إن|لو|لم|لن|ليس|ليست|هل)(?!\w)")
+_PUBLIC_WRITTEN_LEVEL = re.compile(
+    r"(?<!\w)(?:entr(?:y|ies)|sl|stop(?:[ \t]+loss)?|tp(?:[ \t]*[0-9]{1,2}(?=[ \t]*[:=：-]|[ \t]+\d))?"
+    r"|targets?|(?:ال)?دخول|(?:ال)?وقف(?:[ \t]+الخسارة)?|ستوب|(?:ال)?هدف|(?:ال)?[أا]هداف)"
+    r"(?:[ \t]*[:=：–-][ \t]*|[ \t]+)\$?\d", re.I,
+)
+
+
+def _public_profit_claim(text):
+    # Only an opening assertion (possibly after asset tags), not a match
+    # restarted on a later line after a condition or a question. Any written
+    # plan level leaves the post to the ordinary classifier and replay gate.
+    # These markers do not extract a price or give a recommendation authority.
+    return (_PUBLIC_PROFIT_CLAIM.match(text) is not None and not _PUBLIC_NON_STATEMENT.search(text)
+            and not _PUBLIC_WRITTEN_LEVEL.search(text))
 
 
 def _initial_item(receipt, *, now):
     meta = receipt.metadata_json or {}
     raw = receipt.raw_text or ""
     classification = classify_message(raw)
-    if _PUBLIC_PROFIT_CLAIM.search(raw):
+    if classification.get("kind") == REVIEW_REQUIRED and _public_profit_claim(raw):
         classification = {**classification, "kind": "SUCCESS_CLAIM", "claimed_target_index": None}
     kind = classification.get("kind")
     # Even when the post has to be excluded or withheld, preserve a recognized
@@ -478,7 +493,7 @@ def _apply_saved_claim_comparison(item, original, *, text, claim_at):
         else:
             item["claim_unresolved_reason"] = "ORIGINAL_REPLAY_NOT_VERIFIED"
         return
-    if _PUBLIC_PROFIT_CLAIM.search(text):
+    if _public_profit_claim(text):
         item["claim_unresolved_reason"] = "CLAIM_PROFIT_BASIS_NOT_PROVEN"
         return
     if original.get("state") != "FULL_REPLAY":
@@ -487,20 +502,23 @@ def _apply_saved_claim_comparison(item, original, *, text, claim_at):
     hits = sorted((r for r in original.get("replay_target_hits") or [] if r.get("index") and r.get("at")), key=lambda row: row["at"])
     activated_at = original.get("replay_activated_at")
     activated = datetime.fromisoformat(activated_at) if activated_at else None
-    # The replay emits only verified hits; the minute candle must already
-    # have closed by the time the public claim was published.
-    hit = next((r for r in hits if (r["index"] == claimed if claimed is not None
-               else activated is not None and activated <= datetime.fromisoformat(r["at"]))
-               and datetime.fromisoformat(r["at"]) + timedelta(minutes=1) <= claim_at), None)
+    # Both numbered and unnumbered claims require the same verified fill
+    # before the hit and a proof candle closed by the time of the claim.
+    observed_hits = [(r, datetime.fromisoformat(r["at"])) for r in hits
+                     if claimed is None or r["index"] == claimed]
+    prior_hits = [(r, at) for r, at in observed_hits if at + timedelta(minutes=1) <= claim_at]
+    hit = next((r for r, at in prior_hits if activated is not None and activated <= at), None)
     if hit is not None:
         item["claim_vs_replay"] = f"ORIGINAL_REPLAY_TP{hit['index']}_HIT"
         item["claim_target_hit_at"] = hit["at"]
     elif _claim_outside_replay_window(original, claim_at):
         item["claim_unresolved_reason"] = "ORIGINAL_REPLAY_OUTSIDE_CLAIM_WINDOW"
+    elif activated is None or activated > claim_at or prior_hits:
+        # If a relevant hit had already closed but none can be paired with an
+        # earlier verified fill, it cannot support either form of claim.
+        item["claim_vs_replay"] = "ORIGINAL_REPLAY_CLAIM_NOT_SUPPORTED_NO_FILL_PROVEN"
     elif claimed is not None:
         item["claim_vs_replay"] = "ORIGINAL_REPLAY_CLAIM_NOT_SUPPORTED"
-    elif activated is None or (hits and activated > datetime.fromisoformat(hits[0]["at"])):
-        item["claim_vs_replay"] = "ORIGINAL_REPLAY_CLAIM_NOT_SUPPORTED_NO_FILL_PROVEN"
     else:
         item["claim_vs_replay"] = "ORIGINAL_REPLAY_CLAIM_NOT_SUPPORTED_NO_TARGET_HIT_BEFORE_CLAIM"
 
@@ -521,7 +539,7 @@ def _link_updates_and_claims(session, batch_id):
         parent_id = getattr(receipt, "source_reply_to_message_id", None)
         found = by_id.get(parent_id) if parent_id is not None else None
         text = receipt.raw_text or ""
-        if item.get("claimed_target_index") is None and not _PUBLIC_PROFIT_CLAIM.search(text):
+        if item.get("claimed_target_index") is None and not _public_profit_claim(text):
             claimed = classify_message(text).get("claimed_target_index")
             if claimed is not None:
                 item["claimed_target_index"] = claimed

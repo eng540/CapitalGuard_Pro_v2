@@ -51,8 +51,8 @@ class PriceFixture:
                              Decimal("98"), Decimal("110"), Decimal("1"), "CORE_FIXTURE_PRICE") for i in range(1441)], "fixture"
 
 
-async def fixture_reader(text, _actor):
-    assert text == RAW
+async def fixture_reader(text, _actor, *, expected=RAW):
+    assert text == expected
 
     async def declared_output(_text):
         return {"status": "success", "data": {"asset": "BTCUSDT", "side": "LONG", "entry": 100,
@@ -429,6 +429,7 @@ def test_claim_comparison_named_target_persists_after_reread(monkeypatch):
     original = row(1, AT, RAW, {"message_id": "1", "state": "FULL_REPLAY", "reason": "CLOSED_TARGETS",
                                 "classification": "COMPLETE", "asset": "BTCUSDT", "side": "LONG",
                                 "target_count": 1,
+                                "replay_activated_at": (AT + timedelta(minutes=30)).isoformat(),
                                 "replay_target_hits": [{"index": 1, "at": hit_at}]})
     tp9 = row(2, AT + timedelta(hours=4), "TP9 hit",
               {"message_id": "2", "state": "EXCLUDED", "reason": "SUCCESS_CLAIM",
@@ -662,4 +663,50 @@ def test_saved_partial_replay_or_short_window_does_not_become_a_negative_verdict
 
 @pytest.mark.parametrize('text', ['إذا تم تحقيق ربح بنسبة 100% سننتظر', 'هدف الربح المرتقب 100%', 'لم يتم تحقيق ربح'])
 def test_public_claim_detection_does_not_turn_a_plan_or_negation_into_a_claim(text):
-    assert audit._PUBLIC_PROFIT_CLAIM.search(text) is None
+    assert not audit._public_profit_claim(text)
+
+
+@pytest.mark.parametrize('activation_minutes', [None, 181], ids=['missing-entry-fill', 'fill-after-target'])
+def test_numbered_claim_requires_verified_fill_before_recorded_target(activation_minutes):
+    hit_at = AT + timedelta(hours=3)
+    original = {'state':'FULL_REPLAY','reason':'CLOSED_TARGETS',
+                'replay_target_hits':[{'index':1,'at':hit_at.isoformat()}]}
+    if activation_minutes is not None:
+        original['replay_activated_at'] = (AT + timedelta(minutes=activation_minutes)).isoformat()
+    claim = {'classification':'SUCCESS_CLAIM','claimed_target_index':1,'claim_vs_replay':'ORIGINAL_NOT_VERIFIED'}
+    audit._apply_saved_claim_comparison(claim, original, text='TP1 hit', claim_at=hit_at+timedelta(minutes=5))
+    assert claim['claim_vs_replay'] == 'ORIGINAL_REPLAY_CLAIM_NOT_SUPPORTED_NO_FILL_PROVEN'
+    assert 'claim_target_hit_at' not in claim
+
+
+@pytest.mark.parametrize('raw', [
+    'إذا\nتم تحقيق ربح بنسبة 100% سننتظر',
+    'لم\nيتم تحقيق ربح بنسبة 100%',
+    'هل\nتم تحقيق ربح بنسبة 100%',
+    'تم تحقيق ربح؟',
+], ids=['multiline-condition', 'multiline-negation', 'multiline-question', 'question-mark'])
+def test_public_profit_non_statements_are_not_excluded(raw):
+    from types import SimpleNamespace
+    receipt = SimpleNamespace(raw_text=raw, metadata_json={}, validation_status='STAGED', source_message_timestamp=AT)
+    assert audit._initial_item(receipt, now=AT + timedelta(days=2)) is None
+
+
+@pytest.mark.asyncio
+async def test_public_profit_note_does_not_exclude_a_complete_new_recommendation(isolated):
+    mixed = 'تم تحقيق ربح في الصفقة السابقة\n' + RAW
+    with isolated() as session:
+        key = audit.reserve_public_audit(session, actor_id=1, source=SOURCE).id
+    def snapshot(source, *, on_progress):
+        return PublicChannelSnapshot(source, datetime.now(timezone.utc), (
+            PublicPostSnapshot(1, AT, mixed, False, False),
+        ), 1, True)
+    async def reader(text, actor):
+        assert text == mixed
+        return await fixture_reader(text, actor, expected=mixed)
+    await audit.execute_public_audit(key, sessions=isolated, read_source=snapshot, extractor=reader, provider=PriceFixture())
+    with isolated() as session:
+        result = audit.public_audit_status(session, actor_id=1, audit_id=key)
+        history = audit.list_owned_public_audits(session, actor_id=1)['audits'][0]
+    assert result['items'][0]['classification'] == 'COMPLETE'
+    assert result['report']['excluded'] == 0
+    assert result['report']['coverage'] == history['coverage'] == {'numerator':1,'denominator':1}
