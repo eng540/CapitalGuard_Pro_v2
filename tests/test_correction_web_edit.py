@@ -35,7 +35,9 @@ def draft(**kw):
 def web(monkeypatch):
     monkeypatch.setattr(api.settings, "TELEGRAM_BOT_TOKEN", TOKEN)
     monkeypatch.setattr(api.settings, "TELEGRAM_WEB_APP_URL", "https://synthetic.example")
-    tsh._HANDOFF_CLAIMS.clear()  # fixture reuses one pid; production pids are unique
+    # This fixture reuses a synthetic PID. Keep its retired claim inside the
+    # test so subsequent suites use the original process registry unchanged.
+    monkeypatch.setattr(tsh, "_HANDOFF_CLAIMS", set())
     preview = draft(); user_data = {tsh.PREVIEW_KEY: preview}
     app = FastAPI(); app.include_router(api.router); app.state.ready = True
     app.state.ptb_app = NS(user_data={ACTOR: user_data}, bot=AsyncMock())
