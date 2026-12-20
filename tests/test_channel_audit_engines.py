@@ -49,7 +49,8 @@ class PriceFixture:
         self.calls += 1
         # Entry fills on the first candle; the target needs a later one.
         return [MarketCandle("BTCUSDT", "Spot", AT + timedelta(minutes=i), Decimal("100"), Decimal("106" if i == 0 else "111"),
-                             Decimal("98"), Decimal("110"), Decimal("1"), "CORE_FIXTURE_PRICE") for i in range(1441)], "fixture"
+                             Decimal("98"), Decimal("105" if i == 0 else "110"), Decimal("1"),
+                             "CORE_FIXTURE_PRICE") for i in range(1441)], "fixture"
 
 
 async def fixture_reader(text, _actor, *, expected=RAW):
@@ -762,6 +763,28 @@ def test_profit_fallback_does_not_exclude_open_plans_or_conditional_text(text):
     from types import SimpleNamespace
     receipt = SimpleNamespace(raw_text=text, metadata_json={}, validation_status="STAGED", source_message_timestamp=AT)
     assert audit._initial_item(receipt, now=AT + timedelta(days=2)) is None
+
+
+@pytest.mark.parametrize("qualifier", ["عند سعر", "عند مستوى", "عند مستوى السعر", "عند السِّعر", "بسعر", "على سعر", "at a price of", "at price", "at level"])
+def test_public_profit_fallback_preserves_written_price_level_variants(qualifier):
+    from types import SimpleNamespace
+    levels = f"الدخول {qualifier} 100، الوقف {qualifier} 98، الهدف {qualifier} 110"
+    receipt = SimpleNamespace(raw_text="تم تحقيق ربح في الصفقة السابقة / " + levels, metadata_json={},
+                              validation_status="STAGED", source_message_timestamp=AT)
+    assert audit._initial_item(receipt, now=AT + timedelta(days=2)) is None
+
+
+@pytest.mark.parametrize("condition", ["في حال", "في حالة", "في حاله", "في حَالَه", "في\nحاله", "بحاله", "في حالـه", "بشرط", "شريطه"])
+def test_public_profit_fallback_keeps_common_conditional_spellings_out_of_claims(condition):
+    from types import SimpleNamespace
+    receipt = SimpleNamespace(raw_text=f"تم تحقيق ربح {condition} الإغلاق الآن", metadata_json={},
+                              validation_status="STAGED", source_message_timestamp=AT)
+    assert audit._initial_item(receipt, now=AT + timedelta(days=2)) is None
+
+
+def test_regular_public_audit_price_fixture_has_valid_ohlc():
+    candles, _ = PriceFixture().fetch()
+    assert all(c.low <= min(c.open, c.close) <= max(c.open, c.close) <= c.high for c in candles)
 
 
 @pytest.mark.asyncio

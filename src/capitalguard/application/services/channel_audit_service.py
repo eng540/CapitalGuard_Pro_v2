@@ -339,13 +339,20 @@ _PUBLIC_PROFIT_CLAIM = re.compile(
     r"\A\s*(?:(?:#[A-Z0-9]{2,24}|[A-Z0-9]{2,15}USDT)\s+)*(?:عملات\s+)?(?:تم\s+تحقيق|حققنا)\s+(?:ال)?ربح[ًا]*(?!\w)",
     re.I,
 )
+# Normalize only the conservative veto markers. The opening claim and all
+# input passed to the actual historical classifier/reader stay untouched.
+_PUBLIC_MARKER_FOLD = str.maketrans("ىة", "يه", "ـًٌٍَُِّْٰ")
 _PUBLIC_NON_STATEMENT = re.compile(
-    r"[؟?]|(?<!\w)(?:إذا|اذا|إن|لو|لم|لن|ليس|ليست|هل|بشرط|شريطة|في\s+حال(?:ة)?|على\s+أن)(?!\w)"
+    r"[؟?]|(?<!\w)(?:إذا|اذا|إن|لو|لم|لن|ليس|ليست|هل|بشرط|شريطه|(?:في\s+|ب)حال(?:ه)?|علي\s+[أا]ن)(?!\w)"
+)
+_PUBLIC_LEVEL_QUALIFIER = (
+    r"(?:(?:(?:عند|علي)\s+)?(?:ال)?(?:مستوي(?:\s+(?:ال)?سعر)?|سعر)|عند|علي|بسعر"
+    r"|at(?:\s+(?:(?:a|the)\s+)?(?:price|level)(?:\s+of)?)?)"
 )
 _PUBLIC_WRITTEN_LEVEL = re.compile(
-    r"(?<!\w)(?:entr(?:y|ies)|sl|stop(?:[ \t]+loss)?|tp(?:[ \t]*[0-9]{1,2}(?=[ \t]*[:=：-]|[ \t]+\d))?"
-    r"|targets?|(?:ال)?دخول|(?:ال)?وقف(?:[ \t]+الخسارة)?|ستوب|(?:ال)?هدف|(?:ال)?[أا]هداف)"
-    r"(?:[ \t]*[:=：–-][ \t]*|[ \t]+)(?:(?:عند(?:[ \t]+مستوى)?|بسعر|على|at)[ \t]+)?\$?\d", re.I,
+    r"(?<!\w)(?:entr(?:y|ies)|sl|stop(?:\s+loss)?|tp(?:[ \t]*[0-9]{1,2}(?=[ \t]*[:=：-]|\s+\d))?"
+    r"|targets?|(?:ال)?دخول|(?:ال)?وقف(?:\s+الخساره)?|ستوب|(?:ال)?هدف|(?:ال)?[أا]هداف)"
+    rf"(?:\s*[:=：–-]\s*|\s+)(?:{_PUBLIC_LEVEL_QUALIFIER}\s+)?\$?\d", re.I,
 )
 
 
@@ -354,8 +361,10 @@ def _public_profit_claim(text):
     # restarted on a later line after a condition or a question. Any written
     # plan level leaves the post to the ordinary classifier and replay gate.
     # These markers do not extract a price or give a recommendation authority.
-    return (_PUBLIC_PROFIT_CLAIM.match(text) is not None and not _PUBLIC_NON_STATEMENT.search(text)
-            and not _PUBLIC_WRITTEN_LEVEL.search(text))
+    if not _PUBLIC_PROFIT_CLAIM.match(text):
+        return False
+    markers = text.translate(_PUBLIC_MARKER_FOLD)
+    return not _PUBLIC_NON_STATEMENT.search(markers) and not _PUBLIC_WRITTEN_LEVEL.search(markers)
 
 
 def _initial_item(receipt, *, now):
