@@ -1,5 +1,5 @@
-import React, { useEffect, useRef, useState } from "react";
-import { useSearch } from "wouter";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { useLocation, useSearch } from "wouter";
 import { Button } from "@/components/ui/button";
 import { trpc } from "@/lib/trpc";
 import { channelAuditCopy as copy } from "@shared/arabic-user-copy.generated";
@@ -299,6 +299,14 @@ export function ChannelAuditResult({ result }: { result: PublicChannelAudit | Fo
 type AuditAvailability = "available" | "closed" | "unknown";
 type AuditMode = "public" | "forward";
 
+type AuditHistoryPosition = { account: string; cursors: number[]; receiptId?: number };
+
+function sameTabClick(event: React.MouseEvent<HTMLAnchorElement>) {
+  return event.button === 0 && !event.defaultPrevented && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
+}
+
+const lostAuditIdentity = (code?: string) => code === "UNAUTHORIZED" || code === "FORBIDDEN";
+
 export function ChannelAuditEntry({ scopeKey, availability, sourceUri, onUseAsSource, onReadDelivery }: {
   scopeKey: string | undefined;
   availability: AuditAvailability;
@@ -309,10 +317,21 @@ export function ChannelAuditEntry({ scopeKey, availability, sourceUri, onUseAsSo
   const [mode, setMode] = useState<AuditMode>("public");
   const [previewUri, setPreviewUri] = useState<string | null>(null);
   const savedId = readSavedAuditId(useSearch());
+  const [, navigate] = useLocation();
   const canReadAudit = availability === "available" && Boolean(scopeKey);
   const showForward = canReadAudit && mode === "forward";
+  // This is same-tab navigation state only. Never serialize it into receipt links.
+  const [position, setPosition] = useState<AuditHistoryPosition>();
+  const scopedPosition = canReadAudit && position?.account === scopeKey ? position : undefined;
+  const returning = savedId !== undefined && savedId !== null && scopedPosition?.receiptId === savedId;
+  const discardPosition = useCallback(() => setPosition(undefined), []);
+  const markRestored = useCallback(() => setPosition(value => value?.receiptId !== undefined ? {...value, receiptId: undefined} : value), []);
+  useEffect(() => {
+    if (position && (!scopedPosition || (savedId !== undefined && !returning))) discardPosition();
+  }, [position, scopedPosition, savedId, returning, discardPosition]);
   const chooseMode = (next: AuditMode) => {
     if (next !== mode) setPreviewUri(null);
+    if (next === "forward") discardPosition();
     setMode(next);
   };
 
@@ -331,37 +350,75 @@ export function ChannelAuditEntry({ scopeKey, availability, sourceUri, onUseAsSo
       </div>}
       {!showForward && <ChannelAuditLinkCheck sourceUri={sourceUri} onUseAsSource={onUseAsSource}
         onReadDelivery={onReadDelivery} onPublicPreview={setPreviewUri} />}
-      {canReadAudit && scopeKey && !showForward && <SavedAuditHistory key={scopeKey} scopeKey={scopeKey} />}
+      {canReadAudit && scopeKey && !showForward && <SavedAuditHistory key={scopeKey} scopeKey={scopeKey} position={scopedPosition}
+        onToggle={() => scopedPosition ? discardPosition() : setPosition({account: scopeKey, cursors: []})}
+        onPage={cursors => setPosition({account: scopeKey, cursors})}
+        onOpenReceipt={(event, receiptId) => {
+          if (!scopedPosition || !sameTabClick(event)) return;
+          event.preventDefault();
+          setPosition({...scopedPosition, receiptId});
+          navigate(savedAuditPath(receiptId));
+        }} onRestored={markRestored} onIdentityLost={discardPosition} />}
       {canReadAudit && scopeKey && <EnabledChannelAudit scopeKey={scopeKey} mode={showForward ? "forward" : "public"} previewUri={previewUri} />}
     </> : <div className="mt-4 space-y-3">
-      <a href="/historical" className="text-cyan-100 underline underline-offset-2">العودة إلى أحدث تدقيق للحساب</a>
+      {returning ? <a href="/historical" className="text-cyan-100 underline underline-offset-2" onClick={event => {
+        if (!sameTabClick(event)) return;
+        event.preventDefault();
+        navigate("/historical", {replace: true});
+      }}>العودة إلى سجل تدقيقاتي</a>
+        : <a href="/historical" className="text-cyan-100 underline underline-offset-2">العودة إلى أحدث تدقيق للحساب</a>}
       {canReadAudit && scopeKey && (savedId === null ? <p role="status">{savedAuditUnavailable}</p>
-        : <SavedPublicAudit key={`${scopeKey}:${savedId}`} scopeKey={scopeKey} auditId={savedId} />)}
+        : <SavedPublicAudit key={`${scopeKey}:${savedId}`} scopeKey={scopeKey} auditId={savedId} onIdentityLost={discardPosition} />)}
     </div>}
   </section>;
 }
 
-function SavedAuditHistory({ scopeKey }: { scopeKey: string }) {
-  const [open, setOpen] = useState(false);
+type HistoryNavigation = {
+  scopeKey: string;
+  onPage: (cursors: number[]) => void;
+  onOpenReceipt: (event: React.MouseEvent<HTMLAnchorElement>, id: number) => void;
+  onRestored: () => void;
+  onIdentityLost: () => void;
+};
+
+function SavedAuditHistory({ position, onToggle, ...navigation }: HistoryNavigation & {
+  position: AuditHistoryPosition | undefined; onToggle: () => void;
+}) {
+  const heading = useRef<HTMLHeadingElement>(null);
+  const open = Boolean(position);
   return <section className="mt-4 rounded-2xl border border-white/10 bg-slate-950/30 p-3" aria-labelledby="saved-audit-history-title">
-    <h3 id="saved-audit-history-title">
-      <Button type="button" variant="outline" aria-expanded={open} aria-controls="saved-audit-history-content" onClick={() => setOpen(value => !value)}>
+    <h3 id="saved-audit-history-title" tabIndex={-1} ref={heading}>
+      <Button type="button" variant="outline" aria-expanded={open} aria-controls="saved-audit-history-content" onClick={onToggle}>
         سجل تدقيقاتي المحفوظة
       </Button>
     </h3>
     <div id="saved-audit-history-content" hidden={!open}>
-      {open && <SavedAuditHistoryPage scopeKey={scopeKey} />}
+      {position && <SavedAuditHistoryPage {...navigation} position={position} heading={heading} />}
     </div>
   </section>;
 }
 
-function SavedAuditHistoryPage({ scopeKey }: { scopeKey: string }) {
-  const [cursors, setCursors] = useState<number[]>([]);
+function SavedAuditHistoryPage({ scopeKey, position, heading, onPage, onOpenReceipt, onRestored, onIdentityLost }: HistoryNavigation & {
+  position: AuditHistoryPosition; heading: React.RefObject<HTMLHeadingElement | null>;
+}) {
+  const { cursors, receiptId } = position;
   const beforeId = cursors.at(-1);
   const history = trpc.capitalguard.channelAudit.publicHistory.useQuery({ scopeKey, beforeId }, { retry: false, staleTime: 0 });
+  const denied = lostAuditIdentity(history.error?.data?.code);
   const page = history.isError || history.fetchStatus === "paused" ? null : history.data;
   const failed = page === null;
-  const previousPage = () => setCursors(values => values.slice(0, -1));
+  useEffect(() => {
+    if (denied) onIdentityLost();
+  }, [denied, onIdentityLost]);
+  useEffect(() => {
+    if (receiptId === undefined || denied || (!page && !failed) || history.isFetching) return;
+    const anchor = page?.audits.some(audit => audit.id === receiptId) ? document.getElementById(`saved-audit-history-receipt-${receiptId}`) : null;
+    const target = anchor ?? heading.current;
+    target?.focus({preventScroll: true});
+    target?.scrollIntoView?.({block: "nearest"});
+    onRestored();
+  }, [receiptId, denied, page, failed, history.isFetching, heading, onRestored]);
+  const previousPage = () => onPage(cursors.slice(0, -1));
   return <div className="mt-3 space-y-3 text-sm">
     {failed ? <p role="status">تعذرت قراءة سجل التدقيق. <button className="underline" type="button" onClick={() => void history.refetch()}>أعد التحقق</button></p>
       : !page ? <p role="status">جارٍ قراءة سجل التدقيق…</p> : <>
@@ -371,7 +428,8 @@ function SavedAuditHistoryPage({ scopeKey }: { scopeKey: string }) {
           {page.audits.map(audit => <li key={audit.id} className="min-w-0 space-y-1 rounded-xl border border-white/10 p-3">
             <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
               <bdi className="break-all">{audit.link}</bdi>
-              <a href={savedAuditPath(audit.id)} className="text-cyan-100 underline underline-offset-2">فتح إيصال التدقيق <bdi>{audit.id}</bdi></a>
+              <a id={`saved-audit-history-receipt-${audit.id}`} href={savedAuditPath(audit.id)} onClick={event => onOpenReceipt(event, audit.id)}
+                className="text-cyan-100 underline underline-offset-2">فتح إيصال التدقيق <bdi>{audit.id}</bdi></a>
             </div>
             <p className="text-muted-foreground">{phaseCopy[audit.phase]}</p>
             <p>{audit.observed_at === null ? "لم يُسجّل وقت القراءة بعد." : <>وقت قراءة المصدر: <Stamp value={audit.observed_at} /></>}</p>
@@ -387,7 +445,7 @@ function SavedAuditHistoryPage({ scopeKey }: { scopeKey: string }) {
       {beforeId !== undefined && <Button type="button" variant="outline" onClick={previousPage}>العودة إلى الصفحة السابقة</Button>}
       {page?.next_before_id != null && <Button type="button" variant="outline" onClick={() => {
         const next = page.next_before_id;
-        if (next !== null) setCursors(values => [...values, next]);
+        if (next !== null) onPage([...cursors, next]);
       }}>عرض التدقيقات الأقدم</Button>}
     </nav>}
   </div>;
@@ -395,11 +453,15 @@ function SavedAuditHistoryPage({ scopeKey }: { scopeKey: string }) {
 
 // Reading a pinned receipt cannot start or unblock a new audit. All starts and
 // their latest/active guard stay in the existing unpinned journey.
-function SavedPublicAudit({ scopeKey, auditId }: { scopeKey: string; auditId: number }) {
+function SavedPublicAudit({ scopeKey, auditId, onIdentityLost }: { scopeKey: string; auditId: number; onIdentityLost: () => void }) {
   const status = trpc.capitalguard.channelAudit.publicStatus.useQuery({ scopeKey, auditId }, {
     retry: false, staleTime: 0,
     refetchInterval: query => active(query.state.data?.audit?.phase) ? 4000 : false,
   });
+  const denied = lostAuditIdentity(status.error?.data?.code);
+  useEffect(() => {
+    if (denied) onIdentityLost();
+  }, [denied, onIdentityLost]);
   const paused = status.fetchStatus === "paused";
   const audit = status.data?.audit;
   const exact = !status.isError && !paused && audit?.id === auditId ? audit : null;

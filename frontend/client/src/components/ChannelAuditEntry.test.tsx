@@ -165,6 +165,87 @@ describe("owned saved audit history", () => {
   });
 });
 
+describe("same-account round trip from audit history to a receipt", () => {
+  const historyButton = "سجل تدقيقاتي المحفوظة";
+  const returnLabel = "العودة إلى سجل تدقيقاتي";
+  const rowLink = (id:number) => screen.getByRole("link", {name: `فتح إيصال التدقيق ${id}`});
+  const row = (id:number) => ({id, link: `https://t.me/fixture_${id}`, observed_at: null, phase: "FINISHED" as const,
+    coverage_denominator: 2, coverage: {numerator: 1, denominator: 2}});
+  const page = (ids:number[], next_before_id:number | null) => ({data:{audits: ids.map(row), limit:20, next_before_id}, refetch: mock.refresh});
+  const openList = () => fireEvent.click(screen.getByRole("button",{name:historyButton}));
+  const older = () => fireEvent.click(screen.getByRole("button",{name:"عرض التدقيقات الأقدم"}));
+  const findReturn = () => screen.getByRole("link", {name:returnLabel});
+  function fixture() {
+    mock.publicHistory.mockImplementation(({beforeId}: {beforeId?:number}) => beforeId === 80 ? page([79,78],null) : beforeId === 90 ? page([89,80],80) : page([92,90],90));
+    mock.publicStatus.mockImplementation(({auditId}: {auditId?:number}) => response({...saved, ...row(auditId ?? 92)}));
+  }
+  it("returns to the open older page with the whole cursor chain, focuses the row, and opens the next receipt", () => {
+    fixture(); render(<ChannelAuditEntry {...props} />); openList(); older(); older();
+    expect(rowLink(79).getAttribute("href")).toBe("/historical?audit=79#public-audit-result");
+    const listReads = mock.publicHistory.mock.calls.length;
+    fireEvent.click(rowLink(79));
+    expect(location.search).toBe("?audit=79");
+    expect(screen.getByText("https://t.me/fixture_79")).toBeTruthy();
+    expect(mock.publicHistory).toHaveBeenCalledTimes(listReads);
+    fireEvent.click(findReturn());
+    expect(mock.publicHistory).toHaveBeenLastCalledWith({scopeKey: props.scopeKey, beforeId: 80}, expect.anything());
+    expect(document.activeElement).toBe(rowLink(79));
+    fireEvent.click(rowLink(78));
+    expect(location.search).toBe("?audit=78");
+    fireEvent.click(findReturn());
+    fireEvent.click(screen.getByRole("button", {name:"العودة إلى الصفحة السابقة"}));
+    expect(mock.publicHistory).toHaveBeenLastCalledWith({scopeKey: props.scopeKey, beforeId: 90}, expect.anything());
+    expect(rowLink(89)).toBeTruthy();
+    expect(mock.start).not.toHaveBeenCalled();
+  });
+  it("returns to the newest page still open and does not invent a previous cursor", () => {
+    fixture(); render(<ChannelAuditEntry {...props} />); openList(); fireEvent.click(rowLink(92)); fireEvent.click(findReturn());
+    expect(document.activeElement).toBe(rowLink(92));
+    expect(mock.publicHistory).toHaveBeenLastCalledWith({scopeKey: props.scopeKey, beforeId: undefined}, expect.anything());
+    expect(screen.queryByRole("button", {name:"العودة إلى الصفحة السابقة"})).toBeNull();
+  });
+  it("discards the return position and list on an account change", () => {
+    fixture(); const {rerender}=render(<ChannelAuditEntry {...props} />); openList(); older(); fireEvent.click(rowLink(89));
+    expect(findReturn()).toBeTruthy();
+    rerender(<ChannelAuditEntry {...props} scopeKey="fixture-other" />);
+    expect(screen.queryByRole("link",{name:returnLabel})).toBeNull();
+    expect(screen.queryByRole("link",{name:"فتح إيصال التدقيق 89"})).toBeNull();
+    expect(mock.publicStatus).toHaveBeenLastCalledWith({scopeKey:"fixture-other",auditId:89},expect.anything());
+    rerender(<ChannelAuditEntry {...props} />);
+    expect(screen.queryByRole("link",{name:returnLabel})).toBeNull();
+  });
+  it("discards return state when identity/availability fails and stays discarded after recovery", () => {
+    fixture(); const {rerender}=render(<ChannelAuditEntry {...props} />); openList(); fireEvent.click(rowLink(92));
+    expect(findReturn()).toBeTruthy();
+    rerender(<ChannelAuditEntry {...props} scopeKey={undefined} availability="unknown" />);
+    expect(screen.queryByRole("link",{name:returnLabel})).toBeNull();
+    expect(screen.queryByText("https://t.me/fixture_92")).toBeNull();
+    rerender(<ChannelAuditEntry {...props} />);
+    expect(screen.queryByRole("link",{name:returnLabel})).toBeNull();
+  });
+  it("a direct entry has the existing latest return path and does not auto-read history", () => {
+    fixture(); window.history.replaceState(null,"","/historical?audit=79#public-audit-result");
+    render(<ChannelAuditEntry {...props} />);
+    expect(screen.queryByRole("link", {name:returnLabel})).toBeNull();
+    expect(screen.getByRole("link", {name:"العودة إلى أحدث تدقيق للحساب"}).getAttribute("href")).toBe("/historical");
+    expect(mock.publicHistory).not.toHaveBeenCalled();
+  });
+  it("falls back to the list heading if the originating row no longer exists", () => {
+    fixture(); render(<ChannelAuditEntry {...props} />); openList(); older(); fireEvent.click(rowLink(89));
+    mock.publicHistory.mockReturnValue(page([],null)); fireEvent.click(findReturn());
+    expect(screen.getByText("لا توجد تدقيقات أقدم متاحة في هذه الصفحة.")).toBeTruthy();
+    expect(document.activeElement).toBe(screen.getByRole("heading",{name:historyButton}));
+  });
+  it("clears return context after an authenticated receipt permission refusal even if page availability was cached", async () => {
+    fixture(); render(<ChannelAuditEntry {...props} />); openList();
+    mock.publicStatus.mockReturnValue({isError:true,error:{data:{code:"UNAUTHORIZED"}},refetch:mock.refresh});
+    fireEvent.click(rowLink(92));
+    expect(location.search).toBe("?audit=92");
+    await waitFor(() => expect(screen.queryByRole("link",{name:returnLabel})).toBeNull());
+    expect(screen.queryByText("https://t.me/fixture_92")).toBeNull();
+  });
+});
+
 describe("one paste, scope and evidence journey", () => {
   it("starts the exact reviewed public scope once, only after a separate confirmation", async () => {
     render(<ChannelAuditEntry {...props} />);
