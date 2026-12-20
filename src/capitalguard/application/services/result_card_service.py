@@ -102,6 +102,7 @@ def measurement_card_model(measurement: Mapping[str, Any], *, shares: Optional[S
         "sign": str(contract.get("sign") or "NONE"),
         "sign_ar": _SIGN_AR.get(str(contract.get("sign") or "NONE"), ""),
         "basis": str(contract.get("basis") or "MEASURED"),
+        "denominator": contract.get("denominator"),
         "basis_ar": _BASIS_AR.get(str(contract.get("basis") or "MEASURED"), "قياس من أحداث السوق المخزنة"),
         "close_reason": contract.get("close_reason"),
         "close_reason_ar": _CLOSE_REASON_AR.get(str(contract.get("close_reason") or ""), None),
@@ -141,6 +142,38 @@ def measurement_card_model(measurement: Mapping[str, Any], *, shares: Optional[S
         "leverage": leverage,
         "privacy": PRIVATE,  # a measurement replay card carries internal provenance by default
     }
+
+
+def recommendation_target_exit_evidence(rec: Any) -> dict:
+    """Only target-linked accounting claims, never a plan, touch or matching-price guess."""
+    import re
+    from capitalguard.application.services.position_returns import _d
+
+    rows, ambiguous = {}, set()
+    for event in getattr(rec, "events", None) or ():
+        target = re.fullmatch(r"TP([1-9][0-9]{0,2})_HIT", str(getattr(event, "event_type", "")))
+        if not target:
+            continue
+        n = int(target[1])
+        data = getattr(event, "event_data", None)
+        data = data if isinstance(data, Mapping) else {}
+        scalar = data.get("scalar_target_commit")
+        if isinstance(scalar, Mapping):
+            px, pct = _d(scalar.get("price")), _d(scalar.get("partial_close_percent"))
+        elif (getattr(rec, "native_order_kind", None) in {"BREAKOUT", "LIMIT"}
+              and data.get("mode") == f"NATIVE_{rec.native_order_kind}"
+              and data.get("revision") == getattr(rec, "native_acceptance_revision", None)
+              and data.get("revision")):
+            px, pct = _d(data.get("price")), _d(data.get("original_close_percent"))
+        else:
+            continue
+        if px is None or px <= 0 or pct is None or not 0 < pct <= 100:
+            continue
+        if n in rows:
+            ambiguous.add(n)
+        else:
+            rows[n] = (px, pct)
+    return {n: value for n, value in rows.items() if n not in ambiguous}
 
 
 def recommendation_recorded_result(rec: Any) -> dict:

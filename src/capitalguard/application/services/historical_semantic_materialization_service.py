@@ -548,6 +548,16 @@ class HistoricalSemanticMaterializationService:
         if revision is None:
             raise HistoricalSemanticMaterializationError("Historical message revision does not exist")
         interpretation = self.interpreter.interpret_revision(session, revision_id=revision_id)
+        from capitalguard.application.services.historical_ai_first_adapter import authoritative_receipt
+        from capitalguard.application.services.historical_single_truth import projection_from_record, single_truth_record
+        from capitalguard.infrastructure.db.models import HistoricalForwardReceipt
+
+        receipt = session.get(HistoricalForwardReceipt, revision.receipt_id) if revision.receipt_id else None
+        single_source = authoritative_receipt(receipt)
+        if single_source:
+            reading = single_truth_record(session, revision.receipt_id, HistoricalForwardReceipt)
+            projection = projection_from_record(reading or {"reading": {}, "needs_review": True}, {}, default_market)
+            return self._store_projection(session, revision, interpretation, projection, image_provenance, selected=True)
         candidates = []
         if revision.raw_text and revision.raw_text.strip():
             candidates.extend(self.candidate_service.extract(session, interpretation_id=interpretation.id))
@@ -567,8 +577,6 @@ class HistoricalSemanticMaterializationService:
             default_market=default_market,
         )
         if getattr(revision, "receipt_id", None):
-            from capitalguard.application.services.historical_single_truth import projection_from_record, single_truth_record
-            from capitalguard.infrastructure.db.models import HistoricalForwardReceipt
             st_record = single_truth_record(session, revision.receipt_id, HistoricalForwardReceipt)
             logging.getLogger(__name__).warning("Projection source: revision_receipt_id=%s record_found=%s image=%s",
                                                 revision.receipt_id, st_record is not None, bool(image_result))
@@ -604,7 +612,11 @@ class HistoricalSemanticMaterializationService:
                                                                             *(field for _, field in review["issues"])]))}
                     projection["field_evidence"] = {k: [dict(row, final_semantic_status=status) for row in rows]
                                                      for k, rows in (projection.get("field_evidence") or {}).items()}
-        draft = self.adjudicator.adjudicate(session, revision_id=revision_id)
+        return self._store_projection(session, revision, interpretation, projection, image_provenance)
+
+    def _store_projection(self, session, revision, interpretation, projection, image_provenance, *, selected=False):
+        draft = self.adjudicator.adjudicate(session, revision_id=revision.id,
+            **({"selected_reading_status": projection.get("status")} if selected else {}))
         draft.evidence_chain_json = {
             **(draft.evidence_chain_json or {}),
             "semantic_materialization": projection,
@@ -614,7 +626,7 @@ class HistoricalSemanticMaterializationService:
             **(interpretation.provenance_json or {}),
             "semantic_materialization": {
                 "version": self.MATERIALIZATION_VERSION,
-                "revision_id": revision_id,
+                "revision_id": revision.id,
                 "draft_id": draft.id,
                 "image_provenance": image_provenance,
             },

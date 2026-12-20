@@ -30,6 +30,9 @@ import os
 import asyncio
 import gzip
 import datetime
+import hashlib
+import math
+import time
 import logging
 import re
 import shutil
@@ -509,41 +512,69 @@ class BackupService:
         Returns:
             bool: True عند النجاح، False عند الفشل.
         """
-        # ✅ BUG-B5: فحص الحجم
-        file_size = os.path.getsize(backup_path)
-        if file_size > MAX_TELEGRAM_SIZE:
-            logger.warning(
-                f"Backup file too large for Telegram: "
-                f"{file_size / 1024 / 1024:.1f} MB > 45 MB. Skipping send."
-            )
+        try:
+            size = os.path.getsize(backup_path)
+        except OSError as exc:
+            logger.error("Backup artifact unavailable (%s)", type(exc).__name__)
             return False
-
-        # ✅ BUG-B6: قراءة الملف في thread منفصل
-        file_bytes = await _read_file_bytes(backup_path)
-        file_name = os.path.basename(backup_path)
-
+        if size <= 0:
+            return False
+        file_name = Path(backup_path).name
         url = f"https://api.telegram.org/bot{token}/sendDocument"
 
-        # ✅ BUG-B2: httpx.AsyncClient بدلاً من requests.post
-        try:
-            async with httpx.AsyncClient(timeout=120.0) as client:
-                response = await client.post(
-                    url,
-                    data={"chat_id": admin_id, "caption": caption},
-                    files={
-                        "document": (file_name, file_bytes, "application/octet-stream")
-                    },
-                )
-
-            if response.status_code == 200:
-                cycle_log.info("✅ Backup sent to Telegram admin")
-                return True
-            else:
-                logger.error("Telegram send failed: HTTP %s", response.status_code)
+        async def send_document(client, name, payload, message):
+            response = await client.post(url, data={"chat_id": admin_id, "caption": message},
+                files={"document": (name, payload, "application/octet-stream")})
+            if response.status_code != 200:
+                logger.error("Telegram backup delivery failed: HTTP %s", response.status_code)
+                return False
+            try:
+                receipt = response.json()
+                message_id = receipt.get("result", {}).get("message_id")
+                return receipt.get("ok") is True and type(message_id) is int and message_id > 0
+            except (AttributeError, ValueError, TypeError):
                 return False
 
-        except httpx.RequestError as e:
-            logger.error("Telegram HTTP error (%s)", type(e).__name__)
+        try:
+            async with httpx.AsyncClient(timeout=120.0) as client:
+                if size <= MAX_TELEGRAM_SIZE:
+                    if not await send_document(client, file_name, await _read_file_bytes(backup_path), caption):
+                        return False
+                else:
+                    # Split the existing artifact, not the SQL stream. No partial set gets a completion marker.
+                    # Bounded parts allow normal Telegram delivery on the same admin route, without a new host.
+                    count = math.ceil(size / MAX_TELEGRAM_SIZE)
+                    if count > 64:
+                        logger.warning("Backup exceeds the bounded Telegram part count")
+                        return False
+                    digest = hashlib.sha256()
+                    uploaded = 0
+                    parts = []
+                    with open(backup_path, "rb") as stream:
+                        for index in range(1, count + 1):
+                            payload = await asyncio.to_thread(stream.read, MAX_TELEGRAM_SIZE)
+                            if not payload:
+                                return False
+                            part = f"{file_name}.part{index:03d}-of-{count:03d}"
+                            digest.update(payload)
+                            uploaded += len(payload)
+                            if not await send_document(client, part, payload,
+                                    f"{caption} ({index}/{count}). لا تستخدم الأجزاء قبل استلام بيان الاكتمال."):
+                                return False
+                            parts.append(part)
+                        if uploaded != size or await asyncio.to_thread(stream.read, 1):
+                            return False
+                    # Concatenate into the existing .sql(.gz), verify SHA-256, then use the existing restore workflow.
+                    manifest = (f"FILE {file_name}\nBYTES {size}\nSHA256 {digest.hexdigest()}\nPARTS IN ORDER:\n"
+                                + "\n".join(parts) + "\n").encode("utf-8")
+                    if not await send_document(client, f"{file_name}.complete.txt", manifest,
+                            "اكتمل إرسال النسخة. اجمع الأجزاء بالترتيب وتحقق من البصمة والحجم قبل الاسترجاع."):
+                        return False
+                    cycle_log.info("Backup delivery complete: %s parts plus manifest", count)
+            cycle_log.info("✅ Backup sent to Telegram admin")
+            return True
+        except (httpx.RequestError, OSError) as e:
+            logger.error("Telegram backup delivery error (%s)", type(e).__name__)
             return False
 
 
@@ -565,45 +596,73 @@ async def _notify_admin(token: str, admin_id: str, text: str) -> None:
         logger.warning("auto_backup_loop: admin notice failed (%s)", type(exc).__name__)
 
 
-async def run_backup_cycle(token: str, admin_id: str) -> None:
-    """One scheduled backup. F-73: a backup that was created but NOT delivered (over the Telegram size limit or a
-    network error), or that failed, now tells the admin in plain text instead of only writing a log line."""
+async def run_backup_cycle(token: str, admin_id: str, *, previous_notice: str | None = None) -> str | None:
+    """Run one cycle and return the failed stage, or None after verified delivery."""
     cycle_log.info("auto_backup_loop: Starting scheduled backup...")
     try:
         backup_path = await BackupService.create_backup()
-        sent = await BackupService.send_backup_to_telegram(
-            backup_path=backup_path,
-            token=token,
-            admin_id=str(admin_id),
-            caption="📦 النسخة الاحتياطية التلقائية — CapitalGuard",
-        )
-        if not sent:
-            logger.warning("auto_backup_loop: Backup created but not sent to Telegram. Path: %s", backup_path)
-            await _notify_admin(token, str(admin_id), "⚠️ النسخة الاحتياطية أُنشئت لكنها لم تُرسل (حجمها فوق حد تيليجرام أو خطأ شبكة). راجع السجل.")
-    except Exception as e:
-        logger.error("auto_backup_loop: error (%s)", type(e).__name__)
-        await _notify_admin(token, str(admin_id), "⚠️ فشلت النسخة الاحتياطية التلقائية. راجع السجل.")
+    except Exception as exc:
+        cycle_log.error("auto_backup_loop: backup creation failed (%s)", type(exc).__name__)
+        if previous_notice != "CREATE_FAILED":
+            await _notify_admin(token, str(admin_id), "⚠️ فشلت النسخة الاحتياطية التلقائية. راجع السجل.")
+        return "CREATE_FAILED"
+    sent = await BackupService.send_backup_to_telegram(
+        backup_path=backup_path, token=token, admin_id=str(admin_id), caption="📦 النسخة الاحتياطية التلقائية: CapitalGuard",
+    )
+    if sent:
+        return None
+    cycle_log.warning("auto_backup_loop: backup created but not delivered; no complete Telegram copy")
+    if previous_notice != "DELIVERY_FAILED":
+        await _notify_admin(token, str(admin_id), "⚠️ النسخة الاحتياطية أُنشئت لكنها لم تُرسل كاملة إلى تيليجرام. راجع سجل الإرسال؛ لا تستخدم أجزاء ناقصة.")
+    return "DELIVERY_FAILED"
+
+
+def _next_backup(now: int) -> tuple[int, int | None, str | None]:
+    """Persist the initial due time once; atomically claim a due cycle across workers and restarts."""
+    from sqlalchemy import select, update
+    from .models.base import SessionLocal
+    from .models.backup_schedule import BackupSchedule as Schedule
+
+    with SessionLocal.begin() as session:
+        session.execute(update(Schedule).where(Schedule.id == 1, Schedule.due_epoch == 0)
+                        .values(due_epoch=now + INITIAL_BACKUP_DELAY_SECONDS))
+        row = session.execute(select(Schedule.due_epoch, Schedule.last_notice_kind).where(Schedule.id == 1)).one()
+        if row.due_epoch <= now:
+            next_due = now + BACKUP_INTERVAL_SECONDS
+            claimed = session.execute(update(Schedule).where(Schedule.id == 1, Schedule.due_epoch == row.due_epoch)
+                                      .values(due_epoch=next_due)).rowcount
+            if claimed == 1:
+                return next_due, next_due, row.last_notice_kind
+            return now + 30, None, None
+        return row.due_epoch, None, None
+
+
+def _save_backup_notice(claim: int, outcome: str | None) -> None:
+    from sqlalchemy import update
+    from .models.base import SessionLocal
+    from .models.backup_schedule import BackupSchedule as Schedule
+
+    with SessionLocal.begin() as session:
+        session.execute(update(Schedule).where(Schedule.id == 1, Schedule.due_epoch == claim)
+                        .values(last_notice_kind=outcome))
 
 
 async def auto_backup_loop() -> None:
-    """
-    مهمة خلفية: نسخ احتياطي تلقائي مع إرسال للمدير: الأولى بعد INITIAL_BACKUP_DELAY_SECONDS من البدء، ثم كل 12 ساعة.
-    تعمل بالتوازي مع FastAPI/Bot بدون تأثير على الأداء.
-    """
-    token: Optional[str] = getattr(settings, "TELEGRAM_BOT_TOKEN", None)
-    admin_id: Optional[str] = getattr(settings, "TELEGRAM_ADMIN_CHAT_ID", None)
-
+    token = getattr(settings, "TELEGRAM_BOT_TOKEN", None)
+    admin_id = getattr(settings, "TELEGRAM_ADMIN_CHAT_ID", None)
     if not token or not admin_id:
-        logger.warning(
-            "auto_backup_loop: TELEGRAM_BOT_TOKEN أو TELEGRAM_ADMIN_CHAT_ID "
-            "غير مضبوط — النسخ التلقائي معطّل."
-        )
+        logger.warning("auto_backup_loop: automatic delivery is not configured")
         return
-
-    cycle_log.info("auto_backup_loop: started — first backup in %d minutes.", INITIAL_BACKUP_DELAY_SECONDS // 60)
-
-    delay = INITIAL_BACKUP_DELAY_SECONDS
+    cycle_log.info("auto_backup_loop: started; using the database backup schedule")
     while True:
-        await asyncio.sleep(delay)
-        await run_backup_cycle(token, str(admin_id))
-        delay = BACKUP_INTERVAL_SECONDS
+        now = int(time.time())
+        try:
+            due, claim, previous = await asyncio.to_thread(_next_backup, now)
+            if claim is not None:
+                outcome = await run_backup_cycle(token, str(admin_id), previous_notice=previous)
+                await asyncio.to_thread(_save_backup_notice, claim, outcome)
+            await asyncio.sleep(max(1, due - int(time.time())))
+        except Exception as exc:
+            # Fail closed on an unavailable schedule instead of rearming from worker uptime.
+            cycle_log.warning("auto_backup_loop: schedule or cycle unavailable (%s)", type(exc).__name__)
+            await asyncio.sleep(60)

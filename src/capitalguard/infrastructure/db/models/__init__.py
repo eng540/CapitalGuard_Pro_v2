@@ -1,3 +1,4 @@
+from .backup_schedule import BackupSchedule
 # --- src/capitalguard/infrastructure/db/models/__init__.py ---
 """
 This file makes the 'models' directory a package and ensures all SQLAlchemy ORM

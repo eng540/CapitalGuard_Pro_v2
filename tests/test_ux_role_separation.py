@@ -42,9 +42,9 @@ async def test_commands_cmd_shows_trader_directory(monkeypatch):
     await handler(update, SimpleNamespace(bot=AsyncMock()), db_session=None, db_user=trader)
 
     rendered = update.message.reply_html.await_args.args[0]
-    assert "<b>Trader</b>" in rendered
+    assert "<b>المتداول</b>" in rendered
     assert "/log" in rendered
-    assert "Tracked Signals" in rendered
+    assert "توصيات أتابعها" in rendered
     assert "/newrec" not in rendered
 
 
@@ -62,7 +62,7 @@ async def test_commands_cmd_shows_analyst_directory(monkeypatch):
     await handler(update, SimpleNamespace(bot=AsyncMock()), db_session=None, db_user=analyst)
 
     rendered = update.message.reply_html.await_args.args[0]
-    assert "<b>Analyst</b>" in rendered
+    assert "<b>المحلل</b>" in rendered
     assert "/newrec" in rendered
     assert "/channels" in rendered
 

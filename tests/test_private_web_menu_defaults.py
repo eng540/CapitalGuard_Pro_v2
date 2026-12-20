@@ -18,7 +18,7 @@ from tests.test_b4a_webapp_hash_compare import TOK, _fields, _sign
 ORIGIN='https://capitalguard-web-production.up.railway.app'
 OWNER=1001
 ACTIVE={OWNER:UserType.ANALYST,1002:UserType.ANALYST,1003:UserType.TRADER}
-ENTRY=MenuButtonWebApp('Open CapitalGuard Web', WebAppInfo(ORIGIN))
+ENTRY=MenuButtonWebApp('فتح CapitalGuard Web', WebAppInfo(ORIGIN))
 
 
 class Provider:

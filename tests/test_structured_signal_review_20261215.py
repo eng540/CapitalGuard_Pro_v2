@@ -167,7 +167,7 @@ async def test_semantic_review_edit_offer_and_owned_preview(failure):
     await tsh.text_signal_callback(foreign, ctx, session, NS(id=7))
     assert preview['market'] is None
     text = message.reply_html.await_args.args[0]
-    assert 'متعارضة' in text and 'إغلاق شمعة 1h' in text
+    assert 'تعذّر توثيق التعارض' in text and 'إغلاق شمعة 1h' in text
 
 
 @pytest.mark.asyncio

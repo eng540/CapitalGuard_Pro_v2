@@ -12,7 +12,7 @@ OWNER = 123456789
 
 
 def entry(url=URL):
-    return MenuButtonWebApp(text='Open CapitalGuard Web', web_app=WebAppInfo(url=url))
+    return MenuButtonWebApp(text='فتح CapitalGuard Web', web_app=WebAppInfo(url=url))
 
 
 def bot_at_menu(*menus, chat_type='private', chat_id=OWNER):
@@ -100,7 +100,7 @@ from capitalguard.interfaces.telegram.owner_web_app_menu import configure_owner_
 dictConfig(LOGGING_CONFIG)
 url = 'https://example.com'
 bot = Obj(get_chat=AsyncMock(return_value=Obj(type='private', id=1)),
-          get_chat_menu_button=AsyncMock(return_value=MenuButtonWebApp(text='Open CapitalGuard Web', web_app=WebAppInfo(url=url))))
+          get_chat_menu_button=AsyncMock(return_value=MenuButtonWebApp(text='فتح CapitalGuard Web', web_app=WebAppInfo(url=url))))
 assert asyncio.run(configure_owner_web_app_menu(bot, url, 1))
 """
     run = subprocess.run([sys.executable, '-c', script], env={**os.environ, 'PYTHONPATH': 'src'}, text=True, capture_output=True, check=True)

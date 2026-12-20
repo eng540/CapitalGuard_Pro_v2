@@ -863,7 +863,8 @@ def build_channel_decision_text(rec) -> str:
 
 def build_channel_analysis_text(rec, *, observed_quote: CardObservedQuote | None = None) -> str:
     """The authorized source recommendation, without personal or management data."""
-    from capitalguard.application.services.result_card_service import recommendation_recorded_result, stored_result_card_model
+    from capitalguard.application.services.result_card_service import (
+        recommendation_recorded_result, recommendation_target_exit_evidence, stored_result_card_model)
 
     lines = ['<b>تحليل التوصية المسجّلة</b>', *_channel_decision_lines(rec)]
     status = _get_attr(rec, 'status')
@@ -883,10 +884,25 @@ def build_channel_analysis_text(rec, *, observed_quote: CardObservedQuote | None
                 lines.append(f'سبب الإغلاق: {_h(model["close_reason_ar"])}')
         else:
             lines.append('النتيجة الكلية وأساسها: لا تتوفر نتيجة موثّقة في هذا السجل.')
-        lines.append(f'سعر الخروج المسجّل: {_channel_price(model["exit_price"])}')
+        lines.append(f'آخر سعر خروج مسجّل Last Exit: {_channel_price(model["exit_price"])}')
     else:
         lines.append('النتيجة الكلية وأساسها: لا توجد نتيجة كلية معروضة.')
-    lines.append('النتيجة الجزئية وأساسها: لا يعرض هذا السجل قيمة جزئية موثّقة مع أساسها.')
+    if status in {"ACTIVE", "CLOSED"} and not administrative and not _terminated_before_entry(rec):
+        targets = _get_attr(rec, 'targets')
+        levels = getattr(targets, 'values', targets)
+        count = min(20, len(levels)) if isinstance(levels, (tuple, list)) else 0
+        recorded = recommendation_target_exit_evidence(rec)
+        if count:
+            lines.append('<b>مخارج الأهداف المسجّلة Target Exits</b>')
+            for n in range(1, count + 1):
+                if n not in recorded:
+                    lines.append(f'الهدف {n} TP{n}: لا حصة وسعر خروج موثقان.')
+                else:
+                    price, share = recorded[n]
+                    lines.append(f'الهدف {n} TP{n}: {_channel_price(price)} · الحصة المسجّلة <code>{_plan_decimal_text(share)}%</code>')
+            lines.append('هذه أحداث السجل، وليست إثبات تنفيذ في بورصة.')
+        else:
+            lines.append('مخارج الأهداف Target Exits: غير متاحة في السجل.')
     remaining = _to_decimal(getattr(rec, 'open_size_percent', None), default=Decimal('-1'))
     if status == 'PENDING' or administrative or _terminated_before_entry(rec):
         size = 'لا مركز مفتوح'
@@ -1159,43 +1175,45 @@ class PortfolioViews:
                         personal_pending_count: int = 0, personal_active_count: int = 0):
         try:
             from capitalguard.interfaces.telegram.keyboards import CallbackBuilder, CallbackNamespace
-            header = f"📊 <b>CapitalGuard Portfolio</b>\nWelcome, {_h(user_name)}."
-            win_rate = _h(report.get('win_rate_pct', 'Unavailable'))
-            aggregate = _h(report.get('aggregate_score', 'Unavailable'))
+            header = f"📊 <b>محفظتي وصفقاتي · CapitalGuard</b>\nأهلاً، {_h(user_name)}."
             sample = report.get('total_trades')
-            sample_text = str(sample) if isinstance(sample, int) and sample >= 0 else 'Unavailable'
-            stats_card = (
-                "────────────────\n"
-                "📈 <b>Performance Summary</b>\n"
-                f"• Win Rate: <b>{win_rate}</b>\n"
-                f"• Sum of closed-trade price returns: <b>{aggregate}</b>\n"
-                f"• Closed activated personal trades: <b>{sample_text}</b>\n"
-                "<i>Additive, unleveraged trade returns. Not portfolio PnL.</i>\n"
-                f"{PortfolioViews._basis_note(report)}"
-                f"🟡 Personal trades — pending: <b>{personal_pending_count}</b> · active: <b>{personal_active_count}</b>\n"
-                f"📡 Tracked recommendations — active: <b>{tracked_active_count}</b> · watchlist: <b>{tracked_watchlist_count}</b>\n"
-                "────────────────\n"
-                "<b>Quick Access:</b>\n"
-                "<i>All items includes personal trades, tracked recommendations, and your own recommendations if you are an analyst.</i>"
-            )
+            sample_text = str(sample) if isinstance(sample, int) and sample >= 0 else 'غير متاح'
+            basis_names = {"WEIGHTED_EXITS": "مخارج موزونة Weighted Exits", "LEGACY_LAST_EXIT": "آخر خروج Last Exit",
+                           "EXITS_INCOMPLETE": "مخارج غير مكتملة Incomplete Exits"}
+            groups = report.get("basis_groups") or []
+            basis_lines = []
+            for group in groups:
+                title = basis_names.get(group.get("basis"), "أساس غير متاح")
+                result = _h(group["sum"]) if group.get("sum") is not None else "لا نتيجة قابلة للجمع"
+                basis_lines.append(f"• {title}: <b>{result}</b> (المقام: {int(group['count'])})")
+            window = report.get("closed_window") or {}
+            from capitalguard.interfaces.telegram.presentation_adapter import _source_time_text
+            first = _source_time_text(window["first"], aden=True) if window.get("first") else None
+            last = _source_time_text(window["last"], aden=True) if window.get("last") else None
+            time_label = f"{first} إلى {last}" if first and last else "غير متاحة"
+            stats_card = "\n".join([
+                "────────────────", "📈 <b>نتائج الصفقات المغلقة</b>",
+                f"• صفقات شخصية مفعّلة ومغلقة بنتيجة: <b>{sample_text}</b>",
+                f"• الفترة في السجل: {_h(time_label)} (مؤرّخة: {int(window.get('dated') or 0)})",
+                *basis_lines,
+                "<i>لا يُجمع اختلاف الأسس ولا تُعرض نسبة جودة من هذه الأعداد. النسب عائد سعري وليست عائد رأس مال.</i>",
+                f"🟡 صفقات شخصية: {personal_pending_count} بانتظار التفعيل، {personal_active_count} مفعّلة",
+                f"📡 توصيات متابَعة: {tracked_active_count} مفعّلة، {tracked_watchlist_count} قيد المتابعة",
+                "────────────────", "<b>الوصول السريع</b>",
+                "<i>العناصر تشمل الصفقات الشخصية والتوصيات المتابَعة وتوصياتك إن كنت محللاً.</i>",
+            ])
             ns = CallbackNamespace.MGMT
             keyboard = [
-                [InlineKeyboardButton(f"🚀 All active items ({active_count})", callback_data=CallbackBuilder.create(ns, "show_list", "activated", 1))],
-                [InlineKeyboardButton(f"👁️ All watchlist items ({watchlist_count})", callback_data=CallbackBuilder.create(ns, "show_list", "watchlist", 1))],
-                [InlineKeyboardButton(f"📝 My Logs ({direct_active_count + direct_watchlist_count})", callback_data=CallbackBuilder.create(ns, "show_list", "direct", 1))],
-                [InlineKeyboardButton(f"📡 Tracked Signals ({tracked_active_count + tracked_watchlist_count})", callback_data=CallbackBuilder.create(ns, "show_list", "tracked", 1))],
-                [InlineKeyboardButton("📜 History", callback_data=CallbackBuilder.create(ns, "show_list", "history", 1))]
+                [InlineKeyboardButton(f"🚀 كل العناصر المفعّلة ({active_count})", callback_data=CallbackBuilder.create(ns, "show_list", "activated", 1))],
+                [InlineKeyboardButton(f"👁️ كل عناصر المتابعة ({watchlist_count})", callback_data=CallbackBuilder.create(ns, "show_list", "watchlist", 1))],
+                [InlineKeyboardButton(f"📝 سجل صفقاتي ({direct_active_count + direct_watchlist_count})", callback_data=CallbackBuilder.create(ns, "show_list", "direct", 1))],
+                [InlineKeyboardButton(f"📡 التوصيات المتابَعة ({tracked_active_count + tracked_watchlist_count})", callback_data=CallbackBuilder.create(ns, "show_list", "tracked", 1))],
+                [InlineKeyboardButton("📜 السجل", callback_data=CallbackBuilder.create(ns, "show_list", "history", 1))]
             ]
             if is_analyst:
-                keyboard.append([InlineKeyboardButton("📈 Analyst Panel", callback_data=CallbackBuilder.create(ns, "show_list", "analyst", 1))])
-            keyboard.append([InlineKeyboardButton("🔄 Refresh", callback_data=CallbackBuilder.create(ns, "hub"))])
+                keyboard.append([InlineKeyboardButton("📈 لوحة المحلل", callback_data=CallbackBuilder.create(ns, "show_list", "analyst", 1))])
+            keyboard.append([InlineKeyboardButton("🔄 تحديث", callback_data=CallbackBuilder.create(ns, "hub"))])
             text = f"{header}\n\n{stats_card}"
-            if tracked_active_count + tracked_watchlist_count:
-                text += (
-                    "\n\n<i>📡 Tracked Signals = توصيات محلل متتبعة؛ "
-                    "قد تكون حالتها Watchlist أو Active.</i>"
-                )
-            
             if update.callback_query:
                 await update.callback_query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode=ParseMode.HTML)
             else:

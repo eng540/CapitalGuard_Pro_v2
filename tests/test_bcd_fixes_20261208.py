@@ -31,8 +31,9 @@ def test_historical_channels_lists_a_claimed_channel_once(db_session):
     msg = SimpleNamespace(reply_text=AsyncMock())
     asyncio.run(raw(SimpleNamespace(message=msg), SimpleNamespace(user_data={}), db_session, SimpleNamespace(id=1)))
     text = msg.reply_text.await_args.args[0]
-    assert text.count("-100901") == 1 and "CANONICAL" in text.split("\n")[1]
-    assert text.count("-100902") == 1 and "UNCLAIMED" in text  # a channel known only as a shadow is still listed
+    assert text.count("Alpha") == 1 and "مصدر معتمد" in text.split("\n")[1]
+    assert text.count("Beta") == 1 and "مكتشفة، لم تُنسب بعد" in text
+    assert not any(raw in text for raw in ("-100901", "-100902", "CH-000901", "CANONICAL", "UNCLAIMED"))
 
 
 @pytest.mark.asyncio

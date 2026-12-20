@@ -22,7 +22,7 @@ _TARGET_SHARE = re.compile(rf"(?<![\w.+-])({_NUMBER})\s*%\s*(?:each\b|per\s+targ
 _TARGET_PREFIX = r"[ \t]*(?:TP|target|الهدف)[ \t]*([1-9][0-9]?)(?![0-9])"
 _TARGET_INDEX = re.compile(r"^" + _TARGET_PREFIX + r"(?=[ \t:.–-]|$)", re.IGNORECASE)
 _TARGET_ROW = re.compile(
-    rf"^{_TARGET_PREFIX}(?:[ \t]*[:.–-][ \t]*|[ \t]+)\$?({_PRICE})"
+    rf"^{_TARGET_PREFIX}(?:[ \t]+TP\1(?![0-9]))?(?:[ \t]*[:.–-][ \t]*|[ \t]+)\$?({_PRICE})"
     rf"(?:[ \t]*(?:\(({_NUMBER})[ \t]*%\)|(?:·[ \t]*الحصة[ \t]*:[ \t]*)?({_NUMBER})[ \t]*%))?[ \t]*$", re.IGNORECASE,
 )
 _COMPACT_TARGETS = re.compile(
@@ -51,6 +51,7 @@ def _verified_target_shares(text: str, reading: dict) -> tuple[bool, str | None,
     This does not parse a new executable target or reorder the AI record. Missing markers, mixed forms,
     duplicate numbers/prices, unbound weights and order disagreements are held for manual review.
     """
+    text = text.translate(dict.fromkeys(map(ord, "\u2066\u2067\u2068\u2069")))
     lines = [line for line in text.splitlines() if _TARGET_INDEX.match(line)]
     each = _TARGET_SHARE.findall(text)
     each_claim = each[0] if len(each) == 1 else None

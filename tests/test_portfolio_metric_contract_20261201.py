@@ -10,7 +10,7 @@ def report():
         def __init__(self,session):pass
         def get_activated_portfolio_summary(self,uid,watched_channel_id=None):
             assert uid==42
-            return {'total_trades':2,'winning_trades':2,'aggregate_score':Decimal('4.90'),'total_profit':Decimal('4.90'),'total_loss':Decimal(0)}
+            return {'total_trades':2,'winning_trades':2,'aggregate_score':Decimal('4.90'),'total_profit':Decimal('4.90'),'total_loss':Decimal(0),'weighted_sum':Decimal('4.90'),'weighted_trades':2}
     return PerformanceService(Repo).get_trader_performance_report(None,42)
 
 
@@ -27,17 +27,17 @@ def test_nonzero_aggregate_is_accurate_not_fabricated_portfolio_pnl():
     assert r['aggregate_score']=='4.90%' and r['win_rate_pct']=='100.00%'
     assert 'total_pnl_pct' not in r
     text,_=render(r)
-    assert '4.90%' in text and '100.00%' in text and 'Total PnL:' not in text
-    assert 'Closed activated personal trades: <b>2</b>' in text
-    assert 'Not portfolio PnL.' in text
+    assert '4.90%' in text and '100.00%' not in text and 'Total PnL:' not in text
+    assert 'صفقات شخصية مفعّلة ومغلقة بنتيجة: <b>2</b>' in text
+    assert 'ليست عائد رأس مال' in text
 
 
 def test_missing_metric_is_unavailable_not_zero_and_logs_count_only_open_direct():
     text,kw=render({},direct_active_count=0,direct_watchlist_count=0,tracked_watchlist_count=3)
-    assert 'Sum of closed-trade price returns: <b>Unavailable</b>' in text
+    assert 'صفقات شخصية مفعّلة ومغلقة بنتيجة: <b>غير متاح</b>' in text
     labels=[b.text for row in kw['reply_markup'].inline_keyboard for b in row]
-    assert any('My Logs (0)' in x for x in labels)
-    assert any('Tracked Signals (3)' in x for x in labels)
+    assert any('سجل صفقاتي (0)' in x for x in labels)
+    assert any('التوصيات المتابَعة (3)' in x for x in labels)
 
 
 def test_summary_query_is_personal_closed_activated_not_channel_recommendations():
@@ -63,10 +63,10 @@ def test_summary_query_is_personal_closed_activated_not_channel_recommendations(
 
 def test_combined_navigation_counts_are_not_presented_as_personal_trades():
     text, kw = render(report(), personal_pending_count=0, personal_active_count=0)
-    assert 'Personal trades — pending: <b>0</b> · active: <b>0</b>' in text
-    assert 'your own recommendations if you are an analyst' in text
+    assert 'صفقات شخصية: 0 بانتظار التفعيل، 0 مفعّلة' in text
+    assert 'العناصر تشمل الصفقات الشخصية والتوصيات المتابَعة وتوصياتك إن كنت محللاً' in text
     buttons = [b for row in kw['reply_markup'].inline_keyboard for b in row]
-    assert buttons[0].text == '🚀 All active items (0)'
-    assert buttons[1].text == '👁️ All watchlist items (3)'
+    assert buttons[0].text == '🚀 كل العناصر المفعّلة (0)'
+    assert buttons[1].text == '👁️ كل عناصر المتابعة (3)'
     assert buttons[0].callback_data.endswith(':activated:1')
     assert buttons[1].callback_data.endswith(':watchlist:1')

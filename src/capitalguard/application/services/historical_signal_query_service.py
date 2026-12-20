@@ -4,13 +4,15 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Iterable
 
-from sqlalchemy import select
+from sqlalchemy import and_, select
 from sqlalchemy.orm import Session
 
 from capitalguard.infrastructure.db.models import (
     HistoricalSignal,
     HistoricalSignalAttribution,
     HistoricalSignalEvidence,
+    PublicationDelivery,
+    PublishedMessage,
 )
 
 from .channel_audit_scope import PUBLIC_PREVIEW_SOURCE
@@ -19,6 +21,19 @@ from .channel_audit_scope import PUBLIC_PREVIEW_SOURCE
 def outside_public_channel_preview():
     """Operational consumers must not adopt private audit evidence as history."""
     return ~HistoricalSignal.evidence.has(HistoricalSignalEvidence.source_kind == PUBLIC_PREVIEW_SOURCE)
+
+
+def outside_own_system_publication():
+    """Accounting only: do not count a system post again as a historical performance sample."""
+    delivery, post, evidence = PublicationDelivery, PublishedMessage, HistoricalSignalEvidence
+    matched = (select(delivery.id).select_from(delivery).join(post, and_(
+        post.recommendation_id == delivery.recommendation_id,
+        post.telegram_channel_id == delivery.telegram_channel_id,
+        post.telegram_message_id == delivery.telegram_message_id,
+    )).where(delivery.operation == "CREATE", delivery.status == "SENT", delivery.sent_at.is_not(None),
+             delivery.telegram_channel_id == evidence.telegram_channel_id,
+             delivery.telegram_message_id == evidence.telegram_message_id).correlate(evidence).exists())
+    return ~HistoricalSignal.evidence.has(and_(evidence.source_kind == "TELEGRAM_FORWARD", matched))
 
 
 class HistoricalSignalQueryService:

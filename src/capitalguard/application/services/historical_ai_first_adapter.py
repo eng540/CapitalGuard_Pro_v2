@@ -199,7 +199,7 @@ def market_statement(raw_text: Optional[str]) -> Optional[str]:
     """Report explicit market words only; two named markets stay a conflict."""
     text = raw_text or ""
     spot = re.search(r"(?<![\w])(?:spot|سبوت|(?:السوق\s+)?الفوري|فوري)(?![\w])", text, re.IGNORECASE)
-    fut = re.search(r"\b(?:futures?|perp(?:etual)?s?)\b|(?<=[A-Z0-9])_PERP\b|فيوتشر|(?<![\w])(?:ال)?عقود\s*(?:ال)?آجلة(?![\w])", text, re.IGNORECASE)
+    fut = re.search(r"\b(?:futures?|perps?|perpetual)\b|(?<=[A-Z0-9])_PERP\b|فيوتشر|(?<![\w])(?:ال)?عقود\s*(?:ال)?آجلة(?![\w])", text, re.IGNORECASE)
     return "BOTH" if spot and fut else "SPOT" if spot else "FUTURES" if fut else None
 
 
@@ -210,7 +210,7 @@ def stated_market(raw_text: Optional[str]) -> Optional[str]:
 
 def _plain(value: Any) -> Optional[str]:
     d = _dec(value)
-    return None if d is None else format(d.normalize() if d == d.to_integral() else d, "f")
+    return None if d is None or not d.is_finite() else format(d.normalize() if d == d.to_integral() else d, "f")
 
 
 # Blockers that only mean "this reading is not fully matched to the text": the reading is complete and well formed, so
@@ -304,6 +304,66 @@ def adapt(record: Any, raw_text: Optional[str], leverage: Optional[str] = None, 
         },
     }
 
+
+
+def authoritative_receipt(receipt) -> bool:
+    meta = getattr(receipt, "metadata_json", None) or {}
+    return (meta.get("intake_mode") == "DIRECT_AUTO" and not meta.get("media")
+            and getattr(receipt, "source_origin_type", None) == "CHANNEL"
+            and getattr(receipt, "source_chat_id", None) is not None
+            and getattr(receipt, "source_message_id", None) is not None)
+
+
+def authoritative_record(record: dict, raw_text: str) -> Optional[dict]:
+    """Validate one reading, never replace it with candidates from the source text."""
+    from capitalguard.application.services.financial_consistency_service import FinancialConsistencyService
+    from capitalguard.application.services.historical_ai_routing_record import raw_text_sha256
+    from capitalguard.application.services.historical_single_truth import RECORD_MODE
+    from capitalguard.application.services.historical_structured_review import source_review
+
+    original = record.get("final_reading") or {}
+    if not original:
+        return None
+    text = effective_text(record, raw_text) or ""
+    fallback = record.get("mode") == "LOCAL_FALLBACK"
+    targets = [t for t in (original.get("targets") or []) if isinstance(t, dict)]
+    structure = source_review(record, text)
+    issues = list(structure["issues"])
+    if record.get("raw_text_sha256") != raw_text_sha256(text):
+        issues.append(("SOURCE_CHANGED", "text"))
+    declared_market = market_statement(text)
+    supplied_market = str(original.get("market") or "").upper()
+    if declared_market == "BOTH" or (supplied_market and declared_market and supplied_market != declared_market):
+        issues.append(("MARKET_CONFLICT", "market"))
+    if declared_market in {"SPOT", "FUTURES"} and not supplied_market:
+        issues.append(("MARKET_NOT_CARRIED", "market"))
+    # Text verifies whether the selected reading's own market was stated; it never fills an AI omission.
+    market = supplied_market if supplied_market == declared_market and supplied_market in {"SPOT", "FUTURES"} else None
+    check = FinancialConsistencyService().check(side=original.get("side"), entry=original.get("entry"),
+                                                  stop_loss=original.get("stop_loss"), targets=targets)
+    errors = {"LONG_STOP_MUST_BE_BELOW_ENTRY": "stop_loss", "SHORT_STOP_MUST_BE_ABOVE_ENTRY": "stop_loss",
+              "LONG_TARGET_MUST_BE_ABOVE_ENTRY": "targets", "SHORT_TARGET_MUST_BE_BELOW_ENTRY": "targets",
+              "LONG_TARGETS_NOT_ASCENDING": "targets", "SHORT_TARGETS_NOT_DESCENDING": "targets",
+              "TARGET_CLOSE_PERCENT_INVALID": "targets", "TARGET_CLOSE_PERCENT_OVER_100": "targets"}
+    issues.extend((code, errors[code]) for code in check.errors if code in errors)
+    shares = [_dec(row.get("close_percent")) for row in targets if row.get("close_percent") is not None]
+    if shares and all(value is not None for value in shares) and any(value != 0 for value in shares):
+        total = sum(shares)
+        if total != 100 and not any(code == "SHARES_NOT_CARRIED" for code, _ in issues):
+            issues.append(("SHARES_NOT_CARRIED", "targets"))
+            structure["invalid_target_share_total"] = format(total.normalize(), "f")
+    structure["issues"] = list(dict.fromkeys(issues))
+    prices = [_plain(t["price"]) for t in targets if t.get("price") is not None]
+    levels = [{"price": _plain(t["price"]), "price_to": None,
+               "pct": t.get("close_percent") if t.get("pct_observed") is True and structure["explicit_target_shares_matched"] else None}
+              for t in targets if t.get("price") is not None]
+    return {"mode": RECORD_MODE, "authoritative_projection": True,
+            "reading_source": "local_fallback" if fallback else "ai",
+            "needs_review": bool(issues), "structured_review": structure,
+            "reading": {"asset": original.get("asset"), "side": original.get("side"), "entry": _plain(original.get("entry")),
+                        "stop_loss": _plain(original.get("stop_loss")), "targets": prices, "target_levels": levels,
+                        "market": market, "entry_high": _plain(original.get("entry_high")),
+                        "leverage": original.get("leverage"), "stop_close": original.get("stop_close")}}
 
 def review_reason_lines(record: Any, raw_text: Optional[str] = None) -> list:
     """Arabic lines naming each blocker with its field, for the card of a record that cannot be replayed yet."""

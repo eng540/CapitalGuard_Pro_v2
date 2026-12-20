@@ -135,9 +135,7 @@ def test_store_missing_receipt_returns_false_and_error_logs_type_only(caplog):
 
 def test_handler_decision_path_is_ai_only_and_never_the_local_reader():
     import inspect
-    wrapper = inspect.getsource(h.direct_historical_forward_handler)
-    assert "_process_direct_historical_forward(" in wrapper
-    src = inspect.getsource(h._process_direct_historical_forward)
+    src = inspect.getsource(h.direct_historical_forward_handler)
     # Owner 50594998: the text decision comes from the verified AI reader only; route_text (local-first) is not on the path.
     assert "route_text_ai_first_verified(" in src and "decision = await route_text(" not in src
     assert src.index("stage_owned_direct_intake") < src.index("queue_telegram_after_commit(")

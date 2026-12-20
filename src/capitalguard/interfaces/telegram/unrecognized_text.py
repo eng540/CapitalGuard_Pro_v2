@@ -156,7 +156,7 @@ async def take_snapshot(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 log.warning('explicit audit read failed: error_type=%s', type(exc).__name__)
             raise ApplicationHandlerStop
         pending = bool(context.user_data.get(KEY_AWAITING_INPUT) or context.user_data.get("last_input_state"))
-        handled = text.startswith("/") or pending or would_be_handled(context.application, update)
+        handled = would_be_handled(context.application, update) if text.startswith("/") else pending or would_be_handled(context.application, update)
         context.chat_data[SNAPSHOT_KEY] = (update.update_id, handled)
     except ApplicationHandlerStop:
         raise
@@ -192,6 +192,19 @@ async def reply_if_unhandled(update: Update, context: ContextTypes.DEFAULT_TYPE)
         log.warning("unrecognized_text reply failed: error_type=%s", type(exc).__name__)
 
 
+async def reply_to_unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    snap = context.chat_data.pop(SNAPSHOT_KEY, None)
+    if snap != (update.update_id, False):
+        return
+    token = ((update.message.text or "").split(maxsplit=1) or [""])[0]
+    if "@" in token and token.rsplit("@", 1)[1].lower() != (context.bot.username or "").lower():
+        return
+    await update.message.reply_text(
+        "الأمر غير معروف. للمساعدة استخدم /help، ولعرض الأوامر استخدم /commands.",
+        reply_parameters=ReplyParameters(message_id=update.message.message_id, allow_sending_without_reply=True),
+    )
+
+
 async def reply_to_typed_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """A photo sent directly (not forwarded) had no handler at all: silence. Read it like a forwarded chart; with no
     channel origin the reply is the reading only (nothing staged). Only when no other handler took the update."""
@@ -219,6 +232,9 @@ async def reply_to_typed_photo(update: Update, context: ContextTypes.DEFAULT_TYP
 def register_unrecognized_text_handler(application: Application) -> None:
     application.add_handler(TypeHandler(Update, take_snapshot), group=-1)
     application.add_handler(CommandHandler('audit_text', ask_for_audit_text, filters=filters.ChatType.PRIVATE), group=3)
+    application.add_handler(MessageHandler(
+        filters.COMMAND & ~filters.FORWARDED & filters.ChatType.PRIVATE, reply_to_unknown_command,
+    ), group=3)
     application.add_handler(
         MessageHandler(
             filters.TEXT & ~filters.COMMAND & ~filters.FORWARDED & filters.ChatType.PRIVATE,

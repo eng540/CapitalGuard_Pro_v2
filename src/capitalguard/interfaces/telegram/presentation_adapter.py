@@ -356,7 +356,7 @@ def build_card(
         VisualCardState.INCOMPLETE: "تم الاستخراج ويحتاج استكمالًا بسيطًا",
         VisualCardState.UNAVAILABLE: "تعذر تجهيز التوصية مؤقتًا",
     }[state]
-    route_label = ("اختبار من منشور النظام نفسه" if provenance.get("system_publication_test") else _route_badge(temporal_route))
+    route_label = _route_badge(temporal_route)
     asset = _value(candidate, "asset", _value(candidate, "symbol"))
     side = _value(candidate, "side", _value(candidate, "direction"))
     entry = _value(candidate, "entry", _value(candidate, "entry_price"))
@@ -389,6 +389,7 @@ def build_card(
         f"<b>{status_title}</b>",
         f"الحالة: {_text(route_label)}",
         f"المصدر: {_text(source_title)}",
+        *(["طريقة القراءة: بديل محلي؛ لم تتوفر قراءة الذكاء الاصطناعي"] if provenance.get("reading_source") == "local_fallback" else []),
         f"وقت النشر: {_source_time_text(source_timestamp, aden=historical)}",
         "",
         f"الأصل: <code>{_text(asset)}</code>",
@@ -473,7 +474,23 @@ def _review_card_fields(candidate: Any, provenance: Mapping[str, Any]) -> tuple[
             details.append("شرط إغلاق شمعة الوقف لا يطابق الشرط المكتوب أو لم يُقرأ كاملًا")
         elif code == "MULTI_ENTRY":
             details.append("المصدر يذكر أكثر من سعر دخول؛ لا تكفي قراءة سعر واحد")
-    if (provenance.get("market_resolution") or {}).get("source") == "CONFLICT":
+    geometric = {
+        "LONG_STOP_MUST_BE_BELOW_ENTRY": "وقف الخسارة يجب أن يكون أدنى من الدخول في توصية شراء",
+        "SHORT_STOP_MUST_BE_ABOVE_ENTRY": "وقف الخسارة يجب أن يكون أعلى من الدخول في توصية بيع",
+        "LONG_TARGET_MUST_BE_ABOVE_ENTRY": "أهداف الشراء يجب أن تكون أعلى من سعر الدخول",
+        "SHORT_TARGET_MUST_BE_BELOW_ENTRY": "أهداف البيع يجب أن تكون أدنى من سعر الدخول",
+        "LONG_TARGETS_NOT_ASCENDING": "أسعار أهداف الشراء ليست مرتّبة تصاعديًا",
+        "SHORT_TARGETS_NOT_DESCENDING": "أسعار أهداف البيع ليست مرتّبة تنازليًا",
+        "TARGET_CLOSE_PERCENT_INVALID": "حصة هدف خارج المجال من صفر إلى 100%",
+        "TARGET_CLOSE_PERCENT_OVER_100": "مجموع حصص الأهداف يتجاوز 100%",
+        "MARKET_CONFLICT": "السوق المقروء لا يطابق التصريح الواضح في النص أو أن النص يذكر سوقين",
+        "MARKET_NOT_CARRIED": "النص يصرّح بالسوق، لكن القراءة لم تنقل السوق المذكور",
+        "SOURCE_CHANGED": "النص الحالي ليس النص الذي قرأه القارئ",
+    }
+    details.extend(geometric[code] for code, _ in review.get("issues") or []
+                   if code in geometric and not (code == "TARGET_CLOSE_PERCENT_OVER_100" and review.get("invalid_target_share_total")))
+    if (provenance.get("market_resolution") or {}).get("source") == "CONFLICT" and not any(
+            code == "MARKET_CONFLICT" for code, _ in review.get("issues") or []):
         details.append("المصدر يذكر سوقين مختلفين")
     for field in provenance.get("conflicting_fields") or []:
         if not isinstance(field, str):
@@ -483,27 +500,11 @@ def _review_card_fields(candidate: Any, provenance: Mapping[str, Any]) -> tuple[
         labels = review_field_labels([field])
         if field != "targets" and labels and len(values) > 1:
             details.append(f"{labels[0]}: ظهرت له قيم مختلفة في المصدر")
+        elif labels and not any(issue_field == field or {str(issue_field), field} <= {"target", "targets"}
+                                 for _, issue_field in review.get("issues") or []):
+            details.append(f"{labels[0]}: تعذّر توثيق التعارض من القيم المتاحة")
     return review_field_labels(missing), list(dict.fromkeys(details))
 
-
-def _system_publication_test_lines(report: Mapping[str, Any]) -> list[str]:
-    states = {"MATCH": "مطابق", "DIFFERENT": "مختلف عن المسجّل", "UNAVAILABLE": "غير متاح للمقارنة",
-              "UNVERIFIED": "لم يتأكد من نص المنشور"}
-    names = {"asset": "الأصل", "side": "الاتجاه", "market": "السوق", "entry": "الدخول \u2066Entry\u2069",
-             "stop_loss": "وقف الخسارة \u2066Stop Loss\u2069", "target_count": "عدد الأهداف", "leverage": "الرافعة \u2066Leverage\u2069"}
-    headline = "مطابقة كاملة مع التوصية الأصلية المسجّلة" if report.get("complete") else "لم تثبت المطابقة الكاملة"
-    lines = ["", f"<b>{headline}</b>"]
-    for field, index, result in report.get("rows") or []:
-        if field in ("target_price", "target_share"):
-            metric = "السعر" if field == "target_price" else "الحصة"
-            label = f"الهدف {index} \u2066TP{index}\u2069 ({metric})"
-        else:
-            label = names[field]
-        lines.append(f"{label}: {states[result]}")
-    if report.get("truncated"):
-        lines.append("الجدول يعرض أول 12 هدفًا؛ بقية الأهداف لم تُراجع في هذه البطاقة.")
-    lines.append("المقارنة تقرأ حقول التوصية المسجّلة وقت الاختبار. لا تدخل في التدقيق الخارجي ولا تضيف نتيجة أداء.")
-    return lines
 
 def structured_review_card_lines(structure: dict, *, include_terms=True) -> list[str]:
     lines = []
@@ -602,10 +603,6 @@ def build_single_result_card(
         callback_data_factory=callback_data_factory,
     )
     lines = [base.text]
-    system_test = (provenance or {}).get("system_publication_test")
-    if system_test:
-        return TelegramCardView("\n".join([*lines, *_system_publication_test_lines(system_test)]),
-                                base.reply_markup, base.visual_state, base.actions)
     historical = str(temporal_route or "").strip().upper() == "HISTORICAL_CANDIDATE"
     replay = replay_result or {}
     duplicate = bool(replay.get("duplicate")) or str(replay.get("status") or "").upper() == "ALREADY_REGISTERED" or bool(_value(candidate, "_duplicate_resolution"))

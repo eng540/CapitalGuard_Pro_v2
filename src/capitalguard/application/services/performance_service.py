@@ -32,6 +32,19 @@ class PerformanceService:
                 weighted=summary.get("weighted_trades"), legacy=summary.get("legacy_trades"),
                 incomplete=summary.get("incomplete_trades"),
                 unavailable={"NO_RESULT": int(summary.get("unavailable_trades") or 0)}),
+            "basis_groups": [
+                {"basis": basis, "count": int(summary.get(count) or 0),
+                 "sum": f"{value.quantize(Decimal('0.01'), ROUND_HALF_UP)}%" if (value := summary.get(amount)) is not None else None}
+                for basis, count, amount in (("WEIGHTED_EXITS", "weighted_trades", "weighted_sum"),
+                                             ("LEGACY_LAST_EXIT", "legacy_trades", "legacy_sum"),
+                                             ("EXITS_INCOMPLETE", "incomplete_trades", "incomplete_sum"))
+                if summary.get(count)
+            ],
+            "closed_window": {
+                "first": summary.get("first_closed_at").isoformat() if summary.get("first_closed_at") else None,
+                "last": summary.get("last_closed_at").isoformat() if summary.get("last_closed_at") else None,
+                "dated": int(summary.get("dated_trades") or 0),
+            },
             "aggregate_score": f"{aggregate_score.quantize(Decimal('0.01'), ROUND_HALF_UP)}%",
             "win_rate_pct": f"{win_rate.quantize(Decimal('0.01'), ROUND_HALF_UP)}%",
             "profit_factor": f"{profit_factor.quantize(Decimal('0.01'), ROUND_HALF_UP)}" if profit_factor != Decimal("inf") else "Infinite",

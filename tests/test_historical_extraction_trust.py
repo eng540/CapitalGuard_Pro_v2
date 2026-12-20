@@ -1,11 +1,13 @@
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
 import pytest
 
 from capitalguard.application.services.historical_semantic_materialization_service import HistoricalSemanticMaterializationService
 from capitalguard.interfaces.telegram import historical_forwarding_handler as handler
 from capitalguard.interfaces.telegram.presentation_adapter import build_single_result_card
-from tests.test_historical_forwarding_auto_progression import FakeProvider, HistoricalForwardingService, SOURCE_TIME, _auto_batch
+from tests.test_historical_forwarding_auto_progression import FakeProvider, HistoricalForwardingService, _auto_batch
+from capitalguard.application.services.historical_market_replay_service import MarketCandle
 from unittest.mock import AsyncMock
 
 from capitalguard.application.services import historical_ai_routing as route
@@ -23,7 +25,7 @@ TEXT = """BTCUSDT · بيع · العقود الآجلة
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["exact", "missing_stop", "bad_total", "no_market", "mismatched_share"])
+@pytest.mark.parametrize("case", ["exact", "missing_stop", "bad_total", "no_market", "mismatched_share", "wrong_side"])
 async def test_closed_historical_source_card_and_gate(db_session, monkeypatch, case):
     from capitalguard.config import settings
     monkeypatch.setattr(settings, "HISTORICAL_ASSUMED_MARKET_REPLAY_ENABLED", True)
@@ -33,12 +35,15 @@ async def test_closed_historical_source_card_and_gate(db_session, monkeypatch, c
     if case == "missing_stop":
         text = text.replace("وقف الخسارة: 46,789.4835\n", "")
         stop = None
+    if case == "wrong_side":
+        text = text.replace("46,789.4835", "46,500.00")
+        stop = "46500"
     if case == "bad_total":
         text = text.replace("الحصة: 20%", "الحصة: 10%")
     if case == "no_market":
         text = text.replace(" · العقود الآجلة", "")
     reply = {"status": "success", "data": {"asset": "BTCUSDT", "side": "SHORT", "entry": "46568",
-        "stop_loss": stop, "targets": [{"price": p, "close_percent": n} for p, n in zip(
+        "stop_loss": stop, "market": None if case == "no_market" else "FUTURES", "targets": [{"price": p, "close_percent": n} for p, n in zip(
             ("46464.7842", "46418.2263", "46371.6684"),
             (50 if case == "mismatched_share" else 30, 30 if case == "mismatched_share" else 50, 10 if case == "bad_total" else 20))]}}
     decision, unread = await route.route_text_ai_first_verified(route.NO_LOCAL, text,
@@ -46,14 +51,27 @@ async def test_closed_historical_source_card_and_gate(db_session, monkeypatch, c
     decision, contract = gate_ai_decision(decision, text, route.NO_LOCAL)
     record = live_record(decision, text, route.NO_LOCAL, None, contract)
     record["unread_numbers"] = unread
-    batch, receipt, revision, _ = _auto_batch(db_session, raw_text=text)
+    source_time = datetime(2026, 12, 20, 8, 28, 1, tzinfo=timezone.utc)
+    batch, receipt, revision, _ = _auto_batch(db_session, raw_text=text, source_time=source_time)
     reading = handler._json_safe_reading(decision.data)
-    receipt.metadata_json = {**receipt.metadata_json, "ai_routing": record, "decision_reading": reading}
+    receipt.metadata_json = {**receipt.metadata_json, "intake_mode": "DIRECT_AUTO", "ai_routing": record, "decision_reading": reading}
     db_session.flush()
-    projection = HistoricalSemanticMaterializationService().materialize_revision(db_session, revision_id=revision.id)
-    provider = FakeProvider()
+    service = HistoricalSemanticMaterializationService()
+    def unexpected_local_parser(*args, **kwargs):
+        raise AssertionError("Local candidate extraction ran alongside the selected AI reading")
+    monkeypatch.setattr(service.candidate_service, "extract", unexpected_local_parser)
+    projection = service.materialize_revision(db_session, revision_id=revision.id, default_market="FUTURES")
+    assert projection["reading_source"] == "ai" and projection["field_evidence"] == {}
+    # Synthetic complete coverage for a short: entry, then a different target on each candle. No live/provider claim.
+    candles = [MarketCandle(asset="BTCUSDT", market="Futures",
+        open_time=source_time.replace(second=0) + timedelta(minutes=i),
+        open=Decimal(o), high=Decimal(h), low=Decimal(l), close=Decimal(c), volume=1, data_source="ACCEPTANCE_FIXTURE")
+        for i, (o, h, l, c) in enumerate((("46580","46590","46540","46560"), ("46560","46580","46550","46568"),
+                                         ("46568","46570","46460","46485"), ("46485","46499","46410","46430"),
+                                         ("46430","46441","46350","46365"), ("46365","46380","46351","46360")), 0)]
+    provider = FakeProvider(candles)
     outcome = HistoricalForwardingService().auto_progress_canonical_batch(
-        db_session, batch_id=batch.id, replay_end=SOURCE_TIME + timedelta(minutes=10), limit=1, provider=provider)
+        db_session, batch_id=batch.id, replay_end=source_time.replace(second=0) + timedelta(minutes=6), limit=1, provider=provider)
     item = outcome["items"][0]
     candidate = handler._mark_market_assumption(handler._card_data_with_reading(
         {}, projection.get("canonical"), reading, projection.get("status")), projection)
@@ -64,16 +82,25 @@ async def test_closed_historical_source_card_and_gate(db_session, monkeypatch, c
     if case == "missing_stop":
         assert "حقول ناقصة: سعر الوقف" in card and provider.calls == 0
         assert "لا محاكاة بعد: استكمل الحقول الناقصة أعلاه" in card
-    else:
+    elif case != "wrong_side":
         assert "46789.4835" in card and "حقول ناقصة: سعر الوقف" not in card
     if case == "bad_total":
         assert "مجموع الحصص المكتوبة 90%" in card and provider.calls == 0
     elif case == "mismatched_share":
         assert "تعذّر ربط كل حصة" in card and provider.calls == 0
+    elif case == "wrong_side":
+        assert "وقف الخسارة يجب أن يكون أعلى من الدخول في توصية بيع" in card and provider.calls == 0
     elif case != "missing_stop":
         assert projection["status"] == "SUCCESS", projection
         assert projection["canonical"]["market"] == "FUTURES"
         assert not handler._semantic_review_block(item) and provider.calls > 0
+        assert item["replay_status"] == "COMPLETED", item
+        assert item["lifecycle_status"] == "CLOSED_TARGETS", item
+        contract = item["measurement"]["result_contract"]
+        assert contract["availability"] == "MEASURED" and contract["market"] == "FUTURES", contract
+        assert Decimal(str(contract["value"])) == Decimal("0.31") and contract["complete"] is True, contract
+        assert contract["basis"] and contract["denominator"] == 1, contract
+        assert "المقام: توصية واحدة بنتيجة مقاسة" in card
         assert "حقول تحتاج تصحيحًا" not in card
         assert all(x in card for x in ("الهدف 1 TP1", "الهدف 2 TP2", "الهدف 3 TP3", "46464.7842", "46418.2263", "46371.6684", "30%", "50%", "20%"))
     assert "وقت النشر: 2026-12-20 11:28:01 (توقيت عدن)" in card
@@ -82,7 +109,27 @@ async def test_closed_historical_source_card_and_gate(db_session, monkeypatch, c
     assert "وقف الخسارة Stop Loss:" in card
     assert "الدخول Entry:" in card
     assert ("افتراضي، غير مذكور" in card) == (case == "no_market")
-    if case in {"missing_stop", "bad_total", "mismatched_share"}:
+    if case in {"missing_stop", "bad_total", "mismatched_share", "wrong_side"}:
         assert card.count("لا محاكاة بعد:") == 1
         assert card.count("مجموع الحصص المكتوبة") == (1 if case == "bad_total" else 0)
         assert "القيم قُرئت آلياً" not in card
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reader", ["SINGLE_TRUTH", "manual_batch"])
+async def test_absent_stop_stays_absent_through_single_truth_and_batch(db_session, reader):
+    from capitalguard.application.services.historical_single_truth import projection_from_record, route_text_single_truth
+    from tests.test_historical_handler_single_truth_20261201 import GOOD_REPLY, TEXT as ENGLISH_SAMPLE
+    text = ENGLISH_SAMPLE.replace(" stop 90", "")
+    batch, receipt, _, projection = _auto_batch(db_session, raw_text=text)
+    if reader == "SINGLE_TRUTH":
+        ai = AsyncMock(return_value={**GOOD_REPLY, "stop_loss": {"value": None, "evidence": ""}})
+        decision, record = await route_text_single_truth(text, ai)
+        assert decision.data.get("stop_loss") is None and record["needs_review"]
+        receipt.metadata_json = {**receipt.metadata_json, "ai_routing": record}
+        projection = projection_from_record(record, {}, None)
+    assert projection["canonical"].get("stop_loss") is None and "stop_loss" in projection["missing_fields"]
+    provider = FakeProvider()
+    outcome = HistoricalForwardingService().auto_progress_canonical_batch(
+        db_session, batch_id=batch.id, replay_end=receipt.source_message_timestamp + timedelta(minutes=10), limit=1, provider=provider)
+    assert provider.calls == 0 and outcome["review_required"] == 1

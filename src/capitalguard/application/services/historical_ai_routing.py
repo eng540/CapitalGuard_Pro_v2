@@ -124,6 +124,9 @@ def _hydrate(raw: Any, *, retain_missing_stop: bool = False) -> Optional[dict[st
     elif not asset.endswith(("USDT", "USDC")):
         asset += "USDT"   # a bare base (XRP) is the USDT pair; the contract still matches the written base in the text
     out = {"asset": asset, "side": side, "entry": entry, "stop_loss": stop, "targets": targets}
+    market = str(raw.get("market") or "").upper()
+    if retain_missing_stop and market in {"SPOT", "FUTURES"}:
+        out["market"] = market
     high = _dec(raw.get("entry_high")) if raw.get("entry_high") not in (None, "") else None
     if high is not None and high > 0 and high != entry:
         out["entry_high"] = high  # second entry of the same post = entry range (owner 50771990, option 1)
@@ -218,7 +221,7 @@ def _carry_closing_facts(local_data: dict[str, Any], hydrated: dict[str, Any]) -
         return {}
 
 
-def _mark_stated_splits(hydrated: dict[str, Any], text: str) -> dict[str, Any]:
+def _mark_stated_splits(hydrated: dict[str, Any], text: str, *, allow_source_fill: bool = True) -> dict[str, Any]:
     """The AI's close_percent set is marked `pct_observed` only when it is a complete set (sums to 100, not the trivial
     0..0/100 default) and every non-zero value is printed as N% in the message. Otherwise the set stays an AI default and
     no consumer treats it as a stated split. The model reports, code verifies."""
@@ -247,7 +250,7 @@ def _mark_stated_splits(hydrated: dict[str, Any], text: str) -> dict[str, Any]:
             # reports the equal set; code only verifies the post prints that value with an each-phrase.
             (only,) = need
             stated = bool(re.search(rf"(?<![\w.]){re.escape(('%g' % only))}\s*%\s*(?:each|per\s+target|لكل\s+هدف|لكل)", str(text or ""), re.IGNORECASE))
-    if not stated:
+    if not stated and allow_source_fill:
         printed_split = _splits_printed_beside_targets(targets, text)
         if printed_split is not None:
             for t, v in zip(targets, printed_split):
@@ -366,7 +369,7 @@ async def route_text_ai_first(
             return failed("AI_" + (code.upper() if code and code.replace("_", "").isalnum() and len(code) <= 40 else "UNKNOWN_ERROR"))
         return RoutingDecision(NON_SIGNAL, False, "UNPARSED", local.parser_path, {}, "AI_NO_SIGNAL")
     hydrated = _hydrate(reply.get("data"), retain_missing_stop=retain_missing_stop)
-    if hydrated is not None:
+    if hydrated is not None and not retain_missing_stop:
         hydrated = _apply_unit_fix(text, hydrated)
     if hydrated is None:
         return failed("AI_UNUSABLE_DATA")
@@ -388,7 +391,7 @@ async def route_text_ai_first(
     record = _carry_closing_facts(d, hydrated)
     if _kind == "ANALYSIS" and _chart_basis:
         record["inferred_from_chart"] = True  # owner: chart-based values are accepted as inferred with evidence, never as stated
-    record.update(_mark_stated_splits(hydrated, text))
+    record.update(_mark_stated_splits(hydrated, text, allow_source_fill=not retain_missing_stop))
     if _logic_flags:
         # D28b (owner 63130801): a logic conflict (stop or target on the wrong side, targets out of order) never voids
         # the model's reading. It travels named; the simulator's own sanity rule decides whether a result exists.
@@ -523,6 +526,11 @@ async def route_text_ai_first_verified(local, text, ai_call, consistency=None, d
     (decision, unread) where `unread` lists the numbers still not carried (empty when the reading is complete).
     Generic check, no per-format rules (owner 50767844). Failures and no-signal answers are returned as they are."""
     from capitalguard.application.services.historical_reading_completeness import unread_numbers
+    from capitalguard.application.services.historical_ai_first_adapter import market_statement
+
+    explicit_market = market_statement(text) if retain_missing_stop else None
+    def market_carried(decision):
+        return explicit_market not in {"SPOT", "FUTURES"} or decision.data.get("market") == explicit_market
 
     import time as _time
 
@@ -543,9 +551,9 @@ async def route_text_ai_first_verified(local, text, ai_call, consistency=None, d
             break  # failure or no-signal: the retry queue and the sweeper own the next attempt
         unread = unread_numbers(text, decision.data)
         if (best is None or best.outcome != AI_PARSED
-                or (decision.data.get("stop_loss") is not None, -len(unread)) >
-                   (best.data.get("stop_loss") is not None, -len(best_unread))):
+                or (decision.data.get("stop_loss") is not None, market_carried(decision), -len(unread)) >
+                   (best.data.get("stop_loss") is not None, market_carried(best), -len(best_unread))):
             best, best_unread = decision, unread
-        if not unread and decision.data.get("stop_loss") is not None:
+        if not unread and decision.data.get("stop_loss") is not None and market_carried(decision):
             break
     return best, list(best_unread or [])

@@ -22,9 +22,10 @@ def test_partial_then_stop_card_shows_basis_close_reason_shares_and_no_residual_
     m = measure(Levels("LONG", D(100), D(90), (D(110), D(120)), (D("0.5"), D("0.5"))),
                 [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("SL", 9, "95")])
     text = measurement_card(m, shares=[50, 50])
-    assert "الربح/الخسارة: <code>+2.50%</code>" in text and "الأساس: قياس من أحداث السوق المخزنة" in text
+    assert "الربح/الخسارة: \u2066<code>+2.50%</code>" in text and "الأساس: قياس من أحداث السوق المخزنة" in text
     assert "أُغلق المتبقي بالوقف" in text  # close reason beside the result, separate from the sign
-    assert "TP1 <code>110.00</code>" in text and "الحصة 50%" in text and "TP2 <code>120.00</code>" in text
+    assert "الهدف 1 \u2066TP1\u2069 <code>110.00</code>" in text and "الحصة 50%" in text
+    assert "الهدف 2 \u2066TP2\u2069 <code>120.00</code>" in text
     assert "المتبقي:" not in text  # a stopped-out position has no residual
 
 
@@ -152,7 +153,7 @@ def test_stored_and_measurement_models_share_one_renderer_semantics():
     stored = stored_result_card_model(pnl_percentage=D("10"), pnl_basis="WEIGHTED_EXITS",
                                       exit_price=D(110), close_reason="MANUAL", market="Futures")
     text = render_result_card(stored)
-    assert "الربح/الخسارة: <code>+10.00%</code>" in text and "مخارج موزونة الحجم" in text
+    assert "الربح/الخسارة: \u2066<code>+10.00%</code>" in text and "مخارج موزونة الحجم" in text
 
 
 def test_closed_channel_card_targets_are_fixed_arabic_numbered_lines_with_shares():
