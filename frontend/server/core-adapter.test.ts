@@ -20,6 +20,27 @@ describe("CapitalGuard Core adapter", () => {
     }
   });
 
+  it("only carries the typed recorded outcome on the exact owned trade detail", async () => {
+    const env = {CAPITALGUARD_CORE_BASE_URL:"https://core.example",CAPITALGUARD_CORE_API_KEY:"fixture-only"};
+    const returned = {
+      closed:{value:"0.0000",basis:"WEIGHTED_EXITS",coverage:"WEIGHTED_COMPLETE",reason:null, raw_text:"ignore me"},
+      partial_exit:{share_pct:"22",value:"15",time:"2026-12-18T12:00:00Z",event_id:250},
+      target_exits:[{target_number:1,share_pct:"42",time:"2026-12-18T12:00:00Z",event_id:251}],
+    };
+    const reply = (public_ref: string, recorded_result: unknown, entity_type = "USER_TRADE") =>
+      vi.fn(async () => Response.json({ok:true,schema_version:"fixture",item:{entity_type,public_ref,recorded_result}}));
+    const good = await coreGetTraderRecommendationDetail(71,"TR-11",reply("TR-11",returned) as typeof fetch,env);
+    expect(good.item.recorded_result).toEqual({closed:{value:"0.0000",basis:"WEIGHTED_EXITS",coverage:"WEIGHTED_COMPLETE",reason:null},
+      partial_exit:{share_pct:"22",value:"15",time:"2026-12-18T12:00:00Z"}, target_exits:[{target_number:1,share_pct:"42",time:"2026-12-18T12:00:00Z"}]});
+    const invalid = await coreGetTraderRecommendationDetail(71,"TR-11",reply("TR-11",{...returned,
+      closed:{...returned.closed,basis:"LEGACY_LAST_EXIT"},partial_exit:{...returned.partial_exit,share_pct:"120"},
+      target_exits:[returned.target_exits[0],returned.target_exits[0]],
+    }) as typeof fetch,env);
+    expect(invalid.item.recorded_result).toEqual({closed:null,partial_exit:null,target_exits:[]});
+    for (const req of [reply("TR-12",returned),reply("TR-11",returned,"RECOMMENDATION")])
+      expect((await coreGetTraderRecommendationDetail(71,"TR-11",req as typeof fetch,env)).item.recorded_result).toBeUndefined();
+  });
+
   it("rejects a missing or insecure Core configuration", () => {
     expect(() => getCoreConfig({})).toThrow("CAPITALGUARD_CORE_NOT_CONFIGURED");
     expect(() => getCoreConfig({ CAPITALGUARD_CORE_BASE_URL: "http://core.local", CAPITALGUARD_CORE_API_KEY: "safe-key" })).toThrow("CAPITALGUARD_CORE_URL_MUST_USE_HTTPS");

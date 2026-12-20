@@ -3,6 +3,7 @@ import { trpc } from "@/lib/trpc";
 import { localizedUserTradeEventLabel } from "@/lib/user-trade-event-copy";
 import { recordedCandleWindow, recordedDecimal, recordedPrice, recordedShare, recordedUtcTimestamp } from "@/lib/recommendation-chart-values";
 import type { RecommendationChartLevel, RecommendationChartPlan } from "@shared/recommendation-chart";
+import type { CoreRecordedTradeResult } from "../../../server/core-adapter";
 
 const CandlePlot = lazy(() => import("./RecommendationCandles"));
 const levelClass = { entry: "text-cyan-200", stop: "text-rose-200", target: "text-emerald-200" };
@@ -25,18 +26,45 @@ function Metric({ value, suffix = "" }: {value: string | null; suffix?: string})
   return value === null ? <span className="text-slate-400">غير متاح</span> : <bdi dir="ltr" className="break-all font-mono tabular-nums">{value}{suffix}</bdi>;
 }
 
-function TradeResultLimit({ remainingLabel }: { remainingLabel: string }) {
-  const limit = "العائد الجزئي أو الكلي: لا ترد القيمة أو أساسها في القراءة الحالية لهذا السجل.";
+const closedBasisLabel = {
+  WEIGHTED_COMPLETE: "عائد سعري كلي على أساس خروجات موزونة",
+  LAST_EXIT_ONLY: "قيمة مسجّلة على أساس آخر خروج فقط. العائد الكلي غير مثبت.",
+  EXITS_INCOMPLETE: "قيمة مسجّلة بدليل خروجات غير مكتمل. العائد الكلي غير مثبت.",
+  UNCONFIRMED: "قيمة مسجّلة بأساس غير مؤكد. العائد الكلي غير مثبت.",
+  NO_RESULT: "لا نتيجة سعريّة مسجّلة قابلة للعرض.",
+};
+
+function TradeResultEvidence({ remainingLabel, result, levels }: { remainingLabel: string; result?: CoreRecordedTradeResult; levels: RecommendationChartLevel[] }) {
+  const closed = result?.closed;
+  const partial = result?.partial_exit;
+  const targetExits = result?.target_exits ?? [];
+  const missing = levels.filter(level => level.kind === "target" && !targetExits.some(exit => exit.target_number === level.number));
   return <section className="rounded-lg border border-white/10 bg-white/[.025] p-2.5 text-xs leading-5" aria-label="أساس النتيجة">
-      <h4 className="font-semibold text-slate-100">أساس النتيجة</h4>
-      <dl className="my-2 grid gap-1.5 [grid-template-columns:repeat(auto-fit,minmax(min(100%,8rem),1fr))]">
-        {["أساس النتيجة الجزئية", "أساس النتيجة الكلية"].map(label => <div key={label} className="rounded-md bg-slate-950/60 px-2 py-1.5">
-          <dt className="text-slate-300">{label}</dt><dd className="font-semibold text-slate-100">غير متاح</dd>
-        </div>)}
-        <div className="rounded-md bg-slate-950/60 px-2 py-1.5"><dt className="text-slate-300">الحجم المتبقي</dt><dd className="font-semibold text-slate-100"><bdi>{remainingLabel}</bdi></dd></div>
-      </dl>
-      <p className="text-slate-300">{limit} حدث الإغلاق والحجم المتبقي ليسا عائداً، ولا يُستنتج العائد من مستويات الرسم أو الشموع.</p>
-    </section>;
+    <h4 className="font-semibold text-slate-100">أساس النتيجة</h4>
+    <dl className="my-2 grid gap-1.5 [grid-template-columns:repeat(auto-fit,minmax(min(100%,8rem),1fr))]">
+      <div className="rounded-md bg-slate-950/60 px-2 py-1.5">
+        <dt className="text-slate-300">{closed ? "النتيجة المسجّلة عند الإغلاق" : "أساس النتيجة الكلية"}</dt>
+        <dd className="font-semibold text-slate-100"><Metric value={closed?.value ?? null} suffix="%" /></dd>
+        {closed && <dd className="text-slate-300">{closed.reason === "NOT_ACTIVATED" ? "لا تفعيل مسجّل لهذه الصفقة." : closedBasisLabel[closed.coverage]}</dd>}
+      </div>
+      <div className="rounded-md bg-slate-950/60 px-2 py-1.5">
+        <dt className="text-slate-300">{partial ? "آخر خروج جزئي يدوي" : "أساس النتيجة الجزئية"}</dt>
+        {partial ? <><dd className="text-slate-100">عائد سعر هذا الخروج: <Metric value={partial.value} suffix="%" /> · الحصة من الأصل: <Metric value={partial.share_pct} suffix="%" /></dd>
+          <dd className="text-slate-300"><UtcTime value={partial.time} /> · ليس عائدًا جزئيًا متراكمًا أو كليًا.</dd></>
+          : <dd className="text-slate-100">غير متاح</dd>}
+      </div>
+      <div className="rounded-md bg-slate-950/60 px-2 py-1.5"><dt className="text-slate-300">الحجم المتبقي</dt><dd className="font-semibold text-slate-100"><bdi>{remainingLabel}</bdi></dd></div>
+    </dl>
+    <h5 className="font-semibold text-slate-100">الحصص المنجزة من الأهداف</h5>
+    {targetExits.length ? <><ul className="my-1 grid gap-1">
+      {targetExits.map(exit => <li key={exit.target_number} className="rounded-md bg-slate-950/60 px-2 py-1">
+        الهدف {exit.target_number} وقت التسجيل: <Metric value={exit.share_pct} suffix="%" /> · <UtcTime value={exit.time} />
+      </li>)}
+      {missing.map(level => <li key={`unproved-${level.number}`} className="text-slate-300">الهدف {level.number}: غير متاح</li>)}
+    </ul><p className="text-slate-300">الحصص للوقائع المسجّلة وقتها، وليست حصص الخطة الحالية.</p></>
+      : <p className="text-slate-300">الحصص المنجزة غير متاحة من دليل هذا السجل.</p>}
+    {!closed && !partial && <p className="mt-1 text-slate-300">العائد الجزئي أو الكلي: لا ترد القيمة أو أساسها في القراءة الحالية لهذا السجل.</p>}
+  </section>;
 }
 
 type TradeTimeline = RecommendationChartPlan["events"];
@@ -46,6 +74,7 @@ type TradeDetail = {
   protectionLabel: string;
   source: {label: string; ref: string};
   timeline: TradeTimeline | null;
+  recordedResult?: CoreRecordedTradeResult;
 };
 
 function recordedLevelEvidence(timeline: TradeTimeline) {
@@ -133,7 +162,7 @@ export function RecommendationChart({ asset, market, plan, allowMarket = true, t
         <div className="flex flex-wrap justify-between gap-1"><span className={`font-semibold ${levelClass[level.kind]}`}>{levelName(level, Boolean(trade))}</span><Metric value={recordedPrice(level.price)}/></div>
         <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-slate-300">
           {level.kind !== "entry" && showPlannedMetrics ? <span>المسافة: <Metric value={recordedDecimal(level.distance_pct)} suffix="%"/></span> : null}
-          {level.kind === "target" ? <><span>الحصة: <Metric value={recordedShare(level.share_pct)} suffix="%"/></span>{showPlannedMetrics ? <span>العائد/المخاطرة: <Metric value={recordedDecimal(level.reward_risk)} suffix="×"/></span> : null}</> : null}
+          {level.kind === "target" ? <><span>{trade ? "الحصة المخططة" : "الحصة"}: <Metric value={recordedShare(level.share_pct)} suffix="%"/></span>{showPlannedMetrics ? <span>العائد/المخاطرة: <Metric value={recordedDecimal(level.reward_risk)} suffix="×"/></span> : null}</> : null}
           {level.kind === "target" && levelEvidence ? <LevelEvidence label="حالة الهدف" recorded={levelEvidence.targets.has(`TP${level.number}_HIT`)}/> : null}
           {level.kind === "stop" && levelEvidence && trade ? <>
             <LevelEvidence label="حالة الوقف" recorded={levelEvidence.stopHit}/>
@@ -164,7 +193,7 @@ export function RecommendationChart({ asset, market, plan, allowMarket = true, t
         </dd> : <dd className="mt-1 text-slate-300">لا تظهر محطة مسجّلة في هذه القراءة.</dd>}
       </div>
       </dl>
-      <div className="grid items-start gap-3 lg:grid-cols-[minmax(0,1.75fr)_minmax(0,1fr)]">{levels}<TradeResultLimit remainingLabel={trade.remainingLabel}/></div>
+      <div className="grid items-start gap-3 lg:grid-cols-[minmax(0,1.75fr)_minmax(0,1fr)]">{levels}<TradeResultEvidence remainingLabel={trade.remainingLabel} result={trade.recordedResult} levels={plan.levels}/></div>
       <h4 ref={plotHeading} tabIndex={-1} className="scroll-mt-20 pt-1 text-sm font-semibold text-slate-100">الرسم الكامل</h4>
     </> : null}
     <div className="space-y-1 rounded-lg border border-white/10 px-3 py-2 text-xs">

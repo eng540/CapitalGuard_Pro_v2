@@ -35,6 +35,7 @@ from capitalguard.application.services.audit_service import AuditService
 from capitalguard.application.services.channel_post_edit_audit import ALERT as POST_EDIT_ALERT
 from capitalguard.application.services.personal_alert_receipts import read_personal_alert_receipts
 from capitalguard.application.services.closed_results_archive import ArchiveUnavailable, read_closed_results_archive
+from capitalguard.application.services.recorded_trade_chart_result import recorded_trade_chart_result
 from capitalguard.application.services.channel_following import StaleChannelFollowing, list_channel_following, set_channel_following
 from capitalguard.application.services.price_service import PriceService
 from capitalguard.application.services.trade_service import TradeService
@@ -1232,6 +1233,9 @@ def get_owned_trader_recommendation_detail(
         item = _serialize_trade_read_model(trade)
         item['chart'] = chart_plan(entry=trade.entry, stop=trade.stop_loss, side=trade.side,
                                    targets=trade.targets, events=item.get('timeline', ()))
+        result = recorded_trade_chart_result(session, owner_id=user.id, trade=trade)
+        if result is not None:
+            item['recorded_result'] = result
         return {
             "ok": True,
             "schema_version": TRADER_RECOMMENDATION_SCHEMA_VERSION,

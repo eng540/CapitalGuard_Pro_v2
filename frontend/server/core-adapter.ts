@@ -73,6 +73,7 @@ export type CoreTraderRecommendation = {
   closed_at: string | null;
   timeline: Array<{ event_type: string; event_timestamp: string }>;
   chart?: RecommendationChartPlan;
+  recorded_result?: CoreRecordedTradeResult;
   protection?: { mode: string; active: boolean; trailing_value: number | null; break_even_after_profit_pct: number | null };
 };
 export type CoreHistoricalRecord = { public_ref: string; asset: string | null; side: string | null; status: string; trust_tier: string; eligible_for_ranking: boolean; decision_timestamp: string | null };
@@ -440,13 +441,25 @@ export async function coreGetPersonalAlerts(telegramId: number, fetchImpl: typeo
   return personalAlertsSchema.parse(result);
 }
 
-const archiveRowSchema = z.object({
-  public_ref: alertPublicRef.nullable(), detail_ref: alertPublicRef.nullable(),
-  asset: z.string().min(1).max(80), market: z.string().max(64).nullable(), closed_at: alertInstant.nullable(),
-  value: z.string().max(80).regex(/^-?\d+(?:\.\d+)?$/).nullable(), basis: z.string().max(80).nullable(),
+const recordedReturnValue = z.string().max(80).regex(/^-?\d+(?:\.\d+)?$/);
+const storedResultFields = z.object({
+  value: recordedReturnValue.nullable(), basis: z.string().max(80).nullable(),
   coverage: z.enum(["NO_RESULT", "WEIGHTED_COMPLETE", "EXITS_INCOMPLETE", "LAST_EXIT_ONLY", "UNCONFIRMED"]),
   reason: z.string().max(80).nullable(),
+});
+const archiveRowSchema = storedResultFields.extend({
+  public_ref: alertPublicRef.nullable(), detail_ref: alertPublicRef.nullable(),
+  asset: z.string().min(1).max(80), market: z.string().max(64).nullable(), closed_at: alertInstant.nullable(),
 }).refine(row => (row.value === null) === (row.coverage === "NO_RESULT") && (row.detail_ref === null || row.detail_ref === row.public_ref));
+const exactExitShare = recordedReturnValue.refine(value => Number(value) > 0 && Number(value) < 100);
+const recordedTradeResultSchema = z.object({
+  closed: storedResultFields.refine(row => (row.value === null) === (row.coverage === "NO_RESULT") &&
+    (row.coverage !== "WEIGHTED_COMPLETE" || row.basis === "WEIGHTED_EXITS")).nullable().catch(null),
+  partial_exit: z.object({share_pct: exactExitShare, value: recordedReturnValue, time: alertInstant}).nullable().catch(null),
+  target_exits: z.array(z.object({target_number: z.int().min(1).max(99), share_pct: exactExitShare, time: alertInstant})).max(99)
+    .refine(rows => new Set(rows.map(row => row.target_number)).size === rows.length).catch([]),
+});
+export type CoreRecordedTradeResult = z.infer<typeof recordedTradeResultSchema>;
 const archiveScopeSchema = z.object({
   scope: z.enum(["PERSONAL_CLOSED_TRADES", "OWN_ANALYST_CLOSED_RECOMMENDATIONS"]), unit: z.literal("PRICE_RETURN_PCT"),
   closed_count: z.int().min(0).max(40), has_more: z.boolean(), denominator: z.int().min(0).max(40),
@@ -489,7 +502,11 @@ export async function coreGetRecommendationChartMarket(asset: string, market: "S
 export async function coreGetTraderRecommendationDetail(telegramId: number, publicRef: string, fetchImpl: typeof fetch = fetch, env = process.env): Promise<{ schema_version: string; as_of: string; item: CoreTraderRecommendation }> {
   const result = await coreReadOnlyFetch(recommendationDetailPath(telegramId, publicRef), {}, fetchImpl, env);
   if (!result || typeof result !== "object" || (result as { ok?: unknown }).ok !== true || typeof (result as { schema_version?: unknown }).schema_version !== "string" || !(result as { item?: unknown }).item) throw new Error("CAPITALGUARD_CORE_RECOMMENDATION_DETAIL_INVALID");
-  return result as { schema_version: string; as_of: string; item: CoreTraderRecommendation };
+  const detail = result as { schema_version: string; as_of: string; item: CoreTraderRecommendation };
+  const {recorded_result, ...item} = detail.item;
+  const outcome = recordedTradeResultSchema.safeParse(recorded_result);
+  return {...detail, item: outcome.success && item.entity_type === "USER_TRADE" && item.public_ref === publicRef.trim()
+    ? {...item, recorded_result: outcome.data} : item};
 }
 
 export async function coreGetTraderRecommendationPaperProof(telegramId: number, publicRef: string, fetchImpl: typeof fetch = fetch, env = process.env) {
