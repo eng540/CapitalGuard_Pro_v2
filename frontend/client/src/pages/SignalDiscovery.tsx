@@ -4,6 +4,11 @@ import { SectionTitle, StatusPill } from "@/components/finance-ui";
 import { WorkspaceReadState } from "@/components/WorkspaceReadState";
 import { Button } from "@/components/ui/button";
 import { trpc } from "@/lib/trpc";
+import { useAuth } from "@/_core/hooks/useAuth";
+import { hasFreshAnalystAuthorization } from "@/lib/analyst-authorization-freshness";
+import { analystProofHref } from "@/lib/workspace-navigation";
+import { canOpenWorkspace } from "@shared/workspace-access";
+import { Link } from "wouter";
 
 export default function SignalDiscovery() {
   const [asset, setAsset] = useState("");
@@ -19,6 +24,9 @@ export default function SignalDiscovery() {
     typeof examined === "number" && Number.isSafeInteger(examined) && examined >= 0 &&
     Number.isSafeInteger(coverage.limit) && coverage.limit > 0 && examined <= coverage.limit &&
     Array.isArray(items) && items.length <= examined && signals.data?.window_days === filters.windowDays;
+  const auth = useAuth();
+  const showProofLink = hasFreshAnalystAuthorization(Boolean(ready && !auth.loading && !auth.error
+    && auth.user && canOpenWorkspace(auth.user.role, "analysts")), signals);
   const draft = { asset: asset.trim().toUpperCase() || undefined, windowDays: Number(windowDays),
     minPnlPct: minPnlPct.trim() ? Number(minPnlPct) : undefined };
   const hasUnappliedFilters = draft.asset !== filters.asset || draft.windowDays !== filters.windowDays || draft.minPnlPct !== filters.minPnlPct;
@@ -55,14 +63,18 @@ export default function SignalDiscovery() {
           </dl>
         </div><p className="mt-3 text-sm text-muted-foreground">المطابقة: {items.length} من {examined} سجلاً قرأها Core ضمن النطاق المأذون والفترة والأصل المحددين (حتى {coverage.limit} سجلاً)، وليس كل السوق. يُطبّق حد العائد بعد هذه القراءة.</p>
           {items.length === 0 ? <WorkspaceReadState state="empty" message="لا توجد إشارات مطابقة في هذه القراءة." className="mt-3"/>
-            : <div className="mt-4 grid gap-3 md:grid-cols-2 xl:grid-cols-3">{items.map((signal,index) => <article key={signal.public_ref ?? `${signal.asset}-${index}`} className="rounded-2xl border border-white/8 bg-white/[.025] p-4">
-              <div className="flex justify-between gap-3"><div><p className="font-mono text-xs text-cyan-200">{signal.public_ref ?? "غير متاح"}</p><h2 className="mt-2 font-semibold">{signal.asset}</h2>
-                <p className="text-sm">{signal.side === "LONG" ? "شراء" : signal.side === "SHORT" ? "بيع" : "اتجاه غير متاح"}</p></div><StatusPill value={signal.status}/></div>
-              <p className="mt-3 text-sm">المحلل: {signal.analyst_name ?? signal.analyst_code ?? "غير متاح"}</p>
-              <dl className="mt-3 text-sm"><dt>النتيجة السعرية المقاسة (لا عائد رأس مال)</dt>
-                <dd className="font-semibold">{typeof signal.pnl_pct === "number" && Number.isFinite(signal.pnl_pct) ? `${signal.pnl_pct.toFixed(2)}%` : "غير متاحة"}</dd><dt className="mt-2">تاريخ الإنشاء</dt><dd>{signal.created_at && Number.isFinite(Date.parse(signal.created_at))
-                    ? new Date(signal.created_at).toLocaleDateString("ar-SA") : "غير متاح"}</dd></dl>
-            </article>)}</div>}
+            : <div className="mt-4 grid gap-3 md:grid-cols-2 xl:grid-cols-3">{items.map((signal,index) => {
+              const href = showProofLink ? analystProofHref(signal.analyst_code, signal.public_ref, signal.proof_market) : null;
+              return <article key={signal.public_ref ?? `${signal.asset}-${index}`} className="rounded-2xl border border-white/8 bg-white/[.025] p-4">
+                <div className="flex justify-between gap-3"><div><p className="font-mono text-xs text-cyan-200">{signal.public_ref ?? "غير متاح"}</p><h2 className="mt-2 font-semibold">{signal.asset}</h2>
+                  <p className="text-sm">{signal.side === "LONG" ? "شراء" : signal.side === "SHORT" ? "بيع" : "اتجاه غير متاح"}</p></div><StatusPill value={signal.status}/></div>
+                <p className="mt-3 text-sm">المحلل: {signal.analyst_name ?? signal.analyst_code ?? "غير متاح"}</p>
+                <dl className="mt-3 text-sm"><dt>النتيجة السعرية المقاسة (لا عائد رأس مال)</dt>
+                  <dd className="font-semibold">{typeof signal.pnl_pct === "number" && Number.isFinite(signal.pnl_pct) ? `${signal.pnl_pct.toFixed(2)}%` : "غير متاحة"}</dd><dt className="mt-2">تاريخ الإنشاء</dt><dd>{signal.created_at && Number.isFinite(Date.parse(signal.created_at))
+                      ? new Date(signal.created_at).toLocaleDateString("ar-SA") : "غير متاح"}</dd></dl>
+                {href && <Button asChild variant="outline" size="sm" className="mt-3"><Link href={href}>فتح الإثبات</Link></Button>}
+              </article>;
+            })}</div>}
         </>}
     </section>
   </main></DashboardLayout>;

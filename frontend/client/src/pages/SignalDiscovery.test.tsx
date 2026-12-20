@@ -4,6 +4,8 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import SignalDiscovery from "./SignalDiscovery";
 
 let state: Record<string, unknown>;
+let currentRole = "trader";
+vi.mock("@/_core/hooks/useAuth", () => ({useAuth: () => ({user: {id: 71, role: currentRole}, loading: false, error: null})}));
 const refetch = vi.fn();
 const useQuery = vi.fn((_input: unknown) => ({...state,refetch}));
 vi.mock("@/components/DashboardLayout", () => ({ default: ({children}: {children: React.ReactNode}) => <main>{children}</main> }));
@@ -11,7 +13,7 @@ vi.mock("@/lib/trpc", () => ({trpc:{capitalguard:{signalDiscovery:{useQuery:(inp
 const available = {as_of:"2026-12-18T09:00:00Z",window_days:30,coverage:{scope:"APPROVED_PUBLISHED_ONLY",examined_count:3,limit:200},items:[]};
 const row = {public_ref:"REC-ONLY",analyst_code:"AN-ONE",analyst_name:null,asset:"BTCUSDT",side:"LONG",status:"CLOSED",pnl_pct:null,created_at:null,closed_at:null};
 
-beforeEach(() => {vi.stubGlobal("React", React); state = {}; refetch.mockReset(); useQuery.mockClear();});
+beforeEach(() => {vi.stubGlobal("React", React); state = {}; currentRole = "trader"; refetch.mockReset(); useQuery.mockClear();});
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 it("withholds cached and unscoped rows, distinguishes missing authorization from zero matches, and retries only the read", () => {
@@ -75,4 +77,26 @@ it("labels the actual sample scope while filters are edited and only applies the
   state={...state,isError:true};view.rerender(<SignalDiscovery/>);
   expect(screen.queryByRole("group",{name:"فلاتر هذه القراءة"})).toBeNull();
   expect(screen.getByRole("alert").textContent).toContain("تعذر تحميل الإشارات");
+});
+
+
+it("links only a scoped published row with its explicit market to the existing restricted proof", () => {
+  const coverage = {...available.coverage, examined_count:5};
+  state={isFetchedAfterMount:true,isSuccess:true,isPending:false,fetchStatus:"idle",data:{...available,coverage,items:[
+    {...row, proof_market:"Spot"},
+    {...row, public_ref:"REC-FUT", proof_market:"Futures"},
+    {...row, public_ref:"REC-ABSENT", proof_market:null},
+    {...row, public_ref:"REC-COMB", proof_market:"COIN-M"},
+    {...row, public_ref:"REC-BAD", analyst_code:"//elsewhere", proof_market:"Spot"},
+  ]}};
+  const view=render(<SignalDiscovery/>);
+  const links=screen.getAllByRole("link", {name:"فتح الإثبات"});
+  expect(links.map(link=>link.getAttribute("href"))).toEqual([
+    "/analysts/AN-ONE/proof/REC-ONLY?market=Spot", "/analysts/AN-ONE/proof/REC-FUT?market=Futures",
+  ]);
+  expect(screen.getByText(/المطابقة: 5 من 5/)).toBeTruthy();
+  currentRole="user"; view.rerender(<SignalDiscovery/>);
+  expect(screen.queryByRole("link", {name:"فتح الإثبات"})).toBeNull();
+  currentRole="trader"; state={...state,fetchStatus:"fetching",isFetchedAfterMount:false}; view.rerender(<SignalDiscovery/>);
+  expect(screen.queryByRole("link", {name:"فتح الإثبات"})).toBeNull();
 });

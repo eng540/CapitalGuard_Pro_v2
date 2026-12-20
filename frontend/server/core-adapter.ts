@@ -702,7 +702,7 @@ export async function coreGetTraderHistorical(telegramId: number, fetchImpl: typ
   return result as { as_of: string; items: CoreHistoricalRecord[]; channel_audit_enabled?: boolean };
 }
 
-export type CoreSignalDiscoveryItem = { public_ref: string | null; analyst_code: string | null; analyst_name: string | null; asset: string; side: string; status: string; pnl_pct: number | null; created_at: string | null; closed_at: string | null };
+export type CoreSignalDiscoveryItem = { proof_market?: AnalystMarket; public_ref: string | null; analyst_code: string | null; analyst_name: string | null; asset: string; side: string; status: string; pnl_pct: number | null; created_at: string | null; closed_at: string | null };
 
 export type CorePrivateLedgerSummary = {
   ok: true;

@@ -1,3 +1,4 @@
+import { ANALYST_PROOF_NOT_ACCESSIBLE } from "../shared/analyst-proof";
 import { tradeCommandOutcomeInput } from "../shared/trade-command-outcome";
 import { historicalIntakeItemReason } from "@shared/web-intake";
 import type { CoreHistoricalIntakeBatch, CoreHistoricalIntakeResponse } from "./core-adapter";
@@ -203,8 +204,15 @@ export const capitalguardRouter = router({
   analystProof: protectedProcedure.input(z.strictObject({ code: analystCode, market: analystMarket, ref: z.string().regex(/^REC-[A-Z0-9-]{1,36}$/), accountId: analystAccountId })).query(async ({ input, ctx }) => {
     if (input.accountId !== ctx.user.id) throw new TRPCError({ code: "FORBIDDEN", message: TELEGRAM_LAUNCH_REQUIRED });
     ctx.res.setHeader("Cache-Control", "private, no-store");
-    const result = await coreGetAnalystProof(telegramIdFromWebSession(ctx.user.openId), input.code, input.market, input.ref);
-    return { ...result, authorization: input };
+    const actor = telegramIdFromWebSession(ctx.user.openId);
+    try {
+      const result = await coreGetAnalystProof(actor, input.code, input.market, input.ref);
+      return { ...result, authorization: input };
+    } catch (error) {
+      const { status } = (error ?? {}) as CoreCommandError;
+      if (status === 403 || status === 404) throw new TRPCError({ code: "NOT_FOUND", message: ANALYST_PROOF_NOT_ACCESSIBLE });
+      throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "تعذر التحقق من صلاحية عرض الإثبات الآن." });
+    }
   }),
   signalDiscovery: protectedProcedure.input(z.object({ asset: z.string().trim().max(24).optional(), windowDays: z.number().int().min(1).max(3650).default(30), minPnlPct: z.number().finite().optional(), approvedScopeOnly: z.literal(true).optional() })).query(async ({ input, ctx }): Promise<Awaited<ReturnType<typeof coreGetApprovedSignalDiscovery>>> => {
     if (!input.approvedScopeOnly) return coreGetSignalDiscovery(input);
