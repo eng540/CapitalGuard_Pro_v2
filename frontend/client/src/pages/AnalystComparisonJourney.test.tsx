@@ -105,6 +105,27 @@ it.each(["CONFLICT", "NOT_FOUND"])("does not show an old frame during reconnect,
   view.rerender(app());
   expect(screen.queryByText(/REC-EXACT|REC-PRIVATE/)).toBeNull();
   expect(screen.queryByRole("button",{name:"العودة إلى المقارنة"})).toBeNull();
+  expect(screen.getByRole("alert").textContent).toMatch(/تبدّل الحساب/);
   expect(screen.getByText("اختر محللين للبدء.")).toBeTruthy();
   expect(fetchComparison).toHaveBeenCalledTimes(previousReads);
+});
+
+
+it("clears a visible row immediately when the signed actor changes and stays closed until a new selection", async () => {
+  const {app,view} = environment();
+  fetchComparison.mockImplementation((input:Input) => Promise.resolve(response(input)));
+  clickAdd(1); clickAdd(0); await inspectFirst();
+  expect(await screen.findByText("REC-EXACT-FIXTURE")).toBeTruthy();
+  const requests = fetchComparison.mock.calls.length;
+  session.id = 72;
+  view.rerender(app());
+  expect(screen.queryByText("REC-EXACT-FIXTURE")).toBeNull();
+  expect(screen.queryByRole("meter")).toBeNull();
+  expect(screen.getByRole("alert").textContent).toBe("تبدّل الحساب. لم نعرض الدليل أو إطار المقارنة السابق.");
+  expect(fetchComparison).toHaveBeenCalledTimes(requests);
+  clickAdd(2); clickAdd(1);
+  const buttons = await screen.findAllByRole("button",{name:"تفسير المقارنة بدليل"});
+  expect(buttons).toHaveLength(1);
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(fetchComparison).toHaveBeenLastCalledWith({accountId:72,market:"Spot",days:7,codes:["AN-3","AN-2"]});
 });

@@ -26,15 +26,24 @@ type FrameSelection = { codes:string[]; market:AnalystMarket; days:AnalystDays; 
 
 export default function Analysts() {
   const auth = useAuth();
-  return <AnalystWorkspace key={auth.user ? `${auth.user.id}:${auth.user.openId}` : "unverified"} auth={auth}/>;
+  const account = auth.user ? `${auth.user.id}:${auth.user.openId}` : "unverified";
+  // Keep only the attempted view's identity outside the keyed workspace. A new
+  // account gets a clear refusal, never the old selection, request, or evidence.
+  const [inspectionOwner, setInspectionOwner] = useState<string | null>(null);
+  return <AnalystWorkspace key={account} auth={auth} accountChanged={inspectionOwner !== null && inspectionOwner !== account}
+    onInspect={open => setInspectionOwner(open ? account : null)}/>;
 }
 
-function AnalystWorkspace({ auth }: {auth:ReturnType<typeof useAuth>}) {
+function AnalystWorkspace({auth, accountChanged, onInspect}: {
+  auth:ReturnType<typeof useAuth>; accountChanged:boolean; onInspect:(open:boolean)=>void;
+}) {
   const directory = trpc.capitalguard.discoverAnalysts.useQuery(undefined, { gcTime: 0 });
   const [selected, setSelected] = useState<string[]>([]);
   const [path, navigate] = useLocation();
   const search = useSearch();
   const { market, days } = readAnalystScope(search);
+  const scopeKey = `${market}:${days}`;
+  const lastScope = useRef(scopeKey);
   const [inspection, setInspection] = useState<Inspection | null>(null);
   const [resumed, setResumed] = useState<Inspection | null>(null);
   const compareHeading = useRef<HTMLDivElement>(null);
@@ -45,17 +54,19 @@ function AnalystWorkspace({ auth }: {auth:ReturnType<typeof useAuth>}) {
   const selection = {codes:selected, market, days, accountId};
   const enabled = ready && selected.length >= 2;
   const updateScope = (changes: Record<string,string>) => {
-    setInspection(null); setResumed(null);
+    setInspection(null); setResumed(null); onInspect(false);
     navigate(withWorkspaceQuery(path, search, window.location.hash, changes), {replace:true});
   };
   const toggleAnalyst = (code:string) => {
-    setInspection(null); setResumed(null);
+    setInspection(null); setResumed(null); onInspect(false);
     setSelected(prev => prev.includes(code) ? prev.filter(item => item !== code) : [...prev, code]);
   };
-  const resume = () => { setResumed(inspection); setInspection(null); };
+  const resume = () => { setResumed(inspection); setInspection(null); onInspect(false); };
   useEffect(() => {
-    setInspection(null); setResumed(null);
-  }, [market, days]);
+    if (scopeKey === lastScope.current) return;
+    lastScope.current = scopeKey;
+    setInspection(null); setResumed(null); onInspect(false);
+  }, [scopeKey, onInspect]);
   useEffect(() => {
     if (inspection) evidenceHeading.current?.focus();
     else if (resumed) compareHeading.current?.focus();
@@ -63,6 +74,7 @@ function AnalystWorkspace({ auth }: {auth:ReturnType<typeof useAuth>}) {
 
   return <DashboardLayout><main dir="rtl" className="mx-auto max-w-[1150px] space-y-6">
     <header><h1 className="text-3xl font-semibold">ملفات المحللين</h1><p className="mt-2 text-muted-foreground">تظهر التوصيات في ملف المحلل حسب صلاحيتك. قارن محللين اثنين أو ثلاثة على السوق والفترة والمنهج نفسه.</p></header>
+    {accountChanged ? <WorkspaceReadState state="failure" message="تبدّل الحساب. لم نعرض الدليل أو إطار المقارنة السابق."/> : null}
     {!inspection ? <section className="rounded-3xl border border-white/10 bg-card/70 p-5"><SectionTitle title="دليل المحللين"/>
       {directory.isLoading ? <WorkspaceReadState state="loading" className="mt-3" message="جارٍ تحميل ملفات المحللين…" /> : directory.isError || !directory.data ? <WorkspaceReadState state="failure" className="mt-3" message="تعذرت قراءة ملفات المحللين. أعد القراءة للمحاولة مرة أخرى." onRetry={() => { void directory.refetch(); }} /> : !directory.data.items.length ? <WorkspaceReadState state="empty" className="mt-3" message="لا ملفات محللين متاحة لهذا الحساب." /> : <div className="mt-4 grid gap-3 md:grid-cols-2">
         {directory.data.items.map(analyst => <article key={analyst.code} className="rounded-xl border border-white/8 p-4">
@@ -81,7 +93,7 @@ function AnalystWorkspace({ auth }: {auth:ReturnType<typeof useAuth>}) {
       </>}
       {!online ? <WorkspaceReadState state="failure" message="لا تتوفر قراءة المقارنة دون اتصال. لم نعرض نسخة قديمة." />
         : <ComparisonRead key={inspection ? `${inspection.request.code}:${inspection.request.token}` : "summary"}
-          selection={selection} enabled={enabled} inspection={inspection} resumed={resumed} open={setInspection}/>}
+          selection={selection} enabled={enabled} inspection={inspection} resumed={resumed} open={next => {setInspection(next); onInspect(true);}}/>}
     </section>
   </main></DashboardLayout>;
 }
