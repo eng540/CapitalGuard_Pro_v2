@@ -14,7 +14,8 @@ import { Button } from "@/components/ui/button";
 import { recordedUtcTimestamp } from "@/lib/recommendation-chart-values";
 import { trpc } from "@/lib/trpc";
 import { Activity, ArrowUpRight, CircleDollarSign, WalletCards } from "lucide-react";
-import { Link } from "wouter";
+import { Link, useSearch } from "wouter";
+import { closedArchiveSelection } from "@/lib/workspace-navigation";
 import { publicLedgerCopy, traderPositionSnapshotCopy } from "@shared/arabic-user-copy.generated";
 
 function displayMetric(value: unknown, suffix = "") {
@@ -158,12 +159,12 @@ export default function Workspace() {
     return () => window.removeEventListener("hashchange", openFollowingFromAnchor);
   }, []);
   const [showExportScope, setShowExportScope] = React.useState(false);
-  const [showArchive, setShowArchive] = React.useState(() => typeof window !== "undefined" && window.location.hash === "#closed-results");
+  const archiveReturn = closedArchiveSelection(useSearch());
+  const archiveReturnKey = archiveReturn ? `${archiveReturn.scope}:${archiveReturn.ref}` : null;
+  const [showArchive, setShowArchive] = React.useState(() => archiveReturnKey !== null);
   React.useEffect(() => {
-    const openArchiveFromAnchor = () => { if (window.location.hash === "#closed-results") setShowArchive(true); };
-    window.addEventListener("hashchange", openArchiveFromAnchor);
-    return () => window.removeEventListener("hashchange", openArchiveFromAnchor);
-  }, []);
+    if (archiveReturnKey !== null) setShowArchive(true);
+  }, [archiveReturnKey]);
   const snapshot = trpc.capitalguard.core.traderSnapshot.useQuery(undefined, {
     refetchInterval: 20_000,
     staleTime: 10_000,

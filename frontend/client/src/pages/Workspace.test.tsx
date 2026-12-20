@@ -119,6 +119,45 @@ describe("Workspace R4.1 live read model", () => {
     expect(screen.getByText(/مراكز مفتوحة: 1/)).toBeTruthy();
   });
 
+  it.each(["", "#closed-results"])("opens a valid return on the real Workspace and focuses only its exact scoped row (%s)", suffix => {
+    const original=window.location.pathname+window.location.search+window.location.hash;
+    window.history.replaceState(null,"",`/portfolio?closedScope=OWN_ANALYST_CLOSED_RECOMMENDATIONS&ref=SAME%2FREF${suffix}`);
+    try {
+      const item={public_ref:"SAME/REF",detail_ref:"SAME/REF",asset:"PERSONAL-SAME-REF",market:"Spot",closed_at:null,
+        value:"0",basis:"WEIGHTED_EXITS",coverage:"WEIGHTED_COMPLETE",reason:null};
+      archiveState={data:{state:"ready",read:{as_of:"2026-12-19T05:55:00Z",evidence_version:"closed-result-evidence.1",coverage:{limit_per_scope:40},reports:[
+        {scope:"PERSONAL_CLOSED_TRADES",closed_count:1,denominator:1,basis_mix:{WEIGHTED_EXITS:1},items:[item]},
+        {scope:"OWN_ANALYST_CLOSED_RECOMMENDATIONS",closed_count:1,denominator:1,basis_mix:{WEIGHTED_EXITS:1},items:[{...item,detail_ref:null,asset:"SCOPED-ANALYST"}]},
+      ]}}};
+      render(<Workspace/>);
+      expect(screen.getByRole("button",{name:"إخفاء الأرشيف"})).toBeTruthy();
+      const restored=screen.getByText("SCOPED-ANALYST").closest("li");
+      expect(document.activeElement).toBe(restored);
+      expect(restored?.getAttribute("aria-current")).toBe("true");
+      expect(screen.getByText("PERSONAL-SAME-REF").closest("li")?.hasAttribute("aria-current")).toBe(false);
+    } finally {
+      cleanup(); window.history.replaceState(null,"",original);
+    }
+  });
+
+  it.each(["", "#closed-results", "?closedScope=NOPE&ref=SAME#closed-results",
+    "?closedScope=PERSONAL_CLOSED_TRADES&ref=ONE&ref=TWO#closed-results",
+    "?closedScope=PERSONAL_CLOSED_TRADES&closedScope=PERSONAL_CLOSED_TRADES&ref=ONE#closed-results",
+    "?ref=ONE#closed-results"])("keeps normal manual archive entry without a valid return (%s)", suffix => {
+    const original=window.location.pathname+window.location.search+window.location.hash;
+    window.history.replaceState(null,"",`/portfolio${suffix}`);
+    try {
+      render(<Workspace/>);
+      expect(archiveRead).not.toHaveBeenCalled();
+      expect(screen.getByRole("button",{name:"عرض الأرشيف"}).getAttribute("aria-expanded")).toBe("false");
+      fireEvent.click(screen.getByRole("link",{name:"أرشيف نتائجي المغلقة"}));
+      expect(archiveRead).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole("button",{name:"إخفاء الأرشيف"})).toBeTruthy();
+    } finally {
+      cleanup(); window.history.replaceState(null,"",original);
+    }
+  });
+
   it("distinguishes empty archive, gated archive and identity refusal", () => {
     const view=render(<Workspace/>);
     fireEvent.click(screen.getByRole("button",{name:"عرض الأرشيف"}));
