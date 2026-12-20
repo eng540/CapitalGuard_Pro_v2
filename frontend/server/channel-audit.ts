@@ -19,6 +19,16 @@ const report = z.object({
   && r.coverage.numerator === r.fully_replayed && r.coverage.denominator === r.denominator
   && (r.coverage_denominator === undefined || r.coverage_denominator === r.denominator)
   && (r.calculated === undefined || r.calculated === r.fully_replayed));
+// These optional fields already exist in Core's public audit item. If a saved
+// value cannot be read, keep the status/counts and omit that piece of evidence.
+const writtenLevel = z.string().regex(/^[0-9]+(?:\.[0-9]+)?$/);
+const entryZone = z.object({ first: writtenLevel, middle: writtenLevel, last: writtenLevel });
+const marketCoverage = z.object({
+  status: z.string().nullable().optional().catch(undefined),
+  ratio: z.number().finite().min(0).max(1).nullable().optional().catch(undefined),
+  start: z.string().nullable().optional().catch(undefined),
+  end: z.string().nullable().optional().catch(undefined),
+});
 const auditItem = z.object({
   message_id: z.string(), state: z.string(), reason: z.string(),
   classification: z.string().optional(), risk: z.string().optional(),
@@ -29,6 +39,10 @@ const auditItem = z.object({
   replay_target_hits: z.array(z.object({ index: count, at: z.string() })).optional(),
   replay_activated_at: z.string().optional(),
   price_source: priceSource.nullable().optional(),
+  asset: z.string().regex(/^[A-Z0-9]{2,24}$/).optional().catch(undefined),
+  side: z.enum(["LONG", "SHORT"]).optional().catch(undefined),
+  entry_zone: entryZone.optional().catch(undefined),
+  market_coverage: marketCoverage.optional().catch(undefined),
 });
 const publicAudit = z.object({
   id, link: z.string().regex(PUBLIC_AUDIT_PROFILE_URL), kind: z.literal("PUBLIC_CHANNEL_PREVIEW"),

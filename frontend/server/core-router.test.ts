@@ -247,3 +247,31 @@ describe("public audit status profile casing", () => {
     expect(String(upstream.mock.calls[0][0])).toBe("https://core.example/api/webapp/historical/channel-audit/public?actor_telegram_id=123456&audit_id=91");
   });
 });
+
+describe("saved audit item evidence contract", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const timestamp = "2026-12-16T08:00:00Z";
+  const fullItem = { message_id: "70", state: "NON_AUDITABLE", reason: "REPLAY_NOT_FULLY_RESOLVED", asset: "BTCUSDT", side: "LONG",
+    entry_zone: { first: "100", middle: "102", last: "104" }, market_coverage: { status: "GAPPED", ratio: 0.25, start: timestamp, end: null } };
+  const audit = {
+    id: 91, link: "https://t.me/CryptoBTCTestLab", kind: "PUBLIC_CHANNEL_PREVIEW", phase: "FINISHED", pages: 1, max_pages: 3, max_posts: 60, observed: 1,
+    observed_at: null, scope_start: null, scope_end: null, limit_reached: false, scope_complete: true,
+    window_hours: 24, min_sample: 30, min_coverage_percent: 80,
+    report: { observed: 1, denominator: 1, excluded: 0, non_auditable: 1, fully_replayed: 0, pending: 0,
+      coverage: { numerator: 0, denominator: 1 }, exclusion_reasons: {}, non_auditable_reasons: { REPLAY_NOT_FULLY_RESOLVED: 1 }, sample_outcomes: null }, price_sources: [],
+  };
+  function status(item: unknown) {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ audit: { ...audit, items: [item] } })));
+    const context = coreContext();
+    const caller = appRouter.createCaller({ ...context, user: { ...context.user!, openId: "telegram:123456", role: "analyst" } });
+    return caller.capitalguard.channelAudit.publicStatus({ scopeKey: "fixture", auditId: 91 });
+  }
+  it("preserves only existing named per-post coverage, identity and written range fields", async () => {
+    await expect(status({ ...fullItem, raw_text: "not part of the audit projection" })).resolves.toEqual({ audit: { ...audit, items: [fullItem] } });
+  });
+
+  it("omits malformed or unknown optional evidence without losing the saved row, valid window bounds or counts", async () => {
+    await expect(status({ ...fullItem, side: "UNKNOWN_SIDE", market_coverage: { status: "GAPPED", ratio: -1, start: timestamp, end: null } }))
+      .resolves.toEqual({ audit: { ...audit, items: [{ ...fullItem, side: undefined, market_coverage: { status: "GAPPED", ratio: undefined, start: timestamp, end: null } }] } });
+  });
+});
