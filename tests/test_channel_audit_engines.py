@@ -16,7 +16,7 @@ from capitalguard.application.services.historical_market_replay_service import M
 from capitalguard.domain.coverage import CoverageStatus, HistoricalCoverage
 from capitalguard.application.services.historical_web_intake_service import HistoricalWebIntakeError, HistoricalWebIntakeService
 from capitalguard.infrastructure.db.models import (
-    Base, HistoricalImportBatch, HistoricalReplayRun, HistoricalSignal, HistoricalSignalEvidence,
+    Base, HistoricalImportBatch, HistoricalReplayRun, HistoricalSignal, HistoricalSignalEvidence, HistoricalSignalEvent,
     HistoricalSignalMaterialization, Recommendation, User, UserTrade,
 )
 
@@ -47,12 +47,14 @@ class PriceFixture:
 
     def fetch(self, **_kwargs):
         self.calls += 1
-        return [MarketCandle("BTCUSDT", "Spot", AT + timedelta(minutes=i), Decimal("100"), Decimal("111"),
-                             Decimal("98"), Decimal("110"), Decimal("1"), "CORE_FIXTURE_PRICE") for i in range(1441)], "fixture"
+        # Entry fills on the first candle; the target needs a later one.
+        return [MarketCandle("BTCUSDT", "Spot", AT + timedelta(minutes=i), Decimal("100"), Decimal("106" if i == 0 else "111"),
+                             Decimal("98"), Decimal("105" if i == 0 else "110"), Decimal("1"),
+                             "CORE_FIXTURE_PRICE") for i in range(1441)], "fixture"
 
 
-async def fixture_reader(text, _actor):
-    assert text == RAW
+async def fixture_reader(text, _actor, *, expected=RAW):
+    assert text == expected
 
     async def declared_output(_text):
         return {"status": "success", "data": {"asset": "BTCUSDT", "side": "LONG", "entry": 100,
@@ -429,6 +431,7 @@ def test_claim_comparison_named_target_persists_after_reread(monkeypatch):
     original = row(1, AT, RAW, {"message_id": "1", "state": "FULL_REPLAY", "reason": "CLOSED_TARGETS",
                                 "classification": "COMPLETE", "asset": "BTCUSDT", "side": "LONG",
                                 "target_count": 1,
+                                "replay_activated_at": (AT + timedelta(minutes=30)).isoformat(),
                                 "replay_target_hits": [{"index": 1, "at": hit_at}]})
     tp9 = row(2, AT + timedelta(hours=4), "TP9 hit",
               {"message_id": "2", "state": "EXCLUDED", "reason": "SUCCESS_CLAIM",
@@ -591,4 +594,375 @@ async def test_claim_comparison_survives_save_and_reread(isolated):
         assert claim["linked_message_id"] == "14"
         assert claim["claimed_target_index"] == 1
         assert claim["claim_vs_replay"] == "ORIGINAL_REPLAY_TP1_HIT"
-        assert claim["claim_target_hit_at"]
+        original = next(item for item in saved["items"] if item["message_id"] == "14")
+        assert datetime.fromisoformat(original["replay_activated_at"]) < datetime.fromisoformat(claim["claim_target_hit_at"])
+
+
+@pytest.mark.asyncio
+async def test_proven_profit_claim_rows_survive_ownership_history_without_inventing_results(isolated):
+    from types import SimpleNamespace
+    with isolated() as session:
+        key = audit.reserve_public_audit(session, actor_id=1, source=SOURCE).id
+    def snapshot(source, *, on_progress):
+        later = AT + timedelta(hours=2)
+        return PublicChannelSnapshot(source, datetime.now(timezone.utc), (
+            PublicPostSnapshot(14, AT, RAW, False, False),
+            PublicPostSnapshot(15, AT, '#SAMPLE', False, False),
+            PublicPostSnapshot(16, later, '#SAMPLE تم تحقيق ربح بنسبة 150%', False, False, reply_to_message_id=15),
+            PublicPostSnapshot(17, later, '#OTHER تم تحقيق ربح بنسبة 60%', False, False),
+            PublicPostSnapshot(18, later, 'BTCUSDT تم تحقيق ربح بنسبة 80%', False, False, reply_to_message_id=14),
+            PublicPostSnapshot(19, later, 'TP1 hit', False, False, reply_to_message_id=14),
+        ), 1, True)
+    seen = []
+    async def reader(text, actor):
+        seen.append(text)
+        return await fixture_reader(text, actor) if text == RAW else (SimpleNamespace(outcome='NON_SIGNAL'), None)
+    await audit.execute_public_audit(key, sessions=isolated, read_source=snapshot, extractor=reader, provider=PriceFixture())
+    with isolated() as session:
+        result = audit.public_audit_status(session, actor_id=1, audit_id=key)
+        history = audit.list_owned_public_audits(session, actor_id=1)['audits'][0]
+    claim = {i['message_id']: i for i in result['items'] if i.get('classification') == 'SUCCESS_CLAIM'}
+    assert set(claim) == {'16','17','18','19'}
+    assert claim['16']['linked_message_id'] == '15' and claim['16']['claim_unresolved_reason'] == 'ORIGINAL_TERMS_NOT_PROVEN'
+    assert 'linked_message_id' not in claim['17'] and claim['17']['claim_unresolved_reason'] == 'ORIGINAL_REPLY_NOT_OBSERVED'
+    assert claim['18']['linked_message_id'] == '14' and claim['18']['claim_unresolved_reason'] == 'CLAIM_PROFIT_BASIS_NOT_PROVEN'
+    for identifier in ('16','17','18'):
+        assert claim[identifier]['claim_vs_replay'] == 'ORIGINAL_NOT_VERIFIED' and 'claim_target_hit_at' not in claim[identifier]
+    assert claim['19']['claim_vs_replay'] == 'ORIGINAL_REPLAY_TP1_HIT'
+    assert set(seen) == {RAW,'#SAMPLE'}  # A claim never enters the AI reader or the replay denominator.
+    assert result['report']['coverage'] == history['coverage'] == {'numerator':1,'denominator':2}
+    assert result['report']['excluded'] == 4 and result['report']['sample_outcomes'] is None
+
+
+def test_cross_channel_forwarded_reply_id_does_not_bind_to_local_post():
+    from capitalguard.application.services.channel_audit_public_reader import _PreviewParser
+    parser = _PreviewParser(SOURCE)
+    parser.feed('<section class="js-message_history"><div class="js-widget_message" data-post="arabic_test/7">'
+        '<a class="tgme_widget_message_reply js-reply_to" data-reply-to="3" href="https://t.me/other_source/3">orig</a>'
+        '<div class="js-message_text">TP1 hit</div></div></section>')
+    parser.close()
+    assert parser.posts[7].reply_to_message_id is None
+
+
+def test_saved_partial_replay_or_short_window_does_not_become_a_negative_verdict(monkeypatch):
+    from types import SimpleNamespace
+    def row(i, classification, state, reason, at=AT, parent=None, **fields):
+        return SimpleNamespace(source_message_id=i, source_message_timestamp=at, source_reply_to_message_id=parent,
+            raw_text='TP1 hit' if parent else RAW, metadata_json={'channel_audit_item': {
+            'message_id':str(i),'classification':classification,'state':state,'reason':reason,**fields}})
+    partial = row(1, 'COMPLETE', 'NON_AUDITABLE', 'REPLAY_NOT_FULLY_RESOLVED', asset='BTCUSDT',side='LONG')
+    short = row(2, 'COMPLETE', 'FULL_REPLAY', 'FINAL_CLOSE', asset='BTCUSDT',side='LONG',
+        market_coverage={'end':(AT + timedelta(hours=24)).isoformat()})
+    a = row(3,'SUCCESS_CLAIM','EXCLUDED','SUCCESS_CLAIM', AT+timedelta(hours=2),1)
+    b = row(4,'SUCCESS_CLAIM','EXCLUDED','SUCCESS_CLAIM', AT+timedelta(hours=25),2)
+    monkeypatch.setattr(audit, '_receipt_rows', lambda *_: [partial,short,a,b])
+    audit._link_updates_and_claims(None,1)
+    for item, expected in ((a,'ORIGINAL_REPLAY_NOT_VERIFIED'),(b,'ORIGINAL_REPLAY_OUTSIDE_CLAIM_WINDOW')):
+        saved = item.metadata_json['channel_audit_item']
+        assert saved['claim_vs_replay'] == 'ORIGINAL_NOT_VERIFIED'
+        assert saved['claim_unresolved_reason'] == expected
+        assert 'claim_target_hit_at' not in saved
+
+
+@pytest.mark.parametrize('text', ['إذا تم تحقيق ربح بنسبة 100% سننتظر', 'هدف الربح المرتقب 100%', 'لم يتم تحقيق ربح'])
+def test_public_claim_detection_does_not_turn_a_plan_or_negation_into_a_claim(text):
+    assert not audit._public_profit_claim(text)
+
+
+@pytest.mark.parametrize('activation_minutes', [None, 181], ids=['missing-entry-fill', 'fill-after-target'])
+def test_numbered_claim_requires_verified_fill_before_recorded_target(activation_minutes):
+    hit_at = AT + timedelta(hours=3)
+    original = {'state':'FULL_REPLAY','reason':'CLOSED_TARGETS',
+                'replay_target_hits':[{'index':1,'at':hit_at.isoformat()}]}
+    if activation_minutes is not None:
+        original['replay_activated_at'] = (AT + timedelta(minutes=activation_minutes)).isoformat()
+    claim = {'classification':'SUCCESS_CLAIM','claimed_target_index':1,'claim_vs_replay':'ORIGINAL_NOT_VERIFIED'}
+    audit._apply_saved_claim_comparison(claim, original, text='TP1 hit', claim_at=hit_at+timedelta(minutes=5))
+    assert claim['claim_vs_replay'] == 'ORIGINAL_REPLAY_CLAIM_NOT_SUPPORTED_NO_FILL_PROVEN'
+    assert 'claim_target_hit_at' not in claim
+
+
+@pytest.mark.parametrize('raw', [
+    'إذا\nتم تحقيق ربح بنسبة 100% سننتظر',
+    'لم\nيتم تحقيق ربح بنسبة 100%',
+    'هل\nتم تحقيق ربح بنسبة 100%',
+    'تم تحقيق ربح؟',
+], ids=['multiline-condition', 'multiline-negation', 'multiline-question', 'question-mark'])
+def test_public_profit_non_statements_are_not_excluded(raw):
+    from types import SimpleNamespace
+    receipt = SimpleNamespace(raw_text=raw, metadata_json={}, validation_status='STAGED', source_message_timestamp=AT)
+    assert audit._initial_item(receipt, now=AT + timedelta(days=2)) is None
+
+
+@pytest.mark.asyncio
+async def test_public_profit_note_does_not_exclude_a_complete_new_recommendation(isolated):
+    mixed = 'تم تحقيق ربح في الصفقة السابقة\n' + RAW
+    with isolated() as session:
+        key = audit.reserve_public_audit(session, actor_id=1, source=SOURCE).id
+    def snapshot(source, *, on_progress):
+        return PublicChannelSnapshot(source, datetime.now(timezone.utc), (
+            PublicPostSnapshot(1, AT, mixed, False, False),
+        ), 1, True)
+    async def reader(text, actor):
+        assert text == mixed
+        return await fixture_reader(text, actor, expected=mixed)
+    await audit.execute_public_audit(key, sessions=isolated, read_source=snapshot, extractor=reader, provider=PriceFixture())
+    with isolated() as session:
+        result = audit.public_audit_status(session, actor_id=1, audit_id=key)
+        history = audit.list_owned_public_audits(session, actor_id=1)['audits'][0]
+    assert result['items'][0]['classification'] == 'COMPLETE'
+    assert result['report']['excluded'] == 0
+    assert result['report']['coverage'] == history['coverage'] == {'numerator':1,'denominator':1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("claim_text, target_index", [("TP1 hit", 1), ("target reached", None)],
+                         ids=["numbered", "unnumbered"])
+async def test_same_minute_touch_is_unresolved_after_saved_read(isolated, claim_text, target_index):
+    class TouchProvider:
+        def fetch(self, **_kwargs):
+            bars = [MarketCandle("BTCUSDT", "Spot", AT + timedelta(minutes=i), Decimal("105"),
+                                 Decimal("106" if i == 0 else "111"),
+                                 Decimal("102" if i == 0 else "99"), Decimal("105"), Decimal("1"),
+                                 "CORE_FIXTURE_PRICE") for i in range(1441)]
+            return bars, "fixture"
+
+    with isolated() as session:
+        key = audit.reserve_public_audit(session, actor_id=1, source=SOURCE).id
+
+    def snapshot(source, *, on_progress):
+        return PublicChannelSnapshot(source, datetime.now(timezone.utc), (
+            PublicPostSnapshot(1, AT, RAW, False, False),
+            PublicPostSnapshot(2, AT + timedelta(hours=2), claim_text, False, False, reply_to_message_id=1),
+        ), 1, True)
+
+    await audit.execute_public_audit(key, sessions=isolated, read_source=snapshot,
+                                     extractor=fixture_reader, provider=TouchProvider())
+    with isolated() as session:
+        result = audit.public_audit_status(session, actor_id=1, audit_id=key)
+        events = {event.event_type: event for event in session.scalars(select(HistoricalSignalEvent))}
+        assert events["ACTIVATED"].event_data["fill_kind"] == "TOUCH"
+        assert events["ACTIVATED"].event_timestamp == events["TP1"].event_timestamp
+        assert all(events[k].replay_status == "VERIFIED" for k in ("ACTIVATED", "TP1"))
+    claim = next(item for item in result["items"] if item["message_id"] == "2")
+    assert claim.get("claimed_target_index") == target_index
+    assert claim["linked_message_id"] == "1"
+    assert claim["claim_vs_replay"] == "ORIGINAL_NOT_VERIFIED"
+    assert claim["claim_unresolved_reason"] == "ORIGINAL_REPLAY_INTRACANDLE_ORDER_NOT_PROVEN"
+    assert "claim_target_hit_at" not in claim
+    assert result["report"]["coverage"] == {"numerator": 1, "denominator": 1}
+
+
+@pytest.mark.parametrize("text", [
+    "تم تحقيق ربح في الصفقة السابقة / الدخول عند 100، الوقف عند 98، الهدف عند 110",
+    "تم تحقيق ربح في الصفقة السابقة / Entry at 100 / Stop loss at 98 / Target at 110",
+    "تم تحقيق ربح في حال أغلقنا الآن",
+    "تم تحقيق ربح بشرط\nأن نغلق الآن",
+], ids=["arabic-level-at", "english-level-at", "in-case", "provided-that"])
+def test_profit_fallback_does_not_exclude_open_plans_or_conditional_text(text):
+    from types import SimpleNamespace
+    receipt = SimpleNamespace(raw_text=text, metadata_json={}, validation_status="STAGED", source_message_timestamp=AT)
+    assert audit._initial_item(receipt, now=AT + timedelta(days=2)) is None
+
+
+@pytest.mark.parametrize("qualifier", ["عند سعر", "عند مستوى", "عند مستوى السعر", "عند السِّعر", "بسعر", "على سعر", "at a price of", "at price", "at level"])
+def test_public_profit_fallback_preserves_written_price_level_variants(qualifier):
+    from types import SimpleNamespace
+    levels = f"الدخول {qualifier} 100، الوقف {qualifier} 98، الهدف {qualifier} 110"
+    receipt = SimpleNamespace(raw_text="تم تحقيق ربح في الصفقة السابقة / " + levels, metadata_json={},
+                              validation_status="STAGED", source_message_timestamp=AT)
+    assert audit._initial_item(receipt, now=AT + timedelta(days=2)) is None
+
+
+@pytest.mark.parametrize("condition", ["في حال", "في حالة", "في حاله", "في حَالَه", "في\nحاله", "بحاله", "في حالـه", "بشرط", "شريطه"])
+def test_public_profit_fallback_keeps_common_conditional_spellings_out_of_claims(condition):
+    from types import SimpleNamespace
+    receipt = SimpleNamespace(raw_text=f"تم تحقيق ربح {condition} الإغلاق الآن", metadata_json={},
+                              validation_status="STAGED", source_message_timestamp=AT)
+    assert audit._initial_item(receipt, now=AT + timedelta(days=2)) is None
+
+
+@pytest.mark.parametrize(("variant", "phrase"), [
+    ("article-ta", "في الحالة الإغلاق الآن"), ("article-ha", "في الحاله الإغلاق الآن"),
+    ("attached-article", "بالحالة الإغلاق الآن"), ("on-condition", "على شرط الإغلاق"),
+    ("bare-condition", "شرط الإغلاق"), ("conditional-adjective", "مشروطاً بالإغلاق"),
+    ("when", "عندما نغلق"), ("once", "متى أغلقنا"),
+], ids=lambda value: value if value.isascii() else "")
+def test_review_matrix_condition_markers_preserve_the_normal_pipeline(variant, phrase):
+    from types import SimpleNamespace
+    receipt = SimpleNamespace(raw_text=f"تم تحقيق ربح {phrase}", metadata_json={},
+                              validation_status="STAGED", source_message_timestamp=AT)
+    assert audit._initial_item(receipt, now=AT + timedelta(days=2)) is None, variant
+
+
+@pytest.mark.parametrize(("variant", "line"), [
+    ("entry-colon-price", "Entry: price 100"), ("entry-price", "entry price 100"),
+    ("entry-price-colon", "entry price: 100"), ("target-price", "target price 110"),
+    ("target-price-colon", "target price: 110"), ("stop-price", "stop price 98"),
+    ("entry-level", "entry level 100"), ("target-level", "target level 110"),
+    ("stop-loss", "stop-loss: 98"), ("take-profit", "take-profit: 110"),
+    ("take-profit-spaced", "take profit 110"), ("entry-at-sign", "Entry @ 100"),
+    ("tp-at-sign", "TP @ 110"), ("sl-at-sign", "SL @98"),
+    ("ar-definite-ordinal", "الهدف الأول: 110"), ("ar-ordinal", "هدف أول 110"),
+    ("our-target", "هدفنا 110"), ("our-entry", "دخولنا عند 100"), ("our-stop", "وقفنا 98"),
+    ("ar-price-colon", "الدخول سعر: 100"), ("ar-from-price", "الدخول من سعر 100"),
+    ("ar-to", "الهدف إلى 110"),
+], ids=lambda value: value if value.isascii() else "")
+def test_review_matrix_written_levels_preserve_the_normal_pipeline(variant, line):
+    from types import SimpleNamespace
+    receipt = SimpleNamespace(raw_text=f"تم تحقيق ربح في الصفقة السابقة / {line}", metadata_json={},
+                              validation_status="STAGED", source_message_timestamp=AT)
+    assert audit._initial_item(receipt, now=AT + timedelta(days=2)) is None, variant
+
+
+@pytest.mark.parametrize("suffix", [" في حاله الإغلاق", " بشرط الإغلاق", " / الدخول عند سعر 100", " / Entry: 100"])
+def test_prior_profit_guard_controls_remain_unpromoted(suffix):
+    assert not audit._public_profit_claim("تم تحقيق ربح" + suffix)
+
+
+@pytest.mark.parametrize("text", ["تم تحقيق ربح بنسبة 20% في الصفقة السابقة", "#BTCUSDT\nتم تحقيق ربح بنسبة 20%"])
+def test_plain_retrospective_profit_claim_remains_a_saved_exclusion(text):
+    from types import SimpleNamespace
+    receipt = SimpleNamespace(raw_text=text, metadata_json={}, validation_status="STAGED", source_message_timestamp=AT)
+    state, reason, label = audit._initial_item(receipt, now=AT + timedelta(days=2))
+    assert state.value == "EXCLUDED" and reason == label["kind"] == "SUCCESS_CLAIM"
+
+
+@pytest.mark.parametrize("suffix", [
+    "وبشرط الإغلاق الآن", "فإذا أغلقنا", "ولو أغلقنا", "وعندما نغلق", "وفي حاله الإغلاق",
+    "بالشرط أن نغلق", "بافتراض الإغلاق الآن", "رهناً بالإغلاق", "بمجرد أن نغلق",
+    "حتى نغلق الآن", "طالما أغلقنا الآن",
+])
+def test_public_profit_veto_composes_arabic_connectors_and_condition_families(suffix):
+    assert not audit._public_profit_claim(f"تم تحقيق ربح {suffix}")
+
+
+@pytest.mark.parametrize("level", [
+    "والدخول عند 100", "وهدفنا 110", "هدفه 110", "الستوب: 98", "جني الربح: 110",
+    "إيقاف الخسارة: 98", "الشراء عند 100", "الخروج عند 110", "الهدف رقم 1: 110",
+    "stop_loss: 98", "take_profit: 110", "entry_price: 100", "target1: 110",
+    "entry zone: 100", "entry point: 100", "buy at 100", "exit price 110",
+])
+def test_public_profit_veto_composes_written_level_labels_and_notation(level):
+    assert not audit._public_profit_claim(f"تم تحقيق ربح في الصفقة السابقة / {level}")
+
+
+@pytest.mark.parametrize("suffix", ["في الحال", "بنسبة 20% إن شاء الله"])
+def test_public_profit_completed_outcome_idioms_are_not_conditions(suffix):
+    from types import SimpleNamespace
+    receipt = SimpleNamespace(raw_text=f"تم تحقيق ربح {suffix}", metadata_json={},
+                              validation_status="STAGED", source_message_timestamp=AT)
+    state, reason, label = audit._initial_item(receipt, now=AT + timedelta(days=2))
+    assert state.value == "EXCLUDED" and reason == label["kind"] == "SUCCESS_CLAIM"
+
+
+@pytest.mark.parametrize("suffix", ["في الحال إذا أغلقنا", "إن شاء الله ولو أغلقنا", "وإن شاء الله وبشرط الإغلاق"])
+def test_public_profit_idiom_does_not_hide_an_independent_condition(suffix):
+    assert not audit._public_profit_claim(f"تم تحقيق ربح {suffix}")
+
+
+def test_public_profit_veto_is_compositional_for_affixes_and_structured_aliases():
+    for stem in ("شرط", "افتراض", "رهن"):
+        for prefix in ("", "ال", "و", "فال", "ب", "بال", "وب", "فب", "ل", "لل", "ك", "كال"):
+            assert not audit._public_profit_claim(f"تم تحقيق ربح {prefix}{stem} الإغلاق")
+    for stem in ("دخول", "هدف", "وقف", "خروج", "شراء", "بيع"):
+        for label in (f"وال{stem}", f"فبال{stem}", f"و{stem}ها", f"ف{stem}هم", f"ب{stem}نا"):
+            assert not audit._public_profit_claim(f"تم تحقيق ربح في الصفقة السابقة / {label} عند 110")
+    for level in ("sell_at 100", "sell_price: 100", "exit_point 110", "stop_loss@98", "target2 level: 120"):
+        assert not audit._public_profit_claim(f"تم تحقيق ربح إن شاء الله / {level}")
+
+
+@pytest.mark.parametrize("suffix", [
+    "بشريطتنا أن نغلق", "وبشريطته أن نغلق", "فبشريطتها أن نغلق", "بشريطتهم أن نغلق",
+])
+def test_public_profit_veto_uses_ta_construct_before_possessive_condition(suffix):
+    from types import SimpleNamespace
+    receipt = SimpleNamespace(raw_text=f"تم تحقيق ربح {suffix}", metadata_json={},
+                              validation_status="STAGED", source_message_timestamp=AT)
+    assert audit._initial_item(receipt, now=AT + timedelta(days=2)) is None
+
+
+@pytest.mark.parametrize("level", [
+    "إيقاف خسارتنا: 98", "وإيقاف خسارته عند 98", "وقف خسارتها 98", "فوقف خسارتهم: 98",
+    "جني ربحنا: 110", "وجني ربحها عند 110", "أخذ ربحهم: 110", "أخذ ربحه: 110",
+])
+def test_public_profit_veto_keeps_possessives_on_compound_level_nouns(level):
+    from types import SimpleNamespace
+    receipt = SimpleNamespace(raw_text=f"تم تحقيق ربح في الصفقة السابقة / {level}", metadata_json={},
+                              validation_status="STAGED", source_message_timestamp=AT)
+    assert audit._initial_item(receipt, now=AT + timedelta(days=2)) is None
+
+
+@pytest.mark.parametrize("marker", ["if", "when", "unless", "provided that", "assuming", "subject to", "in case",
+                                    "once", "until", "as long as", "on condition that", "pending"])
+def test_public_profit_veto_checks_english_conditional_families(marker):
+    assert not audit._public_profit_claim(f"تم تحقيق ربح {marker} إغلاق")
+
+
+@pytest.mark.parametrize("clause", [
+    "بمجرد الإغلاق", "بمجرد ما نغلق", "عند الإغلاق", "وعند الإغلاق", "فعند الإغلاق", "بعد أن نغلق", "قبل أن نغلق",
+    "مرهون على الإغلاق", "متوقف على الإغلاق", "يتوقف على الإغلاق", "اشتراط الإغلاق", "بشرطية الإغلاق", "حال الإغلاق",
+    "لدى الإغلاق", "بانتظار الإغلاق", "في انتظار الإغلاق", "وشريطتنا أن نغلق", "شريطته أن نغلق",
+])
+def test_public_profit_veto_checks_arabic_timing_and_dependency_families(clause):
+    assert not audit._public_profit_claim(f"تم تحقيق ربح {clause}")
+
+
+@pytest.mark.parametrize("level", [
+    "إيقاف خسارتنا: 98", "وقف خسارتنا: 98", "جني ربحنا: 110", "أخذ ربحنا: 110", "شراؤنا عند 100",
+    "جني الأرباح: 110", "أخذ الأرباح: 110", "التيك بروفيت: 110", "الستوب لوس: 98", "الإغلاق عند 110",
+    "تصفية عند 110", "الهدف رقم واحد: 110",
+])
+def test_public_profit_veto_checks_compound_level_alias_families(level):
+    assert not audit._public_profit_claim(f"تم تحقيق ربح في الصفقة السابقة / {level}")
+
+
+@pytest.mark.parametrize("level", [
+    "هدف1: 110", "دخول100", "entry100", "sl98", "tp110", "target110", "هدف (110)", "entry (100)",
+    "هدف|110", "هدف/110", "هدف ~110", "entry ~100",
+])
+def test_public_profit_veto_checks_attached_numbers_and_level_separators(level):
+    assert not audit._public_profit_claim(f"تم تحقيق ربح في الصفقة السابقة / {level}")
+
+
+@pytest.mark.parametrize("level", ["stoploss: 98", "takeprofit: 110", "buying at 100", "entry range: 100",
+                                    "entry is 100", "target is 100", "stop is 100", "target number one: 110"])
+def test_public_profit_veto_checks_english_structured_level_families(level):
+    assert not audit._public_profit_claim(f"تم تحقيق ربح في الصفقة السابقة / {level}")
+
+
+
+def test_public_profit_separate_waiting_status_is_not_a_closing_condition():
+    assert audit._public_profit_claim("#BTCUSDT #ETHUSDT\nتم تحقيق ربح في بعضها والبقية في الانتظار")
+
+
+def test_regular_public_audit_price_fixture_has_valid_ohlc():
+    candles, _ = PriceFixture().fetch()
+    assert all(c.low <= min(c.open, c.close) <= max(c.open, c.close) <= c.high for c in candles)
+
+
+@pytest.mark.asyncio
+async def test_duplicate_success_claim_remains_visible_without_a_second_proven_hit(isolated):
+    with isolated() as session:
+        key = audit.reserve_public_audit(session, actor_id=1, source=SOURCE).id
+
+    def snapshot(source, *, on_progress):
+        return PublicChannelSnapshot(source, datetime.now(timezone.utc), (
+            PublicPostSnapshot(1, AT, RAW, False, False),
+            PublicPostSnapshot(2, AT + timedelta(hours=2), "TP1 hit", False, False, reply_to_message_id=1),
+            PublicPostSnapshot(3, AT + timedelta(hours=3), "TP1 hit", False, False, reply_to_message_id=1),
+        ), 1, True)
+
+    await audit.execute_public_audit(key, sessions=isolated, read_source=snapshot,
+                                     extractor=fixture_reader, provider=PriceFixture())
+    with isolated() as session:
+        result = audit.public_audit_status(session, actor_id=1, audit_id=key)
+    items = {item["message_id"]: item for item in result["items"]}
+    duplicate = next(item for item in items.values() if item["reason"] == "DUPLICATE_TEXT")
+    first = next(item for item in items.values() if item["reason"] == "SUCCESS_CLAIM")
+    assert first["claim_vs_replay"] == "ORIGINAL_REPLAY_TP1_HIT" and first["claim_target_hit_at"]
+    assert duplicate["classification"] == "SUCCESS_CLAIM"
+    assert duplicate["claim_vs_replay"] == "ORIGINAL_NOT_VERIFIED"
+    assert duplicate["claim_unresolved_reason"] == "CLAIM_DUPLICATE_TEXT"
+    assert "claim_target_hit_at" not in duplicate
+    assert result["report"]["coverage"] == {"numerator": 1, "denominator": 1}

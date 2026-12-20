@@ -70,9 +70,26 @@ const comparisonCopy = {
   ]),
 } as const;
 
-function claimComparison(item: PublicAuditItem) {
+const unresolvedClaimCopy = new Map<string, string>([
+  ["CLAIM_DUPLICATE_TEXT", "نص الادعاء مكرر في هذه العينة ولا يُعد دليلاً مستقلاً."],
+  ["CLAIM_POST_NOT_USABLE", "بيانات منشور الادعاء لا تكفي للتحقق منه أو أنه خارج النطاق."],
+  ["ORIGINAL_REPLY_NOT_OBSERVED", "لم يظهر رد صريح يربط هذا الادعاء بمنشور أصلي."],
+  ["ORIGINAL_NOT_IN_SAMPLE", "المنشور المشار إليه غير موجود ضمن هذه العينة المحفوظة."],
+  ["ORIGINAL_CHRONOLOGY_NOT_PROVEN", "لم يثبت أن المنشور المشار إليه سبق الادعاء."],
+  ["ORIGINAL_LINK_CONFLICT", "أصل التداول أو اتجاهه في الادعاء لا يطابق المنشور المشار إليه."],
+  ["ORIGINAL_TERMS_NOT_PROVEN", "المنشور المشار إليه لا يحتوي شروط توصية مثبتة للمقارنة."],
+  ["ORIGINAL_REPLAY_NOT_VERIFIED", "لم تكتمل محاكاة موثقة للمنشور الأصلي."],
+  ["ORIGINAL_REPLAY_OUTSIDE_CLAIM_WINDOW", "وقت نشر الادعاء بعد نهاية نافذة المحاكاة المسجّلة."],
+  ["ORIGINAL_REPLAY_INTRACANDLE_ORDER_NOT_PROVEN", "لم يثبت ترتيب تعبئة الدخول وإصابة الهدف داخل الشمعة نفسها."],
+  ["CLAIM_PROFIT_BASIS_NOT_PROVEN", "إصابة هدف سعري لا تثبت الربح المعلن؛ لم يُسجّل أساس قابل للمقارنة لهذا الربح."],
+]);
+
+function claimComparison(item: PublicAuditItem, hasOriginal: boolean) {
   // Translate the saved disposition only; never compare prices or recompute a replay in Web.
   const code = item.claim_vs_replay ?? "";
+  if (!hasOriginal && code.startsWith("ORIGINAL_REPLAY_")) {
+    return {label:comparisonCopy.uncertain,hitAt:null,reason:"المنشور المشار إليه غير موجود ضمن هذه العينة المحفوظة."};
+  }
   const hit = /^ORIGINAL_REPLAY_TP([1-9][0-9]*)_HIT$/.exec(code);
   if (hit && Number.isSafeInteger(Number(hit[1])) && (item.claimed_target_index === undefined || Number(hit[1]) === item.claimed_target_index)) {
     const at = item.claim_target_hit_at;
@@ -81,6 +98,8 @@ function claimComparison(item: PublicAuditItem) {
   }
   const recorded = comparisonCopy.recordedReasons.get(code);
   if (recorded) return { label: comparisonCopy.unsupported, reason: recorded, hitAt: null };
+  const unresolved = item.claim_unresolved_reason ? unresolvedClaimCopy.get(item.claim_unresolved_reason) : undefined;
+  if (unresolved && code === "ORIGINAL_NOT_VERIFIED") return {label:comparisonCopy.uncertain,hitAt:null,reason:unresolved};
   return { label: comparisonCopy.uncertain, hitAt: null, reason: code === "ORIGINAL_NOT_VERIFIED"
     ? "لم تُثبت المحاكاة نتيجة يمكن مقارنتها بالادعاء."
     : item.classification === "UPDATE" && item.claimed_target_index === undefined
@@ -201,32 +220,36 @@ function AuditItemEvidence({ result }: { result: PublicChannelAudit }) {
 
 function ClaimComparisons({ result }: { result: PublicChannelAudit }) {
   const byId = new Map(result.items?.map(item => [item.message_id, item]));
-  const linked = Array.from(byId.values()).flatMap(item => {
-    const id = item.linked_message_id;
-    return id && postId.test(id) && postId.test(item.message_id) && id !== item.message_id ? [{ item, id }] : [];
+  const comparisonRows = Array.from(byId.values()).flatMap(item => {
+    const validPost = postId.test(item.message_id);
+    const reply = item.linked_message_id;
+    const id = reply && postId.test(reply) && reply !== item.message_id ? reply : null;
+    return validPost && (id || item.classification === "SUCCESS_CLAIM") ? [{item, id}] : [];
   });
+  const hasSavedClassification = result.items?.some(item => item.classification || item.claim_vs_replay);
   return <section aria-labelledby="channel-audit-claim-heading" className="mt-4 border-t border-white/10 pt-3">
     <h4 id="channel-audit-claim-heading" className="font-semibold">{comparisonCopy.heading}</h4>
     {!result.items ? <p className="mt-1 text-muted-foreground">تفاصيل المقارنة لكل منشور غير متاحة لهذه النتيجة.</p>
-      : linked.length === 0 ? <p className="mt-1 text-muted-foreground">لا توجد عناصر مرتبطة بمنشور أصلي في النتيجة المحفوظة.</p>
+      : !hasSavedClassification && result.items.length > 0 ? <p className="mt-1 text-muted-foreground">لا تتوفر بيانات تصنيف الادعاءات المحفوظة لهذه العينة.</p>
+      : comparisonRows.length === 0 ? <p className="mt-1 text-muted-foreground">لا توجد ادعاءات محفوظة قابلة للعرض في هذه النتيجة.</p>
       : <>
-        <p className="mt-1 text-xs text-muted-foreground">تخص المقارنة المنشورات المرتبطة في هذه العينة، ولا تثبت عائداً أو أداء القناة.</p>
+        <p className="mt-1 text-xs text-muted-foreground">تُعرض الادعاءات المحفوظة مع ما ثبت أو تعذّر إثباته في هذه العينة. لا يثبت ذلك عائداً أو أداء القناة.</p>
         <ol className="mt-2 space-y-2">
-          {linked.map(({ item, id }) => {
-            const comparison = claimComparison(item);
+          {comparisonRows.map(({ item, id }) => {
+            const comparison = claimComparison(item, id !== null && byId.has(id));
             const target = item.claimed_target_index;
             const claim = target !== undefined && Number.isSafeInteger(target) && target > 0 ? `ادعاء بلوغ الهدف ${target}`
-              : item.classification === "SUCCESS_CLAIM" ? "ادعاء بلوغ هدف دون تحديد رقمه"
+              : item.classification === "SUCCESS_CLAIM" ? "ادعاء نتيجة دون هدف محدد"
                 : item.classification === "UPDATE" ? "تحديث مرتبط بالأصل" : "منشور مرتبط بالأصل";
             return <li key={item.message_id} className="rounded-xl border border-white/10 p-3">
               <h5 className="font-medium">{claim}</h5>
               <p className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
                 <AuditPostReference id={item.message_id} label={item.classification === "SUCCESS_CLAIM" ? "منشور الادعاء" : "المنشور المرتبط"} source={item.source_uri} channel={result.link} />
-                <AuditPostReference id={id} label="المنشور الأصلي" source={byId.get(id)?.source_uri} channel={result.link} />
+                {id && <AuditPostReference id={id} label={item.claim_unresolved_reason === "ORIGINAL_TERMS_NOT_PROVEN" ? "المنشور المشار إليه" : "المنشور الأصلي"} source={byId.get(id)?.source_uri} channel={result.link} />}
               </p>
               <p className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-xs">
                 <AuditEvidenceLink auditId={result.id} messageId={item.message_id} label={`عرض دليل المنشور ${item.message_id} في العينة`} />
-                {byId.has(id) && <AuditEvidenceLink auditId={result.id} messageId={id} label={`عرض دليل المنشور الأصلي ${id} في العينة`} />}
+                {id && byId.has(id) && <AuditEvidenceLink auditId={result.id} messageId={id} label={item.claim_unresolved_reason === "ORIGINAL_TERMS_NOT_PROVEN" ? `عرض دليل المنشور المشار إليه ${id} في العينة` : `عرض دليل المنشور الأصلي ${id} في العينة`} />}
               </p>
               <p className="mt-2 font-medium">{comparison.label}</p>
               <p className="text-muted-foreground">{comparison.reason}</p>
