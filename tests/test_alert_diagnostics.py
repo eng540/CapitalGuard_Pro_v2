@@ -174,14 +174,21 @@ def test_worker_lifecycle_counters_and_cleanup():
     svc._apply_new_index({KEY: [_trig()]})
 
     async def go():
-        await svc._dispatch_to_symbol(KEY, {"symbol": "ETHUSDT", "market": "Futures", "low": "1", "high": "2", "close": "1"})
-        await asyncio.sleep(0.05)
-        started = svc.diagnostics()["workers_started"]
-        await svc._cleanup_worker(KEY)
-        return started, svc.diagnostics()
+        tick = {"symbol": "ETHUSDT", "market": "Futures", "low": "1667.7", "high": "1668.2", "close": "1668"}
+        await svc._dispatch_to_symbol(KEY, tick)
+        queue, worker = svc._symbol_queues[KEY], svc._symbol_workers[KEY]
+        await asyncio.wait_for(queue.join(), 2)
+        assert svc.diagnostics()["workers_started"] == 1
+        assert svc.diagnostics()["workers_cleaned"] == 0
+        await svc._dispatch_to_symbol(KEY, tick)
+        svc._apply_new_index({})  # row disappears after routing, before the next dequeue
+        await asyncio.wait_for(worker, 2)
+        await asyncio.wait_for(queue.join(), 2)
+        assert KEY not in svc._symbol_workers and KEY not in svc._symbol_queues
+        return svc.diagnostics()
 
-    started, after = asyncio.run(go())
-    assert started == 1 and after["workers_cleaned"] == 1
+    after = asyncio.run(go())
+    assert after["workers_started"] == 1 and after["workers_cleaned"] == 1
 
 
 def test_unknown_or_other_recommendations_are_never_described():

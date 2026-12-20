@@ -99,8 +99,8 @@ class PriceStreamer:
         # start (populated by AlertService when a resync_start control arrives).
         # Replay ticks evaluate the CURRENT index entries for these ids only —
         # never stale copies — and a trigger created during a gap is outside
-        # the horizon (activation horizon). Cleared per key on resync_done.
-        self.replay_snapshot: Dict[str, set] = {}
+        # the horizon (activation horizon). Captured at routing and closed at the ordered resync_done.
+        self.replay_snapshot: Dict[str, frozenset] = {}
 
         self._pubsub_task: Optional[asyncio.Task] = None
         self._sweep_task:  Optional[asyncio.Task] = None

@@ -224,6 +224,7 @@ class AlertService:
         # يُنشأ ديناميكياً عند أول تيك لكل رمز
         self._symbol_queues: Dict[str, asyncio.Queue] = {}
         self._symbol_workers: Dict[str, asyncio.Task] = {}
+        self._stopping = False
 
         # ── Thread Safety ─────────────────────────────────────────────────
         self._sync_lock = threading.RLock()
@@ -249,11 +250,13 @@ class AlertService:
         # A symbol leaves this set only via a consumed resync_done/unsubscribed.
         self._degraded_symbols: set = set()
         self._worker_degraded: set = set()  # keys whose worker consumed resync_start and awaits resync_done
+        # End of the latest routed episode, awaiting its own worker acknowledgments.
+        self._pending_resync_completion: Dict[str, set] = {}
         self._trailing_startup_pending: set = set()
         # Recovery owns memory until its durable terms/anchor change or the item ends.
         # An index refresh is not evidence of either outcome.
         self._trailing_restore_active: set = set()
-        self._replay_horizon_local: Dict[str, set] = {}  # fallback horizon map when no streamer is attached
+        self._replay_horizon_local: Dict[str, frozenset] = {}  # fallback horizon map when no streamer is attached
         # Read-only diagnostics state (written by the background loop, copied under _diag_lock by readers).
         self._diag_lock = threading.Lock()
         self._instance_id: str = uuid.uuid4().hex
@@ -617,6 +620,7 @@ class AlertService:
         if self._bg_thread and self._bg_thread.is_alive():
             log.warning("AlertService already running.")
             return
+        self._stopping = False
 
         def _bg_runner():
             try:
@@ -757,6 +761,11 @@ class AlertService:
                         gap_mono = payload.get("gap_started_mono")
                         async with self._triggers_lock:
                             horizons = self._compute_symbol_horizon(sym, gap_mono)
+                        # The exact venue key is known even before it has index
+                        # rows or a worker. An empty in-cycle horizon is real.
+                        horizons.setdefault(control_key, frozenset())
+                        self._pending_resync_completion.pop(sym, None)
+                        self._clear_routed_horizon(sym)
                         self._replay_snapshot_map().update(horizons)
                         self._degraded_symbols.add(sym)
                         log.critical(
@@ -774,8 +783,14 @@ class AlertService:
                     elif ctrl in ("resync_done", "unsubscribed") and sym:
                         keys = [k for k in list(self._symbol_queues) if self._scope_of_key(k) == sym]
                         if keys:
+                            # Close the router's horizon at this FIFO boundary.
+                            # Already-queued replay retains the immutable set it
+                            # was dispatched with; later replay cannot borrow it.
+                            self._clear_routed_horizon(sym)
+                            completion = set(keys)
+                            self._pending_resync_completion[sym] = completion
                             for k in keys:
-                                await self._dispatch_to_symbol(k, payload)
+                                await self._dispatch_to_symbol(k, {**payload, "_resync_completion": completion})
                         else:
                             self._clear_symbol_resync_state(sym)
                     self.price_queue.task_done()
@@ -832,6 +847,18 @@ class AlertService:
 
                 # ── توجيه للـ Symbol Worker ────────────────────────────
                 try:
+                    if is_replay:
+                        snapshot = self._replay_snapshot_map()
+                        horizon = snapshot.get(key)
+                        scope = self._scope_of_key(key)
+                        canonical = scope if ":" in scope else f"{scope}:Futures"
+                        if horizon is None and canonical in snapshot:
+                            horizon = frozenset()  # another key within this known cycle
+                        # None is out-of-band, whereas an empty set is a proven
+                        # in-cycle horizon containing no eligible trigger IDs.
+                        if horizon is not None and not isinstance(horizon, frozenset):
+                            horizon = frozenset(e.get("id") if isinstance(e, dict) else e for e in horizon)
+                        payload = {**payload, "_routed_replay_horizon": horizon}
                     await self._dispatch_to_symbol(key, payload)
                 finally:
                     self.price_queue.task_done()
@@ -888,13 +915,10 @@ class AlertService:
                 self._symbol_queues[key] = q
                 # A worker created mid-resync inherits the symbol's degraded
                 # state until the ordered resync_done reaches it.
-                if self._scope_of_key(key) in self._degraded_symbols:
+                scope = self._scope_of_key(key)
+                if scope in self._degraded_symbols and scope not in self._pending_resync_completion:
                     self._worker_degraded.add(key)
-                task = asyncio.ensure_future(self._symbol_worker(key, q))
-                self._symbol_workers[key] = task
-                with self._diag_lock:
-                    self._workers_started += 1
-                log.debug("AlertService: created worker for %s", key)
+                self._start_symbol_worker(key, q)
 
             q = self._symbol_queues[key]
             if isinstance(q, _SymbolQueue) and q.trailing_check_in_progress and q.full():
@@ -918,6 +942,7 @@ class AlertService:
             # ask the stream to resync from the dropped tick's id so the gap
             # is backfilled and replayed instead of silently continuing.
             symbol = self._scope_of_key(key)
+            self._pending_resync_completion.pop(symbol, None)
             self._degraded_symbols.add(symbol)
             try:
                 agg_id = payload.get("agg_id") if isinstance(payload, dict) else None
@@ -939,9 +964,30 @@ class AlertService:
     # Tier 2 — Per-Symbol Worker
     # ─────────────────────────────────────────────────────────────────────────
 
-    def _replay_snapshot_map(self) -> Dict[str, set]:
-        """The live per-key replay-horizon map (id sets), on the streamer when
-        one is attached, else a service-local fallback."""
+    def _start_symbol_worker(self, key: str, queue: asyncio.Queue) -> None:
+        task = asyncio.create_task(self._symbol_worker(key, queue), name=f"alert-worker:{key}")
+        self._symbol_workers[key] = task
+        task.add_done_callback(lambda finished: self._symbol_worker_finished(key, queue, finished))
+        with self._diag_lock:
+            self._workers_started += 1
+
+    def _symbol_worker_finished(self, key: str, queue: asyncio.Queue, task: asyncio.Task) -> None:
+        if self._stopping or self._symbol_workers.get(key) is not task:
+            return  # shutdown or ordinary, already unregistered retirement
+        if task.cancelled():
+            # No observation or local fence was lost. A replacement owns the
+            # SAME FIFO, whether or not the router has seen its completion yet.
+            if queue.empty():
+                self._unregister_symbol_worker(key)
+            else:
+                self._start_symbol_worker(key, queue)
+        else:
+            # An interrupted in-flight observation is not proof of recovery.
+            # A routed boundary cannot turn the failed task into a safe ack.
+            self._on_critical_task_done(task)
+
+    def _replay_snapshot_map(self) -> Dict[str, frozenset]:
+        """Router-owned horizons for open cycles, on the streamer if attached."""
         if self.streamer is not None:
             snap = getattr(self.streamer, "replay_snapshot", None)
             if isinstance(snap, dict):
@@ -953,11 +999,11 @@ class AlertService:
                 _log_swallowed(log, "alert_service:replay_snapshot_map", _exc, level=logging.WARNING)
         return self._replay_horizon_local
 
-    def _compute_symbol_horizon(self, symbol: str, gap_mono: Optional[float]) -> Dict[str, set]:
+    def _compute_symbol_horizon(self, symbol: str, gap_mono: Optional[float]) -> Dict[str, frozenset]:
         """Per-key SET OF TRIGGER IDS loaded into the index at or before the
         gap start. Callers hold _triggers_lock. An id whose load time is
         unknown is included (fail-open beats a silently skipped evaluation)."""
-        horizons: Dict[str, set] = {}
+        horizons: Dict[str, frozenset] = {}
         for k, trigs in self.active_triggers.items():
             if self._scope_of_key(k) != symbol:
                 continue
@@ -967,13 +1013,17 @@ class AlertService:
                 if gap_mono is not None and loaded is not None and loaded[2] > gap_mono:
                     continue  # created/loaded during the gap: outside the horizon
                 ids.add(t.get("id"))
-            horizons[k] = ids
+            horizons[k] = frozenset(ids)
         return horizons
 
-    def _clear_symbol_resync_state(self, symbol: str) -> None:
+    def _clear_routed_horizon(self, symbol: str) -> None:
         snap = self._replay_snapshot_map()
         for k in [k for k in snap if self._scope_of_key(k) == symbol]:
             snap.pop(k, None)
+
+    def _clear_symbol_resync_state(self, symbol: str) -> None:
+        self._clear_routed_horizon(symbol)
+        self._pending_resync_completion.pop(symbol, None)
         for k in [k for k in self._worker_degraded if self._scope_of_key(k) == symbol]:
             self._worker_degraded.discard(k)
         self._degraded_symbols.discard(symbol)
@@ -1184,6 +1234,7 @@ class AlertService:
         while True:
             replaying = bool(cold)
             handoff = check_live = False
+            waiting_without_fence = False
             try:
                 pause = queue.trailing_db_pause if isinstance(queue, _SymbolQueue) else None
                 if pause is not None:
@@ -1204,7 +1255,9 @@ class AlertService:
                     payload, pending_live = pending_live, None
                     check_live = fence is not None
                 else:
+                    waiting_without_fence = fence is None
                     payload = await queue.get()
+                    waiting_without_fence = False
                     point = TrailingPoint.from_payload(payload, key)
                     is_first_live = not isinstance(payload, dict) or not (payload.get('control') or payload.get('replay'))
                     if fence is not None and not (isinstance(payload, dict) and payload.get('control')):
@@ -1276,19 +1329,20 @@ class AlertService:
                     sym = self._scope_of_key(key)
                     if ctrl == "resync_start":
                         self._worker_degraded.add(key)
-                    elif ctrl == "resync_done":
-                        self._replay_snapshot_map().pop(key, None)
+                    elif ctrl in ("resync_done", "unsubscribed"):
                         self._worker_degraded.discard(key)
                         self.__dict__.get("_no_horizon_warned", set()).discard(key)
-                        if self.unverified_windows():
+                        if ctrl == "resync_done" and self.unverified_windows():
                             log.warning(
                                 "AlertService: %s resync complete with %d unverified replay window(s) so far; review stop edits made during the outage.",
                                 key, self.unverified_windows(),
                             )
-                        if not any(self._scope_of_key(k) == sym for k in self._replay_snapshot_map()):
-                            self._degraded_symbols.discard(sym)
-                    elif ctrl == "unsubscribed":
-                        self._clear_symbol_resync_state(sym)
+                        completion = payload.get("_resync_completion")
+                        if completion is not None and completion is self._pending_resync_completion.get(sym):
+                            completion.discard(key)
+                            if not completion:
+                                self._pending_resync_completion.pop(sym, None)
+                                self._degraded_symbols.discard(sym)
                     elif ctrl == "plan_candle_ready" and key not in self._worker_degraded:
                         _TICK_COMMITS.set(set())
                         async with self._triggers_lock:
@@ -1300,6 +1354,8 @@ class AlertService:
                             await self._evaluate_core_triggers(plan, Decimal(0), Decimal(0))
                         await self._refresh_index_if_mutated(key)
                     done()
+                    if ctrl in ("resync_done", "unsubscribed") and await self._cleanup_worker_if_idle(key, queue):
+                        return
                     continue
 
                 # ── استخراج بيانات التيك ──────────────────────────────
@@ -1366,12 +1422,8 @@ class AlertService:
                         raise TrailingRecoveryStale('TARGET_BOUNDARY_UNPROVEN')
                     triggers_for_key = current
                 elif is_replay:
-                    snapshot = self._replay_snapshot_map()
-                    if key in snapshot:
-                        horizon_ids = {
-                            (e.get("id") if isinstance(e, dict) else e)
-                            for e in (snapshot.get(key) or set())
-                        }
+                    horizon_ids = payload.get("_routed_replay_horizon")
+                    if horizon_ids is not None:
                         triggers_for_key = [t for t in current if t.get("id") in horizon_ids]
                     else:
                         # No horizon information (out-of-band replay): never
@@ -1427,9 +1479,9 @@ class AlertService:
                     done()
                     if is_replay:
                         continue  # replay tick with an empty horizon: skip, keep the worker
-                    # لا توصيات نشطة → نظّف الـ worker
-                    await self._cleanup_worker(key)
-                    return
+                    if await self._cleanup_worker_if_idle(key, queue):
+                        return
+                    continue  # newer queued ticks/controls still belong to this worker
 
                 if key.endswith(':Spot') and spot_feed_enabled():
                     cutoff, now = scalar_spot_cutover_utc(), datetime.now(timezone.utc)
@@ -1529,7 +1581,11 @@ class AlertService:
                     pending_live = None
             except asyncio.CancelledError:
                 log.debug("AlertService: worker cancelled for %s", key)
-                break
+                if self._stopping:
+                    break
+                if waiting_without_fence:
+                    raise  # no observation removed and no local proof state to recover
+                raise RuntimeError("RESYNC_WORKER_OBSERVATION_UNSETTLED") from None
             except Exception as _e:
                 log.error("AlertService: unexpected error in worker for %s (%s)", key, type(_e).__name__)
                 if replaying or handoff:
@@ -1674,15 +1730,21 @@ class AlertService:
                 log.error("evaluate_batch failed key=%s (%s)", key, type(_e).__name__)
         return strategy_actions
 
-    async def _cleanup_worker(self, key: str) -> None:
-        """يُزيل worker رمز ليس له triggers نشطة."""
+    async def _cleanup_worker_if_idle(self, key: str, queue: asyncio.Queue) -> bool:
+        """Retire an empty, inactive worker without losing ordered controls."""
         async with self._workers_lock:
-            self._symbol_queues.pop(key, None)
-            with self._diag_lock:
-                self._workers_cleaned += 1
-            task = self._symbol_workers.pop(key, None)
-            if task and not task.done():
-                task.cancel()
+            if self._symbol_queues.get(key) is not queue or not queue.empty() or self.active_triggers.get(key):
+                return False
+            self._unregister_symbol_worker(key)
+        return True
+
+    def _unregister_symbol_worker(self, key: str) -> None:
+        # Registry writes have no suspension point; the worker and its done
+        # callback run on the same loop as the router.
+        self._symbol_queues.pop(key)
+        self._symbol_workers.pop(key, None)
+        with self._diag_lock:
+            self._workers_cleaned += 1
         log.debug("AlertService: worker cleaned up for %s", key)
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -2530,6 +2592,7 @@ class AlertService:
         return None
 
     def stop(self) -> None:
+        self._stopping = True
         try:
             if self.streamer and hasattr(self.streamer, "stop"):
                 self.streamer.stop()

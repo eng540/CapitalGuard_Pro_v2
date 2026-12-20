@@ -426,6 +426,207 @@ async def test_degraded_symbol_skips_evaluation_until_resync_done(monkeypatch):
     assert len(svc.core_eval_calls) == 2
 
 
+async def test_queued_replay_cycles_keep_their_own_horizon_until_worker_catches_up(monkeypatch, caplog):
+    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
+    svc = _svc()
+    key = "BTCUSDT:Futures"
+    entered, release = asyncio.Event(), asyncio.Event()
+    evaluated = []
+    svc.streamer = SimpleNamespace(replay_snapshot={})
+    svc.active_triggers = {key: [_trig(i) for i in (1, 2, 3)]}
+    svc._trigger_loaded = {("recommendation", i): (1, "fixture", stamp) for i, stamp in [(1, 1), (2, 20), (3, 40)]}
+
+    async def evaluate(trigger, *args, **kwargs):
+        if not entered.is_set():
+            entered.set()
+            await release.wait()
+        evaluated.append((trigger["id"], args[0], svc.degraded_symbols()))
+        return []
+
+    svc._evaluate_core_triggers.side_effect = evaluate
+    live = {"symbol": "BTCUSDT", "market": "Futures", "low": 99, "high": 99, "close": 99}
+    first = {"control": "resync_start", "symbol": "BTCUSDT", "gap_started_mono": 10}
+    second = {**first, "gap_started_mono": 30}
+    done = {"control": "resync_done", "symbol": "BTCUSDT"}
+
+    def replay(agg_id, price):
+        return {**live, "replay": True, "venue_ts": 100, "agg_id": agg_id, "low": price, "high": price, "close": price}
+
+    try:
+        await _run_router(svc, [live], drain_workers=False)
+        await asyncio.wait_for(entered.wait(), 2)
+        # A chain-checked straggler can arrive after completion and before the
+        # next start. It stays out-of-band even while both episodes are queued.
+        await _run_router(svc, [first, replay(11, 91), done, replay(12, 93),
+                                second, replay(13, 92), done], drain_workers=False)
+        assert svc.degraded_symbols() == ["BTCUSDT"]
+        release.set()
+        await _run_router(svc, [])
+        assert [(i, price) for i, price, _ in evaluated[3:]] == [
+            (1, 91), (1, 93), (2, 93), (3, 93), (1, 92), (2, 92),
+        ]
+        assert all(symbols == ["BTCUSDT"] for _, _, symbols in evaluated[3:])
+        assert sum("without a horizon entry" in r.message for r in caplog.records) == 1  # straggler only
+        assert svc.degraded_symbols() == []
+    finally:
+        release.set()
+        workers = list(svc._symbol_workers.values())
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+
+
+@pytest.mark.parametrize(("market", "market_key"), [("Futures", "Futures"), ("Spot", "Spot"), ("Futures", "")])
+async def test_open_resync_freezes_an_empty_horizon_for_a_key_loaded_later(monkeypatch, caplog, market, market_key):
+    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
+    svc = _svc()
+    key = f"BTCUSDT:{market_key}"
+    tick = {"symbol": "BTCUSDT", "market": market_key, "low": 99, "high": 99, "close": 99}
+    replay = {**tick, "replay": True, "venue_ts": 100, "agg_id": 11}
+    try:
+        await _run_router(svc, [{**tick, "market": market, "control": "resync_start", "gap_started_mono": 10}], key=key)
+        svc.active_triggers[key] = [dict(_trig(), market=market)]
+        svc._trigger_loaded[("recommendation", 1)] = (1, "fixture", 20)
+        await _run_router(svc, [replay], key=key)
+        assert not svc.core_eval_calls
+        assert not any("without a horizon entry" in r.message for r in caplog.records)
+        await _run_router(svc, [{**tick, "market": market, "control": "resync_done"}, dict(replay, agg_id=12)], key=key)
+        assert len(svc.core_eval_calls) == 1
+        assert sum("without a horizon entry" in r.message for r in caplog.records) == 1
+        assert svc.degraded_symbols() == []
+    finally:
+        workers = list(svc._symbol_workers.values())
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+
+
+async def test_worker_with_no_remaining_triggers_drains_queued_resync_ack(monkeypatch):
+    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
+    svc = _svc()
+    key = "BTCUSDT:Futures"
+    svc.active_triggers[key] = [_trig()]
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def evaluate(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return []
+
+    svc._evaluate_core_triggers.side_effect = evaluate
+    live = {"symbol": "BTCUSDT", "market": "Futures", "low": 99, "high": 99, "close": 99}
+    try:
+        await _run_router(svc, [live], drain_workers=False)
+        await asyncio.wait_for(entered.wait(), 2)
+        queue = svc._symbol_queues[key]
+        task = svc._symbol_workers[key]
+        # A second ordinary tick reaches the queue before either control.
+        # Its recommendation disappears before that tick reaches the worker.
+        await _run_router(svc, [live, {**live, "control": "resync_start"},
+                                {**live, "control": "resync_done"}], drain_workers=False)
+        svc.active_triggers.clear()
+        assert svc.degraded_symbols() == ["BTCUSDT"]
+        release.set()
+        joined = asyncio.create_task(queue.join())
+        done, _ = await asyncio.wait({task, joined}, return_when=asyncio.FIRST_COMPLETED, timeout=2)
+        assert joined in done, "worker exited leaving ordered resync controls unconsumed"
+        assert svc.degraded_symbols() == []
+        assert not svc._pending_resync_completion
+    finally:
+        release.set()
+        workers = list(svc._symbol_workers.values())
+        if 'joined' in locals():
+            workers.append(joined)
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+
+
+@pytest.mark.parametrize("completion_already_routed", [False, True])
+async def test_cancelled_waiting_worker_transfers_queued_resync_ack_to_new_worker(monkeypatch, completion_already_routed):
+    from capitalguard.application.services import alert_service as alerts
+
+    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
+    svc = _svc()
+    key = "BTCUSDT:Futures"
+    svc.active_triggers[key] = [_trig()]
+    waiting = asyncio.Event()
+    original_get = alerts._SymbolQueue.get
+
+    async def first_get(q):
+        if not waiting.is_set():
+            waiting.set()
+            await asyncio.Future()  # safely cancel before the queue pops a payload
+        return await original_get(q)
+
+    monkeypatch.setattr(alerts._SymbolQueue, "get", first_get)
+    live = {"symbol": "BTCUSDT", "market": "Futures", "low": 99, "high": 99, "close": 99}
+    try:
+        await _run_router(svc, [live], drain_workers=False)
+        await asyncio.wait_for(waiting.wait(), 2)
+        queue = svc._symbol_queues[key]
+        retired = svc._symbol_workers[key]
+        earlier = {**live, "control": "resync_start"}
+        done = {**live, "control": "resync_done"}
+        queued = [earlier, done, earlier, {**live, "replay": True, "venue_ts": 100, "agg_id": 42}]
+        if completion_already_routed:
+            queued.append(done)
+        await _run_router(svc, queued, drain_workers=False)
+        assert bool(svc._pending_resync_completion) is completion_already_routed
+        states = []
+        svc._evaluate_core_triggers.side_effect = lambda *args, **kwargs: states.append(svc.degraded_symbols()) or []
+        assert svc.degraded_symbols() == ["BTCUSDT"]
+        retired.cancel()
+        await asyncio.gather(retired, return_exceptions=True)
+        assert svc._symbol_workers[key] is not retired
+        assert svc._symbol_queues[key] is queue
+        if not completion_already_routed:
+            assert svc.degraded_symbols() == ["BTCUSDT"]
+            await _run_router(svc, [done])
+        await asyncio.wait_for(queue.join(), 2)
+        assert states == [["BTCUSDT"], ["BTCUSDT"]]  # only the latest ack may clear
+        assert svc.degraded_symbols() == []
+        assert not svc._pending_resync_completion
+    finally:
+        workers = list(svc._symbol_workers.values())
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+
+
+@pytest.mark.parametrize("completion_already_routed", [False, True])
+async def test_cancelled_inflight_worker_does_not_ack_or_repeat_uncertain_evaluation(monkeypatch, completion_already_routed):
+    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
+    svc = _svc()
+    key = "BTCUSDT:Futures"
+    svc.active_triggers[key] = [_trig()]
+    started = asyncio.Event()
+    stop = MagicMock()
+    svc._bg_loop = SimpleNamespace(is_running=lambda: True, stop=stop)
+
+    async def evaluate(*args, **kwargs):
+        started.set()
+        await asyncio.Future()  # evaluation started; its durable outcome is unproven
+
+    svc._evaluate_core_triggers.side_effect = evaluate
+    live = {"symbol": "BTCUSDT", "market": "Futures", "low": 99, "high": 99, "close": 99}
+    await _run_router(svc, [live], drain_workers=False)
+    await asyncio.wait_for(started.wait(), 2)
+    controls = [{**live, "control": "resync_start"}]
+    if completion_already_routed:
+        controls.append({**live, "control": "resync_done"})
+    await _run_router(svc, controls, drain_workers=False)
+    worker = svc._symbol_workers[key]
+    worker.cancel()
+    await asyncio.gather(worker, return_exceptions=True)
+    assert str(worker.exception()) == "RESYNC_WORKER_OBSERVATION_UNSETTLED"
+    stop.assert_called_once_with()
+    assert svc._symbol_workers[key] is worker
+    assert svc._evaluate_core_triggers.await_count == 1
+    assert svc.degraded_symbols() == ["BTCUSDT"]
+    assert svc._pending_resync_completion == ({"BTCUSDT": {key}} if completion_already_routed else {})
+
+
 async def test_replay_evaluates_current_index_entries_for_horizon_ids(monkeypatch):
     """The horizon is a set of ids; evaluation uses the CURRENT committed index
     entry (stale copies would re-open the MON race the review caught)."""
