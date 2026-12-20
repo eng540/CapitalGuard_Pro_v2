@@ -557,6 +557,7 @@ class HistoricalSemanticMaterializationService:
         if single_source:
             reading = single_truth_record(session, revision.receipt_id, HistoricalForwardReceipt)
             projection = projection_from_record(reading or {"reading": {}, "needs_review": True}, {}, default_market)
+            projection["intake_read_available"] = bool(reading)
             return self._store_projection(session, revision, interpretation, projection, image_provenance, selected=True)
         candidates = []
         if revision.raw_text and revision.raw_text.strip():
@@ -615,6 +616,8 @@ class HistoricalSemanticMaterializationService:
         return self._store_projection(session, revision, interpretation, projection, image_provenance)
 
     def _store_projection(self, session, revision, interpretation, projection, image_provenance, *, selected=False):
+        if selected:
+            projection = {**projection, "intake_scope": "VERIFIED_DIRECT_CHANNEL_TEXT"}
         draft = self.adjudicator.adjudicate(session, revision_id=revision.id,
             **({"selected_reading_status": projection.get("status")} if selected else {}))
         draft.evidence_chain_json = {

@@ -143,7 +143,8 @@ def test_summary_lines_render_contract_denominator_exclusions_and_assumption():
         "denominator": 4, "excluded": {"NO_RESULT": 2}, "not_capital_return": True}}
     lines = _contract_summary_lines(report)
     assert "🧮 المقام: 4 صفقة مفعلة مغلقة" in lines
-    assert any("مستبعدة بلا نتيجة مقاسة: 2 (NO_RESULT: 2)" in l for l in lines)
+    assert any("مستبعدة بلا نتيجة مقاسة: 2 (لا تدخل المقام)" in line for line in lines)
+    assert all("NO_RESULT" not in line for line in lines)
     assert any("ليس عائد رأس مال" in l for l in lines)
     assert _contract_summary_lines({"result_contract": {}}) == []  # absent contract: nothing invented
 

@@ -84,7 +84,7 @@ if [[ "$expected_revision" == '20261215d_rec_entry_plan' ]]; then
 fi
 test "$(psql -Atc 'SELECT version_num FROM alembic_version')" = "$expected_revision"
 if [[ "$expected_revision" == '20261220_backup_schedule' ]]; then
-  test "$(psql -Atc 'SELECT count(*) FROM backup_schedule WHERE id=1 AND due_epoch=0 AND last_notice_kind IS NULL')" = 1
+  test "$(psql -Atc 'SELECT count(*) FROM backup_schedule WHERE id=1 AND due_epoch=0 AND last_notice_kind IS NULL AND lease_token IS NULL AND lease_until IS NULL AND delivered_epoch IS NULL')" = 1
   test "$(psql -Atc 'SELECT count(*) FROM recommendations WHERE entry_plan_terms IS NULL AND trailing_restart_checkpoint IS NULL')" = 2
 fi
 test "$(psql -Atc 'SELECT count(*) FROM native_spot_probe_gate WHERE id=1 AND claim IS NULL AND not_before IS NULL AND claim_expires_at IS NULL')" = 1

@@ -77,6 +77,7 @@ class PerformanceRepository:
                 func.sum(case((cte.c.pnl_basis == "EXITS_INCOMPLETE", 1), else_=0)).label("incomplete_trades"),
                 func.sum(case((cte.c.pnl_basis == "WEIGHTED_EXITS", cte.c.pnl_percentage))).label("weighted_sum"),
                 func.sum(case((cte.c.pnl_basis.is_(None), cte.c.pnl_percentage))).label("legacy_sum"),
+                func.sum(case((cte.c.pnl_basis == "EXITS_INCOMPLETE", cte.c.pnl_percentage))).label("incomplete_sum"),
                 func.min(cte.c.closed_at).label("first_closed_at"), func.max(cte.c.closed_at).label("last_closed_at"),
                 func.count(cte.c.closed_at).label("dated_trades"),
             ).select_from(cte)

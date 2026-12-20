@@ -973,7 +973,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                     internal_status=single_status,
                     substatus=(single_status if semantic_review else single_data.get("semantic_status")),
                     provenance={key: review_projection.get(key) for key in
-                                ("missing_fields", "conflicting_fields", "structured_review", "market_resolution", "field_evidence", "reading_source")},
+                                ("missing_fields", "conflicting_fields", "structured_review", "market_resolution", "field_evidence", "reading_source", "intake_scope", "intake_read_available")},
                     financial_outcome=single_data.get("financial_outcome"),
                     replay_result=replay_result,
                     allowed_actions=allowed_actions,

@@ -33,6 +33,7 @@ import datetime
 import hashlib
 import math
 import time
+from uuid import uuid4
 import logging
 import re
 import shutil
@@ -59,6 +60,9 @@ MAX_BACKUPS = 7                          # أقصى عدد للنسخ المحف
 # day with many deploys took no backup at all). Later backups keep the 12 h cadence.
 INITIAL_BACKUP_DELAY_SECONDS = 30 * 60
 BACKUP_INTERVAL_SECONDS = 12 * 3600
+BACKUP_RETRY_SECONDS = 30 * 60
+BACKUP_LEASE_SECONDS = 30 * 60
+BACKUP_ATTEMPT_TIMEOUT_SECONDS = 25 * 60  # Keep active work within the recoverable lease.
 MAX_TELEGRAM_SIZE = 45 * 1024 * 1024    # 45MB (Telegram limit 50MB مع هامش أمان)
 # Announced restore bound: the decompressed dump may never exceed this. A gzip container can
 # expand far beyond its archive size, so the restore path counts inflated bytes and refuses
@@ -362,7 +366,14 @@ class BackupService:
             process = await asyncio.create_subprocess_exec(
                 *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, env=env,
             )
-            await process.communicate()
+            try:
+                await process.communicate()
+            except asyncio.CancelledError:
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+                await process.wait()
+                backup_path.unlink(missing_ok=True)
+                raise
 
         if process.returncode != 0:
             logger.error("pg_dump failed (code %s)", process.returncode)
@@ -617,34 +628,48 @@ async def run_backup_cycle(token: str, admin_id: str, *, previous_notice: str | 
     return "DELIVERY_FAILED"
 
 
-def _next_backup(now: int) -> tuple[int, int | None, str | None]:
-    """Persist the initial due time once; atomically claim a due cycle across workers and restarts."""
-    from sqlalchemy import select, update
+def _next_backup(now: int) -> tuple[int, str | None, str | None]:
+    """Initialize one due time; claim it temporarily without marking a backup delivered."""
+    from sqlalchemy import or_, select, update
     from .models.base import SessionLocal
     from .models.backup_schedule import BackupSchedule as Schedule
 
     with SessionLocal.begin() as session:
         session.execute(update(Schedule).where(Schedule.id == 1, Schedule.due_epoch == 0)
                         .values(due_epoch=now + INITIAL_BACKUP_DELAY_SECONDS))
-        row = session.execute(select(Schedule.due_epoch, Schedule.last_notice_kind).where(Schedule.id == 1)).one()
-        if row.due_epoch <= now:
-            next_due = now + BACKUP_INTERVAL_SECONDS
-            claimed = session.execute(update(Schedule).where(Schedule.id == 1, Schedule.due_epoch == row.due_epoch)
-                                      .values(due_epoch=next_due)).rowcount
-            if claimed == 1:
-                return next_due, next_due, row.last_notice_kind
+        row = session.execute(select(Schedule.due_epoch, Schedule.lease_until, Schedule.last_notice_kind)
+                              .where(Schedule.id == 1)).one()
+        due = max(row.due_epoch, row.lease_until or 0)
+        if due > now:
+            return due, None, None
+        token = uuid4().hex
+        lease_until = now + BACKUP_LEASE_SECONDS
+        claimed = session.execute(update(Schedule).where(
+            Schedule.id == 1, Schedule.due_epoch == row.due_epoch,
+            or_(Schedule.lease_until.is_(None), Schedule.lease_until <= now),
+        ).values(lease_until=lease_until, lease_token=token)).rowcount
+        if claimed != 1:
             return now + 30, None, None
-        return row.due_epoch, None, None
+        if row.lease_until is not None:
+            cycle_log.warning("auto_backup_loop: expired attempt recovered; no confirmed completion was recorded")
+        return lease_until, token, row.last_notice_kind
 
 
-def _save_backup_notice(claim: int, outcome: str | None) -> None:
+def _finish_backup(token: str, now: int, outcome: str | None) -> int | None:
+    """Only verified delivery starts the 12-hour clock; failure gets the short retry."""
     from sqlalchemy import update
     from .models.base import SessionLocal
     from .models.backup_schedule import BackupSchedule as Schedule
 
+    success = outcome is None
+    due = now + (BACKUP_INTERVAL_SECONDS if success else BACKUP_RETRY_SECONDS)
+    values = dict(due_epoch=due, lease_until=None, lease_token=None, last_notice_kind=outcome)
+    if success:
+        values["delivered_epoch"] = now
     with SessionLocal.begin() as session:
-        session.execute(update(Schedule).where(Schedule.id == 1, Schedule.due_epoch == claim)
-                        .values(last_notice_kind=outcome))
+        rows = session.execute(update(Schedule).where(Schedule.id == 1, Schedule.lease_token == token,
+                                                       Schedule.lease_until > now).values(**values)).rowcount
+        return due if rows == 1 else None
 
 
 async def auto_backup_loop() -> None:
@@ -659,8 +684,17 @@ async def auto_backup_loop() -> None:
         try:
             due, claim, previous = await asyncio.to_thread(_next_backup, now)
             if claim is not None:
-                outcome = await run_backup_cycle(token, str(admin_id), previous_notice=previous)
-                await asyncio.to_thread(_save_backup_notice, claim, outcome)
+                try:
+                    async with asyncio.timeout(BACKUP_ATTEMPT_TIMEOUT_SECONDS):
+                        outcome = await run_backup_cycle(token, str(admin_id), previous_notice=previous)
+                except TimeoutError:
+                    outcome = "CYCLE_TIMEOUT"
+                    cycle_log.warning("auto_backup_loop: attempt timed out before confirmed delivery")
+                    if previous != outcome:
+                        await _notify_admin(token, str(admin_id), "⚠️ انتهت مهلة النسخ الاحتياطي قبل وصول نسخة مؤكدة؛ ستُعاد المحاولة.")
+                finished = await asyncio.to_thread(_finish_backup, claim, int(time.time()), outcome)
+                if finished is not None:
+                    due = finished
             await asyncio.sleep(max(1, due - int(time.time())))
         except Exception as exc:
             # Fail closed on an unavailable schedule instead of rearming from worker uptime.

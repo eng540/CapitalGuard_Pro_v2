@@ -1152,7 +1152,34 @@ def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[
 
     return text + publication_prompt
 
-# --- PortfolioViews (Unchanged) ---
+def closed_price_basis_lines(report: dict, *, html_mode: bool = False) -> list[str]:
+    """One result disclosure for the existing hub and standalone personal-trades views."""
+    from capitalguard.interfaces.telegram.presentation_adapter import _source_time_text
+
+    safe = _h if html_mode else str
+    def bold(value):
+        return f"<b>{safe(value)}</b>" if html_mode else safe(value)
+
+    names = {"WEIGHTED_EXITS": "مخارج موزونة Weighted Exits", "LEGACY_LAST_EXIT": "آخر خروج Last Exit",
+             "EXITS_INCOMPLETE": "مخارج غير مكتملة Incomplete Exits"}
+    sample = report.get("total_trades")
+    sample_text = sample if isinstance(sample, int) and sample >= 0 else "غير متاح"
+    window = report.get("closed_window") or {}
+    first = _source_time_text(window["first"], aden=True) if window.get("first") else None
+    last = _source_time_text(window["last"], aden=True) if window.get("last") else None
+    time_label = f"{first} إلى {last}" if first and last else "غير متاحة"
+    lines = [f"• صفقات شخصية مفعّلة ومغلقة بنتيجة: {bold(sample_text)}",
+             f"• الفترة في السجل: {safe(time_label)} (مؤرّخة: {int(window.get('dated') or 0)})"]
+    for group in report.get("basis_groups") or []:
+        title = names.get(group.get("basis"), "أساس غير متاح")
+        result = group["sum"] if group.get("sum") is not None else "لا نتيجة قابلة للجمع"
+        note = "؛ مجموع المسجّل فقط، ليس عائداً كاملاً" if group.get("basis") == "EXITS_INCOMPLETE" else ""
+        lines.append(f"• {title}: {bold(result)} (المقام: {int(group['count'])}{note})")
+    lines.append("لا يُجمع اختلاف الأسس ولا تُعرض نسبة جودة من هذه الأعداد. النسب عائد سعري وليست عائد رأس مال.")
+    return lines
+
+
+# --- PortfolioViews ---
 class PortfolioViews:
     @staticmethod
     def _basis_note(report: Dict[str, Any]) -> str:
@@ -1176,27 +1203,9 @@ class PortfolioViews:
         try:
             from capitalguard.interfaces.telegram.keyboards import CallbackBuilder, CallbackNamespace
             header = f"📊 <b>محفظتي وصفقاتي · CapitalGuard</b>\nأهلاً، {_h(user_name)}."
-            sample = report.get('total_trades')
-            sample_text = str(sample) if isinstance(sample, int) and sample >= 0 else 'غير متاح'
-            basis_names = {"WEIGHTED_EXITS": "مخارج موزونة Weighted Exits", "LEGACY_LAST_EXIT": "آخر خروج Last Exit",
-                           "EXITS_INCOMPLETE": "مخارج غير مكتملة Incomplete Exits"}
-            groups = report.get("basis_groups") or []
-            basis_lines = []
-            for group in groups:
-                title = basis_names.get(group.get("basis"), "أساس غير متاح")
-                result = _h(group["sum"]) if group.get("sum") is not None else "لا نتيجة قابلة للجمع"
-                basis_lines.append(f"• {title}: <b>{result}</b> (المقام: {int(group['count'])})")
-            window = report.get("closed_window") or {}
-            from capitalguard.interfaces.telegram.presentation_adapter import _source_time_text
-            first = _source_time_text(window["first"], aden=True) if window.get("first") else None
-            last = _source_time_text(window["last"], aden=True) if window.get("last") else None
-            time_label = f"{first} إلى {last}" if first and last else "غير متاحة"
             stats_card = "\n".join([
                 "────────────────", "📈 <b>نتائج الصفقات المغلقة</b>",
-                f"• صفقات شخصية مفعّلة ومغلقة بنتيجة: <b>{sample_text}</b>",
-                f"• الفترة في السجل: {_h(time_label)} (مؤرّخة: {int(window.get('dated') or 0)})",
-                *basis_lines,
-                "<i>لا يُجمع اختلاف الأسس ولا تُعرض نسبة جودة من هذه الأعداد. النسب عائد سعري وليست عائد رأس مال.</i>",
+                *closed_price_basis_lines(report, html_mode=True),
                 f"🟡 صفقات شخصية: {personal_pending_count} بانتظار التفعيل، {personal_active_count} مفعّلة",
                 f"📡 توصيات متابَعة: {tracked_active_count} مفعّلة، {tracked_watchlist_count} قيد المتابعة",
                 "────────────────", "<b>الوصول السريع</b>",

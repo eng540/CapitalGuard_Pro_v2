@@ -385,11 +385,23 @@ def build_card(
                       [f"الاتجاه: <code>{_text(side)}</code>", f"السوق: <code>{_text(market) if market else 'غير محدد'}</code>{market_note}"])
 
 
+    reading_source = provenance.get("reading_source")
+    in_verified_scope = (provenance.get("intake_scope") == "VERIFIED_DIRECT_CHANNEL_TEXT"
+                         or reading_source in {"ai", "local_fallback"})
+    if in_verified_scope and provenance.get("intake_read_available") is False:
+        scope_line = "طريقة القراءة: منشور قناة موثّق؛ لم تتوفر قراءة قابلة للاعتماد."
+    elif reading_source == "local_fallback":
+        scope_line = "طريقة القراءة: بديل محلي لمنشور قناة موثّق؛ لم تتوفر قراءة الذكاء الاصطناعي."
+    elif in_verified_scope and reading_source in {"ai", "single_truth"}:
+        scope_line = "طريقة القراءة: قراءة الذكاء الاصطناعي لمنشور قناة موثّق (القناة والرسالة)."
+    else:
+        scope_line = "طريقة القراءة: مسار تاريخي آخر؛ التحقق الخاص بمنشور القناة المباشر لا ينطبق هنا."
+
     lines = [
         f"<b>{status_title}</b>",
         f"الحالة: {_text(route_label)}",
         f"المصدر: {_text(source_title)}",
-        *(["طريقة القراءة: بديل محلي؛ لم تتوفر قراءة الذكاء الاصطناعي"] if provenance.get("reading_source") == "local_fallback" else []),
+        *([scope_line] if historical else []),
         f"وقت النشر: {_source_time_text(source_timestamp, aden=historical)}",
         "",
         f"الأصل: <code>{_text(asset)}</code>",

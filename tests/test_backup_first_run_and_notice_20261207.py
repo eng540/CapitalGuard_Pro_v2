@@ -63,12 +63,13 @@ def test_restarts_do_not_rearm_the_first_delay(monkeypatch, tmp_path):
     due = start + 30 * 60
     assert bs._next_backup(start) == (due, None, None)
     assert bs._next_backup(start + 123) == (due, None, None)
-    end_of_cadence = due + 12 * 3600
-    assert bs._next_backup(due) == (end_of_cadence, end_of_cadence, None)
-    assert bs._next_backup(due) == (end_of_cadence, None, None)
-    assert bs._next_backup(due + 133) == (end_of_cadence, None, None)
-    bs._save_backup_notice(end_of_cadence, "DELIVERY_FAILED")
-    assert bs._next_backup(end_of_cadence)[2] == "DELIVERY_FAILED"
+    lease_until, token, _ = bs._next_backup(due)
+    assert token and lease_until == due + 30 * 60
+    assert bs._next_backup(due) == (lease_until, None, None)
+    assert bs._next_backup(due + 133) == (lease_until, None, None)
+    delivered = due + 135
+    assert bs._finish_backup(token, delivered, None) == delivered + 12 * 3600
+    assert bs._next_backup(delivered + 1) == (delivered + 12 * 3600, None, None)
 
 
 @pytest.mark.parametrize("fail_second", [False, True])

@@ -46,7 +46,7 @@ from capitalguard.interfaces.telegram.keyboards import (
     build_partial_close_keyboard, build_exit_management_keyboard,
     public_channel_keyboard
 )
-from capitalguard.interfaces.telegram.ui_texts import build_trade_card_text, PortfolioViews
+from capitalguard.interfaces.telegram.ui_texts import build_trade_card_text, PortfolioViews, closed_price_basis_lines
 from capitalguard.interfaces.telegram.keyboards import has_channel_analysis
 from capitalguard.infrastructure.notify.telegram import TelegramNotifier
 from capitalguard.interfaces.telegram.auth import require_active_user, get_db_user
@@ -868,9 +868,7 @@ async def portfolio_command_entry(update: Update, context: ContextTypes.DEFAULT_
     await PortfolioController.show_hub(update, context, db_session, db_user)
 
 def _contract_summary_lines(report: dict) -> list:
-    """Stage B: summary lines rendered straight from the A1 aggregation contract — the explicit
-    denominator, excluded rows (never silently dropped from the denominator) and the
-    not-a-capital-return assumption. The headline itself stays the report's aggregate_score."""
+    """Render A1 denominator, measured exclusions and price-return scope beside the per-basis view."""
     contract = report.get("result_contract") or {}
     lines = []
     denominator = contract.get("denominator")
@@ -879,8 +877,7 @@ def _contract_summary_lines(report: dict) -> list:
     excluded = contract.get("excluded") or {}
     excluded_total = sum(int(v) for v in excluded.values()) if excluded else 0
     if excluded_total:
-        reasons = " · ".join(f"{k}: {v}" for k, v in excluded.items())
-        lines.append(f"⚪ مستبعدة بلا نتيجة مقاسة: {excluded_total} ({reasons}) — لا تدخل المقام")
+        lines.append(f"⚪ مستبعدة بلا نتيجة مقاسة: {excluded_total} (لا تدخل المقام)")
     if contract.get("not_capital_return"):
         lines.append("ℹ️ مجموع نسب عائد سعري — ليس عائد رأس مال")
     return lines
@@ -918,7 +915,7 @@ async def my_trades_command_entry(update: Update, context: ContextTypes.DEFAULT_
         lines.append("⚫ المغلقة: غير متاح الآن.")
     else:
         lines.append(f"⚫ مغلقة بعد التفعيل: {closed} — رابحة {report.get('winning_trades', 0)} / خاسرة {report.get('losing_trades', 0)} / تعادل {report.get('breakeven_trades', 0)}")
-        lines.append(f"📈 مجموع نسب الصفقات المغلقة: {report.get('aggregate_score', '0%')}")
+        lines.extend(closed_price_basis_lines(report))
         lines.extend(_contract_summary_lines(report))
     await update.message.reply_text("\n".join(lines))
 
