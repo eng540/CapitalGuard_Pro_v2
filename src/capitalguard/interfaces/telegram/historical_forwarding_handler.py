@@ -393,13 +393,18 @@ def _edit_offer_for_single_card(session, parsed_results, source_label, *, semant
         "targets": targets,
         "market": data.get("market"), "entry_kind": data.get("entry_kind"),
         "stop_close": data.get("stop_close"), "leverage": data.get("leverage"),
+        "entry_terms": data.get("entry_terms"), "entry_high": data.get("entry_high"),
     }
     reading = {k: (str(v) if v is not None and k in ("entry", "stop_loss") else v) for k, v in reading.items()}
     channel = {"id": channel_id, "title": (meta.get("source_title") or source_label or "المصدر")} if channel_id else None
+    if channel is not None and getattr(receipt, "source_message_id", None) is not None:
+        channel["message_id"] = receipt.source_message_id
     if not semantic_review:
-        return {"reading": reading, "published_at": published, "raw_text": raw_text, "channel": channel}
+        return {"reading": reading, "published_at": published, "raw_text": raw_text, "channel": channel,
+                "source_message_id": getattr(receipt, "source_message_id", None)}
     projection = meta.get("semantic_projection") or {}
     return {"reading": reading, "published_at": published, "channel": channel, "receipt_id": int(rid),
+            "source_message_id": getattr(receipt, "source_message_id", None),
             "review_only": True, "missing_fields": projection.get("missing_fields") or [],
             "conflicting_fields": projection.get("conflicting_fields") or [],
             "structured_review": projection.get("structured_review") or {},
@@ -1768,6 +1773,15 @@ async def direct_historical_forward_handler(
         **({"preauthorized_study": True} if decision is not None and decision.outcome == TARGET_OBSERVATION else {}),
     )
     if not created:
+        # Idempotent redelivery of an already-staged receipt: never a second run, but the result
+        # presentation is re-queued so a retry after a presentation failure still gets its result.
+        duplicate_batch_id = batch.id
+
+        async def present_duplicate():
+            await _queue_direct_intake_result(context, message, duplicate_batch_id)
+
+        if not queue_telegram_after_commit(db_session, present_duplicate):
+            await present_duplicate()
         return
     if decision is not None and decision.outcome == TARGET_OBSERVATION:
         from capitalguard.application.services.historical_channel_classification import TARGET_STUDY
@@ -2754,10 +2768,11 @@ def record_forward_edit(db_session, db_user, preview: dict) -> bool:
         return False
 
 
-async def _open_forward_editor(message, context, preview) -> None:
-    """One display route for a legacy edit offer or the private, non-actionable review preview."""
+async def _open_forward_editor(message, context, preview, actor_id=None) -> None:
+    """One display route for a legacy edit offer or the private, non-actionable review preview.
+    actor_id is the pressing user when reopening from a bot card (never the bot author)."""
     from capitalguard.interfaces.telegram import text_signal_handler as tsh
-    await tsh.show_forward_draft(message, context, preview)
+    await tsh.show_forward_draft(message, context, preview, **({'actor_id': actor_id} if actor_id else {}))
 
 
 async def _edit_press(query, context, db_session, db_user, batch_id: int) -> None:
@@ -2796,7 +2811,9 @@ async def _edit_press(query, context, db_session, db_user, batch_id: int) -> Non
     else:
         preview["edit_batch_id"] = batch_id
         preview["prior_values"] = _plain(offer.get("reading") or {})
-    await _open_forward_editor(query.message, context, preview)
+    preview["source_message_id"] = offer.get("source_message_id") or (offer.get("channel") or {}).get("message_id")
+    await _open_forward_editor(query.message, context, preview,
+                               actor_id=getattr(getattr(query, 'from_user', None), 'id', None))
     if not review_only:
         await tsh.send_edit_reason_prompt(query.message, preview)
 
