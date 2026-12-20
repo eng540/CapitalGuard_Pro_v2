@@ -1,3 +1,4 @@
+import { historicalIntakeCopy as historicalCopy } from "@shared/arabic-user-copy.generated";
 import { z } from "zod";
 import { recommendationChartMarketSchema, type RecommendationChartPlan } from "../shared/recommendation-chart";
 import { CoreAnalystConfirmRejected } from "./analyst-confirm-rejection";
@@ -286,7 +287,7 @@ export async function coreGetTraderReadModel(telegramId: number, fetchImpl: type
 async function coreCommandResponse(path: string, payload: Record<string, unknown>, fetchImpl: typeof fetch = fetch, env = process.env, maxBodyBytes?: number) {
   const body = JSON.stringify(payload);
   if (maxBodyBytes !== undefined && Buffer.byteLength(body) > maxBodyBytes) {
-    throw new Error("حجم الدفعة أكبر من الحد المسموح. أرسل دفعة أصغر.");
+    throw new Error(historicalCopy.submit.size);
   }
   return coreReadOnlyFetch(path, {
     method: "POST",
@@ -581,7 +582,7 @@ export async function coreUpdatePendingUserTradeEntry(input: CorePendingUserTrad
   return result as unknown as CorePendingUserTradeEntryConfirmation;
 }
 
-export const HISTORICAL_INTAKE_KEY_REQUIRED = "يلزم مفتاح للعملية. حدّث الصفحة وراجع دفعاتك الأخيرة قبل إعادة إرسال طلب لم تتأكد من نتيجته. لم ينشئ هذا الطلب دفعة.";
+export const HISTORICAL_INTAKE_KEY_REQUIRED = historicalCopy.submit.key;
 
 export async function coreCreateHistoricalIntake(input: { actorTelegramId: number; sourceKind: "TELEGRAM_EXPORT" | "MANUAL_ADMIN_IMPORT"; inputMode: "PASTE" | "UPLOAD" | "TELEGRAM_EXPORT"; items: CoreHistoricalIntakeItem[]; isPartial: boolean; batchLabel?: string; idempotencyKey: string }, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CoreHistoricalIntakeResponse> {
   if (!Number.isSafeInteger(input.actorTelegramId) || input.actorTelegramId <= 0) throw new Error("CAPITALGUARD_TMA_TELEGRAM_ID_REQUIRED");

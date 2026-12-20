@@ -19,6 +19,7 @@ def generate(check: bool) -> None:
         "analystDashboardCopy": "ANALYST_DASHBOARD",
         "recordedPriceLevelsCopy": "RECORDED_PRICE_LEVELS",
         "channelAuditCopy": "CHANNEL_AUDIT",
+        "historicalIntakeCopy": "HISTORICAL_INTAKE",
         "traderRecommendationStatusCopy": "TRADER_RECOMMENDATION_STATUS",
         "traderPositionSnapshotCopy": "TRADER_POSITION_SNAPSHOT",
     }

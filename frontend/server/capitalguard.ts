@@ -1,3 +1,5 @@
+import { historicalIntakeItemReason } from "@shared/web-intake";
+import type { CoreHistoricalIntakeBatch, CoreHistoricalIntakeResponse } from "./core-adapter";
 import { calculatePositionRisk } from "../shared/position-risk";
 import { TELEGRAM_LAUNCH_REQUIRED } from "../shared/telegram-launch";
 import { makeChannelAuditRouter } from "./channel-audit";
@@ -111,6 +113,17 @@ export function telegramIdFromWebSession(openId: string): number {
   return telegramId;
 }
 
+// Browser-facing copy only. Core's stored reason and receipt facts stay unchanged.
+function displayIntakeBatch(batch: CoreHistoricalIntakeBatch): CoreHistoricalIntakeBatch {
+  if (!Array.isArray(batch?.items)) return batch;
+  return { ...batch, items: batch.items.map(item => item && typeof item === "object" && "rejection_reason" in item
+    ? { ...item, rejection_reason: historicalIntakeItemReason(item.rejection_reason) } : item) };
+}
+
+function displayIntakeResponse(result: CoreHistoricalIntakeResponse): CoreHistoricalIntakeResponse {
+  return { ...result, batch: displayIntakeBatch(result.batch) };
+}
+
 export const capitalguardRouter = router({
   workspace: protectedProcedure.query(() => coreOwnedSnapshot()),
   privateLedgerSummary: protectedProcedure.query(({ ctx }) =>
@@ -215,7 +228,7 @@ export const capitalguardRouter = router({
     },
     idempotencyKey: input.idempotencyKey,
     note: input.note,
-  })),
+  }).then(displayIntakeResponse)),
   channelAudit: makeChannelAuditRouter(telegramIdFromWebSession),
   historicalIntake: analystProcedure.input(z.object({
     idempotencyKey: z.uuid({ error: HISTORICAL_INTAKE_KEY_REQUIRED }),
@@ -239,14 +252,17 @@ export const capitalguardRouter = router({
   })).mutation(({ ctx, input }) => {
     const actorTelegramId = telegramIdFromWebSession(ctx.user.openId);
     return withRpcPermit(ctx.limits ?? webResourceLimits, "intake", ctx.user.openId, ctx.res,
-      () => coreCreateHistoricalIntake({ actorTelegramId, ...input }));
+      () => coreCreateHistoricalIntake({ actorTelegramId, ...input })).then(displayIntakeResponse);
   }),
   historicalIntakeOutcome: analystProcedure.input(z.object({ operationKey: z.uuid() })).mutation(({ ctx, input }) =>
     withRpcPermit(ctx.limits ?? webResourceLimits, "intakeOutcome", ctx.user.openId, ctx.res,
       () => coreReadHistoricalIntakeOutcome(telegramIdFromWebSession(ctx.user.openId), input.operationKey))),
-  historicalIntakeList: analystProcedure.query(({ ctx }) => coreListHistoricalIntake(telegramIdFromWebSession(ctx.user.openId))),
+  historicalIntakeList: analystProcedure.query(async ({ ctx }) => {
+    const result = await coreListHistoricalIntake(telegramIdFromWebSession(ctx.user.openId));
+    return { ...result, batches: result.batches.map(displayIntakeBatch) };
+  }),
   historicalIntakeReport: analystProcedure.input(z.object({ batchId: z.number().int().positive() })).query(({ ctx, input }) => coreGetHistoricalIntakeReport(input.batchId, telegramIdFromWebSession(ctx.user.openId))),
-  historicalIntakeDetail: analystProcedure.input(z.object({ batchId: z.number().int().positive() })).query(({ ctx, input }) => coreGetHistoricalIntake(input.batchId, telegramIdFromWebSession(ctx.user.openId))),
+  historicalIntakeDetail: analystProcedure.input(z.object({ batchId: z.number().int().positive() })).query(({ ctx, input }) => coreGetHistoricalIntake(input.batchId, telegramIdFromWebSession(ctx.user.openId)).then(displayIntakeResponse)),
     retryHistoricalReplay: adminProcedure.input(z.object({ receiptId: z.number().int().positive() })).mutation(({ ctx, input }) => coreRetryHistoricalReplay({ actorTelegramId: telegramIdFromWebSession(ctx.user.openId), receiptId: input.receiptId, idempotencyKey: randomUUID() })),
   core: router({
     health: protectedProcedure.query(() => probeCoreHealth()),
