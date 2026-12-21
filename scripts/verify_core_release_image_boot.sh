@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # Only ephemeral CI containers, no published ports or real credentials.
+# Every condition names itself on failure: a silent exit 1 once hid which
+# post-boot assertion failed (PG15 boot check, PR #1056), so no bare `test`
+# may decide this script's result.
 set -euo pipefail
 head=$(git rev-parse HEAD)
 tag=cg-core-release-proof:$head
@@ -10,35 +13,76 @@ redis=$name-redis
 app=$name-app
 base=20261213b_add_stage_b_progress
 pg_major=${CG_BOOT_POSTGRES_MAJOR:-16}
-expected_revision=${CG_BOOT_EXPECTED_ALEMBIC_HEAD:-20261214d_spot_claim_expiry}
-case "$pg_major" in 15|16|18) ;; *) exit 2 ;; esac
+case "$pg_major" in 15|16|18) ;; *) echo "FAIL condition=postgres-major-supported value=$pg_major" >&2; exit 2 ;; esac
+# The expected Alembic head is derived from the migration chain in this
+# checkout, never pinned: a workflow pin went stale three migrations behind
+# the real head and failed this check on a healthy boot. A stale
+# CG_BOOT_EXPECTED_ALEMBIC_HEAD pin is reported and ignored, not obeyed.
+pinned_revision=${CG_BOOT_EXPECTED_ALEMBIC_HEAD:-}
+expected_revision=$(python3 - <<'PY'
+import pathlib
+import re
+import sys
+
+revisions = {}
+downs = set()
+for path in pathlib.Path("alembic/versions").glob("*.py"):
+    text = path.read_text(encoding="utf-8")
+    rev = re.search(r"^revision\s*=\s*['\"]([^'\"]+)['\"]", text, re.M)
+    if not rev:
+        continue
+    revisions[rev.group(1)] = path.name
+    for down in re.findall(r"^down_revision\s*=\s*(.+)$", text, re.M):
+        downs.update(re.findall(r"['\"]([^'\"]+)['\"]", down))
+heads = sorted(set(revisions) - downs)
+if len(heads) != 1:
+    sys.exit(f"FAIL condition=single-alembic-head heads={heads}")
+print(heads[0])
+PY
+)
+echo "expected alembic head: $expected_revision"
+if [[ -n "$pinned_revision" && "$pinned_revision" != auto && "$pinned_revision" != "$expected_revision" ]]; then
+  echo "note condition=stale-alembic-pin-ignored pinned=[$pinned_revision] derived=[$expected_revision]"
+fi
+fail() { echo "FAIL condition=$1 expected=[$2] actual=[$3]" >&2; exit 1; }
+check_eq() { # name expected actual
+  if [[ "$2" != "$3" ]]; then fail "$1" "$2" "$3"; fi
+  echo "ok condition=$1"
+}
 image_log() { docker logs "$app" --tail 80 || true; }
-cleanup() { docker rm -f "$app" "$pg" "$redis"; docker network rm "$net"; }
+cleanup() { docker rm -f "$app" "$pg" "$redis" >/dev/null 2>&1 || true; docker network rm "$net" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
-test -z "$(git status --porcelain)"
+check_eq clean-worktree "" "$(git status --porcelain)"
 docker build --label "org.opencontainers.image.revision=$head" -t "$tag" -f Dockerfile .
-test "$(docker image inspect "$tag" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" = "$head"
+check_eq image-revision-label "$head" \
+  "$(docker image inspect "$tag" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')"
 if [[ ${CG_BOOT_VERIFY_BACKUP_CLIENTS:-0} == 1 ]]; then
   docker run --rm --network none --entrypoint sh "$tag" -ec '
     for major in 15 18; do
       for tool in pg_dump psql; do
-        "/usr/lib/postgresql/$major/bin/$tool" --version | grep -E "^$tool \(PostgreSQL\) ${major}\."
+        "/usr/lib/postgresql/$major/bin/$tool" --version | grep -E "^$tool \(PostgreSQL\) ${major}\." \
+          || { echo "FAIL condition=backup-client-$tool-$major" >&2; exit 1; }
+        echo "ok condition=backup-client-$tool-$major"
       done
     done'
 fi
-docker network create --internal "$net"
-test "$(docker network inspect "$net" --format '{{.Internal}}')" = true
+docker network create --internal "$net" >/dev/null
+check_eq internal-network true "$(docker network inspect "$net" --format '{{.Internal}}')"
 # No alternate/default external network is attached and no port is published.
-docker run -d --name "$pg" --network "$net" --network-alias db -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=cg_image_boot "postgres:$pg_major"
-docker run -d --name "$redis" --network "$net" --network-alias redis redis:7-alpine
+docker run -d --name "$pg" --network "$net" --network-alias db -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=cg_image_boot "postgres:$pg_major" >/dev/null
+docker run -d --name "$redis" --network "$net" --network-alias redis redis:7-alpine >/dev/null
+pg_ready=""
 for _ in $(seq 1 30); do
-  if docker exec "$pg" pg_isready -h 127.0.0.1 -U postgres -d cg_image_boot; then break; fi
+  if docker exec "$pg" pg_isready -h 127.0.0.1 -U postgres -d cg_image_boot >/dev/null 2>&1; then pg_ready=1; break; fi
   sleep 1
 done
-docker exec "$pg" pg_isready -h 127.0.0.1 -U postgres -d cg_image_boot
+check_eq postgres-ready 1 "$pg_ready"
 psql() { docker exec -i "$pg" psql -h 127.0.0.1 -U postgres -d cg_image_boot -X -v ON_ERROR_STOP=1 "$@"; }
 db=postgresql+psycopg://postgres@db/cg_image_boot
-docker run --rm --network "$net" -e DATABASE_URL="$db" --entrypoint alembic "$tag" upgrade "$base"
+docker run --rm --network "$net" -e DATABASE_URL="$db" --entrypoint sh "$tag" -ec \
+  "PYTHONPATH=/app/src alembic upgrade $base" \
+  || fail base-migration "$base" "alembic upgrade failed"
+echo "ok condition=base-migration"
 psql <<'SQL'
 INSERT INTO users (id, telegram_user_id, user_type, is_active) VALUES (1, 982301, 'ANALYST', true);
 INSERT INTO recommendations (id,analyst_id,asset,side,entry,stop_loss,targets,status,order_type,exit_strategy)
@@ -49,43 +93,50 @@ UPDATE recommendations SET native_order_kind='BREAKOUT', native_price_policy='WR
  native_entry_progress='{"fixture":"preserve me"}', is_shadow=true WHERE id=2;
 SQL
 snapshot() {
-  if [[ "$expected_revision" == '20261215d_rec_entry_plan' ]]; then
-    psql -Atc "SELECT to_jsonb(r) - 'entry_plan_terms' FROM recommendations AS r ORDER BY id"
-  elif [[ "$expected_revision" == '20261220_backup_schedule' ]]; then
-    psql -Atc "SELECT to_jsonb(r) - 'entry_plan_terms' - 'trailing_restart_checkpoint' FROM recommendations AS r ORDER BY id"
-  else
-    psql -Atc 'SELECT to_jsonb(r) FROM recommendations AS r ORDER BY id'
-  fi
+  # Columns added after the base revision are excluded on both sides so the
+  # comparison proves seeded rows survive the boot migration unchanged.
+  psql -Atc "SELECT to_jsonb(r) - 'entry_plan_terms' - 'trailing_restart_checkpoint' FROM recommendations AS r ORDER BY id"
 }
 before=$(snapshot)
 # Mount the test adapter outside /app; it is not part of the tagged image.
 docker run -d --name "$app" --network "$net" \
   --mount "type=bind,source=$PWD/scripts/core_image_boot_stub.py,target=/ci-stub/sitecustomize.py,readonly" \
   -e PYTHONPATH=/ci-stub:/app/src -e DATABASE_URL="$db" -e REDIS_URL=redis://redis:6379/0 \
-  -e TELEGRAM_BOT_TOKEN=123456:ci_fixture_token -e TELEGRAM_WEBHOOK_URL= \
-  -e JWT_SECRET=ci-only-no-credentials-synthetic-boot-proof \
+  -e TELEGRAM_BOT_TOKEN=123456:ci_fixture_token \
+  -e JWT_SECRET=ci-fixture-jwt-secret-at-least-32-chars \
+  -e API_KEY=ci-fixture-api-key \
   -e BILLING_ENABLED=false -e COPY_TRADING_ENABLED=false -e AUTO_TRADE_ENABLED=false -e TRADE_LIVE_ENABLED=false \
-  -e NATIVE_SPOT_SOURCE_PROBE_ENABLED=false -e RAILWAY_GIT_COMMIT_SHA="$head" "$tag"
-test "$(docker inspect "$app" --format '{{len .NetworkSettings.Networks}}')" = 1
+  -e NATIVE_SPOT_SOURCE_PROBE_ENABLED=false -e RAILWAY_GIT_COMMIT_SHA="$head" "$tag" >/dev/null
+check_eq single-network 1 "$(docker inspect "$app" --format '{{len .NetworkSettings.Networks}}')"
 probe() {
   docker exec "$app" python -c 'import sys,json,urllib.request
 out=[json.load(urllib.request.urlopen(f"http://127.0.0.1:8000/{p}", timeout=2)) for p in ("health","ready")]
-assert all(x["status"]=="ok" for x in out)
-assert out[1]["build_commit"]==sys.argv[1] and out[1]["checks"]["alert_service_thread"]
-assert not any(k.startswith("native_spot_") for k in out[1]["checks"])
+assert all(x["status"]=="ok" for x in out), out
+assert out[1]["build_commit"]==sys.argv[1] and out[1]["checks"]["alert_service_thread"], out[1]
+assert not any(k.startswith("native_spot_") for k in out[1]["checks"]), out[1]["checks"]
 ' "$head"
 }
-for _ in $(seq 1 85); do if probe >"${RUNNER_TEMP:-/tmp}/cg-image-readiness-$$.log" 2>&1; then break; fi; sleep 2; done
-probe || { image_log; exit 1; }
-docker exec "$app" sh -c 'test -f /tmp/cg-telegram-stub-getMe && test -f /tmp/cg-telegram-stub-setMyCommands && test ! -e /tmp/cg-unexpected-telegram'
-test "$before" = "$(snapshot)"
-if [[ "$expected_revision" == '20261215d_rec_entry_plan' ]]; then
-  test "$(psql -Atc "SELECT count(*) FROM recommendations AS r WHERE id IN (1,2) AND entry_plan_terms IS NULL AND (to_jsonb(r)->'entry_plan_terms') = 'null'::jsonb")" = 2
+ready=""
+for _ in $(seq 1 85); do
+  if probe >"${RUNNER_TEMP:-/tmp}/cg-image-readiness-$$.log" 2>&1; then ready=1; break; fi
+  sleep 2
+done
+if [[ -z "$ready" ]]; then
+  echo "FAIL condition=health-ready-probe expected=[health+ready ok, build $head] actual=[see probe log and image log]" >&2
+  cat "${RUNNER_TEMP:-/tmp}/cg-image-readiness-$$.log" >&2 || true
+  image_log >&2
+  exit 1
 fi
-test "$(psql -Atc 'SELECT version_num FROM alembic_version')" = "$expected_revision"
-if [[ "$expected_revision" == '20261220_backup_schedule' ]]; then
-  test "$(psql -Atc 'SELECT count(*) FROM backup_schedule WHERE id=1 AND due_epoch=0 AND last_notice_kind IS NULL AND lease_token IS NULL AND lease_until IS NULL AND delivered_epoch IS NULL')" = 1
-  test "$(psql -Atc 'SELECT count(*) FROM recommendations WHERE entry_plan_terms IS NULL AND trailing_restart_checkpoint IS NULL')" = 2
-fi
-test "$(psql -Atc 'SELECT count(*) FROM native_spot_probe_gate WHERE id=1 AND claim IS NULL AND not_before IS NULL AND claim_expires_at IS NULL')" = 1
+echo "ok condition=health-ready-probe"
+docker exec "$app" sh -c 'test -f /tmp/cg-telegram-stub-getMe && test -f /tmp/cg-telegram-stub-setMyCommands && test ! -e /tmp/cg-unexpected-telegram' \
+  || fail telegram-stub-calls "getMe+setMyCommands only" "stub markers missing or unexpected call"
+echo "ok condition=telegram-stub-calls"
+check_eq seeded-rows-preserved "$before" "$(snapshot)"
+check_eq alembic-version "$expected_revision" "$(psql -Atc 'SELECT version_num FROM alembic_version')"
+check_eq backup-schedule-row 1 \
+  "$(psql -Atc 'SELECT count(*) FROM backup_schedule WHERE id=1 AND due_epoch=0 AND last_notice_kind IS NULL AND lease_token IS NULL AND lease_until IS NULL AND delivered_epoch IS NULL')"
+check_eq post-base-columns-null 2 \
+  "$(psql -Atc 'SELECT count(*) FROM recommendations WHERE entry_plan_terms IS NULL AND trailing_restart_checkpoint IS NULL')"
+check_eq native-spot-probe-gate-row 1 \
+  "$(psql -Atc 'SELECT count(*) FROM native_spot_probe_gate WHERE id=1 AND claim IS NULL AND not_before IS NULL AND claim_expires_at IS NULL')"
 printf 'Exact Dockerfile image %s: entrypoint, migrated PG%s rows and %s, /health, /ready; internal Docker network; Telegram stub only.\n' "$head" "$pg_major" "$expected_revision"
