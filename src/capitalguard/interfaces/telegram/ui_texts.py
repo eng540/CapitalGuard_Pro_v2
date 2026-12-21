@@ -1101,10 +1101,21 @@ def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[
         entry_text = (f"<code>{_h(card['entry'])}</code> · سعر معاينة السوق الموقّع"
                       if isinstance(card, dict) else 'غير متاح، يلزم إدخال الأسعار من جديد')
 
+    direction_text = _h(side)
+    if is_market:
+        # The signed preview is the authority for the venue shown at final
+        # approval; fall back to the draft only before a preview exists.
+        market = canonical_market(
+            card.get('market') if isinstance(card, dict) and card.get('market') else draft.get('market'))
+        direction_label = {'LONG': 'شراء LONG', 'SHORT': 'بيع SHORT'}.get(str(side).upper())
+        market_label = {SPOT: 'فوري Spot', FUTURES: 'العقود الآجلة Futures'}.get(market)
+        if direction_label and market_label:
+            direction_text = f'{direction_label} · {market_label}'
+
     text = (
         f"🛡️ <b>CONFIRM SIGNAL</b>\n\n"
         f"💎 <b>#{_h(asset)}</b>\n"
-        f"Direction: {icon} <b>{_h(side)}</b>\n"
+        f"Direction: {icon} <b>{direction_text}</b>\n"
         f"Entry Price: {entry_text}\n"
         f"Stop Loss: <code>{_h(format(sl, 'f'))}</code>\n"
     )
