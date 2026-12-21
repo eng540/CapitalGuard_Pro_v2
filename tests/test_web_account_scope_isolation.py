@@ -27,8 +27,8 @@ async def test_owner_and_assigned_analyst_have_their_own_positions_lists_and_det
                                                              user_type=UserType.TRADER, is_active=False)
     expected = {}
     for actor, assets in ((owner, ['BTCUSDT', 'ETHUSDT']), (analyst, ['SOLUSDT', 'ADAUSDT'])):
-        _recommendation(db_session, actor, f'REC-{actor.telegram_user_id}', assets[0], is_shadow=False)
-        item = _trade(db_session, actor, f'TR-{actor.telegram_user_id}', assets[1])
+        _recommendation(db_session, actor, f'REC-{actor.telegram_user_id:026X}', assets[0], is_shadow=False)
+        item = _trade(db_session, actor, f'TRD-{actor.telegram_user_id:026X}', assets[1])
         expected[actor.telegram_user_id] = (assets, item.public_ref)
     trades = TradeService.__new__(TradeService)
     trades.repo = RecommendationRepository()

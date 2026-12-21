@@ -51,7 +51,8 @@ def test_follower_notice_is_sent_after_commit(registry):
     sends = [i for i, e in enumerate(log) if isinstance(e, tuple)]
     commits = [i for i, e in enumerate(log) if e == "COMMIT"]
     assert len(sends) == 1 and commits and min(sends) > min(commits), log
-    assert log[sends[0]][1] == user.telegram_user_id and "Source Recommendation Cancelled" in log[sends[0]][2]
+    assert log[sends[0]][1] == user.telegram_user_id and "أُلغيت التوصية المصدر" in log[sends[0]][2]
+    assert "Source Recommendation Cancelled" not in log[sends[0]][2]
     assert FOLLOWER_NOTICES_KEY not in s.info
 
 

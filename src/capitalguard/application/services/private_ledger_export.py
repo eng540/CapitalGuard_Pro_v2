@@ -7,6 +7,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session, noload
 
+from capitalguard.application.display_presentation import qualified_display_ref
 from capitalguard.application.services.performance_service import PerformanceService
 from capitalguard.application.services.summary_contract import analyst_record_scope, summarize_records
 from capitalguard.domain.entities import UserType
@@ -45,7 +46,8 @@ def _load_complete(session: Session, query) -> list:
 def _row(record, *, status_bucket, exit_price, value, basis, reason):
     status = record.status.value
     return {
-        'ref': record.public_ref or f'legacy-{record.id}',
+        # One presenter: manufactured stored refs (REC-42/legacy-42) export as null.
+        'ref': qualified_display_ref(record.public_ref),
         'asset': record.asset,
         'side': record.side,
         'market': record.market,

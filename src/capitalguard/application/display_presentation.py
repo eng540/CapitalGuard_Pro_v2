@@ -1,0 +1,251 @@
+"""Arabic display presentation shared by user-facing surfaces.
+
+One rule governs identity here: a reference is shown only when it is a real,
+allocated display/public reference.  A value manufactured from an internal row
+or account id (``REC-<id>``, ``TRD-<id>``, ``#<id>`` and friends) is not a
+reference, however public it looks, so it is rejected and the caller shows
+«المرجع غير متاح» instead.  Transport keys (callback data, deep-link tokens)
+are not display text and are untouched by this module.
+
+Allocated references that must keep working:
+- opaque public refs such as ``REC-<26 hex>`` / ``TRD-<26 hex>``;
+- scoped display refs such as ``AN-000001/R-000013`` and ``USR-000001/T-000004``
+  (the owner code alone, ``AN-000001``, is not a record reference);
+- scoped sequence refs such as ``R-000013`` / ``#R-000013``.
+"""
+from __future__ import annotations
+
+import re
+from typing import Any
+
+__all__ = [
+    "UNAVAILABLE_REF_AR",
+    "qualified_display_ref",
+    "qualified_owner_code",
+    "scoped_display_ref",
+    "display_ref_or_unavailable",
+    "status_label_ar",
+    "event_label_ar",
+    "mode_label_ar",
+    "source_label_ar",
+]
+
+UNAVAILABLE_REF_AR = "المرجع غير متاح"
+
+# Prefixes whose ``-<digits>`` form is manufactured from an internal id when it
+# stands alone as a record reference.  ``AN``/``USR`` are real owner codes, but
+# alone they identify an account, not a record, and the fallback form built
+# from ``analyst_id``/``user_id`` is indistinguishable from an allocated code.
+_MANUFACTURED_PREFIXES = ("REC", "TRD", "AN", "USR", "TR", "UT", "BATCH", "LEGACY")
+_MANUFACTURED_RE = re.compile(
+    r"(?:" + "|".join(_MANUFACTURED_PREFIXES) + r")-[0-9]+", re.IGNORECASE
+)
+_SCOPED_TAIL_RE = re.compile(r"[RT]-[0-9]+", re.IGNORECASE)
+
+
+def _raw_text(value: Any) -> str | None:
+    if value is None or isinstance(value, bool) or isinstance(value, (int, float)):
+        return None
+    text = str(getattr(value, "value", value)).strip()
+    return text or None
+
+
+def qualified_display_ref(value: Any) -> str | None:
+    """Return ``value`` if it is a qualified display reference, else ``None``.
+
+    Rejects manufactured patterns ``REC/TRD/AN/USR/TR/UT/BATCH/legacy-<digits>``
+    and ``#<id>`` (and a bare numeric id), empty/non-text values, and anything
+    containing whitespace or markup characters.  A scoped ref whose head is an
+    owner code (``AN-…/R-…``, ``USR-…/T-…``) is qualified; a manufactured head
+    of any other kind, or a manufactured segment anywhere, is not.
+    """
+    text = _raw_text(value)
+    if text is None:
+        return None
+    if any(ch.isspace() for ch in text) or any(ch in text for ch in '<>"\''):
+        return None
+    if re.fullmatch(r"#?[0-9]+", text):
+        return None
+    if _MANUFACTURED_RE.fullmatch(text):
+        return None
+    if "/" in text:
+        head, _, tail = text.partition("/")
+        if _MANUFACTURED_RE.fullmatch(head):
+            # Only an allocated owner code scoping a record sequence qualifies.
+            if head.split("-", 1)[0].upper() in {"AN", "USR"} and _SCOPED_TAIL_RE.fullmatch(tail):
+                return text
+            return None
+        if any(_MANUFACTURED_RE.fullmatch(segment) for segment in text.split("/")[1:]):
+            return None
+    return text
+
+
+_OWNER_CODE_RE = re.compile(r"(AN|USR|CH)-[0-9]{6,}", re.IGNORECASE)
+
+
+def qualified_owner_code(value: Any, *prefixes: str) -> str | None:
+    """Allocated owner/channel code (``AN-000001``/``USR-000001``/``CH-000001``).
+
+    This is the correct path for a stored ``analyst_code``/``user_code``/
+    ``channel_code``: the code alone is an account/channel identity, not a
+    record reference, so ``qualified_display_ref`` rightly rejects it, but a
+    value read from the allocated code column in its allocated shape is real
+    identity and must display (and scope a record sequence).  Anything else
+    (manufactured from a row id, wrong prefix, malformed) is ``None``.
+    """
+    text = _raw_text(value)
+    if text is None or _OWNER_CODE_RE.fullmatch(text) is None:
+        return None
+    if prefixes and text.split("-", 1)[0].upper() not in {p.upper() for p in prefixes}:
+        return None
+    return text
+
+
+def scoped_display_ref(owner_code: Any, kind: str, sequence: Any) -> str | None:
+    """Scoped record ref ``USR-000001/T-000004`` from allocated parts, or None."""
+    code = qualified_owner_code(owner_code, "AN", "USR")
+    if code is None or kind.upper() not in {"R", "T"}:
+        return None
+    if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 0:
+        return None
+    return qualified_display_ref(f"{code}/{kind.upper()}-{sequence:06d}")
+
+
+def display_ref_or_unavailable(*values: Any) -> str:
+    """First qualified reference among ``values``, else «المرجع غير متاح»."""
+    for value in values:
+        qualified = qualified_display_ref(value)
+        if qualified is not None:
+            return qualified
+    return UNAVAILABLE_REF_AR
+
+
+def _key(value: Any) -> str:
+    text = _raw_text(value)
+    return text.upper() if text else ""
+
+
+_STATUS_LABELS_AR = {
+    "PENDING": "بانتظار التفعيل",
+    "PENDING_ACTIVATION": "بانتظار التفعيل",
+    "WATCHLIST": "قيد المتابعة",
+    "ACTIVE": "توصية مفعّلة",
+    "ACTIVATED": "مفعّلة",
+    "CLOSED": "توصية مغلقة",
+    "CANCELLED": "أُلغيت",
+    "CANCELED": "أُلغيت",
+    "INVALIDATED": "أُبطلت قبل التفعيل",
+    "REVERSED_BEFORE_ENTRY": "أُلغيت قبل التفعيل",
+    "ADMINISTRATIVE_CLOSE": "إغلاق إداري دون نتيجة سوق",
+    "OPEN": "مفتوحة",
+    "DRY_RUN": "فحص دون تنفيذ",
+    "STAGED": "مُجهّزة للمراجعة",
+    "VALIDATED": "تم التحقق",
+    "PENDING_REVIEW": "بانتظار المراجعة",
+    "APPROVED": "معتمدة",
+    "REJECTED": "مرفوضة",
+    "IMPORTED": "مستوردة",
+    "RECEIVED": "مستلمة",
+    "COMPLETED": "مكتملة",
+    "FAILED": "فشلت",
+    "READING": "جارٍ القراءة",
+    "FINISHED": "انتهت",
+    # Historical batch / receipt states (known values, never "unavailable").
+    "REVIEW_REQUIRED": "بانتظار مراجعة المالك",
+    "OWNER_REVIEW_REQUIRED": "بانتظار مراجعة المالك",
+    "EVIDENCE_INGESTED": "استُوعبت الأدلة",
+    "QUEUED": "في قائمة الانتظار",
+    "STAGING": "قيد التجهيز",
+    "INTERRUPTED": "توقفت قبل الاكتمال",
+    "SOURCE_INCOMPLETE": "المصدر غير مكتمل",
+    "AUDIT_SCOPE": "نطاق تدقيق القناة",
+    "TRACK_ONLY": "تتبع فقط",
+    "DISMISSED": "تم تجاهلها",
+    "AWAITING_AI_READ": "بانتظار القراءة",
+    "DUPLICATE": "مكررة",
+    "INGESTED": "استُوعبت",
+    "REJECTED_CHANNEL": "رُفضت: قناة غير مطابقة",
+    "REJECTED_ORIGIN": "رُفضت: المنشأ غير قابل للتحقق",
+    "REJECTED_PLAN_LIMIT": "رُفضت: بلغت حد الخطة",
+    "REJECTED_TIMESTAMP": "رُفضت: وقت غير صالح",
+}
+
+
+def status_label_ar(value: Any) -> str:
+    """Arabic status label; an unknown status is named unavailable, never raw."""
+    return _STATUS_LABELS_AR.get(_key(value), "الحالة غير متاحة")
+
+
+_EVENT_LABELS_AR = {
+    "CREATED": "أُنشئت",
+    "CREATED_ACTIVE": "أُنشئت مفعّلة",
+    "ACTIVATED": "تفعيل الدخول",
+    "SL_HIT": "بلوغ وقف الخسارة",
+    "PARTIAL": "إغلاق جزئي",
+    "PARTIAL_EXIT": "إغلاق جزئي",
+    "FINAL_CLOSE": "إغلاق التوصية",
+    "MANUAL_CLOSE": "إغلاق يدوي",
+    "ADMINISTRATIVE_CLOSE": "إغلاق إداري",
+    "PENDING_CANCELLED": "إلغاء قبل التفعيل",
+    "INVALIDATED": "إبطال قبل التفعيل",
+    "REVERSED_BEFORE_ENTRY": "إلغاء قبل التفعيل",
+    "TP_UPDATED": "تحديث الأهداف",
+    "SOURCE_TARGETS_UPDATED": "تحديث أهداف المصدر",
+    "SOURCE_CLOSED": "إغلاق المصدر",
+    "RETRO_SETTLED": "تسوية تاريخية",
+    "PROFIT_STOP_HIT": "بلوغ وقف الربح",
+    "TIME_BASED_CLOSE": "إغلاق بانتهاء المدة",
+}
+
+
+def event_label_ar(value: Any) -> str:
+    """Arabic event label, including ``TP<n>_HIT``; unknown events stay generic."""
+    key = _key(value)
+    target = re.fullmatch(r"TP([1-9][0-9]{0,2})_HIT", key)
+    if target:
+        return f"تحقّق الهدف {target[1]}"
+    return _EVENT_LABELS_AR.get(key, "حدث مسجّل")
+
+
+_MODE_LABELS_AR = {
+    "AUTO": "تلقائي",
+    "MANUAL": "يدوي",
+    "SYSTEM": "نظامي",
+    "ADMINISTRATIVE": "إداري",
+    "TRAILING": "وقف متحرك",
+    "REPLAY": "إعادة تاريخية مرتبة",
+    "MARKET": "سوقي",
+    "LIMIT": "حدّي",
+    "DIRECT_INPUT": "سجل صفقاتي",
+}
+
+
+def mode_label_ar(value: Any) -> str | None:
+    """Arabic mode label, or ``None`` when the mode has no approved display
+    name (the caller omits it rather than printing the raw mode)."""
+    return _MODE_LABELS_AR.get(_key(value))
+
+
+_SOURCE_LABELS_AR = {
+    "DIRECT_INPUT": "سجل صفقاتي",
+    "TRACKED_RECOMMENDATION": "توصية متابَعة",
+    "ANALYST_RECOMMENDATION": "توصية محلل",
+}
+
+
+def source_label_ar(value: Any) -> str:
+    """Arabic source-kind label; unknown kinds stay generic, never raw."""
+    return _SOURCE_LABELS_AR.get(_key(value), "توصية مسجّلة")
+
+
+# Aliases used by the Arabic presenter surfaces (single implementation above).
+def arabic_status_label(value):
+    return status_label_ar(value) or "حالة غير متاحة"
+
+
+def arabic_event_label(value):
+    return event_label_ar(value) or "حدث مسجّل"
+
+
+def arabic_mode_label(value):
+    return mode_label_ar(value) or "وضع غير متاح"

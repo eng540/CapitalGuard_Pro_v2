@@ -24,6 +24,10 @@ from telegram.ext import (
     filters,
 )
 
+from capitalguard.application.display_presentation import (
+    arabic_mode_label, arabic_status_label, display_ref_or_unavailable,
+    qualified_display_ref,
+)
 from capitalguard.application.services.trade_service import TradeService
 from capitalguard.infrastructure.db.uow import uow_transaction
 from .auth import require_active_user
@@ -86,6 +90,8 @@ def _review_text(trade_data: Dict[str, Any]) -> str:
         f"{html.escape(str(target.get('price')))} ({target.get('close_percent', 0):g}%)"
         for target in targets
     )
+    side_raw = str(trade_data.get('side', '')).upper()
+    side_label = "شراء LONG" if side_raw in ("LONG", "BUY") else "بيع SHORT" if side_raw in ("SHORT", "SELL") else "غير متاح"
     leverage_x = trade_data.get("leverage_x")
     leverage_line = (
         f"الرافعة: <b>{leverage_x}x</b>\n"
@@ -95,13 +101,13 @@ def _review_text(trade_data: Dict[str, Any]) -> str:
     return (
         "<b>مراجعة الصفقة المباشرة</b>\n\n"
         f"الأصل: <code>{html.escape(str(trade_data.get('asset', '')))}</code>\n"
-        f"الاتجاه: <b>{html.escape(str(trade_data.get('side', '')))}</b>\n"
+        f"الاتجاه: <b>{side_label}</b>\n"
         f"الدخول: <code>{html.escape(str(trade_data.get('entry', '')))}</code>\n"
         f"الوقف: <code>{html.escape(str(trade_data.get('stop_loss', '')))}</code>\n"
         f"{leverage_line}"
         f"الأهداف: <code>{html.escape(target_text)}</code>\n\n"
-        "الحالة بعد التأكيد: <b>WATCHLIST</b>\n"
-        "المصدر: <b>DIRECT_INPUT</b>"
+        f"الحالة بعد التأكيد: <b>{arabic_status_label('WATCHLIST')}</b>\n"
+        f"المصدر: <b>{arabic_mode_label('DIRECT_INPUT')}</b>"
     )
 
 
@@ -227,13 +233,16 @@ async def log_confirmation_handler(
         source_type=draft["trade_data"].get("source_type", "DIRECT_INPUT"),
     )
     if result.get("success"):
-        display_ref = result.get("display_ref") or f"TRD-{result['trade_id']}"
-        public_ref = result.get("public_ref") or f"TRD-{result['trade_id']}"
+        display_ref = qualified_display_ref(result.get("display_ref"))
+        public_ref = qualified_display_ref(result.get("public_ref"))
+        identity = (
+            f"{display_ref} · {public_ref}" if display_ref and public_ref and public_ref != display_ref
+            else display_ref_or_unavailable(display_ref or public_ref)
+        )
         await query.edit_message_text(
             "✅ <b>تم تسجيل الصفقة في قائمة المتابعة.</b>\n"
-            f"📝 <b>UserTrade:</b> <code>{html.escape(str(display_ref))}</code>\n"
-            f"🆔 <b>Global Ref:</b> <code>{html.escape(str(public_ref))}</code>\n"
-            "📌 <b>Source:</b> DIRECT_INPUT · <b>Status:</b> WATCHLIST",
+            f"📝 <b>مرجع الصفقة:</b> <code>{html.escape(identity)}</code>\n"
+            f"📌 <b>المصدر:</b> {arabic_mode_label('DIRECT_INPUT')} · <b>الحالة:</b> {arabic_status_label(result.get('status') or 'WATCHLIST')}",
             parse_mode=ParseMode.HTML,
         )
     elif result.get("duplicate"):
@@ -241,8 +250,11 @@ async def log_confirmation_handler(
             "ℹ️ هذه الصفقة مسجلة مسبقًا خلال نافذة منع التكرار."
         )
     else:
+        error = str(result.get("error") or "")
+        if not any("\u0600" <= ch <= "\u06ff" for ch in error):
+            error = "تعذر إتمام التسجيل الآن. حاول مرة أخرى بعد لحظات."
         await query.edit_message_text(
-            f"⚠️ تعذر تسجيل الصفقة: {html.escape(str(result.get('error', 'Unknown error')))}",
+            f"⚠️ تعذر تسجيل الصفقة: {html.escape(error)}",
             parse_mode=ParseMode.HTML,
         )
     _clear_log_state(context)

@@ -25,10 +25,11 @@ vi.mock("@/_core/hooks/useAuth", () => ({useAuth: () => ({user: {id:71,openId:"t
 vi.mock("@/components/DashboardLayout", () => ({ default: ({ children }: { children: React.ReactNode }) => <main>{children}</main> }));
 vi.mock("@/components/CoreConnectionStatus", () => ({ default: () => <div>Core connected</div> }));
 vi.mock("@/components/LiveSignalStatus", () => ({ default: () => <div>Signals live</div> }));
-vi.mock("@/components/finance-ui", () => ({
+vi.mock("@/components/finance-ui", async () => ({
   KpiCard: ({ label, value, change }: { label: string; value: string; change?: string }) => <div>{label}: {value} · {change}</div>,
   SectionTitle: ({ eyebrow, title, action }: { eyebrow?: string; title: string; action?: React.ReactNode }) => <div><h2>{eyebrow ? <span>{eyebrow}</span> : null}<span>{title}</span></h2>{action}</div>,
   StatusPill: ({ value, label, showTechnicalTitle = true }: { value: string; label?: string; showTechnicalTitle?: boolean }) => <span title={showTechnicalTitle ? value : undefined}>{label ?? value}</span>,
+  qualifiedDisplayRef: (await vi.importActual<typeof import("@/lib/qualified-display-ref")>("@/lib/qualified-display-ref")).qualifiedDisplayRef,
 }));
 vi.mock("@/lib/trpc", () => ({
   trpc: { capitalguard: { analyst: { dashboard: { useQuery: (...args: Parameters<typeof analystRead>) => analystRead(...args) } }, core: { traderSnapshot: { useQuery: () => ({...queryState,data:queryState.data ? {authorization:{accountId:71},user:{telegram_id:10171},...(queryState.data as object)} : undefined}) } }, recommendations: { useQuery: () => recommendationsState }, myAlerts: { useQuery: () => alertState }, closedResultsArchive: {useQuery: (...args: Parameters<typeof archiveRead>) => archiveRead(...args)}, privateLedgerSummary: { useQuery: (...args: Parameters<typeof ledgerRead>) => ledgerRead(...args) }, channelFollowing: { useQuery: (input: {afterId: number}) => readChannels(input) }, setChannelFollowing: { useMutation: () => ({ mutate: setFollowing, isPending: channelMutationPending }) } } },
@@ -58,7 +59,7 @@ describe("Workspace R4.1 live read model", () => {
       data: {
         ok: true,
         as_of: "2026-08-22T12:00:00Z",
-        portfolio: { open_position_count: 1, positions: [{ id: 42, asset: "BTCUSDT", side: "LONG", entry: 70000, stop_loss: 69000, live_price: 70500, pnl_live_pct: 0.71, status: "ACTIVE", source_type: "RECOMMENDATION", targets: [{ price: 71000, percent: 100, hit: false }] }] },
+        portfolio: { open_position_count: 1, positions: [{ id: 42, public_ref: "TR-LIVE-42", display_ref: "TR-LIVE-42", asset: "BTCUSDT", side: "LONG", entry: 70000, stop_loss: 69000, live_price: 70500, pnl_live_pct: 0.71, status: "ACTIVE", source_type: "RECOMMENDATION", targets: [{ price: 71000, percent: 100, hit: false }] }] },
         performance: {
           total_pnl_pct: 1.2,
           win_rate_pct: 75,
@@ -229,7 +230,8 @@ describe("Workspace R4.1 live read model", () => {
     view.rerender(<Workspace />);
     fireEvent.click(screen.getByRole("button", { name: "استئناف المتابعة" }));
     expect(setFollowing).toHaveBeenLastCalledWith({ watchId: 7, following: true, expectedVersion: "paused-v2" });
-    expect(screen.getAllByText("UT-42").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("TR-LIVE-42").length).toBeGreaterThan(0);
+    expect(screen.queryByText(/UT-42/)).toBeNull();
   });
 
   it("retries the same failed channel page or returns to the previous cursor without changing following", () => {
@@ -342,7 +344,8 @@ describe("Workspace R4.1 live read model", () => {
 
   it("renders owned live Core positions without preview portfolio data", () => {
     render(<Workspace />);
-    expect(screen.getAllByText("UT-42").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("TR-LIVE-42").length).toBeGreaterThan(0);
+    expect(screen.queryByText(/UT-42/)).toBeNull();
     expect(screen.getAllByText("BTCUSDT").length).toBeGreaterThan(0);
     expect(screen.queryByText("إجمالي القيمة")).toBeNull();
   });
@@ -505,20 +508,23 @@ describe("Workspace R4.1 live read model", () => {
     const prior = queryState;
     const old = prior.data as {portfolio:{positions:{id:number;asset:string}[]}};
     const view = render(<Workspace/>);
-    expect(screen.getAllByText("UT-42").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("TR-LIVE-42").length).toBeGreaterThan(0);
+    expect(screen.queryByText(/UT-42/)).toBeNull();
     queryState = {...prior,fetchStatus:"paused"}; view.rerender(<Workspace/>);
     expect(screen.getByRole("status").textContent).toContain("قراءة المراكز متوقفة مؤقتاً");
-    expect(screen.queryByText("UT-42")).toBeNull();
+    expect(screen.queryByText("TR-LIVE-42")).toBeNull();
     expect(screen.queryByText(/CORE_(LIVE|STALE)/)).toBeNull();
     queryState = {...prior,fetchStatus:"idle",isError:true}; view.rerender(<Workspace/>);
     expect(screen.getByText("تعذر تحميل القراءة الحية")).toBeTruthy();
-    expect(screen.queryByText("UT-42")).toBeNull();
+    expect(screen.queryByText("TR-LIVE-42")).toBeNull();
     expect(screen.queryByRole("table")).toBeNull();
     expect(screen.queryByText(/العائد السعري يقيس تغيّر السعر/)).toBeNull();
-    queryState = {...prior,fetchStatus:"idle",data:{...old,portfolio:{...old.portfolio,positions:[{...old.portfolio.positions[0],id:77,asset:"ETHUSDT"}]}}};
+    queryState = {...prior,fetchStatus:"idle",data:{...old,portfolio:{...old.portfolio,positions:[{...old.portfolio.positions[0],id:77,public_ref:"TR-LIVE-77",display_ref:"TR-LIVE-77",asset:"ETHUSDT"}]}}};
     view.rerender(<Workspace/>);
-    expect(screen.queryByText("UT-42")).toBeNull();
-    expect(screen.getAllByText("UT-77").length).toBeGreaterThan(0);
+    expect(screen.queryByText("TR-LIVE-42")).toBeNull();
+    expect(screen.getAllByText("ETHUSDT").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("TR-LIVE-77").length).toBeGreaterThan(0);
+    expect(screen.queryByText(/UT-77/)).toBeNull();
   });
 
   it("does not call a cached empty snapshot current after losing authority", () => {

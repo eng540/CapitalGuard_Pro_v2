@@ -18,6 +18,9 @@ from sqlalchemy import select
 from telegram import ReplyParameters, InlineKeyboardButton, InlineKeyboardMarkup, MessageOriginChannel, Update
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, ConversationHandler, MessageHandler, filters
 
+from capitalguard.application.display_presentation import (
+    arabic_status_label, display_ref_or_unavailable, qualified_display_ref, qualified_owner_code,
+)
 from capitalguard.application.services.closed_result import classify_closed_result
 from capitalguard.application.services.frictionless_ingestion_service import (
     FrictionlessIngestionService,
@@ -613,7 +616,7 @@ def _batch_review_view(session, batch):
     catalog = session.get(ChannelCatalog, batch.channel_catalog_id) if batch.channel_catalog_id else None
     return build_batch_summary({
         "source_title": (catalog.title if catalog else None) or metadata.get("source_title"),
-        "review_batch_id": batch.id,
+        "review_batch_ref": getattr(batch, "batch_ref", None),
         "review_state": batch.status,
     }, contract=contract)
 
@@ -2822,9 +2825,13 @@ async def _personal_press(query, context, db_session, db_user, batch_id: int) ->
         metadata["personal_result"] = {"trade_id": item_id, "at": now.isoformat(), "status": state, "marker": inputs["now_min"].isoformat()}
         batch.metadata_json = metadata
         await query.edit_message_reply_markup(reply_markup=None)
+        personal_ref = display_ref_or_unavailable(
+            qualified_display_ref(result.get("display_ref"))
+            or qualified_display_ref(result.get("public_ref"))
+        )
         await query.message.reply_text(
-            f"✅ أُنشئت صفقة شخصية ومفعّلة بأثر رجعي. رقم: {result.get('display_ref') or item_id}" if state == "ACTIVATED"
-            else f"✅ أُنشئت صفقة شخصية بانتظار الدخول. رقم: {result.get('display_ref') or item_id}")
+            f"✅ أُنشئت صفقة شخصية ومفعّلة بأثر رجعي. المرجع: {personal_ref}" if state == "ACTIVATED"
+            else f"✅ أُنشئت صفقة شخصية بانتظار الدخول. المرجع: {personal_ref}")
         return
     if result.get("duplicate"):
         await query.message.reply_text("⚠️ هذه الإشارة متابَعة مسبقًا. لم يُنشأ شيء.")
@@ -2955,19 +2962,39 @@ async def historical_preview_decision_callback(update: Update, context: ContextT
         )
         await query.answer()
         messages = {
-            "IMPORT_HISTORICAL": "✅ تم إرسال الدفعة إلى طابور Owner Review. لا يزال Evidence وReplay خطوتين منفصلتين.",
-            "TRACK_ONLY": "✅ تم حفظ الدفعة كتتبع فقط. لم تُنشأ توصية أو صفقة أو عملية Replay.",
+            "IMPORT_HISTORICAL": "✅ تم إرسال الدفعة إلى طابور مراجعة المالك. لا تزال الأدلة والمحاكاة التاريخية خطوتين منفصلتين.",
+            "TRACK_ONLY": "✅ تم حفظ الدفعة كتتبع فقط. لم تُنشأ توصية أو صفقة أو محاكاة تاريخية.",
             "DISMISS": "✅ تم تجاهل الدفعة. لم تُنشأ توصية أو صفقة أو دليل تاريخي.",
         }
         await query.edit_message_reply_markup(reply_markup=None)
-        await query.message.reply_text(f"{messages[action]}\nbatch_id={batch.id}\nstatus={batch.status}")
+        await query.message.reply_text(
+            f"{messages[action]}\nمرجع الدفعة: {display_ref_or_unavailable(getattr(batch, 'batch_ref', None))}"
+            f"\nالحالة: {arabic_status_label(getattr(batch, 'status', None))}"
+        )
     except (ValueError, HistoricalSignalValidationError) as exc:
         await query.answer("تعذر تطبيق القرار", show_alert=True)
-        await query.message.reply_text(f"⚠️ Historical decision rejected: {_safe_rejection_text(exc)}")
+        rejection = _safe_rejection_text(exc)
+        if not any("\u0600" <= ch <= "\u06ff" for ch in rejection):
+            rejection = _REJECTED_FALLBACK
+        await query.message.reply_text(f"⚠️ رُفض القرار التاريخي: {rejection}")
 
 
 def _allowed(db_user, update) -> bool:
     return bool(_is_admin_private_user(update) or (db_user and db_user.user_type == UserType.ANALYST))
+
+
+def _resolve_batch_id_arg(db_session, value: str) -> int | None:
+    """Batch argument as displayed: the stored ``batch_ref`` (e.g. HIMP-…)
+    or the numeric id older usage accepted.  Ownership/admin checks in the
+    callers are unchanged; this only resolves the identifier."""
+    text = (value or "").strip()
+    if re.fullmatch(r"[1-9][0-9]{0,9}", text) and int(text) < 2**31:
+        return int(text)
+    if not text or len(text) > 48 or any(ch.isspace() for ch in text):
+        return None
+    return db_session.query(HistoricalImportBatch.id).filter(
+        HistoricalImportBatch.batch_ref == text
+    ).scalar()
 
 
 def _parse_channel_arg(context: ContextTypes.DEFAULT_TYPE) -> str | None:
@@ -3036,29 +3063,45 @@ async def historical_forward_status_cmd(update: Update, context: ContextTypes.DE
         return
     actor = update.effective_user
     if actor is None or getattr(update.effective_chat, "type", None) != "private":
-        await update.message.reply_text("⚠️ Historical batch unavailable in this chat.")
+        await update.message.reply_text("⚠️ الدفعة التاريخية غير متاحة في هذه المحادثة.")
         return
     args = context.args or []
+    batch_arg = None
     if args:
-        # Bound the lexical input before converting to a PostgreSQL INTEGER ID.
-        if len(args) != 1 or not re.fullmatch(r"[1-9][0-9]{0,9}", args[0]) or int(args[0]) >= 2**31:
-            await update.message.reply_text("Usage: /historical_forward_status [batch_id]")
+        if len(args) != 1:
+            await update.message.reply_text("الاستخدام: /historical_forward_status [مرجع الدفعة]")
             return
-        batch_id = int(args[0])
+        batch_arg = args[0]
+        batch_id = None
     else:
         batch_id = context.user_data.get(BATCH_KEY) or context.user_data.get(AUTO_BATCH_KEY)
+    if batch_arg is not None:
+        # Local shape guard only (no resolution, no query): an overlong or
+        # malformed argument gets the Arabic usage without opening a session.
+        _arg_text = batch_arg.strip()
+        if not _arg_text or len(_arg_text) > 48 or any(ch.isspace() for ch in _arg_text):
+            await update.message.reply_text("الاستخدام: /historical_forward_status [مرجع الدفعة]")
+            return
     with independent_read_session() as session:
+        # Account first: an unknown/inactive account never reaches batch-ref
+        # resolution (no batch_ref query is spent on it).
         db_user = UserRepository(session).find_by_telegram_id(actor.id)
         if db_user is None or not db_user.is_active:
-            text, parse_mode = "🚫 An existing active account is required to inspect historical status.", None
+            text, parse_mode = "🚫 يلزم حساب نشط قائم لفحص الحالة التاريخية.", None
+        elif batch_arg is not None and (
+            batch_id := _resolve_batch_id_arg(session, batch_arg)) is None:
+            # Nonexistent and unowned batches answer identically: the reply
+            # must not reveal whether the batch exists. Usage stays with the
+            # local shape guard above (malformed/overlong, before session).
+            text, parse_mode = "⚠️ الدفعة التاريخية غير متاحة في هذه المحادثة.", None
         elif not batch_id:
-            text = ("ℹ️ No historical forwarding batch is active.\n"
-                    "Forward any channel message here to start automatic historical intake.")
+            text = ("ℹ️ لا توجد دفعة إعادة توجيه تاريخية نشطة.\n"
+                    "أعد توجيه أي رسالة قناة هنا لبدء الاستلام التاريخي التلقائي.")
             parse_mode = None
         else:
             batch = session.get(HistoricalImportBatch, batch_id)
             if batch is None or (batch.requested_by_user_id != db_user.id and not _is_admin_private_user(update)):
-                text, parse_mode = "⚠️ Historical batch unavailable in this chat.", None
+                text, parse_mode = "⚠️ الدفعة التاريخية غير متاحة في هذه المحادثة.", None
             else:
                 text, parse_mode = _batch_review_view(session, batch).text, "HTML"
     await update.message.reply_text(text, parse_mode=parse_mode)
@@ -3069,17 +3112,17 @@ async def historical_forward_status_cmd(update: Update, context: ContextTypes.DE
 async def historical_forward_start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
     if not update.message or not _allowed(db_user, update):
         if update.message:
-            await update.message.reply_text("🚫 Historical forwarding is limited to analysts and administrators.")
+            await update.message.reply_text("🚫 إعادة التوجيه التاريخية مقصورة على المحللين والمسؤولين.")
         return ConversationHandler.END
     channel_arg = _parse_channel_arg(context)
     if not channel_arg:
-        await update.message.reply_text("Usage: /historical_forward_start <channel_code|telegram_channel_id>")
+        await update.message.reply_text("الاستخدام: /historical_forward_start <رمز القناة أو معرّفها في تيليجرام>")
         return ConversationHandler.END
     catalog = _resolve_catalog(db_session, channel_arg)
     if not catalog:
         await update.message.reply_text(
-            "❌ Channel is not registered in the allow-list.\n"
-            "Use /historical_channels to see the exact channel code and Telegram ID."
+            "❌ القناة غير مسجلة في قائمة المصادر المعتمدة.\n"
+            "استخدم /historical_channels لعرض مصادر التدقيق التاريخي."
         )
         return ConversationHandler.END
     service = HistoricalForwardingService()
@@ -3091,13 +3134,15 @@ async def historical_forward_start_cmd(update: Update, context: ContextTypes.DEF
         mode="BATCH",
     )
     context.user_data[BATCH_KEY] = batch.id
+    channel_ref = display_ref_or_unavailable(
+        qualified_owner_code(catalog.channel_code, "CH") or qualified_display_ref(catalog.public_ref)
+    )
     await update.message.reply_text(
-        "✅ Historical batch opened. Forward source messages now.\n"
-        "Use /historical_forward_status to inspect the current batch.\n"
-        "Use /historical_forward_finish to create a dry-run preview, or "
-        "/historical_forward_cancel to discard staging.\n"
-        f"Channel: {catalog.channel_code or catalog.public_ref}\n"
-        f"Expected source_chat_id: {catalog.telegram_channel_id}"
+        "✅ فُتحت الدفعة التاريخية. أعد توجيه رسائل المصدر الآن.\n"
+        "استخدم /historical_forward_status لفحص الدفعة الحالية.\n"
+        "استخدم /historical_forward_finish لإنشاء معاينة، أو "
+        "/historical_forward_cancel لتجاهل التجهيز.\n"
+        f"مرجع القناة: {channel_ref}"
     )
     return STAGING
 
@@ -3107,17 +3152,17 @@ async def historical_forward_start_cmd(update: Update, context: ContextTypes.DEF
 async def historical_forward_one_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
     if not update.message or not _allowed(db_user, update):
         if update.message:
-            await update.message.reply_text("🚫 Historical forwarding is limited to analysts and administrators.")
+            await update.message.reply_text("🚫 إعادة التوجيه التاريخية مقصورة على المحللين والمسؤولين.")
         return ConversationHandler.END
     channel_arg = _parse_channel_arg(context)
     if not channel_arg:
-        await update.message.reply_text("Usage: /historical_forward_one <channel_code|telegram_channel_id>")
+        await update.message.reply_text("الاستخدام: /historical_forward_one <رمز القناة أو معرّفها في تيليجرام>")
         return ConversationHandler.END
     catalog = _resolve_catalog(db_session, channel_arg)
     if not catalog:
         await update.message.reply_text(
-            "❌ Channel is not registered in the allow-list.\n"
-            "Use /historical_channels to see the exact channel code and Telegram ID."
+            "❌ القناة غير مسجلة في قائمة المصادر المعتمدة.\n"
+            "استخدم /historical_channels لعرض مصادر التدقيق التاريخي."
         )
         return ConversationHandler.END
     batch = HistoricalForwardingService().start_batch(
@@ -3130,8 +3175,7 @@ async def historical_forward_one_cmd(update: Update, context: ContextTypes.DEFAU
     )
     context.user_data[BATCH_KEY] = batch.id
     await update.message.reply_text(
-        "✅ Single-message historical intake opened. Forward exactly one source message.\n"
-        f"Expected source_chat_id: {catalog.telegram_channel_id}"
+        "✅ فُتح استلام تاريخي لرسالة واحدة. أعد توجيه رسالة مصدر واحدة فقط."
     )
     return STAGING
 
@@ -3146,8 +3190,8 @@ async def historical_forward_message_handler(update: Update, context: ContextTyp
     if not batch_id or not _allowed(db_user, update):
         if _allowed(db_user, update):
             await message.reply_text(
-                "⚠️ This message was not attached to an active historical batch. "
-                "Use /historical_forward_start first."
+                "⚠️ لم تُرفق هذه الرسالة بدفعة تاريخية نشطة. "
+                "استخدم /historical_forward_start أولاً."
             )
         return STAGING
 
@@ -3161,44 +3205,31 @@ async def historical_forward_message_handler(update: Update, context: ContextTyp
     expected_source_chat_id = (batch.metadata_json or {}).get("expected_source_chat_id") if batch else None
     if receipt.validation_status == "REJECTED_CHANNEL":
         reply = (
-            "📥 REJECTED_CHANNEL\n"
-            f"source_chat={receipt.source_chat_id}\n"
-            f"expected_source_chat={expected_source_chat_id}\n"
-            f"source_message={receipt.source_message_id}\n"
-            f"receipt_id={receipt.id}\n"
-            "The forwarded source ID does not match the selected allow-listed channel. "
-            "Use /historical_channels and restart with the matching code."
+            "📥 رُفضت الرسالة: القناة غير مطابقة\n"
+            "مصدر الرسالة المعاد توجيهها لا يطابق القناة المعتمدة المختارة. "
+            "استخدم /historical_channels وأعد البدء بالرمز المطابق."
         )
     elif receipt.validation_status == "REJECTED_ORIGIN":
         reply = (
-            "📥 REJECTED_ORIGIN\n"
-            f"source_chat={receipt.source_chat_id}\n"
-            f"source_message={receipt.source_message_id}\n"
-            f"receipt_id={receipt.id}\n"
-            "Telegram did not expose a verifiable channel origin. Forward the original message, not a copy."
+            "📥 رُفضت الرسالة: المنشأ غير قابل للتحقق\n"
+            "لم يعرض تيليجرام منشأ قناة قابلاً للتحقق. أعد توجيه الرسالة الأصلية لا نسخة منها."
         )
     elif receipt.validation_status == "REJECTED_PLAN_LIMIT":
         plan_limit = (receipt.metadata_json or {}).get("plan_limit") or {}
         reply = (
-            "📥 REJECTED_PLAN_LIMIT\n"
-            f"receipt_id={receipt.id}\n"
-            f"Daily historical-forward limit reached ({plan_limit.get('used')}/{plan_limit.get('limit')}). "
-            f"The count resets at {plan_limit.get('resets_at')} (UTC)."
+            "📥 رُفضت الرسالة: بلغت حد الخطة\n"
+            f"بلغت حد إعادة التوجيه التاريخية اليومي ({plan_limit.get('used')}/{plan_limit.get('limit')}). "
+            f"يُصفّر العدد عند {plan_limit.get('resets_at')} (UTC)."
         )
     else:
-        reply = (
-            f"📥 {receipt.validation_status}\n"
-            f"source_chat={receipt.source_chat_id}\n"
-            f"source_message={receipt.source_message_id}\n"
-            f"receipt_id={receipt.id}"
-        )
+        reply = f"📥 حالة الاستلام: {arabic_status_label(receipt.validation_status)}"
     trace = _intake_trace_suffix(getattr(batch, "batch_ref", None), html=False)
     single = bool(batch and (batch.metadata_json or {}).get("mode") == "SINGLE")
     summary = None
     if single:
         preview = HistoricalForwardingService().preview_batch(db_session, batch_id=batch_id)
-        summary = (f"Dry-run ready: accepted={preview.accepted_records}, rejected={preview.rejected_records}. "
-                   "No live recommendation was created.")
+        summary = (f"المعاينة جاهزة: مقبولة {preview.accepted_records}، مرفوضة {preview.rejected_records}. "
+                   "لم تُنشأ توصية حية.")
 
     async def present():
         if single:
@@ -3215,7 +3246,7 @@ def _private_directed_finish(fn):
     async def guarded(update, context, *args, **kwargs):
         if getattr(update.effective_chat, "type", None) != "private":
             if update.message:
-                await update.message.reply_text("🚫 Historical batch finish is available only in a private chat.")
+                await update.message.reply_text("🚫 إنهاء الدفعة التاريخية متاح في محادثة خاصة فقط.")
             return ConversationHandler.END
         return await fn(update, context, *args, **kwargs)
 
@@ -3230,12 +3261,12 @@ async def historical_forward_finish_cmd(update: Update, context: ContextTypes.DE
     if not update.message or not batch_id:
         if update.message:
             await update.message.reply_text(
-                "ℹ️ No active historical batch. Use /historical_forward_start <channel_code> first."
+                "ℹ️ لا توجد دفعة تاريخية نشطة. استخدم /historical_forward_start <رمز القناة أو معرّفها في تيليجرام> أولاً."
             )
         return ConversationHandler.END
     batch = db_session.get(HistoricalImportBatch, batch_id)
     if not batch or batch.requested_by_user_id != db_user.id:
-        await update.message.reply_text("⚠️ Historical batch unavailable in this chat.")
+        await update.message.reply_text("⚠️ الدفعة التاريخية غير متاحة في هذه المحادثة.")
         return ConversationHandler.END
     HistoricalForwardingService().preview_batch(db_session, batch_id=batch_id)
     view = _batch_review_view(db_session, batch)
@@ -3256,13 +3287,15 @@ async def historical_forward_review_cmd(update: Update, context: ContextTypes.DE
     if not update.message:
         return
     if not _is_admin_private_user(update):
-        await update.message.reply_text("🚫 Historical batch review is restricted to administration.")
+        await update.message.reply_text("🚫 مراجعة الدفعة التاريخية مقصورة على الإدارة.")
         return
     if len(context.args or []) < 2:
-        await update.message.reply_text("Usage: /historical_forward_review <batch_id> <approve|reject> [note]")
+        await update.message.reply_text("الاستخدام: /historical_forward_review <مرجع الدفعة> <approve|reject> [ملاحظة]")
         return
     try:
-        batch_id = int(context.args[0])
+        batch_id = _resolve_batch_id_arg(db_session, context.args[0])
+        if batch_id is None:
+            raise HistoricalOwnerReviewError("batch not found")
         decision = context.args[1].strip().lower()
         if decision not in {"approve", "reject"}:
             raise HistoricalOwnerReviewError("decision must be approve or reject")
@@ -3275,13 +3308,16 @@ async def historical_forward_review_cmd(update: Update, context: ContextTypes.DE
             note=note,
         )
         await update.message.reply_text(
-            f"✅ Historical batch review recorded\\n"
-            f"batch_id={batch.id}\\n"
-            f"status={batch.status}\\n"
-            "Evidence ingestion remains a separate controlled step."
+            "✅ سُجّلت مراجعة الدفعة التاريخية\n"
+            f"مرجع الدفعة: {display_ref_or_unavailable(getattr(batch, 'batch_ref', None))}\n"
+            f"الحالة: {arabic_status_label(getattr(batch, 'status', None))}\n"
+            "يبقى إدخال الأدلة خطوة مضبوطة منفصلة."
         )
     except (ValueError, HistoricalOwnerReviewError) as exc:
-        await update.message.reply_text(f"⚠️ Historical review rejected: {_safe_rejection_text(exc)}")
+        _rejection = _safe_rejection_text(exc)
+        if not any("\u0600" <= ch <= "\u06ff" for ch in _rejection):
+            _rejection = _REJECTED_FALLBACK
+        await update.message.reply_text(f"⚠️ رُفض الطلب: {_rejection}")
 
 
 @uow_transaction
@@ -3291,34 +3327,40 @@ async def historical_forward_ingest_cmd(update: Update, context: ContextTypes.DE
     if not update.message:
         return
     if not _is_admin_private_user(update):
-        await update.message.reply_text("🚫 Evidence ingestion is restricted to administration.")
+        await update.message.reply_text("🚫 إدخال الأدلة مقصور على الإدارة.")
         return
     if not context.args:
-        await update.message.reply_text("Usage: /historical_forward_ingest <batch_id>")
+        await update.message.reply_text("الاستخدام: /historical_forward_ingest <مرجع الدفعة>")
         return
     try:
-        batch_id = int(context.args[0])
+        batch_id = _resolve_batch_id_arg(db_session, context.args[0])
+        if batch_id is None:
+            raise HistoricalEvidenceIngestionError("batch not found")
         ingested, skipped, deferred = HistoricalEvidenceIngestionService().ingest_reviewed_batch(
             db_session,
             batch_id=batch_id,
             reviewer_user_id=db_user.id,
         )
+        _batch_row = db_session.get(HistoricalImportBatch, batch_id)
         await update.message.reply_text(
-            "✅ Historical evidence ingestion completed\\n"
-            f"batch_id={batch_id}\\n"
-            f"ingested={ingested}\\n"
-            f"skipped={skipped}\\n"
-            f"deferred={deferred}\\n"
-            "No live recommendation or trader position was created."
+            "✅ اكتمل إدخال الأدلة التاريخية\n"
+            f"مرجع الدفعة: {display_ref_or_unavailable(getattr(_batch_row, 'batch_ref', None))}\n"
+            f"أُدخل: {ingested}\n"
+            f"تُخطّي: {skipped}\n"
+            f"أُجّل: {deferred}\n"
+            "لم تُنشأ توصية حية أو مركز متداول."
         )
     except (ValueError, HistoricalEvidenceIngestionError) as exc:
-        await update.message.reply_text(f"⚠️ Evidence ingestion rejected: {_safe_rejection_text(exc)}")
+        _rejection = _safe_rejection_text(exc)
+        if not any("\u0600" <= ch <= "\u06ff" for ch in _rejection):
+            _rejection = _REJECTED_FALLBACK
+        await update.message.reply_text(f"⚠️ رُفض الطلب: {_rejection}")
 
 
 async def historical_forward_cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop(BATCH_KEY, None)
     if update.message:
-        await update.message.reply_text("🛑 Historical forwarding staging cancelled. No evidence was ingested.")
+        await update.message.reply_text("🛑 أُلغي تجهيز إعادة التوجيه التاريخية. لم تُدخل أي أدلة.")
     return ConversationHandler.END
 
 

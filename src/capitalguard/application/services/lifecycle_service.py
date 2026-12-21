@@ -42,7 +42,10 @@ from capitalguard.domain.scalar_crossing import ScalarCrossing, scalar_crossing_
 from capitalguard.domain.entities import (
     Recommendation as RecommendationEntity,
 )
-from capitalguard.application.services.identity_service import IdentityService
+from capitalguard.application.display_presentation import (
+    arabic_event_label, arabic_mode_label, display_ref_or_unavailable,
+    qualified_display_ref, qualified_owner_code, scoped_display_ref,
+)
 from capitalguard.application.services.recommendation_audit_evidence import (
     effective_terms, stage_latch_release, stage_terms_amendment,
 )
@@ -452,11 +455,10 @@ class LifecycleService:
 
     def _trade_identity_context(self, session: Session, trade: UserTrade) -> Dict[str, Any]:
         trader = getattr(trade, "user", None) or UserRepository(session).find_by_id(trade.user_id)
-        trader_code = getattr(trader, "user_code", None) or f"USR-{trade.user_id:06d}"
+        trader_code = qualified_owner_code(getattr(trader, "user_code", None), "USR")
         display_ref = (
-            IdentityService.display_ref(trader_code, "T", trade.trader_sequence)
-            if trade.trader_sequence is not None
-            else trade.public_ref or f"TRD-{trade.id}"
+            scoped_display_ref(trader_code, "T", trade.trader_sequence)
+            or qualified_display_ref(trade.public_ref)
         )
         source = None
         if trade.source_recommendation_id:
@@ -465,8 +467,8 @@ class LifecycleService:
         analyst_code = None
         channel_code = None
         if source:
-            source_ref = source.public_ref or f"REC-{source.id}"
-            analyst_code = getattr(getattr(source, "analyst", None), "analyst_code", None)
+            source_ref = qualified_display_ref(source.public_ref)
+            analyst_code = qualified_owner_code(getattr(getattr(source, "analyst", None), "analyst_code", None), "AN")
             # Channel has no `catalog` relationship: read the catalog row by the channel's Telegram id (None when there is none).
             source_tg_id = getattr(getattr(source, "channel", None), "telegram_channel_id", None)
             if source_tg_id is not None:
@@ -476,11 +478,11 @@ class LifecycleService:
             watched_channel = getattr(trade, "watched_channel", None)
             channel_code = getattr(getattr(watched_channel, "catalog", None), "channel_code", None)
         return {
-            "trade_ref": display_ref,
-            "trade_public_ref": trade.public_ref or f"TRD-{trade.id}",
+            "trade_ref": display_ref_or_unavailable(display_ref),
+            "trade_public_ref": qualified_display_ref(trade.public_ref),
             "source_ref": source_ref,
             "analyst_code": analyst_code,
-            "channel_code": channel_code,
+            "channel_code": qualified_owner_code(channel_code, "CH"),
             "source_type": trade.source_type or ("TRACKED_RECOMMENDATION" if source else "DIRECT_INPUT"),
         }
 
@@ -497,15 +499,19 @@ class LifecycleService:
         # an operation failure to a user whose change already committed - and must not make him retry.
         try:
             identity = self._trade_identity_context(session, trade)
-            source_line = "📝 Trader Log"
+            source_line = "📝 سجل المتداول"
             if identity["source_type"] == "TRACKED_RECOMMENDATION":
-                source_line = f"📡 Tracked Signal · {identity['analyst_code'] or 'Analyst'} · {identity['channel_code'] or 'Channel'}"
+                source_line = f"📡 إشارة متابَعة · {identity['analyst_code'] or 'المحلل غير متاح'} · {identity['channel_code'] or 'القناة غير متاحة'}"
+            public_part = (
+                f" · {identity['trade_public_ref']}"
+                if identity["trade_public_ref"] and identity["trade_public_ref"] != identity["trade_ref"] else ""
+            )
             text = (
                 f"{title}\n"
-                f"🆔 UserTrade: <code>{identity['trade_ref']}</code> · {identity['trade_public_ref']}\n"
+                f"🆔 مرجع الصفقة: <code>{identity['trade_ref']}</code>{public_part}\n"
                 f"{source_line}\n"
-                + (f"🔗 Recommendation: <code>{identity['source_ref']}</code>\n" if identity["source_ref"] else "")
-                + f"⚙️ Source: <b>{mode}</b>\n"
+                + (f"🔗 مرجع التوصية المصدر: <code>{identity['source_ref']}</code>\n" if identity["source_ref"] else "")
+                + f"⚙️ الوضع: <b>{arabic_mode_label(mode)}</b>\n"
                 f"{detail}"
             )
             await self._notify_user_trade_update(trade.user_id, text, session=session)
@@ -538,7 +544,7 @@ class LifecycleService:
         event_type: str,
         event_data: Optional[Dict[str, Any]] = None,
         mode: str = "AUTO",
-        title: str = "🔄 Source Recommendation Updated",
+        title: str = "🔄 حُدّثت التوصية المصدر",
         defer_index: bool = False,
         pending_removals: list[tuple[str, int]] | None = None,
     ):
@@ -578,8 +584,8 @@ class LifecycleService:
                 trade.pnl_percentage = None
                 trade.open_size_percent = Decimal("0")
                 trade.closed_at = datetime.now(timezone.utc)
-                notification_title = "🚫 Source Recommendation Cancelled"
-                detail = "Cancelled before activation. No market entry or PnL was recorded."
+                notification_title = "🚫 أُلغيت التوصية المصدر"
+                detail = "أُلغيت قبل التفعيل؛ لم يُسجّل دخول سوق أو نتيجة."
                 if self.alert_service and not defer_index:
                     await self.alert_service.remove_single_trigger("user_trade", trade.id)
             elif event_type == "SOURCE_CLOSED" and trade.status in (UserTradeStatusEnum.PENDING_ACTIVATION, UserTradeStatusEnum.WATCHLIST):
@@ -590,8 +596,8 @@ class LifecycleService:
                 trade.pnl_percentage = None
                 trade.open_size_percent = Decimal("0")
                 trade.closed_at = datetime.now(timezone.utc)
-                notification_title = "🚫 Source Recommendation Closed"
-                detail = "Source closed before your entry. No market entry or PnL was recorded."
+                notification_title = "🚫 أُغلقت التوصية المصدر قبل الدخول"
+                detail = "أُغلق المصدر قبل دخولك؛ لم يُسجّل دخول سوق أو نتيجة."
                 if self.alert_service and not defer_index:
                     if pending_removals is None:
                         await self.alert_service.remove_single_trigger("user_trade", trade.id)
@@ -621,8 +627,8 @@ class LifecycleService:
                 pnl = float(trade.pnl_percentage) if trade.pnl_percentage is not None else pnl
                 trade.open_size_percent = Decimal("0")
                 trade.closed_at = datetime.now(timezone.utc)
-                notification_title = "🏁 Source Recommendation Closed"
-                detail = f"Exit: <code>{_format_price(event_data.get('price'))}</code> · PnL: <b>{pnl:.2f}%</b>"
+                notification_title = "🏁 أُغلقت التوصية المصدر"
+                detail = f"سعر الخروج: <code>{_format_price(event_data.get('price'))}</code> · النتيجة: <b>{pnl:.2f}%</b>"
                 if self.alert_service and not defer_index:
                     if pending_removals is None:
                         await self.alert_service.remove_single_trigger("user_trade", trade.id)
@@ -646,11 +652,11 @@ class LifecycleService:
                         amount = _to_decimal(event_data.get("lifecycle_close_percent", event_data.get("amount")))
                         remaining = _to_decimal(trade.open_size_percent)
                     trade.open_size_percent = max(Decimal("0"), remaining - amount)
-                    notification_title = "💰 Source Partial Close"
-                    detail = f"Source reported close: <b>{amount:g}%</b> at <code>{_format_price(event_data.get('price'))}</code>"
+                    notification_title = "💰 إغلاق جزئي من المصدر"
+                    detail = f"أبلغ المصدر عن إغلاق: <b>{amount:g}%</b> عند <code>{_format_price(event_data.get('price'))}</code>"
                 else:
                     notification_title = title
-                    detail = f"Event: <b>{event_type}</b>"
+                    detail = f"الحدث: <b>{arabic_event_label(event_type)}</b>"
             session.add(UserTradeEvent(
                 user_trade_id=trade.id,
                 event_type=event_type,
@@ -838,7 +844,7 @@ class LifecycleService:
                 "SOURCE_CANCELLED",
                 cancel_data,
                 mode="MANUAL",
-                title="🚫 Source Recommendation Cancelled",
+                title="🚫 أُلغيت التوصية المصدر",
             )
             if self.alert_service:
                 await self.alert_service.remove_single_trigger("recommendation", rec.id)
@@ -863,7 +869,7 @@ class LifecycleService:
             "SOURCE_CLOSED",
             close_event_data,
             mode="AUTO" if is_system else "MANUAL",
-            title="🏁 Source Recommendation Closed",
+            title="🏁 أُغلقت التوصية المصدر",
             **({'pending_removals': _pending_removals} if _pending_removals is not None else {}),
         )
         
@@ -942,7 +948,7 @@ class LifecycleService:
             "SOURCE_PARTIAL",
             partial_event_data,
             mode=triggered_by,
-            title="💰 Source Partial Close",
+            title="💰 إغلاق جزئي من المصدر",
         )
         
         # ✅ FIXED: Added await (from v106)
@@ -1060,8 +1066,8 @@ class LifecycleService:
             if user is None or not user.telegram_user_id:
                 raise ValueError('Tracked follower notification destination missing')
             identity = self._trade_identity_context(session, trade)
-            text = (f'{title}\nUserTrade: <code>{identity["trade_ref"]}</code>\n'
-                    f'Historical review (no execution verified)\n{detail}')
+            text = (f'{title}\nمرجع الصفقة: <code>{identity["trade_ref"]}</code>\n'
+                    f'مراجعة تاريخية (لم يُثبت تنفيذ)\n{detail}')
             self.outbox_service.enqueue_operation(session, rec.id, [user.telegram_user_id], 'FOLLOWER_NOTICE',
                                                   f'{evidence_key}:{trade.id}:{sequence}', payload={'text': text})
         return {'status': 'STAGED', 'audit_key': evidence_key}
@@ -2621,8 +2627,8 @@ class LifecycleService:
                 await self._notify_trade_event(
                     s,
                     trade,
-                    "▶️ Trade Activated",
-                    f"Asset: <b>#{trade.asset}</b>",
+                    "▶️ تفعّلت الصفقة",
+                    f"الأصل: <b>#{trade.asset}</b>",
                     mode="AUTO",
                 )
 
@@ -2672,8 +2678,8 @@ class LifecycleService:
         await self._notify_trade_event(
             db_session,
             trade,
-            "▶️ Trade Activated",
-            f"Asset: <b>#{trade.asset}</b> · Entry: <code>{_format_price(activation_price)}</code>",
+            "▶️ تفعّلت الصفقة",
+            f"الأصل: <b>#{trade.asset}</b> · الدخول: <code>{_format_price(activation_price)}</code>",
             mode="EXPLICIT_CONTINUUM",
         )
         return trade
@@ -2730,8 +2736,8 @@ class LifecycleService:
                 await self._notify_trade_event(
                     s,
                     trade,
-                    "❌ Trade Invalidated",
-                    f"Price: <code>{_format_price(price)}</code>",
+                    "❌ أُبطلت الصفقة",
+                    f"السعر: <code>{_format_price(price)}</code>",
                     mode="AUTO",
                 )
 
@@ -3038,8 +3044,8 @@ class LifecycleService:
                 await self._notify_trade_event(
                     s,
                     trade,
-                    "🛑 Stop Loss Hit",
-                    f"Asset: <b>#{trade.asset}</b> · Price: <code>{_format_price(price)}</code> · PnL: <b>{pnl:.2f}%</b>",
+                    "🛑 تحقق وقف الخسارة Stop Loss",
+                    f"الأصل: <b>#{trade.asset}</b> · السعر: <code>{_format_price(price)}</code> · النتيجة: <b>{pnl:.2f}%</b>",
                     mode="AUTO",
                 )
 
@@ -3118,15 +3124,15 @@ class LifecycleService:
                 await self._notify_trade_event(
                     s,
                     trade,
-                    f"🎯 TP{target_index} Hit",
-                    f"Asset: <b>#{trade.asset}</b> · Price: <code>{_format_price(price)}</code> · Simulated close (price touched, not an exchange order): <b>{close_percent:g}%</b>",
+                    f"🎯 تحقق الهدف {target_index} TP{target_index}",
+                    f"الأصل: <b>#{trade.asset}</b> · السعر: <code>{_format_price(price)}</code> · إغلاق محاكاة (لمس السعر، ليس أمر منصة): <b>{close_percent:g}%</b>",
                     mode="AUTO",
                 )
                 await self._notify_trade_event(
                     s,
                     trade,
-                    "🏆 Final Target Hit",
-                    f"Asset: <b>#{trade.asset}</b> · Price: <code>{_format_price(price)}</code> · PnL: <b>{pnl:.2f}%</b>",
+                    "🏆 تحقق الهدف الأخير",
+                    f"الأصل: <b>#{trade.asset}</b> · السعر: <code>{_format_price(price)}</code> · النتيجة: <b>{pnl:.2f}%</b>",
                     mode="AUTO",
                 )
             else:
@@ -3134,8 +3140,8 @@ class LifecycleService:
                 await self._notify_trade_event(
                     s,
                     trade,
-                    f"🎯 TP{target_index} Hit",
-                    f"Asset: <b>#{trade.asset}</b> · Price: <code>{_format_price(price)}</code> · Simulated close (price touched, not an exchange order): <b>{close_percent:g}%</b>",
+                    f"🎯 تحقق الهدف {target_index} TP{target_index}",
+                    f"الأصل: <b>#{trade.asset}</b> · السعر: <code>{_format_price(price)}</code> · إغلاق محاكاة (لمس السعر، ليس أمر منصة): <b>{close_percent:g}%</b>",
                     mode="AUTO",
                 )
 
@@ -3326,8 +3332,8 @@ class LifecycleService:
         await self._finish_user_trade_management(
             db_session,
             trade,
-            "✋ Trade Closed Manually",
-            f"Asset: <b>#{trade.asset}</b> · Exit: <code>{_format_price(exit_price)}</code> · PnL: <b>{pnl:.2f}%</b>",
+            "✋ أُغلقت الصفقة يدوياً",
+            f"الأصل: <b>#{trade.asset}</b> · الخروج: <code>{_format_price(exit_price)}</code> · النتيجة: <b>{pnl:.2f}%</b>",
             after_commit=after_commit, rebuild=False, remove_trigger=True,
         )
         return trade
@@ -3386,11 +3392,11 @@ class LifecycleService:
         await self._finish_user_trade_management(
             db_session,
             trade,
-            "💰 Trade Partially Closed Manually",
+            "💰 أُغلق جزء من الصفقة يدوياً",
             (
-                f"Asset: <b>#{trade.asset}</b> · Exit: <code>{_format_price(exit_price)}</code> "
-                f"· Closed: <b>{requested_percent:g}%</b> · Remaining: <b>{trade.open_size_percent:g}%</b> "
-                f"· PnL: <b>{pnl:.2f}%</b>"
+                f"الأصل: <b>#{trade.asset}</b> · الخروج: <code>{_format_price(exit_price)}</code> "
+                f"· أُغلق: <b>{requested_percent:g}%</b> · المتبقي: <b>{trade.open_size_percent:g}%</b> "
+                f"· النتيجة: <b>{pnl:.2f}%</b>"
             ),
             after_commit=after_commit, rebuild=False, remove_trigger=False,
         )
@@ -3461,8 +3467,8 @@ class LifecycleService:
         await self._finish_user_trade_management(
             db_session,
             trade,
-            "🛡️ Stop Loss Moved to Break-Even",
-            f"Asset: <b>#{trade.asset}</b> · Stop: <code>{_format_price(entry)}</code> · Entry protected.",
+            "🛡️ نُقل وقف الخسارة Stop Loss إلى التعادل",
+            f"الأصل: <b>#{trade.asset}</b> · الوقف: <code>{_format_price(entry)}</code> · الدخول محمي.",
             after_commit=after_commit, rebuild=True, remove_trigger=False,
         )
         return trade
@@ -3524,8 +3530,8 @@ class LifecycleService:
         await self._finish_user_trade_management(
             db_session,
             trade,
-            "✏️ Pending Trade Entry Updated",
-            f"Asset: <b>#{trade.asset}</b> · Entry: <code>{_format_price(entry)}</code> · Awaiting activation.",
+            "✏️ حُدّث دخول الصفقة المنتظرة",
+            f"الأصل: <b>#{trade.asset}</b> · الدخول: <code>{_format_price(entry)}</code> · بانتظار التفعيل.",
             after_commit=after_commit, rebuild=True, remove_trigger=False,
         )
         return trade
@@ -3563,8 +3569,8 @@ class LifecycleService:
         await self._finish_user_trade_management(
             db_session,
             trade,
-            "🚫 Pending Trade Cancelled",
-            f"Asset: <b>#{trade.asset}</b> · No market entry or PnL was recorded.",
+            "🚫 أُلغيت الصفقة المنتظرة",
+            f"الأصل: <b>#{trade.asset}</b> · لم يُسجّل دخول سوق أو نتيجة.",
             after_commit=after_commit, rebuild=False, remove_trigger=True,
         )
         return trade

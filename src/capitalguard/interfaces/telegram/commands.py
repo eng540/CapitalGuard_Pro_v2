@@ -31,6 +31,10 @@ from capitalguard.application.services.trade_service import TradeService
 from capitalguard.application.services.plan_source_access import authorize_plan_source, carries_plan
 from capitalguard.domain.native_spot_paper import is_native_spot_paper_revision
 from capitalguard.application.services.scalar_source_access import authorize_scalar_source
+from capitalguard.application.display_presentation import (
+    arabic_event_label, arabic_mode_label, arabic_status_label,
+    display_ref_or_unavailable, qualified_display_ref, qualified_owner_code,
+)
 from capitalguard.application.services.audit_service import AuditService
 from capitalguard.application.services.analyst_discovery_service import AnalystDiscoveryService
 from capitalguard.application.services.analyst_profile_service import AnalystProfileService
@@ -38,6 +42,7 @@ from capitalguard.application.services.analyst_comparison_service import Analyst
 from capitalguard.infrastructure.db.repository import ChannelRepository, RecommendationRepository, UserRepository
 from capitalguard.infrastructure.db.models import UserType
 from capitalguard.config import settings
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 # ✅ IMPORT CLASSIC HANDLER
 from .management_handlers import portfolio_command_entry, my_trades_command_entry
@@ -237,7 +242,7 @@ async def _start_linked_scalar_monitor(update, context, db_session, token, accou
         await update.effective_message.reply_text(_SCALAR_TRACK_UNAVAILABLE)
         return
     if match is None:
-        reply = "❌ Invalid link."
+        reply = "❌ رابط غير صالح. افتح رابط المتابعة من المنشور الأصلي."
     else:
         identifier = int(match.group(2))
         grant = await authorize_scalar_source(db_session, context.bot, actor_telegram_id=actor_id,
@@ -250,19 +255,25 @@ async def _start_linked_scalar_monitor(update, context, db_session, token, accou
             rid = grant.source.recommendation_id
             result = await trade.create_trade_from_recommendation(str(actor_id), rid, db_session=db_session, scalar_source_grant=grant)
             if result.get("success"):
-                source_ref = result.get("source_public_ref") or f"REC-{result.get('source_recommendation_id', rid)}"
-                source_label = result.get("source_analyst_code") or "Analyst Signal"
-                channel_label = result.get("channel_code") or "Channel not resolved"
-                status_label = result.get("status") or "WATCHLIST"
+                source_ref = display_ref_or_unavailable(result.get("source_public_ref"))
+                source_label = qualified_owner_code(result.get("source_analyst_code"), "AN") or "إشارة محلل"
+                channel_label = qualified_owner_code(result.get("channel_code"), "CH") or "القناة غير متاحة"
+                trade_ref = display_ref_or_unavailable(
+                    qualified_display_ref(result.get("display_ref"))
+                    or qualified_display_ref(result.get("public_ref"))
+                )
                 reply = (
-                    "✅ <b>Tracking Started</b>\n"
-                    f"📡 <b>Source:</b> {_h(source_label)} · {_h(channel_label)}\n"
-                    f"🆔 <b>UserTrade:</b> <code>{_h(result.get('display_ref') or result.get('public_ref'))}</code>\n"
-                    f"🔗 <b>Recommendation:</b> <code>{_h(source_ref)}</code>\n"
-                    f"📌 <b>Asset:</b> #{_h(result['asset'])} · <b>Status:</b> {_h(status_label)}"
+                    "✅ <b>بدأت المتابعة</b>\n"
+                    f"📡 <b>المصدر:</b> {_h(source_label)} · {_h(channel_label)}\n"
+                    f"🆔 <b>مرجع الصفقة:</b> <code>{_h(trade_ref)}</code>\n"
+                    f"🔗 <b>مرجع التوصية المصدر:</b> <code>{_h(source_ref)}</code>\n"
+                    f"📌 <b>الأصل:</b> #{_h(result['asset'])} · <b>الحالة:</b> {_h(arabic_status_label(result.get('status') or 'WATCHLIST'))}"
                 )
             else:
-                reply = f"⚠️ {_h(result.get('error') or _SCALAR_TRACK_UNAVAILABLE)}"
+                error = str(result.get("error") or "")
+                # No backslash inside an f-string expression: Python 3.11.
+                error_text = error if any(0x0600 <= ord(ch) <= 0x06FF for ch in error) else _SCALAR_TRACK_UNAVAILABLE
+                reply = _h(error_text) if error_text.startswith("⚠️") else f"⚠️ {_h(error_text)}"
     await _reply_with_menu(update, context, reply, account=account,
                            baseline_markup=get_main_menu_keyboard(account.user_type == UserType.ANALYST))
 
@@ -803,6 +814,18 @@ async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sess
         await _events_reply(update.message, "⚠️ لم أجد سجلاً بهذا المعرّف ضمن سجلاتك. استخدم المعرّف كما يظهر في البطاقة (مثل <code>R-000013</code> أو <code>REC-...</code>) أو الرقم.")
         return
     audit_service = get_service(context, "audit_service", AuditService)
+    # Display only: the stored qualified public ref, never the row id.
+    from capitalguard.infrastructure.db.models import Recommendation, UserTrade
+    _ref_model = Recommendation if db_user.user_type == UserType.ANALYST else UserTrade
+    try:
+        _stored_ref = db_session.query(_ref_model.public_ref).filter(_ref_model.id == record_id).scalar()
+    except Exception:
+        _stored_ref = None
+        try:
+            db_session.rollback()  # read-only command: never leave an aborted txn for the audit read
+        except Exception as _exc:
+            _log_swallowed(log, "commands:events_ref_rollback", _exc, level=logging.DEBUG)
+    record_ref = display_ref_or_unavailable(_stored_ref)
     try:
         basis_flags = None
         if db_user.user_type == UserType.ANALYST:
@@ -817,10 +840,10 @@ async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sess
                 )
             else:
                 events = audit_service.get_recommendation_events_for_user(record_id, str(db_user.telegram_user_id), session=db_session)
-            title = f"📜 Recommendation #{record_id} Events"
+            title = f"📜 سجل أحداث التوصية · {_h(record_ref)}"
         else:
             events = audit_service.get_user_trade_events_for_user(record_id, str(db_user.telegram_user_id), session=db_session)
-            title = f"📜 UserTrade #{record_id} Events"
+            title = f"📜 سجل أحداث الصفقة · {_h(record_ref)}"
         basis_line = _basis_flags_line(basis_flags) if basis_flags else None
         if not events:
             await _events_reply(update.message, f"{title}\nلا توجد أحداث مسجلة بعد." + (f"\n{basis_line}" if basis_line else ""), result=True)
@@ -829,7 +852,7 @@ async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sess
         if basis_line:
             lines.append(basis_line)
         for event in events:
-            mode = (event.get("data") or {}).get("mode") or "SYSTEM"
+            mode = arabic_mode_label((event.get("data") or {}).get("mode") or "SYSTEM")
             clock = _h(event['timestamp'])
             if event.get('timestamp_basis') == 'PERSISTENCE':
                 crossing = event.get('venue_crossing') or {}
@@ -839,11 +862,11 @@ async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sess
                     clock = f"وقت المكان {_h(crossing['observed_at_utc'])}{replay} · وقت الحفظ {recorded}"
                 else:
                     clock = f"وقت العبور غير مثبت · وقت الحفظ {recorded}"
-            lines.append(f"• <b>{_h(event['type'])}</b> · {_h(mode)} · {clock}")
+            lines.append(f"• <b>{_h(arabic_event_label(event['type']))}</b> · {_h(mode)} · {clock}")
         # Cut on whole lines: slicing the joined string can split a tag or entity and Telegram rejects it.
         # Telegram bounds message text in UTF-16 code units (non-BMP emoji count 2), so measure that,
         # never code points; leave room for the truncation marker.
-        marker = "\n… (truncated)"
+        marker = "\n… (القائمة مقتطعة)"
         budget = 4000 - _utf16_len(marker)
         # lines[0] is the static title. An event that does not fit (even one huge event) is omitted whole;
         # later shorter events may still fit. Any omission is announced by the marker.

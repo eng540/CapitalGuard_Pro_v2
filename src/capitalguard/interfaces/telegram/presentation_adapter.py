@@ -15,6 +15,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
+from capitalguard.application.display_presentation import display_ref_or_unavailable
 from ..formatting.arabic_user_copy import REPLAY_COVERAGE, replay_coverage_label, replay_event_label
 from .financial_timeline import format_financial_replay_result
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
@@ -969,9 +970,8 @@ def build_batch_summary(
         lines.append(f"الفترة: {_text(period)}")
     review_state = _value(summary, "review_state", None)
     if review_state and contract:
-        batch_id = _value(summary, "review_batch_id", None)
-        if batch_id is not None:
-            lines.append(f"معرّف الدفعة: <code>{_text(batch_id)}</code>")
+        batch_ref = _value(summary, "review_batch_ref", _value(summary, "review_batch_id", None))
+        lines.append(f"مرجع الدفعة: <code>{_text(display_ref_or_unavailable(batch_ref))}</code>")
         if review_state == "DRY_RUN":
             lines.append("معاينة تاريخية فقط. لم تُعتمد الدفعة ولم تُدخل أدلة ولم تُنشأ توصية حية.")
         elif review_state == "STAGING":

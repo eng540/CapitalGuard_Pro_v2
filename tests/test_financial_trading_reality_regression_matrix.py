@@ -26,12 +26,14 @@ def test_c01_market_observation_does_not_render_filled():
         side="LONG",
     )
     text = _build_status_dashboard(rec, is_initial_publish=True)
-    assert "ACTIVE" in text
-    assert "PRICE OBSERVED" in text
+    assert "مفعّلة" in text and "ACTIVE" not in text
+    assert "رُصد السعر" in text and "PRICE OBSERVED" not in text
     assert "Filled" not in text
     assert "FILLED" not in text
     assert "Executed" not in text
     assert "EXECUTED" not in text
+    assert "مُنفّذة" not in text and "نُفّذت" not in text and "تم التنفيذ" not in text
+    assert "ممتلئة" not in text and "اكتملت التعبئة" not in text
 
 
 def test_c07_replay_event_recording_does_not_refresh_ranking_by_default():

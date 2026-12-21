@@ -57,11 +57,14 @@ def test_analyst_full_scope_csv_retains_all_statuses_denominator_and_true_zero(d
     content = list(csv.reader(io.StringIO(ledger_csv(result).decode('utf-8-sig'))))
     meta = {label: value for section, label, value, *_ in content[1:] if section == 'الملخص'}
     assert json.loads(meta['المقام']) == 1 and json.loads(meta['المنهج']) == 'summary_c_v1'
-    records = {r[3]: r for r in content if r[0] == 'السجل'}
-    assert len(records) == 109 and {r[7] for r in records.values()} == {'PENDING','ACTIVE','CANCELLED','CLOSED'}
-    assert Decimal(records[f'legacy-{measured.id}'][12]) == 0
-    assert records[f'legacy-{missing.id}'][10] == records[f'legacy-{missing.id}'][12] == ''
-    assert records[f'legacy-{missing.id}'][14] == 'NO_RESULT'
+    records = [r for r in content if r[0] == 'السجل']
+    assert len(records) == 109 and {r[7] for r in records} == {'PENDING','ACTIVE','CANCELLED','CLOSED'}
+    assert all(r[3] == '' for r in records)  # no stored ref -> explicit absence, never legacy-<id>
+    assert 'legacy-' not in str(content)
+    measured_rows = [r for r in records if r[12] != '']
+    assert len(measured_rows) == 1 and Decimal(measured_rows[0][12]) == 0
+    missing_rows = [r for r in records if r[14] == 'NO_RESULT']
+    assert len(missing_rows) == 1 and missing_rows[0][10] == missing_rows[0][12] == ''
     assert 'OTHER_SCOPE' not in str(content)
 
 

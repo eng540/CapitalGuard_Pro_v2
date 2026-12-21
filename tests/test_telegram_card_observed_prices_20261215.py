@@ -16,8 +16,8 @@ async def test_no_fresh_quote_does_not_display_the_entry_as_live(monkeypatch):
     monkeypatch.setattr(ui, 'get_live_price', read)
     card = await ui.build_trade_card_text(_rec(market='Spot', live_price=None), 'Bot', raise_on_error=True)
     read.assert_not_awaited()
-    assert 'Price: ⚪ غير متاح' in card and '0.00%' not in card
-    assert 'Entry: <code>100.000</code>' in card
+    assert 'السعر المرصود: ⚪ غير متاح' in card and '0.00%' not in card
+    assert 'سعر الدخول: <code>100.000</code>' in card
 
 
 @pytest.mark.asyncio
@@ -27,8 +27,8 @@ async def test_closed_without_proved_exit_never_formats_zero_as_price(monkeypatc
     for missing in (None, Decimal(0)):
         rec = _rec(status='CLOSED', exit_price=missing, events=[], live_price=None)
         card = await ui.build_trade_card_text(rec, 'Bot', raise_on_error=True)
-        assert 'TRADE CLOSED' in card and 'CANCELLED BEFORE ACTIVATION' not in card
-        assert 'Exit: ⚪ غير متاح' in card and '0.00000' not in card
+        assert 'أُغلقت' in card and 'أُلغيت قبل التفعيل' not in card
+        assert 'سعر الخروج: ⚪ غير متاح' in card and '0.00000' not in card
     read.assert_not_awaited()
 
 
@@ -41,9 +41,9 @@ async def test_real_prices_and_confirmed_cancellation_keep_their_own_labels(monk
     exit_found = await ui.build_trade_card_text(_rec(status='CLOSED', exit_price=Decimal('92')), 'Bot')
     cancelled = await ui.build_trade_card_text(_rec(status='CLOSED', exit_price=None,
                     events=[SimpleNamespace(event_type='PENDING_CANCELLED')]), 'Bot')
-    assert 'Price: <code>92.000</code>' in priced and 'LIVE' in priced
-    assert 'Exit: <code>92.000</code>' in exit_found
-    assert 'CANCELLED BEFORE ACTIVATION' in cancelled and 'Exit:' not in cancelled
+    assert 'السعر المرصود: <code>92.000</code>' in priced and 'حية' in priced
+    assert 'سعر الخروج: <code>92.000</code>' in exit_found
+    assert 'أُلغيت قبل التفعيل' in cancelled and 'سعر الخروج:' not in cancelled
     read.assert_not_awaited()
 
 
@@ -52,7 +52,7 @@ def test_event_clock_names_the_time_standard_without_guessing_naive_times():
                             tzinfo=timezone(timedelta(hours=3))))
     assert '08:15 UTC' in ui._build_clean_timeline(_rec(events=[event]))
     event.event_timestamp = event.event_timestamp.replace(tzinfo=None)
-    assert '11:15 (zone unavailable)' in ui._build_clean_timeline(_rec(events=[event]))
+    assert '11:15 (المنطقة الزمنية غير متاحة)' in ui._build_clean_timeline(_rec(events=[event]))
 
 
 @pytest.mark.asyncio
@@ -63,7 +63,7 @@ async def test_untagged_prefill_and_unknown_market_cannot_supply_a_live_quote(mo
     read.assert_not_awaited()
     unknown = await ui.build_trade_card_text(_rec(market='UNPROVEN', live_price=999), 'Bot')
     assert read.await_count == 0
-    assert all('Price: ⚪ غير متاح' in card and '999' not in card for card in (known, unknown))
+    assert all('السعر المرصود: ⚪ غير متاح' in card and '999' not in card for card in (known, unknown))
 
 
 def test_mapping_targets_show_persisted_prices_and_string_percent_without_inventing_missing_share():
@@ -84,8 +84,8 @@ async def test_invalid_quote_is_unavailable_without_io(monkeypatch, market, sour
     quote = ui.CardObservedQuote('BTCUSDT', 'Spot', source, Decimal('88'),
                                  datetime.now(timezone.utc) - timedelta(seconds=seconds))
     rec = _rec(market=market)
-    assert 'Price: ⚪ غير متاح' in await ui.build_trade_card_text(rec, 'Bot', observed_quote=quote)
-    assert 'PRICE OBSERVED' not in await ui.build_trade_card_text(rec, 'Bot', is_initial_publish=True, observed_quote=quote)
+    assert 'السعر المرصود: ⚪ غير متاح' in await ui.build_trade_card_text(rec, 'Bot', observed_quote=quote)
+    assert 'رُصد السعر' not in await ui.build_trade_card_text(rec, 'Bot', is_initial_publish=True, observed_quote=quote)
     read.assert_not_awaited()
 
 
@@ -121,7 +121,7 @@ async def test_live_client_to_real_notifier_paths_are_venue_isolated_and_do_not_
     spot, futures = _rec(market='Spot'), _rec(market='Futures')
     stamp = int(datetime.now(timezone.utc).timestamp() * 1000)
     assert await notifier.edit_recommendation_card_by_ids(-301, 42, spot)
-    assert 'Price: ⚪ غير متاح' in notifier._edit_text.await_args.args[2]  # no streamer in this process
+    assert 'السعر المرصود: ⚪ غير متاح' in notifier._edit_text.await_args.args[2]  # no streamer in this process
     alert.streamer = streamer
     native_tick = dict(symbol='BTCUSDT', price='92', venue_ts=stamp, replay=False)
     await streamer.client._emit(dict(native_tick, price='97'))
@@ -133,21 +133,21 @@ async def test_live_client_to_real_notifier_paths_are_venue_isolated_and_do_not_
     await streamer.spot_client._emit(dict(native_tick, price='99', venue_ts=stamp-1))
     await streamer.spot_client._emit(dict(native_tick, price='87', symbol='ETHUSDT'))
     assert await notifier.post_to_channel(-301, spot) == (-301, 42)
-    assert 'PRICE OBSERVED' in notifier._send_text.await_args.args[1]
+    assert 'السعر المرصود: <code>92.000</code>' in notifier._send_text.await_args.args[1]
     assert await notifier.edit_recommendation_card_by_ids(-301, 42, spot)
-    assert 'Price: <code>92.000</code>' in notifier._edit_text.await_args.args[2]
+    assert 'السعر المرصود: <code>92.000</code>' in notifier._edit_text.await_args.args[2]
     assert await notifier.edit_recommendation_card_by_ids(-301, 42, futures)
-    assert 'Price: <code>97.000</code>' in notifier._edit_text.await_args.args[2]
+    assert 'السعر المرصود: <code>97.000</code>' in notifier._edit_text.await_args.args[2]
     assert await notifier.edit_recommendation_card_by_ids(-301, 42, _rec(market=None))
-    assert 'Price: ⚪ غير متاح' in notifier._edit_text.await_args.args[2]
+    assert 'السعر المرصود: ⚪ غير متاح' in notifier._edit_text.await_args.args[2]
     await streamer.spot_client._emit({'control': 'resync_start', 'symbol': 'BTCUSDT'})
     await streamer.spot_client._emit(dict(native_tick, replay=True))
     assert await notifier.post_to_channel(-301, spot) == (-301, 42)
-    assert 'PRICE OBSERVED' not in notifier._send_text.await_args.args[1]
+    assert 'السعر المرصود' not in notifier._send_text.await_args.args[1]
     assert await notifier.edit_recommendation_card_by_ids(-301, 42, spot)
-    assert 'Price: ⚪ غير متاح' in notifier._edit_text.await_args.args[2]
+    assert 'السعر المرصود: ⚪ غير متاح' in notifier._edit_text.await_args.args[2]
     assert await notifier.edit_recommendation_card_by_ids(-301, 42, futures)
-    assert 'Price: <code>97.000</code>' in notifier._edit_text.await_args.args[2]
+    assert 'السعر المرصود: <code>97.000</code>' in notifier._edit_text.await_args.args[2]
     assert streamer.price_queue.qsize() == 10  # display observer did not suppress routing
     provider.assert_not_awaited()
 
@@ -173,14 +173,14 @@ async def test_live_card_names_the_observation_time_of_its_price():
     observed_at = datetime.now(timezone.utc) - timedelta(seconds=3)
     quote = ui.CardObservedQuote('BTCUSDT', 'Futures', 'BINANCE_WS', Decimal('101'), observed_at)
     card = await ui.build_trade_card_text(_rec(market='Futures', live_price=None), 'Bot', observed_quote=quote)
-    assert 'Price: <code>101.000</code>' in card
-    assert f"observed {observed_at.strftime('%H:%M:%S UTC')}" in card
+    assert 'السعر المرصود: <code>101.000</code>' in card
+    assert f"رُصد {observed_at.strftime('%H:%M:%S UTC')}" in card
 
 
 @pytest.mark.asyncio
 async def test_card_without_a_valid_quote_shows_unavailable_without_a_fabricated_time():
     card = await ui.build_trade_card_text(_rec(market='Futures', live_price=None), 'Bot', observed_quote=None)
-    assert 'Price: ⚪ غير متاح' in card and 'observed' not in card
+    assert 'السعر المرصود: ⚪ غير متاح' in card and 'رُصد' not in card
 
 
 def test_plan_dashboard_names_the_observation_time_and_never_guesses_a_naive_one():
@@ -197,8 +197,8 @@ async def test_invalidated_pending_rec_is_not_shown_as_a_closed_trade():
     invalidated = _rec(status='CLOSED', exit_price=None,
                        events=[SimpleNamespace(event_type='INVALIDATED')])
     card = await ui.build_trade_card_text(invalidated, 'Bot')
-    assert 'CANCELLED BEFORE ACTIVATION' in card
-    assert 'TRADE CLOSED' not in card and 'Exit:' not in card and 'غير متاح' not in card
+    assert 'أُلغيت قبل التفعيل' in card
+    assert 'أُغلقت' not in card and 'سعر الخروج:' not in card and 'النتيجة:' not in card
 
 
 def test_plan_dashboard_marks_invalidation_as_cancelled_before_activation():
@@ -212,7 +212,7 @@ def test_plan_dashboard_marks_invalidation_as_cancelled_before_activation():
 async def test_pending_cancelled_keeps_its_existing_label():
     cancelled = await ui.build_trade_card_text(_rec(status='CLOSED', exit_price=None,
                     events=[SimpleNamespace(event_type='PENDING_CANCELLED')]), 'Bot')
-    assert 'CANCELLED BEFORE ACTIVATION' in cancelled and 'Exit:' not in cancelled
+    assert 'أُلغيت قبل التفعيل' in cancelled and 'سعر الخروج:' not in cancelled
 
 
 @pytest.mark.asyncio
@@ -222,8 +222,8 @@ async def test_invalidated_but_finally_closed_trade_keeps_its_result():
         SimpleNamespace(event_type='FINAL_CLOSE', event_data={'price': 92.0, 'reason': 'SL_HIT', 'mode': 'LEGACY'}),
     ])
     card = await ui.build_trade_card_text(closed, 'Bot')
-    assert 'TRADE CLOSED' in card and 'CANCELLED BEFORE ACTIVATION' not in card
-    assert 'Exit: <code>92.000</code>' in card
+    assert 'أُغلقت' in card and 'أُلغيت قبل التفعيل' not in card
+    assert 'سعر الخروج: <code>92.000</code>' in card
 
 
 def test_invalidation_with_activation_or_exit_price_is_never_mislabeled():

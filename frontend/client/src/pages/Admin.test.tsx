@@ -18,7 +18,7 @@ const stableQuery = { isLoading: false, isError: false, isSuccess: true, data: {
 
 vi.mock("@/components/AnalystAssignment", () => ({ default: () => null }));
 vi.mock("@/components/DashboardLayout", () => ({ default: ({ children }: { children: React.ReactNode }) => <main>{children}</main> }));
-vi.mock("@/components/finance-ui", () => ({ KpiCard: ({ label, value, change }: { label: string; value: string; change?: string }) => <div><span>{label}: {value}</span>{change ? <small>{change}</small> : null}</div>, PreviewNotice: () => <div>Preview</div>, SectionTitle: ({ title, action }: { title: string; action?: React.ReactNode }) => <div><h2>{title}</h2>{action}</div>, StatusPill: ({ value }: { value: string }) => <span>{value}</span> }));
+vi.mock("@/components/finance-ui", async () => ({ KpiCard: ({ label, value, change }: { label: string; value: string; change?: string }) => <div><span>{label}: {value}</span>{change ? <small>{change}</small> : null}</div>, PreviewNotice: () => <div>Preview</div>, SectionTitle: ({ title, action }: { title: string; action?: React.ReactNode }) => <div><h2>{title}</h2>{action}</div>, StatusPill: ({ value }: { value: string }) => <span>{value}</span>, qualifiedDisplayRef: (await vi.importActual<typeof import("@/lib/qualified-display-ref")>("@/lib/qualified-display-ref")).qualifiedDisplayRef }));
 vi.mock("@/components/ui/button", () => ({ buttonVariants: () => "", Button: ({ children, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement>) => <button {...props}>{children}</button> }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn() } }));
 vi.mock("@/lib/trpc", () => ({ trpc: { capitalguard: { historicalIntakeDetail: { useQuery: () => inspectorDetail }, historicalIntakeReport: { useQuery: () => inspectorReport }, retryHistoricalReplay: { useMutation: () => noopMutation }, admin: { ownerControls: { useQuery: () => ownerControlsState }, setOwnerControl: { useMutation: () => noopMutation }, overview: { useQuery: () => overviewState }, historicalReviewBatches: { useQuery: () => batchesState }, operationsFeed: { useQuery: () => operationsState }, r5Readiness: { useQuery: () => stableQuery }, historicalTrustQuality: { useQuery: () => qualityState }, historicalTrustReadiness: { useQuery: () => readinessState }, previewHistoricalBatchReview: { useQuery: (input: {batchId: number; page: number}, options: {enabled: boolean}) => previewRead(input, options) }, reviewHistoricalBatch: { useMutation: () => noopMutation }, ingestHistoricalEvidence: { useMutation: () => noopMutation }, replayReviewedBatchFromBinance: { useMutation: () => ({ isPending: false, mutate: replayMutation }) } } } } }));
@@ -112,7 +112,9 @@ describe("Admin R4.1 Core read model", () => {
       summary:{critical:1,warning:0,total:1}}, refetch};
     rerender(<Admin />);
     expect(feed.getByText("حرج: 1")).toBeTruthy();
-    expect(feed.getByText("Core · LAB_ALERT")).toBeTruthy();
+    expect(feed.getByText(/حدث تشغيلي · رمز الإثبات:/)).toBeTruthy();
+    expect(feed.getByText("حرج")).toBeTruthy();
+    expect(feed.queryByText(/CRITICAL/)).toBeNull();
     expect(noopMutation.mutate).not.toHaveBeenCalled();
     expect(replayMutation).not.toHaveBeenCalled();
   });

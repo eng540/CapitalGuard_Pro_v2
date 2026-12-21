@@ -23,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import exists, func, select, text, tuple_
 from sqlalchemy.orm import selectinload
 
+from capitalguard.application.display_presentation import qualified_display_ref
 from capitalguard.domain.scalar_crossing import scalar_event_clock
 from capitalguard.config import get_r5_observation_status, settings
 from capitalguard.interfaces.api.workspace_worker import (
@@ -486,6 +487,16 @@ def verify_telegram_session(payload: TelegramSessionVerification, request: Reque
         return {"ok": True, "telegram_id": telegram_id, "role": _workspace_role(user, telegram_id)}
 
 
+def _qualified_ref(value: Any) -> str | None:
+    """A stored qualified reference, or explicit absence (null).
+
+    The one Arabic presenter decides: a manufactured stored value such as
+    ``REC-42``/``legacy-42``/``#42`` is not a reference and becomes ``None``,
+    never a weaker strip-only pass-through.
+    """
+    return qualified_display_ref(value)
+
+
 def _serialize_live_position(entity: Any, live_price: float | None) -> dict[str, Any]:
     asset = getattr(getattr(entity, "asset", None), "value", getattr(entity, "asset", ""))
     side = getattr(getattr(entity, "side", None), "value", getattr(entity, "side", ""))
@@ -502,8 +513,11 @@ def _serialize_live_position(entity: Any, live_price: float | None) -> dict[str,
             or (side == "SHORT" and live_price is not None and live_price <= float(target_price)),
         })
     created_at = getattr(entity, "created_at", None)
+    public_ref = _qualified_ref(getattr(entity, "public_ref", None))
     return {
         "id": int(getattr(entity, "id")),
+        "public_ref": public_ref,
+        "display_ref": public_ref,
         "asset": str(asset),
         "side": str(side),
         "market": str(getattr(entity, "market", "Futures")),
@@ -528,7 +542,7 @@ def _serialize_live_position(entity: Any, live_price: float | None) -> dict[str,
 def _serialize_trade_read_model(trade: UserTrade) -> dict[str, Any]:
     events = sorted(getattr(trade, "events", []) or [], key=lambda item: (item.event_timestamp, item.id), reverse=True)[:8]
     source = getattr(trade, "source_recommendation", None)
-    public_ref = trade.public_ref or f"TR-{trade.id}"
+    public_ref = _qualified_ref(trade.public_ref)
     return {
         # `id` remains only as a temporary compatibility field for the existing
         # read-only Web client. New clients must use public_ref/display_ref.
@@ -547,7 +561,7 @@ def _serialize_trade_read_model(trade: UserTrade) -> dict[str, Any]:
         "source_type": trade.source_type,
         "source": {
             "entity_type": "RECOMMENDATION",
-            "public_ref": getattr(source, "public_ref", None),
+            "public_ref": _qualified_ref(getattr(source, "public_ref", None)),
             "analyst_id": getattr(source, "analyst_id", None),
         } if source else None,
         "created_at": trade.created_at.isoformat() if trade.created_at else None,
@@ -2075,14 +2089,26 @@ def get_operations_feed(actor_telegram_id: int, request: Request):
             deliveries = session.execute(select(PublicationDelivery).order_by(PublicationDelivery.updated_at.desc()).limit(50)).scalars().all()
             lifecycle_events = session.execute(select(RecommendationEvent).order_by(RecommendationEvent.event_timestamp.desc()).limit(50)).scalars().all()
             commands = session.execute(select(WebCommandAudit).order_by(WebCommandAudit.created_at.desc()).limit(50)).scalars().all()
+            rec_ids = {row.recommendation_id for row in (*deliveries, *lifecycle_events) if row.recommendation_id}
+            rec_ids |= {row.target_id for row in commands if row.target_type == "RECOMMENDATION" and row.target_id}
+            batch_ids = {row.target_id for row in commands if row.target_type == "HISTORICAL_IMPORT_BATCH" and row.target_id}
+            trade_ids = {row.target_id for row in commands if row.target_type == "USER_TRADE" and row.target_id}
+            rec_refs = dict(session.execute(select(Recommendation.id, Recommendation.public_ref).where(Recommendation.id.in_(rec_ids))).all()) if rec_ids else {}
+            batch_refs = dict(session.execute(select(HistoricalImportBatch.id, HistoricalImportBatch.batch_ref).where(HistoricalImportBatch.id.in_(batch_ids))).all()) if batch_ids else {}
+            trade_refs = dict(session.execute(select(UserTrade.id, UserTrade.public_ref).where(UserTrade.id.in_(trade_ids))).all()) if trade_ids else {}
+
+            def command_ref(row: WebCommandAudit) -> str | None:
+                refs = {"RECOMMENDATION": rec_refs, "HISTORICAL_IMPORT_BATCH": batch_refs, "USER_TRADE": trade_refs}.get(row.target_type, {})
+                return _qualified_ref(refs.get(row.target_id))
+
             events = []
             for delivery in deliveries:
                 severity = "critical" if delivery.status == "FAILED" else "warning" if delivery.status == "RETRY" else "info"
-                events.append({"id": f"delivery:{delivery.id}", "category": "PUBLICATION", "code": f"{delivery.operation}:{delivery.status}", "severity": severity, "record_ref": f"REC-{delivery.recommendation_id}", "occurred_at": (delivery.updated_at or delivery.created_at).isoformat()})
+                events.append({"id": f"delivery:{delivery.id}", "category": "PUBLICATION", "code": f"{delivery.operation}:{delivery.status}", "severity": severity, "record_ref": _qualified_ref(rec_refs.get(delivery.recommendation_id)), "occurred_at": (delivery.updated_at or delivery.created_at).isoformat()})
             for event in lifecycle_events:
-                events.append({"id": f"recommendation:{event.id}", "category": "LIFECYCLE", "code": event.event_type, "severity": "info", "record_ref": f"REC-{event.recommendation_id}", "occurred_at": event.event_timestamp.isoformat()})
+                events.append({"id": f"recommendation:{event.id}", "category": "LIFECYCLE", "code": event.event_type, "severity": "info", "record_ref": _qualified_ref(rec_refs.get(event.recommendation_id)), "occurred_at": event.event_timestamp.isoformat()})
             for command_audit in commands:
-                events.append({"id": f"command:{command_audit.id}", "category": "AUDIT", "code": command_audit.command_type, "severity": "info", "record_ref": f"BATCH-{command_audit.target_id}", "occurred_at": command_audit.created_at.isoformat()})
+                events.append({"id": f"command:{command_audit.id}", "category": "AUDIT", "code": command_audit.command_type, "severity": "info", "record_ref": command_ref(command_audit), "occurred_at": command_audit.created_at.isoformat()})
             events.sort(key=lambda event: event["occurred_at"], reverse=True)
             trimmed = events[:100]
             return {"ok": True, "events": trimmed, "summary": {"critical": sum(event["severity"] == "critical" for event in trimmed), "warning": sum(event["severity"] == "warning" for event in trimmed), "total": len(trimmed)}}

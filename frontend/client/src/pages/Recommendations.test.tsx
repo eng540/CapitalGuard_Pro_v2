@@ -17,9 +17,10 @@ const detailRead = vi.fn((input: {publicRef: string}, options: {enabled: boolean
 const marketRead = vi.fn((_input: unknown, _options: {enabled: boolean}) => ({isLoading:false}));
 
 vi.mock("@/components/DashboardLayout", () => ({ default: ({ children }: { children: React.ReactNode }) => <main>{children}</main> }));
-vi.mock("@/components/finance-ui", () => ({
+vi.mock("@/components/finance-ui", async () => ({
   SectionTitle: ({ title, action }: { title: string; action?: React.ReactNode }) => <header><h2>{title}</h2>{action}</header>,
   StatusPill: ({ value }: { value: string }) => <span>{value}</span>,
+  qualifiedDisplayRef: (await vi.importActual<typeof import("@/lib/qualified-display-ref")>("@/lib/qualified-display-ref")).qualifiedDisplayRef,
 }));
 vi.mock("@/lib/trpc", () => ({
   trpc: {
@@ -83,6 +84,16 @@ describe("UserTrade close surface", () => {
     Object.defineProperty(globalThis, "crypto", { configurable: true, value: { randomUUID: () => "close-command-key-0001" } });
     recommendationState = { isLoading: false, isError: false, data: { as_of: "2026-08-22T12:00:00Z", items: [activeItem] }, refetch: vi.fn() };
     detailState = { isLoading: false, isError: false, data: { as_of: "2026-08-22T12:00:00Z", schema_version: "2026-08-22.1", item: activeItem }, refetch: vi.fn() };
+  });
+
+  it("shows explicit absence and no analysis action when the stored ref is missing", () => {
+    recommendationState = { isLoading: false, isError: false, refetch: vi.fn(),
+      data: { as_of: "2026-08-22T12:00:00Z", items: [{...activeItem, id: 42, public_ref: null, display_ref: null}] } };
+    render(<Recommendations/>);
+    expect(screen.getByText(/المرجع:/).textContent).toContain("غير متاح");
+    expect(screen.getByText(/فتح التحليل غير متاح دون مرجع مؤهل/)).toBeTruthy();
+    expect(screen.queryByRole("button", {name: "فتح التحليل"})).toBeNull();
+    expect(document.body.textContent).not.toMatch(/TR-42|UT-42/);
   });
 
   it.each([

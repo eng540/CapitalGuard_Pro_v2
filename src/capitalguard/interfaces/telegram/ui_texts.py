@@ -20,6 +20,10 @@ from telegram.constants import ParseMode
 from telegram.error import BadRequest
 
 # --- Internal Imports ---
+from capitalguard.application.display_presentation import (
+    display_ref_or_unavailable, event_label_ar, mode_label_ar, qualified_display_ref,
+    qualified_owner_code, source_label_ar, status_label_ar,
+)
 from capitalguard.domain.scalar_crossing import scalar_event_clock
 from capitalguard.domain.entities import Recommendation, RecommendationStatus
 from capitalguard.domain.entry_plan import EntryPlan
@@ -148,24 +152,20 @@ def _legacy_recommendation_margin(events, entry, side, exit_price, stored, exits
 
 
 def _record_identity(rec: Any) -> tuple[str, str]:
-    """Return a source badge plus scoped and global identifiers when available."""
-    record_id = getattr(rec, "record_id", None) or getattr(rec, "id", 0)
-    public_ref = getattr(rec, "public_ref", None)
-    display_ref = getattr(rec, "display_ref", None)
+    """Arabic source badge plus qualified identity, or «المرجع غير متاح».
+
+    A manufactured reference (``REC-<id>``, ``#<id>``, …) is never shown: the
+    internal row id is a transport key, not a display reference."""
     source_type = str(getattr(rec, "source_type", "ANALYST_RECOMMENDATION") or "ANALYST_RECOMMENDATION")
-    if source_type == "DIRECT_INPUT":
-        label = "📝 <b>Trader Log</b>"
-        legacy = f"UserTrade #{record_id}"
-    elif source_type == "TRACKED_RECOMMENDATION":
-        label = "📡 <b>Tracked Signal</b>"
-        legacy = f"UserTrade #{record_id}"
-    else:
-        label = "🧠 <b>Analyst Recommendation</b>"
-        legacy = f"Recommendation #{record_id}"
-    identity = display_ref or legacy
-    if public_ref:
-        identity = f"{identity} · {public_ref}"
-    return label, f"🆔 <b>{_h(identity)}</b>"
+    icon = {"DIRECT_INPUT": "📝", "TRACKED_RECOMMENDATION": "📡"}.get(source_type, "🧠")
+    label = f"{icon} <b>{source_label_ar(source_type)}</b>"
+    refs = []
+    for value in (getattr(rec, "display_ref", None), getattr(rec, "public_ref", None)):
+        qualified = qualified_display_ref(value)
+        if qualified is not None and qualified not in refs:
+            refs.append(qualified)
+    identity = " · ".join(refs) if refs else display_ref_or_unavailable()
+    return label, f"🆔 <b>المرجع: {_h(identity)}</b>"
 
 def _get_target_icon(target_index: int, hit_targets: set, total_targets: int) -> str:
     if target_index in hit_targets: return "✅"
@@ -185,9 +185,9 @@ def _calculate_duration(rec: Recommendation) -> str:
         hours = diff.seconds // 3600
         minutes = (diff.seconds % 3600) // 60
         
-        if days > 0: return f"({days}d {hours}h)"
-        if hours > 0: return f"({hours}h {minutes}m)"
-        return f"({minutes}m)"
+        if days > 0: return f"({days} يوم {hours} ساعة)"
+        if hours > 0: return f"({hours} ساعة {minutes} دقيقة)"
+        return f"({minutes} دقيقة)"
     except: return ""
 
 # --- CORE: Live Price Integration ---
@@ -226,7 +226,7 @@ def _live_price_observed_stamp(rec, *, arabic: bool = False) -> str:
     if not isinstance(observed_at, datetime) or observed_at.utcoffset() is None:
         return ''
     stamp = observed_at.astimezone(timezone.utc).strftime('%H:%M:%S UTC')
-    return f' · رُصد {stamp}' if arabic else f' · observed {stamp}'
+    return f' · رُصد {stamp}'
 
 
 # --- CORE: Real PnL Calculator ---
@@ -330,13 +330,14 @@ def _build_header(rec: Recommendation, bot_username: str, *, channel_decision: b
         label = f'<b>#{_h(symbol)}</b>'
         if not _has_plan_terms(rec):
             label = f"<a href='{_h(link)}'>{label}</a>"
-        header_line = f"{side_icon} {label} • {_h(side)}{lev_str}"
+        direction = {'LONG': 'شراء LONG', 'SHORT': 'بيع SHORT'}.get(str(side).upper(), 'الاتجاه غير متاح')
+        header_line = f"{side_icon} {label} • {direction}{lev_str}"
         
         return header_line
     except Exception:
         if channel_decision:
             raise
-        return "📊 <b>SIGNAL</b>"
+        return "📊 <b>بطاقة التوصية</b>"
 
 def _has_plan_terms(rec: Recommendation) -> bool:
     return (getattr(rec, 'native_order_kind', None) == 'PLAN'
@@ -680,13 +681,14 @@ def _build_status_dashboard(rec: Recommendation, is_initial_publish: bool = Fals
         live_price = getattr(rec, "live_price", None)
         entry = _to_decimal(_get_attr(rec, 'entry', 0))
         status_str = str(status.value if hasattr(status, 'value') else status)
+        status_str = {'ACTIVATED': 'ACTIVE', 'PENDING_ACTIVATION': 'PENDING'}.get(status_str, status_str)
         
         if status_str == "PENDING":
-            txt = f"⏳ <b>PENDING</b>\nEntry: <code>{_format_price_clean(entry)}</code>"
+            txt = f"⏳ <b>بانتظار التفعيل</b>\nسعر الدخول: <code>{_format_price_clean(entry)}</code>"
             if live_price and live_price != float(entry):
                 dist = price_return_pct(entry, live_price, _get_attr(rec, 'side'), strict=True)
                 if dist is not None:
-                    txt += f" (Diff: {abs(float(dist)):.2f}%)"
+                    txt += f" (الفرق: {abs(float(dist)):.2f}%)"
             return txt
             
         if status_str == "CLOSED" and any(
@@ -694,7 +696,7 @@ def _build_status_dashboard(rec: Recommendation, is_initial_publish: bool = Fals
             return '⛔ <b>إغلاق إداري بسبب انقطاع تغذية Spot السابقة</b>\nليس نتيجة سوق. لا سعر خروج ولا عائد للإغلاق. غير محتسب في الفوز والخسارة وR.'
 
         if status_str == "CLOSED" and _terminated_before_entry(rec):
-            return "🚫 <b>CANCELLED BEFORE ACTIVATION</b>\nNo entry or result was recorded."
+            return "🚫 <b>أُلغيت قبل التفعيل</b>\nلا دخول ولا نتيجة مسجّلة."
 
         if status_str == "CLOSED":
             # PR B: the closed result comes from the single Core stored-result card model (A1 basis),
@@ -720,25 +722,30 @@ def _build_status_dashboard(rec: Recommendation, is_initial_publish: bool = Fals
             duration = _calculate_duration(rec)
             dur_str = f" | ⏱️ {duration}" if duration else ""
             if model["availability"] == "MEASURED":
-                result_line = f"Result: <b>{_format_pnl_display(float(Decimal(model['value'])))}</b> (عائد سعري · {model['basis_ar']}"
+                result_line = f"النتيجة: <b>{_format_pnl_display(float(Decimal(model['value'])))}</b> (عائد سعري · {model['basis_ar']}"
                 result_line += f" · {model['close_reason_ar']})" if model.get("close_reason_ar") else ")"
             else:
-                result_line = f"Result: ⚪ {model['availability_ar']}"
+                result_line = f"النتيجة: ⚪ {model['availability_ar']}"
                 if model.get("close_reason_ar"):
                     result_line += f" · {model['close_reason_ar']}"  # the documented reason shows even without a result
             return (
-                f"🏁 <b>TRADE CLOSED</b>\n"
+                f"🏁 <b>أُغلقت</b>\n"
                 f"{result_line}{dur_str}\n"
-                f"Exit: {exit_text}"
+                f"سعر الخروج: {exit_text}"
                 f"{_margin_return_line(rec)}"
             )
 
+        if status_str in ("CANCELLED", "CANCELED", "INVALIDATED", "REVERSED_BEFORE_ENTRY"):
+            return f"🚫 <b>{status_label_ar(status_str)}</b>\nلا دخول ولا نتيجة مسجّلة."
+        if status_str != "ACTIVE":
+            return f"⚪ <b>{status_label_ar(status_str)}</b>"
+
         if is_initial_publish:
-            return "⚡ <b>ACTIVE</b>" + ("\nPRICE OBSERVED" if live_price else "")
-        
+            return "⚡ <b>مفعّلة</b>" + ("\nرُصد السعر" if live_price else "")
+
         if not live_price:
             # no live price: the entry is not a current price, so no result is shown (never a 0.00% that looks real)
-            return "🚀 <b>LIVE</b>\nPrice: ⚪ غير متاح"
+            return "🚀 <b>حية</b>\nالسعر المرصود: ⚪ غير متاح"
         current_price = live_price
         stored_entry = effective_entry(rec)
         numeric_entry = getattr(stored_entry, 'value', stored_entry)
@@ -747,12 +754,12 @@ def _build_status_dashboard(rec: Recommendation, is_initial_publish: bool = Fals
         
         # ✅ FIX: Simplified Live View
         return (
-            f"🚀 <b>LIVE</b>\n"
-            f"Price: <code>{_format_price_clean(current_price)}</code> ({_format_pnl_display(pnl)})"
+            f"🚀 <b>حية</b>\n"
+            f"السعر المرصود: <code>{_format_price_clean(current_price)}</code> ({_format_pnl_display(pnl)})"
             f"{_live_price_observed_stamp(rec)}"
         )
     except Exception:
-        return "⚡ <b>ACTIVE</b>"
+        return "⚪ <b>الحالة غير متاحة</b>"
 
 def _build_strategy_block(rec: Recommendation) -> str:
     try:
@@ -773,8 +780,8 @@ def _build_strategy_block(rec: Recommendation) -> str:
         )
         entry_source = ' · يدوي' if manual_entry else ''
         return (
-            f"🚪 Entry: <code>{entry}</code>{entry_source}\n"
-            f"🛑 Stop : <code>{sl}</code> (Risk: -{risk_pct:.2f}%)"
+            f"🚪 سعر الدخول: <code>{entry}</code>{entry_source}\n"
+            f"🛑 وقف الخسارة Stop Loss: <code>{sl}</code> (المخاطرة: -{risk_pct:.2f}%)"
         )
     except Exception:
         return ""
@@ -816,7 +823,7 @@ def _build_targets_block(rec: Recommendation, *, planned: bool = False) -> str:
                 weight = f" · حصة <code>{_plan_decimal_text(close_pct)}%</code>" if 0 <= close_pct <= 100 else " · الحصة غير متاحة"
                 lines.append(f"{i}. {p_fmt}{weight}")
             else:
-                lines.append(f"{icon} TP{i}: {p_fmt}{tag}")
+                lines.append(f"{icon} الهدف {i} TP{i}: {p_fmt}{tag}")
             
         return "\n".join(lines)
     except Exception: return ""
@@ -826,7 +833,8 @@ def _channel_price(value) -> str:
     return f'<code>{_h(_format_price_clean(price))}</code>' if price is not None else 'غير متاح'
 
 
-def _channel_decision_lines(rec) -> list[str]:
+def _channel_decision_lines(rec, *, observed_quote: CardObservedQuote | None = None,
+                            show_observed_price: bool = False) -> list[str]:
     status = _get_attr(rec, 'status')
     status = getattr(status, 'value', status)
     if status == 'CLOSED' and _terminated_before_entry(rec):
@@ -834,8 +842,28 @@ def _channel_decision_lines(rec) -> list[str]:
     elif status == 'CLOSED' and any(_get_attr(e, 'event_type') == 'ADMINISTRATIVE_CLOSE' for e in rec.events or ()):
         state = 'إغلاق إداري دون نتيجة سوق'
     else:
-        state = {'PENDING': 'بانتظار التفعيل', 'ACTIVE': 'توصية مفعّلة', 'CLOSED': 'توصية مغلقة'}.get(status, 'الحالة غير متاحة')
-    lines = [_build_header(rec, '', channel_decision=True), f'<b>{state}</b>']
+        state = status_label_ar(status)
+    # Same Arabic decision template whether or not an analysis link exists;
+    # absence of the link changes the buttons only.  Identity is a qualified
+    # reference or explicitly unavailable, never a manufactured row id.
+    identity = display_ref_or_unavailable(getattr(rec, 'display_ref', None), getattr(rec, 'public_ref', None))
+    identity_line = (f'المرجع: <code>{_h(identity)}</code>' if qualified_display_ref(identity)
+                     else 'المرجع غير متاح')
+    lines = [_build_header(rec, '', channel_decision=True), f'<b>{state}</b>', identity_line]
+    if status != 'CLOSED' and (observed_quote is not None or show_observed_price):
+        quote = _available_card_quote(rec, _get_attr(rec.asset, 'value', ''), observed_quote)
+        if quote is not None:
+            utc = quote.observed_at.astimezone(timezone.utc).strftime('%H:%M:%S UTC')
+            price_line = f'السعر المرصود: {_channel_price(quote.price)} · رُصد <code>{utc}</code>'
+            if status == 'ACTIVE' and not _has_plan_terms(rec):
+                basis_entry = effective_entry(rec)
+                entry = positive_price(_get_attr(basis_entry, 'value', basis_entry))
+                change = price_return_pct(entry, quote.price, _get_attr(rec, 'side'), strict=True) if entry is not None else None
+                if change is not None:
+                    price_line += f' · تغيّر السعر من الدخول: <code>{change:+.2f}%</code> (غير محقّق)'
+            lines.append(price_line)
+        elif show_observed_price:
+            lines.append('السعر المرصود: ⚪ غير متاح')
     if _has_plan_terms(rec):
         lines.append(_build_plan_strategy_block(rec, _read_card_entry_plan(rec), icons=False))
     else:
@@ -856,9 +884,11 @@ def _channel_decision_lines(rec) -> list[str]:
     return lines
 
 
-def build_channel_decision_text(rec) -> str:
+def build_channel_decision_text(rec, *, observed_quote: CardObservedQuote | None = None,
+                                show_observed_price: bool = False) -> str:
     """Only the published decision; never render account fields, raw notes or results."""
-    return '\n'.join(_channel_decision_lines(rec))
+    return '\n'.join(_channel_decision_lines(
+        rec, observed_quote=observed_quote, show_observed_price=show_observed_price))
 
 
 def build_channel_analysis_text(rec, *, observed_quote: CardObservedQuote | None = None) -> str:
@@ -935,15 +965,15 @@ def build_channel_analysis_text(rec, *, observed_quote: CardObservedQuote | None
     leverage = getattr(rec, 'leverage_x', None)
     if type(leverage) is int and 1 <= leverage <= 125:
         lines.append(f'الرافعة المسجّلة: <code>{leverage}×</code>')
-    event_labels = {'ACTIVATED': 'تفعيل الدخول', 'SL_HIT': 'بلوغ وقف الخسارة', 'PARTIAL': 'إغلاق جزئي',
-                    'FINAL_CLOSE': 'إغلاق التوصية', 'ADMINISTRATIVE_CLOSE': 'إغلاق إداري'}
     history = []
     for event in events:
         kind = _get_attr(event, 'event_type')
         if not isinstance(kind, str):
             continue
-        target = re.fullmatch(r'TP([1-9][0-9]{0,2})_HIT', kind)
-        label = f'تحقّق الهدف {target[1]}' if target else event_labels.get(kind)
+        if kind not in {'ACTIVATED', 'SL_HIT', 'PARTIAL', 'FINAL_CLOSE', 'ADMINISTRATIVE_CLOSE'} \
+                and not re.fullmatch(r'TP[1-9][0-9]{0,2}_HIT', kind):
+            continue
+        label = event_label_ar(kind)
         when = getattr(event, 'event_timestamp', None)
         if label and isinstance(when, datetime) and when.utcoffset() is not None:
             history.append((when.astimezone(timezone.utc), label))
@@ -958,33 +988,30 @@ def _build_clean_timeline(rec: Recommendation) -> str:
     try:
         if not rec.events: return ""
         # Only show important events to keep card clean
-        IMPORTANT = ["ACTIVATED", "SL_HIT", "TP1_HIT", "TP2_HIT", "TP3_HIT", "TP4_HIT", "PARTIAL", "FINAL_CLOSE"]
-        meaningful = [e for e in rec.events if getattr(e, 'event_type', '') in IMPORTANT]
+        IMPORTANT = {"ACTIVATED", "SL_HIT", "PARTIAL", "FINAL_CLOSE", "MANUAL_CLOSE", "ADMINISTRATIVE_CLOSE"}
+        meaningful = [e for e in rec.events
+                      if getattr(e, 'event_type', '') in IMPORTANT
+                      or re.fullmatch(r'TP[1-9][0-9]{0,2}_HIT', str(getattr(e, 'event_type', '')))]
         
         if not meaningful: return ""
         
         # Show last 3 events
         events = sorted(meaningful, key=lambda e: e.event_timestamp, reverse=True)[:3]
         
-        lines = ["🕐 <b>Latest Updates:</b>"]
+        lines = ["🕐 <b>آخر التحديثات:</b>"]
         for event in events:
             when = getattr(event, 'event_timestamp', None)
             if isinstance(when, datetime) and when.utcoffset() is not None:
                 ts = when.astimezone(timezone.utc).strftime("%H:%M UTC")
             elif isinstance(when, datetime):
-                ts = when.strftime("%H:%M (zone unavailable)")
+                ts = when.strftime("%H:%M (المنطقة الزمنية غير متاحة)")
             else:
-                ts = "Time unavailable"
-            e_type = getattr(event, 'event_type', '').replace("_", " ").title()
+                ts = "الوقت غير متاح"
+            e_type = event_label_ar(getattr(event, 'event_type', ''))
             event_data = getattr(event, 'event_data', {}) or {}
-            mode = event_data.get('mode')
-            mode_suffix = f" · {_h(mode)}" if mode else ""
-            
-            # Simplify event names
-            if "Tp" in e_type: e_type = e_type.replace("Hit", "✅")
-            elif "Sl" in e_type: e_type = "🛑 Stop Loss"
-            elif "Partial" in e_type: e_type = "💰 Partial Exit"
-            
+            mode = mode_label_ar(event_data.get('mode')) if isinstance(event_data, dict) else None
+            mode_suffix = f" · {mode}" if mode else ""
+
             crossing = scalar_event_clock(getattr(event, 'event_type', ''), event_data)
             if crossing is None:
                 clock_text = f"`{ts}`"
@@ -1012,10 +1039,16 @@ async def build_trade_card_text(
     channel_decision: bool = False,
 ) -> str:
     """Build the trade card. With raise_on_error=True (public delivery) a build failure raises CardBuildError
-    instead of returning the SIGNAL ERROR placeholder, so an error card is never published."""
+    instead of returning the Arabic error placeholder, so an error card is never published."""
     try:
         if channel_decision:
-            return build_channel_decision_text(rec)
+            symbol = _get_attr(rec.asset, 'value', 'SYMBOL')
+            status = _get_attr(rec, 'status')
+            live_quote = _available_card_quote(rec, symbol, observed_quote) if status != 'CLOSED' else None
+            setattr(rec, 'live_price', _to_decimal(live_quote.price) if live_quote is not None else None)
+            setattr(rec, 'live_price_observed_at', live_quote.observed_at if live_quote is not None else None)
+            return build_channel_decision_text(
+                rec, observed_quote=observed_quote, show_observed_price=not is_initial_publish)
         symbol = _get_attr(rec.asset, 'value', 'SYMBOL')
         # Rendering never reads caches or a provider. A scalar price is not
         # proof of source, venue or age, and the entry is not a live quote.
@@ -1032,13 +1065,16 @@ async def build_trade_card_text(
         source_badge, record_label = _record_identity(rec)
         parts.append(f"{source_badge}  •  {record_label}")
         if getattr(rec, "source_type", "") == "TRACKED_RECOMMENDATION":
-            source_ref = getattr(rec, "source_public_ref", None)
-            analyst_code = getattr(rec, "source_analyst_code", None) or "Analyst"
-            channel_code = getattr(rec, "channel_code", None) or "Channel"
-            if source_ref:
-                parts.append(
-                    f"🔗 <b>Source Recommendation:</b> <code>{_h(source_ref)}</code> · {_h(analyst_code)} · {_h(channel_code)}"
-                )
+            # Source identity is qualified or explicitly unavailable; stored
+            # analyst/channel codes show only when they actually exist.
+            source_ref = display_ref_or_unavailable(getattr(rec, "source_public_ref", None))
+            segments = [f"🔗 <b>التوصية المصدر:</b> <code>{_h(source_ref)}</code>"]
+            for code, prefix in ((getattr(rec, "source_analyst_code", None), "AN"),
+                                 (getattr(rec, "channel_code", None), "CH")):
+                qualified_code = qualified_owner_code(code, prefix)
+                if qualified_code:
+                    segments.append(_h(qualified_code))
+            parts.append(" · ".join(segments))
         parts.append("")
         
         # 2. Dashboard (Live Price + PnL)
@@ -1072,14 +1108,14 @@ async def build_trade_card_text(
         # 7. Footer Link
         if not uses_plan:
             link = _get_webapp_link(getattr(rec, 'id', 0), bot_username)
-            parts.append(f"\n🔍 <a href='{_h(link)}'><b>Open Analytics</b></a>")
+            parts.append(f"\n🔍 <a href='{_h(link)}'><b>فتح التحليل</b></a>")
         
         return "\n".join(parts)
     except Exception as e:
         log.error("Card Error: error_type=%s", type(e).__name__)
         if raise_on_error:
             raise CardBuildError(type(e).__name__) from e
-        return "📊 <b>SIGNAL ERROR</b>"
+        return "📊 <b>تعذّر عرض البطاقة</b>"
 
 # --- Review Function ---
 def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[float] = None, *,
@@ -1202,8 +1238,8 @@ class PortfolioViews:
             return ""
         if legacy <= 0:
             return ""
-        return (f"<i>Includes {legacy} older trade(s) valued at the last exit only (not volume-weighted); "
-                f"{weighted} volume-weighted.</i>\n")
+        return (f"<i>تشمل {legacy} صفقة أقدم مقيّمة بآخر خروج فقط (غير موزونة بالحجم)؛ "
+                f"و{weighted} موزونة بالحجم.</i>\n")
 
     @staticmethod
     async def render_hub(update: Update, user_name: str, report: Dict[str, Any],

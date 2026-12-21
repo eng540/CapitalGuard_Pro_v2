@@ -56,7 +56,7 @@ def test_n_separate_messages_one_per_rec_oldest_first(registry):
     # N separate sends, not one aggregated view.
     assert notifier.send_private_text.await_count == 2
     texts = [c.args[1] for c in notifier.send_private_text.await_args_list]
-    assert f"#{rec_old.id}" in texts[0] and f"#{rec_new.id}" in texts[1]
+    assert f"#{rec_old.id}" not in texts[0] and f"#{rec_new.id}" not in texts[1]
     assert "(1/2)" in texts[0] and "(2/2)" in texts[1]
     for call in notifier.send_private_text.await_args_list:
         callbacks = {b.callback_data for row in call.kwargs["keyboard"].inline_keyboard for b in row}
@@ -74,7 +74,7 @@ def test_other_analysts_and_non_pending_excluded(registry):
     found, sent = _run(notifier, s, user)
     assert (found, sent) == (1, 1)
     text = notifier.send_private_text.await_args.args[1]
-    assert f"#{mine.id}" in text and "(1/" not in text  # single rec: no part header
+    assert f"#{mine.id}" not in text and "BTCUSDT" in text and "(1/" not in text  # single rec: no part header
 
 
 def test_empty_returns_zero_and_sends_nothing(registry):
@@ -105,7 +105,7 @@ def test_cap_at_45_names_the_remainder(registry):
     found, sent = _run(notifier, s, user)
     assert found == 48 and sent == prs.MAX_RECS_PER_MESSAGE == 45
     last_text = notifier.send_private_text.await_args_list[-1].args[1]
-    assert "+3 more pending" in last_text
+    assert "+3 توصية أخرى" in last_text
     assert "(45/45)" in last_text
 
 
@@ -133,7 +133,7 @@ def test_handler_glue_uses_notifier_and_answers_empty(registry, monkeypatch):
     context = SimpleNamespace(user_data={})
     asyncio.run(mh.pending_command_entry(update, context))
     assert notifier.send_private_text.await_count == 1
-    assert f"#{rec.id}" in notifier.send_private_text.await_args.args[1]
+    assert f"#{rec.id}" not in notifier.send_private_text.await_args.args[1]
     message.reply_text.assert_not_awaited()  # non-empty: no empty-state reply
 
     # empty analyst gets the empty-state reply and no notifier traffic
@@ -147,7 +147,7 @@ def test_handler_glue_uses_notifier_and_answers_empty(registry, monkeypatch):
     asyncio.run(mh.pending_command_entry(update2, SimpleNamespace(user_data={})))
     notifier2.send_private_text.assert_not_awaited()
     message2.reply_text.assert_awaited_once()
-    assert "no pending" in message2.reply_text.await_args.args[0]
+    assert "لا توصيات بانتظار التفعيل" in message2.reply_text.await_args.args[0]
 
 
 def test_send_spacing_is_half_second_between_messages_only(registry):
@@ -179,4 +179,4 @@ def test_total_send_failure_gets_an_error_reply(registry, monkeypatch):
     update = SimpleNamespace(message=message, effective_user=SimpleNamespace(id=995011, first_name="PC", username=None), callback_query=None)
     asyncio.run(mh.pending_command_entry(update, SimpleNamespace(user_data={})))
     message.reply_text.assert_awaited_once()
-    assert "Could not deliver" in message.reply_text.await_args.args[0]
+    assert "تعذّر إيصال" in message.reply_text.await_args.args[0]

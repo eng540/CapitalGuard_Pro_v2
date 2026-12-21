@@ -179,7 +179,7 @@ async def test_hub_failure_logs_type_only_and_replies_generic(monkeypatch, caplo
                                 effective_message=types.SimpleNamespace(reply_text=reply_text))
     with caplog.at_level(logging.DEBUG):
         await mh.PortfolioController.show_hub(upd, _ctx(), None, types.SimpleNamespace(id=1, telegram_user_id=1))
-    assert replies == ["⚠️ Error loading portfolio."] and SECRET not in caplog.text and "RuntimeError" in caplog.text
+    assert replies == ["⚠️ تعذّر تحميل المحفظة."] and SECRET not in caplog.text and "RuntimeError" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -196,7 +196,7 @@ async def test_public_refresh_failure_logs_type_only(monkeypatch, caplog):
     cb = TypedCallback.parse("mgmt:refresh:1")
     with caplog.at_level(logging.DEBUG):
         await mh.PortfolioController.handle_refresh(upd, _ctx(), None, None, cb)
-    assert answers[-1] == "⚠️ Update Failed" and SECRET not in caplog.text and "RuntimeError" in caplog.text
+    assert answers[-1] == "⚠️ تعذّر تحديث البطاقة" and SECRET not in caplog.text and "RuntimeError" in caplog.text
 
 
 @pytest.mark.asyncio

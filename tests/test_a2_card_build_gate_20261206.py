@@ -70,7 +70,7 @@ def _patch_scope(monkeypatch, session):
 async def test_build_raises_only_when_asked(monkeypatch):
     _force_build_failure(monkeypatch)
     rec = MagicMock()
-    assert "SIGNAL ERROR" in await ui_texts.build_trade_card_text(rec, "B")  # private views unchanged
+    assert "تعذّر عرض البطاقة" in await ui_texts.build_trade_card_text(rec, "B")  # private views unchanged
     with pytest.raises(ui_texts.CardBuildError):
         await ui_texts.build_trade_card_text(rec, "B", raise_on_error=True)
 

@@ -21,6 +21,9 @@ from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from capitalguard.application.display_presentation import (
+    arabic_status_label, display_ref_or_unavailable,
+)
 from capitalguard.config import settings
 from capitalguard.infrastructure.db.base import SessionLocal
 from capitalguard.infrastructure.db.models import (
@@ -88,10 +91,16 @@ MAX_RECS_PER_MESSAGE = 45
 MAX_TEXT_CHARS = 3900
 
 
+def _side_label(side) -> str:
+    raw = str(getattr(side, "value", side) or "").upper()
+    return "شراء LONG" if raw in ("LONG", "BUY") else "بيع SHORT" if raw in ("SHORT", "SELL") else "الاتجاه غير متاح"
+
+
 def _rec_line(rec) -> str:
     since = _utc(rec.created_at)
-    since_txt = since.strftime("%Y-%m-%d") if since else "unknown"
-    return f"#{rec.id} {rec.asset} {rec.side} · entry {rec.entry} · pending since {since_txt}"
+    since_txt = since.strftime("%Y-%m-%d") if since else "غير متاح"
+    ref = display_ref_or_unavailable(getattr(rec, "public_ref", None))
+    return f"{ref} · {rec.asset} {_side_label(rec.side)} · الدخول {rec.entry} · بانتظار التفعيل منذ {since_txt}"
 
 
 def chunk_recs(recs: List[Recommendation]) -> List[List[Recommendation]]:
@@ -112,15 +121,15 @@ def chunk_recs(recs: List[Recommendation]) -> List[List[Recommendation]]:
 
 
 def reminder_text(recs: List[Recommendation], part: int = 1, parts: int = 1) -> str:
-    header = f"⏰ Awareness notice: you have {len(recs)} pending recommendation(s) that never activated:"
+    header = f"⏰ تنبيه: لديك {len(recs)} توصية بانتظار التفعيل لم تتفعّل بعد:"
     if parts > 1:
-        header = f"⏰ Awareness notice (part {part}/{parts}): pending recommendations that never activated:"
+        header = f"⏰ تنبيه (الجزء {part}/{parts}): توصيات بانتظار التفعيل لم تتفعّل بعد:"
     lines = [header]
     for rec in recs:
         lines.append(_rec_line(rec))
     lines.append(
-        "For each: Cancel records no entry and no result; Continue monitoring keeps tracking. "
-        "This notice repeats while any remain."
+        "لكل توصية: الإلغاء لا يسجّل دخولاً ولا نتيجة؛ ومتابعة المراقبة تُبقي التتبع. "
+        "يتكرر هذا التنبيه ما دامت أي توصية باقية."
     )
     return "\n".join(lines)
 
@@ -151,7 +160,7 @@ async def run_pending_reminders(notifier, session: Optional[Session] = None, now
                 result = await notifier.send_private_text(
                     chat_id,
                     reminder_text(chunk, part=part, parts=len(chunks)),
-                    keyboard=pending_reminder_keyboard([rec.id for rec in chunk]),
+                    keyboard=pending_reminder_keyboard([(rec.id, f"{rec.asset} · {display_ref_or_unavailable(getattr(rec, 'public_ref', None))}") for rec in chunk]),
                 )
                 if result is None:
                     # Nothing recorded for undelivered chunks, so the next sweep retries them.
@@ -219,22 +228,23 @@ def due_tracked_by_owner(session: Session, now: datetime, interval: timedelta) -
 
 
 def _tracked_line(trade) -> str:
-    kind = "WATCH" if trade.tracking_kind == "WATCH" else "personal pending"
+    kind = "متابعة فقط" if trade.tracking_kind == "WATCH" else "صفقة شخصية بانتظار الدخول"
     since = _utc(trade.original_published_at) or _utc(trade.created_at)
-    since_txt = since.strftime("%Y-%m-%d") if since else "unknown"
-    return f"#{trade.id} {trade.asset} {trade.side} · {kind} · waiting since {since_txt}"
+    since_txt = since.strftime("%Y-%m-%d") if since else "غير متاح"
+    ref = display_ref_or_unavailable(getattr(trade, "public_ref", None))
+    return f"{ref} · {trade.asset} {_side_label(trade.side)} · {kind} · {arabic_status_label(getattr(trade, 'status', None))} · بانتظار القرار منذ {since_txt}"
 
 
 def tracked_reminder_text(trades: List[UserTrade], part: int = 1, parts: int = 1) -> str:
-    header = f"⏰ Awareness notice: you have {len(trades)} tracked item(s) still waiting for a decision:"
+    header = f"⏰ تنبيه: لديك {len(trades)} عنصر متابَع ما زال بانتظار قرار:"
     if parts > 1:
-        header = f"⏰ Awareness notice (part {part}/{parts}): tracked items waiting for a decision:"
+        header = f"⏰ تنبيه (الجزء {part}/{parts}): عناصر متابَعة بانتظار قرار:"
     lines = [header]
     for trade in trades:
         lines.append(_tracked_line(trade))
     lines.append(
-        "For each: Cancel ends the tracking with no entry and no market result; Continue keeps tracking. "
-        "Nothing ends on its own — this notice repeats while any remain."
+        "لكل عنصر: الإلغاء ينهي التتبع دون دخول ودون نتيجة سوق؛ والمتابعة تُبقي التتبع. "
+        "لا ينتهي شيء من تلقاء نفسه — يتكرر هذا التنبيه ما دام أي عنصر باقياً."
     )
     return "\n".join(lines)
 
@@ -263,7 +273,7 @@ async def run_tracked_reminders(notifier, session: Optional[Session] = None, now
                 result = await notifier.send_private_text(
                     chat_id,
                     tracked_reminder_text(chunk, part=part, parts=len(chunks)),
-                    keyboard=tracked_reminder_keyboard([t.id for t in chunk]),
+                    keyboard=tracked_reminder_keyboard([(t.id, f"{t.asset} · {display_ref_or_unavailable(getattr(t, 'public_ref', None))}") for t in chunk]),
                 )
                 if result is None:
                     log.warning("tracked reminder send failed user=%s part=%s/%s; will retry next sweep", owner_id, part, len(chunks))
@@ -321,11 +331,11 @@ def pending_for_analyst(session: Session, analyst_user_id: int) -> List[Recommen
 
 
 def pending_command_text(rec: Recommendation, part: int, parts: int, remaining: int = 0) -> str:
-    header = f"⏳ Pending recommendation ({part}/{parts}):" if parts > 1 else "⏳ Pending recommendation:"
+    header = f"⏳ توصية بانتظار التفعيل ({part}/{parts}):" if parts > 1 else "⏳ توصية بانتظار التفعيل:"
     lines = [header, _rec_line(rec),
-             "Cancel records no entry and no result; Continue monitoring keeps tracking."]
+             "الإلغاء لا يسجّل دخولاً ولا نتيجة؛ ومتابعة المراقبة تُبقي التتبع."]
     if remaining:
-        lines.append(f"(+{remaining} more pending — act on these or run /pending again.)")
+        lines.append(f"(+{remaining} توصية أخرى بانتظار التفعيل — تصرّف في هذه أو شغّل /pending مرة أخرى.)")
     return "\n".join(lines)
 
 
@@ -360,7 +370,7 @@ async def send_pending_list(notifier, session: Session, db_user, sleep=asyncio.s
         result = await notifier.send_private_text(
             chat_id,
             pending_command_text(rec, part, len(shown), remaining if part == len(shown) else 0),
-            keyboard=pending_reminder_keyboard(rec.id),
+            keyboard=pending_reminder_keyboard([(rec.id, f"{rec.asset} · {display_ref_or_unavailable(getattr(rec, 'public_ref', None))}")]),
         )
         if result is None:
             # No error loop: stop at the first undelivered message; the analyst can re-run.

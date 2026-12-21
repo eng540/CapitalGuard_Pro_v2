@@ -48,9 +48,10 @@ def test_single_mode_ends_with_the_dry_run_preview(seeded, monkeypatch):
     out, replies, ctx = _press(seeded, u, b, -1009401)
     assert out == ConversationHandler.END
     assert h.BATCH_KEY not in ctx.user_data                       # the intake is closed
-    assert replies[0].startswith("📥 STAGED")
-    assert len(replies) == 1 and "Dry-run ready: accepted=" in replies[0]
-    assert "No live recommendation was created." in replies[0]
+    assert replies[0].startswith("📥 حالة الاستلام: مُجهّزة للمراجعة")
+    assert len(replies) == 1 and "المعاينة جاهزة: مقبولة " in replies[0] and "، مرفوضة " in replies[0]
+    assert "لم تُنشأ توصية حية." in replies[0]
+    assert "STAGED" not in replies[0] and "Dry-run" not in replies[0]
 
 
 def test_batch_mode_stays_in_staging_without_a_dry_run(seeded, monkeypatch):
@@ -60,5 +61,6 @@ def test_batch_mode_stays_in_staging_without_a_dry_run(seeded, monkeypatch):
     out, replies, ctx = _press(seeded, u, b, -1009402)
     assert out == STAGING
     assert ctx.user_data[h.BATCH_KEY] == b.id                     # the intake stays open
-    assert replies[0].startswith("📥 STAGED")
-    assert not any("Dry-run ready" in r for r in replies)
+    assert replies[0].startswith("📥 حالة الاستلام: مُجهّزة للمراجعة")
+    assert not any("المعاينة جاهزة" in r for r in replies)
+    assert not any("STAGED" in r or "Dry-run" in r for r in replies)

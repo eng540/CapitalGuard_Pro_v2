@@ -47,7 +47,7 @@ async def test_manual_sl_committed_card_failed_reply_is_saved_with_warning_and_n
 async def test_manual_sl_committed_card_ok_reply_stays_plain_done(db_session, monkeypatch):
     _, rec, svc, life, closer = await _setup(db_session, monkeypatch)
     replies = await _text_edit(life, db_session, monkeypatch, rec.id)
-    assert replies == ["✅ Done"]
+    assert replies == ["✅ تم"]
 
 
 @pytest.mark.asyncio
@@ -66,7 +66,7 @@ async def test_stale_flag_from_an_earlier_call_does_not_mislead_a_successful_edi
     _, rec, svc, life, closer = await _setup(db_session, monkeypatch)
     db_session.info[CARD_UPDATE_FAILED_KEY] = True
     replies = await _text_edit(life, db_session, monkeypatch, rec.id)
-    assert replies == ["✅ Done"]
+    assert replies == ["✅ تم"]
 
 
 @pytest.mark.asyncio

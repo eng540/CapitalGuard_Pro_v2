@@ -25,6 +25,7 @@ from capitalguard.domain.entities import (
 )
 from capitalguard.domain.value_objects import Symbol, Price, Targets, Side
 from capitalguard.domain.unconfirmed_watch import is_unconfirmed_watch
+from capitalguard.application.display_presentation import qualified_display_ref, scoped_display_ref
 from capitalguard.application.services.identity_service import IdentityService
 
 # Import ORM models
@@ -360,14 +361,18 @@ class RecommendationRepository:
             )
             # Presentation/audit metadata used by Telegram UX and exports.
             analyst = getattr(row, 'analyst', None)
-            analyst_code = getattr(analyst, 'analyst_code', None) or f'AN-{row.analyst_id:06d}'
+            # Display identity is allocated or absent: never manufacture
+            # AN-<analyst_id> / REC-<row.id> from internal ids.  A missing
+            # qualified reference stays None and the presenter shows
+            # «المرجع غير متاح»; transport keys are unaffected.
+            analyst_code = getattr(analyst, 'analyst_code', None)
             setattr(entity, 'record_id', row.id)
             setattr(entity, 'public_ref', getattr(row, 'public_ref', None))
             setattr(entity, 'scope_code', analyst_code)
             setattr(entity, 'scoped_sequence', getattr(row, 'analyst_sequence', None))
             setattr(entity, 'display_ref', (
-                IdentityService.display_ref(analyst_code, 'R', row.analyst_sequence)
-                if getattr(row, 'analyst_sequence', None) is not None else getattr(row, 'public_ref', None) or f'REC-{row.id}'
+                scoped_display_ref(analyst_code, 'R', getattr(row, 'analyst_sequence', None))
+                or qualified_display_ref(getattr(row, 'public_ref', None))
             ))
             setattr(entity, 'channel_codes', [
                 ref.channel_catalog.channel_code
@@ -435,15 +440,17 @@ class RecommendationRepository:
             )
             
             trader = getattr(trade, 'user', None)
-            trader_code = getattr(trader, 'user_code', None) or f'USR-{trade.user_id:06d}'
+            # Same rule as recommendations: no USR-<user_id> / TRD-<trade.id>
+            # manufactured from internal ids; absent stays absent.
+            trader_code = getattr(trader, 'user_code', None)
             setattr(trade_entity, 'is_user_trade', True)
             setattr(trade_entity, 'record_id', trade.id)
             setattr(trade_entity, 'public_ref', getattr(trade, 'public_ref', None))
             setattr(trade_entity, 'scope_code', trader_code)
             setattr(trade_entity, 'scoped_sequence', getattr(trade, 'trader_sequence', None))
             setattr(trade_entity, 'display_ref', (
-                IdentityService.display_ref(trader_code, 'T', trade.trader_sequence)
-                if getattr(trade, 'trader_sequence', None) is not None else getattr(trade, 'public_ref', None) or f'TRD-{trade.id}'
+                scoped_display_ref(trader_code, 'T', getattr(trade, 'trader_sequence', None))
+                or qualified_display_ref(getattr(trade, 'public_ref', None))
             ))
             watched_channel = getattr(trade, 'watched_channel', None)
             watched_catalog = getattr(watched_channel, 'catalog', None)

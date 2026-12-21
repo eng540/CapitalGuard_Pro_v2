@@ -47,6 +47,9 @@ from .auth import require_active_user, require_analyst_user
 from .parsers import parse_rec_command, parse_editor_command, parse_number, parse_targets_list
 
 # --- Services ---
+from capitalguard.application.display_presentation import (
+    display_ref_or_unavailable, qualified_display_ref,
+)
 from capitalguard.application.services.trade_service import TradeService
 from capitalguard.application.services.price_service import PriceService
 from capitalguard.application.services.market_data_service import MarketDataService
@@ -1054,12 +1057,15 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
 
             created_rec_entity, receipt = await _save_reviewed_draft(creation_service, str(query.from_user.id), db_session, draft)
             
-            display_ref = getattr(created_rec_entity, "display_ref", None) or f"REC-{created_rec_entity.id}"
-            public_ref = getattr(created_rec_entity, "public_ref", None)
-            identity = f"{display_ref} · {public_ref}" if public_ref and public_ref != display_ref else display_ref
-            msg = (f"✅ حُفظت الحالة الورقية دون نشر. (ID: {identity})" if paper else
-                   f"✅ تم الحفظ! (ID: {identity})\n\nجاري النشر الآن في {len(selected_ids)} قناة..." if selected_ids else
-                   f"✅ حُفظت التوصية دون نشر. (ID: {identity})")
+            display_ref = qualified_display_ref(getattr(created_rec_entity, "display_ref", None))
+            public_ref = qualified_display_ref(getattr(created_rec_entity, "public_ref", None))
+            identity = (
+                f"{display_ref} · {public_ref}" if display_ref and public_ref and public_ref != display_ref
+                else display_ref_or_unavailable(display_ref or public_ref)
+            )
+            msg = (f"✅ حُفظت الحالة الورقية دون نشر. (المرجع: {identity})" if paper else
+                   f"✅ تم الحفظ! (المرجع: {identity})\n\nجاري النشر الآن في {len(selected_ids)} قناة..." if selected_ids else
+                   f"✅ حُفظت التوصية دون نشر. (المرجع: {identity})")
             market_confirmation = receipt.get('market_confirmation')
             if market_confirmation:
                 msg += (f"\nالدخول المراجع المسجّل: {market_confirmation['reviewed_entry']}"

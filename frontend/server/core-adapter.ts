@@ -21,6 +21,8 @@ export type CoreTraderReadModel = {
     open_position_count: number;
     positions: Array<{
       id: number;
+      public_ref?: string | null;
+      display_ref?: string | null;
       asset: string;
       side: string;
       market: string;
@@ -53,13 +55,13 @@ export type CoreOwnerReviewBatch = {
   replay_signal_count: number;
   replay_block_reason: "HISTORICAL_REPLAY_NOT_READY" | null;
 };
-export type CoreOperationsEvent = { id: string; category: "PUBLICATION" | "LIFECYCLE" | "AUDIT"; code: string; severity: "info" | "warning" | "critical"; record_ref: string; occurred_at: string };
+export type CoreOperationsEvent = { id: string; category: "PUBLICATION" | "LIFECYCLE" | "AUDIT"; code: string; severity: "info" | "warning" | "critical"; record_ref: string | null; occurred_at: string };
 export type CoreOperationsFeed = { events: CoreOperationsEvent[]; summary: { critical: number; warning: number; total: number } };
 export type CoreTraderRecommendation = {
   id: number;
   entity_type: "USER_TRADE";
-  public_ref: string;
-  display_ref: string;
+  public_ref: string | null;
+  display_ref: string | null;
   asset: string;
   side: string;
   market: string;
