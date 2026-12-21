@@ -80,10 +80,11 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
 
   it("does not mount or query the channel audit until the existing Historical read freshly says enabled", () => {
     const source = { as_of: "2026-12-18T08:30:00Z", items: [] };
-    historicalState = { isFetchedAfterMount: true, data: { ...source, channel_audit_enabled: false } };
+    historicalState = { isFetchedAfterMount: true, data: { ...source, channel_audit_enabled: false, channel_audit_restriction_reason: "صيانة معلنة من المالك" } };
     const view = render(<Historical />);
     expect(screen.queryByRole("group", {name: "مصدر التدقيق"})).toBeNull();
     expect(screen.getByText(/تدقيق القنوات العامة غير مفعّل الآن/)).toBeTruthy();
+    expect(screen.getByText(/السبب المعلن: صيانة معلنة من المالك/)).toBeTruthy();
     expect(channelAuditStatusRead).not.toHaveBeenCalled();
     for (const state of [
       { isFetchedAfterMount: true, data: source },

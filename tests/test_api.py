@@ -341,6 +341,9 @@ def test_existing_historical_read_announces_the_same_channel_audit_gate(client, 
     headers = {"Authorization": "Bearer test-service-key"}
     existing = client.get("/api/webapp/read-models/trader/123456/historical", headers=headers)
     assert existing.status_code == 200 and existing.json()["channel_audit_enabled"] is enabled
+    # Fresh entry carries the owner's declared reason to the trader
+    # screen when restricted, and none when open.
+    assert existing.json()["channel_audit_restriction_reason"] == (None if enabled else "اختبار")
     if enabled:
         dedicated = client.get("/api/webapp/historical/channel-audit/public", params={"actor_telegram_id": 123456}, headers=headers)
         assert dedicated.status_code == 200 and dedicated.json() == {"audit": None}

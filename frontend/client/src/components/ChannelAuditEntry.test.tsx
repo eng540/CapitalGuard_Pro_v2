@@ -302,6 +302,25 @@ describe("one paste, scope and evidence journey", () => {
     for (const fn of [mock.start, mock.publicStatus, mock.forwardList, mock.forwardStatus, props.onReadDelivery]) expect(fn).not.toHaveBeenCalled();
   });
 
+  it("shows the owner declared reason when restriction lands on an open screen", async () => {
+    const reason = "أوقف المالك التدقيق مؤقتاً لصيانة معلنة";
+    mock.start.mockRejectedValue(Object.assign(new Error(reason), {data:{code:"FORBIDDEN"}}));
+    render(<ChannelAuditEntry {...props}/>);
+    paste(saved.link);
+    preview();
+    await act(async () => fireEvent.click(screen.getByRole("button", {name:startLabel})));
+    expect(screen.getByRole("alert").textContent).toBe(reason);
+  });
+
+  it("shows the owner declared reason when status polling is refused on an open screen", () => {
+    const reason = "أوقف المالك التدقيق مؤقتاً لصيانة معلنة";
+    mock.publicStatus.mockReturnValue({isError:true, error:Object.assign(new Error(reason), {data:{code:"FORBIDDEN"}}), refetch:mock.refresh});
+    const {container} = render(<ChannelAuditEntry {...props}/>);
+    expect(container.textContent).toContain(`السبب المعلن: ${reason}`);
+    expect(container.textContent).not.toContain("نتيجة عينة القناة غير متاحة حالياً");
+    expect(mock.start).not.toHaveBeenCalled();
+  });
+
   it("does not start even after preview when authorization cannot load the held result", () => {
     mock.publicStatus.mockReturnValue({isError:true, data:{audit:saved}, refetch:mock.refresh});
     render(<ChannelAuditEntry {...props}/>);

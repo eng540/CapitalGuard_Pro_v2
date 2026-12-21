@@ -398,9 +398,10 @@ function sameTabClick(event: React.MouseEvent<HTMLAnchorElement>) {
 
 const lostAuditIdentity = (code?: string) => code === "UNAUTHORIZED" || code === "FORBIDDEN";
 
-export function ChannelAuditEntry({ scopeKey, availability, sourceUri, onUseAsSource, onReadDelivery }: {
+export function ChannelAuditEntry({ scopeKey, availability, restrictionReason, sourceUri, onUseAsSource, onReadDelivery }: {
   scopeKey: string | undefined;
   availability: AuditAvailability;
+  restrictionReason?: string;
   sourceUri: string;
   onUseAsSource: (uri: string) => void;
   onReadDelivery: (publicRef: string) => Promise<CoreAnalystPublicationStatus>;
@@ -454,7 +455,7 @@ export function ChannelAuditEntry({ scopeKey, availability, sourceUri, onUseAsSo
     <ol aria-label="خطوات تدقيق الرابط" className="mt-3 flex flex-wrap gap-x-4 gap-y-2 text-xs text-cyan-100">
       <li>١. لصق الرابط</li><li>٢. معاينة النطاق</li><li>٣. النتيجة وحدودها</li>
     </ol>
-    {availability === "closed" ? <p className="mt-3 rounded-lg border border-white/10 px-3 py-2 text-sm text-muted-foreground">تدقيق القنوات العامة غير مفعّل الآن. يمكنك معاينة نوع الرابط ومتابعة مسار الاستقبال التاريخي أدناه.</p>
+    {availability === "closed" ? <p className="mt-3 rounded-lg border border-white/10 px-3 py-2 text-sm text-muted-foreground">تدقيق القنوات العامة غير مفعّل الآن.{restrictionReason ? <> السبب المعلن: {restrictionReason}</> : null} يمكنك معاينة نوع الرابط ومتابعة مسار الاستقبال التاريخي أدناه.</p>
       : !canReadAudit ? <p className="mt-3 text-sm text-muted-foreground">إتاحة عينة القناة غير مؤكدة الآن. يمكنك معاينة نوع الرابط دون بدء تدقيق.</p> : null}
     {comparisonLost || lostPair ? <WorkspaceReadState state="failure" className="mt-3" message="تبدّل الحساب أو تعذّر التحقق منه. لم نعرض المقارنة السابقة."/> : null}
     {savedId === undefined ? <>
@@ -743,7 +744,9 @@ function EnabledChannelAudit({ scopeKey, mode, previewUri }: { scopeKey: string;
       setRequested({id: saved.id, link: previewUri});
     } catch (err) {
       const code = (err as { data?: { code?: string } } | null)?.data?.code;
-      const message = code === "TOO_MANY_REQUESTS"
+      const declared = err instanceof Error && err.message.trim() ? err.message : undefined;
+      const message = code === "FORBIDDEN" && declared ? declared
+        : code === "TOO_MANY_REQUESTS"
         ? "هناك تدقيق جارٍ أو بدأ تدقيق مؤخراً. تحقق من آخر نتيجة قبل المحاولة مجدداً."
         : "تعذر تأكيد بدء الطلب. تحقق من آخر نتيجة محفوظة قبل المحاولة مجدداً.";
       setError({ link: previewUri, message });
@@ -761,7 +764,7 @@ function EnabledChannelAudit({ scopeKey, mode, previewUri }: { scopeKey: string;
         {active(rawAudit?.phase) ? <p className="text-xs text-muted-foreground">هناك عينة قيد التدقيق؛ لا يمكن بدء عينة أخرى الآن.</p> : null}
       </div>}
       {error && error.link === previewUri && <p role="alert">{error.message}</p>}
-      {(status.isError || status.fetchStatus === "paused") ? <p role="status">نتيجة عينة القناة غير متاحة حالياً. <button className="underline" type="button" onClick={() => void status.refetch()}>أعد التحقق</button></p>
+      {(status.isError || status.fetchStatus === "paused") ? <p role="status">{status.error?.data?.code === "FORBIDDEN" && status.error.message.trim() ? <>تدقيق القنوات العامة غير مفعّل الآن. السبب المعلن: {status.error.message} </> : <>نتيجة عينة القناة غير متاحة حالياً. </>}<button className="underline" type="button" onClick={() => void status.refetch()}>أعد التحقق</button></p>
         : !audit && status.isPending ? <p role="status">جارٍ التحقق من تدقيق محفوظ…</p>
         : requested && !audit ? <p role="status">لم يصل بعد سجل مؤكد لهذا الطلب؛ لا تعرض الصفحة نتيجة بديلة. <button className="underline" type="button" onClick={() => void status.refetch()}>أعد التحقق</button></p>
         : null}

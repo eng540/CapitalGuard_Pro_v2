@@ -764,11 +764,11 @@ export async function coreGetHistoricalIntake(batchId: number, actorTelegramId: 
   return result as CoreHistoricalIntakeResponse;
 }
 
-export async function coreGetTraderHistorical(telegramId: number, fetchImpl: typeof fetch = fetch, env = process.env): Promise<{ as_of: string; items: CoreHistoricalRecord[]; channel_audit_enabled?: boolean }> {
+export async function coreGetTraderHistorical(telegramId: number, fetchImpl: typeof fetch = fetch, env = process.env): Promise<{ as_of: string; items: CoreHistoricalRecord[]; channel_audit_enabled?: boolean; channel_audit_restriction_reason?: string | null }> {
   if (!Number.isSafeInteger(telegramId) || telegramId <= 0) throw new Error("CAPITALGUARD_TMA_TELEGRAM_ID_REQUIRED");
   const result = await coreReadOnlyFetch(`/api/webapp/read-models/trader/${telegramId}/historical`, { cache: "no-store" }, fetchImpl, env);
   if (!result || typeof result !== "object" || (result as { ok?: unknown }).ok !== true || !Array.isArray((result as { items?: unknown }).items)) throw new Error("CAPITALGUARD_CORE_HISTORICAL_INVALID");
-  return result as { as_of: string; items: CoreHistoricalRecord[]; channel_audit_enabled?: boolean };
+  return result as { as_of: string; items: CoreHistoricalRecord[]; channel_audit_enabled?: boolean; channel_audit_restriction_reason?: string | null };
 }
 
 export type CoreSignalDiscoveryItem = { proof_market?: AnalystMarket; public_ref: string | null; analyst_code: string | null; analyst_name: string | null; asset: string; side: string; status: string; pnl_pct: number | null; created_at: string | null; closed_at: string | null };

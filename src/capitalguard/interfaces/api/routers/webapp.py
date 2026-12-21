@@ -1394,9 +1394,15 @@ def get_trader_historical_read_model(telegram_id: int, request: Request):
         # reports the owner control state for the audit entry surface.
         user = _require_workspace_actor(session, telegram_id)
         records = HistoricalSignalQueryService().search(session, trader_user_id=user.id, limit=100)
+        audit_allowed = owner_controls.role_allowed(
+            "channel_audit", _workspace_role(user, telegram_id), session)
+        # The declared owner reason must reach the trader screen on a
+        # fresh entry, not only as a refusal after pressing start.
+        audit_reason = None if audit_allowed else (
+            owner_controls.effective("channel_audit", session)["reason"] or None)
         return {"ok": True, "as_of": datetime.utcnow().isoformat() + "Z", "items": [_serialize_historical_signal_read_model(signal) for signal in records],
-                "channel_audit_enabled": owner_controls.role_allowed(
-                    "channel_audit", _workspace_role(user, telegram_id), session)}
+                "channel_audit_enabled": audit_allowed,
+                "channel_audit_restriction_reason": audit_reason}
 
 
 @router.get("/read-models/private-ledger-summary")
