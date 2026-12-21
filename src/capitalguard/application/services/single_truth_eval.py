@@ -42,7 +42,15 @@ async def call_reader(text: str, feedback: Optional[str], client: Optional[httpx
     if resp.status_code == 404:
         raise ReaderDisabled()
     if resp.status_code != 200:
-        raise S.AiProviderError(str(resp.status_code), transient=resp.status_code == 429 or resp.status_code >= 500)
+        # 429 is not retried here: the caller owns the shared quota pause
+        # and needs the provider hint, not three blind attempts.
+        error = S.AiProviderError(str(resp.status_code), transient=resp.status_code >= 500)
+        if resp.status_code == 429:
+            try:
+                error.retry_after_seconds = max(0.0, float(resp.headers.get("retry-after") or 45.0))
+            except (TypeError, ValueError):
+                error.retry_after_seconds = 45.0
+        raise error
     try:
         body = resp.json()
     except ValueError:

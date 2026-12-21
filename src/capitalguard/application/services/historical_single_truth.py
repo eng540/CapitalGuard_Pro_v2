@@ -135,6 +135,15 @@ async def route_text_single_truth(text: str, ai_call: Optional[Callable], user_i
     out = await S.read_single_truth(text, ai_call, max_reasks=max_reasks, **reader_kw)
     if out.status == S.PENDING:
         # A genuine provider outage goes to the bounded retry queue; a disabled reader gets a visible honest state.
+        if isinstance(out.error, str) and out.error.startswith("rate_limited:"):
+            from dataclasses import replace as _replace
+            try:
+                hint = float(out.error.split(":", 1)[1])
+            except ValueError:
+                hint = None
+            decision = RoutingDecision(PROVIDER_FAILURE, False, "UNPARSED", "single_truth", {},
+                                       "AI_PROVIDER_RATE_LIMITED")
+            return _replace(decision, retry_after_seconds=hint), None
         failure = "SINGLE_TRUTH_READER_DISABLED" if out.error == "reader_disabled" else "SINGLE_TRUTH_PENDING"
         return RoutingDecision(PROVIDER_FAILURE, False, "UNPARSED", "single_truth", {}, failure), None
     if out.status == S.NOT_SIGNAL:
@@ -149,8 +158,11 @@ async def route_text_single_truth(text: str, ai_call: Optional[Callable], user_i
             data = _data(reading)
             reasons = [(f.code, f.field) for f in out.failures]
             return RoutingDecision(NON_SIGNAL, False, "PARTIAL", "single_truth", data, "SINGLE_TRUTH_REVIEW"), _record(out, True, reasons)
-        # UPDATE / RESULT / clean NOT_SIGNAL: never staged as a new signal, whatever values they carry
-        return RoutingDecision(NON_SIGNAL, False, "UNPARSED", "single_truth", {}, "AI_NO_SIGNAL"), None
+        # UPDATE / RESULT / clean NOT_SIGNAL: never staged as a new signal, whatever values they carry.
+        # A reading rejected by evidence verification keeps its own code:
+        # it is not a genuine no-signal answer.
+        code = "SINGLE_TRUTH_REVIEW" if any(getattr(f, "blocking", True) for f in out.failures) else "AI_NO_SIGNAL"
+        return RoutingDecision(NON_SIGNAL, False, "UNPARSED", "single_truth", {}, code), None
     data = _data(reading)
     reasons = [(f.code, f.field) for f in out.failures]
     status = out.status

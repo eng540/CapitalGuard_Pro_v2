@@ -20,7 +20,13 @@ CLASSIFIED_ONLY = "CLASSIFIED_ONLY"
 TARGET_STUDY = "TARGET_STUDY"
 _MISSING = object()
 _ANALYSIS = re.compile(r"^\s*(?:market\s+|technical\s+)?(?:analysis|outlook|تحليل|نظرة)(?!\w)", re.I)
-_CLAIM = re.compile(r"^\s*(?:tp\s*\d*\s*hit|target\s+(?:hit|reached)|(?:تم\s+تحقيق|تحقق)\s+الهدف)\s*[.!]?\s*$", re.I | re.M)
+# A target-hit follow-up line, optionally asset-tagged and trailed by the
+# symbols/percent such posts carry ("TP1 hit ✅ +12%", "BTC TP2 hit").
+# The audit claim veto still returns any written plan/condition/question
+# to the reader, so this label alone never deletes a real signal.
+_CLAIM = re.compile(
+    r"^\s*(?:[#$\w]{2,15}\s+)?(?:tp\s*\d*\s*hit|target\s+(?:hit|reached)|(?:تم\s+تحقيق|تحقق)\s+الهدف)"
+    r"(?:\s*[✅✔️🎯🚀.!]*\s*[+-]?\d+(?:[.,]\d+)?\s*[%٪]?)?\s*[.!]?\s*$", re.I | re.M)
 # A percent target is proven only when the wording states what the percent
 # measures: an explicit price move, or a signed percent labelled profit.
 # A bare "TP1: 10%" is ambiguous (move, profit, share) and never proven.

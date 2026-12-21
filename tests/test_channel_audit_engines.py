@@ -1618,7 +1618,8 @@ async def test_reader_contract_failure_is_saved_per_post_and_does_not_stop_next_
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure,reason,first,second", [
     ("SINGLE_TRUTH_READER_DISABLED", "EXTRACTION_UNAVAILABLE", "READER_NOT_AVAILABLE", "READ_SKIPPED_UNAVAILABLE"),
-    ("AI_PROVIDER_RATE_LIMITED", "EXTRACTION_RATE_LIMITED", "READER_REQUEST_LIMIT", "READ_SKIPPED_REQUEST_LIMIT"),
+    # AI_PROVIDER_RATE_LIMITED no longer stops the sample (receipt 838):
+    # it pauses and retries, covered in test_channel_audit_processing_batch.
 ])
 async def test_explicit_reader_stop_marks_which_subsequent_posts_never_reached_it(isolated, failure, reason, first, second):
     from capitalguard.application.services.historical_ai_routing import PROVIDER_FAILURE, RoutingDecision

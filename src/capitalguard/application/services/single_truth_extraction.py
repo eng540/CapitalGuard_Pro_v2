@@ -482,7 +482,9 @@ async def read_single_truth(text: str, ai_call: AiCall, *, max_reasks: int = 2,
             except (asyncio.TimeoutError, TimeoutError):
                 last_error = AiProviderError("timeout")
         if reply is _NO_REPLY:
-            return Outcome(PENDING, reading, failures, attempt, error=str(last_error))
+            hint = getattr(last_error, "retry_after_seconds", None)
+            error = f"rate_limited:{hint}" if hint is not None else str(last_error)
+            return Outcome(PENDING, reading, failures, attempt, error=error)
         try:
             reading = parse_reading(reply)
         except ValueError as exc:

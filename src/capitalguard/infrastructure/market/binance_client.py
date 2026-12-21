@@ -184,6 +184,29 @@ class BinanceClient:
                 _log_swallowed(logger, "binance_client:86", _exc, level=logging.DEBUG)
         return min(30.0, (0.5 * (2**attempt)) + random.uniform(0.0, 0.25))
 
+    @classmethod
+    def _get_with_deadline(cls, url, **kwargs):
+        session = requests.Session()
+        for _ in range(31):
+            cls._audit_deadline_check()
+            response = session.get(url, allow_redirects=False, **kwargs)
+            if getattr(response, "status_code", 200) not in (301, 302, 303, 307, 308):
+                return response
+            location = (getattr(response, "headers", {}) or {}).get("Location")
+            if not location:
+                return response
+            from urllib.parse import urljoin
+            url = urljoin(url, location)
+            kwargs.pop("params", None)
+        return response
+
+    @staticmethod
+    def _audit_deadline_check() -> None:
+        from capitalguard.application.services.historical_ai_shadow import AUDIT_DEADLINE
+        deadline = AUDIT_DEADLINE.get()
+        if deadline is not None and datetime.now(timezone.utc) >= deadline:
+            raise TimeoutError("audit deadline")
+
     def _fetch_vision_agg_trades(self, *, symbol: str, start: datetime, end: datetime, market: str) -> list[dict]:
         """Stream one archive day and retain only the disputed minute."""
         normalized_market = market.upper()
@@ -195,8 +218,9 @@ class BinanceClient:
             url = f"https://data.binance.vision/data/futures/{market_path}/daily/aggTrades/{symbol}/{symbol}-aggTrades-{day}.zip"
         else:
             url = f"https://data.binance.vision/data/spot/daily/aggTrades/{symbol}/{symbol}-aggTrades-{day}.zip"
+        self._audit_deadline_check()
         try:
-            response = requests.get(url, timeout=30)
+            response = self._get_with_deadline(url, timeout=30)
             if response.status_code != 200:
                 return []
             with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
@@ -252,8 +276,9 @@ class BinanceClient:
         for attempt in range(max_retries + 1):
             # Another worker may have persisted a wait while this call backed off.
             self._gate_check("aggregate trades")
+            self._audit_deadline_check()
             try:
-                response = requests.get(endpoint, params=params, timeout=timeout_seconds)
+                response = self._get_with_deadline(endpoint, params=params, timeout=timeout_seconds)
                 if response.status_code in THROTTLE_STATUS_CODES:
                     self._record_throttle("aggregate trades", response.status_code, (response.headers or {}).get("Retry-After"), attempt)
                 if response.status_code == 404:
@@ -307,7 +332,7 @@ class BinanceClient:
             if self._before_ohlcv_send is not None:
                 self._before_ohlcv_send()
             try:
-                response = requests.get(endpoint, params=params, timeout=timeout_seconds)
+                response = self._get_with_deadline(endpoint, params=params, timeout=timeout_seconds)
                 status_code = getattr(response, "status_code", 200)
                 if status_code in THROTTLE_STATUS_CODES:
                     self._record_throttle("historical OHLCV", status_code, (getattr(response, "headers", {}) or {}).get("Retry-After"), attempt)

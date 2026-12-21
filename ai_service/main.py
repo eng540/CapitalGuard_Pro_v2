@@ -198,7 +198,12 @@ async def read_signal(request: Request):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="bad request")
     if not text.strip() or len(text) > 6000:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="bad text")
-    return await reader.read_once(text, str(feedback)[:2000] if feedback else None)
+    result = await reader.read_once(text, str(feedback)[:2000] if feedback else None)
+    if result.get("error_code") == "provider_rate_limited":
+        hint = result.get("retry_after_seconds") or 45.0
+        raise HTTPException(status_code=429, detail="provider_rate_limited",
+                            headers={"Retry-After": str(hint)})
+    return result
 
 @app.post("/ai/chart_levels", response_model=ParseResponse)
 async def chart_levels_eval(request: ImageParseRequest):

@@ -51,10 +51,12 @@ def start_public(command: AuditStart, request: Request, response: Response, back
             audit_id = reserve_public_audit(
                 session, actor_id=actor.id, source=source,
                 agreed_limits=command.scope_limits.model_dump() if command.scope_limits else None).id
+    except ChannelAuditBusy as exc:
+        # Busy is a ValueError subclass: catch it first or cooldown/capacity
+        # is misreported as an unconfirmed scope (receipt 837/838 defect).
+        raise HTTPException(429, detail="CHANNEL_AUDIT_BUSY") from exc
     except ValueError as exc:
         raise HTTPException(422, detail="CHANNEL_AUDIT_SCOPE_NOT_CONFIRMED") from exc
-    except ChannelAuditBusy as exc:
-        raise HTTPException(429, detail="CHANNEL_AUDIT_BUSY") from exc
     background.add_task(execute_public_audit, audit_id)
     return {"id": audit_id}
 
