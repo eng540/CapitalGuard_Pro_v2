@@ -97,11 +97,13 @@ def test_inconsistent_ai_output_is_kept_and_flagged_never_a_provider_failure():
     assert "LONG_STOP_MUST_BE_BELOW_ENTRY" in d.data["review_flags"]
 
 
-def test_unusable_ai_data_with_nothing_local_is_provider_failure():
+def test_partial_ai_data_is_kept_for_review_not_rejected_whole():
+    # Root cause 2026-12-21: one missing element voided the whole reading. A partial plan
+    # (asset/direction/entry/stop, no targets yet) is staged partial for review instead.
     bad = {"status": "success", "data": {"asset": "BTCUSDT", "side": "LONG", "entry": 100, "stop_loss": 90, "targets": []}}
     d = go(NOISE, Spy(bad))
-    assert (d.outcome, d.stage) == (r.PROVIDER_FAILURE, False)
-    assert d.failure_class == "AI_UNUSABLE_DATA"
+    assert (d.outcome, d.stage) == (r.AI_PARSED, True)
+    assert d.data["entry"] == 100 and d.data["targets"] == []
 
 
 def test_failure_error_code_is_provider_failure_class():
@@ -193,6 +195,7 @@ def test_inf_close_percent_is_safely_rejected():
 
 
 def test_nan_entry_is_safely_rejected():
+    # An explicitly stated unusable number is not an absent field.
     d = go(NOISE, Spy(_reply(entry="NaN")))
     assert (d.outcome, d.stage) == (r.PROVIDER_FAILURE, False)
     assert d.failure_class == "AI_UNUSABLE_DATA"

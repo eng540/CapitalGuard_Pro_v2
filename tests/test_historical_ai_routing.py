@@ -57,12 +57,20 @@ def test_provider_failure_on_unparsed_is_its_own_outcome_not_non_signal(exc):
 @pytest.mark.parametrize("bad", [
     {"status": "success", "data": {"asset": "X", "side": "UP", "entry": 1, "stop_loss": 0.5, "targets": [{"price": 2}]}},
     {"status": "success", "data": {"asset": "X", "side": "LONG", "entry": "NaN", "stop_loss": 1, "targets": [{"price": 2}]}},
-    {"status": "success", "data": {"asset": "X", "side": "LONG", "entry": 1, "stop_loss": 0.5, "targets": []}},
     ["not a dict"],
 ])
 def test_unusable_ai_data_is_a_provider_failure_never_staged(bad):
     d = go(NOISE, Spy(bad))
     assert (d.outcome, d.stage) == (r.PROVIDER_FAILURE, False)
+
+
+@pytest.mark.parametrize("partial", [
+    {"status": "success", "data": {"asset": "X", "side": "LONG", "entry": 1, "stop_loss": 0.5, "targets": []}},
+])
+def test_partial_ai_data_is_staged_partial_not_rejected_whole(partial):
+    # Root cause 2026-12-21: a missing element voided the whole reading.
+    d = go(NOISE, Spy(partial))
+    assert (d.outcome, d.stage, d.parse_status) == (r.AI_PARSED, True, "PARTIAL")
 
 
 def test_partial_local_is_completed_by_a_valid_ai_reply():

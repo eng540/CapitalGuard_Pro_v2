@@ -90,6 +90,8 @@ def _hydrate(raw: Any, *, retain_missing_stop: bool = False) -> Optional[dict[st
     asset = raw.get("asset")
     side = str(raw.get("side") or "").upper()
     entry, stop = _dec(raw.get("entry")), _dec(raw.get("stop_loss"))
+    if (raw.get("entry") not in (None, "") and (entry is None or entry <= 0)) or (raw.get("stop_loss") not in (None, "") and (stop is None or stop <= 0)):
+        return None  # an explicitly stated unusable number is not an absent field
     entry_kind = str(raw.get("entry_kind") or "").strip().upper()
     # The model decides (register D04): entry_kind MARKET/ZONE with no number is an entry at the post-time candle
     # price; the handler fetches and fills it. Any other kind without a price is unusable.
@@ -108,9 +110,11 @@ def _hydrate(raw: Any, *, retain_missing_stop: bool = False) -> Optional[dict[st
         if not math.isfinite(pct):  # NaN/inf close_percent would crash or fool the consistency arithmetic
             return None
         targets.append({"price": price, "close_percent": pct})
-    missing_stop_allowed = retain_missing_stop and entry is not None and raw.get("stop_loss") in (None, "")
+    # A partial plan is still a reading: asset+direction with any stated level is kept, missing fields stay
+    # null and are named downstream for review. Only a reading with no asset/direction or no level at all is
+    # unusable. (Root cause 2026-12-21: one missing/conditional field voided a complete-looking plan whole.)
     if (not isinstance(asset, str) or not asset.strip() or side not in {"LONG", "SHORT"}
-            or (entry is None and not market_pending) or (stop is None and not missing_stop_allowed) or not targets):
+            or (entry is None and stop is None and not targets and not market_pending)):
         return None
     asset = asset.strip().upper().replace("/", "").replace("-", "").replace(" ", "")
     if asset.endswith((".P", ".PERP")):
@@ -360,6 +364,10 @@ async def route_text_ai_first(
                 if verified is not None:
                     return RoutingDecision(TARGET_OBSERVATION, True, "PARTIAL", "ai_service", verified)
             return RoutingDecision(NON_SIGNAL, False, "UNPARSED", "ai_service", {}, "AI_TARGET_STUDY_REVIEW")
+        if reply.get("status") == "error" and not reply.get("data") and code == "no_signal_suspect":
+            # Every reader route said "no signal" while the text carries plan vocabulary and numbers:
+            # a named review state, never the plain "no analyzable recommendation" verdict.
+            return RoutingDecision(NON_SIGNAL, False, "UNPARSED", "ai_service", {}, "AI_NO_SIGNAL_SUSPECT")
         if reply.get("status") == "error" and not reply.get("data") and code == "non_trade_analysis":
             # Positive commentary classification, not an AI/provider failure and never a trade input.
             return RoutingDecision(NON_SIGNAL, False, "UNPARSED", "ai_service", {}, "AI_NON_TRADE_ANALYSIS")
@@ -379,7 +387,7 @@ async def route_text_ai_first(
     market_pending = hydrated.get("entry") is None  # MARKET/ZONE with no number: consistency runs after the handler fills the candle price
     stop_missing = hydrated.get("stop_loss") is None
     report = None if market_pending or stop_missing else _consistency_report(consistency, hydrated)
-    _unusable = {"SIDE_INVALID", "ENTRY_INVALID", "STOP_INVALID", "TARGETS_INVALID"}
+    _unusable = {"SIDE_INVALID"}  # missing entry/stop/targets is a named partial, never a whole rejection
     if not market_pending and not stop_missing and (report is None or (not report.is_consistent and _unusable & set(report.errors))):
         return failed("AI_INCONSISTENT_DATA")   # a value that is not a number at all stays unread (D28b)
     _logic_flags = [] if (market_pending or stop_missing or report is None or report.is_consistent) else list(report.errors)
@@ -400,10 +408,10 @@ async def route_text_ai_first(
         # the model's reading. It travels named; the simulator's own sanity rule decides whether a result exists.
         record["review_flags"] = sorted(set(list(record.get("review_flags") or []) + _logic_flags))
         record["needs_review"] = True
-    pending_errors = ["STOP_MISSING"] if stop_missing else ["MARKET_ENTRY_PENDING"] if market_pending else _logic_flags
+    pending_errors = (["STOP_MISSING"] if stop_missing else []) + (["TARGETS_MISSING"] if not hydrated.get("targets") else []) + (["MARKET_ENTRY_PENDING"] if market_pending else []) + _logic_flags
     record["financial_consistency"] = {"is_consistent": not pending_errors, "errors": pending_errors,
                                        "warnings": list(report.warnings) if report else []}
-    return RoutingDecision(AI_PARSED, True, "PARTIAL" if stop_missing else "PARSED", "ai_service", record)
+    return RoutingDecision(AI_PARSED, True, "PARTIAL" if pending_errors else "PARSED", "ai_service", record)
 
 
 def make_http_ai_call(url: str, user_id: int, timeout: float = 20.0, ai_only: bool = False, *, historical_study: bool = False,
@@ -522,6 +530,19 @@ READ_ATTEMPTS = 3
 MIN_REREAD_SECONDS = 8.0
 
 
+_SIDE_WORDS = ("short", "long", "buy", "sell", "شراء", "بيع")
+_LEVEL_WORDS = ("entry", "stop", "target", "tp1", "tp", "sl", "cmp", "دخول", "وقف", "ايقاف", "إيقاف", "هدف", "الهدف", "اهداف", "أهداف")
+
+
+def _plan_suspect(text: str) -> bool:
+    """Classification only (never extraction): stated direction, a level word, at least three numbers."""
+    import re as _re
+    low = str(text or "").lower()
+    def _word(words):
+        return any(_re.search(r"(?<![a-z\u0600-\u06ff])" + _re.escape(w) + r"(?![a-z\u0600-\u06ff])", low) for w in words)
+    return len(_re.findall(r"\d+(?:[.,]\d+)?", low)) >= 3 and _word(_SIDE_WORDS) and _word(_LEVEL_WORDS)
+
+
 async def route_text_ai_first_verified(local, text, ai_call, consistency=None, deadline_seconds: float = AI_TOTAL_DEADLINE_SECONDS * 1.6,
                                        *, historical_study: bool = False, retain_missing_stop: bool = False):
     """Ask the AI, then check the reading against the post: every decimal price written in the post must be carried by
@@ -551,6 +572,8 @@ async def route_text_ai_first_verified(local, text, ai_call, consistency=None, d
                 best, best_unread = decision, []
             if getattr(decision, "failure_class", None) == "AI_UNUSABLE_DATA":
                 continue  # the model answered but left a required field empty (stop, targets): ask again
+            if getattr(decision, "failure_class", None) in ("AI_NO_SIGNAL", "AI_NO_SIGNAL_SUSPECT") and _plan_suspect(text):
+                continue  # plan vocabulary + numbers but "no signal": suspect verdict, ask again before refusing
             break  # failure or no-signal: the retry queue and the sweeper own the next attempt
         unread = unread_numbers(text, decision.data)
         if (best is None or best.outcome != AI_PARSED
