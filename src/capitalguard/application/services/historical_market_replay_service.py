@@ -1175,6 +1175,13 @@ class HistoricalMarketReplayService:
             result["market_assumed"] = bool(assumed)
             result["assumed_market"] = assumed
             result["market_fallback"] = fell_back
+            # Persist the series actually used on the run itself: a later
+            # duplicate card reads the stored record, and a transient return
+            # value left it saying the market was unspecified.
+            run = result.get("run")
+            if run is not None:
+                run.result_json = {**dict(run.result_json or {}), "assumed_market": assumed, "market_fallback": fell_back}
+                session.flush()
         return result
 
     def _replay_g6_checked(

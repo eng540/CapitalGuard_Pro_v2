@@ -44,3 +44,38 @@ def test_historical_result_card_is_clean_with_result_and_denominator():
         assert fragment in card
     for fragment in FORBIDDEN:
         assert fragment not in card, fragment
+
+
+def test_duplicate_historical_card_shows_complete_clean_result():
+    # Re-forward of an already registered post: the prior record's market,
+    # measured numbers and daily-close stop nature are values on the card,
+    # with no internal codes and no work statement.
+    card = build_single_result_card(
+        {"asset": "ETHUSDT", "side": "SHORT", "market": None,
+         "entry": "2920.72", "entry_high": "3083", "stop_loss": "3100",
+         "stop_close": "1d",
+         "targets": [{"price": 2900}, {"price": 2800}, {"price": 2700}]},
+        temporal_route="HISTORICAL_CANDIDATE",
+        replay_result={"status": "ALREADY_REGISTERED", "duplicate": True,
+                       "replay_status": "COMPLETED", "assumed_market": "FUTURES",
+                       "lifecycle_status": "CLOSED_TARGETS", "coverage_status": "FULL",
+                       "measurement": {"status": "CLOSED_TARGETS", "pnl_pct": "0.67",
+                                       "r_multiple": "0.67",
+                                       "result_contract": {"availability": "MEASURED",
+                                                           "value": "0.67", "denominator": 1,
+                                                           "basis": "MEASURED"}}}).text
+    for fragment in ("ETHUSDT", "SHORT", "Futures", "2920.72", "3100", "إغلاق شمعة 1D",
+                     "+0.67%", "المقام"):
+        assert fragment in card, fragment
+    for fragment in (*FORBIDDEN, "السوق غير محدد", "CLOSED_TARGETS", "FULL", "دورة الحياة"):
+        assert fragment not in card, fragment
+
+
+def test_financial_result_lines_carry_no_internal_codes():
+    from capitalguard.interfaces.telegram.financial_timeline import format_financial_replay_result
+    text = "\n".join(format_financial_replay_result(
+        {"lifecycle_status": "CLOSED_TARGETS", "replay_status": "COMPLETED",
+         "coverage_status": "FULL", "net_pnl_pct": "0.67"}))
+    assert "+0.67%" in text
+    for fragment in ("CLOSED_TARGETS", "FULL", "دورة الحياة", "التغطية:"):
+        assert fragment not in text, fragment
