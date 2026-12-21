@@ -15,7 +15,9 @@ from typing import Any, Callable, Mapping, Sequence
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
-from capitalguard.application.display_presentation import display_ref_or_unavailable
+from capitalguard.application.display_presentation import (
+    direction_label_ar, display_ref_or_unavailable, reason_label_ar, status_label_ar,
+)
 from ..formatting.arabic_user_copy import REPLAY_COVERAGE, replay_coverage_label, replay_event_label
 from .financial_timeline import format_financial_replay_result
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
@@ -772,7 +774,7 @@ def build_single_result_card(
     elif outcome.get("status") or outcome.get("reported_pnl_pct") is not None or outcome.get("derived_pnl_pct") is not None:
         lines.append("النتيجة الموجودة في الرسالة المصدر (لم تُعتبر Replay موثقًا):")
         if outcome.get("status") is not None:
-            lines.append(f"الحالة: <code>{_text(outcome.get('status'))}</code>")
+            lines.append(f"الحالة: {status_label_ar(outcome.get('status'))}")
         if outcome.get("reported_pnl_pct") is not None:
             lines.append(f"النتيجة المذكورة: <code>{_text(outcome.get('reported_pnl_pct'))}%</code>")
         if outcome.get("derived_pnl_pct") is not None:
@@ -823,27 +825,10 @@ _C_BUCKET_AR = {
     "closed_without_measurement": "مغلقة بلا قياس مكتمل",
 }
 
-_C_REASON_AR = {
-    "SHARES_INVALID": "حصص إغلاق غير صالحة",
-    "SHARES_UNKNOWN": "حصص إغلاق غير معروفة",
-    "NO_MEASUREMENT": "لا قياس متاح",
-    "NO_RESULT": "لا نتيجة موثقة",
-    "EXITS_INCOMPLETE": "مخارج غير مكتملة",
-    "INVALID_VALUE": "قيمة غير صالحة",
-    "UNPARSABLE_VALUE": "قيمة غير قابلة للقراءة",
-    "INVALID_DERIVATION_INPUT": "مدخلات اشتقاق غير صالحة",
-    "PARTIAL_REALIZED_ONLY": "تحقق جزئي فقط",
-    "INCOMPLETE_ALLOCATION": "توزيع غير مكتمل",
-    "AMBIGUOUS": "التباس في الترتيب",
-}
-
-
 def _c_reason_ar(code) -> str:
-    """Arabic display name for a not-measurable reason code; unknown codes stay visible but escaped."""
-    from html import escape as _esc
-
-    key = str(code or "")
-    return _C_REASON_AR.get(key) or _esc(key)
+    """Arabic display name for a not-measurable reason code, from the one
+    presenter; an unknown code is named unavailable, never echoed raw."""
+    return reason_label_ar(code)
 
 _C_BASIS_AR = {
     "MEASURED": "قياس من أحداث السوق المخزنة",
@@ -856,16 +841,8 @@ _C_BASIS_AR = {
 
 def _c_basis_mix_ar(basis_mix: Mapping[str, Any]) -> str:
     return " · ".join(
-        f"{_C_BASIS_AR.get(str(k), _text(str(k)))} {_text(v)}" for k, v in sorted(basis_mix.items())
+        f"{_C_BASIS_AR.get(str(k), 'أساس غير متاح')} {_text(v)}" for k, v in sorted(basis_mix.items())
     )
-
-
-_C_R_REASON_AR = {
-    "NO_MEASURABLE_CLOSED": "لا نتائج مغلقة مقاسة",
-    "INCOMPLETE_RESULTS": "النتائج المشمولة غير مكتملة",
-    "RISK_SERIES_NOT_STORED": "لا سلسلة مخاطر مخزنة للتجميع",
-    "MIXED_BASES": "أسس النتائج غير موحدة",
-}
 
 
 def _c_contract_lines(contract: Mapping[str, Any]) -> list[str]:
@@ -887,7 +864,7 @@ def _c_contract_lines(contract: Mapping[str, Any]) -> list[str]:
     lines = ["", "<b>نتيجة الدفعة ومصير مدخلاتها:</b>"]
     lines.append(f"المدخلات المستلمة: {_text(inputs.get('received'))}")
     bucket_parts = [
-        f"{_C_BUCKET_AR.get(key, _text(key))} {_text(value)}"
+        f"{_C_BUCKET_AR.get(key, 'خانة غير متاحة')} {_text(value)}"
         for key, value in breakdown.items() if value
     ]
     if bucket_parts:
@@ -902,7 +879,7 @@ def _c_contract_lines(contract: Mapping[str, Any]) -> list[str]:
         excluded = denominator.get("excluded") or {}
         exclusion_labels = {"duplicate": "مكررة سبق تسجيلها", "extraction_failed": "تعذر استخراجها",
                             "incomplete": "دون نتيجة مكتملة", "active": "نشطة ولم تُغلق"}
-        terms = " · ".join(f"{exclusion_labels.get(key, _C_BUCKET_AR.get(key, _text(key)))} {_text(value)}" for key, value in excluded.items())
+        terms = " · ".join(f"{exclusion_labels.get(key, _C_BUCKET_AR.get(key, 'خانة غير متاحة'))} {_text(value)}" for key, value in excluded.items())
         lines.append(f"خارج مقام القياس: {terms or 'لا استبعادات'}")
     closed_records = measurable.get("closed_records") or 0
     lines.append(
@@ -936,10 +913,10 @@ def _c_contract_lines(contract: Mapping[str, Any]) -> list[str]:
     if contract.get("active_partial"):
         lines.append(f"نشطة محققة جزئياً: {_text(contract.get('active_partial'))}")
     if r_block.get("availability") != "MEASURED":
-        reason_ar = _C_R_REASON_AR.get(str(r_block.get("reason") or ""), str(r_block.get("reason") or "غير مؤهل"))
+        reason_ar = reason_label_ar(r_block.get("reason")) if r_block.get("reason") else "غير مؤهل"
         lines.append(f"R الإجمالي: غير مؤهل — {reason_ar}")
     if r_block.get('denominator_exclusions'):
-        lines.append('خارج مقام R: ' + ' · '.join(f"{_C_BUCKET_AR.get(k, _text(k))}: {_text(n)}" for k, n in r_block['denominator_exclusions'].items()))
+        lines.append('خارج مقام R: ' + ' · '.join(f"{_C_BUCKET_AR.get(k, 'خانة غير متاحة')}: {_text(n)}" for k, n in r_block['denominator_exclusions'].items()))
     return lines
 
 
@@ -1049,7 +1026,7 @@ def build_batch_summary(
             targets = _value(item, "targets", _value(item, "take_profits"))
             leverage = _value(item, "leverage")
             leverage_part = f" · رافعة {_text(leverage)}" if leverage else ""
-            lines.append(f"{index}. <code>{_text(asset)}</code> · {_text(side)} · دخول {_text(entry)} · وقف {_text(stop_loss)}{leverage_part}")
+            lines.append(f"{index}. <code>{_text(asset)}</code> · {direction_label_ar(side)} · دخول {_text(entry)} · وقف {_text(stop_loss)}{leverage_part}")
             if _value(item, "_needs_review"):
                 lines.append("   ⚠️ تحتاج مراجعة: لم تُطابَق بعض القيم مع نص الرسالة")
             if _value(item, "_closed_result"):

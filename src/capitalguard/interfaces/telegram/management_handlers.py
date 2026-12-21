@@ -53,6 +53,7 @@ from capitalguard.interfaces.telegram.auth import require_active_user, get_db_us
 from capitalguard.infrastructure.db.models import User, UserTradeStatusEnum
 from capitalguard.domain.protection_policy import ProtectionPolicyError
 from capitalguard.domain.entities import UserType as UserTypeEntity
+from capitalguard.application.display_presentation import display_ref_or_unavailable, status_label_ar
 from capitalguard.application.services.scalar_source_access import resolve_scalar_source
 from capitalguard.application.services.trade_service import TradeService
 from capitalguard.application.services.plan_source_access import authorize_plan_source, carries_plan
@@ -66,14 +67,17 @@ from capitalguard.infrastructure.observability.swallow import log_swallowed as _
 
 log = logging.getLogger(__name__)
 
-async def _render_observed_card(context, rec, *, channel_refresh=False, channel_decision=False):
+async def _render_observed_card(context, rec, *, channel_refresh=False, channel_decision=False,
+                                include_recorded_close=False):
     notifier = getattr(context, 'bot_data', {}).get('services', {}).get('notifier')
     if isinstance(notifier, TelegramNotifier):
         return await notifier.render_trade_card(
             rec, context.bot.username, channel_refresh=channel_refresh,
-            channel_decision=channel_decision, raise_on_error=channel_decision)
+            channel_decision=channel_decision, raise_on_error=channel_decision,
+            include_recorded_close=include_recorded_close)
     return await build_trade_card_text(
-        rec, context.bot.username, raise_on_error=channel_decision, channel_decision=channel_decision)
+        rec, context.bot.username, raise_on_error=channel_decision, channel_decision=channel_decision,
+        include_recorded_close=include_recorded_close)
 
 
 class _MessageEditOutcome(Enum):
@@ -228,6 +232,13 @@ def _user_error_text(exc: BaseException) -> str:
     if type(exc) not in (ValueError, ProtectionPolicyError):
         return _GENERIC_ERROR_TEXT
     msg = str(exc)
+    if msg in ("Not found", "Rec not found", "User not found.") or re.fullmatch(r"Trade #\d{1,18} not found", msg):
+        return "❌ العنصر غير موجود أو لم يعد متاحاً لحسابك."
+    if msg == "Closed":
+        return "❌ العنصر مغلق؛ لم يُغيَّر شيء."
+    _cannot_close = re.fullmatch(r"Cannot close\. Status is ([A-Z_]{1,20})", msg)
+    if _cannot_close:
+        return f"❌ لا يمكن الإغلاق الآن؛ الحالة: {status_label_ar(_cannot_close[1])}."
     if msg in (HIT_TARGET_CHANGED, HIT_TARGET_UNPROVEN):
         return f"❌ {msg}"
     if msg in _SAFE_VALIDATION_MESSAGES or any(p.fullmatch(msg) for p in _SAFE_VALIDATION_PATTERNS):
@@ -387,7 +398,7 @@ class PortfolioController:
                     return
         res = confirm_user_trade_market(db_session, db_user.id, trade_id, market, allow_watch=allow_watch, allow_watch_flip=spot_flip is not None)
         if not res.get("ok"):
-            await update.callback_query.answer(_CONFIRM_MARKET_REFUSALS.get(res.get("reason"), "⚠️ Not found."), show_alert=bool(res.get("watch")))
+            await update.callback_query.answer(_CONFIRM_MARKET_REFUSALS.get(res.get("reason"), "⚠️ العنصر غير موجود أو أُغلق."), show_alert=bool(res.get("watch")))
             return
         follow = None
         if res.get("watch") and res.get("confirmed"):
@@ -691,9 +702,11 @@ class PortfolioController:
                                              analysis_only=bool(delivery_id) and getattr(rec_entity, 'status', None) == 'CLOSED')
 
             # The Arabic decision template is used with or without a bound
-            # analysis link; the link changes the buttons/answer only.
+            # analysis link. Recorded close details enter the refreshed card
+            # only when no link is bound; a linked card stays concise.
             has_analysis = has_channel_analysis(kb)
-            text = await _render_observed_card(context, rec_entity, channel_refresh=True, channel_decision=True)
+            text = await _render_observed_card(context, rec_entity, channel_refresh=True, channel_decision=True,
+                                               include_recorded_close=not has_analysis)
             outcome = await _edit_message_outcome(context.bot, query.message.chat_id, query.message.message_id, text, kb)
             if has_analysis:
                 message = {
@@ -968,6 +981,73 @@ async def resolve_pending_reminder_callback(
     return "🚫 أُلغيت التوصية قبل التفعيل. لم يُسجَّل دخول ولا نتيجة."
 
 
+
+def _reminder_remaining_ids(query, prefix: str, acted_id: int) -> list[int]:
+    """Ids still actionable on a reminder notice, from callback data only.
+
+    The previous message text and button labels are never re-saved: a notice
+    sent before the Arabic presenter can carry a row number or a raw mode
+    (``WATCH``), and re-editing it verbatim would keep that on screen.
+    """
+    ids: list[int] = []
+    markup = getattr(query.message, "reply_markup", None)
+    for row in (getattr(markup, "inline_keyboard", None) or []):
+        for btn in row:
+            parts = (getattr(btn, "callback_data", "") or "").split(":")
+            if len(parts) == 3 and parts[0] == prefix and parts[2].isdigit():
+                item_id = int(parts[2])
+                if item_id != acted_id and item_id not in ids:
+                    ids.append(item_id)
+    return ids
+
+
+def _pending_reminder_refresh(db_session, db_user, query, acted_id: int, outcome: str):
+    """Rebuilt (text, keyboard) for a pending notice after one action.
+
+    Remaining rows are re-read under the analyst's own account and rendered
+    by the same reminder text/keyboard builders as a fresh notice; rows no
+    longer owned or pending drop out instead of keeping stale display text.
+    """
+    from capitalguard.application.services.pending_reminder_service import reminder_text
+    from capitalguard.infrastructure.db.models import Recommendation, RecommendationStatusEnum
+    from capitalguard.interfaces.telegram.keyboards import pending_reminder_keyboard
+
+    recs = []
+    for rec_id in _reminder_remaining_ids(query, "pending_reminder", acted_id):
+        rec = db_session.get(Recommendation, rec_id)
+        if rec is not None and db_user is not None and rec.analyst_id == db_user.id \
+                and rec.status == RecommendationStatusEnum.PENDING:
+            recs.append(rec)
+    if not recs:
+        return outcome, None
+    text = reminder_text(recs) + "\n" + outcome
+    keyboard = pending_reminder_keyboard(
+        [(rec.id, f"{rec.asset} · {display_ref_or_unavailable(getattr(rec, 'public_ref', None))}") for rec in recs]
+    )
+    return text, keyboard
+
+
+def _tracked_reminder_refresh(db_session, db_user, query, acted_id: int, outcome: str):
+    """Tracked-notice twin of ``_pending_reminder_refresh`` (owner-scoped)."""
+    from capitalguard.application.services.pending_reminder_service import tracked_reminder_text
+    from capitalguard.infrastructure.db.models import UserTrade, UserTradeStatusEnum
+    from capitalguard.interfaces.telegram.keyboards import tracked_reminder_keyboard
+
+    trades = []
+    for trade_id in _reminder_remaining_ids(query, "tracked_reminder", acted_id):
+        trade = db_session.get(UserTrade, trade_id)
+        if trade is not None and db_user is not None and trade.user_id == db_user.id \
+                and trade.status in (UserTradeStatusEnum.WATCHLIST, UserTradeStatusEnum.PENDING_ACTIVATION):
+            trades.append(trade)
+    if not trades:
+        return outcome, None
+    text = tracked_reminder_text(trades) + "\n" + outcome
+    keyboard = tracked_reminder_keyboard(
+        [(t.id, f"{t.asset} · {display_ref_or_unavailable(getattr(t, 'public_ref', None))}") for t in trades]
+    )
+    return text, keyboard
+
+
 @uow_transaction
 async def on_pending_reminder_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user=None, **kwargs):
     query = update.callback_query
@@ -980,32 +1060,21 @@ async def on_pending_reminder_callback(update: Update, context: ContextTypes.DEF
     lifecycle = get_service(context, "lifecycle_service", LifecycleService)
     try:
         outcome = await resolve_pending_reminder_callback(action, rec_id, db_user, db_session, lifecycle)
-    except PermissionError as e:
-        await query.answer(str(e), show_alert=True)
+    except PermissionError:
+        await query.answer("لا يمكن إلغاء توصية ليست من توصياتك.", show_alert=True)
         return
-    except ValueError as e:
+    except ValueError:
         # e.g. the recommendation activated since the notice; cancelling needs a real exit price
         # and belongs in the control panel.
         await query.answer("تعذّر الإلغاء من هنا.", show_alert=True)
         return
     await query.answer(outcome)
     try:
-        from capitalguard.interfaces.telegram.keyboards import pending_reminder_keyboard
-        # Keep every other rec on the notice actionable: rebuild the keyboard without the acted
-        # row instead of replacing the whole text (which would drop the keyboard entirely).
-        remaining: list[int] = []
-        markup = getattr(query.message, "reply_markup", None)
-        for row in (getattr(markup, "inline_keyboard", None) or []):
-            for btn in row:
-                parts = (getattr(btn, "callback_data", "") or "").split(":")
-                if len(parts) == 3 and parts[0] == "pending_reminder" and parts[2].isdigit() and int(parts[2]) != rec_id:
-                    remaining.append((int(parts[2]), (getattr(btn, "text", "") or "").split(" ", 2)[-1] if len((getattr(btn, "text", "") or "").split(" ", 2)) > 2 else "العنصر"))
-        lines = (getattr(query.message, "text", "") or "").split("\n")
-        new_lines = lines + [outcome]
-        await query.edit_message_text(
-            "\n".join(new_lines),
-            reply_markup=pending_reminder_keyboard(remaining) if remaining else None,
-        )
+        # Keep every other rec on the notice actionable, rebuilt from the
+        # record (never the previous message text, which may predate the
+        # Arabic presenter and carry a row number or raw mode).
+        text, keyboard = _pending_reminder_refresh(db_session, db_user, query, rec_id, outcome)
+        await query.edit_message_text(text, reply_markup=keyboard)
     except Exception as _e:
         # The answer already reached the analyst; a stale notice message that cannot be edited is
         # cosmetic and must not fail the handler, but it is always logged.
@@ -1052,28 +1121,16 @@ async def on_tracked_reminder_callback(update: Update, context: ContextTypes.DEF
     lifecycle = get_service(context, "lifecycle_service", LifecycleService)
     try:
         outcome = await resolve_tracked_reminder_callback(action, trade_id, db_user, db_session, lifecycle)
-    except PermissionError as e:
-        await query.answer(str(e), show_alert=True)
+    except PermissionError:
+        await query.answer("هذا العنصر ليس من عناصر حسابك.", show_alert=True)
         return
-    except ValueError as e:
+    except ValueError:
         await query.answer("تعذّر الإلغاء من هنا.", show_alert=True)
         return
     await query.answer(outcome)
     try:
-        from capitalguard.interfaces.telegram.keyboards import tracked_reminder_keyboard
-        remaining: list[int] = []
-        markup = getattr(query.message, "reply_markup", None)
-        for kb_row in (getattr(markup, "inline_keyboard", None) or []):
-            for btn in kb_row:
-                parts = (getattr(btn, "callback_data", "") or "").split(":")
-                if len(parts) == 3 and parts[0] == "tracked_reminder" and parts[2].isdigit() and int(parts[2]) != trade_id:
-                    remaining.append((int(parts[2]), (getattr(btn, "text", "") or "").split(" ", 2)[-1] if len((getattr(btn, "text", "") or "").split(" ", 2)) > 2 else "العنصر"))
-        lines = (getattr(query.message, "text", "") or "").split("\n")
-        new_lines = lines + [outcome]
-        await query.edit_message_text(
-            "\n".join(new_lines),
-            reply_markup=tracked_reminder_keyboard(remaining) if remaining else None,
-        )
+        text, keyboard = _tracked_reminder_refresh(db_session, db_user, query, trade_id, outcome)
+        await query.edit_message_text(text, reply_markup=keyboard)
     except Exception as _e:
         log.warning("tracked reminder: could not edit notice message trade_id=%s error_type=%s", trade_id, type(_e).__name__)
 

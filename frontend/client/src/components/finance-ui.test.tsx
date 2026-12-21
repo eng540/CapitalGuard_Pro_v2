@@ -1,5 +1,5 @@
 import React from "react";
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { KpiCard, PreviewNotice, StatusPill, qualifiedDisplayRef } from "./finance-ui";
 
@@ -25,6 +25,25 @@ describe("CapitalGuard finance UI", () => {
     expect(screen.getByText("حالة غير معرّفة في الواجهة")).toBeTruthy();
     expect(screen.getByTitle("حالة غير معرّفة في الواجهة")).toBeTruthy();
     expect(document.body.textContent).not.toMatch(/Replay|FUTURE_STATE/);
+  });
+
+  it("labels every owner-approval preview state in Arabic, never the undefined fallback", () => {
+    const states: Array<[string, string]> = [
+      ["DRY_RUN", "فحص دون تنفيذ"], ["VALIDATED", "تم التحقق"],
+      ["DUPLICATE", "مكررة"], ["REJECTED", "مرفوضة"],
+      ["REJECTED_CHANNEL", "رُفضت: قناة غير مطابقة"],
+      ["REJECTED_ORIGIN", "رُفضت: المنشأ غير قابل للتحقق"],
+      ["REJECTED_PLAN_LIMIT", "رُفضت: بلغت حد الخطة"],
+      ["REJECTED_TIMESTAMP", "رُفضت: وقت غير صالح"],
+      ["INGESTED", "استُوعبت"], ["AWAITING_AI_READ", "بانتظار القراءة"],
+    ];
+    const { container } = render(<>{states.map(([value]) => <StatusPill key={value} value={value} />)}</>);
+    for (const [value, label] of states) {
+      expect(within(container).getByText(label)).toBeTruthy();
+      expect(within(container).queryByTitle(value)).toBeNull();
+    }
+    expect(container.textContent).not.toContain("حالة غير معرّفة في الواجهة");
+    expect(container.textContent).not.toMatch(/DRY_RUN|VALIDATED|DUPLICATE|REJECTED/);
   });
 
   it("distinguishes a live Core read model from preview data", () => {

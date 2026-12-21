@@ -65,8 +65,8 @@ async def test_text_input_plain_value_error_with_secret_is_generic(monkeypatch, 
 
 
 @pytest.mark.parametrize("exc,expected", [
-    (ValueError("Trade #12 not found"), "❌ Error: Trade #12 not found"),
-    (ValueError("Cannot close. Status is CLOSED"), "❌ Error: Cannot close. Status is CLOSED"),
+    (ValueError("Trade #12 not found"), "❌ العنصر غير موجود أو لم يعد متاحاً لحسابك."),
+    (ValueError("Cannot close. Status is CLOSED"), "❌ لا يمكن الإغلاق الآن؛ الحالة: توصية مغلقة."),
     (ValueError("Invalid SL: " + SECRET), "❌ Error: Invalid stop loss."),
     (ValueError("Invalid Targets: " + SECRET), "❌ Error: Invalid targets."),
     (ValueError("Cannot move to BE: " + SECRET), "❌ Error: Cannot move stop to breakeven."),
@@ -228,7 +228,6 @@ def test_pattern_slots_and_wrapped_prefix_reject_smuggled_text(msg):
 
 
 @pytest.mark.parametrize("msg", [
-    "Trade #5 not found",
     "LONG breakeven SL cannot be more than 0.5% above entry.",
     "SHORT breakeven SL cannot be more than 1.5% below entry.",
     "Target 2 price invalid.",
