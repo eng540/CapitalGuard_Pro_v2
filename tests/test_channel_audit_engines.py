@@ -967,6 +967,573 @@ def test_public_profit_veto_checks_english_structured_level_families(level):
 
 
 
+@pytest.mark.parametrize("text", [
+    "في حاله الإغلاق\nTP1 hit",
+    "هل تحقق الهدف؟\nTP1 hit",
+    "الدخول عند سعر 100\nTP1 hit",
+])
+def test_target_hit_line_inside_condition_question_or_plan_is_not_excluded_claim(text):
+    from types import SimpleNamespace
+    receipt = SimpleNamespace(raw_text=text, metadata_json={}, validation_status="STAGED",
+                              source_message_timestamp=AT)
+    # Veto runs before the shared multi-line claim label is accepted: the
+    # post enters ordinary extraction/replay, so even an unresolved reading
+    # remains in the denominator instead of EXCLUDED/SUCCESS_CLAIM.
+    assert audit._initial_item(receipt, now=AT + timedelta(days=2)) is None
+    unresolved = audit._report_item("1", audit.AuditItemState.NON_AUDITABLE,
+                                    "STANDALONE_LEVELS_NOT_PROVEN", classification="REVIEW_REQUIRED")
+    assert audit._summarize([unresolved], scope_complete=True)["denominator"] == 1
+
+
+def test_plain_target_hit_line_remains_excluded_success_claim():
+    from types import SimpleNamespace
+    receipt = SimpleNamespace(raw_text="TP1 hit", metadata_json={}, validation_status="STAGED",
+                              source_message_timestamp=AT)
+    state, reason, label = audit._initial_item(receipt, now=AT + timedelta(days=2))
+    assert state.value == "EXCLUDED" and reason == label["kind"] == "SUCCESS_CLAIM"
+
+
+@pytest.mark.parametrize("text", [
+    # Same clean closed card, percent result stated before its explicitly
+    # actual/historical exit: line order never changes classification.
+    "Trade closed\nResult: +6%\nActual Exit: 115",
+    "Trade closed\nResult: +6%\nHistorical Exit: 115",
+    "تم إغلاق الصفقة\nالنتيجة: +6%\nسعر الخروج الفعلي: 115",
+    "تم إغلاق الصفقة\nالنتيجة: +6%\nالخروج الفعلي: 115",
+])
+def test_closed_card_percent_before_actual_exit_remains_excluded(text):
+    from types import SimpleNamespace
+    receipt = SimpleNamespace(raw_text=text, metadata_json={}, validation_status="STAGED",
+                              source_message_timestamp=AT)
+    state, reason, label = audit._initial_item(receipt, now=AT + timedelta(days=2))
+    assert state.value == "EXCLUDED" and reason == label["kind"] == "SUCCESS_CLAIM"
+    assert audit._audit_classification(text)["kind"] == "SUCCESS_CLAIM"
+    # No numbered target is claimed in these cards, so no target index.
+    assert label["claimed_target_index"] is None
+
+
+@pytest.mark.parametrize("text", [
+    "Trade closed\nExit: 115",
+    "تم إغلاق الصفقة\nسعر الخروج: 115",
+])
+def test_explicit_closed_result_card_with_labelled_exit_remains_excluded_claim(text):
+    from types import SimpleNamespace
+    receipt = SimpleNamespace(raw_text=text, metadata_json={}, validation_status="STAGED",
+                              source_message_timestamp=AT)
+    # The labelled exit price is the stated result, not a written plan level:
+    # the written-level veto must not swallow an explicit result card.
+    state, reason, label = audit._initial_item(receipt, now=AT + timedelta(days=2))
+    assert state.value == "EXCLUDED" and reason == label["kind"] == "SUCCESS_CLAIM"
+    # The closed-card exemption is for the claim label only; the public
+    # profit-claim gate keeps its existing written-level veto.
+    assert not audit._public_profit_claim("تم تحقيق ربح\nTrade closed\nExit: 115")
+
+
+@pytest.mark.parametrize("text", [
+    "في حاله الإغلاق\nTP1 hit",
+    "هل تحقق الهدف؟\nTP1 hit",
+    RAW + "\nTP1 hit",
+])
+def test_saved_vetoed_claim_is_never_linked_compared_or_excluded(monkeypatch, text):
+    from types import SimpleNamespace
+
+    def row(message_id, at, body, item, reply_to=None):
+        return SimpleNamespace(source_message_id=message_id, source_message_timestamp=at,
+                               source_reply_to_message_id=reply_to,
+                               raw_text=body, metadata_json={"channel_audit_item": item})
+
+    original = row(1, AT, RAW, {"message_id": "1", "state": "FULL_REPLAY", "reason": "CLOSED_TARGETS",
+                                "classification": "COMPLETE", "asset": "BTCUSDT", "side": "LONG",
+                                "replay_activated_at": (AT + timedelta(minutes=30)).isoformat(),
+                                "replay_target_hits": [{"index": 1, "at": (AT + timedelta(hours=1)).isoformat()}]})
+    # Saved exactly as the faulty replay path left it: non-auditable receipt
+    # carrying a SUCCESS_CLAIM label and claimed target, replying to a valid
+    # original whose TP1 was hit. It must not claim that hit.
+    vetoed = row(2, AT + timedelta(hours=2), text,
+                 {"message_id": "2", "state": "NON_AUDITABLE", "reason": "STANDALONE_LEVELS_NOT_PROVEN",
+                  "classification": "SUCCESS_CLAIM", "claimed_target_index": 1,
+                  "claim_vs_replay": "ORIGINAL_REPLAY_TP1_HIT"}, reply_to=1)
+    monkeypatch.setattr(audit, "_receipt_rows", lambda session, batch_id: [original, vetoed])
+    audit._link_updates_and_claims(None, 1)
+    item = vetoed.metadata_json["channel_audit_item"]
+    assert item["classification"] == "REVIEW_REQUIRED"
+    for field in ("linked_message_id", "claim_vs_replay", "claim_target_hit_at",
+                  "claim_unresolved_reason", "claimed_target_index"):
+        assert field not in item
+    summary = audit._summarize([original.metadata_json["channel_audit_item"], item], scope_complete=True)
+    assert summary["denominator"] == 2 and summary["excluded"] == 0
+
+
+def test_vetoed_post_with_valid_reader_terms_relabels_as_own_plan_not_claim():
+    projection = {"status": "SUCCESS", "canonical": {"asset": "BTCUSDT", "side": "LONG", "entry": 100,
+                  "stop_loss": 90, "targets": [{"price": 110}]}}
+    for text in ("في حاله الإغلاق\nTP1 hit", "هل تحقق الهدف؟\nTP1 hit", RAW + "\nTP1 hit"):
+        label = audit._audit_classification(text, projection)
+        assert label["kind"] == "COMPLETE"
+        assert label["claimed_target_index"] is None and label["claim_comparison"] is None
+
+
+@pytest.mark.asyncio
+async def test_written_plan_reply_with_target_line_stays_in_coverage_without_claim(isolated):
+    with isolated() as session:
+        key = audit.reserve_public_audit(session, actor_id=1, source=SOURCE).id
+    plan = RAW + "\nTP1 hit"
+
+    def snapshot(source, *, on_progress, limits=None):
+        return PublicChannelSnapshot(source, datetime.now(timezone.utc), (
+            PublicPostSnapshot(1, AT, RAW, False, False),
+            PublicPostSnapshot(2, AT + timedelta(hours=2), plan, False, False, reply_to_message_id=1),
+        ), 1, True)
+
+    async def extractor(text, actor):
+        return await fixture_reader(text, actor, expected=text)
+
+    await audit.execute_public_audit(key, sessions=isolated, read_source=snapshot,
+                                     extractor=extractor, provider=PriceFixture())
+    with isolated() as session:
+        result = audit.public_audit_status(session, actor_id=1, audit_id=key)
+    items = {item["message_id"]: item for item in result["items"]}
+    reply = items["2"]
+    # End to end after re-reading: no claim label, link or comparison, and
+    # the post stays in the coverage denominator beside the original.
+    assert reply.get("classification") != "SUCCESS_CLAIM"
+    assert reply["state"] != "EXCLUDED"
+    for field in ("linked_message_id", "claim_vs_replay", "claim_target_hit_at",
+                  "claim_unresolved_reason", "claimed_target_index"):
+        assert field not in reply
+    assert result["report"]["denominator"] == 2
+    assert result["report"]["excluded"] == 0
+
+
+@pytest.mark.parametrize("text", [
+    # Condition/question about closing with an isolated TP1 line: the claim
+    # veto must not let the shared update wording re-enter as an excluded
+    # UPDATE_OF_ORIGINAL that never reaches the reader.
+    "إن أغلقنا الصفقة بإغلاق الهدف\nTP1 hit",
+    "إن أغلقنا الصفقة بإغلاق الهدف\nTP1",
+    "هل إغلاق الصفقة عند الهدف مناسب؟\nTP1 hit",
+    "هل إغلاق الصفقة عند الهدف مناسب؟\nTP1",
+    # Closed-result card mixed with prospective written entry/stop/target:
+    # the exit-price exemption is scoped to the stated result only.
+    "Trade closed\nExit: 115\nEntry: 100\nSL: 90\nTP1: 110\nTP1 hit",
+    "تم إغلاق الصفقة\nسعر الخروج: 115\nدخول: 100\nوقف: 90\nهدف: 110\nTP1 hit",
+])
+def test_condition_question_or_mixed_card_is_not_excluded_update_or_claim(text):
+    from types import SimpleNamespace
+    receipt = SimpleNamespace(raw_text=text, metadata_json={}, validation_status="STAGED",
+                              source_message_timestamp=AT)
+    # None sends the post to the reader/ordinary path and keeps it in the
+    # denominator; it is neither an excluded claim nor an excluded update.
+    assert audit._initial_item(receipt, now=AT + timedelta(days=2)) is None
+    assert audit._audit_classification(text)["kind"] == "REVIEW_REQUIRED"
+
+
+@pytest.mark.parametrize("text", ["تحديث: إغلاق الصفقة", "Update: close the position"])
+def test_genuine_explicit_update_remains_excluded_update(text):
+    from types import SimpleNamespace
+    receipt = SimpleNamespace(raw_text=text, metadata_json={}, validation_status="STAGED",
+                              source_message_timestamp=AT)
+    state, reason, label = audit._initial_item(receipt, now=AT + timedelta(days=2))
+    assert state.value == "EXCLUDED" and reason == "UPDATE_OF_ORIGINAL"
+    assert label["kind"] == "UPDATE"
+
+
+def test_saved_seven_post_receipt_keeps_vetoed_posts_in_denominator(monkeypatch):
+    from types import SimpleNamespace
+
+    def row(message_id, at, body, item, reply_to=None):
+        return SimpleNamespace(source_message_id=message_id, source_message_timestamp=at,
+                               source_reply_to_message_id=reply_to,
+                               raw_text=body, metadata_json={"channel_audit_item": item})
+
+    original = row(1, AT, RAW, {"message_id": "1", "state": "FULL_REPLAY", "reason": "CLOSED_TARGETS",
+                                "classification": "COMPLETE", "asset": "BTCUSDT", "side": "LONG",
+                                "replay_activated_at": (AT + timedelta(minutes=30)).isoformat(),
+                                "replay_target_hits": [{"index": 1, "at": (AT + timedelta(hours=1)).isoformat()}]})
+    # Saved exactly as the faulty paths left them: condition/question replies
+    # excluded as UPDATE and already linked/compared, the mixed closed card
+    # excluded as a claim granted the original TP1 hit.
+    vetoed = [
+        row(2, AT + timedelta(hours=2), "إن أغلقنا الصفقة بإغلاق الهدف\nTP1 hit",
+            {"message_id": "2", "state": "EXCLUDED", "reason": "UPDATE_OF_ORIGINAL",
+             "classification": "UPDATE", "linked_message_id": "1",
+             "claim_vs_replay": "ORIGINAL_REPLAY_CLOSED_TARGETS"}, reply_to=1),
+        row(3, AT + timedelta(hours=2), "هل إغلاق الصفقة عند الهدف مناسب؟\nTP1 hit",
+            {"message_id": "3", "state": "EXCLUDED", "reason": "UPDATE_OF_ORIGINAL",
+             "classification": "UPDATE", "linked_message_id": "1",
+             "claim_vs_replay": "ORIGINAL_REPLAY_CLOSED_TARGETS"}, reply_to=1),
+        row(4, AT + timedelta(hours=2),
+            "Trade closed\nExit: 115\nEntry: 100\nSL: 90\nTP1: 110\nTP1 hit",
+            {"message_id": "4", "state": "EXCLUDED", "reason": "SUCCESS_CLAIM",
+             "classification": "SUCCESS_CLAIM", "claimed_target_index": 1, "linked_message_id": "1",
+             "claim_vs_replay": "ORIGINAL_REPLAY_TP1_HIT"}, reply_to=1),
+    ]
+    # Clean explicit claims stay excluded, linked and compared as before.
+    claims = [
+        row(5, AT + timedelta(hours=2), "Trade closed\nExit: 115",
+            {"message_id": "5", "state": "EXCLUDED", "reason": "SUCCESS_CLAIM",
+             "classification": "SUCCESS_CLAIM"}, reply_to=1),
+        row(6, AT + timedelta(hours=2), "تم إغلاق الصفقة\nسعر الخروج: 115",
+            {"message_id": "6", "state": "EXCLUDED", "reason": "SUCCESS_CLAIM",
+             "classification": "SUCCESS_CLAIM"}, reply_to=1),
+        row(7, AT + timedelta(hours=2), "TP1 hit",
+            {"message_id": "7", "state": "EXCLUDED", "reason": "SUCCESS_CLAIM",
+             "classification": "SUCCESS_CLAIM", "claimed_target_index": 1}, reply_to=1),
+    ]
+    rows = [original, *vetoed, *claims]
+    monkeypatch.setattr(audit, "_receipt_rows", lambda session, batch_id: rows)
+    audit._link_updates_and_claims(None, 1)
+    for receipt in vetoed:
+        item = receipt.metadata_json["channel_audit_item"]
+        assert item["classification"] == "REVIEW_REQUIRED"
+        assert item["state"] == "NON_AUDITABLE"
+        assert item["reason"] == "STANDALONE_LEVELS_NOT_PROVEN"
+        for field in ("linked_message_id", "claim_vs_replay", "claim_target_hit_at",
+                      "claim_unresolved_reason", "claimed_target_index"):
+            assert field not in item
+    for receipt in claims:
+        item = receipt.metadata_json["channel_audit_item"]
+        assert item["state"] == "EXCLUDED" and item["classification"] == "SUCCESS_CLAIM"
+        assert item["linked_message_id"] == "1"
+        assert item["claim_vs_replay"] == "ORIGINAL_REPLAY_TP1_HIT"
+    summary = audit._summarize([r.metadata_json["channel_audit_item"] for r in rows], scope_complete=True)
+    # The vetoed condition/question/mixed posts are back in the denominator:
+    # 7 observed, only the 3 clean claims excluded, denominator 4.
+    assert summary["observed"] == 7
+    assert summary["excluded"] == 3
+    assert summary["denominator"] == 4
+
+
+def test_saved_genuine_update_stays_linked_and_compared(monkeypatch):
+    from types import SimpleNamespace
+
+    def row(message_id, at, body, item, reply_to=None):
+        return SimpleNamespace(source_message_id=message_id, source_message_timestamp=at,
+                               source_reply_to_message_id=reply_to,
+                               raw_text=body, metadata_json={"channel_audit_item": item})
+
+    original = row(1, AT, RAW, {"message_id": "1", "state": "FULL_REPLAY", "reason": "CLOSED_TARGETS",
+                                "classification": "COMPLETE", "asset": "BTCUSDT", "side": "LONG",
+                                "replay_activated_at": (AT + timedelta(minutes=30)).isoformat(),
+                                "replay_target_hits": [{"index": 1, "at": (AT + timedelta(hours=1)).isoformat()}]})
+    update = row(2, AT + timedelta(hours=2), "تحديث: إغلاق الصفقة",
+                 {"message_id": "2", "state": "EXCLUDED", "reason": "UPDATE_OF_ORIGINAL",
+                  "classification": "UPDATE"}, reply_to=1)
+    monkeypatch.setattr(audit, "_receipt_rows", lambda session, batch_id: [original, update])
+    audit._link_updates_and_claims(None, 1)
+    item = update.metadata_json["channel_audit_item"]
+    assert item["state"] == "EXCLUDED" and item["classification"] == "UPDATE"
+    assert item["linked_message_id"] == "1"
+    assert item["claim_vs_replay"] == "ORIGINAL_REPLAY_CLOSED_TARGETS"
+
+
+def test_vetoed_update_and_mixed_card_with_valid_reader_terms_relabel_as_own_plan():
+    projection = {"status": "SUCCESS", "canonical": {"asset": "BTCUSDT", "side": "LONG", "entry": 100,
+                  "stop_loss": 90, "targets": [{"price": 110}]}}
+    for text in ("إن أغلقنا الصفقة بإغلاق الهدف\nTP1 hit",
+                 "هل إغلاق الصفقة عند الهدف مناسب؟\nTP1 hit",
+                 "Trade closed\nExit: 115\nEntry: 100\nSL: 90\nTP1: 110\nTP1 hit",
+                 "تم إغلاق الصفقة\nسعر الخروج: 115\nدخول: 100\nوقف: 90\nهدف: 110\nTP1 hit"):
+        label = audit._audit_classification(text, projection)
+        assert label["kind"] == "COMPLETE"
+        assert label["claimed_target_index"] is None and label["claim_comparison"] is None
+
+
+@pytest.mark.asyncio
+async def test_seven_post_audit_keeps_condition_question_and_mixed_in_denominator(isolated):
+    from types import SimpleNamespace
+    with isolated() as session:
+        key = audit.reserve_public_audit(session, actor_id=1, source=SOURCE).id
+    condition = "إن أغلقنا الصفقة بإغلاق الهدف\nTP1 hit"
+    question = "هل إغلاق الصفقة عند الهدف مناسب؟\nTP1 hit"
+    mixed = "Trade closed\nExit: 115\nEntry: 100\nSL: 90\nTP1: 110\nTP1 hit"
+    posts = (
+        PublicPostSnapshot(1, AT, RAW, False, False),
+        PublicPostSnapshot(2, AT + timedelta(hours=2), condition, False, False, reply_to_message_id=1),
+        PublicPostSnapshot(3, AT + timedelta(hours=2), question, False, False, reply_to_message_id=1),
+        PublicPostSnapshot(4, AT + timedelta(hours=2), mixed, False, False, reply_to_message_id=1),
+        PublicPostSnapshot(5, AT + timedelta(hours=2), "Trade closed\nExit: 115", False, False,
+                           reply_to_message_id=1),
+        PublicPostSnapshot(6, AT + timedelta(hours=2), "تم إغلاق الصفقة\nسعر الخروج: 115", False, False,
+                           reply_to_message_id=1),
+        PublicPostSnapshot(7, AT + timedelta(hours=2), "TP1 hit", False, False, reply_to_message_id=1),
+    )
+
+    def snapshot(source, *, on_progress, limits=None):
+        return PublicChannelSnapshot(source, datetime.now(timezone.utc), posts, 1, True)
+
+    read_texts = []
+
+    async def extractor(text, actor):
+        read_texts.append(text)
+        return await fixture_reader(text, actor) if text == RAW else (SimpleNamespace(outcome="NON_SIGNAL"), None)
+
+    await audit.execute_public_audit(key, sessions=isolated, read_source=snapshot,
+                                     extractor=extractor, provider=PriceFixture())
+    with isolated() as session:
+        result = audit.public_audit_status(session, actor_id=1, audit_id=key)
+    items = {item["message_id"]: item for item in result["items"]}
+    # The vetoed posts reached the reader instead of being excluded at
+    # intake as UPDATE/SUCCESS_CLAIM; the clean claims never did.
+    assert {condition, question, mixed} <= set(read_texts)
+    assert "Trade closed\nExit: 115" not in read_texts and "TP1 hit" not in read_texts
+    for message_id in ("2", "3", "4"):
+        item = items[message_id]
+        assert item["state"] != "EXCLUDED"
+        assert item.get("classification") not in {"SUCCESS_CLAIM", "UPDATE"}
+        for field in ("linked_message_id", "claim_vs_replay", "claim_target_hit_at",
+                      "claim_unresolved_reason", "claimed_target_index"):
+            assert field not in item
+    for message_id in ("5", "6", "7"):
+        assert items[message_id]["state"] == "EXCLUDED"
+        assert items[message_id]["classification"] == "SUCCESS_CLAIM"
+    assert result["report"]["observed"] == 7
+    assert result["report"]["excluded"] == 3
+    assert result["report"]["denominator"] == 4
+
+
+@pytest.mark.parametrize("text", [
+    # Closed card (exit 115) followed by the next recommendation carrying
+    # its own exit-labelled level (120): only the card's one proven exit is
+    # exempt, the second exit is a prospective written level.
+    "Trade closed\nExit: 115\nNext recommendation\nExit: 120",
+    "تم إغلاق الصفقة\nسعر الخروج: 115\nالتوصية التالية\nسعر الخروج: 120",
+    "Trade closed\nExit: 115\nNext recommendation\nExit: 120\nTP1 hit",
+    "تم إغلاق الصفقة\nسعر الخروج: 115\nالتوصية التالية\nسعر الخروج: 120\nTP1 hit",
+    "Trade closed\nExit price: 115\nNext recommendation\nExit price: 120",
+    "تم إغلاق الصفقة\nسعر الإغلاق: 115\nالتوصية التالية\nسعر الإغلاق: 120",
+])
+def test_closed_card_with_second_exit_level_is_not_excluded_claim_or_update(text):
+    from types import SimpleNamespace
+    receipt = SimpleNamespace(raw_text=text, metadata_json={}, validation_status="STAGED",
+                              source_message_timestamp=AT)
+    # None sends the mixed post to the reader/ordinary path and keeps it in
+    # the denominator; it is neither an excluded claim nor an excluded update.
+    assert audit._initial_item(receipt, now=AT + timedelta(days=2)) is None
+    assert audit._audit_classification(text)["kind"] == "REVIEW_REQUIRED"
+    projection = {"status": "SUCCESS", "canonical": {"asset": "BTCUSDT", "side": "LONG", "entry": 100,
+                  "stop_loss": 90, "targets": [{"price": 110}]}}
+    label = audit._audit_classification(text, projection)
+    assert label["kind"] == "COMPLETE"
+    assert label["claimed_target_index"] is None and label["claim_comparison"] is None
+
+
+def test_saved_closed_card_with_second_exit_is_never_linked_compared_or_excluded(monkeypatch):
+    from types import SimpleNamespace
+
+    def row(message_id, at, body, item, reply_to=None):
+        return SimpleNamespace(source_message_id=message_id, source_message_timestamp=at,
+                               source_reply_to_message_id=reply_to,
+                               raw_text=body, metadata_json={"channel_audit_item": item})
+
+    original = row(1, AT, RAW, {"message_id": "1", "state": "FULL_REPLAY", "reason": "CLOSED_TARGETS",
+                                "classification": "COMPLETE", "asset": "BTCUSDT", "side": "LONG",
+                                "replay_activated_at": (AT + timedelta(minutes=30)).isoformat(),
+                                "replay_target_hits": [{"index": 1, "at": (AT + timedelta(hours=1)).isoformat()}]})
+    # Saved exactly as the faulty exemption left them: mixed closed-card
+    # posts excluded as claims, linked to the original and granted its TP1.
+    mixed = [
+        row(2, AT + timedelta(hours=2), "Trade closed\nExit: 115\nNext recommendation\nExit: 120",
+            {"message_id": "2", "state": "EXCLUDED", "reason": "SUCCESS_CLAIM",
+             "classification": "SUCCESS_CLAIM", "claimed_target_index": 1, "linked_message_id": "1",
+             "claim_vs_replay": "ORIGINAL_REPLAY_TP1_HIT"}, reply_to=1),
+        row(3, AT + timedelta(hours=2), "تم إغلاق الصفقة\nسعر الخروج: 115\nالتوصية التالية\nسعر الخروج: 120",
+            {"message_id": "3", "state": "EXCLUDED", "reason": "SUCCESS_CLAIM",
+             "classification": "SUCCESS_CLAIM", "claimed_target_index": 1, "linked_message_id": "1",
+             "claim_vs_replay": "ORIGINAL_REPLAY_TP1_HIT"}, reply_to=1),
+    ]
+    # Clean explicit closed cards stay excluded, linked and compared.
+    claims = [
+        row(4, AT + timedelta(hours=2), "Trade closed\nExit: 115",
+            {"message_id": "4", "state": "EXCLUDED", "reason": "SUCCESS_CLAIM",
+             "classification": "SUCCESS_CLAIM"}, reply_to=1),
+        row(5, AT + timedelta(hours=2), "تم إغلاق الصفقة\nسعر الخروج: 115",
+            {"message_id": "5", "state": "EXCLUDED", "reason": "SUCCESS_CLAIM",
+             "classification": "SUCCESS_CLAIM"}, reply_to=1),
+    ]
+    rows = [original, *mixed, *claims]
+    monkeypatch.setattr(audit, "_receipt_rows", lambda session, batch_id: rows)
+    audit._link_updates_and_claims(None, 1)
+    for receipt in mixed:
+        item = receipt.metadata_json["channel_audit_item"]
+        assert item["classification"] == "REVIEW_REQUIRED"
+        assert item["state"] == "NON_AUDITABLE"
+        assert item["reason"] == "STANDALONE_LEVELS_NOT_PROVEN"
+        for field in ("linked_message_id", "claim_vs_replay", "claim_target_hit_at",
+                      "claim_unresolved_reason", "claimed_target_index"):
+            assert field not in item
+    for receipt in claims:
+        item = receipt.metadata_json["channel_audit_item"]
+        assert item["state"] == "EXCLUDED" and item["classification"] == "SUCCESS_CLAIM"
+        assert item["linked_message_id"] == "1"
+        assert item["claim_vs_replay"] == "ORIGINAL_REPLAY_TP1_HIT"
+    summary = audit._summarize([r.metadata_json["channel_audit_item"] for r in rows], scope_complete=True)
+    assert summary["observed"] == 5
+    assert summary["excluded"] == 2
+    assert summary["denominator"] == 3
+
+
+@pytest.mark.asyncio
+async def test_closed_card_with_second_exit_reaches_reader_and_stays_in_denominator(isolated):
+    from types import SimpleNamespace
+    with isolated() as session:
+        key = audit.reserve_public_audit(session, actor_id=1, source=SOURCE).id
+    mixed_en = "Trade closed\nExit: 115\nNext recommendation\nExit: 120"
+    mixed_ar = "تم إغلاق الصفقة\nسعر الخروج: 115\nالتوصية التالية\nسعر الخروج: 120"
+    posts = (
+        PublicPostSnapshot(1, AT, RAW, False, False),
+        PublicPostSnapshot(2, AT + timedelta(hours=2), mixed_en, False, False, reply_to_message_id=1),
+        PublicPostSnapshot(3, AT + timedelta(hours=2), mixed_ar, False, False, reply_to_message_id=1),
+        PublicPostSnapshot(4, AT + timedelta(hours=2), "Trade closed\nExit: 115", False, False,
+                           reply_to_message_id=1),
+        PublicPostSnapshot(5, AT + timedelta(hours=2), "تم إغلاق الصفقة\nسعر الخروج: 115", False, False,
+                           reply_to_message_id=1),
+    )
+
+    def snapshot(source, *, on_progress, limits=None):
+        return PublicChannelSnapshot(source, datetime.now(timezone.utc), posts, 1, True)
+
+    read_texts = []
+
+    async def extractor(text, actor):
+        read_texts.append(text)
+        return await fixture_reader(text, actor) if text == RAW else (SimpleNamespace(outcome="NON_SIGNAL"), None)
+
+    await audit.execute_public_audit(key, sessions=isolated, read_source=snapshot,
+                                     extractor=extractor, provider=PriceFixture())
+    with isolated() as session:
+        result = audit.public_audit_status(session, actor_id=1, audit_id=key)
+    items = {item["message_id"]: item for item in result["items"]}
+    # The mixed posts reached the reader instead of being excluded at intake
+    # as SUCCESS_CLAIM; the clean closed cards never did.
+    assert {mixed_en, mixed_ar} <= set(read_texts)
+    assert "Trade closed\nExit: 115" not in read_texts
+    assert "تم إغلاق الصفقة\nسعر الخروج: 115" not in read_texts
+    for message_id in ("2", "3"):
+        item = items[message_id]
+        assert item["state"] != "EXCLUDED"
+        assert item.get("classification") not in {"SUCCESS_CLAIM", "UPDATE"}
+        for field in ("linked_message_id", "claim_vs_replay", "claim_target_hit_at",
+                      "claim_unresolved_reason", "claimed_target_index"):
+            assert field not in item
+    for message_id in ("4", "5"):
+        assert items[message_id]["state"] == "EXCLUDED"
+        assert items[message_id]["classification"] == "SUCCESS_CLAIM"
+    assert result["report"]["observed"] == 5
+    assert result["report"]["excluded"] == 2
+    assert result["report"]["denominator"] == 3
+@pytest.mark.parametrize("text", [
+    "Trade closed\nResult: +6%\nNext recommendation\nExit: 120",
+    "Trade closed\nResult: +6%\nExit: 120",
+    "تم إغلاق الصفقة\nالنتيجة: +6%\nالتوصية التالية\nسعر الخروج: 120",
+    "Trade closed\nResult: +6%\nدخول بعد 100",
+    "هل نغلق الصفقة عند الهدف؟",
+])
+def test_percent_card_next_plan_and_closing_question_reach_reader(text):
+    from types import SimpleNamespace
+    receipt = SimpleNamespace(raw_text=text, metadata_json={}, validation_status="STAGED",
+                              source_message_timestamp=AT)
+    # The next plan's exit/entry level is not bound to the percent card's
+    # closed span, and a closing question is not excluded analysis: both
+    # enter ordinary extraction and remain in the denominator unresolved.
+    assert audit._initial_item(receipt, now=AT + timedelta(days=2)) is None
+    assert audit._audit_classification(text)["kind"] == "REVIEW_REQUIRED"
+
+
+@pytest.mark.parametrize("text", [
+    "Trade closed\nExit: 115\nResult: +6%",
+    "تم إغلاق الصفقة\nسعر الخروج: 115\nالنتيجة: +6%",
+])
+def test_closed_card_exit_before_percent_result_remains_excluded(text):
+    from types import SimpleNamespace
+    receipt = SimpleNamespace(raw_text=text, metadata_json={}, validation_status="STAGED",
+                              source_message_timestamp=AT)
+    state, reason, label = audit._initial_item(receipt, now=AT + timedelta(days=2))
+    assert state.value == "EXCLUDED" and reason == label["kind"] == "SUCCESS_CLAIM"
+
+
+
+@pytest.mark.parametrize("text", [
+    # Analytical Arabic closing question carrying an Arabic target line:
+    # the shared classifier first derives SUCCESS_CLAIM from the target
+    # line, so the veto must suppress the analysis label in that same
+    # branch or the post is excluded ANALYSIS_WITHOUT_NUMBERS at intake
+    # and never reaches the reader.
+    "تحليل\nهل نغلق الصفقة عند الهدف؟\nتحقق الهدف",
+    "تحليل\nهل نغلق الصفقة؟\nتم تحقيق الهدف",
+    "تحليل السوق\nهل نغلق الصفقة عند الهدف؟\nتحقق الهدف",
+])
+def test_analysis_closing_question_with_arabic_target_line_reaches_reader(text):
+    from types import SimpleNamespace
+    receipt = SimpleNamespace(raw_text=text, metadata_json={}, validation_status="STAGED",
+                              source_message_timestamp=AT)
+    # None sends the post to the reader/ordinary path before any exclusion;
+    # it stays in the denominator with no claim/update/analysis label and
+    # no claimed target to link or compare.
+    assert audit._initial_item(receipt, now=AT + timedelta(days=2)) is None
+    label = audit._audit_classification(text)
+    assert label["kind"] == "REVIEW_REQUIRED"
+    assert label["claimed_target_index"] is None and label["claim_comparison"] is None
+
+
+@pytest.mark.parametrize("text,reason", [
+    # Plain analysis with no condition/question keeps its excluded label:
+    # suppressing analysis is scoped to the non-statement veto only.
+    ("تحليل السوق دون أرقام واضحة", "ANALYSIS_WITHOUT_NUMBERS"),
+    ("تحليل\nتحقق الهدف", "SUCCESS_CLAIM"),
+])
+def test_plain_analysis_and_unquestioned_target_line_stay_excluded(text, reason):
+    from types import SimpleNamespace
+    receipt = SimpleNamespace(raw_text=text, metadata_json={}, validation_status="STAGED",
+                              source_message_timestamp=AT)
+    state, initial_reason, label = audit._initial_item(receipt, now=AT + timedelta(days=2))
+    assert state.value == "EXCLUDED" and initial_reason == reason
+    assert label["kind"] == reason
+
+
+@pytest.mark.asyncio
+async def test_analysis_closing_question_is_read_and_kept_in_denominator(isolated):
+    from types import SimpleNamespace
+    with isolated() as session:
+        key = audit.reserve_public_audit(session, actor_id=1, source=SOURCE).id
+    question = "تحليل\nهل نغلق الصفقة عند الهدف؟\nتحقق الهدف"
+    posts = (
+        PublicPostSnapshot(1, AT, RAW, False, False),
+        PublicPostSnapshot(101, AT + timedelta(hours=2), question, False, False, reply_to_message_id=1),
+        PublicPostSnapshot(102, AT + timedelta(hours=2), "في حاله الإغلاق\nTP1 hit", False, False,
+                           reply_to_message_id=1),
+        PublicPostSnapshot(103, AT + timedelta(hours=2), "Trade closed\nResult: +6%\nExit: 120", False, False,
+                           reply_to_message_id=1),
+    )
+
+    def snapshot(source, *, on_progress, limits=None):
+        return PublicChannelSnapshot(source, datetime.now(timezone.utc), posts, 1, True)
+
+    read_texts = []
+
+    async def extractor(text, actor):
+        read_texts.append(text)
+        return await fixture_reader(text, actor) if text == RAW else (SimpleNamespace(outcome="NON_SIGNAL"), None)
+
+    await audit.execute_public_audit(key, sessions=isolated, read_source=snapshot,
+                                     extractor=extractor, provider=PriceFixture())
+    with isolated() as session:
+        result = audit.public_audit_status(session, actor_id=1, audit_id=key)
+    items = {item["message_id"]: item for item in result["items"]}
+    # The analytical closing question reached the reader itself instead of
+    # being excluded at intake and only relabelled by the link pass.
+    assert question in read_texts
+    item = items["101"]
+    assert item["state"] == "NON_AUDITABLE"
+    assert item.get("classification") not in {"SUCCESS_CLAIM", "UPDATE", "ANALYSIS_WITHOUT_NUMBERS"}
+    for field in ("linked_message_id", "claim_vs_replay", "claim_target_hit_at",
+                  "claim_unresolved_reason", "claimed_target_index"):
+        assert field not in item
+    assert result["report"]["observed"] == 4
+    assert result["report"]["excluded"] == 0
+    assert result["report"]["denominator"] == 4
+
+
 def test_public_profit_separate_waiting_status_is_not_a_closing_condition():
     assert audit._public_profit_claim("#BTCUSDT #ETHUSDT\nتم تحقيق ربح في بعضها والبقية في الانتظار")
 

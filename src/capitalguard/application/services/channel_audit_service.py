@@ -26,6 +26,7 @@ from .channel_audit_scope import (
     PublicChannelSource, channel_audit_globally_paused, execution_scope_limits, legacy_scope_limits,
     recorded_scope_limits, resolve_confirmed_scope_limits, summarize_audit_sample,
 )
+from .closed_result import classify_closed_result
 from .historical_ai_routing import AI_PARSED, NON_SIGNAL, NO_LOCAL, PROVIDER_FAILURE, make_http_ai_call
 from .historical_ai_shadow import gate_ai_decision, live_record, make_ai_first_call, read_verified_historical_text
 from .historical_channel_classification import ANALYSIS_WITHOUT_NUMBERS, REVIEW_REQUIRED, UPDATE, classify_message
@@ -420,6 +421,171 @@ _PUBLIC_WRITTEN_LEVEL = re.compile(
 )
 
 
+# The one written level a closed-result card may state without becoming a
+# prospective plan: its labelled exit price, exactly as closed_result
+# recognises it ("Exit: 115", "Exit price: 115", "سعر الخروج: 115"). The
+# exemption is scoped to that single span only, never to the whole post and
+# never to every exit-labelled level in it: a second exit price beside the
+# card (the next recommendation's "Exit: 120") is a prospective level.
+_CLOSED_RESULT_EXIT = re.compile(
+    r"(?:actual|historical)\s+(?:exit|close)(?:\s*price)?\s*[:：]?[^\w\n]{0,12}[\d,]+(?:\.\d+)?"
+    r"|(?:exit|close)\s*price\s*[:：]?[^\w\n]{0,12}[\d,]+(?:\.\d+)?"
+    r"|(?<![\w])exit\s*[:：][^\w\n]{0,12}[\d,]+(?:\.\d+)?"
+    r"|سعر\s*(?:الخروج|الإغلاق)\s+الفعلي\s*[:：]?\s*[\d,]+(?:\.\d+)?"
+    r"|(?:الخروج|الإغلاق)\s+الفعلي\s*[:：]?\s*[\d,]+(?:\.\d+)?"
+    r"|سعر\s*(?:الخروج|الإغلاق)\s*[:：]?\s*[\d,]+(?:\.\d+)?", re.I)
+# An exit explicitly labelled actual/historical is the finished trade's own
+# exit wherever the card states it -- before or after its percent result.
+# A plain "Exit:" after a percent result keeps the v5 reading: it may be
+# the next plan's prospective level, so it still vetoes.
+_HISTORICAL_EXIT_LABEL = re.compile(
+    r"\b(?:actual|historical)\s+(?:exit|close)\b|(?:الخروج|الإغلاق)\s+الفعلي", re.I)
+
+
+_NEXT_PLAN_HEADING = re.compile(
+    r"(?im)^[^\n]*(?:next|new)\s+(?:recommendation|trade|signal|setup)\b"
+    r"|^[^\n]*(?:التوصية|الصفقة|الإشارة)\s+(?:التالية|الجديدة)\b"
+    r"|^[^\n]*(?:توصية|صفقة|إشارة)\s+(?:جديدة|تالية)\b")
+_PERCENT_RESULT = re.compile(
+    r"(?i)(?:result|profit|النتيجة|الربح)[^\n%٪]{0,24}[+-]?[\d,]+(?:\.\d+)?\s*[%٪]"
+    r"|[+-][\d,]+(?:\.\d+)?\s*[%٪]")
+_ENTRY_AFTER_LEVEL = re.compile(
+    r"(?i)(?:entry|enter)\s+(?:after|above|over)\s*(?:(?:break|breaking|close above)\s+)?[:：]?\s*[\d,]+(?:\.\d+)?"
+    r"|(?:الدخول|دخول)\s+بعد\s+(?:(?:كسر|اختراق|تجاوز|الإغلاق فوق)\s+)?[:：]?\s*[\d,]+(?:\.\d+)?")
+
+
+def _without_proven_closed_exit(markers, text):
+    """Drop only an exit span bound to the closed-result span itself.
+
+    An exit is exempt only as the first exit-labelled level in the same
+    heading-delimited segment that closed_result proves closed. A plain
+    exit label is exempt only before that segment states a complete
+    percent result: a percent card followed by a next-plan ``Exit: 120``
+    -- with or without a next heading -- never borrows the card's closure,
+    the exit stays a written prospective level and vetoes the claim label.
+    An exit explicitly labelled actual/historical ("Actual Exit: 115",
+    "سعر الخروج الفعلي: 115") is the finished trade's own exit in either
+    order, so a clean closed card stating its percent result before its
+    actual exit keeps the exemption exactly as the exit-first order does;
+    swapping two lines of the same card never changes its classification.
+    Any second exit stays and vetoes likewise.
+    """
+    headings = [m.start() for m in _NEXT_PLAN_HEADING.finditer(markers)]
+    bounds = [0, *headings, len(markers)]
+    for match in _CLOSED_RESULT_EXIT.finditer(markers):
+        seg_start = max(b for b in bounds if b <= match.start())
+        seg_end = min(b for b in bounds if b > match.start())
+        segment = markers[seg_start:seg_end]
+        if _CLOSED_RESULT_EXIT.search(segment).start() != match.start() - seg_start:
+            continue
+        historical = bool(_HISTORICAL_EXIT_LABEL.search(match.group(0)))
+        if not historical and _PERCENT_RESULT.search(markers[seg_start:match.start()]):
+            continue
+        closed = classify_closed_result((text or markers)[seg_start:seg_end])
+        proven = (closed or {}).get("exit_price")
+        stated = re.search(r"[\d,]+(?:\.\d+)?$", match.group(0)).group(0).replace(",", "")
+        if not proven and historical and re.search(
+                r"trade\s*closed|final\s*close|net\s*result|تم\s*إغلاق\s*الصفقة|نتيجة\s*الصفقة",
+                segment, re.I):
+            # closed_result parses neither the actual/historical label nor
+            # an Arabic percent result; the segment's own closed marker
+            # (the same markers closed_result requires) plus the explicit
+            # historical label prove this span is the finished exit.
+            proven = stated
+        if not proven:
+            continue
+
+        def normalised(value):
+            return value.rstrip("0").rstrip(".") if "." in value else value
+
+        if normalised(stated) != normalised(proven):
+            continue
+        return markers[:match.start()] + " " + markers[match.end():]
+    return markers
+
+
+def _non_statement(text):
+    """Condition/question wording: never a retrospective claim or an update."""
+    return bool(_PUBLIC_NON_STATEMENT.search((text or "").translate(_PUBLIC_MARKER_FOLD)))
+
+
+def _claim_label_vetoed(text):
+    """One veto for every audit path that could accept a success-claim label.
+
+    A condition or question is never a retrospective claim. A written plan
+    level likewise leaves the post to ordinary extraction/replay. An
+    explicit closed-result card is exempt only for its one proven labelled
+    exit price (the stated result, not a prospective level), so "Trade
+    closed / Exit: 115" and the Arabic form stay claims; any other written
+    level in the same post -- entry/stop/target, or a second exit price for
+    the next recommendation -- is a prospective plan beside the card and
+    vetoes it. These markers extract no price and give no recommendation
+    authority.
+    """
+    markers = (text or "").translate(_PUBLIC_MARKER_FOLD)
+    if _PUBLIC_NON_STATEMENT.search(markers):
+        return True
+    cleaned = _without_proven_closed_exit(markers, text)
+    return bool(_PUBLIC_WRITTEN_LEVEL.search(cleaned) or _ENTRY_AFTER_LEVEL.search(cleaned))
+
+
+def _audit_classification(text, projection=None):
+    """Classify for the audit with the claim veto applied before any label.
+
+    Initial intake, replay after the reader returns, and claim linking all
+    go through here, so a vetoed post can never carry SUCCESS_CLAIM (or a
+    claimed target) in one path after being cleared in another. Suppressing
+    the claim re-derives the ordinary label from the same text/projection:
+    a complete written plan is COMPLETE and replays on its own terms, an
+    unresolved reading stays REVIEW_REQUIRED in the denominator. The update
+    wording is suppressed with it: a vetoed condition/question (or vetoed
+    written plan carrying a claim line) must not re-enter as an excluded
+    UPDATE linked to the original instead of reaching the reader. The
+    analysis wording is suppressed on the same non-statement condition: an
+    analytical closing question carrying an Arabic target line ("تحليل /
+    هل نغلق الصفقة عند الهدف؟ / تحقق الهدف") first derives the shared
+    SUCCESS_CLAIM label, so without this it would re-derive
+    ANALYSIS_WITHOUT_NUMBERS here and be excluded at intake before the
+    reader ever sees it, leaving the link pass to repair the label after
+    the fact. A genuine explicit update -- no condition, question or claim
+    line -- keeps its UPDATE label and stays linkable exactly as before,
+    and plain analysis with no condition/question keeps its excluded
+    ANALYSIS_WITHOUT_NUMBERS label.
+    """
+    classification = classify_message(text, projection)
+    kind = classification.get("kind")
+    if kind == "SUCCESS_CLAIM" and _claim_label_vetoed(text):
+        classification = classify_message(
+            text, projection, suppress_claim=True, suppress_update=True,
+            suppress_analysis=_non_statement(text))
+    elif kind == UPDATE and _non_statement(text):
+        classification = classify_message(text, projection, suppress_claim=True, suppress_update=True)
+    elif kind == ANALYSIS_WITHOUT_NUMBERS and _non_statement(text):
+        # An Arabic closing question mentioning a target is not analysis to
+        # exclude before the reader: it stays in the denominator.
+        classification = classify_message(
+            text, projection, suppress_claim=True, suppress_update=True, suppress_analysis=True)
+    return classification
+
+
+def _saved_label_vetoed(kind, text):
+    """Whether a saved SUCCESS_CLAIM/UPDATE label is vetoed by its own text.
+
+    A saved claim is vetoed whenever the claim veto fires. A saved update is
+    vetoed when the text is a condition/question, or when it carries a claim
+    line inside a vetoed written plan (the reclassified-update shape); a
+    genuine explicit update is never vetoed here.
+    """
+    if kind == "SUCCESS_CLAIM":
+        return _claim_label_vetoed(text)
+    if kind == ANALYSIS_WITHOUT_NUMBERS:
+        return _non_statement(text)
+    if kind == UPDATE:
+        return _non_statement(text) or (
+            _claim_label_vetoed(text) and classify_message(text).get("kind") == "SUCCESS_CLAIM")
+    return False
+
+
 def _public_profit_claim(text):
     # Only an opening assertion (possibly after asset tags), not a match
     # restarted on a later line after a condition or a question. Any written
@@ -434,7 +600,7 @@ def _public_profit_claim(text):
 def _initial_item(receipt, *, now):
     meta = receipt.metadata_json or {}
     raw = receipt.raw_text or ""
-    classification = classify_message(raw)
+    classification = _audit_classification(raw)
     if classification.get("kind") == REVIEW_REQUIRED and _public_profit_claim(raw):
         classification = {**classification, "kind": "SUCCESS_CLAIM", "claimed_target_index": None}
     kind = classification.get("kind")
@@ -609,6 +775,22 @@ def _link_updates_and_claims(session, batch_id):
     by_id = {receipt.source_message_id: (receipt, item) for receipt, item in rows if receipt.source_message_id is not None}
     for receipt, item in rows:
         kind = item.get("classification")
+        if _saved_label_vetoed(kind, receipt.raw_text or ""):
+            # A saved claim/update label on a condition/question/written
+            # plan is not evidence: strip every claim field, restore the
+            # post to the denominator if the label had excluded it, and
+            # never link or compare it against the original it replies to.
+            for stale in ("linked_message_id", "claim_vs_replay", "claim_target_hit_at",
+                          "claim_unresolved_reason", "claimed_target_index"):
+                item.pop(stale, None)
+            item["classification"] = REVIEW_REQUIRED
+            if item.get("state") == "EXCLUDED" and item.get("reason") in {"SUCCESS_CLAIM", "UPDATE_OF_ORIGINAL", ANALYSIS_WITHOUT_NUMBERS}:
+                item["state"] = AuditItemState.NON_AUDITABLE.value
+                item["reason"] = "STANDALONE_LEVELS_NOT_PROVEN"
+            receipt.metadata_json = {**(receipt.metadata_json or {}), "channel_audit_item": item}
+            if session is not None:
+                flag_modified(receipt, "metadata_json")
+            continue
         if kind not in {UPDATE, "SUCCESS_CLAIM"}:
             continue
         for stale in ("linked_message_id", "claim_target_hit_at", "claim_unresolved_reason"):
@@ -618,7 +800,7 @@ def _link_updates_and_claims(session, batch_id):
         found = by_id.get(parent_id) if parent_id is not None else None
         text = receipt.raw_text or ""
         if item.get("claimed_target_index") is None and not _public_profit_claim(text):
-            claimed = classify_message(text).get("claimed_target_index")
+            claimed = _audit_classification(text).get("claimed_target_index")
             if claimed is not None:
                 item["claimed_target_index"] = claimed
         if item.get("reason") == "DUPLICATE_TEXT":
@@ -662,7 +844,7 @@ def _replay_existing_engines(session, *, batch, receipt, record, provider=None):
     intake = HistoricalWebIntakeService()
     revision = intake.message_foundation.record_receipt(session, receipt=receipt)
     projection = intake.semantic_service.materialize_revision(session, revision_id=revision.id)
-    classification = classify_message(receipt.raw_text, projection)
+    classification = _audit_classification(receipt.raw_text, projection)
     kind = classification["kind"]
     terms = (projection.get("canonical") or {}) if isinstance(projection, dict) else {}
     extra = {"classification": kind, "risk": classification.get("risk"),
