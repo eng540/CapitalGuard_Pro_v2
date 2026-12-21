@@ -388,6 +388,7 @@ class HistoricalForwardingService:
 
         replay_payload = None
         canonical_signal_payload = None
+        signal = None
         if replay is not None:
             result = dict(replay.result_json or {})
             replay_payload = {
@@ -405,9 +406,20 @@ class HistoricalForwardingService:
                 "run_ref": replay.run_ref,
             }
 
+        run_reading: dict[str, Any] = {}
+        run_receipt_user = None
         if replay is not None:
             materialization = session.get(HistoricalSignalMaterialization, replay.materialization_id)
             signal = getattr(materialization, "signal", None) if materialization is not None else None
+            if materialization is not None:
+                # Evidence tied to this run itself: the receipt of the revision
+                # the materialization was built from. A later edited version's
+                # reading must never re-attribute this run's result.
+                revision = session.get(HistoricalMessageRevision, materialization.revision_id)
+                run_receipt = session.get(HistoricalForwardReceipt, revision.receipt_id) if revision is not None and revision.receipt_id else None
+                if run_receipt is not None:
+                    run_receipt_user = run_receipt.forwarding_user_id
+                    run_reading = dict(((run_receipt.metadata_json or {}).get("semantic_projection") or {}).get("canonical") or {})
             if signal is not None:
                 canonical_signal_payload = {
                     "asset": signal.asset,
@@ -433,18 +445,48 @@ class HistoricalForwardingService:
 
         if canonical_signal_payload is None:
             own_receipt = own_receipt_for_range
-        elif own_receipt_for_range is not None:
-            # Display only: the signal stores the first entry price; the second price of a stated range lives in the
-            # same user's first reading. It is added only when that reading's entry is the signal's entry.
-            first = dict(((own_receipt_for_range.metadata_json or {}).get("semantic_projection") or {}).get("canonical") or {})
+        elif run_reading and requesting_user_id is not None and run_receipt_user == requesting_user_id:
+            # Display only: the signal stores the first entry price; the second price of a stated range and the
+            # stop's close nature live in the reading this run was built from, when it is the same user's own.
+            # Added only when that reading's entry and stop are the signal's own.
+            first = run_reading
             high = first.get("entry_high")
             try:
-                if (high not in (None, "")
-                        and Decimal(str(first.get("entry"))) == Decimal(str(canonical_signal_payload.get("entry")))
+                if (Decimal(str(first.get("entry"))) == Decimal(str(canonical_signal_payload.get("entry")))
                         and Decimal(str(first.get("stop_loss"))) == Decimal(str(canonical_signal_payload.get("stop_loss")))):
-                    canonical_signal_payload["entry_high"] = str(high)
+                    if high not in (None, ""):
+                        canonical_signal_payload["entry_high"] = str(high)
+                    # The signal row stores the stop price only; its close nature
+                    # (e.g. daily close) lives in the same user's first reading.
+                    if first.get("stop_close"):
+                        canonical_signal_payload["stop_close"] = str(first["stop_close"])
             except (InvalidOperation, ValueError, TypeError):
                 logging.getLogger(__name__).warning("duplicate entry range skipped: stored prices not numeric")
+        if replay_payload is not None and signal is not None:
+            # The duplicate card shows the prior record's result complete: the
+            # market the simulation ran on and its measured numbers. Neither is
+            # persisted on the run (assumed_market was transient in replay_g6,
+            # measurement is computed from events), so rebuild both from the
+            # stored events exactly as the fresh path does; no re-simulation.
+            result = dict(replay.result_json or {})
+            assumed = result.get("assumed_market")
+            if not assumed and not signal.market:
+                # Older runs did not persist the series. The only admissible
+                # evidence is the market resolved in the reading this run was
+                # built from; today's policy, direction, or a later edited
+                # version must never re-attribute an old result. No evidence
+                # tied to the run means the market stays unspecified.
+                assumed = run_reading.get("market") or None
+            replay_payload["assumed_market"] = assumed
+            replay_payload["market_fallback"] = bool(result.get("market_fallback"))
+            measured: dict[str, Any] = {}
+            HistoricalForwardingService._attach_measurement(
+                measured, signal, result.get("events") or [],
+                {"run": replay, "assumed_market": assumed, "market_fallback": replay_payload["market_fallback"]},
+                str(replay.status), HistoricalForwardingService._utc(signal.decision_timestamp),
+            )
+            if measured.get("measurement"):
+                replay_payload["measurement"] = measured["measurement"]
         if canonical_signal_payload is not None:
             for key in ("entry", "stop_loss"):
                 canonical_signal_payload[key] = _plain_number(canonical_signal_payload.get(key))
@@ -1434,6 +1476,17 @@ class HistoricalForwardingService:
                             events = result.get("events") or []
                             replay = {**replay, "replay_status": str(healed_run.status), "event_count": result.get("event_count", len(events)), "last_event": events[-1].get("type") if events else None, "lifecycle_status": result.get("lifecycle_status"), "resolution_quality": result.get("resolution_quality"), "termination_reason": result.get("termination_reason"), "exit_timestamp": result.get("exit_timestamp"), "coverage_status": healed_run.coverage_status, "run_id": healed_run.id, "run_ref": healed_run.run_ref}
                             resolution["replay"] = replay
+                            # Re-read the resolution so market/measurement match the
+                            # run that now stands, never the superseded one.
+                            if receipt.source_chat_id is not None and receipt.source_message_id is not None:
+                                refreshed = self._duplicate_resolution(
+                                    session, source_chat_id=int(receipt.source_chat_id),
+                                    source_message_id=int(receipt.source_message_id),
+                                    requesting_user_id=receipt.forwarding_user_id,
+                                )
+                                if refreshed is not None and (refreshed.get("replay") or {}).get("run_id") == healed_run.id:
+                                    resolution = refreshed
+                                    replay = resolution.get("replay") or replay
                             receipt.metadata_json = {**(receipt.metadata_json or {}), "duplicate_resolution": resolution}
                             session.flush()
                             healed_status = str(healed_run.status)
@@ -1474,6 +1527,10 @@ class HistoricalForwardingService:
                     "termination_reason": replay.get("termination_reason"),
                     "exit_timestamp": replay.get("exit_timestamp"),
                     "coverage_status": replay.get("coverage_status"),
+                    "coverage_ratio": replay.get("coverage_ratio"),
+                    "assumed_market": replay.get("assumed_market"),
+                    "market_fallback": bool(replay.get("market_fallback")),
+                    "measurement": replay.get("measurement"),
                     "replay_run_id": replay.get("run_id"),
                     "duplicate": True,
                     "previous_receipt_id": resolution.get("previous_receipt_id"),

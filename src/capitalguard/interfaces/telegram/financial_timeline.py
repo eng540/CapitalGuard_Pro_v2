@@ -131,16 +131,16 @@ def format_financial_replay_result(replay: Mapping[str, Any] | None, *, events: 
     status = str(replay.get("replay_status") or replay.get("status") or "").upper()
     if lifecycle == "PENDING_ORDER" and (replay.get("entry_expired") or str(replay.get("termination_reason") or "").upper() == "ENTRY_EXPIRED"):
         lifecycle = "ENTRY_EXPIRED"   # D29
-    lines = ["<b>📊 النتيجة المالية للمحاكاة</b>", f"الحالة المالية: <code>{_text(_LIFECYCLE_LABELS.get(lifecycle, lifecycle))}</code>"]
+    lines = ["<b>📊 النتيجة المالية للمحاكاة</b>", f"الحالة المالية: <code>{_text(_LIFECYCLE_LABELS.get(lifecycle, 'غير محسومة بعد'))}</code>"]
     if status == "COMPLETED_UNVERIFIABLE":
-        lines.append("المحاكاة: <code>COMPLETED_UNVERIFIABLE</code> — اكتملت مع تعذر التحقق الكامل من ترتيب بعض الأحداث اللحظية.")
+        lines.append("المحاكاة: اكتملت مع تعذر التحقق الكامل من ترتيب بعض الأحداث اللحظية.")
         lines.append("⚠️ الإغلاق المالي حُسم، لكن تعذر التحقق الكامل من ترتيب الصفقات اللحظية داخل بعض الشموع.")
     elif status == "COMPLETED":
         lines.append("المحاكاة: اكتملت وفق الأدلة المتاحة.")
     elif status in {"PARTIAL_WINDOW", "REPLAY_PARTIAL"}:
         lines.append("المحاكاة: جزئية؛ لا توجد نتيجة تداول كاملة بسبب نقص التغطية التاريخية.")
     elif status:
-        lines.append(f"حالة المحاكاة: <code>{_text(status)}</code>")
+        lines.append("المحاكاة: لم تكتمل بعد.")
     net_pnl = next((replay[k] for k in ("net_pnl_pct", "pnl_pct", "realized_pnl_pct") if replay.get(k) is not None), None)
     if net_pnl is not None:
         try:
@@ -158,10 +158,8 @@ def format_financial_replay_result(replay: Mapping[str, Any] | None, *, events: 
         lines += ["", "<b>📜 سجل مسار التوصية</b>", "▫️ لم يلامس السعر نقطة الدخول خلال الأفق التاريخي المتحقق؛ لم تُفتح صفقة."]
     elif timeline:
         lines += ["", f"<b>📜 {REPLAY_EVENTS['heading']}</b>", REPLAY_EVENTS["explanation"], *timeline]
-    if lifecycle in _LIFECYCLE_LABELS:
-        lines.append(f"دورة الحياة: <code>{lifecycle}</code>")
-    if replay.get("coverage_status"):
-        lines.append(f"التغطية: <code>{_text(replay['coverage_status'])}</code>")
+    # Internal lifecycle/coverage codes stay in the record and analysis,
+    # never on the main card the trader receives.
     return lines
 
 
