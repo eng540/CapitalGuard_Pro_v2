@@ -14,9 +14,12 @@ def _decision(entry, kind="MARKET"):
                                             "stop_loss": 3100, "targets": [{"price": 2900}]})
 
 
-def _build(monkeypatch, entry, kind="MARKET", candle="1446.94"):
+def _build(monkeypatch, entry, kind="MARKET", candle="2950"):  # consistent with SHORT stop 3100 / target 2900
     async def read(raw, uid): return _decision(entry, kind)
-    async def candle_fn(raw, date, asset): return {"price": candle, "asset": asset}
+    async def candle_fn(raw, date, asset):
+        return {"price": candle, "source": "POST_TIME_CANDLE", "asset": asset,
+                "market": "FUTURES", "at": "2026-12-21T17:19:00+00:00",
+                "candle_at": "2026-12-21T17:19:00+00:00"} if candle else None
     monkeypatch.setattr(tsh, "read_signal_text", read)
     monkeypatch.setattr(tsh, "_resolve_market_entry", candle_fn)
     return asyncio.run(tsh.build_preview_from_text("x", 1, 5, None))
@@ -24,7 +27,7 @@ def _build(monkeypatch, entry, kind="MARKET", candle="1446.94"):
 
 def test_candle_entry_is_flagged_and_card_says_so(monkeypatch):
     p = _build(monkeypatch, None)
-    assert p["entry"] == "1446.94" and p["entry_resolved_from_market"] is True
+    assert p["entry"] == "2950" and p["entry_resolved_from_market"] is True
     assert NOTICE in tsh.render_preview_card(p)
 
 

@@ -1423,9 +1423,10 @@ async def market_entry_price(raw_text, post_time, symbols=None):
             except Exception as exc:
                 log.info("market entry candle not available: market=%s error_type=%s", market, type(exc).__name__)
                 continue
-            found = market_entry_mod.resolve_market_entry(candles, post_time)
+            found = market_entry_mod.resolve_market_entry_candle(candles, post_time)
             if found:
-                return {"price": format(found[0], "f"), "source": found[1], "asset": symbol, "market": market, "at": post_time.isoformat()}
+                return {"price": format(found[0], "f"), "source": found[1], "asset": symbol, "market": market,
+                        "at": post_time.isoformat(), "candle_at": found[2].isoformat()}
     return None
 
 
