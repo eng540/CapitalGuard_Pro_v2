@@ -55,8 +55,21 @@ def _positive(value: object) -> Decimal | None:
     return result if result.is_finite() and result > 0 else None
 
 
-def classify_message(raw_text: str | None, projection: dict | None = None, *, has_media: bool = False) -> dict:
-    """Return bounded enum labels only: no text, model scores, IDs or calculated outcomes."""
+def classify_message(raw_text: str | None, projection: dict | None = None, *, has_media: bool = False,
+                     suppress_claim: bool = False, suppress_update: bool = False,
+                     suppress_analysis: bool = False) -> dict:
+    """Return bounded enum labels only: no text, model scores, IDs or calculated outcomes.
+
+    suppress_claim drops only the success-claim precedence (and its claimed
+    target/comparison) so a caller that has vetoed the claim label -- e.g. a
+    target-hit line inside a condition, question or written plan -- gets the
+    ordinary label the same text/projection would otherwise carry.
+    suppress_update likewise drops only the update wording, so the same
+    vetoed condition/question cannot re-enter as an excluded UPDATE linked
+    to the original. suppress_analysis likewise drops only the
+    analysis-without-numbers label. Default behaviour for every existing caller is
+    unchanged.
+    """
     text = raw_text or ""
     proposal = projection if isinstance(projection, dict) else {}
     terms = proposal.get("canonical")
@@ -93,15 +106,15 @@ def classify_message(raw_text: str | None, projection: dict | None = None, *, ha
     no_stop = bool(structure and (valid_targets or percent_target) and terms.get("stop_loss") in (None, "")
                    and not has_media and not conflicted and not needs_review and not _STOP.search(text)
                    and isinstance(missing, (list, tuple)) and all(field == "stop_loss" for field in missing))
-    claim = bool(classify_closed_result(text) or _CLAIM.search(text))
+    claim = not suppress_claim and bool(classify_closed_result(text) or _CLAIM.search(text))
     claimed = re.search(r"(?i)\btp\s*(\d{1,2})\s*hit\b|(?:الهدف|هدف)\s*(\d{1,2})", text) if claim else None
     claimed_target_index = int(next(g for g in claimed.groups() if g)) if claimed else None
 
     if claim:
         kind = "SUCCESS_CLAIM"
-    elif not has_media and not structure and not any(ch.isnumeric() for ch in text) and _ANALYSIS.match(text):
+    elif not suppress_analysis and not has_media and not structure and not any(ch.isnumeric() for ch in text) and _ANALYSIS.match(text):
         kind = ANALYSIS_WITHOUT_NUMBERS
-    elif _UPDATE.search(text) and not (not conflicted and not needs_review
+    elif not suppress_update and _UPDATE.search(text) and not (not conflicted and not needs_review
                                        and proposal.get("status") == "SUCCESS" and valid_targets and valid_stop):
         # An update references an earlier recommendation; it is never a new
         # standalone recommendation and never modifies the original.
