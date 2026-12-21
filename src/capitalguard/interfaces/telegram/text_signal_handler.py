@@ -252,6 +252,9 @@ def preview_blockers(preview: Dict[str, Any]) -> List[str]:
             blockers.append("بعض بنود الدخول غير مقروءة. أكّد الدخول صراحة قبل الإنشاء.")
         if preview.get("stop_condition_unread"):
             blockers.append("شرط الوقف غير مقروء. أكّده صراحة قبل الإنشاء.")
+    if preview.get("entry_market_conflict"):
+        blockers.append("سعر السوق الحالي يناقض مستويات النص المكتوبة — صحّح المستويات أو أدخل سعر دخول صريحاً قبل الاعتماد")
+    blockers.extend(preview.get("inference_conflicts") or [])
     blockers.extend(_level_blockers(preview))
     return blockers
 
@@ -505,6 +508,217 @@ def _correction_structure_blocker(preview: Dict[str, Any]):
     return None
 
 
+def _candle_market_label(market: Any) -> str:
+    return {"FUTURES": "العقود الآجلة Futures", "SPOT": "فوري Spot"}.get(
+        str(market or "").strip().upper(), "غير مذكور")
+
+
+def _candle_entry_conflicts(preview: Dict[str, Any], resolved: Dict[str, Any]) -> List[str]:
+    """Why a post-time candle price must NOT be recorded as this preview's entry.
+
+    The historical path already refuses a candle price that contradicts the plan
+    (FinancialConsistencyService at fill time); the preview fill did not, so a
+    SHORT zone written near 3000 was displayed with a real 1479.10 candle entry
+    under targets of 2900/2800/2700. Only the candle-versus-reading relations
+    are judged here — target ordering/shares stay with the existing blockers,
+    and a partial reading (missing side/stop/targets) is not declared
+    contradictory on evidence it does not carry."""
+    price = _positive_decimal(resolved.get("price"))
+    if price is None:
+        return ["سعر الشمعة غير صالح"]
+    reasons: List[str] = []
+    stated_market = str(preview.get("market") or "").strip().upper()
+    candle_market = str(resolved.get("market") or "").strip().upper()
+    if stated_market and candle_market and stated_market != candle_market:
+        reasons.append(
+            f"سوق الشمعة {_candle_market_label(candle_market)} يختلف عن سوق النص "
+            f"{_candle_market_label(stated_market)}")
+    side = str(preview.get("side") or "").upper()
+    shown = _fmt(price)
+    targets = [t for t in (_positive_decimal(t.get("price")) if isinstance(t, dict)
+                           else _positive_decimal(t) for t in preview.get("targets") or [])
+               if t is not None]
+    stop = _positive_decimal(preview.get("stop_loss"))
+    if side == "SHORT":
+        if any(t >= price for t in targets):
+            reasons.append(
+                f"أهداف البيع SHORT ({'، '.join(_fmt(t) for t in targets)}) ليست دون "
+                f"السعر الحالي {shown}، وهدف البيع يجب أن يكون دون الدخول")
+        if stop is not None and stop <= price:
+            reasons.append(
+                f"وقف البيع SHORT {_fmt(stop)} ليس فوق السعر الحالي {shown}، "
+                "ووقف البيع يجب أن يكون فوق الدخول")
+    elif side == "LONG":
+        if any(t <= price for t in targets):
+            reasons.append(
+                f"أهداف الشراء LONG ({'، '.join(_fmt(t) for t in targets)}) ليست فوق "
+                f"السعر الحالي {shown}، وهدف الشراء يجب أن يكون فوق الدخول")
+        if stop is not None and stop >= price:
+            reasons.append(
+                f"وقف الشراء LONG {_fmt(stop)} ليس دون السعر الحالي {shown}، "
+                "ووقف الشراء يجب أن يكون دون الدخول")
+    # The written far edge of a zone may sit above the current price (SHORT zone
+    # up to 3083) or below it (SHORT zone down to 2950): neither contradicts by
+    # itself. It contradicts only when it crosses the stop or the nearest target.
+    zone_edge = _positive_decimal(preview.get("entry_high"))
+    if zone_edge is not None and side == "SHORT" and (
+            (stop is not None and zone_edge >= stop) or (targets and zone_edge <= max(targets))):
+        reasons.append(
+            f"حد منطقة الدخول المكتوب {_fmt(zone_edge)} يعبر وقف البيع أو أقرب أهدافه، "
+            "فالمنطقة كما قُرئت غير متسقة")
+    if zone_edge is not None and side == "LONG" and (
+            (stop is not None and zone_edge <= stop) or (targets and zone_edge >= min(targets))):
+        reasons.append(
+            f"حد منطقة الدخول المكتوب {_fmt(zone_edge)} يعبر وقف الشراء أو أقرب أهدافه، "
+            "فالمنطقة كما قُرئت غير متسقة")
+    return reasons
+
+
+def _entry_market_source_line(preview: Dict[str, Any]) -> Optional[str]:
+    """Arabic provenance for a candle-filled (or candle-refused) entry: symbol,
+    the candle's own market — named explicitly, never silently the Futures-then-
+    Spot fill order — interval, candle time in Aden time, price, and that the
+    number is not from the text."""
+    source = preview.get("entry_market_source")
+    if not isinstance(source, dict) or source.get("price") in (None, ""):
+        return None
+    from datetime import timedelta
+
+    when = ""
+    # candle_at is the chosen candle's own open; at is the post time and must
+    # never be relabelled as the candle minute (a 17:19:37 post takes the
+    # 17:20 candle). Without candle_at the line says post time, honestly.
+    raw_at = source.get("candle_at") or source.get("at")
+    if raw_at:
+        try:
+            moment = datetime.fromisoformat(str(raw_at).replace("Z", "+00:00"))
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=timezone.utc)
+            # Asia/Aden is UTC+3 year-round; a fixed offset avoids a tzdata dependency.
+            stamp = moment.astimezone(timezone(timedelta(hours=3))).strftime("%Y-%m-%d %H:%M")
+            when = (f" افتتاحها {stamp} بتوقيت عدن" if source.get("candle_at")
+                    else f" وقت الرسالة {stamp} بتوقيت عدن")
+        except ValueError:
+            when = ""
+    symbol = _fmt(source.get("asset") or preview.get("asset"))
+    interval = _h(str(source.get("interval") or "1m"))
+    label = "مصدر السعر الحالي المفحوص" if preview.get("entry_market_conflict") else "مصدر سعر الدخول"
+    return (f"ℹ️ {label}: <b>{symbol}</b> · سوق الشمعة: "
+            f"<b>{_candle_market_label(source.get('market'))}</b> · شمعة {interval}{when} · "
+            f"السعر <code>{_fmt(source.get('price'))}</code> — مأخوذ من سعر السوق وقت الرسالة، "
+            "وليس من النص.")
+
+
+
+def _implied_side(preview: Dict[str, Any]) -> Optional[str]:
+    """Direction the written prices themselves prove: stop on one side of every
+    written entry reference and all targets on the other. None when the levels
+    do not decide — no value is ever inferred without its clue."""
+    # A candle-filled entry is the market's number, never the text's: it cannot
+    # serve as the written reference a side is inferred against.
+    refs = [None if preview.get("entry_resolved_from_market")
+            else _positive_decimal(preview.get("entry")),
+            _positive_decimal(preview.get("entry_high"))]
+    refs += [_positive_decimal(t.get(k)) for t in preview.get("entry_terms") or []
+             if isinstance(t, dict) for k in ("price", "price_to")]
+    refs = [r for r in refs if r is not None]
+    stop = _positive_decimal(preview.get("stop_loss"))
+    targets = [t for t in (_positive_decimal(t.get("price")) if isinstance(t, dict)
+                           else _positive_decimal(t) for t in preview.get("targets") or [])
+               if t is not None]
+    if not refs or stop is None or not targets:
+        return None
+    if stop > max(refs) and all(t < min(refs) for t in targets):
+        return "SHORT"
+    if stop < min(refs) and all(t > max(refs) for t in targets):
+        return "LONG"
+    return None
+
+
+def _apply_clue_inference(preview: Dict[str, Any]) -> None:
+    """Deterministic inference after the reading, announced on the card.
+
+    Every inferred value is tagged with its clue and never presented as stated
+    in the text; no clue, no value. SHORT is Futures because Spot here is
+    long-only; leverage is Futures; target/stop direction against the written
+    entry decides a missing side, confirms a stated one, or exposes its
+    conflict without overwriting it; a current-price entry is a present entry,
+    not a distant LIMIT. A decisive clue repairs the card and says so, instead
+    of leaving a broken card asking for what the clues already prove."""
+    inferred = dict(preview.get("inferred") or {})
+    notes: List[str] = []
+    conflicts: List[str] = []
+    implied = _implied_side(preview)
+    # An inferred value lives only while its clue lives: editing the entry to a
+    # typed LIMIT retires an inferred MARKET order, turning SHORT into LONG
+    # without leverage retires a Futures market inferred from SHORT, and levels
+    # that no longer prove an inferred side retire or correct that side.
+    if "side" in inferred and implied != str(preview.get("side") or "").upper():
+        if implied:
+            preview["side"] = implied
+        else:
+            preview["side"] = None
+            inferred.pop("side", None)
+    if "market" in inferred and str(preview.get("side") or "").upper() != "SHORT" \
+            and not _has_leverage(preview):
+        preview["market"] = None
+        inferred.pop("market", None)
+    if "order_type" in inferred and str(preview.get("entry_kind") or "").upper() != "MARKET":
+        preview["order_type"] = None
+        inferred.pop("order_type", None)
+    side = str(preview.get("side") or "").upper()
+    if implied and not side:
+        preview["side"] = side = implied
+        inferred["side"] = "اتجاه الوقف والأهداف مقابل الدخول المكتوب"
+    elif implied and side and implied != side:
+        conflicts.append(
+            f"الاتجاه المذكور {side} يناقض قرينة الأسعار: الوقف والأهداف مقابل الدخول "
+            f"تشير إلى {implied} — لم يُغيَّر الاتجاه المذكور، صحّح أحدهما")
+    elif implied and side == implied and "side" not in inferred:
+        notes.append(f"الاتجاه {side} مؤكد بقرينة الأسعار: الوقف والأهداف مقابل الدخول المكتوب.")
+    if not preview.get("market"):
+        clues = []
+        if side == "SHORT":
+            clues.append("الاتجاه بيع SHORT وفوري Spot في نظامنا شراء فقط")
+        if _has_leverage(preview):
+            clues.append("وجود رافعة Leverage")
+        if clues:
+            preview["market"] = "Futures"
+            inferred["market"] = " و".join(clues)
+    elif _is_spot(preview) and (side == "SHORT" or _has_leverage(preview)):
+        conflicts.append(
+            "السوق المذكور فوري Spot يناقض قرينة قاطعة: "
+            + ("بيع SHORT" if side == "SHORT" else "وجود رافعة Leverage")
+            + " للعقود الآجلة Futures فقط — صحّح السوق أو الاتجاه/الرافعة")
+    kind = str(preview.get("entry_kind") or "").upper()
+    if kind in {"MARKET", "ZONE"} and preview.get("entry") in (None, ""):
+        notes.append("الدخول «من السعر الحالي» دخول حاضر بالسعر الحالي، لا أمر LIMIT بعيد.")
+        if kind == "MARKET" and not preview.get("order_type"):
+            preview["order_type"] = "MARKET"
+            inferred["order_type"] = "الدخول بالسعر الحالي"
+    preview["inferred"] = inferred
+    preview["inference_notes"] = notes
+    preview["inference_conflicts"] = conflicts
+
+
+def _reevaluate_candle_entry(preview: Dict[str, Any]) -> None:
+    """After any edit, the candle verdict is recomputed against the current
+    levels: a refusal never cites deleted targets, and levels corrected into
+    consistency accept the same sourced price instead of a stale alert."""
+    source = preview.get("entry_market_source")
+    if not isinstance(source, dict) or source.get("price") in (None, ""):
+        return
+    conflicts = _candle_entry_conflicts(preview, source)
+    if conflicts:
+        preview["entry"] = None
+        preview.pop("entry_resolved_from_market", None)
+        preview["entry_market_conflict"] = "؛ ".join(conflicts)
+    else:
+        preview["entry"] = source["price"]
+        preview["entry_resolved_from_market"] = True
+        preview.pop("entry_market_conflict", None)
+
+
 def render_preview_card(preview: Dict[str, Any]) -> str:
     side = str(preview.get("side") or "").upper()
     icon = "🟢" if side == "LONG" else "🔴" if side == "SHORT" else "⚪"
@@ -569,8 +783,24 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
         lines.append(f"الانزلاق المسموح: <b>{_h(market_slippage_pct(preview.get('market_slippage_pct')))}%</b> (قابل للتعديل).")
     if preview.get('order_type_inferred') and preview.get('order_type') == 'LIMIT':
         lines.append('اقتُرح LIMIT لأن النص يذكر دخولاً رقمياً ولا يحدد نوع الطلب. يمكنك تغييره قبل الاعتماد.')
-    if preview.get("entry_resolved_from_market"):
+    source_line = _entry_market_source_line(preview)
+    if source_line:
+        lines.append(source_line)
+    elif preview.get("entry_resolved_from_market"):
         lines.append("ℹ️ الدخول مأخوذ من سعر السوق وقت الرسالة (شمعة)، وليس من النص. يمكن تغييره من التعديل.")
+    if preview.get("entry_market_conflict"):
+        lines.append(
+            f"⚠️ لم يُسجَّل دخول بالسعر الحالي لأن {_h(str(preview['entry_market_conflict']))}. "
+            "الدخول فارغ والقراءة محفوظة كما هي؛ صحّح المستويات أو أدخل سعر دخول صريحاً. "
+            "لم تُنشأ توصية ولم تُشغَّل محاكاة بهذا السعر.")
+    for field, clue in (preview.get("inferred") or {}).items():
+        label = {"market": f"السوق {_candle_market_label(preview.get('market'))}",
+                 "side": f"الاتجاه {preview.get('side')}",
+                 "order_type": f"نوع الطلب {preview.get('order_type')}"}.get(field)
+        if label:
+            lines.append(f"🧭 مستنتج: {label} — من قرينة {_h(str(clue))}؛ لم يُذكر في النص.")
+    for note in preview.get("inference_notes") or []:
+        lines.append(f"🧭 {_h(str(note))}")
     if preview.get("entry_note") and not (preview.get("entry_terms") and not fwd):
         lines.append(f"ℹ️ {_h(str(preview['entry_note']))}")
     lines.append(f"{stop_label} الشرطي: سعر للتحرير فقط <code>{stop}</code>" if conditional_stop else stop_line)
@@ -790,11 +1020,26 @@ async def build_preview_from_text(raw_text: str, user_id: int, message_id: Optio
             and str(preview.get('entry_kind') or '').upper() not in ('MARKET','ZONE')):
         preview['order_type'] = 'LIMIT'
         preview['order_type_inferred'] = True
-    if preview.get("order_type") != "MARKET" and preview.get("entry") in (None, "") and str(preview.get("entry_kind") or "").upper() in {"MARKET", "ZONE"}:
+    _apply_clue_inference(preview)
+    if (preview.get("order_type") != "MARKET" or "order_type" in (preview.get("inferred") or {})) \
+            and preview.get("entry") in (None, "") and str(preview.get("entry_kind") or "").upper() in {"MARKET", "ZONE"}:
         resolved = await _resolve_market_entry(raw_text, message_date, preview.get("asset"))
         if resolved and resolved.get("price"):
-            preview["entry"] = resolved["price"]
-            preview["entry_resolved_from_market"] = True
+            # Keep the whole provenance {price, source, asset, market, at}, not the
+            # price alone: the candle's market (Futures tried before Spot, before
+            # the analyst chooses a market) must be named on the card, and a price
+            # contradicting the reading is refused as an entry while the reading
+            # itself is preserved for correction — as the historical path does.
+            preview["entry_market_source"] = {
+                **{key: resolved.get(key) for key in ("price", "source", "asset", "market", "at", "candle_at")},
+                "interval": resolved.get("interval") or "1m",
+            }
+            conflicts = _candle_entry_conflicts(preview, resolved)
+            if conflicts:
+                preview["entry_market_conflict"] = "؛ ".join(conflicts)
+            else:
+                preview["entry"] = resolved["price"]
+                preview["entry_resolved_from_market"] = True
     return preview
 
 
@@ -914,6 +1159,14 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     if action == "mk" and len(parts) == 4:
         value = parts[2]
         if value in _MARKETS:
+            if preview.get("market") != value and (preview.get("entry_resolved_from_market")
+                                                   or preview.get("entry_market_source")):
+                # A candle price from the previous market choice never carries over.
+                if preview.get("entry_resolved_from_market"):
+                    preview["entry"] = None
+                preview.pop("entry_resolved_from_market", None)
+                preview.pop("entry_market_source", None)
+                preview.pop("entry_market_conflict", None)
             preview["market"] = value
             if preview.get("review_only") is True:
                 preview["review_missing"] = [f for f in preview.get("review_missing") or [] if f != "market"]
@@ -1467,6 +1720,8 @@ def apply_preview_value_fields(preview, parts):
             result.pop("entry_unread", None)
             result.pop("entry_note", None)  # Old range/ladder text would misdescribe an explicitly replaced entry.
             result.pop("entry_resolved_from_market", None)
+            result.pop("entry_market_source", None)
+            result.pop("entry_market_conflict", None)
         elif key == "targets":
             rows = _weights(val, max_rows=12)
             targets = [{"price": p, "close_percent": float(w)} for p, w in rows]
@@ -1493,9 +1748,26 @@ def apply_preview_value_fields(preview, parts):
         if 'market_slippage_pct' in changes:
             raise ValueError('الانزلاق المسموح لأمر MARKET فقط.')
         result.pop('market_slippage_pct', None)
-    if result.get("entry_resolved_from_market") and any(result[k] != preview.get(k) for k in ("asset", "market")):
-        result["entry"] = None  # The original candle price belongs to the previous symbol/market.
+    if (result.get("entry_resolved_from_market") or result.get("entry_market_source")
+            or result.get("entry_market_conflict")) \
+            and any(result[k] != preview.get(k) for k in ("asset", "market")):
+        # The original candle price, its provenance and any refusal of it belong
+        # to the previous symbol/market; none may ride onto the new one.
+        if result.get("entry_resolved_from_market"):
+            result["entry"] = None
         result.pop("entry_resolved_from_market", None)
+        result.pop("entry_market_source", None)
+        result.pop("entry_market_conflict", None)
+    inferred = dict(result.get("inferred") or {})
+    for key in changes:
+        inferred.pop({"stop": "stop_loss"}.get(key, key), None)
+    result["inferred"] = inferred
+    # Inference first, candle verdict second: the candle's market is compared
+    # against the final market, chosen or inferred, never a still-empty one —
+    # a Spot candle price must not become an approvable Futures entry when
+    # leverage or SHORT infers Futures during the same edit.
+    _apply_clue_inference(result)
+    _reevaluate_candle_entry(result)
     if _is_spot(result) and (result.get("side") == "SHORT" or _has_leverage(result)):
         raise ValueError("Spot يدعم LONG فقط وبدون رافعة.")
     if blockers := _level_blockers(result):
@@ -1628,8 +1900,19 @@ async def text_signal_correction(update: Update, context: ContextTypes.DEFAULT_T
         await message.reply_text(f"❌ {error} ردّ مرة أخرى على رسالة التعديل.")
         return
     preview[field] = value
+    # The analyst's typed choice replaces any inference of that same field:
+    # without dropping the tag, revalidation would silently rewrite a typed
+    # LONG back to an inferred SHORT instead of exposing the conflict.
+    inferred = dict(preview.get("inferred") or {})
+    inferred.pop(field, None)
+    preview["inferred"] = inferred
+    if field != "entry":
+        _apply_clue_inference(preview)
+        _reevaluate_candle_entry(preview)
     if field == "entry":
         preview.pop("entry_resolved_from_market", None)  # a number the analyst typed is not a candle price
+        preview.pop("entry_market_source", None)
+        preview.pop("entry_market_conflict", None)
     preview["awaiting_field"] = None
     _unregister_edit_prompt(message.chat_id, reply_to.message_id)
     card_id = preview.get("card_message_id")

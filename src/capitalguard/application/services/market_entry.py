@@ -38,9 +38,10 @@ def candidate_symbols(text: Optional[str], limit: int = 3) -> list:
     return out
 
 
-def resolve_market_entry(candles: Iterable[Any], decision_time: datetime) -> Optional[tuple]:
-    """(price, source): the open of the decision candle, the first candle at or after the post time and no more than two
-    minutes later (the same rule the replay uses for its reference price). None when that candle is not in the data."""
+def resolve_market_entry_candle(candles: Iterable[Any], decision_time: datetime) -> Optional[tuple]:
+    """(price, source, candle_open_time): the decision candle itself, the first candle at or after the post time and
+    no more than two minutes later (the same rule the replay uses for its reference price). The open time travels
+    with the price so a card never attributes the next candle's open to the post minute. None when not in the data."""
     start = decision_time if decision_time.tzinfo else decision_time.replace(tzinfo=timezone.utc)
     eligible = []
     for c in candles or []:
@@ -49,12 +50,18 @@ def resolve_market_entry(candles: Iterable[Any], decision_time: datetime) -> Opt
             eligible.append((ot, c))
     if not eligible:
         return None
-    price = min(eligible, key=lambda x: x[0])[1].open
+    open_time, candle = min(eligible, key=lambda x: x[0])
     try:
-        d = Decimal(str(price))
+        d = Decimal(str(candle.open))
     except (InvalidOperation, ValueError):
         return None
-    return (d, SOURCE_POST_TIME_CANDLE) if d.is_finite() and d > 0 else None
+    return (d, SOURCE_POST_TIME_CANDLE, open_time) if d.is_finite() and d > 0 else None
+
+
+def resolve_market_entry(candles: Iterable[Any], decision_time: datetime) -> Optional[tuple]:
+    """(price, source): resolve_market_entry_candle without the open time, for existing callers."""
+    found = resolve_market_entry_candle(candles, decision_time)
+    return found[:2] if found else None
 
 
 def entry_line(price: Any, zone_to: Any = None) -> str:
