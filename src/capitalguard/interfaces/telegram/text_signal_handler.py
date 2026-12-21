@@ -781,28 +781,8 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
     if not fwd and str(preview.get('order_type')).upper() == 'MARKET':
         from capitalguard.domain.preview_binding import market_slippage_pct
         lines.append(f"الانزلاق المسموح: <b>{_h(market_slippage_pct(preview.get('market_slippage_pct')))}%</b> (قابل للتعديل).")
-    if preview.get('order_type_inferred') and preview.get('order_type') == 'LIMIT':
-        lines.append('اقتُرح LIMIT لأن النص يذكر دخولاً رقمياً ولا يحدد نوع الطلب. يمكنك تغييره قبل الاعتماد.')
-    source_line = _entry_market_source_line(preview)
-    if source_line:
-        lines.append(source_line)
-    elif preview.get("entry_resolved_from_market"):
-        lines.append("ℹ️ الدخول مأخوذ من سعر السوق وقت الرسالة (شمعة)، وليس من النص. يمكن تغييره من التعديل.")
     if preview.get("entry_market_conflict"):
-        lines.append(
-            f"⚠️ لم يُسجَّل دخول بالسعر الحالي لأن {_h(str(preview['entry_market_conflict']))}. "
-            "الدخول فارغ والقراءة محفوظة كما هي؛ صحّح المستويات أو أدخل سعر دخول صريحاً. "
-            "لم تُنشأ توصية ولم تُشغَّل محاكاة بهذا السعر.")
-    for field, clue in (preview.get("inferred") or {}).items():
-        label = {"market": f"السوق {_candle_market_label(preview.get('market'))}",
-                 "side": f"الاتجاه {preview.get('side')}",
-                 "order_type": f"نوع الطلب {preview.get('order_type')}"}.get(field)
-        if label:
-            lines.append(f"🧭 مستنتج: {label} — من قرينة {_h(str(clue))}؛ لم يُذكر في النص.")
-    for note in preview.get("inference_notes") or []:
-        lines.append(f"🧭 {_h(str(note))}")
-    if preview.get("entry_note") and not (preview.get("entry_terms") and not fwd):
-        lines.append(f"ℹ️ {_h(str(preview['entry_note']))}")
+        lines.append("⚠️ لم يُسجَّل دخول: المستويات لا تتفق مع السعر الحالي. صحّح المستويات أو أدخل سعر دخول صريحاً.")
     lines.append(f"{stop_label} الشرطي: سعر للتحرير فقط <code>{stop}</code>" if conditional_stop else stop_line)
     targets = preview.get("targets") or []
     if historical_labels:

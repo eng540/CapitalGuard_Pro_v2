@@ -419,39 +419,16 @@ def build_card(
     conflicting = [] if historical else review_field_labels(provenance.get("conflicting_fields"))
     market_source = _value(candidate, "market_source")
     market_text = _historical_market_label(market)
-    market_note = {"ASSUMED": " (افتراضي، غير مذكور في الرسالة)", "INFERRED_LEVERAGE": " (مستنتج من ذكر الرافعة)",
-                   "IMAGE": " (مذكور في الصورة)",
-                   "USER_CONFIRMED": " (بتأكيدك، مصدره القيم المصححة)"}.get(market_source, "")
+    market_note = ""  # provenance stays in the record/analysis, never on the main card
     direction = {"LONG": "شراء \u2066LONG\u2069", "SHORT": "بيع \u2066SHORT\u2069"}.get(str(side or "").upper(), "اتجاه غير محدد")
     identity_lines = ([f"{direction} · {market_text}{market_note}"] if historical else
                       [f"الاتجاه: <code>{_text(side)}</code>", f"السوق: <code>{_text(market) if market else 'غير محدد'}</code>{market_note}"])
 
 
-    reading_source = provenance.get("reading_source")
-    # Only the materializer's intake_scope proves DIRECT_AUTO channel+message
-    # attribution; a reading_source alone (paste/batch/image paths also carry
-    # one) must never be presented as a verified direct channel post.
-    in_verified_scope = provenance.get("intake_scope") == "VERIFIED_DIRECT_CHANNEL_TEXT"
-    if in_verified_scope and provenance.get("intake_read_available") is False:
-        scope_line = "طريقة القراءة: منشور قناة موثّق؛ لم تتوفر قراءة قابلة للاعتماد."
-    elif in_verified_scope and reading_source == "local_fallback":
-        scope_line = "طريقة القراءة: بديل محلي لمنشور قناة موثّق؛ لم تتوفر قراءة الذكاء الاصطناعي."
-    elif reading_source == "user_corrected":
-        scope_line = "طريقة القراءة: المحاكاة تستخدم القيم المصححة التي أكّدتها، والسوق من تأكيدك."
-    elif in_verified_scope and reading_source in {"ai", "single_truth"}:
-        scope_line = "طريقة القراءة: قراءة الذكاء الاصطناعي لمنشور قناة موثّق (القناة والرسالة)."
-    elif in_verified_scope:
-        scope_line = "طريقة القراءة: منشور قناة موثّق (القناة والرسالة)."
-    elif reading_source == "local_fallback":
-        scope_line = "طريقة القراءة: بديل محلي؛ لم تتوفر قراءة الذكاء الاصطناعي. التحقق الخاص بمنشور القناة المباشر لا ينطبق هنا."
-    else:
-        scope_line = "طريقة القراءة: مسار تاريخي آخر؛ التحقق الخاص بمنشور القناة المباشر لا ينطبق هنا."
-
     lines = [
         f"<b>{status_title}</b>",
         f"الحالة: {_text(route_label)}",
         f"المصدر: {_text(source_title)}",
-        *([scope_line] if historical else []),
         f"وقت النشر: {_source_time_text(source_timestamp, aden=historical)}",
         "",
         f"الأصل: <code>{_text(asset)}</code>",
@@ -459,7 +436,7 @@ def build_card(
         (f"{entry_label} الموزون: {weighted_line}" if weighted_line else
          f"{entry_label}: أوامر متعددة، ليست سعرًا واحدًا" if ladder else
          f"{entry_label}: <code>{_text(entry)}</code>" if not _value(candidate, "entry_high") else
-         f"{entry_label}: <code>{_text(entry)} - {_text(_value(candidate, 'entry_high'))}</code> (نطاق دخول، المسجّل هو الحد الأول)"),
+         f"{entry_label}: <code>{_text(entry)} - {_text(_value(candidate, 'entry_high'))}</code> (نطاق دخول)"),
         f"الأهداف:\n<code>{_format_targets(targets, arabic=historical)}</code>",
         (close_line + "، لا وقف باللمس" if close_frames
          else f"{stop_label}: <code>{_text(stop_loss)}</code>"),
@@ -469,10 +446,6 @@ def build_card(
         lines.append(f"الوقف مشروط بإغلاق شمعة {_sc.upper()} (لا يُفعَّل باللمس)")
     if structure.get("target_share_each") is not None:
         lines.append(f"الحصة المكتوبة لكل هدف: {_text(structure['target_share_each'])}%")
-    elif _split_assumed(targets):
-        lines.append("ℹ️ نسب الإغلاق مفترضة (متساوية بين الأهداف) لأن الرسالة لم تذكرها")
-    elif _split_not_stated(targets) and not (historical and "SHARES_NOT_CARRIED" in reasons):
-        lines.append("ℹ️ نسبة الإغلاق عند كل هدف غير مؤكدة من الرسالة")
     leverage = _value(candidate, "leverage")
     if leverage:
         leverage_label = "الرافعة \u2066Leverage\u2069" if historical else "الرافعة"
@@ -652,8 +625,13 @@ def build_single_result_card(
     closed_result: Mapping[str, Any] | None = None,
     value_warnings: tuple = (),
 ) -> TelegramCardView:
-    """Build a single-forward card with extraction and explicitly sourced outcome data."""
+    """Build a single-forward card: clean decision and result values only."""
 
+    # The market the result was measured on is a value the trader needs,
+    # shown short with no explanation of how it was chosen.
+    _replay0 = replay_result or {}
+    if isinstance(candidate, dict) and not candidate.get("market") and _replay0.get("assumed_market"):
+        candidate = {**candidate, "market": _replay0["assumed_market"]}
     base = build_card(
         candidate,
         temporal_route=temporal_route,
@@ -682,15 +660,16 @@ def build_single_result_card(
             lines.append("⚠️ تحتاج مراجعة: القيم قُرئت آلياً من الرسالة ولم تُراجَع بعد مقابل نصها.")
         if replay.get("measurement") or str(replay.get("replay_status") or "").upper() in {"COMPLETED", "COMPLETED_UNVERIFIABLE", "PARTIAL", "PARTIAL_WINDOW"}:
             lines.append("🧪 نتيجة المحاكاة أدناه مؤقتة حتى تُراجَع القراءة.")
-    if entry_note:
-        lines.append(f"ℹ️ {_text(entry_note)}")
     if _value(candidate, "market_leverage_conflict"):
         lines.append("⚠️ تحتاج مراجعة: السوق المذكور في الرسالة فوري مع ذكر رافعة؛ المحاكاة تستخدم السوق المذكور (" + ("الفوري" if str(_value(candidate, "market") or "").upper() == "SPOT" else _text(_value(candidate, "market") or "—")) + ")")
     lines.extend(closed_result_lines(closed_result))
     lines.extend(f"⚠️ {_text(w)}" for w in value_warnings[:3])
     if possible_duplicate_of:
         lines.append(f"⚠️ قد تكون مكررة لصفقة سابقة ({_text(possible_duplicate_of)})")
-    lines.extend(["", "<b>نتيجة ما عمله النظام</b>"])
+    lines.extend(["", "<b>النتيجة</b>"])
+    if (replay_result or {}).get("market_fallback"):
+        _fb = "فوري \u2066Spot\u2069" if str((replay_result or {}).get("assumed_market") or "").upper() == "SPOT" else "العقود الآجلة \u2066Futures\u2069"
+        lines.append(f"سوق المحاكاة: {_fb}")
     replay = replay_result or {}
     if replay.get("zones"):
         from .zones_card import zones_lines
@@ -707,8 +686,7 @@ def build_single_result_card(
     if isinstance(_ez, dict) and _ez.get("mode") == "EDGE_ORDER" and _ez.get("status") == "OK":
         # D27: the whole result comes from the zone order at its touched edge. The entry-price replay below it would
         # show another entry, events and P/L for the same post, so it is not shown.
-        if replay.get("market_assumed"):
-            lines.append(f"ℹ️ المحاكاة استخدمت سلسلة أسعار {series} (افتراضي، السوق غير مذكور)")
+        pass
     elif replay.get("measurement"):
         from .measurement_card import measurement_card
         meas = replay["measurement"]
@@ -746,15 +724,10 @@ def build_single_result_card(
         # PR B: per-target stated shares reach the card so each target line shows its share.
         _tgts = _value(candidate, "targets") or []
         _shares = [t.get("close_percent") for t in _tgts] if _tgts and all(isinstance(t, dict) and t.get("close_percent") is not None for t in _tgts) else None
-        lines.append(measurement_card(meas, data_line=("البيانات: " + " · ".join(parts)) if parts else None,
+        lines.append(measurement_card(meas, data_line=None,
                                       verdict=claim_verdict(_claim, meas, tuple(_caveats)) if _claim is not None else None,
                                       caveats=tuple(_caveats), stated_pct=(_claim or {}).get("stated_pct"),
                                       leverage=_value(candidate, "leverage"), shares=_shares))
-        if replay.get("market_assumed"):
-            if replay.get("market_fallback"):
-                lines.append(f"ℹ️ المحاكاة استخدمت سلسلة أسعار {series} لأن بيانات العقود الآجلة لم تتوفر (افتراضي، السوق غير مذكور)")
-            else:
-                lines.append(f"ℹ️ المحاكاة استخدمت سلسلة أسعار {series} (افتراضي، السوق غير مذكور)")
     elif replay.get("measurement_unavailable") and replay_status not in {"COMPLETED", "COMPLETED_UNVERIFIABLE"}:
         from .measurement_card import unavailable_card
         lines.append(unavailable_card("", str(replay["measurement_unavailable"])).lstrip("\n"))
@@ -778,11 +751,6 @@ def build_single_result_card(
         _start_line = _simulation_start_line(replay)
         if _start_line:
             lines.append(_start_line)
-        if replay.get("market_assumed"):
-            if replay.get("market_fallback"):
-                lines.append(f"ℹ️ المحاكاة استخدمت سلسلة أسعار {series} لأن بيانات العقود الآجلة لم تتوفر (افتراضي، السوق غير مذكور)")
-            else:
-                lines.append(f"ℹ️ المحاكاة استخدمت سلسلة أسعار {series} (افتراضي، السوق غير مذكور)")
     elif replay:
         replay_message = {
             "ALREADY_REGISTERED": "هذه الرسالة مسجلة مسبقًا؛ لم تُنشأ توصية جديدة.",
@@ -843,7 +811,7 @@ def build_single_result_card(
     elif _value(candidate, "market_source") == "INFERRED_LEVERAGE" and (
         replay_status == "PROVIDER_UNAVAILABLE" or replay.get("failure_code") == "PROVIDER_UNAVAILABLE"
     ):
-        lines.append("⚠️ بيانات العقود غير متاحة (السوق فيوتشر مستنتج من الرافعة؛ لم تُستبدل ببيانات السوق الفوري)")
+        lines.append("⚠️ بيانات العقود غير متاحة")
     return TelegramCardView(
         text="\n".join(lines),
         reply_markup=base.reply_markup,
@@ -1034,8 +1002,6 @@ def build_batch_summary(
             lines.append(f"تعذر إكمالها: {_text(replay_failed)}")
         if replay_pending is not None:
             lines.append(f"تنتظر نتيجة: {_text(replay_pending)}")
-        if replay_assumed:
-            lines.append(f"سوق افتراضي (غير مذكور في الرسالة): {_text(replay_assumed)}")
         if replay_status == "COMPLETED_UNVERIFIABLE":
             lines.append("⚠️ اكتملت المحاكاة وتم حسم الإغلاق المالي، مع تعذر التحقق الكامل من ترتيب الصفقات اللحظية داخل بعض الشموع.")
         elif replay_status == "COMPLETED":

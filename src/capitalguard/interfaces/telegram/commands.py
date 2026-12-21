@@ -962,7 +962,7 @@ async def find_analysts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     for record, contract in contracts:
         measurable = contract["outcome"]["measurable"]
         c_eligibility = contract["eligibility"]
-        basis_note = f" (الأساس: {_c_basis_mix_note(measurable.get('basis_mix'))})" if measurable.get("basis_mix") else ""
+        basis_note = ""  # basis stays in the record/analysis, never on the main card
         if c_eligibility["ratios_shown"] and measurable["win_rate_pct"] is not None:
             ratio_line = f"نسبة الفوز: {measurable['win_rate_pct']}% من {measurable['count']} مغلقة مقاسة{basis_note}"
         else:
@@ -1054,7 +1054,7 @@ async def compare_analyst_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
         )
         measurable = contract["outcome"]["measurable"]
         c_eligibility = contract["eligibility"]
-        basis_note = f" (الأساس: {_c_basis_mix_note(measurable.get('basis_mix'))})" if measurable.get("basis_mix") else ""
+        basis_note = ""  # basis stays in the record/analysis, never on the main card
         if c_eligibility["ratios_shown"] and measurable["win_rate_pct"] is not None:
             ratio_line = f"نسبة الفوز: {measurable['win_rate_pct']}% من {measurable['count']} مغلقة مقاسة{basis_note}"
             gate_line = "✅ مؤهلة بالحد المعتمد"

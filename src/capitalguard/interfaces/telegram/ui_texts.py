@@ -722,7 +722,7 @@ def _build_status_dashboard(rec: Recommendation, is_initial_publish: bool = Fals
             duration = _calculate_duration(rec)
             dur_str = f" | ⏱️ {duration}" if duration else ""
             if model["availability"] == "MEASURED":
-                result_line = f"النتيجة: <b>{_format_pnl_display(float(Decimal(model['value'])))}</b> (عائد سعري · {model['basis_ar']}"
+                result_line = f"النتيجة: <b>{_format_pnl_display(float(Decimal(model['value'])))}</b> (عائد سعري"
                 result_line += f" · {model['close_reason_ar']})" if model.get("close_reason_ar") else ")"
             else:
                 result_line = f"النتيجة: ⚪ {model['availability_ar']}"
@@ -884,7 +884,7 @@ def _channel_decision_lines(rec, *, observed_quote: CardObservedQuote | None = N
     return lines
 
 
-def _recorded_close_lines(rec, *, declare_unavailable: bool = False) -> list[str]:
+def _recorded_close_lines(rec, *, declare_unavailable: bool = False, detail: bool = False) -> list[str]:
     """The one recorded-close presenter for the channel card and its analysis.
 
     A normally closed record shows its recorded close reason, last exit and
@@ -911,9 +911,10 @@ def _recorded_close_lines(rec, *, declare_unavailable: bool = False) -> list[str
     lines = []
     measured = _to_decimal(model['value'], default=None)
     if model['availability'] == 'MEASURED' and measured is not None:
-        lines.append(f'النتيجة الكلية (عائد سعري Return): <code>{measured:+.2f}%</code> · الأساس: {_h(model["basis_ar"])}')
+        basis = f' · الأساس: {_h(model["basis_ar"])}' if detail else ''
+        lines.append(f'النتيجة الكلية (عائد سعري Return): <code>{measured:+.2f}%</code>{basis}')
     elif declare_unavailable:
-        lines.append('النتيجة الكلية وأساسها: لا تتوفر نتيجة موثّقة في هذا السجل.')
+        lines.append('النتيجة الكلية: لا تتوفر نتيجة موثّقة في هذا السجل.')
     if model['close_reason_ar']:
         lines.append(f'سبب الإغلاق: {_h(model["close_reason_ar"])}')
     elif declare_unavailable:
@@ -953,7 +954,7 @@ def build_channel_analysis_text(rec, *, observed_quote: CardObservedQuote | None
     if status == 'CLOSED' and not administrative and not _terminated_before_entry(rec):
         # Same recorded-close presenter as the channel card, with the
         # unavailable pieces declared instead of omitted.
-        lines += _recorded_close_lines(rec, declare_unavailable=True)
+        lines += _recorded_close_lines(rec, declare_unavailable=True, detail=True)
     else:
         lines.append('النتيجة الكلية وأساسها: لا توجد نتيجة كلية معروضة.')
     if status in {"ACTIVE", "CLOSED"} and not administrative and not _terminated_before_entry(rec):

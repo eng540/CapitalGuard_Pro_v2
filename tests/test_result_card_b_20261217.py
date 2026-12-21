@@ -22,7 +22,7 @@ def test_partial_then_stop_card_shows_basis_close_reason_shares_and_no_residual_
     m = measure(Levels("LONG", D(100), D(90), (D(110), D(120)), (D("0.5"), D("0.5"))),
                 [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("SL", 9, "95")])
     text = measurement_card(m, shares=[50, 50])
-    assert "الربح/الخسارة: \u2066<code>+2.50%</code>" in text and "الأساس: قياس من أحداث السوق المخزنة" in text
+    assert "الربح/الخسارة: \u2066<code>+2.50%</code>" in text and "الأساس:" not in text
     assert "أُغلق المتبقي بالوقف" in text  # close reason beside the result, separate from the sign
     assert "الهدف 1 \u2066TP1\u2069 <code>110.00</code>" in text and "الحصة 50%" in text
     assert "الهدف 2 \u2066TP2\u2069 <code>120.00</code>" in text
@@ -97,7 +97,7 @@ def test_live_closed_card_uses_the_core_model_for_bot_and_channel():
                           events=[SimpleNamespace(event_type="ACTIVATED", event_data={}),
                                   SimpleNamespace(event_type="SL_HIT", event_data={"price": "105"})])
     text = _build_status_dashboard(rec)
-    assert "أُغلقت" in text and "عائد سعري · مخارج موزونة الحجم" in text and "أُغلق المتبقي بالوقف" in text
+    assert "أُغلقت" in text and "مخارج موزونة الحجم" not in text and "أُغلق المتبقي بالوقف" in text
 
 
 def test_model_carries_privacy_default_private():
@@ -125,7 +125,7 @@ def test_shared_builder_closed_card_is_identical_for_bot_and_channel_and_states_
     notifier._bot_username = "DemoBot"
     channel_card = asyncio.run(notifier.render_trade_card(rec, "DemoBot", is_initial_publish=True, raise_on_error=True))
     assert channel_card == bot_card  # one card from one Core stored-result model on both surfaces
-    assert "عائد سعري · مخارج موزونة الحجم" in bot_card  # stored basis declared, not recomputed in UI
+    assert "مخارج موزونة الحجم" not in bot_card  # basis stays in the record, clean main card
     assert "أُغلقت يدوياً" in bot_card  # close reason from the record's own FINAL_CLOSE event
 
 
@@ -154,7 +154,7 @@ def test_stored_and_measurement_models_share_one_renderer_semantics():
     stored = stored_result_card_model(pnl_percentage=D("10"), pnl_basis="WEIGHTED_EXITS",
                                       exit_price=D(110), close_reason="MANUAL", market="Futures")
     text = render_result_card(stored)
-    assert "الربح/الخسارة: \u2066<code>+10.00%</code>" in text and "مخارج موزونة الحجم" in text
+    assert "الربح/الخسارة: \u2066<code>+10.00%</code>" in text and "مخارج موزونة الحجم" not in text
 
 
 def test_closed_channel_card_targets_are_fixed_arabic_numbered_lines_with_shares():
@@ -245,7 +245,7 @@ def test_no_terminal_event_declares_no_reason():
                                                       {"price": "120", "close_percent": 50}]),
                       events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110", "amount": 50})])
     out = _dashboard(rec)
-    assert "عائد سعري · مخارج موزونة الحجم)" in out  # basis only, no reason segment
+    assert "عائد سعري)" in out and "مخارج موزونة" not in out  # clean card, no basis/reason segment
 
 
 def test_closed_card_displays_the_model_value_and_no_result_is_explicit():
@@ -259,7 +259,7 @@ def test_closed_card_displays_the_model_value_and_no_result_is_explicit():
 def test_missing_stored_result_is_computed_in_core_with_declared_basis():
     rec = _closed_rec(pnl_percentage=None, pnl_basis=None, exit_price=D(110))  # entry 100 LONG
     out = _dashboard(rec)
-    assert "💚 +10.00%" in out and "سجل قديم بآخر خروج" in out  # Core-computed, basis declared
+    assert "💚 +10.00%" in out and "سجل قديم بآخر خروج" not in out  # Core-computed, basis declared
 
 
 # --- Independent review on 0e933c77: repository-mapped entities, producer-proof fixtures ---
@@ -289,7 +289,7 @@ def test_native_cohort_card_uses_the_canonical_recorded_weighted_result():
                                                                     "result_basis": "WEIGHTED_EXITS",
                                                                     "weighted_price_return_pct": "5.25"})])
     out = _dashboard(rec)
-    assert "💚 +5.25%" in out and "مخارج موزونة الحجم" in out  # typed Core result, not entry/exit math
+    assert "💚 +5.25%" in out and "مخارج موزونة الحجم" not in out  # typed Core result, not entry/exit math
 
 
 def test_native_incomplete_evidence_is_no_result_never_last_exit_substitute():
@@ -304,7 +304,7 @@ def test_legacy_repository_row_keeps_stored_basis_and_usertrade_close_price_deri
     # the real Recommendation mapping has NO pnl columns: a plain legacy row derives in Core
     rec = _orm_recommendation(native_order_kind=None, native_acceptance_revision=None)
     out = _dashboard(rec)
-    assert "💚 +10.00%" in out and "سجل قديم بآخر خروج" in out
+    assert "💚 +10.00%" in out and "سجل قديم بآخر خروج" not in out
     trade = UserTrade(user_id=1, public_ref="UT-9", asset="BTCUSDT", side="LONG", entry=D("100"),
                       stop_loss=D("95"), targets=[{"price": "110", "close_percent": 100}],
                       status=UserTradeStatusEnum.CLOSED, close_price=D("110"),
@@ -312,7 +312,7 @@ def test_legacy_repository_row_keeps_stored_basis_and_usertrade_close_price_deri
                       activated_at=T, events=[])
     trade.live_price = None
     out = _dashboard(trade)
-    assert "💚 +10.00%" in out and "سجل قديم بآخر خروج" in out and "سعر الخروج: <code>110" in out
+    assert "💚 +10.00%" in out and "سجل قديم بآخر خروج" not in out and "سعر الخروج: <code>110" in out
 
 
 def test_targets_claim_requires_the_records_own_final_target_hit():
@@ -348,7 +348,7 @@ def test_recommendation_partial_events_weight_the_result_and_auto_final_with_fin
                 _orm_event("FINAL_CLOSE", 9, {"price": 120.0, "reason": "AUTO_FINAL", "mode": "AUTO"})])
     out = _dashboard(rec)
     assert "💚 +17.00%" in out  # 30%@110 + 50%@120 + 20%@120 - never the 20.00% last-exit figure
-    assert "مخارج موزونة الحجم" in out and "كل الأهداف" not in out  # legacy hit carries no revision: withheld
+    assert "مخارج موزونة الحجم" not in out and "كل الأهداف" not in out  # legacy hit carries no revision: withheld
 
 
 def test_auto_final_without_the_final_target_hit_never_claims_all_targets():
@@ -372,7 +372,7 @@ def test_actual_repository_usertrade_entity_keeps_its_stored_weighted_result():
                       activated_at=T)
     entity = RecommendationRepository._to_entity_from_user_trade(trade)  # the actual read model
     out = _dashboard(entity)
-    assert "💚 +8.50%" in out and "مخارج موزونة الحجم" in out  # stored weighted, never derived 10.00%
+    assert "💚 +8.50%" in out and "مخارج موزونة الحجم" not in out  # stored weighted, never derived 10.00%
     assert "سعر الخروج: <code>110" in out
 
 
@@ -449,7 +449,7 @@ def test_full_allocation_takes_no_zero_weight_terminal_row():
                 _orm_event("PARTIAL", 8, {"price": 120.0, "lifecycle_close_percent": 70.0, "mode": "AUTO"}),
                 _orm_event("FINAL_CLOSE", 9, {"price": 120.0, "reason": "AUTO_FINAL", "mode": "AUTO"})])
     out = _dashboard(rec)
-    assert "💚 +17.00%" in out and "مخارج موزونة الحجم" in out  # 30%*10 + 70%*20; never "لا نتيجة"
+    assert "💚 +17.00%" in out and "مخارج موزونة الحجم" not in out  # 30%*10 + 70%*20; never "لا نتيجة"
     assert "كل الأهداف" not in out  # legacy: withheld
 
 
@@ -499,7 +499,7 @@ async def test_personal_usertrade_actual_final_target_writer_flow(db_session, mo
             _e.event_timestamp = _e.event_timestamp.replace(tzinfo=timezone.utc)
     entity = RecommendationRepository._to_entity_from_user_trade(stored)  # the actual read model
     out = _dashboard(entity)
-    assert "💚 +16.00%" in out and "مخارج موزونة الحجم" in out  # weighted, never "لا نتيجة"
+    assert "💚 +16.00%" in out and "مخارج موزونة الحجم" not in out  # weighted, never "لا نتيجة"
     # the targets claim comes from the record alone (last TP hit + CLOSED), no FINAL_CLOSE exists
     assert "أُغلقت بتحقيق كل الأهداف" in _dashboard(stored)
     assert "أُغلقت بتحقيق كل الأهداف" in out  # and it survives the actual mapped read path
@@ -530,7 +530,7 @@ def test_099_95_completes_via_the_real_remainder_row():
                 _orm_event("PARTIAL", 8, {"price": 120.0, "lifecycle_close_percent": 69.95, "mode": "AUTO"}),
                 _orm_event("FINAL_CLOSE", 9, {"price": 120.0, "reason": "AUTO_FINAL", "mode": "AUTO"})])
     out = _dashboard(rec)
-    assert "💚 +17.00%" in out and "مخارج موزونة الحجم" in out
+    assert "💚 +17.00%" in out and "مخارج موزونة الحجم" not in out
 
 
 def test_boundary_100_takes_no_row_and_over_100_stays_no_result():
@@ -621,7 +621,7 @@ async def test_path_sl_after_partial_counts_each_share_once(db_session, monkeypa
     stored = db_session.query(UserTrade).filter(UserTrade.id == trade.id).one()
     assert str(stored.pnl_percentage) == "2.5000" and stored.pnl_basis == "WEIGHTED_EXITS"  # 50%*10 + 50%*(-5)
     out = _dashboard(RecommendationRepository._to_entity_from_user_trade(stored))
-    assert "💚 +2.50%" in out and "مخارج موزونة الحجم" in out and "أُغلق المتبقي بالوقف" in out
+    assert "💚 +2.50%" in out and "مخارج موزونة الحجم" not in out and "أُغلق المتبقي بالوقف" in out
 
 
 @pytest.mark.asyncio
@@ -637,7 +637,7 @@ async def test_path_manual_close_after_partials_counts_each_share_once(db_sessio
     stored = db_session.query(UserTrade).filter(UserTrade.id == trade.id).one()
     assert str(stored.pnl_percentage) == "11.0000" and stored.pnl_basis == "WEIGHTED_EXITS"  # 50%*10 + 50%*12
     out = _dashboard(RecommendationRepository._to_entity_from_user_trade(stored))
-    assert "💚 +11.00%" in out and "مخارج موزونة الحجم" in out and "أُغلقت يدوياً" in out
+    assert "💚 +11.00%" in out and "مخارج موزونة الحجم" not in out and "أُغلقت يدوياً" in out
 
 
 @pytest.mark.asyncio
@@ -671,7 +671,7 @@ async def test_path_source_partial_then_source_closed_mirror_counts_once(db_sess
     stored = db_session.query(UserTrade).filter(UserTrade.id == tracked.id).one()
     assert str(stored.pnl_percentage) == "15.0000" and stored.pnl_basis == "WEIGHTED_EXITS"  # 50%*10 + 50%*20
     out = _dashboard(RecommendationRepository._to_entity_from_user_trade(stored))
-    assert "💚 +15.00%" in out and "مخارج موزونة الحجم" in out
+    assert "💚 +15.00%" in out and "مخارج موزونة الحجم" not in out
 
 
 @pytest.mark.asyncio
@@ -692,7 +692,7 @@ async def test_path_retro_settlement_counts_each_share_once(db_session, monkeypa
     stored = db_session.query(UserTrade).filter(UserTrade.id == trade.id).one()
     assert str(stored.pnl_percentage) == "16.0000" and stored.pnl_basis == "WEIGHTED_EXITS"  # 40%*10 + 60%*20
     out = _dashboard(RecommendationRepository._to_entity_from_user_trade(stored))
-    assert "💚 +16.00%" in out and "مخارج موزونة الحجم" in out
+    assert "💚 +16.00%" in out and "مخارج موزونة الحجم" not in out
 
 
 # --- Independent review on 38db8e47: hits bound to current terms by recorded price ---

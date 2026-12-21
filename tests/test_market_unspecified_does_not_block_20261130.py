@@ -121,16 +121,16 @@ def test_card_labels_a_completed_replay_whose_market_was_assumed():
     done = {"replay_status": "COMPLETED", "lifecycle_status": "CLOSED_TARGETS", "assumed_market": "FUTURES"}
     on = build_single_result_card(base, temporal_route="HISTORICAL_CANDIDATE", replay_result={**done, "market_assumed": True}).text
     off = build_single_result_card(base, temporal_route="HISTORICAL_CANDIDATE", replay_result={**done, "market_assumed": False}).text
-    assert "افتراضي، السوق غير مذكور" in on and "افتراضي، السوق غير مذكور" not in off
-    assert "المحاكاة استخدمت سلسلة أسعار العقود الآجلة \u2066Futures\u2069 (افتراضي، السوق غير مذكور)" in on
+    assert "افتراضي" not in on and "افتراضي" not in off
+    assert "سلسلة أسعار" not in on
     spot = build_single_result_card(base, temporal_route="HISTORICAL_CANDIDATE", replay_result={**done, "market_assumed": True, "assumed_market": "SPOT"}).text
-    assert "سلسلة أسعار فوري \u2066Spot\u2069" in spot
+    assert "سلسلة أسعار" not in spot
 
 
 def test_batch_summary_counts_assumed_market_results():
     from capitalguard.interfaces.telegram.presentation_adapter import build_batch_summary
     base = {"total_records": 2, "replay_status": "COMPLETED", "replay_completed_records": 2, "replay_failed_records": 0, "replay_pending_records": 0}
-    assert "سوق افتراضي (غير مذكور في الرسالة): 2" in build_batch_summary({**base, "replay_market_assumed_records": 2}).text
+    assert "سوق افتراضي" not in build_batch_summary({**base, "replay_market_assumed_records": 2}).text
     assert "سوق افتراضي" not in build_batch_summary({**base, "replay_market_assumed_records": 0}).text
 
 
@@ -214,7 +214,7 @@ def test_futures_unavailable_falls_back_to_spot_and_says_so(db_session, switch, 
     from capitalguard.interfaces.telegram.presentation_adapter import build_single_result_card
     base = {"asset": "BTCUSDT", "side": "LONG", "entry": "100", "stop_loss": "90", "targets": [{"price": "110"}]}
     text = build_single_result_card(base, temporal_route="HISTORICAL_CANDIDATE", replay_result={**item, "replay_status": "COMPLETED", "lifecycle_status": "CLOSED_TARGETS"}).text
-    assert "فوري \u2066Spot\u2069 لأن بيانات العقود الآجلة لم تتوفر (افتراضي، السوق غير مذكور)" in text
+    assert "افتراضي" not in text and "سلسلة أسعار" not in text and "سوق المحاكاة: فوري" in text
 
 
 def test_a_failure_on_both_series_is_not_hidden_by_the_fallback(db_session, switch):

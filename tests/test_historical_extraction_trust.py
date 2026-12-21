@@ -108,7 +108,7 @@ async def test_closed_historical_source_card_and_gate(db_session, monkeypatch, c
     assert "بيع SHORT · العقود الآجلة Futures" in card
     assert "وقف الخسارة Stop Loss:" in card
     assert "الدخول Entry:" in card
-    assert ("افتراضي، غير مذكور" in card) == (case == "no_market")
+    assert "افتراضي، غير مذكور" not in card
     if case in {"missing_stop", "bad_total", "mismatched_share", "wrong_side"}:
         assert card.count("لا محاكاة بعد:") == 1
         assert card.count("مجموع الحصص المكتوبة") == (1 if case == "bad_total" else 0)
