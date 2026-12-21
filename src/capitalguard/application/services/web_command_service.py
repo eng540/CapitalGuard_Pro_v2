@@ -13,6 +13,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from capitalguard.application.display_presentation import status_label_ar
 from capitalguard.application.services.continuum_handoff_gate import ContinuumHandoffFacts, ContinuumHandoffGate
 from capitalguard.application.services.historical_evidence_ingestion_service import HistoricalEvidenceIngestionService
 from capitalguard.application.services.historical_owner_review_service import HistoricalOwnerReviewService
@@ -322,7 +323,11 @@ class WebCommandService:
             reviewed_receipt_ids=receipt_ids,
             reviewed_snapshot=reviewed_snapshot if approved else None,
         )
-        response = {"ok": True, "batch_id": batch.id, "status": batch.status, "replayed": False}
+        # ``status`` stays the transport/proof key; ``status_label`` is the Arabic
+        # display name from the one presenter, so the owner panel never prints
+        # the raw batch state (VALIDATED/REJECTED/...) in its toast.
+        response = {"ok": True, "batch_id": batch.id, "status": batch.status,
+                    "status_label": status_label_ar(batch.status), "replayed": False}
         self._record(session, idempotency_key=idempotency_key, command_type=self.REVIEW, actor_user_id=owner.id, target_type="HISTORICAL_IMPORT_BATCH", target_id=batch_id, request_hash=request_hash, response=response)
         return response
 

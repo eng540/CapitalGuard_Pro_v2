@@ -25,6 +25,8 @@ __all__ = [
     "scoped_display_ref",
     "display_ref_or_unavailable",
     "status_label_ar",
+    "direction_label_ar",
+    "reason_label_ar",
     "event_label_ar",
     "mode_label_ar",
     "source_label_ar",
@@ -168,6 +170,10 @@ _STATUS_LABELS_AR = {
     "REJECTED_ORIGIN": "رُفضت: المنشأ غير قابل للتحقق",
     "REJECTED_PLAN_LIMIT": "رُفضت: بلغت حد الخطة",
     "REJECTED_TIMESTAMP": "رُفضت: وقت غير صالح",
+    # Reported-outcome reconciliation states (source result vs price move).
+    "MATCH": "مطابقة لحركة السعر",
+    "MISMATCH": "غير مطابقة لحركة السعر",
+    "UNVERIFIABLE": "غير قابلة للتحقق",
 }
 
 
@@ -195,7 +201,55 @@ _EVENT_LABELS_AR = {
     "RETRO_SETTLED": "تسوية تاريخية",
     "PROFIT_STOP_HIT": "بلوغ وقف الربح",
     "TIME_BASED_CLOSE": "إغلاق بانتهاء المدة",
+    # UserTrade tracking lifecycle (creation_service / lifecycle_service):
+    # /events must name them, not fall back to the generic recorded event.
+    "TRACKING_STARTED": "بدء متابعة التوصية",
+    "WATCH_CONVERTED": "تحويل المتابعة إلى صفقة شخصية",
 }
+
+
+def direction_label_ar(value: Any) -> str:
+    """Bilingual direction label (owner rule: Arabic + English together).
+
+    ``LONG``/``BUY`` -> «شراء LONG», ``SHORT``/``SELL`` -> «بيع SHORT``; an
+    unknown or missing direction is named unavailable, never printed raw.
+    """
+    key = _key(value)
+    if key in {"LONG", "BUY"}:
+        return "شراء LONG"
+    if key in {"SHORT", "SELL"}:
+        return "بيع SHORT"
+    return "الاتجاه غير متاح"
+
+
+_REASON_LABELS_AR = {
+    "SHARES_INVALID": "حصص إغلاق غير صالحة",
+    "SHARES_UNKNOWN": "حصص إغلاق غير معروفة",
+    "NO_MEASUREMENT": "لا قياس متاح",
+    "NO_RESULT": "لا نتيجة موثقة",
+    "EXITS_INCOMPLETE": "مخارج غير مكتملة",
+    "INVALID_VALUE": "قيمة غير صالحة",
+    "UNPARSABLE_VALUE": "قيمة غير قابلة للقراءة",
+    "INVALID_DERIVATION_INPUT": "مدخلات اشتقاق غير صالحة",
+    "PARTIAL_REALIZED_ONLY": "تحقق جزئي فقط",
+    "INCOMPLETE_ALLOCATION": "توزيع غير مكتمل",
+    "AMBIGUOUS": "التباس في الترتيب",
+    "RISK_UNCALCULABLE": "المخاطرة غير قابلة للحساب: الدخول يساوي الوقف",
+    "NOT_ENTERED": "لم تُفعَّل بعد",
+    "NO_MEASURABLE_CLOSED": "لا نتائج مغلقة مقاسة",
+    "INCOMPLETE_RESULTS": "النتائج المشمولة غير مكتملة",
+    "RISK_SERIES_NOT_STORED": "لا سلسلة مخاطر مخزنة للتجميع",
+    "MIXED_BASES": "أسس النتائج غير موحدة",
+}
+
+
+def reason_label_ar(value: Any) -> str:
+    """Arabic name for a not-measurable / ineligibility reason code.
+
+    Reason codes are internal vocabulary: a known code gets its Arabic name
+    and an unknown code is named unavailable, never echoed raw.
+    """
+    return _REASON_LABELS_AR.get(_key(value), "سبب غير متاح")
 
 
 def event_label_ar(value: Any) -> str:

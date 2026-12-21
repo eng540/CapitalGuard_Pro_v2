@@ -23,7 +23,7 @@ export function SectionTitle({ eyebrow, title, action }: { eyebrow?: string; tit
   return <div className="mb-4 flex items-end justify-between gap-4"><div>{eyebrow ? <p className="mb-1 text-[11px] font-semibold uppercase tracking-[.16em] text-cyan-300">{eyebrow}</p> : null}<h2 className="text-lg font-semibold tracking-tight text-foreground">{title}</h2></div>{action}</div>;
 }
 
-export type CoreStatusKey = "SUCCESS" | "INCOMPLETE" | "CONFLICT" | "STAGED" | "REVIEW_REQUIRED" | "EVIDENCE_INGESTED" | "HISTORICAL" | "HISTORICAL_REPLAY_NOT_READY" | "PENDING_ACTIVATION" | "ACTIVATED" | "CLOSED" | "CANCELLED" | "FAILED" | "RETRYING" | "VERIFIED" | "LOW_SAMPLE" | "LIVE" | "CANONICAL" | "REPLAYED" | "CORE_LIVE" | "CORE_STALE" | "UNKNOWN";
+export type CoreStatusKey = "SUCCESS" | "INCOMPLETE" | "CONFLICT" | "STAGED" | "REVIEW_REQUIRED" | "EVIDENCE_INGESTED" | "HISTORICAL" | "HISTORICAL_REPLAY_NOT_READY" | "PENDING_ACTIVATION" | "ACTIVATED" | "CLOSED" | "CANCELLED" | "FAILED" | "RETRYING" | "VERIFIED" | "LOW_SAMPLE" | "LIVE" | "CANONICAL" | "REPLAYED" | "CORE_LIVE" | "CORE_STALE" | "DRY_RUN" | "VALIDATED" | "DUPLICATE" | "REJECTED" | "REJECTED_CHANNEL" | "REJECTED_ORIGIN" | "REJECTED_PLAN_LIMIT" | "REJECTED_TIMESTAMP" | "INGESTED" | "AWAITING_AI_READ" | "UNKNOWN";
 
 const statusViews: Record<CoreStatusKey, { label: string; icon: ReactNode; className: string }> = {
   SUCCESS: { label: "اكتمل", icon: <CheckCircle2 className="h-3.5 w-3.5" />, className: "bg-emerald-400/10 text-emerald-300 ring-emerald-400/20" },
@@ -47,6 +47,19 @@ const statusViews: Record<CoreStatusKey, { label: string; icon: ReactNode; class
   REPLAYED: { label: "اكتملت المحاكاة التاريخية", icon: <CheckCircle2 className="h-3.5 w-3.5" />, className: "bg-emerald-400/10 text-emerald-300 ring-emerald-400/20" },
   CORE_LIVE: { label: "قراءة حية من Core", icon: <Sparkles className="h-3.5 w-3.5" />, className: "bg-cyan-400/10 text-cyan-200 ring-cyan-400/20" },
   CORE_STALE: { label: "آخر قراءة ناجحة", icon: <Clock3 className="h-3.5 w-3.5" />, className: "bg-amber-400/10 text-amber-200 ring-amber-400/20" },
+  // Owner-approval preview states (batch + receipt), same Arabic vocabulary as
+  // the Core presenter (display_presentation.status_label_ar); the rejection
+  // reason, exclusion mark and selection stay beside the pill in Admin.
+  DRY_RUN: { label: "فحص دون تنفيذ", icon: <Clock3 className="h-3.5 w-3.5" />, className: "bg-violet-400/10 text-violet-200 ring-violet-400/20" },
+  VALIDATED: { label: "تم التحقق", icon: <CheckCircle2 className="h-3.5 w-3.5" />, className: "bg-emerald-400/10 text-emerald-300 ring-emerald-400/20" },
+  DUPLICATE: { label: "مكررة", icon: <Clock3 className="h-3.5 w-3.5" />, className: "bg-white/5 text-muted-foreground ring-white/10" },
+  REJECTED: { label: "مرفوضة", icon: <CircleAlert className="h-3.5 w-3.5" />, className: "bg-rose-400/10 text-rose-200 ring-rose-400/20" },
+  REJECTED_CHANNEL: { label: "رُفضت: قناة غير مطابقة", icon: <CircleAlert className="h-3.5 w-3.5" />, className: "bg-rose-400/10 text-rose-200 ring-rose-400/20" },
+  REJECTED_ORIGIN: { label: "رُفضت: المنشأ غير قابل للتحقق", icon: <CircleAlert className="h-3.5 w-3.5" />, className: "bg-rose-400/10 text-rose-200 ring-rose-400/20" },
+  REJECTED_PLAN_LIMIT: { label: "رُفضت: بلغت حد الخطة", icon: <CircleAlert className="h-3.5 w-3.5" />, className: "bg-rose-400/10 text-rose-200 ring-rose-400/20" },
+  REJECTED_TIMESTAMP: { label: "رُفضت: وقت غير صالح", icon: <CircleAlert className="h-3.5 w-3.5" />, className: "bg-rose-400/10 text-rose-200 ring-rose-400/20" },
+  INGESTED: { label: "استُوعبت", icon: <CheckCircle2 className="h-3.5 w-3.5" />, className: "bg-cyan-400/10 text-cyan-200 ring-cyan-400/20" },
+  AWAITING_AI_READ: { label: "بانتظار القراءة", icon: <Clock3 className="h-3.5 w-3.5" />, className: "bg-amber-400/10 text-amber-200 ring-amber-400/20" },
   UNKNOWN: { label: "حالة غير معرّفة في الواجهة", icon: <Clock3 className="h-3.5 w-3.5" />, className: "bg-white/5 text-muted-foreground ring-white/10" },
 };
 

@@ -22,7 +22,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from capitalguard.application.display_presentation import (
-    arabic_status_label, display_ref_or_unavailable,
+    arabic_status_label, direction_label_ar, display_ref_or_unavailable,
 )
 from capitalguard.config import settings
 from capitalguard.infrastructure.db.base import SessionLocal
@@ -92,8 +92,7 @@ MAX_TEXT_CHARS = 3900
 
 
 def _side_label(side) -> str:
-    raw = str(getattr(side, "value", side) or "").upper()
-    return "شراء LONG" if raw in ("LONG", "BUY") else "بيع SHORT" if raw in ("SHORT", "SELL") else "الاتجاه غير متاح"
+    return direction_label_ar(side)
 
 
 def _rec_line(rec) -> str:

@@ -884,17 +884,66 @@ def _channel_decision_lines(rec, *, observed_quote: CardObservedQuote | None = N
     return lines
 
 
+def _recorded_close_lines(rec, *, declare_unavailable: bool = False) -> list[str]:
+    """The one recorded-close presenter for the channel card and its analysis.
+
+    A normally closed record shows its recorded close reason, last exit and
+    price return (with basis) from the stored-result model alone; a piece the
+    record does not hold is omitted on the clean channel card and declared
+    unavailable only in the analysis depth. Administrative and pre-entry
+    terminations carry no market result and render nothing here (their state
+    line already says so); nothing is invented.
+    """
+    status = _get_attr(rec, 'status')
+    status = getattr(status, 'value', status)
+    events = getattr(rec, 'events', None) or ()
+    if (status != 'CLOSED' or _terminated_before_entry(rec)
+            or any(_get_attr(e, 'event_type') == 'ADMINISTRATIVE_CLOSE' for e in events)):
+        return []
+    from capitalguard.application.services.result_card_service import (
+        recommendation_recorded_result, stored_result_card_model)
+    result = recommendation_recorded_result(rec)
+    model = stored_result_card_model(pnl_percentage=result['value'], pnl_basis=result['basis'],
+                                     exit_price=_get_attr(rec, 'exit_price'), close_reason=_close_reason_of(rec),
+                                     market=_get_attr(rec, 'market'),
+                                     entry=_get_attr(rec, 'entry') if result['derive_allowed'] else None,
+                                     side=_get_attr(rec, 'side') if result['derive_allowed'] else None)
+    lines = []
+    measured = _to_decimal(model['value'], default=None)
+    if model['availability'] == 'MEASURED' and measured is not None:
+        lines.append(f'النتيجة الكلية (عائد سعري Return): <code>{measured:+.2f}%</code> · الأساس: {_h(model["basis_ar"])}')
+    elif declare_unavailable:
+        lines.append('النتيجة الكلية وأساسها: لا تتوفر نتيجة موثّقة في هذا السجل.')
+    if model['close_reason_ar']:
+        lines.append(f'سبب الإغلاق: {_h(model["close_reason_ar"])}')
+    elif declare_unavailable:
+        lines.append('سبب الإغلاق: لا يتوفر سبب إغلاق موثّق في هذا السجل.')
+    if positive_price(model['exit_price']) is not None or declare_unavailable:
+        lines.append(f'آخر سعر خروج مسجّل Last Exit: {_channel_price(model["exit_price"])}')
+    return lines
+
+
 def build_channel_decision_text(rec, *, observed_quote: CardObservedQuote | None = None,
-                                show_observed_price: bool = False) -> str:
-    """Only the published decision; never render account fields, raw notes or results."""
-    return '\n'.join(_channel_decision_lines(
-        rec, observed_quote=observed_quote, show_observed_price=show_observed_price))
+                                show_observed_price: bool = False,
+                                include_recorded_close: bool = False) -> str:
+    """The published decision card; never account fields or raw notes.
+
+    The card stays concise by default: when an analysis link is bound, the
+    recorded close reason, exit and return live behind «فتح التحليل» only.
+    A caller that proves no analysis link is bound passes
+    ``include_recorded_close=True`` so an unlinked post edited or refreshed
+    after closure is not a bare «مغلقة» (same presenter as the analysis)."""
+    lines = _channel_decision_lines(
+        rec, observed_quote=observed_quote, show_observed_price=show_observed_price)
+    if include_recorded_close:
+        lines += _recorded_close_lines(rec)
+    return '\n'.join(lines)
 
 
 def build_channel_analysis_text(rec, *, observed_quote: CardObservedQuote | None = None) -> str:
     """The authorized source recommendation, without personal or management data."""
     from capitalguard.application.services.result_card_service import (
-        recommendation_recorded_result, recommendation_target_exit_evidence, stored_result_card_model)
+        recommendation_target_exit_evidence)
 
     lines = ['<b>تحليل التوصية المسجّلة</b>', *_channel_decision_lines(rec)]
     status = _get_attr(rec, 'status')
@@ -902,19 +951,9 @@ def build_channel_analysis_text(rec, *, observed_quote: CardObservedQuote | None
     events = getattr(rec, 'events', None) or ()
     administrative = any(_get_attr(e, 'event_type') == 'ADMINISTRATIVE_CLOSE' for e in events)
     if status == 'CLOSED' and not administrative and not _terminated_before_entry(rec):
-        result = recommendation_recorded_result(rec)
-        model = stored_result_card_model(pnl_percentage=result['value'], pnl_basis=result['basis'],
-                                         exit_price=_get_attr(rec, 'exit_price'), close_reason=_close_reason_of(rec),
-                                         market=rec.market, entry=_get_attr(rec, 'entry') if result['derive_allowed'] else None,
-                                         side=_get_attr(rec, 'side') if result['derive_allowed'] else None)
-        measured = _to_decimal(model['value'], default=None)
-        if model['availability'] == 'MEASURED' and measured is not None:
-            lines.append(f'النتيجة الكلية (عائد سعري): <code>{measured:+.2f}%</code> · الأساس: {_h(model["basis_ar"])}')
-            if model['close_reason_ar']:
-                lines.append(f'سبب الإغلاق: {_h(model["close_reason_ar"])}')
-        else:
-            lines.append('النتيجة الكلية وأساسها: لا تتوفر نتيجة موثّقة في هذا السجل.')
-        lines.append(f'آخر سعر خروج مسجّل Last Exit: {_channel_price(model["exit_price"])}')
+        # Same recorded-close presenter as the channel card, with the
+        # unavailable pieces declared instead of omitted.
+        lines += _recorded_close_lines(rec, declare_unavailable=True)
     else:
         lines.append('النتيجة الكلية وأساسها: لا توجد نتيجة كلية معروضة.')
     if status in {"ACTIVE", "CLOSED"} and not administrative and not _terminated_before_entry(rec):
@@ -1037,6 +1076,7 @@ async def build_trade_card_text(
     *,
     observed_quote: CardObservedQuote | None = None,
     channel_decision: bool = False,
+    include_recorded_close: bool = False,
 ) -> str:
     """Build the trade card. With raise_on_error=True (public delivery) a build failure raises CardBuildError
     instead of returning the Arabic error placeholder, so an error card is never published."""
@@ -1048,7 +1088,8 @@ async def build_trade_card_text(
             setattr(rec, 'live_price', _to_decimal(live_quote.price) if live_quote is not None else None)
             setattr(rec, 'live_price_observed_at', live_quote.observed_at if live_quote is not None else None)
             return build_channel_decision_text(
-                rec, observed_quote=observed_quote, show_observed_price=not is_initial_publish)
+                rec, observed_quote=observed_quote, show_observed_price=not is_initial_publish,
+                include_recorded_close=include_recorded_close)
         symbol = _get_attr(rec.asset, 'value', 'SYMBOL')
         # Rendering never reads caches or a provider. A scalar price is not
         # proof of source, venue or age, and the entry is not a live quote.
