@@ -1524,6 +1524,14 @@ class HistoricalMarketReplayService:
             if not activated and fill is not None:
                 events.append(self.signal_service.record_event(session, signal_id=signal.id, event_type="ACTIVATED", event_timestamp=candle_time, market_as_of=candle_time, data_source=candle.data_source, price=fill[1], replay_status=_event_status(candle_time), event_confidence="1.0000", event_data={"replay_end":end_time.isoformat(),"candle_rule":"OHLCV","fill_kind":fill[0],"fill_price":str(fill[1]),"candle_step_seconds":int(candle_step.total_seconds()),"coarse_series":candle_step>timedelta(hours=1),"reference_price":str(reference_price),**({"entry_levels":[{"price":str(pr),"weight_pct":str(w)} for pr,w in entry_levels]} if entry_levels else {}),"market_evidence_ref":market_evidence.replay_run_ref if market_evidence else None,"replay_run_id":replay_run_id}, dedup_key=f"{dedup_prefix}:ACTIVATED", replay_run_id=replay_run_id, refresh_ranking=refresh_ranking)); activated=True
             if not activated: continue
+            # Entry-candle target order (same rule as entry_zones / historical_target_observations):
+            # a GAP_OPEN or IMMEDIATE fill is proven at the candle open, so a target later in that
+            # candle may be taken; a TOUCH fill has no proven order against a target in the same
+            # candle, so that target is not taken there and stays for a later candle. The stop
+            # rule is unchanged. Already-activated positions (fill is None) are unaffected.
+            # A candle opening exactly at the entry also proves the fill at its open (the
+            # price is the entry at the first instant), so it is not an intra-candle touch.
+            _targets_allowed = fill is None or fill[0] in ("GAP_OPEN", "IMMEDIATE") or (entry is not None and candle.open == entry)
             def _fill_entry2():
                 nonlocal entry2_filled
                 # Recorded fill price, same gap rule as leg 1: a candle opening already beyond
@@ -1537,19 +1545,20 @@ class HistoricalMarketReplayService:
             if close_tf is not None:
                 # The post stated a close-conditioned stop: targets inside the candle come first, the stop only at the tf close,
                 # and the exit price is the actual close of that candle (owner rule).
-                for index in [i for i, level in enumerate(target_levels, start=1) if i not in hit_targets and self._candle_target_hit(signal.side, candle, level)]:
+                _raw_target_hits=[i for i, level in enumerate(target_levels, start=1) if i not in hit_targets and self._candle_target_hit(signal.side, candle, level)]
+                for index in (_raw_target_hits if _targets_allowed else []):
                     level=target_levels[index-1]
                     events.append(self.signal_service.record_event(session,signal_id=signal.id,event_type=f"TP{index}",event_timestamp=candle_time,market_as_of=candle_time,data_source=candle.data_source,price=level,replay_status=_event_status(candle_time),event_confidence="1.0000",event_data={"target_index":index,"replay_end":end_time.isoformat(),"candle_rule":"OHLCV","market_evidence_ref":market_evidence.replay_run_ref if market_evidence else None,"replay_run_id":replay_run_id},dedup_key=f"{dedup_prefix}:TP{index}",replay_run_id=replay_run_id,refresh_ranking=refresh_ranking)); hit_targets.add(index)
-                if hit_targets and _entry2_pending: entry2_cancelled=True
+                if (hit_targets or _raw_target_hits) and _entry2_pending: entry2_cancelled=True
                 if target_levels and len(hit_targets)==len(target_levels): closed=True; continue
-                if _entry2_touched and not hit_targets: _fill_entry2()
+                if _entry2_touched and not hit_targets and not entry2_cancelled: _fill_entry2()
                 if stop is not None and self._close_stop_hit(signal.side,candle,stop,closes_at=candle_time+candle_step,tf=close_tf,step=candle_step):
                     events.append(self.signal_service.record_event(session,signal_id=signal.id,event_type="SL",event_timestamp=candle_time,market_as_of=candle_time,data_source=candle.data_source,price=candle.close,replay_status=_event_status(candle_time),event_confidence="1.0000",event_data={"replay_end":end_time.isoformat(),"candle_rule":"CLOSE_CONDITIONED_STOP","stop_close_tf_seconds":int(close_tf.total_seconds()),"stop_level":str(stop),"exit_price_rule":"ACTUAL_CLOSE","series_coarser_than_stop_tf":candle_step>close_tf,"close_time":(candle_time+candle_step).isoformat(),"market_evidence_ref":market_evidence.replay_run_ref if market_evidence else None,"replay_run_id":replay_run_id},dedup_key=f"{dedup_prefix}:SL",replay_run_id=replay_run_id,refresh_ranking=refresh_ranking)); closed=True
                 continue
-            stop_hit=stop is not None and self._candle_stop_hit(signal.side,candle,stop); target_hits=[index for index,level in enumerate(target_levels,start=1) if index not in hit_targets and self._candle_target_hit(signal.side,candle,level)]
-            if _entry2_pending and target_hits and not stop_hit:
-                entry2_cancelled=True  # target exit first: the second leg is cancelled, never filled after
-            elif _entry2_touched and not target_hits:
+            stop_hit=stop is not None and self._candle_stop_hit(signal.side,candle,stop); _raw_target_hits=[index for index,level in enumerate(target_levels,start=1) if index not in hit_targets and self._candle_target_hit(signal.side,candle,level)]; target_hits=_raw_target_hits if _targets_allowed else []
+            if _entry2_pending and _raw_target_hits and not stop_hit:
+                entry2_cancelled=True  # target reached first: the second leg is cancelled, never filled after
+            elif _entry2_touched and not _raw_target_hits:
                 # Continuous market: reaching the stop crosses leg 2 first, so it fills on the full
                 # position. A candle opening beyond the stop gaps over leg 2: no fill is invented.
                 _gap_open = stop is not None and ((str(signal.side or "").upper()=="LONG" and candle.open<=stop) or (str(signal.side or "").upper()=="SHORT" and candle.open>=stop))
@@ -1562,10 +1571,18 @@ class HistoricalMarketReplayService:
                 if self.intra_candle_resolver is None:
                     ambiguity_status="AMBIGUOUS"
                     events.append(self.signal_service.record_event(session,signal_id=signal.id,event_type="AMBIGUOUS",event_timestamp=candle_time,market_as_of=candle_time,data_source=candle.data_source,price=None,replay_status="AMBIGUOUS",event_confidence="0.0000",event_data={"replay_end":end_time.isoformat(),"candle_rule":"NO_FINE_GRAIN_PROVIDER","possible_events":["SL",*[f"TP{index}" for index in target_hits]],"high":str(candle.high),"low":str(candle.low),"market_evidence_ref":market_evidence.replay_run_ref if market_evidence else None,"replay_run_id":replay_run_id},dedup_key=f"{dedup_prefix}:AMBIGUOUS:{candle_time.isoformat()}",replay_run_id=replay_run_id,refresh_ranking=refresh_ranking)); closed=True; continue
-                resolution=self.intra_candle_resolver.resolve(symbol=self._provider_symbol(signal),market=self._fetch_market(signal),side=str(signal.side or ""),candle_open=candle_time,candle_close=candle_time+interval_delta(interval),stop=stop,target_levels=list(enumerate(target_levels,start=1)),candle_high=candle.high,candle_low=candle.low); event_type=resolution.event; event_price=stop if event_type=="SL" else target_levels[int(event_type[2:])-1]; replay_status=_event_status(candle_time) if resolution.resolution=="VERIFIED_EVENT" else "INFERRED"; ambiguity_status="NONE" if resolution.resolution=="VERIFIED_EVENT" else "INFERRED"
+                resolution=self.intra_candle_resolver.resolve(symbol=self._provider_symbol(signal),market=self._fetch_market(signal),side=str(signal.side or ""),candle_open=candle_time,candle_close=candle_time+interval_delta(interval),stop=stop,target_levels=list(enumerate(target_levels,start=1)),candle_high=candle.high,candle_low=candle.low); event_type=resolution.event
+                if event_type not in ("SL",) and not (event_type.startswith("TP") and event_type[2:].isdigit() and 1 <= int(event_type[2:]) <= len(target_levels)):
+                    # AMBIGUOUS (or NONE) from the resolver: the stop/target order could not be
+                    # proven. Record honest ambiguity and close with no invented outcome,
+                    # never crash parsing it as a target index.
+                    ambiguity_status="AMBIGUOUS"; _possible=(resolution.details or {}).get("possible_events") or ["SL",*[f"TP{index}" for index in target_hits]]
+                    events.append(self.signal_service.record_event(session,signal_id=signal.id,event_type="AMBIGUOUS",event_timestamp=candle_time,market_as_of=candle_time,data_source=candle.data_source,price=None,replay_status="AMBIGUOUS",event_confidence="0.0000",event_data={"replay_end":end_time.isoformat(),"candle_rule":resolution.resolution,"resolution":resolution.resolution,"reason":resolution.reason,"possible_events":_possible,"resolution_details":resolution.details,"high":str(candle.high),"low":str(candle.low),"market_evidence_ref":market_evidence.replay_run_ref if market_evidence else None,"replay_run_id":replay_run_id},dedup_key=f"{dedup_prefix}:AMBIGUOUS:{candle_time.isoformat()}",replay_run_id=replay_run_id,refresh_ranking=refresh_ranking)); closed=True; continue
+                event_price=stop if event_type=="SL" else target_levels[int(event_type[2:])-1]; replay_status=_event_status(candle_time) if resolution.resolution=="VERIFIED_EVENT" else "INFERRED"; ambiguity_status="NONE" if resolution.resolution=="VERIFIED_EVENT" else "INFERRED"
                 # ✅ RESTORED (D2): both keys preserved for backward compatibility with existing consumers.
                 events.append(self.signal_service.record_event(session,signal_id=signal.id,event_type=event_type,event_timestamp=candle_time,market_as_of=candle_time,data_source=candle.data_source,price=event_price,replay_status=replay_status,event_confidence=str(resolution.confidence),event_data={"replay_end":end_time.isoformat(),"candle_rule":resolution.resolution,"resolution":resolution.resolution,"reason":resolution.reason,"resolution_details":resolution.details,"market_evidence_ref":market_evidence.replay_run_ref if market_evidence else None,"replay_run_id":replay_run_id},dedup_key=f"{dedup_prefix}:{event_type}:{candle_time.isoformat()}",replay_run_id=replay_run_id,refresh_ranking=refresh_ranking)); closed=True; continue
             if stop_hit:
+                if _raw_target_hits and not target_hits and replay_run_id is None and _entry2_touched and not ((str(signal.side or "").upper()=="LONG" and candle.open<=stop) or (str(signal.side or "").upper()=="SHORT" and candle.open>=stop)): _fill_entry2()  # same leg-2 fill the pessimistic branch made before the entry-candle target rule
                 events.append(self.signal_service.record_event(session,signal_id=signal.id,event_type="SL",event_timestamp=candle_time,market_as_of=candle_time,data_source=candle.data_source,price=stop,replay_status=_event_status(candle_time),event_confidence="1.0000",event_data={"replay_end":end_time.isoformat(),"candle_rule":"OHLCV","market_evidence_ref":market_evidence.replay_run_ref if market_evidence else None,"replay_run_id":replay_run_id},dedup_key=f"{dedup_prefix}:SL",replay_run_id=replay_run_id,refresh_ranking=refresh_ranking)); closed=True; continue
             for index in target_hits:
                 level=target_levels[index-1]
