@@ -19,7 +19,9 @@ def test_the_model_decides_a_market_entry_and_code_fills_the_candle_price():
     # the consistency check deferred (MARKET_ENTRY_PENDING); an entry-less reading of any other kind stays unusable.
     h = r._hydrate({"asset": "SOLUSDT", "side": "LONG", "entry": None, "entry_kind": "MARKET", "stop_loss": "97.53", "targets": [{"price": "109.81"}]})
     assert h is not None and h["entry"] is None and h["entry_kind"] == "MARKET"
-    assert r._hydrate({"asset": "SOLUSDT", "side": "LONG", "stop_loss": "97.53", "targets": [{"price": "109.81"}]}) is None
+    # Root cause 2026-12-21: an entry-less partial plan is kept for review, not rejected whole.
+    partial = r._hydrate({"asset": "SOLUSDT", "side": "LONG", "stop_loss": "97.53", "targets": [{"price": "109.81"}]})
+    assert partial is not None and partial["entry"] is None
     reply = {"status": "success", "data": {"asset": "SOLUSDT", "side": "LONG", "entry": None, "entry_kind": "MARKET",
                                            "stop_loss": "97.53", "targets": [{"price": "109.81"}, {"price": "113.81"}]}}
     async def call(_t):

@@ -112,16 +112,13 @@ class ParsingManager:
                     _mi = llm_result.pop("__model_info__", None)
                     if isinstance(_mi, dict):
                         self.model_info = {str(k): str(v) for k, v in _mi.items()}
-                    if all(k in llm_result for k in required_keys):
-                        if not llm_result.get("targets"):
-                             log.warning(f"LLM result for user {self.user_id} returned 0 targets. Failing.")
-                             self.parser_path_used = "failed"
-                             self.parsed_data = None
-                        else:
-                             self.parser_path_used = "llm"
-                             self.parsed_data = llm_result # (يحتوي على Decimals)
+                    if any(llm_result.get(k) not in (None, "", []) for k in required_keys):
+                        # A partial reading is saved as partial (missing fields stay null and are named
+                        # downstream); it is never discarded whole for lacking one element.
+                        self.parser_path_used = "llm"
+                        self.parsed_data = llm_result
                     else:
-                         log.error(f"LLM result for user {self.user_id} was incomplete (missing keys). Failing.")
+                         log.error(f"LLM result for user {self.user_id} carried no plan fields. Failing.")
                          self.parser_path_used = "failed"
                          self.parsed_data = None
                 else:

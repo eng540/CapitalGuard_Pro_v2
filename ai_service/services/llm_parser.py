@@ -70,7 +70,7 @@ Output Format (Strict JSON):
   "asset": "BTCUSDT",
   "market": "FUTURES", // "FUTURES" | "SPOT" | null; only when explicitly written
   "side": "LONG",      // Must be LONG or SHORT
-  "entry": 50000.0,    // Number only (null only when entry_kind is MARKET)
+  "entry": 50000.0,    // Number, or null when absent (partial plan) or entry is at the current price (MARKET, or ZONE from current price)
   "stop_loss": 49000.0,// Number only
   "entry_high": null,  // second independent entry level, or null
   "targets": [51000, 52000], // Array of numbers (ordinary take-profits only)
@@ -84,11 +84,22 @@ Output Format (Strict JSON):
 }
 
 If the text contains "Closed at" or "PnL", IGNORE the exit price and PnL. Extract the original Entry and Stop Loss.
-If crucial data (Entry, SL, Asset) is missing, return {"error": "Missing data"}.
+Partial plans are still plans: when the post states an asset and direction with any of entry, stop or targets,
+return the SIGNAL object with every stated value and null for what is not stated. Never return an error merely
+because one field is missing, conditional or written as a range. Return {"error": "Missing data"} only when the
+post carries no trade plan at all.
+- Entry zone from the current price: "entry zone from the current price to 3083", "مناطق الدخول من السعر الحالي
+  الى سعر 3083" and the reversed order are entry_kind ZONE with "entry": null (the current price, filled by the
+  system from the post-time candle) and "entry_high": 3083 (the written far edge). A hashtag asset or direction
+  ("#ETH", "#Short") is stated exactly like a written word. Targets separated by dashes ("2900-2800-2700") are
+  three targets in written order, with no invented shares.
+- Close-conditioned stop variants: "ايقاف خسارة اغلاق يوم اعلى 3100", "وقف إغلاق يومي فوق", "daily close above"
+  are stop_loss 3100 with "stop_close": "1d"; the condition is part of the plan, never a reason to drop it.
 Exception, market entry: when the post says to enter at the current / market price with no entry number ("now", "at market",
 "market entry", "بالسعر الحالي", "دخول فوري ماركت"), set "entry_kind": "MARKET" and "entry": null. Never invent an entry price for
 it. If the post ALSO writes an entry number (for example "market entry 3000"), keep that number as "entry" exactly as written and
-set "entry_kind": "MARKET"; a written number is never dropped. The asset, side, stop loss and targets are still required; a missing entry is an error in every other case.
+set "entry_kind": "MARKET"; a written number is never dropped. The same null-entry rule applies to a ZONE from the current price to a written far edge (entry_high).
+In every other case a missing entry stays null in a partial SIGNAL reading, never an error that voids the plan.
 """
 
 
@@ -174,6 +185,9 @@ def _normalize_llm_output(raw: str, *, direct_historical_text: bool = False) -> 
         # A market entry carries no number by design (entry_kind MARKET, entry null): the bot fills the candle price at the
         # post time. Only that exact shape skips the entry check; every other missing entry stays a malformed value.
         market_no_entry = str(data.get("entry_kind") or "").strip().upper() == "MARKET" and not _present(data.get("entry"))
+        for _k in ("entry", "stop_loss"):
+            if _present(data.get(_k)) and _is_number(data[_k]) and float(str(data[_k]).replace(",", "")) <= 0:
+                return None  # an explicitly stated zero/negative price is invalid, never an absent field
         flags = _financial_consistency_check(data)
         if market_no_entry:
             flags = [f for f in flags if f != "ENTRY_INVALID"]
@@ -182,7 +196,17 @@ def _normalize_llm_output(raw: str, *, direct_historical_text: bool = False) -> 
             flags = [f for f in flags if f != "STOP_LOSS_INVALID"]
             data["stop_loss"] = None
         if any(f in ("ENTRY_INVALID", "STOP_LOSS_INVALID") for f in flags):
-            return None  # a price that is not a usable number is a malformed value, not a conflict: there is nothing to carry
+            # A missing/conditional price never voids the rest of the reading. But an explicitly stated
+            # number that is not usable (out of bounds, malformed) is not an absent field: reject it.
+            if "ENTRY_INVALID" in flags:
+                if _present(data.get("entry")) and (not _is_number(data["entry"]) or float(str(data["entry"]).replace(",", "")) <= 0):
+                    return None
+                if str(data.get("entry_kind") or "").strip().upper() not in ("MARKET", "ZONE"):
+                    data["entry"] = None
+            if "STOP_LOSS_INVALID" in flags:
+                if _present(data.get("stop_loss")) and (not _is_number(data["stop_loss"]) or float(str(data["stop_loss"]).replace(",", "")) <= 0):
+                    return None
+                data["stop_loss"] = None
         if flags:
             data["review_flags"] = flags
         return data
@@ -266,7 +290,7 @@ def _classify_llm_output(raw: str, *, historical_study: bool = False, direct_his
         json_str = _safe_outer_json_extract(raw)
         if not json_str:
             return "content", None  # a stray brace in prose, no object: still a verdict
-        data = json.loads(json_str)
+        data = json.loads(json_str, parse_float=_plain_decimal_str)  # same exact token the normalizer judges
     except Exception:
         return "malformed", None
     if not isinstance(data, dict):
@@ -286,7 +310,25 @@ def _classify_llm_output(raw: str, *, historical_study: bool = False, direct_his
     if not _schema_ok(data):
         return "malformed", None
     parsed = _normalize_llm_output(raw, direct_historical_text=True) if direct_historical_text else _normalize_llm_output(raw)
-    return ("ok", parsed) if parsed else ("content", None)
+    if parsed:
+        return "ok", parsed
+    # A reading carrying an explicitly stated unusable price is a defective reading, not a "no signal"
+    # verdict on the post: classify malformed so the next route is asked instead of rejecting the plan.
+    for _k in ("entry", "stop_loss"):
+        _v = data.get(_k)
+        if not _present(_v):
+            continue
+        if not _is_number(_v):
+            return "malformed", None
+        from decimal import Decimal, InvalidOperation
+        try:
+            _d = Decimal(str(_v).replace(",", ""))
+        except InvalidOperation:
+            return "malformed", None
+        # Exact decimal bounds, the same normalization verdict (never a rounded float re-judgement):
+        if not _d.is_finite() or _d <= 0 or abs(_d.adjusted()) > 30 or len(str(_v)) > 40:
+            return "malformed", None
+    return "content", None
 
 
 DIRECT_HISTORICAL_TEXT_PROMPT = """
@@ -306,12 +348,28 @@ Direct historical channel text, classification only. Use these rules to resolve 
 """
 
 
+_SIDE_WORDS = ("short", "long", "buy", "sell", "شراء", "بيع")
+_LEVEL_WORDS = ("entry", "stop", "target", "tp1", "tp", "sl", "cmp", "دخول", "وقف", "ايقاف", "إيقاف", "هدف", "الهدف", "اهداف", "أهداف")
+
+
+def plan_suspect(text: str) -> bool:
+    """Classification only (never extraction): a stated direction, a level word and at least three numbers.
+    Generic task/page/minute numbers without direction and level vocabulary are not a suspect plan."""
+    import re as _re
+    low = str(text or "").lower()
+    numbers = _re.findall(r"\d+(?:[.,]\d+)?", low)
+    def _word(words):
+        return any(_re.search(r"(?<![a-z\u0600-\u06ff])" + _re.escape(w) + r"(?![a-z\u0600-\u06ff])", low) for w in words)
+    return len(numbers) >= 3 and _word(_SIDE_WORDS) and _word(_LEVEL_WORDS)
+
+
 async def _parse_with_configured_routes(text: str, *, historical_study: bool = False,
                                         direct_historical_text: bool = False) -> Optional[Dict[str, Any]]:
     router = get_provider_router()
     rate_limited = False
     malformed_seen = False
     failed_seen = False
+    suspect_seen = False
     retry_hints: list = []
     routes = router.routes_for("text")
     if not routes:
@@ -360,11 +418,15 @@ async def _parse_with_configured_routes(text: str, *, historical_study: bool = F
                 parsed["__model_info__"] = {"provider": route.provider, "model": route.model, "route": route.route_name}
                 return parsed
             if (raw_text or "").strip():
-                # Content-vs-provider rule: the provider answered with text but it is not a usable signal
-                # (declared error, plain prose, [], inconsistent numbers). That is a content verdict, not
-                # provider ill-health: keep the route healthy, no failover, honest no_signal status.
+                # Content-vs-provider rule: a "no signal" answer is a content verdict, not provider ill-health,
+                # so the route stays healthy. But when the text itself carries plan vocabulary and numbers,
+                # one route's verdict is suspect: ask the next route instead of rejecting the whole post.
+                # Only when every route agrees is it no_signal, and then it is named suspect for review.
                 router.record_success(route)
                 log.info("AI text route returned no usable signal route=%s status=%s", route.route_name, status)
+                if plan_suspect(text):
+                    suspect_seen = True
+                    continue
                 return {"__error_code__": "no_signal"}
             # Empty/absent text in a 2xx envelope is a protocol failure: count it and fail over.
             router.record_failure(route, 200)
@@ -395,6 +457,8 @@ async def _parse_with_configured_routes(text: str, *, historical_study: bool = F
         if retry_hints:
             out["retry_after_seconds"] = max(retry_hints)
         return out
+    if suspect_seen and not failed_seen and not malformed_seen:
+        return {"__error_code__": "no_signal_suspect"}
     if malformed_seen and not failed_seen:
         # Every route answered, none gave a usable object. Keep this distinct from prose/[] no-signal so the bot can
         # do exactly one background retry before the plain verdict; it is not a provider outage.

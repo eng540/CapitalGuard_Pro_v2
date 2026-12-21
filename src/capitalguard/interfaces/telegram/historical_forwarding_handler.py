@@ -1682,6 +1682,14 @@ async def direct_historical_forward_handler(
                 return
             if decision.outcome == NON_SIGNAL and decision.failure_class == "AI_MALFORMED_OUTPUT" and await defer_empty_read(update, db_session):
                 return
+            if decision.failure_class == "AI_NO_SIGNAL_SUSPECT":
+                # The text carries a plan's vocabulary and numbers but every reader route refused it:
+                # name that honestly for review; never claim the message holds no recommendation.
+                if verdict_already_sent(db_session):
+                    return
+                mark_retry_done(db_session)
+                await diagnostic.reply(message, "⚠️ في الرسالة قرائن خطة تداول (اتجاه وأرقام مستويات) لكن قارئ الذكاء لم يستطع قراءتها كخطة مكتملة. لم تُحفظ توصية ولم تُشغّل محاكاة، وتحتاج مراجعة يدوية للصياغة.", "TEXT_NO_SIGNAL_SUSPECT")
+                return
             if verdict_already_sent(db_session):
                 return
             mark_retry_done(db_session)

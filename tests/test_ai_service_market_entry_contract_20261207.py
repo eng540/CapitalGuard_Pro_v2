@@ -59,16 +59,19 @@ def test_market_entry_key_absent_is_also_accepted(monkeypatch):
     assert out["status"] == "success" and out["data"]["entry"] is None
 
 
-def test_null_entry_without_market_kind_is_still_rejected(monkeypatch):
+def test_null_entry_without_market_kind_is_partial_not_rejected_whole(monkeypatch):
+    # Root cause 2026-12-21: the stated stop/targets survive a missing entry, named for review.
     _setup(monkeypatch, {**MARKET, "entry_kind": "LIMIT"})
-    assert _run()["status"] == "error"
+    out = _run()
+    assert out["status"] == "success" and out["data"]["entry"] is None
     _setup(monkeypatch, {**MARKET, "entry_kind": None})
-    assert _run()["status"] == "error"
+    assert _run()["status"] == "success"
 
 
-def test_market_entry_still_needs_stop_loss(monkeypatch):
+def test_market_entry_without_stop_loss_is_partial_not_rejected_whole(monkeypatch):
     _setup(monkeypatch, {**MARKET, "stop_loss": None})
-    assert _run()["status"] == "error"
+    out = _run()
+    assert out["status"] == "success" and out["data"]["stop_loss"] is None
 
 
 def test_market_with_a_stated_entry_keeps_it_and_the_geometry_check(monkeypatch):
@@ -82,5 +85,5 @@ def test_market_with_a_stated_entry_keeps_it_and_the_geometry_check(monkeypatch)
 def test_prompt_no_longer_contradicts_market_entry():
     p = llm_parser.SYSTEM_PROMPT_TEXT
     assert 'set "entry_kind": "MARKET" and "entry": null' in p
-    assert "null only when entry_kind is MARKET" in p
+    assert "null when absent (partial plan) or entry is at the current price" in p
     assert "Never invent an entry price" in p

@@ -223,11 +223,11 @@ def test_paper_format_uses_the_existing_reader_and_private_receipt_only(
             else:
                 ref = reply.args[0].rsplit(" ", 1)[-1]
                 assert re.fullmatch(r"[a-f0-9]{32}", ref)
-                assert len(trace) == 1 and f"ref={ref} reason=TEXT_READER_REFUSAL_" in trace[0]
+                assert len(trace) == 1 and (f"ref={ref} reason=TEXT_READER_REFUSAL_" in trace[0] or f"ref={ref} reason=TEXT_NO_SIGNAL_SUSPECT" in trace[0])
                 if model_output.get("message_kind") == "TEST" and model_output.get("entry"):
                     assert "TEXT_READER_REFUSAL_AI_NON_TRADE_TEST" in trace[0]
                 if "error" in model_output:
-                    assert "TEXT_READER_REFUSAL_AI_NO_SIGNAL" in trace[0]
+                    assert ("TEXT_READER_REFUSAL_AI_NO_SIGNAL" in trace[0] or "TEXT_NO_SIGNAL_SUSPECT" in trace[0])
         else:
             editor.assert_awaited_once()
             unverified_preview = editor.await_args.args[2]

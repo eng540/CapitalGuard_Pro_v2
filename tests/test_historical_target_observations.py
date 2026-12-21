@@ -194,7 +194,7 @@ def test_existing_ai_api_carries_partial_terms_only_for_the_opted_in_historical_
             assert reply.error_code == "historical_target_observation"
             assert reply.historical_target_observation.model_dump(exclude_none=True) == CANDIDATE
         else:
-            assert reply.error_code == "no_signal" and reply.historical_target_observation is None
+            assert reply.error_code == "no_signal_suspect" and reply.historical_target_observation is None  # plan text refused by every route is suspect, not plain no-signal
     assert fake_post.await_count == 2
     first, second = [c.args[2]["messages"][0]["content"] for c in fake_post.await_args_list]
     assert "historical_target_observation" not in first and "historical_target_observation" in second

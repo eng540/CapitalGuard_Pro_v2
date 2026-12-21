@@ -14,7 +14,7 @@ log = logging.getLogger("uvicorn.error.capitalguard.forward_diagnostic")
 
 # Do not log arbitrary reader/provider strings, even if their shapes look safe.
 _READER_FAILURES = frozenset({
-    "AI_NO_SIGNAL", "AI_NON_TRADE_ANALYSIS", "AI_NON_TRADE_TEST", "AI_NON_TRADE_SHOWCASE",
+    "AI_NO_SIGNAL", "AI_NO_SIGNAL_SUSPECT", "AI_NON_TRADE_ANALYSIS", "AI_NON_TRADE_TEST", "AI_NON_TRADE_SHOWCASE",
     "AI_MALFORMED_OUTPUT", "AI_MULTIPLE_SIGNALS", "AI_TARGET_STUDY_REVIEW", "AI_NOT_CONFIGURED",
     "AI_PROVIDER_UNAVAILABLE", "AI_PROVIDER_RATE_LIMITED", "AI_DEADLINE", "AiProviderError",
     "AI_UNUSABLE_DATA", "AI_INCONSISTENT_DATA", "AI_UNVERIFIED_FIELDS", "AI_GATE_ERROR",
