@@ -43,6 +43,10 @@ _MAX_ARMED_ACCEPTANCES = 128
 _WRITER_IDLE_SECONDS = 5.0
 _SPOOL_MAX_ROWS = 20000
 _MAX_GAP_RECORDS = 64
+# The venue's recent-trades page accepts at most 1000 rows and offers no
+# from-id paging on this endpoint, so gap recovery uses the widest page the
+# platform itself allows; corroboration keeps the bounded 500-row page.
+_GAP_RECOVERY_PAGE_ROWS = 1000
 # Reserve part of the existing observation deadline to hand a proven prefix
 # to the bounded writer; this does not extend the probe or the provider hold.
 _EXTENSION_WRITE_RESERVE_SECONDS = 2
@@ -86,6 +90,8 @@ class LiveSpotEvidenceOwner:
         self._card_live_tick = None         # only the current validated socket, never REST/replay
         self._card_verified_generation = None
         self._spool_gaps = deque(maxlen=_MAX_GAP_RECORDS)  # (after_id, before_id), ordered
+        self._declared_gap_count = 0        # gaps actually rebased past, not held conflicts
+        self._segment_floor_id = None       # first id of the current segment after a rebase
         self._verified_pending = None       # latest corroborated page, supersedes older ones
         self._page_event = asyncio.Event()
         self._writer_safe_to_finish = False
@@ -104,6 +110,7 @@ class LiveSpotEvidenceOwner:
         self._acceptance_live_event = asyncio.Event()
         self._acceptance_live_row = None
         self._armed_acceptances = {}
+        self._armed_horizons = {}           # highest sequence known at arm time, pending included
         self._acceptance_work = asyncio.Event()
         self._acceptance_executor = None
         self._observer_restarts = dict.fromkeys(('capture', 'audit', 'gap-recovery', 'acceptance-bind', 'acceptance-discovery'), 0)
@@ -162,6 +169,7 @@ class LiveSpotEvidenceOwner:
             'native_spot_acceptance_order_verified': acceptance_order,
             'native_spot_capture_rows_retained': len(self._spool),
             'native_spot_capture_unrecovered_gaps': int(bool(self._pending_live) or self._capture_overflow),
+            'native_spot_capture_declared_gaps': self._declared_gap_count,
             'native_spot_capture_hold_reason': self._capture_hold_reason,
             'native_spot_capture_rows_waiting_for_gap': len(self._pending_live),
             'native_spot_capture_rows_evicted': self._capture_rows_evicted,
@@ -473,8 +481,8 @@ class LiveSpotEvidenceOwner:
         self._capture_hold_reason = reason
         _log.error("native_spot capture evidence held reason=%s; socket receives continue", reason)
 
-    async def _fetch_recent_page(self, client):
-        async with client.stream('GET', REST, params={'symbol': 'BTCUSDT', 'limit': BoundedSpotEvidenceSource.MAX_PAGE_ROWS},
+    async def _fetch_recent_page(self, client, limit=BoundedSpotEvidenceSource.MAX_PAGE_ROWS):
+        async with client.stream('GET', REST, params={'symbol': 'BTCUSDT', 'limit': limit},
                                  headers={'X-MBX-TIME-UNIT': 'MICROSECOND'}) as response:
             if response.status_code in (418, 429):
                 raise httpx.HTTPStatusError('Provider throttle', request=response.request, response=response)
@@ -486,6 +494,77 @@ class LiveSpotEvidenceOwner:
                 raw.extend(chunk)
         payload = json.loads(raw)
         return payload if isinstance(payload, list) else None
+
+    def _rebase_after_declared_gap(self, start_id):
+        """Declare the uncovered prefix and restart capture from live rows.
+
+        The recent-trades window only moves forward: once the first missing
+        id is older than that window it can never be recovered from this
+        endpoint, and waiting would grow the pending buffer until evidence
+        is held for the life of the process. The gap is recorded, the old
+        segment is dropped whole so no writer page can ever cross it, and
+        capture resumes from the contiguous live chain already received.
+        Nothing inside the gap is invented or treated as observed.
+        """
+        # A held capture or a stale anchor from before a network wait must
+        # never move the watermark backwards or delete live rows.
+        if self._capture_overflow or self._last_live_id is None or start_id <= self._last_live_id + 1:
+            return False
+        chain = []
+        sequence = start_id
+        while sequence in self._pending_live:
+            row = self._pending_live[sequence]
+            if ((chain and row['venue_time'] < chain[-1]['venue_time'])
+                    or (not chain and self._spool
+                        and row['venue_time'] < self._spool[-1]['venue_time'])):
+                self._record_gap(self._last_live_id, start_id - 1)
+                self._hold_capture_evidence("nonmonotonic_order")
+                return False
+            chain.append(row)
+            sequence += 1
+        if not chain:
+            return False
+        gap = (self._last_live_id, start_id - 1)
+        if not self._spool_gaps or self._spool_gaps[-1] != gap:
+            self._record_gap(*gap)
+        for row in self._spool:
+            self._receipt_by_sequence.pop(row['id'], None)
+        self._spool.clear()
+        self._declared_gap_count += 1
+        self._segment_floor_id = start_id
+        # Corroboration earned by the old segment never certifies the new
+        # one: the card quote and audit must be re-earned on this segment.
+        self._card_live_tick = None
+        self._card_verified_generation = None
+        self._verified_pending = None
+        attempts, successes, _ok, _last_success = self._checks
+        self._checks = (attempts, successes, False, None)
+        self._capture_qualified = False
+        self._continuous_live_rows = len(chain)
+        for row in chain:
+            self._pending_live.pop(row['id'], None)
+            self._record_live_row(row)
+        if self._capture_qualified:
+            self._page_event.set()
+        _log.info("native_spot capture rebased after declared gap after_id=%s before_id=%s rows=%d",
+                  gap[0], gap[1], len(chain))
+        return True
+
+    def _fix_armed_acceptances(self, head):
+        # A fence is the first qualified live row beyond every sequence
+        # already known when the acceptance was armed, pending rows
+        # included: a duplicate or late row at or below that horizon was
+        # received before the commit and can never become the fence, and
+        # its successor must not be evaluated as post-acceptance either.
+        # Fixing a pending or rebase-triggering head keeps the successor
+        # row inside evaluation instead of spending it as the fence.
+        if self._capture_overflow or not self._capture_qualified:
+            return
+        for identity, fixed in self._armed_acceptances.items():
+            if fixed is None and head['id'] > self._armed_horizons.get(identity, 0):
+                self._armed_acceptances[identity] = head
+                _log.info('native_spot acceptance fence_observed item=%s sequence=%s', identity[0], head['id'])
+                self._acceptance_work.set()
 
     def _drain_contiguous_live(self):
         while self._last_live_id + 1 in self._pending_live:
@@ -545,16 +624,73 @@ class LiveSpotEvidenceOwner:
                 continue
             anchor = self._pending_live[min(self._pending_live)]
             try:
-                page = await self._fetch_recent_page(client)
+                page = await self._fetch_recent_page(client, limit=_GAP_RECOVERY_PAGE_ROWS)
+                # The capture loop kept receiving during the network wait:
+                # a late page must not change held evidence, and the anchor
+                # and watermark are re-read before any state changes.
+                if self._capture_overflow:
+                    continue
+                for sequence in [s for s in self._pending_live if s <= self._last_live_id]:
+                    self._pending_live.pop(sequence, None)
+                    self._receipt_by_sequence.pop(sequence, None)
+                if not self._pending_live:
+                    continue
+                anchor = self._pending_live[min(self._pending_live)]
+                rows = {}
+                valid = isinstance(page, list) and bool(page)
+                if valid:
+                    for raw in page:
+                        row = self._normalize_page_row(raw)
+                        if row is None or row['id'] in rows:
+                            valid = False
+                            break
+                        rows[row['id']] = row
+                if valid and anchor['id'] in self._pending_live:
+                    # Conflict and time order are judged before any state
+                    # changes: a platform row contradicting a live row, the
+                    # watermark, or venue time order is an evidence
+                    # conflict, never something to splice or rebase past.
+                    conflict = any(
+                        self._pending_live.get(sequence, row) != row
+                        for sequence, row in rows.items())
+                    watermark_row = rows.get(self._last_live_id)
+                    if watermark_row is not None and self._spool and watermark_row != self._spool[-1]:
+                        conflict = True
+                    ordered = [rows[sequence] for sequence in sorted(rows)]
+                    prev = self._spool[-1] if self._spool else None
+                    for row in ordered:
+                        if row['id'] <= self._last_live_id:
+                            continue
+                        if prev is not None and row['venue_time'] < prev['venue_time']:
+                            conflict = True
+                            break
+                        prev = row
+                    if conflict:
+                        self._record_gap(self._last_live_id, anchor['id'] - 1)
+                        self._hold_capture_evidence("conflicting_recovered_trade")
+                        continue
                 if self._splice_recovered(page, anchor):
                     if self._pending_live:
                         self._gap_event.set()
                     continue
-                if (anchor['id'] in self._pending_live and page
-                        and any(isinstance(row, dict) and row.get('id') == anchor['id'] for row in page)):
-                    gap = (self._last_live_id, anchor['id'] - 1)
-                    if not self._spool_gaps or self._spool_gaps[-1] != gap:
-                        self._record_gap(*gap)
+                if valid and anchor['id'] in self._pending_live:
+                    # Only a full, contiguous page proves the recent window
+                    # is complete: a short or gappy response may simply be
+                    # lagging, and the next page can still close the gap.
+                    sequences = sorted(rows)
+                    full_window = (
+                        len(sequences) == _GAP_RECOVERY_PAGE_ROWS
+                        and sequences[-1] - sequences[0] == len(sequences) - 1)
+                    if full_window and sequences[0] > self._last_live_id + 1:
+                        # The first missing id is already older than the
+                        # recent window, which only moves forward: this
+                        # prefix can never be recovered from the venue
+                        # page. Declare it and resume from live rows
+                        # instead of waiting until the buffer overflows.
+                        if self._rebase_after_declared_gap(anchor['id']):
+                            if self._pending_live:
+                                self._gap_event.set()
+                            continue
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code in (418, 429):
                     self._back_off(exc.response.headers)
@@ -591,16 +727,37 @@ class LiveSpotEvidenceOwner:
                 self._continuous_live_rows += 1
                 if last is None:
                     self._record_live_row(head)
+                    self._fix_armed_acceptances(head)
                     continue
                 conflicting = self._pending_live.setdefault(head['id'], head) != head
-                if conflicting or len(self._pending_live) > _SPOOL_MAX_ROWS:
-                    self._hold_capture_evidence('conflicting_buffered_trade' if conflicting else 'gap_buffer_capacity_exhausted')
+                if conflicting:
+                    self._hold_capture_evidence('conflicting_buffered_trade')
                     for sequence in self._pending_live:
                         self._receipt_by_sequence.pop(sequence, None)
                     self._pending_live.clear()
                     self._record_gap(last, head['id'])
                     continue
+                # A row completing the contiguous prefix drains first: the
+                # capacity check must never declare a gap with nothing
+                # missing in it.
                 self._drain_contiguous_live()
+                if len(self._pending_live) > _SPOOL_MAX_ROWS:
+                    # Recovery could not close the gap before the bounded
+                    # buffer filled (for example the venue page stayed
+                    # unavailable). Declare the uncovered prefix and resume
+                    # from the latest contiguous live chain instead of
+                    # holding evidence for the life of the process.
+                    start = head['id']
+                    while start - 1 in self._pending_live:
+                        start -= 1
+                    discarded = [sequence for sequence in self._pending_live if sequence < start]
+                    if self._rebase_after_declared_gap(start):
+                        for sequence in discarded:
+                            self._pending_live.pop(sequence, None)
+                            self._receipt_by_sequence.pop(sequence, None)
+                        self._fix_armed_acceptances(head)
+                    continue
+                self._fix_armed_acceptances(head)
                 if (self._capture_qualified and not self._pending_live and not self._capture_overflow
                         and self._last_live_id == head['id']):
                     self._card_live_tick = (generation, head['id'], head['venue_time'], head['price'])
@@ -609,11 +766,6 @@ class LiveSpotEvidenceOwner:
                     if not self._acceptance_live_event.is_set():
                         self._acceptance_live_row = head
                         self._acceptance_live_event.set()
-                    for identity, fixed in self._armed_acceptances.items():
-                        if fixed is None:
-                            self._armed_acceptances[identity] = head
-                            _log.info('native_spot acceptance fence_observed item=%s sequence=%s', identity[0], head['id'])
-                            self._acceptance_work.set()
                 if self._pending_live:
                     self._gap_event.set()
 
@@ -684,6 +836,10 @@ class LiveSpotEvidenceOwner:
                 if any(new['id'] != old['id'] + 1 or new['venue_time'] < old['venue_time']
                        for old, new in zip(ordered, ordered[1:])):
                     ok = False
+            if ok and self._segment_floor_id is not None and ordered[0]['id'] < self._segment_floor_id:
+                # A page reaching back across a declared gap corroborates
+                # the old segment, never the current one.
+                ok = False
             if ok:
                 first = ordered[0]['id']
                 # Every retained captured row inside the corroborated window must
@@ -709,6 +865,8 @@ class LiveSpotEvidenceOwner:
         identity = (item_id, revision)
         if identity not in self._armed_acceptances:
             self._armed_acceptances[identity] = None
+            self._armed_horizons[identity] = max(
+                [self._last_live_id or 0, *self._pending_live])
             self._acceptance_live_event.clear()
             _log.info('native_spot acceptance committed_identity_observed item=%s', item_id)
 
@@ -748,6 +906,7 @@ class LiveSpotEvidenceOwner:
                     settled = await asyncio.shield(self._acceptance_executor)
                     if identity in settled:
                         self._armed_acceptances.pop(identity, None)
+                        self._armed_horizons.pop(identity, None)
                         self._page_event.set()  # writer can now evaluate the original successor
             if not self._closing and any(row is not None for row in self._armed_acceptances.values()):
                 # Never strand a frozen row: re-wake after overflow, a failed
