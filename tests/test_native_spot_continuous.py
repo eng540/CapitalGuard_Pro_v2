@@ -76,6 +76,7 @@ class Rig:
         self.frames = asyncio.Queue()
         self.page = []
         self.rest_calls = 0
+        self.rest_limits = []
         self.rest_stall = None  # optional asyncio.Event gate on the first REST call
         self.gap_stall = None
         self.gap_started = asyncio.Event()
@@ -100,6 +101,7 @@ class Rig:
         async def handler(request):
             assert str(request.url).startswith(live.REST)
             rig.rest_calls += 1
+            rig.rest_limits.append(request.url.params.get('limit'))
             if rig.rest_stall is not None and rig.rest_calls == 1:
                 await rig.rest_stall.wait()
             rows = [(item + ('100',))[:2] for item in rig.page]
@@ -194,19 +196,200 @@ async def test_mid_stream_gap_recovered_from_platform_immediately_in_order(monke
     assert [r['id'] for r in owner._verified_pending[1]] == [10, 11, 12, 13, 14]
 
 
-async def test_unrecoverable_prefix_is_recorded_and_never_fabricated(monkeypatch):
+async def test_unrecoverable_prefix_is_declared_and_capture_rebases(monkeypatch):
+    rig = Rig(monkeypatch)
+    monkeypatch.setattr(live, '_GAP_RECOVERY_PAGE_ROWS', 3)  # full page below
+    dispatch = Dispatch()
+    owner = live.LiveSpotEvidenceOwner(Gate(held=False), dispatch)
+    rig.page = [(13,), (14,), (15,)]  # 12 already outside the platform's recent window
+    task = asyncio.create_task(_run(owner, rig, seconds=0.8))
+    await rig.feed(10, 11)
+    await asyncio.sleep(0.1)
+    await rig.feed(14, 15)  # live chain after the uncovered prefix
+    await task
+    # The gap is declared, nothing inside it is fabricated, and capture
+    # resumes from the live chain instead of waiting for a prefix the
+    # forward-only recent window can never return again.
+    assert list(owner._spool_gaps) == [(11, 13)]
+    assert _spool_ids(owner) == [14, 15]
+    assert owner._pending_live == {}
+    diagnostics = owner.diagnostics()
+    assert diagnostics['native_spot_capture_declared_gaps'] == 1
+    assert diagnostics['native_spot_capture_unrecovered_gaps'] == 0
+    assert diagnostics['native_spot_capture_rows_waiting_for_gap'] == 0
+    assert diagnostics['native_spot_capture_hold_reason'] is None
+    # Gap recovery asks the venue for its widest recent page.
+    assert '3' in rig.rest_limits
+    # Old-segment corroboration never certifies the new segment's card.
+    assert owner.live_card_quote('BTCUSDT') is None
+    # No writer page ever crosses the declared gap.
+    for sequences, _claim in dispatch.calls:
+        assert not ({10, 11} & set(sequences) and {14, 15} & set(sequences))
+
+
+async def test_short_page_never_declares_a_recoverable_gap(monkeypatch):
     rig = Rig(monkeypatch)
     owner = live.LiveSpotEvidenceOwner(Gate(held=True), Dispatch())
-    rig.page = [(13,), (14,)]  # 12 already outside the platform's recent window
+    rig.page = [(13,), (14,), (15,)]  # short response: window not proven complete
+    task = asyncio.create_task(_run(owner, rig, seconds=1.0))
+    await rig.feed(10, 11)
+    await asyncio.sleep(0.1)
+    await rig.feed(14, 15)
+    await asyncio.sleep(0.3)
+    assert _spool_ids(owner) == [10, 11]  # still waiting, nothing declared
+    assert list(owner._spool_gaps) == []
+    rig.page = [(12,), (13,), (14,), (15,)]  # next page closes the gap
+    await task
+    assert _spool_ids(owner) == [10, 11, 12, 13, 14, 15]
+    assert list(owner._spool_gaps) == []
+
+
+async def test_conflicting_recovered_row_holds_evidence(monkeypatch):
+    rig = Rig(monkeypatch)
+    owner = live.LiveSpotEvidenceOwner(Gate(held=True), Dispatch())
+    rig.page = [(13,), (14, '999')]  # platform contradicts the live 14 row
     task = asyncio.create_task(_run(owner, rig, seconds=0.8))
     await rig.feed(10, 11)
     await asyncio.sleep(0.1)
     await rig.feed(14)
     await task
-    assert _spool_ids(owner) == [10, 11]  # ordered watermark never crosses uncovered prefix
-    assert sorted(owner._pending_live) == [14]  # raw live row is not lost or treated as verified
-    assert list(owner._spool_gaps) == [(11, 13)]
-    assert owner._verified_pending is None
+    assert _spool_ids(owner) == [10, 11]  # never rebased past a conflict
+    assert owner.diagnostics()['native_spot_capture_hold_reason'] == 'conflicting_recovered_trade'
+    assert owner.diagnostics()['native_spot_capture_declared_gaps'] == 0
+
+
+async def test_stale_anchor_never_rebases_backwards_over_live_rows(monkeypatch):
+    rig = Rig(monkeypatch)
+    monkeypatch.setattr(live, '_GAP_RECOVERY_PAGE_ROWS', 3)
+    owner = live.LiveSpotEvidenceOwner(Gate(held=True), Dispatch())
+    rig.gap_stall = asyncio.Event()
+    actual_fetch = owner._fetch_recent_page
+
+    async def fetch(client, **kwargs):
+        if asyncio.current_task().get_name() == 'gap-test' and not rig.gap_started.is_set():
+            rig.gap_started.set()
+            await rig.gap_stall.wait()
+        return await actual_fetch(client, **kwargs)
+
+    monkeypatch.setattr(owner, '_fetch_recent_page', fetch)
+    rig.page = [(13,), (14,), (15,)]  # full page; only 12 is missing
+    task = asyncio.create_task(_run(owner, rig, seconds=0.9))
+    await rig.feed(10, 11, 14)
+    await asyncio.wait_for(rig.gap_started.wait(), timeout=0.3)
+    # Rows accepted on a reconnected socket while the page is in flight.
+    for i in (13, 15):
+        owner._pending_live[i] = live.LiveSpotEvidenceOwner._normalize_page_row(_page_row(i))
+    rig.gap_stall.set()
+    await task
+    assert _spool_ids(owner) == [13, 14, 15]  # rebased at 13, nothing deleted
+    assert list(owner._spool_gaps) == [(11, 12)]
+    assert owner._pending_live == {}
+
+
+async def test_late_page_never_changes_held_evidence(monkeypatch):
+    rig = Rig(monkeypatch)
+    monkeypatch.setattr(live, '_GAP_RECOVERY_PAGE_ROWS', 3)
+    owner = live.LiveSpotEvidenceOwner(Gate(held=True), Dispatch())
+    rig.gap_stall = asyncio.Event()
+    actual_fetch = owner._fetch_recent_page
+
+    async def fetch(client, **kwargs):
+        if asyncio.current_task().get_name() == 'gap-test' and not rig.gap_started.is_set():
+            rig.gap_started.set()
+            await rig.gap_stall.wait()
+        return await actual_fetch(client, **kwargs)
+
+    monkeypatch.setattr(owner, '_fetch_recent_page', fetch)
+    rig.page = [(13,), (14,), (15,)]
+    task = asyncio.create_task(_run(owner, rig, seconds=0.9))
+    await rig.feed(10, 11, 14)
+    await asyncio.wait_for(rig.gap_started.wait(), timeout=0.3)
+    # A conflicting retained row on a reconnected socket holds evidence
+    # while the recovery page is still in flight.
+    owner._hold_capture_evidence('conflicting_retained_trade')
+    rig.gap_stall.set()
+    await task
+    assert _spool_ids(owner) == [10, 11]
+    assert sorted(owner._pending_live) == [14]
+    assert owner.diagnostics()['native_spot_capture_declared_gaps'] == 0
+
+
+async def test_rebase_time_inversion_against_watermark_holds(monkeypatch):
+    rig = Rig(monkeypatch)
+    monkeypatch.setattr(live, '_SPOOL_MAX_ROWS', 3)
+    monkeypatch.setattr(live, '_GAP_RECOVERY_PAGE_ROWS', 2)
+    owner = live.LiveSpotEvidenceOwner(Gate(held=True), Dispatch())
+    rig.page = [(20,), (21,)]
+    task = asyncio.create_task(_run(owner, rig, seconds=0.6))
+    await rig.feed(10, 11)
+    for i in (14, 15, 16, 17):  # internally ordered, older than watermark 11
+        await rig.frames.put(json.dumps(
+            {'e': 'trade', 's': 'BTCUSDT', 't': i, 'T': EPOCH + 5 + (i - 14), 'p': '100'}))
+    await task
+    assert _spool_ids(owner) == [10, 11]
+    assert owner._capture_hold_reason == 'nonmonotonic_order'
+    assert owner.diagnostics()['native_spot_capture_declared_gaps'] == 0
+
+
+async def test_armed_fence_fixes_first_row_and_capacity_head(monkeypatch):
+    rig = Rig(monkeypatch)
+    monkeypatch.setattr(live, '_SPOOL_MAX_ROWS', 3)
+    monkeypatch.setattr(live, '_GAP_RECOVERY_PAGE_ROWS', 2)
+    owner = live.LiveSpotEvidenceOwner(Gate(held=True), Dispatch())
+    owner._armed_acceptances[(1, 'rev')] = None
+    rig.page = [(20,), (21,)]
+    task = asyncio.create_task(_run(owner, rig, seconds=0.9))
+    await rig.feed(10)
+    await asyncio.sleep(0.1)
+    assert owner._armed_acceptances[(1, 'rev')] is None  # capture not qualified yet
+    await rig.feed(11)
+    await asyncio.sleep(0.1)
+    assert owner._armed_acceptances[(1, 'rev')]['id'] == 11  # first qualified row
+    await rig.feed(20, 21, 22)
+    await asyncio.sleep(0.1)
+    owner._armed_acceptances[(2, 'rev')] = None
+    await rig.feed(23)  # fills the buffer and triggers the rebase
+    await asyncio.sleep(0.1)
+    assert owner._armed_acceptances[(2, 'rev')]['id'] == 23
+    await task
+
+
+async def test_armed_horizon_includes_pending_rows(monkeypatch):
+    rig = Rig(monkeypatch)
+    owner = live.LiveSpotEvidenceOwner(Gate(held=True), Dispatch())
+    rig.page = [(14,)]  # short page: gap stays open, rows stay pending
+    task = asyncio.create_task(_run(owner, rig, seconds=0.9))
+    await rig.feed(10, 11, 14, 15)  # 14,15 known before the acceptance arms
+    await asyncio.sleep(0.1)
+    identity = (7, 'paper-rev')
+    owner._armed_acceptances[identity] = None
+    owner._armed_horizons[identity] = max(owner._last_live_id, *owner._pending_live)
+    assert owner._armed_horizons[identity] == 15
+    owner._fix_armed_acceptances(owner._pending_live[14])  # duplicate pre-commit row
+    assert owner._armed_acceptances[identity] is None
+    await rig.feed(16)  # first genuinely new row
+    await asyncio.sleep(0.1)
+    assert owner._armed_acceptances[identity]['id'] == 16
+    await task
+
+
+async def test_capacity_never_declares_an_empty_gap(monkeypatch):
+    rig = Rig(monkeypatch)
+    monkeypatch.setattr(live, '_SPOOL_MAX_ROWS', 3)
+    monkeypatch.setattr(live, '_GAP_RECOVERY_PAGE_ROWS', 2)
+    owner = live.LiveSpotEvidenceOwner(Gate(held=True), Dispatch())
+    rig.page = [(13,)]  # short page: recovery cannot declare or rebase
+    task = asyncio.create_task(_run(owner, rig, seconds=0.6))
+    await rig.feed(10, 11, 13, 14, 15)
+    await asyncio.sleep(0.1)
+    # Row 12 accepted on a reconnected socket completes the chain; the
+    # next head must drain it before any capacity declaration.
+    owner._pending_live[12] = live.LiveSpotEvidenceOwner._normalize_page_row(_page_row(12))
+    await rig.feed(16)
+    await task
+    assert owner._last_live_id == 16 and _spool_ids(owner)[-1] == 16
+    assert list(owner._spool_gaps) == []
+    assert owner.diagnostics()['native_spot_capture_declared_gaps'] == 0
 
 
 async def test_stalled_corroboration_does_not_stop_capture(monkeypatch):
@@ -235,7 +418,7 @@ async def test_stalled_gap_recovery_keeps_receiving_live_rows(monkeypatch):
     owner = live.LiveSpotEvidenceOwner(Gate(held=True), Dispatch())
     actual_fetch = owner._fetch_recent_page
 
-    async def fetch(client):
+    async def fetch(client, **kwargs):
         if asyncio.current_task().get_name() == 'gap-test':
             rig.gap_started.set()
             await rig.gap_stall.wait()
@@ -475,12 +658,12 @@ async def test_runtime_records_ordered_ws_after_stall_or_observer_death(factory,
         fetch_page = owner._fetch_recent_page
         failed = False
 
-        async def kill_on_fetch(client):
+        async def kill_on_fetch(client, **kwargs):
             nonlocal failed
             if not failed and asyncio.current_task().get_name() == f'native-spot-{stall}':
                 failed = True
                 raise RuntimeError('fixture: observer died after consuming its wake')
-            return await fetch_page(client)
+            return await fetch_page(client, **kwargs)
 
         monkeypatch.setattr(owner, '_fetch_recent_page', kill_on_fetch)
     started = asyncio.Event()
@@ -610,19 +793,27 @@ async def test_runtime_records_ordered_ws_after_stall_or_observer_death(factory,
         await owner.drain()
 
 
-async def test_gap_overflow_is_visible_and_socket_still_receives(monkeypatch):
+async def test_gap_overflow_declares_gap_and_rebases_instead_of_holding(monkeypatch):
     rig = Rig(monkeypatch)
     monkeypatch.setattr(live, '_SPOOL_MAX_ROWS', 3)
+    monkeypatch.setattr(live, '_GAP_RECOVERY_PAGE_ROWS', 2)  # full page below
     owner = live.LiveSpotEvidenceOwner(Gate(held=True), Dispatch())
-    rig.page = [(20,), (21,)]  # no missing prefix
-    task = asyncio.create_task(_run(owner, rig, seconds=0.4))
+    rig.page = [(20,), (21,)]  # no missing prefix in the recent window
+    task = asyncio.create_task(_run(owner, rig, seconds=0.6))
     await rig.feed(10, 11, 20, 21, 22, 23)
-    await _await_state(lambda: owner._capture_hold_reason == 'gap_buffer_capacity_exhausted')
+    await _await_state(lambda: (owner._last_live_id or 0) >= 23)
     prior = owner._last_live_at
     await rig.feed(24, 25)
-    await _await_state(lambda: owner._last_live_at > prior)
-    assert owner._last_live_id == 11 and _spool_ids(owner) == [10, 11]
-    assert owner.diagnostics()['native_spot_capture_hold_reason'] == 'gap_buffer_capacity_exhausted'
+    await _await_state(lambda: owner._last_live_at > prior and owner._last_live_id == 25)
+    # Evidence is not held for the life of the process: the uncovered
+    # prefix is declared once and capture continues on the live segment.
+    assert list(owner._spool_gaps) == [(11, 19)]
+    assert _spool_ids(owner)[-1] == 25
+    assert owner._pending_live == {}
+    diagnostics = owner.diagnostics()
+    assert diagnostics['native_spot_capture_hold_reason'] is None
+    assert diagnostics['native_spot_capture_declared_gaps'] == 1
+    assert diagnostics['native_spot_capture_rows_waiting_for_gap'] == 0
     await task
 
 
