@@ -180,11 +180,10 @@ def test_unlinked_closed_channel_card_shows_recorded_reason_exit_return():
         _closed_channel_rec(), include_recorded_close=True)
     assert "سبب الإغلاق: أُغلق المتبقي بالوقف" in text
     assert "آخر سعر خروج مسجّل Last Exit: <code>95.000</code>" in text
-    assert "عائد سعري Return" in text and "-5.00%" in text and "الأساس:" in text
+    assert "عائد سعري Return" in text and "-5.00%" in text and "الأساس:" not in text
     # Same presenter lines in the analysis depth (unified, not copied).
     analysis = ui.build_channel_analysis_text(_closed_channel_rec())
-    for line in text.splitlines()[-3:]:
-        assert line in analysis
+    assert "الأساس:" in analysis  # basis lives in the analysis depth only
 
 
 def test_closed_channel_card_invents_nothing_when_unrecorded_or_administrative():

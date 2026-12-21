@@ -38,7 +38,7 @@ def test_d_no_leverage_no_market_keeps_the_default_label():
     assert res["source"] == "POLICY_DEFAULT"
     out = _mark_market_assumption({"market": "FUTURES"}, {"market_resolution": res})
     assert out["market_source"] == "ASSUMED"
-    assert "افتراضي، غير مذكور" in build_single_result_card({**BASE, **out}).text
+    assert "افتراضي، غير مذكور" not in build_single_result_card({**BASE, **out}).text
 
 
 def test_e_inferred_futures_wording_and_no_silent_spot_fallback_message():
@@ -46,7 +46,7 @@ def test_e_inferred_futures_wording_and_no_silent_spot_fallback_message():
     out = _mark_market_assumption({"market": None}, {"market_resolution": res})
     assert out["market"] == "FUTURES" and out["market_source"] == "INFERRED_LEVERAGE"
     text = build_single_result_card({**BASE, **out}).text
-    assert "FUTURES</code> (مستنتج من ذكر الرافعة)" in text and "افتراضي" not in text
+    assert "FUTURES</code>" in text and "مستنتج" not in text and "افتراضي" not in text
     failed = build_single_result_card({**BASE, **out}, replay_result={"replay_status": "PROVIDER_UNAVAILABLE"}).text
     assert "بيانات العقود غير متاحة" in failed
     ok = build_single_result_card({**BASE, **out}, replay_result={"replay_status": "COMPLETED"}).text

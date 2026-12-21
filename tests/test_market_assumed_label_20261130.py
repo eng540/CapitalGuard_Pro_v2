@@ -3,7 +3,7 @@ from capitalguard.interfaces.telegram.historical_forwarding_handler import _mark
 from capitalguard.interfaces.telegram.presentation_adapter import build_card
 
 BASE = {"asset": "PEPEUSDT", "side": "SHORT", "entry": "1", "stop_loss": "2", "targets": [{"price": "0.5", "close_percent": 100}]}
-LABEL = "افتراضي، غير مذكور في الرسالة"
+LABEL = "افتراضي، غير مذكور في الرسالة"  # must never reach the main card
 
 
 def _card(data):
@@ -12,7 +12,7 @@ def _card(data):
 
 def test_policy_default_market_is_labelled_assumed():
     d = _mark_market_assumption({**BASE, "market": "FUTURES"}, {"market_resolution": {"value": "FUTURES", "source": "POLICY_DEFAULT"}})
-    assert d["market_source"] == "ASSUMED" and LABEL in _card(d) and "FUTURES" in _card(d)
+    assert d["market_source"] == "ASSUMED" and LABEL not in _card(d) and "FUTURES" in _card(d)
 
 
 def test_stated_market_has_no_label():
@@ -25,7 +25,7 @@ def test_duplicate_card_takes_the_market_from_the_same_policy_source_as_the_firs
         proj = {"market_resolution": {"value": policy, "source": "POLICY_DEFAULT"}}
         first = _mark_market_assumption({**BASE, "market": policy}, proj)
         dup = _mark_market_assumption({**BASE, "market": policy}, proj)
-        assert dup["market"] == first["market"] == policy and LABEL in _card(dup) and LABEL in _card(first)
+        assert dup["market"] == first["market"] == policy and LABEL not in _card(dup) and LABEL not in _card(first)
 
 
 def test_no_stated_market_and_no_policy_shows_unspecified_never_a_made_up_market():

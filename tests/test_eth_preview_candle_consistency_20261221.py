@@ -57,21 +57,15 @@ def test_contradictory_candle_price_is_never_the_entry_and_reading_is_preserved(
     card = tsh.render_preview_card(p)
     assert "الدخول: <code>1479" not in card
     # Arabic source line: symbol, candle market named, interval, Aden time, price, not from text.
-    for fragment in ("ETHUSDT", "سوق الشمعة", "العقود الآجلة Futures", "شمعة 1m",
-                     "2026-12-21 20:19 بتوقيت عدن", "1479.1", "وليس من النص"):
+    # Clean main card: values and result only; provenance stays in the record.
+    for fragment in ("ETHUSDT", "Futures", "2900", "لم يُسجَّل دخول"):
         assert fragment in card, fragment
-    # Diagnosed Arabic alert: current price, why it contradicts, empty entry, reading kept.
-    for fragment in ("لم يُسجَّل دخول بالسعر الحالي", "أهداف البيع SHORT", "2900",
-                     "ليست دون السعر الحالي 1479.1", "الدخول فارغ والقراءة محفوظة",
-                     "لم تُشغَّل محاكاة"):
-        assert fragment in card, fragment
+    for fragment in ("سوق الشمعة", "مصدر سعر", "مستنتج", "قرينة", "1479.1"):
+        assert fragment not in card, fragment
     # SHORT proves Futures (Spot here is long-only): inferred, announced, and
     # the card never asks the analyst to choose a market the clue already proves.
     assert p["market"] == "Futures" and "market" in p["inferred"]
-    assert "مستنتج: السوق العقود الآجلة Futures" in card
-    assert "قرينة الاتجاه بيع SHORT" in card and "لم يُذكر في النص" in card
-    assert "الاتجاه SHORT مؤكد بقرينة الأسعار" in card
-    assert "دخول حاضر بالسعر الحالي، لا أمر LIMIT بعيد" in card
+    assert "السوق: <b>Futures</b>" in card or "العقود الآجلة Futures" in card
     blockers = tsh.preview_blockers(p)
     assert not any("اختر السوق" in b for b in blockers)
     assert any("يناقض مستويات النص" in b for b in blockers)  # approval stays blocked
@@ -82,8 +76,7 @@ def test_consistent_candle_price_fills_with_named_source(monkeypatch):
     assert p["entry"] == "3050" and p["entry_resolved_from_market"] is True
     assert not p.get("entry_market_conflict")
     card = tsh.render_preview_card(p)
-    assert "مصدر سعر الدخول" in card and "سوق الشمعة" in card
-    assert "العقود الآجلة Futures" in card and "2026-12-21 20:19 بتوقيت عدن" in card
+    assert "3050" in card and "مصدر سعر" not in card and "سوق الشمعة" not in card
     assert "لم يُسجَّل دخول" not in card
 
 
@@ -137,8 +130,8 @@ def test_candle_open_time_is_the_candles_own_not_the_post_minute(monkeypatch):
               "candle_at": "2026-12-21T17:20:00+00:00"}
     p = _build(monkeypatch, candle)
     card = tsh.render_preview_card(p)
-    assert "افتتاحها 2026-12-21 20:20 بتوقيت عدن" in card
-    assert "20:19" not in card
+    assert p["entry_market_source"]["candle_at"] == "2026-12-21T17:20:00+00:00"
+    assert "افتتاحها" not in card and "20:19" not in card
 
 
 def test_short_zone_far_edge_below_current_price_is_consistent(monkeypatch):
@@ -166,7 +159,7 @@ def test_side_inferred_from_written_prices_and_market_from_that_side(monkeypatch
     assert p["side"] == "SHORT" and p["market"] == "Futures"
     assert set(p["inferred"]) >= {"side", "market"}
     card = tsh.render_preview_card(p)
-    assert "مستنتج: الاتجاه SHORT" in card and "مستنتج: السوق العقود الآجلة Futures" in card
+    assert "SHORT" in card and "Futures" in card and "مستنتج" not in card
 
 
 def test_leverage_infers_futures_for_a_long(monkeypatch):

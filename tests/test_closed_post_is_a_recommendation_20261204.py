@@ -18,7 +18,7 @@ def test_unstated_market_defaults_to_futures_and_is_named():
     import inspect
     from capitalguard.interfaces.telegram import presentation_adapter as pa
     src = inspect.getsource(pa)
-    assert "افتراضي، غير مذكور في الرسالة" in src
+    assert "افتراضي، غير مذكور في الرسالة" not in src  # clean main card
 
 
 def test_a_later_futures_fetch_error_abandons_the_attempt_for_spot():

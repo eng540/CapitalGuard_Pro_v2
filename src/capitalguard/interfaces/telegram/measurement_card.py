@@ -99,7 +99,7 @@ def render_result_card(model: Mapping[str, Any]) -> str:
     """Arabic Telegram rendering of the Core result-card model. One renderer for every surface:
     there is no channel variant and no line dropping - the simulation card this renders is a
     private surface, and model['privacy'] records that marking only."""
-    lines = [model["series_label"] and f"السلسلة: {escape(model['series_label'])}"] if model.get("series_label") else []
+    lines = []
     lines = ([model.get("header")] if model.get("header") else []) + lines
     status = model["lifecycle"]
     status_line = f"<b>القياس:</b> {_STATUS.get(status, '—')}"
@@ -119,7 +119,6 @@ def render_result_card(model: Mapping[str, Any]) -> str:
         result_line = f"الربح/الخسارة: \u2066<code>{_n(model.get('value'), '%', True)}</code>\u2069 · \u2066<code>{_n(model.get('r_value'), 'R', True)}</code>\u2069"
         if model.get("r_partial"):
             result_line += " (الجزء المحقق فقط)"
-        result_line += f"\nالأساس: {model['basis_ar']}"
         if model.get("close_reason_ar") and model["close_reason"] not in {"OPEN", "NOT_ENTERED"}:
             result_line += f" · {model['close_reason_ar']}"
         lines.append(result_line)
@@ -188,10 +187,7 @@ def render_result_card(model: Mapping[str, Any]) -> str:
         lines.append(f"<b>الادعاء مقابل القياس:</b> {_VERDICT.get(kind, '—')}" + (f" ({escape(tail)})" if tail else ""))
         if model.get("declared_pct") is not None:
             lines.append(f"النتيجة المعلنة في المصدر: <code>{_n(model.get('declared_pct'), '%', True)}</code> · نتيجة المحاكاة (بنسب الإغلاق المذكورة): <code>{_n(model.get('value'), '%', True)}</code> (رقمان منفصلان؛ لا يُدمجان)")
-    if model.get("data_line"):
-        lines.append(f"<i>{escape(model['data_line'])}</i>")
     lines.extend(_caveat_lines(model.get("caveats") or ()))
     if model.get("ambiguous"):
         lines.append("⚠️ شمعة واحدة لمست الوقف وهدفًا: ترتيب الحدث داخلها غير قابل للتحقق")
-    lines.append("<i>بدون رسوم أو انزلاق. الأرقام من محرك المحاكاة وليست من نموذج ذكاء اصطناعي.</i>")
     return "\n".join(lines)
