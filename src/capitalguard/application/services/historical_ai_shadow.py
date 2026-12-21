@@ -14,6 +14,8 @@ Safety contract:
 from __future__ import annotations
 
 import asyncio
+import contextvars
+from contextlib import asynccontextmanager
 import logging
 import os
 from typing import Any, Awaitable, Callable, Optional
@@ -28,6 +30,8 @@ from capitalguard.application.services.extraction_contract import METHOD_AI, MET
 from capitalguard.application.services.historical_ai_routing_record import build_routing_record
 
 log = logging.getLogger(__name__)
+AUDIT_ATTEMPTS: contextvars.ContextVar = contextvars.ContextVar("audit_attempts", default=None)
+AUDIT_DEADLINE: contextvars.ContextVar = contextvars.ContextVar("audit_deadline", default=None)
 
 SHADOW = "SHADOW"  # record label written by the deferred re-read; stored records carry it, so it stays readable
 RECORD_KEY = "ai_routing"
@@ -38,15 +42,27 @@ WRITTEN, EXISTS, MISSING, ERROR = "WRITTEN", "EXISTS", "MISSING", "ERROR"
 # Shadow calls share the ai-service (and its free-tier quota) with the live path. ai-service gives live calls no
 # priority and no separate route, so shadow never competes in parallel: one shadow call at a time per event loop.
 SHADOW_CONCURRENCY = 1
+# Channel audit reads many independent posts against a declared job budget;
+# serialising it behind the background re-read sweeper starved receipt 838
+# (0/195). The audit lane is separate and bounded at 3: each Core request
+# may fan out to several provider routes inside ai-service, so a higher
+# bound needs measured provider quotas first. Live intake keeps priority
+# by never waiting on either lane.
+AUDIT_CONCURRENCY = 3
+# The audit bound itself lives at the execute gate (shared across jobs,
+# rechecked after waiting); this lane only separates audit from sweeper.
+_LANE_CAPACITY = {"shadow": SHADOW_CONCURRENCY, "audit": 64}
 _SEMAPHORES: dict = {}
 
 
-def _semaphore() -> asyncio.Semaphore:
+def _semaphore(lane: str = "shadow") -> asyncio.Semaphore:
     loop = asyncio.get_running_loop()
-    sem = _SEMAPHORES.get(loop)
+    key = (loop, lane)
+    sem = _SEMAPHORES.get(key)
     if sem is None:
-        _SEMAPHORES.clear()  # drop semaphores of finished loops
-        sem = _SEMAPHORES[loop] = asyncio.Semaphore(SHADOW_CONCURRENCY)
+        for stale in [k for k in _SEMAPHORES if k[0] is not loop]:
+            del _SEMAPHORES[stale]  # drop semaphores of finished loops
+        sem = _SEMAPHORES[key] = asyncio.Semaphore(_LANE_CAPACITY[lane])
     return sem
 
 
@@ -60,11 +76,12 @@ LIVE_PROVIDER_LIMIT_CLASSES = frozenset({
 AI_FIRST = "AI_FIRST"
 
 
-def make_ai_first_call(ai_call: Callable[[str], Awaitable[dict]], retry_delays: tuple[float, ...] = RETRY_DELAYS):
+def make_ai_first_call(ai_call: Callable[[str], Awaitable[dict]], retry_delays: tuple[float, ...] = RETRY_DELAYS,
+                       *, transient_only: bool = False):
     """Live AI-first call: free-model retry with backoff, and the answering model captured for the record.
     Returns (call, model_info) where model_info is filled when a reply names its route."""
     model_info: dict[str, str] = {}
-    inner = with_retry(ai_call, retry_delays)
+    inner = with_retry(ai_call, retry_delays, transient_only=transient_only)
 
     async def call(text: str) -> dict:
         reply = await inner(text)
@@ -138,9 +155,22 @@ def live_record(decision: Any, raw_text: str, local: Any, model_info: Optional[d
         return None
 
 
+def _consume_audit_retry() -> bool:
+    """One transport retry per audit row, preserved across quota resume."""
+    budget = AUDIT_ATTEMPTS.get()
+    if budget is None:
+        return True
+    if budget.get("retries", 0) >= 1:
+        return False
+    budget["retries"] = budget.get("retries", 0) + 1
+    return True
+
+
 def with_retry(
     ai_call: Callable[[str], Awaitable[dict]],
     delays: tuple[float, ...] = RETRY_DELAYS,
+    *,
+    transient_only: bool = False,
 ) -> Callable[[str], Awaitable[dict]]:
     """Retry transport/provider-limit failures with backoff. A usable reply (including no-signal) returns at once."""
 
@@ -149,11 +179,22 @@ def with_retry(
         while True:
             try:
                 reply = await ai_call(text)
-                retryable = isinstance(reply, dict) and reply.get("status") != "success" and reply.get("error_code") in AI_FAILURE_ERROR_CODES
+                # Audit lane (transient_only): semantic failures
+                # (validation_error) and rate limits (the shared pause
+                # owns those) never re-POST. Live lane keeps its contract.
+                codes = ({"provider_unavailable", "ai_unreachable", "ai_http_error"}
+                         if transient_only else AI_FAILURE_ERROR_CODES)
+                retryable = isinstance(reply, dict) and reply.get("status") != "success" and reply.get("error_code") in codes
                 if not retryable or attempt >= len(delays):
                     return reply
-            except AiProviderError:
-                if attempt >= len(delays):
+                if transient_only and not _consume_audit_retry():
+                    return reply
+            except AiProviderError as exc:
+                # Permanent replies (422 and other 4xx, bad JSON) are not
+                # retried: only transient transport/5xx failures are.
+                if attempt >= len(delays) or (transient_only and not getattr(exc, "retryable", True)):
+                    raise
+                if transient_only and not _consume_audit_retry():
                     raise
             await asyncio.sleep(delays[attempt])
             attempt += 1
@@ -161,9 +202,20 @@ def with_retry(
     return call
 
 
-async def read_verified_historical_text(local, raw_text, ai_call, *, deadline_seconds):
-    """Share the verified reader and its quota semaphore across background historical reads."""
-    async with _semaphore():
+@asynccontextmanager
+async def reader_lane(lane: str = "shadow"):
+    """Bound one reader lane; every audit reader branch passes through it."""
+    async with _semaphore(lane):
+        yield
+
+
+async def read_verified_historical_text(local, raw_text, ai_call, *, deadline_seconds, lane: str = "shadow"):
+    """Share the verified reader across background historical reads.
+
+    The sweeper lane stays serial; the channel-audit lane is bounded at
+    AUDIT_CONCURRENCY so one audit cannot queue behind the sweeper.
+    """
+    async with _semaphore(lane):
         return await route_text_ai_first_verified(local, raw_text, ai_call, deadline_seconds=deadline_seconds)
 
 

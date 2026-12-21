@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
@@ -29,7 +30,7 @@ from .channel_audit_scope import (
 )
 from .closed_result import classify_closed_result
 from .historical_ai_routing import AI_PARSED, NON_SIGNAL, NO_LOCAL, PROVIDER_FAILURE, make_http_ai_call
-from .historical_ai_shadow import gate_ai_decision, live_record, make_ai_first_call, read_verified_historical_text
+from .historical_ai_shadow import AUDIT_ATTEMPTS as _AUDIT_ATTEMPTS, AUDIT_DEADLINE as _AUDIT_DEADLINE, gate_ai_decision, live_record, make_ai_first_call, read_verified_historical_text, reader_lane
 from .historical_channel_classification import ANALYSIS_WITHOUT_NUMBERS, REVIEW_REQUIRED, UPDATE, classify_message
 from .historical_target_observations import prove_stopped_relative_basis
 from .historical_target_study_contract import target_terms, validate_target_study_candidate
@@ -46,6 +47,60 @@ _WINDOW = timedelta(hours=SIMULATION_WINDOW_HOURS)
 _RELATIVE_WINDOW = timedelta(minutes=RELATIVE_SIMULATION_WINDOW_MINUTES)
 _COOLDOWN = timedelta(minutes=10)
 _JOB_TIME_BUDGET = timedelta(minutes=20)
+# Bounded reader parallelism for one audit job (see historical_ai_shadow
+# AUDIT_CONCURRENCY): 161 eligible posts at a slow ~10s each need ~9
+# minutes at 3 lanes, inside the declared budget; higher needs measured
+# provider quotas because each request fans out inside ai-service.
+_AUDIT_READER_WORKERS = 3
+# Provider quota pause is shared by every audit job in this process: a
+# second audit must not read through the first audit's Retry-After.
+_AUDIT_PAUSE_UNTIL = None
+_AUDIT_PROBE_NEEDED = False
+_AUDIT_PROBE_GENERATION = 0
+_AUDIT_PROBE_LOCK = None
+_AUDIT_PROBE_LOOP = None
+_AUDIT_PROBE_HOLDER: contextvars.ContextVar = contextvars.ContextVar("audit_probe_holder", default=False)
+
+
+class _AuditBudgetExceeded(Exception):
+    pass
+
+
+class _AuditAttemptsExhausted(Exception):
+    pass
+
+
+class _AuditQuotaPause(Exception):
+    """Quota wait is job scheduling, never reader-attempt time."""
+
+
+async def _guard_attempt():
+    """Checked before every actual provider attempt, retries included."""
+    deadline = _AUDIT_DEADLINE.get()
+    if deadline is not None and _now() >= deadline:
+        raise _AuditBudgetExceeded
+    if _AUDIT_PAUSE_UNTIL is not None and _now() < _AUDIT_PAUSE_UNTIL:
+        # Do not sleep inside the reader's shorter attempt deadline: hand
+        # the row back to the job, whose pause loop owns the wait and
+        # resumes it explicitly after the quota boundary.
+        raise _AuditQuotaPause
+    if _AUDIT_PROBE_NEEDED and _AUDIT_PROBE_HOLDER.get() != _AUDIT_PROBE_GENERATION:
+        raise _AuditQuotaPause
+    attempts = _AUDIT_ATTEMPTS.get()
+    if attempts is not None:
+        if attempts.get("sends", 0) >= 3:
+            raise _AuditAttemptsExhausted
+        attempts["sends"] = attempts.get("sends", 0) + 1
+_AUDIT_GATES: dict = {}
+
+
+def _audit_gate():
+    loop = asyncio.get_running_loop()
+    gate = _AUDIT_GATES.get(loop)
+    if gate is None:
+        _AUDIT_GATES.clear()
+        gate = _AUDIT_GATES[loop] = asyncio.Semaphore(_AUDIT_READER_WORKERS)
+    return gate
 _ACTIVE = frozenset({"QUEUED", "READING", "PROCESSING"})
 _TERMINAL = ("FINISHED", "SOURCE_INCOMPLETE", "INTERRUPTED")
 _PUBLIC_HISTORY_PAGE_SIZE = 20
@@ -320,8 +375,12 @@ def public_audit_status(session, *, actor_id: int, audit_id: int | None = None):
     meta = _meta(batch)
     phase = meta.get("phase")
     age_seconds = _audit_age_seconds(batch.created_at, _now())
-    items = [_saved_public_item(row.source_message_id, (row.metadata_json or {}).get("channel_audit_item"))
-             for row in _receipt_rows(session, batch.id)]
+    # Light projection: status polls during processing must not drag 200
+    # full receipt entities (raw text + metadata) through the pool.
+    receipt = HistoricalForwardReceipt
+    items = [_saved_public_item(message_id, saved_item) for message_id, saved_item in session.execute(
+        select(receipt.source_message_id, receipt.metadata_json["channel_audit_item"])
+        .where(receipt.batch_id == batch.id).order_by(receipt.id))]
     return {"id": batch.id, "link": meta.get("link"), "kind": PUBLIC_PREVIEW_SOURCE,
             "phase": phase, "failure": meta.get("failure"), "age_seconds": age_seconds,
             "age_warning": phase in _ACTIVE and age_seconds >= _JOB_TIME_BUDGET.total_seconds(),
@@ -344,13 +403,37 @@ def public_audit_status(session, *, actor_id: int, audit_id: int | None = None):
 
 async def _read_existing_extractor(raw_text, actor_id):
     if single_truth_live():
-        return await route_text_single_truth(raw_text, make_reader_call(actor_id), actor_id)
+        inner = make_reader_call(actor_id)
+        if inner is None:
+            return await route_text_single_truth(raw_text, None, actor_id)
+        async def guarded_single(text, feedback=None):
+            budget = _AUDIT_ATTEMPTS.get()
+            if feedback is None and budget is not None:
+                feedback = budget.get("feedback")
+            elif budget is not None and feedback is not None:
+                budget["feedback"] = feedback
+            await _guard_attempt()
+            return await inner(text, feedback)
+        budget = _AUDIT_ATTEMPTS.get() or {}
+        remaining_retries = max(0, 2 - max(0, budget.get("sends", 0) - 1))
+        async with reader_lane("audit"):
+            return await route_text_single_truth(
+                raw_text, guarded_single, actor_id, provider_retries=remaining_retries)
     url = os.getenv("AI_SERVICE_URL")
     if not url:
         return None, None
     # Same configured reader and contract gate as Historical intake; no new provider or local fallback.
-    call, model = make_ai_first_call(make_http_ai_call(url, actor_id, timeout=10, ai_only=True), retry_delays=())
-    decision, unread = await read_verified_historical_text(NO_LOCAL, raw_text, call, deadline_seconds=20)
+    # Receipt 838: httpx cut slow provider replies at 10s with no retry while
+    # ai-service walks its routes at 8s each. The transport bound now sits
+    # above one route walk, one transport retry is allowed inside the
+    # per-post deadline, and the audit lane is bounded separately.
+    http_call = make_http_ai_call(url, actor_id, timeout=25, ai_only=True)
+    async def guarded(text):
+        await _guard_attempt()
+        return await http_call(text)
+    call, model = make_ai_first_call(guarded, retry_delays=(2.0,), transient_only=True)
+    decision, unread = await read_verified_historical_text(
+        NO_LOCAL, raw_text, call, deadline_seconds=30, lane="audit")
     decision, contract = gate_ai_decision(decision, raw_text, NO_LOCAL)
     record = live_record(decision, raw_text, NO_LOCAL, model, contract)
     if record and unread:
@@ -368,7 +451,7 @@ _PUBLIC_PROFIT_CLAIM = re.compile(
 )
 # Normalize only the conservative veto markers. The opening claim and all
 # input passed to the actual historical classifier/reader stay untouched.
-_PUBLIC_MARKER_FOLD = str.maketrans("ىة", "يه", "ـًٌٍَُِّْٰ")
+_PUBLIC_MARKER_FOLD = str.maketrans("ىة", "يه", "ـًٌٍَُِّْٰ️")
 # Grammatical markers only. Conjunctions attach to either Arabic family;
 # nominal markers also take a preposition/article and a possessive ending.
 _PUBLIC_AR_CONNECTOR = r"[وف]?"
@@ -408,7 +491,7 @@ _PUBLIC_LEVEL_AR = (
     r"تيك[-_\s]+بروفيت|ستوب[-_\s]+لوس)"
 )
 _PUBLIC_LEVEL_EN = r"(?:entr(?:y|ies)|buy(?:ing)?|sell(?:ing)?|exit|sl|stop(?:[-_\s]*loss)?|tp|targets?|take[-_\s]*profit)"
-_PUBLIC_LEVEL_SEPARATOR = r"(?:\s*(?:[:=：@_–—|/~(-]\s*){1,3}|\s+)"
+_PUBLIC_LEVEL_SEPARATOR = r"(?:\s*(?:[:=：@_–—|/~(-✅✔🎯🚀📍➡]\s*){1,3}|\s+)"
 _PUBLIC_LEVEL_ORDINAL = r"(?:رقم|number|no\.?)\s*(?:\d{1,2}|واحد|اثنين|ثلاثه|one|two|three|four|five)"
 _PUBLIC_LEVEL_MODIFIER = (
     r"(?:عند|علي|من|[إا]لي|بسعر|(?:ال)?(?:سعر|مستوي|منطقه|نقطه|[أا]ول|ثاني|ثالث|رابع|خامس|سادس|سابع|ثامن|تاسع|عاشر)"
@@ -621,12 +704,14 @@ def _initial_item(receipt, *, now):
         return AuditItemState.EXCLUDED, "SUCCESS_CLAIM", classification
     if classification.get("percent_target_ambiguous"):
         return AuditItemState.NON_AUDITABLE, "PERCENT_TARGET_AMBIGUOUS", classification
-    if _utc(receipt.source_message_timestamp) + _WINDOW > now:
-        return AuditItemState.NON_AUDITABLE, "HISTORICAL_WINDOW_NOT_FINISHED"
+    # Follow-ups and numberless analysis are excluded before the window
+    # check: a recent update is not a denominator post awaiting its window.
     if kind == ANALYSIS_WITHOUT_NUMBERS:
         return AuditItemState.EXCLUDED, kind, classification
     if kind == UPDATE:
         return AuditItemState.EXCLUDED, "UPDATE_OF_ORIGINAL", classification
+    if _utc(receipt.source_message_timestamp) + _WINDOW > now:
+        return AuditItemState.NON_AUDITABLE, "HISTORICAL_WINDOW_NOT_FINISHED"
     return None
 
 
@@ -670,7 +755,7 @@ def _percent_candidate_from_text(text):
     return (candidate, typed) if typed else None
 
 
-def _prove_percent_basis(receipt, provider, start):
+def _prove_percent_basis(receipt, provider, start, deadline=None):
     """Prove the relative basis off the actual fill on the G6 candles.
 
     Written entry 100 filled at 97 with a 10% target proves 106.7, never
@@ -682,12 +767,23 @@ def _prove_percent_basis(receipt, provider, start):
         return None, None
     candidate, typed = proven
     end = start + _RELATIVE_WINDOW
+    if deadline is not None and _now() >= deadline:
+        raise _AuditBudgetExceeded
     try:
         if provider is None:
             from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
             provider = BinanceHistoricalOhlcvProvider(max_pages=2)
+        import inspect
+        fetch_kwargs = {}
+        if deadline is not None and "deadline" in inspect.signature(provider.fetch_with_coverage).parameters:
+            fetch_kwargs["deadline"] = deadline
         bars, endpoint, coverage = provider.fetch_with_coverage(
-            asset=typed["asset"], market=typed["market"], interval="1m", start=start, end=end, limit=RELATIVE_SIMULATION_WINDOW_MINUTES)
+            asset=typed["asset"], market=typed["market"], interval="1m", start=start, end=end,
+            limit=RELATIVE_SIMULATION_WINDOW_MINUTES, **fetch_kwargs)
+    except TimeoutError:
+        if deadline is not None and _now() >= deadline:
+            raise _AuditBudgetExceeded
+        return None, None
     except Exception:
         return None, None
     coverage_label = getattr(getattr(coverage, "status", None), "value", None)
@@ -840,7 +936,7 @@ def _link_updates_and_claims(session, batch_id):
         session.flush()
 
 
-def _replay_existing_engines(session, *, batch, receipt, record, provider=None):
+def _replay_existing_engines(session, *, batch, receipt, record, provider=None, deadline=None):
     receipt.metadata_json = {**(receipt.metadata_json or {}), "ai_routing": record}
     session.flush()
     intake = HistoricalWebIntakeService()
@@ -870,8 +966,15 @@ def _replay_existing_engines(session, *, batch, receipt, record, provider=None):
         # The explicit percent plan is proven from source text and proved
         # fill, not from the AI projection: a needs-review reading of the
         # percent line must not stop it before G6 with a generic reason.
-        relative_basis, replay_provider = _prove_percent_basis(
-            receipt, provider, _utc(receipt.source_message_timestamp))
+        if deadline is not None and _now() >= deadline:
+            return _report_item(receipt.source_message_id, AuditItemState.NON_AUDITABLE,
+                                "AUDIT_TIME_BUDGET", **extra)
+        try:
+            relative_basis, replay_provider = _prove_percent_basis(
+                receipt, provider, _utc(receipt.source_message_timestamp), deadline=deadline)
+        except _AuditBudgetExceeded:
+            return _report_item(receipt.source_message_id, AuditItemState.NON_AUDITABLE,
+                                "AUDIT_TIME_BUDGET", **extra)
         if relative_basis is None:
             return _report_item(receipt.source_message_id, AuditItemState.NON_AUDITABLE,
                                 "PERCENT_TARGET_NOT_PROVEN", **extra)
@@ -898,6 +1001,9 @@ def _replay_existing_engines(session, *, batch, receipt, record, provider=None):
         HistoricalSignalMaterialization.draft_id == draft.id, HistoricalSignalMaterialization.signal_id == signal.id))
     if materialization is None or signal.eligible_for_ranking or signal.trust_tier != "UNVERIFIED":
         raise ValueError("Public audit simulation isolation failed")
+    if deadline is not None and _now() >= deadline:
+        return _report_item(receipt.source_message_id, AuditItemState.NON_AUDITABLE,
+                            "AUDIT_TIME_BUDGET", **extra)
     start = _utc(signal.decision_timestamp)
     replay = HistoricalMarketReplayService().replay_g6(session, signal_id=signal.id, materialization_id=materialization.id,
         start=start, replay_end=start + (_RELATIVE_WINDOW if relative_basis else _WINDOW),
@@ -949,6 +1055,7 @@ def _missing_public_source(receipt):
 async def execute_public_audit(batch_id, *, sessions=independent_write_session, read_source=read_public_channel,
                                extractor=_read_existing_extractor, provider=None):
     """Run one reserved job outside the request, with checkpoints that survive navigation."""
+    global _AUDIT_PAUSE_UNTIL
     def progress(pages, observed):
         with sessions() as session:
             batch = _audit_batch(session, batch_id)
@@ -962,7 +1069,6 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                 return
             source = PublicChannelSource.from_input(_meta(batch)["link"])
             actor_id = batch.requested_by_user_id
-            deadline = _utc(batch.created_at) + _JOB_TIME_BUDGET
             # The reservation is the promise: execute under its recorded
             # limits, never overwrite them with newer ones at read start. A
             # queued reservation without recorded limits predates recording
@@ -973,91 +1079,85 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
             _set_meta(batch, phase="READING", **limits, scope_limits_source=limits_source)
         snapshot: PublicChannelSnapshot = await asyncio.to_thread(
             read_source, source, on_progress=progress, limits=limits)
-        with sessions() as session:
-            batch = _audit_batch(session, batch_id)
-            if snapshot.source != source:
-                raise ValueError("Public audit source identity changed")
-            dates = [row.published_at for row in snapshot.posts if row.published_at]
-            _set_meta(batch, phase="PROCESSING" if snapshot.posts else "SOURCE_INCOMPLETE",
-                      scope_complete=snapshot.scope_complete if snapshot.posts else False,
-                      failure=snapshot.failure or (None if snapshot.posts else "SOURCE_NO_VISIBLE_POSTS"),
-                      pages=snapshot.pages_read, observed=len(snapshot.posts), observed_at=_iso(snapshot.read_at),
-                      scope_start=_iso(min(dates)) if dates else None, scope_end=_iso(max(dates)) if dates else None,
-                      limit_reached=snapshot.limit_reached)
-            if not snapshot.posts:
-                return
-            HistoricalWebIntakeService().stage_public_audit_snapshot(session, batch=batch, snapshot=snapshot)
-            receipts = [row.id for row in _receipt_rows(session, batch_id)]
-        reader_block = None
-        reader_disabled = False
-        for receipt_id in receipts:
+        def stage():
+            # Staging 200 receipts is synchronous DB work; keep it off the
+            # event loop so status polls answer during processing.
             with sessions() as session:
-                receipt = session.get(HistoricalForwardReceipt, receipt_id)
-                already = _initial_item(receipt, now=snapshot.read_at)
-                raw_text = receipt.raw_text
-            row = None
-            record = None
-            detail = None
-            if already:
-                row = already
-            elif _now() >= deadline:
-                row = AuditItemState.NON_AUDITABLE, "AUDIT_TIME_BUDGET"
-            elif reader_block:
-                # A disabled single-truth reader never supplies a record. Keep
-                # the source-only percent path it previously reached, without
-                # calling the disabled reader again. Other stop policies stay.
-                if not reader_disabled or _percent_candidate_from_text(raw_text) is None:
-                    row = AuditItemState.NON_AUDITABLE, reader_block
-                    detail = ("READ_SKIPPED_REQUEST_LIMIT" if reader_block == "EXTRACTION_RATE_LIMITED"
-                              else "READ_SKIPPED_UNAVAILABLE")
-            else:
-                decision, record = await extractor(raw_text, actor_id)
-                code = getattr(decision, "failure_class", None)
-                outcome = getattr(decision, "outcome", None)
-                if code == "AI_PROVIDER_RATE_LIMITED":
-                    reader_block = "EXTRACTION_RATE_LIMITED"
-                    detail = "READER_REQUEST_LIMIT"
-                elif decision is None or code in _READER_STOP_CODES:
-                    reader_block = "EXTRACTION_UNAVAILABLE"
-                    reader_disabled = code == "SINGLE_TRUTH_READER_DISABLED"
-                    detail = "READER_NOT_AVAILABLE"
-                if outcome != AI_PARSED or not record or record.get("needs_review"):
-                    if classify_message(raw_text).get("percent_target_ambiguous"):
-                        row = AuditItemState.NON_AUDITABLE, "PERCENT_TARGET_AMBIGUOUS"
-                        detail = None
-                    elif (not reader_block or reader_disabled) and _percent_candidate_from_text(raw_text) is not None:
-                        row = None  # explicit percent plan: proven in replay, not by the reader
-                    elif reader_block:
-                        row = AuditItemState.NON_AUDITABLE, reader_block
-                    elif code in _UNUSABLE_READER_OUTPUT:
-                        row = AuditItemState.NON_AUDITABLE, "EXTRACTION_UNAVAILABLE"
-                        detail = "READER_OUTPUT_UNUSABLE"
-                    elif outcome == PROVIDER_FAILURE:
-                        row = AuditItemState.NON_AUDITABLE, "EXTRACTION_UNAVAILABLE"
-                        detail = "READER_TIMED_OUT" if code == "AI_DEADLINE" else "READER_NOT_COMPLETED"
-                    else:
-                        row = AuditItemState.NON_AUDITABLE, "STANDALONE_LEVELS_NOT_PROVEN"
-                        detail = ("READER_NO_STANDALONE_PLAN" if outcome == NON_SIGNAL and code == "AI_NO_SIGNAL"
-                                  else "READER_TERMS_NOT_VERIFIED")
+                batch = _audit_batch(session, batch_id)
+                if snapshot.source != source:
+                    raise ValueError("Public audit source identity changed")
+                dates = [row.published_at for row in snapshot.posts if row.published_at]
+                _set_meta(batch, phase="PROCESSING" if snapshot.posts else "SOURCE_INCOMPLETE",
+                          scope_complete=snapshot.scope_complete if snapshot.posts else False,
+                          failure=snapshot.failure or (None if snapshot.posts else "SOURCE_NO_VISIBLE_POSTS"),
+                          pages=snapshot.pages_read, observed=len(snapshot.posts), observed_at=_iso(snapshot.read_at),
+                          scope_start=_iso(min(dates)) if dates else None, scope_end=_iso(max(dates)) if dates else None,
+                          limit_reached=snapshot.limit_reached)
+                if not snapshot.posts:
+                    return False
+                HistoricalWebIntakeService().stage_public_audit_snapshot(session, batch=batch, snapshot=snapshot)
+                return True
+        if not await asyncio.to_thread(stage):
+            return
+        # The declared budget buys processing, not queueing: it starts when
+        # the sample is staged, after source reading, never at reservation.
+        deadline = _now() + _JOB_TIME_BUDGET
 
-            def settle():
+        def classify_all():
+            # Synchronous classification for the whole sample off the event
+            # loop, oldest first so window-finished signals are read before
+            # recent posts can starve them (receipt 838 processed newest
+            # first and ran out of budget on follow-ups).
+            with sessions() as session:
+                rows = _receipt_rows(session, batch_id)
+                rows.sort(key=lambda r: (_utc(r.source_message_timestamp) if r.source_message_timestamp
+                                         else _utc(snapshot.read_at), r.id))
+                return [(row.id, row.raw_text, _initial_item(row, now=snapshot.read_at)) for row in rows]
+
+        classified = await asyncio.to_thread(classify_all)
+        settle_lock = asyncio.Lock()
+        reader_gate = _audit_gate()
+        global _AUDIT_PROBE_LOCK, _AUDIT_PROBE_NEEDED, _AUDIT_PROBE_LOOP
+        loop = asyncio.get_running_loop()
+        if _AUDIT_PROBE_LOCK is None or _AUDIT_PROBE_LOOP is not loop:
+            _AUDIT_PROBE_LOCK = asyncio.Lock()
+            _AUDIT_PROBE_LOOP = loop
+            if _AUDIT_PAUSE_UNTIL is None or _now() >= _AUDIT_PAUSE_UNTIL:
+                _AUDIT_PROBE_NEEDED = False
+        if _AUDIT_PAUSE_UNTIL is not None and _now() < _AUDIT_PAUSE_UNTIL:
+            _AUDIT_PROBE_NEEDED = True
+        probe_lock = _AUDIT_PROBE_LOCK
+        state = {"block": None, "disabled": False, "workers": _AUDIT_READER_WORKERS}
+
+        async def settle(receipt_id, row, record, detail):
+            def write():
+                _AUDIT_DEADLINE.set(deadline)
                 with sessions() as session:
                     batch = _audit_batch(session, batch_id)
+                    if _meta(batch).get("phase") in _TERMINAL:
+                        return  # sealed receipt: no worker writes past it
                     receipt = session.get(HistoricalForwardReceipt, receipt_id)
                     if row:
-                        state, reason, *rest = row
+                        state_, reason, *rest = row
                         classification = rest[0] if rest else {}
-                        item = _report_item(receipt.source_message_id, state, reason,
+                        item = _report_item(receipt.source_message_id, state_, reason,
                                             classification=classification.get("kind"),
                                             risk=classification.get("risk"),
                                             claimed_target_index=classification.get("claimed_target_index"))
+                    elif _now() >= deadline:
+                        # Guard at actual G6 start inside the thread, not
+                        # only before scheduling it.
+                        item = _report_item(receipt.source_message_id, AuditItemState.NON_AUDITABLE, "AUDIT_TIME_BUDGET")
                     else:
                         try:
                             with session.begin_nested():
-                                item = _replay_existing_engines(session, batch=batch, receipt=receipt, record=record, provider=provider)
+                                item = _replay_existing_engines(session, batch=batch, receipt=receipt, record=record, provider=provider, deadline=deadline)
                         except Exception as exc:
                             _LOG.warning("Channel audit replay failed: batch=%s exception=%s", batch_id, type(exc).__name__)
-                            item = _report_item(receipt.source_message_id, AuditItemState.NON_AUDITABLE, "CORE_REPLAY_UNAVAILABLE")
+                            reason = "AUDIT_TIME_BUDGET" if _now() >= deadline else "CORE_REPLAY_UNAVAILABLE"
+                            item = _report_item(receipt.source_message_id, AuditItemState.NON_AUDITABLE, reason)
+                    if _now() >= deadline and item.get("reason") == "REPLAY_NOT_FULLY_RESOLVED":
+                        item = _report_item(receipt.source_message_id, AuditItemState.NON_AUDITABLE, "AUDIT_TIME_BUDGET")
                     if item["reason"] == "TEXT_OR_TIMESTAMP_UNAVAILABLE":
                         item["audit_detail"] = _missing_public_source(receipt)
                     elif row and detail:
@@ -1067,11 +1167,187 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                     if link and receipt.source_message_id is not None:
                         item.setdefault("source_uri", f"{link}/{receipt.source_message_id}")
                     receipt.metadata_json = {**(receipt.metadata_json or {}), "channel_audit_item": item}
-            await asyncio.to_thread(settle)
-        with sessions() as session:
-            batch = _audit_batch(session, batch_id)
-            _link_updates_and_claims(session, batch_id)
-            _set_meta(batch, phase="FINISHED" if snapshot.scope_complete else "SOURCE_INCOMPLETE")
+            # Settlement/replay stays serial: it writes and reads market
+            # history; only the independent reader calls run in parallel.
+            async with settle_lock:
+                if row is None and _now() >= deadline:
+                    row = (AuditItemState.NON_AUDITABLE, "AUDIT_TIME_BUDGET")
+                    record = None
+                # Shield + wait through cancellation: the settlement
+                # thread is resolved before this worker (and the seal)
+                # can proceed; cancelling never abandons it mid-write.
+                task = asyncio.ensure_future(asyncio.to_thread(write))
+                cancelled = False
+                while not task.done():
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                if cancelled:
+                    raise asyncio.CancelledError
+
+        queue: asyncio.Queue = asyncio.Queue()
+        for receipt_id, raw_text, already in classified:
+            queue.put_nowait((receipt_id, raw_text, already, 0, {"sends": 0, "retries": 0}))
+
+        async def worker():
+            global _AUDIT_PROBE_NEEDED, _AUDIT_PROBE_GENERATION
+            global _AUDIT_PAUSE_UNTIL
+            while True:
+                try:
+                    receipt_id, raw_text, already, attempts, attempt_budget = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                try:
+                    if already:
+                        await settle(receipt_id, already, None, None)
+                        continue
+                    if _now() >= deadline:
+                        await settle(receipt_id, (AuditItemState.NON_AUDITABLE, "AUDIT_TIME_BUDGET"), None, None)
+                        continue
+                    while _AUDIT_PAUSE_UNTIL is not None and _now() < _AUDIT_PAUSE_UNTIL:
+                        # Retry-After is the provider's quota boundary, not
+                        # a suggestion: never request before it, even when
+                        # it outlasts this job's budget (then budget row).
+                        # Loop: a later 429 may extend the pause mid-sleep.
+                        wait = min((_AUDIT_PAUSE_UNTIL - _now()).total_seconds(),
+                                   max(0.0, (deadline - _now()).total_seconds()))
+                        if wait > 0:
+                            await asyncio.sleep(wait)
+                        if _now() >= deadline:
+                            break
+                    if _now() >= deadline:
+                        await settle(receipt_id, (AuditItemState.NON_AUDITABLE, "AUDIT_TIME_BUDGET"), None, None)
+                        continue
+                    if state["block"]:
+                        # A disabled single-truth reader never supplies a
+                        # record; keep the source-only percent path it
+                        # previously reached, without calling it again.
+                        if state["disabled"] and _percent_candidate_from_text(raw_text) is not None:
+                            await settle(receipt_id, None, None, None)
+                        else:
+                            detail = ("READ_SKIPPED_REQUEST_LIMIT" if state["block"] == "EXTRACTION_RATE_LIMITED"
+                                      else "READ_SKIPPED_UNAVAILABLE")
+                            await settle(receipt_id, (AuditItemState.NON_AUDITABLE, state["block"]), None, detail)
+                        continue
+                    probe_held = False
+                    probe_generation = _AUDIT_PROBE_GENERATION
+                    if _AUDIT_PROBE_NEEDED:
+                        await probe_lock.acquire()
+                        if _AUDIT_PROBE_NEEDED:
+                            probe_held = True
+                            probe_generation = _AUDIT_PROBE_GENERATION
+                        else:
+                            # Probe succeeded while waiting: bounded
+                            # parallelism resumes, no serial tail.
+                            probe_lock.release()
+                    try:
+                      async with reader_gate:
+                        # Last gate: pause/deadline rechecked after waiting,
+                        # immediately before the provider request.
+                        if _now() >= deadline or (_AUDIT_PAUSE_UNTIL is not None and _now() < _AUDIT_PAUSE_UNTIL):
+                            queue.put_nowait((receipt_id, raw_text, already, attempts, attempt_budget))
+                            continue
+                        token = _AUDIT_DEADLINE.set(deadline)
+                        attempt_token = _AUDIT_ATTEMPTS.set(attempt_budget)
+                        probe_token = _AUDIT_PROBE_HOLDER.set(_AUDIT_PROBE_GENERATION if probe_held else False)
+                        try:
+                            decision, record = await extractor(raw_text, actor_id)
+                        except _AuditBudgetExceeded:
+                            await settle(receipt_id, (AuditItemState.NON_AUDITABLE, "AUDIT_TIME_BUDGET"), None, None)
+                            continue
+                        except _AuditAttemptsExhausted:
+                            await settle(receipt_id, (AuditItemState.NON_AUDITABLE, "EXTRACTION_UNAVAILABLE"),
+                                         None, "READER_ATTEMPTS_EXHAUSTED")
+                            continue
+                        except _AuditQuotaPause:
+                            queue.put_nowait((receipt_id, raw_text, already, attempts, attempt_budget))
+                            continue
+                        finally:
+                            _AUDIT_PROBE_HOLDER.reset(probe_token)
+                            _AUDIT_ATTEMPTS.reset(attempt_token)
+                            _AUDIT_DEADLINE.reset(token)
+                    finally:
+                        if probe_held:
+                            probe_lock.release()
+                    code = getattr(decision, "failure_class", None)
+                    if (((getattr(decision, "outcome", None) == AI_PARSED and record
+                            and not record.get("needs_review"))
+                            or (getattr(decision, "outcome", None) == NON_SIGNAL
+                                and getattr(decision, "failure_class", None) in ("AI_NO_SIGNAL", "AI_NON_TRADE_ANALYSIS")))
+                            and probe_held and probe_generation == _AUDIT_PROBE_GENERATION):
+                        # Only a usable provider reply proves the quota
+                        # boundary passed; provider failure keeps probing.
+                        _AUDIT_PROBE_NEEDED = False
+                    outcome = getattr(decision, "outcome", None)
+                    if code == "AI_PROVIDER_RATE_LIMITED":
+                        hint = getattr(decision, "retry_after_seconds", None) or 45.0
+                        candidate = _now() + timedelta(seconds=float(hint))
+                        if _AUDIT_PAUSE_UNTIL is None or candidate > _AUDIT_PAUSE_UNTIL:
+                            _AUDIT_PAUSE_UNTIL = candidate
+                        _AUDIT_PROBE_NEEDED = True
+                        _AUDIT_PROBE_GENERATION += 1
+                    if code == "AI_PROVIDER_RATE_LIMITED" and attempts < 1:
+                        # Honest pause, not sample execution: wait out the
+                        # provider hint (capped), halve concurrency, retry
+                        # this post once; the rest of the sample survives.
+                        # No lane retires: retiring every lane on repeated
+                        # 429s would strand the requeued row pending in a
+                        # FINISHED receipt. The shared pause serializes
+                        # resumption; workers wait it out at the gate.
+                        queue.put_nowait((receipt_id, raw_text, already, attempts + 1, attempt_budget))
+                        continue
+                    row = None
+                    detail = None
+                    if code == "AI_PROVIDER_RATE_LIMITED":
+                        detail = "READER_REQUEST_LIMIT"
+                        row = AuditItemState.NON_AUDITABLE, "EXTRACTION_RATE_LIMITED"
+                    elif decision is None or code in _READER_STOP_CODES:
+                        state["block"] = "EXTRACTION_UNAVAILABLE"
+                        state["disabled"] = code == "SINGLE_TRUTH_READER_DISABLED"
+                        detail = "READER_NOT_AVAILABLE"
+                    if row is None and (outcome != AI_PARSED or not record or record.get("needs_review")):
+                        if classify_message(raw_text).get("percent_target_ambiguous"):
+                            row = AuditItemState.NON_AUDITABLE, "PERCENT_TARGET_AMBIGUOUS"
+                            detail = None
+                        elif (not state["block"] or state["disabled"]) and _percent_candidate_from_text(raw_text) is not None:
+                            row = None  # explicit percent plan: proven in replay, not by the reader
+                        elif state["block"]:
+                            row = AuditItemState.NON_AUDITABLE, state["block"]
+                        elif code in _UNUSABLE_READER_OUTPUT:
+                            row = AuditItemState.NON_AUDITABLE, "EXTRACTION_UNAVAILABLE"
+                            detail = "READER_OUTPUT_UNUSABLE"
+                        elif outcome == PROVIDER_FAILURE:
+                            row = AuditItemState.NON_AUDITABLE, "EXTRACTION_UNAVAILABLE"
+                            detail = "READER_TIMED_OUT" if code == "AI_DEADLINE" else "READER_NOT_COMPLETED"
+                        else:
+                            row = AuditItemState.NON_AUDITABLE, "STANDALONE_LEVELS_NOT_PROVEN"
+                            detail = ("READER_NO_STANDALONE_PLAN" if outcome == NON_SIGNAL and code == "AI_NO_SIGNAL"
+                                      else "READER_TERMS_NOT_VERIFIED")
+                    if row is None and _now() >= deadline:
+                        # Budget covers gate wait + reading + retry: a late
+                        # reader return never starts a late simulation.
+                        row = AuditItemState.NON_AUDITABLE, "AUDIT_TIME_BUDGET"
+                        record = None
+                    await settle(receipt_id, row, record, detail)
+                finally:
+                    queue.task_done()
+
+        workers = [asyncio.create_task(worker()) for _ in range(_AUDIT_READER_WORKERS)]
+        try:
+            await asyncio.gather(*workers)
+        except BaseException:
+            for task in workers:
+                task.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+            raise
+
+        def finish():
+            with sessions() as session:
+                batch = _audit_batch(session, batch_id)
+                _link_updates_and_claims(session, batch_id)
+                _set_meta(batch, phase="FINISHED" if snapshot.scope_complete else "SOURCE_INCOMPLETE")
+        await asyncio.to_thread(finish)
     except Exception as exc:
         _LOG.warning("Channel audit interrupted: batch=%s exception=%s", batch_id, type(exc).__name__)
         with sessions() as session:

@@ -373,8 +373,11 @@ async def route_text_ai_first(
             return RoutingDecision(NON_SIGNAL, False, "UNPARSED", "ai_service", {}, "AI_NON_TRADE_ANALYSIS")
         # ai-service contract (tests/test_ai_service_error_contract.py): a "no recognisable signal" answer is
         # status=error with NO error_code (or error_code=no_signal); every real failure carries a code.
-        answered_no_signal = (reply.get("status") == "success" and not reply.get("data")) or code == "no_signal" \
+        answered_no_signal = code == "no_signal" \
             or (reply.get("status") == "error" and not code and reply.get("parser_path_used") == "failed")
+        if reply.get("status") == "success" and not reply.get("data"):
+            # Empty success is not an explicit no-signal answer.
+            return RoutingDecision(NON_SIGNAL, False, "UNPARSED", local.parser_path, {}, "AI_EMPTY_SUCCESS")
         if not answered_no_signal:
             # Anything that is not an explicit "no signal" answer (known or unknown code, or no code) is an AI failure.
             return failed("AI_" + (code.upper() if code and code.replace("_", "").isalnum() and len(code) <= 40 else "UNKNOWN_ERROR"))
@@ -430,7 +433,9 @@ def make_http_ai_call(url: str, user_id: int, timeout: float = 20.0, ai_only: bo
                     payload["direct_historical_text"] = True
                 response = await client.post(url, json=payload, timeout=timeout)
         except httpx.RequestError as exc:
-            raise AiProviderError("transport") from None
+            error = AiProviderError("transport")
+            error.retryable = True
+            raise error from None
         if response.status_code == 429:
             retry_after = None
             try:
@@ -441,13 +446,19 @@ def make_http_ai_call(url: str, user_id: int, timeout: float = 20.0, ai_only: bo
                 retry_after = None
             raise AiRateLimitedError(retry_after) from None
         if response.status_code >= 400:
-            raise AiProviderError("http_error")
+            error = AiProviderError("http_error")
+            error.retryable = response.status_code >= 500 or response.status_code == 408
+            raise error
         try:
             body = response.json()
         except ValueError:
-            raise AiProviderError("bad_json") from None
+            error = AiProviderError("bad_json")
+            error.retryable = False
+            raise error from None
         if not isinstance(body, dict):
-            raise AiProviderError("bad_json")
+            error = AiProviderError("bad_json")
+            error.retryable = False
+            raise error
         return body
 
     return call

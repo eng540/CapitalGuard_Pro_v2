@@ -171,6 +171,7 @@ const detailedAuditReasons = {
   READER_OUTPUT_UNUSABLE: ["EXTRACTION_UNAVAILABLE", "وصل رد لا يصلح لإثبات شروط الصفقة. تعذّر على التدقيق التحقق منها؛ هذا ليس حكمًا على النص."],
   READER_TIMED_OUT: ["EXTRACTION_UNAVAILABLE", "انتهت مهلة قراءة المنشور قبل الحصول على نتيجة. لم يُحكم على محتواه."],
   READER_NOT_COMPLETED: ["EXTRACTION_UNAVAILABLE", "لم تكتمل محاولة القراءة بنتيجة يمكن استخدامها. لم يُحكم على محتوى المنشور."],
+  READER_ATTEMPTS_EXHAUSTED: ["EXTRACTION_UNAVAILABLE", "استُنفدت محاولات قراءة هذا المنشور دون نتيجة يمكن استخدامها. لم يُحكم على محتواه."],
   READER_NO_STANDALONE_PLAN: ["STANDALONE_LEVELS_NOT_PROVEN", `لم تُقرأ من المنشور توصية مستقلة تجمع ${requiredTradeTerms}. لا محاكاة ولا حكم على الأداء.`],
   READER_TERMS_NOT_VERIFIED: ["STANDALONE_LEVELS_NOT_PROVEN", `لم يثبت من المنشور كل ما تحتاجه المحاكاة: ${requiredTradeTerms}. لا حكم على الأداء.`],
 } as const satisfies Record<NonNullable<PublicAuditItem["audit_detail"]>, readonly [string, string]>;

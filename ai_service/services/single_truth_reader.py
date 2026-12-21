@@ -67,6 +67,7 @@ async def read_once(text: str, feedback: Optional[str] = None) -> Dict[str, Any]
     if not routes:
         return {"status": "provider_error"}
     malformed = False
+    rate_limited_hint = None
     for route in routes:
         if route.protocol == "fal":
             continue
@@ -75,6 +76,9 @@ async def read_once(text: str, feedback: Optional[str] = None) -> Dict[str, Any]
         with routed_call(route.timeout):
             success, body, status, _, _retry_hint, _diag = await _post_with_retries(route.api_url, route.headers(), payload)
         if not success:
+            if status == 429:
+                hint = _retry_hint if _retry_hint is not None else 45.0
+                rate_limited_hint = hint if rate_limited_hint is None else max(rate_limited_hint, hint)
             router.record_failure(route, status)
             continue
         raw = extract_text_response(body)
@@ -89,4 +93,9 @@ async def read_once(text: str, feedback: Optional[str] = None) -> Dict[str, Any]
             continue
         router.record_success(route)
         return {"status": "ok", "reply": data, "route": route.route_name}
+    if rate_limited_hint is not None:
+        # No route succeeded: the longest confirmed quota wait survives,
+        # with the malformed-reading fact kept beside it.
+        return {"status": "provider_error", "error_code": "provider_rate_limited",
+                "retry_after_seconds": rate_limited_hint, "malformed": malformed}
     return {"status": "malformed" if malformed else "provider_error"}

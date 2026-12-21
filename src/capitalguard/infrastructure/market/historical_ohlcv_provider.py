@@ -42,7 +42,19 @@ class BinanceHistoricalOhlcvProvider:
         start: datetime,
         end: datetime,
         limit: int = MAX_KLINES_LIMIT,
+        deadline: datetime | None = None,
     ) -> tuple[list[MarketCandle], str, HistoricalCoverage]:
+        from capitalguard.application.services.historical_ai_shadow import AUDIT_DEADLINE
+        token = AUDIT_DEADLINE.set(deadline) if deadline is not None else None
+        try:
+            return self._fetch_with_coverage_inner(asset=asset, market=market, interval=interval,
+                                                   start=start, end=end, limit=limit,
+                                                   deadline=deadline or AUDIT_DEADLINE.get())
+        finally:
+            if token is not None:
+                AUDIT_DEADLINE.reset(token)
+
+    def _fetch_with_coverage_inner(self, *, asset, market, interval, start, end, limit, deadline):
         start_utc, end_utc = self._normalize_bounds(start, end)
         interval_duration = interval_delta(interval)
         request_limit = min(max(1, int(limit)), PROVIDER_PAGE_LIMIT)
@@ -59,12 +71,18 @@ class BinanceHistoricalOhlcvProvider:
         cursor = start_utc
 
         for _ in range(self.max_pages):
+            if deadline is not None and datetime.now(timezone.utc) >= deadline:
+                # Each page is a new request: the caller's deadline binds
+                # every page send, not only the first.
+                raise TimeoutError("historical OHLCV deadline")
             if cursor > end_utc:
                 break
             # The client rejects a start==end request, so an exact page-multiple gap used to
             # fail here instead of completing. Ask for one extra interval and keep only the
             # candles inside the requested window (inclusive boundary contract preserved).
             request_end = end_utc if cursor < end_utc else end_utc + interval_duration
+            # Deadline is checked from the calling context before every
+            # actual send in the client; no shared-client hook state.
             records = self.client.get_historical_ohlcv(
                 symbol=asset,
                 interval=interval,
@@ -148,6 +166,7 @@ class BinanceHistoricalOhlcvProvider:
         start: datetime,
         end: datetime,
         limit: int = 365,
+        deadline: datetime | None = None,
     ) -> tuple[list[MarketCandle], str, HistoricalCoverage]:
         """Fetch daily candles on Binance's UTC day-open grid.
 
@@ -170,6 +189,7 @@ class BinanceHistoricalOhlcvProvider:
             start=aligned_start,
             end=end_utc,
             limit=min(max(1, int(limit)), 365),
+            deadline=deadline,
         )
 
     def fetch_minute_day(
@@ -179,6 +199,7 @@ class BinanceHistoricalOhlcvProvider:
         market: str | None,
         start: datetime,
         end: datetime,
+        deadline: datetime | None = None,
     ) -> tuple[list[MarketCandle], str, HistoricalCoverage]:
         """Fetch exactly one bounded critical-day minute window; never targets the next day."""
         start_utc, end_utc = self._normalize_bounds(start, end)
@@ -193,6 +214,7 @@ class BinanceHistoricalOhlcvProvider:
             start=start_utc,
             end=bounded_end,
             limit=PROVIDER_PAGE_LIMIT,
+            deadline=deadline,
         )
 
     def fetch(
@@ -204,6 +226,7 @@ class BinanceHistoricalOhlcvProvider:
         start: datetime,
         end: datetime,
         limit: int = MAX_KLINES_LIMIT,
+        deadline: datetime | None = None,
     ) -> tuple[list[MarketCandle], str]:
         """Backward-compatible G6 provider contract; coverage is available via fetch_with_coverage."""
         candles, endpoint, _coverage = self.fetch_with_coverage(
@@ -213,5 +236,6 @@ class BinanceHistoricalOhlcvProvider:
             start=start,
             end=end,
             limit=limit,
+            deadline=deadline,
         )
         return candles, endpoint
