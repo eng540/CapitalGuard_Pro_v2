@@ -251,13 +251,15 @@ export default function Historical() {
   };
 
   const auditAccount = !identity.isError && identity.fetchStatus !== "paused" ? account : undefined;
-  const auditFlag = auditAccount && historical.isFetchedAfterMount && !historical.isError && historical.fetchStatus !== "paused"
-    ? historical.data?.channel_audit_enabled : undefined;
+  const auditFresh = Boolean(auditAccount && historical.isFetchedAfterMount && !historical.isError && historical.fetchStatus !== "paused");
+  const auditFlag = auditFresh ? historical.data?.channel_audit_enabled : undefined;
+  const auditRestrictionReason = auditFresh && auditFlag === false
+    ? historical.data?.channel_audit_restriction_reason ?? undefined : undefined;
 
   return <DashboardLayout><main dir="rtl" className="mx-auto min-w-0 max-w-[1380px]">
     <div className="mb-8"><p className="mb-2 text-xs font-semibold uppercase tracking-[.2em] text-violet-300">استقبال وتحليل ومراجعة</p><h1 className="text-3xl font-semibold">التدقيق التاريخي</h1><p className="mt-2 max-w-3xl text-sm leading-6 text-muted-foreground">ألصق رسالة أو ارفع ملفًا. تعرض الصفحة ما استلمه واستخرجه وما يحتاج إلى مراجعة، دون إنشاء توصية أو صفقة حية. استقبال الصور عبر Telegram.</p></div>
 
-    <ChannelAuditEntry key={auditAccount} scopeKey={auditAccount} availability={auditFlag === true ? "available" : auditFlag === false ? "closed" : "unknown"}
+    <ChannelAuditEntry key={auditAccount} scopeKey={auditAccount} restrictionReason={auditRestrictionReason} availability={auditFlag === true ? "available" : auditFlag === false ? "closed" : "unknown"}
       sourceUri={sourceUri} onReadDelivery={publicRef =>
       api.capitalguard.analyst.recommendationPublication.query({ publicRef, includeLinkEvidence: true, includePostAudit: true })} onUseAsSource={uri => {
       setSourceUri(uri);
