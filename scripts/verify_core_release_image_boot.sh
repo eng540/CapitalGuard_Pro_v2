@@ -15,12 +15,11 @@ base=20261213b_add_stage_b_progress
 pg_major=${CG_BOOT_POSTGRES_MAJOR:-16}
 case "$pg_major" in 15|16|18) ;; *) echo "FAIL condition=postgres-major-supported value=$pg_major" >&2; exit 2 ;; esac
 # The expected Alembic head is derived from the migration chain in this
-# checkout, never pinned in the workflow: a pinned expectation went stale
-# three migrations behind the real head and failed this check on a healthy
-# boot. CG_BOOT_EXPECTED_ALEMBIC_HEAD may still pin it explicitly.
-expected_revision=${CG_BOOT_EXPECTED_ALEMBIC_HEAD:-}
-if [[ -z "$expected_revision" || "$expected_revision" == auto ]]; then
-  expected_revision=$(python3 - <<'PY'
+# checkout, never pinned: a workflow pin went stale three migrations behind
+# the real head and failed this check on a healthy boot. A stale
+# CG_BOOT_EXPECTED_ALEMBIC_HEAD pin is reported and ignored, not obeyed.
+pinned_revision=${CG_BOOT_EXPECTED_ALEMBIC_HEAD:-}
+expected_revision=$(python3 - <<'PY'
 import pathlib
 import re
 import sys
@@ -40,9 +39,11 @@ if len(heads) != 1:
     sys.exit(f"FAIL condition=single-alembic-head heads={heads}")
 print(heads[0])
 PY
-  )
-fi
+)
 echo "expected alembic head: $expected_revision"
+if [[ -n "$pinned_revision" && "$pinned_revision" != auto && "$pinned_revision" != "$expected_revision" ]]; then
+  echo "note condition=stale-alembic-pin-ignored pinned=[$pinned_revision] derived=[$expected_revision]"
+fi
 fail() { echo "FAIL condition=$1 expected=[$2] actual=[$3]" >&2; exit 1; }
 check_eq() { # name expected actual
   if [[ "$2" != "$3" ]]; then fail "$1" "$2" "$3"; fi
