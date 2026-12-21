@@ -386,9 +386,9 @@ def test_keyboard_card_uses_activation_price():
         return "\n".join(b.text for row in mk.inline_keyboard for b in row)
 
     text = _text(_item(D("103")))
-    assert "PnL: -1.94%" in text and "Entry: 103" in text
+    assert "العائد: -1.94%" in text and "الدخول: 103" in text
     text2 = _text(_item(None))
-    assert "PnL: +1.00%" in text2 and "Entry: 100" in text2
+    assert "العائد: +1.00%" in text2 and "الدخول: 100" in text2
 
 
 @pytest.mark.parametrize('market,price,events,hit', [

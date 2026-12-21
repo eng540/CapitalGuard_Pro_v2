@@ -168,7 +168,7 @@ async def test_text_input_card_refresh_propagates_baseexception(monkeypatch, exc
                            repo=SimpleNamespace(get=lambda s, i: object(), _to_entity=lambda r: object()))
     monkeypatch.setattr(mh, "get_service", lambda *a, **k: life)
 
-    async def card(ent, uname):
+    async def card(ent, uname, **k):
         raise exc()
 
     monkeypatch.setattr(mh, "build_trade_card_text", card)
@@ -182,4 +182,4 @@ async def test_text_input_card_refresh_propagates_baseexception(monkeypatch, exc
     fn = inspect.unwrap(mh.PortfolioController.handle_text_input)
     with pytest.raises(exc):
         await fn(upd, ctx, None, SimpleNamespace(id=1, telegram_user_id=1))
-    assert replies == ["✅ Done"]
+    assert replies == ["✅ تم"]

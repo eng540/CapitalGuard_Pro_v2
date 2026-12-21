@@ -66,7 +66,9 @@ def test_a_notice_is_sent_once_per_interval_and_records_the_event(db_session):
     n = _notifier()
     assert asyncio.run(prs.run_tracked_reminders(n, db_session, NOW)) == 1
     text = str(n.send_private_text.await_args.args[1])
-    assert f"#{t.id} BTCUSDT LONG · WATCH · waiting since" in text
+    assert "المرجع غير متاح · BTCUSDT شراء LONG · متابعة فقط · قيد المتابعة · بانتظار القرار منذ" in text
+    assert "waiting since" not in text and "WATCH" not in text
+    assert f"#{t.id}" not in text
     evs = [e.event_type for e in db_session.query(UserTradeEvent).filter(UserTradeEvent.user_trade_id == t.id).all()]
     assert evs == [prs.TRACKED_EVENT_TYPE]
     assert asyncio.run(prs.run_tracked_reminders(n, db_session, NOW + timedelta(hours=1))) == 0   # dedupe inside the interval

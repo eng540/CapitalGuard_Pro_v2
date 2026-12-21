@@ -104,7 +104,7 @@ async def test_track_preserves_outcome_and_renders_owner_role(monkeypatch, entry
     ctx = NS(args=[entry],bot=NS(set_my_commands=AsyncMock(),get_my_commands=AsyncMock(return_value=[])))
     await inspect.unwrap(cmd.start_cmd)(update,ctx,db_session=None)
     text = update.message.reply_html.await_args.args[0]
-    assert ('Invalid link' if result is None else 'Tracking Started' if result['success'] else 'missing') in text
+    assert ('رابط غير صالح' if result is None else 'بدأت المتابعة' if result['success'] else 'تعذر التحقق') in text
     keys = _keys(update.message.reply_html.await_args.kwargs['reply_markup'])
     assert {'/admin','/mytrades','/log'} <= keys and '/channels' not in keys
     assert track.await_count == int(result is not None)

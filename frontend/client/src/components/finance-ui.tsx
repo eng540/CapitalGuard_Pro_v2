@@ -2,6 +2,8 @@ import { cn } from "@/lib/utils";
 import { CheckCircle2, Clock3, ShieldAlert, Sparkles, CircleAlert, LoaderCircle } from "lucide-react";
 import React, { type ReactNode } from "react";
 
+export { qualifiedDisplayRef } from "@/lib/qualified-display-ref";
+
 export function KpiCard({ label, value, change, icon, tone = "cyan" }: { label: string; value: ReactNode; change?: string; icon: ReactNode; tone?: "cyan" | "violet" | "emerald" | "amber" }) {
   const tones = {
     cyan: "from-cyan-400/20 to-cyan-400/0 text-cyan-300 border-cyan-400/15",
@@ -42,7 +44,7 @@ const statusViews: Record<CoreStatusKey, { label: string; icon: ReactNode; class
   LOW_SAMPLE: { label: "عينة محدودة", icon: <ShieldAlert className="h-3.5 w-3.5" />, className: "bg-amber-400/10 text-amber-200 ring-amber-400/20" },
   LIVE: { label: "حي", icon: <Sparkles className="h-3.5 w-3.5" />, className: "bg-cyan-400/10 text-cyan-200 ring-cyan-400/20" },
   CANONICAL: { label: "معتمد", icon: <CheckCircle2 className="h-3.5 w-3.5" />, className: "bg-emerald-400/10 text-emerald-300 ring-emerald-400/20" },
-  REPLAYED: { label: "اكتمل Replay", icon: <CheckCircle2 className="h-3.5 w-3.5" />, className: "bg-emerald-400/10 text-emerald-300 ring-emerald-400/20" },
+  REPLAYED: { label: "اكتملت المحاكاة التاريخية", icon: <CheckCircle2 className="h-3.5 w-3.5" />, className: "bg-emerald-400/10 text-emerald-300 ring-emerald-400/20" },
   CORE_LIVE: { label: "قراءة حية من Core", icon: <Sparkles className="h-3.5 w-3.5" />, className: "bg-cyan-400/10 text-cyan-200 ring-cyan-400/20" },
   CORE_STALE: { label: "آخر قراءة ناجحة", icon: <Clock3 className="h-3.5 w-3.5" />, className: "bg-amber-400/10 text-amber-200 ring-amber-400/20" },
   UNKNOWN: { label: "حالة غير معرّفة في الواجهة", icon: <Clock3 className="h-3.5 w-3.5" />, className: "bg-white/5 text-muted-foreground ring-white/10" },
@@ -53,7 +55,7 @@ export function StatusPill({ value, label, showTechnicalTitle = true }: { value:
   const aliases: Record<string, CoreStatusKey> = { VERIFIED: "VERIFIED", LOW_SAMPLE: "LOW_SAMPLE", LIVE: "LIVE", CANONICAL: "CANONICAL", REPLAYED: "REPLAYED", CONSISTENT: "SUCCESS", CLOSED: "CLOSED", ACTIVE: "ACTIVATED", STALE: "REVIEW_REQUIRED", REVIEW: "REVIEW_REQUIRED", OWNER_REVIEW_REQUIRED: "REVIEW_REQUIRED" };
   const key = (aliases[normalized] ?? normalized) as CoreStatusKey;
   const state = statusViews[key] ?? statusViews.UNKNOWN;
-  return <span title={showTechnicalTitle && statusViews[key] ? value : undefined} className={cn("inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium ring-1", state.className)}>{state.icon}{label ?? state.label}</span>;
+  return <span title={label ?? state.label} className={cn("inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium ring-1", state.className)}>{state.icon}{label ?? state.label}</span>;
 }
 
 export function PreviewNotice({ isLive = false }: { isLive?: boolean }) {

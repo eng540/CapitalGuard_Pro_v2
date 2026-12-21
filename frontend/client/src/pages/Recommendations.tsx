@@ -13,6 +13,7 @@ import { CoreReadStamp } from "@/components/TodayBoard";
 import { analystClosedScope, closedResultMissing, personalClosedScope } from "@shared/closed-results";
 import DashboardLayout from "@/components/DashboardLayout";
 import { SectionTitle, StatusPill } from "@/components/finance-ui";
+import { qualifiedDisplayRef } from "@/lib/qualified-display-ref";
 import { trpc } from "@/lib/trpc";
 import { traderStatusLabel } from "@/lib/trader-status-copy";
 import { BellRing, CircleGauge, X } from "lucide-react";
@@ -242,9 +243,9 @@ function RecommendationsWorkspace({ accountId }: { accountId: number | undefined
   const statusCounts = rows.reduce<Record<string, number>>((counts, row) => ({ ...counts, [row.status]: (counts[row.status] ?? 0) + 1 }), {});
   const needle = searchText.trim().toUpperCase();
   const visibleRows = rows.filter(row => (statusFilter === "ALL" || row.status === statusFilter) &&
-    (!needle || [row.asset, row.public_ref, row.display_ref].some(value => value.toUpperCase().includes(needle))));
-  if (sort === "asset") visibleRows.sort((a, b) => a.asset.localeCompare(b.asset) || a.public_ref.localeCompare(b.public_ref));
-  if (sort === "status") visibleRows.sort((a, b) => a.status.localeCompare(b.status) || a.public_ref.localeCompare(b.public_ref));
+    (!needle || [row.asset, row.public_ref, row.display_ref].some(value => typeof value === "string" && value.toUpperCase().includes(needle))));
+  if (sort === "asset") visibleRows.sort((a, b) => a.asset.localeCompare(b.asset) || (a.public_ref ?? "").localeCompare(b.public_ref ?? ""));
+  if (sort === "status") visibleRows.sort((a, b) => a.status.localeCompare(b.status) || (a.public_ref ?? "").localeCompare(b.public_ref ?? ""));
 
   return <DashboardLayout><main dir="rtl" className="mx-auto max-w-[1380px]">
     <div id="recommendations" className="mb-8 flex flex-col justify-between gap-4 lg:flex-row lg:items-end"><div><p className="mb-2 text-xs font-semibold uppercase tracking-[.2em] text-cyan-300">متابعة المراكز</p><h1 className="text-3xl font-semibold">التوصيات المتتبعة</h1><p className="mt-2 text-sm text-muted-foreground">راجع الحالة ومستويات القرار. اختر «فتح التحليل» للاطّلاع على الرسم والأحداث والحجم المتبقي وإدارة السجل.</p></div><div className="flex gap-3 text-xs text-muted-foreground"><span className="inline-flex items-center gap-1"><BellRing className="h-4 w-4 text-cyan-300" />تنبيهات مرئية آمنة</span><span className="inline-flex items-center gap-1"><CircleGauge className="h-4 w-4 text-violet-300" />لا تنفيذ تلقائي</span></div></div>
@@ -264,7 +265,7 @@ function RecommendationsWorkspace({ accountId }: { accountId: number | undefined
       const source = sourceDisplay(row);
       const market = row.market === "Spot" ? "السوق الفوري" : row.market === "Futures" ? "العقود الآجلة" : "السوق غير متاح";
       const targets = recordedChartPlan({ ...row, timeline: [] }).levels.filter(level => level.kind === "target");
-      return <article key={row.public_ref} className="min-w-0 rounded-3xl border border-white/8 bg-card/70 p-4 sm:p-5">
+      return <article key={row.public_ref ?? `row-${row.id}`} className="min-w-0 rounded-3xl border border-white/8 bg-card/70 p-4 sm:p-5">
         <div className="flex flex-wrap items-start justify-between gap-2"><h2 className="min-w-0 break-all text-2xl font-semibold"><bdi>{row.asset}</bdi></h2><StatusPill value={row.status} label={traderStatusLabel(row.status)} showTechnicalTitle={false}/></div>
         <p className={side === "LONG" ? "mt-2 text-sm text-emerald-300" : side === "SHORT" ? "mt-2 text-sm text-rose-300" : "mt-2 text-sm text-muted-foreground"}>{direction} · {source.label}</p>
         <p className="mt-1 text-xs text-muted-foreground">{market}</p>
@@ -277,7 +278,7 @@ function RecommendationsWorkspace({ accountId }: { accountId: number | undefined
               <span className="text-slate-300">الحصة: {level.share_pct === null ? "غير متاحة" : <bdi dir="ltr" className="break-all">{level.share_pct}%</bdi>}</span>
             </li>)}</ol> : null}
         </section>
-        <button type="button" onClick={() => selectRecommendation(row.public_ref)} className="mt-3 min-h-11 rounded-xl border border-cyan-300/35 bg-cyan-300/10 px-4 text-sm font-semibold text-cyan-100 transition hover:bg-cyan-300/20 focus-visible:outline-2 focus-visible:outline-cyan-300">فتح التحليل</button>
+        {qualifiedDisplayRef(row.public_ref) ? <button type="button" onClick={() => selectRecommendation(qualifiedDisplayRef(row.public_ref)!)} className="mt-3 min-h-11 rounded-xl border border-cyan-300/35 bg-cyan-300/10 px-4 text-sm font-semibold text-cyan-100 transition hover:bg-cyan-300/20 focus-visible:outline-2 focus-visible:outline-cyan-300">فتح التحليل</button> : <p className="mt-3 text-xs text-muted-foreground">المرجع: غير متاح · فتح التحليل غير متاح دون مرجع مؤهل.</p>}
       </article>;
     })}</div> : null}
     {selectedRef ? detailSheet(selectedRef) : null}
@@ -308,7 +309,7 @@ function RecommendationsWorkspace({ accountId }: { accountId: number | undefined
     }
     const item = detail.item;
     const matchingReview = review?.record.public_ref === ref ? review : null;
-    const changed = matchingReview !== null && !reviewMatches(item, matchingReview);
+    const changed = matchingReview !== null && !reviewMatches({...item, public_ref: ref}, matchingReview);
     const timeline = Array.isArray(item.timeline) ? item.timeline.filter(event => typeof event?.event_type === "string" && event.event_type.trim().length > 0) : null;
     const chart = item.chart && Array.isArray(item.chart.levels) && Array.isArray(item.chart.events) ? item.chart : null;
     return <TradeDetailSheet key={ref} reference={ref} onClose={onClose}>
@@ -317,16 +318,16 @@ function RecommendationsWorkspace({ accountId }: { accountId: number | undefined
         <div className="flex flex-wrap gap-2"><button type="button" disabled={detailQuery.isFetching || managementPending} onClick={() => { void detailQuery.refetch({ cancelRefetch: false }); }} className="min-h-10 rounded-lg border border-white/15 px-3 text-cyan-100 hover:bg-cyan-300/10 disabled:opacity-60">تحديث السجل</button>
           <button type="button" onClick={() => { managementHeading.current?.focus({preventScroll:true}); managementHeading.current?.scrollIntoView?.({block:"start"}); }} className="min-h-10 rounded-lg border border-cyan-300/30 px-3 text-cyan-100 hover:bg-cyan-300/10">انتقل إلى إدارة التوصية</button></div>
       </div>
-      <RecommendationChart key={item.public_ref} asset={item.asset} market={item.market}
+      <RecommendationChart key={ref} asset={item.asset} market={item.market}
         plan={chart ?? recordedChartPlan({ ...item, timeline: timeline ?? [] })} allowMarket={chart !== null}
         trade={{ stateLabel: traderStatusLabel(item.status), remainingLabel: tradeRemainingLabel(item),
           protectionLabel: protectionLabel(item.protection), source: sourceDisplay(item), timeline, recordedResult: item.recorded_result }} />
-      <TradeManagement item={item} stateLabel={traderStatusLabel(item.status)} readTime={formatReadTime(detail.as_of)} pending={managementPending}
+      <TradeManagement item={{...item, public_ref: ref}} stateLabel={traderStatusLabel(item.status)} readTime={formatReadTime(detail.as_of)} pending={managementPending}
         refreshing={detailQuery.isFetching} review={matchingReview} reviewStateLabel={matchingReview ? traderStatusLabel(matchingReview.record.status) : ""}
         headingRef={managementHeading} notice={matchingNotice?.kind === "input" || !recordedPanel ? matchingNotice : null} receipt={recordedPanel} held={managementHeld} changed={changed} partialPercent={partialClosePercent} entry={pendingEntryValue}
         setPartialPercent={value => { setPartialClosePercent(value); if (matchingReview?.action === "partial") setReview(null); }}
         setEntry={value => { setPendingEntryValue(value); if (matchingReview?.action === "entry") setReview(null); }}
-        onRequest={action => requestManagement(action, item, formatReadTime(detail.as_of))} onConfirm={() => confirmManagement(item)} onBack={() => setReview(null)}/>
+        onRequest={action => requestManagement(action, {...item, public_ref: ref}, formatReadTime(detail.as_of))} onConfirm={() => confirmManagement({...item, public_ref: ref})} onBack={() => setReview(null)}/>
     </TradeDetailSheet>;
   }
 }
@@ -346,7 +347,7 @@ function FilterButton({ active, onClick, children }: { active: boolean; onClick:
 function Cell({ label, value }: { label: string; value: string }) { return <div className="rounded-xl bg-white/[.04] p-3"><p className="text-[10px] text-muted-foreground">{label}</p><p className="mt-1 break-all text-sm font-medium tabular-nums"><bdi>{value}</bdi></p></div>; }
 
 function sourceDisplay(row: Pick<CoreTraderRecommendation, "source_type" | "source">) {
-  const ref = typeof row.source?.public_ref === "string" ? row.source.public_ref.trim() : "";
+  const ref = qualifiedDisplayRef(row.source?.public_ref) ?? "";
   switch (row.source_type) {
     case "TRACKED_RECOMMENDATION": return { label: "توصية متتبعة", ref };
     case "DIRECT_INPUT":

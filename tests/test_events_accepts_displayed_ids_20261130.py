@@ -63,7 +63,7 @@ async def test_every_displayed_form_resolves_to_the_events(registry, monkeypatch
     s = registry()
     rec, user = _analyst(s, 8101)
     out = await _run(c, monkeypatch, s, user, fmt.format(id=rec.id))
-    assert "CREATED_PENDING" in out, out
+    assert "سجل أحداث التوصية" in out and "CREATED_PENDING" not in out, out
 
 
 @pytest.mark.parametrize("bad", ["R-000014", "T-000013", "REC-NOPE", "R-abc", "../etc", "R-0000130", "١٢٣٤٥٦٧٨٩٠١", "999999999"])
@@ -100,7 +100,8 @@ async def test_trader_trade_reference_resolves(registry, monkeypatch):
     s.add(UserTradeEvent(user_trade_id=t.id, event_type="ACTIVATED", event_data={}))
     s.commit()
     for ref in ("T-000004", "USR-9/T-000004", "TRD-TEST8105"):
-        assert "ACTIVATED" in await _run(c, monkeypatch, s, owner, ref), ref
+        out = await _run(c, monkeypatch, s, owner, ref)
+        assert "سجل أحداث الصفقة" in out and "ACTIVATED" not in out, ref
     assert "لم أجد" in await _run(c, monkeypatch, s, owner, "R-000004")
 
 
@@ -120,7 +121,8 @@ async def test_arabic_indic_digits_resolve_and_unicode_digits_never_crash(regist
     s = registry()
     rec, user = _analyst(s, 8108)
     arabic = str(rec.id).translate({ord(str(i)): "٠١٢٣٤٥٦٧٨٩"[i] for i in range(10)})
-    assert "CREATED_PENDING" in await _run(c, monkeypatch, s, user, arabic)
+    out = await _run(c, monkeypatch, s, user, arabic)
+    assert "سجل أحداث التوصية" in out and "CREATED_PENDING" not in out
     assert "لم أجد" in await _run(c, monkeypatch, s, user, "²³")      # superscript digits: isdigit() true, int() fails
     assert "لم أجد" in await _run(c, monkeypatch, s, user, "R-٠٠٠٠١٤")
 
@@ -148,7 +150,7 @@ async def test_basis_flags_only_in_the_owning_analysts_private_chat(registry, mo
     assert "دليل العائد الأصيل غير كافٍ" in own and "صفر أو غير صالح" in own
     assert "synthetic-private-revision" not in own
     group = await _run(c, monkeypatch, s, owner, ref, chat_type="group")
-    assert "CREATED_PENDING" in group and "تشخيص أساس النتيجة" not in group
+    assert "سجل أحداث التوصية" in group and "CREATED_PENDING" not in group and "تشخيص أساس النتيجة" not in group
     denied = await _run(c, monkeypatch, s, other, ref)
     assert "لم أجد" in denied and "تشخيص أساس النتيجة" not in denied
 

@@ -97,7 +97,7 @@ def test_live_closed_card_uses_the_core_model_for_bot_and_channel():
                           events=[SimpleNamespace(event_type="ACTIVATED", event_data={}),
                                   SimpleNamespace(event_type="SL_HIT", event_data={"price": "105"})])
     text = _build_status_dashboard(rec)
-    assert "TRADE CLOSED" in text and "عائد سعري · مخارج موزونة الحجم" in text and "أُغلق المتبقي بالوقف" in text
+    assert "أُغلقت" in text and "عائد سعري · مخارج موزونة الحجم" in text and "أُغلق المتبقي بالوقف" in text
 
 
 def test_model_carries_privacy_default_private():
@@ -134,7 +134,7 @@ def test_closed_card_without_result_says_unavailable_never_zero():
     from capitalguard.interfaces.telegram import ui_texts as ui
     rec = _closed_rec(pnl_percentage=None, pnl_basis=None, exit_price=None)
     card = asyncio.run(ui.build_trade_card_text(rec, "DemoBot", raise_on_error=True))
-    assert "⚪" in card and "0.00%" not in card.split("TRADE CLOSED")[1].split("Exit:")[0]
+    assert "⚪" in card and "0.00%" not in card.split("أُغلقت")[1].split("سعر الخروج:")[0]
 
 
 def test_summary_lines_render_contract_denominator_exclusions_and_assumption():
@@ -312,7 +312,7 @@ def test_legacy_repository_row_keeps_stored_basis_and_usertrade_close_price_deri
                       activated_at=T, events=[])
     trade.live_price = None
     out = _dashboard(trade)
-    assert "💚 +10.00%" in out and "سجل قديم بآخر خروج" in out and "Exit: <code>110" in out
+    assert "💚 +10.00%" in out and "سجل قديم بآخر خروج" in out and "سعر الخروج: <code>110" in out
 
 
 def test_targets_claim_requires_the_records_own_final_target_hit():
@@ -373,7 +373,7 @@ def test_actual_repository_usertrade_entity_keeps_its_stored_weighted_result():
     entity = RecommendationRepository._to_entity_from_user_trade(trade)  # the actual read model
     out = _dashboard(entity)
     assert "💚 +8.50%" in out and "مخارج موزونة الحجم" in out  # stored weighted, never derived 10.00%
-    assert "Exit: <code>110" in out
+    assert "سعر الخروج: <code>110" in out
 
 
 def test_produced_close_reason_inventory_matches_renderer_knowledge():

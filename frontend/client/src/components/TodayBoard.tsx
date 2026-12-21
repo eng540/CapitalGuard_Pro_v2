@@ -2,6 +2,7 @@ import React from "react";
 import { Link } from "wouter";
 import { ArrowUpLeft, Bell, ClipboardList, Layers3 } from "lucide-react";
 import { StatusPill } from "@/components/finance-ui";
+import { qualifiedDisplayRef } from "@/lib/qualified-display-ref";
 import { recordedShare, recordedUtcTimestamp } from "@/lib/recommendation-chart-values";
 import { traderStatusLabel } from "@/lib/trader-status-copy";
 import { localizedUserTradeEventLabel } from "@/lib/user-trade-event-copy";
@@ -26,8 +27,7 @@ function Note({ children }: {children: React.ReactNode}) {
 
 const activeStates = new Set(["ACTIVATED", "PENDING_ACTIVATION", "WATCHLIST"]);
 function publicRefValid(value: unknown): value is string {
-  if (typeof value !== "string" || !value.length || value.length > 80 || value.trim() !== value || /[\u0000-\u001f]/.test(value)) return false;
-  try { encodeURIComponent(value); return true; } catch { return false; }
+  return qualifiedDisplayRef(value) !== null && (value as string).length <= 80;
 }
 function tradeHref(ref: string) { return `/recommendations?ref=${encodeURIComponent(ref)}`; }
 const eventValid = (event: {event_type: string} | null | undefined) => typeof event?.event_type === "string" && Boolean(event.event_type.trim());
@@ -38,7 +38,7 @@ function recentPersonalEvents(items: CoreTraderRecommendation[]) {
 }
 
 export function TodayTracked({ items, asOf, refreshing, readNote }: {items: CoreTraderRecommendation[] | undefined; asOf: unknown; refreshing: boolean; readNote: string | null}) {
-  const safe = (items ?? []).filter(row => row && publicRefValid(row.public_ref) && typeof row.asset === "string" && row.asset.trim());
+  const safe = (items ?? []).filter(row => row && typeof row.asset === "string" && row.asset.trim());
   const attention = safe.filter(item => activeStates.has(item.status)).slice(0,3);
   const events = recentPersonalEvents(safe);
   const hasInvalidRecords = items !== undefined && safe.length !== items.length;
@@ -53,13 +53,18 @@ export function TodayTracked({ items, asOf, refreshing, readNote }: {items: Core
           const latest = Array.isArray(item.timeline) ? item.timeline[0] : undefined;
           const share = item.status === "ACTIVATED" && recordedUtcTimestamp(asOf) !== null ? recordedShare(item.open_size_percent) : null;
           const remaining = item.status !== "ACTIVATED" ? "لا مركز مفتوح" : share === null ? unavailable : `${share}%`;
-          return <li key={item.public_ref}><Link href={tradeHref(item.public_ref)} className={`block min-w-0 space-y-1 rounded-xl border border-white/12 bg-slate-950/45 px-3 py-2.5 hover:border-cyan-300/40 ${focus}`}>
+          const ref = publicRefValid(item.public_ref) ? item.public_ref : null;
+          const cardBody = <>
             <div className="flex flex-wrap items-center justify-between gap-2"><span className="font-semibold"><bdi>{item.asset}</bdi></span><StatusPill value={item.status} label={traderStatusLabel(item.status)} showTechnicalTitle={false}/></div>
             <p className={muted}>المتبقي من الحجم الأصلي: <bdi className="font-semibold text-slate-100">{remaining}</bdi></p>
             <p className={muted}>آخر حدث مسجّل: {latest && eventValid(latest) ? localizedUserTradeEventLabel(latest.event_type) : unavailable}
               {latest && eventValid(latest) ? <> · <bdi dir="ltr" className="inline-block whitespace-nowrap">{recordedUtcTimestamp(latest.event_timestamp) ?? "وقت غير متاح"}</bdi></> : null}</p>
-            <span className="inline-flex items-center gap-1 text-xs text-cyan-200">التفاصيل والإدارة <ArrowUpLeft className="size-3" aria-hidden="true"/></span>
-          </Link></li>;
+            {ref ? <span className="inline-flex items-center gap-1 text-xs text-cyan-200">التفاصيل والإدارة <ArrowUpLeft className="size-3" aria-hidden="true"/></span>
+              : <span className="block text-xs text-slate-300">المرجع: غير متاح</span>}
+          </>;
+          return <li key={ref ?? `row-${item.id}`}>{ref
+            ? <Link href={tradeHref(ref)} className={`block min-w-0 space-y-1 rounded-xl border border-white/12 bg-slate-950/45 px-3 py-2.5 hover:border-cyan-300/40 ${focus}`}>{cardBody}</Link>
+            : <div className="block min-w-0 space-y-1 rounded-xl border border-white/12 bg-slate-950/45 px-3 py-2.5">{cardBody}</div>}</li>;
         })}
       </ul> : <Note>{hasInvalidRecords ? "غير متاح: تعذر عرض السجلات من هذه القراءة." : refreshing ? "لم تُظهر آخر قراءة ناجحة سجلات مفعّلة أو معلقة في هذا النطاق." : "لا توجد سجلات مفعّلة أو معلقة في القراءة الحالية."}</Note>}
     </section>
@@ -68,10 +73,12 @@ export function TodayTracked({ items, asOf, refreshing, readNote }: {items: Core
       <div className="mt-1"><CoreReadStamp source="أحداث السجل الشخصي" time={asOf} refreshing={refreshing}/></div>
       <p className="mt-1 text-xs text-slate-300">من أحدث السجلات التي أعادها Core، وحتى ثمانية أحداث لكل سجل. وقت الحدث غير وقت القراءة.</p>
       {readNote ? <Note>{readNote}</Note> : events.length ? <ol className="mt-3 space-y-2">
-        {events.map(({event,item,index}) => <li key={`${item.public_ref}-${index}`} className="min-w-0 rounded-lg bg-slate-950/45 px-2.5 py-2">
+        {events.map(({event,item,index}) => <li key={`${item.public_ref ?? `row-${item.id}`}-${index}`} className="min-w-0 rounded-lg bg-slate-950/45 px-2.5 py-2">
           <p className="text-xs font-medium text-slate-100">{localizedUserTradeEventLabel(event.event_type)} · <bdi>{item.asset}</bdi></p>
           <div className="mt-1 flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 text-[11px] text-slate-300">
-            <Link className={`max-w-full break-all text-cyan-200 underline underline-offset-2 ${focus}`} href={tradeHref(item.public_ref)}><bdi>{item.display_ref || item.public_ref}</bdi></Link>
+            {publicRefValid(item.public_ref)
+              ? <Link className={`max-w-full break-all text-cyan-200 underline underline-offset-2 ${focus}`} href={tradeHref(item.public_ref)}><bdi>{qualifiedDisplayRef(item.display_ref) ?? item.public_ref}</bdi></Link>
+              : <span>المرجع: غير متاح</span>}
             <bdi dir="ltr" className="inline-block whitespace-nowrap">{recordedUtcTimestamp(event.event_timestamp) ?? "وقت غير متاح"}</bdi>
           </div>
         </li>)}

@@ -23,13 +23,13 @@ def _texts(kb):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("basis,expected,absent", [
-    ("LEGACY_LAST_EXIT", "PnL (old, last exit):", None),
-    ("EXITS_INCOMPLETE", "PnL (partial data):", None),
-    ("WEIGHTED_EXITS", "PnL: +10.00%", "PnL (old"),
+    ("LEGACY_LAST_EXIT", "العائد (سجل قديم بآخر خروج):", None),
+    ("EXITS_INCOMPLETE", "العائد (بيانات جزئية):", None),
+    ("WEIGHTED_EXITS", "العائد: +10.00%", "سجل قديم"),
 ])
 async def test_basis_label(basis, expected, absent):
     kb = await build_open_recs_keyboard([_item(basis)], 1, _Price(), "history")
     t = _texts(kb)
     assert expected in t
     if absent:
-        assert absent not in t and "partial data" not in t
+        assert absent not in t and "بيانات جزئية" not in t

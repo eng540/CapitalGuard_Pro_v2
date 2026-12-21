@@ -146,7 +146,7 @@ def test_fresh_prompt_exactly_one_write(env, reply, recent):
     env.prompt(5, recent_activity=recent)
     env.dispatch("note", reply=reply)
     assert env.writes == 1
-    assert "✅ Done" in env.replies
+    assert "✅ تم" in env.replies
 
 
 @pytest.mark.parametrize("recent", [False, True])

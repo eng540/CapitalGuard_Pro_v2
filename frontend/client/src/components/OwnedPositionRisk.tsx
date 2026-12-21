@@ -4,7 +4,7 @@ import { RiskField, RiskPlanResult, useRiskPlan } from "@/components/RiskPlan";
 import { Button } from "@/components/ui/button";
 import React, {useEffect, useRef, useState} from "react";
 
-export type RiskPosition = {id:number;asset:string;side:"long"|"short";market:"Spot"|"Futures";entry:number;stop:number};
+export type RiskPosition = {id:number;public_ref?:string|null;display_ref?:string|null;asset:string;side:"long"|"short";market:"Spot"|"Futures";entry:number;stop:number};
 type Draft = {capital:string;risk:string;entry:string;leverage:string};
 type Control = {draft:string;revision:number};
 const assumptions = {capital:"",risk:"",entry:"",leverage:""};

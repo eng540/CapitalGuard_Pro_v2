@@ -305,7 +305,7 @@ async def test_f44_shadow_failure_tells_the_analyst_once_per_recommendation(db_s
     assert _status(db_session, d).last_error == "SHADOW_NOT_ACTIVATED" and _status(db_session, d2).last_error == "SHADOW_NOT_ACTIVATED"
     assert n.send_private_text.await_count == 1  # two channels, one notice
     chat_id, text = n.send_private_text.await_args.args[:2]
-    assert chat_id == 424242 and f"#{rec.id}" in text and "not published" in text
+    assert chat_id == 424242 and f"#{rec.id}" not in text and "لم يكتمل النشر" in text and "المرجع غير متاح" in text
     n.post_to_channel.assert_not_called()
 
 
@@ -349,7 +349,7 @@ async def test_f44_dedupe_is_per_recommendation_an_earlier_failure_of_another_re
     await svc._deliver_one(dB.id, repo._to_entity(recB))
     assert _status(db_session, dB).last_error == "SHADOW_NOT_ACTIVATED"
     assert n.send_private_text.await_count == 2
-    assert f"#{recB.id}" in n.send_private_text.await_args.args[1]
+    assert f"#{recB.id}" not in n.send_private_text.await_args.args[1] and "لم يكتمل النشر" in n.send_private_text.await_args.args[1]
 
 
 @pytest.mark.asyncio

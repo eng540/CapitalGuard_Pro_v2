@@ -157,7 +157,7 @@ async def test_tp_hit_final_both_notices_after_commit(registry, monkeypatch):
     # duplicates. A swapped order, a third notice or a send before the commit
     # all fail this. (A trailing COMMIT is the scope's own exit commit.)
     sends = [e.split("|", 1)[1] for e in events if str(e).startswith("SEND|")]
-    assert sends == ["🎯 TP2 Hit", "🏆 Final Target Hit"], events
+    assert sends == ["🎯 تحقق الهدف 2 TP2", "🏆 تحقق الهدف الأخير"], events
     _assert_commit_before_any_send(events, min_sends=2)
 
 

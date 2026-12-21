@@ -27,14 +27,18 @@ def _card(rec, bot="Bot"):
 
 
 def _assert_clean(text, min_escaped=1):
-    assert "SIGNAL ERROR" not in text, text  # the builder reached the full card, not its error fallback
+    assert "تعذّر عرض البطاقة" not in text, text  # the builder reached the full card, not its error fallback
     assert P not in text and "<i>ev" not in text
     assert text.count(E) >= min_escaped, text
 
 
 def test_card_notes_and_identity_are_escaped_and_notes_cut_after_escaping():
+    # A markup-bearing reference is not qualified at all: it is replaced by
+    # «المرجع غير متاح», never rendered (escaped or otherwise).
     rec = _rec(notes=P, display_ref=P, public_ref=P)
-    _assert_clean(_card(rec), 3)  # notes, display_ref, public_ref
+    text = _card(rec)
+    _assert_clean(text, 1)  # notes only
+    assert "المرجع غير متاح" in text
 
 
 def test_long_notes_are_cut_before_escaping_so_no_entity_is_split():
@@ -45,20 +49,26 @@ def test_long_notes_are_cut_before_escaping_so_no_entity_is_split():
 
 
 def test_tracked_signal_source_labels_are_escaped():
+    # Unqualified source identity/codes are omitted/replaced, never rendered.
     rec = _rec(source_type="TRACKED_RECOMMENDATION", source_public_ref=P, source_analyst_code=P, channel_code=P)
-    _assert_clean(_card(rec), 3)
+    text = _card(rec)
+    _assert_clean(text, 0)
+    assert "التوصية المصدر" in text and "المرجع غير متاح" in text and E not in text
 
 
 def test_header_symbol_side_and_links_are_escaped():
     rec = _rec(asset=types.SimpleNamespace(value=P), side=types.SimpleNamespace(value=P))
-    _assert_clean(_card(rec), 2)
+    _assert_clean(_card(rec), 1)  # symbol escaped; unknown side is named unavailable, not echoed
     text = _card(_rec(), bot="x'><script>")
     assert "<script>" not in text and "x&#x27;&gt;&lt;script&gt;" in text
 
 
 def test_timeline_mode_is_escaped():
+    # A mode with no approved Arabic label is omitted, never echoed raw/escaped.
     ev = types.SimpleNamespace(event_type="PARTIAL", event_timestamp=datetime(2026, 1, 1, 10, 0), event_data={"mode": P})
-    _assert_clean(_card(_rec(events=[ev])), 1)
+    text = _card(_rec(events=[ev]))
+    _assert_clean(text, 0)
+    assert "إغلاق جزئي" in text and E not in text
 
 
 def test_review_text_asset_and_side_are_escaped():

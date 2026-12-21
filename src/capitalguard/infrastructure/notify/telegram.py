@@ -17,7 +17,7 @@ from capitalguard.domain.entities import Recommendation, RecommendationStatus
 from capitalguard.domain.ports import TelegramReplyOriginalNotFound
 from capitalguard.interfaces.telegram.ui_texts import build_trade_card_text
 from capitalguard.application.services.plan_source_access import carries_plan
-from capitalguard.interfaces.telegram.keyboards import has_channel_analysis, public_channel_keyboard
+from capitalguard.interfaces.telegram.keyboards import public_channel_keyboard
 from capitalguard.infrastructure.market.market_venue import SPOT, canonical_market
 
 log = logging.getLogger(__name__)
@@ -159,10 +159,9 @@ class TelegramNotifier:
 
     async def render_trade_card(self, rec, username, *, is_initial_publish=False, raise_on_error=False,
                                 channel_refresh=False, channel_decision=False):
-        if channel_decision:
-            return await build_trade_card_text(rec, username, is_initial_publish, raise_on_error, channel_decision=True)
         quote = self.observed_trade_card_quote(rec, channel_refresh=channel_refresh)
-        return await build_trade_card_text(rec, username, is_initial_publish, raise_on_error, observed_quote=quote)
+        return await build_trade_card_text(rec, username, is_initial_publish, raise_on_error,
+                                           observed_quote=quote, channel_decision=channel_decision)
 
     async def post_to_channel(self, channel_id: Union[int, str], rec: Recommendation, 
                             keyboard: Optional[InlineKeyboardMarkup] = None, *, plan_delivery_id: int | None = None) -> Optional[Tuple[int, int]]:
@@ -170,9 +169,11 @@ class TelegramNotifier:
             if type(plan_delivery_id) is not int or plan_delivery_id <= 0:
                 return None
             keyboard = public_channel_keyboard(rec.id, self.bot_username, plan_delivery_id=plan_delivery_id)
-        # ✅ CRITICAL FIX: Added 'await' here
+        # A channel post always uses the Arabic decision template.  Whether an
+        # analysis link is bound changes the buttons only, never the language
+        # or the identity shown.
         text = await self.render_trade_card(rec, self.bot_username, is_initial_publish=True, raise_on_error=True,
-                                            channel_decision=has_channel_analysis(keyboard))
+                                            channel_decision=True)
         
         if keyboard is None:
             keyboard = public_channel_keyboard(rec.id, self.bot_username)
@@ -190,8 +191,10 @@ class TelegramNotifier:
         keyboard = public_channel_keyboard(rec.id, uname, plan_delivery_id=plan_delivery_id if is_plan else None,
                                            scalar_delivery_id=scalar_delivery_id if not is_plan else None,
                                            analysis_only=rec.status == RecommendationStatus.CLOSED)
+        # Same rule on update: an unbound legacy post keeps the Arabic
+        # decision template instead of falling back to the general card.
         text = await self.render_trade_card(rec, uname, is_initial_publish=False, raise_on_error=True,
-                                            channel_decision=has_channel_analysis(keyboard))
+                                            channel_decision=True)
         return await self._edit_text(channel_id, message_id, text, keyboard)
 
     async def post_notification_reply(self, chat_id: int, message_id: int, text: str, *, require_reply: bool = False,

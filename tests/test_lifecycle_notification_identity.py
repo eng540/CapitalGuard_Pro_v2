@@ -73,6 +73,6 @@ async def test_private_trade_event_contains_trade_source_and_mode(db_session):
     )
 
     text = service._notify_user_trade_update.await_args.args[1]
-    assert "UserTrade:" in text
-    assert "Trader Log" in text
-    assert "MANUAL" in text
+    assert "مرجع الصفقة:" in text and "UserTrade" not in text
+    assert "سجل المتداول" in text and "Trader Log" not in text
+    assert "الوضع:" in text and "MANUAL" not in text

@@ -67,14 +67,13 @@ from capitalguard.infrastructure.observability.swallow import log_swallowed as _
 log = logging.getLogger(__name__)
 
 async def _render_observed_card(context, rec, *, channel_refresh=False, channel_decision=False):
-    if channel_decision:
-        return await build_trade_card_text(rec, context.bot.username, raise_on_error=True, channel_decision=True)
     notifier = getattr(context, 'bot_data', {}).get('services', {}).get('notifier')
     if isinstance(notifier, TelegramNotifier):
-        if channel_refresh:
-            return await notifier.render_trade_card(rec, context.bot.username, channel_refresh=True)
-        return await notifier.render_trade_card(rec, context.bot.username)
-    return await build_trade_card_text(rec, context.bot.username)
+        return await notifier.render_trade_card(
+            rec, context.bot.username, channel_refresh=channel_refresh,
+            channel_decision=channel_decision, raise_on_error=channel_decision)
+    return await build_trade_card_text(
+        rec, context.bot.username, raise_on_error=channel_decision, channel_decision=channel_decision)
 
 
 class _MessageEditOutcome(Enum):
@@ -121,11 +120,11 @@ async def safe_edit_message(
 
 
 _LIST_HEADER_TITLES = {
-    "activated": "🚀 All active items",
-    "watchlist": "👁️ All watchlist items",
-    "history": "📜 Closed History",
-    "direct": "📝 My Trader Logs",
-    "tracked": "📡 Tracked Analyst Signals",
+    "activated": "🚀 كل العناصر المفعّلة",
+    "watchlist": "👁️ كل عناصر المتابعة",
+    "history": "📜 السجل المغلق",
+    "direct": "📝 سجل صفقاتي",
+    "tracked": "📡 التوصيات المتابَعة",
 }
 
 
@@ -240,8 +239,10 @@ def _user_error_text(exc: BaseException) -> str:
 
 
 def _list_header(list_type: str) -> str:
-    """HTML header for a list view. An unknown list_type (callback data) is escaped, never raw HTML."""
-    title = _LIST_HEADER_TITLES.get(list_type) or html.escape(str(list_type).title(), quote=True)
+    """Arabic HTML header for a list view; an unknown list_type is never echoed raw."""
+    # An unknown list type is callback data, not display text: name it
+    # generically in Arabic instead of echoing the raw value.
+    title = _LIST_HEADER_TITLES.get(list_type) or "القائمة"
     return f"📋 <b>{title}</b>"
 
 
@@ -261,7 +262,7 @@ class PortfolioController:
         
         # ✅ FIX: Check for private chat only (from v200)
         if update.effective_chat.type != "private":
-            await update.effective_message.reply_text("⚠️ Please use /open in private chat.", quote=True)
+            await update.effective_message.reply_text("⚠️ استخدم /open في محادثة خاصة.", quote=True)
             return
             
         user_id = str(db_user.id)
@@ -309,7 +310,7 @@ class PortfolioController:
             await core_cache.set(cache_key, data, ttl=30)
         except Exception as e:
             _log_swallowed(log, "management_handlers:hub", e, level=logging.ERROR)
-            await update.effective_message.reply_text("⚠️ Error loading portfolio.")
+            await update.effective_message.reply_text("⚠️ تعذّر تحميل المحفظة.")
 
     @staticmethod
     async def handle_list_navigation(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, callback: TypedCallback):
@@ -319,7 +320,7 @@ class PortfolioController:
             trade = get_service(context, "trade_service", TradeService)
             summary = trade.get_watched_channels_summary(db_session, db_user.id)
             kb = build_channels_list_keyboard(summary, page, "channels")
-            await safe_edit_message(context.bot, update.callback_query.message.chat_id, update.callback_query.message.message_id, "📡 *Channels*", kb, ParseMode.MARKDOWN)
+            await safe_edit_message(context.bot, update.callback_query.message.chat_id, update.callback_query.message.message_id, "📡 <b>القنوات</b>", kb)
             return
         if list_type == "analyst":
             trade = get_service(context, "trade_service", TradeService)
@@ -328,9 +329,9 @@ class PortfolioController:
             hist = trade.get_analyst_history_for_user(db_session, uid)
             ac = sum(1 for i in active if getattr(i, 'unified_status', '') == "ACTIVE")
             pc = sum(1 for i in active if getattr(i, 'unified_status', '') == "WATCHLIST")
-            txt = f"📈 <b>Analyst Panel</b>\nActive: {ac} | Pending: {pc} | History: {len(hist)}"
+            txt = f"📈 <b>لوحة المحلل</b>\nالمفعّلة: {ac} | بانتظار التفعيل: {pc} | السجل: {len(hist)}"
             ns = CallbackNamespace.MGMT
-            kb = InlineKeyboardMarkup([[InlineKeyboardButton(f"🚀 Active ({ac})", callback_data=CallbackBuilder.create(ns, "show_list", "activated", 1))],[InlineKeyboardButton(f"🟡 Pending ({pc})", callback_data=CallbackBuilder.create(ns, "show_list", "watchlist", 1))],[InlineKeyboardButton(f"📜 History ({len(hist)})", callback_data=CallbackBuilder.create(ns, "show_list", "history", 1))],[InlineKeyboardButton("🏠 Hub", callback_data=CallbackBuilder.create(ns, "hub"))]])
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton(f"🚀 المفعّلة ({ac})", callback_data=CallbackBuilder.create(ns, "show_list", "activated", 1))],[InlineKeyboardButton(f"🟡 بانتظار التفعيل ({pc})", callback_data=CallbackBuilder.create(ns, "show_list", "watchlist", 1))],[InlineKeyboardButton(f"📜 السجل ({len(hist)})", callback_data=CallbackBuilder.create(ns, "show_list", "history", 1))],[InlineKeyboardButton("🏠 الرئيسية", callback_data=CallbackBuilder.create(ns, "hub"))]])
             await safe_edit_message(context.bot, update.callback_query.message.chat_id, update.callback_query.message.message_id, txt, kb)
             return
         trade = get_service(context, "trade_service", TradeService)
@@ -423,7 +424,7 @@ class PortfolioController:
         else:
             pos = trade.get_position_details_for_user(db_session, str(db_user.telegram_user_id), p_type, p_id)
         if not pos:
-            await update.callback_query.answer("⚠️ Not found.")
+            await update.callback_query.answer("⚠️ لم يتم العثور على العنصر.")
             return
         text = await _render_observed_card(context, pos)
         status = getattr(pos, "unified_status", "CLOSED")
@@ -431,7 +432,7 @@ class PortfolioController:
         kb = None
         if (status in ["ACTIVE", "WATCHLIST"] and getattr(pos, 'native_order_kind', None) != 'PLAN'):
             kb = build_user_trade_control_keyboard(p_id, getattr(pos, "orm_status_value", None), getattr(pos, "market_assumed", None) is True) if is_trade else analyst_control_panel_keyboard(pos)
-        back = [InlineKeyboardButton("⬅️ Back", callback_data=CallbackBuilder.create(CallbackNamespace.MGMT, "show_list", source, page))]
+        back = [InlineKeyboardButton("⬅️ رجوع", callback_data=CallbackBuilder.create(CallbackNamespace.MGMT, "show_list", source, page))]
         if kb:
             new_kb = list(kb.inline_keyboard)
             new_kb.append(back)
@@ -445,7 +446,7 @@ class PortfolioController:
         trade_service = get_service(context, "trade_service", TradeService)
         pos = trade_service.get_position_details_for_user(db_session, str(db_user.telegram_user_id), "rec", rec_id)
         if not pos:
-            await update.callback_query.answer("⚠️ Not found.")
+            await update.callback_query.answer("⚠️ لم يتم العثور على العنصر.")
             return
         text = await _render_observed_card(context, pos)
         
@@ -461,7 +462,7 @@ class PortfolioController:
         # ✅ FIX: Properly convert to list for appending
         kb_rows = list(kb_rows) if isinstance(kb_rows, tuple) else kb_rows
         
-        back = [InlineKeyboardButton("⬅️ Back", callback_data=CallbackBuilder.create(CallbackNamespace.POSITION, CallbackAction.SHOW, 'rec', rec_id))]
+        back = [InlineKeyboardButton("⬅️ رجوع", callback_data=CallbackBuilder.create(CallbackNamespace.POSITION, CallbackAction.SHOW, 'rec', rec_id))]
         kb_rows.append(back)
         await safe_edit_message(context.bot, update.callback_query.message.chat_id, update.callback_query.message.message_id, text, InlineKeyboardMarkup(kb_rows))
 
@@ -509,7 +510,7 @@ class PortfolioController:
         lifecycle = get_service(context, "lifecycle_service", LifecycleService)
         uid = str(db_user.telegram_user_id)
         try:
-            reply = "✅ Done"
+            reply = "✅ تم"
             if action in [ManagementAction.EDIT_SL.value, ManagementAction.SET_FIXED.value, ManagementAction.SET_TRAILING.value, ManagementAction.CLOSE_MANUAL.value, ManagementAction.EDIT_ENTRY.value]:
                 trailing_unit = None
                 if action == ManagementAction.SET_TRAILING.value and text_val.endswith("%"):
@@ -520,7 +521,7 @@ class PortfolioController:
                 else:
                     val = parse_number(text_val)
                 if not val or val <= 0: 
-                    await update.message.reply_text("❌ Invalid number.")
+                    await update.message.reply_text("❌ رقم غير صالح.")
                     return
                 if action == ManagementAction.EDIT_SL.value: await lifecycle.update_sl_for_user_async(rec_id, uid, val, db_session)
                 elif action == ManagementAction.SET_FIXED.value: await lifecycle.set_exit_strategy_async(rec_id, uid, "FIXED", price=val, active=True, session=db_session)
@@ -641,14 +642,14 @@ class PortfolioController:
         # 1. Private Chat (Analyst/Trader Management)
         if update.effective_chat.type == "private":
             if not db_user or not db_user.is_active:
-                await query.answer("🚫 Access Denied: Account not active.", show_alert=True)
+                await query.answer("🚫 لا يمكن الوصول: الحساب غير مفعّل.", show_alert=True)
                 return
                 
             await PortfolioController.show_position(
                 update, context, db_session, db_user, 
                 TypedCallback("pos", "sh", ["rec", str(rec_id)])
             )
-            await query.answer("Refreshed (Panel View)")
+            await query.answer("تم تحديث العرض")
             return
 
         # 2. Public Channel (View-Only Refresh)
@@ -658,7 +659,7 @@ class PortfolioController:
             # Get Recommendation (Read-Only)
             rec_orm = lifecycle.repo.get(db_session, rec_id)
             if not rec_orm:
-                await query.answer("⚠️ Signal Not Found")
+                await query.answer("⚠️ لم يتم العثور على التوصية")
                 return
             
             grant = None
@@ -669,12 +670,12 @@ class PortfolioController:
                 if (getattr(chat, 'type', None) != 'channel' or not db_user or not db_user.is_active
                         or type(actor_id) is not int or actor_id != db_user.telegram_user_id
                         or getattr(message, 'chat_id', None) != chat.id):
-                    await query.answer("⚠️ Signal Not Found")
+                    await query.answer("⚠️ لم يتم العثور على التوصية")
                     return
                 grant = await authorize_plan_source(db_session, context.bot, actor_telegram_id=actor_id,
                                                     message_scope=(rec_id, chat.id, message.message_id))
                 if grant is None:
-                    await query.answer("⚠️ Signal Not Found")
+                    await query.answer("⚠️ لم يتم العثور على التوصية")
                     return
             rec_entity = lifecycle.repo._to_entity(rec_orm)
 
@@ -689,10 +690,12 @@ class PortfolioController:
                 kb = public_channel_keyboard(rec_id, context.bot.username, scalar_delivery_id=delivery_id,
                                              analysis_only=bool(delivery_id) and getattr(rec_entity, 'status', None) == 'CLOSED')
 
-            decision = has_channel_analysis(kb)
-            text = await _render_observed_card(context, rec_entity, channel_refresh=True, channel_decision=decision)
+            # The Arabic decision template is used with or without a bound
+            # analysis link; the link changes the buttons/answer only.
+            has_analysis = has_channel_analysis(kb)
+            text = await _render_observed_card(context, rec_entity, channel_refresh=True, channel_decision=True)
             outcome = await _edit_message_outcome(context.bot, query.message.chat_id, query.message.message_id, text, kb)
-            if decision:
+            if has_analysis:
                 message = {
                     _MessageEditOutcome.EDITED: "تم تحديث بطاقة التوصية. افتح التحليل للاطّلاع على التفاصيل.",
                     _MessageEditOutcome.UNCHANGED: "البطاقة محدثة بالفعل. لم يطرأ تغيير.",
@@ -703,14 +706,14 @@ class PortfolioController:
             status = getattr(rec_entity, "status", None)
             closed = getattr(status, "value", status) == "CLOSED"
             if outcome in {_MessageEditOutcome.MISSING, _MessageEditOutcome.FAILED}:
-                await query.answer("⚠️ Update Failed")
+                await query.answer("⚠️ تعذّر تحديث البطاقة")
             elif outcome is _MessageEditOutcome.UNCHANGED:
                 if has_price or closed:
                     await query.answer("البطاقة محدثة بالفعل. لم يطرأ تغيير.")
                 else:
                     await query.answer("لم تتغير البطاقة. سعر المنصة الموثّق غير متاح الآن.")
             elif has_price:
-                await query.answer("✅ Prices Updated")
+                await query.answer("✅ تم تحديث الأسعار")
             elif closed:
                 await query.answer("✅ تم تحديث البطاقة")
             else:
@@ -718,7 +721,7 @@ class PortfolioController:
             
         except Exception as e:
             _log_swallowed(log, "management_handlers:public_refresh", e, level=logging.ERROR)
-            await query.answer("⚠️ Update Failed")
+            await query.answer("⚠️ تعذّر تحديث البطاقة")
 
 ORPHAN_CREATION_NOTICE = "⚠️ هذه المعاينة لم تعد صالحة. أرسل /newrec للبدء من جديد."
 
@@ -930,10 +933,10 @@ async def pending_command_entry(update: Update, context: ContextTypes.DEFAULT_TY
     notifier = get_service(context, "notifier", TelegramNotifier)
     found, sent = await send_pending_list(notifier, db_session, db_user)
     if update.message and found == 0:
-        await update.message.reply_text("✅ You have no pending recommendations.")
+        await update.message.reply_text("✅ لا توصيات بانتظار التفعيل لديك.")
     elif update.message and sent == 0:
         # Recs exist but every send failed (e.g. blocked chat): say so instead of staying silent.
-        await update.message.reply_text("⚠️ Could not deliver your pending list right now — please try again in a moment.")
+        await update.message.reply_text("⚠️ تعذّر إيصال قائمة التوصيات المعلّقة الآن — حاول بعد قليل.")
 
 async def resolve_pending_reminder_callback(
     action: str, rec_id: int, db_user, db_session, lifecycle: LifecycleService,
@@ -945,7 +948,7 @@ async def resolve_pending_reminder_callback(
     result. "continue" changes nothing; the notice repeats next interval.
     """
     if action == "continue":
-        return "👁 Monitoring continues. The notice repeats while the recommendation stays pending."
+        return "👁 تستمر المراقبة. يتكرر التنبيه ما دامت التوصية بانتظار التفعيل."
     from capitalguard.infrastructure.db.models import RecommendationStatusEnum
 
     # This notice can outlive the record's pending state. Refresh under the same
@@ -962,7 +965,7 @@ async def resolve_pending_reminder_callback(
     await lifecycle.close_recommendation_async(
         rec_id, str(db_user.telegram_user_id), Decimal("0"), db_session, reason="MANUAL_CLOSE"
     )
-    return f"🚫 Recommendation #{rec_id} cancelled before activation. No entry or result was recorded."
+    return "🚫 أُلغيت التوصية قبل التفعيل. لم يُسجَّل دخول ولا نتيجة."
 
 
 @uow_transaction
@@ -983,7 +986,7 @@ async def on_pending_reminder_callback(update: Update, context: ContextTypes.DEF
     except ValueError as e:
         # e.g. the recommendation activated since the notice; cancelling needs a real exit price
         # and belongs in the control panel.
-        await query.answer(f"Cannot cancel here: {e}", show_alert=True)
+        await query.answer("تعذّر الإلغاء من هنا.", show_alert=True)
         return
     await query.answer(outcome)
     try:
@@ -996,12 +999,9 @@ async def on_pending_reminder_callback(update: Update, context: ContextTypes.DEF
             for btn in row:
                 parts = (getattr(btn, "callback_data", "") or "").split(":")
                 if len(parts) == 3 and parts[0] == "pending_reminder" and parts[2].isdigit() and int(parts[2]) != rec_id:
-                    remaining.append(int(parts[2]))
-        marker = "🚫" if action == "cancel" else "👁"
+                    remaining.append((int(parts[2]), (getattr(btn, "text", "") or "").split(" ", 2)[-1] if len((getattr(btn, "text", "") or "").split(" ", 2)) > 2 else "العنصر"))
         lines = (getattr(query.message, "text", "") or "").split("\n")
-        new_lines = [f"{marker} {line}" if line.startswith(f"#{rec_id} ") else line for line in lines]
-        if not any(line.startswith(f"{marker} #{rec_id} ") for line in new_lines):
-            new_lines.append(f"{marker} #{rec_id}: {outcome}")
+        new_lines = lines + [outcome]
         await query.edit_message_text(
             "\n".join(new_lines),
             reply_markup=pending_reminder_keyboard(remaining) if remaining else None,
@@ -1020,7 +1020,7 @@ async def resolve_tracked_reminder_callback(
     tracking with no entry and no market result: a personal pending row through the existing cancel path,
     a WATCH item through the one terminal writer (CANCELLED). Nothing ever ends on its own."""
     if action == "continue":
-        return "👁 Monitoring continues. The notice repeats while the item stays open."
+        return "👁 تستمر المراقبة. يتكرر التنبيه ما دام العنصر مفتوحاً."
     from capitalguard.infrastructure.db.models import UserTrade as _UT, UserTradeStatusEnum as _UTS
     row = db_session.get(_UT, trade_id)
     if row is None or row.user_id != db_user.id:
@@ -1029,11 +1029,11 @@ async def resolve_tracked_reminder_callback(
         if row.status not in (_UTS.WATCHLIST, _UTS.PENDING_ACTIVATION):
             raise ValueError("the item is no longer pending")
         await lifecycle.cancel_pending_user_trade_async(str(db_user.telegram_user_id), trade_id, db_session)
-        return "🚫 Cancelled — no entry, no result."
+        return "🚫 أُلغي — بلا دخول وبلا نتيجة."
     if row.status != _UTS.WATCHLIST:
         raise ValueError("the item already ended")
     await lifecycle.process_watch_terminal_event(trade_id, "CANCELLED")
-    return "🚫 Tracking ended — no market result."
+    return "🚫 انتهت المتابعة — بلا نتيجة سوق."
 
 
 @uow_transaction
@@ -1056,7 +1056,7 @@ async def on_tracked_reminder_callback(update: Update, context: ContextTypes.DEF
         await query.answer(str(e), show_alert=True)
         return
     except ValueError as e:
-        await query.answer(f"Cannot cancel here: {e}", show_alert=True)
+        await query.answer("تعذّر الإلغاء من هنا.", show_alert=True)
         return
     await query.answer(outcome)
     try:
@@ -1067,12 +1067,9 @@ async def on_tracked_reminder_callback(update: Update, context: ContextTypes.DEF
             for btn in kb_row:
                 parts = (getattr(btn, "callback_data", "") or "").split(":")
                 if len(parts) == 3 and parts[0] == "tracked_reminder" and parts[2].isdigit() and int(parts[2]) != trade_id:
-                    remaining.append(int(parts[2]))
-        marker = "🚫" if action == "cancel" else "👁"
+                    remaining.append((int(parts[2]), (getattr(btn, "text", "") or "").split(" ", 2)[-1] if len((getattr(btn, "text", "") or "").split(" ", 2)) > 2 else "العنصر"))
         lines = (getattr(query.message, "text", "") or "").split("\n")
-        new_lines = [f"{marker} {line}" if line.startswith(f"#{trade_id} ") else line for line in lines]
-        if not any(line.startswith(f"{marker} #{trade_id} ") for line in new_lines):
-            new_lines.append(f"{marker} #{trade_id}: {outcome}")
+        new_lines = lines + [outcome]
         await query.edit_message_text(
             "\n".join(new_lines),
             reply_markup=tracked_reminder_keyboard(remaining) if remaining else None,

@@ -102,6 +102,7 @@ def test_import_callback_moves_dry_run_to_owner_review_and_removes_buttons(db_se
     assert batch.status == "REVIEW_REQUIRED"
     assert batch.metadata_json["preview_decision"]["action"] == "IMPORT_HISTORICAL"
     assert query.message.markup_removed is True
-    assert "Owner Review" in query.message.replies[0]
+    assert "بانتظار مراجعة المالك" in query.message.replies[0]
+    assert "REVIEW_REQUIRED" not in query.message.replies[0]
     assert db_session.query(Recommendation).count() == 0
     assert db_session.query(UserTrade).count() == 0

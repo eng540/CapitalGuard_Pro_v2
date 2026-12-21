@@ -184,7 +184,12 @@ async def test_start_track_deeplink_escapes_service_labels(monkeypatch):
     await _unwrap(c.start_cmd)(types.SimpleNamespace(message=msg, effective_message=msg, effective_chat=types.SimpleNamespace(id=5, type="private"), effective_user=types.SimpleNamespace(id=5, first_name="x", username="u")),
                                types.SimpleNamespace(args=["track_7"], user_data={}, bot=types.SimpleNamespace()), db_session=None)
     _assert_escaped(msg.sent)
-    assert "\n".join(msg.sent).count(E) >= 5
+    text = "\n".join(msg.sent)
+    # Unqualified service labels/refs/status are never echoed: Arabic fallbacks
+    # replace them, and only the asset is shown (HTML-escaped exactly once).
+    assert text.count(E) == 1
+    assert "بدأت المتابعة" in text and "إشارة محلل" in text and "القناة غير متاحة" in text
+    assert text.count("المرجع غير متاح") == 2 and "الحالة غير متاحة" in text
 
 
 @pytest.mark.asyncio
@@ -214,7 +219,10 @@ async def test_start_track_deeplink_error_text_is_escaped(monkeypatch):
     msg = _Msg()
     await _unwrap(c.start_cmd)(types.SimpleNamespace(message=msg, effective_message=msg, effective_chat=types.SimpleNamespace(id=5, type="private"), effective_user=types.SimpleNamespace(id=5, first_name="x", username="u")),
                                types.SimpleNamespace(args=["track_7"], user_data={}, bot=types.SimpleNamespace()), db_session=None)
-    _assert_escaped(msg.sent)
+    # A non-Arabic service error is never echoed (escaped or not): the fixed
+    # Arabic refusal replaces it, with a single warning sign.
+    assert msg.sent == ["⚠️ تعذر التحقق من المنشور المصدر. افتح رابط المتابعة من المنشور الأصلي أو حدّث بطاقته."], msg.sent
+    assert P not in msg.sent[0] and E not in msg.sent[0]
 
 
 def _events_update_ctx(events=None, exc=None):
@@ -238,7 +246,11 @@ async def test_events_cmd_escapes_type_mode_timestamp(monkeypatch):
     await _unwrap(c.events_cmd)(upd, ctx, db_session=None,
                                 db_user=types.SimpleNamespace(user_type=c.UserType.ANALYST, telegram_user_id=1, id=1))
     _assert_escaped(msg.sent)
-    assert "\n".join(msg.sent).count(E) == 3
+    text = "\n".join(msg.sent)
+    # Type and mode are presented through Arabic labels (unknown -> generic),
+    # never echoed; only the timestamp is shown, HTML-escaped exactly once.
+    assert text.count(E) == 1
+    assert "سجل أحداث التوصية" in text and "حدث مسجّل" in text and "وضع غير متاح" in text
 
 
 @pytest.mark.asyncio
@@ -268,11 +280,13 @@ async def test_events_cmd_long_list_is_cut_on_whole_lines_with_marker_within_utf
     ev = [{"type": "EVENT_%03d" % i, "timestamp": "2026-11-29T10:00:00", "data": {"mode": "AUTO"}} for i in range(300)]
     sent = await _run_events(monkeypatch, ev)
     out = sent[0]
-    assert _u16(out) <= 4096 and out.endswith("(truncated)")
+    assert _u16(out) <= 4096 and out.endswith("(القائمة مقتطعة)")
     body = out.split("\n")[1:-1]
     assert body and all(l.endswith("2026-11-29T10:00:00") for l in body)  # only complete lines
     assert out.count("<b>") == out.count("</b>")
-    assert "EVENT_000" in out and "EVENT_299" not in out
+    assert out.startswith("<b>📜 سجل أحداث التوصية")
+    assert "حدث مسجّل" in out and "تلقائي" in out and "EVENT_" not in out
+    assert 0 < len(body) < 300
 
 
 @pytest.mark.asyncio
@@ -280,27 +294,29 @@ async def test_events_cmd_many_non_bmp_emoji_stay_within_utf16_bound(monkeypatch
     ev = [{"type": "😀" * 20, "timestamp": "2026-11-29T10:00:00", "data": {"mode": "😀" * 10}} for _ in range(300)]
     out = (await _run_events(monkeypatch, ev))[0]
     assert _u16(out) <= 4096 and len(out) < _u16(out)  # code points are fewer than UTF-16 units here
-    assert out.endswith("(truncated)")
+    assert out.endswith("(القائمة مقتطعة)")
+    assert "😀" not in out  # unknown type/mode are labelled in Arabic, never echoed
 
 
 @pytest.mark.asyncio
 async def test_events_cmd_entities_and_oversize_first_line_stay_whole_and_non_empty(monkeypatch):
-    ev = [{"type": "&" * 5000, "timestamp": "t", "data": {}}, {"type": "OK", "timestamp": "t", "data": {}}]
+    ev = [{"type": "OK", "timestamp": "&" * 5000, "data": {}}, {"type": "OK", "timestamp": "t", "data": {}}]
     out = (await _run_events(monkeypatch, ev))[0]
-    assert out and "Events" in out and _u16(out) <= 4096 and out.endswith("(truncated)")
-    ev2 = [{"type": "&" * 700, "timestamp": "t", "data": {}} for _ in range(10)]
+    assert out and "سجل أحداث التوصية" in out and _u16(out) <= 4096 and out.endswith("(القائمة مقتطعة)")
+    assert "· نظامي · t" in out and "&" not in out  # oversize line omitted whole, short line kept
+    ev2 = [{"type": "OK", "timestamp": "&" * 700, "data": {}} for _ in range(10)]
     out2 = (await _run_events(monkeypatch, ev2))[0]
     import re
-    assert not re.search(r"&(?!amp;)", out2) and _u16(out2) <= 4096
+    assert not re.search(r"&(?!amp;)", out2) and _u16(out2) <= 4096 and out2.endswith("(القائمة مقتطعة)")
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("huge", ["A" * 9000, "\u4e2d" * 5000, "\U0001F600" * 3000, "&" * 3000, "<" * 3000])
 async def test_events_cmd_single_huge_event_is_omitted_whole_never_oversize(monkeypatch, huge):
-    ev = [{"type": huge, "timestamp": "t", "data": {}}, {"type": "SMALL", "timestamp": "t", "data": {}}]
+    ev = [{"type": "OK", "timestamp": huge, "data": {}}, {"type": "OK", "timestamp": "t", "data": {}}]
     out = (await _run_events(monkeypatch, ev))[0]
     assert _u16(out) <= 4000
-    assert out.startswith("<b>") and "SMALL" in out and out.endswith("(truncated)")
+    assert out.startswith("<b>📜 سجل أحداث التوصية") and "· نظامي · t" in out and out.endswith("(القائمة مقتطعة)")
     assert huge[:20] not in out and "<<" not in out
     import re
     assert not re.search(r"&(?!amp;|lt;|gt;|quot;|#)", out)
@@ -341,23 +357,23 @@ async def test_events_cmd_unexpected_error_logs_type_only(monkeypatch):
 async def test_events_cmd_exact_budget_boundary(monkeypatch, extra):
     """Freeze the 4000 budget and marker reservation: a line landing exactly on the budget is kept (output
     is exactly 4000 units with the marker), one unit more is omitted."""
-    title_len = _u16("<b>📜 Recommendation #1 Events</b>")
-    marker_len = _u16("\n… (truncated)")
+    title_len = _u16("<b>📜 سجل أحداث التوصية · المرجع غير متاح</b>")
+    marker_len = _u16("\n… (القائمة مقتطعة)")
     budget = 4000 - marker_len
 
     def line_len(n):
-        return _u16(f"• <b>{'A' * n}</b> · SYSTEM · t")
+        return _u16(f"• <b>حدث مسجّل</b> · نظامي · {'A' * n}")
 
     n = 1
     while title_len + 1 + line_len(n) < budget + extra:
         n += 1
     assert title_len + 1 + line_len(n) == budget + extra
-    ev = [{"type": "A" * n, "timestamp": "t", "data": {}}, {"type": "B", "timestamp": "t", "data": {}}]
+    ev = [{"type": "OK", "timestamp": "A" * n, "data": {}}, {"type": "OK", "timestamp": "t", "data": {}}]
     out = (await _run_events(monkeypatch, ev))[0]
     if extra == 0:
-        assert _u16(out) == 4000 and "A" * n in out and "B</b>" not in out and out.endswith("(truncated)")
+        assert _u16(out) == 4000 and "A" * n in out and "· نظامي · t" not in out and out.endswith("(القائمة مقتطعة)")
     else:
-        assert "A" * n not in out and "B</b>" in out and _u16(out) < 4000
+        assert "A" * n not in out and "· نظامي · t" in out and _u16(out) < 4000 and out.endswith("(القائمة مقتطعة)")
 
 
 @pytest.fixture(autouse=True)

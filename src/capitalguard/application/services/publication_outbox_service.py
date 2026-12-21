@@ -17,6 +17,7 @@ from capitalguard.infrastructure.db.models import (
     RecommendationChannelRef,
     RecommendationEvent,
 )
+from capitalguard.application.display_presentation import display_ref_or_unavailable
 from capitalguard.application.services.identity_service import IdentityService
 from capitalguard.domain.entry_plan import reviewed_plan_terms
 from capitalguard.domain.native_spot_paper import is_native_spot_paper_revision
@@ -362,28 +363,38 @@ class PublicationOutboxService:
         return report
 
     async def _notify_analyst_card_build_failed(
-        self, recommendation_id: int, channel_id: int, operation: str, text: Optional[str] = None
+        self, recommendation_id: int, channel_id: int, operation: str, text: Optional[str] = None,
+        *, reason_ar: Optional[str] = None,
     ) -> None:
         """Best effort private notice to the analyst (Recommendation.analyst_id -> User.telegram_user_id).
-        A notice failure is logged and never changes the FAILED delivery record. `text` overrides the default
-        card-build wording (F-44: shadow recommendation that never activated)."""
+        A notice failure is logged and never changes the FAILED delivery record. `reason_ar` replaces the
+        default card-build reason (F-44: shadow recommendation that never activated).  The visible text is
+        Arabic with a qualified reference or «المرجع غير متاح»; internal ids and the raw operation stay in
+        transport/logs only."""
         try:
             from capitalguard.infrastructure.db.models import User
 
             with session_scope() as session:
-                chat_id = (
-                    session.query(User.telegram_user_id)
+                row = (
+                    session.query(User.telegram_user_id, User.analyst_code,
+                                  Recommendation.public_ref, Recommendation.analyst_sequence)
                     .join(Recommendation, Recommendation.analyst_id == User.id)
                     .filter(Recommendation.id == recommendation_id)
-                    .scalar()
+                    .first()
                 )
+            chat_id = row[0] if row else None
             if chat_id is None:
                 logger.error("PublicationOutbox card build failure: no analyst chat recommendation_id=%s", recommendation_id)
                 return
             if text is None:
+                scoped = (IdentityService.display_ref(row[1], 'R', row[3])
+                          if row[1] and row[3] is not None else None)
+                identity = display_ref_or_unavailable(scoped, row[2])
+                operation_ar = {'CREATE': 'النشر', 'UPDATE': 'تحديث البطاقة'}.get(operation, 'التسليم')
+                reason = reason_ar or 'تعذّر بناء بطاقة التوصية'
                 text = (
-                    f"⚠️ Publication failed: the card for recommendation #{recommendation_id} could not be built, "
-                    f"so nothing was posted to channel {channel_id} ({operation}). The delivery is marked FAILED."
+                    f"⚠️ لم يكتمل {operation_ar} إلى القناة المقصودة: {reason}، "
+                    f"فلم يُنشر شيء. المرجع: {identity}. سُجّلت المحاولة فاشلة."
                 )
             fn = self.notifier.send_private_text
             if inspect.iscoroutinefunction(fn):
@@ -482,10 +493,9 @@ class PublicationOutboxService:
                     if notify_shadow:
                         await self._notify_analyst_card_build_failed(
                             *notify_shadow,
-                            text=(
-                                f"⚠️ Recommendation #{notify_shadow[0]} was not published: it never finished activating "
-                                f"(an internal step was interrupted), so nothing was posted ({notify_shadow[2]}). "
-                                "It is not being monitored either. Please create it again."
+                            reason_ar=(
+                                "لم يكتمل تفعيل التوصية لأن خطوة داخلية توقفت، "
+                                "وهي غير مراقَبة أيضاً؛ أنشئها من جديد"
                             ),
                         )
                     return {"bucket": "skipped", "item": {"channel_id": delivery.telegram_channel_id, "reason": "Recommendation not activated"}}
@@ -623,6 +633,9 @@ class PublicationOutboxService:
 
                     bound = resolve_scalar_source(session, rec_id=recommendation_id, channel_id=channel_id, message_id=target_message_id)
                     scalar_delivery_id = bound.delivery_id if bound else None
+            # An unbound scalar UPDATE passes no delivery id: the notifier still
+            # renders the same Arabic channel decision template, with Arabic
+            # buttons and no analysis link.  Binding changes buttons only.
             source_options = {'plan_delivery_id': plan_delivery_id} if is_plan else (
                 {'scalar_delivery_id': scalar_delivery_id} if scalar_delivery_id is not None else {}
             )

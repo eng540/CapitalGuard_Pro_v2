@@ -93,6 +93,8 @@ ALLOWED = {
         "BY_REF: only caller is create_trade_from_recommendation; the WATCH writer never sets source_recommendation_id",
     ("infrastructure/db/repository.py", "RecommendationRepository.get_user_trade_by_id"): "BY_REF: one row by id",
     ("infrastructure/sched/price_streamer.py", "PriceStreamer._load_initial_symbols"): "INDEX: price subscriptions include WATCHLIST on purpose",
+    ("interfaces/api/routers/webapp.py", "get_operations_feed"):
+        "BY_REF: owner-only operations feed resolves public_ref for exact command target ids only; no portfolio population",
 }
 
 

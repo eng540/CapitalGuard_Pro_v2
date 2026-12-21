@@ -13,13 +13,13 @@ from capitalguard.interfaces.telegram.ui_texts import _record_identity
 @pytest.mark.parametrize(
     ("source_type", "expected_badge", "expected_id"),
     [
-        ("DIRECT_INPUT", "Trader Log", "UserTrade #11"),
-        ("TRACKED_RECOMMENDATION", "Tracked Signal", "UserTrade #12"),
-        ("ANALYST_RECOMMENDATION", "Analyst Recommendation", "Recommendation #13"),
+        ("DIRECT_INPUT", "سجل صفقاتي", "المرجع غير متاح"),
+        ("TRACKED_RECOMMENDATION", "توصية متابَعة", "المرجع غير متاح"),
+        ("ANALYST_RECOMMENDATION", "توصية محلل", "المرجع غير متاح"),
     ],
 )
 def test_record_identity_by_source(source_type, expected_badge, expected_id):
-    record = SimpleNamespace(record_id=10 + int(expected_id.split("#")[1]) - 10, source_type=source_type)
+    record = SimpleNamespace(record_id=11, source_type=source_type)
 
     badge, stable_id = _record_identity(record)
 

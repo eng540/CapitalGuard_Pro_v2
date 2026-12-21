@@ -66,14 +66,14 @@ def test_historical_review_rejects_group_admin_chat(admin_id):
     context = SimpleNamespace(args=["1", "approve"])
     raw = hfh.historical_forward_review_cmd.__wrapped__.__wrapped__
     asyncio.run(raw(update, context, MagicMock(), SimpleNamespace(id=1)))
-    assert "restricted to administration" in update.message.reply_text.await_args.args[0]
+    assert update.message.reply_text.await_args.args[0] == "🚫 مراجعة الدفعة التاريخية مقصورة على الإدارة."
 
 
 def test_historical_ingest_rejects_group_admin_chat(admin_id):
     update = _update(chat_id=555000, user_id=555000, chat_type="group")
     raw = hfh.historical_forward_ingest_cmd.__wrapped__.__wrapped__
     asyncio.run(raw(update, SimpleNamespace(args=["1"]), MagicMock(), SimpleNamespace(id=1)))
-    assert "restricted to administration" in update.message.reply_text.await_args.args[0]
+    assert update.message.reply_text.await_args.args[0] == "🚫 إدخال الأدلة مقصور على الإدارة."
 
 
 def test_allowed_admin_only_in_private_chat(admin_id):

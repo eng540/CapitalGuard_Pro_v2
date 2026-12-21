@@ -11,7 +11,7 @@ export default function LiveSignalStatus() {
   const [permission, setPermission] = useState<NotificationPermission | "unsupported">(() => typeof Notification === "undefined" ? "unsupported" : Notification.permission);
   useEffect(() => {
     if (!rows) return;
-    const refs: string[] = rows.map(row => row.public_ref).filter(Boolean);
+    const refs: string[] = rows.map(row => row.public_ref).filter((ref): ref is string => Boolean(ref?.trim()));
     const baseline = known.current;
     // An empty successful read is still a baseline for the next update.
     if (baseline === null) { known.current = new Set(refs); return; }

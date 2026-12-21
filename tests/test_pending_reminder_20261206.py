@@ -52,7 +52,7 @@ def test_due_pending_gets_notice_with_exactly_two_actions(registry):
     sent = asyncio.run(prs.run_pending_reminders(notifier, session=s, now=NOW))
     assert sent == 1
     _, text = notifier.send_private_text.await_args.args[:2]
-    assert f"#{rec.id}" in text and "BTCUSDT" in text
+    assert f"#{rec.id}" not in text and "BTCUSDT" in text
     keyboard = notifier.send_private_text.await_args.kwargs["keyboard"]
     callbacks = {b.callback_data for row in keyboard.inline_keyboard for b in row}
     assert callbacks == {f"pending_reminder:cancel:{rec.id}", f"pending_reminder:continue:{rec.id}"}
@@ -117,7 +117,7 @@ def test_callback_cancel_uses_cancellation_semantics(registry):
     user, rec = _rec(s, 993008)
     outcome = asyncio.run(resolve_pending_reminder_callback(
         "cancel", rec.id, user, s, _lifecycle(RecommendationRepository())))
-    assert "cancelled before activation" in outcome
+    assert "أُلغيت التوصية قبل التفعيل" in outcome and f"#{rec.id}" not in outcome
     s.expire_all()
     row = s.get(Recommendation, rec.id)
     assert row.status == RecommendationStatusEnum.CLOSED and row.exit_price is None
@@ -153,7 +153,7 @@ def test_callback_continue_changes_nothing(registry):
     user, rec = _rec(s, 993011)
     outcome = asyncio.run(resolve_pending_reminder_callback(
         "continue", rec.id, user, s, _lifecycle(RecommendationRepository())))
-    assert "Monitoring continues" in outcome
+    assert "تستمر المراقبة" in outcome
     s.expire_all()
     row = s.get(Recommendation, rec.id)
     assert row.status == RecommendationStatusEnum.PENDING
@@ -172,7 +172,8 @@ def test_one_aggregated_notice_per_analyst_lists_all_pending(registry):
     assert sent == 1
     _, text = notifier.send_private_text.await_args.args[:2]
     for r in (rec_due, rec_due2, rec_fresh):
-        assert f"#{r.id}" in text
+        assert f"#{r.id}" not in text
+    assert sum(1 for line in text.split("\n") if "BTCUSDT" in line) == 3
     callbacks = {b.callback_data for row in notifier.send_private_text.await_args.kwargs["keyboard"].inline_keyboard for b in row}
     assert callbacks == {f"pending_reminder:{a}:{r.id}" for r in (rec_due, rec_due2, rec_fresh) for a in ("cancel", "continue")}
     for r in (rec_due, rec_due2, rec_fresh):
@@ -275,7 +276,7 @@ def test_callback_edit_keeps_keyboard_without_acted_row(registry, monkeypatch):
     query.edit_message_text.assert_awaited_once()
     new_text = query.edit_message_text.await_args.args[0]
     new_kb = query.edit_message_text.await_args.kwargs["reply_markup"]
-    assert f"👁 #{rec1.id} " in new_text and f"#{rec2.id} " in new_text
+    assert "👁 تستمر المراقبة" in new_text
     callbacks = {b.callback_data for row in new_kb.inline_keyboard for b in row}
     assert callbacks == {f"pending_reminder:{a}:{rec2.id}" for a in ("cancel", "continue")}
     # Continue monitoring never touches state.
@@ -301,7 +302,7 @@ def test_callback_edit_last_row_drops_keyboard(registry, monkeypatch):
     )
     asyncio.run(mh.on_pending_reminder_callback(SimpleNamespace(callback_query=query, effective_user=SimpleNamespace(id=993043)), SimpleNamespace()))
     assert query.edit_message_text.await_args.kwargs["reply_markup"] is None
-    assert f"👁 #{rec1.id} " in query.edit_message_text.await_args.args[0]
+    assert "👁 تستمر المراقبة" in query.edit_message_text.await_args.args[0]
 
 
 def test_forbidden_send_is_info_not_error(caplog):
@@ -363,16 +364,16 @@ def test_retry_after_partial_delivery_lists_only_unstamped(registry):
     assert asyncio.run(prs.run_pending_reminders(second, session=s, now=NOW)) == 1
     assert second.send_private_text.await_count == 1
     text = second.send_private_text.await_args.args[1]
-    assert f"#{made[45].id} " in text
-    assert sum(1 for r in made[:45] if f"#{r.id} " in text) == 0
+    assert all(f"#{r.id} " not in text for r in made)
+    assert sum(1 for line in text.split("\n") if "BTCUSDT" in line) == 1
 
 
 def test_notice_line_format_is_pinned_for_callback_marker_binding():
-    """The callback marks an acted line by its '#<id> ' prefix (management_handlers). Pin the
-    producer so a format change cannot silently break the binding."""
+    """Arabic presenter: the line starts with the qualified ref or «المرجع غير متاح»,
+    never the row id; the callback marker binding must match this prefix."""
     rec = SimpleNamespace(id=777, asset="BTCUSDT", side="LONG", entry=D("1"), created_at=NOW)
-    assert prs._rec_line(rec).startswith("#777 ")
-    assert any(line.startswith("#777 ") for line in prs.reminder_text([rec]).split("\n"))
+    assert prs._rec_line(rec).startswith("المرجع غير متاح · ")
+    assert "#777" not in prs.reminder_text([rec])
 
 
 def test_notice_exactly_one_interval_old_is_listed_again(registry):

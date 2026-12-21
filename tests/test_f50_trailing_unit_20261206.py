@@ -108,7 +108,7 @@ async def test_typed_12_percent_reaches_both_trigger_builders_and_the_engine(reg
     import inspect
     fn = inspect.unwrap(mh.PortfolioController.handle_text_input)
     await fn(upd, ctx, s, types.SimpleNamespace(id=1, telegram_user_id=7900))
-    assert "❌ Invalid number." not in sent
+    assert "❌ رقم غير صالح." not in sent
     s.expire_all()
     row = s.get(Recommendation, rec.id)
     assert row.profit_stop_mode == "TRAILING" and row.profit_stop_trailing_value == D("12")

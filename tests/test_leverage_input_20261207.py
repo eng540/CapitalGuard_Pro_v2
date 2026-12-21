@@ -335,7 +335,7 @@ def test_closed_card_shows_labeled_margin_return():
     dashboard = ui_texts._build_status_dashboard(rec)
     assert "على الهامش" in dashboard and "قبل الرسوم والتمويل" in dashboard
     # the canonical price return stays as-is beside it
-    assert "Result:" in dashboard
+    assert "النتيجة:" in dashboard
 
 
 def test_margin_line_matches_margin_view_exactly():

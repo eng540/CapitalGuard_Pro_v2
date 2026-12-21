@@ -596,13 +596,21 @@ def _ingest_cmd_reply(monkeypatch, error):
 
 def test_ingest_command_rejection_reply_has_no_driver_text(monkeypatch):
     replies = _ingest_cmd_reply(monkeypatch, ValueError(f"{DBURL} {SECRET}"))
-    assert replies == [f"⚠️ Evidence ingestion rejected: {hist._REJECTED_FALLBACK}"], replies
+    assert replies == [f"⚠️ رُفض الطلب: {hist._REJECTED_FALLBACK}"], replies
+    joined = "\n".join(replies)
+    assert SECRET not in joined and "SECRETPASS" not in joined and DBURL not in joined
+    assert "Evidence ingestion rejected" not in joined
 
 
 def test_ingest_command_rejection_keeps_a_controlled_message(monkeypatch):
+    # A controlled but non-Arabic domain message is never shown to the user as
+    # English: the handler substitutes the fixed Arabic fallback instead.
     from capitalguard.application.services.historical_evidence_ingestion_service import HistoricalEvidenceIngestionError
     replies = _ingest_cmd_reply(monkeypatch, HistoricalEvidenceIngestionError("Only VALIDATED forwarding batches can ingest evidence"))
-    assert replies == ["⚠️ Evidence ingestion rejected: Only VALIDATED forwarding batches can ingest evidence"], replies
+    assert replies == [f"⚠️ رُفض الطلب: {hist._REJECTED_FALLBACK}"], replies
+    joined = "\n".join(replies)
+    assert "Only VALIDATED" not in joined and "Evidence ingestion rejected" not in joined
+    assert SECRET not in joined and "SECRETPASS" not in joined and DBURL not in joined
 
 
 def test_database_engine_init_log_has_no_database_url_fragment():

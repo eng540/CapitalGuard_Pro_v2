@@ -80,7 +80,7 @@ async def test_batch_status_by_id_does_not_expose_another_users_receipt_count(db
     ctx = SimpleNamespace(user_data={}, args=[str(batch.id)])
     monkeypatch.setattr(handler, "independent_read_session", lambda: nullcontext(db_session), raising=False)
     await _registered_status()(update, ctx)
-    assert update.message.reply_text.await_args.args[0] == "⚠️ Historical batch unavailable in this chat."
+    assert update.message.reply_text.await_args.args[0] == "⚠️ الدفعة التاريخية غير متاحة في هذه المحادثة."
 
 
 def test_mixed_batch_reconciles_duplicate_extraction_failure_and_active_without_partial_r(db_session):
@@ -124,18 +124,18 @@ async def test_registered_status_missing_inactive_and_overlong_id_do_not_enter_w
         original = owner.telegram_user_id
         update.effective_user.id = original + 9000
         await callback(update, SimpleNamespace(args=["809"], user_data={}))
-        assert "existing active account" in update.message.reply_text.await_args.args[0]
+        assert "حساب نشط" in update.message.reply_text.await_args.args[0]
         assert statements == ["SELECT"]
         update.effective_user.id = original
         statements.clear()
         await callback(update, SimpleNamespace(args=["9" * 5000], user_data={}))
-        assert "Usage:" in update.message.reply_text.await_args.args[0]
+        assert "الاستخدام:" in update.message.reply_text.await_args.args[0]
         assert statements == []
         owner.is_active = False
         db_session.flush()
         statements.clear()
         await callback(update, SimpleNamespace(args=["809"], user_data={}))
-        assert "existing active account" in update.message.reply_text.await_args.args[0]
+        assert "حساب نشط" in update.message.reply_text.await_args.args[0]
         assert statements == ["SELECT"]
     finally:
         event.remove(conn, "before_cursor_execute", record)
@@ -186,5 +186,5 @@ async def test_registered_directed_finish_refuses_a_group_even_for_owner(db_sess
                   if isinstance(h, CommandHandler) and "historical_forward_finish" in h.commands)
     monkeypatch.setattr(uow, "SessionScoped", MagicMock(side_effect=AssertionError("group entered writer UoW")))
     await finish.callback(update, ctx)
-    assert update.message.reply_text.await_args.args[0] == "🚫 Historical batch finish is available only in a private chat."
+    assert update.message.reply_text.await_args.args[0] == "🚫 إنهاء الدفعة التاريخية متاح في محادثة خاصة فقط."
     assert ctx.user_data[handler.BATCH_KEY] == batch.id and batch.status == "STAGING"

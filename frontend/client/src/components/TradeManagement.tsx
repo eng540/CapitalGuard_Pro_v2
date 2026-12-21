@@ -4,7 +4,8 @@ import type { TradeCommandAction } from "@shared/trade-command-outcome";
 import type { CoreTraderRecommendation } from "../../../server/core-adapter";
 
 export type TradeAction = TradeCommandAction;
-export type ManagementRecord = Pick<CoreTraderRecommendation, "public_ref" | "status" | "open_size_percent" | "entry" | "stop_loss">;
+// Management acts only on a qualified stored reference (detail matched by that ref).
+export type ManagementRecord = Omit<Pick<CoreTraderRecommendation, "public_ref" | "status" | "open_size_percent" | "entry" | "stop_loss">, "public_ref"> & { public_ref: string };
 export type ManagementReview = {
   action: TradeAction; record: ManagementRecord; readTime: string; key: string; value: number | null;
 };
