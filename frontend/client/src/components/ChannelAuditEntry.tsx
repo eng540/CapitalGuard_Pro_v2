@@ -7,7 +7,7 @@ import { recordedUtcTimestamp } from "@/lib/recommendation-chart-values";
 import { WorkspaceReadState } from "./WorkspaceReadState";
 import { trpc } from "@/lib/trpc";
 import { channelAuditCopy as copy } from "@shared/arabic-user-copy.generated";
-import { channelAuditScopeLimits } from "@shared/channel-audit-limits.generated";
+import { channelAuditScopeLimits, channelAuditSimulationWindows } from "@shared/channel-audit-limits.generated";
 import { PUBLIC_AUDIT_PROFILE_URL } from "@shared/public-audit-link";
 import { ReplayCoverageReading } from "./ReplayCoverageNotice";
 import { ChannelAuditLinkCheck } from "./ChannelAuditLinkCheck";
@@ -221,6 +221,7 @@ function AuditItemRow({ result, item, knownState }: { result: PublicChannelAudit
       <dl className="mt-2 space-y-1">
         <div><dt className="inline">وقت النشر: </dt><dd className="inline"><Stamp value={hasRecordedTime(item.published_at) ? item.published_at : null}/></dd></div>
         {item.classification && <div><dt className="inline">التصنيف: </dt><dd className="inline">{classificationCopy.get(item.classification) ?? "تصنيف غير معروف"}</dd></div>}
+        {item.window_minutes !== undefined && <div><dt className="inline">نافذة محاكاة هذا المنشور: </dt><dd className="inline"><bdi>{item.window_minutes}</bdi> دقيقة{item.window_minutes === channelAuditSimulationWindows.relativeWindowMinutes ? " (16 ساعة و40 دقيقة؛ حد الهدف النسبي، لا 24 ساعة)" : ""}</dd></div>}
         {item.asset && <div><dt className="inline">الأصل: </dt><dd className="inline"><bdi>{item.asset}</bdi></dd></div>}
         {item.side && <div><dt className="inline">الاتجاه: </dt><dd className="inline">{item.side === "LONG" ? "شراء" : "بيع"}</dd></div>}
         {item.risk && <div><dt className="inline">المخاطرة: </dt><dd className="inline">{riskCopy.get(item.risk) ?? "المخاطرة غير متاحة"}</dd></div>}
@@ -363,7 +364,7 @@ export function ChannelAuditResult({ result }: { result: PublicChannelAudit | Fo
         <p>من تاريخ: <Stamp value={result.scope_start} /></p>
         <p>إلى تاريخ: <Stamp value={result.scope_end} /></p>
         <p>وقت قراءة المصدر: <Stamp value={result.observed_at} /></p>
-        <p className="mt-2 text-muted-foreground">أساس العينة: النص المتاح من المعاينة وقت القراءة. نافذة المحاكاة {result.window_hours} ساعة من وقت النشر الظاهر، دون وسائط أو تصحيحات لاحقة.</p>
+        <p className="mt-2 text-muted-foreground">أساس العينة: النص المتاح من المعاينة وقت القراءة. نافذة المحاكاة {result.window_hours} ساعة من وقت النشر الظاهر، وللهدف النسبي المثبت من التعبئة الفعلية {result.relative_window_minutes ?? channelAuditSimulationWindows.relativeWindowMinutes} دقيقة (16 ساعة و40 دقيقة) لا {result.window_hours} ساعة، دون وسائط أو تصحيحات لاحقة.</p>
         {!result.scope_complete && <p className="text-amber-200">لم يثبت اكتمال نطاق القراءة؛ لا حكم على العينة أو القناة.</p>}
       </>}
       {!rejected && result.limit_reached && <p>بلغت القراءة حدّ العينة الأولى؛ قد توجد منشورات عامة أقدم.</p>}
@@ -597,6 +598,8 @@ export function comparableAuditPair(a:PublicChannelAudit,b:PublicChannelAudit) {
     return "حدود عينة أحد الإيصالين غير معروفة؛ لم تُحفظ عند إنشائه، لذلك لا قراءة أداء مشتركة. اقرأ كل عينة مستقلة.";
   }
   if (a.scope_start !== b.scope_start || a.scope_end !== b.scope_end || a.window_hours !== b.window_hours
+      || (a.relative_window_minutes ?? channelAuditSimulationWindows.relativeWindowMinutes)
+        !== (b.relative_window_minutes ?? channelAuditSimulationWindows.relativeWindowMinutes)
       || a.min_sample !== b.min_sample || a.min_coverage_percent !== b.min_coverage_percent
       || a.max_pages !== b.max_pages || a.max_posts !== b.max_posts
       || a.read_budget_seconds !== b.read_budget_seconds) {
@@ -641,7 +644,7 @@ function SavedAuditComparison({ids,scopeKey,onOpenReceipt,onCloseCompare}: Histo
               {([["بداية العينة",audit.scope_start],["نهاية العينة",audit.scope_end],["وقت قراءة المصدر",audit.observed_at]] as const).map(([label,value]) =>
                 <div key={label} className="flex flex-wrap gap-x-2"><dt>{label}:</dt><dd><bdi>{recordedUtcTimestamp(value) ?? "غير متاح"}</bdi></dd></div>)}
             </dl>
-            <p>نافذة المحاكاة من وقت النشر: <bdi>{audit.window_hours}</bdi> ساعة.</p>
+            <p>نافذة المحاكاة من وقت النشر: <bdi>{audit.window_hours}</bdi> ساعة، وللهدف النسبي المثبت من التعبئة الفعلية <bdi>{audit.relative_window_minutes ?? channelAuditSimulationWindows.relativeWindowMinutes}</bdi> دقيقة (16 ساعة و40 دقيقة) لا <bdi>{audit.window_hours}</bdi> ساعة.</p>
             {audit.limit_reached ? <p className="text-amber-200">بلغت القراءة حدّ العينة؛ قد توجد منشورات أقدم.</p> : null}
             <details className="text-xs text-muted-foreground"><summary className="py-1">حدود العينة وشروطها</summary>
               <p>{audit.max_posts !== null && audit.max_pages !== null

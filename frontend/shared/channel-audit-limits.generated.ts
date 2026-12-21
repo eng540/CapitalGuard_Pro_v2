@@ -4,3 +4,7 @@ export const channelAuditScopeLimits = {
   "maxPages": 10,
   "readBudgetSeconds": 45
 } as const;
+export const channelAuditSimulationWindows = {
+  "windowHours": 24,
+  "relativeWindowMinutes": 1000
+} as const;

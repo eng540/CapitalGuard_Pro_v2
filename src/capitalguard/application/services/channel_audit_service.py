@@ -21,7 +21,8 @@ from capitalguard.infrastructure.db.uow import independent_write_session
 from .channel_audit_public_reader import PublicChannelSnapshot, read_public_channel
 from .channel_audit_scope import (
     AuditItemState, MIN_FULL_REPLAYS, MIN_REPLAY_COVERAGE_PERCENT,
-    PUBLIC_PREVIEW_POLICY, PUBLIC_PREVIEW_SOURCE,
+    PUBLIC_PREVIEW_POLICY, PUBLIC_PREVIEW_SOURCE, RELATIVE_SIMULATION_WINDOW_MINUTES,
+    SIMULATION_WINDOW_HOURS,
     SCOPE_LIMITS_CONFIRMED, SCOPE_LIMITS_LEGACY_LINK_ONLY, SCOPE_LIMITS_SOURCES,
     PublicChannelSource, channel_audit_globally_paused, execution_scope_limits, legacy_scope_limits,
     recorded_scope_limits, resolve_confirmed_scope_limits, summarize_audit_sample,
@@ -41,8 +42,8 @@ from .historical_single_truth import make_reader_call, route_text_single_truth, 
 from .historical_web_intake_service import HistoricalWebIntakeService
 
 _LOG = logging.getLogger(__name__)
-_WINDOW = timedelta(hours=24)
-_RELATIVE_WINDOW = timedelta(minutes=1000)  # G6 relative-study bound: 1000 one-minute candles
+_WINDOW = timedelta(hours=SIMULATION_WINDOW_HOURS)
+_RELATIVE_WINDOW = timedelta(minutes=RELATIVE_SIMULATION_WINDOW_MINUTES)
 _COOLDOWN = timedelta(minutes=10)
 _JOB_TIME_BUDGET = timedelta(minutes=20)
 _ACTIVE = frozenset({"QUEUED", "READING", "PROCESSING"})
@@ -333,7 +334,8 @@ def public_audit_status(session, *, actor_id: int, audit_id: int | None = None):
             "observed": meta.get("observed", 0), "observed_at": meta.get("observed_at"),
             "scope_start": meta.get("scope_start"), "scope_end": meta.get("scope_end"),
             "limit_reached": bool(meta.get("limit_reached")), "scope_complete": bool(meta.get("scope_complete")),
-            "window_hours": 24, "min_sample": MIN_FULL_REPLAYS, "min_coverage_percent": MIN_REPLAY_COVERAGE_PERCENT,
+            "window_hours": SIMULATION_WINDOW_HOURS,
+            "relative_window_minutes": RELATIVE_SIMULATION_WINDOW_MINUTES, "min_sample": MIN_FULL_REPLAYS, "min_coverage_percent": MIN_REPLAY_COVERAGE_PERCENT,
             "report": _public_sample_report(items, meta),
             "price_sources": list({(entry["name"], entry["status"], entry["as_of"]): entry
                                    for item in items if (entry := item.get("price_source"))}.values()),
@@ -685,7 +687,7 @@ def _prove_percent_basis(receipt, provider, start):
             from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
             provider = BinanceHistoricalOhlcvProvider(max_pages=2)
         bars, endpoint, coverage = provider.fetch_with_coverage(
-            asset=typed["asset"], market=typed["market"], interval="1m", start=start, end=end, limit=1000)
+            asset=typed["asset"], market=typed["market"], interval="1m", start=start, end=end, limit=RELATIVE_SIMULATION_WINDOW_MINUTES)
     except Exception:
         return None, None
     coverage_label = getattr(getattr(coverage, "status", None), "value", None)
@@ -899,8 +901,12 @@ def _replay_existing_engines(session, *, batch, receipt, record, provider=None):
     start = _utc(signal.decision_timestamp)
     replay = HistoricalMarketReplayService().replay_g6(session, signal_id=signal.id, materialization_id=materialization.id,
         start=start, replay_end=start + (_RELATIVE_WINDOW if relative_basis else _WINDOW),
-        interval="1m", limit=1000 if relative_basis else 1500, provider=replay_provider)
+        interval="1m", limit=RELATIVE_SIMULATION_WINDOW_MINUTES if relative_basis else 1500, provider=replay_provider)
     item = _from_replay(receipt.source_message_id, replay.get("run"))
+    # The row announces the window it actually replayed: a percent-target
+    # FULL_REPLAY covers the 1000-minute G6 bound, never the 24-hour window.
+    item["window_minutes"] = (RELATIVE_SIMULATION_WINDOW_MINUTES if relative_basis
+                              else SIMULATION_WINDOW_HOURS * 60)
     item.update({key: value for key, value in extra.items() if value is not None})
     hits = [{"index": int(event.event_type[2:]), "at": _iso(event.event_timestamp)}
             for event in replay.get("events") or []
