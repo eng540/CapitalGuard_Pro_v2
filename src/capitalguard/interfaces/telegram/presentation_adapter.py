@@ -135,6 +135,40 @@ def _partial_reason_line(replay: dict) -> str:
     return "لا نتيجة نهائية بعد؛ التفاصيل محفوظة مع الاستخراج."
 NO_ASSET_REPLAY_LINE = "لا محاكاة: الأصل غير مؤكد"
 
+
+def _replay_failure_ar(replay: dict) -> tuple[str, str] | None:
+    """Arabic explanation for a failed replay, from its internal reason only.
+
+    ``failure_reason``/``error_type`` are internal vocabulary (a ``SANITY_*``
+    code, a static provider message, or an exception class name): the card
+    shows the Arabic meaning of every known one and an honest generic Arabic
+    line for an unknown one, never the raw code, message, or class name.
+    Returns ``(kind, text)`` or ``None`` when no failure was recorded.
+    """
+    reason = str(replay.get("failure_reason") or "").strip()
+    error_type = str(replay.get("error_type") or "").strip()
+    if not reason and not error_type:
+        return None
+    code = reason.split(":", 1)[0].strip().upper()
+    if code == "SANITY_ENTRY_IMPLAUSIBLE":
+        return ("sanity", "لم تُشغَّل المحاكاة: سعر الدخول يبعد 10 أضعاف أو أكثر عن سعر السوق وقت النشر (غالباً صفر محذوف أو سلسلة أسعار أخرى)، فلا تُحاكى خطة بسعر غير معقول.")
+    if code == "SANITY_TARGET_WRONG_SIDE":
+        return ("sanity", "لم تُشغَّل المحاكاة: أحد الأهداف في الجهة الخاطئة من سعر الدخول (هدف شراء عند الدخول أو أسفله، أو هدف بيع عند الدخول أو أعلاه)، فلا تُحاكى خطة بهدف غير معقول.")
+    if code == "INVALID_OHLCV_VALUES":
+        return ("validation", "لم تُشغَّل المحاكاة: بيانات الشموع التاريخية الواصلة غير صالحة (أسعار غير موجبة أو حجم مفقود أو سالب)، فلا تُحسب نتيجة على بيانات فاسدة.")
+    if code == "CANDLE_AFTER_REPLAY_END":
+        return ("validation", "لم تُشغَّل المحاكاة: وصلت شمعة تاريخية بعد نهاية فترة المحاكاة، فلا تُحسب نتيجة على بيانات خارج الفترة.")
+    if "no evidence" in reason.lower():
+        return ("no_evidence", "لا توجد شموع مكتملة من المنصة للفترة المطلوبة، فلا تُحسب نتيجة بلا بيانات.")
+    if (error_type in {"HistoricalMarketProviderError", "HistoricalProviderThrottled"}
+            or str(replay.get("failure_code") or "") == "PROVIDER_UNAVAILABLE"
+            or reason.startswith(("Historical candle", "Aggregate trade"))
+            or "throttled by provider" in reason or "provider throttle" in reason):
+        return ("provider", "تعذر جلب بيانات الشموع التاريخية من المصدر لهذا الرمز أو هذه الفترة (غير متاح أو حُجب مؤقتًا). الرسالة محفوظة؛ أعد إرسالها لاحقًا ولا تُحسب نتيجة بلا بيانات.")
+    if error_type == "HistoricalSignalValidationError":
+        return ("validation", "لم تُشغَّل المحاكاة: بيانات الرسالة أو فترة المحاكاة لم تجتز فحص الصلاحية، فلا تُحسب نتيجة على بيانات غير مؤكدة. الرسالة محفوظة.")
+    return ("internal", "تعذر تشغيل المحاكاة (خطأ داخلي)؛ تم حفظ الاستخراج ويمكن إعادة المحاولة لاحقًا، ولا تُحسب نتيجة لم تكتمل محاكاتها.")
+
 def _value(source: Any, key: str, default: Any = None) -> Any:
     if isinstance(source, Mapping):
         return source.get(key, default)
@@ -665,6 +699,7 @@ def build_single_result_card(
     if outcome.get("exit_price") is None:
         outcome["exit_price"] = _value(candidate, "exit_price")
     replay_status = str(replay.get("replay_status") or "").upper()
+    _failure_reason_shown = False
     assumed_series = "SPOT" if str(replay.get("assumed_market") or "").upper() == "SPOT" else "FUTURES"
     series = (_historical_market_label(assumed_series) if historical else
               "السوق الفوري" if assumed_series == "SPOT" else "العقود الآجلة")
@@ -723,8 +758,18 @@ def build_single_result_card(
     elif replay.get("measurement_unavailable") and replay_status not in {"COMPLETED", "COMPLETED_UNVERIFIABLE"}:
         from .measurement_card import unavailable_card
         lines.append(unavailable_card("", str(replay["measurement_unavailable"])).lstrip("\n"))
-        if replay.get("failure_reason"):
-            lines.append(f"السبب: <code>{_text(replay.get('failure_reason'))}</code>")
+        _failure = _replay_failure_ar(replay) if replay.get("failure_reason") else None
+        if _failure:
+            # The unavailable card already states a provider/no-candle cause in
+            # Arabic; a second identical line adds nothing. Any other cause is
+            # named once, in Arabic, never as its raw internal code/message.
+            _already_stated = (
+                (str(replay["measurement_unavailable"]) == "PROVIDER_ERROR" and _failure[0] == "provider")
+                or (str(replay["measurement_unavailable"]) == "NO_COMPLETED_CANDLE" and _failure[0] == "no_evidence")
+            )
+            if not _already_stated:
+                lines.append(f"السبب: {_failure[1]}")
+            _failure_reason_shown = True
     elif replay_status in {"COMPLETED", "COMPLETED_UNVERIFIABLE", "ACTIVE", "PENDING_ORDER", "ACTIVE_POSITION"}:
         if replay_status in {"ACTIVE", "PENDING_ORDER"} and not replay.get("lifecycle_status"):
             replay = dict(replay)
@@ -768,7 +813,10 @@ def build_single_result_card(
         if not _value(candidate, "asset") and replay_status == "ALREADY_REGISTERED":
             lines.append(NO_ASSET_REPLAY_LINE)
         if not review_blocked and replay.get("failure_reason") and replay_status in {"FAILED", "REPLAY_FAILED", "PROVIDER_UNAVAILABLE"} and _value(candidate, "asset"):
-            lines.append(f"السبب: <code>{_text(replay.get('failure_reason'))}</code>")
+            _failure = _replay_failure_ar(replay)
+            if _failure:
+                lines.append(f"السبب: {_failure[1]}")
+                _failure_reason_shown = True
         if replay_status in {"PARTIAL_WINDOW", "REPLAY_PARTIAL"} and _value(candidate, "asset"):
             lines.extend(_coverage_notice_lines(replay, replay_status))
     elif outcome.get("status") or outcome.get("reported_pnl_pct") is not None or outcome.get("derived_pnl_pct") is not None:
@@ -785,15 +833,13 @@ def build_single_result_card(
     else:
         lines.append("المحاكاة التاريخية: لم تُنفذ بعد")
         lines.append("تم حفظ الاستخراج، وتحتاج النتيجة إلى بيانات السوق وReplay قبل اعتبارها محققة.")
-    if replay_status in {"FAILED", "REPLAY_FAILED"} and replay.get("error_type"):
-        # A code error inside the replay is not a data problem and must not be reported as one.
-        _et = str(replay.get("error_type") or "")
-        if _et == "HistoricalMarketProviderError":
-            lines.append("⚠️ تعذر جلب بيانات الشموع التاريخية من المصدر لهذا الرمز أو هذه الفترة (غير متاح أو حُجب مؤقتًا). الرسالة محفوظة؛ أعد إرسالها لاحقًا ولا تُحسب نتيجة بلا بيانات.")
-        elif str(replay.get("failure_reason") or "").startswith("SANITY_ENTRY_IMPLAUSIBLE"):
-            lines.append("⚠️ لم تُشغَّل المحاكاة: سعر الدخول يبعد 10 أضعاف أو أكثر عن سعر السوق وقت النشر (غالباً صفر محذوف أو سلسلة أسعار أخرى)، فلا تُحاكى خطة بسعر غير معقول.")
-        else:
-            lines.append(f"⚠️ تعذر تشغيل المحاكاة (خطأ داخلي: <code>{_text(_et)}</code>)")
+    if replay_status in {"FAILED", "REPLAY_FAILED"} and replay.get("error_type") and not _failure_reason_shown:
+        # One Arabic explanation, once: a provider failure, a sanity refusal,
+        # and a code error are different causes and are not reported as one
+        # another; the exception class name itself never reaches the card.
+        _failure = _replay_failure_ar(replay)
+        if _failure:
+            lines.append(f"⚠️ {_failure[1]}")
     elif _value(candidate, "market_source") == "INFERRED_LEVERAGE" and (
         replay_status == "PROVIDER_UNAVAILABLE" or replay.get("failure_code") == "PROVIDER_UNAVAILABLE"
     ):

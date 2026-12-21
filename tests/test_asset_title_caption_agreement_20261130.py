@@ -66,9 +66,10 @@ def test_duplicate_card_without_asset_keeps_registered_line_and_adds_reason():
     assert "هذه الرسالة مسجلة مسبقًا" in text and "لا محاكاة: الأصل غير مؤكد" in text
 
 
-def test_card_with_asset_keeps_the_real_failure_reason():
+def test_card_with_asset_explains_failure_in_arabic_never_raw():
     text = _card("BTCUSDT", "FAILED")
-    assert "تعذر تشغيل" in text and "boom" in text and "الأصل غير مؤكد" not in text
+    assert "السبب: تعذر تشغيل المحاكاة (خطأ داخلي)" in text
+    assert "boom" not in text and "الأصل غير مؤكد" not in text
 
 
 @pytest.mark.parametrize("replay,needle", [

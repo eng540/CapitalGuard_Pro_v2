@@ -63,6 +63,7 @@ BACKUP_INTERVAL_SECONDS = 12 * 3600
 BACKUP_RETRY_SECONDS = 30 * 60
 BACKUP_LEASE_SECONDS = 30 * 60
 BACKUP_ATTEMPT_TIMEOUT_SECONDS = 25 * 60  # Keep active work within the recoverable lease.
+BACKUP_CLIENT_CLOSE_TIMEOUT_SECONDS = 10.0  # Teardown bound; a proven result never waits on close.
 MAX_TELEGRAM_SIZE = 45 * 1024 * 1024    # 45MB (Telegram limit 50MB مع هامش أمان)
 # Announced restore bound: the decompressed dump may never exceed this. A gzip container can
 # expand far beyond its archive size, so the restore path counts inflated bytes and refuses
@@ -78,6 +79,62 @@ def _ensure_backup_dir() -> Path:
     """✅ BUG-B1 FIX: إنشاء المجلد عند الحاجة فقط وليس عند الاستيراد."""
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
     return BACKUP_DIR
+
+
+async def _close_backup_client(client, result) -> None:
+    """Close the delivery client without letting teardown undo a proven result.
+
+    The delivery outcome is fixed by the receipts (or a definite refusal)
+    and published to the caller's delivery_outcome holder before close
+    begins, so close is bounded and shielded: a hanging close is abandoned
+    after BACKUP_CLIENT_CLOSE_TIMEOUT_SECONDS. Cancellation is NEVER
+    swallowed here -- neither the scheduled cycle deadline's nor an
+    external shutdown cancel, which are indistinguishable at this point
+    and must not be guessed apart. The distinction belongs to the layer
+    that owns the deadline: asyncio.timeout converts only its own
+    cancellation to TimeoutError (an external cancel stays CancelledError
+    and ends the worker), and its handler recovers the proven result from
+    the holder instead of reclassifying a confirmed delivery as a cycle
+    timeout that denies it. With no proven result published, the timeout
+    keeps its honest pre-receipt classification.
+    """
+    close_task = asyncio.ensure_future(client.aclose())
+
+    def _log_abandoned(task) -> None:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.warning(
+                "Telegram backup client teardown error after %s (%s)",
+                result, type(exc).__name__)
+
+    try:
+        await asyncio.wait_for(
+            asyncio.shield(close_task),
+            timeout=BACKUP_CLIENT_CLOSE_TIMEOUT_SECONDS)
+    except TimeoutError:
+        logger.warning(
+            "Telegram backup client close timed out after %s; result stands",
+            result)
+        close_task.add_done_callback(_log_abandoned)
+        close_task.cancel()
+    except asyncio.CancelledError:
+        # Deadline or shutdown, the cancellation always propagates: the
+        # proven result (if any) was already published to the holder
+        # before close began, so re-raising loses nothing and a single
+        # external cancel really ends the worker.
+        close_task.add_done_callback(_log_abandoned)
+        close_task.cancel()
+        logger.warning(
+            "Telegram backup client close interrupted by cancellation "
+            "after %s; cancellation propagates, proven result stands",
+            result)
+        raise
+    except Exception as exc:  # noqa: BLE001 - teardown never changes the outcome
+        logger.warning(
+            "Telegram backup client teardown error after %s (%s)",
+            result, type(exc).__name__)
 
 
 def _cleanup_old_backups() -> None:
@@ -514,79 +571,250 @@ class BackupService:
         token: str,
         admin_id: str,
         caption: str = "📦 نسخة احتياطية",
-    ) -> bool:
+        *,
+        delivery_outcome: dict | None = None,
+    ) -> str:
         """
         ✅ BUG-B2 FIX: إرسال الملف عبر httpx.AsyncClient (غير متزامن بالكامل).
         ✅ BUG-B5 FIX: فحص حجم الملف قبل الإرسال.
         ✅ BUG-B6 FIX: قراءة الملف عبر asyncio.to_thread.
 
         Returns:
-            bool: True عند النجاح، False عند الفشل.
+            "SENT" only when the whole backup (single file, or every part
+            plus the completion manifest) is confirmed delivered;
+            "PARTIAL" when at least one part was confirmed but delivery
+            definitely did not complete; "NOT_SENT" when nothing was
+            confirmed and non-delivery is definite (an HTTP refusal, or a
+            transport failure before the request could reach Telegram);
+            "UNCERTAIN" when nothing was confirmed but an ambiguous
+            transport failure after the request started, or an HTTP 200
+            whose receipt cannot be confirmed (unreadable JSON, or no
+            valid message_id without an explicit ok:false refusal),
+            means the backup may still have arrived;
+            "PARTIAL_UNCERTAIN" when some parts were confirmed and the
+            rest is ambiguous in the same way. Losing the confirmation
+            is not proof of non-delivery; only an explicit refusal
+            (HTTP status != 200, or ok:false) is definite.
+            A partial or uncertain delivery must never be reported as
+            definitely not sent, and a confirmed delivery is fixed at
+            the moment its last receipt arrives -- a later client-close
+            error, a hanging close, or the cycle deadline firing during
+            teardown cannot un-deliver it or turn it into a timeout.
+            When delivery_outcome is given, the fixed result is published
+            to it (delivery_outcome["result"]) before client teardown
+            begins -- without exception, including a result fixed by
+            classifying a transport failure, which is therefore
+            classified inside the client context rather than in a
+            handler outside it that only runs after the close wait --
+            so the deadline owner's TimeoutError handler can recover it
+            while cancellation itself always propagates: an external
+            shutdown cancel during teardown still ends the worker
+            instead of being mistaken for the cycle deadline.
         """
+        confirmed = 0
+        # Definite terminal outcome, fixed inside the client context as
+        # soon as the last receipt (or a definite refusal) is known.
+        result = None
+        # True only while a sendDocument request is in flight; it stays
+        # True if that request raises, so the handler below can tell an
+        # ambiguous in-flight failure from a file/client-close failure.
+        in_flight = False
+
+        def publish_result() -> None:
+            # Fix the proven outcome in the caller's holder the moment it
+            # is known and before any teardown await, so a deadline (or
+            # shutdown) interrupting teardown cannot lose it.
+            if delivery_outcome is not None and result is not None:
+                delivery_outcome["result"] = result
         try:
             size = os.path.getsize(backup_path)
         except OSError as exc:
             logger.error("Backup artifact unavailable (%s)", type(exc).__name__)
-            return False
+            return "NOT_SENT"
         if size <= 0:
-            return False
+            return "NOT_SENT"
         file_name = Path(backup_path).name
         url = f"https://api.telegram.org/bot{token}/sendDocument"
+        # Transport failures that prove the request never reached
+        # Telegram: no connection (ConnectError/ConnectTimeout), no
+        # pooled connection was ever acquired (PoolTimeout), or the
+        # request was never validly formed/sent (LocalProtocolError/
+        # UnsupportedProtocol). Every other in-flight transport failure
+        # (read/write timeout or error, remote protocol error, decoding
+        # error, raw OSError) can happen after Telegram received the
+        # document, so it proves neither delivery nor non-delivery.
+        definite_not_sent = (
+            httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout,
+            httpx.LocalProtocolError, httpx.UnsupportedProtocol,
+        )
+
+        def classify_delivery_error(exc) -> None:
+            # The single classification of a delivery-path failure. It
+            # runs inside the client context (see delivery_client), the
+            # moment the failure is known and before any close wait, so
+            # the classified result is published to delivery_outcome
+            # before teardown without exception: a deadline firing
+            # during a hanging close after e.g. a ReadTimeout recovers
+            # UNCERTAIN/PARTIAL_UNCERTAIN, never CYCLE_TIMEOUT denying
+            # possible delivery. The handler outside the context reuses
+            # this same classification for a failure raised outside it
+            # (client construction); there is no second classification.
+            nonlocal result
+            if result is not None:
+                # The outcome was already fixed by confirmed receipts or
+                # a definite refusal; a later failure does not change
+                # what Telegram already confirmed or refused.
+                logger.warning(
+                    "Telegram backup client teardown error after %s (%s)",
+                    result, type(exc).__name__)
+            elif in_flight and not isinstance(exc, definite_not_sent):
+                logger.error("Telegram backup delivery unconfirmed (%s)", type(exc).__name__)
+                result = "PARTIAL_UNCERTAIN" if confirmed else "UNCERTAIN"
+            else:
+                logger.error("Telegram backup delivery error (%s)", type(exc).__name__)
+                result = "PARTIAL" if confirmed else "NOT_SENT"
 
         async def send_document(client, name, payload, message):
+            # True: receipt confirmed. False: explicit refusal (HTTP
+            # status != 200, or ok:false) -- definite non-delivery.
+            # None: HTTP 200 without a confirmable receipt (unreadable
+            # JSON, or no valid message_id and no explicit refusal) --
+            # the document may have arrived; losing the confirmation
+            # proves neither delivery nor non-delivery. in_flight stays
+            # True until the receipt is classified, so a transport or
+            # decoding failure while reading it is ambiguous, not definite.
+            nonlocal in_flight
+            in_flight = True
             response = await client.post(url, data={"chat_id": admin_id, "caption": message},
                 files={"document": (name, payload, "application/octet-stream")})
             if response.status_code != 200:
+                in_flight = False
                 logger.error("Telegram backup delivery failed: HTTP %s", response.status_code)
                 return False
             try:
                 receipt = response.json()
-                message_id = receipt.get("result", {}).get("message_id")
-                return receipt.get("ok") is True and type(message_id) is int and message_id > 0
+                if not isinstance(receipt, dict):
+                    raise TypeError("receipt is not an object")
+                if receipt.get("ok") is False:
+                    in_flight = False
+                    logger.error("Telegram backup delivery refused: ok=false")
+                    return False
+                result_obj = receipt.get("result")
+                message_id = result_obj.get("message_id") if isinstance(result_obj, dict) else None
+                confirmed_receipt = (
+                    receipt.get("ok") is True
+                    and type(message_id) is int and message_id > 0)
             except (AttributeError, ValueError, TypeError):
-                return False
+                confirmed_receipt = False
+            in_flight = False
+            if not confirmed_receipt:
+                logger.error("Telegram backup delivery unconfirmed: HTTP 200 without a valid receipt")
+                return None
+            return True
+
+        @contextlib.asynccontextmanager
+        async def delivery_client():
+            # Classify a delivery-path failure HERE, inside the context
+            # and before the close wait in finally: the exception is
+            # delivered at the yield point while confirmed/in_flight
+            # still describe the failed request, and classifying only
+            # in a handler outside the context would run after teardown
+            # -- a hanging close past the cycle deadline would then
+            # reclassify a possibly-delivered backup (ReadTimeout) as
+            # CYCLE_TIMEOUT. Cancellation is not caught here and always
+            # propagates; with no classification fixed (a hang before
+            # any receipt) the deadline keeps its honest CYCLE_TIMEOUT.
+            # Then publish the fixed outcome BEFORE teardown and close
+            # through _close_backup_client: a hanging close is bounded,
+            # and a deadline/shutdown cancel during close propagates
+            # without discarding the proven result (the deadline
+            # handler recovers it from the holder).
+            client = httpx.AsyncClient(timeout=120.0)
+            try:
+                yield client
+            except (httpx.RequestError, OSError) as exc:
+                classify_delivery_error(exc)
+            finally:
+                publish_result()
+                await _close_backup_client(client, result)
 
         try:
-            async with httpx.AsyncClient(timeout=120.0) as client:
+            async with delivery_client() as client:
                 if size <= MAX_TELEGRAM_SIZE:
-                    if not await send_document(client, file_name, await _read_file_bytes(backup_path), caption):
-                        return False
+                    outcome = await send_document(client, file_name, await _read_file_bytes(backup_path), caption)
+                    if outcome is True:
+                        confirmed += 1
+                        result = "SENT"
+                    elif outcome is None:
+                        result = "UNCERTAIN"
+                    else:
+                        result = "NOT_SENT"
                 else:
                     # Split the existing artifact, not the SQL stream. No partial set gets a completion marker.
                     # Bounded parts allow normal Telegram delivery on the same admin route, without a new host.
                     count = math.ceil(size / MAX_TELEGRAM_SIZE)
                     if count > 64:
                         logger.warning("Backup exceeds the bounded Telegram part count")
-                        return False
-                    digest = hashlib.sha256()
-                    uploaded = 0
-                    parts = []
-                    with open(backup_path, "rb") as stream:
-                        for index in range(1, count + 1):
-                            payload = await asyncio.to_thread(stream.read, MAX_TELEGRAM_SIZE)
-                            if not payload:
-                                return False
-                            part = f"{file_name}.part{index:03d}-of-{count:03d}"
-                            digest.update(payload)
-                            uploaded += len(payload)
-                            if not await send_document(client, part, payload,
-                                    f"{caption} ({index}/{count}). لا تستخدم الأجزاء قبل استلام بيان الاكتمال."):
-                                return False
-                            parts.append(part)
-                        if uploaded != size or await asyncio.to_thread(stream.read, 1):
-                            return False
-                    # Concatenate into the existing .sql(.gz), verify SHA-256, then use the existing restore workflow.
-                    manifest = (f"FILE {file_name}\nBYTES {size}\nSHA256 {digest.hexdigest()}\nPARTS IN ORDER:\n"
-                                + "\n".join(parts) + "\n").encode("utf-8")
-                    if not await send_document(client, f"{file_name}.complete.txt", manifest,
-                            "اكتمل إرسال النسخة. اجمع الأجزاء بالترتيب وتحقق من البصمة والحجم قبل الاسترجاع."):
-                        return False
-                    cycle_log.info("Backup delivery complete: %s parts plus manifest", count)
-            cycle_log.info("✅ Backup sent to Telegram admin")
-            return True
+                        result = "NOT_SENT"
+                    else:
+                        digest = hashlib.sha256()
+                        uploaded = 0
+                        parts = []
+                        # None while every part is confirmed; then
+                        # "definite" (explicit refusal / local file
+                        # defect) or "uncertain" (200, receipt lost).
+                        failure = None
+                        with open(backup_path, "rb") as stream:
+                            for index in range(1, count + 1):
+                                payload = await asyncio.to_thread(stream.read, MAX_TELEGRAM_SIZE)
+                                if not payload:
+                                    failure = "definite"
+                                    break
+                                part = f"{file_name}.part{index:03d}-of-{count:03d}"
+                                digest.update(payload)
+                                uploaded += len(payload)
+                                outcome = await send_document(client, part, payload,
+                                        f"{caption} ({index}/{count}). لا تستخدم الأجزاء قبل استلام بيان الاكتمال.")
+                                if outcome is not True:
+                                    failure = "uncertain" if outcome is None else "definite"
+                                    break
+                                confirmed += 1
+                                parts.append(part)
+                            if failure is None and (uploaded != size or await asyncio.to_thread(stream.read, 1)):
+                                failure = "definite"
+                        if failure == "uncertain":
+                            result = "PARTIAL_UNCERTAIN" if confirmed else "UNCERTAIN"
+                        elif failure is not None:
+                            result = "PARTIAL" if confirmed else "NOT_SENT"
+                        else:
+                            # Concatenate into the existing .sql(.gz), verify SHA-256, then use the existing restore workflow.
+                            manifest = (f"FILE {file_name}\nBYTES {size}\nSHA256 {digest.hexdigest()}\nPARTS IN ORDER:\n"
+                                        + "\n".join(parts) + "\n").encode("utf-8")
+                            outcome = await send_document(client, f"{file_name}.complete.txt", manifest,
+                                    "اكتمل إرسال النسخة. اجمع الأجزاء بالترتيب وتحقق من البصمة والحجم قبل الاسترجاع.")
+                            if outcome is True:
+                                confirmed += 1
+                                result = "SENT"
+                                cycle_log.info("Backup delivery complete: %s parts plus manifest", count)
+                            elif outcome is None:
+                                # Parts confirmed, manifest receipt lost:
+                                # it may have completed -- never PARTIAL.
+                                result = "PARTIAL_UNCERTAIN" if confirmed else "UNCERTAIN"
+                            else:
+                                result = "PARTIAL" if confirmed else "NOT_SENT"
         except (httpx.RequestError, OSError) as e:
-            logger.error("Telegram backup delivery error (%s)", type(e).__name__)
-            return False
+            # Only a failure raised outside the client context (client
+            # construction) reaches here; a delivery-path failure was
+            # already classified inside the context, before teardown.
+            # Same single classification either way.
+            classify_delivery_error(e)
+        # Also publish a result fixed by the handler above before
+        # returning, so a deadline firing during the caller's notice
+        # still recovers it.
+        publish_result()
+        if result == "SENT":
+            cycle_log.info("✅ Backup sent to Telegram admin")
+        return result
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -607,8 +835,41 @@ async def _notify_admin(token: str, admin_id: str, text: str) -> None:
         logger.warning("auto_backup_loop: admin notice failed (%s)", type(exc).__name__)
 
 
-async def run_backup_cycle(token: str, admin_id: str, *, previous_notice: str | None = None) -> str | None:
-    """Run one cycle and return the failed stage, or None after verified delivery."""
+async def _delivery_cycle_outcome(sent: str, token: str, admin_id: str,
+                                  previous_notice: str | None) -> str | None:
+    """Map a proven delivery result to the cycle outcome, with its notice.
+
+    Single mapping used by the normal cycle path and by the deadline
+    handler recovering a result that was proven before teardown was
+    interrupted, so both classify and notify identically.
+    """
+    if sent == "SENT":
+        return None
+    if sent in ("UNCERTAIN", "PARTIAL_UNCERTAIN"):
+        # Delivery is unconfirmed, not disproven: the notice must never
+        # claim the backup was not sent.
+        cycle_log.warning("auto_backup_loop: backup delivery unconfirmed; it may have arrived")
+        if previous_notice != "DELIVERY_UNCERTAIN":
+            await _notify_admin(token, str(admin_id),
+                "⚠️ النسخة الاحتياطية التلقائية أُنشئت، وتعذّر تأكد وصولها كاملة إلى تيليجرام؛ "
+                "قد تكون وصلت أو بقيت ناقصة. تحقق مما وصلك قبل إعادة الإرسال، "
+                "ولا تستخدم أجزاء دون بيان الاكتمال.")
+        return "DELIVERY_UNCERTAIN"
+    cycle_log.warning("auto_backup_loop: backup created but not delivered; no complete Telegram copy")
+    if previous_notice != "DELIVERY_FAILED":
+        await _notify_admin(token, str(admin_id), "⚠️ النسخة الاحتياطية أُنشئت لكنها لم تُرسل كاملة إلى تيليجرام. راجع سجل الإرسال؛ لا تستخدم أجزاء ناقصة.")
+    return "DELIVERY_FAILED"
+
+
+async def run_backup_cycle(token: str, admin_id: str, *, previous_notice: str | None = None,
+                           delivery_outcome: dict | None = None) -> str | None:
+    """Run one cycle and return the failed stage, or None after verified delivery.
+
+    delivery_outcome, when given, receives the proven delivery result
+    before client teardown (see send_backup_to_telegram), so the
+    deadline owner's TimeoutError handler can recover it; cancellation
+    itself is never swallowed on this path.
+    """
     cycle_log.info("auto_backup_loop: Starting scheduled backup...")
     try:
         backup_path = await BackupService.create_backup()
@@ -619,13 +880,9 @@ async def run_backup_cycle(token: str, admin_id: str, *, previous_notice: str | 
         return "CREATE_FAILED"
     sent = await BackupService.send_backup_to_telegram(
         backup_path=backup_path, token=token, admin_id=str(admin_id), caption="📦 النسخة الاحتياطية التلقائية: CapitalGuard",
+        delivery_outcome=delivery_outcome,
     )
-    if sent:
-        return None
-    cycle_log.warning("auto_backup_loop: backup created but not delivered; no complete Telegram copy")
-    if previous_notice != "DELIVERY_FAILED":
-        await _notify_admin(token, str(admin_id), "⚠️ النسخة الاحتياطية أُنشئت لكنها لم تُرسل كاملة إلى تيليجرام. راجع سجل الإرسال؛ لا تستخدم أجزاء ناقصة.")
-    return "DELIVERY_FAILED"
+    return await _delivery_cycle_outcome(sent, token, str(admin_id), previous_notice)
 
 
 def _next_backup(now: int) -> tuple[int, str | None, str | None]:
@@ -684,14 +941,35 @@ async def auto_backup_loop() -> None:
         try:
             due, claim, previous = await asyncio.to_thread(_next_backup, now)
             if claim is not None:
+                # Proven delivery result, published before client teardown.
+                # asyncio.timeout converts ONLY its own cancellation to
+                # TimeoutError; an external shutdown cancel stays
+                # CancelledError, propagates out of the loop, and ends the
+                # worker with a single cancel -- it is never recovered or
+                # reclassified here.
+                delivery_outcome: dict = {}
                 try:
                     async with asyncio.timeout(BACKUP_ATTEMPT_TIMEOUT_SECONDS):
-                        outcome = await run_backup_cycle(token, str(admin_id), previous_notice=previous)
+                        outcome = await run_backup_cycle(
+                            token, str(admin_id), previous_notice=previous,
+                            delivery_outcome=delivery_outcome)
                 except TimeoutError:
-                    outcome = "CYCLE_TIMEOUT"
-                    cycle_log.warning("auto_backup_loop: attempt timed out before confirmed delivery")
-                    if previous != outcome:
-                        await _notify_admin(token, str(admin_id), "⚠️ انتهت مهلة النسخ الاحتياطي قبل وصول نسخة مؤكدة؛ ستُعاد المحاولة.")
+                    proven = delivery_outcome.get("result")
+                    if proven is not None:
+                        # The deadline fired after the outcome was proven
+                        # (e.g. during client teardown): the proven result
+                        # stands with its own classification and notice --
+                        # never CYCLE_TIMEOUT denying a confirmed delivery.
+                        cycle_log.warning(
+                            "auto_backup_loop: attempt deadline fired after "
+                            "proven delivery result %s; result stands", proven)
+                        outcome = await _delivery_cycle_outcome(
+                            proven, token, str(admin_id), previous)
+                    else:
+                        outcome = "CYCLE_TIMEOUT"
+                        cycle_log.warning("auto_backup_loop: attempt timed out before confirmed delivery")
+                        if previous != outcome:
+                            await _notify_admin(token, str(admin_id), "⚠️ انتهت مهلة النسخ الاحتياطي قبل وصول نسخة مؤكدة؛ ستُعاد المحاولة.")
                 finished = await asyncio.to_thread(_finish_backup, claim, int(time.time()), outcome)
                 if finished is not None:
                     due = finished

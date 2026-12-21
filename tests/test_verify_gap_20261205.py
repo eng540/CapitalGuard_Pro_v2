@@ -148,7 +148,7 @@ def test_handler_non_admin_gets_no_output(monkeypatch):
     assert m.sent == []
 
 
-def test_handler_error_path_reports_error_type_only(monkeypatch):
+def test_handler_error_path_reports_arabic_without_type_or_detail(monkeypatch):
     from capitalguard.interfaces.telegram import admin_commands
     import capitalguard.application.services.historical_inspect_service as svc
     import capitalguard.infrastructure.db.uow as uow
@@ -161,7 +161,8 @@ def test_handler_error_path_reports_error_type_only(monkeypatch):
     monkeypatch.setattr(svc, "verify_gap", _boom)
     u, c, m = _upd(1)
     asyncio.run(admin_commands.verify_gap_cmd(u, c))
-    assert m.sent == ["تعذّر القراءة (ValueError)."] and "secret detail" not in m.sent[0]
+    assert m.sent == ["تعذّرت قراءة فجوات التحقق (خطأ داخلي)؛ لم يتغير أي سجل، أعد المحاولة لاحقًا."]
+    assert "secret detail" not in m.sent[0] and "ValueError" not in m.sent[0]
 
 
 def test_handler_non_numeric_args_fall_back_to_defaults(monkeypatch):

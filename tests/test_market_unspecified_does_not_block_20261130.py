@@ -449,7 +449,10 @@ def test_a_failed_replay_shows_its_static_reason_on_the_card_and_in_the_item(db_
     from capitalguard.interfaces.telegram.presentation_adapter import build_single_result_card
     base = {"asset": "BTCUSDT", "side": "LONG", "entry": "100", "stop_loss": "90", "targets": [{"price": "110"}]}
     text = build_single_result_card(base, temporal_route="HISTORICAL_CANDIDATE", replay_result=item).text
-    assert "السبب: <code>Historical candle provider is unavailable (HTTP 451)</code>" in text
+    # The item/log keep the static provider reason; the card explains it in
+    # Arabic and never prints the raw provider message.
+    assert "البيانات غير متاحة:</b> تعذر جلب بيانات السوق من المزود" in text
+    assert "Historical candle provider is unavailable" not in text and "HTTP 451" not in text
     ok = build_single_result_card(base, temporal_route="HISTORICAL_CANDIDATE", replay_result={**item, "replay_status": "COMPLETED", "lifecycle_status": "CLOSED_TARGETS"}).text
     assert "السبب:" not in ok
 

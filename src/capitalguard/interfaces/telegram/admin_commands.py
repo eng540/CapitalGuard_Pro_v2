@@ -407,12 +407,70 @@ def _is_admin_private_user(update: "Update") -> bool:
     return _is_admin(user.id)
 
 
+# Arabic meaning of every fixed BackupError text backup_service can raise.
+# The owner is shown the Arabic cause (and the tool exit code, named in
+# Arabic, as legitimate operational detail) -- never the exception class
+# name or its raw English text. An unlisted text is not echoed either.
+_BACKUP_FAILURE_AR = {
+    "invalid database configuration": "إعدادات قاعدة البيانات غير صالحة",
+    "unsupported PostgreSQL backup version": "إصدار النسخة الاحتياطية غير مدعوم",
+    "matching PostgreSQL backup client unavailable": "أداة النسخ الموافقة لإصدار قاعدة البيانات غير متاحة",
+    "generated backup header could not be read": "تعذّرت قراءة ترويسة النسخة المولّدة",
+    "restore refused: not a pg_dump file": "الملف ليس نسخة قاعدة بيانات صالحة",
+    "generated backup version header is incomplete": "ترويسة إصدار النسخة المولّدة غير مكتملة",
+    "generated backup client and source versions are incompatible": "إصدار أداة النسخ لا يوافق إصدار مصدر النسخة",
+    "PostgreSQL backup version check could not start": "تعذّر بدء فحص إصدار النسخة الاحتياطية",
+    "PostgreSQL backup version could not be verified": "تعذّر التحقق من إصدار النسخة الاحتياطية",
+    "pg_dump failed": "فشلت أداة إنشاء النسخة الاحتياطية",
+    "generated backup version changed during dump": "تغيّر إصدار النسخة أثناء إنشائها",
+    "decompressed backup exceeds the announced restore size cap": "حجم النسخة بعد فك الضغط يتجاوز حد الاسترجاع المعلن",
+    "generated backup does not match target PostgreSQL version": "إصدار النسخة لا يطابق إصدار قاعدة البيانات الهدف",
+    "psql restore could not start": "تعذّر بدء أداة الاسترجاع",
+    "psql restore failed": "فشلت أداة الاسترجاع",
+}
+
+
 def _safe_failure_label(exc: BaseException) -> str:
-    """Generic, secret-free failure label: exception type, plus the fixed BackupError text and exit code."""
+    """Arabic, secret-free failure label for the owner (display only).
+
+    A known fixed BackupError text is named in Arabic with its tool exit
+    code; anything else is a generic Arabic internal-error line. The
+    exception class name and raw message never reach the chat (the type
+    stays in the server log, where the callers already record it).
+    """
     if isinstance(exc, BackupError):
-        code = f" (code {exc.returncode})" if isinstance(exc.returncode, int) else ""
-        return f"BackupError: {exc}{code}"
-    return type(exc).__name__
+        label = _BACKUP_FAILURE_AR.get(str(exc), "تعذّر داخلي في أداة النسخ الاحتياطي")
+        if isinstance(exc.returncode, int):
+            label += f" (رمز خروج الأداة: {exc.returncode})"
+        return label
+    return "خطأ داخلي غير متوقع"
+
+
+def _purge_abort_ar(exc: BaseException) -> str:
+    """Arabic meaning of a PurgeAborted refusal (display only).
+
+    The refusal code/message is internal vocabulary; the owner is told in
+    Arabic why nothing was deleted and what to do next. The counts in a
+    count-changed refusal are legitimate operational detail and are kept.
+    """
+    text = str(exc)
+    code = text.split(":", 1)[0].strip()
+    if code == "COUNT_CHANGED":
+        m = re.search(r"dry run (\d+), now (\d+)", text)
+        counts = f" كان الجرد {m.group(1)} وأصبح الآن {m.group(2)}." if m else ""
+        return f"تغيّر العدد منذ الجرد، فلم يُحذف شيء.{counts} أعد الجرد ثم نفّذ بالمجموع الجديد."
+    return {
+        "BACKUP_EXISTS": "توجد نسخة احتياطية سابقة بنفس الاسم، فلم يُحذف شيء. تحقّق من النسخ السابقة قبل إعادة المحاولة.",
+        "BACKUP_COUNT_MISMATCH": "عدد صفوف النسخة الاحتياطية لا يطابق الجرد، فلم يُحذف شيء. أعد الجرد قبل إعادة المحاولة.",
+        "NOT_ZERO_AFTER_DELETE": "لم تصل الأعداد إلى صفر بعد الحذف، فأُلغيت العملية ولم يتغير شيء. أعد الجرد للتحقق من الحالة.",
+        "INVALID_SOURCE_POST": "المنشور المحدد غير صالح، فلم يُحذف شيء. حدّد معرّف القناة ومعرّف المنشور معًا (قناة:منشور).",
+        "AMBIGUOUS_SOURCE_MESSAGE_ID": "رقم الرسالة وحده لا يحدد منشورًا واحدًا، فلم يُحذف شيء. حدّد معرّف القناة ومعرّف المنشور معًا (قناة:منشور).",
+        "AMBIGUOUS_STUDY_SCOPE": "لا يحدد هذا الطلب دراسة واحدة موثّقة، فلم يُحذف شيء ولا يتوفر أمر تنفيذ.",
+        "MULTIPLE_RECEIPTS_FOR_SOURCE_POST": "تطابق أكثر من إيصال مع المنشور المحدد، فلم يُحذف شيء ولا يتوفر أمر تنفيذ.",
+        "EXACT_PREVIEW_REQUIRED": "يلزم جرد دقيق حديث قبل التنفيذ، فلم يُحذف شيء. أعد الجرد بالأمر نفسه ثم نفّذ بما يظهر فيه.",
+        "SCOPE_CHANGED": "تغيّر نطاق الحذف منذ الجرد، فلم يُحذف شيء. أعد الجرد الدقيق ثم نفّذ بما يظهر فيه.",
+        "NOTHING_TO_PURGE": "لا شيء مطابقًا للحذف، فلم يتغير شيء.",
+    }.get(code, "رفضت العملية لسبب داخلي، فلم يُحذف شيء. أعد الجرد للتحقق من الحالة قبل إعادة المحاولة.")
 
 
 async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -428,38 +486,116 @@ async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         "قد يستغرق ذلك بضع ثوانٍ."
     )
 
+    # Three stages, three honest outcomes: a creation failure is not a
+    # send failure (the backup exists, saved at its path), and a failed
+    # confirmation message after a successful send must never claim
+    # nothing was sent or invite a repeat of a success.
     try:
         backup_path = await BackupService.create_backup()
+    except Exception as e:
+        log.error("cmd_backup failed (%s)", type(e).__name__)
+        await update.message.reply_text(
+            f"❌ فشل إنشاء النسخة الاحتياطية: {_safe_failure_label(e)}.\n"
+            "لم تُرسل أي نسخة؛ عالج السبب ثم أعد المحاولة."
+        )
+        return
 
-        token    = getattr(settings, "TELEGRAM_BOT_TOKEN", None)
-        admin_id = getattr(settings, "TELEGRAM_ADMIN_CHAT_ID", None)
+    token    = getattr(settings, "TELEGRAM_BOT_TOKEN", None)
+    admin_id = getattr(settings, "TELEGRAM_ADMIN_CHAT_ID", None)
 
-        # ✅ BUG-B6 FIX: الإرسال عبر BackupService (async + fحص الحجم)
+    # ✅ BUG-B6 FIX: الإرسال عبر BackupService (async + فحص الحجم)
+    try:
         sent = await BackupService.send_backup_to_telegram(
             backup_path=backup_path,
             token=token,
             admin_id=str(admin_id),
             caption="✅ نسخة احتياطية يدوية — CapitalGuard (Supabase)",
         )
+    except Exception as e:
+        log.error("cmd_backup send failed (%s)", type(e).__name__)
+        try:
+            await update.message.reply_text(
+                "✅ تم إنشاء النسخة الاحتياطية وحفظها على السيرفر.\n"
+                f"⚠️ لم يكتمل إرسالها عبر تيليجرام: {_safe_failure_label(e)}. "
+                "إن وصلت أجزاء منها فهي ناقصة؛ لا تستخدمها.\n"
+                f"الملف محفوظ على السيرفر: `{backup_path}`\n"
+                "لا حاجة لإعادة الإنشاء؛ النسخة موجودة بمسارها.",
+                parse_mode="Markdown",
+            )
+        except Exception as notify_exc:
+            log.error("cmd_backup send-failure notice failed (%s)", type(notify_exc).__name__)
+        return
 
-        if sent:
+    # sent is the delivery state: "SENT" (whole backup confirmed),
+    # "PARTIAL" (some parts confirmed, delivery definitely incomplete),
+    # "NOT_SENT" (definite non-delivery), "UNCERTAIN" (nothing
+    # confirmed, but it may have arrived), or "PARTIAL_UNCERTAIN"
+    # (some parts confirmed, the rest may or may not have arrived).
+    # Partial and uncertain are never "not sent".
+    try:
+        if sent == "SENT":
             await update.message.reply_text("✅ تم إنشاء النسخة الاحتياطية وإرسالها بنجاح.")
         else:
             import os
-            file_size_mb = os.path.getsize(backup_path) / 1024 / 1024
+            try:
+                size_note = f"حجم الملف ({os.path.getsize(backup_path) / 1024 / 1024:.1f} MB).\n"
+            except OSError:
+                size_note = ""
+            delivery_note = (
+                "⚠️ لم يكتمل إرسالها عبر تيليجرام: وصلت أجزاء منها فقط، "
+                "وهي ناقصة؛ لا تستخدم الأجزاء الناقصة.\n"
+                if sent == "PARTIAL" else
+                "⚠️ تعذّر تأكد وصولها عبر تيليجرام: قد تكون وصلت كاملة أو لم تصل. "
+                "تحقق مما وصلك قبل إعادة الإرسال.\n"
+                if sent == "UNCERTAIN" else
+                "⚠️ وصلت أجزاء مؤكدة منها، وتعذّر تأكد وصول الباقي وبيان الاكتمال: "
+                "قد تكون اكتملت أو بقيت ناقصة. تحقق مما وصلك قبل إعادة الإرسال، "
+                "ولا تستخدم أجزاء دون بيان الاكتمال.\n"
+                if sent == "PARTIAL_UNCERTAIN" else
+                "⚠️ لم تُرسل عبر تيليجرام.\n"
+            )
             await update.message.reply_text(
-                f"✅ تم إنشاء النسخة الاحتياطية.\n"
-                f"⚠️ حجم الملف ({file_size_mb:.1f} MB) كبير للإرسال عبر تيليجرام.\n"
-                f"الملف محفوظ على السيرفر: `{backup_path}`",
+                "✅ تم إنشاء النسخة الاحتياطية وحفظها على السيرفر.\n"
+                f"{delivery_note}"
+                f"{size_note}"
+                f"الملف محفوظ على السيرفر: `{backup_path}`\n"
+                "لا حاجة لإعادة الإنشاء؛ النسخة موجودة بمسارها.",
                 parse_mode="Markdown",
             )
-
     except Exception as e:
-        log.error("cmd_backup failed (%s)", type(e).__name__)
-        await update.message.reply_text(
-            f"❌ فشل إنشاء النسخة الاحتياطية.\n<code>{html.escape(_safe_failure_label(e))}</code>",
-            parse_mode="HTML",
-        )
+        # The send result above already stands; only the confirmation
+        # message failed. Log it and try one honest notice -- never a
+        # claim that nothing was sent, never an invitation to repeat.
+        log.error("cmd_backup confirmation failed after sent=%s (%s)", sent, type(e).__name__)
+        try:
+            if sent == "SENT":
+                fallback = "✅ تم إنشاء النسخة الاحتياطية وإرسالها بنجاح (تعذّرت رسالة التأكيد الأولى)."
+            elif sent == "PARTIAL":
+                fallback = (
+                    "✅ تم إنشاء النسخة الاحتياطية وحفظها على السيرفر، ولم يكتمل إرسالها عبر تيليجرام: "
+                    "وصلت أجزاء ناقصة لا تُستخدم (تعذّرت رسالة التأكيد الأولى).\n"
+                    f"الملف محفوظ على السيرفر: `{backup_path}`\n"
+                    "لا حاجة لإعادة الإنشاء؛ النسخة موجودة بمسارها."
+                )
+            elif sent in ("UNCERTAIN", "PARTIAL_UNCERTAIN"):
+                fallback = (
+                    "✅ تم إنشاء النسخة الاحتياطية وحفظها على السيرفر، وتعذّر تأكد وصولها كاملة "
+                    "عبر تيليجرام: قد تكون وصلت أو بقيت ناقصة (تعذّرت رسالة التأكيد الأولى). "
+                    "تحقق مما وصلك قبل إعادة الإرسال، ولا تستخدم أجزاء دون بيان الاكتمال.\n"
+                    f"الملف محفوظ على السيرفر: `{backup_path}`\n"
+                    "لا حاجة لإعادة الإنشاء؛ النسخة موجودة بمسارها."
+                )
+            else:
+                fallback = (
+                    "✅ تم إنشاء النسخة الاحتياطية وحفظها على السيرفر، ولم تُرسل عبر تيليجرام "
+                    "(تعذّرت رسالة التأكيد الأولى).\n"
+                    f"الملف محفوظ على السيرفر: `{backup_path}`\n"
+                    "لا حاجة لإعادة الإنشاء؛ النسخة موجودة بمسارها."
+                )
+            await update.message.reply_text(fallback, parse_mode="Markdown")
+        except Exception as notify_exc:
+            log.error("cmd_backup confirmation notice failed (%s)", type(notify_exc).__name__)
+
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -580,7 +716,8 @@ async def handle_restore_confirmation(
             log.error("Restore outcome unconfirmed; do not retry without checking the database")
         except BackupError as exc:
             outcome = "failed"
-            reply = f"❌ <b>فشل الاسترجاع.</b>\n<code>{html.escape(_safe_failure_label(exc))}</code>"
+            reply = (f"❌ <b>فشل الاسترجاع:</b> {html.escape(_safe_failure_label(exc))}.\n"
+                     "لم يكتمل الاسترجاع؛ تحقّق من الملف وإعدادات قاعدة البيانات قبل إعادة المحاولة.")
             log.error("Restore failed before a confirmed commit")
         except Exception as exc:
             outcome = "unconfirmed"
@@ -881,7 +1018,7 @@ async def inspect_receipt_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
         text = await asyncio.to_thread(_run)
     except Exception as exc:
         log.warning("inspect_receipt failed: error_type=%s", type(exc).__name__)
-        text = f"تعذّر الفحص ({type(exc).__name__})."
+        text = "تعذّر فحص الإيصال (خطأ داخلي)؛ لم يُعدّل أي سجل، أعد المحاولة لاحقًا."
     await update.message.reply_text(text)
 
 
@@ -948,11 +1085,12 @@ async def purge_forwarded_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
         try:
             r = await asyncio.to_thread(_prun)
         except P.PurgeAborted as exc:
-            await msg.reply_text(f"أُلغي التنفيذ ولم يتغير شيء: {str(exc)[:120]}")
+            log.warning("purge_forwarded aborted: %s", str(exc)[:120])
+            await msg.reply_text(f"أُلغي التنفيذ: {_purge_abort_ar(exc)}")
             return
         except Exception as exc:
             log.warning("purge_forwarded partial failed: error_type=%s", type(exc).__name__)
-            await msg.reply_text(f"فشل التنفيذ ولم يتغير شيء ({type(exc).__name__}).")
+            await msg.reply_text("فشل تنفيذ الحذف الجزئي (خطأ داخلي) ولم يتغير شيء؛ أعد الجرد للتحقق من الحالة قبل إعادة المحاولة.")
             return
         await msg.reply_text("تم الحذف الجزئي في معاملة واحدة.\nالمحذوف:\n" + P.format_counts(r["deleted"]) + f"\nالمجموع: {r['total']}\nنسخ احتياطية: bk_p_{r['stamp']}_* بنفس الأعداد.")
         return
@@ -970,11 +1108,12 @@ async def purge_forwarded_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
         try:
             r = await asyncio.to_thread(_run)
         except P.PurgeAborted as exc:
-            await msg.reply_text(f"أُلغي التنفيذ ولم يتغير شيء: {str(exc)[:120]}")
+            log.warning("purge_forwarded aborted: %s", str(exc)[:120])
+            await msg.reply_text(f"أُلغي التنفيذ: {_purge_abort_ar(exc)}")
             return
         except Exception as exc:
             log.warning("purge_forwarded failed: error_type=%s", type(exc).__name__)
-            await msg.reply_text(f"فشل التنفيذ ولم يتغير شيء ({type(exc).__name__}).")
+            await msg.reply_text("فشل تنفيذ الحذف (خطأ داخلي) ولم يتغير شيء؛ أعد الجرد للتحقق من الحالة قبل إعادة المحاولة.")
             return
         await msg.reply_text("تم الحذف في معاملة واحدة.\nالمحذوف:\n" + P.format_counts(r["deleted"]) + f"\nالمجموع: {r['total']}\nنسخ احتياطية: bk_{r['stamp']}_* بنفس الأعداد.\nبعد الحذف: كل الأعداد صفر.")
         return
@@ -1153,7 +1292,7 @@ async def ops_counters_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         text = await asyncio.to_thread(_run)
     except Exception as exc:
         log.warning("ops_counters failed: error_type=%s", type(exc).__name__)
-        text = f"تعذّر القراءة ({type(exc).__name__})."
+        text = "تعذّرت قراءة عدّادات التشغيل (خطأ داخلي)؛ لم يتغير أي سجل، أعد المحاولة لاحقًا."
     await update.message.reply_text(text)
 
 
@@ -1177,7 +1316,7 @@ async def active_users_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         text = await asyncio.to_thread(_run)
     except Exception as exc:
         log.warning("active_users failed: error_type=%s", type(exc).__name__)
-        text = f"تعذّر القراءة ({type(exc).__name__})."
+        text = "تعذّرت قراءة عدّ المستخدمين النشطين (خطأ داخلي)؛ لم يتغير أي سجل، أعد المحاولة لاحقًا."
     await update.message.reply_text(text)
 
 
@@ -1200,7 +1339,7 @@ async def watch_items_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         text = await asyncio.to_thread(_run)
     except Exception as exc:
         log.warning("watch_items failed: error_type=%s", type(exc).__name__)
-        text = f"تعذّر القراءة ({type(exc).__name__})."
+        text = "تعذّرت قراءة عناصر المراقبة (خطأ داخلي)؛ لم يتغير أي سجل، أعد المحاولة لاحقًا."
     await update.message.reply_text(text)
 
 
@@ -1219,7 +1358,7 @@ async def protection_counts_cmd(update: Update, context: ContextTypes.DEFAULT_TY
         text = await asyncio.to_thread(_run)
     except Exception as exc:
         log.warning("protection_counts failed: error_type=%s", type(exc).__name__)
-        text = f"تعذّر القراءة ({type(exc).__name__})."
+        text = "تعذّرت قراءة عدّات الحماية (خطأ داخلي)؛ لم يتغير أي سجل، أعد المحاولة لاحقًا."
     await update.message.reply_text(text)
 
 
@@ -1238,7 +1377,7 @@ async def db_defaults_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         text = await asyncio.to_thread(_run)
     except Exception as exc:
         log.warning("db_defaults failed: error_type=%s", type(exc).__name__)
-        text = f"تعذّر القراءة ({type(exc).__name__})."
+        text = "تعذّرت قراءة افتراضيات قاعدة البيانات (خطأ داخلي)؛ لم يتغير أي سجل، أعد المحاولة لاحقًا."
     await update.message.reply_text(text)
 
 
@@ -1267,7 +1406,7 @@ async def verify_gap_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         text = await asyncio.to_thread(_run)
     except Exception as exc:
         log.warning("verify_gap failed: error_type=%s", type(exc).__name__)
-        text = f"تعذّر القراءة ({type(exc).__name__})."
+        text = "تعذّرت قراءة فجوات التحقق (خطأ داخلي)؛ لم يتغير أي سجل، أعد المحاولة لاحقًا."
     await update.message.reply_text(text)
 
 
@@ -1299,7 +1438,7 @@ async def verify_sample_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         text = await asyncio.to_thread(_run)
     except Exception as exc:
         log.warning("verify_sample failed: error_type=%s", type(exc).__name__)
-        text = f"تعذّر القراءة ({type(exc).__name__})."
+        text = "تعذّرت قراءة عيّنة التحقق (خطأ داخلي)؛ لم يتغير أي سجل، أعد المحاولة لاحقًا."
     for i in range(0, len(text), 3800):
         await update.message.reply_text(text[i:i + 3800])
 

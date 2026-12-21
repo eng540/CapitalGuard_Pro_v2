@@ -134,7 +134,8 @@ def test_admin_exact_preview_deletes_only_one_channel_across_colliding_message_n
         assert f"{found[0][1]}:{found[0][2]}/77" in exact and f"{found[1][1]}:{found[1][2]}/77" not in exact
         command = exact.split("/purge_forwarded ")[-1].split()
         assert command[:3] == ["ids", "execute", "1"] and command[-1] == first_post
-        assert "SCOPE_CHANGED" in admin(*command[:-1], second_post)  # same count, different rows
+        scope_reply = admin(*command[:-1], second_post)  # same count, different rows
+        assert "تغيّر نطاق الحذف منذ الجرد" in scope_reply and "SCOPE_CHANGED" not in scope_reply
         assert "الاستخدام" in admin(*command[:-1], "77")           # bare execute is never accepted
         with sessions() as session:
             assert len(session.scalars(select(HistoricalForwardReceipt)).all()) == 2
@@ -153,7 +154,8 @@ def test_admin_exact_preview_deletes_only_one_channel_across_colliding_message_n
             extra_id, extra_batch_id = extra_receipt.id, extra.id
         refused = admin("ids", first_post)
         assert "دراسة واحدة" in refused and "ids execute" not in refused
-        assert "AMBIGUOUS_STUDY_SCOPE" in admin(*command)
+        execute_reply = admin(*command)
+        assert "دراسة واحدة موثّقة" in execute_reply and "AMBIGUOUS_STUDY_SCOPE" not in execute_reply
         with sessions.begin() as session:
             assert len(session.scalars(select(HistoricalForwardReceipt)).all()) == 3
             # Remove the synthetic conflicting receipt only to exercise the previously verified single-study case.
@@ -174,7 +176,8 @@ def test_admin_exact_preview_deletes_only_one_channel_across_colliding_message_n
             assert duplicate.id != found[0][1]
             duplicate_id = duplicate.id
         assert "أكثر من إيصال" in admin("ids", first_post)
-        assert "MULTIPLE_RECEIPTS_FOR_SOURCE_POST" in admin(*command)
+        execute_reply = admin(*command)
+        assert "أكثر من إيصال" in execute_reply and "MULTIPLE_RECEIPTS_FOR_SOURCE_POST" not in execute_reply
         with sessions.begin() as session:
             assert len(session.scalars(select(HistoricalForwardReceipt)).all()) == 3
             session.delete(session.get(HistoricalForwardReceipt, duplicate_id))
@@ -184,7 +187,8 @@ def test_admin_exact_preview_deletes_only_one_channel_across_colliding_message_n
             assert [r.id for r in session.scalars(select(HistoricalForwardReceipt))] == [found[1][1]]
             assert [forwarding.preview_batch(session, batch_id=bid).channel_message_cohort["observed_messages"]
                     for bid, _, _, _ in found] == [0, 1]
-        assert "SCOPE_CHANGED" in admin(*command)  # cannot reuse a stale preview after a successful delete
+        stale_reply = admin(*command)  # cannot reuse a stale preview after a successful delete
+        assert "تغيّر نطاق الحذف منذ الجرد" in stale_reply and "SCOPE_CHANGED" not in stale_reply
         unique = admin("ids", "77")
         assert unique.split("/purge_forwarded ")[-1].split()[-1] == second_post
     finally:

@@ -549,7 +549,7 @@ async def sweep_callback(context) -> None:
             admin_id = getattr(_settings, "TELEGRAM_ADMIN_CHAT_ID", None)
             if admin_id:
                 try:
-                    await context.bot.send_message(chat_id=int(admin_id), text=f"⚠️ {len(pending_notice)} إيصالًا مؤجلًا استنفد محاولات القراءة (AI_READ_EXHAUSTED).")
+                    await context.bot.send_message(chat_id=int(admin_id), text=f"⚠️ {len(pending_notice)} إيصالًا مؤجلًا استنفد محاولات القراءة.")
                 except Exception as exc:
                     log.warning("Receipt exhaust notice send failed: error_type=%s", type(exc).__name__)
                 else:

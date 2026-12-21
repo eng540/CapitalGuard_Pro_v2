@@ -38,7 +38,7 @@ from .historical_signal_materialization_service import (
     HistoricalSignalMaterializationBlocked,
     HistoricalSignalMaterializationService,
 )
-from .historical_signal_service import HistoricalSignalService, HistoricalSignalValidationError
+from .historical_signal_service import HistoricalSignalService, HistoricalSignalValidationError, HistoricalValidationReason
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +56,23 @@ def _safe_validation_reason(exc: BaseException) -> str:
     if isinstance(exc, ValueError) and str(exc).startswith(("Historical bounds", "Historical coverage", "Unsupported historical interval", "max_pages")):
         return str(exc)[:200]  # only our own static bounds/interval messages, so a failed replay is diagnosable
     return "-"
+
+
+def _known_failure_reason(exc: BaseException) -> str | None:
+    """The card's failure code for a replay exception: a known, closed-set code only, never raw text.
+
+    The producer (replay_candles) names its cause on ``exc.reason`` (a
+    ``HistoricalValidationReason``, whose values include the two SANITY_*
+    causes). Only that closed set passes, so the card can name the specific
+    Arabic cause; an unknown code — including an unknown SANITY_* prefix in
+    ``reason`` or in the exception text — stays None and the card shows its
+    honest generic line instead of interpreting an unknown cause.
+    """
+    reason = getattr(exc, "reason", None)
+    value = getattr(reason, "value", reason)
+    if isinstance(value, str) and value in {r.value for r in HistoricalValidationReason}:
+        return value
+    return None
 
 
 def _safe_error_detail(exc: BaseException) -> str:
@@ -1693,7 +1710,7 @@ class HistoricalForwardingService:
                         "replay_status": "FAILED",
                         "reason": error_message,
                         "error_type": type(exc).__name__,
-                        "failure_reason": (_safe_validation_reason(exc).split(":")[0] if _safe_validation_reason(exc).startswith("SANITY_") else None),
+                        "failure_reason": _known_failure_reason(exc),
                         "error_message": "replay failed",
                         "interval": interval,
                         "replay_end": end.isoformat(),
