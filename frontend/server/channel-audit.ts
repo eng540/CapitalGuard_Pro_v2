@@ -46,7 +46,7 @@ const auditItem = z.object({
     "ORIGINAL_REPLAY_NOT_VERIFIED", "ORIGINAL_REPLAY_OUTSIDE_CLAIM_WINDOW",
     "ORIGINAL_REPLAY_INTRACANDLE_ORDER_NOT_PROVEN", "CLAIM_DUPLICATE_TEXT", "CLAIM_PROFIT_BASIS_NOT_PROVEN"]).optional().catch(undefined),
   claimed_target_index: count.optional(), claim_target_hit_at: z.string().optional(),
-  target_count: count.optional(),
+  target_count: count.optional(), window_minutes: id.optional(),
   replay_target_hits: z.array(z.object({ index: count, at: z.string() })).optional(),
   replay_activated_at: z.string().optional(),
   price_source: priceSource.nullable().optional(),
@@ -68,7 +68,8 @@ const publicAudit = z.object({
   scope_limits_source: z.enum(["CONFIRMED", "LEGACY_LINK_ONLY", "LEGACY_UNRECORDED_RESERVATION"])
     .nullable().optional(), observed: count,
   observed_at: z.string().nullable(), scope_start: z.string().nullable(), scope_end: z.string().nullable(),
-  limit_reached: z.boolean(), scope_complete: z.boolean(), window_hours: id, min_sample: id,
+  limit_reached: z.boolean(), scope_complete: z.boolean(), window_hours: id,
+  relative_window_minutes: id.optional(), min_sample: id,
   min_coverage_percent: count.max(100), report, price_sources: z.array(priceSource),
   items: z.array(auditItem).optional(),
 }).refine(a => a.report.sample_outcomes === null || (a.scope_complete && a.phase === "FINISHED" && a.report.pending === 0 &&

@@ -1,6 +1,6 @@
 import React, { useRef, useState, type FormEvent } from "react";
 import { channelAuditCopy as copy } from "@shared/arabic-user-copy.generated";
-import { channelAuditScopeLimits } from "@shared/channel-audit-limits.generated";
+import { channelAuditScopeLimits, channelAuditSimulationWindows } from "@shared/channel-audit-limits.generated";
 import { inspectTelegramAuditLink, telegramPostIDs, type TelegramAuditLink } from "@/lib/telegram-audit-link";
 import { Button } from "@/components/ui/button";
 import type { CoreAnalystPublicationStatus } from "../../../server/core-adapter";
@@ -96,7 +96,7 @@ export function ChannelAuditLinkCheck({ sourceUri, onUseAsSource, onReadDelivery
           <p>{copy.linkShapeOnly.detail}</p>
           <p><bdi dir="ltr" className="break-all font-mono text-xs text-cyan-200">{result.uri}</bdi></p>
           {result.kind === "public-post" ? <><p>{copy.messageLink}</p><p>لا يتسع الطلب تلقائياً إلى القناة.</p></> :
-            <p>إذا أُتيح التدقيق: عينة من الصفحة العامة، حتى {channelAuditScopeLimits.maxPosts} منشوراً ظاهراً عبر {channelAuditScopeLimits.maxPages} صفحات خلال مهلة قراءة {channelAuditScopeLimits.readBudgetSeconds} ثانية. نافذة المحاكاة 24 ساعة من وقت النشر الظاهر. لا وسائط أو تعديلات لاحقة أو قراءة خاصة.</p>}
+            <p>إذا أُتيح التدقيق: عينة من الصفحة العامة، حتى {channelAuditScopeLimits.maxPosts} منشوراً ظاهراً عبر {channelAuditScopeLimits.maxPages} صفحات خلال مهلة قراءة {channelAuditScopeLimits.readBudgetSeconds} ثانية. نافذة المحاكاة {channelAuditSimulationWindows.windowHours} ساعة من وقت النشر الظاهر، وللهدف النسبي المثبت من التعبئة الفعلية {channelAuditSimulationWindows.relativeWindowMinutes} دقيقة (16 ساعة و40 دقيقة) لا 24 ساعة. لا وسائط أو تعديلات لاحقة أو قراءة خاصة.</p>}
         </>}
         {result && result.kind !== "invalid" && <>
           <p className="text-xs text-muted-foreground"><span>{copy.noAuditedMessages}</span>{" "}<span>{copy.notFullChannel}</span></p>

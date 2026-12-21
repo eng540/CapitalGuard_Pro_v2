@@ -32,6 +32,13 @@ MAX_PUBLIC_PAGES = 10
 PUBLIC_READ_BUDGET_SECONDS = 45
 MIN_FULL_REPLAYS = 30
 MIN_REPLAY_COVERAGE_PERCENT = 80
+# Two simulation windows, both declared wherever either is announced. A
+# written-level plan replays 24 hours from its visible publish time. A
+# percent target proven from the actual fill is a G6 relative study bounded
+# to 1000 one-minute candles (16h40m) by contract -- never 1440 -- so no
+# surface may announce that row as a 24-hour replay.
+SIMULATION_WINDOW_HOURS = 24
+RELATIVE_SIMULATION_WINDOW_MINUTES = 1000
 
 def current_scope_limits() -> dict:
     """Limits a new audit run is created and read under, for its receipt."""

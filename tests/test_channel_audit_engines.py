@@ -446,6 +446,9 @@ async def test_explicit_percent_source_reaches_existing_replay_gate(isolated, mo
             assert session.scalars(select(HistoricalReplayRun)).first() is None
             return
         assert by_id["31"]["state"] == "FULL_REPLAY"
+        # The percent row announces its actual G6 window, never 24 hours.
+        assert by_id["31"]["window_minutes"] == 1000
+        assert saved["window_hours"] == 24 and saved["relative_window_minutes"] == 1000
         assert saved["report"]["coverage"] == {"numerator": 1, "denominator": 1}
         signal = session.scalars(select(HistoricalSignal)).one()
         assert [str(t["price"]) for t in signal.targets] == ["106.7"]

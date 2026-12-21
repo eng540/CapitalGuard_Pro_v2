@@ -2,7 +2,7 @@ import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { channelAuditCopy as copy } from "@shared/arabic-user-copy.generated";
-import { channelAuditScopeLimits } from "@shared/channel-audit-limits.generated";
+import { channelAuditScopeLimits, channelAuditSimulationWindows } from "@shared/channel-audit-limits.generated";
 import type { PublicChannelAudit } from "../../../server/channel-audit";
 
 const mock = vi.hoisted(() => ({
@@ -19,7 +19,7 @@ const saved: PublicChannelAudit = {
   id: 91, link: "https://t.me/arabic_example", kind: "PUBLIC_CHANNEL_PREVIEW", phase: "FINISHED",
   failure: null, pages: 3, max_pages: 3, max_posts: 60, read_budget_seconds: 12, observed: 60,
   observed_at: "2026-12-18T10:00:00Z", scope_start: "2026-10-17T10:00:00Z", scope_end: "2026-12-16T10:00:00Z",
-  limit_reached: true, scope_complete: true, window_hours: 24, min_sample: 30, min_coverage_percent: 80,
+  limit_reached: true, scope_complete: true, window_hours: 24, relative_window_minutes: 1000, min_sample: 30, min_coverage_percent: 80,
   report: { observed: 60, denominator: 53, excluded: 7, non_auditable: 45, fully_replayed: 8, pending: 0,
     coverage: { numerator: 8, denominator: 53 }, exclusion_reasons: { DUPLICATE_TEXT: 7 },
     non_auditable_reasons: { EDIT_MARKER_VISIBLE: 4, STANDALONE_LEVELS_NOT_PROVEN: 41 }, sample_outcomes: null },
@@ -256,8 +256,9 @@ describe("one paste, scope and evidence journey", () => {
     preview();
     // The promise announces the generated mirror of the reader's own limits.
     expect(channelAuditScopeLimits).toEqual({maxPosts: 200, maxPages: 10, readBudgetSeconds: 45});
+    expect(channelAuditSimulationWindows).toEqual({windowHours: 24, relativeWindowMinutes: 1000});
     expect(screen.getByRole("region", {name: previewLabel}).textContent)
-      .toMatch(new RegExp(`${channelAuditScopeLimits.maxPosts} منشوراً ظاهراً عبر ${channelAuditScopeLimits.maxPages} صفحات خلال مهلة قراءة ${channelAuditScopeLimits.readBudgetSeconds} ثانية.*24 ساعة`));
+      .toMatch(new RegExp(`${channelAuditScopeLimits.maxPosts} منشوراً ظاهراً عبر ${channelAuditScopeLimits.maxPages} صفحات خلال مهلة قراءة ${channelAuditScopeLimits.readBudgetSeconds} ثانية.*24 ساعة.*1000 دقيقة.*لا 24 ساعة`));
     expect(screen.getByText(saved.link).closest("a")).toBeNull();
     expect(mock.start).not.toHaveBeenCalled();
     expect(props.onUseAsSource).not.toHaveBeenCalled();
