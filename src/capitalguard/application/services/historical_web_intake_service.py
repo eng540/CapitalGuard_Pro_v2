@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
@@ -23,6 +24,9 @@ from capitalguard.infrastructure.db.repository import ParsingRepository
 
 from .channel_audit_public_reader import PublicChannelSnapshot
 from .channel_audit_scope import PUBLIC_PREVIEW_BATCH_STATUS, PUBLIC_PREVIEW_MODE, PUBLIC_PREVIEW_SOURCE
+
+
+log = logging.getLogger(__name__)
 
 
 class HistoricalWebIntakeError(ValueError):
@@ -96,6 +100,17 @@ class HistoricalWebIntakeService:
     def _missing_from_parser(data: dict[str, Any]) -> list[str]:
         required = ("asset", "side", "entry", "stop_loss", "targets")
         return [field for field in required if not data.get(field)]
+
+    @staticmethod
+    def _preview_error_ar(exc: BaseException) -> str:
+        """Arabic classification of a preview failure (display only).
+
+        The exception text is internal vocabulary and is never stored in the
+        preview the owner can open; the type stays in the server log.
+        """
+        if isinstance(exc, HistoricalSignalValidationError):
+            return "قيم هذا السجل لم تجتز فحص الصلاحية، فلم تُعتمد قراءته؛ السجل محفوظ للمراجعة."
+        return "تعذّر استخراج قيم هذا السجل (بيانات غير صالحة)؛ السجل محفوظ للمراجعة."
 
     def _preview_without_source(self, raw_text: str | None) -> dict[str, Any]:
         # Rules reader stopped (owner 50594998): a web preview has no reading until the AI reads it.
@@ -480,6 +495,7 @@ class HistoricalWebIntakeService:
                 }
                 staged += 1
             except (HistoricalSignalValidationError, ValueError, TypeError) as exc:
+                log.warning("historical web preview failed for receipt %s: error_type=%s", receipt.id, type(exc).__name__)
                 receipt.metadata_json = {
                     **metadata,
                     "historical_preview": {
@@ -489,7 +505,7 @@ class HistoricalWebIntakeService:
                         "missing_fields": [],
                         "conflicting_fields": [],
                         "source_verification": metadata["source_verification"],
-                        "error": str(exc)[:255],
+                        "error_ar": self._preview_error_ar(exc),
                     },
                 }
                 staged += 1

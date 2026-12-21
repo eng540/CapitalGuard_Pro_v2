@@ -238,7 +238,7 @@ def test_t6_sweep_sends_the_one_time_admin_notice(rr_db, monkeypatch):
 
     bot = Bot()
     asyncio.run(rr.sweep_callback(SimpleNamespace(bot=bot)))
-    assert len(bot.sent) == 1 and "AI_READ_EXHAUSTED" in bot.sent[0] and "1" in bot.sent[0]
+    assert len(bot.sent) == 1 and "AI_READ_EXHAUSTED" not in bot.sent[0] and "1" in bot.sent[0] and "استنفد محاولات القراءة" in bot.sent[0]
     asyncio.run(rr.sweep_callback(SimpleNamespace(bot=bot)))
     assert len(bot.sent) == 1  # no repeated notice once the send succeeded
 

@@ -21,6 +21,121 @@ def _short(v: Any, n: int = 700) -> str:
     return t if len(t) <= n else t[:n] + "…"
 
 
+# Arabic naming for every stored failure value the owner can be shown here
+# (AI failure class, retry last class, replay failure reason, retry-queue
+# last error). The stored value is internal vocabulary -- an ``AI_*`` /
+# ``SANITY_*`` code, a static provider message, ``AGG_TRADES_UNAVAILABLE:
+# <Exception>``, or a bare exception class name -- so it is named in Arabic
+# and never printed raw. An unknown value gets an honest generic Arabic
+# line; the stored record itself keeps the detail for the logs/records.
+_FAILURE_AR = {
+    "AiProviderError": "خدمة قراءة الذكاء الاصطناعي غير متاحة",
+    "AI_PROVIDER_UNAVAILABLE": "خدمة قراءة الذكاء الاصطناعي غير متاحة",
+    "provider_unavailable": "خدمة قراءة الذكاء الاصطناعي غير متاحة",
+    "AI_AI_UNREACHABLE": "تعذّر الوصول إلى خدمة قراءة الذكاء الاصطناعي",
+    "AI_LLM_UNEXPECTED": "رد غير متوقع من خدمة قراءة الذكاء الاصطناعي",
+    "AI_PROVIDER_RATE_LIMITED": "خدمة قراءة الذكاء الاصطناعي مشغولة مؤقتًا (حد الاستخدام)",
+    "provider_rate_limited": "خدمة قراءة الذكاء الاصطناعي مشغولة مؤقتًا (حد الاستخدام)",
+    "AI_DEADLINE": "انتهت مهلة قراءة الذكاء الاصطناعي",
+    "BAD_REPLY": "رد غير قابل للفهم من خدمة قراءة الذكاء الاصطناعي",
+    "AI_NOT_CONFIGURED": "قارئ الذكاء الاصطناعي غير مهيأ",
+    "SINGLE_TRUTH_NOT_CONFIGURED": "قارئ الذكاء الاصطناعي غير مهيأ",
+    "SINGLE_TRUTH_READER_DISABLED": "قارئ الذكاء الاصطناعي موقوف",
+    "SINGLE_TRUTH_PENDING": "قراءة الذكاء الاصطناعي لم تكتمل بعد",
+    "SINGLE_TRUTH_UNREADABLE": "قراءة الذكاء الاصطناعي غير قابلة للفهم بعد إعادة الطلب",
+    "PROVIDER_FAILURE": "تعذّر مزوّد قراءة الذكاء الاصطناعي",
+    "AI_MALFORMED_OUTPUT": "قراءة ذكاء اصطناعي بصيغة غير صالحة",
+    "AI_EMPTY_READ": "قراءة ذكاء اصطناعي فارغة",
+    "AI_MULTIPLE_SIGNALS": "أكثر من خطة تداول في رسالة واحدة",
+    "AI_UNVERIFIED_FIELDS": "حقول قراءة لم تُتحقق في نص الرسالة",
+    # AI_UNVERIFIED is the expected gated outcome when some price fields
+    # could not be matched to the source text: the flagged values stay
+    # in the record for review (historical_ai_shadow.gate_ai_decision).
+    "AI_UNVERIFIED": "قراءة ذكاء اصطناعي لم يكتمل التحقق من بعض حقولها في نص الرسالة، وقيمها المعلّمة محفوظة للمراجعة",
+    # VERDICT_SENT is not an error: the shortened verdict already went
+    # out and the job keeps retrying in the queue (historical_ai_retry).
+    "VERDICT_SENT": "أُرسل الرد المختصر والعمل في الطابور",
+    "SANITY_ENTRY_IMPLAUSIBLE": "سعر دخول يبعد 10 أضعاف أو أكثر عن سعر السوق وقت النشر",
+    "SANITY_TARGET_WRONG_SIDE": "هدف في الجهة الخاطئة من سعر الدخول",
+    "INVALID_OHLCV_VALUES": "بيانات شموع تاريخية غير صالحة",
+    "CANDLE_AFTER_REPLAY_END": "شمعة تاريخية بعد نهاية فترة المحاكاة",
+    "PROVIDER_UNAVAILABLE": "تعذّر جلب بيانات السوق التاريخية من المصدر",
+    "HistoricalMarketProviderError": "تعذّر جلب بيانات السوق التاريخية من المصدر",
+    "HistoricalProviderThrottled": "مصدر بيانات السوق التاريخية حجب الطلبات مؤقتًا",
+    "HistoricalSignalValidationError": "بيانات الرسالة أو فترة المحاكاة لم تجتز فحص الصلاحية",
+}
+
+
+def failure_ar(value: Any) -> str:
+    """Arabic name for a stored failure class/reason/code (display only)."""
+    text = str(value or "").strip()
+    if not text:
+        return "-"
+    code = text.split(":", 1)[0].strip()
+    if code in _FAILURE_AR:
+        return _FAILURE_AR[code]
+    if code == "AGG_TRADES_UNAVAILABLE":
+        return "تعذّر جلب الصفقات المجمعة لحسم ترتيب الأحداث داخل الشمعة"
+    low = text.lower()
+    if "no evidence" in low:
+        return "لا شموع مكتملة من المنصة للفترة المطلوبة"
+    if text.startswith(("Historical candle", "Aggregate trade")) or "throttled by provider" in low or "provider throttle" in low:
+        return "تعذّر جلب بيانات السوق التاريخية من المصدر"
+    return "تعذّر داخلي دون وصف عربي معروف (التفصيل محفوظ في السجل)"
+
+
+# The routing record stores ``failure_class or outcome`` in
+# ``unresolved_reasons`` (historical_ai_routing_record), so an outcome value
+# can reach this face through either field. Known outcomes are named in
+# Arabic; anything else goes through ``failure_ar`` (known failure name or
+# the honest generic line) -- never the raw stored value.
+_OUTCOME_AR = {
+    "AI_PARSED": "قراءة ذكاء اصطناعي مكتملة",
+    "AI_UNVERIFIED": "قراءة ذكاء اصطناعي لم يكتمل التحقق من بعض حقولها في نص الرسالة، وقيمها المعلّمة محفوظة للمراجعة",
+    "NON_SIGNAL": "ليست توصية تداول",
+}
+
+
+def _reason_ar(value: Any) -> Any:
+    """Arabic display for one stored unresolved reason / outcome value.
+
+    Legitimate operational values (a count, a timing) are shown as stored;
+    every string is internal vocabulary and is named in Arabic, known or
+    unknown -- a raw class name or code never reaches the owner face.
+    """
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value
+    text = str(value or "").strip()
+    if text in _OUTCOME_AR:
+        return _OUTCOME_AR[text]
+    return failure_ar(value)
+
+
+_FAILURE_KEYS = frozenset({"failure_class", "last_class", "failure_reason", "last_error_code", "error_code", "class"})
+
+
+def _failure_values_ar(value: Any) -> Any:
+    """Copy of a stored dict/list with failure-bearing values named in Arabic.
+
+    Only failure keys (and a raw ``AGG_TRADES_UNAVAILABLE:<Exception>`` /
+    ``reason`` string of that shape) are rewritten; every other operational
+    value the owner asked to inspect is shown as stored.
+    """
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            if k in _FAILURE_KEYS and isinstance(v, (str, type(None))):
+                out[k] = failure_ar(v) if v else v
+            elif k == "reason" and isinstance(v, str) and v.split(":", 1)[0].strip() == "AGG_TRADES_UNAVAILABLE":
+                out[k] = failure_ar(v)
+            else:
+                out[k] = _failure_values_ar(v)
+        return out
+    if isinstance(value, list):
+        return [_failure_values_ar(v) for v in value]
+    return value
+
+
 def inspect_receipt(session, source_message_id: int, limit: int = 2) -> str:
     from capitalguard.application.services.historical_ai_shadow import RECORD_KEY
     from capitalguard.infrastructure.db.models import HistoricalForwardReceipt
@@ -40,7 +155,14 @@ def inspect_receipt(session, source_message_id: int, limit: int = 2) -> str:
         md = r.metadata_json or {}
         rec = md.get(RECORD_KEY) or {}
         out.append(f"إيصال {r.id} | مصدر {r.source_chat_id}/{r.source_message_id} | نشر {r.source_message_timestamp} | حالة {r.validation_status}")
-        out.append("سجل AI_FIRST: " + (_short({k: rec.get(k) for k in _REC_SCALARS if rec.get(k) not in (None, [], {})}) if rec else "لا يوجد"))
+        _rec_view = {k: rec.get(k) for k in _REC_SCALARS if rec.get(k) not in (None, [], {})}
+        if _rec_view.get("failure_class"):
+            _rec_view["failure_class"] = failure_ar(_rec_view["failure_class"])
+        if _rec_view.get("outcome"):
+            _rec_view["outcome"] = _reason_ar(_rec_view["outcome"])
+        if isinstance(_rec_view.get("unresolved_reasons"), list):
+            _rec_view["unresolved_reasons"] = [_reason_ar(x) for x in _rec_view["unresolved_reasons"]]
+        out.append("سجل AI_FIRST: " + (_short(_rec_view) if rec else "لا يوجد"))
         data = rec.get("data") or rec.get("candidate") or {}
         if isinstance(data, dict):
             keep = {k: data.get(k) for k in ("asset", "side", "market", "entry", "entry_high", "entry_kind", "entry_type", "stop_loss", "targets", "status", "event_kind") if k in data}
@@ -51,8 +173,8 @@ def inspect_receipt(session, source_message_id: int, limit: int = 2) -> str:
         out.append("مفاتيح metadata: " + ", ".join(sorted(str(k) for k in md.keys()))[:300])
         # Retry bookkeeping (counts, classes, ISO times only; no secrets, no provider text): initial failed-read class
         # (ai_read_failure), attempt count and last attempt time (ai_retry.n / last_at), final mark (notified).
-        out.append("فشل القراءة الأولى: " + _short(md.get("ai_read_failure") or {}, 300))
-        out.append("إعادة المحاولة: " + _short(md.get("ai_retry") or {}, 300))
+        out.append("فشل القراءة الأولى: " + _short(_failure_values_ar(md.get("ai_read_failure") or {}), 300))
+        out.append("إعادة المحاولة: " + _short(_failure_values_ar(md.get("ai_retry") or {}), 300))
         sigs = []
         if r.evidence_id:
             sigs = session.query(HistoricalSignal).filter(HistoricalSignal.evidence_id == r.evidence_id).limit(2).all()
@@ -63,7 +185,7 @@ def inspect_receipt(session, source_message_id: int, limit: int = 2) -> str:
                 out.append(
                     f"  تشغيل {run.id} حالة={run.status} نافذة={run.window_start}→{run.window_end} فعلي={run.actual_start}→{run.actual_end} "
                     f"تغطية={run.coverage_status}/{run.coverage_ratio} فاصل={run.interval} مصدر={run.data_source} جودة={run.quality_status} "
-                    f"غموض={run.ambiguity_status} فشل={run.failure_reason} وصف={_short(run.provider_metadata, 300)}"
+                    f"غموض={run.ambiguity_status} فشل={failure_ar(run.failure_reason) if run.failure_reason else '-'} وصف={_short(run.provider_metadata, 300)}"
                 )
             evs = (
                 session.query(HistoricalSignalEvent)
@@ -73,7 +195,7 @@ def inspect_receipt(session, source_message_id: int, limit: int = 2) -> str:
                 .all()
             )
             for e in evs:
-                out.append(f"  حدث {e.event_type} @ {e.event_timestamp} سعر={e.price} حالة={e.replay_status} بيانات={_short(e.event_data, 260)}")
+                out.append(f"  حدث {e.event_type} @ {e.event_timestamp} سعر={e.price} حالة={e.replay_status} بيانات={_short(_failure_values_ar(e.event_data), 260)}")
         out.append("—")
     return "\n".join(out)[:3900]
 
@@ -244,8 +366,10 @@ def ops_counters(session) -> str:
         .filter(AiRetryJob.status.in_(("QUEUED", "RUNNING", "EXHAUSTED")))
         .group_by(AiRetryJob.status, AiRetryJob.last_error_code).all()
     )
+    # VERDICT_SENT is a state, not an error: the shortened verdict
+    # already went out and the job is still queued for retry.
     open_lines = [
-        f"  {st} خطأ={err or '-'} عدد={n} محاولات={lo}..{hi} أقدم موعد={nx.isoformat() if nx else '-'} أقدم إنشاء={cr.isoformat() if cr else '-'}"
+        f"  {st} {'حالة' if err == 'VERDICT_SENT' else 'خطأ'}={failure_ar(err)} عدد={n} محاولات={lo}..{hi} أقدم موعد={nx.isoformat() if nx else '-'} أقدم إنشاء={cr.isoformat() if cr else '-'}"
         for st, err, n, lo, hi, nx, cr in open_jobs
     ]
     zero = (

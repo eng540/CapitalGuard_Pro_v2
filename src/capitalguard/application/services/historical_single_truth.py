@@ -177,13 +177,19 @@ def review_reasons_ar(record: Any) -> list:
         return review_reason_lines(record)
     if not isinstance(record, dict) or record.get("mode") != RECORD_MODE:
         return []
+    # Only a field with a known Arabic name is named beside its reason; the
+    # stored field name itself is internal vocabulary and stays off the card.
+    field_ar = {"asset": "الأصل", "side": "الاتجاه", "entry": "الدخول", "entry_high": "أعلى نطاق الدخول",
+                "stop_loss": "وقف الخسارة", "targets": "الأهداف", "leverage": "الرافعة", "market": "السوق",
+                "stop_close": "شرط الوقف"}
     lines, seen = [], set()
     for r in record.get("reasons") or []:
         code, fld = str(r.get("code")), str(r.get("field"))
         text = REASON_AR.get(code)
         if text and (code, fld) not in seen:
             seen.add((code, fld))
-            lines.append(f"{text} ({fld})")
+            label = field_ar.get(fld.split("[")[0])
+            lines.append(f"{text} ({label})" if label else text)
     return lines
 
 

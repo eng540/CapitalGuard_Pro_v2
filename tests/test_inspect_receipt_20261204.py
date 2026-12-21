@@ -29,7 +29,9 @@ def test_retry_state_and_initial_read_failure_are_printed():
         def query(self, model): return _Q([row])
 
     out = inspect_receipt(S(), 7)
-    assert "provider_unavailable" in out and '"n": 6' in out and "notified" in out
+    # The stored failure class is named in Arabic, never printed raw.
+    assert "provider_unavailable" not in out and "خدمة قراءة الذكاء الاصطناعي غير متاحة" in out
+    assert '"n": 6' in out and "notified" in out
 
 
 def test_command_is_registered_for_admin_only():

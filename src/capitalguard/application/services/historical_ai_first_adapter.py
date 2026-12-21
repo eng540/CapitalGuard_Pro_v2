@@ -50,7 +50,30 @@ REASON_AR = {
 }
 
 _FIELD_AR = {
-    "stop_close": "شرط الوقف", "asset": "الأصل", "side": "الاتجاه", "entry": "الدخول", "stop_loss": "وقف الخسارة", "targets": "الأهداف",
+    "stop_close": "شرط الوقف", "stop_close_frame": "إطار إغلاق الوقف", "asset": "الأصل", "side": "الاتجاه",
+    "entry": "الدخول", "entry_high": "أعلى نطاق الدخول", "stop_loss": "وقف الخسارة", "targets": "الأهداف",
+    "leverage": "الرافعة", "market": "السوق",
+}
+
+# Arabic meaning of every stored failure class that can reach a review card.
+# The class itself is internal vocabulary (an ``AI_*`` code, or the mixed-case
+# ``AiProviderError`` type name the routing layer records): it is named in
+# Arabic here and never printed raw beside its own explanation.
+_FAILURE_AR = {
+    "AiProviderError": "خدمة قراءة الذكاء الاصطناعي كانت غير متاحة وقت المعالجة؛ الرسالة محفوظة ويمكن إعادة إرسالها لاحقًا",
+    "AI_PROVIDER_UNAVAILABLE": "خدمة قراءة الذكاء الاصطناعي كانت غير متاحة وقت المعالجة؛ الرسالة محفوظة ويمكن إعادة إرسالها لاحقًا",
+    "AI_AI_UNREACHABLE": "تعذّر الوصول إلى خدمة قراءة الذكاء الاصطناعي وقت المعالجة؛ الرسالة محفوظة ويمكن إعادة إرسالها لاحقًا",
+    "AI_LLM_UNEXPECTED": "خدمة قراءة الذكاء الاصطناعي ردّت ردًا غير متوقع؛ الرسالة محفوظة ويمكن إعادة إرسالها لاحقًا",
+    # No re-read promise here: scheduling is conditional on the retry flag and receipt eligibility,
+    # neither of which this stored class alone proves. Busy + saved + resend, like the other classes.
+    "AI_PROVIDER_RATE_LIMITED": "خدمة قراءة الذكاء الاصطناعي مشغولة مؤقتًا (حد الاستخدام)؛ الرسالة محفوظة ويمكن إعادة إرسالها لاحقًا",
+    "AI_DEADLINE": "انتهت مهلة قراءة الذكاء الاصطناعي قبل اكتمالها؛ الرسالة محفوظة ويمكن إعادة إرسالها لاحقًا",
+    "BAD_REPLY": "ردّ خدمة قراءة الذكاء الاصطناعي لم يكن قابلًا للفهم؛ الرسالة محفوظة ويمكن إعادة إرسالها لاحقًا",
+    "AI_NOT_CONFIGURED": "قارئ الذكاء الاصطناعي غير مهيأ حاليًا؛ الرسالة محفوظة دون قراءة",
+    "AI_MALFORMED_OUTPUT": "قراءة الذكاء الاصطناعي جاءت بصيغة غير صالحة فلم تُعتمد",
+    "AI_EMPTY_READ": "قراءة الذكاء الاصطناعي جاءت فارغة فلم تُعتمد",
+    "AI_MULTIPLE_SIGNALS": "الرسالة تحوي أكثر من خطة تداول؛ أرسل كل خطة في رسالة مستقلة",
+    "AI_UNVERIFIED_FIELDS": "تعذّر التحقق من بعض حقول القراءة في نص الرسالة",
 }
 
 
@@ -375,9 +398,18 @@ def review_reason_lines(record: Any, raw_text: Optional[str] = None) -> list:
     """Arabic lines naming each blocker with its field, for the card of a record that cannot be replayed yet."""
     lines, seen = [], set()
     for code, field in blockers(record, raw_text):
-        base = REASON_AR.get(code) or REASON_AR.get(str(field)) or "سبب غير محدد في القراءة"
-        label = _FIELD_AR.get(field.split("[")[0], field)
-        line = f"{base} ({label})" if field not in ("record", "text", "contract", "reading") else base
+        if code == "FAILURE":
+            # The field here is the stored failure class itself: name its
+            # Arabic meaning, never the class/code in parentheses.
+            base = _FAILURE_AR.get(str(field), REASON_AR["FAILURE"])
+            label = None
+        else:
+            base = REASON_AR.get(code) or REASON_AR.get(str(field)) or "سبب غير محدد في القراءة"
+            # Only a field with a known Arabic name is named; any other field
+            # value (a failure class, an outcome, an unresolved-reason code)
+            # is internal vocabulary and stays off the card.
+            label = _FIELD_AR.get(field.split("[")[0])
+        line = f"{base} ({label})" if label else base
         if code == "UNREAD" and isinstance(record, dict) and record.get("unread_numbers"):
             _legs = entry_leg_numbers(record, raw_text)
             _rest = [str(n) for n in record["unread_numbers"] if str(n) not in _legs]

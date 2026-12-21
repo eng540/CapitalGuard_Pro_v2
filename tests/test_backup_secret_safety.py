@@ -177,13 +177,16 @@ async def test_telegram_send_errors_type_only(monkeypatch, tmp_path, caplog):
         async def __aexit__(self, *a):
             return False
 
+        async def aclose(self):
+            await self.__aexit__()
+
         async def post(self, url, **k):
             raise httpx.ConnectError(f"failed for {url}")
 
     monkeypatch.setattr(bs.httpx, "AsyncClient", C)
     caplog.set_level(logging.DEBUG)
     ok = await bs.BackupService.send_backup_to_telegram(str(f), token, "1")
-    assert ok is False
+    assert ok == "NOT_SENT"
     assert token not in caplog.text and "ConnectError" in caplog.text
 
 
@@ -239,23 +242,27 @@ def test_url_sslmode_still_forwarded_with_minimal_env(monkeypatch):
         assert env["PGCONNECT_TIMEOUT"] == "7"
 
 
-def test_safe_failure_label_generic_and_type_code_only():
-    assert ac._safe_failure_label(bs.BackupError("pg_dump failed", 1)) == "BackupError: pg_dump failed (code 1)"
+def test_safe_failure_label_arabic_cause_and_exit_code_only():
+    # Arabic cause + exit code named in Arabic; never the class name or raw text.
+    assert ac._safe_failure_label(bs.BackupError("pg_dump failed", 1)) == (
+        "فشلت أداة إنشاء النسخة الاحتياطية (رمز خروج الأداة: 1)"
+    )
     assert ac._safe_failure_label(bs.BackupError("invalid database configuration")) == (
-        "BackupError: invalid database configuration"
+        "إعدادات قاعدة البيانات غير صالحة"
     )
     leak = Exception(f"postgresql://cguser:{SECRET}@{HOST_MARK}/cgdb")
-    assert ac._safe_failure_label(leak) == "Exception"  # type only, never the message
+    assert ac._safe_failure_label(leak) == "خطأ داخلي غير متوقع"  # never the type or the message
 
 
 @pytest.mark.asyncio
-async def test_cmd_backup_reply_shows_type_and_code_for_backup_error(monkeypatch):
+async def test_cmd_backup_reply_shows_arabic_cause_and_exit_code(monkeypatch):
     monkeypatch.setattr(ac.settings, "TELEGRAM_ADMIN_CHAT_ID", "7", raising=False)
     monkeypatch.setattr(ac.BackupService, "create_backup", AsyncMock(side_effect=bs.BackupError("pg_dump failed", 1)))
     upd, msg = _upd()
     await ac.cmd_backup(upd, SimpleNamespace())
     last = msg.reply_text.await_args_list[-1]
-    assert "BackupError: pg_dump failed (code 1)" in last.args[0]
+    assert "فشل إنشاء النسخة الاحتياطية: فشلت أداة إنشاء النسخة الاحتياطية (رمز خروج الأداة: 1)" in last.args[0]
+    assert "BackupError" not in last.args[0] and "pg_dump failed" not in last.args[0]
     assert "server logs" not in last.args[0] and "سجلات" not in last.args[0]
 
 
@@ -345,7 +352,8 @@ async def test_restore_error_replies_failure_only_and_cleans_staging(setup, monk
     assert not path.exists() and not context.user_data
     text = reply.await_args.args[0]
     assert reply.await_count == 1 and 'فشل الاسترجاع' in text and 'بنجاح' not in text
-    assert 'code 3' in text and 'synthetic.sql' not in text
+    assert 'رمز خروج الأداة: 3' in text and 'synthetic.sql' not in text
+    assert 'BackupError' not in text and 'psql restore failed' not in text
 
 
 @pytest.mark.asyncio

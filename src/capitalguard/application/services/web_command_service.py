@@ -288,6 +288,21 @@ class WebCommandService:
         } for row in receipts]
         staged_ids = [row.id for row in receipts if row.validation_status == "STAGED"]
         digest = hashlib.sha256(json.dumps([terms, staged_ids, contents], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        # Visible projection only (the digest above still covers the stored
+        # contents, so a snapshot already shown stays valid): a stored raw
+        # exception text under ``error`` never reaches the owner preview.
+        # Its Arabic classification (``error_ar``) is what is shown; a legacy
+        # row that only has the raw text gets the generic Arabic line, and
+        # the translated rejection reason beside it is unchanged.
+        visible = []
+        for item in contents:
+            basis = item.get("content_basis")
+            if isinstance(basis, dict) and "error" in basis:
+                basis = {k: v for k, v in basis.items() if k != "error"}
+                basis.setdefault("error_ar", "تعذّر استخراج قيم هذا السجل؛ السجل محفوظ للمراجعة.")
+                item = {**item, "content_basis": basis}
+            visible.append(item)
+        contents = visible
         return {**terms, "contents": contents, "snapshot": digest, "receipt_ids": staged_ids,
                 "can_approve": batch.accepted_records > 0 and len(staged_ids) == batch.accepted_records}
 

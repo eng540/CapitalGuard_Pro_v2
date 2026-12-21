@@ -40,7 +40,8 @@ def test_open_retry_jobs_show_attempts_error_and_due_time():
     s.add(AiRetryJob(update_id=3, telegram_user_id=1, chat_id=1, status="QUEUED", attempts=4, last_error_code="PROVIDER_FAILURE"))
     s.commit()
     out = ops_counters(s)
-    assert "QUEUED خطأ=PROVIDER_FAILURE عدد=1 محاولات=4..4" in out and "أقدم موعد=" in out
+    assert "QUEUED خطأ=تعذّر مزوّد قراءة الذكاء الاصطناعي عدد=1 محاولات=4..4" in out and "أقدم موعد=" in out
+    assert "PROVIDER_FAILURE" not in out
 
 
 def test_modes_line_shows_only_the_two_flags(monkeypatch):
@@ -58,3 +59,18 @@ def test_modes_line_labels_bot_process_only_and_truncates(monkeypatch):
     assert "قيمة عملية البوت فقط" in out
     line = [l for l in out.splitlines() if "HISTORICAL_AI_ROUTING_MODE" in l][0]
     assert "INJECTED" not in line and "X" * 81 not in line
+
+
+def test_verdict_sent_is_named_as_state_not_error():
+    # VERDICT_SENT: the shortened verdict already went out and the job
+    # keeps retrying -- /ops_counters must name that meaning, not an
+    # internal error.
+    s = _session()
+    s.add(AiRetryJob(update_id=4, telegram_user_id=1, chat_id=1, status="QUEUED",
+                     attempts=4, last_error_code="VERDICT_SENT"))
+    s.commit()
+    out = ops_counters(s)
+    assert "حالة=أُرسل الرد المختصر والعمل في الطابور" in out
+    assert "VERDICT_SENT" not in out and "خطأ داخلي" not in out
+    line = [l for l in out.splitlines() if "الرد المختصر" in l][0]
+    assert "خطأ=" not in line
