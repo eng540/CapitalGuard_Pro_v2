@@ -53,8 +53,11 @@ Mapping Rules:
   ("stop on daily timeframe", "SL 0.31 (4H)", "H1 close above") is also a candle-close stop: read it yourself and set
   "stop_close". The system never guesses or fills a stop timeframe for you; if you leave it null it stays unread.
 - Target shares: when the post states how much to close at each target ("25% each", "50/30/20", "TP1 30%"), return each
-  target as {"price": number, "close_percent": number}, expanding "X% each" to X for every target. When the post states
-  no shares, return plain prices and never invent percentages (the system splits equally and labels it).
+  target as {"price": number, "close_percent": number}, expanding "X% each" to X for every target. A percent in
+  parentheses on a target row is that target's close_percent even when the price is struck through or marked hit
+  (e.g. "TP1: ~~2.150~~ (20%)" is {"price": 2.15, "close_percent": 20}); never return plain prices when any target
+  row carries a percent. When the post states no shares, return plain prices and never invent percentages (the
+  system splits equally and labels it).
 - Meaning (read the whole post, say what it IS; never invent a number for it):
   "message_kind": SIGNAL (a trade plan to enter; a post that states entry, stop and targets is ALWAYS a SIGNAL, even
   when it also says "trade closed" or shows a result — the closing words then belong to event_kind), ANALYSIS (market

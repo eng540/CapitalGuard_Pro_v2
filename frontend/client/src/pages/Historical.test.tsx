@@ -200,7 +200,7 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
     expect(view.getByText(/لا يتم إنشاء توصية أو صفقة حية/)).toBeTruthy();
     expect(view.getByText(/نتيجة غامضة/)).toBeTruthy();
     expect(view.getByText("سجل أحداث المحاكاة")).toBeTruthy();
-    expect(view.getByText("تعديل سريع")).toBeTruthy();
+    expect(view.getByText("بطاقة يدوية موثقة")).toBeTruthy();
   });
 
   it("puts gaps and sample coverage ahead of evidence, keeps uncertain events conditional and only uses the existing retry", () => {
@@ -666,7 +666,7 @@ describe("Historical zero-result presentation", () => {
     expect(screen.getByText("حقول ناقصة: السوق")).toBeTruthy();
     expect(screen.queryByText(/item-1|UNKNOWN|index:|price:/)).toBeNull();
     expect(screen.getByText(/الهدف 1/).textContent).toMatch(/0[.]012.*الحصة 100/);
-    fireEvent.click(screen.getByRole("button", {name:"تعديل سريع"}));
+    fireEvent.click(screen.getByRole("button", {name:"بطاقة يدوية موثقة"}));
     const market = screen.getByRole("combobox", {name:"السوق"}) as HTMLSelectElement;
     expect(market.value).toBe("");
     expect(within(market).getByRole("option", {name:"السوق الفورية"})).toBeTruthy();
@@ -689,7 +689,7 @@ describe("Historical zero-result presentation", () => {
       missing_fields:["asset","side","entry","stop_loss","targets","market"],conflicting_fields:[],rejection_reason:null};
     render(<IntakeBatchView batch={{id:19,ref:"HB-19",status:"REVIEW_REQUIRED",source_kind:"MANUAL_ADMIN_IMPORT",
       total_records:1,accepted_records:1,rejected_records:0,processed_count:1,changed_count:0,result_status:"NO_CHANGE",created_at:null,items:[item]}} onRefresh={vi.fn()} />);
-    fireEvent.click(screen.getByRole("button", {name:"تعديل سريع"}));
+    fireEvent.click(screen.getByRole("button", {name:"بطاقة يدوية موثقة"}));
     for (const name of ["الأصل", "الدخول", "وقف الخسارة", /الأهداف/]) expect(screen.getByRole("textbox", {name})).toBeTruthy();
     expect((screen.getByRole("combobox", {name:"الاتجاه"}) as HTMLSelectElement).value).toBe("");
     expect((screen.getByRole("combobox", {name:"السوق"}) as HTMLSelectElement).value).toBe("");
@@ -704,7 +704,7 @@ describe("Historical zero-result presentation", () => {
       total_records:1,accepted_records:1,rejected_records:0,processed_count:1,changed_count:0,result_status:"NO_CHANGE",created_at:null,
       items:[{id:2,order:1,item_key:"fixture-targets",status:"STAGED",semantic_status:"SUCCESS",canonical:{asset:"BTCUSDT",side:"LONG",entry:100,stop_loss:90,targets:[{price:110}]},
         parse_status:null,source_verification:"UNVERIFIED",source_timestamp:null,raw_text:null,missing_fields:[],conflicting_fields:[],rejection_reason:null}]}} onRefresh={vi.fn()} />);
-    fireEvent.click(screen.getByRole("button", {name:"تعديل سريع"}));
+    fireEvent.click(screen.getByRole("button", {name:"بطاقة يدوية موثقة"}));
     const targets = screen.getByRole("textbox", {name:/الأهداف/}) as HTMLInputElement;
     const save = screen.getByRole("button", {name:"حفظ التعديل"});
     for (const input of ["110@40, typo@60", "110@40, 120@", "110@40, 120@60@1", "110@40, 120@bad", "110@40, 120@110", "110@40, 0@60"]) {

@@ -308,3 +308,34 @@ def test_duplicate_reprocess_plan():
     unobserved = {"targets": [{"price": p, "close_percent": 20}
                               for p in (0.147, 0.145, 0.142, 0.135, 0.13)]}
     assert duplicate_reprocess_plan(canonical, unobserved) is None
+
+
+def test_shares_not_carried_reask_names_missing_fields():
+    # Live re-acceptance 2026-12-23: the AI kept returning plain target
+    # prices for XRP/DOGE/BTC-90000/Premium rows that state shares. The
+    # re-ask must name the missing fields (values still read by the AI).
+    from capitalguard.application.services import historical_ai_routing as r
+
+    text = ("#XRPUSDT SHORT Entry: 2.175 Stop: 2.260\n"
+            "TP1: ~~2.150~~ (20%)\nTP2: ~~2.100~~ (30%)\n"
+            "TP3: ~~2.050~~ (30%)\nTP4: ~~1.900~~ (20%)")
+    plain = {"status": "success", "data": {
+        "asset": "XRPUSDT", "side": "SHORT", "entry": 2.175,
+        "stop_loss": 2.26, "market": "FUTURES",
+        "targets": [{"price": p} for p in (2.15, 2.1, 2.05, 1.9)]}}
+    carried = {"status": "success", "data": {
+        "asset": "XRPUSDT", "side": "SHORT", "entry": 2.175,
+        "stop_loss": 2.26, "market": "FUTURES",
+        "targets": [{"price": p, "close_percent": c} for p, c in
+                    ((2.15, 20), (2.1, 30), (2.05, 30), (1.9, 20))]}}
+    seen = []
+
+    async def call(t):
+        seen.append(t)
+        return plain if len(seen) == 1 else carried
+
+    decision, unread = asyncio.run(
+        r.route_text_ai_first_verified(r.NO_LOCAL, text, call))
+    assert len(seen) == 2
+    assert "Reader note" in seen[1] and "close_percent" in seen[1]
+    assert [t["close_percent"] for t in decision.data["targets"]] == [20, 30, 30, 20]

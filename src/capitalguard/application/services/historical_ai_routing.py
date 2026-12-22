@@ -738,12 +738,13 @@ async def route_text_ai_first_verified(local, text, ai_call, consistency=None, d
     import time as _time
 
     best, best_unread, best_carry = None, None, None
+    ask_text = text
     started = _time.monotonic()
     for attempt_no in range(READ_ATTEMPTS):
         remaining = deadline_seconds - (_time.monotonic() - started)
         if attempt_no and remaining < MIN_REREAD_SECONDS:
             break  # one shared overall deadline: no new attempt without time to finish it
-        decision = await route_text_ai_first(local, text, ai_call, consistency=consistency, deadline_seconds=max(remaining, 1.0),
+        decision = await route_text_ai_first(local, ask_text, ai_call, consistency=consistency, deadline_seconds=max(remaining, 1.0),
                                              **({"historical_study": True} if historical_study else {}),
                                              **({"retain_missing_stop": True} if retain_missing_stop else {}))
         if decision.outcome != AI_PARSED:
@@ -774,4 +775,16 @@ async def route_text_ai_first_verified(local, text, ai_call, consistency=None, d
             best, best_unread, best_carry = decision, unread, _carry_issues
         if not unread and not _carry_issues and decision.data.get("stop_loss") is not None and market_carried(decision):
             break
+        if _carry_issues:
+            # Targeted re-ask: the evidence gate proved written shares or
+            # entry weights exist but the reading did not carry them. The
+            # note names the missing fields only (no values, no percents):
+            # the AI still reads and interprets; nothing is filled locally.
+            ask_text = text + (
+                "\n\nReader note: this post states a close share for its "
+                "targets and/or a weight for its entry levels. Return "
+                "close_percent for every target and weight_pct for every "
+                "entry level exactly as written, expanding a shared "
+                "each-share to every target. A percent on a target row is "
+                "its close_percent even when the price is struck through.")
     return best, list(best_unread or [])

@@ -189,7 +189,10 @@ def render_result_card(model: Mapping[str, Any], *, detail: bool = True) -> str:
                and str(leg.get("fill_price")) != str(leg.get("price"))
                else " (نُفّذ)" if leg.get("filled") else " (لم يُنفّذ)")
             for i, leg in enumerate(model["entry_levels"], 1))
-        lines.append(f"الدخول الموزون: {legs} · المموّل <code>{escape(str(model.get('funded_pct')))}%</code> من المركز المخطط")
+        _funded = model.get("funded_pct")
+        lines.append(f"الدخول الموزون: {legs}" + (
+            f" · المموّل <code>{escape(str(_funded))}%</code> من المركز المخطط"
+            if _funded is not None else ""))
     if model.get("entry_planned") and model.get("entry_price") and str(model["entry_planned"]) != str(model["entry_price"]):
         lines.append(f"الدخول: المكتوب <code>{escape(str(model['entry_planned']))}</code> · المنفذ <code>{escape(str(model['entry_price']))}</code>")
     lines.append(f"المدة من الدخول: <code>{_dur(model.get('duration_min'))}</code> · الوصول للدخول بعد <code>{_dur(model.get('time_to_entry_min'))}</code> من النشر")
