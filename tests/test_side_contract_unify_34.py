@@ -174,3 +174,104 @@ def test_classify_serialize_hydrate_chain_preserves_side_verdict(side):
     assert bool(out.get("side_conflict")) == data["side_conflict"] == payload["side_conflict"]
     direction = [r for r in out.get("partial_reasons", []) if r.startswith("direction_")]
     assert direction == [r for r in data["partial_reasons"] if r.startswith("direction_")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("side", [[], ["LONG", "SHORT"], "BUYER SELLER"])
+async def test_malformed_side_settles_non_auditable_with_denominator_one_after_reader_exhaustion(
+        tmp_path, monkeypatch, side):
+    # Acceptance gate 14886: rejection of a malformed side must settle on
+    # the real audit path -- not only in classify/hydrate. The reader is
+    # re-asked until its rereads are exhausted (every reply carries the
+    # same malformed side), then the post lands in a FINISHED receipt as
+    # NON_AUDITABLE for an unusable reading, stays in the denominator,
+    # is never excluded, never fully replayed, and no direction is
+    # guessed from the post text or the malformed value.
+    from contextlib import contextmanager
+    from datetime import datetime, timezone
+
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import sessionmaker
+
+    from capitalguard.application.services import channel_audit_service as audit
+    from capitalguard.application.services.channel_audit_public_reader import (
+        PublicChannelSnapshot, PublicPostSnapshot)
+    from capitalguard.application.services.channel_audit_scope import PublicChannelSource
+    from capitalguard.application.services.historical_ai_routing import READ_ATTEMPTS
+    from capitalguard.infrastructure.db.models import (
+        Base, HistoricalForwardReceipt, HistoricalReplayRun, HistoricalSignal, User)
+
+    # The three shapes are rejected before the audit ever sees them.
+    verdict, data = _classify(side)
+    assert verdict == "malformed" and data is None
+    assert _hydrate_side(side) is None
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'audit34-side.sqlite'}")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine)
+
+    @contextmanager
+    def sessions():
+        with factory.begin() as session:
+            yield session
+
+    with sessions() as session:
+        session.add(User(id=1, telegram_user_id=111))
+        key = audit.reserve_public_audit(
+            session, actor_id=1,
+            source=PublicChannelSource.from_input("https://t.me/arabic_test")).id
+
+    at = datetime(2024, 4, 3, 12, tzinfo=timezone.utc)
+    raw = "شراء BTCUSDT SPOT\nدخول: 100\nوقف: 90\nهدف: 110"
+
+    def snapshot(source, *, on_progress, limits=None):
+        return PublicChannelSnapshot(source, datetime.now(timezone.utc),
+                                     (PublicPostSnapshot(21, at, raw, False, False),), 1, False)
+
+    # Only the HTTP transport is replaced: the default audit extractor,
+    # its attempt guard, the verified reread loop, the contract gate and
+    # the routing record all run as in production. Every reader reply
+    # carries the same malformed side, so rereading cannot rescue it.
+    calls = {"n": 0}
+
+    def fake_http_call(url, actor_id, timeout=25, ai_only=True):
+        async def call(text):
+            calls["n"] += 1
+            return {"status": "success",
+                    "data": {"asset": "BTCUSDT", "side": side, "entry": 100,
+                             "stop_loss": 90, "targets": [{"price": 110}],
+                             "message_kind": "SIGNAL"}}
+        return call
+
+    monkeypatch.setenv("AI_SERVICE_URL", "http://ai-service.invalid/parse")
+    monkeypatch.delenv("HISTORICAL_AI_ROUTING_MODE", raising=False)
+    monkeypatch.setattr(audit, "make_http_ai_call", fake_http_call)
+
+    await audit.execute_public_audit(key, sessions=sessions, read_source=snapshot)
+
+    assert calls["n"] == READ_ATTEMPTS  # rereads exhausted, then it settles
+    with sessions() as session:  # fresh session: what actually persisted
+        saved = audit.public_audit_status(session, actor_id=1, audit_id=key)
+        assert saved["phase"] == "FINISHED"
+        report = saved["report"]
+        assert report["observed"] == 1
+        assert report["denominator"] == 1  # malformed reading stays counted
+        assert report["excluded"] == 0
+        assert report["fully_replayed"] == 0
+        assert report["non_auditable"] == 1 and report["pending"] == 0
+        assert report["non_auditable_reasons"] == {"EXTRACTION_UNAVAILABLE": 1}
+
+        (item,) = saved["items"]
+        assert item["state"] == "NON_AUDITABLE"
+        assert item["reason"] == "EXTRACTION_UNAVAILABLE"
+        assert item["audit_detail"] == "READER_OUTPUT_UNUSABLE"
+        assert item["ai_read_sends"] == READ_ATTEMPTS
+        assert item.get("side") is None  # no direction guessed or laundered
+
+        receipt = session.scalars(select(HistoricalForwardReceipt)).one()
+        meta = receipt.metadata_json or {}
+        assert meta["channel_audit_item"]["state"] == "NON_AUDITABLE"
+        assert meta["ai_routing"]["failure_class"] == "AI_UNUSABLE_DATA"
+        assert meta["ai_routing"]["final_reading"]["side"] is None
+        assert session.scalars(select(HistoricalReplayRun)).first() is None
+        assert session.scalars(select(HistoricalSignal)).first() is None
