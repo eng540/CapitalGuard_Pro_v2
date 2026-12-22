@@ -419,7 +419,10 @@ def build_card(
     conflicting = [] if historical else review_field_labels(provenance.get("conflicting_fields"))
     market_source = _value(candidate, "market_source")
     market_text = _historical_market_label(market)
-    market_note = ""  # provenance stays in the record/analysis, never on the main card
+    # Reading provenance (incl. a declared local fallback) is announced only on
+    # the private preview/confirm surfaces, never on this result card; it stays
+    # in the record/analysis here.
+    market_note = ""
     direction = {"LONG": "شراء \u2066LONG\u2069", "SHORT": "بيع \u2066SHORT\u2069"}.get(str(side or "").upper(), "اتجاه غير محدد")
     identity_lines = ([f"{direction} · {market_text}{market_note}"] if historical else
                       [f"الاتجاه: <code>{_text(side)}</code>", f"السوق: <code>{_text(market) if market else 'غير محدد'}</code>{market_note}"])

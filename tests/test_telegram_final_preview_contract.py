@@ -171,13 +171,13 @@ async def test_final_review_copy_matches_the_server_selected_mode(review, monkey
     if paper_only:
         assert 'حالة ورقية، تُحفظ دون نشر في القنوات.' in rendered
         assert 'القنوات المراجعة: لا توجد' in rendered
-        assert 'Ready to publish?' not in rendered
+        assert 'جاهز للنشر؟ Ready to publish?' not in rendered
         assert '✅ حفظ الحالة الورقية' in actions
-        assert '✅ Publish Now' not in actions and '📢 Select Channels' not in actions
+        assert '✅ النشر الآن Publish Now' not in actions and '📢 اختيار القنوات Select Channels' not in actions
     else:
-        assert '📤 <i>Ready to publish?</i>' in rendered
+        assert '📤 <i>جاهز للنشر؟ Ready to publish?</i>' in rendered
         assert 'حالة ورقية' not in rendered
-        assert '✅ Publish Now' in actions and '📢 Select Channels' in actions
+        assert '✅ النشر الآن Publish Now' in actions and '📢 اختيار القنوات Select Channels' in actions
     assert db.query(Recommendation).count() == db.query(PublicationDelivery).count() == 0
 
 

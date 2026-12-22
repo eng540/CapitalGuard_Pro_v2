@@ -77,7 +77,7 @@ def test_real_review_tokens_never_yield_a_numeric_rec_id():
             assert TypedCallback.parse(cb).get_int(0) is None
 
 
-@pytest.mark.parametrize("label", ["✅ Publish Now", "📢 Select Channels", "📝 Add Notes", "❌ Cancel Creation"])
+@pytest.mark.parametrize("label", ["✅ النشر الآن Publish Now", "📢 اختيار القنوات Select Channels", "📝 إضافة ملاحظات Add Notes", "❌ إلغاء الإنشاء Cancel Creation"])
 def test_each_stale_review_button_mutates_nothing(world, label):
     cb = _review_buttons()[label]
     before = _snap(world.s)
@@ -95,7 +95,7 @@ def test_each_stale_review_button_mutates_nothing(world, label):
 
 def _dispatch_add_notes(world, ctx):
     life = _lifecycle(world.s)
-    q = _query(_review_buttons()["📝 Add Notes"])
+    q = _query(_review_buttons()["📝 إضافة ملاحظات Add Notes"])
     upd = SimpleNamespace(callback_query=q, effective_chat=SimpleNamespace(type="private"))
     with patch.object(mh, "get_service", return_value=life), patch.object(mh, "safe_edit_message", new_callable=AsyncMock) as edit:
         asyncio.run(mh.ActionRouter.dispatch(upd, ctx, world.s, world.a))
@@ -139,7 +139,7 @@ def test_review_cancel_creation_with_a_live_draft_is_left_to_the_creation_conver
     ctx = _ctx()
     ctx.user_data["rec_creation_draft"] = {"token": "t" * 20}
     life = _lifecycle(world.s)
-    upd = SimpleNamespace(callback_query=_query(_review_buttons()["❌ Cancel Creation"]), effective_chat=SimpleNamespace(type="private"))
+    upd = SimpleNamespace(callback_query=_query(_review_buttons()["❌ إلغاء الإنشاء Cancel Creation"]), effective_chat=SimpleNamespace(type="private"))
     with patch.object(mh, "get_service", return_value=life), \
          patch.object(mh.PortfolioController, "handle_immediate_action", new_callable=AsyncMock) as imm:
         asyncio.run(mh.ActionRouter.dispatch(upd, ctx, world.s, world.a))

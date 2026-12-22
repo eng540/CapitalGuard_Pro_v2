@@ -99,3 +99,181 @@ def test_blocked_approve_still_raises_other_edit_failures():
     from telegram.error import BadRequest
     with pytest.raises(BadRequest):
         _approve_blocked(BadRequest("Message to edit not found"))
+
+
+# --- 1.3/1.4: structural rules bind an unedited paste, not only edited values ---
+
+def _shares(side, entry, stop, targets, **kw):
+    p = _p(side, entry, stop, [t[0] for t in targets], **{k: v for k, v in kw.items() if k == "order_type"})
+    p["targets"] = [{"price": price, "close_percent": pct} for price, pct in targets]
+    p.update({k: v for k, v in kw.items() if k != "order_type"})
+    return p
+
+
+def test_unedited_shares_summing_to_90_are_blocked():
+    p = _shares("LONG", 88200, 87000, [(90000, 50), (92000, 40)])
+    assert tsh.preview_blockers(p) == ["مجموع حصص الأهداف يجب أن يكون 100%."]
+
+
+def test_unedited_swapped_targets_are_blocked_long_and_short():
+    long_p = _shares("LONG", 88200, 87000, [(92000, 50), (90000, 50)])
+    short_p = _shares("SHORT", 88200, 89500, [(86000, 50), (88000, 50)])
+    for p in (long_p, short_p):
+        assert tsh.preview_blockers(p) == ["رتّب الأهداف حسب الاتجاه، بدءًا بالأقرب للدخول."]
+
+
+def test_absent_shares_pass_to_review_and_are_announced_with_final_shares():
+    p = _shares("LONG", 44700, 44000, [(45500, 0), (46500, 0)],
+                raw_text="BTCUSDT LONG\nEntry: 44700\nStop Loss: 44000\nTP1: 45500\nTP2: 46500")
+    assert tsh.preview_blockers(p) == []
+    card = tsh.render_preview_card(p)
+    assert "حصص الأهداف غير مذكورة في النص (0%)" in card and "الهدف الأخير 100%" in card
+
+
+def test_stated_50_50_shares_pass():
+    p = _shares("LONG", 44700, 44000, [(45500, 50), (46500, 50)],
+                raw_text="الهدف 1 TP1: 45500 (50%)\nالهدف 2 TP2: 46500 (50%)")
+    assert tsh.preview_blockers(p) == []
+
+
+def test_market_unedited_90_shares_are_blocked_but_entry_levels_are_not():
+    p = _shares("LONG", None, 87000, [(90000, 50), (92000, 40)], order_type="MARKET")
+    assert "مجموع حصص الأهداف يجب أن يكون 100%." in tsh.preview_blockers(p)
+
+
+def test_forward_follow_draft_is_exempt_but_its_correction_is_not():
+    p = _shares("LONG", 88200, 87000, [(90000, 50), (92000, 40)], source="forward")
+    assert "مجموع حصص الأهداف يجب أن يكون 100%." not in tsh.preview_blockers(p)
+    corrected = dict(p, source=None, values_edited=True, order_type="LIMIT")
+    assert tsh._level_blockers(corrected) == ["مجموع حصص الأهداف يجب أن يكون 100%."]
+
+
+def test_zero_plus_100_shares_are_blocked():
+    p = _shares("LONG", 88200, 87000, [(90000, 0), (92000, 100)])
+    assert tsh.preview_blockers(p) == ["مجموع حصص الأهداف يجب أن يكون 100%."]
+
+
+def test_written_shares_not_carried_by_the_reading_are_blocked_not_absent():
+    p = _shares("LONG", 44700, 44000, [(45500, 0), (46500, 0)],
+                raw_text="الهدف 1 TP1: 45500 (50%)\nالهدف 2 TP2: 46500 (50%)")
+    assert tsh.preview_blockers(p) == ["حصص الأهداف مكتوبة في النص ولم تُقرأ كما هي. صحّح حصص الأهداف TP ثم أكّد."]
+
+
+def test_written_unreadable_share_is_blocked_not_absent():
+    p = _shares("LONG", 44700, 44000, [(45500, 0), (46500, 0)],
+                raw_text="TP1: 45500 (٪)\nTP2: 46500")
+    assert "ولم تُقرأ كما هي" in tsh.preview_blockers(p)[0]
+
+
+def test_invalid_share_value_is_blocked():
+    p = _shares("LONG", 88200, 87000, [(90000, "abc"), (92000, 50)])
+    assert "حصص الأهداف غير صالحة" in tsh.preview_blockers(p)[0]
+
+
+def test_confirm_card_is_bilingual_and_announces_absent_shares():
+    from capitalguard.interfaces.telegram.ui_texts import build_review_text_with_price
+    text = build_review_text_with_price({
+        "asset": "BTCUSDT", "side": "LONG", "market": "Futures", "order_type": "LIMIT",
+        "entry": "44700", "stop_loss": "44000",
+        "targets": [{"price": "45500", "close_percent": 0}, {"price": "46500", "close_percent": 0}]},
+        preview_price=45000.0)
+    for frag in ("تأكيد التوصية Confirm Signal", "الاتجاه Direction", "شراء LONG",
+                 "سعر الدخول Entry Price", "وقف الخسارة Stop Loss", "سعر السوق Market Price",
+                 "الأهداف Targets", "الهدف 1 TP1", "الهدف 2 TP2", "(0%)",
+                 "حصص الأهداف غير مذكورة في النص (0%)", "الهدف الأخير 100%",
+                 "جاهز للنشر؟ Ready to publish?"):
+        assert frag in text, frag
+
+
+def test_review_and_picker_buttons_are_bilingual_with_unchanged_callbacks():
+    from capitalguard.interfaces.telegram.keyboards import build_channel_picker_keyboard, review_final_keyboard
+    from types import SimpleNamespace
+    buttons = [b for row in review_final_keyboard("tok123456789abcdef").inline_keyboard for b in row]
+    labels = [b.text for b in buttons]
+    assert labels == ["✅ النشر الآن Publish Now", "📢 اختيار القنوات Select Channels",
+                      "📝 إضافة ملاحظات Add Notes", "❌ إلغاء الإنشاء Cancel Creation"]
+    chans = [SimpleNamespace(telegram_channel_id=-1001, title=None, is_active=True)]
+    picker = [b for row in build_channel_picker_keyboard("tok123456789abcdef", chans, set()).inline_keyboard for b in row]
+    assert picker[0].text == "⬜ قناة بلا عنوان" and "-1001" not in picker[0].text
+    assert picker[1].text == "🔎 مراجعة المختارة Review Selected (0)"
+    assert picker[2].text == "⬅️ العودة للمراجعة Back to Review"
+
+
+def test_written_zero_zero_shares_are_blocked_not_absent():
+    p = _shares("LONG", 44700, 44000, [(45500, 0), (46500, 0)],
+                raw_text="BTCUSDT LONG\nEntry: 44700\nStop Loss: 44000\nTP1: 45500 (0%)\nTP2: 46500 (0%)")
+    blockers = tsh.preview_blockers(p)
+    assert len(blockers) == 1 and "حصص الأهداف المكتوبة غير صالحة" in blockers[0]
+    assert "غير مذكورة في النص" not in tsh.render_preview_card(p)
+    each = _shares("LONG", 44700, 44000, [(45500, 0), (46500, 0)],
+                   raw_text="TP1: 45500\nTP2: 46500\n0% each")
+    assert "حصص الأهداف المكتوبة غير صالحة" in tsh.preview_blockers(each)[0]
+    # Correcting the written zeros to stated shares releases the blocker.
+    fixed = _shares("LONG", 44700, 44000, [(45500, 50), (46500, 50)],
+                    raw_text=p["raw_text"], values_edited=True)
+    assert tsh.preview_blockers(fixed) == []
+
+
+def test_local_fallback_announced_on_preview_and_confirm_never_result_card():
+    from capitalguard.interfaces.telegram.presentation_adapter import build_single_result_card
+    from capitalguard.interfaces.telegram.ui_texts import build_review_text_with_price
+    candidate = {"asset": "BTCUSDT", "side": "SHORT", "market": "Futures", "entry": "100",
+                 "stop_loss": "105", "targets": [{"price": "90", "close_percent": 100}]}
+    for source in ("local_fallback", "ai"):
+        result = build_single_result_card(candidate, temporal_route="HISTORICAL_CANDIDATE",
+                                          provenance={"reading_source": source}).text
+        assert "بديل محلي" not in result
+    preview = _shares("SHORT", 100, 105, [(90, 100)], reading_source="local_fallback")
+    assert "بديل محلي معلن" in tsh.render_preview_card(preview)
+    assert "بديل محلي" not in tsh.render_preview_card(dict(preview, reading_source="ai"))
+    draft = tsh.seed_draft_from_preview(dict(preview, order_type="LIMIT", market="Futures"))
+    assert draft["reading_source"] == "local_fallback"
+    assert "بديل محلي معلن" in build_review_text_with_price(draft)
+    assert "بديل محلي" not in build_review_text_with_price(dict(draft, reading_source="ai"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("announce,expected", [(True, True), (False, False)])
+async def test_local_fallback_announced_on_private_receipt_notice(announce, expected):
+    # Reviewer blocker 14836: the successful local-fallback path must
+    # announce on the private receipt/progress notice itself, not only
+    # on a correction preview the completed result never shows.
+    from types import SimpleNamespace
+
+    from capitalguard.interfaces.telegram import historical_forwarding_handler as hfh
+
+    sent = []
+
+    class _Msg:
+        chat_id = 7
+        message_id = 42
+        from_user = SimpleNamespace(id=9)
+
+        async def reply_text(self, text, **_kw):
+            sent.append(text)
+            return SimpleNamespace(message_id=100 + len(sent))
+
+    class _Jobs:
+        def get_jobs_by_name(self, _name):
+            return []
+
+        def run_once(self, *_a, **_kw):
+            return None
+
+    context = SimpleNamespace(user_data={}, job_queue=_Jobs(), bot_data={})
+    await hfh._queue_direct_intake_result(context, _Msg(), 555,
+                                          local_fallback_announce=announce)
+    assert len(sent) == 1
+    assert ("بديل محلي معلن" in sent[0]) is expected
+
+
+def test_absent_shares_seed_draft_carries_announced_final_distribution():
+    # Reviewer blocker 14839: confirm promises last target 100% / rest 0%;
+    # the seeded (signed, saved) draft must carry exactly that, not [0, 0].
+    preview = _shares("LONG", 100, 90, [(110, 0), (120, 0)])
+    assert tsh.preview_blockers(preview) == []
+    draft = tsh.seed_draft_from_preview(dict(preview, order_type="LIMIT", market="Futures"))
+    assert [t["close_percent"] for t in draft["targets"]] == [0, 100]
+    from capitalguard.interfaces.telegram.ui_texts import build_review_text_with_price
+    card = build_review_text_with_price(draft)
+    assert "TP2" in card and "100%" in card
