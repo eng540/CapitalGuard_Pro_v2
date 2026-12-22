@@ -229,6 +229,7 @@ class HistoricalSignalMaterializationService:
         if st_projection is None:
             target_values = self._with_local_package_shares(revision.raw_text, target_values)
         stated_market = str(values["MARKET"]) if "MARKET" in values else None
+        market_source = "EXPLICIT" if stated_market else None
         if stated_market is None:
             # The market the message itself stated (EXPLICIT) lives only in the semantic projection, not in a candidate.
             projection = (draft.evidence_chain_json or {}).get("semantic_materialization") or {}
@@ -236,6 +237,7 @@ class HistoricalSignalMaterializationService:
             canonical_market = (projection.get("canonical") or {}).get("market")
             if canonical_market and str(resolution.get("source") or "").upper() in {"EXPLICIT", "INFERRED_FROM_LEVERAGE"}:
                 stated_market = str(canonical_market).strip().upper()
+                market_source = str(resolution.get("source")).upper()
         stop_close = None
         entry_levels = None
         entry_weights_conflicting = False
@@ -253,6 +255,7 @@ class HistoricalSignalMaterializationService:
                               "index": i}
                              for i, level in enumerate(levels, 1)]
             stated_market = r.get("market")
+            market_source = "EXPLICIT" if stated_market else None
             if not stated_market:
                 # The single-truth projection already resolved the market
                 # deterministically (leverage without a stated market means
@@ -263,6 +266,7 @@ class HistoricalSignalMaterializationService:
                 if _canonical_market and str(_resolution.get("source") or "").upper() in {
                         "EXPLICIT", "INFERRED_FROM_LEVERAGE", "USER_CONFIRMED"}:
                     stated_market = str(_canonical_market).strip().upper()
+                    market_source = str(_resolution.get("source")).upper()
             stop_close = r.get("stop_close")
             entry_levels = r.get("entry_levels") if isinstance(r.get("entry_levels"), list) and len(r.get("entry_levels")) >= 2 else None
             if entry_levels is None:
@@ -355,6 +359,8 @@ class HistoricalSignalMaterializationService:
                         "correction_request_id": draft.correction_request_id,
                         "original_source": draft.evidence_chain_json["original_source"]}
                        if draft.draft_kind == CORRECTION_KIND else {}),
+                    **({"market_source": market_source}
+                       if market_source and draft.draft_kind != CORRECTION_KIND else {}),
                     **({"stop_close": stop_close} if stop_close else {}),
                     **({"entry_levels": entry_levels} if entry_levels else {}),
                     **({"entry_weights_conflicting": True} if entry_weights_conflicting else {}),

@@ -206,6 +206,11 @@ def test_ena_accepted_draft_without_evidence_materializes_fresh_reading(db_sessi
         {"price": "0.1", "weight_pct": "50"}, {"price": "0.094", "weight_pct": "50"}]
     assert item["measurement"]["shares_axis"]["status"] == "COMPLETE"
     assert str(signal.market).upper() == "FUTURES"
+    # Inferred from leverage, never attributed to the written text.
+    assert (materialization.provenance_json or {}).get("market_source") == "INFERRED_FROM_LEVERAGE"
+    assert item["market_source"] == "INFERRED_FROM_LEVERAGE"
+    contract = item["measurement"]["result_contract"]
+    assert contract["market_basis"] == "INFERRED_FROM_LEVERAGE"
 
 
 def test_plan_mismatch_never_inherits_old_events(db_session):

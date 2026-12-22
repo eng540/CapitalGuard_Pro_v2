@@ -1157,7 +1157,10 @@ class HistoricalForwardingService:
                 # fallback note when the Futures series was unavailable), else explicit missing provenance.
                 _market = getattr(signal, "market", None)
                 if _market:
-                    _m, _mb = str(_market), ("USER_CONFIRMED" if item.get("market_source") == "USER_CONFIRMED" else "WRITTEN")
+                    _source = str(item.get("market_source") or "").upper()
+                    _mb = {"USER_CONFIRMED": "USER_CONFIRMED",
+                           "INFERRED_FROM_LEVERAGE": "INFERRED_FROM_LEVERAGE"}.get(_source, "WRITTEN")
+                    _m = str(_market)
                 elif replay.get("assumed_market"):
                     _m, _mb = str(replay["assumed_market"]), "ASSUMED"
                 else:
@@ -1799,6 +1802,9 @@ class HistoricalForwardingService:
                         )
                     ).scalar_one()
                     start = self._utc(signal.decision_timestamp)
+                    _market_source = (materialization.provenance_json or {}).get("market_source")
+                    if _market_source:
+                        item["market_source"] = _market_source
                     item.update({
                         "status": "MATERIALIZED",
                         "materialization_status": "MATERIALIZED",
