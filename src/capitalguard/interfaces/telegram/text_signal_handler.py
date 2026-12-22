@@ -1064,7 +1064,7 @@ async def build_preview_from_text(raw_text: str, user_id: int, message_id: Optio
     historical path's honest states)."""
     from capitalguard.application.services.signal_text_facts import (
         close_stop, draft_order_type_mentioned, entry_zone, explicit_market_and_order_type,
-        explicit_market_reader_input, typed_draft_reader_text,
+        explicit_market_reader_input, stated_leverage, typed_draft_reader_text,
     )
     pipe_text = typed_draft_reader_text(raw_text)
     reader_text = explicit_market_reader_input(pipe_text)
@@ -1083,6 +1083,10 @@ async def build_preview_from_text(raw_text: str, user_id: int, message_id: Optio
     data = dict(decision.data or {})
     # Only source-proven selectors can drive the draft, even if the reader suggests others.
     data["market"], stated_order_type = explicit_market_and_order_type(raw_text)
+    if not data.get("leverage"):
+        # A leverage the author stated in words is source evidence; a reader
+        # that dropped it must not erase it (it also proves Futures).
+        data["leverage"] = stated_leverage(raw_text)
     if not (data.get("entry_terms") or data.get("entry_high")) and entry_zone(reader_text):
         data["entry_unread"] = True  # A source range does not permit release of its scalar projection.
     stated_close = close_stop(reader_text)
