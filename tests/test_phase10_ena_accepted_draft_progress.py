@@ -19,6 +19,8 @@ from capitalguard.infrastructure.db.models import (
     ChannelCatalog,
     HistoricalForwardReceipt,
     HistoricalRecommendationDraft,
+    HistoricalSignal,
+    HistoricalSignalMaterialization,
 )
 from capitalguard.interfaces.telegram.presentation_adapter import _partial_reason_line
 
@@ -119,6 +121,82 @@ def test_ena_reforward_with_previously_accepted_draft_progresses(db_session):
     assert second.evidence_id is not None
     # The existing acceptance record is never overwritten by the re-forward.
     assert _draft(db_session).status == "ACCEPTED"
+    # The simulation input is the fresh complete reading, not the earlier
+    # incomplete one: weighted entry, 25% observed share per target, H1 stop.
+    signal = db_session.get(HistoricalSignal, item["signal_id"])
+    assert signal is not None
+    materialization = db_session.execute(
+        select(HistoricalSignalMaterialization).where(
+            HistoricalSignalMaterialization.signal_id == signal.id)).scalar_one()
+    # Original record untouched: its stored targets still carry no shares.
+    assert [t.get("close_percent") for t in signal.targets] == [None, None, None, None]
+    # Measurement reprocessed from the fresh reading, lineage declared,
+    # duplicate outside the denominator.
+    assert item["reprocess_lineage"]["denominator"] == 0
+    assert item["reprocess_lineage"]["shares_pct"] == ["25.0"] * 4
+    assert [t["close_percent"] for t in item["reprocess_targets"]] == [25.0] * 4
+    assert item["reprocess_entry_levels"] == [
+        {"price": "0.1", "weight_pct": "50"}, {"price": "0.094", "weight_pct": "50"}]
+    measurement = item["measurement"]
+    assert measurement["shares_axis"]["status"] == "COMPLETE"
+    assert [t["share_pct"] for t in measurement["shares_axis"]["targets"]] == ["25"] * 4
+    assert measurement["result_contract"]["denominator"] == 0
+    assert (materialization.provenance_json or {}).get("stop_close") == "1h"
+    assert [(lv["price"], lv["weight_pct"]) for lv in measurement["entry_levels"]] == [
+        ("0.10", "50.00"), ("0.094", "50.00")]
+
+
+def test_ena_accepted_draft_without_evidence_materializes_fresh_reading(db_session):
+    """Live receipt-688 shape: earlier attempt accepted the shared draft but
+    never created evidence/materialization; the re-forward's fresh complete
+    reading is what materializes and is measured."""
+    catalog = _catalog(db_session)
+    # Stage the first attempt without auto-progress: revision + draft only.
+    batch = HistoricalSignalService().create_import_batch(
+        db_session, source_kind="TELEGRAM_FORWARD", manifest=[{"message_id": 6839}],
+        channel_catalog_id=catalog.id,
+        metadata={"mode": "AUTO", "source_chat_id": catalog.telegram_channel_id,
+                  "claim_status": "UNCLAIMED", "canonical_channel_catalog_id": catalog.id,
+                  "discovery_source": "DIRECT_FORWARD"})
+    batch.status = "DRY_RUN"
+    batch.requested_by_user_id = 77
+    batch.total_records = 1
+    batch.accepted_records = 1
+    first = HistoricalForwardReceipt(
+        batch_id=batch.id, forwarding_user_id=77, receiver_chat_id=700,
+        receiver_message_id=15000, source_chat_id=catalog.telegram_channel_id,
+        source_message_id=6839, source_message_revision=0, source_origin_type="CHANNEL",
+        source_message_timestamp=SRC, raw_text=TEXT,
+        content_hash=HistoricalForwardingService._source_content_hash(TEXT, {}),
+        validation_status="STAGED",
+        metadata_json={"event_kind": "INITIAL_SIGNAL", "intake_mode": "DIRECT_AUTO",
+                       "ai_routing": _record(False), "decision_reading": _reading(False)})
+    db_session.add(first)
+    db_session.flush()
+    revision = HistoricalMessageFoundationService().record_receipt(db_session, receipt=first)
+    HistoricalSemanticMaterializationService().materialize_revision(
+        db_session, revision_id=revision.id, default_market="FUTURES")
+    db_session.flush()
+    draft = _draft(db_session)
+    assert draft is not None
+    draft.status = "ACCEPTED"
+    db_session.flush()
+    assert db_session.execute(select(HistoricalSignalMaterialization)).scalars().first() is None
+
+    second, result = _forward(db_session, catalog, shares=True, receiver_msg=15390)
+    item = result["items"][0]
+    assert item["materialization_status"] == "MATERIALIZED", item
+    assert second.evidence_id is not None
+    signal = db_session.get(HistoricalSignal, item["signal_id"])
+    assert [t.get("close_percent") for t in signal.targets] == [25.0, 25.0, 25.0, 25.0]
+    assert all(t.get("pct_observed") is True for t in signal.targets)
+    materialization = db_session.execute(
+        select(HistoricalSignalMaterialization).where(
+            HistoricalSignalMaterialization.signal_id == signal.id)).scalar_one()
+    assert (materialization.provenance_json or {}).get("stop_close") == "1h"
+    assert (materialization.provenance_json or {}).get("entry_levels") == [
+        {"price": "0.1", "weight_pct": "50"}, {"price": "0.094", "weight_pct": "50"}]
+    assert item["measurement"]["shares_axis"]["status"] == "COMPLETE"
 
 
 def test_rejected_draft_blocks_by_name(db_session):
@@ -166,3 +244,4 @@ def test_named_block_reasons_never_render_generic():
         assert line.startswith("لا محاكاة بعد:"), (reason, line)
         assert GENERIC not in line, (reason, line)
     assert len(set(lines)) == len(lines)
+

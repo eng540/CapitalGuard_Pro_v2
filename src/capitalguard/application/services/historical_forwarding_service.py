@@ -1749,6 +1749,11 @@ class HistoricalForwardingService:
                     if evidence is None:
                         raise HistoricalSignalMaterializationBlocked("AUTO_PROGRESS_BLOCKED:EVIDENCE_NOT_CREATED")
                     revision.evidence_id = evidence.id
+                    pre_existing_materialization = session.execute(
+                        select(HistoricalSignalMaterialization).where(
+                            HistoricalSignalMaterialization.draft_id == draft.id
+                        )
+                    ).scalar_one_or_none()
                     signal = self.materialization_service.materialize(session, draft_id=draft.id)
                     materialization = session.execute(
                         select(HistoricalSignalMaterialization).where(
@@ -1764,6 +1769,22 @@ class HistoricalForwardingService:
                         "replay_policy": self.AUTO_PROGRESS_POLICY,
                         "source_timestamp": start.isoformat(),
                     })
+                    if pre_existing_materialization is not None:
+                        # Reuse of an earlier materialization must never present
+                        # its defective shares as this reading's result: when the
+                        # fresh reading carries complete observed shares bound to
+                        # the same target prices, measurement is reprocessed from
+                        # it (original row untouched, duplicate outside the
+                        # denominator, lineage declared) — the same plan the
+                        # duplicate-card path applies.
+                        fresh_reading = (receipt.metadata_json or {}).get("decision_reading")
+                        plan = duplicate_reprocess_plan(signal.targets, fresh_reading)
+                        if plan is not None:
+                            item["reprocess_targets"] = plan["targets"]
+                            item["reprocess_entry_levels"] = plan.get("entry_levels")
+                            item["reprocess_lineage"] = plan["lineage"]
+                        else:
+                            item["record_reuse"] = "PRE_EXISTING_MATERIALIZATION"
                 progressed += 1
             except (HistoricalSignalMaterializationBlocked, HistoricalEvidenceIngestionError) as exc:
                 item["materialization_status"] = "BLOCKED"
@@ -1831,7 +1852,14 @@ class HistoricalForwardingService:
                             "decision_timestamp": self._utc(signal.decision_timestamp).isoformat(),
                         })
                         replay_statuses.append(result_status)
-                        self._attach_measurement(item, signal, events, replay, result_status, start)
+                        measure_signal = signal
+                        if item.get("reprocess_targets"):
+                            from types import SimpleNamespace as _NS
+                            measure_signal = _NS(entry=signal.entry, stop_loss=signal.stop_loss,
+                                                 side=signal.side, targets=item["reprocess_targets"],
+                                                 market=signal.market,
+                                                 decision_timestamp=signal.decision_timestamp)
+                        self._attach_measurement(item, measure_signal, events, replay, result_status, start)
                         if result_status == "FAILED":
                             # The provider/validation message is one of our own static strings (never a raw upstream body).
                             failure_reason = str(replay.get("failure_reason") or getattr(run, "failure_reason", None) or "")[:200]
