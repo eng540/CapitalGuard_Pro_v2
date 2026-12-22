@@ -1,4 +1,6 @@
-"""Defect fix under the parser freeze: per-target close share written as a package emoji (📦30%) is read, not lost."""
+"""Stage 8: package-emoji shares (📦30%) are marked as evidence tokens
+only when the complete set sums to 100; otherwise they stay unbound.
+No local reading is produced (AI alone interprets)."""
 from capitalguard.application.services.historical_parser_service import HistoricalParserService
 from capitalguard.application.services.parsing_service import ParsingService
 from capitalguard.infrastructure.db.repository import ParsingRepository
@@ -28,7 +30,11 @@ Result: 💚 +0.44%
 
 def _targets(text):
     r = PARSER.evidence(text)
-    return [(float(t["price"]), float(t["close_percent"])) for t in r.data["targets"]]
+    out = []
+    for tok in r.data["target_tokens"]:
+        price, _, share = tok.partition("@")
+        out.append((float(price.replace(",", "")), float(share) if share else None))
+    return out
 
 
 def test_package_shares_are_read_for_the_real_message():
@@ -38,27 +44,31 @@ def test_package_shares_are_read_for_the_real_message():
 def test_without_the_emoji_nothing_changes():
     plain = TEXT.replace(" 📦30%", "").replace(" 📦20%", "").replace(" 📦50%", "")
     assert [p for p, _ in _targets(plain)] == [91300.0, 91200.0, 91100.0]
-    assert _targets(plain)[-1][1] == 100.0 and _targets(plain)[0][1] == 0.0
+    assert [c for _, c in _targets(plain)] == [None, None, None]  # no share invented locally
 
 
 def test_explicit_at_marker_wins_and_other_lines_do_not_leak():
     t = "LONG BTCUSDT\nEntry: 100\nSL: 90\nTP1: 110@40 📦99%\nTP2: 120 📦60%\n"
-    assert _targets(t) == [(110.0, 40.0), (120.0, 60.0)]
+    # explicit @40 is marked; the lone 📦60% set is incomplete, so it
+    # stays unbound evidence instead of being bound locally
+    assert _targets(t) == [(110.0, 40.0), (120.0, None)]
+    assert {99.0, 60.0} <= set(PARSER.evidence(t).data["unbound_pct_tokens"])
 
 
 def test_out_of_range_share_is_ignored():
     t = "LONG BTCUSDT\nEntry: 100\nSL: 90\nTP1: 110 📦0%\nTP2: 120 📦250%\n"
-    assert [c for _, c in _targets(t)] != [0.0, 250.0]
+    assert [c for _, c in _targets(t)] == [None, None]
+    assert {0.0, 250.0} <= set(PARSER.evidence(t).data["unbound_pct_tokens"])
 
 
 def test_mixed_or_non_100_sets_are_not_used_and_stay_unbound_evidence():
     mixed = TEXT.replace(" 📦20%", "")
     r = PARSER.evidence(mixed)
-    assert [float(t["close_percent"]) for t in r.data["targets"]] == [0.0, 0.0, 100.0]
+    assert r.data["target_tokens"] == ["91300.0", "91200.0", "91100.0"]
     assert {30.0, 50.0} <= set(r.data["unbound_pct_tokens"]) and 20.0 not in r.data["unbound_pct_tokens"]
     off = TEXT.replace("📦50%", "📦40%")
     r = PARSER.evidence(off)
-    assert [float(t["close_percent"]) for t in r.data["targets"]] == [0.0, 0.0, 100.0]
+    assert r.data["target_tokens"] == ["91300.0", "91200.0", "91100.0"]
     assert {20.0, 30.0, 40.0} <= set(r.data["unbound_pct_tokens"])
     ok = PARSER.evidence(TEXT)
     assert not ({30.0, 20.0, 50.0} & set(ok.data["unbound_pct_tokens"]))
@@ -68,18 +78,19 @@ def test_the_marker_never_leaks_and_a_package_is_not_a_leverage_or_a_target():
     no_lev = "BTCUSDT SHORT\nEntry: 91500\nSL: 92000\nTP1: 91300 📦30%\nTP2: 91200 📦70%\n"
     r = PARSER.evidence(no_lev)
     d = r.data
-    assert [float(t["close_percent"]) for t in d["targets"]] == [30.0, 70.0] and len(d["targets"]) == 2
-    assert not d.get("leverage")
+    assert d["target_tokens"] == ["91300@30", "91200@70"]
+    assert d.get("stated_leverage") is None
     assert "PKGSHARE" not in repr(d) and "PKGSHARE" not in repr(r)
     from capitalguard.interfaces.telegram.leverage_text import extract_leverage
     assert extract_leverage(PARSER.parsing_service._normalize_text(no_lev.replace("📦", "PKGSHARE").replace("%", "PCT"))) is None
 
 
-def test_ai_reading_of_the_real_message_matches_the_local_one():
-    """The production record had conflict close_percent_unbound (AI read 30/20/50, local read 0/0/100 observed)."""
-    local = PARSER.evidence(TEXT).data
-    # the allocation the parser reads is what the model read: the stored reading keeps the same 30/20/50
-    assert [float(t["close_percent"]) for t in local["targets"]] == [30.0, 20.0, 50.0]
+def test_package_shares_are_marked_as_evidence_for_the_ai_reading():
+    """AI read 30/20/50; local evidence marks the same allocation as
+    tokens to check the reading against, without producing a reading."""
+    ev = PARSER.evidence(TEXT)
+    assert ev.parse_status == "UNPARSED" and "targets" not in ev.data
+    assert ev.data["target_tokens"] == ["91300.0@30", "91200.0@20", "91100.0@50"]
 
 
 # Receipt 141 / signal 51 (prod, 2026-12-02 12:14): the stored signal had close_percent 0/0 because the regex candidates do not read 📦.

@@ -2342,8 +2342,8 @@ class AlertService:
         if key not in refs and price is not None:
             try:
                 refs[key] = Decimal(str(price))
-            except (InvalidOperation, ValueError):
-                pass
+            except (InvalidOperation, ValueError) as _exc:
+                _log_swallowed(log, "alert_service:observed_reference", _exc, level=logging.DEBUG)
         return refs.get(key)
 
     @staticmethod

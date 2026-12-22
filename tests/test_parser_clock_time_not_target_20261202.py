@@ -1,4 +1,5 @@
-"""A clock time in a card's "Latest Updates" lines (`17:46`) must not become a target price."""
+"""Stage 8 evidence marking: a clock time (`17:46`) must not become a
+target token, and bracket shares stay unbound evidence (AI alone reads)."""
 from capitalguard.application.services.historical_parser_service import HistoricalParserService
 from capitalguard.application.services.parsing_service import ParsingService
 from capitalguard.infrastructure.db.repository import ParsingRepository
@@ -26,7 +27,7 @@ Exit: 71,700.00
 
 def _prices(text):
     r = HistoricalParserService(ParsingService(ParsingRepository)).evidence(text)
-    return [str(t["price"]) for t in r.data["targets"]]
+    return [tok.split("@")[0].replace(",", "") for tok in r.data["target_tokens"]]
 
 
 def test_clock_time_after_tp_marker_is_not_a_target():
@@ -39,20 +40,26 @@ def test_normal_targets_unchanged():
 
 
 def _targets(text):
+    # Evidence tokens only: "price@share" when a complete package-share set
+    # is marked; a bare token means no share was bound locally.
     r = HistoricalParserService(ParsingService(ParsingRepository)).evidence(text)
-    return [(str(t["price"]), t["close_percent"], t.get("pct_observed")) for t in r.data["targets"]], r.data["unbound_pct_tokens"]
+    out = []
+    for tok in r.data["target_tokens"]:
+        price, _, share = tok.partition("@")
+        out.append((price.replace(",", ""), float(share) if share else None, bool(share)))
+    return out, r.data["unbound_pct_tokens"]
 
 
-def test_own_card_share_format_is_a_stated_share():
+def test_own_card_bracket_shares_stay_unbound_evidence():
     t, unbound = _targets(CARD)
-    assert t == [("71600.00", 40.0, True), ("71700.00", 60.0, True)]
-    assert 40.0 not in unbound and 60.0 not in unbound
+    assert t == [("71600.00", None, False), ("71700.00", None, False)]
+    assert 40.0 in unbound and 60.0 in unbound
 
 
 def test_card_shares_not_summing_to_100_are_not_applied():
     text = CARD.replace("(60%)", "(30%)")
     t, unbound = _targets(text)
-    assert all(c == 0.0 or c == 100.0 for _, c, _ in t) and not any(o for _, _, o in t if o)
+    assert all(c is None for _, c, _ in t) and not any(o for _, _, o in t if o)
     assert 40.0 in unbound and 30.0 in unbound
 
 
@@ -97,6 +104,7 @@ def test_gain_brackets_without_leverage_are_not_shares():
     assert not any(o for _, _, o in t if o)
 
 
-def test_real_card_shares_still_apply_with_entry_present():
-    t, _ = _targets(CARD)
-    assert t == [("71600.00", 40.0, True), ("71700.00", 60.0, True)]
+def test_real_card_bracket_shares_are_never_applied_locally():
+    t, unbound = _targets(CARD)
+    assert t == [("71600.00", None, False), ("71700.00", None, False)]
+    assert {40.0, 60.0} <= set(unbound)

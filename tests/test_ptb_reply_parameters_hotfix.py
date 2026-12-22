@@ -33,7 +33,7 @@ def test_actual_sdk_send_builds_reply_parameters_without_conflicting_legacy_kwar
         if kind == 'reading':
             from tests.test_historical_parser_service import parser
             parsed = parser().evidence(message.text)
-            assert [str(t['price']) for t in parsed.data['targets']] == ['60500', '61000']
+            assert parsed.data['target_tokens'] == ['60500', '61000']
             await message.reply_text(h.unverified_reading_text(parsed.data), reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
         else:
             await h._reject_unstaged(message, h.NON_SIGNAL if kind == 'non_signal' else h.PROVIDER_FAILURE)

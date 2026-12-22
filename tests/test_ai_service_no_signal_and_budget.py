@@ -101,7 +101,6 @@ def test_parsing_manager_reports_no_signal_with_honest_message(monkeypatch):
     router = _router(monkeypatch)
     _install(monkeypatch, router, NO_SIGNAL)
     monkeypatch.setattr(llm_parser, "router_enabled", lambda: True)
-    monkeypatch.setattr(parsing_manager.regex_parser, "parse_with_regex", lambda *a, **k: None)
     result = asyncio.run(parsing_manager.ParsingManager("good morning", 1).analyze())
     assert result["status"] == "error"
     assert result["error_code"] == "no_signal"
