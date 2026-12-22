@@ -458,18 +458,41 @@ class HistoricalForwardingService:
 
         run_reading: dict[str, Any] = {}
         run_receipt_user = None
+        effective_receipt_id = None
         if replay is not None:
             materialization = session.get(HistoricalSignalMaterialization, replay.materialization_id)
             signal = getattr(materialization, "signal", None) if materialization is not None else None
             if materialization is not None:
-                # Evidence tied to this run itself: the receipt of the revision
-                # the materialization was built from. A later edited version's
+                # Evidence tied to this run itself: the receipt whose reading
+                # the materialization was actually built from, recorded as
+                # effective_receipt_id in its provenance. The shared revision
+                # may still point at an earlier receipt of the same canonical
+                # message (fresh re-forward, ENA 691); returning that stale
+                # reading would re-attribute this run's result. Older
+                # materializations without the recorded identity fall back
+                # to the revision's own receipt. A later edited version's
                 # reading must never re-attribute this run's result.
                 revision = session.get(HistoricalMessageRevision, materialization.revision_id)
-                run_receipt = session.get(HistoricalForwardReceipt, revision.receipt_id) if revision is not None and revision.receipt_id else None
+                _recorded = (getattr(materialization, "provenance_json", None) or {}).get("effective_receipt_id")
+                if isinstance(_recorded, int) and _recorded > 0:
+                    effective_receipt_id = _recorded
+                elif revision is not None and revision.receipt_id:
+                    effective_receipt_id = revision.receipt_id
+                run_receipt = (session.get(HistoricalForwardReceipt, effective_receipt_id)
+                               if effective_receipt_id else None)
                 if run_receipt is not None:
                     run_receipt_user = run_receipt.forwarding_user_id
                     run_reading = dict(((run_receipt.metadata_json or {}).get("semantic_projection") or {}).get("canonical") or {})
+                    if not run_reading:
+                        # The effective receipt's own stored AI reading is the
+                        # run's reading even when no semantic projection was
+                        # persisted on it.
+                        from capitalguard.application.services.historical_single_truth import (
+                            projection_from_record as _proj_from_record,
+                            single_truth_record as _st_record)
+                        _record = _st_record(session, run_receipt.id, HistoricalForwardReceipt)
+                        if _record is not None:
+                            run_reading = dict(_proj_from_record(_record, {}, None).get("canonical") or {})
             if signal is not None:
                 canonical_signal_payload = {
                     "asset": signal.asset,
@@ -536,6 +559,7 @@ class HistoricalForwardingService:
                 # tied to the run means the market stays unspecified.
                 assumed = run_reading.get("market") or None
             replay_payload["assumed_market"] = assumed
+            replay_payload["effective_receipt_id"] = effective_receipt_id
             replay_payload["market_fallback"] = bool(result.get("market_fallback"))
             _dup_market_source = ((getattr(materialization, "provenance_json", None) or {})
                                   .get("market_source"))
@@ -570,6 +594,7 @@ class HistoricalForwardingService:
                 canonical_signal_payload[key] = _plain_number(canonical_signal_payload.get(key))
         return {
             "canonical_message_id": canonical.id,
+            "effective_receipt_id": effective_receipt_id,
             "previous_receipt_id": previous_receipt.id if previous_receipt else None,
             "previous_revision_id": None,
             "replay": replay_payload,
@@ -1229,11 +1254,21 @@ class HistoricalForwardingService:
                     HistoricalSignalMaterialization.materialization_kind != "USER_CORRECTED_RECOMMENDATION")
             ).scalars().first()
         if materialization is None:
+            # A fresh re-forward materialized from its own reading while the
+            # shared revision still points at the earlier receipt: the run
+            # belongs to this receipt by its recorded effective identity.
+            materialization = session.execute(
+                select(HistoricalSignalMaterialization).where(
+                    HistoricalSignalMaterialization.provenance_json["effective_receipt_id"].as_integer() == receipt.id,
+                    HistoricalSignalMaterialization.materialization_kind != "USER_CORRECTED_RECOMMENDATION")
+            ).scalars().first()
+        if materialization is None:
             # Nothing was ever materialized for this receipt. It is shown with its reason; it is not queued for review.
             item.update({"status": "NOT_MATERIALIZED", "replay_status": "NOT_MATERIALIZED",
                          "materialization_status": "NONE", "reason": "NO_MATERIALIZATION_RECORD"})
             return item
-        item.update({"materialization_status": "MATERIALIZED", "signal_id": getattr(materialization, "signal_id", None)})
+        item.update({"materialization_status": "MATERIALIZED", "signal_id": getattr(materialization, "signal_id", None),
+                     "effective_receipt_id": (getattr(materialization, "provenance_json", None) or {}).get("effective_receipt_id")})
         run = session.execute(
             select(HistoricalReplayRun)
             .where(HistoricalReplayRun.materialization_id == materialization.id)
@@ -1683,6 +1718,7 @@ class HistoricalForwardingService:
                     "market_source": replay.get("market_source"),
                     "reprocess_lineage": resolution.get("reprocess_lineage") or replay.get("reprocess_lineage"),
                     "previous_receipt_id": resolution.get("previous_receipt_id"),
+                    "effective_receipt_id": resolution.get("effective_receipt_id"),
                     "canonical_message_id": resolution.get("canonical_message_id"),
                     "message": "SOURCE_MESSAGE_ALREADY_REGISTERED",
                 }
@@ -1735,7 +1771,18 @@ class HistoricalForwardingService:
                     projection = (draft.evidence_chain_json or {}).get("semantic_materialization") or {}
                     if receipt.id in observed:
                         item["channel_message_classification"] = classify_message(receipt.raw_text, projection, has_media=has_media)
-                    if projection.get("status") != "SUCCESS":
+                    # The fresh receipt's own complete reading is the progression
+                    # record; a stale draft projection built from an earlier
+                    # receipt of the same canonical message must not block it
+                    # (ENA receipt 691). Without a fresh SUCCESS reading the
+                    # stored projection gate below binds unchanged.
+                    from capitalguard.application.services.historical_single_truth import (
+                        projection_from_record as _projection_from_record,
+                        single_truth_record as _single_truth_record)
+                    _fresh_record = _single_truth_record(session, receipt.id, HistoricalForwardReceipt)
+                    _fresh_success = (_fresh_record is not None
+                                      and _projection_from_record(_fresh_record, {}, None).get("status") == "SUCCESS")
+                    if projection.get("status") != "SUCCESS" and not _fresh_success:
                         # Field NAMES only, never values: names the real blocker without leaking message content.
                         _GATE_LOG.warning(
                             "Semantic gate blocked receipt_id=%s status=%s missing=%s conflicting=%s",
@@ -1801,7 +1848,8 @@ class HistoricalForwardingService:
                             HistoricalSignalMaterialization.draft_id == draft.id
                         )
                     ).scalar_one_or_none()
-                    signal = self.materialization_service.materialize(session, draft_id=draft.id)
+                    signal = self.materialization_service.materialize(
+                        session, draft_id=draft.id, receipt_id=receipt.id)
                     materialization = session.execute(
                         select(HistoricalSignalMaterialization).where(
                             HistoricalSignalMaterialization.draft_id == draft.id
@@ -1811,6 +1859,9 @@ class HistoricalForwardingService:
                     _market_source = (materialization.provenance_json or {}).get("market_source")
                     if _market_source:
                         item["market_source"] = _market_source
+                    _effective = (materialization.provenance_json or {}).get("effective_receipt_id")
+                    if _effective is not None:
+                        item["effective_receipt_id"] = _effective
                     item.update({
                         "status": "MATERIALIZED",
                         "materialization_status": "MATERIALIZED",

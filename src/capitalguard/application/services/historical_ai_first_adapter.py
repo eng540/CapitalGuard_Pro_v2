@@ -334,7 +334,11 @@ def adapt(record: Any, raw_text: Optional[str], leverage: Optional[str] = None, 
             "entry_high": _plain(reading.get("entry_high")) if reading.get("entry_high") not in (None, "") else None,
             **({"entry_levels": _entry_levels} if _entry_levels else {}),
             **({"entry_weights_conflicting": True} if review.get("entry_weights_conflicting") else {}),
-            "leverage": leverage,
+            # The AI reading is the record: its leverage travels unless a caller
+            # explicitly supplied one. Dropping it here (the production caller
+            # never passed it) lost leverage=>Futures market inference for every
+            # non-authoritative receipt (ENA receipt 691).
+            "leverage": leverage if leverage is not None else reading.get("leverage"),
             **_verified_stop_close(reading, raw_text),
         },
     }

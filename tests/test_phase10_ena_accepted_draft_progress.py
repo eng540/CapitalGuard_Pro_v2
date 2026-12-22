@@ -72,7 +72,7 @@ def _catalog(db):
     return catalog
 
 
-def _forward(db, catalog, shares, receiver_msg, reading=None):
+def _forward(db, catalog, shares, receiver_msg, reading=None, user=77):
     batch = HistoricalSignalService().create_import_batch(
         db, source_kind="TELEGRAM_FORWARD", manifest=[{"message_id": 6839}],
         channel_catalog_id=catalog.id,
@@ -80,11 +80,11 @@ def _forward(db, catalog, shares, receiver_msg, reading=None):
                   "claim_status": "UNCLAIMED", "canonical_channel_catalog_id": catalog.id,
                   "discovery_source": "DIRECT_FORWARD"})
     batch.status = "DRY_RUN"
-    batch.requested_by_user_id = 77
+    batch.requested_by_user_id = user
     batch.total_records = 1
     batch.accepted_records = 1
     receipt = HistoricalForwardReceipt(
-        batch_id=batch.id, forwarding_user_id=77, receiver_chat_id=700,
+        batch_id=batch.id, forwarding_user_id=user, receiver_chat_id=700,
         receiver_message_id=receiver_msg, source_chat_id=catalog.telegram_channel_id,
         source_message_id=6839, source_message_revision=0, source_origin_type="CHANNEL",
         source_message_timestamp=SRC, raw_text=TEXT,
@@ -299,3 +299,211 @@ def test_named_block_reasons_never_render_generic():
         "reason": "MATERIALIZATION_BLOCKED:CORRECTION_INCONSISTENT:السوق غير محدد."})
     assert "قيم التصحيح الموثق غير متسقة" in correction and GENERIC not in correction
 
+
+
+def test_adapt_keeps_ai_reading_leverage_for_market_inference():
+    """Receipt-691 layer: the non-authoritative AI_FIRST adapter dropped the
+    AI reading's leverage (adapt leverage=None, caller never passed it), so
+    leverage=>Futures inference never fired and the market stayed unspecified
+    despite a complete reading with Lev 5x and no written market."""
+    from capitalguard.application.services.historical_ai_first_adapter import adapt
+    from capitalguard.application.services.historical_single_truth import projection_from_record
+
+    out = adapt(_record(True), TEXT)
+    assert out is not None
+    assert out["reading"]["leverage"] == "5x"
+    assert out["reading"]["market"] is None  # not written; never attributed to the text
+    projection = projection_from_record(out, {}, None)
+    assert projection["status"] == "SUCCESS"
+    assert projection["canonical"]["market"] == "FUTURES"
+    assert projection["market_resolution"] == {"value": "FUTURES", "source": "INFERRED_FROM_LEVERAGE"}
+
+
+def test_ena_reforward_after_evidence_progresses_fresh_reading(db_session, monkeypatch):
+    """Live receipt-691 shape: evidence for the canonical message already
+    exists (an earlier attempt), the shared draft is ACCEPTED with a
+    documented correction carrying leverage, and the earlier receipt's
+    reading is not the authoritative direct-auto one. A fresh complete
+    re-forward (Lev 5x, no written market, 25% shares) must materialize and
+    simulate from the fresh reading with Futures inferred from leverage —
+    not block as 'market unspecified' from the stale revision receipt."""
+    from capitalguard.config import settings
+    monkeypatch.setattr(settings, "HISTORICAL_ASSUMED_MARKET_REPLAY_ENABLED", True)
+    catalog = _catalog(db_session)
+    batch = HistoricalSignalService().create_import_batch(
+        db_session, source_kind="TELEGRAM_FORWARD", manifest=[{"message_id": 6839}],
+        channel_catalog_id=catalog.id,
+        metadata={"mode": "AUTO", "source_chat_id": catalog.telegram_channel_id,
+                  "claim_status": "UNCLAIMED", "canonical_channel_catalog_id": catalog.id,
+                  "discovery_source": "DIRECT_FORWARD"})
+    batch.status = "DRY_RUN"
+    batch.requested_by_user_id = 77
+    batch.total_records = 1
+    batch.accepted_records = 1
+    # Earlier receipt: complete values but no shares, and NOT direct-auto
+    # intake, so its reading goes through the adapter path.
+    first = HistoricalForwardReceipt(
+        batch_id=batch.id, forwarding_user_id=77, receiver_chat_id=700,
+        receiver_message_id=15000, source_chat_id=catalog.telegram_channel_id,
+        source_message_id=6839, source_message_revision=0, source_origin_type="CHANNEL",
+        source_message_timestamp=SRC, raw_text=TEXT,
+        content_hash=HistoricalForwardingService._source_content_hash(TEXT, {}),
+        validation_status="STAGED",
+        metadata_json={"event_kind": "INITIAL_SIGNAL",
+                       "ai_routing": _record(False), "decision_reading": _reading(False)})
+    db_session.add(first)
+    db_session.flush()
+    revision = HistoricalMessageFoundationService().record_receipt(db_session, receipt=first)
+    HistoricalSemanticMaterializationService().materialize_revision(
+        db_session, revision_id=revision.id, default_market="FUTURES")
+    db_session.flush()
+    draft = _draft(db_session)
+    assert draft is not None
+    draft.status = "ACCEPTED"
+    draft.override_json = {"actor_type": "USER_CORRECTION", "actor_user_id": 77,
+                           "fields": {"leverage": "5x"}}
+    # Earlier attempt already created evidence for the canonical message but
+    # never materialized: the revision keeps pointing at the earlier receipt.
+    evidence = HistoricalSignalService().ingest_evidence(
+        db_session, source_kind="TELEGRAM_FORWARD", batch_id=None,
+        channel_catalog_id=catalog.id, telegram_channel_id=catalog.telegram_channel_id,
+        telegram_message_id=6839, message_timestamp=SRC, raw_text=TEXT)
+    revision.evidence_id = evidence.id
+    first.evidence_id = evidence.id
+    first.validation_status = "INGESTED"
+    db_session.flush()
+    assert db_session.execute(select(HistoricalSignalMaterialization)).scalars().first() is None
+
+    second, result = _forward(db_session, catalog, shares=True, receiver_msg=15428)
+    item = result["items"][0]
+    assert item["materialization_status"] == "MATERIALIZED", item.get("reason")
+    assert result["progressed"] == 1 and result["review_required"] == 0
+    signal = db_session.get(HistoricalSignal, item["signal_id"])
+    assert [t.get("close_percent") for t in signal.targets] == [25.0, 25.0, 25.0, 25.0]
+    assert str(signal.market).upper() == "FUTURES"
+    materialization = db_session.execute(
+        select(HistoricalSignalMaterialization).where(
+            HistoricalSignalMaterialization.signal_id == signal.id)).scalar_one()
+    # Inferred from leverage, never WRITTEN and never USER_CONFIRMED.
+    assert (materialization.provenance_json or {}).get("market_source") == "INFERRED_FROM_LEVERAGE"
+    assert item["market_source"] == "INFERRED_FROM_LEVERAGE"
+    assert item["measurement"]["result_contract"]["market_basis"] == "INFERRED_FROM_LEVERAGE"
+    assert item["measurement"]["shares_axis"]["status"] == "COMPLETE"
+    # Reviewer hold 15433: the original revision link is unchanged (still
+    # the earlier receipt), while the materialization records the fresh
+    # receipt as the actual reading source of the measurement.
+    db_session.refresh(revision)
+    assert revision.receipt_id == first.id
+    assert materialization.revision_id == revision.id
+    assert (materialization.provenance_json or {}).get("effective_receipt_id") == second.id
+    assert item["effective_receipt_id"] == second.id
+    # The duplicate path retrieves the run's reading from the effective
+    # (fresh) receipt, not the revision's stale earlier one: its market
+    # basis and shares are the fresh complete reading's.
+    resolution = HistoricalForwardingService()._duplicate_resolution(
+        db_session, source_chat_id=catalog.telegram_channel_id, source_message_id=6839,
+        requesting_user_id=77, fresh_reading=_reading(True))
+    assert resolution is not None
+    assert resolution["effective_receipt_id"] == second.id
+    assert resolution["replay"]["effective_receipt_id"] == second.id
+    assert resolution["replay"]["market_source"] == "INFERRED_FROM_LEVERAGE"
+    dup_measurement = resolution["replay"]["measurement"]
+    assert dup_measurement["result_contract"]["market_basis"] == "INFERRED_FROM_LEVERAGE"
+    assert dup_measurement["shares_axis"]["status"] == "COMPLETE"
+    assert [t["share_pct"] for t in dup_measurement["shares_axis"]["targets"]] == ["25"] * 4
+    # Stored-item retrieval for the fresh receipt finds its run too.
+    stored = HistoricalForwardingService._item_from_db(db_session, second)
+    assert stored["materialization_status"] == "MATERIALIZED"
+    assert stored["effective_receipt_id"] == second.id
+
+
+def _staged_first_attempt(db, catalog, *, correction_fields, correction_actor=77):
+    """Earlier attempt: accepted shared draft with a documented correction,
+    evidence exists, revision still points at the earlier receipt."""
+    batch = HistoricalSignalService().create_import_batch(
+        db, source_kind="TELEGRAM_FORWARD", manifest=[{"message_id": 6839}],
+        channel_catalog_id=catalog.id,
+        metadata={"mode": "AUTO", "source_chat_id": catalog.telegram_channel_id,
+                  "claim_status": "UNCLAIMED", "canonical_channel_catalog_id": catalog.id,
+                  "discovery_source": "DIRECT_FORWARD"})
+    batch.status = "DRY_RUN"
+    batch.requested_by_user_id = correction_actor
+    batch.total_records = 1
+    batch.accepted_records = 1
+    first = HistoricalForwardReceipt(
+        batch_id=batch.id, forwarding_user_id=correction_actor, receiver_chat_id=700,
+        receiver_message_id=15000, source_chat_id=catalog.telegram_channel_id,
+        source_message_id=6839, source_message_revision=0, source_origin_type="CHANNEL",
+        source_message_timestamp=SRC, raw_text=TEXT,
+        content_hash=HistoricalForwardingService._source_content_hash(TEXT, {}),
+        validation_status="STAGED",
+        metadata_json={"event_kind": "INITIAL_SIGNAL",
+                       "ai_routing": _record(False), "decision_reading": _reading(False)})
+    db.add(first)
+    db.flush()
+    revision = HistoricalMessageFoundationService().record_receipt(db, receipt=first)
+    HistoricalSemanticMaterializationService().materialize_revision(
+        db, revision_id=revision.id, default_market="FUTURES")
+    db.flush()
+    draft = _draft(db)
+    assert draft is not None
+    draft.status = "ACCEPTED"
+    draft.override_json = {"actor_type": "USER_CORRECTION", "actor_user_id": correction_actor,
+                           "fields": correction_fields}
+    evidence = HistoricalSignalService().ingest_evidence(
+        db, source_kind="TELEGRAM_FORWARD", batch_id=None,
+        channel_catalog_id=catalog.id, telegram_channel_id=catalog.telegram_channel_id,
+        telegram_message_id=6839, message_timestamp=SRC, raw_text=TEXT)
+    revision.evidence_id = evidence.id
+    first.evidence_id = evidence.id
+    first.validation_status = "INGESTED"
+    db.flush()
+    return first, revision
+
+
+def test_correction_market_not_user_confirmed_for_other_account(db_session, monkeypatch):
+    """Reviewer warning 15433: a documented correction's market belongs to
+    its actor. Another account's fresh forward of the same message must not
+    inherit it as USER_CONFIRMED; leverage infers Futures instead. The
+    actor's own forward keeps USER_CONFIRMED."""
+    from capitalguard.config import settings
+    monkeypatch.setattr(settings, "HISTORICAL_ASSUMED_MARKET_REPLAY_ENABLED", True)
+    catalog = _catalog(db_session)
+    first, revision = _staged_first_attempt(
+        db_session, catalog,
+        correction_fields={"market": "FUTURES", "leverage": "5x"}, correction_actor=77)
+    # Different account (88) re-forwards the same canonical message.
+    second, result = _forward(db_session, catalog, shares=True, receiver_msg=15428, user=88)
+    item = result["items"][0]
+    assert item["materialization_status"] == "MATERIALIZED", item.get("reason")
+    signal = db_session.get(HistoricalSignal, item["signal_id"])
+    assert str(signal.market).upper() == "FUTURES"
+    materialization = db_session.execute(
+        select(HistoricalSignalMaterialization).where(
+            HistoricalSignalMaterialization.signal_id == signal.id)).scalar_one()
+    assert (materialization.provenance_json or {}).get("market_source") == "INFERRED_FROM_LEVERAGE"
+    assert item["market_source"] == "INFERRED_FROM_LEVERAGE"
+    assert item["measurement"]["result_contract"]["market_basis"] == "INFERRED_FROM_LEVERAGE"
+    assert (materialization.provenance_json or {}).get("effective_receipt_id") == second.id
+    db_session.refresh(revision)
+    assert revision.receipt_id == first.id
+
+
+def test_correction_market_user_confirmed_for_own_account(db_session, monkeypatch):
+    from capitalguard.config import settings
+    monkeypatch.setattr(settings, "HISTORICAL_ASSUMED_MARKET_REPLAY_ENABLED", True)
+    catalog = _catalog(db_session)
+    _staged_first_attempt(
+        db_session, catalog,
+        correction_fields={"market": "FUTURES", "leverage": "5x"}, correction_actor=77)
+    second, result = _forward(db_session, catalog, shares=True, receiver_msg=15428, user=77)
+    item = result["items"][0]
+    assert item["materialization_status"] == "MATERIALIZED", item.get("reason")
+    signal = db_session.get(HistoricalSignal, item["signal_id"])
+    materialization = db_session.execute(
+        select(HistoricalSignalMaterialization).where(
+            HistoricalSignalMaterialization.signal_id == signal.id)).scalar_one()
+    assert (materialization.provenance_json or {}).get("market_source") == "USER_CONFIRMED"
+    assert item["market_source"] == "USER_CONFIRMED"
+    assert item["measurement"]["result_contract"]["market_basis"] == "USER_CONFIRMED"
+    assert (materialization.provenance_json or {}).get("effective_receipt_id") == second.id

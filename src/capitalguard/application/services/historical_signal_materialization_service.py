@@ -13,6 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from capitalguard.infrastructure.db.models import (
+    HistoricalCanonicalMessage,
     HistoricalFinancialCandidate,
     HistoricalMessageRevision,
     HistoricalRecommendationDraft,
@@ -97,7 +98,8 @@ class HistoricalSignalMaterializationService:
             return value["value"]
         return value if value is not None else candidate.normalized_value
 
-    def materialize(self, session: Session, *, draft_id: int, verified_relative_basis: dict | None = None) -> HistoricalSignal:
+    def materialize(self, session: Session, *, draft_id: int, verified_relative_basis: dict | None = None,
+                    receipt_id: int | None = None) -> HistoricalSignal:
         existing = session.execute(
             select(HistoricalSignalMaterialization).where(HistoricalSignalMaterialization.draft_id == draft_id)
         ).scalar_one_or_none()
@@ -121,6 +123,24 @@ class HistoricalSignalMaterializationService:
         revision = session.get(HistoricalMessageRevision, draft.revision_id)
         if revision is None or revision.message_id is None or revision.evidence_id is None:
             raise HistoricalSignalMaterializationBlocked("MATERIALIZATION_BLOCKED:PROVENANCE_INCOMPLETE")
+        # The receipt being progressed carries the current full reading. The
+        # shared canonical revision may still point at an earlier receipt
+        # (evidence already existed, so record_receipt did not take over);
+        # materializing that stale reading blocked a fresh complete re-forward
+        # as 'market unspecified' (ENA receipt 691). A caller-supplied receipt
+        # is used only when it is provably the same canonical message text.
+        effective_receipt_id = revision.receipt_id
+        if receipt_id is not None and draft.draft_kind == "NEW_RECOMMENDATION":
+            from capitalguard.infrastructure.db.models import HistoricalForwardReceipt as _Receipt
+            _fresh = session.get(_Receipt, int(receipt_id))
+            _canonical = session.get(HistoricalCanonicalMessage, revision.message_id)
+            if (_fresh is not None and _canonical is not None
+                    and _canonical.source_kind == "TELEGRAM"
+                    and _fresh.source_chat_id == _canonical.source_chat_id
+                    and _fresh.source_message_id == _canonical.external_message_id
+                    and _fresh.content_hash == revision.content_hash
+                    and _fresh.raw_text == revision.raw_text):
+                effective_receipt_id = _fresh.id
         source_timestamp = self._utc(revision.source_timestamp) if revision.source_timestamp is not None else None
         from capitalguard.application.services.claimed_post_time import SOURCE_FORWARD, SOURCE_TEXT, claimed_post_time
         if source_timestamp is not None:
@@ -139,9 +159,9 @@ class HistoricalSignalMaterializationService:
 
         from capitalguard.application.services.historical_single_truth import single_truth_record, projection_from_record
         from capitalguard.infrastructure.db.models import HistoricalForwardReceipt
-        if draft.draft_kind == "NEW_RECOMMENDATION" and revision.receipt_id is not None:
+        if draft.draft_kind == "NEW_RECOMMENDATION" and effective_receipt_id is not None:
             from capitalguard.application.services.historical_structured_review import source_review
-            receipt = session.get(HistoricalForwardReceipt, revision.receipt_id)
+            receipt = session.get(HistoricalForwardReceipt, effective_receipt_id)
             routing = ((getattr(receipt, "metadata_json", None) or {}).get("ai_routing") or {})
             from capitalguard.application.services.historical_ai_first_adapter import authoritative_receipt
             if (not authoritative_receipt(receipt) and routing.get("mode") == "AI_FIRST"
@@ -153,7 +173,7 @@ class HistoricalSignalMaterializationService:
             if st_record is None:
                 raise HistoricalSignalMaterializationBlocked("MATERIALIZATION_BLOCKED:CORRECTION_PROVENANCE_REQUIRED")
         else:
-            st_record = single_truth_record(session, revision.receipt_id, HistoricalForwardReceipt)
+            st_record = single_truth_record(session, effective_receipt_id, HistoricalForwardReceipt)
         relative_basis = None
         if verified_relative_basis is not None:
             from .historical_target_study_contract import target_terms, validate_target_study_candidate
@@ -176,7 +196,7 @@ class HistoricalSignalMaterializationService:
                                      "stop_loss": typed["stop_loss"], "market": typed["market"],
                                      "targets": [relative_basis["effective_target"]]}, "needs_review": False}
         st_projection = projection_from_record(st_record, {}, None) if st_record is not None else None
-        if st_record is None and getattr(revision, "receipt_id", None) and os.getenv("HISTORICAL_REQUIRE_AI_READING", "1") != "0" and not self._image_evidence(session, revision.receipt_id):
+        if st_record is None and effective_receipt_id and os.getenv("HISTORICAL_REQUIRE_AI_READING", "1") != "0" and not self._image_evidence(session, effective_receipt_id):
             # ONE reading (owner 59622091): a text receipt with no AI reading never falls back to the old candidate rows.
             raise HistoricalSignalMaterializationBlocked("MATERIALIZATION_BLOCKED:AI_READING_MISSING")
         if st_projection is not None and st_projection.get("status") != "SUCCESS":
@@ -239,6 +259,7 @@ class HistoricalSignalMaterializationService:
                 stated_market = str(canonical_market).strip().upper()
                 market_source = str(resolution.get("source")).upper()
         stop_close = None
+        reading_leverage = None
         entry_levels = None
         entry_weights_conflicting = False
         entry_high = None
@@ -267,6 +288,7 @@ class HistoricalSignalMaterializationService:
                         "EXPLICIT", "INFERRED_FROM_LEVERAGE", "USER_CONFIRMED"}:
                     stated_market = str(_canonical_market).strip().upper()
                     market_source = str(_resolution.get("source")).upper()
+            reading_leverage = r.get("leverage")
             stop_close = r.get("stop_close")
             entry_levels = r.get("entry_levels") if isinstance(r.get("entry_levels"), list) and len(r.get("entry_levels")) >= 2 else None
             if entry_levels is None:
@@ -302,11 +324,49 @@ class HistoricalSignalMaterializationService:
             from capitalguard.application.services.correction_blockers import (
                 correction_blockers, with_implicit_single_share)
             _fields = _override.get("fields") if isinstance(_override.get("fields"), dict) else {}
+            # Market resolution for the final defense, in provenance order: a
+            # market the documented correction itself carries wins as
+            # USER_CONFIRMED; otherwise leverage (correction first, then the
+            # reading) means Futures INFERRED_FROM_LEVERAGE — never WRITTEN.
+            # A market conflict / not-carried statement still blocks by name:
+            # leverage never overrides a declared-market contradiction.
+            _corr_market = str(_fields.get("market") or "").strip().upper()
+            # A documented correction belongs to its actor (Web intake binds
+            # actor_user_id to the batch owner). The shared canonical draft
+            # can be materialized from another account's fresh receipt of the
+            # same message; that account never confirmed this market, so it
+            # must not be attributed to them as USER_CONFIRMED without a
+            # documented shared authority. Only the correction actor's own
+            # effective receipt carries the confirmation; otherwise the
+            # reading's leverage alone may infer Futures.
+            from capitalguard.infrastructure.db.models import HistoricalForwardReceipt as _EffReceipt
+            _eff_receipt = (session.get(_EffReceipt, effective_receipt_id)
+                            if effective_receipt_id is not None else None)
+            _corr_actor = _override.get("actor_user_id")
+            if _corr_actor is None and draft.draft_kind == CORRECTION_KIND:
+                _corr_actor = draft.reviewed_by_user_id
+            _own_correction = (
+                _corr_actor is not None and _eff_receipt is not None
+                and str(_corr_actor) == str(_eff_receipt.forwarding_user_id))
+            _corr_leverage = _fields.get("leverage") if _own_correction else None
+            if (_own_correction and _corr_market in {"FUTURES", "SPOT"}
+                    and (str(stated_market or "").strip().upper() not in {"FUTURES", "SPOT"}
+                         or market_source == "INFERRED_FROM_LEVERAGE")):
+                # The actor's own documented market outranks a leverage
+                # inference (never an explicit written market).
+                stated_market, market_source = _corr_market, "USER_CONFIRMED"
+            elif str(stated_market or "").strip().upper() not in {"FUTURES", "SPOT"}:
+                _resolution_source = str(
+                    ((st_projection or {}).get("market_resolution") or {}).get("source") or "").upper()
+                if _resolution_source not in {"CONFLICT", "NOT_CARRIED"}:
+                    from capitalguard.interfaces.telegram.leverage_text import valid_leverage
+                    if valid_leverage(_corr_leverage or reading_leverage) is not None:
+                        stated_market, market_source = "FUTURES", "INFERRED_FROM_LEVERAGE"
             _preview = {
                 "asset": values.get("ASSET"), "side": values.get("DIRECTION"),
                 "market": stated_market, "entry": values.get("ENTRY"),
                 "entry_high": entry_high, "stop_loss": values.get("STOP_LOSS"),
-                "leverage": _fields.get("leverage"),
+                "leverage": _corr_leverage or reading_leverage,
                 "targets": [{"price": t.get("price"),
                              "close_percent": t.get("close_percent", t.get("percentage"))}
                             for t in target_values],
@@ -349,6 +409,14 @@ class HistoricalSignalMaterializationService:
                     "draft_id": draft.id,
                     "candidate_ids": candidate_ids,
                     "revision_id": revision.id,
+                    # The receipt whose reading this materialization was
+                    # actually built from. The shared revision keeps pointing
+                    # at its original receipt (origin link unchanged); a
+                    # fresh re-forward of the same canonical message records
+                    # its own receipt here so run-reading retrieval returns
+                    # the fresh reading, never the stale original one.
+                    **({"effective_receipt_id": int(effective_receipt_id)}
+                       if effective_receipt_id is not None else {}),
                     "canonical_message_id": revision.message_id,
                     "evidence_id": revision.evidence_id,
                     "source_timestamp": source_timestamp.isoformat() if source_timestamp is not None else None,
