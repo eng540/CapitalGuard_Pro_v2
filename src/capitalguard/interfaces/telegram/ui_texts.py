@@ -722,7 +722,7 @@ def _build_status_dashboard(rec: Recommendation, is_initial_publish: bool = Fals
             duration = _calculate_duration(rec)
             dur_str = f" | ⏱️ {duration}" if duration else ""
             if model["availability"] == "MEASURED":
-                result_line = f"النتيجة: <b>{_format_pnl_display(float(Decimal(model['value'])))}</b> (عائد سعري"
+                result_line = f"النتيجة: <b>{_format_pnl_display(float(Decimal(model['value'])))}</b> (عائد سعري، قبل الرسوم والتمويل والانزلاق — لم تُحتسب"
                 result_line += f" · {model['close_reason_ar']})" if model.get("close_reason_ar") else ")"
             else:
                 result_line = f"النتيجة: ⚪ {model['availability_ar']}"

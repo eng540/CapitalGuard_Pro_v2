@@ -63,7 +63,12 @@ def _edge_lines(z: dict) -> list:
     """Owner decision 62228736 (register D27): the zone is ONE order at the first touched edge; result from the edge
     price only. Replaces the old independent-levels display for ranged posts."""
     out = ["", "<b>الدخول: المنطقة أمر واحد</b> (" + _t(z.get("label") or "محاكاة") + ")"]
-    out.append(f"النطاق: <code>{_t(z.get('zone_low'))}</code> — <code>{_t(z.get('zone_high'))}</code> · حافة التنفيذ: <code>{_t(z.get('edge'))}</code>")
+    out.append(f"منطقة الدخول: <code>{_t(z.get('zone_low'))}</code> — <code>{_t(z.get('zone_high'))}</code> · حافة التنفيذ: <code>{_t(z.get('edge'))}</code>")
+    if z.get("stop_close"):
+        _tf = str(z["stop_close"]).lower()
+        _nature = "إغلاق يومي" if _tf == "1d" else f"إغلاق شمعة {_tf.upper()}"
+        out.append(f"وقف الخسارة كما كُتب: مشروط بـ{_nature} (لا يُفعَّل باللمس)"
+                   + (f" · سعر الخروج عند الإغلاق <code>{_t(z['stop_exit_price'])}</code>" if z.get("stop_exit_price") else ""))
     row = (z.get("zones") or [{}])[0]
     st = row.get("state")
     if z.get("state") == "MISSED":
@@ -73,7 +78,7 @@ def _edge_lines(z: dict) -> list:
         out.append(f"✅ نُفّذ الأمر عند <code>{_t(row.get('fill_price'))}</code>" + (f" ({t} UTC)" if t else ""))
         out.append(f"الحالة: {_STATE_AR.get(z.get('state'), _t(z.get('state')))}")
         if z.get("r_multiple") is not None:
-            out.append(f"النتيجة: {_r(z.get('r_multiple'))} (وحدة R = مخاطرة المركز من سعر الحافة)" + (" · تقسيم متساوٍ (غير منصوص في الرسالة)" if z.get("split_stated") is False else ""))
+            out.append(f"النتيجة: {_r(z.get('r_multiple'))} (وحدة R = مخاطرة المركز من سعر الحافة) ({z.get('costs_label_ar') or 'قبل الرسوم والتمويل والانزلاق — لم تُحتسب'})" + (" · تقسيم متساوٍ (غير منصوص في الرسالة)" if z.get("split_stated") is False else ""))
         else:
             try:
                 open_pct = float(z.get("open_fraction") or 0) * 100
@@ -180,7 +185,7 @@ def zones_lines(z: Any) -> list:
         except (TypeError, ValueError):
             open_pct = 0.0
         if z.get("r_multiple") is not None:
-            out.append(f"النتيجة: {_r(z.get('r_multiple'))} (وحدة R = مخاطرة المركز كاملاً عند المنتصف)" + (" · تقسيم متساوٍ (غير منصوص في الرسالة)" if z.get("split_stated") is False else ""))
+            out.append(f"النتيجة: {_r(z.get('r_multiple'))} (وحدة R = مخاطرة المركز كاملاً عند المنتصف) ({z.get('costs_label_ar') or 'قبل الرسوم والتمويل والانزلاق — لم تُحتسب'})" + (" · تقسيم متساوٍ (غير منصوص في الرسالة)" if z.get("split_stated") is False else ""))
         elif z.get("realized_r") is not None and open_pct > 0 and not z.get("approximate"):
             out.append(f"المحقق: {_r(z.get('realized_r'))} · جزء مفتوح {open_pct:.0f}% (بلا تقييم سوقي)" + (" · تقسيم متساوٍ (غير منصوص)" if z.get("split_stated") is False else ""))
         elif z.get("split_stated") is False:

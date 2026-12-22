@@ -85,6 +85,16 @@ def may_label_net_after_costs(costs_included: bool) -> bool:
     return costs_included is True
 
 
+# CG-A05: no official result computes fees, funding or slippage, so every contract declares that
+# beside the number instead of letting a silent zero be read as "net". One label, every surface.
+COSTS_LABEL_AR = "قبل الرسوم والتمويل والانزلاق — لم تُحتسب"
+
+
+def costs_declaration() -> dict:
+    return {"included": False, "fees": "NOT_INCLUDED", "funding": "NOT_INCLUDED",
+            "slippage": "NOT_INCLUDED", "label_ar": COSTS_LABEL_AR}
+
+
 def _dec(value: Any) -> Optional[Decimal]:
     if value is None or value == "":
         return None
@@ -205,6 +215,7 @@ def measurement_contract(measurement: Mapping[str, Any], claim: Optional[Mapping
         "complete": complete,
         "r_multiple": r_block,
         "costs_included": False,
+        "costs": costs_declaration(),
         "net_after_costs_label_allowed": may_label_net_after_costs(False),
         "declared": declared,
         "market": market,
@@ -244,6 +255,9 @@ def aggregation_contract(*, scope: str, total: int, winning: int, losing: int, b
         "excluded": {str(k): int(v) for k, v in (unavailable or {}).items()},
         "scope": scope,
         "not_capital_return": True,
+        "costs_included": False,
+        "costs": costs_declaration(),
+        "net_after_costs_label_allowed": may_label_net_after_costs(False),
         "sign": classify_sign(raw if total > 0 else None).value,
         "counts": {"winning": winning, "losing": losing, "breakeven": breakeven},
         "basis_mix": {ResultBasis.WEIGHTED_EXITS.value: weighted,
@@ -301,5 +315,8 @@ def batch_contract(contracts: Sequence[Mapping[str, Any]], *, scope: str) -> dic
         "total_input_count": len(list(contracts)),
         "scope": scope,
         "not_capital_return": True,
+        "costs_included": False,
+        "costs": costs_declaration(),
+        "net_after_costs_label_allowed": may_label_net_after_costs(False),
         "sign": classify_sign(total).value,
     }

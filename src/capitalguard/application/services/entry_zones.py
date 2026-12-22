@@ -79,6 +79,18 @@ def split_is_stated(targets: Sequence[dict]) -> bool:
     return bool(rows) and all(t.get("pct_observed") is True for t in rows)
 
 
+def _close_tf(value: Any) -> Optional[timedelta]:
+    """A stated close-conditioned stop timeframe ('1d' daily close), same contract as the replay
+    engine: only a divisor of the UTC day up to 1d; anything else is not a close condition."""
+    if isinstance(value, timedelta):
+        return value if timedelta(0) < value <= timedelta(days=1) and timedelta(days=1) % value == timedelta(0) else None
+    text = str(value or "").lower().strip()
+    if len(text) < 2 or text[-1] not in "mhd" or not text[:-1].isdigit():
+        return None
+    seconds = int(text[:-1]) * {"m": 60, "h": 3600, "d": 86400}[text[-1]]
+    return timedelta(seconds=seconds) if 0 < seconds <= 86400 and 86400 % seconds == 0 else None
+
+
 def _shares(targets: Sequence[dict]) -> list:
     raw = []
     for t in targets:
@@ -106,6 +118,7 @@ def simulate_zones(
     levels_override: Optional[list] = None,
     r_unit_override: Optional[Decimal] = None,
     edge_price_only: bool = False,
+    stop_close: Any = None,
 ) -> dict:
     """Run the three-zone model. Candles need open_time, open, high, low, close. Returns a plain dict (JSON-safe)."""
     is_long = str(side or "").upper().startswith("LONG")
@@ -150,6 +163,8 @@ def simulate_zones(
     gap_no_entry = False
     gap_info = None
     stop_hit_at = None
+    stop_exit_price = None
+    close_tf = _close_tf(stop_close)
     last_target_at = None
     last_close = None
     def plan_for_fill() -> dict:
@@ -167,8 +182,9 @@ def simulate_zones(
             continue
         last_close = cl
         gap_through_stop = (o <= stop) if is_long else (o >= stop)
-        # 1) fills. A candle that opens beyond the stop gives no entry: the stop wins (rule).
-        if not gap_through_stop:
+        # 1) fills. A candle that opens beyond a TOUCH stop gives no entry: the stop wins (rule).
+        # A close-conditioned stop (CG-A13) is not triggered by a touch/open beyond it, so fills proceed.
+        if not gap_through_stop or close_tf is not None:
             for t in tr:
                 if t.fill_price is not None or t.cancelled:
                     continue
@@ -202,10 +218,12 @@ def simulate_zones(
                     t.fill_time, t.fill_index = c.open_time, idx
                     t.plan = plan_for_fill()
         filled = [t for t in tr if t.fill_price is not None]
-        # 2) stop first. A candle that opens beyond the stop exits at the open (worse than the stop), never better.
-        stop_touch = gap_through_stop or ((lo <= stop) if is_long else (hi >= stop))
+        # 2) stop first (touch stop). A candle that opens beyond the stop exits at the open
+        # (worse than the stop), never better — CG-A04, same rule as the replay engine.
+        stop_touch = close_tf is None and (gap_through_stop or ((lo <= stop) if is_long else (hi >= stop)))
         if stop_touch and filled:
             exit_price = (min(stop, o) if is_long else max(stop, o)) if gap_through_stop else stop
+            stop_exit_price = exit_price
             for t in filled:
                 if t.remaining > 0:
                     t.realized += t.remaining * sign * (exit_price - t.fill_price)
@@ -242,12 +260,41 @@ def simulate_zones(
                 if not w or i in t.taken or t.remaining <= 0:
                     continue
                 part = min(w, t.remaining)
-                t.realized += part * sign * (price - t.fill_price)
+                # CG-A04: a candle opening beyond the target exits at its open, same gap rule as the stop.
+                exit_px = (max(price, o) if is_long else min(price, o)) if ((o > price) if is_long else (o < price)) else price
+                t.realized += part * sign * (exit_px - t.fill_price)
                 t.remaining -= part
                 t.taken.add(i)
                 if t.remaining <= Decimal("1e-12"):
                     t.remaining, t.exit_time = Decimal(0), c.open_time
             touched[i] = True
+        if close_tf is not None:
+            # CG-A13: targets inside the candle come first; the stop fires only on the candle that
+            # CLOSES a tf boundary (UTC) beyond the stop, at that actual close — as written.
+            closes_at = c.open_time + _step
+            try:
+                boundary = int(closes_at.timestamp()) % int(close_tf.total_seconds()) == 0
+            except Exception:
+                boundary = False
+            if boundary and ((cl <= stop) if is_long else (cl >= stop)):
+                if filled and any(t.remaining > 0 for t in filled):
+                    stop_exit_price = cl
+                    for t in filled:
+                        if t.remaining > 0:
+                            t.realized += t.remaining * sign * (cl - t.fill_price)
+                            t.remaining, t.exit_time = Decimal(0), c.open_time
+                    for t in tr:
+                        if t.fill_price is None:
+                            t.cancelled = True
+                    stop_hit_at = c.open_time
+                    break
+                if not filled:
+                    # the stated close condition met before any fill: the plan is invalidated, no entry after
+                    for t in tr:
+                        t.cancelled = True
+                    gap_no_entry = True
+                    gap_info = (idx, cl, c.open_time)
+                    break
         if all(touched):
             if last_target_at is None:
                 last_target_at = c.open_time
@@ -304,6 +351,12 @@ def simulate_zones(
         "gap_open_price": str(gap_info[1]) if gap_info else None,
         "gap_time": gap_info[2].isoformat() if gap_info and hasattr(gap_info[2], "isoformat") else None,
         "stop_time": stop_hit_at.isoformat() if stop_hit_at is not None and hasattr(stop_hit_at, "isoformat") else None,
+        "stop_close": (f"{int(close_tf.total_seconds() // 86400)}d" if close_tf and close_tf >= timedelta(days=1)
+                       else f"{int(close_tf.total_seconds() // 3600)}h" if close_tf and close_tf >= timedelta(hours=1)
+                       else f"{int(close_tf.total_seconds() // 60)}m" if close_tf else None),
+        "stop_exit_price": str(stop_exit_price) if stop_exit_price is not None else None,
+        "costs_included": False,
+        "costs_label_ar": "قبل الرسوم والتمويل والانزلاق — لم تُحتسب",
         "zones": [
             {
                 "zone": t.name,
@@ -326,7 +379,7 @@ ONE_ORDER_LABEL = "محاكاة: المنطقة أمر واحد، التنفيذ
 
 
 def zone_edge_order(side: str, entry: Any, entry_high: Any, stop_loss: Any, targets: Sequence[dict],
-                    candles: Iterable[Any], decision_time: Any) -> dict:
+                    candles: Iterable[Any], decision_time: Any, *, stop_close: Any = None) -> dict:
     """Owner decision 62228736 (2026-12-05, register D27; current, revisable): a stated entry zone is ONE order. It
     fills at the first edge the price touches and the financial result is computed from that edge price only.
     Implemented on simulate_zones with the whole position at the chosen edge (three identical levels keep the tranche
@@ -364,7 +417,7 @@ def zone_edge_order(side: str, entry: Any, entry_high: Any, stop_loss: Any, targ
     out = simulate_zones(side, edge, edge, stop_loss, targets, cl, decision_time,
                          r_unit_override=abs(edge - stop),
                          levels_override=[("EDGE", edge), ("EDGE", edge), ("EDGE", edge)],
-                         edge_price_only=True)
+                         edge_price_only=True, stop_close=stop_close)
     out["mode"] = "EDGE_ORDER"
     if out.get("status") != "OK":
         return out

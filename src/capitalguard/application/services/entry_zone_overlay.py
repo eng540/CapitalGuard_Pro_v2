@@ -64,6 +64,7 @@ def compute_overlay(
     now: Optional[datetime] = None,
     candles: Optional[Sequence[Any]] = None,
     model: str = "THREE_ZONE",
+    stop_close: Any = None,
 ) -> Optional[dict]:
     """None when the post has no usable range. Otherwise a JSON-safe dict: the model result, the one-price baselines
     and the resolution used. Provider errors give {"status": "UNAVAILABLE"} (never an exception)."""
@@ -138,7 +139,7 @@ def compute_overlay(
         # Owner decision 62228736 (register D27): the zone is ONE order at the first touched edge, result from the
         # edge price only. No three-zone tranches and no single-price baselines: the edge IS the result.
         from .entry_zones import zone_edge_order
-        main = zone_edge_order(side, entry, entry_high, stop_loss, targets, candles, start)
+        main = zone_edge_order(side, entry, entry_high, stop_loss, targets, candles, start, stop_close=stop_close)
         if main.get("status") != "OK":
             return main
         main["interval"] = interval
@@ -149,7 +150,7 @@ def compute_overlay(
             for key in ("r_multiple", "realized_r", "pnl_points"):
                 main[key] = None
         return main
-    main = simulate_zones(side, entry, entry_high, stop_loss, targets, candles, start)
+    main = simulate_zones(side, entry, entry_high, stop_loss, targets, candles, start, stop_close=stop_close)
     if main.get("status") != "OK":
         return main
     main["interval"] = interval

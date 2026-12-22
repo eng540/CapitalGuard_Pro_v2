@@ -64,8 +64,8 @@ def test_duplicate_historical_card_shows_complete_clean_result():
                                        "result_contract": {"availability": "MEASURED",
                                                            "value": "0.67", "denominator": 1,
                                                            "basis": "MEASURED"}}}).text
-    for fragment in ("ETHUSDT", "SHORT", "Futures", "2920.72", "3100", "إغلاق شمعة 1D",
-                     "+0.67%", "المقام"):
+    for fragment in ("ETHUSDT", "SHORT", "Futures", "2920.72", "3083", "منطقة دخول", "3100", "إغلاق يومي",
+                     "+0.67%", "المقام", "قبل الرسوم والتمويل والانزلاق"):
         assert fragment in card, fragment
     for fragment in (*FORBIDDEN, "السوق غير محدد", "CLOSED_TARGETS", "FULL", "دورة الحياة"):
         assert fragment not in card, fragment

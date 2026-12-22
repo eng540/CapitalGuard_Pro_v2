@@ -896,6 +896,9 @@ def _contract_summary_lines(report: dict) -> list:
         lines.append(f"⚪ مستبعدة بلا نتيجة مقاسة: {excluded_total} (لا تدخل المقام)")
     if contract.get("not_capital_return"):
         lines.append("ℹ️ مجموع نسب عائد سعري — ليس عائد رأس مال")
+    _costs = contract.get("costs") or {}
+    if _costs.get("label_ar"):
+        lines.append(f"ℹ️ النتيجة {_costs['label_ar']}")
     return lines
 
 

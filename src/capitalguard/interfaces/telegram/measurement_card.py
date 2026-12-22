@@ -113,7 +113,7 @@ def render_result_card(model: Mapping[str, Any]) -> str:
     if model.get("pnl_undecided"):
         # Multi-leg entry with no stated weights: no aggregate financial result exists. Never print a P/L that
         # contradicts the "undecided" line; the number shown is the first touched level only (Waffar #24).
-        lines.append(f"الربح/الخسارة: غير محسومة (أوزان المستويات غير مذكورة في المصدر) · أول مستوى لُمس وحده: <code>{_n(model.get('value'), '%', True)}</code> · <code>{_n(model.get('r_value'), 'R', True)}</code>")
+        lines.append(f"الربح/الخسارة: غير محسومة (أوزان المستويات غير مذكورة في المصدر) · أول مستوى لُمس وحده: <code>{_n(model.get('value'), '%', True)}</code> · <code>{_n(model.get('r_value'), 'R', True)}</code> ({model.get('costs_label_ar')})")
     elif availability in {"MEASURED", "PARTIAL_REALIZED_ONLY"}:
         # B: the result and its basis, second. The close reason is stated separately from the sign.
         result_line = f"الربح/الخسارة: \u2066<code>{_n(model.get('value'), '%', True)}</code>\u2069 · \u2066<code>{_n(model.get('r_value'), 'R', True)}</code>\u2069"
@@ -121,6 +121,8 @@ def render_result_card(model: Mapping[str, Any]) -> str:
             result_line += " (الجزء المحقق فقط)"
         if model.get("close_reason_ar") and model["close_reason"] not in {"OPEN", "NOT_ENTERED"}:
             result_line += f" · {model['close_reason_ar']}"
+        if model.get("costs_label_ar"):
+            result_line += f" ({model['costs_label_ar']})"
         lines.append(result_line)
         if model.get("denominator") == 1:
             lines.append("المقام: توصية واحدة بنتيجة مقاسة")
