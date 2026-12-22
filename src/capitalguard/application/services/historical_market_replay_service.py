@@ -1606,6 +1606,15 @@ class HistoricalMarketReplayService:
         _gaps = [b - a for a, b in zip(_opens, _opens[1:]) if b > a]
         if _gaps:
             candle_step = min(_gaps)
+        # A candle's own duration is the declared interval, never the gap
+        # to the next returned candle: sparse minutes (only the xx:59
+        # boundary closes, 4h apart) still end one minute after they open,
+        # so the 03:59 minute closes the 04:00 H4 boundary. Deriving the
+        # end from the observed gap missed that proven close and let a
+        # later entry fill. min() keeps a finer actual series (minute
+        # candles under an hourly label) at its real duration; candle_step
+        # stays the observed spacing for completion/coarse evidence.
+        candle_duration = min(candle_step, interval_delta(interval))
         normalized = [c for c in normalized if self.candle_is_closed(self._utc(c.open_time), candle_step, completion_ref)]
         relative_basis = self._relative_target_basis(signal)
         if relative_basis is not None:
@@ -1646,7 +1655,7 @@ class HistoricalMarketReplayService:
         # kept (the lifecycle still closes) but marked UNVERIFIED so they never enter analyst reputation.
         # The gap test uses the interval's expected step: candle_step is the smallest OBSERVED gap, so a series with no
         # consecutive pair on the base step (10:00, 13:00 or 10:00, 12:00, 14:00) would otherwise look gap-free.
-        _gap_step = min(candle_step, interval_delta(interval))
+        _gap_step = candle_duration
         _src_times = sorted({self._utc(c.open_time) for c in eligible_source})
         _first_gap_time = next((b for a, b in zip(_src_times, _src_times[1:]) if b - a > _gap_step), None)
         # The first post-decision candle must also be on time: a missing opening candle hides the first move.
@@ -1678,7 +1687,7 @@ class HistoricalMarketReplayService:
                 # an open/touch beyond it earlier in the tf does not, and
                 # a later entry after that close never resurrects it.
                 if (close_tf is not None and _stop_gates_pending
-                        and self._close_stop_hit(signal.side, candle, stop, closes_at=candle_time+candle_step, tf=close_tf, step=candle_step)):
+                        and self._close_stop_hit(signal.side, candle, stop, closes_at=candle_time+candle_duration, tf=close_tf, step=candle_duration)):
                     closed=True; self._pre_fill_invalidated = True
                 continue
             # Entry-candle target order (same rule as entry_zones / historical_target_observations):
@@ -1716,8 +1725,8 @@ class HistoricalMarketReplayService:
                 if hit_targets and _entry2_pending and not _entry2_touched: entry2_cancelled=True  # recorded target exit before any second-leg touch
                 if target_levels and len(hit_targets)==len(target_levels): closed=True; continue
                 if _entry2_touched and not hit_targets and not entry2_cancelled and (not _raw_target_hits or not _targets_allowed): _fill_entry2()  # an uncounted entry-candle target touch neither cancels nor blocks the proven leg-2 crossing
-                if stop is not None and self._close_stop_hit(signal.side,candle,stop,closes_at=candle_time+candle_step,tf=close_tf,step=candle_step):
-                    events.append(self.signal_service.record_event(session,signal_id=signal.id,event_type="SL",event_timestamp=candle_time,market_as_of=candle_time,data_source=candle.data_source,price=candle.close,replay_status=_event_status(candle_time),event_confidence="1.0000",event_data={"replay_end":end_time.isoformat(),"candle_rule":"CLOSE_CONDITIONED_STOP","stop_close_tf_seconds":int(close_tf.total_seconds()),"stop_level":str(stop),"exit_price_rule":"ACTUAL_CLOSE","series_coarser_than_stop_tf":candle_step>close_tf,"close_time":(candle_time+candle_step).isoformat(),"stop_close_evidence":{"frame":f"{int(close_tf.total_seconds()//3600)}h" if close_tf<timedelta(days=1) else "1d","direction":"below" if str(signal.side or "").upper()=="LONG" else "above","level":str(stop),"verified_at":(candle_time+candle_step).isoformat(),"exit_price":str(candle.close)},"market_evidence_ref":market_evidence.replay_run_ref if market_evidence else None,"replay_run_id":replay_run_id},dedup_key=f"{dedup_prefix}:SL",replay_run_id=replay_run_id,refresh_ranking=refresh_ranking)); closed=True
+                if stop is not None and self._close_stop_hit(signal.side,candle,stop,closes_at=candle_time+candle_duration,tf=close_tf,step=candle_duration):
+                    events.append(self.signal_service.record_event(session,signal_id=signal.id,event_type="SL",event_timestamp=candle_time,market_as_of=candle_time,data_source=candle.data_source,price=candle.close,replay_status=_event_status(candle_time),event_confidence="1.0000",event_data={"replay_end":end_time.isoformat(),"candle_rule":"CLOSE_CONDITIONED_STOP","stop_close_tf_seconds":int(close_tf.total_seconds()),"stop_level":str(stop),"exit_price_rule":"ACTUAL_CLOSE","series_coarser_than_stop_tf":candle_duration>close_tf,"close_time":(candle_time+candle_duration).isoformat(),"stop_close_evidence":{"frame":f"{int(close_tf.total_seconds()//3600)}h" if close_tf<timedelta(days=1) else "1d","direction":"below" if str(signal.side or "").upper()=="LONG" else "above","level":str(stop),"verified_at":(candle_time+candle_duration).isoformat(),"exit_price":str(candle.close)},"market_evidence_ref":market_evidence.replay_run_ref if market_evidence else None,"replay_run_id":replay_run_id},dedup_key=f"{dedup_prefix}:SL",replay_run_id=replay_run_id,refresh_ranking=refresh_ranking)); closed=True
                 continue
             stop_hit=stop is not None and self._candle_stop_hit(signal.side,candle,stop); _raw_target_hits=[index for index,level in enumerate(target_levels,start=1) if index not in hit_targets and self._candle_target_hit(signal.side,candle,level)]; target_hits=_raw_target_hits if _targets_allowed else []
             if _entry2_pending and target_hits and not stop_hit and not _entry2_touched:
