@@ -537,7 +537,12 @@ class HistoricalForwardingService:
                 assumed = run_reading.get("market") or None
             replay_payload["assumed_market"] = assumed
             replay_payload["market_fallback"] = bool(result.get("market_fallback"))
-            measured: dict[str, Any] = {}
+            _dup_market_source = ((getattr(materialization, "provenance_json", None) or {})
+                                  .get("market_source"))
+            measured: dict[str, Any] = ({"market_source": _dup_market_source}
+                                        if _dup_market_source else {})
+            if _dup_market_source:
+                replay_payload["market_source"] = _dup_market_source
             _plan = duplicate_reprocess_plan(signal.targets, fresh_reading)
             _signal_for_measure = signal
             if _plan is not None:
@@ -1157,7 +1162,10 @@ class HistoricalForwardingService:
                 # fallback note when the Futures series was unavailable), else explicit missing provenance.
                 _market = getattr(signal, "market", None)
                 if _market:
-                    _m, _mb = str(_market), ("USER_CONFIRMED" if item.get("market_source") == "USER_CONFIRMED" else "WRITTEN")
+                    _source = str(item.get("market_source") or "").upper()
+                    _mb = {"USER_CONFIRMED": "USER_CONFIRMED",
+                           "INFERRED_FROM_LEVERAGE": "INFERRED_FROM_LEVERAGE"}.get(_source, "WRITTEN")
+                    _m = str(_market)
                 elif replay.get("assumed_market"):
                     _m, _mb = str(replay["assumed_market"]), "ASSUMED"
                 else:
@@ -1672,6 +1680,7 @@ class HistoricalForwardingService:
                     "measurement": replay.get("measurement"),
                     "replay_run_id": replay.get("run_id"),
                     "duplicate": True,
+                    "market_source": replay.get("market_source"),
                     "reprocess_lineage": resolution.get("reprocess_lineage") or replay.get("reprocess_lineage"),
                     "previous_receipt_id": resolution.get("previous_receipt_id"),
                     "canonical_message_id": resolution.get("canonical_message_id"),
@@ -1799,6 +1808,9 @@ class HistoricalForwardingService:
                         )
                     ).scalar_one()
                     start = self._utc(signal.decision_timestamp)
+                    _market_source = (materialization.provenance_json or {}).get("market_source")
+                    if _market_source:
+                        item["market_source"] = _market_source
                     item.update({
                         "status": "MATERIALIZED",
                         "materialization_status": "MATERIALIZED",

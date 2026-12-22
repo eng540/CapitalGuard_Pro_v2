@@ -184,6 +184,10 @@ def test_ena_accepted_draft_without_evidence_materializes_fresh_reading(db_sessi
     draft = _draft(db_session)
     assert draft is not None
     draft.status = "ACCEPTED"
+    # Live receipt-689 shape: a documented correction on the shared draft and
+    # leverage 5x with no written market — Futures is inferred, not blocked
+    # as "market unspecified".
+    draft.override_json = {"actor_type": "USER_CORRECTION", "fields": {"leverage": "5x"}}
     db_session.flush()
     assert db_session.execute(select(HistoricalSignalMaterialization)).scalars().first() is None
 
@@ -201,6 +205,20 @@ def test_ena_accepted_draft_without_evidence_materializes_fresh_reading(db_sessi
     assert (materialization.provenance_json or {}).get("entry_levels") == [
         {"price": "0.1", "weight_pct": "50"}, {"price": "0.094", "weight_pct": "50"}]
     assert item["measurement"]["shares_axis"]["status"] == "COMPLETE"
+    assert str(signal.market).upper() == "FUTURES"
+    # Inferred from leverage, never attributed to the written text.
+    assert (materialization.provenance_json or {}).get("market_source") == "INFERRED_FROM_LEVERAGE"
+    assert item["market_source"] == "INFERRED_FROM_LEVERAGE"
+    contract = item["measurement"]["result_contract"]
+    assert contract["market_basis"] == "INFERRED_FROM_LEVERAGE"
+    # Re-forward after registration (duplicate path) keeps the same basis.
+    resolution = HistoricalForwardingService()._duplicate_resolution(
+        db_session, source_chat_id=catalog.telegram_channel_id, source_message_id=6839,
+        requesting_user_id=77, fresh_reading=_reading(True))
+    assert resolution is not None
+    dup_contract = resolution["replay"]["measurement"]["result_contract"]
+    assert dup_contract["market_basis"] == "INFERRED_FROM_LEVERAGE"
+    assert resolution["replay"]["market_source"] == "INFERRED_FROM_LEVERAGE"
 
 
 def test_plan_mismatch_never_inherits_old_events(db_session):
@@ -276,4 +294,8 @@ def test_named_block_reasons_never_render_generic():
         assert line.startswith("لا محاكاة بعد:"), (reason, line)
         assert GENERIC not in line, (reason, line)
     assert len(set(lines)) == len(lines)
+    correction = _partial_reason_line({
+        "status": "REVIEW_REQUIRED",
+        "reason": "MATERIALIZATION_BLOCKED:CORRECTION_INCONSISTENT:السوق غير محدد."})
+    assert "قيم التصحيح الموثق غير متسقة" in correction and GENERIC not in correction
 
