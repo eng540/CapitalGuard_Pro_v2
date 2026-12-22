@@ -2,8 +2,9 @@
 reviewer reservation): a genuinely missing direction stays in the
 denominator as direction_missing; a genuine conflict (exact direction
 tokens for both sides) is named direction_conflicting in both paths; a
-malformed side ([], ["LONG", "SHORT"], "BUYER SELLER", any non-string or
-non-alias token) is rejected in both paths, never saved as missing.
+malformed side ([], ["LONG", "SHORT"], "BUYER SELLER", separator-only
+"/"/"---", any non-string or non-alias token) is rejected in both paths,
+never saved as missing; only null/empty/whitespace-only is missing.
 The ai-service response serializer obeys the same contract so a conflict
 can never be serialized as missing downstream.
 """
@@ -61,6 +62,19 @@ VALID = [("LONG", "LONG"), ("buy", "LONG"), ("شراء", "LONG"),
 
 @pytest.mark.parametrize("side", MALFORMED)
 def test_malformed_side_rejected_in_both_paths_never_missing(side):
+    verdict, data = _classify(side)
+    assert verdict == "malformed" and data is None
+    assert _hydrate_side(side) is None
+    with pytest.raises(ValueError):
+        _serialize(side)
+
+
+@pytest.mark.parametrize("side", ["/", "---", " / ", "-_-", ",;|+:"])
+def test_separator_only_side_is_malformed_not_missing(side):
+    # Non-whitespace content with no approved alias token is stated but
+    # unusable -- malformed in classify, hydrate and the serializer,
+    # never direction_missing. Only null/empty/whitespace-only is missing
+    # (covered by test_missing_side_kept_named_missing_in_both_paths).
     verdict, data = _classify(side)
     assert verdict == "malformed" and data is None
     assert _hydrate_side(side) is None

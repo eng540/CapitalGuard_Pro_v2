@@ -251,20 +251,25 @@ def _canonical_side(value):
 
 def _side_verdict(value):
     """The one side contract, identical in Core _hydrate (separate deployable,
-    same semantics): ("missing", None) for absent/null/empty -- kept partial
-    as direction_missing; ("ok", LONG|SHORT) for one exact alias token;
-    ("conflict", None) when exact alias tokens state both directions --
-    kept partial as direction_conflicting, never resolved or saved as
-    missing; ("malformed", None) for any present non-string ([], a list of
-    sides) or any non-alias token ("BUYER SELLER" contains BUY/SELL only as
-    substrings) -- rejected, never saved as missing. No value is invented."""
+    same semantics): ("missing", None) only for absent/null/empty/
+    whitespace-only -- kept partial as direction_missing; ("ok",
+    LONG|SHORT) for one exact alias token; ("conflict", None) when exact
+    alias tokens state both directions -- kept partial as
+    direction_conflicting, never resolved or saved as missing;
+    ("malformed", None) for any present non-string ([], a list of sides),
+    any non-alias token ("BUYER SELLER" contains BUY/SELL only as
+    substrings), or any non-whitespace content with no alias token at all
+    (separator-only values such as "/" or "---" are stated content, not
+    absence) -- rejected, never saved as missing. No value is invented."""
     if value is None:
         return "missing", None
     if not isinstance(value, str):
         return "malformed", None
+    if not value.strip():
+        return "missing", None
     tokens = [t for t in re.split(r"[\s/_,;|+\-:]+", value.strip().upper()) if t]
     if not tokens:
-        return "missing", None
+        return "malformed", None  # separator-only: non-whitespace, no alias token
     if any(t not in _SIDE_ALIASES for t in tokens):
         return "malformed", None
     directions = {_SIDE_ALIASES[t] for t in tokens}
