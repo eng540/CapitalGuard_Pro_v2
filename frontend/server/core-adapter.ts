@@ -5,7 +5,7 @@ import { tradeCommandOutcomeSchema, type TradeCommandAction, type TradeCommandOu
 import { recommendationChartMarketSchema, type RecommendationChartPlan } from "../shared/recommendation-chart";
 import { CoreAnalystConfirmRejected } from "./analyst-confirm-rejection";
 import { CoreAnalystPreviewRejected } from "./analyst-preview-rejection";
-import type { HistoricalCorrectionEntry } from "@shared/web-intake";
+import type { HistoricalCorrectionEntry, HistoricalManualCard } from "@shared/web-intake";
 import { INTAKE_JSON_BYTES } from "./_core/resource-limits";
 const HEALTH_TIMEOUT_MS = 10_000;
 const CORE_REQUEST_TIMEOUT_MS = 15_000;
@@ -187,6 +187,7 @@ export type CoreHistoricalIntakeBatch = {
     missing_fields: string[];
     conflicting_fields: string[];
     canonical: Record<string, unknown>;
+    manual_card?: HistoricalManualCard | null;
     correction_history?: HistoricalCorrectionEntry[];
     correction_history_partial?: boolean;
     rejection_reason: string | null;
