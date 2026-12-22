@@ -1534,6 +1534,7 @@ class HistoricalMarketReplayService:
             _targets_allowed = fill is None or fill[0] in ("GAP_OPEN", "IMMEDIATE") or (entry is not None and candle.open == entry)
             def _fill_entry2():
                 nonlocal entry2_filled
+                if entry2_filled: return  # leg 2 fills exactly once, on whichever path proves it first
                 # Recorded fill price, same gap rule as leg 1: a candle opening already beyond
                 # the second leg fills at its open, a touch inside the candle at the leg price.
                 _open = self._decimal(candle.open)
@@ -1551,14 +1552,14 @@ class HistoricalMarketReplayService:
                     events.append(self.signal_service.record_event(session,signal_id=signal.id,event_type=f"TP{index}",event_timestamp=candle_time,market_as_of=candle_time,data_source=candle.data_source,price=level,replay_status=_event_status(candle_time),event_confidence="1.0000",event_data={"target_index":index,"replay_end":end_time.isoformat(),"candle_rule":"OHLCV","market_evidence_ref":market_evidence.replay_run_ref if market_evidence else None,"replay_run_id":replay_run_id},dedup_key=f"{dedup_prefix}:TP{index}",replay_run_id=replay_run_id,refresh_ranking=refresh_ranking)); hit_targets.add(index)
                 if hit_targets and _entry2_pending and not _entry2_touched: entry2_cancelled=True  # recorded target exit before any second-leg touch
                 if target_levels and len(hit_targets)==len(target_levels): closed=True; continue
-                if _entry2_touched and not hit_targets and not entry2_cancelled and not _raw_target_hits: _fill_entry2()
+                if _entry2_touched and not hit_targets and not entry2_cancelled and (not _raw_target_hits or not _targets_allowed): _fill_entry2()  # an uncounted entry-candle target touch neither cancels nor blocks the proven leg-2 crossing
                 if stop is not None and self._close_stop_hit(signal.side,candle,stop,closes_at=candle_time+candle_step,tf=close_tf,step=candle_step):
                     events.append(self.signal_service.record_event(session,signal_id=signal.id,event_type="SL",event_timestamp=candle_time,market_as_of=candle_time,data_source=candle.data_source,price=candle.close,replay_status=_event_status(candle_time),event_confidence="1.0000",event_data={"replay_end":end_time.isoformat(),"candle_rule":"CLOSE_CONDITIONED_STOP","stop_close_tf_seconds":int(close_tf.total_seconds()),"stop_level":str(stop),"exit_price_rule":"ACTUAL_CLOSE","series_coarser_than_stop_tf":candle_step>close_tf,"close_time":(candle_time+candle_step).isoformat(),"market_evidence_ref":market_evidence.replay_run_ref if market_evidence else None,"replay_run_id":replay_run_id},dedup_key=f"{dedup_prefix}:SL",replay_run_id=replay_run_id,refresh_ranking=refresh_ranking)); closed=True
                 continue
             stop_hit=stop is not None and self._candle_stop_hit(signal.side,candle,stop); _raw_target_hits=[index for index,level in enumerate(target_levels,start=1) if index not in hit_targets and self._candle_target_hit(signal.side,candle,level)]; target_hits=_raw_target_hits if _targets_allowed else []
             if _entry2_pending and target_hits and not stop_hit and not _entry2_touched:
                 entry2_cancelled=True  # proven target exit first: the second leg is cancelled, never filled after
-            elif _entry2_touched and not _raw_target_hits and not hit_targets:
+            elif _entry2_touched and (not _raw_target_hits or not _targets_allowed) and not hit_targets:
                 # Continuous market: reaching the stop crosses leg 2 first, so it fills on the full
                 # position. A candle opening beyond the stop gaps over leg 2: no fill is invented.
                 _gap_open = stop is not None and ((str(signal.side or "").upper()=="LONG" and candle.open<=stop) or (str(signal.side or "").upper()=="SHORT" and candle.open>=stop))

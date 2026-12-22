@@ -308,3 +308,22 @@ def test_acceptance_3_gap_below_stop_produces_no_proven_entry2(db_session):
         _candle(1, 85, 86, 84, 85),
     ])
     assert _types(events) == ["ACTIVATED", "SL"]
+
+
+def test_close_conditioned_entry_candle_uncounted_target_still_fills_entry2_before_sl(db_session):
+    # Reviewer blocker 14833: one candle crosses entry 100 (TOUCH), touches
+    # TP1 110 (uncounted: order unproven), crosses leg 2 at 95, and closes
+    # beyond the 1m close-conditioned stop 90. The uncounted target touch
+    # must not block ENTRY2: ACTIVATED -> ENTRY2@95 -> SL@89, no TP.
+    signal, bridge = _weighted_signal(db_session)
+    run = _run_row(db_session, signal, bridge)
+    events = HistoricalMarketReplayService().replay_candles(
+        db_session, signal_id=signal.id, replay_end=D0 + timedelta(hours=2),
+        interval="1m", replay_run_id=run.id,
+        stop_close_tf=timedelta(minutes=1),
+        candles=[_candle(0, 105, 111, 88, 89)],
+    )
+    assert _recorded_types(db_session, run) == _types(events)
+    assert _types(events) == ["ACTIVATED", "ENTRY2", "SL"]
+    assert events[1].price == Decimal("95")
+    assert events[-1].price == Decimal("89")
