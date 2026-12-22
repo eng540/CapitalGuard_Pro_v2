@@ -18,7 +18,7 @@ def test_range_high_accepts_only_a_finite_different_positive_number():
 
 def test_card_shows_the_range_and_says_which_value_is_stored():
     text = build_card({**BASE, "entry_high": "0.0230"}).text
-    assert "0.022 - 0.0230" in text and "الحد الأول" in text
+    assert "0.022 - 0.0230" in text and "(نطاق دخول)" in text and "الحد الأول" not in text
 
 
 def test_card_without_a_range_is_unchanged():

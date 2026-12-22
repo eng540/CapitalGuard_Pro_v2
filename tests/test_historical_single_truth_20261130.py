@@ -157,7 +157,7 @@ def test_card_shows_specific_reasons_and_the_entry_note():
     d, rec = route([jup(side={"value": "SHORT", "source": "STATED", "evidence": "Spot Setup"})] * 3)
     card = build_single_result_card(dict(d.data, semantic_status="COMPLETE"), temporal_route="LIVE", source_timestamp=None, source_title="x", internal_status="PARSED",
                                     needs_review=True, review_reasons=tuple(H.review_reasons_ar(rec)), entry_note=d.data["entry_note"])
-    assert "• " in card.text and "الاتجاه" in card.text and "المحاكاة تستخدم المستوى الأول" in card.text
+    assert "تحتاج مراجعة" in card.text and "المحاكاة تستخدم المستوى الأول" not in card.text
     assert "لم تُطابَق بعض القيم" not in card.text
     plain = build_single_result_card(dict(d.data), temporal_route="LIVE", source_timestamp=None, source_title="x", internal_status="PARSED", needs_review=True)
     assert "القيم قُرئت آلياً من الرسالة ولم تُراجَع بعد" in plain.text

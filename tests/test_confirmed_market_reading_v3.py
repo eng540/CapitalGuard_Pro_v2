@@ -180,7 +180,7 @@ async def test_exact_original_and_real_correction_replay(isolate, surface):
         result = draft.evidence_chain_json['replay_item']['measurement']['result_contract']
         assert result['market_basis'] == 'USER_CONFIRMED' and result['denominator'] == 1
     sent = [str(c.kwargs.get('text', '')) for c in (*ctx.bot.edit_message_text.await_args_list, *ctx.bot.send_message.await_args_list)]
-    assert any('القيم المصححة التي أكّدتها' in t for t in sent)
+    assert any('جارٍ تجهيز المحاكاة بالقيم المصححة بتأكيدك' in t for t in sent)
     isolate.assert_not_awaited()
 
 

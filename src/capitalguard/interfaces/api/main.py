@@ -531,6 +531,104 @@ STUCK_RECEIPT_MAX_AGE_SECONDS = 86400
 STUCK_RECEIPT_CACHE_SECONDS = 60
 _STUCK_CACHE: dict = {"value": None, "left": None, "at": None, "running": False}
 
+# CG-A09: ai-service health is an announced readiness signal. The probe is
+# cached and refreshed in a background thread (like the stuck-receipt counts)
+# so /ready never waits on the ai-service, and only a coarse enum is ever
+# disclosed: no URL, host, provider, or error text leaves this process.
+AI_SERVICE_PROBE_CACHE_SECONDS = 30.0
+AI_SERVICE_PROBE_TIMEOUT_SECONDS = 2.0
+_AI_SERVICE_CACHE: dict = {"status": "unknown", "at": None, "running_since": None}
+
+
+def _ai_service_probe_url() -> str | None:
+    """Origin of the configured AI_SERVICE_URL + /ready, or None when unset.
+
+    AI_SERVICE_URL points at a parse endpoint (…/ai/parse); the ai-service
+    readiness route lives at its origin. An unparseable value returns ""
+    (configured but invalid), distinct from unset.
+    """
+    # Same effective configuration as the image reader: process env, else
+    # Settings (which also reads .env). Env-only would report unconfigured
+    # while a .env-configured reader is actually degraded (reviewer 15050).
+    raw = (os.getenv("AI_SERVICE_URL") or getattr(settings, "AI_SERVICE_URL", None) or "").strip()
+    if not raw:
+        return None
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(raw)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return ""
+    return f"{parts.scheme}://{parts.netloc}/ready"
+
+
+def _probe_ai_service(url: str) -> str:
+    """One bounded probe: "ok" only on HTTP 200 with status ok, else "degraded"."""
+    import httpx
+
+    try:
+        response = httpx.get(url, timeout=AI_SERVICE_PROBE_TIMEOUT_SECONDS)
+        if response.status_code != 200:
+            return "degraded"
+        body = response.json()
+    except Exception as exc:
+        _log_swallowed(log, "main:ai_service_probe", exc, level=logging.WARNING)
+        return "degraded"
+    return "ok" if isinstance(body, dict) and body.get("status") == "ok" else "degraded"
+
+
+def _refresh_ai_service_status() -> None:
+    cache = _AI_SERVICE_CACHE  # bound at start, like _refresh_stuck_receipts
+    try:
+        url = _ai_service_probe_url()
+        if url is None:
+            cache["status"] = "unconfigured"
+        elif url == "":
+            cache["status"] = "degraded"
+        else:
+            cache["status"] = _probe_ai_service(url)
+    except Exception as exc:
+        _log_swallowed(log, "main:ai_service_refresh", exc, level=logging.WARNING)
+        cache["status"] = "degraded"
+    finally:
+        cache["at"] = time.monotonic()
+        cache["running_since"] = None
+
+
+def _ai_service_status() -> tuple[str, float | None]:
+    """(enum, probe age seconds). Never blocks, never raises.
+
+    A proven degradation ("degraded": configured but unreachable, invalid,
+    or not ok) turns /ready red. "unknown" (first probe still in flight)
+    and "unconfigured" (no AI_SERVICE_URL; declared local-fallback mode)
+    are announced in the summary without turning readiness red.
+    """
+    import threading
+
+    cache = _AI_SERVICE_CACHE
+    try:
+        now = time.monotonic()
+        at = cache.get("at")
+        stale = at is None or now - float(at) > AI_SERVICE_PROBE_CACHE_SECONDS
+        running_since = cache.get("running_since")
+        # A refresh thread that died must not pin the status at unknown:
+        # allow a new probe once the previous one outlives its timeout bound.
+        running = running_since is not None and now - float(running_since) < (
+            AI_SERVICE_PROBE_TIMEOUT_SECONDS + 8.0
+        )
+        if stale and not running:
+            cache["running_since"] = now
+            threading.Thread(
+                target=_refresh_ai_service_status, name="ai-service-probe", daemon=True
+            ).start()
+        age = None if at is None else round(now - float(at), 1)
+        status = cache.get("status")
+        if status not in ("ok", "degraded", "unconfigured", "unknown"):
+            status = "unknown"
+        return status, age
+    except Exception as exc:
+        _log_swallowed(log, "main:ai_service_status", exc, level=logging.WARNING)
+        return "unknown", None
+
 
 def _count_stuck_receipts(session, now=None) -> int:
     """Auto-intake (DIRECT_AUTO) receipts from the last STUCK_RECEIPT_MAX_AGE_SECONDS that are still STAGED after
@@ -762,6 +860,7 @@ def _readiness_detail() -> tuple[bool, dict]:
         spot_red = spot_blind
     feed_blind = _alert_feed_blind(alert_service, symbol_ages, market=("Futures" if spot_enabled else None))
     monitoring_blind = feed_blind or spot_degradation is not None
+    ai_service_status, ai_service_probe_age = _ai_service_status()
     startup_complete = bool(getattr(app.state, "ready", False)) and runtime_status == "ready"
     checks = {
         "startup_complete": startup_complete,
@@ -795,6 +894,9 @@ def _readiness_detail() -> tuple[bool, dict]:
         # Informational: plan-meter lock waits that timed out and failed open since process start (0 = healthy; always 0
         # while PLAN_LIMITS_ENFORCED is false). Count only.
         "plan_meter_lock_timeouts": _plan_meter_lock_timeouts(),
+        # CG-A09: coarse ai-service health enum + probe age. No URL/host/error.
+        "ai_service_status": ai_service_status,
+        "ai_service_probe_age_seconds": ai_service_probe_age,
     }
     native_spot = services.get('native_spot_evidence_owner') if services else None
     if native_spot is not None:
@@ -807,7 +909,7 @@ def _readiness_detail() -> tuple[bool, dict]:
     identity = declared_build_identity()
     ready = not (not startup_complete or not telegram_ready or not services or degraded_tasks is None
                  or degraded_tasks or not alert_thread_alive or degraded_symbols
-                 or monitoring_blind or spot_red)
+                 or monitoring_blind or spot_red or ai_service_status == "degraded")
     detail = {"status": "ok" if ready else "not_ready", "runtime_status": runtime_status,
               **identity, "checks": checks}
     return ready, detail
@@ -823,7 +925,10 @@ def readiness_check():
     reader (rollback_redeploy.active_build_commit).
     """
     ready, detail = _readiness_detail()
+    # CG-A09: the coarse ai-service enum is announced publicly so a degraded
+    # reader is never silent; nothing else about it is disclosed.
     summary = {"status": detail["status"],
+               "ai_service": detail["checks"]["ai_service_status"],
                "build_commit": detail["build_commit"],
                "build_commit_state": detail["build_commit_state"]}
     if not ready:

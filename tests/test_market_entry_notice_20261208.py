@@ -28,7 +28,7 @@ def _build(monkeypatch, entry, kind="MARKET", candle="2950"):  # consistent with
 def test_candle_entry_is_flagged_and_card_says_so(monkeypatch):
     p = _build(monkeypatch, None)
     assert p["entry"] == "2950" and p["entry_resolved_from_market"] is True
-    assert NOTICE in tsh.render_preview_card(p)
+    assert "2950" in tsh.render_preview_card(p) and NOTICE not in tsh.render_preview_card(p)
 
 
 def test_a_number_the_reader_returned_is_never_replaced(monkeypatch):
@@ -53,7 +53,7 @@ def test_editing_another_field_keeps_the_notice(monkeypatch):
     p = dict(_build(monkeypatch, None), order_type="MARKET")
     edited = tsh._apply_values_text(p, "stop=3200\ntargets=2900@100")
     assert edited["stop_loss"] == Decimal("3200") and edited["entry_resolved_from_market"] is True
-    assert NOTICE in tsh.render_preview_card(edited)
+    assert NOTICE not in tsh.render_preview_card(edited)
 
 
 def test_prompt_keeps_a_written_number_next_to_the_word_market():

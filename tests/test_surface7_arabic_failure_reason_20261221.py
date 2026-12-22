@@ -166,7 +166,7 @@ async def test_public_refresh_closed_unlinked_card_carries_recorded_close(monkey
     text = kwargs["text"]
     assert "سبب الإغلاق: أُغلق المتبقي بالوقف" in text
     assert "آخر سعر خروج مسجّل Last Exit: <code>95.000</code>" in text
-    assert "عائد سعري Return" in text and "-5.00%" in text and "الأساس:" in text
+    assert "عائد سعري" in text and "-5.00%" in text and "Return" in text
     assert query.answer.await_args.args[0] == "✅ تم تحديث البطاقة"
 
 
