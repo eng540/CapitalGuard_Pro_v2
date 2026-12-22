@@ -222,6 +222,23 @@ function WorkspaceReads({auth}: {auth:ReturnType<typeof useAuth>}) {
   const performance = model?.performance as Record<string, unknown> | undefined;
   const snapshotPaused = snapshot.fetchStatus === "paused";
   const snapshotUnavailable = snapshot.isError || snapshotPaused;
+  // A message the server marked as an owner decision (data.ownerDecision)
+  // is Core's declared reason and reaches this screen verbatim: the server
+  // is the trust source, so no client-side content filter may drop it for
+  // containing a code-like word the owner legitimately wrote (e.g.
+  // "صيانة بسبب API_LIMIT"). Only the length bound still applies. The
+  // Arabic/raw-code guard applies solely to unmarked messages, where a
+  // policy-read failure keeps the generic failure heading.
+  const rawSnapshotErrorMessage = snapshot.isError && typeof snapshot.error?.message === "string"
+    && snapshot.error.message.length > 0
+    && snapshot.error.message.length <= 600 ? snapshot.error.message : null;
+  const ownerDecisionReason = rawSnapshotErrorMessage
+    && (snapshot.error?.data as {ownerDecision?: unknown} | undefined)?.ownerDecision === true
+    ? rawSnapshotErrorMessage : null;
+  const snapshotFailureReason = !ownerDecisionReason && rawSnapshotErrorMessage
+    && /[\u0600-\u06ff]/.test(rawSnapshotErrorMessage)
+    && !/[A-Z]{3,}_[A-Z_]+/.test(rawSnapshotErrorMessage)
+    ? rawSnapshotErrorMessage : null;
   const funnel = snapshotUnavailable || model?.funnel?.error ? undefined : model?.funnel;
   // Stage B: the Web reads the same A1 Core result contract the bot/channel cards render.
   // The headline number keeps its explicit denominator, win-rate numerator, basis mix,
@@ -283,6 +300,7 @@ function WorkspaceReads({auth}: {auth:ReturnType<typeof useAuth>}) {
     const waiting = online && (snapshot.isLoading || snapshot.isFetching);
     const message = waiting ? "جارٍ التحقق من لقطة المركز المأذونة…"
       : !online ? "لا اتصال لإعادة التحقق من المركز. لم نعرض بيانات سابقة."
+      : ownerDecisionReason ? ownerDecisionReason
       : !matchingAccount || snapshot.isError ? "لا تتوفر قراءة مركز مأذونة من هذا الحساب. لم نعرض بيانات سابقة."
       : !completePortfolio || !renewedAfterOffline || snapshotAge !== "fresh" ? "لقطة المركز ناقصة أو قديمة. لم نعرض المركز أو نفترض أي رقم."
       : !unchangedPosition ? "لا يتطابق المركز مع القراءة الحالية. عُد إلى مراكزي للاختيار من جديد."
@@ -326,7 +344,7 @@ function WorkspaceReads({auth}: {auth:ReturnType<typeof useAuth>}) {
         </div>
         {snapshotPaused ? <section role="status" className="mt-3 rounded-xl border border-amber-300/20 bg-amber-300/[.05] p-6 text-sm text-amber-100">قراءة المراكز متوقفة مؤقتاً. ستستأنف عند عودة الاتصال.</section> : null}
         {!snapshotPaused && snapshot.isLoading ? <section className="mt-3 rounded-xl border border-white/10 bg-card/70 p-6 text-sm text-muted-foreground">جارٍ تحميل مراكزك وتوصياتك…</section> : null}
-        {!snapshotPaused && (snapshot.isError || (!snapshot.isLoading && !model)) ? <section className="mt-3 rounded-xl border border-amber-300/20 bg-amber-300/[.05] p-6"><h2 className="font-semibold text-amber-100">تعذر تحميل القراءة الحية</h2><p className="mt-2 text-sm leading-6 text-muted-foreground">{model ? "تعذر تحديث المراكز الآن. أرقام المراكز من آخر قراءة ناجحة وقد تكون قديمة." : "لم تُعرض أي بيانات بديلة للمراكز. يمكنك مراجعة سجلات التتبع إذا نجحت قراءتها."}</p></section> : null}
+        {!snapshotPaused && (snapshot.isError || (!snapshot.isLoading && !model)) ? <section className="mt-3 rounded-xl border border-amber-300/20 bg-amber-300/[.05] p-6"><h2 className="font-semibold text-amber-100">{ownerDecisionReason ? "عرض بيانات الحساب مقيد بقرار المالك" : "تعذر تحميل القراءة الحية"}</h2>{ownerDecisionReason ? <p className="mt-2 text-sm leading-6 text-amber-50">{ownerDecisionReason}</p> : snapshotFailureReason ? <p className="mt-2 text-sm leading-6 text-amber-50">{snapshotFailureReason}</p> : null}<p className="mt-2 text-sm leading-6 text-muted-foreground">{model ? "تعذر تحديث المراكز الآن. أرقام المراكز من آخر قراءة ناجحة وقد تكون قديمة." : "لم تُعرض أي بيانات بديلة للمراكز. يمكنك مراجعة سجلات التتبع إذا نجحت قراءتها."}</p></section> : null}
         {model ? <>
           <div className="mt-3 grid grid-cols-2 gap-2 xl:grid-cols-4 [&>div]:min-w-0 [&>div]:p-3 sm:[&>div]:p-5" aria-labelledby="account-record-heading" aria-describedby="account-record-provenance">
             <KpiCard label="مجموع نسب العائد السعري للصفقات المغلقة" value={priceReturn ?? (noSample ? "لا نتيجة مقاسة" : "غير متاح")} change={priceReturn ? `${denominator} صفقة مفعّلة مغلقة مقاسة · ليس عائد رأس المال` : noSample ? "لا صفقات مغلقة بنتيجة مقاسة" : "النتيجة ونطاقها غير متاحين في هذه القراءة"} icon={<ArrowUpRight className="h-4 w-4" />} tone="emerald" />

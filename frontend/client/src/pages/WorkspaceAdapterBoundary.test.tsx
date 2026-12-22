@@ -35,6 +35,17 @@ function trpcEnvelope(url: string, resultFor: (path: string) => unknown) {
 }
 const ok = (payload: unknown) => ({result:{data:{json:payload}}});
 const failed = {error:{json:{message:"Private read refused",code:-32603,data:{code:"INTERNAL_SERVER_ERROR",httpStatus:500}}}};
+const restrictionReason = "عرض بيانات الحساب الخاصة مقيد حالياً بقرار المالك: صيانة مجدولة";
+const restricted = {error:{json:{message:restrictionReason,code:-32003,
+  data:{code:"FORBIDDEN",httpStatus:403,ownerDecision:true}}}};
+const policyFailureReason = "تعذرت قراءة قيد المالك المحفوظ الآن؛ لم يُفترض فتح أو تقييد. أعد المحاولة.";
+const policyFailed = {error:{json:{message:policyFailureReason,code:-32003,
+  data:{code:"SERVICE_UNAVAILABLE",httpStatus:503}}}};
+const codedRestrictionReason = "عرض بيانات الحساب الخاصة مقيد حالياً بقرار المالك: صيانة بسبب API_LIMIT";
+const codedRestricted = {error:{json:{message:codedRestrictionReason,code:-32003,
+  data:{code:"FORBIDDEN",httpStatus:403,ownerDecision:true}}}};
+const codedUnmarked = {error:{json:{message:codedRestrictionReason,code:-32003,
+  data:{code:"FORBIDDEN",httpStatus:403}}}};
 
 function renderWithRealClient(fetchImpl: (url: string) => Promise<Response>) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -95,6 +106,94 @@ describe("Workspace real query boundary (no hook stubs)", () => {
     await screen.findByText("تعذر تحميل إيصالات التنبيهات من Core.");
     expect(screen.queryByText("REC-FROM-VERIFIED-READ")).toBeNull();
     expect(screen.getByText(/مراكز مفتوحة: 1/)).toBeTruthy();
+  });
+
+  it("a cold owner restriction shows Core's Arabic reason verbatim and no position data", async () => {
+    renderWithRealClient(async url => Response.json(trpcEnvelope(url, path =>
+      path.endsWith("traderSnapshot") ? restricted
+        : path.endsWith("myAlerts") ? ok({state:"unavailable"}) : ok(okRecs))));
+    await screen.findByText(restrictionReason);
+    expect(screen.getByText("عرض بيانات الحساب مقيد بقرار المالك")).toBeTruthy();
+    expect(screen.queryByText(/مراكز مفتوحة:/)).toBeNull();
+    expect(screen.queryByRole("table")).toBeNull();
+    expect(screen.queryByText(/0%/)).toBeNull();
+  });
+
+  it("restriction after a successful snapshot hides the old data, and reopening shows fresh data with no stale reason", async () => {
+    let phase: "open" | "restricted" | "reopened" = "open";
+    const reopenedSnap = {...okSnap, portfolio:{...okSnap.portfolio, open_position_count:0, positions:[]}};
+    const queryClient = renderWithRealClient(async url => Response.json(trpcEnvelope(url, path => {
+      if (path.endsWith("traderSnapshot"))
+        return phase === "restricted" ? restricted : ok(phase === "open" ? okSnap : reopenedSnap);
+      if (path.endsWith("myAlerts")) return ok({state:"unavailable"});
+      return ok(okRecs);
+    })));
+    await waitFor(() => expect(screen.getByText(/مراكز مفتوحة: 1/)).toBeTruthy());
+    phase = "restricted";
+    await queryClient.invalidateQueries();
+    await screen.findByText(restrictionReason);
+    expect(screen.queryByText(/مراكز مفتوحة: 1/)).toBeNull();
+    expect(screen.queryByRole("table")).toBeNull();
+    phase = "reopened";
+    await queryClient.invalidateQueries();
+    await waitFor(() => expect(screen.getByText(/مراكز مفتوحة: 0/)).toBeTruthy(), {timeout:5000});
+    expect(screen.queryByText(restrictionReason)).toBeNull();
+  });
+
+  it("an owner-decision reason containing a code-like word is shown verbatim under the restriction heading", async () => {
+    renderWithRealClient(async url => Response.json(trpcEnvelope(url, path =>
+      path.endsWith("traderSnapshot") ? codedRestricted
+        : path.endsWith("myAlerts") ? ok({state:"unavailable"}) : ok(okRecs))));
+    await screen.findByText(codedRestrictionReason);
+    expect(screen.getByText("عرض بيانات الحساب مقيد بقرار المالك")).toBeTruthy();
+    expect(screen.queryByText("تعذر تحميل القراءة الحية")).toBeNull();
+    expect(screen.queryByText(/مراكز مفتوحة:/)).toBeNull();
+  });
+
+  it("the same code-like message without the owner-decision mark stays behind the raw-code guard", async () => {
+    renderWithRealClient(async url => Response.json(trpcEnvelope(url, path =>
+      path.endsWith("traderSnapshot") ? codedUnmarked
+        : path.endsWith("myAlerts") ? ok({state:"unavailable"}) : ok(okRecs))));
+    await waitFor(() => expect(screen.getByText("تعذر تحميل القراءة الحية")).toBeTruthy());
+    expect(screen.queryByText(codedRestrictionReason)).toBeNull();
+    expect(screen.queryByText("عرض بيانات الحساب مقيد بقرار المالك")).toBeNull();
+  });
+
+  it("a policy-read failure shows its declared reason as a read failure, not an owner restriction", async () => {
+    renderWithRealClient(async url => Response.json(trpcEnvelope(url, path =>
+      path.endsWith("traderSnapshot") ? policyFailed
+        : path.endsWith("myAlerts") ? ok({state:"unavailable"}) : ok(okRecs))));
+    await screen.findByText(policyFailureReason);
+    expect(screen.getByText("تعذر تحميل القراءة الحية")).toBeTruthy();
+    expect(screen.queryByText("عرض بيانات الحساب مقيد بقرار المالك")).toBeNull();
+    expect(screen.queryByText(/مراكز مفتوحة:/)).toBeNull();
+  });
+
+  it("an empty qualified result is no measured result at denominator 0, never a 0% return", async () => {
+    const emptySnap = {...okSnap, portfolio:{open_position_count:0,positions:[]},
+      performance:{result_contract:{...okSnap.performance.result_contract,
+        value:null,availability:"NO_RESULT",denominator:0,
+        counts:{winning:0,losing:0,breakeven:0},
+        win_rate_pct:{value:null,numerator:0,denominator:0}}}};
+    renderWithRealClient(async url => Response.json(trpcEnvelope(url, path =>
+      path.endsWith("traderSnapshot") ? ok(emptySnap)
+        : path.endsWith("myAlerts") ? ok({state:"unavailable"}) : ok(okRecs))));
+    await waitFor(() => expect(screen.getAllByText(/لا نتيجة مقاسة/).length).toBeGreaterThan(0));
+    expect(screen.queryByText(/0%/)).toBeNull();
+  });
+
+  it("a measured 0% at denominator 2 stays a measured zero, not a failure", async () => {
+    const zeroSnap = {...okSnap,
+      performance:{result_contract:{...okSnap.performance.result_contract,
+        value:"0.00",availability:"MEASURED",denominator:2,
+        counts:{winning:1,losing:1,breakeven:0},
+        win_rate_pct:{value:"50.00",numerator:1,denominator:2}}}};
+    renderWithRealClient(async url => Response.json(trpcEnvelope(url, path =>
+      path.endsWith("traderSnapshot") ? ok(zeroSnap)
+        : path.endsWith("myAlerts") ? ok({state:"unavailable"}) : ok(okRecs))));
+    await waitFor(() => expect(screen.getAllByText(/0\.00%/).length).toBeGreaterThan(0));
+    expect(screen.queryByText("تعذر تحميل القراءة الحية")).toBeNull();
+    expect(screen.queryByText(restrictionReason)).toBeNull();
   });
 
 });

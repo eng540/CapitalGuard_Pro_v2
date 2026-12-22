@@ -93,7 +93,7 @@ export type CoreHistoricalBinanceReplayInput = { actorTelegramId: number; signal
 export type CoreHistoricalBinanceReplayConfirmation = { ok: true; signal_id: number; event_count: number; replayed: boolean; commercial_enabled: false };
 export type CoreHistoricalBatchBinanceReplayInput = { actorTelegramId: number; batchId: number; idempotencyKey: string };
 export type CoreHistoricalBatchBinanceReplayConfirmation = { ok: true; batch_id: number; signal_ids: number[]; event_count: number; window: string; replayed: boolean; commercial_enabled: false };
-export type CoreCommandError = Error & { code?: string; status?: number; detailMessage?: string; retryAfterSeconds?: number };
+export type CoreCommandError = Error & { code?: string; status?: number; detailMessage?: string; detailSurface?: string; retryAfterSeconds?: number };
 
 // Owner-restriction refusals from Core carry a declared Arabic reason
 // (detail.message). Every Web path that can hit one -- start, status,
@@ -108,6 +108,42 @@ export function ownerRestrictionMessage(error: unknown): string | null {
   const { code, detailMessage } = (error ?? {}) as CoreCommandError;
   if (!code || !(OWNER_RESTRICTION_CODES as readonly string[]).includes(code)) return null;
   return detailMessage?.trim() ? detailMessage : "هذا السطح مقيد حالياً بقرار المالك.";
+}
+
+// Only these two codes are an actual owner restriction decision for a
+// surface. The OWNER_CONTROL_* codes mean the persisted policy could not
+// be read at all: a read failure, never an owner decision, and showing
+// them as a restriction would invent a decision Core never made.
+export const OWNER_DECISION_CODES = [
+  "SURFACE_RESTRICTED_BY_OWNER", "WEB_PERSONAL_READS_PAUSED",
+] as const;
+export const OWNER_POLICY_READ_FAILURE_CODES = [
+  "OWNER_CONTROL_UNAVAILABLE", "OWNER_CONTROL_SCHEMA_INCOMPATIBLE",
+] as const;
+
+// The declared Arabic reason when Core refused this surface by an owner
+// decision, else null. A restriction envelope for a different surface is
+// not this read's restriction and its reason is never shown here.
+export function ownerDecisionMessage(error: unknown, surface: string): string | null {
+  const { code, detailMessage, detailSurface } = (error ?? {}) as CoreCommandError;
+  if (!code || !(OWNER_DECISION_CODES as readonly string[]).includes(code)) return null;
+  if (detailSurface && detailSurface !== surface) return null;
+  // SURFACE_RESTRICTED_BY_OWNER is surface-generic: without the surface
+  // it cannot be proven to be this read's restriction, so fail closed.
+  // WEB_PERSONAL_READS_PAUSED names its surface in the code itself.
+  if (code === "SURFACE_RESTRICTED_BY_OWNER" && !detailSurface) return null;
+  return detailMessage?.trim() ? detailMessage : "هذا السطح مقيد حالياً بقرار المالك.";
+}
+
+// The declared Arabic reason when the owner policy itself could not be
+// read for this surface, else null. Callers must present this as a read
+// failure, not as an owner restriction decision.
+export function ownerPolicyReadFailureMessage(error: unknown, surface: string): string | null {
+  const { code, detailMessage, detailSurface } = (error ?? {}) as CoreCommandError;
+  if (!code || !(OWNER_POLICY_READ_FAILURE_CODES as readonly string[]).includes(code)) return null;
+  if (detailSurface && detailSurface !== surface) return null;
+  return detailMessage?.trim() ? detailMessage
+    : "تعذرت قراءة سياسة قيود المالك الآن؛ لم يُفترض فتح أو تقييد. أعد المحاولة.";
 }
 export type CoreHistoricalIntakeItem = {
   itemKey?: string;
@@ -250,6 +286,7 @@ export async function coreReadOnlyFetch(path: string, init: RequestInit = {}, fe
     if (!response.ok) {
       let errorCode: string | undefined;
       let detailMessage: string | undefined;
+      let detailSurface: string | undefined;
       try {
         const errorPayload = await response.clone().json() as { detail?: unknown; code?: unknown };
         const detail = errorPayload.detail;
@@ -259,6 +296,10 @@ export async function coreReadOnlyFetch(path: string, init: RequestInit = {}, fe
           // with the code so the UI shows it instead of a generic error.
           const message = (detail as { message?: unknown }).message;
           if (typeof message === "string" && message.trim() && message.length <= 600) detailMessage = message;
+          // The surface the refusal belongs to, so a restriction decided
+          // for another surface is never shown as this read's restriction.
+          const surface = (detail as { surface?: unknown }).surface;
+          if (typeof surface === "string" && surface.trim() && surface.length <= 80) detailSurface = surface;
         } else if (typeof errorPayload.code === "string") {
           errorCode = errorPayload.code;
         } else if (typeof detail === "string") {
@@ -271,6 +312,7 @@ export async function coreReadOnlyFetch(path: string, init: RequestInit = {}, fe
       error.code = errorCode;
       error.status = response.status;
       error.detailMessage = detailMessage;
+      error.detailSurface = detailSurface;
       const retryAfter = Number(response.headers.get("Retry-After"));
       if (Number.isFinite(retryAfter) && retryAfter > 0) error.retryAfterSeconds = Math.ceil(retryAfter);
       throw error;
