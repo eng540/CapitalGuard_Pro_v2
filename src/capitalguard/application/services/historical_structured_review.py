@@ -1,13 +1,17 @@
-"""Source-evidence binding for the Stage-1 Core data contract.
+"""Evidence gate for the Stage-1 Core data contract.
 
-This is the one evidence gate every reader (AI, declared local fallback, user
-correction) passes through: it binds each stated share to its own target and
-each stated weight to its own entry level from the source text, in the forms
-posts actually use (decorated rows, slash clauses, ``Each``/«لكل هدف», compact
-target lists). A risk percent is never a target share. It never chooses a
-price, market, or stop model, and it never invents a value: an unbound share
-stays None. Incomplete/conflicting shares or entry weights are money issues
-only — they never block the price path (owner decisions 2026-12-22).
+Owner decision 2026-12-22 19:52 Aden cancelled local interpreters as reading
+decision-makers. Raw-text patterns in this module therefore only flag or
+block: they never add a level, weight, or share to the saved contract. A
+contract value must already be present in the AI reading (with its evidence
+marker) or in a documented human correction carried by that reading. The
+gate binds such a reading value to its own target/level and checks it against
+the source forms posts actually use (decorated rows, slash clauses,
+``Each``/«لكل هدف», compact target lists); a value the reading omitted stays
+absent and is named as an issue. A risk percent is never a target share.
+Incomplete/conflicting shares or entry weights are money issues only; an
+entry level absent from the reading blocks the path, because simulating the
+remaining scalar entry would misrepresent the plan.
 """
 import re
 from decimal import Decimal, InvalidOperation
@@ -89,14 +93,10 @@ def _each_claims(text: str) -> list[str]:
     return claims
 
 
-def bound_target_shares(text: str, reading: dict) -> dict:
-    """Bind stated shares to targets from source evidence.
-
-    Returns bound shares (Decimal|None per reading target, in written order),
-    evidence clauses, and whether the binding is conflicting. Sum semantics
-    (complete/partial/over) are classified by the data contract, not here:
-    a stated 80% binds exactly as written and is never normalized.
-    """
+def _target_share_evidence(text: str, reading: dict) -> dict:
+    """Source-share evidence for flagging/blocking and for checking shares the
+    reading itself carries. Bound values here are comparison evidence only:
+    callers must never copy them into the contract."""
     text = (text or "").translate(dict.fromkeys(map(ord, "\u2066\u2067\u2068\u2069")))
     clauses = _clauses(text)
     targets = reading.get("targets") or []
@@ -211,9 +211,13 @@ def bound_target_shares(text: str, reading: dict) -> dict:
             except Exception:
                 conflicting = True
     total = sum(b for b in bound if b is not None) if any(b is not None for b in bound) else None
+    # Target rows without a percent are not share evidence: only a stated
+    # percent (row/each/compact/unbound list) can flag an unread share.
+    share_explicit = bool(each or unbound_list or compact_each
+                          or any(row[2] is not None for row in rows))
     return {"bound": bound, "evidence": evidence, "conflicting": conflicting,
-            "explicit": explicit or bool(unbound_list), "each_claim": each_claim,
-            "total": total, "unbound_list": unbound_list}
+            "explicit": explicit or bool(unbound_list), "share_explicit": share_explicit,
+            "each_claim": each_claim, "total": total, "unbound_list": unbound_list}
 
 
 def _verified_target_shares(text: str, reading: dict) -> tuple[bool, str | None, str | None]:
@@ -221,7 +225,7 @@ def _verified_target_shares(text: str, reading: dict) -> tuple[bool, str | None,
     target bound, prices/markers agreeing, reading carrying the same observed
     shares, sum exactly 100. Partial/over bindings are valid evidence now and
     are classified by the data contract — they are simply not 'complete'."""
-    info = bound_target_shares(text, reading)
+    info = _target_share_evidence(text, reading)
     targets = reading.get("targets") or []
     if not info["explicit"] and not any("%" in c for c in _clauses(text)):
         return True, None, None
@@ -239,17 +243,28 @@ def _verified_target_shares(text: str, reading: dict) -> tuple[bool, str | None,
 
 
 def single_full_target_share_is_stated(text: str, targets: list) -> bool:
+    """True only when the reading itself carries the observed 100% share and
+    the source evidence agrees. Local evidence never upgrades an omitted or
+    unobserved share into the contract."""
     text = text or ""
     if len(targets) != 1 or _TARGET_SHARE.search(text):
+        return False
+    target = targets[0]
+    if not isinstance(target, dict) or target.get("pct_observed") is not True:
+        return False
+    try:
+        if Decimal(str(target.get("close_percent", target.get("pct")))) != 100:
+            return False
+    except Exception:
         return False
     rows = [c for c in _clauses(text) if _TARGET_INDEX.match(c)]
     if len(rows) != 1 or "%" not in rows[0]:
         return False
-    verified, _, _ = _verified_target_shares(text, {"targets": [{**targets[0], "pct_observed": True}]})
+    verified, _, _ = _verified_target_shares(text, {"targets": targets})
     return verified
 
 
-def resolved_weighted_entry_legs(entries: list, reading: dict) -> list:
+def _resolved_weighted_entry_legs(entries: list, reading: dict) -> list:
     """Stated weighted entry legs (N levels, no count limit) when the source
     resolves them: consecutive numbering from 1, distinct prices stepping
     toward the stop, every weight in (0, 100], total at most 100 (under 100
@@ -307,7 +322,7 @@ def _entry_geometry_ok(entries: list, reading: dict) -> bool:
     return False
 
 
-def parse_entry_legs(text: str) -> list:
+def _entry_leg_evidence(text: str) -> list:
     entries = []
     for clause in _clauses(text):
         match = _LEG.fullmatch(clause)
@@ -338,36 +353,140 @@ def parse_entry_legs(text: str) -> list:
     return entries
 
 
-def source_review(record: dict, raw_text: str) -> dict:
-    """Structured evidence + the Stage-1 data contract for one reading.
+def _dec_or_none(value) -> Decimal | None:
+    if value in (None, ""):
+        return None
+    try:
+        out = Decimal(str(value).replace(",", "").strip())
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    return out if out.is_finite() else None
 
+
+def _fmt_dec(value: Decimal | None) -> str | None:
+    return None if value is None else format(value.normalize(), "f")
+
+
+def _values_allowed(record: dict) -> bool:
+    """A legacy local-fallback reading is provenance only (19:52 decision):
+    its values never enter the contract. AI readings and documented human
+    corrections carried in the reading do."""
+    return not (record.get("mode") == "LOCAL_FALLBACK"
+                or record.get("reading_source") == "local_fallback")
+
+
+def _reading_entry_levels(record: dict, reading: dict) -> list:
+    """Entry levels carried by the reading itself — never by raw-text parsing.
+
+    Shapes: an explicit ``entry_levels``/``entry_terms`` list (AI reading or
+    documented correction), or a LADDER reading's entry + entry_high pair
+    (weights then stay unknown: the reading carries none)."""
+    if not _values_allowed(record):
+        return []
+    corrected = (record.get("mode") == "CORRECTED_DRAFT"
+                 or record.get("reading_source") == "user_corrected")
+    raw = reading.get("entry_levels")
+    if not isinstance(raw, list) or not raw:
+        terms = reading.get("entry_terms")
+        raw = terms if isinstance(terms, list) and terms and all(
+            isinstance(t, dict) and t.get("price_to") in (None, "") for t in terms) else None
+    levels = []
+    if raw:
+        for i, leg in enumerate(raw, 1):
+            if not isinstance(leg, dict):
+                continue
+            price = _dec_or_none(leg.get("price"))
+            weight = _dec_or_none(leg.get("weight_pct", leg.get("weight")))
+            source = (ShareSource.USER_CORRECTED
+                      if corrected or leg.get("weight_source") == "USER_CORRECTED"
+                      else ShareSource.STATED if weight is not None else ShareSource.UNKNOWN)
+            try:
+                n = int(leg.get("n") or i)
+            except (TypeError, ValueError):
+                n = i
+            levels.append({"n": n, "price": _fmt_dec(price), "weight_pct": _fmt_dec(weight),
+                           "weight_source": source})
+        levels.sort(key=lambda e: e["n"])
+        return levels
+    if str(reading.get("entry_kind") or "").upper() == "LADDER":
+        entry, high = _dec_or_none(reading.get("entry")), _dec_or_none(reading.get("entry_high"))
+        if entry is not None and high is not None and entry != high:
+            return [{"n": 1, "price": _fmt_dec(entry), "weight_pct": None,
+                     "weight_source": ShareSource.UNKNOWN},
+                    {"n": 2, "price": _fmt_dec(high), "weight_pct": None,
+                     "weight_source": ShareSource.UNKNOWN}]
+    return []
+
+
+def source_review(record: dict, raw_text: str) -> dict:
+    """Evidence flags + the Stage-1 data contract for one reading.
+
+    Contract values come only from the reading; raw text only flags/blocks.
     `issues` keeps every named issue for display; `path_issues` are the only
     ones that may stop simulation, `money_issues` block only the money number.
     """
     text = raw_text or ""
     reading = record.get("final_reading") or {}
     issues: list = []
-    entries = parse_entry_legs(text)
-    entry_levels = resolved_weighted_entry_legs(entries, reading)
-    multi_entry = len(entries) > 1 or str(
-        reading.get("entry_kind") or (record.get("ai_candidate") or {}).get("entry_kind") or "").upper() == "LADDER"
+    # --- entry levels: reading-carried values, raw legs as evidence only ---
+    evidence_entries = _entry_leg_evidence(text)
+    reading_levels = _reading_entry_levels(record, reading)
+    reading_prices = [_dec_or_none(e["price"]) for e in reading_levels]
+    evidence_prices = [_dec_or_none(e["price"]) for e in evidence_entries]
+    ladder_claimed = str(reading.get("entry_kind") or
+                         (record.get("ai_candidate") or {}).get("entry_kind") or "").upper() == "LADDER"
+    # A level the source states but the reading does not carry: flag/block
+    # only — the level itself never enters the contract from the raw text.
+    entry_evidence_unread = bool(
+        len(evidence_entries) > 1
+        and any(price not in reading_prices for price in evidence_prices))
+    multi_entry = len(evidence_entries) > 1 or ladder_claimed or len(reading_levels) > 1
+    # Weight evidence checks the reading's own weights; it never supplies one.
+    weight_conflict_ns = set()
+    weight_evidence_unread = False
+    for ev in evidence_entries:
+        ev_price, ev_weight = _dec_or_none(ev["price"]), _dec_or_none(ev.get("weight_pct"))
+        if ev_weight is None:
+            continue
+        match = next((e for e in reading_levels if _dec_or_none(e["price"]) == ev_price), None)
+        if match is None:
+            continue  # already an unread-level path block
+        if match["weight_pct"] is None:
+            weight_evidence_unread = True
+        elif _dec_or_none(match["weight_pct"]) != ev_weight:
+            weight_conflict_ns.add(match["n"])
     entry_axis = classify_entry_weights([
-        EntryLevel(e["n"], Decimal(e["price"]),
-                   Decimal(e["weight_pct"]) if e.get("weight_pct") not in (None, "") else None,
-                   ShareSource.STATED if e.get("weight_pct") not in (None, "") else ShareSource.UNKNOWN,
-                   e.get("evidence")) for e in entries]) if entries else None
-    if multi_entry and len(entries) > 1 and not entry_levels:
-        if not _entry_geometry_ok(entries, reading):
-            issues.append(("MULTI_ENTRY", "entry"))  # geometry conflicts: scalar path would misrepresent the plan
-        elif entry_axis and entry_axis["status"] in {"OVER_100", "CONFLICTING"}:
+        EntryLevel(e["n"], _dec_or_none(e["price"]), _dec_or_none(e["weight_pct"]),
+                   ShareSource.CONFLICTING if e["n"] in weight_conflict_ns else e["weight_source"],
+                   next((ev["evidence"] for ev in evidence_entries
+                         if _dec_or_none(ev["price"]) == _dec_or_none(e["price"])
+                         and _dec_or_none(ev.get("weight_pct")) == _dec_or_none(e["weight_pct"])), None))
+        for e in reading_levels]) if len(reading_levels) > 1 else None
+    geometry_ok = _entry_geometry_ok(reading_levels, reading) if len(reading_levels) > 1 else True
+    weighted_levels = _resolved_weighted_entry_legs(reading_levels, reading) \
+        if len(reading_levels) > 1 and geometry_ok and not weight_conflict_ns else []
+    if entry_evidence_unread or (ladder_claimed and len(reading_levels) <= 1):
+        issues.append(("MULTI_ENTRY", "entry"))  # level absent from reading: scalar path would misrepresent
+    elif len(reading_levels) > 1 and not geometry_ok:
+        issues.append(("MULTI_ENTRY", "entry"))  # reading levels conflict geometrically with entry/stop
+    elif len(reading_levels) > 1 and not weighted_levels:
+        if entry_axis and entry_axis["status"] in {"OVER_100", "CONFLICTING"}:
             issues.append(("ENTRY_WEIGHTS_INVALID", "entry"))
         elif entry_axis and entry_axis["status"] in {"COMPLETE", "PARTIAL_DECLARED"}:
             issues.append(("MULTI_ENTRY", "entry"))  # weights fine but plan geometry (targets/stop) conflicts
         else:
-            # No/partial weights: path runs per level, aggregate return unresolved.
+            # No/partial reading weights: path runs per level, aggregate return unresolved.
             issues.append(("ENTRY_WEIGHTS_UNRESOLVED", "entry"))
-    elif multi_entry and len(entries) <= 1:
-        issues.append(("MULTI_ENTRY", "entry"))  # ladder claimed but levels not in evidence
+    elif multi_entry and len(reading_levels) <= 1 and len(evidence_entries) > 1:
+        issues.append(("MULTI_ENTRY", "entry"))
+    if weight_evidence_unread and len(reading_levels) > 1 \
+            and ("ENTRY_WEIGHTS_UNRESOLVED", "entry") not in issues \
+            and ("MULTI_ENTRY", "entry") not in issues:
+        issues.append(("ENTRY_WEIGHTS_UNRESOLVED", "entry"))
+    # Levels pass to the saved contract only as the reading carries them, and
+    # only with sane geometry; a blocked plan passes none.
+    contract_levels = ([{"price": e["price"], "weight_pct": e["weight_pct"]} for e in reading_levels]
+                       if len(reading_levels) > 1 and geometry_ok and not entry_evidence_unread else [])
     frames = stop_line_close_frames(text)
     direction = str(reading.get("side") or "").upper()
     predicate = None
@@ -387,44 +506,73 @@ def source_review(record: dict, raw_text: str) -> dict:
         if (len(frames) != 1 or len(levels) > 1 or model_frame not in frames or (up and down) or differs
                 or (up and direction != "SHORT") or (down and direction != "LONG")):
             issues.append(("STOP_CLOSE_UNRESOLVED", "stop_close"))
-    bound_info = bound_target_shares(text, reading)
+    # --- target shares: reading-carried values, raw shares as evidence only ---
+    bound_info = _target_share_evidence(text, reading)
     targets = reading.get("targets") or []
+    provenance = record.get("allocation_provenance") or []
+    corrected = (record.get("mode") == "CORRECTED_DRAFT"
+                 or record.get("reading_source") == "user_corrected")
     target_levels = []
+    ai_shares: list = []
+    share_evidence_unread = False
     for i, t in enumerate(targets, 1):
-        share = bound_info["bound"][i - 1] if i - 1 < len(bound_info["bound"]) else None
-        if share is None and isinstance(t, dict) and t.get("pct_observed") is True and not bound_info["explicit"]:
-            try:
-                share = Decimal(str(t.get("close_percent")))
-            except Exception:
-                share = None
-        source = (ShareSource.CONFLICTING if bound_info["conflicting"] and share is not None
-                  else ShareSource.STATED if share is not None else ShareSource.UNKNOWN)
-        price = None
-        try:
-            price = Decimal(str(t.get("price"))) if isinstance(t, dict) else Decimal(str(t))
-        except Exception:
-            price = None
-        target_levels.append(TargetLevel(i, price, share, source,
-                                         bound_info["evidence"][i - 1] if i - 1 < len(bound_info["evidence"]) else None))
+        share = None
+        source = ShareSource.UNKNOWN
+        if _values_allowed(record) and isinstance(t, dict):
+            value = _dec_or_none(t.get("close_percent", t.get("pct")))
+            observed = (t.get("pct_observed") is True
+                        or (i - 1 < len(provenance)
+                            and provenance[i - 1] in {"SOURCE_MARKER", "SOURCE_BARE_TOKEN"}))
+            if value is not None and (corrected or t.get("share_source") == "USER_CORRECTED"):
+                share, source = value, ShareSource.USER_CORRECTED
+            elif value is not None and observed:
+                share, source = value, ShareSource.STATED
+        ai_shares.append(share)
+        bound_share = bound_info["bound"][i - 1] if i - 1 < len(bound_info["bound"]) else None
+        if bound_info["share_explicit"] and share is None:
+            share_evidence_unread = True  # stated in source, absent from reading: flag only, stays None
+        evidence_clause = None
+        if share is not None and (bound_info["share_explicit"] or bound_info["conflicting"]):
+            if bound_info["conflicting"] or (bound_info["share_explicit"]
+                                            and (bound_share is None or bound_share != share)):
+                source = ShareSource.CONFLICTING  # reading value kept, money blocked, never replaced
+            else:
+                evidence_clause = bound_info["evidence"][i - 1] \
+                    if i - 1 < len(bound_info["evidence"]) else None
+        price = _dec_or_none(t.get("price")) if isinstance(t, dict) else _dec_or_none(t)
+        target_levels.append(TargetLevel(i, price, share, source, evidence_clause))
     shares_axis = classify_shares(target_levels)
-    if shares_axis["money_blocked"] and shares_axis["status"] != "UNKNOWN":
+    if share_evidence_unread or bound_info["conflicting"] and any(s is not None for s in ai_shares):
         issues.append(("SHARES_NOT_CARRIED", "targets"))
-    elif bound_info["conflicting"]:
+    elif shares_axis["money_blocked"] and shares_axis["status"] != "UNKNOWN":
+        issues.append(("SHARES_NOT_CARRIED", "targets"))
+    elif bound_info["conflicting"] and bound_info["share_explicit"] and len(targets) > 1:
         issues.append(("SHARES_NOT_CARRIED", "targets"))
     path_issues = [i for i in issues if i[0] not in MONEY_ONLY_CODES]
     money_issues = [i for i in issues if i[0] in MONEY_ONLY_CODES]
+    ai_total = sum(s for s in ai_shares if s is not None) if any(s is not None for s in ai_shares) else None
+    each_claim = bound_info["each_claim"]
+    target_share_each = (format(ai_shares[0].normalize(), "f")
+                         if ai_shares and all(s is not None and s == ai_shares[0] for s in ai_shares)
+                         and each_claim is not None and _dec_or_none(each_claim) == ai_shares[0]
+                         and not bound_info["conflicting"] else None)
     info = {"issues": issues, "path_issues": path_issues, "money_issues": money_issues,
-            "entry_legs": [{k: v for k, v in e.items() if k != "evidence"} for e in entries] if len(entries) > 1 else [],
-            "entry_levels": entry_levels,
-            "entry_levels_all": [{"price": e["price"], "weight_pct": e.get("weight_pct")} for e in entries],
+            "entry_legs": [],  # raw legs are evidence only; their values never enter the contract
+            "entry_evidence_unread": entry_evidence_unread,
+            "share_evidence_unread": share_evidence_unread,
+            "entry_levels": weighted_levels,
+            "entry_levels_all": contract_levels,
             "stop_close_frames": sorted(frames), "stop_close_predicate": predicate,
-            "target_share_each": bound_info["each_claim"],
-            "explicit_target_shares_matched": bool(bound_info["explicit"] and not bound_info["conflicting"]
-                                                   and all(b is not None for b in bound_info["bound"])
-                                                   and len(bound_info["bound"]) == len(targets)),
+            "target_share_each": target_share_each,
+            "explicit_target_shares_matched": bool(
+                bound_info["share_explicit"] and not bound_info["conflicting"]
+                and len(ai_shares) == len(targets) and ai_shares
+                and all(s is not None for s in ai_shares)
+                and list(bound_info["bound"]) == ai_shares),
             "data_contract": {"shares": shares_axis, "entry_weights": entry_axis},
-            **({"invalid_target_share_total": format(bound_info["total"].normalize(), "f")}
-               if bound_info["total"] is not None and bound_info["total"] != 100 else {})}
+            **({"invalid_target_share_total": format(ai_total.normalize(), "f")}
+               if ai_total is not None and ai_total != 100
+               and ("SHARES_NOT_CARRIED", "targets") in issues else {})}
     leverage = [m[1] for line in _clauses(text) if (m := _LEVERAGE_CLAUSE.fullmatch(line))]
     if len(leverage) == 1 and 1 <= int(leverage[0]) <= 125:
         info["source_leverage"] = leverage[0]

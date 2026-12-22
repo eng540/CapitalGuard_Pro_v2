@@ -158,11 +158,18 @@ def blockers(record: Any, raw_text: Optional[str] = None) -> list:
             out.append(("UNRESOLVED", str(reason)))
     from capitalguard.application.services.historical_structured_review import source_review as _source_review
     _review = _source_review(record, raw_text or "")
-    _parsed_legs = bool(_review.get("entry_legs"))
+    # Raw entry legs are evidence only (19:52): a leg blocks unless the AI
+    # reading itself carries that level price. Local parsing never supplies it.
+    _reading = record.get("final_reading") or {}
+    _carried = {_dec(_reading.get("entry")), _dec(_reading.get("entry_high"))}
+    for _leg in (_reading.get("entry_levels") or _reading.get("entry_terms") or []):
+        if isinstance(_leg, dict):
+            _carried.add(_dec(_leg.get("price")))
+    _carried.discard(None)
     _legs = entry_leg_numbers(record, raw_text)
     for _n in record.get("unread_numbers") or []:
-        if str(_n) in _legs and not _parsed_legs:
-            # A further entry level the evidence gate could not bind at all:
+        if str(_n) in _legs and _dec(_n) not in _carried:
+            # A further entry level the reading does not carry:
             # simulating the scalar entry alone would misrepresent the plan.
             out.append(("MULTI_ENTRY", "entry"))
         elif str(_n).endswith("."):
@@ -290,21 +297,13 @@ def adapt(record: Any, raw_text: Optional[str], leverage: Optional[str] = None, 
             return None
         provisional = True
     reading = record["final_reading"]
-    from capitalguard.application.services.historical_structured_review import bound_target_shares, source_review as _sr
+    from capitalguard.application.services.historical_structured_review import source_review as _sr
     review = _sr(record, raw_text or "")
     _entry_levels = review["entry_levels"] or review.get("entry_levels_all") or []
-    # Bound stated shares travel exactly as written (complete, partial, over or
-    # conflicting); unknown stays None. Money semantics are classified downstream.
-    bound = bound_target_shares(raw_text or "", reading)
-    stated_shares = [format(b.normalize(), "f") if b is not None else None for b in bound["bound"]]
-    if not bound["explicit"]:
-        # No share evidence in text: only a reading share the record itself
-        # verified as observed may travel; a model percentage never does.
-        prov = [str(p) for p in record.get("allocation_provenance") or []]
-        if prov and all(p.startswith("SOURCE_") for p in prov):
-            vals = [_dec(t.get("close_percent")) for t in reading["targets"] if isinstance(t, dict)]
-            if len(vals) == len(reading["targets"]) and all(v is not None for v in vals):
-                stated_shares = [format(v.normalize(), "f") for v in vals]
+    # Shares travel only as the AI reading carries them (observed/corrected,
+    # bound to their target by the evidence gate); a share stated in the raw
+    # text but absent from the reading stays None and is flagged money-only.
+    stated_shares = [row["share_pct"] for row in review["data_contract"]["shares"]["targets"]]
     extra_reasons = [REASON_AR[code] for code, _f in review.get("money_issues") or [] if code in REASON_AR]
     if extra_reasons:
         provisional = True

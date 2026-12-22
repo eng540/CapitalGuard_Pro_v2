@@ -1,4 +1,9 @@
-"""Stage-1 data contract (owner decisions 2026-12-22 19:37 Aden).
+"""Stage-1 data contract (owner decisions 2026-12-22 19:37 + 19:52 Aden).
+
+19:52: local interpreters are cancelled as reading decision-makers. Raw-text
+evidence only flags/blocks; a share/level/weight enters the saved contract
+only when the AI reading itself carries it (with evidence) or a documented
+human correction does.
 
 Realistic prices: BTCUSDT 45,523.37 and ETHUSDT 1,474.99, Finnhub Binance
 quote snapshot 2026-12-22 16:34:10 UTC (19:34 Aden). Levels below sit around
@@ -52,12 +57,34 @@ def reading(targets=(("46400", None), ("47300", None)), **kw):
     "الهدف 1: 46400 (50%)\nالهدف 2: 47300 (50%)",
     "TP1 46400\nTP2 47300\nلكل هدف 50%",
 ])
-def test_decorated_slash_each_forms_bind_share_to_its_target(text):
+def test_share_lines_absent_from_ai_reading_never_enter_contract(text):
+    # The raw lines state 50/50, but the AI reading carries no share: local
+    # evidence only flags (money blocked, path runs) and adds no value.
     review = source_review(reading(), text)
     shares = review["data_contract"]["shares"]
-    assert shares["status"] == "COMPLETE" and review["path_issues"] == []
+    assert shares["status"] == "UNKNOWN" and review["path_issues"] == []
+    assert review["money_issues"] == [("SHARES_NOT_CARRIED", "targets")]
+    assert review["share_evidence_unread"] is True
+    assert [(t["n"], t["share_pct"], t["share_source"]) for t in shares["targets"]] == [
+        (1, None, "UNKNOWN"), (2, None, "UNKNOWN")]
+
+
+@pytest.mark.parametrize("text", [
+    "🎯 TP1: 46400 (50%)\n✅ TP2: 47300 / 50%",
+    "TP1 46400 (50%) / TP2 47300 (50%)",
+    "TP1 46400 / TP2 47300 / 50% each",
+    "Targets: 46400 / 47300 (50% each)",
+    "الهدف 1: 46400 (50%)\nالهدف 2: 47300 (50%)",
+    "TP1 46400\nTP2 47300\nلكل هدف 50%",
+])
+def test_ai_carried_shares_bind_to_their_target_with_evidence(text):
+    review = source_review(reading(targets=(("46400", "50"), ("47300", "50"))), text)
+    shares = review["data_contract"]["shares"]
+    assert shares["status"] == "COMPLETE" and review["issues"] == []
+    assert review["explicit_target_shares_matched"] is True
     assert [(t["n"], t["share_pct"], t["share_source"]) for t in shares["targets"]] == [
         (1, "50", "STATED"), (2, "50", "STATED")]
+    assert all(t["evidence"] for t in shares["targets"])
 
 
 def test_risk_percent_is_never_a_target_share():
@@ -68,7 +95,12 @@ def test_risk_percent_is_never_a_target_share():
 
 
 def test_partial_shares_stay_as_written_with_declared_remainder():
-    review = source_review(reading(), "TP1 46400 (50%)\nTP2 47300 (30%)")
+    text = "TP1 46400 (50%)\nTP2 47300 (30%)"
+    absent = source_review(reading(), text)  # stated in raw, absent from AI: flag only
+    assert absent["data_contract"]["shares"]["status"] == "UNKNOWN"
+    assert [t["share_pct"] for t in absent["data_contract"]["shares"]["targets"]] == [None, None]
+    assert absent["money_issues"] == [("SHARES_NOT_CARRIED", "targets")]
+    review = source_review(reading(targets=(("46400", "50"), ("47300", "30"))), text)
     shares = review["data_contract"]["shares"]
     assert shares["status"] == "PARTIAL_DECLARED" and shares["total_pct"] == "80"
     assert shares["unallocated_pct"] == "20" and shares["residual_pct"] == "20"
@@ -76,12 +108,22 @@ def test_partial_shares_stay_as_written_with_declared_remainder():
 
 
 def test_over_and_conflicting_shares_block_money_not_path():
-    over = source_review(reading(), "TP1 46400 (60%)\nTP2 47300 (60%)")
+    absent = source_review(reading(), "TP1 46400 (60%)\nTP2 47300 (60%)")
+    assert absent["data_contract"]["shares"]["status"] == "UNKNOWN"  # raw 60/60 never enters
+    assert [t["share_pct"] for t in absent["data_contract"]["shares"]["targets"]] == [None, None]
+    over = source_review(reading(targets=(("46400", "60"), ("47300", "60"))),
+                         "TP1 46400 (60%)\nTP2 47300 (60%)")
     assert over["data_contract"]["shares"]["status"] == "OVER_100"
     assert over["path_issues"] == [] and over["money_issues"] == [("SHARES_NOT_CARRIED", "targets")]
-    conflict = source_review(reading(), "TP1 46400 (50%)\nTP1 47300 (50%)")
+    conflict = source_review(reading(targets=(("46400", "50"), ("47300", "50"))),
+                             "TP1 46400 (50%)\nTP1 47300 (50%)")
     assert conflict["data_contract"]["shares"]["status"] == "CONFLICTING"
     assert conflict["path_issues"] == []
+    # AI value disagreeing with its target's evidence: kept, marked, money blocked.
+    mismatch = source_review(reading(targets=(("46400", "40"), ("47300", "60"))),
+                             "TP1 46400 (50%)\nTP2 47300 (50%)")
+    assert [t["share_pct"] for t in mismatch["data_contract"]["shares"]["targets"]] == ["40", "60"]
+    assert mismatch["data_contract"]["shares"]["status"] == "CONFLICTING"
 
 
 # --- measurement semantics ---
@@ -198,8 +240,11 @@ def _run_path(db_session, text, final_reading, candles):
 def test_real_path_partial_shares_replay_and_measure(db_session):
     text = ("BTCUSDT LONG Futures\nEntry: 45523\nStop Loss: 44200\n"
             "🎯 TP1: 46400 (50%)\n✅ TP2: 47300 (30%)")
+    # AI reading itself carries the observed shares: they travel as written.
     final = {"asset": "BTCUSDT", "side": "LONG", "entry": "45523", "stop_loss": "44200",
-             "market": "FUTURES", "targets": [{"price": "46400"}, {"price": "47300"}]}
+             "market": "FUTURES",
+             "targets": [{"price": "46400", "close_percent": 50, "pct_observed": True},
+                         {"price": "47300", "close_percent": 30, "pct_observed": True}]}
     candles = _candles([(45523, 45600, 45400, 45550), (45550, 46500, 45500, 46450),
                         (46450, 47400, 46400, 47350)])
     projection, result = _run_path(db_session, text, final, candles)
@@ -211,6 +256,25 @@ def test_real_path_partial_shares_replay_and_measure(db_session):
     m = item["measurement"]
     assert m["shares_axis"]["status"] == "PARTIAL_DECLARED"
     assert m["residual_pct"] == "20.00" and m["result_contract"]["denominator"] == 0
+
+
+def test_real_path_share_lines_absent_from_ai_never_saved(db_session):
+    # Same share lines, AI reading without shares: path runs, money blocked,
+    # and the saved signal carries null shares — local extraction adds none.
+    text = ("BTCUSDT LONG Futures\nEntry: 45523\nStop Loss: 44200\n"
+            "🎯 TP1: 46400 (50%)\n✅ TP2: 47300 (30%)")
+    final = {"asset": "BTCUSDT", "side": "LONG", "entry": "45523", "stop_loss": "44200",
+             "market": "FUTURES", "targets": [{"price": "46400"}, {"price": "47300"}]}
+    candles = _candles([(45523, 45600, 45400, 45550), (45550, 46500, 45500, 46450),
+                        (46450, 47400, 46400, 47350)])
+    projection, result = _run_path(db_session, text, final, candles)
+    assert projection["status"] == "SUCCESS"
+    item = result["items"][0]
+    assert item["status"] == "REPLAYED", item
+    signal = db_session.execute(select(HistoricalSignal)).scalars().one()
+    assert [t["close_percent"] for t in signal.targets] == [None, None]
+    m = item["measurement"]
+    assert m["pnl_pct"] is None and m["result_contract"]["denominator"] == 0
 
 
 def test_real_path_unknown_shares_stay_null_and_scenario_separate(db_session):
@@ -230,12 +294,41 @@ def test_real_path_unknown_shares_stay_null_and_scenario_separate(db_session):
     assert m["result_contract"]["denominator"] == 0
 
 
-def test_real_path_three_entry_levels_without_weights(db_session):
+def test_real_path_three_entry_levels_absent_from_ai_never_saved(db_session):
+    # Raw text states three levels; the AI reading carries only the scalar
+    # entry. Local evidence blocks (MULTI_ENTRY) and adds no level/weight:
+    # nothing is saved or simulated on the first level alone.
     text = ("BTCUSDT LONG Futures\nEntry 1 - 45523\nEntry 2 - 44800\nEntry 3 - 44500\n"
             "Stop Loss: 44200\nTP1: 46400 (50%)\nTP2: 47300 (50%)")
     final = {"asset": "BTCUSDT", "side": "LONG", "entry": "45523", "stop_loss": "44200",
              "market": "FUTURES", "entry_kind": "LADDER",
-             "targets": [{"price": "46400"}, {"price": "47300"}]}
+             "targets": [{"price": "46400", "close_percent": 50, "pct_observed": True},
+                         {"price": "47300", "close_percent": 50, "pct_observed": True}]}
+    candles = _candles([(45523, 45600, 45400, 45500), (45500, 45550, 44750, 44900),
+                        (44900, 45000, 44450, 44600), (44600, 46500, 44550, 46450)])
+    projection, result = _run_path(db_session, text, final, candles)
+    assert projection["status"] != "SUCCESS", projection
+    review = projection["structured_review"]
+    assert ("MULTI_ENTRY", "entry") in review["path_issues"]
+    assert review["entry_evidence_unread"] is True
+    assert review["entry_levels"] == [] and review["entry_levels_all"] == []
+    assert review["entry_legs"] == []
+    assert "entry_levels" not in (projection.get("canonical") or {})
+    assert result["items"][0]["status"] not in {"REPLAYED", "REPLAY_PARTIAL"}
+    assert db_session.execute(select(HistoricalSignal)).scalars().all() == []
+
+
+def test_real_path_three_entry_levels_carried_by_ai_without_weights(db_session):
+    # The AI reading itself carries all three levels (no weights): the path
+    # runs per level and the aggregate return stays unresolved. Raw weights
+    # are absent here; stated raw weights would likewise never be copied in.
+    text = ("BTCUSDT LONG Futures\nEntry 1 - 45523\nEntry 2 - 44800\nEntry 3 - 44500\n"
+            "Stop Loss: 44200\nTP1: 46400 (50%)\nTP2: 47300 (50%)")
+    final = {"asset": "BTCUSDT", "side": "LONG", "entry": "45523", "stop_loss": "44200",
+             "market": "FUTURES", "entry_kind": "LADDER",
+             "entry_levels": [{"price": "45523"}, {"price": "44800"}, {"price": "44500"}],
+             "targets": [{"price": "46400", "close_percent": 50, "pct_observed": True},
+                         {"price": "47300", "close_percent": 50, "pct_observed": True}]}
     candles = _candles([(45523, 45600, 45400, 45500), (45500, 45550, 44750, 44900),
                         (44900, 45000, 44450, 44600), (44600, 46500, 44550, 46450)])
     projection, result = _run_path(db_session, text, final, candles)
@@ -244,19 +337,57 @@ def test_real_path_three_entry_levels_without_weights(db_session):
     assert item["status"] in {"REPLAYED", "REPLAY_PARTIAL"}, item  # TP2 still open at window end
     m = item["measurement"]
     assert [leg["filled"] for leg in m["entry_levels"]] == [True, True, True]
+    assert [leg["weight_pct"] for leg in m["entry_levels"]] == [None, None, None]
     assert m["pnl_pct"] is None and m["pnl_note"] == "ENTRY_WEIGHTS_UNRESOLVED"
     assert m["estimated_first_level_r"]["official"] is False
 
 
-def test_authoritative_partial_shares_provisional_path_not_review_blocked():
+def test_raw_weights_absent_from_ai_never_enter_contract():
+    text = ("Entry 1 - 45523 (40%)\nEntry 2 - 44800 (35%)\nEntry 3 - 44500 (25%)\n"
+            "TP1: 46400 (50%)\nTP2: 47300 (50%)")
+    rec = reading(targets=(("46400", "50"), ("47300", "50")), entry_kind="LADDER",
+                  entry_levels=[{"price": "45523"}, {"price": "44800"}, {"price": "44500"}])
+    review = source_review(rec, text)
+    assert review["entry_levels"] == []  # no weighted contract from raw weights
+    assert review["entry_levels_all"] == [
+        {"price": "45523", "weight_pct": None}, {"price": "44800", "weight_pct": None},
+        {"price": "44500", "weight_pct": None}]
+    assert review["money_issues"] == [("ENTRY_WEIGHTS_UNRESOLVED", "entry")]
+    assert review["data_contract"]["entry_weights"]["status"] == "UNKNOWN"
+
+
+def test_documented_human_correction_values_enter_contract():
+    text = "Entry 1 - 45523\nEntry 2 - 44800\nTP1: 46400\nTP2: 47300"
+    rec = {"mode": "CORRECTED_DRAFT", "reading_source": "user_corrected",
+           "final_reading": {"asset": "BTCUSDT", "side": "LONG", "entry": "45523",
+                             "stop_loss": "44200", "market": "FUTURES", "entry_kind": "LADDER",
+                             "entry_levels": [{"price": "45523", "weight_pct": "60"},
+                                              {"price": "44800", "weight_pct": "40"}],
+                             "targets": [{"price": "46400", "close_percent": 50},
+                                         {"price": "47300", "close_percent": 50}]}}
+    review = source_review(rec, text)
+    assert review["issues"] == []
+    assert review["entry_levels"] == [{"price": "45523", "weight_pct": "60"},
+                                      {"price": "44800", "weight_pct": "40"}]
+    assert [t["share_source"] for t in review["data_contract"]["shares"]["targets"]] == [
+        "USER_CORRECTED", "USER_CORRECTED"]
+
+
+def test_authoritative_shares_absent_from_ai_flagged_never_filled():
     text = "BTCUSDT LONG Futures\nEntry: 45523\nStop Loss: 44200\nTP1: 46400 (60%)\nTP2: 47300 (60%)"
     record = {"mode": "AI_FIRST", "raw_text_sha256": raw_text_sha256(text),
               "final_reading": {"asset": "BTCUSDT", "side": "LONG", "entry": "45523",
                                 "stop_loss": "44200", "market": "FUTURES",
                                 "targets": [{"price": "46400"}, {"price": "47300"}]}}
     out = authoritative_record(record, text)
-    assert out["needs_review"] is False and out["provisional"] is True
-    assert [t["pct"] for t in out["reading"]["target_levels"]] == ["60", "60"]
+    assert out["needs_review"] is False and out["provisional"] is True  # money-only flag, path runs
+    assert [t["pct"] for t in out["reading"]["target_levels"]] == [None, None]  # raw 60/60 never enters
+    record["final_reading"]["targets"] = [
+        {"price": "46400", "close_percent": 60, "pct_observed": True},
+        {"price": "47300", "close_percent": 60, "pct_observed": True}]
+    carried = authoritative_record(record, text)
+    assert carried["needs_review"] is False and carried["provisional"] is True
+    assert [t["pct"] for t in carried["reading"]["target_levels"]] == ["60", "60"]
 
 
 def test_local_fallback_frozen_never_a_reading_decision():
@@ -275,3 +406,4 @@ def test_local_fallback_frozen_never_a_reading_decision():
     assert rec["reading_source"] == "local_fallback"  # historical reader version tag, record unchanged
     assert rec["needs_review"] is True
     assert ("AI_READING_UNAVAILABLE", "reading") in rec["structured_review"]["path_issues"]
+    assert [t["pct"] for t in rec["reading"]["target_levels"]] == [None, None]  # local values never enter

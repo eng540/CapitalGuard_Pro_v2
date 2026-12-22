@@ -11,7 +11,8 @@ from capitalguard.application.services.historical_ai_shadow import gate_ai_decis
 from capitalguard.application.services.single_truth_extraction import _unpriced_entry_in_text
 
 TEXT = (Path(__file__).parent / "fixtures" / "icp_two_entries_20261204.txt").read_text()
-REPLY = {"status": "success", "data": {"asset": "ICPUSDT", "side": "SHORT", "entry": "1.943", "stop_loss": "2.08", "stop_close": "4h",
+REPLY = {"status": "success", "data": {"asset": "ICPUSDT", "side": "SHORT", "entry": "1.943", "entry_high": "2.01",
+                                       "entry_kind": "LADDER", "stop_loss": "2.08", "stop_close": "4h",
                                        "leverage": "5", "targets": [{"price": p} for p in ("1.88", "1.80", "1.72", "1.60")]}}
 
 
@@ -34,14 +35,14 @@ def test_reading_keeps_h4_close_stop_and_25_each_shares():
     assert [t["close_percent"] for t in d.data["targets"]] == [25.0] * 4 and all(t["pct_observed"] for t in d.data["targets"])
 
 
-def test_weighted_second_leg_resolves_and_is_carried_not_flattened():
+def test_second_leg_carried_by_ai_weights_never_locally_filled():
     d, unread, rec = _rec()
-    assert unread == ["2.01"]
+    assert unread == []
     assert adapter.blockers(rec, TEXT) == []
     adapted = adapter.adapt(rec, TEXT, "5")
-    assert adapted is not None
+    assert adapted is not None and adapted["provisional"] is True
     assert adapted["reading"]["entry_levels"] == [
-        {"price": "1.943", "weight_pct": "50"}, {"price": "2.01", "weight_pct": "50"}]
+        {"price": "1.943", "weight_pct": None}, {"price": "2.01", "weight_pct": None}]
 
 
 def test_unweighted_second_leg_path_runs_return_unresolved():
