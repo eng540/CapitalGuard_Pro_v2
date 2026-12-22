@@ -1169,6 +1169,20 @@ class HistoricalMarketReplayService:
         else:
             result = self._replay_g6_checked(session, provider=provider, **kwargs)
         if isinstance(result, dict):
+            run = result.get("run")
+            saved = dict(run.result_json or {}) if run is not None else {}
+            if result.get("replayed") and ("assumed_market" in saved or "market_fallback" in saved):
+                # A reused saved run keeps the series trace of the run that
+                # actually produced it (e.g. a Futures->Spot fallback). A later
+                # request's policy never rewrites that trace, in the result,
+                # the stored record, or the card built from either. A genuine
+                # re-execution overwrites result_json without the trace keys
+                # before returning, so it still records its own series below.
+                assumed = saved.get("assumed_market")
+                result["market_assumed"] = bool(assumed)
+                result["assumed_market"] = assumed
+                result["market_fallback"] = bool(saved.get("market_fallback"))
+                return result
             # Whenever the signal has no market of its own, report the series actually used (the provider falls back to
             # SPOT when no assumption is configured), so the card never claims a market the replay did not use.
             assumed = None if signal.market else (used or "SPOT")
@@ -1178,9 +1192,8 @@ class HistoricalMarketReplayService:
             # Persist the series actually used on the run itself: a later
             # duplicate card reads the stored record, and a transient return
             # value left it saying the market was unspecified.
-            run = result.get("run")
             if run is not None:
-                run.result_json = {**dict(run.result_json or {}), "assumed_market": assumed, "market_fallback": fell_back}
+                run.result_json = {**saved, "assumed_market": assumed, "market_fallback": fell_back}
                 session.flush()
         return result
 
