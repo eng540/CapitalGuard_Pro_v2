@@ -66,7 +66,8 @@ def _edge_lines(z: dict) -> list:
     out = ["", "<b>الدخول: المنطقة أمر واحد</b> (" + _t(z.get("label") or "محاكاة") + ")"]
     out.append(f"منطقة الدخول: <code>{_t(z.get('zone_low'))}</code> — <code>{_t(z.get('zone_high'))}</code> · حافة التنفيذ: <code>{_t(z.get('edge'))}</code>")
     if z.get("stop_close"):
-        _tf = str(z["stop_close"]).lower()
+        from capitalguard.application.services.stop_close_evidence import normalize_stop_close as _nsc
+        _tf = _nsc(z["stop_close"]) or str(z["stop_close"]).lower()
         _nature = "إغلاق يومي" if _tf == "1d" else f"إغلاق شمعة {_tf.upper()}"
         out.append(f"وقف الخسارة كما كُتب: مشروط بـ{_nature} (لا يُفعَّل باللمس)"
                    + (f" · سعر الخروج عند الإغلاق <code>{_t(z['stop_exit_price'])}</code>" if z.get("stop_exit_price") else ""))

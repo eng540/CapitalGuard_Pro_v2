@@ -80,15 +80,13 @@ def split_is_stated(targets: Sequence[dict]) -> bool:
 
 
 def _close_tf(value: Any) -> Optional[timedelta]:
-    """A stated close-conditioned stop timeframe ('1d' daily close), same contract as the replay
-    engine: only a divisor of the UTC day up to 1d; anything else is not a close condition."""
+    """A stated close-conditioned stop timeframe via the ONE Core normalizer
+    (H1/H4/D1 and 1h/4h/1d alike); only a divisor of the UTC day up to 1d."""
     if isinstance(value, timedelta):
         return value if timedelta(0) < value <= timedelta(days=1) and timedelta(days=1) % value == timedelta(0) else None
-    text = str(value or "").lower().strip()
-    if len(text) < 2 or text[-1] not in "mhd" or not text[:-1].isdigit():
-        return None
-    seconds = int(text[:-1]) * {"m": 60, "h": 3600, "d": 86400}[text[-1]]
-    return timedelta(seconds=seconds) if 0 < seconds <= 86400 and 86400 % seconds == 0 else None
+    from capitalguard.application.services.stop_close_evidence import stop_close_seconds
+    seconds = stop_close_seconds(value)
+    return timedelta(seconds=seconds) if seconds else None
 
 
 def _shares(targets: Sequence[dict]) -> list:
@@ -163,9 +161,14 @@ def simulate_zones(
     gap_no_entry = False
     gap_info = None
     stop_hit_at = None
+    stop_verified_at = None
     stop_exit_price = None
     close_cancel = None
     close_tf = _close_tf(stop_close)
+    if stop_close not in (None, "", False) and close_tf is None:
+        # A stated close condition we cannot resolve is declared inability,
+        # never a silent plain-touch stop.
+        return {"status": "UNUSABLE", "reason": "stop_close_unresolved", "label": MODEL_LABEL}
     last_target_at = None
     last_close = None
     def plan_for_fill() -> dict:
@@ -280,6 +283,7 @@ def simulate_zones(
             if boundary and ((cl <= stop) if is_long else (cl >= stop)):
                 if filled and any(t.remaining > 0 for t in filled):
                     stop_exit_price = cl
+                    stop_verified_at = closes_at  # verification at the close boundary, not candle open
                     for t in filled:
                         if t.remaining > 0:
                             t.realized += t.remaining * sign * (cl - t.fill_price)
@@ -356,6 +360,12 @@ def simulate_zones(
                        else f"{int(close_tf.total_seconds() // 3600)}h" if close_tf and close_tf >= timedelta(hours=1)
                        else f"{int(close_tf.total_seconds() // 60)}m" if close_tf else None),
         "stop_exit_price": str(stop_exit_price) if stop_exit_price is not None else None,
+        "stop_close_evidence": (
+            __import__("capitalguard.application.services.stop_close_evidence", fromlist=["stop_close_evidence"]).stop_close_evidence(
+                stop_close, side, stop,
+                verified_at=stop_verified_at or (close_cancel[1] if close_cancel else None),
+                exit_price=stop_exit_price if stop_exit_price is not None else (close_cancel[0] if close_cancel else None))
+            if close_tf is not None else None),
         "close_stop_cancel": ({"price": str(close_cancel[0]),
                                "time": close_cancel[1].isoformat() if hasattr(close_cancel[1], "isoformat") else None}
                               if close_cancel else None),

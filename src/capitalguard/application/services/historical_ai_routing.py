@@ -17,7 +17,6 @@ from __future__ import annotations
 import asyncio
 import time
 import math
-import os
 import re
 from collections import Counter
 from dataclasses import dataclass, replace
@@ -184,8 +183,12 @@ def _hydrate(raw: Any, *, retain_missing_stop: bool = False) -> Optional[dict[st
         asset = asset.rsplit(".", 1)[0]   # the perpetual marker (BTCUSDT.P) is not part of the symbol; without this it became BTCUSDT.PUSDT
         if not asset:
             return None  # a bare ".P" is a stated unusable asset, not an absent one
+    from capitalguard.application.services.historical_channel_classification import aggregate_index_of
+    _aggregate = aggregate_index_of(asset) if asset else None
     if asset is None:
         pass
+    elif _aggregate:
+        asset = _aggregate  # aggregate index: USDT is never appended to it
     elif asset.endswith("USTD") and not asset.endswith("USDT"):
         asset = asset[:-4] + "USDT"   # the common USTD typo (CKB/USTD) is the USDT pair
     elif asset.endswith("USD") and not asset.endswith(("USDT", "USDC")):
@@ -216,20 +219,30 @@ def _hydrate(raw: Any, *, retain_missing_stop: bool = False) -> Optional[dict[st
         _v = str(raw.get(_k) or "").strip().upper()
         if _v in _allowed:
             out[_k] = _v  # carried and stored only: step 0 of the model-decides plan, no behaviour reads it yet
+    _claim = str(raw.get("claim_kind") or "").strip().upper()
+    if _claim in {"NONE", "TARGET_HIT", "PROFIT_CLAIM", "CLOSED_RESULT", "PARTIAL_PROFIT"}:
+        out["claim_kind"] = _claim  # what the post claims, never proof it happened
+    _lev = raw.get("leverage")
+    if isinstance(_lev, str) and _lev.strip():
+        out["leverage"] = _lev.strip()  # raw as written ("20x", "3/5x"); never computed or chosen
+    elif isinstance(_lev, (int, float)) and not isinstance(_lev, bool):
+        out["leverage"] = _lev
+    try:
+        _plans = int(raw.get("signal_count") or 1)
+    except (TypeError, ValueError):
+        _plans = 1
+    if _plans >= 2:
+        out["signal_count"] = _plans
     _basis = str(raw.get("values_basis") or "").strip().upper()
     if _basis in {"STATED", "CHART"}:
         out["values_basis"] = _basis  # CHART = levels read off a chart the post shows: kept, and marked inferred
     return out
 
 
-def unit_fix_on() -> bool:
-    """Engine-side K/الف and scale expansion of the AI reading. Default OFF until the owner enables it."""
-    return os.getenv("HISTORICAL_UNIT_EXPANSION", "").strip().lower() in {"1", "on", "true", "yes"}
-
-
 def _apply_unit_fix(text: str, hydrated: dict) -> dict:
-    if not unit_fix_on():
-        return hydrated
+    """Explicit-suffix (k/M/B) expansion only, always on: the suffix in the
+    source is the evidence, so no general flag gates it and no bare number
+    is ever rescaled by guessing."""
     from capitalguard.application.services.signal_text_facts import fix_units
 
     fixed, notes = fix_units(text, hydrated)
@@ -425,6 +438,33 @@ async def route_text_ai_first(
             return failed("AI_" + (code.upper() if code and code.replace("_", "").isalnum() and len(code) <= 40 else "UNKNOWN_ERROR"))
         return RoutingDecision(NON_SIGNAL, False, "UNPARSED", local.parser_path, {}, "AI_NO_SIGNAL")
     hydrated = _hydrate(reply.get("data"), retain_missing_stop=retain_missing_stop)
+    if hydrated is not None and hydrated.get("signal_count", 1) >= 2:
+        # Two plans are never silently reduced to the first one.
+        return RoutingDecision(NON_SIGNAL, False, "UNPARSED", "ai_service", {}, "AI_MULTIPLE_SIGNALS")
+    if hydrated is not None:
+        from capitalguard.application.services.historical_channel_classification import aggregate_analysis_gate
+        _gate = aggregate_analysis_gate(text, hydrated)
+        if _gate is not None:
+            return RoutingDecision(NON_SIGNAL, False, "UNPARSED", "ai_service",
+                                   {"message_kind": "ANALYSIS", "aggregate_index": _gate["aggregate_index"],
+                                    "excluded_reason": _gate["excluded_reason"]},
+                                   "AI_NON_TRADE_ANALYSIS")
+    if hydrated is not None and hydrated.get("leverage") is not None:
+        # Raw leverage travels only with source evidence: the exact raw text
+        # in the post, or a single value equal to the stated leverage. A
+        # conflicting/unevidenced AI leverage is blocked and named, never
+        # displayed over the source (local code labels/blocks only).
+        from capitalguard.application.services.signal_text_facts import stated_leverage
+        _raw_lev = str(hydrated["leverage"]).strip()
+        _stated = stated_leverage(text)
+        _evidenced = ((_stated is not None and _raw_lev.rstrip("xX×").strip() == _stated)
+                      or ("x" in _raw_lev.lower() and re.search(
+                          r"(?<![\w.])" + re.escape(_raw_lev) + r"(?![\w])",
+                          str(text or ""), re.IGNORECASE) is not None))
+        if not _evidenced:
+            hydrated = dict(hydrated)
+            del hydrated["leverage"]
+            hydrated.setdefault("review_flags", []).append("LEVERAGE_NOT_IN_TEXT")
     if hydrated is not None and not retain_missing_stop:
         hydrated = _apply_unit_fix(text, hydrated)
     if hydrated is None:
@@ -578,6 +618,16 @@ async def _route_image_once(
         return ImageDecision(PROVIDER_FAILURE, False, None, "BAD_REPLY")
     if reply.get("status") == "success":
         data = reply.get("data")
+        if isinstance(data, dict):
+            try:
+                _plans = int(data.get("signal_count") or 1)
+            except (TypeError, ValueError):
+                _plans = 1
+            if _plans >= 2:
+                return ImageDecision(NON_SIGNAL, False, None, "AI_MULTIPLE_SIGNALS")
+            from capitalguard.application.services.historical_channel_classification import aggregate_analysis_gate
+            if aggregate_analysis_gate("", data) is not None:
+                return ImageDecision(NON_SIGNAL, False, None, "AI_NON_TRADE_ANALYSIS")
         if isinstance(data, dict) and any(data.get(k) not in (None, "", [], {}) for k in ("asset", "side", "entry", "stop_loss", "targets")):
             return ImageDecision(AI_PARSED, True, reply)
         # A levels-only reading is never a trade signal. The gate is applied here, at the decision layer, before the

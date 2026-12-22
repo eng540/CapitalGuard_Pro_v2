@@ -176,7 +176,7 @@ def render_result_card(model: Mapping[str, Any]) -> str:
         except (TypeError, ValueError):
             _over = False
         if _over:
-            lines.append("ℹ️ MAE أكبر من مسافة الوقف (أكثر من 1R): الوقف مشروط بإغلاق شمعة، والسعر تجاوزه بالفتيل قبل الإغلاق، أو أُغلقت الصفقة بسعر الإغلاق لا بسعر الوقف")
+            lines.append("ℹ️ MAE أكبر من مسافة الوقف (أكثر من 1R): قياس تراجع فقط، لا يثبت طبيعة الوقف ولا شرط إغلاقه")
     else:
         lines += ["", "MFE/MAE: غير متاحة (لا شموع محفوظة لهذه النافذة)"]
     if model.get("time_to_first_target_min") is not None:
