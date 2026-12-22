@@ -1952,9 +1952,13 @@ async def direct_historical_forward_handler(
                 log.warning("Live AI-first review flag failed: error_type=%s", type(exc).__name__)
     batch_id = batch.id
 
+    _local_fallback = bool((live_rec or {}).get("mode") == "LOCAL_FALLBACK"
+                           or getattr(decision, "outcome", None) == "LOCAL_FALLBACK")
+
     async def present():
         await _queue_direct_intake_result(context, message, batch_id,
-                                          correction_request_id=correction_request_id)
+                                          correction_request_id=correction_request_id,
+                                          local_fallback_announce=_local_fallback)
 
     if not queue_telegram_after_commit(db_session, present):
         await present()
@@ -1976,7 +1980,7 @@ async def _acknowledge_classified_analysis(db_session, message):
         await acknowledge()
 
 
-async def _queue_direct_intake_result(context, message, batch_id, correction_request_id=None, *, correction_receipt_id=None):
+async def _queue_direct_intake_result(context, message, batch_id, correction_request_id=None, *, correction_receipt_id=None, local_fallback_announce=False):
     if correction_receipt_id is not None:
         # Keep a correction separate from a normal batch or another draft on the same batch.
         name = f"{_auto_job_name(message.chat_id, batch_id)}:correction:{correction_request_id}"
@@ -2005,13 +2009,23 @@ async def _queue_direct_intake_result(context, message, batch_id, correction_req
     _slots = _auto_slots(context)
     _slot = _slots.setdefault(batch_id, {})
     _slot["last_ts"] = time.monotonic()
+    # Declared local fallback is announced on this private receipt notice
+    # itself (never on the result card): the user who forwarded the post
+    # learns the AI provider failed and a declared local reading was used.
+    _fallback_line = ("\n⚠️ قراءة بديل محلي معلن (تعذّر مزوّد الذكاء) — راجع القيم في النتيجة."
+                      if local_fallback_announce else "")
     if not _slot.get("progress"):
         _slot["reply_to"] = message.message_id
         try:
-            progress_message = await message.reply_text("📥 جارٍ استخراج القيم وتجهيز النتيجة…", reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
+            progress_message = await message.reply_text("📥 جارٍ استخراج القيم وتجهيز النتيجة…" + _fallback_line, reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
             _slot["progress"] = progress_message.message_id
         except Exception as exc:
             log.warning("Historical progress notice failed: error_type=%s", type(exc).__name__)
+    elif _fallback_line:
+        try:
+            await message.reply_text(_fallback_line.strip(), reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
+        except Exception as exc:
+            log.warning("Historical local fallback notice failed: error_type=%s", type(exc).__name__)
 
     job_name = _auto_job_name(message.chat_id, batch_id)
     for job in context.job_queue.get_jobs_by_name(job_name):

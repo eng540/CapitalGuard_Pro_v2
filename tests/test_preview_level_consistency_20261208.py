@@ -230,3 +230,38 @@ def test_local_fallback_announced_on_preview_and_confirm_never_result_card():
     assert draft["reading_source"] == "local_fallback"
     assert "بديل محلي معلن" in build_review_text_with_price(draft)
     assert "بديل محلي" not in build_review_text_with_price(dict(draft, reading_source="ai"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("announce,expected", [(True, True), (False, False)])
+async def test_local_fallback_announced_on_private_receipt_notice(announce, expected):
+    # Reviewer blocker 14836: the successful local-fallback path must
+    # announce on the private receipt/progress notice itself, not only
+    # on a correction preview the completed result never shows.
+    from types import SimpleNamespace
+
+    from capitalguard.interfaces.telegram import historical_forwarding_handler as hfh
+
+    sent = []
+
+    class _Msg:
+        chat_id = 7
+        message_id = 42
+        from_user = SimpleNamespace(id=9)
+
+        async def reply_text(self, text, **_kw):
+            sent.append(text)
+            return SimpleNamespace(message_id=100 + len(sent))
+
+    class _Jobs:
+        def get_jobs_by_name(self, _name):
+            return []
+
+        def run_once(self, *_a, **_kw):
+            return None
+
+    context = SimpleNamespace(user_data={}, job_queue=_Jobs(), bot_data={})
+    await hfh._queue_direct_intake_result(context, _Msg(), 555,
+                                          local_fallback_announce=announce)
+    assert len(sent) == 1
+    assert ("بديل محلي معلن" in sent[0]) is expected
