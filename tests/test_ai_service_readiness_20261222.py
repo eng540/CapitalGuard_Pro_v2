@@ -55,6 +55,7 @@ def test_probe_url_is_origin_ready(monkeypatch):
 
 def test_probe_url_unset_is_none_and_invalid_is_empty(monkeypatch):
     monkeypatch.delenv("AI_SERVICE_URL", raising=False)
+    monkeypatch.setattr(api_main.settings, "AI_SERVICE_URL", None)
     assert api_main._ai_service_probe_url() is None
     monkeypatch.setenv("AI_SERVICE_URL", "not a url")
     assert api_main._ai_service_probe_url() == ""
@@ -93,6 +94,7 @@ def test_probe_degraded_on_transport_error(monkeypatch):
 def test_refresh_unconfigured_and_invalid(monkeypatch):
     _pin_cache(monkeypatch, "unknown")
     monkeypatch.delenv("AI_SERVICE_URL", raising=False)
+    monkeypatch.setattr(api_main.settings, "AI_SERVICE_URL", None)
     api_main._refresh_ai_service_status()
     assert api_main._AI_SERVICE_CACHE["status"] == "unconfigured"
     monkeypatch.setenv("AI_SERVICE_URL", "://broken")
@@ -160,3 +162,12 @@ def test_status_fresh_cache_does_not_refresh(monkeypatch):
     )
     assert api_main._ai_service_status()[0] == "ok"
     assert started == []
+
+
+def test_probe_url_falls_back_to_settings_dotenv_value(monkeypatch):
+    monkeypatch.delenv("AI_SERVICE_URL", raising=False)
+    monkeypatch.setattr(api_main.settings, "AI_SERVICE_URL", "http://ai-service:8001/ai/parse")
+    assert api_main._ai_service_probe_url() == "http://ai-service:8001/ready"
+    # Process env wins over the Settings value.
+    monkeypatch.setenv("AI_SERVICE_URL", "http://other:9000/ai/parse")
+    assert api_main._ai_service_probe_url() == "http://other:9000/ready"

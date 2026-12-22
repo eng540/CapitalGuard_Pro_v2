@@ -547,7 +547,10 @@ def _ai_service_probe_url() -> str | None:
     readiness route lives at its origin. An unparseable value returns ""
     (configured but invalid), distinct from unset.
     """
-    raw = (os.getenv("AI_SERVICE_URL") or "").strip()
+    # Same effective configuration as the image reader: process env, else
+    # Settings (which also reads .env). Env-only would report unconfigured
+    # while a .env-configured reader is actually degraded (reviewer 15050).
+    raw = (os.getenv("AI_SERVICE_URL") or getattr(settings, "AI_SERVICE_URL", None) or "").strip()
     if not raw:
         return None
     from urllib.parse import urlsplit
