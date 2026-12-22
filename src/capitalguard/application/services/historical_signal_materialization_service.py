@@ -238,6 +238,7 @@ class HistoricalSignalMaterializationService:
                 stated_market = str(canonical_market).strip().upper()
         stop_close = None
         entry_levels = None
+        entry_weights_conflicting = False
         entry_high = None
         if st_projection is not None:
             # The stored AI reading is the only value source. Regex candidates remain provenance, never inputs to G5.
@@ -254,6 +255,15 @@ class HistoricalSignalMaterializationService:
             stated_market = r.get("market")
             stop_close = r.get("stop_close")
             entry_levels = r.get("entry_levels") if isinstance(r.get("entry_levels"), list) and len(r.get("entry_levels")) >= 2 else None
+            if entry_levels is None:
+                # Already-saved Single-Truth records carry the AI levels only
+                # as record.entries; G5 consumes that saved shape as written.
+                from capitalguard.application.services.historical_single_truth import entry_levels_from_entries
+                _saved = entry_levels_from_entries((st_record or {}).get("entries"))
+                entry_levels = _saved if len(_saved) >= 2 else None
+            entry_weights_conflicting = bool(
+                r.get("entry_weights_conflicting")
+                or ((st_record or {}).get("structured_review") or {}).get("entry_weights_conflicting"))
             entry_high = r.get("entry_high")  # CG-A13: the stated zone bound is part of the plan as written
         if stop_close is None and st_projection is None:
             # Image receipt: owner 63130801 — the system never guesses or injects a stop the vision reader did not
@@ -308,6 +318,7 @@ class HistoricalSignalMaterializationService:
                        if draft.draft_kind == CORRECTION_KIND else {}),
                     **({"stop_close": stop_close} if stop_close else {}),
                     **({"entry_levels": entry_levels} if entry_levels else {}),
+                    **({"entry_weights_conflicting": True} if entry_weights_conflicting else {}),
                     **({"entry_high": str(entry_high)} if entry_high not in (None, "") else {}),
                     **({"relative_target_basis": relative_basis} if relative_basis is not None else {}),
                 },

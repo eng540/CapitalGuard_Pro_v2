@@ -476,3 +476,174 @@ def test_route_absent_shares_enter_only_via_documented_human_correction():
     assert [t["share_source"] for t in review["data_contract"]["shares"]["targets"]] == [
         "USER_CORRECTED", "USER_CORRECTED"]
     assert [t["share_pct"] for t in review["data_contract"]["shares"]["targets"]] == ["50", "50"]
+
+
+# --- reviewer blockers on 9f77fd64: AI levels reach G5/G6; weight conflict reaches measurement ---
+
+_LEVELS_TEXT = ("BTCUSDT LONG Futures\nEntry 1 - 45523 (40%)\nEntry 2 - 44800 (35%)\n"
+                "Entry 3 - 44500 (25%)\nStop Loss: 44200\nTP1: 46400 (50%)\nTP2: 47300 (50%)")
+_LEVELS_CANDLES = [(45523, 45600, 45400, 45500), (45500, 45550, 44750, 44900),
+                   (44900, 45000, 44450, 44600), (44600, 46500, 44550, 46450),
+                   (46450, 47400, 46400, 47350)]
+_AI_LEVELS = [{"price": "45523", "weight_pct": "40"}, {"price": "44800", "weight_pct": "35"},
+              {"price": "44500", "weight_pct": "25"}]
+
+
+def _run_record_path(db_session, text, record, candles):
+    batch, receipt, revision, _projection = _auto_batch(db_session, raw_text=text, source_time=T)
+    receipt.metadata_json = {**(receipt.metadata_json or {}), "intake_mode": "DIRECT_AUTO",
+                             "ai_routing": record}
+    db_session.flush()
+    projection = HistoricalSemanticMaterializationService().materialize_revision(
+        db_session, revision_id=revision.id)
+    result = HistoricalForwardingService().auto_progress_canonical_batch(
+        db_session, batch_id=batch.id, replay_end=T + timedelta(minutes=30),
+        limit=100, provider=FakeProvider(candles))
+    return projection, result
+
+
+def test_ai_reader_reply_three_levels_weights_saved_through_g5_g6(db_session):
+    # Starts at the AI reader reply itself: three levels + weights must
+    # survive routing, the saved record, G5 provenance and G6 measurement.
+    import asyncio
+    from unittest.mock import AsyncMock
+    from capitalguard.application.services.historical_ai_routing import NO_LOCAL, route_text_ai_first_verified
+    from capitalguard.application.services.historical_ai_shadow import gate_ai_decision, live_record
+    reply = {"status": "success", "data": {
+        "asset": "BTCUSDT", "side": "LONG", "entry": "45523", "stop_loss": "44200",
+        "market": "FUTURES", "entry_kind": "LADDER", "entry_levels": _AI_LEVELS,
+        "targets": [{"price": "46400", "close_percent": 50},
+                    {"price": "47300", "close_percent": 50}]}}
+    decision, unread = asyncio.run(route_text_ai_first_verified(
+        NO_LOCAL, _LEVELS_TEXT, AsyncMock(return_value=reply)))
+    assert decision.outcome == "AI_PARSED" and unread == []
+    assert [(str(lv["price"]), str(lv["weight_pct"])) for lv in decision.data["entry_levels"]] == [
+        ("45523", "40"), ("44800", "35"), ("44500", "25")]
+    decision, contract = gate_ai_decision(decision, _LEVELS_TEXT, NO_LOCAL)
+    record = live_record(decision, _LEVELS_TEXT, NO_LOCAL, None, contract)
+    assert record["final_reading"]["entry_levels"] == _AI_LEVELS  # saved, not dropped
+    projection, result = _run_record_path(db_session, _LEVELS_TEXT, record, _candles(_LEVELS_CANDLES))
+    assert projection["status"] == "SUCCESS", projection
+    assert projection["canonical"]["entry_levels"] == _AI_LEVELS
+    item = result["items"][0]
+    assert item["status"] == "REPLAYED", item
+    from capitalguard.infrastructure.db.models import HistoricalSignalMaterialization
+    bridge = db_session.execute(select(HistoricalSignalMaterialization)).scalars().one()
+    assert bridge.provenance_json["entry_levels"] == _AI_LEVELS  # G5 saved them
+    m = item["measurement"]
+    assert [leg["filled"] for leg in m["entry_levels"]] == [True, True, True]  # G6 activations
+    assert [leg["weight_pct"] for leg in m["entry_levels"]] == ["40.00", "35.00", "25.00"]
+    assert m["funded_pct"] == "100.00" and m["pnl_pct"] is not None and m["r_multiple"] is not None
+    assert m["result_contract"]["denominator"] == 1
+
+
+def test_ai_service_reader_carries_entry_levels_to_response():
+    # The ai-service reader itself: model JSON -> normalized data -> API shape.
+    import json as _json
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ai_service"))
+    from services.llm_parser import _classify_llm_output
+    import main as ai_main
+    raw = _json.dumps({"asset": "BTCUSDT", "side": "LONG", "entry": 45523, "stop_loss": 44200,
+                       "market": "FUTURES", "entry_kind": "LADDER", "entry_levels": [
+                           {"price": 45523, "weight_pct": 40}, {"price": 44800, "weight_pct": 35},
+                           {"price": 44500, "weight_pct": None}],
+                       "targets": [{"price": 46400, "close_percent": 50},
+                                   {"price": 47300, "close_percent": 50}]})
+    verdict, data = _classify_llm_output(raw)
+    assert verdict == "ok"
+    assert [(str(lv["price"]), lv["weight_pct"]) for lv in data["entry_levels"]] == [
+        ("45523", 40.0), ("44800", 35.0), ("44500", None)]  # absent weight stays null
+    serialized = ai_main._serialize_data_for_response(data)
+    assert serialized["entry_levels"] == [
+        {"price": "45523", "weight_pct": "40.0"}, {"price": "44800", "weight_pct": "35.0"},
+        {"price": "44500", "weight_pct": None}]
+    assert ai_main.ParsedDataResponse(**serialized).entry_levels[2].weight_pct is None
+
+
+def test_single_truth_entries_reach_reading_and_g5_g6(db_session):
+    # Single-Truth reader reply: entries (price+pct) must land in
+    # reading.entry_levels, and an already-saved record carrying only
+    # record.entries must still be consumed by projection/G5/G6.
+    import asyncio
+    from capitalguard.application.services.historical_single_truth import (
+        entry_levels_from_entries, projection_from_record, route_text_single_truth)
+
+    async def call(text, feedback=None):
+        return {"message_kind": "SIGNAL", "entry_kind": "LADDER",
+                "asset": {"value": "BTCUSDT", "evidence": "BTCUSDT"},
+                "side": {"value": "LONG", "source": "STATED", "evidence": "LONG"},
+                "entries": [{"price": "45523", "pct": 40, "evidence": "Entry 1 - 45523 (40%)"},
+                            {"price": "44800", "pct": 35, "evidence": "Entry 2 - 44800 (35%)"},
+                            {"price": "44500", "pct": 25, "evidence": "Entry 3 - 44500 (25%)"}],
+                "stop_loss": {"value": "44200", "evidence": "Stop Loss: 44200"},
+                "targets": [{"price": "46400", "pct": 50, "evidence": "TP1: 46400 (50%)"},
+                            {"price": "47300", "pct": 50, "evidence": "TP2: 47300 (50%)"}],
+                "market": {"value": "FUTURES", "evidence": "Futures"},
+                "leverage": {"value": None, "evidence": ""}}
+    decision, record = asyncio.run(route_text_single_truth(_LEVELS_TEXT, call, max_reasks=0))
+    assert decision.outcome == "AI_PARSED", record
+    assert record["reading"]["entry_levels"] == _AI_LEVELS
+    assert decision.data["entry_levels"] == _AI_LEVELS
+    # Already-saved shape: reading without entry_levels, entries only.
+    saved = {**record, "reading": {k: v for k, v in record["reading"].items() if k != "entry_levels"}}
+    assert entry_levels_from_entries(saved["entries"]) == _AI_LEVELS
+    projection = projection_from_record(saved, {}, None)
+    assert projection["canonical"]["entry_levels"] == _AI_LEVELS
+    proj, result = _run_record_path(db_session, _LEVELS_TEXT, saved, _candles(_LEVELS_CANDLES))
+    assert proj["status"] == "SUCCESS", proj
+    item = result["items"][0]
+    assert item["status"] == "REPLAYED", item
+    from capitalguard.infrastructure.db.models import HistoricalSignalMaterialization
+    bridge = db_session.execute(select(HistoricalSignalMaterialization)).scalars().one()
+    assert bridge.provenance_json["entry_levels"] == _AI_LEVELS
+    m = item["measurement"]
+    assert [leg["filled"] for leg in m["entry_levels"]] == [True, True, True]
+    assert m["pnl_pct"] is not None and m["result_contract"]["denominator"] == 1
+
+
+def test_entry_weight_conflict_activations_stay_official_money_blocked(db_session):
+    # AI weights (50/30/20) conflict with the written weights (40/35/25):
+    # structured_review detects it, the flag travels record -> G5 -> G6
+    # events -> measurement; price activations stay, official PnL/R are
+    # blocked and the result is outside the denominator.
+    final = {"asset": "BTCUSDT", "side": "LONG", "entry": "45523", "stop_loss": "44200",
+             "market": "FUTURES", "entry_kind": "LADDER",
+             "entry_levels": [{"price": "45523", "weight_pct": "50"},
+                              {"price": "44800", "weight_pct": "30"},
+                              {"price": "44500", "weight_pct": "20"}],
+             "targets": [{"price": "46400", "close_percent": 50, "pct_observed": True},
+                         {"price": "47300", "close_percent": 50, "pct_observed": True}]}
+    review = source_review({"final_reading": final}, _LEVELS_TEXT)
+    assert review["entry_weights_conflicting"] is True
+    assert review["money_issues"] == [("ENTRY_WEIGHTS_INVALID", "entry")]
+    assert review["path_issues"] == []
+    record = {"mode": "AI_FIRST", "final_reading": final,
+              "raw_text_sha256": raw_text_sha256(_LEVELS_TEXT)}
+    out = authoritative_record(record, _LEVELS_TEXT)
+    assert out["reading"]["entry_weights_conflicting"] is True
+    assert out["reading"]["entry_levels"] == final["entry_levels"]  # AI values kept, never replaced
+    projection, result = _run_record_path(db_session, _LEVELS_TEXT, record, _candles(_LEVELS_CANDLES))
+    assert projection["status"] == "SUCCESS", projection
+    assert projection["canonical"]["entry_weights_conflicting"] is True
+    item = result["items"][0]
+    assert item["status"] == "REPLAYED", item
+    from capitalguard.infrastructure.db.models import (
+        HistoricalSignalEvent, HistoricalSignalMaterialization)
+    bridge = db_session.execute(select(HistoricalSignalMaterialization)).scalars().one()
+    assert bridge.provenance_json["entry_weights_conflicting"] is True
+    events = db_session.execute(select(HistoricalSignalEvent)).scalars().all()
+    assert [e.event_type for e in events if e.event_type.startswith("ENTRY")] == ["ENTRY2", "ENTRY3"]
+    assert any((e.event_data or {}).get("entry_weights_conflicting") for e in events)
+    m = item["measurement"]
+    assert [a["n"] for a in m["activations"]] == [1, 2, 3]  # price activations stay
+    assert [leg["filled"] for leg in m["entry_levels"]] == [True, True, True]
+    assert m["pnl_pct"] is None and m["r_multiple"] is None  # official money blocked
+    assert m["pnl_note"] == "ENTRY_WEIGHTS_INVALID"
+    assert m["entry_weights_axis"]["status"] == "CONFLICTING"
+    assert m["result_contract"]["denominator"] == 0  # outside the denominator
+    # Reputation (denominator consumer) sees the same flag via event data.
+    from capitalguard.application.services.historical_reputation_service import HistoricalReputationService
+    signal = db_session.execute(select(HistoricalSignal)).scalars().one()
+    assert HistoricalReputationService._pnl_percent(signal, events) is None

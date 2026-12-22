@@ -21,6 +21,7 @@ import httpx
 from services.parsing_utils import (
     parse_decimal_token, 
     normalize_targets,
+    normalize_entry_levels,
     _financial_consistency_check,
     _model_family,
     _headers_for_call,
@@ -68,7 +69,7 @@ if not all([LLM_API_KEY, LLM_API_URL, LLM_MODEL]):
 SYSTEM_PROMPT_VISION = os.getenv("LLM_SYSTEM_PROMPT_VISION") or """ You are an expert financial analyst. Your task is to extract structured data from an IMAGE of a trade signal.
 CRITICAL VALIDATION RULES:
 1. Asset/Side/Entry/SL/Targets: You must find all five fields. If any are missing, respond with {"error": "Missing required fields."}.
-1b. Entry range: if the image states the entry as a range (for example "buy 0.0220-0.0230"), return the first price as "entry" and the second price as "entry_high" (a range is one order inside the range, entry_kind ZONE); otherwise omit "entry_high" or return null.
+1b. Entry range: if the image states the entry as a range (for example "buy 0.0220-0.0230"), return the first price as "entry" and the second price as "entry_high" (a range is one order inside the range, entry_kind ZONE); otherwise omit "entry_high" or return null. Separate entry orders (Entry 1 / Entry 2 / Entry 3) are entry_kind LADDER: return every level in written order as "entry_levels": [{"price": number, "weight_pct": number-or-null}, ...], weight_pct only when written for that level, null when not — never invent or complete weights.
 1c. Market: only if the image itself prints the market (the word SPOT, or FUTURES / PERP / PERPETUAL), return "market" as "SPOT" or "FUTURES". If the image does not print it, omit "market" or return null. Never infer it from the pair, the leverage or the exchange.
 1d. Meaning: "message_kind": SIGNAL (the image shows a trade plan to enter; an image that states entry, stop and targets is ALWAYS a SIGNAL, even when it also says the trade closed or shows a result), ANALYSIS (commentary with no trade plan), UPDATE (a status update of an earlier trade), CLOSED_REPORT (a finished-trade report with no usable plan), TEST, SHOWCASE. "entry_kind": MARKET (enter at the current price, no number needed), LIMIT, ZONE, LADDER. "event_kind": INITIAL (a full plan is always INITIAL), LIVE_UPDATE, TARGET_HIT, CLOSED.
 2. Leverage: If leverage is visibly stated, return it as a string field; if it is absent or unclear, return null and never infer it.
@@ -446,6 +447,12 @@ async def parse_with_vision(image_url: str, caption: str = "") -> Optional[Dict[
             try:
                 parsed_targets_raw = parsed_object.get("targets")
                 parsed_object["targets"] = normalize_targets(parsed_targets_raw, source_text="")
+                _levels = normalize_entry_levels(parsed_object.get("entry_levels") or parsed_object.get("entries") or parsed_object.get("entry_terms"))
+                if len(_levels) >= 2:
+                    parsed_object["entry_levels"] = _levels
+                else:
+                    parsed_object.pop("entry_levels", None)
+                parsed_object.pop("entries", None); parsed_object.pop("entry_terms", None)
                 entry_val = parse_decimal_token(str(parsed_object["entry"]))
                 sl_val = parse_decimal_token(str(parsed_object["stop_loss"]))
                 if entry_val is None or sl_val is None:

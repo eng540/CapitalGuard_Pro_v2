@@ -110,6 +110,14 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
     # Entry levels (N, no limit): supplied on Levels, or carried on event data by the replay
     # engine. A weight may be None (unknown): the path still runs per level, money unresolved.
     _entry_levels = levels.entry_levels
+    # Structured-review weight conflict travels on the activation events
+    # (saved by G5, carried by G6): activations stay, official money blocks.
+    _weights_conflicting = bool(levels.entry_weights_conflicting) or any(
+        isinstance((_e.get("data") or _e.get("event_data")) if isinstance(_e, dict)
+                   else getattr(_e, "event_data", None), dict)
+        and ((_e.get("data") or _e.get("event_data")) if isinstance(_e, dict)
+             else getattr(_e, "event_data", None)).get("entry_weights_conflicting")
+        for _e in events)
     if not _entry_levels:
         for _e in events:
             _data = _e.get("data") or _e.get("event_data") if isinstance(_e, dict) else getattr(_e, "event_data", None)
@@ -256,7 +264,7 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
         EntryLevel(i + 1, price, (w * 100 if w is not None else None),
                    ShareSource.STATED if w is not None else ShareSource.UNKNOWN)
         for i, (price, w) in enumerate(_entry_levels)]) if _entry_levels else None
-    if levels.entry_weights_conflicting and entry_axis is not None:
+    if _weights_conflicting and entry_axis is not None:
         entry_axis = {**entry_axis, "status": "CONFLICTING", "money_blocked": True, "return_unresolved": True}
     entry_money_ok = entry_axis is None or not entry_axis["money_blocked"]
     if invalid_price_seen or entry_price is None or entry_price <= 0:

@@ -42,6 +42,11 @@ class TargetResponse(BaseModel):
     price: Optional[str] = None  # explicitly absent target price: never an invented zero, position kept
     close_percent: float = 0.0
 
+class EntryLevelResponse(BaseModel):
+    """One AI-carried entry level as written; weight_pct null = not stated, never completed locally."""
+    price: str
+    weight_pct: Optional[str] = None
+
 class ParsedDataResponse(BaseModel):
     """
     البيانات المهيكلة التي يتم إرجاعها عند نجاح التحليل.
@@ -51,6 +56,7 @@ class ParsedDataResponse(BaseModel):
     entry: Optional[str] = None   # null only for a market entry (entry_kind MARKET): the bot fills the post-time candle price
     stop_loss: Optional[str] = None  # genuine direct historical reading may explicitly lack a stop
     entry_high: Optional[str] = None
+    entry_levels: Optional[List[EntryLevelResponse]] = None  # LADDER levels as the AI reading carries them
     targets: List[TargetResponse]
     leverage: Optional[str] = None
     market: Optional[str] = None

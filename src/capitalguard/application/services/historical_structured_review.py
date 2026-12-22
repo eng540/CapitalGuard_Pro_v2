@@ -390,7 +390,9 @@ def _reading_entry_levels(record: dict, reading: dict) -> list:
                  or record.get("reading_source") == "user_corrected")
     raw = reading.get("entry_levels")
     if not isinstance(raw, list) or not raw:
-        terms = reading.get("entry_terms")
+        # Single-Truth saved shape: record.entries / reading.entries carry the
+        # AI levels with pct weights; consuming them is not local completion.
+        terms = reading.get("entry_terms") or reading.get("entries") or record.get("entries")
         raw = terms if isinstance(terms, list) and terms and all(
             isinstance(t, dict) and t.get("price_to") in (None, "") for t in terms) else None
     levels = []
@@ -399,7 +401,7 @@ def _reading_entry_levels(record: dict, reading: dict) -> list:
             if not isinstance(leg, dict):
                 continue
             price = _dec_or_none(leg.get("price"))
-            weight = _dec_or_none(leg.get("weight_pct", leg.get("weight")))
+            weight = _dec_or_none(leg.get("weight_pct", leg.get("weight", leg.get("pct"))))
             source = (ShareSource.USER_CORRECTED
                       if corrected or leg.get("weight_source") == "USER_CORRECTED"
                       else ShareSource.STATED if weight is not None else ShareSource.UNKNOWN)
@@ -565,6 +567,9 @@ def source_review(record: dict, raw_text: str) -> dict:
             "share_evidence_unread": share_evidence_unread,
             "entry_levels": weighted_levels,
             "entry_levels_all": contract_levels,
+            # Evidence-vs-reading weight conflict: travels with the saved
+            # levels so measurement blocks official PnL/R (activations stay).
+            "entry_weights_conflicting": bool(weight_conflict_ns),
             "stop_close_frames": sorted(frames), "stop_close_predicate": predicate,
             "target_share_each": target_share_each,
             "explicit_target_shares_matched": bool(

@@ -82,6 +82,23 @@ def entry_note(reading: S.Reading) -> Optional[str]:
     return None
 
 
+def entry_levels_from_entries(entries: Any) -> list:
+    """Saved Single-Truth `entries` -> the reading.entry_levels shape G5 reads:
+    every priced level in written order with its stated weight (pct) or None.
+    A zone range (price_to) or a single entry is not a ladder; nothing is
+    completed locally — an absent weight stays None."""
+    if not isinstance(entries, list) or len(entries) < 2:
+        return []
+    out = []
+    for e in entries:
+        if not isinstance(e, dict) or e.get("price") in (None, "") or e.get("price_to") not in (None, ""):
+            return []
+        weight = e.get("weight_pct", e.get("weight", e.get("pct")))
+        out.append({"price": _plain_num(e.get("price")),
+                    "weight_pct": _plain_num(weight) if weight not in (None, "") else None})
+    return out
+
+
 def _data(reading: S.Reading) -> dict[str, Any]:
     first = reading.entries[0]["price"] if reading.entries else None
     # A target without a price keeps its position with price None; dropping
@@ -93,6 +110,10 @@ def _data(reading: S.Reading) -> dict[str, Any]:
         data["market"] = reading.market
     if reading.leverage:
         data["leverage"] = reading.leverage
+    _levels = entry_levels_from_entries(
+        [{"price": e.get("price"), "price_to": e.get("price_to"), "pct": e.get("pct")} for e in reading.entries])
+    if _levels:
+        data["entry_levels"] = _levels
     note = entry_note(reading)
     if note:
         data["entry_note"] = note
@@ -118,6 +139,7 @@ def _reading_json(r: Optional[S.Reading]) -> Optional[dict]:
             "targets": [_plain_num(t["price"]) for t in d.get("targets", [])],
             "target_levels": [{"price": _plain_num(t["price"]), "price_to": _plain_num(t.get("price_to")), "pct": _plain_num(t.get("pct"))} for t in r.targets], "market": d.get("market"),
             "entry_high": (_plain_num(r.entries[0]["price_to"]) if r.entries and r.entries[0].get("price_to") is not None else None),
+            **({"entry_levels": d["entry_levels"]} if d.get("entry_levels") else {}),
             "leverage": d.get("leverage"), "stop_close": r.stop_close}
 
 
@@ -325,8 +347,11 @@ def projection_from_record(record: dict, base: dict, default_market: Optional[st
                  "stop_loss": r.get("stop_loss"), "targets": list(r.get("targets") or []), "leverage": r.get("leverage")}
     if r.get("entry_high"):
         canonical["entry_high"] = r["entry_high"]
-    if r.get("entry_levels"):
-        canonical["entry_levels"] = r["entry_levels"]
+    _levels = r.get("entry_levels") or entry_levels_from_entries(record.get("entries"))
+    if _levels:
+        canonical["entry_levels"] = _levels
+    if r.get("entry_weights_conflicting") or (record.get("structured_review") or {}).get("entry_weights_conflicting"):
+        canonical["entry_weights_conflicting"] = True
     if r.get("stop_close"):
         canonical["stop_close"] = r["stop_close"]
     missing = [k for k in _REQUIRED if not canonical.get(k)]

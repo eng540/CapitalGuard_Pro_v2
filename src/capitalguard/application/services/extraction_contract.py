@@ -205,6 +205,25 @@ def build_contract(
         side_basis = "plan_geometry"
     fields["side"] = _field(data.get("side"), side_span, method, "side" in conf, basis=side_basis)
     fields["targets"] = targets
+    # AI-carried entry levels verify against the text like every other price:
+    # a level the post does not state is INFERRED and named by the gate.
+    entry_levels = []
+    for lv in data.get("entry_levels") or data.get("entries") or []:
+        price = lv.get("price") if isinstance(lv, dict) else lv
+        weight = lv.get("weight_pct", lv.get("weight", lv.get("pct"))) if isinstance(lv, dict) else None
+        if _dec(price) is not None and _dec(price) == _dec(data.get("entry")) and entry_span:
+            lv_span = entry_span  # level 1 is the scalar entry itself
+        else:
+            lv_span, _ = _find_number(text, price, used, "entry")
+        weight_observed = bool(_dec(weight) is not None and re.search(
+            rf"(?<![\w.]){re.escape(format(_dec(weight).normalize(), 'f'))}\s*%", text))
+        entry_levels.append({
+            "price": _field(price, lv_span, method, "entry_levels" in conf),
+            "weight_pct": _field(weight, None, method, "entry_levels" in conf,
+                                 derived=not weight_observed, observed=weight_observed),
+        })
+    if entry_levels:
+        fields["entry_levels"] = entry_levels
     lev = data.get("leverage")
     if lev:
         m = re.search(r"\d+", str(lev))
@@ -227,9 +246,9 @@ def build_contract(
 def _names(fields: dict, status: str) -> list:
     out = []
     for k, v in fields.items():
-        if k == "targets":
+        if k in ("targets", "entry_levels"):
             for i, t in enumerate(v, 1):
-                out.extend(f"targets[{i}].{n}" for n, f in t.items() if f["status"] == status)
+                out.extend(f"{k}[{i}].{n}" for n, f in t.items() if f["status"] == status)
         elif v["status"] == status:
             out.append(k)
     return out
@@ -258,6 +277,9 @@ def validate_contract(contract: Any) -> list:
     for i, t in enumerate(fields.get("targets") or [], 1):
         check(f"targets[{i}].price", t.get("price"))
         check(f"targets[{i}].close_percent", t.get("close_percent"))
+    for i, t in enumerate(fields.get("entry_levels") or [], 1):
+        check(f"entry_levels[{i}].price", t.get("price"))
+        check(f"entry_levels[{i}].weight_pct", t.get("weight_pct"))
     return problems
 
 
@@ -276,4 +298,8 @@ def unverified_price_fields(contract: dict) -> list:
         f = (t or {}).get("price") or {}
         if f.get("value") is not None and f.get("status") != EXTRACTED:
             out.append(f"targets[{i}]")
+    for i, t in enumerate(fields.get("entry_levels") or [], 1):
+        f = (t or {}).get("price") or {}
+        if f.get("value") is not None and f.get("status") != EXTRACTED:
+            out.append(f"entry_levels[{i}]")
     return out

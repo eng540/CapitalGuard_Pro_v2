@@ -206,6 +206,40 @@ def _hydrate(raw: Any, *, retain_missing_stop: bool = False) -> Optional[dict[st
     high = _dec(raw.get("entry_high")) if raw.get("entry_high") not in (None, "") else None
     if high is not None and high > 0 and high != entry:
         out["entry_high"] = high  # second entry of the same post = entry range (owner 50771990, option 1)
+    # The AI reading's own entry levels travel as written (price + stated
+    # weight or None): saved into the record and consumed by G5/G6. Local
+    # code never completes a level or weight from the raw text (19:52); a
+    # malformed stated level voids the list so the plan blocks by name
+    # downstream instead of simulating a silently shortened ladder.
+    _raw_levels = raw.get("entry_levels") or raw.get("entries") or raw.get("entry_terms")
+    if isinstance(_raw_levels, list) and _raw_levels:
+        _levels = []
+        for _item in _raw_levels:
+            if isinstance(_item, dict):
+                if _item.get("price_to") not in (None, ""):
+                    _levels = []
+                    break
+                _price = _dec(_item.get("price"))
+                _weight_raw = _item.get("weight_pct", _item.get("weight", _item.get("pct")))
+            else:
+                _price, _weight_raw = _dec(_item), None
+            if _price is None:
+                _levels = []
+                break
+            if _weight_raw in (None, ""):
+                _weight = None
+            else:
+                try:
+                    _weight = Decimal(str(_weight_raw).replace(",", "").strip().rstrip("%"))
+                except (InvalidOperation, ValueError):
+                    _levels = []
+                    break
+                if not _weight.is_finite():
+                    _levels = []
+                    break
+            _levels.append({"price": _price, "weight_pct": _weight})
+        if len(_levels) >= 2:
+            out["entry_levels"] = _levels
     from capitalguard.application.services.stop_close_evidence import normalize_stop_close
     close_tf = normalize_stop_close(raw.get("stop_close"))
     if close_tf:

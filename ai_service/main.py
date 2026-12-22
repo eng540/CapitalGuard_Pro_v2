@@ -137,6 +137,11 @@ def _serialize_data_for_response(data: Dict[str, Any]) -> Dict[str, Any]:
         "entry": str(entry) if entry is not None else None,
         "stop_loss": str(stop_loss) if stop_loss is not None else None,
         "entry_high": str(data.get("entry_high")) if data.get("entry_high") is not None else None,
+        "entry_levels": [
+            {"price": str(lv.get("price")),
+             "weight_pct": str(lv.get("weight_pct")) if lv.get("weight_pct") is not None else None}
+            for lv in (data.get("entry_levels") or []) if isinstance(lv, dict) and lv.get("price") is not None
+        ] or None,
         "targets": [
             {
                 "price": str(t.get("price")) if t.get("price") is not None else None,  # absent price stays absent, never "0"

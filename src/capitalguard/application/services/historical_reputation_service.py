@@ -77,7 +77,8 @@ class HistoricalReputationService:
                    tuple(Decimal(str(t["price"])) for t in targets),
                    tuple(shares) if any(v is not None for v in shares) else None,
                    shares_conflicting=any(t.get("share_source") == "CONFLICTING" for t in targets)),
-            [{"type": e.event_type, "timestamp": e.event_timestamp, "price": e.price} for e in events])
+            [{"type": e.event_type, "timestamp": e.event_timestamp, "price": e.price,
+              "event_data": getattr(e, "event_data", None)} for e in events])
         contract = result.get("result_contract") or {}
         if contract.get("denominator") != 1 or result.get("pnl_pct") is None:
             return None

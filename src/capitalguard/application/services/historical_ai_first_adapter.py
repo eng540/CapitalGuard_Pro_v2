@@ -256,7 +256,7 @@ def _plain(value: Any) -> Optional[str]:
 PROVISIONAL_OK = frozenset({"UNREAD", "NOT_IN_TEXT", "GATE_REMOVED", "UNRESOLVED", "NO_CONTRACT", "AI_LOCAL_CONFLICT"})
 
 
-_PRICE_FIELDS = frozenset({"entry", "entry_high", "stop_loss", "targets", "reading"})
+_PRICE_FIELDS = frozenset({"entry", "entry_high", "entry_levels", "stop_loss", "targets", "reading"})
 
 
 def _provisional_ok(code: str, field: str) -> bool:
@@ -333,6 +333,7 @@ def adapt(record: Any, raw_text: Optional[str], leverage: Optional[str] = None, 
             "market": stated_market(raw_text),
             "entry_high": _plain(reading.get("entry_high")) if reading.get("entry_high") not in (None, "") else None,
             **({"entry_levels": _entry_levels} if _entry_levels else {}),
+            **({"entry_weights_conflicting": True} if review.get("entry_weights_conflicting") else {}),
             "leverage": leverage,
             **_verified_stop_close(reading, raw_text),
         },
@@ -407,6 +408,7 @@ def authoritative_record(record: dict, raw_text: str) -> Optional[dict]:
                         "stop_loss": _plain(original.get("stop_loss")), "targets": prices, "target_levels": levels,
                         "market": market, "entry_high": _plain(original.get("entry_high")),
                         **({"entry_levels": entry_levels} if entry_levels else {}),
+                        **({"entry_weights_conflicting": True} if structure.get("entry_weights_conflicting") else {}),
                         "leverage": original.get("leverage"), "stop_close": original.get("stop_close")}}
 
 def review_reason_lines(record: Any, raw_text: Optional[str] = None) -> list:

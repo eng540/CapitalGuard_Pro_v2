@@ -35,6 +35,10 @@ def _carried(record: dict) -> set[Decimal]:
         v = _d(t.get("price") if isinstance(t, dict) else t)
         if v is not None:
             out.add(v)
+    for t in record.get("entry_levels") or record.get("entries") or []:
+        v = _d(t.get("price") if isinstance(t, dict) else t)
+        if v is not None:
+            out.add(v)
     return out
 
 

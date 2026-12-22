@@ -116,6 +116,37 @@ def normalize_targets(targets_raw: Any, source_text: str = "") -> List[Dict[str,
 
     return normalized
 
+def normalize_entry_levels(raw: Any) -> List[Dict[str, Any]]:
+    """AI-carried entry levels as written: [{price, weight_pct|None}] in written
+    order. A weight the reading omits stays None (never filled locally); a
+    malformed level voids the list so the plan blocks downstream instead of
+    simulating a silently shortened ladder."""
+    if not isinstance(raw, list) or not raw:
+        return []
+    out: List[Dict[str, Any]] = []
+    for item in raw:
+        if isinstance(item, dict):
+            if item.get("price_to") not in (None, ""):
+                return []  # a range bound is a zone, not a ladder level
+            price = parse_decimal_token(str(item.get("price"))) if item.get("price") not in (None, "") else None
+            weight_raw = item.get("weight_pct", item.get("weight", item.get("pct")))
+        else:
+            price = parse_decimal_token(str(item))
+            weight_raw = None
+        if price is None or price <= 0:
+            return []
+        if weight_raw in (None, ""):
+            weight = None
+        else:
+            try:
+                weight = float(str(weight_raw).replace(",", "").rstrip("%"))
+            except (TypeError, ValueError):
+                return []
+            if weight != weight or weight in (float("inf"), float("-inf")):
+                return []
+        out.append({"price": price, "weight_pct": weight})
+    return out
+
 # --- ✅ NEW: Robust Side Normalizer ---
 def normalize_side(side_raw: Any) -> Optional[str]:
     """Converts various side representations (Emojis, Synonyms) to LONG/SHORT."""
