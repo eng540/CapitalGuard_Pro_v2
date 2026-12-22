@@ -24,11 +24,18 @@ describe("Web healthcheck", () => {
     await once(server, "listening");
 
     try {
+      process.env.RAILWAY_GIT_COMMIT_SHA = "a".repeat(40);
       const { port } = server.address() as AddressInfo;
       const response = await fetch(`http://127.0.0.1:${port}/health`);
-      await expect(response.json()).resolves.toEqual({ status: "ok", service: "capitalguard-web" });
+      await expect(response.json()).resolves.toEqual({
+        status: "ok",
+        service: "capitalguard-web",
+        build_commit: "a".repeat(40),
+        build_commit_state: "declared",
+      });
       expect(response.status).toBe(200);
     } finally {
+      delete process.env.RAILWAY_GIT_COMMIT_SHA;
       server.close();
       await once(server, "close");
     }

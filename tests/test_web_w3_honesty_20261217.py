@@ -74,7 +74,9 @@ async def test_legacy_launch_uses_only_canonical_creator_and_keeps_armed_paper_p
         assert 'id="paper-breakout" hidden' in page.text and '/static/paper_breakout.js' in page.text
         assert not any(name in page.text for name in ('marketBandFields','leverageToggle','channelGrid','<form'))
         paper=await client.get('/static/paper_breakout.js')
-        assert paper.status_code==200 and 'native_spot_sequence_armed' in paper.text
+        # Armed state comes from the initData-authenticated channels route,
+        # never the public /ready summary (stage 4.3).
+        assert paper.status_code==200 and 'paper_breakout_armed' in paper.text and 'native_spot_sequence_armed' not in paper.text
         monkeypatch.setattr(settings,'TELEGRAM_WEB_APP_URL','https://core.invalid/a/not-an-origin')
         unsafe=await client.get('/new')
         assert 'href=' not in unsafe.text and 'paper_breakout.js' in unsafe.text

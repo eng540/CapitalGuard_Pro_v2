@@ -11,6 +11,8 @@ from time import monotonic
 
 from fastapi import APIRouter, HTTPException, Request
 
+from capitalguard.infrastructure.observability.build_identity import declared_build_identity
+
 
 router = APIRouter(prefix="/api/v1", tags=["v1"])
 STATUS_RATE_LIMIT_PER_MINUTE = 60
@@ -44,17 +46,20 @@ def enforce_public_status_rate_limit(request: Request) -> int:
 
 
 @router.get("/status")
-def status(request: Request) -> dict[str, str]:
+def status(request: Request) -> dict[str, str | None]:
     """Return a versioned readiness contract without financial data."""
     remaining = enforce_public_status_rate_limit(request)
     app = request.app
     if not app.state.ready or not app.state.ptb_app or not app.state.services:
-        raise HTTPException(status_code=503, detail="Service is not ready")
+        raise HTTPException(status_code=503, detail={
+            "status": "not_ready", "detail": "Service is not ready",
+            **declared_build_identity()})
     payload = {
         "api_version": "v1",
         "service": "capitalguard-core",
         "status": "ok",
         "commercial_mode": "noncommercial",
+        **declared_build_identity(),
     }
     request.state.status_rate_limit_remaining = remaining
     return payload

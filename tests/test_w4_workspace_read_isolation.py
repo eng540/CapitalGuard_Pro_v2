@@ -79,7 +79,7 @@ async def test_concurrent_role_reads_leave_actual_ready_route_responsive(monkeyp
     monkeypatch.setattr(main, "_alert_feed_blind", lambda *_args, **_kwargs: False)
     monkeypatch.setattr(main, "_stuck_receipt_count", lambda: 0)
     monkeypatch.setattr(main, "_plan_meter_lock_timeouts", lambda: 0)
-    monkeypatch.setenv("RAILWAY_GIT_COMMIT_SHA", "synthetic-readiness-build")
+    monkeypatch.setenv("RAILWAY_GIT_COMMIT_SHA", "d" * 40)
     app = FastAPI()
     app.include_router(webapp.router)
     app.get("/ready")(main.readiness_check)
@@ -125,7 +125,7 @@ async def test_concurrent_role_reads_leave_actual_ready_route_responsive(monkeyp
             with capsys.disabled():
                 print(f"Concurrent role requests=8; real /ready={probe.status_code}; elapsed_ms={latency_ms:.1f}; slow_db_released={keeps_running.is_set()}")
             assert probe.status_code == 200
-            assert probe.json()["build_commit"] == "synthetic-readiness-build"
+            assert probe.json()["build_commit"] == "d" * 40
             assert not keeps_running.is_set(), "/ready waited for the artificial database delay"
             assert sum(call.done() for call in calls) == 0
         finally:
@@ -166,7 +166,9 @@ async def test_registered_legacy_channels_reads_only_verified_analyst_off_loop(m
         assert unsigned.json()["ok"] is False
         assert checked == []
         allowed = await client.get(endpoint, params={"initData": "fixture-signed-envelope"})
-    assert allowed.json() == {"ok": True, "actor_telegram_id": 42, "channels": [{"id": -99, "title": "Test only", "is_active": True}]}
+    # paper_breakout_armed rides the initData-authenticated analyst response
+    # (stage 4.3), never the public /ready summary; no native-spot owner here.
+    assert allowed.json() == {"ok": True, "actor_telegram_id": 42, "paper_breakout_armed": False, "channels": [{"id": -99, "title": "Test only", "is_active": True}]}
     assert len(checked) == 1 and checked[0][0] == 42 and checked[0][1] != root_thread
 
 

@@ -662,7 +662,15 @@ def get_analyst_channels(initData: str, request: Request):
             if not user or not user.is_active or user.user_type != UserType.ANALYST:
                 return {"ok": False, "error": "Analyst role required"}
             channels = ChannelRepository(session).list_by_analyst(user.id, only_active=False)
-            return {"ok": True, "actor_telegram_id": user.telegram_user_id, "channels": [{"id": ch.telegram_channel_id, "title": ch.title, "is_active": ch.is_active} for ch in channels]}
+            # Internal armed state for the paper-breakout panel, disclosed
+            # only to the initData-authenticated analyst (stage 4.3: it was
+            # previously read from the public /ready checks).
+            services = getattr(request.app.state, "services", None) or {}
+            native_spot = services.get("native_spot_evidence_owner")
+            paper_breakout_armed = bool(
+                native_spot is not None and getattr(native_spot, "_on_verified_page", None)
+            )
+            return {"ok": True, "actor_telegram_id": user.telegram_user_id, "paper_breakout_armed": paper_breakout_armed, "channels": [{"id": ch.telegram_channel_id, "title": ch.title, "is_active": ch.is_active} for ch in channels]}
     except Exception as e:
         log.error("Analyst Channels Error (%s)", type(e).__name__)
         return {"ok": False, "error": "Unable to load this data now"}

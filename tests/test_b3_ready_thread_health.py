@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 pytest.importorskip("fastapi.testclient", reason="FastAPI test client")
 from fastapi.testclient import TestClient
 
+from capitalguard.interfaces.api import main as api_main
 from capitalguard.interfaces.api.main import app
 
 
@@ -31,7 +32,7 @@ def ready_state(monkeypatch):
 def test_ready_200_when_thread_alive(ready_state):
     r = TestClient(app).get("/ready")
     assert r.status_code == 200
-    checks = r.json()["checks"]
+    checks = api_main._readiness_detail()[1]["checks"]
     assert checks["alert_service_thread"] is True
     assert checks["alert_last_tick_age_seconds"] == 2.5
 
@@ -41,7 +42,7 @@ def test_ready_503_with_reason_when_thread_dead(ready_state):
     client = TestClient(app)
     r = client.get("/ready")
     assert r.status_code == 503
-    checks = r.json()["detail"]["checks"]
+    checks = api_main._readiness_detail()[1]["checks"]
     assert checks["alert_service_thread"] is False
     # /health is the Railway healthcheck and must NOT flap on thread state
     h = client.get("/health")
@@ -52,7 +53,7 @@ def test_ready_503_when_alert_service_missing(ready_state):
     app.state.services = {}
     r = TestClient(app).get("/ready")
     assert r.status_code == 503
-    assert r.json()["detail"]["checks"]["alert_service_thread"] is False
+    assert api_main._readiness_detail()[1]["checks"]["alert_service_thread"] is False
 
 
 def test_alert_service_health_surface():
@@ -74,7 +75,7 @@ def test_ready_503_when_feed_blind_after_grace(ready_state, monkeypatch):
     main_mod._BLIND_FIRST_SEEN[0] = main_mod.time.monotonic() - 120  # blind condition already held past the debounce
     r = TestClient(app).get("/ready")
     assert r.status_code == 503
-    assert r.json()["detail"]["checks"]["alert_feed_blind"] is True
+    assert api_main._readiness_detail()[1]["checks"]["alert_feed_blind"] is True
 
 
 def test_ready_green_during_startup_grace_or_without_triggers(ready_state, monkeypatch):

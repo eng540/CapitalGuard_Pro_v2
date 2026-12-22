@@ -12,10 +12,12 @@ if (tg?.initData && section) {
     let busy = false;
     let complete = false;
     async function coreArmed() {
+        // Armed state is internal: it is read from the initData-authenticated
+        // channels route, never from the public /ready summary.
         try {
-            const response = await fetch('/ready', {cache:'no-store'});
+            const response = await fetch(`/api/webapp/channels?initData=${encodeURIComponent(tg.initData)}`, {cache:'no-store'});
             const state = response.ok ? await response.json() : null;
-            return state?.status === 'ok' && state?.checks?.native_spot_sequence_armed === true;
+            return state?.ok === true && state?.paper_breakout_armed === true;
         } catch { return false; }
     }
     void coreArmed().then(armed => { section.hidden = !armed; });

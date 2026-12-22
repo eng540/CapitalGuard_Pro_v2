@@ -62,10 +62,12 @@ async def test_image_provider_unavailable_is_exposed_as_503(monkeypatch):
 @pytest.mark.asyncio
 async def test_ai_observability_endpoints_are_public_and_non_provider_dependent(monkeypatch):
     monkeypatch.setattr(ai_main, "router_enabled", lambda: True)
+    monkeypatch.setenv("RAILWAY_GIT_COMMIT_SHA", "e" * 40)
+    identity = {"build_commit": "e" * 40, "build_commit_state": "declared"}
 
-    assert await ai_main.health_check() == {"status": "ok"}
-    assert await ai_main.liveness_check() == {"status": "ok", "service": "ai-parsing"}
-    assert await ai_main.readiness_check() == {"status": "ok", "router_enabled": True}
+    assert await ai_main.health_check() == {"status": "ok", **identity}
+    assert await ai_main.liveness_check() == {"status": "ok", "service": "ai-parsing", **identity}
+    assert await ai_main.readiness_check() == {"status": "ok", "router_enabled": True, **identity}
 
 
 @pytest.mark.asyncio
