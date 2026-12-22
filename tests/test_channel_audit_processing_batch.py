@@ -132,7 +132,10 @@ def test_busy_is_reported_as_busy_not_scope(monkeypatch):
     with pytest.raises(HTTPException) as caught:
         router.start_public(command, SimpleNamespace(headers={}), Response(), BackgroundTasks())
     assert caught.value.status_code == 429
-    assert caught.value.detail == "CHANNEL_AUDIT_BUSY"
+    # Stage 7: Arabic refusal naming the limit/wait; code preserved.
+    assert caught.value.detail["code"] == "CHANNEL_AUDIT_BUSY"
+    assert caught.value.detail["message_ar"]
+    assert caught.value.detail["reading_consumed"] is False
 
 
 @pytest.mark.asyncio

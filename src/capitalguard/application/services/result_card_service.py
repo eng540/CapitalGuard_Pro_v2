@@ -57,7 +57,8 @@ def measurement_card_model(measurement: Mapping[str, Any], *, shares: Optional[S
                            verdict: Optional[tuple] = None, stated_pct: Optional[str] = None,
                            caveats: Sequence[str] = (), series_label: Optional[str] = None,
                            data_line: Optional[str] = None, leverage: Any = None, header: Any = None,
-                           claim_comparison: Optional[dict] = None) -> dict:
+                           claim_comparison: Optional[dict] = None,
+                           stop_condition: Any = None, market_price: Optional[Mapping[str, Any]] = None) -> dict:
     """The one result-card model for a replayed/simulated trade, built on the A1 contract."""
     contract = measurement.get("result_contract") or {}
     availability = str(contract.get("availability") or "")
@@ -78,6 +79,8 @@ def measurement_card_model(measurement: Mapping[str, Any], *, shares: Optional[S
         share = None
         if shares and isinstance(n, int) and 1 <= n <= len(shares):
             share = shares[n - 1]
+        if share in (0, "0", "0.0", "0.00", 0.0):
+            share = None  # a zero is absence, never a displayed share (stage 6)
         targets.append({
             "n": n, "level": t.get("level"), "share_pct": share,
             "planned_pct": t.get("planned_pct"), "planned_r": t.get("planned_r"),
@@ -93,8 +96,65 @@ def measurement_card_model(measurement: Mapping[str, Any], *, shares: Optional[S
     if any(str(n).startswith("PLANNED_PRICE_FALLBACK") for n in contract.get("notes") or []):
         warnings.append("⚠️ بعض أسعار الأحداث غير مسجلة؛ استُخدم سعر الخطة وموسوم بأنه مخطط.")
 
+    # Stage 6: one Core model, four separated axes, general first. The
+    # equal-split scenario and the estimated first-level R travel as their
+    # own labelled blocks, outside the official result and denominator;
+    # the distribution axis states its basis (stated / partial / unknown)
+    # with remainder and unallocated declared, never normalized.
+    scenario = measurement.get("equal_split_scenario") or contract.get("equal_split_scenario")
+    estimated_r = measurement.get("estimated_first_level_r") or contract.get("estimated_first_level_r")
+    shares_axis = measurement.get("shares_axis") or {}
+    distribution_basis = (
+        shares_axis.get("basis") or contract.get("shares_basis")
+        or ("STATED" if contract.get("complete") is True
+            else "PARTIAL" if contract.get("unallocated_pct") not in (None, "0.00", "0.0")
+            else "UNKNOWN" if availability == "SHARES_UNKNOWN" else None))
+    hits = [t for t in targets if t["hit"]]
+    axes = {
+        "status": {"lifecycle": str(measurement.get("status") or ""),
+                   "availability": availability,
+                   "availability_ar": _AVAILABILITY_AR.get(availability, "لا نتيجة قابلة للقياس"),
+                   "close_reason_ar": _CLOSE_REASON_AR.get(str(contract.get("close_reason") or ""), None)},
+        "hits": {"targets_hit": len(hits), "targets_total": len(targets),
+                 "targets": targets},
+        "money": {"value": value, "r_value": r_block.get("value", measurement.get("r_multiple")),
+                  "r_partial": bool(r_block.get("partial", measurement.get("pnl_note") == "REALIZED_PART_ONLY")),
+                  "denominator": contract.get("denominator"),
+                  "costs_label_ar": (contract.get("costs") or {}).get("label_ar")
+                  or "قبل الرسوم والتمويل والانزلاق — لم تُحتسب"},
+        "distribution": {"basis": distribution_basis,
+                         "basis_ar": {"STATED": "حصص مذكورة في المصدر",
+                                      "PARTIAL": "حصص مذكورة جزئياً كما كُتبت، بلا إكمال",
+                                      "UNKNOWN": "توزيع الإغلاق غير مذكور في المصدر"}.get(
+                                          str(distribution_basis or ""), None),
+                         "residual_pct": contract.get("residual_pct", measurement.get("residual_pct")),
+                         "unallocated_pct": contract.get("unallocated_pct", measurement.get("unallocated_pct")),
+                         "equal_split_scenario": scenario},
+    }
+    summary_ar = _AVAILABILITY_AR.get(availability, "لا نتيجة قابلة للقياس")
+    if availability in {"MEASURED", "PARTIAL_REALIZED_ONLY"} and value is not None:
+        summary_ar = f"{_SIGN_AR.get(str(contract.get('sign') or 'NONE'), '')} {value}%".strip()
+    stop_condition_value = stop_condition or measurement.get("stop_close") or contract.get("stop_close")
+    _stop_condition_ar = None
+    if stop_condition_value:
+        from capitalguard.application.services.stop_close_evidence import normalize_stop_close
+        frame = normalize_stop_close(stop_condition_value)
+        _stop_condition_ar = {
+            "1h": "وقف الخسارة Stop Loss بشرط إغلاق شمعة ساعة",
+            "4h": "وقف الخسارة Stop Loss بشرط إغلاق شمعة 4 ساعات",
+            "1d": "وقف الخسارة Stop Loss بشرط إغلاق شمعة يوم",
+        }.get(frame or "", "وقف الخسارة Stop Loss بشرط إغلاق موثق في المصدر")
+
     return {
         "kind": "measurement",
+        "axes": axes,
+        "summary_ar": summary_ar,
+        "equal_split_scenario": scenario,
+        "estimated_r": estimated_r,
+        "distribution_basis": distribution_basis,
+        "stop_condition": stop_condition_value,
+        "stop_condition_ar": _stop_condition_ar,
+        "market_price": dict(market_price) if market_price else None,
         "lifecycle": str(measurement.get("status") or ""),
         "availability": availability,
         "availability_ar": _AVAILABILITY_AR.get(availability, "لا نتيجة قابلة للقياس"),
