@@ -84,13 +84,46 @@ def _dec(value: Any) -> Optional[Decimal]:
     return d if d.is_finite() and d > 0 else None
 
 
+_SIDE_ALIASES = {"LONG": "LONG", "BUY": "LONG", "شراء": "LONG",
+                 "SHORT": "SHORT", "SELL": "SHORT", "بيع": "SHORT"}
+
+
+def _side_verdict(value: Any) -> tuple[str, Optional[str]]:
+    """The one side contract, identical in ai-service _classify_llm_output
+    (separate deployable, same semantics): ("missing", None) for
+    absent/null/empty -- kept partial as direction_missing; ("ok",
+    LONG|SHORT) for one exact alias token; ("conflict", None) when exact
+    alias tokens state both directions -- kept partial as
+    direction_conflicting, never resolved or saved as missing;
+    ("malformed", None) for any present non-string ([], a list of sides)
+    or any non-alias token ("BUYER SELLER" contains BUY/SELL only as
+    substrings) -- rejected, never saved as missing. No value invented."""
+    if value is None:
+        return "missing", None
+    if not isinstance(value, str):
+        return "malformed", None
+    tokens = [t for t in re.split(r"[\s/_,;|+\-:]+", value.strip().upper()) if t]
+    if not tokens:
+        return "missing", None
+    if any(t not in _SIDE_ALIASES for t in tokens):
+        return "malformed", None
+    directions = {_SIDE_ALIASES[t] for t in tokens}
+    if len(directions) == 2:
+        return "conflict", None
+    if len(tokens) != 1:
+        return "malformed", None  # repeated same-direction tokens are not a stated side
+    return "ok", directions.pop()
+
+
 def _hydrate(raw: Any, *, retain_missing_stop: bool = False) -> Optional[dict[str, Any]]:
     if not isinstance(raw, dict):
         return None
     asset = raw.get("asset")
-    side = {"LONG": "LONG", "BUY": "LONG", "شراء": "LONG",
-            "SHORT": "SHORT", "SELL": "SHORT", "بيع": "SHORT"}.get(str(raw.get("side") or "").strip().upper(),
-                                                                   str(raw.get("side") or "").strip().upper())
+    _side_kind, _side_canonical = _side_verdict(raw.get("side"))
+    _side_flag = raw.get("side_conflict", False)
+    if _side_kind == "malformed" or not isinstance(_side_flag, bool) or (_side_kind == "ok" and _side_flag):
+        return None  # a malformed/contradictory side is rejected, never saved as missing
+    side = _side_canonical if _side_kind == "ok" else None
     entry, stop = _dec(raw.get("entry")), _dec(raw.get("stop_loss"))
     if (raw.get("entry") not in (None, "") and (entry is None or entry <= 0)) or (raw.get("stop_loss") not in (None, "") and (stop is None or stop <= 0)):
         return None  # an explicitly stated unusable number is not an absent field
@@ -120,17 +153,15 @@ def _hydrate(raw: Any, *, retain_missing_stop: bool = False) -> Optional[dict[st
     # recommendation, so the fields that ARE present are kept and the absent
     # ones stay null with a named partial_reason. Nothing is guessed. Only a
     # reading with no level at all and no asset/direction carries nothing.
-    partial_reasons = [r for r in (raw.get("partial_reasons") or []) if isinstance(r, str)]
-    side_conflict = bool(raw.get("side_conflict"))
-    if "side" in raw and raw.get("side") is not None and not isinstance(raw.get("side"), str):
-        return None  # a present non-string side (false/0) is malformed, not absent
-    if side not in {"LONG", "SHORT"} and str(raw.get("side") or "").strip() and not side_conflict:
-        return None  # a stated side that is neither LONG nor SHORT is unusable, not absent
-    if side not in {"LONG", "SHORT"}:
-        side = None
-        reason = "direction_conflicting" if side_conflict else "direction_missing"
-        if reason not in partial_reasons:
-            partial_reasons.append(reason)
+    # Direction reasons are re-derived from the side verdict, never carried
+    # stale or doubled: missing stays direction_missing, a stated conflict
+    # (or the serialized side-null + side_conflict form) is
+    # direction_conflicting, a stated direction carries neither.
+    partial_reasons = [r for r in (raw.get("partial_reasons") or [])
+                       if isinstance(r, str) and r not in ("direction_missing", "direction_conflicting")]
+    side_conflict = _side_kind == "conflict" or (_side_kind == "missing" and _side_flag)
+    if side is None:
+        partial_reasons.append("direction_conflicting" if side_conflict else "direction_missing")
     if not isinstance(asset, str) or not asset.strip():
         asset = None
         if "asset_missing" not in partial_reasons:

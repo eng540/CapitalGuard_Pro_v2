@@ -6,6 +6,7 @@
 import os
 import json
 import logging
+import re
 from typing import Optional, Dict, Any
 from services.parsing_utils import (
     normalize_targets, _financial_consistency_check,
@@ -173,11 +174,12 @@ def _normalize_llm_output(raw: str, *, direct_historical_text: bool = False) -> 
         data = json.loads(json_str, parse_float=_plain_decimal_str)
         if data.get("error"):
             return None
-        _raw_side = str(data.get("side") or "").upper()
-        _has_long = any(w in _raw_side for w in ("LONG", "BUY", "شراء"))
-        _has_short = any(w in _raw_side for w in ("SHORT", "SELL", "بيع"))
-        data["side_conflict"] = bool(_has_long and _has_short)
-        data["side"] = None if data["side_conflict"] else _canonical_side(data.get("side"))
+        _kind, _canonical = _side_verdict(data.get("side"))
+        _flag = data.get("side_conflict", False)
+        if _kind == "malformed" or not isinstance(_flag, bool) or (_kind == "ok" and _flag):
+            return None  # a malformed/contradictory side is rejected, never saved as missing
+        data["side_conflict"] = _kind == "conflict" or (_kind == "missing" and _flag)
+        data["side"] = _canonical if _kind == "ok" else None
         if not (isinstance(data.get("asset"), str) and data["asset"].strip()):
             data["asset"] = None
         _reasons = []
@@ -244,7 +246,44 @@ _SIDE_ALIASES = {"LONG": "LONG", "BUY": "LONG", "شراء": "LONG", "SHORT": "SH
 
 
 def _canonical_side(value):
-    return _SIDE_ALIASES.get(str(value).strip().upper()) if value is not None else None
+    return _SIDE_ALIASES.get(value.strip().upper()) if isinstance(value, str) else None
+
+
+def _side_verdict(value):
+    """The one side contract, identical in Core _hydrate (separate deployable,
+    same semantics): ("missing", None) for absent/null/empty -- kept partial
+    as direction_missing; ("ok", LONG|SHORT) for one exact alias token;
+    ("conflict", None) when exact alias tokens state both directions --
+    kept partial as direction_conflicting, never resolved or saved as
+    missing; ("malformed", None) for any present non-string ([], a list of
+    sides) or any non-alias token ("BUYER SELLER" contains BUY/SELL only as
+    substrings) -- rejected, never saved as missing. No value is invented."""
+    if value is None:
+        return "missing", None
+    if not isinstance(value, str):
+        return "malformed", None
+    tokens = [t for t in re.split(r"[\s/_,;|+\-:]+", value.strip().upper()) if t]
+    if not tokens:
+        return "missing", None
+    if any(t not in _SIDE_ALIASES for t in tokens):
+        return "malformed", None
+    directions = {_SIDE_ALIASES[t] for t in tokens}
+    if len(directions) == 2:
+        return "conflict", None
+    if len(tokens) != 1:
+        return "malformed", None  # repeated same-direction tokens are not a stated side
+    return "ok", directions.pop()
+
+
+def _side_contract_ok(data: Dict[str, Any]) -> bool:
+    """Side verdict plus the serialized-conflict flag: side_conflict must be
+    a real bool, may name a conflict only when no single direction is
+    stated, and never launders a malformed side."""
+    flag = data.get("side_conflict", False)
+    if not isinstance(flag, bool):
+        return False
+    kind, _ = _side_verdict(data.get("side"))
+    return kind != "malformed" and not (kind == "ok" and flag)
 
 
 _MARKET_ALIASES = {
@@ -266,13 +305,10 @@ def _schema_ok(data: Dict[str, Any]) -> bool:
         return False
     if _present(data.get("asset")) and not (isinstance(data["asset"], str) and data["asset"].strip()):
         return False
-    # A conflicting side (both LONG and SHORT stated) is a partial reading
-    # kept for review; a stated side that is neither is schema-breaking.
-    if _present(data.get("side")) and _canonical_side(data["side"]) is None:
-        _raw = str(data["side"]).upper()
-        if not (any(w in _raw for w in ("LONG", "BUY", "شراء"))
-                and any(w in _raw for w in ("SHORT", "SELL", "بيع"))):
-            return False
+    # A conflicting side (both directions stated as exact tokens) is a
+    # partial reading kept for review; a malformed side is schema-breaking.
+    if not _side_contract_ok(data):
+        return False
     if data.get("market") is not None and canonical_market(data["market"]) is None:
         return False
     for key in ("entry", "stop_loss"):
@@ -300,7 +336,10 @@ def _schema_ok(data: Dict[str, Any]) -> bool:
 
 
 def _all_null(data: Dict[str, Any]) -> bool:
-    return not any(_present(data.get(key)) for key in ("asset", "side", "entry", "stop_loss", "targets"))
+    # A malformed side is stated content that breaks the schema, not an
+    # all-null "no signal" verdict; a missing side (null/empty) is absent.
+    return (_side_verdict(data.get("side"))[0] == "missing"
+            and not any(_present(data.get(key)) for key in ("asset", "entry", "stop_loss", "targets")))
 
 
 def _classify_llm_output(raw: str, *, historical_study: bool = False, direct_historical_text: bool = False):

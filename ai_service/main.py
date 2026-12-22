@@ -34,6 +34,7 @@ from schemas import (
 from services.parsing_manager import ParsingManager
 from services.parsing_utils import redact_sensitive_url
 from services.provider_router import get_provider_router, router_enabled
+from services.llm_parser import _side_verdict
 # ❌ REMOVED DB IMPORTS
 
 # --- تهيئة التطبيق ---
@@ -111,23 +112,28 @@ def _serialize_data_for_response(data: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(targets, list) or any(not isinstance(t, dict) for t in targets):
         raise ValueError("targets must be a list of objects")
 
-    _side_raw = str(data.get("side") or "").strip().upper()
-    _side = {"LONG": "LONG", "BUY": "LONG", "شراء": "LONG", "SHORT": "SHORT", "SELL": "SHORT", "بيع": "SHORT"}.get(_side_raw)
+    # Same side contract as _classify_llm_output/_hydrate: a stated conflict
+    # serializes as direction_conflicting, a malformed side is a validation
+    # error -- neither is ever serialized as direction_missing.
+    _kind, _side = _side_verdict(data.get("side"))
+    _flag = data.get("side_conflict", False)
+    if _kind == "malformed" or not isinstance(_flag, bool) or (_kind == "ok" and _flag):
+        raise ValueError("side must be LONG/SHORT, a stated conflict, or absent")
+    _side_conflict = _kind == "conflict" or (_kind == "missing" and _flag)
     _asset = str(data.get("asset")).strip() if data.get("asset") not in (None, "", False) else None
-    _reasons = list(data.get("partial_reasons") or [])
+    _reasons = [r for r in (data.get("partial_reasons") or [])
+                if r not in ("direction_missing", "direction_conflicting")]
     if _asset is None and "asset_missing" not in _reasons:
         _reasons.append("asset_missing")
     if _side is None:
-        _r = "direction_conflicting" if data.get("side_conflict") else "direction_missing"
-        if _r not in _reasons:
-            _reasons.append(_r)
+        _reasons.append("direction_conflicting" if _side_conflict else "direction_missing")
     if any(isinstance(t, dict) and t.get("price") is None for t in targets) and "target_price_missing" not in _reasons:
         _reasons.append("target_price_missing")
     return {
         "asset": _asset,
         "side": _side,
         "partial_reasons": _reasons,
-        "side_conflict": bool(data.get("side_conflict")),
+        "side_conflict": _side_conflict,
         "entry": str(entry) if entry is not None else None,
         "stop_loss": str(stop_loss) if stop_loss is not None else None,
         "entry_high": str(data.get("entry_high")) if data.get("entry_high") is not None else None,
@@ -319,7 +325,7 @@ async def parse_trade_image(request: ImageParseRequest):
 
     except HTTPException:
         raise
-    except ValidationError:
+    except (ValidationError, ValueError):
         log.error("Validation error during image parsing")
         return ParseResponse(
             status="error",
