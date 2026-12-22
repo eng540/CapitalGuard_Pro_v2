@@ -106,14 +106,20 @@ docker run -d --name "$app" --network "$net" \
   -e JWT_SECRET=ci-fixture-jwt-secret-at-least-32-chars \
   -e API_KEY=ci-fixture-api-key \
   -e BILLING_ENABLED=false -e COPY_TRADING_ENABLED=false -e AUTO_TRADE_ENABLED=false -e TRADE_LIVE_ENABLED=false \
-  -e NATIVE_SPOT_SOURCE_PROBE_ENABLED=false -e RAILWAY_GIT_COMMIT_SHA="$head" "$tag" >/dev/null
+  -e NATIVE_SPOT_SOURCE_PROBE_ENABLED=false -e RAILWAY_GIT_COMMIT_SHA="$head" \
+  -e ALERT_DIAG_KEY=ci-boot-diagnostics-key-0123456789abcdef "$tag" >/dev/null
 check_eq single-network 1 "$(docker inspect "$app" --format '{{len .NetworkSettings.Networks}}')"
 probe() {
   docker exec "$app" python -c 'import sys,json,urllib.request
 out=[json.load(urllib.request.urlopen(f"http://127.0.0.1:8000/{p}", timeout=2)) for p in ("health","ready")]
 assert all(x["status"]=="ok" for x in out), out
-assert out[1]["build_commit"]==sys.argv[1] and out[1]["checks"]["alert_service_thread"], out[1]
-assert not any(k.startswith("native_spot_") for k in out[1]["checks"]), out[1]["checks"]
+# Public /ready is a summary only (stage 4.3): build identity, no checks.
+assert out[1]["build_commit"]==sys.argv[1] and "checks" not in out[1], out[1]
+# Full detail via the guarded internal path, loopback inside the CI container.
+req=urllib.request.Request("http://127.0.0.1:8000/internal/ready", headers={"Authorization":"Bearer ci-boot-diagnostics-key-0123456789abcdef"})
+detail=json.load(urllib.request.urlopen(req, timeout=2))
+assert detail["checks"]["alert_service_thread"], detail
+assert not any(k.startswith("native_spot_") for k in detail["checks"]), detail["checks"]
 ' "$head"
 }
 ready=""

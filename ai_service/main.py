@@ -9,6 +9,7 @@
 
 import logging
 import os
+import re
 import json
 from typing import Dict, Any, Optional, List # ✅ ADDED
 from decimal import Decimal # ✅ ADDED
@@ -53,22 +54,35 @@ async def startup_event():
 
 # --- نقاط النهاية (Endpoints) ---
 
+def _declared_build_identity() -> Dict[str, Any]:
+    # Same contract as Core build_identity (separate deployable, no shared
+    # package): validated 40-hex commit or a named missing/invalid state;
+    # the raw value is never echoed when invalid.
+    raw = os.environ.get("RAILWAY_GIT_COMMIT_SHA")
+    if raw is None or raw == "":
+        return {"build_commit": None, "build_commit_state": "missing"}
+    value = raw.strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{40}", value):
+        return {"build_commit": None, "build_commit_state": "invalid"}
+    return {"build_commit": value, "build_commit_state": "declared"}
+
+
 @app.get("/health", status_code=status.HTTP_200_OK)
 async def health_check():
     """نقطة نهاية للتحقق من صحة الخدمة."""
-    return {"status": "ok"}
+    return {"status": "ok", **_declared_build_identity()}
 
 
 @app.get("/live", status_code=status.HTTP_200_OK)
 async def liveness_check():
     """Liveness مستقل لا يفحص مزودًا خارجيًا ولا يسرّب إعدادات حساسة."""
-    return {"status": "ok", "service": "ai-parsing"}
+    return {"status": "ok", "service": "ai-parsing", **_declared_build_identity()}
 
 
 @app.get("/ready", status_code=status.HTTP_200_OK)
 async def readiness_check():
     """Readiness يصف جاهزية الراوتر المحلي دون ادعاء ضمان مزود خارجي."""
-    return {"status": "ok", "router_enabled": router_enabled()}
+    return {"status": "ok", "router_enabled": router_enabled(), **_declared_build_identity()}
 
 # --- ✅ NEW (v3.1): Helper function to serialize Decimals ---
 _VALUES_BASIS = frozenset({"STATED", "CHART"})

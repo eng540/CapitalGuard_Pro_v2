@@ -288,7 +288,7 @@ async def test_later_index_refresh_failure_invalidates_readiness_until_new_succe
         assert env.svc.active_trigger_count('Spot') == 1  # still last-known, not usable
         red = await readiness()
         assert red.status_code == 503
-        assert red.json()['detail']['checks']['alert_scalar_spot_degradation'] == 'COVERAGE_UNVERIFIABLE'
+        assert main._readiness_detail()[1]['checks']['alert_scalar_spot_degradation'] == 'COVERAGE_UNVERIFIABLE'
         assert env.svc.diagnostics()['index_coverage_current'] is False
         assert env.svc.scalar_spot_trigger_count() is None
         assert env.svc.scalar_spot_reconciliation_held_count() is None

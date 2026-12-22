@@ -16,13 +16,14 @@ from pathlib import Path
 import hmac
 import time
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
+from capitalguard.infrastructure.observability.build_identity import declared_build_identity
 import traceback
 import uuid
 from time import perf_counter
 from typing import List, Dict, Any, Optional, Tuple
 
 import redis
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from telegram import Update, BotCommand
@@ -283,13 +284,52 @@ def _metric_route_label(request: Request) -> str:
 
 @app.middleware("http")
 async def observe_http_request(request: Request, call_next):
-    """Record only method, route template, status, and duration for non-scrape requests."""
+    """Record only method, route template, status, and duration for non-scrape
+    requests, and apply default protective headers (stage 4.3).
+
+    Framing: Core HTML surfaces (/new, /preview/values, /dash, /portfolio)
+    are Telegram Mini App pages, so no X-Frame-Options DENY/SAMEORIGIN;
+    HTML without its own CSP gets frame-ancestors limited to self +
+    Telegram origins. Stricter route CSP/cache headers are never replaced.
+    """
     started = perf_counter()
     correlation_id = _request_correlation_id(request)
     request.state.correlation_id = correlation_id
     try:
         response = await call_next(request)
         response.headers["X-Request-ID"] = correlation_id
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault(
+            "Permissions-Policy",
+            "camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()",
+        )
+        forwarded_proto = request.headers.get("x-forwarded-proto", "")
+        if request.url.scheme == "https" or "https" in {
+            part.strip().lower() for part in forwarded_proto.split(",")
+        }:
+            response.headers.setdefault(
+                "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+            )
+        if response.headers.get("content-type", "").startswith("text/html"):
+            frame_ancestors = (
+                "frame-ancestors 'self' https://web.telegram.org https://*.telegram.org"
+            )
+            csp = response.headers.get("Content-Security-Policy")
+            if csp is None:
+                response.headers["Content-Security-Policy"] = frame_ancestors
+            elif "frame-ancestors" not in csp:
+                # Route CSP (e.g. /new) keeps its own directives; only the
+                # missing Telegram framing rule is appended. Stricter routes
+                # already declaring frame-ancestors 'none' are untouched.
+                response.headers["Content-Security-Policy"] = (
+                    csp.rstrip("; ") + "; " + frame_ancestors
+                )
+        if request.url.path in ("/ready", "/health", "/internal/ready"):
+            response.headers["Cache-Control"] = "no-store"
+        elif request.url.path.startswith("/static/"):
+            # Unhashed Core assets: short cache with revalidation, never immutable.
+            response.headers.setdefault("Cache-Control", "public, max-age=300, must-revalidate")
     except Exception:
         if request.url.path != "/metrics":
             labels = {"method": request.method, "route": _metric_route_label(request), "status": "500"}
@@ -658,15 +698,16 @@ def _plan_meter_lock_timeouts() -> int:
     return int(entitlement_service.METER_LOCK_TIMEOUTS)
 
 
-@app.get("/ready", status_code=200, tags=["System"])
-def readiness_check():
+def _readiness_detail() -> tuple[bool, dict]:
     """Dependency readiness with explicit degraded background-task reporting.
 
     B3 / F-11: also fails when the AlertService monitoring thread has died -
     it runs in a daemon thread inside this process, so a crash there used to
-    leave /ready green while price monitoring was silently down. /health is
+    leave readiness green while price monitoring was silently down. /health is
     intentionally unchanged (Railway healthcheck): a transient thread state
-    must not trigger a restart loop.
+    must not trigger a restart loop. Full detail is internal only (stage
+    4.3): the public /ready returns a summary, /internal/ready serves this
+    detail behind the diagnostics guard.
     """
     services = getattr(app.state, "services", None)
     runtime_status = getattr(app.state, "runtime_status", "unknown")
@@ -761,12 +802,33 @@ def readiness_check():
         checks['native_spot_sequence_armed'] = bool(getattr(native_spot, '_on_verified_page', None))
     # Build identity (unauthenticated-safe): the git commit Railway injected at build time, so the serving
     # build is provable from the outside instead of inferred from deploy states. None when not running on Railway.
-    build_commit = os.environ.get("RAILWAY_GIT_COMMIT_SHA")
-    if (not startup_complete or not telegram_ready or not services or degraded_tasks is None or degraded_tasks
-            or not alert_thread_alive or degraded_symbols or monitoring_blind or spot_red):
-        raise HTTPException(status_code=503, detail={"status": "not_ready", "runtime_status": runtime_status,
-                                                    "build_commit": build_commit, "checks": checks})
-    return {"status": "ok", "runtime_status": runtime_status, "build_commit": build_commit, "checks": checks}
+    # Validated fingerprint or a named missing/invalid state (4.4); the raw
+    # value is never echoed when invalid.
+    identity = declared_build_identity()
+    ready = not (not startup_complete or not telegram_ready or not services or degraded_tasks is None
+                 or degraded_tasks or not alert_thread_alive or degraded_symbols
+                 or monitoring_blind or spot_red)
+    detail = {"status": "ok" if ready else "not_ready", "runtime_status": runtime_status,
+              **identity, "checks": checks}
+    return ready, detail
+
+
+@app.get("/ready", status_code=200, tags=["System"])
+def readiness_check():
+    """Public readiness summary only: status + serving build identity.
+
+    Internal checks (feed state, counts, degradation reasons) are not
+    disclosed here; they live on /internal/ready behind the diagnostics
+    guard. detail.build_commit is preserved on 503 for the guarded-deploy
+    reader (rollback_redeploy.active_build_commit).
+    """
+    ready, detail = _readiness_detail()
+    summary = {"status": detail["status"],
+               "build_commit": detail["build_commit"],
+               "build_commit_state": detail["build_commit_state"]}
+    if not ready:
+        raise HTTPException(status_code=503, detail=summary)
+    return summary
 
 _SEEN_UPDATES: "OrderedDict[int, float]" = OrderedDict()
 _SEEN_MAX = 2000
@@ -835,7 +897,7 @@ async def telegram_webhook(
 
 @app.get("/")
 def root():
-    return {"message": f"🚀 CapitalGuard API v{app.version} is running"}
+    return {"message": f"🚀 CapitalGuard API v{app.version} is running", **declared_build_identity()}
 
 @app.get("/health", status_code=200, tags=["System"])
 def health_check():
@@ -843,8 +905,10 @@ def health_check():
     from fastapi import HTTPException
 
     if not app.state.ready or not app.state.ptb_app or not app.state.services:
-        raise HTTPException(status_code=503, detail="Service is not ready")
-    return {"status": "ok"}
+        raise HTTPException(status_code=503, detail={
+            "status": "not_ready", "detail": "Service is not ready",
+            **declared_build_identity()})
+    return {"status": "ok", **declared_build_identity()}
 
 # ✅ WEBAPP SUPPORT: Include WebApp router
 app.include_router(auth_router.router)
@@ -857,6 +921,17 @@ app.include_router(v1_router.router)
 app.include_router(metrics_router)
 from capitalguard.interfaces.api.routers import diagnostics as diagnostics_router  # noqa: E402
 app.include_router(diagnostics_router.router)
+
+
+@app.get("/internal/ready", tags=["internal"],
+         dependencies=[Depends(diagnostics_router.require_alert_diag_access)])
+def readiness_detail_internal():
+    """Full readiness detail for in-container diagnostics callers only
+    (loopback peer + ALERT_DIAG_KEY bearer, same guard as alert diagnostics)."""
+    ready, detail = _readiness_detail()
+    if not ready:
+        raise HTTPException(status_code=503, detail=detail)
+    return detail
 app.include_router(tradingview_router)
 
 @app.get("/dash")

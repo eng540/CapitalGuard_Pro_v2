@@ -50,6 +50,9 @@ def test_liveness_is_available_before_external_dependencies_start(client: TestCl
 def test_readiness_is_fail_closed_with_structured_dependency_state(client: TestClient, monkeypatch):
     # A previous ready request can have filled the cache; starting must still report unknown.
     monkeypatch.delenv("ALERT_SPOT_FEED_ENABLED", raising=False)
+    # Exact-payload test: pin the fingerprint env so no leaked/ambient
+    # RAILWAY_GIT_COMMIT_SHA can flip the "missing" expectation.
+    monkeypatch.delenv("RAILWAY_GIT_COMMIT_SHA", raising=False)
     monkeypatch.setattr(api_main, "_STUCK_CACHE", {
         "value": 0, "left": 2, "dup_events": 0, "shadow_stuck": 1,
         "at": None, "running": True,
@@ -63,10 +66,16 @@ def test_readiness_is_fail_closed_with_structured_dependency_state(client: TestC
     response = client.get("/ready")
 
     assert response.status_code == 503
+    # Public /ready is a summary only (stage 4.3/4.4); full detail is internal.
     assert response.json()["detail"] == {
+        "status": "not_ready", "build_commit": None,
+        "build_commit_state": "missing",
+    }
+    assert api_main._readiness_detail()[1] == {
         "status": "not_ready",
         "runtime_status": "starting",
         "build_commit": None,
+        "build_commit_state": "missing",
         "checks": {
             "startup_complete": False,
             "telegram": False,
@@ -92,7 +101,8 @@ def test_readiness_is_fail_closed_with_structured_dependency_state(client: TestC
     }
 
 
-def test_health_is_fail_closed_before_startup(client: TestClient):
+def test_health_is_fail_closed_before_startup(client: TestClient, monkeypatch):
+    monkeypatch.delenv("RAILWAY_GIT_COMMIT_SHA", raising=False)
     app.state.ready = False
     app.state.ptb_app = None
     app.state.services = None
@@ -100,7 +110,12 @@ def test_health_is_fail_closed_before_startup(client: TestClient):
     response = client.get("/health")
 
     assert response.status_code == 503
-    assert response.json()["detail"] == "Service is not ready"
+    assert response.json()["detail"] == {
+        "status": "not_ready",
+        "detail": "Service is not ready",
+        "build_commit": None,
+        "build_commit_state": "missing",
+    }
 
 
 def test_metrics_record_safe_route_templates_and_exclude_metrics_scrapes(client: TestClient):
@@ -117,17 +132,23 @@ def test_metrics_record_safe_route_templates_and_exclude_metrics_scrapes(client:
     assert 'route="/metrics"' not in metrics.text
 
 
-def test_v1_status_is_versioned_nonfinancial_and_fail_closed(client: TestClient):
+def test_v1_status_is_versioned_nonfinancial_and_fail_closed(client: TestClient, monkeypatch):
     from capitalguard.interfaces.api.routers.v1 import reset_status_rate_limiter
 
     reset_status_rate_limiter()
+    monkeypatch.delenv("RAILWAY_GIT_COMMIT_SHA", raising=False)
     app.state.ready = False
     app.state.ptb_app = None
     app.state.services = None
 
     not_ready = client.get("/api/v1/status")
     assert not_ready.status_code == 503
-    assert not_ready.json()["detail"] == "Service is not ready"
+    assert not_ready.json()["detail"] == {
+        "status": "not_ready",
+        "detail": "Service is not ready",
+        "build_commit": None,
+        "build_commit_state": "missing",
+    }
 
     app.state.ready = True
     app.state.ptb_app = object()
@@ -140,6 +161,8 @@ def test_v1_status_is_versioned_nonfinancial_and_fail_closed(client: TestClient)
         "service": "capitalguard-core",
         "status": "ok",
         "commercial_mode": "noncommercial",
+        "build_commit": None,
+        "build_commit_state": "missing",
     }
 
 
@@ -445,7 +468,7 @@ def test_ready_reports_plan_meter_lock_timeouts(client: TestClient, monkeypatch)
     app.state.ptb_app = None
     app.state.services = None
     app.state.degraded_tasks = set()
-    assert client.get("/ready").json()["detail"]["checks"]["plan_meter_lock_timeouts"] == 3
+    assert api_main._readiness_detail()[1]["checks"]["plan_meter_lock_timeouts"] == 3
 
 
 @pytest.mark.parametrize('remaining', [0, 1, 2])
@@ -468,7 +491,7 @@ def test_ready_scalar_spot_coverage_is_separate_from_native_recorder(client, mon
     response = client.get('/ready')
     degraded = bool(remaining or other_remaining)
     assert response.status_code == (503 if degraded else 200)
-    checks = (response.json()['detail'] if degraded else response.json())['checks']
+    checks = api_main._readiness_detail()[1]['checks']
     assert checks['alert_feed_blind'] is degraded
     assert checks['alert_scalar_spot_degradation'] == ('FEED_DISABLED_WITH_OPEN_RECOMMENDATIONS' if degraded else None)
     assert checks['alert_other_spot_triggers_without_feed'] == other_remaining
@@ -499,7 +522,7 @@ def test_ready_fails_closed_when_scalar_spot_coverage_is_unknown(client, monkeyp
         monkeypatch.setattr(app.state, attr, value, raising=False)
     response = client.get('/ready')
     assert response.status_code == 503
-    checks = response.json()['detail']['checks']
+    checks = api_main._readiness_detail()[1]['checks']
     assert checks['alert_feed_blind'] is True
     assert checks['alert_scalar_spot_degradation'] == 'COVERAGE_UNVERIFIABLE'
     assert checks['alert_scalar_spot_triggers_without_feed'] is None
@@ -522,7 +545,7 @@ def test_ready_stays_red_when_enabled_spot_has_cutover_holds(client, monkeypatch
         monkeypatch.setattr(app.state, attr, value, raising=False)
     response = client.get('/ready')
     assert response.status_code == 503
-    checks = response.json()['detail']['checks']
+    checks = api_main._readiness_detail()[1]['checks']
     assert checks['alert_scalar_spot_feed_enabled'] is True
     assert checks['alert_scalar_spot_triggers_without_feed'] == 0
     assert checks['alert_scalar_spot_reconciliation_held'] == scalar_held
@@ -545,7 +568,7 @@ def test_ready_missing_runtime_status_is_a_structured_503_not_a_500(client, monk
         monkeypatch.setattr(app.state, attr, value, raising=False)
     response = client.get('/ready')
     assert response.status_code == 503
-    detail = response.json()['detail']
+    detail = api_main._readiness_detail()[1]
     assert detail['runtime_status'] == 'unknown'
     assert detail['checks']['startup_complete'] is False
     assert detail['checks']['alert_service_thread'] is True

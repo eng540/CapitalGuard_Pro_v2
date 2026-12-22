@@ -102,8 +102,10 @@ PY
   restored=$(ps -d "cg_restore_$name" -Atc "$query")
   [[ "$expected" == "$restored" && "$restored" == 5000:* ]]
   restore_done=$(milliseconds)
-  printf '%s synthetic: rows=5000 dump_encrypt_ms=%d verified_recovery_ms=%d digest_match=yes rejected_no_key_tamper_overwrite=yes\n' \
-    "$name" "$((dump_done-then))" "$((restore_done-t_restore))"
+  # Receipt declares rows, content digest and the archive fingerprint value
+  # itself, so the proof can be re-checked instead of trusted (stage 4.2).
+  printf '%s synthetic: rows=5000 content_digest=%s ciphertext_sha256=%s dump_encrypt_ms=%d verified_recovery_ms=%d digest_match=yes rejected_no_key_tamper_overwrite=yes\n' \
+    "$name" "$restored" "$expected_sha" "$((dump_done-then))" "$((restore_done-t_restore))"
 done
 stage=missing-source-guard
 if bash "$repo/scripts/encrypted_pg_dump.sh" absent_service "$fp" "$root/failed.pgdump.gpg" > "$root/failed.log" 2>&1; then

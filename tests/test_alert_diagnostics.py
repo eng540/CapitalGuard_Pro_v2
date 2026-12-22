@@ -297,7 +297,8 @@ def test_public_ready_carries_no_alert_diagnostics():
     assert app.state is original_state
     assert response.status_code == 200, response.json()
     body = response.json()
-    assert 'alert_diagnostics' not in body['checks'] and 'index_generation' not in json.dumps(body)
+    # Public /ready is a summary only (stage 4.3/4.4): no checks at all.
+    assert set(body) == {'status', 'build_commit', 'build_commit_state'} and 'index_generation' not in json.dumps(body)
 
 
 # ---- real wiring: breakeven move -> rebuild -> the cached stop is visible ----

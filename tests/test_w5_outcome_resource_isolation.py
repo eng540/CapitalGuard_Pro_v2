@@ -20,7 +20,7 @@ def app(monkeypatch):
     monkeypatch.setattr(main, "_alert_feed_blind", lambda *_args, **_kwargs: False)
     monkeypatch.setattr(main, "_stuck_receipt_count", lambda: 0)
     monkeypatch.setattr(main, "_plan_meter_lock_timeouts", lambda: 0)
-    monkeypatch.setenv("RAILWAY_GIT_COMMIT_SHA", "outcome-isolation-fixture")
+    monkeypatch.setenv("RAILWAY_GIT_COMMIT_SHA", "c" * 40)
     instance = FastAPI()
     instance.include_router(webapp.router)
     instance.get("/health")(main.health_check)
@@ -100,12 +100,12 @@ async def test_saturating_outcome_cannot_starve_real_health_or_readiness(app, mo
             probes = await asyncio.wait_for(asyncio.gather(client.get("/health"), client.get("/ready")), 0.8)
             if coverage_known:
                 assert [probe.status_code for probe in probes] == [200, 200]
-                assert probes[1].json()["build_commit"] == "outcome-isolation-fixture"
+                assert probes[1].json()["build_commit"] == "c" * 40
             else:
                 assert [probe.status_code for probe in probes] == [200, 503]
                 details = probes[1].json()["detail"]
-                assert details["build_commit"] == "outcome-isolation-fixture"
-                assert details["checks"]["alert_scalar_spot_degradation"] == "COVERAGE_UNVERIFIABLE"
+                assert details["build_commit"] == "c" * 40
+                assert main._readiness_detail()[1]["checks"]["alert_scalar_spot_degradation"] == "COVERAGE_UNVERIFIABLE"
             assert not release.is_set() and peak == 4
         finally:
             release.set()

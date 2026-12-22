@@ -13,14 +13,35 @@ import { registerTelegramMiniAppForwarding } from "./telegram-mini-app";
 import { registerPublicEvidence } from "./public-evidence";
 import { registerPrivacyPolicy } from "./privacy-policy";
 import { registerArabicEvidenceLedger } from "./arabic-evidence-ledger";
+import { csrfProtection, securityHeaders } from "./security-headers";
 
 export function createCapitalGuardApp(limits: WebResourceLimits = webResourceLimits) {
   requireWebSigningKey();
   const app = express();
+  app.disable("x-powered-by");
+  // Default protective headers first; stricter routes override CSP/cache.
+  app.use(securityHeaders);
+  // Cookie-authenticated /api mutations must be same-origin (CSRF).
+  app.use("/api", csrfProtection);
+  // Same declared-fingerprint contract as Core/ai-service (stage 4.4):
+  // validated 40-hex commit or a named missing/invalid state; the raw
+  // value is never echoed when invalid.
+  const declaredBuildIdentity = () => {
+    const raw = process.env.RAILWAY_GIT_COMMIT_SHA;
+    if (!raw) return { build_commit: null, build_commit_state: "missing" };
+    const value = raw.trim().toLowerCase();
+    if (!/^[0-9a-f]{40}$/.test(value))
+      return { build_commit: null, build_commit_state: "invalid" };
+    return { build_commit: value, build_commit_state: "declared" };
+  };
   // Liveness only: Railway can verify that Web is running without needing a
   // user session, Core key, or any financial data.
   app.get("/health", (_req, res) => {
-    res.status(200).json({ status: "ok", service: "capitalguard-web" });
+    res.status(200).json({
+      status: "ok",
+      service: "capitalguard-web",
+      ...declaredBuildIdentity(),
+    });
   });
   // This retired path cannot fall through to the SPA or contact storage.
   app.all(["/manus-storage", "/manus-storage/*"], (_req, res) => res.sendStatus(404));
