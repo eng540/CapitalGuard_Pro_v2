@@ -664,14 +664,14 @@ def review_final_keyboard(review_token: str, *, paper_only: bool = False, no_cha
     """Review action for normal publishing or for a paper save without channels."""
     short_token = review_token[:12]
     ns = CallbackNamespace.RECOMMENDATION
-    notes = InlineKeyboardButton("📝 Add Notes", callback_data=CallbackBuilder.create(ns, "add_notes", short_token))
-    channels = InlineKeyboardButton("📢 Select Channels", callback_data=CallbackBuilder.create(ns, "choose_channels", short_token))
-    label = "✅ حفظ الحالة الورقية" if paper_only else "✅ Publish Now"
+    notes = InlineKeyboardButton("📝 إضافة ملاحظات Add Notes", callback_data=CallbackBuilder.create(ns, "add_notes", short_token))
+    channels = InlineKeyboardButton("📢 اختيار القنوات Select Channels", callback_data=CallbackBuilder.create(ns, "choose_channels", short_token))
+    label = "✅ حفظ الحالة الورقية" if paper_only else "✅ النشر الآن Publish Now"
     actions = [] if no_channels and not paper_only else [[InlineKeyboardButton(label, callback_data=CallbackBuilder.create(ns, "publish", short_token))]]
     return InlineKeyboardMarkup([
         *actions,
         [notes] if paper_only else [channels, notes],
-        [InlineKeyboardButton("❌ Cancel Creation", callback_data=CallbackBuilder.create(ns, "cancel", short_token))],
+        [InlineKeyboardButton("❌ إلغاء الإنشاء Cancel Creation", callback_data=CallbackBuilder.create(ns, "cancel", short_token))],
     ])
 
 def build_channel_picker_keyboard(review_token: str, channels: Iterable[Any], selected_ids: Set[int], page: int = 1, per_page: int = 6) -> InlineKeyboardMarkup:
@@ -693,7 +693,7 @@ def build_channel_picker_keyboard(review_token: str, channels: Iterable[Any], se
             tg_chat_id = int(_get_attr(ch, 'telegram_channel_id', 0))
             if not tg_chat_id: 
                 continue
-            label = _truncate_text(_get_attr(ch, 'title') or f"Channel {tg_chat_id}", 25)
+            label = _truncate_text(_get_attr(ch, 'title') or "قناة بلا عنوان", 25)
             status = "✅" if tg_chat_id in selected_ids else ("⬜" if _get_attr(ch, 'is_active', False) else "❌")
             callback_data = CallbackBuilder.create(ns, CallbackAction.TOGGLE, short_token, tg_chat_id, page)
             rows.append([InlineKeyboardButton(f"{status} {label}", callback_data=callback_data)])
@@ -718,15 +718,15 @@ def build_channel_picker_keyboard(review_token: str, channels: Iterable[Any], se
                 logger.debug("picker: unlisted-id check skipped error_type=%s", type(_exc).__name__)
         selected_count = len(selected_ids)
         unlisted_count = sum(1 for _i in selected_ids if _i not in listed_ids)
-        review_label = f"🔎 Review Selected ({selected_count})" + (f" ⚠️ {unlisted_count} unlisted" if unlisted_count else "")
+        review_label = f"🔎 مراجعة المختارة Review Selected ({selected_count})" + (f" ⚠️ {unlisted_count} غير مدرجة unlisted" if unlisted_count else "")
         rows.append([
             InlineKeyboardButton(review_label, callback_data=CallbackBuilder.create(ns, CallbackAction.CONFIRM, short_token)),
-            InlineKeyboardButton("⬅️ Back to Review", callback_data=CallbackBuilder.create(ns, CallbackAction.BACK, short_token))
+            InlineKeyboardButton("⬅️ العودة للمراجعة Back to Review", callback_data=CallbackBuilder.create(ns, CallbackAction.BACK, short_token))
         ])
         return InlineKeyboardMarkup(rows)
     except Exception as e:
         logger.error("Error building channel picker: error_type=%s", type(e).__name__)
-        return InlineKeyboardMarkup([[InlineKeyboardButton("❌ Error - Back to Review", callback_data=CallbackBuilder.create(CallbackNamespace.PUBLICATION, CallbackAction.BACK, review_token[:12]))]])
+        return InlineKeyboardMarkup([[InlineKeyboardButton("❌ خطأ — العودة للمراجعة Back to Review", callback_data=CallbackBuilder.create(CallbackNamespace.PUBLICATION, CallbackAction.BACK, review_token[:12]))]])
 
 CHANNEL_ANALYSIS_LABEL = "فتح التحليل"
 

@@ -50,7 +50,7 @@ def _dispatch(db_session, analyst, label, ctx, active, qid="q1"):
     return q
 
 
-@pytest.mark.parametrize("label", ["✅ Publish Now", "❌ Cancel Creation", "📝 Add Notes", "📢 Select Channels"])
+@pytest.mark.parametrize("label", ["✅ النشر الآن Publish Now", "❌ إلغاء الإنشاء Cancel Creation", "📝 إضافة ملاحظات Add Notes", "📢 اختيار القنوات Select Channels"])
 @pytest.mark.parametrize("draft", [True, False])
 def test_card_without_a_live_conversation_gets_the_stale_alert(db_session, analyst, label, draft):
     # draft=True is the restart case: the draft is restored from persisted user_data, the conversation state is gone.
@@ -59,13 +59,13 @@ def test_card_without_a_live_conversation_gets_the_stale_alert(db_session, analy
     assert "لم تعد صالحة" in q.answer.await_args.args[0] and q.answer.await_args.kwargs.get("show_alert") is True
 
 
-@pytest.mark.parametrize("label", ["✅ Publish Now", "❌ Cancel Creation", "📝 Add Notes", "📢 Select Channels"])
+@pytest.mark.parametrize("label", ["✅ النشر الآن Publish Now", "❌ إلغاء الإنشاء Cancel Creation", "📝 إضافة ملاحظات Add Notes", "📢 اختيار القنوات Select Channels"])
 def test_live_conversation_is_left_alone_by_the_router(db_session, analyst, label):
     q = _dispatch(db_session, analyst, label, _ctx(), active=True)
     q.answer.assert_not_awaited()
 
 
-@pytest.mark.parametrize("label", ["✅ Publish Now", "❌ Cancel Creation"])
+@pytest.mark.parametrize("label", ["✅ النشر الآن Publish Now", "❌ إلغاء الإنشاء Cancel Creation"])
 def test_a_callback_the_review_handler_already_answered_is_not_answered_again(db_session, analyst, label):
     # The review handler ends the conversation (publish/cancel), so by the time group 1 runs it is no longer active.
     ctx = _ctx(draft=False)

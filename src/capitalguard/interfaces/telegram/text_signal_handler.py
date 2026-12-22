@@ -279,19 +279,63 @@ def _plan_source_configured(preview: Dict[str, Any]) -> bool:
     return LivePlanEvidenceRegistry.supported('Spot', plan.close_interval_ms)
 
 
+def _written_target_shares(preview: Dict[str, Any], prices) -> Optional[List[Decimal]]:
+    """Shares the raw text itself prints beside target prices, or None when it prints none.
+
+    Only an unsigned N% after a target price on the same line (or an explicit
+    "N% each / لكل هدف") counts as a written share; a signed gain (+5%) does not.
+    A % sign on a target line with no readable number returns [] (written but
+    unreadable) so it can never pass as absent. Absence is never inferred from
+    pct_observed: the raw text is the evidence."""
+    raw = str(preview.get("raw_text") or "")
+    if not raw or not prices:
+        return None
+    each = re.search(r"(?<![\w.+\-])([0-9]+(?:\.[0-9]+)?)\s*[%٪]\s*(?:each|per\s+target|لكل\s+هدف|لكل)",
+                     raw, re.IGNORECASE)
+    if each:
+        return [Decimal(each.group(1))] * len(prices)
+    found: List[Optional[Decimal]] = []
+    unreadable = False
+    for price in prices:
+        share = None
+        for line in raw.splitlines():
+            # The price as printed may carry thousands separators; match its plain form too.
+            plain = format(price.normalize(), "f")
+            hit = re.search(r"(?<![0-9.])" + re.escape(plain) + r"(?![0-9.])", line.replace(",", ""))
+            if not hit:
+                continue
+            rest = line.replace(",", "")[hit.end():]
+            m = (re.search(r"(?<![\w.+\-])([0-9]+(?:\.[0-9]+)?)\s*[%٪]", rest)
+                 or re.search(r"@\s*([0-9]+(?:\.[0-9]+)?)(?![0-9.])", rest))
+            if m:
+                share = Decimal(m.group(1))
+                break
+            if re.search(r"[%٪]", rest) and re.search(r"(?i)\bTP\d*\b|هدف|target", line):
+                unreadable = True
+        found.append(share)
+    if unreadable and all(v is None for v in found):
+        return []
+    if all(v is None for v in found):
+        return None
+    return found  # type: ignore[return-value]
+
+
 def _level_blockers(preview: Dict[str, Any]) -> List[str]:
     """Validate populated levels once, for text save, card and approval alike.
 
-    MARKET uses a live entry at publish, not the preview's displayed price. The
-    editor still checks target order and retains any plan MARKET cannot express.
-    """
+    Structural rules (target order, stated shares) apply to an unedited paste
+    exactly as to edited values; only a forwarded follow-only draft is exempt
+    (its correction path re-checks with source cleared). MARKET uses a live
+    entry at publish, so entry-relative checks stay off for it while the
+    structural checks still run. Truly absent shares (every share 0/unstated
+    and none written in the raw text) pass to review, where the final shares
+    are announced; written-but-unread or invalid shares never pass as absent."""
     side = str(preview.get("side") or "").upper()
     if side not in ("LONG", "SHORT"):
         return []
     market = str(preview.get("order_type") or "").upper() == "MARKET"
     edited = bool(preview.get("values_edited"))
-    if market and not edited:
-        return []
+    structural = edited or not _is_forward(preview)
     targets = preview.get("targets") or []
     terms = [] if _is_forward(preview) else (preview.get("entry_terms") or [])
     try:
@@ -308,27 +352,43 @@ def _level_blockers(preview: Dict[str, Any]) -> List[str]:
             return ["الأسعار يجب أن تكون أرقامًا موجبة ومحددة."] if edited else []
     except (KeyError, TypeError, ArithmeticError, ValueError):
         return ["الأسعار غير صالحة."] if edited else []
-    if not edited and (not prices or not entries or stop is None):
+    if not edited and (not prices or not entries or stop is None) and not (market and prices):
         return []  # The existing read path reports missing fields separately.
     long = side == "LONG"
-    if edited:
-        try:
-            total = sum(Decimal(str(t.get("close_percent") or 0)) for t in targets)
-        except (AttributeError, ArithmeticError, TypeError, ValueError):
-            total = None
-        if targets and total != 100:
+    if not market:
+        # Entry-relative inconsistency is the more specific reason; structural
+        # share/order rules still bind once levels agree with the entry.
+        if stop is not None and any(stop >= entry if long else stop <= entry for entry in entries):
+            return [f"مستويات غير متسقة: في {side} يجب أن يكون الوقف {'أقل' if long else 'أعلى'} من كل دخول"]
+        if any(p <= entry if long else p >= entry for p in prices for entry in entries):
+            return [f"مستويات غير متسقة: في {side} يجب أن تكون الأهداف {'أعلى' if long else 'أقل'} من كل دخول"]
+    if structural and targets:
+        shares: List[Optional[Decimal]] = []
+        for t in targets:
+            raw_share = t.get("close_percent") if isinstance(t, dict) else None
+            if raw_share in (None, ""):
+                shares.append(None)
+                continue
+            try:
+                share = Decimal(str(raw_share))
+            except (ArithmeticError, ValueError):
+                return ["حصص الأهداف غير صالحة. صحّح حصة كل هدف TP ثم أكّد."]
+            if not share.is_finite() or share < 0 or share > 100:
+                return ["حصص الأهداف غير صالحة. صحّح حصة كل هدف TP ثم أكّد."]
+            shares.append(share)
+        stated = [v for v in shares if v]
+        written = None if edited else _written_target_shares(preview, prices)
+        if written is not None and written != shares:
+            return ["حصص الأهداف مكتوبة في النص ولم تُقرأ كما هي. صحّح حصص الأهداف TP ثم أكّد."]
+        if not stated and any(isinstance(t, dict) and t.get("pct_observed") is True for t in targets):
+            return ["حصص الأهداف مكتوبة في النص ولم تُقرأ كما هي. صحّح حصص الأهداف TP ثم أكّد."]
+        if stated and (len(stated) != len(shares) or sum(stated, Decimal(0)) != 100):
             return ["مجموع حصص الأهداف يجب أن يكون 100%."]
         if any(a >= b if long else a <= b for a, b in zip(prices, prices[1:])):
             return ["رتّب الأهداف حسب الاتجاه، بدءًا بالأقرب للدخول."]
         if len(terms) == 2 and not any(t.get("price_to") for t in terms) and any(
                 a <= b if long else a >= b for a, b in zip(entries, entries[1:])):
             return ["رتّب الدخول الأول ثم الثاني حسب الاتجاه."]
-    if market:
-        return []
-    if stop is not None and any(stop >= entry if long else stop <= entry for entry in entries):
-        return [f"مستويات غير متسقة: في {side} يجب أن يكون الوقف {'أقل' if long else 'أعلى'} من كل دخول"]
-    if any(p <= entry if long else p >= entry for p in prices for entry in entries):
-        return [f"مستويات غير متسقة: في {side} يجب أن تكون الأهداف {'أعلى' if long else 'أقل'} من كل دخول"]
     return []
 
 
@@ -791,6 +851,9 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
             lines.append("الأهداف Targets: —")
     else:
         lines.append(f"الأهداف: {_fmt_targets(targets)}")
+        if targets and all(not (t.get("close_percent") if isinstance(t, dict) else None) for t in targets):
+            lines.append("⚠️ حصص الأهداف غير مذكورة في النص (0%). الحصص النهائية عند الإنشاء: "
+                         "الهدف الأخير 100% وبقية الأهداف 0%، ما لم تعدّلها قبل الاعتماد.")
     if not historical_labels or _has_leverage(preview):
         label = "الرافعة \u2066Leverage\u2069" if historical_labels else "الرافعة"
         lines.append(f"{label}: <b>{_fmt(str(preview['leverage']) + 'x') if _has_leverage(preview) else '—'}</b>")

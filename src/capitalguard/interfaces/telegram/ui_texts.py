@@ -1162,7 +1162,7 @@ async def build_trade_card_text(
 # --- Review Function ---
 def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[float] = None, *,
                                  notes_in_messages: bool = False, paper_only: bool = False) -> str:
-    publication_prompt = "" if paper_only else "\n📤 <i>Ready to publish?</i>"
+    publication_prompt = "" if paper_only else "\n📤 <i>جاهز للنشر؟ Ready to publish?</i>"
     asset = draft.get("asset", "SYMBOL")
     side = draft.get("side", "LONG")
     entry = _to_decimal(draft.get("entry", 0))
@@ -1179,7 +1179,7 @@ def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[
         entry_text = (f"<code>{_h(card['entry'])}</code> · سعر معاينة السوق الموقّع"
                       if isinstance(card, dict) else 'غير متاح، يلزم إدخال الأسعار من جديد')
 
-    direction_text = _h(side)
+    direction_text = {'LONG': 'شراء LONG', 'SHORT': 'بيع SHORT'}.get(str(side).upper(), _h(side))
     if is_market:
         # The signed preview is the authority for the venue shown at final
         # approval; fall back to the draft only before a preview exists.
@@ -1191,11 +1191,11 @@ def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[
             direction_text = f'{direction_label} · {market_label}'
 
     text = (
-        f"🛡️ <b>CONFIRM SIGNAL</b>\n\n"
+        f"🛡️ <b>تأكيد التوصية Confirm Signal</b>\n\n"
         f"💎 <b>#{_h(asset)}</b>\n"
-        f"Direction: {icon} <b>{direction_text}</b>\n"
-        f"Entry Price: {entry_text}\n"
-        f"Stop Loss: <code>{_h(format(sl, 'f'))}</code>\n"
+        f"الاتجاه Direction: {icon} <b>{direction_text}</b>\n"
+        f"سعر الدخول Entry Price: {entry_text}\n"
+        f"وقف الخسارة Stop Loss: <code>{_h(format(sl, 'f'))}</code>\n"
     )
 
     notes = str(draft.get('notes') or '')
@@ -1208,7 +1208,7 @@ def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[
         planned = SimpleNamespace(native_order_kind='PLAN', entry_plan_terms=draft['entry_plan_terms'],
                                   side=side, stop_loss=sl, targets=Targets(draft.get('targets', [])))
         plan = _read_card_entry_plan(planned)
-        return (f"🛡️ <b>CONFIRM SIGNAL</b>\n\n💎 <b>#{_h(asset)}</b> · {_h(side)} · {_h(draft.get('market'))}\n"
+        return (f"🛡️ <b>تأكيد التوصية Confirm Signal</b>\n\n💎 <b>#{_h(asset)}</b> · {direction_text} · {_h(draft.get('market'))}\n"
                 + _build_plan_strategy_block(planned, plan) + '\n\n' + _build_targets_block(planned, planned=True)
                 + note_line + ('\n' + publication_prompt if publication_prompt else ''))
 
@@ -1226,16 +1226,19 @@ def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[
         text += f"الرافعة: <b>{leverage_x}x</b>\n"
     
     if preview_price and not is_market:
-         text += f"Market Price: <code>{_format_price_clean(preview_price)}</code>\n"
+         text += f"سعر السوق Market Price: <code>{_format_price_clean(preview_price)}</code>\n"
 
     targets = draft.get("targets", [])
     if targets:
-        text += f"\n🎯 <b>TARGETS:</b>\n"
+        text += f"\n🎯 <b>الأهداف Targets:</b>\n"
         for i, target in enumerate(targets, 1):
             price = _to_decimal(target.get('price', 0))
             pct = _to_decimal(target.get('close_percent', 0))
             tag = f" ({_h(_plan_decimal_text(pct))}%)"
-            text += f"TP{i}: <code>{_h(format(price, 'f'))}</code>{tag}\n"
+            text += f"الهدف {i} TP{i}: <code>{_h(format(price, 'f'))}</code>{tag}\n"
+        if all(not _to_decimal(t.get('close_percent', 0)) for t in targets):
+            text += ("⚠️ حصص الأهداف غير مذكورة في النص (0%). الحصص النهائية عند الإنشاء: "
+                     "الهدف الأخير 100% وبقية الأهداف 0%، ما لم تعدّلها قبل الاعتماد.\n")
 
     text += note_line
 

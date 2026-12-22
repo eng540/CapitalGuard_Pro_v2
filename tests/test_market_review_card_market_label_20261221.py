@@ -53,6 +53,6 @@ def test_fixed_review_card_rendering_is_unchanged():
     draft["entry"] = "100"
     del draft[REVIEW_KEY]
     text = build_review_text_with_price(draft)
-    assert "Direction: 🟢 <b>LONG</b>" in text
+    assert "الاتجاه Direction: 🟢 <b>شراء LONG</b>" in text
     assert "فوري Spot" not in text
     assert "العقود الآجلة Futures" not in text
