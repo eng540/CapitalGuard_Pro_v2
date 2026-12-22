@@ -59,15 +59,12 @@ def draft(**kw):
                   {"price": "46418", "close_percent": -30}]}, "حصة كل هدف"),
     ({"targets": [{"price": "46464", "close_percent": 100},
                   {"price": "46418", "close_percent": 0}]}, "حصة كل هدف"),
-    ({"entry_high": "46600"}, "غير محسوم بسعرين"),
-    ({"entry_kind": "ZONE"}, "غير محسوم بسعرين"),
-    ({"entry_terms": [{"price": "46568", "price_to": "46600"}]}, "غير محسوم بسعرين"),
-    ({"entry_unread": True}, "غير محسوم"),
+    # Stage 6: zone entry (entry_high / ZONE / price_to) passes; see stage67 tests.
+    ({"entry_unread": True}, "غير مقروء"),
     ({"entry_kind": "LADDER", "entry_terms": [{"price": "46568", "weight": 60}]}, "غير مكتمل"),
     ({"entry_terms": [{"price": "46568", "weight": 60},
-                      {"price": "46650", "weight": -40}]}, "حصة كل دخول"),
-    ({"entry_terms": [{"price": "46568", "weight": 60},
-                      {"price": "46650", "weight": 30}]}, "مجموع حصص الدخول"),
+                      {"price": "46650", "weight": -40}]}, "حصة كل مستوى دخول"),
+    # Stage 6: partial entry weights (60+30) pass with remainder declared.
 ])
 def test_structure_blocker_one_arabic_reason(kw, needle):
     blockers = tsh.correction_blockers(draft(**kw))
