@@ -56,7 +56,10 @@ async def call_reader(text: str, feedback: Optional[str], client: Optional[httpx
     except ValueError:
         raise S.AiProviderError("bad_json")
     if body.get("status") == "ok" and isinstance(body.get("reply"), dict):
-        return body["reply"]
+        reply = dict(body["reply"])
+        if body.get("route"):
+            reply["_reader_route"] = str(body["route"])[:120]  # active reader route, no secrets
+        return reply
     if body.get("status") == "malformed":
         return {"message_kind": "?"}          # becomes a SCHEMA failure and a re-ask
     raise S.AiProviderError(str(body.get("status")))

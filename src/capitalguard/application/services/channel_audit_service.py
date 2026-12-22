@@ -103,6 +103,66 @@ def _audit_gate():
         _AUDIT_GATES.clear()
         gate = _AUDIT_GATES[loop] = asyncio.Semaphore(_AUDIT_READER_WORKERS)
     return gate
+
+
+class _SettlementQueue:
+    """Single serialized writer for audit settlement (plan 3.4 v2).
+
+    Reader workers hand a finished reading to this queue and move on to the
+    next post: waiting on a price fetch / replay inside settlement never
+    holds a reader lane. One writer task applies settlements in order, so
+    counts are neither lost nor doubled under concurrency. The queue is
+    bounded (backpressure only when the writer falls far behind). After
+    close() drains, a late submission is recorded as late and never applied
+    to the sealed receipt.
+    """
+
+    def __init__(self, handler, *, maxsize=6):
+        self._handler = handler
+        self._queue: asyncio.Queue = asyncio.Queue(maxsize=maxsize)
+        self._closed = False
+        self.late: list = []
+        self.errors: list = []
+        self._task = None
+
+    def start(self):
+        self._task = asyncio.create_task(self._run())
+        return self
+
+    async def _run(self):
+        while True:
+            item = await self._queue.get()
+            try:
+                if item is None:
+                    return
+                await self._handler(item)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # one bad settlement never kills the writer
+                self.errors.append(type(exc).__name__)
+                _LOG.warning("Channel audit settlement failed: exception=%s", type(exc).__name__)
+            finally:
+                self._queue.task_done()
+
+    async def submit(self, item) -> bool:
+        if self._closed:
+            self.late.append(item)
+            return False
+        await self._queue.put(item)
+        return True
+
+    async def close(self):
+        """Drain every queued settlement, then seal: nothing writes after."""
+        self._closed = True
+        if self._task is not None:
+            await self._queue.put(None)
+            await self._task
+
+    def cancel(self):
+        if self._task is not None:
+            self._task.cancel()
+
+
 _ACTIVE = frozenset({"QUEUED", "READING", "PROCESSING"})
 _TERMINAL = ("FINISHED", "SOURCE_INCOMPLETE", "INTERRUPTED")
 _PUBLIC_HISTORY_PAGE_SIZE = 20
@@ -178,8 +238,23 @@ def _from_replay(message_id, run):
 
 def _summarize(items, *, scope_complete):
     sample = summarize_audit_sample((AuditItemState(item["state"]) for item in items), scope_complete=scope_complete)
+    sends = [item["ai_read_sends"] for item in items
+             if isinstance(item.get("ai_read_sends"), int) and not isinstance(item.get("ai_read_sends"), bool)]
+    # Counts are reported per layer with their unit named: posts are never
+    # summed with reader requests, and route attempts inside a request are
+    # not measured by Core (unknown stays null, never a fabricated zero).
+    count_layers = {
+        "posts": {"unit": "post", "observed": sample.observed, "denominator": sample.denominator,
+                  "excluded": sample.excluded, "non_auditable": sample.non_auditable,
+                  "fully_replayed": sample.fully_replayed, "pending": sample.pending},
+        "reader_requests": ({"unit": "reader_send", "sends": sum(sends),
+                             "posts_sent": sum(1 for v in sends if v > 0)}
+                            if len(sends) == len(items) and items else None),
+        "route_attempts": None,
+    }
     # Totals are descriptions of this audited sample only, never reputation or rankings.
     return {
+        "count_layers": count_layers,
         "observed": sample.observed, "denominator": sample.denominator,
         "coverage_denominator": sample.denominator, "calculated": sample.fully_replayed,
         "excluded": sample.excluded,
@@ -1163,7 +1238,6 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                 return [(row.id, row.raw_text, _initial_item(row, now=snapshot.read_at)) for row in rows]
 
         classified = await asyncio.to_thread(classify_all)
-        settle_lock = asyncio.Lock()
         reader_gate = _audit_gate()
         global _AUDIT_PROBE_LOCK, _AUDIT_PROBE_NEEDED, _AUDIT_PROBE_LOOP
         loop = asyncio.get_running_loop()
@@ -1178,6 +1252,12 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
         state = {"block": None, "disabled": False, "workers": _AUDIT_READER_WORKERS}
 
         async def settle(receipt_id, row, record, detail, ai_read_sends=None):
+            # Hand off to the single settlement writer and return: this
+            # reader lane moves to the next post while price/replay waits.
+            await settlement_queue.submit((receipt_id, row, record, detail, ai_read_sends, _now()))
+
+        async def _settle_one(job):
+            receipt_id, row, record, detail, ai_read_sends, enqueued_at = job
             def write():
                 _AUDIT_DEADLINE.set(deadline)
                 with sessions() as session:
@@ -1192,9 +1272,11 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                                             classification=classification.get("kind"),
                                             risk=classification.get("risk"),
                                             claimed_target_index=classification.get("claimed_target_index"))
-                    elif _now() >= deadline:
-                        # Guard at actual G6 start inside the thread, not
-                        # only before scheduling it.
+                    elif enqueued_at >= deadline:
+                        # Read finished after the budget: no late simulation.
+                        # A reading queued before the deadline replays even
+                        # if the writer reaches it after (price wait is
+                        # separated from reader progress, plan 3.4 v2).
                         item = _report_item(receipt.source_message_id, AuditItemState.NON_AUDITABLE, "AUDIT_TIME_BUDGET")
                     else:
                         try:
@@ -1202,9 +1284,9 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                                 item = _replay_existing_engines(session, batch=batch, receipt=receipt, record=record, provider=provider, deadline=deadline)
                         except Exception as exc:
                             _LOG.warning("Channel audit replay failed: batch=%s exception=%s", batch_id, type(exc).__name__)
-                            reason = "AUDIT_TIME_BUDGET" if _now() >= deadline else "CORE_REPLAY_UNAVAILABLE"
+                            reason = "AUDIT_TIME_BUDGET" if enqueued_at >= deadline else "CORE_REPLAY_UNAVAILABLE"
                             item = _report_item(receipt.source_message_id, AuditItemState.NON_AUDITABLE, reason)
-                    if _now() >= deadline and item.get("reason") == "REPLAY_NOT_FULLY_RESOLVED":
+                    if enqueued_at >= deadline and item.get("reason") == "REPLAY_NOT_FULLY_RESOLVED":
                         item = _report_item(receipt.source_message_id, AuditItemState.NON_AUDITABLE, "AUDIT_TIME_BUDGET")
                     if item["reason"] == "TEXT_OR_TIMESTAMP_UNAVAILABLE":
                         item["audit_detail"] = _missing_public_source(receipt)
@@ -1212,29 +1294,30 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                         item["audit_detail"] = detail
                     if ai_read_sends is not None:
                         item["ai_read_sends"] = ai_read_sends
+                    if isinstance(record, dict):
+                        if record.get("partial_reasons"):
+                            item["partial_reasons"] = list(record["partial_reasons"])
+                        route = record.get("reader_route") or (record.get("model_info") or {}).get("route")
+                        if route:
+                            item["reader_route"] = str(route)[:120]
                     item.setdefault("published_at", _iso(receipt.source_message_timestamp))
                     link = _meta(batch).get("link")
                     if link and receipt.source_message_id is not None:
                         item.setdefault("source_uri", f"{link}/{receipt.source_message_id}")
                     receipt.metadata_json = {**(receipt.metadata_json or {}), "channel_audit_item": item}
-            # Settlement/replay stays serial: it writes and reads market
-            # history; only the independent reader calls run in parallel.
-            async with settle_lock:
-                if row is None and _now() >= deadline:
-                    row = (AuditItemState.NON_AUDITABLE, "AUDIT_TIME_BUDGET")
-                    record = None
-                # Shield + wait through cancellation: the settlement
-                # thread is resolved before this worker (and the seal)
-                # can proceed; cancelling never abandons it mid-write.
-                task = asyncio.ensure_future(asyncio.to_thread(write))
-                cancelled = False
-                while not task.done():
-                    try:
-                        await asyncio.shield(task)
-                    except asyncio.CancelledError:
-                        cancelled = True
-                if cancelled:
-                    raise asyncio.CancelledError
+            # Shield + wait through cancellation: the settlement thread is
+            # resolved before the writer (and the seal) can proceed.
+            task = asyncio.ensure_future(asyncio.to_thread(write))
+            cancelled = False
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    cancelled = True
+            if cancelled:
+                raise asyncio.CancelledError
+
+        settlement_queue = _SettlementQueue(_settle_one, maxsize=_AUDIT_READER_WORKERS * 2).start()
 
         queue: asyncio.Queue = asyncio.Queue()
         for receipt_id, raw_text, already in classified:
@@ -1362,6 +1445,27 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                         state["block"] = "EXTRACTION_UNAVAILABLE"
                         state["disabled"] = code == "SINGLE_TRUTH_READER_DISABLED"
                         detail = "READER_NOT_AVAILABLE"
+                    # Plan 3.4 v2: a partial reading (missing/conflicting
+                    # direction, missing asset, priceless target, kind/plan
+                    # conflict) stays IN the denominator with its named
+                    # reason and is never simulated or guessed. Only a
+                    # proven out-of-scope kind with no plan is excluded.
+                    _partial = []
+                    if isinstance(record, dict):
+                        _partial = list(record.get("partial_reasons") or [])
+                    _data = getattr(decision, "data", None) or {}
+                    if isinstance(_data, dict):
+                        for _r in _data.get("partial_reasons") or []:
+                            if _r not in _partial:
+                                _partial.append(_r)
+                        if _partial and isinstance(record, dict) and not record.get("partial_reasons"):
+                            record["partial_reasons"] = _partial
+                    if row is None and isinstance(record, dict) and record.get("excluded_reason"):
+                        row = AuditItemState.EXCLUDED, record["excluded_reason"]
+                        detail = None
+                    elif row is None and _partial:
+                        row = AuditItemState.NON_AUDITABLE, str(_partial[0]).upper()
+                        detail = None
                     if row is None and (outcome != AI_PARSED or not record or record.get("needs_review")):
                         if classify_message(raw_text).get("percent_target_ambiguous"):
                             row = AuditItemState.NON_AUDITABLE, "PERCENT_TARGET_AMBIGUOUS"
@@ -1392,10 +1496,14 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
         workers = [asyncio.create_task(worker()) for _ in range(_AUDIT_READER_WORKERS)]
         try:
             await asyncio.gather(*workers)
+            # Seal only after the single writer drained every settlement:
+            # no write lands after the receipt closes.
+            await settlement_queue.close()
         except BaseException:
             for task in workers:
                 task.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
+            settlement_queue.cancel()
             raise
 
         def finish():

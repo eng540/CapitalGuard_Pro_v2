@@ -92,16 +92,34 @@ def _serialize_data_for_response(data: Dict[str, Any]) -> Dict[str, Any]:
     entry = data.get("entry")
     stop_loss = data.get("stop_loss")
     targets = data.get("targets", [])
+    if targets is None:
+        targets = []
+    if not isinstance(targets, list) or any(not isinstance(t, dict) for t in targets):
+        raise ValueError("targets must be a list of objects")
 
+    _side_raw = str(data.get("side") or "").strip().upper()
+    _side = {"LONG": "LONG", "BUY": "LONG", "شراء": "LONG", "SHORT": "SHORT", "SELL": "SHORT", "بيع": "SHORT"}.get(_side_raw)
+    _asset = str(data.get("asset")).strip() if data.get("asset") not in (None, "", False) else None
+    _reasons = list(data.get("partial_reasons") or [])
+    if _asset is None and "asset_missing" not in _reasons:
+        _reasons.append("asset_missing")
+    if _side is None:
+        _r = "direction_conflicting" if data.get("side_conflict") else "direction_missing"
+        if _r not in _reasons:
+            _reasons.append(_r)
+    if any(isinstance(t, dict) and t.get("price") is None for t in targets) and "target_price_missing" not in _reasons:
+        _reasons.append("target_price_missing")
     return {
-        "asset": data.get("asset"),
-        "side": data.get("side"),
+        "asset": _asset,
+        "side": _side,
+        "partial_reasons": _reasons,
+        "side_conflict": bool(data.get("side_conflict")),
         "entry": str(entry) if entry is not None else None,
         "stop_loss": str(stop_loss) if stop_loss is not None else None,
         "entry_high": str(data.get("entry_high")) if data.get("entry_high") is not None else None,
         "targets": [
             {
-                "price": str(t.get("price")) if t.get("price") is not None else "0",
+                "price": str(t.get("price")) if t.get("price") is not None else None,  # absent price stays absent, never "0"
                 "close_percent": t.get("close_percent", 0.0)
             } for t in targets
         ],
@@ -169,7 +187,7 @@ async def parse_trade_text(request: ParseRequest):
 
     except HTTPException:
         raise
-    except ValidationError:
+    except (ValidationError, ValueError):
         log.error("Validation error during text parsing")
         return ParseResponse(
             status="error",

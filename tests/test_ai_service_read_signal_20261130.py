@@ -81,7 +81,7 @@ class _Router:
     def record_success(self, r):
         self.ok += 1
 
-    def record_failure(self, r, s):
+    def record_failure(self, r, s, retry_after=None):  # plan 3.4: quota hint reaches the router
         self.bad += 1
 
 

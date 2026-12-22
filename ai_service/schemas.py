@@ -39,15 +39,15 @@ class TargetResponse(BaseModel):
     نموذج الهدف (Target) في الرد.
     يتم إرجاع الأسعار كنصوص (strings) لضمان الدقة عند عبور JSON.
     """
-    price: str
-    close_percent: float
+    price: Optional[str] = None  # explicitly absent target price: never an invented zero, position kept
+    close_percent: float = 0.0
 
 class ParsedDataResponse(BaseModel):
     """
     البيانات المهيكلة التي يتم إرجاعها عند نجاح التحليل.
     """
-    asset: str
-    side: str
+    asset: Optional[str] = None  # partial reading: absent stays absent, named in partial_reasons
+    side: Optional[str] = None
     entry: Optional[str] = None   # null only for a market entry (entry_kind MARKET): the bot fills the post-time candle price
     stop_loss: Optional[str] = None  # genuine direct historical reading may explicitly lack a stop
     entry_high: Optional[str] = None
@@ -63,6 +63,8 @@ class ParsedDataResponse(BaseModel):
     entry_kind: Optional[str] = None     # MARKET | LIMIT | ZONE | LADDER
     event_kind: Optional[str] = None     # INITIAL | LIVE_UPDATE | TARGET_HIT | CLOSED
     values_basis: Optional[str] = None   # STATED (numbers written in the post) | CHART (levels read off a chart the post shows)
+    partial_reasons: List[str] = []  # direction_missing | direction_conflicting | asset_missing | target_price_missing
+    side_conflict: bool = False
 
 class ChartLevelItem(BaseModel):
     """مستوى سعري مقروء من صورة شارت (تصميم v5 الجزء 3). مصدره صورة دائمًا ولا يبني صفقة."""

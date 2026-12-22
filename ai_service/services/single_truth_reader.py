@@ -65,6 +65,10 @@ async def read_once(text: str, feedback: Optional[str] = None) -> Dict[str, Any]
     router = get_provider_router()
     routes = router.routes_for("text")
     if not routes:
+        wait = router.resting_retry_after("text") if hasattr(router, "resting_retry_after") else None
+        if wait:
+            return {"status": "provider_error", "error_code": "provider_rate_limited",
+                    "retry_after_seconds": wait}
         return {"status": "provider_error"}
     malformed = False
     rate_limited_hint = None
@@ -79,7 +83,7 @@ async def read_once(text: str, feedback: Optional[str] = None) -> Dict[str, Any]
             if status == 429:
                 hint = _retry_hint if _retry_hint is not None else 45.0
                 rate_limited_hint = hint if rate_limited_hint is None else max(rate_limited_hint, hint)
-            router.record_failure(route, status)
+            router.record_failure(route, status, _retry_hint)
             continue
         raw = extract_text_response(body)
         try:

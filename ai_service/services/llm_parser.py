@@ -173,13 +173,24 @@ def _normalize_llm_output(raw: str, *, direct_historical_text: bool = False) -> 
         data = json.loads(json_str, parse_float=_plain_decimal_str)
         if data.get("error"):
             return None
-        if _present(data.get("side")) and _canonical_side(data["side"]):
-            data["side"] = _canonical_side(data["side"])
+        _raw_side = str(data.get("side") or "").upper()
+        _has_long = any(w in _raw_side for w in ("LONG", "BUY", "شراء"))
+        _has_short = any(w in _raw_side for w in ("SHORT", "SELL", "بيع"))
+        data["side_conflict"] = bool(_has_long and _has_short)
+        data["side"] = None if data["side_conflict"] else _canonical_side(data.get("side"))
+        if not (isinstance(data.get("asset"), str) and data["asset"].strip()):
+            data["asset"] = None
+        _reasons = []
+        if data["asset"] is None: _reasons.append("asset_missing")
+        if data["side"] is None: _reasons.append("direction_conflicting" if data["side_conflict"] else "direction_missing")
+        data["partial_reasons"] = _reasons
         market = data.get("market")
         if market is not None and canonical_market(market) is None:
             return None
         data["market"] = canonical_market(market)
         data["targets"] = normalize_targets(data.get("targets"))
+        if any(t.get("price") is None for t in data["targets"]):
+            data["partial_reasons"].append("target_price_missing")
         # Owner 63130801: the conflict check never voids the model's reading; it stamps named REVIEW flags and the
         # reading travels on (the bot gate names the conflict and decides provisional/review).
         # A market entry carries no number by design (entry_kind MARKET, entry null): the bot fills the candle price at the
@@ -255,8 +266,8 @@ def _schema_ok(data: Dict[str, Any]) -> bool:
         return False
     if _present(data.get("asset")) and not (isinstance(data["asset"], str) and data["asset"].strip()):
         return False
-    if _present(data.get("side")) and _canonical_side(data["side"]) is None:
-        return False
+    # A present but non-canonical/conflicting side is a partial reading kept
+    # for review (direction_missing/conflicting), not a malformed whole.
     if data.get("market") is not None and canonical_market(data["market"]) is None:
         return False
     for key in ("entry", "stop_loss"):
@@ -269,6 +280,8 @@ def _schema_ok(data: Dict[str, Any]) -> bool:
         return False
     for item in targets:
         price = item.get("price") if isinstance(item, dict) else item
+        if price in (None, ""):
+            continue  # target without a price: position kept, price explicitly absent
         if not _is_number(price):
             return False
     return True
@@ -373,6 +386,9 @@ async def _parse_with_configured_routes(text: str, *, historical_study: bool = F
     retry_hints: list = []
     routes = router.routes_for("text")
     if not routes:
+        wait = router.resting_retry_after("text") if hasattr(router, "resting_retry_after") else None
+        if wait:
+            return {"__error_code__": "provider_rate_limited", "retry_after_seconds": wait}
         return {"__error_code__": "provider_unavailable"}
     for route in routes:
         if route.protocol == "fal":

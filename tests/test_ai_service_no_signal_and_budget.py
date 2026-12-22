@@ -60,11 +60,11 @@ def test_every_non_signal_form_is_content_not_failure(monkeypatch, content):
 
 
 @pytest.mark.parametrize("content", [
-    json.dumps({"asset": "BTCUSDT", "side": "UP", "entry": 1, "stop_loss": 1, "targets": []}),            # side not in the schema
+    # side "UP"/missing and a priceless target are kept partials since plan
+    # 3.4 v2 (direction_missing / target_price_missing), not malformed.
     json.dumps({"asset": "BTCUSDT", "side": "LONG", "entry": "soon", "stop_loss": 1, "targets": []}),     # entry not a number
     json.dumps({"asset": "BTCUSDT", "side": "LONG", "entry": 1, "stop_loss": 1, "targets": "95,94"}),     # targets not a list
     json.dumps({"asset": "BTCUSDT", "side": "LONG", "entry": 1, "stop_loss": 1, "targets": [{"price": "x"}]}),
-    json.dumps({"asset": "BTCUSDT", "side": "LONG", "entry": 1, "stop_loss": 1, "targets": [95, None]}),
     '{"asset": "BTCUSDT", "side": "LONG", "entry": NaN, "stop_loss": 1, "targets": []}',
     '{"asset": "BTCUSDT", "side": "LONG", "entry": 1, "stop_loss": Infinity, "targets": []}',
 ])
@@ -88,7 +88,7 @@ def test_partial_and_targets_only_objects_are_valid_and_not_rejected():
 def test_a_valid_object_after_a_malformed_route_is_used(monkeypatch):
     router = _router(monkeypatch)
     good = {"asset": "BTCUSDT", "side": "LONG", "entry": 60000, "stop_loss": 59500, "targets": [60500, 61000]}
-    answers = iter([json.dumps({"asset": "BTCUSDT", "side": "UP", "entry": 1}), json.dumps(good)])
+    answers = iter([json.dumps({"asset": "BTCUSDT", "side": "LONG", "entry": "soon"}), json.dumps(good)])
     async def post(url, headers, payload):
         return True, {"choices": [{"message": {"content": next(answers)}}]}, 200, "", None, None
     monkeypatch.setattr(llm_parser, "get_provider_router", lambda: router)

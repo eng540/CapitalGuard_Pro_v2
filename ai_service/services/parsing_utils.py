@@ -79,7 +79,7 @@ def normalize_targets(targets_raw: Any, source_text: str = "") -> List[Dict[str,
     items = []
     if isinstance(targets_raw, list):
         for t in targets_raw:
-            if isinstance(t, dict): items.append(t)
+            if isinstance(t, dict) or t is None: items.append(t)
             else: items.append(str(t))
     elif isinstance(targets_raw, str):
         items = re.split(r'[\s,]+', targets_raw)
@@ -104,10 +104,14 @@ def normalize_targets(targets_raw: Any, source_text: str = "") -> List[Dict[str,
 
         if price and price > 0:
             normalized.append({"price": price, "close_percent": pct})
+        elif item is None or (isinstance(item, dict) and item.get("price") in (None, "")):
+            # A target stated without a price keeps its position/label with an
+            # explicitly absent price; dropping it would renumber later targets.
+            normalized.append({"price": None, "close_percent": pct})
 
     # Owner 59212842/63130801: unstated percentages stay unstated (the bot splits equally by target count and labels
     # the assumption). A single target closes the whole position: 100%. Never force "last target = 100%".
-    if len(normalized) == 1 and normalized[0]["close_percent"] == 0.0:
+    if len(normalized) == 1 and normalized[0]["price"] is not None and normalized[0]["close_percent"] == 0.0:
         normalized[0]["close_percent"] = 100.0
 
     return normalized
@@ -125,12 +129,12 @@ def normalize_side(side_raw: Any) -> Optional[str]:
     LONG_TERMS = ["BUY", "UP", "CALL", "🟢", "📈", "🐂", "شراء", "صعود", "لونج"]
     SHORT_TERMS = ["SELL", "DOWN", "PUT", "🔴", "📉", "🐻", "بيع", "هبوط", "شورت"]
 
-    for term in LONG_TERMS:
-        if term in s: return "LONG"
-
-    for term in SHORT_TERMS:
-        if term in s: return "SHORT"
-
+    has_long = any(term in s for term in LONG_TERMS)
+    has_short = any(term in s for term in SHORT_TERMS)
+    if has_long and has_short:
+        return None  # conflicting direction: named downstream, never resolved by order
+    if has_long: return "LONG"
+    if has_short: return "SHORT"
     return None
 
 # --- 2. Validation ---

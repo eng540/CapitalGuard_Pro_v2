@@ -385,6 +385,11 @@ def verify(text: str, r: Reading) -> list:
     if not r.targets:
         out.append(Failure("MISSING", "targets", "no target prices given"))
     for i, tg in enumerate(r.targets, 1):
+        if tg.get("price") is None:
+            # Stated target without a price: position kept, price absent.
+            out.append(Failure("TARGET_PRICE_MISSING", f"targets[{i}]",
+                               "this target states no price; keep its position and leave the price null, never invent one"))
+    for i, tg in enumerate(r.targets, 1):
         _price_failures(t, f"targets[{i}]", [tg["price"], tg["price_to"]], tg["evidence"], out)
     if r.side:
         ev = _norm(r.side_evidence)
@@ -402,7 +407,8 @@ def verify(text: str, r: Reading) -> list:
         out.append(Failure("LEVERAGE_DROPPED", "leverage", "no usable evidence; leverage is dropped", blocking=False))
     if r.leverage is not None and r.leverage > MAX_STATED_LEVERAGE:
         out.append(Failure("LEVERAGE_UNUSUAL", "leverage", f"stated leverage is above the exchange maximum ({MAX_STATED_LEVERAGE}x); confirm the exact leverage, never clamp it", blocking=False))
-    allp = r.entries and all(e["price"] is not None for e in r.entries) and r.stop_loss is not None and r.targets
+    allp = (r.entries and all(e["price"] is not None for e in r.entries) and r.stop_loss is not None
+            and r.targets and all(tg["price"] is not None for tg in r.targets))
     if allp and r.side:
         ep = [p for e in r.entries for p in (e["price"], e["price_to"]) if p is not None]
         lo_e, hi_e = min(ep), max(ep)
@@ -413,7 +419,7 @@ def verify(text: str, r: Reading) -> list:
             out.append(Failure("GEOMETRY", "side", f"{r.side} needs the stop on the loss side of every entry and every target on the profit side; stop={r.stop_loss}, entries={lo_e}..{hi_e}, targets={min(tpall)}..{max(tpall)}"))
         elif (tp != sorted(tp)) if r.side == "LONG" else (tp != sorted(tp, reverse=True)):
             out.append(Failure("TARGET_ORDER", "targets", "targets are not in progressive order; re-read their order"))
-    elif allp and not r.side:
+    elif not r.side and r.kind == "SIGNAL":
         out.append(Failure("SIDE_MISSING", "side", "no direction in your answer; fill it only if the message itself states it, otherwise leave it null"))
     ents = [(e["price"], e["price_to"]) for e in r.entries]
     if len(set(ents)) != len(ents):
@@ -486,12 +492,16 @@ async def read_single_truth(text: str, ai_call: AiCall, *, max_reasks: int = 2,
             error = f"rate_limited:{hint}" if hint is not None else str(last_error)
             return Outcome(PENDING, reading, failures, attempt, error=error)
         try:
-            reading = parse_reading(reply)
+            new_reading = parse_reading(reply)
         except ValueError as exc:
-            reading = None
-            failures = [Failure("SCHEMA", "reply", str(exc))]
+            # A failed re-read never erases a partial reading already saved.
+            if reading is None:
+                failures = [Failure("SCHEMA", "reply", str(exc))]
+            else:
+                failures = failures or [Failure("SCHEMA", "reply", str(exc))]
             feedback = "Your last answer could not be read: " + str(exc) + ". Answer again with the required JSON."
             continue
+        reading = new_reading
         failures = verify(text, reading)
         hard = _blocking(failures)
         if not hard:

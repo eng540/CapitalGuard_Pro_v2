@@ -77,8 +77,10 @@ async def test_text_result_that_fails_response_validation_carries_validation_err
             pass
 
         async def analyze(self):
-            # a success whose data cannot build the response model
-            return {"status": "success", "data": {"asset": "X"}, "parser_path_used": "llm"}
+            # a success whose data cannot build the response model (a partial
+            # reading with missing asset/side is kept since plan 3.4, so use a
+            # shape that still cannot build: targets not a list)
+            return {"status": "success", "data": {"asset": "X", "targets": "nope"}, "parser_path_used": "llm"}
 
     monkeypatch.setattr(ai_main, "ParsingManager", FakeManager)
     reply = await parse_trade_text(ParseRequest(user_id=1, text="some text here to parse"))
