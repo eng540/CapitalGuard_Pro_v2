@@ -12,13 +12,12 @@ from contextlib import contextmanager
 from functools import wraps
 from typing import Optional, Generator, Any, Callable
 
-from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker, Session, scoped_session
 from telegram import Update
 from telegram.ext import ContextTypes
 
 from capitalguard.config import settings
-from .json_codec import dumps_decimal_json
+from .base import engine
 from .models import Base
 from .repository import UserRepository
 
@@ -42,47 +41,28 @@ def _mark_user_notified(exc: BaseException) -> None:
     except Exception as attr_error:
         log.debug("Could not mark exception as notified: error_type=%s", type(attr_error).__name__)
 
-# --- Database Engine & Session Setup ---
+# --- Session Setup (CG-A06: the one engine lives in db/base.py) ---
 
-try:
-    log.info("Initializing database engine.")
-    # TCP keepalives are a PostgreSQL driver option; passing them to SQLite breaks every
-    # connection in test/dev environments.
-    _connect_args = (
-        {"keepalives": 1, "keepalives_idle": 30, "keepalives_interval": 10, "keepalives_count": 5}
-        if settings.DATABASE_URL.startswith(("postgres://", "postgresql"))
-        else {}
-    )
-    engine = create_engine(
-        settings.DATABASE_URL,
-        pool_pre_ping=True,
-        pool_recycle=3600,
-        connect_args=_connect_args,
-        json_serializer=dumps_decimal_json,
-    )
-    
-    # Scope sessions by asyncio task when running async code. A thread-only
-    # scoped_session lets concurrent Telegram/background tasks share one
-    # SQLAlchemy Session and close each other's connections.
-    _session_factory = sessionmaker(bind=engine, expire_on_commit=False)
+# Scope sessions by asyncio task when running async code. A thread-only
+# scoped_session lets concurrent Telegram/background tasks share one
+# SQLAlchemy Session and close each other's connections. The factory keeps
+# expire_on_commit=False, distinct from db.base.SessionLocal, but both bind
+# to the same engine and connection pool.
+_session_factory = sessionmaker(bind=engine, expire_on_commit=False)
 
-    def _session_scope_key():
-        try:
-            task = asyncio.current_task()
-        except RuntimeError:
-            task = None
-        return task if task is not None else threading.get_ident()
 
-    SessionScoped = scoped_session(_session_factory, scopefunc=_session_scope_key)
-    log.info("Database engine and scoped session factory initialized successfully.")
+def _session_scope_key():
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:
+        task = None
+    return task if task is not None else threading.get_ident()
 
-except Exception as e:
-    log.critical("Failed to initialize database engine: error_type=%s", type(e).__name__)
-    # This is a fatal error, the application cannot run.
-    raise
+
+SessionScoped = scoped_session(_session_factory, scopefunc=_session_scope_key)
 
 def create_tables():
-    """Creates all tables defined in models.py."""
+    """Creates all tables defined in the models package."""
     log.info("Creating database tables if they do not exist...")
     try:
         Base.metadata.create_all(engine)

@@ -117,32 +117,6 @@ class MarketCandle:
     data_source: str
 
 
-class CandleCache:
-    """Deterministic in-memory cache for bounded historical fixture/provider candles."""
-
-    def __init__(self) -> None:
-        self._candles: dict[tuple[str, str | None, datetime], MarketCandle] = {}
-
-    def put_many(self, candles: Iterable[MarketCandle]) -> None:
-        for candle in candles:
-            key = (candle.asset.upper(), candle.market.upper() if candle.market else None, candle.open_time)
-            self._candles[key] = candle
-
-    def get(self, *, asset: str, market: str | None, start: datetime, end: datetime) -> list[MarketCandle]:
-        normalized_asset = asset.upper()
-        normalized_market = market.upper() if market else None
-        return sorted(
-            [
-                candle
-                for (item_asset, item_market, timestamp), candle in self._candles.items()
-                if item_asset == normalized_asset
-                and (normalized_market is None or item_market == normalized_market)
-                and start <= timestamp <= end
-            ],
-            key=lambda item: item.open_time,
-        )
-
-
 class _FuturesUnavailable(BaseException):
     """Raised by the detector when the FUTURES series cannot serve a fetch. A BaseException so no broad `except Exception`
     inside a replay can swallow it; replay_g6 is the only place that catches it and it then redoes the WHOLE run on SPOT."""
@@ -206,10 +180,8 @@ class HistoricalMarketReplayService:
     def __init__(
         self,
         signal_service: HistoricalSignalService | None = None,
-        candle_cache: CandleCache | None = None,
     ):
         self.signal_service = signal_service or HistoricalSignalService()
-        self.candle_cache = candle_cache or CandleCache()
         self.intra_candle_resolver = None
 
     @staticmethod
