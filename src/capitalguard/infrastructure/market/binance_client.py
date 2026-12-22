@@ -186,10 +186,13 @@ class BinanceClient:
 
     @classmethod
     def _get_with_deadline(cls, url, **kwargs):
-        session = requests.Session()
+        # Module-level requests.get, not a fresh Session per call: a new
+        # Session bought no connection reuse, and it bypassed the offline
+        # transport boundary the tests mock, leaking real Binance calls
+        # (HTTP 451 on CI runners) from supposedly offline tests (CG-A07).
         for _ in range(31):
             cls._audit_deadline_check()
-            response = session.get(url, allow_redirects=False, **kwargs)
+            response = requests.get(url, allow_redirects=False, **kwargs)
             if getattr(response, "status_code", 200) not in (301, 302, 303, 307, 308):
                 return response
             location = (getattr(response, "headers", {}) or {}).get("Location")

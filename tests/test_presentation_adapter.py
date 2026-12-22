@@ -68,13 +68,13 @@ def test_build_card_formats_source_timestamp_for_telegram():
 
 def test_build_single_result_card_shows_extraction_and_source_outcome_distinctly():
     view=build_single_result_card({"asset":"BTCUSDT","side":"LONG","entry":"88246.80","stop_loss":"87000","targets":[{"price":"89000","percentage":20},{"price":"90000","percentage":80}],"exit_price":"90000"},temporal_route="HISTORICAL_CANDIDATE",source_timestamp="2026-08-27T10:00:00+00:00",financial_outcome={"status":"REPORTED_ONLY","reported_pnl_pct":"1.76"},allowed_actions=["TRACK_ONLY"])
-    assert "نتيجة ما عمله النظام" in view.text and "BTCUSDT" in view.text and "88246.80" in view.text and "النتيجة الموجودة في الرسالة المصدر" in view.text and "لم تُعتبر Replay موثقًا" in view.text and "1.76" in view.text
+    assert "<b>النتيجة</b>" in view.text and "نتيجة ما عمله النظام" not in view.text and "BTCUSDT" in view.text and "88246.80" in view.text and "النتيجة الموجودة في الرسالة المصدر" in view.text and "لم تُعتبر Replay موثقًا" in view.text and "1.76" in view.text
     assert "batch_id" not in view.text and "replay_gate" not in view.text
 
 
 def test_build_single_result_card_labels_unverifiable_replay_truthfully():
     view=build_single_result_card({"asset":"BTCUSDT","side":"LONG","entry":"100","stop_loss":"90","targets":[{"price":"110"}]},temporal_route="HISTORICAL_CANDIDATE",replay_result={"replay_status":"COMPLETED_UNVERIFIABLE","event_count":2,"last_event":"TP1","lifecycle_status":"CLOSED_TARGETS","replay_run_ref":"HIDDEN-REF"})
-    assert "الإغلاق المالي" in view.text and "تعذر التحقق الكامل من ترتيب الصفقات اللحظية" in view.text and "COMPLETED_UNVERIFIABLE" in view.text and "HIDDEN-REF" not in view.text
+    assert "الإغلاق المالي" in view.text and "تعذر التحقق الكامل من ترتيب الصفقات اللحظية" in view.text and "COMPLETED_UNVERIFIABLE" not in view.text and "HIDDEN-REF" not in view.text
 
 
 def test_build_single_result_card_shows_provider_failure_as_pending_not_verified():

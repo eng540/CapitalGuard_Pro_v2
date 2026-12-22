@@ -155,7 +155,7 @@ async def test_number_only_entry_text_keeps_limit_through_staged_draft_and_core_
         'order_type':'MARKET', # Reader guesses do not override the message or chosen order type.
     })))
     view=await tsh.build_preview_from_text('BTCUSDT LONG\nMarket: Futures\nEntry: 104\nStop: 99\nTP1: 110@100', actor.id, 11, datetime.now(timezone.utc))
-    assert view['order_type']=='LIMIT' and 'اقتُرح LIMIT' in tsh.render_preview_card(view)
+    assert view['order_type']=='LIMIT' and 'LIMIT' in tsh.render_preview_card(view) and 'اقتُرح' not in tsh.render_preview_card(view)
     draft=tsh.seed_draft_from_preview(view)
     card=await service.preview_recommendation_async(str(actor.telegram_user_id),db,explicit_channel_selection=True,
         asset=draft['asset'],market=draft['market'],side=draft['side'],order_type=draft['order_type'],entry=Decimal(draft['entry']),

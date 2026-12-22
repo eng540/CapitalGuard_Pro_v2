@@ -445,10 +445,11 @@ def test_card_says_close_split_not_stated_only_when_parser_defaulted():
         return pa.build_single_result_card({"asset": "BTCUSDT", "side": "LONG", "entry": "100", "stop_loss": "90", "targets": tp}).text
     default = [{"price": "110", "close_percent": 0.0, "pct_observed": False}, {"price": "120", "close_percent": 100.0, "pct_observed": False}]
     stated = [{"price": "110", "close_percent": 50.0, "pct_observed": True}, {"price": "120", "close_percent": 50.0, "pct_observed": True}]
-    assert "غير مؤكدة" in card(default)
-    assert "غير مؤكدة" not in card(stated)
-    assert "غير مؤكدة" not in card([{"price": "110", "pct_observed": False}])  # a single target has no split
-    assert "غير مؤكدة" not in card([{"price": "110"}, {"price": "120"}])  # unknown flag is not claimed
+    # Clean card (CG-A07): no provenance narration on the main card in any
+    # case; the recorded shares themselves still render.
+    for tp in (default, stated, [{"price": "110", "pct_observed": False}], [{"price": "110"}, {"price": "120"}]):
+        assert "غير مؤكدة" not in card(tp)
+    assert "110" in card(default) and "120" in card(default)
 
 
 # --- stuck-receipt marker: a provider-limited skip leaves a retryable marker (forward only) ---

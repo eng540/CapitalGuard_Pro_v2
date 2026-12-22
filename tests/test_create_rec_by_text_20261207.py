@@ -572,5 +572,5 @@ def test_preview_state_key_distinct_from_forward_keys():
 def test_card_shows_entry_note_like_the_historical_path():
     p = _preview(entry_note="مستويات دخول مذكورة: 60000 و 59500 — المحاكاة تستخدم المستوى الأول")
     text = tsh.render_preview_card(p)
-    assert "مستويات دخول مذكورة" in text
+    assert "مستويات دخول مذكورة" not in text  # clean card: provenance in record/analysis
     assert "ℹ️" not in tsh.render_preview_card(_preview())

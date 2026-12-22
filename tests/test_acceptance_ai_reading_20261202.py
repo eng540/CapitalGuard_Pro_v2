@@ -200,7 +200,7 @@ def test_card_names_the_unread_price_and_the_result_cannot_appear_without_the_la
                                     replay_result=replay, needs_review=True, review_reasons=reasons)
     t = card.text
     assert "تحتاج مراجعة" in t and "نتيجة المحاكاة أدناه مؤقتة" in t
-    assert t.index("نتيجة المحاكاة أدناه مؤقتة") < t.index("نتيجة ما عمله النظام")
+    assert t.index("نتيجة المحاكاة أدناه مؤقتة") < t.index("<b>النتيجة</b>")
     open("/tmp/provisional_card.txt", "w").write(t)
 
 

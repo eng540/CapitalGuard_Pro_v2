@@ -57,6 +57,7 @@ def test_readiness_is_fail_closed_with_structured_dependency_state(client: TestC
         "value": 0, "left": 2, "dup_events": 0, "shadow_stuck": 1,
         "at": None, "running": True,
     })
+    monkeypatch.setattr(api_main, "_ai_service_status", lambda: ("unknown", None))
     app.state.runtime_status = "starting"
     app.state.ready = False
     app.state.ptb_app = None
@@ -68,7 +69,7 @@ def test_readiness_is_fail_closed_with_structured_dependency_state(client: TestC
     assert response.status_code == 503
     # Public /ready is a summary only (stage 4.3/4.4); full detail is internal.
     assert response.json()["detail"] == {
-        "status": "not_ready", "build_commit": None,
+        "status": "not_ready", "ai_service": "unknown", "build_commit": None,
         "build_commit_state": "missing",
     }
     assert api_main._readiness_detail()[1] == {
@@ -97,6 +98,8 @@ def test_readiness_is_fail_closed_with_structured_dependency_state(client: TestC
             "duplicate_trade_events_7d": None,
             "stuck_shadow_recommendations": None,
             "plan_meter_lock_timeouts": 0,
+            "ai_service_status": "unknown",
+            "ai_service_probe_age_seconds": None,
         },
     }
 

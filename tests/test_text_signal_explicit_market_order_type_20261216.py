@@ -60,7 +60,7 @@ async def test_creation_preview_uses_source_not_reader_defaults(monkeypatch, hea
         assert f'نوع الطلب: <b>{expected[1]}</b>' in tsh.render_preview_card(preview)
         assert tsh.seed_draft_from_preview(preview)['order_type'] == expected[1]
     if expected[1] == 'LIMIT':
-        assert 'اقتُرح LIMIT' in tsh.render_preview_card(preview)
+        assert 'LIMIT' in tsh.render_preview_card(preview) and 'اقتُرح' not in tsh.render_preview_card(preview)
 
 
 @pytest.mark.parametrize('text', [
@@ -156,4 +156,4 @@ async def test_compact_market_header_populates_market_without_forcing_market_ord
     })))
     view = await tsh.build_preview_from_text(raw, 7, 8, None)
     assert (view['market'], view['order_type']) == ('Futures', 'LIMIT')
-    assert 'اقتُرح LIMIT' in tsh.render_preview_card(view)
+    assert 'LIMIT' in tsh.render_preview_card(view) and 'اقتُرح' not in tsh.render_preview_card(view)

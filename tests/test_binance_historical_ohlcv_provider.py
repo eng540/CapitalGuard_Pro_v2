@@ -16,8 +16,8 @@ def test_binance_historical_ohlcv_requests_bounded_spot_candles(monkeypatch):
         def json(self):
             return [[1_700_000_000_000, "100", "110", "90", "105", "12", 0]]
 
-    def fake_get(url, params, timeout):
-        captured.update({"url": url, "params": params, "timeout": timeout})
+    def fake_get(url, params, timeout, allow_redirects=True):
+        captured.update({"url": url, "params": params, "timeout": timeout, "allow_redirects": allow_redirects})
         return Response()
 
     monkeypatch.setattr("capitalguard.infrastructure.market.binance_client.requests.get", fake_get)
@@ -30,6 +30,7 @@ def test_binance_historical_ohlcv_requests_bounded_spot_candles(monkeypatch):
     assert captured["url"] == SPOT_KLINES
     assert captured["params"]["symbol"] == "BTCUSDT"
     assert captured["params"]["limit"] == 1
+    assert captured["allow_redirects"] is False
     assert candles[0].close == Decimal("105")
     assert candles[0].provider_endpoint == SPOT_KLINES
 
@@ -57,7 +58,7 @@ def test_zero_volume_quiet_minute_is_a_valid_candle_but_zero_price_is_not(monkey
             return self.rows
 
     def run(rows):
-        monkeypatch.setattr("capitalguard.infrastructure.market.binance_client.requests.get", lambda url, params, timeout: Response(rows))
+        monkeypatch.setattr("capitalguard.infrastructure.market.binance_client.requests.get", lambda url, params, timeout, allow_redirects=True: Response(rows))
         return BinanceClient().get_historical_ohlcv(
             symbol="AXLUSDT", interval="1m", market="spot", limit=1,
             start=datetime(2024, 4, 22, 2, 0, tzinfo=timezone.utc), end=datetime(2024, 4, 22, 3, 0, tzinfo=timezone.utc))

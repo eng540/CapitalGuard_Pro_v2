@@ -66,7 +66,7 @@ def test_card_says_the_market_came_from_the_image():
     assert "market_source" not in cap
     from capitalguard.interfaces.telegram.presentation_adapter import build_single_result_card
     card = build_single_result_card({**out, "side": "LONG", "entry": "3000", "stop_loss": "2900", "targets": [{"price": "3200"}]}, source_title="s")
-    assert "(مذكور في الصورة)" in card.text
+    assert "(مذكور في الصورة)" not in card.text and "السوق: <code>SPOT</code>" in card.text
 
 
 def test_market_in_the_ai_response_schema_reaches_the_materializer():

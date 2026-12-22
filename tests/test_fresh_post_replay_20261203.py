@@ -14,7 +14,8 @@ class Resp:
     def json(self): return self._rows
     def raise_for_status(self): pass
 
-def fake_get(url, params=None, timeout=None):
+def fake_get(url, params=None, timeout=None, allow_redirects=True):
+    assert allow_redirects is False  # deadline path follows redirects manually
     s, e, iv = params["startTime"], params["endTime"], params["interval"]
     step = 60 if iv=="1m" else 300 if iv=="5m" else 86400
     rows=[]; t = s - (s % (step*1000))

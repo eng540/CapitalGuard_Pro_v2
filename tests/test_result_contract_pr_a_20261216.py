@@ -233,7 +233,7 @@ def test_actual_card_consumer_now_consumes_the_contract():
                 [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("SL", 9, "95")])
     c = m["result_contract"]
     text = measurement_card(m)
-    assert c["value"] in text and "الأساس:" in text  # consumes the Core contract, no separate UI math
+    assert c["value"] in text and "المقام: توصية واحدة بنتيجة مقاسة" in text  # consumes the Core contract, no separate UI math
 
 
 # --- Second reviewer-hold follow-ups: unavailable denominator, risk category, valid-value batch, in-bounds residual ---

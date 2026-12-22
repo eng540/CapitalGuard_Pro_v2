@@ -173,7 +173,7 @@ def test_claim_verdict(claim, measurement, expected):
 def test_card_shows_rr_verdict_and_data_line_and_stays_short():
     m = measure(LONG, [ev("ACTIVATED", 0, "100"), ev("TP1", 6, "110"), ev("SL", 9, "90")], cs([(101, 99)] * 10))
     text = measurement_card(m, header="H", verdict=("DIFFER", "CLAIM_TARGETS_MEASURED_STOP"), data_line="البيانات: الفاصل 5m")
-    assert "R:R المخطط" in text and "الادعاء مقابل القياس" in text and "يختلف" in text and "الفاصل 5m" in text and "أول هدف" in text
+    assert "R:R المخطط" in text and "الادعاء مقابل القياس" in text and "يختلف" in text and "أول هدف" in text
     assert len(text) < 1800
     assert "لا يمكن التحقق" in measurement_card(m, verdict=("UNVERIFIABLE", "NO_STATED_RESULT"))
 
