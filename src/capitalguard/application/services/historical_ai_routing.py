@@ -88,7 +88,9 @@ def _hydrate(raw: Any, *, retain_missing_stop: bool = False) -> Optional[dict[st
     if not isinstance(raw, dict):
         return None
     asset = raw.get("asset")
-    side = str(raw.get("side") or "").upper()
+    side = {"LONG": "LONG", "BUY": "LONG", "شراء": "LONG",
+            "SHORT": "SHORT", "SELL": "SHORT", "بيع": "SHORT"}.get(str(raw.get("side") or "").strip().upper(),
+                                                                   str(raw.get("side") or "").strip().upper())
     entry, stop = _dec(raw.get("entry")), _dec(raw.get("stop_loss"))
     if (raw.get("entry") not in (None, "") and (entry is None or entry <= 0)) or (raw.get("stop_loss") not in (None, "") and (stop is None or stop <= 0)):
         return None  # an explicitly stated unusable number is not an absent field
@@ -98,11 +100,14 @@ def _hydrate(raw: Any, *, retain_missing_stop: bool = False) -> Optional[dict[st
     market_pending = entry is None and entry_kind in {"MARKET", "ZONE"}
     targets = []
     for t in raw.get("targets") or []:
-        if not isinstance(t, dict):
-            return None
-        price = _dec(t.get("price"))
-        if price is None:
-            return None
+        if not isinstance(t, dict) or "price" not in t:
+            return None  # only an explicit {price: null} is a priceless target
+        if t.get("price") is None:
+            price = None  # target stated without a price: position kept, price explicitly absent
+        else:
+            price = _dec(t.get("price"))
+            if price is None:
+                return None  # a stated but unusable price is not an absent one
         try:
             pct = float(t.get("close_percent") or 0.0)
         except (TypeError, ValueError):
@@ -110,24 +115,49 @@ def _hydrate(raw: Any, *, retain_missing_stop: bool = False) -> Optional[dict[st
         if not math.isfinite(pct):  # NaN/inf close_percent would crash or fool the consistency arithmetic
             return None
         targets.append({"price": price, "close_percent": pct})
-    # A partial plan is still a reading: asset+direction with any stated level is kept, missing fields stay
-    # null and are named downstream for review. Only a reading with no asset/direction or no level at all is
-    # unusable. (Root cause 2026-12-21: one missing/conditional field voided a complete-looking plan whole.)
-    if (not isinstance(asset, str) or not asset.strip() or side not in {"LONG", "SHORT"}
-            or (entry is None and stop is None and not targets and not market_pending)):
+    # A partial plan is still a reading (plan 3.4 v2): a missing asset or a
+    # missing/conflicting direction does not prove the post is not a
+    # recommendation, so the fields that ARE present are kept and the absent
+    # ones stay null with a named partial_reason. Nothing is guessed. Only a
+    # reading with no level at all and no asset/direction carries nothing.
+    partial_reasons = [r for r in (raw.get("partial_reasons") or []) if isinstance(r, str)]
+    side_conflict = bool(raw.get("side_conflict"))
+    if "side" in raw and raw.get("side") is not None and not isinstance(raw.get("side"), str):
+        return None  # a present non-string side (false/0) is malformed, not absent
+    if side not in {"LONG", "SHORT"} and str(raw.get("side") or "").strip() and not side_conflict:
+        return None  # a stated side that is neither LONG nor SHORT is unusable, not absent
+    if side not in {"LONG", "SHORT"}:
+        side = None
+        reason = "direction_conflicting" if side_conflict else "direction_missing"
+        if reason not in partial_reasons:
+            partial_reasons.append(reason)
+    if not isinstance(asset, str) or not asset.strip():
+        asset = None
+        if "asset_missing" not in partial_reasons:
+            partial_reasons.append("asset_missing")
+    if any(t["price"] is None for t in targets) and "target_price_missing" not in partial_reasons:
+        partial_reasons.append("target_price_missing")
+    if asset is None and side is None and entry is None and stop is None and not targets and not market_pending:
         return None
-    asset = asset.strip().upper().replace("/", "").replace("-", "").replace(" ", "")
-    if asset.endswith((".P", ".PERP")):
+    if asset is not None:
+        asset = asset.strip().upper().replace("/", "").replace("-", "").replace(" ", "")
+    if asset is not None and asset.endswith((".P", ".PERP")):
         asset = asset.rsplit(".", 1)[0]   # the perpetual marker (BTCUSDT.P) is not part of the symbol; without this it became BTCUSDT.PUSDT
         if not asset:
-            return None   # a bare ".P" has no symbol: unusable, never the "USDT" pair
-    if asset.endswith("USTD") and not asset.endswith("USDT"):
+            return None  # a bare ".P" is a stated unusable asset, not an absent one
+    if asset is None:
+        pass
+    elif asset.endswith("USTD") and not asset.endswith("USDT"):
         asset = asset[:-4] + "USDT"   # the common USTD typo (CKB/USTD) is the USDT pair
     elif asset.endswith("USD") and not asset.endswith(("USDT", "USDC")):
         asset = asset[:-3] + "USDT"   # XRP/USD and XRP USD both mean the USDT pair in this system
     elif not asset.endswith(("USDT", "USDC")):
         asset += "USDT"   # a bare base (XRP) is the USDT pair; the contract still matches the written base in the text
     out = {"asset": asset, "side": side, "entry": entry, "stop_loss": stop, "targets": targets}
+    if partial_reasons:
+        out["partial_reasons"] = partial_reasons
+    if side_conflict:
+        out["side_conflict"] = True
     raw_market = str(raw.get("market") or "").strip().upper()
     market = {"FUTURE": "FUTURES", "PERP": "FUTURES", "PERPETUAL": "FUTURES",
               "العقود الآجلة": "FUTURES", "عقود آجلة": "FUTURES", "فيوتشر": "FUTURES",
@@ -277,6 +307,8 @@ def _splits_printed_beside_targets(targets: list, text: str) -> Optional[list]:
     post itself prints: for each target price, the one unsigned N% printed AFTER that price on the same line, e.g.
     "TP2: 0.145 (20%)". Accepted only as a complete set: every target found exactly once, values sum to 100, not the
     trivial 0..0/100 default. Anything else returns None and the card keeps saying the split is not stated."""
+    if any(t.get("price") is None for t in targets):
+        return None
     try:
         prices = [Decimal(str(t.get("price"))) for t in targets]
     except (InvalidOperation, TypeError, ValueError):
@@ -389,17 +421,29 @@ async def route_text_ai_first(
         return failed("AI_UNUSABLE_DATA")
     market_pending = hydrated.get("entry") is None  # MARKET/ZONE with no number: consistency runs after the handler fills the candle price
     stop_missing = hydrated.get("stop_loss") is None
-    report = None if market_pending or stop_missing else _consistency_report(consistency, hydrated)
+    partial_reasons = list(hydrated.get("partial_reasons") or [])
+    # Consistency arithmetic needs a direction and priced targets; a partial
+    # reading is kept named instead of being voided by the check.
+    report = None if (market_pending or stop_missing or partial_reasons) else _consistency_report(consistency, hydrated)
     _unusable = {"SIDE_INVALID"}  # missing entry/stop/targets is a named partial, never a whole rejection
-    if not market_pending and not stop_missing and (report is None or (not report.is_consistent and _unusable & set(report.errors))):
+    if not market_pending and not stop_missing and not partial_reasons and (report is None or (not report.is_consistent and _unusable & set(report.errors))):
         return failed("AI_INCONSISTENT_DATA")   # a value that is not a number at all stays unread (D28b)
     _logic_flags = [] if (market_pending or stop_missing or report is None or report.is_consistent) else list(report.errors)
     _kind = str(hydrated.get("message_kind") or "").strip().upper()
     _chart_basis = hydrated.get("values_basis") == "CHART"
+    _has_plan = bool(hydrated.get("entry") is not None or hydrated.get("stop_loss") is not None
+                     or hydrated.get("targets"))
+    _kind_conflict = _kind in {"UPDATE", "CLOSED_REPORT"} and _has_plan
     if _kind in {"ANALYSIS", "TEST", "SHOWCASE"} and not (_kind == "ANALYSIS" and _chart_basis):
-        # The model read the whole post as commentary / a test / a showcase, not a trade plan (owner 59996907 plan,
-        # step c): never staged, never simulated, whatever numbers the post contains.
-        return RoutingDecision(NON_SIGNAL, False, "UNPARSED", "ai_service", {}, "AI_NON_TRADE_" + _kind)
+        # Never staged, whatever numbers it contains (existing contract).
+        # With no independent plan it is proven out of scope, excluded named;
+        # with a plan the audit classification keeps it in the denominator.
+        if _has_plan:
+            return RoutingDecision(NON_SIGNAL, False, "UNPARSED", "ai_service", {},
+                                   "AI_NON_TRADE_" + _kind)
+        return RoutingDecision(NON_SIGNAL, False, "UNPARSED", "ai_service",
+                               {"message_kind": _kind, "excluded_reason": "MESSAGE_KIND_" + _kind + "_NO_PLAN"},
+                               "AI_NON_TRADE_" + _kind)
     # Single record: the model's reading, as is. Nothing from the local reading is merged, compared or flagged;
     # only the facts of a closing post (exit price, reported result) are carried over.
     record = _carry_closing_facts(d, hydrated)
@@ -411,10 +455,17 @@ async def route_text_ai_first(
         # the model's reading. It travels named; the simulator's own sanity rule decides whether a result exists.
         record["review_flags"] = sorted(set(list(record.get("review_flags") or []) + _logic_flags))
         record["needs_review"] = True
-    pending_errors = (["STOP_MISSING"] if stop_missing else []) + (["TARGETS_MISSING"] if not hydrated.get("targets") else []) + (["MARKET_ENTRY_PENDING"] if market_pending else []) + _logic_flags
+    if _kind_conflict:
+        # UPDATE/CLOSED_REPORT beside a plan: passes through as before, with
+        # the kind/plan conflict named for the audit denominator.
+        record["partial_reasons"] = list(dict.fromkeys(partial_reasons + ["message_kind_plan_conflict"]))
+        record["needs_review"] = True
+    pending_errors = (["STOP_MISSING"] if stop_missing else []) + (["TARGETS_MISSING"] if not hydrated.get("targets") else []) + (["MARKET_ENTRY_PENDING"] if market_pending else []) + [r.upper() for r in partial_reasons] + _logic_flags
     record["financial_consistency"] = {"is_consistent": not pending_errors, "errors": pending_errors,
                                        "warnings": list(report.warnings) if report else []}
-    return RoutingDecision(AI_PARSED, True, "PARTIAL" if pending_errors else "PARSED", "ai_service", record)
+    return RoutingDecision(AI_PARSED, True, "PARTIAL" if pending_errors or _kind_conflict else "PARSED",
+                           "ai_service", record,
+                           "MESSAGE_KIND_PLAN_CONFLICT" if _kind_conflict else None)
 
 
 def make_http_ai_call(url: str, user_id: int, timeout: float = 20.0, ai_only: bool = False, *, historical_study: bool = False,

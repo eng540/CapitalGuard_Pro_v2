@@ -84,7 +84,9 @@ def entry_note(reading: S.Reading) -> Optional[str]:
 
 def _data(reading: S.Reading) -> dict[str, Any]:
     first = reading.entries[0]["price"] if reading.entries else None
-    targets = [{"price": t["price"], "close_percent": float(t["pct"]) if t.get("pct") is not None else 0.0} for t in reading.targets if t["price"] is not None]
+    # A target without a price keeps its position with price None; dropping
+    # it would renumber TP3 into TP2.
+    targets = [{"price": t["price"], "close_percent": float(t["pct"]) if t.get("pct") is not None else 0.0} for t in reading.targets]
     data: dict[str, Any] = {"asset": reading.asset, "side": reading.side, "entry": first, "stop_loss": reading.stop_loss, "targets": targets,
                             "side_source": reading.side_source, "reading_source": "single_truth"}
     if reading.market:
@@ -119,9 +121,26 @@ def _reading_json(r: Optional[S.Reading]) -> Optional[dict]:
             "leverage": d.get("leverage"), "stop_close": r.stop_close}
 
 
+def _partial_reasons(r, reasons: list) -> list:
+    out = []
+    if r is None:
+        return out
+    codes = {c for c, _ in reasons}
+    if not r.asset:
+        out.append("asset_missing")
+    if not r.side:
+        out.append("direction_conflicting" if "SIDE_AMBIGUOUS" in codes else "direction_missing")
+    if any(t.get("price") is None for t in r.targets):
+        out.append("target_price_missing")
+    return out
+
+
 def _record(out: S.Outcome, needs_review: bool, reasons: list) -> dict[str, Any]:
     r = out.reading
     return {"mode": RECORD_MODE, "needs_review": needs_review, "attempts": out.attempts, "status": out.status,
+            "message_kind": r.kind if r else None,
+            "partial_reasons": _partial_reasons(r, reasons),
+            "reader_route": (r.raw.get("_reader_route") if r and isinstance(r.raw, dict) else None),
             "reasons": [{"code": c, "field": f} for c, f in reasons],
             "reading": _reading_json(r), "entry_note": entry_note(r) if r else None, "side_source": r.side_source if r else None, "entry_kind": r.entry_kind if r else None,
             "entries": [{"price": _plain_num(e["price"]), "price_to": _plain_num(e["price_to"]),
@@ -133,6 +152,12 @@ async def route_text_single_truth(text: str, ai_call: Optional[Callable], user_i
     if ai_call is None:
         return RoutingDecision(PROVIDER_FAILURE, False, "UNPARSED", "single_truth", {}, "AI_NOT_CONFIGURED"), None
     out = await S.read_single_truth(text, ai_call, max_reasks=max_reasks, **reader_kw)
+    if out.status == S.PENDING and out.reading is not None and out.reading.kind == "SIGNAL":
+        # A failed re-read does not erase the partial reading already saved:
+        # it settles named for review instead of as a provider failure.
+        reasons = [(f.code, f.field) for f in out.failures]
+        return (RoutingDecision(AI_PARSED, False, "PARTIAL", "single_truth", _data(out.reading),
+                                "SINGLE_TRUTH_REVIEW"), _record(out, True, reasons))
     if out.status == S.PENDING:
         # A genuine provider outage goes to the bounded retry queue; a disabled reader gets a visible honest state.
         if isinstance(out.error, str) and out.error.startswith("rate_limited:"):
@@ -153,6 +178,21 @@ async def route_text_single_truth(text: str, ai_call: Optional[Callable], user_i
         # unreadable after the re-asks: pending retry, never a guess from the parser
         return RoutingDecision(PROVIDER_FAILURE, False, "UNPARSED", "single_truth", {}, "SINGLE_TRUTH_UNREADABLE"), None
     if reading.kind != "SIGNAL":
+        _has_plan = bool(reading.entries or reading.stop_loss is not None or reading.targets)
+        if _has_plan:
+            # Non-signal kind beside plan fields: conflict, stays in the
+            # denominator named; never proof of exclusion.
+            reasons = [(f.code, f.field) for f in out.failures]
+            record = _record(out, True, reasons)
+            record["partial_reasons"] = list(dict.fromkeys(record["partial_reasons"] + ["message_kind_plan_conflict"]))
+            return (RoutingDecision(NON_SIGNAL, False, "PARTIAL", "single_truth", _data(reading),
+                                    "MESSAGE_KIND_PLAN_CONFLICT"), record)
+        if reading.kind in ("UPDATE", "RESULT", "NOT_SIGNAL") and not any(getattr(f, "blocking", True) for f in out.failures):
+            # No independent plan: proven out of scope, excluded named.
+            reasons = [(f.code, f.field) for f in out.failures]
+            record = _record(out, False, reasons)
+            record["excluded_reason"] = "MESSAGE_KIND_" + reading.kind + "_NO_PLAN"
+            return RoutingDecision(NON_SIGNAL, False, "UNPARSED", "single_truth", {}, "AI_NO_SIGNAL"), record
         if reading.kind == "NOT_SIGNAL" and out.status == S.NEEDS_REVIEW:
             # the message holds plan words but every reading said non-signal: review with the reason, never a signal card
             data = _data(reading)

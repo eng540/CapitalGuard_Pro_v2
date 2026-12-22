@@ -51,10 +51,14 @@ def test_update_or_result_with_values_never_stages_as_a_new_signal():
            "entries": [{"price": "0.2350", "evidence": "0.2350"}], "stop_loss": {"value": None, "evidence": ""},
            "targets": [], "market": {"value": None, "evidence": ""}}
     d, rec = route([upd] * 3, text="#JUP moved to 0.2350")
-    assert d.outcome == NON_SIGNAL and d.stage is False and d.parse_status == "UNPARSED" and rec is None
+    # Plan 3.4 v2: a non-signal kind beside plan fields is a named conflict
+    # kept in the denominator, still never staged as a new signal.
+    assert d.outcome == NON_SIGNAL and d.stage is False and d.failure_class == "MESSAGE_KIND_PLAN_CONFLICT"
+    assert "message_kind_plan_conflict" in rec["partial_reasons"]
     res = dict(upd, message_kind="RESULT")
     d, rec = route([res] * 3, text="#JUP closed at 0.2350")
-    assert d.outcome == NON_SIGNAL and d.stage is False and rec is None
+    assert d.outcome == NON_SIGNAL and d.stage is False
+    assert "message_kind_plan_conflict" in rec["partial_reasons"]
 
 
 def test_suspect_not_signal_goes_to_review_with_the_reason_and_no_none_card():
@@ -88,8 +92,9 @@ def test_a_short_the_text_never_states_is_review_with_a_specific_reason():
 def test_provider_failure_is_pending_not_parser_values():
     d, rec = route([S.AiProviderError("x")] * 3, provider_backoff=(0,))
     assert d.outcome == PROVIDER_FAILURE and not d.stage and d.data == {} and d.failure_class == "SINGLE_TRUTH_PENDING"
-    d, _ = route([jup(entries=[]), S.AiProviderError("x")] + [S.AiProviderError("x")] * 2, provider_backoff=(0,))
-    assert d.outcome == PROVIDER_FAILURE and d.data == {}
+    d, rec = route([jup(entries=[]), S.AiProviderError("x")] + [S.AiProviderError("x")] * 2, provider_backoff=(0,))
+    # Plan 3.4 v2: a failed re-read never erases the partial already saved.
+    assert d.outcome == AI_PARSED and d.stage is False and rec["needs_review"] is True
 
 
 def test_reader_disabled_is_a_visible_state_not_a_silent_pending():

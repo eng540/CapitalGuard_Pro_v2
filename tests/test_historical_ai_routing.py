@@ -55,7 +55,9 @@ def test_provider_failure_on_unparsed_is_its_own_outcome_not_non_signal(exc):
 
 
 @pytest.mark.parametrize("bad", [
-    {"status": "success", "data": {"asset": "X", "side": "UP", "entry": 1, "stop_loss": 0.5, "targets": [{"price": 2}]}},
+    # A missing/conflicting direction is a kept partial since plan 3.4 v2;
+    # a stated but unusable target price remains unusable whole.
+    {"status": "success", "data": {"asset": "X", "side": "LONG", "entry": 1, "stop_loss": 0.5, "targets": [{"price": "abc"}]}},
     {"status": "success", "data": {"asset": "X", "side": "LONG", "entry": "NaN", "stop_loss": 1, "targets": [{"price": 2}]}},
     ["not a dict"],
 ])

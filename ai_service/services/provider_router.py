@@ -72,6 +72,12 @@ class ProviderRouter:
         self.min_interval_seconds = _env_float("AI_ROUTE_MIN_INTERVAL_SECONDS", 0.0)
         self._last_used: Dict[str, float] = {}
         self._resting: Dict[str, float] = {}
+        # Routes resting on a LONG provider quota hint (e.g. a daily free
+        # quota, retry_after of hours) are skipped entirely until the rest
+        # ends: demoting them to last still burned one attempt per post.
+        self._long_resting: Dict[str, float] = {}
+        self._last_success: Dict[str, float] = {}
+        self.long_rest_seconds = _env_float("AI_LONG_REST_SECONDS", 300.0)
 
     @classmethod
     def from_env(cls) -> "ProviderRouter":
@@ -98,6 +104,8 @@ class ProviderRouter:
             circuit = self._circuits.get(route.route_name)
             if circuit and circuit.opened_until > now:
                 continue
+            if self._long_resting.get(route.route_name, 0.0) > now:
+                continue  # long quota rest: not sent to at all until it ends
             if circuit and circuit.opened_until:
                 circuit.opened_until = 0.0
                 circuit.failures = 0
@@ -111,13 +119,33 @@ class ProviderRouter:
             selected = [min(eligible, key=lambda r: self._last_used.get(r.route_name, -1e9))]
         # Routes that just answered 429 go last: other keys and models answer first, and they are still tried if
         # nothing else works. sorted() is stable, so the priority order is kept inside each group.
-        selected = sorted(selected, key=lambda r: self._resting.get(r.route_name, 0.0) > now)
+        # Short-resting routes go last; among the rest, the most recently
+        # successful route goes first (stable within equal keys).
+        selected = sorted(selected, key=lambda r: (self._resting.get(r.route_name, 0.0) > now,
+                                                   r.priority,
+                                                   -self._last_success.get(r.route_name, 0.0)))
         for route in selected[:1]:
             self._last_used[route.route_name] = now
         return selected
 
     def record_success(self, route: ProviderRoute) -> None:
         self._circuits.pop(route.route_name, None)
+        self._last_success[route.route_name] = time.monotonic()
+
+    def resting_retry_after(self, capability: str) -> Optional[float]:
+        """Seconds until the earliest long-resting/circuit-open route for the
+        capability may be tried again, or None when nothing is resting."""
+        now = time.monotonic()
+        waits = []
+        for route in self.routes:
+            if capability not in route.capabilities:
+                continue
+            until = max(self._long_resting.get(route.route_name, 0.0),
+                        (self._circuits.get(route.route_name).opened_until
+                         if self._circuits.get(route.route_name) else 0.0))
+            if until > now:
+                waits.append(until - now)
+        return min(waits) if waits else None
 
     def record_failure(self, route: ProviderRoute, status: int, retry_after: Optional[float] = None) -> None:
         circuit = self._circuits.setdefault(route.route_name, _Circuit())
@@ -136,6 +164,8 @@ class ProviderRouter:
             if rest > self.rate_limit_cooldown_seconds:
                 log.info("AI route resting on provider retry hint route=%s rest_seconds=%s", route.route_name, int(rest))
             self._resting[route.route_name] = time.monotonic() + rest
+            if rest >= self.long_rest_seconds:
+                self._long_resting[route.route_name] = time.monotonic() + rest
         if permanent_failure or circuit.failures >= self.failure_threshold:
             cooldown = self.permanent_cooldown_seconds if permanent_failure else self.cooldown_seconds
             circuit.opened_until = time.monotonic() + cooldown
