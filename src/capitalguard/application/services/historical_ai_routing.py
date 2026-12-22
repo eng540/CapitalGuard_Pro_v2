@@ -390,9 +390,53 @@ def _mark_stated_splits(hydrated: dict[str, Any], text: str) -> dict[str, Any]:
             # reports the equal set; code only verifies the post prints that value with an each-phrase.
             (only,) = need
             stated = bool(re.search(rf"(?<![\w.]){re.escape(('%g' % only))}\s*%\s*(?:each|per\s+target|لكل\s+هدف|لكل)", str(text or ""), re.IGNORECASE))
+    if stated and _carries_price_move_percents(hydrated, targets, vals, str(text or "")):
+        # Reviewer blocker 15338: printed percents summing to 100 are not by
+        # themselves close shares. A carried value equal (within print
+        # rounding) to the price move from entry to its target states the
+        # gain, not a portion to close, unless the post explicitly marks it
+        # a share (📦 / each-phrase). The set stays unobserved — the unknown
+        # share is left unknown, never filled or adopted locally — so it
+        # cannot enter official measurement as stated shares.
+        stated = False
     for t in targets:
         t["pct_observed"] = stated
     return {**hydrated, "targets": targets}
+
+
+def _carries_price_move_percents(hydrated, targets, vals, text: str) -> bool:
+    """Deterministic arithmetic on reading values only (same rule the
+    evidence gate applies to bound shares): True when a carried non-zero
+    close_percent equals the entry->target price move within the printed
+    token's rounding and carries no explicit share marker."""
+    try:
+        entry = float(hydrated.get("entry"))
+    except (TypeError, ValueError):
+        return False
+    if not (math.isfinite(entry) and entry > 0):
+        return False
+    tokens = [(m.group(1), float(m.group(1))) for m in _PCT_IN_TEXT.finditer(text)]
+    for target, value in zip(targets, vals):
+        if not (value > 0):
+            continue
+        try:
+            price = float(target.get("price"))
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(price) and price > 0):
+            continue
+        move = abs(price / entry - 1.0) * 100.0
+        decimals = max((len(tok.split(".")[1]) if "." in tok else 0
+                        for tok, num in tokens if num == value), default=0)
+        if abs(value - move) > max(0.05, 0.5 * 10 ** -decimals):
+            continue
+        marked = bool(
+            re.search(rf"📦\s*{re.escape('%g' % value)}\s*%", text)
+            or re.search(rf"(?<![\w.]){re.escape('%g' % value)}\s*%\s*(?:each|per\s+target|لكل\s+هدف|لكل)",
+                         text, re.IGNORECASE))
+        if not marked:
+            return True
+    return False
 
 async def route_text_ai_first(
     local: Any,
@@ -785,6 +829,12 @@ async def route_text_ai_first_verified(local, text, ai_call, consistency=None, d
                 "targets and/or a weight for its entry levels. Return "
                 "close_percent for every target and weight_pct for every "
                 "entry level exactly as written, expanding a shared "
-                "each-share to every target. A percent on a target row is "
-                "its close_percent even when the price is struck through.")
+                "each-share to every target. A written close/exit share on "
+                "a target row stays its close_percent even when the price "
+                "is struck through. But a percent that states the price "
+                "move from entry to that target (gain/return/risk/result, "
+                "signed or not, even if such percents sum to 100) is not "
+                "a close share: never return it as close_percent, and "
+                "leave a share the post does not state as a close/exit "
+                "portion unknown (null) instead of filling it.")
     return best, list(best_unread or [])

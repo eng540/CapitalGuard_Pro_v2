@@ -339,3 +339,91 @@ def test_shares_not_carried_reask_names_missing_fields():
     assert len(seen) == 2
     assert "Reader note" in seen[1] and "close_percent" in seen[1]
     assert [t["close_percent"] for t in decision.data["targets"]] == [20, 30, 30, 20]
+
+
+# --- ز: price-move percents are not close shares (reviewer blocker 15338) ---
+MOVE_PCT_SUM_100 = (
+    "#BTCUSDT LONG\nEntry: 100\nStop: 90\n"
+    "TP1: 110 (10%)\nTP2: 130 (30%)\nTP3: 160 (60%)")
+
+
+def test_price_move_percents_summing_100_are_not_adopted_as_shares():
+    # Through the reading path: even if the reader returns the move percents
+    # as close_percent, the contract must not mark them observed/stated, and
+    # official measurement stays blocked (UNKNOWN, denominator-ineligible).
+    from capitalguard.application.services import historical_ai_routing as r
+
+    async def call(t):
+        return {"status": "success", "data": {
+            "asset": "BTCUSDT", "side": "LONG", "entry": 100,
+            "stop_loss": 90, "market": "FUTURES",
+            "targets": [{"price": p, "close_percent": c} for p, c in
+                        ((110, 10), (130, 30), (160, 60))]}}
+
+    decision, _unread = asyncio.run(
+        r.route_text_ai_first_verified(r.NO_LOCAL, MOVE_PCT_SUM_100, call))
+    targets = decision.data["targets"]
+    assert [t["pct_observed"] for t in targets] == [False, False, False]
+    review = source_review({"final_reading": decision.data}, MOVE_PCT_SUM_100)
+    shares = review["data_contract"]["shares"]
+    assert shares["status"] == "UNKNOWN"
+    assert shares["money_blocked"] is True
+    assert shares["denominator_eligible"] is False
+    assert all(t["share_pct"] is None for t in shares["targets"])
+
+
+def test_written_exit_shares_survive_struck_through_target_prices():
+    # The converse: written close shares on struck-through rows stay stated
+    # through the reading path and the contract (XRP sample form).
+    from capitalguard.application.services import historical_ai_routing as r
+
+    async def call(t):
+        return {"status": "success", "data": {
+            "asset": "XRPUSDT", "side": "SHORT", "entry": 2.175,
+            "stop_loss": 2.26, "market": "FUTURES",
+            "targets": [{"price": p, "close_percent": c} for p, c in
+                        ((2.15, 20), (2.1, 30), (2.05, 30), (1.9, 20))]}}
+
+    decision, _unread = asyncio.run(
+        r.route_text_ai_first_verified(r.NO_LOCAL, XRP, call))
+    targets = decision.data["targets"]
+    assert [t["close_percent"] for t in targets] == [20.0, 30.0, 30.0, 20.0]
+    assert [t["pct_observed"] for t in targets] == [True, True, True, True]
+    review = source_review({"final_reading": decision.data}, XRP)
+    shares = review["data_contract"]["shares"]
+    assert shares["status"] == "COMPLETE"
+    assert shares["money_blocked"] is False
+    assert [t["share_pct"] for t in shares["targets"]] == ["20", "30", "30", "20"]
+
+
+def test_prompt_and_reask_distinguish_move_from_close_share():
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ai_service"))
+    from services import llm_parser as L
+    prompt = L.SYSTEM_PROMPT_TEXT
+    assert "price-move" in prompt and "NOT a close share" in prompt
+    assert "sum to 100" in prompt
+    assert "struck through" in prompt
+    # Re-ask note carries the same distinction (captured through the route).
+    from capitalguard.application.services import historical_ai_routing as r
+    plain = {"status": "success", "data": {
+        "asset": "XRPUSDT", "side": "SHORT", "entry": 2.175,
+        "stop_loss": 2.26, "market": "FUTURES",
+        "targets": [{"price": p} for p in (2.15, 2.1, 2.05, 1.9)]}}
+    carried = {"status": "success", "data": {
+        "asset": "XRPUSDT", "side": "SHORT", "entry": 2.175,
+        "stop_loss": 2.26, "market": "FUTURES",
+        "targets": [{"price": p, "close_percent": c} for p, c in
+                    ((2.15, 20), (2.1, 30), (2.05, 30), (1.9, 20))]}}
+    seen = []
+
+    async def call(t):
+        seen.append(t)
+        return plain if len(seen) == 1 else carried
+
+    asyncio.run(r.route_text_ai_first_verified(r.NO_LOCAL, XRP, call))
+    assert len(seen) == 2
+    assert "price move from entry" in seen[1]
+    assert "never return it as close_percent" in seen[1]
+    assert "leave a share" in seen[1] and "unknown (null)" in seen[1]
