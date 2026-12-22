@@ -82,3 +82,15 @@ def test_dead_candle_cache_deleted_replay_journey_intact():
     assert "candle_cache" not in inspect.signature(
         replay_mod.HistoricalMarketReplayService.__init__
     ).parameters
+
+
+def test_connect_args_split_by_driver():
+    from capitalguard.infrastructure.db.base import connect_args_for
+
+    assert connect_args_for("sqlite:///./x.db") == {"check_same_thread": False}
+    v3 = connect_args_for("postgresql+psycopg://u@h/db")
+    assert v3["prepare_threshold"] is None and v3["keepalives"] == 1
+    for url in ("postgresql+psycopg2://u@h/db", "postgresql://u@h/db", "postgres://u@h/db"):
+        args = connect_args_for(url)
+        assert "prepare_threshold" not in args, url
+        assert args["keepalives"] == 1, url
