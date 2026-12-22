@@ -175,6 +175,7 @@ def test_zone_daily_close_cancel_before_entry_is_not_a_gap():
     r = zone_edge_order("SHORT", "2920.72", "3083", "3100",
                         [{"price": "2800", "close_percent": 100}], candles, T0, stop_close="1d")
     assert r["close_stop_cancel"]["price"] == "3125"
+    assert r["close_stop_cancel"]["time"] == "2025-01-02T00:00:00+00:00"  # daily boundary, not 23:59 open
     assert r["gap_through_stop_no_entry"] is False and r["gap_open_price"] is None
     assert r["zones"][0]["cancel_reason"] == "CLOSE_STOP"
     lines = "\n".join(zones_lines(r))

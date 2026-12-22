@@ -294,7 +294,7 @@ def simulate_zones(
                     # after. This is a CLOSE cancel, not an opening gap: keep its price/time separate.
                     for t in tr:
                         t.cancelled = True
-                    close_cancel = (cl, c.open_time)
+                    close_cancel = (cl, closes_at)  # condition met at the tf close, not the candle open
                     break
         if all(touched):
             if last_target_at is None:
