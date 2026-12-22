@@ -1,12 +1,12 @@
 """Extraction data contract v1 (pure code, no AI, no network).
 
-An extraction (by the AI component or by the local parser) is described field by field:
+An extraction (by the AI reader alone; stage 8 deleted the local parser) is described field by field:
   value   what was extracted (string) or None
   status  EXTRACTED  the value is found in the source text (a span is recorded)
           INFERRED   the value is present but cannot be found in the source (derived, defaulted or invented)
           MISSING    no value
           CONFLICTING  two readings disagree on this field (decision.conflicts names it)
-  method  "ai" | "local_parser" | "none"
+  method  "ai" | "none"  (historical "local_parser" records stay readable, never produced)
   source  {"kind": "text", "span": [start, end]} when found, else None
 
 The status is decided by the system by comparing the value with the source text. The model's own claim is never
@@ -22,7 +22,7 @@ from typing import Any, Optional
 
 CONTRACT_VERSION = "extraction-contract-v1"
 EXTRACTED, INFERRED, MISSING, CONFLICTING = "EXTRACTED", "INFERRED", "MISSING", "CONFLICTING"
-METHOD_AI, METHOD_LOCAL, METHOD_NONE = "ai", "local_parser", "none"
+METHOD_AI, METHOD_NONE = "ai", "none"
 STATUSES = frozenset({EXTRACTED, INFERRED, MISSING, CONFLICTING})
 
 _NUM = re.compile(r"(?<![\w.])(\d[\d,]*(?:\.\d+)?)(?:\s?([kKmM])(?![A-Za-z0-9]))?")
@@ -70,8 +70,8 @@ def _role_of_number(text: str, start: int) -> Optional[str]:
 
 
 def _find_number(text: str, value: Any, used: set, role: Optional[str] = None, local_value: Any = None) -> tuple:
-    """Return (span, basis). With a role, the number must sit under that role's marker, or equal the local parser's
-    own observed value for the field. A number that only appears somewhere else in the text does not count."""
+    """Return (span, basis). With a role, the number must sit under that role's marker, or equal the deterministic evidence
+    marking's observed value for the field. A number that only appears somewhere else in the text does not count."""
     target = _dec(value)
     if target is None:
         return None, None
@@ -89,7 +89,7 @@ def _find_number(text: str, value: Any, used: set, role: Optional[str] = None, l
             unmarked = unmarked or m
     if anywhere is not None and local_value is not None and _dec(local_value) == target:
         used.add(anywhere.start())
-        return [anywhere.start(), anywhere.end()], "local_parser_agreement"
+        return [anywhere.start(), anywhere.end()], "evidence_agreement"
     if unmarked is not None:
         # The model's number is literally in the post and NO role word sits near it (unlabeled levels, arrows). The model
         # decides the role. A number that sits under a DIFFERENT explicit role word stays rejected (TP1 read as entry),

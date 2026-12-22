@@ -1,4 +1,5 @@
-"""F-59: interactive NER fallback pins.
+"""F-59 evidence-marking pins (stage 8: the NER fallback decision is
+deleted; these pin the deterministic target-token/asset marking only).
 
 - indexed markers `tp1: x tp2: y` keep every target (previously only the first
   survived, stored as a single full-exit target);
@@ -16,7 +17,18 @@ def parser():
 
 
 def _fallback(parser, text):
-    return parser._apply_ner_fallback(parser._normalize_text(text))
+    """Evidence composition: asset/side marking + target tokens. Returns
+    None when no asset/side is marked or a share marker is out of range —
+    marking/blocking only, never a reading decision."""
+    cleaned = parser._normalize_text(text)
+    asset, side = parser._find_asset_and_side(cleaned)
+    if not asset or not side:
+        return None
+    tokens = parser.evidence_target_tokens(cleaned)
+    if parser._has_out_of_range_pct_marker(tokens):
+        return None
+    targets = parser._parse_targets_list(tokens, mark_observed=True)
+    return {"asset": asset, "side": side, "targets": targets}
 
 
 def test_indexed_tp_markers_keep_all_targets(parser):

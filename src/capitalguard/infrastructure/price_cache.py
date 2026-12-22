@@ -1,5 +1,7 @@
 # --- START OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE ---
-# File: src/capitalguard/infrastructure/core_engine.py
+# File: src/capitalguard/infrastructure/price_cache.py
+# A06-4: renamed from core_engine — this is the price cache (core_cache),
+# not a strategy/execution engine; no behavior change.
 # Version: v3.0.0-PER-LOOP-REDIS
 #
 # ✅ THE FIX (BUG-REDIS-LOOP):
@@ -168,7 +170,7 @@ class AdvancedCacheSystem:
             try:
                 await r.delete(key)
             except Exception as _exc:
-                _log_swallowed(log, "core_engine:172", _exc, level=logging.WARNING)
+                _log_swallowed(log, "price_cache:172", _exc, level=logging.WARNING)
 
 
 # ─────────────────────────────────────────────────────────────────

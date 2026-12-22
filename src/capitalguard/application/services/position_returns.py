@@ -63,6 +63,27 @@ def position_result(entry: Any, side: str, exits: Optional[Sequence[dict]], leve
             "weighted_margin_return_pct": weighted * lev if lev and lev > 0 else None}
 
 
+def exits_ledger_open_pct(result: dict) -> Optional[Decimal]:
+    """Open share of a RUNNING exits ledger, or None when the ledger itself
+    is not trustworthy. Distinct from the official result: a partial ledger
+    (basis INCOMPLETE, F-19) is still an exact record of what closed and
+    what remains open, so lifecycle writers may validate/advance it — they
+    just may not call its return weighted or put it in a denominator.
+    Malformed rows and over-100 totals are not a ledger at all."""
+    if not isinstance(result, dict):
+        return None
+    closed, open_pct = result.get("closed_pct"), result.get("open_pct")
+    if not isinstance(closed, Decimal) or not isinstance(open_pct, Decimal):
+        return None
+    if result.get("basis") == WEIGHTED:
+        return open_pct
+    if (result.get("basis") == INCOMPLETE and Decimal(0) < closed < Decimal(100)
+            and open_pct == Decimal(100) - closed
+            and result.get("last_exit_price_return_pct") is not None):
+        return open_pct
+    return None
+
+
 _PARTIAL_PREFIXES = ("MANUAL_PARTIAL_CLOSE", "SOURCE_PARTIAL")
 
 
@@ -90,7 +111,11 @@ def close_fields(entry: Any, side: str, events: Sequence[Any], final_price: Any,
                  current_pnl: Any = None) -> dict:
     """Fields to store when a UserTrade closes. If the exits record is not exactly the whole position, the old
     behaviour is kept untouched and the basis says so: nothing is guessed."""
-    res = position_result(entry, side, exits_from_events(events, final_price, final_pct))
+    # A zero-share row is not an exit: a 100% partial followed by a final
+    # close of the remaining 0% is a complete ledger, not incomplete exits.
+    rows = [r for r in exits_from_events(events, final_price, final_pct)
+            if _d(r.get("pct")) != Decimal(0)]
+    res = position_result(entry, side, rows)
     ok = res["basis"] == WEIGHTED and abs(Decimal(res["closed_pct"]) - Decimal(100)) < Decimal("0.05")
     last = res.get("last_exit_price_return_pct")
     q = lambda v: None if v is None else v.quantize(Decimal("0.0001"))

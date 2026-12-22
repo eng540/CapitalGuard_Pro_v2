@@ -17,7 +17,7 @@ XRP = "XRP LONG\nEntry 1\nTargets soon"
 
 
 def _rec(text, reply):
-    local = PARSER.parse(text)
+    local = PARSER.evidence(text)
 
     async def ai(_):
         return reply

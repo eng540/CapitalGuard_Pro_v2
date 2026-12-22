@@ -66,7 +66,11 @@ def test_text_contract_materializes_canonical_values_with_field_evidence(db_sess
         db_session, revision_id=revision.id
     )
 
-    assert result["status"] == "SUCCESS"
+    # Stage 8: text candidates are evidence marking only; without the AI
+    # reading this can never be a SUCCESS canonical reading.
+    assert result["status"] == "INCOMPLETE"
+    assert result["reader_version"] == "local"
+    assert result["local_evidence_only"] is True
     assert result["canonical"] == {
         "asset": "BTCUSDT",
         "direction": "LONG",
@@ -81,7 +85,7 @@ def test_text_contract_materializes_canonical_values_with_field_evidence(db_sess
     assert "Entry 77K" in entry_evidence["span"]
     assert entry_evidence["normalization"]["normalized_value"] == "77000"
     assert entry_evidence["validation_status"] == "CANDIDATE"
-    assert entry_evidence["final_semantic_status"] == "SUCCESS"
+    assert entry_evidence["final_semantic_status"] == "SUCCESS"  # candidate-row status, not the projection
 
 
 def test_missing_values_remain_incomplete_and_are_not_invented(db_session):
@@ -230,7 +234,7 @@ def test_semantic_materialization_stops_before_g5_signal_creation(db_session):
         db_session, revision_id=revision.id
     )
 
-    assert result["status"] == "SUCCESS"
+    assert result["status"] == "INCOMPLETE"  # stage 8: local evidence only, no SUCCESS reading
     assert db_session.execute(select(HistoricalRecommendationDraft)).scalar_one().evidence_chain_json["semantic_materialization"]["canonical"]["entry"] == "77000"
     assert db_session.execute(select(HistoricalSignal)).scalars().all() == []
 
@@ -243,6 +247,6 @@ def test_direct_auto_can_use_explicit_policy_default_market(db_session):
         default_market="FUTURES",
     )
 
-    assert result["status"] == "SUCCESS"
+    assert result["status"] == "INCOMPLETE"  # stage 8: policy market is evidence, not a reading
     assert result["canonical"]["market"] == "FUTURES"
     assert "market" not in result["missing_fields"]

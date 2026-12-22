@@ -32,7 +32,6 @@ from capitalguard.application.services.historical_ai_routing import AI_PARSED, C
 from capitalguard.application.services import market_entry as market_entry_mod
 from capitalguard.application.services.chart_levels_card import chart_levels_allowed_for
 from capitalguard.application.services.historical_ai_shadow import AI_FIRST, store_record, live_record, make_ai_first_call, gate_ai_decision, WRITTEN
-from capitalguard.application.services.historical_parser_service import HistoricalParserService
 from capitalguard.application.services.historical_semantic_materialization_service import HistoricalSemanticMaterializationService
 from capitalguard.application.services.image_parsing_service import ImageParsingService
 from capitalguard.application.services.historical_replay_gate_service import HistoricalReplayGateService
@@ -45,7 +44,6 @@ from capitalguard.application.services.historical_owner_review_service import (
     HistoricalOwnerReviewError,
     HistoricalOwnerReviewService,
 )
-from capitalguard.application.services.parsing_service import ParsingService
 from capitalguard.application.services.price_service import PriceService
 from capitalguard.application.services.historical_forwarding_service import (
     ForwardedMessageInput,
@@ -63,7 +61,7 @@ from capitalguard.infrastructure.db.models import (
     UserTradeStatusEnum,
     UserType,
 )
-from capitalguard.infrastructure.db.repository import ParsingRepository, UserRepository
+from capitalguard.infrastructure.db.repository import UserRepository
 from capitalguard.infrastructure.db.uow import independent_read_session, queue_telegram_after_commit, session_scope, uow_transaction
 from capitalguard.interfaces.telegram.admin_commands import _is_admin_private_user
 from capitalguard.interfaces.telegram.auth import require_active_user
@@ -76,6 +74,11 @@ log = logging.getLogger(__name__)
 STAGING = 1
 BATCH_KEY = "historical_forward_batch_id"
 AUTO_BATCH_KEY = "frictionless_auto_batch_id"
+# Plan stage 3: ONE historical entry. A staging session captures forwards
+# only when it was explicitly declared by /historical_forward_start or
+# /historical_forward_one in this chat; a stale/undeclared batch id never
+# captures a Direct forward and silently changes its reader/result.
+STAGING_DECLARED_KEY = "historical_staging_declared"
 AUTO_JOB_PREFIX = "frictionless-historical"
 AUTO_DEBOUNCE_SECONDS = 3
 FINALIZE_TIMEOUT_SECONDS = 150
@@ -90,6 +93,31 @@ AUTO_REPLY_TO_KEY = "frictionless_auto_reply_to_message_id"
 def historical_forwarding_active(context: ContextTypes.DEFAULT_TYPE) -> bool:
     """Return whether this private chat is currently staging historical forwards."""
     return bool(context.user_data.get(BATCH_KEY) or context.user_data.get(AUTO_BATCH_KEY))
+
+
+def staging_session_declared(context) -> bool:
+    """True only for a staging session explicitly declared in this chat."""
+    user_data = getattr(context, "user_data", None) or {}
+    return bool(user_data.get(BATCH_KEY) and user_data.get(STAGING_DECLARED_KEY))
+
+
+def _declare_staging_session(context, batch_id) -> None:
+    context.user_data[BATCH_KEY] = batch_id
+    context.user_data[STAGING_DECLARED_KEY] = True
+
+
+def _clear_staging_session(context) -> None:
+    context.user_data.pop(BATCH_KEY, None)
+    context.user_data.pop(STAGING_DECLARED_KEY, None)
+
+
+async def historical_forward_entry_handler(update, context, **kwargs):
+    """The ONE historical entry for a forwarded message: an explicitly
+    declared staging session receives it as staging; everything else goes
+    to Direct. No second handler competes for the same update."""
+    if staging_session_declared(context):
+        return await historical_forward_message_handler(update, context, **kwargs)
+    return await direct_historical_forward_handler(update, context, **kwargs)
 
 
 def _origin_details(message):
@@ -662,7 +690,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                     source_timestamp=receipt.source_message_timestamp, source_title=(receipt.metadata_json or {}).get("source_title"),
                     provenance=projection, replay_result=result, allowed_actions=[],
                     callback_data_factory=lambda action: f"{PREVIEW_ACTION_PREFIX}:{batch_id}:{action}")
-                return card.text, card.reply_markup
+                return card.text, card.reply_markup, []
             preview = FrictionlessIngestionService().preview(session, batch_id=batch_id)
             parsed_count = 0
             partial_count = 0
@@ -1031,13 +1059,38 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                     callback_data_factory=callback_factory,
                     contract=summary_contract,
                 )
+                # Stage 6: a card for every recommendation, in arrival
+                # order, each linked by reply to the forwarded batch; the
+                # summary above is a count header, never a substitute that
+                # hides items behind samples.
+                item_cards = []
+                for _item in extracted_items:
+                    try:
+                        _card = build_single_result_card(
+                            _item,
+                            temporal_route="HISTORICAL_CANDIDATE",
+                            source_title=source_label,
+                            replay_result=_item.get("_replay"),
+                            possible_duplicate_of=_item.get("_possible_duplicate_of"),
+                            needs_review=bool(_item.get("_needs_review")),
+                            review_reasons=tuple(_item.get("_review_reasons") or ()),
+                            entry_note=_item.get("_entry_note"),
+                            closed_result=_item.get("_closed_result"),
+                            value_warnings=tuple(_item.get("_value_warnings") or ()),
+                        )
+                        item_cards.append(_card.text)
+                    except Exception as _card_exc:  # one card never hides the rest
+                        log.warning("Batch item card failed batch=%s error_type=%s",
+                                    batch_id, type(_card_exc).__name__)
+                        item_cards.append("⚠️ تعذر عرض بطاقة هذا العنصر؛ حالته محفوظة في سجل الاستلام.")
             trace_ref = getattr(preview, "trace_ref", None)
             suffix = _intake_trace_suffix(trace_ref)
             appendix = "\n\n".join(part for part in (target_text, claim_text) if part)
-            return summary_view.text + ("\n\n" + appendix if appendix else "") + suffix, summary_view.reply_markup
+            return (summary_view.text + ("\n\n" + appendix if appendix else "") + suffix,
+                    summary_view.reply_markup, locals().get("item_cards") or [])
 
     try:
-        text, markup = await asyncio.wait_for(asyncio.to_thread(_compute), timeout=FINALIZE_TIMEOUT_SECONDS)
+        text, markup, item_cards = await asyncio.wait_for(asyncio.to_thread(_compute), timeout=FINALIZE_TIMEOUT_SECONDS)
         progress_message_id = _slot.get("progress")
         if progress_message_id:
             edited = await _safe_edit_historical_message(
@@ -1051,6 +1104,11 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
             edited = False
         if not edited:
             await _send_historical_html(context.bot, chat_id=chat_id, text=text, reply_markup=markup, reply_to_message_id=_slot.get("reply_to"))
+        # Stage 6: every recommendation gets its own linked card after the
+        # count summary, in arrival order.
+        for _item_card in item_cards:
+            await _send_historical_html(context.bot, chat_id=chat_id, text=_item_card,
+                                        reply_to_message_id=_slot.get("reply_to"))
     except Exception as exc:
         _cancel.set()  # a still-running worker stops at its next record and rolls back
         log.error("Automatic historical batch finalization failed for batch %s: error_type=%s", batch_id, type(exc).__name__)
@@ -2917,6 +2975,22 @@ async def _edit_press(query, context, db_session, db_user, batch_id: int) -> Non
             return
         published = None
     await query.answer()
+    # Stage 8/9 manual-card wiring: the button opens the unified manual
+    # card screen first (kind, read/missing, separate denominator), then
+    # the existing editor — one path, no parallel correction flow.
+    try:
+        from capitalguard.application.services.manual_card import manual_card_descriptor
+        _descriptor = manual_card_descriptor(
+            metadata=(receipt.metadata_json or {}) if receipt else {},
+            canonical=offer.get("reading") or {},
+            missing_fields=offer.get("missing_fields") or None,
+            conflicting_fields=offer.get("conflicting_fields") or None,
+            owner_id=db_user.id, receipt_id=offer.get("receipt_id"),
+            source={"channel_title": (offer.get("channel") or {}).get("title"),
+                    "published_at": offer.get("published_at")})
+        await query.message.reply_text(_descriptor["screen_ar"], parse_mode="HTML")
+    except Exception as _mc_exc:
+        log.warning("Manual card screen failed error_type=%s", type(_mc_exc).__name__)
     preview = tsh.forward_preview_from_reading(offer.get("raw_text") or "", offer.get("reading") or {}, query.message.message_id, published, offer.get("channel"))
     if review_only:
         preview.update(review_only=True, review_actor=query.from_user.id, review_chat=query.message.chat_id,
@@ -3144,12 +3218,13 @@ async def historical_forward_start_cmd(update: Update, context: ContextTypes.DEF
         expected_source_chat_id=catalog.telegram_channel_id,
         mode="BATCH",
     )
-    context.user_data[BATCH_KEY] = batch.id
+    _declare_staging_session(context, batch.id)
     channel_ref = display_ref_or_unavailable(
         qualified_owner_code(catalog.channel_code, "CH") or qualified_display_ref(catalog.public_ref)
     )
     await update.message.reply_text(
-        "✅ فُتحت الدفعة التاريخية. أعد توجيه رسائل المصدر الآن.\n"
+        "✅ فُتحت جلسة تجهيز تاريخية معلنة (staging) لهذه القناة. أعد توجيه رسائل المصدر الآن؛ "
+        "ستدخل هذه الجلسة وحدها حتى تنهيها أو تلغيها، وبعدها تعود إعادة التوجيه إلى الاستلام المباشر.\n"
         "استخدم /historical_forward_status لفحص الدفعة الحالية.\n"
         "استخدم /historical_forward_finish لإنشاء معاينة، أو "
         "/historical_forward_cancel لتجاهل التجهيز.\n"
@@ -3184,9 +3259,10 @@ async def historical_forward_one_cmd(update: Update, context: ContextTypes.DEFAU
         mode="SINGLE",
         max_records=1,
     )
-    context.user_data[BATCH_KEY] = batch.id
+    _declare_staging_session(context, batch.id)
     await update.message.reply_text(
-        "✅ فُتح استلام تاريخي لرسالة واحدة. أعد توجيه رسالة مصدر واحدة فقط."
+        "✅ فُتحت جلسة تجهيز تاريخية معلنة (staging) لرسالة واحدة. أعد توجيه رسالة مصدر واحدة فقط؛ "
+        "بعدها تعود إعادة التوجيه إلى الاستلام المباشر."
     )
     return STAGING
 
@@ -3244,7 +3320,7 @@ async def historical_forward_message_handler(update: Update, context: ContextTyp
 
     async def present():
         if single:
-            context.user_data.pop(BATCH_KEY, None)
+            _clear_staging_session(context)
         await message.reply_text(reply + trace + (f"\n\n{summary}" if summary else ""))
 
     if not queue_telegram_after_commit(db_session, present):
@@ -3283,7 +3359,7 @@ async def historical_forward_finish_cmd(update: Update, context: ContextTypes.DE
     view = _batch_review_view(db_session, batch)
 
     async def present():
-        context.user_data.pop(BATCH_KEY, None)
+        _clear_staging_session(context)
         await update.message.reply_text(view.text, parse_mode="HTML")
 
     if not queue_telegram_after_commit(db_session, present):
@@ -3369,7 +3445,7 @@ async def historical_forward_ingest_cmd(update: Update, context: ContextTypes.DE
 
 
 async def historical_forward_cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data.pop(BATCH_KEY, None)
+    _clear_staging_session(context)
     if update.message:
         await update.message.reply_text("🛑 أُلغي تجهيز إعادة التوجيه التاريخية. لم تُدخل أي أدلة.")
     return ConversationHandler.END
@@ -3390,10 +3466,9 @@ def register_historical_forwarding_handlers(application: Application):
         ],
         states={
             STAGING: [
-                MessageHandler(
-                    filters.FORWARDED & ~filters.COMMAND & filters.ChatType.PRIVATE,
-                    consumes_update(historical_forward_message_handler),
-                ),
+                # Forwards are NOT captured here: the single entry handler
+                # below routes them by declared-session state, so staging
+                # can never silently take a Direct forward.
                 CommandHandler("historical_forward_status", historical_forward_status_cmd),
                 CommandHandler("historical_forward_finish", historical_forward_finish_cmd),
                 CommandHandler("historical_forward_cancel", historical_forward_cancel_cmd),
@@ -3411,7 +3486,7 @@ def register_historical_forwarding_handlers(application: Application):
     application.add_handler(
         MessageHandler(
             filters.FORWARDED & ~filters.COMMAND & filters.ChatType.PRIVATE,
-            consumes_update(direct_historical_forward_handler),
+            consumes_update(historical_forward_entry_handler),
         ),
         group=0,
     )

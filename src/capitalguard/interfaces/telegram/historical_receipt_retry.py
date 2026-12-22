@@ -452,9 +452,6 @@ async def attempt(receipt_id: int, bot) -> str:
         elif job["kind"] == "TEXT" and job["raw_text"]:
             from capitalguard.application.services.historical_ai_routing import make_http_ai_call
             from capitalguard.application.services.historical_ai_shadow import run_shadow
-            from capitalguard.application.services.historical_parser_service import HistoricalParserService
-            from capitalguard.application.services.parsing_service import ParsingService
-            from capitalguard.infrastructure.db.repository import ParsingRepository
 
             ai_url = os.getenv("AI_SERVICE_URL")
             if ai_url:

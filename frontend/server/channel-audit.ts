@@ -76,6 +76,11 @@ const publicAudit = z.object({
   // per-post send stamp (unknown, never a fabricated zero).
   ai_cost: z.object({
     posts_sent_to_reader: count, reader_sends: count, measured_posts: count,
+    // Core requests to the reader, kept separate from actual provider
+    // calls: provider_calls is measured only, null = unknown (one Core
+    // request may fan out into several provider attempts).
+    core_requests: count.optional(),
+    provider_calls: count.nullable().optional(),
     denominator: count, observed: count, max_reader_sends_per_post: id,
   }).nullable().optional(),
 }).refine(a => a.report.sample_outcomes === null || (a.scope_complete && a.phase === "FINISHED" && a.report.pending === 0 &&

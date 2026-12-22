@@ -58,18 +58,11 @@ def entry_is_immediate(direction: str, entry, reference_price) -> bool:
 
 
 def entry_reached(direction: str, entry, reference_price, *, high, low) -> bool:
-    """Has this candle range reached the pending entry from the decision-price side?"""
-    d = str(direction or "").upper()
-    if entry is None or d not in {"LONG", "SHORT"}:
-        return False
-    if reference_price is None:
-        return low <= entry <= high
-    below_market = entry < reference_price if d == "LONG" else entry > reference_price
-    # Limit entry (LONG below / SHORT above the market): reached when price comes to it. Stop-type entry (the far
-    # side): reached when price travels to it. Either way the range must reach the entry.
-    if d == "LONG":
-        return low <= entry if below_market else high >= entry
-    return high >= entry if below_market else low <= entry
+    """Has this candle range reached the pending entry from the decision-price
+    side? Delegates to the one activation contract shared with live ticks."""
+    from .activation_contract import entry_touched
+    return entry_touched(direction, "LIMIT", entry, low=low, high=high,
+                         reference_price=reference_price)
 
 
 def entry_fill_decision(direction: str, entry, reference_price, candle, *, is_decision_candle: bool):
@@ -78,6 +71,7 @@ def entry_fill_decision(direction: str, entry, reference_price, candle, *, is_de
     IMMEDIATE (only while IMMEDIATE_EXECUTION_ENABLED): decision candle, fill at the reference price P.
     TOUCH: the candle range reaches the entry, fill at the entry.
     GAP_OPEN: the candle opens already beyond the entry (price jumped over it), fill at the open."""
+    from .activation_contract import gap_fill_price
     d = str(direction or "").upper()
     if entry is None or d not in {"LONG", "SHORT"}:
         return None
@@ -85,14 +79,8 @@ def entry_fill_decision(direction: str, entry, reference_price, candle, *, is_de
         return ("IMMEDIATE", reference_price)
     if not entry_reached(d, entry, reference_price, high=candle.high, low=candle.low):
         return None
-    if reference_price is None:
-        # unknown reference: the open does not show which side the market was on, so fill at the entry (conservative)
-        return ("TOUCH", entry)
-    if d == "LONG":
-        crossed_open = candle.open < entry if entry < reference_price else candle.open > entry
-    else:
-        crossed_open = candle.open > entry if entry > reference_price else candle.open < entry
-    return ("GAP_OPEN", candle.open) if crossed_open else ("TOUCH", entry)
+    gap = gap_fill_price(d, "LIMIT", entry, open_price=candle.open, reference_price=reference_price)
+    return gap if gap is not None else ("TOUCH", entry)
 
 
 @dataclass(frozen=True)
@@ -430,11 +418,10 @@ class HistoricalMarketReplayService:
 
     @staticmethod
     def _parse_close_tf(value) -> timedelta | None:
-        text = str(value or "").lower().strip()
-        if len(text) < 2 or text[-1] not in "mhd" or not text[:-1].isdigit():
-            return None
-        seconds = int(text[:-1]) * {"m": 60, "h": 3600, "d": 86400}[text[-1]]
-        return timedelta(seconds=seconds) if 0 < seconds <= 86400 and 86400 % seconds == 0 else None
+        # The ONE Core normalizer: H1/H4/D1 and 1h/4h/1d are the same frame.
+        from capitalguard.application.services.stop_close_evidence import stop_close_seconds
+        seconds = stop_close_seconds(value)
+        return timedelta(seconds=seconds) if seconds else None
 
     def _stop_close_tf(self, session: Session, signal_id: int, materialization_id: int | None = None) -> timedelta | None:
         """Timeframe whose CLOSE triggers the stop, only when the post stated it (stored by the materializer).
@@ -814,6 +801,41 @@ class HistoricalMarketReplayService:
             # A pending entry is reached from the decision-price side: LONG low <= entry, SHORT high >= entry.
             return entry_reached(str(signal.side or ""), entry, state.reference_price, high=candle.high, low=candle.low)
 
+        def missing_pre_entry_close_boundary(minutes, window):
+            """First sub-daily close boundary at/before the entry fill (or the
+            window end when nothing fills) whose closing minute candle is
+            absent from the returned minutes, else None.
+
+            Checked BEFORE replay records anything: with partial minutes, a
+            missing H4 boundary close before a same-day entry proves neither
+            invalidation nor survival through a close-conditioned stop the
+            daily candle already touched, so no activation/target after that
+            boundary may be recorded. A proven boundary close beyond the
+            stop earlier than any missing boundary ends the scan: replay
+            itself then records the proven pre-entry invalidation."""
+            ordered = sorted(minutes, key=lambda c: self._utc(c.open_time))
+            activation_ts = next(
+                (self._utc(c.open_time) for c in ordered
+                 if entry_fill_decision(signal.side, entry, state.reference_price,
+                                        c, is_decision_candle=False) is not None),
+                None,
+            )
+            horizon = activation_ts if activation_ts is not None else window.end
+            present_closes = {self._utc(c.open_time) + timedelta(minutes=1): c for c in ordered}
+            tf_seconds = int(close_tf.total_seconds())
+            boundary = window.start + timedelta(
+                seconds=(-int(window.start.timestamp())) % tf_seconds or tf_seconds)
+            while boundary <= horizon:
+                closing = present_closes.get(boundary)
+                if closing is None:
+                    return boundary
+                if self._close_stop_hit(signal.side, closing, state.current_stop,
+                                        closes_at=boundary, tf=close_tf,
+                                        step=timedelta(minutes=1)):
+                    return None
+                boundary += close_tf
+            return None
+
         # Day-0 is resolved causally from the exact signal source timestamp.
         # Daily macro traversal begins on the following UTC day.
         _mcandles: list = []   # minute candles actually replayed, for the card's MFE/MAE
@@ -932,7 +954,15 @@ class HistoricalMarketReplayService:
                         for index, level in enumerate(target_levels, start=1)
                     )
                 else:
-                    critical = entry is not None and entry_reaches(day_candle)
+                    # A pre-entry stop day is critical too: only the minute
+                    # evidence can prove (or clear) a close-conditioned stop
+                    # (e.g. an H4 close beyond it) before a later entry day
+                    # is allowed to fill. Skipping it would assume the plan
+                    # survived a stop it may already have closed through.
+                    critical = (entry is not None and entry_reaches(day_candle)) or bool(
+                        state.current_stop is not None
+                        and daily_stop_touch(day_candle, state.current_stop)
+                    )
                 if not critical:
                     continue
 
@@ -964,9 +994,40 @@ class HistoricalMarketReplayService:
                     close_unresolved = bool(stop_touched and close_tf is not None and close_tf < timedelta(days=1))
                     if not state.activated:
                         if not entry_touched:
-                            continue
-                        possible = ['ACTIVATED']
-                        ambiguous = bool(stop_touched or target_events)
+                            # Stop reached before any fill, entry untouched
+                            # that day, and no minute evidence was fetched.
+                            # A sub-daily close condition (H4) is unresolved
+                            # by the daily candle alone: never assume the
+                            # plan survived it and fill a later day. A touch
+                            # stop, or a daily close beyond a daily-close
+                            # stop, is proven by the daily candle itself.
+                            _ref = state.reference_price
+                            _stop_gates = stop_touched and (
+                                _ref is None
+                                or (str(signal.side or "").upper() == "LONG" and _ref > stop_level)
+                                or (str(signal.side or "").upper() == "SHORT" and _ref < stop_level)
+                            )
+                            if not _stop_gates:
+                                continue
+                            if not close_unresolved:
+                                state = LifecycleState(
+                                    activated=False,
+                                    hit_target_indices=state.hit_target_indices,
+                                    remaining_target_indices=state.remaining_target_indices,
+                                    current_stop=state.current_stop,
+                                    lifecycle_state="CLOSED_STOP",
+                                    last_processed_timestamp=event_time,
+                                    reference_price=state.reference_price,
+                                    entry2_filled=state.entry2_filled,
+                                    filled_entry_legs=state.filled_entry_legs,
+                                )
+                                self._stop_before_entry = True
+                                break
+                            possible = ['SL']
+                            ambiguous = True
+                        else:
+                            possible = ['ACTIVATED']
+                            ambiguous = bool(stop_touched or target_events)
                     else:
                         possible = (['SL'] if stop_touched else []) + [f'TP{i}' for i, _ in target_events] + ([f'ENTRY{n}' for n in _pending_levels(state) if range_touches(day_candle, _level_price[n], is_stop=True)] if not state.hit_target_indices else [])
                         if not possible:
@@ -985,6 +1046,44 @@ class HistoricalMarketReplayService:
                         break  # P0-2: after SL / the last target the position is closed; later days must not add events
                     continue
                 _mcandles.extend(minutes)
+                # Pre-entry sub-daily close stop reached today: the tf
+                # boundary closes are the evidence. With partial minutes, a
+                # missing boundary close before a same-day entry is named
+                # unresolved BEFORE replay, so no activation/target after
+                # that boundary is recorded on an assumed clear close.
+                _pre_entry_close_stop_day = bool(
+                    not state.activated and close_tf is not None
+                    and close_tf < timedelta(days=1)
+                    and state.current_stop is not None
+                    and daily_stop_touch(day_candle, state.current_stop)
+                    and (state.reference_price is None
+                         or (str(signal.side or "").upper() == "LONG" and state.reference_price > state.current_stop)
+                         or (str(signal.side or "").upper() == "SHORT" and state.reference_price < state.current_stop))
+                )
+                if _pre_entry_close_stop_day:
+                    _missing_boundary = missing_pre_entry_close_boundary(minutes, window)
+                    if _missing_boundary is not None:
+                        _event_time = self._utc(day_candle.open_time)
+                        all_events.append(self.signal_service.record_event(
+                            session, signal_id=signal_id, event_type='AMBIGUOUS',
+                            event_timestamp=_event_time, market_as_of=_event_time,
+                            data_source=day_candle.data_source, price=None,
+                            replay_status='AMBIGUOUS', event_confidence='0.0000',
+                            event_data={'replay_end': end_utc.isoformat(), 'candle_rule': 'DAILY_OHLC_NO_MINUTE_EVIDENCE', 'possible_events': ['SL'], 'stop_close_unresolved': True, 'missing_close_boundary': _missing_boundary.isoformat(), 'entry_touched': bool(entry is not None and entry_reaches(day_candle)), 'stop_touched': True, 'target_events': [], 'high': str(day_candle.high), 'low': str(day_candle.low), 'replay_run_id': run.id},
+                            dedup_key=f'g6:{run.id}:AMBIGUOUS:{_event_time.isoformat()}',
+                            replay_run_id=run.id, refresh_ranking=False))
+                        state = LifecycleState(
+                            activated=False,
+                            hit_target_indices=state.hit_target_indices,
+                            remaining_target_indices=state.remaining_target_indices,
+                            current_stop=state.current_stop,
+                            lifecycle_state="CLOSED_UNVERIFIABLE",
+                            last_processed_timestamp=_event_time,
+                            reference_price=state.reference_price,
+                            entry2_filled=state.entry2_filled,
+                            filled_entry_legs=state.filled_entry_legs,
+                        )
+                        break
                 day_events = self.replay_candles(
                     session, signal_id=signal_id, candles=minutes, replay_end=window.end,
                     interval="1m", provider_endpoint=minute_endpoint, replay_run_id=run.id,
@@ -1432,7 +1531,9 @@ class HistoricalMarketReplayService:
             day_high = max(c.high for c in day_candles)
             day_low = min(c.low for c in day_candles)
             if not activated:
-                if entry is None or (not range_contains(day_high, day_low, entry) and not any(opens_beyond_stop(c) for c in day_candles)):
+                if entry is None or (not range_contains(day_high, day_low, entry)
+                                     and not (stop is not None and range_touches(day_high, day_low, stop, is_stop=True))
+                                     and not any(opens_beyond_stop(c) for c in day_candles)):
                     continue
             else:
                 relevant = False
@@ -1454,7 +1555,11 @@ class HistoricalMarketReplayService:
                 low = min(c.low for c in hour_candles)
                 if not activated:
                     contains_entry = entry is not None and range_contains(high, low, entry)
-                    if not contains_entry and not any(opens_beyond_stop(c) for c in hour_candles):
+                    # A pre-entry stop touch must reach the loop too: it
+                    # invalidates a touch stop, and its tf-boundary close
+                    # is the only proof for a close-conditioned stop.
+                    stop_touch = stop is not None and range_touches(high, low, stop, is_stop=True)
+                    if not contains_entry and not stop_touch and not any(opens_beyond_stop(c) for c in hour_candles):
                         continue
                     selected.extend(hour_candles)
                     if contains_entry:
@@ -1501,6 +1606,15 @@ class HistoricalMarketReplayService:
         _gaps = [b - a for a, b in zip(_opens, _opens[1:]) if b > a]
         if _gaps:
             candle_step = min(_gaps)
+        # A candle's own duration is the declared interval, never the gap
+        # to the next returned candle: sparse minutes (only the xx:59
+        # boundary closes, 4h apart) still end one minute after they open,
+        # so the 03:59 minute closes the 04:00 H4 boundary. Deriving the
+        # end from the observed gap missed that proven close and let a
+        # later entry fill. min() keeps a finer actual series (minute
+        # candles under an hourly label) at its real duration; candle_step
+        # stays the observed spacing for completion/coarse evidence.
+        candle_duration = min(candle_step, interval_delta(interval))
         normalized = [c for c in normalized if self.candle_is_closed(self._utc(c.open_time), candle_step, completion_ref)]
         relative_basis = self._relative_target_basis(signal)
         if relative_basis is not None:
@@ -1541,7 +1655,7 @@ class HistoricalMarketReplayService:
         # kept (the lifecycle still closes) but marked UNVERIFIED so they never enter analyst reputation.
         # The gap test uses the interval's expected step: candle_step is the smallest OBSERVED gap, so a series with no
         # consecutive pair on the base step (10:00, 13:00 or 10:00, 12:00, 14:00) would otherwise look gap-free.
-        _gap_step = min(candle_step, interval_delta(interval))
+        _gap_step = candle_duration
         _src_times = sorted({self._utc(c.open_time) for c in eligible_source})
         _first_gap_time = next((b for a, b in zip(_src_times, _src_times[1:]) if b - a > _gap_step), None)
         # The first post-decision candle must also be on time: a missing opening candle hides the first move.
@@ -1553,12 +1667,29 @@ class HistoricalMarketReplayService:
             clock.advance_to(self._utc(candle.open_time)); candle_time=clock.current_time
             if closed: continue
             _stop_gates_pending = stop is not None and (reference_price is None or (str(signal.side or "").upper()=="LONG" and reference_price > stop) or (str(signal.side or "").upper()=="SHORT" and reference_price < stop))
-            if not activated and _stop_gates_pending and ((str(signal.side or "").upper()=="LONG" and candle.open<=stop) or (str(signal.side or "").upper()=="SHORT" and candle.open>=stop)):
-                closed=True; self._pre_fill_invalidated = True; continue  # opens beyond the stop before any fill: no entry, the stop wins (same rule as the zones model)
+            if not activated and close_tf is None and _stop_gates_pending and ((str(signal.side or "").upper()=="LONG" and candle.open<=stop) or (str(signal.side or "").upper()=="SHORT" and candle.open>=stop)):
+                closed=True; self._pre_fill_invalidated = True; continue  # touch stop: opens beyond it before any fill, no entry. A close-conditioned stop is never invalidated by an open/touch, only by its proven tf close (below).
+            if (not activated and close_tf is None and _stop_gates_pending
+                    and self._candle_stop_hit(signal.side, candle, stop)
+                    and not entry_reached(signal.side, entry, reference_price, high=candle.high, low=candle.low)):
+                # Owner decision 4 / unified contract: a stop touched before
+                # entry invalidates the plan; no later entry resurrects it.
+                # (Entry+stop in one candle keeps the existing pessimistic
+                # same-candle handling below; a close-conditioned stop is
+                # judged only at its close, never by touch.)
+                closed=True; self._pre_fill_invalidated = True; continue
             fill=None if activated else entry_fill_decision(signal.side, entry, reference_price, candle, is_decision_candle=(decision_candle_time is not None and self._utc(candle.open_time)==decision_candle_time))
             if not activated and fill is not None:
                 events.append(self.signal_service.record_event(session, signal_id=signal.id, event_type="ACTIVATED", event_timestamp=candle_time, market_as_of=candle_time, data_source=candle.data_source, price=fill[1], replay_status=_event_status(candle_time), event_confidence="1.0000", event_data={"replay_end":end_time.isoformat(),"candle_rule":"OHLCV","fill_kind":fill[0],"fill_price":str(fill[1]),"candle_step_seconds":int(candle_step.total_seconds()),"coarse_series":candle_step>timedelta(hours=1),"reference_price":str(reference_price),**self._levels_event_data(entry_levels, _weights_conflicting),"market_evidence_ref":market_evidence.replay_run_ref if market_evidence else None,"replay_run_id":replay_run_id}, dedup_key=f"{dedup_prefix}:ACTIVATED", replay_run_id=replay_run_id, refresh_ranking=refresh_ranking)); activated=True
-            if not activated: continue
+            if not activated:
+                # Close-conditioned stop before any fill: only a proven
+                # tf-boundary close beyond the stop invalidates the plan;
+                # an open/touch beyond it earlier in the tf does not, and
+                # a later entry after that close never resurrects it.
+                if (close_tf is not None and _stop_gates_pending
+                        and self._close_stop_hit(signal.side, candle, stop, closes_at=candle_time+candle_duration, tf=close_tf, step=candle_duration)):
+                    closed=True; self._pre_fill_invalidated = True
+                continue
             # Entry-candle target order (same rule as entry_zones / historical_target_observations):
             # a GAP_OPEN or IMMEDIATE fill is proven at the candle open, so a target later in that
             # candle may be taken; a TOUCH fill has no proven order against a target in the same
@@ -1594,8 +1725,8 @@ class HistoricalMarketReplayService:
                 if hit_targets and _entry2_pending and not _entry2_touched: entry2_cancelled=True  # recorded target exit before any second-leg touch
                 if target_levels and len(hit_targets)==len(target_levels): closed=True; continue
                 if _entry2_touched and not hit_targets and not entry2_cancelled and (not _raw_target_hits or not _targets_allowed): _fill_entry2()  # an uncounted entry-candle target touch neither cancels nor blocks the proven leg-2 crossing
-                if stop is not None and self._close_stop_hit(signal.side,candle,stop,closes_at=candle_time+candle_step,tf=close_tf,step=candle_step):
-                    events.append(self.signal_service.record_event(session,signal_id=signal.id,event_type="SL",event_timestamp=candle_time,market_as_of=candle_time,data_source=candle.data_source,price=candle.close,replay_status=_event_status(candle_time),event_confidence="1.0000",event_data={"replay_end":end_time.isoformat(),"candle_rule":"CLOSE_CONDITIONED_STOP","stop_close_tf_seconds":int(close_tf.total_seconds()),"stop_level":str(stop),"exit_price_rule":"ACTUAL_CLOSE","series_coarser_than_stop_tf":candle_step>close_tf,"close_time":(candle_time+candle_step).isoformat(),"market_evidence_ref":market_evidence.replay_run_ref if market_evidence else None,"replay_run_id":replay_run_id},dedup_key=f"{dedup_prefix}:SL",replay_run_id=replay_run_id,refresh_ranking=refresh_ranking)); closed=True
+                if stop is not None and self._close_stop_hit(signal.side,candle,stop,closes_at=candle_time+candle_duration,tf=close_tf,step=candle_duration):
+                    events.append(self.signal_service.record_event(session,signal_id=signal.id,event_type="SL",event_timestamp=candle_time,market_as_of=candle_time,data_source=candle.data_source,price=candle.close,replay_status=_event_status(candle_time),event_confidence="1.0000",event_data={"replay_end":end_time.isoformat(),"candle_rule":"CLOSE_CONDITIONED_STOP","stop_close_tf_seconds":int(close_tf.total_seconds()),"stop_level":str(stop),"exit_price_rule":"ACTUAL_CLOSE","series_coarser_than_stop_tf":candle_duration>close_tf,"close_time":(candle_time+candle_duration).isoformat(),"stop_close_evidence":{"frame":f"{int(close_tf.total_seconds()//3600)}h" if close_tf<timedelta(days=1) else "1d","direction":"below" if str(signal.side or "").upper()=="LONG" else "above","level":str(stop),"verified_at":(candle_time+candle_duration).isoformat(),"exit_price":str(candle.close)},"market_evidence_ref":market_evidence.replay_run_ref if market_evidence else None,"replay_run_id":replay_run_id},dedup_key=f"{dedup_prefix}:SL",replay_run_id=replay_run_id,refresh_ranking=refresh_ranking)); closed=True
                 continue
             stop_hit=stop is not None and self._candle_stop_hit(signal.side,candle,stop); _raw_target_hits=[index for index,level in enumerate(target_levels,start=1) if index not in hit_targets and self._candle_target_hit(signal.side,candle,level)]; target_hits=_raw_target_hits if _targets_allowed else []
             if _entry2_pending and target_hits and not stop_hit and not _entry2_touched:

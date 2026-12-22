@@ -418,7 +418,12 @@ def test_native_exit_restart_is_atomic_with_follower_and_outbox(factory, side, t
         evidence = {e.event_type: e.event_data for e in row.events if e.event_type != 'CREATED_PENDING'}
         assert set(evidence) == {'ACTIVATED', 'TP1_HIT', 'PARTIAL', 'FINAL_CLOSE'}
         assert evidence['PARTIAL']['lifecycle_close_percent'] == 35
-        assert Decimal(evidence['PARTIAL']['weighted_price_return_pct']) == Decimal('7')
+        # Stage-1 F-19: a partial ledger is EXITS_INCOMPLETE, never weighted;
+        # its labeled last exit is the target return (35% of it was the old
+        # weighted contribution, 7, which must no longer be stored as such).
+        assert evidence['PARTIAL']['result_basis'] == 'EXITS_INCOMPLETE'
+        assert 'weighted_price_return_pct' not in evidence['PARTIAL']
+        assert Decimal(evidence['PARTIAL']['last_exit_price_return_pct']) == Decimal('20')
         assert Decimal(evidence['FINAL_CLOSE']['weighted_price_return_pct']) == Decimal('0.5')
         assert Decimal(evidence['FINAL_CLOSE']['last_exit_price_return_pct']) == Decimal('-10')
         assert Decimal(evidence['FINAL_CLOSE']['remaining_close_percent']) == 65

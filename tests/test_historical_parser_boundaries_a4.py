@@ -18,20 +18,21 @@ from tests.test_historical_evidence_ingestion_service import make_reviewed_batch
 PARSER = HistoricalParserService(ParsingService(ParsingRepository))
 
 
-def test_bitcoin_word_does_not_yield_entry_price():
-    r = PARSER.parse("Bitcoin 65000 LONG SL 60000 TP1 70000")
-    assert "ENTRY_NOT_FOUND" in r.errors
-    assert r.data.get("entry") is None
+def test_evidence_never_yields_an_entry_or_stop_reading():
+    # Stage 8: local evidence marking only; entry/stop are the AI reader's.
+    for text in ("Bitcoin 65000 LONG SL 60000 TP1 70000",
+                 "#BTCUSDT LONG Entry 65000 Mesl 60000 TP1 70000",
+                 "#BTCUSDT LONG مدخول 65000 SL 60000 TP1 70000"):
+        r = PARSER.evidence(text)
+        assert r.parse_status == "UNPARSED"
+        assert "entry" not in r.data and "stop_loss" not in r.data and "targets" not in r.data
+        assert r.data["target_tokens"] == ["70000"]
 
 
-def test_real_entry_label_still_parses():
-    r = PARSER.parse("#BTCUSDT LONG IN 65000 SL 60000 TP1 70000")
-    assert "ENTRY_NOT_FOUND" not in r.errors
+def test_real_entry_label_still_marks_target_evidence():
+    r = PARSER.evidence("#BTCUSDT LONG IN 65000 SL 60000 TP1 70000")
+    assert r.data["target_tokens"] == ["70000"]
 
-
-def test_label_inside_word_does_not_yield_stop():
-    r = PARSER.parse("#BTCUSDT LONG Entry 65000 Mesl 60000 TP1 70000")
-    assert "STOP_NOT_FOUND" in r.errors
 
 
 def _lifecycle_kind(db_session, text):
@@ -126,10 +127,7 @@ def test_event_kind_bare_and_definite_arabic_forms(db_session, text, kind):
 
 @pytest.mark.parametrize("label_text", ["الدخول 65000", "دخول 65000"])
 def test_arabic_entry_label_bare_and_definite(label_text):
-    r = PARSER.parse("#BTCUSDT LONG " + label_text + " SL 60000 TP1 70000")
-    assert "ENTRY_NOT_FOUND" not in r.errors
+    r = PARSER.evidence("#BTCUSDT LONG " + label_text + " SL 60000 TP1 70000")
+    assert r.data["target_tokens"] == ["70000"] and "entry" not in r.data
 
 
-def test_arabic_label_inside_longer_word_is_excluded():
-    r = PARSER.parse("#BTCUSDT LONG مدخول 65000 SL 60000 TP1 70000")
-    assert "ENTRY_NOT_FOUND" in r.errors

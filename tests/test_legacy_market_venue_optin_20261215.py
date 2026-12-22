@@ -61,7 +61,7 @@ async def test_real_price_service_does_not_add_retry_loop_during_sequential_outa
 
     monkeypatch.setenv('MARKET_DATA_PROVIDER','binance')
     monkeypatch.setattr(prices, 'price_cache', prices.InMemoryCache(ttl_seconds=10))
-    monkeypatch.setattr('capitalguard.infrastructure.core_engine.core_cache', SimpleNamespace(get=AsyncMock(return_value=None)))
+    monkeypatch.setattr('capitalguard.infrastructure.price_cache.core_cache', SimpleNamespace(get=AsyncMock(return_value=None)))
     rest = AsyncMock(return_value=None)
     timed_rest = AsyncMock(return_value=None)
     monkeypatch.setattr(prices.BinancePricing, 'get_timed_futures_price', timed_rest)

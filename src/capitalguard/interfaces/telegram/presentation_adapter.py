@@ -74,7 +74,7 @@ _ACTION_LABELS: dict[str, str] = {
     CardAction.IMPORT_HISTORICAL.value: "المحاكاة التاريخية",
     CardAction.TRACK_ONLY.value: "تتبع فقط",
     CardAction.RECOVER_REVIEW.value: "استعادة للمراجعة",
-    CardAction.EDIT.value: "تعديل القيم",
+    CardAction.EDIT.value: "بطاقة يدوية موثقة",
     CardAction.COMPLETE_DATA.value: "إكمال البيانات",
     CardAction.ACCEPT_TEXT.value: "اعتماد النص",
     CardAction.ACCEPT_IMAGE.value: "اعتماد الصورة",
@@ -444,8 +444,9 @@ def build_card(
         (close_line + "، لا وقف باللمس" if close_frames
          else f"{stop_label}: <code>{_text(stop_loss)}</code>"),
     ]
-    _sc = str(_value(candidate, "stop_close") or "").lower()
-    if _sc and not close_frames and _sc[:-1].isdigit() and _sc[-1] in "mhd":
+    from capitalguard.application.services.stop_close_evidence import normalize_stop_close as _nsc
+    _sc = _nsc(_value(candidate, "stop_close")) or ""
+    if _sc and not close_frames:
         _nature = "إغلاق يومي" if _sc == "1d" else f"إغلاق شمعة {_sc.upper()}"
         lines.append(f"وقف الخسارة كما كُتب: مشروط بـ{_nature} (لا يُفعَّل باللمس)")
     if structure.get("target_share_each") is not None:
@@ -705,7 +706,7 @@ def build_single_result_card(
         _cov = replay.get("coverage_ratio")
         if isinstance(_cov, (int, float)) and not isinstance(_cov, bool):
             parts.append(f"تغطية {float(_cov) * 100:.0f}%")
-        from ...application.services.replay_measurement import claim_from_stated, claim_verdict
+        from ...application.services.replay_measurement import claim_comparison, claim_from_stated, claim_verdict
         # Data caveats the old branch used to show: partial coverage, activation/entry risk, unverifiable order, truncation.
         _caveats = []
         if isinstance(_cov, (int, float)) and not isinstance(_cov, bool) and float(_cov) < 0.999 or str(replay.get("coverage_status") or "").upper() in {"PARTIAL_WINDOW", "GAPPED", "UNAVAILABLE"}:
@@ -727,11 +728,17 @@ def build_single_result_card(
         _claim = claim_from_stated(closed_result, _value(candidate, "stop_loss"))
         # PR B: per-target stated shares reach the card so each target line shows its share.
         _tgts = _value(candidate, "targets") or []
-        _shares = [t.get("close_percent") for t in _tgts] if _tgts and all(isinstance(t, dict) and t.get("close_percent") is not None for t in _tgts) else None
+        # Stage 6: one share source for calculation and display; partial or
+        # absent shares travel as written (None), never dropped wholesale.
+        _shares = [t.get("close_percent", t.get("percentage")) if isinstance(t, dict) else None
+                   for t in _tgts] if _tgts else None
         lines.append(measurement_card(meas, data_line=None,
                                       verdict=claim_verdict(_claim, meas, tuple(_caveats)) if _claim is not None else None,
+                                      claim_comparison=claim_comparison(_claim, meas, tuple(_caveats)) if _claim is not None else None,
                                       caveats=tuple(_caveats), stated_pct=(_claim or {}).get("stated_pct"),
-                                      leverage=_value(candidate, "leverage"), shares=_shares))
+                                      leverage=_value(candidate, "leverage"), shares=_shares,
+                                      stop_condition=_value(candidate, "stop_close"),
+                                      market_price=replay.get("market_price") if isinstance(replay, dict) else None))
     elif replay.get("measurement_unavailable") and replay_status not in {"COMPLETED", "COMPLETED_UNVERIFIABLE"}:
         from .measurement_card import unavailable_card
         lines.append(unavailable_card("", str(replay["measurement_unavailable"])).lstrip("\n"))
@@ -986,6 +993,10 @@ def build_batch_summary(
             f"تعذر تجهيزها: {_text(unavailable)}",
         ]
     )
+    _review_n = sum(1 for _i in (extracted_items or [])
+                    if isinstance(_i, Mapping) and _i.get("_needs_review"))
+    if _review_n:
+        lines.append(f"تحتاج مراجعة: {_text(_review_n)} (بطاقة يدوية موثقة لكل عنصر في بطاقته)")
     closed_n = int(_value(summary, "closed_result_records", 0) or 0)
     if closed_n:
         lines.append(f"تبدو نتائج صفقات مغلقة منشورة: {_text(closed_n)} (لا تُرفض؛ حالة المحاكاة لكل عنصر أدناه)")
@@ -1033,8 +1044,10 @@ def build_batch_summary(
     if contract:
         lines.extend(_c_contract_lines(contract))
     if extracted_items:
-        lines.extend(["", "<b>عينات مما استُخرج:</b>"])
-        for index, item in enumerate(extracted_items[:3], start=1):
+        # Stage 6: the summary is a count header; a linked card for every
+        # recommendation follows it. No samples hiding the rest.
+        lines.extend(["", f"بطاقة لكل توصية تلي هذا الملخص ({len(extracted_items)} بطاقة)، مرتبة بترتيب الوصول ومربوطة بالرد."])
+        for index, item in enumerate([], start=1):
             asset = _value(item, "asset", _value(item, "symbol"))
             side = _value(item, "side", _value(item, "direction"))
             entry = _value(item, "entry", _value(item, "entry_price"))

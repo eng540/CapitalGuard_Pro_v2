@@ -131,6 +131,8 @@ def compute_overlay(
         # Owner decision 57319353: independent levels, weights only if stated, no blended result.
         from .entry_levels import independent_levels
         res = independent_levels(side, entry, entry_high, candles, start)
+        res["scenario_only"] = True
+        res["official_denominator"] = False
         res["interval"] = interval
         res["coverage"] = cov
         res["approximate"] = bool(interval in COARSE or gap_note or (cov is not None and str(cov).upper() != "FULL"))
@@ -139,9 +141,10 @@ def compute_overlay(
         # Owner decision 62228736 (register D27): the zone is ONE order at the first touched edge, result from the
         # edge price only. No three-zone tranches and no single-price baselines: the edge IS the result.
         from .entry_zones import zone_edge_order
-        main = zone_edge_order(side, entry, entry_high, stop_loss, targets, candles, start, stop_close=stop_close)
+        main = zone_edge_order(side, entry, entry_high, stop_loss, targets, candles, start, stop_close=stop_close, market=market)
         if main.get("status") != "OK":
             return main
+        main["official_result"] = True  # D27 edge order is the result
         main["interval"] = interval
         main["coverage"] = cov
         approx = interval in COARSE or gap_note or (cov is not None and str(cov).upper() != "FULL")
@@ -150,9 +153,11 @@ def compute_overlay(
             for key in ("r_multiple", "realized_r", "pnl_points"):
                 main[key] = None
         return main
-    main = simulate_zones(side, entry, entry_high, stop_loss, targets, candles, start, stop_close=stop_close)
+    main = simulate_zones(side, entry, entry_high, stop_loss, targets, candles, start, stop_close=stop_close, market=market)
     if main.get("status") != "OK":
         return main
+    main["scenario_only"] = True
+    main["official_denominator"] = False
     main["interval"] = interval
     main["coverage"] = cov
     base = single_price_baselines(side, entry, entry_high, stop_loss, targets, candles, start)
@@ -233,6 +238,7 @@ def compare_entry_scenarios(
                      "r_multiple": str(value) if value is not None else None})
     full_range = all(value is not None for value in numeric)
     return {
+        "scenario_only": True, "official_denominator": False,
         "status": "OK" if full_range else "INCOMPLETE", "scenarios": rows, "interval": interval,
         "evidence_from": bars[0].open_time.isoformat(), "evidence_to": (bars[-1].open_time + delta).isoformat(),
         "r_range": {"low": str(min(numeric)), "high": str(max(numeric)), "basis": "COMMON_MIDPOINT_RISK"} if full_range else None,

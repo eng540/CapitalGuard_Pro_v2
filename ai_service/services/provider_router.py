@@ -50,6 +50,17 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+# Closed capability enum (stage 7): a request flag is validated, never a
+# free string silently matching nothing at import or call time.
+CAPABILITIES = frozenset({"text", "vision"})
+
+
+def _require_capability(capability: str) -> str:
+    if capability not in CAPABILITIES:
+        raise ValueError(f"unknown provider capability: {capability!r}")
+    return capability
+
+
 class ProviderRouter:
     """Select enabled routes and temporarily isolate unhealthy providers."""
 
@@ -95,6 +106,7 @@ class ProviderRouter:
         return cls(routes, threshold, cooldown)
 
     def routes_for(self, capability: str) -> List[ProviderRoute]:
+        _require_capability(capability)
         now = time.monotonic()
         selected: List[ProviderRoute] = []
         eligible: List[ProviderRoute] = []
@@ -135,6 +147,7 @@ class ProviderRouter:
     def resting_retry_after(self, capability: str) -> Optional[float]:
         """Seconds until the earliest long-resting/circuit-open route for the
         capability may be tried again, or None when nothing is resting."""
+        _require_capability(capability)
         now = time.monotonic()
         waits = []
         for route in self.routes:
@@ -181,6 +194,7 @@ class ProviderRouter:
         """True only when at least one route serves the capability and EVERY such route is circuit-open
         or resting after a 429. Used by the chart-levels second pass so image reads never spend capacity
         while text extraction has none."""
+        _require_capability(capability)
         now = time.monotonic()
         routes = [r for r in self.routes if capability in r.capabilities and r.api_key and r.api_url and r.model]
         if not routes:
@@ -232,7 +246,9 @@ def _routes_from_json_env() -> List[ProviderRoute]:
         key_env = str(entry.get("api_key_env", "")).strip()
         api_key = os.getenv(key_env, "") if key_env else ""
         protocol = str(entry.get("protocol", "openai")).strip().lower()
-        capabilities = frozenset(str(value).strip().lower() for value in entry.get("capabilities", ["text", "vision"]))
+        capabilities = frozenset(
+            value for value in (str(v).strip().lower() for v in entry.get("capabilities", ["text", "vision"]))
+            if value in CAPABILITIES)
         try:
             priority = int(entry.get("priority", index * 10 + 10))
         except (TypeError, ValueError):
@@ -378,18 +394,30 @@ _ROUTER_FINGERPRINT: Optional[tuple[str, ...]] = None
 def get_provider_router() -> ProviderRouter:
     """Return a process-local router so circuit state survives requests."""
     global _ROUTER, _ROUTER_FINGERPRINT
+    # Stage 7: the fingerprint covers everything that changes router
+    # behavior — routes, order, circuit, rate-limit rest, spacing, long
+    # rest, legacy/enabled flags and key presence (never key values in a
+    # log; presence only changes which routes exist).
     fingerprint = tuple(os.getenv(name, "") for name in (
+        "AI_ROUTER_ENABLED",
         "AI_MODEL_ROUTES",
         "AI_PROVIDER_ORDER",
+        "AI_LEGACY_ROUTES_ENABLED",
         "AI_CIRCUIT_FAILURE_THRESHOLD",
         "AI_CIRCUIT_COOLDOWN_SECONDS",
         "AI_CIRCUIT_PERMANENT_COOLDOWN_SECONDS",
+        "AI_RATE_LIMIT_COOLDOWN_SECONDS",
+        "AI_ROUTE_MIN_INTERVAL_SECONDS",
+        "AI_LONG_REST_SECONDS",
         "LLM_API_URL",
         "LLM_MODEL",
         "HUGGINGFACE_API_URL",
         "HUGGINGFACE_MODEL",
         "FAL_API_URL",
         "FAL_MODEL",
+    )) + tuple("1" if os.getenv(name) else "0" for name in (
+        "LLM_API_KEY", "HUGGINGFACE_API_KEY", "FAL_API_KEY", "OPENAI_API_KEY",
+        "GEMINI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY",
     ))
     if _ROUTER is None or fingerprint != _ROUTER_FINGERPRINT:
         _ROUTER = ProviderRouter.from_env()

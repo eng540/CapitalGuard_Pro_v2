@@ -77,7 +77,13 @@ class _AuditQuotaPause(Exception):
 
 
 async def _guard_attempt():
-    """Checked before every actual provider attempt, retries included."""
+    """Checked before every Core reader request, Core retries included.
+
+    This counts requests Core sends to the reader service only. One such
+    request may fan out into several provider attempts inside ai-service
+    (route walk / retries), which Core does not observe, so this counter
+    must never be published as provider calls.
+    """
     deadline = _AUDIT_DEADLINE.get()
     if deadline is not None and _now() >= deadline:
         raise _AuditBudgetExceeded
@@ -93,6 +99,11 @@ async def _guard_attempt():
         if attempts.get("sends", 0) >= MAX_READER_SENDS_PER_POST:
             raise _AuditAttemptsExhausted
         attempts["sends"] = attempts.get("sends", 0) + 1
+        # Separate name for the same measured unit: Core requests. Actual
+        # provider calls are only ever taken from a measurement returned
+        # with the reading (see _measured_provider_calls); absent that
+        # measurement they stay unknown, never equal to this counter.
+        attempts["core_requests"] = attempts["sends"]
 _AUDIT_GATES: dict = {}
 
 
@@ -236,7 +247,48 @@ def _from_replay(message_id, run):
     return _report_item(message_id, AuditItemState.NON_AUDITABLE, "REPLAY_NOT_FULLY_RESOLVED", run=run)
 
 
-def _summarize(items, *, scope_complete):
+# Stage 7 collective-audit states. COMPLETED: scope read to the end.
+# PARTIAL: provider failure left posts unread with a bounded scheduled
+# retry still available under the cost cap. STALLED: unread posts remain
+# and no retry is available (cap/budget exhausted) — the split denominator
+# declares what was read and what could not be read, with reasons. No rate
+# is ever computed on successes alone, and no channel verdict below the
+# declared completion floor. Manual correction is individual only; it
+# never enters this collective denominator.
+_PROVIDER_UNREAD_REASONS = frozenset({
+    "EXTRACTION_UNAVAILABLE", "EXTRACTION_RATE_LIMITED", "AUDIT_TIME_BUDGET",
+    "CORE_REPLAY_UNAVAILABLE", "NO_REPLAY_RECORDED",
+})
+
+
+def audit_state(items, *, phase=None, scope_complete=False, retry_available=False):
+    pending = sum(1 for i in items if i.get("state") == "PENDING")
+    unread = [i for i in items if i.get("state") == "NON_AUDITABLE"
+              and i.get("reason") in _PROVIDER_UNREAD_REASONS]
+    if phase in ("INTERRUPTED", "SOURCE_INCOMPLETE"):
+        return "STALLED"
+    if pending or (phase in _ACTIVE):
+        return "PARTIAL" if retry_available or phase in _ACTIVE else "STALLED"
+    if scope_complete and not unread:
+        return "COMPLETED"
+    if unread:
+        return "PARTIAL" if retry_available else "STALLED"
+    return "COMPLETED" if scope_complete else "STALLED"
+
+
+def _reader_version_composition(items):
+    from .reader_version import denominator_composition
+    # Composition describes the audit denominator only. Proven excluded
+    # posts are outside that denominator and are disclosed separately via
+    # the summary's excluded count/reasons; unread denominator posts remain
+    # in the composition as unknown.
+    return denominator_composition(
+        {"reader_version": item.get("reader_version")} if item.get("reader_version")
+        else ({"mode": item.get("reader_mode")} if item.get("reader_mode") else None)
+        for item in items
+        if getattr(item.get("state"), "value", item.get("state")) != AuditItemState.EXCLUDED.value)
+
+def _summarize(items, *, scope_complete, phase=None, retry_available=False):
     sample = summarize_audit_sample((AuditItemState(item["state"]) for item in items), scope_complete=scope_complete)
     sends = [item["ai_read_sends"] for item in items
              if isinstance(item.get("ai_read_sends"), int) and not isinstance(item.get("ai_read_sends"), bool)]
@@ -252,8 +304,35 @@ def _summarize(items, *, scope_complete):
                             if len(sends) == len(items) and items else None),
         "route_attempts": None,
     }
+    # Split denominator: what was read vs what could not be read, reasons
+    # named. Excluded (proven out-of-scope) stays outside both sides.
+    read_items = [i for i in items if i["state"] in ("FULL_REPLAY", "NON_AUDITABLE")
+                  and i.get("reason") not in _PROVIDER_UNREAD_REASONS]
+    unread_items = [i for i in items if i["state"] == "PENDING"
+                    or (i["state"] == "NON_AUDITABLE" and i.get("reason") in _PROVIDER_UNREAD_REASONS)]
+    split_denominator = {
+        "denominator": sample.denominator,
+        "read": len(read_items),
+        "unreadable": len(unread_items),
+        "unreadable_reasons": dict(Counter(i["reason"] for i in unread_items)),
+        "excluded": sample.excluded,
+        "fully_replayed": sample.fully_replayed,
+        # Coverage is over the whole denominator, never successes alone.
+        "coverage": {"numerator": sample.fully_replayed, "denominator": sample.denominator},
+    }
+    state = audit_state(items, phase=phase, scope_complete=scope_complete,
+                        retry_available=retry_available)
     # Totals are descriptions of this audited sample only, never reputation or rankings.
     return {
+        "audit_state": state,
+        "split_denominator": split_denominator,
+        "channel_verdict_allowed": bool(sample.sufficient_for_sample_result),
+        "channel_verdict_floor": {"min_completed": MIN_FULL_REPLAYS,
+                                  "min_coverage_percent": MIN_REPLAY_COVERAGE_PERCENT},
+        "manual_correction_in_collective": False,
+        # Stage 9: denominator composition by historical reader version;
+        # disclosure only, no result or denominator changes by tagging.
+        "reader_version_composition": _reader_version_composition(items),
         "count_layers": count_layers,
         "observed": sample.observed, "denominator": sample.denominator,
         "coverage_denominator": sample.denominator, "calculated": sample.fully_replayed,
@@ -306,7 +385,8 @@ def list_unreleased_public_audits(session):
 
 def _lock_public_audit_capacity(session):
     if not session.scalar(text("SELECT pg_try_advisory_xact_lock(1769402119)")):
-        raise ChannelAuditBusy("CHANNEL_AUDIT_BUSY")
+        # Advisory-lock holder is a short admission transaction.
+        raise ChannelAuditBusy("CHANNEL_AUDIT_BUSY", retry_after_seconds=5)
 
 
 class ChannelAuditReconciliationRefused(ValueError):
@@ -382,12 +462,24 @@ def reserve_public_audit(session, *, actor_id: int, source: PublicChannelSource,
     # The durable phase, not the age of a reservation, owns a slot. A worker
     # may still be inside a market read or a thread after the processing budget.
     # Release only after a terminal phase is persisted; absent proof, fail closed.
-    query, _ = _unreleased_audits(HistoricalImportBatch.requested_by_user_id)
-    active_actors = list(session.scalars(query.limit(MAX_ACTIVE_AUDITS_GLOBAL)))
+    query, _ = _unreleased_audits(HistoricalImportBatch.requested_by_user_id,
+                                  HistoricalImportBatch.created_at)
+    active_rows = list(session.execute(
+        query.order_by(HistoricalImportBatch.created_at).limit(MAX_ACTIVE_AUDITS_GLOBAL)))
+    active_actors = [row[0] for row in active_rows]
+    def _slot_wait(rows):
+        # Proven wait: the declared job budget from the oldest holding
+        # reservation; bounded so the header is always present and sane.
+        if not rows:
+            return 60
+        remaining = int((_utc(rows[0][1]) + _JOB_TIME_BUDGET - now).total_seconds()) + 1
+        return max(60, min(int(_JOB_TIME_BUDGET.total_seconds()), remaining))
     if active_actors.count(actor_id) >= MAX_ACTIVE_AUDITS_PER_ACTOR:
-        raise ChannelAuditBusy("CHANNEL_AUDIT_ACTIVE_LIMIT")
+        raise ChannelAuditBusy("CHANNEL_AUDIT_ACTIVE_LIMIT",
+                               retry_after_seconds=_slot_wait([r for r in active_rows if r[0] == actor_id]))
     if len(active_actors) >= MAX_ACTIVE_AUDITS_GLOBAL:
-        raise ChannelAuditBusy("CHANNEL_AUDIT_CAPACITY_LIMIT")
+        raise ChannelAuditBusy("CHANNEL_AUDIT_CAPACITY_LIMIT",
+                               retry_after_seconds=_slot_wait(active_rows))
     # Declared daily cost ceiling per account (plan 3.3): without it the
     # cooldown alone allowed a fresh 200-post AI read every 10 minutes all
     # day. Counted on reservations actually created, oldest first, so the
@@ -434,7 +526,9 @@ def _saved_public_item(message_id, saved_item):
 
 
 def _public_sample_report(items, meta):
-    return _summarize(items, scope_complete=meta.get("phase") == "FINISHED" and bool(meta.get("scope_complete")))
+    return _summarize(items, scope_complete=meta.get("phase") == "FINISHED" and bool(meta.get("scope_complete")),
+                      phase=meta.get("phase"),
+                      retry_available=bool(meta.get("retry_available")))
 
 
 def list_owned_public_audits(session, *, actor_id: int, before_id: int | None = None):
@@ -465,6 +559,32 @@ def list_owned_public_audits(session, *, actor_id: int, before_id: int | None = 
             "next_before_id": page[-1].id if len(batches) > len(page) else None}
 
 
+def _measured_provider_calls(attempt_budget, record=None):
+    """Actual provider calls for one post, from measurement only.
+
+    Returns 0 when Core sent no request (proven: nothing reached the
+    reader). Otherwise returns the count measured and returned with the
+    reading (``record["provider_calls"]``) when it covers every Core
+    request for the post — a single request, or a measurement explicitly
+    covering all sends via ``provider_calls_measured_sends``. In every
+    other case returns None (unknown): one Core request that internally
+    tried several provider routes must never be published as one call,
+    and a partial measurement must never understate the total.
+    """
+    sends = (attempt_budget or {}).get("sends", 0)
+    if not sends:
+        return 0
+    if not isinstance(record, dict):
+        return None
+    measured = record.get("provider_calls")
+    if not isinstance(measured, int) or isinstance(measured, bool) or measured < 0:
+        return None
+    covered = record.get("provider_calls_measured_sends")
+    if sends == 1 or covered == sends:
+        return measured
+    return None
+
+
 def _ai_cost(items, meta):
     """Measured AI-reading cost of this audit, never an estimate.
 
@@ -480,8 +600,32 @@ def _ai_cost(items, meta):
         # presented as the measured cost would understate it.
         return None
     report = _public_sample_report(items, meta)
+    # Provider calls are summed only when every post's count is an actual
+    # measurement (or proven zero from no Core request), stamped as such
+    # at settlement. A legacy stamp without that source was the Core
+    # request counter under a provider name, so it stays unknown here.
+    calls = [item["provider_calls"] for item in items
+             if isinstance(item.get("provider_calls"), int) and not isinstance(item.get("provider_calls"), bool)
+             and item.get("provider_calls_source") in ("measured", "no_core_request")]
+    usage = [item["provider_usage"] for item in items if isinstance(item.get("provider_usage"), dict)]
+    # Tokens/cost are measured only when every sent post carries usage;
+    # a subset sum would understate the cost, so it stays unknown.
+    sent_posts = sum(1 for value in sends if value > 0)
+    usage_complete = bool(usage) and len(usage) >= sent_posts
+    tokens = (sum(u.get("total_tokens") or 0 for u in usage)
+              if usage_complete and all(isinstance(u.get("total_tokens"), int) for u in usage) else None)
+    cost = (sum(u.get("cost") or 0 for u in usage)
+            if usage_complete and all(isinstance(u.get("cost"), (int, float)) for u in usage) else None)
     return {"posts_sent_to_reader": sum(1 for value in sends if value > 0),
+            # Core requests to the reader service (reader_sends kept as the
+            # established name for the same measured unit).
+            "core_requests": sum(sends),
             "reader_sends": sum(sends), "measured_posts": len(sends),
+            # Actual provider calls from measurement only; unknown stays
+            # null, never the Core request count and never a fabricated zero.
+            "provider_calls": sum(calls) if len(calls) == len(items) and items else None,
+            "provider_tokens": tokens,
+            "provider_cost": cost,
             "denominator": report["denominator"], "observed": report["observed"],
             "max_reader_sends_per_post": MAX_READER_SENDS_PER_POST}
 
@@ -520,6 +664,16 @@ def public_audit_status(session, *, actor_id: int, audit_id: int | None = None):
             "relative_window_minutes": RELATIVE_SIMULATION_WINDOW_MINUTES, "min_sample": MIN_FULL_REPLAYS, "min_coverage_percent": MIN_REPLAY_COVERAGE_PERCENT,
             "report": _public_sample_report(items, meta),
             "ai_cost": _ai_cost(items, meta),
+            # Declared queue: position among active audits and the limits
+            # that bound it; provider wait is named, never silent.
+            "queue": {"phase": phase,
+                      "active_global_limit": MAX_ACTIVE_AUDITS_GLOBAL,
+                      "active_per_actor_limit": MAX_ACTIVE_AUDITS_PER_ACTOR,
+                      "max_per_actor_per_day": MAX_AUDITS_PER_ACTOR_PER_DAY,
+                      "cooldown_minutes": AUDIT_COOLDOWN_MINUTES,
+                      "provider_wait_until": _iso(_AUDIT_PAUSE_UNTIL) if _AUDIT_PAUSE_UNTIL else None,
+                      "retry_available": bool(meta.get("retry_available")),
+                      "retry_after_seconds": meta.get("retry_after_seconds")},
             "price_sources": list({(entry["name"], entry["status"], entry["as_of"]): entry
                                    for item in items if (entry := item.get("price_source"))}.values()),
             "items": [{**item, "reason": "REPLAY_MEASURED"} if item["state"] == "FULL_REPLAY" else item for item in items]}
@@ -1251,13 +1405,13 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
         probe_lock = _AUDIT_PROBE_LOCK
         state = {"block": None, "disabled": False, "workers": _AUDIT_READER_WORKERS}
 
-        async def settle(receipt_id, row, record, detail, ai_read_sends=None):
+        async def settle(receipt_id, row, record, detail, ai_read_sends=None, provider_calls=None):
             # Hand off to the single settlement writer and return: this
             # reader lane moves to the next post while price/replay waits.
-            await settlement_queue.submit((receipt_id, row, record, detail, ai_read_sends, _now()))
+            await settlement_queue.submit((receipt_id, row, record, detail, ai_read_sends, _now(), provider_calls))
 
         async def _settle_one(job):
-            receipt_id, row, record, detail, ai_read_sends, enqueued_at = job
+            receipt_id, row, record, detail, ai_read_sends, enqueued_at, provider_calls = job
             def write():
                 _AUDIT_DEADLINE.set(deadline)
                 with sessions() as session:
@@ -1294,6 +1448,16 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                         item["audit_detail"] = detail
                     if ai_read_sends is not None:
                         item["ai_read_sends"] = ai_read_sends
+                        item["core_requests"] = ai_read_sends
+                        # Explicit null = provider calls unknown (not
+                        # measured), kept distinct from the Core counter.
+                        item["provider_calls"] = provider_calls
+                        item["provider_calls_source"] = (
+                            "no_core_request" if not ai_read_sends
+                            else "measured" if provider_calls is not None
+                            else "unknown")
+                    if isinstance(record, dict) and isinstance(record.get("provider_usage"), dict):
+                        item["provider_usage"] = record["provider_usage"]
                     if isinstance(record, dict):
                         if record.get("partial_reasons"):
                             item["partial_reasons"] = list(record["partial_reasons"])
@@ -1344,7 +1508,8 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
 
         queue: asyncio.Queue = asyncio.Queue()
         for receipt_id, raw_text, already in classified:
-            queue.put_nowait((receipt_id, raw_text, already, 0, {"sends": 0, "retries": 0}))
+            queue.put_nowait((receipt_id, raw_text, already, 0,
+                                  {"sends": 0, "core_requests": 0, "retries": 0}))
 
         async def worker():
             global _AUDIT_PROBE_NEEDED, _AUDIT_PROBE_GENERATION
@@ -1356,11 +1521,11 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                     return
                 try:
                     if already:
-                        await settle(receipt_id, already, None, None, ai_read_sends=0)
+                        await settle(receipt_id, already, None, None, ai_read_sends=0, provider_calls=0)
                         continue
                     if _now() >= deadline:
                         await settle(receipt_id, (AuditItemState.NON_AUDITABLE, "AUDIT_TIME_BUDGET"), None, None,
-                                     ai_read_sends=attempt_budget.get("sends", 0))
+                                     ai_read_sends=attempt_budget.get("sends", 0), provider_calls=_measured_provider_calls(attempt_budget))
                         continue
                     while _AUDIT_PAUSE_UNTIL is not None and _now() < _AUDIT_PAUSE_UNTIL:
                         # Retry-After is the provider's quota boundary, not
@@ -1375,7 +1540,7 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                             break
                     if _now() >= deadline:
                         await settle(receipt_id, (AuditItemState.NON_AUDITABLE, "AUDIT_TIME_BUDGET"), None, None,
-                                     ai_read_sends=attempt_budget.get("sends", 0))
+                                     ai_read_sends=attempt_budget.get("sends", 0), provider_calls=_measured_provider_calls(attempt_budget))
                         continue
                     if state["block"]:
                         # A disabled single-truth reader never supplies a
@@ -1383,12 +1548,12 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                         # previously reached, without calling it again.
                         if state["disabled"] and _percent_candidate_from_text(raw_text) is not None:
                             await settle(receipt_id, None, None, None,
-                                         ai_read_sends=attempt_budget.get("sends", 0))
+                                         ai_read_sends=attempt_budget.get("sends", 0), provider_calls=_measured_provider_calls(attempt_budget))
                         else:
                             detail = ("READ_SKIPPED_REQUEST_LIMIT" if state["block"] == "EXTRACTION_RATE_LIMITED"
                                       else "READ_SKIPPED_UNAVAILABLE")
                             await settle(receipt_id, (AuditItemState.NON_AUDITABLE, state["block"]), None, detail,
-                                         ai_read_sends=attempt_budget.get("sends", 0))
+                                         ai_read_sends=attempt_budget.get("sends", 0), provider_calls=_measured_provider_calls(attempt_budget))
                         continue
                     probe_held = False
                     probe_generation = _AUDIT_PROBE_GENERATION
@@ -1415,12 +1580,12 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                             decision, record = await extractor(raw_text, actor_id)
                         except _AuditBudgetExceeded:
                             await settle(receipt_id, (AuditItemState.NON_AUDITABLE, "AUDIT_TIME_BUDGET"), None, None,
-                                         ai_read_sends=attempt_budget.get("sends", 0))
+                                         ai_read_sends=attempt_budget.get("sends", 0), provider_calls=_measured_provider_calls(attempt_budget))
                             continue
                         except _AuditAttemptsExhausted:
                             await settle(receipt_id, (AuditItemState.NON_AUDITABLE, "EXTRACTION_UNAVAILABLE"),
                                          None, "READER_ATTEMPTS_EXHAUSTED",
-                                         ai_read_sends=attempt_budget.get("sends", 0))
+                                         ai_read_sends=attempt_budget.get("sends", 0), provider_calls=_measured_provider_calls(attempt_budget))
                             continue
                         except _AuditQuotaPause:
                             queue.put_nowait((receipt_id, raw_text, already, attempts, attempt_budget))
@@ -1512,7 +1677,7 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                         # reader return never starts a late simulation.
                         row = AuditItemState.NON_AUDITABLE, "AUDIT_TIME_BUDGET"
                         record = None
-                    await settle(receipt_id, row, record, detail, ai_read_sends=attempt_budget.get("sends", 0))
+                    await settle(receipt_id, row, record, detail, ai_read_sends=attempt_budget.get("sends", 0), provider_calls=_measured_provider_calls(attempt_budget, record))
                 finally:
                     queue.task_done()
 
@@ -1533,7 +1698,20 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
             with sessions() as session:
                 batch = _audit_batch(session, batch_id)
                 _link_updates_and_claims(session, batch_id)
-                _set_meta(batch, phase="FINISHED" if snapshot.scope_complete else "SOURCE_INCOMPLETE")
+                # Stage 7: provider-unread posts keep a bounded scheduled
+                # retry declared on the receipt (PARTIAL), never a local
+                # reading and never silent exclusion from the denominator.
+                receipt = HistoricalForwardReceipt
+                items = [_saved_public_item(mid, saved) for mid, saved in session.execute(
+                    select(receipt.source_message_id, receipt.metadata_json["channel_audit_item"])
+                    .where(receipt.batch_id == batch_id))]
+                unread = [i for i in items if i.get("state") == "NON_AUDITABLE"
+                          and i.get("reason") in _PROVIDER_UNREAD_REASONS]
+                sends = sum(i.get("ai_read_sends") or 0 for i in items)
+                retry_cap = MAX_READER_SENDS_PER_POST * max(1, len(items))
+                _set_meta(batch, phase="FINISHED" if snapshot.scope_complete else "SOURCE_INCOMPLETE",
+                          retry_available=bool(unread) and sends < retry_cap,
+                          provider_unread=len(unread))
         await asyncio.to_thread(finish)
     except Exception as exc:
         _LOG.warning("Channel audit interrupted: batch=%s exception=%s", batch_id, type(exc).__name__)

@@ -66,7 +66,7 @@ def _patch_ai(monkeypatch, record):
     monkeypatch.setenv("AI_SERVICE_URL", "http://ai")
     monkeypatch.setattr(sh, "run_shadow", fake_shadow)
     monkeypatch.setattr(h, "_rematerialize_after_read", lambda rid: "REMATERIALIZED")
-    monkeypatch.setattr("capitalguard.application.services.historical_parser_service.HistoricalParserService.parse", lambda self, t: SimpleNamespace(data={}))
+    monkeypatch.setattr("capitalguard.application.services.historical_parser_service.HistoricalParserService.evidence", lambda self, t: SimpleNamespace(data={}))
 
 
 def test_is_due_rules():
@@ -165,7 +165,7 @@ def test_exception_on_last_try_still_sends_the_final_note_once(db, monkeypatch):
 
     monkeypatch.setenv("AI_SERVICE_URL", "http://ai")
     monkeypatch.setattr(sh, "run_shadow", boom)
-    monkeypatch.setattr("capitalguard.application.services.historical_parser_service.HistoricalParserService.parse", lambda self, t: SimpleNamespace(data={}))
+    monkeypatch.setattr("capitalguard.application.services.historical_parser_service.HistoricalParserService.evidence", lambda self, t: SimpleNamespace(data={}))
     bot = Bot()
     assert asyncio.run(rr.attempt(1, bot)) == "ERROR"
     assert bot.sent == [rr.FOLLOWUP_FAIL_AR]

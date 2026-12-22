@@ -17,7 +17,7 @@ class ParseRequest(BaseModel):
     """
     text: str = Field(..., min_length=10, description="النص الخام للتوصية المعاد توجيهها")
     user_id: int = Field(..., description="المعرف الداخلي (DB ID) للمستخدم الذي قام بإعادة التوجيه")
-    ai_only: bool = Field(False, description="True: skip the regex parser and use the AI model only (for measuring AI understanding)")
+    ai_only: bool = Field(True, description="Stage 8: the AI model is the only reader; the local regex parser is deleted and this flag can no longer select one")
     historical_study: bool = False
     direct_historical_text: bool = False  # reader context only; never source verification or action authority
 
@@ -65,7 +65,7 @@ class ParsedDataResponse(BaseModel):
     hold_target: Optional[dict] = None
     stop_close: Optional[str] = None
     # Meaning fields read by the model (additive; consumers validate them against the text, never trust them blindly).
-    message_kind: Optional[str] = None   # SIGNAL | ANALYSIS | UPDATE | CLOSED_REPORT | TEST | SHOWCASE
+    message_kind: Optional[str] = None   # SIGNAL | ANALYSIS | UPDATE | CLOSED_REPORT | TEST | SHOWCASE | TARGET_HIT
     entry_kind: Optional[str] = None     # MARKET | LIMIT | ZONE | LADDER
     event_kind: Optional[str] = None     # INITIAL | LIVE_UPDATE | TARGET_HIT | CLOSED
     values_basis: Optional[str] = None   # STATED (numbers written in the post) | CHART (levels read off a chart the post shows)

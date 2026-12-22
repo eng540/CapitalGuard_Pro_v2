@@ -86,23 +86,34 @@ def _caveat_lines(caveats) -> list[str]:
 def measurement_card(m: Mapping[str, Any], *, header: str | None = None, series_label: str | None = None,
                      data_line: str | None = None, verdict: tuple[str, str] | None = None,
                      caveats: tuple = (), stated_pct: str | None = None, leverage: Any = None,
-                     shares: Sequence[float] | None = None) -> str:
-    """The Telegram renderer of the single Core result card (PR B). All result semantics come from
-    the A1-consuming model in result_card_service; this function only formats Arabic text."""
+                     shares: Sequence[float] | None = None, claim_comparison: dict | None = None,
+                     stop_condition: Any = None, market_price: Mapping[str, Any] | None = None,
+                     detail: bool = True) -> str:
+    """The Telegram renderer of the single Core result card (PR B, stage 6 axes).
+    All result semantics come from the model in result_card_service; this
+    function only formats Arabic text. ``detail=False`` is the clean main
+    card: methodology (MFE/MAE, candles, ambiguity) stays behind
+    «فتح التحليل»."""
     from capitalguard.application.services.result_card_service import measurement_card_model
     model = measurement_card_model(m, shares=shares, verdict=verdict, stated_pct=stated_pct, caveats=caveats,
-                                   series_label=series_label, data_line=data_line, leverage=leverage, header=header)
-    return render_result_card(model)
+                                   series_label=series_label, data_line=data_line, leverage=leverage, header=header,
+                                   claim_comparison=claim_comparison, stop_condition=stop_condition,
+                                   market_price=market_price)
+    return render_result_card(model, detail=detail)
 
 
-def render_result_card(model: Mapping[str, Any]) -> str:
+def render_result_card(model: Mapping[str, Any], *, detail: bool = True) -> str:
     """Arabic Telegram rendering of the Core result-card model. One renderer for every surface:
     there is no channel variant and no line dropping - the simulation card this renders is a
     private surface, and model['privacy'] records that marking only."""
     lines = []
     lines = ([model.get("header")] if model.get("header") else []) + lines
     status = model["lifecycle"]
-    status_line = f"<b>القياس:</b> {_STATUS.get(status, '—')}"
+    # Stage 6: general first, then the four axes by name. No internal codes.
+    if model.get("summary_ar"):
+        lines.append(f"<b>{escape(str(model['summary_ar']))}</b>")
+    lines.append("<b>الحالة:</b>")
+    status_line = f"القياس: {_STATUS.get(status, '—')}"
     if status == "OPEN" and model.get("complete") is True:
         status_line += " · اكتمل تحقق كامل الحصص في المحاكاة"
     lines += [status_line]
@@ -110,6 +121,7 @@ def render_result_card(model: Mapping[str, Any]) -> str:
         lines.extend(_caveat_lines(model.get("caveats") or ()))
         return "\n".join(lines)
     availability = model["availability"]
+    lines.append("<b>المال:</b>")
     if model.get("pnl_undecided"):
         # Multi-leg entry with no stated weights: no aggregate financial result exists. Never print a P/L that
         # contradicts the "undecided" line; the number shown is the first touched level only (Waffar #24).
@@ -136,6 +148,33 @@ def render_result_card(model: Mapping[str, Any]) -> str:
     for w in model.get("warnings") or []:
         if str(w).startswith("⚠️"):
             lines.append(str(w))
+    _dist = (model.get("axes") or {}).get("distribution") or {}
+    lines.append("<b>التوزيع:</b>")
+    if _dist.get("basis_ar"):
+        lines.append(str(_dist["basis_ar"]))
+    if _dist.get("residual_pct") not in (None, "0.00", "0.0"):
+        lines.append(f"المتبقي: <code>{escape(str(_dist['residual_pct']))}%</code> من المركز الأصلي")
+    if _dist.get("unallocated_pct") not in (None, "0.00", "0.0"):
+        lines.append(f"غير مخصص: <code>{escape(str(_dist['unallocated_pct']))}%</code> بلا تخصيص موثق في المصدر")
+    _scenario = model.get("equal_split_scenario")
+    if isinstance(_scenario, Mapping) and _scenario.get("pnl_pct") is not None:
+        lines.append(
+            f"سيناريو منفصل بتوزيع متساوٍ افتراضي: <code>{_n(_scenario.get('pnl_pct'), '%', True)}</code>"
+            f" · <code>{_n(_scenario.get('r_multiple'), 'R', True)}</code>"
+            " (افتراض النظام، خارج النتيجة الرسمية والمقام)")
+    _est = model.get("estimated_r")
+    if isinstance(_est, Mapping) and _est.get("value") is not None:
+        lines.append(f"R تقديري من المستوى الأول: <code>{_n(_est.get('value'), 'R', True)}</code> (تقديري، خارج المقام الرسمي)")
+    if model.get("stop_condition_ar"):
+        lines.append(str(model["stop_condition_ar"]))
+    _mp = model.get("market_price")
+    if isinstance(_mp, Mapping) and _mp.get("price") is not None:
+        _market_ar = {"SPOT": "فوري Spot", "FUTURES": "العقود الآجلة Futures"}.get(
+            str(_mp.get("market") or "").upper(), "سعر تجميعي")
+        lines.append(
+            f"سعر السوق: {escape(str(_mp.get('symbol') or ''))} · {_market_ar} · "
+            f"<code>{escape(str(_mp['price']))}</code> · المصدر {escape(str(_mp.get('source') or '—'))}"
+            f" · وقت الرصد {escape(str(_mp.get('observed_at') or '—'))}")
     _lev = valid_leverage(model.get("leverage"))
     _pnl = float(model["value"]) if _lev and _n(model.get("value")) != "—" and not model.get("pnl_undecided") and availability in {"MEASURED", "PARTIAL_REALIZED_ONLY"} else None
     if _pnl is not None:
@@ -160,7 +199,7 @@ def render_result_card(model: Mapping[str, Any]) -> str:
         planned_tag = " (سعر مخطط)" if e.get("planned") else ""
         lines.append(f"{_hm(e.get('time'))} {name} <code>{escape(str(e.get('price') or '—'))}</code>{planned_tag}")
     if model.get("targets"):
-        lines += ["", "<b>الأهداف:</b>"]
+        lines += ["", "<b>الإصابات — الأهداف:</b>"]
         for t in model["targets"]:
             mark = f"✅ بعد {_dur(t.get('minutes_from_entry'))}" if t.get("hit") else "⏳ لم يُلمس"
             share = f" · الحصة {t['share_pct']}%" if t.get("share_pct") is not None else ""
@@ -168,7 +207,9 @@ def render_result_card(model: Mapping[str, Any]) -> str:
             lines.append(f"الهدف {t['n']} \u2066TP{t['n']}\u2069 <code>{escape(str(t['level']))}</code> ({_n(t.get('planned_pct'), '%', True)} · {_n(t.get('planned_r'), 'R', True)}){share} {mark}{planned_tag}")
     if model.get("targets_renumbered"):
         lines.append("ℹ️ بعض الأهداف في المصدر بلا سعر أو مكررة؛ تُرقَّم الأهداف أعلاه بعد استبعادها")
-    if model.get("candles_used"):
+    if not detail:
+        lines += ["", "التفاصيل والمنهج خلف «فتح التحليل»."]
+    elif model.get("candles_used"):
         lines += ["", f"أقصى ربح غير محقق MFE (تقريبي، يشمل شمعة الدخول): <code>{_n(model.get('mfe_pct'), '%')}</code> · <code>{_n(model.get('mfe_r'), 'R')}</code> ({_hm(model.get('mfe_time'))})",
                   f"أقصى تراجع MAE: <code>{_n(model.get('mae_pct'), '%')}</code> · <code>{_n(model.get('mae_r'), 'R')}</code> ({_hm(model.get('mae_time'))})"]
         try:
@@ -176,12 +217,12 @@ def render_result_card(model: Mapping[str, Any]) -> str:
         except (TypeError, ValueError):
             _over = False
         if _over:
-            lines.append("ℹ️ MAE أكبر من مسافة الوقف (أكثر من 1R): الوقف مشروط بإغلاق شمعة، والسعر تجاوزه بالفتيل قبل الإغلاق، أو أُغلقت الصفقة بسعر الإغلاق لا بسعر الوقف")
+            lines.append("ℹ️ MAE أكبر من مسافة الوقف (أكثر من 1R): قياس تراجع فقط، لا يثبت طبيعة الوقف ولا شرط إغلاقه")
     else:
         lines += ["", "MFE/MAE: غير متاحة (لا شموع محفوظة لهذه النافذة)"]
     if model.get("time_to_first_target_min") is not None:
         lines.append(f"الوصول لأول هدف بعد: <code>{_dur(model.get('time_to_first_target_min'))}</code>")
-    if model.get("ambiguity_count"):
+    if detail and model.get("ambiguity_count"):
         lines.append(f"أحداث غير قابلة للترتيب: <code>{int(model['ambiguity_count'])}</code>")
     if model.get("verdict"):
         kind, why = model["verdict"]
@@ -189,6 +230,20 @@ def render_result_card(model: Mapping[str, Any]) -> str:
         lines.append(f"<b>الادعاء مقابل القياس:</b> {_VERDICT.get(kind, '—')}" + (f" ({escape(tail)})" if tail else ""))
         if model.get("declared_pct") is not None:
             lines.append(f"النتيجة المعلنة في المصدر: <code>{_n(model.get('declared_pct'), '%', True)}</code> · نتيجة المحاكاة (بنسب الإغلاق المذكورة): <code>{_n(model.get('value'), '%', True)}</code> (رقمان منفصلان؛ لا يُدمجان)")
+        _cmp = model.get("claim_comparison") or {}
+        if _cmp:
+            _ev = {"AGREE": "الحدث متوافق", "DIFFER": "الحدث مختلف", "UNVERIFIABLE": "الحدث غير قابل للتحقق"}.get(_cmp.get("event_verdict"), "—")
+            _mag = {"AGREE": "المقدار متوافق ضمن التسامح المعلن", "DIFFER": "المقدار مختلف", "UNVERIFIABLE": "المقدار غير قابل للتحقق"}.get(_cmp.get("magnitude_verdict"), "—")
+            _ev_tail = _claim_tail(str(_cmp.get("event_reason") or ""))
+            _mag_tail = ("لم يثبت أن نسبة المصدر عائد سعري بلا رافعة كأساس قياسنا"
+                         if _cmp.get("magnitude_reason") == "BASIS_UNPROVEN_LEVERAGE_OR_PRICE" else "")
+            lines.append(f"حكم الحدث: {_ev}" + (f" ({escape(_ev_tail)})" if _ev_tail else "")
+                         + f" · حكم المقدار: {_mag}" + (f" ({escape(_mag_tail)})" if _mag_tail else "")
+                         + (f" (الفرق <code>{_n(_cmp.get('difference_pp'), '%', True)}</code>، التسامح ±{_n(_cmp.get('tolerance_pp'), '%')})"
+                            if _cmp.get("difference_pp") is not None else ""))
+            for _c in _cmp.get("contributions") or []:
+                lines.append(f"مساهمة {_c.get('target')}: حصة <code>{_n(_c.get('share_pct'), '%')}</code> عند "
+                             f"<code>{escape(str(_c.get('exit_price')))}</code> = <code>{_n(_c.get('contribution_pct'), '%', True)}</code>")
     lines.extend(_caveat_lines(model.get("caveats") or ()))
     if model.get("ambiguous"):
         lines.append("⚠️ شمعة واحدة لمست الوقف وهدفًا: ترتيب الحدث داخلها غير قابل للتحقق")

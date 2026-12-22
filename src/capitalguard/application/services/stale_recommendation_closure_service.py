@@ -65,7 +65,11 @@ def terminal_replay_plan(alert, trigger, terms, candles, remaining):
         return None, 'PRICE_PATH_REQUIRES_ORDERED_POINTS'
     work = dict(trigger, processed_events=set(trigger['processed_events']))
     staged = []
+    _prev_close = None
     for candle in candles:
+        if _prev_close is not None:
+            work['reference_price'] = _prev_close
+        _prev_close = candle.close
         for kind, price, index, _late in alert.recommendation_window_effects(
                 work, candle.high, candle.low, candle.close, historical=True):
             if kind == 'AMBIGUOUS':

@@ -594,6 +594,21 @@ class HistoricalSemanticMaterializationService:
                         if differ:
                             from_record["image_disagreement"] = differ
                     projection = from_record
+        if not image_result and not (getattr(revision, "receipt_id", None)
+                                     and single_truth_record(session, revision.receipt_id, HistoricalForwardReceipt) is not None):
+            # Stage 8 confinement, function by function: text candidates
+            # are deterministic evidence marking only. Without the AI
+            # reading (or an AI image reading) they may flag/block and be
+            # shown for review, but they never become a SUCCESS canonical
+            # reading and never enter simulation. The exit is the AI
+            # re-read or the documented manual card (stage 6).
+            projection = {**projection,
+                          "status": "INCOMPLETE" if projection.get("status") == "SUCCESS" else projection.get("status"),
+                          "reader_version": "local",
+                          "reading_needs_review": True,
+                          "local_evidence_only": True}
+        else:
+            projection = {**projection, "reader_version": projection.get("reader_version") or "ai"}
         if getattr(revision, "receipt_id", None):
             from capitalguard.application.services.historical_structured_review import source_review
             receipt = session.get(HistoricalForwardReceipt, revision.receipt_id)

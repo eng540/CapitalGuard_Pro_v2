@@ -51,6 +51,7 @@ class _Tranche:
     fill_index: Optional[int] = None
     plan: Optional[dict] = None      # target index -> weight of this tranche (sums to 1), set at fill
     taken: set = field(default_factory=set)
+    taken_parts: dict = field(default_factory=dict)  # target index -> fraction of this tranche actually exited
     remaining: Decimal = Decimal(1)  # fraction of this tranche still open
     realized: Decimal = Decimal(0)   # points per unit of tranche, weighted by the closed fractions
     exit_time: Any = None
@@ -80,27 +81,56 @@ def split_is_stated(targets: Sequence[dict]) -> bool:
 
 
 def _close_tf(value: Any) -> Optional[timedelta]:
-    """A stated close-conditioned stop timeframe ('1d' daily close), same contract as the replay
-    engine: only a divisor of the UTC day up to 1d; anything else is not a close condition."""
+    """A stated close-conditioned stop timeframe via the ONE Core normalizer
+    (H1/H4/D1 and 1h/4h/1d alike); only a divisor of the UTC day up to 1d."""
     if isinstance(value, timedelta):
         return value if timedelta(0) < value <= timedelta(days=1) and timedelta(days=1) % value == timedelta(0) else None
-    text = str(value or "").lower().strip()
-    if len(text) < 2 or text[-1] not in "mhd" or not text[:-1].isdigit():
-        return None
-    seconds = int(text[:-1]) * {"m": 60, "h": 3600, "d": 86400}[text[-1]]
-    return timedelta(seconds=seconds) if 0 < seconds <= 86400 and 86400 % seconds == 0 else None
+    from capitalguard.application.services.stop_close_evidence import stop_close_seconds
+    seconds = stop_close_seconds(value)
+    return timedelta(seconds=seconds) if seconds else None
 
 
 def _shares(targets: Sequence[dict]) -> list:
-    raw = []
-    for t in targets:
-        v = _d(t.get("close_percent"))
-        raw.append(v if v is not None and v > 0 else Decimal(0))
-    total = sum(raw)
-    if total <= 0:
-        # no stated split (owner 63130801 D28c): an equal split by target count; the card labels it "equal split"
+    """Target shares as fractions, exactly as written — never normalized.
+
+    Owner decisions 2026-12-22: a partial stated split keeps its remainder
+    declared; the share of a target already passed at publication is not
+    redistributed to the rest. Unknown (None) is not zero: a partly-known
+    split blocks money downstream (see _shares_status), it is never
+    completed locally. No stated split at all keeps the labeled equal-split
+    scenario; a single target closes the whole position."""
+    rows = list(targets or [])
+    if len(rows) == 1:
+        v = _d(rows[0].get("close_percent"))
+        return [v / 100 if v is not None and v > 0 else Decimal(1)]
+    raw = [_d(t.get("close_percent")) for t in rows]
+    if _unstated_default(rows, raw):
         return [Decimal(1) / Decimal(len(raw))] * len(raw) if raw else []
-    return [v / total for v in raw]
+    return [(v / 100 if v is not None and v > 0 else Decimal(0)) for v in raw]
+
+
+def _unstated_default(rows, raw) -> bool:
+    """No stated split: all absent, or the parser default [0, ..., 100]
+    with no observed share — never a stated 100% on the last target."""
+    if all(v is None or v == 0 for v in raw):
+        return True
+    trivial = bool(raw) and all(v == 0 for v in raw[:-1]) and raw[-1] == 100
+    return trivial and not split_is_stated(rows)
+
+
+def _shares_status(targets: Sequence[dict]) -> str:
+    rows = list(targets or [])
+    if len(rows) <= 1:
+        return "SINGLE_TARGET"
+    raw = [_d(t.get("close_percent")) for t in rows]
+    if _unstated_default(rows, raw):
+        return "EQUAL_SCENARIO"
+    if any(v is None or v <= 0 for v in raw):
+        return "INCOMPLETE_BINDING"
+    total = sum(raw)
+    if total > 100:
+        return "OVER_100"
+    return "COMPLETE" if total == 100 else "PARTIAL_DECLARED"
 
 
 def simulate_zones(
@@ -119,6 +149,7 @@ def simulate_zones(
     r_unit_override: Optional[Decimal] = None,
     edge_price_only: bool = False,
     stop_close: Any = None,
+    market: Any = None,
 ) -> dict:
     """Run the three-zone model. Candles need open_time, open, high, low, close. Returns a plain dict (JSON-safe)."""
     is_long = str(side or "").upper().startswith("LONG")
@@ -156,20 +187,45 @@ def simulate_zones(
     _step = min(_gaps) if _gaps else timedelta(minutes=1)   # same helper rule as the replay: smallest gap
     if ordered[0].open_time > decision_time + max(_step * 2, timedelta(minutes=2)):
         ref = None
+    # Owner decision 4: a target already passed at the publication reference
+    # is excluded — it neither cancels the zone nor earns anything, and the
+    # remaining shares stay exactly as written (no normalization). Only a
+    # valid target reached after publication, before any fill, cancels.
+    exceeded = [bool(ref is not None and ((ref >= price) if is_long else (ref <= price)))
+                for price, _share in tvals]
+    shares_status = _shares_status(tlist)
+    shares_money_blocked = shares_status in {"INCOMPLETE_BINDING", "OVER_100"}
     tr = [_Tranche(n, lv) for n, lv in levels]
-    touched = [False] * len(tvals)       # target prices reached so far, whether or not anyone was filled
+    touched = list(exceeded)             # passed-at-publication targets are out of the plan
     ambiguous = 0
     missed = False
+    cancel_info = None
     gap_no_entry = False
     gap_info = None
     stop_hit_at = None
+    stop_verified_at = None
     stop_exit_price = None
     close_cancel = None
     close_tf = _close_tf(stop_close)
+    if stop_close not in (None, "", False) and close_tf is None:
+        # A stated close condition we cannot resolve is declared inability,
+        # never a silent plain-touch stop.
+        return {"status": "UNUSABLE", "reason": "stop_close_unresolved", "label": MODEL_LABEL}
     last_target_at = None
     last_close = None
     def plan_for_fill() -> dict:
         rest = [i for i in range(len(tvals)) if not touched[i]]
+        if any(exceeded) or shares_status not in {"COMPLETE", "EQUAL_SCENARIO"}:
+            # Written shares execute exactly as written: a passed target's
+            # share and a partial split's unallocated remainder (25+25
+            # leaves half open) are never redistributed/normalized onto
+            # the remaining targets. Only a complete stated split (or the
+            # labeled equal scenario) re-plans a late tranche over the
+            # targets that remain.
+            return {i: tvals[i][1] for i in rest}
+        # Existing tranche semantics: a target legitimately hit while only
+        # some tranches were filled leaves a late tranche planning over the
+        # remaining targets alone.
         tot = sum((tvals[i][1] for i in rest), Decimal(0))
         if not rest:
             return {}
@@ -244,12 +300,25 @@ def simulate_zones(
             break
         # 3) targets, per (tranche, target). A tranche never takes a target in the candle where it filled; it keeps the
         # target in its plan and takes it when price reaches it again in a later candle.
-        hit_now = [i for i, (price, _) in enumerate(tvals) if ((hi >= price) if is_long else (lo <= price))]
+        hit_now = [i for i, (price, _) in enumerate(tvals)
+                   if not exceeded[i] and ((hi >= price) if is_long else (lo <= price))]
         if hit_now and not filled:
-            # a target was reached before any zone filled: the move is missed, unfilled zones are cancelled
+            # A valid target reached after publication, before any zone
+            # filled: the move is missed and the zone is cancelled, named by
+            # target, time and market. (A passed-at-publication target is
+            # excluded above and never cancels.)
             for t in tr:
                 t.cancelled = True
             missed = True
+            _i = hit_now[0]
+            cancel_info = {
+                "reason": "TARGET_BEFORE_ENTRY",
+                "target": f"TP{_i + 1}",
+                "target_index": _i + 1,
+                "target_price": str(tvals[_i][0]),
+                "time": c.open_time.isoformat() if hasattr(c.open_time, "isoformat") else None,
+                "market": str(market) if market else None,
+            }
             break
         for i in hit_now:
             price = tvals[i][0]
@@ -266,6 +335,7 @@ def simulate_zones(
                 t.realized += part * sign * (exit_px - t.fill_price)
                 t.remaining -= part
                 t.taken.add(i)
+                t.taken_parts[i] = t.taken_parts.get(i, Decimal(0)) + part
                 if t.remaining <= Decimal("1e-12"):
                     t.remaining, t.exit_time = Decimal(0), c.open_time
             touched[i] = True
@@ -280,6 +350,7 @@ def simulate_zones(
             if boundary and ((cl <= stop) if is_long else (cl >= stop)):
                 if filled and any(t.remaining > 0 for t in filled):
                     stop_exit_price = cl
+                    stop_verified_at = closes_at  # verification at the close boundary, not candle open
                     for t in filled:
                         if t.remaining > 0:
                             t.realized += t.remaining * sign * (cl - t.fill_price)
@@ -305,6 +376,11 @@ def simulate_zones(
             if all(t.remaining <= Decimal("1e-12") for t in filled):
                 break
 
+    all_exceeded = bool(tvals) and all(exceeded)
+    if all_exceeded:
+        for t in tr:
+            if t.fill_price is None:
+                t.cancelled = True
     filled = [t for t in tr if t.fill_price is not None]
     n = len(filled)
     open_left = sum((t.remaining for t in filled), Decimal(0))
@@ -319,7 +395,9 @@ def simulate_zones(
     pnl_total = pnl_points + unrealized * third - fees
     avg = (sum((t.fill_price for t in filled), Decimal(0)) / n) if n else None
     fully_closed = open_left <= Decimal("1e-12")
-    if n == 0:
+    if all_exceeded and not filled:
+        state = "ALL_TARGETS_PASSED_AT_PUBLICATION"
+    elif n == 0:
         state = "MISSED" if missed else "NOT_ENTERED"
     elif stop_hit_at is not None:
         state = "CLOSED_STOP"
@@ -327,8 +405,10 @@ def simulate_zones(
         state = "CLOSED_TARGETS"
     else:
         state = "ACTIVE"
-    show_r = bool(n) and fully_closed       # a market-marked R only when nothing is left open
-    show_realized = bool(n)
+    show_r = bool(n) and fully_closed and not shares_money_blocked
+    show_realized = bool(n) and not shares_money_blocked
+    residual_share = max(Decimal(0), Decimal(1) - sum(
+        (share for i, (_price, share) in enumerate(tvals) if not exceeded[i]), Decimal(0)))
     q = Decimal("0.0001")
     return {
         "status": "OK",
@@ -347,6 +427,19 @@ def simulate_zones(
         "open_fraction": str((open_left * third).quantize(q)) if n else None,
         "ambiguous_same_candle": ambiguous,
         "missed_before_entry": missed,
+        "cancelled_by": cancel_info,
+        "exceeded_targets": [{"target": f"TP{i + 1}", "target_index": i + 1,
+                              "price": str(tvals[i][0]),
+                              "share_pct": str(tvals[i][1] * 100),
+                              "reason": "PASSED_AT_PUBLICATION"}
+                             for i in range(len(tvals)) if exceeded[i]],
+        "shares_status": shares_status,
+        "shares_money_blocked": shares_money_blocked,
+        "target_shares_pct": [str(share * 100) for _price, share in tvals],
+        "target_executed_pct": [str((sum((t.taken_parts.get(i, Decimal(0)) for t in filled), Decimal(0)) * third * 100).quantize(Decimal("0.01")))
+                                for i in range(len(tvals))],
+        "residual_pct": str((residual_share * 100).quantize(Decimal("0.01"))),
+        "market": str(market) if market else None,
         "gap_through_stop_no_entry": gap_no_entry,
         "gap_candle_index": gap_info[0] if gap_info else None,
         "gap_open_price": str(gap_info[1]) if gap_info else None,
@@ -356,6 +449,12 @@ def simulate_zones(
                        else f"{int(close_tf.total_seconds() // 3600)}h" if close_tf and close_tf >= timedelta(hours=1)
                        else f"{int(close_tf.total_seconds() // 60)}m" if close_tf else None),
         "stop_exit_price": str(stop_exit_price) if stop_exit_price is not None else None,
+        "stop_close_evidence": (
+            __import__("capitalguard.application.services.stop_close_evidence", fromlist=["stop_close_evidence"]).stop_close_evidence(
+                stop_close, side, stop,
+                verified_at=stop_verified_at or (close_cancel[1] if close_cancel else None),
+                exit_price=stop_exit_price if stop_exit_price is not None else (close_cancel[0] if close_cancel else None))
+            if close_tf is not None else None),
         "close_stop_cancel": ({"price": str(close_cancel[0]),
                                "time": close_cancel[1].isoformat() if hasattr(close_cancel[1], "isoformat") else None}
                               if close_cancel else None),
@@ -383,7 +482,8 @@ ONE_ORDER_LABEL = "محاكاة: المنطقة أمر واحد، التنفيذ
 
 
 def zone_edge_order(side: str, entry: Any, entry_high: Any, stop_loss: Any, targets: Sequence[dict],
-                    candles: Iterable[Any], decision_time: Any, *, stop_close: Any = None) -> dict:
+                    candles: Iterable[Any], decision_time: Any, *, stop_close: Any = None,
+                    market: Any = None) -> dict:
     """Owner decision 62228736 (2026-12-05, register D27; current, revisable): a stated entry zone is ONE order. It
     fills at the first edge the price touches and the financial result is computed from that edge price only.
     Implemented on simulate_zones with the whole position at the chosen edge (three identical levels keep the tranche
@@ -421,7 +521,7 @@ def zone_edge_order(side: str, entry: Any, entry_high: Any, stop_loss: Any, targ
     out = simulate_zones(side, edge, edge, stop_loss, targets, cl, decision_time,
                          r_unit_override=abs(edge - stop),
                          levels_override=[("EDGE", edge), ("EDGE", edge), ("EDGE", edge)],
-                         edge_price_only=True, stop_close=stop_close)
+                         edge_price_only=True, stop_close=stop_close, market=market)
     out["mode"] = "EDGE_ORDER"
     if out.get("status") != "OK":
         return out

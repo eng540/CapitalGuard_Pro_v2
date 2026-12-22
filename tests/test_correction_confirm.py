@@ -41,7 +41,7 @@ async def test_choose_futures_then_confirm_hands_off_with_shares(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('kw,needle',[
     ({'market':None},'السوق غير محدد'),
-    ({'market':'Futures','targets':[{'price':'46464.7842','close_percent':30}]},'مجموع حصص'),
+    # Stage 6: partial shares (30% stated) no longer block; see stage67 tests.
     ({'market':'Spot'},'يدعم شراء'),
     ({'market':'Futures','channel_info':None},'سياق المصدر')])
 async def test_confirm_blocker_one_reason_draft_kept(kw,needle):

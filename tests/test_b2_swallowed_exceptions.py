@@ -176,7 +176,7 @@ def test_outbox_worker_survives_idle_timeout_cycle(caplog):
 
 
 def test_f81_core_engine_does_not_log_redis_url():
-    src = (ROOT / "src/capitalguard/infrastructure/core_engine.py").read_text(encoding="utf-8")
+    src = (ROOT / "src/capitalguard/infrastructure/price_cache.py").read_text(encoding="utf-8")
     assert "url[:" not in src, "Redis URL fragment back in log output (F-81 regression)"
     assert "url=%s" not in src
 

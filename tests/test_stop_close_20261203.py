@@ -94,9 +94,18 @@ def _reply(stop_close):
     ("2w", "weekly close", "weekly close stop 90", None),                    # unknown timeframe
 ])
 def test_reader_stop_close_guard(value, evidence, text, expected):
+    # Stage 2 (2026-12-22): a frame mismatch is a named conflict, never a
+    # silent deletion into a plain touch stop. The stated value is kept and
+    # verify blocks with STOP_CLOSE_FRAME_CONFLICT / UNRESOLVED.
     r = parse_reading(_reply({"value": value, "evidence": evidence}))
-    verify(text, r)
-    assert r.stop_close == expected
+    failures = verify(text, r)
+    codes = {f.code for f in failures}
+    if expected is not None:
+        assert r.stop_close == expected
+        assert not (codes & {"STOP_CLOSE_FRAME_CONFLICT", "STOP_CLOSE_UNRESOLVED"})
+    else:
+        assert r.stop_close not in (None,)  # kept, not deleted to touch
+        assert codes & {"STOP_CLOSE_FRAME_CONFLICT", "STOP_CLOSE_UNRESOLVED"}
 
 
 def test_reader_without_stop_close_key_is_none():

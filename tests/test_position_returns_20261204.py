@@ -26,6 +26,19 @@ def test_partial_close_leaves_open_share_unvalued():
     assert r["last_exit_price_return_pct"] == D(10)
 
 
+def test_exits_ledger_open_pct_partial_is_exact_ledger_not_weighted_result():
+    from capitalguard.application.services.position_returns import exits_ledger_open_pct
+    # Running ledger: partial exits validate/advance lifecycle writers even
+    # though the official result stays INCOMPLETE (Stage B regression).
+    assert exits_ledger_open_pct(pr(100, "LONG", [{"price": 110, "pct": 40}])) == D(60)
+    assert exits_ledger_open_pct(pr(100, "LONG", [{"price": 110, "pct": 100}])) == D(0)
+    # Malformed / over-100 ledgers are not trustworthy at all.
+    assert exits_ledger_open_pct(pr(100, "LONG", [{"price": 0, "pct": 50}])) is None
+    assert exits_ledger_open_pct(pr(100, "LONG", [{"price": 110, "pct": 70},
+                                                   {"price": 90, "pct": 50}])) is None
+    assert exits_ledger_open_pct(pr(100, "LONG", None)) is None
+
+
 def test_audit_acceptance_test_01_is_15_and_test_02_is_minus_half():
     # CapitalGuard-review-appendix-20261203.md: test_01 LONG TP1=110 then TP2=120 at 50/50 -> 15% (old last-exit: 20)
     r1 = pr(100, "LONG", [{"price": 110, "pct": 50}, {"price": 120, "pct": 50}])
@@ -56,6 +69,13 @@ def test_close_fields_test_01_from_recorded_events():
 def test_close_fields_test_02_sl_after_partial():
     f = close_fields(D(100), "SHORT", [ev("TP1_HIT", 90, 50, 1)], D(111), D(50))
     assert f["pnl_percentage"] == D("-0.5000") and f["last_exit_pnl_percentage"] == D("-11.0000")
+
+
+def test_close_fields_full_partial_then_zero_final_is_complete_weighted():
+    # 100% partial + final close of remaining 0%: complete ledger (Stage B
+    # scalar terminal-full-partial regression), not EXITS_INCOMPLETE.
+    f = close_fields(D(100), "LONG", [ev("TP1_HIT", 110, 100, 1)], D(110), D(0))
+    assert f["pnl_basis"] == WEIGHTED and f["pnl_percentage"] == D("10.0000")
 
 
 def test_close_fields_no_partial_equals_old_value_and_gaps_keep_old_pnl():
