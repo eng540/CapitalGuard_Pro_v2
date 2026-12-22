@@ -389,6 +389,33 @@ def test_h4_close_stop_before_single_entry_proven_close_invalidates(db_session):
     assert events == [] and svc._pre_fill_invalidated is True
 
 
+def test_h4_close_stop_after_entry_sparse_minutes_still_exits(db_session):
+    # Same gap-derived-end defect on the activated path: sparse minutes
+    # only (entry minute, the 19:59 H4-boundary close below the stop,
+    # then a later target minute). The 19:59 minute ends at 20:00 however
+    # far the next returned minute is, so the close stop exits there and
+    # the later target is never taken.
+    from capitalguard.application.services.historical_market_replay_service import (
+        HistoricalMarketReplayService, MarketCandle)
+    signal, base = _h4_signal(db_session)
+    rows = [(0, str(BTC_REF), "45900", "45000", "45850"),        # entry fills
+            (239, "45000", "45100", "44750", "44850"),           # 19:59, closes H4 below stop
+            (479, "45850", "46700", "45800", "46650")]           # 23:59, target later
+    candles = [MarketCandle(asset="BTCUSDT", market="Futures",
+                            open_time=base + timedelta(minutes=m), open=D(o),
+                            high=D(hi), low=D(lo), close=D(cl), volume=D("1"),
+                            data_source="BINANCE_FUTURES")
+               for m, o, hi, lo, cl in rows]
+    events = HistoricalMarketReplayService().replay_candles(
+        db_session, signal_id=signal.id, candles=candles,
+        replay_end=base + timedelta(hours=8), interval="1m",
+        fetched_at=base + timedelta(days=2), stop_close_tf=timedelta(hours=4))
+    assert [str(e.event_type) for e in events] == ["ACTIVATED", "SL"]
+    assert events[-1].price == D("44850")
+    assert events[-1].event_data["close_time"] == (
+        base + timedelta(hours=4)).isoformat()
+
+
 def test_touch_stop_before_single_entry_unchanged(db_session):
     from capitalguard.application.services.historical_market_replay_service import (
         HistoricalMarketReplayService, MarketCandle)
@@ -480,10 +507,12 @@ def test_zone_partial_25_25_each_exit_25_half_open_no_realized_remainder():
 # --- reviewer blocker on 71f47b49: adaptive G6 must drill the pre-entry
 # stop day for H4 close evidence instead of skipping to a later fill ---
 
-def _adaptive_h4_run(db_session, *, stop_day_boundary_close):
+def _adaptive_h4_run(db_session, *, stop_day_boundary_close, sparse_stop_day=False):
     """Adaptive path: decision Dec 10, quiet Dec 11, stop reached (entry
     untouched) Dec 12, entry+target Dec 13. stop_day_boundary_close=None
-    means the provider returns no minutes for the stop day at all."""
+    means the provider returns no minutes for the stop day at all.
+    sparse_stop_day drops the 03:58 minute, so the stop day returns only
+    the xx:59 boundary minutes, 4h apart, with no consecutive pair."""
     from capitalguard.application.services.historical_market_replay_service import (
         HistoricalMarketReplayService, MarketCandle)
     from tests.test_g6_annual_macro_replay import AdaptiveFakeProvider, _setup
@@ -519,8 +548,9 @@ def _adaptive_h4_run(db_session, *, stop_day_boundary_close):
     if stop_day_boundary_close is not None:
         # Every H4 boundary close of the stop day is evidenced; the 04:00
         # close is the variable, the rest close back above the stop.
-        minutes.append(mc(day(12) + timedelta(hours=3, minutes=58),
-                          "45000", "45050", "44750", "44850"))  # touch inside the H4
+        if not sparse_stop_day:
+            minutes.append(mc(day(12) + timedelta(hours=3, minutes=58),
+                              "45000", "45050", "44750", "44850"))  # touch inside the H4
         for hour in (3, 7, 11, 15, 19, 23):
             close = stop_day_boundary_close if hour == 3 else "45050"
             minutes.append(mc(day(12) + timedelta(hours=hour, minutes=59),
@@ -541,6 +571,35 @@ def test_adaptive_h4_close_before_entry_invalidates_later_fill(db_session):
     # later entry/target day filled nothing.
     assert [str(e.event_type) for e in result["events"]] == []
     assert result["run"].termination_reason == "STOP_BEFORE_ENTRY"
+
+
+def test_adaptive_h4_sparse_minutes_proven_close_invalidates_later_fill(db_session):
+    # Reviewer blocker on a4a8d963: the stop day returns only sparse
+    # minutes (the xx:59 H4-boundary closes, 4h apart, no consecutive
+    # pair). The early boundary check proves the 04:00 close below the
+    # stop from the 03:59 minute, but the replay loop derived the candle
+    # end from the 4h gap between returned minutes, missed the 04:00
+    # boundary, and let the later entry/target day fill. A minute candle
+    # still ends one minute after it opens, however sparse the return.
+    result, provider = _adaptive_h4_run(
+        db_session, stop_day_boundary_close="44850", sparse_stop_day=True)
+    assert datetime(2026, 12, 12, tzinfo=timezone.utc) in [
+        c["start"] for c in provider.minute_calls]
+    # No activation/target anywhere: the proven H4 close invalidated the
+    # plan before entry, and the later day never filled it.
+    assert [str(e.event_type) for e in result["events"]] == []
+    assert result["run"].termination_reason == "STOP_BEFORE_ENTRY"
+    # The sparse return is still named as missing evidence, never FULL:
+    # proving the boundary close does not fabricate the absent minutes.
+    assert result["run"].coverage_status in {"GAPPED", "PARTIAL_WINDOW"}
+
+
+def test_adaptive_h4_sparse_minutes_close_above_stop_later_fill_stands(db_session):
+    # Same sparse return, but every H4 boundary closes back above the
+    # stop: sparsity alone never invalidates, the later fill stands.
+    result, _provider = _adaptive_h4_run(
+        db_session, stop_day_boundary_close="45050", sparse_stop_day=True)
+    assert [str(e.event_type) for e in result["events"]] == ["ACTIVATED", "TP1"]
 
 
 def test_adaptive_h4_touch_only_before_entry_later_fill_stands(db_session):
