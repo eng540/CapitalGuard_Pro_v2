@@ -89,11 +89,22 @@ def test_missing_direction_is_asked_for_and_stays_null_if_the_model_keeps_it_nul
     assert out.reading.side is None                      # never filled by code
 
 
-def test_percentages_that_do_not_add_to_100_are_a_failure():
+def test_entry_percentages_that_do_not_add_to_100_are_money_only_after_reasks():
+    # Prices proven, only entry weights conflict: re-asked, then accepted
+    # for the path with the conflict flagged; never a reading failure.
     bad = good()
     bad["entries"][0]["pct"] = 50
-    out, _ = run([bad] * 3)
-    assert "PCT_SUM" in codes(out)
+    out, seen = run([bad] * 3)
+    assert "PCT_SUM" in codes(out) and "PCT_SUM" in seen[1]  # re-read attempted
+    assert out.status == S.READ and out.attempts == 3
+    assert out.reading.entry_weights_conflicting is True
+    assert not any(f.blocking for f in out.failures)
+    # A weight conflict beside an unproven price still blocks the reading.
+    worse = good()
+    worse["entries"][0]["pct"] = 50
+    worse["entries"][0]["price"] = "0.9000"
+    out2, _ = run([worse] * 3)
+    assert out2.status == S.NEEDS_REVIEW and out2.reading.entry_weights_conflicting is False
 
 
 def test_provider_failure_is_pending_not_a_reading():
@@ -299,8 +310,12 @@ def test_stated_percentages_remain_accepted_and_tied_to_their_level_evidence():
     assert out.status == S.READ and 'PCT_NOT_IN_EVIDENCE' not in codes(out)
     bad = good()
     bad['entries'][0]['pct'], bad['entries'][2]['pct'] = 40, 30
-    out, _ = run([bad] * 3)
-    assert out.status == S.NEEDS_REVIEW and 'PCT_NOT_IN_EVIDENCE' in codes(out)
+    out, seen = run([bad] * 3)
+    # Entry weights unbound to their evidence after the re-asks: money-only
+    # conflict flag, proven prices still read (target shares stay blocking,
+    # see test_invented_target_percentages_are_reasked_not_accepted...).
+    assert 'PCT_NOT_IN_EVIDENCE' in codes(out) and 'PCT_NOT_IN_EVIDENCE' in seen[1]
+    assert out.status == S.READ and out.reading.entry_weights_conflicting is True
 
 
 def test_permanent_provider_errors_are_not_retried():

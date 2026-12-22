@@ -263,6 +263,7 @@ class HistoricalSignalMaterializationService:
                 entry_levels = _saved if len(_saved) >= 2 else None
             entry_weights_conflicting = bool(
                 r.get("entry_weights_conflicting")
+                or ((st_projection or {}).get("canonical") or {}).get("entry_weights_conflicting")
                 or ((st_record or {}).get("structured_review") or {}).get("entry_weights_conflicting"))
             entry_high = r.get("entry_high")  # CG-A13: the stated zone bound is part of the plan as written
         if stop_close is None and st_projection is None:

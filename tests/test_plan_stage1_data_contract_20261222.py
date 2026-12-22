@@ -647,3 +647,82 @@ def test_entry_weight_conflict_activations_stay_official_money_blocked(db_sessio
     from capitalguard.application.services.historical_reputation_service import HistoricalReputationService
     signal = db_session.execute(select(HistoricalSignal)).scalars().one()
     assert HistoricalReputationService._pnl_percent(signal, events) is None
+
+
+def test_single_truth_entry_weight_conflict_path_runs_money_blocked(db_session):
+    # Single-Truth path: prices are proven correct, only the entry weights
+    # conflict (AI 50/30/20 vs written 40/35/25). The reader is re-asked;
+    # when the conflict remains after the re-reads it is money-only, never a
+    # reading failure: simulation/activations run through G5/G6, official
+    # PnL/R stay blocked and the result is outside the denominator.
+    import asyncio
+    from capitalguard.application.services.historical_single_truth import (
+        projection_from_record, route_text_single_truth)
+    calls = []
+
+    async def call(text, feedback=None):
+        calls.append(feedback)
+        return {"message_kind": "SIGNAL", "entry_kind": "LADDER",
+                "asset": {"value": "BTCUSDT", "evidence": "BTCUSDT"},
+                "side": {"value": "LONG", "source": "STATED", "evidence": "LONG"},
+                "entries": [{"price": "45523", "pct": 50, "evidence": "Entry 1 - 45523 (40%)"},
+                            {"price": "44800", "pct": 30, "evidence": "Entry 2 - 44800 (35%)"},
+                            {"price": "44500", "pct": 20, "evidence": "Entry 3 - 44500 (25%)"}],
+                "stop_loss": {"value": "44200", "evidence": "Stop Loss: 44200"},
+                "targets": [{"price": "46400", "pct": 50, "evidence": "TP1: 46400 (50%)"},
+                            {"price": "47300", "pct": 50, "evidence": "TP2: 47300 (50%)"}],
+                "market": {"value": "FUTURES", "evidence": "Futures"},
+                "leverage": {"value": None, "evidence": ""}}
+    decision, record = asyncio.run(route_text_single_truth(_LEVELS_TEXT, call))
+    assert len(calls) == 3 and "PCT_NOT_IN_EVIDENCE" in calls[1]  # re-read attempted first
+    assert decision.outcome == "AI_PARSED" and decision.parse_status == "PARSED", record
+    assert record["needs_review"] is False
+    assert record["reading"]["entry_weights_conflicting"] is True
+    assert decision.data["entry_weights_conflicting"] is True
+    # AI weights kept as read, never replaced by the written ones.
+    assert [lv["weight_pct"] for lv in record["reading"]["entry_levels"]] == ["50", "30", "20"]
+    projection, result = _run_record_path(db_session, _LEVELS_TEXT, record, _candles(_LEVELS_CANDLES))
+    assert projection["status"] == "SUCCESS", projection
+    assert projection["canonical"]["entry_weights_conflicting"] is True
+    item = result["items"][0]
+    assert item["status"] == "REPLAYED", item
+    from capitalguard.infrastructure.db.models import (
+        HistoricalSignalEvent, HistoricalSignalMaterialization)
+    bridge = db_session.execute(select(HistoricalSignalMaterialization)).scalars().one()
+    assert bridge.provenance_json["entry_weights_conflicting"] is True
+    events = db_session.execute(select(HistoricalSignalEvent)).scalars().all()
+    assert [e.event_type for e in events if e.event_type.startswith("ENTRY")] == ["ENTRY2", "ENTRY3"]
+    assert any((e.event_data or {}).get("entry_weights_conflicting") for e in events)
+    m = item["measurement"]
+    assert [a["n"] for a in m["activations"]] == [1, 2, 3]  # price activations stay
+    assert [leg["filled"] for leg in m["entry_levels"]] == [True, True, True]
+    assert m["pnl_pct"] is None and m["r_multiple"] is None  # official money blocked
+    assert m["pnl_note"] == "ENTRY_WEIGHTS_INVALID"
+    assert m["entry_weights_axis"]["status"] == "CONFLICTING"
+    assert m["result_contract"]["denominator"] == 0  # outside the denominator
+    # Already-saved shape (pre-fix record: needs_review, weight reasons only,
+    # no flag on the reading) must not block the path either, and the flag
+    # must still reach G5 provenance.
+    saved = {**record, "needs_review": True,
+             "reading": {k: v for k, v in record["reading"].items()
+                         if k != "entry_weights_conflicting"}}
+    saved_projection = projection_from_record(saved, {}, None)
+    assert saved_projection["status"] == "SUCCESS", saved_projection
+    assert saved_projection["canonical"]["entry_weights_conflicting"] is True
+
+    # Faithful weights whose written sum is not 100 (40/35/20) likewise:
+    # re-asked, then path-flagged money-only, never a reading failure.
+    sum_text = _LEVELS_TEXT.replace("Entry 3 - 44500 (25%)", "Entry 3 - 44500 (20%)")
+    sum_calls = []
+
+    async def sum_call(text, feedback=None):
+        sum_calls.append(feedback)
+        reply = await call(text, feedback)
+        for level, pct in zip(reply["entries"], (40, 35, 20)):
+            level["pct"] = pct
+        reply["entries"][2]["evidence"] = "Entry 3 - 44500 (20%)"
+        return reply
+    decision2, record2 = asyncio.run(route_text_single_truth(sum_text, sum_call))
+    assert len(sum_calls) == 3 and "PCT_SUM" in sum_calls[1]
+    assert decision2.parse_status == "PARSED" and record2["needs_review"] is False
+    assert record2["reading"]["entry_weights_conflicting"] is True

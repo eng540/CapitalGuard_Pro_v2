@@ -91,6 +91,11 @@ class Reading:
     leverage_evidence: str = ""
     entry_kind: Optional[str] = None
     stop_close: Optional[str] = None   # timeframe whose CLOSE triggers the stop ("1d","4h","1h","15m"); None = plain touch
+    # Entry weights still conflict after the re-asks (sum != 100, or a weight
+    # not bound to its evidence): money-only. The proven prices still run the
+    # simulation/activations; official PnL/R are blocked downstream and the
+    # result stays outside the denominator (entry_weights_conflicting flag).
+    entry_weights_conflicting: bool = False
     raw: dict = field(default_factory=dict)
 
     @property
@@ -456,6 +461,18 @@ def _blocking(fs: list) -> list:
     return [f for f in fs if f.blocking]
 
 
+def entry_weight_failure(code: Any, field_name: Any) -> bool:
+    """True only for an entry-weight conflict (never a target share, never a
+    price): the stated entry percentages do not sum to 100, or a weight is
+    not bound to / is ambiguous in its evidence phrase. Prices are verified
+    separately, so this alone must not fail the whole reading."""
+    code, field_name = str(code or ""), str(field_name or "")
+    if code == "PCT_SUM":
+        return field_name == "entries"
+    return code in {"PCT_NOT_IN_EVIDENCE", "PCT_AMBIGUOUS"} and bool(
+        re.fullmatch(r"entries\[\d+\]\.pct", field_name))
+
+
 async def read_single_truth(text: str, ai_call: AiCall, *, max_reasks: int = 2,
                             provider_retries: int = 2, provider_backoff=(1.0, 3.0),
                             deadline: float = 75.0, clock=time.monotonic) -> Outcome:
@@ -508,6 +525,20 @@ async def read_single_truth(text: str, ai_call: AiCall, *, max_reasks: int = 2,
             if reading.kind == "SIGNAL" and any(f.code == "LEVERAGE_DROPPED" for f in failures):
                 reading.leverage, reading.leverage_evidence = None, ""
             return Outcome(NOT_SIGNAL if reading.kind == "NOT_SIGNAL" else READ, reading, failures, attempt)
+        if (attempt > max_reasks and reading.kind == "SIGNAL" and len(reading.entries) >= 2
+                and all(e.get("price_to") is None for e in reading.entries)
+                and all(entry_weight_failure(f.code, f.field) for f in hard)):
+            # Re-asked and the entry-weight conflict remains, but every price
+            # is proven: not a reading failure. Accept for the path with the
+            # conflict flagged money-only (official PnL/R blocked, outside
+            # the denominator); the weights stay exactly as read.
+            from dataclasses import replace as _replace
+            reading.entry_weights_conflicting = True
+            if any(f.code == "LEVERAGE_DROPPED" for f in failures):
+                reading.leverage, reading.leverage_evidence = None, ""
+            failures = [_replace(f, blocking=False) if entry_weight_failure(f.code, f.field) else f
+                        for f in failures]
+            return Outcome(READ, reading, failures, attempt)
         feedback = ("Your last reading failed these checks. Re-read the message and answer again with evidence; "
                     "do not guess values the message does not state:\n" + "\n".join(f.question() for f in hard))
     return Outcome(NEEDS_REVIEW, reading, _blocking(failures), max_reasks + 1)

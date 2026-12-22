@@ -114,6 +114,8 @@ def _data(reading: S.Reading) -> dict[str, Any]:
         [{"price": e.get("price"), "price_to": e.get("price_to"), "pct": e.get("pct")} for e in reading.entries])
     if _levels:
         data["entry_levels"] = _levels
+    if getattr(reading, "entry_weights_conflicting", False):
+        data["entry_weights_conflicting"] = True
     note = entry_note(reading)
     if note:
         data["entry_note"] = note
@@ -140,6 +142,7 @@ def _reading_json(r: Optional[S.Reading]) -> Optional[dict]:
             "target_levels": [{"price": _plain_num(t["price"]), "price_to": _plain_num(t.get("price_to")), "pct": _plain_num(t.get("pct"))} for t in r.targets], "market": d.get("market"),
             "entry_high": (_plain_num(r.entries[0]["price_to"]) if r.entries and r.entries[0].get("price_to") is not None else None),
             **({"entry_levels": d["entry_levels"]} if d.get("entry_levels") else {}),
+            **({"entry_weights_conflicting": True} if d.get("entry_weights_conflicting") else {}),
             "leverage": d.get("leverage"), "stop_close": r.stop_close}
 
 
@@ -339,6 +342,21 @@ def assumed_market(default_market: Optional[str] = None) -> Optional[str]:
     return str(default_market or getattr(settings, "HISTORICAL_ASSUMED_MARKET", "FUTURES") or "FUTURES").strip().upper()
 
 
+def _entry_weights_only_review(record: dict) -> bool:
+    """An already-saved record whose only review reasons are entry-weight
+    conflicts: prices were proven, so the path runs and only official
+    money is blocked (flagged entry_weights_conflicting). Any other reason,
+    a partial reason, or an inferred side keeps the review block."""
+    reasons = record.get("reasons") or []
+    levels = (record.get("reading") or {}).get("entry_levels") or entry_levels_from_entries(record.get("entries"))
+    return bool(
+        record.get("needs_review") and reasons and len(levels) >= 2
+        and not record.get("partial_reasons")
+        and record.get("side_source") != S.SIDE_INFERRED
+        and all(isinstance(x, dict) and S.entry_weight_failure(x.get("code"), x.get("field"))
+                for x in reasons))
+
+
 def projection_from_record(record: dict, base: dict, default_market: Optional[str]) -> dict:
     """The semantic projection of a single-truth receipt: the AI reading is the canonical record. The text/image candidate
     rows stay as evidence only; they can neither override a value nor create a conflict. Format-only operator."""
@@ -350,7 +368,9 @@ def projection_from_record(record: dict, base: dict, default_market: Optional[st
     _levels = r.get("entry_levels") or entry_levels_from_entries(record.get("entries"))
     if _levels:
         canonical["entry_levels"] = _levels
-    if r.get("entry_weights_conflicting") or (record.get("structured_review") or {}).get("entry_weights_conflicting"):
+    weights_only = _entry_weights_only_review(record)
+    if (r.get("entry_weights_conflicting") or weights_only
+            or (record.get("structured_review") or {}).get("entry_weights_conflicting")):
         canonical["entry_weights_conflicting"] = True
     if r.get("stop_close"):
         canonical["stop_close"] = r["stop_close"]
@@ -373,12 +393,13 @@ def projection_from_record(record: dict, base: dict, default_market: Optional[st
     if market is None:
         missing.append("market")
     # A provisional reading (complete, only unmatched to the text) is simulated and labelled, never blocked.
-    status = "INCOMPLETE" if missing else ("AMBIGUOUS" if (record.get("needs_review") and not record.get("provisional")) else "SUCCESS")
+    # Likewise an entry-weight conflict alone: path runs, money blocked by flag.
+    status = "INCOMPLETE" if missing else ("AMBIGUOUS" if (record.get("needs_review") and not record.get("provisional") and not weights_only) else "SUCCESS")
     out = dict(base)
     evidence = {k: [dict(e, final_semantic_status=status) for e in v] for k, v in (base.get("field_evidence") or {}).items()}
     out.update({"status": status, "canonical": canonical, "field_evidence": evidence, "missing_fields": missing,
                 "unspecified_fields": [], "conflicting_fields": [], "market_resolution": resolution, "reading_source": "user_corrected" if corrected else "single_truth",
-                "reading_needs_review": bool(record.get("needs_review")), "reading_provisional": bool(record.get("provisional"))})
+                "reading_needs_review": bool(record.get("needs_review")) and not weights_only, "reading_provisional": bool(record.get("provisional"))})
     if record.get("authoritative_projection"):
         structure = record.get("structured_review") or {}
         conflicts = [field for _, field in (structure.get("issues") or []) if field not in {"text"}]
