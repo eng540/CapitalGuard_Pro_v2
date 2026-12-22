@@ -122,6 +122,8 @@ def _hydrate(raw: Any, *, retain_missing_stop: bool = False) -> Optional[dict[st
     # reading with no level at all and no asset/direction carries nothing.
     partial_reasons = [r for r in (raw.get("partial_reasons") or []) if isinstance(r, str)]
     side_conflict = bool(raw.get("side_conflict"))
+    if side not in {"LONG", "SHORT"} and str(raw.get("side") or "").strip() and not side_conflict:
+        return None  # a stated side that is neither LONG nor SHORT is unusable, not absent
     if side not in {"LONG", "SHORT"}:
         side = None
         reason = "direction_conflicting" if side_conflict else "direction_missing"
@@ -140,9 +142,7 @@ def _hydrate(raw: Any, *, retain_missing_stop: bool = False) -> Optional[dict[st
     if asset is not None and asset.endswith((".P", ".PERP")):
         asset = asset.rsplit(".", 1)[0]   # the perpetual marker (BTCUSDT.P) is not part of the symbol; without this it became BTCUSDT.PUSDT
         if not asset:
-            asset = None   # a bare ".P" has no symbol: asset stays absent, never the "USDT" pair
-            if "asset_missing" not in partial_reasons:
-                partial_reasons.append("asset_missing")
+            return None  # a bare ".P" is a stated unusable asset, not an absent one
     if asset is None:
         pass
     elif asset.endswith("USTD") and not asset.endswith("USDT"):
@@ -431,16 +431,14 @@ async def route_text_ai_first(
     _chart_basis = hydrated.get("values_basis") == "CHART"
     _has_plan = bool(hydrated.get("entry") is not None or hydrated.get("stop_loss") is not None
                      or hydrated.get("targets"))
-    if _kind in {"ANALYSIS", "UPDATE", "CLOSED_REPORT", "TEST", "SHOWCASE"} and not (_kind == "ANALYSIS" and _chart_basis):
+    _kind_conflict = _kind in {"UPDATE", "CLOSED_REPORT"} and _has_plan
+    if _kind in {"ANALYSIS", "TEST", "SHOWCASE"} and not (_kind == "ANALYSIS" and _chart_basis):
+        # Never staged, whatever numbers it contains (existing contract).
+        # With no independent plan it is proven out of scope, excluded named;
+        # with a plan the audit classification keeps it in the denominator.
         if _has_plan:
-            # A non-signal kind beside plan fields is a conflict, not proof
-            # the post is out of scope: it stays in the denominator named.
-            data = dict(hydrated)
-            data["partial_reasons"] = list(dict.fromkeys(partial_reasons + ["message_kind_plan_conflict"]))
-            data["needs_review"] = True
-            return RoutingDecision(AI_PARSED, False, "PARTIAL", "ai_service", data,
-                                   "MESSAGE_KIND_PLAN_CONFLICT")
-        # Proven out of scope (no independent plan): excluded with its kind named.
+            return RoutingDecision(NON_SIGNAL, False, "UNPARSED", "ai_service", {},
+                                   "AI_NON_TRADE_" + _kind)
         return RoutingDecision(NON_SIGNAL, False, "UNPARSED", "ai_service",
                                {"message_kind": _kind, "excluded_reason": "MESSAGE_KIND_" + _kind + "_NO_PLAN"},
                                "AI_NON_TRADE_" + _kind)
@@ -455,10 +453,17 @@ async def route_text_ai_first(
         # the model's reading. It travels named; the simulator's own sanity rule decides whether a result exists.
         record["review_flags"] = sorted(set(list(record.get("review_flags") or []) + _logic_flags))
         record["needs_review"] = True
+    if _kind_conflict:
+        # UPDATE/CLOSED_REPORT beside a plan: passes through as before, with
+        # the kind/plan conflict named for the audit denominator.
+        record["partial_reasons"] = list(dict.fromkeys(partial_reasons + ["message_kind_plan_conflict"]))
+        record["needs_review"] = True
     pending_errors = (["STOP_MISSING"] if stop_missing else []) + (["TARGETS_MISSING"] if not hydrated.get("targets") else []) + (["MARKET_ENTRY_PENDING"] if market_pending else []) + [r.upper() for r in partial_reasons] + _logic_flags
     record["financial_consistency"] = {"is_consistent": not pending_errors, "errors": pending_errors,
                                        "warnings": list(report.warnings) if report else []}
-    return RoutingDecision(AI_PARSED, True, "PARTIAL" if pending_errors else "PARSED", "ai_service", record)
+    return RoutingDecision(AI_PARSED, True, "PARTIAL" if pending_errors or _kind_conflict else "PARSED",
+                           "ai_service", record,
+                           "MESSAGE_KIND_PLAN_CONFLICT" if _kind_conflict else None)
 
 
 def make_http_ai_call(url: str, user_id: int, timeout: float = 20.0, ai_only: bool = False, *, historical_study: bool = False,

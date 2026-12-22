@@ -266,8 +266,13 @@ def _schema_ok(data: Dict[str, Any]) -> bool:
         return False
     if _present(data.get("asset")) and not (isinstance(data["asset"], str) and data["asset"].strip()):
         return False
-    # A present but non-canonical/conflicting side is a partial reading kept
-    # for review (direction_missing/conflicting), not a malformed whole.
+    # A conflicting side (both LONG and SHORT stated) is a partial reading
+    # kept for review; a stated side that is neither is schema-breaking.
+    if _present(data.get("side")) and _canonical_side(data["side"]) is None:
+        _raw = str(data["side"]).upper()
+        if not (any(w in _raw for w in ("LONG", "BUY", "شراء"))
+                and any(w in _raw for w in ("SHORT", "SELL", "بيع"))):
+            return False
     if data.get("market") is not None and canonical_market(data["market"]) is None:
         return False
     for key in ("entry", "stop_loss"):
@@ -279,9 +284,11 @@ def _schema_ok(data: Dict[str, Any]) -> bool:
     if not isinstance(targets, list):
         return False
     for item in targets:
+        if item is None:
+            return False  # a bare null item is malformed, not a priceless target
         price = item.get("price") if isinstance(item, dict) else item
         if price in (None, ""):
-            continue  # target without a price: position kept, price explicitly absent
+            continue  # {price: null}: position kept, price explicitly absent
         if not _is_number(price):
             return False
     return True
