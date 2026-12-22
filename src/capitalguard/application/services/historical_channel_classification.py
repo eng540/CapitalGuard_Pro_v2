@@ -14,6 +14,50 @@ import re
 from .closed_result import classify_closed_result
 
 ANALYSIS_WITHOUT_NUMBERS = "ANALYSIS_WITHOUT_NUMBERS"
+ANALYSIS = "ANALYSIS"
+# The one unified message-kind vocabulary (text, image, single-truth):
+MESSAGE_KINDS = frozenset({"SIGNAL", ANALYSIS, "UPDATE", "CLOSED_REPORT", "TEST", "SHOWCASE"})
+# claim_kind is separate from message_kind/event truth: what a post CLAIMS,
+# never proof that it happened.
+CLAIM_KINDS = frozenset({"NONE", "TARGET_HIT", "PROFIT_CLAIM", "CLOSED_RESULT", "PARTIAL_PROFIT"})
+# Proven aggregate indices: not tradable assets. A numbered analysis of one
+# is analysis outside the denominator; USDT is never appended to it and no
+# asset/direction/market is invented for it. Narrow by construction: a real
+# trade plan that merely mentions one as context is not gated.
+AGGREGATE_INDICES = frozenset({"TOTAL", "TOTAL2", "TOTAL3", "OTHERS", "BTC.D", "ETH.D", "BTCD", "ETHD"})
+_AGGREGATE_TOKEN = re.compile(r"(?<![A-Z0-9.])(TOTAL3|TOTAL2|TOTAL|OTHERS|BTC\.D|ETH\.D)(?![A-Z0-9])")
+
+
+def aggregate_index_of(asset: object) -> str | None:
+    """The aggregate index an asset string names, or None. TOTAL3USDT (an
+    invented pair) still names TOTAL3; a real pair (BTCUSDT) names none."""
+    text = str(asset or "").strip().upper().replace("/", "").replace("-", "").replace(" ", "")
+    for suffix in ("USDT", "USDC", "USD"):
+        if text.endswith(suffix) and text[:-len(suffix)] in AGGREGATE_INDICES:
+            return text[:-len(suffix)]
+    return text if text in AGGREGATE_INDICES else None
+
+
+def aggregate_analysis_gate(raw_text: str | None, reading: dict | None = None) -> dict | None:
+    """Deterministic narrow gate: returns the analysis verdict when the post
+    is about an aggregate index with no tradable plan for a distinct real
+    asset, else None. Numbered analysis counts: numbers alone never make
+    it a recommendation."""
+    data = reading if isinstance(reading, dict) else {}
+    asset_index = aggregate_index_of(data.get("asset"))
+    text = str(raw_text or "").upper()
+    mentioned = _AGGREGATE_TOKEN.search(text)
+    if asset_index is None and not mentioned:
+        return None
+    if asset_index is None:
+        # Mentioned as context only: a plan for a distinct real asset passes.
+        asset = str(data.get("asset") or "").strip()
+        if asset:
+            return None
+        # No asset read at all and the index is the subject: analysis.
+    index = asset_index or mentioned.group(1)
+    return {"kind": ANALYSIS, "aggregate_index": index,
+            "excluded_reason": "AGGREGATE_INDEX_ANALYSIS", "in_denominator": False}
 UPDATE = "UPDATE"
 REVIEW_REQUIRED = "REVIEW_REQUIRED"
 CLASSIFIED_ONLY = "CLASSIFIED_ONLY"
@@ -47,7 +91,7 @@ _UPDATE = re.compile(
     r"[^\n]{0,40}?(?:\b(?:sl|stop|target|position|recommendation)\b|وقف|هدف|صفقة|توصية))", re.I | re.M,
 )
 _STOP = re.compile(r"(?:\b(?:sl|stop(?:\s+loss)?)\b|(?<!\w)(?:ال)?وقف(?!\w)|ستوب)", re.I)
-_CATEGORIES = frozenset({ANALYSIS_WITHOUT_NUMBERS, REVIEW_REQUIRED, UPDATE, "COMPLETE", "ENTRY_ZONE", "NO_STATED_STOP", "PERCENT_TARGET", "SUCCESS_CLAIM"})
+_CATEGORIES = frozenset({ANALYSIS_WITHOUT_NUMBERS, ANALYSIS, REVIEW_REQUIRED, UPDATE, "COMPLETE", "ENTRY_ZONE", "NO_STATED_STOP", "PERCENT_TARGET", "SUCCESS_CLAIM"})
 _ELIGIBLE_RECEIPTS = frozenset({"STAGED", "INGESTED", "DUPLICATE", "AWAITING_AI_READ", CLASSIFIED_ONLY, TARGET_STUDY})
 
 
@@ -116,7 +160,10 @@ def classify_message(raw_text: str | None, projection: dict | None = None, *, ha
     claimed = re.search(r"(?i)\btp\s*(\d{1,2})\s*hit\b|(?:الهدف|هدف)\s*(\d{1,2})", text) if claim else None
     claimed_target_index = int(next(g for g in claimed.groups() if g)) if claimed else None
 
-    if claim:
+    gate = aggregate_analysis_gate(text, terms)
+    if gate is not None and not claim:
+        kind = ANALYSIS
+    elif claim:
         kind = "SUCCESS_CLAIM"
     elif not suppress_analysis and not has_media and not structure and not any(ch.isnumeric() for ch in text) and _ANALYSIS.match(text):
         kind = ANALYSIS_WITHOUT_NUMBERS
@@ -142,6 +189,8 @@ def classify_message(raw_text: str | None, projection: dict | None = None, *, ha
                        "last": format(high, "f")}
     return {
         "kind": kind,
+        "aggregate_index": (gate or {}).get("aggregate_index") if 'gate' in dir() else None,
+        "in_denominator": kind != ANALYSIS,
         "entry_zone": zone,
         "entry_zone_bounds": zone_bounds,
         "update_of": None,

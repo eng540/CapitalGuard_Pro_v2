@@ -24,7 +24,15 @@ from capitalguard.domain.data_contract import (
 )
 
 _NUMBER = r"(?:\d{1,12}(?:\.\d{1,18})?)"
-_PRICE = rf"(?:{_NUMBER}|[0-9]{{1,3}}(?:,[0-9]{{3}}){{1,3}}(?:\.[0-9]{{1,18}})?)"
+_PRICE = rf"(?:{_NUMBER}|[0-9]{{1,3}}(?:,[0-9]{{3}}){{1,3}}(?:\.[0-9]{{1,18}})?)(?:(?-i:[kKMB]))?"
+
+
+def _price_value(raw: str) -> Decimal:
+    """A stated price with its EXPLICIT k/M/B suffix expanded (45.5k ->
+    45500); a bare price is never rescaled."""
+    text = str(raw).strip().replace(",", "")
+    mult = {"k": 1000, "K": 1000, "M": 1000000, "B": 1000000000}.get(text[-1:], 1)
+    return Decimal(text[:-1] if mult != 1 else text) * mult
 _DECOR = r"(?:[^\w\s]+\s*)?"
 _LEG = re.compile(
     rf"^\s*{_DECOR}(?:entry|الدخول|دخول)\s*(?P<leg>[1-9][0-9]?)\s*[-:.–]\s*\$?"
@@ -72,7 +80,7 @@ _LEVERAGE_CLAUSE = re.compile(r"^[ \t]*(?:lev(?:erage)?|رافعة|الرافع�
 
 _BELOW = re.compile(r"\b(?:below|under)\b|تحت|أدنى|أقل", re.IGNORECASE)
 _ABOVE = re.compile(r"\b(?:above|over)\b|فوق|أعلى|أكثر", re.IGNORECASE)
-_THRESHOLD = re.compile(rf"(?:\b(?:below|under|above|over)\b|تحت|أقل من|فوق|أعلى من)\s+\$?({_NUMBER})(?![\d.])", re.IGNORECASE)
+_THRESHOLD = re.compile(rf"(?:\b(?:below|under|above|over)\b|تحت|أقل من|فوق|أعلى من)\s+\$?({_PRICE})(?![\d.])", re.IGNORECASE)
 
 # Money-only issues: the price path (lifecycle + hits) always runs; only the
 # unsupported money number is blocked. Everything else in `issues` blocks path.
@@ -120,14 +128,14 @@ def _target_share_evidence(text: str, reading: dict) -> dict:
                     raw_pct = None  # a risk percent is never this target's share
                 if raw_pct and _TARGET_SHARE.search(clause):
                     raw_pct = None  # "TP2 47300 / 50% each": the each-claim binds, not a per-row share
-                rows.append((int(marker), Decimal(raw_price.replace(",", "")),
+                rows.append((int(marker), _price_value(raw_price),
                              Decimal(raw_pct) if raw_pct else None, clause))
             else:
                 rows.append((-1, Decimal(0), None, clause))  # indexed row we cannot bind: conflicting, named
         elif (cm := _COMPACT_TARGETS.fullmatch(clause)):
             compact_count += 1
             prices = [p for p in re.split(r"[ \t]*(?:[–\-/])[ \t]*", cm.group(1)) if p]
-            compact_rows = [(i, Decimal(p.replace(",", "")), clause) for i, p in enumerate(prices, 1)]
+            compact_rows = [(i, _price_value(p), clause) for i, p in enumerate(prices, 1)]
             if cm.group(2):
                 inner = _each_claims(cm.group(2))
                 compact_each = inner[0] if len(inner) == 1 else None
@@ -331,12 +339,12 @@ def _entry_leg_evidence(text: str) -> list:
         match = _LEG.fullmatch(clause)
         if match:
             leg = match.groupdict()
-            entries.append({"n": int(leg["leg"]), "price": leg["price"].replace(",", ""),
+            entries.append({"n": int(leg["leg"]), "price": format(_price_value(leg["price"]).normalize(), "f"),
                             "weight_pct": leg["weight"], "cmp": bool(leg["cmp"]), "evidence": clause})
             continue
         first = _FIRST_LEG.fullmatch(clause)
         if first and not any(e["n"] == 1 for e in entries):
-            entries.append({"n": 1, "price": first.group("price").replace(",", ""),
+            entries.append({"n": 1, "price": format(_price_value(first.group("price")).normalize(), "f"),
                             "weight_pct": first.group("weight"), "cmp": False, "evidence": clause})
             continue
         lst = _ENTRIES_LIST.fullmatch(clause)
@@ -348,7 +356,7 @@ def _entry_leg_evidence(text: str) -> list:
                 if not m:
                     parsed = []
                     break
-                parsed.append({"n": i, "price": m.group("price").replace(",", ""),
+                parsed.append({"n": i, "price": format(_price_value(m.group("price")).normalize(), "f"),
                                "weight_pct": m.group("weight"), "cmp": False, "evidence": clause})
             if len(parsed) >= 2:
                 entries = parsed
@@ -502,13 +510,16 @@ def source_review(record: dict, raw_text: str) -> dict:
         levels = set(_THRESHOLD.findall(framed_lines))
         differs = False
         if len(frames) == 1 and len(levels) == 1 and up != down:
-            level = levels.pop()
+            level = format(_price_value(levels.pop()).normalize(), "f")
             predicate = {"level": level, "operator": "above" if up else "below"}
             try:
                 differs = Decimal(str(reading.get("stop_loss"))) != Decimal(level)
             except InvalidOperation:
                 differs = True
-        if (len(frames) != 1 or len(levels) > 1 or model_frame not in frames or (up and down) or differs
+        if len(frames) >= 1 and model_frame is not None and model_frame not in frames:
+            # Differing frame is a named conflict; neither frame is deleted.
+            issues.append(("STOP_CLOSE_FRAME_CONFLICT", "stop_close"))
+        elif (len(frames) != 1 or len(levels) > 1 or model_frame not in frames or (up and down) or differs
                 or (up and direction != "SHORT") or (down and direction != "LONG")):
             issues.append(("STOP_CLOSE_UNRESOLVED", "stop_close"))
     # --- target shares: reading-carried values, raw shares as evidence only ---
@@ -571,6 +582,14 @@ def source_review(record: dict, raw_text: str) -> dict:
             # levels so measurement blocks official PnL/R (activations stay).
             "entry_weights_conflicting": bool(weight_conflict_ns),
             "stop_close_frames": sorted(frames), "stop_close_predicate": predicate,
+            "stop_close_evidence": (
+                __import__("capitalguard.application.services.stop_close_evidence", fromlist=["stop_close_evidence"]).stop_close_evidence(
+                    normalize_stop_close(reading.get("stop_close")) or (sorted(frames)[0] if len(frames) == 1 else None),
+                    direction, (predicate or {}).get("level") or reading.get("stop_loss"))
+                if frames or reading.get("stop_close") else None),
+            # Stage-1 corrected decision preserved: local evidence only
+            # marks/blocks; target_share_each is carried only when the AI
+            # shares themselves match the each-claim, never filled from raw.
             "target_share_each": target_share_each,
             "explicit_target_shares_matched": bool(
                 bound_info["share_explicit"] and not bound_info["conflicting"]
