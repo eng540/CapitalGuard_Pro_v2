@@ -1,0 +1,168 @@
+"""Phase 10 / ENA (receipt 688): a re-forward whose shared revision draft was
+already ACCEPTED by an earlier attempt must progress on the fresh complete
+reading, not stay STAGED behind the generic reason. Drafts a reviewer closed
+against progression (REJECTED / SUPERSEDED / CANCELLED) block by name, and
+every named block reason renders its own Arabic line, never the generic one.
+"""
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+
+from sqlalchemy import select
+
+from capitalguard.application.services.historical_ai_routing_record import raw_text_sha256
+from capitalguard.application.services.historical_forwarding_service import HistoricalForwardingService
+from capitalguard.application.services.historical_market_replay_service import MarketCandle
+from capitalguard.application.services.historical_message_foundation_service import HistoricalMessageFoundationService
+from capitalguard.application.services.historical_semantic_materialization_service import HistoricalSemanticMaterializationService
+from capitalguard.application.services.historical_signal_service import HistoricalSignalService
+from capitalguard.infrastructure.db.models import (
+    ChannelCatalog,
+    HistoricalForwardReceipt,
+    HistoricalRecommendationDraft,
+)
+from capitalguard.interfaces.telegram.presentation_adapter import _partial_reason_line
+
+SRC = datetime(2026, 12, 12, 7, 53, 6, tzinfo=timezone.utc)
+TEXT = ("ENA Long \n\nLev - 5x\n\n\U0001f4a0 Entry 1 -\u00a0 0.1 CMP (50%) \n\n"
+        "\U0001f4a0 Entry 2 -\u00a0 0.094  (50%) \n\n"
+        "\U0001f3af Targets\u00a0 - 0.106 - 0.112 - 0.12 - 0.15 (25% Each)\n\n"
+        "\u26d4\ufe0f Stoploss - H1 close below $0.087\n\n@CryptoSignals")
+GENERIC = "تعذّر تأكيد مطابقة القيم"
+
+
+def _reading(shares):
+    return {"side": "LONG", "asset": "ENAUSDT", "entry": "0.1",
+            "targets": [{"price": p, "pct_observed": shares, "close_percent": 25.0 if shares else None}
+                        for p in ("0.106", "0.112", "0.12", "0.15")],
+            "leverage": "5x", "stop_loss": "0.087", "entry_high": "0.094", "entry_kind": "LADDER",
+            "stop_close": "1h", "entry_levels": [{"price": "0.1", "weight_pct": "50"},
+                                                 {"price": "0.094", "weight_pct": "50"}]}
+
+
+def _record(shares):
+    r = _reading(shares)
+    return {"mode": "AI_FIRST", "outcome": "AI_PARSED", "final_reading": r,
+            "raw_text_sha256": raw_text_sha256(TEXT),
+            "contract": {"fields": {k: {"status": "EXTRACTED", "value": r.get(k)}
+                                    for k in ("side", "asset", "entry", "leverage", "stop_loss")},
+                         "missing": [], "conflicting": []},
+            "gate": {"applied": False, "unverified": []}}
+
+
+class FakeProvider:
+    def fetch(self, **kwargs):
+        return [MarketCandle(asset="ENAUSDT", market="Futures",
+                             open_time=SRC + timedelta(minutes=i),
+                             open=Decimal("0.1"), high=Decimal("0.107"),
+                             low=Decimal("0.099"), close=Decimal("0.106"),
+                             volume=Decimal("1"), data_source="FAKE")
+                for i in range(5)], "fake://x"
+
+
+def _catalog(db):
+    catalog = ChannelCatalog(telegram_channel_id=-1001791805388, channel_code="PREMIUM",
+                             public_ref="PREMIUM", title="Premium Club", is_active=True)
+    db.add(catalog)
+    db.flush()
+    return catalog
+
+
+def _forward(db, catalog, shares, receiver_msg):
+    batch = HistoricalSignalService().create_import_batch(
+        db, source_kind="TELEGRAM_FORWARD", manifest=[{"message_id": 6839}],
+        channel_catalog_id=catalog.id,
+        metadata={"mode": "AUTO", "source_chat_id": catalog.telegram_channel_id,
+                  "claim_status": "UNCLAIMED", "canonical_channel_catalog_id": catalog.id,
+                  "discovery_source": "DIRECT_FORWARD"})
+    batch.status = "DRY_RUN"
+    batch.requested_by_user_id = 77
+    batch.total_records = 1
+    batch.accepted_records = 1
+    receipt = HistoricalForwardReceipt(
+        batch_id=batch.id, forwarding_user_id=77, receiver_chat_id=700,
+        receiver_message_id=receiver_msg, source_chat_id=catalog.telegram_channel_id,
+        source_message_id=6839, source_message_revision=0, source_origin_type="CHANNEL",
+        source_message_timestamp=SRC, raw_text=TEXT,
+        content_hash=HistoricalForwardingService._source_content_hash(TEXT, {}),
+        validation_status="STAGED",
+        metadata_json={"event_kind": "INITIAL_SIGNAL", "intake_mode": "DIRECT_AUTO",
+                       "ai_routing": _record(shares), "decision_reading": _reading(shares)})
+    db.add(receipt)
+    db.flush()
+    revision = HistoricalMessageFoundationService().record_receipt(db, receipt=receipt)
+    HistoricalSemanticMaterializationService().materialize_revision(
+        db, revision_id=revision.id, default_market="FUTURES")
+    db.flush()
+    result = HistoricalForwardingService().auto_progress_canonical_batch(
+        db, batch_id=batch.id, replay_end=SRC + timedelta(minutes=10), limit=5, provider=FakeProvider())
+    return receipt, result
+
+
+def _draft(db):
+    return db.execute(select(HistoricalRecommendationDraft)).scalars().first()
+
+
+def test_ena_reforward_with_previously_accepted_draft_progresses(db_session):
+    catalog = _catalog(db_session)
+    first, first_result = _forward(db_session, catalog, shares=False, receiver_msg=15000)
+    assert first_result["progressed"] == 1
+    draft = _draft(db_session)
+    assert draft is not None and draft.status == "ACCEPTED"
+
+    # ENA receipt 688 shape: fresh complete reading (shares observed) on a
+    # re-forward of the same source message, draft already ACCEPTED.
+    second, second_result = _forward(db_session, catalog, shares=True, receiver_msg=15390)
+    item = second_result["items"][0]
+    assert item["materialization_status"] == "MATERIALIZED", item
+    assert second_result["progressed"] == 1 and second_result["review_required"] == 0
+    assert second.validation_status != "STAGED"
+    assert second.evidence_id is not None
+    # The existing acceptance record is never overwritten by the re-forward.
+    assert _draft(db_session).status == "ACCEPTED"
+
+
+def test_rejected_draft_blocks_by_name(db_session):
+    catalog = _catalog(db_session)
+    _forward(db_session, catalog, shares=False, receiver_msg=15000)
+    draft = _draft(db_session)
+    draft.status = "REJECTED"
+    db_session.flush()
+    second, result = _forward(db_session, catalog, shares=True, receiver_msg=15390)
+    item = result["items"][0]
+    assert item["materialization_status"] == "BLOCKED"
+    assert item["reason"] == "AUTO_PROGRESS_BLOCKED:DRAFT_REJECTED"
+    assert second.validation_status == "STAGED" and second.evidence_id is None
+
+
+def test_superseded_draft_blocks_by_name(db_session):
+    catalog = _catalog(db_session)
+    _forward(db_session, catalog, shares=False, receiver_msg=15000)
+    draft = _draft(db_session)
+    draft.status = "SUPERSEDED"
+    db_session.flush()
+    second, result = _forward(db_session, catalog, shares=True, receiver_msg=15390)
+    item = result["items"][0]
+    assert item["materialization_status"] == "BLOCKED"
+    assert item["reason"] == "AUTO_PROGRESS_BLOCKED:DRAFT_SUPERSEDED"
+    assert second.validation_status == "STAGED" and second.evidence_id is None
+
+
+def test_named_block_reasons_never_render_generic():
+    reasons = [
+        "AUTO_PROGRESS_BLOCKED:DRAFT_REJECTED",
+        "AUTO_PROGRESS_BLOCKED:DRAFT_SUPERSEDED",
+        "AUTO_PROGRESS_BLOCKED:DRAFT_REVIEW_REQUIRED",
+        "AUTO_PROGRESS_BLOCKED:CANDIDATE_PROVENANCE_INCOMPLETE",
+        "AUTO_PROGRESS_BLOCKED:CANDIDATE_REVIEW_REQUIRED",
+        "AUTO_PROGRESS_BLOCKED:EVIDENCE_NOT_CREATED",
+        "MATERIALIZATION_BLOCKED:AI_READING_MISSING",
+        "MATERIALIZATION_BLOCKED:SINGLE_TRUTH_REVIEW_REQUIRED",
+        "MATERIALIZATION_BLOCKED:SEMANTIC_REVIEW_REQUIRED",
+        "MATERIALIZATION_BLOCKED:DRAFT_NOT_ACCEPTED",
+        "MATERIALIZATION_BLOCKED:PROVENANCE_INCOMPLETE",
+    ]
+    lines = [_partial_reason_line({"status": "REVIEW_REQUIRED", "reason": r}) for r in reasons]
+    for reason, line in zip(reasons, lines):
+        assert line.startswith("لا محاكاة بعد:"), (reason, line)
+        assert GENERIC not in line, (reason, line)
+    assert len(set(lines)) == len(lines)

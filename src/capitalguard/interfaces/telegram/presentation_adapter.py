@@ -124,6 +124,17 @@ def _partial_reason_line(replay: dict) -> str:
             "AUTO_PROGRESS_BLOCKED:DRAFT_NOT_FOUND": "لا محاكاة بعد: لم تُبنَ مسودة توصية من هذه الرسالة؛ الاستخراج محفوظ.",
             "AUTO_PROGRESS_BLOCKED:REVISION_NOT_FOUND": "لا محاكاة بعد: لم يُربط نص الرسالة بسجلها؛ الاستخراج محفوظ.",
             "AUTO_PROGRESS_BLOCKED:CANDIDATE_CONFLICT": "لا محاكاة بعد: قيم متعارضة في القراءة؛ الاستخراج محفوظ ويحتاج مراجعة.",
+            "AUTO_PROGRESS_BLOCKED:DRAFT_REJECTED": "لا محاكاة بعد: مسودة هذه الرسالة مرفوضة في المراجعة؛ الاستخراج محفوظ ولا يُحاكى إلا بتصحيح موثق.",
+            "AUTO_PROGRESS_BLOCKED:DRAFT_SUPERSEDED": "لا محاكاة بعد: مسودة هذه الرسالة مستبدلة أو ملغاة بسجل أحدث؛ الاستخراج محفوظ.",
+            "AUTO_PROGRESS_BLOCKED:DRAFT_REVIEW_REQUIRED": "لا محاكاة بعد: مسودة هذه الرسالة في حالة مراجعة غير محسومة؛ الاستخراج محفوظ ويحتاج مراجعة.",
+            "AUTO_PROGRESS_BLOCKED:CANDIDATE_PROVENANCE_INCOMPLETE": "لا محاكاة بعد: سلسلة إثبات قيم القراءة غير مكتملة؛ الاستخراج محفوظ ويحتاج مراجعة.",
+            "AUTO_PROGRESS_BLOCKED:CANDIDATE_REVIEW_REQUIRED": "لا محاكاة بعد: بعض قيم القراءة بانتظار مراجعة؛ الاستخراج محفوظ.",
+            "AUTO_PROGRESS_BLOCKED:EVIDENCE_NOT_CREATED": "لا محاكاة بعد: لم يُنشأ سجل إثبات المصدر لهذه الرسالة؛ الاستخراج محفوظ ويمكن إعادة الإرسال.",
+            "MATERIALIZATION_BLOCKED:AI_READING_MISSING": "لا محاكاة بعد: لا توجد قراءة ذكاء اصطناعي محفوظة لهذه الرسالة؛ الاستخراج محفوظ.",
+            "MATERIALIZATION_BLOCKED:SINGLE_TRUTH_REVIEW_REQUIRED": "لا محاكاة بعد: القراءة الموحدة تحتاج مراجعة قبل المحاكاة؛ القيم المقروءة أعلاه محفوظة.",
+            "MATERIALIZATION_BLOCKED:SEMANTIC_REVIEW_REQUIRED": "لا محاكاة بعد: القراءة لم تجتز فحص مطابقة القيم للنص (حقل ناقص أو متعارض في القراءة)؛ القيم المقروءة أعلاه محفوظة وتحتاج مراجعة أو إعادة إرسال.",
+            "MATERIALIZATION_BLOCKED:DRAFT_NOT_ACCEPTED": "لا محاكاة بعد: مسودة هذه الرسالة غير معتمدة بعد؛ الاستخراج محفوظ ويحتاج مراجعة.",
+            "MATERIALIZATION_BLOCKED:PROVENANCE_INCOMPLETE": "لا محاكاة بعد: إثبات مصدر هذه الرسالة غير مكتمل؛ الاستخراج محفوظ.",
             "PREVIOUS_RECEIPT_NOT_MATERIALIZED": "لا محاكاة بعد: السجل السابق لهذه الرسالة لم يتحول إلى توصية قابلة للمحاكاة؛ الاستخراج محفوظ.",
         }.get(_reason)
         return _named or "لا محاكاة بعد: تعذّر تأكيد مطابقة القيم المقروءة للنص؛ الاستخراج محفوظ ويحتاج مراجعة."

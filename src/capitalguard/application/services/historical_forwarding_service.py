@@ -1698,7 +1698,18 @@ class HistoricalForwardingService:
                             [str(n)[:32] for n in (projection.get("conflicting_fields") or [])][:10],
                         )
                         raise HistoricalSignalMaterializationBlocked("AUTO_PROGRESS_BLOCKED:SEMANTIC_REVIEW_REQUIRED")
-                    if draft.status not in {"DRAFT", "REVIEW_REQUIRED"}:
+                    # An ACCEPTED draft is not a blocker: acceptance (system policy or
+                    # documented review) is exactly what materialization requires, and
+                    # a re-forward of a message whose earlier attempt accepted the
+                    # shared revision's draft but never created evidence must still
+                    # progress on the fresh reading (ENA receipt 688: complete
+                    # reading, STAGED for ever behind an unnamed generic reason).
+                    # Only a draft a reviewer closed against progression blocks, by name.
+                    if draft.status == "REJECTED":
+                        raise HistoricalSignalMaterializationBlocked("AUTO_PROGRESS_BLOCKED:DRAFT_REJECTED")
+                    if draft.status in {"SUPERSEDED", "CANCELLED"}:
+                        raise HistoricalSignalMaterializationBlocked("AUTO_PROGRESS_BLOCKED:DRAFT_SUPERSEDED")
+                    if draft.status not in {"DRAFT", "REVIEW_REQUIRED", "ACCEPTED"}:
                         raise HistoricalSignalMaterializationBlocked("AUTO_PROGRESS_BLOCKED:DRAFT_REVIEW_REQUIRED")
                     # A successful semantic projection is the system-policy acceptance
                     # boundary for genuine Telegram forwards. The adjudicator may still
@@ -1726,7 +1737,9 @@ class HistoricalForwardingService:
                     for candidate in candidates:
                         if not st_mode:
                             candidate.review_status = "ACCEPTED"
-                    self._accept_automatic_historical_draft(draft, policy=self.AUTO_PROGRESS_POLICY)
+                    if draft.status != "ACCEPTED":
+                        # Never overwrite an existing acceptance record (human or policy).
+                        self._accept_automatic_historical_draft(draft, policy=self.AUTO_PROGRESS_POLICY)
                     evidence = self.evidence_ingestion_service.ingest_automatic_forward_receipt(
                         session,
                         batch_id=batch.id,
