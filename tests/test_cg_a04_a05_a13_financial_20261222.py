@@ -143,3 +143,22 @@ def test_zone_daily_close_stop_exits_at_actual_daily_close():
     assert r["stop_exit_price"] == "3125"
     # edge 2920.72, exit 3125: loss 204.28 over risk |2920.72-3100|=179.28
     assert Decimal(r["r_multiple"]) == (Decimal("-204.28") / Decimal("179.28")).quantize(Decimal("0.0001"))
+
+
+def test_close_conditioned_stop_target_touch_and_gap_prices(db_session):
+    # Reviewer blocker 15038: ACTUAL_CLOSE belongs to the close-conditioned STOP only;
+    # a target in the same plan exits at its level on touch and at the open on a gap.
+    signal, bridge = _setup(db_session)
+    signal.decision_timestamp = T0; signal.side = "LONG"
+    signal.entry = Decimal("100"); signal.stop_loss = Decimal("90")
+    signal.targets = [{"price": "110", "close_percent": 100}]
+    bridge.provenance_json = {**(bridge.provenance_json or {}), "stop_close": "1d"}
+    db_session.flush()
+    events = HistoricalMarketReplayService().replay_candles(
+        db_session, signal_id=signal.id,
+        candles=[_candle(0, 100, 101, 99, 100), _candle(1, 105, 112, 104, 105)],
+        replay_end=T0 + timedelta(hours=2), interval="1m")
+    tp = [e for e in events if str(e.event_type) == "TP1"]
+    assert len(tp) == 1 and tp[0].price == Decimal("110")
+    assert tp[0].event_data["exit_price_rule"] == "LEVEL"
+    assert HistoricalMarketReplayService._gap_exit("LONG", Decimal("115"), Decimal("110"), is_stop=False) == (Decimal("115"), "GAP_OPEN")
