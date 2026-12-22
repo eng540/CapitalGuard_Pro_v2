@@ -327,6 +327,32 @@ class PriceService:
             _log_swallowed(log, "price_service:binance_live", exc, level=logging.WARNING)
             return None
 
+    async def get_market_price_quote(self, symbol: str, market: str, *,
+                                     allow_aggregate: bool = False) -> Optional[dict]:
+        """Stage 6 labelled market price for display: symbol + market +
+        source + observed time, keyed by symbol AND market so a Spot price
+        never stands in for Futures (or the reverse). An aggregate
+        (CoinGecko) value is labelled aggregate with market=None — it never
+        claims to be a Futures price — and is refused for Futures unless
+        the caller explicitly allows a labelled aggregate."""
+        from datetime import datetime, timezone
+        venue = venue_for_market(market)
+        if not symbol or venue is None:
+            return None
+        normalized = self._normalize_symbol(symbol)
+        observed_at = datetime.now(timezone.utc).isoformat()
+        price = await self.get_cached_price(normalized, venue, allow_coingecko=False)
+        if price is not None:
+            return {"symbol": normalized, "market": str(venue).upper(), "price": price,
+                    "source": "Binance", "observed_at": observed_at, "aggregate": False}
+        if allow_aggregate:
+            aggregate = await self.get_cached_price(normalized, venue, allow_coingecko=True)
+            if aggregate is not None:
+                return {"symbol": normalized, "market": None, "price": aggregate,
+                        "source": "CoinGecko (تجميعي)", "observed_at": observed_at,
+                        "aggregate": True}
+        return None
+
     # backward-compatible alias
     async def get_preview_price(
         self, symbol: str, market: str, force_refresh: bool = False

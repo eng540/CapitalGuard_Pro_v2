@@ -728,12 +728,17 @@ def build_single_result_card(
         _claim = claim_from_stated(closed_result, _value(candidate, "stop_loss"))
         # PR B: per-target stated shares reach the card so each target line shows its share.
         _tgts = _value(candidate, "targets") or []
-        _shares = [t.get("close_percent") for t in _tgts] if _tgts and all(isinstance(t, dict) and t.get("close_percent") is not None for t in _tgts) else None
+        # Stage 6: one share source for calculation and display; partial or
+        # absent shares travel as written (None), never dropped wholesale.
+        _shares = [t.get("close_percent", t.get("percentage")) if isinstance(t, dict) else None
+                   for t in _tgts] if _tgts else None
         lines.append(measurement_card(meas, data_line=None,
                                       verdict=claim_verdict(_claim, meas, tuple(_caveats)) if _claim is not None else None,
                                       claim_comparison=claim_comparison(_claim, meas, tuple(_caveats)) if _claim is not None else None,
                                       caveats=tuple(_caveats), stated_pct=(_claim or {}).get("stated_pct"),
-                                      leverage=_value(candidate, "leverage"), shares=_shares))
+                                      leverage=_value(candidate, "leverage"), shares=_shares,
+                                      stop_condition=_value(candidate, "stop_close"),
+                                      market_price=replay.get("market_price") if isinstance(replay, dict) else None))
     elif replay.get("measurement_unavailable") and replay_status not in {"COMPLETED", "COMPLETED_UNVERIFIABLE"}:
         from .measurement_card import unavailable_card
         lines.append(unavailable_card("", str(replay["measurement_unavailable"])).lstrip("\n"))
@@ -1035,8 +1040,10 @@ def build_batch_summary(
     if contract:
         lines.extend(_c_contract_lines(contract))
     if extracted_items:
-        lines.extend(["", "<b>عينات مما استُخرج:</b>"])
-        for index, item in enumerate(extracted_items[:3], start=1):
+        # Stage 6: the summary is a count header; a linked card for every
+        # recommendation follows it. No samples hiding the rest.
+        lines.extend(["", f"بطاقة لكل توصية تلي هذا الملخص ({len(extracted_items)} بطاقة)، مرتبة بترتيب الوصول ومربوطة بالرد."])
+        for index, item in enumerate([], start=1):
             asset = _value(item, "asset", _value(item, "symbol"))
             side = _value(item, "side", _value(item, "direction"))
             entry = _value(item, "entry", _value(item, "entry_price"))

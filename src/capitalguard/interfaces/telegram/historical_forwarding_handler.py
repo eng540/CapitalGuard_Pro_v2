@@ -692,7 +692,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                     source_timestamp=receipt.source_message_timestamp, source_title=(receipt.metadata_json or {}).get("source_title"),
                     provenance=projection, replay_result=result, allowed_actions=[],
                     callback_data_factory=lambda action: f"{PREVIEW_ACTION_PREFIX}:{batch_id}:{action}")
-                return card.text, card.reply_markup
+                return card.text, card.reply_markup, []
             preview = FrictionlessIngestionService().preview(session, batch_id=batch_id)
             parsed_count = 0
             partial_count = 0
@@ -1061,13 +1061,38 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                     callback_data_factory=callback_factory,
                     contract=summary_contract,
                 )
+                # Stage 6: a card for every recommendation, in arrival
+                # order, each linked by reply to the forwarded batch; the
+                # summary above is a count header, never a substitute that
+                # hides items behind samples.
+                item_cards = []
+                for _item in extracted_items:
+                    try:
+                        _card = build_single_result_card(
+                            _item,
+                            temporal_route="HISTORICAL_CANDIDATE",
+                            source_title=source_label,
+                            replay_result=_item.get("_replay"),
+                            possible_duplicate_of=_item.get("_possible_duplicate_of"),
+                            needs_review=bool(_item.get("_needs_review")),
+                            review_reasons=tuple(_item.get("_review_reasons") or ()),
+                            entry_note=_item.get("_entry_note"),
+                            closed_result=_item.get("_closed_result"),
+                            value_warnings=tuple(_item.get("_value_warnings") or ()),
+                        )
+                        item_cards.append(_card.text)
+                    except Exception as _card_exc:  # one card never hides the rest
+                        log.warning("Batch item card failed batch=%s error_type=%s",
+                                    batch_id, type(_card_exc).__name__)
+                        item_cards.append("⚠️ تعذر عرض بطاقة هذا العنصر؛ حالته محفوظة في سجل الاستلام.")
             trace_ref = getattr(preview, "trace_ref", None)
             suffix = _intake_trace_suffix(trace_ref)
             appendix = "\n\n".join(part for part in (target_text, claim_text) if part)
-            return summary_view.text + ("\n\n" + appendix if appendix else "") + suffix, summary_view.reply_markup
+            return (summary_view.text + ("\n\n" + appendix if appendix else "") + suffix,
+                    summary_view.reply_markup, locals().get("item_cards") or [])
 
     try:
-        text, markup = await asyncio.wait_for(asyncio.to_thread(_compute), timeout=FINALIZE_TIMEOUT_SECONDS)
+        text, markup, item_cards = await asyncio.wait_for(asyncio.to_thread(_compute), timeout=FINALIZE_TIMEOUT_SECONDS)
         progress_message_id = _slot.get("progress")
         if progress_message_id:
             edited = await _safe_edit_historical_message(
@@ -1081,6 +1106,11 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
             edited = False
         if not edited:
             await _send_historical_html(context.bot, chat_id=chat_id, text=text, reply_markup=markup, reply_to_message_id=_slot.get("reply_to"))
+        # Stage 6: every recommendation gets its own linked card after the
+        # count summary, in arrival order.
+        for _item_card in item_cards:
+            await _send_historical_html(context.bot, chat_id=chat_id, text=_item_card,
+                                        reply_to_message_id=_slot.get("reply_to"))
     except Exception as exc:
         _cancel.set()  # a still-running worker stops at its next record and rolls back
         log.error("Automatic historical batch finalization failed for batch %s: error_type=%s", batch_id, type(exc).__name__)

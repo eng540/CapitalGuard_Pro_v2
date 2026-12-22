@@ -1,9 +1,18 @@
-"""The ONE correction consistency gate (plan stage 3).
+"""The ONE correction consistency gate (plan stages 3 and 6).
 
-Bot confirmed correction, Web Intake correction and the final defense
-before materialization all call correction_blockers here — no parallel
-weaker check anywhere. Local code only labels/blocks; it never fills a
-value the AI reading or the documented human correction did not carry.
+Bot confirmed correction, Web Intake correction, the unified manual card
+and the final defense before materialization all call correction_blockers
+here — no parallel weaker check anywhere. Local code only labels/blocks;
+it never fills a value the AI reading or the documented human correction
+did not carry.
+
+Stage 6 softens the barriers that forced invention: target shares may be
+absent (null) or partial below 100 with the remainder/unallocated declared
+(never normalized, never completed), the entry may be a zone or any number
+of levels with absent/partial weights, and a stop-close condition travels
+as written. Contradictions still block by name: Spot with SHORT, Spot with
+remaining leverage, duplicate targets, a stated zero/over-100 share, a
+stated total over 100, wrong-side levels.
 """
 from __future__ import annotations
 
@@ -132,13 +141,17 @@ def _level_blockers(preview: Dict[str, Any]) -> List[str]:
             # absent shares (nothing written) still pass to review below.
             return ["حصص الأهداف المكتوبة غير صالحة: حصة كل هدف TP يجب أن تكون أكبر من صفر "
                     "ومجموعها 100%. صحّح الحصص ثم أكّد."]
-        if stated and (len(stated) != len(shares) or sum(stated, Decimal(0)) != 100):
-            return ["مجموع حصص الأهداف يجب أن يكون 100%."]
+        # Stage 6: absent/partial shares pass with the remainder declared
+        # downstream; only an over-100 stated total is a contradiction.
+        if stated and sum(stated, Decimal(0)) > 100:
+            return ["مجموع حصص الأهداف المذكورة يتجاوز 100%. صحّح الحصص ثم أكّد."]
         if any(a >= b if long else a <= b for a, b in zip(prices, prices[1:])):
             return ["رتّب الأهداف حسب الاتجاه، بدءًا بالأقرب للدخول."]
-        if len(terms) == 2 and not any(t.get("price_to") for t in terms) and any(
-                a <= b if long else a >= b for a, b in zip(entries, entries[1:])):
-            return ["رتّب الدخول الأول ثم الثاني حسب الاتجاه."]
+        term_prices = [Decimal(str(t["price"])) for t in terms
+                       if isinstance(t, dict) and t.get("price") not in (None, "")]
+        if len(term_prices) >= 2 and not any(t.get("price_to") for t in terms if isinstance(t, dict)) and any(
+                a <= b if long else a >= b for a, b in zip(term_prices, term_prices[1:])):
+            return ["رتّب مستويات الدخول حسب الاتجاه، بدءًا بالأقرب للسوق."]
     return []
 
 def _positive_decimal(value):
@@ -149,55 +162,106 @@ def _positive_decimal(value):
     return number if number.is_finite() and number > 0 else None
 
 def _correction_structure_blocker(preview: Dict[str, Any]):
-    """Full structure gate: every share positive, a resolved second entry kept with its share,
-    an unresolved two-price entry refused instead of silently sending one price."""
-    if _positive_decimal(preview.get("entry")) is None or _positive_decimal(preview.get("stop_loss")) is None:
+    """Stage-6 softened structure gate.
+
+    Shares may be absent (null) or partial below 100 — the remainder stays
+    declared downstream, never normalized or completed here. The entry may
+    be one price, a zone (entry..entry_high), or any number of levels whose
+    weights may be absent or partial. What still blocks: a stated share or
+    weight that is zero/negative/over 100, a stated total over 100,
+    duplicate target prices, an unread entry with no human-supplied price,
+    and a zone whose edges contradict the side."""
+    side = str(preview.get("side") or "").upper()
+    long = side == "LONG"
+    entry = _positive_decimal(preview.get("entry"))
+    entry_high = _positive_decimal(preview.get("entry_high"))
+    if entry is None or _positive_decimal(preview.get("stop_loss")) is None:
         return "سعر الدخول Entry أو وقف الخسارة Stop Loss غير صالح. صحّحهما ثم أكّد."
+    if preview.get("entry_high") not in (None, "") and entry_high is None:
+        return "حافة منطقة الدخول Zone غير صالحة. صحّحها ثم أكّد."
+    if entry_high is not None and entry_high == entry:
+        return "منطقة الدخول Zone بحافتين متساويتين. حدّد حافتين مختلفتين أو سعراً واحداً ثم أكّد."
     targets = preview.get("targets") or []
-    shares = []
+    stated_total = Decimal(0)
     for target in targets:
         if not isinstance(target, dict) or _positive_decimal(target.get("price")) is None:
             return "أحد أسعار الأهداف Targets غير صالح. صحّحه ثم أكّد."
-        share = _positive_decimal(target.get("close_percent"))
+        raw_share = target.get("close_percent", target.get("percentage"))
+        if raw_share in (None, ""):
+            continue  # absent share: declared unknown, never invented
+        share = _positive_decimal(raw_share)
         if share is None or share > 100:
-            return "حصة كل هدف TP يجب أن تكون أكبر من صفر ولا تتجاوز 100%. صحّح الحصص ثم أكّد."
-        shares.append(share)
-    if sum(shares, Decimal(0)) != 100:
-        return "مجموع حصص الأهداف يجب أن يكون 100%."
+            return "حصة كل هدف TP المذكورة يجب أن تكون أكبر من صفر ولا تتجاوز 100%. صحّح الحصص ثم أكّد."
+        stated_total += share
+    if stated_total > 100:
+        return "مجموع حصص الأهداف المذكورة يتجاوز 100%. صحّح الحصص ثم أكّد."
     _prices = [_positive_decimal(t.get("price")) for t in targets]
     if len(_prices) != len(set(_prices)):
         return "أسعار الأهداف مكررة. احذف التكرار ثم أكّد."
     terms = preview.get("entry_terms") or []
     kind = str(preview.get("entry_kind") or "").upper()
-    if preview.get("entry_unread") or preview.get("entry_high") is not None or kind == "ZONE" \
-            or any(isinstance(t, dict) and t.get("price_to") is not None for t in terms):
-        return ("الدخول Entry غير محسوم بسعرين (نطاق Zone). حدّد سعر دخول واحداً أو دخولين "
-                "موزّعين Weighted بحصص، ثم أكّد.")
-    if kind == "LADDER" and len(terms) != 2:
-        return "الدخول الموزّع Weighted غير مكتمل: يلزم سعران بحصتين مجموعهما 100%."
-    if len(terms) > 2:
-        return "الدخول Entry بأكثر من سعرين غير مدعوم في المحاكاة. حدّد سعراً واحداً أو دخولين موزّعين."
-    if len(terms) == 2:
-        weights = []
-        for term in terms:
-            if not isinstance(term, dict) or _positive_decimal(term.get("price")) is None:
-                return "أحد سعري الدخول الموزّع Weighted غير صالح. صحّحه ثم أكّد."
-            weight = _positive_decimal(term.get("weight"))
-            if weight is None or weight > 100:
-                return "حصة كل دخول موزّع Weighted يجب أن تكون أكبر من صفر ولا تتجاوز 100%."
-            weights.append(weight)
-        if sum(weights, Decimal(0)) != 100:
-            return "مجموع حصص الدخول الموزّع Weighted يجب أن يكون 100%."
-        if _positive_decimal(terms[0].get("price")) != _positive_decimal(preview.get("entry")):
-            return "قيم الدخول Entry غير متسقة بين السعر الأول والدخول الموزّع Weighted. صحّحها ثم أكّد."
-    elif len(terms) == 1:
-        term = terms[0]
+    if preview.get("entry_unread") and entry_high is None and not terms:
+        return "الدخول Entry غير مقروء بعد. حدّد سعر دخول أو منطقة Zone أو مستويات دخول ثم أكّد."
+    weight_total = Decimal(0)
+    for term in terms:
         if not isinstance(term, dict) or _positive_decimal(term.get("price")) is None:
-            return "سعر الدخول Entry غير صالح. صحّحه ثم أكّد."
-        weight = term.get("weight")
-        if weight is not None and _positive_decimal(weight) != 100:
-            return "حصة الدخول الواحد Entry يجب أن تكون 100% أو دخولين موزّعين Weighted بحصص."
+            return "أحد أسعار مستويات الدخول Entry غير صالح. صحّحه ثم أكّد."
+        if term.get("price_to") not in (None, "") and _positive_decimal(term.get("price_to")) is None:
+            return "حافة منطقة الدخول Zone غير صالحة. صحّحها ثم أكّد."
+        raw_weight = term.get("weight", term.get("weight_pct"))
+        if raw_weight in (None, ""):
+            continue  # absent weight: declared unknown, money stays blocked downstream
+        weight = _positive_decimal(raw_weight)
+        if weight is None or weight > 100:
+            return "حصة كل مستوى دخول Entry المذكورة يجب أن تكون أكبر من صفر ولا تتجاوز 100%."
+        weight_total += weight
+    if weight_total > 100:
+        return "مجموع حصص مستويات الدخول المذكورة يتجاوز 100%. صحّح الحصص ثم أكّد."
+    if kind == "LADDER" and len(terms) < 2:
+        return "الدخول الموزّع Weighted غير مكتمل: يلزم مستويان على الأقل."
+    if len(terms) == 1:
+        weight = terms[0].get("weight", terms[0].get("weight_pct"))
+        if weight not in (None, "") and _positive_decimal(weight) != 100:
+            return "حصة الدخول الواحد Entry يجب أن تكون 100% أو مستويات موزّعة Weighted بحصص."
+    # Stop-close condition travels as written; an unknown frame is named,
+    # never silently treated as a touch stop.
+    stop_close = preview.get("stop_close")
+    if stop_close not in (None, ""):
+        from .stop_close_evidence import normalize_stop_close
+        if normalize_stop_close(stop_close) is None:
+            return "شرط وقف الخسارة Stop Loss غير معروف. حدّد اللمس أو إغلاق شمعة (ساعة/4 ساعات/يوم) ثم أكّد."
     return None
+
+
+def share_distribution(preview: Dict[str, Any]) -> Dict[str, Any]:
+    """Declared distribution of a corrected reading, for the card model.
+
+    basis: STATED (sums to 100 as written), PARTIAL (stated below 100, the
+    remainder is unallocated), UNKNOWN (no share stated anywhere). The
+    equal-split scenario is a separate labelled scenario, never this."""
+    targets = preview.get("targets") or []
+    stated = []
+    for target in targets:
+        raw = target.get("close_percent", target.get("percentage")) if isinstance(target, dict) else None
+        value = _positive_decimal(raw) if raw not in (None, "") else None
+        stated.append(value)
+    known = [v for v in stated if v is not None]
+    total = sum(known, Decimal(0))
+    if not known:
+        basis = "UNKNOWN"
+    elif total == 100 and len(known) == len(stated):
+        basis = "STATED"
+    else:
+        basis = "PARTIAL"
+    remainder = Decimal(100) - total if known else None
+    return {
+        "basis": basis,
+        "stated_pct": str(total) if known else None,
+        "remainder_pct": str(remainder) if remainder is not None else None,
+        "unallocated_pct": str(remainder) if remainder is not None and remainder > 0 else None,
+        "shares_pct": [str(v) if v is not None else None for v in stated],
+    }
+
 
 def correction_blockers(preview: Dict[str, Any]) -> List[str]:
     """One Arabic reason a corrected reading cannot enter historical simulation yet."""

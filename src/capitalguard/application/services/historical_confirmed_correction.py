@@ -57,16 +57,25 @@ def bind_source(session, *, binding, owner_id, receiver_chat_id, source_chat_id,
 
 
 def confirmed_record(values):
-    targets = [{'price': str(t['price']), 'pct': str(t['close_percent'])} for t in values['targets']]
+    # Stage 6: absent shares/weights stay null as corrected — never
+    # completed to 100 here; zone edges and any number of entry levels
+    # travel as written.
+    def _opt(value):
+        return None if value in (None, '') else str(value)
+    targets = [{'price': str(t['price']),
+                'pct': _opt(t.get('close_percent', t.get('percentage')))} for t in values['targets']]
     reading = {'asset': values['asset'], 'side': str(values['side']).upper(),
                'market': str(values['market']).strip().upper(), 'entry': str(values['entry']),
+               'entry_high': _opt(values.get('entry_high')),
                'stop_loss': str(values['stop_loss']), 'targets': [t['price'] for t in targets],
                'target_levels': targets,
                'leverage': str(values['leverage']) if values.get('leverage') else None,
                'stop_close': str(values['stop_close']) if values.get('stop_close') else None}
     terms = values.get('entry_terms') or []
-    if len(terms) == 2:
-        reading['entry_levels'] = [{'price': str(t['price']), 'weight_pct': str(t['weight'])} for t in terms]
+    if terms:
+        reading['entry_levels'] = [
+            {'price': str(t['price']), 'price_to': _opt(t.get('price_to')),
+             'weight_pct': _opt(t.get('weight', t.get('weight_pct')))} for t in terms]
     return {'mode': 'CORRECTED_DRAFT', 'needs_review': False, 'reading': reading,
             'reading_source': 'user_corrected', 'market_source': USER_CONFIRMED}
 
