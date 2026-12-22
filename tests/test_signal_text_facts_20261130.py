@@ -84,19 +84,21 @@ def test_close_stop_needs_a_stop_word_before_it():
     assert f.close_stop("وقف الخسارة إغلاق يومي تحت 0.00975")["direction"] == "BELOW"
 
 
-def test_scale_check_against_the_entry():
-    assert f.rescale_to_entry(96000, 95) == (D(95000), True)
-    assert f.rescale_to_entry(96000, 95000) == (95000, False)
-    assert f.rescale_to_entry(96000, 5) == (5, False)        # x1000 = 5000: not near 96000
-    assert f.rescale_to_entry(0.0111, 0.0105) == (0.0105, False)
+def test_no_scale_guessing_against_the_entry():
+    # Superseded 2026-12-22: explicit suffix only; a bare number is never
+    # rescaled by guessing its scale against the entry.
+    assert not hasattr(f, "rescale_to_entry")
+    out, notes = f.fix_units("entry 96000 tp 95", {"entry": 96000, "targets": [{"price": 95}]})
+    assert out["targets"][0]["price"] == 95 and notes == []
 
 
 def test_fix_units_on_the_real_btc_post_expands_stop_and_targets_from_the_text_only():
     text = "Short #BTC مناطق الدخول 96000-96500 ايقاف خسارة 98K الاهداف 95 94 93 90 85"
     data = {"entry": 96000, "stop_loss": 98, "targets": [{"price": p, "close_percent": 20} for p in (95, 94, 93, 90, 85)]}
     out, notes = f.fix_units(text, data)
-    assert out["stop_loss"] == D(98000) and [t["price"] for t in out["targets"]] == [D(p * 1000) for p in (95, 94, 93, 90, 85)]
-    assert {n["basis"] for n in notes} == {"UNIT_TOKEN", "SCALE_VS_ENTRY"}
+    # Only the explicit 98K expands; bare targets 95..85 are never guessed.
+    assert out["stop_loss"] == D(98000) and [t["price"] for t in out["targets"]] == [95, 94, 93, 90, 85]
+    assert {n["basis"] for n in notes} == {"UNIT_TOKEN"}
     # a number the text does not contain is never rescaled
     out, notes = f.fix_units("entry 96000 stop 98000 target 100", {"entry": 96000, "stop_loss": 98000, "targets": [{"price": 77, "close_percent": 100}]})
     assert out["targets"][0]["price"] == 77 and notes == []
@@ -105,7 +107,7 @@ def test_fix_units_on_the_real_btc_post_expands_stop_and_targets_from_the_text_o
     assert f.fix_units("entry 96000 stop 98000 tp 95000", d2) == (d2, [])
 
 
-def test_routing_applies_the_unit_fix_only_when_the_flag_is_on(monkeypatch):
+def test_routing_applies_explicit_suffix_without_any_flag(monkeypatch):
     import asyncio
     from capitalguard.application.services import historical_ai_routing as r
     from types import SimpleNamespace
@@ -119,11 +121,10 @@ def test_routing_applies_the_unit_fix_only_when_the_flag_is_on(monkeypatch):
 
     local = SimpleNamespace(parse_status="UNPARSED", data={}, parser_path="x")
     monkeypatch.delenv("HISTORICAL_UNIT_EXPANSION", raising=False)
-    off = asyncio.run(r.route_text_ai_first(local, text, call))
-    assert off.outcome != r.AI_PARSED or off.data["targets"][0]["price"] == D(95)
-    monkeypatch.setenv("HISTORICAL_UNIT_EXPANSION", "on")
     on = asyncio.run(r.route_text_ai_first(local, text, call))
-    assert on.outcome == r.AI_PARSED and on.data["stop_loss"] == D(98000) and on.data["targets"][0]["price"] == D(95000)
+    # Explicit 98K expands with no flag; bare targets are not guessed.
+    assert on.outcome == r.AI_PARSED and on.data["stop_loss"] == D(98000)
+    assert on.data["targets"][0]["price"] == D(95)
     assert on.data["unit_fix"]
 
 
@@ -142,7 +143,7 @@ def test_unit_fix_leaves_percent_leverage_pips_and_low_priced_decimals_alone(tex
 def test_unit_fix_output_is_a_plain_decimal():
     out, _ = f.fix_units("Short entry 96000 stop 98.5K targets 95", {"entry": 96000, "stop_loss": 98.5, "targets": [{"price": 95, "close_percent": 100}]})
     assert out["stop_loss"] == D(98500) and isinstance(out["stop_loss"], D) and str(out["stop_loss"]) == "98500"
-    assert str(out["targets"][0]["price"]) == "95000"
+    assert out["targets"][0]["price"] == 95  # bare: never guessed
 
 
 @pytest.mark.parametrize("text,data", [
@@ -165,7 +166,7 @@ def test_unit_fix_never_expands_a_list_partially():
     assert out["targets"] == data["targets"] and notes == []
     full = {"entry": 3000, "targets": [{"price": 3, "close_percent": 50}, {"price": 4, "close_percent": 50}]}
     out, notes = f.fix_units("entry 3000 tp 3 4", full)
-    assert [t["price"] for t in out["targets"]] == [D(3000), D(4000)] and len(notes) == 2
+    assert [t["price"] for t in out["targets"]] == [3, 4] and notes == []  # bare: no guessing
 
 
 @pytest.mark.parametrize("text", ["entry 96000 leverage up to 100", "entry 96000 lev. 100", "entry 96000 leverage up to 20 stop 5"])
@@ -175,7 +176,7 @@ def test_leverage_phrases_with_filler_words_are_guarded(text):
     assert out == data and notes == []
 
 
-def test_partial_scale_guess_is_dropped_but_explicit_k_is_kept():
+def test_explicit_k_is_kept_and_bare_stays_bare():
     out, notes = f.fix_units("entry 3000 tp 3k 3200", {"entry": 3000, "targets": [{"price": 3, "close_percent": 50}, {"price": 3200, "close_percent": 50}]})
     assert [t["price"] for t in out["targets"]] == [D(3000), 3200] and [n["basis"] for n in notes] == ["UNIT_TOKEN"]
     out, notes = f.fix_units("entry 3000 tp 3k 3.1", {"entry": 3000, "targets": [{"price": 3, "close_percent": 50}, {"price": 3.1, "close_percent": 50}]})

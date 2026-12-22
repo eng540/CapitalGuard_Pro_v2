@@ -444,8 +444,9 @@ def build_card(
         (close_line + "، لا وقف باللمس" if close_frames
          else f"{stop_label}: <code>{_text(stop_loss)}</code>"),
     ]
-    _sc = str(_value(candidate, "stop_close") or "").lower()
-    if _sc and not close_frames and _sc[:-1].isdigit() and _sc[-1] in "mhd":
+    from capitalguard.application.services.stop_close_evidence import normalize_stop_close as _nsc
+    _sc = _nsc(_value(candidate, "stop_close")) or ""
+    if _sc and not close_frames:
         _nature = "إغلاق يومي" if _sc == "1d" else f"إغلاق شمعة {_sc.upper()}"
         lines.append(f"وقف الخسارة كما كُتب: مشروط بـ{_nature} (لا يُفعَّل باللمس)")
     if structure.get("target_share_each") is not None:
