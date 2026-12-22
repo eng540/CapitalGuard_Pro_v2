@@ -193,10 +193,12 @@ def render_result_card(model: Mapping[str, Any]) -> str:
         _cmp = model.get("claim_comparison") or {}
         if _cmp:
             _ev = {"AGREE": "الحدث متوافق", "DIFFER": "الحدث مختلف", "UNVERIFIABLE": "الحدث غير قابل للتحقق"}.get(_cmp.get("event_verdict"), "—")
-            _mag = {"AGREE": "المقدار متوافق ضمن التسامح المعلن", "DIFFER": "المقدار مختلف", "UNVERIFIABLE": "المقدار غير قابل للمقارنة"}.get(_cmp.get("magnitude_verdict"), "—")
+            _mag = {"AGREE": "المقدار متوافق ضمن التسامح المعلن", "DIFFER": "المقدار مختلف", "UNVERIFIABLE": "المقدار غير قابل للتحقق"}.get(_cmp.get("magnitude_verdict"), "—")
             _ev_tail = _claim_tail(str(_cmp.get("event_reason") or ""))
+            _mag_tail = ("لم يثبت أن نسبة المصدر عائد سعري بلا رافعة كأساس قياسنا"
+                         if _cmp.get("magnitude_reason") == "BASIS_UNPROVEN_LEVERAGE_OR_PRICE" else "")
             lines.append(f"حكم الحدث: {_ev}" + (f" ({escape(_ev_tail)})" if _ev_tail else "")
-                         + f" · حكم المقدار: {_mag}"
+                         + f" · حكم المقدار: {_mag}" + (f" ({escape(_mag_tail)})" if _mag_tail else "")
                          + (f" (الفرق <code>{_n(_cmp.get('difference_pp'), '%', True)}</code>، التسامح ±{_n(_cmp.get('tolerance_pp'), '%')})"
                             if _cmp.get("difference_pp") is not None else ""))
             for _c in _cmp.get("contributions") or []:

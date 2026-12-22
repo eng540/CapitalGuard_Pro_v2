@@ -51,6 +51,7 @@ class _Tranche:
     fill_index: Optional[int] = None
     plan: Optional[dict] = None      # target index -> weight of this tranche (sums to 1), set at fill
     taken: set = field(default_factory=set)
+    taken_parts: dict = field(default_factory=dict)  # target index -> fraction of this tranche actually exited
     remaining: Decimal = Decimal(1)  # fraction of this tranche still open
     realized: Decimal = Decimal(0)   # points per unit of tranche, weighted by the closed fractions
     exit_time: Any = None
@@ -214,9 +215,13 @@ def simulate_zones(
     last_close = None
     def plan_for_fill() -> dict:
         rest = [i for i in range(len(tvals)) if not touched[i]]
-        if any(exceeded):
-            # A passed-at-publication target's share is never redistributed:
-            # remaining targets keep their written shares, residual declared.
+        if any(exceeded) or shares_status not in {"COMPLETE", "EQUAL_SCENARIO"}:
+            # Written shares execute exactly as written: a passed target's
+            # share and a partial split's unallocated remainder (25+25
+            # leaves half open) are never redistributed/normalized onto
+            # the remaining targets. Only a complete stated split (or the
+            # labeled equal scenario) re-plans a late tranche over the
+            # targets that remain.
             return {i: tvals[i][1] for i in rest}
         # Existing tranche semantics: a target legitimately hit while only
         # some tranches were filled leaves a late tranche planning over the
@@ -330,6 +335,7 @@ def simulate_zones(
                 t.realized += part * sign * (exit_px - t.fill_price)
                 t.remaining -= part
                 t.taken.add(i)
+                t.taken_parts[i] = t.taken_parts.get(i, Decimal(0)) + part
                 if t.remaining <= Decimal("1e-12"):
                     t.remaining, t.exit_time = Decimal(0), c.open_time
             touched[i] = True
@@ -430,6 +436,8 @@ def simulate_zones(
         "shares_status": shares_status,
         "shares_money_blocked": shares_money_blocked,
         "target_shares_pct": [str(share * 100) for _price, share in tvals],
+        "target_executed_pct": [str((sum((t.taken_parts.get(i, Decimal(0)) for t in filled), Decimal(0)) * third * 100).quantize(Decimal("0.01")))
+                                for i in range(len(tvals))],
         "residual_pct": str((residual_share * 100).quantize(Decimal("0.01"))),
         "market": str(market) if market else None,
         "gap_through_stop_no_entry": gap_no_entry,

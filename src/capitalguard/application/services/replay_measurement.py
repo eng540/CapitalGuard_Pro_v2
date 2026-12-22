@@ -488,13 +488,18 @@ def claim_from_stated(closed_result: dict | None, stop_loss: Any = None) -> dict
     if not closed_result:
         return None
     pct, exit_price, stop = _d(closed_result.get("stated_result_pct")), _d(closed_result.get("exit_price")), _d(stop_loss)
+    # A declared basis travels only when the stored label itself carries
+    # one; absent that, the magnitude basis is unproven (never assumed
+    # price/unleveraged) and claim_comparison says so.
+    declared = closed_result.get("basis") if isinstance(closed_result.get("basis"), dict) else None
+    extra = {"basis": declared} if declared else {}
     if exit_price is not None and stop is not None and exit_price == stop:
-        return {"final": "STOP", "stated_pct": _str(pct)}
+        return {"final": "STOP", "stated_pct": _str(pct), **extra}
     if pct is not None and pct < 0:
-        return {"final": "LOSS", "stated_pct": _str(pct)}
+        return {"final": "LOSS", "stated_pct": _str(pct), **extra}
     if pct is not None and pct > 0:
-        return {"final": "PROFIT", "stated_pct": _str(pct)}
-    return {"final": None, "stated_pct": _str(pct)}
+        return {"final": "PROFIT", "stated_pct": _str(pct), **extra}
+    return {"final": None, "stated_pct": _str(pct), **extra}
 
 
 CLAIM_MAGNITUDE_TOLERANCE_PP = Decimal("0.50")
@@ -575,9 +580,22 @@ def claim_comparison(claim: dict | None, measurement: dict | None,
     if pnl is None:
         out["magnitude_reason"] = "NO_MEASUREMENT"
         return out
-    basis = out["basis"]
-    if isinstance(basis, dict) and basis.get("basis_mismatch"):
+    basis = out["basis"] if isinstance(out["basis"], dict) else {}
+    if basis.get("basis_mismatch"):
         out["magnitude_reason"] = "BASIS_MISMATCH:" + str(basis["basis_mismatch"])
+        return out
+    # Magnitude is judged only on a PROVEN compatible basis: the source
+    # number must be proven a price return with no leverage applied, the
+    # same basis as the measurement (unit price_pct, leverage_applied
+    # False). A stated % of unknown basis may be a leveraged/margin
+    # return; comparing it to the price return would invent a verdict.
+    # The event verdict above stands independently either way.
+    claim_basis = claim.get("basis") if isinstance(claim.get("basis"), dict) else {}
+    claim_unit = claim_basis.get("unit", basis.get("claim_unit"))
+    claim_lev_applied = claim_basis.get("leverage_applied", basis.get("claim_leverage_applied"))
+    claim_lev = _d(claim_basis.get("leverage", basis.get("claim_leverage")))
+    if claim_unit != "price_pct" or not (claim_lev_applied is False or claim_lev == 1):
+        out["magnitude_reason"] = "BASIS_UNPROVEN_LEVERAGE_OR_PRICE"
         return out
     if status == "OPEN":
         out["magnitude_reason"] = "MEASURED_PART_ONLY"

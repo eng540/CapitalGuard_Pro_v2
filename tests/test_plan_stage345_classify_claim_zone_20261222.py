@@ -131,15 +131,23 @@ def test_claim_two_verdicts_and_contributions_btc():
     contrib = {c["target"]: D(c["contribution_pct"]) for c in m["contributions"]}
     assert set(contrib) == {"TP1", "TP2"}
     assert abs(sum(contrib.values()) - D(m["pnl_pct"])) <= D("0.02")
+    # No proven basis for the stated %: magnitude is UNVERIFIABLE (it may
+    # be a leveraged/margin return), the event verdict stands alone.
     claim = {"final": "PROFIT", "stated_pct": "10.00"}
     cmp_ = claim_comparison(claim, m)
     assert cmp_["event_verdict"] == "AGREE"          # profit did happen
-    assert cmp_["magnitude_verdict"] == "DIFFER"     # but not +10%
+    assert cmp_["magnitude_verdict"] == "UNVERIFIABLE"
+    assert cmp_["magnitude_reason"] == "BASIS_UNPROVEN_LEVERAGE_OR_PRICE"
     assert cmp_["basis"]["market"] == "Futures" and cmp_["basis"]["unit"] == "price_pct"
     assert cmp_["contributions"] == m["contributions"]
-    assert claim_verdict(claim, m) == ("DIFFER", "MAGNITUDE_DIFFER")
+    # On a proven price/unleveraged basis the magnitude is judged: +10% differs.
+    proven = {**claim, "basis": {"unit": "price_pct", "leverage_applied": False}}
+    cmp2 = claim_comparison(proven, m)
+    assert cmp2["event_verdict"] == "AGREE" and cmp2["magnitude_verdict"] == "DIFFER"
+    assert claim_verdict(proven, m) == ("DIFFER", "MAGNITUDE_DIFFER")
     # A stated number within declared tolerance agrees on both verdicts.
-    near = claim_comparison({"final": "PROFIT", "stated_pct": m["pnl_pct"]}, m)
+    near = claim_comparison({"final": "PROFIT", "stated_pct": m["pnl_pct"],
+                             "basis": {"unit": "price_pct", "leverage": 1}}, m)
     assert near["event_verdict"] == near["magnitude_verdict"] == "AGREE"
     # Basis mismatch blocks magnitude only, never invents a contradiction.
     mismatched = claim_comparison(claim, m, basis={"basis_mismatch": "leverage"})
@@ -320,3 +328,150 @@ def test_gap_open_fill_and_exit_at_open_price():
     assert gap_exit_price("LONG", D("44200"), open_price=D("43900"), is_stop=True) == (D("43900"), "GAP_OPEN")
     assert gap_exit_price("LONG", D("45800"), open_price=D("46100"), is_stop=False) == (D("46100"), "GAP_OPEN")
     assert gap_exit_price("SHORT", D("45400"), open_price=D("45700"), is_stop=True) == (D("45700"), "GAP_OPEN")
+
+
+# --- reviewer blockers on 7c90e13b: H4 close stop / claim basis / partial zone shares ---
+
+def _h4_signal(db_session):
+    from tests.test_g6_annual_macro_replay import _setup
+    signal, bridge = _setup(db_session)
+    base = datetime(2026, 12, 22, 16, 0, tzinfo=timezone.utc)
+    signal.decision_timestamp = base
+    signal.side = "LONG"
+    signal.entry = D("45800")       # breakout entry above the named BTC print
+    signal.stop_loss = D("44900")
+    signal.targets = [{"price": "46600", "close_percent": 100}]
+    db_session.flush()
+    return signal, base
+
+
+def _h4_candles(base, boundary_close):
+    from capitalguard.application.services.historical_market_replay_service import MarketCandle
+    rows = [(0, BTC_REF, "45100", "45000", "45080"),
+            (1, "44800", "45050", "44750", "44950"),   # opens/touches beyond stop, inside the H4
+            (2, "44950", "45020", "44880", "44980"),
+            (3, "44980", "45060", "44820", boundary_close),  # closes the H4 at 20:00 UTC
+            (4, "45000", "45900", "44990", "45850"),   # entry reached later
+            (5, "45850", "46700", "45800", "46650")]   # target
+    return [MarketCandle(asset="BTCUSDT", market="Futures",
+                         open_time=base + timedelta(hours=h), open=D(str(o)), high=D(str(hi)),
+                         low=D(str(lo)), close=D(str(cl)), volume=D("1"),
+                         data_source="BINANCE_FUTURES")
+            for h, o, hi, lo, cl in rows]
+
+
+def test_h4_close_stop_before_single_entry_open_touch_never_invalidates(db_session):
+    from capitalguard.application.services.historical_market_replay_service import (
+        HistoricalMarketReplayService)
+    signal, base = _h4_signal(db_session)
+    svc = HistoricalMarketReplayService()
+    events = svc.replay_candles(
+        db_session, signal_id=signal.id, candles=_h4_candles(base, "45000"),
+        replay_end=base + timedelta(hours=8), interval="1h",
+        fetched_at=base + timedelta(days=2), stop_close_tf=timedelta(hours=4))
+    # Open/touch beyond the stop inside the H4 did not invalidate; the H4
+    # closed back above it, so the later entry and target stand.
+    assert [str(e.event_type) for e in events] == ["ACTIVATED", "TP1"]
+    assert svc._pre_fill_invalidated is False
+
+
+def test_h4_close_stop_before_single_entry_proven_close_invalidates(db_session):
+    from capitalguard.application.services.historical_market_replay_service import (
+        HistoricalMarketReplayService)
+    signal, base = _h4_signal(db_session)
+    svc = HistoricalMarketReplayService()
+    events = svc.replay_candles(
+        db_session, signal_id=signal.id, candles=_h4_candles(base, "44850"),
+        replay_end=base + timedelta(hours=8), interval="1h",
+        fetched_at=base + timedelta(days=2), stop_close_tf=timedelta(hours=4))
+    # Proven H4 close below the stop before entry: invalidated, the later
+    # entry touch fills nothing.
+    assert events == [] and svc._pre_fill_invalidated is True
+
+
+def test_touch_stop_before_single_entry_unchanged(db_session):
+    from capitalguard.application.services.historical_market_replay_service import (
+        HistoricalMarketReplayService, MarketCandle)
+    for rows in (_h4_candles,):  # opens beyond the stop
+        signal, base = _h4_signal(db_session)
+        svc = HistoricalMarketReplayService()
+        events = svc.replay_candles(
+            db_session, signal_id=signal.id, candles=rows(base, "45000"),
+            replay_end=base + timedelta(hours=8), interval="1h",
+            fetched_at=base + timedelta(days=2))  # no close condition: touch stop
+        assert events == [] and svc._pre_fill_invalidated is True
+def test_touch_stop_wick_before_single_entry_unchanged(db_session):
+    from capitalguard.application.services.historical_market_replay_service import (
+        HistoricalMarketReplayService, MarketCandle)
+    # Touch only (opens above the stop, wicks through it, entry unreached).
+    signal, base = _h4_signal(db_session)
+    svc = HistoricalMarketReplayService()
+    candles = [MarketCandle(asset="BTCUSDT", market="Futures", open_time=base + timedelta(hours=h),
+                            open=D(o), high=D(hi), low=D(lo), close=D(cl), volume=D("1"),
+                            data_source="BINANCE_FUTURES")
+               for h, o, hi, lo, cl in [(0, str(BTC_REF), "45100", "45000", "45080"),
+                                        (1, "45000", "45050", "44800", "44950"),
+                                        (2, "45000", "45900", "44990", "45850")]]
+    events = svc.replay_candles(
+        db_session, signal_id=signal.id, candles=candles,
+        replay_end=base + timedelta(hours=8), interval="1h",
+        fetched_at=base + timedelta(days=2))
+    assert events == [] and svc._pre_fill_invalidated is True
+
+
+def test_claim_card_magnitude_unverifiable_without_proven_basis_event_independent():
+    from capitalguard.application.services.replay_measurement import (
+        Levels, claim_comparison, claim_verdict, measure)
+    from capitalguard.interfaces.telegram.measurement_card import measurement_card
+    levels = Levels("LONG", D("44900"), D("44200"), (D("45800"), D("46600")),
+                    (D("0.5"), D("0.5")), market="Futures")
+    m = measure(levels, [
+        {"type": "ACTIVATED", "timestamp": T0, "price": "44900"},
+        {"type": "TP1", "timestamp": T0 + timedelta(minutes=40), "price": "45800"},
+        {"type": "TP2", "timestamp": T0 + timedelta(minutes=95), "price": "46600"},
+    ], window_start=T0)
+    # Stated +29% with a proven leveraged basis is still not the price basis.
+    for claim in ({"final": "PROFIT", "stated_pct": "29.00"},
+                  {"final": "PROFIT", "stated_pct": "29.00",
+                   "basis": {"unit": "price_pct", "leverage_applied": True, "leverage": 10}}):
+        cmp_ = claim_comparison(claim, m)
+        assert cmp_["event_verdict"] == "AGREE"
+        assert cmp_["magnitude_verdict"] == "UNVERIFIABLE"
+        assert cmp_["magnitude_reason"] == "BASIS_UNPROVEN_LEVERAGE_OR_PRICE"
+        assert "difference_pp" not in cmp_
+    cmp_ = claim_comparison({"final": "PROFIT", "stated_pct": "29.00"}, m)
+    card = measurement_card(m, verdict=claim_verdict({"final": "PROFIT", "stated_pct": "29.00"}, m),
+                            claim_comparison=cmp_, stated_pct="29.00")
+    assert "حكم الحدث: الحدث متوافق" in card
+    assert "حكم المقدار: المقدار غير قابل للتحقق" in card
+    assert "لم يثبت أن نسبة المصدر عائد سعري بلا رافعة" in card
+
+
+def test_zone_partial_25_25_each_exit_25_half_open_no_realized_remainder():
+    from capitalguard.application.services.entry_zones import zone_edge_order
+    candles = [
+        candle(0, BTC_REF, "45100", "44950", "45080"),
+        candle(10, "45080", "45120", "44450", "44500"),   # fills edge 44500
+        candle(60, "44500", "45900", "44480", "45850"),   # TP1 45800
+        candle(120, "45850", "46700", "45700", "46650"),  # TP2 46600
+        candle(180, "46650", "46750", "46550", "46680"),  # no later exit event
+    ]
+    targets = [{"price": "45800", "close_percent": 25},
+               {"price": "46600", "close_percent": 25}]
+    r = zone_edge_order("LONG", "44200", "44500", "43600", targets, candles, T0,
+                        market="Futures")
+    assert r["shares_status"] == "PARTIAL_DECLARED"
+    assert r["target_executed_pct"] == ["25.00", "25.00"]   # each exit is 25, never 50
+    assert D(r["open_fraction"]) == D("0.5000")             # half remains open
+    assert D(r["residual_pct"]) == D("50.00")
+    assert r["state"] == "ACTIVE" and r["r_multiple"] is None and r["pnl_points"] is None
+    # Realized is the two exited quarters only; the open half earns nothing
+    # without a later event: .25*1300/900 + .25*2100/900.
+    assert D(r["realized_r"]) == ((D("0.25") * 1300 + D("0.25") * 2100) / 900).quantize(D("0.0001"))
+    # A later stop event closes the remaining half at the stop, and only then.
+    r2 = zone_edge_order("LONG", "44200", "44500", "43600", targets,
+                         candles + [candle(240, "46680", "46700", "43500", "43650")],
+                         T0, market="Futures")
+    assert r2["state"] == "CLOSED_STOP" and D(r2["open_fraction"]) == 0
+    assert D(r2["r_multiple"]) == ((D("0.25") * 1300 + D("0.25") * 2100
+                                    + D("0.5") * (43600 - 44500)) / 900).quantize(D("0.0001"))
