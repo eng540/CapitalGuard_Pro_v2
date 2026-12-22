@@ -22,7 +22,9 @@ test('isolated paper-only Mini App retains the signed Telegram runtime and its o
   assert.match(launch,/id="paper-confirm" disabled/);
   assert.match(launch,/\/static\/paper_breakout\.js/);
   const script=readFileSync(path+'paper_breakout.js','utf8');
-  assert.match(script,/native_spot_sequence_armed === true/);
+  assert.match(script,/paper_breakout_armed === true/);
+  assert.match(script,/\/api\/webapp\/channels\?initData=/);
+  assert.doesNotMatch(script,/native_spot_sequence_armed|fetch\('\/ready'/);
   assert.match(script,/queued_delivery_count !== 0/);
   assert.match(script,/channel_ids:Object\.freeze\(\[\]\)/);
 });

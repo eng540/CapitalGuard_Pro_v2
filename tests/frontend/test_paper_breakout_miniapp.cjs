@@ -10,7 +10,10 @@ function fixture({init = 'synthetic-signed-envelope', armed = true, allow = true
     const requests=[];
     let currentArmed=armed, rejectNext=false;
     runInNewContext(script,{window:{Telegram:{WebApp:{initData:init}}},document:{getElementById:id=>dom[id]},crypto:{randomUUID:()=> 'synthetic-stable-request-key'},fetch:async (url, options) => {
-        if(url==='/ready') return {ok:true,json:async()=>({status:'ok',checks:{native_spot_sequence_armed:currentArmed}})};
+        // Stage 4: armed state comes only from the initData-authenticated
+        // channels route (paper_breakout_armed), never the public /ready.
+        if(url.startsWith('/api/webapp/channels?initData=')) return {ok:true,json:async()=>({ok:true,paper_breakout_armed:currentArmed,channels:[]})};
+        if(url==='/ready') return {ok:false,json:async()=>({status:'ok'})};
         const payload=JSON.parse(options.body); requests.push({url,payload});
         if(url.endsWith('/preview')) return {ok:allow,json:async()=>({ok:true,preview_token:"synthetic-core-preview",preview:{order_type:'BREAKOUT',asset:'BTCUSDT',market:'Spot',side:'LONG',mode:'PREVIEW',paper_only:true,entry:String(payload.entry),stop_loss:String(payload.stop_loss),targets:[{price:payload.targets_raw.split('@')[0],close_percent:100}],publication:{state:'NOT_QUEUED',eligible_channel_count:0},...previewChanges}})};
         if(rejectNext){rejectNext=false;throw Error('synthetic network failure');}
