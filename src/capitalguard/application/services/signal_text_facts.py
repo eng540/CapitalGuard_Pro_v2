@@ -329,13 +329,18 @@ def _market_kinds_in(value: str) -> set:
     ("LONG not Futures", "شراء ليس فيوتشر") is not a statement of that market."""
     kinds = set()
     for pattern, kind in ((_FUTURES_WORD, "Futures"), (_SPOT_WORD, "Spot")):
+        negated_until = -10
         for match in pattern.finditer(value):
             # A negation right before the market word negates it
-            # ("not Futures", "ليس فيوتشر", "ليس في العقود الآجلة").
+            # ("not Futures", "ليس فيوتشر", "ليس في العقود الآجلة"), and a
+            # bilingual pair is one phrase: "ليس في العقود الآجلة Futures"
+            # negates the trailing English name too.
             before = value[:match.start()].rstrip(" :：-–")
-            if not _NEGATION.search(before):
-                kinds.add(kind)
-                break
+            if _NEGATION.search(before) or match.start() <= negated_until + 2:
+                negated_until = match.end()
+                continue
+            kinds.add(kind)
+            break
     return kinds
 
 

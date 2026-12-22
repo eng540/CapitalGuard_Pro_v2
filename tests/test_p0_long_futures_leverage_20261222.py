@@ -29,6 +29,10 @@ from capitalguard.interfaces.telegram import text_signal_handler as tsh
     ('BTCUSDT LONG Spot not Futures', ('Spot', None)),
     ('BTCUSDT LONG not Spot, Futures', ('Futures', None)),
     ('BTCUSDT LONG\nالسوق: ليس العقود الآجلة Futures', (None, None)),
+    # Reviewer blocker 15068: bilingual pair in the headline is one phrase.
+    ('BTCUSDT شراء LONG ليس في العقود الآجلة Futures', (None, None)),
+    ('BTCUSDT شراء LONG ليس فوري Spot', (None, None)),
+    ('BTCUSDT شراء LONG العقود الآجلة Futures ليس فوري Spot', ('Futures', None)),
 ])
 def test_headline_and_label_market_words(text, expected):
     assert explicit_market_and_order_type(text) == expected
