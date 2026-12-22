@@ -83,37 +83,11 @@ async def test_binance_order_success_still_returns_payload():
 
 
 @pytest.mark.asyncio
-async def test_parsing_result_error_message_is_type_only(monkeypatch):
+def test_parsing_local_decision_deleted_no_error_surface():
+    """Stage 8: extract_trade_data is deleted; no local reading error
+    surface remains to leak provider/secret text."""
     from capitalguard.application.services import parsing_service
+    assert not hasattr(parsing_service.ParsingService, "extract_trade_data")
+    assert not hasattr(parsing_service, "ParsingResult")
 
-    import contextlib
 
-    class FakeRepo:
-        def __init__(self, session):
-            self.session = session
-
-        def add_attempt(self, user_id, raw_content):
-            return types.SimpleNamespace(id=1)
-
-        def get_active_templates(self, user_id):
-            return []
-
-        def update_attempt(self, **kw):
-            pass
-
-    @contextlib.contextmanager
-    def fake_scope():
-        yield object()
-
-    monkeypatch.setattr(parsing_service, "session_scope", fake_scope)
-    svc = parsing_service.ParsingService(parsing_repo_class=FakeRepo)
-    svc._find_recent_same_content_attempt = lambda session, user_id, content: None
-
-    def boom(cleaned):
-        raise RuntimeError(SECRET)
-
-    svc._apply_ner_fallback = boom
-    res = await svc.extract_trade_data("BUY BTC 50000 49000 52000", 1)
-    assert res.success is False
-    assert res.error_message == "RuntimeError"
-    assert SECRET not in (res.error_message or "")

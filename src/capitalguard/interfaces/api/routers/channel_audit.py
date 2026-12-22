@@ -57,7 +57,7 @@ def start_public(command: AuditStart, request: Request, response: Response, back
         # Stage 7: the refusal names the declared limit and the wait in
         # Arabic, Retry-After carries the proven wait, and no reservation
         # was created — a refused start costs no AI reading.
-        wait = exc.retry_after_seconds
+        wait = exc.retry_after_seconds or 60  # Retry-After is always present (stage 9)
         limit_ar = {
             "CHANNEL_AUDIT_ACTIVE_LIMIT": "لديك تدقيق جارٍ بالفعل (حد تدقيق واحد نشط لكل حساب)",
             "CHANNEL_AUDIT_CAPACITY_LIMIT": "طابور التدقيق ممتلئ الآن (حد التزامن العام)",
@@ -65,7 +65,7 @@ def start_public(command: AuditStart, request: Request, response: Response, back
             "CHANNEL_AUDIT_DAILY_LIMIT": "بلغت حد التدقيقات اليومي لحسابك",
         }.get(exc.reason, "التدقيق مشغول الآن")
         message_ar = limit_ar + (f". أعد المحاولة بعد {wait} ثانية." if wait else ". أعد المحاولة لاحقاً.")
-        headers = {"Retry-After": str(wait)} if wait else None
+        headers = {"Retry-After": str(wait)}
         raise HTTPException(429, headers=headers, detail={
             "code": exc.reason, "message_ar": message_ar,
             "retry_after_seconds": wait, "reading_consumed": False}) from exc

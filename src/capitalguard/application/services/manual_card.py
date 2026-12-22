@@ -84,6 +84,7 @@ def build_manual_card(*, kind: str, source: Mapping[str, Any],
         "values": dict(read),
         "provenance": [],
         # A manual result never enters the official analyst denominator.
+        "reader_version": "user_corrected",
         "denominator": "MANUAL_SEPARATE",
         "official_denominator": False,
         "result_label_ar": "نتيجة يدوية موثقة المصدر — خارج مقام المحلل الرسمي",
@@ -163,7 +164,8 @@ def confirm_manual_card(card: Dict[str, Any], *, user_id: Any,
     if result["blockers"]:
         raise ValueError(result["blockers"][0])
     card["state"] = CONFIRMED
-    return {**result, "state": CONFIRMED, "reading_source": "user_corrected"}
+    return {**result, "state": CONFIRMED, "reading_source": "user_corrected",
+            "reader_version": "user_corrected"}
 
 
 def cancel_manual_card(card: Dict[str, Any]) -> Dict[str, Any]:
@@ -236,3 +238,33 @@ def render_manual_card_ar(card: Mapping[str, Any]) -> str:
             f"{entry['before']} ← {entry['after']} (تصحيح موثق)")
     lines.append(card.get("result_label_ar") or "")
     return "\n".join(line for line in lines if line)
+
+
+def manual_card_descriptor(*, metadata: Optional[Mapping[str, Any]] = None,
+                           canonical: Optional[Mapping[str, Any]] = None,
+                           missing_fields: Optional[List[str]] = None,
+                           conflicting_fields: Optional[List[str]] = None,
+                           owner_id: Any = None, receipt_id: Any = None,
+                           source: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    """The one manual-card descriptor both surfaces render (bot button
+    screen and Web screen): failure kind, what was read, what is missing,
+    and the separate manual denominator. No value is filled here."""
+    meta = dict(metadata or {})
+    routing = meta.get("ai_routing") if isinstance(meta.get("ai_routing"), Mapping) else {}
+    failure = str(meta.get("ai_read_failure", {}).get("class") if isinstance(meta.get("ai_read_failure"), Mapping)
+                  else routing.get("failure_class") or "")
+    if conflicting_fields:
+        kind = CONTRADICTION
+    elif failure:
+        kind = PROVIDER_FAILURE
+    elif str(meta.get("classification") or "").upper() in ("ANALYSIS", "NOT_A_RECOMMENDATION", "NON_SIGNAL"):
+        kind = NOT_A_RECOMMENDATION
+    else:
+        kind = AI_INCOMPLETE
+    card = build_manual_card(
+        kind=kind, source=dict(source or meta.get("source") or {}),
+        read_values=dict(canonical or {}), missing_fields=missing_fields,
+        owner_id=owner_id, receipt_id=receipt_id)
+    return {**card, "available": True,
+            "button_ar": "بطاقة يدوية موثقة",
+            "screen_ar": render_manual_card_ar(card)}

@@ -25,7 +25,7 @@ Exit: 71,700.00
 
 
 def _prices(text):
-    r = HistoricalParserService(ParsingService(ParsingRepository)).parse(text)
+    r = HistoricalParserService(ParsingService(ParsingRepository)).evidence(text)
     return [str(t["price"]) for t in r.data["targets"]]
 
 
@@ -39,7 +39,7 @@ def test_normal_targets_unchanged():
 
 
 def _targets(text):
-    r = HistoricalParserService(ParsingService(ParsingRepository)).parse(text)
+    r = HistoricalParserService(ParsingService(ParsingRepository)).evidence(text)
     return [(str(t["price"]), t["close_percent"], t.get("pct_observed")) for t in r.data["targets"]], r.data["unbound_pct_tokens"]
 
 

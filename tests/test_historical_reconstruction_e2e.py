@@ -8,11 +8,9 @@ from sqlalchemy import func, select
 from capitalguard.application.services.financial_consistency_service import FinancialConsistencyService
 from capitalguard.application.services.historical_import_service import HistoricalImportService
 from capitalguard.application.services.historical_market_replay_service import HistoricalMarketReplayService, MarketCandle
-from capitalguard.application.services.historical_parser_service import HistoricalParserService
 from capitalguard.application.services.historical_reputation_service import HistoricalReputationService
 from capitalguard.application.services.historical_signal_query_service import HistoricalSignalQueryService
 from capitalguard.application.services.historical_signal_service import HistoricalSignalService
-from capitalguard.application.services.parsing_service import ParsingService
 from capitalguard.application.services.telegram_history_adapter import TelegramExportAdapter
 from capitalguard.domain.entities import UserType
 from capitalguard.infrastructure.db.models import (
@@ -22,7 +20,7 @@ from capitalguard.infrastructure.db.models import (
     Recommendation,
     UserTrade,
 )
-from capitalguard.infrastructure.db.repository import ParsingRepository, UserRepository
+from capitalguard.infrastructure.db.repository import UserRepository
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -91,10 +89,16 @@ def test_demo_historical_reconstruction_end_to_end_isolated(db_session):
     assert records_by_id[2]["metadata"]["reply_to_message_id"] == 1
 
     signal_service = HistoricalSignalService()
-    parser = HistoricalParserService(
-        ParsingService(ParsingRepository),
-        consistency_service=FinancialConsistencyService(),
-    )
+    # Stage 8: no local parser extracts values. The readings below are the
+    # documented AI-reading stand-in for this demo fixture (values exactly
+    # as written in fixtures/demo_telegram_export.json); consistency is
+    # the deterministic system check on those approved values.
+    _readings = {
+        1: ("BTCUSDT", "LONG", "100", "95", [("105", 50.0), ("110", 50.0)]),
+        4: ("ETHUSDT", "SHORT", "200", "210", [("190", 50.0), ("180", 50.0)]),
+        6: ("SOLUSDT", "LONG", "50", "47", [("54", 50.0), ("58", 50.0)]),
+        7: ("XRPUSDT", "LONG", "1.00", "0.95", [("1.05", 50.0), ("1.10", 50.0)]),
+    }
     parsed_signals = {}
     for record in manifest["records"]:
         evidence = signal_service.ingest_evidence(
@@ -112,11 +116,14 @@ def test_demo_historical_reconstruction_end_to_end_isolated(db_session):
             ownership_proof_ref="fixture://demo-owner-approval",
             metadata=record["metadata"],
         )
-        parsed = parser.parse(record["raw_text"])
-        if parsed.parse_status != "PARSED":
+        reading = _readings.get(record["telegram_message_id"])
+        if reading is None:
             continue
-        consistency = parsed.data["financial_consistency"]
-        assert consistency["is_consistent"] is True
+        _asset, _side, _entry, _stop, _targets = reading
+        parsed_targets = [{"price": Decimal(p), "close_percent": c} for p, c in _targets]
+        consistency = FinancialConsistencyService().check(
+            side=_side, entry=Decimal(_entry), stop_loss=Decimal(_stop), targets=parsed_targets)
+        assert consistency.is_consistent is True
         signal = signal_service.create_signal(
             db_session,
             evidence_id=evidence.id,
@@ -124,11 +131,8 @@ def test_demo_historical_reconstruction_end_to_end_isolated(db_session):
             channel_catalog_id=catalog.id,
             channel_id=channel.id,
             analyst_id=analyst.id,
-            asset=parsed.data["asset"],
-            side=parsed.data["side"],
-            entry=parsed.data["entry"],
-            stop_loss=parsed.data["stop_loss"],
-            targets=parsed.data["targets"],
+            asset=_asset, side=_side, entry=Decimal(_entry),
+            stop_loss=Decimal(_stop), targets=parsed_targets,
             market="Spot",
         )
         signal_service.add_attribution(

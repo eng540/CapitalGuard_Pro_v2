@@ -9,7 +9,19 @@ from capitalguard.interfaces.telegram.keyboards import StatusDeterminer, StatusI
 
 
 def _parse(text):
-    return HistoricalParserService(ParsingService(ParsingRepository)).parse(text)
+    """Stage 8: evidence marking (stated leverage, exit, reported PnL)
+    plus the deterministic outcome check — no local reading."""
+    from types import SimpleNamespace
+    from capitalguard.application.services.historical_outcome_reconciliation_service import (
+        HistoricalOutcomeReconciliationService)
+    ev = HistoricalParserService(ParsingService(ParsingRepository)).evidence(text)
+    outcome = HistoricalOutcomeReconciliationService().check_reported_outcome(
+        side="LONG", entry=D("100"), exit_price=ev.data["exit_price"],
+        reported_pnl_pct=ev.data["reported_pnl_pct"],
+        leverage=ev.data["stated_leverage"])
+    return SimpleNamespace(data={"financial_outcome": {
+        "status": outcome.status,
+        "derived_pnl_pct": str(outcome.derived_pnl_pct) if outcome.derived_pnl_pct is not None else None}})
 
 
 def test_stated_leverage_wires_into_outcome_reconciliation():

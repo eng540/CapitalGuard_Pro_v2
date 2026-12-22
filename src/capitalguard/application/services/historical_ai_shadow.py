@@ -26,7 +26,7 @@ from capitalguard.application.services.historical_ai_routing import (
     route_text_ai_first,
     route_text_ai_first_verified,
 )
-from capitalguard.application.services.extraction_contract import METHOD_AI, METHOD_LOCAL, build_contract, unverified_price_fields
+from capitalguard.application.services.extraction_contract import METHOD_AI, METHOD_NONE, build_contract, unverified_price_fields
 from capitalguard.application.services.historical_ai_routing_record import build_routing_record
 
 log = logging.getLogger(__name__)
@@ -104,7 +104,7 @@ def gate_ai_decision(decision: Any, raw_text: str, local: Any):
     try:
         contract = build_contract(
             raw_text, decision.data,
-            method=METHOD_AI if decision.outcome == "AI_PARSED" else METHOD_LOCAL,
+            method=METHOD_AI if decision.outcome == "AI_PARSED" else METHOD_NONE,
             conflicts=decision.conflicts,
             allocation_provenance=None,
             local_data={},
@@ -139,7 +139,7 @@ def live_record(decision: Any, raw_text: str, local: Any, model_info: Optional[d
         if contract is None:
             contract = build_contract(
                 raw_text, decision.data,
-                method=METHOD_AI if decision.outcome == "AI_PARSED" else METHOD_LOCAL,
+                method=METHOD_AI if decision.outcome == "AI_PARSED" else METHOD_NONE,
                 conflicts=decision.conflicts,
                 allocation_provenance=record.get("allocation_provenance"),
                 model_info=record.get("model_info"),
@@ -257,7 +257,7 @@ async def run_shadow(
             record["contract"] = build_contract(
                 raw_text,
                 decision.data,
-                method=METHOD_AI if decision.outcome == "AI_PARSED" else METHOD_LOCAL,
+                method=METHOD_AI if decision.outcome == "AI_PARSED" else METHOD_NONE,
                 conflicts=decision.conflicts,
                 allocation_provenance=record.get("allocation_provenance"),
                 model_info=record.get("model_info"),

@@ -27,7 +27,7 @@ Result: 💚 +0.44%
 
 
 def _targets(text):
-    r = PARSER.parse(text)
+    r = PARSER.evidence(text)
     return [(float(t["price"]), float(t["close_percent"])) for t in r.data["targets"]]
 
 
@@ -53,20 +53,20 @@ def test_out_of_range_share_is_ignored():
 
 def test_mixed_or_non_100_sets_are_not_used_and_stay_unbound_evidence():
     mixed = TEXT.replace(" 📦20%", "")
-    r = PARSER.parse(mixed)
+    r = PARSER.evidence(mixed)
     assert [float(t["close_percent"]) for t in r.data["targets"]] == [0.0, 0.0, 100.0]
     assert {30.0, 50.0} <= set(r.data["unbound_pct_tokens"]) and 20.0 not in r.data["unbound_pct_tokens"]
     off = TEXT.replace("📦50%", "📦40%")
-    r = PARSER.parse(off)
+    r = PARSER.evidence(off)
     assert [float(t["close_percent"]) for t in r.data["targets"]] == [0.0, 0.0, 100.0]
     assert {20.0, 30.0, 40.0} <= set(r.data["unbound_pct_tokens"])
-    ok = PARSER.parse(TEXT)
+    ok = PARSER.evidence(TEXT)
     assert not ({30.0, 20.0, 50.0} & set(ok.data["unbound_pct_tokens"]))
 
 
 def test_the_marker_never_leaks_and_a_package_is_not_a_leverage_or_a_target():
     no_lev = "BTCUSDT SHORT\nEntry: 91500\nSL: 92000\nTP1: 91300 📦30%\nTP2: 91200 📦70%\n"
-    r = PARSER.parse(no_lev)
+    r = PARSER.evidence(no_lev)
     d = r.data
     assert [float(t["close_percent"]) for t in d["targets"]] == [30.0, 70.0] and len(d["targets"]) == 2
     assert not d.get("leverage")
@@ -77,7 +77,7 @@ def test_the_marker_never_leaks_and_a_package_is_not_a_leverage_or_a_target():
 
 def test_ai_reading_of_the_real_message_matches_the_local_one():
     """The production record had conflict close_percent_unbound (AI read 30/20/50, local read 0/0/100 observed)."""
-    local = PARSER.parse(TEXT).data
+    local = PARSER.evidence(TEXT).data
     # the allocation the parser reads is what the model read: the stored reading keeps the same 30/20/50
     assert [float(t["close_percent"]) for t in local["targets"]] == [30.0, 20.0, 50.0]
 

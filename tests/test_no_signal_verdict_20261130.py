@@ -329,7 +329,7 @@ def test_routing_maps_malformed_output_to_non_signal_for_text_and_image():
     async def call(text):
         return reply
 
-    loc = PARSER.parse(NOISE)
+    loc = PARSER.evidence(NOISE)
     d = asyncio.run(hr_.route_text_ai_first(loc, NOISE, call))
     assert (d.outcome, d.stage, d.failure_class) == (hr_.NON_SIGNAL, False, "AI_MALFORMED_OUTPUT")
 

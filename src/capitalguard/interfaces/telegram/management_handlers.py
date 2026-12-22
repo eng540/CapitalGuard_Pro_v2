@@ -33,7 +33,7 @@ from telegram.ext import (
 # --- INFRASTRUCTURE ---
 from capitalguard.infrastructure.db.uow import uow_transaction
 from capitalguard.infrastructure.db.repository import RecommendationRepository
-from capitalguard.infrastructure.core_engine import core_cache
+from capitalguard.infrastructure.price_cache import core_cache
 from capitalguard.interfaces.telegram import role_menu
 from capitalguard.interfaces.telegram.schemas import TypedCallback, ManagementAction
 from capitalguard.interfaces.telegram.session import SessionContext

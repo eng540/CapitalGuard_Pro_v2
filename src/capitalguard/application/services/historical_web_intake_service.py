@@ -16,11 +16,9 @@ from capitalguard.application.services.financial_consistency_service import Fina
 from capitalguard.application.services.historical_forwarding_service import HistoricalForwardingService
 from capitalguard.application.services.historical_web_intake_identity import historical_web_intake_identity
 from capitalguard.application.services.historical_message_foundation_service import HistoricalMessageFoundationService
-from capitalguard.application.services.historical_parser_service import HistoricalParserService
 from capitalguard.application.services.historical_semantic_materialization_service import HistoricalSemanticMaterializationService
 from capitalguard.application.services.historical_signal_service import HistoricalSignalService, HistoricalSignalValidationError
-from capitalguard.application.services.parsing_service import ParsingService
-from capitalguard.infrastructure.db.repository import ParsingRepository
+from capitalguard.application.services.manual_card import manual_card_descriptor
 
 from .channel_audit_public_reader import PublicChannelSnapshot
 from .channel_audit_scope import PUBLIC_PREVIEW_BATCH_STATUS, PUBLIC_PREVIEW_MODE, PUBLIC_PREVIEW_SOURCE
@@ -54,7 +52,6 @@ class HistoricalWebIntakeService:
         self.forwarding_service = HistoricalForwardingService(signal_service=self.signal_service)
         self.message_foundation = HistoricalMessageFoundationService()
         self.semantic_service = HistoricalSemanticMaterializationService()
-        self.parser = HistoricalParserService(ParsingService(ParsingRepository))
 
     @staticmethod
     def _utc(value: datetime | None) -> datetime:
@@ -202,6 +199,16 @@ class HistoricalWebIntakeService:
             "missing_fields": preview.get("missing_fields", []),
             "conflicting_fields": preview.get("conflicting_fields", []),
             "canonical": preview.get("canonical", {}),
+            # Stage 8/9: the Web screen renders the same unified manual
+            # card descriptor as the bot button (one Core contract).
+            "manual_card": manual_card_descriptor(
+                metadata=metadata, canonical=preview.get("canonical", {}),
+                missing_fields=list(preview.get("missing_fields", []) or []),
+                conflicting_fields=list(preview.get("conflicting_fields", []) or []),
+                owner_id=None, receipt_id=receipt.id,
+                source={"published_at": receipt.source_message_timestamp.isoformat()
+                        if receipt.source_message_timestamp else None}),
+            "reader_version": preview.get("reader_version") or "unknown",
             "rejection_reason": receipt.rejection_reason,
             "correction_history": correction_history or [],
             "correction_history_partial": bool(metadata.get("correction_history_partial") or metadata.get("correction_idempotency_keys")
@@ -720,7 +727,8 @@ class HistoricalWebIntakeService:
         if receipt.validation_status in {"DUPLICATE", "REJECTED"}:
             raise HistoricalWebIntakeError("Historical item cannot be corrected")
 
-        allowed = {"asset", "side", "market", "order_type", "entry", "stop_loss", "targets", "leverage"}
+        allowed = {"asset", "side", "market", "order_type", "entry", "entry_high", "entry_terms",
+                   "stop_loss", "stop_close", "targets", "leverage", "timeframe", "plans"}
         unknown = set(fields) - allowed
         if unknown:
             raise HistoricalWebIntakeError("Unsupported historical correction field")
@@ -810,6 +818,9 @@ class HistoricalWebIntakeService:
             "conflicting_fields": [],
             "source_verification": self._source_verification(receipt, metadata),
             "extraction_source": "USER_CORRECTION",
+            "reader_version": "user_corrected",
+            "denominator": "MANUAL_SEPARATE",
+            "official_denominator": False,
             "correction_policy": self.CORRECTION_METHOD,
         }
         extractor_version = "user-correction-v2"

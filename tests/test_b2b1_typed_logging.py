@@ -34,7 +34,7 @@ B2B3_CONVERTED = [
     "application/services/parsing_service.py",
     "application/services/price_service.py",
     "application/strategy/engine.py",
-    "infrastructure/core_engine.py",
+    "infrastructure/price_cache.py",
     "infrastructure/execution/binance_exec.py",
     "infrastructure/market/ws_client.py",
     "infrastructure/notify/telegram.py",
@@ -293,7 +293,7 @@ def test_redis_client_creation_failure_logs_type_only_fallback_kept(caplog):
     import asyncio
     from unittest.mock import patch
 
-    from capitalguard.infrastructure import core_engine
+    from capitalguard.infrastructure import price_cache as core_engine
 
     if not core_engine.REDIS_AVAILABLE:
         pytest.skip("redis package not installed")
@@ -308,7 +308,7 @@ def test_redis_client_creation_failure_logs_type_only_fallback_kept(caplog):
         with patch.object(core_engine.redis, "from_url", side_effect=_boom):
             return cache._get_redis()
 
-    with caplog.at_level(logging.WARNING, logger="capitalguard.infrastructure.core_engine"):
+    with caplog.at_level(logging.WARNING, logger="capitalguard.infrastructure.price_cache"):
         result = asyncio.run(_run())
 
     assert result is None, "fallback behavior changed"

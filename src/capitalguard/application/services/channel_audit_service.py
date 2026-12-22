@@ -276,6 +276,13 @@ def audit_state(items, *, phase=None, scope_complete=False, retry_available=Fals
     return "COMPLETED" if scope_complete else "STALLED"
 
 
+def _reader_version_composition(items):
+    from .reader_version import denominator_composition
+    return denominator_composition(
+        {"reader_version": item.get("reader_version")} if item.get("reader_version")
+        else ({"mode": item.get("reader_mode")} if item.get("reader_mode") else None)
+        for item in items)
+
 def _summarize(items, *, scope_complete, phase=None, retry_available=False):
     sample = summarize_audit_sample((AuditItemState(item["state"]) for item in items), scope_complete=scope_complete)
     sends = [item["ai_read_sends"] for item in items
@@ -318,6 +325,9 @@ def _summarize(items, *, scope_complete, phase=None, retry_available=False):
         "channel_verdict_floor": {"min_completed": MIN_FULL_REPLAYS,
                                   "min_coverage_percent": MIN_REPLAY_COVERAGE_PERCENT},
         "manual_correction_in_collective": False,
+        # Stage 9: denominator composition by historical reader version;
+        # disclosure only, no result or denominator changes by tagging.
+        "reader_version_composition": _reader_version_composition(items),
         "count_layers": count_layers,
         "observed": sample.observed, "denominator": sample.denominator,
         "coverage_denominator": sample.denominator, "calculated": sample.fully_replayed,
@@ -370,7 +380,8 @@ def list_unreleased_public_audits(session):
 
 def _lock_public_audit_capacity(session):
     if not session.scalar(text("SELECT pg_try_advisory_xact_lock(1769402119)")):
-        raise ChannelAuditBusy("CHANNEL_AUDIT_BUSY")
+        # Advisory-lock holder is a short admission transaction.
+        raise ChannelAuditBusy("CHANNEL_AUDIT_BUSY", retry_after_seconds=5)
 
 
 class ChannelAuditReconciliationRefused(ValueError):
@@ -446,12 +457,24 @@ def reserve_public_audit(session, *, actor_id: int, source: PublicChannelSource,
     # The durable phase, not the age of a reservation, owns a slot. A worker
     # may still be inside a market read or a thread after the processing budget.
     # Release only after a terminal phase is persisted; absent proof, fail closed.
-    query, _ = _unreleased_audits(HistoricalImportBatch.requested_by_user_id)
-    active_actors = list(session.scalars(query.limit(MAX_ACTIVE_AUDITS_GLOBAL)))
+    query, _ = _unreleased_audits(HistoricalImportBatch.requested_by_user_id,
+                                  HistoricalImportBatch.created_at)
+    active_rows = list(session.execute(
+        query.order_by(HistoricalImportBatch.created_at).limit(MAX_ACTIVE_AUDITS_GLOBAL)))
+    active_actors = [row[0] for row in active_rows]
+    def _slot_wait(rows):
+        # Proven wait: the declared job budget from the oldest holding
+        # reservation; bounded so the header is always present and sane.
+        if not rows:
+            return 60
+        remaining = int((_utc(rows[0][1]) + _JOB_TIME_BUDGET - now).total_seconds()) + 1
+        return max(60, min(int(_JOB_TIME_BUDGET.total_seconds()), remaining))
     if active_actors.count(actor_id) >= MAX_ACTIVE_AUDITS_PER_ACTOR:
-        raise ChannelAuditBusy("CHANNEL_AUDIT_ACTIVE_LIMIT")
+        raise ChannelAuditBusy("CHANNEL_AUDIT_ACTIVE_LIMIT",
+                               retry_after_seconds=_slot_wait([r for r in active_rows if r[0] == actor_id]))
     if len(active_actors) >= MAX_ACTIVE_AUDITS_GLOBAL:
-        raise ChannelAuditBusy("CHANNEL_AUDIT_CAPACITY_LIMIT")
+        raise ChannelAuditBusy("CHANNEL_AUDIT_CAPACITY_LIMIT",
+                               retry_after_seconds=_slot_wait(active_rows))
     # Declared daily cost ceiling per account (plan 3.3): without it the
     # cooldown alone allowed a fresh 200-post AI read every 10 minutes all
     # day. Counted on reservations actually created, oldest first, so the

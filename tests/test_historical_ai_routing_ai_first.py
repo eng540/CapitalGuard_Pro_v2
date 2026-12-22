@@ -11,7 +11,7 @@ from decimal import Decimal
 import pytest
 
 from capitalguard.application.services import historical_ai_routing as r
-from capitalguard.application.services.historical_parser_service import HistoricalParseResult, HistoricalParserService
+from capitalguard.application.services.historical_parser_service import HistoricalParserService
 from capitalguard.application.services.parsing_service import ParsingService
 from capitalguard.infrastructure.db.repository import ParsingRepository
 
@@ -37,7 +37,7 @@ class Spy:
 
 
 def go(text, ai, deadline=25.0):
-    return asyncio.run(r.route_text_ai_first(PARSER.parse(text), text, ai, deadline_seconds=deadline))
+    return asyncio.run(r.route_text_ai_first(PARSER.evidence(text), text, ai, deadline_seconds=deadline))
 
 
 def test_ai_is_called_even_when_local_parses_completely():
@@ -121,7 +121,7 @@ def test_no_ai_configured_is_a_provider_failure_never_silent():
 
 def test_cancellation_is_never_swallowed():
     async def run():
-        await r.route_text_ai_first(PARSER.parse(SIGNAL), SIGNAL, Spy(exc=asyncio.CancelledError()))
+        await r.route_text_ai_first(PARSER.evidence(SIGNAL), SIGNAL, Spy(exc=asyncio.CancelledError()))
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(run())
 
@@ -206,53 +206,56 @@ def test_consistency_check_raising_is_treated_as_inconsistent_never_crashes():
         def check(self, **kwargs):
             raise ArithmeticError("non-finite slipped through")
 
-    d = asyncio.run(r.route_text_ai_first(PARSER.parse(SIGNAL), SIGNAL, Spy(_reply()), consistency=RaisingConsistency()))
+    d = asyncio.run(r.route_text_ai_first(PARSER.evidence(SIGNAL), SIGNAL, Spy(_reply()), consistency=RaisingConsistency()))
     assert d.outcome == r.PROVIDER_FAILURE and d.stage is False
     assert d.failure_class == "AI_INCONSISTENT_DATA"
 
 
+
+def _marked_targets(text):
+    """Stage 8: share-marker evidence marking only (no local reading)."""
+    from capitalguard.application.services.parsing_service import ParsingService
+    from capitalguard.infrastructure.db.repository import ParsingRepository
+    tokens = PARSER.evidence(text).data["target_tokens"]
+    return ParsingService(ParsingRepository)._parse_targets_list(tokens, mark_observed=True)
+
 # --- parser provenance pins (the parser still records what the source states; routing never re-decides it) ---
 
 def test_parser_emits_pct_observed_marker():
-    parsed = PARSER.parse("BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110 @ 40\nTP2: 120")
-    assert [t.get("pct_observed") for t in parsed.data["targets"]] == [True, False]
+    assert [t.get("pct_observed") for t in _marked_targets("BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110 @ 40\nTP2: 120")] == [True, False]
 
 
 def test_explicit_at_zero_with_bare_second_target_marks_observed():
     # Reviewer B2: "@ 0" was zero-flattened by the price helper and mis-marked unobserved.
     text = "BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110 @ 0\nTP2: 120"
-    parsed = PARSER.parse(text)
-    assert [t.get("pct_observed") for t in parsed.data["targets"]] == [True, False]
+    assert [t.get("pct_observed") for t in _marked_targets(text)] == [True, False]
 
 
 def test_explicit_at_zero_point_zero_is_observed():
-    parsed = PARSER.parse("BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110 @ 0.0\nTP2: 120 @ 100")
-    assert [t.get("pct_observed") for t in parsed.data["targets"]] == [True, True]
+    assert [t.get("pct_observed") for t in _marked_targets("BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110 @ 0.0\nTP2: 120 @ 100")] == [True, True]
 
 
 def test_typed_but_unparseable_marker_is_marked_observed_and_sanitized():
     # "@ abc" cannot be read; it must not silently become a fillable gap (value sanitized to 0.0).
     text = "BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110 @ abc\nTP2: 120 @ 100"
-    parsed = PARSER.parse(text)
-    assert [t.get("pct_observed") for t in parsed.data["targets"]] == [True, True]
-    assert parsed.data["targets"][0]["close_percent"] == 0.0
+    marked = _marked_targets(text)
+    assert [t.get("pct_observed") for t in marked] == [True, True]
+    assert marked[0]["close_percent"] == 0.0
 
 
 def test_percentage_marker_values_unchanged_for_valid_inputs():
     # Live-compatibility pin: values for valid markers are identical to the pre-provenance parser.
-    parsed = PARSER.parse("BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110 @ 30\nTP2: 120 @ 70")
-    assert [t["close_percent"] for t in parsed.data["targets"]] == [30.0, 70.0]
-    parsed2 = PARSER.parse("BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110 @ 150\nTP2: 120 @ 100")
-    assert parsed2.data["targets"][0]["close_percent"] == 0.0  # out-of-range sanitization kept
+    assert [t["close_percent"] for t in _marked_targets("BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110 @ 30\nTP2: 120 @ 70")] == [30.0, 70.0]
+    assert _marked_targets("BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110 @ 150\nTP2: 120 @ 100")[0]["close_percent"] == 0.0
 
 
 def test_bare_percent_tokens_are_recorded_as_unbound():
     text = "BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110 30%\nTP2: 120 70%"
-    assert PARSER.parse(text).data["unbound_pct_tokens"] == [30.0, 70.0]
+    assert PARSER.evidence(text).data["unbound_pct_tokens"] == [30.0, 70.0]
 
 
 def test_at_marker_and_pnl_percentages_are_not_unbound_tokens():
-    p = PARSER.parse
+    p = PARSER.evidence
     assert p("BTCUSDT LONG entry 100 sl 90 tp1 110 @ 30% tp2 120 @ 70%").data["unbound_pct_tokens"] == []
     assert p("BTCUSDT LONG entry 100 sl 90 tp1 110 tp2 120 PNL +5.2%").data["unbound_pct_tokens"] == []
     assert p("BTCUSDT LONG entry 100 sl 90 tp1 110 tp2 120").data["unbound_pct_tokens"] == []

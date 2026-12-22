@@ -107,7 +107,7 @@ class PriceService:
           "price:FUTURES:{symbol}"  أو  "price:SPOT:{symbol}"
         """
         try:
-            from capitalguard.infrastructure.core_engine import core_cache
+            from capitalguard.infrastructure.price_cache import core_cache
 
             market_upper = (market or "Futures").upper()
             # Single-venue read: a venue's price key is only ever served for
@@ -135,7 +135,7 @@ class PriceService:
 
         # L1 — async، قد يفشل في بعض الـ loop contexts
         try:
-            from capitalguard.infrastructure.core_engine import core_cache
+            from capitalguard.infrastructure.price_cache import core_cache
             market_upper = (market or "Futures").upper()
             ws_key = (
                 f"price:SPOT:{symbol}"

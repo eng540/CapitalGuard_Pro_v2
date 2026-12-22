@@ -17,7 +17,6 @@ from decimal import Decimal
 # from models import ParsingAttempt, ParsingTemplate, User
 
 # استيراد المحللات (الآن v5.1)
-from services import regex_parser # (ملاحظة: regex_parser لا يزال يستخدم DB)
 from services import llm_parser
 from services import image_parser
 from services import chart_levels_parser
@@ -25,10 +24,6 @@ from services import chart_levels_parser
 log = logging.getLogger(__name__)
 
 # --- الخدمة الأساسية ---
-
-class _SkipRegex(Exception):
-    """Internal: ai_only mode skips the regex parser."""
-
 
 class ParsingManager:
     """
@@ -66,34 +61,15 @@ class ParsingManager:
         
         required_keys = ['asset', 'side', 'entry', 'stop_loss', 'targets']
 
-        # --- الخطوة 1: المسار السريع (Regex) ---
-        # (ملاحظة: هذا المسار لا يزال يتطلب اتصال DB. إذا تم تعطيل DB، سيفشل هذا بهدوء)
-        try:
-            if self.ai_only:
-                raise _SkipRegex()
-            # ✅ REFACTORED: Regex parser no longer needs a session
-            # We pass 'user_id' instead of 'session'
-            regex_result = regex_parser.parse_with_regex(self.text, self.user_id) 
-            
-            if regex_result and all(k in regex_result for k in required_keys) and regex_result.get('targets'):
-                log.info(f"Regex parser succeeded for user {self.user_id}.")
-                self.parser_path_used = "regex"
-                self.parsed_data = regex_result # (يحتوي على Decimals)
-            elif regex_result:
-                log.warning(f"Regex parser result for user {self.user_id} was incomplete. Falling back to LLM.")
-                self.parsed_data = None
-            else:
-                self.parsed_data = None
-                
-        except _SkipRegex:
-            self.parsed_data = None
-        except Exception as e:
-            log.error("Regex parser failed unexpectedly (%s)", type(e).__name__)
-            self.parsed_data = None
+        # Stage 8 (owner 2026-12-22 19:52): no local interpreter decides a
+        # reading. The regex parser is deleted; every text read is the AI
+        # reader, and a provider failure is declared, never locally filled.
+        self.ai_only = True
+        self.parsed_data = None
 
         # --- الخطوة 2: المسار الذكي (LLM) ---
         if not self.parsed_data:
-            log.info(f"User {self.user_id}: Regex failed, falling back to LLM.")
+            log.info(f"User {self.user_id}: AI reader (ai_only, no local parser).")
             try:
                 reader_context = {}
                 if self.historical_study:

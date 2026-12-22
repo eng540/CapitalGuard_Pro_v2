@@ -30,7 +30,7 @@ def _reply(pcts=(50, 50)):
 
 
 def _record(text, reply, model_info=None):
-    local = PARSER.parse(text)
+    local = PARSER.evidence(text)
     d = asyncio.run(r.route_text_ai_first(local, text, Spy(reply)))
     return d, rec.build_routing_record(d, raw_text=text, local_data=local.data, model_info=model_info)
 
@@ -78,7 +78,7 @@ def test_model_supplied_split_without_source_percentages_is_labelled_default():
 
 
 def test_provider_failure_fallback_is_unresolved_with_failure_class_only():
-    local = PARSER.parse(PLAIN)
+    local = PARSER.evidence(PLAIN)
     d = asyncio.run(r.route_text_ai_first(local, PLAIN, Spy({"status": "error", "error_code": "provider_unavailable"})))
     record = rec.build_routing_record(d, raw_text=PLAIN, local_data=local.data)
     assert record["resolution"] == rec.UNRESOLVED and record["failure_class"] == "AI_PROVIDER_UNAVAILABLE"
@@ -138,7 +138,7 @@ def _manual(outcome, conflicts=(), failure=None):
 
 
 def test_conflicts_alone_make_a_record_unresolved_even_with_a_clean_looking_outcome():
-    local = PARSER.parse(MARK).data
+    local = PARSER.evidence(MARK).data
     record = rec.build_routing_record(_manual(r.AI_PARSED, conflicts=("entry",)), raw_text=MARK, local_data=local)
     assert record["resolution"] == rec.UNRESOLVED
 

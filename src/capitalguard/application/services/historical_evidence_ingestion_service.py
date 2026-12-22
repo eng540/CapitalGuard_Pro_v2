@@ -12,13 +12,10 @@ from capitalguard.infrastructure.db.models import (
     HistoricalMessageRevision,
     HistoricalSignalEvidence,
 )
-from capitalguard.infrastructure.db.repository import ParsingRepository
 
 from .channel_audit_scope import PUBLIC_PREVIEW_BATCH_STATUS, PUBLIC_PREVIEW_POLICY, PUBLIC_PREVIEW_SOURCE
 from .historical_ai_routing_record import has_usable_read
-from .historical_parser_service import HistoricalParserService
 from .historical_signal_service import HistoricalSignalService, HistoricalSignalValidationError
-from .parsing_service import ParsingService
 
 
 class HistoricalEvidenceIngestionError(ValueError):
@@ -28,9 +25,8 @@ class HistoricalEvidenceIngestionError(ValueError):
 class HistoricalEvidenceIngestionService:
     """Moves reviewed forwarding receipts into immutable evidence, never live entities."""
 
-    def __init__(self, signal_service: HistoricalSignalService | None = None, parser: HistoricalParserService | None = None):
+    def __init__(self, signal_service: HistoricalSignalService | None = None):
         self.signal_service = signal_service or HistoricalSignalService()
-        self.parser = parser or HistoricalParserService(ParsingService(ParsingRepository))
 
     def _ensure_replayable_signal(self, session: Session, *, receipt: HistoricalForwardReceipt) -> bool:
         """G5 blocks direct Evidence/Parser → HistoricalSignal materialization.
