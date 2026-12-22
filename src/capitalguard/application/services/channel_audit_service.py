@@ -1104,7 +1104,6 @@ def _missing_public_source(receipt):
 async def execute_public_audit(batch_id, *, sessions=independent_write_session, read_source=read_public_channel,
                                extractor=_read_existing_extractor, provider=None):
     """Run one reserved job outside the request, with checkpoints that survive navigation."""
-    global _AUDIT_PAUSE_UNTIL
     def progress(pages, observed):
         with sessions() as session:
             batch = _audit_batch(session, batch_id)
