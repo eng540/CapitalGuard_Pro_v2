@@ -1072,6 +1072,44 @@ class HistoricalForwardingService:
         return budget
 
     @staticmethod
+    def _reprocess_plan_matches(signal, materialization, fresh_reading) -> bool:
+        """True only when the fresh reading's simulation plan is the plan the
+        pre-existing materialization was simulated on: same side, entry, stop,
+        weighted entry levels and stop-close condition. Anything unprovable
+        is a mismatch, so old events are never inherited by a different plan."""
+        if not isinstance(fresh_reading, dict):
+            return False
+        def _dec(value):
+            try:
+                return Decimal(str(value).replace(",", ""))
+            except Exception:
+                return None
+        if str(fresh_reading.get("side") or "").upper() != str(getattr(signal, "side", "") or "").upper():
+            return False
+        if _dec(fresh_reading.get("entry")) is None or _dec(fresh_reading.get("entry")) != _dec(signal.entry):
+            return False
+        if _dec(fresh_reading.get("stop_loss")) is None or _dec(fresh_reading.get("stop_loss")) != _dec(signal.stop_loss):
+            return False
+        provenance = getattr(materialization, "provenance_json", None) or {}
+        def _levels(rows):
+            out = []
+            for row in rows or []:
+                if not isinstance(row, dict):
+                    return None
+                price, weight = _dec(row.get("price")), _dec(row.get("weight_pct"))
+                if price is None or weight is None:
+                    return None
+                out.append((price, weight))
+            return out
+        fresh_levels = _levels(fresh_reading.get("entry_levels"))
+        stored_levels = _levels(provenance.get("entry_levels"))
+        if fresh_levels is None or stored_levels is None or fresh_levels != stored_levels:
+            return False
+        fresh_close = str(fresh_reading.get("stop_close") or "").strip().lower() or None
+        stored_close = str(provenance.get("stop_close") or "").strip().lower() or None
+        return fresh_close == stored_close
+
+    @staticmethod
     def _attach_measurement(item: dict, signal, events, replay: dict, status: str, start) -> None:
         """Engine-computed measurement for the card; or a static reason code when there is nothing to measure."""
         from decimal import Decimal
@@ -1698,7 +1736,18 @@ class HistoricalForwardingService:
                             [str(n)[:32] for n in (projection.get("conflicting_fields") or [])][:10],
                         )
                         raise HistoricalSignalMaterializationBlocked("AUTO_PROGRESS_BLOCKED:SEMANTIC_REVIEW_REQUIRED")
-                    if draft.status not in {"DRAFT", "REVIEW_REQUIRED"}:
+                    # An ACCEPTED draft is not a blocker: acceptance (system policy or
+                    # documented review) is exactly what materialization requires, and
+                    # a re-forward of a message whose earlier attempt accepted the
+                    # shared revision's draft but never created evidence must still
+                    # progress on the fresh reading (ENA receipt 688: complete
+                    # reading, STAGED for ever behind an unnamed generic reason).
+                    # Only a draft a reviewer closed against progression blocks, by name.
+                    if draft.status == "REJECTED":
+                        raise HistoricalSignalMaterializationBlocked("AUTO_PROGRESS_BLOCKED:DRAFT_REJECTED")
+                    if draft.status in {"SUPERSEDED", "CANCELLED"}:
+                        raise HistoricalSignalMaterializationBlocked("AUTO_PROGRESS_BLOCKED:DRAFT_SUPERSEDED")
+                    if draft.status not in {"DRAFT", "REVIEW_REQUIRED", "ACCEPTED"}:
                         raise HistoricalSignalMaterializationBlocked("AUTO_PROGRESS_BLOCKED:DRAFT_REVIEW_REQUIRED")
                     # A successful semantic projection is the system-policy acceptance
                     # boundary for genuine Telegram forwards. The adjudicator may still
@@ -1726,7 +1775,9 @@ class HistoricalForwardingService:
                     for candidate in candidates:
                         if not st_mode:
                             candidate.review_status = "ACCEPTED"
-                    self._accept_automatic_historical_draft(draft, policy=self.AUTO_PROGRESS_POLICY)
+                    if draft.status != "ACCEPTED":
+                        # Never overwrite an existing acceptance record (human or policy).
+                        self._accept_automatic_historical_draft(draft, policy=self.AUTO_PROGRESS_POLICY)
                     evidence = self.evidence_ingestion_service.ingest_automatic_forward_receipt(
                         session,
                         batch_id=batch.id,
@@ -1736,6 +1787,11 @@ class HistoricalForwardingService:
                     if evidence is None:
                         raise HistoricalSignalMaterializationBlocked("AUTO_PROGRESS_BLOCKED:EVIDENCE_NOT_CREATED")
                     revision.evidence_id = evidence.id
+                    pre_existing_materialization = session.execute(
+                        select(HistoricalSignalMaterialization).where(
+                            HistoricalSignalMaterialization.draft_id == draft.id
+                        )
+                    ).scalar_one_or_none()
                     signal = self.materialization_service.materialize(session, draft_id=draft.id)
                     materialization = session.execute(
                         select(HistoricalSignalMaterialization).where(
@@ -1751,6 +1807,29 @@ class HistoricalForwardingService:
                         "replay_policy": self.AUTO_PROGRESS_POLICY,
                         "source_timestamp": start.isoformat(),
                     })
+                    if pre_existing_materialization is not None:
+                        # Reuse of an earlier materialization must never present
+                        # its defective shares as this reading's result: when the
+                        # fresh reading carries complete observed shares bound to
+                        # the same target prices, measurement is reprocessed from
+                        # it (original row untouched, duplicate outside the
+                        # denominator, lineage declared) — the same plan the
+                        # duplicate-card path applies.
+                        fresh_reading = (receipt.metadata_json or {}).get("decision_reading")
+                        plan = duplicate_reprocess_plan(signal.targets, fresh_reading)
+                        if plan is not None and not self._reprocess_plan_matches(
+                                signal, materialization, fresh_reading):
+                            # Events were simulated on the old entry/stop plan;
+                            # differing fresh weights or stop condition must not
+                            # inherit them as if simulated from the new reading.
+                            plan = None
+                            item["record_reuse"] = "PRE_EXISTING_MATERIALIZATION_PLAN_MISMATCH"
+                        if plan is not None:
+                            item["reprocess_targets"] = plan["targets"]
+                            item["reprocess_entry_levels"] = plan.get("entry_levels")
+                            item["reprocess_lineage"] = plan["lineage"]
+                        elif "record_reuse" not in item:
+                            item["record_reuse"] = "PRE_EXISTING_MATERIALIZATION"
                 progressed += 1
             except (HistoricalSignalMaterializationBlocked, HistoricalEvidenceIngestionError) as exc:
                 item["materialization_status"] = "BLOCKED"
@@ -1818,7 +1897,14 @@ class HistoricalForwardingService:
                             "decision_timestamp": self._utc(signal.decision_timestamp).isoformat(),
                         })
                         replay_statuses.append(result_status)
-                        self._attach_measurement(item, signal, events, replay, result_status, start)
+                        measure_signal = signal
+                        if item.get("reprocess_targets"):
+                            from types import SimpleNamespace as _NS
+                            measure_signal = _NS(entry=signal.entry, stop_loss=signal.stop_loss,
+                                                 side=signal.side, targets=item["reprocess_targets"],
+                                                 market=signal.market,
+                                                 decision_timestamp=signal.decision_timestamp)
+                        self._attach_measurement(item, measure_signal, events, replay, result_status, start)
                         if result_status == "FAILED":
                             # The provider/validation message is one of our own static strings (never a raw upstream body).
                             failure_reason = str(replay.get("failure_reason") or getattr(run, "failure_reason", None) or "")[:200]
