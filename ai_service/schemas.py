@@ -65,7 +65,7 @@ class ParsedDataResponse(BaseModel):
     hold_target: Optional[dict] = None
     stop_close: Optional[str] = None
     # Meaning fields read by the model (additive; consumers validate them against the text, never trust them blindly).
-    message_kind: Optional[str] = None   # SIGNAL | ANALYSIS | UPDATE | CLOSED_REPORT | TEST | SHOWCASE
+    message_kind: Optional[str] = None   # SIGNAL | ANALYSIS | UPDATE | CLOSED_REPORT | TEST | SHOWCASE | TARGET_HIT
     entry_kind: Optional[str] = None     # MARKET | LIMIT | ZONE | LADDER
     event_kind: Optional[str] = None     # INITIAL | LIVE_UPDATE | TARGET_HIT | CLOSED
     values_basis: Optional[str] = None   # STATED (numbers written in the post) | CHART (levels read off a chart the post shows)

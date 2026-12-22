@@ -86,12 +86,13 @@ def _caveat_lines(caveats) -> list[str]:
 def measurement_card(m: Mapping[str, Any], *, header: str | None = None, series_label: str | None = None,
                      data_line: str | None = None, verdict: tuple[str, str] | None = None,
                      caveats: tuple = (), stated_pct: str | None = None, leverage: Any = None,
-                     shares: Sequence[float] | None = None) -> str:
+                     shares: Sequence[float] | None = None, claim_comparison: dict | None = None) -> str:
     """The Telegram renderer of the single Core result card (PR B). All result semantics come from
     the A1-consuming model in result_card_service; this function only formats Arabic text."""
     from capitalguard.application.services.result_card_service import measurement_card_model
     model = measurement_card_model(m, shares=shares, verdict=verdict, stated_pct=stated_pct, caveats=caveats,
-                                   series_label=series_label, data_line=data_line, leverage=leverage, header=header)
+                                   series_label=series_label, data_line=data_line, leverage=leverage, header=header,
+                                   claim_comparison=claim_comparison)
     return render_result_card(model)
 
 
@@ -189,6 +190,18 @@ def render_result_card(model: Mapping[str, Any]) -> str:
         lines.append(f"<b>الادعاء مقابل القياس:</b> {_VERDICT.get(kind, '—')}" + (f" ({escape(tail)})" if tail else ""))
         if model.get("declared_pct") is not None:
             lines.append(f"النتيجة المعلنة في المصدر: <code>{_n(model.get('declared_pct'), '%', True)}</code> · نتيجة المحاكاة (بنسب الإغلاق المذكورة): <code>{_n(model.get('value'), '%', True)}</code> (رقمان منفصلان؛ لا يُدمجان)")
+        _cmp = model.get("claim_comparison") or {}
+        if _cmp:
+            _ev = {"AGREE": "الحدث متوافق", "DIFFER": "الحدث مختلف", "UNVERIFIABLE": "الحدث غير قابل للتحقق"}.get(_cmp.get("event_verdict"), "—")
+            _mag = {"AGREE": "المقدار متوافق ضمن التسامح المعلن", "DIFFER": "المقدار مختلف", "UNVERIFIABLE": "المقدار غير قابل للمقارنة"}.get(_cmp.get("magnitude_verdict"), "—")
+            _ev_tail = _claim_tail(str(_cmp.get("event_reason") or ""))
+            lines.append(f"حكم الحدث: {_ev}" + (f" ({escape(_ev_tail)})" if _ev_tail else "")
+                         + f" · حكم المقدار: {_mag}"
+                         + (f" (الفرق <code>{_n(_cmp.get('difference_pp'), '%', True)}</code>، التسامح ±{_n(_cmp.get('tolerance_pp'), '%')})"
+                            if _cmp.get("difference_pp") is not None else ""))
+            for _c in _cmp.get("contributions") or []:
+                lines.append(f"مساهمة {_c.get('target')}: حصة <code>{_n(_c.get('share_pct'), '%')}</code> عند "
+                             f"<code>{escape(str(_c.get('exit_price')))}</code> = <code>{_n(_c.get('contribution_pct'), '%', True)}</code>")
     lines.extend(_caveat_lines(model.get("caveats") or ()))
     if model.get("ambiguous"):
         lines.append("⚠️ شمعة واحدة لمست الوقف وهدفًا: ترتيب الحدث داخلها غير قابل للتحقق")

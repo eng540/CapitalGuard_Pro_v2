@@ -247,7 +247,7 @@ def _hydrate(raw: Any, *, retain_missing_stop: bool = False) -> Optional[dict[st
     close_tf = normalize_stop_close(raw.get("stop_close"))
     if close_tf:
         out["stop_close"] = close_tf  # verified against the post text by the gate; never used unverified
-    for _k, _allowed in (("message_kind", {"SIGNAL", "ANALYSIS", "UPDATE", "CLOSED_REPORT", "TEST", "SHOWCASE"}),
+    for _k, _allowed in (("message_kind", {"SIGNAL", "ANALYSIS", "UPDATE", "CLOSED_REPORT", "TEST", "SHOWCASE", "TARGET_HIT"}),
                          ("entry_kind", {"MARKET", "LIMIT", "ZONE", "LADDER"}),
                          ("event_kind", {"INITIAL", "LIVE_UPDATE", "TARGET_HIT", "CLOSED"})):
         _v = str(raw.get(_k) or "").strip().upper()
@@ -517,7 +517,7 @@ async def route_text_ai_first(
     _chart_basis = hydrated.get("values_basis") == "CHART"
     _has_plan = bool(hydrated.get("entry") is not None or hydrated.get("stop_loss") is not None
                      or hydrated.get("targets"))
-    _kind_conflict = _kind in {"UPDATE", "CLOSED_REPORT"} and _has_plan
+    _kind_conflict = _kind in {"UPDATE", "CLOSED_REPORT", "TARGET_HIT"} and _has_plan
     if _kind in {"ANALYSIS", "TEST", "SHOWCASE"} and not (_kind == "ANALYSIS" and _chart_basis):
         # Never staged, whatever numbers it contains (existing contract).
         # With no independent plan it is proven out of scope, excluded named;
@@ -527,6 +527,16 @@ async def route_text_ai_first(
                                    "AI_NON_TRADE_" + _kind)
         return RoutingDecision(NON_SIGNAL, False, "UNPARSED", "ai_service",
                                {"message_kind": _kind, "excluded_reason": "MESSAGE_KIND_" + _kind + "_NO_PLAN"},
+                               "AI_NON_TRADE_" + _kind)
+    if _kind in {"UPDATE", "CLOSED_REPORT", "TARGET_HIT"} and not _has_plan:
+        # An update / closed report / target-hit claim with no plan is an
+        # event about an earlier trade, never a new recommendation: not
+        # staged, excluded by name (outside the denominator). Beside a plan
+        # it stays a named kind/plan conflict for review below.
+        return RoutingDecision(NON_SIGNAL, False, "UNPARSED", "ai_service",
+                               {"message_kind": _kind,
+                                "claim_kind": hydrated.get("claim_kind") or ("TARGET_HIT" if _kind == "TARGET_HIT" else None),
+                                "excluded_reason": "MESSAGE_KIND_" + _kind + "_NO_PLAN"},
                                "AI_NON_TRADE_" + _kind)
     # Single record: the model's reading, as is. Nothing from the local reading is merged, compared or flagged;
     # only the facts of a closing post (exit price, reported result) are carried over.

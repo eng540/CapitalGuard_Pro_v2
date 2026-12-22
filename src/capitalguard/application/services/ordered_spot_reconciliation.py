@@ -116,6 +116,7 @@ def plan_ordered_spot(alert, trigger, terms, remaining, *, start, end, provider)
     day = start.date()
     work = dict(trigger, processed_events=set(trigger['processed_events']))
     last = None
+    _prev_price = None
     has_prior_print = False
     first_evaluation = True
     receipts = []
@@ -135,9 +136,12 @@ def plan_ordered_spot(alert, trigger, terms, remaining, *, start, end, provider)
                 continue
             if not has_prior_print:
                 raise OrderedSpotUnavailable('ORDERED_SPOT_ORIGIN_NOT_BRACKETED')
+            if last is not None and trade.sequence > 1:
+                work['reference_price'] = _prev_price
             decisions = tuple(alert.recommendation_window_effects(
                 work, trade.price, trade.price, trade.price, first_eval=first_evaluation,
             ))
+            _prev_price = trade.price
             if trade.observed_at == start:
                 if decisions:
                     raise OrderedSpotUnavailable('ORDERED_SPOT_ELIGIBILITY_TIE')

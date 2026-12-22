@@ -87,7 +87,7 @@ async def readiness_check():
 
 # --- ✅ NEW (v3.1): Helper function to serialize Decimals ---
 _VALUES_BASIS = frozenset({"STATED", "CHART"})
-_MESSAGE_KINDS = frozenset({"SIGNAL", "ANALYSIS", "UPDATE", "CLOSED_REPORT", "TEST", "SHOWCASE"})
+_MESSAGE_KINDS = frozenset({"SIGNAL", "ANALYSIS", "UPDATE", "CLOSED_REPORT", "TEST", "SHOWCASE", "TARGET_HIT"})
 _ENTRY_KINDS = frozenset({"MARKET", "LIMIT", "ZONE", "LADDER"})
 _EVENT_KINDS = frozenset({"INITIAL", "LIVE_UPDATE", "TARGET_HIT", "CLOSED"})
 

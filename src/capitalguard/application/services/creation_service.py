@@ -446,23 +446,36 @@ class CreationService:
         except Exception as _exc: _log_swallowed(logger, "creation_service:254", _exc, level=logging.WARNING)
 
     async def _require_valid_stop_entry(self, order_type: Any, side: str, asset: str, market: str, entry: Decimal) -> None:
-        """H2 (owner approved): a STOP_MARKET entry must still be ahead of the current price (LONG: entry above it,
-        SHORT: entry below it), otherwise it would trigger at once. Without a current price it cannot be verified, so
-        it is rejected (fail closed). LIMIT and MARKET are not checked."""
-        if order_type != OrderTypeEnum.STOP_MARKET:
+        """Entry-side guard (H2 + plan stage 5): a STOP_MARKET entry must still
+        be ahead of the current price, and a LIMIT entry must wait on the
+        limit side (LONG at/below market, SHORT at/above) — a wrong-side
+        LIMIT would otherwise activate without price ever touching it.
+        STOP_MARKET without a current price is rejected (fail closed, as
+        before); LIMIT without a verifiable price may be created only
+        because the monitoring contract holds it until an actual touch."""
+        if order_type not in (OrderTypeEnum.STOP_MARKET, OrderTypeEnum.LIMIT):
             return
-        live = await self.price_service.get_cached_price(asset, market, True, allow_coingecko=False)
         try:
+            live = await self.price_service.get_cached_price(asset, market, True, allow_coingecko=False)
             live_d = _to_decimal(live) if live else None
         except Exception:
             live_d = None
         if not live_d or live_d <= 0:
-            raise RecommendationValidationError("تعذر التحقق من السعر")
-        wrong = entry <= live_d if str(side).upper() == "LONG" else entry >= live_d
-        if wrong:
+            if order_type == OrderTypeEnum.STOP_MARKET:
+                raise RecommendationValidationError("تعذر التحقق من السعر")
+            return
+        from capitalguard.application.services.activation_contract import entry_side_valid
+        if entry_side_valid(side, order_type, entry, live_d):
+            return
+        if order_type == OrderTypeEnum.STOP_MARKET:
             raise RecommendationValidationError(
                 "سعر الدخول لأمر STOP_MARKET في الجهة الخاطئة من السعر الحالي، وسيُفعَّل فوراً. استخدم MARKET."
             )
+        raise RecommendationValidationError(
+            "سعر الدخول لأمر LIMIT في الجهة الخاطئة من السعر الحالي "
+            f"({live_d}): شراء LONG ينتظر عند السعر أو دونه، وبيع SHORT عند السعر أو فوقه. "
+            "استخدم STOP_MARKET للاختراق أو MARKET للدخول الفوري."
+        )
 
     async def preview_recommendation_async(self, user_id: str, db_session: Session, **kwargs) -> Dict[str, Any]:
         """Read-only Core preview contract for an analyst recommendation."""
