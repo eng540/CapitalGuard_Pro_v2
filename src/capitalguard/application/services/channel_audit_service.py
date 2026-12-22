@@ -21,6 +21,8 @@ from capitalguard.infrastructure.db.uow import independent_write_session
 
 from .channel_audit_public_reader import PublicChannelSnapshot, read_public_channel
 from .channel_audit_scope import (
+    AUDIT_COOLDOWN_MINUTES, AUDIT_DAY_WINDOW_HOURS, MAX_ACTIVE_AUDITS_GLOBAL,
+    MAX_ACTIVE_AUDITS_PER_ACTOR, MAX_AUDITS_PER_ACTOR_PER_DAY, MAX_READER_SENDS_PER_POST,
     AuditItemState, MIN_FULL_REPLAYS, MIN_REPLAY_COVERAGE_PERCENT,
     PUBLIC_PREVIEW_POLICY, PUBLIC_PREVIEW_SOURCE, RELATIVE_SIMULATION_WINDOW_MINUTES,
     SIMULATION_WINDOW_HOURS,
@@ -45,7 +47,7 @@ from .historical_web_intake_service import HistoricalWebIntakeService
 _LOG = logging.getLogger(__name__)
 _WINDOW = timedelta(hours=SIMULATION_WINDOW_HOURS)
 _RELATIVE_WINDOW = timedelta(minutes=RELATIVE_SIMULATION_WINDOW_MINUTES)
-_COOLDOWN = timedelta(minutes=10)
+_COOLDOWN = timedelta(minutes=AUDIT_COOLDOWN_MINUTES)
 _JOB_TIME_BUDGET = timedelta(minutes=20)
 # Bounded reader parallelism for one audit job (see historical_ai_shadow
 # AUDIT_CONCURRENCY): 161 eligible posts at a slow ~10s each need ~9
@@ -88,7 +90,7 @@ async def _guard_attempt():
         raise _AuditQuotaPause
     attempts = _AUDIT_ATTEMPTS.get()
     if attempts is not None:
-        if attempts.get("sends", 0) >= 3:
+        if attempts.get("sends", 0) >= MAX_READER_SENDS_PER_POST:
             raise _AuditAttemptsExhausted
         attempts["sends"] = attempts.get("sends", 0) + 1
 _AUDIT_GATES: dict = {}
@@ -107,7 +109,17 @@ _PUBLIC_HISTORY_PAGE_SIZE = 20
 
 
 class ChannelAuditBusy(ValueError):
-    pass
+    """Declared rate/cost refusal: ``reason`` names the limit that was hit
+    and ``retry_after_seconds`` the wait when one is proven, so no audit is
+    ever refused silently or with a generic busy."""
+
+    def __init__(self, reason="CHANNEL_AUDIT_BUSY", retry_after_seconds=None):
+        if reason not in ("CHANNEL_AUDIT_ACTIVE_LIMIT", "CHANNEL_AUDIT_CAPACITY_LIMIT",
+                          "CHANNEL_AUDIT_COOLDOWN", "CHANNEL_AUDIT_DAILY_LIMIT"):
+            reason = "CHANNEL_AUDIT_BUSY"
+        super().__init__(reason)
+        self.reason = reason
+        self.retry_after_seconds = retry_after_seconds
 
 
 class ChannelAuditNotFound(ValueError):
@@ -296,15 +308,30 @@ def reserve_public_audit(session, *, actor_id: int, source: PublicChannelSource,
     # may still be inside a market read or a thread after the processing budget.
     # Release only after a terminal phase is persisted; absent proof, fail closed.
     query, _ = _unreleased_audits(HistoricalImportBatch.requested_by_user_id)
-    active_actors = list(session.scalars(query.limit(2)))
-    if len(active_actors) >= 2 or actor_id in active_actors:
-        raise ChannelAuditBusy("CHANNEL_AUDIT_BUSY")
-    recent = session.scalar(select(HistoricalImportBatch.id).where(
+    active_actors = list(session.scalars(query.limit(MAX_ACTIVE_AUDITS_GLOBAL)))
+    if active_actors.count(actor_id) >= MAX_ACTIVE_AUDITS_PER_ACTOR:
+        raise ChannelAuditBusy("CHANNEL_AUDIT_ACTIVE_LIMIT")
+    if len(active_actors) >= MAX_ACTIVE_AUDITS_GLOBAL:
+        raise ChannelAuditBusy("CHANNEL_AUDIT_CAPACITY_LIMIT")
+    # Declared daily cost ceiling per account (plan 3.3): without it the
+    # cooldown alone allowed a fresh 200-post AI read every 10 minutes all
+    # day. Counted on reservations actually created, oldest first, so the
+    # refusal can name when the oldest one leaves the window.
+    day_starts = list(session.scalars(select(HistoricalImportBatch.created_at).where(
+        HistoricalImportBatch.source_kind == PUBLIC_PREVIEW_SOURCE,
+        HistoricalImportBatch.requested_by_user_id == actor_id,
+        HistoricalImportBatch.created_at > now - timedelta(hours=AUDIT_DAY_WINDOW_HOURS),
+    ).order_by(HistoricalImportBatch.created_at)))
+    if len(day_starts) >= MAX_AUDITS_PER_ACTOR_PER_DAY:
+        retry = int((_utc(day_starts[0]) + timedelta(hours=AUDIT_DAY_WINDOW_HOURS) - now).total_seconds()) + 1
+        raise ChannelAuditBusy("CHANNEL_AUDIT_DAILY_LIMIT", retry_after_seconds=max(1, retry))
+    recent = session.scalar(select(HistoricalImportBatch.created_at).where(
         HistoricalImportBatch.source_kind == PUBLIC_PREVIEW_SOURCE,
         HistoricalImportBatch.requested_by_user_id == actor_id, HistoricalImportBatch.created_at > now - _COOLDOWN,
-    ).limit(1))
+    ).order_by(HistoricalImportBatch.created_at.desc()).limit(1))
     if recent is not None:
-        raise ChannelAuditBusy("CHANNEL_AUDIT_BUSY")
+        retry = int((_utc(recent) + _COOLDOWN - now).total_seconds()) + 1
+        raise ChannelAuditBusy("CHANNEL_AUDIT_COOLDOWN", retry_after_seconds=max(1, retry))
     return HistoricalSignalService().create_import_batch(
         session, source_kind=PUBLIC_PREVIEW_SOURCE, manifest=[], requested_by_user_id=actor_id,
         metadata={"channel_audit": {
@@ -363,6 +390,27 @@ def list_owned_public_audits(session, *, actor_id: int, before_id: int | None = 
             "next_before_id": page[-1].id if len(batches) > len(page) else None}
 
 
+def _ai_cost(items, meta):
+    """Measured AI-reading cost of this audit, never an estimate.
+
+    ``posts_sent_to_reader``/``reader_sends`` count the sends the attempt
+    guard actually allowed, stamped per post at settlement. Receipts from
+    before that stamp carry no measurement: unknown stays null, never a
+    fabricated zero. The denominator is the same report denominator.
+    """
+    sends = [item["ai_read_sends"] for item in items
+             if isinstance(item.get("ai_read_sends"), int) and not isinstance(item.get("ai_read_sends"), bool)]
+    if len(sends) != len(items):
+        # Partial stamp (legacy or interrupted receipt): a subset count
+        # presented as the measured cost would understate it.
+        return None
+    report = _public_sample_report(items, meta)
+    return {"posts_sent_to_reader": sum(1 for value in sends if value > 0),
+            "reader_sends": sum(sends), "measured_posts": len(sends),
+            "denominator": report["denominator"], "observed": report["observed"],
+            "max_reader_sends_per_post": MAX_READER_SENDS_PER_POST}
+
+
 def public_audit_status(session, *, actor_id: int, audit_id: int | None = None):
     query = _owned_public_audits(actor_id)
     if audit_id is not None:
@@ -396,6 +444,7 @@ def public_audit_status(session, *, actor_id: int, audit_id: int | None = None):
             "window_hours": SIMULATION_WINDOW_HOURS,
             "relative_window_minutes": RELATIVE_SIMULATION_WINDOW_MINUTES, "min_sample": MIN_FULL_REPLAYS, "min_coverage_percent": MIN_REPLAY_COVERAGE_PERCENT,
             "report": _public_sample_report(items, meta),
+            "ai_cost": _ai_cost(items, meta),
             "price_sources": list({(entry["name"], entry["status"], entry["as_of"]): entry
                                    for item in items if (entry := item.get("price_source"))}.values()),
             "items": [{**item, "reason": "REPLAY_MEASURED"} if item["state"] == "FULL_REPLAY" else item for item in items]}
@@ -1055,7 +1104,6 @@ def _missing_public_source(receipt):
 async def execute_public_audit(batch_id, *, sessions=independent_write_session, read_source=read_public_channel,
                                extractor=_read_existing_extractor, provider=None):
     """Run one reserved job outside the request, with checkpoints that survive navigation."""
-    global _AUDIT_PAUSE_UNTIL
     def progress(pages, observed):
         with sessions() as session:
             batch = _audit_batch(session, batch_id)
@@ -1129,7 +1177,7 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
         probe_lock = _AUDIT_PROBE_LOCK
         state = {"block": None, "disabled": False, "workers": _AUDIT_READER_WORKERS}
 
-        async def settle(receipt_id, row, record, detail):
+        async def settle(receipt_id, row, record, detail, ai_read_sends=None):
             def write():
                 _AUDIT_DEADLINE.set(deadline)
                 with sessions() as session:
@@ -1162,6 +1210,8 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                         item["audit_detail"] = _missing_public_source(receipt)
                     elif row and detail:
                         item["audit_detail"] = detail
+                    if ai_read_sends is not None:
+                        item["ai_read_sends"] = ai_read_sends
                     item.setdefault("published_at", _iso(receipt.source_message_timestamp))
                     link = _meta(batch).get("link")
                     if link and receipt.source_message_id is not None:
@@ -1200,10 +1250,11 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                     return
                 try:
                     if already:
-                        await settle(receipt_id, already, None, None)
+                        await settle(receipt_id, already, None, None, ai_read_sends=0)
                         continue
                     if _now() >= deadline:
-                        await settle(receipt_id, (AuditItemState.NON_AUDITABLE, "AUDIT_TIME_BUDGET"), None, None)
+                        await settle(receipt_id, (AuditItemState.NON_AUDITABLE, "AUDIT_TIME_BUDGET"), None, None,
+                                     ai_read_sends=attempt_budget.get("sends", 0))
                         continue
                     while _AUDIT_PAUSE_UNTIL is not None and _now() < _AUDIT_PAUSE_UNTIL:
                         # Retry-After is the provider's quota boundary, not
@@ -1217,18 +1268,21 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                         if _now() >= deadline:
                             break
                     if _now() >= deadline:
-                        await settle(receipt_id, (AuditItemState.NON_AUDITABLE, "AUDIT_TIME_BUDGET"), None, None)
+                        await settle(receipt_id, (AuditItemState.NON_AUDITABLE, "AUDIT_TIME_BUDGET"), None, None,
+                                     ai_read_sends=attempt_budget.get("sends", 0))
                         continue
                     if state["block"]:
                         # A disabled single-truth reader never supplies a
                         # record; keep the source-only percent path it
                         # previously reached, without calling it again.
                         if state["disabled"] and _percent_candidate_from_text(raw_text) is not None:
-                            await settle(receipt_id, None, None, None)
+                            await settle(receipt_id, None, None, None,
+                                         ai_read_sends=attempt_budget.get("sends", 0))
                         else:
                             detail = ("READ_SKIPPED_REQUEST_LIMIT" if state["block"] == "EXTRACTION_RATE_LIMITED"
                                       else "READ_SKIPPED_UNAVAILABLE")
-                            await settle(receipt_id, (AuditItemState.NON_AUDITABLE, state["block"]), None, detail)
+                            await settle(receipt_id, (AuditItemState.NON_AUDITABLE, state["block"]), None, detail,
+                                         ai_read_sends=attempt_budget.get("sends", 0))
                         continue
                     probe_held = False
                     probe_generation = _AUDIT_PROBE_GENERATION
@@ -1254,11 +1308,13 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                         try:
                             decision, record = await extractor(raw_text, actor_id)
                         except _AuditBudgetExceeded:
-                            await settle(receipt_id, (AuditItemState.NON_AUDITABLE, "AUDIT_TIME_BUDGET"), None, None)
+                            await settle(receipt_id, (AuditItemState.NON_AUDITABLE, "AUDIT_TIME_BUDGET"), None, None,
+                                         ai_read_sends=attempt_budget.get("sends", 0))
                             continue
                         except _AuditAttemptsExhausted:
                             await settle(receipt_id, (AuditItemState.NON_AUDITABLE, "EXTRACTION_UNAVAILABLE"),
-                                         None, "READER_ATTEMPTS_EXHAUSTED")
+                                         None, "READER_ATTEMPTS_EXHAUSTED",
+                                         ai_read_sends=attempt_budget.get("sends", 0))
                             continue
                         except _AuditQuotaPause:
                             queue.put_nowait((receipt_id, raw_text, already, attempts, attempt_budget))
@@ -1329,7 +1385,7 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                         # reader return never starts a late simulation.
                         row = AuditItemState.NON_AUDITABLE, "AUDIT_TIME_BUDGET"
                         record = None
-                    await settle(receipt_id, row, record, detail)
+                    await settle(receipt_id, row, record, detail, ai_read_sends=attempt_budget.get("sends", 0))
                 finally:
                     queue.task_done()
 

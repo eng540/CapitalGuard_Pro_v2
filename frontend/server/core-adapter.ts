@@ -93,7 +93,7 @@ export type CoreHistoricalBinanceReplayInput = { actorTelegramId: number; signal
 export type CoreHistoricalBinanceReplayConfirmation = { ok: true; signal_id: number; event_count: number; replayed: boolean; commercial_enabled: false };
 export type CoreHistoricalBatchBinanceReplayInput = { actorTelegramId: number; batchId: number; idempotencyKey: string };
 export type CoreHistoricalBatchBinanceReplayConfirmation = { ok: true; batch_id: number; signal_ids: number[]; event_count: number; window: string; replayed: boolean; commercial_enabled: false };
-export type CoreCommandError = Error & { code?: string; status?: number; detailMessage?: string };
+export type CoreCommandError = Error & { code?: string; status?: number; detailMessage?: string; retryAfterSeconds?: number };
 
 // Owner-restriction refusals from Core carry a declared Arabic reason
 // (detail.message). Every Web path that can hit one -- start, status,
@@ -271,6 +271,8 @@ export async function coreReadOnlyFetch(path: string, init: RequestInit = {}, fe
       error.code = errorCode;
       error.status = response.status;
       error.detailMessage = detailMessage;
+      const retryAfter = Number(response.headers.get("Retry-After"));
+      if (Number.isFinite(retryAfter) && retryAfter > 0) error.retryAfterSeconds = Math.ceil(retryAfter);
       throw error;
     }
     return await response.json() as unknown; // Keep the deadline active through the body read.

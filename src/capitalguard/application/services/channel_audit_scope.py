@@ -39,6 +39,28 @@ MIN_REPLAY_COVERAGE_PERCENT = 80
 # surface may announce that row as a 24-hour replay.
 SIMULATION_WINDOW_HOURS = 24
 RELATIVE_SIMULATION_WINDOW_MINUTES = 1000
+# Declared cost/abuse/rate limits for the open audit (plan 3.3), single
+# reference for Core enforcement and the generated Web mirror that announces
+# them before a run starts. Refusal names the limit hit; nothing is blocked
+# silently and the owner-panel restriction stays a separate declared reason.
+AUDIT_COOLDOWN_MINUTES = 10
+MAX_ACTIVE_AUDITS_PER_ACTOR = 1
+MAX_ACTIVE_AUDITS_GLOBAL = 2
+MAX_AUDITS_PER_ACTOR_PER_DAY = 6
+AUDIT_DAY_WINDOW_HOURS = 24
+# Upper bound of AI-reader sends for one post, retries included (enforced by
+# the attempt guard in channel_audit_service); announced with the cost line.
+MAX_READER_SENDS_PER_POST = 3
+
+
+def current_rate_limits() -> dict:
+    return {"cooldown_minutes": AUDIT_COOLDOWN_MINUTES,
+            "max_active_per_actor": MAX_ACTIVE_AUDITS_PER_ACTOR,
+            "max_active_global": MAX_ACTIVE_AUDITS_GLOBAL,
+            "max_per_actor_per_day": MAX_AUDITS_PER_ACTOR_PER_DAY,
+            "day_window_hours": AUDIT_DAY_WINDOW_HOURS,
+            "max_reader_sends_per_post": MAX_READER_SENDS_PER_POST}
+
 
 def current_scope_limits() -> dict:
     """Limits a new audit run is created and read under, for its receipt."""

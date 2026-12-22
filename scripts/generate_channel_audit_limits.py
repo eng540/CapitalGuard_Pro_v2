@@ -22,13 +22,22 @@ def generate(check: bool) -> None:
         "maxPages": scope["MAX_PUBLIC_PAGES"],
         "readBudgetSeconds": scope["PUBLIC_READ_BUDGET_SECONDS"],
     }
+    rate = {
+        "cooldownMinutes": scope["AUDIT_COOLDOWN_MINUTES"],
+        "maxActivePerActor": scope["MAX_ACTIVE_AUDITS_PER_ACTOR"],
+        "maxActiveGlobal": scope["MAX_ACTIVE_AUDITS_GLOBAL"],
+        "maxPerActorPerDay": scope["MAX_AUDITS_PER_ACTOR_PER_DAY"],
+        "dayWindowHours": scope["AUDIT_DAY_WINDOW_HOURS"],
+        "maxReaderSendsPerPost": scope["MAX_READER_SENDS_PER_POST"],
+    }
     windows = {
         "windowHours": scope["SIMULATION_WINDOW_HOURS"],
         "relativeWindowMinutes": scope["RELATIVE_SIMULATION_WINDOW_MINUTES"],
     }
     output = ("// Generated from channel_audit_scope.py; do not edit by hand.\n"
               f"export const channelAuditScopeLimits = {json.dumps(limits, indent=2)} as const;\n"
-              f"export const channelAuditSimulationWindows = {json.dumps(windows, indent=2)} as const;\n")
+              f"export const channelAuditSimulationWindows = {json.dumps(windows, indent=2)} as const;\n"
+              f"export const channelAuditRateLimits = {json.dumps(rate, indent=2)} as const;\n")
     if check:
         if not DEST.exists() or DEST.read_text(encoding="utf-8") != output:
             raise SystemExit("Channel audit limits mirror is out of sync; "

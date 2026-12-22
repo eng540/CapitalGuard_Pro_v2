@@ -72,6 +72,12 @@ const publicAudit = z.object({
   relative_window_minutes: id.optional(), min_sample: id,
   min_coverage_percent: count.max(100), report, price_sources: z.array(priceSource),
   items: z.array(auditItem).optional(),
+  // Measured AI-reading cost from Core; null on receipts that predate the
+  // per-post send stamp (unknown, never a fabricated zero).
+  ai_cost: z.object({
+    posts_sent_to_reader: count, reader_sends: count, measured_posts: count,
+    denominator: count, observed: count, max_reader_sends_per_post: id,
+  }).nullable().optional(),
 }).refine(a => a.report.sample_outcomes === null || (a.scope_complete && a.phase === "FINISHED" && a.report.pending === 0 &&
   a.report.fully_replayed >= a.min_sample && a.report.fully_replayed * 100 >= a.min_coverage_percent * a.report.denominator));
 const historyCursor = id.max(2_147_483_647);
@@ -125,7 +131,18 @@ export function makeChannelAuditRouter(actorFromSession: (openId: string) => num
           const code = (error as { code?: string } | null)?.code;
           const restricted = ownerRestrictionMessage(error);
           if (restricted) throw new TRPCError({ code: "FORBIDDEN", message: restricted });
-          if (code === "CHANNEL_AUDIT_BUSY") throw new TRPCError({ code: "TOO_MANY_REQUESTS", message: "هناك تدقيق جارٍ أو بدأ تدقيق مؤخراً. تحقق من آخر نتيجة قبل المحاولة مجدداً." });
+          const rateRefusals: Record<string, string> = {
+            CHANNEL_AUDIT_ACTIVE_LIMIT: "لديك تدقيق جارٍ الآن، والحد المعلن تدقيق واحد جارٍ لكل حساب. انتظر اكتماله قبل بدء آخر؛ لم يُبدأ تدقيق جديد ولم تُستهلك قراءة ذكاء.",
+            CHANNEL_AUDIT_CAPACITY_LIMIT: "بلغت التدقيقات الجارية حدّها المعلن الآن (تدقيقان معاً لكل الحسابات). حاول بعد اكتمال أحدها؛ لم يُبدأ تدقيق جديد ولم تُستهلك قراءة ذكاء.",
+            CHANNEL_AUDIT_COOLDOWN: "بدأت تدقيقاً قبل أقل من 10 دقائق، وهي مهلة الانتظار المعلنة بين بدايتين. حاول بعد انقضائها؛ لم يُبدأ تدقيق جديد ولم تُستهلك قراءة ذكاء.",
+            CHANNEL_AUDIT_DAILY_LIMIT: "بلغت حدّك اليومي المعلن: 6 تدقيقات لكل حساب خلال 24 ساعة. حاول بعد خروج أقدم تدقيق من النافذة؛ لم يُبدأ تدقيق جديد ولم تُستهلك قراءة ذكاء.",
+            CHANNEL_AUDIT_BUSY: "هناك تدقيق جارٍ أو بدأ تدقيق مؤخراً. تحقق من آخر نتيجة قبل المحاولة مجدداً.",
+          };
+          if (code && rateRefusals[code]) {
+            const wait = (error as { retryAfterSeconds?: number } | null)?.retryAfterSeconds;
+            const waitText = wait ? ` الانتظار المثبت قبل محاولة جديدة: نحو ${wait >= 3600 ? `${Math.ceil(wait / 3600)} ساعة` : `${Math.ceil(wait / 60)} دقيقة`}.` : "";
+            throw new TRPCError({ code: "TOO_MANY_REQUESTS", message: rateRefusals[code] + waitText });
+          }
           if (code === "CHANNEL_AUDIT_SCOPE_NOT_CONFIRMED") throw new TRPCError({ code: "BAD_REQUEST", message: "تغيّر نطاق عينة التدقيق عمّا عُرض عليك. حدّث الصفحة وأكّد النطاق المعروض قبل البدء." });
           if (code === "CHANNEL_AUDIT_PUBLIC_LINK_REQUIRED") throw new TRPCError({ code: "BAD_REQUEST", message: "ألصق رابط صفحة قناة عامة على Telegram، وليس رابط منشور أو دعوة." });
           throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "تعذر تأكيد بدء التدقيق. تحقق من آخر نتيجة محفوظة قبل الإرسال مجدداً." });
