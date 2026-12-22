@@ -30,13 +30,30 @@ def _load(name):
 
 
 def _oracle(minutes, post, side, entry, stop, targets):
-    """Independent scan: first minute (after the post) whose range touches each level."""
+    """Independent scan: first minute (after the post) whose range touches each level.
+
+    Entry-candle target order (#1064, waffarM decision 2026-12-22): a target touched
+    in the entry candle counts there only when the fill is proven at that candle's
+    open (it opens exactly at the entry, or already beyond it against the reference
+    price, i.e. a gap fill). An intra-candle TOUCH fill has no proven order against
+    a same-candle target, so the target scan starts at the next candle. The stop
+    scan is unchanged and still starts at the entry candle. For r24_long the entry
+    candle 15:43 also touches TP1, so TP1 is proven at its next touch, 15:48.
+    (IMMEDIATE fills are disabled in entry_zones; enabling them revisits this oracle.)
+    """
     long = side == "LONG"
     ms = [m for m in minutes if m.open_time >= post.replace(second=0) + timedelta(minutes=1)]
     ei = next(i for i, m in enumerate(ms) if m.low <= entry <= m.high)
     out = {"ACTIVATED": ms[ei].open_time}
+    reference = ms[0].open
+    entry_candle = ms[ei]
+    if long:
+        crossed_open = entry_candle.open < entry if entry < reference else entry_candle.open > entry
+    else:
+        crossed_open = entry_candle.open > entry if entry > reference else entry_candle.open < entry
+    target_start = ei if (crossed_open or entry_candle.open == entry) else ei + 1
     for i, tp in enumerate(targets, 1):
-        j = next((k for k in range(ei, len(ms)) if (ms[k].high >= tp if long else ms[k].low <= tp)), None)
+        j = next((k for k in range(target_start, len(ms)) if (ms[k].high >= tp if long else ms[k].low <= tp)), None)
         out[f"TP{i}"] = ms[j].open_time if j is not None else None
     j = next((k for k in range(ei, len(ms)) if (ms[k].low <= stop if long else ms[k].high >= stop)), None)
     out["SL"] = ms[j].open_time if j is not None else None

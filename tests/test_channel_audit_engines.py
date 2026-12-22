@@ -720,6 +720,25 @@ def test_numbered_claim_requires_verified_fill_before_recorded_target(activation
     assert 'claim_target_hit_at' not in claim
 
 
+@pytest.mark.parametrize("claim_text, target_index", [("TP1 hit", 1), ("target reached", None)],
+                         ids=["numbered", "unnumbered"])
+def test_equal_fill_and_target_timestamps_leave_claim_unresolved(claim_text, target_index):
+    # Preserved #1064 claim semantics: when the saved replay really does carry equal
+    # fill/target timestamps, touch order inside that candle is unproven, so neither
+    # claim form is supported and no hit time is presented as proven.
+    hit_at = AT + timedelta(minutes=1)
+    original = {'state': 'FULL_REPLAY', 'reason': 'CLOSED_TARGETS',
+                'replay_activated_at': hit_at.isoformat(),
+                'replay_target_hits': [{'index': 1, 'at': hit_at.isoformat()}]}
+    claim = {'classification': 'SUCCESS_CLAIM', 'claimed_target_index': target_index,
+             'claim_vs_replay': 'ORIGINAL_NOT_VERIFIED'}
+    audit._apply_saved_claim_comparison(claim, original, text=claim_text,
+                                       claim_at=AT + timedelta(hours=2))
+    assert claim['claim_vs_replay'] == 'ORIGINAL_NOT_VERIFIED'
+    assert claim['claim_unresolved_reason'] == 'ORIGINAL_REPLAY_INTRACANDLE_ORDER_NOT_PROVEN'
+    assert 'claim_target_hit_at' not in claim
+
+
 @pytest.mark.parametrize('raw', [
     'إذا\nتم تحقيق ربح بنسبة 100% سننتظر',
     'لم\nيتم تحقيق ربح بنسبة 100%',
@@ -756,7 +775,14 @@ async def test_public_profit_note_does_not_exclude_a_complete_new_recommendation
 @pytest.mark.asyncio
 @pytest.mark.parametrize("claim_text, target_index", [("TP1 hit", 1), ("target reached", None)],
                          ids=["numbered", "unnumbered"])
-async def test_same_minute_touch_is_unresolved_after_saved_read(isolated, claim_text, target_index):
+async def test_entry_candle_target_touch_counts_from_next_candle_after_saved_read(isolated, claim_text, target_index):
+    # Contract updated for #1064 (waffarM decision 2026-12-22): a TOUCH fill has no
+    # proven order against a target touched in the same candle, so that touch is not
+    # counted there; the target counts from the first later candle that touches it.
+    # Here the entry candle (12:01) also touches TP1, and 12:02 touches it again, so
+    # TP1 is recorded at 12:02 -- strictly after the fill, which proves the order and
+    # therefore supports the claim. The genuinely unresolved equal-timestamp claim
+    # semantics stay covered by test_equal_fill_and_target_timestamps_leave_claim_unresolved.
     class TouchProvider:
         def fetch(self, **_kwargs):
             bars = [MarketCandle("BTCUSDT", "Spot", AT + timedelta(minutes=i), Decimal("105"),
@@ -780,14 +806,15 @@ async def test_same_minute_touch_is_unresolved_after_saved_read(isolated, claim_
         result = audit.public_audit_status(session, actor_id=1, audit_id=key)
         events = {event.event_type: event for event in session.scalars(select(HistoricalSignalEvent))}
         assert events["ACTIVATED"].event_data["fill_kind"] == "TOUCH"
-        assert events["ACTIVATED"].event_timestamp == events["TP1"].event_timestamp
+        assert events["ACTIVATED"].event_timestamp.replace(tzinfo=timezone.utc) == AT + timedelta(minutes=1)
+        assert events["TP1"].event_timestamp.replace(tzinfo=timezone.utc) == AT + timedelta(minutes=2)
         assert all(events[k].replay_status == "VERIFIED" for k in ("ACTIVATED", "TP1"))
     claim = next(item for item in result["items"] if item["message_id"] == "2")
     assert claim.get("claimed_target_index") == target_index
     assert claim["linked_message_id"] == "1"
-    assert claim["claim_vs_replay"] == "ORIGINAL_NOT_VERIFIED"
-    assert claim["claim_unresolved_reason"] == "ORIGINAL_REPLAY_INTRACANDLE_ORDER_NOT_PROVEN"
-    assert "claim_target_hit_at" not in claim
+    assert claim["claim_vs_replay"] == "ORIGINAL_REPLAY_TP1_HIT"
+    assert "claim_unresolved_reason" not in claim
+    assert datetime.fromisoformat(claim["claim_target_hit_at"]) == AT + timedelta(minutes=2)
     assert result["report"]["coverage"] == {"numerator": 1, "denominator": 1}
 
 
