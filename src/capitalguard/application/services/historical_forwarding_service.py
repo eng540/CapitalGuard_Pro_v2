@@ -537,7 +537,12 @@ class HistoricalForwardingService:
                 assumed = run_reading.get("market") or None
             replay_payload["assumed_market"] = assumed
             replay_payload["market_fallback"] = bool(result.get("market_fallback"))
-            measured: dict[str, Any] = {}
+            _dup_market_source = ((getattr(materialization, "provenance_json", None) or {})
+                                  .get("market_source"))
+            measured: dict[str, Any] = ({"market_source": _dup_market_source}
+                                        if _dup_market_source else {})
+            if _dup_market_source:
+                replay_payload["market_source"] = _dup_market_source
             _plan = duplicate_reprocess_plan(signal.targets, fresh_reading)
             _signal_for_measure = signal
             if _plan is not None:
@@ -1675,6 +1680,7 @@ class HistoricalForwardingService:
                     "measurement": replay.get("measurement"),
                     "replay_run_id": replay.get("run_id"),
                     "duplicate": True,
+                    "market_source": replay.get("market_source"),
                     "reprocess_lineage": resolution.get("reprocess_lineage") or replay.get("reprocess_lineage"),
                     "previous_receipt_id": resolution.get("previous_receipt_id"),
                     "canonical_message_id": resolution.get("canonical_message_id"),

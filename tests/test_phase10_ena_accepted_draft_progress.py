@@ -211,6 +211,14 @@ def test_ena_accepted_draft_without_evidence_materializes_fresh_reading(db_sessi
     assert item["market_source"] == "INFERRED_FROM_LEVERAGE"
     contract = item["measurement"]["result_contract"]
     assert contract["market_basis"] == "INFERRED_FROM_LEVERAGE"
+    # Re-forward after registration (duplicate path) keeps the same basis.
+    resolution = HistoricalForwardingService()._duplicate_resolution(
+        db_session, source_chat_id=catalog.telegram_channel_id, source_message_id=6839,
+        requesting_user_id=77, fresh_reading=_reading(True))
+    assert resolution is not None
+    dup_contract = resolution["replay"]["measurement"]["result_contract"]
+    assert dup_contract["market_basis"] == "INFERRED_FROM_LEVERAGE"
+    assert resolution["replay"]["market_source"] == "INFERRED_FROM_LEVERAGE"
 
 
 def test_plan_mismatch_never_inherits_old_events(db_session):
