@@ -388,8 +388,11 @@ def _mark_stated_splits(hydrated: dict[str, Any], text: str) -> dict[str, Any]:
         if not stated and len(need) == 1:
             # Owner batch 63130801: "25% each" / "25% لكل هدف" prints the share once for every target. The model
             # reports the equal set; code only verifies the post prints that value with an each-phrase.
+            # Numeric comparison (reviewer 15342): "25.0% each" is the same share as 25.
             (only,) = need
-            stated = bool(re.search(rf"(?<![\w.]){re.escape(('%g' % only))}\s*%\s*(?:each|per\s+target|لكل\s+هدف|لكل)", str(text or ""), re.IGNORECASE))
+            stated = any(float(m.group(1)) == only for m in re.finditer(
+                r"(?<![\w.])([0-9]+(?:\.[0-9]+)?)\s*%\s*(?:each|per\s+target|لكل\s+هدف|لكل)",
+                str(text or ""), re.IGNORECASE))
     if stated and _carries_price_move_percents(hydrated, targets, vals, str(text or "")):
         # Reviewer blocker 15338: printed percents summing to 100 are not by
         # themselves close shares. A carried value equal (within print
@@ -416,7 +419,15 @@ def _carries_price_move_percents(hydrated, targets, vals, text: str) -> bool:
     if not (math.isfinite(entry) and entry > 0):
         return False
     tokens = [(m.group(1), float(m.group(1))) for m in _PCT_IN_TEXT.finditer(text)]
-    for target, value in zip(targets, vals):
+    # Explicit share markers, compared numerically (reviewer 15342: 📦10.0%
+    # is the same share as 10; a %g text match dropped it). A 📦 marker
+    # binds only on the same line as its own target (price token or TP
+    # index on that line); an each-phrase binds the equal share to all.
+    lines = [ln for ln in text.splitlines() if ln.strip()] or [text]
+    each_values = [float(m.group(1)) for m in re.finditer(
+        r"(?<![\w.])([0-9]+(?:\.[0-9]+)?)\s*%\s*(?:each|per\s+target|لكل\s+هدف|لكل)",
+        text, re.IGNORECASE)]
+    for index, (target, value) in enumerate(zip(targets, vals), 1):
         if not (value > 0):
             continue
         try:
@@ -430,10 +441,18 @@ def _carries_price_move_percents(hydrated, targets, vals, text: str) -> bool:
                         for tok, num in tokens if num == value), default=0)
         if abs(value - move) > max(0.05, 0.5 * 10 ** -decimals):
             continue
-        marked = bool(
-            re.search(rf"📦\s*{re.escape('%g' % value)}\s*%", text)
-            or re.search(rf"(?<![\w.]){re.escape('%g' % value)}\s*%\s*(?:each|per\s+target|لكل\s+هدف|لكل)",
-                         text, re.IGNORECASE))
+        marked = value in each_values
+        if not marked:
+            for line in lines:
+                if not any(float(m.group(1)) == value for m in re.finditer(
+                        r"📦\s*([0-9]+(?:\.[0-9]+)?)\s*%", line)):
+                    continue
+                numbers = [float(n.replace(",", "")) for n in
+                           re.findall(r"(?<![\w.])[0-9][0-9,]*(?:\.[0-9]+)?", line)]
+                tp_index = re.search(r"(?:TP|target|الهدف)\s*([1-9][0-9]?)", line, re.IGNORECASE)
+                if price in numbers or (tp_index and int(tp_index.group(1)) == index):
+                    marked = True
+                    break
         if not marked:
             return True
     return False

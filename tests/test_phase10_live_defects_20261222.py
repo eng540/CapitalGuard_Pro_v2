@@ -427,3 +427,29 @@ def test_prompt_and_reask_distinguish_move_from_close_share():
     assert "price move from entry" in seen[1]
     assert "never return it as close_percent" in seen[1]
     assert "leave a share" in seen[1] and "unknown (null)" in seen[1]
+
+
+def test_box_marked_decimal_shares_equal_to_move_stay_complete():
+    # Reviewer blocker 15342: 📦10.0% is the same written share as 10; the
+    # marker binds numerically to its own target line, so shares that equal
+    # the price move stay stated/COMPLETE (unmarked moves stay UNKNOWN,
+    # covered above).
+    from capitalguard.application.services import historical_ai_routing as r
+    text = ("#BTCUSDT LONG\nEntry: 100\nStop: 90\n"
+            "TP1: 110 📦10.0%\nTP2: 130 📦30.0%\nTP3: 160 📦60.0%")
+
+    async def call(t):
+        return {"status": "success", "data": {
+            "asset": "BTCUSDT", "side": "LONG", "entry": 100,
+            "stop_loss": 90, "market": "FUTURES",
+            "targets": [{"price": p, "close_percent": c} for p, c in
+                        ((110, 10), (130, 30), (160, 60))]}}
+
+    decision, _unread = asyncio.run(
+        r.route_text_ai_first_verified(r.NO_LOCAL, text, call))
+    assert [t["pct_observed"] for t in decision.data["targets"]] == [True] * 3
+    review = source_review({"final_reading": decision.data}, text)
+    shares = review["data_contract"]["shares"]
+    assert shares["status"] == "COMPLETE"
+    assert shares["money_blocked"] is False
+    assert [t["share_pct"] for t in shares["targets"]] == ["10", "30", "60"]
