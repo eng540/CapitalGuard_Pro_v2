@@ -44,11 +44,16 @@ def test_weighted_second_leg_resolves_and_is_carried_not_flattened():
         {"price": "1.943", "weight_pct": "50"}, {"price": "2.01", "weight_pct": "50"}]
 
 
-def test_unweighted_second_leg_still_blocks_with_a_specific_reason():
+def test_unweighted_second_leg_path_runs_return_unresolved():
+    # Stage-1 owner decision: no stated weights -> path + activations run,
+    # aggregate return unresolved; never first-leg-only, never equal weights.
     text = TEXT.replace(" (50%)", "")
     d, unread, rec = _rec(text)
-    assert ("MULTI_ENTRY", "entry") in adapter.blockers(rec, text)
-    assert adapter.adapt(rec, text, "5") is None          # not even provisional
+    assert ("MULTI_ENTRY", "entry") not in adapter.blockers(rec, text)
+    adapted = adapter.adapt(rec, text, "5")
+    assert adapted is not None and adapted["provisional"] is True
+    assert adapted["reading"]["entry_levels"] == [
+        {"price": "1.943", "weight_pct": None}, {"price": "2.01", "weight_pct": None}]
 
 
 def test_a_stray_unread_number_off_the_entry_lines_stays_provisional():

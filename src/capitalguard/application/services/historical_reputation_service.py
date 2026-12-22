@@ -54,38 +54,34 @@ class HistoricalReputationService:
     """Read-only summary; it never writes to live AnalystStats."""
 
     @staticmethod
-    def _pnl_percent(signal: HistoricalSignal, events: list[HistoricalSignalEvent]) -> Decimal:
-        entry = Decimal(str(signal.entry)) if signal.entry is not None else None
-        # A gap fill happens at the candle open, not at the planned entry: the real fill price is the ACTIVATED event's.
-        fill = next((Decimal(str(e.price)) for e in sorted(events, key=lambda item: item.event_timestamp) if e.event_type == "ACTIVATED" and e.price is not None), None)
-        if fill is not None and fill > 0:
-            entry = fill
-        if entry is None or entry <= 0:
-            return Decimal("0")
-        side = str(signal.side or "").upper()
-        targets = signal.targets if isinstance(signal.targets, list) else []
-        pnl = Decimal("0")
-        closed_percent = Decimal("0")
-        for event in sorted(events, key=lambda item: item.event_timestamp):
-            if event.event_type.startswith("TP") and event.price is not None:
-                index = int(event.event_type[2:]) - 1
-                close_percent = Decimal("0")
-                if 0 <= index < len(targets) and isinstance(targets[index], dict):
-                    close_percent = Decimal(str(targets[index].get("close_percent") or 0))
-                if close_percent <= 0 and index == len(targets) - 1:
-                    close_percent = Decimal("100") - closed_percent
-                move = (Decimal(str(event.price)) - entry) / entry
-                if side == "SHORT":
-                    move = -move
-                pnl += move * close_percent
-                closed_percent += close_percent
-            elif event.event_type == "SL" and event.price is not None:
-                remaining = max(Decimal("0"), Decimal("100") - closed_percent)
-                move = (Decimal(str(event.price)) - entry) / entry
-                if side == "SHORT":
-                    move = -move
-                pnl += move * remaining
-        return (pnl).quantize(Decimal("0.0001"))
+    def _pnl_percent(signal: HistoricalSignal, events: list[HistoricalSignalEvent]):
+        """Official pnl via the one Core measurement; None when shares are
+        unknown/incomplete/conflicting (never a last-target remainder invented
+        here). Callers exclude None from sums and denominators."""
+        from capitalguard.application.services.replay_measurement import Levels, measure
+        if signal.entry is None or signal.stop_loss is None or not signal.side:
+            return None
+        targets = [t for t in (signal.targets or []) if isinstance(t, dict) and t.get("price") is not None]
+        if not targets:
+            return None
+        def _share(t):
+            if t.get("close_percent") is None or t.get("pct_assumed") is True:
+                return None
+            try:
+                return Decimal(str(t["close_percent"])) / 100
+            except Exception:
+                return Decimal("NaN")
+        shares = [_share(t) for t in targets]
+        result = measure(
+            Levels(str(signal.side), Decimal(str(signal.entry)), Decimal(str(signal.stop_loss)),
+                   tuple(Decimal(str(t["price"])) for t in targets),
+                   tuple(shares) if any(v is not None for v in shares) else None,
+                   shares_conflicting=any(t.get("share_source") == "CONFLICTING" for t in targets)),
+            [{"type": e.event_type, "timestamp": e.event_timestamp, "price": e.price} for e in events])
+        contract = result.get("result_contract") or {}
+        if contract.get("denominator") != 1 or result.get("pnl_pct") is None:
+            return None
+        return Decimal(str(result["pnl_pct"])).quantize(Decimal("0.0001"))
 
     @classmethod
     def summarize(
@@ -145,14 +141,18 @@ class HistoricalReputationService:
             if "SL" in event_types:
                 losing += 1
                 terminal_count += 1
-                pnl_sum += cls._pnl_percent(signal, events)
+                _pnl = cls._pnl_percent(signal, events)
+                if _pnl is not None:
+                    pnl_sum += _pnl
                 continue
             target_count = len(signal.targets) if isinstance(signal.targets, list) else 0
             hit_target_count = len({event.event_type for event in events if event.event_type.startswith("TP")})
             if target_count and hit_target_count >= target_count:
                 winning += 1
                 terminal_count += 1
-                pnl_sum += cls._pnl_percent(signal, events)
+                _pnl = cls._pnl_percent(signal, events)
+                if _pnl is not None:
+                    pnl_sum += _pnl
         win_rate = (Decimal(winning) / Decimal(terminal_count) * Decimal("100")) if terminal_count else Decimal("0")
         # Divergence measurement (ق-10/ق-11): count signals whose evidence metadata carries a
         # descriptive source difference. Counts only; never enters win/loss/PnL above.

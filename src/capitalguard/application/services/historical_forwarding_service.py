@@ -1024,12 +1024,16 @@ class HistoricalForwardingService:
             # never collapsed into SHARES_UNKNOWN (reviewer hold). Only a missing split is unknown.
             # A malformed share becomes NaN (the engine refuses it as SHARES_INVALID) instead of
             # raising here and omitting the result entirely: zero, missing and malformed stay distinct.
-            def _share(t: dict) -> Decimal:
+            def _share(t: dict):
+                if t.get("close_percent") is None or t.get("pct_assumed") is True:
+                    return None  # unknown (or legacy assumed): never zero, never official
                 try:
                     return Decimal(str(t.get("close_percent"))) / 100
                 except Exception:  # noqa: BLE001 - malformed share -> NaN -> SHARES_INVALID downstream
                     return Decimal("NaN")
-            pcts = [_share(t) for t in targets] if targets and all(t.get("close_percent") is not None for t in targets) else None
+            _shares = [_share(t) for t in targets]
+            pcts = _shares if targets and any(v is not None for v in _shares) else None
+            shares_conflicting = any(t.get("share_source") == "CONFLICTING" for t in targets)
             if events and signal.entry is not None and signal.stop_loss is not None and signal.side and levels:
                 # PR A: carry the actual source/series provenance into the contract: the signal's own
                 # stated market (WRITTEN), else the series the replay actually used (ASSUMED, with a
@@ -1043,7 +1047,7 @@ class HistoricalForwardingService:
                     _m, _mb = None, None
                 item["measurement"] = measure(
                     Levels(str(signal.side), Decimal(str(signal.entry)), Decimal(str(signal.stop_loss)), tuple(levels), tuple(pcts) if pcts else None,
-                           market=_m, market_basis=_mb),
+                           market=_m, market_basis=_mb, shares_conflicting=shares_conflicting),
                     events, replay.get("measurement_candles"), window_start=start)
                 if replay.get("market_fallback") and isinstance(item["measurement"].get("result_contract"), dict):
                     item["measurement"]["result_contract"]["notes"].append("SERIES_FALLBACK_SPOT")

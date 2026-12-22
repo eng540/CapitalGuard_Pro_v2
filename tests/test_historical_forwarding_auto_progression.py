@@ -762,10 +762,10 @@ def test_c_batch_summary_through_the_real_finalizer_counts_a_duplicate_once(db_s
     canonical = summarize_batch(db_session, batch.id, items=first["items"])
     cb = canonical["inputs"]["breakdown"]
     assert cb["closed_targets"] == 1
-    # this signal states no close shares: the canonical measurement is SHARES_INVALID, named as
-    # a not-measurable exclusion - never silently counted, never turned into a measured result
-    assert canonical["outcome"]["not_measurable"] == {"SHARES_INVALID": 1}
-    assert canonical["outcome"]["measurable"]["count"] == 0
+    # Single target with no stated share: the whole position closes there, so it
+    # measures legitimately (unknown is null now, never a stored zero).
+    assert canonical["outcome"]["not_measurable"] == {}
+    assert canonical["outcome"]["measurable"]["count"] == 1
     assert canonical["inputs"]["received"] == 1 and canonical["inputs"]["reconciled"] is True
 
     # The real card render over the real finalizer's contract: the duplicate batch's ledger

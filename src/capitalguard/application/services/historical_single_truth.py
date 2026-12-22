@@ -86,7 +86,7 @@ def _data(reading: S.Reading) -> dict[str, Any]:
     first = reading.entries[0]["price"] if reading.entries else None
     # A target without a price keeps its position with price None; dropping
     # it would renumber TP3 into TP2.
-    targets = [{"price": t["price"], "close_percent": float(t["pct"]) if t.get("pct") is not None else 0.0} for t in reading.targets]
+    targets = [{"price": t["price"], "close_percent": float(t["pct"]) if t.get("pct") is not None else None} for t in reading.targets]
     data: dict[str, Any] = {"asset": reading.asset, "side": reading.side, "entry": first, "stop_loss": reading.stop_loss, "targets": targets,
                             "side_source": reading.side_source, "reading_source": "single_truth"}
     if reading.market:
@@ -275,7 +275,8 @@ def single_truth_record(session: Any, receipt_id: Any, receipt_model: Any, *, co
         if isinstance(rec, dict) and rec.get("mode") == RECORD_MODE:
             return rec
         from capitalguard.application.services.historical_ai_first_adapter import authoritative_receipt, authoritative_record
-        if isinstance(rec, dict) and authoritative_receipt(receipt) and rec.get("mode") in {"AI_FIRST", "SHADOW", "LOCAL_FALLBACK"}:
+        # LOCAL_FALLBACK frozen 2026-12-22 19:52: never a reading decision.
+        if isinstance(rec, dict) and authoritative_receipt(receipt) and rec.get("mode") in {"AI_FIRST", "SHADOW"}:
             return authoritative_record(rec, getattr(receipt, "raw_text", None) or "")
         if not (isinstance(rec, dict) and rec.get("mode") in ("AI_FIRST", "SHADOW")):
             # Names only: says why no AI reading was available for this receipt.

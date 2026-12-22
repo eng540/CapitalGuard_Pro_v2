@@ -1628,27 +1628,10 @@ async def direct_historical_forward_handler(
                     live_rec["entry_legs"] = sorted(entry_leg_numbers(live_rec, forwarded_input.raw_text))
                     live_rec["needs_review"] = True
         diagnostic.read("text", decision.outcome, decision.failure_class)
-        if (decision.outcome == PROVIDER_FAILURE and not decision.stage and not decision.data
-                and decision.failure_class in PROVIDER_FAILURE_CLASSES | {"SINGLE_TRUTH_PENDING", "SINGLE_TRUTH_NOT_CONFIGURED",
-                                                                          "SINGLE_TRUTH_READER_DISABLED"}
-                and isinstance(details.get("origin"), MessageOriginChannel)
-                and details.get("source_chat_id") is not None and details.get("source_message_id") is not None
-                and not (forwarded_input.metadata or {}).get("media")):
-            # The only local extraction path here: no AI reading exists. A partial or contrary AI reading is not replaced.
-            try:
-                fallback = HistoricalParserService(ParsingService(ParsingRepository)).parse(forwarded_input.raw_text)
-            except Exception as exc:
-                log.warning("Historical local fallback unavailable error_type=%s", type(exc).__name__)
-            else:
-                if fallback.parse_status == "PARSED":
-                    from capitalguard.application.services.historical_ai_routing_record import raw_text_sha256
-                    from capitalguard.application.services.historical_ai_first_adapter import stated_market
-                    fallback_data = {**fallback.data, "market": stated_market(forwarded_input.raw_text)}
-                    reading = _json_safe_reading(fallback_data)
-                    provider_failure = decision.failure_class
-                    decision = RoutingDecision("LOCAL_FALLBACK", True, "PARSED", fallback.parser_path, fallback_data)
-                    live_rec = {"mode": "LOCAL_FALLBACK", "final_reading": reading,
-                                "raw_text_sha256": raw_text_sha256(forwarded_input.raw_text), "failure_class": provider_failure}
+        # Owner approval 2026-12-22 19:52 Aden: local interpreters are frozen as reading decision-makers.
+        # AI alone interprets/reads/analyzes; on AI failure the post waits (deferral below) or a human
+        # corrects with documentation — never a local fallback reading. This supersedes the declared
+        # local fallback. Deletion of the local code follows in the AI stage after non-dependence proof.
         if live_rec and not decision.stage and decision.failure_class == "SINGLE_TRUTH_REVIEW":
             # A suspect NOT_SIGNAL is a review notice, not a new recommendation. Nothing is staged, even with empty values.
             mark_retry_done(db_session)
