@@ -137,7 +137,14 @@ def _partial_reason_line(replay: dict) -> str:
             "MATERIALIZATION_BLOCKED:PROVENANCE_INCOMPLETE": "لا محاكاة بعد: إثبات مصدر هذه الرسالة غير مكتمل؛ الاستخراج محفوظ.",
             "PREVIOUS_RECEIPT_NOT_MATERIALIZED": "لا محاكاة بعد: السجل السابق لهذه الرسالة لم يتحول إلى توصية قابلة للمحاكاة؛ الاستخراج محفوظ.",
         }.get(_reason)
-        return _named or "لا محاكاة بعد: تعذّر تأكيد مطابقة القيم المقروءة للنص؛ الاستخراج محفوظ ويحتاج مراجعة."
+        if _named:
+            return _named
+        if _reason.startswith("MATERIALIZATION_BLOCKED:CORRECTION_INCONSISTENT:"):
+            _detail = _reason.split(":", 2)[2].strip()
+            return f"لا محاكاة بعد: قيم التصحيح الموثق غير متسقة: {_detail} الاستخراج محفوظ ويحتاج مراجعة."
+        if _reason.startswith("MATERIALIZATION_BLOCKED:CANDIDATE_CONFLICT"):
+            return "لا محاكاة بعد: قيم متعارضة في القراءة؛ الاستخراج محفوظ ويحتاج مراجعة."
+        return "لا محاكاة بعد: تعذّر تأكيد مطابقة القيم المقروءة للنص؛ الاستخراج محفوظ ويحتاج مراجعة."
     reason = str(replay.get("failure_reason") or "")
     termination = str(replay.get("termination_reason") or "")
     if "no evidence" in reason:

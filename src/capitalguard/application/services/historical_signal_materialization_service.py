@@ -253,6 +253,16 @@ class HistoricalSignalMaterializationService:
                               "index": i}
                              for i, level in enumerate(levels, 1)]
             stated_market = r.get("market")
+            if not stated_market:
+                # The single-truth projection already resolved the market
+                # deterministically (leverage without a stated market means
+                # Futures); materialization must not drop that resolution and
+                # then block as "market unspecified" (ENA receipt 689).
+                _resolution = (st_projection or {}).get("market_resolution") or {}
+                _canonical_market = ((st_projection or {}).get("canonical") or {}).get("market")
+                if _canonical_market and str(_resolution.get("source") or "").upper() in {
+                        "EXPLICIT", "INFERRED_FROM_LEVERAGE", "USER_CONFIRMED"}:
+                    stated_market = str(_canonical_market).strip().upper()
             stop_close = r.get("stop_close")
             entry_levels = r.get("entry_levels") if isinstance(r.get("entry_levels"), list) and len(r.get("entry_levels")) >= 2 else None
             if entry_levels is None:
