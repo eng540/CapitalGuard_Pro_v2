@@ -331,21 +331,42 @@ class HistoricalSignalMaterializationService:
             # A market conflict / not-carried statement still blocks by name:
             # leverage never overrides a declared-market contradiction.
             _corr_market = str(_fields.get("market") or "").strip().upper()
-            if (_corr_market in {"FUTURES", "SPOT"}
-                    and str(stated_market or "").strip().upper() not in {"FUTURES", "SPOT"}):
+            # A documented correction belongs to its actor (Web intake binds
+            # actor_user_id to the batch owner). The shared canonical draft
+            # can be materialized from another account's fresh receipt of the
+            # same message; that account never confirmed this market, so it
+            # must not be attributed to them as USER_CONFIRMED without a
+            # documented shared authority. Only the correction actor's own
+            # effective receipt carries the confirmation; otherwise the
+            # reading's leverage alone may infer Futures.
+            from capitalguard.infrastructure.db.models import HistoricalForwardReceipt as _EffReceipt
+            _eff_receipt = (session.get(_EffReceipt, effective_receipt_id)
+                            if effective_receipt_id is not None else None)
+            _corr_actor = _override.get("actor_user_id")
+            if _corr_actor is None and draft.draft_kind == CORRECTION_KIND:
+                _corr_actor = draft.reviewed_by_user_id
+            _own_correction = (
+                _corr_actor is not None and _eff_receipt is not None
+                and str(_corr_actor) == str(_eff_receipt.forwarding_user_id))
+            _corr_leverage = _fields.get("leverage") if _own_correction else None
+            if (_own_correction and _corr_market in {"FUTURES", "SPOT"}
+                    and (str(stated_market or "").strip().upper() not in {"FUTURES", "SPOT"}
+                         or market_source == "INFERRED_FROM_LEVERAGE")):
+                # The actor's own documented market outranks a leverage
+                # inference (never an explicit written market).
                 stated_market, market_source = _corr_market, "USER_CONFIRMED"
             elif str(stated_market or "").strip().upper() not in {"FUTURES", "SPOT"}:
                 _resolution_source = str(
                     ((st_projection or {}).get("market_resolution") or {}).get("source") or "").upper()
                 if _resolution_source not in {"CONFLICT", "NOT_CARRIED"}:
                     from capitalguard.interfaces.telegram.leverage_text import valid_leverage
-                    if valid_leverage(_fields.get("leverage") or reading_leverage) is not None:
+                    if valid_leverage(_corr_leverage or reading_leverage) is not None:
                         stated_market, market_source = "FUTURES", "INFERRED_FROM_LEVERAGE"
             _preview = {
                 "asset": values.get("ASSET"), "side": values.get("DIRECTION"),
                 "market": stated_market, "entry": values.get("ENTRY"),
                 "entry_high": entry_high, "stop_loss": values.get("STOP_LOSS"),
-                "leverage": _fields.get("leverage") or reading_leverage,
+                "leverage": _corr_leverage or reading_leverage,
                 "targets": [{"price": t.get("price"),
                              "close_percent": t.get("close_percent", t.get("percentage"))}
                             for t in target_values],
@@ -388,6 +409,14 @@ class HistoricalSignalMaterializationService:
                     "draft_id": draft.id,
                     "candidate_ids": candidate_ids,
                     "revision_id": revision.id,
+                    # The receipt whose reading this materialization was
+                    # actually built from. The shared revision keeps pointing
+                    # at its original receipt (origin link unchanged); a
+                    # fresh re-forward of the same canonical message records
+                    # its own receipt here so run-reading retrieval returns
+                    # the fresh reading, never the stale original one.
+                    **({"effective_receipt_id": int(effective_receipt_id)}
+                       if effective_receipt_id is not None else {}),
                     "canonical_message_id": revision.message_id,
                     "evidence_id": revision.evidence_id,
                     "source_timestamp": source_timestamp.isoformat() if source_timestamp is not None else None,
