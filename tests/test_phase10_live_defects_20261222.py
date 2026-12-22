@@ -1,0 +1,281 @@
+"""Phase-10 live acceptance defects (owner plan approved 2026-12-22).
+
+Sample prices are the real forwarded sample's own prices (Premium Club /
+Crypto - BTC- ADNAN, Dec 2025/2026 posts), never invented far prices.
+"""
+import asyncio
+from decimal import Decimal
+
+from capitalguard.application.services.historical_structured_review import (
+    _target_share_evidence, source_review,
+)
+from capitalguard.application.services.replay_measurement import (
+    Levels, claim_comparison, claim_from_stated, measure,
+)
+
+PREMIUM_BTC_LONG = (
+    "Btc Long \n\nLev - 10-20x (As per your Risk Management)\n\n"
+    "💠 Entry 1 -\u00a0 46.8k CMP (50%) \n\n💠 Entry 2 -\u00a0 45.4k (50%) \n\n"
+    "🎯 Targets\u00a0 - 48.2k - 49.8k - 52k - 55k (25% Each)\n\n"
+    "⛔️ Stoploss - H1 close below $43.6k\n\n@CryptoSignals"
+)
+XRP = (
+    "🔴 #XRPUSDT • SHORT\n🏁 TRADE CLOSED\nResult: +6.03%\nExit: 1.900\n"
+    "🚪 Entry: 2.175\n🛑 Stop : 2.260 (Risk: -3.91%)\n🎯 **TARGETS**\n"
+    "✅ TP1: ~~2.150~~ (20%)\n✅ TP2: ~~2.100~~ (30%)\n"
+    "✅ TP3: ~~2.050~~ (30%)\n✅ TP4: ~~1.900~~ (20%)"
+)
+DOGE = (
+    "🔴 #DOGEUSDT • SHORT\nResult: +6.23%\n🚪 Entry: 0.14820\n🛑 Stop : 0.15500 (Risk: -4.59%)\n"
+    "🎯 **TARGETS**\n✅ TP1: ~~0.14700~~ (20%)\n✅ TP2: ~~0.14500~~ (20%)\n"
+    "✅ TP3: ~~0.14200~~ (20%)\n✅ TP4: ~~0.13500~~ (20%)\n✅ TP5: ~~0.13000~~ (20%)"
+)
+BTC_90000 = (
+    "🔴 #BTCUSDT • SHORT\nResult: +0.04%\nExit: 93,000.00\n🚪 Entry: 90,000.00\n"
+    "🛑 Stop : 93,000.00 (Risk: -3.33%)\n🎯 **TARGETS**\n"
+    "✅ TP1: ~~89,800.00~~ (20%)\n🎯 TP2: 88,000.00 (10%)\n"
+    "⏳ TP3: 87,000.00 (20%)\n⏳ TP4: 77,000.00 (50%)"
+)
+LSK = (
+    "🟢 #LSKUSDT • LONG\nResult: +0.95%\nExit: 0.19500\n🚪 Entry: 0.21000\n"
+    "🛑 Stop : 0.19500 (Risk: -7.14%)\n🎯 **TARGETS**\n"
+    "✅ TP1: ~~0.22000~~ (20%)\n🎯 TP2: 0.24000 (20%)\n⏳ TP3: 0.25000 (20%)\n"
+    "⏳ TP4: 0.26000 (20%)\n⏳ TP5: 0.28300 (20%)"
+)
+GAIN_PCT = (
+    "📈 #2ZUSDT • 0.12925\n🟢 LONG • 20x\n🏁 TRADE CLOSED\nNet Result: 0.00%\n"
+    "🚪 Entry : 0.13250\n🛑 Stop : 0.12950 (2.26% Risk)\n🎯 **TARGETS**\n"
+    "🚀 TP1: **0.15000** (13.2%)\n⏳ TP2: 0.20000 (50.9%)\n⏳ TP3: 0.30000 (126.4%) 📦100%"
+)
+
+
+def _reading(entry, prices, shares):
+    return {"entry": entry, "targets": [
+        {"price": p, "close_percent": s, "pct_observed": s is not None}
+        for p, s in zip(prices, shares)]}
+
+
+# --- أ: correct written shares bind, never "conflicting" ---
+def test_written_shares_bind_for_sample_formats():
+    cases = [
+        (PREMIUM_BTC_LONG, 46800, [48200, 49800, 52000, 55000], [25] * 4),
+        (XRP, 2.175, [2.15, 2.10, 2.05, 1.90], [20, 30, 30, 20]),
+        (DOGE, 0.1482, [0.147, 0.145, 0.142, 0.135, 0.13], [20] * 5),
+        (BTC_90000, 90000, [89800, 88000, 87000, 77000], [20, 10, 20, 50]),
+        (LSK, 0.21, [0.22, 0.24, 0.25, 0.26, 0.283], [20] * 5),
+    ]
+    for text, entry, prices, shares in cases:
+        info = _target_share_evidence(text, _reading(entry, prices, shares))
+        assert [str(b) for b in info["bound"]] == [str(s) for s in shares], text[:40]
+        assert info["conflicting"] is False
+
+
+def test_gain_percent_is_not_a_share():
+    info = _target_share_evidence(GAIN_PCT, _reading(0.1325, [0.15, 0.2, 0.3], [None] * 3))
+    assert info["bound"][0] is None and info["bound"][1] is None
+    assert str(info["bound"][2]) == "100"  # 📦-marked share still binds
+    assert info["conflicting"] is False
+
+
+def test_source_review_shares_complete_and_measured():
+    rec = {"final_reading": {"asset": "XRPUSDT", "side": "SHORT", "entry": 2.175,
+                             "stop_loss": 2.26, "market": "FUTURES",
+                             "targets": _reading(2.175, [2.15, 2.10, 2.05, 1.90],
+                                                 [20, 30, 30, 20])["targets"]}}
+    review = source_review(rec, XRP)
+    assert review["data_contract"]["shares"]["status"] == "COMPLETE"
+    assert ("SHARES_NOT_CARRIED", "targets") not in review["issues"]
+    events = [{"type": "ACTIVATED", "timestamp": "2025-12-03T16:19:00+00:00", "price": "2.175"},
+              {"type": "TP1", "timestamp": "2025-12-04T00:00:00+00:00", "price": "2.15"},
+              {"type": "TP2", "timestamp": "2025-12-05T00:00:00+00:00", "price": "2.10"},
+              {"type": "TP3", "timestamp": "2025-12-06T00:00:00+00:00", "price": "2.05"},
+              {"type": "TP4", "timestamp": "2025-12-15T00:00:00+00:00", "price": "1.90"}]
+    m = measure(Levels("SHORT", Decimal("2.175"), Decimal("2.26"),
+                       tuple(Decimal(str(p)) for p in (2.15, 2.10, 2.05, 1.90)),
+                       tuple(Decimal(s) / 100 for s in (20, 30, 30, 20))), events)
+    assert m["pnl_pct"] is not None and Decimal(m["pnl_pct"]) > 0
+    assert m["result_contract"]["availability"] == "MEASURED"
+
+
+def test_legacy_zero_shares_are_absence_not_conflicting():
+    from capitalguard.application.services.historical_forwarding_service import (
+        HistoricalForwardingService,
+    )
+    from types import SimpleNamespace
+    item = {}
+    signal = SimpleNamespace(
+        side="SHORT", entry=Decimal("0.1482"), stop_loss=Decimal("0.155"),
+        market="FUTURES",
+        targets=[{"price": p, "close_percent": 0} for p in (0.147, 0.145, 0.142, 0.135, 0.13)])
+    events = [{"type": "ACTIVATED", "timestamp": "2025-12-04T14:57:00+00:00", "price": "0.1482"},
+              {"type": "TP1", "timestamp": "2025-12-04T19:13:00+00:00", "price": "0.147"}]
+    HistoricalForwardingService._attach_measurement(
+        item, signal, events, {"run": None}, "COMPLETED", None)
+    m = item["measurement"]
+    assert m.get("pnl_note") != "SHARES_INVALID"
+    assert m["shares_axis"]["status"] == "UNKNOWN"
+
+
+def test_reread_when_written_shares_not_carried():
+    from capitalguard.application.services.historical_ai_routing import (
+        NO_LOCAL, route_text_ai_first_verified,
+    )
+    calls = []
+
+    async def ai_call(text):
+        calls.append(1)
+        shares = [None] * 4 if len(calls) == 1 else [20, 30, 30, 20]
+        return {"status": "success", "data": {
+            "asset": "XRPUSDT", "side": "SHORT", "entry": 2.175, "stop_loss": 2.26,
+            "market": "FUTURES",
+            "targets": [{"price": p, "close_percent": s}
+                        for p, s in zip((2.15, 2.10, 2.05, 1.90), shares)]}}
+
+    decision, unread = asyncio.run(route_text_ai_first_verified(NO_LOCAL, XRP, ai_call))
+    assert len(calls) >= 2  # re-asked instead of accepting share-less reading
+    assert [t["close_percent"] for t in decision.data["targets"]] == [20.0, 30.0, 30.0, 20.0]
+    assert not [u for u in unread if str(u).startswith("carry:")]
+
+
+# --- ب: weighted entry never becomes a zone ---
+def test_weighted_entry_misread_as_zone_runs_per_level():
+    rec = {"final_reading": {"asset": "BTCUSDT", "side": "LONG", "entry": 46800,
+                             "entry_high": 45400, "entry_kind": "ZONE", "stop_loss": 43600,
+                             "stop_close": "1h", "market": "FUTURES",
+                             "targets": _reading(46800, [48200, 49800, 52000, 55000],
+                                                 [25] * 4)["targets"]}}
+    review = source_review(rec, PREMIUM_BTC_LONG)
+    assert ("MULTI_ENTRY", "entry") not in review["issues"]
+    assert review["entry_levels_all"] == [
+        {"price": "46800", "weight_pct": None}, {"price": "45400", "weight_pct": None}]
+    assert review["data_contract"]["shares"]["status"] == "COMPLETE"
+
+
+def test_zone_overlay_skips_weighted_ladder():
+    from capitalguard.application.services.entry_zone_overlay import entry_high_from_metadata
+    meta = {"ai_routing": {"final_reading": {
+        "entry": "46800", "stop_loss": "43600", "entry_high": "45400",
+        "entry_levels": [{"price": "46800", "weight_pct": "50"},
+                         {"price": "45400", "weight_pct": "50"}]}}}
+    assert entry_high_from_metadata(meta, Decimal("46800"), Decimal("43600")) is None
+
+
+def test_json_safe_reading_keeps_entry_levels():
+    from capitalguard.interfaces.telegram.historical_forwarding_handler import _json_safe_reading
+    out = _json_safe_reading({"asset": "BTCUSDT", "entry": 46800,
+                              "entry_levels": [{"price": 46800, "weight_pct": 50},
+                                               {"price": 45400, "weight_pct": 50}]})
+    assert len(out["entry_levels"]) == 2
+
+
+# --- ج: named review reason; fallback card ---
+def test_review_blocked_reason_is_named():
+    from capitalguard.interfaces.telegram.presentation_adapter import _partial_reason_line
+    line = _partial_reason_line({"status": "REVIEW_REQUIRED",
+                                 "reason": "AUTO_PROGRESS_BLOCKED:SEMANTIC_REVIEW_REQUIRED"})
+    assert "فحص مطابقة" in line
+
+
+# --- د: zone card clean, dated, equal split labelled scenario ---
+def test_zone_card_clean_and_dated():
+    from capitalguard.interfaces.telegram.zones_card import zones_lines
+    z = {"mode": "EDGE_ORDER", "status": "OK", "state": "ACTIVE",
+         "zone_low": "45800", "zone_high": "47200", "edge": "45800",
+         "stop_close": "1h", "realized_r": "0.35", "open_fraction": "0.5",
+         "split_stated": False, "evidence_to": "2026-12-22T20:11:00+00:00",
+         "zones": [{"state": "FILLED", "fill_price": "45800",
+                    "fill_time": "2026-12-15T13:21:00+00:00"}],
+         "scenario_comparison": {"scenarios": [], "r_range": None}}
+    text = "\n".join(zones_lines(z))
+    assert "سيناريوهات بديلة" not in text
+    assert "المدى غير قابل للتحقق" not in text
+    assert "نشطة حتى آخر شمعة متاحة (2026-12-22 20:11 UTC)" in text
+    assert "سيناريو افتراضي بتقسيم متساوٍ" in text
+    assert "خارج النتيجة الرسمية والمقام" in text
+
+
+# --- هـ: magnitude claim needs measured magnitude ---
+def test_magnitude_claim_without_measurement_never_agrees():
+    for stated, stop in (("0.95", "0.195"), ("0.04", "93000"), ("0.00", "0.1899")):
+        claim = claim_from_stated(
+            {"stated_result_pct": stated, "exit_price": stop}, stop)
+        cmp_ = claim_comparison(claim, {"status": "CLOSED_STOP", "pnl_pct": None,
+                                        "targets": []})
+        assert cmp_["event_verdict"] == "UNVERIFIABLE"
+        assert cmp_["magnitude_verdict"] == "UNVERIFIABLE"
+
+
+def test_magnitude_sign_contradiction_differs():
+    claim = claim_from_stated({"stated_result_pct": "0.95", "exit_price": "0.195"}, "0.195")
+    cmp_ = claim_comparison(claim, {"status": "CLOSED_STOP", "pnl_pct": "-7.14",
+                                    "targets": []})
+    assert cmp_["event_verdict"] == "DIFFER"
+
+
+# --- و: conditional analysis card + routing ---
+def test_conditional_analysis_card():
+    from capitalguard.interfaces.telegram.historical_forwarding_handler import (
+        conditional_analysis_card,
+    )
+    card = conditional_analysis_card(
+        "بدايه كسر جميل ثباته يعطيها فرصه",
+        {"asset": "ARK", "condition": None, "summary": "بداية كسر مشروطة بالثبات"})
+    assert "تحليل فني مشروط" in card
+    assert "غير معرّف" in card
+    assert "لا دخول مذكور ولا وقف" in card
+    assert "لا تفعيل ولا أداء" in card
+    assert "لم يُحفظ كتوصية" in card
+
+
+def test_image_analysis_routing_named():
+    from capitalguard.application.services.historical_ai_routing import route_image
+
+    async def call():
+        return {"status": "error", "error_code": "non_trade_analysis",
+                "analysis": {"asset": "ARK", "condition": None, "summary": "كسر مشروط"}}
+
+    decision = asyncio.run(route_image(call))
+    assert decision.outcome == "NON_SIGNAL"
+    assert decision.failure_class == "AI_NON_TRADE_ANALYSIS"
+    assert decision.image_result["analysis"]["asset"] == "ARK"
+
+
+# --- ز: timeline card Arabic; batch source time ---
+def test_timeline_event_card_is_arabic():
+    from capitalguard.interfaces.telegram.presentation_adapter import build_single_result_card
+    card = build_single_result_card(
+        {"asset": "BTCUSDT", "side": "SHORT", "entry": "90000", "stop_loss": "93000",
+         "market": "FUTURES",
+         "targets": [{"price": "89800", "close_percent": 20, "pct_observed": True},
+                     {"price": "88000", "close_percent": 10, "pct_observed": True},
+                     {"price": "87000", "close_percent": 20, "pct_observed": True},
+                     {"price": "77000", "close_percent": 50, "pct_observed": True}]},
+        temporal_route="TIMELINE_EVENT",
+        source_timestamp="2025-12-08T16:56:48+00:00", source_title="Crypto - BTC- ADNAN")
+    assert "بيع" in card.text and "العقود الآجلة" in card.text
+    assert "الهدف 1" in card.text and "(20%)" in card.text.replace("\u2066", "").replace("\u2069", "")
+    assert "الاتجاه: `SHORT`" not in card.text
+    assert "وقت النشر: —" not in card.text
+    assert "توقيت عدن" in card.text
+
+
+# --- ح: duplicate reprocess with lineage, outside denominator ---
+def test_duplicate_reprocess_plan():
+    from capitalguard.application.services.historical_forwarding_service import (
+        duplicate_reprocess_plan,
+    )
+    canonical = [{"price": p, "close_percent": 0} for p in (0.147, 0.145, 0.142, 0.135, 0.13)]
+    fresh = {"targets": [{"price": p, "close_percent": 20, "pct_observed": True}
+                         for p in (0.147, 0.145, 0.142, 0.135, 0.13)]}
+    plan = duplicate_reprocess_plan(canonical, fresh)
+    assert plan is not None
+    assert [t["close_percent"] for t in plan["targets"]] == [20.0] * 5
+    assert plan["lineage"]["denominator"] == 0
+    # already-complete stored shares: plain reuse, no reprocess
+    good = [{"price": p, "close_percent": 20, "pct_observed": True}
+            for p in (0.147, 0.145, 0.142, 0.135, 0.13)]
+    assert duplicate_reprocess_plan(good, fresh) is None
+    # fresh reading without observed shares: never filled locally
+    unobserved = {"targets": [{"price": p, "close_percent": 20}
+                              for p in (0.147, 0.145, 0.142, 0.135, 0.13)]}
+    assert duplicate_reprocess_plan(canonical, unobserved) is None

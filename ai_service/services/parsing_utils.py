@@ -86,11 +86,15 @@ def normalize_targets(targets_raw: Any, source_text: str = "") -> List[Dict[str,
 
     for item in items:
         price = None
-        pct = 0.0
+        pct = None  # omitted share stays null, never 0 (phase-10)
 
         if isinstance(item, dict):
             price = parse_decimal_token(str(item.get("price")))
-            pct = float(item.get("close_percent", 0))
+            _raw_pct = item.get("close_percent", item.get("pct"))
+            try:
+                pct = float(_raw_pct) if _raw_pct not in (None, "") else None
+            except (TypeError, ValueError):
+                pct = None
         else:
             # Try parsing "Price@Pct" string
             s = str(item).strip()
@@ -98,7 +102,7 @@ def normalize_targets(targets_raw: Any, source_text: str = "") -> List[Dict[str,
                 parts = s.split('@')
                 price = parse_decimal_token(parts[0])
                 try: pct = float(parts[1].replace('%',''))
-                except: pct = 0.0
+                except: pct = None
             else:
                 price = parse_decimal_token(s)
 
@@ -111,7 +115,7 @@ def normalize_targets(targets_raw: Any, source_text: str = "") -> List[Dict[str,
 
     # Owner 59212842/63130801: unstated percentages stay unstated (the bot splits equally by target count and labels
     # the assumption). A single target closes the whole position: 100%. Never force "last target = 100%".
-    if len(normalized) == 1 and normalized[0]["price"] is not None and normalized[0]["close_percent"] == 0.0:
+    if len(normalized) == 1 and normalized[0]["price"] is not None and normalized[0]["close_percent"] in (None, 0.0):
         normalized[0]["close_percent"] = 100.0
 
     return normalized

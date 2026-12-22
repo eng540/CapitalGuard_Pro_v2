@@ -63,7 +63,7 @@ def _independent_lines(z: dict) -> list:
 def _edge_lines(z: dict) -> list:
     """Owner decision 62228736 (register D27): the zone is ONE order at the first touched edge; result from the edge
     price only. Replaces the old independent-levels display for ranged posts."""
-    out = ["", "<b>الدخول: المنطقة أمر واحد</b> (" + _t(z.get("label") or "محاكاة") + ")"]
+    out = ["", "<b>الدخول: المنطقة أمر واحد</b>"]  # result, not a work statement
     out.append(f"منطقة الدخول: <code>{_t(z.get('zone_low'))}</code> — <code>{_t(z.get('zone_high'))}</code> · حافة التنفيذ: <code>{_t(z.get('edge'))}</code>")
     if z.get("stop_close"):
         from capitalguard.application.services.stop_close_evidence import normalize_stop_close as _nsc
@@ -85,7 +85,11 @@ def _edge_lines(z: dict) -> list:
     elif st == "FILLED":
         t = str(row.get("fill_time") or "")[11:16]
         out.append(f"✅ نُفّذ الأمر عند <code>{_t(row.get('fill_price'))}</code>" + (f" ({t} UTC)" if t else ""))
-        out.append(f"الحالة: {_STATE_AR.get(z.get('state'), _t(z.get('state')))}")
+        _state = _STATE_AR.get(z.get('state'), _t(z.get('state')))
+        _ev = str(z.get("evidence_to") or "")[:16].replace("T", " ")
+        if z.get('state') == "ACTIVE" and _ev:
+            _state += f" حتى آخر شمعة متاحة ({_ev} UTC)"
+        out.append(f"الحالة: {_state}")
         if z.get("r_multiple") is not None:
             out.append(f"النتيجة: {_r(z.get('r_multiple'))} (وحدة R = مخاطرة المركز من سعر الحافة) ({z.get('costs_label_ar') or 'قبل الرسوم والتمويل والانزلاق — لم تُحتسب'})" + (" · تقسيم متساوٍ (غير منصوص في الرسالة)" if z.get("split_stated") is False else ""))
         else:
@@ -94,7 +98,9 @@ def _edge_lines(z: dict) -> list:
             except (TypeError, ValueError):
                 open_pct = 0.0
             if z.get("realized_r") is not None and open_pct > 0 and not z.get("approximate"):
-                out.append(f"المحقق: {_r(z.get('realized_r'))} · جزء مفتوح {open_pct:.0f}% (بلا تقييم سوقي) ({z.get('costs_label_ar') or 'قبل الرسوم والتمويل والانزلاق — لم تُحتسب'})" + (" · تقسيم متساوٍ (غير منصوص)" if z.get("split_stated") is False else ""))
+                _basis = ("سيناريو افتراضي بتقسيم متساوٍ (غير منصوص في الرسالة، خارج النتيجة الرسمية والمقام): "
+                          if z.get("split_stated") is False else "المحقق: ")
+                out.append(f"{_basis}{_r(z.get('realized_r'))} · جزء مفتوح {open_pct:.0f}% (بلا تقييم سوقي) ({z.get('costs_label_ar') or 'قبل الرسوم والتمويل والانزلاق — لم تُحتسب'})")
             elif z.get("split_stated") is False:
                 out.append("النتيجة بوحدة R غير متاحة: نسب الإغلاق على الأهداف غير منصوصة في الرسالة")
             elif z.get("approximate"):
@@ -166,7 +172,10 @@ def zones_lines(z: Any) -> list:
     if z.get("mode") == "INDEPENDENT_LEVELS" and z.get("status") == "OK":
         return _independent_lines(z)
     if z.get("mode") == "EDGE_ORDER" and z.get("status") == "OK":
-        return _edge_lines(z) + _scenario_lines(z.get("scenario_comparison"))
+        # Alternative scenarios reach the card only with verifiable values;
+        # an unverifiable range is internal work, never a card line (defect د).
+        _comp = z.get("scenario_comparison") or {}
+        return _edge_lines(z) + (_scenario_lines(_comp) if isinstance(_comp.get("r_range"), dict) else [])
     _hdr = "<b>الدخول: المنطقة أمر واحد</b> (محاكاة: التنفيذ عند أول حافة تُلمس)" if z.get("mode") == "EDGE_ORDER" else "<b>الدخول من ثلاث مناطق</b> (محاكاة، أوزان متساوية (افتراض))"
     status = z.get("status")
     if status in ("UNAVAILABLE", "NO_DATA"):

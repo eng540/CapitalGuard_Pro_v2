@@ -475,6 +475,9 @@ def simulate_zones(
             for t in tr
         ],
         "through_ticks": str(through_ticks),
+        # Temporal truth of an ACTIVE state: it is active only as of the
+        # last candle actually simulated, never a timeless "now".
+        "evidence_to": ordered[-1].open_time.isoformat() if ordered else None,
     }
 
 

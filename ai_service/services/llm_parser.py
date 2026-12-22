@@ -68,7 +68,7 @@ Mapping Rules:
   TARGET_HIT, CLOSED (the trade is finished and the post carries no new usable plan).
 - When the text is genuine market commentary with no actionable plan for a tradable asset (numbers or not:
   dominance, market-cap and support/resistance analysis included), no result claim, and not a test or
-  showcase, return only {"message_kind":"ANALYSIS"}. Never manufacture price terms for commentary.
+  showcase, return {"message_kind":"ANALYSIS","asset":<asset as written or null>,"condition":<exact conditional phrase as written, or null>,"summary":<one line: what the analysis says>} — never invent a level for the condition. Never manufacture price terms for commentary.
 - Leverage raw: "leverage" is the exact leverage text as written ("20x", "3/5x", "رافعة 10") or null when
   absent. Never compute, choose an end of a range, or infer it.
 - claim_kind: what the post CLAIMS, separate from message_kind/event_kind: NONE, TARGET_HIT, PROFIT_CLAIM,
@@ -411,8 +411,13 @@ def _classify_llm_output(raw: str, *, historical_study: bool = False, direct_his
         return "content", None
     if historical_study and set(data) == {"historical_target_observation"} and isinstance(data["historical_target_observation"], dict):
         return "target_observation", data["historical_target_observation"]
-    if data == {"message_kind": "ANALYSIS"}:
-        return "analysis", None  # explicit content-only verdict; no trade terms or model prose to pass along
+    if str(data.get("message_kind") or "").strip().upper() == "ANALYSIS" and not any(
+            data.get(k) not in (None, "", []) for k in ("entry", "stop_loss", "targets")):
+        # Conditional technical analysis: what was understood travels for the
+        # review card; it is never a trade input and carries no invented level.
+        _analysis = {k: (str(data[k]).strip()[:300] if isinstance(data.get(k), str) and data[k].strip() else None)
+                     for k in ("asset", "condition", "summary")}
+        return "analysis", _analysis
     if data.get("market") is not None and canonical_market(data["market"]) is None:
         return "malformed", None
     if _all_null(data):
@@ -522,7 +527,7 @@ async def _parse_with_configured_routes(text: str, *, historical_study: bool = F
                 return {"__historical_target_observation__": parsed}
             if verdict == "analysis":
                 router.record_success(route)
-                return {"__error_code__": "non_trade_analysis"}
+                return {"__error_code__": "non_trade_analysis", "__analysis__": parsed}
             if verdict == "multiple":
                 router.record_success(route)  # a content verdict, not provider ill-health
                 log.info("AI text route found several signals route=%s status=%s", route.route_name, status)

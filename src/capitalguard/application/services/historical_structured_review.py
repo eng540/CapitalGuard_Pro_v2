@@ -56,7 +56,7 @@ _TARGET_SHARE = re.compile(
 _TARGET_PREFIX = r"[ \t]*(?:[^\w\s]+[ \t]*)?(?:TP|target|الهدف)[ \t]*([1-9][0-9]?)(?![0-9])"
 _TARGET_INDEX = re.compile(r"^" + _TARGET_PREFIX + r"(?=[ \t:.–\-/]|$)", re.IGNORECASE)
 _TARGET_ROW = re.compile(
-    rf"^{_TARGET_PREFIX}(?:[ \t]+TP\1(?![0-9]))?(?:[ \t]*[:.–\-][ \t]*|[ \t]+)\$?({_PRICE})"
+    rf"^{_TARGET_PREFIX}(?:[ \t]+TP\1(?![0-9]))?(?:[ \t]*[:.–\-][ \t]*|[ \t]+)(?:~~|\*\*|`)?\$?({_PRICE})(?:~~|\*\*|`)?"
     # Share evidence forms only (flag/block, never copied in): "(gain%) 📦30%",
     # "(gain%) 30%", "📦30%", "(30%)", bare "30%".
     rf"(?:[ \t]*(?:/|\||·|[-–])?[ \t]*(?:\((?:{_NUMBER})[ \t]*%\)[ \t]*(?:📦[ \t]*)?({_NUMBER})[ \t]*%"
@@ -87,12 +87,15 @@ _THRESHOLD = re.compile(rf"(?:\b(?:below|under|above|over)\b|تحت|أقل من|
 MONEY_ONLY_CODES = frozenset({"SHARES_NOT_CARRIED", "ENTRY_WEIGHTS_UNRESOLVED", "ENTRY_WEIGHTS_INVALID"})
 
 
+_UNICODE_SPACES = dict.fromkeys(map(ord, "\u00a0\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u202f"), " ")
+
+
 def _clauses(text: str) -> list[str]:
     """Source clauses: lines, with slash-separated labelled clauses split out.
     A slash inside a pair (BTC/USDT), a stop frame (SL 10 / 1H) or a share
     (TP1 46000 / 50%) is not a clause boundary."""
     out = []
-    for line in (text or "").splitlines():
+    for line in (text or "").translate(_UNICODE_SPACES).splitlines():
         out.extend(part.strip() for part in _CLAUSE_SPLIT.split(line) if part.strip())
     return out
 
@@ -128,6 +131,19 @@ def _target_share_evidence(text: str, reading: dict) -> dict:
                     raw_pct = None  # a risk percent is never this target's share
                 if raw_pct and _TARGET_SHARE.search(clause):
                     raw_pct = None  # "TP2 47300 / 50% each": the each-claim binds, not a per-row share
+                if raw_pct and "📦" not in clause:
+                    # A percent equal to the price MOVE from the reading's entry
+                    # ("TP2: 0.20000 (50.9%)") states the gain, never the close
+                    # share. Deterministic arithmetic on reading values only;
+                    # a 📦-marked percent is a share even when it equals the move.
+                    try:
+                        _entry = Decimal(str(reading.get("entry")))
+                        _move = abs(_price_value(raw_price) / _entry - 1) * 100
+                        _decimals = len(raw_pct.split(".")[1]) if "." in raw_pct else 0
+                        if _entry > 0 and abs(Decimal(raw_pct) - _move) <= max(Decimal("0.05"), Decimal(1).scaleb(-_decimals) / 2):
+                            raw_pct = None
+                    except Exception:
+                        pass
                 rows.append((int(marker), _price_value(raw_price),
                              Decimal(raw_pct) if raw_pct else None, clause))
             else:
@@ -143,7 +159,13 @@ def _target_share_evidence(text: str, reading: dict) -> dict:
                     compact_each = ""  # a percent we cannot bind as each-share: conflicting
     # A targets clause that does not bind cleanly (e.g. "(50% Each) as an
     # example") must not let the each-claim bind on its own.
+    def _bare_targets_heading(c: str) -> bool:
+        # "🎯 **TARGETS**" is a heading over per-row targets, not a compact
+        # clause that failed to bind (phase-10 live defect: it poisoned every
+        # ADNAN row binding into "conflicting").
+        return bool(re.fullmatch(r"[ \t]*(?:[^\w\s]+[ \t]*)?(?:targets|أهداف|الأهداف)[ \t]*[:：]?[ \t]*", c.replace("*", ""), re.IGNORECASE))
     malformed_compact = any(re.match(r"^[ \t]*(?:[^\w\s]+[ \t]*)?(?:targets|أهداف|الأهداف)\b", c, re.IGNORECASE)
+                            and not _bare_targets_heading(c)
                             and not _COMPACT_TARGETS.fullmatch(c) for c in clauses)
     explicit = bool(rows or compact_rows or each)
     # A bare percent list ("50% / 20% / 30%") states shares without binding them
@@ -444,6 +466,18 @@ def source_review(record: dict, raw_text: str) -> dict:
     # --- entry levels: reading-carried values, raw legs as evidence only ---
     evidence_entries = _entry_leg_evidence(text)
     reading_levels = _reading_entry_levels(record, reading)
+    if len(reading_levels) <= 1 and len(evidence_entries) > 1:
+        # The reading carries the two leg prices as entry + entry_high (a
+        # weighted Entry 1 / Entry 2 plan misread as a zone): the levels are
+        # the reading's own prices, weights stay unknown (never copied from
+        # the raw text), so the path runs per level and only money waits.
+        _e, _h = _dec_or_none(reading.get("entry")), _dec_or_none(reading.get("entry_high"))
+        _ev_prices = [_dec_or_none(e["price"]) for e in evidence_entries]
+        if _e is not None and _h is not None and _e != _h and _e in _ev_prices and _h in _ev_prices:
+            reading_levels = [
+                {"n": 1, "price": _fmt_dec(_e), "weight_pct": None, "weight_source": ShareSource.UNKNOWN},
+                {"n": 2, "price": _fmt_dec(_h), "weight_pct": None, "weight_source": ShareSource.UNKNOWN},
+            ]
     reading_prices = [_dec_or_none(e["price"]) for e in reading_levels]
     evidence_prices = [_dec_or_none(e["price"]) for e in evidence_entries]
     ladder_claimed = str(reading.get("entry_kind") or
