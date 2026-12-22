@@ -213,6 +213,10 @@ class ParsingManager:
                 "parser_path_used": self.parser_path_used,
                 "latency_ms": latency_ms,
                 "error_code": self.error_code,
+                # A conditional-analysis verdict must survive a successful
+                # chart-levels pass, or the review card disappears exactly
+                # when levels were read (reviewer blocker, phase 10).
+                "analysis": getattr(self, "analysis", None),
             }
         else:
             return {

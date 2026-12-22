@@ -677,6 +677,13 @@ async def _route_image_once(
                 return ImageDecision(NON_SIGNAL, False, None, "AI_NON_TRADE_ANALYSIS")
         if isinstance(data, dict) and any(data.get(k) not in (None, "", [], {}) for k in ("asset", "side", "entry", "stop_loss", "targets")):
             return ImageDecision(AI_PARSED, True, reply)
+        # Conditional technical analysis survives a successful chart-levels
+        # pass (data=None, levels read): it is named for a review card
+        # outside the lab too, never AI_NO_SIGNAL and never staged. The
+        # chart_levels payload rides along for the card; lab permissions
+        # are not widened (no CHART_LEVELS record outside allowed chats).
+        if reply.get("error_code") == "non_trade_analysis" or isinstance(reply.get("analysis"), dict):
+            return ImageDecision(NON_SIGNAL, False, reply, "AI_NON_TRADE_ANALYSIS")
         # A levels-only reading is never a trade signal. The gate is applied here, at the decision layer, before the
         # outcome exists (reviewer 2026-12-01): a chat outside the list gets today's exact NON_SIGNAL behavior and
         # the chart_levels payload never leaves routing.

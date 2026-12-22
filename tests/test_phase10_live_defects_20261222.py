@@ -240,6 +240,35 @@ def test_image_analysis_routing_named():
     assert decision.image_result["analysis"]["asset"] == "ARK"
 
 
+def test_image_analysis_survives_chart_levels_success_outside_lab():
+    # Reviewer blocker: a successful chart-levels pass (data=None, levels
+    # read) must not swallow the conditional-analysis verdict outside the
+    # lab — the review card still shows, nothing is staged/simulated, and
+    # lab chart-levels permissions are not widened.
+    from capitalguard.application.services.historical_ai_routing import route_image
+    from capitalguard.interfaces.telegram.historical_forwarding_handler import (
+        conditional_analysis_card,
+    )
+
+    async def call():
+        return {"status": "success", "data": None,
+                "error_code": "non_trade_analysis",
+                "chart_levels": {"levels": [{"price": "0.1540"}]},
+                "analysis": {"asset": "ARK", "condition": None,
+                             "summary": "بداية كسر مشروطة بالثبات"}}
+
+    decision = asyncio.run(route_image(call, chart_levels_allowed=False))
+    assert decision.outcome == "NON_SIGNAL"
+    assert decision.failure_class == "AI_NON_TRADE_ANALYSIS"
+    assert decision.stage is False
+    assert decision.image_result["analysis"]["asset"] == "ARK"
+    card = conditional_analysis_card(
+        "بدايه كسر جميل ثباته يعطيها فرصه", decision.image_result["analysis"])
+    assert "تحليل فني مشروط" in card
+    assert "لا تفعيل ولا أداء" in card
+    assert "لم يُحفظ كتوصية" in card
+
+
 # --- ز: timeline card Arabic; batch source time ---
 def test_timeline_event_card_is_arabic():
     from capitalguard.interfaces.telegram.presentation_adapter import build_single_result_card
