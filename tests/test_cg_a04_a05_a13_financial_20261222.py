@@ -162,3 +162,20 @@ def test_close_conditioned_stop_target_touch_and_gap_prices(db_session):
     assert len(tp) == 1 and tp[0].price == Decimal("110")
     assert tp[0].event_data["exit_price_rule"] == "LEVEL"
     assert HistoricalMarketReplayService._gap_exit("LONG", Decimal("115"), Decimal("110"), is_stop=False) == (Decimal("115"), "GAP_OPEN")
+
+
+def test_zone_daily_close_cancel_before_entry_is_not_a_gap():
+    # Reviewer 15042: a close-conditioned cancel before fill keeps its close price/time
+    # separate from any opening gap, and the card says so.
+    # reference unknown (series starts late): fill needs containment, and no candle contains the edge
+    candles = _zone_candles([
+        (10, 2900, 2910, 2890, 2900),
+        (719, 3120, 3130, 3110, 3125),    # day closes beyond stop 3100
+    ])[10:]
+    r = zone_edge_order("SHORT", "2920.72", "3083", "3100",
+                        [{"price": "2800", "close_percent": 100}], candles, T0, stop_close="1d")
+    assert r["close_stop_cancel"]["price"] == "3125"
+    assert r["gap_through_stop_no_entry"] is False and r["gap_open_price"] is None
+    assert r["zones"][0]["cancel_reason"] == "CLOSE_STOP"
+    lines = "\n".join(zones_lines(r))
+    assert "تحقق شرط إغلاق الوقف" in lines and "ليست فجوة افتتاح" in lines

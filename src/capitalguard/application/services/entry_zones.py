@@ -164,6 +164,7 @@ def simulate_zones(
     gap_info = None
     stop_hit_at = None
     stop_exit_price = None
+    close_cancel = None
     close_tf = _close_tf(stop_close)
     last_target_at = None
     last_close = None
@@ -289,11 +290,11 @@ def simulate_zones(
                     stop_hit_at = c.open_time
                     break
                 if not filled:
-                    # the stated close condition met before any fill: the plan is invalidated, no entry after
+                    # the stated close condition met before any fill: the plan is invalidated, no entry
+                    # after. This is a CLOSE cancel, not an opening gap: keep its price/time separate.
                     for t in tr:
                         t.cancelled = True
-                    gap_no_entry = True
-                    gap_info = (idx, cl, c.open_time)
+                    close_cancel = (cl, c.open_time)
                     break
         if all(touched):
             if last_target_at is None:
@@ -355,6 +356,9 @@ def simulate_zones(
                        else f"{int(close_tf.total_seconds() // 3600)}h" if close_tf and close_tf >= timedelta(hours=1)
                        else f"{int(close_tf.total_seconds() // 60)}m" if close_tf else None),
         "stop_exit_price": str(stop_exit_price) if stop_exit_price is not None else None,
+        "close_stop_cancel": ({"price": str(close_cancel[0]),
+                               "time": close_cancel[1].isoformat() if hasattr(close_cancel[1], "isoformat") else None}
+                              if close_cancel else None),
         "costs_included": False,
         "costs_label_ar": "قبل الرسوم والتمويل والانزلاق — لم تُحتسب",
         "zones": [
@@ -366,7 +370,7 @@ def simulate_zones(
                 "fill_time": t.fill_time.isoformat() if t.fill_time is not None and hasattr(t.fill_time, "isoformat") else None,
                 "kind": t.fill_kind,
                 "cancel_reason": (None if t.fill_price is not None or not t.cancelled else (
-                    "GAP_STOP" if gap_no_entry else "MISSED" if missed
+                    "CLOSE_STOP" if close_cancel else "GAP_STOP" if gap_no_entry else "MISSED" if missed
                     else "STOP" if stop_hit_at is not None else "END")),
             }
             for t in tr
