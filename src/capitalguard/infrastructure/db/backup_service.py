@@ -741,7 +741,15 @@ class BackupService:
         try:
             async with delivery_client() as client:
                 if size <= MAX_TELEGRAM_SIZE:
-                    outcome = await send_document(client, file_name, await _read_file_bytes(backup_path), caption)
+                    payload = await _read_file_bytes(backup_path)
+                    # CG-A08: the normal single-file delivery must carry the same
+                    # declared fingerprint the split path puts in its manifest,
+                    # so the delivered artifact is verifiable before restore.
+                    digest = hashlib.sha256(payload).hexdigest()
+                    cycle_log.info("Backup fingerprint: %s bytes=%d sha256=%s", file_name, len(payload), digest)
+                    message = (f"{caption}\nFILE {file_name}\nBYTES {len(payload)}\nSHA256 {digest}\n"
+                               "تحقق من البصمة والحجم قبل الاسترجاع.")
+                    outcome = await send_document(client, file_name, payload, message)
                     if outcome is True:
                         confirmed += 1
                         result = "SENT"
