@@ -677,6 +677,12 @@ def build_single_result_card(
         lines.append("♻️ سبق تسجيل هذه الرسالة من المصدر نفسه. لم تُنشأ توصية جديدة؛ النتيجة أدناه تخص السجل السابق.")
         if replay.get("reprocess_lineage"):
             lines.append("أُعيدت معالجة الحصص من قراءة الاستقبال الجديد لأن قراءة السجل السابق كانت ناقصة الحصص؛ السجل الأصلي لم يُحذف والمكررة خارج مقام القياس.")
+    elif replay.get("record_reuse") == "PRE_EXISTING_MATERIALIZATION_PLAN_MISMATCH":
+        lines.append("⚠️ القياس أدناه نتيجة خطة سابقة مختلفة (أوزان دخول أو شرط وقف مختلف عن القراءة الحالية)؛ لم تُحاكَ القراءة الحالية بهذه الخطة، والسجل الأصلي لم يُعدَّل والمكررة خارج مقام القياس.")
+    elif replay.get("record_reuse"):
+        lines.append("⚠️ القياس أدناه من سجل سابق لهذه الرسالة، لا من محاكاة جديدة للقراءة الحالية؛ السجل الأصلي لم يُعدَّل والمكررة خارج مقام القياس.")
+    elif replay.get("reprocess_lineage"):
+        lines.append("أُعيدت معالجة الحصص من قراءة الاستقبال الجديد لأن قراءة السجل السابق كانت ناقصة الحصص؛ السجل الأصلي لم يُحذف والمكررة خارج مقام القياس.")
     review_blocked = (str(replay.get("status") or "").upper() == "REVIEW_REQUIRED" or
                       str(replay.get("materialization_status") or "").upper() == "BLOCKED")
     if needs_review and not review_blocked:

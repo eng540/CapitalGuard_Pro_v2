@@ -22,7 +22,10 @@ from capitalguard.infrastructure.db.models import (
     HistoricalSignal,
     HistoricalSignalMaterialization,
 )
-from capitalguard.interfaces.telegram.presentation_adapter import _partial_reason_line
+from capitalguard.interfaces.telegram.presentation_adapter import (
+    _partial_reason_line,
+    build_single_result_card,
+)
 
 SRC = datetime(2026, 12, 12, 7, 53, 6, tzinfo=timezone.utc)
 TEXT = ("ENA Long \n\nLev - 5x\n\n\U0001f4a0 Entry 1 -\u00a0 0.1 CMP (50%) \n\n"
@@ -216,6 +219,16 @@ def test_plan_mismatch_never_inherits_old_events(db_session):
     assert item["measurement"]["shares_axis"]["status"] == "UNKNOWN"
     signal = db_session.get(HistoricalSignal, item["signal_id"])
     assert [t.get("close_percent") for t in signal.targets] == [None, None, None, None]
+    # The final card names the measurement as a different previous plan.
+    card = build_single_result_card(
+        {"asset": "ENAUSDT", "side": "LONG", "entry": "0.1", "stop_loss": "0.087",
+         "targets": [{"price": p, "close_percent": 25.0}
+                     for p in ("0.106", "0.112", "0.12", "0.15")]},
+        temporal_route="HISTORICAL_CANDIDATE",
+        replay_result=item,
+    )
+    assert "نتيجة خطة سابقة مختلفة" in card.text
+    assert "لم تُحاكَ القراءة الحالية" in card.text
 
 
 def test_rejected_draft_blocks_by_name(db_session):
