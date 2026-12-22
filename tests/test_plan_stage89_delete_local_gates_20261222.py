@@ -206,10 +206,22 @@ def test_audit_summary_discloses_reader_version_composition():
     items = [
         {"state": "FULL_REPLAY", "reason": "CLOSED_TARGETS", "ai_read_sends": 1, "reader_version": "ai"},
         {"state": "NON_AUDITABLE", "reason": "EXTRACTION_UNAVAILABLE", "ai_read_sends": 3},
+        {"state": "EXCLUDED", "reason": "DUPLICATE_TEXT", "ai_read_sends": 0,
+         "reader_version": "local"},
     ]
     summary = _summarize(items, scope_complete=True)
+    # Reader composition covers the denominator only: the unread post stays
+    # unknown, while the excluded post is disclosed separately and is not
+    # counted in any reader-version category.
     assert summary["reader_version_composition"] == {
         "ai": 1, "local": 0, "user_corrected": 0, "unknown": 1}
+    assert sum(summary["reader_version_composition"].values()) == 2
+    assert summary["observed"] == 3
+    assert summary["denominator"] == 2
+    assert summary["excluded"] == 1
+    assert summary["exclusion_reasons"] == {"DUPLICATE_TEXT": 1}
+    assert summary["fully_replayed"] == 1
+    assert summary["coverage"] == {"numerator": 1, "denominator": 2}
     assert summary["manual_correction_in_collective"] is False
 
 

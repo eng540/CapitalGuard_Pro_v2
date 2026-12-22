@@ -278,10 +278,15 @@ def audit_state(items, *, phase=None, scope_complete=False, retry_available=Fals
 
 def _reader_version_composition(items):
     from .reader_version import denominator_composition
+    # Composition describes the audit denominator only. Proven excluded
+    # posts are outside that denominator and are disclosed separately via
+    # the summary's excluded count/reasons; unread denominator posts remain
+    # in the composition as unknown.
     return denominator_composition(
         {"reader_version": item.get("reader_version")} if item.get("reader_version")
         else ({"mode": item.get("reader_mode")} if item.get("reader_mode") else None)
-        for item in items)
+        for item in items
+        if getattr(item.get("state"), "value", item.get("state")) != AuditItemState.EXCLUDED.value)
 
 def _summarize(items, *, scope_complete, phase=None, retry_available=False):
     sample = summarize_audit_sample((AuditItemState(item["state"]) for item in items), scope_complete=scope_complete)
