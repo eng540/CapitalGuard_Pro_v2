@@ -212,3 +212,72 @@ def test_summarize_layers_separated_partial_in_denominator():
                                "excluded": 1, "non_auditable": 1, "fully_replayed": 1, "pending": 0}
     assert layers["reader_requests"] == {"unit": "reader_send", "sends": 4, "posts_sent": 3}
     assert layers["route_attempts"] is None  # unknown, never summed or zeroed
+
+
+@pytest.mark.asyncio
+async def test_partial_reading_persisted_end_to_end_after_finished(tmp_path):
+    # Reviewer blocker 14835: a partial reading (direction missing, TP2
+    # priceless) stays in the denominator AND its fields survive a fresh
+    # DB read after FINISHED — not only the named reasons.
+    from contextlib import contextmanager
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import sessionmaker
+
+    from capitalguard.application.services import channel_audit_service as audit
+    from capitalguard.application.services.channel_audit_public_reader import (
+        PublicChannelSnapshot, PublicPostSnapshot)
+    from capitalguard.application.services.channel_audit_scope import PublicChannelSource
+    from capitalguard.application.services.historical_ai_routing import AI_PARSED
+    from capitalguard.infrastructure.db.models import (
+        Base, HistoricalForwardReceipt, User)
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'audit34.sqlite'}")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine)
+
+    @contextmanager
+    def sessions():
+        with factory.begin() as session:
+            yield session
+
+    with sessions() as session:
+        session.add(User(id=1, telegram_user_id=111))
+        key = audit.reserve_public_audit(
+            session, actor_id=1,
+            source=PublicChannelSource.from_input("https://t.me/arabic_test")).id
+
+    at = datetime(2024, 4, 3, 12, tzinfo=timezone.utc)
+    raw = "BTCUSDT دخول 100 وقف 90 هدف 110 هدف هدف 130"
+
+    def snapshot(source, *, on_progress, limits=None):
+        return PublicChannelSnapshot(source, datetime.now(timezone.utc),
+                                     (PublicPostSnapshot(21, at, raw, False, False),), 1, False)
+
+    record = {"mode": "SINGLE_TRUTH", "needs_review": True,
+              "partial_reasons": ["direction_missing", "target_price_missing"],
+              "reading": {"asset": "BTCUSDT", "side": None, "entry": "100",
+                          "stop_loss": "90", "targets": ["110", None, "130"],
+                          "market": "FUTURES"}}
+
+    async def extractor(_text, _actor):
+        decision = SimpleNamespace(outcome=AI_PARSED, failure_class=None,
+                                   data={"partial_reasons": list(record["partial_reasons"])})
+        return decision, dict(record)
+
+    await audit.execute_public_audit(key, sessions=sessions, read_source=snapshot,
+                                     extractor=extractor)
+    with sessions() as session:  # fresh session: what actually persisted
+        saved = audit.public_audit_status(session, actor_id=1, audit_id=key)
+        assert saved["phase"] == "FINISHED"
+        assert saved["report"]["denominator"] == 1
+        assert saved["report"]["fully_replayed"] == 0
+        receipt = session.scalars(select(HistoricalForwardReceipt)).one()
+        meta = receipt.metadata_json or {}
+        assert meta["ai_routing"]["reading"]["targets"] == ["110", None, "130"]
+        item = meta["channel_audit_item"]
+        assert item["targets"] == ["110", None, "130"]  # TP2 absent, TP3 not renumbered
+        assert item["asset"] == "BTCUSDT" and item["side"] is None
+        assert set(item["partial_reasons"]) == {"direction_missing", "target_price_missing"}

@@ -1300,11 +1300,26 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                         route = record.get("reader_route") or (record.get("model_info") or {}).get("route")
                         if route:
                             item["reader_route"] = str(route)[:120]
+                        # Partial readings persist end to end (plan 3.4 v2):
+                        # the full reader record and its fields (priceless
+                        # target kept as explicit null, never renumbered)
+                        # are saved on the receipt/item on EVERY settlement
+                        # path, not only inside replay, so a fresh DB read
+                        # after FINISHED still holds what was read.
+                        reading = record.get("reading")
+                        if isinstance(reading, dict):
+                            item["reading"] = reading
+                            for field in ("asset", "side", "entry", "stop_loss", "targets", "market"):
+                                if field in reading:
+                                    item.setdefault(field, reading[field])
                     item.setdefault("published_at", _iso(receipt.source_message_timestamp))
                     link = _meta(batch).get("link")
                     if link and receipt.source_message_id is not None:
                         item.setdefault("source_uri", f"{link}/{receipt.source_message_id}")
-                    receipt.metadata_json = {**(receipt.metadata_json or {}), "channel_audit_item": item}
+                    _meta_out = {**(receipt.metadata_json or {}), "channel_audit_item": item}
+                    if isinstance(record, dict) and record:
+                        _meta_out["ai_routing"] = record
+                    receipt.metadata_json = _meta_out
             # Shield + wait through cancellation: the settlement thread is
             # resolved before the writer (and the seal) can proceed.
             task = asyncio.ensure_future(asyncio.to_thread(write))
