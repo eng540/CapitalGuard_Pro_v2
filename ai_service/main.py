@@ -145,7 +145,7 @@ def _serialize_data_for_response(data: Dict[str, Any]) -> Dict[str, Any]:
         "targets": [
             {
                 "price": str(t.get("price")) if t.get("price") is not None else None,  # absent price stays absent, never "0"
-                "close_percent": t.get("close_percent", 0.0)
+                "close_percent": t.get("close_percent")
             } for t in targets
         ],
         "leverage": str(data.get("leverage")) if data.get("leverage") is not None else None,
@@ -208,6 +208,7 @@ async def parse_trade_text(request: ParseRequest):
                 parser_path_used=result_dict.get("parser_path_used"),
                 error_code=result_dict.get("error_code"),
                 historical_target_observation=(result_dict.get("historical_target_observation") if request.historical_study else None),
+                analysis=result_dict.get("analysis"),
             )
 
     except HTTPException:
@@ -312,6 +313,14 @@ async def parse_trade_image(request: ImageParseRequest):
                 headers=headers,
             )
 
+        if result_dict.get("status") == "success" and result_dict.get("chart_levels"):
+            return ParseResponse(
+                status="success", data=None,
+                chart_levels=ChartLevelsData(**result_dict["chart_levels"]),
+                model_info=result_dict.get("model_info"),
+                parser_path_used=result_dict.get("parser_path_used"),
+                analysis=result_dict.get("analysis"),
+            )
         if result_dict.get("status") == "success":
             # ✅ (v3.1) Serialize Decimals to strings for the response
             serialized_data = _serialize_data_for_response(result_dict.get("data"))
@@ -326,6 +335,7 @@ async def parse_trade_image(request: ImageParseRequest):
                 error=result_dict.get("error", "Unknown error"),
                 parser_path_used=result_dict.get("parser_path_used"),
                 error_code=result_dict.get("error_code"),
+                analysis=result_dict.get("analysis"),
             )
 
     except HTTPException:

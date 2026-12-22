@@ -82,6 +82,7 @@ class ParsingManager:
                             "historical_target_observation": llm_result["__historical_target_observation__"]}
                 if llm_result and llm_result.get("__error_code__"):
                     self.error_code = llm_result["__error_code__"]
+                    self.analysis = llm_result.get("__analysis__")
                     self.parser_path_used = self.error_code
                     self.parsed_data = None
                 elif llm_result:
@@ -120,6 +121,7 @@ class ParsingManager:
                 "parser_path_used": self.parser_path_used,
                 "latency_ms": latency_ms,
                 "error_code": self.error_code,
+                "analysis": getattr(self, "analysis", None),
                 "model_info": self.model_info,
             }
         else:
@@ -135,6 +137,7 @@ class ParsingManager:
                 "parser_path_used": self.parser_path_used,
                 "latency_ms": latency_ms,
                 "error_code": self.error_code,
+                "analysis": getattr(self, "analysis", None),
             }
 
     async def analyze_image(self) -> Dict[str, Any]:
@@ -150,6 +153,7 @@ class ParsingManager:
             
             if vision_result and vision_result.get("__error_code__"):
                 self.error_code = vision_result["__error_code__"]
+                self.analysis = vision_result.get("__analysis__")
                 self.parser_path_used = self.error_code
                 self.parsed_data = None
                 try:
@@ -174,7 +178,7 @@ class ParsingManager:
 
         # --- Chart-levels second pass (design v5 Part 3) ---
         # Deterministic trigger: the strict parse ended in the structured `no_signal` content verdict.
-        if not self.parsed_data and self.error_code == "no_signal" and chart_levels_parser.chart_reading_enabled():
+        if not self.parsed_data and self.error_code in ("no_signal", "non_trade_analysis") and chart_levels_parser.chart_reading_enabled():
             try:
                 chart = await chart_levels_parser.parse_chart_levels(self.image_url)
             except Exception as exc:
@@ -209,6 +213,10 @@ class ParsingManager:
                 "parser_path_used": self.parser_path_used,
                 "latency_ms": latency_ms,
                 "error_code": self.error_code,
+                # A conditional-analysis verdict must survive a successful
+                # chart-levels pass, or the review card disappears exactly
+                # when levels were read (reviewer blocker, phase 10).
+                "analysis": getattr(self, "analysis", None),
             }
         else:
             return {
@@ -223,6 +231,7 @@ class ParsingManager:
                 "parser_path_used": self.parser_path_used,
                 "latency_ms": latency_ms,
                 "error_code": self.error_code,
+                "analysis": getattr(self, "analysis", None),
                 "no_signal_routes": self.no_signal_routes,
             }
 #--- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: ai_service/services/parsing_manager.py ---

@@ -40,7 +40,7 @@ class TargetResponse(BaseModel):
     يتم إرجاع الأسعار كنصوص (strings) لضمان الدقة عند عبور JSON.
     """
     price: Optional[str] = None  # explicitly absent target price: never an invented zero, position kept
-    close_percent: float = 0.0
+    close_percent: Optional[float] = None  # null = share not stated, never 0
 
 class EntryLevelResponse(BaseModel):
     """One AI-carried entry level as written; weight_pct null = not stated, never completed locally."""
@@ -118,6 +118,7 @@ class ParseResponse(BaseModel):
     model_info: Optional[Dict[str, Any]] = None  # {provider, model, route} when flat; nested {first, second, independent} for chart dual-reads
     historical_target_observation: Optional[HistoricalTargetObservation] = None
     chart_levels: Optional[ChartLevelsData] = None  # image-only levels read; present only when data is None
+    analysis: Optional[Dict[str, Any]] = None  # conditional-analysis understanding (asset/condition/summary); never a trade input
 
 # ❌ REMOVED: CorrectionResponse
 # ❌ REMOVED: TemplateSuggestResponse

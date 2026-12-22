@@ -459,7 +459,10 @@ async def route_text_ai_first(
             return RoutingDecision(NON_SIGNAL, False, "UNPARSED", "ai_service", {}, "AI_NO_SIGNAL_SUSPECT")
         if reply.get("status") == "error" and not reply.get("data") and code == "non_trade_analysis":
             # Positive commentary classification, not an AI/provider failure and never a trade input.
-            return RoutingDecision(NON_SIGNAL, False, "UNPARSED", "ai_service", {}, "AI_NON_TRADE_ANALYSIS")
+            _analysis = reply.get("analysis") if isinstance(reply.get("analysis"), dict) else {}
+            return RoutingDecision(NON_SIGNAL, False, "UNPARSED", "ai_service",
+                                   {"message_kind": "ANALYSIS", "analysis": _analysis},
+                                   "AI_NON_TRADE_ANALYSIS")
         # ai-service contract (tests/test_ai_service_error_contract.py): a "no recognisable signal" answer is
         # status=error with NO error_code (or error_code=no_signal); every real failure carries a code.
         answered_no_signal = code == "no_signal" \
@@ -674,6 +677,13 @@ async def _route_image_once(
                 return ImageDecision(NON_SIGNAL, False, None, "AI_NON_TRADE_ANALYSIS")
         if isinstance(data, dict) and any(data.get(k) not in (None, "", [], {}) for k in ("asset", "side", "entry", "stop_loss", "targets")):
             return ImageDecision(AI_PARSED, True, reply)
+        # Conditional technical analysis survives a successful chart-levels
+        # pass (data=None, levels read): it is named for a review card
+        # outside the lab too, never AI_NO_SIGNAL and never staged. The
+        # chart_levels payload rides along for the card; lab permissions
+        # are not widened (no CHART_LEVELS record outside allowed chats).
+        if reply.get("error_code") == "non_trade_analysis" or isinstance(reply.get("analysis"), dict):
+            return ImageDecision(NON_SIGNAL, False, reply, "AI_NON_TRADE_ANALYSIS")
         # A levels-only reading is never a trade signal. The gate is applied here, at the decision layer, before the
         # outcome exists (reviewer 2026-12-01): a chat outside the list gets today's exact NON_SIGNAL behavior and
         # the chart_levels payload never leaves routing.
@@ -681,6 +691,9 @@ async def _route_image_once(
             return ImageDecision(CHART_LEVELS, False, reply)
         return ImageDecision(NON_SIGNAL, False, None, "AI_NO_SIGNAL")
     code = reply.get("error_code")
+    if code == "non_trade_analysis":
+        # Conditional technical analysis: named for a review card, never staged.
+        return ImageDecision(NON_SIGNAL, False, reply, "AI_NON_TRADE_ANALYSIS")
     if code == "malformed_output":
         return ImageDecision(NON_SIGNAL, False, None, "AI_MALFORMED_OUTPUT")
     if code in AI_FAILURE_ERROR_CODES:
@@ -724,7 +737,7 @@ async def route_text_ai_first_verified(local, text, ai_call, consistency=None, d
 
     import time as _time
 
-    best, best_unread = None, None
+    best, best_unread, best_carry = None, None, None
     started = _time.monotonic()
     for attempt_no in range(READ_ATTEMPTS):
         remaining = deadline_seconds - (_time.monotonic() - started)
@@ -735,17 +748,30 @@ async def route_text_ai_first_verified(local, text, ai_call, consistency=None, d
                                              **({"retain_missing_stop": True} if retain_missing_stop else {}))
         if decision.outcome != AI_PARSED:
             if best is None or best.outcome != AI_PARSED:
-                best, best_unread = decision, []
+                best, best_unread, best_carry = decision, [], []
             if getattr(decision, "failure_class", None) == "AI_UNUSABLE_DATA":
                 continue  # the model answered but left a required field empty (stop, targets): ask again
             if getattr(decision, "failure_class", None) in ("AI_NO_SIGNAL", "AI_NO_SIGNAL_SUSPECT") and _plan_suspect(text):
                 continue  # plan vocabulary + numbers but "no signal": suspect verdict, ask again before refusing
             break  # failure or no-signal: the retry queue and the sweeper own the next attempt
         unread = unread_numbers(text, decision.data)
+        # Written shares / entry weights / entry levels the reading did not
+        # carry are percentages and legs, which unread_numbers deliberately
+        # skips: the evidence gate flags them (never fills them locally), and
+        # that flag re-asks the AI within the same attempt budget. A reading
+        # that carries them complete is preferred over one that does not.
+        from capitalguard.application.services.historical_structured_review import source_review as _sr
+        _carry_issues = [code for code, _f in _sr({"final_reading": decision.data}, text)["issues"]
+                         if code in {"SHARES_NOT_CARRIED", "MULTI_ENTRY",
+                                     "ENTRY_WEIGHTS_UNRESOLVED", "ENTRY_WEIGHTS_INVALID"}]
+        # Carry issues drive the re-ask and the choice of best reading, but
+        # they are not unread numbers and never enter that stored list.
         if (best is None or best.outcome != AI_PARSED
-                or (decision.data.get("stop_loss") is not None, market_carried(decision), -len(unread)) >
-                   (best.data.get("stop_loss") is not None, market_carried(best), -len(best_unread))):
-            best, best_unread = decision, unread
-        if not unread and decision.data.get("stop_loss") is not None and market_carried(decision):
+                or (decision.data.get("stop_loss") is not None, market_carried(decision),
+                    -len(unread), -len(_carry_issues)) >
+                   (best.data.get("stop_loss") is not None, market_carried(best),
+                    -len(best_unread or []), -len(best_carry or []))):
+            best, best_unread, best_carry = decision, unread, _carry_issues
+        if not unread and not _carry_issues and decision.data.get("stop_loss") is not None and market_carried(decision):
             break
     return best, list(best_unread or [])

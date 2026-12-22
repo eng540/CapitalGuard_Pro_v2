@@ -348,7 +348,9 @@ class HistoricalSignalMaterializationService:
                     **({"stop_close": stop_close} if stop_close else {}),
                     **({"entry_levels": entry_levels} if entry_levels else {}),
                     **({"entry_weights_conflicting": True} if entry_weights_conflicting else {}),
-                    **({"entry_high": str(entry_high)} if entry_high not in (None, "") else {}),
+                    # A weighted ladder is not a zone: its second level must
+                    # never be stored as the zone bound (phase-10 defect ب).
+                    **({"entry_high": str(entry_high)} if entry_high not in (None, "") and not entry_levels else {}),
                     **({"relative_target_basis": relative_basis} if relative_basis is not None else {}),
                 },
             )

@@ -150,6 +150,55 @@ def _plain_number(value):
     return text.rstrip("0").rstrip(".") if "." in text else text
 
 
+
+def duplicate_reprocess_plan(canonical_targets, fresh_reading) -> dict | None:
+    """Phase-10 (ح): a re-received duplicate whose stored reading has defective
+    shares (absent/zero/unobserved/conflicting) is reprocessed from the fresh
+    AI reading when that reading carries complete observed shares bound to
+    the same target prices. The original record is never mutated or deleted,
+    the duplicate stays outside the measurement denominator, and the lineage
+    is declared. Returns {targets, entry_levels, lineage} or None."""
+    if not isinstance(fresh_reading, dict):
+        return None
+    canonical = [t for t in (canonical_targets or []) if isinstance(t, dict)]
+    fresh = [t for t in (fresh_reading.get("targets") or []) if isinstance(t, dict)]
+    if not canonical or len(canonical) != len(fresh) or len(fresh) < 2:
+        return None
+    def _dec(v):
+        try:
+            return Decimal(str(v).replace(",", ""))
+        except Exception:
+            return None
+    if any(_dec(c.get("price")) is None or _dec(c.get("price")) != _dec(f.get("price"))
+           for c, f in zip(canonical, fresh)):
+        return None
+    def _complete(rows, *, observed_required):
+        shares = [_dec(r.get("close_percent", r.get("pct"))) for r in rows]
+        if any(v is None or v <= 0 or v > 100 for v in shares):
+            return None
+        if observed_required and any(r.get("pct_observed") is not True and r.get("share_source") != "STATED"
+                                     for r in rows):
+            return None
+        total = sum(shares)
+        return shares if Decimal("99.9") <= total <= Decimal("100") else None
+    if _complete(canonical, observed_required=False) is not None and all(
+            c.get("pct_observed") is True or c.get("share_source") == "STATED" for c in canonical):
+        return None  # stored shares already complete and observed: plain reuse
+    fresh_shares = _complete(fresh, observed_required=True)
+    if fresh_shares is None:
+        return None
+    targets = [{"price": str(_dec(f.get("price"))), "close_percent": float(share),
+                "pct_observed": True, "share_source": "STATED", "index": i}
+               for i, (f, share) in enumerate(zip(fresh, fresh_shares), 1)]
+    levels = [lv for lv in (fresh_reading.get("entry_levels") or []) if isinstance(lv, dict)]
+    entry_levels = levels if len(levels) >= 2 else None
+    return {"targets": targets, "entry_levels": entry_levels,
+            "lineage": {"reason": "DUPLICATE_REPROCESS_DEFECTIVE_SHARES",
+                        "shares_pct": [str(x) for x in fresh_shares],
+                        "reader_version": fresh_reading.get("reader_version"),
+                        "denominator": 0}}
+
+
 class HistoricalForwardingService:
     """Stages user-forwarded Telegram messages for historical review only."""
 
@@ -320,6 +369,7 @@ class HistoricalForwardingService:
         source_message_id: int,
         requesting_user_id: int | None = None,
         content_hash: str | None = None,
+        fresh_reading: dict | None = None,
     ) -> dict[str, Any] | None:
         """Resolve duplicate identity by Telegram source chat + message ID.
 
@@ -488,8 +538,23 @@ class HistoricalForwardingService:
             replay_payload["assumed_market"] = assumed
             replay_payload["market_fallback"] = bool(result.get("market_fallback"))
             measured: dict[str, Any] = {}
+            _plan = duplicate_reprocess_plan(signal.targets, fresh_reading)
+            _signal_for_measure = signal
+            if _plan is not None:
+                # Reprocess from the fresh reading's shares; original signal
+                # row untouched, duplicate remains outside the denominator.
+                from types import SimpleNamespace as _NS
+                _signal_for_measure = _NS(entry=signal.entry, stop_loss=signal.stop_loss,
+                                          side=signal.side, targets=_plan["targets"],
+                                          market=signal.market,
+                                          decision_timestamp=signal.decision_timestamp)
+                canonical_signal_payload["targets"] = _plan["targets"]
+                if _plan.get("entry_levels"):
+                    canonical_signal_payload["entry_levels"] = _plan["entry_levels"]
+                    canonical_signal_payload.pop("entry_high", None)
+                replay_payload["reprocess_lineage"] = _plan["lineage"]
             HistoricalForwardingService._attach_measurement(
-                measured, signal, result.get("events") or [],
+                measured, _signal_for_measure, result.get("events") or [],
                 {"run": replay, "assumed_market": assumed, "market_fallback": replay_payload["market_fallback"]},
                 str(replay.status), HistoricalForwardingService._utc(signal.decision_timestamp),
             )
@@ -509,6 +574,7 @@ class HistoricalForwardingService:
             "previous_semantic_projection": dict((own_receipt.metadata_json or {}).get("semantic_projection") or {}) if own_receipt is not None else {},
             "previous_decision_reading": dict((own_receipt.metadata_json or {}).get("decision_reading") or {}) if own_receipt is not None else {},
             "status": "ALREADY_REGISTERED",
+            "reprocess_lineage": (replay_payload or {}).get("reprocess_lineage"),
         }
 
     @staticmethod
@@ -953,6 +1019,14 @@ class HistoricalForwardingService:
             high = entry_high_from_metadata(getattr(receipt, "metadata_json", None), signal.entry, signal.stop_loss)
             if high is None:
                 return budget
+            # Weighted Entry 1 / Entry 2 legs in the source are a ladder, not
+            # a zone, even when the reading carried them as entry+entry_high:
+            # the zone overlay must not replace the weighted plan (defect ب).
+            # Local evidence only blocks the overlay; it supplies no value.
+            from .historical_structured_review import _entry_leg_evidence
+            _legs = _entry_leg_evidence(getattr(receipt, "raw_text", "") or "")
+            if len(_legs) >= 2 and all(leg.get("weight_pct") for leg in _legs):
+                return budget
             run = replay.get("run") if isinstance(replay, dict) else None
             kept = replay.get("measurement_candles") if isinstance(replay, dict) else None
             prov = provider
@@ -1027,6 +1101,11 @@ class HistoricalForwardingService:
             def _share(t: dict):
                 if t.get("close_percent") is None or t.get("pct_assumed") is True:
                     return None  # unknown (or legacy assumed): never zero, never official
+                if t.get("close_percent") in (0, 0.0, "0", "0.0", "0.00") and t.get("pct_observed") is not True:
+                    # Legacy stored default: an unobserved zero is absence, not a
+                    # stated conflicting share (phase-10: correct written shares
+                    # showed "conflicting, residual 100%" from stored zeros).
+                    return None
                 try:
                     return Decimal(str(t.get("close_percent"))) / 100
                 except Exception:  # noqa: BLE001 - malformed share -> NaN -> SHARES_INVALID downstream
@@ -1464,14 +1543,20 @@ class HistoricalForwardingService:
                 duplicate_count += 1
                 resolution = (receipt.metadata_json or {}).get("duplicate_resolution") or {}
                 if receipt.source_chat_id is not None and receipt.source_message_id is not None:
+                    _md = receipt.metadata_json or {}
+                    _fresh = (_md.get("decision_reading")
+                              or ((_md.get("ai_routing") or {}).get("final_reading")) or None)
                     refreshed = self._duplicate_resolution(
                         session, source_chat_id=int(receipt.source_chat_id),
                         source_message_id=int(receipt.source_message_id),
                         requesting_user_id=receipt.forwarding_user_id,
+                        fresh_reading=_fresh if isinstance(_fresh, dict) else None,
                     )
                     if refreshed is not None:
                         resolution = refreshed
-                        receipt.metadata_json = {**(receipt.metadata_json or {}), "duplicate_resolution": resolution}
+                        receipt.metadata_json = {**(receipt.metadata_json or {}), "duplicate_resolution": resolution,
+                                                 **({"reprocess_lineage": resolution["reprocess_lineage"]}
+                                                    if resolution.get("reprocess_lineage") else {})}
                         session.flush()
                 replay = resolution.get("replay") or {}
                 replay_status = str(replay.get("replay_status") or "")
@@ -1491,10 +1576,14 @@ class HistoricalForwardingService:
                             # Re-read the resolution so market/measurement match the
                             # run that now stands, never the superseded one.
                             if receipt.source_chat_id is not None and receipt.source_message_id is not None:
+                                _md2 = receipt.metadata_json or {}
+                                _fresh2 = (_md2.get("decision_reading")
+                                           or ((_md2.get("ai_routing") or {}).get("final_reading")) or None)
                                 refreshed = self._duplicate_resolution(
                                     session, source_chat_id=int(receipt.source_chat_id),
                                     source_message_id=int(receipt.source_message_id),
                                     requesting_user_id=receipt.forwarding_user_id,
+                                    fresh_reading=_fresh2 if isinstance(_fresh2, dict) else None,
                                 )
                                 if refreshed is not None and (refreshed.get("replay") or {}).get("run_id") == healed_run.id:
                                     resolution = refreshed
@@ -1545,6 +1634,7 @@ class HistoricalForwardingService:
                     "measurement": replay.get("measurement"),
                     "replay_run_id": replay.get("run_id"),
                     "duplicate": True,
+                    "reprocess_lineage": resolution.get("reprocess_lineage") or replay.get("reprocess_lineage"),
                     "previous_receipt_id": resolution.get("previous_receipt_id"),
                     "canonical_message_id": resolution.get("canonical_message_id"),
                     "message": "SOURCE_MESSAGE_ALREADY_REGISTERED",

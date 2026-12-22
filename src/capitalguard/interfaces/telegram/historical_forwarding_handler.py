@@ -654,6 +654,41 @@ def _build_auto_single_result_card(candidate, **kwargs):
     return build_single_result_card(candidate, **kwargs)
 
 
+def _fallback_item_cards(batch_id, reason_ar: str) -> list:
+    """One individual card per saved receipt when batch finalization itself
+    fails/times out (phase-10 ZK: a bare generic line, no card). Values come
+    from the stored reading only; the simulation state is named, never faked."""
+    cards = []
+    try:
+        from sqlalchemy import select as _select
+        with independent_read_session() as session:
+            receipts = session.execute(
+                _select(HistoricalForwardReceipt)
+                .where(HistoricalForwardReceipt.batch_id == batch_id)
+                .order_by(HistoricalForwardReceipt.id)
+            ).scalars().all()
+            for receipt in receipts:
+                md = dict(receipt.metadata_json or {})
+                reading = dict(md.get("decision_reading") or {})
+                if not reading:
+                    reading = dict((md.get("semantic_projection") or {}).get("canonical") or {})
+                    if reading.get("direction") and not reading.get("side"):
+                        reading["side"] = reading["direction"]
+                if not any(reading.get(k) not in (None, "", []) for k in ("asset", "side", "entry", "targets")):
+                    cards.append("⚠️ رسالة محفوظة لم تكتمل قراءتها بعد؛ " + reason_ar)
+                    continue
+                card = build_single_result_card(
+                    reading, temporal_route="HISTORICAL_CANDIDATE",
+                    source_timestamp=receipt.source_message_timestamp,
+                    source_title=md.get("source_title") or "المصدر",
+                    replay_result={"status": "FAILED", "replay_status": "FAILED"},
+                    value_warnings=(reason_ar,))
+                cards.append(card.text)
+    except Exception as exc:  # fallback must never raise into the error path
+        log.warning("fallback item cards failed batch=%s error_type=%s", batch_id, type(exc).__name__)
+    return cards
+
+
 async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
     data = context.job.data or {}
     batch_id = data.get("batch_id")
@@ -807,6 +842,12 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                             parsed_assets.append(str(asset))
                         extracted_item = dict(parsed_data)
                         extracted_item["_receipt_id"] = record_metadata.get("forwarding_receipt_id")
+                        # Batch cards carry the same source time and structured
+                        # review as the single card (phase-10: "وقت النشر: —"
+                        # and weighted levels lost on batch cards).
+                        extracted_item["_source_timestamp"] = (record_metadata.get("source_message_timestamp")
+                                                              or record_metadata.get("source_timestamp"))
+                        extracted_item["_structured_review"] = semantic_projection.get("structured_review") or {}
                         extracted_item["_semantic_status"] = semantic_projection.get("status")
                         if parsed_data.get("semantic_status") == READING_STATUS and not single_truth_record(session, record_metadata.get("forwarding_receipt_id"), HistoricalForwardReceipt):
                             extracted_item["_needs_review"] = True  # the card says: not matched with the source yet (single truth: only its own record decides)
@@ -1069,6 +1110,8 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                         _card = build_single_result_card(
                             _item,
                             temporal_route="HISTORICAL_CANDIDATE",
+                            source_timestamp=_item.get("_source_timestamp"),
+                            provenance={"structured_review": _item.get("_structured_review") or {}},
                             source_title=source_label,
                             replay_result=_item.get("_replay"),
                             possible_duplicate_of=_item.get("_possible_duplicate_of"),
@@ -1130,6 +1173,13 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
             edited = False
         if not edited:
             await context.bot.send_message(chat_id=chat_id, text=error_text, reply_to_message_id=_slot.get("reply_to"), allow_sending_without_reply=True)
+        # A card for every saved recommendation even when finalization failed.
+        _reason_ar = ("استغرق تجهيز المحاكاة أكثر من الحد المسموح؛ الاستخراج محفوظ ويمكن إعادة المحاولة لاحقًا."
+                      if isinstance(exc, asyncio.TimeoutError)
+                      else "تعذّر إكمال تجهيز المحاكاة الآن؛ الاستخراج محفوظ ويمكن إعادة المحاولة لاحقًا.")
+        for _card_text in await asyncio.to_thread(_fallback_item_cards, batch_id, _reason_ar):
+            await _send_historical_html(context.bot, chat_id=chat_id, text=_card_text,
+                                        reply_to_message_id=_slot.get("reply_to"))
     finally:
         _auto_slots(context).pop(slot_key, None)
         if correction_receipt_id is None and context.user_data.get(AUTO_BATCH_KEY) == batch_id:
@@ -1200,7 +1250,8 @@ def _json_safe_reading(data) -> dict:
             return v
         return str(v)
 
-    keep = ("asset", "side", "entry", "stop_loss", "targets", "market", "leverage", "unit_fix")
+    keep = ("asset", "side", "entry", "stop_loss", "targets", "market", "leverage", "unit_fix",
+            "entry_levels", "entry_high", "entry_kind", "stop_close")  # weighted levels are plan values, never dropped
     return {k: conv((data or {}).get(k)) for k in keep if (data or {}).get(k) not in (None, "", [])}
 
 
@@ -1223,7 +1274,7 @@ def _card_data_with_reading(parsed_data: dict, materialized_data: dict, reading:
         # market key, so without this the card says "unspecified" for a market the first card showed.
         merged["market"] = parsed_data["market"]
     high = (materialized_data or {}).get("entry_high")
-    if high and not merged.get("entry_high") and str((materialized_data or {}).get("entry")) == str(merged.get("entry")):
+    if high and not merged.get("entry_high") and not merged.get("entry_levels") and str((materialized_data or {}).get("entry")) == str(merged.get("entry")):
         merged["entry_high"] = high  # same entry in both sources: the stated range's second price is display-only
     if (materialized_data or {}).get("stop_close") and not merged.get("stop_close"):
         merged["stop_close"] = materialized_data["stop_close"]
@@ -1263,6 +1314,30 @@ def _mark_market_assumption(parsed_data: dict, semantic_projection: dict) -> dic
 def _all_empty(data) -> bool:
     d = data or {}
     return not (d.get("asset") or d.get("side") or d.get("entry") is not None or d.get("stop_loss") is not None or d.get("targets"))
+
+
+def conditional_analysis_card(caption, analysis) -> str:
+    """Review card for conditional technical analysis (phase-10 ARK): what was
+    understood, the undefined condition named, no entry/stop invented, no
+    activation, no performance, not saved as a recommendation."""
+    from html import escape as _esc
+    analysis = analysis if isinstance(analysis, dict) else {}
+    lines = ["تحليل فني مشروط — بطاقة مراجعة", ""]
+    if analysis.get("asset"):
+        lines.append(f"الأصل كما قُرئ: {_esc(str(analysis['asset']))}")
+    if analysis.get("summary"):
+        lines.append(f"ما فُهم: {_esc(str(analysis['summary']))}")
+    if caption:
+        lines.append(f"التعليق كما كُتب: {_esc(str(caption)[:500])}")
+    if analysis.get("condition"):
+        lines.append(f"الشرط كما كُتب: {_esc(str(analysis['condition']))}")
+    else:
+        lines.append("شرط الثبات/التحقق غير معرّف في الرسالة بمستوى سعر أو إطار زمني.")
+    lines += [
+        "لا دخول مذكور ولا وقف خسارة مذكور، فلا خطة قابلة للتنفيذ أو المحاكاة.",
+        "لا تفعيل ولا أداء يُحسب لهذا التحليل، ولم يُحفظ كتوصية.",
+    ]
+    return "\n".join(lines)
 
 
 async def _reject_unstaged(message, outcome: str, failure_class=None, text_not_signal: bool = False,
@@ -1793,6 +1868,15 @@ async def direct_historical_forward_handler(
             if verdict_already_sent(db_session):
                 return
             mark_retry_done(db_session)
+            _text_analysis = (decision.data or {}).get("analysis") if decision is not None and isinstance(decision.data, dict) else None
+            _image_analysis = (image_decision.image_result or {}).get("analysis") if isinstance(image_decision.image_result, dict) else None
+            if image_decision.failure_class == "AI_NON_TRADE_ANALYSIS" or (
+                    decision is not None and decision.failure_class == "AI_NON_TRADE_ANALYSIS"):
+                await diagnostic.reply(
+                    message,
+                    conditional_analysis_card(forwarded_input.raw_text, _image_analysis or _text_analysis),
+                    "CONDITIONAL_ANALYSIS_REVIEW")
+                return
             await _reject_unstaged(
                 message,
                 image_decision.outcome,

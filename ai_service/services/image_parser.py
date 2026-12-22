@@ -82,7 +82,7 @@ analysis of one is message_kind ANALYSIS; never append USDT or invent an asset/s
 CRITICAL VALIDATION RULES:
 1. Partial completeness (same as text): return every stated field and null for what is not stated; a
 partial plan is read as stated, never completed by guessing and never voided for one missing field.
-Return {"message_kind":"ANALYSIS"} only when there is no tradable plan at all.
+Return {"message_kind":"ANALYSIS","asset":<asset as written or null>,"condition":<exact conditional phrase as written, or null>,"summary":<one line: what the analysis says>} only when there is no tradable plan at all; never invent a level for the condition.
 1a. Stop type: when the image/caption says the stop is a candle CLOSE ("daily close below", "H4 close",
 "إغلاق يومي", "SL 44800 / H4"), set "stop_close" to "1d"/"4h"/"1h" (H1/H4/D1 and 1h/4h/1d are the same
 frames); null for a plain price stop. Never infer it.
@@ -462,8 +462,11 @@ async def parse_with_vision(image_url: str, caption: str = "") -> Optional[Dict[
             if parsed_object.get("side") is not None and _canonical_side(parsed_object["side"]):
                 parsed_object["side"] = _canonical_side(parsed_object["side"])
             if str(parsed_object.get("message_kind") or "").strip().upper() == "ANALYSIS" and not any(
-                    parsed_object.get(k) not in (None, "", []) for k in ("asset", "entry", "stop_loss", "targets")):
-                return {"__error_code__": "non_trade_analysis"}
+                    parsed_object.get(k) not in (None, "", []) for k in ("entry", "stop_loss", "targets")):
+                _analysis = {k: (str(parsed_object[k]).strip()[:300]
+                                 if isinstance(parsed_object.get(k), str) and parsed_object[k].strip() else None)
+                             for k in ("asset", "condition", "summary")}
+                return {"__error_code__": "non_trade_analysis", "__analysis__": _analysis}
             try:
                 _plans = int(parsed_object.get("signal_count") or 1)
             except (TypeError, ValueError):

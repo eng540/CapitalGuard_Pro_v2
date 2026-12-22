@@ -117,7 +117,16 @@ def _simulation_start_line(replay: dict) -> str:
 def _partial_reason_line(replay: dict) -> str:
     """One specific Arabic reason for a replay that has no final result. Never the generic 'not finished' line."""
     if str(replay.get("status") or "").upper() == "REVIEW_REQUIRED" or str(replay.get("materialization_status") or "").upper() == "BLOCKED":
-        return "لا محاكاة بعد: تعذّر تأكيد مطابقة القيم المقروءة للنص."
+        _reason = str(replay.get("reason") or "")
+        _named = {
+            "AUTO_PROGRESS_BLOCKED:SEMANTIC_REVIEW_REQUIRED": "لا محاكاة بعد: القراءة لم تجتز فحص مطابقة القيم للنص (حقل ناقص أو متعارض في القراءة)؛ القيم المقروءة أعلاه محفوظة وتحتاج مراجعة أو إعادة إرسال.",
+            "AUTO_PROGRESS_BLOCKED:SINGLE_TRUTH_REVIEW_REQUIRED": "لا محاكاة بعد: القراءة الموحدة تحتاج مراجعة قبل المحاكاة؛ القيم المقروءة أعلاه محفوظة.",
+            "AUTO_PROGRESS_BLOCKED:DRAFT_NOT_FOUND": "لا محاكاة بعد: لم تُبنَ مسودة توصية من هذه الرسالة؛ الاستخراج محفوظ.",
+            "AUTO_PROGRESS_BLOCKED:REVISION_NOT_FOUND": "لا محاكاة بعد: لم يُربط نص الرسالة بسجلها؛ الاستخراج محفوظ.",
+            "AUTO_PROGRESS_BLOCKED:CANDIDATE_CONFLICT": "لا محاكاة بعد: قيم متعارضة في القراءة؛ الاستخراج محفوظ ويحتاج مراجعة.",
+            "PREVIOUS_RECEIPT_NOT_MATERIALIZED": "لا محاكاة بعد: السجل السابق لهذه الرسالة لم يتحول إلى توصية قابلة للمحاكاة؛ الاستخراج محفوظ.",
+        }.get(_reason)
+        return _named or "لا محاكاة بعد: تعذّر تأكيد مطابقة القيم المقروءة للنص؛ الاستخراج محفوظ ويحتاج مراجعة."
     reason = str(replay.get("failure_reason") or "")
     termination = str(replay.get("termination_reason") or "")
     if "no evidence" in reason:
@@ -294,8 +303,8 @@ def _format_targets(targets: Any, *, arabic: bool = False) -> str:
             if percentage is None and target.get("pct_observed") is not False and target.get("close_percent") is not None:
                 try:
                     _cp = float(target.get("close_percent"))
-                    if math.isfinite(_cp):
-                        percentage = f"{_cp:g}"  # a share the message itself stated
+                    if math.isfinite(_cp) and _cp > 0:
+                        percentage = f"{_cp:g}"  # a share the message itself stated; zero is absence
                 except (TypeError, ValueError) as _exc:
                     _log_swallowed(log, "presentation_adapter:share", _exc, level=logging.DEBUG)
             suffix = (f" (\u2066{_text(percentage)}%\u2069)" if arabic else f" ({_text(percentage)}%)") if percentage is not None else ""
@@ -409,7 +418,7 @@ def build_card(
         for level in weighted_levels if isinstance(level, dict))
     close_frames = [str(frame).upper() for frame in structure.get("stop_close_frames") or []]
     close_predicate = structure.get("stop_close_predicate") or {}
-    historical = normalized_route == "HISTORICAL_CANDIDATE"
+    historical = normalized_route in {"HISTORICAL_CANDIDATE", "TIMELINE_EVENT"}  # a timeline update is a historical card, never raw internal fields
     stop_label = "وقف الخسارة \u2066Stop Loss\u2069" if historical else "وقف الخسارة"
     entry_label = "الدخول \u2066Entry\u2069" if historical else "الدخول"
     close_line = f"{stop_label}: إغلاق شمعة " + _text(" / ".join(close_frames))
@@ -650,11 +659,13 @@ def build_single_result_card(
         callback_data_factory=callback_data_factory,
     )
     lines = [base.text]
-    historical = str(temporal_route or "").strip().upper() == "HISTORICAL_CANDIDATE"
+    historical = str(temporal_route or "").strip().upper() in {"HISTORICAL_CANDIDATE", "TIMELINE_EVENT"}
     replay = replay_result or {}
     duplicate = bool(replay.get("duplicate")) or str(replay.get("status") or "").upper() == "ALREADY_REGISTERED" or bool(_value(candidate, "_duplicate_resolution"))
     if duplicate:
         lines.append("♻️ سبق تسجيل هذه الرسالة من المصدر نفسه. لم تُنشأ توصية جديدة؛ النتيجة أدناه تخص السجل السابق.")
+        if replay.get("reprocess_lineage"):
+            lines.append("أُعيدت معالجة الحصص من قراءة الاستقبال الجديد لأن قراءة السجل السابق كانت ناقصة الحصص؛ السجل الأصلي لم يُحذف والمكررة خارج مقام القياس.")
     review_blocked = (str(replay.get("status") or "").upper() == "REVIEW_REQUIRED" or
                       str(replay.get("materialization_status") or "").upper() == "BLOCKED")
     if needs_review and not review_blocked:

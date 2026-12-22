@@ -263,7 +263,9 @@ def test_r3_zero_and_loss_wording():
     c = claim_from_stated({"stated_result_pct": "-3", "exit_price": "95"}, 90)
     assert c["final"] == "LOSS"
     assert claim_from_stated({"stated_result_pct": "-10", "exit_price": "90"}, 90)["final"] == "STOP"
-    assert claim_verdict(c, {"status": "CLOSED_STOP"}) == ("AGREE", "SAME_DIRECTION_LOSS")
+    # Phase-10 acceptance: a stated magnitude (-3%) with no measured
+    # magnitude never agrees on direction alone.
+    assert claim_verdict(c, {"status": "CLOSED_STOP"}) == ("UNVERIFIABLE", "NO_MEASUREMENT")
     assert claim_verdict(c, {"status": "CLOSED_TARGETS"}) == ("DIFFER", "CLAIM_LOSS_MEASURED_TARGETS")
     stop_m = measure(LONG, [ev("ACTIVATED", 0, "100"), ev("SL", 5, "90")], cs([(101, 99)] * 10))
     t = _text({"stated_result_pct": "-3", "exit_price": "95"}, stop_m)

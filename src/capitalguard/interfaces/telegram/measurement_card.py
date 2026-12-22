@@ -55,7 +55,7 @@ _VERDICT_WHY = {
     "NO_STATED_RESULT": "المصدر لم يذكر نتيجة", "NO_MEASUREMENT": "لا قياس متاح", "AMBIGUOUS_ORDER": "ترتيب الأحداث داخل شمعة غير قابل للتحقق",
     "ENTRY_NOT_REACHED": "السعر لم يصل إلى الدخول", "TARGET_COUNT": "عدد الأهداف المتحققة مختلف", "SAME_OUTCOME": "النتيجة نفسها",
     "SAME_DIRECTION": "الاتجاه نفسه: ربح", "SAME_DIRECTION_PART": "الاتجاه نفسه: ربح (الجزء المحقق فقط)", "SAME_DIRECTION_LOSS": "الاتجاه نفسه: خسارة",
-    "PARTIAL_COVERAGE": "تغطية جزئية", "ENTRY_UNCERTAIN": "الدخول أو ترتيب الأحداث غير مؤكد (انظر التحذيرات)", "LOSS_VS_OPEN": "الصفقة ما زالت مفتوحة عندنا", "STATED_NOT_COMPARABLE": "النتيجة المذكورة في المصدر لا تُقارن بنتيجة المحاكاة",
+    "PARTIAL_COVERAGE": "تغطية جزئية", "ENTRY_UNCERTAIN": "الدخول أو ترتيب الأحداث غير مؤكد (انظر التحذيرات)", "LOSS_VS_OPEN": "الصفقة ما زالت مفتوحة عندنا", "STATED_NOT_COMPARABLE": "النتيجة المذكورة في المصدر لا تُقارن بنتيجة المحاكاة", "CLAIM_MAGNITUDE_SIGN_DIFFER": "إشارة النتيجة المقاسة تخالف مقدار الادعاء",
 }
 _CLAIM_WORD = {"STOP": "وقف الخسارة", "TARGETS": "تحقق الأهداف", "OPEN": "مفتوحة", "PROFIT": "ربح", "LOSS": "خسارة", "ZERO": "صفر"}
 

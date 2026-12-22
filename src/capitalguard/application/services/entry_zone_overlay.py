@@ -35,6 +35,9 @@ def entry_high_from_metadata(receipt_metadata: Any, entry: Any, stop_loss: Any) 
     stored signal's (same rule the duplicate path uses)."""
     try:
         first = dict(((receipt_metadata or {}).get("semantic_projection") or {}).get("canonical") or {})
+        _stored_reading = dict(((receipt_metadata or {}).get("ai_routing") or {}).get("final_reading") or {})
+        if len(first.get("entry_levels") or []) >= 2 or len(_stored_reading.get("entry_levels") or []) >= 2:
+            return None  # weighted entry levels are not a zone (phase-10 defect ب)
         high = first.get("entry_high")
         if high in (None, ""):
             # same rule from the stored AI reading, so the stored record and the replay never disagree

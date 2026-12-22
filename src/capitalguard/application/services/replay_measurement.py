@@ -542,6 +542,11 @@ def claim_comparison(claim: dict | None, measurement: dict | None,
         return out
     status = measurement.get("status")
     pnl = _d(measurement.get("pnl_pct"))
+    # A stated magnitude is a magnitude claim, not a direction signal:
+    # without a measured magnitude there is no agreement to declare, even
+    # when the closing event matches (phase-10: LSK +0.95% / BTC +0.04% /
+    # XPL 0.00% all showed "متوافق (النتيجة نفسها)" with pnl unmeasured).
+    _stated_early = _d(claim.get("stated_pct"))
     # --- event verdict ---
     if status == "NOT_ENTERED":
         out["event_verdict"], out["event_reason"] = "DIFFER", "ENTRY_NOT_REACHED"
@@ -572,6 +577,20 @@ def claim_comparison(claim: dict | None, measurement: dict | None,
                 out["event_verdict"], out["event_reason"] = "DIFFER", "TARGET_COUNT"
             else:
                 out["event_verdict"], out["event_reason"] = "AGREE", "SAME_OUTCOME"
+    # A stated magnitude with no measured magnitude never agrees, even when
+    # the closing event matches; an event difference already named stands.
+    if _stated_early is not None and pnl is None and status != "NOT_ENTERED" \
+            and out["event_verdict"] == "AGREE":
+        out["event_verdict"] = "UNVERIFIABLE"
+        out["event_reason"] = "NO_MEASUREMENT"
+    if _stated_early is not None and pnl is not None and out["event_verdict"] == "AGREE" and (
+            (_stated_early > 0 and pnl <= 0) or (_stated_early < 0 and pnl >= 0)
+            or (_stated_early == 0 and pnl != 0)):
+        out["event_verdict"] = "DIFFER"
+        out["event_reason"] = "CLAIM_MAGNITUDE_SIGN_DIFFER"
+        out["magnitude_verdict"] = "DIFFER"
+        out["magnitude_reason"] = "MAGNITUDE_DIFFER"
+        return out
     # --- magnitude verdict ---
     stated = _d(claim.get("stated_pct"))
     if stated is None:
