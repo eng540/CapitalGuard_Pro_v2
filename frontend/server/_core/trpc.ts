@@ -6,6 +6,7 @@ import { NOT_ADMIN_ERR_MSG } from '@shared/const';
 import { initTRPC, TRPCError } from "@trpc/server";
 import superjson from "superjson";
 import { CoreAnalystConfirmRejected } from "../analyst-confirm-rejection";
+import { OwnerDecisionRefusal } from "../owner-decision-refusal";
 import { CoreAnalystPreviewRejected } from "../analyst-preview-rejection";
 import type { TrpcContext } from "./context";
 
@@ -27,6 +28,9 @@ const t = initTRPC.context<TrpcContext>().create({
     }
     if (error.cause instanceof CoreAnalystConfirmRejected) {
       return { ...shape, data: { ...shape.data, analystConfirmReason: error.cause.reason } };
+    }
+    if (error.cause instanceof OwnerDecisionRefusal) {
+      return { ...shape, data: { ...shape.data, ownerDecision: true } };
     }
     return shape;
   },

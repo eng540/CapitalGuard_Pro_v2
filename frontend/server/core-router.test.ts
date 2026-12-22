@@ -502,6 +502,77 @@ describe("owned position snapshot for risk assumptions", () => {
     expect(fetch.mock.calls[0][1]?.method).toBeUndefined();
     expect(setHeader).toHaveBeenCalledWith("Cache-Control","private, no-store");
   });
+  it("carries the owner's declared Arabic restriction reason verbatim, marked as an owner decision", async () => {
+    const reason = "عرض بيانات الحساب الخاصة مقيد حالياً بقرار المالك: صيانة مجدولة";
+    vi.stubGlobal("fetch",vi.fn(async () => Response.json(
+      {detail:{code:"WEB_PERSONAL_READS_PAUSED",message:reason}},{status:503})));
+    const error = await context().caller.capitalguard.core.traderSnapshot({accountId:101})
+      .then(() => null, error => error);
+    expect(error).toMatchObject({code:"FORBIDDEN",message:reason});
+    expect(error.cause).toMatchObject({ownerDecision:true});
+  });
+  it.each([
+    ["OWNER_CONTROL_UNAVAILABLE","تعذرت قراءة قيد المالك المحفوظ الآن؛ لم يُفترض فتح أو تقييد. أعد المحاولة."],
+    ["OWNER_CONTROL_SCHEMA_INCOMPATIBLE","إصدار قاعدة البيانات غير متوافق مع قيود المالك في هذه النسخة؛ لن تُخدم الأسطح المقيدة حتى تُرقّى الهجرة. لم يُفترض فتح أي سطح."],
+  ])("a policy-read failure (%s) is a read failure, never an owner restriction decision", async (code,message) => {
+    vi.stubGlobal("fetch",vi.fn(async () => Response.json(
+      {detail:{code,surface:"web_personal_reads",message}},{status:503})));
+    const error = await context().caller.capitalguard.core.traderSnapshot({accountId:101})
+      .then(() => null, error => error);
+    expect(error).toMatchObject({code:"SERVICE_UNAVAILABLE",message});
+    expect(error.cause?.ownerDecision).not.toBe(true);
+  });
+  it("does not present another surface's restriction envelope as this read's restriction", async () => {
+    vi.stubGlobal("fetch",vi.fn(async () => Response.json(
+      {detail:{code:"SURFACE_RESTRICTED_BY_OWNER",surface:"channel_audit",
+        message:"تدقيق القنوات مقيد حالياً بقرار المالك: سبب سطح آخر"}},{status:403})));
+    const error = await context().caller.capitalguard.core.traderSnapshot({accountId:101})
+      .then(() => null, error => error);
+    expect(error).toMatchObject({code:"FORBIDDEN",
+      message:"قراءة المراكز غير متاحة لهذا الحساب."});
+    expect(error.cause?.ownerDecision).not.toBe(true);
+    expect(JSON.stringify(error)).not.toContain("سبب سطح آخر");
+  });
+  it.each([500,503])("a generic Core %s without a restriction code stays a generic failure", async status => {
+    vi.stubGlobal("fetch",vi.fn(async () => Response.json({detail:"upstream private detail"},{status})));
+    const error = await context().caller.capitalguard.core.traderSnapshot({accountId:101})
+      .then(() => null, error => error);
+    expect(error).toMatchObject({code:"SERVICE_UNAVAILABLE",
+      message:"تعذّر التحقق من قراءة المراكز لهذا الحساب."});
+    expect(JSON.stringify(error)).not.toContain("upstream private detail");
+  });
+  it("a transport failure stays a generic failure with no invented restriction", async () => {
+    vi.stubGlobal("fetch",vi.fn(async () => { throw new TypeError("network down"); }));
+    await expect(context().caller.capitalguard.core.traderSnapshot({accountId:101}))
+      .rejects.toMatchObject({code:"SERVICE_UNAVAILABLE",
+        message:"تعذّر التحقق من قراءة المراكز لهذا الحساب."});
+  });
+  it("an actual Core timeout stays a generic failure with no invented restriction", async () => {
+    process.env.CAPITALGUARD_CORE_TIMEOUT_MS = "100";
+    try {
+      vi.stubGlobal("fetch",vi.fn((_url:string,init?:RequestInit) => new Promise((_resolve,reject) => {
+        init?.signal?.addEventListener("abort",() => reject(new Error("aborted")));
+      })));
+      await expect(context().caller.capitalguard.core.traderSnapshot({accountId:101}))
+        .rejects.toMatchObject({code:"SERVICE_UNAVAILABLE",
+          message:"تعذّر التحقق من قراءة المراكز لهذا الحساب."});
+    } finally { delete process.env.CAPITALGUARD_CORE_TIMEOUT_MS; }
+  });
+  it("one account's restriction never colours another account's successful read", async () => {
+    const reason = "عرض بيانات الحساب الخاصة مقيد حالياً بقرار المالك: صيانة مجدولة";
+    vi.stubGlobal("fetch",vi.fn(async (url:string) => url.endsWith("/123456")
+      ? Response.json({detail:{code:"WEB_PERSONAL_READS_PAUSED",message:reason}},{status:503})
+      : Response.json({ok:true,user:{telegram_id:654321},portfolio:{positions:[]}})));
+    await expect(context().caller.capitalguard.core.traderSnapshot({accountId:101}))
+      .rejects.toMatchObject({code:"FORBIDDEN",message:reason});
+    const ctx = coreContext();
+    const other = appRouter.createCaller({...ctx,
+      user:{...ctx.user!,id:102,openId:"telegram:654321",role:"trader"},
+      res:{setHeader:vi.fn()} as unknown as TrpcContext["res"]});
+    const read = await other.capitalguard.core.traderSnapshot({accountId:102});
+    expect(read).toMatchObject({ok:true,user:{telegram_id:654321},authorization:{accountId:102}});
+    expect(JSON.stringify(read)).not.toContain(reason);
+  });
 });
 
 describe("comparison of owned saved audit receipts", () => {

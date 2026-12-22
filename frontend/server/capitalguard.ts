@@ -20,7 +20,8 @@ import { adminProcedure, analystProcedure, ownUserTradeProcedure, protectedProce
 import {   coreCancelPendingUserTrade, coreCloseUserTrade, coreConfirmAnalystRecommendation, coreCreateHistoricalIntake, coreReadHistoricalIntakeOutcome, coreReadUserTradeCommandOutcome, coreCorrectHistoricalItem, coreGetAnalystAssets, coreGetAnalystDashboard, coreGetApprovedSignalDiscovery, coreGetSignalDiscovery, coreListHistoricalIntake, coreGetHistoricalIntakeReport, coreGetAnalystPublicationChannels, coreGetAnalystRecommendationPublication, coreGetAnalysts, coreGetHistoricalIntake, coreGetHistoricalTrustQuality, coreGetHistoricalTrustReadiness, coreGetOperationsFeed, coreGetPrice, coreGetR5Readiness, coreGetSignal, coreGetTraderHistorical, coreGetTraderReadModel, coreGetTraderRecommendationDetail, coreGetTraderRecommendationPaperProof, coreGetTraderRecommendations, coreIngestHistoricalEvidence, coreListOwnerReviewBatches, coreMoveUserTradeStopToBreakeven, corePartialCloseUserTrade, corePreviewAnalystRecommendation, corePreviewHistoricalBatchReview, coreReplayHistoricalSignalFromBinance, coreReplayReviewedBatchFromBinance, coreRetryHistoricalReplay, coreReviewHistoricalBatch, coreUpdatePendingUserTradeEntry, probeCoreHealth } from "./core-adapter";
 import { coreReadPrivateLedgerSummary, coreReadChannelFollowing, coreSetChannelFollowing, coreAssignAnalyst, coreReadRecommendationAttempt, coreReadWorkspaceRole, HISTORICAL_INTAKE_KEY_REQUIRED } from "./core-adapter";
 import { coreGetAnalystDossier, coreCompareAnalysts, coreGetAnalystProof, comparisonExplanation } from "./core-adapter";
-import { coreListOwnerControls, coreSetOwnerControl, ownerRestrictionMessage } from "./core-adapter";
+import { coreListOwnerControls, coreSetOwnerControl, ownerDecisionMessage, ownerPolicyReadFailureMessage, ownerRestrictionMessage } from "./core-adapter";
+import { OwnerDecisionRefusal } from "./owner-decision-refusal";
 
 const riskInput = z.object({
   capital: z.number().positive(),
@@ -344,13 +345,21 @@ export const capitalguardRouter = router({
     traderSnapshot: protectedProcedure.input(z.strictObject({accountId:z.number().int().positive()}).optional()).query(async ({ctx,input}) => {
       if (input && input.accountId !== ctx.user.id) throw new TRPCError({code:"FORBIDDEN",message:TELEGRAM_LAUNCH_REQUIRED});
       const actor = telegramIdFromWebSession(ctx.user.openId);
-      if (!input) return await coreGetTraderReadModel(actor) as Awaited<ReturnType<typeof coreGetTraderReadModel>> & {authorization?:{accountId:number}};
       ctx.res.setHeader("Cache-Control", "private, no-store");
       try {
         const read = await coreGetTraderReadModel(actor);
+        if (!input) return read as Awaited<ReturnType<typeof coreGetTraderReadModel>> & {authorization?:{accountId:number}};
         if (read.user?.telegram_id !== actor) throw new Error("CAPITALGUARD_POSITION_SCOPE_MISMATCH");
         return {...read,authorization:{accountId:ctx.user.id}};
       } catch (error) {
+        // An owner restriction decision reaches the trader with Core's
+        // declared Arabic reason verbatim, marked as a decision. A
+        // policy-read failure is a read failure, never a restriction.
+        // Everything else stays the generic failure it was.
+        const decision = ownerDecisionMessage(error, "web_personal_reads");
+        if (decision) throw new TRPCError({code:"FORBIDDEN",message:decision,cause:new OwnerDecisionRefusal(decision)});
+        const policyFailure = ownerPolicyReadFailureMessage(error, "web_personal_reads");
+        if (policyFailure) throw new TRPCError({code:"SERVICE_UNAVAILABLE",message:policyFailure});
         const {status} = (error ?? {}) as CoreCommandError;
         if (status === 403 || status === 404) throw new TRPCError({code:"FORBIDDEN",message:"قراءة المراكز غير متاحة لهذا الحساب."});
         throw new TRPCError({code:"SERVICE_UNAVAILABLE",message:"تعذّر التحقق من قراءة المراكز لهذا الحساب."});
