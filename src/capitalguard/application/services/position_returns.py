@@ -47,12 +47,19 @@ def position_result(entry: Any, side: str, exits: Optional[Sequence[dict]], leve
         rows.append((p, w))
     total = sum(w for _, w in rows)
     last = price_return_pct(entry, rows[-1][0], side)
-    if total > 100:
-        return {"basis": INCOMPLETE, "weighted_price_return_pct": None, "last_exit_price_return_pct": last}
+    # F-19 (owner): "weighted" only for complete exits. Incomplete exits are
+    # unresolved outside any weighted summary/denominator; the last-exit return
+    # is carried separately and labeled, never as the position result.
+    if total > 100 or abs(total - Decimal(100)) >= Decimal("0.05"):
+        return {"basis": INCOMPLETE, "closed_pct": total, "open_pct": Decimal(100) - total,
+                "weighted_price_return_pct": None, "last_exit_price_return_pct": last,
+                "last_exit_basis": "LAST_EXIT_ONLY", "denominator_eligible": False,
+                "disclosure_ar": "مخارج غير مكتملة — خارج الملخص الموزون والمقام؛ آخر خروج موسوم منفصل"}
     weighted = sum(price_return_pct(entry, p, side) * w for p, w in rows) / Decimal(100)
     lev = _d(leverage)
     return {"basis": WEIGHTED, "closed_pct": total, "open_pct": Decimal(100) - total,
             "weighted_price_return_pct": weighted, "last_exit_price_return_pct": last,
+            "last_exit_basis": "LAST_EXIT_ONLY", "denominator_eligible": True,
             "weighted_margin_return_pct": weighted * lev if lev and lev > 0 else None}
 
 
@@ -89,7 +96,9 @@ def close_fields(entry: Any, side: str, events: Sequence[Any], final_price: Any,
     q = lambda v: None if v is None else v.quantize(Decimal("0.0001"))
     if ok:
         return {"pnl_percentage": q(res["weighted_price_return_pct"]), "last_exit_pnl_percentage": q(last), "pnl_basis": WEIGHTED}
-    return {"pnl_percentage": None if current_pnl is None else current_pnl, "last_exit_pnl_percentage": q(last), "pnl_basis": INCOMPLETE}
+    # Incomplete exits store no official pnl (never the last-exit/current value
+    # relabeled); last exit is stored under its own labeled field only.
+    return {"pnl_percentage": None, "last_exit_pnl_percentage": q(last), "pnl_basis": INCOMPLETE}
 
 
 def recorded_recommendation_result(recommendation: Any) -> tuple[bool, Optional[Decimal]]:

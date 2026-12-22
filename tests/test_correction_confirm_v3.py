@@ -142,6 +142,7 @@ WEIGHTED_TEXT = "\n".join([
 READING = {
     "asset": "BTCUSDT", "side": "SHORT", "entry": "46568", "stop_loss": "46789.4835",
     "market": "FUTURES", "entry_kind": "LADDER",
+    "entry_levels": [{"price": "46568", "weight_pct": "60"}, {"price": "46650", "weight_pct": "40"}],
     "targets": [{"price": "46464.7842", "close_percent": 30, "pct_observed": True},
                 {"price": "46418.2263", "close_percent": 50, "pct_observed": True},
                 {"price": "46371.6684", "close_percent": 20, "pct_observed": True}],
@@ -154,10 +155,15 @@ def test_weighted_entry_resolved_not_multi_entry_blocked():
     assert review["issues"] == []
     assert review["entry_levels"] == [{"price": "46568", "weight_pct": "60"},
                                       {"price": "46650", "weight_pct": "40"}]
-    # Unweighted multi-entry stays a hard hold.
+    # Levels carried without weights: path levels stay, return unresolved;
+    # a second level absent from the reading hard-holds (raw never fills it).
     unweighted = WEIGHTED_TEXT.replace(" (60%)", "").replace(" (40%)", "")
-    review = source_review({"final_reading": READING}, unweighted)
-    assert ("MULTI_ENTRY", "entry") in review["issues"] and review["entry_levels"] == []
+    bare = {**READING, "entry_levels": [{"price": "46568"}, {"price": "46650"}]}
+    review = source_review({"final_reading": bare}, unweighted)
+    assert ("ENTRY_WEIGHTS_UNRESOLVED", "entry") in review["issues"] and review["entry_levels"] == []
+    absent = {k: v for k, v in READING.items() if k != "entry_levels"}
+    review = source_review({"final_reading": absent}, WEIGHTED_TEXT)
+    assert ("MULTI_ENTRY", "entry") in review["issues"] and review["entry_levels_all"] == []
 
 
 def test_weighted_entry_reaches_measured_result(db_session):

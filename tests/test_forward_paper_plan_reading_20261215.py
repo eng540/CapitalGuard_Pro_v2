@@ -197,7 +197,7 @@ def test_paper_format_uses_the_existing_reader_and_private_receipt_only(
         assert str(reading["entry"]) == "45000" and str(reading["stop_loss"]) == "44500"
         target, = reading["targets"]
         assert str(target["price"]) == "46000" and target["close_percent"] == 100
-        assert target["pct_observed"] is True
+        assert target["pct_observed"] is False  # 19:52: local evidence never upgrades a share
         assert receipt.metadata_json["historical_preview"]["source_verification"] == "VERIFIED_PROVENANCE"
         projection = receipt.metadata_json["semantic_projection"]
         assert projection["status"] == "SUCCESS", json.dumps(projection, ensure_ascii=False)
@@ -237,7 +237,7 @@ def test_paper_format_uses_the_existing_reader_and_private_receipt_only(
 
 
 @pytest.mark.parametrize("rows,price,share,observed", [
-    ("TP1: 46000 (100%)", 46000, 100, True),
+    ("TP1: 46000 (100%)", 46000, 100, False),  # unobserved in reading: never locally upgraded
     ("TP1: 46000", 46000, 100, False),
     ("TP1: 46000\nConfidence: 100%", 46000, 100, False),
     ("TP1: 46000\n100% each", 46000, 100, False),

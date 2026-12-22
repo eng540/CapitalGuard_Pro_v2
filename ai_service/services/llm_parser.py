@@ -9,7 +9,7 @@ import logging
 import re
 from typing import Optional, Dict, Any
 from services.parsing_utils import (
-    normalize_targets, _financial_consistency_check,
+    normalize_targets, normalize_entry_levels, _financial_consistency_check,
     _error_detail_types, _mentions_retry, _model_family, _headers_for_call, _post_with_retries, _quota_id, routed_call,
     configured_fallback_models, _safe_outer_json_extract, _extract_google_response, _extract_openai_response
 )
@@ -34,6 +34,11 @@ Mapping Rules:
   line written twice), "entry" is the first number written and "entry_high" is the second number written. A range or
   zone (one order inside a stated range) is entry_kind ZONE; separate "Entry 1 / Entry 2" orders are LADDER. Never merge
   or invent prices. Use null for "entry_high" only when the post states a single entry.
+- Entry levels: when the post lists separate entry orders (Entry 1 / Entry 2 / Entry 3 ..., or a compact entries list),
+  return EVERY level in written order as "entry_levels": [{"price": number, "weight_pct": number-or-null}, ...] with
+  entry_kind LADDER; "entry" is the first level's price. weight_pct is the allocation percent written for that level
+  (e.g. "Entry 1 - 45523 (40%)"); when no weight is written for a level return null for it — never invent, split or
+  complete weights. A single entry or a zone range returns "entry_levels": null.
 - Completeness: read the whole post and account for every price in it. Each price is an entry, an entry_high, the stop loss
   or a target. Never drop a price. A number with "%" is not a price. The asset is the ticker the post names.
 - Hold targets: a long-term / HODL / "hold" target, usually a range such as "HODL Target $0.38 - $0.50", is NOT a take-profit.
@@ -74,6 +79,7 @@ Output Format (Strict JSON):
   "entry": 50000.0,    // Number, or null when absent (partial plan) or entry is at the current price (MARKET, or ZONE from current price)
   "stop_loss": 49000.0,// Number only
   "entry_high": null,  // second independent entry level, or null
+  "entry_levels": null, // LADDER only: [{"price": number, "weight_pct": number-or-null}, ...] every level as written; else null
   "targets": [51000, 52000], // Array of numbers (ordinary take-profits only)
   "hold_target": null, // {"low": number, "high": number} or null
   "stop_close": null,  // "1d" | "4h" | "2h" | "1h" | "30m" | "15m" or null
@@ -191,6 +197,14 @@ def _normalize_llm_output(raw: str, *, direct_historical_text: bool = False) -> 
             return None
         data["market"] = canonical_market(market)
         data["targets"] = normalize_targets(data.get("targets"))
+        # The AI reading's own levels travel as written (price + stated weight
+        # or null); nothing downstream may complete them from the raw text.
+        _levels = normalize_entry_levels(data.get("entry_levels") or data.get("entries") or data.get("entry_terms"))
+        if len(_levels) >= 2:
+            data["entry_levels"] = _levels
+        else:
+            data.pop("entry_levels", None)
+        data.pop("entries", None); data.pop("entry_terms", None)
         if any(t.get("price") is None for t in data["targets"]):
             data["partial_reasons"].append("target_price_missing")
         # Owner 63130801: the conflict check never voids the model's reading; it stamps named REVIEW flags and the
@@ -319,6 +333,19 @@ def _schema_ok(data: Dict[str, Any]) -> bool:
     for key in ("entry", "stop_loss"):
         if _present(data.get(key)) and not _is_number(data[key]):
             return False
+    levels = data.get("entry_levels") or data.get("entries") or data.get("entry_terms")
+    if levels is not None:
+        if not isinstance(levels, list):
+            return False
+        for item in levels:
+            if isinstance(item, dict):
+                if not _is_number(item.get("price")):
+                    return False
+                weight = item.get("weight_pct", item.get("weight", item.get("pct")))
+                if weight not in (None, "") and not _is_number(weight):
+                    return False
+            elif not _is_number(item):
+                return False
     targets = data.get("targets")
     if targets is None:
         return True

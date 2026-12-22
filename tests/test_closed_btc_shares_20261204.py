@@ -1,5 +1,7 @@
-"""Live card 2026-12-04 (owner forward 59409985): 30/70 shares were printed and read but the replay said the closing
-distribution was not stated, and the header quote 91,921.10 raised a false 'number not carried' review flag."""
+"""Live card 2026-12-04 (owner forward 59409985), superseded 2026-12-22 19:52:
+30/70 shares printed in the post but absent from the AI reading are never
+filled locally; they stay null, money is flagged/blocked, and the header
+quote 91,921.10 raises no false 'number not carried' review flag."""
 import asyncio
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal as D
@@ -42,11 +44,17 @@ def test_title_line_with_a_carried_number_is_not_skipped():
     assert unread_numbers("BTCUSDT\nEntry 91,900\nStop 91,000\nTP1 91,990\nTP2 92,000.5", rec2) == ["92,000.5"]
 
 
-def test_printed_shares_reach_the_projection():
+def test_printed_shares_absent_from_ai_never_reach_the_projection():
     d, unread, rec = _record()
-    assert rec["needs_review"] is False
+    assert [t["close_percent"] for t in d.data["targets"]] == [None, None]
+    assert [t["pct_observed"] for t in d.data["targets"]] == [False, False]
     out = adapter.adapt(rec, TEXT, "20")
-    assert out is not None and [l["pct"] for l in out["reading"]["target_levels"]] == [30.0, 70.0]
+    assert out is not None and [l["pct"] for l in out["reading"]["target_levels"]] == [None, None]
+    review = out["structured_review"]  # 📦30/70 evidence flags/blocks only
+    assert review["share_evidence_unread"] is True
+    assert review["money_issues"] == [("SHARES_NOT_CARRIED", "targets")]
+    assert review["path_issues"] == []
+    assert review["data_contract"]["shares"]["money_blocked"] is True
     proj = projection_from_record(out, {}, None)
     assert proj["status"] == "SUCCESS"
 

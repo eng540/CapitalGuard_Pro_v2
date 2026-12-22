@@ -107,15 +107,15 @@ def test_aggregation_breakeven_not_a_loss_and_contract_carries_unit_denominator_
     _mk(db_session, u.id, "PRA-3", "-11.0000", "EXITS_INCOMPLETE")
     db_session.flush()
     rep = PerformanceService(PerformanceRepository).get_trader_performance_report(db_session, u.id)
-    assert (rep["winning_trades"], rep["losing_trades"], rep["breakeven_trades"]) == (1, 1, 1)
-    assert rep["losing_trades"] == 1  # was total - winning = 2 before the fix: breakeven is not a loss
+    # F-19 Stage-1: EXITS_INCOMPLETE is outside aggregate/denominator, disclosed in basis mix.
+    assert (rep["winning_trades"], rep["losing_trades"], rep["breakeven_trades"]) == (1, 0, 1)
     c = rep["result_contract"]
-    assert c["value"] == "4.00" and c["unit"] == "PRICE_RETURN_PCT" and c["denominator"] == 3
+    assert c["value"] == "15.00" and c["unit"] == "PRICE_RETURN_PCT" and c["denominator"] == 2
     assert c["scope"] == "PERSONAL_CLOSED_ACTIVATED" and c["not_capital_return"] is True
     assert c["kind"] == "SUM_OF_TRADE_PRICE_RETURNS" and c["availability"] == "MEASURED"
-    assert c["counts"] == {"winning": 1, "losing": 1, "breakeven": 1}
+    assert c["counts"] == {"winning": 1, "losing": 0, "breakeven": 1}
     assert c["basis_mix"] == {"WEIGHTED_EXITS": 2, "LEGACY_LAST_EXIT": 0, "EXITS_INCOMPLETE": 1}
-    assert c["win_rate_pct"] == {"value": "33.33", "numerator": 1, "denominator": 3}
+    assert c["win_rate_pct"] == {"value": "50.00", "numerator": 1, "denominator": 2}
 
 
 def test_aggregation_empty_scope_is_no_sample_never_zero_percent(db_session):
@@ -162,14 +162,14 @@ def test_explicit_all_zero_shares_never_yield_a_measured_total_or_residual():
     m = measure(lv, [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("SL", 9, "90")])
     c = m["result_contract"]
     assert m["pnl_note"] == "SHARES_INVALID" and c["availability"] == "SHARES_INVALID"
-    assert c["value"] is None and c["residual_pct"] is None and c["r_multiple"] is None
+    assert c["value"] is None and c["residual_pct"] == "100.00" and c["r_multiple"] is None  # remainder declared
 
 
 def test_over_limit_shares_refused_and_residual_never_out_of_range():
     lv = Levels("LONG", D(100), D(90), (D(110), D(120)), (D("0.6"), D("0.6")))
     m = measure(lv, [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("TP2", 6, "120")])
     c = m["result_contract"]
-    assert c["availability"] == "SHARES_INVALID" and c["value"] is None and c["residual_pct"] is None
+    assert c["availability"] == "SHARES_INVALID" and c["value"] is None and c["residual_pct"] == "-20.00"  # over-allocation declared
 
 
 def test_true_tiny_positive_is_not_rounded_into_breakeven():
@@ -274,7 +274,7 @@ def test_contradictory_weights_rejected_pnl_r_and_remainder_reconcile():
         m = measure(lv, [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("TP2", 6, "120")])
         c = m["result_contract"]
         assert m["pnl_note"] == "SHARES_INVALID" and c["availability"] == "SHARES_INVALID"
-        assert c["value"] is None and c["r_multiple"] is None and c["residual_pct"] is None
+        assert c["value"] is None and c["r_multiple"] is None and c["residual_pct"] is not None  # declared, never hidden
     # a per-leg share above 100% is refused outright
     leg = measure(Levels("LONG", D(100), D(90), (D(110),), (D("1.0009"),)),
                   [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110")])["result_contract"]
@@ -285,17 +285,13 @@ def test_contradictory_weights_rejected_pnl_r_and_remainder_reconcile():
                 [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("TP2", 6, "120")])
     c = m["result_contract"]
     assert c["value_exact"] == "14.995" and c["value"] == "15.00" and c["r_multiple"]["value_exact"] == "1.4995"
-    assert c["realized_pct"] == "99.95" and c["residual_pct"] == "0.00"  # 0.05% dust never hidden
+    assert c["realized_pct"] == "99.95" and c["residual_pct"] == "0.05"  # 0.05% dust never hidden
     assert c["unallocated_pct"] == "0.05" and c["complete"] is False  # exposed, and it does not count as complete
-    # OPEN replay with the full 100% already realized at targets: economically complete (0% left at TP3),
-    # measured in full, R not partial; the replay state stays OPEN - no close event is invented.
+    # An explicit zero share is conflicting (Stage-1): path runs, money blocked.
     m = measure(Levels("LONG", D(100), D(90), (D(110), D(120), D(130)), (D("0.5"), D("0.5"), D("0"))),
                 [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("TP2", 6, "120")])
     c = m["result_contract"]
-    assert m["status"] == "OPEN" and c["close_reason"] == "OPEN"
-    assert c["availability"] == "MEASURED" and "OPEN_FULLY_REALIZED" in c["notes"]
-    assert c["complete"] is True and c["realized_pct"] == "100.00" and c["residual_pct"] == "0.00"
-    assert c["value_exact"] == "15" and c["r_multiple"]["partial"] is False
+    assert m["status"] == "OPEN" and c["availability"] == "SHARES_INVALID" and c["value"] is None
     # OPEN partial: realized + residual always reconcile to the whole position.
     m = measure(Levels("LONG", D(100), D(90), (D(110), D(120), D(130)), (D("0.3995"), D("0.3"), D("0.3"))),
                 [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110")])
@@ -314,8 +310,9 @@ def test_attach_boundary_keeps_invalid_shares_distinct_from_unknown():
                                 targets=[{"price": 110, "close_percent": 30}, {"price": 120, "close_percent": 30}])
     item = {}
     F._attach_measurement(item, bad_split, events, {}, "COMPLETED", T)
-    assert item["measurement"]["pnl_pct"] is None
-    assert item["measurement"]["result_contract"]["availability"] == "SHARES_INVALID"  # stated but contradictory
+    # Stage-1: 30/30 is partial declared; the stop closes the declared remainder.
+    assert item["measurement"]["shares_axis"]["status"] == "PARTIAL_DECLARED"
+    assert item["measurement"]["pnl_pct"] == "-4.00"
     no_split = SimpleNamespace(side="LONG", entry=100, stop_loss=90, targets=[{"price": 110}, {"price": 120}])
     item = {}
     F._attach_measurement(item, no_split, events, {}, "COMPLETED", T)
@@ -357,16 +354,17 @@ def test_allocation_matrix_completeness_and_aggregate_eligibility():
 
     exact = contract([110, 120], ["0.5", "0.5"])                                   # exact 100%
     assert (exact["availability"], exact["complete"]) == ("MEASURED", True) and exact["unallocated_pct"] == "0.00"
-    under = contract([110, 120], ["0.4995", "0.5"])                                # 99.95%: measured, exposed, not complete
-    assert (under["availability"], under["complete"], under["unallocated_pct"]) == ("MEASURED", False, "0.05")
+    under = contract([110, 120], ["0.4995", "0.5"])                                # 99.95%: partial, exposed, outside denominator
+    assert (under["availability"], under["complete"], under["unallocated_pct"]) == ("PARTIAL_REALIZED_ONLY", False, "0.05")
+    assert under["denominator"] == 0
     over = contract([110, 120], ["0.5", "0.5009"])                                 # over 100%: rejected
     assert over["availability"] == "SHARES_INVALID" and over["value"] is None
     zero = contract([110, 120], ["0", "0"])                                        # explicit all-zero: refused
     assert zero["availability"] == "SHARES_INVALID"
     missing = contract([110, 120], None)                                           # never stated: unknown, no value
     assert missing["availability"] == "SHARES_UNKNOWN" and missing["value"] is None
-    open_full = contract([110, 120, 130], ["0.5", "0.5", "0"])                     # OPEN, 100% settled: complete, R total
-    assert open_full["availability"] == "MEASURED" and open_full["complete"] is True and open_full["r_multiple"]["partial"] is False
+    open_full = contract([110, 120, 130], ["0.5", "0.5", "0"])                     # explicit zero share: conflicting
+    assert open_full["availability"] == "SHARES_INVALID"
     open_part = measure(Levels("LONG", D(100), D(90), (D(110), D(120)), (D("0.5"), D("0.5"))),
                         [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110")])["result_contract"]  # OPEN, funded remainder
     assert open_part["availability"] == "PARTIAL_REALIZED_ONLY" and open_part["complete"] is False
@@ -376,8 +374,9 @@ def test_allocation_matrix_completeness_and_aggregate_eligibility():
     assert stop_filled["complete"] is True and stop_filled["unallocated_pct"] == "0.00"  # stop top-up accounts the rest
 
     b = batch_contract([exact, under, open_full, open_part, stop_filled], scope="SIMULATION_BATCH")
-    assert b["measured_count"] == 3 and b["denominator"] == 3                       # exact + open_full + stop_filled
-    assert b["excluded"] == {"INCOMPLETE_ALLOCATION": 1} and b["incomplete"][0]["unallocated_pct"] == "0.05"
+    assert b["measured_count"] == 2 and b["denominator"] == 2                       # exact + stop_filled
+    assert b["excluded"] == {"INCOMPLETE_ALLOCATION": 1, "SHARES_INVALID": 1}
+    assert b["incomplete"][0]["unallocated_pct"] == "0.05"
     assert b["partial_count"] == 1 and b["partials"][0]["residual_pct"] == "50.00"
     assert b["total_input_count"] == 5 == b["measured_count"] + b["partial_count"] + sum(b["excluded"].values())
 
@@ -521,9 +520,10 @@ def test_owner_matrix_discarded_vs_accepted_malformed_prices():
     # malformed on an ACCEPTED exit: INVALID_VALUE, no value, denominator 0
     bad_exit = measure(lv, [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("TP2", 7, "abc")])["result_contract"]
     assert bad_exit["availability"] == "INVALID_VALUE" and bad_exit["value"] is None and bad_exit["denominator"] == 0
-    # the engine has NO pre-entry discard rule: a malformed TP before activation is an accepted event
-    pre_entry = measure(lv, [ev("TP1", -5, "abc"), ev("ACTIVATED", 0, "100"), ev("TP2", 7, "120")])["result_contract"]
-    assert pre_entry["availability"] == "INVALID_VALUE" and pre_entry["value"] is None
+    # Stage-1 temporal guard: a target before activation is ignored (named), never counted.
+    pre = measure(lv, [ev("TP1", -5, "abc"), ev("ACTIVATED", 0, "100"), ev("TP2", 7, "120")])
+    assert pre["pre_entry_target_events"] == ["TP1"] and pre["targets"][0]["hit"] is False
+    assert pre["result_contract"]["availability"] == "PARTIAL_REALIZED_ONLY"
     # the same cases at the actual historical consumer
     item = {}
     F._attach_measurement(item, sig, clean + [ev("TP1", 6, "0")], {}, "COMPLETED", T)

@@ -19,7 +19,7 @@ FALLBACK_TEXT = "BTCUSDT SHORT FUTURES\nEntry: 100\nStop Loss: 105\nTP1: 90"
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("own_publication", [False, True])
-async def test_missing_ai_selects_only_declared_fallback_and_keeps_accounting_separate(db_session, monkeypatch, own_publication):
+async def test_missing_ai_never_selects_local_fallback_waits_instead(db_session, monkeypatch, own_publication):
     batch, receipt, _, _ = _auto_batch(db_session, raw_text=FALLBACK_TEXT)
     receipt.metadata_json = {**receipt.metadata_json, "intake_mode": "DIRECT_AUTO"}
     if own_publication:
@@ -51,18 +51,11 @@ async def test_missing_ai_selects_only_declared_fallback_and_keeps_accounting_se
     monkeypatch.setattr(handler.FrictionlessIngestionService, "preauthorized_study_source", lambda *a, **k: None)
     monkeypatch.setattr(handler.FrictionlessIngestionService, "stage_owned_direct_intake", lambda *a, **k: (batch, receipt, True))
     await RAW(update, context, db_session, SimpleNamespace(id=receipt.forwarding_user_id))
-    projection = receipt.metadata_json["semantic_projection"]
-    assert receipt.metadata_json["ai_routing"]["mode"] == "LOCAL_FALLBACK"
-    assert projection["reading_source"] == "local_fallback" and projection["status"] == "SUCCESS"
-    provider = FakeProvider()
-    outcome = HistoricalForwardingService().auto_progress_canonical_batch(db_session, batch_id=batch.id,
-        replay_end=SOURCE_TIME + timedelta(minutes=10), limit=1, provider=provider)
-    assert provider.calls > 0 and not handler._semantic_review_block(outcome["items"][0])
-    reading = receipt.metadata_json["decision_reading"]
-    card = build_single_result_card(handler._mark_market_assumption(reading, projection),
-        temporal_route="HISTORICAL_CANDIDATE", provenance=projection, replay_result=outcome["items"][0]).text
-    # Declared fallback is announced on the private preview/confirm only,
-    # never on the result card (provenance stays in the record above).
-    assert "بديل محلي" not in card and "اختبار من منشور النظام" not in card and "سجل الأداء" not in card
-    assert HistoricalReputationService.summarize(db_session).total_signals == (0 if own_publication else 1)
-    assert HistoricalReputationService.quality_report(db_session).total_signals == (0 if own_publication else 1)
+    # Owner approval 2026-12-22 19:52 Aden supersedes the declared local fallback: AI alone reads;
+    # on AI failure the post waits / human corrects documented — no local reading decision, no simulation.
+    meta = receipt.metadata_json or {}
+    assert (meta.get("ai_routing") or {}).get("mode") != "LOCAL_FALLBACK"
+    projection = meta.get("semantic_projection") or {}
+    assert projection.get("reading_source") != "local_fallback" or projection.get("status") != "SUCCESS"
+    assert HistoricalReputationService.summarize(db_session).total_signals == 0
+    assert HistoricalReputationService.quality_report(db_session).total_signals == 0

@@ -21,16 +21,16 @@ def test_incomplete_basis_is_projected_and_kept_separate(db_session):
         db_session.query(UserTrade).filter_by(public_ref=ref).one().pnl_basis = basis
     db_session.flush()
     rows = PerformanceRepository(db_session).get_activated_portfolio_summary(user.id)
-    assert rows['incomplete_sum'] == Decimal('1.00')
+    assert rows['incomplete_sum'] is None and rows['incomplete_trades'] == 2  # outside denominator
     service = PerformanceService(PerformanceRepository)
     report = service.get_trader_performance_report(db_session, user.id)
     assert report['basis_groups'] == [
         {'basis': 'WEIGHTED_EXITS', 'count': 1, 'sum': '2.10%'},
         {'basis': 'LEGACY_LAST_EXIT', 'count': 1, 'sum': '4.00%'},
-        {'basis': 'EXITS_INCOMPLETE', 'count': 2, 'sum': '1.00%'},
+        {'basis': 'EXITS_INCOMPLETE', 'count': 2, 'sum': None},
     ]
     text = _press(db_session, user, service)
-    assert 'مخارج غير مكتملة Incomplete Exits: 1.00%' in text and 'ليس عائداً كاملاً' in text
+    assert 'مخارج غير مكتملة Incomplete Exits' in text and 'لا نتيجة قابلة للجمع' in text
     assert '7.10%' not in text
 
 

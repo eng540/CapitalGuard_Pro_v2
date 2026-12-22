@@ -165,7 +165,7 @@ def inspect_receipt(session, source_message_id: int, limit: int = 2) -> str:
         out.append("سجل AI_FIRST: " + (_short(_rec_view) if rec else "لا يوجد"))
         data = rec.get("data") or rec.get("candidate") or {}
         if isinstance(data, dict):
-            keep = {k: data.get(k) for k in ("asset", "side", "market", "entry", "entry_high", "entry_kind", "entry_type", "stop_loss", "targets", "status", "event_kind") if k in data}
+            keep = {k: data.get(k) for k in ("asset", "side", "market", "entry", "entry_high", "entry_levels", "entry_kind", "entry_type", "stop_loss", "targets", "status", "event_kind") if k in data}
             out.append("قيم النموذج: " + _short(keep))
         out.append("حقول العقد: " + _short({n: (f.get("status") if isinstance(f, dict) else "list") for n, f in ((rec.get("contract") or {}).get("fields") or {}).items()}, 400))
         out.append("بوابة: " + _short(rec.get("gate") or {}, 400))

@@ -68,13 +68,13 @@ def test_two_accounts_two_scopes_exact_basis_times_and_real_zero(db_session, acc
     assert datetime.fromisoformat(body['as_of']).tzinfo == timezone.utc
     personal, owned = body['reports']
     assert personal['scope'] == 'PERSONAL_CLOSED_TRADES'
-    assert personal['closed_count'] == 4 and personal['denominator'] == 3
+    assert personal['closed_count'] == 4 and personal['denominator'] == 2  # incomplete outside denominator
     assert personal['basis_mix'] == {'WEIGHTED_EXITS':1,'LEGACY_LAST_EXIT':1,'EXITS_INCOMPLETE':1}
     rows = personal['items']
     assert [r['public_ref'] for r in rows] == ['PERSONAL-ZERO','PERSONAL-UNCERTAIN','PERSONAL-LEGACY',None]
     assert [r['coverage'] for r in rows] == ['WEIGHTED_COMPLETE','EXITS_INCOMPLETE','LAST_EXIT_ONLY','NO_RESULT']
     assert Decimal(rows[0]['value']) == Decimal(0) and rows[0]['closed_at'] == (AT + timedelta(minutes=1)).isoformat()
-    assert Decimal(rows[1]['value']) == Decimal('1.50')
+    assert rows[1]['value'] is None and rows[1]['reason'] == 'EXITS_INCOMPLETE'
     assert rows[-1]['value'] is None and rows[-1]['closed_at'] is None and rows[-1]['detail_ref'] is None
     assert rows[-1]['reason'] == 'NOT_ACTIVATED'
     assert rows[0]['detail_ref'] == 'PERSONAL-ZERO'

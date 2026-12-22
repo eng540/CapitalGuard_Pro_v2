@@ -1283,14 +1283,20 @@ class PortfolioViews:
     def _basis_note(report: Dict[str, Any]) -> str:
         """Old (last-exit) and new (volume-weighted) closed trades are summed together; say so when both exist."""
         try:
-            legacy = int(report.get("legacy_trades") or 0) + int(report.get("incomplete_trades") or 0)
+            legacy = int(report.get("legacy_trades") or 0)
+            incomplete = int(report.get("incomplete_trades") or 0)
             weighted = int(report.get("weighted_trades") or 0)
         except (TypeError, ValueError):
             return ""
-        if legacy <= 0:
+        if legacy <= 0 and incomplete <= 0:
             return ""
-        return (f"<i>تشمل {legacy} صفقة أقدم مقيّمة بآخر خروج فقط (غير موزونة بالحجم)؛ "
-                f"و{weighted} موزونة بالحجم.</i>\n")
+        note = ""
+        if legacy > 0:
+            note += (f"<i>تشمل {legacy} صفقة أقدم مقيّمة بآخر خروج فقط (غير موزونة بالحجم)؛ "
+                     f"و{weighted} موزونة بالحجم.</i>\n")
+        if incomplete > 0:
+            note += f"<i>{incomplete} صفقة مخارجها غير مكتملة خارج الملخص والمقام.</i>\n"
+        return note
 
     @staticmethod
     async def render_hub(update: Update, user_name: str, report: Dict[str, Any],

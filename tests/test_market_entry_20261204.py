@@ -96,11 +96,12 @@ def test_image_caption_stop_on_a_frame_is_stored_as_a_close_stop(db_session, mon
     assert stop_frame_timeframe("SOL\nStop 97.5") is None
 
 
-def test_equal_split_is_not_blocked_by_a_stop_distance_percent():
+def test_equal_split_is_never_applied_and_stop_percent_is_not_a_share():
+    # Stage-1: equal split is a separate scenario; stored shares stay unknown.
     from capitalguard.application.services.historical_signal_materialization_service import assume_equal_split
     gal = "العملة: #GAL/USDT\nالدخول: 4.295\nهدف 1: 4.75\nهدف 2: 5.2\nهدف 3: 5.7\nهدف 4: 6.2\nوقف الخسارة : 4.165  بنسبه 3.03%\n"
     tv = [{"price": p} for p in ("4.75", "5.2", "5.7", "6.2")]
-    assert assume_equal_split(tv, gal) and [t["close_percent"] for t in tv] == [25.0] * 4
+    assert not assume_equal_split(tv, gal) and all("close_percent" not in t for t in tv)
     shared = [{"price": "1"}, {"price": "2"}]
     assert not assume_equal_split(shared, "TP1 1 (40%)\nTP2 2 (60%)\nStop 0.5 (2%)")
 

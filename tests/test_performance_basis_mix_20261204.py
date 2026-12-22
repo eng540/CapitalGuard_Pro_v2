@@ -23,7 +23,7 @@ def test_report_counts_each_basis_and_card_says_when_old_rows_are_included(db_se
     _mk(db_session, u.id, "MIX-3", "-11.0000", "EXITS_INCOMPLETE")
     db_session.flush()
     rep = PerformanceService(PerformanceRepository).get_trader_performance_report(db_session, u.id)
-    assert (rep["weighted_trades"], rep["legacy_trades"], rep["incomplete_trades"]) == (1, 1, 1) and rep["total_trades"] == 3
+    assert (rep["weighted_trades"], rep["legacy_trades"], rep["incomplete_trades"]) == (1, 1, 1) and rep["total_trades"] == 2  # incomplete outside denominator
     note = PortfolioViews._basis_note(rep)
-    assert "تشمل 2 صفقة أقدم" in note and "و1 موزونة بالحجم" in note
+    assert "تشمل 1 صفقة أقدم" in note and "و1 موزونة بالحجم" in note and "خارج الملخص والمقام" in note
     assert PortfolioViews._basis_note({"weighted_trades": 3, "legacy_trades": 0, "incomplete_trades": 0}) == ""

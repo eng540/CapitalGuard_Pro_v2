@@ -137,17 +137,25 @@ def test_attach_measurement_sets_reason_codes_for_the_three_no_data_cases_and_ne
     assert "measurement" not in item
 
 
-def test_attach_measurement_uses_the_close_split_only_when_every_target_states_it_and_sums_to_100():
+def test_attach_measurement_partial_split_declared_unknown_scenario_separate():
     from capitalguard.application.services.historical_forwarding_service import HistoricalForwardingService as F
     events = [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("SL", 9, "90")]
     full = SimpleNamespace(side="LONG", entry=100, stop_loss=90, targets=[{"price": 110, "close_percent": 50}, {"price": 120, "close_percent": 50}])
     item = {}
     F._attach_measurement(item, full, events, {}, "COMPLETED", T)
     assert item["measurement"]["pnl_pct"] == "0.00"
-    for targets in ([{"price": 110}, {"price": 120}], [{"price": 110, "close_percent": 30}, {"price": 120, "close_percent": 30}]):
-        item = {}
-        F._attach_measurement(item, SimpleNamespace(side="LONG", entry=100, stop_loss=90, targets=targets), events, {}, "COMPLETED", T)
-        assert item["measurement"]["pnl_pct"] is None
+    item = {}
+    F._attach_measurement(item, SimpleNamespace(side="LONG", entry=100, stop_loss=90,
+                          targets=[{"price": 110}, {"price": 120}]), events, {}, "COMPLETED", T)
+    assert item["measurement"]["pnl_pct"] is None  # unknown shares: scenario only
+    assert item["measurement"]["equal_split_scenario"]["official"] is False
+    item = {}
+    F._attach_measurement(item, SimpleNamespace(side="LONG", entry=100, stop_loss=90,
+                          targets=[{"price": 110, "close_percent": 30}, {"price": 120, "close_percent": 30}]),
+                          events, {}, "COMPLETED", T)
+    # Partial declared 30/30: TP1 realized, stop closes the declared remainder.
+    assert item["measurement"]["pnl_pct"] == "-4.00"
+    assert item["measurement"]["shares_axis"]["status"] == "PARTIAL_DECLARED"
 
 
 def test_planned_rr_first_target_time_and_ambiguity_count():

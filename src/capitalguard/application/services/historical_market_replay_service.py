@@ -454,9 +454,9 @@ class HistoricalMarketReplayService:
         return None
 
     def _entry_levels(self, session: Session, signal_id: int, entry) -> list:
-        """Stated weighted entry legs [(price, weight_pct)] from the latest materialization
-        provenance (same contract as stop_close), validated against the signal's scalar entry.
-        [] when unstated or malformed: the scalar replay is then exactly as before."""
+        """Stated entry levels [(price, weight_pct|None)] (N, no limit) from the latest
+        materialization provenance. Weights may be unknown: the path still runs per
+        level and money stays unresolved downstream. [] when unstated/malformed."""
         try:
             rows = session.execute(
                 select(HistoricalSignalMaterialization.provenance_json)
@@ -465,19 +465,46 @@ class HistoricalMarketReplayService:
         except Exception:
             return []
         raw = (rows[0] or {}).get("entry_levels") if rows and isinstance(rows[0], dict) else None
-        if not isinstance(raw, list) or len(raw) != 2:
+        if not isinstance(raw, list) or len(raw) < 2:
             return []
         levels = []
         for row in raw:
             if not isinstance(row, dict):
                 return []
-            price, weight = self._decimal(row.get("price")), self._decimal(row.get("weight_pct"))
-            if price is None or weight is None or price <= 0 or not 0 < weight <= 100:
+            price = self._decimal(row.get("price"))
+            weight = self._decimal(row.get("weight_pct")) if row.get("weight_pct") is not None else None
+            if price is None or price <= 0 or (weight is not None and not weight.is_finite()):
                 return []
+            # An out-of-range stated weight still runs the price path per
+            # level; measurement classifies it and blocks official money.
             levels.append((price, weight))
-        if levels[0][0] != entry or levels[0][0] == levels[1][0] or sum(w for _, w in levels) != 100:
+        if levels[0][0] != entry or len({pr for pr, _w in levels}) != len(levels):
             return []
         return levels
+
+    def _entry_weights_conflicting(self, session: Session, signal_id: int) -> bool:
+        """The structured-review weight-conflict flag saved by G5, if any."""
+        try:
+            rows = session.execute(
+                select(HistoricalSignalMaterialization.provenance_json)
+                .where(HistoricalSignalMaterialization.signal_id == signal_id)
+                .order_by(HistoricalSignalMaterialization.id.desc())).scalars().all()
+        except Exception:
+            return False
+        return bool(rows and isinstance(rows[0], dict) and rows[0].get("entry_weights_conflicting"))
+
+    @staticmethod
+    def _levels_event_data(levels: list, weights_conflicting: bool = False) -> dict:
+        """Event-carried levels + conflict flag: measurement reads both from
+        the activation events, so official PnL/R blocks while the price
+        activations themselves stay recorded."""
+        if not levels:
+            return {}
+        out = {"entry_levels": [{"price": str(pr), "weight_pct": str(w) if w is not None else None}
+                                for pr, w in levels]}
+        if weights_conflicting:
+            out["entry_weights_conflicting"] = True
+        return out
 
     @staticmethod
     def _close_stop_hit(side: str | None, candle: MarketCandle, stop: Decimal, *, closes_at: datetime, tf: timedelta, step: timedelta) -> bool:
@@ -714,7 +741,12 @@ class HistoricalMarketReplayService:
         """Traverse daily candles in 365-day chunks and drill down only critical days."""
         signal, entry, stop, target_levels = self._signal_levels(session, signal_id)
         _levels = self._entry_levels(session, signal_id, entry)
+        _weights_conflicting = self._entry_weights_conflicting(session, signal_id) if _levels else False
         entry2_level = _levels[1][0] if _levels else None
+        _level_price = {n: _levels[n - 1][0] for n in range(2, len(_levels) + 1)}
+        def _pending_levels(st):
+            filled = set(getattr(st, "filled_entry_legs", ()) or ()) | ({2} if getattr(st, "entry2_filled", False) else set())
+            return [n for n in _level_price if n not in filled]
         close_tf = self._stop_close_tf(session, signal_id, materialization_id)
         source_lifecycle = self._source_lifecycle(session, signal_id=signal_id)
         end_utc = self._utc(replay_end)
@@ -824,6 +856,7 @@ class HistoricalMarketReplayService:
                 hit = set(state.hit_target_indices)
                 activated = state.activated
                 entry2_filled = state.entry2_filled
+                filled_legs = set(getattr(state, "filled_entry_legs", ()) or ()) | ({2} if entry2_filled else set())
                 lifecycle = state.lifecycle_state
                 last_ts = state.last_processed_timestamp
                 for event in day_events:
@@ -831,8 +864,8 @@ class HistoricalMarketReplayService:
                     last_ts = event.event_timestamp
                     if event_type == "ACTIVATED":
                         activated = True; lifecycle = "ACTIVE_POSITION"
-                    elif event_type == "ENTRY2":
-                        activated = True; lifecycle = "ACTIVE_POSITION"; entry2_filled = True
+                    elif event_type.startswith("ENTRY") and event_type[5:].isdigit():
+                        activated = True; lifecycle = "ACTIVE_POSITION"; filled_legs.add(int(event_type[5:])); entry2_filled = 2 in filled_legs
                     elif event_type.startswith("TP") and event_type[2:].isdigit():
                         hit.add(int(event_type[2:])); lifecycle = "CLOSED_TARGETS" if len(hit) == len(target_levels) else "ACTIVE_POSITION"
                     elif event_type == "SL":
@@ -849,6 +882,7 @@ class HistoricalMarketReplayService:
                     current_stop=state.current_stop, lifecycle_state=lifecycle,
                     last_processed_timestamp=last_ts, reference_price=state.reference_price if state.reference_price is not None else self._first_open_after(minutes, self._utc(signal.decision_timestamp)),
                     entry2_filled=entry2_filled,
+                    filled_entry_legs=frozenset(filled_legs),
                 )
 
         day_zero_stop = bool(day_zero_incomplete and not state.activated and not planner.terminal(state))
@@ -891,8 +925,8 @@ class HistoricalMarketReplayService:
                     critical = bool(
                         state.current_stop is not None and daily_stop_touch(day_candle, state.current_stop)
                     ) or bool(
-                        entry2_level is not None and not state.entry2_filled and not state.hit_target_indices
-                        and range_touches(day_candle, entry2_level, is_stop=True)
+                        not state.hit_target_indices
+                        and any(range_touches(day_candle, _level_price[n], is_stop=True) for n in _pending_levels(state))
                     ) or any(
                         index in state.remaining_target_indices and range_touches(day_candle, level)
                         for index, level in enumerate(target_levels, start=1)
@@ -934,7 +968,7 @@ class HistoricalMarketReplayService:
                         possible = ['ACTIVATED']
                         ambiguous = bool(stop_touched or target_events)
                     else:
-                        possible = (['SL'] if stop_touched else []) + [f'TP{i}' for i, _ in target_events] + (['ENTRY2'] if entry2_level is not None and not state.entry2_filled and not state.hit_target_indices and range_touches(day_candle, entry2_level, is_stop=True) else [])
+                        possible = (['SL'] if stop_touched else []) + [f'TP{i}' for i, _ in target_events] + ([f'ENTRY{n}' for n in _pending_levels(state) if range_touches(day_candle, _level_price[n], is_stop=True)] if not state.hit_target_indices else [])
                         if not possible:
                             continue
                         ambiguous = len(possible) != 1 or close_unresolved
@@ -944,8 +978,8 @@ class HistoricalMarketReplayService:
                         break
                     event_type=possible[0]; target_index=int(event_type[2:]) if event_type.startswith('TP') else None
                     _daily_exit = (day_candle.close, "ACTUAL_CLOSE") if event_type=='SL' and close_tf is not None and close_tf >= timedelta(days=1) else self._gap_exit(signal.side, day_candle.open, stop_level, is_stop=True) if event_type=='SL' else self._gap_exit(signal.side, day_candle.open, target_levels[target_index-1], is_stop=False) if event_type.startswith('TP') else (None, None)
-                    event_price=entry if event_type=='ACTIVATED' else entry2_level if event_type=='ENTRY2' else _daily_exit[0]
-                    all_events.append(self.signal_service.record_event(session, signal_id=signal_id, event_type=event_type, event_timestamp=event_time, market_as_of=event_time, data_source=day_candle.data_source, price=event_price, replay_status='INFERRED', event_confidence='0.5000', event_data={'replay_end': end_utc.isoformat(), 'candle_rule': 'DAILY_OHLC_SINGLE_EVENT', 'replay_run_id': run.id, 'candle_step_seconds': 86400, 'coarse_series': True, **({'exit_price_rule': _daily_exit[1]} if _daily_exit[1] else {})}, dedup_key=f'g6:{run.id}:{event_type}:{event_time.isoformat()}', replay_run_id=run.id, refresh_ranking=False))
+                    event_price=entry if event_type=='ACTIVATED' else _level_price.get(int(event_type[5:])) if event_type.startswith('ENTRY') else _daily_exit[0]
+                    all_events.append(self.signal_service.record_event(session, signal_id=signal_id, event_type=event_type, event_timestamp=event_time, market_as_of=event_time, data_source=day_candle.data_source, price=event_price, replay_status='INFERRED', event_confidence='0.5000', event_data={'replay_end': end_utc.isoformat(), 'candle_rule': 'DAILY_OHLC_SINGLE_EVENT', 'replay_run_id': run.id, 'candle_step_seconds': 86400, 'coarse_series': True, **self._levels_event_data(_levels, _weights_conflicting), **({'exit_price_rule': _daily_exit[1]} if _daily_exit[1] else {})}, dedup_key=f'g6:{run.id}:{event_type}:{event_time.isoformat()}', replay_run_id=run.id, refresh_ranking=False))
                     state = AdaptiveHistoricalReplayPlanner.lifecycle_after_event(state, event_type=event_type, target_index=target_index, stop=state.current_stop, timestamp=event_time)
                     if planner.terminal(state):
                         break  # P0-2: after SL / the last target the position is closed; later days must not add events
@@ -961,6 +995,7 @@ class HistoricalMarketReplayService:
                 hit = set(state.hit_target_indices)
                 activated = state.activated
                 entry2_filled = state.entry2_filled
+                filled_legs = set(getattr(state, "filled_entry_legs", ()) or ()) | ({2} if entry2_filled else set())
                 lifecycle = state.lifecycle_state
                 last_ts = state.last_processed_timestamp
                 for event in day_events:
@@ -968,8 +1003,8 @@ class HistoricalMarketReplayService:
                     last_ts = event.event_timestamp
                     if event_type == "ACTIVATED":
                         activated = True; lifecycle = "ACTIVE_POSITION"
-                    elif event_type == "ENTRY2":
-                        activated = True; lifecycle = "ACTIVE_POSITION"; entry2_filled = True
+                    elif event_type.startswith("ENTRY") and event_type[5:].isdigit():
+                        activated = True; lifecycle = "ACTIVE_POSITION"; filled_legs.add(int(event_type[5:])); entry2_filled = 2 in filled_legs
                     elif event_type.startswith("TP") and event_type[2:].isdigit():
                         hit.add(int(event_type[2:])); lifecycle = "CLOSED_TARGETS" if len(hit) == len(target_levels) else "ACTIVE_POSITION"
                     elif event_type == "SL":
@@ -986,6 +1021,7 @@ class HistoricalMarketReplayService:
                     current_stop=state.current_stop, lifecycle_state=lifecycle,
                     last_processed_timestamp=last_ts, reference_price=state.reference_price if state.reference_price is not None else self._first_open_after(minutes, self._utc(signal.decision_timestamp)),
                     entry2_filled=entry2_filled,
+                    filled_entry_legs=frozenset(filled_legs),
                 )
                 if planner.terminal(state):
                     break
@@ -1495,8 +1531,9 @@ class HistoricalMarketReplayService:
                 )
         decision_candle_time = (self._utc(_first.open_time) if _in_window else None) if not (initial_state is not None and initial_state.reference_price is not None) else None
         entry_levels=self._entry_levels(session, signal.id, entry); entry2=entry_levels[1][0] if entry_levels else None
-        entry2_filled=bool(getattr(initial_state, "entry2_filled", False)) if initial_state is not None else False
-        entry2_cancelled=bool(hit_targets) and not entry2_filled  # a target exit before the second fill cancels it
+        _weights_conflicting=self._entry_weights_conflicting(session, signal.id) if entry_levels else False
+        _filled_legs=(set(getattr(initial_state, "filled_entry_legs", ()) or ()) | ({2} if getattr(initial_state, "entry2_filled", False) else set())) if initial_state is not None else set()
+        entry2_cancelled=bool(hit_targets) and len(_filled_legs) < max(0, len(entry_levels) - 1)
         eligible_candles=sorted(eligible_source, key=lambda item:self._utc(item.open_time)) if initial_state is not None and initial_state.activated else self._coarse_to_fine_candles(eligible_source, side=signal.side, entry=entry, stop=stop, target_levels=target_levels, reference_price=reference_price, entry2=entry2); ambiguity_status="NONE"
         market_evidence=self._record_market_evidence(session, signal_id=signal.id, asset=signal.asset, market=signal.market, interval=interval, candles=normalized, replay_end=end_time, provider_endpoint=provider_endpoint, replay_run_id=replay_run_id, fetched_at=fetched_at, data_as_of_status=data_as_of_status, ambiguity_status=ambiguity_status, quality_status="UNASSESSED")
         # F-02b: a missing candle hides what price did there (a stop or target may have been hit). Once the series has a
@@ -1520,7 +1557,7 @@ class HistoricalMarketReplayService:
                 closed=True; self._pre_fill_invalidated = True; continue  # opens beyond the stop before any fill: no entry, the stop wins (same rule as the zones model)
             fill=None if activated else entry_fill_decision(signal.side, entry, reference_price, candle, is_decision_candle=(decision_candle_time is not None and self._utc(candle.open_time)==decision_candle_time))
             if not activated and fill is not None:
-                events.append(self.signal_service.record_event(session, signal_id=signal.id, event_type="ACTIVATED", event_timestamp=candle_time, market_as_of=candle_time, data_source=candle.data_source, price=fill[1], replay_status=_event_status(candle_time), event_confidence="1.0000", event_data={"replay_end":end_time.isoformat(),"candle_rule":"OHLCV","fill_kind":fill[0],"fill_price":str(fill[1]),"candle_step_seconds":int(candle_step.total_seconds()),"coarse_series":candle_step>timedelta(hours=1),"reference_price":str(reference_price),**({"entry_levels":[{"price":str(pr),"weight_pct":str(w)} for pr,w in entry_levels]} if entry_levels else {}),"market_evidence_ref":market_evidence.replay_run_ref if market_evidence else None,"replay_run_id":replay_run_id}, dedup_key=f"{dedup_prefix}:ACTIVATED", replay_run_id=replay_run_id, refresh_ranking=refresh_ranking)); activated=True
+                events.append(self.signal_service.record_event(session, signal_id=signal.id, event_type="ACTIVATED", event_timestamp=candle_time, market_as_of=candle_time, data_source=candle.data_source, price=fill[1], replay_status=_event_status(candle_time), event_confidence="1.0000", event_data={"replay_end":end_time.isoformat(),"candle_rule":"OHLCV","fill_kind":fill[0],"fill_price":str(fill[1]),"candle_step_seconds":int(candle_step.total_seconds()),"coarse_series":candle_step>timedelta(hours=1),"reference_price":str(reference_price),**self._levels_event_data(entry_levels, _weights_conflicting),"market_evidence_ref":market_evidence.replay_run_ref if market_evidence else None,"replay_run_id":replay_run_id}, dedup_key=f"{dedup_prefix}:ACTIVATED", replay_run_id=replay_run_id, refresh_ranking=refresh_ranking)); activated=True
             if not activated: continue
             # Entry-candle target order (same rule as entry_zones / historical_target_observations):
             # a GAP_OPEN or IMMEDIATE fill is proven at the candle open, so a target later in that
@@ -1531,16 +1568,22 @@ class HistoricalMarketReplayService:
             # price is the entry at the first instant), so it is not an intra-candle touch.
             _targets_allowed = fill is None or fill[0] in ("GAP_OPEN", "IMMEDIATE") or (entry is not None and candle.open == entry)
             def _fill_entry2():
-                nonlocal entry2_filled
-                if entry2_filled: return  # leg 2 fills exactly once, on whichever path proves it first
-                # Recorded fill price, same gap rule as leg 1: a candle opening already beyond
-                # the second leg fills at its open, a touch inside the candle at the leg price.
-                _open = self._decimal(candle.open)
-                _crossed = _open is not None and ((str(signal.side or "").upper()=="LONG" and _open<entry2) or (str(signal.side or "").upper()=="SHORT" and _open>entry2))
-                _fill_price = _open if _crossed else entry2
-                events.append(self.signal_service.record_event(session,signal_id=signal.id,event_type="ENTRY2",event_timestamp=candle_time,market_as_of=candle_time,data_source=candle.data_source,price=_fill_price,replay_status=_event_status(candle_time),event_confidence="1.0000",event_data={"entry_leg":2,"weight_pct":str(entry_levels[1][1]),"fill_kind":"GAP_OPEN" if _crossed else "TOUCH","fill_price":str(_fill_price),"planned_price":str(entry2),"entry_levels":[{"price":str(pr),"weight_pct":str(w)} for pr,w in entry_levels],"replay_end":end_time.isoformat(),"candle_rule":"OHLCV","market_evidence_ref":market_evidence.replay_run_ref if market_evidence else None,"replay_run_id":replay_run_id},dedup_key=f"{dedup_prefix}:ENTRY2",replay_run_id=replay_run_id,refresh_ranking=refresh_ranking)); entry2_filled=True
-            _entry2_pending = entry2 is not None and not entry2_filled and not entry2_cancelled
-            _entry2_touched = _entry2_pending and self._candle_stop_hit(signal.side, candle, entry2)
+                # Fill every pending level this candle proves touched, in written
+                # order. A gap open beyond a level fills at the open; a touch at
+                # the level price. Callers guard the gap-beyond-stop case.
+                for _n in range(2, len(entry_levels) + 1):
+                    if _n in _filled_legs or entry2_cancelled:
+                        continue
+                    _leg_price, _leg_weight = entry_levels[_n - 1]
+                    if not self._candle_stop_hit(signal.side, candle, _leg_price):
+                        continue
+                    _open = self._decimal(candle.open)
+                    _crossed = _open is not None and ((str(signal.side or "").upper()=="LONG" and _open<_leg_price) or (str(signal.side or "").upper()=="SHORT" and _open>_leg_price))
+                    _fill_price = _open if _crossed else _leg_price
+                    events.append(self.signal_service.record_event(session,signal_id=signal.id,event_type=f"ENTRY{_n}",event_timestamp=candle_time,market_as_of=candle_time,data_source=candle.data_source,price=_fill_price,replay_status=_event_status(candle_time),event_confidence="1.0000",event_data={"entry_leg":_n,"weight_pct":str(_leg_weight) if _leg_weight is not None else None,"fill_kind":"GAP_OPEN" if _crossed else "TOUCH","fill_price":str(_fill_price),"planned_price":str(_leg_price),**self._levels_event_data(entry_levels, _weights_conflicting),"replay_end":end_time.isoformat(),"candle_rule":"OHLCV","market_evidence_ref":market_evidence.replay_run_ref if market_evidence else None,"replay_run_id":replay_run_id},dedup_key=f"{dedup_prefix}:ENTRY{_n}",replay_run_id=replay_run_id,refresh_ranking=refresh_ranking)); _filled_legs.add(_n)
+            _pending_legs=[_n for _n in range(2, len(entry_levels) + 1) if _n not in _filled_legs]
+            _entry2_pending = bool(_pending_legs) and not entry2_cancelled
+            _entry2_touched = _entry2_pending and any(self._candle_stop_hit(signal.side, candle, entry_levels[_n - 1][0]) for _n in _pending_legs)
             if close_tf is not None:
                 # The post stated a close-conditioned stop: targets inside the candle come first, the stop only at the tf close,
                 # and the exit price is the actual close of that candle (owner rule).

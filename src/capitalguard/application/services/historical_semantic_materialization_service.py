@@ -606,11 +606,11 @@ class HistoricalSemanticMaterializationService:
                                   "canonical": {**projection["canonical"], "stop_loss": None},
                                   "missing_fields": list(dict.fromkeys([*projection["missing_fields"], "stop_loss"]))}
                 review = source_review(routing, revision.raw_text or "")
-                if review["issues"]:
+                if review.get("path_issues"):
                     status = "CONFLICT" if projection.get("conflicting_fields") else "AMBIGUOUS"
                     projection = {**projection, "status": status, "structured_review": review,
                                   "conflicting_fields": list(dict.fromkeys([*(projection.get("conflicting_fields") or []),
-                                                                            *(field for _, field in review["issues"])]))}
+                                                                            *(field for _, field in review["path_issues"])]))}
                     projection["field_evidence"] = {k: [dict(row, final_semantic_status=status) for row in rows]
                                                      for k, rows in (projection.get("field_evidence") or {}).items()}
         return self._store_projection(session, revision, interpretation, projection, image_provenance)

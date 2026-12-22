@@ -126,7 +126,7 @@ def test_source_stated_allocations_travel_with_the_reading():
     text = "FETUSDT LONG\nEntry: 0.151\nSL: 0.14\nTP1: 0.16 30%\nTP2: 0.17 70%"
     rec = _rec(text, _reply("FETUSDT", "LONG", 0.151, 0.14, [0.16, 0.17], [30, 70]))
     out = adapt(rec, text)
-    assert out is not None and [l["pct"] for l in out["reading"]["target_levels"]] == [30.0, 70.0]
+    assert out is not None and [l["pct"] for l in out["reading"]["target_levels"]] == ["30", "70"]  # AI-carried, bound to target
 
 
 def test_shadow_record_arriving_after_staging_rebuilds_the_projection_so_the_gate_passes(db_session, monkeypatch):

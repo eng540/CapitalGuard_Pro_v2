@@ -56,7 +56,8 @@ class Availability(str, Enum):
     PARTIAL_REALIZED_ONLY = "PARTIAL_REALIZED_ONLY"  # realized legs only; residual declared alongside
     NOT_ENTERED = "NOT_ENTERED"                      # never activated: no result, not 0
     SHARES_UNKNOWN = "SHARES_UNKNOWN"                # exit shares not stated: no total return, no R
-    SHARES_INVALID = "SHARES_INVALID"                # stated shares not a clean 100%: refuse to invent
+    SHARES_INVALID = "SHARES_INVALID"                # stated shares over/conflicting: money blocked, path ran
+    ENTRY_WEIGHTS_UNRESOLVED = "ENTRY_WEIGHTS_UNRESOLVED"  # entry levels without stated weights: return unresolved
     RISK_UNCALCULABLE = "RISK_UNCALCULABLE"          # entry == stop: no risk basis, R and blend uncalculable
     INVALID_VALUE = "INVALID_VALUE"                  # a MEASURED record whose value is not a finite number
     NO_RESULT = "NO_RESULT"                          # unavailable; never rendered as 0
@@ -118,6 +119,8 @@ _STATUS_TO_CLOSE_REASON = {
     "CLOSED_TARGETS": CloseReason.TARGETS,
     "OPEN": CloseReason.OPEN,
     "NOT_ENTERED": CloseReason.NOT_ENTERED,
+    "INVALIDATED_PRE_ENTRY": CloseReason.NOT_ENTERED,
+    "CLOSED_UNVERIFIABLE": CloseReason.UNKNOWN,
 }
 
 
@@ -148,8 +151,11 @@ def measurement_contract(measurement: Mapping[str, Any], claim: Optional[Mapping
         # the plan supplied these prices; they are never presented as observed timed prices
         notes.append("PLANNED_PRICE_FALLBACK:" + ",".join(fallback_legs))
 
-    if status == "NOT_ENTERED":
+    complete = realized is not None and realized >= Decimal("100")
+    if status in {"NOT_ENTERED", "INVALIDATED_PRE_ENTRY"}:
         availability = Availability.NOT_ENTERED
+    elif note in {"ENTRY_WEIGHTS_UNRESOLVED", "ENTRY_WEIGHTS_INVALID"}:
+        availability = Availability.ENTRY_WEIGHTS_UNRESOLVED
     elif note == "SHARES_INVALID":
         availability = Availability.SHARES_INVALID
     elif note == "NO_RISK_BASIS":
@@ -172,14 +178,13 @@ def measurement_contract(measurement: Mapping[str, Any], claim: Optional[Mapping
             availability = Availability.MEASURED
             if status == "OPEN":
                 notes.append("OPEN_FULLY_REALIZED")
-        elif status == "OPEN" or note == "REALIZED_PART_ONLY":
+        elif status in {"OPEN", "CLOSED_UNVERIFIABLE"} or note == "REALIZED_PART_ONLY" or not complete:
             availability = Availability.PARTIAL_REALIZED_ONLY
             notes.append("REALIZED_PART_ONLY")
         else:
             availability = Availability.MEASURED
 
     close_reason = _STATUS_TO_CLOSE_REASON.get(status, CloseReason.UNKNOWN)
-    complete = realized is not None and realized >= Decimal("100")
 
     r_block: Optional[dict[str, Any]] = None
     if r_mult is not None:
@@ -202,11 +207,14 @@ def measurement_contract(measurement: Mapping[str, Any], claim: Optional[Mapping
         "unit": ResultUnit.PRICE_RETURN_PCT.value,
         "availability": availability.value,
         # Only an actually measured value counts into a denominator; every unavailable reason is 0.
-        "denominator": 1 if availability in {Availability.MEASURED, Availability.PARTIAL_REALIZED_ONLY} else 0,
+        # Only a complete measured result enters a denominator; partial/incomplete
+        # allocations are declared beside it and counted separately, never inside.
+        "denominator": 1 if availability == Availability.MEASURED and complete else 0,
         "scope": scope,
         "basis": ResultBasis.MEASURED.value,
         "sign": classify_sign(pnl).value,
         "close_reason": close_reason.value,
+        "lifecycle": status,
         "realized_pct": _qs(realized),
         "realized_exact": _exact(realized),
         "residual_pct": _qs(residual),
@@ -221,6 +229,11 @@ def measurement_contract(measurement: Mapping[str, Any], claim: Optional[Mapping
         "market": market,
         "market_basis": market_basis,
         "notes": notes,
+        **({"axes": measurement["axes"]} if isinstance(measurement.get("axes"), dict) else {}),
+        **({"equal_split_scenario": measurement["equal_split_scenario"]}
+           if isinstance(measurement.get("equal_split_scenario"), dict) else {}),
+        **({"estimated_first_level_r": measurement["estimated_first_level_r"]}
+           if isinstance(measurement.get("estimated_first_level_r"), dict) else {}),
     }
 
 
@@ -293,7 +306,12 @@ def batch_contract(contracts: Sequence[Mapping[str, Any]], *, scope: str) -> dic
                 continue
             measured.append(v)
         elif av == Availability.PARTIAL_REALIZED_ONLY.value:
-            partial.append(c)
+            if c.get("lifecycle") in {"CLOSED_TARGETS", "CLOSED_STOP"} and c.get("complete") is not True:
+                # Closed but allocation incomplete: declared, outside the denominator.
+                excluded["INCOMPLETE_ALLOCATION"] = excluded.get("INCOMPLETE_ALLOCATION", 0) + 1
+                incomplete.append({"value": c.get("value"), "unallocated_pct": c.get("unallocated_pct")})
+            else:
+                partial.append(c)
         else:
             excluded[str(av)] = excluded.get(str(av), 0) + 1
     total = None

@@ -42,11 +42,13 @@ REASON_AR = {
     "GEOMETRY": "ترتيب الدخول والوقف والأهداف لا يطابق الاتجاه",
     "NO_CONTRACT": "لا يوجد فحص مطابقة للنص",
     "UNREAD": "رقم في نص الرسالة لم تحمله القراءة (لم يُقرأ كل ما في المنشور)",
-    "SHARES_NOT_CARRIED": "نسب الإغلاق المذكورة في الرسالة غير مكتملة أو لا يساوي مجموعها 100%؛ لم تُعتمد",
+    "SHARES_NOT_CARRIED": "نسب الإغلاق المذكورة ناقصة الربط أو متعارضة أو تتجاوز 100%؛ المسار والإصابات يعملان ورقم المال محجوب دون تطبيع",
     "AI_UNVERIFIED": "قارئ الذكاء الاصطناعي لم يعطِ قراءة نهائية موثّقة",
     "AI_UNVERIFIED_FIELDS": "تعذّر التحقق من بعض الحقول في نص الرسالة",
     "STOP_CLOSE_UNRESOLVED": "شرط إغلاق شمعة الوقف غير مؤكد؛ لا يُعامل كوقف باللمس",
-    "MULTI_ENTRY": "تذكر الرسالة أكثر من سعر دخول؛ الدخول المتعدد بأوزان غير مدعوم بعد فلا تُشغَّل محاكاة بسعر واحد فقط",
+    "MULTI_ENTRY": "مستويات الدخول متعارضة هندسياً مع الوقف أو الدخول؛ لا تُشغَّل محاكاة بسعر واحد فقط",
+    "ENTRY_WEIGHTS_UNRESOLVED": "مستويات دخول متعددة بلا أوزان مذكورة؛ المسار والتفعيلات يعملان والعائد الإجمالي غير محسوم",
+    "ENTRY_WEIGHTS_INVALID": "أوزان مستويات الدخول متعارضة أو تتجاوز 100%؛ المسار يعمل ورقم المال محجوب",
 }
 
 _FIELD_AR = {
@@ -155,15 +157,25 @@ def blockers(record: Any, raw_text: Optional[str] = None) -> list:
         if reason not in ALLOCATION_ONLY and not (reason == "AI_LOCAL_CONFLICT" and record.get("conflicts")):
             out.append(("UNRESOLVED", str(reason)))
     from capitalguard.application.services.historical_structured_review import source_review as _source_review
-    _resolved_levels = _source_review(record, raw_text or "")["entry_levels"]
+    _review = _source_review(record, raw_text or "")
+    # Raw entry legs are evidence only (19:52): a leg blocks unless the AI
+    # reading itself carries that level price. Local parsing never supplies it.
+    _reading = record.get("final_reading") or {}
+    _carried = {_dec(_reading.get("entry")), _dec(_reading.get("entry_high"))}
+    for _leg in (_reading.get("entry_levels") or _reading.get("entry_terms") or []):
+        if isinstance(_leg, dict):
+            _carried.add(_dec(_leg.get("price")))
+    _carried.discard(None)
     _legs = entry_leg_numbers(record, raw_text)
     for _n in record.get("unread_numbers") or []:
-        if str(_n) in _legs and not _resolved_levels:   # D28/59-owner: only a possible further entry leg blocks; other unread numbers are shown as information (assumption_lines)
+        if str(_n) in _legs and _dec(_n) not in _carried:
+            # A further entry level the reading does not carry:
+            # simulating the scalar entry alone would misrepresent the plan.
             out.append(("MULTI_ENTRY", "entry"))
         elif str(_n).endswith("."):
             out.append(("UNREAD", "reading"))   # a price cut off at its decimal point holds no value: still named for review
-    from capitalguard.application.services.historical_structured_review import source_review
-    out.extend(source_review(record, raw_text or "")["issues"])
+    # Money-only issues (shares/entry weights) never block the price path.
+    out.extend(_review.get("path_issues") or [])
     contract = record.get("contract")
     if not isinstance(contract, dict):
         out.append(("NO_CONTRACT", "contract"))
@@ -244,7 +256,7 @@ def _plain(value: Any) -> Optional[str]:
 PROVISIONAL_OK = frozenset({"UNREAD", "NOT_IN_TEXT", "GATE_REMOVED", "UNRESOLVED", "NO_CONTRACT", "AI_LOCAL_CONFLICT"})
 
 
-_PRICE_FIELDS = frozenset({"entry", "entry_high", "stop_loss", "targets", "reading"})
+_PRICE_FIELDS = frozenset({"entry", "entry_high", "entry_levels", "stop_loss", "targets", "reading"})
 
 
 def _provisional_ok(code: str, field: str) -> bool:
@@ -284,26 +296,17 @@ def adapt(record: Any, raw_text: Optional[str], leverage: Optional[str] = None, 
         if not allow_provisional or any(not _provisional_ok(code, field) for code, field in found):
             return None
         provisional = True
-    prov = [str(p) for p in record.get("allocation_provenance") or []]
-    stated_shares = None
-    extra_reasons: list = []
-    if prov and all(p.startswith("SOURCE_") for p in prov):
-        # The message itself states the close percentages and the record verified them (complete set, sum 100, each
-        # printed in the post). They travel with the reading so the replay applies them (owner: shares must reach measure()).
-        try:
-            vals = [float(t.get("close_percent")) for t in record["final_reading"]["targets"] if isinstance(t, dict)]
-        except (TypeError, ValueError):
-            vals = []
-        if len(vals) == len(record["final_reading"]["targets"]) and abs(sum(vals) - 100.0) < 1e-6:
-            stated_shares = vals
-    if any(p.startswith("SOURCE_") for p in prov) and stated_shares is None:
-        # Stated percentages that cannot be carried exactly (incomplete set or not summing to 100): no step aside to the
-        # old text path. The reading stays the one record, marked for review with a named reason, shares unconfirmed.
-        provisional = True
-        extra_reasons.append(REASON_AR["SHARES_NOT_CARRIED"])
     reading = record["final_reading"]
     from capitalguard.application.services.historical_structured_review import source_review as _sr
-    _entry_levels = _sr(record, raw_text or "")["entry_levels"]
+    review = _sr(record, raw_text or "")
+    _entry_levels = review["entry_levels"] or review.get("entry_levels_all") or []
+    # Shares travel only as the AI reading carries them (observed/corrected,
+    # bound to their target by the evidence gate); a share stated in the raw
+    # text but absent from the reading stays None and is flagged money-only.
+    stated_shares = [row["share_pct"] for row in review["data_contract"]["shares"]["targets"]]
+    extra_reasons = [REASON_AR[code] for code, _f in review.get("money_issues") or [] if code in REASON_AR]
+    if extra_reasons:
+        provisional = True
     prices = [_plain(t.get("price")) for t in reading["targets"] if isinstance(t, dict)]
     side_field = ((record.get("contract") or {}).get("fields") or {}).get("side") or {}
     side_stated = bool((side_field.get("source") or {}).get("span"))  # a written word; a geometry-proven side is PRICE_ORDER
@@ -316,17 +319,21 @@ def adapt(record: Any, raw_text: Optional[str], leverage: Optional[str] = None, 
         "provisional": provisional,
         "reasons": (review_reason_lines(record, raw_text) + extra_reasons) if provisional else [],
         "entry_note": "\n".join(x for x in [_market_note(record), *unused_number_lines(record)] if x) or None,
-        "assumptions": ["TARGET_ALLOCATION_DEFAULT"] if record.get("unresolved_reasons") else [],
+        "assumptions": [],  # equal split is a separate scenario, never an applied default
+        "structured_review": review,
         "reading": {
             "asset": str(reading["asset"]).upper(),
             "side": str(reading["side"]).upper(),
             "entry": _plain(reading["entry"]),
             "stop_loss": _plain(reading["stop_loss"]),
             "targets": prices,
-            "target_levels": [{"price": p, "price_to": None, "pct": (stated_shares[i] if stated_shares else None)} for i, p in enumerate(prices)],
+            "target_levels": [{"price": p, "price_to": None, "pct": (stated_shares[i] if i < len(stated_shares) else None),
+                               "share_source": review["data_contract"]["shares"]["targets"][i]["share_source"]}
+                              for i, p in enumerate(prices)],
             "market": stated_market(raw_text),
             "entry_high": _plain(reading.get("entry_high")) if reading.get("entry_high") not in (None, "") else None,
             **({"entry_levels": _entry_levels} if _entry_levels else {}),
+            **({"entry_weights_conflicting": True} if review.get("entry_weights_conflicting") else {}),
             "leverage": leverage,
             **_verified_stop_close(reading, raw_text),
         },
@@ -353,10 +360,13 @@ def authoritative_record(record: dict, raw_text: str) -> Optional[dict]:
     if not original:
         return None
     text = effective_text(record, raw_text) or ""
-    fallback = record.get("mode") == "LOCAL_FALLBACK"
+    fallback = record.get("mode") == "LOCAL_FALLBACK"  # frozen 2026-12-22 19:52: provenance tag only, never a decision
     targets = [t for t in (original.get("targets") or []) if isinstance(t, dict)]
     structure = source_review(record, text)
     issues = list(structure["issues"])
+    if fallback:
+        # AI alone reads; a legacy local reading waits for AI or documented human correction.
+        issues.append(("AI_READING_UNAVAILABLE", "reading"))
     if record.get("raw_text_sha256") != raw_text_sha256(text):
         issues.append(("SOURCE_CHANGED", "text"))
     declared_market = market_statement(text)
@@ -373,25 +383,32 @@ def authoritative_record(record: dict, raw_text: str) -> Optional[dict]:
               "LONG_TARGET_MUST_BE_ABOVE_ENTRY": "targets", "SHORT_TARGET_MUST_BE_BELOW_ENTRY": "targets",
               "LONG_TARGETS_NOT_ASCENDING": "targets", "SHORT_TARGETS_NOT_DESCENDING": "targets",
               "TARGET_CLOSE_PERCENT_INVALID": "targets", "TARGET_CLOSE_PERCENT_OVER_100": "targets"}
-    issues.extend((code, errors[code]) for code in check.errors if code in errors)
-    shares = [_dec(row.get("close_percent")) for row in targets if row.get("close_percent") is not None]
-    if shares and all(value is not None for value in shares) and any(value != 0 for value in shares):
-        total = sum(shares)
-        if total != 100 and not any(code == "SHARES_NOT_CARRIED" for code, _ in issues):
-            issues.append(("SHARES_NOT_CARRIED", "targets"))
-            structure["invalid_target_share_total"] = format(total.normalize(), "f")
+    money_codes = {"TARGET_CLOSE_PERCENT_INVALID", "TARGET_CLOSE_PERCENT_OVER_100"}
+    issues.extend((code, errors[code]) for code in check.errors if code in errors and code not in money_codes)
+    if any(code in money_codes for code in check.errors) and not any(c == "SHARES_NOT_CARRIED" for c, _ in issues):
+        issues.append(("SHARES_NOT_CARRIED", "targets"))
     structure["issues"] = list(dict.fromkeys(issues))
+    from capitalguard.application.services.historical_structured_review import MONEY_ONLY_CODES
+    path_issues = [i for i in structure["issues"] if i[0] not in MONEY_ONLY_CODES]
+    money_issues = [i for i in structure["issues"] if i[0] in MONEY_ONLY_CODES]
+    structure["path_issues"], structure["money_issues"] = path_issues, money_issues
     prices = [_plain(t["price"]) for t in targets if t.get("price") is not None]
+    share_rows = structure["data_contract"]["shares"]["targets"]
     levels = [{"price": _plain(t["price"]), "price_to": None,
-               "pct": t.get("close_percent") if t.get("pct_observed") is True and structure["explicit_target_shares_matched"] else None}
-              for t in targets if t.get("price") is not None]
+               "pct": share_rows[i]["share_pct"] if i < len(share_rows) else None,
+               "share_source": share_rows[i]["share_source"] if i < len(share_rows) else "UNKNOWN"}
+              for i, t in enumerate(targets) if t.get("price") is not None]
+    entry_levels = structure.get("entry_levels") or structure.get("entry_levels_all") or []
     return {"mode": RECORD_MODE, "authoritative_projection": True,
             "reading_source": "local_fallback" if fallback else "ai",
-            "needs_review": bool(issues), "structured_review": structure,
+            # Money-only issues run the path provisionally; only path issues review-block.
+            "needs_review": bool(path_issues), "provisional": bool(money_issues) and not path_issues,
+            "structured_review": structure,
             "reading": {"asset": original.get("asset"), "side": original.get("side"), "entry": _plain(original.get("entry")),
                         "stop_loss": _plain(original.get("stop_loss")), "targets": prices, "target_levels": levels,
                         "market": market, "entry_high": _plain(original.get("entry_high")),
-                        **({"entry_levels": structure["entry_levels"]} if structure.get("entry_levels") else {}),
+                        **({"entry_levels": entry_levels} if entry_levels else {}),
+                        **({"entry_weights_conflicting": True} if structure.get("entry_weights_conflicting") else {}),
                         "leverage": original.get("leverage"), "stop_close": original.get("stop_close")}}
 
 def review_reason_lines(record: Any, raw_text: Optional[str] = None) -> list:
@@ -440,5 +457,5 @@ def unused_number_lines(record: Any) -> list:
 def assumption_lines(record: Any) -> list:
     """Display-only assumptions of a consumed record."""
     if isinstance(record, dict) and ("TARGET_ALLOCATION_DEFAULT" in (record.get("assumptions") or []) or (record.get("mode") in CONSUMABLE_MODES and record.get("unresolved_reasons"))):
-        return ["نسب الإغلاق عند كل هدف غير مذكورة في الرسالة؛ تُطبَّق النسب الافتراضية للنظام ولم تُؤخذ من النموذج"]
+        return ["نسب الإغلاق عند كل هدف غير مذكورة في الرسالة؛ لا نتيجة رسمية، والتوزيع المتساوي سيناريو منفصل خارج المقام"]
     return []

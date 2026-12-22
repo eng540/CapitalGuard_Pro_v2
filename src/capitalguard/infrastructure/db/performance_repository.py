@@ -58,9 +58,13 @@ class PerformanceRepository:
         try:
             channel_conditions = () if watched_channel_id is None else (UserTrade.watched_channel_id == watched_channel_id,)
             window_conditions = () if closed_record_ids is None else (UserTrade.id.in_(closed_record_ids),)
+            # F-19: EXITS_INCOMPLETE rows are outside the aggregate and denominator,
+            # disclosed separately below with their labeled last-exit sum.
             cte = select(UserTrade.pnl_percentage, UserTrade.pnl_basis, UserTrade.closed_at).where(
                 personal_performance_population(user_id), UserTrade.status == UserTradeStatusEnum.CLOSED,
-                UserTrade.activated_at.isnot(None), UserTrade.pnl_percentage.isnot(None), *channel_conditions, *window_conditions,
+                UserTrade.activated_at.isnot(None), UserTrade.pnl_percentage.isnot(None),
+                or_(UserTrade.pnl_basis.is_(None), UserTrade.pnl_basis != "EXITS_INCOMPLETE"),
+                *channel_conditions, *window_conditions,
             ).cte("activated_closed_trades")
             stmt = select(
                 func.count(cte.c.pnl_percentage).label("total_trades"),
@@ -89,9 +93,19 @@ class PerformanceRepository:
                 UserTrade.activated_at.isnot(None), UserTrade.pnl_percentage.is_(None), *channel_conditions, *window_conditions,
             )
             unavailable = int(self.session.execute(unavailable_query).scalar_one() or 0)
+            incomplete_query = select(func.count(UserTrade.id),
+                                      func.sum(UserTrade.last_exit_pnl_percentage)).where(
+                personal_performance_population(user_id), UserTrade.status == UserTradeStatusEnum.CLOSED,
+                UserTrade.activated_at.isnot(None), UserTrade.pnl_basis == "EXITS_INCOMPLETE",
+                *channel_conditions, *window_conditions)
+            _inc_count, _inc_last = self.session.execute(incomplete_query).first()
             if result and result.total_trades > 0:
-                out = dict(result._mapping); out["unavailable_trades"] = unavailable; return out
-            return {"total_trades": 0, "winning_trades": 0, "losing_trades": 0, "breakeven_trades": 0, "aggregate_score": Decimal("0"), "total_profit": Decimal("0"), "total_loss": Decimal("0"), "weighted_trades": 0, "legacy_trades": 0, "incomplete_trades": 0, "unavailable_trades": unavailable}
+                out = dict(result._mapping); out["unavailable_trades"] = unavailable
+                out["incomplete_trades"] = int(_inc_count or 0)
+                out["incomplete_sum"] = None  # no weighted sum for incomplete exits
+                out["incomplete_last_exit_sum"] = _inc_last
+                return out
+            return {"total_trades": 0, "winning_trades": 0, "losing_trades": 0, "breakeven_trades": 0, "aggregate_score": Decimal("0"), "total_profit": Decimal("0"), "total_loss": Decimal("0"), "weighted_trades": 0, "legacy_trades": 0, "incomplete_trades": int(_inc_count or 0), "incomplete_last_exit_sum": _inc_last, "unavailable_trades": unavailable}
         except Exception as e:
             log.error(f"Error calculating performance summary for user {user_id} ({type(e).__name__})"); return {"error": "internal"}
     WATCH_EVAL_MIN_SAMPLE = 10

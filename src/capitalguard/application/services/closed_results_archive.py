@@ -51,9 +51,9 @@ def _page(session, query, model):
 def _stored_fields(*, value, basis, reason):
     if value is not None and (not isinstance(value, Decimal) or not value.is_finite()):
         raise ArchiveUnavailable("Unusable measured value")
-    coverage = ("NO_RESULT" if value is None else "WEIGHTED_COMPLETE" if basis == "WEIGHTED_EXITS"
-                else "EXITS_INCOMPLETE" if basis == "EXITS_INCOMPLETE" else
-                "LAST_EXIT_ONLY" if basis == "LEGACY_LAST_EXIT" else "UNCONFIRMED")
+    coverage = ("EXITS_INCOMPLETE" if basis == "EXITS_INCOMPLETE"
+                else "NO_RESULT" if value is None else "WEIGHTED_COMPLETE" if basis == "WEIGHTED_EXITS"
+                else "LAST_EXIT_ONLY" if basis == "LEGACY_LAST_EXIT" else "UNCONFIRMED")
     return {"value": format(value, "f") if value is not None else None,
             "basis": basis, "coverage": coverage, "reason": reason}
 
@@ -61,6 +61,9 @@ def _stored_fields(*, value, basis, reason):
 def personal_stored_closed_result(record):
     value = record.pnl_percentage if record.activated_at is not None else None
     basis = record.pnl_basis or ("LEGACY_LAST_EXIT" if value is not None else None)
+    if basis == "EXITS_INCOMPLETE":
+        # F-19: no official value; last exit stays under its own field in Core.
+        return _stored_fields(value=None, basis=basis, reason="EXITS_INCOMPLETE")
     reason = None if value is not None else "NOT_ACTIVATED" if record.activated_at is None else "NO_RECORDED_RESULT"
     return _stored_fields(value=value, basis=basis, reason=reason)
 

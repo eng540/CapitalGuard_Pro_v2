@@ -42,19 +42,11 @@ def _shares_may_be_stated(raw_text: Any) -> bool:
 
 
 def assume_equal_split(target_values: list, raw_text: Any) -> bool:
-    """The post states no closing shares at all: equal split by the number of targets, marked pct_assumed (owner
-    59212842). Any percent printed in the post means shares may be stated (even unusable ones): nothing is assumed
-    then and the card keeps saying the split is unconfirmed. One target is already 100% elsewhere."""
-    n = len(target_values)
-    if n < 2 or _shares_may_be_stated(raw_text):
-        return False
-    base = (Decimal(100) / n).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
-    for tv in target_values[:-1]:
-        tv["close_percent"] = float(base)
-    target_values[-1]["close_percent"] = float(Decimal(100) - base * (n - 1))
-    for tv in target_values:
-        tv["pct_assumed"] = True
-    return True
+    """Stage-1 owner decision: an equal split is a separate labeled scenario
+    outside the official result and denominator. It is never written into the
+    stored target levels; unknown shares stay None. Kept as a named seam so
+    callers cannot silently reintroduce an applied default."""
+    return False
 
 class HistoricalSignalMaterializationBlocked(ValueError):
     """Raised when a G4 draft cannot be safely materialized into history."""
@@ -153,7 +145,7 @@ class HistoricalSignalMaterializationService:
             routing = ((getattr(receipt, "metadata_json", None) or {}).get("ai_routing") or {})
             from capitalguard.application.services.historical_ai_first_adapter import authoritative_receipt
             if (not authoritative_receipt(receipt) and routing.get("mode") == "AI_FIRST"
-                    and source_review(routing, revision.raw_text or "")["issues"]):
+                    and source_review(routing, revision.raw_text or "").get("path_issues")):
                 raise HistoricalSignalMaterializationBlocked("MATERIALIZATION_BLOCKED:SEMANTIC_REVIEW_REQUIRED")
         from .historical_confirmed_correction import CORRECTION_KIND
         if draft.draft_kind == CORRECTION_KIND:
@@ -229,11 +221,11 @@ class HistoricalSignalMaterializationService:
             if isinstance(value, dict):
                 target_values.append({
                     "price": value.get("price", value.get("value", value.get("target"))),
-                    "close_percent": value.get("close_percent", value.get("percentage", 0)),
+                    "close_percent": value.get("close_percent", value.get("percentage")),
                     "index": value.get("index", index),
                 })
             else:
-                target_values.append({"price": value, "close_percent": 0, "index": index})
+                target_values.append({"price": value, "close_percent": None, "index": index})
         if st_projection is None:
             target_values = self._with_local_package_shares(revision.raw_text, target_values)
         stated_market = str(values["MARKET"]) if "MARKET" in values else None
@@ -246,6 +238,7 @@ class HistoricalSignalMaterializationService:
                 stated_market = str(canonical_market).strip().upper()
         stop_close = None
         entry_levels = None
+        entry_weights_conflicting = False
         entry_high = None
         if st_projection is not None:
             # The stored AI reading is the only value source. Regex candidates remain provenance, never inputs to G5.
@@ -253,14 +246,25 @@ class HistoricalSignalMaterializationService:
             values = {"ASSET": r.get("asset"), "DIRECTION": r.get("side"), "ENTRY": r.get("entry"),
                       "STOP_LOSS": r.get("stop_loss")}
             levels = r.get("target_levels") or [{"price": value, "pct": None} for value in r.get("targets") or []]
-            target_values = [{"price": level["price"], "close_percent": float(level["pct"]) if level.get("pct") is not None else 0,
-                              "pct_observed": level.get("pct") is not None, "index": i}
+            target_values = [{"price": level["price"],
+                              "close_percent": float(level["pct"]) if level.get("pct") is not None else None,
+                              "pct_observed": level.get("pct") is not None,
+                              "share_source": level.get("share_source") or ("STATED" if level.get("pct") is not None else "UNKNOWN"),
+                              "index": i}
                              for i, level in enumerate(levels, 1)]
-            if all(level.get("pct") is None for level in levels):
-                assume_equal_split(target_values, revision.raw_text)
             stated_market = r.get("market")
             stop_close = r.get("stop_close")
-            entry_levels = r.get("entry_levels") if isinstance(r.get("entry_levels"), list) and len(r.get("entry_levels")) == 2 else None
+            entry_levels = r.get("entry_levels") if isinstance(r.get("entry_levels"), list) and len(r.get("entry_levels")) >= 2 else None
+            if entry_levels is None:
+                # Already-saved Single-Truth records carry the AI levels only
+                # as record.entries; G5 consumes that saved shape as written.
+                from capitalguard.application.services.historical_single_truth import entry_levels_from_entries
+                _saved = entry_levels_from_entries((st_record or {}).get("entries"))
+                entry_levels = _saved if len(_saved) >= 2 else None
+            entry_weights_conflicting = bool(
+                r.get("entry_weights_conflicting")
+                or ((st_projection or {}).get("canonical") or {}).get("entry_weights_conflicting")
+                or ((st_record or {}).get("structured_review") or {}).get("entry_weights_conflicting"))
             entry_high = r.get("entry_high")  # CG-A13: the stated zone bound is part of the plan as written
         if stop_close is None and st_projection is None:
             # Image receipt: owner 63130801 — the system never guesses or injects a stop the vision reader did not
@@ -315,6 +319,7 @@ class HistoricalSignalMaterializationService:
                        if draft.draft_kind == CORRECTION_KIND else {}),
                     **({"stop_close": stop_close} if stop_close else {}),
                     **({"entry_levels": entry_levels} if entry_levels else {}),
+                    **({"entry_weights_conflicting": True} if entry_weights_conflicting else {}),
                     **({"entry_high": str(entry_high)} if entry_high not in (None, "") else {}),
                     **({"relative_target_basis": relative_basis} if relative_basis is not None else {}),
                 },

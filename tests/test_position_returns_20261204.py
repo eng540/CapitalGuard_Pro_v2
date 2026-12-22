@@ -20,7 +20,10 @@ def test_no_exits_is_legacy_and_bad_exits_are_incomplete_never_guessed():
 
 def test_partial_close_leaves_open_share_unvalued():
     r = pr(100, "LONG", [{"price": 110, "pct": 40}])
-    assert r["open_pct"] == D(60) and r["weighted_price_return_pct"] == D(4)
+    # F-19: incomplete exits are unresolved outside the denominator; last exit labeled separately.
+    assert r["open_pct"] == D(60) and r["basis"] == INCOMPLETE
+    assert r["weighted_price_return_pct"] is None and r["denominator_eligible"] is False
+    assert r["last_exit_price_return_pct"] == D(10)
 
 
 def test_audit_acceptance_test_01_is_15_and_test_02_is_minus_half():
@@ -59,9 +62,9 @@ def test_close_fields_no_partial_equals_old_value_and_gaps_keep_old_pnl():
     f = close_fields(D(100), "LONG", [], D(105), D(100))
     assert f["pnl_percentage"] == D("5.0000") == f["last_exit_pnl_percentage"]
     g = close_fields(D(100), "LONG", [ev("TP1_HIT", 110, 50, 1)], D(120), D(20), current_pnl=D(20))   # shares do not add to 100
-    assert g["pnl_basis"] == INCOMPLETE and g["pnl_percentage"] == D(20)
+    assert g["pnl_basis"] == INCOMPLETE and g["pnl_percentage"] is None  # never last-exit relabeled
     h = close_fields(D(100), "LONG", [NS(event_type="TP1_HIT", event_data={}, event_timestamp=None, id=1)], D(120), D(100), current_pnl=D(20))
-    assert h["pnl_basis"] == INCOMPLETE and h["pnl_percentage"] == D(20)
+    assert h["pnl_basis"] == INCOMPLETE and h["pnl_percentage"] is None
 
 
 
