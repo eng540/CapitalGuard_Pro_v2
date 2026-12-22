@@ -2,10 +2,12 @@ import React from "react";
 import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { IntakeBatchView } from "./ForwardResultsInspector";
+import type { HistoricalManualCard } from "@shared/web-intake";
 
 const { retry } = vi.hoisted(() => ({ retry: vi.fn() }));
 vi.mock("@/lib/trpc", () => ({ trpc: { capitalguard: {
   retryHistoricalReplay: { useMutation: () => ({ mutate: retry, isPending: false }) },
+  historicalCorrectItem: { useMutation: () => ({ mutate: vi.fn(), isPending: false }) },
 } } }));
 
 const batch: React.ComponentProps<typeof IntakeBatchView>["batch"] = {
@@ -55,5 +57,57 @@ describe("Forward Results Inspector recorded counts", () => {
       expect(card.queryByText("0%")).toBeNull();
     }
     expect(retry).not.toHaveBeenCalled();
+  });
+});
+
+describe("Forward Results Inspector manual card from Core", () => {
+  afterEach(cleanup);
+
+  const item = (manual_card: HistoricalManualCard) => ({
+    id: 11, order: 1, item_key: null, status: "STAGED", semantic_status: "INCOMPLETE",
+    parse_status: null, source_verification: "UNVERIFIED", source_timestamp: null,
+    raw_text: "BTCUSDT", missing_fields: [], conflicting_fields: [],
+    canonical: { asset: "BTCUSDT", entry: "45523" }, rejection_reason: null,
+    manual_card,
+  });
+  const reviewBatch = (manual_card: HistoricalManualCard) => ({
+    ...batch, status: "REVIEW_REQUIRED", items: [item(manual_card)],
+  });
+
+  it("shows a provider outage as declared by Core, distinct from an incomplete reading", () => {
+    render(<IntakeBatchView batch={reviewBatch({
+      kind: "PROVIDER_FAILURE",
+      kind_ar: "تعطل مزود القراءة من Core: انتظر وأعد المحاولة لاحقاً",
+      available: true, button_ar: "فتح البطاقة اليدوية الموثقة",
+      read_values: { asset: "BTCUSDT", entry: "45523" },
+      missing_fields: ["stop_loss", "targets"],
+      denominator: "MANUAL_SEPARATE", official_denominator: false,
+      result_label_ar: "نتيجة يدوية موثقة المصدر — خارج مقام المحلل الرسمي",
+    })} onRefresh={vi.fn()}/>);
+    const card = within(screen.getByRole("region", { name: "البطاقة اليدوية" }));
+    expect(card.getByText("تعطل مزود القراءة من Core: انتظر وأعد المحاولة لاحقاً")).toBeTruthy();
+    expect(card.queryByText(/قراءة الذكاء ناقصة/)).toBeNull();
+    expect(card.getByText("قُرئ: الأصل، الدخول")).toBeTruthy();
+    expect(card.getByText("ناقص: وقف الخسارة Stop Loss، الأهداف")).toBeTruthy();
+    expect(card.getByText("مقام يدوي منفصل: نتيجة يدوية موثقة المصدر — خارج مقام المحلل الرسمي")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "فتح البطاقة اليدوية الموثقة" })).toBeTruthy();
+  });
+
+  it("shows an incomplete AI reading as declared by Core, never as a provider outage", () => {
+    render(<IntakeBatchView batch={reviewBatch({
+      kind: "AI_INCOMPLETE",
+      kind_ar: "قراءة الذكاء ناقصة من Core: أكمل القيم الناقصة يدوياً",
+      available: true, button_ar: "بطاقة يدوية موثقة",
+      read_values: { asset: "BTCUSDT", side: "LONG", market: "FUTURES" },
+      missing_fields: ["entry"],
+      denominator: "MANUAL_SEPARATE", official_denominator: false,
+      result_label_ar: "نتيجة يدوية موثقة المصدر — خارج مقام المحلل الرسمي",
+    })} onRefresh={vi.fn()}/>);
+    const card = within(screen.getByRole("region", { name: "البطاقة اليدوية" }));
+    expect(card.getByText("قراءة الذكاء ناقصة من Core: أكمل القيم الناقصة يدوياً")).toBeTruthy();
+    expect(card.queryByText(/تعطل مزود/)).toBeNull();
+    expect(card.getByText("قُرئ: الأصل، الاتجاه، السوق")).toBeTruthy();
+    expect(card.getByText("ناقص: الدخول")).toBeTruthy();
+    expect(card.getByText(/مقام يدوي منفصل:/)).toBeTruthy();
   });
 });

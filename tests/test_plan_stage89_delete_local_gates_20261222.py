@@ -119,7 +119,11 @@ def test_bot_and_web_render_the_same_manual_card_contract():
     web = (ROOT / "frontend/client/src/components/ForwardResultsInspector.tsx").read_text()
     intake = (ROOT / "src/capitalguard/application/services/historical_web_intake_service.py").read_text()
     assert "manual_card_descriptor" in handler and "بطاقة يدوية موثقة" in adapter
-    assert "بطاقة يدوية موثقة" in web and "خارج مقام المحلل الرسمي" in web
+    # Web renders Core's descriptor (kind/read/missing/denominator), not
+    # static copy: a provider outage and an incomplete reading stay distinct.
+    for token in ("item.manual_card", "card.kind_ar", "card.read_values",
+                  "card.missing_fields", "MANUAL_SEPARATE", "مقام يدوي منفصل"):
+        assert token in web, token
     assert "manual_card_descriptor" in intake
 
 

@@ -1,5 +1,5 @@
 import { historicalIntakeItemReason } from "@shared/web-intake";
-import type { HistoricalCorrectionEntry } from "@shared/web-intake";
+import type { HistoricalCorrectionEntry, HistoricalManualCard } from "@shared/web-intake";
 import React from "react";
 import { useEffect, useRef, useState } from "react";
 import { SectionTitle, StatusPill } from "@/components/finance-ui";
@@ -26,6 +26,7 @@ type ExtractedItem = {
   missing_fields: string[];
   conflicting_fields: string[];
   canonical: Record<string, unknown>;
+  manual_card?: HistoricalManualCard | null;
   correction_history?: HistoricalCorrectionEntry[];
   correction_history_partial?: boolean;
   rejection_reason: string | null;
@@ -173,7 +174,7 @@ function ExtractedItemCard({ batchId, item, correctionsOpen, onSaved }: { batchI
       <div className="flex flex-wrap items-center gap-2">
         <StatusPill value={item.semantic_status} label={humanStatus(item.semantic_status)}/>
         {source && <span className="text-xs text-muted-foreground">{source}</span>}
-        {canCorrect && <Button type="button" variant="outline" size="sm" onClick={() => { setEditing(value => !value); setError(null); }}><Pencil className="ml-1.5 h-3.5 w-3.5"/>{editing ? "إخفاء البطاقة اليدوية" : "بطاقة يدوية موثقة"}</Button>}
+        {canCorrect && <Button type="button" variant="outline" size="sm" onClick={() => { setEditing(value => !value); setError(null); }}><Pencil className="ml-1.5 h-3.5 w-3.5"/>{editing ? "إخفاء البطاقة اليدوية" : item.manual_card?.button_ar || "بطاقة يدوية موثقة"}</Button>}
       </div>
     </div>
     <p className="mt-2 line-clamp-2 text-xs text-muted-foreground">{item.raw_text || "بدون نص؛ راجع بيانات الوسائط والمصدر."}</p>
@@ -182,9 +183,10 @@ function ExtractedItemCard({ batchId, item, correctionsOpen, onSaved }: { batchI
     {item.missing_fields.some(field => !isCorrectionField(field)) && <p className="mt-2 text-xs text-amber-200">هناك خطوة في قراءة المصدر لم تكتمل. حدّث النتائج لمتابعة حالتها.</p>}
     {conflicts.length > 0 && <p className="mt-2 text-xs text-rose-200">تعارض يحتاج قرارًا: {conflicts.map(field => isCorrectionField(field) ? correctionLabels[field] : "اتساق القيم المستخرجة").join("، ")}</p>}
     {item.rejection_reason && <p className="mt-2 text-xs text-rose-200">سبب الاستبعاد: {historicalIntakeItemReason(item.rejection_reason)}</p>}
+    <ManualCardSummary card={item.manual_card} semanticStatus={item.semantic_status}/>
     {editing && <div className="mt-3 rounded-lg border border-cyan-300/15 bg-cyan-300/[.03] p-3">
       <p className="text-xs font-medium text-cyan-100">بطاقة إدخال يدوي موثقة: عدّل القيم ثم احفظها</p>
-      <p className="mt-1 text-xs text-muted-foreground">نتيجة يدوية موثقة المصدر — خارج مقام المحلل الرسمي، والأصل محفوظ قبل/بعد.</p>
+      <p className="mt-1 text-xs text-muted-foreground">{item.manual_card?.result_label_ar || "نتيجة يدوية موثقة المصدر — خارج مقام المحلل الرسمي"}، والأصل محفوظ قبل/بعد.</p>
       <div className="mt-3 grid gap-2 sm:grid-cols-2">
         <label className="text-xs text-muted-foreground">{correctionLabels.asset}<input value={draft.asset} onChange={event => update("asset", event.target.value)} className={inputClass}/></label>
         <label className="text-xs text-muted-foreground">{correctionLabels.side}<select value={draft.side} onChange={event => update("side", event.target.value as CorrectionDraft["side"])} className={inputClass}>
@@ -232,8 +234,45 @@ function correctionDraft(canonical: Record<string, unknown>): CorrectionDraft {
 
 const correctionLabels: Record<string, string> = {
   asset: "الأصل", side: "الاتجاه", market: "السوق", order_type: "نوع الأمر",
-  entry: "الدخول", stop_loss: "وقف الخسارة", targets: "الأهداف",
+  entry: "الدخول", entry_high: "حافة منطقة الدخول", entry_terms: "مستويات الدخول",
+  stop_loss: "وقف الخسارة Stop Loss", stop_close: "شرط الوقف", targets: "الأهداف",
+  leverage: "الرافعة Leverage", timeframe: "الإطار الزمني", plans: "الخطط",
+  parse: "قراءة المصدر",
 };
+
+function manualCardFieldLabels(fields: string[]): string[] {
+  return Array.from(new Set(fields.map(field => correctionLabels[field]).filter(Boolean)));
+}
+
+/**
+ * Renders Core's manual_card exactly as declared: the failure kind (a
+ * provider outage is never shown as an incomplete reading, or the
+ * reverse), what was read, what is missing, and the separate manual
+ * denominator. Nothing is inferred locally; an absent descriptor (older
+ * Core) renders nothing rather than a fabricated card.
+ */
+function ManualCardSummary({ card, semanticStatus }: { card?: HistoricalManualCard | null; semanticStatus: string }) {
+  if (!card || card.available === false || !card.kind_ar) return null;
+  const missing = manualCardFieldLabels(card.missing_fields ?? []);
+  // A complete reading needs no manual card; Core still emits the
+  // descriptor, so only a declared failure/incompleteness is shown.
+  if (card.kind === "AI_INCOMPLETE" && missing.length === 0
+      && !["INCOMPLETE", "CONFLICT"].includes(semanticStatus.toUpperCase())) return null;
+  const read = manualCardFieldLabels(Object.entries(card.read_values ?? {})
+    .filter(([, value]) => value !== null && value !== undefined && value !== ""
+      && !(Array.isArray(value) && value.length === 0))
+    .map(([field]) => field));
+  const separateDenominator = card.denominator === "MANUAL_SEPARATE" && card.official_denominator === false;
+  const providerFailure = card.kind === "PROVIDER_FAILURE";
+  return <section aria-label="البطاقة اليدوية" data-manual-card-kind={card.kind}
+      className={`mt-3 rounded-lg border p-3 text-xs ${providerFailure ? "border-amber-300/25 bg-amber-300/[.04]" : "border-cyan-300/15 bg-cyan-300/[.03]"}`}>
+    <p className={`font-medium ${providerFailure ? "text-amber-100" : "text-cyan-100"}`}>{card.kind_ar}</p>
+    {card.source?.channel_title ? <p className="mt-1 text-muted-foreground">المصدر: {card.source.channel_title}</p> : null}
+    <p className="mt-1 text-muted-foreground">قُرئ: {read.length ? read.join("، ") : "لا قيم مقروءة بعد"}</p>
+    <p className="mt-1 text-muted-foreground">ناقص: {missing.length ? missing.join("، ") : "لا حقول ناقصة معلنة"}</p>
+    {card.result_label_ar ? <p className="mt-1 text-muted-foreground">{separateDenominator ? `مقام يدوي منفصل: ${card.result_label_ar}` : card.result_label_ar}</p> : null}
+  </section>;
+}
 function correctionValue(field: string, value: unknown) {
   if (value == null || value === "") return "لم يكن متاحًا";
   if (field === "targets") return formatTargets(value) || "لا أهداف";

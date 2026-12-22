@@ -6,6 +6,20 @@ export const HISTORICAL_INTAKE_PROCEDURE = "capitalguard.historicalIntake";
 
 export const MAX_WEB_RPC_BATCH = 16;
 
+/** Core's unified manual-card descriptor: Web renders it, never re-derives it. */
+export type HistoricalManualCard = {
+  kind: "AI_INCOMPLETE" | "PROVIDER_FAILURE" | "NOT_A_RECOMMENDATION" | "CONTRADICTION" | string;
+  kind_ar: string;
+  available?: boolean;
+  button_ar?: string;
+  read_values?: Record<string, unknown>;
+  missing_fields?: string[];
+  denominator?: string;
+  official_denominator?: boolean;
+  result_label_ar?: string;
+  source?: { channel_title?: string | null; published_at?: string | null } | null;
+};
+
 export type HistoricalCorrectionEntry = {
   id: number;
   method_version: string;
