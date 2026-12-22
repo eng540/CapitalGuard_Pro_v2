@@ -453,3 +453,87 @@ def test_box_marked_decimal_shares_equal_to_move_stay_complete():
     assert shares["status"] == "COMPLETE"
     assert shares["money_blocked"] is False
     assert [t["share_pct"] for t in shares["targets"]] == ["10", "30", "60"]
+
+
+def test_output_contract_targets_are_objects_with_close_percent():
+    # Root cause traced live 2026-12-23 (XRP receipt 681, decision_reading
+    # close_percent null on every target although the AI was called and the
+    # re-ask fired): the share rule asked for close_percent while the
+    # Output Format example showed targets as plain numbers, so the model
+    # followed the format and the written shares never arrived. The format
+    # itself must carry the object shape in text and vision prompts, and
+    # the re-ask must name that shape.
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ai_service"))
+    from services import llm_parser as L
+    from services import image_parser as I
+    assert '"targets": [{"price": 51000, "close_percent": 60}' in L.SYSTEM_PROMPT_TEXT
+    assert "ALWAYS objects, never plain numbers" in L.SYSTEM_PROMPT_TEXT
+    assert "[51000, 52000]" not in L.SYSTEM_PROMPT_TEXT
+    assert '"close_percent": number-or-null' in I.SYSTEM_PROMPT_VISION
+    assert "never plain numbers" in I.SYSTEM_PROMPT_VISION
+    from capitalguard.application.services import historical_ai_routing as r
+    plain = {"status": "success", "data": {
+        "asset": "XRPUSDT", "side": "SHORT", "entry": 2.175,
+        "stop_loss": 2.26, "market": "FUTURES",
+        "targets": [{"price": p} for p in (2.15, 2.1, 2.05, 1.9)]}}
+    carried = {"status": "success", "data": {
+        "asset": "XRPUSDT", "side": "SHORT", "entry": 2.175,
+        "stop_loss": 2.26, "market": "FUTURES",
+        "targets": [{"price": p, "close_percent": c} for p, c in
+                    ((2.15, 20), (2.1, 30), (2.05, 30), (1.9, 20))]}}
+    seen = []
+
+    async def call(t):
+        seen.append(t)
+        return plain if len(seen) == 1 else carried
+
+    decision, _unread = asyncio.run(
+        r.route_text_ai_first_verified(r.NO_LOCAL, XRP, call))
+    assert '{"price": number, "close_percent": number-or-null}' in seen[1]
+    assert [t["close_percent"] for t in decision.data["targets"]] == [20.0, 30.0, 30.0, 20.0]
+    assert [t["pct_observed"] for t in decision.data["targets"]] == [True] * 4
+
+
+def test_four_affected_cases_carried_shares_complete_and_duplicate_plan():
+    # The four live-affected cases: once the AI reading carries the written
+    # shares (object shape above), Core marks them observed, the contract is
+    # COMPLETE, and the duplicate path reprocesses from the fresh reading
+    # with the original stored targets untouched and denominator 0.
+    import copy
+    from capitalguard.application.services import historical_ai_routing as r
+    from capitalguard.application.services.historical_forwarding_service import (
+        duplicate_reprocess_plan,
+    )
+    cases = [
+        (XRP, "XRPUSDT", "SHORT", 2.175, 2.26,
+         [(2.15, 20), (2.1, 30), (2.05, 30), (1.9, 20)]),
+        (DOGE, "DOGEUSDT", "SHORT", 0.1482, 0.155,
+         [(0.147, 20), (0.145, 20), (0.142, 20), (0.135, 20), (0.13, 20)]),
+        (BTC_90000, "BTCUSDT", "SHORT", 90000, 93000,
+         [(89800, 20), (88000, 10), (87000, 20), (77000, 50)]),
+        (PREMIUM_BTC_LONG, "BTCUSDT", "LONG", 46800, 43600,
+         [(48200, 25), (49800, 25), (52000, 25), (55000, 25)]),
+    ]
+    for text, asset, side, entry, stop, pairs in cases:
+        async def call(t, asset=asset, side=side, entry=entry, stop=stop, pairs=pairs):
+            return {"status": "success", "data": {
+                "asset": asset, "side": side, "entry": entry,
+                "stop_loss": stop, "market": "FUTURES",
+                "targets": [{"price": p, "close_percent": c} for p, c in pairs]}}
+
+        decision, _unread = asyncio.run(
+            r.route_text_ai_first_verified(r.NO_LOCAL, text, call))
+        assert [t["close_percent"] for t in decision.data["targets"]] == [float(c) for _p, c in pairs]
+        assert all(t["pct_observed"] for t in decision.data["targets"])
+        review = source_review({"final_reading": decision.data}, text)
+        shares = review["data_contract"]["shares"]
+        assert shares["status"] == "COMPLETE" and shares["money_blocked"] is False
+        canonical = [{"price": p, "close_percent": None} for p, _c in pairs]
+        snapshot = copy.deepcopy(canonical)
+        plan = duplicate_reprocess_plan(canonical, decision.data)
+        assert plan is not None
+        assert [t["close_percent"] for t in plan["targets"]] == [float(c) for _p, c in pairs]
+        assert plan["lineage"]["denominator"] == 0
+        assert canonical == snapshot  # original record never mutated
