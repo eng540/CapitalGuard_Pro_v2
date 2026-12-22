@@ -92,7 +92,7 @@ Mapping Rules:
   price that has no basis in the post or its chart: use null for it.
 - Several plans: when the post holds more than one separate trade plan (each with its own asset or side, entry, stop loss and
   targets), set "signal_count" to their number and fill the fields from the first one only. Never merge two plans into one.
-- Targets: Extract all take-profit prices.
+- Targets: Extract all take-profit prices as objects {"price": number, "close_percent": number-or-null} in written order (see the share rule above); never return targets as plain numbers, or a written close share would be lost.
 - SL: Extract Stop Loss.
 
 Output Format (Strict JSON):
@@ -104,7 +104,7 @@ Output Format (Strict JSON):
   "stop_loss": 49000.0,// Number only
   "entry_high": null,  // second independent entry level, or null
   "entry_levels": null, // LADDER only: [{"price": number, "weight_pct": number-or-null}, ...] every level as written; else null
-  "targets": [51000, 52000], // Array of numbers (ordinary take-profits only)
+  "targets": [{"price": 51000, "close_percent": 60}, {"price": 52000, "close_percent": 40}], // ALWAYS objects, never plain numbers: close_percent is the written close/exit share for that target, or null when the post states no close share for it (a price-move/gain percent is NOT a close share: close_percent null)
   "hold_target": null, // {"low": number, "high": number} or null
   "stop_close": null,  // "1d" | "4h" | "2h" | "1h" | "30m" | "15m" or null
   "message_kind": "SIGNAL", // SIGNAL | ANALYSIS | UPDATE | CLOSED_REPORT | TEST | SHOWCASE | TARGET_HIT
