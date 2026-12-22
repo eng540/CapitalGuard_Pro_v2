@@ -371,6 +371,7 @@ export function ChannelAuditResult({ result }: { result: PublicChannelAudit | Fo
       {!rejected && result.limit_reached && <p>بلغت القراءة حدّ العينة الأولى؛ قد توجد منشورات عامة أقدم.</p>}
     </> : <p className="mt-1">إعادة توجيه مثبتة لرسالة واحدة بتاريخ <Stamp value={result.published_at} />؛ لا يشمل سجل القناة. نافذة المحاكاة المسجلة: <Stamp value={result.scope_start} /> إلى <Stamp value={result.scope_end} />.</p>}
     {!acquiring && !rejected && <><p className="mt-3 text-muted-foreground">مقام التغطية هو عناصر هذه القراءة بعد الاستبعادات، والمحسوبة هي المحاكاة المكتملة وحدها؛ لا يختلط المقامان.</p>
+    {result.ai_cost ? <p className="mt-1 text-muted-foreground">كلفة قراءة الذكاء المقاسة: أُرسل {result.ai_cost.posts_sent_to_reader} منشوراً إلى القارئ من مقام {result.ai_cost.denominator} (مشاهد {result.ai_cost.observed})، بمجموع {result.ai_cost.reader_sends} إرسالاً وبحد أقصى {result.ai_cost.max_reader_sends_per_post} إرسالات للمنشور الواحد.</p> : <p className="mt-1 text-muted-foreground">كلفة قراءة الذكاء لهذا الإيصال: غير مقاسة؛ لم يُسجّل عدد المنشورات المرسلة إلى القارئ عند إنشائه.</p>}
     <AuditCoverageCounts report={report}/>
     {report.excluded > 0 && <><h4 className="mt-3 font-medium">أسباب الاستبعاد</h4><ul>{tallies(report.exclusion_reasons)}</ul></>}
     {report.non_auditable > 0 && <><h4 className="mt-3 font-medium">لماذا تعذر التدقيق؟</h4><ul>{tallies(report.non_auditable_reasons)}</ul></>}
@@ -751,7 +752,7 @@ function EnabledChannelAudit({ scopeKey, mode, previewUri }: { scopeKey: string;
       const declared = err instanceof Error && err.message.trim() ? err.message : undefined;
       const message = code === "FORBIDDEN" && declared ? declared
         : code === "TOO_MANY_REQUESTS"
-        ? "هناك تدقيق جارٍ أو بدأ تدقيق مؤخراً. تحقق من آخر نتيجة قبل المحاولة مجدداً."
+        ? declared ?? "هناك تدقيق جارٍ أو بدأ تدقيق مؤخراً. تحقق من آخر نتيجة قبل المحاولة مجدداً."
         : "تعذر تأكيد بدء الطلب. تحقق من آخر نتيجة محفوظة قبل المحاولة مجدداً.";
       setError({ link: previewUri, message });
       setRequested(undefined);

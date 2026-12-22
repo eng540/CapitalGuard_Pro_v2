@@ -8,3 +8,11 @@ export const channelAuditSimulationWindows = {
   "windowHours": 24,
   "relativeWindowMinutes": 1000
 } as const;
+export const channelAuditRateLimits = {
+  "cooldownMinutes": 10,
+  "maxActivePerActor": 1,
+  "maxActiveGlobal": 2,
+  "maxPerActorPerDay": 6,
+  "dayWindowHours": 24,
+  "maxReaderSendsPerPost": 3
+} as const;

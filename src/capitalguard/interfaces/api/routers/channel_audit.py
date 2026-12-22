@@ -54,7 +54,11 @@ def start_public(command: AuditStart, request: Request, response: Response, back
     except ChannelAuditBusy as exc:
         # Busy is a ValueError subclass: catch it first or cooldown/capacity
         # is misreported as an unconfirmed scope (receipt 837/838 defect).
-        raise HTTPException(429, detail="CHANNEL_AUDIT_BUSY") from exc
+        # The detail names the declared limit hit; Retry-After carries the
+        # proven wait when Core knows it. No reservation was created, so a
+        # refused start costs no AI reading.
+        headers = {"Retry-After": str(exc.retry_after_seconds)} if exc.retry_after_seconds else None
+        raise HTTPException(429, detail=exc.reason, headers=headers) from exc
     except ValueError as exc:
         raise HTTPException(422, detail="CHANNEL_AUDIT_SCOPE_NOT_CONFIRMED") from exc
     background.add_task(execute_public_audit, audit_id)
