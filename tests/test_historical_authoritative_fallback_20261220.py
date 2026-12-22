@@ -61,6 +61,8 @@ async def test_missing_ai_selects_only_declared_fallback_and_keeps_accounting_se
     reading = receipt.metadata_json["decision_reading"]
     card = build_single_result_card(handler._mark_market_assumption(reading, projection),
         temporal_route="HISTORICAL_CANDIDATE", provenance=projection, replay_result=outcome["items"][0]).text
-    assert "بديل محلي" in card and "اختبار من منشور النظام" not in card and "سجل الأداء" not in card
+    # Declared fallback is announced on the private preview/confirm only,
+    # never on the result card (provenance stays in the record above).
+    assert "بديل محلي" not in card and "اختبار من منشور النظام" not in card and "سجل الأداء" not in card
     assert HistoricalReputationService.summarize(db_session).total_signals == (0 if own_publication else 1)
     assert HistoricalReputationService.quality_report(db_session).total_signals == (0 if own_publication else 1)

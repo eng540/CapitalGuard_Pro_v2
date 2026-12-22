@@ -119,6 +119,7 @@ def new_preview_state(raw_text: str, data: Dict[str, Any], message_id: Optional[
         "stop_loss": data.get("stop_loss"),
         "stop_close": data.get("stop_close"),
         **{k: data[k] for k in ("entry_terms", "entry_unread", "stop_condition_unread", "stop_direction") if data.get(k)},
+        **({"reading_source": data["reading_source"]} if data.get("reading_source") else {}),
         "targets": list(data.get("targets") or []),
         "market": data.get("market"),          # as read; None => analyst must choose
         "leverage": data.get("leverage"),      # as read; None => no leverage line
@@ -377,11 +378,18 @@ def _level_blockers(preview: Dict[str, Any]) -> List[str]:
                 return ["حصص الأهداف غير صالحة. صحّح حصة كل هدف TP ثم أكّد."]
             shares.append(share)
         stated = [v for v in shares if v]
-        written = None if edited else _written_target_shares(preview, prices)
-        if written is not None and written != shares:
+        written = _written_target_shares(preview, prices)
+        if not edited and written is not None and written != shares:
             return ["حصص الأهداف مكتوبة في النص ولم تُقرأ كما هي. صحّح حصص الأهداف TP ثم أكّد."]
         if not stated and any(isinstance(t, dict) and t.get("pct_observed") is True for t in targets):
             return ["حصص الأهداف مكتوبة في النص ولم تُقرأ كما هي. صحّح حصص الأهداف TP ثم أكّد."]
+        if (not stated and written is not None
+                and any(v is not None and v == 0 for v in written)):
+            # Written [0, 0] (or "0% each") is a stated invalid share, never
+            # absent shares: it stops here with its own named reason. Truly
+            # absent shares (nothing written) still pass to review below.
+            return ["حصص الأهداف المكتوبة غير صالحة: حصة كل هدف TP يجب أن تكون أكبر من صفر "
+                    "ومجموعها 100%. صحّح الحصص ثم أكّد."]
         if stated and (len(stated) != len(shares) or sum(stated, Decimal(0)) != 100):
             return ["مجموع حصص الأهداف يجب أن يكون 100%."]
         if any(a >= b if long else a <= b for a, b in zip(prices, prices[1:])):
@@ -452,6 +460,10 @@ def seed_draft_from_preview(preview: Dict[str, Any]) -> Dict[str, Any]:
             draft["leverage_x"] = lev
     if preview.get("notes"):
         draft["notes"] = preview["notes"]
+    if preview.get("reading_source"):
+        # Display-only provenance for the private confirm card; the signed
+        # preview hash covers financial fields only, never this key.
+        draft["reading_source"] = preview["reading_source"]
     return draft
 
 
@@ -852,8 +864,17 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
     else:
         lines.append(f"الأهداف: {_fmt_targets(targets)}")
         if targets and all(not (t.get("close_percent") if isinstance(t, dict) else None) for t in targets):
-            lines.append("⚠️ حصص الأهداف غير مذكورة في النص (0%). الحصص النهائية عند الإنشاء: "
-                         "الهدف الأخير 100% وبقية الأهداف 0%، ما لم تعدّلها قبل الاعتماد.")
+            try:
+                _prices = [Decimal(str(t["price"])) for t in targets if isinstance(t, dict)]
+            except (KeyError, ArithmeticError, TypeError, ValueError):
+                _prices = []
+            if _written_target_shares(preview, _prices) is None:
+                lines.append("⚠️ حصص الأهداف غير مذكورة في النص (0%). الحصص النهائية عند الإنشاء: "
+                             "الهدف الأخير 100% وبقية الأهداف 0%، ما لم تعدّلها قبل الاعتماد.")
+    if preview.get("reading_source") == "local_fallback":
+        # Private preview/confirm only: a declared local fallback is announced
+        # here, never on the result card.
+        lines.append("⚠️ قراءة بديل محلي معلن (تعذّر مزوّد الذكاء) — راجع القيم قبل الاعتماد.")
     if not historical_labels or _has_leverage(preview):
         label = "الرافعة \u2066Leverage\u2069" if historical_labels else "الرافعة"
         lines.append(f"{label}: <b>{_fmt(str(preview['leverage']) + 'x') if _has_leverage(preview) else '—'}</b>")

@@ -199,12 +199,34 @@ def test_review_and_picker_buttons_are_bilingual_with_unchanged_callbacks():
     assert picker[2].text == "⬅️ العودة للمراجعة Back to Review"
 
 
-def test_local_fallback_is_announced_only_when_declared():
+def test_written_zero_zero_shares_are_blocked_not_absent():
+    p = _shares("LONG", 44700, 44000, [(45500, 0), (46500, 0)],
+                raw_text="BTCUSDT LONG\nEntry: 44700\nStop Loss: 44000\nTP1: 45500 (0%)\nTP2: 46500 (0%)")
+    blockers = tsh.preview_blockers(p)
+    assert len(blockers) == 1 and "حصص الأهداف المكتوبة غير صالحة" in blockers[0]
+    assert "غير مذكورة في النص" not in tsh.render_preview_card(p)
+    each = _shares("LONG", 44700, 44000, [(45500, 0), (46500, 0)],
+                   raw_text="TP1: 45500\nTP2: 46500\n0% each")
+    assert "حصص الأهداف المكتوبة غير صالحة" in tsh.preview_blockers(each)[0]
+    # Correcting the written zeros to stated shares releases the blocker.
+    fixed = _shares("LONG", 44700, 44000, [(45500, 50), (46500, 50)],
+                    raw_text=p["raw_text"], values_edited=True)
+    assert tsh.preview_blockers(fixed) == []
+
+
+def test_local_fallback_announced_on_preview_and_confirm_never_result_card():
     from capitalguard.interfaces.telegram.presentation_adapter import build_single_result_card
+    from capitalguard.interfaces.telegram.ui_texts import build_review_text_with_price
     candidate = {"asset": "BTCUSDT", "side": "SHORT", "market": "Futures", "entry": "100",
                  "stop_loss": "105", "targets": [{"price": "90", "close_percent": 100}]}
-    declared = build_single_result_card(candidate, temporal_route="HISTORICAL_CANDIDATE",
-                                        provenance={"reading_source": "local_fallback"}).text
-    ai = build_single_result_card(candidate, temporal_route="HISTORICAL_CANDIDATE",
-                                  provenance={"reading_source": "ai"}).text
-    assert "بديل محلي معلن" in declared and "بديل محلي" not in ai
+    for source in ("local_fallback", "ai"):
+        result = build_single_result_card(candidate, temporal_route="HISTORICAL_CANDIDATE",
+                                          provenance={"reading_source": source}).text
+        assert "بديل محلي" not in result
+    preview = _shares("SHORT", 100, 105, [(90, 100)], reading_source="local_fallback")
+    assert "بديل محلي معلن" in tsh.render_preview_card(preview)
+    assert "بديل محلي" not in tsh.render_preview_card(dict(preview, reading_source="ai"))
+    draft = tsh.seed_draft_from_preview(dict(preview, order_type="LIMIT", market="Futures"))
+    assert draft["reading_source"] == "local_fallback"
+    assert "بديل محلي معلن" in build_review_text_with_price(draft)
+    assert "بديل محلي" not in build_review_text_with_price(dict(draft, reading_source="ai"))

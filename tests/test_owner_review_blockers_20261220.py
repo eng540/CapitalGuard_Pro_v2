@@ -37,28 +37,25 @@ def test_incomplete_basis_is_projected_and_kept_separate(db_session):
 def test_card_discloses_verified_source_scope():
     from capitalguard.interfaces.telegram.presentation_adapter import build_single_result_card
     data = {'asset': 'BTCUSDT', 'side': 'LONG', 'entry': '100', 'stop_loss': '95', 'targets': [{'price': '110'}]}
-    # A reading_source alone never proves DIRECT_AUTO channel+message
-    # attribution (paste/batch/image paths carry one too): without
-    # intake_scope the card must not claim a verified channel post.
-    for source in ('ai', 'local_fallback', 'single_truth', None):
+    # Clean result card: reading provenance (incl. a declared local fallback)
+    # and intake scope are announced only on the private preview/confirm
+    # surfaces, never here, and never as a verified-channel claim.
+    for provenance in ({'reading_source': source}
+                       for source in ('ai', 'local_fallback', 'single_truth', None)):
         card = build_single_result_card(data, temporal_route='HISTORICAL_CANDIDATE',
-            provenance={'reading_source': source}).text
-        assert 'التحقق الخاص بمنشور القناة المباشر لا ينطبق هنا' in card
+            provenance=provenance).text
         assert 'منشور قناة موثّق' not in card
+        assert 'بديل محلي' not in card
         assert 'DIRECT_AUTO' not in card
-    for source, expected in [('ai', 'قراءة الذكاء الاصطناعي لمنشور قناة موثّق'),
-                             ('local_fallback', 'بديل محلي لمنشور قناة موثّق')]:
+    scoped = {'intake_scope': 'VERIFIED_DIRECT_CHANNEL_TEXT'}
+    for source in ('ai', 'local_fallback', 'single_truth'):
         card = build_single_result_card(data, temporal_route='HISTORICAL_CANDIDATE',
-            provenance={'intake_scope': 'VERIFIED_DIRECT_CHANNEL_TEXT',
-                        'reading_source': source}).text
-        assert expected in card
-    scoped = {'intake_scope': 'VERIFIED_DIRECT_CHANNEL_TEXT', 'reading_source': 'single_truth'}
-    reading = build_single_result_card(data, temporal_route='HISTORICAL_CANDIDATE', provenance=scoped).text
+            provenance={**scoped, 'reading_source': source}).text
+        assert 'منشور قناة موثّق' not in card and 'بديل محلي' not in card
     unavailable = build_single_result_card(data, temporal_route='HISTORICAL_CANDIDATE',
-        provenance={**scoped, 'intake_read_available': False}).text
-    assert 'قراءة الذكاء الاصطناعي لمنشور قناة موثّق' in reading
-    assert 'لم تتوفر قراءة قابلة للاعتماد' in unavailable
-    assert 'قراءة الذكاء الاصطناعي لمنشور قناة موثّق' not in unavailable
+        provenance={**scoped, 'reading_source': 'single_truth',
+                    'intake_read_available': False}).text
+    assert 'منشور قناة موثّق' not in unavailable and 'بديل محلي' not in unavailable
 
 
 def test_mytrades_keeps_its_original_command_handler_not_the_hub():

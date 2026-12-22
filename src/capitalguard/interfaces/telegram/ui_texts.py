@@ -1198,6 +1198,10 @@ def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[
         f"وقف الخسارة Stop Loss: <code>{_h(format(sl, 'f'))}</code>\n"
     )
 
+    # Private confirm only: a declared local fallback is announced here and on
+    # the preview, never on the result card.
+    fallback_line = ("⚠️ قراءة بديل محلي معلن (تعذّر مزوّد الذكاء) — راجع القيم قبل الاعتماد.\n"
+                     if draft.get('reading_source') == 'local_fallback' else "")
     notes = str(draft.get('notes') or '')
     # Long notes are delivered in full before we expose the approval keyboard.
     note_line = ('\n📝 الملاحظات الكاملة في الرسائل السابقة.\n' if notes_in_messages else
@@ -1209,6 +1213,7 @@ def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[
                                   side=side, stop_loss=sl, targets=Targets(draft.get('targets', [])))
         plan = _read_card_entry_plan(planned)
         return (f"🛡️ <b>تأكيد التوصية Confirm Signal</b>\n\n💎 <b>#{_h(asset)}</b> · {direction_text} · {_h(draft.get('market'))}\n"
+                + fallback_line
                 + _build_plan_strategy_block(planned, plan) + '\n\n' + _build_targets_block(planned, planned=True)
                 + note_line + ('\n' + publication_prompt if publication_prompt else ''))
 
@@ -1240,6 +1245,7 @@ def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[
             text += ("⚠️ حصص الأهداف غير مذكورة في النص (0%). الحصص النهائية عند الإنشاء: "
                      "الهدف الأخير 100% وبقية الأهداف 0%، ما لم تعدّلها قبل الاعتماد.\n")
 
+    text += fallback_line
     text += note_line
 
     return text + publication_prompt

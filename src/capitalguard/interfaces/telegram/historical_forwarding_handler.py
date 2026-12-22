@@ -2932,6 +2932,11 @@ async def _edit_press(query, context, db_session, db_user, batch_id: int) -> Non
         preview["edit_batch_id"] = batch_id
         preview["prior_values"] = _plain(offer.get("reading") or {})
     preview["source_message_id"] = offer.get("source_message_id") or (offer.get("channel") or {}).get("message_id")
+    # Private correction preview only: carry the declared reading source so a
+    # local fallback is announced there, never on the result card.
+    _projection = ((getattr(receipt, "metadata_json", None) or {}).get("semantic_projection") or {}) if receipt else {}
+    if _projection.get("reading_source"):
+        preview["reading_source"] = _projection["reading_source"]
     if (receipt and receipt.batch_id == batch_id and receipt.forwarding_user_id == db_user.id
             and receipt.receiver_chat_id == query.message.chat_id):
         from capitalguard.application.services.historical_confirmed_correction import source_binding
