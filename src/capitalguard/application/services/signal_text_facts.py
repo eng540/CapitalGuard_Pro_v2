@@ -318,16 +318,24 @@ def _selector_segments(line: str):
 
 
 _FUTURES_WORD = re.compile(r"(?<![\w])(?:futures|فيوتشر|العقود\s+الآجلة|عقود\s+آجلة)(?![\w])", re.I)
-_SPOT_WORD = re.compile(r"(?<![\w])(?:spot|سبوت)(?![\w])", re.I)
+_SPOT_WORD = re.compile(r"(?<![\w])(?:spot|سبوت|فوري)(?![\w])", re.I)
 _SIDE_WORD = re.compile(r"(?<![\w])(?:LONG|SHORT|شراء|بيع)(?![\w])", re.I)
+_NEGATION = re.compile(
+    r"(?<![\w])(?:not|no|never|ليس|ليست|لا|غير|بدون)(?![\w])\s*(?:في|in)?\s*$", re.I)
 
 
 def _market_kinds_in(value: str) -> set:
+    """Market kinds the author stated positively; a negated mention
+    ("LONG not Futures", "شراء ليس فيوتشر") is not a statement of that market."""
     kinds = set()
-    if _FUTURES_WORD.search(value):
-        kinds.add("Futures")
-    if _SPOT_WORD.search(value):
-        kinds.add("Spot")
+    for pattern, kind in ((_FUTURES_WORD, "Futures"), (_SPOT_WORD, "Spot")):
+        for match in pattern.finditer(value):
+            # A negation right before the market word negates it
+            # ("not Futures", "ليس فيوتشر", "ليس في العقود الآجلة").
+            before = value[:match.start()].rstrip(" :：-–")
+            if not _NEGATION.search(before):
+                kinds.add(kind)
+                break
     return kinds
 
 

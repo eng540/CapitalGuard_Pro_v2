@@ -22,6 +22,13 @@ from capitalguard.interfaces.telegram import text_signal_handler as tsh
     ('BTCUSDT LONG Spot Futures', (None, None)),
     ('BTCUSDT LONG\nNotes: futures look strong', (None, None)),
     ('تحليل السوق: العقود الآجلة Futures قوية', (None, None)),
+    # Reviewer blocker 15066: a negated market in the headline is not stated.
+    ('BTCUSDT LONG not Futures', (None, None)),
+    ('BTCUSDT شراء LONG ليس فيوتشر', (None, None)),
+    ('BTCUSDT شراء LONG ليس في العقود الآجلة', (None, None)),
+    ('BTCUSDT LONG Spot not Futures', ('Spot', None)),
+    ('BTCUSDT LONG not Spot, Futures', ('Futures', None)),
+    ('BTCUSDT LONG\nالسوق: ليس العقود الآجلة Futures', (None, None)),
 ])
 def test_headline_and_label_market_words(text, expected):
     assert explicit_market_and_order_type(text) == expected
