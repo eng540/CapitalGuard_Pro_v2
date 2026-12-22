@@ -919,7 +919,15 @@ class HistoricalMarketReplayService:
                         for index, level in enumerate(target_levels, start=1)
                     )
                 else:
-                    critical = entry is not None and entry_reaches(day_candle)
+                    # A pre-entry stop day is critical too: only the minute
+                    # evidence can prove (or clear) a close-conditioned stop
+                    # (e.g. an H4 close beyond it) before a later entry day
+                    # is allowed to fill. Skipping it would assume the plan
+                    # survived a stop it may already have closed through.
+                    critical = (entry is not None and entry_reaches(day_candle)) or bool(
+                        state.current_stop is not None
+                        and daily_stop_touch(day_candle, state.current_stop)
+                    )
                 if not critical:
                     continue
 
@@ -951,9 +959,40 @@ class HistoricalMarketReplayService:
                     close_unresolved = bool(stop_touched and close_tf is not None and close_tf < timedelta(days=1))
                     if not state.activated:
                         if not entry_touched:
-                            continue
-                        possible = ['ACTIVATED']
-                        ambiguous = bool(stop_touched or target_events)
+                            # Stop reached before any fill, entry untouched
+                            # that day, and no minute evidence was fetched.
+                            # A sub-daily close condition (H4) is unresolved
+                            # by the daily candle alone: never assume the
+                            # plan survived it and fill a later day. A touch
+                            # stop, or a daily close beyond a daily-close
+                            # stop, is proven by the daily candle itself.
+                            _ref = state.reference_price
+                            _stop_gates = stop_touched and (
+                                _ref is None
+                                or (str(signal.side or "").upper() == "LONG" and _ref > stop_level)
+                                or (str(signal.side or "").upper() == "SHORT" and _ref < stop_level)
+                            )
+                            if not _stop_gates:
+                                continue
+                            if not close_unresolved:
+                                state = LifecycleState(
+                                    activated=False,
+                                    hit_target_indices=state.hit_target_indices,
+                                    remaining_target_indices=state.remaining_target_indices,
+                                    current_stop=state.current_stop,
+                                    lifecycle_state="CLOSED_STOP",
+                                    last_processed_timestamp=event_time,
+                                    reference_price=state.reference_price,
+                                    entry2_filled=state.entry2_filled,
+                                    filled_entry_legs=state.filled_entry_legs,
+                                )
+                                self._stop_before_entry = True
+                                break
+                            possible = ['SL']
+                            ambiguous = True
+                        else:
+                            possible = ['ACTIVATED']
+                            ambiguous = bool(stop_touched or target_events)
                     else:
                         possible = (['SL'] if stop_touched else []) + [f'TP{i}' for i, _ in target_events] + ([f'ENTRY{n}' for n in _pending_levels(state) if range_touches(day_candle, _level_price[n], is_stop=True)] if not state.hit_target_indices else [])
                         if not possible:
@@ -972,6 +1011,19 @@ class HistoricalMarketReplayService:
                         break  # P0-2: after SL / the last target the position is closed; later days must not add events
                     continue
                 _mcandles.extend(minutes)
+                # Pre-entry sub-daily close stop reached today: the tf
+                # boundary closes are the evidence. Remember the shape so a
+                # missing boundary close below is named unresolved instead
+                # of assumed clear.
+                _pre_entry_close_stop_day = bool(
+                    not state.activated and close_tf is not None
+                    and close_tf < timedelta(days=1)
+                    and state.current_stop is not None
+                    and daily_stop_touch(day_candle, state.current_stop)
+                    and (state.reference_price is None
+                         or (str(signal.side or "").upper() == "LONG" and state.reference_price > state.current_stop)
+                         or (str(signal.side or "").upper() == "SHORT" and state.reference_price < state.current_stop))
+                )
                 day_events = self.replay_candles(
                     session, signal_id=signal_id, candles=minutes, replay_end=window.end,
                     interval="1m", provider_endpoint=minute_endpoint, replay_run_id=run.id,
@@ -1010,6 +1062,50 @@ class HistoricalMarketReplayService:
                     entry2_filled=entry2_filled,
                     filled_entry_legs=frozenset(filled_legs),
                 )
+                if (_pre_entry_close_stop_day and not self._stop_before_entry
+                        and state.lifecycle_state not in {"CLOSED_STOP", "CLOSED_UNVERIFIABLE"}):
+                    _activation_ts = next(
+                        (self._utc(e.event_timestamp) for e in day_events
+                         if str(e.event_type) == "ACTIVATED"
+                         or (str(e.event_type).startswith("ENTRY") and str(e.event_type)[5:].isdigit())),
+                        None,
+                    )
+                    _horizon = _activation_ts if _activation_ts is not None else window.end
+                    _present_closes = {self._utc(c.open_time) + timedelta(minutes=1) for c in minutes}
+                    _tf_seconds = int(close_tf.total_seconds())
+                    _boundary = window.start + timedelta(
+                        seconds=(-int(window.start.timestamp())) % _tf_seconds or _tf_seconds)
+                    _missing_close = False
+                    while _boundary <= _horizon:
+                        if _boundary not in _present_closes:
+                            _missing_close = True
+                            break
+                        _boundary += close_tf
+                    if _missing_close:
+                        # Touch alone does not invalidate, but a missing tf
+                        # close proves neither invalidation nor survival:
+                        # no later day may fill on an assumed clear close.
+                        _event_time = self._utc(day_candle.open_time)
+                        all_events.append(self.signal_service.record_event(
+                            session, signal_id=signal_id, event_type='AMBIGUOUS',
+                            event_timestamp=_event_time, market_as_of=_event_time,
+                            data_source=day_candle.data_source, price=None,
+                            replay_status='AMBIGUOUS', event_confidence='0.0000',
+                            event_data={'replay_end': end_utc.isoformat(), 'candle_rule': 'DAILY_OHLC_NO_MINUTE_EVIDENCE', 'possible_events': ['SL'], 'stop_close_unresolved': True, 'entry_touched': bool(entry is not None and entry_reaches(day_candle)), 'stop_touched': True, 'target_events': [], 'high': str(day_candle.high), 'low': str(day_candle.low), 'replay_run_id': run.id},
+                            dedup_key=f'g6:{run.id}:AMBIGUOUS:{_event_time.isoformat()}',
+                            replay_run_id=run.id, refresh_ranking=False))
+                        state = LifecycleState(
+                            activated=state.activated,
+                            hit_target_indices=state.hit_target_indices,
+                            remaining_target_indices=state.remaining_target_indices,
+                            current_stop=state.current_stop,
+                            lifecycle_state="CLOSED_UNVERIFIABLE",
+                            last_processed_timestamp=_event_time,
+                            reference_price=state.reference_price,
+                            entry2_filled=state.entry2_filled,
+                            filled_entry_legs=state.filled_entry_legs,
+                        )
+                        break
                 if planner.terminal(state):
                     break
             if planner.terminal(state):
