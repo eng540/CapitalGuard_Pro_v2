@@ -16,7 +16,7 @@ from .closed_result import classify_closed_result
 ANALYSIS_WITHOUT_NUMBERS = "ANALYSIS_WITHOUT_NUMBERS"
 ANALYSIS = "ANALYSIS"
 # The one unified message-kind vocabulary (text, image, single-truth):
-MESSAGE_KINDS = frozenset({"SIGNAL", ANALYSIS, "UPDATE", "CLOSED_REPORT", "TEST", "SHOWCASE"})
+MESSAGE_KINDS = frozenset({"SIGNAL", ANALYSIS, "UPDATE", "CLOSED_REPORT", "TEST", "SHOWCASE", "TARGET_HIT"})
 # claim_kind is separate from message_kind/event truth: what a post CLAIMS,
 # never proof that it happened.
 CLAIM_KINDS = frozenset({"NONE", "TARGET_HIT", "PROFIT_CLAIM", "CLOSED_RESULT", "PARTIAL_PROFIT"})
@@ -187,10 +187,28 @@ def classify_message(raw_text: str | None, projection: dict | None = None, *, ha
         low, high = min(limit_prices), max(limit_prices)
         zone_bounds = {"first": format(low, "f"), "middle": format((low + high) / 2, "f"),
                        "last": format(high, "f")}
+    # Unified message-kind vocabulary and its behaviour, one place:
+    # SIGNAL simulates; ANALYSIS/TEST/SHOWCASE never simulate and stay out
+    # of the denominator; UPDATE links to an earlier trade or goes to
+    # review; CLOSED_REPORT/TARGET_HIT are claim events, never a new
+    # recommendation. The AI reading owns the kind; this label only marks
+    # and blocks, it never fills a value the reading did not carry.
+    if kind == ANALYSIS or kind == ANALYSIS_WITHOUT_NUMBERS:
+        message_kind = ANALYSIS
+    elif kind == "SUCCESS_CLAIM":
+        message_kind = "TARGET_HIT" if claimed_target_index is not None else "CLOSED_REPORT"
+    elif kind == UPDATE:
+        message_kind = UPDATE
+    else:
+        message_kind = "SIGNAL"
     return {
         "kind": kind,
+        "message_kind": message_kind,
+        "simulate": message_kind == "SIGNAL" and kind in {"COMPLETE", "ENTRY_ZONE", "PERCENT_TARGET", "NO_STATED_STOP"},
+        "claim_kind": ("TARGET_HIT" if message_kind == "TARGET_HIT"
+                       else "CLOSED_RESULT" if message_kind == "CLOSED_REPORT" else "NONE"),
         "aggregate_index": (gate or {}).get("aggregate_index") if 'gate' in dir() else None,
-        "in_denominator": kind != ANALYSIS,
+        "in_denominator": message_kind == "SIGNAL",
         "entry_zone": zone,
         "entry_zone_bounds": zone_bounds,
         "update_of": None,

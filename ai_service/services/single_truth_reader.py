@@ -43,7 +43,7 @@ Rules, in order of importance:
 7. market: SPOT or FUTURES only if the message says so (spot, futures, perp); otherwise null. Never guess it from the asset or leverage.
 8. asset: the base symbol as the message writes it (e.g. "ONDO", "ETH"); add USDT as quote only if the message says the pair; otherwise return the symbol alone.
 9. leverage: {"value": the exact leverage text as written ("20x", "3/5x"), "evidence": the words}, else {"value": null, "evidence": ""}. Never compute it or choose an end of a range.
-10. message_kind (the unified types): SIGNAL (a trade plan to enter, complete or partial), ANALYSIS (commentary with no tradable plan, numbers or not), UPDATE (a change to an earlier trade), CLOSED_REPORT (a finished-trade report with no new usable plan), TEST, SHOWCASE.
+10. message_kind (the unified types): SIGNAL (a trade plan to enter, complete or partial), ANALYSIS (commentary with no tradable plan, numbers or not), UPDATE (a change to an earlier trade), CLOSED_REPORT (a finished-trade report with no new usable plan), TEST, SHOWCASE, TARGET_HIT (a target-hit claim about an earlier trade, not a new plan).
 
 Return exactly this JSON and nothing else:
 {"message_kind":"SIGNAL","claim_kind":"NONE","signal_count":1,"asset":{"value":"ONDO","evidence":"#ONDO"},

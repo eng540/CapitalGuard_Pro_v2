@@ -76,6 +76,11 @@ log = logging.getLogger(__name__)
 STAGING = 1
 BATCH_KEY = "historical_forward_batch_id"
 AUTO_BATCH_KEY = "frictionless_auto_batch_id"
+# Plan stage 3: ONE historical entry. A staging session captures forwards
+# only when it was explicitly declared by /historical_forward_start or
+# /historical_forward_one in this chat; a stale/undeclared batch id never
+# captures a Direct forward and silently changes its reader/result.
+STAGING_DECLARED_KEY = "historical_staging_declared"
 AUTO_JOB_PREFIX = "frictionless-historical"
 AUTO_DEBOUNCE_SECONDS = 3
 FINALIZE_TIMEOUT_SECONDS = 150
@@ -90,6 +95,31 @@ AUTO_REPLY_TO_KEY = "frictionless_auto_reply_to_message_id"
 def historical_forwarding_active(context: ContextTypes.DEFAULT_TYPE) -> bool:
     """Return whether this private chat is currently staging historical forwards."""
     return bool(context.user_data.get(BATCH_KEY) or context.user_data.get(AUTO_BATCH_KEY))
+
+
+def staging_session_declared(context) -> bool:
+    """True only for a staging session explicitly declared in this chat."""
+    user_data = getattr(context, "user_data", None) or {}
+    return bool(user_data.get(BATCH_KEY) and user_data.get(STAGING_DECLARED_KEY))
+
+
+def _declare_staging_session(context, batch_id) -> None:
+    context.user_data[BATCH_KEY] = batch_id
+    context.user_data[STAGING_DECLARED_KEY] = True
+
+
+def _clear_staging_session(context) -> None:
+    context.user_data.pop(BATCH_KEY, None)
+    context.user_data.pop(STAGING_DECLARED_KEY, None)
+
+
+async def historical_forward_entry_handler(update, context, **kwargs):
+    """The ONE historical entry for a forwarded message: an explicitly
+    declared staging session receives it as staging; everything else goes
+    to Direct. No second handler competes for the same update."""
+    if staging_session_declared(context):
+        return await historical_forward_message_handler(update, context, **kwargs)
+    return await direct_historical_forward_handler(update, context, **kwargs)
 
 
 def _origin_details(message):
@@ -3144,12 +3174,13 @@ async def historical_forward_start_cmd(update: Update, context: ContextTypes.DEF
         expected_source_chat_id=catalog.telegram_channel_id,
         mode="BATCH",
     )
-    context.user_data[BATCH_KEY] = batch.id
+    _declare_staging_session(context, batch.id)
     channel_ref = display_ref_or_unavailable(
         qualified_owner_code(catalog.channel_code, "CH") or qualified_display_ref(catalog.public_ref)
     )
     await update.message.reply_text(
-        "✅ فُتحت الدفعة التاريخية. أعد توجيه رسائل المصدر الآن.\n"
+        "✅ فُتحت جلسة تجهيز تاريخية معلنة (staging) لهذه القناة. أعد توجيه رسائل المصدر الآن؛ "
+        "ستدخل هذه الجلسة وحدها حتى تنهيها أو تلغيها، وبعدها تعود إعادة التوجيه إلى الاستلام المباشر.\n"
         "استخدم /historical_forward_status لفحص الدفعة الحالية.\n"
         "استخدم /historical_forward_finish لإنشاء معاينة، أو "
         "/historical_forward_cancel لتجاهل التجهيز.\n"
@@ -3184,9 +3215,10 @@ async def historical_forward_one_cmd(update: Update, context: ContextTypes.DEFAU
         mode="SINGLE",
         max_records=1,
     )
-    context.user_data[BATCH_KEY] = batch.id
+    _declare_staging_session(context, batch.id)
     await update.message.reply_text(
-        "✅ فُتح استلام تاريخي لرسالة واحدة. أعد توجيه رسالة مصدر واحدة فقط."
+        "✅ فُتحت جلسة تجهيز تاريخية معلنة (staging) لرسالة واحدة. أعد توجيه رسالة مصدر واحدة فقط؛ "
+        "بعدها تعود إعادة التوجيه إلى الاستلام المباشر."
     )
     return STAGING
 
@@ -3244,7 +3276,7 @@ async def historical_forward_message_handler(update: Update, context: ContextTyp
 
     async def present():
         if single:
-            context.user_data.pop(BATCH_KEY, None)
+            _clear_staging_session(context)
         await message.reply_text(reply + trace + (f"\n\n{summary}" if summary else ""))
 
     if not queue_telegram_after_commit(db_session, present):
@@ -3283,7 +3315,7 @@ async def historical_forward_finish_cmd(update: Update, context: ContextTypes.DE
     view = _batch_review_view(db_session, batch)
 
     async def present():
-        context.user_data.pop(BATCH_KEY, None)
+        _clear_staging_session(context)
         await update.message.reply_text(view.text, parse_mode="HTML")
 
     if not queue_telegram_after_commit(db_session, present):
@@ -3369,7 +3401,7 @@ async def historical_forward_ingest_cmd(update: Update, context: ContextTypes.DE
 
 
 async def historical_forward_cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data.pop(BATCH_KEY, None)
+    _clear_staging_session(context)
     if update.message:
         await update.message.reply_text("🛑 أُلغي تجهيز إعادة التوجيه التاريخية. لم تُدخل أي أدلة.")
     return ConversationHandler.END
@@ -3390,10 +3422,9 @@ def register_historical_forwarding_handlers(application: Application):
         ],
         states={
             STAGING: [
-                MessageHandler(
-                    filters.FORWARDED & ~filters.COMMAND & filters.ChatType.PRIVATE,
-                    consumes_update(historical_forward_message_handler),
-                ),
+                # Forwards are NOT captured here: the single entry handler
+                # below routes them by declared-session state, so staging
+                # can never silently take a Direct forward.
                 CommandHandler("historical_forward_status", historical_forward_status_cmd),
                 CommandHandler("historical_forward_finish", historical_forward_finish_cmd),
                 CommandHandler("historical_forward_cancel", historical_forward_cancel_cmd),
@@ -3411,7 +3442,7 @@ def register_historical_forwarding_handlers(application: Application):
     application.add_handler(
         MessageHandler(
             filters.FORWARDED & ~filters.COMMAND & filters.ChatType.PRIVATE,
-            consumes_update(direct_historical_forward_handler),
+            consumes_update(historical_forward_entry_handler),
         ),
         group=0,
     )

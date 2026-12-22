@@ -72,8 +72,18 @@ def test_short_stop_activation(high, low, expect):
 
 
 def test_limit_semantics_unchanged():
+    # Plan stage 5 unified contract: a first observation already beyond the
+    # entry proves no touch (wrong-side LIMIT / gap while down) and does not
+    # activate; activation needs price to actually reach the entry.
     s = _svc(); s._first_eval_done = {("recommendation", 1)}
-    _run(s, _rec("LONG", O.LIMIT, "100", "90"), "99", "95")     # LIMIT LONG: low <= entry activates
+    _run(s, _rec("LONG", O.LIMIT, "100", "90"), "99", "95")
+    assert s.lifecycle_service.activations == []
+    _run(s, _rec("LONG", O.LIMIT, "100", "90"), "100", "99")    # actual touch
+    assert len(s.lifecycle_service.activations) == 1
+    # Limit-side approach still activates when price comes down to entry.
+    s = _svc()
+    _run(s, _rec("LONG", O.LIMIT, "100", "90"), "105", "103")
+    _run(s, _rec("LONG", O.LIMIT, "100", "90"), "99", "95")
     assert len(s.lifecycle_service.activations) == 1
     s2 = _svc(); s2._first_eval_done = {("recommendation", 1)}
     _run(s2, _rec("LONG", O.LIMIT, "100", "90"), "105", "103")  # above entry: not a LIMIT LONG touch

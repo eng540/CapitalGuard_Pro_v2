@@ -16,7 +16,7 @@ from typing import Any, Awaitable, Callable, Optional
 
 READ, NEEDS_REVIEW, PENDING, NOT_SIGNAL = "READ", "NEEDS_REVIEW", "PENDING", "NOT_SIGNAL"
 SIDE_STATED, SIDE_INFERRED, SIDE_NONE = "STATED", "INFERRED_FROM_PRICES", "NONE"
-KINDS = {"SIGNAL", "ANALYSIS", "UPDATE", "CLOSED_REPORT", "TEST", "SHOWCASE"}
+KINDS = {"SIGNAL", "ANALYSIS", "UPDATE", "CLOSED_REPORT", "TEST", "SHOWCASE", "TARGET_HIT"}
 _KIND_ALIASES = {"RESULT": "CLOSED_REPORT", "NOT_SIGNAL": "ANALYSIS"}  # legacy reader words, normalized to the unified types
 CLAIM_KINDS = {"NONE", "TARGET_HIT", "PROFIT_CLAIM", "CLOSED_RESULT", "PARTIAL_PROFIT"}
 MAX_EVIDENCE = 80
@@ -220,7 +220,7 @@ def _parse_reading(reply: Any) -> Reading:
     kind = str(reply.get("message_kind") or "").upper()
     kind = _KIND_ALIASES.get(kind, kind)
     if kind not in KINDS:
-        raise ValueError("message_kind must be one of SIGNAL, ANALYSIS, UPDATE, CLOSED_REPORT, TEST, SHOWCASE")
+        raise ValueError("message_kind must be one of SIGNAL, ANALYSIS, UPDATE, CLOSED_REPORT, TEST, SHOWCASE, TARGET_HIT")
     claim_kind = str(reply.get("claim_kind") or "").strip().upper() or None
     if claim_kind is not None and claim_kind not in CLAIM_KINDS:
         raise ValueError("claim_kind is not a known claim type")
@@ -397,7 +397,7 @@ def verify(text: str, r: Reading) -> list:
         if _PLAN_WORDS.search(t) and _numbers_present(t):
             out.append(Failure("NOT_SIGNAL_SUSPECT", "message_kind", "the message holds entry/stop/target words with numbers; re-read it and say whether it is a trade plan"))
         return out
-    if r.kind in ("UPDATE", "CLOSED_REPORT", "TEST", "SHOWCASE") and not r.entries and r.stop_loss is None and not r.targets:
+    if r.kind in ("UPDATE", "CLOSED_REPORT", "TEST", "SHOWCASE", "TARGET_HIT") and not r.entries and r.stop_loss is None and not r.targets:
         return out                      # a status message that carries no trade values: nothing to verify
     if not r.asset:
         out.append(Failure("MISSING", "asset", "no asset given"))

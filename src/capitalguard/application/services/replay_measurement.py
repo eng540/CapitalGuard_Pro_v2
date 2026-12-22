@@ -383,6 +383,46 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
             "denominator": 0, "label_ar": "R تقديري من المستوى الأول — ليس R المركز ولا يدخل المقام"}
     out["shares_axis"] = shares_axis
     out["entry_weights_axis"] = entry_axis
+    # Per-target / stop contributions from the actual events and written
+    # shares — the evidence a claim comparison may cite. Never inferred
+    # from a rounded total: a contribution exists only where a hit event
+    # and a usable share both exist.
+    _contrib = []
+    if close_pcts is not None and entry_price is not None and entry_price > 0 and not invalid_price_seen:
+        for _n, (_when, _exit_px) in sorted(hits.items()):
+            if _exit_px is None:
+                continue
+            _w = close_pcts[_n - 1]
+            _contrib.append({
+                "target": f"TP{_n}", "target_index": _n,
+                "share_pct": _str(_w * 100),
+                "exit_price": _price(_exit_px),
+                "contribution_pct": _str(_w * sign * (_exit_px - entry_price) / entry_price * 100),
+                "contribution_r": _str(_w * sign * (_exit_px - entry_price) / risk) if risk and not stop_wrong_side else None,
+                "time": _when.isoformat() if _when else None,
+            })
+        if stop_ev and stop_ev[1] is not None:
+            _hit_w = sum((close_pcts[_n - 1] for _n in hits), Decimal(0))
+            if _hit_w < 1:
+                _w = Decimal(1) - _hit_w
+                _contrib.append({
+                    "target": "SL", "target_index": None,
+                    "share_pct": _str(_w * 100),
+                    "exit_price": _price(stop_ev[1]),
+                    "contribution_pct": _str(_w * sign * (stop_ev[1] - entry_price) / entry_price * 100),
+                    "contribution_r": _str(_w * sign * (stop_ev[1] - entry_price) / risk) if risk and not stop_wrong_side else None,
+                    "time": stop_ev[0].isoformat() if stop_ev[0] else None,
+                })
+    out["contributions"] = _contrib
+    out["claim_basis"] = {
+        "denominator": (out.get("result_contract") or {}).get("denominator") if isinstance(out.get("result_contract"), dict) else None,
+        "shares_status": shares_axis.get("status"),
+        "market": levels.market,
+        "window_start": window_start.isoformat() if window_start else None,
+        "unit": "price_pct",
+        "costs_included": False,
+        "leverage_applied": False,
+    }
     first_tp_min = min((_minutes(entry_time, h[0]) for h in hits.values() if h[0]), default=None)
     ep_ok = entry_price is not None and entry_price.is_finite() and entry_price > 0  # PR A: malformed entry blocks derived math
     planned_rr = (sign * (levels.targets[-1] - entry_price) / risk) if (levels.targets and risk and ep_ok and not stop_wrong_side) else None
@@ -435,6 +475,8 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
     out["result_contract"] = measurement_contract(out, raw_pnl=pnl_pct, raw_r=r_mult,
                                                   raw_realized=realized_share, raw_unallocated=unallocated_share,
                                                   market=levels.market, market_basis=levels.market_basis)
+    if isinstance(out.get("claim_basis"), dict):
+        out["claim_basis"]["denominator"] = (out["result_contract"] or {}).get("denominator")
     return out
 
 
@@ -455,42 +497,110 @@ def claim_from_stated(closed_result: dict | None, stop_loss: Any = None) -> dict
     return {"final": None, "stated_pct": _str(pct)}
 
 
-def claim_verdict(claim: dict | None, measurement: dict | None, caveats: Sequence[str] = ()) -> tuple[str, str]:
-    """Source claim vs engine measurement. Returns (AGREE | DIFFER | UNVERIFIABLE, reason code). Never a judgement of the source.
-    Any data caveat (partial coverage, entry/activation risk, unverifiable order) makes the verdict UNVERIFIABLE:
-    missing candles would otherwise produce a false DIFFER."""
+CLAIM_MAGNITUDE_TOLERANCE_PP = Decimal("0.50")
+CLAIM_MAGNITUDE_TOLERANCE_REL = Decimal("0.05")
+
+
+def claim_comparison(claim: dict | None, measurement: dict | None,
+                     caveats: Sequence[str] = (), basis: dict | None = None) -> dict:
+    """Two separate verdicts on a source claim: the EVENT (did what was
+    claimed happen) and the MAGNITUDE (does the stated number match the
+    measured number on a declared basis). A sign match alone never proves
+    the magnitude; a basis mismatch (denominator, shares, market, window,
+    unit, costs, leverage) blocks the magnitude verdict without inventing
+    a contradiction. Contributions come from measured events/shares."""
+    out = {
+        "event_verdict": "UNVERIFIABLE", "event_reason": "NO_STATED_RESULT",
+        "magnitude_verdict": "UNVERIFIABLE", "magnitude_reason": "NO_STATED_PCT",
+        "stated_pct": (claim or {}).get("stated_pct"),
+        "measured_pct": (measurement or {}).get("pnl_pct"),
+        "tolerance_pp": str(CLAIM_MAGNITUDE_TOLERANCE_PP),
+        "basis": basis if basis is not None else (measurement or {}).get("claim_basis"),
+        "contributions": (measurement or {}).get("contributions") or [],
+    }
     if claim and claim.get("final") is None and claim.get("stated_pct") is not None:
-        return "UNVERIFIABLE", "STATED_NOT_COMPARABLE"
+        out["event_reason"] = out["magnitude_reason"] = "STATED_NOT_COMPARABLE"
+        return out
     if not claim or claim.get("final") not in {"STOP", "TARGETS", "OPEN", "PROFIT", "LOSS"}:
-        return "UNVERIFIABLE", "NO_STATED_RESULT"
+        return out
     if not measurement:
-        return "UNVERIFIABLE", "NO_MEASUREMENT"
+        out["event_reason"] = out["magnitude_reason"] = "NO_MEASUREMENT"
+        return out
     if "PARTIAL_COVERAGE" in caveats:
-        return "UNVERIFIABLE", "PARTIAL_COVERAGE"
+        out["event_reason"] = out["magnitude_reason"] = "PARTIAL_COVERAGE"
+        return out
     if caveats:
-        return "UNVERIFIABLE", "ENTRY_UNCERTAIN"
+        out["event_reason"] = out["magnitude_reason"] = "ENTRY_UNCERTAIN"
+        return out
     if measurement.get("ambiguous"):
-        return "UNVERIFIABLE", "AMBIGUOUS_ORDER"
+        out["event_reason"] = out["magnitude_reason"] = "AMBIGUOUS_ORDER"
+        return out
     status = measurement.get("status")
+    pnl = _d(measurement.get("pnl_pct"))
+    # --- event verdict ---
     if status == "NOT_ENTERED":
-        return "DIFFER", "ENTRY_NOT_REACHED"
-    if claim["final"] == "PROFIT":
-        pnl = _d(measurement.get("pnl_pct"))
+        out["event_verdict"], out["event_reason"] = "DIFFER", "ENTRY_NOT_REACHED"
+    elif claim["final"] == "PROFIT":
         if pnl is None:
-            return "UNVERIFIABLE", "NO_MEASUREMENT"
-        if pnl > 0:
-            return "AGREE", "SAME_DIRECTION_PART" if status == "OPEN" else "SAME_DIRECTION"
-        return "DIFFER", "CLAIM_PROFIT_MEASURED_ZERO" if pnl == 0 else "CLAIM_PROFIT_MEASURED_LOSS"
-    if claim["final"] == "LOSS":
-        if status == "CLOSED_STOP":
-            return "AGREE", "SAME_DIRECTION_LOSS"
-        if status == "CLOSED_TARGETS":
-            return "DIFFER", "CLAIM_LOSS_MEASURED_TARGETS"
-        return "UNVERIFIABLE", "LOSS_VS_OPEN"
-    measured = {"CLOSED_STOP": "STOP", "CLOSED_TARGETS": "TARGETS", "OPEN": "OPEN"}.get(status)
-    if measured != claim["final"]:
-        return "DIFFER", f"CLAIM_{claim['final']}_MEASURED_{measured}"
-    hit = sum(1 for t in measurement.get("targets") or [] if t.get("hit"))
-    if claim.get("targets_hit") is not None and int(claim["targets_hit"]) != hit:
-        return "DIFFER", "TARGET_COUNT"
-    return "AGREE", "SAME_OUTCOME"
+            out["event_reason"] = "NO_MEASUREMENT"
+        elif pnl > 0:
+            out["event_verdict"] = "AGREE"
+            out["event_reason"] = "SAME_DIRECTION_PART" if status == "OPEN" else "SAME_DIRECTION"
+        else:
+            out["event_verdict"] = "DIFFER"
+            out["event_reason"] = "CLAIM_PROFIT_MEASURED_ZERO" if pnl == 0 else "CLAIM_PROFIT_MEASURED_LOSS"
+    elif claim["final"] == "LOSS":
+        if status == "CLOSED_STOP" or (pnl is not None and pnl < 0):
+            out["event_verdict"], out["event_reason"] = "AGREE", "SAME_DIRECTION_LOSS"
+        elif status == "CLOSED_TARGETS":
+            out["event_verdict"], out["event_reason"] = "DIFFER", "CLAIM_LOSS_MEASURED_TARGETS"
+        else:
+            out["event_reason"] = "LOSS_VS_OPEN"
+    else:
+        measured = {"CLOSED_STOP": "STOP", "CLOSED_TARGETS": "TARGETS", "OPEN": "OPEN"}.get(status)
+        if measured != claim["final"]:
+            out["event_verdict"] = "DIFFER"
+            out["event_reason"] = f"CLAIM_{claim['final']}_MEASURED_{measured}"
+        else:
+            hit = sum(1 for t in measurement.get("targets") or [] if t.get("hit"))
+            if claim.get("targets_hit") is not None and int(claim["targets_hit"]) != hit:
+                out["event_verdict"], out["event_reason"] = "DIFFER", "TARGET_COUNT"
+            else:
+                out["event_verdict"], out["event_reason"] = "AGREE", "SAME_OUTCOME"
+    # --- magnitude verdict ---
+    stated = _d(claim.get("stated_pct"))
+    if stated is None:
+        out["magnitude_reason"] = "NO_STATED_PCT"
+        return out
+    if pnl is None:
+        out["magnitude_reason"] = "NO_MEASUREMENT"
+        return out
+    basis = out["basis"]
+    if isinstance(basis, dict) and basis.get("basis_mismatch"):
+        out["magnitude_reason"] = "BASIS_MISMATCH:" + str(basis["basis_mismatch"])
+        return out
+    if status == "OPEN":
+        out["magnitude_reason"] = "MEASURED_PART_ONLY"
+        return out
+    tolerance = max(CLAIM_MAGNITUDE_TOLERANCE_PP, abs(stated) * CLAIM_MAGNITUDE_TOLERANCE_REL)
+    out["tolerance_pp"] = _str(tolerance)
+    out["difference_pp"] = _str(pnl - stated)
+    if abs(pnl - stated) <= tolerance:
+        out["magnitude_verdict"], out["magnitude_reason"] = "AGREE", "MAGNITUDE_WITHIN_TOLERANCE"
+    else:
+        out["magnitude_verdict"], out["magnitude_reason"] = "DIFFER", "MAGNITUDE_DIFFER"
+    return out
+
+
+def claim_verdict(claim: dict | None, measurement: dict | None, caveats: Sequence[str] = ()) -> tuple[str, str]:
+    """Legacy (verdict, reason) pair over claim_comparison: a magnitude
+    difference is a difference even when the event direction agrees —
+    sign alone never proved the claim."""
+    cmp_ = claim_comparison(claim, measurement, caveats)
+    if cmp_["event_verdict"] == "DIFFER":
+        return "DIFFER", cmp_["event_reason"]
+    if cmp_["magnitude_verdict"] == "DIFFER":
+        return "DIFFER", "MAGNITUDE_DIFFER"
+    if cmp_["event_verdict"] == "AGREE":
+        return "AGREE", cmp_["event_reason"]
+    return "UNVERIFIABLE", cmp_["event_reason"]

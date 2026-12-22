@@ -97,7 +97,7 @@ Output Format (Strict JSON):
   "targets": [51000, 52000], // Array of numbers (ordinary take-profits only)
   "hold_target": null, // {"low": number, "high": number} or null
   "stop_close": null,  // "1d" | "4h" | "2h" | "1h" | "30m" | "15m" or null
-  "message_kind": "SIGNAL", // SIGNAL | ANALYSIS | UPDATE | CLOSED_REPORT | TEST | SHOWCASE
+  "message_kind": "SIGNAL", // SIGNAL | ANALYSIS | UPDATE | CLOSED_REPORT | TEST | SHOWCASE | TARGET_HIT
   "entry_kind": "LIMIT",    // MARKET | LIMIT | ZONE | LADDER or null
   "event_kind": "INITIAL",  // INITIAL | LIVE_UPDATE | TARGET_HIT | CLOSED
   "values_basis": "STATED", // STATED | CHART

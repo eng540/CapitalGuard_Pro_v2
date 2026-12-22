@@ -56,7 +56,8 @@ PRIVATE = "private"
 def measurement_card_model(measurement: Mapping[str, Any], *, shares: Optional[Sequence[Any]] = None,
                            verdict: Optional[tuple] = None, stated_pct: Optional[str] = None,
                            caveats: Sequence[str] = (), series_label: Optional[str] = None,
-                           data_line: Optional[str] = None, leverage: Any = None, header: Any = None) -> dict:
+                           data_line: Optional[str] = None, leverage: Any = None, header: Any = None,
+                           claim_comparison: Optional[dict] = None) -> dict:
     """The one result-card model for a replayed/simulated trade, built on the A1 contract."""
     contract = measurement.get("result_contract") or {}
     availability = str(contract.get("availability") or "")
@@ -139,6 +140,7 @@ def measurement_card_model(measurement: Mapping[str, Any], *, shares: Optional[S
         "market_basis_ar": _MARKET_BASIS_AR.get(str(contract.get("market_basis") or ""), None),
         "declared_pct": (contract.get("declared") or {}).get("stated_pct", stated_pct),
         "verdict": verdict,
+        "claim_comparison": claim_comparison,
         "warnings": warnings,
         "caveats": tuple(caveats),
         "header": header,
