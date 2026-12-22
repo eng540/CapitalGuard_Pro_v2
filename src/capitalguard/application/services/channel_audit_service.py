@@ -77,7 +77,13 @@ class _AuditQuotaPause(Exception):
 
 
 async def _guard_attempt():
-    """Checked before every actual provider attempt, retries included."""
+    """Checked before every Core reader request, Core retries included.
+
+    This counts requests Core sends to the reader service only. One such
+    request may fan out into several provider attempts inside ai-service
+    (route walk / retries), which Core does not observe, so this counter
+    must never be published as provider calls.
+    """
     deadline = _AUDIT_DEADLINE.get()
     if deadline is not None and _now() >= deadline:
         raise _AuditBudgetExceeded
@@ -93,10 +99,11 @@ async def _guard_attempt():
         if attempts.get("sends", 0) >= MAX_READER_SENDS_PER_POST:
             raise _AuditAttemptsExhausted
         attempts["sends"] = attempts.get("sends", 0) + 1
-        # Stage 7: count actual provider calls at the guard, every retry
-        # included — cost is measured in provider calls, not Core sends
-        # alone. Route attempts inside ai-service stay declared unknown.
-        attempts["provider_calls"] = attempts.get("provider_calls", 0) + 1
+        # Separate name for the same measured unit: Core requests. Actual
+        # provider calls are only ever taken from a measurement returned
+        # with the reading (see _measured_provider_calls); absent that
+        # measurement they stay unknown, never equal to this counter.
+        attempts["core_requests"] = attempts["sends"]
 _AUDIT_GATES: dict = {}
 
 
@@ -524,6 +531,32 @@ def list_owned_public_audits(session, *, actor_id: int, before_id: int | None = 
             "next_before_id": page[-1].id if len(batches) > len(page) else None}
 
 
+def _measured_provider_calls(attempt_budget, record=None):
+    """Actual provider calls for one post, from measurement only.
+
+    Returns 0 when Core sent no request (proven: nothing reached the
+    reader). Otherwise returns the count measured and returned with the
+    reading (``record["provider_calls"]``) when it covers every Core
+    request for the post — a single request, or a measurement explicitly
+    covering all sends via ``provider_calls_measured_sends``. In every
+    other case returns None (unknown): one Core request that internally
+    tried several provider routes must never be published as one call,
+    and a partial measurement must never understate the total.
+    """
+    sends = (attempt_budget or {}).get("sends", 0)
+    if not sends:
+        return 0
+    if not isinstance(record, dict):
+        return None
+    measured = record.get("provider_calls")
+    if not isinstance(measured, int) or isinstance(measured, bool) or measured < 0:
+        return None
+    covered = record.get("provider_calls_measured_sends")
+    if sends == 1 or covered == sends:
+        return measured
+    return None
+
+
 def _ai_cost(items, meta):
     """Measured AI-reading cost of this audit, never an estimate.
 
@@ -539,8 +572,13 @@ def _ai_cost(items, meta):
         # presented as the measured cost would understate it.
         return None
     report = _public_sample_report(items, meta)
+    # Provider calls are summed only when every post's count is an actual
+    # measurement (or proven zero from no Core request), stamped as such
+    # at settlement. A legacy stamp without that source was the Core
+    # request counter under a provider name, so it stays unknown here.
     calls = [item["provider_calls"] for item in items
-             if isinstance(item.get("provider_calls"), int) and not isinstance(item.get("provider_calls"), bool)]
+             if isinstance(item.get("provider_calls"), int) and not isinstance(item.get("provider_calls"), bool)
+             and item.get("provider_calls_source") in ("measured", "no_core_request")]
     usage = [item["provider_usage"] for item in items if isinstance(item.get("provider_usage"), dict)]
     # Tokens/cost are measured only when every sent post carries usage;
     # a subset sum would understate the cost, so it stays unknown.
@@ -551,9 +589,12 @@ def _ai_cost(items, meta):
     cost = (sum(u.get("cost") or 0 for u in usage)
             if usage_complete and all(isinstance(u.get("cost"), (int, float)) for u in usage) else None)
     return {"posts_sent_to_reader": sum(1 for value in sends if value > 0),
+            # Core requests to the reader service (reader_sends kept as the
+            # established name for the same measured unit).
+            "core_requests": sum(sends),
             "reader_sends": sum(sends), "measured_posts": len(sends),
-            # Actual provider calls counted at the guard; unknown (legacy
-            # receipt) stays null, never a fabricated zero.
+            # Actual provider calls from measurement only; unknown stays
+            # null, never the Core request count and never a fabricated zero.
             "provider_calls": sum(calls) if len(calls) == len(items) and items else None,
             "provider_tokens": tokens,
             "provider_cost": cost,
@@ -1379,8 +1420,14 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                         item["audit_detail"] = detail
                     if ai_read_sends is not None:
                         item["ai_read_sends"] = ai_read_sends
-                    if provider_calls is not None:
+                        item["core_requests"] = ai_read_sends
+                        # Explicit null = provider calls unknown (not
+                        # measured), kept distinct from the Core counter.
                         item["provider_calls"] = provider_calls
+                        item["provider_calls_source"] = (
+                            "no_core_request" if not ai_read_sends
+                            else "measured" if provider_calls is not None
+                            else "unknown")
                     if isinstance(record, dict) and isinstance(record.get("provider_usage"), dict):
                         item["provider_usage"] = record["provider_usage"]
                     if isinstance(record, dict):
@@ -1433,7 +1480,8 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
 
         queue: asyncio.Queue = asyncio.Queue()
         for receipt_id, raw_text, already in classified:
-            queue.put_nowait((receipt_id, raw_text, already, 0, {"sends": 0, "retries": 0}))
+            queue.put_nowait((receipt_id, raw_text, already, 0,
+                                  {"sends": 0, "core_requests": 0, "retries": 0}))
 
         async def worker():
             global _AUDIT_PROBE_NEEDED, _AUDIT_PROBE_GENERATION
@@ -1449,7 +1497,7 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                         continue
                     if _now() >= deadline:
                         await settle(receipt_id, (AuditItemState.NON_AUDITABLE, "AUDIT_TIME_BUDGET"), None, None,
-                                     ai_read_sends=attempt_budget.get("sends", 0), provider_calls=attempt_budget.get("provider_calls", 0))
+                                     ai_read_sends=attempt_budget.get("sends", 0), provider_calls=_measured_provider_calls(attempt_budget))
                         continue
                     while _AUDIT_PAUSE_UNTIL is not None and _now() < _AUDIT_PAUSE_UNTIL:
                         # Retry-After is the provider's quota boundary, not
@@ -1464,7 +1512,7 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                             break
                     if _now() >= deadline:
                         await settle(receipt_id, (AuditItemState.NON_AUDITABLE, "AUDIT_TIME_BUDGET"), None, None,
-                                     ai_read_sends=attempt_budget.get("sends", 0), provider_calls=attempt_budget.get("provider_calls", 0))
+                                     ai_read_sends=attempt_budget.get("sends", 0), provider_calls=_measured_provider_calls(attempt_budget))
                         continue
                     if state["block"]:
                         # A disabled single-truth reader never supplies a
@@ -1472,12 +1520,12 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                         # previously reached, without calling it again.
                         if state["disabled"] and _percent_candidate_from_text(raw_text) is not None:
                             await settle(receipt_id, None, None, None,
-                                         ai_read_sends=attempt_budget.get("sends", 0), provider_calls=attempt_budget.get("provider_calls", 0))
+                                         ai_read_sends=attempt_budget.get("sends", 0), provider_calls=_measured_provider_calls(attempt_budget))
                         else:
                             detail = ("READ_SKIPPED_REQUEST_LIMIT" if state["block"] == "EXTRACTION_RATE_LIMITED"
                                       else "READ_SKIPPED_UNAVAILABLE")
                             await settle(receipt_id, (AuditItemState.NON_AUDITABLE, state["block"]), None, detail,
-                                         ai_read_sends=attempt_budget.get("sends", 0), provider_calls=attempt_budget.get("provider_calls", 0))
+                                         ai_read_sends=attempt_budget.get("sends", 0), provider_calls=_measured_provider_calls(attempt_budget))
                         continue
                     probe_held = False
                     probe_generation = _AUDIT_PROBE_GENERATION
@@ -1504,12 +1552,12 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                             decision, record = await extractor(raw_text, actor_id)
                         except _AuditBudgetExceeded:
                             await settle(receipt_id, (AuditItemState.NON_AUDITABLE, "AUDIT_TIME_BUDGET"), None, None,
-                                         ai_read_sends=attempt_budget.get("sends", 0), provider_calls=attempt_budget.get("provider_calls", 0))
+                                         ai_read_sends=attempt_budget.get("sends", 0), provider_calls=_measured_provider_calls(attempt_budget))
                             continue
                         except _AuditAttemptsExhausted:
                             await settle(receipt_id, (AuditItemState.NON_AUDITABLE, "EXTRACTION_UNAVAILABLE"),
                                          None, "READER_ATTEMPTS_EXHAUSTED",
-                                         ai_read_sends=attempt_budget.get("sends", 0), provider_calls=attempt_budget.get("provider_calls", 0))
+                                         ai_read_sends=attempt_budget.get("sends", 0), provider_calls=_measured_provider_calls(attempt_budget))
                             continue
                         except _AuditQuotaPause:
                             queue.put_nowait((receipt_id, raw_text, already, attempts, attempt_budget))
@@ -1601,7 +1649,7 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                         # reader return never starts a late simulation.
                         row = AuditItemState.NON_AUDITABLE, "AUDIT_TIME_BUDGET"
                         record = None
-                    await settle(receipt_id, row, record, detail, ai_read_sends=attempt_budget.get("sends", 0), provider_calls=attempt_budget.get("provider_calls", 0))
+                    await settle(receipt_id, row, record, detail, ai_read_sends=attempt_budget.get("sends", 0), provider_calls=_measured_provider_calls(attempt_budget, record))
                 finally:
                     queue.task_done()
 

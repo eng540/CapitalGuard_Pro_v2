@@ -203,11 +203,18 @@ async def test_aggregate_never_claims_futures(monkeypatch):
 # --- stage 7: collective audit states, split denominator, cost --------------
 
 def _items():
+    # provider_calls here are actual measurements returned with each
+    # reading (stamped measured / no_core_request), never the Core count:
+    # 5 Core requests, 6 measured provider calls.
     return [
-        {"state": "FULL_REPLAY", "reason": "CLOSED_TARGETS", "ai_read_sends": 1, "provider_calls": 1},
-        {"state": "NON_AUDITABLE", "reason": "EXTRACTION_UNAVAILABLE", "ai_read_sends": 3, "provider_calls": 4},
-        {"state": "NON_AUDITABLE", "reason": "NO_STOP", "ai_read_sends": 1, "provider_calls": 1},
-        {"state": "EXCLUDED", "reason": "ANALYSIS", "ai_read_sends": 0, "provider_calls": 0},
+        {"state": "FULL_REPLAY", "reason": "CLOSED_TARGETS", "ai_read_sends": 1,
+         "core_requests": 1, "provider_calls": 1, "provider_calls_source": "measured"},
+        {"state": "NON_AUDITABLE", "reason": "EXTRACTION_UNAVAILABLE", "ai_read_sends": 3,
+         "core_requests": 3, "provider_calls": 4, "provider_calls_source": "measured"},
+        {"state": "NON_AUDITABLE", "reason": "NO_STOP", "ai_read_sends": 1,
+         "core_requests": 1, "provider_calls": 1, "provider_calls_source": "measured"},
+        {"state": "EXCLUDED", "reason": "ANALYSIS", "ai_read_sends": 0,
+         "core_requests": 0, "provider_calls": 0, "provider_calls_source": "no_core_request"},
     ]
 
 
@@ -235,9 +242,62 @@ def test_ai_cost_counts_provider_calls_tokens_cost_when_measured():
     items[0]["provider_usage"] = {"total_tokens": 1200, "cost": 0.01}
     cost = _ai_cost(items, {"phase": "FINISHED", "scope_complete": True})
     assert cost["provider_calls"] == 6
+    assert cost["core_requests"] == 5
     assert cost["reader_sends"] == 5
     # Usage measured on one post only: tokens/cost stay unknown, not partial.
     assert cost["provider_tokens"] is None and cost["provider_cost"] is None
+
+
+@pytest.mark.asyncio
+async def test_one_core_request_many_attempts_never_publishes_one_call():
+    # One Core request whose reader internally tried several provider
+    # routes: Core measured only its own request. Without a measured
+    # provider count returned with the reading, provider_calls is
+    # unknown (null) — publishing 1 would understate the actual calls.
+    from capitalguard.application.services import channel_audit_service as svc
+    from capitalguard.application.services.historical_ai_shadow import AUDIT_ATTEMPTS
+    budget = {"sends": 0, "core_requests": 0, "retries": 0}
+    token = AUDIT_ATTEMPTS.set(budget)
+    try:
+        await svc._guard_attempt()
+    finally:
+        AUDIT_ATTEMPTS.reset(token)
+    assert budget["core_requests"] == 1 and budget["sends"] == 1
+    assert "provider_calls" not in budget
+    assert svc._measured_provider_calls(budget, {"reading": {}}) is None
+    item = {"state": "FULL_REPLAY", "reason": "CLOSED_TARGETS",
+            "ai_read_sends": 1, "core_requests": 1,
+            "provider_calls": None, "provider_calls_source": "unknown"}
+    cost = svc._ai_cost([item], {"phase": "FINISHED", "scope_complete": True})
+    assert cost["core_requests"] == 1
+    assert cost["provider_calls"] is None
+
+
+def test_provider_calls_only_from_actual_measurement_or_unknown():
+    from capitalguard.application.services.channel_audit_service import (
+        _ai_cost, _measured_provider_calls)
+    # Measured several attempts behind one Core request: publish the
+    # measured 4, with the Core counter kept separate at 1.
+    assert _measured_provider_calls({"sends": 1}, {"provider_calls": 4}) == 4
+    item = {"state": "FULL_REPLAY", "reason": "CLOSED_TARGETS",
+            "ai_read_sends": 1, "core_requests": 1,
+            "provider_calls": 4, "provider_calls_source": "measured"}
+    cost = _ai_cost([item], {"phase": "FINISHED", "scope_complete": True})
+    assert cost["core_requests"] == 1 and cost["provider_calls"] == 4
+    # A measurement covering only part of the sends never understates.
+    assert _measured_provider_calls({"sends": 3}, {"provider_calls": 1}) is None
+    assert _measured_provider_calls(
+        {"sends": 3},
+        {"provider_calls": 5, "provider_calls_measured_sends": 3}) == 5
+    # No Core request: proven zero. Invalid measurement: unknown.
+    assert _measured_provider_calls({"sends": 0}) == 0
+    assert _measured_provider_calls({"sends": 1}, {"provider_calls": True}) is None
+    # Legacy stamp (Core counter under a provider name, no source):
+    # provider calls stay unknown, Core requests still publish.
+    legacy = {"state": "FULL_REPLAY", "reason": "CLOSED_TARGETS",
+              "ai_read_sends": 1, "provider_calls": 1}
+    cost = _ai_cost([legacy], {"phase": "FINISHED", "scope_complete": True})
+    assert cost["core_requests"] == 1 and cost["provider_calls"] is None
 
 
 def test_cost_refusal_arabic_retry_after_no_reading():
