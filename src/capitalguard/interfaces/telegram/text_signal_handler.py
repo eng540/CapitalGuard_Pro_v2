@@ -438,13 +438,28 @@ def seed_draft_from_preview(preview: Dict[str, Any]) -> Dict[str, Any]:
     structured = _plan_needs_review(preview)
     if structured and not _plan_source_configured(preview):
         raise ValueError("An approved ordered evidence source is unavailable for this plan.")
+    # Truly absent shares: the confirm card promises "final shares at
+    # creation: last target 100%, the rest 0%" — normalize the draft to
+    # exactly that so the signed terms and the saved Recommendation row
+    # carry the announced distribution, never [0, 0]. Written [0, 0] is
+    # blocked earlier as invalid and is never normalized here.
+    _targets = preview["targets"]
+    try:
+        _prices = [Decimal(str(t["price"])) for t in _targets if isinstance(t, dict)]
+        _absent = bool(_targets) and all(
+            not (t.get("close_percent") if isinstance(t, dict) else None) for t in _targets)
+        if _absent and _written_target_shares(preview, _prices) is None:
+            _targets = [{**t, "close_percent": 100 if i == len(_targets) - 1 else 0}
+                        if isinstance(t, dict) else t for i, t in enumerate(_targets)]
+    except (KeyError, ArithmeticError, TypeError, ValueError):
+        pass
     draft: Dict[str, Any] = {
         "input_mode": "text_signal",
         "asset": str(preview["asset"]).strip().upper(),
         "side": str(preview["side"]).strip().upper(),
         "entry": preview["entry"],
         "stop_loss": preview["stop_loss"],
-        "targets": preview["targets"],
+        "targets": _targets,
         "market": "Spot" if _is_spot(preview) else "Futures",
         "order_type": str(preview["order_type"]).strip().upper(),
     }

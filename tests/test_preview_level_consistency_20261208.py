@@ -265,3 +265,15 @@ async def test_local_fallback_announced_on_private_receipt_notice(announce, expe
                                           local_fallback_announce=announce)
     assert len(sent) == 1
     assert ("بديل محلي معلن" in sent[0]) is expected
+
+
+def test_absent_shares_seed_draft_carries_announced_final_distribution():
+    # Reviewer blocker 14839: confirm promises last target 100% / rest 0%;
+    # the seeded (signed, saved) draft must carry exactly that, not [0, 0].
+    preview = _shares("LONG", 100, 90, [(110, 0), (120, 0)])
+    assert tsh.preview_blockers(preview) == []
+    draft = tsh.seed_draft_from_preview(dict(preview, order_type="LIMIT", market="Futures"))
+    assert [t["close_percent"] for t in draft["targets"]] == [0, 100]
+    from capitalguard.interfaces.telegram.ui_texts import build_review_text_with_price
+    card = build_review_text_with_price(draft)
+    assert "TP2" in card and "100%" in card
