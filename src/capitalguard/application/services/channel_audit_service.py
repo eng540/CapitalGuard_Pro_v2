@@ -1306,8 +1306,16 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                         # are saved on the receipt/item on EVERY settlement
                         # path, not only inside replay, so a fresh DB read
                         # after FINISHED still holds what was read.
-                        reading = record.get("reading")
+                        # Both reader modes persist the same way: Single
+                        # Truth writes record["reading"], AI-first writes
+                        # record["final_reading"] (targets as dicts).
+                        reading = record.get("reading") or record.get("final_reading")
                         if isinstance(reading, dict):
+                            _targets = reading.get("targets")
+                            if isinstance(_targets, list):
+                                _prices = [(t.get("price") if isinstance(t, dict) else t)
+                                           for t in _targets]
+                                reading = {**reading, "targets": _prices}
                             item["reading"] = reading
                             for field in ("asset", "side", "entry", "stop_loss", "targets", "market"):
                                 if field in reading:

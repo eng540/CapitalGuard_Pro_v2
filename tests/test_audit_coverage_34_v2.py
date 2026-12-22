@@ -215,7 +215,8 @@ def test_summarize_layers_separated_partial_in_denominator():
 
 
 @pytest.mark.asyncio
-async def test_partial_reading_persisted_end_to_end_after_finished(tmp_path):
+@pytest.mark.parametrize("shape", ["reading", "final_reading"])
+async def test_partial_reading_persisted_end_to_end_after_finished(tmp_path, shape):
     # Reviewer blocker 14835: a partial reading (direction missing, TP2
     # priceless) stays in the denominator AND its fields survive a fresh
     # DB read after FINISHED — not only the named reasons.
@@ -256,11 +257,14 @@ async def test_partial_reading_persisted_end_to_end_after_finished(tmp_path):
         return PublicChannelSnapshot(source, datetime.now(timezone.utc),
                                      (PublicPostSnapshot(21, at, raw, False, False),), 1, False)
 
-    record = {"mode": "SINGLE_TRUTH", "needs_review": True,
+    _reading = {"asset": "BTCUSDT", "side": None, "entry": "100",
+                "stop_loss": "90", "market": "FUTURES",
+                "targets": (["110", None, "130"] if shape == "reading" else
+                            [{"price": "110"}, {"price": None}, {"price": "130"}])}
+    record = {"mode": "SINGLE_TRUTH" if shape == "reading" else "AI_FIRST",
+              "needs_review": True,
               "partial_reasons": ["direction_missing", "target_price_missing"],
-              "reading": {"asset": "BTCUSDT", "side": None, "entry": "100",
-                          "stop_loss": "90", "targets": ["110", None, "130"],
-                          "market": "FUTURES"}}
+              shape: _reading}
 
     async def extractor(_text, _actor):
         decision = SimpleNamespace(outcome=AI_PARSED, failure_class=None,
@@ -276,7 +280,7 @@ async def test_partial_reading_persisted_end_to_end_after_finished(tmp_path):
         assert saved["report"]["fully_replayed"] == 0
         receipt = session.scalars(select(HistoricalForwardReceipt)).one()
         meta = receipt.metadata_json or {}
-        assert meta["ai_routing"]["reading"]["targets"] == ["110", None, "130"]
+        assert meta["ai_routing"][shape]["targets"]
         item = meta["channel_audit_item"]
         assert item["targets"] == ["110", None, "130"]  # TP2 absent, TP3 not renumbered
         assert item["asset"] == "BTCUSDT" and item["side"] is None
