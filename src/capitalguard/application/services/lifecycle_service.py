@@ -208,7 +208,7 @@ def _drop_follower_notices_on_rollback(session, previous_transaction) -> None:
 # --- Main Service Class ---
 
 from capitalguard.application.services.position_returns import close_fields as _close_fields
-from capitalguard.application.services.position_returns import exits_from_events, position_result, quantize_native_return, WEIGHTED
+from capitalguard.application.services.position_returns import exits_from_events, exits_ledger_open_pct, position_result, quantize_native_return
 
 
 _ENGINE_SL_MODES = frozenset({"TRAILING", "BREAK_EVEN"})  # the only stop moves the strategy engine makes
@@ -533,7 +533,7 @@ class LifecycleService:
                 raise _NativeFollowerResultOutOfRange('non-full open amount has no committed exits ledger')
             return stored
         prior = position_result(trade.entry, trade.side, exits)
-        if prior['basis'] != WEIGHTED or _stored_open_size(prior['open_pct']) != stored:
+        if exits_ledger_open_pct(prior) is None or _stored_open_size(prior['open_pct']) != stored:
             raise _NativeFollowerResultOutOfRange('open amount does not match the committed exits ledger')
         return prior['open_pct']
 
@@ -2285,7 +2285,7 @@ class LifecycleService:
             exits.append({'price': data.get('contract_price', data.get('price')),
                           'pct': data.get('original_close_percent', data.get('lifecycle_close_percent'))})
         prior = position_result(basis_entry, rec.side, exits)
-        if exits and (prior['basis'] != WEIGHTED or _stored_open_size(prior['open_pct']) != rec.open_size_percent):
+        if exits and (exits_ledger_open_pct(prior) is None or _stored_open_size(prior['open_pct']) != rec.open_size_percent):
             return False
         if not exits and rec.open_size_percent != Decimal(100):
             return False
@@ -2304,7 +2304,7 @@ class LifecycleService:
             allocated = remaining if terminal else shares[item.target_index]
             exits.append({'price': item.written_price, 'pct': allocated})
             result = position_result(basis_entry, rec.side, exits)
-            if result['basis'] != WEIGHTED or result['open_pct'] != remaining - allocated:
+            if exits_ledger_open_pct(result) is None or result['open_pct'] != remaining - allocated:
                 return False
             staged.append((item, terminal, allocated, result))
             remaining -= allocated
@@ -2321,8 +2321,10 @@ class LifecycleService:
                       'contract_price': str(written), 'observation_price': str(observed.price)}
             accounting = {'result_basis': result['basis'], 'entry_basis': str(basis_entry),
                           'original_close_percent': str(allocated),
-                          'weighted_price_return_pct': str(quantize_native_return(result['weighted_price_return_pct'])),
+                          'last_exit_basis': 'LAST_EXIT_ONLY',
                           'last_exit_price_return_pct': str(quantize_native_return(result['last_exit_price_return_pct']))}
+            if result['weighted_price_return_pct'] is not None:
+                accounting['weighted_price_return_pct'] = str(quantize_native_return(result['weighted_price_return_pct']))
             last = observed
             if item.kind == 'TARGET':
                 self._stage_recommendation_target(session, rec, item.target_index, written, mode, detail)
@@ -2444,11 +2446,13 @@ class LifecycleService:
                 accounting = {}
                 if state.exits:
                     result = position_result(state.entry_basis, rec.side, [{'price': p, 'pct': q} for p, q in state.exits])
-                    if result['basis'] != WEIGHTED or result['open_pct'] != remaining:
+                    if exits_ledger_open_pct(result) is None or result['open_pct'] != remaining:
                         return False
-                    accounting.update(result_basis=WEIGHTED,
-                                      weighted_price_return_pct=str(quantize_native_return(result['weighted_price_return_pct'])),
+                    accounting.update(result_basis=result['basis'],
+                                      last_exit_basis='LAST_EXIT_ONLY',
                                       last_exit_price_return_pct=str(quantize_native_return(result['last_exit_price_return_pct'])))
+                    if result['weighted_price_return_pct'] is not None:
+                        accounting['weighted_price_return_pct'] = str(quantize_native_return(result['weighted_price_return_pct']))
                 detail = {'revision': revision, 'plan_effect': event.as_record(), 'price': str(event.price),
                           'entry_basis': str(state.entry_basis), 'funded_share': str(state.funded_share),
                           'notice_remaining_pct': str(remaining),
@@ -2510,9 +2514,12 @@ class LifecycleService:
             title = 'أُغلقت التوصية عند الوقف' if item.kind == 'STOP' else (
                 f'تحقّق الهدف {item.target_index} وأُغلقت التوصية' if operation == 'CLOSE' else
                 f'تحقّق الهدف {item.target_index} وأُغلق جزء من التوصية')
+            _weighted = result.get('weighted_price_return_pct')
             text = channel_lifecycle_notice(title, price=item.written_price, closed_share=allocated,
-                                            remaining=result['open_pct'], result=result['weighted_price_return_pct'],
-                                            basis=result['basis'], kind='total' if operation == 'CLOSE' else 'partial')
+                                            remaining=result['open_pct'],
+                                            result=_weighted if _weighted is not None else result.get('last_exit_price_return_pct'),
+                                            basis=result['basis'] if _weighted is not None else 'LAST_EXIT_ONLY',
+                                            kind='total' if operation == 'CLOSE' else 'partial')
             self.outbox_service.enqueue_operation(session, rec.id, channels, operation, key, payload={'text': text})
 
     @staticmethod

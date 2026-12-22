@@ -552,6 +552,89 @@ def test_adaptive_h4_touch_only_before_entry_later_fill_stands(db_session):
     assert [str(e.event_type) for e in result["events"]] == ["ACTIVATED", "TP1"]
 
 
+def _adaptive_h4_same_day_entry_run(db_session, *, prior_boundary_closes):
+    """Reviewer blocker on af73734d: the stop day itself also reaches entry
+    and target, but the provider returns only PARTIAL minutes for it.
+    prior_boundary_closes lists the H4 boundary closes (hour:59 candles)
+    actually returned before the 10:00 entry minute."""
+    from capitalguard.application.services.historical_market_replay_service import (
+        HistoricalMarketReplayService, MarketCandle)
+    from tests.test_g6_annual_macro_replay import AdaptiveFakeProvider, _setup
+    signal, bridge = _setup(db_session)
+    base = datetime(2026, 12, 10, 16, 0, tzinfo=timezone.utc)
+    signal.decision_timestamp = base
+    signal.side = "LONG"
+    signal.entry = D("45800")
+    signal.stop_loss = D("44900")   # H4-close stop
+    signal.targets = [{"price": "46600", "close_percent": 100}]
+    bridge.provenance_json = {**(bridge.provenance_json or {}), "stop_close": "4h"}
+    db_session.flush()
+
+    def mc(t, o, h, l, cl):
+        return MarketCandle(asset="BTCUSDT", market="Futures", open_time=t,
+                            open=D(o), high=D(h), low=D(l), close=D(cl),
+                            volume=D("1"), data_source="BINANCE_FUTURES")
+
+    def day(d):
+        return datetime(2026, 12, d, tzinfo=timezone.utc)
+
+    daily = [
+        mc(day(11), "45080", "45200", "45000", "45100"),   # quiet
+        # Stop reached AND entry+target reached on the same day.
+        mc(day(12), "45100", "46700", "44750", "46650"),
+        mc(day(13), "45700", "46700", "45650", "46650"),   # later day too
+    ]
+    minutes = [
+        mc(base, "45080", "45100", "45000", "45080"),                    # day 0
+        mc(day(11) + timedelta(hours=10), "45100", "45150", "45050", "45100"),
+        # Partial minutes for Dec 12: only the entry/target minutes return.
+        mc(day(12) + timedelta(hours=10), "45700", "45900", "45650", "45850"),
+        mc(day(12) + timedelta(hours=10, minutes=1), "45850", "46700", "45800", "46650"),
+        mc(day(13) + timedelta(hours=10), "45700", "45900", "45650", "45850"),
+        mc(day(13) + timedelta(hours=10, minutes=1), "45850", "46700", "45800", "46650"),
+    ]
+    for hour in prior_boundary_closes:
+        minutes.append(mc(day(12) + timedelta(hours=hour, minutes=59),
+                          "45000", "45100", "44750", "45050"))  # close above stop
+    provider = AdaptiveFakeProvider(daily, minutes)
+    result = HistoricalMarketReplayService().replay_g6(
+        db_session, signal_id=signal.id, materialization_id=bridge.id,
+        start=base, replay_end=day(14), provider=provider)
+    return result, provider
+
+
+def test_adaptive_h4_partial_minutes_missing_prior_close_no_same_day_fill(db_session):
+    # Some minutes return and entry+target are in them, but the H4 boundary
+    # closes before that entry (04:00, 08:00) are absent: survival through
+    # the close-conditioned stop is unproven, so the state is unverifiable
+    # and NO activation/target may be recorded after that missing boundary
+    # (neither same day nor later).
+    result, provider = _adaptive_h4_same_day_entry_run(
+        db_session, prior_boundary_closes=())
+    assert datetime(2026, 12, 12, tzinfo=timezone.utc) in [
+        c["start"] for c in provider.minute_calls]
+    assert [str(e.event_type) for e in result["events"]] == ["AMBIGUOUS"]
+    assert result["events"][0].event_data["stop_close_unresolved"] is True
+    assert result["status"] == "COMPLETED_UNVERIFIABLE"
+
+
+def test_adaptive_h4_partial_minutes_one_prior_close_still_missing_other(db_session):
+    # Only the 08:00 boundary close returns; 04:00 is still missing before
+    # the same-day entry, so the fill still may not be recorded.
+    result, _provider = _adaptive_h4_same_day_entry_run(
+        db_session, prior_boundary_closes=(7,))
+    assert [str(e.event_type) for e in result["events"]] == ["AMBIGUOUS"]
+    assert result["status"] == "COMPLETED_UNVERIFIABLE"
+
+
+def test_adaptive_h4_partial_minutes_all_prior_closes_same_day_fill_stands(db_session):
+    # Every H4 boundary close before the entry is evidenced above the stop:
+    # partial minutes elsewhere do not block the proven same-day fill.
+    result, _provider = _adaptive_h4_same_day_entry_run(
+        db_session, prior_boundary_closes=(3, 7))
+    assert [str(e.event_type) for e in result["events"]] == ["ACTIVATED", "TP1"]
+
+
 def test_adaptive_h4_stop_day_without_minute_evidence_never_assumes(db_session):
     result, provider = _adaptive_h4_run(db_session, stop_day_boundary_close=None)
     # Minutes were requested for the stop day but none exist: the H4 close

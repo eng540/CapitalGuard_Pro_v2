@@ -262,9 +262,11 @@ class PublicationOutboxService:
             label = 'تحقّق الوقف · ' + ('إغلاق جزئي' if kind == 'partial' else 'إغلاق كامل')
         else:
             return None
+        _weighted = data.get('weighted_price_return_pct')
         return channel_lifecycle_notice(label, price=effect.get('price'), closed_share=effect.get('close_share'),
                                         remaining=0 if kind == 'total' else data.get('notice_remaining_pct'),
-                                        result=data.get('weighted_price_return_pct'), basis=data.get('result_basis'),
+                                        result=_weighted if _weighted is not None else data.get('last_exit_price_return_pct'),
+                                        basis=data.get('result_basis') if _weighted is not None else 'LAST_EXIT_ONLY',
                                         kind=kind, funded=True)
 
     def enqueue_operation(

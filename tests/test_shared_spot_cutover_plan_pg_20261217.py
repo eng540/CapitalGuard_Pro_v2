@@ -232,5 +232,12 @@ async def test_plan_transition_replies_are_bound_ordered_and_dispatched_once(pla
             assert ev.event_data['plan_venue_clock']['utc'] not in text
         if ev.event_type in ('PARTIAL', 'FINAL_CLOSE'):
             assert 'عائد سعري' in text and 'الأساس:' in text
-            assert ev.event_data['result_basis'] == 'WEIGHTED_EXITS'
+            if ev.event_type == 'PARTIAL':
+                # Stage-1 F-19: incomplete exits are never a weighted result;
+                # the partial carries the labeled last exit only.
+                assert ev.event_data['result_basis'] == 'EXITS_INCOMPLETE'
+                assert 'weighted_price_return_pct' not in ev.event_data
+                assert ev.event_data['last_exit_basis'] == 'LAST_EXIT_ONLY'
+            else:
+                assert ev.event_data['result_basis'] == 'WEIGHTED_EXITS'
     assert all(r.attempts == 1 and r.sent_at is not None for r in replies)

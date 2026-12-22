@@ -801,6 +801,41 @@ class HistoricalMarketReplayService:
             # A pending entry is reached from the decision-price side: LONG low <= entry, SHORT high >= entry.
             return entry_reached(str(signal.side or ""), entry, state.reference_price, high=candle.high, low=candle.low)
 
+        def missing_pre_entry_close_boundary(minutes, window):
+            """First sub-daily close boundary at/before the entry fill (or the
+            window end when nothing fills) whose closing minute candle is
+            absent from the returned minutes, else None.
+
+            Checked BEFORE replay records anything: with partial minutes, a
+            missing H4 boundary close before a same-day entry proves neither
+            invalidation nor survival through a close-conditioned stop the
+            daily candle already touched, so no activation/target after that
+            boundary may be recorded. A proven boundary close beyond the
+            stop earlier than any missing boundary ends the scan: replay
+            itself then records the proven pre-entry invalidation."""
+            ordered = sorted(minutes, key=lambda c: self._utc(c.open_time))
+            activation_ts = next(
+                (self._utc(c.open_time) for c in ordered
+                 if entry_fill_decision(signal.side, entry, state.reference_price,
+                                        c, is_decision_candle=False) is not None),
+                None,
+            )
+            horizon = activation_ts if activation_ts is not None else window.end
+            present_closes = {self._utc(c.open_time) + timedelta(minutes=1): c for c in ordered}
+            tf_seconds = int(close_tf.total_seconds())
+            boundary = window.start + timedelta(
+                seconds=(-int(window.start.timestamp())) % tf_seconds or tf_seconds)
+            while boundary <= horizon:
+                closing = present_closes.get(boundary)
+                if closing is None:
+                    return boundary
+                if self._close_stop_hit(signal.side, closing, state.current_stop,
+                                        closes_at=boundary, tf=close_tf,
+                                        step=timedelta(minutes=1)):
+                    return None
+                boundary += close_tf
+            return None
+
         # Day-0 is resolved causally from the exact signal source timestamp.
         # Daily macro traversal begins on the following UTC day.
         _mcandles: list = []   # minute candles actually replayed, for the card's MFE/MAE
@@ -1012,9 +1047,10 @@ class HistoricalMarketReplayService:
                     continue
                 _mcandles.extend(minutes)
                 # Pre-entry sub-daily close stop reached today: the tf
-                # boundary closes are the evidence. Remember the shape so a
-                # missing boundary close below is named unresolved instead
-                # of assumed clear.
+                # boundary closes are the evidence. With partial minutes, a
+                # missing boundary close before a same-day entry is named
+                # unresolved BEFORE replay, so no activation/target after
+                # that boundary is recorded on an assumed clear close.
                 _pre_entry_close_stop_day = bool(
                     not state.activated and close_tf is not None
                     and close_tf < timedelta(days=1)
@@ -1024,6 +1060,30 @@ class HistoricalMarketReplayService:
                          or (str(signal.side or "").upper() == "LONG" and state.reference_price > state.current_stop)
                          or (str(signal.side or "").upper() == "SHORT" and state.reference_price < state.current_stop))
                 )
+                if _pre_entry_close_stop_day:
+                    _missing_boundary = missing_pre_entry_close_boundary(minutes, window)
+                    if _missing_boundary is not None:
+                        _event_time = self._utc(day_candle.open_time)
+                        all_events.append(self.signal_service.record_event(
+                            session, signal_id=signal_id, event_type='AMBIGUOUS',
+                            event_timestamp=_event_time, market_as_of=_event_time,
+                            data_source=day_candle.data_source, price=None,
+                            replay_status='AMBIGUOUS', event_confidence='0.0000',
+                            event_data={'replay_end': end_utc.isoformat(), 'candle_rule': 'DAILY_OHLC_NO_MINUTE_EVIDENCE', 'possible_events': ['SL'], 'stop_close_unresolved': True, 'missing_close_boundary': _missing_boundary.isoformat(), 'entry_touched': bool(entry is not None and entry_reaches(day_candle)), 'stop_touched': True, 'target_events': [], 'high': str(day_candle.high), 'low': str(day_candle.low), 'replay_run_id': run.id},
+                            dedup_key=f'g6:{run.id}:AMBIGUOUS:{_event_time.isoformat()}',
+                            replay_run_id=run.id, refresh_ranking=False))
+                        state = LifecycleState(
+                            activated=False,
+                            hit_target_indices=state.hit_target_indices,
+                            remaining_target_indices=state.remaining_target_indices,
+                            current_stop=state.current_stop,
+                            lifecycle_state="CLOSED_UNVERIFIABLE",
+                            last_processed_timestamp=_event_time,
+                            reference_price=state.reference_price,
+                            entry2_filled=state.entry2_filled,
+                            filled_entry_legs=state.filled_entry_legs,
+                        )
+                        break
                 day_events = self.replay_candles(
                     session, signal_id=signal_id, candles=minutes, replay_end=window.end,
                     interval="1m", provider_endpoint=minute_endpoint, replay_run_id=run.id,
@@ -1062,50 +1122,6 @@ class HistoricalMarketReplayService:
                     entry2_filled=entry2_filled,
                     filled_entry_legs=frozenset(filled_legs),
                 )
-                if (_pre_entry_close_stop_day and not self._stop_before_entry
-                        and state.lifecycle_state not in {"CLOSED_STOP", "CLOSED_UNVERIFIABLE"}):
-                    _activation_ts = next(
-                        (self._utc(e.event_timestamp) for e in day_events
-                         if str(e.event_type) == "ACTIVATED"
-                         or (str(e.event_type).startswith("ENTRY") and str(e.event_type)[5:].isdigit())),
-                        None,
-                    )
-                    _horizon = _activation_ts if _activation_ts is not None else window.end
-                    _present_closes = {self._utc(c.open_time) + timedelta(minutes=1) for c in minutes}
-                    _tf_seconds = int(close_tf.total_seconds())
-                    _boundary = window.start + timedelta(
-                        seconds=(-int(window.start.timestamp())) % _tf_seconds or _tf_seconds)
-                    _missing_close = False
-                    while _boundary <= _horizon:
-                        if _boundary not in _present_closes:
-                            _missing_close = True
-                            break
-                        _boundary += close_tf
-                    if _missing_close:
-                        # Touch alone does not invalidate, but a missing tf
-                        # close proves neither invalidation nor survival:
-                        # no later day may fill on an assumed clear close.
-                        _event_time = self._utc(day_candle.open_time)
-                        all_events.append(self.signal_service.record_event(
-                            session, signal_id=signal_id, event_type='AMBIGUOUS',
-                            event_timestamp=_event_time, market_as_of=_event_time,
-                            data_source=day_candle.data_source, price=None,
-                            replay_status='AMBIGUOUS', event_confidence='0.0000',
-                            event_data={'replay_end': end_utc.isoformat(), 'candle_rule': 'DAILY_OHLC_NO_MINUTE_EVIDENCE', 'possible_events': ['SL'], 'stop_close_unresolved': True, 'entry_touched': bool(entry is not None and entry_reaches(day_candle)), 'stop_touched': True, 'target_events': [], 'high': str(day_candle.high), 'low': str(day_candle.low), 'replay_run_id': run.id},
-                            dedup_key=f'g6:{run.id}:AMBIGUOUS:{_event_time.isoformat()}',
-                            replay_run_id=run.id, refresh_ranking=False))
-                        state = LifecycleState(
-                            activated=state.activated,
-                            hit_target_indices=state.hit_target_indices,
-                            remaining_target_indices=state.remaining_target_indices,
-                            current_stop=state.current_stop,
-                            lifecycle_state="CLOSED_UNVERIFIABLE",
-                            last_processed_timestamp=_event_time,
-                            reference_price=state.reference_price,
-                            entry2_filled=state.entry2_filled,
-                            filled_entry_legs=state.filled_entry_legs,
-                        )
-                        break
                 if planner.terminal(state):
                     break
             if planner.terminal(state):
