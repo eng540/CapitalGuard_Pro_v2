@@ -69,7 +69,7 @@ def _catalog(db):
     return catalog
 
 
-def _forward(db, catalog, shares, receiver_msg):
+def _forward(db, catalog, shares, receiver_msg, reading=None):
     batch = HistoricalSignalService().create_import_batch(
         db, source_kind="TELEGRAM_FORWARD", manifest=[{"message_id": 6839}],
         channel_catalog_id=catalog.id,
@@ -88,7 +88,8 @@ def _forward(db, catalog, shares, receiver_msg):
         content_hash=HistoricalForwardingService._source_content_hash(TEXT, {}),
         validation_status="STAGED",
         metadata_json={"event_kind": "INITIAL_SIGNAL", "intake_mode": "DIRECT_AUTO",
-                       "ai_routing": _record(shares), "decision_reading": _reading(shares)})
+                       "ai_routing": _record(shares),
+                       "decision_reading": reading if reading is not None else _reading(shares)})
     db.add(receipt)
     db.flush()
     revision = HistoricalMessageFoundationService().record_receipt(db, receipt=receipt)
@@ -197,6 +198,24 @@ def test_ena_accepted_draft_without_evidence_materializes_fresh_reading(db_sessi
     assert (materialization.provenance_json or {}).get("entry_levels") == [
         {"price": "0.1", "weight_pct": "50"}, {"price": "0.094", "weight_pct": "50"}]
     assert item["measurement"]["shares_axis"]["status"] == "COMPLETE"
+
+
+def test_plan_mismatch_never_inherits_old_events(db_session):
+    """Same target prices, different entry weights: old simulated events must
+    not be re-measured as if from the fresh plan; reuse is named instead."""
+    catalog = _catalog(db_session)
+    _forward(db_session, catalog, shares=False, receiver_msg=15000)
+    fresh = _reading(True)
+    fresh["entry_levels"] = [{"price": "0.1", "weight_pct": "70"},
+                             {"price": "0.094", "weight_pct": "30"}]
+    second, result = _forward(db_session, catalog, shares=True, receiver_msg=15390, reading=fresh)
+    item = result["items"][0]
+    assert item["materialization_status"] == "MATERIALIZED"
+    assert "reprocess_lineage" not in item
+    assert item["record_reuse"] == "PRE_EXISTING_MATERIALIZATION_PLAN_MISMATCH"
+    assert item["measurement"]["shares_axis"]["status"] == "UNKNOWN"
+    signal = db_session.get(HistoricalSignal, item["signal_id"])
+    assert [t.get("close_percent") for t in signal.targets] == [None, None, None, None]
 
 
 def test_rejected_draft_blocks_by_name(db_session):

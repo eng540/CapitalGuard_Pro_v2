@@ -1072,6 +1072,44 @@ class HistoricalForwardingService:
         return budget
 
     @staticmethod
+    def _reprocess_plan_matches(signal, materialization, fresh_reading) -> bool:
+        """True only when the fresh reading's simulation plan is the plan the
+        pre-existing materialization was simulated on: same side, entry, stop,
+        weighted entry levels and stop-close condition. Anything unprovable
+        is a mismatch, so old events are never inherited by a different plan."""
+        if not isinstance(fresh_reading, dict):
+            return False
+        def _dec(value):
+            try:
+                return Decimal(str(value).replace(",", ""))
+            except Exception:
+                return None
+        if str(fresh_reading.get("side") or "").upper() != str(getattr(signal, "side", "") or "").upper():
+            return False
+        if _dec(fresh_reading.get("entry")) is None or _dec(fresh_reading.get("entry")) != _dec(signal.entry):
+            return False
+        if _dec(fresh_reading.get("stop_loss")) is None or _dec(fresh_reading.get("stop_loss")) != _dec(signal.stop_loss):
+            return False
+        provenance = getattr(materialization, "provenance_json", None) or {}
+        def _levels(rows):
+            out = []
+            for row in rows or []:
+                if not isinstance(row, dict):
+                    return None
+                price, weight = _dec(row.get("price")), _dec(row.get("weight_pct"))
+                if price is None or weight is None:
+                    return None
+                out.append((price, weight))
+            return out
+        fresh_levels = _levels(fresh_reading.get("entry_levels"))
+        stored_levels = _levels(provenance.get("entry_levels"))
+        if fresh_levels is None or stored_levels is None or fresh_levels != stored_levels:
+            return False
+        fresh_close = str(fresh_reading.get("stop_close") or "").strip().lower() or None
+        stored_close = str(provenance.get("stop_close") or "").strip().lower() or None
+        return fresh_close == stored_close
+
+    @staticmethod
     def _attach_measurement(item: dict, signal, events, replay: dict, status: str, start) -> None:
         """Engine-computed measurement for the card; or a static reason code when there is nothing to measure."""
         from decimal import Decimal
@@ -1779,11 +1817,18 @@ class HistoricalForwardingService:
                         # duplicate-card path applies.
                         fresh_reading = (receipt.metadata_json or {}).get("decision_reading")
                         plan = duplicate_reprocess_plan(signal.targets, fresh_reading)
+                        if plan is not None and not self._reprocess_plan_matches(
+                                signal, materialization, fresh_reading):
+                            # Events were simulated on the old entry/stop plan;
+                            # differing fresh weights or stop condition must not
+                            # inherit them as if simulated from the new reading.
+                            plan = None
+                            item["record_reuse"] = "PRE_EXISTING_MATERIALIZATION_PLAN_MISMATCH"
                         if plan is not None:
                             item["reprocess_targets"] = plan["targets"]
                             item["reprocess_entry_levels"] = plan.get("entry_levels")
                             item["reprocess_lineage"] = plan["lineage"]
-                        else:
+                        elif "record_reuse" not in item:
                             item["record_reuse"] = "PRE_EXISTING_MATERIALIZATION"
                 progressed += 1
             except (HistoricalSignalMaterializationBlocked, HistoricalEvidenceIngestionError) as exc:
