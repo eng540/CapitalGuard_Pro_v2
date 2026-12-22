@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 
 from capitalguard.application.services.financial_consistency_service import FinancialConsistencyService
 from capitalguard.application.services.historical_import_service import HistoricalImportService
-from capitalguard.application.services.historical_market_replay_service import CandleCache, HistoricalMarketReplayService, MarketCandle
+from capitalguard.application.services.historical_market_replay_service import HistoricalMarketReplayService, MarketCandle
 from capitalguard.application.services.historical_parser_service import HistoricalParserService
 from capitalguard.application.services.historical_reputation_service import HistoricalReputationService
 from capitalguard.application.services.historical_signal_query_service import HistoricalSignalQueryService
@@ -161,7 +161,6 @@ def test_demo_historical_reconstruction_end_to_end_isolated(db_session):
         proof_ref="fixture://demo-trader-follow",
     )
 
-    cache = CandleCache()
     candles_by_asset: dict[str, list[MarketCandle]] = {}
     for item in market_payload["candles"]:
         candle = MarketCandle(
@@ -176,9 +175,8 @@ def test_demo_historical_reconstruction_end_to_end_isolated(db_session):
             data_source=market_payload["provider"],
         )
         candles_by_asset.setdefault(candle.asset, []).append(candle)
-        cache.put_many([candle])
 
-    replay = HistoricalMarketReplayService(candle_cache=cache)
+    replay = HistoricalMarketReplayService()
     replay_end = _utc("2025-01-01T11:00:00+00:00")
     events_by_message = {}
     for message_id, signal in parsed_signals.items():
