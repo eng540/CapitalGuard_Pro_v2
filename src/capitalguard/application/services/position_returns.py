@@ -111,7 +111,11 @@ def close_fields(entry: Any, side: str, events: Sequence[Any], final_price: Any,
                  current_pnl: Any = None) -> dict:
     """Fields to store when a UserTrade closes. If the exits record is not exactly the whole position, the old
     behaviour is kept untouched and the basis says so: nothing is guessed."""
-    res = position_result(entry, side, exits_from_events(events, final_price, final_pct))
+    # A zero-share row is not an exit: a 100% partial followed by a final
+    # close of the remaining 0% is a complete ledger, not incomplete exits.
+    rows = [r for r in exits_from_events(events, final_price, final_pct)
+            if _d(r.get("pct")) != Decimal(0)]
+    res = position_result(entry, side, rows)
     ok = res["basis"] == WEIGHTED and abs(Decimal(res["closed_pct"]) - Decimal(100)) < Decimal("0.05")
     last = res.get("last_exit_price_return_pct")
     q = lambda v: None if v is None else v.quantize(Decimal("0.0001"))

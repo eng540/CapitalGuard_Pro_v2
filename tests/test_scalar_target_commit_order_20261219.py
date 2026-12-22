@@ -286,7 +286,8 @@ def child(url, phase):
             follower = session.get(UserTrade, follower_id)
             assert (follower.status, follower.open_size_percent, follower.close_price, follower.pnl_percentage) == (
                 UserTradeStatusEnum.CLOSED,D(0),D(110),D(10))
-            assert follower.pnl_basis == ('EXITS_INCOMPLETE' if tp1['close_percent'] == 100 else 'WEIGHTED_EXITS')
+            # A 100% partial + 0% final is a complete ledger: weighted, not incomplete.
+            assert follower.pnl_basis == 'WEIGHTED_EXITS'
             follower_events = [e.event_type for e in session.query(UserTradeEvent).filter_by(user_trade_id=follower_id).order_by(UserTradeEvent.id)]
             assert follower_events == ['SOURCE_PARTIAL','SOURCE_CLOSED']
         assert len(notifications) == 2 and all(chat == 5022 and status == 'CLOSED' for chat, _, status in notifications)

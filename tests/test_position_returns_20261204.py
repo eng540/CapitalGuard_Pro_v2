@@ -71,6 +71,13 @@ def test_close_fields_test_02_sl_after_partial():
     assert f["pnl_percentage"] == D("-0.5000") and f["last_exit_pnl_percentage"] == D("-11.0000")
 
 
+def test_close_fields_full_partial_then_zero_final_is_complete_weighted():
+    # 100% partial + final close of remaining 0%: complete ledger (Stage B
+    # scalar terminal-full-partial regression), not EXITS_INCOMPLETE.
+    f = close_fields(D(100), "LONG", [ev("TP1_HIT", 110, 100, 1)], D(110), D(0))
+    assert f["pnl_basis"] == WEIGHTED and f["pnl_percentage"] == D("10.0000")
+
+
 def test_close_fields_no_partial_equals_old_value_and_gaps_keep_old_pnl():
     f = close_fields(D(100), "LONG", [], D(105), D(100))
     assert f["pnl_percentage"] == D("5.0000") == f["last_exit_pnl_percentage"]
