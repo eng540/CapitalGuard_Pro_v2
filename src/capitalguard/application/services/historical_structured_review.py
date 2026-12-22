@@ -49,7 +49,10 @@ _TARGET_PREFIX = r"[ \t]*(?:[^\w\s]+[ \t]*)?(?:TP|target|الهدف)[ \t]*([1-9]
 _TARGET_INDEX = re.compile(r"^" + _TARGET_PREFIX + r"(?=[ \t:.–\-/]|$)", re.IGNORECASE)
 _TARGET_ROW = re.compile(
     rf"^{_TARGET_PREFIX}(?:[ \t]+TP\1(?![0-9]))?(?:[ \t]*[:.–\-][ \t]*|[ \t]+)\$?({_PRICE})"
-    rf"(?:[ \t]*(?:/|\||·|[-–])?[ \t]*(?:\(({_NUMBER})[ \t]*%\)|(?:الحصة[ \t]*:[ \t]*)?({_NUMBER})[ \t]*%))?"
+    # Share evidence forms only (flag/block, never copied in): "(gain%) 📦30%",
+    # "(gain%) 30%", "📦30%", "(30%)", bare "30%".
+    rf"(?:[ \t]*(?:/|\||·|[-–])?[ \t]*(?:\((?:{_NUMBER})[ \t]*%\)[ \t]*(?:📦[ \t]*)?({_NUMBER})[ \t]*%"
+    rf"|📦[ \t]*({_NUMBER})[ \t]*%|\(({_NUMBER})[ \t]*%\)|(?:الحصة[ \t]*:[ \t]*)?({_NUMBER})[ \t]*%))?"
     rf"(?:[ \t]+(?:each|per[ \t]+target|لكل[ \t]+هدف))?[ \t]*$",
     re.IGNORECASE,
 )
@@ -110,8 +113,8 @@ def _target_share_evidence(text: str, reading: dict) -> dict:
         if _TARGET_INDEX.match(clause):
             m = _TARGET_ROW.fullmatch(clause)
             if m:
-                marker, raw_price, bracket_pct, bare_pct = m.groups()
-                raw_pct = bracket_pct or bare_pct
+                marker, raw_price, *pct_groups = m.groups()
+                raw_pct = next((g for g in pct_groups if g), None)
                 # "TP1 46000 risk 2%" — a risk percent is never this target's share.
                 if raw_pct and re.search(rf"(?:risk|مخاطر\w*)\s*[:–-]?\s*{re.escape(raw_pct)}\s*%", clause, re.IGNORECASE):
                     raw_pct = None  # a risk percent is never this target's share

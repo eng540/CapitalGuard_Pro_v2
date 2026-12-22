@@ -1,5 +1,7 @@
-"""Owner live test 2026-12-04: the text route returns plain target prices, so a split the post prints
-("TP2: 0.145 (20%)") was dropped and the card said "not stated". Code now reads the printed split, only as a complete set."""
+"""Owner live test 2026-12-04, superseded 2026-12-22 19:52: a split the post
+prints ("TP2: 0.145 (20%)") but the AI reading omitted is never copied into
+the reading by local code. It stays null/unobserved; local evidence only
+flags/blocks downstream. Only an AI-carried split is marked observed."""
 import pathlib
 import pytest
 from capitalguard.application.services.historical_ai_routing import _mark_stated_splits
@@ -19,10 +21,15 @@ def _ai_default(prices):
     ("closed_xrp_20261204.txt", ["2.15", "2.1", "2.05", "1.9"], [20, 30, 30, 20]),
     ("pending_btc_20261204.txt", ["92500", "90000", "87000", "77000"], [20, 10, 20, 50]),
 ])
-def test_printed_split_is_read(name, prices, expected):
+def test_printed_split_absent_from_ai_reading_is_never_filled(name, prices, expected):
     out = _mark_stated_splits(_ai_default(prices), (FX / name).read_text(encoding="utf-8"))["targets"]
-    assert [t["close_percent"] for t in out] == expected
-    assert all(t["pct_observed"] is True for t in out)
+    assert [t["close_percent"] for t in out] == [None] * len(prices)  # raw split not copied in
+    assert all(t["pct_observed"] is False for t in out)
+    # The same split carried by the AI reading itself is marked observed.
+    carried = {"targets": [{"price": p, "close_percent": float(e)} for p, e in zip(prices, expected)]}
+    out2 = _mark_stated_splits(carried, (FX / name).read_text(encoding="utf-8"))["targets"]
+    assert [t["close_percent"] for t in out2] == [float(e) for e in expected]
+    assert all(t["pct_observed"] is True for t in out2)
 
 
 def test_unsigned_only_and_complete_set_only():
@@ -68,11 +75,13 @@ def test_closed_label_survives_emoji_between_label_and_number():
     assert classify_closed_result("Trade closed manually, see you") is None
 
 
-def test_share_after_bracketed_gain_is_read():
-    # "TP1: 93,100.00 (0.1%) 50%": the bracket is the gain, the last percent is the share.
+def test_share_after_bracketed_gain_is_not_locally_filled():
+    # "TP1: 93,100.00 (0.1%) 50%": even a cleanly printed share is evidence
+    # only; absent from the AI reading it stays null/unobserved.
     out = _mark_stated_splits(_ai_default(["93100", "93200", "93400"]),
                               (FX / "closed_radar_20261204.txt").read_text(encoding="utf-8"))["targets"]
-    assert [t["close_percent"] for t in out] == [50, 20, 30] and all(t["pct_observed"] for t in out)
+    assert [t["close_percent"] for t in out] == [None, None, None]
+    assert not any(t["pct_observed"] for t in out)
     assert classify_closed_result((FX / "closed_radar_20261204.txt").read_text(encoding="utf-8"))["stated_result_pct"] == "+0.27"
 
 

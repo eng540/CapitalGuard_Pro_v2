@@ -29,10 +29,13 @@ def _rec(text=TEXT, reply=REPLY):
     return d, unread, rec
 
 
-def test_reading_keeps_h4_close_stop_and_25_each_shares():
+def test_reading_keeps_h4_close_stop_and_25_each_shares_never_locally_filled():
+    # "(25% Each)" is printed but the AI reading carries no share: local
+    # evidence flags/blocks only, the reading's shares stay null.
     d, unread, rec = _rec()
     assert d.data["stop_close"] == "4h"
-    assert [t["close_percent"] for t in d.data["targets"]] == [25.0] * 4 and all(t["pct_observed"] for t in d.data["targets"])
+    assert [t["close_percent"] for t in d.data["targets"]] == [None] * 4
+    assert not any(t["pct_observed"] for t in d.data["targets"])
 
 
 def test_second_leg_carried_by_ai_weights_never_locally_filled():

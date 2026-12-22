@@ -145,12 +145,16 @@ def _hydrate(raw: Any, *, retain_missing_stop: bool = False) -> Optional[dict[st
             price = _dec(t.get("price"))
             if price is None:
                 return None  # a stated but unusable price is not an absent one
-        try:
-            pct = float(t.get("close_percent") or 0.0)
-        except (TypeError, ValueError):
-            return None
-        if not math.isfinite(pct):  # NaN/inf close_percent would crash or fool the consistency arithmetic
-            return None
+        raw_pct = t.get("close_percent")
+        if raw_pct in (None, ""):
+            pct = None  # a share the AI reading omitted stays null, never 0
+        else:
+            try:
+                pct = float(raw_pct)
+            except (TypeError, ValueError):
+                return None
+            if not math.isfinite(pct):  # NaN/inf close_percent would crash or fool the consistency arithmetic
+                return None
         targets.append({"price": price, "close_percent": pct})
     # A partial plan is still a reading (plan 3.4 v2): a missing asset or a
     # missing/conflicting direction does not prove the post is not a
@@ -293,10 +297,16 @@ def _carry_closing_facts(local_data: dict[str, Any], hydrated: dict[str, Any]) -
         return {}
 
 
-def _mark_stated_splits(hydrated: dict[str, Any], text: str, *, allow_source_fill: bool = True) -> dict[str, Any]:
-    """The AI's close_percent set is marked `pct_observed` only when it is a complete set (sums to 100, not the trivial
-    0..0/100 default) and every non-zero value is printed as N% in the message. Otherwise the set stays an AI default and
-    no consumer treats it as a stated split. The model reports, code verifies."""
+def _mark_stated_splits(hydrated: dict[str, Any], text: str) -> dict[str, Any]:
+    """Mark, never fill (owner 2026-12-22 19:52): local raw-text evidence only
+    verifies a close_percent set the AI reading itself carries. A complete set
+    (sums to 100, not the trivial 0..0/100 default) whose every non-zero value
+    is printed as N% in the message is marked `pct_observed`; anything else
+    stays unobserved for the downstream gate to flag/block money on. Shares
+    printed in the raw text but absent from the AI reading are never copied
+    in: an absent/default share stays null in the reading, the equal split
+    remains a separate labeled scenario, and only an AI-carried share (here)
+    or a documented human correction (downstream) enters the contract."""
     targets = [dict(t) for t in (hydrated.get("targets") or [])]
     if not targets:
         return dict(hydrated)
@@ -307,14 +317,25 @@ def _mark_stated_splits(hydrated: dict[str, Any], text: str, *, allow_source_fil
         except (TypeError, ValueError):
             v = float("nan")
         vals.append(v)
-    if not all(math.isfinite(v) for v in vals):   # None / NaN = not stated
+    if not all(math.isfinite(v) for v in vals):   # None / NaN = not stated: stays null
+        for t, v in zip(targets, vals):
+            if not math.isfinite(v):
+                t["close_percent"] = None
+            t["pct_observed"] = False
+        return {**hydrated, "targets": targets}
+    trivial = all(v == 0.0 for v in vals[:-1]) and vals[-1] == 100.0
+    if trivial or all(v == 0.0 for v in vals):
+        # Parser/AI default for an unstated split, not a carried share: null
+        # for a multi-target split. A single target keeps the 100 convention
+        # value, still unobserved (never locally upgraded to stated).
         for t in targets:
+            if len(vals) > 1 or all(v == 0.0 for v in vals):
+                t["close_percent"] = None
             t["pct_observed"] = False
         return {**hydrated, "targets": targets}
     printed = Counter(float(m.group(1)) for m in _PCT_IN_TEXT.finditer(str(text or "")))
-    trivial = all(v == 0.0 for v in vals[:-1]) and vals[-1] == 100.0
     stated = False
-    if not trivial and abs(sum(vals) - 100.0) < 1e-9:
+    if abs(sum(vals) - 100.0) < 1e-9:
         need = Counter(v for v in vals if v > 0)
         stated = all(printed[v] >= n for v, n in need.items())
         if not stated and len(need) == 1:
@@ -322,55 +343,9 @@ def _mark_stated_splits(hydrated: dict[str, Any], text: str, *, allow_source_fil
             # reports the equal set; code only verifies the post prints that value with an each-phrase.
             (only,) = need
             stated = bool(re.search(rf"(?<![\w.]){re.escape(('%g' % only))}\s*%\s*(?:each|per\s+target|لكل\s+هدف|لكل)", str(text or ""), re.IGNORECASE))
-    if not stated and allow_source_fill:
-        printed_split = _splits_printed_beside_targets(targets, text)
-        if printed_split is not None:
-            for t, v in zip(targets, printed_split):
-                t["close_percent"] = v
-            stated = True
     for t in targets:
         t["pct_observed"] = stated
     return {**hydrated, "targets": targets}
-
-
-_NUM_TOKEN = re.compile(r"(?<![\w.])([0-9][0-9,]*(?:\.[0-9]+)?)(?![\w.]*\d)")
-_UNSIGNED_PCT_AFTER = re.compile(r"(?<![\w.+\-])([0-9]+(?:\.[0-9]+)?)\s*%")
-
-
-def _splits_printed_beside_targets(targets: list, text: str) -> Optional[list]:
-    """The model reported no usable split (the text route returns plain target prices). Code reads the split the
-    post itself prints: for each target price, the one unsigned N% printed AFTER that price on the same line, e.g.
-    "TP2: 0.145 (20%)". Accepted only as a complete set: every target found exactly once, values sum to 100, not the
-    trivial 0..0/100 default. Anything else returns None and the card keeps saying the split is not stated."""
-    if any(t.get("price") is None for t in targets):
-        return None
-    try:
-        prices = [Decimal(str(t.get("price"))) for t in targets]
-    except (InvalidOperation, TypeError, ValueError):
-        return None
-    if len(prices) < 2 or len(set(prices)) != len(prices):
-        return None
-    found: list = []
-    for price in prices:
-        hits = []
-        for line in str(text or "").splitlines():
-            for m in _NUM_TOKEN.finditer(line):
-                token = _dec(m.group(1).replace(",", ""))
-                if token is None or token != price:
-                    continue
-                tail = line[m.end():]
-                pcts = _UNSIGNED_PCT_AFTER.findall(tail)
-                if pcts:
-                    # "TP1: 93,100 (0.1%) 50%": a gain in brackets, then the share. The share is the last one printed;
-                    # the complete-set check (sum 100) rejects any misreading.
-                    hits.append(float(pcts[-1]))
-        if len(hits) != 1:
-            return None
-        found.append(hits[0])
-    if abs(sum(found) - 100.0) > 1e-9 or (all(v == 0.0 for v in found[:-1]) and found[-1] == 100.0):
-        return None
-    return found
-
 
 async def route_text_ai_first(
     local: Any,
@@ -484,7 +459,7 @@ async def route_text_ai_first(
     record = _carry_closing_facts(d, hydrated)
     if _kind == "ANALYSIS" and _chart_basis:
         record["inferred_from_chart"] = True  # owner: chart-based values are accepted as inferred with evidence, never as stated
-    record.update(_mark_stated_splits(hydrated, text, allow_source_fill=not retain_missing_stop))
+    record.update(_mark_stated_splits(hydrated, text))
     if _logic_flags:
         # D28b (owner 63130801): a logic conflict (stop or target on the wrong side, targets out of order) never voids
         # the model's reading. It travels named; the simulator's own sanity rule decides whether a result exists.

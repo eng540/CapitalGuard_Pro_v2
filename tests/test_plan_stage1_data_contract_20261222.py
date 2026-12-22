@@ -407,3 +407,72 @@ def test_local_fallback_frozen_never_a_reading_decision():
     assert rec["needs_review"] is True
     assert ("AI_READING_UNAVAILABLE", "reading") in rec["structured_review"]["path_issues"]
     assert [t["pct"] for t in rec["reading"]["target_levels"]] == [None, None]  # local values never enter
+
+
+# --- routing path: _mark_stated_splits marks/blocks only, never fills ---
+
+def _route(text, targets):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from capitalguard.application.services.historical_ai_routing import NO_LOCAL, route_text_ai_first
+    reply = {"status": "success", "data": {
+        "asset": "BTCUSDT", "side": "LONG", "entry": "45523", "stop_loss": "44200",
+        "market": "FUTURES", "targets": targets}}
+    return asyncio.run(route_text_ai_first(NO_LOCAL, text, AsyncMock(return_value=reply)))
+
+
+_ROUTE_TEXT = ("BTCUSDT LONG Futures\nEntry: 45523\nStop Loss: 44200\n"
+               "🎯 TP1: 46400 (50%)\n✅ TP2: 47300 (50%)")
+
+
+def test_route_printed_shares_absent_from_ai_stay_null_and_flagged():
+    # Raw text prints 50/50; the AI reading carries no share (and, in the
+    # second form, only the parser default). Local code copies nothing in.
+    for targets in ([{"price": "46400"}, {"price": "47300"}],
+                    [{"price": "46400", "close_percent": 0},
+                     {"price": "47300", "close_percent": 100}]):
+        decision = _route(_ROUTE_TEXT, targets)
+        assert decision.outcome == "AI_PARSED"
+        assert [t["close_percent"] for t in decision.data["targets"]] == [None, None]
+        assert [t["pct_observed"] for t in decision.data["targets"]] == [False, False]
+        record = {"mode": "AI_FIRST", "raw_text_sha256": raw_text_sha256(_ROUTE_TEXT),
+                  "final_reading": decision.data}
+        review = source_review(record, _ROUTE_TEXT)
+        assert review["share_evidence_unread"] is True  # local evidence flags only
+        assert review["money_issues"] == [("SHARES_NOT_CARRIED", "targets")]
+        assert review["path_issues"] == []
+        shares = review["data_contract"]["shares"]
+        assert shares["status"] == "UNKNOWN"
+        assert [t["share_pct"] for t in shares["targets"]] == [None, None]
+    # The absent shares yield only the separate equal-split scenario.
+    m = measure(Levels(**BASE, close_pcts=(None, None)),
+                [ev("ACTIVATED", 0, 45523), ev("TP1", 10, 46400), ev("TP2", 20, 47300)])
+    assert m["pnl_pct"] is None and m["result_contract"]["denominator"] == 0
+    assert m["equal_split_scenario"]["official"] is False
+    assert m["equal_split_scenario"]["denominator"] == 0
+
+
+def test_route_ai_carried_shares_marked_observed_not_filled():
+    decision = _route(_ROUTE_TEXT, [{"price": "46400", "close_percent": 50},
+                                    {"price": "47300", "close_percent": 50}])
+    assert [t["close_percent"] for t in decision.data["targets"]] == [50.0, 50.0]
+    assert [t["pct_observed"] for t in decision.data["targets"]] == [True, True]
+    record = {"mode": "AI_FIRST", "raw_text_sha256": raw_text_sha256(_ROUTE_TEXT),
+              "final_reading": decision.data}
+    review = source_review(record, _ROUTE_TEXT)
+    assert review["issues"] == [] and review["data_contract"]["shares"]["status"] == "COMPLETE"
+
+
+def test_route_absent_shares_enter_only_via_documented_human_correction():
+    decision = _route(_ROUTE_TEXT, [{"price": "46400"}, {"price": "47300"}])
+    assert [t["close_percent"] for t in decision.data["targets"]] == [None, None]
+    corrected = {"mode": "CORRECTED_DRAFT", "reading_source": "user_corrected",
+                 "raw_text_sha256": raw_text_sha256(_ROUTE_TEXT),
+                 "final_reading": {**decision.data, "targets": [
+                     {"price": "46400", "close_percent": 50},
+                     {"price": "47300", "close_percent": 50}]}}
+    review = source_review(corrected, _ROUTE_TEXT)
+    assert review["issues"] == []
+    assert [t["share_source"] for t in review["data_contract"]["shares"]["targets"]] == [
+        "USER_CORRECTED", "USER_CORRECTED"]
+    assert [t["share_pct"] for t in review["data_contract"]["shares"]["targets"]] == ["50", "50"]

@@ -42,14 +42,15 @@ def test_record_is_json_serializable_and_carries_no_raw_text():
     assert record["raw_text_sha256"] == rec.raw_text_sha256(BARE)
 
 
-def test_unstated_model_split_is_rewritten_to_the_source_stated_split():
-    # Bare "30%"/"70%" in the source state the split: the record carries the stated values, marked observed,
-    # whatever split the model proposed (owner: the source's stated shares win, labelled).
+def test_model_split_is_never_rewritten_from_source_text():
+    # Bare "30%"/"70%" in the source are evidence only (owner 2026-12-22
+    # 19:52): local code never rewrites the AI reading's split. The model's
+    # unverified 50/50 stays as read, unobserved, for the gate to flag/block.
     d, record = _record(BARE, _reply((50, 50)))
     assert d.outcome == r.AI_PARSED
-    assert [t["close_percent"] for t in d.data["targets"]] == [30.0, 70.0]
-    assert record["allocation_provenance"] == [rec.SOURCE_MARKER, rec.SOURCE_MARKER]
-    assert record["resolution"] == rec.RESOLVED and rec.needs_review(record) is False
+    assert [t["close_percent"] for t in d.data["targets"]] == [50.0, 50.0]
+    assert [t["pct_observed"] for t in d.data["targets"]] == [False, False]
+    assert record["allocation_provenance"] == [rec.PARSER_DEFAULT, rec.PARSER_DEFAULT]
 
 
 def test_source_stated_bare_allocation_is_resolved_with_marker_provenance():
