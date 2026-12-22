@@ -58,18 +58,11 @@ def entry_is_immediate(direction: str, entry, reference_price) -> bool:
 
 
 def entry_reached(direction: str, entry, reference_price, *, high, low) -> bool:
-    """Has this candle range reached the pending entry from the decision-price side?"""
-    d = str(direction or "").upper()
-    if entry is None or d not in {"LONG", "SHORT"}:
-        return False
-    if reference_price is None:
-        return low <= entry <= high
-    below_market = entry < reference_price if d == "LONG" else entry > reference_price
-    # Limit entry (LONG below / SHORT above the market): reached when price comes to it. Stop-type entry (the far
-    # side): reached when price travels to it. Either way the range must reach the entry.
-    if d == "LONG":
-        return low <= entry if below_market else high >= entry
-    return high >= entry if below_market else low <= entry
+    """Has this candle range reached the pending entry from the decision-price
+    side? Delegates to the one activation contract shared with live ticks."""
+    from .activation_contract import entry_touched
+    return entry_touched(direction, "LIMIT", entry, low=low, high=high,
+                         reference_price=reference_price)
 
 
 def entry_fill_decision(direction: str, entry, reference_price, candle, *, is_decision_candle: bool):
@@ -78,6 +71,7 @@ def entry_fill_decision(direction: str, entry, reference_price, candle, *, is_de
     IMMEDIATE (only while IMMEDIATE_EXECUTION_ENABLED): decision candle, fill at the reference price P.
     TOUCH: the candle range reaches the entry, fill at the entry.
     GAP_OPEN: the candle opens already beyond the entry (price jumped over it), fill at the open."""
+    from .activation_contract import gap_fill_price
     d = str(direction or "").upper()
     if entry is None or d not in {"LONG", "SHORT"}:
         return None
@@ -85,14 +79,8 @@ def entry_fill_decision(direction: str, entry, reference_price, candle, *, is_de
         return ("IMMEDIATE", reference_price)
     if not entry_reached(d, entry, reference_price, high=candle.high, low=candle.low):
         return None
-    if reference_price is None:
-        # unknown reference: the open does not show which side the market was on, so fill at the entry (conservative)
-        return ("TOUCH", entry)
-    if d == "LONG":
-        crossed_open = candle.open < entry if entry < reference_price else candle.open > entry
-    else:
-        crossed_open = candle.open > entry if entry > reference_price else candle.open < entry
-    return ("GAP_OPEN", candle.open) if crossed_open else ("TOUCH", entry)
+    gap = gap_fill_price(d, "LIMIT", entry, open_price=candle.open, reference_price=reference_price)
+    return gap if gap is not None else ("TOUCH", entry)
 
 
 @dataclass(frozen=True)
@@ -1554,6 +1542,15 @@ class HistoricalMarketReplayService:
             _stop_gates_pending = stop is not None and (reference_price is None or (str(signal.side or "").upper()=="LONG" and reference_price > stop) or (str(signal.side or "").upper()=="SHORT" and reference_price < stop))
             if not activated and _stop_gates_pending and ((str(signal.side or "").upper()=="LONG" and candle.open<=stop) or (str(signal.side or "").upper()=="SHORT" and candle.open>=stop)):
                 closed=True; self._pre_fill_invalidated = True; continue  # opens beyond the stop before any fill: no entry, the stop wins (same rule as the zones model)
+            if (not activated and close_tf is None and _stop_gates_pending
+                    and self._candle_stop_hit(signal.side, candle, stop)
+                    and not entry_reached(signal.side, entry, reference_price, high=candle.high, low=candle.low)):
+                # Owner decision 4 / unified contract: a stop touched before
+                # entry invalidates the plan; no later entry resurrects it.
+                # (Entry+stop in one candle keeps the existing pessimistic
+                # same-candle handling below; a close-conditioned stop is
+                # judged only at its close, never by touch.)
+                closed=True; self._pre_fill_invalidated = True; continue
             fill=None if activated else entry_fill_decision(signal.side, entry, reference_price, candle, is_decision_candle=(decision_candle_time is not None and self._utc(candle.open_time)==decision_candle_time))
             if not activated and fill is not None:
                 events.append(self.signal_service.record_event(session, signal_id=signal.id, event_type="ACTIVATED", event_timestamp=candle_time, market_as_of=candle_time, data_source=candle.data_source, price=fill[1], replay_status=_event_status(candle_time), event_confidence="1.0000", event_data={"replay_end":end_time.isoformat(),"candle_rule":"OHLCV","fill_kind":fill[0],"fill_price":str(fill[1]),"candle_step_seconds":int(candle_step.total_seconds()),"coarse_series":candle_step>timedelta(hours=1),"reference_price":str(reference_price),**self._levels_event_data(entry_levels, _weights_conflicting),"market_evidence_ref":market_evidence.replay_run_ref if market_evidence else None,"replay_run_id":replay_run_id}, dedup_key=f"{dedup_prefix}:ACTIVATED", replay_run_id=replay_run_id, refresh_ranking=refresh_ranking)); activated=True

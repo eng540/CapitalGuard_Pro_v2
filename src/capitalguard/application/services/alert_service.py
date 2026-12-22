@@ -153,19 +153,28 @@ _REBUILD_RETRY_DELAYS = (0, 1.0, 3.0)  # seconds before each rebuild attempt
 _INDEX_COVERAGE_TTL_SECONDS = 720.0
 
 
-def price_condition_met(side, low_price, high_price, target_price, condition_type) -> bool:
-    """The one touch predicate (live ticks and the M4.3 WATCH replay share it): a candle range touches a level."""
-    side_upper = (side or "").upper()
+def price_condition_met(side, low_price, high_price, target_price, condition_type,
+                        *, reference_price=None, order_type="LIMIT") -> bool:
+    """The one touch predicate (live ticks and the M4.3 WATCH replay share it),
+    delegating to the unified activation contract: an ENTRY is reached only
+    when the observed range actually reaches the level from the reference
+    side — a wrong-side LIMIT never fires on a tick merely beyond it.
+    Without a reference, legacy callers keep the limit-side predicate; the
+    pending-evaluation path below always supplies its reference/first-eval
+    guard, so no live activation relies on the legacy form."""
+    from capitalguard.application.services.activation_contract import entry_touched, level_touched
     cond = (condition_type or "").upper()
-    if side_upper == "LONG":
-        if cond.startswith("TP"):  return high_price >= target_price
-        if cond == "SL":           return low_price  <= target_price
-        if cond == "ENTRY":        return low_price  <= target_price
-    elif side_upper == "SHORT":
-        if cond.startswith("TP"):  return low_price  <= target_price
-        if cond == "SL":           return high_price >= target_price
-        if cond == "ENTRY":        return high_price >= target_price
-    return False
+    if cond == "ENTRY":
+        if reference_price is not None:
+            return entry_touched(side, order_type, target_price, low=low_price, high=high_price,
+                                 reference_price=reference_price)
+        side_upper = str(getattr(side, "value", side) or "").upper()
+        if side_upper == "LONG":
+            return low_price <= target_price
+        if side_upper == "SHORT":
+            return high_price >= target_price
+        return False
+    return level_touched(side, target_price, low=low_price, high=high_price, kind=cond)
 
 
 class _IndexSnapshot(dict):
@@ -2323,6 +2332,20 @@ class AlertService:
         done.add(key)
         return True
 
+    def _observed_reference(self, item_type, item_id, price):
+        """First live price observed for a pending item becomes its approach
+        reference: a wrong-side LIMIT then activates only when price travels
+        back to the entry, never on a tick merely beyond it. Later ticks keep
+        the original reference (the side price approached from)."""
+        refs = self.__dict__.setdefault("_entry_references", {})
+        key = (item_type, item_id)
+        if key not in refs and price is not None:
+            try:
+                refs[key] = Decimal(str(price))
+            except (InvalidOperation, ValueError):
+                pass
+        return refs.get(key)
+
     @staticmethod
     def _paper_stop_fill(side: Optional[str], stop: Any, observed: Optional[Decimal]) -> Any:
         """Prospective paper stop fill: never better than the stop.
@@ -2372,11 +2395,22 @@ class AlertService:
             stop_order = self._is_stop_order(trigger.get("order_type"))
             activation = None
             entry_hit = False
+            _reference = trigger.get("reference_price")
             if "ACTIVATED" not in done and stop_order:
                 activation = self._stop_activation(side, entry, low, high)
                 entry_hit = activation is not None
-            elif "ACTIVATED" not in done and historical:
-                entry_hit = touches(entry, "ENTRY")
+            elif "ACTIVATED" not in done and (historical or _reference is not None):
+                entry_hit = price_condition_met(side, low, high, entry, "ENTRY",
+                                                reference_price=_reference,
+                                                order_type=trigger.get("order_type") or "LIMIT")
+            elif "ACTIVATED" not in done and first_eval and not historical:
+                # First live observation with no stored reference: a tick range
+                # wholly beyond the entry on the limit side proves no touch
+                # (wrong-side LIMIT created before the creation guard, or a
+                # gap while the worker was down). Hold until price actually
+                # reaches the entry; containment still activates.
+                _e = Decimal(str(entry))
+                entry_hit = low <= _e <= high
             invalidates = "INVALIDATED" not in done and (not entry_hit or historical) and touches(stop, "SL")
             if historical and entry_hit and (invalidates or next(targets(), None) is not None):
                 yield "AMBIGUOUS", None, None, False
@@ -2384,7 +2418,11 @@ class AlertService:
             if invalidates:
                 yield "INVALIDATE", None, None, False
                 return
-            if not stop_order and not historical and "ACTIVATED" not in done:
+            if (not stop_order and not historical and "ACTIVATED" not in done
+                    and _reference is None and not first_eval):
+                # Legacy stateless callers only; every live evaluation now
+                # carries an observed reference, so this never re-decides a
+                # wrong-side LIMIT with the naive predicate.
                 entry_hit = touches(entry, "ENTRY")
             if not entry_hit:
                 return
@@ -2482,6 +2520,9 @@ class AlertService:
                             if applied:
                                 self._mark_mutated(trigger)
                     return actions
+                if trigger.get("reference_price") is None and status == RecommendationStatusEnum.PENDING:
+                    trigger = {**trigger, "reference_price": self._observed_reference(
+                        item_type, item_id, close_price if close_price is not None else high_price)}
                 for kind, price, index, late in self.recommendation_window_effects(
                     trigger, high_price, low_price, close_price, first_eval=first_eval,
                 ):
@@ -2544,8 +2585,11 @@ class AlertService:
                     ):
                         await self.lifecycle_service.process_user_trade_invalidation_event(item_id, sl_price)
                         self._mark_mutated(trigger)
-                    elif "ACTIVATED" not in processed_events and self._is_price_condition_met(
-                        side, low_price, high_price, entry_price, "ENTRY"
+                    elif "ACTIVATED" not in processed_events and price_condition_met(
+                        side, low_price, high_price, entry_price, "ENTRY",
+                        reference_price=trigger.get("reference_price") or self._observed_reference(
+                            item_type, item_id, close_price if close_price is not None else high_price),
+                        order_type=trigger.get("order_type") or "LIMIT",
                     ):
                         await self.lifecycle_service.process_user_trade_activation_event(item_id)
                         self._mark_mutated(trigger)

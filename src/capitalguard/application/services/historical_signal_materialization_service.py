@@ -275,6 +275,34 @@ class HistoricalSignalMaterializationService:
             frame_flag = None
         if relative_basis is not None:
             target_values[0]["relative_basis"] = relative_basis
+        # Final defense (plan stage 3): a documented human correction —
+        # Web Intake or confirmed correction — is re-checked by the ONE
+        # correction_blockers gate immediately before materialization, so
+        # no weaker/older path can persist a contradictory reading into
+        # simulation. AI readings keep their existing gates unchanged.
+        _override = draft.override_json or {}
+        if parent_materialization is None and (
+                draft.draft_kind == CORRECTION_KIND
+                or _override.get("actor_type") == "USER_CORRECTION"):
+            from capitalguard.application.services.correction_blockers import (
+                correction_blockers, with_implicit_single_share)
+            _fields = _override.get("fields") if isinstance(_override.get("fields"), dict) else {}
+            _preview = {
+                "asset": values.get("ASSET"), "side": values.get("DIRECTION"),
+                "market": stated_market, "entry": values.get("ENTRY"),
+                "entry_high": entry_high, "stop_loss": values.get("STOP_LOSS"),
+                "leverage": _fields.get("leverage"),
+                "targets": [{"price": t.get("price"),
+                             "close_percent": t.get("close_percent", t.get("percentage"))}
+                            for t in target_values],
+                "channel_info": {"id": revision.evidence_id or draft.id},
+                "message_date": decision_time.isoformat(),
+                "source": None,
+            }
+            _blockers = correction_blockers(with_implicit_single_share(_preview))
+            if _blockers:
+                raise HistoricalSignalMaterializationBlocked(
+                    "MATERIALIZATION_BLOCKED:CORRECTION_INCONSISTENT:" + " ".join(_blockers))
         signal = parent_materialization.signal if parent_materialization else HistoricalSignal(
             public_ref=f"HIST-G5-{draft.id:012d}",
             evidence_id=revision.evidence_id,

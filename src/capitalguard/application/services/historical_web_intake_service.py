@@ -720,7 +720,7 @@ class HistoricalWebIntakeService:
         if receipt.validation_status in {"DUPLICATE", "REJECTED"}:
             raise HistoricalWebIntakeError("Historical item cannot be corrected")
 
-        allowed = {"asset", "side", "market", "order_type", "entry", "stop_loss", "targets"}
+        allowed = {"asset", "side", "market", "order_type", "entry", "stop_loss", "targets", "leverage"}
         unknown = set(fields) - allowed
         if unknown:
             raise HistoricalWebIntakeError("Unsupported historical correction field")
@@ -743,6 +743,8 @@ class HistoricalWebIntakeService:
         previous = dict(current_preview.get("canonical") or {})
         canonical = dict(previous)
         canonical.update({name: value for name, value in fields.items() if value is not None})
+        if "leverage" in fields and fields["leverage"] is None:
+            canonical.pop("leverage", None)  # explicit clear: no stale leverage survives a merge
         canonical["asset"] = str(canonical.get("asset") or "").strip().upper() or None
         canonical["side"] = str(canonical.get("side") or canonical.get("direction") or "").strip().upper() or None
         canonical["market"] = str(canonical.get("market") or "").strip().upper() or None
@@ -772,22 +774,33 @@ class HistoricalWebIntakeService:
             normalized_targets.append(row)
         canonical["targets"] = normalized_targets
 
-        # An inconsistent correction (stop on the wrong side, targets on the wrong side, bad shares) must never be
-        # persisted, so it can never become ACCEPTED. Checked before any write.
-        consistency_targets = [
-            {"price": row["price"], "close_percent": row.get("percentage")} for row in normalized_targets
-        ]
-        if canonical.get("side") and canonical.get("entry") is not None and canonical.get("stop_loss") is not None and normalized_targets:
-            report = FinancialConsistencyService().check(
-                side=canonical.get("side"),
-                entry=canonical.get("entry"),
-                stop_loss=canonical.get("stop_loss"),
-                targets=consistency_targets,
-            )
-            if not report.is_consistent:
-                raise HistoricalWebIntakeError("Inconsistent correction: " + ", ".join(report.errors))
+        # Plan stage 3: Web Intake correction goes through the ONE
+        # correction_blockers gate (the confirmed-correction check), never
+        # a weaker parallel check. A complete correction must pass it
+        # whole; an incomplete one may be saved for review only when it
+        # carries no contradiction (Spot+SHORT, remaining leverage,
+        # duplicate targets, zero share). Checked before any write.
+        from capitalguard.application.services.correction_blockers import (
+            contradiction_blockers, correction_blockers, with_implicit_single_share)
         required = ("asset", "side", "entry", "stop_loss", "targets", "market")
         missing = [name for name in required if canonical.get(name) in (None, "", [])]
+        _preview = {
+            "asset": canonical.get("asset"), "side": canonical.get("side"),
+            "market": canonical.get("market"), "entry": canonical.get("entry"),
+            "entry_high": canonical.get("entry_high"), "entry_kind": canonical.get("entry_kind"),
+            "entry_terms": canonical.get("entry_terms"), "stop_loss": canonical.get("stop_loss"),
+            "leverage": canonical.get("leverage"),
+            "targets": [{"price": row["price"], "close_percent": row.get("percentage")}
+                        for row in normalized_targets],
+            "channel_info": {"id": receipt.source_chat_id or receipt.batch_id},
+            "message_date": (receipt.source_message_timestamp.isoformat()
+                             if getattr(receipt, "source_message_timestamp", None) else "declared"),
+            "source": None,
+        }
+        _preview = with_implicit_single_share(_preview)
+        _blockers = correction_blockers(_preview) if not missing else contradiction_blockers(_preview)
+        if _blockers:
+            raise HistoricalWebIntakeError("Inconsistent correction: " + " ".join(_blockers))
         projection = {
             "materialization_version": "g6-semantic-v1",
             "status": "INCOMPLETE" if missing else "SUCCESS",

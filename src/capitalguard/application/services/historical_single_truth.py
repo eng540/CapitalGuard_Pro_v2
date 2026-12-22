@@ -209,7 +209,7 @@ async def route_text_single_truth(text: str, ai_call: Optional[Callable], user_i
             record["partial_reasons"] = list(dict.fromkeys(record["partial_reasons"] + ["message_kind_plan_conflict"]))
             return (RoutingDecision(NON_SIGNAL, False, "PARTIAL", "single_truth", _data(reading),
                                     "MESSAGE_KIND_PLAN_CONFLICT"), record)
-        if reading.kind in ("UPDATE", "CLOSED_REPORT", "ANALYSIS", "TEST", "SHOWCASE") and not any(getattr(f, "blocking", True) for f in out.failures):
+        if reading.kind in ("UPDATE", "CLOSED_REPORT", "ANALYSIS", "TEST", "SHOWCASE", "TARGET_HIT") and not any(getattr(f, "blocking", True) for f in out.failures):
             # No independent plan: proven out of scope, excluded named.
             reasons = [(f.code, f.field) for f in out.failures]
             record = _record(out, False, reasons)

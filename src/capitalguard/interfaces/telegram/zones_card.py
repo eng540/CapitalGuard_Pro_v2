@@ -73,8 +73,15 @@ def _edge_lines(z: dict) -> list:
                    + (f" · سعر الخروج عند الإغلاق <code>{_t(z['stop_exit_price'])}</code>" if z.get("stop_exit_price") else ""))
     row = (z.get("zones") or [{}])[0]
     st = row.get("state")
-    if z.get("state") == "MISSED":
-        out.append("فاتت: بلغ السعر هدفاً قبل لمس الحافة، أُلغي الأمر")
+    if z.get("state") == "ALL_TARGETS_PASSED_AT_PUBLICATION":
+        out.append("كل الأهداف كانت متجاوزة عند النشر: لا نتيجة ولا إلغاء بهدف متجاوز")
+    elif z.get("state") == "MISSED":
+        _cb = z.get("cancelled_by") or {}
+        _when = str(_cb.get("time") or "")[:16].replace("T", " ")
+        out.append("فاتت: بلغ السعر "
+                   + (f"الهدف {_t(_cb.get('target'))} " if _cb.get("target") else "هدفاً ")
+                   + "قبل لمس الحافة، أُلغي الأمر"
+                   + (f" ({_when} UTC" + (f" · {_t(_cb.get('market'))}" if _cb.get("market") else "") + ")" if _when else ""))
     elif st == "FILLED":
         t = str(row.get("fill_time") or "")[11:16]
         out.append(f"✅ نُفّذ الأمر عند <code>{_t(row.get('fill_price'))}</code>" + (f" ({t} UTC)" if t else ""))
@@ -98,6 +105,11 @@ def _edge_lines(z: dict) -> list:
     else:
         out.append("الحافة لم تُلمس بعد: التتبع مستمر بلا انتهاء آلي")   # owner 86489571: no automatic expiry
     notes = []
+    for _ex in z.get("exceeded_targets") or []:
+        notes.append(f"الهدف {_t(_ex.get('target'))} كان متجاوزاً عند النشر: استُبعد بلا ربح ولا إلغاء، "
+                     f"وحصته {_t(_ex.get('share_pct'))}% لم تُعاد توزيعها")
+    if z.get("residual_pct") not in (None, "0", "0.00", "0.0"):
+        notes.append(f"المتبقي غير المخصص {_t(z.get('residual_pct'))}% كما كُتب، بلا تطبيع")
     if isinstance(z.get("close_stop_cancel"), dict):
         _cc = z["close_stop_cancel"]
         notes.append(f"أُلغي قبل الدخول: تحقق شرط إغلاق الوقف عند إغلاق <code>{_t(_cc.get('price'))}</code> (ليست فجوة افتتاح)")
