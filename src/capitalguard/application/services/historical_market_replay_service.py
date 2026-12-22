@@ -430,11 +430,10 @@ class HistoricalMarketReplayService:
 
     @staticmethod
     def _parse_close_tf(value) -> timedelta | None:
-        text = str(value or "").lower().strip()
-        if len(text) < 2 or text[-1] not in "mhd" or not text[:-1].isdigit():
-            return None
-        seconds = int(text[:-1]) * {"m": 60, "h": 3600, "d": 86400}[text[-1]]
-        return timedelta(seconds=seconds) if 0 < seconds <= 86400 and 86400 % seconds == 0 else None
+        # The ONE Core normalizer: H1/H4/D1 and 1h/4h/1d are the same frame.
+        from capitalguard.application.services.stop_close_evidence import stop_close_seconds
+        seconds = stop_close_seconds(value)
+        return timedelta(seconds=seconds) if seconds else None
 
     def _stop_close_tf(self, session: Session, signal_id: int, materialization_id: int | None = None) -> timedelta | None:
         """Timeframe whose CLOSE triggers the stop, only when the post stated it (stored by the materializer).
@@ -1567,7 +1566,7 @@ class HistoricalMarketReplayService:
                 if target_levels and len(hit_targets)==len(target_levels): closed=True; continue
                 if _entry2_touched and not hit_targets and not entry2_cancelled and (not _raw_target_hits or not _targets_allowed): _fill_entry2()  # an uncounted entry-candle target touch neither cancels nor blocks the proven leg-2 crossing
                 if stop is not None and self._close_stop_hit(signal.side,candle,stop,closes_at=candle_time+candle_step,tf=close_tf,step=candle_step):
-                    events.append(self.signal_service.record_event(session,signal_id=signal.id,event_type="SL",event_timestamp=candle_time,market_as_of=candle_time,data_source=candle.data_source,price=candle.close,replay_status=_event_status(candle_time),event_confidence="1.0000",event_data={"replay_end":end_time.isoformat(),"candle_rule":"CLOSE_CONDITIONED_STOP","stop_close_tf_seconds":int(close_tf.total_seconds()),"stop_level":str(stop),"exit_price_rule":"ACTUAL_CLOSE","series_coarser_than_stop_tf":candle_step>close_tf,"close_time":(candle_time+candle_step).isoformat(),"market_evidence_ref":market_evidence.replay_run_ref if market_evidence else None,"replay_run_id":replay_run_id},dedup_key=f"{dedup_prefix}:SL",replay_run_id=replay_run_id,refresh_ranking=refresh_ranking)); closed=True
+                    events.append(self.signal_service.record_event(session,signal_id=signal.id,event_type="SL",event_timestamp=candle_time,market_as_of=candle_time,data_source=candle.data_source,price=candle.close,replay_status=_event_status(candle_time),event_confidence="1.0000",event_data={"replay_end":end_time.isoformat(),"candle_rule":"CLOSE_CONDITIONED_STOP","stop_close_tf_seconds":int(close_tf.total_seconds()),"stop_level":str(stop),"exit_price_rule":"ACTUAL_CLOSE","series_coarser_than_stop_tf":candle_step>close_tf,"close_time":(candle_time+candle_step).isoformat(),"stop_close_evidence":{"frame":f"{int(close_tf.total_seconds()//3600)}h" if close_tf<timedelta(days=1) else "1d","direction":"below" if str(signal.side or "").upper()=="LONG" else "above","level":str(stop),"verified_at":(candle_time+candle_step).isoformat(),"exit_price":str(candle.close)},"market_evidence_ref":market_evidence.replay_run_ref if market_evidence else None,"replay_run_id":replay_run_id},dedup_key=f"{dedup_prefix}:SL",replay_run_id=replay_run_id,refresh_ranking=refresh_ranking)); closed=True
                 continue
             stop_hit=stop is not None and self._candle_stop_hit(signal.side,candle,stop); _raw_target_hits=[index for index,level in enumerate(target_levels,start=1) if index not in hit_targets and self._candle_target_hit(signal.side,candle,level)]; target_hits=_raw_target_hits if _targets_allowed else []
             if _entry2_pending and target_hits and not stop_hit and not _entry2_touched:

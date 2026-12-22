@@ -16,7 +16,9 @@ from typing import Any, Awaitable, Callable, Optional
 
 READ, NEEDS_REVIEW, PENDING, NOT_SIGNAL = "READ", "NEEDS_REVIEW", "PENDING", "NOT_SIGNAL"
 SIDE_STATED, SIDE_INFERRED, SIDE_NONE = "STATED", "INFERRED_FROM_PRICES", "NONE"
-KINDS = {"SIGNAL", "UPDATE", "RESULT", "NOT_SIGNAL"}
+KINDS = {"SIGNAL", "ANALYSIS", "UPDATE", "CLOSED_REPORT", "TEST", "SHOWCASE"}
+_KIND_ALIASES = {"RESULT": "CLOSED_REPORT", "NOT_SIGNAL": "ANALYSIS"}  # legacy reader words, normalized to the unified types
+CLAIM_KINDS = {"NONE", "TARGET_HIT", "PROFIT_CLAIM", "CLOSED_RESULT", "PARTIAL_PROFIT"}
 MAX_EVIDENCE = 80
 # Above this no Binance USDⓈ-M perpetual can state a leverage (as of 2025-08-19 BTCUSDT/ETHUSDT tier-1 max is 150x,
 # https://www.binance.com/en/futures/trading-parameters/perpetual/leverage-margin). Review flag only, never a clamp:
@@ -26,7 +28,7 @@ MAX_STATED_LEVERAGE = 150
 _DIGITS = {ord(c): str(i) for i, c in enumerate("٠١٢٣٤٥٦٧٨٩")}
 _DIGITS.update({ord(c): str(i) for i, c in enumerate("۰۱۲۳۴۵۶۷۸۹")})
 _DIGITS.update({ord("٫"): ".", ord("٬"): ",", ord("٪"): "%", ord("×"): "x", 0xA0: " ", 0x200B: "", 0x200E: "", 0x200F: ""})
-_NUM = re.compile(r"(?<![\w.,])([0-9][0-9,]*(?:\.[0-9]+)?)([km]?)x?(?![\w])")
+_NUM = re.compile(r"(?<![\w.,])([0-9][0-9,]*(?:\.[0-9]+)?)([kmb]?)x?(?![\w])")
 _LABEL = re.compile(r"(?<!\w)(?:entry|entries|tp|target|targets|sl|e|t|دخول|هدف)\s*#?\s*\d{1,2}(?!\d|[.,]\d)\s*[)\]:.\-–—=➜→>]*", re.I)
 _PCT = re.compile(r"\(?\s*\d+(?:\.\d+)?\s*%\s*\)?")
 _PCT_FIG = re.compile(r"(\d+(?:[.,]\d+)?)\s*%")
@@ -70,7 +72,10 @@ class Failure:
     blocking: bool = True
 
     def question(self) -> str:
-        return f"[{self.code}] {self.field}: {self.detail}"
+        # Neutral re-ask feedback: field and check only, never a desired
+        # value, sum, or price the model could copy instead of re-reading.
+        detail = re.sub(r"[0-9][0-9,.]*%?", "<value>", self.detail)
+        return f"[{self.code}] {self.field}: {detail}"
 
 
 @dataclass
@@ -88,7 +93,10 @@ class Reading:
     market: Optional[str] = None
     market_evidence: str = ""
     leverage: Optional[int] = None
+    leverage_raw: Optional[str] = None  # as written ("20x", "3/5x"); a range is never reduced to one end
     leverage_evidence: str = ""
+    claim_kind: Optional[str] = None
+    signal_count: int = 1
     entry_kind: Optional[str] = None
     stop_close: Optional[str] = None   # timeframe whose CLOSE triggers the stop ("1d","4h","1h","15m"); None = plain touch
     raw: dict = field(default_factory=dict)
@@ -142,7 +150,7 @@ def _candidates(evidence: str) -> list:
         d = _to_decimal(m.group(1))
         if d is None:
             continue
-        out.append(d * {"k": 1000, "m": 1000000}.get(m.group(2), 1))
+        out.append(d * {"k": 1000, "m": 1000000, "b": 1000000000}.get(m.group(2), 1))
     return out
 
 
@@ -205,8 +213,16 @@ def _parse_reading(reply: Any) -> Reading:
     if not isinstance(reply, dict):
         raise ValueError("reply is not an object")
     kind = str(reply.get("message_kind") or "").upper()
+    kind = _KIND_ALIASES.get(kind, kind)
     if kind not in KINDS:
-        raise ValueError("message_kind must be one of SIGNAL, UPDATE, RESULT, NOT_SIGNAL")
+        raise ValueError("message_kind must be one of SIGNAL, ANALYSIS, UPDATE, CLOSED_REPORT, TEST, SHOWCASE")
+    claim_kind = str(reply.get("claim_kind") or "").strip().upper() or None
+    if claim_kind is not None and claim_kind not in CLAIM_KINDS:
+        raise ValueError("claim_kind is not a known claim type")
+    try:
+        signal_count = int(reply.get("signal_count") or 1)
+    except (TypeError, ValueError):
+        raise ValueError("signal_count must be a number")
     side, asset, market, stop, lev = (_obj(reply, k) for k in ("side", "asset", "market", "stop_loss", "leverage"))
     side_value = str(side.get("value") or "").upper() or None
     if side_value not in (None, "LONG", "SHORT"):
@@ -221,23 +237,27 @@ def _parse_reading(reply: Any) -> Reading:
     if entry_kind not in (None, "LADDER", "ZONE", "SINGLE"):
         raise ValueError("entry_kind must be LADDER, ZONE, SINGLE or null")
     lv = lev.get("value")
+    leverage_raw = str(lv).strip() if isinstance(lv, str) and lv.strip() else None
+    if leverage_raw is not None:
+        m = re.fullmatch(r"([0-9]{1,3})\s*[xX×]?", leverage_raw)
+        lv = int(m.group(1)) if m else None  # "3/5x" stays raw only; no end is chosen
     if lv is not None and (isinstance(lv, bool) or not isinstance(lv, (int, float)) or lv != lv or not 1 <= lv <= 1000):
         raise ValueError("leverage.value must be a number from 1 to 1000 or null")
     sc = reply.get("stop_close")
-    sc_value = str((sc.get("value") if isinstance(sc, dict) else sc) or "").strip().lower() or None
-    if sc_value is not None and not re.fullmatch(r"(?:[1-9]|[1-5][0-9]|[1-9][0-9]?)(?:m|h|d)", sc_value):
-        sc_value = None
-    elif sc_value is not None:
-        _n, _u = int(sc_value[:-1]), sc_value[-1]
-        if {"m": _n * 60, "h": _n * 3600, "d": _n * 86400}[_u] > 86400 or 86400 % {"m": _n * 60, "h": _n * 3600, "d": _n * 86400}[_u]:
-            sc_value = None   # must divide the UTC day: boundaries are then well defined (1d, 12h, 6h, 4h, 2h, 1h, 30m, 15m ...)
+    from capitalguard.application.services.stop_close_evidence import normalize_stop_close, stop_close_seconds
+    sc_raw = (sc.get("value") if isinstance(sc, dict) else sc)
+    sc_value = normalize_stop_close(sc_raw)  # H1/H4/D1 and 1h/4h/1d alike
+    if sc_raw not in (None, "") and (sc_value is None or stop_close_seconds(sc_value) is None):
+        sc_value = "UNRESOLVED"  # stated but unresolvable: named, never dropped to a touch stop
     return Reading(
         kind=kind, asset=(str(asset.get("value") or "").upper() or None), asset_evidence=str(asset.get("evidence") or ""),
         side=side_value, side_source=source, side_evidence=str(side.get("evidence") or ""),
         entries=_levels(reply.get("entries"), "entries"), stop_loss=_dec(stop.get("value")),
         stop_evidence=str(stop.get("evidence") or ""), targets=_levels(reply.get("targets"), "targets"),
         market=market_value, market_evidence=str(market.get("evidence") or ""), entry_kind=entry_kind, stop_close=sc_value,
-        leverage=int(lv) if lv is not None else None, leverage_evidence=str(lev.get("evidence") or ""), raw=reply)
+        leverage=int(lv) if lv is not None else None, leverage_raw=leverage_raw,
+        leverage_evidence=str(lev.get("evidence") or ""), claim_kind=claim_kind,
+        signal_count=signal_count, raw=reply)
 
 
 # ---------------------------------------------------------------- verification
@@ -282,7 +302,7 @@ def _text_number_roles(text_n: str) -> tuple:
         d = _to_decimal(m.group(1))
         if d is None:
             continue
-        d = d * {"k": 1000, "m": 1000000}.get(m.group(2), 1)
+        d = d * {"k": 1000, "m": 1000000, "b": 1000000000}.get(m.group(2), 1)
         (multiples if m.group(0).endswith("x") else plain).add(d)
     for m in _MULT_PFX.finditer(s):
         d = _to_decimal(m.group(1))
@@ -327,7 +347,7 @@ def _price_failures(text_n: str, label: str, prices: list, evidence: str, out: l
         return
     for m in _MULT_SFX.finditer(_norm(evidence)):
         d = _to_decimal(m.group(1))
-        if d is not None and d * {"k": 1000, "m": 1000000}.get(m.group(2), 1) in prices:
+        if d is not None and d * {"k": 1000, "m": 1000000, "b": 1000000000}.get(m.group(2), 1) in prices:
             out.append(Failure("X_NOT_PRICE", label, f"'{m.group(1)}x' is a gain multiple, never a price"))
             return
     for m in _MULT_PFX.finditer(_norm(evidence)):
@@ -353,17 +373,26 @@ def verify(text: str, r: Reading) -> list:
     """Format, evidence, arithmetic and geometry only. Nothing here proposes or corrects a value."""
     out: list = []
     t = _norm(text)
-    if r.stop_close:
-        # A close-conditioned stop must be backed by words the message really contains; otherwise it is dropped (plain touch).
+    if r.signal_count >= 2:
+        out.append(Failure("MULTIPLE_PLANS", "signal_count",
+                           "the message holds more than one trade plan; never reduce it to the first one"))
+    if r.stop_close == "UNRESOLVED":
+        out.append(Failure("STOP_CLOSE_UNRESOLVED", "stop_close",
+                           "a close-conditioned stop is stated but its frame cannot be resolved; it is not a plain touch stop"))
+    elif r.stop_close:
+        # A close-conditioned stop must be backed by words the message really
+        # contains. A mismatch is a named conflict: the stated condition is
+        # kept, never silently deleted into a plain touch stop.
         _sc = r.raw.get("stop_close") if isinstance(r.raw, dict) else None
         _ev = _norm(str(_sc.get("evidence") or "")) if isinstance(_sc, dict) else ""
         if not (_ev and _evidence_in_text(t, _ev) and _close_phrase_matches(_ev, r.stop_close)):
-            r.stop_close = None
-    if r.kind == "NOT_SIGNAL":
+            out.append(Failure("STOP_CLOSE_FRAME_CONFLICT", "stop_close",
+                               "the stop-close frame does not match the words quoted for it; re-read the stated frame"))
+    if r.kind == "ANALYSIS":
         if _PLAN_WORDS.search(t) and _numbers_present(t):
             out.append(Failure("NOT_SIGNAL_SUSPECT", "message_kind", "the message holds entry/stop/target words with numbers; re-read it and say whether it is a trade plan"))
         return out
-    if r.kind in ("UPDATE", "RESULT") and not r.entries and r.stop_loss is None and not r.targets:
+    if r.kind in ("UPDATE", "CLOSED_REPORT", "TEST", "SHOWCASE") and not r.entries and r.stop_loss is None and not r.targets:
         return out                      # a status message that carries no trade values: nothing to verify
     if not r.asset:
         out.append(Failure("MISSING", "asset", "no asset given"))
@@ -507,7 +536,7 @@ async def read_single_truth(text: str, ai_call: AiCall, *, max_reasks: int = 2,
         if not hard:
             if reading.kind == "SIGNAL" and any(f.code == "LEVERAGE_DROPPED" for f in failures):
                 reading.leverage, reading.leverage_evidence = None, ""
-            return Outcome(NOT_SIGNAL if reading.kind == "NOT_SIGNAL" else READ, reading, failures, attempt)
+            return Outcome(NOT_SIGNAL if reading.kind in ("ANALYSIS", "TEST", "SHOWCASE") else READ, reading, failures, attempt)
         feedback = ("Your last reading failed these checks. Re-read the message and answer again with evidence; "
                     "do not guess values the message does not state:\n" + "\n".join(f.question() for f in hard))
     return Outcome(NEEDS_REVIEW, reading, _blocking(failures), max_reasks + 1)
