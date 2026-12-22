@@ -245,7 +245,7 @@ def test_no_terminal_event_declares_no_reason():
                                                       {"price": "120", "close_percent": 50}]),
                       events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110", "amount": 50})])
     out = _dashboard(rec)
-    assert "عائد سعري)" in out and "مخارج موزونة" not in out  # clean card, no basis/reason segment
+    assert "عائد سعري، قبل الرسوم والتمويل والانزلاق — لم تُحتسب)" in out and "مخارج موزونة" not in out  # clean card + CG-A05 costs declared
 
 
 def test_closed_card_displays_the_model_value_and_no_result_is_explicit():

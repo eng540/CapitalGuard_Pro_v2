@@ -246,6 +246,7 @@ class HistoricalSignalMaterializationService:
                 stated_market = str(canonical_market).strip().upper()
         stop_close = None
         entry_levels = None
+        entry_high = None
         if st_projection is not None:
             # The stored AI reading is the only value source. Regex candidates remain provenance, never inputs to G5.
             r = st_record["reading"]
@@ -260,6 +261,7 @@ class HistoricalSignalMaterializationService:
             stated_market = r.get("market")
             stop_close = r.get("stop_close")
             entry_levels = r.get("entry_levels") if isinstance(r.get("entry_levels"), list) and len(r.get("entry_levels")) == 2 else None
+            entry_high = r.get("entry_high")  # CG-A13: the stated zone bound is part of the plan as written
         if stop_close is None and st_projection is None:
             # Image receipt: owner 63130801 — the system never guesses or injects a stop the vision reader did not
             # read. A frame-stated stop in the caption stays UNREAD and is flagged in provenance (was regex-injected
@@ -313,6 +315,7 @@ class HistoricalSignalMaterializationService:
                        if draft.draft_kind == CORRECTION_KIND else {}),
                     **({"stop_close": stop_close} if stop_close else {}),
                     **({"entry_levels": entry_levels} if entry_levels else {}),
+                    **({"entry_high": str(entry_high)} if entry_high not in (None, "") else {}),
                     **({"relative_target_basis": relative_basis} if relative_basis is not None else {}),
                 },
             )

@@ -113,6 +113,10 @@ def measurement_card_model(measurement: Mapping[str, Any], *, shares: Optional[S
         "residual_pct": contract.get("residual_pct", measurement.get("residual_pct")),
         "unallocated_pct": contract.get("unallocated_pct", measurement.get("unallocated_pct")),
         "complete": contract.get("complete"),
+        # CG-A05: the costs declaration travels with the number on every card; a legacy
+        # measurement without a contract still declares it (nothing here computes costs).
+        "costs_included": bool(contract.get("costs_included")),
+        "costs_label_ar": (contract.get("costs") or {}).get("label_ar") or "قبل الرسوم والتمويل والانزلاق — لم تُحتسب",
         "entry_planned": measurement.get("entry_planned"),
         "entry_levels": measurement.get("entry_levels"),
         "funded_pct": measurement.get("funded_pct"),

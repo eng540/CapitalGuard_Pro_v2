@@ -462,6 +462,14 @@ class HistoricalForwardingService:
                         canonical_signal_payload["stop_close"] = str(first["stop_close"])
             except (InvalidOperation, ValueError, TypeError):
                 logging.getLogger(__name__).warning("duplicate entry range skipped: stored prices not numeric")
+        if canonical_signal_payload is not None:
+            # CG-A13: the materialization provenance is the proven record of the plan as written
+            # (zone bound + stop nature); it fills the card when the reading is unavailable.
+            _prov = getattr(locals().get("materialization"), "provenance_json", None) or {}
+            if _prov.get("entry_high") not in (None, "") and not canonical_signal_payload.get("entry_high"):
+                canonical_signal_payload["entry_high"] = str(_prov["entry_high"])
+            if _prov.get("stop_close") and not canonical_signal_payload.get("stop_close"):
+                canonical_signal_payload["stop_close"] = str(_prov["stop_close"])
         if replay_payload is not None and signal is not None:
             # The duplicate card shows the prior record's result complete: the
             # market the simulation ran on and its measured numbers. Neither is
@@ -935,7 +943,7 @@ class HistoricalForwardingService:
 
     ZONES_FETCH_BUDGET = 3  # provider fetches for the zone overlay per auto-progress batch
 
-    def _attach_zones(self, item: dict, receipt, signal, replay, provider, end, budget: int, *, stop_close: bool = False) -> int:
+    def _attach_zones(self, item: dict, receipt, signal, replay, provider, end, budget: int, *, stop_close=None) -> int:
         """Zone-as-one-order overlay for a ranged post (owner 62228736, register D27: one order at the first touched
         edge, result from the edge price only; display + measurement overlay; the simulator is unchanged).
         Reads only the receipt's own reading for the range. Reuses the replay's own candles when it kept them, else one
@@ -961,7 +969,7 @@ class HistoricalForwardingService:
                       decision_time=self._utc(signal.decision_timestamp), end_time=self._utc(window_end))
             if used_series in ("FUTURES", "SPOT"):
                 kw["market"] = used_series
-            z = compute_overlay(prov, candles=kept, model="EDGE_ORDER", **kw) if kept else {"status": "NEEDS_FETCH"}
+            z = compute_overlay(prov, candles=kept, model="EDGE_ORDER", stop_close=stop_close, **kw) if kept else {"status": "NEEDS_FETCH"}
             if isinstance(z, dict) and z.get("status") == "NEEDS_FETCH":
                 if budget <= 0:
                     item["zones"] = {"status": "UNAVAILABLE", "reason": "BUDGET"}
@@ -971,7 +979,7 @@ class HistoricalForwardingService:
                     from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
                     from .entry_zone_overlay import MAX_PAGES
                     prov = BinanceHistoricalOhlcvProvider(max_pages=MAX_PAGES)
-                z = compute_overlay(prov, model="EDGE_ORDER", **kw)
+                z = compute_overlay(prov, model="EDGE_ORDER", stop_close=stop_close, **kw)
             if z:
                 item["zones"] = z
                 if isinstance(z, dict) and z.get("status") == "OK":
@@ -983,7 +991,7 @@ class HistoricalForwardingService:
                             evidence_end=min(self._utc(end), datetime.now(timezone.utc)),
                             interval=getattr(run, "interval", None) or item.get("interval") or "",
                             market=kw.get("market"), asset=kw["asset"], coverage=item["coverage_status"],
-                            stop_close=stop_close,
+                            stop_close=bool(stop_close),
                         )
         except Exception as exc:  # noqa: BLE001 - never breaks the replay item; only the type is logged
             logging.getLogger(__name__).warning("entry zones skipped: error_type=%s", type(exc).__name__)
@@ -1738,7 +1746,7 @@ class HistoricalForwardingService:
                         # Outside the savepoint (the fetch is network work); a per-batch fetch budget keeps provider load bounded.
                         zones_budget = self._attach_zones(
                             item, receipt, signal, replay, provider, end, zones_budget,
-                            stop_close=bool((materialization.provenance_json or {}).get("stop_close")),
+                            stop_close=(materialization.provenance_json or {}).get("stop_close"),
                         )
                     break
                 except Exception as exc:

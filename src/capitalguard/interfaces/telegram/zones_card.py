@@ -12,6 +12,7 @@ _STATE_AR = {"NOT_ENTERED": "لم يدخل", "ACTIVE": "نشطة", "CLOSED_STOP"
 
 _CANCEL_AR = {
     "GAP_STOP": "السعر عند الوقف أو دونه قبل الدخول",
+    "CLOSE_STOP": "تحقق شرط إغلاق الوقف قبل الدخول",
     "MISSED": "بلغ السعر هدفاً قبل الدخول",
     "STOP": "أُغلقت الصفقة بالوقف قبل ملامستها",
     "END": "انتهت الصفقة قبل ملامستها",
@@ -63,7 +64,12 @@ def _edge_lines(z: dict) -> list:
     """Owner decision 62228736 (register D27): the zone is ONE order at the first touched edge; result from the edge
     price only. Replaces the old independent-levels display for ranged posts."""
     out = ["", "<b>الدخول: المنطقة أمر واحد</b> (" + _t(z.get("label") or "محاكاة") + ")"]
-    out.append(f"النطاق: <code>{_t(z.get('zone_low'))}</code> — <code>{_t(z.get('zone_high'))}</code> · حافة التنفيذ: <code>{_t(z.get('edge'))}</code>")
+    out.append(f"منطقة الدخول: <code>{_t(z.get('zone_low'))}</code> — <code>{_t(z.get('zone_high'))}</code> · حافة التنفيذ: <code>{_t(z.get('edge'))}</code>")
+    if z.get("stop_close"):
+        _tf = str(z["stop_close"]).lower()
+        _nature = "إغلاق يومي" if _tf == "1d" else f"إغلاق شمعة {_tf.upper()}"
+        out.append(f"وقف الخسارة كما كُتب: مشروط بـ{_nature} (لا يُفعَّل باللمس)"
+                   + (f" · سعر الخروج عند الإغلاق <code>{_t(z['stop_exit_price'])}</code>" if z.get("stop_exit_price") else ""))
     row = (z.get("zones") or [{}])[0]
     st = row.get("state")
     if z.get("state") == "MISSED":
@@ -73,14 +79,14 @@ def _edge_lines(z: dict) -> list:
         out.append(f"✅ نُفّذ الأمر عند <code>{_t(row.get('fill_price'))}</code>" + (f" ({t} UTC)" if t else ""))
         out.append(f"الحالة: {_STATE_AR.get(z.get('state'), _t(z.get('state')))}")
         if z.get("r_multiple") is not None:
-            out.append(f"النتيجة: {_r(z.get('r_multiple'))} (وحدة R = مخاطرة المركز من سعر الحافة)" + (" · تقسيم متساوٍ (غير منصوص في الرسالة)" if z.get("split_stated") is False else ""))
+            out.append(f"النتيجة: {_r(z.get('r_multiple'))} (وحدة R = مخاطرة المركز من سعر الحافة) ({z.get('costs_label_ar') or 'قبل الرسوم والتمويل والانزلاق — لم تُحتسب'})" + (" · تقسيم متساوٍ (غير منصوص في الرسالة)" if z.get("split_stated") is False else ""))
         else:
             try:
                 open_pct = float(z.get("open_fraction") or 0) * 100
             except (TypeError, ValueError):
                 open_pct = 0.0
             if z.get("realized_r") is not None and open_pct > 0 and not z.get("approximate"):
-                out.append(f"المحقق: {_r(z.get('realized_r'))} · جزء مفتوح {open_pct:.0f}% (بلا تقييم سوقي)" + (" · تقسيم متساوٍ (غير منصوص)" if z.get("split_stated") is False else ""))
+                out.append(f"المحقق: {_r(z.get('realized_r'))} · جزء مفتوح {open_pct:.0f}% (بلا تقييم سوقي) ({z.get('costs_label_ar') or 'قبل الرسوم والتمويل والانزلاق — لم تُحتسب'})" + (" · تقسيم متساوٍ (غير منصوص)" if z.get("split_stated") is False else ""))
             elif z.get("split_stated") is False:
                 out.append("النتيجة بوحدة R غير متاحة: نسب الإغلاق على الأهداف غير منصوصة في الرسالة")
             elif z.get("approximate"):
@@ -91,6 +97,9 @@ def _edge_lines(z: dict) -> list:
     else:
         out.append("الحافة لم تُلمس بعد: التتبع مستمر بلا انتهاء آلي")   # owner 86489571: no automatic expiry
     notes = []
+    if isinstance(z.get("close_stop_cancel"), dict):
+        _cc = z["close_stop_cancel"]
+        notes.append(f"أُلغي قبل الدخول: تحقق شرط إغلاق الوقف عند إغلاق <code>{_t(_cc.get('price'))}</code> (ليست فجوة افتتاح)")
     if z.get("gap_through_stop_no_entry"):
         gp, gt = z.get("gap_open_price"), str(z.get("gap_time") or "")[11:16]
         if z.get("gap_candle_index") in (0, None):
@@ -180,9 +189,9 @@ def zones_lines(z: Any) -> list:
         except (TypeError, ValueError):
             open_pct = 0.0
         if z.get("r_multiple") is not None:
-            out.append(f"النتيجة: {_r(z.get('r_multiple'))} (وحدة R = مخاطرة المركز كاملاً عند المنتصف)" + (" · تقسيم متساوٍ (غير منصوص في الرسالة)" if z.get("split_stated") is False else ""))
+            out.append(f"النتيجة: {_r(z.get('r_multiple'))} (وحدة R = مخاطرة المركز كاملاً عند المنتصف) ({z.get('costs_label_ar') or 'قبل الرسوم والتمويل والانزلاق — لم تُحتسب'})" + (" · تقسيم متساوٍ (غير منصوص في الرسالة)" if z.get("split_stated") is False else ""))
         elif z.get("realized_r") is not None and open_pct > 0 and not z.get("approximate"):
-            out.append(f"المحقق: {_r(z.get('realized_r'))} · جزء مفتوح {open_pct:.0f}% (بلا تقييم سوقي)" + (" · تقسيم متساوٍ (غير منصوص)" if z.get("split_stated") is False else ""))
+            out.append(f"المحقق: {_r(z.get('realized_r'))} · جزء مفتوح {open_pct:.0f}% (بلا تقييم سوقي) ({z.get('costs_label_ar') or 'قبل الرسوم والتمويل والانزلاق — لم تُحتسب'})" + (" · تقسيم متساوٍ (غير منصوص)" if z.get("split_stated") is False else ""))
         elif z.get("split_stated") is False:
             out.append("النتيجة بوحدة R غير متاحة: نسب الإغلاق على الأهداف غير منصوصة في الرسالة")
         elif z.get("approximate"):
@@ -191,6 +200,9 @@ def zones_lines(z: Any) -> list:
     if n and b and any(v.get("r_multiple") is not None for v in b.values()):
         out.append("مقارنة بسعر واحد: " + " · ".join(f"{_ZONE_AR[k]} {_r(b[k].get('r_multiple'))}" for k in ("UPPER", "MIDDLE", "LOWER") if k in b and b[k].get("r_multiple") is not None))
     notes = []
+    if isinstance(z.get("close_stop_cancel"), dict):
+        _cc = z["close_stop_cancel"]
+        notes.append(f"أُلغي قبل الدخول: تحقق شرط إغلاق الوقف عند إغلاق <code>{_t(_cc.get('price'))}</code> (ليست فجوة افتتاح)")
     if z.get("gap_through_stop_no_entry"):
         gp, gt = z.get("gap_open_price"), str(z.get("gap_time") or "")[11:16]
         if z.get("gap_candle_index") in (0, None):

@@ -439,14 +439,15 @@ def build_card(
         (f"{entry_label} الموزون: {weighted_line}" if weighted_line else
          f"{entry_label}: أوامر متعددة، ليست سعرًا واحدًا" if ladder else
          f"{entry_label}: <code>{_text(entry)}</code>" if not _value(candidate, "entry_high") else
-         f"{entry_label}: <code>{_text(entry)} - {_text(_value(candidate, 'entry_high'))}</code> (نطاق دخول)"),
+         f"{entry_label}: <code>{_text(entry)} - {_text(_value(candidate, 'entry_high'))}</code> (منطقة دخول كما كُتبت)"),
         f"الأهداف:\n<code>{_format_targets(targets, arabic=historical)}</code>",
         (close_line + "، لا وقف باللمس" if close_frames
          else f"{stop_label}: <code>{_text(stop_loss)}</code>"),
     ]
     _sc = str(_value(candidate, "stop_close") or "").lower()
     if _sc and not close_frames and _sc[:-1].isdigit() and _sc[-1] in "mhd":
-        lines.append(f"الوقف مشروط بإغلاق شمعة {_sc.upper()} (لا يُفعَّل باللمس)")
+        _nature = "إغلاق يومي" if _sc == "1d" else f"إغلاق شمعة {_sc.upper()}"
+        lines.append(f"وقف الخسارة كما كُتب: مشروط بـ{_nature} (لا يُفعَّل باللمس)")
     if structure.get("target_share_each") is not None:
         lines.append(f"الحصة المكتوبة لكل هدف: {_text(structure['target_share_each'])}%")
     leverage = _value(candidate, "leverage")
