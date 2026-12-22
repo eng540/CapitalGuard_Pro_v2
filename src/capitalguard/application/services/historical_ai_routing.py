@@ -100,9 +100,9 @@ def _hydrate(raw: Any, *, retain_missing_stop: bool = False) -> Optional[dict[st
     market_pending = entry is None and entry_kind in {"MARKET", "ZONE"}
     targets = []
     for t in raw.get("targets") or []:
-        if not isinstance(t, dict):
-            return None
-        if t.get("price") in (None, ""):
+        if not isinstance(t, dict) or "price" not in t:
+            return None  # only an explicit {price: null} is a priceless target
+        if t.get("price") is None:
             price = None  # target stated without a price: position kept, price explicitly absent
         else:
             price = _dec(t.get("price"))
@@ -122,6 +122,8 @@ def _hydrate(raw: Any, *, retain_missing_stop: bool = False) -> Optional[dict[st
     # reading with no level at all and no asset/direction carries nothing.
     partial_reasons = [r for r in (raw.get("partial_reasons") or []) if isinstance(r, str)]
     side_conflict = bool(raw.get("side_conflict"))
+    if "side" in raw and raw.get("side") is not None and not isinstance(raw.get("side"), str):
+        return None  # a present non-string side (false/0) is malformed, not absent
     if side not in {"LONG", "SHORT"} and str(raw.get("side") or "").strip() and not side_conflict:
         return None  # a stated side that is neither LONG nor SHORT is unusable, not absent
     if side not in {"LONG", "SHORT"}:

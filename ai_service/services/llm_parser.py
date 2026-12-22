@@ -284,11 +284,16 @@ def _schema_ok(data: Dict[str, Any]) -> bool:
     if not isinstance(targets, list):
         return False
     for item in targets:
-        if item is None:
-            return False  # a bare null item is malformed, not a priceless target
-        price = item.get("price") if isinstance(item, dict) else item
-        if price in (None, ""):
-            continue  # {price: null}: position kept, price explicitly absent
+        if item is None or item == "":
+            return False  # a bare null/empty item is malformed, not a priceless target
+        if isinstance(item, dict):
+            if "price" not in item:
+                return False  # only an explicit {price: null} is priceless
+            price = item["price"]
+            if price is None:
+                continue  # {price: null}: position kept, price explicitly absent
+        else:
+            price = item
         if not _is_number(price):
             return False
     return True
