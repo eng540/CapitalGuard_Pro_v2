@@ -222,18 +222,23 @@ function WorkspaceReads({auth}: {auth:ReturnType<typeof useAuth>}) {
   const performance = model?.performance as Record<string, unknown> | undefined;
   const snapshotPaused = snapshot.fetchStatus === "paused";
   const snapshotUnavailable = snapshot.isError || snapshotPaused;
-  // Core's declared Arabic reason reaches this screen verbatim. It is
-  // labelled an owner decision only when the server marked it as one
-  // (data.ownerDecision); a policy-read failure keeps the generic
-  // failure heading. Raw internal codes are never shown.
-  const snapshotErrorMessage = snapshot.isError && typeof snapshot.error?.message === "string"
-    && /[\u0600-\u06ff]/.test(snapshot.error.message)
-    && !/[A-Z]{3,}_[A-Z_]+/.test(snapshot.error.message)
+  // A message the server marked as an owner decision (data.ownerDecision)
+  // is Core's declared reason and reaches this screen verbatim: the server
+  // is the trust source, so no client-side content filter may drop it for
+  // containing a code-like word the owner legitimately wrote (e.g.
+  // "صيانة بسبب API_LIMIT"). Only the length bound still applies. The
+  // Arabic/raw-code guard applies solely to unmarked messages, where a
+  // policy-read failure keeps the generic failure heading.
+  const rawSnapshotErrorMessage = snapshot.isError && typeof snapshot.error?.message === "string"
+    && snapshot.error.message.length > 0
     && snapshot.error.message.length <= 600 ? snapshot.error.message : null;
-  const ownerDecisionReason = snapshotErrorMessage
+  const ownerDecisionReason = rawSnapshotErrorMessage
     && (snapshot.error?.data as {ownerDecision?: unknown} | undefined)?.ownerDecision === true
-    ? snapshotErrorMessage : null;
-  const snapshotFailureReason = ownerDecisionReason ? null : snapshotErrorMessage;
+    ? rawSnapshotErrorMessage : null;
+  const snapshotFailureReason = !ownerDecisionReason && rawSnapshotErrorMessage
+    && /[\u0600-\u06ff]/.test(rawSnapshotErrorMessage)
+    && !/[A-Z]{3,}_[A-Z_]+/.test(rawSnapshotErrorMessage)
+    ? rawSnapshotErrorMessage : null;
   const funnel = snapshotUnavailable || model?.funnel?.error ? undefined : model?.funnel;
   // Stage B: the Web reads the same A1 Core result contract the bot/channel cards render.
   // The headline number keeps its explicit denominator, win-rate numerator, basis mix,

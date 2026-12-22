@@ -41,6 +41,11 @@ const restricted = {error:{json:{message:restrictionReason,code:-32003,
 const policyFailureReason = "تعذرت قراءة قيد المالك المحفوظ الآن؛ لم يُفترض فتح أو تقييد. أعد المحاولة.";
 const policyFailed = {error:{json:{message:policyFailureReason,code:-32003,
   data:{code:"SERVICE_UNAVAILABLE",httpStatus:503}}}};
+const codedRestrictionReason = "عرض بيانات الحساب الخاصة مقيد حالياً بقرار المالك: صيانة بسبب API_LIMIT";
+const codedRestricted = {error:{json:{message:codedRestrictionReason,code:-32003,
+  data:{code:"FORBIDDEN",httpStatus:403,ownerDecision:true}}}};
+const codedUnmarked = {error:{json:{message:codedRestrictionReason,code:-32003,
+  data:{code:"FORBIDDEN",httpStatus:403}}}};
 
 function renderWithRealClient(fetchImpl: (url: string) => Promise<Response>) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -133,6 +138,25 @@ describe("Workspace real query boundary (no hook stubs)", () => {
     await queryClient.invalidateQueries();
     await waitFor(() => expect(screen.getByText(/مراكز مفتوحة: 0/)).toBeTruthy(), {timeout:5000});
     expect(screen.queryByText(restrictionReason)).toBeNull();
+  });
+
+  it("an owner-decision reason containing a code-like word is shown verbatim under the restriction heading", async () => {
+    renderWithRealClient(async url => Response.json(trpcEnvelope(url, path =>
+      path.endsWith("traderSnapshot") ? codedRestricted
+        : path.endsWith("myAlerts") ? ok({state:"unavailable"}) : ok(okRecs))));
+    await screen.findByText(codedRestrictionReason);
+    expect(screen.getByText("عرض بيانات الحساب مقيد بقرار المالك")).toBeTruthy();
+    expect(screen.queryByText("تعذر تحميل القراءة الحية")).toBeNull();
+    expect(screen.queryByText(/مراكز مفتوحة:/)).toBeNull();
+  });
+
+  it("the same code-like message without the owner-decision mark stays behind the raw-code guard", async () => {
+    renderWithRealClient(async url => Response.json(trpcEnvelope(url, path =>
+      path.endsWith("traderSnapshot") ? codedUnmarked
+        : path.endsWith("myAlerts") ? ok({state:"unavailable"}) : ok(okRecs))));
+    await waitFor(() => expect(screen.getByText("تعذر تحميل القراءة الحية")).toBeTruthy());
+    expect(screen.queryByText(codedRestrictionReason)).toBeNull();
+    expect(screen.queryByText("عرض بيانات الحساب مقيد بقرار المالك")).toBeNull();
   });
 
   it("a policy-read failure shows its declared reason as a read failure, not an owner restriction", async () => {
