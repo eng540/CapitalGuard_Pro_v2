@@ -281,7 +281,7 @@ async def test_subscriptions_use_aggtrade_streams():
 
 async def test_ws_cache_read_never_crosses_venue(monkeypatch):
     fake = _FakeCache({"price:SPOT:BTCUSDT": 99.0})
-    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", fake)
+    monkeypatch.setattr("capitalguard.infrastructure.price_cache.core_cache", fake)
     svc = PriceService()
     assert await svc._get_from_ws_cache("BTCUSDT", "Futures") is None  # no SPOT fallback
     assert await svc._get_from_ws_cache("BTCUSDT", "Spot") == 99.0
@@ -289,7 +289,7 @@ async def test_ws_cache_read_never_crosses_venue(monkeypatch):
 
 async def test_coingecko_price_never_written_to_venue_l1_key(monkeypatch):
     fake = _FakeCache()
-    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", fake)
+    monkeypatch.setattr("capitalguard.infrastructure.price_cache.core_cache", fake)
     monkeypatch.setattr(
         "capitalguard.application.services.price_service.BinancePricing.get_price",
         AsyncMock(side_effect=RuntimeError("blocked")),
@@ -323,7 +323,7 @@ async def test_execution_path_is_fail_closed_without_coingecko(monkeypatch):
 
 async def test_binance_rest_write_back_marks_venue_l1(monkeypatch):
     fake = _FakeCache()
-    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", fake)
+    monkeypatch.setattr("capitalguard.infrastructure.price_cache.core_cache", fake)
     monkeypatch.setattr(
         "capitalguard.application.services.price_service.BinancePricing.get_price",
         AsyncMock(return_value=64000.0),
@@ -378,7 +378,7 @@ async def _run_router(svc, payloads, key="BTCUSDT:Futures", drain_workers=True):
 
 async def test_router_writes_single_venue_cache_key_with_short_ttl(monkeypatch):
     fake = _FakeCache()
-    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", fake)
+    monkeypatch.setattr("capitalguard.infrastructure.price_cache.core_cache", fake)
     svc = _svc()
     await _run_router(svc, [{"symbol": "BTCUSDT", "market": "Futures", "low": 1, "high": 1, "close": 1}])
     # The router only records the latest price; the flush loop owns the Redis write (same key, value and ttl as before).
@@ -403,7 +403,7 @@ async def test_degraded_symbol_skips_evaluation_until_resync_done(monkeypatch):
     """Ordered gating: resync_start/resync_done travel through the worker queue
     in FIFO with the ticks they delimit; a live tick behind a resync_start is
     suspended until the worker consumes resync_done."""
-    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
+    monkeypatch.setattr("capitalguard.infrastructure.price_cache.core_cache", _FakeCache())
     svc = _svc()
     svc.active_triggers = {"BTCUSDT:Futures": [_trig()]}
     svc.streamer = SimpleNamespace(replay_snapshot={})
@@ -427,7 +427,7 @@ async def test_degraded_symbol_skips_evaluation_until_resync_done(monkeypatch):
 
 
 async def test_queued_replay_cycles_keep_their_own_horizon_until_worker_catches_up(monkeypatch, caplog):
-    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
+    monkeypatch.setattr("capitalguard.infrastructure.price_cache.core_cache", _FakeCache())
     svc = _svc()
     key = "BTCUSDT:Futures"
     entered, release = asyncio.Event(), asyncio.Event()
@@ -478,7 +478,7 @@ async def test_queued_replay_cycles_keep_their_own_horizon_until_worker_catches_
 
 @pytest.mark.parametrize(("market", "market_key"), [("Futures", "Futures"), ("Spot", "Spot"), ("Futures", "")])
 async def test_open_resync_freezes_an_empty_horizon_for_a_key_loaded_later(monkeypatch, caplog, market, market_key):
-    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
+    monkeypatch.setattr("capitalguard.infrastructure.price_cache.core_cache", _FakeCache())
     svc = _svc()
     key = f"BTCUSDT:{market_key}"
     tick = {"symbol": "BTCUSDT", "market": market_key, "low": 99, "high": 99, "close": 99}
@@ -502,7 +502,7 @@ async def test_open_resync_freezes_an_empty_horizon_for_a_key_loaded_later(monke
 
 
 async def test_worker_with_no_remaining_triggers_drains_queued_resync_ack(monkeypatch):
-    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
+    monkeypatch.setattr("capitalguard.infrastructure.price_cache.core_cache", _FakeCache())
     svc = _svc()
     key = "BTCUSDT:Futures"
     svc.active_triggers[key] = [_trig()]
@@ -546,7 +546,7 @@ async def test_worker_with_no_remaining_triggers_drains_queued_resync_ack(monkey
 async def test_cancelled_waiting_worker_transfers_queued_resync_ack_to_new_worker(monkeypatch, completion_already_routed):
     from capitalguard.application.services import alert_service as alerts
 
-    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
+    monkeypatch.setattr("capitalguard.infrastructure.price_cache.core_cache", _FakeCache())
     svc = _svc()
     key = "BTCUSDT:Futures"
     svc.active_triggers[key] = [_trig()]
@@ -596,7 +596,7 @@ async def test_cancelled_waiting_worker_transfers_queued_resync_ack_to_new_worke
 
 @pytest.mark.parametrize("completion_already_routed", [False, True])
 async def test_cancelled_inflight_worker_does_not_ack_or_repeat_uncertain_evaluation(monkeypatch, completion_already_routed):
-    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
+    monkeypatch.setattr("capitalguard.infrastructure.price_cache.core_cache", _FakeCache())
     svc = _svc()
     key = "BTCUSDT:Futures"
     svc.active_triggers[key] = [_trig()]
@@ -630,7 +630,7 @@ async def test_cancelled_inflight_worker_does_not_ack_or_repeat_uncertain_evalua
 async def test_replay_evaluates_current_index_entries_for_horizon_ids(monkeypatch):
     """The horizon is a set of ids; evaluation uses the CURRENT committed index
     entry (stale copies would re-open the MON race the review caught)."""
-    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
+    monkeypatch.setattr("capitalguard.infrastructure.price_cache.core_cache", _FakeCache())
     svc = _svc()
     current_trig = _trig(1)
     svc.active_triggers = {"BTCUSDT:Futures": [current_trig]}
@@ -646,7 +646,7 @@ async def test_replay_evaluates_current_index_entries_for_horizon_ids(monkeypatc
 
 
 async def test_replay_outside_horizon_and_missing_horizon(monkeypatch):
-    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
+    monkeypatch.setattr("capitalguard.infrastructure.price_cache.core_cache", _FakeCache())
     replay_tick = {"symbol": "BTCUSDT", "market": "Futures", "low": 99, "high": 99,
                    "close": 99, "replay": True, "venue_ts": 123, "agg_id": 7}
     # Trigger created during the gap: outside the horizon id set -> not evaluated
@@ -692,7 +692,7 @@ async def test_router_synthetic_burst_no_silent_drop(monkeypatch):
     """Synthetic burst load: every queued tick is consumed and accounted for.
     This proves queue mechanics under a synthetic load only; it says nothing
     about real Binance message rates."""
-    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
+    monkeypatch.setattr("capitalguard.infrastructure.price_cache.core_cache", _FakeCache())
     svc = _svc()  # no triggers: every payload routed and dropped-by-design at the trigger check
     n = 3000
     task = asyncio.ensure_future(svc._route_ticks())
@@ -714,7 +714,7 @@ async def test_router_synthetic_burst_no_silent_drop(monkeypatch):
 
 async def test_get_live_price_never_falls_back_across_venues(monkeypatch):
     fake = _FakeCache({"price:SPOT:BTCUSDT": 55.0})
-    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", fake)
+    monkeypatch.setattr("capitalguard.infrastructure.price_cache.core_cache", fake)
     assert await ui_texts.get_live_price("BTCUSDT", "Futures") is None
     assert await ui_texts.get_live_price("BTCUSDT", "Spot") == 55.0
 
@@ -831,7 +831,7 @@ async def test_recovery_watermark_cannot_cross_unprocessed_id(fault):
 @pytest.mark.parametrize("client_class", [BinanceWSClient, BinanceSpotWSClient])
 @pytest.mark.parametrize("effect", ["stop", "target", "entry"])
 async def test_bad_backfill_price_cannot_mutate_a_live_recommendation(monkeypatch, client_class, effect):
-    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
+    monkeypatch.setattr("capitalguard.infrastructure.price_cache.core_cache", _FakeCache())
     svc = _svc()
     svc.lifecycle_service = SimpleNamespace(
         close_recommendation_async=AsyncMock(),
@@ -899,7 +899,7 @@ async def test_no_horizon_replay_never_drops_triggers_and_warns_once_per_key(mon
     """Out-of-band replay (no horizon entry) evaluates every current trigger on
     every replayed tick; only the log is rate-limited (once per key per resync)."""
     import logging
-    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
+    monkeypatch.setattr("capitalguard.infrastructure.price_cache.core_cache", _FakeCache())
     svc = _svc()
     svc.active_triggers = {"BTCUSDT:Futures": [_trig(1), _trig(2)]}
     svc.streamer = SimpleNamespace(replay_snapshot={})
@@ -991,7 +991,7 @@ async def test_large_gap_collapses_to_windows_keeping_extremes_and_continuity():
 
 
 async def test_replay_window_evaluates_extremes_and_skips_window_spanning_a_stop_edit(monkeypatch, caplog):
-    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
+    monkeypatch.setattr("capitalguard.infrastructure.price_cache.core_cache", _FakeCache())
     win = {"symbol": "BTCUSDT", "market": "Futures", "low": 90, "high": 110, "close": 100,
            "replay": True, "venue_ts": 1000, "venue_ts_end": 2000, "window": 50, "agg_id": 50}
     # no stop edit: the window's extremes reach the evaluator
@@ -1066,7 +1066,7 @@ async def test_router_never_awaits_redis_and_flush_loop_writes_latest_price_with
             writes.append((key, value))
             await asyncio.sleep(5)
 
-    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _HungCache())
+    monkeypatch.setattr("capitalguard.infrastructure.price_cache.core_cache", _HungCache())
     svc = _svc()
     router = asyncio.ensure_future(svc._route_ticks())
     flusher = asyncio.ensure_future(svc._price_cache_flush_loop())
@@ -1088,7 +1088,7 @@ async def test_flush_loop_writes_last_price_after_burst(monkeypatch):
     import capitalguard.application.services.alert_service as mod
     monkeypatch.setattr(mod, "PRICE_CACHE_FLUSH_INTERVAL_S", 0.02)
     cache = _FakeCache()
-    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", cache)
+    monkeypatch.setattr("capitalguard.infrastructure.price_cache.core_cache", cache)
     svc = _svc()
     router = asyncio.ensure_future(svc._route_ticks())
     flusher = asyncio.ensure_future(svc._price_cache_flush_loop())

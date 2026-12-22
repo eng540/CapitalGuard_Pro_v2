@@ -72,11 +72,8 @@ class Env:
         # prove the old routes stay untouched under the flag
         monkeypatch.setattr(h, "make_http_ai_call", lambda *a, **k: (_ for _ in ()).throw(AssertionError("old ai route called under SINGLE_TRUTH")))
 
-        class ParserThatShouts:
-            def parse(self, t):
-                raise AssertionError("local parser ran under SINGLE_TRUTH live routing")
-
-        monkeypatch.setattr(h, "HistoricalParserService", lambda *a, **k: ParserThatShouts())
+        # Stage 8: the local parser decision is deleted from the handler.
+        assert not hasattr(h, "HistoricalParserService")
 
     def run(self):
         asyncio.run(RAW(self.update, self.context, SimpleNamespace(), SimpleNamespace(id=3)))

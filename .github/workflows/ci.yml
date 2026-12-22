@@ -10,6 +10,7 @@ permissions:
 
 jobs:
   core:
+    name: Core tests (G6 and Core)
     runs-on: ubuntu-latest
     # CG-A07: a declared bound, and the junit names survive as an artifact
     # even when the worker is stopped before the pytest summary prints.
@@ -69,6 +70,7 @@ jobs:
           retention-days: 14
 
   ai-service-image-boot:
+    name: ai-service image boot
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -89,6 +91,7 @@ jobs:
         run: bash scripts/verify_ai_service_image_boot.sh
 
   fresh-postgres-migration:
+    name: Fresh PostgreSQL migration
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -136,6 +139,7 @@ jobs:
         run: PYTHONPATH=src:. python scripts/verify_g5_postgres_concurrency.py
 
   core-release-image-boot:
+    name: Core release image boot
     # Exercise the actual Dockerfile/entrypoint without touching Railway or real Telegram.
     if: github.head_ref == 'draft/v5-stage-b-spot-evidence' || github.ref == 'refs/heads/draft/v5-stage-b-spot-evidence' || github.head_ref == 'draft/v5-stage-b-postcommit-sequence' || github.ref == 'refs/heads/draft/v5-stage-b-postcommit-sequence' || github.head_ref == 'draft/v5-stage-b-inplace-paper' || github.ref == 'refs/heads/draft/v5-stage-b-inplace-paper' || github.head_ref == 'draft/v5-stage-b-telegram-paper-picker' || github.ref == 'refs/heads/draft/v5-stage-b-telegram-paper-picker' || github.head_ref == 'fix/spot-preflight-claim-fencing' || github.ref == 'refs/heads/fix/spot-preflight-claim-fencing'
     runs-on: ubuntu-latest
@@ -148,6 +152,7 @@ jobs:
         run: bash scripts/verify_core_release_image_boot.sh
 
   postgres-integration-tests:
+    name: PostgreSQL integration tests
     # B1: the real-PostgreSQL tests (locks, migrations round trip, dump/restore, outbox concurrency) are skipped
     # in the `core` job because no server is configured there. This job runs them on a throw-away postgres:16
     # service container (CI-only, no cost, nothing outside the runner is touched).
@@ -429,6 +434,7 @@ jobs:
           ps -eo pid,etime,cmd | grep -E "pg_dump|pg_restore|pytest" | grep -v grep || true
 
   frontend:
+    name: Frontend tests
     runs-on: ubuntu-latest
     defaults:
       run:

@@ -61,7 +61,7 @@ def test_retry_returns_persistent_error_reply_after_bound_and_does_not_retry_no_
 
 
 def test_run_shadow_builds_record_without_touching_local_or_text():
-    local = PARSER.parse(BARE)
+    local = PARSER.evidence(BARE)
     before = json.dumps(local.data, default=str, sort_keys=True)
     record = asyncio.run(sh.run_shadow(local, BARE, Seq(_reply()), retry_delays=(0,)))
     assert record["mode"] == "SHADOW" and record["resolution"] == "RESOLVED"
@@ -70,12 +70,12 @@ def test_run_shadow_builds_record_without_touching_local_or_text():
 
 
 def test_run_shadow_records_the_single_reading_without_conflicts():
-    record = asyncio.run(sh.run_shadow(PARSER.parse(BARE), BARE, Seq(_reply((50, 50))), retry_delays=(0,)))
+    record = asyncio.run(sh.run_shadow(PARSER.evidence(BARE), BARE, Seq(_reply((50, 50))), retry_delays=(0,)))
     assert record["resolution"] == "RESOLVED" and record["conflicts"] == []
 
 
 def test_run_shadow_provider_failure_is_recorded_as_failure_class():
-    record = asyncio.run(sh.run_shadow(PARSER.parse(BARE), BARE, Seq(AiProviderError("transport")), retry_delays=(0,)))
+    record = asyncio.run(sh.run_shadow(PARSER.evidence(BARE), BARE, Seq(AiProviderError("transport")), retry_delays=(0,)))
     assert record["resolution"] == "UNRESOLVED" and record["failure_class"] == "AiProviderError"
 
 
@@ -87,9 +87,9 @@ def test_run_shadow_never_raises_and_logs_type_only(caplog):
         raise Boom("SECRET-PROVIDER-TEXT")
 
     caplog.set_level(logging.WARNING)
-    assert asyncio.run(sh.run_shadow(PARSER.parse(BARE), BARE, bad, retry_delays=(0,))) is None
+    assert asyncio.run(sh.run_shadow(PARSER.evidence(BARE), BARE, bad, retry_delays=(0,))) is None
     assert "Boom" in caplog.text and "SECRET-PROVIDER-TEXT" not in caplog.text
-    assert asyncio.run(sh.run_shadow(PARSER.parse(BARE), BARE, None)) is None
+    assert asyncio.run(sh.run_shadow(PARSER.evidence(BARE), BARE, None)) is None
 
 
 def _session():
@@ -194,7 +194,7 @@ def test_shadow_calls_are_serialized_never_parallel():
         return _reply()
 
     async def go():
-        local = PARSER.parse(BARE)
+        local = PARSER.evidence(BARE)
         return await asyncio.gather(*[sh.run_shadow(local, BARE, slow, retry_delays=(0,)) for _ in range(5)])
 
     out = asyncio.run(go())
@@ -214,7 +214,7 @@ def test_shadow_module_never_selects_a_model_or_provider():
         calls.append(text)
         return _reply()
 
-    asyncio.run(sh.run_shadow(PARSER.parse(BARE), BARE, spy, retry_delays=(0,)))
+    asyncio.run(sh.run_shadow(PARSER.evidence(BARE), BARE, spy, retry_delays=(0,)))
     assert calls == [BARE]  # the only outbound call is the injected one (the live ai-service route)
 
 
@@ -227,8 +227,11 @@ def _run_handler(monkeypatch, mode, failure_class=None, decision_override=None, 
 
     monkeypatch.setattr(h.HistoricalForwardingService, "is_finished_single_redelivery", lambda *args: False)
     raw = inspect.unwrap(h.direct_historical_forward_handler)
-    local_probe = PARSER.parse(BARE)
-    decision = RoutingDecision(AI_PARSED, True, "PARSED", "ai_service", local_probe.data, failure_class)
+    decision = RoutingDecision(AI_PARSED, True, "PARSED", "ai_service",
+                               {"asset": "BTCUSDT", "side": "LONG", "entry": "100",
+                                "stop_loss": "90", "market": "FUTURES",
+                                "targets": [{"price": "110", "close_percent": 100.0}]},
+                               failure_class)
     if decision_override is not None:
         decision = decision_override
     rec = {"staged": [], "replies": [], "jobs": [], "shadow": [], "materialized": 0}
@@ -458,7 +461,7 @@ def _spawn_with(meta, cls):
     decision = type("D", (), {"failure_class": cls, "outcome": "PROVIDER_FAILURE"})()
 
     async def go():
-        h._spawn_shadow(rec, BARE, PARSER.parse(BARE), "http://x", 1, decision)
+        h._spawn_shadow(rec, BARE, PARSER.evidence(BARE), "http://x", 1, decision)
         await asyncio.sleep(0)
 
     asyncio.run(go())

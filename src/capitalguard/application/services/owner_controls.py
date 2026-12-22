@@ -606,7 +606,14 @@ def _cli(argv=None) -> int:
     if not url:
         print("DATABASE_URL غير مضبوط؛ لا يمكن إثبات توافق النسخة مع المخطط.")
         return 2
-    session = sessionmaker(bind=create_engine(url))()
+    # A06-5: one engine configuration. The shared engine when the URL is
+    # the configured one; otherwise an engine with the same proven
+    # connect_args/pool settings, never a bare divergent create_engine.
+    from capitalguard.config import settings as _settings
+    from capitalguard.infrastructure.db.base import connect_args_for, engine as _shared_engine
+    _engine = _shared_engine if url == _settings.DATABASE_URL else create_engine(
+        url, connect_args=connect_args_for(url), pool_pre_ping=True, pool_recycle=1800)
+    session = sessionmaker(bind=_engine)()
     try:
         if args.rollback_check:
             if not args.target_head:

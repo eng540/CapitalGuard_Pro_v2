@@ -14,7 +14,7 @@ async def test_display_aggregate_cannot_seed_a_venue_only_read(monkeypatch):
     monkeypatch.setenv('MARKET_DATA_PROVIDER', 'binance')
     monkeypatch.setattr(prices, 'price_cache', prices.InMemoryCache(ttl_seconds=10))
     venue_cache = _FakeCache()
-    monkeypatch.setattr('capitalguard.infrastructure.core_engine.core_cache', venue_cache)
+    monkeypatch.setattr('capitalguard.infrastructure.price_cache.core_cache', venue_cache)
     rest = AsyncMock(side_effect=[None, 104.0])
     monkeypatch.setattr(prices.BinancePricing, 'get_price', rest)
     aggregate = AsyncMock(return_value=88.0)
@@ -32,7 +32,7 @@ async def test_allowed_aggregate_remains_display_fallback_only(monkeypatch):
     monkeypatch.setenv('MARKET_DATA_PROVIDER', 'binance')
     monkeypatch.setattr(prices, 'price_cache', prices.InMemoryCache(ttl_seconds=10))
     venue_cache = _FakeCache()
-    monkeypatch.setattr('capitalguard.infrastructure.core_engine.core_cache', venue_cache)
+    monkeypatch.setattr('capitalguard.infrastructure.price_cache.core_cache', venue_cache)
     monkeypatch.setattr(prices.BinancePricing, 'get_price', AsyncMock(return_value=None))
     mock = AsyncMock(return_value=88.0)
     monkeypatch.setattr(prices, 'CoinGeckoClient', lambda: SimpleNamespace(get_price=mock))
@@ -49,7 +49,7 @@ async def test_cached_outage_does_not_repeat_providers_and_venue_cache_preempts(
     monkeypatch.setenv('MARKET_DATA_PROVIDER', 'binance')
     monkeypatch.setattr(prices, 'price_cache', prices.InMemoryCache(ttl_seconds=10))
     venue_cache = _FakeCache()
-    monkeypatch.setattr('capitalguard.infrastructure.core_engine.core_cache', venue_cache)
+    monkeypatch.setattr('capitalguard.infrastructure.price_cache.core_cache', venue_cache)
     rest = AsyncMock(return_value=None)
     aggregate = AsyncMock(return_value=88.0)
     monkeypatch.setattr(prices.BinancePricing, 'get_price', rest)
@@ -72,7 +72,7 @@ async def test_cached_outage_does_not_repeat_providers_and_venue_cache_preempts(
 async def test_venue_only_reader_bounds_misses_but_force_bypasses(monkeypatch):
     monkeypatch.setenv('MARKET_DATA_PROVIDER', 'binance')
     monkeypatch.setattr(prices, 'price_cache', prices.InMemoryCache(ttl_seconds=10))
-    monkeypatch.setattr('capitalguard.infrastructure.core_engine.core_cache', _FakeCache())
+    monkeypatch.setattr('capitalguard.infrastructure.price_cache.core_cache', _FakeCache())
     rest = AsyncMock(side_effect=[None, 104.0])
     aggregate = AsyncMock(side_effect=AssertionError('venue-only must not ask aggregate'))
     monkeypatch.setattr(prices.BinancePricing, 'get_price', rest)
@@ -94,7 +94,7 @@ async def test_venue_rest_miss_expires_on_existing_ten_second_budget(monkeypatch
     monkeypatch.setattr(cache_module, 'time', SimpleNamespace(time=lambda: clock.now))
     monkeypatch.setenv('MARKET_DATA_PROVIDER', 'binance')
     monkeypatch.setattr(prices, 'price_cache', prices.InMemoryCache(ttl_seconds=10))
-    monkeypatch.setattr('capitalguard.infrastructure.core_engine.core_cache', _FakeCache())
+    monkeypatch.setattr('capitalguard.infrastructure.price_cache.core_cache', _FakeCache())
     rest = AsyncMock(side_effect=[None, 104.0])
     monkeypatch.setattr(prices.BinancePricing, 'get_price', rest)
     service = prices.PriceService()
@@ -112,7 +112,7 @@ async def test_racing_venue_miss_cannot_overwrite_a_venue_price(monkeypatch):
 
     monkeypatch.setenv('MARKET_DATA_PROVIDER', 'binance')
     monkeypatch.setattr(prices, 'price_cache', prices.InMemoryCache(ttl_seconds=10))
-    monkeypatch.setattr('capitalguard.infrastructure.core_engine.core_cache', _FakeCache())
+    monkeypatch.setattr('capitalguard.infrastructure.price_cache.core_cache', _FakeCache())
     started, finish = asyncio.Event(), asyncio.Event()
     calls = 0
 

@@ -32,7 +32,6 @@ from capitalguard.application.services.historical_ai_routing import AI_PARSED, C
 from capitalguard.application.services import market_entry as market_entry_mod
 from capitalguard.application.services.chart_levels_card import chart_levels_allowed_for
 from capitalguard.application.services.historical_ai_shadow import AI_FIRST, store_record, live_record, make_ai_first_call, gate_ai_decision, WRITTEN
-from capitalguard.application.services.historical_parser_service import HistoricalParserService
 from capitalguard.application.services.historical_semantic_materialization_service import HistoricalSemanticMaterializationService
 from capitalguard.application.services.image_parsing_service import ImageParsingService
 from capitalguard.application.services.historical_replay_gate_service import HistoricalReplayGateService
@@ -45,7 +44,6 @@ from capitalguard.application.services.historical_owner_review_service import (
     HistoricalOwnerReviewError,
     HistoricalOwnerReviewService,
 )
-from capitalguard.application.services.parsing_service import ParsingService
 from capitalguard.application.services.price_service import PriceService
 from capitalguard.application.services.historical_forwarding_service import (
     ForwardedMessageInput,
@@ -63,7 +61,7 @@ from capitalguard.infrastructure.db.models import (
     UserTradeStatusEnum,
     UserType,
 )
-from capitalguard.infrastructure.db.repository import ParsingRepository, UserRepository
+from capitalguard.infrastructure.db.repository import UserRepository
 from capitalguard.infrastructure.db.uow import independent_read_session, queue_telegram_after_commit, session_scope, uow_transaction
 from capitalguard.interfaces.telegram.admin_commands import _is_admin_private_user
 from capitalguard.interfaces.telegram.auth import require_active_user
@@ -2977,6 +2975,22 @@ async def _edit_press(query, context, db_session, db_user, batch_id: int) -> Non
             return
         published = None
     await query.answer()
+    # Stage 8/9 manual-card wiring: the button opens the unified manual
+    # card screen first (kind, read/missing, separate denominator), then
+    # the existing editor — one path, no parallel correction flow.
+    try:
+        from capitalguard.application.services.manual_card import manual_card_descriptor
+        _descriptor = manual_card_descriptor(
+            metadata=(receipt.metadata_json or {}) if receipt else {},
+            canonical=offer.get("reading") or {},
+            missing_fields=offer.get("missing_fields") or None,
+            conflicting_fields=offer.get("conflicting_fields") or None,
+            owner_id=db_user.id, receipt_id=offer.get("receipt_id"),
+            source={"channel_title": (offer.get("channel") or {}).get("title"),
+                    "published_at": offer.get("published_at")})
+        await query.message.reply_text(_descriptor["screen_ar"], parse_mode="HTML")
+    except Exception as _mc_exc:
+        log.warning("Manual card screen failed error_type=%s", type(_mc_exc).__name__)
     preview = tsh.forward_preview_from_reading(offer.get("raw_text") or "", offer.get("reading") or {}, query.message.message_id, published, offer.get("channel"))
     if review_only:
         preview.update(review_only=True, review_actor=query.from_user.id, review_chat=query.message.chat_id,

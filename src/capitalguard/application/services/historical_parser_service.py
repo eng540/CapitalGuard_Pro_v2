@@ -1,27 +1,34 @@
-"""Non-operational parser for historical channel messages."""
+"""Historical text-evidence marking helpers (plan stage 8).
+
+The local ``parse()`` reading decision is deleted (owner 2026-12-22
+19:52: AI alone interprets). What remains only marks evidence in the
+source text — target tokens, unbound percentages, stated leverage —
+to flag or block an AI reading; it never fills a value into one.
+"""
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
 
-from capitalguard.application.services.financial_consistency_service import FinancialConsistencyService
-from capitalguard.application.services.historical_outcome_reconciliation_service import HistoricalOutcomeReconciliationService
 from capitalguard.application.services.parsing_service import ParsingService
 
 
 @dataclass(frozen=True)
-class HistoricalParseResult:
-    parse_status: str
-    parser_path: str
-    confidence_score: Decimal
-    data: dict[str, Any]
-    errors: tuple[str, ...]
+class HistoricalEvidence:
+    """Deterministic evidence marking for one source text. Never a
+    reading: ``parse_status`` is always UNPARSED and ``data`` carries
+    only closing-post facts and unbound-percentage evidence."""
+    data: dict[str, Any] = field(default_factory=dict)
+    parse_status: str = "UNPARSED"
+    parser_path: str = "evidence_marking"
+    confidence_score: Decimal = Decimal("0")
+    errors: tuple = ()
 
 
 class HistoricalParserService:
-    """Uses shared normalization rules but never calls CreationService."""
+    """Evidence marking only; never a reading decision (stage 8)."""
 
     _NUMBER = r"[0-9٠-٩][0-9٠-٩,]*(?:\.[0-9٠-٩]+)?[KkMmBb]?"
 
@@ -60,14 +67,8 @@ class HistoricalParserService:
         rf"|@(?![0-9٠-٩]+\.[0-9٠-٩]+(?!%)(?![\w.:]))\S+)"
     )
 
-    def __init__(
-        self,
-        parsing_service: ParsingService,
-        consistency_service: FinancialConsistencyService | None = None,
-    ):
+    def __init__(self, parsing_service: ParsingService):
         self.parsing_service = parsing_service
-        self.consistency_service = consistency_service or FinancialConsistencyService()
-        self.outcome_service = HistoricalOutcomeReconciliationService()
 
     def _number_after(self, text: str, labels: str) -> Decimal | None:
         match = re.search(rf"(?:(?<![^\W\d_])|(?<=\bال)|(?<=\bوال)|(?<=\bبال))(?:{labels})\s*[:=\-]?\s*({self._NUMBER})", text, re.IGNORECASE)
@@ -229,95 +230,20 @@ class HistoricalParserService:
         except Exception:  # noqa: BLE001 - a failed check must not turn a bracket into a share
             return True
 
-    def parse(self, raw_text: str) -> HistoricalParseResult:
-        # The package emoji is dropped by normalization, so keep its share as a plain-ASCII marker for _target_tokens.
-        original_text = raw_text
+    def evidence(self, raw_text: str) -> HistoricalEvidence:
+        """Mark evidence only (stage 8): closing-post facts stated by the
+        post itself and percentages that cannot be bound to a target.
+        No asset/side/entry/stop/target value is extracted into a
+        reading; the AI reader alone interprets the recommendation."""
         marked = re.sub(r"📦\s*([0-9]+(?:\.[0-9]+)?)\s*%", r" PKGSHARE\1PCT ", raw_text or "")
-        # An older result card writes a stated share as "TP1: 71,600.00 (40%)". The newer card shows the target's gain there
-        # ("(0.6%)") and carries the share as a package emoji, so a line that already has a package share is left alone.
-        # It is used only through the same complete-set rule (every target has one and they sum to 100).
-        card_share = re.compile(
-            r"((?:TP|TARGET)[ \t]*\d{1,2}[ \t]*[:=][ \t]*[0-9][0-9.,]*[Kk]?)[ \t]*\([ \t]*([0-9]+(?:\.[0-9]+)?)[ \t]*%[ \t]*\)",
-            re.IGNORECASE)
-        card_lines = [l for l in marked.split("\n") if "PKGSHARE" not in l and card_share.search(l)]
-        if card_lines and not self._brackets_are_gains(raw_text or "", [card_share.search(l) for l in card_lines]):
-            marked = "\n".join(
-                line if "PKGSHARE" in line else card_share.sub(r"\1 PKGSHARE\2PCT ", line)
-                for line in marked.split("\n")
-            )
         cleaned = self.parsing_service._normalize_text(marked)
-        asset, side = self.parsing_service._find_asset_and_side(cleaned)
-        if not side:
-            asset = None
-        entry = self._number_after(cleaned, r"ENTRY|IN|دخول")
-        stop_loss = self._number_after(cleaned, r"STOP(?:\s*LOSS)?|SL|وقف")
         target_tokens = self._target_tokens(cleaned)
-        targets = self.parsing_service._parse_targets_list(target_tokens, mark_observed=True)
-        exit_price = self._number_after(cleaned, r"EXIT(?:\s*PRICE)?|CLOSE(?:\s*PRICE)?|الخروج|إغلاق")
-        reported_pnl_pct = self._reported_pnl(cleaned)
-        errors: list[str] = []
-        if not asset:
-            errors.append("ASSET_NOT_FOUND")
-        if not side:
-            errors.append("SIDE_NOT_FOUND")
-        if entry is None:
-            errors.append("ENTRY_NOT_FOUND")
-        if stop_loss is None:
-            errors.append("STOP_NOT_FOUND")
-        if not targets:
-            errors.append("TARGETS_NOT_FOUND")
-
-        outcome = None
-        if exit_price is not None or reported_pnl_pct is not None:
-            outcome = self.outcome_service.check_reported_outcome(
-                side=side,
-                entry=entry,
-                exit_price=exit_price,
-                reported_pnl_pct=reported_pnl_pct,
-                leverage=self._stated_leverage(original_text),
-            )
-
-        consistency = self.consistency_service.check(
-            side=side,
-            entry=entry,
-            stop_loss=stop_loss,
-            targets=targets,
-        )
-        errors.extend(consistency.errors)
-        fields_present = int(bool(asset and side)) + int(entry is not None) + int(stop_loss is not None) + int(bool(targets))
-        confidence = Decimal(str(min(1.0, fields_present / 4))).quantize(Decimal("0.0001"))
-        if asset and side and entry is not None and stop_loss is not None and targets and consistency.is_consistent:
-            status = "PARSED"
-        elif fields_present:
-            status = "PARTIAL"
-        else:
-            status = "UNPARSED"
-        return HistoricalParseResult(
-            parse_status=status,
-            parser_path="shared_normalization_regex",
-            confidence_score=confidence,
-            data={
-                "asset": asset,
-                "side": side,
-                "entry": entry,
-                "stop_loss": stop_loss,
-                "targets": targets,
-                "exit_price": exit_price,
-                "reported_pnl_pct": reported_pnl_pct,
-                "unbound_pct_tokens": self._unbound_pct_tokens(cleaned) + self._unused_package_shares(cleaned, target_tokens),
-                "financial_outcome": {
-                    "status": outcome.status,
-                    "derived_pnl_pct": str(outcome.derived_pnl_pct) if outcome and outcome.derived_pnl_pct is not None else None,
-                    "reported_pnl_pct": str(outcome.reported_pnl_pct) if outcome and outcome.reported_pnl_pct is not None else None,
-                    "errors": list(outcome.errors) if outcome else [],
-                    "warnings": list(outcome.warnings) if outcome else [],
-                } if outcome else None,
-                "raw_text": original_text,
-                "financial_consistency": {
-                    "is_consistent": consistency.is_consistent,
-                    "errors": list(consistency.errors),
-                    "warnings": list(consistency.warnings),
-                },
-            },
-            errors=tuple(errors),
-        )
+        return HistoricalEvidence(data={
+            "exit_price": self._number_after(cleaned, r"EXIT(?:\s*PRICE)?|CLOSE(?:\s*PRICE)?|الخروج|إغلاق"),
+            "reported_pnl_pct": self._reported_pnl(cleaned),
+            "unbound_pct_tokens": self._unbound_pct_tokens(cleaned)
+                + self._unused_package_shares(cleaned, target_tokens),
+            "target_tokens": target_tokens,
+            "stated_leverage": self._stated_leverage(raw_text or ""),
+            "raw_text": raw_text,
+        })

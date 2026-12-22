@@ -89,7 +89,7 @@ async def test_spot_client_marks_every_payload_spot_and_streamer_keeps_it(monkey
 # 9. a Spot tick never fires a Futures trigger and the reverse
 @pytest.mark.asyncio
 async def test_spot_tick_does_not_reach_futures_trigger(monkeypatch):
-    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
+    monkeypatch.setattr("capitalguard.infrastructure.price_cache.core_cache", _FakeCache())
     svc = _svc()
     svc.active_triggers = {"BTCUSDT:Futures": [_trig()]}
     svc.streamer = SimpleNamespace(replay_snapshot={})
@@ -100,7 +100,7 @@ async def test_spot_tick_does_not_reach_futures_trigger(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_futures_tick_does_not_reach_spot_trigger_and_does_not_refresh_spot_age(monkeypatch):
-    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
+    monkeypatch.setattr("capitalguard.infrastructure.price_cache.core_cache", _FakeCache())
     svc = _svc()
     t = _trig(); t["market"] = "Spot"
     svc.active_triggers = {"BTCUSDT:Spot": [t]}
@@ -114,7 +114,7 @@ async def test_futures_tick_does_not_reach_spot_trigger_and_does_not_refresh_spo
 # 1. a Futures gap does not degrade Spot, and a Spot gap does not degrade Futures
 @pytest.mark.asyncio
 async def test_futures_gap_does_not_degrade_spot_and_reverse(monkeypatch):
-    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
+    monkeypatch.setattr("capitalguard.infrastructure.price_cache.core_cache", _FakeCache())
     svc = _svc()
     spot = _trig(2); spot["market"] = "Spot"
     svc.active_triggers = {"BTCUSDT:Futures": [_trig()], "BTCUSDT:Spot": [spot]}

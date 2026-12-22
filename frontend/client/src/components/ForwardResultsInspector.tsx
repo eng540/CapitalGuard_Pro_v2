@@ -173,7 +173,7 @@ function ExtractedItemCard({ batchId, item, correctionsOpen, onSaved }: { batchI
       <div className="flex flex-wrap items-center gap-2">
         <StatusPill value={item.semantic_status} label={humanStatus(item.semantic_status)}/>
         {source && <span className="text-xs text-muted-foreground">{source}</span>}
-        {canCorrect && <Button type="button" variant="outline" size="sm" onClick={() => { setEditing(value => !value); setError(null); }}><Pencil className="ml-1.5 h-3.5 w-3.5"/>{editing ? "إخفاء التعديل" : "تعديل سريع"}</Button>}
+        {canCorrect && <Button type="button" variant="outline" size="sm" onClick={() => { setEditing(value => !value); setError(null); }}><Pencil className="ml-1.5 h-3.5 w-3.5"/>{editing ? "إخفاء البطاقة اليدوية" : "بطاقة يدوية موثقة"}</Button>}
       </div>
     </div>
     <p className="mt-2 line-clamp-2 text-xs text-muted-foreground">{item.raw_text || "بدون نص؛ راجع بيانات الوسائط والمصدر."}</p>
@@ -183,7 +183,8 @@ function ExtractedItemCard({ batchId, item, correctionsOpen, onSaved }: { batchI
     {conflicts.length > 0 && <p className="mt-2 text-xs text-rose-200">تعارض يحتاج قرارًا: {conflicts.map(field => isCorrectionField(field) ? correctionLabels[field] : "اتساق القيم المستخرجة").join("، ")}</p>}
     {item.rejection_reason && <p className="mt-2 text-xs text-rose-200">سبب الاستبعاد: {historicalIntakeItemReason(item.rejection_reason)}</p>}
     {editing && <div className="mt-3 rounded-lg border border-cyan-300/15 bg-cyan-300/[.03] p-3">
-      <p className="text-xs font-medium text-cyan-100">عدّل القيم ثم احفظها</p>
+      <p className="text-xs font-medium text-cyan-100">بطاقة إدخال يدوي موثقة: عدّل القيم ثم احفظها</p>
+      <p className="mt-1 text-xs text-muted-foreground">نتيجة يدوية موثقة المصدر — خارج مقام المحلل الرسمي، والأصل محفوظ قبل/بعد.</p>
       <div className="mt-3 grid gap-2 sm:grid-cols-2">
         <label className="text-xs text-muted-foreground">{correctionLabels.asset}<input value={draft.asset} onChange={event => update("asset", event.target.value)} className={inputClass}/></label>
         <label className="text-xs text-muted-foreground">{correctionLabels.side}<select value={draft.side} onChange={event => update("side", event.target.value as CorrectionDraft["side"])} className={inputClass}>

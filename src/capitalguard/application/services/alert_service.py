@@ -833,7 +833,7 @@ class AlertService:
                 # never dual-written into the other venue's key.
                 is_replay = isinstance(payload, dict) and bool(payload.get("replay"))
                 try:
-                    from capitalguard.infrastructure.core_engine import core_cache
+                    from capitalguard.infrastructure.price_cache import core_cache
                     close_raw = (
                         payload.get("close") if isinstance(payload, dict)
                         else (payload[4] if len(payload) > 4 else payload[3])
@@ -884,7 +884,7 @@ class AlertService:
         cycle); the next cycle retries with newer prices. Any other error is logged and the loop continues."""
         while True:
             try:
-                from capitalguard.infrastructure.core_engine import core_cache
+                from capitalguard.infrastructure.price_cache import core_cache
                 await asyncio.sleep(PRICE_CACHE_FLUSH_INTERVAL_S)
                 if not self._price_cache_pending:
                     continue

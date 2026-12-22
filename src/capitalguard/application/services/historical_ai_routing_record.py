@@ -152,6 +152,9 @@ def build_routing_record(
         "final_reading": _plain({**{k: (decision.data or {}).get(k) for k in ("asset", "side", "entry", "entry_high", "entry_levels", "entry_kind", "stop_loss", "stop_close", "market", "leverage")}, "targets": final_targets if final_targets is not _all_targets else (decision.data or {}).get("targets")}),
         "allocation_provenance": [SOURCE_MARKER if t.get("pct_observed") is True else PARSER_DEFAULT for t in final_targets],
         "model_info": {str(k): str(v) for k, v in (model_info or {}).items()} or None,
+        # Stage 9: historical reader-version tag; tagging only, the
+        # record and its denominator are unchanged by it.
+        "reader_version": "ai" if decision.outcome == AI_PARSED else "unknown",
     }
     if decision.retry_after_seconds is not None:
         record["retry_after_seconds"] = decision.retry_after_seconds

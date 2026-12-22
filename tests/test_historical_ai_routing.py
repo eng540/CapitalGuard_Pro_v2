@@ -4,7 +4,7 @@ from decimal import Decimal
 import pytest
 
 from capitalguard.application.services import historical_ai_routing as r
-from capitalguard.application.services.historical_parser_service import HistoricalParseResult, HistoricalParserService
+from capitalguard.application.services.historical_parser_service import HistoricalParserService
 from capitalguard.application.services.parsing_service import ParsingService
 from capitalguard.infrastructure.db.repository import ParsingRepository
 
@@ -28,7 +28,7 @@ class Spy:
 
 
 def go(text, ai):
-    return asyncio.run(r.route_text_ai_first(PARSER.parse(text), text, ai))
+    return asyncio.run(r.route_text_ai_first(PARSER.evidence(text), text, ai))
 
 
 def test_unparsed_text_goes_to_ai_and_a_valid_reply_is_staged_as_ai_parsed():
@@ -114,7 +114,7 @@ EXACT_OBSERVED = "TEST ONLY: CG Test Lab private channel verification message. N
 
 
 def test_exact_observed_verification_text_is_unparsed_by_the_real_parser_and_rejected():
-    assert PARSER.parse(EXACT_OBSERVED).parse_status == "UNPARSED"
+    assert PARSER.evidence(EXACT_OBSERVED).parse_status == "UNPARSED"
     for ai in (None, Spy(NO_SIGNAL_REPLY), Spy(exc=r.AiProviderError("transport"))):
         d = go(EXACT_OBSERVED, ai)
         assert d.stage is False and d.outcome in (r.NON_SIGNAL, r.PROVIDER_FAILURE)
@@ -122,8 +122,8 @@ def test_exact_observed_verification_text_is_unparsed_by_the_real_parser_and_rej
 
 def test_asset_and_side_words_without_any_price_field_are_not_staged():
     text = EXACT_OBSERVED + " LONG"
-    local = PARSER.parse(text)
-    assert local.parse_status == "PARTIAL" and local.data["asset"] == "TEST" and local.data["side"] == "LONG"
+    local = PARSER.evidence(text)
+    assert local.parse_status == "UNPARSED" and "asset" not in local.data  # stage 8: evidence only
     assert go(text, None).outcome == r.PROVIDER_FAILURE  # no AI configured: a failure, never a silent verdict
     assert go(text, Spy(NO_SIGNAL_REPLY)).outcome == r.NON_SIGNAL
 
@@ -143,7 +143,7 @@ def test_overall_deadline_bounds_a_slow_drip_call_and_is_a_provider_failure():
 
     async def main():
         t0 = asyncio.get_event_loop().time()
-        d = await r.route_text_ai_first(PARSER.parse(NOISE), NOISE, slow, deadline_seconds=0.1)
+        d = await r.route_text_ai_first(PARSER.evidence(NOISE), NOISE, slow, deadline_seconds=0.1)
         return d, asyncio.get_event_loop().time() - t0
 
     d, elapsed = asyncio.run(asyncio.wait_for(main(), 5))  # outer bound: a broken deadline fails instead of hanging CI
@@ -158,7 +158,7 @@ def test_cancellation_is_not_swallowed_by_the_router():
         await asyncio.sleep(60)
 
     async def main():
-        task = asyncio.ensure_future(r.route_text_ai_first(PARSER.parse(NOISE), NOISE, hang))
+        task = asyncio.ensure_future(r.route_text_ai_first(PARSER.evidence(NOISE), NOISE, hang))
         await started.wait()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -217,8 +217,8 @@ def test_image_exception_is_a_provider_failure_with_type_only():
 
 def test_unlabeled_price_text_is_rejected_unless_the_ai_rescues_it_deliberate_product_choice():
     text = "BTC long 100"
-    local = PARSER.parse(text)
-    assert local.parse_status == "PARTIAL" and local.data["entry"] is None  # no label, so no entry/stop/target field
+    local = PARSER.evidence(text)
+    assert local.parse_status == "UNPARSED" and "entry" not in local.data  # stage 8: no local reading
     assert go(text, None).outcome == r.PROVIDER_FAILURE
     assert go(text, Spy(NO_SIGNAL_REPLY)).outcome == r.NON_SIGNAL
     assert go(text, Spy(GOOD)).outcome == r.AI_PARSED

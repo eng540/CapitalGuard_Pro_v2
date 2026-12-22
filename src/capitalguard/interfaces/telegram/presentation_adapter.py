@@ -74,7 +74,7 @@ _ACTION_LABELS: dict[str, str] = {
     CardAction.IMPORT_HISTORICAL.value: "المحاكاة التاريخية",
     CardAction.TRACK_ONLY.value: "تتبع فقط",
     CardAction.RECOVER_REVIEW.value: "استعادة للمراجعة",
-    CardAction.EDIT.value: "تعديل القيم",
+    CardAction.EDIT.value: "بطاقة يدوية موثقة",
     CardAction.COMPLETE_DATA.value: "إكمال البيانات",
     CardAction.ACCEPT_TEXT.value: "اعتماد النص",
     CardAction.ACCEPT_IMAGE.value: "اعتماد الصورة",
@@ -993,6 +993,10 @@ def build_batch_summary(
             f"تعذر تجهيزها: {_text(unavailable)}",
         ]
     )
+    _review_n = sum(1 for _i in (extracted_items or [])
+                    if isinstance(_i, Mapping) and _i.get("_needs_review"))
+    if _review_n:
+        lines.append(f"تحتاج مراجعة: {_text(_review_n)} (بطاقة يدوية موثقة لكل عنصر في بطاقته)")
     closed_n = int(_value(summary, "closed_result_records", 0) or 0)
     if closed_n:
         lines.append(f"تبدو نتائج صفقات مغلقة منشورة: {_text(closed_n)} (لا تُرفض؛ حالة المحاكاة لكل عنصر أدناه)")

@@ -4,7 +4,7 @@ from decimal import Decimal
 from unittest.mock import MagicMock, AsyncMock
 
 # Assuming ParsingService is now in the correct location
-from capitalguard.application.services.parsing_service import ParsingService, ParsingResult
+from capitalguard.application.services.parsing_service import ParsingService
 # Import repository class for potential mocking or setup
 from capitalguard.infrastructure.db.repository import ParsingRepository
 from capitalguard.infrastructure.db.models import ParsingTemplate # Import model for fixture setup
@@ -77,115 +77,13 @@ def test_find_asset_and_side(parsing_service: ParsingService, input_text, expect
     assert asset == expected_asset
     assert side == expected_side
 
-# --- Test Cases for extract_trade_data (Main Method) ---
+# Stage 8: extract_trade_data / NER fallback / regex templates are deleted;
+# ParsingService is evidence marking only and has no reading decision.
+def test_no_local_reading_decision(parsing_service):
+    for name in ("extract_trade_data", "_apply_ner_fallback", "_apply_regex_template",
+                 "suggest_template_save"):
+        assert not hasattr(parsing_service, name), name
 
-@pytest.mark.asyncio
-async def test_extract_data_no_templates_ner_fallback_success(parsing_service: ParsingService, mock_parsing_repo: MagicMock):
-    """Tests successful parsing via NER when no regex templates match."""
-    mock_parsing_repo.get_active_templates.return_value = [] # Ensure no templates are returned
-    text = "Signal: LONG BTCUSDT Entry 60000 SL 59000 Targets 61k, 62.5k@50"
-    user_id = 1
-
-    result = await parsing_service.extract_trade_data(text, user_id)
-
-    assert result.success is True
-    assert result.parser_path_used == "ner" # Expect NER fallback
-    assert result.template_id_used is None
-    assert result.attempt_id == 123 # From mock add_attempt
-    assert result.data is not None
-    assert result.data['asset'] == "BTCUSDT"
-    assert result.data['side'] == "LONG"
-    assert result.data['entry'] == Decimal("60000")
-    assert result.data['stop_loss'] == Decimal("59000")
-    assert result.data['targets'] == [
-        {"price": Decimal("61000"), "close_percent": 0.0}, # First target gets 0%
-        {"price": Decimal("62500"), "close_percent": 50.0}  # Second target keeps specified %
-        # If only these two, the _parse_targets_list logic doesn't auto-assign 100%
-    ]
-    # Check if attempt was updated correctly
-    mock_parsing_repo.update_attempt.assert_called_once()
-    # Get the arguments passed to update_attempt
-    update_args = mock_parsing_repo.update_attempt.call_args[1]
-    assert update_args['attempt_id'] == 123
-    assert update_args['was_successful'] is True
-    assert update_args['parser_path_used'] == "ner"
-    assert update_args['latency_ms'] is not None and update_args['latency_ms'] >= 0
-
-
-@pytest.mark.asyncio
-async def test_extract_data_regex_template_success(parsing_service: ParsingService, mock_parsing_repo: MagicMock):
-    """Tests successful parsing using a matching regex template."""
-    # Define a mock template
-    template1 = MagicMock(spec=ParsingTemplate)
-    template1.id = 1
-    # Example regex (adjust based on actual template structure)
-    template1.pattern_value = r"ASSET:\s*(?P<asset>\w+)\s*SIDE:\s*(?P<side>\w+)\s*ENTRY:\s*(?P<entry>[\d.,kmb]+)\s*SL:\s*(?P<sl>[\d.,kmb]+)\s*TARGETS:\s*(?P<targets_str>.*)"
-    mock_parsing_repo.get_active_templates.return_value = [template1]
-
-    text = "ASSET: ETHUSDT SIDE: SHORT ENTRY: 3000 SL: 3100 TARGETS: 2900 2800@100"
-    user_id = 2
-
-    result = await parsing_service.extract_trade_data(text, user_id)
-
-    assert result.success is True
-    assert result.parser_path_used == "regex"
-    assert result.template_id_used == 1 # Matched template1
-    assert result.attempt_id == 123
-    assert result.data is not None
-    assert result.data['asset'] == "ETHUSDT"
-    assert result.data['side'] == "SHORT"
-    assert result.data['entry'] == Decimal("3000")
-    assert result.data['stop_loss'] == Decimal("3100")
-    assert result.data['targets'] == [
-        {"price": Decimal("2900"), "close_percent": 0.0},
-        {"price": Decimal("2800"), "close_percent": 100.0}
-    ]
-    # Check DB update call
-    mock_parsing_repo.update_attempt.assert_called_once()
-    update_args = mock_parsing_repo.update_attempt.call_args[1]
-    assert update_args['was_successful'] is True
-    assert update_args['parser_path_used'] == "regex"
-    assert update_args['used_template_id'] == 1
-
-
-@pytest.mark.asyncio
-async def test_extract_data_all_paths_fail(parsing_service: ParsingService, mock_parsing_repo: MagicMock):
-    """Tests the case where neither regex nor NER can parse the text."""
-    mock_parsing_repo.get_active_templates.return_value = []
-    text = "Just discussing the market, maybe check bitcoin later?"
-    user_id = 3
-
-    result = await parsing_service.extract_trade_data(text, user_id)
-
-    assert result.success is False
-    assert result.parser_path_used == "failed" # Should explicitly be 'failed'
-    assert result.template_id_used is None
-    assert result.attempt_id == 123
-    assert result.data is None
-    assert result.error_message is not None
-    # Check DB update call
-    mock_parsing_repo.update_attempt.assert_called_once()
-    update_args = mock_parsing_repo.update_attempt.call_args[1]
-    assert update_args['was_successful'] is False
-    assert update_args['parser_path_used'] == "failed"
-    assert update_args['used_template_id'] is None
-
-
-@pytest.mark.asyncio
-async def test_extract_data_db_error_on_start(parsing_service: ParsingService, mock_parsing_repo: MagicMock):
-    """Tests handling of DB error during initial attempt creation."""
-    mock_parsing_repo.add_attempt.side_effect = Exception("DB Connection Error")
-
-    text = "Signal: LONG BTCUSDT Entry 60k SL 59k TP 61k"
-    user_id = 4
-
-    result = await parsing_service.extract_trade_data(text, user_id)
-
-    assert result.success is False
-    assert result.error_message == "Database error during initialization."
-    assert result.attempt_id is None # No attempt record created
-    # Ensure update_attempt was NOT called
-    mock_parsing_repo.update_attempt.assert_not_called()
 
 # --- Tests for Correction Recording (Optional but recommended) ---
 

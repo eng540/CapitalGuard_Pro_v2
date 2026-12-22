@@ -29,7 +29,6 @@ from capitalguard.application.services import (
     DedupLedgerService,
     PublicationOutboxService,
 )
-from capitalguard.application.services.parsing_service import ParsingService
 from capitalguard.application.services.native_stage_b_spot import OfflineSpotEvidenceReader
 from capitalguard.application.services.native_stage_b_spot_live import LiveSpotEvidenceOwner
 from capitalguard.application.services.native_stage_b_recovery import LivePlanEvidenceRegistry
@@ -93,7 +92,6 @@ def build_services(ptb_app: Optional[Application] = None, *,
             rec_repo=recommendation_repo,
             user_repo_class=UserRepository
         )
-        services["parsing_service"] = ParsingService(parsing_repo_class=ParsingRepository)
         services["image_parsing_service"] = ImageParsingService()
 
         # --- R3 Specialized Services ---

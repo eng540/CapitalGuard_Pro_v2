@@ -17,7 +17,7 @@ class ParseRequest(BaseModel):
     """
     text: str = Field(..., min_length=10, description="النص الخام للتوصية المعاد توجيهها")
     user_id: int = Field(..., description="المعرف الداخلي (DB ID) للمستخدم الذي قام بإعادة التوجيه")
-    ai_only: bool = Field(False, description="True: skip the regex parser and use the AI model only (for measuring AI understanding)")
+    ai_only: bool = Field(True, description="Stage 8: the AI model is the only reader; the local regex parser is deleted and this flag can no longer select one")
     historical_study: bool = False
     direct_historical_text: bool = False  # reader context only; never source verification or action authority
 
