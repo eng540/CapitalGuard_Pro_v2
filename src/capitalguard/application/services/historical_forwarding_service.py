@@ -1735,7 +1735,18 @@ class HistoricalForwardingService:
                     projection = (draft.evidence_chain_json or {}).get("semantic_materialization") or {}
                     if receipt.id in observed:
                         item["channel_message_classification"] = classify_message(receipt.raw_text, projection, has_media=has_media)
-                    if projection.get("status") != "SUCCESS":
+                    # The fresh receipt's own complete reading is the progression
+                    # record; a stale draft projection built from an earlier
+                    # receipt of the same canonical message must not block it
+                    # (ENA receipt 691). Without a fresh SUCCESS reading the
+                    # stored projection gate below binds unchanged.
+                    from capitalguard.application.services.historical_single_truth import (
+                        projection_from_record as _projection_from_record,
+                        single_truth_record as _single_truth_record)
+                    _fresh_record = _single_truth_record(session, receipt.id, HistoricalForwardReceipt)
+                    _fresh_success = (_fresh_record is not None
+                                      and _projection_from_record(_fresh_record, {}, None).get("status") == "SUCCESS")
+                    if projection.get("status") != "SUCCESS" and not _fresh_success:
                         # Field NAMES only, never values: names the real blocker without leaking message content.
                         _GATE_LOG.warning(
                             "Semantic gate blocked receipt_id=%s status=%s missing=%s conflicting=%s",
@@ -1801,7 +1812,8 @@ class HistoricalForwardingService:
                             HistoricalSignalMaterialization.draft_id == draft.id
                         )
                     ).scalar_one_or_none()
-                    signal = self.materialization_service.materialize(session, draft_id=draft.id)
+                    signal = self.materialization_service.materialize(
+                        session, draft_id=draft.id, receipt_id=receipt.id)
                     materialization = session.execute(
                         select(HistoricalSignalMaterialization).where(
                             HistoricalSignalMaterialization.draft_id == draft.id
