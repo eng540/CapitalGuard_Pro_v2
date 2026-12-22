@@ -577,11 +577,14 @@ def source_review(record: dict, raw_text: str) -> dict:
             "entry_levels": weighted_levels,
             "entry_levels_all": contract_levels,
             "stop_close_frames": sorted(frames), "stop_close_predicate": predicate,
+            # Evidence is built only from the AI reading's own stop_close;
+            # a frame found only in raw text marks/blocks via
+            # stop_close_frames + issues, it never fills the absent value.
             "stop_close_evidence": (
                 __import__("capitalguard.application.services.stop_close_evidence", fromlist=["stop_close_evidence"]).stop_close_evidence(
-                    normalize_stop_close(reading.get("stop_close")) or (sorted(frames)[0] if len(frames) == 1 else None),
-                    direction, (predicate or {}).get("level") or reading.get("stop_loss"))
-                if frames or reading.get("stop_close") else None),
+                    normalize_stop_close(reading.get("stop_close")),
+                    direction, reading.get("stop_loss"))
+                if normalize_stop_close(reading.get("stop_close")) else None),
             # Stage-1 corrected decision preserved: local evidence only
             # marks/blocks; target_share_each is carried only when the AI
             # shares themselves match the each-claim, never filled from raw.

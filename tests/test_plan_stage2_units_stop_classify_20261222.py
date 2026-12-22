@@ -155,9 +155,24 @@ def test_structured_review_suffix_legs_and_frame_conflict():
     review = source_review({"final_reading": {
         "side": "LONG", "entry": 45500, "stop_loss": 44800, "stop_close": "1d",
         "targets": [{"price": 47500}, {"price": 49000}]}}, text)
-    assert [e["price"] for e in review["entry_levels_all"]] == ["45500", "44900"]
+    # Stage-1 corrected decision: raw suffix legs/shares are evidence only.
+    # The AI reading omitted the second leg and both shares, so nothing is
+    # filled from raw text; the gaps are named and block instead.
+    assert review["entry_levels_all"] == [] and review["entry_legs"] == []
+    assert ("MULTI_ENTRY", "entry") in review["issues"]
+    assert ("SHARES_NOT_CARRIED", "targets") in review["issues"]
+    assert review["target_share_each"] is None
+    assert review["explicit_target_shares_matched"] is False
+    assert review["stop_close_frames"] == ["4h"]  # 44.8k suffix evidence read
+    assert review["stop_close_predicate"]["level"] == "44800"
     assert ("STOP_CLOSE_FRAME_CONFLICT", "stop_close") in review["issues"]
     assert review["stop_close_evidence"]["frame"] == "1d"  # kept, not deleted
+    # A frame present only in raw text never fills an absent AI stop_close.
+    no_frame = source_review({"final_reading": {
+        "side": "LONG", "entry": 45500, "stop_loss": 44800,
+        "targets": [{"price": 47500}, {"price": 49000}]}}, text)
+    assert no_frame["stop_close_frames"] == ["4h"]
+    assert no_frame["stop_close_evidence"] is None
 
 
 def test_single_truth_unified_kind_raw_leverage_neutral_feedback():
