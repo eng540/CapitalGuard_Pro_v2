@@ -317,9 +317,63 @@ def _selector_segments(line: str):
     return [*head, *(field for field in tail if _MARKET_LABEL.fullmatch(field) or _ORDER_LABEL.fullmatch(field))]
 
 
+_FUTURES_WORD = re.compile(r"(?<![\w])(?:futures|فيوتشر|العقود\s+الآجلة|عقود\s+آجلة)(?![\w])", re.I)
+_SPOT_WORD = re.compile(r"(?<![\w])(?:spot|سبوت)(?![\w])", re.I)
+_SIDE_WORD = re.compile(r"(?<![\w])(?:LONG|SHORT|شراء|بيع)(?![\w])", re.I)
+
+
+def _market_kinds_in(value: str) -> set:
+    kinds = set()
+    if _FUTURES_WORD.search(value):
+        kinds.add("Futures")
+    if _SPOT_WORD.search(value):
+        kinds.add("Spot")
+    return kinds
+
+
+def stated_leverage(text: str) -> Optional[str]:
+    """Leverage the author stated in words, or None.
+
+    An explicit رافعة/leverage/lev keyword with one number wins; otherwise a
+    bare Nx beside LONG/SHORT on the headline line. A range (10-20x) is
+    ambiguous and stays unstated rather than picking an end.
+    """
+    raw = text or ""
+    if re.search(r"[0-9]{1,3}\s*[-–]\s*[0-9]{1,3}\s*[xX×]", raw):
+        return None
+    keyword = re.search(
+        r"(?:leverage|lev|رافعة|رافعه)\s*[:=\-–]?\s*([0-9]{1,3})\s*[xX×]?(?![\w])"
+        r"|(?<![\w.])([0-9]{1,3})\s*[xX×]\s*(?:leverage|lev)(?![\w])",
+        raw, re.I)
+    value = None
+    if keyword:
+        value = next(g for g in keyword.groups() if g)
+    else:
+        for line in raw.splitlines():
+            if _SIDE_WORD.search(line):
+                headline = re.search(
+                    r"(?<![\w])(?:LONG|SHORT|شراء|بيع)(?![\w])[^\w\n]{0,4}([0-9]{1,3})\s*[xX×](?![\w])"
+                    r"|(?<![\w.])([0-9]{1,3})\s*[xX×][^\w\n]{0,4}(?:LONG|SHORT|شراء|بيع)(?![\w])",
+                    line, re.I)
+                if headline:
+                    value = next(g for g in headline.groups() if g)
+                break
+    if value is None or int(value) <= 0:
+        return None
+    return str(int(value))
+
+
 def explicit_market_and_order_type(text: str) -> tuple[Optional[str], Optional[str]]:
     """Read explicit selectors in multiline and pipe-delimited analyst drafts."""
     markets, orders = set(), set()
+    # Headline selector: the first non-empty line names a side and a market in
+    # the author's own words (e.g. "BTCUSDT شراء LONG العقود الآجلة Futures").
+    # That is an explicit statement, not prose; both kinds named = conflict.
+    for line in text.splitlines():
+        if line.strip():
+            if _SIDE_WORD.search(line):
+                markets |= _market_kinds_in(line)
+            break
     for line in (segment for line in text.splitlines() for segment in _selector_segments(line.strip())):
         header = _HEADER.fullmatch(line)
         market_label, order_label = _MARKET_LABEL.fullmatch(line), _ORDER_LABEL.fullmatch(line)
@@ -328,6 +382,9 @@ def explicit_market_and_order_type(text: str) -> tuple[Optional[str], Optional[s
         o = header['order'] if header else order_label[1] if order_label else line
         if _MARKET_TOKEN.fullmatch(m):
             markets.add('Spot' if m.lower() in {'spot', 'سبوت', 'فوري'} else 'Futures')
+        elif market_label and not re.match(r"(?:not|ليس|لا)\b", market_label[1].strip(), re.I):
+            # A labelled value may pair Arabic and English ("العقود الآجلة Futures").
+            markets |= _market_kinds_in(market_label[1])
         if _ORDER_TOKEN.fullmatch(o):
             kind = re.sub(r"[ _-]+", "_", o.upper())
             orders.add({'ستوب_ماركت': 'STOP_MARKET', 'محدّد': 'LIMIT', 'محدد': 'LIMIT'}.get(kind, kind))
