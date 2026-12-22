@@ -33,6 +33,10 @@ from capitalguard.interfaces.telegram import text_signal_handler as tsh
     ('BTCUSDT شراء LONG ليس في العقود الآجلة Futures', (None, None)),
     ('BTCUSDT شراء LONG ليس فوري Spot', (None, None)),
     ('BTCUSDT شراء LONG العقود الآجلة Futures ليس فوري Spot', ('Futures', None)),
+    # Reviewer blocker 15073: pair joined by separator type, not length.
+    ('BTCUSDT شراء LONG ليس في العقود الآجلة   Futures', (None, None)),
+    ('BTCUSDT شراء LONG ليس في العقود الآجلة / Futures', (None, None)),
+    ('BTCUSDT شراء LONG ليس فوري  /  Spot', (None, None)),
 ])
 def test_headline_and_label_market_words(text, expected):
     assert explicit_market_and_order_type(text) == expected
