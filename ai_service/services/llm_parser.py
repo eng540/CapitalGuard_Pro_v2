@@ -52,9 +52,19 @@ Mapping Rules:
   "stop_close": "1d" (or "4h", "2h", "1h", "30m", "15m"; "/1D" after a stop price also means 1d); null when the stop is a plain price. A stop stated on a timeframe
   ("stop on daily timeframe", "SL 0.31 (4H)", "H1 close above") is also a candle-close stop: read it yourself and set
   "stop_close". The system never guesses or fills a stop timeframe for you; if you leave it null it stays unread.
-- Target shares: when the post states how much to close at each target ("25% each", "50/30/20", "TP1 30%"), return each
-  target as {"price": number, "close_percent": number}, expanding "X% each" to X for every target. When the post states
-  no shares, return plain prices and never invent percentages (the system splits equally and labels it).
+- Target shares vs price-move percents (two different things; never convert one into the other): close_percent is
+  ONLY the portion of the position the post says to close/exit at that target ("close 30%", "exit 30%", "25% each",
+  "50/30/20", "TP1 30%", a 📦-marked percent, an allocation split). A percent that states how far the target price
+  sits from the entry — the price move / gain / return / risk / result percent, signed or not (e.g. entry 100,
+  "TP1: 110 (10%)", "TP2: 130 (+30%)") — is NOT a close share: return that target as a plain price (or
+  close_percent null) even when several move percents happen to sum to 100. Judge by meaning: a percent equal
+  (within rounding) to the distance from entry to that target price is a price-move percent unless the post
+  explicitly marks it as a close/exit portion (close/exit wording, "each", 📦). A parenthesized percent on a target
+  row that is a written close share stays that target's close_percent even when the price is struck through or
+  marked hit (e.g. "TP1: ~~2.150~~ (20%)" with entry 2.175 is {"price": 2.15, "close_percent": 20} — 20 is no
+  price move there); striking through changes neither meaning. Expanding "X% each" to X for every target applies
+  only to a written each-share. When the post states no close shares, return plain prices and never invent
+  percentages (the system splits equally and labels it); an unknown share stays unknown.
 - Meaning (read the whole post, say what it IS; never invent a number for it):
   "message_kind": SIGNAL (a trade plan to enter; a post that states entry, stop and targets is ALWAYS a SIGNAL, even
   when it also says "trade closed" or shows a result — the closing words then belong to event_kind), ANALYSIS (market
