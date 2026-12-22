@@ -444,15 +444,14 @@ def seed_draft_from_preview(preview: Dict[str, Any]) -> Dict[str, Any]:
     # carry the announced distribution, never [0, 0]. Written [0, 0] is
     # blocked earlier as invalid and is never normalized here.
     _targets = preview["targets"]
-    try:
-        _prices = [Decimal(str(t["price"])) for t in _targets if isinstance(t, dict)]
-        _absent = bool(_targets) and all(
-            not (t.get("close_percent") if isinstance(t, dict) else None) for t in _targets)
-        if _absent and _written_target_shares(preview, _prices) is None:
+    _absent = bool(_targets) and all(
+        isinstance(t, dict) and not t.get("close_percent") and t.get("price") is not None
+        for t in _targets)
+    if _absent:
+        _prices = [Decimal(str(t["price"])) for t in _targets]
+        if _written_target_shares(preview, _prices) is None:
             _targets = [{**t, "close_percent": 100 if i == len(_targets) - 1 else 0}
-                        if isinstance(t, dict) else t for i, t in enumerate(_targets)]
-    except (KeyError, ArithmeticError, TypeError, ValueError):
-        pass
+                        for i, t in enumerate(_targets)]
     draft: Dict[str, Any] = {
         "input_mode": "text_signal",
         "asset": str(preview["asset"]).strip().upper(),
