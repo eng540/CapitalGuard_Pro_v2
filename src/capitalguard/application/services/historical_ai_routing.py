@@ -15,6 +15,7 @@ Provider text is never returned, logged or stored; only the failure class is.
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 import math
 import re
@@ -22,6 +23,10 @@ from collections import Counter
 from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from typing import Any, Awaitable, Callable, Optional
+
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
+
+log = logging.getLogger(__name__)
 
 from capitalguard.application.services.financial_consistency_service import FinancialConsistencyService
 
@@ -432,7 +437,8 @@ def _carries_price_move_percents(hydrated, targets, vals, text: str) -> bool:
             continue
         try:
             price = float(target.get("price"))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as _exc:
+            _log_swallowed(log, "historical_ai_routing:share_price_parse", _exc, level=logging.DEBUG)
             continue
         if not (math.isfinite(price) and price > 0):
             continue

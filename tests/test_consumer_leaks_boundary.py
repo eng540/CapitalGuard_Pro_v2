@@ -8,6 +8,31 @@ import pytest
 SECRET = "s3cr3t-consumer-leak-DO-NOT-LEAK-2e8f"
 
 
+def _seed_ai_reading(db_session, batch_receipt_revision, text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures"):
+    """Attach the AI reading that is the record (local interpreters abolished
+    2026-12-22 19:52): without it the projection is INCOMPLETE and the item
+    correctly stays REVIEW_REQUIRED before any replay."""
+    from capitalguard.application.services.historical_ai_routing_record import raw_text_sha256
+    from capitalguard.application.services.historical_semantic_materialization_service import (
+        HistoricalSemanticMaterializationService)
+    _batch, receipt, revision = batch_receipt_revision
+    reading = {"side": "LONG", "asset": "BTCUSDT", "entry": "100", "stop_loss": "90",
+               "market": "FUTURES",
+               "targets": [{"price": "110", "pct_observed": True, "close_percent": 100.0}]}
+    record = {"mode": "AI_FIRST", "outcome": "AI_PARSED", "final_reading": reading,
+              "raw_text_sha256": raw_text_sha256(text),
+              "contract": {"fields": {k: {"status": "EXTRACTED", "value": reading.get(k)}
+                                      for k in ("side", "asset", "entry", "stop_loss")},
+                           "missing": [], "conflicting": []},
+              "gate": {"applied": False, "unverified": []}}
+    receipt.metadata_json = {**(receipt.metadata_json or {}),
+                             "ai_routing": record, "decision_reading": reading}
+    db_session.flush()
+    projection = HistoricalSemanticMaterializationService().materialize_revision(
+        db_session, revision_id=revision.id, default_market="FUTURES")
+    assert projection["status"] == "SUCCESS", projection
+
+
 def _clean(caplog):
     for r in caplog.records:
         assert SECRET not in r.getMessage()
@@ -20,7 +45,8 @@ def test_forwarding_replay_failure_item_has_no_raw_exception_text(db_session, ca
     from capitalguard.application.services.historical_forwarding_service import HistoricalForwardingService
     from tests.test_historical_forwarding_auto_progression import SOURCE_TIME, FakeProvider, _auto_batch
 
-    batch, _, _, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures")
+    batch, receipt, revision, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures")
+    _seed_ai_reading(db_session, (batch, receipt, revision))
     with caplog.at_level(logging.DEBUG):
         res = HistoricalForwardingService().auto_progress_canonical_batch(
             db_session, batch_id=batch.id, replay_end=SOURCE_TIME + timedelta(minutes=10),

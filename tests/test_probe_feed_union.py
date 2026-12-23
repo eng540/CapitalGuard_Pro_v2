@@ -25,7 +25,10 @@ async def test_P1_replay_after_activation_sees_tp_with_snapshot(registry):
     try:
         e.svc.streamer = types.SimpleNamespace(replay_snapshot={KEY: list(e.svc.active_triggers[KEY])})
         print("P1 keys", list(e.svc.active_triggers), len(e.svc.streamer.replay_snapshot[KEY]), KEY, e.svc.streamer)
-        await _replay(e, ["99.5", "111"])
+        # Activation contract: a first observation below the LONG limit entry
+        # is the wrong side and never activates; establish the reference
+        # above entry, then the touch at 99.5 activates, then TP1.
+        await _replay(e, ["101", "99.5", "111"])
         print("P1 types", e.types())
         assert e.types() == ["ACTIVATED", "TP1_HIT", "PARTIAL"]
     finally:
@@ -36,9 +39,9 @@ async def test_P2_replay_with_no_snapshot_entry_connected_gap(registry):
     e = await _env(registry, True, status=RecommendationStatusEnum.PENDING, real_scheduler=True)
     try:
         e.svc.streamer = types.SimpleNamespace(replay_snapshot={})
-        await _replay(e, ["99.5", "111"])
+        await _replay(e, ["101", "99.5", "111"])
         print("P2 types", e.types())
-        assert e.types() != []
+        assert e.types() == ["ACTIVATED", "TP1_HIT", "PARTIAL"]
     finally:
         await e.stop()
 

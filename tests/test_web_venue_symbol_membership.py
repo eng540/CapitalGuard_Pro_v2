@@ -62,7 +62,7 @@ async def test_unknown_market_symbol_fails_without_a_record_or_writer_call(db_se
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('symbol', ['BTCUSDT', 'BTC'])
-async def test_known_limit_needs_no_quote_and_preserves_written_entry_through_admission(db_session, monkeypatch, symbol):
+async def test_known_limit_preserves_written_entry_through_admission(db_session, monkeypatch, symbol):
     _, svc, request, payload, draft = _case(db_session, monkeypatch, symbol,
                                            catalog=fixture_venue_catalog(futures=('BTCUSDT',)))
     preview = await webapp.preview_recommendation_webapp(draft, request)
@@ -74,7 +74,10 @@ async def test_known_limit_needs_no_quote_and_preserves_written_entry_through_ad
     assert svc.create_and_publish_recommendation_async.await_args.kwargs['entry'] == draft.entry
     assert svc.create_and_publish_recommendation_async.await_args.kwargs['order_type'] == 'LIMIT'
     assert svc.create_and_publish_recommendation_async.await_args.kwargs['asset'] == symbol
-    svc.price_service.get_cached_price.assert_not_awaited()
+    # Stage-5 LIMIT side guard consults the live quote once at admission
+    # (unavailable here, so creation proceeds and monitoring holds for a
+    # touch); the written entry is preserved exactly, never substituted.
+    svc.price_service.get_cached_price.assert_awaited_once()
     svc.schedule_activation_after_commit.assert_not_called()
     _no_writes(db_session)
 

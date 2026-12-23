@@ -112,9 +112,15 @@ def test_existing_ai_transport_preserves_only_explicit_content_only_analysis(mon
     from main import ParseRequest, parse_trade_text
     from services import llm_parser
 
-    assert llm_parser._classify_llm_output('{"message_kind":"ANALYSIS"}') == ("analysis", None)
+    # Conditional-analysis contract: the understood asset/condition/summary
+    # travel for the review card (null when unstated, never invented); an
+    # ANALYSIS verdict with no entry/stop/targets is analysis even with notes.
+    empty_analysis = {"asset": None, "condition": None, "summary": None}
+    assert llm_parser._classify_llm_output('{"message_kind":"ANALYSIS"}') == ("analysis", empty_analysis)
+    assert llm_parser._classify_llm_output(
+        '{"message_kind":"ANALYSIS","notes":"other content"}') == ("analysis", empty_analysis)
     for raw in ('{"message_kind":"SHOWCASE"}', '{"message_kind":"TEST"}', '{}',
-                '{"message_kind":"ANALYSIS","notes":"other content"}', '{"error":"no signal"}'):
+                '{"error":"no signal"}'):
         assert llm_parser._classify_llm_output(raw) == ("content", None)
 
     fake_route = SimpleNamespace(

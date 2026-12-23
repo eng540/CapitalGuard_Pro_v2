@@ -85,9 +85,25 @@ async def test_closed_historical_source_card_and_gate(db_session, monkeypatch, c
     elif case != "wrong_side":
         assert "46789.4835" in card and "حقول ناقصة: سعر الوقف" not in card
     if case == "bad_total":
-        assert "مجموع الحصص المكتوبة 90%" in card and provider.calls == 0
+        # Shares summing to 90% are not carried as observed: the price path
+        # still runs (softened barriers), official money is blocked with the
+        # equal split only as a separate scenario outside the denominator,
+        # and the correction line names the unbound shares.
+        assert provider.calls > 0 and item["replay_status"] == "COMPLETED", item
+        assert "تعذّر ربط كل حصة مكتوبة بالهدف المقابل لها في القراءة" in card
+        assert "لا نتيجة: توزيع الإغلاق غير مذكور في المصدر" in card
+        assert "سيناريو منفصل بتوزيع متساوٍ افتراضي" in card
+        assert item["measurement"]["result_contract"]["denominator"] == 0
     elif case == "mismatched_share":
-        assert "تعذّر ربط كل حصة" in card and provider.calls == 0
+        # Local interpreters abolished (2026-12-22 19:52): no local re-reading
+        # rebinds the shares; the deterministic binding gate flags the swap,
+        # so the price path runs and the shares as read are shown, but
+        # official money is blocked outside the denominator until a
+        # documented human correction.
+        assert provider.calls > 0 and item["replay_status"] == "COMPLETED", item
+        assert all(x in card for x in ("50.0%", "30.0%", "20.0%"))
+        contract = item["measurement"]["result_contract"]
+        assert contract["denominator"] == 0 and contract["value"] is None, contract
     elif case == "wrong_side":
         assert "وقف الخسارة يجب أن يكون أعلى من الدخول في توصية بيع" in card and provider.calls == 0
     elif case != "missing_stop":
@@ -109,10 +125,12 @@ async def test_closed_historical_source_card_and_gate(db_session, monkeypatch, c
     assert "وقف الخسارة Stop Loss:" in card
     assert "الدخول Entry:" in card
     assert "افتراضي، غير مذكور" not in card
-    if case in {"missing_stop", "bad_total", "mismatched_share", "wrong_side"}:
+    if case in {"missing_stop", "wrong_side"}:
         assert card.count("لا محاكاة بعد:") == 1
-        assert card.count("مجموع الحصص المكتوبة") == (1 if case == "bad_total" else 0)
         assert "القيم قُرئت آلياً" not in card
+    if case in {"bad_total", "mismatched_share"}:
+        assert "لا محاكاة بعد:" not in card
+        assert card.count("مجموع الحصص المكتوبة") == 0
 
 
 @pytest.mark.asyncio

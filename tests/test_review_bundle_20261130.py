@@ -50,8 +50,19 @@ def test_batch_summary_label_rename_leverage_and_duplicate_line():
               "_possible_duplicate_of": "R-000003"}]
     text = pa.build_batch_summary(summary, extracted_items=items).text
     assert "مكتملة الاستخراج: 1" in text
-    assert "رافعة 10x" in text and "R-000003" in text
-    plain = pa.build_batch_summary(summary, extracted_items=[{**items[0], "leverage": None, "_possible_duplicate_of": None}]).text
+    # Stage 6: the summary is a count header; leverage and the duplicate
+    # line live on the per-item card that follows it.
+    assert "بطاقة لكل توصية تلي هذا الملخص" in text and "R-000003" not in text
+    card = pa.build_single_result_card(
+        {**items[0], "market": "FUTURES", "targets": [{"price": "2900", "close_percent": 100}]},
+        temporal_route="HISTORICAL_CANDIDATE",
+        possible_duplicate_of=items[0]["_possible_duplicate_of"]).text
+    plain_card = card.translate(dict.fromkeys(map(ord, "\u2066\u2069")))
+    assert "الرافعة Leverage: <code>10x</code>" in plain_card and "R-000003" in plain_card
+    plain = pa.build_single_result_card(
+        {**items[0], "market": "FUTURES", "leverage": None,
+         "targets": [{"price": "2900", "close_percent": 100}]},
+        temporal_route="HISTORICAL_CANDIDATE").text
     assert "رافعة" not in plain and "مكررة" not in plain
 
 

@@ -230,6 +230,31 @@ async def test_public_refresh_closed_before_entry_no_market_result(monkeypatch):
 
 # --- v4 blocker 5: producer reason reaches the card through the consumer ---
 
+def _seed_ai_reading(db_session, batch_receipt_revision, text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures"):
+    """Attach the AI reading that is the record (local interpreters abolished
+    2026-12-22 19:52): without it the projection is INCOMPLETE and the item
+    correctly stays REVIEW_REQUIRED before any replay."""
+    from capitalguard.application.services.historical_ai_routing_record import raw_text_sha256
+    from capitalguard.application.services.historical_semantic_materialization_service import (
+        HistoricalSemanticMaterializationService)
+    _batch, receipt, revision = batch_receipt_revision
+    reading = {"side": "LONG", "asset": "BTCUSDT", "entry": "100", "stop_loss": "90",
+               "market": "FUTURES",
+               "targets": [{"price": "110", "pct_observed": True, "close_percent": 100.0}]}
+    record = {"mode": "AI_FIRST", "outcome": "AI_PARSED", "final_reading": reading,
+              "raw_text_sha256": raw_text_sha256(text),
+              "contract": {"fields": {k: {"status": "EXTRACTED", "value": reading.get(k)}
+                                      for k in ("side", "asset", "entry", "stop_loss")},
+                           "missing": [], "conflicting": []},
+              "gate": {"applied": False, "unverified": []}}
+    receipt.metadata_json = {**(receipt.metadata_json or {}),
+                             "ai_routing": record, "decision_reading": reading}
+    db_session.flush()
+    projection = HistoricalSemanticMaterializationService().materialize_revision(
+        db_session, revision_id=revision.id, default_market="FUTURES")
+    assert projection["status"] == "SUCCESS", projection
+
+
 @pytest.mark.parametrize("candles,code,arabic", [
     # A candle after replay_end: producer sets CANDLE_AFTER_REPLAY_END.
     ("after_end", "CANDLE_AFTER_REPLAY_END", "بعد نهاية فترة المحاكاة"),
@@ -256,8 +281,9 @@ def test_replay_validation_reason_reaches_card_via_forwarding_consumer(
     from tests.test_historical_forwarding_auto_progression import (
         FakeProvider, SOURCE_TIME, _auto_batch, _candles)
 
-    batch, *_ = _auto_batch(
+    batch, receipt, revision, _ = _auto_batch(
         db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures")
+    _seed_ai_reading(db_session, (batch, receipt, revision))
     if candles == "after_end":
         bad = _candles() + [MarketCandle(
             asset="BTCUSDT", market="Futures",
@@ -298,8 +324,9 @@ def test_zero_volume_candle_is_not_invalid_ohlcv(db_session):
     from tests.test_historical_forwarding_auto_progression import (
         FakeProvider, SOURCE_TIME, _auto_batch)
 
-    batch, *_ = _auto_batch(
+    batch, receipt, revision, _ = _auto_batch(
         db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures")
+    _seed_ai_reading(db_session, (batch, receipt, revision))
     candles = [MarketCandle(
         asset="BTCUSDT", market="Futures",
         open_time=SOURCE_TIME + timedelta(minutes=5 * i),
@@ -311,7 +338,7 @@ def test_zero_volume_candle_is_not_invalid_ohlcv(db_session):
         provider=FakeProvider(candles))
     item = result["items"][0]
     assert item.get("failure_reason") != "INVALID_OHLCV_VALUES"
-    assert item["status"] != "REPLAY_FAILED"
+    assert item["status"] == "REPLAYED"
 
 
 def test_known_failure_reason_closed_set_only():

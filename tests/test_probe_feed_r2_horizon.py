@@ -29,7 +29,7 @@ async def test_H1b_replay_after_rebuild_in_gap_is_evaluated(registry):
         assert await e.svc.build_triggers_index()
         sym, mkt = KEY.split(":")
         await e.svc.price_queue.put({"control": "resync_start", "symbol": sym, "gap_started_mono": gap})
-        for p in ["99.5", "111"]:
+        for p in ["101", "99.5", "111"]:  # reference above entry, touch, TP1 (activation contract)
             await e.svc.price_queue.put({"symbol": sym, "market": mkt, "low": p, "high": p, "close": p, "replay": True, "venue_ts": int(time.time()*1000)})
         await e.svc.price_queue.put({"control": "resync_done", "symbol": sym})
         await asyncio.wait_for(e.svc.price_queue.join(), 5)

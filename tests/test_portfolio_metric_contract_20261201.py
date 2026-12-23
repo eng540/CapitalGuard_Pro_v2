@@ -44,10 +44,15 @@ def test_summary_query_is_personal_closed_activated_not_channel_recommendations(
     from capitalguard.infrastructure.db.performance_repository import PerformanceRepository
     seen=[]
     class Result:
-        def first(self):return None
+        def __init__(self,first=None):self._first=first
+        def first(self):return self._first
         def scalar_one(self):return 0  # PR A: the summary also counts result-less rows excluded from denominators
     class Session:
-        def execute(self,stmt):seen.append(str(stmt.compile(compile_kwargs={'literal_binds':True})));return Result()
+        def execute(self,stmt):
+            seen.append(str(stmt.compile(compile_kwargs={'literal_binds':True})))
+            # main aggregate row is empty; the incomplete-exits count/sum query
+            # (third) returns its (count, sum) row even when nothing matches.
+            return Result((0,None) if len(seen)==3 else None)
     out=PerformanceRepository(Session()).get_activated_portfolio_summary(42)
     q=seen[0]
     assert 'user_trades.user_id = 42' in q

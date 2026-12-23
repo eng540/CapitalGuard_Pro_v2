@@ -57,7 +57,9 @@ OWNERS = {
     "replay_watch_candles": ({}, {}),
     "replay_watch_item_async": ({}, {}),
     # presentation: one single-result card builder, called only by the historical handler
-    "build_single_result_card": ({ADAPTER: 1}, {H: 2}),
+    # (4 call sites in that one file since stages 6-7/phase-10: single card,
+    # batch item cards and the summary-linked card; still one owner, one caller file)
+    "build_single_result_card": ({ADAPTER: 1}, {H: 4}),
     # PR3+M4: the WATCH replay notice card is deleted (the result card is shown once, by build_single_result_card)
     "render_watch_replay_card": ({}, {}),
     # forward draft card: ONE display; the reader-built entry points were dead since historical-first and are deleted (no definition, no caller)

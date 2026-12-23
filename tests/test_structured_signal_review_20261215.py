@@ -191,8 +191,18 @@ async def test_older_successful_projection_cannot_bypass_g5_condition_guard(db_s
     model = deepcopy(REPLY)
     model['data'].update(targets=[{'price':'8.9'}], entry_kind='LIMIT')
     _, record = await read(text, model)
-    batch, receipt, _, old_projection = _auto_batch(db_session, raw_text=text)
-    assert old_projection['status'] == 'SUCCESS'  # generated before the AI record was attached, as an older draft can be
+    # An older draft projection that was SUCCESS under a complete reading
+    # (stop_close carried); the deficient record attached afterwards must
+    # not ride on it past the G5 condition guard.
+    complete = deepcopy(model)
+    complete['data']['stop_close'] = '1h'
+    _, complete_record = await read(text, complete)
+    batch, receipt, revision, _ = _auto_batch(db_session, raw_text=text)
+    receipt.metadata_json = {**receipt.metadata_json, 'ai_routing': complete_record}
+    db_session.flush()
+    old_projection = HistoricalSemanticMaterializationService().materialize_revision(
+        db_session, revision_id=revision.id)
+    assert old_projection['status'] == 'SUCCESS', old_projection
     receipt.metadata_json = {**receipt.metadata_json, 'ai_routing':record}
     db_session.flush()
     provider = FakeProvider()

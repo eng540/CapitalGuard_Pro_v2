@@ -2411,7 +2411,12 @@ class AlertService:
                 # reaches the entry; containment still activates.
                 _e = Decimal(str(entry))
                 entry_hit = low <= _e <= high
-            invalidates = "INVALIDATED" not in done and (not entry_hit or historical) and touches(stop, "SL")
+            # A stop touched before any activation ends the plan, even when the
+            # same tick range also reaches the entry: the order inside one
+            # range is unproven, and activating would lose the stop touch
+            # for good (the next tick may already be back above it).
+            invalidates = ("INVALIDATED" not in done and "ACTIVATED" not in done
+                           and touches(stop, "SL"))
             if historical and entry_hit and (invalidates or next(targets(), None) is not None):
                 yield "AMBIGUOUS", None, None, False
                 return

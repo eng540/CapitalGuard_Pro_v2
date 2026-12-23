@@ -10,8 +10,8 @@ Status: DONE (implemented + test), TODO (decided, implementation open, strict xf
 <!-- REGISTER:BEGIN (machine-read: id | status | test) -->
 | id | status | test |
 |---|---|---|
-| D01 | DONE | tests/test_equal_split_default_20261204.py::test_four_targets_25_each |
-| D02 | DONE | tests/test_equal_split_default_20261204.py::test_stated_33_each_stays_unconfirmed |
+| D01 | DONE | tests/test_plan_stage1_data_contract_20261222.py::test_absent_shares_equal_scenario_separate_outside_denominator |
+| D02 | DONE | tests/test_equal_split_default_20261204.py::test_stated_shares_untouched |
 | D03 | DONE | tests/test_cmp_entry_pending_20261204.py::test_numbered_entry_is_a_pending_order_at_that_price |
 | D04 | DONE | tests/test_decisions_register_20261204.py::test_d04_unnumbered_cmp_is_an_immediate_entry_at_post_time_price |
 | D05 | DONE | tests/test_decisions_register_20261204.py::test_d05_no_market_entry_comparison_line |
@@ -20,10 +20,10 @@ Status: DONE (implemented + test), TODO (decided, implementation open, strict xf
 | D08 | DONE | tests/test_decisions_register_20261204.py::test_d08_local_rules_reader_path_is_removed |
 | D09 | DONE | tests/test_receipt_retry_cycle_20261204.py |
 | D10 | DONE | tests/test_provider_router.py |
-| D11 | DONE | tests/test_share_validation_20261204.py::test_shares_sum_not_one_refused |
+| D11 | DONE | tests/test_share_validation_20261204.py::test_shares_over_100_refused |
 | D12 | DONE | tests/test_golden_external_20261204.py |
-| D13 | DONE | tests/test_closed_btc_shares_20261204.py::test_printed_shares_reach_the_projection |
-| D14 | DONE | tests/test_multi_entry_icp_20261204.py::test_unweighted_second_leg_still_blocks_with_a_specific_reason |
+| D13 | DONE | tests/test_closed_btc_shares_20261204.py::test_printed_shares_absent_from_ai_never_reach_the_projection |
+| D14 | DONE | tests/test_multi_entry_icp_20261204.py::test_unweighted_second_leg_path_runs_return_unresolved |
 | D15 | DONE | tests/test_stop_close_ai_first_20261204.py::test_ai_first_reading_carries_a_verified_stop_close_to_the_projection |
 | D16 | DONE | tests/test_decisions_register_20261204.py::test_d16_stop_on_a_frame_means_candle_close_on_that_frame |
 | D17 | DONE | tests/test_analyst_upgrade_flow_20261204.py |
@@ -43,7 +43,8 @@ Status: DONE (implemented + test), TODO (decided, implementation open, strict xf
 ## Decisions
 
 - D01 (59212842) Source states NO closing shares at all: equal split by number of targets (4 = 25%, 5 = 20%), single target 100%,
-  labelled assumed. Only when none are stated.
+  labelled assumed. Only when none are stated. SUPERSEDED 2026-12-22 (eight decisions): the equal split is a separate labelled
+  scenario outside the official result and denominator; official shares stay unknown (null) and official money is blocked.
 - D02 (59212842) Shares that are stated but do not sum to 100 (e.g. 33% x3) stay unconfirmed; never forced.
 - D03 (earlier + 59212842) A price written next to CMP ("Entry CMP 1842") is a pending order at that number, touch only.
 - D04 (59463850) CMP / "current price" / at-market with NO number is an immediate entry: the entry price is the price of the
@@ -55,10 +56,15 @@ Status: DONE (implemented + test), TODO (decided, implementation open, strict xf
 - D08 The local rules parser decides nothing; the AI reading is the single record. 2026-12-05: the frozen reader, the local-first path and the local-authority switch are deleted (owner: one reading path, delete legacy); the guard pins their absence.
 - D09 (59067864) AI reading failure never silent: retry sweeper cycles (120s .. 4h) then one explicit final notice.
 - D10 (59067864) No single model dependency: multi-model router tries every configured model in a cycle with retries.
-- D11 Closing shares that do not sum to 100 never produce a blended PnL (refused and flagged).
+- D11 Closing shares that do not sum to 100 never produce a blended PnL (refused and flagged). SUPERSEDED in part
+  2026-12-22 (stages 1-10): stated shares under 100% are a declared remainder and the path runs with the remainder
+  named; over-100/conflicting shares still block official money.
 - D12 Golden external cases (MITO, 2Z, LSK, BTC shorts) match through the one measure() engine.
 - D13 (59409985 live) Printed shares travel with the reading into the replay; a quote on the title line is not an unread number.
+  SUPERSEDED in part 2026-12-22 19:52: shares the AI reading did not carry are never filled locally; they stay null and flagged.
 - D14 A plan with more than one entry leg is never simulated on its first leg alone; the card names the reason.
+  SUPERSEDED in part 2026-12-22 (stages 1-10): an unweighted second leg runs the price path with the return
+  unresolved and official money blocked, never simulated on the first leg alone as a complete result.
 - D15 A close-conditioned stop ("daily close below", "H4 close above") exits at the actual candle close, never on a touch.
 - D16 (answer to the owner's "already decided" 59468579) A stop stated "on a frame" (e.g. "stop on daily timeframe") means a
   candle close beyond the stop on that frame. Labelled on the card. STATUS TODO.

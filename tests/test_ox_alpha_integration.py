@@ -66,8 +66,9 @@ async def test_ox_alpha_text_uses_openrouter_contract_and_preserves_normalizatio
     assert str(result["entry"]) == "70000"
     assert str(result["stop_loss"]) == "69000"
     assert [str(target["price"]) for target in result["targets"]] == ["71000", "72000"]
-    # D28(c): unstated percentages stay unstated (no forced last-target-100)
-    assert all(target["close_percent"] == 0.0 for target in result["targets"])
+    # D28(c) + stage-1 contract: unstated percentages stay unstated as null,
+    # never zero (no forced last-target-100, unknown is not 0)
+    assert all(target["close_percent"] is None for target in result["targets"])
 
     assert len(calls) == 1
     url, headers, payload = calls[0]

@@ -13,6 +13,7 @@ Incomplete/conflicting shares or entry weights are money issues only; an
 entry level absent from the reading blocks the path, because simulating the
 remaining scalar entry would misrepresent the plan.
 """
+import logging
 import re
 from decimal import Decimal, InvalidOperation
 
@@ -22,6 +23,9 @@ from capitalguard.application.services.stop_close_evidence import (
 from capitalguard.domain.data_contract import (
     ShareSource, TargetLevel, EntryLevel, classify_entry_weights, classify_shares,
 )
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
+
+log = logging.getLogger(__name__)
 
 _NUMBER = r"(?:\d{1,12}(?:\.\d{1,18})?)"
 _PRICE = rf"(?:{_NUMBER}|[0-9]{{1,3}}(?:,[0-9]{{3}}){{1,3}}(?:\.[0-9]{{1,18}})?)(?:(?-i:[kKMB]))?"
@@ -142,8 +146,8 @@ def _target_share_evidence(text: str, reading: dict) -> dict:
                         _decimals = len(raw_pct.split(".")[1]) if "." in raw_pct else 0
                         if _entry > 0 and abs(Decimal(raw_pct) - _move) <= max(Decimal("0.05"), Decimal(1).scaleb(-_decimals) / 2):
                             raw_pct = None
-                    except Exception:
-                        pass
+                    except Exception as _exc:
+                        _log_swallowed(log, "historical_structured_review:move_pct_parse", _exc, level=logging.DEBUG)
                 rows.append((int(marker), _price_value(raw_price),
                              Decimal(raw_pct) if raw_pct else None, clause))
             else:

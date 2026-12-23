@@ -55,7 +55,15 @@ def test_batch_summary_sample_side_and_reason_not_raw():
                           "stop_loss": "3600", "targets": [{"price": "3400"}]}],
         contract=contract,
     )
-    assert "بيع SHORT" in view.text
+    # Stage 6: no sample row in the summary; the direction is named
+    # bilingually on the per-item card that follows the count header.
+    assert "بطاقة لكل توصية تلي هذا الملخص" in view.text and "ETHUSDT" not in view.text
+    card = build_single_result_card(
+        {"asset": "ETHUSDT", "side": "SHORT", "market": "FUTURES", "entry": "3500",
+         "stop_loss": "3600", "targets": [{"price": "3400", "close_percent": 100}]},
+        temporal_route="HISTORICAL_CANDIDATE").text
+    plain = card.translate(dict.fromkeys(map(ord, "\u2066\u2069")))
+    assert "بيع SHORT · العقود الآجلة Futures" in plain
     assert "المخاطرة غير قابلة للحساب" in view.text
     assert "سبب غير متاح" in view.text
     for raw in ("RISK_UNCALCULABLE", "FUTURE_CODE_X", "FUTURE_R_CODE"):

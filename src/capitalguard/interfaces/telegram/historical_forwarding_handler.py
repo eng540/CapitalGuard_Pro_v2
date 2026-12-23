@@ -973,7 +973,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                 target_text += f"\nدراسات أهداف إضافية في السجل: {len(target_reports) - 3}."
             claim_text = _historical_claim_study_display(auto_by_receipt.values())
             if target_reports and len(target_reports) == preview.total_records:
-                return target_text + _intake_trace_suffix(getattr(preview, "trace_ref", None)), None
+                return target_text + _intake_trace_suffix(getattr(preview, "trace_ref", None)), None, []
             # The user-facing historical result is informational and direct. Core
             # progression already runs in the background; owner commands must not
             # leak into this card or block the user's result.

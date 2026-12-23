@@ -59,9 +59,22 @@ def test_planned_fallback_is_visible_on_timeline_targets_and_warning():
 
 
 def test_open_fully_realized_is_stated_without_inventing_a_close():
+    # A stated 0% share is conflicting under the stage-1 contract (share
+    # <= 0): the path runs, official money is blocked, and the card still
+    # says open -- never an invented close.
     m = measure(Levels("LONG", D(100), D(90), (D(110), D(120), D(130)), (D("0.5"), D("0.5"), D("0"))),
                 [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("TP2", 6, "120")])
+    assert m["shares_axis"]["status"] == "CONFLICTING" and m["pnl_pct"] is None
     text = measurement_card(m)
+    assert "ما زالت مفتوحة عند نهاية النافذة" in text and "أُغلقت" not in text
+    # Renderer branch: an OPEN lifecycle whose realized shares are complete
+    # states completion without claiming a close.
+    done = measure(Levels("LONG", D(100), D(90), (D(110), D(120)), (D("0.5"), D("0.5"))),
+                   [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("TP2", 6, "120")])
+    assert done["result_contract"]["complete"] is True
+    open_done = {**done, "status": "OPEN",
+                 "result_contract": {**done["result_contract"], "lifecycle": "OPEN"}}
+    text = measurement_card(open_done)
     assert "اكتمل تحقق كامل الحصص في المحاكاة" in text and "أُغلقت" not in text.split("اكتمل")[0].split("القياس:")[-1]
 
 

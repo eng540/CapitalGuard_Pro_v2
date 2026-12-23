@@ -55,10 +55,19 @@ def test_build_batch_summary_shows_historical_replay_outcome():
     assert "الإغلاق المالي" in view.text and "اكتملت المعالجة والمحاكاة التاريخية" in view.text
 
 
-def test_build_batch_summary_shows_extracted_values_without_internal_metadata():
-    view=build_batch_summary({"total_records":1,"processed_records":1,"complete_records":1},extracted_items=[{"asset":"ETHUSDT","side":"SHORT","entry":"3500","stop_loss":"3600","targets":[{"price":"3400"}],"batch_id":99,"replay_gate":"HOLD"}])
-    assert "ETHUSDT" in view.text and "SHORT" in view.text and "3500" in view.text and "TP1" in view.text and "3400" in view.text
+def test_build_batch_summary_is_count_header_and_item_card_shows_values():
+    # Stage 6: the batch summary is a count header, never a sample that hides
+    # items; a card for every recommendation follows it in arrival order.
+    item={"asset":"ETHUSDT","side":"SHORT","market":"FUTURES","entry":"3500","stop_loss":"3600","targets":[{"price":"3400","close_percent":100}],"batch_id":99,"replay_gate":"HOLD"}
+    view=build_batch_summary({"total_records":1,"processed_records":1,"complete_records":1},extracted_items=[item])
+    assert "بطاقة لكل توصية تلي هذا الملخص" in view.text
+    assert "ETHUSDT" not in view.text and "3500" not in view.text
     assert "batch_id" not in view.text and "replay_gate" not in view.text
+    card=build_single_result_card(item,temporal_route="HISTORICAL_CANDIDATE").text
+    plain=card.translate(dict.fromkeys(map(ord,"\u2066\u2069")))
+    assert "ETHUSDT" in plain and "بيع SHORT" in plain and "3500" in plain
+    assert "الهدف 1 TP1" in plain and "3400" in plain
+    assert "batch_id" not in plain and "replay_gate" not in plain
 
 
 def test_build_card_formats_source_timestamp_for_telegram():
