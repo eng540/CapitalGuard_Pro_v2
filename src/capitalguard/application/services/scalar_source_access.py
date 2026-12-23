@@ -33,7 +33,8 @@ def resolve_scalar_source(session, *, delivery_id: int | None = None, rec_id: in
              .outerjoin(delivery, and_(delivery.recommendation_id == post.recommendation_id,
                                        delivery.telegram_channel_id == post.telegram_channel_id,
                                        delivery.telegram_message_id == post.telegram_message_id,
-                                       delivery.operation == "CREATE", delivery.status == "SENT"))
+                                       delivery.operation.in_(("CREATE", "REPLACE")),
+                                       delivery.status == "SENT"))
              .where(post.telegram_channel_id < 0, post.telegram_message_id > 0,
                     Recommendation.is_shadow.is_(False), scalar_recommendation_projection(),
                     (Recommendation.native_acceptance_revision.is_(None)
@@ -47,9 +48,32 @@ def resolve_scalar_source(session, *, delivery_id: int | None = None, rec_id: in
     if message_id is not None:
         query = query.where(post.telegram_message_id == message_id)
     matches = session.execute(query.limit(2)).all()
-    # Legacy rec-only tokens remain valid when exactly one published post is
-    # attributable. They must not guess an origin for a cross-post.
-    return ScalarPublicationSource(*matches[0]) if len(matches) == 1 else None
+    if len(matches) == 1:
+        return ScalarPublicationSource(*matches[0])
+    if matches or (delivery_id is None and message_id is None):
+        # Legacy rec-only tokens remain valid when exactly one published
+        # post is attributable. They must not guess an origin for a cross-post.
+        return None
+    # Superseded link: the named delivery/message was the SENT card for
+    # one recommendation/channel and a replacement card now stands there.
+    # Resolve that channel's current post (same channel scope, membership
+    # still checked by the caller); never another channel's post.
+    named_query = (select(delivery.recommendation_id, delivery.telegram_channel_id)
+                   .where(delivery.operation.in_(("CREATE", "REPLACE")),
+                          delivery.status == "SENT", delivery.telegram_channel_id < 0))
+    if delivery_id is not None:
+        named_query = named_query.where(delivery.id == delivery_id)
+    if message_id is not None:
+        named_query = named_query.where(delivery.telegram_message_id == message_id)
+    if rec_id is not None:
+        named_query = named_query.where(delivery.recommendation_id == rec_id)
+    if channel_id is not None:
+        named_query = named_query.where(delivery.telegram_channel_id == channel_id)
+    named = session.execute(named_query.limit(2)).all()
+    if len(named) != 1 or (rec_id is not None and named[0][0] != rec_id) or (
+            channel_id is not None and named[0][1] != channel_id):
+        return None
+    return resolve_scalar_source(session, rec_id=named[0][0], channel_id=named[0][1])
 
 
 async def authorize_scalar_source(session, bot, *, actor_telegram_id: int,

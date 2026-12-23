@@ -206,8 +206,16 @@ async def test_retry_after_literal_and_confirmed_rejection_retries(scene):
     assert first["bucket"] == "retry" and row.status == "RETRY"
     delay = (row.next_attempt_at.replace(tzinfo=timezone.utc) - before).total_seconds()
     assert 36 <= delay <= 38  # literal, not backoff
+    # No path contacts Telegram before the Retry-After due time.
+    early = await scene.outbox._deliver_one(row.id, _entity(scene))
+    assert early["bucket"] == "skipped"
+    assert scene.notifier.post_notification_reply.await_count == 1
+    row.next_attempt_at = datetime.now(timezone.utc)  # due time reached
+    scene.db.commit()
     second = await scene.outbox._deliver_one(row.id, _entity(scene))
     assert second["bucket"] == "retry"  # confirmed not sent: safe to retry
+    row.next_attempt_at = datetime.now(timezone.utc)
+    scene.db.commit()
     third = await scene.outbox._deliver_one(row.id, _entity(scene))
     assert third["bucket"] == "success" and row.status == "SENT"
 
@@ -239,6 +247,8 @@ async def test_exhaustion_alarms_recipient_and_owner(scene):
     scene.db.commit()
     scene.notifier.send_private_text = AsyncMock(side_effect=TelegramSendRejected("Forbidden"))
     for _ in range(pub.ATTEMPT_LIMITS["FOLLOWER_NOTICE"]):
+        row.next_attempt_at = datetime.now(timezone.utc)  # spacing elapsed
+        scene.db.commit()
         result = await scene.outbox._deliver_one(row.id, _entity(scene))
     assert result["bucket"] == "failed" and row.status == "FAILED"
     alarms = [a for a in _rows(scene, "DELIVERY_ALERT")]
@@ -462,6 +472,8 @@ async def test_private_durable_receipt_and_failure_retry(scene):
     assert (await scene.outbox._deliver_one(row.id, None))["bucket"] == "retry"
     receipts = read_personal_alert_receipts(scene.db, scene.analyst)
     assert receipts["items"][0]["delivery_state"] == "RETRY"
+    row.next_attempt_at = datetime.now(timezone.utc)
+    scene.db.commit()
     assert (await scene.outbox._deliver_one(row.id, None))["bucket"] == "success"
     receipts = read_personal_alert_receipts(scene.db, scene.analyst)
     assert receipts["items"][0]["delivery_state"] == "SENT"

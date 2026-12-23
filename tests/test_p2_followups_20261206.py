@@ -93,7 +93,10 @@ def test_processing_lease_boundary_recovers_only_rows_untouched_over_600_seconds
     _bind(monkeypatch, db_session)
 
     assert svc.recover_stale_processing() == 1, "only the row untouched longer than the 600s lease is recovered"
-    assert _status(db_session, stale).status == St.RETRY.value
+    # A claimed CREATE with no acceptance record may already stand in the
+    # channel: recovery seals it unconfirmed instead of re-publishing.
+    assert _status(db_session, stale).status == St.FAILED.value
+    assert _status(db_session, stale).last_error == "CREATE_SEND_UNCONFIRMED"
     assert _status(db_session, fresh).status == St.PROCESSING.value, "a row inside the lease still belongs to its worker"
 
 

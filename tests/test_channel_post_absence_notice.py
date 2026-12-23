@@ -74,7 +74,7 @@ async def test_only_exact_telegram_rejection_produces_a_single_coded_private_not
     entity = outbox.repo._to_entity(rec)
     assert (await outbox._deliver_one(notice.id, entity))["bucket"] == "failed"
     assert notice.last_error == ABSENCE_SEND_UNCONFIRMED
-    assert (await outbox._deliver_one(notice.id, entity, allow_failed_retry=True))["bucket"] == "skipped"
+    assert (await outbox._deliver_one(notice.id, entity, allow_failed_retry=True))["bucket"] == "failed"  # unconfirmed: never re-sent
     notifier.bot.send_message.assert_awaited_once()
     assert notifier.bot.send_message.await_args.kwargs["chat_id"] == AUTHOR
 

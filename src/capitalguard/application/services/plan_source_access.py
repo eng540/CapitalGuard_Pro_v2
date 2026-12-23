@@ -36,8 +36,37 @@ def carries_plan(row) -> bool:
     return getattr(row, 'native_order_kind', None) == 'PLAN' or type(terms) in (dict, list, str, int, float, bool)
 
 
+def _live_plan_query():
+    delivery = PublicationDelivery
+    same_post = and_(PublishedMessage.recommendation_id == delivery.recommendation_id,
+                     PublishedMessage.telegram_channel_id == delivery.telegram_channel_id,
+                     PublishedMessage.telegram_message_id == delivery.telegram_message_id)
+    return (select(delivery.id, delivery.recommendation_id, delivery.telegram_channel_id, delivery.telegram_message_id,
+                   Recommendation.native_order_kind, Recommendation.native_acceptance_revision, Recommendation.entry_plan_terms)
+            .join(Recommendation, Recommendation.id == delivery.recommendation_id)
+            .join(PublishedMessage, same_post)
+            .where(delivery.operation.in_(('CREATE', 'REPLACE')), delivery.status == 'SENT',
+                   delivery.telegram_channel_id < 0,
+                   delivery.telegram_message_id > 0, Recommendation.is_shadow.is_(False),
+                   Recommendation.native_order_kind == 'PLAN'))
+
+
+def _plan_source_from_row(row):
+    if row is None:
+        return None
+    did, rid, cid, mid, kind, revision, terms = row
+    return PlanPublicationSource(did, rid, cid, mid) if reviewed_plan_terms(kind, revision, terms) else None
+
+
 def resolve_plan_source(session, delivery_id: int | None = None, *, message_scope: tuple[int, int, int] | None = None):
-    """Find precisely one live published CREATE for the designated source (read only)."""
+    """Find precisely one live published card (CREATE or its REPLACE
+    successor) for the designated source (read only).
+
+    A replacement card is the same logical publication in the same
+    channel: links naming the superseded CREATE (or its message) resolve
+    to the card now standing, so follow/record/update keep working after
+    replacement. Membership is still checked by the caller against this
+    exact channel; nothing here widens who may read."""
     if message_scope is None and (type(delivery_id) is not int or delivery_id <= 0):
         return None
     if message_scope is not None:
@@ -45,16 +74,7 @@ def resolve_plan_source(session, delivery_id: int | None = None, *, message_scop
         if any(type(x) is not int for x in message_scope) or rec_id <= 0 or channel_id >= 0 or message_id <= 0:
             return None
     delivery = PublicationDelivery
-    same_post = and_(PublishedMessage.recommendation_id == delivery.recommendation_id,
-                     PublishedMessage.telegram_channel_id == delivery.telegram_channel_id,
-                     PublishedMessage.telegram_message_id == delivery.telegram_message_id)
-    query = (select(delivery.id, delivery.recommendation_id, delivery.telegram_channel_id, delivery.telegram_message_id,
-                    Recommendation.native_order_kind, Recommendation.native_acceptance_revision, Recommendation.entry_plan_terms)
-             .join(Recommendation, Recommendation.id == delivery.recommendation_id)
-             .join(PublishedMessage, same_post)
-             .where(delivery.operation == 'CREATE', delivery.status == 'SENT', delivery.telegram_channel_id < 0,
-                    delivery.telegram_message_id > 0, Recommendation.is_shadow.is_(False),
-                    Recommendation.native_order_kind == 'PLAN'))
+    query = _live_plan_query()
     if delivery_id is not None:
         query = query.where(delivery.id == delivery_id)
     if message_scope is not None:
@@ -62,13 +82,33 @@ def resolve_plan_source(session, delivery_id: int | None = None, *, message_scop
                             delivery.telegram_message_id == message_id)
     try:
         rows = session.execute(query.limit(2)).all()
+        if len(rows) == 1:
+            return _plan_source_from_row(rows[0])
+        if rows:
+            return None
+        # Superseded link: the named delivery/message was a SENT card for
+        # one recommendation/channel whose standing card has since moved
+        # (replacement). Resolve that channel's current card only.
+        named = select(delivery.recommendation_id, delivery.telegram_channel_id).where(
+            delivery.operation.in_(('CREATE', 'REPLACE')), delivery.status == 'SENT',
+            delivery.telegram_channel_id < 0)
+        if delivery_id is not None:
+            named = named.where(delivery.id == delivery_id)
+        if message_scope is not None:
+            named = named.where(delivery.recommendation_id == rec_id,
+                                delivery.telegram_channel_id == channel_id,
+                                delivery.telegram_message_id == message_id)
+        named_rows = session.execute(named.limit(2)).all()
+        if len(named_rows) != 1:
+            return None
+        current = session.execute(
+            _live_plan_query().where(
+                delivery.recommendation_id == named_rows[0][0],
+                delivery.telegram_channel_id == named_rows[0][1]).limit(2)).all()
     except SQLAlchemyError as exc:
         log_swallowed(log, 'plan_source_access:publication', exc, level=logging.DEBUG)
         return None
-    if len(rows) != 1:
-        return None
-    did, rid, cid, mid, kind, revision, terms = rows[0]
-    return PlanPublicationSource(did, rid, cid, mid) if reviewed_plan_terms(kind, revision, terms) else None
+    return _plan_source_from_row(current[0]) if len(current) == 1 else None
 
 
 async def authorize_plan_source(session, bot, *, actor_telegram_id: int, delivery_id: int | None = None,

@@ -133,7 +133,7 @@ async def test_private_send_is_once_even_with_ambiguous_ack_and_explicit_retry(s
     entity = outbox.repo._to_entity(rec)
     assert (await outbox._deliver_one(row.id, entity))["bucket"] == "failed"
     assert row.status == "FAILED" and row.last_error == pub.EDIT_SEND_UNCONFIRMED
-    assert (await outbox._deliver_one(row.id, entity, allow_failed_retry=True))["bucket"] == "skipped"
+    assert (await outbox._deliver_one(row.id, entity, allow_failed_retry=True))["bucket"] == "failed"  # unconfirmed: never re-sent
     assert notifier.bot.send_message.await_count == 1
     assert notifier.bot.send_message.await_args.kwargs["chat_id"] == AUTHOR
 

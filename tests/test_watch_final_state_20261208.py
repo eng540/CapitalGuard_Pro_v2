@@ -101,7 +101,9 @@ def life(monkeypatch, db_session):
     svc.alert_service.remove_single_trigger = AsyncMock()
 
     async def cd(session, obj, rebuild_alerts=True):
+        svc._stage_durable_notices(session)
         session.commit()
+        await svc._flush_follower_notices(session)
 
     svc._commit_and_dispatch = AsyncMock(side_effect=cd)
     svc._notify_trade_event = AsyncMock()

@@ -199,7 +199,7 @@ async def test_ordered_notification_claim_once_even_after_lost_ack_or_restart(re
         result = await env.outbox._deliver_one(did, env.outbox._load_delivery_entity(env.rec_id))
         assert result['bucket'] == ('success' if ack == 'sent' else 'failed')
     again = await env.outbox._deliver_one(did, env.outbox._load_delivery_entity(env.rec_id), allow_failed_retry=True)
-    assert again['bucket'] == 'skipped'
+    assert again['bucket'] == ('skipped' if ack == 'sent' else 'failed')  # unconfirmed never re-sent
     env.s.expire_all()
     row = env.s.get(PublicationDelivery, did)
     assert row.attempts == 1
