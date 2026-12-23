@@ -1229,6 +1229,16 @@ def _replay_existing_engines(session, *, batch, receipt, record, provider=None, 
     if classification.get("percent_target_ambiguous"):
         return _report_item(receipt.source_message_id, AuditItemState.NON_AUDITABLE,
                             "PERCENT_TARGET_AMBIGUOUS", **extra)
+    if kind != "PERCENT_TARGET" and record and _percent_candidate_from_text(receipt.raw_text) is not None:
+        # The reader answered but a percent plan carries no priced target,
+        # so its reading can never become a SUCCESS projection (MISSING
+        # targets) and classification stays REVIEW_REQUIRED. The explicit
+        # percent contract below is proven from the labelled source lines
+        # and the proved fill, not from the projection. With no reader
+        # record at all this branch is never reached: the post stays
+        # provider-unread in the split denominator.
+        kind = "PERCENT_TARGET"
+        extra["classification"] = kind
     if kind == "NO_STATED_STOP":
         return _report_item(receipt.source_message_id, AuditItemState.NON_AUDITABLE,
                             "NO_STATED_STOP_UNDEFINED_RISK", **extra)
@@ -1543,17 +1553,15 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                                      ai_read_sends=attempt_budget.get("sends", 0), provider_calls=_measured_provider_calls(attempt_budget))
                         continue
                     if state["block"]:
-                        # A disabled single-truth reader never supplies a
-                        # record; keep the source-only percent path it
-                        # previously reached, without calling it again.
-                        if state["disabled"] and _percent_candidate_from_text(raw_text) is not None:
-                            await settle(receipt_id, None, None, None,
-                                         ai_read_sends=attempt_budget.get("sends", 0), provider_calls=_measured_provider_calls(attempt_budget))
-                        else:
-                            detail = ("READ_SKIPPED_REQUEST_LIMIT" if state["block"] == "EXTRACTION_RATE_LIMITED"
-                                      else "READ_SKIPPED_UNAVAILABLE")
-                            await settle(receipt_id, (AuditItemState.NON_AUDITABLE, state["block"]), None, detail,
-                                         ai_read_sends=attempt_budget.get("sends", 0), provider_calls=_measured_provider_calls(attempt_budget))
+                        # AI alone reads (2026-12-22): with the reader
+                        # unavailable no post -- percent plan included --
+                        # is read locally; it stays provider-unread in
+                        # the split denominator (stage 7), never settled
+                        # as if its levels had been examined.
+                        detail = ("READ_SKIPPED_REQUEST_LIMIT" if state["block"] == "EXTRACTION_RATE_LIMITED"
+                                  else "READ_SKIPPED_UNAVAILABLE")
+                        await settle(receipt_id, (AuditItemState.NON_AUDITABLE, state["block"]), None, detail,
+                                     ai_read_sends=attempt_budget.get("sends", 0), provider_calls=_measured_provider_calls(attempt_budget))
                         continue
                     probe_held = False
                     probe_generation = _AUDIT_PROBE_GENERATION
@@ -1658,8 +1666,8 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                         if classify_message(raw_text).get("percent_target_ambiguous"):
                             row = AuditItemState.NON_AUDITABLE, "PERCENT_TARGET_AMBIGUOUS"
                             detail = None
-                        elif (not state["block"] or state["disabled"]) and _percent_candidate_from_text(raw_text) is not None:
-                            row = None  # explicit percent plan: proven in replay, not by the reader
+                        elif not state["block"] and _percent_candidate_from_text(raw_text) is not None:
+                            row = None  # reader answered; explicit percent plan proven in replay
                         elif state["block"]:
                             row = AuditItemState.NON_AUDITABLE, state["block"]
                         elif code in _UNUSABLE_READER_OUTPUT:

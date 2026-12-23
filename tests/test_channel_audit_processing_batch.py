@@ -1,7 +1,6 @@
 """Receipt 838 batch: bounded reader parallelism, honest 429 pause,
 follow-up bypass with claim veto intact, busy-before-scope routing."""
 import asyncio
-import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -52,20 +51,22 @@ async def test_reader_parallelism_is_bounded_at_three(isolated):
     with isolated() as session:
         key = audit.reserve_public_audit(session, actor_id=1, source=SOURCE).id
     posts = [PublicPostSnapshot(100 + i, AT + timedelta(minutes=i), PLAN + f"\nملاحظة {i}", False, False) for i in range(9)]
-    live = {"now": 0, "max": 0}
+    live = {"now": 0, "max": 0, "calls": 0}
 
     async def extractor(_text, _actor):
+        live["calls"] += 1
         live["now"] += 1
         live["max"] = max(live["max"], live["now"])
         await asyncio.sleep(0.05)
         live["now"] -= 1
         return _no_signal()
 
-    started = time.monotonic()
     await audit.execute_public_audit(key, sessions=isolated, read_source=_snapshot(posts), extractor=extractor)
-    elapsed = time.monotonic() - started
+    # Deterministic bound proof: every post read, concurrency above serial
+    # and never above three. (Wall-clock elapsed is load-dependent and
+    # proves nothing the concurrency counter does not.)
+    assert live["calls"] == 9
     assert 2 <= live["max"] <= 3
-    assert elapsed < 0.45  # serial would be >= 0.45s of reader sleep alone
     with isolated() as session:
         status = audit.public_audit_status(session, actor_id=1, audit_id=key)
     assert status["phase"] == "FINISHED"

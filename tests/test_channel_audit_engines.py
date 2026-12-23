@@ -394,15 +394,16 @@ async def test_explicit_percent_source_reaches_existing_replay_gate(isolated, mo
         if reader_mode != "answered":
             assert len(calls) == 1, "The known-disabled reader must not receive a second request"
             return RoutingDecision(PROVIDER_FAILURE, False, "UNPARSED", "fixture", {}, "SINGLE_TRUTH_READER_DISABLED"), None
-        # The reader ran and found no priced signal; the explicit percent
-        # plan is then proven from the source text, not by the reader. A
-        # reader that never ran (None) stays EXTRACTION_UNAVAILABLE.
+        # AI alone reads (2026-12-22): the reader carries the plan's
+        # structure (asset/side/entry/stop, no priced target); the explicit
+        # percent target is then proven against the proved fill in replay.
         async def declared_output(_text):
-            return {"status": "success", "data": {}}
+            return {"status": "success", "data": {"asset": "BTCUSDT", "side": "LONG",
+                    "market": "SPOT", "entry": 100, "stop_loss": 90, "targets": []}}
 
         decision, _unread = await read_verified_historical_text(
             NO_LOCAL, body, declared_output, deadline_seconds=5)
-        assert decision.outcome == "NON_SIGNAL"
+        assert decision.outcome == "AI_PARSED"
         decision, contract = gate_ai_decision(decision, body, NO_LOCAL)
         return decision, live_record(decision, body, NO_LOCAL, None, contract)
 
@@ -432,19 +433,29 @@ async def test_explicit_percent_source_reaches_existing_replay_gate(isolated, mo
         saved = audit.public_audit_status(session, actor_id=1, audit_id=key)
         by_id = {r["message_id"]: r for r in saved["items"]}
         assert calls == [first_plain if reader_mode == "disabled_on_previous_post" else text]
-        assert market_reads == ["BTCUSDT"], "The explicit source must reach the existing fill-proof gate"
-        assert [post_id for post_id, _ in ingestion_attempts] == [31]
-        assert "audit_detail" not in by_id["31"]
-        if reader_mode == "disabled_on_previous_post":
-            assert by_id["32"]["audit_detail"] == "READER_NOT_AVAILABLE"
         if reader_mode != "answered":
-            assert ingestion_attempts == [(31, None)]
-            assert by_id["31"]["reason"] == "CORE_REPLAY_UNAVAILABLE"
+            # Reader unavailable: AI alone reads, so the percent plan is
+            # provider-unread in the split denominator -- never read
+            # locally, never sent to the fill-proof gate, no signal/run.
+            assert market_reads == [] and ingestion_attempts == []
+            assert by_id["31"]["state"] == "NON_AUDITABLE"
+            assert by_id["31"]["reason"] == "EXTRACTION_UNAVAILABLE"
+            assert by_id["31"]["audit_detail"] == (
+                "READ_SKIPPED_UNAVAILABLE" if reader_mode == "disabled_on_previous_post"
+                else "READER_NOT_AVAILABLE")
+            if reader_mode == "disabled_on_previous_post":
+                assert by_id["32"]["audit_detail"] == "READER_NOT_AVAILABLE"
             assert saved["report"]["coverage"] == {"numerator": 0, "denominator": len(by_id)}
+            split = saved["report"]["split_denominator"]
+            assert split["read"] == 0 and split["unreadable"] == len(by_id)
+            assert saved["report"]["audit_state"] in {"PARTIAL", "STALLED"}
             assert by_id["31"]["price_source"] is None and "replay_activated_at" not in by_id["31"]
             assert session.scalars(select(HistoricalSignal)).first() is None
             assert session.scalars(select(HistoricalReplayRun)).first() is None
             return
+        assert market_reads == ["BTCUSDT"], "The explicit source must reach the existing fill-proof gate"
+        assert [post_id for post_id, _ in ingestion_attempts] == [31]
+        assert "audit_detail" not in by_id["31"]
         assert by_id["31"]["state"] == "FULL_REPLAY"
         # The percent row announces its actual G6 window, never 24 hours.
         assert by_id["31"]["window_minutes"] == 1000

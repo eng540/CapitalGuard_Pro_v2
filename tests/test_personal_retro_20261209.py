@@ -454,9 +454,9 @@ def test_a_retry_press_that_finds_the_stop_settles_the_row_at_the_end_price(worl
     s.expire_all()
     row = _row(s)
     assert row.status == UserTradeStatus.CLOSED and row.replay_marker_at is None    # settled at the end price, never orphaned, never cancelled
-    assert D(str(row.close_price)) == D("2900") and D(str(row.open_size_percent)) == D("0")
-    assert abs(float(row.pnl_percentage) - (-100 * (3000 - 2900) / 3000)) < 0.001    # entry only: the whole size closes at the stop
-    assert row.pnl_basis == "WEIGHTED_EXITS" and abs(float(row.last_exit_pnl_percentage) - (-3.3333)) < 0.001
+    assert D(str(row.close_price)) == D("2850") and D(str(row.open_size_percent)) == D("0")  # CG-A04 gap exit at the 2850 open, not the 2900 stop
+    assert abs(float(row.pnl_percentage) - (-100 * (3000 - 2850) / 3000)) < 0.001    # entry only: the whole size closes at the gap open
+    assert row.pnl_basis == "WEIGHTED_EXITS" and abs(float(row.last_exit_pnl_percentage) - (-5.0)) < 0.001
     assert [e for e, _ in _evs(s, row)].count("RETRO_SETTLED") == 1 and [e for e, _ in _evs(s, row)].count("RETRO_CANCELLED") == 0
     assert [e for e, _ in _evs(s, row)].count("ACTIVATED") == 1
     assert "سُوّيت" in str(q2.message.reply_text.await_args_list)
@@ -486,10 +486,10 @@ def test_a_retry_press_settles_at_the_simulated_entry_when_the_interrupted_seque
     s.expire_all()
     row = _row(s)
     # the reviewer demand (85456391's principle): the simulation DID enter, so the row is settled at the simulated entry and the stop
-    assert row.status == UserTradeStatus.CLOSED and D(str(row.close_price)) == D("2900")
+    assert row.status == UserTradeStatus.CLOSED and D(str(row.close_price)) == D("2850")  # CG-A04 gap exit at the open
     assert D(str(row.open_size_percent)) == D("0")
-    assert abs(float(row.pnl_percentage) - (-100 * (3000 - 2900) / 3000)) < 0.001
-    assert row.pnl_basis == "WEIGHTED_EXITS" and abs(float(row.last_exit_pnl_percentage) - (-3.3333)) < 0.001
+    assert abs(float(row.pnl_percentage) - (-100 * (3000 - 2850) / 3000)) < 0.001
+    assert row.pnl_basis == "WEIGHTED_EXITS" and abs(float(row.last_exit_pnl_percentage) - (-5.0)) < 0.001
     acts = [(e, t) for e, t in _evs(s, row) if e == "ACTIVATED"]
     assert len(acts) == 1 and acts[0][1] == _utc(act_at)                                  # the entry is written at its own time, once
     assert _utc(row.activated_at) == _utc(act_at)          # (c): without it the settled row vanishes from the trader's stats
@@ -616,9 +616,9 @@ def test_a_stored_run_target_the_sequence_missed_is_written_by_the_settle(world,
     q2 = _press(monkeypatch, s, life, 887035, sig, stop_candles, batch=q1.batch)
     s.expire_all()
     row = _row(s)
-    assert row.status == UserTradeStatus.CLOSED and D(str(row.close_price)) == D("2900")
+    assert row.status == UserTradeStatus.CLOSED and D(str(row.close_price)) == D("2850")  # CG-A04 gap exit at the open
     tp1 = 50 * (3100 - 3000) / 3000                  # the stored target is written by the settle and realizes its 50%
-    rest = 50 * (2900 - 3000) / 3000
+    rest = 50 * (2850 - 3000) / 3000
     assert abs(float(row.pnl_percentage) - (tp1 + rest)) < 0.001
     assert row.pnl_basis == "WEIGHTED_EXITS"
     written_tp1 = [e for e in s.query(UserTradeEvent).filter_by(user_trade_id=row.id) if e.event_type == "TP1_HIT"]
@@ -650,11 +650,11 @@ def test_partial_targets_then_the_stop_on_retry_settle_with_realized_pnl_and_no_
     q2 = _press(monkeypatch, s, life, 887030, sig, stop_candles, batch=q1.batch, targets=t30)
     s.expire_all()
     row = _row(s)
-    assert row.status == UserTradeStatus.CLOSED and D(str(row.close_price)) == D("2900") and D(str(row.open_size_percent)) == D("0")
+    assert row.status == UserTradeStatus.CLOSED and D(str(row.close_price)) == D("2850") and D(str(row.open_size_percent)) == D("0")  # CG-A04 gap exit
     tp1 = 30 * (3100 - 3000) / 3000                  # the written target realizes its 30% share at its own price
-    rest = 70 * (2900 - 3000) / 3000                 # the remainder closes at the stop: the balancing operation (85437728)
+    rest = 70 * (2850 - 3000) / 3000                 # the remainder closes at the gap open: the balancing operation (85437728)
     assert abs(float(row.pnl_percentage) - (tp1 + rest)) < 0.001
-    assert row.pnl_basis == "WEIGHTED_EXITS" and abs(float(row.last_exit_pnl_percentage) - (-100 * (3000 - 2900) / 3000)) < 0.001
+    assert row.pnl_basis == "WEIGHTED_EXITS" and abs(float(row.last_exit_pnl_percentage) - (-100 * (3000 - 2850) / 3000)) < 0.001
     assert [e for e, _ in _evs(s, row)].count("TP1_HIT") == 1 and [e for e, _ in _evs(s, row)].count("RETRO_SETTLED") == 1
     assert [e for e, _ in _evs(s, row)].count("RETRO_CANCELLED") == 0
     assert "سُوّيت" in str(q2.message.reply_text.await_args_list)

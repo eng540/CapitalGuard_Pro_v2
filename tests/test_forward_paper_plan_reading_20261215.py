@@ -25,6 +25,13 @@ PAPER_PLAN = "\n".join((
     "Stop: 44500",
     "TP1: 46000 (100%)",
 ))
+def _original_or_reader_note(content, original):
+    # Phase-10 targeted re-ask: the first ask is the original text verbatim;
+    # a re-ask appends the reader note (missing share/weight fields named,
+    # no values) after the untouched original. Never a rewrite of it.
+    return content == original or content.startswith(original + "\n\nReader note:")
+
+
 MODEL_READING = {
     "message_kind": "SIGNAL", "entry_kind": "LIMIT", "event_kind": "INITIAL", "values_basis": "STATED",
     "asset": "BTCUSDT", "side": "LONG", "market": "SPOT", "entry": 45000, "stop_loss": 44500,
@@ -88,7 +95,7 @@ def test_paper_format_uses_the_existing_reader_and_private_receipt_only(
     context = SimpleNamespace(user_data={})
     async def model_provider(_url, _headers, payload):
         prompt, source_message = payload["messages"]
-        assert source_message["content"] == text  # never rewrite, remove or hide the synthetic/lab label
+        assert _original_or_reader_note(source_message["content"], text)  # never rewrite, remove or hide the synthetic/lab label
         scoped = "Use these rules to resolve SIGNAL versus TEST here" in prompt["content"]
         assert scoped is expected_context
         # Model boundary fixture, not a claim about real provider accuracy. The existing downstream classifier
@@ -168,8 +175,9 @@ def test_paper_format_uses_the_existing_reader_and_private_receipt_only(
     trace = [r.getMessage() for r in caplog.records if r.name == "uvicorn.error.capitalguard.forward_diagnostic"]
     assert all("BTCUSDT" not in row and str(source.id) not in row for row in trace)
     assert transport.await_count >= 1
-    for call in transport.await_args_list:
-        assert call.args[2]["messages"][1]["content"] == text
+    contents = [call.args[2]["messages"][1]["content"] for call in transport.await_args_list]
+    assert text in contents  # the first ask is the original verbatim
+    assert all(_original_or_reader_note(content, text) for content in contents)
     market_entry.assert_not_awaited()  # the original pre-entry source hold continues to prevent lookups
     market_snapshot.assert_not_awaited()  # this is an old forward, not a recent live snapshot
     if stages == "rollback":
@@ -229,9 +237,14 @@ def test_paper_format_uses_the_existing_reader_and_private_receipt_only(
                 if "error" in model_output:
                     assert ("TEXT_READER_REFUSAL_AI_NO_SIGNAL" in trace[0] or "TEXT_NO_SIGNAL_SUSPECT" in trace[0])
         else:
-            editor.assert_awaited_once()
-            unverified_preview = editor.await_args.args[2]
-            assert not unverified_preview["targets"][0].get("pct_observed")
+            # No verifiable channel origin and a complete reading: shown as
+            # a reading only -- never staged, replayed or executed, and no
+            # editor (that opens only for missing/conflicting values).
+            editor.assert_not_awaited()
+            message.reply_text.assert_awaited_once()
+            reply = message.reply_text.await_args.args[0]
+            assert "بلا مصدر قناة موثّق" in reply and "BTCUSDT" in reply
+            assert "لم تُحفظ كتوصية ولم تُنفّذ" in reply
     for table in (Recommendation, HistoricalReplayRun, PublicationDelivery):
         assert db_session.scalar(select(table)) is None
 
@@ -265,7 +278,9 @@ def test_original_text_preview_keeps_shared_reader_allocation_unchanged(monkeypa
     llm_parser, request, parse_trade_text = model_service
 
     async def provider(_url, _headers, payload):
-        assert payload["messages"] == llm_parser._build_openai_payload(PAPER_PLAN)["messages"]
+        content = payload["messages"][1]["content"]
+        assert _original_or_reader_note(content, PAPER_PLAN)
+        assert payload["messages"] == llm_parser._build_openai_payload(content)["messages"]
         envelope = {"choices": [{"message": {"content": json.dumps(MODEL_READING)}}]}
         return True, envelope, 200, None, None, {}
 
@@ -276,7 +291,7 @@ def test_original_text_preview_keeps_shared_reader_allocation_unchanged(monkeypa
         assert context == {"ai_only": True}
 
         async def reader(text):
-            assert text == PAPER_PLAN
+            assert _original_or_reader_note(text, PAPER_PLAN)
             reply = await parse_trade_text(request(user_id=1, text=text, **context))
             return reply.model_dump(mode="json")
 
