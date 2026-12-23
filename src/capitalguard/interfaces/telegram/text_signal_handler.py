@@ -38,7 +38,8 @@ from capitalguard.application.services.correction_blockers import (  # noqa: E40
 )
 
 PREVIEW_KEY = "txtsig_preview"
-PREVIEW_TTL_SECONDS = 1800  # matches CONVERSATION_TIMEOUT_CREATION
+SAVED_DRAFT_KEY = "txtsig_saved_draft"  # persisted user_data: survives close/restart
+PREVIEW_TTL_SECONDS = 600  # the signed-preview contract: 600 seconds, actor-bound
 CALLBACK_PREFIX = "txtrec"
 _VALUE_SAVES: set[str] = set()
 _HANDOFF_CLAIMS: set[str] = set()  # one in-flight (then retired) handoff claim per draft pid, shared by bot and Web
@@ -226,6 +227,24 @@ def pid_matches(preview: Optional[Dict[str, Any]], pid: str) -> bool:
 
 
 
+SHARES_CHOICES = ("as_written", "equal_separate", "manual")
+
+
+def shares_unstated(preview: Dict[str, Any]) -> bool:
+    """Target shares were not stated at all (every close_percent absent/0)
+    and the source text does not prove written shares either."""
+    targets = preview.get("targets") or []
+    if not targets or _is_forward(preview) or preview.get("review_only") is True:
+        return False
+    if any(isinstance(t, dict) and t.get("close_percent") for t in targets):
+        return False
+    try:
+        prices = [Decimal(str(t["price"])) for t in targets if isinstance(t, dict)]
+    except (KeyError, ArithmeticError, TypeError, ValueError):
+        return False
+    return bool(prices) and _written_target_shares(preview, prices) is None
+
+
 def preview_blockers(preview: Dict[str, Any]) -> List[str]:
     """Arabic, user-visible reasons the preview cannot be approved yet. Empty list = approvable."""
     blockers: List[str] = []
@@ -253,6 +272,10 @@ def preview_blockers(preview: Dict[str, Any]) -> List[str]:
         blockers.append("سعر السوق الحالي يناقض مستويات النص المكتوبة — صحّح المستويات أو أدخل سعر دخول صريحاً قبل الاعتماد")
     blockers.extend(preview.get("inference_conflicts") or [])
     blockers.extend(_level_blockers(preview))
+    if shares_unstated(preview) and preview.get("shares_choice") not in SHARES_CHOICES:
+        blockers.append("حصص الأهداف غير مذكورة: اختر صراحة من أزرار الحصص أسفل المعاينة "
+                        "(كما كُتبت ببقية معلنة، أو سيناريو متساوٍ منفصل خارج المقام، أو إكمال يدوي). "
+                        "لن تُستبدل الحصص بـ0% و100% قبل اختيارك.")
     return blockers
 
 
@@ -318,20 +341,10 @@ def seed_draft_from_preview(preview: Dict[str, Any]) -> Dict[str, Any]:
     structured = _plan_needs_review(preview)
     if structured and not _plan_source_configured(preview):
         raise ValueError("An approved ordered evidence source is unavailable for this plan.")
-    # Truly absent shares: the confirm card promises "final shares at
-    # creation: last target 100%, the rest 0%" — normalize the draft to
-    # exactly that so the signed terms and the saved Recommendation row
-    # carry the announced distribution, never [0, 0]. Written [0, 0] is
-    # blocked earlier as invalid and is never normalized here.
+    # Unstated shares stay exactly as written after the analyst's explicit
+    # choice (as-written remainder / equal scenario outside the denominator /
+    # manual completion). Nothing is substituted with 0%/100% here.
     _targets = preview["targets"]
-    _absent = bool(_targets) and all(
-        isinstance(t, dict) and not t.get("close_percent") and t.get("price") is not None
-        for t in _targets)
-    if _absent:
-        _prices = [Decimal(str(t["price"])) for t in _targets]
-        if _written_target_shares(preview, _prices) is None:
-            _targets = [{**t, "close_percent": 100 if i == len(_targets) - 1 else 0}
-                        for i, t in enumerate(_targets)]
     draft: Dict[str, Any] = {
         "input_mode": "text_signal",
         "asset": str(preview["asset"]).strip().upper(),
@@ -352,6 +365,8 @@ def seed_draft_from_preview(preview: Dict[str, Any]) -> Dict[str, Any]:
         lev = strict_leverage(str(preview["leverage"]).lower().replace("x", ""))
         if lev is not None:
             draft["leverage_x"] = lev
+    if preview.get("shares_choice") in SHARES_CHOICES:
+        draft["shares_choice"] = preview["shares_choice"]
     if preview.get("notes"):
         draft["notes"] = preview["notes"]
     if preview.get("valid_until"):
@@ -367,7 +382,7 @@ def seed_draft_from_preview(preview: Dict[str, Any]) -> Dict[str, Any]:
 
 def _fmt(value: Any) -> str:
     if value in (None, "", []):
-        return "—"
+        return "غير مذكور في النص"
     if isinstance(value, (int, float, Decimal)):
         # Trailing zeros are noise ('1422.10000000' from a Decimal column); normalize() drops them, 'f' avoids exponents.
         return _h(format(Decimal(str(value)).normalize(), "f"))
@@ -678,26 +693,30 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
     if historical_labels:
         lines.extend(f"الهدف {i} \u2066TP{i}\u2069: {_fmt_targets([target])}" for i, target in enumerate(targets, 1))
         if not targets:
-            lines.append("الأهداف Targets: —")
+            lines.append("الأهداف Targets: غير مذكورة في المصدر")
     else:
-        lines.append(f"الأهداف: {_fmt_targets(targets)}")
-        if targets and all(not (t.get("close_percent") if isinstance(t, dict) else None) for t in targets):
-            try:
-                _prices = [Decimal(str(t["price"])) for t in targets if isinstance(t, dict)]
-            except (KeyError, ArithmeticError, TypeError, ValueError):
-                _prices = []
-            if _written_target_shares(preview, _prices) is None:
-                lines.append("⚠️ حصص الأهداف غير مذكورة في النص (0%). الحصص النهائية عند الإنشاء: "
-                             "الهدف الأخير 100% وبقية الأهداف 0%، ما لم تعدّلها قبل الاعتماد.")
+        lines.extend(f"الهدف {i} TP{i}: {_fmt_targets([target])}" for i, target in enumerate(targets, 1))
+        if not targets:
+            lines.append("الأهداف: غير مذكورة في النص — أضفها من «تعديل القيم» قبل الاعتماد.")
+        if shares_unstated(preview):
+            choice = preview.get("shares_choice")
+            lines.append(
+                "⚠️ حصص الأهداف غير مذكورة في النص. اختر صراحة قبل الاعتماد: "
+                "«كما كُتبت» تبقى الحصص غير مذكورة والبقية معلنة عند الهدف الأخير، "
+                "أو «سيناريو متساوٍ منفصل» خارج مقام النتيجة الرسمية، أو «إكمال يدوي» تكتب الحصص بنفسك. "
+                "لن تُستبدل بـ0% و100% قبل اختيارك."
+                if choice not in SHARES_CHOICES else
+                "حصص الأهداف: " + {"as_written": "كما كُتبت، ببقية معلنة عند الهدف الأخير.",
+                                    "equal_separate": "سيناريو متساوٍ منفصل خارج مقام النتيجة الرسمية، والرسمية كما كُتبت.",
+                                    "manual": "إكمال يدوي منك."}[choice])
     if preview.get("reading_source") == "local_fallback":
-        # Private preview/confirm only: a declared local fallback is announced
-        # here, never on the result card.
-        lines.append("⚠️ قراءة بديل محلي معلن (تعذّر مزوّد الذكاء) — راجع القيم قبل الاعتماد.")
+        lines.append("⚠️ تعذّر مزوّد الذكاء فهذه قراءة أولية غير معتمدة — راجع كل قيمة قبل الاعتماد.")
     if not historical_labels or _has_leverage(preview):
         label = "الرافعة \u2066Leverage\u2069" if historical_labels else "الرافعة"
-        lines.append(f"{label}: <b>{_fmt(str(preview['leverage']) + 'x') if _has_leverage(preview) else '—'}</b>")
+        if _has_leverage(preview):
+            lines.append(f"{label}: <b>{_fmt(str(preview['leverage']) + 'x')}</b>")
     if not historical_labels or preview.get("notes"):
-        lines.append(f"الملاحظات: {_fmt(preview.get('notes'))}")
+        lines.append(f"الملاحظات: {preview.get('notes') or 'لا ملاحظات'}" + (" (طويلة: محفوظة كاملة في سجل التوصية، لا في وجه القناة)" if len(str(preview.get('notes') or '')) > 300 else ""))
     if review_only:
         from capitalguard.interfaces.telegram.presentation_adapter import _review_card_fields, structured_review_card_lines
         lines.extend(_h(value) for value in structured_review_card_lines(structure))
@@ -722,7 +741,8 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
     elif not review_only:
         lines.append("")
         lines.append("اضغط «متابعة» لتتبّع هذه التوصية من وقت نشرها الأصلي (لا تُنشر)." if fwd
-                     else "اطلب المعاينة الموقعة لمراجعة الشروط والقنوات. لا نشر قبل التأكيد.")
+                     else "هذه معاينة واحدة: اعتمادها يفتح اختيار القنوات على البطاقة نفسها كما ستُنشر حرفياً. "
+                          "تنتهي خلال 10 دقائق، وبعدها تُحفظ مسودتك وتستأنفها دون إعادة إدخال.")
     return "\n".join(lines)
 
 
@@ -783,9 +803,16 @@ def preview_keyboard(preview: Dict[str, Any]) -> InlineKeyboardMarkup:
         return InlineKeyboardMarkup([mk_row] + edit_rows + [
             [InlineKeyboardButton("🔁 إعادة المحاكاة", callback_data=f"txtrec:rr:{pid}"),
              InlineKeyboardButton("👁️ متابعة", callback_data=f"txtrec:fw:{pid}")], [cancel_btn]])
-    proceed = "معاينة موقّعة" if str(preview.get("order_type")).upper() == "MARKET" else "✅ إنشاء التوصية"
+    share_rows = []
+    if shares_unstated(preview) and preview.get("shares_choice") not in SHARES_CHOICES:
+        share_rows = [
+            [InlineKeyboardButton("حصص كما كُتبت ببقية معلنة", callback_data=f"txtrec:sh:as_written:{pid}")],
+            [InlineKeyboardButton("سيناريو متساوٍ منفصل خارج المقام", callback_data=f"txtrec:sh:equal_separate:{pid}")],
+            [InlineKeyboardButton("إكمال الحصص يدوياً", callback_data=f"txtrec:sh:manual:{pid}")],
+        ]
+    proceed = "✅ اعتماد واختيار القنوات"
     actions = [[InlineKeyboardButton(proceed, callback_data=f"txtrec:ok:{pid}")]] if not _plan_needs_review(preview) or _plan_source_configured(preview) else []
-    return InlineKeyboardMarkup(edit_rows + actions + [[cancel_btn]])
+    return InlineKeyboardMarkup(edit_rows + share_rows + actions + [[cancel_btn]])
 
 
 # ---------- the one verified read ----------
@@ -1002,11 +1029,31 @@ async def _guard_preview(query, context, pid: str) -> Optional[Dict[str, Any]]:
         await query.answer("⚠️ هذه المعاينة ليست لك.", show_alert=True)
         return None
     if not preview_is_fresh(preview):
+        save_draft(context, preview)
         clear_preview(context)
         _unregister_pid(pid)
-        await query.answer("⌛ انتهت صلاحية المعاينة. أعد إرسال النص.", show_alert=True)
+        await query.answer("انتهت المعاينة بعد 10 دقائق. حُفظت مسودتك.", show_alert=True)
+        try:
+            await query.edit_message_text(
+                "⌛ انتهت هذه المعاينة (10 دقائق) ولم يُنشر شيء. مسودتك محفوظة كما هي؛ "
+                "استأنفها بمعاينة جديدة دون إعادة إدخال.",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("▶️ استئناف المسودة", callback_data=f"txtrec:resume:{pid}")]]))
+        except Exception as exc:
+            log.debug("expiry notice edit failed: %s", type(exc).__name__)
         return None
     return preview
+
+
+def save_draft(context, preview) -> None:
+    """Persist the draft values (user_data persistence survives restart)."""
+    if preview and preview.get("review_only") is not True and not _is_forward(preview):
+        context.user_data[SAVED_DRAFT_KEY] = {
+            k: preview.get(k) for k in
+            ("raw_text", "asset", "side", "entry", "stop_loss", "targets", "market",
+             "leverage", "order_type", "notes", "shares_choice", "entry_terms",
+             "entry_high", "entry_kind", "valid_until", "market_slippage_pct")
+            if preview.get(k) is not None}
 
 
 async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session=None, db_user=None, **kwargs) -> None:
@@ -1021,19 +1068,44 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     if pid_matches(get_preview(context), pid) and preview_edit_in_progress(pid):
         await query.answer("انتظر حتى يكتمل تحديث المعاينة.", show_alert=True)
         return
+    if action == "resume":
+        saved = context.user_data.get(SAVED_DRAFT_KEY)
+        await query.answer()
+        if not saved:
+            await query.edit_message_text("لا مسودة محفوظة للاستئناف. ألصق نص التوصية أو أرسل /newrec.")
+            return
+        preview = new_preview_state(saved.get("raw_text") or "", dict(saved), None, None)
+        for key in ("order_type", "notes", "shares_choice", "valid_until", "market_slippage_pct"):
+            if saved.get(key) is not None:
+                preview[key] = saved[key]
+        await send_creation_preview(query.message, context, preview)
+        return
     if action == "no":
         active = get_preview(context)
         if pid_matches(active, pid) and active.get("review_only") is True and not _review_actor_matches(active, query.from_user, query.message):
             await query.answer("⚠️ هذه المعاينة ليست لك.", show_alert=True)
             return
         if pid_matches(active, pid):
+            save_draft(context, active)
             clear_preview(context)
         _unregister_pid(pid)
         await query.answer()
-        await query.edit_message_text("❌ تم إلغاء المعاينة. لم يُنشأ شيء.")
+        await query.edit_message_text(
+            "❌ أُلغيت المعاينة ولم يُنشأ شيء. مسودتك محفوظة؛ استأنفها متى شئت.",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("▶️ استئناف المسودة", callback_data=f"txtrec:resume:{pid}")]]))
         return
     preview = await _guard_preview(query, context, pid)
     if preview is None:
+        return
+    if action == "sh" and len(parts) == 4 and parts[2] in SHARES_CHOICES:
+        preview["shares_choice"] = parts[2]
+        await query.answer("سُجّل اختيار الحصص.")
+        if parts[2] == "manual":
+            await _open_values_prompt(update, context, db_user, preview)
+            return
+        await query.edit_message_text(render_preview_card(preview), parse_mode="HTML",
+                                      reply_markup=preview_keyboard(preview))
         return
     if action in {"ed", "mk", "ot"} and not _is_forward(preview):
         # Previously issued keyboard buttons lead to the same editor, never to a second writer.
@@ -1080,7 +1152,9 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         _register_edit_prompt(query.message.chat_id, prompt.message_id, pid, field)
         return
-    if action == "skip":      # v4.1 4e-7: the optional edit reason is skipped; stored empty, never required
+    if action == "skip":      # old cards: the reason is mandatory now, never skipped
+        await query.answer("سبب التصحيح الموثق إلزامي؛ اكتبه رداً على رسالة الطلب.", show_alert=True)
+        return
         preview["edit_reason"] = ""
         _unregister_edit_prompt(query.message.chat_id, query.message.message_id)
         await query.answer()
@@ -1130,6 +1204,10 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         if blockers:
             await query.answer("⚠️ " + blockers[0], show_alert=True)
             return
+        if not str(preview.get("edit_reason") or "").strip():
+            await query.answer("اكتب سبب التصحيح الموثق أولاً؛ هو إلزامي ويُحفظ مع القيم.", show_alert=True)
+            await send_edit_reason_prompt(query.message, preview)
+            return
         await _handoff_to_historical(update, context, db_session, db_user, preview)
         return
     if action == "hist":  # Old cards may still carry this retired creation button.
@@ -1167,12 +1245,12 @@ async def show_forward_draft(message, context: ContextTypes.DEFAULT_TYPE, previe
 
 
 async def send_edit_reason_prompt(message, preview: Dict[str, Any]) -> None:
-    """v4.1 4e-7 (owner item 4): after the draft card, ONE optional prompt. A reply is stored in preview['edit_reason'] (written to the
-    edit log by record_forward_edit); the skip button stores it empty. Nothing here blocks the edit."""
+    """D: the documented correction reason is mandatory before re-simulation.
+    A reply is stored in preview['edit_reason'] and written to the edit log."""
     pid = preview["pid"]
     prompt = await message.reply_html(
-        "اكتب سبب التعديل (اختياري) أو تجاوز",
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("تجاوز", callback_data=f"txtrec:skip:{pid}")]]))
+        "اكتب سبب التصحيح الموثق رداً على هذه الرسالة (إلزامي): يُحفظ مع القيم المصححة في السجل، "
+        "ولن تبدأ إعادة المحاكاة قبل كتابته. مثال: الوقف في الأصل 95500 لا 95000.")
     _register_edit_prompt(message.chat_id, prompt.message_id, pid, "edit_reason")
 
 
@@ -1309,7 +1387,14 @@ async def _handoff_to_historical(update: Update, context: ContextTypes.DEFAULT_T
         clear_preview(context)
     _unregister_pid(preview.get("pid"))
     try:
-        await query.edit_message_text("✅ تم استلام القيم المصححة وبدأت المحاكاة التاريخية.")
+        _tgts = "، ".join(str(r.get("price")) + (f" بحصة {r.get('close_percent')}%" if r.get("close_percent") is not None else " بحصة غير مذكورة")
+                            for r in (preview.get("targets") or []) if isinstance(r, dict))
+        await query.edit_message_text(
+            "✅ تم استلام القيم المصححة وبدأت المحاكاة التاريخية.\n"
+            f"الأصل: {preview.get('asset')} · الدخول: {preview.get('entry')} · وقف الخسارة: {preview.get('stop_loss')}\n"
+            f"الأهداف: {_tgts or 'غير مذكورة'}\n"
+            f"سبب التصحيح الموثق: {preview.get('edit_reason') or 'غير مذكور'}\n"
+            "المقام: يدوي كما كتبته؛ الحصص غير المذكورة لا تُستبدل ولا تدخل مقاماً رسمياً.")
     except Exception as exc:
         log.debug("text-signal handoff receipt edit failed: error_type=%s", type(exc).__name__)
 
@@ -1834,7 +1919,7 @@ def register_text_signal_handlers(app: Application) -> None:
     from capitalguard.infrastructure.db.uow import uow_transaction
     from capitalguard.interfaces.telegram.auth import require_active_user
     guarded = uow_transaction(require_active_user(text_signal_callback))
-    app.add_handler(CallbackQueryHandler(guarded, pattern=r"^txtrec:(ed|ot|mk|back|skip|hist|no|fw|rr|cf):"), group=1)
+    app.add_handler(CallbackQueryHandler(guarded, pattern=r"^txtrec:(ed|ot|mk|back|skip|hist|no|fw|rr|cf|resume|sh):"), group=1)
     async def consume_registered_reply(update, context):
         await text_signal_correction(update, context)
         raise ApplicationHandlerStop

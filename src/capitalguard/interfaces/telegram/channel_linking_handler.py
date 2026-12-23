@@ -83,8 +83,8 @@ async def link_channel_entry(update: Update, context: ContextTypes.DEFAULT_TYPE,
    • 🗑️ حذف الرسائل
    • 👁️ مشاهدة المعلومات الأساسية
 
-2️⃣ <b>اعرض أي رسالة</b> من تلك القناة إلى هذه الدردشة.
-3️⃣ <b>انتظر التحقق التلقائي</b> من صلاحيات البوت.
+2️⃣ <b>حوِّل (Forward) أي رسالة</b> من تلك القناة إلى هذه الدردشة دون إخفاء المصدر.
+3️⃣ <b>انتظر التحقق التلقائي</b> من صلاحيات البوت: ستظهر في قناتك رسالة اختبار قصيرة «جاري التحقق من صلاحيات البوت» ثم تُحذف تلقائياً؛ هذا معلن هنا قبل ظهورها.
 
 <code>يمكنك الإلغاء في أي وقت باستخدام /cancel</code>
     """
@@ -144,7 +144,7 @@ async def received_channel_forward(update: Update, context: ContextTypes.DEFAULT
     if not is_from_channel:
         await msg.reply_html(
             "❌ <b>هذه ليست رسالة من قناة</b>\n\n"
-            "يرجى عرض رسالة من <b>قناة تليجرام</b> وليس مجموعة أو دردشة خاصة.\n"
+            "يرجى تحويل (Forward) رسالة من <b>قناة تليجرام</b> دون إخفاء المصدر، وليس من مجموعة أو دردشة خاصة.\n"
             "يمكنك المحاولة مرة أخرى أو /cancel للإلغاء."
         )
         return AWAITING_CHANNEL_FORWARD
@@ -161,14 +161,13 @@ async def received_channel_forward(update: Update, context: ContextTypes.DEFAULT
         await msg.reply_html(
             f"☑️ <b>القناة مربوطة بالفعل</b>\n\n"
             f"• <b>اسم القناة:</b> {title}\n"
-            f"• <b>المعرف:</b> <code>{chat_id}</code>\n"
             f"• <b>الحالة:</b> {status}\n\n"
-            f"استخدم /unlink_channel لفك الربط إذا needed."
+            f"استخدم /unlink_channel لفك الربط عند الحاجة."
         )
         return ConversationHandler.END
 
     # التحقق من صلاحيات البوت
-    await msg.reply_html(f"⏳ <b>جاري التحقق من الصلاحيات في '{title}'...</b>")
+    await msg.reply_html(f"⏳ <b>جاري التحقق من الصلاحيات في '{title}'...</b>\nستظهر الآن في القناة رسالة اختبار قصيرة ثم تُحذف تلقائياً.")
     
     has_rights, rights_message = await _bot_has_required_rights(context, chat_id)
     
@@ -180,7 +179,7 @@ async def received_channel_forward(update: Update, context: ContextTypes.DEFAULT
             f"يرجى التأكد من:\n"
             f"1. إضافة البوت كمسؤول في القناة\n"
             f"2. منحه صلاحية <b>نشر الرسائل</b>\n"
-            f"3. إعادة تجربة عرض الرسالة\n\n"
+            f"3. إعادة تحويل رسالة من القناة دون إخفاء المصدر\n\n"
             f"أو /cancel للإلغاء."
         )
         return AWAITING_CHANNEL_FORWARD
@@ -198,7 +197,6 @@ async def received_channel_forward(update: Update, context: ContextTypes.DEFAULT
         success_message = (
             f"✅ <b>تم ربط القناة بنجاح!</b>\n\n"
             f"• <b>اسم القناة:</b> {title}\n"
-            f"• <b>المعرف:</b> <code>{chat_id}</code>\n"
             f"• <b>المستخدم:</b> {username_display}\n\n"
             f"يمكنك الآن نشر التوصيات في هذه القناة عبر نظام التوصيات."
         )

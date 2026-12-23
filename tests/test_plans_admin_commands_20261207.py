@@ -47,7 +47,7 @@ def _count(db):
 def test_setplan_assigns_pro_with_admin_grant_source_and_actor(admin):
     t = _user(admin, 7501)
     out = _run(ac.set_plan_cmd, _upd(message_id=10), [str(t.telegram_user_id), "pro"], admin)
-    assert out and "Plan PRO assigned" in out[0] and "No charge" in out[0]
+    assert out and "الخطة PRO عُيّنت" in out[0] and "بلا تحصيل" in out[0]
     row = admin.execute(select(UserPlanAssignment).where(UserPlanAssignment.user_id == t.id)).scalar_one()
     assert (row.plan_code, row.source, row.ends_at) == ("PRO", "ADMIN_GRANT", None)
     assert row.actor_user_id is not None and row.idempotency_key == f"admin-setplan:{ADMIN}:10"
@@ -66,7 +66,7 @@ def test_a_retried_update_writes_once(admin):
     t = _user(admin, 7503)
     _run(ac.set_plan_cmd, _upd(message_id=12), [str(t.telegram_user_id), "PRO"], admin)
     out = _run(ac.set_plan_cmd, _upd(message_id=12), [str(t.telegram_user_id), "PRO"], admin)
-    assert "already recorded" in out[0]
+    assert "مسجلة من قبل" in out[0]
     assert _count(admin) == 1
 
 
@@ -86,7 +86,7 @@ def test_setplan_rejects_bad_input_and_writes_nothing(admin, args):
 
 def test_setplan_unknown_user_writes_nothing(admin):
     out = _run(ac.set_plan_cmd, _upd(message_id=16), ["424242", "PRO"], admin)
-    assert "not found" in out[0] and _count(admin) == 0
+    assert "غير موجود" in out[0] and _count(admin) == 0
 
 
 def test_inactive_plan_is_refused(admin):
@@ -119,9 +119,9 @@ def test_planusage_shows_plan_limits_use_and_enforcement_off(admin, monkeypatch)
     before = _count(admin)
     out = _run(ac.plan_usage_cmd, _upd(), [str(t.telegram_user_id)], admin)
     text = out[0]
-    assert "Plan: FREE" in text and "ACTIVE_TRACKED_RECS: used 2 / limit 5" in text
-    assert "HISTORICAL_FORWARDS_PER_DAY: used 0 / limit 5" in text and "CHANNELS: used n/a / limit 1" in text
-    assert "(UTC)" in text and "Enforcement: OFF" in text
+    assert "الخطة: FREE" in text and "التوصيات المتعقبة النشطة: المستعمل 2 من الحد 5" in text
+    assert "إعادة التوجيه التاريخية يومياً: المستعمل 0 من الحد 5" in text and "القنوات: المستعمل غير مقاس من الحد 1" in text
+    assert "بتوقيت عدن" in text and "غير مفعّل" in text
     assert _count(admin) == before  # read-only
 
 
@@ -129,7 +129,7 @@ def test_planusage_analyst_unlimited_and_enforcement_on(admin, monkeypatch):
     monkeypatch.setattr(settings, "PLAN_LIMITS_ENFORCED", True, raising=False)
     a = UserRepository(admin).find_or_create(telegram_id=7509, user_type=UserType.ANALYST, first_name="A")
     text = _run(ac.plan_usage_cmd, _upd(), [str(a.telegram_user_id)], admin)[0]
-    assert "Plan: ANALYST" in text and "limit unlimited" in text and "Enforcement: ON" in text
+    assert "الخطة: ANALYST" in text and "بلا حد" in text and "مفعّل" in text
 
 
 def test_planusage_missing_limit_row_is_not_shown_as_unlimited(admin):
@@ -139,7 +139,7 @@ def test_planusage_missing_limit_row_is_not_shown_as_unlimited(admin):
     admin.execute(delete(PlanLimit).where(PlanLimit.plan_code == "FREE", PlanLimit.limit_key == "CHANNELS"))
     admin.flush()
     text = _run(ac.plan_usage_cmd, _upd(), [str(t.telegram_user_id)], admin)[0]
-    assert "CHANNELS: used n/a / limit NOT CONFIGURED" in text
+    assert "القنوات: المستعمل غير مقاس من الحد غير مهيأ" in text
 
 
 def test_commands_are_registered_behind_the_admin_filter_and_listed_in_the_panel(admin):
@@ -149,7 +149,7 @@ def test_commands_are_registered_behind_the_admin_filter_and_listed_in_the_panel
     class App:
         def add_handler(self, h, *a, **k):
             if isinstance(h, CommandHandler):
-                registered.update({c: h for c in h.commands})
+                registered.update({c: h for c in h.commands if c not in registered})  # first match wins (admin before refusal)
     ac.register_admin_commands(App())
     for name in ("setplan", "planusage"):
         assert name in registered and registered[name].filters is ac.admin_filter

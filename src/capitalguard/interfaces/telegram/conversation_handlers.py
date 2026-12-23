@@ -37,6 +37,7 @@ from capitalguard.application.services.telegram_market_entry import (
 )
 from capitalguard.domain.protection_policy import ProtectionPolicyError
 from .ui_texts import build_review_text_with_price
+from . import private_face as pf
 from .keyboards import (
     main_creation_keyboard, market_composer_button, asset_choice_keyboard, side_market_keyboard, VISUAL_CREATOR_ENTRY_TEXT, LEGACY_VISUAL_CREATOR_ENTRY_TEXT,
     market_choice_keyboard, order_type_keyboard, review_final_keyboard,
@@ -176,7 +177,7 @@ CHANNEL_PICKER_KEY = "channel_picker_selection"
 LAST_ACTIVITY_KEY_CREATION = "last_creation_activity"
 CREATION_MENU_CHAT_ID_KEY = "rec_creation_menu_chat_id"
 CREATION_MENU_MESSAGE_ID_KEY = "rec_creation_menu_message_id"
-CONVERSATION_TIMEOUT_CREATION = 1800
+CONVERSATION_TIMEOUT_CREATION = 600  # one preview expiry form: 600 seconds
 
 # --- Management Keys ---
 AWAITING_INPUT_KEY = "awaiting_management_input"
@@ -334,7 +335,7 @@ async def newrec_entrypoint(update: Update, context: ContextTypes.DEFAULT_TYPE, 
                 log.debug("Could not clean previous recommendation creation menu.")
 
     menu_message = await update.message.reply_html(
-        "🚀 <b>منشئ التوصيات</b>\n\nاختر طريقة الإدخال:",
+        pf.CREATION_METHODS_TEXT,
         reply_markup=main_creation_keyboard(private=getattr(update.effective_chat, "type", None) == "private"),
     )
     context.user_data[CREATION_MENU_CHAT_ID_KEY] = menu_message.chat_id
@@ -354,25 +355,25 @@ async def start_text_input_entrypoint(update: Update, context: ContextTypes.DEFA
 
     if command == 'rec':
         prompt = (
-            "⚡️ <b>وضع الأمر السريع (Quick Command)</b>\n\n"
-            "أدخل التوصية في سطر واحد بالترتيب التالي:\n"
-            "<code>الرمز الاتجاه الدخول الوقف الأهداف...</code>\n\n"
-            "<b>مثال (انسخ وعدل):</b>\n"
-            "<code>BTCUSDT LONG 90000 89000 91000@50 92000@50</code>\n"
+            "⚡️ <b>السطر السريع</b>\n\n"
+            "أدخل التوصية في سطر واحد بالترتيب: الأصل، الاتجاه، الدخول، الوقف، الأهداف.\n\n"
+            "<b>مثال قريب من السوق (انسخ وعدّل الأسعار لسعرك الحالي):</b>\n"
+            "<code>BTCUSDT LONG 97000 95500 99000@50 101000@50</code>\n"
             + _QUICK_TARGET_ALLOCATION_HINT
         )
     else:
         prompt = (
-            "📋 <b>وضع المحرر النصي (Editor Mode)</b>\n\n"
-            "الصق التوصية بالتنسيق التالي (كل معلومة في سطر):\n\n"
-            "<b>مثال (انسخ وعدل):</b>\n"
+            "📋 <b>المحرر المنظّم</b>\n\n"
+            "الصق التوصية بسطور عربية مسماة (كل معلومة في سطر):\n\n"
+            "<b>مثال قريب من السوق (انسخ وعدّل الأسعار لسعرك الحالي):</b>\n"
             "<pre>"
-            "Asset: ETHUSDT\n"
-            "Side: SHORT\n"
-            "Entry: 3000\n"
-            "SL: 3100\n"
-            "TPs: 2900 2800\n"
-            "Notes: صفقة سريعة"
+            "الأصل: ETHUSDT\n"
+            "الاتجاه: SHORT\n"
+            "السوق: Futures\n"
+            "الدخول: 3400\n"
+            "وقف الخسارة: 3520\n"
+            "الأهداف: 3250@50 3100@50\n"
+            "ملاحظات: صفقة سريعة"
             "</pre>"
         )
 
@@ -395,28 +396,28 @@ async def method_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE, db_s
         trade_service = get_service(context, "trade_service", TradeService)
         recent_assets = trade_service.get_recent_assets_for_user(db_session, str(query.from_user.id))
         context.user_data[DRAFT_KEY] = {}
-        await safe_edit_message(query, text="<b>الخطوة 1/4: الأصل</b>\nاختر أو اكتب رمز الأصل (e.g., BTCUSDT).", reply_markup=asset_choice_keyboard(recent_assets))
+        await safe_edit_message(query, text="<b>الموجّه — الخطوة 1 من 4: الأصل</b>\nاختر أو اكتب رمز الأصل، مثال BTCUSDT.", reply_markup=asset_choice_keyboard(recent_assets))
         return AWAITING_ASSET
 
     context.user_data[DRAFT_KEY] = {'input_mode': 'rec' if choice == 'quick' else 'editor'}
     
     if choice == "quick":
         prompt = (
-            "⚡️ <b>وضع الأمر السريع</b>\n\n"
-            "التنسيق: <code>الرمز الاتجاه الدخول الوقف الأهداف</code>\n"
-            "مثال: <code>SOLUSDT LONG 150 140 160@50 170@50</code>\n"
+            "⚡️ <b>السطر السريع</b>\n\n"
+            "الترتيب: الأصل، الاتجاه، الدخول، الوقف، الأهداف.\n"
+            "مثال قريب من السوق (عدّل الأسعار لسعرك الحالي): <code>SOLUSDT LONG 210 202 222@50 235@50</code>\n"
             + _QUICK_TARGET_ALLOCATION_HINT
         )
     else:
         prompt = (
-            "📋 <b>وضع المحرر النصي</b>\n\n"
-            "الصق البيانات:\n"
+            "📋 <b>المحرر المنظّم</b>\n\n"
+            "الصق البيانات بسطور عربية مسماة:\n"
             "<pre>"
-            "Asset: BNBUSDT\n"
-            "Side: LONG\n"
-            "Entry: 600\n"
-            "SL: 580\n"
-            "TPs: 620 640"
+            "الأصل: BNBUSDT\n"
+            "الاتجاه: LONG\n"
+            "الدخول: 680\n"
+            "وقف الخسارة: 655\n"
+            "الأهداف: 710@50 740@50"
             "</pre>"
         )
         
@@ -480,7 +481,9 @@ async def received_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE
         next_state = await show_review_card(update, context)
         return AWAITING_PRICES if next_state == AWAITING_PRICES else AWAITING_REVIEW
 
-    await update.message.reply_text("❌ تنسيق غير صالح. يرجى التأكد من اتباع المثال أعلاه.")
+    from capitalguard.interfaces.telegram.parsers import editor_format_error, rec_format_error
+    detail = rec_format_error(update.message.text or "") if mode == 'rec' else editor_format_error(update.message.text or "")
+    await update.message.reply_text("❌ لم تُقرأ التوصية.\n" + detail)
     return AWAIT_TEXT_INPUT
 
 @uow_transaction
@@ -524,8 +527,14 @@ async def text_signal_approve_entry(update: Update, context: ContextTypes.DEFAUL
         await query.answer("⚠️ الرسالة المحوّلة تُتابَع فقط.", show_alert=True)
         return ConversationHandler.END
     if not tsh.preview_is_fresh(preview):
+        tsh.save_draft(context, preview)
         tsh.clear_preview(context)
-        await query.answer("⌛ انتهت صلاحية المعاينة. أعد إرسال النص.", show_alert=True)
+        await query.answer("انتهت المعاينة بعد 10 دقائق. حُفظت مسودتك.", show_alert=True)
+        await safe_edit_message(
+            query,
+            text="⌛ انتهت هذه المعاينة (10 دقائق) ولم يُنشر شيء. مسودتك محفوظة؛ استأنفها بمعاينة جديدة دون إعادة إدخال.",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("▶️ استئناف المسودة", callback_data=f"txtrec:resume:{pid}")]]))
         return ConversationHandler.END
     blockers = tsh.preview_blockers(preview)
     if blockers:
@@ -577,7 +586,7 @@ async def asset_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
     draft['asset'] = asset
     draft.setdefault('market', 'Futures')
 
-    msg = f"✅ الأصل: <b>{_h(asset)}</b>\n\n<b>الخطوة 2/4: الاتجاه</b>\nاختر اتجاه التداول."
+    msg = f"✅ الأصل: <b>{_h(asset)}</b>\n\n<b>الموجّه — الخطوة 2 من 4: الاتجاه والسوق</b>\nاختر الاتجاه، وغيّر السوق إن لزم."
     markup = side_market_keyboard(draft['market'])
     if query: await safe_edit_message(query, text=msg, reply_markup=markup)
     else: await update.message.reply_html(msg, reply_markup=markup)
@@ -596,7 +605,7 @@ async def side_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
 
     if action in ("LONG", "SHORT"):
         draft['side'] = action
-        await safe_edit_message(query, text=f"✅ الاتجاه: <b>{_h(action)}</b>\n\n<b>الخطوة 3/4: نوع الطلب</b>", reply_markup=order_type_keyboard())
+        await safe_edit_message(query, text=f"✅ الاتجاه: <b>{_h(action)}</b>\n\n<b>الموجّه — الخطوة 3 من 4: نوع الدخول</b>\nتنبيه قبل الاختيار: دخول MARKET بسعر السوق الحي يُكمل في صفحة Web، أما LIMIT وSTOP_MARKET فيكملان هنا بالخطوة 4 (الأسعار).", reply_markup=order_type_keyboard())
         return AWAITING_TYPE
     elif action == "menu":
         await query.edit_message_reply_markup(reply_markup=market_choice_keyboard())
@@ -638,8 +647,12 @@ async def type_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
         visual = market_composer_button(private=getattr(update.effective_chat, 'type', None) == 'private',
                                         asset=asset, market=market, side=draft.get('side'))
         if visual:
-            await safe_edit_message(query, text='أدخل الوقف والأهداف. السعر الحي والانزلاق يظهران في نفس النموذج.',
-                                    reply_markup=InlineKeyboardMarkup([[visual]]))
+            await safe_edit_message(
+                query,
+                text=('اخترت دخول MARKET بسعر السوق الحي، وكما أُعلن قبل الاختيار يُكمل هذا الطريق '
+                      'في صفحة Web حيث يظهر السعر الحي والانزلاق المسموح. لم يُنشأ شيء بعد؛ '
+                      'افتح الصفحة بالزر، أو أرسل /newrec لاختيار طريق آخر.'),
+                reply_markup=InlineKeyboardMarkup([[visual]]))
             return ConversationHandler.END
         await safe_edit_message(query, text=_MARKET_INPUT_REQUIRED)
         return AWAITING_PRICES
@@ -651,7 +664,7 @@ async def type_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
                 live_price_str = f'، السعر الحالي: {Decimal(str(live_price)):f}'
         except Exception as exc:
             log.warning('Failed to fetch live price (%s)', type(exc).__name__)
-    prompt = '<b>الأسعار</b>\nأدخل سعر الدخول ثم وقف الخسارة والأهداف.'
+    prompt = '<b>الموجّه — الخطوة 4 من 4: الأسعار</b>\nأدخل سعر الدخول ثم وقف الخسارة والأهداف في سطر واحد.'
 
     # ✅ UX ENHANCEMENT: Always show asset and live price
     asset_display = f"<b>{_h(asset)}</b> " if asset else ""
@@ -930,18 +943,19 @@ async def show_review_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
     fixed_review = draft.get(_FIXED_REVIEW_KEY)
     if fixed_review:
         reviewed = fixed_review['preview']
-        titles = '، '.join(_h(channel['title']) for channel in reviewed['publication']['channels']) or 'لا توجد'
-        card += (f"\nالسوق ونوع الأمر: {_h(reviewed['market'])} · {_h(reviewed['order_type'])}"
-                 f"\nالقنوات المراجعة: {titles}\nتنتهي المعاينة: {_h(reviewed['preview_expires_at'])}")
+        titles = '، '.join(_h(channel['title']) for channel in reviewed['publication']['channels'])
+        if titles:
+            card += (f"\n📢 قنوات النشر المختارة: {titles}"
+                     "\n(الافتراضي المعلن: كل قنواتك المفعّلة ما لم تغيّرها من «اختيار القنوات».)")
+        else:
+            card += ("\n📢 لا قنوات مرتبطة مفعّلة بحسابك، فلا يمكن النشر بعد. "
+                     "اربط قناة بالزر أدناه، أو احفظ هذه مسودة واستأنفها بعد الربط؛ لن تضيع قيمك.")
     if paper:
         card += "\n\nحالة ورقية، تُحفظ دون نشر في القنوات."
     revision = draft['token']
     try:
-        if notes_in_messages:
-            # A character occupies at most two UTF-16 units. Leave room for the header.
-            chunks = [notes[i:i + 1800] for i in range(0, len(notes), 1800)]
-            for idx, chunk in enumerate(chunks, start=1):
-                await message.reply_text(f'الملاحظات ({idx}/{len(chunks)}):\n{chunk}', parse_mode=None)
+        # Long notes live in the recommendation record, declared on the
+        # preview itself; they are never scattered as extra messages here.
         if context.user_data.get(DRAFT_KEY) is not draft or draft.get('token') != revision:
             return AWAITING_REVIEW
         await message.reply_html(card, reply_markup=review_final_keyboard(
@@ -973,17 +987,31 @@ async def tradingview_drafts_entry(update: Update, context: ContextTypes.DEFAULT
     if not args:
         records = list_pending_drafts(db_session, db_user.id)
         if not records:
-            await message.reply_text('لا توجد مسودات TradingView بانتظار مراجعتك.')
+            await message.reply_text(
+                'لا مسودات TradingView بانتظار مراجعتك. عند وصول تنبيه جديد تظهر هنا مسودة '
+                'بقيمها ووقتها، ولا تُنشر إلا بعد معاينتك واعتمادك.')
         else:
-            lines = [f"/tvdrafts {row.id}  {row.response_json['terms']['asset']}" for row in records]
-            await message.reply_text('مسودات TradingView للمراجعة، دون حفظ أو نشر:\n' + '\n'.join(lines))
+            lines = ['📥 <b>مسودات TradingView بانتظار مراجعتك</b> — مسودات لا منشورات؛ '
+                     'لا يُحفظ أو يُنشر شيء قبل معاينتك واعتمادك.']
+            rows = []
+            for row in records:
+                terms = (row.response_json or {}).get('terms') or {}
+                when = pf.aden_time(getattr(row, 'created_at', None))
+                targets = '، '.join(str(t.get('price')) for t in terms.get('targets') or [])
+                lines.append(
+                    f"• {terms.get('asset', '')} {terms.get('side', '')} · الدخول {terms.get('entry', '')} "
+                    f"· الوقف {terms.get('stop_loss', '')} · الأهداف {targets} · وصلت {when}")
+                rows.append([InlineKeyboardButton(
+                    f"مراجعة مسودة {terms.get('asset', '')} {terms.get('side', '')}",
+                    callback_data=f"tvdraft:{row.id}")])
+            await message.reply_html('\n'.join(lines), reply_markup=InlineKeyboardMarkup(rows))
         return None
     if len(args) != 1 or not re.fullmatch(r'[1-9][0-9]{0,8}', args[0]):
-        await message.reply_text('استخدم /tvdrafts لعرض المسودات المتاحة ثم اختر رقم المسودة.')
+        await message.reply_text('استخدم /tvdrafts لعرض المسودات ثم اضغط زر مراجعة المسودة.')
         return None
     row = get_pending_draft(db_session, db_user.id, int(args[0]))
     if row is None:
-        await message.reply_text('هذه المسودة غير متاحة للمراجعة.')
+        await message.reply_text(pf.refusal('لم تُفتح المسودة', 'هذه المسودة لم تعد بانتظار المراجعة أو ليست لحسابك.', 'اعرض المسودات الحالية من /tvdrafts.'))
         return None
     terms = row.response_json['terms']
     clean_creation_state(context)
@@ -997,12 +1025,27 @@ async def tradingview_drafts_entry(update: Update, context: ContextTypes.DEFAULT
     return await show_review_card(update, context)
 
 
+async def tradingview_draft_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Open one TradingView draft from its list button into the same preview."""
+    query = update.callback_query
+    await query.answer()
+    context.args = [(query.data or "").split(":", 1)[1]]
+    # tradingview_drafts_entry replies via effective_message, present on callbacks.
+    return await tradingview_drafts_entry(update, context)
+
+
 async def creation_timeout_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    """Clear an abandoned creation conversation and make the recovery explicit."""
+    """Expiry keeps the draft resumable; nothing was published."""
+    draft = context.user_data.get(DRAFT_KEY) or {}
+    if draft.get("asset"):
+        from capitalguard.interfaces.telegram import text_signal_handler as tsh
+        tsh.save_draft(context, {**draft, "raw_text": draft.get("raw_text") or ""})
     clean_creation_state(context)
     message = update.effective_message
     if message:
-        await message.reply_text("⌛ انتهت جلسة إنشاء التوصية لعدم وجود نشاط. ارسل /newrec لبدء جلسة جديدة.")
+        await message.reply_text(
+            "⌛ انتهت جلسة الإنشاء لعدم وجود نشاط ولم يُنشر شيء. مسودتك محفوظة؛ "
+            "استأنفها من /newrec أو ألصق نصاً جديداً.")
     return ConversationHandler.END
 
 async def _alert_edit_failed(query) -> None:
@@ -1060,25 +1103,30 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
                 selected_ids = set(draft.get('target_channel_ids', ()))
             draft['target_channel_ids'] = selected_ids
             if not selected_ids and not paper:
-                await _mh.PortfolioController._deliver_outcome(update, context, '❌ لم يتم اختيار أي قنوات')
+                await _mh.PortfolioController._deliver_outcome(
+                    update, context,
+                    pf.refusal("لم تُنشر التوصية",
+                               "لا قنوات مختارة أو مرتبطة مفعّلة بحسابك.",
+                               "اربط قناة من /link_channel ثم عد للمعاينة، أو احفظها مسودة؛ قيمك باقية هنا."))
                 return AWAITING_REVIEW
 
             created_rec_entity, receipt = await _save_reviewed_draft(creation_service, str(query.from_user.id), db_session, draft)
             
-            display_ref = qualified_display_ref(getattr(created_rec_entity, "display_ref", None))
-            public_ref = qualified_display_ref(getattr(created_rec_entity, "public_ref", None))
-            identity = (
-                f"{display_ref} · {public_ref}" if display_ref and public_ref and public_ref != display_ref
-                else display_ref_or_unavailable(display_ref or public_ref)
-            )
-            msg = (f"✅ حُفظت الحالة الورقية دون نشر. (المرجع: {identity})" if paper else
-                   f"✅ تم الحفظ! (المرجع: {identity})\n\nجاري النشر الآن في {len(selected_ids)} قناة..." if selected_ids else
-                   f"✅ حُفظت التوصية دون نشر. (المرجع: {identity})")
+            msg = ("✅ حُفظت الحالة الورقية دون نشر في القنوات." if paper else
+                   "✅ اعتُمدت التوصية وحُفظت. يصلك هنا إيصال نهائي لكل قناة باسمها وحالة تسليمها "
+                   "ورابط منشورها عند تأكيد التسليم، وفشل أي قناة يصلك باسمه وسببه وخطوة إعادة الإرسال."
+                   if selected_ids else "✅ حُفظت التوصية دون نشر.")
             market_confirmation = receipt.get('market_confirmation')
             if market_confirmation:
-                msg += (f"\nالدخول المراجع المسجّل: {market_confirmation['reviewed_entry']}"
-                        f" · سعر المنصة عند التأكيد: {market_confirmation['venue_price']}"
-                        f" · الفرق: {market_confirmation['delta_from_reviewed_entry']}")
+                try:
+                    _rev = Decimal(str(market_confirmation['reviewed_entry']))
+                    _ven = Decimal(str(market_confirmation['venue_price']))
+                    _pct = ((_ven - _rev) / _rev * 100) if _rev else Decimal(0)
+                    _delta = f"{_pct:+.2f}%"
+                except Exception:
+                    _delta = str(market_confirmation['delta_from_reviewed_entry'])
+                msg += (f"\nسعر دخول MARKET المسجل: {market_confirmation['venue_price']}"
+                        f" · الفرق عن سعر المعاينة {_delta}")
                 async def acknowledge_committed_market():
                     await safe_edit_message(query, text=msg)
                 if not queue_telegram_after_commit(db_session, acknowledge_committed_market):
@@ -1110,7 +1158,12 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
             all_channels = ChannelRepository(db_session).list_by_analyst(db_user.id, only_active=False)
             selected_ids = context.user_data.setdefault(CHANNEL_PICKER_KEY, {ch.telegram_channel_id for ch in all_channels if ch.is_active})
             keyboard = build_channel_picker_keyboard(draft['token'], all_channels, selected_ids)
-            await safe_edit_message(query, text="📢 <b>اختر القنوات للنشر</b>", reply_markup=keyboard)
+            await safe_edit_message(
+                query,
+                text=("📢 <b>اختر القنوات للنشر</b>\n"
+                      "الافتراضي المعلن: كل قنواتك المفعّلة مختارة (✅). ألغِ تحديد ما لا تريده. "
+                      "القناة ⛔ غير مفعّلة للنشر حتى تُفعَّل أو يُعاد ربطها."),
+                reply_markup=keyboard)
             return AWAITING_CHANNELS
 
         elif action == "add_notes":
@@ -1119,17 +1172,34 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
             await safe_edit_message(query, text="📝 <b>أضف ملاحظاتك</b>\nأرسل النص الآن:")
             return AWAITING_NOTES
 
+        elif action == "link_channel":
+            await safe_edit_message(query, text=pf.channel_link_word_text()
+                                    + "\n\nمسودتك باقية في هذه المعاينة؛ بعد الربط عد إليها واختر القناة.")
+            return AWAITING_REVIEW
+        elif action == "save_draft":
+            from capitalguard.interfaces.telegram import text_signal_handler as tsh
+            tsh.save_draft(context, {**draft, "raw_text": draft.get("raw_text") or ""})
+            from telegram import InlineKeyboardButton as _B, InlineKeyboardMarkup as _M
+            await safe_edit_message(
+                query, text="💾 حُفظت مسودتك. استأنفها من الزر أسفل أو بإرسال /newrec؛ لم يُنشر شيء.",
+                reply_markup=_M([[_B("▶️ استئناف المسودة", callback_data="txtrec:resume:saved")]]))
+            clean_creation_state(context)
+            return ConversationHandler.END
         elif action == "cancel":
-            await safe_edit_message(query, text="❌ تم إلغاء العملية.")
+            await safe_edit_message(query, text="❌ أُلغي الإنشاء ولم يُحفظ أو يُنشر شيء من هذه المعاينة.")
             clean_creation_state(context)
             clear_stray_input_state(context)
             return ConversationHandler.END
 
     except WebConfirmationPending:
-        await safe_edit_message(query, text='التأكيد نفسه قيد التحقق. لا تُنشئ توصية أخرى.')
+        await safe_edit_message(
+            query, text="⏳ تأكيدك نفسه قيد التحقق منذ لحظات؛ لا تضغط مرة أخرى ولا تُنشئ توصية ثانية. "
+                        "سيصلك الإيصال النهائي هنا عند الحسم.")
         return AWAITING_REVIEW
     except WebMarketPreviewAlreadyUsed:
-        await safe_edit_message(query, text='استُخدمت المعاينة من قبل. راجع توصياتك؛ لم يُنشأ سجل جديد.')
+        await safe_edit_message(
+            query, text="✅ استُخدمت هذه المعاينة من قبل واعتُمدت توصيتها؛ لم يُنشأ سجل جديد. "
+                        "راجع إيصال النشر في هذه المحادثة أو توصياتك في /myportfolio.")
         clean_creation_state(context)
         return ConversationHandler.END
     except WebCommandError as exc:
@@ -1138,9 +1208,11 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
         return await _finish_invalid_review(query, context, exc, 'publish_now')
     except Exception as e:
         log.error("Review handler error (%s)", type(e).__name__)
-        await safe_edit_message(query, text="❌ خطأ غير متوقع. يرجى المحاولة مرة أخرى.")
-        clean_creation_state(context)
-        return ConversationHandler.END
+        # Certainty is unproven here, so say so and block a blind repeat;
+        # the draft stays for a fresh preview instead of being wiped.
+        await safe_edit_message(query, text=pf.error_uncertain_text(
+            step="راجع توصياتك في /myportfolio أولاً؛ إن لم تجدها، أعد فتح المعاينة من مسودتك المحفوظة."))
+        return AWAITING_REVIEW
 
 @uow_transaction
 @require_active_user
@@ -1176,7 +1248,10 @@ async def channel_picker_handler(update: Update, context: ContextTypes.DEFAULT_T
         selected_ids = context.user_data.get(CHANNEL_PICKER_KEY, set())
 
         if action == CallbackAction.CONFIRM.value and not selected_ids:
-            await _mh.PortfolioController._deliver_outcome(update, context, '❌ لم يتم اختيار أي قنوات')
+            await _mh.PortfolioController._deliver_outcome(
+                update, context,
+                pf.refusal("لم تُختر قنوات بعد", "اختيار القنوات فارغ الآن.",
+                           "اختر قناة مفعّلة واحدة على الأقل، أو اربط قناة من /link_channel."))
             return AWAITING_CHANNELS
         if action in (CallbackAction.BACK.value, CallbackAction.CONFIRM.value):
             # The picker selects channels only; it never approves a recommendation.
@@ -1686,6 +1761,7 @@ def register_conversation_handlers(app: Application):
             CommandHandler("rec", start_text_input_entrypoint),
             CommandHandler("editor", start_text_input_entrypoint),
             CommandHandler("tvdrafts", tradingview_drafts_entry, filters=filters.ChatType.PRIVATE),
+            CallbackQueryHandler(tradingview_draft_callback, pattern=r"^tvdraft:\d+$"),
             CallbackQueryHandler(text_signal_approve_entry, pattern="^txtrec:ok:"),
         ],
         states={

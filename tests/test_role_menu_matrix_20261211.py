@@ -163,7 +163,7 @@ def test_inventory_matches_all_actual_registrations(monkeypatch):
             collect(handler)
     assert names == set(menu.SAFE | menu.PERSONAL | menu.COMMON | menu.ANALYST | menu.HISTORICAL
                         | menu.ADMIN | menu.OWNER_ACTIVE | menu.CONTEXTUAL)
-    assert len(names) == 54   # W4 baseline plus /audit_text and private /tvdrafts
+    assert len(names) == 55   # W4 baseline plus /audit_text, private /tvdrafts, D /upgrade
 
 
 @pytest.mark.asyncio
@@ -277,7 +277,7 @@ async def test_committed_display_replaces_or_clears_both_surfaces(monkeypatch, a
         offered = {x.command for x in call.args[0]}
         assert call.kwargs['scope'].chat_id == 777
         assert ('newrec' in offered) is (expected == 'newrec')
-        assert ('mytrades' in offered) is (expected == 'mytrades')
+        assert ('mytrades' in offered) is (expected is not None)  # D: personal inventory for every active role
     assert isinstance(markup, ReplyKeyboardRemove) is removed
     assert bot.send_message.await_args.kwargs['reply_markup'] is markup
     if not removed:

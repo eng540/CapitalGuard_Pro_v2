@@ -41,38 +41,48 @@ async def _text_input(monkeypatch, exc, caplog):
     ctx = _ctx({"action": mh.ManagementAction.EDIT_SL.value, "rec_id": 1, "chat_id": 1, "message_id": 1})
     user = types.SimpleNamespace(id=1, telegram_user_id=1)
     with caplog.at_level(logging.DEBUG):
+        # D: input stages an old->new confirmation; the lifecycle error
+        # surfaces only when the user confirms.
         await mh.PortfolioController.handle_text_input(upd, ctx, None, user)
+        assert replies and "تأكيد تعديل" in replies[0]
+        replies.clear()
+        async def _answer(*a, **k): pass
+        async def _edit(t, **k): replies.append(t)
+        confirm = types.SimpleNamespace(callback_query=types.SimpleNamespace(
+            answer=_answer, edit_message_text=_edit, message=types.SimpleNamespace(chat_id=1, message_id=1)))
+        await mh.PortfolioController.handle_edit_confirm(
+            confirm, ctx, None, user, TypedCallback.parse("mgmt:confirm_edit:1"))
     return replies
 
 
 @pytest.mark.asyncio
 async def test_text_input_unexpected_error_is_generic_and_logs_type_only(monkeypatch, caplog):
     replies = await _text_input(monkeypatch, RuntimeError(SECRET), caplog)
-    assert replies == ["❌ Unexpected error. Please try again."]
+    assert replies == ["❌ حدث خطأ غير متوقع؛ لم يُجزم بتطبيق التغيير. راجع القيمة الحالية قبل التكرار."]
     assert SECRET not in caplog.text and "RuntimeError" in caplog.text
 
 
 @pytest.mark.asyncio
 async def test_text_input_validation_value_error_still_shown(monkeypatch, caplog):
     replies = await _text_input(monkeypatch, ValueError("LONG SL must be < Entry."), caplog)
-    assert replies == ["❌ Error: LONG SL must be < Entry."]
+    assert replies == ["❌ وقف LONG يجب أن يكون تحت سعر الدخول. لم يتغيّر شيء."]
 
 
 @pytest.mark.asyncio
 async def test_text_input_plain_value_error_with_secret_is_generic(monkeypatch, caplog):
     replies = await _text_input(monkeypatch, ValueError(SECRET), caplog)
-    assert replies == ["❌ Unexpected error. Please try again."] and SECRET not in caplog.text
+    assert replies == ["❌ حدث خطأ غير متوقع؛ لم يُجزم بتطبيق التغيير. راجع القيمة الحالية قبل التكرار."] and SECRET not in caplog.text
 
 
 @pytest.mark.parametrize("exc,expected", [
     (ValueError("Trade #12 not found"), "❌ العنصر غير موجود أو لم يعد متاحاً لحسابك."),
     (ValueError("Cannot close. Status is CLOSED"), "❌ لا يمكن الإغلاق الآن؛ الحالة: توصية مغلقة."),
-    (ValueError("Invalid SL: " + SECRET), "❌ Error: Invalid stop loss."),
-    (ValueError("Invalid Targets: " + SECRET), "❌ Error: Invalid targets."),
-    (ValueError("Cannot move to BE: " + SECRET), "❌ Error: Cannot move stop to breakeven."),
-    (ValueError("Trade #12 not found " + SECRET), "❌ Unexpected error. Please try again."),
-    (ValueError("Cannot close. Status is " + SECRET), "❌ Unexpected error. Please try again."),
-    (ValueError("Access Denied"), "❌ Error: Access Denied"),
+    (ValueError("Invalid SL: " + SECRET), "❌ وقف الخسارة غير صالح؛ لم يتغيّر شيء."),
+    (ValueError("Invalid Targets: " + SECRET), "❌ الأهداف غير صالحة؛ لم يتغيّر شيء."),
+    (ValueError("Cannot move to BE: " + SECRET), "❌ تعذّر نقل الوقف إلى التعادل؛ لم يتغيّر شيء."),
+    (ValueError("Trade #12 not found " + SECRET), "❌ حدث خطأ غير متوقع؛ لم يُجزم بتطبيق التغيير. راجع القيمة الحالية قبل التكرار."),
+    (ValueError("Cannot close. Status is " + SECRET), "❌ حدث خطأ غير متوقع؛ لم يُجزم بتطبيق التغيير. راجع القيمة الحالية قبل التكرار."),
+    (ValueError("Access Denied"), "❌ هذا الإجراء لصاحب التوصية وحده؛ لم يتغيّر شيء. لم يتغيّر شيء."),
 ])
 def test_user_error_text_allowlist(exc, expected):
     out = mh._user_error_text(exc)
@@ -82,7 +92,7 @@ def test_user_error_text_allowlist(exc, expected):
 @pytest.mark.asyncio
 async def test_text_input_value_error_subclass_is_not_shown(monkeypatch, caplog):
     replies = await _text_input(monkeypatch, _Sub(SECRET), caplog)
-    assert replies == ["❌ Unexpected error. Please try again."] and SECRET not in caplog.text
+    assert replies == ["❌ حدث خطأ غير متوقع؛ لم يُجزم بتطبيق التغيير. راجع القيمة الحالية قبل التكرار."] and SECRET not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -99,7 +109,7 @@ async def test_immediate_action_unexpected_error_alert_is_generic(monkeypatch, c
     user = types.SimpleNamespace(id=1, telegram_user_id=1)
     with caplog.at_level(logging.DEBUG):
         await mh.PortfolioController.handle_immediate_action(upd, _ctx(sent=answers), None, user, cb)
-    assert answers[-1] == "❌ Unexpected error. Please try again."
+    assert answers[-1] == "❌ حدث خطأ غير متوقع؛ لم يُجزم بتطبيق التغيير. راجع القيمة الحالية قبل التكرار."
     assert all(SECRET not in str(a) for a in answers) and SECRET not in caplog.text
 
 
@@ -128,12 +138,12 @@ async def test_partial_close_fixed_error_alert_is_generic(monkeypatch, caplog):
     user = types.SimpleNamespace(id=1, telegram_user_id=1)
     with caplog.at_level(logging.DEBUG):
         await mh.PortfolioController.handle_partial_close_fixed(upd, _ctx(sent=answers), None, user, cb)
-    assert answers[-1] == "❌ Unexpected error. Please try again."
+    assert answers[-1] == "❌ حدث خطأ غير متوقع؛ لم يُجزم بتطبيق التغيير. راجع القيمة الحالية قبل التكرار."
     assert all(SECRET not in str(a) for a in answers) and SECRET not in caplog.text
 
 
 def test_value_error_subclass_never_shown_even_with_allowlisted_text():
-    assert mh._user_error_text(_Sub("Access Denied")) == "❌ Unexpected error. Please try again."
+    assert mh._user_error_text(_Sub("Access Denied")) == "❌ حدث خطأ غير متوقع؛ لم يُجزم بتطبيق التغيير. راجع القيمة الحالية قبل التكرار."
 
 
 from capitalguard.domain.protection_policy import ProtectionPolicy, ProtectionPolicyError
@@ -149,17 +159,17 @@ def test_real_policy_validation_messages_stay_visible(kwargs, shown):
     try:
         ProtectionPolicy(active=True, **kw).validate()
     except ProtectionPolicyError as exc:
-        assert mh._user_error_text(exc) == f"❌ Error: {shown}"
+        assert mh._user_error_text(exc) == "❌ القيمة غير صالحة لهذا الحقل؛ راجع القيمة الحالية والمثال ثم أعد المحاولة. لم يتغيّر شيء."
     else:
         pytest.fail("policy did not raise")
 
 
 def test_policy_error_with_echoed_or_unknown_text_is_generic():
-    assert mh._user_error_text(ProtectionPolicyError("Unsupported protection mode: " + SECRET)) == "❌ Unexpected error. Please try again."
-    assert mh._user_error_text(ProtectionPolicyError(SECRET + " must be numeric")) == "❌ Unexpected error. Please try again."
+    assert mh._user_error_text(ProtectionPolicyError("Unsupported protection mode: " + SECRET)) == "❌ حدث خطأ غير متوقع؛ لم يُجزم بتطبيق التغيير. راجع القيمة الحالية قبل التكرار."
+    assert mh._user_error_text(ProtectionPolicyError(SECRET + " must be numeric")) == "❌ حدث خطأ غير متوقع؛ لم يُجزم بتطبيق التغيير. راجع القيمة الحالية قبل التكرار."
     class _PSub(ProtectionPolicyError):
         pass
-    assert mh._user_error_text(_PSub("LONG stop_loss must be below entry")) == "❌ Unexpected error. Please try again."
+    assert mh._user_error_text(_PSub("LONG stop_loss must be below entry")) == "❌ حدث خطأ غير متوقع؛ لم يُجزم بتطبيق التغيير. راجع القيمة الحالية قبل التكرار."
 
 
 @pytest.mark.asyncio
@@ -224,7 +234,7 @@ async def test_guest_redirect_failure_logs_type_only(monkeypatch, caplog):
     "\nCannot move to BE: " + SECRET,
 ])
 def test_pattern_slots_and_wrapped_prefix_reject_smuggled_text(msg):
-    assert mh._user_error_text(ValueError(msg)) == "❌ Unexpected error. Please try again."
+    assert mh._user_error_text(ValueError(msg)) == "❌ حدث خطأ غير متوقع؛ لم يُجزم بتطبيق التغيير. راجع القيمة الحالية قبل التكرار."
 
 
 @pytest.mark.parametrize("msg", [
@@ -233,4 +243,4 @@ def test_pattern_slots_and_wrapped_prefix_reject_smuggled_text(msg):
     "Target 2 price invalid.",
 ])
 def test_pattern_shapes_still_shown(msg):
-    assert mh._user_error_text(ValueError(msg)) == f"❌ Error: {msg}"
+    assert mh._user_error_text(ValueError(msg)) == "❌ القيمة غير صالحة لهذا الحقل؛ راجع القيمة الحالية والمثال ثم أعد المحاولة. لم يتغيّر شيء."

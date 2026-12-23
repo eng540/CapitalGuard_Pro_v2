@@ -349,3 +349,52 @@ def normalize_edit_targets_text(text: str) -> List[str]:
         else:
             tokens.append(raw)
     return tokens
+
+
+_REC_FIELDS_AR = ("الأصل", "الاتجاه LONG أو SHORT", "سعر الدخول", "وقف الخسارة", "هدف واحد على الأقل")
+
+
+def rec_format_error(text: str) -> str:
+    """Where a /rec line broke, in Arabic, with a recent-market example."""
+    parts = _normalize_text(text or "").split()
+    example = "مثال قريب من السوق (عدّل الأسعار لسعرك الحالي): BTCUSDT LONG 97000 95500 99000@50 101000@50"
+    if len(parts) < 5:
+        missing = _REC_FIELDS_AR[len(parts)] if len(parts) < len(_REC_FIELDS_AR) else _REC_FIELDS_AR[-1]
+        return f"السطر ناقص عند الموضع {len(parts) + 1}: يلزم {missing}. الترتيب: الأصل، الاتجاه، الدخول، الوقف، الأهداف.\n{example}"
+    if parts[1].upper() not in ("LONG", "SHORT"):
+        return f"الموضع 2 (الاتجاه) غير صالح: «{parts[1]}»؛ اكتب LONG أو SHORT.\n{example}"
+    for index, label in ((2, "سعر الدخول"), (3, "وقف الخسارة")):
+        try:
+            if parse_number(parts[index]) <= 0:
+                raise ValueError
+        except Exception:
+            return f"الموضع {index + 1} ({label}) غير صالح: «{parts[index]}»؛ اكتب رقماً موجباً.\n{example}"
+    for offset, token in enumerate(parts[4:], start=5):
+        try:
+            if not parse_targets_list([token]):
+                raise ValueError
+        except Exception:
+            return (f"الموضع {offset} (هدف) غير صالح: «{token}»؛ اكتب سعر الهدف، "
+                    f"وحصته بعد @ إن أردتها مثل 99000@50.\n{example}")
+    return f"تعذّرت قراءة السطر. الترتيب: الأصل، الاتجاه، الدخول، الوقف، الأهداف.\n{example}"
+
+
+def editor_format_error(text: str) -> str:
+    """Which named Arabic editor line is missing/invalid."""
+    labels = {"asset": "الأصل", "side": "الاتجاه", "entry": "الدخول",
+              "stop_loss": "وقف الخسارة", "targets": "الأهداف"}
+    seen = {}
+    for raw_line in (text or "").strip().split("\n"):
+        line = _normalize_text(raw_line)
+        if ":" in line:
+            key, value = line.split(":", 1)
+            seen[key.strip().lower()] = value.strip()
+    aliases = {"asset": ("asset", "symbol", "أصل", "رمز"), "side": ("side", "type", "اتجاه", "نوع"),
+               "entry": ("entry", "سعر الدخول", "دخول"), "stop_loss": ("stop_loss", "stop", "sl", "وقف الخسارة", "وقف"),
+               "targets": ("targets", "tps", "أهداف", "اهداف")}
+    missing = [labels[k] for k, names in aliases.items() if not any(seen.get(n) for n in names)]
+    example = ("مثال قريب من السوق (عدّل الأسعار لسعرك الحالي):\n"
+               "الأصل: BTCUSDT\nالاتجاه: LONG\nالدخول: 97000\nوقف الخسارة: 95500\nالأهداف: 99000@50 101000@50")
+    if missing:
+        return "المحرر ناقص عند سطر: " + "، ".join(missing) + ".\n" + example
+    return "تعذّرت قراءة قيمة في المحرر؛ راجع الأرقام والاتجاه LONG أو SHORT.\n" + example

@@ -26,6 +26,7 @@ from .keyboards import VISUAL_CREATOR_ENTRY_TEXT
 from .owner_web_app_menu import configured_web_app_origin
 from .auth import require_active_user, require_analyst_user
 from .privacy_notice import before_start_storage, privacy_cmd, send_privacy_notice
+from . import private_face as pf
 from . import role_menu
 from capitalguard.application.services.trade_service import TradeService
 from capitalguard.application.services.plan_source_access import authorize_plan_source, carries_plan
@@ -58,15 +59,15 @@ def get_main_menu_keyboard(is_analyst: bool = False, is_admin: bool = False, *, 
         # Send the existing private bot entry text; /newrec's menu then offers the
         # existing signed inline Web App and all other methods.
         keyboard.append([KeyboardButton(VISUAL_CREATOR_ENTRY_TEXT)])
-        keyboard.append([KeyboardButton("📂 My Portfolio"), KeyboardButton("/channels")])
+        keyboard.append([KeyboardButton("📂 محفظتي"), KeyboardButton("/channels")])
     else:
-        keyboard.append([KeyboardButton("📂 My Portfolio"), KeyboardButton("📱 Web Portfolio")])
+        keyboard.append([KeyboardButton("📂 محفظتي"), KeyboardButton("📱 محفظة الويب")])
         if test_layout:
             keyboard.append([KeyboardButton("/mytrades"), KeyboardButton("/log")])
-        keyboard.append([KeyboardButton("💎 ترقية لمحلل (Upgrade)")])
-    keyboard.append([KeyboardButton("📚 /commands"), KeyboardButton("/help")])
+        keyboard.append([KeyboardButton("🎓 طلب الترقية إلى محلل")])
+    keyboard.append([KeyboardButton("📚 دليل الأوامر"), KeyboardButton("/help")])
     if is_admin and not test_layout:
-        keyboard.append([KeyboardButton("🛠️ /admin")])
+        keyboard.append([KeyboardButton("🛠️ لوحة الإدارة")])
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
 
 def keyboard_for_menu(menu):
@@ -79,12 +80,6 @@ async def _dispatch_menu(update, context, account, dispatch):
     user = role_menu.private_user(update)
     if user is None:
         await dispatch(role_menu.Menu(), None)
-        return
-    if not role_menu.is_test_menu_actor(user.id):
-        # Every user's authenticated private reply can show their role menu.
-        # Keep provider-side command writes limited to existing legacy scope.
-        menu = role_menu.menu_for(update, account)
-        await dispatch(menu, keyboard_for_menu(menu))
         return
     await role_menu.refresh_display(context.bot, user.id, language=getattr(user, 'language_code', None), dispatch=dispatch)
 
@@ -103,7 +98,7 @@ def get_portfolio_inline_keyboard() -> InlineKeyboardMarkup | None:
     if base_url is None:
         return None
     return InlineKeyboardMarkup([[InlineKeyboardButton(
-        "📱 Open Web Portfolio", web_app=WebAppInfo(url=f"{base_url}/portfolio"),
+        "📱 فتح محفظة الويب", web_app=WebAppInfo(url=f"{base_url}/portfolio"),
     )]])
 
 # --- Helper: Check Channel Membership (Enhanced) ---
@@ -448,17 +443,10 @@ async def _standard_start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
     is_subscribed = await _check_channel_membership(update, context, user.id, settings.TELEGRAM_CHAT_ID)
 
     if not is_subscribed:
-        invite_link = settings.TELEGRAM_CHANNEL_INVITE_LINK or "https://t.me/YourChannel"
-        msg = (
-            f"👋 Welcome, <b>{_h(user.first_name)}</b>!\n\n"
-            "🔒 <b>Access Restricted</b>\n"
-            "To use CapitalGuard, you must subscribe to our updates channel.\n"
-        )
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("📢 Join Channel", url=invite_link)],
-            [InlineKeyboardButton("🔄 Verify & Start", callback_data="verify_sub")]
-        ])
-        if (private_user := role_menu.private_user(update)) is not None and role_menu.is_test_menu_actor(private_user.id):
+        title = await pf.updates_channel_title(context.bot, settings.TELEGRAM_CHAT_ID)
+        msg, kb = pf.subscription_refusal(
+            title, pf.real_invite_link(settings.TELEGRAM_CHANNEL_INVITE_LINK))
+        if (private_user := role_menu.private_user(update)) is not None:
             await role_menu.clear_display(context.bot, private_user.id, language=getattr(private_user, 'language_code', None))
         await update.message.reply_html(msg, reply_markup=kb)
         return
@@ -479,92 +467,49 @@ async def _standard_start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
         is_admin = str(user.id) == str(getattr(settings, "TELEGRAM_ADMIN_CHAT_ID", ""))
         role_title = "محلل 🎓" if is_analyst else "متداول 💼"
         welcome = (
-            f"✅ <b>تم تفعيل الوصول</b>\n"
-            f"👤 الحساب: <b>{_h(user.first_name)}</b>\n"
-            f"🔰 الدور: <b>{role_title}</b>\n\n"
-            "جاهز لإدارة محفظتك."
+            f"✅ <b>أهلاً بك في CapitalGuard، {_h(user.first_name)}</b> — تم تفعيل الوصول.\n"
+            f"🔰 دورك: <b>{role_title}</b>\n\n"
+            + ("خطوتك التالية: ألصق نص توصية هنا لإنشائها الآن، أو افتح /newrec."
+               if is_analyst else "خطوتك التالية: محفظتك ومتابعاتك في /myportfolio.")
         )
         await update.message.reply_html(welcome, reply_markup=get_main_menu_keyboard(is_analyst, is_admin))
         return
 
     def welcome(menu):
-        role_title = 'محلل 🎓' if menu.analyst else 'متداول 💼' if menu.trader else 'غير محدد'
-        return (f'✅ <b>تم تفعيل الوصول</b>\n👤 الحساب: <b>{_h(user.first_name)}</b>\n'
-                f'🔰 الدور: <b>{role_title}</b>\n\nجاهز لإدارة محفظتك.')
+        if menu.owner:
+            role_title, nxt = 'مالك النظام 🛠️', 'خطوتك التالية: لوحة الإدارة من /admin، أو إنشاء توصية من القائمة.'
+        elif menu.analyst:
+            role_title, nxt = 'محلل 🎓', 'خطوتك التالية: ألصق نص توصية هنا لإنشائها الآن، أو افتح /newrec لطرق الإنشاء، ومنشوراتك في /myportfolio.'
+        else:
+            role_title, nxt = 'متداول 💼', 'خطوتك التالية: محفظتك ومتابعاتك في /myportfolio، وصفقاتك في /mytrades.'
+        return (f'✅ <b>أهلاً بك في CapitalGuard، {_h(user.first_name)}</b> — تم تفعيل الوصول.\n'
+                f'🔰 دورك: <b>{role_title}</b>\n\n{nxt}')
     await _reply_with_menu(update, context, welcome, account=db_user)
 
 
 @uow_transaction
 @require_active_user
 async def commands_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
-    """Discoverable role-based command directory; users do not need to memorize commands."""
-    is_analyst = db_user.user_type == UserType.ANALYST
-    is_admin = str(db_user.telegram_user_id) == str(getattr(settings, "TELEGRAM_ADMIN_CHAT_ID", ""))
-    lines = [
-        "<b>📚 دليل أوامر CapitalGuard</b>",
-        "",
-        "<b>الأوامر العامة</b>",
-        "/start — إعادة التشغيل والتحقق",
-        "/myportfolio: المحفظة وإدارة العناصر",
-        "/mytrades: ملخص صفقاتي الشخصية",
-        "/portfolio: فتح محفظة الويب",
-        "/export — تصدير CSV",
-        "/help — مساعدة مختصرة",
-        "/find_analysts — اكتشاف المحللين ومقارنة المؤهلين",
-        "/compare_analyst — مقارنة المحلل حسب القناة",
-        "أرسل أي رسالة قناة معاد توجيهها هنا — تدقيق تاريخي تلقائي",
-        "/historical_channels — عرض قنوات التدقيق التاريخي",
-        "/historical_forward_status — حالة الدفعة اليدوية الحالية",
-        "/historical_forward_start — مسار مراجعة تاريخية مضبوط",
+    """Role directory from the one inventory behind the native Telegram menu:
+    available commands only, restricted ones hidden, operations separated."""
+    menu = role_menu.menu_for(update, db_user)
+    if not menu.private:
+        await update.message.reply_html(role_menu.GROUP_GUIDE)
+        return
+    rows = [[InlineKeyboardButton("📂 محفظتي", callback_data="mgmt:hub"),
+             InlineKeyboardButton("❓ المساعدة", callback_data="pf:help")]]
+    if menu.analyst:
+        rows.insert(0, [InlineKeyboardButton("🚀 إنشاء توصية", callback_data="pf:newrec")])
+    elif menu.trader:
+        rows.append([InlineKeyboardButton("🎓 طلب الترقية إلى محلل", callback_data="upgrade:request")])
+    await update.message.reply_html(role_menu.directory(menu),
+                                    reply_markup=InlineKeyboardMarkup(rows))
 
-    ]
-    if is_analyst:
-        lines.extend([
-            "",
-            "<b>المحلل</b>",
-            "/newrec — إنشاء توصية محلل",
-            "/channels — إدارة القنوات",
-            "/events — أحداث توصية محددة",
-            "/analyst_profile — عرض/تعديل ملف المحلل",
-            "/historical_forward_one — استقبال رسالة واحدة مضبوط",
-            "/historical_forward_finish — مراجعة تجريبية دون إدخال",
-            "/historical_forward_cancel — إلغاء الدفعة دون إدخال بيانات",
-        ])
-    else:
-        lines.extend([
-            "",
-            "<b>المتداول</b>",
-            "/log — تسجيل صفقة شخصية",
-            "سجل صفقاتي — صفقات الإدخال المباشر",
-            "توصيات أتابعها — توصيات المحللين المتابعة",
-            "/events — سجل أحداث صفقة المتداول",
-        ])
-    if is_admin:
-        lines.extend([
-            "",
-            "<b>الإدارة</b>",
-            "/admin — لوحة الإدارة",
-            "/grantaccess &lt;user_id&gt;",
-            "/revokeaccess &lt;user_id&gt;",
-            "/makeanalyst &lt;user_id&gt;",
-            "/backup — نسخة احتياطية",
-            "إرسال ملف SQL — استرجاع بعد تأكيد مزدوج",
-        ])
-    from .admin_commands import _is_admin_private_user
-
-    if _is_admin_private_user(update):
-        lines.extend([
-            "",
-            "<b>مراجعة المالك للسجل التاريخي</b>",
-            "/historical_forward_review: قرار المالك قبل الإدخال",
-            "/historical_forward_ingest: إدخال الأدلة المعتمدة فقط",
-        ])
-    await update.message.reply_html("\n".join(lines))
 
 @uow_transaction
 async def verify_subscription_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, **kwargs):
     query = update.callback_query
-    await query.answer("Checking...")
+    await query.answer("جارٍ التحقق من الاشتراك…")
     
     user = query.from_user
     repo = UserRepository(db_session)
@@ -587,35 +532,33 @@ async def verify_subscription_callback(update: Update, context: ContextTypes.DEF
         db_user.is_active = True
         db_session.commit()
         
+        title = await pf.updates_channel_title(context.bot, settings.TELEGRAM_CHAT_ID)
         await query.delete_message()
         async def dispatch(_menu, markup):
-            await context.bot.send_message(chat_id=user.id, text='🎉 <b>Verified!</b> Welcome to CapitalGuard.',
+            await context.bot.send_message(chat_id=user.id, text=pf.subscription_verified(title),
                                            parse_mode='HTML', reply_markup=markup if markup is not None else
                                            get_main_menu_keyboard(db_user.user_type == UserType.ANALYST))
         await _dispatch_menu(update, context, db_user, dispatch)
     else:
-        if (private_user := role_menu.private_user(update)) is not None and role_menu.is_test_menu_actor(private_user.id):
+        if (private_user := role_menu.private_user(update)) is not None:
             await role_menu.clear_display(context.bot, private_user.id, language=getattr(private_user, 'language_code', None))
-        await query.edit_message_text(
-            text="❌ <b>Verification Failed.</b>\nPlease join the channel first.",
-            reply_markup=query.message.reply_markup,
-            parse_mode="HTML"
-        )
+        title = await pf.updates_channel_title(context.bot, settings.TELEGRAM_CHAT_ID)
+        text, kb = pf.subscription_failed(title)
+        await query.edit_message_text(text=text, reply_markup=kb, parse_mode="HTML")
 
 UPGRADE_INFO_AR = (
     "🎓 <b>الترقية إلى محلل</b>\n"
-    "حساب المحلل يتيح لك: بث التوصيات إلى قنواتك، إنشاء إشارة بصرياً، وأدوات التحليل المتقدمة.\n"
-    "الترقية مجانية وتُراجَع يدوياً من الإدارة.\n\n"
-    "اضغط الزر أدناه لإرسال طلبك، وسيصلك الرد هنا."
+    "حساب المحلل يتيح لك: نشر التوصيات إلى قنواتك، والإنشاء البصري، وأدوات التحليل.\n"
+    "طلبك يُحفظ ويبقى حتى يقرر المالك، ويصلك القرار هنا، وإن رُفض وصلك سببه المسجل.\n\n"
+    "اضغط الزر أدناه لإرسال طلبك."
 )
 UPGRADE_ALREADY_AR = "🎓 حسابك محلل بالفعل. لا حاجة لطلب ترقية."
-UPGRADE_SENT_AR = "📨 تم إرسال طلب الترقية إلى الإدارة. سيصلك إشعار هنا عند القرار."
-UPGRADE_WAIT_AR = "⏳ طلبك قيد المراجعة بالفعل. يمكنك إعادة الطلب بعد قليل إن لم يصلك رد."
-UPGRADE_NO_ADMIN_AR = "⚠️ تعذّر إرسال الطلب الآن لأن جهة المراجعة غير مهيّأة. حاول لاحقاً."
-UPGRADE_APPROVED_AR = "🎉 تمت ترقية حسابك إلى محلل. أرسل /start لتحديث القائمة."
-UPGRADE_REJECTED_AR = "ℹ️ لم تتم الموافقة على طلب الترقية حالياً. يمكنك التواصل مع الإدارة لمعرفة السبب."
-UPGRADE_COOLDOWN_SECONDS = 600
-_UPGRADE_REQUESTS: dict = {}
+UPGRADE_SENT_AR = "📨 حُفظ طلب الترقية وأُرسل إلى المالك. يبقى طلبك قائماً حتى القرار، وسيصلك هنا."
+UPGRADE_WAIT_AR = "⏳ طلبك السابق ما يزال قائماً بانتظار قرار المالك. لا حاجة لطلب جديد؛ سيصلك القرار هنا."
+UPGRADE_NO_ADMIN_AR = pf.refusal(
+    "لم يُرسل طلب الترقية", "جهة مراجعة الطلبات غير مهيأة في إعدادات النظام الآن.",
+    "حاول لاحقاً؛ لم يُحفظ طلب ناقص.")
+UPGRADE_APPROVED_AR = "🎉 تمت ترقية حسابك إلى محلل. أرسل /start لتحديث قائمتك، أو ألصق نص توصية لإنشائها الآن."
 
 
 def _upgrade_admin_chat_id():
@@ -626,92 +569,149 @@ def _upgrade_admin_chat_id():
         return None
 
 
+def _pending_upgrade(session, telegram_user_id):
+    from capitalguard.infrastructure.db.models import AnalystUpgradeRequest
+    return (session.query(AnalystUpgradeRequest)
+            .filter(AnalystUpgradeRequest.telegram_user_id == telegram_user_id,
+                    AnalystUpgradeRequest.status == "pending")
+            .order_by(AnalystUpgradeRequest.id.desc()).first())
+
+
 @uow_transaction
 @require_active_user
 async def request_analyst_upgrade(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
     if db_user.user_type == UserType.ANALYST:
         await update.message.reply_html(UPGRADE_ALREADY_AR)
         return
+    if _pending_upgrade(db_session, db_user.telegram_user_id) is not None:
+        await update.message.reply_html(UPGRADE_WAIT_AR)
+        return
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("📨 إرسال طلب الترقية", callback_data="upgrade:request")]])
     await update.message.reply_html(UPGRADE_INFO_AR, reply_markup=kb)
 
 
 async def upgrade_request_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """User pressed 'send request': notify the admin chat once per cooldown and tell the user what happened."""
+    """Persist the request first (durable), then notify the owner once."""
+    from capitalguard.infrastructure.db.models import AnalystUpgradeRequest
+    from capitalguard.infrastructure.db.uow import session_scope
     query = update.callback_query
     user = update.effective_user
     await query.answer()
     admin_id = _upgrade_admin_chat_id()
     if admin_id is None:
-        await query.edit_message_text(UPGRADE_NO_ADMIN_AR)
+        await query.edit_message_text(UPGRADE_NO_ADMIN_AR, parse_mode="HTML")
         return
-    now = time.monotonic()
-    last = _UPGRADE_REQUESTS.get(user.id)
-    if last is not None and now - last < UPGRADE_COOLDOWN_SECONDS:
-        await query.edit_message_text(UPGRADE_WAIT_AR)
-        return
-    uname = f"@{user.username}" if getattr(user, "username", None) else "-"
+    with session_scope() as session:
+        account = UserRepository(session).find_by_telegram_id(user.id)
+        if account is not None and account.user_type == UserType.ANALYST:
+            await query.edit_message_text(UPGRADE_ALREADY_AR, parse_mode="HTML")
+            return
+        if _pending_upgrade(session, user.id) is not None:
+            await query.edit_message_text(UPGRADE_WAIT_AR, parse_mode="HTML")
+            return
+        row = AnalystUpgradeRequest(telegram_user_id=user.id, status="pending")
+        session.add(row)
+        session.flush()
+        request_id = row.id
+    uname = f"@{user.username}" if getattr(user, "username", None) else "بلا اسم مستخدم"
     text = (
         "📥 <b>طلب ترقية إلى محلل</b>\n"
-        f"الاسم: {_h(user.first_name)}\n"
-        f"المعرّف: <code>{user.id}</code> · {_h(uname)}"
+        f"الاسم: {_h(user.first_name)} · {_h(uname)}\n"
+        "الطلب محفوظ ويبقى حتى قرارك. الرفض يتطلب سبباً مسجلاً يصل صاحبه."
     )
     kb = InlineKeyboardMarkup([[
-        InlineKeyboardButton("✅ موافقة", callback_data=f"upgrade:ok:{user.id}"),
-        InlineKeyboardButton("❌ رفض", callback_data=f"upgrade:no:{user.id}"),
+        InlineKeyboardButton("✅ موافقة", callback_data=f"upgrade:ok:{request_id}"),
+        InlineKeyboardButton("❌ رفض بسبب", callback_data=f"upgrade:no:{request_id}"),
     ]])
     try:
         await context.bot.send_message(chat_id=admin_id, text=text, parse_mode="HTML", reply_markup=kb)
     except Exception as exc:
-        log.warning("upgrade request not delivered: error_type=%s", type(exc).__name__)
-        await query.edit_message_text(UPGRADE_NO_ADMIN_AR)
+        # The durable request stands; the owner sees it on next review. Tell
+        # the requester the truth: saved, notification retry is ours.
+        log.warning("upgrade request notice not delivered: error_type=%s", type(exc).__name__)
+        await query.edit_message_text(
+            "📨 حُفظ طلب الترقية، وتعذّر إشعار المالك لحظياً؛ سيظهر له عند مراجعته. يبقى طلبك قائماً حتى القرار.",
+            parse_mode="HTML")
         return
-    _UPGRADE_REQUESTS[user.id] = now
-    await query.edit_message_text(UPGRADE_SENT_AR)
+    await query.edit_message_text(UPGRADE_SENT_AR, parse_mode="HTML")
+
+
+UPGRADE_REJECT_REASONS = {
+    "channel": "لا توجد قناة توصيات مرتبطة بحسابك بعد؛ اربط قناتك ثم أعد الطلب.",
+    "activity": "لا نشاط نشر مثبتاً بعد؛ انشر في قناتك فترة ثم أعد الطلب.",
+    "info": "معلومات الطلب غير مكتملة؛ حدّث ملفك ثم أعد الطلب.",
+}
 
 
 async def upgrade_decision_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Admin pressed approve/reject. Only the configured admin chat can decide."""
+    """Owner decision on a durable request. Rejection requires a recorded
+    reason chosen here, and that reason is delivered to the requester."""
+    from datetime import datetime, timezone
+    from capitalguard.infrastructure.db.models import AnalystUpgradeRequest
     from capitalguard.infrastructure.db.uow import session_scope
     query = update.callback_query
     admin_id = _upgrade_admin_chat_id()
     if admin_id is None or update.effective_user is None or update.effective_user.id != admin_id:
-        await query.answer("غير مصرّح", show_alert=True)
+        await query.answer("هذا القرار لمالك النظام وحده.", show_alert=True)
+        return
+    parts = (query.data or "").split(":")
+    try:
+        verdict, request_id = parts[1], int(parts[2])
+        reason_key = parts[3] if len(parts) > 3 else None
+    except (IndexError, ValueError):
+        await query.answer(pf.orphan_button_text().split("\n")[0], show_alert=True)
+        return
+    if verdict == "no" and reason_key is None:
+        kb = InlineKeyboardMarkup(
+            [[InlineKeyboardButton(label, callback_data=f"upgrade:no:{request_id}:{key}")]
+             for key, label in (("channel", "لا قناة مرتبطة"), ("activity", "لا نشاط نشر مثبت"),
+                                ("info", "معلومات غير مكتملة"))])
+        await query.answer()
+        await query.edit_message_text(
+            "اختر سبب الرفض المسجل؛ سيصل هذا السبب إلى صاحب الطلب كما هو.",
+            reply_markup=kb)
         return
     await query.answer()
-    try:
-        _, verdict, raw_id = (query.data or "").split(":", 2)
-        target = int(raw_id)
-    except ValueError:
-        return
+    with session_scope() as session:
+        row = session.get(AnalystUpgradeRequest, request_id)
+        if row is None or row.status != "pending":
+            await query.edit_message_text("هذا الطلب حُسم من قبل أو لم يعد قائماً؛ لم يتغيّر شيء.")
+            return
+        target = row.telegram_user_id
+        row.decided_by_telegram_id = admin_id
+        row.decided_at = datetime.now(timezone.utc)
+        if verdict == "ok":
+            account = UserRepository(session).find_by_telegram_id(target)
+            if account is None:
+                await query.edit_message_text("⚠️ حساب صاحب الطلب غير موجود؛ بقي الطلب قائماً.")
+                return
+            account.user_type = UserType.ANALYST.value
+            row.status = "approved"
+            result = "✅ تمت الموافقة والترقية، وأُشعر صاحب الطلب."
+        else:
+            row.status = "rejected"
+            row.decision_reason = UPGRADE_REJECT_REASONS.get(reason_key, UPGRADE_REJECT_REASONS["info"])
+            result = f"❌ رُفض الطلب بسبب مسجل: {row.decision_reason}"
+        reason = row.decision_reason
     if verdict == "ok":
-        with session_scope() as s:
-            u = UserRepository(s).find_by_telegram_id(target)
-            if u is None:
-                result = "⚠️ المستخدم غير موجود."
-            elif u.user_type == UserType.ANALYST:
-                result = "ℹ️ المستخدم محلل بالفعل."
-            else:
-                u.user_type = UserType.ANALYST.value
-                result = "✅ تمت الترقية."
-        if result.startswith("✅"):
-            async def notify_approved(_menu, markup):
-                await context.bot.send_message(chat_id=target, text=UPGRADE_APPROVED_AR, reply_markup=markup)
-            try:
-                if role_menu.is_test_menu_actor(target):
-                    await role_menu.refresh_display(context.bot, target, dispatch=notify_approved)
-                else:
-                    await context.bot.send_message(chat_id=target, text=UPGRADE_APPROVED_AR)
-            except Exception as exc:
-                log.warning("upgrade notice not delivered: error_type=%s", type(exc).__name__)
-    else:
-        result = "❌ تم الرفض."
+        async def notify_approved(_menu, markup):
+            await context.bot.send_message(chat_id=target, text=UPGRADE_APPROVED_AR, reply_markup=markup)
         try:
-            await context.bot.send_message(chat_id=target, text=UPGRADE_REJECTED_AR)
+            await role_menu.refresh_display(context.bot, target, dispatch=notify_approved)
         except Exception as exc:
             log.warning("upgrade notice not delivered: error_type=%s", type(exc).__name__)
-    _UPGRADE_REQUESTS.pop(target, None)
+    else:
+        try:
+            await context.bot.send_message(
+                chat_id=target,
+                text=pf.refusal("لم تتم الموافقة على طلب الترقية", reason,
+                                "عالج السبب ثم أعد الطلب من /upgrade متى شئت؛ حسابك المتداول يعمل كما هو.",
+                                contact="مالك النظام"),
+                parse_mode="HTML")
+        except Exception as exc:
+            log.warning("upgrade rejection notice not delivered: error_type=%s", type(exc).__name__)
     await query.edit_message_text(f"{query.message.text}\n\n{result}")
+
 
 @uow_transaction
 @require_active_user
@@ -719,34 +719,55 @@ async def portfolio_webapp_handler(update: Update, context: ContextTypes.DEFAULT
     # ✅ FIX: Pass explicit boolean for analyst check
     is_analyst = (db_user.user_type == UserType.ANALYST)
     
+    kb = get_portfolio_inline_keyboard()
+    if kb is None:
+        await update.message.reply_html(pf.refusal(
+            "لم تُفتح محفظة الويب", "رابط صفحة الويب غير مهيأ في إعدادات النظام الآن.",
+            "محفظتك داخل البوت متاحة من /myportfolio."))
+        return
     await update.message.reply_text(
-        "👇 <b>Visual Portfolio</b>\nTap below:",
-        reply_markup=get_portfolio_inline_keyboard(),
+        "📱 <b>محفظة الويب</b>\nافتحها بالزر أدناه؛ تظهر صفقاتك ومتابعاتك بعد التحقق من هويتك.",
+        reply_markup=kb,
         parse_mode="HTML"
     )
 
-HELP_TEXT = (
-    "<b>المساعدة وطريقة إرسال توصية</b>\n"
-    "أعد توجيه التوصية من قناتها الأصلية، نصًا أو صورة، للحصول على القراءة والتحليل.\n"
-    "ألصق نص توصيتك مباشرة إذا كان حسابك مخوّلاً: تفتح معاينة قابلة للتعديل، ولا يُحفظ أو يُنشر شيء قبل اعتمادك.\n"
-    "للقراءة فقط استخدم /audit_text قبل إرسال النص. وإعادة التوجيه تبقى للتدقيق؛ والصورة المباشرة للقراءة فقط.\n\n"
-    "مثال نصي:\n"
-    "<code>BTCUSDT LONG entry 60000 stop 59500 tp 60500 61000</code>\n"
-    "اذكر الأصل والاتجاه والدخول ووقف الخسارة والأهداف.\n"
-    "إذا ظهرت رسالة جارٍ المعالجة، لا تعِد الإرسال؛ ستصلك النتيجة عند الانتهاء.\n\n"
-    "/start - البداية\n/portfolio - المحفظة\n/export - تصدير CSV\n"
-    "للمحللين: /newrec - توصية جديدة، /channels - إدارة القنوات"
-)
-
-
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # Static help contains no account data and needs no DB lookup or account transaction. In particular, a busy DB
-    # must not make the user wait to learn how to send a signal. Protected commands retain their own authorization.
+    # Role-aware help; the lookup is best-effort so a busy DB never blocks it.
+    role = "guest"
+    user = role_menu.private_user(update)
+    if user is not None:
+        try:
+            account = role_menu.read_committed_account(user.id)
+            menu = role_menu.menu_for(update, account)
+            role = "owner" if menu.owner else "analyst" if menu.analyst else "trader" if menu.trader else "guest"
+        except Exception as exc:
+            log.warning("help role lookup failed: error_type=%s", type(exc).__name__)
     if update.message:
         await update.message.reply_html(
-            HELP_TEXT,
+            pf.help_text(role),
             reply_parameters=ReplyParameters(message_id=update.message.message_id, allow_sending_without_reply=True),
         )
+
+
+async def private_face_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """pf:help / pf:newrec action buttons from /commands."""
+    query = update.callback_query
+    await query.answer()
+    if query.data == "pf:newrec":
+        # The button does its real act: it opens the creation methods with
+        # working method buttons (same entry as /newrec), never text alone.
+        from capitalguard.interfaces.telegram.keyboards import main_creation_keyboard as creation_methods_keyboard
+        await context.bot.send_message(chat_id=query.from_user.id, text=pf.CREATION_METHODS_TEXT,
+                                       parse_mode="HTML", reply_markup=creation_methods_keyboard())
+        return
+    role = "guest"
+    try:
+        menu = role_menu.menu_for(update, role_menu.read_committed_account(query.from_user.id))
+        role = "owner" if menu.owner else "analyst" if menu.analyst else "trader" if menu.trader else "guest"
+    except Exception as exc:
+        log.warning("help role lookup failed: error_type=%s", type(exc).__name__)
+    await context.bot.send_message(chat_id=query.from_user.id, text=pf.help_text(role), parse_mode="HTML")
+
 
 CHANNELS_EMPTY_TEXT = (
     "📭 <b>لا توجد قنوات مرتبطة بحسابك.</b>\n\n"
@@ -763,14 +784,18 @@ async def channels_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_se
     if not channels:
         await _reply_with_menu(update, context, CHANNELS_EMPTY_TEXT, account=db_user, baseline_markup=get_main_menu_keyboard(True))
         return
-    lines = ["<b>📡 Linked Channels:</b>"]
+    lines = ["<b>📡 قنواتك المرتبطة</b>"]
     for ch in channels:
-        lines.append(f"• {_h(ch.title)} ({'Active' if ch.is_active else 'Inactive'})")
+        state = "مفعّلة للنشر" if ch.is_active else "غير مفعّلة للنشر — فعّلها من إدارة القنوات أو أعد الربط"
+        lines.append(f"• <b>{_h(ch.title)}</b> — {state}")
+    lines.append("\n" + pf.channel_link_word_text())
     await _reply_with_menu(update, context, "\n".join(lines), account=db_user, baseline_markup=get_main_menu_keyboard(True))
 
 def _parse_profile_updates(raw: str) -> dict[str, object]:
     """Parse `key=value | key=value` profile edits without accepting unknown fields."""
     aliases = {
+        "الاسم": "public_name", "الوصف": "bio", "السوق": "specialty_market",
+        "الأسلوب": "strategy_style", "الظهور": "is_public",
         "name": "public_name",
         "public_name": "public_name",
         "bio": "bio",
@@ -790,11 +815,11 @@ def _parse_profile_updates(raw: str) -> dict[str, object]:
             key, separator, value = part.partition(":")
         normalized = aliases.get(key.strip().lower())
         if not normalized or not value.strip():
-            raise ValueError("استخدم الحقول: name, bio, market, style, public")
+            raise ValueError("استخدم الحقول العربية: الاسم، الوصف، السوق، الأسلوب، الظهور")
         if normalized == "is_public":
             flag = value.strip().lower()
             if flag not in {"yes", "no", "true", "false", "نعم", "لا"}:
-                raise ValueError("public يجب أن تكون yes أو no")
+                raise ValueError("الظهور يجب أن يكون: نعم أو لا")
             updates[normalized] = flag in {"yes", "true", "نعم"}
         else:
             updates[normalized] = value.strip()
@@ -818,18 +843,22 @@ async def analyst_profile_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
             profile = service.get_or_create(db_session, db_user)
             db_session.commit()
             prefix = "📋 ملف المحلل الحالي"
-        updated_at = profile.profile_updated_at.isoformat() if profile.profile_updated_at else "غير متاح"
-        lines = [
-            f"<b>{prefix}</b>",
-            f"الاسم: <code>{html.escape(profile.public_name or db_user.first_name or db_user.analyst_code or '')}</code>",
-            f"السوق: <code>{html.escape(profile.specialty_market or 'غير محدد')}</code>",
-            f"الأسلوب: <code>{html.escape(profile.strategy_style or 'غير محدد')}</code>",
-            f"عام: <code>{'yes' if profile.is_public else 'no'}</code>",
-            f"آخر تحديث: <code>{html.escape(updated_at)}</code>",
-        ]
+        lines = [f"<b>{prefix}</b>"]
+        name = profile.public_name or db_user.first_name
+        if name:
+            lines.append(f"الاسم المعروض: <b>{html.escape(name)}</b>")
+        if profile.specialty_market:
+            lines.append(f"السوق: {html.escape(profile.specialty_market)}")
+        if profile.strategy_style:
+            lines.append(f"الأسلوب: {html.escape(profile.strategy_style)}")
+        lines.append("الملف ظاهر في اكتشاف المحللين." if profile.is_public
+                     else "الملف غير ظاهر في اكتشاف المحللين.")
+        if profile.profile_updated_at:
+            lines.append(f"آخر تحديث: {pf.aden_time(profile.profile_updated_at)}")
         if profile.bio:
             lines.append(f"الوصف: {html.escape(profile.bio)}")
-        lines.append("\nالتعديل: <code>/analyst_profile name=... | bio=... | market=... | style=... | public=yes</code>")
+        lines.append("\nللتعديل افتح صفحة ملفك في الويب من محفظة الويب، أو أرسل الحقول العربية: "
+                     "<code>/analyst_profile الاسم: … | الوصف: … | السوق: … | الأسلوب: … | الظهور: نعم</code>")
         await update.message.reply_html("\n".join(lines))
     except ValueError as exc:
         await update.message.reply_html(f"⚠️ {html.escape(_safe_value_error_text(exc, _PROFILE_ERROR_PATTERNS))}")
@@ -879,11 +908,13 @@ async def _events_reply(message, text, *, result=False):
 async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
     set_events_route_stage(EventsRouteStage.AUTHORIZED_HANDLER_ENTERED)
     if not context.args:
-        await _events_reply(update.message, "الاستخدام: <code>/events R-000013</code> (المعرّف كما يظهر في البطاقة، وهو المفضّل). الرقم المجرّد هو المعرّف الداخلي.")
+        await _events_reply(update.message, "أرسل رقم التوصية كما يظهر على بطاقتها، مثال: <code>/events 1234</code>، وسأعرض سجل أحداثها.")
         return
     record_id = _resolve_events_target(db_session, db_user, context.args[0])
     if record_id is None:
-        await _events_reply(update.message, "⚠️ لم أجد سجلاً بهذا المعرّف ضمن سجلاتك. استخدم المعرّف كما يظهر في البطاقة (مثل <code>R-000013</code> أو <code>REC-...</code>) أو الرقم.")
+        await _events_reply(update.message, pf.refusal(
+            "لم يُعرض سجل أحداث", "لا يوجد سجل بهذا الرقم ضمن سجلاتك أنت.",
+            "استخدم رقم التوصية كما يظهر على بطاقتها، أو افتحها من محفظتك /myportfolio."))
         return
     audit_service = get_service(context, "audit_service", AuditService)
     # Display only: the stored qualified public ref, never the row id.
@@ -983,16 +1014,16 @@ async def find_analysts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     search_tokens = []
     for token in args:
         key, separator, value = token.partition("=")
-        if separator and key.strip().lower() == "days":
+        if separator and key.strip().lower() in ("days", "أيام", "ايام"):
             try:
                 window_days = int(value)
             except ValueError:
-                await update.message.reply_html("⚠️ days يجب أن تكون رقمًا صحيحًا.")
+                await update.message.reply_html("⚠️ مدة النطاق يجب أن تكون رقم أيام صحيحاً، مثال: <code>/find_analysts أيام=30</code>")
                 return
         else:
             search_tokens.append(token)
     if window_days is not None and not 1 <= window_days <= 3650:
-        await update.message.reply_html("⚠️ days يجب أن تكون بين 1 و3650.")
+        await update.message.reply_html("⚠️ مدة النطاق يجب أن تكون بين يوم واحد و3650 يوماً.")
         return
     search = " ".join(search_tokens).strip() or None
     service = AnalystDiscoveryService(minimum_sample_size=5)
@@ -1006,12 +1037,14 @@ async def find_analysts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         window_days=window_days,
     )
     if not records:
-        await update.message.reply_html("📭 لا توجد ملفات محللين مطابقة حاليًا.")
+        await update.message.reply_html(
+            "📭 لا محللين مطابقين حالياً.\n"
+            "جرّب بلا بحث، أو بنطاق أوسع، مثال: <code>/find_analysts أيام=90</code>")
         return
 
     lines = [
-        "<b>🔎 Analyst Discovery</b>",
-        f"<i>Window: {window_days or 'all'} days · العينة الصغيرة تظهر كغير مؤهلة.</i>",
+        "<b>🔎 اكتشاف المحللين</b>",
+        f"<i>النطاق: {f'آخر {window_days} يوماً' if window_days else 'كل السجل'} · العينة الصغيرة لا تُرتَّب بنسبة.</i>",
         "",
     ]
     from capitalguard.application.services.summary_contract import summarize_analyst
@@ -1042,15 +1075,18 @@ async def find_analysts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         unknown = contract["inputs"]["breakdown"].get("other_unclassified", 0)
         unknown_line = f"⚠️ سجلات غير مصنفة: {unknown}" if unknown else None
         lines.extend([
-            f"<b>{_h(record['public_name'])}</b> · <code>{_h(record['analyst_code'])}</code>",
+            f"<b>{_h(record['public_name'])}</b>",
             f"مغلقة مقاسة: {measurable['count']} من {measurable['closed_records']} مغلقة (رابحة {measurable['win']} · خاسرة {measurable['loss']} · متعادلة {measurable['breakeven']})",
             ratio_line,
-            f"نشطة: {contract['inputs']['breakdown'].get('active', 0)} · تنتظر: {contract['inputs']['breakdown'].get('pending', 0)}",
-            f"Market: {html.escape(str(record.get('specialty_market') or 'غير محدد'))} | Style: {html.escape(str(record.get('strategy_style') or 'غير محدد'))}",
-            f"Freshness: {record['freshness_days']:.2f} days" if record.get('freshness_days') is not None else "Freshness: no closed outcome yet",
-            *([unknown_line] if unknown_line else []),
-            "",
+            f"نشطة: {contract['inputs']['breakdown'].get('active', 0)} · تنتظر التفعيل: {contract['inputs']['breakdown'].get('pending', 0)}",
         ])
+        if record.get('specialty_market') or record.get('strategy_style'):
+            lines.append(" · ".join(x for x in (
+                f"السوق: {html.escape(str(record['specialty_market']))}" if record.get('specialty_market') else "",
+                f"الأسلوب: {html.escape(str(record['strategy_style']))}" if record.get('strategy_style') else "") if x))
+        if record.get('freshness_days') is not None:
+            lines.append(f"آخر نتيجة مغلقة قبل {pf.duration_ar(record['freshness_days'] * 86400)}.")
+        lines.extend([*([unknown_line] if unknown_line else []), ""])
     await update.message.reply_html("\n".join(lines))
 
 @uow_transaction
@@ -1061,7 +1097,8 @@ async def compare_analyst_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
     identity = args[0].strip() if args else ""
     if not identity:
         await update.message.reply_html(
-            "الاستخدام: <code>/compare_analyst AN-000001 days=30 market=Futures asset=BTCUSDT</code>"
+            "أرسل اسم المحلل كما يظهر في الاكتشاف، مثال: <code>/compare_analyst اسم المحلل</code>، "
+            "ويمكن تضييق النطاق: <code>أيام=30</code>."
         )
         return
     analyst = UserRepository(db_session).find_analyst_by_identity(identity)
@@ -1076,13 +1113,15 @@ async def compare_analyst_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
             key, separator, value = token.partition(":")
         if separator and value.strip():
             filters[key.strip().lower()] = value.strip()
+    if "أيام" in filters:
+        filters["days"] = filters.pop("أيام")
     try:
         window_days = int(filters["days"]) if filters.get("days") else None
         if window_days is not None and not 1 <= window_days <= 3650:
             raise ValueError("days range")
     except ValueError:
         # Static text only: int() errors echo the user's raw token.
-        await update.message.reply_html("⚠️ days يجب أن تكون رقمًا بين 1 و3650")
+        await update.message.reply_html("⚠️ مدة النطاق يجب أن تكون رقم أيام بين 1 و3650.")
         return
     channel_codes = {filters["channel"].strip().upper()} if filters.get("channel") else None
     # Channel selection consumes the ONE Core population definition with the same normalized
@@ -1103,13 +1142,20 @@ async def compare_analyst_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
         if channel_codes is None or str(c.channel_code or "").strip().upper() in channel_codes
     ]
     if not rows:
-        await update.message.reply_html("📭 لا توجد قنوات مرتبطة بسجلات هذا المحلل بعد.")
+        await update.message.reply_html(
+            "📭 لا قنوات مرتبطة بسجلات هذا المحلل بعد.\n"
+            "جرّب محللاً آخر من /find_analysts.")
         return
 
+    scope = f"آخر {window_days} يوماً" if window_days else "كل السجل"
+    if filters.get('market'):
+        scope += f" · السوق {filters['market']}"
+    if filters.get('asset'):
+        scope += f" · الأصل {filters['asset']}"
     lines = [
-        f"<b>📊 مقارنة قنوات {_h(analyst.analyst_code)}</b>",
-        f"<i>النطاق: days={_h(filters.get('days', 'all'))} · market={_h(filters.get('market', 'all'))} · asset={_h(filters.get('asset', 'all'))}</i>",
-        "<i>المقارنة وصفية وليست توصية استثمارية؛ لا تُؤهل العينة الصغيرة للترتيب.</i>",
+        f"<b>📊 مقارنة قنوات {_h(analyst.first_name or 'المحلل')}</b>",
+        f"<i>النطاق: {_h(scope)}</i>",
+        "<i>المقارنة وصفية وليست توصية استثمارية؛ العينة الصغيرة لا تُرتَّب بنسبة.</i>",
         "",
     ]
     from capitalguard.application.services.summary_contract import summarize_channel
@@ -1134,7 +1180,7 @@ async def compare_analyst_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
             ratio_line = f"لا تُعرض نسبة فوز: المقاسة {measurable['count']} دون الحد المعتمد {c_eligibility['min_sample']} للقناة المراقبة"
             gate_line = f"⚠️ عينة دون الحد ({measurable['count']}/{c_eligibility['min_sample']})"
         lines.extend([
-            f"<b>{_h(row['channel_code'])}</b> · {_h(row['channel_title'] or 'بدون عنوان')}",
+            f"<b>{_h(row['channel_title'] or 'قناة بلا عنوان')}</b>",
             f"مغلقة مقاسة: {measurable['count']} من {measurable['closed_records']} مغلقة (رابحة {measurable['win']} · خاسرة {measurable['loss']} · متعادلة {measurable['breakeven']})",
             ratio_line,
             f"المدخلات المصنفة: {contract['inputs']['accounted']} من {contract['inputs']['received']}",
@@ -1191,6 +1237,11 @@ async def start_cmd(update, context, *args, **kwargs):
     return await _standard_start_cmd(update, context, *args, **kwargs)
 
 
+async def _admin_panel_entry(update, context):
+    from .admin_commands import admin_panel_cmd
+    await admin_panel_cmd(update, context)
+
+
 def register_commands(app: Application):
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("help", help_cmd))
@@ -1208,11 +1259,14 @@ def register_commands(app: Application):
     app.add_handler(CommandHandler("export", export_cmd, filters=filters.ChatType.PRIVATE))
     
     app.add_handler(CallbackQueryHandler(verify_subscription_callback, pattern="^verify_sub$"))
+    app.add_handler(CommandHandler("upgrade", request_analyst_upgrade))
     app.add_handler(CallbackQueryHandler(upgrade_request_callback, pattern="^upgrade:request$"))
-    app.add_handler(CallbackQueryHandler(upgrade_decision_callback, pattern=r"^upgrade:(ok|no):\d+$"))
+    app.add_handler(CallbackQueryHandler(upgrade_decision_callback, pattern=r"^upgrade:(ok|no):\d+(:[a-z]+)?$"))
+    app.add_handler(CallbackQueryHandler(private_face_callback, pattern=r"^pf:(help|newrec)$"))
 
-    app.add_handler(MessageHandler(filters.Regex(r"^📚 /commands$"), commands_cmd))
-    app.add_handler(MessageHandler(filters.Regex(r"^📂 My Portfolio$"), portfolio_command_entry))
-    app.add_handler(MessageHandler(filters.Regex(r"^📱 Web Portfolio$"), portfolio_webapp_handler))
-    app.add_handler(MessageHandler(filters.Regex(r"^💎 ترقية لمحلل \(Upgrade\)$"), request_analyst_upgrade))
+    app.add_handler(MessageHandler(filters.Regex(r"^📚 دليل الأوامر$"), commands_cmd))
+    app.add_handler(MessageHandler(filters.Regex(r"^📂 محفظتي$"), portfolio_command_entry))
+    app.add_handler(MessageHandler(filters.Regex(r"^📱 محفظة الويب$"), portfolio_webapp_handler))
+    app.add_handler(MessageHandler(filters.Regex(r"^🎓 طلب الترقية إلى محلل$"), request_analyst_upgrade))
+    app.add_handler(MessageHandler(filters.Regex(r"^🛠️ لوحة الإدارة$"), _admin_panel_entry))
 #--- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/interfaces/telegram/commands.py ---

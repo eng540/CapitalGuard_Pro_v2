@@ -42,6 +42,7 @@ from capitalguard.application.services.entitlement_service import EntitlementSer
 from capitalguard.infrastructure.db.backup_service import BackupError, BackupService, RestoreOutcomeUnknown
 from capitalguard.config import settings
 from . import role_menu
+from . import private_face as pf
 
 log = logging.getLogger(__name__)
 
@@ -75,33 +76,35 @@ _CB_CANCEL_RESTORE  = "admin:cancel_restore"
 async def admin_panel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Show the complete administrator command surface in one place."""
     if not _is_admin(update.effective_chat.id):
+        if getattr(update.effective_chat, "type", None) == "private" and update.message:
+            await update.message.reply_html(pf.admin_only_refusal())
         return
     text = (
-        "<b>🛠️ CapitalGuard Admin Panel</b>\n\n"
-        "<b>Users & Roles</b>\n"
+        "<b>🛠️ لوحة إدارة CapitalGuard</b>\n\n"
+        "<b>المستخدمون والأدوار</b>\n"
         "<code>/grantaccess &lt;telegram_user_id&gt;</code> — منح الوصول\n"
         "<code>/revokeaccess &lt;telegram_user_id&gt;</code> — سحب الوصول\n"
         "<code>/makeanalyst &lt;telegram_user_id&gt;</code> — ترقية إلى محلل\n"
         "<code>/grantalpha &lt;telegram_user_id&gt; &lt;FEATURES&gt;</code> — منح Alpha مجاني\n"
         "<code>/setplan &lt;telegram_user_id&gt; &lt;FREE|PRO|ANALYST&gt; [days]</code> — تعيين خطة (بدون دفع)\n"
         "<code>/planusage &lt;telegram_user_id&gt;</code> — عرض الخطة والاستخدام\n\n"
-        "<b>Historical Intake</b>\n"
-        "أرسل أي Forward من قناة إلى الخاص — اكتشاف وتدقيق تلقائي\n"
+        "<b>الاستقبال التاريخي</b>\n"
+        "أعد توجيه أي منشور قناة إلى الخاص — اكتشاف وتدقيق تلقائي\n"
         "<code>/historical_forward_start &lt;channel_code&gt;</code> — فتح دفعة إعادة توجيه\n"
         "<code>/historical_forward_one &lt;channel_code&gt;</code> — استقبال رسالة واحدة\n"
         "<code>/historical_channels</code> — عرض أكواد القنوات ومعرّفات Telegram\n"
         "<code>/historical_forward_status</code> — عرض حالة الدفعة الحالية\n"
-        "<code>/historical_forward_finish</code> — إنشاء Dry-Run للمراجعة\n"
+        "<code>/historical_forward_finish</code> — معاينة الدفعة قبل الإدخال\n"
         "<code>/historical_forward_review BATCH approve|reject</code> — قرار المالك قبل الإدخال\n"
-        "<code>/historical_forward_ingest BATCH</code> — إدخال Evidence بعد الاعتماد\n"
-        "<code>/historical_forward_cancel</code> — إلغاء staging دون إدخال\n\n"
-        "<b>Operations</b>\n"
+        "<code>/historical_forward_ingest BATCH</code> — إدخال الأدلة بعد الاعتماد\n"
+        "<code>/historical_forward_cancel</code> — إلغاء الدفعة دون إدخال\n\n"
+        "<b>التشغيل</b>\n"
         "<code>/backup</code> — إنشاء وإرسال نسخة احتياطية\n"
         "إرسال ملف <code>.sql</code> أو <code>.sql.gz</code> — بدء الاسترجاع بعد تأكيد مزدوج\n\n"
-        "<b>Safety</b>\n"
+        "<b>السلامة</b>\n"
         "الاسترجاع لا يبدأ قبل زر التأكيد، ويجب إيقاف الخدمات قبل استرجاع قاعدة الإنتاج.\n\n"
-        "<b>Audit</b>\n"
-        "راجع Railway Deploy Logs وHealth وMetrics بعد أي عملية حساسة."
+        "<b>التدقيق</b>\n"
+        "راجع سجلات النشر والصحة والمقاييس بعد أي عملية حساسة."
     )
     if not role_menu.is_test_menu_update(update):
         await update.message.reply_html(text)
@@ -142,27 +145,27 @@ async def grant_access_cmd(
     if not _is_admin_private_user(update):
         return
     if not context.args:
-        await update.message.reply_text("Usage: /grantaccess <user_id>")
+        await update.message.reply_text("الاستخدام: /grantaccess ثم معرّف المستخدم")
         return
     try:
         target_user_id = int(context.args[0])
         user_repo = UserRepository(db_session)
         target_user = user_repo.find_by_telegram_id(target_user_id)
         if not target_user:
-            await update.message.reply_text(f"User {target_user_id} not found.")
+            await update.message.reply_text("المستخدم غير موجود في قاعدة البيانات؛ لم يتغيّر شيء.")
             return
         if target_user.is_active:
-            await update.message.reply_text(f"User {target_user_id} already active.")
+            await update.message.reply_text("حساب المستخدم مفعّل أصلاً؛ لم يتغيّر شيء.")
             return
         target_user.is_active = True
         role_menu.queue_after_commit(db_session, getattr(context, "bot", None), target_user_id)
-        await update.message.reply_text(f"✅ Access granted to {target_user_id}.")
+        await update.message.reply_text("✅ مُنح الوصول وفُعّل الحساب.")
         log.info(f"Admin granted access to {target_user_id}.")
     except (ValueError, IndexError):
-        await update.message.reply_text("Invalid User ID.")
+        await update.message.reply_text("معرّف المستخدم غير صالح؛ لم يتغيّر شيء.")
     except Exception as e:
         log.error("grant_access_cmd failed (%s)", type(e).__name__)
-        await update.message.reply_text("An error occurred.")
+        await update.message.reply_text("حدث خطأ؛ لم يُجزم بإتمام العملية. تحقّق من حالة الحساب قبل التكرار.")
 
 
 @uow_transaction
@@ -177,27 +180,27 @@ async def make_analyst_cmd(
     if not _is_admin_private_user(update):
         return
     if not context.args:
-        await update.message.reply_text("Usage: /makeanalyst <user_id>")
+        await update.message.reply_text("الاستخدام: /makeanalyst ثم معرّف المستخدم")
         return
     try:
         target_user_id = int(context.args[0])
         user_repo = UserRepository(db_session)
         target_user = user_repo.find_by_telegram_id(target_user_id)
         if not target_user:
-            await update.message.reply_text(f"User {target_user_id} not found.")
+            await update.message.reply_text("المستخدم غير موجود في قاعدة البيانات؛ لم يتغيّر شيء.")
             return
         if target_user.user_type == UserType.ANALYST:
-            await update.message.reply_text(f"User {target_user_id} is already analyst.")
+            await update.message.reply_text("المستخدم محلل أصلاً؛ لم يتغيّر شيء.")
             return
         target_user.user_type = UserType.ANALYST.value
         role_menu.queue_after_commit(db_session, getattr(context, "bot", None), target_user_id)
-        await update.message.reply_text(f"✅ User {target_user_id} promoted to Analyst.")
+        await update.message.reply_text("✅ رُقّي المستخدم إلى محلل.")
         log.info(f"Admin promoted {target_user_id} to Analyst.")
     except (ValueError, IndexError):
-        await update.message.reply_text("Invalid User ID.")
+        await update.message.reply_text("معرّف المستخدم غير صالح؛ لم يتغيّر شيء.")
     except Exception as e:
         log.error("make_analyst_cmd failed (%s)", type(e).__name__)
-        await update.message.reply_text("An error occurred.")
+        await update.message.reply_text("حدث خطأ؛ لم يُجزم بإتمام العملية. تحقّق من حالة الحساب قبل التكرار.")
 
 
 @uow_transaction
@@ -212,27 +215,27 @@ async def revoke_access_cmd(
     if not _is_admin_private_user(update):
         return
     if not context.args:
-        await update.message.reply_text("Usage: /revokeaccess <user_id>")
+        await update.message.reply_text("الاستخدام: /revokeaccess ثم معرّف المستخدم")
         return
     try:
         target_user_id = int(context.args[0])
         user_repo = UserRepository(db_session)
         target_user = user_repo.find_by_telegram_id(target_user_id)
         if not target_user:
-            await update.message.reply_text(f"User {target_user_id} not found.")
+            await update.message.reply_text("المستخدم غير موجود في قاعدة البيانات؛ لم يتغيّر شيء.")
             return
         if not target_user.is_active:
-            await update.message.reply_text(f"User {target_user_id} already inactive.")
+            await update.message.reply_text("حساب المستخدم غير مفعّل أصلاً؛ لم يتغيّر شيء.")
             return
         target_user.is_active = False
         role_menu.queue_after_commit(db_session, getattr(context, "bot", None), target_user_id)
-        await update.message.reply_text(f"❌ Access revoked for {target_user_id}.")
+        await update.message.reply_text("✅ سُحب الوصول وأُوقف تفعيل الحساب.")
         log.info(f"Admin revoked access for {target_user_id}.")
     except (ValueError, IndexError):
-        await update.message.reply_text("Invalid User ID.")
+        await update.message.reply_text("معرّف المستخدم غير صالح؛ لم يتغيّر شيء.")
     except Exception as e:
         log.error("revoke_access_cmd failed (%s)", type(e).__name__)
-        await update.message.reply_text("An error occurred.")
+        await update.message.reply_text("حدث خطأ؛ لم يُجزم بإتمام العملية. تحقّق من حالة الحساب قبل التكرار.")
 
 
 @uow_transaction
@@ -247,7 +250,7 @@ async def grant_alpha_cmd(
     if not _is_admin(update.effective_chat.id):
         return
     if len(context.args or []) < 2:
-        await update.message.reply_text("Usage: /grantalpha <telegram_user_id> <FEATURE1,FEATURE2> [key=...]")
+        await update.message.reply_text("الاستخدام: /grantalpha ثم معرّف المستخدم ثم المزايا مفصولة بفواصل")
         return
     try:
         target_telegram_id = int(context.args[0])
@@ -271,11 +274,11 @@ async def grant_alpha_cmd(
             metadata={"channel": "telegram_admin", "target_telegram_id": target_telegram_id},
         )
         await update.message.reply_text(
-            f"✅ Alpha grant recorded (zero cost).\nFeatures: {', '.join(grant.feature_code for grant in grants)}"
+            f"✅ سُجّل منح Alpha بلا تكلفة. المزايا: {', '.join(grant.feature_code for grant in grants)}"
         )
     except (ValueError, IndexError) as exc:
         log.warning("grant_alpha_cmd invalid input (%s)", type(exc).__name__)
-        await update.message.reply_text("⚠️ Invalid Alpha grant. Check the arguments.")
+        await update.message.reply_text("⚠️ منح Alpha غير صالح؛ راجع المعرّف والمزايا. لم يُسجّل شيء.")
     except Exception as exc:
         log.error("grant_alpha_cmd failed (%s)", type(exc).__name__)
         await update.message.reply_text("❌ تعذر تسجيل منح Alpha. لم يتم تحصيل أي مبلغ.")
@@ -289,7 +292,7 @@ async def set_plan_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_se
         return
     args = list(context.args or [])
     if len(args) not in (2, 3):
-        await update.message.reply_text("Usage: /setplan <telegram_user_id> <PLAN> [days]")
+        await update.message.reply_text("الاستخدام: /setplan ثم معرّف المستخدم ثم الخطة ثم الأيام اختياراً")
         return
     try:
         target_tid = int(args[0])
@@ -297,22 +300,22 @@ async def set_plan_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_se
         repo = UserRepository(db_session)
         target = repo.find_by_telegram_id(target_tid)
         if target is None:
-            await update.message.reply_text(f"User {target_tid} not found.")
+            await update.message.reply_text("المستخدم غير موجود في قاعدة البيانات؛ لم يتغيّر شيء.")
             return
         actor = repo.find_by_telegram_id(update.effective_user.id)
         key = f"admin-setplan:{update.effective_chat.id}:{update.message.message_id}"
         row, created = EntitlementService(billing_enabled=False).assign_plan(
             db_session, target.id, args[1], actor_user_id=actor.id if actor else None, idempotency_key=key, days=days)
-        until = row.ends_at.date().isoformat() if row.ends_at else "no end date"
-        verb = "assigned" if created else "already recorded"
-        await update.message.reply_text(f"✅ Plan {row.plan_code} {verb} for {target_tid} ({until}). No charge.")
+        until = pf.aden_time(row.ends_at) if row.ends_at else "بلا تاريخ انتهاء"
+        verb = "عُيّنت" if created else "مسجلة من قبل"
+        await update.message.reply_text(f"✅ الخطة {row.plan_code} {verb} للمستخدم (حتى {until}). بلا تحصيل.")
         log.info("Admin plan assignment: user=%s plan=%s created=%s", target_tid, row.plan_code, created)
     except ValueError as exc:
         log.warning("set_plan_cmd invalid input (%s)", type(exc).__name__)
-        await update.message.reply_text("⚠️ Invalid input. Check the user id, the plan name (FREE, PRO, ANALYST) and days.")
+        await update.message.reply_text("⚠️ مدخلات غير صالحة؛ راجع المعرّف واسم الخطة (FREE أو PRO أو ANALYST) والأيام. لم يُسجّل شيء.")
     except Exception as exc:
         log.error("set_plan_cmd failed (%s)", type(exc).__name__)
-        await update.message.reply_text("❌ Could not record the plan.")
+        await update.message.reply_text("❌ تعذّر تسجيل الخطة؛ لم يُجزم بحفظها. تحقّق قبل التكرار.")
 
 
 @uow_transaction
@@ -321,27 +324,33 @@ async def plan_usage_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
     if not _is_admin_private_user(update):
         return
     if len(context.args or []) != 1:
-        await update.message.reply_text("Usage: /planusage <telegram_user_id>")
+        await update.message.reply_text("الاستخدام: /planusage ثم معرّف المستخدم")
         return
     try:
         target_tid = int(context.args[0])
         target = UserRepository(db_session).find_by_telegram_id(target_tid)
         if target is None:
-            await update.message.reply_text(f"User {target_tid} not found.")
+            await update.message.reply_text("المستخدم غير موجود في قاعدة البيانات؛ لم يتغيّر شيء.")
             return
         summary = EntitlementService(billing_enabled=False).usage_summary(db_session, target.id)
-        lines = [f"Plan: {summary['plan']}", f"Daily counters reset at {summary['resets_at'].isoformat()} (UTC)"]
+        lines = [f"الخطة: {summary['plan']}",
+                 f"تتصفّر العدادات اليومية {pf.aden_time(summary['resets_at'])}."]
         for key, m in summary["meters"].items():
-            limit = "unlimited" if m["configured"] and m["limit"] is None else ("NOT CONFIGURED" if not m["configured"] else m["limit"])
-            used = "n/a" if m["used"] is None else m["used"]
-            lines.append(f"{key}: used {used} / limit {limit}")
-        lines.append(f"Enforcement: {'ON' if getattr(settings, 'PLAN_LIMITS_ENFORCED', False) else 'OFF (shadow, nothing is refused)'}")
+            limit = "بلا حد" if m["configured"] and m["limit"] is None else ("غير مهيأ" if not m["configured"] else m["limit"])
+            used = "غير مقاس" if m["used"] is None else m["used"]
+            label = {"ACTIVE_TRACKED_RECS": "التوصيات المتعقبة النشطة",
+                     "CHANNELS": "القنوات",
+                     "HISTORICAL_FORWARDS_PER_DAY": "إعادة التوجيه التاريخية يومياً"}.get(key, "عدّاد الخطة")
+            lines.append(f"{label}: المستعمل {used} من الحد {limit}")
+        lines.append("تطبيق الحدود: مفعّل، والرفض عند بلوغ الحد يعلن تصفيره بتوقيت عدن وبديله المتاح."
+                     if getattr(settings, 'PLAN_LIMITS_ENFORCED', False)
+                     else "تطبيق الحدود: غير مفعّل (قياس فقط، لا يُرفض شيء بسببه).")
         await update.message.reply_text("\n".join(lines))
     except ValueError:
-        await update.message.reply_text("⚠️ Invalid user id.")
+        await update.message.reply_text("⚠️ معرّف المستخدم غير صالح.")
     except Exception as exc:
         log.error("plan_usage_cmd failed (%s)", type(exc).__name__)
-        await update.message.reply_text("❌ Could not read usage.")
+        await update.message.reply_text("❌ تعذّرت قراءة استخدام الخطة الآن.")
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -509,7 +518,7 @@ async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             backup_path=backup_path,
             token=token,
             admin_id=str(admin_id),
-            caption="✅ نسخة احتياطية يدوية — CapitalGuard (Supabase)",
+            caption=pf.backup_line(),
         )
     except Exception as e:
         log.error("cmd_backup send failed (%s)", type(e).__name__)
@@ -534,7 +543,7 @@ async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     # Partial and uncertain are never "not sent".
     try:
         if sent == "SENT":
-            await update.message.reply_text("✅ تم إنشاء النسخة الاحتياطية وإرسالها بنجاح.")
+            await update.message.reply_text(pf.backup_line())
         else:
             import os
             try:
@@ -1443,17 +1452,29 @@ async def verify_sample_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await update.message.reply_text(text[i:i + 3800])
 
 
+ADMIN_COMMAND_NAMES = (
+    "admin", "close_stale_recommendations", "ops_counters", "active_users",
+    "watch_items", "protection_counts", "db_defaults", "verify_gap",
+    "verify_sample", "golden_replay_audit", "golden_replay_mae",
+    "extracteval", "charteval", "grantaccess", "makeanalyst", "revokeaccess",
+    "grantalpha", "setplan", "planusage", "backup", "purge_forwarded",
+    "inspect_receipt",
+)
+
+
 async def _admin_only_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Fallback for an admin command typed by a non-admin: the admin handler's filter rejects them before it runs."""
+    """Explicit refusal for an admin command from a non-owner: never silence
+    and never a misleading «unknown command»."""
     if update.message:
-        await update.message.reply_text("🚫 هذا الأمر للمشرف فقط.")
+        await update.message.reply_html(pf.admin_only_refusal())
 
 
 def register_admin_commands(app: Application) -> None:
     """تسجيل جميع أوامر المشرف."""
     if not getattr(settings, "TELEGRAM_ADMIN_CHAT_ID", None):
         log.warning("TELEGRAM_ADMIN_CHAT_ID not set. Admin commands unavailable.")
-        app.add_handler(CommandHandler("watch_items", _admin_only_reply, filters=filters.ChatType.PRIVATE))
+        app.add_handler(CommandHandler(list(ADMIN_COMMAND_NAMES), _admin_only_reply,
+                                       filters=filters.ChatType.PRIVATE))
         return
 
     # لوحة الإدارة — نقطة دخول واحدة قابلة للاكتشاف
@@ -1462,7 +1483,6 @@ def register_admin_commands(app: Application) -> None:
     app.add_handler(CommandHandler("ops_counters", ops_counters_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("active_users", active_users_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("watch_items", watch_items_cmd, filters=admin_filter))
-    app.add_handler(CommandHandler("watch_items", _admin_only_reply, filters=filters.ChatType.PRIVATE))  # non-admins: same group, after the admin handler
     app.add_handler(CommandHandler("protection_counts", protection_counts_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("db_defaults", db_defaults_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("verify_gap", verify_gap_cmd, filters=admin_filter))
@@ -1507,5 +1527,12 @@ def register_admin_commands(app: Application) -> None:
         )
     )
 
+    # Non-owners typing an admin command get the explicit refusal above,
+    # registered after the owner handlers in the same group.
+    # One refusal handler after every admin handler: PTB runs the first
+    # match per group, so the owner reaches the admin handler and every
+    # other private user gets the explicit Arabic refusal, never silence.
+    app.add_handler(CommandHandler(list(ADMIN_COMMAND_NAMES), _admin_only_reply,
+                                   filters=filters.ChatType.PRIVATE))
     log.info("Admin commands registered (filter: numeric admin id, private chat).")
 #--- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/interfaces/telegram/admin_commands.py ---

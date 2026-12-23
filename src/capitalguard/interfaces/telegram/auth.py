@@ -13,7 +13,8 @@ from telegram.ext import ContextTypes
 
 from capitalguard.infrastructure.db.repository import UserRepository
 from capitalguard.infrastructure.db.models import User, UserType
-from .keyboards import build_subscription_keyboard
+from .private_face import (analyst_only_refusal, inactive_account_refusal,
+                           real_invite_link, subscription_refusal, updates_channel_title)
 from .privacy_notice import send_privacy_notice
 from capitalguard.config import settings
 
@@ -79,11 +80,11 @@ def require_active_user(func: Callable) -> Callable:
             user_id = update.effective_user.id if update.effective_user else "Unknown"
             log.warning(f"Blocked access for inactive user {user_id}.")
             
-            message = "🚫 <b>Access Denied</b>\nYour account is not active. Please contact support."
             if update.message:
-                await update.message.reply_html(message)
+                await update.message.reply_html(inactive_account_refusal())
             elif update.callback_query:
-                await update.callback_query.answer("🚫 Access Denied: Account not active.", show_alert=True)
+                await update.callback_query.answer(
+                    "لم يُفعَّل حسابك بعد. أرسل /start لإكمال التفعيل.", show_alert=True)
             return
         
         kwargs['db_user'] = db_user
@@ -106,11 +107,12 @@ def require_analyst_user(func: Callable) -> Callable:
             user_id = update.effective_user.id if update.effective_user else "Unknown"
             log.warning(f"Blocked analyst-only command for user {user_id}.")
             
-            message = "🚫 <b>Permission Denied</b>\nThis command is available for analysts only."
+            text, kb = analyst_only_refusal()
             if update.message:
-                await update.message.reply_html(message)
+                await update.message.reply_html(text, reply_markup=kb)
             elif update.callback_query:
-                await update.callback_query.answer("🚫 Permission Denied: Analysts only.", show_alert=True)
+                await update.callback_query.answer(
+                    "هذا الأمر للمحللين وحسابك متداول. افتح محفظتك أو اطلب الترقية.", show_alert=True)
             return
             
         return await func(update, context, *args, **kwargs)
@@ -138,17 +140,13 @@ def require_channel_subscription(func: Callable) -> Callable:
         except Exception:
             log.info(f"User {user.id} blocked from command due to not being in channel {channel_id_str}.")
             
-            channel_link = settings.TELEGRAM_CHANNEL_INVITE_LINK
-            message = "⚠️ <b>Subscription Required</b>\n\nTo use this bot, you must first be a member of our channel."
-            
+            title = await updates_channel_title(context.bot, channel_id_str)
+            text, kb = subscription_refusal(title, real_invite_link(settings.TELEGRAM_CHANNEL_INVITE_LINK))
             if update.message:
-                await update.message.reply_html(
-                    text=message,
-                    reply_markup=build_subscription_keyboard(channel_link),
-                    disable_web_page_preview=True
-                )
+                await update.message.reply_html(text, reply_markup=kb, disable_web_page_preview=True)
             elif update.callback_query:
-                await update.callback_query.answer("Please subscribe to our main channel first.", show_alert=True)
+                await update.callback_query.answer(
+                    "اشترك في قناة التحديثات أولاً ثم اضغط «تحقّق من الاشتراك».", show_alert=True)
             return
     return wrapper
 # --- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE ---

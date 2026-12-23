@@ -19,7 +19,7 @@ PERSONAL = {'myportfolio': 'محفظتي', 'open': 'اختصار المحفظة'
             'portfolio': 'محفظة الويب', 'log': 'تسجيل صفقة شخصية',
             'events': 'أحداث سجل يخص حسابك', 'export': 'تصدير CSV',
             'portfolio_builder': 'بنّاء المحفظة من التوصيات المحلَّلة'}
-COMMON = {'commands': 'دليل الأوامر', 'audit_text': 'قراءة نص خارجي دون حفظ', 'find_analysts': 'اكتشاف المحللين', 'compare_analyst': 'مقارنة المحللين',
+COMMON = {'commands': 'دليل الأوامر', 'upgrade': 'طلب الترقية إلى محلل', 'audit_text': 'قراءة نص خارجي دون حفظ', 'find_analysts': 'اكتشاف المحللين', 'compare_analyst': 'مقارنة المحللين',
           'historical_channels': 'القنوات التاريخية', 'historical_forward_status': 'حالة الدفعة الحالية'}
 ANALYST = {'newrec': 'إنشاء توصية', 'rec': 'إدخال سريع', 'editor': 'إدخال نصي', 'pending': 'التوصيات المعلقة',
            'channels': 'قنواتي', 'link_channel': 'ربط قناة', 'unlink_channel': 'فك ربط قناة',
@@ -74,16 +74,39 @@ def menu_for(update, account):
     return menu_for_id(user.id, account) if user else Menu()
 
 
+def _role_items(menu):
+    """The one inventory behind both the native Telegram menu and /commands.
+
+    Returns ordered (heading, items) sections available to this role only:
+    restricted commands are hidden from those they do not serve, and owner
+    operations live in their own separated section."""
+    if not menu.private:
+        return []
+    sections = [("البدء والمساعدة", dict(SAFE))]
+    if menu.active and (menu.analyst or menu.trader):
+        sections.append(("المشترك والشخصي", dict(COMMON | PERSONAL)))
+        if menu.analyst:
+            sections.append(("المحلل", dict(ANALYST)))
+        elif menu.trader:
+            sections.append(("المتداول", {k: (PERSONAL | COMMON)[k]
+                                           for k in ("mytrades", "log", "find_analysts", "compare_analyst")}))
+        if menu.analyst or menu.owner:
+            sections.append(("المسار التاريخي", dict(HISTORICAL)))
+    if menu.owner:
+        sections.append(("إدارة المالك", {"admin": ADMIN["admin"]}))
+        if menu.active:
+            sections.append(("أوامر تشغيل المالك (منفصلة عن أوامر المستخدم)",
+                             {k: v for k, v in ADMIN.items() if k != "admin"} | dict(OWNER_ACTIVE)))
+    return sections
+
+
 def native_commands(menu=Menu()):
-    commands = dict(SAFE)
-    if menu.private and menu.active:
-        for key in ('commands', 'myportfolio', 'portfolio'):
-            commands[key] = (COMMON | PERSONAL)[key]
-        keys = ('channels', 'newrec', 'pending') if menu.analyst else (('mytrades', 'log', 'find_analysts') if menu.trader else ())
-        for key in keys:
-            commands[key] = (ANALYST | PERSONAL | COMMON)[key]
-    if menu.private and menu.owner:
-        commands['admin'] = ADMIN['admin']
+    """Telegram's native command list for this role, Arabic descriptions."""
+    commands = {}
+    for _heading, items in _role_items(menu):
+        commands.update(items)
+    if not commands:
+        commands = dict(SAFE)
     return [BotCommand(key, label) for key, label in commands.items()]
 
 
@@ -94,17 +117,14 @@ def lines(items):
 def directory(menu):
     if not menu.private:
         return GROUP_GUIDE
-    result = ['<b>دليل أوامر CapitalGuard</b>', *lines(SAFE)]
-    if menu.active:
-        result += ['', '<b>المشترك والشخصي</b>', *lines(COMMON | PERSONAL), 'My Logs · Tracked Signals']
-        if menu.analyst:
-            result += ['', '<b>Analyst</b>', *lines(ANALYST)]
-        elif menu.trader:
-            result += ['', '<b>Trader</b>', '/mytrades · صفقاتي', '/log · تسجيل صفقة شخصية']
-        if menu.analyst or menu.owner:
-            result += ['', '<b>المسار التاريخي</b>', *lines(HISTORICAL)]
-    if menu.owner:
-        result += ['', '<b>Administration</b>', '/admin · لوحة الإدارة المستقلة']
+    result = ['<b>دليل أوامر CapitalGuard</b>',
+              'الأوامر المتاحة لحسابك فعلاً، وهي نفسها قائمة أوامر تيليجرام لديك.']
+    for heading, items in _role_items(menu):
+        # Owner evidence-ingest stays in the native owner list only; the
+        # user directory never advertises it.
+        shown = {k: v for k, v in items.items() if k != 'historical_forward_ingest'}
+        if shown:
+            result += ['', f'<b>{heading}</b>', *lines(shown)]
     return '\n'.join(result)
 
 
@@ -125,8 +145,10 @@ def is_test_menu_actor(uid):
 
 
 async def sync_private_menu(bot, telegram_id, *, language=None, reload_account=None):
-    """Best-effort display sync. Never change account state or send a message."""
-    if not is_test_menu_actor(telegram_id):
+    """Best-effort display sync for every private user, by role.
+
+    Never change account state or send a message."""
+    if type(telegram_id) is not int or telegram_id <= 0:
         return False
     if reload_account is None:
         reload_account = read_committed_account
@@ -189,8 +211,11 @@ def _forget_scope(bot_id, chat_id, language):
 
 
 async def _write_scope(bot, chat_id, scope, commands, language=''):
-    # The original single test ID keeps its legacy lifecycle. Only the added cohort
-    # needs a durable cleanup obligation, committed BEFORE a provider write can land.
+    # Every written scope is journaled durably BEFORE the provider write can
+    # land, so a later cleanup/reconcile never loses track of it.
+    # The original single test ID keeps its legacy lifecycle; every other
+    # (now generalized) scope is journaled durably BEFORE the provider
+    # write can land, and a journal failure prevents the write.
     additional = chat_id != settings.TELEGRAM_ROLE_MENU_TEST_CHAT_ID
     if additional:
         await asyncio.to_thread(_record_scope, _bot_id(bot), chat_id, language)
@@ -207,13 +232,15 @@ async def reconcile_removed_test_scopes(bot):
         log.warning('Role menu scope journal unavailable: error_type=%s', type(exc).__name__)
         return
 
+    # Role menus are generalized to every private user (package D): a
+    # journaled scope is a live role menu, not a removed test scope, so it
+    # is never deleted here. The journal remains the durable record of
+    # written scopes; the test-cohort predicate is retained for legacy
+    # callers only.
     restored = failed = 0
     for chat_id, language in scopes:
-        if is_test_menu_actor(chat_id):
-            continue
+        continue
         async with _display_order(chat_id):
-            if is_test_menu_actor(chat_id):
-                continue
             try:
                 ack = await bot.delete_my_commands(scope=BotCommandScopeChat(chat_id),
                                                     **({'language_code': language} if language else {}))
@@ -248,7 +275,7 @@ def register_test_menu_cleanup(application):
 
 
 async def _set_native(bot, telegram_id, menu, language):
-    if not is_test_menu_actor(telegram_id):
+    if type(telegram_id) is not int or telegram_id <= 0:
         return False
     scope = BotCommandScopeChat(telegram_id)
     language = str(language or '').split('-', 1)[0].lower()
@@ -295,12 +322,12 @@ async def _refresh_on_lease(bot, uid, language, notify, dispatch, read_menu):
 
 
 async def refresh_display(bot, uid, *, language=None, notify=False, dispatch=None):
-    """The same committed snapshot drives slash settings and the replacement keyboard."""
-    if not is_test_menu_actor(uid):
-        menu = persisted_menu(uid)[0] if type(uid) is int and uid > 0 else Menu()
+    """The same committed snapshot drives slash settings and the replacement keyboard,
+    for every private user by role."""
+    if type(uid) is not int or uid <= 0:
         if dispatch is not None:
-            await dispatch(menu, None)
-        return menu, None
+            await dispatch(Menu(), None)
+        return Menu(), None
 
     async def current(key):
         return persisted_menu(key)
@@ -323,18 +350,17 @@ async def refresh_display_on_connection(connection, bot, uid, *, language=None, 
         result = await connection.execute(select(User.is_active, User.user_type).where(User.telegram_user_id == key))
         return menu_for_id(key, result.one_or_none()), True
 
-    if not is_test_menu_actor(uid):
-        menu, _ = await current(uid)
+    if type(uid) is not int or uid <= 0:
         if dispatch is not None:
-            await dispatch(menu, None)
-        return menu, None
+            await dispatch(Menu(), None)
+        return Menu(), None
     return await _refresh_on_lease(bot, uid, language, notify, dispatch, current)
 
 
 async def clear_display(bot, uid, *, language=None):
     from telegram import ReplyKeyboardRemove
 
-    if not is_test_menu_actor(uid):
+    if type(uid) is not int or uid <= 0:
         return
     async with _display_order(uid):
         await _set_native(bot, uid, Menu(), language)
@@ -352,7 +378,7 @@ async def send_cancellation_reply(update, text):
     from telegram import ReplyKeyboardRemove
 
     recipient = private_user(update)
-    if recipient is None or not is_test_menu_actor(recipient.id):
+    if recipient is None:
         await update.message.reply_text(text, reply_markup=ReplyKeyboardRemove())
         return
 
@@ -384,7 +410,7 @@ def queue_after_commit(session, bot, target):
     from sqlalchemy import event
     from sqlalchemy.orm import Session
 
-    if bot is None or not is_test_menu_actor(target) or not isinstance(session, Session):
+    if bot is None or type(target) is not int or target <= 0 or not isinstance(session, Session):
         return
     state = {'cancelled': False}
 
