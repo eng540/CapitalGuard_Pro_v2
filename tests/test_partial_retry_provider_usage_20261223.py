@@ -476,12 +476,19 @@ def test_ai_cost_currency_conflict_reason_and_proven_zero():
 
 
 @pytest.mark.asyncio
-async def test_ai_to_core_usage_contract_429_then_success():
-    """ai-service failure usage reaches Core's account; success completes it."""
-    import json as _json
+async def test_ai_to_core_usage_contract_429_then_success(monkeypatch):
+    """Actual wire contract: ai-service endpoint -> Core HTTP client.
+
+    The real FastAPI /ai/parse app answers (429 with measured usage,
+    then success, then a post-provider validation failure) and the real
+    Core make_http_ai_call consumes it; Core's account must cover every
+    send or keep the missing part null."""
     import httpx
+    sys.path.insert(0, "ai_service")
+    import main as ai_main
     from capitalguard.application.services.historical_ai_routing import (
-        AiRateLimitedError, make_http_ai_call)
+        AiProviderError, AiRateLimitedError, make_http_ai_call)
+
     usage_429 = {"provider_calls": 2, "prompt_tokens": None, "completion_tokens": None,
                  "total_tokens": None, "cost": None, "currency": None,
                  "usage_complete": False, "cost_complete": False,
@@ -490,21 +497,88 @@ async def test_ai_to_core_usage_contract_429_then_success():
                 "total_tokens": 120, "cost": 0.001, "currency": "USD",
                 "usage_complete": True, "cost_complete": True,
                 "unavailable_reason": None}
-    responses = [
-        httpx.Response(429, headers={"Retry-After": "7",
-                                     "X-Provider-Usage": _json.dumps(usage_429)}),
-        httpx.Response(200, json={"status": "success", "data": {},
-                                  "provider_usage": usage_ok}),
+    outcomes = [
+        {"status": "error", "error_code": "provider_rate_limited",
+         "retry_after_seconds": 7, "provider_usage": usage_429},
+        {"status": "success", "data": {"asset": "BTCUSDT", "side": "LONG",
+                                       "entry_levels": [], "targets": []},
+         "provider_usage": usage_ok},
+        # Provider answered and was measured; serialization then fails.
+        {"status": "success", "data": {"asset": "BTCUSDT", "targets": "broken"},
+         "provider_usage": usage_ok},
     ]
-    # make_http_ai_call builds its own client; drive the same header/body
-    # contract through the recorded responses it would receive.
+
+    class FakeManager:
+        def __init__(self, **_kwargs):
+            self.provider_usage = None
+
+        async def analyze(self):
+            outcome = outcomes.pop(0)
+            self.provider_usage = outcome.get("provider_usage")
+            return outcome
+
+    monkeypatch.setattr(ai_main, "ParsingManager", FakeManager)
+    transport = httpx.ASGITransport(app=ai_main.app)
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient",
+        lambda *a, **kw: real_client(transport=transport, base_url="http://ai"))
+    call = make_http_ai_call("http://ai/ai/parse", 1, ai_only=True)
     budget = {"sends": 0, "core_requests": 0, "retries": 0}
-    error = AiRateLimitedError(7, provider_usage=_json.loads(
-        responses[0].headers["x-provider-usage"]))
-    audit._record_send_usage(budget, error.provider_usage)
-    audit._record_send_usage(budget, responses[1].json()["provider_usage"])
+    with pytest.raises(AiRateLimitedError) as caught:
+        await call("شراء BTCUSDT دخول 100 وقف 90 هدف 110")
+    audit._record_send_usage(budget, caught.value.provider_usage)
+    body = await call("شراء BTCUSDT دخول 100 وقف 90 هدف 110")
+    audit._record_send_usage(budget, body.get("provider_usage"))
     budget["sends"] = 2
     calls, usage = audit._budget_provider_measurement(budget)
-    assert calls == 3
+    assert calls == 3  # 2 attempts behind the 429 + 1 success
     assert usage["total_tokens"] is None and usage["cost"] is None
     assert usage["unavailable_reason"] == "PROVIDER_USAGE_NOT_REPORTED"
+    # Post-provider validation failure still carries its measurement.
+    body = await call("شراء BTCUSDT دخول 100 وقف 90 هدف 110")
+    assert body["error_code"] == "validation_error"
+    assert body["provider_usage"] == usage_ok
+
+
+@pytest.mark.asyncio
+async def test_pause_between_sends_is_seen_without_burning():
+    audit._AUDIT_PAUSE_UNTIL = None
+    audit._AUDIT_PROBE_NEEDED = False
+    paused = {"value": False}
+    budget = {"sends": 0, "core_requests": 0, "retries": 0}
+    attempts_token = audit._AUDIT_ATTEMPTS.set(budget)
+    pause_token = audit._AUDIT_OWNER_PAUSED.set(lambda: paused["value"])
+    try:
+        await audit._guard_attempt()
+        assert budget["sends"] == 1
+        paused["value"] = True  # owner commits pause between sends
+        with pytest.raises(audit._AuditOwnerPause):
+            await audit._guard_attempt()
+        assert budget["sends"] == 1  # no attempt burned
+    finally:
+        audit._AUDIT_ATTEMPTS.reset(attempts_token)
+        audit._AUDIT_OWNER_PAUSED.reset(pause_token)
+
+
+@pytest.mark.asyncio
+async def test_expired_claim_takeover_uses_same_admission_check(isolated):
+    key, _seen = await _run_partial(isolated)
+    job = _job(isolated, key)
+    due = (job["due_at"] if job["due_at"].tzinfo else job["due_at"].replace(tzinfo=timezone.utc)) + timedelta(seconds=1)
+    claim = audit.claim_due_audit_retry(isolated, batch_id=key, now=due)
+    assert claim
+    # Worker dies before PROCESSING; lease expires. A new reservation for
+    # the same actor takes the slot; takeover must then be refused by
+    # the same in-transaction admission check, not slip past it.
+    with isolated() as session:
+        job_row = session.query(ChannelAuditRetryJob).filter_by(batch_id=key).one()
+        job_row.lease_until = datetime.now(timezone.utc) - timedelta(seconds=1)
+        batch = session.get(HistoricalImportBatch, key)
+        batch.created_at = datetime.now(timezone.utc) - timedelta(minutes=11)
+    with isolated() as session:
+        audit.reserve_public_audit(session, actor_id=1, source=SOURCE)
+    assert audit.claim_due_audit_retry(
+        isolated, batch_id=key,
+        now=datetime.now(timezone.utc) + timedelta(seconds=1)) is None
+    assert _job(isolated, key)["status"] == "CLAIMED"  # unchanged, retryable later

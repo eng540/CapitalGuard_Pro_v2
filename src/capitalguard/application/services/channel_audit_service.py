@@ -1417,10 +1417,17 @@ def _prove_percent_basis(receipt, provider, start, deadline=None):
 def _settle_interrupted(session, batch_id):
     """No pending item survives an interruption without a named final reason."""
     for receipt in _receipt_rows(session, batch_id):
-        if not (receipt.metadata_json or {}).get("channel_audit_item"):
+        item = (receipt.metadata_json or {}).get("channel_audit_item")
+        if not item:
             receipt.metadata_json = {**(receipt.metadata_json or {}), "channel_audit_item": _report_item(
                 receipt.source_message_id, AuditItemState.NON_AUDITABLE, "AUDIT_INTERRUPTED",
                 published_at=_iso(receipt.source_message_timestamp))}
+        elif item.get("state") == "PENDING":
+            # Begun but never settled: named outcome, spent attempt and
+            # its unknown measurement preserved, never erased.
+            receipt.metadata_json = {**(receipt.metadata_json or {}), "channel_audit_item": {
+                **item, "state": AuditItemState.NON_AUDITABLE.value,
+                "reason": "AUDIT_INTERRUPTED"}}
 
 
 def _claim_outside_replay_window(original, claim_at):
@@ -1791,18 +1798,18 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
             _AUDIT_PROBE_NEEDED = True
         probe_lock = _AUDIT_PROBE_LOCK
         state = {"block": None, "disabled": False, "workers": _AUDIT_READER_WORKERS}
-        _pause_cache = {"at": None, "value": False}
         def _owner_paused():
-            now = _now()
-            if _pause_cache["at"] is None or (now - _pause_cache["at"]).total_seconds() >= 2:
-                with sessions() as _session:
-                    _pause_cache["value"] = channel_audit_globally_paused(_session)
-                _pause_cache["at"] = now
-            return _pause_cache["value"]
+            # No cache: a pause committed before the next send
+            # authorization is seen by that authorization.
+            with sessions() as _session:
+                return channel_audit_globally_paused(_session)
         def _persist_attempt(receipt_id, sends):
             with sessions() as _session:
                 if resume:
-                    _job = _retry_job_for(_session, batch_id)
+                    # Row lock is the fence: a takeover UPDATE waits for
+                    # this attempt stamp to commit, then sees its count.
+                    _job = _session.scalar(select(ChannelAuditRetryJob).where(
+                        ChannelAuditRetryJob.batch_id == batch_id).with_for_update())
                     if _job is None or _job.claim_token != _resume_claim_token:
                         raise _AuditClaimLost
                 _receipt = _session.get(HistoricalForwardReceipt, receipt_id)
@@ -1846,7 +1853,8 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                     if _meta(batch).get("phase") in _TERMINAL:
                         return  # sealed receipt: no worker writes past it
                     if resume:
-                        _job = _retry_job_for(session, batch_id)
+                        _job = session.scalar(select(ChannelAuditRetryJob).where(
+                            ChannelAuditRetryJob.batch_id == batch_id).with_for_update())
                         if _job is None or _job.claim_token != _resume_claim_token:
                             return  # lease taken over: old writer writes nothing
                     receipt = session.get(HistoricalForwardReceipt, receipt_id)
@@ -2154,7 +2162,8 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
             with sessions() as session:
                 batch = _audit_batch(session, batch_id)
                 if resume:
-                    _job = _retry_job_for(session, batch_id)
+                    _job = session.scalar(select(ChannelAuditRetryJob).where(
+                        ChannelAuditRetryJob.batch_id == batch_id).with_for_update())
                     if _job is None or _job.claim_token != _resume_claim_token:
                         return  # claim lost: old worker writes nothing
                 _link_updates_and_claims(session, batch_id)
@@ -2224,6 +2233,11 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
         with sessions() as session:
             batch = _audit_batch(session, batch_id)
             if batch:
+                if resume:
+                    _job = session.scalar(select(ChannelAuditRetryJob).where(
+                        ChannelAuditRetryJob.batch_id == batch_id).with_for_update())
+                    if _job is None or _job.claim_token != _resume_claim_token:
+                        return  # takeover owns the batch; old worker marks nothing
                 _settle_interrupted(session, batch_id)
                 _set_meta(batch, phase="INTERRUPTED", failure="CORE_AUDIT_INTERRUPTED")
 
@@ -2250,7 +2264,11 @@ def claim_due_audit_retry(sessions, *, batch_id, now=None):
         job = _retry_job_for(session, batch_id)
         if job is None:
             return None
-        if job.status == "SCHEDULED" and _resume_deferred(session, job, now):
+        due_or_expired = (
+            (job.status == "SCHEDULED" and _utc(job.next_attempt_at) <= now)
+            or (job.status == "CLAIMED" and job.lease_until is not None
+                and _utc(job.lease_until) <= now))
+        if due_or_expired and _resume_deferred(session, job, now):
             return None
         if job.rounds >= _MAX_RESUME_ROUNDS and job.status in ("SCHEDULED", "CLAIMED"):
             session.execute(update(ChannelAuditRetryJob).where(
