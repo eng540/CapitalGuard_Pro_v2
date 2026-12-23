@@ -45,6 +45,12 @@ async def call_reader(text: str, feedback: Optional[str], client: Optional[httpx
         # 429 is not retried here: the caller owns the shared quota pause
         # and needs the provider hint, not three blind attempts.
         error = S.AiProviderError(str(resp.status_code), transient=resp.status_code >= 500)
+        try:
+            error.provider_usage = json.loads(resp.headers.get("x-provider-usage") or "")
+            if not isinstance(error.provider_usage, dict):
+                error.provider_usage = None
+        except Exception:
+            error.provider_usage = None
         if resp.status_code == 429:
             try:
                 error.retry_after_seconds = max(0.0, float(resp.headers.get("retry-after") or 45.0))
@@ -59,10 +65,18 @@ async def call_reader(text: str, feedback: Optional[str], client: Optional[httpx
         reply = dict(body["reply"])
         if body.get("route"):
             reply["_reader_route"] = str(body["route"])[:120]  # active reader route, no secrets
+        if isinstance(body.get("provider_usage"), dict):
+            reply["_provider_usage"] = body["provider_usage"]
         return reply
     if body.get("status") == "malformed":
-        return {"message_kind": "?"}          # becomes a SCHEMA failure and a re-ask
-    raise S.AiProviderError(str(body.get("status")))
+        out = {"message_kind": "?"}          # becomes a SCHEMA failure and a re-ask
+        if isinstance(body.get("provider_usage"), dict):
+            out["_provider_usage"] = body["provider_usage"]
+        return out
+    error = S.AiProviderError(str(body.get("status")))
+    if isinstance(body.get("provider_usage"), dict):
+        error.provider_usage = body["provider_usage"]
+    raise error
 
 
 def _plain(reading: Optional[S.Reading]) -> Optional[dict]:

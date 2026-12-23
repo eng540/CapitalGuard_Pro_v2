@@ -167,6 +167,8 @@ async def parse_trade_text(request: ParseRequest):
     نقطة النهاية الرئيسية لتحليل *النص*.
     """
     log.info("Received text parse request user_id=%s chars=%s", request.user_id, len(request.text))
+    manager = None
+    result_dict = {}
     try:
         manager = ParsingManager(user_id=request.user_id, text=request.text, ai_only=request.ai_only,
                                  historical_study=request.historical_study, direct_historical_text=request.direct_historical_text)
@@ -180,6 +182,7 @@ async def parse_trade_text(request: ParseRequest):
                 data=ParsedDataResponse(**serialized_data),
                 parser_path_used=result_dict.get("parser_path_used"),
                 model_info=result_dict.get("model_info"),
+                provider_usage=result_dict.get("provider_usage"),
             )
         else:
             if result_dict.get("error_code") == "provider_rate_limited":
@@ -191,16 +194,25 @@ async def parse_trade_text(request: ParseRequest):
                     hint = int(hint) if hint is not None and float(hint) > 0 else None
                 except (TypeError, ValueError):
                     hint = None
+                # The measured usage of the failed request rides the error
+                # too: a 429 that consumed provider attempts is still cost
+                # Core must account, never an unmeasured send.
+                usage_headers = {"Retry-After": str(hint) if hint else "5"}
+                if isinstance(result_dict.get("provider_usage"), dict):
+                    usage_headers["X-Provider-Usage"] = json.dumps(result_dict["provider_usage"])
                 raise HTTPException(
                     status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                     detail="AI provider is temporarily rate-limited; retry later.",
-                    headers={"Retry-After": str(hint) if hint else "5"},
+                    headers=usage_headers,
                 )
             if result_dict.get("error_code") == "provider_unavailable":
+                usage_headers = {"Retry-After": "5"}
+                if isinstance(result_dict.get("provider_usage"), dict):
+                    usage_headers["X-Provider-Usage"] = json.dumps(result_dict["provider_usage"])
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     detail="AI provider routes are unavailable; retry later.",
-                    headers={"Retry-After": "5"},
+                    headers=usage_headers,
                 )
             return ParseResponse(
                 status="error",
@@ -209,23 +221,34 @@ async def parse_trade_text(request: ParseRequest):
                 error_code=result_dict.get("error_code"),
                 historical_target_observation=(result_dict.get("historical_target_observation") if request.historical_study else None),
                 analysis=result_dict.get("analysis"),
+                provider_usage=result_dict.get("provider_usage"),
             )
 
     except HTTPException:
         raise
     except (ValidationError, ValueError):
+        # Serialization/validation after the provider answered must not
+        # drop the measured usage of attempts already spent.
         log.error("Validation error during text parsing")
         return ParseResponse(
             status="error",
             error="تعذر التحقق من نتيجة التحليل.",
             parser_path_used="failed",
-            error_code="validation_error"
+            error_code="validation_error",
+            provider_usage=(result_dict.get("provider_usage")
+                            or getattr(manager, "provider_usage", None)),
         )
     except Exception as exc:
         log.error("Unexpected error in /ai/parse endpoint type=%s", type(exc).__name__)
+        usage = (getattr(exc, "provider_usage", None)
+                 or result_dict.get("provider_usage")
+                 or getattr(manager, "provider_usage", None))
+        headers = ({"X-Provider-Usage": json.dumps(usage)}
+                   if isinstance(usage, dict) else None)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="AI parsing is temporarily unavailable."
+            detail="AI parsing is temporarily unavailable.",
+            headers=headers,
         )
 
 @app.post("/ai/read_signal")
@@ -242,11 +265,21 @@ async def read_signal(request: Request):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="bad request")
     if not text.strip() or len(text) > 6000:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="bad text")
-    result = await reader.read_once(text, str(feedback)[:2000] if feedback else None)
+    try:
+        result = await reader.read_once(text, str(feedback)[:2000] if feedback else None)
+    except Exception as exc:
+        usage = getattr(exc, "provider_usage", None)
+        headers = ({"X-Provider-Usage": json.dumps(usage)}
+                   if isinstance(usage, dict) else None)
+        raise HTTPException(status_code=500, detail="reader_unavailable",
+                            headers=headers) from None
     if result.get("error_code") == "provider_rate_limited":
         hint = result.get("retry_after_seconds") or 45.0
+        headers = {"Retry-After": str(hint)}
+        if isinstance(result.get("provider_usage"), dict):
+            headers["X-Provider-Usage"] = json.dumps(result["provider_usage"])
         raise HTTPException(status_code=429, detail="provider_rate_limited",
-                            headers={"Retry-After": str(hint)})
+                            headers=headers)
     return result
 
 @app.post("/ai/chart_levels", response_model=ParseResponse)

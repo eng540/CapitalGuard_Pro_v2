@@ -52,9 +52,11 @@ class AiRateLimitedError(Exception):
     """The ai-service answered 429 (its providers are rate-limited). Carries the provider's own wait hint
     (Retry-After seconds) when the ai-service passed one through. Subclassed usage keeps the recorded failure
     class explicit below; it is never recorded under this type's name."""
-    def __init__(self, retry_after_seconds=None):
+    def __init__(self, retry_after_seconds=None, provider_usage=None):
         super().__init__("rate_limited")
         self.retry_after_seconds = retry_after_seconds
+        # Measured usage of the failed request, when ai-service reported it.
+        self.provider_usage = provider_usage
 
 
 class AiProviderError(Exception):
@@ -653,6 +655,15 @@ def make_http_ai_call(url: str, user_id: int, timeout: float = 20.0, ai_only: bo
             error = AiProviderError("transport")
             error.retryable = True
             raise error from None
+        def _header_usage():
+            # Measured provider usage of this failed send, when ai-service
+            # reported it; absent/invalid stays None (unknown, not zero).
+            try:
+                import json as _json
+                parsed = _json.loads(response.headers.get("x-provider-usage") or "")
+                return parsed if isinstance(parsed, dict) else None
+            except Exception:
+                return None
         if response.status_code == 429:
             retry_after = None
             try:
@@ -661,10 +672,11 @@ def make_http_ai_call(url: str, user_id: int, timeout: float = 20.0, ai_only: bo
                     retry_after = max(0.0, float(str(raw).strip()))
             except (TypeError, ValueError):
                 retry_after = None
-            raise AiRateLimitedError(retry_after) from None
+            raise AiRateLimitedError(retry_after, provider_usage=_header_usage()) from None
         if response.status_code >= 400:
             error = AiProviderError("http_error")
             error.retryable = response.status_code >= 500 or response.status_code == 408
+            error.provider_usage = _header_usage()
             raise error
         try:
             body = response.json()
