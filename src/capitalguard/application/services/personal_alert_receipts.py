@@ -12,6 +12,7 @@ LIMIT = 100
 SCHEMA_VERSION = "personal-alert-receipts.1"
 _KIND_SOURCE = {
     PublicationDeliveryOperation.FOLLOWER_NOTICE.value: ("تنبيه متابعة", "مراجعة تاريخية لسجل التوصية"),
+    PublicationDeliveryOperation.DELIVERY_ALERT.value: ("إنذار تسليم", "حالة تسليم الإشعارات في الصندوق الدائم"),
     ALERT: ("رصد تعديل منشور", "تدقيق منشور التوصية في تيليجرام"),
     ABSENCE_ALERT: ("تعذّر الوصول إلى منشور", "رد تيليجرام عند محاولة الرد على المنشور الأصلي"),
 }
@@ -42,7 +43,7 @@ def read_personal_alert_receipts(session, actor):
     d = PublicationDelivery
     rows = session.execute(
         select(d.recommendation_id, Recommendation.public_ref, d.operation, d.status, d.created_at, d.sent_at)
-        .join(Recommendation, Recommendation.id == d.recommendation_id)
+        .outerjoin(Recommendation, Recommendation.id == d.recommendation_id)
         .where(d.telegram_channel_id == actor.telegram_user_id, d.telegram_channel_id > 0,
                d.operation.in_(_KIND_SOURCE))
         .order_by(d.created_at.desc(), d.id.desc()).limit(LIMIT)

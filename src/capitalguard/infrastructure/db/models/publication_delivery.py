@@ -20,16 +20,29 @@ class PublicationDeliveryOperation(str, Enum):
     REPLY = "REPLY"
     CLOSE = "CLOSE"
     FOLLOWER_NOTICE = "FOLLOWER_NOTICE"
+    # Replacement card after edit-failure bound / deleted-card repair, and
+    # the exhaustion/unconfirmed alarm to analyst+owner (outputs-C).
+    REPLACE = "REPLACE"
+    DELIVERY_ALERT = "DELIVERY_ALERT"
 
 
 class PublicationDelivery(Base):
     __tablename__ = "publication_deliveries"
 
     id = Column(Integer, primary_key=True)
+    # Nullable since outputs-C: a private financial notice for a personal
+    # trade with no source recommendation lives in this same durable box
+    # (user_trade_id set, recommendation_id NULL) — no parallel inbox.
     recommendation_id = Column(
         Integer,
         ForeignKey("recommendations.id", ondelete="CASCADE"),
-        nullable=False,
+        nullable=True,
+        index=True,
+    )
+    user_trade_id = Column(
+        Integer,
+        ForeignKey("user_trades.id", ondelete="CASCADE"),
+        nullable=True,
         index=True,
     )
     telegram_channel_id = Column(BigInteger, nullable=False)

@@ -42,7 +42,11 @@ async def test_only_exact_telegram_rejection_produces_a_single_coded_private_not
         if outcome == "local anchor missing":
             row.payload_json = {"text": "raw market message"}  # no pinned CREATE or post
         result = await outbox._deliver_one(row.id, outbox.repo._to_entity(rec))
-        assert result["bucket"] == "failed"
+        # Outputs-C: an explicit Telegram rejection is confirmed-not-sent,
+        # so it retries inside the named limit instead of sealing; only an
+        # unconfirmed/anchor outcome is terminal here.
+        assert result["bucket"] == ("retry" if outcome in ("permission", "unrelated bad request")
+                                    else "failed")
     notices = db.query(PublicationDelivery).filter_by(operation=ABSENCE_ALERT).order_by(PublicationDelivery.telegram_channel_id).all()
     if not expected:
         assert not notices

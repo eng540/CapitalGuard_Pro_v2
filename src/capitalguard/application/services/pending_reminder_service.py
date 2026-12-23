@@ -172,6 +172,13 @@ def expire_due_pending(session: Session, now: datetime, notifier=None) -> int:
         # visible to the outbox enqueue query in this same transaction.
         session.flush()
         if outbox is not None:
+            analyst = session.get(User, rec.analyst_id)
+            if analyst is not None and type(analyst.telegram_user_id) is int and analyst.telegram_user_id > 0:
+                outbox.enqueue_operation(
+                    session, rec.id, [analyst.telegram_user_id], "FOLLOWER_NOTICE",
+                    f"analyst:expired:{rec.id}",
+                    payload={"text": f"📩 توصيتك #{rec.asset} {rec.side} — انتهت صلاحية التوصية دون دخول · لا نتيجة",
+                             "supersede_scope": f"analyst:{rec.id}"})
             channels = [m.telegram_channel_id for m in session.query(PublishedMessage)
                         .filter_by(recommendation_id=rec.id).all()]
             if channels:
@@ -184,6 +191,63 @@ def expire_due_pending(session: Session, now: datetime, notifier=None) -> int:
     session.commit()
     return expired
 
+
+WATCH_EXPIRY_WARNING_DAYS = 3
+WATCH_EXPIRY_WARNING_EVENT = "WATCH_EXPIRY_WARNING_SENT"
+
+
+def warn_watch_expiring(session, now, notifier=None) -> int:
+    """One private warning three days before a WATCH item's real expiry.
+
+    A WATCH item never ends by age (owner ruling); the only dated expiry
+    it can inherit is its source recommendation's analyst-set validity.
+    Items without one have no expiry to warn about and stay on the weekly
+    aggregated reminder. The warning is durable (same box), once per
+    validity date, with values and the next step."""
+    if notifier is None:
+        return 0
+    from capitalguard.application.services.publication_outbox_service import PublicationOutboxService
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
+    horizon = now + timedelta(days=WATCH_EXPIRY_WARNING_DAYS)
+    rows = (session.query(UserTrade, Recommendation)
+            .join(Recommendation, Recommendation.id == UserTrade.source_recommendation_id)
+            .filter(UserTrade.tracking_kind == "WATCH",
+                    UserTrade.status == UserTradeStatusEnum.WATCHLIST,
+                    Recommendation.valid_until.isnot(None),
+                    Recommendation.valid_until > now,
+                    Recommendation.valid_until <= horizon)
+            .all())
+    if not rows:
+        return 0
+    outbox = PublicationOutboxService(RecommendationRepository(), notifier)
+    warned = 0
+    for trade, source in rows:
+        valid_until = _utc(source.valid_until)
+        already = session.query(UserTradeEvent.id).filter_by(
+            user_trade_id=trade.id, event_type=WATCH_EXPIRY_WARNING_EVENT).all()
+        if any((session.get(UserTradeEvent, row[0]).event_data or {}).get('valid_until')
+               == valid_until.isoformat() for row in already):
+            continue
+        owner = session.get(User, trade.user_id)
+        if owner is None or type(owner.telegram_user_id) is not int or owner.telegram_user_id <= 0:
+            continue
+        when = valid_until.strftime("%Y-%m-%d %H:%M UTC")
+        outbox.enqueue_private_notice(
+            session, recipient_chat_id=owner.telegram_user_id,
+            text=(f"👁️ تنتهي مراقبة {trade.asset} {_side_label(trade.side)} خلال ثلاثة أيام "
+                  f"في {when} بانتهاء صلاحية التوصية المصدر · الدخول {trade.entry} · "
+                  f"الوقف {trade.stop_loss} · لم تُفتح صفقة. "
+                  f"الخطوة: حوّلها إلى صفقة شخصية قبل الانتهاء أو اتركها تنتهي دون نتيجة."),
+            event_key=f"watch-expiry-warning:{trade.id}:{valid_until.isoformat()}",
+            recommendation_id=source.id, user_trade_id=trade.id,
+            payload={'supersede_scope': f"trade:{trade.id}"})
+        session.add(UserTradeEvent(
+            user_trade_id=trade.id, event_type=WATCH_EXPIRY_WARNING_EVENT,
+            event_data={"valid_until": valid_until.isoformat()}))
+        warned += 1
+    if warned:
+        session.commit()
+    return warned
 
 async def run_pending_reminders(notifier, session: Optional[Session] = None, now: Optional[datetime] = None) -> int:
     """Send one aggregated notice per due analyst. Returns how many notices were sent.
@@ -200,6 +264,7 @@ async def run_pending_reminders(notifier, session: Optional[Session] = None, now
     sent = 0
     try:
         expire_due_pending(session, now, notifier)
+        warn_watch_expiring(session, now, notifier)
         for analyst_id, recs in due_pending_by_analyst(session, now, interval).items():
             analyst = session.get(User, analyst_id)
             chat_id = getattr(analyst, "telegram_user_id", None)

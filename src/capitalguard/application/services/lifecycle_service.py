@@ -226,6 +226,35 @@ class _NativeFollowerResultOutOfRange(ValueError):
     """A native batch cannot be persisted without changing a follower result."""
 
 
+def trailing_notice_decision(side, entry, last_notified_stop, new_stop,
+                             trailing_value, trailing_unit, breakeven_notified):
+    """Owner calibration 2026-12-23 18:42: notify only when the trailing
+    stop has advanced 1.0x the trailing distance from the LAST NOTIFIED
+    stop (per audience/card), plus one break-even crossing per strategy
+    version. Returns 'breakeven', 'progress' or None. Pure Decimal math;
+    an unusable distance never invents a notice."""
+    try:
+        entry_d = Decimal(str(entry)); last = Decimal(str(last_notified_stop))
+        new = Decimal(str(new_stop)); value = Decimal(str(trailing_value))
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    if not all(v.is_finite() and v > 0 for v in (entry_d, last, new, value)):
+        return None
+    long_side = str(getattr(side, 'value', side) or '').upper() == 'LONG'
+    advance = (new - last) if long_side else (last - new)
+    if advance <= 0:
+        return None
+    if not breakeven_notified:
+        crossed = (last < entry_d <= new) if long_side else (last > entry_d >= new)
+        if crossed:
+            return 'breakeven'
+    if trailing_unit == 'percentage' or (trailing_unit in (None, 'legacy_guess') and value <= Decimal('10')):
+        distance = last * value / Decimal('100')
+    else:
+        distance = value
+    return 'progress' if advance >= distance else None
+
+
 class LifecycleService:
     def __init__(
         self,
@@ -284,7 +313,8 @@ class LifecycleService:
             logger.error("Index rebuild scheduling failed after commit (%s)", type(_e).__name__)
 
     async def _commit_and_dispatch(self, session: Session, obj: Any, rebuild_alerts: bool = True,
-                                   post_commit_notify_nonfatal: bool = False) -> bool:
+                                   post_commit_notify_nonfatal: bool = False,
+                                   card_update: bool = True) -> bool:
         """✅ ENHANCED: Added Detached Instance Fix from v200.
 
         Returns True when the channel card update was dispatched (or not needed). With
@@ -316,9 +346,9 @@ class LifecycleService:
                 # failure/rollback of the commit; the in-place stop patch does not depend on the background loop.
                 self._refresh_alert_index_after_commit(snapshot)
 
-            if isinstance(obj, Recommendation):
+            if card_update and isinstance(obj, Recommendation):
                 entity = self.repo._to_entity(obj)
-                if entity: 
+                if entity:
                     await self.notify_card_update(entity, session)
             await self._flush_follower_notices(session)
             return True
@@ -394,6 +424,7 @@ class LifecycleService:
         db_session: Session,
         operation: str = "REPLY",
         *, measure_pickup: bool = False, show_ref: bool = False, defer_commit: bool = False,
+        notice_kind: Optional[str] = None, edits: Optional[list] = None,
     ):
         """Queue public-safe copy without adding references. The event may own the commit.
 
@@ -410,15 +441,45 @@ class LifecycleService:
                 status=PublicationDeliveryStatus.SENT.value,
             ).all()
             channels = {m.telegram_channel_id for m in msgs} | {channel_id for channel_id, in prior_channels}
+            payload = {"text": text}
+            if notice_kind:
+                payload["notice_kind"] = notice_kind
+            if edits:
+                payload["edits"] = edits
             self.outbox_service.enqueue_operation(
                 db_session,
                 rec_id,
                 sorted(channels),
                 operation,
                 event_key,
-                payload={"text": text},
+                payload=payload,
                 **({'measure_pickup': True} if measure_pickup else {}),
             )
+            # The analyst hears their recommendation's whole cycle privately
+            # through the same durable box (one notice per event/destination;
+            # a compound event supersedes its unpublished predecessors, and
+            # analyst edits group in the same 60-second window).
+            try:
+                analyst_chat = (db_session.query(User.telegram_user_id)
+                                .join(Recommendation, Recommendation.analyst_id == User.id)
+                                .filter(Recommendation.id == rec_id).scalar())
+            except Exception as exc:
+                _log_swallowed(logger, "lifecycle_service:analyst_notice_lookup", exc, level=logging.WARNING)
+                analyst_chat = None
+            if type(analyst_chat) is int and analyst_chat > 0:
+                body = text.split(' ', 1)[1] if ' ' in text else text
+                analyst_payload = {
+                    "text": f"📩 توصيتك {body}",
+                    "supersede_scope": (f"analyst-edit:{rec_id}" if notice_kind == 'analyst_edit'
+                                        else f"analyst:{rec_id}"),
+                }
+                if notice_kind:
+                    analyst_payload["notice_kind"] = notice_kind
+                if edits:
+                    analyst_payload["edits"] = edits
+                self.outbox_service.enqueue_operation(
+                    db_session, rec_id, [analyst_chat], 'FOLLOWER_NOTICE',
+                    f"analyst:{event_key}", payload=analyst_payload)
             if not defer_commit:
                 db_session.commit()
             return
@@ -494,6 +555,9 @@ class LifecycleService:
         title: str,
         detail: str,
         mode: str = "AUTO",
+        *,
+        event_key: Optional[str] = None,
+        commit_durable: bool = True,
     ):
         # Non-fatal by contract (same as _notify_user_trade_update): after the F-20 reorder this runs
         # after the commit, so a failure here (identity lookup, text build, send) must not surface as
@@ -515,6 +579,25 @@ class LifecycleService:
                 + f"⚙️ الوضع: <b>{arabic_mode_label(mode)}</b>\n"
                 f"{detail}"
             )
+            # Durable private notice through the same box: idempotency key,
+            # bounded Retry-After-aware retry, readable web receipt. The
+            # direct send remains only when no outbox is wired.
+            if self.outbox_service is not None:
+                user = UserRepository(session).find_by_id(trade.user_id)
+                chat_id = getattr(user, 'telegram_user_id', None)
+                if type(chat_id) is int and chat_id > 0:
+                    key = event_key or (
+                        f"trade-event:{trade.id}:"
+                        f"{hashlib.sha256((title + detail).encode('utf-8')).hexdigest()[:24]}")
+                    self.outbox_service.enqueue_private_notice(
+                        session, recipient_chat_id=chat_id, text=text,
+                        event_key=key,
+                        recommendation_id=trade.source_recommendation_id,
+                        user_trade_id=trade.id,
+                        payload={'supersede_scope': f"trade:{trade.id}"})
+                    if commit_durable:
+                        session.commit()
+                    return
             await self._notify_user_trade_update(trade.user_id, text, session=session)
         except Exception as e:
             logger.error("Trade event notification failed (non-fatal): error_type=%s", type(e).__name__)
@@ -572,6 +655,9 @@ class LifecycleService:
         ).with_for_update()
         followers = (follower_query.populate_existing() if reload_ledger else follower_query).all()
         for trade in followers:
+            trailing_notice_suppressed = False
+            _trailing_old_stop = trade.stop_loss
+            follower_event_data = event_data
             if event_type == "SOURCE_CANCELLED":
                 # E-M2: cancel only followers that never activated. An ACTIVATED follower is a live
                 # position owned by the follower; cancelling the source must not liquidate or rewrite
@@ -657,28 +743,80 @@ class LifecycleService:
                     detail = f"أبلغ المصدر عن إغلاق: <b>{amount:g}%</b> عند <code>{_format_price(event_data.get('price'))}</code>"
                 else:
                     notification_title = title
-                    detail = f"الحدث: <b>{arabic_event_label(event_type)}</b>"
-            session.add(UserTradeEvent(
+                    # Named before/after for a source edit, never a generic
+                    # "event recorded" (outputs-C follower map).
+                    if event_type == "SOURCE_SL_UPDATED" and mode != "TRAILING":
+                        notification_title = "✏️ عُدّل وقف التوصية المصدر"
+                        detail = (f"وقفك: من <code>{_format_price(_trailing_old_stop)}</code> "
+                                  f"إلى <code>{_format_price(event_data.get('stop_loss'))}</code>")
+                    elif event_type == "SOURCE_TARGETS_UPDATED":
+                        notification_title = "✏️ عُدّلت أهداف التوصية المصدر"
+                        detail = "الأهداف الجديدة: " + "، ".join(
+                            f"TP{i} <code>{_format_price(t.get('price'))}</code>"
+                            for i, t in enumerate(event_data.get('targets') or [], 1)
+                            if isinstance(t, dict))
+                    else:
+                        detail = f"الحدث: <b>{arabic_event_label(event_type)}</b>"
+            if event_type == "SOURCE_SL_UPDATED" and mode == "TRAILING":
+                # Per-audience threshold: this follower's last notified stop
+                # (their join baseline until first notified), break-even once.
+                _last_notified = None
+                _be_notified = False
+                for _ev in (trade.events or []):
+                    _data = _ev.event_data if isinstance(_ev.event_data, dict) else {}
+                    if _data.get('trailing_notified_stop') is not None:
+                        _last_notified = _data['trailing_notified_stop']
+                        _be_notified = bool(_data.get('trailing_breakeven_notified'))
+                _decision = trailing_notice_decision(
+                    trade.side, trade.entry,
+                    _last_notified if _last_notified is not None else _trailing_old_stop,
+                    event_data.get('stop_loss'),
+                    getattr(recommendation, 'profit_stop_trailing_value', None),
+                    getattr(recommendation, 'profit_stop_trailing_unit', None),
+                    _be_notified or (_last_notified is None and _trailing_old_stop is not None
+                                     and ((str(trade.side).upper() == 'LONG' and _to_decimal(_trailing_old_stop) >= _to_decimal(trade.entry))
+                                          or (str(trade.side).upper() != 'LONG' and _to_decimal(_trailing_old_stop) <= _to_decimal(trade.entry)))))
+                if _decision is None:
+                    trailing_notice_suppressed = True
+                else:
+                    follower_event_data = {**event_data,
+                                  'trailing_notified_stop': str(event_data.get('stop_loss')),
+                                  'trailing_breakeven_notified': bool(_be_notified or _decision == 'breakeven')}
+                    notification_title = ("🔐 وصل الوقف المتحرك إلى التعادل" if _decision == 'breakeven'
+                                          else "🔐 تقدّم الوقف المتحرك")
+                    detail = (f"وقفك الآن: <code>{_format_price(event_data.get('stop_loss'))}</code> · "
+                              f"الدخول: <code>{_format_price(trade.entry)}</code>")
+            follower_event = UserTradeEvent(
                 user_trade_id=trade.id,
                 event_type=event_type,
-                event_data={"source_recommendation_id": recommendation.id, "mode": mode, **event_data},
-            ))
+                event_data={"source_recommendation_id": recommendation.id, "mode": mode, **follower_event_data},
+            )
+            session.add(follower_event)
+            if trailing_notice_suppressed:
+                continue
             _info = getattr(session, "info", None)
             if isinstance(_info, dict):
                 # Delivery-order fix: the follower's private notice goes out AFTER the commit (see
                 # _commit_and_dispatch), never from inside this loop while the follower rows are locked and the
                 # change is still uncommitted.
-                _info.setdefault(FOLLOWER_NOTICES_KEY, []).append((trade, notification_title, detail, mode))
+                _info.setdefault(FOLLOWER_NOTICES_KEY, []).append(
+                    (trade, notification_title, detail, mode, follower_event))
             else:
-                await self._notify_trade_event(session, trade, notification_title, detail, mode=mode)
+                await self._notify_trade_event(session, trade, notification_title, detail, mode=mode,
+                                               commit_durable=False)
 
     async def _flush_follower_notices(self, session: Session) -> None:
         """Send the follower notices queued by _sync_tracked_trades_from_recommendation. Runs after the commit;
         _notify_trade_event is non-fatal by contract, so a failing notice never changes the committed result."""
         _info = getattr(session, "info", None)
         notices = _info.pop(FOLLOWER_NOTICES_KEY, []) if isinstance(_info, dict) else []
-        for trade, title, detail, mode in notices:
-            await self._notify_trade_event(session, trade, title, detail, mode=mode)
+        for notice in notices:
+            trade, title, detail, mode = notice[:4]
+            follower_event = notice[4] if len(notice) > 4 else None
+            event_id = getattr(follower_event, 'id', None)
+            await self._notify_trade_event(
+                session, trade, title, detail, mode=mode,
+                event_key=f"follower-event:{event_id}" if event_id else None)
 
     # --- Recommendation Lifecycle Actions ---
 
@@ -1096,7 +1234,8 @@ class LifecycleService:
             self.outbox_service.enqueue_operation(session, rec.id, channels, 'CLOSE', evidence_key,
                                                   payload={'text': text})
             self.outbox_service.enqueue_operation(session, rec.id, channels, 'UPDATE', evidence_key)
-        for sequence, (trade, title, detail, _mode) in enumerate(session.info.pop(FOLLOWER_NOTICES_KEY, [])):
+        for sequence, _notice in enumerate(session.info.pop(FOLLOWER_NOTICES_KEY, [])):
+            trade, title, detail, _mode = _notice[:4]
             # Resolve the actual verified follower relationship inside the
             # locked transaction. No Telegram calls from this transaction.
             user = session.get(User, trade.user_id)
@@ -1275,6 +1414,51 @@ class LifecycleService:
             # This piggybacks the checkpoint on the stop's existing row UPDATE.
             rec.trailing_restart_checkpoint = checkpoint_payload(trailing_point, trailing_state, new_sl)
             durable_data['trailing_resume_seq'] = trailing_point.sequence
+        # Trailing threshold (owner 18:42): channel card, channel event and
+        # analyst private move only at 1.0x from the last notified stop,
+        # plus one break-even crossing per strategy version. Every move
+        # stays an exact SL_UPDATED record regardless.
+        trailing_decision = None
+        if _sl_mode == "TRAILING":
+            last_notified = None
+            be_notified = False
+            prior_query_ok = True
+            try:
+                prior_events = (db_session.query(RecommendationEvent)
+                                .filter_by(recommendation_id=rec.id)
+                                .order_by(RecommendationEvent.id.desc()).limit(200).all())
+            except Exception:
+                prior_events = []
+                prior_query_ok = False
+            for prior in prior_events:
+                data = prior.event_data if isinstance(prior.event_data, dict) else {}
+                notice = data.get('trailing_notice')
+                if isinstance(notice, dict) and notice.get('notified_stop') is not None:
+                    last_notified = notice['notified_stop']
+                    be_notified = bool(notice.get('breakeven_notified'))
+                    break
+            baseline = last_notified if last_notified is not None else before.get('stop_loss')
+            if last_notified is None and baseline is not None:
+                base_d, entry_d = _to_decimal(baseline), _to_decimal(rec.entry)
+                if base_d is not None and entry_d is not None:
+                    be_notified = (base_d >= entry_d if str(rec.side).upper() == 'LONG'
+                                   else base_d <= entry_d)
+            trailing_decision = trailing_notice_decision(
+                rec.side, rec.entry, baseline, new_sl,
+                getattr(rec, 'profit_stop_trailing_value', None),
+                getattr(rec, 'profit_stop_trailing_unit', None), be_notified)
+            if trailing_decision is not None:
+                durable_data = {**durable_data, 'trailing_notice': {
+                    'notified_stop': str(new_sl),
+                    'breakeven_notified': bool(be_notified or trailing_decision == 'breakeven'),
+                    'kind': trailing_decision}}
+            elif last_notified is None and prior_query_ok and baseline is not None:
+                # Legacy trailing strategy with no activation record: pin
+                # the baseline once so the threshold can ever be crossed.
+                durable_data = {**durable_data, 'trailing_notice': {
+                    'notified_stop': str(baseline),
+                    'breakeven_notified': bool(be_notified),
+                    'kind': 'baseline'}}
         stage_terms_amendment(db_session, rec, before, 'SL_UPDATED')
         move_event = RecommendationEvent(recommendation_id=rec.id, event_type='SL_UPDATED', event_data=durable_data)
         db_session.add(move_event)
@@ -1285,14 +1469,24 @@ class LifecycleService:
             {"stop_loss": new_sl, **sl_event_data},
             mode=_sl_mode,
         )
-        
-        # ✅ FIXED: Added await (from v106)
+
         if _sl_mode != "TRAILING":
-            await self.notify_reply(rec.id, event_line('✏️', rec.asset, rec.side,
-                f"عُدّل وقف الخسارة من {face_price(before.get('stop_loss'))} إلى {face_price(new_sl)}"), db_session)
-        # TRAILING engine moves: the SL_UPDATED event above is the exact record; the channel is told once, when the
-        # strategy is set (set_exit_strategy_async), then when the stop is hit or the trade closes. Never per move.
-        await self._commit_and_dispatch(db_session, rec, rebuild_alerts=True, post_commit_notify_nonfatal=True)
+            await self.notify_reply(
+                rec.id, event_line('✏️', rec.asset, rec.side,
+                    f"عُدّل وقف الخسارة من {face_price(before.get('stop_loss'))} إلى {face_price(new_sl)}"),
+                db_session, notice_kind='analyst_edit',
+                edits=[{'field': 'stop_loss', 'label': 'عُدّل وقف الخسارة',
+                        'before': face_price(before.get('stop_loss')),
+                        'after': face_price(new_sl)}])
+        elif trailing_decision == 'breakeven':
+            await self.notify_reply(rec.id, event_line('🔐', rec.asset, rec.side,
+                f"تقدّم الوقف المتحرك إلى التعادل عند {face_price(new_sl)}"), db_session)
+        elif trailing_decision == 'progress':
+            await self.notify_reply(rec.id, event_line('🔐', rec.asset, rec.side,
+                f"تقدّم الوقف المتحرك إلى {face_price(new_sl)}"), db_session)
+        await self._commit_and_dispatch(
+            db_session, rec, rebuild_alerts=True, post_commit_notify_nonfatal=True,
+            card_update=(_sl_mode != "TRAILING" or trailing_decision is not None))
         if trailing_fence is not None:
             # Only the just-committed event advances a replay writer's version.
             trailing_fence.revision = move_event.id
@@ -1352,7 +1546,21 @@ class LifecycleService:
         
         # ✅ FIXED: Added await (from v106)
 
-        await self.notify_reply(rec.id, event_line('✏️', rec.asset, rec.side, 'عُدّلت الأهداف · السجل محدّث'), db_session)
+        def _targets_text(targets):
+            parts = []
+            for index, target in enumerate(targets or [], 1):
+                price = target.get('price') if isinstance(target, dict) else None
+                share = target.get('close_percent') if isinstance(target, dict) else None
+                parts.append(f"TP{index} {face_price(price)}"
+                             + (f" · Close {face_share(share)}" if face_share(share) else ''))
+            return '، '.join(parts)
+        await self.notify_reply(
+            rec.id, event_line('✏️', rec.asset, rec.side,
+                f"عُدّلت الأهداف من {_targets_text(before.get('targets'))} إلى {_targets_text(rec.targets)}"),
+            db_session, notice_kind='analyst_edit',
+            edits=[{'field': 'targets', 'label': 'عُدّلت الأهداف',
+                    'before': _targets_text(before.get('targets')),
+                    'after': _targets_text(rec.targets)}])
         await self._commit_and_dispatch(db_session, rec, rebuild_alerts=True)
         return self.repo._to_entity(rec)
     
@@ -1383,6 +1591,7 @@ class LifecycleService:
                      for t in (rec.targets or [])],
                 )
                 before = effective_terms(rec)
+                entry_before = rec.entry
                 rec.entry = new_entry
                 stage_terms_amendment(db_session, rec, before, "ENTRY_UPDATED")
                 updated = True
@@ -1395,8 +1604,15 @@ class LifecycleService:
                 recommendation_id=rec.id, 
                 event_type="DATA_UPDATED"
             ))
-            # ✅ FIXED: Added await (from v106)
-            await self.notify_reply(rec.id, event_line('✏️', rec.asset, rec.side, 'عُدّلت بيانات التوصية · السجل محدّث'), db_session)
+            # A material field gets its named before/after phrase; a notes
+            # change alone is record-only, never a channel event.
+            if new_entry is not None and 'entry_before' in locals():
+                await self.notify_reply(
+                    rec.id, event_line('✏️', rec.asset, rec.side,
+                        f"عُدّل الدخول من {face_price(entry_before)} إلى {face_price(new_entry)}"),
+                    db_session, notice_kind='analyst_edit',
+                    edits=[{'field': 'entry', 'label': 'عُدّل الدخول',
+                            'before': face_price(entry_before), 'after': face_price(new_entry)}])
             await self._commit_and_dispatch(db_session, rec, rebuild_alerts=True)
         return self.repo._to_entity(rec)
     
@@ -1445,6 +1661,21 @@ class LifecycleService:
                 and before != effective_terms(rec)):
             rec.trailing_restart_checkpoint = null()
         stage_terms_amendment(session, rec, before, "PROTECTION_UPDATED")
+        if rec.profit_stop_mode == "TRAILING" and active:
+            # New strategy version: the activation notice is the last
+            # notified stop; break-even already passed is not re-announced.
+            _stop_d, _entry_d = _to_decimal(rec.stop_loss), _to_decimal(rec.entry)
+            _be = bool(_stop_d is not None and _entry_d is not None and (
+                _stop_d >= _entry_d if str(rec.side).upper() == 'LONG' else _stop_d <= _entry_d))
+            session.add(RecommendationEvent(
+                recommendation_id=rec.id, event_type="PROTECTION_UPDATED",
+                event_data={"mode": "TRAILING", "active": True,
+                            "trailing_value": str(rec.profit_stop_trailing_value)
+                            if rec.profit_stop_trailing_value is not None else None,
+                            "trailing_unit": rec.profit_stop_trailing_unit,
+                            "trailing_notice": {"notified_stop": str(rec.stop_loss),
+                                                "breakeven_notified": _be,
+                                                "kind": "activation"}}))
         _strategy_ref = True
         if not active:
             msg = event_line('🔐', rec.asset, rec.side, 'أُلغي إعداد وقف الحماية')
@@ -2556,6 +2787,15 @@ class LifecycleService:
                         continue
                     self.outbox_service.enqueue_operation(session, rec.id, channels, 'REPLY',
                         f'plan-event:{row.id}', payload={'plan_event_id': row.id})
+                    analyst_chat = (session.query(User.telegram_user_id)
+                                    .join(Recommendation, Recommendation.analyst_id == User.id)
+                                    .filter(Recommendation.id == rec.id).scalar())
+                    if type(analyst_chat) is int and analyst_chat > 0:
+                        self.outbox_service.enqueue_operation(
+                            session, rec.id, [analyst_chat], 'FOLLOWER_NOTICE',
+                            f'analyst:plan-event:{row.id}',
+                            payload={'plan_event_id': row.id,
+                                     'supersede_scope': f'analyst:{rec.id}'})
                 self.outbox_service.enqueue_operation(session, rec.id, channels, 'UPDATE',
                     f'plan:{revision}:{staged[-1][0].position}')
         return True
@@ -2954,6 +3194,13 @@ class LifecycleService:
                                             {"index": int(index), "price": str(price), "at": at.isoformat(), "tracking": "FULL"})
             s.add(UserTradeEvent(user_trade_id=trade.id, event_type=event_type,
                                  event_data={"index": int(index), "price": str(price), "at": now.isoformat(), "tracking": "FULL"}))
+            s.commit()
+            await self._notify_trade_event(
+                s, trade, f"👁️ بلغت المراقبة الهدف {int(index)}",
+                f"الأصل: <b>#{trade.asset}</b> · السعر: <code>{_format_price(price)}</code> · "
+                f"الدخول: <code>{_format_price(trade.entry)}</code> · لم تُفتح صفقة ولم تُسجّل نتيجة. "
+                f"الخطوة: تابع المراقبة أو حوّلها إلى صفقة شخصية.",
+                mode="AUTO", event_key=f"watch-tp:{trade.id}:{int(index)}")
         return True
 
     async def process_watch_terminal_event(self, item_id: int, reason: str, price: Optional[Decimal] = None,
@@ -3008,6 +3255,22 @@ class LifecycleService:
             if self.alert_service:
                 await self.alert_service.remove_single_trigger("user_trade", item_id)
             await self._commit_and_dispatch(s, trade, rebuild_alerts=False)
+            if source == "LIVE":
+                reason_ar = {
+                    "STOP_TOUCHED": "بلغ السعر وقف الخسارة",
+                    "TARGET_REACHED": "بلغ السعر الهدف الأخير",
+                    "EXPIRED": "انتهت مدة المراقبة",
+                    "CANCELLED": "أنهيتَ المراقبة",
+                }.get(reason, "انتهت المراقبة")
+                await self._notify_trade_event(
+                    s, trade, "👁️ انتهت المراقبة",
+                    f"الأصل: <b>#{trade.asset}</b> · السبب: {reason_ar}"
+                    + (f" عند <code>{_format_price(price)}</code>" if price is not None else "")
+                    + f" · الدخول: <code>{_format_price(trade.entry)}</code> · "
+                      f"الوقف: <code>{_format_price(trade.stop_loss)}</code> · "
+                      f"لم تُفتح صفقة ولم تُسجّل نتيجة. "
+                      f"الخطوة: يمكنك تحويلها إلى صفقة شخصية أو تجاهلها.",
+                    mode="AUTO", event_key=f"watch-end:{trade.id}:{reason}")
 
     @classmethod
     def write_follow_gap_partial(cls, session, item_id: int, covered_until: datetime, why: str) -> bool:
@@ -3257,13 +3520,8 @@ class LifecycleService:
                     await self.alert_service.remove_single_trigger("user_trade", item_id)
                 
                 await self._commit_and_dispatch(s, trade, rebuild_alerts=False)
-                await self._notify_trade_event(
-                    s,
-                    trade,
-                    f"🎯 تحقق الهدف {target_index} TP{target_index}",
-                    f"الأصل: <b>#{trade.asset}</b> · السعر: <code>{_format_price(price)}</code> · إغلاق محاكاة (لمس السعر، ليس أمر منصة): <b>{close_percent:g}%</b>",
-                    mode="AUTO",
-                )
+                # One event, one private notice: the final target is the
+                # close, not a target notice plus a close notice.
                 await self._notify_trade_event(
                     s,
                     trade,

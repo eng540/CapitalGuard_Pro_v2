@@ -95,6 +95,12 @@ def record_unavailable_reply_anchor(session, outbox, delivery, *, channel_id, me
                 "message_id": str(message_id), "observed_at": observed_at.isoformat()}
     outbox.enqueue_operation(session, delivery.recommendation_id, recipients, ABSENCE_ALERT, key,
                              {"text": text, "post_unavailable_evidence": evidence})
+    # Repair: a replacement card bound to the same logical identity, with
+    # a repost notice replying to the new card (outputs-C tamper branch).
+    # The absence evidence above never claims an external deletion.
+    enqueue_replacement = getattr(outbox, "_enqueue_replacement", None)
+    if callable(enqueue_replacement):
+        enqueue_replacement(session, delivery, reason="card_unavailable", announce=True)
 
 
 def _notify(session, outbox, delivery, observed, state):
@@ -130,6 +136,22 @@ def _notify(session, outbox, delivery, observed, state):
         content = "تنبيه: رُصد تعديل على رسالة توصية منشورة. لا خط أساس محفوظ؛ لا يمكن عرض قبل/بعد."
         outcome = "NO_BASELINE"
     outbox.enqueue_operation(session, delivery.recommendation_id, recipients, ALERT, event_key, {"text": content + suffix})
+    # Repair the card from the record and tell channel followers with a
+    # short record phrase carrying no old numbers (outputs-C). The repair
+    # edit's acknowledgement re-baselines the system text.
+    outbox.enqueue_operation(session, delivery.recommendation_id,
+                             [delivery.telegram_channel_id], "UPDATE",
+                             f"tamper-repair:{event_key}")
+    if outcome == "MATERIAL_EDIT":
+        from capitalguard.interfaces.formatting.channel_lifecycle import event_line
+        identity = session.query(Recommendation.asset, Recommendation.side).filter(
+            Recommendation.id == delivery.recommendation_id).one_or_none()
+        asset, side = identity if identity else (None, None)
+        outbox.enqueue_operation(
+            session, delivery.recommendation_id, [delivery.telegram_channel_id],
+            "REPLY", f"tamper-notice:{event_key}",
+            {"text": event_line("⚠️", asset, side,
+                                "عُدّل منشور التوصية خارج النظام · أُعيدت البطاقة من السجل")})
     return outcome
 
 
@@ -181,9 +203,9 @@ def observe_edit(session, outbox, *, channel_id, message_id, timestamp, text):
 
 def settle_system_post(session, outbox, delivery, *, acknowledgements=(), message_id=None):
     """Refresh the last exact text and settle racing edits inside the existing delivery transaction."""
-    if delivery.operation not in {"CREATE", "UPDATE"}:
+    if delivery.operation not in {"CREATE", "UPDATE", "REPLACE"}:
         return
-    if delivery.operation == "CREATE":
+    if delivery.operation in {"CREATE", "REPLACE"}:
         original = delivery
     elif message_id:
         original = _locked_create(session, delivery.recommendation_id, delivery.telegram_channel_id, message_id)

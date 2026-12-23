@@ -1,5 +1,6 @@
-"""Delivery order: a tracked follower's private notice is sent AFTER the source change commits (not from inside the
-follower loop under the row locks), and never when the change is rolled back."""
+"""Delivery order: a tracked follower's private notice is durably enqueued AFTER the source change commits
+(not sent from inside the follower loop under the row locks; outputs-C durable private box), and never
+when the change is rolled back."""
 import asyncio
 from decimal import Decimal as D
 from unittest.mock import AsyncMock
@@ -8,7 +9,7 @@ import pytest
 
 from capitalguard.application.services.lifecycle_service import FOLLOWER_NOTICES_KEY
 from capitalguard.infrastructure.db.models import (
-    Recommendation, RecommendationStatusEnum, UserTrade, UserTradeStatusEnum,
+    PublicationDelivery, Recommendation, RecommendationStatusEnum, UserTrade, UserTradeStatusEnum,
 )
 from capitalguard.infrastructure.db.repository import RecommendationRepository
 from tests.test_em2_pending_cancel_20261206 import _lifecycle, _pending_rec
@@ -48,11 +49,12 @@ def test_follower_notice_is_sent_after_commit(registry):
     log = []
     _wire(life, s, log)
     asyncio.run(life.close_recommendation_async(rec.id, str(user.telegram_user_id), D("60000"), s, reason="MANUAL_CLOSE"))
-    sends = [i for i, e in enumerate(log) if isinstance(e, tuple)]
-    commits = [i for i, e in enumerate(log) if e == "COMMIT"]
-    assert len(sends) == 1 and commits and min(sends) > min(commits), log
-    assert log[sends[0]][1] == user.telegram_user_id and "أُلغيت التوصية المصدر" in log[sends[0]][2]
-    assert "Source Recommendation Cancelled" not in log[sends[0]][2]
+    assert not [e for e in log if isinstance(e, tuple)], log  # no direct send inside/after the loop
+    calls = life.outbox_service.enqueue_private_notice.call_args_list
+    assert len(calls) == 1
+    assert calls[0].kwargs["recipient_chat_id"] == user.telegram_user_id
+    assert "أُلغيت التوصية المصدر" in calls[0].kwargs["text"]
+    assert "Source Recommendation Cancelled" not in calls[0].kwargs["text"]
     assert FOLLOWER_NOTICES_KEY not in s.info
 
 
@@ -154,5 +156,5 @@ def test_notice_still_sent_when_commit_succeeded_but_card_update_failed(registry
     life.notify_card_update = AsyncMock(side_effect=RuntimeError("card update failed"))
     with pytest.raises(RuntimeError):
         asyncio.run(life.close_recommendation_async(rec.id, str(user.telegram_user_id), D("60000"), s, reason="MANUAL_CLOSE"))
-    sends = [e for e in log if isinstance(e, tuple)]
-    assert len(sends) == 1 and "COMMIT" in log[:log.index(sends[0])]
+    assert not [e for e in log if isinstance(e, tuple)], log
+    assert life.outbox_service.enqueue_private_notice.call_count == 1  # durable notice survives dispatch failure

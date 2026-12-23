@@ -23,7 +23,10 @@ from capitalguard.application.services.identity_service import IdentityService
 from capitalguard.domain.entry_plan import reviewed_plan_terms
 from capitalguard.domain.native_spot_paper import is_native_spot_paper_revision
 from capitalguard.application.services.publication_pickup_trace import PickupScan, PickupTrace, Stamp, pickup_stamp
-from capitalguard.domain.ports import NotificationReplyAnchorUnavailable, TelegramReplyOriginalNotFound
+from capitalguard.config import settings
+from capitalguard.domain.ports import (
+    NotificationReplyAnchorUnavailable, TelegramReplyOriginalNotFound,
+    TelegramRetryAfter, TelegramSendRejected, TelegramSendUnconfirmed)
 from capitalguard.infrastructure.db.uow import session_scope
 from capitalguard.interfaces.formatting.channel_lifecycle import (
     append_display_number, event_line, face_percent, face_price, face_share)
@@ -121,6 +124,63 @@ LIVE_SEND_UNCONFIRMED = 'LIVE_LIFECYCLE_REPLY_UNCONFIRMED'
 EDIT_SEND_UNCONFIRMED = 'POST_EDIT_ALERT_UNCONFIRMED'
 ABSENCE_SEND_UNCONFIRMED = 'POST_ABSENCE_ALERT_UNCONFIRMED'
 _PRIVATE_POST_ALERTS = {CHANNEL_EDIT_ALERT: EDIT_SEND_UNCONFIRMED, ABSENCE_ALERT: ABSENCE_SEND_UNCONFIRMED}
+DELIVERY_ALERT = PublicationDeliveryOperation.DELIVERY_ALERT.value
+REPLACE = PublicationDeliveryOperation.REPLACE.value
+# Named attempt limits (outputs-C §7/§9): confirmed-not-sent failures retry
+# with spacing up to the operation's limit, then exhaustion alarms the
+# analyst/recipient and the owner. Retry-After waits never consume the
+# limit; an unconfirmed send is never blindly re-sent at any count.
+ATTEMPT_LIMITS = {'CREATE': 5, 'UPDATE': 8, 'REPLY': 5, 'CLOSE': 5,
+                  'FOLLOWER_NOTICE': 5, 'REPLACE': 5, DELIVERY_ALERT: 5,
+                  CHANNEL_EDIT_ALERT: 5, ABSENCE_ALERT: 5}
+EDIT_COMPLETION_BOUND_SECONDS = 600.0   # card edit: done or replaced by then
+PUBLISH_STUCK_DELETE_SECONDS = 120.0    # stuck publish: try deleting previous
+PREVIOUS_DELETE_WINDOW_SECONDS = 48 * 3600.0
+ANALYST_EDIT_GROUP_SECONDS = 60.0
+SUPERSEDED = 'SUPERSEDED_BY_NEWER_EVENT'
+
+
+def _retry_after_seconds(exc):
+    for value in (getattr(exc, 'retry_after', None),
+                  getattr(getattr(exc, 'parameters', None), 'retry_after', None)):
+        try:
+            seconds = float(value)
+        except (TypeError, ValueError):
+            continue
+        if seconds >= 0:
+            return seconds
+    return None
+
+
+def _notice_priority(operation, payload):
+    """Close/stop before target/activation before edits (outputs-C §7);
+    a card edit precedes its own event reply; private financial notices
+    ride with their event class. Explicit payload priority wins."""
+    explicit = (payload or {}).get('priority')
+    if type(explicit) is int:
+        return explicit
+    text = str((payload or {}).get('text') or '')
+    if operation == 'CLOSE' or text.startswith(('🛑', '🏆', '🔐')) and 'أُغلق' in text:
+        return 0
+    if operation in ('CREATE', REPLACE):
+        return 1
+    if operation == 'UPDATE':
+        return 2
+    if operation in ('REPLY', 'FOLLOWER_NOTICE'):
+        if text.startswith(('✏️', '🔒')) or (payload or {}).get('notice_kind') == 'analyst_edit':
+            return 4
+        return 3
+    return 3
+
+
+def _is_edit_notice(payload):
+    return isinstance(payload, dict) and payload.get('notice_kind') == 'analyst_edit'
+
+
+def _sequence_exempt(payload):
+    """Ordered/plan sequences publish every step; never supersede them."""
+    return isinstance(payload, dict) and bool(
+        payload.get('ordered_spot_notice') or payload.get('plan_event_id'))
 
 
 def _ordered_spot_payload(payload):
@@ -162,7 +222,7 @@ class PublicationOutboxService:
         self,
         repo: Any,
         notifier: Any,
-        max_attempts: int = 5,
+        max_attempts: int | None = None,
         processing_lease_seconds: float = PROCESSING_LEASE_SECONDS,
         shadow_grace_seconds: float = 3600.0,
         pickup_trace_lab_channel: int | None = None,
@@ -175,6 +235,7 @@ class PublicationOutboxService:
         # A delivery for a shadow (not yet activated) recommendation waits at most this long.
         self.shadow_grace_seconds = shadow_grace_seconds
         self._stop_event = asyncio.Event()
+        self._channel_locks = {}
         self._worker_task: Optional[asyncio.Task] = None
         self._worker_loop: Optional[asyncio.AbstractEventLoop] = None
         self._due_signal: Optional[asyncio.Event] = None
@@ -223,9 +284,18 @@ class PublicationOutboxService:
             recommendation_id=recommendation_id, telegram_channel_id=channel_id,
             operation=PublicationDeliveryOperation.CREATE.value, status=PublicationDeliveryStatus.SENT.value,
         ).limit(2).all()
-        if len(sent_creates) != 1 or sent_creates[0][1] != original_id:
-            return None
-        return sent_creates[0][0], original_id
+        if len(sent_creates) == 1 and sent_creates[0][1] == original_id:
+            return sent_creates[0][0], original_id
+        # A completed replacement card (edit bound / deleted-card repair)
+        # is the one live anchor; its delivery row is the binding proof.
+        replacements = session.query(PublicationDelivery.id).filter_by(
+            recommendation_id=recommendation_id, telegram_channel_id=channel_id,
+            operation=REPLACE, status=PublicationDeliveryStatus.SENT.value,
+            telegram_message_id=original_id,
+        ).limit(2).all()
+        if len(replacements) == 1:
+            return replacements[0][0], original_id
+        return None
 
     @staticmethod
     def _plan_notice_text(session, recommendation_id, revision, payload, event_key):
@@ -336,12 +406,12 @@ class PublicationOutboxService:
         if cohort is not None and cohort[1] == 'PLAN':
             if reviewed_plan_terms(cohort[1], cohort[0], cohort[2]) is None:
                 return []
-            if operation not in (PublicationDeliveryOperation.CREATE.value, PublicationDeliveryOperation.UPDATE.value, *_PRIVATE_POST_ALERTS):
+            if operation not in (PublicationDeliveryOperation.CREATE.value, PublicationDeliveryOperation.UPDATE.value, REPLACE, DELIVERY_ALERT, PublicationDeliveryOperation.FOLLOWER_NOTICE.value, *_PRIVATE_POST_ALERTS):
                 if operation != PublicationDeliveryOperation.REPLY.value or not self._plan_notice_text(
                         session, recommendation_id, cohort[0], payload, event_key):
                     return []
         normalized_channel_ids = sorted({int(value) for value in channel_ids})
-        if operation not in {PublicationDeliveryOperation.FOLLOWER_NOTICE.value, *_PRIVATE_POST_ALERTS}:
+        if operation not in {PublicationDeliveryOperation.FOLLOWER_NOTICE.value, DELIVERY_ALERT, *_PRIVATE_POST_ALERTS}:
             self._ensure_channel_refs(session, recommendation_id, normalized_channel_ids)
         deliveries: List[PublicationDelivery] = []
         live_notice = operation in _CHANNEL_NOTICE_OPERATIONS and not _ordered_spot_payload(payload)
@@ -355,12 +425,21 @@ class PublicationOutboxService:
                 delivery = next((item for item in prior if _is_live_channel_notice(item)), None)
             if delivery is None:
                 delivery_payload = {k: v for k, v in (payload or {}).items() if k != 'outbox_timing'}
+                delivery_payload.setdefault('priority', _notice_priority(operation, delivery_payload))
                 if live_notice:
                     # Only the persisted channel binding can set this pin; never take it from callers.
                     source = self._original_live_post(session, recommendation_id, channel_id)
                     create_id, post_id = source if source is not None else (None, None)
                     delivery_payload = {**delivery_payload, 'lifecycle_reply_to': post_id,
                                         'lifecycle_reply_create_id': create_id}
+                    # Link this live event to its predecessor: after this
+                    # notice is confirmed, the predecessor is deleted if it
+                    # is still inside Telegram's 48-hour window.
+                    previous = self._latest_sent_live_notice(session, recommendation_id, channel_id)
+                    if previous is not None:
+                        delivery_payload['previous_live_delivery_id'] = previous[0]
+                        delivery_payload['previous_live_message_id'] = previous[1]
+                        delivery_payload['previous_live_sent_at'] = previous[2]
                 delivery = PublicationDelivery(
                     recommendation_id=recommendation_id,
                     telegram_channel_id=channel_id,
@@ -371,6 +450,12 @@ class PublicationOutboxService:
                 )
                 session.add(delivery)
                 session.flush()
+                self._supersede_unpublished(session, delivery)
+                if _is_edit_notice(delivery_payload):
+                    # Analyst edits group for a proven 60-second window:
+                    # the merged before/after notice is the only one sent.
+                    delivery.next_attempt_at = datetime.now(timezone.utc) + timedelta(
+                        seconds=ANALYST_EDIT_GROUP_SECONDS)
                 if wake_worker:
                     probe = self._pickup_trace
                     pickup = ((delivery.id, pickup_stamp()) if probe and live_notice and measure_pickup
@@ -393,6 +478,327 @@ class PublicationOutboxService:
             PublicationDeliveryOperation.CREATE.value,
             event_key="initial", wake_worker=wake_worker,
         )
+
+    @staticmethod
+    def _latest_sent_live_notice(session, recommendation_id, channel_id, *, before_id=None):
+        rows = session.query(PublicationDelivery).filter(
+            PublicationDelivery.recommendation_id == recommendation_id,
+            PublicationDelivery.telegram_channel_id == channel_id,
+            PublicationDelivery.operation.in_(_CHANNEL_NOTICE_OPERATIONS),
+            PublicationDelivery.status == PublicationDeliveryStatus.SENT.value,
+        ).order_by(PublicationDelivery.id.desc()).limit(5).all()
+        for row in rows:
+            if before_id is not None and row.id >= before_id:
+                continue
+            if _ordered_spot_payload(row.payload_json):
+                continue
+            message_id = (row.payload_json or {}).get('telegram_reply_message_id')
+            if _valid_post_id(message_id):
+                sent_at = _utc(row.sent_at) or _utc(row.created_at)
+                return row.id, message_id, sent_at.isoformat() if sent_at else None
+        return None
+
+    @staticmethod
+    def _merge_edit_payloads(new_payload, old_payload):
+        """One grouped analyst-edit notice: first before, last after, per field."""
+        merged = {}
+        order = []
+        for payload in (old_payload or {}, new_payload or {}):
+            for edit in payload.get('edits') or []:
+                if not isinstance(edit, dict) or not edit.get('field'):
+                    continue
+                field = edit['field']
+                if field not in merged:
+                    merged[field] = dict(edit)
+                    order.append(field)
+                else:
+                    merged[field]['after'] = edit.get('after')
+                    if edit.get('label'):
+                        merged[field]['label'] = edit['label']
+        edits = [merged[field] for field in order]
+        if not edits:
+            return new_payload
+        phrases = []
+        for edit in edits:
+            if edit.get('before') is not None and edit.get('after') is not None:
+                phrases.append(f"{edit.get('label') or edit['field']} من {edit['before']} إلى {edit['after']}")
+            else:
+                phrases.append(str(edit.get('label') or edit['field']))
+        text = str(new_payload.get('text') or '')
+        head = text.split(' — ')[0] if ' — ' in text else text
+        return {**new_payload, 'edits': edits, 'text': f"{head} — {' · '.join(phrases)}"}
+
+    def _supersede_unpublished(self, session, delivery):
+        """A newer unpublished event replaces the older one (compound final
+        target = one notice; accumulated card edits merge to the latest
+        state; analyst edits inside the window merge before/after). The
+        superseded row stays as record, never as an exhaustion alarm."""
+        payload = delivery.payload_json or {}
+        if _sequence_exempt(payload):
+            return
+        live = _is_live_channel_notice(delivery)
+        card_edit = delivery.operation == 'UPDATE' and not _ordered_spot_payload(payload)
+        scope = payload.get('supersede_scope')
+        if not (live or card_edit or scope):
+            return
+        query = session.query(PublicationDelivery).filter(
+            PublicationDelivery.id < delivery.id,
+            PublicationDelivery.telegram_channel_id == delivery.telegram_channel_id,
+            PublicationDelivery.status.in_((PublicationDeliveryStatus.PENDING.value,
+                                            PublicationDeliveryStatus.RETRY.value)),
+            func.coalesce(PublicationDelivery.attempts, 0) == 0,
+        )
+        if scope:
+            query = query.filter(PublicationDelivery.operation == delivery.operation)
+            if delivery.recommendation_id is not None:
+                query = query.filter(PublicationDelivery.recommendation_id == delivery.recommendation_id)
+            if delivery.user_trade_id is not None:
+                query = query.filter(PublicationDelivery.user_trade_id == delivery.user_trade_id)
+        elif live:
+            query = query.filter(
+                PublicationDelivery.recommendation_id == delivery.recommendation_id,
+                PublicationDelivery.operation.in_(_CHANNEL_NOTICE_OPERATIONS))
+        else:
+            query = query.filter(
+                PublicationDelivery.recommendation_id == delivery.recommendation_id,
+                PublicationDelivery.operation == 'UPDATE')
+        for older in query.all():
+            older_payload = older.payload_json or {}
+            if _sequence_exempt(older_payload):
+                continue
+            if scope and older_payload.get('supersede_scope') != scope:
+                # A newer lifecycle event also replaces a still-grouping
+                # analyst-edit notice for the same recommendation.
+                older_scope = str(older_payload.get('supersede_scope') or '')
+                if not (scope.startswith('analyst:') and older_scope == 'analyst-edit:' + scope.split(':', 1)[1]):
+                    continue
+            if _is_edit_notice(payload) and _is_edit_notice(older_payload):
+                delivery.payload_json = self._merge_edit_payloads(delivery.payload_json or {}, older_payload)
+            older.status = PublicationDeliveryStatus.FAILED.value
+            older.last_error = SUPERSEDED
+            older.payload_json = {**older_payload, 'superseded_by': delivery.id}
+
+    def enqueue_private_notice(self, session, *, recipient_chat_id, text, event_key,
+                               recommendation_id=None, user_trade_id=None,
+                               payload=None, wake_worker=True):
+        """One durable private financial notice per destination/event in
+        this same box: idempotency key, bounded retry, readable receipt."""
+        body = {**(payload or {}), 'text': text}
+        body.setdefault('priority', _notice_priority('FOLLOWER_NOTICE', body))
+        if recommendation_id is not None:
+            return self.enqueue_operation(
+                session, recommendation_id, [recipient_chat_id], 'FOLLOWER_NOTICE',
+                event_key, payload=body, wake_worker=wake_worker)[0]
+        key = f"user-trade:{user_trade_id}:channel:{recipient_chat_id}:operation:FOLLOWER_NOTICE:event:{event_key}"
+        delivery = session.query(PublicationDelivery).filter_by(idempotency_key=key).one_or_none()
+        if delivery is None:
+            delivery = PublicationDelivery(
+                recommendation_id=None, user_trade_id=user_trade_id,
+                telegram_channel_id=int(recipient_chat_id), operation='FOLLOWER_NOTICE',
+                status=PublicationDeliveryStatus.PENDING.value,
+                idempotency_key=key, payload_json=body)
+            session.add(delivery)
+            session.flush()
+            self._supersede_unpublished(session, delivery)
+            if wake_worker:
+                _wake_on_outer_commit(session, self)
+        return delivery
+
+    @staticmethod
+    def _admin_chat_id():
+        import re as _re
+        admin = str(settings.TELEGRAM_ADMIN_CHAT_ID or '').strip()
+        return int(admin) if _re.fullmatch(r'[1-9][0-9]{0,15}', admin) else None
+
+    def _enqueue_delivery_alarm(self, session, delivery, *, kind, reason_ar, recipients_override=None):
+        """Exhaustion / unconfirmed-projection alarm to the analyst (or the
+        private recipient) and the owner. Durable, deduplicated per
+        delivery, Arabic, qualified reference, no internal identifier.
+        Never alarms about an alarm."""
+        if delivery.operation == DELIVERY_ALERT:
+            return []
+        from capitalguard.infrastructure.db.models import User
+        recipients = set(recipients_override or ())
+        asset = side = None
+        if recipients_override is None and delivery.telegram_channel_id and delivery.telegram_channel_id > 0:
+            recipients.add(int(delivery.telegram_channel_id))
+        if delivery.recommendation_id is not None:
+            row = (session.query(User.telegram_user_id, Recommendation.asset, Recommendation.side)
+                   .join(Recommendation, Recommendation.analyst_id == User.id)
+                   .filter(Recommendation.id == delivery.recommendation_id).first())
+            if row:
+                if recipients_override is None and type(row[0]) is int and row[0] > 0:
+                    recipients.add(row[0])
+                asset, side = row[1], row[2]
+        admin = self._admin_chat_id()
+        if admin and recipients_override is None:
+            recipients.add(admin)
+        if not recipients:
+            logger.error("PublicationOutbox alarm has no recipient delivery_id=%s kind=%s", delivery.id, kind)
+            return []
+        where = f"{asset} {side}" if asset and side else 'التوصية'
+        if kind == 'containment':
+            text = (f"⚠️ احتواء معلن: نُشرت بطاقة بديلة صحيحة لتوصية {where}، "
+                    f"وتعذّر تحييد البطاقة الأصلية العالقة فبقيت ظاهرة ومعلنة هنا. "
+                    f"السبب: {reason_ar}. الخطوة: احذف الأصلية يدوياً من القناة؛ البديلة والسجل هما الحاضر.")
+        elif kind == 'unconfirmed':
+            text = (f"⚠️ إسقاط غير مثبت: لم يتأكد وصول إشعار حدث {where} إلى وجهته، "
+                    f"ولم يُعاد نشره حتى لا يتكرر. البطاقة والسجل محدّثان، والإشعار وحده غير مثبت. "
+                    f"السبب: {reason_ar}. الخطوة: راجع سجل التوصية وحالة التسليم.")
+        else:
+            text = (f"⚠️ استُنفدت محاولات تسليم إشعار {where} ولم يصل إلى وجهته. "
+                    f"السبب: {reason_ar}. البطاقة والسجل محدّثان. "
+                    f"الخطوة: راجع حالة التسليم في السجل ثم أعد الإرسال من مسار الحالة.")
+        alarms = []
+        for chat_id in sorted(recipients):
+            key = f"delivery-alarm:{delivery.id}:{kind}"
+            existing = session.query(PublicationDelivery).filter_by(
+                idempotency_key=self._key(delivery.recommendation_id or 0, chat_id, DELIVERY_ALERT, key)
+                if delivery.recommendation_id is not None else
+                f"user-trade:{delivery.user_trade_id}:channel:{chat_id}:operation:{DELIVERY_ALERT}:event:{key}"
+            ).one_or_none()
+            if existing is not None:
+                alarms.append(existing)
+                continue
+            alarm = PublicationDelivery(
+                recommendation_id=delivery.recommendation_id,
+                user_trade_id=delivery.user_trade_id,
+                telegram_channel_id=chat_id, operation=DELIVERY_ALERT,
+                status=PublicationDeliveryStatus.PENDING.value,
+                idempotency_key=(self._key(delivery.recommendation_id, chat_id, DELIVERY_ALERT, key)
+                                 if delivery.recommendation_id is not None else
+                                 f"user-trade:{delivery.user_trade_id}:channel:{chat_id}:operation:{DELIVERY_ALERT}:event:{key}"),
+                payload_json={'text': text, 'priority': 0, 'alarm_kind': kind,
+                              'alarm_for_delivery_id': delivery.id})
+            session.add(alarm)
+            alarms.append(alarm)
+        session.flush()
+        _wake_on_outer_commit(session, self)
+        return alarms
+
+    async def _delete_previous_live(self, delivery_id):
+        """After a confirmed new live event (or a stuck publish past two
+        minutes), delete the predecessor if still inside 48 hours. Any
+        failure or age keeps it naturally: no neutral edit, no alarm, no
+        blocking. Outcome is recorded on the delivery row."""
+        with session_scope() as session:
+            delivery = session.query(PublicationDelivery).filter_by(id=delivery_id).first()
+            if delivery is None:
+                return
+            payload = dict(delivery.payload_json or {})
+            if payload.get('previous_live_outcome'):
+                return
+            message_id = payload.get('previous_live_message_id')
+            if not _valid_post_id(message_id):
+                previous = self._latest_sent_live_notice(
+                    session, delivery.recommendation_id, delivery.telegram_channel_id,
+                    before_id=delivery.id)
+                if previous is None:
+                    return
+                payload['previous_live_delivery_id'] = previous[0]
+                message_id = payload['previous_live_message_id'] = previous[1]
+                payload['previous_live_sent_at'] = previous[2]
+                delivery.payload_json = payload
+                session.commit()
+            sent_at = payload.get('previous_live_sent_at')
+            channel_id = delivery.telegram_channel_id
+        outcome = 'kept'
+        try:
+            sent = datetime.fromisoformat(sent_at) if isinstance(sent_at, str) else None
+        except ValueError:
+            sent = None
+        if sent is not None and sent.tzinfo is None:
+            sent = sent.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - sent).total_seconds() if sent else None
+        if age is not None and age >= PREVIOUS_DELETE_WINDOW_SECONDS:
+            outcome = 'kept_over_48h'
+        else:
+            delete = getattr(self.notifier, 'delete_channel_message', None)
+            if callable(delete):
+                try:
+                    result = delete(channel_id, message_id)
+                    if inspect.isawaitable(result):
+                        result = await result
+                    outcome = 'deleted' if result is True else 'kept_delete_refused'
+                except Exception as exc:
+                    logger.warning("Previous live delete failed delivery_id=%s error=%s",
+                                   delivery_id, _safe_error_code(exc))
+                    outcome = 'kept_delete_failed'
+            else:
+                outcome = 'kept_no_delete_route'
+        with session_scope() as session:
+            delivery = session.query(PublicationDelivery).filter_by(id=delivery_id).first()
+            if delivery is not None:
+                delivery.payload_json = {**(delivery.payload_json or {}),
+                                         'previous_live_outcome': outcome}
+                session.commit()
+
+    async def _neutralize_replaced_original(self, delivery_id):
+        """Replacement card is live: delete the original if possible. If
+        neutralization is impossible the result is declared containment
+        (alarm to analyst+owner, original declared stuck), never a clean
+        close. A deleted-card repair has no original left to neutralize."""
+        with session_scope() as session:
+            delivery = session.query(PublicationDelivery).filter_by(id=delivery_id).first()
+            if delivery is None:
+                return
+            payload = dict(delivery.payload_json or {})
+            if payload.get('original_neutralization'):
+                return
+            original_id = payload.get('replace_message_id')
+            channel_id = delivery.telegram_channel_id
+            new_id = delivery.telegram_message_id
+        if not _valid_post_id(original_id) or original_id == new_id:
+            outcome = 'no_original'
+        else:
+            delete = getattr(self.notifier, 'delete_channel_message', None)
+            outcome = 'containment_declared'
+            if callable(delete):
+                try:
+                    result = delete(channel_id, original_id)
+                    if inspect.isawaitable(result):
+                        result = await result
+                    if result is True:
+                        outcome = 'deleted'
+                except Exception as exc:
+                    logger.warning("Replaced original delete failed delivery_id=%s error=%s",
+                                   delivery_id, _safe_error_code(exc))
+        with session_scope() as session:
+            delivery = session.query(PublicationDelivery).filter_by(id=delivery_id).one()
+            delivery.payload_json = {**(delivery.payload_json or {}),
+                                     'original_neutralization': outcome}
+            if outcome == 'containment_declared':
+                self._enqueue_delivery_alarm(
+                    session, delivery, kind='containment',
+                    reason_ar='تعذّر حذف البطاقة الأصلية بعد نشر البديلة')
+            session.commit()
+
+    def _enqueue_replacement(self, session, source_delivery, *, reason, announce=False):
+        """One replacement card for a stuck edit / deleted original, bound
+        to the same logical card identity; deduplicated per source row."""
+        existing = session.query(PublicationDelivery).filter_by(
+            idempotency_key=self._key(source_delivery.recommendation_id,
+                                      source_delivery.telegram_channel_id,
+                                      REPLACE, f"replace:{source_delivery.id}")).one_or_none()
+        if existing is not None:
+            return existing
+        published = session.query(PublishedMessage).filter_by(
+            recommendation_id=source_delivery.recommendation_id,
+            telegram_channel_id=source_delivery.telegram_channel_id).one_or_none()
+        replacement = PublicationDelivery(
+            recommendation_id=source_delivery.recommendation_id,
+            telegram_channel_id=source_delivery.telegram_channel_id,
+            operation=REPLACE, status=PublicationDeliveryStatus.PENDING.value,
+            idempotency_key=self._key(source_delivery.recommendation_id,
+                                      source_delivery.telegram_channel_id,
+                                      REPLACE, f"replace:{source_delivery.id}"),
+            payload_json={'priority': 1, 'replace_reason': reason,
+                          'replace_message_id': published.telegram_message_id if published else None,
+                          'announce_repost': bool(announce)})
+        session.add(replacement)
+        session.flush()
+        _wake_on_outer_commit(session, self)
+        return replacement
 
     async def publish_for_recommendation(
         self,
@@ -470,6 +876,30 @@ class PublicationOutboxService:
         recommendation_entity: Any,
         allow_failed_retry: bool = False,
     ) -> Dict[str, Any]:
+        # One projection sequence per recommendation/channel covers the
+        # direct path and the outbox scanner alike: they can never
+        # interleave card edit / event publish / previous delete.
+        key = None
+        try:
+            with session_scope() as session:
+                row = session.query(PublicationDelivery.recommendation_id,
+                                    PublicationDelivery.telegram_channel_id).filter_by(id=delivery_id).first()
+            if row is not None and row[0] is not None and type(row[1]) is int and row[1] < 0:
+                key = (row[0], row[1])
+        except Exception:
+            key = None
+        if key is None:
+            return await self._deliver_one_locked(delivery_id, recommendation_entity, allow_failed_retry)
+        lock = self._channel_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            return await self._deliver_one_locked(delivery_id, recommendation_entity, allow_failed_retry)
+
+    async def _deliver_one_locked(
+        self,
+        delivery_id: int,
+        recommendation_entity: Any,
+        allow_failed_retry: bool = False,
+    ) -> Dict[str, Any]:
         # allow_failed_retry preserves the pre-B5 behavior of the explicit publish path
         # (publish_for_recommendation re-attempts a FAILED row). The background sweep never
         # selects FAILED rows and never passes this flag.
@@ -486,14 +916,20 @@ class PublicationOutboxService:
             plan_text = None
             if cohort is not None and cohort[1] == 'PLAN':
                 if reviewed_plan_terms(cohort[1], cohort[0], cohort[2]) is not None:
-                    if delivery.operation in (PublicationDeliveryOperation.CREATE.value, PublicationDeliveryOperation.UPDATE.value, *_PRIVATE_POST_ALERTS):
+                    if delivery.operation in (PublicationDeliveryOperation.CREATE.value, PublicationDeliveryOperation.UPDATE.value, REPLACE, DELIVERY_ALERT, *_PRIVATE_POST_ALERTS):
                         plan_text = ''  # Card operations and private edit evidence do not send lifecycle replies.
-                    elif delivery.operation == PublicationDeliveryOperation.REPLY.value:
+                    elif delivery.operation in (PublicationDeliveryOperation.REPLY.value,
+                                                PublicationDeliveryOperation.FOLLOWER_NOTICE.value):
                         prefix = self._key(delivery.recommendation_id, delivery.telegram_channel_id,
                                            _LIVE_NOTICE_KEY, 'plan-event:')
+                        plan_event_id = (delivery.payload_json or {}).get('plan_event_id')
                         if delivery.idempotency_key.startswith(prefix):
                             plan_text = self._plan_notice_text(session, delivery.recommendation_id, cohort[0],
                                 delivery.payload_json, 'plan-event:' + delivery.idempotency_key[len(prefix):])
+                        elif _valid_post_id(plan_event_id):
+                            plan_text = self._plan_notice_text(
+                                session, delivery.recommendation_id, cohort[0],
+                                delivery.payload_json, f'plan-event:{plan_event_id}')
                         else:
                             expired_prefix = self._key(delivery.recommendation_id,
                                                        delivery.telegram_channel_id,
@@ -502,7 +938,7 @@ class PublicationOutboxService:
                                 plan_text = self._plan_notice_text(
                                     session, delivery.recommendation_id, cohort[0],
                                     delivery.payload_json, f'expired:{delivery.recommendation_id}')
-                        if plan_text:
+                        if plan_text and delivery.operation == PublicationDeliveryOperation.REPLY.value:
                             earlier = session.query(PublicationDelivery.id).filter(
                                 PublicationDelivery.recommendation_id == delivery.recommendation_id,
                                 PublicationDelivery.telegram_channel_id == delivery.telegram_channel_id,
@@ -562,7 +998,8 @@ class PublicationOutboxService:
             live_notice = _is_live_channel_notice(delivery)
             private_alert_code = _PRIVATE_POST_ALERTS.get(delivery.operation)
             single_send = ordered_notice or live_notice or bool(private_alert_code)
-            if (live_notice or private_alert_code) and (delivery.attempts or 0) > 0 and delivery.status in (
+            if (live_notice or private_alert_code) and (delivery.attempts or 0) > 0 and not (
+                    (delivery.payload_json or {}).get('retryable_confirmed')) and delivery.status in (
                     PublicationDeliveryStatus.PENDING.value, PublicationDeliveryStatus.RETRY.value):
                 # A row left retryable by an older worker may already have reached Telegram.
                 # Seal it without a network call; CAS avoids overriding a concurrent terminal record.
@@ -574,6 +1011,12 @@ class PublicationOutboxService:
                     PublicationDelivery.attempts > 0,
                 ).update({PublicationDelivery.status: PublicationDeliveryStatus.FAILED.value,
                           PublicationDelivery.last_error: terminal_code}, synchronize_session=False)
+                if sealed:
+                    session.expire_all()
+                    sealed_row = session.query(PublicationDelivery).filter_by(id=delivery_id).one()
+                    self._enqueue_delivery_alarm(
+                        session, sealed_row, kind='unconfirmed',
+                        reason_ar='انقطع تأكيد الإرسال قبل تثبيت النتيجة')
                 session.commit()
                 if sealed:
                     OUTBOX_DELIVERIES_TOTAL.labels(operation=delivery.operation, status="FAILED").inc()
@@ -592,8 +1035,6 @@ class PublicationOutboxService:
                 PublicationDelivery.id == delivery_id,
                 PublicationDelivery.status.in_(claimable),
             )
-            if single_send:
-                claim = claim.filter(func.coalesce(PublicationDelivery.attempts, 0) == 0)
             probe = self._pickup_trace
             measuring = probe is not None and probe.row_id == delivery_id
             if measuring:
@@ -644,7 +1085,7 @@ class PublicationOutboxService:
         reply_message_id = None
         send_started_at = telegram_confirmed_at = None
         acknowledgements = []
-        ack_context = telegram_ack.set(acknowledgements if operation in {"CREATE", "UPDATE"} else None)
+        ack_context = telegram_ack.set(acknowledgements if operation in {"CREATE", "UPDATE", REPLACE} else None)
         try:
             with session_scope() as session:
                 if live_notice:
@@ -674,12 +1115,12 @@ class PublicationOutboxService:
                 if operation in (PublicationDeliveryOperation.CREATE.value,
                                  PublicationDeliveryOperation.UPDATE.value,
                                  PublicationDeliveryOperation.REPLY.value,
-                                 PublicationDeliveryOperation.CLOSE.value):
+                                 PublicationDeliveryOperation.CLOSE.value, REPLACE):
                     face_identity = IdentityService.channel_face_identity(
                         session, recommendation_id, channel_id,
                         message_id=target_message_id, ensure=True)
                     if operation in (PublicationDeliveryOperation.CREATE.value,
-                                     PublicationDeliveryOperation.UPDATE.value):
+                                     PublicationDeliveryOperation.UPDATE.value, REPLACE):
                         # Dated edit-time price snapshot for the record depth;
                         # the face itself carries no current price, and the
                         # record button never reads a fresh quote at open.
@@ -704,7 +1145,7 @@ class PublicationOutboxService:
                     session.commit()
                 plan_delivery_id = delivery_id if is_plan and operation == PublicationDeliveryOperation.CREATE.value else None
                 scalar_delivery_id = None
-                if is_plan and operation == PublicationDeliveryOperation.UPDATE.value:
+                if is_plan and operation in (PublicationDeliveryOperation.UPDATE.value, REPLACE):
                     from capitalguard.application.services.plan_source_access import resolve_plan_source
 
                     bound = resolve_plan_source(session, message_scope=(recommendation_id, channel_id, target_message_id))
@@ -722,25 +1163,28 @@ class PublicationOutboxService:
                 {'scalar_delivery_id': scalar_delivery_id} if scalar_delivery_id is not None else {}
             )
             if operation in (PublicationDeliveryOperation.CREATE.value,
-                             PublicationDeliveryOperation.UPDATE.value):
+                             PublicationDeliveryOperation.UPDATE.value, REPLACE):
                 source_options = {**source_options, **face_identity}
                 # Notifier doubles/older adapters may not accept face
                 # identity kwargs; pass only what the callable declares.
                 _fn = (self.notifier.post_to_channel
-                       if operation == PublicationDeliveryOperation.CREATE.value
+                       if operation in (PublicationDeliveryOperation.CREATE.value, REPLACE)
                        else self.notifier.edit_recommendation_card_by_ids)
                 try:
                     _params = inspect.signature(_fn).parameters
+                    if 'strict' in _params:
+                        source_options['strict'] = True
                     if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _params.values()):
                         source_options = {k: v for k, v in source_options.items() if k in _params}
                 except (TypeError, ValueError) as exc:
                     logger.warning("notifier signature unreadable, passing face options: %s", type(exc).__name__)
 
-            if operation == PublicationDeliveryOperation.CREATE.value:
+            if operation in (PublicationDeliveryOperation.CREATE.value, REPLACE):
                 from capitalguard.interfaces.telegram.keyboards import public_channel_keyboard
 
                 keyboard = None if is_plan else public_channel_keyboard(
-                    recommendation_entity.id, getattr(self.notifier, "bot_username", None), scalar_delivery_id=delivery_id,
+                    recommendation_entity.id, getattr(self.notifier, "bot_username", None),
+                    scalar_delivery_id=delivery_id if operation == PublicationDeliveryOperation.CREATE.value else None,
                 )
                 fn = self.notifier.post_to_channel
                 if inspect.iscoroutinefunction(fn):
@@ -761,15 +1205,25 @@ class PublicationOutboxService:
                 if not isinstance(sent, tuple) or len(sent) != 2 or sent[0] != channel_id or not _valid_post_id(sent[1]):
                     raise TelegramNotConfirmed("private post alert not confirmed")
                 target_message_id = sent[1]
-            elif operation == PublicationDeliveryOperation.FOLLOWER_NOTICE.value:
+            elif operation in (PublicationDeliveryOperation.FOLLOWER_NOTICE.value, DELIVERY_ALERT):
                 text = str(payload.get('text') or '')
+                if not text and plan_text:
+                    body = plan_text.split(' ', 1)[1] if ' ' in plan_text else plan_text
+                    text = f"📩 توصيتك {body}"
                 if not text:
                     raise RuntimeError('Follower notice has no text')
                 fn = self.notifier.send_private_text
+                strict_options = {}
+                try:
+                    if 'strict' in inspect.signature(fn).parameters:
+                        strict_options = {'strict': True}
+                except (TypeError, ValueError):
+                    pass
                 if inspect.iscoroutinefunction(fn):
-                    sent = await fn(channel_id, text)
+                    sent = await fn(channel_id, text, **strict_options)
                 else:
-                    sent = await asyncio.get_running_loop().run_in_executor(None, fn, channel_id, text)
+                    sent = await asyncio.get_running_loop().run_in_executor(
+                        None, lambda: fn(channel_id, text, **strict_options))
                 if not isinstance(sent, tuple) or len(sent) != 2:
                     raise TelegramNotConfirmed('follower notice not confirmed')
                 target_message_id = sent[1]
@@ -814,6 +1268,22 @@ class PublicationOutboxService:
             else:
                 raise RuntimeError(f"Unsupported publication operation: {operation}")
 
+            # Record Telegram's acceptance durably BEFORE the SENT write:
+            # if this process dies between acceptance and SENT, recovery
+            # re-records the result instead of re-sending (outputs-C).
+            try:
+                with session_scope() as session:
+                    accepted_row = session.query(PublicationDelivery).filter_by(id=delivery_id).one()
+                    accepted_row.payload_json = {
+                        **(accepted_row.payload_json or {}),
+                        'telegram_accepted': {
+                            'message_id': reply_message_id or target_message_id,
+                            'reply_message_id': reply_message_id,
+                            'at': datetime.now(timezone.utc).isoformat()}}
+                    session.commit()
+            except Exception as accept_exc:
+                logger.warning("PublicationOutbox accepted-marker write failed delivery_id=%s error=%s",
+                               delivery_id, _safe_error_code(accept_exc))
             # E-H4: Telegram already accepted the message. A failed ledger write must not fall into the send-failure
             # path below (RETRY would send a duplicate). Retry the write only; if it still fails the row stays
             # PROCESSING and the stale-lease recovery in process_due_once takes it, visibly.
@@ -842,7 +1312,19 @@ class PublicationOutboxService:
                                 ))
                         delivery.status = PublicationDeliveryStatus.SENT.value
                         delivery.telegram_message_id = target_message_id
-                        if card_snapshot is not None and operation in {"CREATE", "UPDATE"}:
+                        if operation == REPLACE:
+                            existing = session.query(PublishedMessage).filter_by(
+                                recommendation_id=recommendation_id,
+                                telegram_channel_id=channel_id,
+                            ).one_or_none()
+                            if existing is None:
+                                session.add(PublishedMessage(
+                                    recommendation_id=recommendation_id,
+                                    telegram_channel_id=channel_id,
+                                    telegram_message_id=target_message_id))
+                            else:
+                                existing.telegram_message_id = target_message_id
+                        if card_snapshot is not None and operation in {"CREATE", "UPDATE", REPLACE}:
                             delivery.payload_json = {**(delivery.payload_json or {}),
                                                      'card_snapshot': card_snapshot}
                         delivery.sent_at = datetime.now(timezone.utc)
@@ -855,8 +1337,21 @@ class PublicationOutboxService:
                                     'telegram_confirmed_at': telegram_confirmed_at.isoformat(),
                                 }
                             delivery.payload_json = update_payload
-                        if operation in {"CREATE", "UPDATE"}:
+                        if operation in {"CREATE", "UPDATE", REPLACE}:
                             settle_system_post(session, self, delivery, acknowledgements=acknowledgements, message_id=target_message_id)
+                        if operation == REPLACE and (delivery.payload_json or {}).get('announce_repost'):
+                            # Deleted-card repair: the repost notice replies
+                            # to the NEW card and replaces the live event.
+                            from capitalguard.interfaces.formatting.channel_lifecycle import event_line as _event_line
+                            identity_row = session.query(Recommendation.asset, Recommendation.side).filter(
+                                Recommendation.id == recommendation_id).one_or_none()
+                            asset, side = identity_row if identity_row else (None, None)
+                            self.enqueue_operation(
+                                session, recommendation_id, [channel_id], 'REPLY',
+                                f"repost:{delivery_id}",
+                                payload={'text': _event_line(
+                                    '⚠️', asset, side,
+                                    'أُعيد نشر بطاقة التوصية · السجل محدّث')})
                         if (operation == PublicationDeliveryOperation.CREATE.value
                                 and face_identity.get('channel_name')
                                 and not face_identity.get('channel_url')):
@@ -891,6 +1386,10 @@ class PublicationOutboxService:
                 reply_message_id,
                 attempt,
             )
+            if live_notice:
+                await self._delete_previous_live(delivery_id)
+            if operation == REPLACE:
+                await self._neutralize_replaced_original(delivery_id)
             return {"bucket": "success", "item": {"channel_id": channel_id, "attempt": attempt}}
         except Exception as exc:
             observed_at = datetime.now(timezone.utc) if isinstance(exc, TelegramReplyOriginalNotFound) else None
@@ -898,27 +1397,83 @@ class PublicationOutboxService:
 
             card_build_failed = isinstance(exc, CardBuildError)
             destination_changed = isinstance(exc, OrderedSpotDestinationChanged)
-            next_status = (
-                PublicationDeliveryStatus.FAILED.value
-                if destination_changed or single_send or card_build_failed or attempt >= self.max_attempts
-                else PublicationDeliveryStatus.RETRY.value
-            )
+            anchor_unavailable = isinstance(exc, NotificationReplyAnchorUnavailable)
+            retry_after = _retry_after_seconds(exc) if (
+                isinstance(exc, TelegramRetryAfter) or type(exc).__name__ == 'RetryAfter') else None
+            confirmed_rejected = isinstance(exc, TelegramSendRejected)
+            unconfirmed = (operation != 'UPDATE'
+                           and isinstance(exc, (TelegramSendUnconfirmed, TelegramNotConfirmed))) or (
+                single_send and not (retry_after is not None or confirmed_rejected
+                                     or anchor_unavailable or card_build_failed
+                                     or destination_changed))
+            limit = ATTEMPT_LIMITS.get(operation, 5)
+            if self.max_attempts is not None:
+                limit = min(limit, self.max_attempts)
+            now = datetime.now(timezone.utc)
+            # Confirmed-not-sent failures retry with spacing to the named
+            # limit; Retry-After is honoured literally and never consumes
+            # the limit; unconfirmed sends are sealed, never re-sent.
+            if destination_changed or card_build_failed or anchor_unavailable or unconfirmed:
+                next_status = PublicationDeliveryStatus.FAILED.value
+            elif retry_after is not None:
+                next_status = PublicationDeliveryStatus.RETRY.value
+            elif attempt >= limit:
+                next_status = PublicationDeliveryStatus.FAILED.value
+            else:
+                next_status = PublicationDeliveryStatus.RETRY.value
             error_code = ("ORDERED_SPOT_DESTINATION_CHANGED" if destination_changed else
-                          "ORDERED_SPOT_SEND_UNCONFIRMED" if ordered_notice else
-                          LIVE_ANCHOR_BLOCKED if live_notice and isinstance(exc, NotificationReplyAnchorUnavailable) else
-                          private_alert_code if private_alert_code else
-                          LIVE_SEND_UNCONFIRMED if live_notice else
-                          "CARD_BUILD_FAILED" if card_build_failed else _safe_error_code(exc))
+                          "ORDERED_SPOT_SEND_UNCONFIRMED" if ordered_notice and unconfirmed else
+                          LIVE_ANCHOR_BLOCKED if live_notice and anchor_unavailable else
+                          private_alert_code if private_alert_code and unconfirmed else
+                          LIVE_SEND_UNCONFIRMED if live_notice and unconfirmed else
+                          "CARD_BUILD_FAILED" if card_build_failed else
+                          "TELEGRAM_RETRY_AFTER" if retry_after is not None else
+                          "TELEGRAM_SEND_REJECTED" if confirmed_rejected else
+                          "TELEGRAM_SEND_UNCONFIRMED" if unconfirmed else _safe_error_code(exc))
+            exhausted = (next_status == PublicationDeliveryStatus.FAILED.value
+                         and not (destination_changed or anchor_unavailable))
             with session_scope() as session:
                 delivery = session.query(PublicationDelivery).filter_by(id=delivery_id).with_for_update().one_or_none()
                 if delivery and (not live_notice or delivery.status == PublicationDeliveryStatus.PROCESSING.value):
+                    payload_now = dict(delivery.payload_json or {})
+                    if operation == "UPDATE":
+                        payload_now.setdefault('first_failed_at', now.isoformat())
+                    if next_status == PublicationDeliveryStatus.RETRY.value:
+                        payload_now['retryable_confirmed'] = True
+                        payload_now['confirmed_failures'] = int(payload_now.get('confirmed_failures') or 0) + (
+                            0 if retry_after is not None else 1)
+                    delivery.payload_json = payload_now
                     delivery.status = next_status
                     delivery.last_error = error_code
-                    delivery.next_attempt_at = datetime.now(timezone.utc) + timedelta(
-                        seconds=min(300, 2 ** max(0, attempt - 1))
-                    )
+                    if retry_after is not None:
+                        # Literal Retry-After for every path; no head-of-line
+                        # sleep and no ignoring the flood limit.
+                        delivery.next_attempt_at = now + timedelta(seconds=retry_after)
+                    elif operation == "UPDATE":
+                        delivery.next_attempt_at = now + timedelta(
+                            seconds=min(240, 30 * 2 ** max(0, attempt - 1)))
+                    else:
+                        delivery.next_attempt_at = now + timedelta(
+                            seconds=min(300, 5 * 2 ** max(0, attempt - 1)))
                     if operation == "UPDATE":
                         settle_system_post(session, self, delivery)
+                        first_failed = payload_now.get('first_failed_at')
+                        try:
+                            first_at = datetime.fromisoformat(first_failed) if first_failed else now
+                        except ValueError:
+                            first_at = now
+                        if first_at.tzinfo is None:
+                            first_at = first_at.replace(tzinfo=timezone.utc)
+                        if (now - first_at).total_seconds() >= EDIT_COMPLETION_BOUND_SECONDS:
+                            # Completion bound reached: a correct replacement
+                            # card, original neutralized or containment
+                            # declared — never a late edit alone.
+                            self._enqueue_replacement(session, delivery,
+                                                      reason='edit_bound')
+                            delivery.status = PublicationDeliveryStatus.FAILED.value
+                            delivery.last_error = 'EDIT_BOUND_REPLACED'
+                            next_status = delivery.status
+                            exhausted = False
                     if live_notice and isinstance(exc, TelegramReplyOriginalNotFound):
                         try:
                             # A secondary notification must not roll back the original failure state.
@@ -927,6 +1482,12 @@ class PublicationOutboxService:
                                     message_id=pinned_post_id, create_id=pinned_create_id, observed_at=observed_at)
                         except Exception as alert_exc:
                             logger.warning("Private post absence evidence not queued: %s", _safe_error_code(alert_exc))
+                    if exhausted and not card_build_failed:
+                        self._enqueue_delivery_alarm(
+                            session, delivery,
+                            kind='unconfirmed' if unconfirmed else 'exhausted',
+                            reason_ar=('لم يتأكد وصول الإشعار ولا يوجد مصدر قراءة قناة مثبت للتوفيق'
+                                       if unconfirmed else 'رفض تيليغرام التسليم أو تعذّر حتى حد المحاولات المسمى'))
                     session.commit()
             OUTBOX_DELIVERIES_TOTAL.labels(operation=operation, status=next_status).inc()
             logger.warning(
@@ -942,6 +1503,16 @@ class PublicationOutboxService:
             )
             if card_build_failed:
                 await self._notify_analyst_card_build_failed(recommendation_id, channel_id, operation)
+                admin = self._admin_chat_id()
+                if admin:
+                    with session_scope() as session:
+                        failed_row = session.query(PublicationDelivery).filter_by(id=delivery_id).first()
+                        if failed_row is not None:
+                            self._enqueue_delivery_alarm(
+                                session, failed_row, kind='exhausted',
+                                reason_ar='تعذّر بناء بطاقة التوصية',
+                                recipients_override={admin})
+                            session.commit()
             return {
                 "bucket": "retry" if next_status == PublicationDeliveryStatus.RETRY.value else "failed",
                 "item": {
@@ -982,7 +1553,14 @@ class PublicationOutboxService:
         return snapshot
 
     def recover_stale_processing(self) -> int:
-        """E-H4: re-queue rows a crashed worker left PROCESSING; out of attempts they become FAILED (visible)."""
+        """Stale PROCESSING (600s since last touch, no owner lease):
+        - Telegram acceptance was recorded but SENT was not: re-record the
+          result, never re-send.
+        - A live/private send was attempted with no acceptance record:
+          seal unconfirmed, alarm, never blindly re-publish (no proven
+          channel-reading source exists to reconcile against).
+        - Idempotent operations (card edit/delete-class, create with its
+          binding checks) return to RETRY inside the named limit."""
         cutoff = datetime.now(timezone.utc) - timedelta(seconds=float(self.processing_lease_seconds))
         recovered = 0
         with session_scope() as session:
@@ -992,19 +1570,59 @@ class PublicationOutboxService:
             ).with_for_update(skip_locked=True).all()
             for row in rows:
                 attempted = (row.attempts or 0) > 0
+                accepted = (row.payload_json or {}).get('telegram_accepted')
+                if attempted and isinstance(accepted, dict) and _valid_post_id(accepted.get('message_id')):
+                    if row.operation in ('REPLY', 'CLOSE'):
+                        row.payload_json = {**(row.payload_json or {}),
+                                            'telegram_reply_message_id': accepted.get('reply_message_id') or accepted['message_id']}
+                        published = session.query(PublishedMessage).filter_by(
+                            recommendation_id=row.recommendation_id,
+                            telegram_channel_id=row.telegram_channel_id).one_or_none()
+                        row.telegram_message_id = published.telegram_message_id if published else accepted['message_id']
+                    elif row.operation in ('CREATE', REPLACE):
+                        row.telegram_message_id = accepted['message_id']
+                        published = session.query(PublishedMessage).filter_by(
+                            recommendation_id=row.recommendation_id,
+                            telegram_channel_id=row.telegram_channel_id).one_or_none()
+                        if published is None:
+                            session.add(PublishedMessage(
+                                recommendation_id=row.recommendation_id,
+                                telegram_channel_id=row.telegram_channel_id,
+                                telegram_message_id=accepted['message_id']))
+                        elif row.operation == REPLACE:
+                            published.telegram_message_id = accepted['message_id']
+                    else:
+                        row.telegram_message_id = accepted['message_id']
+                    row.status = PublicationDeliveryStatus.SENT.value
+                    row.sent_at = row.sent_at or datetime.now(timezone.utc)
+                    row.last_error = None
+                    OUTBOX_DELIVERIES_TOTAL.labels(operation=row.operation, status=row.status).inc()
+                    recovered += 1
+                    continue
                 ordered_notice = attempted and _is_ordered_spot_notice(row)
                 live_notice = attempted and _is_live_channel_notice(row)
                 private_alert_code = _PRIVATE_POST_ALERTS.get(row.operation) if attempted else None
-                exhausted = ordered_notice or live_notice or bool(private_alert_code) or (row.attempts or 0) >= self.max_attempts
+                private_notice = attempted and row.operation in ('FOLLOWER_NOTICE', DELIVERY_ALERT)
+                limit = ATTEMPT_LIMITS.get(row.operation, 5)
+                if self.max_attempts is not None:
+                    limit = min(limit, self.max_attempts)
+                exhausted = (ordered_notice or live_notice or bool(private_alert_code)
+                             or private_notice or (row.attempts or 0) >= limit)
                 row.status = (
                     PublicationDeliveryStatus.FAILED.value if exhausted else PublicationDeliveryStatus.RETRY.value
                 )
                 row.last_error = ("ORDERED_SPOT_SEND_UNCONFIRMED" if ordered_notice else
                                   private_alert_code if private_alert_code else
-                          LIVE_SEND_UNCONFIRMED if live_notice else "STALE_PROCESSING")
+                                  LIVE_SEND_UNCONFIRMED if live_notice else
+                                  "PRIVATE_SEND_UNCONFIRMED" if private_notice else "STALE_PROCESSING")
                 if row.operation == "UPDATE":
                     settle_system_post(session, self, row)
                 row.next_attempt_at = datetime.now(timezone.utc)
+                if exhausted and attempted and row.operation != DELIVERY_ALERT:
+                    self._enqueue_delivery_alarm(
+                        session, row,
+                        kind='unconfirmed' if (live_notice or private_notice or private_alert_code or ordered_notice) else 'exhausted',
+                        reason_ar='انقطع تأكيد الإرسال قبل تثبيت النتيجة ولا مصدر قراءة مثبت للتوفيق')
                 OUTBOX_DELIVERIES_TOTAL.labels(operation=row.operation, status=row.status).inc()
                 logger.warning(
                     "PublicationOutbox stale PROCESSING delivery_id=%s operation=%s attempts=%s -> %s error=%s",
@@ -1014,12 +1632,74 @@ class PublicationOutboxService:
             session.commit()
         return recovered
 
+    def _maintenance(self):
+        """Resume-from-recorded-state sweep, run with every collection:
+        stuck publish (>2min) tries deleting the previous live event;
+        card edit past its 10-minute completion bound gets a replacement;
+        a confirmed live event whose predecessor delete never ran (crash
+        between publish and delete) is reconciled. Returns delivery ids
+        whose previous-delete should run outside the DB transaction."""
+        now = datetime.now(timezone.utc)
+        delete_ids = []
+        with session_scope() as session:
+            stuck = session.query(PublicationDelivery).filter(
+                PublicationDelivery.operation.in_(_CHANNEL_NOTICE_OPERATIONS),
+                PublicationDelivery.status.in_((PublicationDeliveryStatus.PENDING.value,
+                                                PublicationDeliveryStatus.RETRY.value)),
+                PublicationDelivery.created_at < now - timedelta(seconds=PUBLISH_STUCK_DELETE_SECONDS),
+            ).limit(50).all()
+            for row in stuck:
+                if _ordered_spot_payload(row.payload_json):
+                    continue
+                if not (row.payload_json or {}).get('previous_live_outcome'):
+                    delete_ids.append(row.id)
+            edits = session.query(PublicationDelivery).filter(
+                PublicationDelivery.operation == 'UPDATE',
+                PublicationDelivery.status.in_((PublicationDeliveryStatus.PENDING.value,
+                                                PublicationDeliveryStatus.RETRY.value,
+                                                PublicationDeliveryStatus.FAILED.value)),
+            ).limit(100).all()
+            for row in edits:
+                payload = row.payload_json or {}
+                first_failed = payload.get('first_failed_at')
+                if not first_failed or payload.get('replacement_enqueued'):
+                    continue
+                try:
+                    first_at = datetime.fromisoformat(first_failed)
+                except ValueError:
+                    continue
+                if first_at.tzinfo is None:
+                    first_at = first_at.replace(tzinfo=timezone.utc)
+                if (now - first_at).total_seconds() >= EDIT_COMPLETION_BOUND_SECONDS:
+                    self._enqueue_replacement(session, row, reason='edit_bound')
+                    row.payload_json = {**payload, 'replacement_enqueued': True}
+                    if row.status != PublicationDeliveryStatus.FAILED.value:
+                        row.status = PublicationDeliveryStatus.FAILED.value
+                        row.last_error = 'EDIT_BOUND_REPLACED'
+            sent_live = session.query(PublicationDelivery).filter(
+                PublicationDelivery.operation.in_(_CHANNEL_NOTICE_OPERATIONS),
+                PublicationDelivery.status == PublicationDeliveryStatus.SENT.value,
+            ).order_by(PublicationDelivery.id.desc()).limit(50).all()
+            for row in sent_live:
+                payload = row.payload_json or {}
+                if _ordered_spot_payload(payload) or payload.get('previous_live_outcome'):
+                    continue
+                if payload.get('previous_live_message_id'):
+                    delete_ids.append(row.id)
+            session.commit()
+        return delete_ids
+
     def _collect_due_work(self, limit: int, *, scan: PickupScan | None = None) -> list[tuple[int, int]]:
         if scan is not None:
             scan.thread_started = pickup_stamp()
         # The worker's maintenance/collection reads may wait on the database.
         # Keep the sessions and their cleanup within the same calling thread.
         self.recover_stale_processing()
+        try:
+            self._pending_previous_deletes = self._maintenance()
+        except Exception as exc:
+            logger.warning("PublicationOutbox maintenance failed error=%s", _safe_error_code(exc))
+            self._pending_previous_deletes = []
         with session_scope() as session:
             now = datetime.now(timezone.utc)
             if scan is not None:
@@ -1030,8 +1710,13 @@ class PublicationOutboxService:
                     PublicationDeliveryStatus.RETRY.value,
                 ]),
                 PublicationDelivery.next_attempt_at <= now,
-            ).order_by(PublicationDelivery.next_attempt_at.asc(), PublicationDelivery.id.asc()).limit(limit).with_for_update(skip_locked=True).all()
-            work = [(delivery.id, delivery.recommendation_id) for delivery in deliveries]
+            ).order_by(PublicationDelivery.next_attempt_at.asc(), PublicationDelivery.id.asc()).limit(max(limit * 4, 100)).with_for_update(skip_locked=True).all()
+            # Priority wave: close/stop, then card, then target/activation,
+            # then edits; sequence inside a class by due time and id. A
+            # Retry-After row is simply not due, so it never blocks the head.
+            deliveries.sort(key=lambda d: (_notice_priority(d.operation, d.payload_json),
+                                           _utc(d.next_attempt_at) or now, d.id))
+            work = [(delivery.id, delivery.recommendation_id) for delivery in deliveries[:limit]]
             if scan is not None:
                 scan.rows_read = pickup_stamp()
             OUTBOX_QUEUE_SIZE.set(len(work))
@@ -1051,6 +1736,9 @@ class PublicationOutboxService:
         kwargs = {'scan': scan} if scan is not None else {}
         work = (await asyncio.to_thread(self._collect_due_work, limit, **kwargs) if isolate_reads
                 else self._collect_due_work(limit, **kwargs))
+        for delete_id in getattr(self, '_pending_previous_deletes', []) or []:
+            await self._delete_previous_live(delete_id)
+        self._pending_previous_deletes = []
         processed = 0
         for delivery_id, recommendation_id in work:
             measuring = probe is not None and probe.row_id == delivery_id
@@ -1058,13 +1746,16 @@ class PublicationOutboxService:
                 probe.seen(delivery_id, scan)
                 probe.mark(delivery_id, 'entity_load_started')
             try:
-                entity = (await asyncio.to_thread(self._load_delivery_entity, recommendation_id) if isolate_reads
-                          else self._load_delivery_entity(recommendation_id))
+                entity = None
+                if recommendation_id is not None:
+                    entity = (await asyncio.to_thread(self._load_delivery_entity, recommendation_id) if isolate_reads
+                              else self._load_delivery_entity(recommendation_id))
                 if measuring:
                     probe.mark(delivery_id, 'entity_loaded')
-                if entity:
-                    await self._deliver_one(delivery_id, entity)
-                    processed += 1
+                # Private-only rows (personal trade, no source rec) carry
+                # their text in the payload; no entity is needed or invented.
+                await self._deliver_one(delivery_id, entity)
+                processed += 1
             finally:
                 # Report after the normal delivery attempt, so logging cannot delay its claim or send.
                 if measuring:
