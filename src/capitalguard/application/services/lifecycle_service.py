@@ -2561,8 +2561,7 @@ class LifecycleService:
             text = event_line(icon, rec.asset, rec.side, phrase)
             self.outbox_service.enqueue_operation(session, rec.id, channels, operation, key, payload={'text': text})
 
-    @staticmethod
-    def _expire_if_validity_passed(session, rec) -> bool:
+    def _expire_if_validity_passed(self, session, rec) -> bool:
         """Stage EXPIRED instead of activation at/after analyst validity.
 
         Inline staging (no commit) so locked native/plan transactions keep
@@ -2581,6 +2580,27 @@ class LifecycleService:
         session.add(RecommendationEvent(
             recommendation_id=rec.id, event_type='EXPIRED',
             event_data={'valid_until': valid_until.isoformat()}))
+        # Durable with the transition itself: channel reply + card update
+        # are staged in this same transaction, so no crash window can
+        # leave the card showing pending after expiry commits.
+        try:
+            from capitalguard.infrastructure.db.models import PublishedMessage
+            from capitalguard.application.services.publication_outbox_service import PublicationOutboxService
+            from capitalguard.interfaces.formatting.channel_lifecycle import event_line
+            channels = [m.telegram_channel_id for m in session.query(PublishedMessage)
+                        .filter_by(recommendation_id=rec.id).all()]
+            if channels and getattr(self, 'notifier', None) is not None:
+                outbox = PublicationOutboxService(self.repo, self.notifier)
+                outbox.enqueue_operation(
+                    session, rec.id, channels, "CLOSE", f"expired:{rec.id}",
+                    payload={"text": event_line(
+                        '⌛', rec.asset, rec.side,
+                        'انتهت صلاحية التوصية دون دخول · لا نتيجة')})
+                outbox.enqueue_operation(
+                    session, rec.id, channels, "UPDATE", f"expired-card:{rec.id}")
+        except Exception:
+            logger.exception("expiry channel staging failed rec=%s", rec.id)
+            raise
         return True
 
     @staticmethod

@@ -676,14 +676,14 @@ def test_expiry_guard_stages_expired_for_plan_and_breakout_paths(db_session):
     row.status = row.status.PENDING
     row.valid_until = datetime(2020, 1, 1, tzinfo=timezone.utc)
     db_session.flush()
-    assert LifecycleService._expire_if_validity_passed(db_session, row) is True
+    assert LifecycleService.__new__(LifecycleService)._expire_if_validity_passed(db_session, row) is True
     assert row.status.value == "CLOSED"
     # Activated before validity: never closed by the guard.
     live = _db_rec(db_session)
     live.status = live.status.ACTIVE
     live.valid_until = datetime(2020, 1, 1, tzinfo=timezone.utc)
     db_session.flush()
-    assert LifecycleService._expire_if_validity_passed(db_session, live) is False
+    assert LifecycleService.__new__(LifecycleService)._expire_if_validity_passed(db_session, live) is False
     assert live.status.value == "ACTIVE"
 
 

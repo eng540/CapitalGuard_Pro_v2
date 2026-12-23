@@ -330,7 +330,8 @@ def _stored_card_snapshot(session, recommendation_id, channel_id=None, message_i
         query = query.filter(PublicationDelivery.telegram_channel_id == channel_id)
     if message_id is not None:
         query = query.filter(PublicationDelivery.telegram_message_id == message_id)
-    row = query.order_by(PublicationDelivery.id.desc()).first()
+    row = query.order_by(PublicationDelivery.sent_at.desc(),
+                         PublicationDelivery.id.desc()).first()
     snap = (row.payload_json or {}).get('card_snapshot') if row is not None else None
     if not isinstance(snap, dict):
         return None
@@ -370,13 +371,26 @@ async def _open_channel_analysis(update, context, token):
                 row = repo.get(session, int(delivery)) if account and account.is_active else None
                 allowed = bool(row is not None and account.telegram_user_id == actor.id
                                and row.analyst_id == account.id and not row.is_shadow)
-                if not allowed and row is not None and not row.is_shadow and card_channel:
-                    try:
-                        member = await context.bot.get_chat_member(
-                            chat_id=-int(card_channel), user_id=actor.id)
-                        allowed = getattr(member, 'status', None) not in (None, 'left', 'kicked')
-                    except Exception:
-                        allowed = False
+                if not allowed and row is not None and not row.is_shadow and card_channel and card_message:
+                    # Prove from the publication record that this channel
+                    # and post belong to this recommendation first.
+                    from capitalguard.infrastructure.db.models import PublishedMessage
+                    proven = (session.query(PublishedMessage)
+                              .filter_by(recommendation_id=row.id,
+                                         telegram_channel_id=-int(card_channel),
+                                         telegram_message_id=int(card_message))
+                              .first() is not None)
+                    if proven:
+                        try:
+                            member = await context.bot.get_chat_member(
+                                chat_id=-int(card_channel), user_id=actor.id)
+                            status = getattr(member, 'status', None)
+                            allowed = (getattr(getattr(member, 'user', None), 'id', None) == actor.id
+                                       and (status in {'creator', 'administrator', 'member'}
+                                            or (status == 'restricted'
+                                                and getattr(member, 'is_member', None) is True)))
+                        except Exception:
+                            allowed = False
                 if allowed:
                     rec = repo._to_entity(row)
                     if rec is not None:
