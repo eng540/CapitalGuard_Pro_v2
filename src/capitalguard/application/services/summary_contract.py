@@ -301,6 +301,7 @@ def _build_contract(
     target_unjudgeable: int,
     active_partial: int,
     min_sample: int,
+    equal_split_scenario: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
     # The settled 10 gate applies to the monitored-channel scope; batch/analyst ratios are shown
     # with their declared denominator. Enforced here so no caller can forget or misuse it.
@@ -337,6 +338,9 @@ def _build_contract(
     excluded_admin = buckets.get(BUCKET_ADMINISTRATIVE, 0)
     if excluded_admin:
         outcome["denominator"] = {"count": measurable["count"], "excluded": {BUCKET_ADMINISTRATIVE: excluded_admin}}
+    if equal_split_scenario:
+        # F: visible, separate, outside the official denominator.
+        outcome["equal_split_scenario"] = dict(equal_split_scenario)
     if ratios_eligible and measurable["count"]:
         # Win rate over measurable closed only, with its denominator declared next to it.
         outcome["measurable"]["win_rate_pct"] = round(100.0 * measurable["win"] / measurable["count"], 2)
@@ -502,8 +506,20 @@ def summarize_measurements(
     target_hits = 0
     target_total = 0
     target_unjudgeable = 0
+    _scenario_values: list = []
 
     for measurement in measurements:
+        _sc = measurement.get("equal_split_scenario")
+        if not isinstance(_sc, Mapping):
+            _rc = measurement.get("result_contract")
+            _sc = _rc.get("equal_split_scenario") if isinstance(_rc, Mapping) else None
+        if isinstance(_sc, Mapping) and _sc.get("pnl_pct") is not None:
+            try:
+                _v = Decimal(str(_sc["pnl_pct"]))
+            except Exception:
+                _v = None
+            if _v is not None and _v.is_finite():
+                _scenario_values.append(_v)
         bucket = classify_measurement(measurement)
         buckets[bucket] = buckets.get(bucket, 0) + 1
 
@@ -578,10 +594,16 @@ def summarize_measurements(
         else:
             measurable["breakeven"] += 1  # a true tie is never a loss
 
+    _scenario = None
+    if _scenario_values:
+        _scenario = {"pnl_pct": str((sum(_scenario_values) / len(_scenario_values)).quantize(Decimal("0.01"))),
+                     "count": len(_scenario_values), "basis": "EQUAL_SPLIT_ASSUMED_MEAN",
+                     "outside_denominator": True}
     return _build_contract(
         scope=scope, received=received, buckets=buckets, measurable=measurable,
         not_measurable=not_measurable, target_hits=target_hits, target_total=target_total,
         target_unjudgeable=target_unjudgeable, active_partial=active_partial, min_sample=min_sample,
+        equal_split_scenario=_scenario,
     )
 
 

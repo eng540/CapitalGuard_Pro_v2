@@ -451,7 +451,10 @@ def build_card(
     # in the record/analysis here.
     market_note = ""
     direction = {"LONG": "شراء \u2066LONG\u2069", "SHORT": "بيع \u2066SHORT\u2069"}.get(str(side or "").upper(), "اتجاه غير محدد")
-    identity_lines = ([f"{direction} · {market_text}{market_note}"] if historical else
+    # F: an unstated/assumed market never stands in the historical main
+    # identity; the caller declares it below with its correction path.
+    _market_stated = bool(market) and _value(candidate, "market_source") not in {"ASSUMED", "POLICY_DEFAULT"}
+    identity_lines = ([f"{direction} · {market_text}{market_note}" if _market_stated else direction] if historical else
                       [f"الاتجاه: <code>{_text(side)}</code>", f"السوق: <code>{_text(market) if market else 'غير محدد'}</code>{market_note}"])
 
 
@@ -664,8 +667,9 @@ def build_single_result_card(
     # The market the result was measured on is a value the trader needs,
     # shown short with no explanation of how it was chosen.
     _replay0 = replay_result or {}
-    if isinstance(candidate, dict) and not candidate.get("market") and _replay0.get("assumed_market"):
-        candidate = {**candidate, "market": _replay0["assumed_market"]}
+    _assumed_market = _replay0.get("assumed_market") if (
+        not _value(candidate, "market") or _value(candidate, "market_source") in {"ASSUMED", "POLICY_DEFAULT"}
+        or _replay0.get("market_fallback")) else None
     base = build_card(
         candidate,
         temporal_route=temporal_route,
@@ -678,9 +682,28 @@ def build_single_result_card(
         provenance=provenance,
         callback_data_factory=callback_data_factory,
     )
-    lines = [base.text]
     historical = str(temporal_route or "").strip().upper() in {"HISTORICAL_CANDIDATE", "TIMELINE_EVENT"}
     replay = replay_result or {}
+    if historical:
+        # F: qualified result first; the extraction/work-statement head and
+        # its internal sections never stand on the historical face.  The
+        # base card keeps the plan values (entry, numbered targets, stop).
+        from .historical_face import market_correction_line, qualified_title, source_line
+        _base_lines = base.text.split("\n")
+        _drop = ("<b>تم استخراج", "<b>تم الاستخراج", "<b>تعذر تجهيز", "الحالة:", "المصدر:", "وقت النشر:")
+        _kept = [ln for ln in _base_lines if not ln.startswith(_drop)]
+        _stated_market = _value(candidate, "market") if (
+            _value(candidate, "market") and not _assumed_market
+            and _value(candidate, "market_source") not in {"ASSUMED", "POLICY_DEFAULT"}) else None
+        _market_label = {"SPOT": "Spot", "FUTURES": "Futures"}.get(str(_stated_market or "").upper())
+        lines = [qualified_title(candidate if isinstance(candidate, Mapping) else {},
+                                 replay, market_label=_market_label),
+                 source_line(source_title, source_timestamp), ""]
+        lines.extend(_kept)
+        if _assumed_market or not _value(candidate, "market"):
+            lines.append(market_correction_line(_assumed_market or replay.get("assumed_market")))
+    else:
+        lines = [base.text]
     duplicate = bool(replay.get("duplicate")) or str(replay.get("status") or "").upper() == "ALREADY_REGISTERED" or bool(_value(candidate, "_duplicate_resolution"))
     if duplicate:
         lines.append("♻️ سبق تسجيل هذه الرسالة من المصدر نفسه. لم تُنشأ توصية جديدة؛ النتيجة أدناه تخص السجل السابق.")
@@ -709,9 +732,6 @@ def build_single_result_card(
     if possible_duplicate_of:
         lines.append(f"⚠️ قد تكون مكررة لصفقة سابقة ({_text(possible_duplicate_of)})")
     lines.extend(["", "<b>النتيجة</b>"])
-    if (replay_result or {}).get("market_fallback"):
-        _fb = "فوري \u2066Spot\u2069" if str((replay_result or {}).get("assumed_market") or "").upper() == "SPOT" else "العقود الآجلة \u2066Futures\u2069"
-        lines.append(f"سوق المحاكاة: {_fb}")
     replay = replay_result or {}
     if replay.get("zones"):
         from .zones_card import zones_lines
@@ -836,7 +856,7 @@ def build_single_result_card(
         if replay_status in {"PARTIAL_WINDOW", "REPLAY_PARTIAL"} and _value(candidate, "asset"):
             lines.extend(_coverage_notice_lines(replay, replay_status))
     elif outcome.get("status") or outcome.get("reported_pnl_pct") is not None or outcome.get("derived_pnl_pct") is not None:
-        lines.append("النتيجة الموجودة في الرسالة المصدر (لم تُعتبر Replay موثقًا):")
+        lines.append("ادّعى المصدر نتيجة مغلقة، ولم تُعتبر محاكاة موثقة بعد:")
         if outcome.get("status") is not None:
             lines.append(f"الحالة: {status_label_ar(outcome.get('status'))}")
         if outcome.get("reported_pnl_pct") is not None:
@@ -845,10 +865,10 @@ def build_single_result_card(
             lines.append(f"النتيجة المحسوبة من الدخول والخروج: <code>{_text(outcome.get('derived_pnl_pct'))}%</code>")
         if outcome.get("exit_price") is not None:
             lines.append(f"سعر الخروج: <code>{_text(outcome.get('exit_price'))}</code>")
-        lines.append("المحاكاة السوقية التاريخية تحتاج Evidence وReplay مستقلين.")
+        lines.append("القياس عندنا يحتاج دليلاً ومحاكاة مستقلين قبل الحكم على الادعاء.")
     else:
         lines.append("المحاكاة التاريخية: لم تُنفذ بعد")
-        lines.append("تم حفظ الاستخراج، وتحتاج النتيجة إلى بيانات السوق وReplay قبل اعتبارها محققة.")
+        lines.append("حُفظت القراءة، وتحتاج النتيجة إلى بيانات السوق والمحاكاة قبل اعتبارها محققة.")
     if replay_status in {"FAILED", "REPLAY_FAILED"} and replay.get("error_type") and not _failure_reason_shown:
         # One Arabic explanation, once: a provider failure, a sanity refusal,
         # and a code error are different causes and are not reported as one
@@ -860,11 +880,18 @@ def build_single_result_card(
         replay_status == "PROVIDER_UNAVAILABLE" or replay.get("failure_code") == "PROVIDER_UNAVAILABLE"
     ):
         lines.append("⚠️ بيانات العقود غير متاحة")
+    # F: no orphan cancel button on a completed result; Arabic action
+    # buttons only where an action still exists.  Defined terms only.
+    _meas = replay.get("measurement") if isinstance(replay.get("measurement"), Mapping) else {}
+    _lifecycle = str(_meas.get("status") or replay.get("lifecycle_status") or "").upper()
+    _completed = _lifecycle.startswith("CLOSED") or _lifecycle in {"NOT_ENTERED", "STOP_BEFORE_ENTRY"}
+    _actions = tuple(a for a in base.actions if not (_completed and a == CardAction.DISMISS.value))
+    from .historical_face import defined_terms
     return TelegramCardView(
-        text="\n".join(lines),
-        reply_markup=base.reply_markup,
+        text=defined_terms("\n".join(lines)) if historical else "\n".join(lines),
+        reply_markup=_button_markup(_actions, callback_data_factory) if _actions != base.actions else base.reply_markup,
         visual_state=base.visual_state,
-        actions=base.actions,
+        actions=_actions,
     )
 
 
@@ -903,7 +930,7 @@ _C_BASIS_AR = {
 
 def _c_basis_mix_ar(basis_mix: Mapping[str, Any]) -> str:
     return " · ".join(
-        f"{_C_BASIS_AR.get(str(k), 'أساس غير متاح')} {_text(v)}" for k, v in sorted(basis_mix.items())
+        f"{_C_BASIS_AR.get(str(k), 'أساس غير متاح')} {_text(v)}" for k, v in sorted(basis_mix.items()) if v
     )
 
 
@@ -941,13 +968,14 @@ def _c_contract_lines(contract: Mapping[str, Any]) -> list[str]:
         excluded = denominator.get("excluded") or {}
         exclusion_labels = {"duplicate": "مكررة سبق تسجيلها", "extraction_failed": "تعذر استخراجها",
                             "incomplete": "دون نتيجة مكتملة", "active": "نشطة ولم تُغلق"}
-        terms = " · ".join(f"{exclusion_labels.get(key, _C_BUCKET_AR.get(key, 'خانة غير متاحة'))} {_text(value)}" for key, value in excluded.items())
-        lines.append(f"خارج مقام القياس: {terms or 'لا استبعادات'}")
+        terms = " · ".join(f"{exclusion_labels.get(key, _C_BUCKET_AR.get(key, 'خانة غير متاحة'))} {_text(value)}" for key, value in excluded.items() if value)
+        if terms:
+            lines.append(f"خارج مقام القياس: {terms}")
     closed_records = measurable.get("closed_records") or 0
-    lines.append(
-        f"مغلقة مقاسة: {_text(measurable.get('count'))} من {_text(closed_records)} مغلقة "
-        f"(رابحة {_text(measurable.get('win'))} · خاسرة {_text(measurable.get('loss'))} · متعادلة {_text(measurable.get('breakeven'))})"
-    )
+    _wl = " · ".join(f"{label} {_text(measurable.get(key))}" for key, label in
+                      (("win", "رابحة"), ("loss", "خاسرة"), ("breakeven", "متعادلة")) if measurable.get(key))
+    lines.append(f"مغلقة مقاسة: {_text(measurable.get('count'))} من {_text(closed_records)} مغلقة"
+                 + (f" ({_wl})" if _wl else ""))
     if measurable.get("basis_mix"):
         lines.append(f"أساس المقاسة: {_c_basis_mix_ar(measurable['basis_mix'])}")
     if inputs.get("reconciled") and eligibility.get("ratios_shown") and measurable.get("count") and measurable.get("win_rate_pct") is not None:
@@ -966,19 +994,36 @@ def _c_contract_lines(contract: Mapping[str, Any]) -> list[str]:
         lines.append("لا تُعرض نسبة فوز: النسبة غير متاحة من العقد.")
     if not_measurable:
         # Reason codes are internal vocabulary: the user sees the Arabic name, never the code.
-        reasons = " · ".join(f"{_c_reason_ar(k)}: {_text(v)}" for k, v in sorted(not_measurable.items()))
-        lines.append(f"غير قابلة للقياس بسبب مسمى: {reasons}")
-    lines.append(
-        f"الأهداف المحققة: {_text(target_hits.get('hit'))} من {_text(target_hits.get('of'))} "
-        f"(الأساس: السجلات المفعّلة فقط) · غير قابلة للحكم: {_text(target_hits.get('unjudgeable'))}"
-    )
+        reasons = " · ".join(f"{_c_reason_ar(k)}: {_text(v)}" for k, v in sorted(not_measurable.items()) if v)
+        if reasons:
+            lines.append(f"غير قابلة للقياس بسبب مسمى: {reasons}")
+    if target_hits.get("of"):
+        _th = (f"الأهداف المحققة: {_text(target_hits.get('hit'))} من {_text(target_hits.get('of'))} "
+               "(الأساس: السجلات المفعّلة فقط)")
+        if target_hits.get("unjudgeable"):
+            _th += f" · غير قابلة للحكم: {_text(target_hits.get('unjudgeable'))}"
+        lines.append(_th)
     if contract.get("active_partial"):
         lines.append(f"نشطة محققة جزئياً: {_text(contract.get('active_partial'))}")
     if r_block.get("availability") != "MEASURED":
         reason_ar = reason_label_ar(r_block.get("reason")) if r_block.get("reason") else "غير مؤهل"
         lines.append(f"R الإجمالي: غير مؤهل — {reason_ar}")
-    if r_block.get('denominator_exclusions'):
-        lines.append('خارج مقام R: ' + ' · '.join(f"{_C_BUCKET_AR.get(k, 'خانة غير متاحة')}: {_text(n)}" for k, n in r_block['denominator_exclusions'].items()))
+    _r_excl = {k: n for k, n in (r_block.get('denominator_exclusions') or {}).items() if n}
+    if _r_excl:
+        lines.append('خارج مقام R: ' + ' · '.join(f"{_C_BUCKET_AR.get(k, 'خانة غير متاحة')}: {_text(n)}" for k, n in _r_excl.items()))
+    # F: the equal-split scenario stands visible, separate and outside the
+    # denominator — never merged into the official rate.
+    _scenario = contract.get("equal_split_scenario") or outcome.get("equal_split_scenario")
+    if isinstance(_scenario, Mapping) and _scenario.get("pnl_pct") is not None:
+        try:
+            _sp = f"{float(_scenario['pnl_pct']):+.2f}%"
+        except (TypeError, ValueError):
+            _sp = None
+        if _sp:
+            _n = _scenario.get("count") or _scenario.get("denominator")
+            lines.append(f"سيناريو منفصل بتوزيع متساوٍ افتراضي: {_sp}"
+                         + (f" على {_text(_n)} توصية" if _n else "")
+                         + " (افتراض النظام، خارج النتيجة الرسمية والمقام)")
     return lines
 
 
@@ -1009,8 +1054,7 @@ def build_batch_summary(
         lines.append(f"الفترة: {_text(period)}")
     review_state = _value(summary, "review_state", None)
     if review_state and contract:
-        batch_ref = _value(summary, "review_batch_ref", _value(summary, "review_batch_id", None))
-        lines.append(f"مرجع الدفعة: <code>{_text(display_ref_or_unavailable(batch_ref))}</code>")
+        # F: no batch reference on the face; it stays in the record.
         if review_state == "DRY_RUN":
             lines.append("معاينة تاريخية فقط. لم تُعتمد الدفعة ولم تُدخل أدلة ولم تُنشأ توصية حية.")
         elif review_state == "STAGING":
@@ -1023,13 +1067,9 @@ def build_batch_summary(
         lines.append(f"تمت المعالجة: {_text(processed)} من {_text(total)}")
     else:
         lines.append(f"تم الاستلام: {_text(total)}")
-    lines.extend(
-        [
-            f"مكتملة الاستخراج: {_text(complete)}",
-            f"تحتاج استكمالًا: {_text(incomplete)}",
-            f"تعذر تجهيزها: {_text(unavailable)}",
-        ]
-    )
+    lines.extend(f"{label}: {_text(value)}" for label, value in
+                 (("مكتملة القراءة", complete), ("تحتاج استكمالًا", incomplete),
+                  ("تعذر تجهيزها", unavailable)) if value)
     _review_n = sum(1 for _i in (extracted_items or [])
                     if isinstance(_i, Mapping) and _i.get("_needs_review"))
     if _review_n:
@@ -1049,11 +1089,11 @@ def build_batch_summary(
         lines.append("")
         lines.append("<b>نتيجة المحاكاة التاريخية:</b>")
         if replay_completed is not None:
-            lines.append(f"مكتملة: {_text(replay_completed)}")
+            if replay_completed: lines.append(f"مكتملة: {_text(replay_completed)}")
         if replay_failed is not None:
-            lines.append(f"تعذر إكمالها: {_text(replay_failed)}")
+            if replay_failed: lines.append(f"تعذر إكمالها: {_text(replay_failed)}")
         if replay_pending is not None:
-            lines.append(f"تنتظر نتيجة: {_text(replay_pending)}")
+            if replay_pending: lines.append(f"تنتظر نتيجة: {_text(replay_pending)}")
         if replay_status == "COMPLETED_UNVERIFIABLE":
             lines.append("⚠️ اكتملت المحاكاة وتم حسم الإغلاق المالي، مع تعذر التحقق الكامل من ترتيب الصفقات اللحظية داخل بعض الشموع.")
         elif replay_status == "COMPLETED":
@@ -1083,7 +1123,7 @@ def build_batch_summary(
     if extracted_items:
         # Stage 6: the summary is a count header; a linked card for every
         # recommendation follows it. No samples hiding the rest.
-        lines.extend(["", f"بطاقة لكل توصية تلي هذا الملخص ({len(extracted_items)} بطاقة)، مرتبة بترتيب الوصول ومربوطة بالرد."])
+        lines.extend(["", f"بطاقة لكل توصية تلي هذا الملخص ({len(extracted_items)} بطاقة)، مرتبة بوقت نشرها في المصدر كما في السجل ومربوطة بالرد."])
         for index, item in enumerate([], start=1):
             asset = _value(item, "asset", _value(item, "symbol"))
             side = _value(item, "side", _value(item, "direction"))
