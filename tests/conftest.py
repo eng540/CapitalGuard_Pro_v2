@@ -19,6 +19,24 @@ os.environ.setdefault("HISTORICAL_REQUIRE_AI_READING", "0")
 from capitalguard.infrastructure.market.provider_throttle import ProviderThrottleStore as _Pts
 
 
+@pytest.fixture(autouse=True)
+def _audit_quota_pause_isolation():
+    # The collective-audit quota pause is process-global product state: a
+    # rate-limited reading sets _AUDIT_PROBE_NEEDED (and a pause deadline)
+    # that only a later successful probe clears. In one pytest process
+    # under pytest-randomly that state leaked into unrelated tests, whose
+    # _guard_attempt() then raised _AuditQuotaPause (CI on bc2ee35:
+    # test_one_core_request_many_attempts_never_publishes_one_call).
+    # Each test starts and ends with no inherited quota pause; a test
+    # that exercises the pause sets it up inside itself.
+    from capitalguard.application.services import channel_audit_service as _audit
+    _audit._AUDIT_PAUSE_UNTIL = None
+    _audit._AUDIT_PROBE_NEEDED = False
+    yield
+    _audit._AUDIT_PAUSE_UNTIL = None
+    _audit._AUDIT_PROBE_NEEDED = False
+
+
 @pytest.fixture(autouse=True, scope="session")
 def _provider_throttle_fixture_store():
     import capitalguard.infrastructure.market.binance_client as _bc
