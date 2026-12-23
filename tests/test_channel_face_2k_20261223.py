@@ -771,3 +771,21 @@ async def test_plan_expiry_worker_sends_reply_and_card_update(db_session, monkey
         'capitalguard.application.services.publication_outbox_service.session_scope', scope)
     assert (await outbox._deliver_one(reply.id, repo._to_entity(row)))['bucket'] == 'success'
     assert (await outbox._deliver_one(update.id, repo._to_entity(row)))['bucket'] == 'success'
+
+
+def test_expiry_sweep_from_pending_enqueues_reply_and_update(db_session):
+    from unittest.mock import MagicMock
+    from capitalguard.application.services.pending_reminder_service import expire_due_pending
+    from capitalguard.infrastructure.db.models import PublicationDelivery, PublishedMessage
+    row = _db_rec(db_session)
+    row.status = row.status.PENDING
+    row.valid_until = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    db_session.add(PublishedMessage(recommendation_id=row.id, telegram_channel_id=-100111,
+                                    telegram_message_id=45))
+    db_session.commit()
+    notifier = MagicMock(); notifier.bot_username = "FixtureBot"
+    assert expire_due_pending(db_session, datetime(2026, 12, 23, tzinfo=timezone.utc),
+                              notifier=notifier) == 1
+    ops = {d.operation for d in db_session.query(PublicationDelivery)
+           .filter_by(recommendation_id=row.id).all()}
+    assert ops == {"REPLY", "UPDATE"}

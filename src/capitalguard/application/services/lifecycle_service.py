@@ -2580,6 +2580,7 @@ class LifecycleService:
         session.add(RecommendationEvent(
             recommendation_id=rec.id, event_type='EXPIRED',
             event_data={'valid_until': valid_until.isoformat()}))
+        session.flush()  # no autoflush in production sessions
         # Durable with the transition itself: channel reply + card update
         # are staged in this same transaction, so no crash window can
         # leave the card showing pending after expiry commits.

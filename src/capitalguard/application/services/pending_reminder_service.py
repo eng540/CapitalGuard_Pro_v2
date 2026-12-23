@@ -174,6 +174,9 @@ def expire_due_pending(session: Session, now: datetime, notifier=None) -> int:
         session.add(RecommendationEvent(
             recommendation_id=rec.id, event_type="EXPIRED",
             event_data={"valid_until": _utc(rec.valid_until).isoformat()}))
+        # Production sessions do not autoflush: make the EXPIRED event
+        # visible to the outbox enqueue query in this same transaction.
+        session.flush()
         if outbox is not None:
             channels = [m.telegram_channel_id for m in session.query(PublishedMessage)
                         .filter_by(recommendation_id=rec.id).all()]
