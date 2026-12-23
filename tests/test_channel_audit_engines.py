@@ -365,7 +365,8 @@ def test_public_reader_reply_reaches_snapshot():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reader_mode", ["answered", "disabled_on_plan", "disabled_on_previous_post"])
+@pytest.mark.parametrize("reader_mode", ["answered", "disabled_on_plan", "disabled_on_previous_post",
+                                         "deadline", "conflicting"])
 async def test_explicit_percent_source_reaches_existing_replay_gate(isolated, monkeypatch, reader_mode):
     from capitalguard.application.services.historical_ai_routing import PROVIDER_FAILURE, RoutingDecision
     text = "#BTCUSDT LONG SPOT\nEntry: 100\nSL: 90\nTarget price move: 10%"
@@ -391,13 +392,21 @@ async def test_explicit_percent_source_reaches_existing_replay_gate(isolated, mo
 
     async def extractor(body, _actor):
         calls.append(body)
-        if reader_mode != "answered":
+        if reader_mode == "deadline":
+            # Configured reader deadline: PROVIDER_FAILURE/AI_DEADLINE with
+            # a truthy unresolved routing record -- the AI never read it.
+            decision = RoutingDecision(PROVIDER_FAILURE, False, "UNPARSED", "ai_service", {}, "AI_DEADLINE")
+            return decision, live_record(decision, body, NO_LOCAL, None, None)
+        if reader_mode not in ("answered", "conflicting"):
             assert len(calls) == 1, "The known-disabled reader must not receive a second request"
             return RoutingDecision(PROVIDER_FAILURE, False, "UNPARSED", "fixture", {}, "SINGLE_TRUTH_READER_DISABLED"), None
         # AI alone reads (2026-12-22): the reader carries the plan's
         # structure (asset/side/entry/stop, no priced target); the explicit
         # percent target is then proven against the proved fill in replay.
         async def declared_output(_text):
+            if reader_mode == "conflicting":
+                return {"status": "success", "data": {"asset": "ETHUSDT", "side": "SHORT",
+                        "market": "FUTURES", "entry": 50, "stop_loss": 60, "targets": []}}
             return {"status": "success", "data": {"asset": "BTCUSDT", "side": "LONG",
                     "market": "SPOT", "entry": 100, "stop_loss": 90, "targets": []}}
 
@@ -433,6 +442,23 @@ async def test_explicit_percent_source_reaches_existing_replay_gate(isolated, mo
         saved = audit.public_audit_status(session, actor_id=1, audit_id=key)
         by_id = {r["message_id"]: r for r in saved["items"]}
         assert calls == [first_plain if reader_mode == "disabled_on_previous_post" else text]
+        if reader_mode in ("deadline", "conflicting"):
+            # Deadline: provider-unread, never a local percent replay and
+            # never COMPLETED. Conflicting AI plan: read, but no replay of
+            # a plan the AI did not read. Neither touches market/signal.
+            assert market_reads == [] and ingestion_attempts == []
+            assert by_id["31"]["state"] == "NON_AUDITABLE"
+            assert session.scalars(select(HistoricalSignal)).first() is None
+            assert session.scalars(select(HistoricalReplayRun)).first() is None
+            split = saved["report"]["split_denominator"]
+            if reader_mode == "deadline":
+                assert by_id["31"]["reason"] == "EXTRACTION_UNAVAILABLE"
+                assert by_id["31"]["audit_detail"] == "READER_TIMED_OUT"
+                assert split["read"] == 0 and split["unreadable"] == 1
+                assert saved["report"]["audit_state"] in {"PARTIAL", "STALLED"}
+            else:
+                assert by_id["31"]["reason"] == "STANDALONE_LEVELS_NOT_PROVEN"
+            return
         if reader_mode != "answered":
             # Reader unavailable: AI alone reads, so the percent plan is
             # provider-unread in the split denominator -- never read

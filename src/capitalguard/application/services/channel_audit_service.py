@@ -1033,6 +1033,44 @@ def _percent_candidate_from_text(text):
     return (candidate, typed) if typed else None
 
 
+def _percent_ai_plan_proven(record, raw_text):
+    """True only when the AI actually read this percent plan.
+
+    AI alone interprets (2026-12-22): a truthy routing record is not a
+    reading. A provider deadline/failure or unusable output leaves the
+    post provider-unread, and a conflicting/non-signal reading never
+    authorizes replaying terms extracted locally from the text. The
+    deterministic fill proof may run only for the plan the AI read:
+    asset/side/market/entry/stop matching the explicit source terms.
+    """
+    if not isinstance(record, dict) or record.get("outcome") != AI_PARSED:
+        return False
+    if record.get("failure_class"):
+        return False
+    proven = _percent_candidate_from_text(raw_text)
+    if proven is None:
+        return False
+    _candidate, typed = proven
+    reading = record.get("final_reading") or {}
+    if not isinstance(reading, dict):
+        return False
+    from decimal import Decimal, InvalidOperation
+    def _num(value):
+        try:
+            return Decimal(str(value))
+        except (InvalidOperation, ValueError, TypeError):
+            return None
+    return (
+        str(reading.get("asset") or "").upper() == str(typed["asset"]).upper()
+        and str(reading.get("side") or "").upper() == str(typed["side"]).upper()
+        and str(reading.get("market") or "").upper() == str(typed["market"]).upper()
+        and _num(reading.get("entry")) is not None
+        and _num(reading.get("entry")) == _num(typed["entry"])
+        and _num(reading.get("stop_loss")) is not None
+        and _num(reading.get("stop_loss")) == _num(typed["stop_loss"])
+    )
+
+
 def _prove_percent_basis(receipt, provider, start, deadline=None):
     """Prove the relative basis off the actual fill on the G6 candles.
 
@@ -1229,16 +1267,20 @@ def _replay_existing_engines(session, *, batch, receipt, record, provider=None, 
     if classification.get("percent_target_ambiguous"):
         return _report_item(receipt.source_message_id, AuditItemState.NON_AUDITABLE,
                             "PERCENT_TARGET_AMBIGUOUS", **extra)
-    if kind != "PERCENT_TARGET" and record and _percent_candidate_from_text(receipt.raw_text) is not None:
-        # The reader answered but a percent plan carries no priced target,
-        # so its reading can never become a SUCCESS projection (MISSING
+    if kind != "PERCENT_TARGET" and _percent_ai_plan_proven(record, receipt.raw_text):
+        # The AI read this plan but a percent target carries no price, so
+        # its reading can never become a SUCCESS projection (MISSING
         # targets) and classification stays REVIEW_REQUIRED. The explicit
         # percent contract below is proven from the labelled source lines
-        # and the proved fill, not from the projection. With no reader
-        # record at all this branch is never reached: the post stays
-        # provider-unread in the split denominator.
+        # the AI read and the proved fill, not from the projection. A
+        # provider deadline/failure or a conflicting reading never
+        # reaches here: no local extraction replays an unread plan.
         kind = "PERCENT_TARGET"
         extra["classification"] = kind
+    if kind == "PERCENT_TARGET" and not _percent_ai_plan_proven(record, receipt.raw_text):
+        # Classification alone never authorizes a percent replay.
+        return _report_item(receipt.source_message_id, AuditItemState.NON_AUDITABLE,
+                            "EXTRACTION_UNAVAILABLE", **extra)
     if kind == "NO_STATED_STOP":
         return _report_item(receipt.source_message_id, AuditItemState.NON_AUDITABLE,
                             "NO_STATED_STOP_UNDEFINED_RISK", **extra)
@@ -1666,8 +1708,8 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                         if classify_message(raw_text).get("percent_target_ambiguous"):
                             row = AuditItemState.NON_AUDITABLE, "PERCENT_TARGET_AMBIGUOUS"
                             detail = None
-                        elif not state["block"] and _percent_candidate_from_text(raw_text) is not None:
-                            row = None  # reader answered; explicit percent plan proven in replay
+                        elif not state["block"] and _percent_ai_plan_proven(record, raw_text):
+                            row = None  # AI read this plan; percent proven in replay
                         elif state["block"]:
                             row = AuditItemState.NON_AUDITABLE, state["block"]
                         elif code in _UNUSABLE_READER_OUTPUT:
