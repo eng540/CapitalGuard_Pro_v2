@@ -744,7 +744,7 @@ def has_channel_record(keyboard: InlineKeyboardMarkup | None) -> bool:
 has_channel_analysis = has_channel_record
 
 
-def public_channel_keyboard(rec_id: int, bot_username: Optional[str], *, plan_delivery_id: int | None = None, scalar_delivery_id: int | None = None, analysis_only: bool = False) -> Optional[InlineKeyboardMarkup]:
+def public_channel_keyboard(rec_id: int, bot_username: Optional[str], *, plan_delivery_id: int | None = None, scalar_delivery_id: int | None = None, analysis_only: bool = False, channel_id: int | None = None, message_id: int | None = None) -> Optional[InlineKeyboardMarkup]:
     """2ك channel card buttons: follow + record only. No refresh button.
 
     ``analysis_only`` is retained for older callers; event replies carry no
@@ -766,9 +766,12 @@ def public_channel_keyboard(rec_id: int, bot_username: Optional[str], *, plan_de
     if type(delivery) is int and 0 < delivery < 10**18:
         record_url = f"https://t.me/{bot_username}?start=analysis_{family}_{delivery}"
     else:
-        # Unlinked legacy card: record access for the owning analyst only,
-        # authorized in Core; no binding is invented.
-        record_url = f"https://t.me/{bot_username}?start=analysis_rec_{rec_id}"
+        # Unlinked legacy card: record token carries this card's channel
+        # (and post when known); Core authorizes owner or channel member.
+        suffix = f"_c{abs(channel_id)}" if type(channel_id) is int and channel_id < 0 else ""
+        if suffix and type(message_id) is int and message_id > 0:
+            suffix += f"_{message_id}"
+        record_url = f"https://t.me/{bot_username}?start=analysis_rec_{rec_id}{suffix}"
     buttons.append(InlineKeyboardButton(CHANNEL_RECORD_LABEL, url=record_url))
     return InlineKeyboardMarkup([buttons])
 

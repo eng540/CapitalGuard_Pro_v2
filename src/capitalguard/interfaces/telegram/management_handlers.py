@@ -702,7 +702,9 @@ class PortfolioController:
                                                message_id=query.message.message_id)
                 delivery_id = source.delivery_id if source else None
                 kb = public_channel_keyboard(rec_id, context.bot.username, scalar_delivery_id=delivery_id,
-                                             analysis_only=bool(delivery_id) and getattr(rec_entity, 'status', None) == 'CLOSED')
+                                             analysis_only=bool(delivery_id) and getattr(rec_entity, 'status', None) == 'CLOSED',
+                                             channel_id=query.message.chat_id,
+                                             message_id=query.message.message_id)
 
             # Face 2k with this channel's number and channel link; the
             # recorded result/reason are on the face, linked or not.

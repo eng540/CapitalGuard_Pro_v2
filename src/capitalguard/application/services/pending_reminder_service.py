@@ -157,9 +157,20 @@ def expire_due_pending(session: Session, now: datetime, notifier=None) -> int:
             outbox = PublicationOutboxService(RecommendationRepository(), notifier)
         except Exception:
             log.exception("pending expiry: outbox unavailable")
+    expired = 0
     for rec in due:
-        rec.status = RecommendationStatusEnum.CLOSED
-        rec.closed_at = _utc(rec.valid_until)
+        # Atomic recheck: a rec activated before validity keeps its state.
+        changed = (session.query(Recommendation)
+                   .filter(Recommendation.id == rec.id,
+                           Recommendation.status == RecommendationStatusEnum.PENDING,
+                           Recommendation.valid_until <= now)
+                   .update({'status': RecommendationStatusEnum.CLOSED,
+                            'closed_at': _utc(rec.valid_until)},
+                           synchronize_session=False))
+        if not changed:
+            continue
+        expired += 1
+        session.refresh(rec)
         session.add(RecommendationEvent(
             recommendation_id=rec.id, event_type="EXPIRED",
             event_data={"valid_until": _utc(rec.valid_until).isoformat()}))
@@ -174,7 +185,7 @@ def expire_due_pending(session: Session, now: datetime, notifier=None) -> int:
                 outbox.enqueue_operation(
                     session, rec.id, channels, "UPDATE", f"expired-card:{rec.id}")
     session.commit()
-    return len(due)
+    return expired
 
 
 async def run_pending_reminders(notifier, session: Optional[Session] = None, now: Optional[datetime] = None) -> int:

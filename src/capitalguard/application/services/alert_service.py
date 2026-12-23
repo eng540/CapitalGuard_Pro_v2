@@ -2528,6 +2528,35 @@ class AlertService:
                                 owner.finish_live(item_id, revision)
                             if applied:
                                 self._mark_mutated(trigger)
+                                # Validity expiry staged in Core must also
+                                # reach the channel card and one-line reply.
+                                with session_scope() as session:
+                                    from capitalguard.infrastructure.db.models import (
+                                        PublishedMessage, RecommendationEvent)
+                                    row = self.repo.get(session, item_id)
+                                    latest = (session.query(RecommendationEvent)
+                                              .filter_by(recommendation_id=item_id)
+                                              .order_by(RecommendationEvent.id.desc()).first())
+                                    if (row is not None
+                                            and row.status == RecommendationStatusEnum.CLOSED
+                                            and latest is not None and latest.event_type == 'EXPIRED'):
+                                        from capitalguard.application.services.publication_outbox_service import PublicationOutboxService
+                                        from capitalguard.interfaces.formatting.channel_lifecycle import event_line
+                                        channels = [m.telegram_channel_id for m in session.query(PublishedMessage)
+                                                    .filter_by(recommendation_id=item_id).all()]
+                                        if channels:
+                                            outbox = PublicationOutboxService(
+                                                self.repo, self.lifecycle_service.notifier)
+                                            outbox.enqueue_operation(
+                                                session, item_id, channels, "CLOSE",
+                                                f"expired:{item_id}",
+                                                payload={"text": event_line(
+                                                    '⌛', row.asset, row.side,
+                                                    'انتهت صلاحية التوصية دون دخول · لا نتيجة')})
+                                            outbox.enqueue_operation(
+                                                session, item_id, channels, "UPDATE",
+                                                f"expired-card:{item_id}")
+                                            session.commit()
                     return actions
                 if trigger.get("reference_price") is None and status == RecommendationStatusEnum.PENDING:
                     trigger = {**trigger, "reference_price": self._observed_reference(

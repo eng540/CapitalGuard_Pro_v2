@@ -307,7 +307,7 @@ async def _start_linked_plan_monitor(update, context, db_session, token):
                                               else _PLAN_TRACK_UNAVAILABLE)
 
 
-_CHANNEL_ANALYSIS = re.compile(r"analysis_(post|plan|rec)_([1-9][0-9]{0,17})")
+_CHANNEL_ANALYSIS = re.compile(r"analysis_(post|plan|rec)_([1-9][0-9]{0,17})(?:_c([1-9][0-9]{0,17})(?:_([1-9][0-9]{0,17}))?)?")
 _CHANNEL_ANALYSIS_DENIED = "لا يمكن فتح تحليل التوصية. افتح الرابط من محادثتك الخاصة بحساب تيليجرام موثّق ومخوّل لهذه القناة."
 
 
@@ -356,7 +356,7 @@ async def _open_channel_analysis(update, context, token):
         await message.reply_text(_CHANNEL_ANALYSIS_DENIED)
         return
 
-    family, delivery = match.groups()
+    family, delivery, card_channel, card_message = match.groups()
     authorize = authorize_plan_source if family == 'plan' else authorize_scalar_source
     text = None
     try:
@@ -364,15 +364,27 @@ async def _open_channel_analysis(update, context, token):
         with independent_read_session() as session:
             account = UserRepository(session).find_by_telegram_id(actor.id)
             if family == 'rec':
-                # Unlinked legacy card: owning analyst only.
+                # Unlinked legacy card: owning analyst, or a member of the
+                # card's channel (the audience that saw the close price).
                 repo = RecommendationRepository()
                 row = repo.get(session, int(delivery)) if account and account.is_active else None
-                if (row is not None and account.telegram_user_id == actor.id
-                        and row.analyst_id == account.id and not row.is_shadow):
+                allowed = bool(row is not None and account.telegram_user_id == actor.id
+                               and row.analyst_id == account.id and not row.is_shadow)
+                if not allowed and row is not None and not row.is_shadow and card_channel:
+                    try:
+                        member = await context.bot.get_chat_member(
+                            chat_id=-int(card_channel), user_id=actor.id)
+                        allowed = getattr(member, 'status', None) not in (None, 'left', 'kicked')
+                    except Exception:
+                        allowed = False
+                if allowed:
                     rec = repo._to_entity(row)
                     if rec is not None:
-                        text = build_channel_analysis_text(
-                            rec, observed_quote=_stored_card_snapshot(session, rec.id))
+                        # Snapshot only when this exact card is proven.
+                        quote = (_stored_card_snapshot(session, rec.id, -int(card_channel),
+                                                       int(card_message))
+                                 if card_channel and card_message else None)
+                        text = build_channel_analysis_text(rec, observed_quote=quote)
             elif account and account.is_active and account.telegram_user_id == actor.id:
                 grant = await authorize(session, context.bot, actor_telegram_id=actor.id, delivery_id=int(delivery))
                 if grant and grant.actor_telegram_id == actor.id and grant.source.delivery_id == int(delivery):

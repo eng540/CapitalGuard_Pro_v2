@@ -685,3 +685,20 @@ def test_expiry_guard_stages_expired_for_plan_and_breakout_paths(db_session):
     db_session.flush()
     assert LifecycleService._expire_if_validity_passed(db_session, live) is False
     assert live.status.value == "ACTIVE"
+
+
+def test_unlinked_record_token_carries_card_identity():
+    kb = public_channel_keyboard(7, "FixtureBot", channel_id=-100111, message_id=45)
+    urls = [b.url for row in kb.inline_keyboard for b in row]
+    assert any(url.endswith("analysis_rec_7_c100111_45") for url in urls)
+
+
+def test_expiry_sweep_never_closes_activated_rec(db_session):
+    from capitalguard.application.services.pending_reminder_service import expire_due_pending
+    row = _db_rec(db_session)
+    row.status = row.status.ACTIVE
+    row.valid_until = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    db_session.commit()
+    assert expire_due_pending(db_session, datetime(2026, 12, 23, tzinfo=timezone.utc)) == 0
+    db_session.refresh(row)
+    assert row.status.value == "ACTIVE"
