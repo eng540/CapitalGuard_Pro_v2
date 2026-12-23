@@ -6,7 +6,7 @@ _watch_offer_for_single_card -> stored on the batch -> _watch_press. Only the Te
 import asyncio
 from datetime import datetime, timedelta, timezone
 
-from tests.test_duplicate_card_keeps_stored_data_20261130 import _duplicate
+from tests.test_duplicate_card_keeps_stored_data_20261130 import _duplicate, _seed_ai_reading
 from tests.test_historical_forwarding_auto_progression import (FakeProvider, HistoricalForwardingService, SOURCE_TIME, _auto_batch, _candles)
 from tests.test_watch_button_historical_card_20261208 import READING, T0, _batch
 from tests.test_follow_adopts_run_20261208 import _press
@@ -33,7 +33,10 @@ def _hybrid(start, end):
 
 
 def _progressed(db_session, source_time=SOURCE_TIME, end=END):
-    batch, receipt, _, _ = _auto_batch(db_session, raw_text=TEXT, source_time=source_time)
+    batch, receipt, revision, _ = _auto_batch(db_session, raw_text=TEXT, source_time=source_time)
+    # Current contract (local interpreters abolished 2026-12-22 19:52 Aden):
+    # only the stored AI reading is consumed, never a local parse.
+    _seed_ai_reading(db_session, receipt, revision)
     svc = HistoricalForwardingService()
     svc.auto_progress_canonical_batch(db_session, batch_id=batch.id, replay_end=end, limit=3, provider=_hybrid(source_time, end))
     return svc, batch, receipt

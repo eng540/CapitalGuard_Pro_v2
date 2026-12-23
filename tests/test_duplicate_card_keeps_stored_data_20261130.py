@@ -5,6 +5,36 @@ from tests.test_historical_forwarding_auto_progression import (
 PROJECTION = {"status": "NEEDS_COMPLETION", "canonical": {"asset": None, "direction": "LONG", "entry": "0.0235", "stop_loss": "0.0230", "targets": ["0.0244", "0.0248"], "market": None}}
 
 
+def _seed_ai_reading(db_session, receipt, revision):
+    """Store the AI reading the live intake would have stored, then re-materialize.
+
+    Current contract: local interpreters were abolished by the owner's
+    decision of 2026-12-22 19:52 (Aden) — AI alone interprets/reads,
+    system logic never interprets (repair plan stage 8). A bare receipt
+    therefore no longer becomes a signal through a local parse; only the
+    stored AI reading (``ai_routing`` AI_FIRST + ``decision_reading`` on a
+    DIRECT_AUTO receipt) is consumed. Tests that need the first forward
+    to have become a signal seed that reading explicitly.
+    """
+    from capitalguard.application.services.historical_ai_routing_record import raw_text_sha256
+    from capitalguard.application.services.historical_semantic_materialization_service import (
+        HistoricalSemanticMaterializationService)
+    reading = {"asset": "BTCUSDT", "side": "LONG", "entry": "100", "stop_loss": "90",
+               "market": "FUTURES", "targets": [{"price": "110"}]}
+    record = {"mode": "AI_FIRST", "outcome": "AI_PARSED", "final_reading": reading,
+              "raw_text_sha256": raw_text_sha256(receipt.raw_text),
+              "contract": {"fields": {k: {"status": "EXTRACTED", "value": reading.get(k)}
+                                      for k in ("side", "asset", "entry", "stop_loss", "market")},
+                           "missing": [], "conflicting": []},
+              "gate": {"applied": False, "unverified": []}}
+    receipt.metadata_json = {**(receipt.metadata_json or {}), "intake_mode": "DIRECT_AUTO",
+                             "ai_routing": record, "decision_reading": reading}
+    db_session.flush()
+    HistoricalSemanticMaterializationService().materialize_revision(
+        db_session, revision_id=revision.id, default_market="FUTURES")
+    db_session.flush()
+
+
 def _duplicate(db_session, batch, receiver_message_id=8001):
     svc = HistoricalForwardingService()
     dup_batch = svc.start_batch(db_session, channel_catalog_id=batch.channel_catalog_id, requested_by_user_id=77,
@@ -113,7 +143,8 @@ def test_signal_present_ignores_a_different_previous_projection(monkeypatch):
 def test_service_returns_no_previous_reading_when_a_signal_exists(db_session):
     from datetime import timedelta
     from tests.test_historical_forwarding_auto_progression import FakeProvider, _candles
-    batch, receipt, _, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures")
+    batch, receipt, revision, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures")
+    _seed_ai_reading(db_session, receipt, revision)
     HistoricalForwardingService().auto_progress_canonical_batch(db_session, batch_id=batch.id, replay_end=SOURCE_TIME + timedelta(minutes=10), limit=3, provider=FakeProvider(_candles(high=111)))
     receipt.metadata_json = {**(receipt.metadata_json or {}), "semantic_projection": PROJECTION}
     db_session.flush()
@@ -164,7 +195,8 @@ def test_duplicate_card_builder_returns_no_action_keyboard_directly():
 def _dup_with_signal(db_session, proj_canonical, user=None):
     from datetime import timedelta
     from tests.test_historical_forwarding_auto_progression import FakeProvider, _candles
-    batch, receipt, _, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures")
+    batch, receipt, revision, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures")
+    _seed_ai_reading(db_session, receipt, revision)
     HistoricalForwardingService().auto_progress_canonical_batch(db_session, batch_id=batch.id, replay_end=SOURCE_TIME + timedelta(minutes=10), limit=3, provider=FakeProvider(_candles(high=111)))
     receipt.metadata_json = {**(receipt.metadata_json or {}), "semantic_projection": {"status": "SUCCESS", "canonical": proj_canonical}}
     if user is not None:
