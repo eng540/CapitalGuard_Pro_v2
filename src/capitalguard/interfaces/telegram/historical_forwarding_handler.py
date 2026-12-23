@@ -1106,7 +1106,12 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                 # summary above is a count header, never a substitute that
                 # hides items behind samples.
                 item_cards = []
-                for _item in extracted_items:
+                # F: one truth from the record — cards ordered by source
+                # publication time, never by arrival order.
+                _ordered_items = sorted(
+                    extracted_items,
+                    key=lambda _i: str(_i.get("_source_timestamp") or "9999"))
+                for _item in _ordered_items:
                     try:
                         _card = build_single_result_card(
                             _item,
@@ -1148,8 +1153,8 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
             edited = False
         if not edited:
             await _send_historical_html(context.bot, chat_id=chat_id, text=text, reply_markup=markup, reply_to_message_id=_slot.get("reply_to"))
-        # Stage 6: every recommendation gets its own linked card after the
-        # count summary, in arrival order.
+        # Stage 6/F: every recommendation gets its own linked card after the
+        # count summary, ordered by source publication time (the record).
         for _item_card in item_cards:
             await _send_historical_html(context.bot, chat_id=chat_id, text=_item_card,
                                         reply_to_message_id=_slot.get("reply_to"))
@@ -3234,7 +3239,16 @@ async def historical_channels_cmd(update: Update, context: ContextTypes.DEFAULT_
         .order_by(HistoricalShadowChannel.last_seen_at.desc(), HistoricalShadowChannel.id.desc())
     ).scalars().all()
     if not catalogs and not shadows:
-        await update.message.reply_text("📭 لا توجد قنوات تدقيق تاريخي معروضة بعد.")
+        _batch_id = context.user_data.get(BATCH_KEY) or context.user_data.get(AUTO_BATCH_KEY)
+        _batch_state = "لا دفعة تاريخية نشطة لك الآن."
+        if _batch_id:
+            _batch = db_session.get(HistoricalImportBatch, _batch_id)
+            if _batch is not None and _batch.requested_by_user_id == db_user.id:
+                _batch_state = "لديك دفعة تاريخية قائمة؛ حالتها في /historical_forward_status."
+        await update.message.reply_text(
+            "📭 لا توجد قنوات تدقيق تاريخي معروضة بعد.\n"
+            "الخطوة التالية: أعد توجيه رسالة القناة الأصلية هنا كما هي، فيُكتشف مصدرها ويُدقَّق تاريخياً دون تسجيل مسبق.\n"
+            f"حالة دفعتك: {_batch_state}")
         return
 
     lines = ["📚 مصادر التدقيق التاريخي"]

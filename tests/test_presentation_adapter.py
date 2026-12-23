@@ -72,12 +72,12 @@ def test_build_batch_summary_is_count_header_and_item_card_shows_values():
 
 def test_build_card_formats_source_timestamp_for_telegram():
     view=build_single_result_card({"asset":"BTCUSDT","side":"SHORT","entry":"100","stop_loss":"110","targets":[{"price":"90"}]},temporal_route="HISTORICAL_CANDIDATE",source_timestamp="2026-08-19T16:03:31+00:00")
-    assert "وقت النشر: \u20662026-08-19 19:03:31\u2069 (توقيت عدن)" in view.text and "16:03:31+00:00-08-2026" not in view.text
+    assert "2026-08-19 19:03 بتوقيت عدن" in view.text and "UTC" not in view.text  # F: one named zone and "16:03:31+00:00-08-2026" not in view.text
 
 
 def test_build_single_result_card_shows_extraction_and_source_outcome_distinctly():
     view=build_single_result_card({"asset":"BTCUSDT","side":"LONG","entry":"88246.80","stop_loss":"87000","targets":[{"price":"89000","percentage":20},{"price":"90000","percentage":80}],"exit_price":"90000"},temporal_route="HISTORICAL_CANDIDATE",source_timestamp="2026-08-27T10:00:00+00:00",financial_outcome={"status":"REPORTED_ONLY","reported_pnl_pct":"1.76"},allowed_actions=["TRACK_ONLY"])
-    assert "<b>النتيجة</b>" in view.text and "نتيجة ما عمله النظام" not in view.text and "BTCUSDT" in view.text and "88246.80" in view.text and "النتيجة الموجودة في الرسالة المصدر" in view.text and "لم تُعتبر Replay موثقًا" in view.text and "1.76" in view.text
+    assert "<b>النتيجة</b>" in view.text and "نتيجة ما عمله النظام" not in view.text and "BTCUSDT" in view.text and "88246.80" in view.text and "ادّعى المصدر نتيجة مغلقة" in view.text and "لم تُعتبر محاكاة موثقة" in view.text and "Replay" not in view.text and "1.76" in view.text
     assert "batch_id" not in view.text and "replay_gate" not in view.text
 
 
@@ -99,7 +99,7 @@ def test_build_single_result_card_is_still_visible_when_extraction_fails():
 
 def test_complete_extraction_stays_visible_when_semantic_work_is_deferred():
     view=build_single_result_card({"asset":"BTCUSDT","side":"LONG","entry":"79625.20","stop_loss":"79000","targets":[{"price":"79800"},{"price":"80000"}]},temporal_route="HISTORICAL_CANDIDATE",internal_status="SEMANTIC_REVIEW_REQUIRED")
-    assert view.visual_state is VisualCardState.COMPLETE and "تم استخراج التوصية" in view.text and "يحتاج استكمالًا بسيطًا" not in view.text and "SEMANTIC_REVIEW_REQUIRED" not in view.text and "BTCUSDT" in view.text and "79625.20" in view.text
+    assert view.visual_state is VisualCardState.COMPLETE and "تم استخراج التوصية" not in view.text and view.text.splitlines()[0].startswith("<b>BTCUSDT LONG") and "يحتاج استكمالًا بسيطًا" not in view.text and "SEMANTIC_REVIEW_REQUIRED" not in view.text and "BTCUSDT" in view.text and "79625.20" in view.text
 
 
 def test_deferred_replay_explains_result_without_exposing_internal_block_reason():
