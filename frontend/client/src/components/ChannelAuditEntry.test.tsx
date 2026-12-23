@@ -904,4 +904,17 @@ describe("saved failure stage breakdown", () => {
     expect(targetRow.getByText("هدف مذكور بلا سعر")).toBeTruthy();
     expect(mock.start).not.toHaveBeenCalled();
   });
+
+  it("owner_pause_names_only_the_current_attempt_not_the_posts_history", () => {
+    // A pause can land between sends with the counter already at 1, so the
+    // copy must not claim the post was never read before this attempt.
+    render(<ChannelAuditResult result={{ ...saved, items: [
+      { message_id: "63", state: "NON_AUDITABLE", reason: "EXTRACTION_UNAVAILABLE",
+        audit_detail: "OWNER_PAUSED", failure_stage: "OTHER_OR_UNKNOWN" },
+    ] }} />);
+    const row = within(document.getElementById("audit-91-post-63")!);
+    expect(row.getByText("توقفت محاولة القراءة هذه بسبب إيقاف المالك للتدقيق. لا يبيّن هذا السبب ما حدث في المحاولات السابقة، ولا حكم على محتوى المنشور.")).toBeTruthy();
+    expect(row.queryByText(/قبل قراءة هذا المنشور/)).toBeNull();
+    expect(mock.start).not.toHaveBeenCalled();
+  });
 });

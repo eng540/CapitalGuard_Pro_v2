@@ -233,7 +233,7 @@ const detailedAuditReasons = {
   READER_NO_STANDALONE_PLAN: ["STANDALONE_LEVELS_NOT_PROVEN", `لم تُقرأ من المنشور توصية مستقلة تجمع ${requiredTradeTerms}. لا محاكاة ولا حكم على الأداء.`],
   READER_TERMS_NOT_VERIFIED: ["STANDALONE_LEVELS_NOT_PROVEN", `لم يثبت من المنشور كل ما تحتاجه المحاكاة: ${requiredTradeTerms}. لا حكم على الأداء.`],
   RESUME_SEND_LIMIT: ["EXTRACTION_UNAVAILABLE", "بلغ هذا المنشور حد إرسالات القراءة المسموح في هذه الجولة. لم يُحكم على محتواه."],
-  OWNER_PAUSED: ["EXTRACTION_UNAVAILABLE", "أوقف المالك التدقيق قبل قراءة هذا المنشور. لم يُحكم على محتواه."],
+  OWNER_PAUSED: ["EXTRACTION_UNAVAILABLE", "توقفت محاولة القراءة هذه بسبب إيقاف المالك للتدقيق. لا يبيّن هذا السبب ما حدث في المحاولات السابقة، ولا حكم على محتوى المنشور."],
 } as const satisfies Record<NonNullable<PublicAuditItem["audit_detail"]>, readonly [string, string]>;
 
 const whyNoVerdict = new Map<string, string>([
