@@ -60,6 +60,24 @@ jobs:
       - name: G6 and Core tests
         run: pytest -q --junitxml=core-junit.xml
 
+      - name: Annotate failed Core test names
+        if: failure()
+        run: |
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          try:
+              root = ET.parse('core-junit.xml').getroot()
+          except Exception as exc:
+              print(f'::error::junit unreadable: {exc}')
+              raise SystemExit(0)
+          for case in root.iter('testcase'):
+              for tag in ('failure', 'error'):
+                  node = case.find(tag)
+                  if node is not None:
+                      msg = (node.get('message') or '')[:300].replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+                      print(f"::error::{case.get('classname')}::{case.get('name')} :: {msg}")
+          PY
+
       - name: Upload Core test names (always)
         if: always()
         uses: actions/upload-artifact@v4
