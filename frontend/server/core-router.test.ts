@@ -406,25 +406,49 @@ describe("saved failure stage breakdown contract", () => {
       .resolves.toEqual({ limit: 20, next_before_id: null, audits: [entry, queued] });
   });
   it.each([
+    ["stages is malformed", { total: 3, stages: {} }],
     ["stage counts do not sum to total", { ...breakdown, total: 4 }],
     ["reason counts do not sum to the stage count",
       { ...breakdown, stages: { ...breakdown.stages, READER: { count: 1, reasons: { EXTRACTION_UNAVAILABLE: 2 } } } }],
     ["budget evidence does not sum to the BUDGET count",
       { ...breakdown, stages: { ...breakdown.stages, BUDGET: { ...breakdown.stages.BUDGET,
         budget_evidence: { ...breakdown.stages.BUDGET.budget_evidence, SAVED_RESPONSE: 0 } } } }],
-  ])("rejects a report breakdown where %s", async (_label, failure_breakdown) => {
+  ])("drops only the report breakdown where %s and keeps the receipt and legacy reasons", async (_label, failure_breakdown) => {
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({ audit: {
       ...audit, report: { ...audit.report, failure_breakdown } } })));
-    await expect(caller().capitalguard.channelAudit.publicStatus({ scopeKey: "fixture", auditId: 91 }))
-      .rejects.toThrow();
+    const result = await caller().capitalguard.channelAudit.publicStatus({ scopeKey: "fixture", auditId: 91 });
+    expect(result.audit?.report.failure_breakdown).toBeUndefined();
+    expect(result.audit?.report.non_auditable_reasons).toEqual(audit.report.non_auditable_reasons);
+    expect(result.audit?.items).toEqual(audit.items);
   });
-  it("rejects a breakdown total that does not equal non_auditable", async () => {
+  it("drops only an internally consistent breakdown whose total (2) does not equal non_auditable (1)", async () => {
     const failure_breakdown = { ...breakdown, total: 2, stages: { ...breakdown.stages,
-      REPLAY: { count: 0, reasons: {} } } };
-    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ audit: {
-      ...audit, report: { ...audit.report, failure_breakdown } } })));
-    await expect(caller().capitalguard.channelAudit.publicStatus({ scopeKey: "fixture", auditId: 91 }))
-      .rejects.toThrow();
+      BUDGET: { count: 0, reasons: {}, budget_evidence: {
+        NO_SEND_PROVEN: 0, SAVED_RESPONSE: 0, SENT_NO_SAVED_RESPONSE: 0, EVIDENCE_INSUFFICIENT: 0 } } } };
+    const oneNonAuditable = { ...audit, observed: 2,
+      report: { observed: 2, denominator: 2, excluded: 0, non_auditable: 1, fully_replayed: 1, pending: 0,
+        coverage: { numerator: 1, denominator: 2 }, exclusion_reasons: {},
+        non_auditable_reasons: { EXTRACTION_UNAVAILABLE: 1 },
+        failure_breakdown, sample_outcomes: null } };
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ audit: oneNonAuditable })));
+    const result = await caller().capitalguard.channelAudit.publicStatus({ scopeKey: "fixture", auditId: 91 });
+    // GET survives: receipt, counts, items and the original reasons list
+    // (the display fallback) are intact; only the summary is gone.
+    expect(result.audit?.report.failure_breakdown).toBeUndefined();
+    expect(result.audit?.report.non_auditable).toBe(1);
+    expect(result.audit?.report.non_auditable_reasons).toEqual({ EXTRACTION_UNAVAILABLE: 1 });
+    expect(result.audit?.items).toEqual(audit.items);
+  });
+  it("drops only a malformed history breakdown and keeps the history page", async () => {
+    const entry = { id: 70, link: "https://t.me/saved_example", observed_at: null, phase: "FINISHED",
+      coverage_denominator: 3, coverage: { numerator: 0, denominator: 3 },
+      failure_breakdown: { total: 3, stages: {} } };
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ limit: 20, next_before_id: null,
+      audits: [entry] })));
+    const result = await caller().capitalguard.channelAudit.publicHistory({ scopeKey: "fixture" });
+    expect(result.audits).toHaveLength(1);
+    expect(result.audits[0].failure_breakdown).toBeUndefined();
+    expect(result.audits[0].coverage).toEqual({ numerator: 0, denominator: 3 });
   });
 });
 

@@ -346,6 +346,32 @@ _REPLAY_REASONS = frozenset({
     "REPLAY_GATE_BLOCKED", "CORE_REPLAY_UNAVAILABLE", "NO_REPLAY_RECORDED",
     "REPLAY_NOT_FULLY_RESOLVED",
 })
+# The one reason each saved audit_detail is written with (the settlement
+# paths in this module and the Web detailed-reason contract agree).
+# A detail beside any other reason -- or a detail this contract does not
+# know -- contradicts the row's own reason, so no stage is proven for it:
+# e.g. CORE_REPLAY_UNAVAILABLE + OWNER_PAUSED must not read as a replay
+# failure, and EXTRACTION_RATE_LIMITED + READER_TIMED_OUT must not merge a
+# rate limit with a timeout. Both original codes stay on the row and the
+# reason stays in the histogram; only the stage claim is withheld.
+_DETAIL_REASON = {
+    "PUBLIC_TEXT_MISSING": "TEXT_OR_TIMESTAMP_UNAVAILABLE",
+    "PUBLISH_TIME_MISSING": "TEXT_OR_TIMESTAMP_UNAVAILABLE",
+    "PUBLIC_TEXT_AND_TIME_MISSING": "TEXT_OR_TIMESTAMP_UNAVAILABLE",
+    "SOURCE_RECORD_UNUSABLE": "TEXT_OR_TIMESTAMP_UNAVAILABLE",
+    "READER_NOT_AVAILABLE": "EXTRACTION_UNAVAILABLE",
+    "READ_SKIPPED_UNAVAILABLE": "EXTRACTION_UNAVAILABLE",
+    "READER_REQUEST_LIMIT": "EXTRACTION_RATE_LIMITED",
+    "READ_SKIPPED_REQUEST_LIMIT": "EXTRACTION_RATE_LIMITED",
+    "READER_OUTPUT_UNUSABLE": "EXTRACTION_UNAVAILABLE",
+    "READER_TIMED_OUT": "EXTRACTION_UNAVAILABLE",
+    "READER_NOT_COMPLETED": "EXTRACTION_UNAVAILABLE",
+    "READER_ATTEMPTS_EXHAUSTED": "EXTRACTION_UNAVAILABLE",
+    "READER_NO_STANDALONE_PLAN": "STANDALONE_LEVELS_NOT_PROVEN",
+    "READER_TERMS_NOT_VERIFIED": "STANDALONE_LEVELS_NOT_PROVEN",
+    "RESUME_SEND_LIMIT": "EXTRACTION_UNAVAILABLE",
+    "OWNER_PAUSED": "EXTRACTION_UNAVAILABLE",
+}
 
 
 def _budget_evidence(item):
@@ -370,6 +396,12 @@ def _failure_stage(item):
     if item.get("state") != "NON_AUDITABLE":
         return None
     reason = item.get("reason")
+    detail = item.get("audit_detail")
+    if detail not in (None, "") and not (
+            isinstance(detail, str) and _DETAIL_REASON.get(detail) == reason):
+        # Conflicting (or unknown) reason/detail pair: compatibility is a
+        # condition of any stage claim, budget evidence included.
+        return "OTHER_OR_UNKNOWN", None
     if reason == "AUDIT_TIME_BUDGET":
         return "BUDGET", _budget_evidence(item)
     if reason == "EXTRACTION_RATE_LIMITED":
