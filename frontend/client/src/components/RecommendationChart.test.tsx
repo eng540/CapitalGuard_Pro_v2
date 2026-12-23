@@ -35,7 +35,7 @@ describe("Core recommendation chart", () => {
   it("draws the recorded levels with no time axis and never invents a quote when Core has no market data", async () => {
     trpcMock.useQuery.mockReturnValue(snapshot(unavailableMarket));
     render(element);
-    expect(screen.getByText(/لا تتوفر شموع من Core/)).toBeTruthy();
+    expect(screen.getByText(/لا تتوفر شموع/)).toBeTruthy();
     expect(screen.getByText(/سعر السوق الحالي غير متاح/)).toBeTruthy();
     expect(screen.getByText("60%")).toBeTruthy();
     expect(screen.getByText("تفعيل الصفقة")).toBeTruthy();

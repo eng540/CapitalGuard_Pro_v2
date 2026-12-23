@@ -18,6 +18,7 @@ const SignalDiscovery = lazy(() => import("./pages/SignalDiscovery"));
 const RiskStudio = lazy(() => import("./pages/RiskStudio"));
 const Admin = lazy(() => import("./pages/Admin"));
 const AnalystWorkspace = lazy(() => import("./pages/AnalystWorkspace"));
+const Record = lazy(() => import("./pages/Record"));
 
 const Analysts = lazy(() => import("./pages/Analysts"));
 const AnalystDossier = lazy(() => import("./pages/AnalystDossier"));
@@ -43,6 +44,7 @@ function Router() {
       <Route path={`${workspacePaths.analysts}/:code`}><WorkspaceAccess destination="analysts"><AnalystDossier /></WorkspaceAccess></Route>
       <Route path={workspacePaths.risk}><WorkspaceAccess destination="risk"><RiskStudio /></WorkspaceAccess></Route>
       <Route path={workspacePaths.operations}><WorkspaceAccess destination="operations"><Admin /></WorkspaceAccess></Route>
+      <Route path="/record/:ref"><Record /></Route>
       <Route path={"/404"} component={NotFound} />
       {/* Final fallback route */}
       <Route component={NotFound} />

@@ -13,16 +13,16 @@ import React, { useState } from "react";
 
 function directionLabel(side: string) {
   switch (side.toUpperCase()) {
-    case "LONG": return "شراء (صعود)";
-    case "SHORT": return "بيع (هبوط)";
+    case "LONG": return "LONG";
+    case "SHORT": return "SHORT";
     default: return "اتجاه غير متاح";
   }
 }
 
 function marketLabel(market: string) {
   switch (market.toUpperCase()) {
-    case "SPOT": return "سوق فورية";
-    case "FUTURES": return "عقود آجلة";
+    case "SPOT": return "Spot";
+    case "FUTURES": return "Futures";
     default: return "سوق غير متاحة";
   }
 }
@@ -40,12 +40,12 @@ function protectionLabel(protection?: {mode: string; active: boolean}) {
 }
 
 export default function RiskStudio() {
-  const [capital, setCapital] = useState("10000");
-  const [risk, setRisk] = useState("1");
+  const [capital, setCapital] = useState("");
+  const [risk, setRisk] = useState("");
   const [riskAmount, setRiskAmount] = useState("");
-  const [entry, setEntry] = useState("70000");
-  const [stop, setStop] = useState("69500");
-  const [leverage, setLeverage] = useState("1");
+  const [entry, setEntry] = useState("");
+  const [stop, setStop] = useState("");
+  const [leverage, setLeverage] = useState("");
   const [side, setSide] = useState<"long" | "short">("long");
   const snapshot = trpc.capitalguard.core.traderSnapshot.useQuery(undefined, { refetchInterval: POSITION_SNAPSHOT_REFRESH_MS, refetchOnWindowFocus: true });
   const oldPositionSnapshot = usePositionSnapshotAge(snapshot.data?.as_of) === "old";
@@ -58,22 +58,22 @@ export default function RiskStudio() {
     ? snapshot.data.portfolio.positions : undefined;
 
   return <DashboardLayout><main dir="rtl" className="mx-auto max-w-[1280px]">
-    <div className="mb-8"><p className="mb-2 text-xs font-semibold uppercase tracking-[.2em] text-cyan-300">تخطيط المخاطر</p><h1 className="text-3xl font-semibold">احسب المخاطرة قبل أن تفتح المركز.</h1><p className="mt-2 max-w-3xl text-sm text-muted-foreground">محرك حساب مستقل بمدخلات يدوية؛ لا يعتمد على أسعار المراكز ولا ينفذ صفقة أو يرسل أوامر لأي وسيط. بيانات المراكز الحالية، إن توفرت، تأتي من Core فقط.</p></div>
+    <div className="mb-8"><p className="mb-2 text-xs font-semibold uppercase tracking-[.2em] text-cyan-300">تخطيط المخاطر</p><h1 className="text-3xl font-semibold">احسب المخاطرة قبل أن تفتح المركز.</h1><p className="mt-2 max-w-3xl text-sm text-muted-foreground">محرك حساب مستقل بمدخلات يدوية؛ لا يعتمد على أسعار المراكز ولا ينفذ صفقة أو يرسل أوامر لأي وسيط. الحقول فارغة؛ الأمثلة داخلها موسومة «مثال» وليست قيماً جاهزة للحساب.</p></div>
     <div className="grid gap-6 lg:grid-cols-[.9fr_1.1fr]">
-      <section className="rounded-3xl border border-white/8 bg-card/70 p-6"><SectionTitle title="مدخلات الخطة"/><div className="grid gap-4 sm:grid-cols-2"><Field label="رأس المال" value={capital} onChange={setCapital}/><Field label="نسبة المخاطرة (%) عند عدم تحديد مبلغ" value={risk} onChange={setRisk}/><Field label="مبلغ المخاطرة المباشر" value={riskAmount} onChange={setRiskAmount}/><Field label="سعر الدخول" value={entry} onChange={setEntry}/><Field label="وقف الخسارة" value={stop} onChange={setStop}/><Field label="الرافعة" value={leverage} onChange={setLeverage}/><div className="space-y-2"><Label htmlFor="risk-direction">الاتجاه</Label><Select value={side} onValueChange={(value: "long" | "short") => setSide(value)}><SelectTrigger id="risk-direction" className="border-white/10 bg-white/[.03]"><SelectValue/></SelectTrigger><SelectContent><SelectItem value="long">شراء (صعود)</SelectItem><SelectItem value="short">بيع (هبوط)</SelectItem></SelectContent></Select></div></div><Button onClick={plan.run} disabled={plan.pending} className="mt-6 w-full bg-cyan-400 text-slate-950 hover:bg-cyan-300"><Calculator className="ml-2 h-4 w-4"/>{plan.pending ? "جاري الحساب" : "احسب الخطة"}</Button></section>
+      <section className="rounded-3xl border border-white/8 bg-card/70 p-6"><SectionTitle title="مدخلات الخطة"/><div className="grid gap-4 sm:grid-cols-2"><Field label="رأس المال" value={capital} onChange={setCapital} placeholder="مثال: 10000"/><Field label="نسبة المخاطرة (%) عند عدم تحديد مبلغ" value={risk} onChange={setRisk} placeholder="مثال: 1"/><Field label="مبلغ المخاطرة المباشر" value={riskAmount} onChange={setRiskAmount} placeholder="مثال: 100"/><Field label="Entry" value={entry} onChange={setEntry} placeholder="مثال: 70000"/><Field label="Stop Loss" value={stop} onChange={setStop} placeholder="مثال: 69500"/><Field label="Leverage" value={leverage} onChange={setLeverage} placeholder="مثال: 1"/><div className="space-y-2"><Label htmlFor="risk-direction">الاتجاه</Label><Select value={side} onValueChange={(value: "long" | "short") => setSide(value)}><SelectTrigger id="risk-direction" className="border-white/10 bg-white/[.03]"><SelectValue/></SelectTrigger><SelectContent><SelectItem value="long">LONG</SelectItem><SelectItem value="short">SHORT</SelectItem></SelectContent></Select></div></div><Button onClick={plan.run} disabled={plan.pending} className="mt-6 w-full bg-cyan-400 text-slate-950 hover:bg-cyan-300"><Calculator className="ml-2 h-4 w-4"/>{plan.pending ? "جاري الحساب" : "احسب الخطة"}</Button></section>
       <section className="rounded-3xl border border-white/8 bg-card/70 p-6" aria-labelledby="risk-plan-title">
         <div id="risk-plan-title"><SectionTitle eyebrow="حساب افتراضي" title="خطة حجم المركز"/></div>
         <RiskPlanResult calculation={plan}/>
       </section>
     </div>
     <section className="mt-6 rounded-3xl border border-white/8 bg-card/70 p-6" aria-labelledby="risk-positions-title">
-      <div id="risk-positions-title"><SectionTitle eyebrow="Core" title="المراكز المفتوحة من Core"/></div>
+      <div id="risk-positions-title"><SectionTitle title="مراكزك المفتوحة"/></div>
       {positionsPaused ? <WorkspaceReadState className="mt-4" state="loading" message="قراءة المراكز متوقفة مؤقتاً. ستستأنف عند عودة الاتصال." />
-        : positionsReading ? <WorkspaceReadState className="mt-4" state="loading" message="جارٍ تحميل المراكز من Core…" />
-        : !positions ? <WorkspaceReadState className="mt-4" state="failure" message="تعذر تحميل المراكز من Core. لم تُعرض بيانات بديلة." />
-        : positions.length === 0 ? <WorkspaceReadState className="mt-4" state="empty" message="لا توجد مراكز مفتوحة في قراءة Core الحالية." />
+        : positionsReading ? <WorkspaceReadState className="mt-4" state="loading" message="جارٍ تحميل مراكزك…" />
+        : !positions ? <WorkspaceReadState className="mt-4" state="failure" message="تعذر تحميل مراكزك. لم تُعرض بيانات بديلة." />
+        : positions.length === 0 ? <WorkspaceReadState className="mt-4" state="empty" message="لا مراكز مفتوحة في آخر قراءة. تابع توصية من قناتها لتظهر هنا." />
         : <>
-          <p className="mt-2 text-xs text-muted-foreground">النسبة المتبقية من حجم كل مركز كما وردت من Core. لا نعرض التعرّض النقدي لأن قراءة Core لا تتضمن كمية المركز. قراءة المراكز لا تبيّن وقت رصد سعر كل مركز، لذلك لا نعرض السعر أو العائد السعري على أنه حي.</p>
+          <p className="mt-2 text-xs text-muted-foreground">النسبة المتبقية من حجم كل مركز كما سُجّلت. لا نعرض التعرّض النقدي لأن القراءة لا تتضمن كمية المركز، ولا نعرض سعراً أو عائداً على أنه حي دون وقت رصده.</p>
           <div className="mt-4 grid gap-3 md:grid-cols-2 xl:grid-cols-3">{positions.map(position => {
             const share = position.open_size_percent;
             const remaining = typeof share === "number" && Number.isFinite(share) && share >= 0 && share <= 100 ? `${share}%` : "غير متاح";

@@ -1424,6 +1424,7 @@ class PublicationOutboxService:
                 keyboard = None if is_plan else public_channel_keyboard(
                     recommendation_entity.id, getattr(self.notifier, "bot_username", None),
                     scalar_delivery_id=delivery_id if operation in (PublicationDeliveryOperation.CREATE.value, REPLACE) else None,
+                    record_ref=getattr(recommendation_entity, 'public_ref', None),
                 )
                 fn = self.notifier.post_to_channel
                 if inspect.iscoroutinefunction(fn):

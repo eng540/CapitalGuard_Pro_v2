@@ -1,10 +1,14 @@
+// Every destination names what opens it; a locked destination stays
+// visible with its reason instead of silently disappearing. The audit
+// destination is internal/post-launch and hidden from the user face
+// (its route and engine stay intact, nothing is deleted).
 export const workspaceDestinations = [
-  { id: "positions", path: "/portfolio", label: "مراكزي" },
-  { id: "create", path: "/analyst/workspace", label: "إنشاء توصية" },
-  { id: "audit", path: "/historical", label: "تدقيق قناة" },
-  { id: "analysts", path: "/analysts", label: "محللون" },
-  { id: "risk", path: "/risk-studio", label: "مخاطر" },
-  { id: "operations", path: "/admin", label: "إدارة" },
+  { id: "positions", path: "/portfolio", label: "مراكزي", opensAr: "للمتداول والمحلل والمالك", inNav: true },
+  { id: "create", path: "/analyst/workspace", label: "إنشاء توصية", opensAr: "للمحللين المفعّلين", inNav: true },
+  { id: "audit", path: "/historical", label: "تدقيق قناة", opensAr: "داخلي", inNav: false },
+  { id: "analysts", path: "/analysts", label: "محللون", opensAr: "للمتداول والمحلل والمالك", inNav: true },
+  { id: "risk", path: "/risk-studio", label: "مخاطر", opensAr: "للمتداول والمحلل والمالك", inNav: true },
+  { id: "operations", path: "/admin", label: "إدارة", opensAr: "لمالك النظام", inNav: true },
 ] as const;
 
 export type WorkspaceDestination = typeof workspaceDestinations[number]["id"];

@@ -52,7 +52,7 @@ it("replaces the previous owner workspace with Arabic launch guidance until the 
   auth.current = analyst;
   rerender(view({ state: "verified", actor: analyst.openId }));
   expect(screen.getByText(`positions-${analyst.openId}`)).toBeTruthy();
-  expect(screen.getByRole("heading", { name: "لا يسمح دورك بفتح هذه الوجهة" })).toBeTruthy();
+  expect(screen.getByRole("heading", { name: "هذه الوجهة ليست لدورك" })).toBeTruthy();
   expect(screen.queryByText(`positions-${owner.openId}`)).toBeNull();
   expect(screen.queryByText("owner-only-operations")).toBeNull();
 });

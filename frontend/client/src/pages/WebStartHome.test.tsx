@@ -6,22 +6,20 @@ import { TelegramLaunchGate } from "@/components/TmaBridge";
 
 afterEach(cleanup);
 
-it("explains the audience and shows no unverified bot destination to visitors", () => {
+it("explains the audience with a real Telegram button and secondary methodology", () => {
   render(<Home />);
-  expect(screen.getByText("للمتداولين والمحللين")).toBeTruthy();
-  expect(screen.getByRole("heading", { name: "تابع توصياتك ومراكزك في مكان واحد" })).toBeTruthy();
-  expect(screen.getByText(/رابط البوت غير متاح/)).toBeTruthy();
-  expect(document.querySelector('a[href^="https://t.me/"]')).toBeNull();
+  expect(screen.getByText("للمتداولين والمحللين في تيليجرام")).toBeTruthy();
+  expect(screen.getByRole("heading", { name: /كل توصية بسجلها الكامل/ })).toBeTruthy();
+  const bot = screen.getByRole("link", { name: /افتح في تيليجرام/ });
+  expect(bot.getAttribute("href")).toMatch(/^https:\/\/t\.me\//);
   expect(screen.queryByRole("link", { name: "افتح مساحة العمل" })).toBeNull();
-  const intelligence = screen.getByRole("link", { name: "الذكاء" }).getAttribute("href");
-  expect(intelligence).toBe("#intelligence");
-  expect(document.querySelector(intelligence!)?.textContent).toContain("ذكاء قابل للتفسير");
-  expect(screen.getByRole("link", { name: "اقرأ المنهجية دون تسجيل" }).getAttribute("href")).toBe("/methodology");
+  expect(screen.queryByText(/INTELLIGENCE OS|مساحة أدلة عامة/)).toBeNull();
+  expect(screen.getByRole("link", { name: "اقرأ المنهجية" }).getAttribute("href")).toBe("/methodology");
 });
 
 it("offers one canonical workspace transition for a verified launch", () => {
   render(<TelegramLaunchGate.Provider value={{ state: "verified", actor: "telegram:101" }}><Home /></TelegramLaunchGate.Provider>);
   expect(screen.queryByRole("link", { name: "دخول المنصة" })).toBeNull();
   expect(screen.getByRole("link", { name: "افتح مساحة العمل" }).getAttribute("href")).toBe("/portfolio");
-  expect(screen.queryByText(/رابط البوت غير متاح/)).toBeNull();
+  
 });

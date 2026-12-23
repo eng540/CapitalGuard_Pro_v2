@@ -42,4 +42,4 @@ export function RiskPlanResult({calculation,hypothetical=false}: {calculation:Re
           </> : <WorkspaceReadState className="mt-4" state="empty" message="أدخل بياناتك واحسب الخطة لعرض النتيجة." />}</>;
 }
 
-export function RiskField({ label, value, onChange }: { label: string; value: string; onChange: (value: string) => void }) { const id = useId(); return <div className="space-y-2"><Label htmlFor={id}>{label}</Label><Input id={id} value={value} onChange={event => onChange(event.target.value)} inputMode="decimal" className="border-white/10 bg-white/[.03]" /></div>; }
+export function RiskField({ label, value, onChange, placeholder }: { label: string; value: string; onChange: (value: string) => void; placeholder?: string }) { const id = useId(); return <div className="space-y-2"><Label htmlFor={id}>{label}</Label><Input id={id} value={value} placeholder={placeholder} onChange={event => onChange(event.target.value)} inputMode="decimal" dir="ltr" className="min-h-11 border-white/10 bg-white/[.03]" /></div>; }

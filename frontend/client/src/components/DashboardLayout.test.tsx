@@ -14,11 +14,13 @@ afterEach(cleanup);
 
 describe("one workspace navigation", () => {
   it.each([
-    ["admin", true, ["مراكزي", "إنشاء توصية", "تدقيق قناة", "محللون", "مخاطر", "إدارة"]],
-    ["admin", false, ["مراكزي", "تدقيق قناة", "محللون", "مخاطر", "إدارة"]],
-    ["analyst", true, ["مراكزي", "إنشاء توصية", "تدقيق قناة", "محللون", "مخاطر"]],
-    ["analyst", false, ["مراكزي", "تدقيق قناة", "محللون", "مخاطر"]],
-    ["trader", false, ["مراكزي", "تدقيق قناة", "محللون", "مخاطر"]],
+    ["admin", true, ["مراكزي", "إنشاء توصية", "محللون", "مخاطر", "إدارة"]],
+    // Restricted destinations stay visible naming what opens them (E-6),
+    // never silently hidden; audit stays off the user face (E-9).
+    ["admin", false, ["مراكزي", "إنشاء توصية", "محللون", "مخاطر", "إدارة"]],
+    ["analyst", true, ["مراكزي", "إنشاء توصية", "محللون", "مخاطر", "إدارة"]],
+    ["analyst", false, ["مراكزي", "إنشاء توصية", "محللون", "مخاطر", "إدارة"]],
+    ["trader", false, ["مراكزي", "إنشاء توصية", "محللون", "مخاطر", "إدارة"]],
   ] as const)("renders role %s, composer capability %s", (role, capability, labels) => {
     state.role = role;
     state.canCreateRecommendation = capability;
@@ -26,7 +28,7 @@ describe("one workspace navigation", () => {
     const menus = screen.getAllByRole("navigation", {name: "محاور CapitalGuard"});
     expect(menus).toHaveLength(1);
     const links = within(menus[0]).getAllByRole("link");
-    expect(links.map(link => link.textContent)).toEqual(labels);
+    expect(links.map(link => (link.getAttribute("aria-label") ?? "").split(" — ")[0])).toEqual(labels);
     expect(new Set(links.map(link => link.getAttribute("href"))).size).toBe(links.length);
     expect(within(menus[0]).getByRole("link", {name: "مراكزي"}).getAttribute("aria-current")).toBe("page");
   });

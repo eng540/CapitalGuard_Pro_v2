@@ -42,13 +42,13 @@ describe("CoreConnectionStatus Telegram verification", () => {
     authState = {data:{openId:"telegram:123456"}};
     coreState = {isLoading:true,isFetching:true,fetchStatus:"fetching"};
     const view = render(<CoreConnectionStatus/>);
-    expect(screen.getByRole("status").textContent).toContain("جارٍ التحقق من اتصال Core");
-    expect(screen.queryByText("نجح فحص اتصال Core")).toBeNull();
+    expect(screen.getByRole("status").textContent).toContain("جارٍ التحقق من اتصال الخدمة");
+    expect(screen.queryByText("نجح فحص اتصال الخدمة")).toBeNull();
     expect(screen.queryByRole("alert")).toBeNull();
     coreState = {data:{status:"ok"},isError:true,fetchStatus:"idle"};
     view.rerender(<CoreConnectionStatus/>);
     expect(screen.getByRole("alert").textContent).toContain("لا يمكن تأكيد حالة الخدمة");
-    expect(screen.queryByText("نجح فحص اتصال Core")).toBeNull();
+    expect(screen.queryByText("نجح فحص اتصال الخدمة")).toBeNull();
     expect(screen.getByText("جلسة Telegram مؤمنة")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", {name:"إعادة القراءة"}));
     expect(retryCore.mock.calls).toEqual([[{cancelRefetch:false}]]);
@@ -59,7 +59,7 @@ describe("CoreConnectionStatus Telegram verification", () => {
     expect(screen.queryByRole("button", {name:"إعادة القراءة"})).toBeNull();
     coreState = {data:{status:"ok"},fetchStatus:"idle"};
     view.rerender(<CoreConnectionStatus/>);
-    expect(screen.getByText("نجح فحص اتصال Core")).toBeTruthy();
+    expect(screen.getByText("نجح فحص اتصال الخدمة")).toBeTruthy();
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.queryByRole("status")).toBeNull();
   });

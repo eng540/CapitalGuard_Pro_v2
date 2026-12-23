@@ -98,8 +98,8 @@ describe("UserTrade close surface", () => {
 
   it.each([
     {state:"CONFIRMED", action:"partial", status:"ACTIVATED", result:{status:"ACTIVATED",closed_percent:25,remaining_open_size_percent:75,partial_close_price:110},
-      title:"الحالة: مؤكد من Core", field:"نسبة الإغلاق الجزئي", button:"طلب إغلاق جزئي", value:"100", error:"أدخل نسبة موجبة أقل من المتبقي (100%). الإغلاق الكامل له إجراء منفصل."},
-    {state:"REFUSED", action:"entry", status:"PENDING_ACTIVATION", result:null, title:"الحالة: مرفوض من Core",
+      title:"الحالة: مؤكد", field:"نسبة الإغلاق الجزئي", button:"طلب إغلاق جزئي", value:"100", error:"أدخل نسبة موجبة أقل من المتبقي (100%). الإغلاق الكامل له إجراء منفصل."},
+    {state:"REFUSED", action:"entry", status:"PENDING_ACTIVATION", result:null, title:"الحالة: مرفوض",
       field:"سعر الدخول الجديد", button:"طلب تعديل الدخول", value:"0", error:"أدخل سعر دخول موجباً قبل طلب التعديل."},
   ] as const)("keeps a $state receipt while announcing the next review input error", async ({state, action, status, result, title, field, button, value, error}) => {
     detailState = {...detailState, data:{item:{...activeItem,status}}};
@@ -122,13 +122,13 @@ describe("UserTrade close surface", () => {
     readCommandOutcome.mockResolvedValue({state:"CONFIRMED",action:"partial",receipt:{status:"ACTIVATED",closed_percent:25,remaining_open_size_percent:75,partial_close_price:110}});
     render(<Recommendations/>);
     fireEvent.click(screen.getByText("فتح التحليل"));
-    await screen.findByText("الحالة: مؤكد من Core");
+    await screen.findByText("الحالة: مؤكد");
     fireEvent.click(screen.getByRole("button", {name:"طلب إغلاق يدوي كامل"}));
     const save = vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(() => { throw new Error("storage denied"); });
     try { fireEvent.click(screen.getByRole("button", {name:"تأكيد الإغلاق الكامل"})); }
     finally { save.mockRestore(); }
     expect(screen.getByText("تعذر حفظ مرجع المحاولة في هذه الصفحة. لم يُرسل الأمر.").closest('[role="alert"]')).toBeTruthy();
-    expect(screen.getByText("الحالة: مؤكد من Core")).toBeTruthy();
+    expect(screen.getByText("الحالة: مؤكد")).toBeTruthy();
     expect(mutate).not.toHaveBeenCalled();
   });
 
@@ -174,7 +174,7 @@ describe("UserTrade close surface", () => {
     readCommandOutcome.mockResolvedValue({state:"CONFIRMED",action:"partial",receipt:{status:"ACTIVATED",closed_percent:25,remaining_open_size_percent:75,partial_close_price:71111.125}});
     fireEvent.click(screen.getByText("فتح التحليل"));
     let receipt = within(await screen.findByRole("region", {name:"إيصال محاولة إدارة الصفقة"}));
-    await waitFor(() => expect(receipt.getByText("الحالة: مؤكد من Core")).toBeTruthy());
+    await waitFor(() => expect(receipt.getByText("الحالة: مؤكد")).toBeTruthy());
     first.unmount();
     render(<Recommendations/>);
     receipt = within(await screen.findByRole("region", {name:"إيصال محاولة إدارة الصفقة"}));
@@ -477,7 +477,7 @@ describe("UserTrade close surface", () => {
   });
 
   it.each([
-    {kind:"closed", from:"ACTIVATED", to:"CLOSED", other:"CANCELLED", before:"طلب إغلاق يدوي كامل", confirm:"تأكيد الإغلاق الكامل", prefix:"تم إغلاق", detail:"بسعر Core 70200"},
+    {kind:"closed", from:"ACTIVATED", to:"CLOSED", other:"CANCELLED", before:"طلب إغلاق يدوي كامل", confirm:"تأكيد الإغلاق الكامل", prefix:"تم إغلاق", detail:"بسعر السوق الموثق 70200"},
     {kind:"cancelled", from:"WATCHLIST", to:"CANCELLED", other:"CLOSED", before:"طلب إلغاء التتبع", confirm:"تأكيد الإلغاء", prefix:"تم إلغاء التتبع المعلق", detail:"لم يُسجل سعر خروج أو ربح/خسارة"},
   ] as const)("keeps the $kind receipt only on the same matching terminal record", async ({kind,from,to,other,before,confirm,prefix,detail}) => {
     const showRecord = (status:string, public_ref = activeItem.public_ref) => {
@@ -731,10 +731,10 @@ describe("UserTrade close surface", () => {
     expect(mutate).toHaveBeenCalledTimes(1);
     readCommandOutcome.mockResolvedValue({state:"REFUSED",action:"close",receipt:null,reason:"internal detail"});
     act(() => terminalCallbacks.closed.mock.calls.at(-1)![0].onError(new Error("CAPITALGUARD_CORE_API_409:OWNED_TRADE_ATTEMPT_REFUSED"), mutate.mock.calls[0][0]));
-    await screen.findByText("الحالة: مرفوض من Core");
+    await screen.findByText("الحالة: مرفوض");
     fireEvent.click(screen.getByRole("button", {name:"إغلاق التفاصيل"}));
     fireEvent.click(screen.getByText("فتح التحليل"));
-    await screen.findByText("الحالة: مرفوض من Core");
+    await screen.findByText("الحالة: مرفوض");
     const panel=within(screen.getByRole("region",{name:"إيصال محاولة إدارة الصفقة"}));
     expect(panel.queryByText(/internal detail/)).toBeNull();
     expect(panel.queryByRole("button",{name:"أعد المحاولة بنفس الطلب"})).toBeNull();
@@ -752,7 +752,7 @@ describe("UserTrade close surface", () => {
     expect(screen.getByText(/المتبقي 63.75%/)).toBeTruthy();
     detailState={...detailState,isError:true};
     view.rerender(<Recommendations/>);
-    expect(screen.getByText(/سعر Core 71111.123/)).toBeTruthy();
+    expect(screen.getByText(/بسعر السوق الموثق 71111.123/)).toBeTruthy();
     expect(screen.getByText("تعذر فتح هذه التوصية.")).toBeTruthy();
   });
 

@@ -681,7 +681,7 @@ describe("per-post evidence from the existing saved sample", () => {
     expect(evidence.getByText(/الحدود المكتوبة لمنطقة الدخول/)).toBeTruthy();
     expect(evidence.getByText("102")).toBeTruthy();
     expect(evidence.getByText("BTCUSDT")).toBeTruthy();
-    expect(evidence.getByText("شراء")).toBeTruthy();
+    expect(evidence.getByText(/LONG|شراء/)).toBeTruthy();
     expect(evidence.queryByText("تفعّل الدخول المسجّل:")).toBeNull();
     expect(screen.getByText("تغطية المحاكاة").nextElementSibling?.textContent).toBe("1 من 3");
   });

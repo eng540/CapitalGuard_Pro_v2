@@ -34,7 +34,9 @@ from capitalguard.infrastructure.db.repository import UserRepository, ChannelRep
 from capitalguard.interfaces.telegram.parsers import parse_targets_list
 from capitalguard.application.services.audit_service import AuditService
 from capitalguard.application.services.channel_post_edit_audit import ALERT as POST_EDIT_ALERT
-from capitalguard.application.services.personal_alert_receipts import read_personal_alert_receipts
+from capitalguard.application.services.personal_alert_receipts import mark_personal_alert_read, read_personal_alert_receipts
+from capitalguard.application.services.recommendation_record import RecordLayerRefused, read_recommendation_record
+from capitalguard.application.services.analyst_workspace_read import read_analyst_workspace
 from capitalguard.application.services.closed_results_archive import (ArchiveUnavailable, read_closed_results_archive,
     read_closed_result_evidence)
 from capitalguard.application.services.recorded_trade_chart_result import recorded_trade_chart_result
@@ -1217,6 +1219,84 @@ def get_trader_alert_receipts(telegram_id: str, request: Request):
                 raise
             raise refusal from None
         return JSONResponse(read_personal_alert_receipts(session, actor), headers=private)
+
+
+
+@router.get("/record/{public_ref}")
+@workspace_db_read
+def get_recommendation_record(public_ref: str, request: Request, layer: str = "follower",
+                              actor_telegram_id: int = 0):
+    """Outputs E layered record: follower layer for the link holder;
+    trader/analyst/admin layers only for the matched identity, checked
+    in this read response (and again in the Web UI)."""
+    require_core_service_key(request.headers.get("authorization"))
+    private = {"Cache-Control": "private, no-store"}
+    with independent_read_session() as session:
+        actor = None
+        is_admin = False
+        if actor_telegram_id:
+            # A claimed identity must be a real active account; a mismatch
+            # never silently falls back to another person's layer.
+            actor = UserRepository(session).find_by_telegram_id(actor_telegram_id)
+            if actor is None or not actor.is_active:
+                raise HTTPException(status_code=403, headers=private, detail={
+                    "code": "RECORD_IDENTITY_REQUIRED",
+                    "message": "تعذر التحقق من هويتك لهذه الطبقة. أعد فتح السجل من حسابك الموثق في تيليجرام."})
+            is_admin = str(actor_telegram_id) == str(settings.TELEGRAM_ADMIN_CHAT_ID or "")
+            if layer != "follower":
+                require_web_personal_reads(session, actor_telegram_id)
+        try:
+            record = read_recommendation_record(session, public_ref, layer=layer,
+                                                actor=actor, is_admin=is_admin)
+        except RecordLayerRefused as refusal:
+            raise HTTPException(status_code=403, headers=private, detail={
+                "code": "RECORD_LAYER_REFUSED", "message": refusal.message_ar}) from None
+        if record is None:
+            raise HTTPException(status_code=404, headers=private, detail="NOT_FOUND")
+        return JSONResponse(record, headers=private)
+
+
+@router.post("/read-models/trader/{telegram_id}/alerts/{alert_id}/read")
+@workspace_db_command
+def mark_alert_read(telegram_id: str, alert_id: int, request: Request):
+    """The recipient's read action stamps read_at in their own scope only."""
+    require_core_service_key(request.headers.get("authorization"))
+    private = {"Cache-Control": "private, no-store"}
+    refusal = HTTPException(status_code=403, headers=private, detail={
+        "code": "ALERT_ACTOR_REQUIRED",
+        "message": "تعذر التحقق من هوية حساب التنبيهات. أعد فتح التطبيق من حسابك الموثق.",
+    })
+    if (re.fullmatch(r"[1-9][0-9]{0,15}", telegram_id) is None
+            or int(telegram_id) > 2**53 - 1
+            or request.headers.getlist("x-capitalguard-alert-actor") != [telegram_id]):
+        raise refusal
+    with session_scope() as session:
+        require_web_personal_reads(session, int(telegram_id))
+        try:
+            actor = _require_workspace_actor(session, int(telegram_id))
+        except HTTPException as exc:
+            if exc.status_code != 403:
+                raise
+            raise refusal from None
+        marked = mark_personal_alert_read(session, actor, alert_id)
+        if marked is None:
+            raise HTTPException(status_code=404, headers=private, detail="NOT_FOUND")
+        return JSONResponse({"ok": True, **marked}, headers=private)
+
+
+@router.get("/read-models/analyst/{telegram_id}/workspace")
+@workspace_db_read
+def get_analyst_workspace_read_model(telegram_id: int, request: Request):
+    """Outputs E: the analyst's drafts/reviews and individual publications."""
+    require_core_service_key(request.headers.get("authorization"))
+    with session_scope() as session:
+        require_web_personal_reads(session, telegram_id)
+        analyst = UserRepository(session).find_by_telegram_id(telegram_id)
+        if not analyst or not analyst.is_active or analyst.user_type != UserType.ANALYST:
+            raise HTTPException(status_code=403, detail={
+                "code": "ANALYST_ROLE_REQUIRED",
+                "message": "مسودات ومنشورات المحلل للمحللين المفعّلين. حسابك ليس محللاً مفعّلاً؛ يمكنك متابعة التوصيات من مراكزك."})
+        return read_analyst_workspace(session, analyst)
 
 
 @router.get("/read-models/trader/{telegram_id}/closed-results")

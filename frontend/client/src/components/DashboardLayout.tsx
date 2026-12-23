@@ -40,7 +40,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     </main>
   );
 
-  const destinations = workspaceDestinations.filter(item => canOpenWorkspace(user.role, item.id, user.canCreateRecommendation));
+  const destinations = workspaceDestinations.filter(item => item.inNav);
 
   return (
     <div dir="rtl" className="min-h-svh bg-background lg:grid lg:grid-cols-[14rem_minmax(0,1fr)] xl:grid-cols-[16rem_minmax(0,1fr)]">
@@ -74,14 +74,16 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         </div>
         <nav aria-label="محاور CapitalGuard">
           <ul className="grid grid-cols-2 gap-1.5 sm:grid-cols-3 lg:grid-cols-1 lg:gap-2">
-            {destinations.map(({ id, path, label }) => {
+            {destinations.map(({ id, path, label, opensAr }) => {
               const Icon = icons[id];
               const active = section === id;
+              const open = canOpenWorkspace(user.role, id, user.canCreateRecommendation);
               return <li key={id} className="min-w-0">
                 <Link href={path} aria-current={active ? location === path ? "page" : "location" : undefined}
-                  className={`flex min-h-11 items-center gap-2 rounded-xl border px-2.5 py-2 text-sm focus-visible:outline-2 focus-visible:outline-cyan-300 lg:px-3 ${active ? "border-cyan-300/30 bg-cyan-300/10 font-semibold text-cyan-100" : "border-transparent bg-white/[.035] text-sidebar-foreground hover:bg-white/[.08]"}`}>
+                  aria-label={open ? label : `${label} — ${opensAr}`}
+                  className={`flex min-h-11 items-center gap-2 rounded-xl border px-2.5 py-2 text-sm focus-visible:outline-2 focus-visible:outline-cyan-300 lg:px-3 ${active ? "border-cyan-300/30 bg-cyan-300/10 font-semibold text-cyan-100" : "border-transparent bg-white/[.035] text-sidebar-foreground hover:bg-white/[.08]"} ${open ? "" : "opacity-70"}`}>
                   <Icon className="size-4 shrink-0" aria-hidden="true" />
-                  <span>{label}</span>
+                  <span>{label}{open ? null : <span className="block text-xs text-muted-foreground">{opensAr}</span>}</span>
                 </Link>
               </li>;
             })}

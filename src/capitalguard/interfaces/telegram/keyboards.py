@@ -765,7 +765,7 @@ def has_channel_record(keyboard: InlineKeyboardMarkup | None) -> bool:
 has_channel_analysis = has_channel_record
 
 
-def public_channel_keyboard(rec_id: int, bot_username: Optional[str], *, plan_delivery_id: int | None = None, scalar_delivery_id: int | None = None, analysis_only: bool = False, channel_id: int | None = None, message_id: int | None = None) -> Optional[InlineKeyboardMarkup]:
+def public_channel_keyboard(rec_id: int, bot_username: Optional[str], *, plan_delivery_id: int | None = None, scalar_delivery_id: int | None = None, analysis_only: bool = False, channel_id: int | None = None, message_id: int | None = None, record_ref: str | None = None) -> Optional[InlineKeyboardMarkup]:
     """2ك channel card buttons: follow + record only. No refresh button.
 
     ``analysis_only`` is retained for older callers; event replies carry no
@@ -784,7 +784,14 @@ def public_channel_keyboard(rec_id: int, bot_username: Optional[str], *, plan_de
         "👁️ متابعة التوصية", url=f"https://t.me/{bot_username}?start={token}")]
     delivery = plan_delivery_id if plan_delivery_id is not None else scalar_delivery_id
     family = 'plan' if plan_delivery_id is not None else 'post'
-    if type(delivery) is int and 0 < delivery < 10**18:
+    # Outputs E: «سجل التوصية» opens the layered Web record when that path
+    # actually works (configured Web origin + the record's public ref).
+    # Without either, the working bot destination stays — a working
+    # function is never ended before its replacement is proven.
+    origin = configured_web_app_origin(settings.TELEGRAM_WEB_APP_URL)
+    if origin and isinstance(record_ref, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,40}', record_ref):
+        record_url = f"{origin}/record/{record_ref}"
+    elif type(delivery) is int and 0 < delivery < 10**18:
         record_url = f"https://t.me/{bot_username}?start=analysis_{family}_{delivery}"
     else:
         # Unlinked legacy card: record token carries this card's channel

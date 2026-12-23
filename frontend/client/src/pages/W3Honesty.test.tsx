@@ -28,13 +28,13 @@ describe("W3 honest surfaces", () => {
 
   it("the read-model badge has honest mapped labels for live and stale Core reads", () => {
     const { getByText, queryByText, unmount } = render(<StatusPill value="CORE_LIVE" />);
-    expect(getByText("قراءة حية من Core")).toBeTruthy();
+    expect(getByText("محدّث الآن")).toBeTruthy();
     expect(queryByText("حالة غير معرّفة في الواجهة")).toBeNull();
     unmount();
     render(<StatusPill value="CORE_STALE" />);
     expect(getByText("آخر قراءة ناجحة")).toBeTruthy();
     expect(queryByText("حالة غير معرّفة في الواجهة")).toBeNull();
-    expect(queryByText("قراءة حية من Core")).toBeNull();
+    expect(queryByText("محدّث الآن")).toBeNull();
   });
 
   it("the 404 page is Arabic and RTL", () => {
@@ -42,7 +42,7 @@ describe("W3 honest surfaces", () => {
     expect(screen.getByText("الصفحة غير موجودة")).toBeTruthy();
     expect(container.querySelector('[dir="rtl"]')).toBeTruthy();
     expect(screen.queryByText("Page Not Found")).toBeNull();
-    expect(screen.getByText("العودة إلى الرئيسية")).toBeTruthy();
+    expect(screen.getByText("الصفحة الرئيسية")).toBeTruthy();
     expect(screen.queryByText("Go Home")).toBeNull();
   });
 
@@ -60,8 +60,8 @@ describe("W3 honest surfaces", () => {
   it("the landing removes illustrative figures and links the public evidence pages without relabeling private tools", () => {
     render(<TelegramLaunchGate.Provider value={{ state: "verified", actor: "telegram:101" }}><Home /></TelegramLaunchGate.Provider>);
     expect(screen.queryByText(/24,860|AN-000001\/R-000012|LIVE REVIEW|Live Signals|Review Queue/)).toBeNull();
-    expect(screen.getByRole("link", {name: "اقرأ المنهجية دون تسجيل"}).getAttribute("href")).toBe("/methodology");
-    expect(screen.getByRole("link", {name: "تحقق من بصمة ملف"}).getAttribute("href")).toBe("/archive/verify");
+    expect(screen.getByRole("link", {name: "اقرأ المنهجية"}).getAttribute("href")).toBe("/methodology");
+    expect(screen.queryByRole("link", {name: "تحقق من بصمة ملف"})).toBeNull(); // fingerprint off the face (E-6/E-9)
     expect(screen.getByRole("link", {name: "افتح مساحة العمل"}).getAttribute("href")).toBe("/portfolio");
   });
 });

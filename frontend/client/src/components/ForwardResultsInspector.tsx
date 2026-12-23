@@ -53,7 +53,7 @@ function displayCount(value: unknown) {
 
 export function IntakeBatchView({ batch, report, onRefresh }: { batch: IntakeBatch; report?: IntakeReport; onRefresh: () => void }) {
   const resultSection = useRef<HTMLElement>(null);
-  const retryReplay = trpc.capitalguard.retryHistoricalReplay.useMutation({ onSuccess: () => { toastSuccess("تمت إعادة المحاكاة؛ يتم تحديث النتيجة الآن."); onRefresh(); }, onError: () => toastError("تعذرت إعادة المحاكاة من Core؛ لم تتغير النتيجة السابقة.") });
+  const retryReplay = trpc.capitalguard.retryHistoricalReplay.useMutation({ onSuccess: () => { toastSuccess("تمت إعادة المحاكاة؛ يتم تحديث النتيجة الآن."); onRefresh(); }, onError: () => toastError("تعذرت إعادة المحاكاة ؛ لم تتغير النتيجة السابقة.") });
   const total = recordedCount(batch.total_records);
   const single = total === 1 || (total === null && batch.items.length === 1);
   const processed = displayCount(batch.processed_count);
@@ -128,7 +128,7 @@ function ExtractedItemCard({ batchId, item, correctionsOpen, onSaved }: { batchI
   const correction = trpc.capitalguard.historicalCorrectItem.useMutation({
     onSuccess: () => { attempt.current = null; setNote(""); setEditing(false); setError(null); onSaved(); },
     onSettled: () => { inFlight.current = false; },
-    onError: () => setError("لم نتأكد من حفظ التعديل في Core. أعد المحاولة بالبيانات نفسها للتحقق."),
+    onError: () => setError("لم نتأكد من حفظ التعديل في السجل. أعد المحاولة بالبيانات نفسها للتحقق."),
   });
   const update = (key: keyof typeof draft, value: string) => setDraft(current => ({ ...current, [key]: value }));
   const save = () => {
@@ -178,7 +178,7 @@ function ExtractedItemCard({ batchId, item, correctionsOpen, onSaved }: { batchI
       </div>
     </div>
     <p className="mt-2 line-clamp-2 text-xs text-muted-foreground">{item.raw_text || "بدون نص؛ راجع بيانات الوسائط والمصدر."}</p>
-    <p className="mt-2 text-xs text-muted-foreground">زمن المصدر: {item.source_timestamp ? new Date(item.source_timestamp).toLocaleString("ar-SA") : "غير متوفر"}</p>
+    <p className="mt-2 text-xs text-muted-foreground">زمن المصدر: {item.source_timestamp ? new Date(item.source_timestamp).toLocaleString("en-GB", {timeZone: "Asia/Aden", hourCycle: "h23"}) : "غير متوفر"}</p>
     {missing.length > 0 && <p className="mt-2 text-xs text-amber-200">حقول ناقصة: {missing.map(field => correctionLabels[field]).join("، ")}</p>}
     {item.missing_fields.some(field => !isCorrectionField(field)) && <p className="mt-2 text-xs text-amber-200">هناك خطوة في قراءة المصدر لم تكتمل. حدّث النتائج لمتابعة حالتها.</p>}
     {conflicts.length > 0 && <p className="mt-2 text-xs text-rose-200">تعارض يحتاج قرارًا: {conflicts.map(field => isCorrectionField(field) ? correctionLabels[field] : "اتساق القيم المستخرجة").join("، ")}</p>}
@@ -283,7 +283,7 @@ function CorrectionHistory({ history }: { history: HistoricalCorrectionEntry[] }
   return <details className="mt-3 rounded-lg border border-violet-400/20 p-3 text-xs">
     <summary className="cursor-pointer font-medium text-violet-100">سجل التصحيحات ({history.length}) · الأصل محفوظ</summary>
     <ol className="mt-2 space-y-3">{history.map(entry => <li key={entry.id}>
-      <p><time dateTime={entry.at}>{new Date(entry.at).toLocaleString("ar-SA")}</time> · المنهج: <bdi>{entry.method_version}</bdi></p>
+      <p><time dateTime={entry.at}>{new Date(entry.at).toLocaleString("en-GB", {timeZone: "Asia/Aden", hourCycle: "h23"})}</time> · المنهج: <bdi>{entry.method_version}</bdi></p>
       {entry.note ? <p dir="auto" className="break-words">{entry.note}</p> : null}
       {Object.entries(entry.changes).length ? <ul>{Object.entries(entry.changes).map(([field, change]) => <li key={field}>
         {correctionLabels[field] ?? "حقل مصحح"}: قبل <bdi>{correctionValue(field, change.before)}</bdi>، بعد <bdi>{correctionValue(field, change.after)}</bdi>
@@ -326,7 +326,7 @@ function ExtractedFields({ canonical }: { canonical: Record<string, unknown> }) 
   const labels: Array<[string, string]> = [["asset", "الأصل"], ["symbol", "الرمز"], ["side", "الاتجاه"], ["market", "السوق"], ["order_type", "نوع الأمر"], ["entry", "الدخول"], ["stop_loss", "الوقف"], ["take_profit", "الهدف"], ["confidence", "الثقة"]];
   const fields = labels.map(([key, label]) => ({ key, label, value: canonical[key] })).filter(field => field.value !== undefined && field.value !== null && field.value !== "");
   const targets = Array.isArray(canonical.targets) ? canonical.targets : [];
-  return <div className="mt-3 grid gap-2 sm:grid-cols-2">{fields.map(field => <div key={field.key} className="rounded-lg border border-white/8 bg-white/[.025] px-3 py-2 text-xs"><span className="text-muted-foreground">{field.label}</span><p className="mt-1 font-medium text-foreground">{field.key === "market" ? marketLabel(field.value) : field.key === "side" ? (field.value === "LONG" ? "شراء" : field.value === "SHORT" ? "بيع" : "اتجاه غير محدد") : formatExtractedValue(field.value)}</p></div>)}{targets.length > 0 ? <div className="rounded-lg border border-white/8 bg-white/[.025] px-3 py-2 text-xs sm:col-span-2"><span className="text-muted-foreground">الأهداف</span><ol className="mt-1 font-medium text-foreground">{targets.map(readTarget).map(({price, share}, index) => <li key={index}>الهدف {index + 1}: <bdi>{String(price ?? "غير متاح")}</bdi>{share != null && share !== "" ? <> · الحصة <bdi>{String(share)}٪</bdi></> : " · الحصة غير محددة"}</li>)}</ol></div> : null}{fields.length === 0 && targets.length === 0 ? <p className="text-xs text-muted-foreground">لم تُستخرج قيم منظمة بعد؛ راجع النص أو الوسائط.</p> : null}</div>;
+  return <div className="mt-3 grid gap-2 sm:grid-cols-2">{fields.map(field => <div key={field.key} className="rounded-lg border border-white/8 bg-white/[.025] px-3 py-2 text-xs"><span className="text-muted-foreground">{field.label}</span><p className="mt-1 font-medium text-foreground">{field.key === "market" ? marketLabel(field.value) : field.key === "side" ? (field.value === "LONG" ? "شراء" : field.value === "SHORT" ? "بيع" : "اتجاه غير محدد") : formatExtractedValue(field.value)}</p></div>)}{targets.length > 0 ? <div className="rounded-lg border border-white/8 bg-white/[.025] px-3 py-2 text-xs sm:col-span-2"><span className="text-muted-foreground">الأهداف</span><ol className="mt-1 font-medium text-foreground">{targets.map(readTarget).map(({price, share}, index) => <li key={index}>الهدف {index + 1}: <bdi>{String(price ?? "غير متاح")}</bdi>{share != null && share !== "" ? <> · الحصة <bdi>{String(share)}%</bdi></> : " · الحصة غير محددة"}</li>)}</ol></div> : null}{fields.length === 0 && targets.length === 0 ? <p className="text-xs text-muted-foreground">لم تُستخرج قيم منظمة بعد؛ راجع النص أو الوسائط.</p> : null}</div>;
 }
 
 function normalizeSignal(signal: Record<string, unknown>) { return { receipt_id: typeof signal.receipt_id === "number" ? signal.receipt_id : typeof signal.receipt_id === "string" && /^[1-9]\d*$/.test(signal.receipt_id) ? Number(signal.receipt_id) : null, replay_status: signal.replay_status == null ? null : String(signal.replay_status), coverage_status: signal.coverage_status == null ? null : String(signal.coverage_status), coverage_ratio: signal.coverage_ratio, public_ref: String(signal.public_ref ?? "signal"), asset: signal.asset == null ? null : String(signal.asset), side: signal.side == null ? null : String(signal.side), status: String(signal.status ?? "UNKNOWN"), confidence_score: signal.confidence_score == null ? null : String(signal.confidence_score), events: recordedCount(signal.events), verified_events: recordedCount(signal.verified_events), lifecycle_status: String(signal.lifecycle_status ?? ""), timeline: Array.isArray(signal.timeline) ? signal.timeline as TimelinePoint[] : [] }; }

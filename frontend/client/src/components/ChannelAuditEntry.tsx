@@ -18,7 +18,7 @@ const active = (phase?: string) => phase === "QUEUED" || phase === "READING" || 
 const phaseCopy = {
   QUEUED: "تم تسجيل الطلب؛ لم تبدأ القراءة بعد.",
   READING: "جارٍ قراءة المعاينة العامة.",
-  PROCESSING: "جارٍ استخراج التوصيات ومحاكاتها في Core.",
+  PROCESSING: "جارٍ استخراج التوصيات ومحاكاتها في السجل.",
   FINISHED: "اكتملت معالجة العينة المحددة.",
   SOURCE_INCOMPLETE: "تعذّر إكمال قراءة النطاق؛ لا يظهر منه حكم.",
   INTERRUPTED: "توقف التدقيق قبل اكتماله. تعرض الصفحة ما حُفظ فقط.",
@@ -116,7 +116,7 @@ function Stamp({ value }: { value: string | null }) {
   if (!value) return <>غير متاح</>;
   const date = new Date(value);
   if (!Number.isFinite(date.valueOf())) return <>غير متاح</>;
-  return <time dateTime={value}>{date.toLocaleString("ar-SA-u-ca-gregory", {timeZone: "UTC", dateStyle: "medium", timeStyle: "short"})} UTC</time>;
+  return <time dateTime={value}>{date.toLocaleString("en-GB", {timeZone: "Asia/Aden", dateStyle: "medium", timeStyle: "short", hourCycle: "h23"})} بتوقيت عدن</time>;
 }
 
 type PublicAuditItem = NonNullable<PublicChannelAudit["items"]>[number];
@@ -320,7 +320,7 @@ function AuditItemEvidence({ result }: { result: PublicChannelAudit }) {
     <h4 id="audit-item-evidence-title" className="font-semibold">كشف عناصر عينة التدقيق وأدلتها</h4>
     {!result.scope_complete && <p className="mt-1 text-xs text-amber-200">نطاق القراءة غير مكتمل؛ تظهر أدناه المنشورات المحفوظة فقط.</p>}
     {!items ? <p className="mt-1 text-muted-foreground">لم تُعد تفاصيل المنشورات لهذه العينة.</p> : <>
-      {items.length < result.report.observed && <p className="mt-1 text-xs text-muted-foreground">لا تتوفر تفاصيل كل المنشورات؛ المجاميع كما سجّلها Core.</p>}
+      {items.length < result.report.observed && <p className="mt-1 text-xs text-muted-foreground">لا تتوفر تفاصيل كل المنشورات؛ المجاميع كما سُجّلت.</p>}
       <div className="mt-2 space-y-2">
         {auditGroups.map(({ state, label, count }) => {
           const rows = items.filter(item => item.state === state);
@@ -446,8 +446,8 @@ export function ChannelAuditResult({ result }: { result: PublicChannelAudit | Fo
     {report.non_auditable > 0 && <><h4 className="mt-3 font-medium">لماذا تعذر التدقيق؟</h4>
       <FailureBreakdown breakdown={report.failure_breakdown} legacyReasons={report.non_auditable_reasons} /></>}
     {summaryPresent ? <><h4 className="mt-3 font-medium">نتائج المحاكاة المكتملة في هذه العينة فقط</h4><ul>{tallies(report.sample_outcomes ?? {})}</ul></>
-      : <p className="mt-3 text-muted-foreground">{isPublic ? `لا يظهر ملخص أداء قبل اكتمال النطاق وكفاية العينة: ${result.min_sample} محاكاة كاملة على الأقل وتغطية ${result.min_coverage_percent}٪ من مقام التغطية.` : "هذه نتيجة رسالة واحدة؛ لا يصدر منها ملخص أداء لقناة."}</p>}
-    <details className="mt-3"><summary>مصادر الأسعار من Core</summary>
+      : <p className="mt-3 text-muted-foreground">{isPublic ? `لا يظهر ملخص أداء قبل اكتمال النطاق وكفاية العينة: ${result.min_sample} محاكاة كاملة على الأقل وتغطية ${result.min_coverage_percent}% من مقام التغطية.` : "هذه نتيجة رسالة واحدة؛ لا يصدر منها ملخص أداء لقناة."}</p>}
+    <details className="mt-3"><summary>مصادر الأسعار</summary>
       {result.price_sources.length ? <ul className="mt-1 list-inside list-disc">{result.price_sources.map((source, i) =>
         <li key={i}><bdi>{source.name ?? "غير معلن"}</bdi> · حالة المصدر: {sourceTimingLabel(source.status)} · وقت الجلب: <Stamp value={source.as_of} /></li>)}</ul> : <p>لم يسجل Core مصدر أسعار لهذه النتيجة.</p>}
     </details>
@@ -665,7 +665,7 @@ export function comparableAuditPair(a:PublicChannelAudit,b:PublicChannelAudit) {
     return "لا قراءة أداء مشتركة: إحدى القراءتين بلغت حدّ العينة، وقد توجد منشورات أقدم.";
   }
   if (!bounds(a) || !bounds(b)) return "لا قراءة أداء مشتركة: حدود الفترة غير مثبتة في أحد الإيصالين.";
-  if (!sufficient(a) || !sufficient(b)) return "لا قراءة أداء مشتركة: إحدى العينتين لا تعرض ملخص أداء مؤهلًا من Core.";
+  if (!sufficient(a) || !sufficient(b)) return "لا قراءة أداء مشتركة: إحدى العينتين لا تعرض ملخص أداء مؤهلًا.";
   if (a.max_posts === null || a.max_pages === null || a.read_budget_seconds == null
       || b.max_posts === null || b.max_pages === null || b.read_budget_seconds == null) {
     return "حدود عينة أحد الإيصالين غير معروفة؛ لم تُحفظ عند إنشائه، لذلك لا قراءة أداء مشتركة. اقرأ كل عينة مستقلة.";
@@ -722,7 +722,7 @@ function SavedAuditComparison({ids,scopeKey,onOpenReceipt,onCloseCompare}: Histo
             <details className="text-xs text-muted-foreground"><summary className="py-1">حدود العينة وشروطها</summary>
               <p>{audit.max_posts !== null && audit.max_pages !== null
                 ? `حتى ${audit.max_posts} منشورًا في ${audit.max_pages} صفحات كما سُجّلت عند إنشاء الإيصال.`
-                : "حدود العينة غير معروفة؛ لم تُحفظ عند إنشاء هذا الإيصال."} لقراءة نتائج العينة: {audit.min_sample} محاكاة كاملة وتغطية {audit.min_coverage_percent}٪ على الأقل.</p>
+                : "حدود العينة غير معروفة؛ لم تُحفظ عند إنشاء هذا الإيصال."} لقراءة نتائج العينة: {audit.min_sample} محاكاة كاملة وتغطية {audit.min_coverage_percent}% على الأقل.</p>
             </details>
             {visibleCounts ? <AuditCoverageCounts report={report} compact/> : <p>لا مقام أو تغطية قابلة للعرض في هذه القراءة.</p>}
             <Button type="button" asChild variant="outline" className="min-h-11"><a href={savedAuditPath(audit.id)}
@@ -854,7 +854,7 @@ function EnabledChannelAudit({ scopeKey, mode, previewUri }: { scopeKey: string;
         <label className="block text-sm">رسالة محفوظة
           <select className="mt-1 block w-full rounded-xl border border-white/10 bg-slate-950/70 p-2" value={receiptId} onChange={e => setReceiptId(Number(e.target.value))}>
             <option value={0}>اختر رسالة من إعادات التوجيه</option>
-            {(list.data?.forwards ?? []).map(item => <option key={item.id} value={item.id}>رسالة {item.id} ({new Date(item.published_at).toLocaleDateString("ar-SA-u-ca-gregory", {timeZone: "UTC"})})</option>)}
+            {(list.data?.forwards ?? []).map(item => <option key={item.id} value={item.id}>رسالة {item.id} ({new Date(item.published_at).toLocaleDateString("en-GB", {timeZone: "Asia/Aden"})})</option>)}
           </select>
         </label>
         {!list.data?.forwards.length && <p role="status">لا توجد إعادة توجيه مثبتة محفوظة لهذا الحساب.</p>}

@@ -24,10 +24,13 @@ describe("calculateRiskPlan", () => {
 
 describe("personal alert RPC", () => {
   afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
-  const fixture = { ok:true, schema_version:"personal-alert-receipts.1", as_of:"2026-12-19T05:00:00+00:00",
-    coverage:{scope:"ACCOUNT_PRIVATE_OUTBOX",limit:100,order:"CREATED_DESC_STABLE",read_receipt_available:false},
-    items:[{recommendation_ref:"REC-LAB-A",detail_ref:"USR-LAB/T-1",alert_type:"تنبيه متابعة",source:"مراجعة تاريخية لسجل التوصية",
-      delivery_state:"SENT",delivery_state_label:"إرسال مسجّل",created_at:"2026-12-19T01:00:00+00:00",sent_at:null,read_at:null, telegram_channel_id:71}]};
+  const fixture = { ok:true, schema_version:"personal-alerts.2", as_of:"2026-12-19T05:00:00+00:00",
+    timezone:"Asia/Aden", timezone_label_ar:"كل الأوقات في تنبيهاتي بتوقيت عدن",
+    coverage:{scope:"ACCOUNT_PRIVATE_NOTICES",limit:100,order:"CREATED_DESC_STABLE",read_receipt_available:true},
+    items:[{alert_id:9,recommendation_ref:"REC-LAB-A",detail_ref:"USR-LAB/T-1",asset:"ETHUSDT",side:"SHORT",
+      kind:"target",alert_type:"تحقّق هدف",title:"✅ TP1 تحقّق الهدف",detail:null,share:"25%",remaining:"75%",
+      result_pct:"+1.25%",delivery_state:"SENT",delivery_state_label:"وصل إلى تيليجرام",failed:false,
+      failure_step_ar:null,created_at:"2026-12-19T01:00:00+00:00",sent_at:null,read_at:null, telegram_channel_id:71}]};
 
   function caller(openId: string | null) {
     const setHeader = vi.fn();
@@ -77,7 +80,7 @@ describe("personal alert RPC", () => {
     await expect(myAlerts()).rejects.toMatchObject({code:"FORBIDDEN",message:expect.stringContaining("التحقق")});
     core({detail:"Timeout"},503);
     await expect(myAlerts()).rejects.toMatchObject({code:"INTERNAL_SERVER_ERROR",message:expect.stringContaining("تحميل")});
-    core({...fixture,items:[{...fixture.items[0],read_at:fixture.as_of}]});
+    core({...fixture,items:[{...fixture.items[0],failed:true}]});
     await expect(myAlerts()).rejects.toMatchObject({code:"INTERNAL_SERVER_ERROR"});
   });
 });

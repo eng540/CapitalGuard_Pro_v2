@@ -510,16 +510,28 @@ const alertPublicRef = z.string().min(1).max(40).refine(ref => ref.trim() === re
   .refine(ref => { try { encodeURIComponent(ref); return true; } catch { return false; } });
 const alertInstant = z.iso.datetime({ offset: true });
 const personalAlertsSchema = z.object({
-  ok: z.literal(true), schema_version: z.literal("personal-alert-receipts.1"), as_of: alertInstant,
-  coverage: z.object({ scope: z.literal("ACCOUNT_PRIVATE_OUTBOX"), limit: z.literal(100),
-    order: z.literal("CREATED_DESC_STABLE"), read_receipt_available: z.literal(false) }),
+  ok: z.literal(true), schema_version: z.literal("personal-alerts.2"), as_of: alertInstant,
+  timezone: z.literal("Asia/Aden"), timezone_label_ar: z.string().min(1).max(160),
+  coverage: z.object({ scope: z.literal("ACCOUNT_PRIVATE_NOTICES"), limit: z.literal(100),
+    order: z.literal("CREATED_DESC_STABLE"), read_receipt_available: z.literal(true) }),
   items: z.array(z.object({
+    alert_id: z.int().positive(),
     recommendation_ref: alertPublicRef.nullable(), detail_ref: alertPublicRef.nullable(),
-    alert_type: z.string().min(1).max(120), source: z.string().min(1).max(120),
+    asset: z.string().max(80).nullable(), side: z.enum(["LONG", "SHORT"]).nullable(),
+    kind: z.enum(["target", "final_target", "stop", "trailing_stop", "close", "activation",
+      "cancellation", "partial", "edit", "analyst_edit", "publish_receipt", "delivery_alarm",
+      "post_edit", "post_absence", "reminder", "notice"]),
+    alert_type: z.string().min(1).max(120), title: z.string().min(1).max(500),
+    detail: z.string().max(2000).nullable(),
+    share: z.string().max(24).nullable(), remaining: z.string().max(24).nullable(),
+    result_pct: z.string().max(24).nullable(),
     delivery_state: z.enum(["PENDING", "PROCESSING", "SENT", "RETRY", "FAILED"]).nullable(),
     delivery_state_label: z.string().min(1).max(120).nullable(),
-    created_at: alertInstant.nullable(), sent_at: alertInstant.nullable(), read_at: z.null(),
+    failed: z.boolean(), failure_step_ar: z.string().max(500).nullable(),
+    created_at: alertInstant.nullable(), sent_at: alertInstant.nullable(),
+    read_at: alertInstant.nullable(),
   }).refine(item => (item.delivery_state === null) === (item.delivery_state_label === null)
+    && item.failed === (item.delivery_state === "FAILED")
     && (item.recommendation_ref !== null || item.detail_ref === null))).max(100),
 });
 export type CorePersonalAlerts = z.infer<typeof personalAlertsSchema>;
@@ -531,6 +543,107 @@ export async function coreGetPersonalAlerts(telegramId: number, fetchImpl: typeo
     headers: { "X-CapitalGuard-Alert-Actor": actor },
   }, fetchImpl, env);
   return personalAlertsSchema.parse(result);
+}
+
+export async function coreMarkPersonalAlertRead(telegramId: number, alertId: number, fetchImpl: typeof fetch = fetch, env = process.env): Promise<{ alert_id: number; read_at: string }> {
+  if (!Number.isSafeInteger(telegramId) || telegramId <= 0 || !Number.isSafeInteger(alertId) || alertId <= 0)
+    throw new Error("CAPITALGUARD_TMA_SESSION_REQUIRED");
+  const actor = String(telegramId);
+  const result = await coreReadOnlyFetch(`/api/webapp/read-models/trader/${actor}/alerts/${alertId}/read`, {
+    method: "POST", cache: "no-store", headers: { "X-CapitalGuard-Alert-Actor": actor },
+  }, fetchImpl, env) as { ok?: unknown; alert_id?: unknown; read_at?: unknown };
+  if (!result || result.ok !== true || result.alert_id !== alertId || typeof result.read_at !== "string")
+    throw new Error("CAPITALGUARD_CORE_ALERT_READ_INVALID");
+  return { alert_id: alertId, read_at: result.read_at };
+}
+
+// Outputs E layered recommendation record. The layer is checked in this
+// read response (the returned layer must be the requested one and must be
+// listed available) and again in the Web UI — never a hidden button alone.
+export const recordLayers = ["follower", "trader", "analyst", "admin"] as const;
+export type RecordLayer = typeof recordLayers[number];
+const recordTarget = z.object({ n: z.int().positive(), label: z.string().max(12),
+  price: z.string().max(40).nullable(), share: z.string().max(24).nullable() });
+const recordResult = z.object({ value_pct: z.string().max(24).nullable(),
+  basis_ar: z.string().min(1).max(300), remaining: z.string().max(24).nullable(),
+  costs_label_ar: z.string().min(1).max(200) }).nullable();
+const recommendationRecordSchema = z.object({
+  ok: z.literal(true), schema_version: z.literal("recommendation-record.1"),
+  timezone: z.literal("Asia/Aden"), timezone_label_ar: z.string().min(1).max(160),
+  layer: z.enum(recordLayers), layer_label_ar: z.string().min(1).max(120),
+  layers_available: z.array(z.object({ id: z.enum(recordLayers),
+    label_ar: z.string().min(1).max(120) })).min(1).max(4),
+  record: z.record(z.string(), z.unknown()),
+  as_of: alertInstant,
+});
+export type CoreRecommendationRecord = z.infer<typeof recommendationRecordSchema> & {
+  record: Record<string, unknown> & {
+    asset?: string; side?: string; market?: string; leverage?: string | null;
+    status_label?: string; order_type?: string; entry?: string | null;
+    stop_loss?: string | null; targets?: z.infer<typeof recordTarget>[];
+    remaining?: string | null; result?: z.infer<typeof recordResult>;
+    margin_risk?: { label: string; value_pct: string | null } | null;
+    analyst_name?: string | null; channel_title?: string | null;
+    channel_username?: string | null; published_at?: string | null;
+    activated_at?: string | null; closed_at?: string | null; exit_price?: string | null;
+    events?: Array<{ label_ar: string; at: string | null; price: string | null;
+      share: string | null; return_pct: string | null; is_edit: boolean;
+      before_after?: Array<{ field_ar: string; before: unknown; after: unknown }> }>;
+    deleted_channel_notices?: Array<{ text: string; at: string | null }>;
+    channels?: Array<{ channel_title: string; delivery_label_ar: string;
+      sent_at: string | null; failed: boolean }>;
+    alarms?: Array<{ text: string; at: string | null }>;
+    correction_tools_ar?: string;
+    deliveries?: Array<{ operation_label_ar: string; delivery_label_ar: string;
+      attempts: number; created_at: string | null; sent_at: string | null; text: string | null }>;
+    costs_label_ar?: string;
+  };
+};
+
+export async function coreGetRecommendationRecord(ref: string, layer: RecordLayer,
+    actorTelegramId: number | null, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CoreRecommendationRecord> {
+  if (!alertPublicRef.safeParse(ref).success) throw new Error("CAPITALGUARD_RECORD_REF_INVALID");
+  const params: Record<string, string> = { layer };
+  if (actorTelegramId !== null) {
+    if (!Number.isSafeInteger(actorTelegramId) || actorTelegramId <= 0) throw new Error("CAPITALGUARD_TMA_SESSION_REQUIRED");
+    params.actor_telegram_id = String(actorTelegramId);
+  }
+  const result = recommendationRecordSchema.parse(await coreReadOnlyFetch(
+    query(`/api/webapp/record/${encodeURIComponent(ref)}`, params), { cache: "no-store" }, fetchImpl, env));
+  if (result.layer !== layer || !result.layers_available.some(item => item.id === layer))
+    throw new Error("CAPITALGUARD_CORE_RECORD_LAYER_MISMATCH");
+  return result as CoreRecommendationRecord;
+}
+
+const analystWorkspaceSchema = z.object({
+  ok: z.literal(true), schema_version: z.literal("analyst-workspace.1"),
+  timezone: z.literal("Asia/Aden"), timezone_label_ar: z.string().min(1).max(160),
+  as_of: alertInstant,
+  drafts: z.array(z.object({
+    draft_id: z.int().positive(), state_label_ar: z.string().min(1).max(300),
+    asset: z.string().max(80).nullable(), side: z.string().max(16).nullable(),
+    market: z.string().max(64).nullable(), entry: z.string().max(40).nullable(),
+    stop_loss: z.string().max(40).nullable(), targets: z.array(recordTarget).max(20),
+    created_at: alertInstant.nullable(),
+  })).max(10),
+  publications: z.array(z.object({
+    public_ref: alertPublicRef.nullable(), asset: z.string().min(1).max(80),
+    side: z.string().max(16), market: z.string().max(64), leverage: z.string().max(16).nullable(),
+    status_label: z.string().min(1).max(120), entry: z.string().max(40).nullable(),
+    stop_loss: z.string().max(40).nullable(), targets: z.array(recordTarget).max(20),
+    remaining: z.string().max(24).nullable(), published_at: alertInstant.nullable(),
+    latest_events: z.array(z.object({ label_ar: z.string().min(1).max(200),
+      at: alertInstant.nullable() })).max(5),
+    costs_label_ar: z.string().min(1).max(200),
+  })).max(50),
+});
+export type CoreAnalystWorkspace = z.infer<typeof analystWorkspaceSchema>;
+
+export async function coreGetAnalystWorkspace(telegramId: number, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CoreAnalystWorkspace> {
+  if (!Number.isSafeInteger(telegramId) || telegramId <= 0) throw new Error("CAPITALGUARD_TMA_TELEGRAM_ID_REQUIRED");
+  const result = await coreReadOnlyFetch(`/api/webapp/read-models/analyst/${telegramId}/workspace`,
+    { cache: "no-store" }, fetchImpl, env);
+  return analystWorkspaceSchema.parse(result);
 }
 
 const recordedReturnValue = z.string().max(80).regex(/^-?\d+(?:\.\d+)?$/);

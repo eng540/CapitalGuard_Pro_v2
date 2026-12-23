@@ -68,20 +68,24 @@ def test_existing_recipient_only_receipts_and_exact_own_detail(db_session, accou
     assert response.headers["cache-control"] == "private, no-store"
     first_read = json.loads(response.body)
     rows = first_read["items"]
-    assert first_read["coverage"] == {"scope": "ACCOUNT_PRIVATE_OUTBOX", "limit": 100,
-                                      "order": "CREATED_DESC_STABLE", "read_receipt_available": False}
+    # Outputs E: alerts by user meaning with a real read action.
+    assert first_read["schema_version"] == "personal-alerts.2"
+    assert first_read["coverage"] == {"scope": "ACCOUNT_PRIVATE_NOTICES", "limit": 100,
+                                      "order": "CREATED_DESC_STABLE", "read_receipt_available": True}
+    assert first_read["timezone"] == "Asia/Aden"
     assert datetime.fromisoformat(first_read["as_of"]).tzinfo == timezone.utc
     assert [(r["alert_type"], r["delivery_state"], r["delivery_state_label"]) for r in rows] == [
         ("تعذّر الوصول إلى منشور", "PENDING", "بانتظار الإرسال"),
-        ("رصد تعديل منشور", "FAILED", "فشل مسجّل"), ("تنبيه متابعة", "SENT", "إرسال مسجّل"),
+        ("رصد تعديل منشور", "FAILED", "فشل الإرسال"), ("تنبيه على توصيتك", "SENT", "وصل إلى تيليجرام"),
     ]
     assert all(r["recommendation_ref"] == "REC-FIXTURE-A" and r["detail_ref"] == "USR-FIXTURE/T-1" for r in rows)
     assert all(r["created_at"] == AT.isoformat() and r["read_at"] is None for r in rows)
     assert [r["sent_at"] for r in rows] == [None, None, SENT.isoformat()]
-    assert rows[2]["source"] == "مراجعة تاريخية لسجل التوصية"
+    # The recipient sees their own notice text; raw routing/error fields never project.
     for field in ("telegram_channel_id", "telegram_message_id", "last_error", "payload_json", "idempotency_key"):
         assert all(field not in r for r in rows)
-    assert "DO NOT PROJECT" not in response.body.decode()
+    assert "PRIVATE_ERROR" not in response.body.decode()
+    assert rows[1]["failed"] is True and rows[1]["failure_step_ar"]
     other_rows = json.loads(_read(OTHER, OTHER).body)["items"]
     assert [r["delivery_state"] for r in other_rows] == ["RETRY"]
     assert other_rows[0]["detail_ref"] is None  # Cannot follow a link to the first account even when this actor authored the source.
