@@ -111,6 +111,7 @@ class WebAppSignal(BaseModel):
     stop_loss: float
     targets_raw: str
     notes: Optional[str] = None
+    valid_until: Optional[str] = None  # analyst pending validity, ISO with timezone
     leverage: Optional[str] = None  # no silent default: Futures only, explicit integer 1..125, else none
     channel_ids: List[int] = []
     paper_only: bool | None = None  # Input claim is explicitly refused; Core decides the mode.
@@ -993,6 +994,7 @@ def _web_recommendation_from_payload(payload: WebAppSignal) -> dict:
         **({"market_entry_band": band.model_dump()} if band else {}),
         **({"market_slippage_pct": value} if (value := getattr(payload, "market_slippage_pct", None)) is not None else {}),
         **({"leverage_x": _lx} if (_lx := _web_leverage_x(payload)) is not None else {}),
+        **({"valid_until": payload.valid_until} if getattr(payload, "valid_until", None) else {}),
         "target_channel_ids": {
             int(channel_id) for channel_id in (payload.channel_ids or [])
         },

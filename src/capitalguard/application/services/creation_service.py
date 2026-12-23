@@ -505,6 +505,16 @@ class CreationService:
         if not user.is_active:
             raise RecommendationValidationError("An active analyst is required to preview recommendations.")
         order_type = OrderTypeEnum.LIMIT if explicit_order == "BREAKOUT" else OrderTypeEnum[explicit_order]
+        _valid_until = kwargs.get('valid_until')
+        if isinstance(_valid_until, str):
+            try:
+                _valid_until = datetime.fromisoformat(_valid_until)
+            except ValueError:
+                raise RecommendationValidationError('موعد صلاحية التوصية غير صالح.')
+        if _valid_until is not None and (
+                order_type == OrderTypeEnum.MARKET or not isinstance(_valid_until, datetime)
+                or _valid_until.tzinfo is None or _valid_until <= datetime.now(timezone.utc)):
+            raise RecommendationValidationError('صلاحية المعلقة موعد مستقبلي بمنطقة زمنية للمعلقة فقط.')
 
         effective_entry = entry
         live_price = None
@@ -568,6 +578,7 @@ class CreationService:
             "live_price": str(live_price) if live_price else None,
             "publication": {"state": "NOT_QUEUED", "eligible_channel_count": len(eligible_channels), "channels": eligible_channels},
             "leverage_x": kwargs.get("leverage_x"),
+            "valid_until": _valid_until.astimezone(timezone.utc).isoformat() if _valid_until else None,
             "notes": kwargs.get("notes") or "",
         }
 
@@ -710,6 +721,19 @@ class CreationService:
         else:
             status, final_entry = RecommendationStatusEnum.PENDING, entry
 
+        valid_until = kwargs.get('valid_until')
+        if isinstance(valid_until, str):
+            try:
+                valid_until = datetime.fromisoformat(valid_until)
+            except ValueError:
+                raise RecommendationValidationError('موعد صلاحية التوصية غير صالح.')
+        if valid_until is not None:
+            if status != RecommendationStatusEnum.PENDING:
+                raise RecommendationValidationError('صلاحية المعلقة تخص التوصيات المعلقة فقط.')
+            if not isinstance(valid_until, datetime) or valid_until.tzinfo is None \
+                    or valid_until <= datetime.now(timezone.utc):
+                raise RecommendationValidationError('موعد صلاحية التوصية يجب أن يكون مستقبلياً بمنطقة زمنية.')
+
         self.validate_recommendation_data(side, final_entry, sl, targets)
         await self._require_valid_stop_entry(order_type, side, asset, market, final_entry)
         
@@ -737,6 +761,7 @@ class CreationService:
             analyst_id=user.id, asset=asset, side=side, entry=final_entry, stop_loss=sl,
             targets=targets_db, order_type=order_type, status=status, market=market,
             notes=kwargs.get('notes'), leverage_x=leverage_x, exit_strategy=ExitStrategyEnum.CLOSE_AT_FINAL_TP,
+            valid_until=valid_until,
             activated_at=datetime.now(timezone.utc) if status == RecommendationStatusEnum.ACTIVE else None,
             # Paper sequence admission needs no feed announcement or outbox handoff. It becomes
             # visible to the independent sequence snapshot only on this transaction's commit;

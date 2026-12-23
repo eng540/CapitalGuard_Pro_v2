@@ -88,8 +88,8 @@ async def test_live_channel_notice_never_falls_back_or_resends(db_session, monke
         assert kwargs['reply_parameters'].message_id == 501
         assert kwargs['reply_parameters'].allow_sending_without_reply is False
         assert 'allow_sending_without_reply' not in kwargs
-        button = kwargs['reply_markup'].inline_keyboard[0][0]
-        assert button.text == 'فتح التحليل' and button.url.endswith(f'analysis_post_{create.id}')
+        # Face 2k: event replies carry no buttons at all.
+        assert 'reply_markup' not in kwargs
     else:
         send.assert_not_awaited()
     if case == 'sent':

@@ -3,6 +3,7 @@ import json
 import inspect
 import logging
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Any, Dict, Iterable, List, Optional
 
 from sqlalchemy import event, func
@@ -24,7 +25,8 @@ from capitalguard.domain.native_spot_paper import is_native_spot_paper_revision
 from capitalguard.application.services.publication_pickup_trace import PickupScan, PickupTrace, Stamp, pickup_stamp
 from capitalguard.domain.ports import NotificationReplyAnchorUnavailable, TelegramReplyOriginalNotFound
 from capitalguard.infrastructure.db.uow import session_scope
-from capitalguard.interfaces.formatting.channel_lifecycle import channel_lifecycle_notice
+from capitalguard.interfaces.formatting.channel_lifecycle import (
+    append_display_number, event_line, face_percent, face_price, face_share)
 from capitalguard.infrastructure.observability.metrics import (
     OUTBOX_ATTEMPTS_TOTAL,
     OUTBOX_DELIVERIES_TOTAL,
@@ -137,6 +139,15 @@ def _valid_post_id(value):
     return type(value) is int and value > 0
 
 
+def _decimal_or_none(value):
+    try:
+        from decimal import Decimal
+        number = Decimal(str(value))
+    except Exception:
+        return None
+    return number if number.is_finite() else None
+
+
 class PublicationOutboxService:
     """Durable Telegram publication ledger and retry processor."""
 
@@ -194,21 +205,7 @@ class PublicationOutboxService:
     ) -> None:
         """Create one stable local recommendation reference per canonical channel."""
         for channel_id in sorted({int(value) for value in channel_ids}):
-            catalog = IdentityService.ensure_channel_catalog(session, channel_id)
-            ref = session.query(RecommendationChannelRef).filter_by(
-                recommendation_id=recommendation_id,
-                channel_catalog_id=catalog.id,
-            ).one_or_none()
-            if ref is None:
-                ref = RecommendationChannelRef(
-                    recommendation_id=recommendation_id,
-                    channel_catalog_id=catalog.id,
-                    channel_sequence=IdentityService.channel_recommendation_sequence(
-                        session, catalog.id
-                    ),
-                )
-                session.add(ref)
-                session.flush()
+            IdentityService.ensure_channel_ref(session, recommendation_id, channel_id)
 
     @staticmethod
     def _original_live_post(session: Session, recommendation_id: int, channel_id: int) -> tuple[int, int] | None:
@@ -232,6 +229,17 @@ class PublicationOutboxService:
 
     @staticmethod
     def _plan_notice_text(session, recommendation_id, revision, payload, event_key):
+        if event_key == f'expired:{recommendation_id}':
+            expired = (session.query(RecommendationEvent)
+                       .filter_by(recommendation_id=recommendation_id, event_type='EXPIRED')
+                       .order_by(RecommendationEvent.id.desc()).first())
+            if expired is None:
+                return None
+            identity = session.query(Recommendation.asset, Recommendation.side).filter(
+                Recommendation.id == recommendation_id).one_or_none()
+            asset, side = identity if identity else (None, None)
+            return event_line('⌛', asset, side,
+                              'انتهت صلاحية التوصية دون دخول · لا نتيجة')
         event_id = payload.get('plan_event_id') if isinstance(payload, dict) else None
         if not _valid_post_id(event_id) or event_key != f'plan-event:{event_id}' or _ordered_spot_payload(payload):
             return None
@@ -244,30 +252,71 @@ class PublicationOutboxService:
         position = effect.get('position')
         if type(position) is not int or position < 0:
             return None
-        kind = None
+        identity = session.query(Recommendation.asset, Recommendation.side).filter(
+            Recommendation.id == recommendation_id).one_or_none()
+        asset, side = identity if identity else (None, None)
+        weighted = data.get('weighted_price_return_pct')
+        result_suffix = f' · النتيجة الكلية {face_percent(weighted)}' if weighted is not None else ''
+        # Remaining size truth on the one line: funded share for fills,
+        # 100 minus cumulative closed shares for exits.
+        if effect.get('kind') == 'FILL':
+            remaining = _decimal_or_none(data.get('funded_share'))
+        else:
+            closed = Decimal('0')
+            for ev in (session.query(RecommendationEvent)
+                       .filter(RecommendationEvent.recommendation_id == recommendation_id,
+                               RecommendationEvent.id <= row.id,
+                               RecommendationEvent.event_type.in_(('PARTIAL', 'FINAL_CLOSE')))
+                       .all()):
+                share = _decimal_or_none(((ev.event_data or {}).get('plan_effect') or {}).get('close_share'))
+                if share is not None:
+                    closed += share
+            remaining = Decimal('100') - closed
+        _denominator = 'من الحجم المخطط' if effect.get('kind') == 'FILL' else 'من الحجم المموّل'
+        remaining_suffix = (f' · الحجم المتبقي {face_share(remaining)} {_denominator}'
+                            if remaining is not None and face_share(remaining) else '')
+        _basis = data.get('result_basis') or data.get('last_exit_basis')
+        _basis_ar = {'EXITS_INCOMPLETE': 'عائد سعري لآخر خروج فقط',
+                     'LAST_EXIT_ONLY': 'عائد سعري لآخر خروج فقط',
+                     'WEIGHTED_EXITS': 'عائد سعري بأسعار الخروج بحسب حصة كل جزء مغلق'}.get(_basis)
+        basis_suffix = f' · الأساس: {_basis_ar}' if _basis_ar else ''
+        if row.event_type == 'PARTIAL':
+            _last = _decimal_or_none(data.get('last_exit_price_return_pct'))
+            _share = face_share(effect.get('close_share'))
+            if _last is not None:
+                basis_suffix += f' · عائد آخر خروج {face_percent(_last)}'
+            if _share:
+                basis_suffix += f' · حصة الجزء المغلق {_share}'
         if row.event_type in ('ACTIVATED', 'ENTRY_LEG_FILLED') and effect.get('kind') == 'FILL':
             leg = effect.get('leg')
             if type(leg) is not int or not 0 <= leg < 2:
                 return None
-            label = ('تفعّلت التوصية' if row.event_type == 'ACTIVATED' else 'تحقّق مستوى دخول إضافي')
-            label += f' · مستوى الدخول {leg + 1}'
-        elif row.event_type in ('PARTIAL', 'FINAL_CLOSE') and effect.get('kind') == 'TARGET':
+            if leg > 0 and _decimal_or_none(data.get('funded_share')) == 100:
+                return event_line('⚖️', asset, side,
+                                  f"اكتمل الدخول عند متوسط {face_price(data.get('entry_basis'))}" + remaining_suffix)
+            if row.event_type == 'ACTIVATED':
+                return event_line('▶️', asset, side,
+                                  f"تفعّلت التوصية عند {face_price(effect.get('price'))}" + remaining_suffix)
+            return event_line('🪜', asset, side,
+                              f"تفعّلت دفعة الدخول {leg + 1} عند {face_price(effect.get('price'))}" + remaining_suffix)
+        if row.event_type in ('PARTIAL', 'FINAL_CLOSE') and effect.get('kind') == 'TARGET':
             target = effect.get('target')
             if type(target) is not int or target < 1:
                 return None
-            kind = 'partial' if row.event_type == 'PARTIAL' else 'total'
-            label = f'تحقّق الهدف {target} · ' + ('إغلاق جزئي' if kind == 'partial' else 'إغلاق كامل')
-        elif row.event_type in ('PARTIAL', 'FINAL_CLOSE') and effect.get('kind') == 'STOP':
-            kind = 'partial' if row.event_type == 'PARTIAL' else 'total'
-            label = 'تحقّق الوقف · ' + ('إغلاق جزئي' if kind == 'partial' else 'إغلاق كامل')
-        else:
-            return None
-        _weighted = data.get('weighted_price_return_pct')
-        return channel_lifecycle_notice(label, price=effect.get('price'), closed_share=effect.get('close_share'),
-                                        remaining=0 if kind == 'total' else data.get('notice_remaining_pct'),
-                                        result=_weighted if _weighted is not None else data.get('last_exit_price_return_pct'),
-                                        basis=data.get('result_basis') if _weighted is not None else 'LAST_EXIT_ONLY',
-                                        kind=kind, funded=True)
+            if row.event_type == 'FINAL_CLOSE':
+                return event_line('🏆', asset, side, 'أُغلقت عند الهدف الأخير' + result_suffix + basis_suffix + remaining_suffix)
+            return event_line('✅', asset, side,
+                              f"تحقّق الهدف {target} عند {face_price(effect.get('price'))}" + basis_suffix + remaining_suffix)
+        if row.event_type in ('PARTIAL', 'FINAL_CLOSE') and effect.get('kind') == 'STOP':
+            prior_partial = session.query(RecommendationEvent.id).filter(
+                RecommendationEvent.recommendation_id == recommendation_id,
+                RecommendationEvent.event_type == 'PARTIAL',
+                RecommendationEvent.id < row.id).first() is not None
+            phrase = ('أُغلق المتبقي عند الوقف' if prior_partial
+                      else 'أُغلقت عند الوقف' if row.event_type == 'FINAL_CLOSE'
+                      else 'أُغلق جزء عند الوقف')
+            return event_line('🛑', asset, side, phrase + result_suffix + basis_suffix + remaining_suffix)
+        return None
 
     def enqueue_operation(
         self,
@@ -445,6 +494,14 @@ class PublicationOutboxService:
                         if delivery.idempotency_key.startswith(prefix):
                             plan_text = self._plan_notice_text(session, delivery.recommendation_id, cohort[0],
                                 delivery.payload_json, 'plan-event:' + delivery.idempotency_key[len(prefix):])
+                        else:
+                            expired_prefix = self._key(delivery.recommendation_id,
+                                                       delivery.telegram_channel_id,
+                                                       _LIVE_NOTICE_KEY, 'expired:')
+                            if delivery.idempotency_key == expired_prefix + str(delivery.recommendation_id):
+                                plan_text = self._plan_notice_text(
+                                    session, delivery.recommendation_id, cohort[0],
+                                    delivery.payload_json, f'expired:{delivery.recommendation_id}')
                         if plan_text:
                             earlier = session.query(PublicationDelivery.id).filter(
                                 PublicationDelivery.recommendation_id == delivery.recommendation_id,
@@ -585,7 +642,6 @@ class PublicationOutboxService:
             )
 
         reply_message_id = None
-        analysis_markup = None
         send_started_at = telegram_confirmed_at = None
         acknowledgements = []
         ack_context = telegram_ack.set(acknowledgements if operation in {"CREATE", "UPDATE"} else None)
@@ -610,17 +666,42 @@ class PublicationOutboxService:
                                                                                or pinned != target_message_id):
                     raise OrderedSpotDestinationChanged()
                 is_plan = getattr(recommendation_entity, 'native_order_kind', None) == 'PLAN'
-                if operation in _CHANNEL_NOTICE_OPERATIONS and getattr(self.notifier, 'supports_channel_notice_markup', False) is True:
-                    # Reuse the existing private analysis link, pinned to the actual CREATE receipt.
-                    # Ordered notices have their own anchor; require the same exact binding for the button.
-                    anchor = source if live_notice else self._original_live_post(session, recommendation_id, channel_id)
-                    username = getattr(self.notifier, 'bot_username', None)
-                    if anchor is not None and anchor[1] == target_message_id and username:
-                        from capitalguard.interfaces.telegram.keyboards import public_channel_keyboard
-                        analysis_markup = public_channel_keyboard(
-                            recommendation_id, username, analysis_only=True,
-                            **({'plan_delivery_id': anchor[0]} if is_plan else {'scalar_delivery_id': anchor[0]}),
-                        )
+                # Face 2k identity for this channel: number assigned atomically
+                # at first publication, stable across UPDATE/REPLY; event
+                # replies carry no buttons.
+                face_identity = {}
+                card_snapshot = None
+                if operation in (PublicationDeliveryOperation.CREATE.value,
+                                 PublicationDeliveryOperation.UPDATE.value,
+                                 PublicationDeliveryOperation.REPLY.value,
+                                 PublicationDeliveryOperation.CLOSE.value):
+                    face_identity = IdentityService.channel_face_identity(
+                        session, recommendation_id, channel_id,
+                        message_id=target_message_id, ensure=True)
+                    if operation in (PublicationDeliveryOperation.CREATE.value,
+                                     PublicationDeliveryOperation.UPDATE.value):
+                        # Dated edit-time price snapshot for the record depth;
+                        # the face itself carries no current price, and the
+                        # record button never reads a fresh quote at open.
+                        read_quote = getattr(self.notifier, 'observed_trade_card_quote', None)
+                        try:
+                            quote = read_quote(recommendation_entity) if callable(read_quote) else None
+                        except Exception:
+                            quote = None
+                        if quote is not None and not (
+                                isinstance(getattr(quote, 'observed_at', None), datetime)
+                                and all(isinstance(getattr(quote, attr, None), str)
+                                        for attr in ('symbol', 'market', 'source'))
+                                and _decimal_or_none(getattr(quote, 'price', None)) is not None):
+                            quote = None
+                        if quote is not None:
+                            # Held in memory only: persisted with the SENT
+                            # confirmation below, never for a failed edit.
+                            card_snapshot = {
+                                'price': str(quote.price), 'symbol': quote.symbol,
+                                'market': quote.market, 'source': quote.source,
+                                'observed_at': quote.observed_at.isoformat()}
+                    session.commit()
                 plan_delivery_id = delivery_id if is_plan and operation == PublicationDeliveryOperation.CREATE.value else None
                 scalar_delivery_id = None
                 if is_plan and operation == PublicationDeliveryOperation.UPDATE.value:
@@ -635,12 +716,25 @@ class PublicationOutboxService:
 
                     bound = resolve_scalar_source(session, rec_id=recommendation_id, channel_id=channel_id, message_id=target_message_id)
                     scalar_delivery_id = bound.delivery_id if bound else None
-            # An unbound scalar UPDATE passes no delivery id: the notifier still
-            # renders the same Arabic channel decision template, with Arabic
-            # buttons and no analysis link.  Binding changes buttons only.
+            # An unbound scalar UPDATE passes no delivery id: binding changes
+            # the record button only, never the face or its identity.
             source_options = {'plan_delivery_id': plan_delivery_id} if is_plan else (
                 {'scalar_delivery_id': scalar_delivery_id} if scalar_delivery_id is not None else {}
             )
+            if operation in (PublicationDeliveryOperation.CREATE.value,
+                             PublicationDeliveryOperation.UPDATE.value):
+                source_options = {**source_options, **face_identity}
+                # Notifier doubles/older adapters may not accept face
+                # identity kwargs; pass only what the callable declares.
+                _fn = (self.notifier.post_to_channel
+                       if operation == PublicationDeliveryOperation.CREATE.value
+                       else self.notifier.edit_recommendation_card_by_ids)
+                try:
+                    _params = inspect.signature(_fn).parameters
+                    if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _params.values()):
+                        source_options = {k: v for k, v in source_options.items() if k in _params}
+                except (TypeError, ValueError) as exc:
+                    logger.warning("notifier signature unreadable, passing face options: %s", type(exc).__name__)
 
             if operation == PublicationDeliveryOperation.CREATE.value:
                 from capitalguard.interfaces.telegram.keyboards import public_channel_keyboard
@@ -704,11 +798,10 @@ class PublicationOutboxService:
                 text = plan_text or str(payload.get("text") or "")
                 if not text:
                     raise RuntimeError("Outbox reply payload is empty")
+                text = append_display_number(text, face_identity.get('display_number'))
                 fn = self.notifier.post_notification_reply
                 args = (channel_id, target_message_id, text)
                 reply_options = {'require_reply': True} if single_send else {}
-                if analysis_markup is not None:
-                    reply_options['reply_markup'] = analysis_markup
                 send_started_at = datetime.now(timezone.utc)
                 if inspect.iscoroutinefunction(fn):
                     confirmed = await fn(*args, **reply_options)
@@ -749,6 +842,9 @@ class PublicationOutboxService:
                                 ))
                         delivery.status = PublicationDeliveryStatus.SENT.value
                         delivery.telegram_message_id = target_message_id
+                        if card_snapshot is not None and operation in {"CREATE", "UPDATE"}:
+                            delivery.payload_json = {**(delivery.payload_json or {}),
+                                                     'card_snapshot': card_snapshot}
                         delivery.sent_at = datetime.now(timezone.utc)
                         if reply_message_id is not None:
                             update_payload = {**(delivery.payload_json or {}), 'telegram_reply_message_id': reply_message_id}
@@ -761,6 +857,16 @@ class PublicationOutboxService:
                             delivery.payload_json = update_payload
                         if operation in {"CREATE", "UPDATE"}:
                             settle_system_post(session, self, delivery, acknowledgements=acknowledgements, message_id=target_message_id)
+                        if (operation == PublicationDeliveryOperation.CREATE.value
+                                and face_identity.get('channel_name')
+                                and not face_identity.get('channel_url')):
+                            # Private channel: the post link exists only now
+                            # that the post id is known; one UPDATE puts the
+                            # channel name link on the face.
+                            self.enqueue_operation(
+                                session, recommendation_id, [channel_id],
+                                PublicationDeliveryOperation.UPDATE.value,
+                                f'channel-link:{delivery_id}')
                         delivery.last_error = None
                         session.commit()
                     recorded = True

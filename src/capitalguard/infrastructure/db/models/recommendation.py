@@ -97,6 +97,9 @@ class Recommendation(Base):
     # Set only on an explicitly accepted structured recommendation. Legacy rows remain NULL.
     entry_plan_terms = deferred(Column(JSON_TYPE, nullable=True))
     closed_at = Column(DateTime(timezone=True), nullable=True)
+    # Analyst-set pending validity (owner decision 2026-12-23): NULL = valid
+    # until the analyst cancels; a set value expires the pending rec then.
+    valid_until = Column(DateTime(timezone=True), nullable=True)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 
     analyst = relationship("User", back_populates="created_recommendations")

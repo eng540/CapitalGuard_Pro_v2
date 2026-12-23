@@ -170,8 +170,8 @@ def test_cancel_removes_source_trigger_and_queues_arabic_channel_reply(registry)
     assert reply.payload_json["lifecycle_reply_to"] == post_id
     assert reply.payload_json["lifecycle_reply_create_id"] == create.id
     text = reply.payload_json["text"]
-    assert "أُلغيت التوصية قبل التفعيل؛ لم يُسجّل دخول أو خروج" in text
-    assert "الحجم المتبقي: لا مركز مفتوح" in text
+    assert "أُلغيت قبل التفعيل · لا دخول ولا نتيجة" in text and "#BTCUSDT" in text
+    assert "لا دخول ولا نتيجة" in text and "\n" not in text
     assert "60000" not in text and "%" not in text and "النتيجة الكلية" not in text
     life.notifier.send_private_text.assert_not_called()
 

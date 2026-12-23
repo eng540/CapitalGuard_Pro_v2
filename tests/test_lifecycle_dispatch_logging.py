@@ -140,7 +140,7 @@ async def test_channel_reply_failure_logs_durable_safe_state(registry, db_engine
             assert all(conn is not independent_dbapi for conn in worker_connections)
             saved = inspector.get(PublicationDelivery, did)
             assert (saved.status, saved.last_error, saved.attempts, saved.sent_at) == expected_terminal
-    notifier.post_notification_reply.assert_awaited_once_with(-1001, 501, 'hi', require_reply=True)
+    notifier.post_notification_reply.assert_awaited_once_with(-1001, 501, 'hi · #1', require_reply=True)
 
 
 def test_missing_outbox_logs_and_never_bypasses_durable_claim(caplog):

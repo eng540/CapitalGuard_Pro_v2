@@ -84,7 +84,7 @@ STATUS_WRITES = {
     "application/services/publication_outbox_service.py": 4,
     "application/services/channel_audit_service.py": 3,  # PARTIAL resume job state machine (SCHEDULED/DONE/EXHAUSTED); no trade or recommendation status write.
     REPLAY: 12,   # 86489571: the ENTRY_EXPIRED termination branch (one COMPLETED write) removed with automatic expiry
-    LIFE: 19,  # one new administrative non-market terminal stage in the lifecycle owner
+    LIFE: 21,  # +2 analyst-validity expiry transitions in the lifecycle owner (locked sweep + activation guard)
     #           +2, settle_retro_user_trade (ruling 85437728: a rejected retry settles the row CLOSED at the end price with realized
     #           partials, or CANCELS it outright when nothing was written; both by the one writer under explicit keyed events)
 }

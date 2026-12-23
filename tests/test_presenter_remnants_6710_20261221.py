@@ -186,9 +186,9 @@ def test_unlinked_closed_channel_card_shows_recorded_reason_exit_return():
     from capitalguard.interfaces.telegram import ui_texts as ui
     text = ui.build_channel_decision_text(
         _closed_channel_rec(), include_recorded_close=True)
-    assert "سبب الإغلاق: أُغلق المتبقي بالوقف" in text
-    assert "آخر سعر خروج مسجّل Last Exit: <code>95.000</code>" in text
-    assert "عائد سعري Return" in text and "-5.00%" in text and "الأساس:" not in text
+    # Face 2k: reason in the state line, result on the face; exit/basis depth.
+    assert "🏁 Closed" in text and "│ 🏁 <b>Result: -5.00%</b>" in text
+    assert "Last Exit" not in text and "الأساس:" not in text
     # Same presenter lines in the analysis depth (unified, not copied).
     analysis = ui.build_channel_analysis_text(_closed_channel_rec())
     assert "الأساس:" in analysis  # basis lives in the analysis depth only
@@ -198,14 +198,15 @@ def test_closed_channel_card_invents_nothing_when_unrecorded_or_administrative()
     from capitalguard.interfaces.telegram import ui_texts as ui
     bare = ui.build_channel_decision_text(
         _closed_channel_rec(events=[], exit_price=None), include_recorded_close=True)
-    assert "سبب الإغلاق" not in bare and "Last Exit" not in bare
-    assert "Return" not in bare and "%</code> · الأساس" not in bare
+    assert "❔ Closed · Result Unproven" in bare
+    assert "Result: Unproven · Exits incomplete" in bare
+    assert "Last Exit" not in bare and "%" not in bare.split("Result:")[1]
     admin = ui.build_channel_decision_text(_closed_channel_rec(events=[
         NS(event_type="ADMINISTRATIVE_CLOSE", event_data={}, event_timestamp=None)]),
         include_recorded_close=True)
-    assert "إغلاق إداري دون نتيجة سوق" in admin
-    assert "سبب الإغلاق" not in admin and "Last Exit" not in admin
-    assert "Return" not in admin
+    assert "🗂️ Closed administratively" in admin
+    assert "No market result recorded" in admin
+    assert "Last Exit" not in admin and "Result:" not in admin
     # Analysis depth still declares the unavailable pieces explicitly.
     analysis = ui.build_channel_analysis_text(
         _closed_channel_rec(events=[], exit_price=None))
@@ -220,15 +221,15 @@ def test_closed_channel_card_invents_nothing_when_unrecorded_or_administrative()
     assert "سبب الإغلاق: لا يتوفر سبب إغلاق موثّق في هذا السجل." in analysis
     assert "آخر سعر خروج مسجّل Last Exit" in analysis
     card = ui.build_channel_decision_text(no_reason, include_recorded_close=True)
-    assert "سبب الإغلاق" not in card
+    assert "🏁 Closed\n" in card and "│ 🏁 <b>Result: -5.00%</b>" in card
 
 
 def test_linked_closed_channel_card_stays_concise_close_behind_analysis():
     from capitalguard.interfaces.telegram import ui_texts as ui
-    # Default (analysis link bound): no recorded close details on the card;
-    # they remain in the analysis depth only.
+    # Face 2k: result on the face linked or not; exit/basis stay in depth.
     linked = ui.build_channel_decision_text(_closed_channel_rec())
-    for detail in ("سبب الإغلاق", "Last Exit", "عائد سعري Return"):
+    assert "│ 🏁 <b>Result: -5.00%</b>" in linked
+    for detail in ("سبب الإغلاق", "Last Exit", "الأساس:"):
         assert detail not in linked
     analysis = ui.build_channel_analysis_text(_closed_channel_rec())
     assert "سبب الإغلاق: أُغلق المتبقي بالوقف" in analysis
@@ -248,18 +249,17 @@ def test_notifier_close_details_only_when_no_analysis_link_bound():
     assert asyncio.run(notifier.edit_recommendation_card_by_ids(
         -100, 18, rec, scalar_delivery_id=18))
     linked = notifier._edit_text.await_args.args[2]
-    assert "سبب الإغلاق" not in linked and "Last Exit" not in linked
-    # Edit path, unlinked legacy post: recorded close details shown.
+    assert "│ 🏁 <b>Result: -5.00%</b>" in linked and "Last Exit" not in linked
+    # Edit path, unlinked legacy post: same face, result included.
     assert asyncio.run(notifier.edit_recommendation_card_by_ids(
         -100, 18, rec, scalar_delivery_id=None))
     unlinked = notifier._edit_text.await_args.args[2]
-    assert "سبب الإغلاق: أُغلق المتبقي بالوقف" in unlinked
-    assert "آخر سعر خروج مسجّل Last Exit" in unlinked
-    # Publish path with a bound analysis keyboard: concise card.
+    assert "│ 🏁 <b>Result: -5.00%</b>" in unlinked and "Last Exit" not in unlinked
+    # Publish path with a bound record keyboard: same face.
     keyboard = public_channel_keyboard(rec.id, "FixtureBot", scalar_delivery_id=18)
     asyncio.run(notifier.post_to_channel(-100, rec, keyboard))
     published = notifier._send_text.await_args.args[1]
-    assert "سبب الإغلاق" not in published and "Last Exit" not in published
+    assert "│ 🏁 <b>Result: -5.00%</b>" in published and "Last Exit" not in published
     # Refresh path computes the same condition from its keyboard.
     handlers = Path(
         "src/capitalguard/interfaces/telegram/management_handlers.py").read_text(

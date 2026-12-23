@@ -103,18 +103,23 @@ def test_record_identity_shows_qualified_refs_only():
 
 
 def test_channel_decision_card_unlinked_is_complete_arabic():
+    # Face 2k: English dictionary face, Arabic capture tag, no internal
+    # reference and no manufactured number when none was assigned.
     text = ui.build_channel_decision_text(_rec(display_ref="REC-7", public_ref=None))
-    assert "BTCUSDT" in text and "شراء" in text and "العقود الآجلة" in text
-    assert "توصية مفعّلة" in text and "المرجع غير متاح" in text
-    assert "سعر الدخول" in text and "وقف الخسارة" in text
-    assert "الهدف 1" in text and "الهدف 2" in text and "الحصة" in text
-    assert all(leak not in text for leak in ENGLISH_LEAKS)
-    assert "REC-7" not in text and "#7" not in text
+    assert text.startswith("🛡️ #توصية · #BTCUSDT · 📈 LONG")
+    assert "⚡ Futures" in text and "🟢 Active" in text
+    assert "│ 🎯 Entry:" in text and "│ 🛑 <b>SL:" in text
+    assert "TP1:" in text and "TP2:" in text and "Close" in text
+    assert "REC-7" not in text and "#7" not in text and "المرجع" not in text
 
 
 def test_channel_decision_card_shows_qualified_identity():
-    text = ui.build_channel_decision_text(_rec(display_ref="AN-000001/R-000013"))
-    assert "المرجع: <code>AN-000001/R-000013</code>" in text
+    # The scoped analyst reference lives in the record/depth, never on the
+    # channel face; the face identity is the per-channel display number.
+    text = ui.build_channel_decision_text(_rec(display_ref="AN-000001/R-000013"),
+                                          display_number=1234)
+    assert text.startswith("🛡️ #توصية #1234 · #BTCUSDT")
+    assert "AN-000001" not in text
 
 
 def test_general_card_timeline_and_source_are_arabic():
@@ -138,12 +143,12 @@ def test_general_card_timeline_and_source_are_arabic():
 def test_public_channel_keyboard_unlinked_arabic_buttons_same_transport():
     kb = public_channel_keyboard(7, "FixtureBot")
     buttons = [b for row in kb.inline_keyboard for b in row]
-    assert [b.text for b in buttons] == ["متابعة التوصية", "تحديث البطاقة"]
+    assert [b.text for b in buttons] == ["👁️ متابعة التوصية", "🛡️ سجل التوصية"]
     assert buttons[0].url.endswith("start=track_7")
-    assert buttons[1].callback_data == "rec:refresh:7"
+    assert all(b.callback_data is None for b in buttons)  # no refresh button
     linked = public_channel_keyboard(7, "FixtureBot", scalar_delivery_id=88)
     linked_buttons = [b for row in linked.inline_keyboard for b in row]
-    assert [b.text for b in linked_buttons] == ["متابعة التوصية", "تحديث البطاقة", "فتح التحليل"]
+    assert [b.text for b in linked_buttons] == ["👁️ متابعة التوصية", "🛡️ سجل التوصية"]
 
 
 class _Price:
@@ -246,16 +251,15 @@ async def test_notifier_unlinked_channel_post_and_edit_use_arabic_decision():
     notifier._send_text = AsyncMock(return_value=(-100, 18))
     notifier._edit_text = AsyncMock(return_value=True)
     rec = _rec(display_ref="REC-7")
-    await notifier.post_to_channel(-100, rec)
+    await notifier.post_to_channel(-100, rec, display_number=5, channel_name='Lab')
     text, kb = notifier._send_text.await_args.args[1], notifier._send_text.await_args.args[2]
-    assert "المرجع غير متاح" in text and "توصية مفعّلة" in text
-    assert all(leak not in text for leak in ENGLISH_LEAKS)
-    assert [b.text for row in kb.inline_keyboard for b in row] == ["متابعة التوصية", "تحديث البطاقة"]
-    assert await notifier.edit_recommendation_card_by_ids(-100, 18, rec, scalar_delivery_id=None)
+    assert text.startswith("🛡️ #توصية #") and "🟢 Active" in text
+    assert "REC-7" not in text and "السعر المرصود" not in text
+    assert [b.text for row in kb.inline_keyboard for b in row] == ["👁️ متابعة التوصية", "🛡️ سجل التوصية"]
+    assert await notifier.edit_recommendation_card_by_ids(-100, 18, rec, scalar_delivery_id=None, display_number=5, channel_name='Lab')
     text, kb = notifier._edit_text.await_args.args[2], notifier._edit_text.await_args.args[3]
-    assert "المرجع غير متاح" in text and "السعر المرصود: ⚪ غير متاح" in text
-    assert all(leak not in text for leak in ENGLISH_LEAKS)
-    assert [b.text for row in kb.inline_keyboard for b in row] == ["متابعة التوصية", "تحديث البطاقة"]
+    assert text.startswith("🛡️ #توصية #") and "السعر المرصود" not in text
+    assert [b.text for row in kb.inline_keyboard for b in row] == ["👁️ متابعة التوصية", "🛡️ سجل التوصية"]
 
 
 def test_management_list_headers_arabic_and_unknown_not_echoed():

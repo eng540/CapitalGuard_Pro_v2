@@ -200,7 +200,7 @@ async def test_outbox_reply_and_close_delivery_use_payload(db_session, monkeypat
     result = await service._deliver_one(delivery.id, repo._to_entity(recommendation))
 
     assert result["bucket"] == "success"
-    notifier.post_notification_reply.assert_awaited_once_with(-1001, 501, f"{operation} update", require_reply=True)
+    notifier.post_notification_reply.assert_awaited_once_with(-1001, 501, f"{operation} update · #1", require_reply=True)
     saved = db_session.query(PublicationDelivery).filter_by(id=delivery.id).one()
     assert saved.status == PublicationDeliveryStatus.SENT.value
     assert saved.telegram_message_id == 501  # original, for existing consumers
@@ -270,10 +270,10 @@ async def test_plan_outbox_reuses_exact_sent_create_identity_for_update(db_sessi
     assert resolve_plan_source(db_session, create.id) is None
     assert (await outbox._deliver_one(create.id, repo._to_entity(rec)))['bucket'] == 'success'
     notifier.post_to_channel.assert_awaited_once()
-    assert notifier.post_to_channel.await_args.kwargs == {'plan_delivery_id': create.id}
+    assert notifier.post_to_channel.await_args.kwargs == {'plan_delivery_id': create.id, 'display_number': 1, 'channel_name': None, 'channel_url': None}
     assert resolve_plan_source(db_session, create.id).message_id == 501
     edit, = outbox.enqueue_operation(db_session, rec.id, [-1001], 'UPDATE', 'verified-event')
     assert (await outbox._deliver_one(edit.id, repo._to_entity(rec)))['bucket'] == 'success'
-    assert notifier.edit_recommendation_card_by_ids.await_args.kwargs == {'plan_delivery_id': create.id}
+    assert notifier.edit_recommendation_card_by_ids.await_args.kwargs == {'plan_delivery_id': create.id, 'display_number': 1, 'channel_name': None, 'channel_url': 'https://t.me/c/1/501'}
     assert edit.id != create.id
     assert (await outbox._deliver_one(edit.id, repo._to_entity(rec)))['bucket'] == 'skipped'

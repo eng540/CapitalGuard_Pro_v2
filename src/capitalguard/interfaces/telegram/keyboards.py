@@ -728,44 +728,52 @@ def build_channel_picker_keyboard(review_token: str, channels: Iterable[Any], se
         logger.error("Error building channel picker: error_type=%s", type(e).__name__)
         return InlineKeyboardMarkup([[InlineKeyboardButton("❌ خطأ — العودة للمراجعة Back to Review", callback_data=CallbackBuilder.create(CallbackNamespace.PUBLICATION, CallbackAction.BACK, review_token[:12]))]])
 
-CHANNEL_ANALYSIS_LABEL = "فتح التحليل"
+CHANNEL_RECORD_LABEL = "🛡️ سجل التوصية"
+# Back-compat name: the record button reuses the existing analysis destination.
+CHANNEL_ANALYSIS_LABEL = CHANNEL_RECORD_LABEL
 
 
-def has_channel_analysis(keyboard: InlineKeyboardMarkup | None) -> bool:
-    return any(button.text == CHANNEL_ANALYSIS_LABEL and bool(button.url)
+def has_channel_record(keyboard: InlineKeyboardMarkup | None) -> bool:
+    # Bound record link only; the owner-only analysis_rec_ button on an
+    # unlinked legacy card is not a channel binding.
+    return any(button.text == CHANNEL_RECORD_LABEL and bool(button.url)
+               and 'analysis_rec_' not in button.url
                for row in getattr(keyboard, 'inline_keyboard', ()) for button in row)
 
 
-def public_channel_keyboard(rec_id: int, bot_username: Optional[str], *, plan_delivery_id: int | None = None, scalar_delivery_id: int | None = None, analysis_only: bool = False) -> Optional[InlineKeyboardMarkup]:
+has_channel_analysis = has_channel_record
+
+
+def public_channel_keyboard(rec_id: int, bot_username: Optional[str], *, plan_delivery_id: int | None = None, scalar_delivery_id: int | None = None, analysis_only: bool = False, channel_id: int | None = None, message_id: int | None = None) -> Optional[InlineKeyboardMarkup]:
+    """2ك channel card buttons: follow + record only. No refresh button.
+
+    ``analysis_only`` is retained for older callers; event replies carry no
+    buttons at all and a closed card keeps both buttons, so it no longer
+    changes the keyboard.
     """
-    Creates the keyboard for public channel posts.
-    ✅ FIX: Added 'Refresh' button alongside 'Track Signal'.
-    """
-    buttons = []
-    
-    # 1. Track Signal (Deep Link)
-    if bot_username:
-        if plan_delivery_id is not None:
-            token = f"track_plan_{plan_delivery_id}"
-        elif scalar_delivery_id is not None:
-            token = f"track_post_{scalar_delivery_id}"
-        else:
-            token = f"track_{rec_id}"
-        track_url = f"https://t.me/{bot_username}?start={token}"
-        buttons.append(InlineKeyboardButton("متابعة التوصية", url=track_url))
-    
-    # 2. Refresh Button (Callback) - ✅ THE ONLY ADDITION
-    refresh_cb = CallbackBuilder.create(CallbackNamespace.RECOMMENDATION, "refresh", rec_id)
-    buttons.append(InlineKeyboardButton("تحديث البطاقة", callback_data=refresh_cb))
-    
-    rows = [] if analysis_only else [buttons]
+    if not bot_username:
+        return None
+    if plan_delivery_id is not None:
+        token = f"track_plan_{plan_delivery_id}"
+    elif scalar_delivery_id is not None:
+        token = f"track_post_{scalar_delivery_id}"
+    else:
+        token = f"track_{rec_id}"
+    buttons = [InlineKeyboardButton(
+        "👁️ متابعة التوصية", url=f"https://t.me/{bot_username}?start={token}")]
     delivery = plan_delivery_id if plan_delivery_id is not None else scalar_delivery_id
     family = 'plan' if plan_delivery_id is not None else 'post'
-    if bot_username and type(delivery) is int and 0 < delivery < 10**18:
-        rows.append([InlineKeyboardButton(
-            CHANNEL_ANALYSIS_LABEL, url=f"https://t.me/{bot_username}?start=analysis_{family}_{delivery}",
-        )])
-    return InlineKeyboardMarkup(rows) if rows else None
+    if type(delivery) is int and 0 < delivery < 10**18:
+        record_url = f"https://t.me/{bot_username}?start=analysis_{family}_{delivery}"
+    else:
+        # Unlinked legacy card: record token carries this card's channel
+        # (and post when known); Core authorizes owner or channel member.
+        suffix = f"_c{abs(channel_id)}" if type(channel_id) is int and channel_id < 0 else ""
+        if suffix and type(message_id) is int and message_id > 0:
+            suffix += f"_{message_id}"
+        record_url = f"https://t.me/{bot_username}?start=analysis_rec_{rec_id}{suffix}"
+    buttons.append(InlineKeyboardButton(CHANNEL_RECORD_LABEL, url=record_url))
+    return InlineKeyboardMarkup([buttons])
 
 
 def build_subscription_keyboard(channel_link: Optional[str]) -> Optional[InlineKeyboardMarkup]:

@@ -42,8 +42,12 @@ def test_stage_b_adds_nullable_fields_without_reinterpreting_existing_records(cf
     from capitalguard.infrastructure.db.models import Recommendation
 
     with Session(eng) as session:
-        stmt = select(Recommendation).order_by(Recommendation.id)
-        assert all(field not in str(stmt) for field in FIELDS)
+        from sqlalchemy.orm import defer
+        # Historical schema: valid_until arrives in a later migration, so
+        # the current model must not select it here.
+        stmt = (select(Recommendation).options(defer(Recommendation.valid_until))
+                .order_by(Recommendation.id))
+        assert all(field not in str(stmt) for field in FIELDS | {'valid_until'})
         legacy = session.scalars(stmt).all()
         assert len(legacy) == 2 and all(FIELDS <= inspect(row).unloaded for row in legacy)
         assert all(getattr(row, field) is None for row in legacy for field in FIELDS)

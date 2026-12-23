@@ -23,7 +23,6 @@ from capitalguard.infrastructure.market.market_venue import SPOT, canonical_mark
 log = logging.getLogger(__name__)
 
 class TelegramNotifier:
-    supports_channel_notice_markup = True
     def __init__(self, bot_token: str = None):
         self.bot_token = bot_token or settings.TELEGRAM_BOT_TOKEN
         if not self.bot_token:
@@ -157,35 +156,68 @@ class TelegramNotifier:
                         quote = native_read(symbol)
         return quote
 
+    def _channel_face_identity(self, channel_id, rec, message_id=None, *, ensure=False):
+        """Per-channel display number + channel name/link from the record.
+
+        Direct post/edit paths that bypass the outbox resolve the same
+        identity here; a lookup failure renders without it rather than
+        manufacturing a number or a link.
+        """
+        try:
+            from capitalguard.application.services.identity_service import IdentityService
+            from capitalguard.infrastructure.db.uow import session_scope
+
+            with session_scope() as session:
+                identity = IdentityService.channel_face_identity(
+                    session, rec.id, int(channel_id), message_id=message_id, ensure=ensure)
+                if ensure:
+                    session.commit()
+                return identity
+        except Exception as exc:
+            log.warning("Channel face identity unavailable (%s)", type(exc).__name__)
+            return {}
+
     async def render_trade_card(self, rec, username, *, is_initial_publish=False, raise_on_error=False,
                                 channel_refresh=False, channel_decision=False,
-                                include_recorded_close=False):
-        quote = self.observed_trade_card_quote(rec, channel_refresh=channel_refresh)
+                                include_recorded_close=False, display_number=None,
+                                channel_name=None, channel_url=None):
+        quote = None if channel_decision else self.observed_trade_card_quote(
+            rec, channel_refresh=channel_refresh)
         return await build_trade_card_text(rec, username, is_initial_publish, raise_on_error,
                                            observed_quote=quote, channel_decision=channel_decision,
-                                           include_recorded_close=include_recorded_close)
+                                           include_recorded_close=include_recorded_close,
+                                           display_number=display_number,
+                                           channel_name=channel_name, channel_url=channel_url)
 
-    async def post_to_channel(self, channel_id: Union[int, str], rec: Recommendation, 
-                            keyboard: Optional[InlineKeyboardMarkup] = None, *, plan_delivery_id: int | None = None) -> Optional[Tuple[int, int]]:
+    async def post_to_channel(self, channel_id: Union[int, str], rec: Recommendation,
+                            keyboard: Optional[InlineKeyboardMarkup] = None, *, plan_delivery_id: int | None = None,
+                            display_number: int | None = None, channel_name: str | None = None,
+                            channel_url: str | None = None) -> Optional[Tuple[int, int]]:
         if carries_plan(rec):
             if type(plan_delivery_id) is not int or plan_delivery_id <= 0:
                 return None
             keyboard = public_channel_keyboard(rec.id, self.bot_username, plan_delivery_id=plan_delivery_id)
         if keyboard is None:
-            keyboard = public_channel_keyboard(rec.id, self.bot_username)
-        # A channel post always uses the Arabic decision template; the bound
-        # analysis link never changes the language or the identity shown.
-        # Recorded close details enter the card only when no analysis link
-        # is bound — a linked card stays concise, depth behind the link.
+            keyboard = public_channel_keyboard(rec.id, self.bot_username,
+                                               channel_id=channel_id if type(channel_id) is int else None)
+        # Face 2k: the per-channel number is assigned at first publication
+        # and the channel name is a link; result/reason live on the face.
+        if display_number is None and channel_name is None:
+            identity = self._channel_face_identity(channel_id, rec, ensure=True)
+            display_number = identity.get('display_number')
+            channel_name = identity.get('channel_name')
+            channel_url = channel_url or identity.get('channel_url')
         text = await self.render_trade_card(rec, self.bot_username, is_initial_publish=True, raise_on_error=True,
-                                            channel_decision=True,
-                                            include_recorded_close=not has_channel_analysis(keyboard))
+                                            channel_decision=True, display_number=display_number,
+                                            channel_name=channel_name, channel_url=channel_url)
         return await self._send_text(channel_id, text, keyboard)
 
-    async def edit_recommendation_card_by_ids(self, channel_id: Union[int, str], 
-                                            message_id: int, 
-                                            rec: Recommendation, 
-                                            bot_username: str = None, *, plan_delivery_id: int | None = None, scalar_delivery_id: int | None = None) -> bool:
+    async def edit_recommendation_card_by_ids(self, channel_id: Union[int, str],
+                                            message_id: int,
+                                            rec: Recommendation,
+                                            bot_username: str = None, *, plan_delivery_id: int | None = None, scalar_delivery_id: int | None = None,
+                                            display_number: int | None = None, channel_name: str | None = None,
+                                            channel_url: str | None = None) -> bool:
         is_plan = carries_plan(rec)
         if is_plan and (type(plan_delivery_id) is not int or plan_delivery_id <= 0):
             return False
@@ -193,14 +225,16 @@ class TelegramNotifier:
         
         keyboard = public_channel_keyboard(rec.id, uname, plan_delivery_id=plan_delivery_id if is_plan else None,
                                            scalar_delivery_id=scalar_delivery_id if not is_plan else None,
-                                           analysis_only=rec.status == RecommendationStatus.CLOSED)
-        # Same rule on update: an unbound legacy post keeps the Arabic
-        # decision template instead of falling back to the general card, and
-        # only that unbound card carries the recorded close details; a
-        # linked card stays concise with the depth behind «فتح التحليل».
+                                           channel_id=channel_id if type(channel_id) is int else None,
+                                           message_id=message_id)
+        if display_number is None and channel_name is None:
+            identity = self._channel_face_identity(channel_id, rec, message_id, ensure=True)
+            display_number = identity.get('display_number')
+            channel_name = identity.get('channel_name')
+            channel_url = channel_url or identity.get('channel_url')
         text = await self.render_trade_card(rec, uname, is_initial_publish=False, raise_on_error=True,
-                                            channel_decision=True,
-                                            include_recorded_close=not has_channel_analysis(keyboard))
+                                            channel_decision=True, display_number=display_number,
+                                            channel_name=channel_name, channel_url=channel_url)
         return await self._edit_text(channel_id, message_id, text, keyboard)
 
     async def post_notification_reply(self, chat_id: int, message_id: int, text: str, *, require_reply: bool = False,

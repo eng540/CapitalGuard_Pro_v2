@@ -128,6 +128,9 @@ def recommendation_content_hash(recommendation: dict, reviewed_market_entry: str
     }
     if canonical['order_type'] == 'MARKET':
         canonical['market_slippage_pct'] = _decimal_identity(market_slippage_pct(recommendation.get('market_slippage_pct')))
+    if recommendation.get('valid_until') is not None:
+        raw = recommendation['valid_until']
+        canonical['valid_until'] = raw.isoformat() if hasattr(raw, 'isoformat') else str(raw)
     if recommendation.get('source_draft_ref') is not None:
         canonical['source_draft_ref'] = recommendation['source_draft_ref']
     if recommendation.get('entry_plan_terms') is not None:

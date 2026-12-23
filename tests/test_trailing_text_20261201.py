@@ -96,6 +96,6 @@ def test_cancel_and_fixed_notices_are_plain_arabic():
     rec = _rec()
     l = _life_for_notice(rec)
     asyncio.run(l.set_exit_strategy_async(1, "", "FIXED", price=D("110"), active=True, session=MagicMock()))
-    assert l.notify_reply.call_args.args[1] == "تغيّر إعداد وقف الحماية في التوصية."
+    assert "عُدّل إعداد وقف الحماية · السجل محدّث" in l.notify_reply.call_args.args[1]
     asyncio.run(l.set_exit_strategy_async(1, "", "NONE", active=False, session=MagicMock()))
-    assert l.notify_reply.call_args.args[1] == "أُلغي إعداد حماية التوصية."
+    assert "أُلغي إعداد وقف الحماية" in l.notify_reply.call_args.args[1]

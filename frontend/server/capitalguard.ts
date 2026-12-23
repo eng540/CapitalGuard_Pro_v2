@@ -58,8 +58,12 @@ const analystRecommendationInput = z.object({
   targetsRaw: z.string().trim().min(1).max(1_000),
   notes: z.string().max(2_000).optional(),
   leverage: z.string().trim().max(16).optional(),
+  validUntil: z.string().trim().max(64).optional(),
   channelIds: z.array(z.number().int()).max(20),
 }).superRefine((value, ctx) => {
+  if (value.orderType === "MARKET" && value.validUntil) {
+    ctx.addIssue({ code: "custom", path: ["validUntil"], message: "Pending validity applies only to Limit or Stop Market" });
+  }
   if (value.orderType !== "MARKET" && value.entry <= 0) {
     ctx.addIssue({ code: "custom", path: ["entry"], message: "Entry price must be greater than zero for Limit or Stop Market" });
   }

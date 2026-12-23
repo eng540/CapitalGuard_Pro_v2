@@ -303,3 +303,43 @@ def arabic_event_label(value):
 
 def arabic_mode_label(value):
     return mode_label_ar(value) or "وضع غير متاح"
+
+
+# --- Channel face dictionary (owner-approved face 2k, 2026-12-23) ---
+# One dictionary for every channel-face word: status, close reason and the
+# terminal pre-entry states. Surfaces never invent a second wording for the
+# same meaning; unknown values return None and the caller omits or declares
+# unproven, never prints a raw internal code.
+FACE_STATUS_LABELS = {
+    "PENDING": "Pending",
+    "ACTIVE": "Active",
+    "CLOSED": "Closed",
+    "CANCELLED": "Cancelled before entry",
+    "EXPIRED": "Expired without entry",
+    "INVALIDATED": "Invalidated before entry",
+    "ADMINISTRATIVE": "Closed administratively",
+    "UNPROVEN": "Closed · Result Unproven",
+}
+
+FACE_CLOSE_REASON_LABELS = {
+    "TARGETS": "Take Profit",
+    "STOP": "Stop Loss",
+    "TRAILING": "Trailing Stop",
+    "PROFIT_STOP": "Profit Stop",
+    "MANUAL": "Manual",
+    "TIME_BASED": "Time Based",
+}
+
+FACE_MARKET_LABELS = {"SPOT": "Spot", "FUTURES": "Futures"}
+
+
+def face_status_label(value: Any) -> str | None:
+    return FACE_STATUS_LABELS.get(_key(value))
+
+
+def face_close_reason_label(value: Any) -> str | None:
+    return FACE_CLOSE_REASON_LABELS.get(_key(value))
+
+
+def face_market_label(value: Any) -> str | None:
+    return FACE_MARKET_LABELS.get(_key(value))

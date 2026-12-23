@@ -133,6 +133,58 @@ def reminder_text(recs: List[Recommendation], part: int = 1, parts: int = 1) -> 
     return "\n".join(lines)
 
 
+def expire_due_pending(session: Session, now: datetime, notifier=None) -> int:
+    """Apply analyst-set validity: a PENDING rec past ``valid_until`` expires.
+
+    No validity set = valid until the analyst cancels (never expired here).
+    Expiry is a recorded pre-entry end (EXPIRED event, no entry, no result);
+    the channel card update and one-line reply go through the durable outbox.
+    """
+    due = (session.query(Recommendation)
+           .filter(Recommendation.status == RecommendationStatusEnum.PENDING,
+                   Recommendation.valid_until.isnot(None),
+                   Recommendation.valid_until <= now)
+           .all())
+    if not due:
+        return 0
+    from capitalguard.infrastructure.db.models import PublishedMessage
+    from capitalguard.interfaces.formatting.channel_lifecycle import event_line
+    outbox = None
+    if notifier is not None:
+        try:
+            from capitalguard.application.services.publication_outbox_service import PublicationOutboxService
+            from capitalguard.infrastructure.db.repository import RecommendationRepository
+            outbox = PublicationOutboxService(RecommendationRepository(), notifier)
+        except Exception:
+            log.exception("pending expiry: outbox unavailable")
+    expired = 0
+    for rec in due:
+        # Locked recheck in the single status writer: a rec activated
+        # before validity keeps its state.
+        from capitalguard.application.services.lifecycle_service import LifecycleService
+        if not LifecycleService.expire_pending_locked(session, rec.id, now):
+            continue
+        expired += 1
+        session.add(RecommendationEvent(
+            recommendation_id=rec.id, event_type="EXPIRED",
+            event_data={"valid_until": _utc(rec.valid_until).isoformat()}))
+        # Production sessions do not autoflush: make the EXPIRED event
+        # visible to the outbox enqueue query in this same transaction.
+        session.flush()
+        if outbox is not None:
+            channels = [m.telegram_channel_id for m in session.query(PublishedMessage)
+                        .filter_by(recommendation_id=rec.id).all()]
+            if channels:
+                outbox.enqueue_operation(
+                    session, rec.id, channels, "REPLY", f"expired:{rec.id}",
+                    payload={"text": event_line('⌛', rec.asset, rec.side,
+                                                'انتهت صلاحية التوصية دون دخول · لا نتيجة')})
+                outbox.enqueue_operation(
+                    session, rec.id, channels, "UPDATE", f"expired-card:{rec.id}")
+    session.commit()
+    return expired
+
+
 async def run_pending_reminders(notifier, session: Optional[Session] = None, now: Optional[datetime] = None) -> int:
     """Send one aggregated notice per due analyst. Returns how many notices were sent.
 
@@ -147,6 +199,7 @@ async def run_pending_reminders(notifier, session: Optional[Session] = None, now
         session = SessionLocal()
     sent = 0
     try:
+        expire_due_pending(session, now, notifier)
         for analyst_id, recs in due_pending_by_analyst(session, now, interval).items():
             analyst = session.get(User, analyst_id)
             chat_id = getattr(analyst, "telegram_user_id", None)

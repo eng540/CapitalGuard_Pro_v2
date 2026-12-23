@@ -379,6 +379,7 @@ class RecommendationRepository:
                 for ref in (getattr(row, 'channel_refs', None) or [])
                 if getattr(ref, 'channel_catalog', None) and ref.channel_catalog.channel_code
             ])
+            setattr(entity, 'valid_until', getattr(row, 'valid_until', None))
             setattr(entity, 'source_type', 'ANALYST_RECOMMENDATION')
             setattr(entity, 'is_user_trade', False)
             setattr(entity, 'source_recommendation_id', row.id)
