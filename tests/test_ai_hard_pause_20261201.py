@@ -17,7 +17,7 @@ def test_reader_requires_two_flags(monkeypatch, reader, router):
     monkeypatch.setenv('SINGLE_TRUTH_READER_ENABLED', reader)
     monkeypatch.setenv('AI_ROUTER_ENABLED', router)
     monkeypatch.setattr(R, 'get_provider_router', forbidden)
-    assert asyncio.run(R.read_once('dummy')) == {'status':'provider_error','error_code':'provider_unavailable'}
+    assert asyncio.run(R.read_once('dummy')) == {'status':'provider_error','error_code':'provider_unavailable','provider_usage':{'provider_calls': 0, 'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0, 'cost': 0.0, 'currency': None, 'usage_complete': True, 'cost_complete': True, 'unavailable_reason': None}}
 
 
 @pytest.mark.parametrize('module,entry,arg', [(L,'parse_with_llm','dummy'),(I,'parse_with_vision','https://invalid.test/image')])
@@ -28,7 +28,10 @@ def test_router_off_blocks_legacy_and_download(monkeypatch,module,entry,arg):
     monkeypatch.setattr(module,'_post_with_retries',forbidden)
     monkeypatch.setattr(module,'get_provider_router',forbidden)
     if module is I:monkeypatch.setattr(I.httpx,'AsyncClient',forbidden)
-    assert asyncio.run(getattr(module,entry)(arg)) == {'__error_code__':'provider_unavailable'}
+    expected = {'__error_code__':'provider_unavailable'}
+    if module is L:
+        expected['__provider_usage__'] = {'provider_calls': 0, 'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0, 'cost': 0.0, 'currency': None, 'usage_complete': True, 'cost_complete': True, 'unavailable_reason': None}
+    assert asyncio.run(getattr(module,entry)(arg)) == expected
 
 
 @pytest.mark.parametrize('value',['[]','invalid-json'])

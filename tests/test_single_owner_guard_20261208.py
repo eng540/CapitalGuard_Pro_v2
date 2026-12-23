@@ -82,6 +82,7 @@ STATUS_WRITES = {
     "application/services/historical_web_intake_service.py": 4,  # +1: WebCommandAudit completion; no trade write
     "application/services/historical_evidence_ingestion_service.py": 1,
     "application/services/publication_outbox_service.py": 4,
+    "application/services/channel_audit_service.py": 3,  # PARTIAL resume job state machine (SCHEDULED/DONE/EXHAUSTED); no trade or recommendation status write.
     REPLAY: 12,   # 86489571: the ENTRY_EXPIRED termination branch (one COMPLETED write) removed with automatic expiry
     LIFE: 19,  # one new administrative non-market terminal stage in the lifecycle owner
     #           +2, settle_retro_user_trade (ruling 85437728: a rejected retry settles the row CLOSED at the end price with realized
