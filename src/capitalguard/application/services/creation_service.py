@@ -505,6 +505,16 @@ class CreationService:
         if not user.is_active:
             raise RecommendationValidationError("An active analyst is required to preview recommendations.")
         order_type = OrderTypeEnum.LIMIT if explicit_order == "BREAKOUT" else OrderTypeEnum[explicit_order]
+        _valid_until = kwargs.get('valid_until')
+        if isinstance(_valid_until, str):
+            try:
+                _valid_until = datetime.fromisoformat(_valid_until)
+            except ValueError:
+                raise RecommendationValidationError('موعد صلاحية التوصية غير صالح.')
+        if _valid_until is not None and (
+                order_type == OrderTypeEnum.MARKET or not isinstance(_valid_until, datetime)
+                or _valid_until.tzinfo is None or _valid_until <= datetime.now(timezone.utc)):
+            raise RecommendationValidationError('صلاحية المعلقة موعد مستقبلي بمنطقة زمنية للمعلقة فقط.')
 
         effective_entry = entry
         live_price = None

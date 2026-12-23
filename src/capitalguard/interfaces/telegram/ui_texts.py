@@ -1615,7 +1615,12 @@ def build_channel_analysis_text(rec, *, observed_quote: CardObservedQuote | None
             distance = price_return_pct(entry, stop, side, strict=True)
             if distance is not None:
                 lines.append(f'مسافة وقف الخسارة من الدخول: <code>{abs(distance):.2f}%</code> · ليست نتيجة نهائية')
-    quote = _available_card_quote(rec, _get_attr(rec.asset, 'value', ''), observed_quote) if status != 'CLOSED' else None
+    # A stored edit-time snapshot is dated evidence, not a live quote: its
+    # age does not invalidate it, its timestamp is shown in Aden time.
+    quote = observed_quote if (status != 'CLOSED' and isinstance(observed_quote, CardObservedQuote)
+                               and isinstance(observed_quote.observed_at, datetime)
+                               and observed_quote.observed_at.utcoffset() is not None
+                               and positive_price(observed_quote.price) is not None) else None
     if quote is None and status != 'CLOSED':
         lines.append('Price: Unavailable')
     if quote is not None:

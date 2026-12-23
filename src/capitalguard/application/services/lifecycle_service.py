@@ -2568,6 +2568,13 @@ class LifecycleService:
             rec = self.repo.get_for_update(s, item_id)
             if rec is None or rec.status != RecommendationStatusEnum.PENDING or getattr(rec, 'native_order_kind', None) is not None:
                 return
+            _valid_until = getattr(rec, 'valid_until', None)
+            if _valid_until is not None:
+                _valid_until = _valid_until if _valid_until.tzinfo else _valid_until.replace(tzinfo=timezone.utc)
+                if datetime.now(timezone.utc) >= _valid_until:
+                    from capitalguard.application.services.pending_reminder_service import expire_due_pending
+                    expire_due_pending(s, datetime.now(timezone.utc), self.notifier)
+                    return
             venue_crossing = _scoped_scalar_crossing(rec, venue_crossing)
             event_data = {"mode": "AUTO", **scalar_crossing_fields(venue_crossing)}
             if activation_price is not None:

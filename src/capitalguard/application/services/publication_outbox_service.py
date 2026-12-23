@@ -627,6 +627,28 @@ class PublicationOutboxService:
                     face_identity = IdentityService.channel_face_identity(
                         session, recommendation_id, channel_id,
                         message_id=target_message_id, ensure=True)
+                    if operation in (PublicationDeliveryOperation.CREATE.value,
+                                     PublicationDeliveryOperation.UPDATE.value):
+                        # Dated edit-time price snapshot for the record depth;
+                        # the face itself carries no current price, and the
+                        # record button never reads a fresh quote at open.
+                        read_quote = getattr(self.notifier, 'observed_trade_card_quote', None)
+                        try:
+                            quote = read_quote(recommendation_entity) if callable(read_quote) else None
+                        except Exception:
+                            quote = None
+                        if quote is not None and not (
+                                isinstance(getattr(quote, 'observed_at', None), datetime)
+                                and all(isinstance(getattr(quote, attr, None), str)
+                                        for attr in ('symbol', 'market', 'source'))
+                                and _decimal_or_none(getattr(quote, 'price', None)) is not None):
+                            quote = None
+                        if quote is not None:
+                            row = session.query(PublicationDelivery).filter_by(id=delivery_id).one()
+                            row.payload_json = {**(row.payload_json or {}), 'card_snapshot': {
+                                'price': str(quote.price), 'symbol': quote.symbol,
+                                'market': quote.market, 'source': quote.source,
+                                'observed_at': quote.observed_at.isoformat()}}
                     session.commit()
                 plan_delivery_id = delivery_id if is_plan and operation == PublicationDeliveryOperation.CREATE.value else None
                 scalar_delivery_id = None

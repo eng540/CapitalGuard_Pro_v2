@@ -673,6 +673,7 @@ def _market_recommendation(draft):
         'targets': draft['targets'], 'notes': draft.get('notes') or '',
         'target_channel_ids': set(draft['target_channel_ids']), 'market_slippage_pct': draft.get('market_slippage_pct'),
         **({'leverage_x': draft['leverage_x']} if draft.get('leverage_x') is not None else {}),
+        **({'valid_until': draft['valid_until']} if draft.get('valid_until') is not None else {}),
     }
 
 

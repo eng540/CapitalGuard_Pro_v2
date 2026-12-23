@@ -554,3 +554,67 @@ def test_bold_trailing_stop_closed_scalar_and_weighted():
         ev("SL_UPDATED", {"mode": "TRAILING", "new": "106000"}),
         ev("FINAL_CLOSE", {"price": 106000, "reason": "SL_HIT", "mode": "AUTO"})])
     assert "🔐 <b>Trailing Stop: 106,000</b>" in build(scalar)
+
+
+def test_validity_bound_in_preview_and_web_payload():
+    from capitalguard.domain.preview_binding import recommendation_content_hash
+    from capitalguard.interfaces.api.routers.webapp import WebAppSignal, _web_recommendation_from_payload
+    base = {"asset": "BTCUSDT", "side": "LONG", "market": "Futures", "order_type": "LIMIT",
+            "entry": "46300", "stop_loss": "43985",
+            "targets": [{"price": "48615", "close_percent": 50}], "notes": "",
+            "target_channel_ids": {-100111}}
+    assert recommendation_content_hash(base) != recommendation_content_hash(
+        {**base, "valid_until": "2026-12-24T09:04:00+00:00"})
+    payload = WebAppSignal(asset="BTCUSDT", side="LONG", market="Futures", order_type="LIMIT",
+                           entry=46300, stop_loss=43985, targets_raw="48615@50",
+                           channel_ids=[-100111], valid_until="2026-12-24T09:04:00+00:00")
+    assert _web_recommendation_from_payload(payload)["valid_until"] == "2026-12-24T09:04:00+00:00"
+
+
+def test_activation_refused_at_validity_even_without_sweep(db_session):
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
+    row = _db_rec(db_session)
+    row.status = row.status.PENDING
+    row.valid_until = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    db_session.commit()
+    svc = LifecycleService.__new__(LifecycleService)
+    svc.repo = RecommendationRepository()
+    svc.notifier = MagicMock()
+    svc.outbox_service = None
+    svc.alert_service = None
+    from contextlib import contextmanager
+    import capitalguard.application.services.lifecycle_service as lifecycle_mod
+    @contextmanager
+    def fake_scope():
+        yield db_session
+    original = lifecycle_mod.session_scope
+    lifecycle_mod.session_scope = fake_scope
+    try:
+        asyncio.run(svc.process_activation_event(row.id))
+    finally:
+        lifecycle_mod.session_scope = original
+    db_session.expire_all()
+    refreshed = db_session.get(type(row), row.id)
+    assert refreshed.status.value == "CLOSED"  # expired, never activated
+
+
+def test_record_shows_stored_snapshot_aden_no_fresh_read(db_session):
+    from capitalguard.infrastructure.db.models import PublicationDelivery
+    from capitalguard.interfaces.telegram.commands import _stored_card_snapshot
+    from capitalguard.interfaces.telegram.ui_texts import build_channel_analysis_text
+    row = _db_rec(db_session)
+    db_session.add(PublicationDelivery(
+        recommendation_id=row.id, telegram_channel_id=-100111, operation="UPDATE",
+        status="SENT", idempotency_key=f"snap:{row.id}",
+        payload_json={"card_snapshot": {"price": "46307", "symbol": "BTCUSDT",
+                                        "market": "FUTURES", "source": "BINANCE_REST",
+                                        "observed_at": "2026-12-23T09:04:00+00:00"}}))
+    db_session.flush()
+    quote = _stored_card_snapshot(db_session, row.id)
+    assert quote is not None and str(quote.price) == "46307"
+    text = build_channel_analysis_text(rec(status="ACTIVE"), observed_quote=quote)
+    assert "لقطة سعر عند التحرير" in text and "12:04:00 Aden" in text
+    assert "Price: Unavailable" not in text
