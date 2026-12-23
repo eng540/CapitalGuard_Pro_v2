@@ -609,7 +609,13 @@ async def test_pg_idle_commit_wakes_ordered_lifecycle_worker_and_restart_does_no
     finally:
         await asyncio.wait_for(service.stop(), 2)
 
-    assert [c.split(' · ')[0] for c in calls] == ['TP', 'PARTIAL', 'CLOSE']  # 2k: event line carries channel number
+    assert [c.split(' · ')[0] for c in calls] == ['TP', 'PARTIAL', 'CLOSE']
+    with pg.scope() as s:
+        from capitalguard.infrastructure.db.models import RecommendationChannelRef
+        stored = (s.query(RecommendationChannelRef.channel_sequence)
+                  .filter_by(recommendation_id=rec_id).scalar())
+    assert stored is not None
+    assert all(c.endswith(f' · #{stored}') for c in calls)  # suffix = stored channel number
     restarted = PublicationOutboxService(StubRepo(), notifier)
     assert await restarted.process_due_once(isolate_reads=True) == 0
     assert [c.split(' · ')[0] for c in calls] == ['TP', 'PARTIAL', 'CLOSE']

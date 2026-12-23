@@ -876,3 +876,13 @@ async def test_plan_pending_expiry_sweep_no_autoflush_worker_sends(db_session, m
     db_session.refresh(row)
     for delivery in rows:
         assert (await outbox._deliver_one(delivery.id, repo._to_entity(row)))['bucket'] == 'success'
+
+
+def test_channel_code_allocation_skips_code_predating_counter(db_session):
+    from capitalguard.application.services.identity_service import IdentityService
+    from capitalguard.infrastructure.db.models import ChannelCatalog
+    db_session.add(ChannelCatalog(public_ref="CH-SEED", channel_code="CH-000001",
+                                  telegram_channel_id=-100999, title=None, is_active=True))
+    db_session.flush()
+    catalog = IdentityService.ensure_channel_catalog(db_session, -100888)
+    assert catalog.channel_code == "CH-000002"
