@@ -110,9 +110,16 @@ def _shares(side, entry, stop, targets, **kw):
     return p
 
 
-def test_unedited_shares_summing_to_90_are_blocked():
+def test_unedited_shares_summing_to_90_pass_with_declared_remainder():
+    # Stage 6 softened barriers: partial shares below 100 pass with the
+    # remainder declared unallocated, never normalized or completed.
+    from capitalguard.application.services.correction_blockers import share_distribution
     p = _shares("LONG", 88200, 87000, [(90000, 50), (92000, 40)])
-    assert tsh.preview_blockers(p) == ["مجموع حصص الأهداف يجب أن يكون 100%."]
+    assert tsh.preview_blockers(p) == []
+    dist = share_distribution(p)
+    assert dist["basis"] == "PARTIAL" and dist["stated_pct"] == "90"
+    assert dist["remainder_pct"] == "10" and dist["unallocated_pct"] == "10"
+    assert dist["shares_pct"] == ["50", "40"]  # as written, not rescaled
 
 
 def test_unedited_swapped_targets_are_blocked_long_and_short():
@@ -136,21 +143,32 @@ def test_stated_50_50_shares_pass():
     assert tsh.preview_blockers(p) == []
 
 
-def test_market_unedited_90_shares_are_blocked_but_entry_levels_are_not():
+def test_market_unedited_90_shares_pass_and_entry_levels_are_not_checked():
+    # Stage 6: MARKET partial shares pass like LIMIT; entry-relative
+    # levels stay unchecked here because Core uses the live price.
     p = _shares("LONG", None, 87000, [(90000, 50), (92000, 40)], order_type="MARKET")
-    assert "مجموع حصص الأهداف يجب أن يكون 100%." in tsh.preview_blockers(p)
+    assert tsh.preview_blockers(p) == []
 
 
-def test_forward_follow_draft_is_exempt_but_its_correction_is_not():
+def test_forward_follow_draft_and_partial_correction_pass_but_over_100_correction_blocked():
+    # Stage 6: partial shares pass on both paths; a stated total over
+    # 100 is still a contradiction and blocks the correction by name.
     p = _shares("LONG", 88200, 87000, [(90000, 50), (92000, 40)], source="forward")
-    assert "مجموع حصص الأهداف يجب أن يكون 100%." not in tsh.preview_blockers(p)
+    assert tsh.preview_blockers(p) == []
     corrected = dict(p, source=None, values_edited=True, order_type="LIMIT")
-    assert tsh._level_blockers(corrected) == ["مجموع حصص الأهداف يجب أن يكون 100%."]
+    assert tsh._level_blockers(corrected) == []
+    over = _shares("LONG", 88200, 87000, [(90000, 60), (92000, 50)],
+                   values_edited=True)
+    assert tsh._level_blockers(over) == [
+        "مجموع حصص الأهداف المذكورة يتجاوز 100%. صحّح الحصص ثم أكّد."]
 
 
-def test_zero_plus_100_shares_are_blocked():
+def test_zero_plus_100_shares_are_the_absent_share_distribution_not_blocked():
+    # An unwritten 0 beside a stated 100 is the absent-share placeholder
+    # (same [0, 100] the confirm card announces), not a written zero;
+    # written zeros stay blocked (test_written_zero_zero_shares...).
     p = _shares("LONG", 88200, 87000, [(90000, 0), (92000, 100)])
-    assert tsh.preview_blockers(p) == ["مجموع حصص الأهداف يجب أن يكون 100%."]
+    assert tsh.preview_blockers(p) == []
 
 
 def test_written_shares_not_carried_by_the_reading_are_blocked_not_absent():

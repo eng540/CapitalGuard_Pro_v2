@@ -127,7 +127,10 @@ def harness(monkeypatch, db_session, role):
 
     monkeypatch.setattr(uow, "SessionScoped", TestSession())
     monkeypatch.setattr(creation, "independent_read_session", lambda: nullcontext(db_session))
-    price = SimpleNamespace(get_cached_price=AsyncMock(return_value=98.0))
+    # Stage 5 wrong-side LIMIT guard: a LONG LIMIT entry (100 in these
+    # fixtures) must wait at/below the live price, so the fixture live
+    # price sits above the entry. STOP_MARKET fixtures override it below.
+    price = SimpleNamespace(get_cached_price=AsyncMock(return_value=102.0))
     writer_repo = RecommendationRepository()
     notifier = SimpleNamespace(post_to_channel=AsyncMock(side_effect=AssertionError("external post forbidden")))
     outbox = PublicationOutboxService(writer_repo, notifier)
@@ -264,3 +267,18 @@ async def test_non_authoring_sources_never_create(monkeypatch, db_session, role,
         assert creation.DRAFT_KEY not in tg.app.user_data[tg.chat.id]
         reader.assert_not_awaited()
         assert_not_published(db_session, activation, notifier)
+
+
+def test_wrong_side_limit_rejection_is_named_not_generic():
+    # Stage 5 Core message embeds the live price; the review mapping must
+    # name the defect (fixed text, no echoed runtime value), never fall
+    # through to the generic UNMAPPED_VALIDATION rejection.
+    from capitalguard.application.services.creation_service import (
+        RecommendationValidationError)
+    exc = RecommendationValidationError(
+        "سعر الدخول لأمر LIMIT في الجهة الخاطئة من السعر الحالي "
+        "(98): شراء LONG ينتظر عند السعر أو دونه، وبيع SHORT عند السعر أو فوقه. "
+        "استخدم STOP_MARKET للاختراق أو MARKET للدخول الفوري.")
+    code, reason = creation._review_validation_error(exc)
+    assert code == "LIMIT_ENTRY_WRONG_SIDE"
+    assert "LIMIT" in reason and "STOP_MARKET" in reason and "98" not in reason

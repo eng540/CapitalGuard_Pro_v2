@@ -58,7 +58,9 @@ def test_admin_forwarded_txt_document_reaches_the_historical_forward_handler(app
     handler = _first_group0_match(app, _update(app, file_name="probe.txt"))
     assert handler is not None
     assert not _is_restore(handler)
-    assert getattr(handler.callback, "__wrapped__", None) is hfh.direct_historical_forward_handler
+    # One historical entry handler routes by declared-session state
+    # (staging vs Direct); no second handler competes for the update.
+    assert getattr(handler.callback, "__wrapped__", None) is hfh.historical_forward_entry_handler
 
 
 def test_admin_document_without_a_name_does_not_go_to_restore(app):

@@ -44,6 +44,10 @@ async def test_numeric_creation_entrances_use_the_same_signed_review_and_outbox(
                        SimpleNamespace(is_valid_symbol=symbols) if name == "market_data_service"
                        else get_service(ctx, name, cls))
     writer = get_service(None, "creation_service", None)
+    if order_type == "STOP_MARKET":
+        # Stage 5: a LONG STOP_MARKET entry (100) must still be ahead of
+        # the live price; the harness default (102) is the LIMIT side.
+        writer.price_service.get_cached_price = AsyncMock(return_value=98.0)
     is_market = order_type == "MARKET"
     if is_market:
         writer.price_service.get_timed_futures_quote = AsyncMock(return_value=None)

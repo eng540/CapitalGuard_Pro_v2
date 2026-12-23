@@ -730,6 +730,13 @@ def _review_validation_error(exc):
         message = exc.args[0]
         if message in _REVIEW_VALIDATION_ERRORS:
             return _REVIEW_VALIDATION_ERRORS[message]
+        if message.startswith('سعر الدخول لأمر LIMIT في الجهة الخاطئة من السعر الحالي'):
+            # Stage 5 wrong-side LIMIT: the Core message embeds the live
+            # price, so it can never exact-match the table above; name the
+            # defect with fixed text instead of the generic rejection.
+            return ('LIMIT_ENTRY_WRONG_SIDE',
+                    'اضبط دخول LIMIT في جهة الانتظار من السعر الحي: شراء LONG عند السعر أو دونه، '
+                    'وبيع SHORT عند السعر أو فوقه. أو استخدم STOP_MARKET للاختراق أو MARKET للدخول الفوري.')
         if _SAFE_PRICES_PATTERN.fullmatch(message):
             return 'INVALID_TARGET_PRICE', 'أدخل سعراً أكبر من صفر لكل هدف.'
     return 'UNMAPPED_VALIDATION', 'رُفضت بيانات التوصية. افتح معاينة جديدة وراجع السوق والنوع ومستويات الأسعار.'
