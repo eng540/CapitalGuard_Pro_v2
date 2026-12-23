@@ -109,6 +109,10 @@ def test_active_staging_retains_state_and_consumes_forward_even_on_error(monkeyp
     errors = []
 
     async def start(update, context):
+        # Stage 3 one-entry contract: only an explicitly declared staging
+        # session captures forwards; the real start command declares it via
+        # _declare_staging_session, so the fixture must do the same.
+        hist._declare_staging_session(context, 4242)
         return hist.STAGING
 
     async def staged(update, context):

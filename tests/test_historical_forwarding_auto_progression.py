@@ -54,7 +54,44 @@ def _candles(*, high=101, low=99):
     ]
 
 
-def _auto_batch(db_session, *, raw_text, claim_status="CANONICAL", source_time=SOURCE_TIME, source_chat_id=-1007001):
+def _ai_record(*, asset="BTCUSDT", side="LONG", entry="100", stop="90",
+               targets=(("110", None),), market="FUTURES"):
+    """The stored AI reading a production direct-forward receipt carries.
+
+    Local interpreters were abolished (owner decision 2026-12-22 19:52):
+    without this record the semantic projection is INCOMPLETE by contract
+    (local candidates are evidence only, never a SUCCESS reading), so a
+    complete-signal fixture must state the AI reading explicitly, exactly
+    as the intake stores it under metadata_json["ai_routing"].
+    """
+    return {
+        "mode": "SINGLE_TRUTH",
+        "needs_review": False,
+        "attempts": 1,
+        "status": "PARSED",
+        "reasons": [],
+        "partial_reasons": [],
+        "side_source": "STATED",
+        "entry_kind": "SINGLE",
+        "entries": [{"price": entry, "price_to": None, "pct": None}],
+        "reading": {
+            "asset": asset,
+            "side": side,
+            "entry": entry,
+            "entry_high": None,
+            "stop_loss": stop,
+            "targets": [price for price, _pct in targets],
+            "target_levels": [
+                {"price": price, "price_to": None, "pct": pct} for price, pct in targets
+            ],
+            "market": market,
+            "leverage": None,
+            "stop_close": None,
+        },
+    }
+
+
+def _auto_batch(db_session, *, raw_text, claim_status="CANONICAL", source_time=SOURCE_TIME, source_chat_id=-1007001, ai_record=None):
     catalog = ChannelCatalog(
         telegram_channel_id=source_chat_id,
         channel_code="AUTO-PROGRESSION",
@@ -94,7 +131,11 @@ def _auto_batch(db_session, *, raw_text, claim_status="CANONICAL", source_time=S
         raw_text=raw_text,
         content_hash=HistoricalForwardingService._source_content_hash(raw_text, {}),  # the hash a real receipt of this text carries
         validation_status="STAGED",
-        metadata_json={"event_kind": "INITIAL_SIGNAL"},
+        metadata_json={
+            "event_kind": "INITIAL_SIGNAL",
+            # Production direct forward: intake_mode + the stored AI reading.
+            **({"intake_mode": "DIRECT_AUTO", "ai_routing": ai_record} if ai_record else {}),
+        },
     )
     db_session.add(receipt)
     db_session.flush()
@@ -105,7 +146,7 @@ def _auto_batch(db_session, *, raw_text, claim_status="CANONICAL", source_time=S
 
 
 def test_auto_progression_recovers_reused_revision_without_receipt_binding(db_session):
-    batch, receipt, revision, projection = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures")
+    batch, receipt, revision, projection = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures", ai_record=_ai_record())
     revision.receipt_id = receipt.id + 99999
     db_session.flush()
     result = HistoricalForwardingService().auto_progress_canonical_batch(
@@ -119,7 +160,7 @@ def test_auto_progression_recovers_reused_revision_without_receipt_binding(db_se
 
 
 def test_canonical_complete_auto_progression_materializes_and_replays_without_live_entities(db_session):
-    batch, receipt, revision, projection = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures")
+    batch, receipt, revision, projection = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures", ai_record=_ai_record())
     assert projection["status"] == "SUCCESS"
     preview = HistoricalForwardingService().preview_batch(db_session, batch_id=batch.id)
     assert preview.manifest["records"][0]["metadata"]["source_message_timestamp"] == SOURCE_TIME.isoformat()
@@ -142,7 +183,7 @@ def test_canonical_complete_auto_progression_materializes_and_replays_without_li
 
 
 def test_unclaimed_source_is_replayable_without_becoming_trusted_or_live(db_session):
-    batch, receipt, _, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures", claim_status="UNCLAIMED")
+    batch, receipt, _, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures", claim_status="UNCLAIMED", ai_record=_ai_record())
     result = HistoricalForwardingService().auto_progress_canonical_batch(
         db_session,
         batch_id=batch.id,
@@ -200,7 +241,7 @@ def test_analysis_classification_persists_without_market_or_financial_writes(db_
 
 
 def test_provider_failure_preserves_evidence_and_g5_and_is_safe_to_retry(db_session):
-    batch, receipt, _, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures")
+    batch, receipt, _, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures", ai_record=_ai_record())
     service = HistoricalForwardingService()
     first = service.auto_progress_canonical_batch(
         db_session,
@@ -232,7 +273,7 @@ def test_provider_failure_preserves_evidence_and_g5_and_is_safe_to_retry(db_sess
 
 
 def test_repeated_successful_job_is_idempotent(db_session):
-    batch, _, _, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures")
+    batch, _, _, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures", ai_record=_ai_record())
     service = HistoricalForwardingService()
     provider = FakeProvider(_candles())
     kwargs = {"batch_id": batch.id, "replay_end": SOURCE_TIME + timedelta(minutes=10), "limit": 3, "provider": provider}
@@ -249,7 +290,7 @@ def test_repeated_successful_job_is_idempotent(db_session):
 
 
 def test_multiple_targets_are_preserved_and_partial_target_does_not_close_lifecycle(db_session):
-    batch, _, _, projection = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 105@50% TP2 110@50% Futures")
+    batch, _, _, projection = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 105@50% TP2 110@50% Futures", ai_record=_ai_record(targets=(("105", "50"), ("110", "50"))))
     assert projection["status"] == "SUCCESS"
     result = HistoricalForwardingService().auto_progress_canonical_batch(
         db_session,
@@ -264,7 +305,7 @@ def test_multiple_targets_are_preserved_and_partial_target_does_not_close_lifecy
 
 
 def test_ambiguous_candle_is_unverifiable_and_not_final(db_session):
-    batch, _, _, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures")
+    batch, _, _, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures", ai_record=_ai_record())
     result = HistoricalForwardingService().auto_progress_canonical_batch(
         db_session,
         batch_id=batch.id,
@@ -279,7 +320,7 @@ def test_ambiguous_candle_is_unverifiable_and_not_final(db_session):
 def test_completed_unverifiable_is_not_partial_or_failed(db_session):
     batch, _, _, _ = _auto_batch(
         db_session,
-        raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures",
+        raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures", ai_record=_ai_record(),
     )
 
     result = HistoricalForwardingService().auto_progress_canonical_batch(
@@ -307,7 +348,7 @@ def test_completed_unverifiable_is_not_partial_or_failed(db_session):
 def test_replay_partial_is_partial_not_failed(db_session):
     batch, _, _, _ = _auto_batch(
         db_session,
-        raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures",
+        raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures", ai_record=_ai_record(),
     )
 
     provider = FakeProvider(
@@ -350,7 +391,7 @@ def test_replay_window_shortfall_is_explicit_and_reaches_canonical_g6(db_session
     old_time = datetime(2025, 1, 1, 12, 0, tzinfo=timezone.utc)
     batch, _, _, _ = _auto_batch(
         db_session,
-        raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures",
+        raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures", ai_record=_ai_record(),
         source_time=old_time,
     )
     provider = FakeProvider([
@@ -378,7 +419,7 @@ def test_replay_window_shortfall_is_explicit_and_reaches_canonical_g6(db_session
 
 
 def test_mixed_batch_progresses_eligible_item_and_keeps_incomplete_item_staged(db_session, caplog):
-    batch, _, _, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures")
+    batch, _, _, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures", ai_record=_ai_record())
     second = HistoricalForwardReceipt(
         batch_id=batch.id,
         forwarding_user_id=77,
@@ -418,7 +459,7 @@ def test_mixed_batch_progresses_eligible_item_and_keeps_incomplete_item_staged(d
 
 
 def test_auto_policy_never_sets_human_reviewer_identity(db_session):
-    batch, _, revision, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures")
+    batch, _, revision, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures", ai_record=_ai_record())
     result = HistoricalForwardingService().auto_progress_canonical_batch(
         db_session,
         batch_id=batch.id,
@@ -433,7 +474,7 @@ def test_auto_policy_never_sets_human_reviewer_identity(db_session):
 
 
 def test_same_source_message_id_is_duplicate_and_rehydrates_final_replay(db_session):
-    batch, _, _, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures")
+    batch, _, _, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures", ai_record=_ai_record())
     first = HistoricalForwardingService().auto_progress_canonical_batch(
         db_session,
         batch_id=batch.id,
@@ -494,7 +535,7 @@ def test_same_source_message_id_is_duplicate_and_rehydrates_final_replay(db_sess
 
 
 def test_same_content_with_different_source_message_id_is_new_recommendation(db_session):
-    batch, _, _, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures")
+    batch, _, _, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures", ai_record=_ai_record())
     service = HistoricalForwardingService()
     new_batch = service.start_batch(
         db_session,
@@ -575,7 +616,7 @@ def test_duplicate_partial_is_classified_as_partial_not_failed(db_session, caplo
     caplog.set_level(logging.INFO)
     batch, _, _, _ = _auto_batch(
         db_session,
-        raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures",
+        raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures", ai_record=_ai_record(),
     )
 
     first = HistoricalForwardingService().auto_progress_canonical_batch(
@@ -678,7 +719,7 @@ def test_admitted_claim_compares_only_to_its_same_study_owner_reviewed_original(
 
     owner = UserRepository(db_session).find_or_create(telegram_id=930401, first_name="Claim review fixture")
     batch, original, original_revision, projection = _auto_batch(
-        db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures",
+        db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures", ai_record=_ai_record(),
     )
     batch.requested_by_user_id = original.forwarding_user_id = owner.id
     claim = HistoricalForwardReceipt(
@@ -726,7 +767,7 @@ def test_c_batch_summary_through_the_real_finalizer_counts_a_duplicate_once(db_s
     duplicate bucket exactly once, and the canonical batch's replayed item is measured."""
     from capitalguard.application.services.summary_contract import summarize_batch
 
-    batch, _, _, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures")
+    batch, _, _, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures", ai_record=_ai_record())
     first = HistoricalForwardingService().auto_progress_canonical_batch(
         db_session, batch_id=batch.id, replay_end=SOURCE_TIME + timedelta(minutes=10),
         limit=3, provider=FakeProvider(_candles(high=111)))
@@ -804,14 +845,18 @@ async def test_c_batch_card_via_real_telegram_finalizer_dispatch(db_session, mon
     batch.requested_by_user_id = 77
     batch.total_records = 2
     batch.accepted_records = 2
-    for mid, text in ((7001, "#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures"),
-                      (7002, "#ETHUSDT LONG Entry 200 Stop 190 TP1 220 Futures")):
+    for mid, text, record in (
+            (7001, "#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures", _ai_record()),
+            (7002, "#ETHUSDT LONG Entry 200 Stop 190 TP1 220 Futures",
+             _ai_record(asset="ETHUSDT", entry="200", stop="190", targets=(("220", None),)))):
         receipt = HistoricalForwardReceipt(
             batch_id=batch.id, forwarding_user_id=77, receiver_chat_id=700, receiver_message_id=mid,
             source_chat_id=catalog.telegram_channel_id, source_message_id=mid, source_message_revision=0,
             source_origin_type="CHANNEL", source_message_timestamp=SOURCE_TIME, raw_text=text,
             content_hash=HistoricalForwardingService._source_content_hash(text, {}),
-            validation_status="STAGED", metadata_json={"event_kind": "INITIAL_SIGNAL"})
+            validation_status="STAGED",
+            metadata_json={"event_kind": "INITIAL_SIGNAL", "intake_mode": "DIRECT_AUTO",
+                           "ai_routing": record})
         db_session.add(receipt)
         db_session.flush()
         revision = HistoricalMessageFoundationService().record_receipt(db_session, receipt=receipt)

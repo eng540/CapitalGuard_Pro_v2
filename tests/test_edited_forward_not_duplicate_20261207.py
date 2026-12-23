@@ -7,7 +7,7 @@ from sqlalchemy import select
 from capitalguard.application.services.historical_forwarding_service import (
     ForwardedMessageInput, HistoricalForwardingService)
 from capitalguard.infrastructure.db.models import HistoricalMessageRevision, HistoricalSignal
-from tests.test_historical_forwarding_auto_progression import SOURCE_TIME, FakeProvider, _auto_batch, _candles
+from tests.test_historical_forwarding_auto_progression import SOURCE_TIME, FakeProvider, _ai_record, _auto_batch, _candles
 
 TEXT = "#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures"
 EDITED = TEXT.replace("110", "120")
@@ -15,7 +15,7 @@ EDITED = TEXT.replace("110", "120")
 
 def _registered(db_session):
     """A post that was read, became evidence and a replayed signal, carrying its real content hash."""
-    batch, receipt, revision, _ = _auto_batch(db_session, raw_text=TEXT)
+    batch, receipt, revision, _ = _auto_batch(db_session, raw_text=TEXT, ai_record=_ai_record())
     real = HistoricalForwardingService._source_content_hash(TEXT, {})
     receipt.content_hash = real
     revision.content_hash = real

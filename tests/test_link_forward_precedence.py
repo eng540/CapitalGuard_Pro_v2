@@ -1,4 +1,6 @@
-"""A channel forward sent while /link_channel awaits it must reach the linking conversation, not historical staging."""
+"""A channel forward sent while /link_channel awaits it must reach the linking conversation, not historical staging.
+Without a link wait it reaches the one historical entry handler (plan stage 3:
+historical_forward_entry_handler routes declared staging vs Direct)."""
 from datetime import datetime, timezone
 
 from telegram import Chat, Message, MessageOriginChannel, Update, User
@@ -48,4 +50,4 @@ def test_forward_without_link_wait_still_reaches_historical_staging():
     app = _app()
     h = _first_group0_match(app, _forward_update())
     assert h is not None and getattr(h, "callback", None) is not None
-    assert h.callback.__name__ == "direct_historical_forward_handler" or "direct_historical_forward_handler" in repr(h.callback)
+    assert h.callback.__name__ == "historical_forward_entry_handler"

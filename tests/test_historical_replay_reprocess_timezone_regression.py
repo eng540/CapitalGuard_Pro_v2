@@ -14,6 +14,7 @@ from capitalguard.application.services.historical_semantic_materialization_servi
 )
 from capitalguard.application.services.historical_signal_service import HistoricalSignalService
 from capitalguard.application.services.historical_market_replay_service import MarketCandle
+from tests.test_historical_forwarding_auto_progression import _ai_record
 from capitalguard.infrastructure.db.models import (
     ChannelCatalog,
     HistoricalForwardReceipt,
@@ -77,7 +78,8 @@ def _auto_batch(db_session):
         raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures",
         content_hash=HistoricalForwardingService._source_content_hash("#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures", {}),  # the hash a real receipt of this text carries
         validation_status="STAGED",
-        metadata_json={"event_kind": "INITIAL_SIGNAL"},
+        metadata_json={"event_kind": "INITIAL_SIGNAL", "intake_mode": "DIRECT_AUTO",
+                       "ai_routing": _ai_record()},
     )
     db_session.add(receipt)
     db_session.flush()

@@ -3,7 +3,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 
 from capitalguard.application.services.historical_forwarding_service import HistoricalForwardingService
-from tests.test_historical_forwarding_auto_progression import FakeProvider, _auto_batch
+from tests.test_historical_forwarding_auto_progression import FakeProvider, _ai_record, _auto_batch
 
 TEXT = "#BTCUSDT LONG Entry 91850.9 Stop 91000 TP1 92000 Futures"
 
@@ -25,7 +25,7 @@ def _spy(svc, fail_on=None, exc=None):
 def _run(db_session, svc, age_days):
     now = datetime.now(timezone.utc)
     src = now - timedelta(days=age_days)
-    batch, _, _, _ = _auto_batch(db_session, raw_text=TEXT, source_time=src)
+    batch, _, _, _ = _auto_batch(db_session, raw_text=TEXT, source_time=src, ai_record=_ai_record(entry="91850.9", stop="91000", targets=(("92000", None),)))
     return svc.auto_progress_canonical_batch(db_session, batch_id=batch.id, replay_end=now, limit=3, provider=FakeProvider())["items"][0]
 
 
@@ -72,7 +72,7 @@ def test_error_after_replay_returns_is_not_retried_and_state_is_clean(db_session
         raise ValueError("after")
     svc._attach_measurement = boom
     now = datetime.now(timezone.utc)
-    batch, _, _, _ = _auto_batch(db_session, raw_text=TEXT, source_time=now - timedelta(days=20))
+    batch, _, _, _ = _auto_batch(db_session, raw_text=TEXT, source_time=now - timedelta(days=20), ai_record=_ai_record(entry="91850.9", stop="91000", targets=(("92000", None),)))
     res = svc.auto_progress_canonical_batch(db_session, batch_id=batch.id, replay_end=now, limit=3, provider=FakeProvider())
     assert calls == ["1h"]
     item = res["items"][0]
@@ -85,7 +85,7 @@ def test_fallback_marks_item_and_counts_once(db_session):
     svc._auto_replay_interval = lambda start, end: "1h"   # force the plain path: the one-time fallback is kept as a safety net
     _spy(svc, fail_on={"1h"}, exc=ValueError("boom"))
     now = datetime.now(timezone.utc)
-    batch, _, _, _ = _auto_batch(db_session, raw_text=TEXT, source_time=now - timedelta(days=20))
+    batch, _, _, _ = _auto_batch(db_session, raw_text=TEXT, source_time=now - timedelta(days=20), ai_record=_ai_record(entry="91850.9", stop="91000", targets=(("92000", None),)))
     res = svc.auto_progress_canonical_batch(db_session, batch_id=batch.id, replay_end=now, limit=3, provider=FakeProvider())
     item = res["items"][0]
     assert item["adaptive_fallback"] is True and item["interval"] == "1m"
