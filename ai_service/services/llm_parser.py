@@ -11,7 +11,8 @@ from typing import Optional, Dict, Any
 from services.parsing_utils import (
     normalize_targets, normalize_entry_levels, _financial_consistency_check,
     _error_detail_types, _mentions_retry, _model_family, _headers_for_call, _post_with_retries, _quota_id, routed_call,
-    configured_fallback_models, _safe_outer_json_extract, _extract_google_response, _extract_openai_response
+    configured_fallback_models, _safe_outer_json_extract, _extract_google_response, _extract_openai_response,
+    begin_provider_usage, end_provider_usage, provider_usage_summary
 )
 from services.provider_router import get_provider_router, extract_text_response, router_enabled
 
@@ -600,11 +601,24 @@ async def parse_with_llm(text: str, *, historical_study: bool = False,
                          direct_historical_text: bool = False) -> Optional[Dict[str, Any]]:
     # Router OFF is a hard stop, never permission to use a legacy credential.
     if not router_enabled():
-        return {"__error_code__": "provider_unavailable"}
+        # No provider was contacted: zero calls is proven, not estimated.
+        return {"__error_code__": "provider_unavailable",
+                "__provider_usage__": provider_usage_summary({})}
     reader_context = {}
     if historical_study:
         reader_context["historical_study"] = True
     if direct_historical_text:
         reader_context["direct_historical_text"] = True
-    result = await _parse_with_configured_routes(text, **reader_context)
-    return result if result is not None else {"__error_code__": "provider_unavailable"}
+    # Measured provider usage for THIS reader request: every route attempt
+    # inside is counted with its reported tokens/cost, and the summary
+    # travels with success and failure alike so Core never has to guess
+    # how many provider calls one of its sends fanned out into.
+    usage = begin_provider_usage()
+    try:
+        result = await _parse_with_configured_routes(text, **reader_context)
+    finally:
+        end_provider_usage()
+    result = result if result is not None else {"__error_code__": "provider_unavailable"}
+    if isinstance(result, dict):
+        result["__provider_usage__"] = provider_usage_summary(usage)
+    return result

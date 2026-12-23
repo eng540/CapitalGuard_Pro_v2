@@ -59,6 +59,7 @@ from .web_command_audit import WebCommandAudit
 from .native_spot_probe import NativeSpotProbeGate
 from .owner_surface_control import OwnerSurfaceControl
 from .role_menu_scope import RoleMenuScope
+from .channel_audit_retry_job import ChannelAuditRetryJob
 
 # Backward-compatible export used by existing service tests and integrations.
 UserTradeStatus = UserTradeStatusEnum
@@ -88,6 +89,7 @@ __all__ = [
     "SourceDeclaredResult",
     "DedupLedger",
     "AiRetryJob",
+    "ChannelAuditRetryJob",
     "ChartLevelsRecord",
     "PublicationDelivery",
     "PublicationDeliveryOperation",

@@ -454,6 +454,12 @@ async def on_startup():
     )
     _register_background_task(reminder_task)
 
+    # Durable PARTIAL channel-audit resumes: due work records are claimed
+    # and run by Core itself after Retry-After, across restarts.
+    from capitalguard.application.services.channel_audit_service import audit_retry_loop
+    _register_background_task(asyncio.create_task(
+        audit_retry_loop(), name="channel-audit-retry"))
+
     private_commands = [
         BotCommand("newrec", "📊 New Recommendation"),
         BotCommand("myportfolio", "📂 View My Trades"),

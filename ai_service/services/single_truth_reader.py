@@ -6,7 +6,10 @@ import logging
 import os
 from typing import Any, Dict, Optional
 
-from services.parsing_utils import _post_with_retries, _safe_outer_json_extract, routed_call
+from services.parsing_utils import (
+    _post_with_retries, _safe_outer_json_extract, routed_call,
+    begin_provider_usage, end_provider_usage, provider_usage_summary,
+)
 from services.provider_router import extract_text_response, get_provider_router, router_enabled
 
 log = logging.getLogger(__name__)
@@ -69,7 +72,21 @@ def build_payload(text: str, feedback: Optional[str], model: str) -> Dict[str, A
 
 
 async def read_once(text: str, feedback: Optional[str] = None) -> Dict[str, Any]:
-    """{"status":"ok","reply":{...},"route":str} | {"status":"provider_error"} | {"status":"malformed"}"""
+    """{"status":"ok","reply":{...},"route":str} | {"status":"provider_error"} | {"status":"malformed"}
+
+    Every outcome carries the measured provider_usage of this request
+    (attempts counted where they happen, unreported parts null)."""
+    usage = begin_provider_usage()
+    try:
+        result = await _read_once(text, feedback)
+    finally:
+        end_provider_usage()
+    if isinstance(result, dict):
+        result["provider_usage"] = provider_usage_summary(usage)
+    return result
+
+
+async def _read_once(text: str, feedback: Optional[str] = None) -> Dict[str, Any]:
     if not enabled() or not router_enabled():
         return {"status": "provider_error", "error_code": "provider_unavailable"}
     router = get_provider_router()

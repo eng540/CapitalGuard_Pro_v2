@@ -119,6 +119,11 @@ class ParseResponse(BaseModel):
     historical_target_observation: Optional[HistoricalTargetObservation] = None
     chart_levels: Optional[ChartLevelsData] = None  # image-only levels read; present only when data is None
     analysis: Optional[Dict[str, Any]] = None  # conditional-analysis understanding (asset/condition/summary); never a trade input
+    # Measured provider usage for this request: {provider_calls,
+    # prompt/completion/total_tokens, cost, currency, usage_complete,
+    # cost_complete, unavailable_reason}; unreported parts are null with a
+    # named reason, never estimated. Present on success and error alike.
+    provider_usage: Optional[Dict[str, Any]] = None
 
 # ❌ REMOVED: CorrectionResponse
 # ❌ REMOVED: TemplateSuggestResponse

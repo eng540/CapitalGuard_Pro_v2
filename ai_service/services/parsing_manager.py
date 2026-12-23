@@ -77,8 +77,15 @@ class ParsingManager:
                 if self.direct_historical_text:
                     reader_context["direct_historical_text"] = True
                 llm_result = await llm_parser.parse_with_llm(self.text, **reader_context)
+                if isinstance(llm_result, dict):
+                    # Measured provider usage + the provider's own wait hint
+                    # travel with every outcome; dropping them here left
+                    # Core with unknown cost and a fixed 5s Retry-After.
+                    self.provider_usage = llm_result.pop("__provider_usage__", None)
+                    self.retry_after_seconds = llm_result.get("retry_after_seconds")
                 if self.historical_study and isinstance(llm_result, dict) and "__historical_target_observation__" in llm_result:
                     return {"status": "error", "error_code": "historical_target_observation", "parser_path_used": "llm",
+                            "provider_usage": getattr(self, "provider_usage", None),
                             "historical_target_observation": llm_result["__historical_target_observation__"]}
                 if llm_result and llm_result.get("__error_code__"):
                     self.error_code = llm_result["__error_code__"]
@@ -123,6 +130,7 @@ class ParsingManager:
                 "error_code": self.error_code,
                 "analysis": getattr(self, "analysis", None),
                 "model_info": self.model_info,
+                "provider_usage": getattr(self, "provider_usage", None),
             }
         else:
             return {
@@ -138,6 +146,8 @@ class ParsingManager:
                 "latency_ms": latency_ms,
                 "error_code": self.error_code,
                 "analysis": getattr(self, "analysis", None),
+                "provider_usage": getattr(self, "provider_usage", None),
+                "retry_after_seconds": getattr(self, "retry_after_seconds", None),
             }
 
     async def analyze_image(self) -> Dict[str, Any]:

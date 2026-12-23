@@ -301,6 +301,118 @@ def routed_call(timeout=None):
 MAX_RETRY_HINT_SECONDS = 86400.0  # a provider retry hint is honored at most 24h out
 
 
+# --- Provider usage measurement (attempts / tokens / reported cost) ---
+# One accumulator per reader request: every actual HTTP attempt to a
+# provider is counted where it happens (_post_with_retries), and the usage
+# the provider itself reports in that attempt's reply body is summed.
+# Nothing is estimated: an attempt whose reply carries no usage makes the
+# token/cost totals unknown (null with a named reason), never a partial sum
+# presented as the whole, and cost is only ever the provider-reported value.
+_PROVIDER_USAGE: contextvars.ContextVar = contextvars.ContextVar("ai_provider_usage", default=None)
+
+
+def begin_provider_usage() -> dict:
+    usage = {"provider_calls": 0, "prompt_tokens": 0, "completion_tokens": 0,
+             "total_tokens": 0, "cost": 0.0, "currency": None,
+             "usage_attempts": 0, "cost_attempts": 0}
+    _PROVIDER_USAGE.set(usage)
+    return usage
+
+
+def end_provider_usage() -> None:
+    _PROVIDER_USAGE.set(None)
+
+
+def _usage_int(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = int(value)
+    return number if number >= 0 and float(value) == number else None
+
+
+def _extract_reported_usage(body):
+    """(prompt, completion, total, cost, currency) the provider reported, or Nones.
+
+    OpenAI-shaped: usage{prompt_tokens, completion_tokens, total_tokens,
+    cost?} (OpenRouter reports cost in USD). Anthropic-shaped:
+    usage{input_tokens, output_tokens}. Google-shaped:
+    usageMetadata{promptTokenCount, candidatesTokenCount, totalTokenCount}.
+    A shape that reports none of these is unmeasured, never zero."""
+    if isinstance(body, list):
+        body = next((x for x in body if isinstance(x, dict)), None)
+    if not isinstance(body, dict):
+        return None, None, None, None, None
+    usage = body.get("usage")
+    if isinstance(usage, dict):
+        prompt = _usage_int(usage.get("prompt_tokens", usage.get("input_tokens")))
+        completion = _usage_int(usage.get("completion_tokens", usage.get("output_tokens")))
+        total = _usage_int(usage.get("total_tokens"))
+        if total is None and prompt is not None and completion is not None:
+            total = prompt + completion
+        cost = usage.get("cost")
+        cost = float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) \
+            and cost == cost and cost >= 0 else None
+        # usage.cost is the OpenRouter-reported charge, denominated in USD.
+        return prompt, completion, total, cost, ("USD" if cost is not None else None)
+    meta = body.get("usageMetadata")
+    if isinstance(meta, dict):
+        prompt = _usage_int(meta.get("promptTokenCount"))
+        completion = _usage_int(meta.get("candidatesTokenCount"))
+        total = _usage_int(meta.get("totalTokenCount"))
+        if total is None and prompt is not None and completion is not None:
+            total = prompt + completion
+        return prompt, completion, total, None, None
+    return None, None, None, None, None
+
+
+def record_provider_attempt(body) -> None:
+    """Count one actual provider attempt and its reported usage, if any."""
+    usage = _PROVIDER_USAGE.get()
+    if usage is None:
+        return
+    usage["provider_calls"] += 1
+    prompt, completion, total, cost, currency = _extract_reported_usage(body)
+    if prompt is not None and completion is not None and total is not None:
+        usage["usage_attempts"] += 1
+        usage["prompt_tokens"] += prompt
+        usage["completion_tokens"] += completion
+        usage["total_tokens"] += total
+    if cost is not None:
+        usage["cost_attempts"] += 1
+        usage["cost"] += cost
+        usage["currency"] = currency
+
+
+def provider_usage_summary(usage) -> dict:
+    """Measured summary for one reader request; unknown parts stay null.
+
+    provider_calls is always the counted attempts. Token totals publish
+    only when every attempt reported usage; cost only when every attempt
+    reported cost. The named reason says which part is missing."""
+    calls = int((usage or {}).get("provider_calls") or 0)
+    # Zero attempts is proven zero usage (router off / reader disabled):
+    # a complete measurement of nothing, never an unknown that poisons
+    # the totals of sends that did reach a provider.
+    usage_complete = usage.get("usage_attempts", 0) == calls
+    cost_complete = usage.get("cost_attempts", 0) == calls
+    reason = None
+    if calls and not usage_complete:
+        reason = "PROVIDER_USAGE_NOT_REPORTED"
+    elif calls and not cost_complete:
+        reason = "PROVIDER_COST_NOT_REPORTED"
+    return {
+        "provider_calls": calls,
+        "prompt_tokens": (usage.get("prompt_tokens", 0) if usage_complete else None),
+        "completion_tokens": (usage.get("completion_tokens", 0) if usage_complete else None),
+        "total_tokens": (usage.get("total_tokens", 0) if usage_complete else None),
+        "cost": (usage.get("cost", 0.0) if cost_complete else None),
+        "currency": usage.get("currency") if cost_complete else None,
+        "usage_complete": usage_complete,
+        "cost_complete": cost_complete,
+        "unavailable_reason": reason,
+    }
+
+
 def _error_obj(body) -> dict:
     """The provider's `error` object, whether the body is a dict ({"error": {...}}) or a list wrapping one
     ([{"error": {...}}], which Google uses on some endpoints). Anything else gives {}. Never raises."""
@@ -526,6 +638,10 @@ async def _post_with_retries(url, headers, payload):
                 body = resp.json()
             except ValueError:
                 body = None
+            # One actual provider attempt, counted where it happens with
+            # whatever usage that attempt's reply reported (often none on
+            # a 429); the summary keeps unreported parts null, not zero.
+            record_provider_attempt(body)
             if resp.status_code == 429:
                 # The provider's own wait hint travels with the failure so the router and the caller can rest for
                 # the provider's real window instead of the fixed cooldown. Diagnostics are numbers and tokens
@@ -537,6 +653,7 @@ async def _post_with_retries(url, headers, payload):
             if resp.status_code not in retryable_statuses or attempt == max_attempts - 1:
                 return False, body, resp.status_code, last_text, last_hint, last_diag
         except (httpx.TimeoutException, httpx.NetworkError, httpx.RequestError) as exc:
+            record_provider_attempt(None)  # attempt happened; no usage reported
             last_text = redact_sensitive_text(str(exc))
             if attempt == max_attempts - 1:
                 return False, None, last_status, last_text, None, None
