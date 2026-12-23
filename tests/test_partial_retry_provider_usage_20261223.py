@@ -602,9 +602,16 @@ async def test_attempt_stamp_wait_never_blocks_event_loop():
                 await asyncio.sleep(0.05)
                 ticks += 1
 
-        await asyncio.gather(audit._guard_attempt(), ticker())
+        guard_task = asyncio.create_task(audit._guard_attempt())
+        ticker_task = asyncio.create_task(ticker())
+        await asyncio.sleep(0.15)
+        # Held-event assertion: ticks advanced while the stamp was
+        # still waiting, not merely by the time everything finished.
+        assert not guard_task.done()
+        assert ticks >= 2
+        await asyncio.gather(guard_task, ticker_task)
         assert budget["sends"] == 1
-        assert ticks == 8  # loop stayed responsive during the stamp wait
+        assert ticks == 8
     finally:
         audit._AUDIT_ATTEMPTS.reset(attempts_token)
         audit._AUDIT_ATTEMPT_PERSIST.reset(persist_token)
@@ -632,3 +639,32 @@ async def test_takeover_at_entry_old_worker_writes_nothing(isolated):
         _resume_claim_token=old_claim["claim_token"])
     assert seen == []
     assert _status(isolated, key)["phase"] == "FINISHED"  # not flipped by old worker
+
+
+@pytest.mark.asyncio
+async def test_pause_committed_during_fence_wait_burns_nothing(isolated, monkeypatch):
+    key, _seen = await _run_partial(isolated)
+    job = _job(isolated, key)
+    due = (job["due_at"] if job["due_at"].tzinfo else job["due_at"].replace(tzinfo=timezone.utc)) + timedelta(seconds=1)
+    claim = audit.claim_due_audit_retry(isolated, batch_id=key, now=due)
+    assert claim
+    # First read (guard pre-check) unpaused; the owner commits the pause
+    # while the attempt stamp waits on the fence, so the in-fence
+    # recheck must see it and refuse without burning the attempt.
+    reads = {"n": 0}
+
+    def pause_reads(session):
+        reads["n"] += 1
+        return reads["n"] > 1
+
+    monkeypatch.setattr(audit, "channel_audit_globally_paused", pause_reads)
+    seen = []
+    extractor = await _guarded_extractor(
+        lambda text: (_decision("NON_SIGNAL", "AI_NO_SIGNAL"), None), seen)
+    await audit.execute_public_audit(
+        key, sessions=isolated, extractor=extractor,
+        _resume_claim_token=claim["claim_token"])
+    assert seen == []
+    by_id = {item["message_id"]: item for item in _status(isolated, key)["items"]}
+    assert by_id["402"]["ai_read_sends"] == 2
+    assert _job(isolated, key)["status"] == "SCHEDULED"

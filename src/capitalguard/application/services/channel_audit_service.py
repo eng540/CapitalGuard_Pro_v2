@@ -129,7 +129,12 @@ async def _guard_attempt():
             # Off the event loop: waiting on the claim fence (a settlement
             # may hold it through a market fetch) must never stall
             # readiness/status or other reader lanes.
-            await asyncio.to_thread(persist, attempts["receipt_id"], attempts["sends"])
+            try:
+                await asyncio.to_thread(persist, attempts["receipt_id"], attempts["sends"])
+            except (_AuditOwnerPause, _AuditClaimLost):
+                attempts["sends"] -= 1
+                attempts["core_requests"] = attempts["sends"]
+                raise
         # Separate name for the same measured unit: Core requests. Actual
         # provider calls are only ever taken from a measurement returned
         # with the reading (see _measured_provider_calls); absent that
@@ -1705,12 +1710,16 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
     snapshot = None
     scope_complete = False
     classified = None
-    try:
+    def _enter():
+        # Entry locks (batch, then retry job) may wait on a settlement
+        # fence; that wait belongs off the event loop.
+        classified = None
+        scope_complete = False
         with sessions() as session:
             batch = session.scalar(select(HistoricalImportBatch).where(
                 HistoricalImportBatch.id == batch_id, HistoricalImportBatch.source_kind == PUBLIC_PREVIEW_SOURCE).with_for_update())
             if batch is None:
-                return
+                return None
             actor_id = batch.requested_by_user_id
             if resume:
                 job = session.scalar(select(ChannelAuditRetryJob).where(
@@ -1719,7 +1728,7 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                         or job.claim_token != _resume_claim_token
                         or job.actor_id != actor_id
                         or _meta(batch).get("phase") not in ("FINISHED", "PROCESSING", "INTERRUPTED")):
-                    return
+                    return None
                 scope_complete = bool(_meta(batch).get("scope_complete"))
                 due_ids = [int(r) for r in (job.receipt_ids or [])]
                 rows = {row.id: row for row in _receipt_rows(session, batch_id)}
@@ -1736,7 +1745,7 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                         classified.append((row.id, row.raw_text, None, item))
                 _set_meta(batch, phase="PROCESSING")
             elif _meta(batch).get("phase") != "QUEUED":
-                return
+                return None
             source = PublicChannelSource.from_input(_meta(batch)["link"])
             # The reservation is the promise: execute under its recorded
             # limits, never overwrite them with newer ones at read start. A
@@ -1747,6 +1756,12 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
             limits, limits_source = execution_scope_limits(_meta(batch))
             if not resume:
                 _set_meta(batch, phase="READING", **limits, scope_limits_source=limits_source)
+        return actor_id, source, limits, classified, scope_complete
+    try:
+        entered = await asyncio.to_thread(_enter)
+        if entered is None:
+            return
+        actor_id, source, limits, classified, scope_complete = entered
         if not resume:
             snapshot = await asyncio.to_thread(
                 read_source, source, on_progress=progress, limits=limits)
@@ -1816,6 +1831,10 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                         ChannelAuditRetryJob.batch_id == batch_id).with_for_update())
                     if _job is None or _job.claim_token != _resume_claim_token:
                         raise _AuditClaimLost
+                if channel_audit_globally_paused(_session):
+                    # Pause committed while waiting on the fence is seen
+                    # before this attempt is authorized; nothing burns.
+                    raise _AuditOwnerPause
                 _receipt = _session.get(HistoricalForwardReceipt, receipt_id)
                 if _receipt is None:
                     return
@@ -2234,16 +2253,22 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
         await asyncio.to_thread(finish)
     except Exception as exc:
         _LOG.warning("Channel audit interrupted: batch=%s exception=%s", batch_id, type(exc).__name__)
-        with sessions() as session:
-            batch = _audit_batch(session, batch_id)
-            if batch:
-                if resume:
-                    _job = session.scalar(select(ChannelAuditRetryJob).where(
-                        ChannelAuditRetryJob.batch_id == batch_id).with_for_update())
-                    if _job is None or _job.claim_token != _resume_claim_token:
-                        return  # takeover owns the batch; old worker marks nothing
-                _settle_interrupted(session, batch_id)
-                _set_meta(batch, phase="INTERRUPTED", failure="CORE_AUDIT_INTERRUPTED")
+
+        def _mark_interrupted():
+            # The fence wait belongs off the event loop, like every other
+            # claim-fence wait in this path.
+            with sessions() as session:
+                batch = _audit_batch(session, batch_id)
+                if batch:
+                    if resume:
+                        _job = session.scalar(select(ChannelAuditRetryJob).where(
+                            ChannelAuditRetryJob.batch_id == batch_id).with_for_update())
+                        if _job is None or _job.claim_token != _resume_claim_token:
+                            return  # takeover owns the batch; old worker marks nothing
+                    _settle_interrupted(session, batch_id)
+                    _set_meta(batch, phase="INTERRUPTED", failure="CORE_AUDIT_INTERRUPTED")
+
+        await asyncio.to_thread(_mark_interrupted)
 
 
 _RETRY_LEASE = _JOB_TIME_BUDGET
@@ -2333,21 +2358,28 @@ async def resume_due_audit_retries(*, sessions=independent_write_session,
     claim, so a deferred job stays SCHEDULED with its due time intact and
     no send is spent. Each claimed job resumes its own batch only."""
     now = _utc(now) if now is not None else _now()
-    with sessions() as session:
-        candidates = list(session.scalars(select(ChannelAuditRetryJob.batch_id).where(
-            or_((ChannelAuditRetryJob.status == "SCHEDULED")
-                & (ChannelAuditRetryJob.next_attempt_at <= now),
-                (ChannelAuditRetryJob.status == "CLAIMED")
-                & (ChannelAuditRetryJob.lease_until.is_not(None))
-                & (ChannelAuditRetryJob.lease_until <= now)),
-        ).order_by(ChannelAuditRetryJob.next_attempt_at, ChannelAuditRetryJob.batch_id)))
+    def _candidates():
+        with sessions() as session:
+            return list(session.scalars(select(ChannelAuditRetryJob.batch_id).where(
+                or_((ChannelAuditRetryJob.status == "SCHEDULED")
+                    & (ChannelAuditRetryJob.next_attempt_at <= now),
+                    (ChannelAuditRetryJob.status == "CLAIMED")
+                    & (ChannelAuditRetryJob.lease_until.is_not(None))
+                    & (ChannelAuditRetryJob.lease_until <= now)),
+            ).order_by(ChannelAuditRetryJob.next_attempt_at, ChannelAuditRetryJob.batch_id)))
+    candidates = await asyncio.to_thread(_candidates)
     ran = 0
     for batch_id in candidates:
-        with sessions() as session:
-            job = _retry_job_for(session, batch_id)
-            if job is None or _resume_deferred(session, job, now):
-                continue
-        claim = claim_due_audit_retry(sessions, batch_id=batch_id, now=now)
+        def _deferred(batch_id=batch_id):
+            with sessions() as session:
+                job = _retry_job_for(session, batch_id)
+                return job is None or _resume_deferred(session, job, now)
+        if await asyncio.to_thread(_deferred):
+            continue
+        # The claim UPDATE may wait on a settlement-held job row; that
+        # wait (advisory lock held) must not stall the event loop.
+        claim = await asyncio.to_thread(
+            claim_due_audit_retry, sessions, batch_id=batch_id, now=now)
         if claim is None:
             continue
         await execute_public_audit(
