@@ -13,8 +13,10 @@ const auditPhase = z.enum(["QUEUED", "READING", "PROCESSING", "FINISHED", "SOURC
 const priceSource = z.object({ name: z.string().min(1).nullable(), status: z.string().min(1), as_of: z.string().nullable() });
 // Why each non-auditable post could not be audited, split by the stage that
 // stopped it. Optional so receipts from an older Core (no stage detail) still
-// read; when present its counts must reconcile internally, and in a report
-// its total must equal non_auditable (checked on the report below).
+// read. A breakdown that is malformed, internally inconsistent, or whose
+// total does not equal the report's non_auditable is dropped alone (the
+// report transform below) and the display falls back to the original
+// non_auditable_reasons list; it never rejects the whole receipt.
 const failureStage = z.enum(["READER", "SOURCE_OR_TERMS", "REPLAY", "BUDGET", "OTHER_OR_UNKNOWN"]);
 const budgetEvidence = z.enum(["NO_SEND_PROVEN", "SAVED_RESPONSE", "SENT_NO_SAVED_RESPONSE", "EVIDENCE_INSUFFICIENT"]);
 const stageBreakdown = z.object({ count, reasons: z.record(z.string(), count) });
@@ -38,13 +40,14 @@ const report = z.object({
   excluded: count, non_auditable: count, fully_replayed: count, pending: count,
   coverage,
   exclusion_reasons: z.record(z.string(), count), non_auditable_reasons: z.record(z.string(), count),
-  failure_breakdown: failureBreakdown.optional(),
+  failure_breakdown: failureBreakdown.optional().catch(undefined),
   sample_outcomes: z.record(z.string(), count).nullable(),
-}).refine(r => r.excluded + r.denominator === r.observed && r.non_auditable + r.fully_replayed + r.pending === r.denominator
+}).transform(r => r.failure_breakdown !== undefined && r.failure_breakdown.total !== r.non_auditable
+  ? { ...r, failure_breakdown: undefined } : r)
+  .refine(r => r.excluded + r.denominator === r.observed && r.non_auditable + r.fully_replayed + r.pending === r.denominator
   && r.coverage.numerator === r.fully_replayed && r.coverage.denominator === r.denominator
   && (r.coverage_denominator === undefined || r.coverage_denominator === r.denominator)
-  && (r.calculated === undefined || r.calculated === r.fully_replayed)
-  && (r.failure_breakdown === undefined || r.failure_breakdown.total === r.non_auditable));
+  && (r.calculated === undefined || r.calculated === r.fully_replayed));
 // These optional fields already exist in Core's public audit item. If a saved
 // value cannot be read, keep the status/counts and omit that piece of evidence.
 const writtenLevel = z.string().regex(/^[0-9]+(?:\.[0-9]+)?$/);
@@ -122,8 +125,9 @@ const publicHistory = z.object({
     id: historyCursor, link: z.string().regex(PUBLIC_AUDIT_PROFILE_URL), phase: auditPhase,
     observed_at: z.string().nullable(), coverage_denominator: count.nullable(), coverage: coverage.nullable(),
     // Null = no report yet; absent on an older Core. Internal consistency
-    // only here: a history row carries no non_auditable count to match.
-    failure_breakdown: failureBreakdown.nullable().optional(),
+    // only here: a history row carries no non_auditable count to match. A
+    // malformed summary drops alone, never the whole history page.
+    failure_breakdown: failureBreakdown.nullable().optional().catch(undefined),
   }).refine(a => a.coverage === null ? a.coverage_denominator === null
     : a.coverage.denominator === a.coverage_denominator && a.coverage.numerator <= a.coverage.denominator)).max(20),
 });

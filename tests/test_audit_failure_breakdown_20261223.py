@@ -166,3 +166,64 @@ def test_failure_breakdown_never_changes_sample_publication_gate():
     without = {k: v for k, v in report.items() if k != "failure_breakdown"}
     assert without["coverage"] == {"numerator": 157, "denominator": 196}
     assert without["sample_outcomes"] == {"CLOSED_TARGETS": 157}
+
+
+def test_conflicting_reason_detail_pairs_are_unproven_and_keep_both_codes():
+    # Reviewer item (4) on the duplicate branch, proven on main too: the
+    # classifier ignored audit_detail outside EXTRACTION_UNAVAILABLE, so
+    # these pairs claimed a stage their own codes contradict.
+    conflicts = [
+        _item("NON_AUDITABLE", "CORE_REPLAY_UNAVAILABLE", message_id="1",
+              audit_detail="OWNER_PAUSED"),
+        _item("NON_AUDITABLE", "EXTRACTION_RATE_LIMITED", message_id="2",
+              audit_detail="READER_TIMED_OUT"),
+        # The rule is general, not the two named pairs: budget, source and
+        # partial-terms reasons likewise earn no stage beside a foreign or
+        # unknown detail, and no budget evidence is claimed either.
+        _item("NON_AUDITABLE", "AUDIT_TIME_BUDGET", message_id="3",
+              audit_detail="READER_TIMED_OUT", ai_read_sends=0),
+        _item("NON_AUDITABLE", "TEXT_OR_TIMESTAMP_UNAVAILABLE", message_id="4",
+              audit_detail="READER_NOT_AVAILABLE"),
+        _item("NON_AUDITABLE", "DIRECTION_MISSING", message_id="5",
+              audit_detail="OWNER_PAUSED", partial_reasons=["direction_missing"]),
+        _item("NON_AUDITABLE", "REPLAY_NOT_FULLY_RESOLVED", message_id="6",
+              audit_detail="NOT_A_KNOWN_DETAIL"),
+    ]
+    for item in conflicts:
+        assert audit._failure_stage(item) == ("OTHER_OR_UNKNOWN", None), item
+        tagged = audit._with_failure_stage(item)
+        # Both original codes survive untouched on the row.
+        assert tagged["reason"] == item["reason"]
+        assert tagged["audit_detail"] == item["audit_detail"]
+        assert tagged["failure_stage"] == "OTHER_OR_UNKNOWN"
+        assert "budget_evidence" not in tagged
+    breakdown = audit._failure_breakdown(conflicts)
+    assert breakdown["total"] == len(conflicts)
+    assert breakdown["stages"]["OTHER_OR_UNKNOWN"]["count"] == len(conflicts)
+    # The histogram keeps each original reason code under the unproven stage.
+    assert breakdown["stages"]["OTHER_OR_UNKNOWN"]["reasons"] == {
+        item["reason"]: 1 for item in conflicts}
+    for stage in ("READER", "SOURCE_OR_TERMS", "REPLAY", "BUDGET"):
+        assert breakdown["stages"][stage]["count"] == 0
+    # Compatible pairs keep exactly their accepted main stages, including
+    # OWNER_PAUSED beside its own reason staying unproven (not a provider
+    # failure and not a replay claim).
+    compatible = [
+        (_item("NON_AUDITABLE", "EXTRACTION_RATE_LIMITED",
+               audit_detail="READER_REQUEST_LIMIT"), ("READER", None)),
+        (_item("NON_AUDITABLE", "EXTRACTION_RATE_LIMITED",
+               audit_detail="READ_SKIPPED_REQUEST_LIMIT"), ("READER", None)),
+        (_item("NON_AUDITABLE", "EXTRACTION_UNAVAILABLE",
+               audit_detail="READER_TIMED_OUT"), ("READER", None)),
+        (_item("NON_AUDITABLE", "EXTRACTION_UNAVAILABLE",
+               audit_detail="OWNER_PAUSED"), ("OTHER_OR_UNKNOWN", None)),
+        (_item("NON_AUDITABLE", "TEXT_OR_TIMESTAMP_UNAVAILABLE",
+               audit_detail="PUBLIC_TEXT_MISSING"), ("SOURCE_OR_TERMS", None)),
+        (_item("NON_AUDITABLE", "STANDALONE_LEVELS_NOT_PROVEN",
+               audit_detail="READER_NO_STANDALONE_PLAN"), ("SOURCE_OR_TERMS", None)),
+        (_item("NON_AUDITABLE", "AUDIT_TIME_BUDGET", ai_read_sends=0),
+         ("BUDGET", "NO_SEND_PROVEN")),
+        (_item("NON_AUDITABLE", "CORE_REPLAY_UNAVAILABLE"), ("REPLAY", None)),
+    ]
+    for item, expected in compatible:
+        assert audit._failure_stage(item) == expected, item
