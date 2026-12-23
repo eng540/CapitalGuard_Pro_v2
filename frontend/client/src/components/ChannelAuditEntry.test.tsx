@@ -765,3 +765,111 @@ describe("recorded frame comparison requires all three limits", () => {
       .toMatch(/تختلف حدود العينتين/);
   });
 });
+
+describe("saved failure stage breakdown", () => {
+  const breakdown: NonNullable<PublicChannelAudit["report"]["failure_breakdown"]> = {
+    total: 45,
+    stages: {
+      READER: { count: 10, reasons: { EXTRACTION_UNAVAILABLE: 10 } },
+      SOURCE_OR_TERMS: { count: 4, reasons: { EDIT_MARKER_VISIBLE: 4 } },
+      REPLAY: { count: 20, reasons: { REPLAY_NOT_FULLY_RESOLVED: 20 } },
+      BUDGET: { count: 11, reasons: { AUDIT_TIME_BUDGET: 11 }, budget_evidence: {
+        NO_SEND_PROVEN: 3, SAVED_RESPONSE: 5, SENT_NO_SAVED_RESPONSE: 2, EVIDENCE_INSUFFICIENT: 1 } },
+      OTHER_OR_UNKNOWN: { count: 0, reasons: {} },
+    },
+  };
+  const staged: PublicChannelAudit = { ...saved,
+    report: { ...saved.report, failure_breakdown: breakdown },
+    items: [
+      { message_id: "61", state: "NON_AUDITABLE", reason: "AUDIT_TIME_BUDGET",
+        failure_stage: "BUDGET", budget_evidence: "SAVED_RESPONSE" },
+      { message_id: "62", state: "NON_AUDITABLE", reason: "EXTRACTION_UNAVAILABLE", failure_stage: "READER" },
+    ] };
+  const stageHeadings = ["مرحلة قراءة الذكاء: 10", "نص المنشور أو شروطه غير المثبتة: 4",
+    "المحاكاة أو شروط بدئها وبياناتها: 20", "مهلة التدقيق: 11"];
+
+  it("shows_saved_reason_stages_on_web_and_telegram_without_resubmitting", () => {
+    // One component serves Web and the Telegram Mini App, so both surfaces
+    // render these same sections from the saved receipt.
+    const direct = render(<ChannelAuditResult result={staged} />);
+    for (const heading of stageHeadings) expect(screen.getByText(heading)).toBeTruthy();
+    direct.unmount();
+
+    mock.publicHistory.mockReturnValue({ data: { limit: 20, next_before_id: null, audits: [
+      { id: 91, link: saved.link, phase: "FINISHED", observed_at: saved.observed_at,
+        coverage_denominator: 53, coverage: { numerator: 8, denominator: 53 }, failure_breakdown: breakdown },
+    ] }, refetch: mock.refresh });
+    mock.publicStatus.mockImplementation(({ auditId }: { auditId?: number }) =>
+      response(auditId === 91 ? staged : null));
+    render(<ChannelAuditEntry {...props} />);
+    fireEvent.click(screen.getByRole("button", { name: "سجل تدقيقاتي المحفوظة" }));
+    const row = screen.getByText(saved.link).closest("li")!;
+    expect(within(row).getByText(/تعذر التدقيق حسب المرحلة: مرحلة قراءة الذكاء: 10/)).toBeTruthy();
+    expect(within(row).getByText(/مهلة التدقيق: 11/)).toBeTruthy();
+    expect(within(row).queryByText(/مرحلة غير مثبتة من الإيصال/)).toBeNull();
+
+    fireEvent.click(within(row).getByRole("link", { name: "فتح إيصال التدقيق 91" }));
+    // Opening the saved receipt is the existing read only: no start, no resubmit.
+    expect(mock.start).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: startLabel })).toBeNull();
+    expect(mock.publicStatus).toHaveBeenLastCalledWith({ scopeKey: props.scopeKey, auditId: 91 }, expect.anything());
+
+    expect(screen.getByText("لماذا تعذر التدقيق؟")).toBeTruthy();
+    for (const heading of stageHeadings) expect(screen.getByText(heading)).toBeTruthy();
+    expect(screen.queryByText(/مرحلة غير مثبتة من الإيصال/)).toBeNull();
+    expect(screen.getByText("لم تتوفر نتيجة قراءة: 10")).toBeTruthy();
+    expect(screen.getByText("تعديل ظاهر في Telegram: 4")).toBeTruthy();
+    expect(screen.getByText("بيانات أو نتيجة المحاكاة غير مكتملة: 20")).toBeTruthy();
+    expect(screen.getByText("انتهت مهلة التدقيق: 11")).toBeTruthy();
+    expect(screen.getByText("انتهت المهلة قبل أي إرسال مثبت إلى القارئ: 3")).toBeTruthy();
+    expect(screen.getByText("انتهت المهلة بعد رد قراءة محفوظ، ولا يثبت ذلك اكتمال المحاكاة: 5")).toBeTruthy();
+    expect(screen.getByText("أُرسل إلى القارئ دون رد محفوظ، ولا يثبت ذلك اكتمال القراءة: 2")).toBeTruthy();
+    expect(screen.getByText("دليل الإرسال والرد غير كافٍ لتحديد موضع انتهاء المهلة: 1")).toBeTruthy();
+    expect(screen.queryByText(/READER|SOURCE_OR_TERMS|REPLAY|BUDGET|OTHER_OR_UNKNOWN|NO_SEND_PROVEN|SAVED_RESPONSE/)).toBeNull();
+
+    const budgetRow = within(document.getElementById("audit-91-post-61")!);
+    expect(budgetRow.getByText("مرحلة تعذر التدقيق: مهلة التدقيق")).toBeTruthy();
+    expect(budgetRow.getByText("انتهت المهلة بعد رد قراءة محفوظ، ولا يثبت ذلك اكتمال المحاكاة")).toBeTruthy();
+    const readerRow = within(document.getElementById("audit-91-post-62")!);
+    expect(readerRow.getByText("مرحلة تعذر التدقيق: مرحلة قراءة الذكاء")).toBeTruthy();
+    expect(mock.start).not.toHaveBeenCalled();
+  });
+
+  it("keeps_legacy_reason_details_when_stage_breakdown_is_missing", () => {
+    const zeroStage = { count: 0, reasons: {} };
+    const emptyBreakdown = { total: 0, stages: { READER: zeroStage, SOURCE_OR_TERMS: zeroStage,
+      REPLAY: zeroStage, OTHER_OR_UNKNOWN: zeroStage,
+      BUDGET: { ...zeroStage, budget_evidence: { NO_SEND_PROVEN: 0, SAVED_RESPONSE: 0,
+        SENT_NO_SAVED_RESPONSE: 0, EVIDENCE_INSUFFICIENT: 0 } } } };
+    const historyRow = (id: number, extra: object) => ({ id, link: `https://t.me/fixture_${id}`,
+      phase: "FINISHED", observed_at: saved.observed_at, coverage_denominator: 53,
+      coverage: { numerator: 8, denominator: 53 }, ...extra });
+    mock.publicHistory.mockReturnValue({ data: { limit: 20, next_before_id: null, audits: [
+      historyRow(70, { failure_breakdown: null }),
+      historyRow(71, {}),
+      historyRow(72, { failure_breakdown: emptyBreakdown }),
+    ] }, refetch: mock.refresh });
+    mock.publicStatus.mockReturnValue(response({ ...saved, items: [
+      { message_id: "61", state: "NON_AUDITABLE", reason: "EXTRACTION_UNAVAILABLE" },
+      { message_id: "62", state: "PENDING", reason: "WAITING" },
+    ] }));
+    const { container } = render(<ChannelAuditEntry {...props} />);
+
+    expect(screen.getByText("لماذا تعذر التدقيق؟")).toBeTruthy();
+    expect(screen.getByText("لا يتوفر تفصيل المرحلة لهذا الإيصال.")).toBeTruthy();
+    expect(screen.getByText("تعديل ظاهر في Telegram: 4")).toBeTruthy();
+    expect(screen.getByText("تعذر إثبات مستويات توصية مستقلة: 41")).toBeTruthy();
+    for (const label of ["مرحلة قراءة الذكاء", "نص المنشور أو شروطه غير المثبتة",
+      "المحاكاة أو شروط بدئها وبياناتها", "مهلة التدقيق", "مرحلة غير مثبتة من الإيصال"]) {
+      expect(screen.queryByText(new RegExp(label))).toBeNull();
+    }
+    expect(container.textContent).not.toContain("غير مقروء");
+
+    fireEvent.click(screen.getByRole("button", { name: "سجل تدقيقاتي المحفوظة" }));
+    // Null and absent both declare the missing detail; neither invents a split.
+    expect(screen.getAllByText("لا يتوفر تفصيل المرحلة")).toHaveLength(2);
+    expect(screen.getByText("لا بنود تعذر تدقيق في هذا الإيصال.")).toBeTruthy();
+    expect(container.textContent).not.toContain("غير مقروء");
+    expect(mock.start).not.toHaveBeenCalled();
+  });
+});

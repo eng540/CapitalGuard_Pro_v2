@@ -11,7 +11,7 @@ import { channelAuditScopeLimits, channelAuditSimulationWindows } from "@shared/
 import { PUBLIC_AUDIT_PROFILE_URL } from "@shared/public-audit-link";
 import { ReplayCoverageReading } from "./ReplayCoverageNotice";
 import { ChannelAuditLinkCheck } from "./ChannelAuditLinkCheck";
-import type { ForwardChannelAudit, PublicChannelAudit } from "../../../server/channel-audit";
+import type { AuditFailureBreakdown, ForwardChannelAudit, PublicChannelAudit } from "../../../server/channel-audit";
 import type { CoreAnalystPublicationStatus } from "../../../server/core-adapter";
 
 const active = (phase?: string) => phase === "QUEUED" || phase === "READING" || phase === "PROCESSING";
@@ -53,6 +53,59 @@ const reasons: Record<string, string> = {
   NOT_ACTIVATED: "لم يتفعّل الدخول",
   WAITING: "بانتظار المعالجة", REPLAY_MEASURED: "اكتملت المحاكاة المسجّلة",
 };
+
+// One Arabic title per failure stage, shared by the result, each item row and
+// the history summary on Web and in the Telegram Mini App (same component).
+const failureStageCopy = [
+  ["READER", "مرحلة قراءة الذكاء"],
+  ["SOURCE_OR_TERMS", "نص المنشور أو شروطه غير المثبتة"],
+  ["REPLAY", "المحاكاة أو شروط بدئها وبياناتها"],
+  ["BUDGET", "مهلة التدقيق"],
+  ["OTHER_OR_UNKNOWN", "مرحلة غير مثبتة من الإيصال"],
+] as const;
+const failureStageLabel = new Map<string, string>(failureStageCopy);
+const budgetEvidenceCopy = [
+  ["NO_SEND_PROVEN", "انتهت المهلة قبل أي إرسال مثبت إلى القارئ"],
+  ["SAVED_RESPONSE", "انتهت المهلة بعد رد قراءة محفوظ، ولا يثبت ذلك اكتمال المحاكاة"],
+  ["SENT_NO_SAVED_RESPONSE", "أُرسل إلى القارئ دون رد محفوظ، ولا يثبت ذلك اكتمال القراءة"],
+  ["EVIDENCE_INSUFFICIENT", "دليل الإرسال والرد غير كافٍ لتحديد موضع انتهاء المهلة"],
+] as const;
+const budgetEvidenceLabel = new Map<string, string>(budgetEvidenceCopy);
+const reasonLabel = (key: string) => Object.hasOwn(reasons, key) ? reasons[key] : "سبب آخر مسجل";
+
+function FailureBreakdown({ breakdown, legacyReasons }: {
+  breakdown: AuditFailureBreakdown | undefined; legacyReasons: Record<string, number>;
+}) {
+  if (!breakdown) return <>
+    <p className="mt-1 text-muted-foreground">لا يتوفر تفصيل المرحلة لهذا الإيصال.</p>
+    <ul>{Object.entries(legacyReasons).map(([key, n]) => <li key={key}>{reasonLabel(key)}: {n}</li>)}</ul>
+  </>;
+  return <div className="mt-1 space-y-2">
+    {failureStageCopy.map(([stage, label]) => {
+      const detail = breakdown.stages[stage];
+      if (detail.count === 0) return null;
+      return <div key={stage}>
+        <h5 className="font-medium">{label}: {detail.count}</h5>
+        <ul className="list-inside list-disc">
+          {Object.entries(detail.reasons).filter(([, n]) => n > 0)
+            .map(([key, n]) => <li key={key}>{reasonLabel(key)}: {n}</li>)}
+        </ul>
+        {stage === "BUDGET" && <ul className="list-inside list-disc">
+          {budgetEvidenceCopy.map(([evidence, text]) => breakdown.stages.BUDGET.budget_evidence[evidence] > 0
+            ? <li key={evidence}>{text}: {breakdown.stages.BUDGET.budget_evidence[evidence]}</li> : null)}
+        </ul>}
+      </div>;
+    })}
+  </div>;
+}
+
+function HistoryFailureSummary({ breakdown }: { breakdown: AuditFailureBreakdown | null | undefined }) {
+  if (!breakdown) return <p className="text-muted-foreground">لا يتوفر تفصيل المرحلة</p>;
+  if (breakdown.total === 0) return <p className="text-muted-foreground">لا بنود تعذر تدقيق في هذا الإيصال.</p>;
+  const stages = failureStageCopy.filter(([stage]) => breakdown.stages[stage].count > 0)
+    .map(([stage, label]) => `${label}: ${breakdown.stages[stage].count}`);
+  return <p className="text-muted-foreground">تعذر التدقيق حسب المرحلة: {stages.join(" · ")}</p>;
+}
 
 function Stamp({ value }: { value: string | null }) {
   if (!value) return <>غير متاح</>;
@@ -216,6 +269,10 @@ function AuditItemRow({ result, item, knownState }: { result: PublicChannelAudit
       <span className="text-xs text-muted-foreground">{!knownState ? "دخوله في مقام التغطية غير مؤكد" : item.state === "EXCLUDED" ? "خارج مقام التغطية" : "داخل مقام التغطية"}</span>
     </div>
     <p className="mt-1 text-muted-foreground">{Object.hasOwn(reasons, item.reason) ? reasons[item.reason] : "سبب آخر مسجل"}</p>
+    {item.state === "NON_AUDITABLE" && item.failure_stage && failureStageLabel.has(item.failure_stage) &&
+      <p className="mt-1 text-sm">مرحلة تعذر التدقيق: {failureStageLabel.get(item.failure_stage)}</p>}
+    {item.state === "NON_AUDITABLE" && item.budget_evidence && budgetEvidenceLabel.has(item.budget_evidence) &&
+      <p className="mt-1 text-sm text-muted-foreground">{budgetEvidenceLabel.get(item.budget_evidence)}</p>}
     {explanation && <p className="mt-1 text-sm text-muted-foreground">{explanation}</p>}
     <details className="mt-2 text-xs text-muted-foreground">
       <summary className="cursor-pointer font-medium text-cyan-100">الدليل المسجّل</summary>
@@ -374,7 +431,8 @@ export function ChannelAuditResult({ result }: { result: PublicChannelAudit | Fo
     {'ai_cost' in result ? (result.ai_cost ? <p className="mt-1 text-muted-foreground">كلفة قراءة الذكاء المقاسة: أُرسل {result.ai_cost.posts_sent_to_reader} منشوراً إلى القارئ من مقام {result.ai_cost.denominator} (مشاهد {result.ai_cost.observed})، بمجموع {result.ai_cost.reader_sends} إرسالاً وبحد أقصى {result.ai_cost.max_reader_sends_per_post} إرسالات للمنشور الواحد.</p> : <p className="mt-1 text-muted-foreground">كلفة قراءة الذكاء لهذا الإيصال: غير مقاسة؛ لم يُسجّل عدد المنشورات المرسلة إلى القارئ عند إنشائه.</p>) : null}
     <AuditCoverageCounts report={report}/>
     {report.excluded > 0 && <><h4 className="mt-3 font-medium">أسباب الاستبعاد</h4><ul>{tallies(report.exclusion_reasons)}</ul></>}
-    {report.non_auditable > 0 && <><h4 className="mt-3 font-medium">لماذا تعذر التدقيق؟</h4><ul>{tallies(report.non_auditable_reasons)}</ul></>}
+    {report.non_auditable > 0 && <><h4 className="mt-3 font-medium">لماذا تعذر التدقيق؟</h4>
+      <FailureBreakdown breakdown={report.failure_breakdown} legacyReasons={report.non_auditable_reasons} /></>}
     {summaryPresent ? <><h4 className="mt-3 font-medium">نتائج المحاكاة المكتملة في هذه العينة فقط</h4><ul>{tallies(report.sample_outcomes ?? {})}</ul></>
       : <p className="mt-3 text-muted-foreground">{isPublic ? `لا يظهر ملخص أداء قبل اكتمال النطاق وكفاية العينة: ${result.min_sample} محاكاة كاملة على الأقل وتغطية ${result.min_coverage_percent}٪ من مقام التغطية.` : "هذه نتيجة رسالة واحدة؛ لا يصدر منها ملخص أداء لقناة."}</p>}
     <details className="mt-3"><summary>مصادر الأسعار من Core</summary>
@@ -572,6 +630,7 @@ function SavedAuditHistoryPage({ scopeKey, position, heading, onPage, onOpenRece
                 <div><dt className="inline text-muted-foreground">مقام التغطية: </dt><dd className="inline"><bdi>{audit.coverage_denominator}</bdi></dd></div>
                 <div><dt className="inline text-muted-foreground">تغطية المحاكاة: </dt><dd className="inline"><bdi>{audit.coverage.denominator > 0 ? `${audit.coverage.numerator} من ${audit.coverage.denominator}` : "لا مقام"}</bdi></dd></div>
               </dl>}
+            <HistoryFailureSummary breakdown={audit.failure_breakdown} />
           </li>)}
         </ol>}
     </>}
