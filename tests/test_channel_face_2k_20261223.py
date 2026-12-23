@@ -773,19 +773,106 @@ async def test_plan_expiry_worker_sends_reply_and_card_update(db_session, monkey
     assert (await outbox._deliver_one(update.id, repo._to_entity(row)))['bucket'] == 'success'
 
 
-def test_expiry_sweep_from_pending_enqueues_reply_and_update(db_session):
-    from unittest.mock import MagicMock
+@pytest.mark.asyncio
+async def test_plan_expiry_sweep_no_autoflush_worker_sends_reply_and_update(
+        db_session, monkeypatch):
+    """Reviewer proof (2026-12-23): published PLAN, PENDING, production
+    session settings (autoflush=False, infrastructure/db/base.py:57).
+    The sweep must make EXPIRED visible to the outbox enqueue query in the
+    same transaction, and the worker must then accept both rows. Fails on
+    19aba504 (no flush: REPLY never enqueued), passes with the flush."""
+    from contextlib import contextmanager
+    from unittest.mock import AsyncMock, MagicMock
+    from capitalguard.domain.entry_plan import EntryPlan
     from capitalguard.application.services.pending_reminder_service import expire_due_pending
+    from capitalguard.application.services.publication_outbox_service import PublicationOutboxService
     from capitalguard.infrastructure.db.models import PublicationDelivery, PublishedMessage
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
     row = _db_rec(db_session)
+    row.market, row.side = "Spot", "LONG"
+    row.native_order_kind = "PLAN"
+    row.native_acceptance_revision = "telegram-plan:expiry-sweep-no-autoflush"
+    row.entry_plan_terms = EntryPlan.from_terms([{"price": 46307}]).as_terms()
     row.status = row.status.PENDING
     row.valid_until = datetime(2020, 1, 1, tzinfo=timezone.utc)
     db_session.add(PublishedMessage(recommendation_id=row.id, telegram_channel_id=-100111,
                                     telegram_message_id=45))
+    db_session.add(PublicationDelivery(
+        recommendation_id=row.id, telegram_channel_id=-100111, telegram_message_id=45,
+        operation="CREATE", status="SENT", idempotency_key=f"create:{row.id}",
+        payload_json={}))
     db_session.commit()
     notifier = MagicMock(); notifier.bot_username = "FixtureBot"
+    notifier.post_notification_reply = AsyncMock(return_value=46)
+    notifier.edit_recommendation_card_by_ids = AsyncMock(return_value=True)
+    notifier.observed_trade_card_quote = MagicMock(return_value=None)
+    # Production session configuration from here on: no autoflush.
+    db_session.autoflush = False
     assert expire_due_pending(db_session, datetime(2026, 12, 23, tzinfo=timezone.utc),
                               notifier=notifier) == 1
-    ops = {d.operation for d in db_session.query(PublicationDelivery)
-           .filter_by(recommendation_id=row.id).all()}
-    assert ops == {"REPLY", "UPDATE"}
+    db_session.autoflush = True
+    deliveries = {d.operation: d for d in db_session.query(PublicationDelivery)
+                  .filter_by(recommendation_id=row.id).all()
+                  if d.operation in ("REPLY", "UPDATE")}
+    assert set(deliveries) == {"REPLY", "UPDATE"}
+    repo = RecommendationRepository()
+    outbox = PublicationOutboxService(repo, notifier)
+    @contextmanager
+    def scope():
+        yield db_session
+    monkeypatch.setattr(
+        'capitalguard.application.services.publication_outbox_service.session_scope', scope)
+    entity = repo._to_entity(row)
+    assert (await outbox._deliver_one(deliveries["REPLY"].id, entity))['bucket'] == 'success'
+    assert (await outbox._deliver_one(deliveries["UPDATE"].id, entity))['bucket'] == 'success'
+
+
+@pytest.mark.asyncio
+async def test_plan_pending_expiry_sweep_no_autoflush_worker_sends(db_session, monkeypatch):
+    """Reviewer case: PLAN published PENDING -> sweep (autoflush=False)
+    -> worker accepts expiry reply and card update."""
+    from contextlib import contextmanager
+    from unittest.mock import AsyncMock, MagicMock
+    from sqlalchemy.orm import Session
+    from capitalguard.domain.entry_plan import EntryPlan
+    from capitalguard.application.services.pending_reminder_service import expire_due_pending
+    from capitalguard.application.services.publication_outbox_service import PublicationOutboxService
+    from capitalguard.infrastructure.db.models import PublicationDelivery, PublishedMessage
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
+    row = _db_rec(db_session)
+    row.market, row.side = "Spot", "LONG"
+    row.native_order_kind = "PLAN"
+    row.native_acceptance_revision = "telegram-plan:expiry-sweep"
+    row.entry_plan_terms = EntryPlan.from_terms([{"price": 46307}]).as_terms()
+    row.status = row.status.PENDING
+    row.valid_until = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    db_session.add(PublishedMessage(recommendation_id=row.id, telegram_channel_id=-100111,
+                                    telegram_message_id=45))
+    db_session.add(PublicationDelivery(
+        recommendation_id=row.id, telegram_channel_id=-100111, telegram_message_id=45,
+        operation="CREATE", status="SENT", idempotency_key=f"create:{row.id}", payload_json={}))
+    db_session.commit()
+    notifier = MagicMock(); notifier.bot_username = "FixtureBot"
+    notifier.post_notification_reply = AsyncMock(return_value=46)
+    notifier.edit_recommendation_card_by_ids = AsyncMock(return_value=True)
+    notifier.observed_trade_card_quote = MagicMock(return_value=None)
+    sweep_session = Session(bind=db_session.get_bind(), autoflush=False)
+    try:
+        assert expire_due_pending(sweep_session, datetime(2026, 12, 23, tzinfo=timezone.utc),
+                                  notifier=notifier) == 1
+    finally:
+        sweep_session.close()
+    rows = (db_session.query(PublicationDelivery)
+            .filter_by(recommendation_id=row.id)
+            .filter(PublicationDelivery.operation.in_(("REPLY", "UPDATE"))).all())
+    assert {d.operation for d in rows} == {"REPLY", "UPDATE"}
+    repo = RecommendationRepository()
+    outbox = PublicationOutboxService(repo, notifier)
+    @contextmanager
+    def scope():
+        yield db_session
+    monkeypatch.setattr(
+        'capitalguard.application.services.publication_outbox_service.session_scope', scope)
+    db_session.refresh(row)
+    for delivery in rows:
+        assert (await outbox._deliver_one(delivery.id, repo._to_entity(row)))['bucket'] == 'success'
