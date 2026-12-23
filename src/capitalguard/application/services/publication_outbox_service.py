@@ -734,7 +734,7 @@ class PublicationOutboxService:
                     if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _params.values()):
                         source_options = {k: v for k, v in source_options.items() if k in _params}
                 except (TypeError, ValueError) as exc:
-                    logger.warning("notifier signature unreadable, passing face options: %s", exc)
+                    logger.warning("notifier signature unreadable, passing face options: %s", type(exc).__name__)
 
             if operation == PublicationDeliveryOperation.CREATE.value:
                 from capitalguard.interfaces.telegram.keyboards import public_channel_keyboard
