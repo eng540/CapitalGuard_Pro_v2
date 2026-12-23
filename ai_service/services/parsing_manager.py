@@ -110,6 +110,8 @@ class ParsingManager:
                     self.parsed_data = None
             except Exception as e:
                 # An unexpected exception is a service failure, not "no signal": give it a code (type-only log).
+                if getattr(e, "provider_usage", None) is not None:
+                    self.provider_usage = e.provider_usage
                 log.error("LLM parser failed unexpectedly (%s)", type(e).__name__)
                 self.error_code = "llm_unexpected"
                 self.parser_path_used = "failed"

@@ -616,6 +616,10 @@ async def parse_with_llm(text: str, *, historical_study: bool = False,
     usage = begin_provider_usage()
     try:
         result = await _parse_with_configured_routes(text, **reader_context)
+    except BaseException as exc:
+        # Provider attempts already spent stay measured on the failure.
+        exc.provider_usage = provider_usage_summary(usage)
+        raise
     finally:
         end_provider_usage()
     result = result if result is not None else {"__error_code__": "provider_unavailable"}

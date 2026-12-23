@@ -78,6 +78,22 @@ class _AuditQuotaPause(Exception):
     """Quota wait is job scheduling, never reader-attempt time."""
 
 
+class _AuditOwnerPause(Exception):
+    """Owner paused channel audit; no attempt is burned."""
+
+
+class _AuditClaimLost(Exception):
+    """A newer worker owns this resume; the old one must not send/write."""
+
+
+# Set by execute_public_audit: () -> bool owner-paused (DB-read, cached),
+# and (receipt_id, sends) -> persist the attempt before the send leaves.
+_AUDIT_OWNER_PAUSED: contextvars.ContextVar = contextvars.ContextVar(
+    "audit_owner_paused", default=None)
+_AUDIT_ATTEMPT_PERSIST: contextvars.ContextVar = contextvars.ContextVar(
+    "audit_attempt_persist", default=None)
+
+
 async def _guard_attempt():
     """Checked before every Core reader request, Core retries included.
 
@@ -96,11 +112,21 @@ async def _guard_attempt():
         raise _AuditQuotaPause
     if _AUDIT_PROBE_NEEDED and _AUDIT_PROBE_HOLDER.get() != _AUDIT_PROBE_GENERATION:
         raise _AuditQuotaPause
+    paused_check = _AUDIT_OWNER_PAUSED.get()
+    if paused_check is not None and paused_check():
+        raise _AuditOwnerPause
     attempts = _AUDIT_ATTEMPTS.get()
     if attempts is not None:
-        if attempts.get("sends", 0) >= MAX_READER_SENDS_PER_POST:
+        cap = min(MAX_READER_SENDS_PER_POST, attempts.get("send_cap") or MAX_READER_SENDS_PER_POST)
+        if attempts.get("sends", 0) >= cap:
             raise _AuditAttemptsExhausted
         attempts["sends"] = attempts.get("sends", 0) + 1
+        persist = _AUDIT_ATTEMPT_PERSIST.get()
+        if persist is not None and attempts.get("receipt_id") is not None:
+            # The attempt and its unknown measurement survive a crash
+            # after the send but before settlement: the cap can never be
+            # re-spent and the spend never vanishes from the account.
+            persist(attempts["receipt_id"], attempts["sends"])
         # Separate name for the same measured unit: Core requests. Actual
         # provider calls are only ever taken from a measurement returned
         # with the reading (see _measured_provider_calls); absent that
@@ -261,6 +287,23 @@ _PROVIDER_UNREAD_REASONS = frozenset({
     "EXTRACTION_UNAVAILABLE", "EXTRACTION_RATE_LIMITED", "AUDIT_TIME_BUDGET",
     "CORE_REPLAY_UNAVAILABLE", "NO_REPLAY_RECORDED",
 })
+# Only truly-unread rows may spend another paid reader send on resume.
+# A replay-only failure (CORE_REPLAY_UNAVAILABLE / NO_REPLAY_RECORDED)
+# already has its reading; re-reading it would pay twice for one post.
+_RETRYABLE_UNREAD_REASONS = frozenset({
+    "EXTRACTION_UNAVAILABLE", "EXTRACTION_RATE_LIMITED",
+})
+
+
+def _retryable_unread(item):
+    if item.get("state") != "NON_AUDITABLE":
+        return False
+    if item.get("reason") in _RETRYABLE_UNREAD_REASONS:
+        return True
+    # Budget expiry before any send is unread; after a send the reading
+    # may exist, so it is never re-paid.
+    return (item.get("reason") == "AUDIT_TIME_BUDGET"
+            and not (item.get("ai_read_sends") or 0))
 
 
 def audit_state(items, *, phase=None, scope_complete=False, retry_available=False):
@@ -467,14 +510,19 @@ def reserve_public_audit(session, *, actor_id: int, source: PublicChannelSource,
     query, _ = _unreleased_audits(HistoricalImportBatch.requested_by_user_id,
                                   HistoricalImportBatch.created_at)
     active_rows = list(session.execute(
-        query.order_by(HistoricalImportBatch.created_at).limit(MAX_ACTIVE_AUDITS_GLOBAL)))
+        query.add_columns(HistoricalImportBatch.id)
+        .order_by(HistoricalImportBatch.created_at).limit(MAX_ACTIVE_AUDITS_GLOBAL)))
     active_actors = [row[0] for row in active_rows]
     # A claimed PARTIAL resume is a running audit too: it holds the same
     # 3.3 slots (one per account, two global) while its lease is live.
-    for job_actor, lease_until in session.execute(select(
-            ChannelAuditRetryJob.actor_id, ChannelAuditRetryJob.lease_until).where(
+    active_batch_ids = {row[2] for row in active_rows} if active_rows and len(active_rows[0]) > 2 else set()
+    for job_batch, job_actor, lease_until in session.execute(select(
+            ChannelAuditRetryJob.batch_id, ChannelAuditRetryJob.actor_id,
+            ChannelAuditRetryJob.lease_until).where(
             ChannelAuditRetryJob.status == "CLAIMED")):
-        if lease_until is not None and _utc(lease_until) > now:
+        # A live resume counts once, whether seen via its PROCESSING
+        # batch, its CLAIMED job, or both.
+        if job_batch not in active_batch_ids and lease_until is not None and _utc(lease_until) > now:
             active_actors.append(job_actor)
     def _slot_wait(rows):
         # Proven wait: the declared job budget from the oldest holding
@@ -814,10 +862,17 @@ def _ai_cost(items, meta):
         ((i.get("provider_usage") or {}).get("unavailable_reason")
          for i in sent_items
          if (i.get("provider_usage") or {}).get("unavailable_reason")), None)
+    if len(currencies) > 1:
+        unavailable_reason = "PROVIDER_COST_CURRENCY_MISMATCH"
     if sent_items and not tokens_complete and not unavailable_reason:
         unavailable_reason = "PROVIDER_USAGE_NOT_REPORTED"
     elif sent_items and tokens_complete and not cost_complete and not unavailable_reason:
         unavailable_reason = "PROVIDER_COST_NOT_REPORTED"
+    # Proven zero: every post settled with zero sends is a complete
+    # measurement of nothing, distinct from an absent measurement.
+    proven_zero = bool(items) and len(sends) == len(items) and not sent_items
+    if proven_zero:
+        tokens, cost, unavailable_reason = 0, 0.0, None
     return {"posts_sent_to_reader": sum(1 for value in sends if value > 0),
             # Core requests to the reader service (reader_sends kept as the
             # established name for the same measured unit).
@@ -830,7 +885,8 @@ def _ai_cost(items, meta):
             "provider_cost": cost,
             "provider_cost_currency": (next(iter(currencies)) if cost_complete and currencies else None),
             "provider_usage_unavailable_reason": (
-                None if tokens_complete and cost_complete else unavailable_reason),
+                None if proven_zero or (tokens_complete and cost_complete)
+                else unavailable_reason),
             "denominator": report["denominator"], "observed": report["observed"],
             "max_reader_sends_per_post": MAX_READER_SENDS_PER_POST}
 
@@ -1664,8 +1720,7 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                     item = _saved_public_item(
                         row.source_message_id,
                         (row.metadata_json or {}).get("channel_audit_item"))
-                    if (item.get("state") == "NON_AUDITABLE"
-                            and item.get("reason") in _PROVIDER_UNREAD_REASONS
+                    if (_retryable_unread(item)
                             and (item.get("ai_read_sends") or 0) < MAX_READER_SENDS_PER_POST):
                         classified.append((row.id, row.raw_text, None, item))
                 _set_meta(batch, phase="PROCESSING")
@@ -1736,6 +1791,39 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
             _AUDIT_PROBE_NEEDED = True
         probe_lock = _AUDIT_PROBE_LOCK
         state = {"block": None, "disabled": False, "workers": _AUDIT_READER_WORKERS}
+        _pause_cache = {"at": None, "value": False}
+        def _owner_paused():
+            now = _now()
+            if _pause_cache["at"] is None or (now - _pause_cache["at"]).total_seconds() >= 2:
+                with sessions() as _session:
+                    _pause_cache["value"] = channel_audit_globally_paused(_session)
+                _pause_cache["at"] = now
+            return _pause_cache["value"]
+        def _persist_attempt(receipt_id, sends):
+            with sessions() as _session:
+                if resume:
+                    _job = _retry_job_for(_session, batch_id)
+                    if _job is None or _job.claim_token != _resume_claim_token:
+                        raise _AuditClaimLost
+                _receipt = _session.get(HistoricalForwardReceipt, receipt_id)
+                if _receipt is None:
+                    return
+                _item = dict((_receipt.metadata_json or {}).get("channel_audit_item") or {})
+                if not _item:
+                    _item = _report_item(_receipt.source_message_id,
+                                         AuditItemState.PENDING, "WAITING")
+                _item["ai_read_sends"] = sends
+                _item["core_requests"] = sends
+                _item["provider_calls"] = None
+                _item["provider_calls_source"] = "unknown"
+                _item["provider_usage"] = {
+                    "provider_calls": None, "prompt_tokens": None,
+                    "completion_tokens": None, "total_tokens": None,
+                    "cost": None, "currency": None, "usage_complete": False,
+                    "cost_complete": False, "measured_sends": sends,
+                    "unavailable_reason": "SEND_OUTCOME_UNKNOWN"}
+                _receipt.metadata_json = {
+                    **(_receipt.metadata_json or {}), "channel_audit_item": _item}
 
         async def settle(receipt_id, row, record, detail, ai_read_sends=None, provider_calls=None,
                          budget=None):
@@ -1757,6 +1845,10 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                     batch = _audit_batch(session, batch_id)
                     if _meta(batch).get("phase") in _TERMINAL:
                         return  # sealed receipt: no worker writes past it
+                    if resume:
+                        _job = _retry_job_for(session, batch_id)
+                        if _job is None or _job.claim_token != _resume_claim_token:
+                            return  # lease taken over: old writer writes nothing
                     receipt = session.get(HistoricalForwardReceipt, receipt_id)
                     if row:
                         state_, reason, *rest = row
@@ -1853,7 +1945,12 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
             queue.put_nowait((receipt_id, raw_text, already, 1 if resume else 0,
                                   {"sends": prior_sends, "core_requests": prior_sends,
                                    "retries": 0, "prior_sends": prior_sends,
-                                   "prior_item": prior_item}))
+                                   "prior_item": prior_item,
+                                   "receipt_id": receipt_id,
+                                   # One Core send per due row per resume
+                                   # round, transport/feedback retries
+                                   # included, in both reader modes.
+                                   "send_cap": prior_sends + 1 if resume else None}))
 
         async def worker():
             global _AUDIT_PROBE_NEEDED, _AUDIT_PROBE_GENERATION
@@ -1918,6 +2015,8 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                         token = _AUDIT_DEADLINE.set(deadline)
                         attempt_token = _AUDIT_ATTEMPTS.set(attempt_budget)
                         probe_token = _AUDIT_PROBE_HOLDER.set(_AUDIT_PROBE_GENERATION if probe_held else False)
+                        pause_token = _AUDIT_OWNER_PAUSED.set(_owner_paused)
+                        persist_token = _AUDIT_ATTEMPT_PERSIST.set(_persist_attempt)
                         try:
                             decision, record = await extractor(raw_text, actor_id)
                         except _AuditBudgetExceeded:
@@ -1925,10 +2024,23 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                                          ai_read_sends=attempt_budget.get("sends", 0), budget=attempt_budget)
                             continue
                         except _AuditAttemptsExhausted:
+                            _detail = ("RESUME_SEND_LIMIT"
+                                       if attempt_budget.get("send_cap")
+                                       and attempt_budget.get("sends", 0) < MAX_READER_SENDS_PER_POST
+                                       else "READER_ATTEMPTS_EXHAUSTED")
                             await settle(receipt_id, (AuditItemState.NON_AUDITABLE, "EXTRACTION_UNAVAILABLE"),
-                                         None, "READER_ATTEMPTS_EXHAUSTED",
+                                         None, _detail,
                                          ai_read_sends=attempt_budget.get("sends", 0), budget=attempt_budget)
                             continue
+                        except _AuditOwnerPause:
+                            # Paused after admission: settle unread with
+                            # sends untouched; finish reschedules the job.
+                            await settle(receipt_id, (AuditItemState.NON_AUDITABLE, "EXTRACTION_UNAVAILABLE"),
+                                         None, "OWNER_PAUSED",
+                                         ai_read_sends=attempt_budget.get("sends", 0), budget=attempt_budget)
+                            continue
+                        except _AuditClaimLost:
+                            continue  # newer worker owns this row
                         except _AuditQuotaPause:
                             queue.put_nowait((receipt_id, raw_text, already, attempts, attempt_budget))
                             continue
@@ -1936,6 +2048,8 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                             _AUDIT_PROBE_HOLDER.reset(probe_token)
                             _AUDIT_ATTEMPTS.reset(attempt_token)
                             _AUDIT_DEADLINE.reset(token)
+                            _AUDIT_OWNER_PAUSED.reset(pause_token)
+                            _AUDIT_ATTEMPT_PERSIST.reset(persist_token)
                     finally:
                         if probe_held:
                             probe_lock.release()
@@ -2039,6 +2153,10 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
         def finish():
             with sessions() as session:
                 batch = _audit_batch(session, batch_id)
+                if resume:
+                    _job = _retry_job_for(session, batch_id)
+                    if _job is None or _job.claim_token != _resume_claim_token:
+                        return  # claim lost: old worker writes nothing
                 _link_updates_and_claims(session, batch_id)
                 # Stage 7 + durable resume: provider-unread posts with
                 # attempts left get a persisted work record due after the
@@ -2054,7 +2172,8 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                           if item.get("state") == "NON_AUDITABLE"
                           and item.get("reason") in _PROVIDER_UNREAD_REASONS]
                 remaining = [rid for rid, item in unread
-                             if (item.get("ai_read_sends") or 0) < MAX_READER_SENDS_PER_POST]
+                             if _retryable_unread(item)
+                             and (item.get("ai_read_sends") or 0) < MAX_READER_SENDS_PER_POST]
                 job = _retry_job_for(session, batch_id)
                 if resume and (job is None or job.claim_token != _resume_claim_token):
                     return  # claim lost to a newer worker; it owns settlement
@@ -2084,7 +2203,10 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                     job.next_attempt_at = now
                     job.lease_until = None
                     job.claim_token = None
-                    job.last_reason = "READER_ATTEMPTS_EXHAUSTED"
+                    job.last_reason = (
+                        "READER_ATTEMPTS_EXHAUSTED"
+                        if any(_retryable_unread(item) for _rid, item in unread)
+                        else str(unread[0][1].get("reason") or "READER_ATTEMPTS_EXHAUSTED"))
                     job.updated_at = now
                 elif job is not None:
                     job.status = "DONE" if not unread else "EXHAUSTED"
@@ -2119,8 +2241,16 @@ def claim_due_audit_retry(sessions, *, batch_id, now=None):
     now = _utc(now) if now is not None else _now()
     token = uuid.uuid4().hex
     with sessions() as session:
+        # Admission is one atomic decision: the same capacity lock the
+        # reservation path takes (PostgreSQL), then pause/capacity, then
+        # the conditional claim — no slot can be taken between check and
+        # claim by a new reservation or another resume.
+        if session.get_bind().dialect.name == "postgresql":
+            _lock_public_audit_capacity(session)
         job = _retry_job_for(session, batch_id)
         if job is None:
+            return None
+        if job.status == "SCHEDULED" and _resume_deferred(session, job, now):
             return None
         if job.rounds >= _MAX_RESUME_ROUNDS and job.status in ("SCHEDULED", "CLAIMED"):
             session.execute(update(ChannelAuditRetryJob).where(
@@ -2154,12 +2284,16 @@ def _resume_deferred(session, job, now):
         return True
     query, _phase = _unreleased_audits(HistoricalImportBatch.id,
                                        HistoricalImportBatch.requested_by_user_id)
-    active = [actor for bid, actor in session.execute(query) if bid != job.batch_id]
+    active_rows = [(bid, actor) for bid, actor in session.execute(query)
+                   if bid != job.batch_id]
+    active = [actor for _bid, actor in active_rows]
+    active_batches = {bid for bid, _actor in active_rows}
     for other_batch, other_actor, lease_until in session.execute(select(
             ChannelAuditRetryJob.batch_id, ChannelAuditRetryJob.actor_id,
             ChannelAuditRetryJob.lease_until).where(
             ChannelAuditRetryJob.status == "CLAIMED")):
-        if other_batch != job.batch_id and lease_until is not None and _utc(lease_until) > now:
+        if (other_batch != job.batch_id and other_batch not in active_batches
+                and lease_until is not None and _utc(lease_until) > now):
             active.append(other_actor)
     return (active.count(job.actor_id) >= MAX_ACTIVE_AUDITS_PER_ACTOR
             or len(active) >= MAX_ACTIVE_AUDITS_GLOBAL)

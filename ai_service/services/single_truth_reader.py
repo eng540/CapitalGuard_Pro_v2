@@ -79,6 +79,9 @@ async def read_once(text: str, feedback: Optional[str] = None) -> Dict[str, Any]
     usage = begin_provider_usage()
     try:
         result = await _read_once(text, feedback)
+    except BaseException as exc:
+        exc.provider_usage = provider_usage_summary(usage)
+        raise
     finally:
         end_provider_usage()
     if isinstance(result, dict):

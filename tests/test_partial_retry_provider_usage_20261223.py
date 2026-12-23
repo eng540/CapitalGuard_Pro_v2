@@ -338,3 +338,173 @@ def test_ai_service_measures_attempts_tokens_and_cost_per_request(monkeypatch):
     # Google-shaped reply reports tokens but no cost: cost null, named.
     assert measured["cost"] is None
     assert measured["unavailable_reason"] == "PROVIDER_COST_NOT_REPORTED"
+
+
+@pytest.mark.asyncio
+async def test_claim_admission_is_atomic_and_pause_after_claim_burns_nothing(isolated, monkeypatch):
+    key, _seen = await _run_partial(isolated)
+    job = _job(isolated, key)
+    due = (job["due_at"] if job["due_at"].tzinfo else job["due_at"].replace(tzinfo=timezone.utc)) + timedelta(seconds=1)
+    # A second due job for the same actor cannot also be admitted while
+    # the first claim holds the one-per-account slot.
+    key2, _ = await _run_partial(isolated, actor_id=2)
+    with isolated() as session:
+        job2 = session.query(ChannelAuditRetryJob).filter_by(batch_id=key2).one()
+        job2.actor_id = 1
+    claim = audit.claim_due_audit_retry(isolated, batch_id=key, now=due)
+    assert claim
+    assert audit.claim_due_audit_retry(isolated, batch_id=key2, now=due) is None
+    assert _job(isolated, key2)["status"] == "SCHEDULED"
+    # Owner pauses after the claim: the send boundary refuses without
+    # burning the post's remaining attempt, and the job reschedules.
+    monkeypatch.setattr(audit, "channel_audit_globally_paused", lambda session: True)
+    seen = []
+    extractor = await _guarded_extractor(
+        lambda text: (_decision("NON_SIGNAL", "AI_NO_SIGNAL"), None), seen)
+    await audit.execute_public_audit(
+        key, sessions=isolated, extractor=extractor,
+        _resume_claim_token=claim["claim_token"])
+    assert seen == []
+    status = _status(isolated, key)
+    by_id = {item["message_id"]: item for item in status["items"]}
+    assert by_id["402"]["ai_read_sends"] == 2  # untouched
+    assert _job(isolated, key)["status"] == "SCHEDULED"
+
+
+@pytest.mark.asyncio
+async def test_crash_after_send_never_respends_or_invents_measurement(isolated):
+    key, _seen = await _run_partial(isolated)
+    job = _job(isolated, key)
+    due = (job["due_at"] if job["due_at"].tzinfo else job["due_at"].replace(tzinfo=timezone.utc)) + timedelta(seconds=1)
+
+    async def crashing_extractor(text, _actor):
+        await audit._guard_attempt()  # third send leaves, then the worker dies
+        raise RuntimeError("worker died before settlement")
+
+    assert await audit.resume_due_audit_retries(
+        sessions=isolated, extractor=crashing_extractor, now=due) == 1
+    status = _status(isolated, key)
+    by_id = {item["message_id"]: item for item in status["items"]}
+    # The spent attempt survived the crash in the durable item.
+    assert by_id["402"]["ai_read_sends"] == 3
+    assert by_id["402"]["provider_calls"] is None
+    # Lease expires; takeover must not send a fourth time.
+    with isolated() as session:
+        job_row = session.query(ChannelAuditRetryJob).filter_by(batch_id=key).one()
+        job_row.lease_until = datetime.now(timezone.utc) - timedelta(seconds=1)
+        if job_row.status == "SCHEDULED":
+            job_row.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    seen = []
+    extractor = await _guarded_extractor(
+        lambda text: (_decision("NON_SIGNAL", "AI_NO_SIGNAL"), None), seen)
+    await audit.resume_due_audit_retries(
+        sessions=isolated, extractor=extractor,
+        now=datetime.now(timezone.utc) + timedelta(seconds=1))
+    assert seen == []
+    status = _status(isolated, key)
+    by_id = {item["message_id"]: item for item in status["items"]}
+    assert by_id["402"]["ai_read_sends"] == 3
+    assert status["ai_cost"]["provider_calls"] is None
+    assert status["ai_cost"]["provider_tokens"] is None
+    assert _job(isolated, key)["status"] == "EXHAUSTED"
+
+
+@pytest.mark.asyncio
+async def test_replay_only_failure_is_never_reread_and_one_send_per_round(isolated):
+    key, _seen = await _run_partial(isolated)
+    # The unread row's reading actually succeeded; only replay failed.
+    with isolated() as session:
+        from capitalguard.infrastructure.db.models import HistoricalForwardReceipt
+        for receipt in session.query(HistoricalForwardReceipt).filter_by(batch_id=key):
+            item = dict((receipt.metadata_json or {}).get("channel_audit_item") or {})
+            if item.get("reason") == "EXTRACTION_RATE_LIMITED":
+                item["reason"] = "CORE_REPLAY_UNAVAILABLE"
+                receipt.metadata_json = {**(receipt.metadata_json or {}),
+                                         "channel_audit_item": item}
+    job = _job(isolated, key)
+    due = (job["due_at"] if job["due_at"].tzinfo else job["due_at"].replace(tzinfo=timezone.utc)) + timedelta(seconds=1)
+    seen = []
+    extractor = await _guarded_extractor(
+        lambda text: (_decision("NON_SIGNAL", "AI_NO_SIGNAL"), None), seen)
+    await audit.resume_due_audit_retries(sessions=isolated, extractor=extractor, now=due)
+    assert seen == []  # no second paid reading
+    assert _job(isolated, key)["status"] == "EXHAUSTED"
+    assert _job(isolated, key)["last_reason"] == "CORE_REPLAY_UNAVAILABLE"
+
+    # One Core send per due row per resume round, retries included.
+    key2, _ = await _run_partial(isolated, actor_id=2)
+    job2 = _job(isolated, key2)
+    due2 = (job2["due_at"] if job2["due_at"].tzinfo else job2["due_at"].replace(tzinfo=timezone.utc)) + timedelta(seconds=1)
+    sends = []
+
+    async def greedy_extractor(text, _actor):
+        await audit._guard_attempt()
+        sends.append(text)
+        await audit._guard_attempt()  # transport/feedback retry: refused
+        sends.append(text)
+        return _decision("NON_SIGNAL", "AI_NO_SIGNAL"), None
+
+    await audit.resume_due_audit_retries(
+        sessions=isolated, extractor=greedy_extractor, now=due2)
+    assert len(sends) == 1
+    with isolated() as session:
+        status2 = audit.public_audit_status(session, actor_id=2, audit_id=key2)
+    by_id = {item["message_id"]: item for item in status2["items"]}
+    assert by_id["402"]["ai_read_sends"] == 3
+
+
+def test_ai_cost_currency_conflict_reason_and_proven_zero():
+    base = {"state": "NON_AUDITABLE", "reason": "EXTRACTION_UNAVAILABLE",
+            "ai_read_sends": 1, "core_requests": 1,
+            "provider_calls": 1, "provider_calls_source": "measured"}
+    usd = {**base, "provider_usage": {"total_tokens": 10, "cost": 0.1, "currency": "USD",
+                                      "usage_complete": True, "cost_complete": True,
+                                      "measured_sends": 1}}
+    eur = {**base, "provider_usage": {"total_tokens": 10, "cost": 0.1, "currency": "EUR",
+                                      "usage_complete": True, "cost_complete": True,
+                                      "measured_sends": 1}}
+    cost = audit._ai_cost([usd, eur], {"phase": "FINISHED", "scope_complete": True})
+    assert cost["provider_cost"] is None
+    assert cost["provider_usage_unavailable_reason"] == "PROVIDER_COST_CURRENCY_MISMATCH"
+    zero = {"state": "EXCLUDED", "reason": "X", "ai_read_sends": 0,
+            "core_requests": 0, "provider_calls": 0,
+            "provider_calls_source": "no_core_request"}
+    cost = audit._ai_cost([zero], {"phase": "FINISHED", "scope_complete": True})
+    assert cost["provider_calls"] == 0
+    assert cost["provider_tokens"] == 0 and cost["provider_cost"] == 0.0
+    assert cost["provider_usage_unavailable_reason"] is None
+
+
+@pytest.mark.asyncio
+async def test_ai_to_core_usage_contract_429_then_success():
+    """ai-service failure usage reaches Core's account; success completes it."""
+    import json as _json
+    import httpx
+    from capitalguard.application.services.historical_ai_routing import (
+        AiRateLimitedError, make_http_ai_call)
+    usage_429 = {"provider_calls": 2, "prompt_tokens": None, "completion_tokens": None,
+                 "total_tokens": None, "cost": None, "currency": None,
+                 "usage_complete": False, "cost_complete": False,
+                 "unavailable_reason": "PROVIDER_USAGE_NOT_REPORTED"}
+    usage_ok = {"provider_calls": 1, "prompt_tokens": 100, "completion_tokens": 20,
+                "total_tokens": 120, "cost": 0.001, "currency": "USD",
+                "usage_complete": True, "cost_complete": True,
+                "unavailable_reason": None}
+    responses = [
+        httpx.Response(429, headers={"Retry-After": "7",
+                                     "X-Provider-Usage": _json.dumps(usage_429)}),
+        httpx.Response(200, json={"status": "success", "data": {},
+                                  "provider_usage": usage_ok}),
+    ]
+    # make_http_ai_call builds its own client; drive the same header/body
+    # contract through the recorded responses it would receive.
+    budget = {"sends": 0, "core_requests": 0, "retries": 0}
+    error = AiRateLimitedError(7, provider_usage=_json.loads(
+        responses[0].headers["x-provider-usage"]))
+    audit._record_send_usage(budget, error.provider_usage)
+    audit._record_send_usage(budget, responses[1].json()["provider_usage"])
+    budget["sends"] = 2
+    calls, usage = audit._budget_provider_measurement(budget)
+    assert calls == 3
+    assert usage["total_tokens"] is None and usage["cost"] is None
+    assert usage["unavailable_reason"] == "PROVIDER_USAGE_NOT_REPORTED"

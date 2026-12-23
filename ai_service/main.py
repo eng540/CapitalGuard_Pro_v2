@@ -167,6 +167,8 @@ async def parse_trade_text(request: ParseRequest):
     نقطة النهاية الرئيسية لتحليل *النص*.
     """
     log.info("Received text parse request user_id=%s chars=%s", request.user_id, len(request.text))
+    manager = None
+    result_dict = {}
     try:
         manager = ParsingManager(user_id=request.user_id, text=request.text, ai_only=request.ai_only,
                                  historical_study=request.historical_study, direct_historical_text=request.direct_historical_text)
@@ -225,18 +227,28 @@ async def parse_trade_text(request: ParseRequest):
     except HTTPException:
         raise
     except (ValidationError, ValueError):
+        # Serialization/validation after the provider answered must not
+        # drop the measured usage of attempts already spent.
         log.error("Validation error during text parsing")
         return ParseResponse(
             status="error",
             error="تعذر التحقق من نتيجة التحليل.",
             parser_path_used="failed",
-            error_code="validation_error"
+            error_code="validation_error",
+            provider_usage=(result_dict.get("provider_usage")
+                            or getattr(manager, "provider_usage", None)),
         )
     except Exception as exc:
         log.error("Unexpected error in /ai/parse endpoint type=%s", type(exc).__name__)
+        usage = (getattr(exc, "provider_usage", None)
+                 or result_dict.get("provider_usage")
+                 or getattr(manager, "provider_usage", None))
+        headers = ({"X-Provider-Usage": json.dumps(usage)}
+                   if isinstance(usage, dict) else None)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="AI parsing is temporarily unavailable."
+            detail="AI parsing is temporarily unavailable.",
+            headers=headers,
         )
 
 @app.post("/ai/read_signal")
@@ -253,7 +265,14 @@ async def read_signal(request: Request):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="bad request")
     if not text.strip() or len(text) > 6000:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="bad text")
-    result = await reader.read_once(text, str(feedback)[:2000] if feedback else None)
+    try:
+        result = await reader.read_once(text, str(feedback)[:2000] if feedback else None)
+    except Exception as exc:
+        usage = getattr(exc, "provider_usage", None)
+        headers = ({"X-Provider-Usage": json.dumps(usage)}
+                   if isinstance(usage, dict) else None)
+        raise HTTPException(status_code=500, detail="reader_unavailable",
+                            headers=headers) from None
     if result.get("error_code") == "provider_rate_limited":
         hint = result.get("retry_after_seconds") or 45.0
         headers = {"Retry-After": str(hint)}
