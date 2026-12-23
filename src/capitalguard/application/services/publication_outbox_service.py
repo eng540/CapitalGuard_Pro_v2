@@ -213,8 +213,9 @@ def _notice_event_time(payload, row=None):
     if isinstance(value, str) and value:
         try:
             return _utc(datetime.fromisoformat(value.replace('Z', '+00:00')))
-        except ValueError:
-            pass
+        except ValueError as exc:
+            _log_swallowed(logger, 'publication_outbox:notice_event_time_parse',
+                           exc, level=logging.DEBUG)
     return _utc(getattr(row, 'created_at', None))
 
 
@@ -849,16 +850,19 @@ class PublicationOutboxService:
                 # notice keeps the established rule (the edit is stale
                 # beside it), and an attempted row whose send Telegram
                 # has not confirmed rejected is never rewritten.
-                # Grouping is judged by when the edits occurred: edits
-                # recovered in one sweep but occurred outside the
-                # 60-second window stay separate messages, neither
-                # merged nor dropped.
-                separate_edits = (
-                    _is_edit_notice(payload)
-                    and all(_is_edit_notice(row.payload_json) for row in newer)
-                    and all(not _edits_within_group_window(
-                        payload, row.payload_json, delivery, row)
-                        for row in newer))
+                # Grouping is judged by when the edits occurred: only
+                # a surviving newer edit inside the 60-second window
+                # can accept this edit's content. When no newer row
+                # can accept it — every newer edit occurred outside
+                # the window, or the one inside it is already gone
+                # (merged into a grouped notice anchored outside the
+                # window and dropped, already sent, or attempted
+                # without a confirmed rejection) — this edit stays a
+                # separate message. Edits group, they never stale
+                # each other: dropping it bare here lost the first of
+                # three edits at 0/40/80 seconds, whose second edit
+                # had merged into the third and whose dropped row
+                # then blocked separation while accepting no merge.
                 mergeable = [row for row in newer
                              if _is_edit_notice(row.payload_json)
                              and row.status in (
@@ -869,6 +873,10 @@ class PublicationOutboxService:
                                       'retryable_confirmed'))
                              and _edits_within_group_window(
                                  payload, row.payload_json, delivery, row)]
+                separate_edits = (
+                    _is_edit_notice(payload)
+                    and not mergeable
+                    and all(_is_edit_notice(row.payload_json) for row in newer))
                 if _is_edit_notice(payload) and mergeable and all(
                         _is_edit_notice(row.payload_json) for row in newer):
                     target = max(mergeable, key=lambda row: (
