@@ -2411,12 +2411,16 @@ class AlertService:
                 # reaches the entry; containment still activates.
                 _e = Decimal(str(entry))
                 entry_hit = low <= _e <= high
-            # A stop touched before any activation ends the plan, even when the
-            # same tick range also reaches the entry: the order inside one
-            # range is unproven, and activating would lose the stop touch
-            # for good (the next tick may already be back above it).
+            # A stop touched before any activation ends the plan, even when
+            # the same range also reaches a LIMIT entry: activating would
+            # lose the stop touch for good (the next print may already be
+            # back beyond it) and a later target would be counted on a plan
+            # whose stop was already crossed. STOP_MARKET is the owner-
+            # approved exception (H2): activation and an SL jump in one
+            # tick activate first, then close at the stop below.
             invalidates = ("INVALIDATED" not in done and "ACTIVATED" not in done
-                           and touches(stop, "SL"))
+                           and touches(stop, "SL")
+                           and (not entry_hit or not stop_order or historical))
             if historical and entry_hit and (invalidates or next(targets(), None) is not None):
                 yield "AMBIGUOUS", None, None, False
                 return
