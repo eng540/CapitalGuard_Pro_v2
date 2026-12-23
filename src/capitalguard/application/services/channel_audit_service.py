@@ -2071,7 +2071,10 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                                          ai_read_sends=attempt_budget.get("sends", 0), budget=attempt_budget)
                             continue
                         except _AuditClaimLost:
-                            continue  # newer worker owns this row
+                            # Newer worker owns this row; write nothing.
+                            _LOG.info("Channel audit claim lost; old worker "
+                                      "skips receipt_id=%s", receipt_id)
+                            continue
                         except _AuditQuotaPause:
                             queue.put_nowait((receipt_id, raw_text, already, attempts, attempt_budget))
                             continue

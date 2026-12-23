@@ -103,13 +103,13 @@ def test_read_once_outcomes(monkeypatch):
     out, router = _run_once(monkeypatch, [_Route()], [(True, '{"message_kind": "SIGNAL"}', 200, None, None, None)])
     assert out["status"] == "ok" and out["reply"] == {"message_kind": "SIGNAL"} and router.ok == 1
     out, router = _run_once(monkeypatch, [_Route()], [(False, None, 503, None, None, None)])
-    assert out == {"status": "provider_error"} and router.bad == 1
+    assert out == {"status": "provider_error", "provider_usage": {'provider_calls': 0, 'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0, 'cost': 0.0, 'currency': None, 'usage_complete': True, 'cost_complete': True, 'unavailable_reason': None}} and router.bad == 1
     out, _ = _run_once(monkeypatch, [_Route()], [(True, "not json at all", 200, None, None, None)])
-    assert out == {"status": "malformed"}
+    assert out == {"status": "malformed", "provider_usage": {'provider_calls': 0, 'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0, 'cost': 0.0, 'currency': None, 'usage_complete': True, 'cost_complete': True, 'unavailable_reason': None}}
     out, _ = _run_once(monkeypatch, [_Route()], [(True, "[1, 2]", 200, None, None, None)])
-    assert out == {"status": "malformed"}
+    assert out == {"status": "malformed", "provider_usage": {'provider_calls': 0, 'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0, 'cost': 0.0, 'currency': None, 'usage_complete': True, 'cost_complete': True, 'unavailable_reason': None}}
     out, _ = _run_once(monkeypatch, [], [])
-    assert out == {"status": "provider_error"}
+    assert out == {"status": "provider_error", "provider_usage": {'provider_calls': 0, 'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0, 'cost': 0.0, 'currency': None, 'usage_complete': True, 'cost_complete': True, 'unavailable_reason': None}}
     out, _ = _run_once(monkeypatch, [_Route(), _Route()], [(False, None, 429, None, None, None), (True, '{"a": 1}', 200, None, None, None)])
     assert out["status"] == "ok"
 

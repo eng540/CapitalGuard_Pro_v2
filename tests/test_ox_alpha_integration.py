@@ -199,7 +199,7 @@ async def test_ox_alpha_429_is_classified_as_provider_rate_limited(monkeypatch):
 
     result = await llm_parser.parse_with_llm("BTCUSDT LONG entry 70000 SL 69000 TP 71000")
 
-    assert result == {"__error_code__": "provider_rate_limited"}
+    assert result == {"__error_code__": "provider_rate_limited", "__provider_usage__": {'provider_calls': 0, 'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0, 'cost': 0.0, 'currency': None, 'usage_complete': True, 'cost_complete': True, 'unavailable_reason': None}}
 
 
 @pytest.mark.asyncio
