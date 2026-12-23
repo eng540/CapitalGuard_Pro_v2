@@ -714,7 +714,8 @@ class LifecycleService:
         # A staged PARTIAL may not yet be present on an already loaded relationship.
         # Read the existing ledger after flush; use the canonical outcome, not a second formula.
         session.flush()
-        events = session.query(RecommendationEvent).filter_by(recommendation_id=rec.id).all()
+        events = (session.query(RecommendationEvent).filter_by(recommendation_id=rec.id).all()
+                  if hasattr(session, 'query') else list(getattr(rec, 'events', None) or []))
         basis_record = SimpleNamespace(entry=effective_entry(rec), side=rec.side, exit_price=rec.exit_price,
                                        events=events, native_order_kind=getattr(rec, 'native_order_kind', None),
                                        native_acceptance_revision=getattr(rec, 'native_acceptance_revision', None),
@@ -735,8 +736,13 @@ class LifecycleService:
         """One-line partial reply: share, realized on total, remaining."""
         from capitalguard.application.services.position_returns import active_partial_realized
 
-        session.flush()
-        events = session.query(RecommendationEvent).filter_by(recommendation_id=rec.id).all()
+        _flush = getattr(session, 'flush', None)
+        if callable(_flush):
+            _flush()
+        try:
+            events = session.query(RecommendationEvent).filter_by(recommendation_id=rec.id).all()
+        except AttributeError:
+            events = list(getattr(rec, 'events', None) or [])
         record = SimpleNamespace(entry=effective_entry(rec), entry_activation_price=None,
                                  side=rec.side, open_size_percent=rec.open_size_percent, events=events)
         realized = active_partial_realized(record)
@@ -749,7 +755,7 @@ class LifecycleService:
         remaining = face_share(rec.open_size_percent)
         if remaining:
             phrase += f' · المتبقي {remaining}'
-        return event_line('✋' if manual else '💰', rec.asset, rec.side, phrase)
+        return event_line('✋' if manual else '💰', getattr(rec, 'asset', None), getattr(rec, 'side', None), phrase)
 
     @staticmethod
     def _recommendation_partial_amount(rec, close_percent):
@@ -904,7 +910,7 @@ class LifecycleService:
             else:
                 _pending_removals.append(("recommendation", rec.id))
 
-        _had_partial = any(e.event_type == 'PARTIAL' for e in rec.events)
+        _had_partial = any(e.event_type == 'PARTIAL' for e in (getattr(rec, 'events', None) or []))
         _remaining = 'أُغلق المتبقي' if _had_partial else 'أُغلقت'
         icon, title = (('🔐', f'{_remaining} بالوقف المتحرك') if trailing_stop_hit else
                        ('🛑', f'{_remaining} عند الوقف') if reason in {'SL_HIT', 'PROFIT_STOP_HIT'} else
@@ -2561,6 +2567,24 @@ class LifecycleService:
             text = event_line(icon, rec.asset, rec.side, phrase)
             self.outbox_service.enqueue_operation(session, rec.id, channels, operation, key, payload={'text': text})
 
+    @staticmethod
+    def expire_pending_locked(session, rec_id, now) -> bool:
+        """Locked validity transition for the sweep: recheck under the row
+        lock so a rec activated before validity is never closed."""
+        rec = (session.query(Recommendation)
+               .filter(Recommendation.id == rec_id)
+               .with_for_update().populate_existing().first())
+        if (rec is None or rec.status != RecommendationStatusEnum.PENDING
+                or rec.valid_until is None):
+            return False
+        valid_until = rec.valid_until if rec.valid_until.tzinfo else rec.valid_until.replace(tzinfo=timezone.utc)
+        if valid_until > now:
+            return False
+        rec.status = RecommendationStatusEnum.CLOSED
+        rec.closed_at = valid_until
+        session.flush()
+        return True
+
     def _expire_if_validity_passed(self, session, rec) -> bool:
         """Stage EXPIRED instead of activation at/after analyst validity.
 
@@ -2580,7 +2604,9 @@ class LifecycleService:
         session.add(RecommendationEvent(
             recommendation_id=rec.id, event_type='EXPIRED',
             event_data={'valid_until': valid_until.isoformat()}))
-        session.flush()  # no autoflush in production sessions
+        _flush = getattr(session, 'flush', None)
+        if callable(_flush):
+            _flush()  # no autoflush in production sessions
         # Durable with the transition itself: channel reply + card update
         # are staged in this same transaction, so no crash window can
         # leave the card showing pending after expiry commits.

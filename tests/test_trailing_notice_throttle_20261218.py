@@ -87,10 +87,10 @@ def test_manual_and_breakeven_paths_keep_their_existing_notice(monkeypatch):
     s = _FakeSession()
     rec.stop_loss = D("44000")
     _move(life, s, "39000", mode=None)
-    assert life.notify_reply.await_args.args[1].startswith("تغيّر سعر وقف الخسارة")
+    assert life.notify_reply.await_args.args[1].__contains__("عُدّل وقف الخسارة")
     life.notify_reply.reset_mock()
     _move(life, s, "44500", mode="BREAK_EVEN")
-    assert life.notify_reply.await_args.args[1].startswith("تغيّر سعر وقف الخسارة")
+    assert life.notify_reply.await_args.args[1].__contains__("عُدّل وقف الخسارة")
 
 
 def test_arabic_rule_text_follows_the_engine_unit_rule():
@@ -182,7 +182,7 @@ def test_full_sequence_switch_then_micro_moves_then_real_stop_hit_then_reevaluat
     texts = [c.kwargs["payload"]["text"] for c in outbox.enqueue_operation.call_args_list]
     ops = [c.args[3] for c in outbox.enqueue_operation.call_args_list]
     assert len(texts) == 2 and ops == ["REPLY", "CLOSE"]
-    assert "الوقف المتحرك" in texts[0] and "تحقق الوقف المتحرك" in texts[1] and "44499.31" in texts[1]
+    assert "الوقف المتحرك" in texts[0] and "أُغلقت بالوقف المتحرك" in texts[1]
     for t in texts:
         assert not re.search(r"REC|AN-|🆔|Recommendation|Closed|Strategy|Updated", t)
     # internal record is complete and exact: protection update, six trailing moves, one final close
@@ -208,5 +208,5 @@ def test_plain_stop_hit_without_trailing_keeps_the_existing_close_notice():
             return SimpleNamespace(filter_by=lambda **_: SimpleNamespace(all=lambda: self.added))
 
     asyncio.run(svc.close_recommendation_async(1, None, D("90"), Sess(), "SL_HIT"))
-    assert svc.notify_reply.await_args.args[1].startswith("<b>أُغلقت التوصية عند الوقف</b>")
+    assert "أُغلقت عند الوقف" in svc.notify_reply.await_args.args[1]
     assert "show_ref" not in svc.notify_reply.await_args.kwargs

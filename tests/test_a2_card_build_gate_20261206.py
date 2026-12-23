@@ -56,7 +56,7 @@ def _real_notifier():
 def _force_build_failure(monkeypatch):
     def boom(*a, **k):
         raise RuntimeError("forced build failure")
-    monkeypatch.setattr(ui_texts, "_build_header", boom)
+    monkeypatch.setattr(ui_texts, "build_channel_face_text", boom)
 
 
 def _patch_scope(monkeypatch, session):

@@ -159,18 +159,12 @@ def expire_due_pending(session: Session, now: datetime, notifier=None) -> int:
             log.exception("pending expiry: outbox unavailable")
     expired = 0
     for rec in due:
-        # Atomic recheck: a rec activated before validity keeps its state.
-        changed = (session.query(Recommendation)
-                   .filter(Recommendation.id == rec.id,
-                           Recommendation.status == RecommendationStatusEnum.PENDING,
-                           Recommendation.valid_until <= now)
-                   .update({'status': RecommendationStatusEnum.CLOSED,
-                            'closed_at': _utc(rec.valid_until)},
-                           synchronize_session=False))
-        if not changed:
+        # Locked recheck in the single status writer: a rec activated
+        # before validity keeps its state.
+        from capitalguard.application.services.lifecycle_service import LifecycleService
+        if not LifecycleService.expire_pending_locked(session, rec.id, now):
             continue
         expired += 1
-        session.refresh(rec)
         session.add(RecommendationEvent(
             recommendation_id=rec.id, event_type="EXPIRED",
             event_data={"valid_until": _utc(rec.valid_until).isoformat()}))
