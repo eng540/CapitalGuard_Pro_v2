@@ -113,7 +113,7 @@ async def _guard_attempt():
     if _AUDIT_PROBE_NEEDED and _AUDIT_PROBE_HOLDER.get() != _AUDIT_PROBE_GENERATION:
         raise _AuditQuotaPause
     paused_check = _AUDIT_OWNER_PAUSED.get()
-    if paused_check is not None and paused_check():
+    if paused_check is not None and await asyncio.to_thread(paused_check):
         raise _AuditOwnerPause
     attempts = _AUDIT_ATTEMPTS.get()
     if attempts is not None:
@@ -126,7 +126,10 @@ async def _guard_attempt():
             # The attempt and its unknown measurement survive a crash
             # after the send but before settlement: the cap can never be
             # re-spent and the spend never vanishes from the account.
-            persist(attempts["receipt_id"], attempts["sends"])
+            # Off the event loop: waiting on the claim fence (a settlement
+            # may hold it through a market fetch) must never stall
+            # readiness/status or other reader lanes.
+            await asyncio.to_thread(persist, attempts["receipt_id"], attempts["sends"])
         # Separate name for the same measured unit: Core requests. Actual
         # provider calls are only ever taken from a measurement returned
         # with the reading (see _measured_provider_calls); absent that
@@ -1710,7 +1713,8 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                 return
             actor_id = batch.requested_by_user_id
             if resume:
-                job = _retry_job_for(session, batch_id)
+                job = session.scalar(select(ChannelAuditRetryJob).where(
+                    ChannelAuditRetryJob.batch_id == batch_id).with_for_update())
                 if (job is None or job.status != "CLAIMED"
                         or job.claim_token != _resume_claim_token
                         or job.actor_id != actor_id
@@ -2260,7 +2264,10 @@ def claim_due_audit_retry(sessions, *, batch_id, now=None):
         # the conditional claim — no slot can be taken between check and
         # claim by a new reservation or another resume.
         if session.get_bind().dialect.name == "postgresql":
-            _lock_public_audit_capacity(session)
+            try:
+                _lock_public_audit_capacity(session)
+            except ChannelAuditBusy:
+                return None  # another admission holds the lock; retry later
         job = _retry_job_for(session, batch_id)
         if job is None:
             return None

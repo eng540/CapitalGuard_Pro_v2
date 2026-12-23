@@ -582,3 +582,53 @@ async def test_expired_claim_takeover_uses_same_admission_check(isolated):
         isolated, batch_id=key,
         now=datetime.now(timezone.utc) + timedelta(seconds=1)) is None
     assert _job(isolated, key)["status"] == "CLAIMED"  # unchanged, retryable later
+
+
+@pytest.mark.asyncio
+async def test_attempt_stamp_wait_never_blocks_event_loop():
+    import time as _time
+    audit._AUDIT_PAUSE_UNTIL = None
+    audit._AUDIT_PROBE_NEEDED = False
+    budget = {"sends": 0, "core_requests": 0, "retries": 0, "receipt_id": 1}
+    attempts_token = audit._AUDIT_ATTEMPTS.set(budget)
+    persist_token = audit._AUDIT_ATTEMPT_PERSIST.set(
+        lambda rid, sends: _time.sleep(0.4))  # fence held by a settlement
+    try:
+        ticks = 0
+
+        async def ticker():
+            nonlocal ticks
+            for _ in range(8):
+                await asyncio.sleep(0.05)
+                ticks += 1
+
+        await asyncio.gather(audit._guard_attempt(), ticker())
+        assert budget["sends"] == 1
+        assert ticks == 8  # loop stayed responsive during the stamp wait
+    finally:
+        audit._AUDIT_ATTEMPTS.reset(attempts_token)
+        audit._AUDIT_ATTEMPT_PERSIST.reset(persist_token)
+
+
+@pytest.mark.asyncio
+async def test_takeover_at_entry_old_worker_writes_nothing(isolated):
+    key, _seen = await _run_partial(isolated)
+    job = _job(isolated, key)
+    due = (job["due_at"] if job["due_at"].tzinfo else job["due_at"].replace(tzinfo=timezone.utc)) + timedelta(seconds=1)
+    old_claim = audit.claim_due_audit_retry(isolated, batch_id=key, now=due)
+    assert old_claim
+    with isolated() as session:
+        job_row = session.query(ChannelAuditRetryJob).filter_by(batch_id=key).one()
+        job_row.lease_until = datetime.now(timezone.utc) - timedelta(seconds=1)
+    new_claim = audit.claim_due_audit_retry(
+        isolated, batch_id=key,
+        now=datetime.now(timezone.utc) + timedelta(seconds=1))
+    assert new_claim and new_claim["claim_token"] != old_claim["claim_token"]
+    seen = []
+    extractor = await _guarded_extractor(
+        lambda text: (_decision("NON_SIGNAL", "AI_NO_SIGNAL"), None), seen)
+    await audit.execute_public_audit(
+        key, sessions=isolated, extractor=extractor,
+        _resume_claim_token=old_claim["claim_token"])
+    assert seen == []
+    assert _status(isolated, key)["phase"] == "FINISHED"  # not flipped by old worker
