@@ -11,16 +11,40 @@ const id = z.number().int().positive();
 const coverage = z.object({ numerator: count, denominator: count });
 const auditPhase = z.enum(["QUEUED", "READING", "PROCESSING", "FINISHED", "SOURCE_INCOMPLETE", "INTERRUPTED"]);
 const priceSource = z.object({ name: z.string().min(1).nullable(), status: z.string().min(1), as_of: z.string().nullable() });
+// Why each non-auditable post could not be audited, split by the stage that
+// stopped it. Optional so receipts from an older Core (no stage detail) still
+// read; when present its counts must reconcile internally, and in a report
+// its total must equal non_auditable (checked on the report below).
+const failureStage = z.enum(["READER", "SOURCE_OR_TERMS", "REPLAY", "BUDGET", "OTHER_OR_UNKNOWN"]);
+const budgetEvidence = z.enum(["NO_SEND_PROVEN", "SAVED_RESPONSE", "SENT_NO_SAVED_RESPONSE", "EVIDENCE_INSUFFICIENT"]);
+const stageBreakdown = z.object({ count, reasons: z.record(z.string(), count) });
+const failureBreakdown = z.object({
+  total: count,
+  stages: z.object({
+    READER: stageBreakdown, SOURCE_OR_TERMS: stageBreakdown, REPLAY: stageBreakdown,
+    BUDGET: stageBreakdown.extend({ budget_evidence: z.object({
+      NO_SEND_PROVEN: count, SAVED_RESPONSE: count,
+      SENT_NO_SAVED_RESPONSE: count, EVIDENCE_INSUFFICIENT: count }) }),
+    OTHER_OR_UNKNOWN: stageBreakdown,
+  }),
+}).refine(b => {
+  const stages = Object.values(b.stages);
+  return stages.reduce((sum, stage) => sum + stage.count, 0) === b.total
+    && stages.every(stage => Object.values(stage.reasons).reduce((sum, n) => sum + n, 0) === stage.count)
+    && Object.values(b.stages.BUDGET.budget_evidence).reduce((sum, n) => sum + n, 0) === b.stages.BUDGET.count;
+});
 const report = z.object({
   observed: count, denominator: count, coverage_denominator: count.optional(), calculated: count.optional(),
   excluded: count, non_auditable: count, fully_replayed: count, pending: count,
   coverage,
   exclusion_reasons: z.record(z.string(), count), non_auditable_reasons: z.record(z.string(), count),
+  failure_breakdown: failureBreakdown.optional(),
   sample_outcomes: z.record(z.string(), count).nullable(),
 }).refine(r => r.excluded + r.denominator === r.observed && r.non_auditable + r.fully_replayed + r.pending === r.denominator
   && r.coverage.numerator === r.fully_replayed && r.coverage.denominator === r.denominator
   && (r.coverage_denominator === undefined || r.coverage_denominator === r.denominator)
-  && (r.calculated === undefined || r.calculated === r.fully_replayed));
+  && (r.calculated === undefined || r.calculated === r.fully_replayed)
+  && (r.failure_breakdown === undefined || r.failure_breakdown.total === r.non_auditable));
 // These optional fields already exist in Core's public audit item. If a saved
 // value cannot be read, keep the status/counts and omit that piece of evidence.
 const writtenLevel = z.string().regex(/^[0-9]+(?:\.[0-9]+)?$/);
@@ -38,6 +62,7 @@ const auditItem = z.object({
     "PUBLIC_TEXT_MISSING", "PUBLISH_TIME_MISSING", "PUBLIC_TEXT_AND_TIME_MISSING", "SOURCE_RECORD_UNUSABLE",
     "READER_NOT_AVAILABLE", "READ_SKIPPED_UNAVAILABLE", "READER_REQUEST_LIMIT", "READ_SKIPPED_REQUEST_LIMIT",
     "READER_OUTPUT_UNUSABLE", "READER_TIMED_OUT", "READER_NOT_COMPLETED", "READER_ATTEMPTS_EXHAUSTED", "READER_NO_STANDALONE_PLAN", "READER_TERMS_NOT_VERIFIED",
+    "RESUME_SEND_LIMIT", "OWNER_PAUSED",
   ]).optional().catch(undefined),
   published_at: z.string().nullable().optional(), source_uri: z.string().optional(),
   linked_message_id: z.string().optional(), claim_vs_replay: z.string().optional(),
@@ -54,7 +79,12 @@ const auditItem = z.object({
   side: z.enum(["LONG", "SHORT"]).optional().catch(undefined),
   entry_zone: entryZone.optional().catch(undefined),
   market_coverage: marketCoverage.optional().catch(undefined),
-});
+  // Stage that stopped this post; only non-auditable items carry it, and
+  // budget evidence only accompanies the BUDGET stage. Absent on older Core.
+  failure_stage: failureStage.optional().catch(undefined),
+  budget_evidence: budgetEvidence.optional().catch(undefined),
+}).refine(item => (item.failure_stage === undefined || item.state === "NON_AUDITABLE")
+  && (item.budget_evidence === undefined || item.failure_stage === "BUDGET"));
 const publicAudit = z.object({
   id, link: z.string().regex(PUBLIC_AUDIT_PROFILE_URL), kind: z.literal("PUBLIC_CHANNEL_PREVIEW"),
   phase: auditPhase,
@@ -91,6 +121,9 @@ const publicHistory = z.object({
   audits: z.array(z.object({
     id: historyCursor, link: z.string().regex(PUBLIC_AUDIT_PROFILE_URL), phase: auditPhase,
     observed_at: z.string().nullable(), coverage_denominator: count.nullable(), coverage: coverage.nullable(),
+    // Null = no report yet; absent on an older Core. Internal consistency
+    // only here: a history row carries no non_auditable count to match.
+    failure_breakdown: failureBreakdown.nullable().optional(),
   }).refine(a => a.coverage === null ? a.coverage_denominator === null
     : a.coverage.denominator === a.coverage_denominator && a.coverage.numerator <= a.coverage.denominator)).max(20),
 });
@@ -101,6 +134,7 @@ const forwards = z.object({ forwards: z.array(z.object({ id, published_at: z.str
 const scopeKey = z.string().max(200);
 
 export type PublicChannelAudit = z.infer<typeof publicAudit>;
+export type AuditFailureBreakdown = z.infer<typeof failureBreakdown>;
 export type ForwardChannelAudit = z.infer<typeof forwardAudit>;
 
 export function makeChannelAuditRouter(actorFromSession: (openId: string) => number) {

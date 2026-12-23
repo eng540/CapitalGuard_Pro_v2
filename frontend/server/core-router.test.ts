@@ -360,6 +360,74 @@ describe("public audit history Web contract", () => {
   });
 });
 
+describe("saved failure stage breakdown contract", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const breakdown = { total: 3, stages: {
+    READER: { count: 1, reasons: { EXTRACTION_UNAVAILABLE: 1 } },
+    SOURCE_OR_TERMS: { count: 0, reasons: {} },
+    REPLAY: { count: 1, reasons: { REPLAY_NOT_FULLY_RESOLVED: 1 } },
+    BUDGET: { count: 1, reasons: { AUDIT_TIME_BUDGET: 1 }, budget_evidence: {
+      NO_SEND_PROVEN: 0, SAVED_RESPONSE: 1, SENT_NO_SAVED_RESPONSE: 0, EVIDENCE_INSUFFICIENT: 0 } },
+    OTHER_OR_UNKNOWN: { count: 0, reasons: {} } } };
+  const audit = {
+    id: 91, link: "https://t.me/CryptoBTCTestLab", kind: "PUBLIC_CHANNEL_PREVIEW", phase: "FINISHED",
+    pages: 1, max_pages: 3, max_posts: 60, read_budget_seconds: 12, observed: 3,
+    observed_at: null, scope_start: null, scope_end: null, limit_reached: false, scope_complete: true,
+    window_hours: 24, min_sample: 30, min_coverage_percent: 80,
+    report: { observed: 3, denominator: 3, excluded: 0, non_auditable: 3, fully_replayed: 0, pending: 0,
+      coverage: { numerator: 0, denominator: 3 }, exclusion_reasons: {},
+      non_auditable_reasons: { EXTRACTION_UNAVAILABLE: 1, REPLAY_NOT_FULLY_RESOLVED: 1, AUDIT_TIME_BUDGET: 1 },
+      failure_breakdown: breakdown, sample_outcomes: null },
+    price_sources: [], items: [
+      { message_id: "70", state: "NON_AUDITABLE", reason: "AUDIT_TIME_BUDGET",
+        failure_stage: "BUDGET", budget_evidence: "SAVED_RESPONSE" },
+      { message_id: "71", state: "NON_AUDITABLE", reason: "EXTRACTION_UNAVAILABLE", failure_stage: "READER" },
+    ],
+  };
+  function caller() {
+    const context = coreContext();
+    return appRouter.createCaller({ ...context, user: { ...context.user!, openId: "telegram:123456", role: "analyst" } });
+  }
+  it("passes the breakdown and item stage fields through without dropping them", async () => {
+    const upstream = vi.fn(async (_url: string, _init?: RequestInit) => Response.json({ audit }));
+    vi.stubGlobal("fetch", upstream);
+    await expect(caller().capitalguard.channelAudit.publicStatus({ scopeKey: "fixture", auditId: 91 }))
+      .resolves.toEqual({ audit });
+    expect(upstream.mock.calls[0][1]?.method).toBeUndefined();
+  });
+  it("passes a history breakdown (and a null one) through with internal consistency only", async () => {
+    const entry = { id: 70, link: "https://t.me/saved_example", observed_at: null, phase: "FINISHED",
+      coverage_denominator: 3, coverage: { numerator: 0, denominator: 3 }, failure_breakdown: breakdown };
+    const queued = { ...entry, id: 73, phase: "QUEUED", coverage_denominator: null, coverage: null,
+      failure_breakdown: null };
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ limit: 20, next_before_id: null,
+      audits: [entry, queued] })));
+    await expect(caller().capitalguard.channelAudit.publicHistory({ scopeKey: "fixture" }))
+      .resolves.toEqual({ limit: 20, next_before_id: null, audits: [entry, queued] });
+  });
+  it.each([
+    ["stage counts do not sum to total", { ...breakdown, total: 4 }],
+    ["reason counts do not sum to the stage count",
+      { ...breakdown, stages: { ...breakdown.stages, READER: { count: 1, reasons: { EXTRACTION_UNAVAILABLE: 2 } } } }],
+    ["budget evidence does not sum to the BUDGET count",
+      { ...breakdown, stages: { ...breakdown.stages, BUDGET: { ...breakdown.stages.BUDGET,
+        budget_evidence: { ...breakdown.stages.BUDGET.budget_evidence, SAVED_RESPONSE: 0 } } } }],
+  ])("rejects a report breakdown where %s", async (_label, failure_breakdown) => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ audit: {
+      ...audit, report: { ...audit.report, failure_breakdown } } })));
+    await expect(caller().capitalguard.channelAudit.publicStatus({ scopeKey: "fixture", auditId: 91 }))
+      .rejects.toThrow();
+  });
+  it("rejects a breakdown total that does not equal non_auditable", async () => {
+    const failure_breakdown = { ...breakdown, total: 2, stages: { ...breakdown.stages,
+      REPLAY: { count: 0, reasons: {} } } };
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ audit: {
+      ...audit, report: { ...audit.report, failure_breakdown } } })));
+    await expect(caller().capitalguard.channelAudit.publicStatus({ scopeKey: "fixture", auditId: 91 }))
+      .rejects.toThrow();
+  });
+});
+
 describe("saved audit item evidence contract", () => {
   afterEach(() => vi.unstubAllGlobals());
   const timestamp = "2026-12-16T08:00:00Z";

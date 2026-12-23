@@ -63,6 +63,7 @@ def test_route_scopes_rows_to_owner_and_source_and_reuses_exact_core_report(isol
     assert response.json() == {"limit": PAGE, "next_before_id": None, "audits": [{
         "id": owned_id, "link": SOURCE.canonical_url, "phase": "FINISHED", "observed_at": AT.isoformat(),
         "coverage_denominator": observed["coverage_denominator"], "coverage": observed["coverage"],
+        "failure_breakdown": observed["failure_breakdown"],
     }]}
     assert response.json()["audits"][0]["coverage"] == {"numerator": 1, "denominator": 2}
     assert [row["id"] for row in client.get(PATH, params={"actor_telegram_id": 222}).json()["audits"]] == [other_id]
@@ -75,7 +76,7 @@ def test_route_empty_does_not_mean_no_other_account_or_unconfirmed_coverage(isol
     assert client.get(PATH, params={"actor_telegram_id": 111}).json() == {"audits": [], "limit": PAGE, "next_before_id": None}
     assert client.get(PATH, params={"actor_telegram_id": 222}).json()["audits"] == [{
         "id": queued_id, "link": SOURCE.canonical_url, "observed_at": None, "phase": "QUEUED",
-        "coverage_denominator": None, "coverage": None,
+        "coverage_denominator": None, "coverage": None, "failure_breakdown": None,
     }]
 
 

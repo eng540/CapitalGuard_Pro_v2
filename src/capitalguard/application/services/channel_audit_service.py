@@ -314,6 +314,123 @@ def _retryable_unread(item):
             and not (item.get("ai_read_sends") or 0))
 
 
+# Display-only failure-stage classifier (reviewer spec 2026-12-23): derived
+# at GET from the saved state/reason/audit_detail and the send/response
+# stamp. It never re-reads the post, never feeds audit_state, the retry
+# list, the denominator or the publication gate, and an unproven stage is
+# declared OTHER_OR_UNKNOWN instead of a default provider blame. The legacy
+# split_denominator stays untouched for compatibility; nothing here is
+# labelled "unreadable" -- a replay or budget row is not an unread post.
+_FAILURE_STAGES = ("READER", "SOURCE_OR_TERMS", "REPLAY", "BUDGET", "OTHER_OR_UNKNOWN")
+_BUDGET_EVIDENCE = ("NO_SEND_PROVEN", "SAVED_RESPONSE", "SENT_NO_SAVED_RESPONSE",
+                    "EVIDENCE_INSUFFICIENT")
+_READER_FAILURE_DETAILS = frozenset({
+    "READER_NOT_AVAILABLE", "READ_SKIPPED_UNAVAILABLE", "READER_TIMED_OUT",
+    "READER_OUTPUT_UNUSABLE", "READER_NOT_COMPLETED", "READER_ATTEMPTS_EXHAUSTED",
+    "RESUME_SEND_LIMIT",
+})
+_SOURCE_OR_TERMS_REASONS = frozenset({
+    "EDIT_MARKER_VISIBLE", "TEXT_OR_TIMESTAMP_UNAVAILABLE",
+    "PERCENT_TARGET_AMBIGUOUS", "STANDALONE_LEVELS_NOT_PROVEN",
+    # Saved partial-reading terms: the reading happened, a required term
+    # was not proven -- evidence/terms, never a provider outage.
+    "DIRECTION_MISSING", "DIRECTION_CONFLICTING", "ASSET_MISSING",
+    "TARGET_PRICE_MISSING", "MESSAGE_KIND_PLAN_CONFLICT",
+})
+_REPLAY_REASONS = frozenset({
+    # Eligibility/terms blockers before any proven G6 run, and failures of
+    # the replay path itself; the stage names the replay side, it does not
+    # claim a simulation executed.
+    "HISTORICAL_WINDOW_NOT_FINISHED", "NO_STATED_STOP_UNDEFINED_RISK",
+    "ENTRY_ZONE_EDGE_POLICY_NOT_PROVEN", "PERCENT_TARGET_NOT_PROVEN",
+    "REPLAY_GATE_BLOCKED", "CORE_REPLAY_UNAVAILABLE", "NO_REPLAY_RECORDED",
+    "REPLAY_NOT_FULLY_RESOLVED",
+})
+
+
+def _budget_evidence(item):
+    """Where the time budget expired, only as far as the stamp proves.
+
+    A recorded zero proves no send (not why); a positive send count alone
+    proves sending, never a completed reply; a saved reading proves a
+    reply (even partial), never a replay. Absent or contradictory stamps
+    (legacy receipts, zero sends beside a saved reading) stay unproven.
+    """
+    sends = item.get("ai_read_sends")
+    if not isinstance(sends, int) or isinstance(sends, bool) or sends < 0:
+        return "EVIDENCE_INSUFFICIENT"
+    saved_reading = isinstance(item.get("reading"), dict) and bool(item["reading"])
+    if sends == 0:
+        return "EVIDENCE_INSUFFICIENT" if saved_reading else "NO_SEND_PROVEN"
+    return "SAVED_RESPONSE" if saved_reading else "SENT_NO_SAVED_RESPONSE"
+
+
+def _failure_stage(item):
+    """(stage, budget_evidence|None) for a NON_AUDITABLE row, else None."""
+    if item.get("state") != "NON_AUDITABLE":
+        return None
+    reason = item.get("reason")
+    if reason == "AUDIT_TIME_BUDGET":
+        return "BUDGET", _budget_evidence(item)
+    if reason == "EXTRACTION_RATE_LIMITED":
+        # Throttling is its own named reason, distinct from an outage.
+        return "READER", None
+    if reason == "EXTRACTION_UNAVAILABLE":
+        # The generic code alone proves no stage: the percent-target path
+        # returns it with no audit_detail, and OWNER_PAUSED is not a
+        # provider failure. Only a saved reader detail earns READER.
+        if item.get("audit_detail") in _READER_FAILURE_DETAILS:
+            return "READER", None
+        return "OTHER_OR_UNKNOWN", None
+    if reason in _SOURCE_OR_TERMS_REASONS:
+        return "SOURCE_OR_TERMS", None
+    partial = item.get("partial_reasons")
+    if isinstance(partial, list) and isinstance(reason, str) \
+            and reason.lower() in {str(p).lower() for p in partial}:
+        return "SOURCE_OR_TERMS", None
+    if reason in _REPLAY_REASONS:
+        return "REPLAY", None
+    # AUDIT_INTERRUPTED and anything unrecognized: separate, unproven.
+    return "OTHER_OR_UNKNOWN", None
+
+
+def _failure_breakdown(items):
+    """Stage counts + reason histogram over NON_AUDITABLE rows only.
+
+    PENDING is not a failure and EXCLUDED is outside the denominator, so
+    neither enters; partial_reasons are evidence on their row, never extra
+    rows. Stage counts sum to non_auditable by construction.
+    """
+    stages = {stage: {"count": 0, "reasons": {}} for stage in _FAILURE_STAGES}
+    stages["BUDGET"]["budget_evidence"] = {key: 0 for key in _BUDGET_EVIDENCE}
+    total = 0
+    for item in items:
+        classified = _failure_stage(item)
+        if classified is None:
+            continue
+        stage, evidence = classified
+        total += 1
+        bucket = stages[stage]
+        bucket["count"] += 1
+        reason = item.get("reason")
+        bucket["reasons"][reason] = bucket["reasons"].get(reason, 0) + 1
+        if evidence is not None:
+            bucket["budget_evidence"][evidence] += 1
+    return {"total": total, "stages": stages}
+
+
+def _with_failure_stage(item):
+    """GET-time copy of a saved row carrying its display stage tag."""
+    classified = _failure_stage(item)
+    if classified is None:
+        return item
+    stage, evidence = classified
+    tagged = {**item, "failure_stage": stage}
+    if evidence is not None:
+        tagged["budget_evidence"] = evidence
+    return tagged
+
+
 def audit_state(items, *, phase=None, scope_complete=False, retry_available=False):
     pending = sum(1 for i in items if i.get("state") == "PENDING")
     unread = [i for i in items if i.get("state") == "NON_AUDITABLE"
@@ -394,6 +511,9 @@ def _summarize(items, *, scope_complete, phase=None, retry_available=False):
         "coverage": {"numerator": sample.fully_replayed, "denominator": sample.denominator},
         "exclusion_reasons": dict(Counter(item["reason"] for item in items if item["state"] == "EXCLUDED")),
         "non_auditable_reasons": dict(Counter(item["reason"] for item in items if item["state"] == "NON_AUDITABLE")),
+        # Same rows, separated by proven failure stage for display; the
+        # flat count above and every gate input stay exactly as they were.
+        "failure_breakdown": _failure_breakdown(items),
         "sample_outcomes": (dict(Counter(item["reason"] for item in items if item["state"] == "FULL_REPLAY"))
                             if sample.sufficient_for_sample_result else None),
     }
@@ -631,7 +751,11 @@ def list_owned_public_audits(session, *, actor_id: int, before_id: int | None = 
         summaries.append({"id": batch.id, "link": meta.get("link"), "phase": phase,
                           "observed_at": meta.get("observed_at"),
                           "coverage_denominator": report["coverage_denominator"] if report else None,
-                          "coverage": report["coverage"] if report else None})
+                          "coverage": report["coverage"] if report else None,
+                          # Stage summary from the same saved projection;
+                          # no item rows or texts ride the history page,
+                          # and no report means null, never a zero split.
+                          "failure_breakdown": report["failure_breakdown"] if report else None})
     return {"audits": summaries, "limit": _PUBLIC_HISTORY_PAGE_SIZE,
             "next_before_id": page[-1].id if len(batches) > len(page) else None}
 
@@ -956,7 +1080,8 @@ def public_audit_status(session, *, actor_id: int, audit_id: int | None = None):
                           if retry_job and retry_job.status == "EXHAUSTED" else None)},
             "price_sources": list({(entry["name"], entry["status"], entry["as_of"]): entry
                                    for item in items if (entry := item.get("price_source"))}.values()),
-            "items": [{**item, "reason": "REPLAY_MEASURED"} if item["state"] == "FULL_REPLAY" else item for item in items]}
+            "items": [{**item, "reason": "REPLAY_MEASURED"} if item["state"] == "FULL_REPLAY"
+                      else _with_failure_stage(item) for item in items]}
 
 
 async def _read_existing_extractor(raw_text, actor_id):
