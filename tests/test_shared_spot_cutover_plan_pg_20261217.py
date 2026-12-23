@@ -221,7 +221,7 @@ async def test_plan_transition_replies_are_bound_ordered_and_dispatched_once(pla
         assert (await outbox._deliver_one(r.id, repo._to_entity(rec)))['bucket'] == 'skipped'
     calls = notifier.post_notification_reply.await_args_list
     assert len(calls) == 4
-    for call, label, ev in zip(calls, ('تفعّلت التوصية', 'تحقّق مستوى دخول إضافي', 'تحقّق الهدف 1 · إغلاق جزئي', 'تحقّق الوقف · إغلاق كامل'), events):
+    for call, label, ev in zip(calls, ('تفعّلت التوصية', 'اكتمل الدخول', 'تحقّق الهدف 1', 'عند الوقف'), events):
         assert call.args[:2] == (CHANNEL, 11) and call.kwargs == {'require_reply': True}
         text = call.args[2]
         assert label in text and f'الحدث #{ev.id}' not in text and 'UTC' not in text

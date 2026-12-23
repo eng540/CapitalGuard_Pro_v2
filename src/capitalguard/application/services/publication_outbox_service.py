@@ -277,9 +277,16 @@ class PublicationOutboxService:
                             if remaining is not None and face_share(remaining) else '')
         _basis = data.get('result_basis') or data.get('last_exit_basis')
         _basis_ar = {'EXITS_INCOMPLETE': 'عائد سعري لآخر خروج فقط',
-                     'LAST_EXIT_ONLY': 'عائد سعري لآخر خروج فقط'}.get(
-                         _basis, 'عائد سعري بأسعار الخروج بحسب حصة كل جزء مغلق' if _basis else None)
+                     'LAST_EXIT_ONLY': 'عائد سعري لآخر خروج فقط',
+                     'WEIGHTED_EXITS': 'عائد سعري بأسعار الخروج بحسب حصة كل جزء مغلق'}.get(_basis)
         basis_suffix = f' · الأساس: {_basis_ar}' if _basis_ar else ''
+        if row.event_type == 'PARTIAL':
+            _last = _decimal_or_none(data.get('last_exit_price_return_pct'))
+            _share = face_share(effect.get('close_share'))
+            if _last is not None:
+                basis_suffix += f' · عائد آخر خروج {face_percent(_last)}'
+            if _share:
+                basis_suffix += f' · حصة الجزء المغلق {_share}'
         if row.event_type in ('ACTIVATED', 'ENTRY_LEG_FILLED') and effect.get('kind') == 'FILL':
             leg = effect.get('leg')
             if type(leg) is not int or not 0 <= leg < 2:
