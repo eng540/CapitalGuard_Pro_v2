@@ -188,8 +188,10 @@ def _run_batch(db_session, caplog, error):
     import logging
     from datetime import timedelta
     from capitalguard.application.services.historical_forwarding_service import HistoricalForwardingService
-    from tests.test_historical_forwarding_auto_progression import SOURCE_TIME, FakeProvider, _auto_batch
-    batch, _, _, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures")
+    from tests.test_historical_forwarding_auto_progression import SOURCE_TIME, FakeProvider
+    from tests.test_market_unspecified_does_not_block_20261130 import _seeded_batch
+    # Stage 8: no local interpreter reads the text; seed the stored AI reading.
+    batch, _, _, _ = _seeded_batch(db_session, "#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures")
     with caplog.at_level(logging.DEBUG):
         res = HistoricalForwardingService().auto_progress_canonical_batch(
             db_session, batch_id=batch.id, replay_end=SOURCE_TIME + timedelta(minutes=10), limit=3, provider=FakeProvider(error=error))

@@ -35,11 +35,16 @@ def test_no_stated_market_and_no_policy_shows_unspecified_never_a_made_up_market
     assert "غير محدد" in text and "FUTURES" not in text and LABEL not in text
 
 
-def test_the_vision_prompt_never_asks_for_a_market():
+def test_the_vision_prompt_reads_a_market_only_when_the_image_prints_it():
+    # Current contract (AI alone reads, stage 8): the vision prompt may carry
+    # a market only as printed in the image — never inferred from the pair,
+    # the leverage or the exchange, and omitted/null when not printed.
     import pathlib
     src = pathlib.Path("ai_service/services/image_parser.py").read_text()
-    prompt = src.split("1b. Entry range")[0].lower()
-    assert "market" not in prompt
+    prompt = src.split("SYSTEM_PROMPT_VISION")[1].split('"""')[1]
+    assert 'only if the image itself prints the market' in prompt
+    assert 'omit "market" or return null' in prompt
+    assert "Never infer it from the pair, the leverage or the exchange" in prompt
 
 
 def test_reading_that_carries_its_own_market_is_left_alone():

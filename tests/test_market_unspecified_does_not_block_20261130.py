@@ -1,4 +1,12 @@
-"""A message that states no market is still a complete signal: the replay runs on the policy series, labelled assumed."""
+"""A message that states no market is still a complete signal: the replay runs on the policy series, labelled assumed.
+
+Stage 8 (local interpreters abolished finally, owner decision 2026-12-22
+19:52): the AI reading alone is the record, so every fixture below seeds the
+stored AI reading for its exact text (the phase-10 seeding shape) instead of
+relying on a local parser to read the raw text. An unstated market is only
+completed by the enabled policy and labelled POLICY_DEFAULT
+(docs/SINGLE_TRUTH_STORAGE_AR.md); it is never stored on the signal.
+"""
 from datetime import timedelta
 from types import SimpleNamespace
 import pathlib, threading
@@ -6,13 +14,64 @@ import pathlib, threading
 import pytest
 from sqlalchemy import select
 
+from capitalguard.application.services.historical_ai_routing_record import raw_text_sha256
 from capitalguard.application.services.historical_market_replay_service import HistoricalMarketReplayService as R
 from capitalguard.application.services.historical_semantic_materialization_service import HistoricalSemanticMaterializationService
 from capitalguard.application.services.historical_forwarding_service import HistoricalForwardingService
 from capitalguard.config import settings
-from capitalguard.infrastructure.db.models import HistoricalSignal
+from capitalguard.infrastructure.db.models import HistoricalForwardReceipt, HistoricalSignal
 from tests.test_historical_semantic_materialization_service import _revision
 from tests.test_historical_forwarding_auto_progression import FakeProvider, SOURCE_TIME, _auto_batch, _candles
+
+
+def _reading_for(text):
+    """The AI reading of each fixture text, stated explicitly per text."""
+    base = {"asset": "BTCUSDT", "side": "LONG", "entry": "100", "stop_loss": "90",
+            "targets": [{"price": "110", "close_percent": None}]}
+    readings = {
+        "#BTCUSDT LONG Entry 100 Stop 90 TP1 110": base,
+        "#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures": {**base, "market": "FUTURES"},
+        "#BTC LONG Entry 100 Stop 90 TP1 110": {**base, "asset": "BTC"},
+        "#BTCUSDT LONG 20x\nEntry 100 Stop 90 TP1 110": {**base, "leverage": "20x"},
+        "#BTCUSDT LONG Entry 77K SL 76K TP 78K": {
+            "asset": "BTCUSDT", "side": "LONG", "entry": "77000", "stop_loss": "76000",
+            "targets": [{"price": "78000", "close_percent": None}]},
+        "#BTCUSDT LONG TP 78K": {
+            "asset": "BTCUSDT", "side": "LONG",
+            "targets": [{"price": "78000", "close_percent": None}]},
+    }
+    return readings[text]
+
+
+def _seed_ai_reading(db_session, receipt, text, reading=None):
+    reading = reading if reading is not None else _reading_for(text)
+    record = {"mode": "AI_FIRST", "outcome": "AI_PARSED", "final_reading": reading,
+              "raw_text_sha256": raw_text_sha256(text),
+              "contract": {"fields": {k: {"status": "EXTRACTED", "value": reading.get(k)}
+                                      for k in ("side", "asset", "entry", "stop_loss", "leverage", "market")
+                                      if reading.get(k) is not None},
+                           "missing": [], "conflicting": []},
+              "gate": {"applied": False, "unverified": []}}
+    receipt.metadata_json = {**(receipt.metadata_json or {}),
+                             "ai_routing": record, "decision_reading": reading}
+    db_session.flush()
+    return reading
+
+
+def _seeded_batch(db_session, text):
+    batch, receipt, revision, _ = _auto_batch(db_session, raw_text=text)
+    _seed_ai_reading(db_session, receipt, text)
+    projection = HistoricalSemanticMaterializationService().materialize_revision(
+        db_session, revision_id=revision.id)
+    db_session.flush()
+    return batch, receipt, revision, projection
+
+
+def _seeded_revision(db_session, text, content_hash):
+    revision = _revision(db_session, text, content_hash)
+    receipt = db_session.get(HistoricalForwardReceipt, revision.receipt_id)
+    _seed_ai_reading(db_session, receipt, text)
+    return revision
 
 
 @pytest.fixture
@@ -25,24 +84,27 @@ def switch(monkeypatch):
 
 
 def test_switch_off_a_missing_market_still_blocks_and_nothing_is_assumed(db_session, switch):
-    revision = _revision(db_session, "#BTCUSDT LONG Entry 77K SL 76K TP 78K", "m")
+    revision = _seeded_revision(db_session, "#BTCUSDT LONG Entry 77K SL 76K TP 78K", "m")
     result = HistoricalSemanticMaterializationService().materialize_revision(db_session, revision_id=revision.id)
     assert result["status"] == "INCOMPLETE" and "market" in result["missing_fields"] and result["unspecified_fields"] == []
 
 
 def test_switch_on_text_without_a_market_word_is_success_and_says_unspecified(db_session, switch):
     switch(True)
-    revision = _revision(db_session, "#BTCUSDT LONG Entry 77K SL 76K TP 78K", "m2")
+    revision = _seeded_revision(db_session, "#BTCUSDT LONG Entry 77K SL 76K TP 78K", "m2")
     result = HistoricalSemanticMaterializationService().materialize_revision(db_session, revision_id=revision.id)
     assert result["status"] == "SUCCESS"
-    assert result["canonical"]["market"] is None            # never invented
-    assert result["unspecified_fields"] == ["market"] and "market" not in result["missing_fields"]
-    assert result["market_resolution"]["source"] is None
+    # Current contract (docs/SINGLE_TRUTH_STORAGE_AR.md): the AI reading states
+    # no market; the enabled policy alone completes it, labelled POLICY_DEFAULT
+    # (never presented as stated, and never stored on the signal — see below).
+    assert result["canonical"]["market"] == "FUTURES"
+    assert result["unspecified_fields"] == [] and "market" not in result["missing_fields"]
+    assert result["market_resolution"] == {"value": "FUTURES", "source": "POLICY_DEFAULT"}
 
 
 def test_other_missing_fields_still_block_with_the_switch_on(db_session, switch):
     switch(True)
-    revision = _revision(db_session, "#BTCUSDT LONG TP 78K", "n")
+    revision = _seeded_revision(db_session, "#BTCUSDT LONG TP 78K", "n")
     result = HistoricalSemanticMaterializationService().materialize_revision(db_session, revision_id=revision.id)
     assert result["status"] == "INCOMPLETE"
 
@@ -54,7 +116,7 @@ class RecordingProvider(FakeProvider):
 
 
 def _run_batch(db_session, text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110"):
-    batch, receipt, _, _ = _auto_batch(db_session, raw_text=text)
+    batch, receipt, _, _ = _seeded_batch(db_session, text)
     provider = RecordingProvider(_candles())
     result = HistoricalForwardingService().auto_progress_canonical_batch(
         db_session, batch_id=batch.id, replay_end=SOURCE_TIME + timedelta(minutes=10), limit=3, provider=provider)
@@ -188,7 +250,7 @@ class SeriesProvider(FakeProvider):
 
 
 def _run_with(db_session, provider, text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110"):
-    batch, receipt, _, _ = _auto_batch(db_session, raw_text=text)
+    batch, receipt, _, _ = _seeded_batch(db_session, text)
     return HistoricalForwardingService().auto_progress_canonical_batch(
         db_session, batch_id=batch.id, replay_end=SOURCE_TIME + timedelta(minutes=10), limit=3, provider=provider)
 
@@ -324,13 +386,16 @@ def test_the_run_is_stored_under_the_series_actually_used(db_session, switch, mo
     assert final[-1] == expected_series_key[0]
 
 
-def test_every_fetch_site_passes_market_by_keyword_and_the_cache_key_has_the_market():
+def test_every_fetch_site_passes_market_by_keyword_and_other_series_candles_are_excluded():
     src = pathlib.Path("src/capitalguard/application/services/historical_market_replay_service.py").read_text()
     import re
     sites = re.findall(r"(?:fetch_with_coverage|\.fetch)\((.*?)\n?\s*\)\s*(?:\n|$)", src, re.S)
     calls = [m for m in re.findall(r"\.fetch(?:_with_coverage)?\(([^()]*(?:\([^()]*\)[^()]*)*)\)", src) if "asset=" in m]
     assert calls and all("market=" in c for c in calls)
-    assert "candle.market.upper() if candle.market else None, candle.open_time" in src
+    # The old dedupe cache key is gone; candles of another series are now
+    # excluded outright in replay_candles, so a Spot candle can never enter
+    # a Futures run (or the reverse) under the same open_time.
+    assert "if signal.market and candle.market and candle.market.upper() != signal.market.upper(): continue" in src
 
 
 # ---- entry points beyond the auto-progression batch -------------------------------------------------------------
@@ -338,7 +403,7 @@ def test_every_fetch_site_passes_market_by_keyword_and_the_cache_key_has_the_mar
 def test_retry_g6_goes_through_replay_g6_and_labels_the_series_used(db_session, switch, monkeypatch):
     from capitalguard.infrastructure.market.binance_client import HistoricalMarketProviderError
     switch(True, "FUTURES")
-    batch, receipt, _, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110")
+    batch, receipt, _, _ = _seeded_batch(db_session, "#BTCUSDT LONG Entry 100 Stop 90 TP1 110")
     HistoricalForwardingService().auto_progress_canonical_batch(
         db_session, batch_id=batch.id, replay_end=SOURCE_TIME + timedelta(minutes=10), limit=3,
         provider=FakeProvider(error=HistoricalMarketProviderError("down")))
@@ -415,7 +480,7 @@ def _run(db_session, signal, materialization, *, status, completed_at, started_o
 def test_the_duplicate_reader_returns_the_newest_run_in_both_null_orderings(db_session, switch, older, newer):
     from capitalguard.infrastructure.db.models import HistoricalSignalMaterialization
     switch(True, "FUTURES")
-    batch, receipt, _, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110")
+    batch, receipt, _, _ = _seeded_batch(db_session, "#BTCUSDT LONG Entry 100 Stop 90 TP1 110")
     HistoricalForwardingService().auto_progress_canonical_batch(db_session, batch_id=batch.id, replay_end=SOURCE_TIME + timedelta(minutes=10), limit=3, provider=SeriesProvider("ok"))
     from capitalguard.infrastructure.db.models import HistoricalReplayRun
     for r in db_session.execute(select(HistoricalReplayRun)).scalars().all():
@@ -495,7 +560,7 @@ class EchoProvider(FakeProvider):
 
 def test_a_bare_stored_asset_is_requested_as_a_trading_symbol_and_its_candles_are_accepted(db_session, switch):
     switch(True, "FUTURES")
-    batch, receipt, _, _ = _auto_batch(db_session, raw_text="#BTC LONG Entry 100 Stop 90 TP1 110")
+    batch, receipt, _, _ = _seeded_batch(db_session, "#BTC LONG Entry 100 Stop 90 TP1 110")
     provider = EchoProvider(_candles())
     result = HistoricalForwardingService().auto_progress_canonical_batch(
         db_session, batch_id=batch.id, replay_end=SOURCE_TIME + timedelta(minutes=10), limit=3, provider=provider)
