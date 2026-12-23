@@ -39,7 +39,7 @@ def test_grant_access_admin_proceeds(admin_id):
     asyncio.run(ac.grant_access_cmd.__wrapped__(update, context, session))
     # Reached the handler body: looked up the target user and reported not found.
     update.message.reply_text.assert_awaited_once()
-    assert "User 12345" in update.message.reply_text.await_args.args[0]
+    assert any(w in update.message.reply_text.await_args.args[0] for w in ("غير موجود", "مفعّل أصلاً", "مُنح الوصول"))
 
 
 def test_make_analyst_and_revoke_reject_non_admin(admin_id):

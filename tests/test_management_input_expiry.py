@@ -25,6 +25,14 @@ def _run(state, text="stray"):
     with patch.object(mh, "get_service", return_value=life):
         try:
             asyncio.run(mh.PortfolioController.handle_text_input(upd, ctx, MagicMock(), SimpleNamespace(telegram_user_id=UID)))
+            # D: the value applies only after the old->new confirmation.
+            if ctx.user_data.get("last_input_state", {}).get("pending"):
+                from capitalguard.interfaces.telegram.schemas import TypedCallback
+                q = MagicMock(); q.answer = AsyncMock(); q.edit_message_text = AsyncMock()
+                q.message = SimpleNamespace(chat_id=1, message_id=2)
+                asyncio.run(mh.PortfolioController.handle_edit_confirm(
+                    SimpleNamespace(callback_query=q), ctx, MagicMock(),
+                    SimpleNamespace(telegram_user_id=UID), TypedCallback.parse("mgmt:confirm_edit:4242")))
         except Exception:
             pass
     return ctx, life, msg
@@ -117,6 +125,13 @@ def _reply_path(state, text="new notes"):
         with patch.object(mh, "get_service", return_value=life):
             try:
                 await mh.PortfolioController.handle_text_input(upd, ctx, MagicMock(), SimpleNamespace(telegram_user_id=UID))
+                if ctx.user_data.get("last_input_state", {}).get("pending"):
+                    from capitalguard.interfaces.telegram.schemas import TypedCallback
+                    q = MagicMock(); q.answer = AsyncMock(); q.edit_message_text = AsyncMock()
+                    q.message = SimpleNamespace(chat_id=1, message_id=2)
+                    await mh.PortfolioController.handle_edit_confirm(
+                        SimpleNamespace(callback_query=q), ctx, MagicMock(),
+                        SimpleNamespace(telegram_user_id=UID), TypedCallback.parse("mgmt:confirm_edit:4242"))
             except Exception:
                 pass
     asyncio.run(both())

@@ -25,9 +25,10 @@ SNAPSHOT_KEY = "cg_unrecognized_text_snapshot"
 OWNED_GROUPS = (0, 1)
 AUDIT_TEXT_UNTIL = "cg_audit_text_until"
 HINT_TEXT = (
-    "لم أفهم هذه الرسالة.\n"
-    "لتحليل توصية: أعد توجيه رسالة التوصية (أو صورتها) إلى هنا مباشرة.\n"
-    "للمساعدة: /help"
+    "لم أتعرّف على طلب في هذه الرسالة، فلم يُنشأ ولم يُحفظ شيء.\n"
+    "لتحليل توصية: أعد توجيه رسالة التوصية (أو صورتها) من قناتها الأصلية إلى هنا مباشرة.\n"
+    "لإنشاء توصية جديدة (للمحلل): ألصق نصها هنا أو استخدم /newrec.\n"
+    "للمساعدة بحسب دورك: /help"
 )
 
 
@@ -151,7 +152,10 @@ async def take_snapshot(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                     from capitalguard.interfaces.telegram.historical_forwarding_handler import direct_historical_forward_handler
                     await direct_historical_forward_handler(update, context)
                 else:
-                    await update.message.reply_text('بلغت حد القراءة المؤقت. لم تُنشأ توصية؛ استخدم /audit_text للمحاولة لاحقاً.')
+                    from capitalguard.interfaces.telegram.private_face import read_limit_text
+                    await update.message.reply_text(read_limit_text(
+                        "5 قراءات في الدقيقة و60 في الساعة", 60,
+                        alternative="انتظر دقيقة ثم أعد الإرسال، أو أعد توجيه المنشور الأصلي من قناته."))
             except Exception as exc:
                 log.warning('explicit audit read failed: error_type=%s', type(exc).__name__)
             raise ApplicationHandlerStop
@@ -166,7 +170,7 @@ async def take_snapshot(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 async def ask_for_audit_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.chat_data[AUDIT_TEXT_UNTIL] = time.monotonic() + 120
-    await update.message.reply_text('أرسل النص الخارجي الآن لقراءته فقط. لن يُنشأ سجل توصية. للمحاكاة التاريخية أعد توجيه منشور القناة الأصلية.')
+    await update.message.reply_text('أرسل النص الخارجي الآن خلال دقيقتين لقراءته فقط. لن يُنشأ سجل توصية ولن يُنشر شيء. للمحاكاة التاريخية أعد توجيه منشور القناة الأصلية. حد القراءة: 5 في الدقيقة و60 في الساعة.')
 
 
 async def reply_if_unhandled(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -175,19 +179,42 @@ async def reply_if_unhandled(update: Update, context: ContextTypes.DEFAULT_TYPE)
         if snap is None or snap[0] != update.update_id or snap[1]:
             return
         opted_audit = context.chat_data.pop(AUDIT_TEXT_UNTIL, 0) > time.monotonic()
-        if (opted_audit or looks_like_trade_text(update.message.text or "")) and typed_read_allowed(getattr(update.effective_user, "id", None)):
+        if (opted_audit or looks_like_trade_text(update.message.text or "")) and not typed_read_allowed(getattr(update.effective_user, "id", None)):
+            from capitalguard.interfaces.telegram.private_face import read_limit_text
+            await update.message.reply_text(read_limit_text(
+                "5 قراءات في الدقيقة و60 في الساعة", 60,
+                alternative="انتظر دقيقة ثم أعد الإرسال؛ لم تُقرأ هذه الرسالة ولم يُحفظ شيء."),
+                reply_parameters=ReplyParameters(message_id=update.message.message_id, allow_sending_without_reply=True))
+            return
+        if opted_audit or looks_like_trade_text(update.message.text or ""):
             if not opted_audit:
                 from capitalguard.interfaces.telegram.text_signal_handler import try_text_signal_preview_for_analyst
                 if await try_text_signal_preview_for_analyst(update, context):
                     return
+            if not opted_audit:
+                # A trader pasting: explain his path and the upgrade before
+                # the historical reading runs (never a silent reroute).
+                try:
+                    from capitalguard.interfaces.telegram.text_signal_handler import _is_analyst_user, _resolve_db_user
+                    if not _is_analyst_user(update, _resolve_db_user(update)):
+                        from capitalguard.interfaces.telegram.private_face import trader_paste_explanation
+                        _txt, _kb = trader_paste_explanation()
+                        await update.message.reply_text(_txt, reply_markup=_kb,
+                            reply_parameters=ReplyParameters(message_id=update.message.message_id, allow_sending_without_reply=True))
+                except Exception as _tp_exc:
+                    log.warning("trader paste explanation failed error_type=%s", type(_tp_exc).__name__)
             from capitalguard.interfaces.telegram.historical_forwarding_handler import direct_historical_forward_handler
             await direct_historical_forward_handler(update, context)
             return
         verdict = hint_decision(getattr(update.effective_user, "id", None))
         if verdict == "ok":
             await update.message.reply_text(HINT_TEXT, reply_parameters=ReplyParameters(message_id=update.message.message_id, allow_sending_without_reply=True))
-        elif verdict == "notice":
-            await update.message.reply_text("⏳ وصلتني رسائل كثيرة غير مفهومة خلال دقيقة، لن أرد على كل واحدة. أرسل توصية واضحة أو أعد توجيهها من القناة.", reply_parameters=ReplyParameters(message_id=update.message.message_id, allow_sending_without_reply=True))
+        else:
+            from capitalguard.interfaces.telegram.private_face import read_limit_text
+            await update.message.reply_text(read_limit_text(
+                "3 تنبيهات عدم فهم في الدقيقة", 60,
+                alternative="أرسل توصية واضحة بأصل ودخول ووقف وأهداف، أو أعد توجيهها من قناتها الأصلية."),
+                reply_parameters=ReplyParameters(message_id=update.message.message_id, allow_sending_without_reply=True))
     except Exception as exc:
         log.warning("unrecognized_text reply failed: error_type=%s", type(exc).__name__)
 
@@ -213,10 +240,12 @@ async def reply_to_typed_photo(update: Update, context: ContextTypes.DEFAULT_TYP
         if snap is None or snap[0] != update.update_id or snap[1]:
             return  # another handler owns this photo (attachment flow, avatar...): no AI call
         verdict = photo_read_decision(getattr(update.effective_user, "id", None))
-        if verdict == "silent":
-            return
-        if verdict == "notice":
-            await update.message.reply_text("⏳ وصلت صور كثيرة خلال وقت قصير. سأقرأ الصور بعد دقيقة، أعد إرسالها حينها.", reply_parameters=ReplyParameters(message_id=update.message.message_id, allow_sending_without_reply=True))
+        if verdict in ("silent", "notice"):
+            from capitalguard.interfaces.telegram.private_face import read_limit_text
+            await update.message.reply_text(read_limit_text(
+                "40 صورة في اليوم، و5 قراءات في الدقيقة و60 في الساعة", 60,
+                alternative="انتظر دقيقة وأعد إرسال الصورة، أو ألصق نص التوصية، أو أعد توجيه منشور القناة الأصلية."),
+                reply_parameters=ReplyParameters(message_id=update.message.message_id, allow_sending_without_reply=True))
             return
         from capitalguard.interfaces.telegram.historical_forwarding_handler import direct_historical_forward_handler
 

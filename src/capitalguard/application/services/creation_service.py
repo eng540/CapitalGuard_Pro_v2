@@ -62,11 +62,13 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def build_pin_success_message(asset, status_str, state_emoji) -> str:
-    """Telegram HTML text (the notifier sends HTML mode); values are escaped."""
+def build_pin_success_message(asset, status_str, state_emoji, *, channel_title=None,
+                              post_link=None, qualified_ref=None) -> str:
+    """Pin/activation receipt: asset, channel, state, link, qualified ref."""
     label = {"ACTIVE": "مفعّلة", "PENDING": "بانتظار الدخول"}.get(str(status_str), "محفوظة")
-    return (f"✅ <b>تم تثبيت التوصية</b>\nالأصل: <b>{html.escape(str(asset))}</b>\n"
-            f"الحالة: {state_emoji} <b>{label}</b>")
+    from capitalguard.interfaces.telegram.private_face import pin_receipt
+    return pin_receipt(asset=str(asset), channel_title=channel_title, link=post_link,
+                       status_label=f"{state_emoji} {label}", qualified_ref=qualified_ref)
 
 
 class RecommendationValidationError(ValueError):
@@ -908,7 +910,10 @@ class CreationService:
         try:
             await self._notify_user_trade_update(
                 user_id=user_db_id,
-                text=f"⚠️ تعذّر تفعيل التوصية #{rec_id} بعد {attempts} محاولات. التوصية محفوظة لكنها غير مفعّلة بعد. تواصل مع الدعم.",
+                text=(f"⚠️ تعذّر تفعيل توصية {getattr(stored, 'asset', '')} بعد {attempts} محاولات "
+                      f"خلال مهلة الظل المعلنة ({int(sum(self.ACTIVATION_RETRY_DELAYS))} ثانية من إعادة المحاولة). "
+                      "التوصية محفوظة لكنها غير مفعّلة بعد، ولم تُحذف. "
+                      "الخطوة: راجعها في محفظتك ثم تواصل مع إدارة CapitalGuard إن بقيت غير مفعّلة."),
             )
         except Exception as _exc:
             _log_swallowed(logger, "creation_service:activation_failed_notice", _exc, level=logging.WARNING)
@@ -1007,7 +1012,25 @@ class CreationService:
                 # 5. إشعار المحلل (فقط إذا نجح التثبيت)
                 try:
                     state_emoji = "▶️" if status_str == "ACTIVE" else "⏳"
-                    msg = build_pin_success_message(rec_orm.asset, status_str, state_emoji)
+                    _channel_title = _post_link = _qualified = None
+                    try:
+                        from capitalguard.infrastructure.db.models import Channel, PublishedMessage
+                        from capitalguard.interfaces.telegram.private_face import post_link as _pl
+                        _pub = (session.query(PublishedMessage.telegram_channel_id,
+                                              PublishedMessage.telegram_message_id)
+                                .filter(PublishedMessage.recommendation_id == rec_id).first())
+                        if _pub:
+                            _ch = session.query(Channel.title, Channel.username).filter(
+                                Channel.telegram_channel_id == _pub[0]).first()
+                            _channel_title = _ch[0] if _ch else None
+                            _post_link = _pl(_ch[1] if _ch else None, _pub[0], _pub[1])
+                    except Exception as _exc:
+                        _log_swallowed(logger, "creation_service:pin_receipt_channel", _exc, level=logging.WARNING)
+                    _qualified = getattr(rec_orm, 'public_ref', None) or None
+                    msg = build_pin_success_message(
+                        rec_orm.asset, status_str, state_emoji,
+                        channel_title=_channel_title, post_link=_post_link,
+                        qualified_ref=_qualified)
                     
                     await self._notify_user_trade_update(user_id=user_db_id, text=msg)
                 except Exception as _exc: _log_swallowed(logger, "creation_service:467", _exc, level=logging.WARNING)

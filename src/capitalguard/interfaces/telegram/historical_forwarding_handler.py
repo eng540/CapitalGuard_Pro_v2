@@ -621,8 +621,9 @@ def _intake_trace_suffix(trace_ref, *, html: bool = True) -> str:
     # Only platform-generated opaque batch refs, never Telegram IDs or input text.
     if not isinstance(trace_ref, str) or re.fullmatch(r"HIMP-[0-9A-F]{24}", trace_ref) is None:
         return ""
-    safe = f"<code>{trace_ref}</code>" if html else trace_ref
-    return f"\n\nمرجع الاستلام: {safe}"
+    # D: the intake ref is an internal record key; it stays in the record,
+    # never on the private face (no HIMP/hash on user surfaces).
+    return ""
 
 
 def _c_contract_for_batch(session, batch_id: int, *, items=()):
@@ -1644,6 +1645,21 @@ async def direct_historical_forward_handler(
         return await _accept_confirmed_correction(
             context, message, db_session, db_user, details, correction_request_id,
             binding=kwargs.get("original_source"), values=kwargs.get("corrected_reading"))
+    # Owner surface restriction shown in private with its text and reason.
+    try:
+        from capitalguard.application.services import owner_controls as _oc
+        _role = "admin" if getattr(db_user, "is_admin", False) else (
+            "analyst" if str(getattr(getattr(db_user, "user_type", None), "value", getattr(db_user, "user_type", ""))).upper() == "ANALYST" else "trader")
+        if not _oc.role_allowed("historical_intake", _role, db_session):
+            _ctl = _oc.effective("historical_intake", db_session)
+            from capitalguard.interfaces.telegram.private_face import owner_restriction_text
+            await message.reply_text(owner_restriction_text(_ctl["label"], _ctl["reason"]))
+            return
+    except Exception as _oc_exc:
+        if type(_oc_exc).__name__ == "OwnerControlUnavailable":
+            await message.reply_text("تعذّرت قراءة قيد المالك المحفوظ الآن؛ لم تُعالج الرسالة ولم يُفترض فتح أو تقييد. أعد المحاولة بعد قليل.")
+            return
+        log.warning("owner surface gate failed error_type=%s", type(_oc_exc).__name__)
     forwarded_input = _forwarded_input(message, user_id=db_user.id, details=details)
     direct_study_batch = _reusable_auto_batch(context)
     history_batch = db_session.get(HistoricalImportBatch, direct_study_batch) if direct_study_batch else None
@@ -2124,7 +2140,7 @@ async def _queue_direct_intake_result(context, message, batch_id, correction_req
             _auto_slots(context).pop((batch_id, correction_request_id), None)
             raise
         try:
-            progress = await message.reply_text("📥 جارٍ تجهيز المحاكاة بالقيم المصححة بتأكيدك…",
+            progress = await message.reply_text("📥 جارٍ تجهيز المحاكاة بالقيم المصححة بتأكيدك. عادة خلال دقيقتين ونصف على الأكثر؛ لا تعِد الإرسال، وستُستبدل هذه الرسالة بالنتيجة عند الاكتمال.",
                 reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
             slot["progress"] = progress.message_id
         except Exception as exc:
@@ -2137,12 +2153,12 @@ async def _queue_direct_intake_result(context, message, batch_id, correction_req
     # Declared local fallback is announced on this private receipt notice
     # itself (never on the result card): the user who forwarded the post
     # learns the AI provider failed and a declared local reading was used.
-    _fallback_line = ("\n⚠️ قراءة بديل محلي معلن (تعذّر مزوّد الذكاء) — راجع القيم في النتيجة."
+    _fallback_line = ("\n⚠️ تعذّر مزوّد الذكاء فهذه قراءة أولية غير معتمدة — راجع القيم في النتيجة."
                       if local_fallback_announce else "")
     if not _slot.get("progress"):
         _slot["reply_to"] = message.message_id
         try:
-            progress_message = await message.reply_text("📥 جارٍ استخراج القيم وتجهيز النتيجة…" + _fallback_line, reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
+            progress_message = await message.reply_text("📥 جارٍ استخراج القيم وتجهيز النتيجة. عادة خلال دقيقتين ونصف على الأكثر؛ لا تعِد الإرسال، وستُستبدل هذه الرسالة بالنتيجة عند الاكتمال." + _fallback_line, reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
             _slot["progress"] = progress_message.message_id
         except Exception as exc:
             log.warning("Historical progress notice failed: error_type=%s", type(exc).__name__)
@@ -2432,19 +2448,21 @@ def _follow_end_done(task) -> None:
         log.error("Follow end task failed: error_type=%s", type(exc).__name__)
 
 
-def _follow_confirmation_text(item_id: int, marker, state: str = "FRESH") -> str:
-    base = f"✅ أُضيفت إلى المتابعة (خارج محفظتك). رقم العنصر: {item_id}"
+def _follow_confirmation_text(item_id: int, marker, state: str = "FRESH", label: str | None = None) -> str:
+    base = f"✅ أُضيفت إلى المتابعة (خارج محفظتك){': ' + label if label else ''}."
     if state == "PARTIAL":
         return base + "\n⚠️ بيانات الدقائق بين المحاكاة واللحظة لم تكتمل، فلم تُفحص؛ التتبع الحي يبدأ من الآن."
     if state == "ENDED":
         return base + "\nانتهت المتابعة: لُمس الوقف أو الهدف الأخير بعد آخر نقطة غطتها المحاكاة وقبل ضغطك."
     if marker is None:
         return base + "\n⚠️ تعذر تحديد نهاية تغطية المحاكاة، فلم تُفحص الدقائق بين المحاكاة واللحظة؛ التتبع الحي يبدأ من الآن."
-    return base + f"\nالتتبع الحي يكمل من {marker.strftime('%Y-%m-%d %H:%M UTC')} (فُحصت الدقائق حتى الآن بالمحرك نفسه)."
+    from capitalguard.interfaces.telegram.private_face import aden_time
+    return base + f"\nالتتبع الحي يكمل من {aden_time(marker)} (فُحصت الدقائق حتى الآن بالمحرك نفسه)."
 
 
-def _follow_deferred_text(item_id: int) -> str:
-    return f"✅ أُضيفت إلى المتابعة (خارج محفظتك). رقم العنصر: {item_id}\nبانتظار تأكيد السوق"
+def _follow_deferred_text(item_id: int, label: str | None = None) -> str:
+    return (f"✅ أُضيفت إلى المتابعة (خارج محفظتك){': ' + label if label else ''}.\n"
+            "بانتظار تأكيدك سوقها من الزر أسفل؛ لم يبدأ التتبع بعد.")
 
 
 def _find_follow_batch(db_session, user_id: int, batch_id: int, trade_id: int):
@@ -2613,7 +2631,13 @@ async def _watch_press(query, context, db_session, db_user, batch_id: int) -> No
                                     "boundary": marker.isoformat() if marker else None, "gap": gap_state}
         batch.metadata_json = metadata
         await query.edit_message_reply_markup(reply_markup=None)
-        await query.message.reply_text(_follow_confirmation_text(item_id, marker, gap_state))
+        _reading = offer.get("reading") or {}
+        _chan = offer.get("channel") or {}
+        _label = " ".join(p for p in [str(_reading.get("asset") or ""), ("من «" + str(_chan.get("title")) + "»") if _chan.get("title") else ""] if p) or None
+        from telegram import InlineKeyboardButton as _IKB, InlineKeyboardMarkup as _IKM
+        _kb = _IKM([[_IKB("تصحيح القيم بسبب موثق", callback_data=f"hist:{batch_id}:EDIT")],
+                    [_IKB("محفظتي", callback_data="mgmt:hub")]])
+        await query.message.reply_text(_follow_confirmation_text(item_id, marker, gap_state, label=_label), reply_markup=_kb)
         return
     code = str(result.get("code") or "")
     text = _WATCH_REFUSAL_AR.get(code) or (f"تعذر إضافتها للمراقبة ({code})." if code else "تعذر إضافتها للمراقبة.")
@@ -3387,11 +3411,11 @@ async def historical_forward_message_handler(update: Update, context: ContextTyp
         )
     elif receipt.validation_status == "REJECTED_PLAN_LIMIT":
         plan_limit = (receipt.metadata_json or {}).get("plan_limit") or {}
-        reply = (
-            "📥 رُفضت الرسالة: بلغت حد الخطة\n"
-            f"بلغت حد إعادة التوجيه التاريخية اليومي ({plan_limit.get('used')}/{plan_limit.get('limit')}). "
-            f"يُصفّر العدد عند {plan_limit.get('resets_at')} (UTC)."
-        )
+        from capitalguard.interfaces.telegram.private_face import plan_limit_text
+        reply = plan_limit_text(
+            f"إعادة التوجيه التاريخية اليومي ({plan_limit.get('used')}/{plan_limit.get('limit')})",
+            plan_limit.get('resets_at'),
+            alternative="انتظر تصفير العدد، أو تابع توصياتك الحالية من /open؛ لم يُحفظ شيء من هذه الرسالة.")
     else:
         reply = f"📥 حالة الاستلام: {arabic_status_label(receipt.validation_status)}"
     trace = _intake_trace_suffix(getattr(batch, "batch_ref", None), html=False)
