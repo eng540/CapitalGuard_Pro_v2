@@ -886,3 +886,10 @@ def test_channel_code_allocation_skips_code_predating_counter(db_session):
     db_session.flush()
     catalog = IdentityService.ensure_channel_catalog(db_session, -100888)
     assert catalog.channel_code == "CH-000002"
+
+
+def test_trailing_legacy_value_reads_as_price_distance():
+    from decimal import Decimal
+    from capitalguard.domain.protection_policy import describe_trailing_ar
+    assert "20 (فرق سعر)" in describe_trailing_ar(Decimal("20"), "LONG", unit="legacy_guess")
+    assert "0.5%" in describe_trailing_ar(Decimal("0.5"), "LONG", unit="legacy_guess")

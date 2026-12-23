@@ -43,7 +43,7 @@ def test_explicit_no_market_closure_persists_reason_anchors_one_notice_and_reads
     assert row.closed_at.replace(tzinfo=UTC) == event.event_timestamp.replace(tzinfo=UTC)
     notices = env.s.query(PublicationDelivery).filter_by(recommendation_id=row.id, operation='CLOSE').all()
     assert len(notices) == 1 and notices[0].payload_json['lifecycle_reply_to'] == 20
-    assert 'ليست نتيجة سوق' in notices[0].payload_json['text']
+    assert 'لا نتيجة سوق مسجّلة' in notices[0].payload_json['text']
     assert svc.administrative_spot((env.rec_id,), actor=1, apply_key=review['key'])['status'] == 'ALREADY_CLOSED'
     assert env.s.query(PublicationDelivery).filter_by(recommendation_id=row.id, operation='CLOSE').count() == 1
 

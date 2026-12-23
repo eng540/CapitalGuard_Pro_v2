@@ -1449,15 +1449,10 @@ class LifecycleService:
         if not active:
             msg = event_line('🔐', rec.asset, rec.side, 'أُلغي إعداد وقف الحماية')
         elif rec.profit_stop_mode == "TRAILING":
-            _tv = getattr(rec, 'profit_stop_trailing_value', None)
-            _unit = getattr(rec, 'profit_stop_trailing_unit', None)
-            _value_phrase = ''
-            if _tv is not None:
-                _value_phrase = (f' · يتبع السعر بمسافة {face_price(_tv)}'
-                                 if _unit == 'price_distance'
-                                 else f' · {_tv:g}% أسفل أعلى سعر وصل إليه'
-                                 if str(rec.side).upper() == 'LONG'
-                                 else f' · {_tv:g}% أعلى أدنى سعر وصل إليه')
+            from capitalguard.domain.protection_policy import describe_trailing_ar
+            _value_phrase = ' · ' + describe_trailing_ar(
+                getattr(rec, 'profit_stop_trailing_value', None), rec.side,
+                unit=getattr(rec, 'profit_stop_trailing_unit', None))
             msg = event_line('🔐', rec.asset, rec.side,
                              f'فُعّل الوقف المتحرك عند {face_price(rec.stop_loss)}' + _value_phrase)
             _strategy_ref = False

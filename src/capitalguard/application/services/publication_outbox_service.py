@@ -272,8 +272,14 @@ class PublicationOutboxService:
                 if share is not None:
                     closed += share
             remaining = Decimal('100') - closed
-        remaining_suffix = (f' · الحجم المتبقي {face_share(remaining)}'
+        _denominator = 'من الحجم المخطط' if effect.get('kind') == 'FILL' else 'من الحجم المموّل'
+        remaining_suffix = (f' · الحجم المتبقي {face_share(remaining)} {_denominator}'
                             if remaining is not None and face_share(remaining) else '')
+        _basis = data.get('result_basis') or data.get('last_exit_basis')
+        _basis_ar = {'EXITS_INCOMPLETE': 'عائد سعري لآخر خروج فقط',
+                     'LAST_EXIT_ONLY': 'عائد سعري لآخر خروج فقط'}.get(
+                         _basis, 'عائد سعري بأسعار الخروج بحسب حصة كل جزء مغلق' if _basis else None)
+        basis_suffix = f' · الأساس: {_basis_ar}' if _basis_ar else ''
         if row.event_type in ('ACTIVATED', 'ENTRY_LEG_FILLED') and effect.get('kind') == 'FILL':
             leg = effect.get('leg')
             if type(leg) is not int or not 0 <= leg < 2:
@@ -291,9 +297,9 @@ class PublicationOutboxService:
             if type(target) is not int or target < 1:
                 return None
             if row.event_type == 'FINAL_CLOSE':
-                return event_line('🏆', asset, side, 'أُغلقت عند الهدف الأخير' + result_suffix + remaining_suffix)
+                return event_line('🏆', asset, side, 'أُغلقت عند الهدف الأخير' + result_suffix + basis_suffix + remaining_suffix)
             return event_line('✅', asset, side,
-                              f"تحقّق الهدف {target} عند {face_price(effect.get('price'))}" + remaining_suffix)
+                              f"تحقّق الهدف {target} عند {face_price(effect.get('price'))}" + basis_suffix + remaining_suffix)
         if row.event_type in ('PARTIAL', 'FINAL_CLOSE') and effect.get('kind') == 'STOP':
             prior_partial = session.query(RecommendationEvent.id).filter(
                 RecommendationEvent.recommendation_id == recommendation_id,
@@ -302,7 +308,7 @@ class PublicationOutboxService:
             phrase = ('أُغلق المتبقي عند الوقف' if prior_partial
                       else 'أُغلقت عند الوقف' if row.event_type == 'FINAL_CLOSE'
                       else 'أُغلق جزء عند الوقف')
-            return event_line('🛑', asset, side, phrase + result_suffix + remaining_suffix)
+            return event_line('🛑', asset, side, phrase + result_suffix + basis_suffix + remaining_suffix)
         return None
 
     def enqueue_operation(
