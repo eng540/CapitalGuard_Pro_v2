@@ -1157,6 +1157,13 @@ async def channels_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_se
     for ch in channels:
         state = "مفعّلة للنشر" if ch.is_active else "غير مفعّلة للنشر — فعّلها من إدارة القنوات أو أعد الربط"
         lines.append(f"• <b>{_h(ch.title)}</b> — {state}")
+    # G: analyst-owner delivery face for his own channels only.
+    try:
+        from capitalguard.application.services.owner_operations import analyst_delivery_text
+        lines.append("\n" + analyst_delivery_text(db_session, analyst_id=db_user.id))
+    except Exception:
+        log.warning("analyst delivery face unavailable")
+        lines.append("\nتعذّرت قراءة حالة تسليم قنواتك الآن؛ قائمتها أعلاه كما هي.")
     lines.append("\n" + pf.channel_link_word_text())
     await _reply_with_menu(update, context, "\n".join(lines), account=db_user, baseline_markup=get_main_menu_keyboard(True))
 

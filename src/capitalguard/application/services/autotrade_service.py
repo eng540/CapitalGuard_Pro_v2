@@ -81,7 +81,7 @@ class AutoTradeService:
 
         if not await self._creds_ok_async(exec_client):
             msg = "API credentials for selected market are not configured"
-            await self._notify_async(f"Autotrade error: {msg} (rec={rec_id})")
+            await self._notify_async("الأثر: تعذر تنفيذ آلي لتوصية. الإجراء: راجع السجل الداخلي.")
             return {"ok": False, "msg": msg}
 
         try:
@@ -92,7 +92,7 @@ class AutoTradeService:
 
         if balance is None or balance <= 0:
             msg = "Could not fetch account balance or balance is zero"
-            await self._notify_async(f"Autotrade error: {msg} (rec={rec_id})")
+            await self._notify_async("الأثر: تعذر تنفيذ آلي لتوصية. الإجراء: راجع السجل الداخلي.")
             return {"ok": False, "msg": msg}
 
         try:
@@ -105,7 +105,7 @@ class AutoTradeService:
             if entry <= 0 or sl <= 0: raise ValueError("Entry/SL must be positive")
         except Exception as e:
             msg = f"Invalid data in recommendation ({type(e).__name__})"
-            await self._notify_async(f"Autotrade error: {msg} (rec={rec_id})")
+            await self._notify_async("الأثر: تعذر تنفيذ آلي لتوصية. الإجراء: راجع السجل الداخلي.")
             return {"ok": False, "msg": msg}
 
         try:
@@ -115,19 +115,19 @@ class AutoTradeService:
             )
         except ValueError as e:
             msg = f"Risk calculation error ({type(e).__name__})"
-            await self._notify_async(f"Autotrade error: {msg} (rec={rec_id})")
+            await self._notify_async("الأثر: تعذر تنفيذ آلي لتوصية. الإجراء: راجع السجل الداخلي.")
             return {"ok": False, "msg": msg}
 
         if not sz or sz.qty <= 0:
             msg = "Computed quantity is zero or invalid"
-            await self._notify_async(f"Autotrade error: {msg} (rec={rec_id})")
+            await self._notify_async("الأثر: تعذر تنفيذ آلي لتوصية. الإجراء: راجع السجل الداخلي.")
             return {"ok": False, "msg": msg}
 
         summary = f"{symbol} {side_order} qty={sz.qty:g} @ ~{sz.entry:g} risk={risk_pct}%"
 
         if not auto_en or not live_en:
             run_mode = "Dry-Run (Auto-trade disabled)" if not auto_en else "Auto-Trade (LIVE OFF)"
-            msg = f"🤖 {run_mode}: {summary}"
+            msg = f"تنفيذ آلي غير مفعل: {symbol} {side_order}"
             log.info(msg)
             await self._notify_async(msg)
             return {"ok": True, "dry_run": not live_en, "live": False, "qty": sz.qty, "entry": sz.entry}
@@ -140,20 +140,20 @@ class AutoTradeService:
         except Exception as e:
             log.error("Order request failed for rec=%s (%s)", rec_id, type(e).__name__)
             self.repo.update_with_event(session, rec, "ORDER_FAILED", {"error": type(e).__name__})
-            await self._notify_async(f"❌ Order Request Exception ({type(e).__name__}) (rec={rec_id})")
+            await self._notify_async("الأثر: تعذر طلب تنفيذ آلي. الإجراء: راجع السجل الداخلي.")
             return {"ok": False, "msg": "Order request failed", "error": type(e).__name__}
 
         if res.ok:
             event_data = {"payload": res.payload, "qty": sz.qty, "entry": sz.entry}
             self.repo.update_with_event(session, rec, "ORDER_PLACED", event_data)
-            msg = f"✅ Order Placed: {summary}"
+            msg = f"وُضع طلب تنفيذ: {symbol} {side_order}"
             log.info(msg)
             await self._notify_async(msg)
             return {"ok": True, "live": True, "payload": res.payload}
         else:
             event_data = {"message": res.message, "payload": res.payload}
             self.repo.update_with_event(session, rec, "ORDER_FAILED", event_data)
-            msg = f"❌ Order Failed: {symbol} — {res.message[:160]}"
+            msg = f"تعذر طلب التنفيذ: {symbol}"
             log.error(msg)
             await self._notify_async(msg)
             return {"ok": False, "msg": res.message, "payload": res.payload}
