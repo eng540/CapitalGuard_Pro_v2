@@ -108,7 +108,7 @@ def test_channel_decision_card_unlinked_is_complete_arabic():
     text = ui.build_channel_decision_text(_rec(display_ref="REC-7", public_ref=None))
     assert text.startswith("🛡️ #توصية · #BTCUSDT · 📈 LONG")
     assert "⚡ Futures" in text and "🟢 Active" in text
-    assert "│ 🎯 Entry:" in text and "│ 🛑 SL:" in text
+    assert "│ 🎯 Entry:" in text and "│ 🛑 <b>SL:" in text
     assert "TP1:" in text and "TP2:" in text and "Close" in text
     assert "REC-7" not in text and "#7" not in text and "المرجع" not in text
 

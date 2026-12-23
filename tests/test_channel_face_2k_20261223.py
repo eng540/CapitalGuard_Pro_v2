@@ -451,3 +451,106 @@ def test_blocker5_bold_stop_and_result_on_face():
     from capitalguard.interfaces.telegram.ui_texts import build_channel_face_text as build
     assert "│ 🛑 <b>SL: 95,000</b>" in build(rec())
     assert "│ 🏁 <b>Result: +15.00%</b>" in build(closed_tp())
+
+
+def test_record_depth_closed_costs_r_margin_duration_target_percents_aden():
+    from capitalguard.interfaces.telegram.ui_texts import build_channel_analysis_text
+    r = closed_tp(
+        activated_at=datetime(2026, 12, 23, 9, 4, tzinfo=timezone.utc),
+        closed_at=datetime(2026, 12, 25, 12, 4, tzinfo=timezone.utc))
+    text = build_channel_analysis_text(r)
+    assert "التكاليف: قبل الرسوم والتمويل والانزلاق — لم تُحتسب." in text
+    assert "R: <code>+3.00R</code>" in text  # +15% on a 5% initial stop risk
+    assert "العائد على الهامش Margin (نظري، 20×): <code>+300.00%</code>" in text
+    assert "المدة Duration: <code>2ي 3س 0د</code>" in text
+    assert "2026-12-23 12:04:00 Aden" in text
+    assert "2026-12-25 15:04:00 Aden" in text
+    assert "الهدف 1 TP1: <code>+10.00%</code>" in text
+    assert "الهدف 2 TP2: <code>+20.00%</code>" in text
+    assert "UTC" not in text
+    # None of the record depth leaks onto the channel face.
+    face_text = face(r)
+    for detail in ("التكاليف", "Margin", "Duration", "+10.00%", "Aden"):
+        assert detail not in face_text
+
+
+def test_record_depth_spot_never_leverage_or_margin():
+    from capitalguard.interfaces.telegram.ui_texts import build_channel_analysis_text
+    pending = build_channel_analysis_text(
+        rec(status="PENDING", market="Spot", leverage_x=20))
+    assert "الرافعة المسجّلة" not in pending
+    assert "Margin risk" not in pending
+    closed = build_channel_analysis_text(closed_tp(market="Spot", leverage_x=20))
+    assert "الرافعة المسجّلة" not in closed
+    assert "العائد على الهامش" not in closed
+
+
+def test_record_depth_r_unproven_when_stop_moved_without_initial_evidence():
+    from capitalguard.interfaces.telegram.ui_texts import build_channel_analysis_text
+    r = closed_tp(events=[
+        ev("SL_UPDATED", {"mode": "TRAILING", "new": "106000"}),
+        ev("PARTIAL", {"price": 110000, "lifecycle_close_percent": 50, "mode": "AUTO"}),
+        ev("FINAL_CLOSE", {"price": 120000, "reason": "AUTO_FINAL", "mode": "AUTO"})],
+        stop_loss=Decimal(106000), profit_stop_mode="TRAILING",
+        profit_stop_active=True, profit_stop_price=Decimal(106000))
+    text = build_channel_analysis_text(r)
+    assert "R: غير مثبت" in text
+    assert "R: <code>" not in text
+
+
+def test_record_depth_zone_target_percents_and_margin_risk_are_ranges():
+    from capitalguard.interfaces.telegram.ui_texts import build_channel_analysis_text
+    r = rec(status="PENDING", native_order_kind="PLAN",
+            native_acceptance_revision="rev",
+            entry_plan_terms={"legs": [{"kind": "LIMIT", "price": "99000",
+                                        "price_to": "101000", "weight": "100"}],
+                              "close_interval_ms": None, "close_inclusive": True})
+    text = build_channel_analysis_text(r)
+    assert "نسب الأهداف من طرفا منطقة الدخول" in text
+    assert "الهدف 1 TP1: من <code>+8.91%</code> إلى <code>+11.11%</code>" in text
+    assert "Margin risk at Stop (theoretical): <code>80.81%–100.00%</code>" in text
+
+
+def test_validity_stored_shown_and_expires(db_session):
+    from datetime import timedelta
+    from capitalguard.application.services.pending_reminder_service import expire_due_pending
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
+    from capitalguard.interfaces.telegram.ui_texts import build_channel_decision_text
+    from capitalguard.infrastructure.db.models import RecommendationEvent
+
+    row = _db_rec(db_session)
+    row.status = row.status.PENDING
+    row.valid_until = datetime(2026, 12, 24, 9, 4, tzinfo=timezone.utc)
+    db_session.flush()
+    entity = RecommendationRepository()._to_entity(row)
+    assert "Valid until: 09:04 UTC, 24 Dec" in build_channel_decision_text(entity)
+    # Not yet due: untouched. Past validity: EXPIRED end, no result invented.
+    assert expire_due_pending(db_session, datetime(2026, 12, 24, 9, 0, tzinfo=timezone.utc)) == 0
+    assert expire_due_pending(db_session, datetime(2026, 12, 24, 9, 5, tzinfo=timezone.utc)) == 1
+    db_session.refresh(row)
+    assert row.status.value == "CLOSED"
+    kinds = [e.event_type for e in db_session.query(RecommendationEvent)
+             .filter_by(recommendation_id=row.id).all()]
+    assert "EXPIRED" in kinds
+    # No validity set: never expires by sweep.
+    other = _db_rec(db_session)
+    other.status = other.status.PENDING
+    other.valid_until = None
+    db_session.flush()
+    assert expire_due_pending(db_session, datetime(2027, 1, 1, tzinfo=timezone.utc)) == 0
+
+
+def test_record_price_unavailable_or_dated_snapshot():
+    from capitalguard.interfaces.telegram.ui_texts import build_channel_analysis_text
+    text = build_channel_analysis_text(rec(status="PENDING"))
+    assert "Price: Unavailable" in text
+
+
+def test_bold_trailing_stop_closed_scalar_and_weighted():
+    from capitalguard.interfaces.telegram.ui_texts import build_channel_face_text as build
+    scalar = closed_tp(stop_loss=Decimal(106000), events=[
+        ev("TP1_HIT", {"price": 110000}),
+        ev("PARTIAL", {"price": 110000, "lifecycle_close_percent": 50, "mode": "AUTO"}),
+        ev("SL_UPDATED", {"mode": "TRAILING", "new": "106000"}),
+        ev("FINAL_CLOSE", {"price": 106000, "reason": "SL_HIT", "mode": "AUTO"})])
+    assert "🔐 <b>Trailing Stop: 106,000</b>" in build(scalar)

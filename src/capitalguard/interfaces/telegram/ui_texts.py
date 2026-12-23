@@ -1169,7 +1169,7 @@ def build_channel_face_text(rec, *, display_number: int | None = None,
         if avg is not None:
             lines.append(f'│ ⚖️ Avg Entry: {_face_price_text(avg)}')
         if close_reason == 'TRAILING' and _face_price_text(stop):
-            lines.append(f'│ 🔐 Trailing Stop: {_face_price_text(stop)}')
+            lines.append(f'│ 🔐 <b>Trailing Stop: {_face_price_text(stop)}</b>')
         else:
             stop_line = _face_stop_line(rec, plan)
             if stop_line:
@@ -1211,7 +1211,7 @@ def build_channel_face_text(rec, *, display_number: int | None = None,
             if closed and close_reason == 'TRAILING':
                 stop_text = _face_price_text(stop)
                 if stop_text:
-                    entry_line += f' · 🔐 Trailing Stop: {stop_text}'
+                    entry_line += f' · 🔐 <b>Trailing Stop: {stop_text}</b>'
             lines.append(entry_line)
         if closed and close_reason != 'TRAILING':
             stop_line = _face_stop_line(rec, plan)
@@ -1219,7 +1219,7 @@ def build_channel_face_text(rec, *, display_number: int | None = None,
                 lines.append(stop_line)
 
     if status == 'PENDING':
-        valid_text = _face_time_utc(valid_until)
+        valid_text = _face_time_utc(valid_until or _get_attr(rec, 'valid_until'))
         lines.append(f'│ 🕒 Valid until: {valid_text}' if valid_text
                      else '│ 🕒 Valid until cancelled by analyst')
 
@@ -1335,6 +1335,161 @@ def _channel_decision_lines(rec, *, observed_quote: CardObservedQuote | None = N
     return lines
 
 
+def _record_aden_text(value) -> str | None:
+    if not isinstance(value, datetime):
+        return None
+    aware = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    return (aware.astimezone(timezone.utc) + timedelta(hours=3)).strftime('%Y-%m-%d %H:%M:%S Aden')
+
+
+def _record_leverage(rec) -> int | None:
+    """Recorded leverage for the record depth; Spot never carries leverage."""
+    if canonical_market(_get_attr(rec, 'market')) == SPOT:
+        return None
+    leverage = getattr(rec, 'leverage_x', None)
+    return leverage if type(leverage) is int and 1 <= leverage <= 125 else None
+
+
+def _record_entry_bases(rec) -> tuple[list[Decimal], str]:
+    """Entry basis/bases the record can honestly name, never a substitute.
+
+    A proven plan basis wins; an unproven weighted plan names its planned
+    completion average as planned; a zone names both ends (a range, not one
+    invented price); a corrupt plan yields no basis rather than falling back
+    to the scalar entry. Scalar rows use the effective (activation) entry.
+    """
+    if _has_plan_terms(rec):
+        plan = _read_card_entry_plan(rec)
+        if plan is None:
+            return [], 'أساس الدخول'
+        _filled, basis, _funded = _face_plan_state(rec, plan)
+        if basis is not None and basis > 0:
+            return [basis], 'أساس الدخول المثبت'
+        if len(plan.legs) == 1 and plan.legs[0].price_to is not None:
+            return [plan.legs[0].price, plan.legs[0].price_to], 'طرفا منطقة الدخول'
+        if len(plan.legs) > 1:
+            average = sum((leg.price * leg.share for leg in plan.legs), Decimal(0)) / Decimal(100)
+            return [average], 'متوسط الاكتمال المخطط'
+        return [plan.legs[0].price], 'سعر الدخول المخطط'
+    raw = effective_entry(rec)
+    entry = positive_price(_get_attr(raw, 'value', raw))
+    return ([entry], 'سعر الدخول الفعال') if entry is not None else ([], 'سعر الدخول الفعال')
+
+
+def _record_initial_stop(rec) -> Decimal | None:
+    """The initial stop only when the record proves it.
+
+    An eligibility/creation record naming the stop proves it even after later
+    moves. Without that, the current stop is the initial one only when no
+    stop-changing evidence exists; a moved/trailing stop never poses as the
+    initial risk denominator.
+    """
+    candidates: set[Decimal] = set()
+    changed = bool(_get_attr(rec, 'profit_stop_active'))
+    for event in getattr(rec, 'events', None) or ():
+        kind = str(_get_attr(event, 'event_type') or '').upper()
+        data = _get_attr(event, 'event_data')
+        if kind in {'SL_UPDATED', 'SOURCE_SL_UPDATED', 'BREAK_EVEN', 'PROTECTION_UPDATED'}:
+            changed = True
+        if not isinstance(data, dict):
+            continue
+        if kind == 'RECOMMENDATION_AUDIT_ELIGIBLE' and data.get('schema') == 1 \
+                and data.get('revision') == 1 and isinstance(data.get('terms'), dict):
+            stop = positive_price(data['terms'].get('stop_loss'))
+            if stop is not None:
+                candidates.add(stop)
+        elif kind in {'CREATED_PENDING', 'CREATED_ACTIVE'}:
+            stop = positive_price(data.get('stop_loss') or data.get('stop'))
+            if stop is not None:
+                candidates.add(stop)
+    if len(candidates) == 1:
+        return next(iter(candidates))
+    if candidates or changed:
+        return None
+    return positive_price(_get_attr(rec, 'stop_loss'))
+
+
+def _record_r_line(rec, measured: Decimal | None) -> str:
+    bases, label = _record_entry_bases(rec)
+    stop = _record_initial_stop(rec)
+    entry_changed = any(str(_get_attr(e, 'event_type') or '').upper() == 'ENTRY_UPDATED'
+                        for e in getattr(rec, 'events', None) or ())
+    if measured is None or len(bases) != 1 or stop is None or entry_changed \
+            or label in {'متوسط الاكتمال المخطط', 'طرفا منطقة الدخول'}:
+        return 'R: غير مثبت لغياب أساس دخول ومخاطرة وقف ابتدائي موثقين معاً.'
+    stop_return = price_return_pct(bases[0], stop, _get_attr(rec, 'side'), strict=True)
+    if stop_return is None or stop_return >= 0:
+        return 'R: غير مثبت لغياب أساس دخول ومخاطرة وقف ابتدائي موثقين معاً.'
+    return (f'R: <code>{measured / abs(stop_return):+.2f}R</code> · '
+            f'أساسه مخاطرة الوقف الابتدائي من {label}')
+
+
+def _record_duration_line(rec) -> str:
+    starts = [getattr(rec, 'activated_at', None)]
+    ends = [getattr(rec, 'closed_at', None)]
+    for event in getattr(rec, 'events', None) or ():
+        kind = str(_get_attr(event, 'event_type') or '').upper()
+        when = getattr(event, 'event_timestamp', None)
+        if kind == 'ACTIVATED':
+            starts.append(when)
+        elif kind in {'FINAL_CLOSE', 'SL_HIT', 'MANUAL_CLOSE'}:
+            ends.append(when)
+
+    def _aware(value):
+        if not isinstance(value, datetime):
+            return None
+        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+
+    start = min((v for v in map(_aware, starts) if v is not None), default=None)
+    end = max((v for v in map(_aware, ends) if v is not None), default=None)
+    if start is None or end is None or end < start:
+        return 'المدة Duration: غير مثبتة لغياب وقت تفعيل وإغلاق موثقين.'
+    seconds = int((end - start).total_seconds())
+    days, seconds = divmod(seconds, 86400)
+    hours, seconds = divmod(seconds, 3600)
+    minutes, seconds = divmod(seconds, 60)
+    parts = [f'{days}ي'] if days else []
+    if hours or days:
+        parts.append(f'{hours}س')
+    if minutes or hours or days:
+        parts.append(f'{minutes}د')
+    if seconds or not parts:
+        parts.append(f'{seconds}ث')
+    return (f'المدة Duration: <code>{" ".join(parts)}</code> · '
+            f'التفعيل <code>{_record_aden_text(start)}</code> · '
+            f'الإغلاق <code>{_record_aden_text(end)}</code>')
+
+
+def _record_target_percent_lines(rec) -> list[str]:
+    events = getattr(rec, 'events', None) or ()
+    if _terminated_before_entry(rec) or any(
+            _get_attr(e, 'event_type') == 'ADMINISTRATIVE_CLOSE' for e in events):
+        return []
+    targets = _get_attr(rec, 'targets')
+    values = getattr(targets, 'values', targets)
+    if not isinstance(values, (tuple, list)) or not values:
+        return []
+    bases, label = _record_entry_bases(rec)
+    if not bases:
+        return ['نسب الأهداف من الدخول: غير مثبتة لغياب أساس دخول موثق.']
+    lines = [f'<b>نسب الأهداف من {label}</b>']
+    for n, target in enumerate(values[:20], 1):
+        price = target.get('price') if isinstance(target, dict) else _get_attr(target, 'price')
+        returns = sorted(
+            value for value in (
+                price_return_pct(base, positive_price(price), _get_attr(rec, 'side'), strict=True)
+                if positive_price(price) is not None else None for base in bases)
+            if value is not None)
+        if not returns:
+            lines.append(f'الهدف {n} TP{n}: النسبة غير مثبتة.')
+        elif len(returns) == 1 or returns[0] == returns[-1]:
+            lines.append(f'الهدف {n} TP{n}: <code>{returns[0]:+.2f}%</code>')
+        else:
+            lines.append(f'الهدف {n} TP{n}: من <code>{returns[0]:+.2f}%</code> '
+                         f'إلى <code>{returns[-1]:+.2f}%</code>')
+    return lines
+
+
 def _recorded_close_lines(rec, *, declare_unavailable: bool = False, detail: bool = False) -> list[str]:
     """The one recorded-close presenter for the channel card and its analysis.
 
@@ -1372,6 +1527,21 @@ def _recorded_close_lines(rec, *, declare_unavailable: bool = False, detail: boo
         lines.append('سبب الإغلاق: لا يتوفر سبب إغلاق موثّق في هذا السجل.')
     if positive_price(model['exit_price']) is not None or declare_unavailable:
         lines.append(f'آخر سعر خروج مسجّل Last Exit: {_channel_price(model["exit_price"])}')
+    if detail:
+        # Record depth only: costs, R, theoretical margin and duration live
+        # here (and in the private card), never on the channel face.
+        proven = measured if model['availability'] == 'MEASURED' else None
+        if proven is not None:
+            lines.append('التكاليف: قبل الرسوم والتمويل والانزلاق — لم تُحتسب.')
+            leverage = _record_leverage(rec)
+            if leverage is not None:
+                raw_margin = proven * leverage
+                shown_margin = max(raw_margin, Decimal(-100))
+                note = ' · تصفية محتملة عند بلوغ ‎-100%' if raw_margin <= Decimal(-100) else ''
+                lines.append(f'العائد على الهامش Margin (نظري، {leverage}×): '
+                             f'<code>{shown_margin:+.2f}%</code>{note}')
+        lines.append(_record_r_line(rec, proven))
+        lines.append(_record_duration_line(rec))
     return lines
 
 
@@ -1425,6 +1595,7 @@ def build_channel_analysis_text(rec, *, observed_quote: CardObservedQuote | None
             lines.append('هذه أحداث السجل، وليست إثبات تنفيذ في بورصة.')
         else:
             lines.append('مخارج الأهداف Target Exits: غير متاحة في السجل.')
+    lines += _record_target_percent_lines(rec)
     remaining = _to_decimal(getattr(rec, 'open_size_percent', None), default=Decimal('-1'))
     if status == 'PENDING' or administrative or _terminated_before_entry(rec):
         size = 'لا مركز مفتوح'
@@ -1445,6 +1616,8 @@ def build_channel_analysis_text(rec, *, observed_quote: CardObservedQuote | None
             if distance is not None:
                 lines.append(f'مسافة وقف الخسارة من الدخول: <code>{abs(distance):.2f}%</code> · ليست نتيجة نهائية')
     quote = _available_card_quote(rec, _get_attr(rec.asset, 'value', ''), observed_quote) if status != 'CLOSED' else None
+    if quote is None and status != 'CLOSED':
+        lines.append('Price: Unavailable')
     if quote is not None:
         aden = (quote.observed_at.astimezone(timezone.utc) + timedelta(hours=3)).strftime('%Y-%m-%d %H:%M:%S Aden')
         lines.append(f'لقطة سعر عند التحرير: {_channel_price(quote.price)} · <code>{aden}</code>')
@@ -1454,16 +1627,27 @@ def build_channel_analysis_text(rec, *, observed_quote: CardObservedQuote | None
             change = price_return_pct(entry, quote.price, _get_attr(rec, 'side'), strict=True) if entry is not None else None
             if change is not None:
                 lines.append(f'تغيّر السعر من الدخول إلى السعر المرصود: <code>{change:+.2f}%</code> · غير محقّق، وليس نتيجة إغلاق.')
-    leverage = getattr(rec, 'leverage_x', None)
-    if type(leverage) is int and 1 <= leverage <= 125:
+    leverage = _record_leverage(rec)
+    if leverage is not None:
         lines.append(f'الرافعة المسجّلة: <code>{leverage}×</code>')
         if status == 'PENDING':
-            entry, stop = (positive_price(_get_attr(rec, key)) for key in ('entry', 'stop_loss'))
-            if entry is not None and stop is not None:
-                distance = price_return_pct(entry, stop, _get_attr(rec, 'side'), strict=True)
-                if distance is not None:
-                    margin_risk = min(abs(distance) * leverage, Decimal(100))
-                    lines.append(f'Margin risk at Stop (theoretical): <code>{margin_risk:.2f}%</code>')
+            # Theoretical margin risk at the stop, in the pending record
+            # only. A zone names a range; a stop that is not adverse to the
+            # entry basis proves no risk figure and shows none.
+            bases, _label = _record_entry_bases(rec)
+            stop = positive_price(_get_attr(rec, 'stop_loss'))
+            risks = []
+            if stop is not None:
+                for base in bases:
+                    distance = price_return_pct(base, stop, _get_attr(rec, 'side'), strict=True)
+                    if distance is not None and distance < 0:
+                        risks.append(abs(distance) * leverage)
+            if risks:
+                shown = sorted(min(risk, Decimal(100)) for risk in risks)
+                value = (f'{shown[0]:.2f}%' if shown[0] == shown[-1]
+                         else f'{shown[0]:.2f}%–{shown[-1]:.2f}%')
+                note = ' · تصفية محتملة عند بلوغ ‎-100%' if max(risks) >= Decimal(100) else ''
+                lines.append(f'Margin risk at Stop (theoretical): <code>{value}</code>{note}')
     history = []
     for event in events:
         kind = _get_attr(event, 'event_type')
