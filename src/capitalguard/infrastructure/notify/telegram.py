@@ -152,7 +152,10 @@ class TelegramNotifier:
 
     async def send_admin_alert(self, text: str):
         if settings.TELEGRAM_ADMIN_CHAT_ID:
-            asyncio.create_task(self._send_text(settings.TELEGRAM_ADMIN_CHAT_ID, f"🚨 <b>SYSTEM ALERT</b>\n{text}"))
+            # G: Arabic operational alarm only — no SYSTEM ALERT, no raw
+            # English fields or internal identifiers in the owner chat.
+            asyncio.create_task(self._send_text(settings.TELEGRAM_ADMIN_CHAT_ID,
+                                                f"🚨 <b>إنذار تشغيلي</b>\n{text}"))
 
     async def send_private_text(self, chat_id: int, text: str,
                                 keyboard: Optional[InlineKeyboardMarkup] = None,

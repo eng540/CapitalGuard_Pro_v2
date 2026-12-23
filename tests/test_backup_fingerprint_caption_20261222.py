@@ -1,4 +1,5 @@
-"""CG-A08: single-file backup delivery declares bytes + SHA-256, like the split manifest."""
+"""G (2026-12-23) supersedes CG-A08 on the face: Arabic line, no fingerprint
+in the owner chat on any path; the digest stays in the internal log."""
 import asyncio
 import hashlib
 import logging
@@ -7,7 +8,7 @@ from types import SimpleNamespace
 from capitalguard.infrastructure.db import backup_service as bs
 
 
-def test_single_file_backup_caption_carries_fingerprint(tmp_path, monkeypatch, caplog):
+def test_single_file_backup_caption_arabic_line_no_fingerprint(tmp_path, monkeypatch, caplog):
     archive = tmp_path / "backup_pg_test.sql.gz"
     data = b"synthetic-dump-bytes" * 64
     archive.write_bytes(data)
@@ -30,7 +31,7 @@ def test_single_file_backup_caption_carries_fingerprint(tmp_path, monkeypatch, c
     name, payload, caption = sent[0]
     digest = hashlib.sha256(data).hexdigest()
     assert payload == data
-    assert f"FILE {name}" in caption
-    assert f"BYTES {len(data)}" in caption
-    assert f"SHA256 {digest}" in caption
+    assert "نسخة احتياطية" in caption and str(len(data)) in caption
+    assert "FILE" not in caption and "BYTES" not in caption
+    assert "SHA256" not in caption and digest not in caption
     assert any(digest in r.getMessage() for r in caplog.records)

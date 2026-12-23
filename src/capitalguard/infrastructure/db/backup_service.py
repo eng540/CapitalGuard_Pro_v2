@@ -747,8 +747,7 @@ class BackupService:
                     # so the delivered artifact is verifiable before restore.
                     digest = hashlib.sha256(payload).hexdigest()
                     cycle_log.info("Backup fingerprint: %s bytes=%d sha256=%s", file_name, len(payload), digest)
-                    message = (f"{caption}\nFILE {file_name}\nBYTES {len(payload)}\nSHA256 {digest}\n"
-                               "تحقق من البصمة والحجم قبل الاسترجاع.")
+                    message = f"{caption} الحجم {len(payload)} بايت. تحقق من اكتمال الملف قبل الاسترجاع."
                     outcome = await send_document(client, file_name, payload, message)
                     if outcome is True:
                         confirmed += 1
@@ -796,10 +795,11 @@ class BackupService:
                             result = "PARTIAL" if confirmed else "NOT_SENT"
                         else:
                             # Concatenate into the existing .sql(.gz), verify SHA-256, then use the existing restore workflow.
-                            manifest = (f"FILE {file_name}\nBYTES {size}\nSHA256 {digest.hexdigest()}\nPARTS IN ORDER:\n"
+                            manifest = ("بيان اكتمال النسخة الاحتياطية\n"
+                                        f"الحجم الكلي {size} بايت\nالأجزاء بالترتيب:\n"
                                         + "\n".join(parts) + "\n").encode("utf-8")
                             outcome = await send_document(client, f"{file_name}.complete.txt", manifest,
-                                    "اكتمل إرسال النسخة. اجمع الأجزاء بالترتيب وتحقق من البصمة والحجم قبل الاسترجاع.")
+                                    "اكتمل إرسال النسخة. اجمع الأجزاء بالترتيب كما في بيان الاكتمال قبل الاسترجاع.")
                             if outcome is True:
                                 confirmed += 1
                                 result = "SENT"
@@ -887,7 +887,7 @@ async def run_backup_cycle(token: str, admin_id: str, *, previous_notice: str | 
             await _notify_admin(token, str(admin_id), "⚠️ فشلت النسخة الاحتياطية التلقائية. راجع السجل.")
         return "CREATE_FAILED"
     sent = await BackupService.send_backup_to_telegram(
-        backup_path=backup_path, token=token, admin_id=str(admin_id), caption="📦 النسخة الاحتياطية التلقائية: CapitalGuard",
+        backup_path=backup_path, token=token, admin_id=str(admin_id), caption="✅ أُنشئت النسخة الاحتياطية التلقائية وأُرسلت إليك.",
         delivery_outcome=delivery_outcome,
     )
     return await _delivery_cycle_outcome(sent, token, str(admin_id), previous_notice)
