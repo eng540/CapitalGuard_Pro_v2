@@ -58,6 +58,7 @@ export default function AnalystWorkspace() {
   const [relativeStop, setRelativeStop] = useState<FrozenRelativeLevel | null>(null);
   const [notes, setNotes] = useState("");
   const [leverage, setLeverage] = useState("");
+  const [validUntil, setValidUntil] = useState("");
   const [targets, setTargets] = useState<Target[]>([{ price: "", percent: "100" }]);
   const newTargetPrice = useRef<HTMLInputElement>(null);
   const newTargetFocus = useRef<number | null>(null);
@@ -402,7 +403,7 @@ export default function AnalystWorkspace() {
       return `حصة هدف ${index + 1}: أدخل نسبة من 0 إلى 100%.`;
     return null;
   };
-  const payload = () => ({ ...(isMarket ? {marketSlippagePct:slippage.trim()} : {}), asset: symbol, side, market, orderType, entry: isMarket ? 0 : normalizeFinancialNumber(entry), stopLoss: normalizeFinancialNumber(stopLoss), targetsRaw: parsedTargets.map(target => `${target.price}@${target.percent}`).join(" "), notes, ...(market === "Futures" && leverage.trim() ? { leverage: leverage.trim() } : {}), channelIds: selectedChannelIds });
+  const payload = () => ({ ...(isMarket ? {marketSlippagePct:slippage.trim()} : {}), asset: symbol, side, market, orderType, entry: isMarket ? 0 : normalizeFinancialNumber(entry), stopLoss: normalizeFinancialNumber(stopLoss), targetsRaw: parsedTargets.map(target => `${target.price}@${target.percent}`).join(" "), notes, ...(market === "Futures" && leverage.trim() ? { leverage: leverage.trim() } : {}), ...(!isMarket && validUntil ? { validUntil: new Date(validUntil).toISOString() } : {}), channelIds: selectedChannelIds });
   const entryIsValid = isMarket ? Boolean(liveExact) && slippageValid : (Number.isFinite(normalizeFinancialNumber(entry)) && normalizeFinancialNumber(entry) > 0);
   const canPreview = symbol.length >= 3 && entryIsValid && !stopInvalid && Number.isFinite(stopValue) && stopValue > 0 && !targets.some((_, i) => targetError(i)) && parsedTargets.length > 0 && parsedTargets.every(target => target.price > 0 && target.percent >= 0 && Number.isFinite(target.price) && Number.isFinite(target.percent)) && Math.abs(targetTotal - 100) < 0.001;
 
@@ -427,7 +428,7 @@ export default function AnalystWorkspace() {
     reviewHeading.current.focus({ preventScroll: true });
     reviewHeading.current.scrollIntoView?.({ block: "start" });
   }, [matchingPreview, preview]);
-  const reviewIssues = preview && matchingPreview ? reviewDisplayIssues(preview, selectedChannelIds, notes) : [];
+  const reviewIssues = preview && matchingPreview ? reviewDisplayIssues(preview, selectedChannelIds, notes, !isMarket && validUntil ? new Date(validUntil).toISOString() : null) : [];
   const missingReviewTerms = reviewIssues.length > 0;
   const marketReviewProblem = isMarket && preview ? (missingReviewTerms ? "TERMS" : signedMarketReviewProblem(preview, payload(), Date.now())) : null;
   const fixedReviewExpiry = Date.parse(preview?.preview_expires_at ?? "");
@@ -541,8 +542,8 @@ export default function AnalystWorkspace() {
     </section>
     <section className="cg-create-card cg-create-settings" aria-labelledby="cg-create-settings-heading">
       <header className="cg-create-section-title"><h2 id="cg-create-settings-heading">إعدادات الصفقة</h2><span className="cg-create-status">حسب السوق</span></header>
-      <div className="cg-create-pair">{market === "Futures" ? <label><span className="cg-create-label">الرافعة · Futures فقط</span><Input inputMode="numeric" dir="ltr" value={leverage} onChange={event => setLeverage(event.target.value)} placeholder="1–125"/></label> : null}<label><span className="cg-create-label">ملاحظة اختيارية</span><Textarea rows={1} value={notes} onChange={event => setNotes(event.target.value)} /></label></div>
-      <p className="cg-target-note">{market === "Futures" ? "العقود الآجلة تدعم الشراء والبيع. لا تُضاف رافعة تلقائياً." : "السوق الفوري (Spot): شراء فقط، بلا رافعة."}</p>
+      <div className="cg-create-pair">{market === "Futures" ? <label><span className="cg-create-label">الرافعة · Futures فقط</span><Input inputMode="numeric" dir="ltr" value={leverage} onChange={event => setLeverage(event.target.value)} placeholder="1–125"/></label> : null}<label><span className="cg-create-label">ملاحظة اختيارية</span><Textarea rows={1} value={notes} onChange={event => setNotes(event.target.value)} /></label>{!isMarket ? <label><span className="cg-create-label">صلاحية المعلقة (اختياري)</span><Input type="datetime-local" dir="ltr" value={validUntil} onChange={event => setValidUntil(event.target.value)} /></label> : null}</div>
+      <p className="cg-target-note">{market === "Futures" ? "العقود الآجلة تدعم الشراء والبيع. لا تُضاف رافعة تلقائياً." : "السوق الفوري (Spot): شراء فقط، بلا رافعة."}{!isMarket ? " بلا موعد صلاحية تبقى المعلقة صالحة حتى يلغيها المحلل." : ""}</p>
     </section>
     <section aria-labelledby="cg-target-title" className="cg-create-card cg-create-wide cg-create-targets">
       <header className="cg-create-section-title"><h2 id="cg-target-title">الأهداف وتوزيع الخروج · Targets</h2><p className="cg-create-status">الحصص <bdi>{targetTotal}%</bdi></p></header>

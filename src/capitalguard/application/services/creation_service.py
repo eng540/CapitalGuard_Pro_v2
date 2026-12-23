@@ -578,6 +578,7 @@ class CreationService:
             "live_price": str(live_price) if live_price else None,
             "publication": {"state": "NOT_QUEUED", "eligible_channel_count": len(eligible_channels), "channels": eligible_channels},
             "leverage_x": kwargs.get("leverage_x"),
+            "valid_until": _valid_until.astimezone(timezone.utc).isoformat() if _valid_until else None,
             "notes": kwargs.get("notes") or "",
         }
 

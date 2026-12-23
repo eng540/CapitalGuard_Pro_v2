@@ -334,7 +334,7 @@ def test_keyboard_follow_and_record_no_refresh():
     assert labels == [["👁️ متابعة التوصية", "🛡️ سجل التوصية"]]
     assert all(b.callback_data is None for row in kb.inline_keyboard for b in row)
     unbound = public_channel_keyboard(7, "FixtureBot")
-    assert [[b.text for b in row] for row in unbound.inline_keyboard] == [["👁️ متابعة التوصية"]]
+    assert [[b.text for b in row] for row in unbound.inline_keyboard] == [["👁️ متابعة التوصية", "🛡️ سجل التوصية"]]
 
 
 def test_realistic_live_market_prices():
@@ -618,3 +618,70 @@ def test_record_shows_stored_snapshot_aden_no_fresh_read(db_session):
     text = build_channel_analysis_text(rec(status="ACTIVE"), observed_quote=quote)
     assert "لقطة سعر عند التحرير" in text and "12:04:00 Aden" in text
     assert "Price: Unavailable" not in text
+
+
+def test_validity_telegram_field_and_draft_path():
+    from capitalguard.interfaces.telegram import text_signal_handler as tsh
+    value, error = tsh.validate_field_input("valid_until", "2999-12-24T09:04:00+00:00")
+    assert error is None and value == "2999-12-24T09:04:00+00:00"
+    assert tsh.validate_field_input("valid_until", "-") == (None, None)
+    assert tsh.validate_field_input("valid_until", "2026-12-24 09:04")[1] is not None
+    preview = {"asset": "BTCUSDT", "side": "LONG", "market": "Futures",
+               "order_type": "LIMIT", "entry": Decimal(46300),
+               "stop_loss": Decimal(43985),
+               "targets": [{"price": Decimal(48615), "close_percent": 50}],
+               "valid_until": value}
+    assert tsh.seed_draft_from_preview(preview)["valid_until"] == value
+    edited = tsh.apply_preview_value_fields(
+        {**preview, "valid_until": None},
+        {"valid_until": "2999-12-24T09:04:00+00:00"})
+    assert edited["valid_until"] == value
+
+
+def test_snapshot_latest_confirmed_same_card_only(db_session):
+    from capitalguard.infrastructure.db.models import PublicationDelivery
+    from capitalguard.interfaces.telegram.commands import _stored_card_snapshot
+    row = _db_rec(db_session)
+    snap = {"card_snapshot": {"price": "46307", "symbol": "BTCUSDT", "market": "FUTURES",
+                              "source": "BINANCE_REST", "observed_at": "2026-12-23T09:04:00+00:00"}}
+    db_session.add(PublicationDelivery(
+        recommendation_id=row.id, telegram_channel_id=-100111, telegram_message_id=45,
+        operation="UPDATE", status="SENT", idempotency_key=f"s1:{row.id}", payload_json=snap))
+    db_session.flush()
+    assert _stored_card_snapshot(db_session, row.id, -100111, 45) is not None
+    assert _stored_card_snapshot(db_session, row.id, -100222, 45) is None  # other card/channel
+    # Latest confirmed edit without snapshot: no fallback to the older one.
+    db_session.add(PublicationDelivery(
+        recommendation_id=row.id, telegram_channel_id=-100111, telegram_message_id=45,
+        operation="UPDATE", status="SENT", idempotency_key=f"s2:{row.id}", payload_json={}))
+    # A failed edit carrying a snapshot never counts.
+    db_session.add(PublicationDelivery(
+        recommendation_id=row.id, telegram_channel_id=-100111, telegram_message_id=45,
+        operation="UPDATE", status="FAILED", idempotency_key=f"s3:{row.id}", payload_json=snap))
+    db_session.flush()
+    assert _stored_card_snapshot(db_session, row.id, -100111, 45) is None
+
+
+def test_unlinked_closed_card_keeps_record_button():
+    kb = public_channel_keyboard(7, "FixtureBot")
+    labels = [b.text for row in kb.inline_keyboard for b in row]
+    urls = [b.url for row in kb.inline_keyboard for b in row]
+    assert any("سجل التوصية" in label for label in labels)
+    assert any(url.endswith("analysis_rec_7") for url in urls)
+
+
+def test_expiry_guard_stages_expired_for_plan_and_breakout_paths(db_session):
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    row = _db_rec(db_session)
+    row.status = row.status.PENDING
+    row.valid_until = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    db_session.flush()
+    assert LifecycleService._expire_if_validity_passed(db_session, row) is True
+    assert row.status.value == "CLOSED"
+    # Activated before validity: never closed by the guard.
+    live = _db_rec(db_session)
+    live.status = live.status.ACTIVE
+    live.valid_until = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    db_session.flush()
+    assert LifecycleService._expire_if_validity_passed(db_session, live) is False
+    assert live.status.value == "ACTIVE"

@@ -307,32 +307,40 @@ async def _start_linked_plan_monitor(update, context, db_session, token):
                                               else _PLAN_TRACK_UNAVAILABLE)
 
 
-_CHANNEL_ANALYSIS = re.compile(r"analysis_(post|plan)_([1-9][0-9]{0,17})")
+_CHANNEL_ANALYSIS = re.compile(r"analysis_(post|plan|rec)_([1-9][0-9]{0,17})")
 _CHANNEL_ANALYSIS_DENIED = "لا يمكن فتح تحليل التوصية. افتح الرابط من محادثتك الخاصة بحساب تيليجرام موثّق ومخوّل لهذه القناة."
 
 
-def _stored_card_snapshot(session, recommendation_id):
-    """Latest dated edit-time snapshot stored on a CREATE/UPDATE delivery."""
+def _stored_card_snapshot(session, recommendation_id, channel_id=None, message_id=None):
+    """Snapshot of the latest CONFIRMED edit of this exact card, or None.
+
+    Only a SENT CREATE/UPDATE for the same channel (and post, when known)
+    counts; if that latest confirmed edit carries no snapshot the record
+    declares Price: Unavailable instead of falling back to an older one.
+    """
     from datetime import datetime
     from decimal import Decimal
     from capitalguard.infrastructure.db.models import PublicationDelivery
     from capitalguard.infrastructure.market.card_quotes import CardObservedQuote
-    rows = (session.query(PublicationDelivery)
-            .filter(PublicationDelivery.recommendation_id == recommendation_id,
-                    PublicationDelivery.operation.in_(("CREATE", "UPDATE")))
-            .order_by(PublicationDelivery.id.desc()).limit(20).all())
-    for row in rows:
-        snap = (row.payload_json or {}).get('card_snapshot')
-        if not isinstance(snap, dict):
-            continue
-        try:
-            return CardObservedQuote(
-                symbol=snap['symbol'], market=snap['market'],
-                price=Decimal(str(snap['price'])), source=snap['source'],
-                observed_at=datetime.fromisoformat(snap['observed_at']))
-        except Exception:
-            continue
-    return None
+    query = (session.query(PublicationDelivery)
+             .filter(PublicationDelivery.recommendation_id == recommendation_id,
+                     PublicationDelivery.operation.in_(("CREATE", "UPDATE")),
+                     PublicationDelivery.status == "SENT"))
+    if channel_id is not None:
+        query = query.filter(PublicationDelivery.telegram_channel_id == channel_id)
+    if message_id is not None:
+        query = query.filter(PublicationDelivery.telegram_message_id == message_id)
+    row = query.order_by(PublicationDelivery.id.desc()).first()
+    snap = (row.payload_json or {}).get('card_snapshot') if row is not None else None
+    if not isinstance(snap, dict):
+        return None
+    try:
+        return CardObservedQuote(
+            symbol=snap['symbol'], market=snap['market'],
+            price=Decimal(str(snap['price'])), source=snap['source'],
+            observed_at=datetime.fromisoformat(snap['observed_at']))
+    except Exception:
+        return None
 
 
 async def _open_channel_analysis(update, context, token):
@@ -355,7 +363,17 @@ async def _open_channel_analysis(update, context, token):
         # This branch precedes regular /start registration and never commits.
         with independent_read_session() as session:
             account = UserRepository(session).find_by_telegram_id(actor.id)
-            if account and account.is_active and account.telegram_user_id == actor.id:
+            if family == 'rec':
+                # Unlinked legacy card: owning analyst only.
+                repo = RecommendationRepository()
+                row = repo.get(session, int(delivery)) if account and account.is_active else None
+                if (row is not None and account.telegram_user_id == actor.id
+                        and row.analyst_id == account.id and not row.is_shadow):
+                    rec = repo._to_entity(row)
+                    if rec is not None:
+                        text = build_channel_analysis_text(
+                            rec, observed_quote=_stored_card_snapshot(session, rec.id))
+            elif account and account.is_active and account.telegram_user_id == actor.id:
                 grant = await authorize(session, context.bot, actor_telegram_id=actor.id, delivery_id=int(delivery))
                 if grant and grant.actor_telegram_id == actor.id and grant.source.delivery_id == int(delivery):
                     session.refresh(account, attribute_names=['is_active', 'telegram_user_id'])
@@ -371,7 +389,9 @@ async def _open_channel_analysis(update, context, token):
                             # shows the dated snapshot stored at card edit
                             # time, or declares Price: Unavailable.
                             text = build_channel_analysis_text(
-                                rec, observed_quote=_stored_card_snapshot(session, rec.id))
+                                rec, observed_quote=_stored_card_snapshot(
+                                session, rec.id, grant.source.channel_id,
+                                grant.source.message_id))
     except Exception as exc:
         log.warning("Channel recommendation analysis unavailable: %s", type(exc).__name__)
     if text is None:

@@ -620,6 +620,7 @@ class PublicationOutboxService:
                 # at first publication, stable across UPDATE/REPLY; event
                 # replies carry no buttons.
                 face_identity = {}
+                card_snapshot = None
                 if operation in (PublicationDeliveryOperation.CREATE.value,
                                  PublicationDeliveryOperation.UPDATE.value,
                                  PublicationDeliveryOperation.REPLY.value,
@@ -644,11 +645,12 @@ class PublicationOutboxService:
                                 and _decimal_or_none(getattr(quote, 'price', None)) is not None):
                             quote = None
                         if quote is not None:
-                            row = session.query(PublicationDelivery).filter_by(id=delivery_id).one()
-                            row.payload_json = {**(row.payload_json or {}), 'card_snapshot': {
+                            # Held in memory only: persisted with the SENT
+                            # confirmation below, never for a failed edit.
+                            card_snapshot = {
                                 'price': str(quote.price), 'symbol': quote.symbol,
                                 'market': quote.market, 'source': quote.source,
-                                'observed_at': quote.observed_at.isoformat()}}
+                                'observed_at': quote.observed_at.isoformat()}
                     session.commit()
                 plan_delivery_id = delivery_id if is_plan and operation == PublicationDeliveryOperation.CREATE.value else None
                 scalar_delivery_id = None
@@ -779,6 +781,9 @@ class PublicationOutboxService:
                                 ))
                         delivery.status = PublicationDeliveryStatus.SENT.value
                         delivery.telegram_message_id = target_message_id
+                        if card_snapshot is not None and operation in {"CREATE", "UPDATE"}:
+                            delivery.payload_json = {**(delivery.payload_json or {}),
+                                                     'card_snapshot': card_snapshot}
                         delivery.sent_at = datetime.now(timezone.utc)
                         if reply_message_id is not None:
                             update_payload = {**(delivery.payload_json or {}), 'telegram_reply_message_id': reply_message_id}

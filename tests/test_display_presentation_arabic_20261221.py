@@ -143,7 +143,7 @@ def test_general_card_timeline_and_source_are_arabic():
 def test_public_channel_keyboard_unlinked_arabic_buttons_same_transport():
     kb = public_channel_keyboard(7, "FixtureBot")
     buttons = [b for row in kb.inline_keyboard for b in row]
-    assert [b.text for b in buttons] == ["👁️ متابعة التوصية"]
+    assert [b.text for b in buttons] == ["👁️ متابعة التوصية", "🛡️ سجل التوصية"]
     assert buttons[0].url.endswith("start=track_7")
     assert all(b.callback_data is None for b in buttons)  # no refresh button
     linked = public_channel_keyboard(7, "FixtureBot", scalar_delivery_id=88)
@@ -255,11 +255,11 @@ async def test_notifier_unlinked_channel_post_and_edit_use_arabic_decision():
     text, kb = notifier._send_text.await_args.args[1], notifier._send_text.await_args.args[2]
     assert text.startswith("🛡️ #توصية #") and "🟢 Active" in text
     assert "REC-7" not in text and "السعر المرصود" not in text
-    assert [b.text for row in kb.inline_keyboard for b in row] == ["👁️ متابعة التوصية"]
+    assert [b.text for row in kb.inline_keyboard for b in row] == ["👁️ متابعة التوصية", "🛡️ سجل التوصية"]
     assert await notifier.edit_recommendation_card_by_ids(-100, 18, rec, scalar_delivery_id=None, display_number=5, channel_name='Lab')
     text, kb = notifier._edit_text.await_args.args[2], notifier._edit_text.await_args.args[3]
     assert text.startswith("🛡️ #توصية #") and "السعر المرصود" not in text
-    assert [b.text for row in kb.inline_keyboard for b in row] == ["👁️ متابعة التوصية"]
+    assert [b.text for row in kb.inline_keyboard for b in row] == ["👁️ متابعة التوصية", "🛡️ سجل التوصية"]
 
 
 def test_management_list_headers_arabic_and_unknown_not_echoed():

@@ -734,7 +734,10 @@ CHANNEL_ANALYSIS_LABEL = CHANNEL_RECORD_LABEL
 
 
 def has_channel_record(keyboard: InlineKeyboardMarkup | None) -> bool:
+    # Bound record link only; the owner-only analysis_rec_ button on an
+    # unlinked legacy card is not a channel binding.
     return any(button.text == CHANNEL_RECORD_LABEL and bool(button.url)
+               and 'analysis_rec_' not in button.url
                for row in getattr(keyboard, 'inline_keyboard', ()) for button in row)
 
 
@@ -761,10 +764,12 @@ def public_channel_keyboard(rec_id: int, bot_username: Optional[str], *, plan_de
     delivery = plan_delivery_id if plan_delivery_id is not None else scalar_delivery_id
     family = 'plan' if plan_delivery_id is not None else 'post'
     if type(delivery) is int and 0 < delivery < 10**18:
-        buttons.append(InlineKeyboardButton(
-            CHANNEL_RECORD_LABEL,
-            url=f"https://t.me/{bot_username}?start=analysis_{family}_{delivery}",
-        ))
+        record_url = f"https://t.me/{bot_username}?start=analysis_{family}_{delivery}"
+    else:
+        # Unlinked legacy card: record access for the owning analyst only,
+        # authorized in Core; no binding is invented.
+        record_url = f"https://t.me/{bot_username}?start=analysis_rec_{rec_id}"
+    buttons.append(InlineKeyboardButton(CHANNEL_RECORD_LABEL, url=record_url))
     return InlineKeyboardMarkup([buttons])
 
 

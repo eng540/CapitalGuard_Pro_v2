@@ -25,7 +25,7 @@ function validShare(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 100;
 }
 
-export function reviewDisplayIssues(preview: CoreAnalystRecommendationPreview, selectedIds: number[], submittedNotes: string) {
+export function reviewDisplayIssues(preview: CoreAnalystRecommendationPreview, selectedIds: number[], submittedNotes: string, submittedValidUntil: string | null = null) {
   const marketKnown = preview.market === "Spot" || preview.market === "Futures";
   const orderKnown = preview.order_type === "MARKET" || preview.order_type === "LIMIT" || preview.order_type === "STOP_MARKET";
   const channels = preview.publication?.channels;
@@ -43,6 +43,9 @@ export function reviewDisplayIssues(preview: CoreAnalystRecommendationPreview, s
       new Set(channels.map(row => row?.id)).size !== channels.length ||
       channels.some(row => !row || !selectedIds.includes(row.id) || !text(row.title))) issues.push("القنوات المختارة");
   if (typeof preview.notes !== "string" || preview.notes !== submittedNotes) issues.push("الملاحظات");
+  const previewValidUntil = preview.valid_until ? Date.parse(preview.valid_until) : null;
+  const submittedValidUntilMs = submittedValidUntil ? Date.parse(submittedValidUntil) : null;
+  if (previewValidUntil !== submittedValidUntilMs || (previewValidUntil !== null && !Number.isFinite(previewValidUntil))) issues.push("صلاحية المعلقة");
   if (preview.order_type === "MARKET" && (!decimal(preview.market_entry_band?.min) || !decimal(preview.market_entry_band?.max) || !decimal(preview.market_slippage_pct))) issues.push("نطاق القبول أو نسبة الانزلاق");
   if (preview.order_type === "MARKET" && !timestamp(preview.market_review_observed_at)) issues.push("وقت لقطة السوق");
   if (!timestamp(preview.order_type === "MARKET" ? preview.market_review_expires_at : preview.preview_expires_at)) issues.push("وقت انتهاء المعاينة");
@@ -94,6 +97,7 @@ export function AnalystCreationReview({ preview, headingRef, liveExact, delta, e
       <ReviewFact label={marketOrder ? "سعر المعاينة الموقّع" : preview.order_type === "STOP_MARKET" ? "سعر التفعيل" : "سعر الدخول"}><Value value={decimal(preview.entry) ? preview.entry : null}/></ReviewFact>
       <ReviewFact label="وقف الخسارة"><Value value={decimal(preview.stop_loss) ? preview.stop_loss : null}/>{enteredStopPercent ? <> · نسبة الإدخال: <bdi>{enteredStopPercent}%</bdi></> : null}</ReviewFact>
       {preview.market === "Futures" ? <ReviewFact label="الرافعة">{typeof preview.leverage_x === "number" && Number.isFinite(preview.leverage_x) ? <bdi>{preview.leverage_x}×</bdi> : preview.leverage_x === null ? "غير محددة" : unavailable}</ReviewFact> : null}
+      {!marketOrder ? <ReviewFact label="صلاحية المعلقة (UTC)">{preview.valid_until ? <Utc value={preview.valid_until}/> : "صالحة حتى يلغيها المحلل"}</ReviewFact> : null}
       {marketOrder ? <ReviewFact className="col-span-2" label="نطاق القبول (الطرفان مشمولان) · سعر السوق">{decimal(preview.market_entry_band?.min) && decimal(preview.market_entry_band?.max) ? <><bdi>{preview.market_entry_band.min}</bdi> إلى <bdi>{preview.market_entry_band.max}</bdi></> : unavailable}</ReviewFact> : null}
       {marketOrder ? <ReviewFact label="الانزلاق المسموح">{decimal(preview.market_slippage_pct) ? <bdi>{preview.market_slippage_pct}%</bdi> : unavailable}</ReviewFact> : null}
     </dl>

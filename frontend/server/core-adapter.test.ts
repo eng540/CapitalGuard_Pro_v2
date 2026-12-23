@@ -272,13 +272,13 @@ describe("CapitalGuard Core adapter", () => {
       return new Response(JSON.stringify(payload), { status: 200 });
     };
     const env = { CAPITALGUARD_CORE_BASE_URL: "https://core.example", CAPITALGUARD_CORE_API_KEY: "private-service-key" };
-    const input = { actorTelegramId: 123456, asset: "BTCUSDT", side: "LONG" as const, market: "Futures", orderType: "LIMIT" as const, entry: 100, stopLoss: 95, targetsRaw: "110", channelIds: [-10001] };
+    const input = { actorTelegramId: 123456, asset: "BTCUSDT", side: "LONG" as const, market: "Futures", orderType: "LIMIT" as const, entry: 100, stopLoss: 95, targetsRaw: "110", channelIds: [-10001], validUntil: "2999-12-24T09:04:00.000Z" };
     await expect(corePreviewAnalystRecommendation(input, fakeFetch as typeof fetch, env)).resolves.toMatchObject({ mode: "PREVIEW" });
     await expect(coreConfirmAnalystRecommendation({ ...input, previewToken: "issued-preview" }, fakeFetch as typeof fetch, env)).resolves.toMatchObject({ public_ref: "AN-000001/R-0001" });
     expect(calls.map(call => call.url)).toEqual(["https://core.example/api/webapp/recommendations/preview", "https://core.example/api/webapp/recommendations/confirm"]);
     expect(calls.map(call => call.body)).toEqual([
-      expect.objectContaining({ actor_telegram_id: 123456, asset: "BTCUSDT", channel_ids: [-10001] }),
-      expect.objectContaining({ actor_telegram_id: 123456, preview_token: "issued-preview" }),
+      expect.objectContaining({ actor_telegram_id: 123456, asset: "BTCUSDT", channel_ids: [-10001], valid_until: "2999-12-24T09:04:00.000Z" }),
+      expect.objectContaining({ actor_telegram_id: 123456, preview_token: "issued-preview", valid_until: "2999-12-24T09:04:00.000Z" }),
     ]);
     expect(calls.every(call => call.authorization === "Bearer private-service-key")).toBe(true);
   });

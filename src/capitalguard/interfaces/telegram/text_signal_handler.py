@@ -354,6 +354,8 @@ def seed_draft_from_preview(preview: Dict[str, Any]) -> Dict[str, Any]:
             draft["leverage_x"] = lev
     if preview.get("notes"):
         draft["notes"] = preview["notes"]
+    if preview.get("valid_until"):
+        draft["valid_until"] = preview["valid_until"]
     if preview.get("reading_source"):
         # Display-only provenance for the private confirm card; the signed
         # preview hash covers financial fields only, never this key.
@@ -1461,7 +1463,7 @@ def validate_field_input(field: str, text: str):
     from capitalguard.interfaces.telegram.parsers import parse_number, parse_targets_list
     from capitalguard.interfaces.telegram.leverage_text import strict_leverage
     raw = (text or "").strip()
-    if field in ("notes", "leverage") and raw == "-":
+    if field in ("notes", "leverage", "valid_until") and raw == "-":
         return None, None
     if field == "asset":
         value = raw.upper().lstrip("#")
@@ -1484,6 +1486,15 @@ def validate_field_input(field: str, text: str):
     if field == "leverage":
         value = strict_leverage(raw)
         return (value, None) if value is not None else (None, "رافعة غير صالحة (عدد صحيح 1..125).")
+    if field == "valid_until":
+        from datetime import datetime, timezone
+        try:
+            value = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None, "موعد صلاحية غير صالح. مثال: 2026-12-24T09:04:00+00:00"
+        if value.tzinfo is None or value <= datetime.now(timezone.utc):
+            return None, "موعد الصلاحية يجب أن يكون مستقبلياً بمنطقة زمنية."
+        return value.astimezone(timezone.utc).isoformat(), None
     if field == "notes":
         return (raw, None) if raw else (None, "ملاحظة فارغة.")
     if field == "edit_reason":
@@ -1492,7 +1503,7 @@ def validate_field_input(field: str, text: str):
 
 
 # One message, same preview and reply registry. Omitted or empty fields are unchanged.
-_VALUE_FIELDS = ("asset", "side", "market", "order_type", "entry", "targets", "stop", "stop_condition", "leverage", "notes", "market_slippage_pct")
+_VALUE_FIELDS = ("asset", "side", "market", "order_type", "entry", "targets", "stop", "stop_condition", "leverage", "notes", "market_slippage_pct", "valid_until")
 
 
 def _value_terms(preview):
@@ -1515,6 +1526,7 @@ def _value_terms(preview):
                             for row in targets if isinstance(row, dict) and row.get('price') is not None),
         "stop": preview.get("stop_loss"), "stop_condition": preview.get("stop_close") or (None if preview.get("stop_condition_unread") else "touch"),
         "leverage": preview.get("leverage"), "notes": preview.get("notes"),
+        "valid_until": preview.get("valid_until"),
     }
 
 

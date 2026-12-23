@@ -1885,6 +1885,8 @@ class LifecycleService:
         if rec is None:
             return False
         session.refresh(rec)
+        if self._expire_if_validity_passed(session, rec):
+            return True
         progress = rec.native_entry_progress
         if (rec.status is not RecommendationStatusEnum.PENDING or rec.is_shadow
                 or (rec.market, rec.asset, rec.native_order_kind, rec.native_price_policy)
@@ -2000,6 +2002,8 @@ class LifecycleService:
                                                'native_eligible_at', 'market', 'asset', 'side', 'entry', 'entry_activation_price',
                                                'stop_loss', 'targets', 'open_size_percent', 'exit_strategy', 'profit_stop_mode', 'analyst_id',
                                               'profit_stop_active'])
+        if self._expire_if_validity_passed(session, rec):
+            return True
         if (rec.status not in (RecommendationStatusEnum.PENDING, RecommendationStatusEnum.ACTIVE) or rec.is_shadow
                 or rec.native_order_kind not in ('BREAKOUT', 'LIMIT', 'PLAN')
                 or rec.native_price_policy != ('ENGINE_PLAN' if rec.native_order_kind == 'PLAN' else 'WRITTEN_FIXED')
@@ -2421,6 +2425,8 @@ class LifecycleService:
         from capitalguard.domain.entry_plan import EntryPlan, EntryPlanEffect, ordered_entry_plan
         from capitalguard.application.services.native_stage_b_recovery import stage_b_eligibility_limits
 
+        if rec is not None and self._expire_if_validity_passed(session, rec):
+            return True
         if (rec is None or rec.native_order_kind != 'PLAN' or not revision or rec.native_acceptance_revision != revision
                 or rec.status not in (RecommendationStatusEnum.PENDING, RecommendationStatusEnum.ACTIVE,
                                       RecommendationStatusEnum.CLOSED)
@@ -2554,6 +2560,28 @@ class LifecycleService:
                 phrase = f'تحقّق الهدف {item.target_index} عند {face_price(item.written_price)}'
             text = event_line(icon, rec.asset, rec.side, phrase)
             self.outbox_service.enqueue_operation(session, rec.id, channels, operation, key, payload={'text': text})
+
+    @staticmethod
+    def _expire_if_validity_passed(session, rec) -> bool:
+        """Stage EXPIRED instead of activation at/after analyst validity.
+
+        Inline staging (no commit) so locked native/plan transactions keep
+        their atomicity; a rec activated before validity is never closed.
+        """
+        if rec is None or rec.status != RecommendationStatusEnum.PENDING:
+            return False
+        valid_until = getattr(rec, 'valid_until', None)
+        if valid_until is None:
+            return False
+        valid_until = valid_until if valid_until.tzinfo else valid_until.replace(tzinfo=timezone.utc)
+        if datetime.now(timezone.utc) < valid_until:
+            return False
+        rec.status = RecommendationStatusEnum.CLOSED
+        rec.closed_at = valid_until
+        session.add(RecommendationEvent(
+            recommendation_id=rec.id, event_type='EXPIRED',
+            event_data={'valid_until': valid_until.isoformat()}))
+        return True
 
     @staticmethod
     def _stage_pending_recommendation_activation(session: Session, rec: Recommendation, event_data: dict, *, event_at=None) -> None:
