@@ -14,9 +14,16 @@ import RiskStudio from "./RiskStudio";
 const valid = {valid:true, riskAmount:100, quantity:0.2, notional:14000, marginRequired:14000};
 const position = {id:1, asset:"BTCUSDT", entry:70000, open_size_percent:25, side:"LONG", market:"Spot", status:"ACTIVE", live_price:null, pnl_live_pct:0};
 const portfolio = (positions: object[]) => ({ok:true, portfolio:{positions}});
-const positionsRegion = () => within(screen.getByRole("region", {name:/المراكز المفتوحة من Core/}));
+const positionsRegion = () => within(screen.getByRole("region", {name:/مراكزك المفتوحة/}));
 const planRegion = () => within(screen.getByRole("region", {name:/خطة حجم المركز/}));
 
+const fillExample = () => {
+  fireEvent.change(screen.getByLabelText("رأس المال"), {target:{value:"10000"}});
+  fireEvent.change(screen.getByLabelText(/نسبة المخاطرة/), {target:{value:"1"}});
+  fireEvent.change(screen.getByLabelText("Entry"), {target:{value:"70000"}});
+  fireEvent.change(screen.getByLabelText("Stop Loss"), {target:{value:"69500"}});
+  fireEvent.change(screen.getByLabelText("Leverage"), {target:{value:"1"}});
+};
 describe("Risk Studio display semantics", () => {
   afterEach(() => { cleanup(); vi.useRealTimers(); });
   beforeEach(() => { mutate.mockClear(); planner = {}; snapshot = {data:portfolio([])}; });
@@ -24,13 +31,13 @@ describe("Risk Studio display semantics", () => {
   it("does not show cash totals or cached positions during loading, failure or a confirmed empty read", () => {
     snapshot = {isLoading:true};
     const view = render(<RiskStudio/>);
-    expect(positionsRegion().getByRole("status").textContent).toMatch(/جارٍ تحميل المراكز/);
+    expect(positionsRegion().getByRole("status").textContent).toMatch(/جارٍ تحميل مراكزك/);
     expect(positionsRegion().queryByText(/USDT/)).toBeNull();
     snapshot = {isError:true,data:portfolio([position])}; view.rerender(<RiskStudio/>);
-    expect(positionsRegion().getByRole("alert").textContent).toMatch(/تعذر تحميل المراكز/);
+    expect(positionsRegion().getByRole("alert").textContent).toMatch(/تعذر تحميل مراكزك/);
     expect(positionsRegion().queryByText(/BTCUSDT|USDT/)).toBeNull();
     snapshot = {data:portfolio([])}; view.rerender(<RiskStudio/>);
-    expect(positionsRegion().getByRole("status").textContent).toMatch(/لا توجد مراكز مفتوحة/);
+    expect(positionsRegion().getByRole("status").textContent).toMatch(/لا مراكز مفتوحة/);
     expect(positionsRegion().queryByText(/USDT/)).toBeNull();
   });
 
@@ -43,11 +50,11 @@ describe("Risk Studio display semantics", () => {
     expect(planRegion().getByText("100 USDT")).toBeTruthy();
     snapshot = {fetchStatus:"paused",data:prior};view.rerender(<RiskStudio/>);
     expect(positionsRegion().queryByText("BTCUSDT")).toBeNull();
-    expect(positionsRegion().queryByText(/لا توجد مراكز مفتوحة/)).toBeNull();
+    expect(positionsRegion().queryByText(/لا مراكز مفتوحة/)).toBeNull();
     expect(positionsRegion().getByRole("status").textContent).toContain("قراءة المراكز متوقفة مؤقتاً");
     expect(planRegion().getByText("100 USDT")).toBeTruthy();
     snapshot = {fetchStatus:"fetching",isFetching:true,data:prior};view.rerender(<RiskStudio/>);
-    expect(positionsRegion().getByRole("status").textContent).toContain("جارٍ تحميل المراكز من Core");
+    expect(positionsRegion().getByRole("status").textContent).toContain("جارٍ تحميل مراكزك");
     expect(positionsRegion().queryByText("BTCUSDT")).toBeNull();
     snapshot = {fetchStatus:"idle",data:portfolio([{...position,id:2,asset:"ETHUSDT",open_size_percent:50}])};view.rerender(<RiskStudio/>);
     expect(positionsRegion().getByText("ETHUSDT")).toBeTruthy();
@@ -85,16 +92,16 @@ describe("Risk Studio display semantics", () => {
     const cards = positionsRegion();
     expect(screen.getByText("تخطيط المخاطر")).toBeTruthy();
     expect(screen.getByText("حساب افتراضي")).toBeTruthy();
-    expect(screen.getByRole("combobox", {name:"الاتجاه"}).textContent).toBe("شراء (صعود)");
+    expect(screen.getByRole("combobox", {name:"الاتجاه"}).textContent).toBe("LONG");
     expect(screen.getByLabelText("نسبة المخاطرة (%) عند عدم تحديد مبلغ")).toBeTruthy();
-    expect(cards.getByText("شراء (صعود) · سوق فورية")).toBeTruthy();
-    expect(cards.getByText("بيع (هبوط) · عقود آجلة")).toBeTruthy();
+    expect(cards.getByText("LONG · Spot")).toBeTruthy();
+    expect(cards.getByText("SHORT · Futures")).toBeTruthy();
     expect(cards.getByText("وقف متحرك")).toBeTruthy();
     expect(cards.getByText("حماية بالتعادل")).toBeTruthy();
     expect(cards.getByText("مفعّلة، النوع غير متاح")).toBeTruthy();
-    expect(cards.queryByText(/UNKNOWN_|TRAILING|BREAK_EVEN|Futures|SHORT/)).toBeNull();
-    expect(cards.getByText(/لا نعرض التعرّض النقدي لأن قراءة Core لا تتضمن كمية المركز/)).toBeTruthy();
-    expect(cards.getByText(/لا تبيّن وقت رصد سعر كل مركز/)).toBeTruthy();
+    expect(cards.queryByText(/UNKNOWN_|TRAILING|BREAK_EVEN/)).toBeNull();
+    expect(cards.getByText(/لا نعرض التعرّض النقدي لأن القراءة لا تتضمن كمية المركز/)).toBeTruthy();
+    expect(cards.getByText(/دون وقت رصده/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", {name:"احسب الخطة"}));
     expect(mutate.mock.calls[0][0].side).toBe("long");
   });
@@ -115,6 +122,7 @@ describe("Risk Studio display semantics", () => {
     view.rerender(<RiskStudio/>);
     expect(positionsRegion().getByText("غير متاح (حداثة السعر غير مؤكدة)")).toBeTruthy();
     expect(positionsRegion().queryByText(/70999|2.41%/)).toBeNull();
+    fillExample();
     fireEvent.click(screen.getByRole("button", {name:"احسب الخطة"}));
     expect(mutate).toHaveBeenCalledOnce();
     expect(mutate).toHaveBeenCalledWith({capital:10000,riskPercent:1,riskAmount:undefined,entry:70000,stop:69500,side:"long",leverage:1});
@@ -122,6 +130,7 @@ describe("Risk Studio display semantics", () => {
 
   it("shows a valid result only and keeps the same explicit calculate action for recovery", () => {
     const view = render(<RiskStudio/>);
+    fillExample();
     fireEvent.click(screen.getByRole("button", {name:"احسب الخطة"}));
     expect(mutate).toHaveBeenCalledOnce();
     expect(mutate).toHaveBeenCalledWith({capital:10000,riskPercent:1,riskAmount:undefined,entry:70000,stop:69500,side:"long",leverage:1});
@@ -143,10 +152,11 @@ describe("Risk Studio display semantics", () => {
 
   it("hides a valid old calculation immediately after editing its inputs", () => {
     const view = render(<RiskStudio />);
+    fillExample();
     fireEvent.click(screen.getByRole("button", {name:"احسب الخطة"}));
     planner = {data:valid}; view.rerender(<RiskStudio />);
     expect(planRegion().getByText("100 USDT")).toBeTruthy();
-    fireEvent.change(screen.getByLabelText("وقف الخسارة"), {target:{value:"69000"}});
+    fireEvent.change(screen.getByLabelText("Stop Loss"), {target:{value:"69000"}});
     expect(planRegion().queryByText("100 USDT")).toBeNull();
     expect(planRegion().getByRole("status").textContent).toMatch(/تغيّرت المدخلات/);
     expect(mutate).toHaveBeenCalledTimes(1);

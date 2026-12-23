@@ -4,7 +4,7 @@
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {
-  --font-sans: "Manrope", "Cairo", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Cairo", "Manrope", ui-sans-serif, system-ui, sans-serif;
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
@@ -99,3 +99,11 @@
   button, a { transition: transform 160ms cubic-bezier(0.23, 1, 0.32, 1), background-color 180ms cubic-bezier(0.23, 1, 0.32, 1), border-color 180ms cubic-bezier(0.23, 1, 0.32, 1); }
   button:active { transform: scale(.97); }
 }
+
+/* Outputs E phone face: zoom allowed (index.html), method text >=12px,
+   numbers >=14px tabular Latin, touch targets >=44px, bidi isolation. */
+body { font-family: var(--font-sans); }
+[class*="text-[10px]"], [class*="text-[11px]"] { font-size: 12px !important; line-height: 1.5; }
+bdi { unicode-bidi: isolate; font-variant-numeric: tabular-nums; font-size: max(14px, 1em); }
+button, select, summary { min-height: 44px; }
+input[type="checkbox"], input[type="radio"] { width: 22px; height: 22px; }

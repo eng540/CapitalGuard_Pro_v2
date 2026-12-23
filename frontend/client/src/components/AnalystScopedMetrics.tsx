@@ -1,3 +1,4 @@
+import { COSTS_LABEL_AR } from "@/lib/face";
 import React from "react";
 import type { AnalystMarket, AnalystScopedReport } from "../../../server/core-adapter";
 
@@ -56,7 +57,7 @@ export function AnalystScopedMetrics({ report, comparison = false, showWinRateCo
     {Object.keys(report.basis_mix).length ? <p>طرق حساب النتائج: {Object.entries(report.basis_mix).map(([basis, n]) => `${analystMetricLabel(basis)}: ${n}`).join(" · ")}</p> : null}
   </>;
   return <div className="mt-4 space-y-3 text-sm">
-    <p>{scope.market === "Spot" ? "فوري" : "عقود آجلة"} · {scope.days == null ? "مرجع واحد" : `${scope.days} يومًا`} · {scope.audience === "OWN_AUTHORIZED" ? "سجل المحلل الخاص" : "المنشور والمأذون للمشاهد فقط"}</p>
+    <p>{scope.market} · {scope.days == null ? "مرجع واحد" : `${scope.days} يومًا`} · {scope.audience === "OWN_AUTHORIZED" ? "سجل المحلل الخاص" : "المنشور والمأذون للمشاهد فقط"}</p>
     {comparison ? <>
       <div role="group" aria-label="نسبة الفوز وحجم العينة" className="space-y-1 rounded-lg bg-white/[.045] p-3">
         {hasMeasuredRate ? <>
@@ -66,7 +67,7 @@ export function AnalystScopedMetrics({ report, comparison = false, showWinRateCo
           <p className="text-muted-foreground">خاسرة {report.losses} · متعادلة {report.breakeven}</p>
         </> : <p>نسبة الفوز غير متاحة: لا نتيجة مقاسة معروضة في هذا النطاق.</p>}
       </div>
-      <p>{scope.method === "summary_c_v1" ? "طريقة الحساب: تغيّر السعر على التوصيات المغلقة القابلة للقياس (الإصدار الأول)." : "طريقة الحساب غير معروفة."} هذه النتيجة ليست ربحًا أو خسارة لرأس المال.</p>
+      <p>{scope.method === "summary_c_v1" ? "طريقة الحساب: تغيّر السعر على التوصيات المغلقة القابلة للقياس (الإصدار الأول)." : "طريقة الحساب غير معروفة."} هذه النتيجة ليست ربحًا أو خسارة لرأس المال. {COSTS_LABEL_AR}</p>
       <details className="space-y-2 rounded-lg border border-white/10 p-2">
         <summary className="cursor-pointer font-medium">ما الذي دخل الحساب؟</summary>
         {scopeDetails}
@@ -77,7 +78,7 @@ export function AnalystScopedMetrics({ report, comparison = false, showWinRateCo
       {!hasMeasuredRate ? <p>نسبة الفوز غير متاحة: لا نتيجة مقاسة في هذا النطاق.</p> : <p>نسبة الفوز <bdi>{rate}%</bdi> · رابحة {report.wins} من {report.denominator} · خاسرة {report.losses} · متعادلة {report.breakeven}</p>}
       {showWinRateConfidence && hasSampleCount && report.denominator < MIN_WIN_RATE_SAMPLE ? <p className="text-amber-200">العينة غير كافية للحكم بعد</p> : null}
       {confidence ? <p className="text-muted-foreground">مدى تقدير نسبة الفوز (ثقة <bdi>95%</bdi>): <bdi>{Math.round(confidence.lower * 100)}%–{Math.round(confidence.upper * 100)}%</bdi></p> : null}
-      <p>{scope.method === "summary_c_v1" ? "طريقة الحساب: تغيّر السعر على التوصيات المغلقة القابلة للقياس (الإصدار الأول)." : "طريقة الحساب غير معروفة."} هذه النتيجة ليست ربحًا أو خسارة لرأس المال.</p>
+      <p>{scope.method === "summary_c_v1" ? "طريقة الحساب: تغيّر السعر على التوصيات المغلقة القابلة للقياس (الإصدار الأول)." : "طريقة الحساب غير معروفة."} هذه النتيجة ليست ربحًا أو خسارة لرأس المال. {COSTS_LABEL_AR}</p>
       {exclusions}
     </>}
   </div>;

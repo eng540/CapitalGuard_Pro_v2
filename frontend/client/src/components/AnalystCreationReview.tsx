@@ -4,9 +4,9 @@ import type { CoreAnalystRecommendationPreview } from "../../../server/core-adap
 import type { AnalystMarket, AnalystOrderType, AnalystSide } from "@/lib/analyst-trade-flow";
 
 const unavailable = "غير متاح";
-export const orderTitle: Record<AnalystOrderType, string> = { MARKET: "بسعر السوق", LIMIT: "بسعر محدد", STOP_MARKET: "وقف بسعر السوق" };
-export const marketTitle: Record<AnalystMarket, string> = { Spot: "فوري", Futures: "عقود آجلة" };
-export const sideTitle: Record<AnalystSide, string> = { LONG: "شراء", SHORT: "بيع" };
+export const orderTitle: Record<AnalystOrderType, string> = { MARKET: "MARKET", LIMIT: "LIMIT", STOP_MARKET: "STOP_MARKET" };
+export const marketTitle: Record<AnalystMarket, string> = { Spot: "Spot", Futures: "Futures" };
+export const sideTitle: Record<AnalystSide, string> = { LONG: "LONG", SHORT: "SHORT" };
 
 function text(value: unknown): value is string {
   return typeof value === "string" && value.trim() !== "";
@@ -83,7 +83,7 @@ export function AnalystCreationReview({ preview, headingRef, liveExact, delta, e
   return <>
     <header className="flex flex-wrap items-start justify-between gap-2">
       <div className="min-w-0">
-        <p className="text-xs font-semibold text-cyan-300">معاينة Core الموقّعة</p>
+        <p className="text-xs font-semibold text-cyan-300">المعاينة الموقّعة</p>
         <h2 ref={headingRef} tabIndex={-1} className="mt-1 scroll-mt-6 text-xl font-semibold text-cyan-100">مراجعة التوصية قبل النشر</h2>
         <p className="mt-0.5 text-xs text-muted-foreground">المعاينة لا تحفظ توصية</p>
       </div>

@@ -45,7 +45,7 @@ const statusViews: Record<CoreStatusKey, { label: string; icon: ReactNode; class
   LIVE: { label: "حي", icon: <Sparkles className="h-3.5 w-3.5" />, className: "bg-cyan-400/10 text-cyan-200 ring-cyan-400/20" },
   CANONICAL: { label: "معتمد", icon: <CheckCircle2 className="h-3.5 w-3.5" />, className: "bg-emerald-400/10 text-emerald-300 ring-emerald-400/20" },
   REPLAYED: { label: "اكتملت المحاكاة التاريخية", icon: <CheckCircle2 className="h-3.5 w-3.5" />, className: "bg-emerald-400/10 text-emerald-300 ring-emerald-400/20" },
-  CORE_LIVE: { label: "قراءة حية من Core", icon: <Sparkles className="h-3.5 w-3.5" />, className: "bg-cyan-400/10 text-cyan-200 ring-cyan-400/20" },
+  CORE_LIVE: { label: "محدّث الآن", icon: <Sparkles className="h-3.5 w-3.5" />, className: "bg-cyan-400/10 text-cyan-200 ring-cyan-400/20" },
   CORE_STALE: { label: "آخر قراءة ناجحة", icon: <Clock3 className="h-3.5 w-3.5" />, className: "bg-amber-400/10 text-amber-200 ring-amber-400/20" },
   // Owner-approval preview states (batch + receipt), same Arabic vocabulary as
   // the Core presenter (display_presentation.status_label_ar); the rejection

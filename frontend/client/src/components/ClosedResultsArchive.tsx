@@ -1,3 +1,4 @@
+import { COSTS_LABEL_AR, adenTime } from "@/lib/face";
 import React, { useEffect, useRef } from "react";
 import { Archive } from "lucide-react";
 import { Link, useSearch } from "wouter";
@@ -31,16 +32,17 @@ const why: Record<string, string> = {
 const label = (key: string | null, dictionary: Record<string, string>) => key && Object.hasOwn(dictionary, key) ? dictionary[key] : "غير متاح";
 
 export function ClosedResultFacts({ row }: {row: ClosedRow}) {
-  const closedAt = recordedUtcTimestamp(row.closed_at);
+  const closedAt = row.closed_at ? adenTime(row.closed_at) : null;
   return <>
     <div className="flex flex-wrap items-baseline justify-between gap-1">
-      <h4 className="text-sm font-semibold"><bdi>{row.asset}</bdi> · {row.market === "Spot" ? "فوري" : row.market === "Futures" ? "عقود آجلة" : "السوق: غير متاح"}</h4>
-      <p className="text-sm font-semibold text-cyan-100">{row.value === null ? "النتيجة: غير متاح" : <bdi>{row.value}%</bdi>}</p>
+      <h4 className="text-sm font-semibold"><bdi>{row.asset}</bdi> · {row.market === "Spot" || row.market === "Futures" ? row.market : "غير مذكور في المصدر"}</h4>
+      <p className="text-sm font-semibold text-cyan-100">{row.value === null ? "" : <>Result <bdi dir="ltr" className="tabular-nums">{row.value}%</bdi></>}</p>
     </div>
     <p className={muted}>الأساس: {label(row.basis,bases)} · {coverage[row.coverage]}</p>
     {row.coverage === "EXITS_INCOMPLETE" ? <p className={muted}>هذه قيمة مخزّنة؛ لا يثبت العقد أنها عائد جزئي محقّق أو عائد كامل.</p> : null}
     {row.value === null && row.reason ? <p className={muted}>سبب الغياب: {label(row.reason,why)}</p> : null}
-    <p className={muted}>وقت الإغلاق: {closedAt ? <time dateTime={row.closed_at ?? undefined}><bdi dir="ltr">{closedAt}</bdi></time> : "غير متاح"}</p>
+    {closedAt ? <p className={muted}>أُغلقت (بتوقيت عدن): <time dateTime={row.closed_at ?? undefined}><bdi dir="ltr" className="tabular-nums">{closedAt}</bdi></time></p> : null}
+    {row.value !== null ? <p className={muted}>{COSTS_LABEL_AR}</p> : null}
   </>;
 }
 
@@ -59,9 +61,9 @@ function ResultRow({ row, scope, evidence, restored }: {row: ClosedRow; scope: C
     className="min-w-0 space-y-1 rounded-lg border border-white/10 bg-slate-950/50 p-3 focus:outline-2 focus:outline-cyan-300">
     <ClosedResultFacts row={row}/>
     <div className={`flex flex-wrap items-baseline justify-between gap-2 ${muted}`}>
-      <span className="min-w-0 break-all">المرجع: <bdi>{row.public_ref ?? "غير متاح"}</bdi></span>
+      {row.public_ref ? <span className="min-w-0 break-all">المرجع: <bdi>{row.public_ref}</bdi></span> : <span/>}
       {href ? <Link className="inline-flex min-h-11 items-center text-cyan-200 underline underline-offset-2" href={href}>فتح التفاصيل القائمة</Link>
-        : <span>لا يوجد دليل متاح لفتح هذا الصف.</span>}
+        : null}
     </div>
   </li>;
 }
@@ -101,7 +103,7 @@ function ArchiveRead({ accountId }: {accountId:number}) {
   return <div id="closed-results-content" className="mt-3 space-y-2">
     <CoreReadStamp source="أرشيف النتائج المغلقة" time={read?.as_of} refreshing={Boolean(read) && query.isFetching}/>
     {paused ? <WorkspaceReadState state="failure" message="قراءة أرشيف النتائج غير متاحة دون اتصال."/>
-      : query.isError ? <WorkspaceReadState state="failure" message={refusal ? "تعذر التحقق من هوية حساب الأرشيف. أعد فتح التطبيق من حسابك الموثق." : "تعذر تحميل أرشيف النتائج من Core."}
+      : query.isError ? <WorkspaceReadState state="failure" message={refusal ? "تعذر التحقق من هوية حساب الأرشيف. أعد فتح التطبيق من حسابك الموثق." : "تعذر تحميل أرشيف النتائج ."}
           onRetry={refusal ? undefined : () => { void query.refetch({cancelRefetch:false}); }}/>
       : query.isLoading || query.isFetching ? <WorkspaceReadState state="loading" message="جارٍ قراءة النتائج المغلقة…"/>
       : read ? <>

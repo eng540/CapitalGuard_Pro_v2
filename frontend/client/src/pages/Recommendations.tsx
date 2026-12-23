@@ -79,7 +79,7 @@ function ClosedResultRead({ selection, accountId, verifying, analyst }: ClosedJo
       : !current ? <WorkspaceReadState state="failure" message="تعذرت قراءة دليل النتيجة. لم نعرض بيانات بديلة."
           onRetry={() => { void read.refetch({cancelRefetch:false}); }}/>
       : <>
-        <CoreReadStamp source="سجل إغلاق Core" time={current.as_of}/>
+        <CoreReadStamp source="سجل الإغلاق" time={current.as_of}/>
         <section aria-label="النتيجة المسجلة" className="space-y-2 rounded-xl border border-white/10 p-3">
           <ClosedResultFacts row={current.row}/>
           <p className="text-xs text-muted-foreground">عائد سعري، لا عائد رأس مال. هذه قراءة فقط، ولا تعني أمر تداول أو إثبات تنفيذ لدى وسيط.</p>
@@ -144,8 +144,8 @@ function RecommendationsWorkspace({ accountId }: { accountId: number | undefined
   const reportFailure = (error: {message: string}, input: {publicRef: string; idempotencyKey: string}) => {
     const denied = error.message === "CAPITALGUARD_CORE_API_409:OWNED_TRADE_ATTEMPT_REFUSED";
     setNotice({ ref: input.publicRef, kind: denied ? "refused" : "uncertain", message: denied
-      ? "سجّل Core رفض الطلب دون تطبيق تغيير."
-      : "لم يصل إيصال مؤكد من Core. لا يمكن الجزم بتنفيذ الطلب؛ تحقق من إيصال المحاولة دون إعادة إرسالها." });
+      ? "سُجّل رفض الطلب دون تطبيق تغيير."
+      : "لم يصل إيصال مؤكد . لا يمكن الجزم بتنفيذ الطلب؛ تحقق من إيصال المحاولة دون إعادة إرسالها." });
     setReview(current => current?.key === input.idempotencyKey ? null : current);
     sending.current = null;
     recovery.recheck();
@@ -153,7 +153,7 @@ function RecommendationsWorkspace({ accountId }: { accountId: number | undefined
   const replayLabel = (replayed: boolean) => replayed ? " (إعادة آمنة)" : "";
   const closeMutation = trpc.capitalguard.trader.closeUserTrade.useMutation({
     onSuccess: (result, input) => result.status === "CLOSED" ? reportReceipt({ ref: result.public_ref, terminalStatus: "CLOSED",
-      message: `تم إغلاق ${result.public_ref} بسعر Core ${result.close_price}${replayLabel(result.replayed)}.` })
+      message: `تم إغلاق ${result.public_ref} بسعر السوق الموثق ${result.close_price}${replayLabel(result.replayed)}.` })
       : reportFailure({message: "لم يتأكد الإغلاق"}, input),
     onError: reportFailure,
   });
@@ -164,7 +164,7 @@ function RecommendationsWorkspace({ accountId }: { accountId: number | undefined
   });
   const partialCloseMutation = trpc.capitalguard.trader.partialCloseUserTrade.useMutation({
     onSuccess: (result) => { setPartialClosePercent(""); return reportReceipt({ref: result.public_ref,
-      message: `تم إغلاق ${result.closed_percent}% من ${result.public_ref} بسعر Core ${result.partial_close_price}. المتبقي ${result.remaining_open_size_percent}%${replayLabel(result.replayed)}.`}); },
+      message: `تم إغلاق ${result.closed_percent}% من ${result.public_ref} بسعر السوق الموثق ${result.partial_close_price}. المتبقي ${result.remaining_open_size_percent}%${replayLabel(result.replayed)}.`}); },
     onError: reportFailure,
   });
   const breakevenMutation = trpc.capitalguard.trader.moveUserTradeStopToBreakeven.useMutation({
@@ -314,7 +314,7 @@ function RecommendationsWorkspace({ accountId }: { accountId: number | undefined
     const chart = item.chart && Array.isArray(item.chart.levels) && Array.isArray(item.chart.events) ? item.chart : null;
     return <TradeDetailSheet key={ref} reference={ref} onClose={onClose}>
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-        <p>{detailQuery.isFetching ? "جارٍ تحديث السجل. المعروض من القراءة السابقة." : "وقت قراءة السجل من Core:"} <bdi dir="ltr">{formatReadTime(detail.as_of)}</bdi></p>
+        <p>{detailQuery.isFetching ? "جارٍ تحديث السجل. المعروض من القراءة السابقة." : "وقت قراءة السجل :"} <bdi dir="ltr">{formatReadTime(detail.as_of)}</bdi></p>
         <div className="flex flex-wrap gap-2"><button type="button" disabled={detailQuery.isFetching || managementPending} onClick={() => { void detailQuery.refetch({ cancelRefetch: false }); }} className="min-h-10 rounded-lg border border-white/15 px-3 text-cyan-100 hover:bg-cyan-300/10 disabled:opacity-60">تحديث السجل</button>
           <button type="button" onClick={() => { managementHeading.current?.focus({preventScroll:true}); managementHeading.current?.scrollIntoView?.({block:"start"}); }} className="min-h-10 rounded-lg border border-cyan-300/30 px-3 text-cyan-100 hover:bg-cyan-300/10">انتقل إلى إدارة التوصية</button></div>
       </div>

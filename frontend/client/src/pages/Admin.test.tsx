@@ -46,16 +46,16 @@ describe("Admin R4.1 Core read model", () => {
     const cards = within(screen.getByRole("region", {name:"نظرة عامة على العمليات"}));
     expect(cards.getByText("المستخدمون: جارٍ التحميل")).toBeTruthy();
     expect(cards.getByText("مراجعات معلّقة: جارٍ التحميل")).toBeTruthy();
-    expect(cards.getByText("فحص اتصال Core: جارٍ التحقق")).toBeTruthy();
+    expect(cards.getByText("فحص اتصال الخدمة: جارٍ التحقق")).toBeTruthy();
     overviewState = {isError:true,data:goodOverview}; batchesState = goodBatches;
     rerender(<Admin />);
     expect(cards.getByText("المستخدمون: غير متاح")).toBeTruthy();
     expect(cards.getByText("مراجعات معلّقة: 0")).toBeTruthy();
-    expect(cards.getByText("فحص اتصال Core: تعذّر التحقق")).toBeTruthy();
+    expect(cards.getByText("فحص اتصال الخدمة: تعذّر التحقق")).toBeTruthy();
     overviewState = {data:goodOverview}; batchesState = {...goodBatches,isError:true};
     rerender(<Admin />);
     expect(cards.getByText("المستخدمون: 0")).toBeTruthy();
-    expect(cards.getByText("فحص اتصال Core: نجح الفحص")).toBeTruthy();
+    expect(cards.getByText("فحص اتصال الخدمة: نجح الفحص")).toBeTruthy();
     expect(cards.getByText("مراجعات معلّقة: غير متاح")).toBeTruthy();
     overviewState = {...overviewState, fetchStatus:"paused"};
     rerender(<Admin />);
@@ -273,8 +273,8 @@ describe("Admin R4.1 Core read model", () => {
     expect(replayMutation).not.toHaveBeenCalled();
   });
   it("does not offer Binance replay when Core has no reviewed signals", () => { batchesState = { isLoading: false, isError: false, isSuccess: true, refetch: vi.fn(), data: [{ id: 52, ref: "HB-000052", status: "EVIDENCE_INGESTED", source_kind: "FORWARD", total_records: 1, accepted_records: 1, rejected_records: 0, replay_ready: false, replay_signal_count: 0, replay_block_reason: "HISTORICAL_REPLAY_NOT_READY" }] }; render(<Admin />); expect(screen.queryByRole("button", { name: /تشغيل المحاكاة التاريخية Binance/ })).toBeNull(); expect(screen.getByText("بانتظار تجهيز إشارات المراجعة")).toBeTruthy(); });
-  it("renders an explicit Core error for the owner queue", () => { batchesState = { isLoading: false, isError: true, isSuccess: false, data: undefined, refetch: vi.fn() }; render(<Admin />); expect(screen.getByText("تعذر جلب طابور Core الحي. لم تُعرض أي بيانات بديلة؛ راجع اتصال API وصلاحية المالك ثم أعد المحاولة.")).toBeTruthy(); });
-  it("renders an explicit Core loading state for the owner queue", () => { batchesState = { isLoading: true, isError: false, isSuccess: false, data: undefined, refetch: vi.fn() }; render(<Admin />); expect(screen.getByText("جارٍ تحميل طابور Core…")).toBeTruthy(); });
+  it("renders an explicit Core error for the owner queue", () => { batchesState = { isLoading: false, isError: true, isSuccess: false, data: undefined, refetch: vi.fn() }; render(<Admin />); expect(screen.getByText("تعذر جلب طابور المراجعة. لم تُعرض أي بيانات بديلة؛ راجع الاتصال وصلاحية المالك ثم أعد المحاولة.")).toBeTruthy(); });
+  it("renders an explicit Core loading state for the owner queue", () => { batchesState = { isLoading: true, isError: false, isSuccess: false, data: undefined, refetch: vi.fn() }; render(<Admin />); expect(screen.getByText("جارٍ تحميل طابور المراجعة…")).toBeTruthy(); });
 });
 
 
@@ -303,7 +303,7 @@ describe("Historical Inspector interaction", () => {
     fireEvent.click(screen.getByRole("button", { name: "استعراض الاستخراج" }));
     expect(screen.getByRole("button", { name: "النتائج مفتوحة أدناه" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "ما الذي استخرجه النظام؟" })).toBeTruthy();
-    expect(screen.getByText("تعذر تحميل تفاصيل هذه الدفعة من Core. لم تُعرض بيانات بديلة.")).toBeTruthy();
+    expect(screen.getByText("تعذر تحميل تفاصيل هذه الدفعة. لم تُعرض بيانات بديلة.")).toBeTruthy();
   });
 
   it("keeps the owner inspector bound to the selected batch and retries only the unavailable read", () => {

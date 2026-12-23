@@ -438,7 +438,7 @@ class CreationService:
             except ImportError:
                 public_channel_keyboard = lambda *_: None
 
-            keyboard = public_channel_keyboard(rec_entity.id, getattr(self.notifier, "bot_username", None))
+            keyboard = public_channel_keyboard(rec_entity.id, getattr(self.notifier, "bot_username", None), record_ref=getattr(rec_entity, 'public_ref', None))
 
             async def _send(ch_id):
                 try:

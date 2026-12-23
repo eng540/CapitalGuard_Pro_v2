@@ -68,7 +68,7 @@ afterEach(() => {cleanup();onlineManager.setOnline(true);session.id=71;session.o
 it.each([["LONG","90","95","long"],["SHORT","110","105","short"]] as const)("runs two %s assumptions through the existing calculator and returns to the same position", async (side,a,b,expectedSide) => {
   const fixture = install({side}); await open();
   expect(scope("حقول المركز المسجّلة").getByText(/دخول مسجّل/).textContent).toContain("88");
-  expect(scope("حقول المركز المسجّلة").getByText(/لقطة المركز من Core/)).toBeTruthy();
+  expect(scope("حقول المركز المسجّلة").getByText(/لقطة المركز/)).toBeTruthy();
   expect((screen.getByLabelText("سعر الدخول الافتراضي") as HTMLInputElement).value).toBe("");
   expect((screen.getByLabelText("رأس المال الافتراضي") as HTMLInputElement).value).toBe("");
   expect(screen.queryByText(/987654|123456/)).toBeNull();

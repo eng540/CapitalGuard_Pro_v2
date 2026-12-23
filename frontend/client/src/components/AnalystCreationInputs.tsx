@@ -30,7 +30,7 @@ export function readCreationTemplate(text: string, market: AnalystMarket): Creat
   return {asset,side:side as AnalystSide,orderType:orderType as AnalystOrderType,entry:rawEntry ?? "",stop,targets:validTargets};
 }
 
-// Percent fields accept what an analyst actually types: a trailing % or ٪ and a
+// Percent fields accept what an analyst actually types: a trailing % or ٪ (input only; display is %) and a
 // decimal comma (2,5 means 2.5, never 25). Prices keep thousands commas elsewhere.
 export function cleanPercentText(value: string): string {
   return value.replace(/[%٪]\s*$/, "").trim();

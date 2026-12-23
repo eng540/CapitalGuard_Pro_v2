@@ -1,52 +1,22 @@
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
-import { AlertCircle, Home } from "lucide-react";
-import { useLocation } from "wouter";
+import { Link } from "wouter";
+import { telegramBotUrl } from "./Home";
 
+// Neutral 404 in the system theme: it never reveals whether a record or
+// recommendation exists, and every exit works.
 export default function NotFound() {
-  const [, setLocation] = useLocation();
-
-  const handleGoHome = () => {
-    setLocation("/");
-  };
-
-  return (
-    <div dir="rtl" lang="ar" className="min-h-screen w-full flex items-center justify-center bg-gradient-to-br from-slate-50 to-slate-100">
-      <Card className="w-full max-w-lg mx-4 shadow-lg border-0 bg-white/80 backdrop-blur-sm">
-        <CardContent className="pt-8 pb-8 text-center">
-          <div className="flex justify-center mb-6">
-            <div className="relative">
-              <div className="absolute inset-0 bg-red-100 rounded-full animate-pulse" />
-              <AlertCircle className="relative h-16 w-16 text-red-500" />
-            </div>
-          </div>
-
-          <h1 className="text-4xl font-bold text-slate-900 mb-2">404</h1>
-
-          <h2 className="text-xl font-semibold text-slate-700 mb-4">
-            الصفحة غير موجودة
-          </h2>
-
-          <p className="text-slate-600 mb-8 leading-relaxed">
-            عذرًا، الصفحة التي تبحث عنها غير موجودة.
-            <br />
-            ربما نُقلت أو حُذفت.
-          </p>
-
-          <div
-            id="not-found-button-group"
-            className="flex flex-col sm:flex-row gap-3 justify-center"
-          >
-            <Button
-              onClick={handleGoHome}
-              className="bg-blue-600 hover:bg-blue-700 text-white px-6 py-2.5 rounded-lg transition-all duration-200 shadow-md hover:shadow-lg"
-            >
-              <Home className="w-4 h-4 ml-2" />
-              العودة إلى الرئيسية
-            </Button>
-          </div>
-        </CardContent>
-      </Card>
-    </div>
-  );
+  return <main dir="rtl" lang="ar" className="flex min-h-screen items-center justify-center bg-[#07101d] px-4 text-slate-100">
+    <section className="w-full max-w-lg rounded-3xl border border-white/10 bg-card/75 p-8 text-center">
+      <h1 className="text-4xl font-bold">404</h1>
+      <h2 className="mt-2 text-xl font-semibold">الصفحة غير موجودة</h2>
+      <p className="mt-3 leading-relaxed text-slate-300">
+        الرابط الذي فتحته لا يقود إلى صفحة قائمة. تحقق من الرابط، أو عد إلى وجه يعمل.
+      </p>
+      <div className="mt-6 flex flex-col justify-center gap-3 sm:flex-row">
+        <Button asChild className="min-h-11"><Link href="/portfolio">مراكزي</Link></Button>
+        <Button asChild variant="outline" className="min-h-11"><Link href="/">الصفحة الرئيسية</Link></Button>
+        <Button asChild variant="ghost" className="min-h-11"><a href={telegramBotUrl}>الدعم عبر البوت في تيليجرام</a></Button>
+      </div>
+    </section>
+  </main>;
 }

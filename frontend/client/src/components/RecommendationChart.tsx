@@ -156,7 +156,7 @@ export function RecommendationChart({ asset, market, plan, allowMarket = true, t
   const levels = <div className="space-y-2">
     <h4 className="text-xs font-semibold text-slate-100">مستويات التوصية</h4>
     {trade ? <p className="text-xs leading-relaxed text-slate-300">حالة التحقق من أحداث هذا السجل فقط. «غير متاح» لا يعني عدم التحقق. لا يُنسب حدث أقدم إلى مستوى تغيّر بعده.</p> : null}
-    {showPlannedMetrics ? <p className="text-xs leading-relaxed text-slate-300">المسافات والعائد إلى المخاطرة من مستويات الخطة في Core، وليست عائداً محققاً.</p> : null}
+    {showPlannedMetrics ? <p className="text-xs leading-relaxed text-slate-300">المسافات والعائد إلى المخاطرة من مستويات الخطة في السجل، وليست عائداً محققاً.</p> : null}
     <ul className={trade ? "grid gap-1.5" : "grid gap-1.5 sm:grid-cols-2"}>
       {plan.levels.map((level, index) => <li key={`${level.kind}-${level.number}-${index}`} className="min-w-0 rounded-md border border-white/10 px-2 py-1.5 text-xs">
         <div className="flex flex-wrap justify-between gap-1"><span className={`font-semibold ${levelClass[level.kind]}`}>{levelName(level, Boolean(trade))}</span><Metric value={recordedPrice(level.price)}/></div>
@@ -201,17 +201,17 @@ export function RecommendationChart({ asset, market, plan, allowMarket = true, t
         <p className={current ? "font-medium text-slate-100" : "font-medium text-amber-200"}>
           {current ? "سعر السوق الحالي" : "آخر سعر مُلاحظ؛ غير حديث"}: <Metric value={quote.price}/></p>
         <p className="text-slate-300">المصدر: <bdi>{quote.source.name}</bdi> · وقت المنصة: <UtcTime value={quote.observed_at}/></p>
-      </> : <p className="text-amber-200">{waiting ? "جارٍ قراءة سعر السوق من Core…" : "سعر السوق الحالي غير متاح من Core."}</p>}
+      </> : <p className="text-amber-200">{waiting ? "جارٍ قراءة سعر السوق …" : "سعر السوق الحالي غير متاح ."}</p>}
     </div>
     {snapshot ? <p className="text-xs leading-relaxed text-slate-300">
-      مصدر الشموع: <bdi>{snapshot.candle_source.name}</bdi> عبر Core · شمعة ساعة واحدة · آخر {snapshot.window_hours} ساعة مكتملة (UTC).
+      مصدر الشموع: <bdi>{snapshot.candle_source.name}</bdi>  · شمعة ساعة واحدة · آخر {snapshot.window_hours} ساعة مكتملة (UTC).
       {candleWindow ? <> المتاح: {candleWindow.slots.size} من {snapshot.window_hours} شمعة؛ الفراغ يعني غياب بيانات.</> : null}
-      {" "}وقت قراءة Core: <UtcTime value={snapshot.as_of}/>.
+      {" "}وقت القراءة: <UtcTime value={snapshot.as_of}/>.
     </p> : null}
-    {failed ? <p role="status" className="text-xs text-amber-200">تعذّر تحديث بيانات السوق من Core. لا تُستخدم القراءة المحتفظ بها كسعر حالي.</p> : null}
+    {failed ? <p role="status" className="text-xs text-amber-200">تعذّر تحديث بيانات السوق . لا تُستخدم القراءة المحتفظ بها كسعر حالي.</p> : null}
     {candlesStale ? <p role="status" className="text-xs text-amber-200">الشموع المعروضة متأخرة؛ أحدث ساعة مكتملة غير متاحة في هذه القراءة.</p> : null}
     {!present ? <p className="rounded-lg border border-amber-300/25 p-2 text-xs text-amber-100" role="status">
-      {waiting ? "جارٍ قراءة الشموع من Core…" : hasLevels || current ? "لا تتوفر شموع من Core؛ الرسم يوضح مستويات السعر فقط، دون محور زمني." : "لا تتوفر شموع أو مستويات سعر قابلة للرسم في هذه القراءة."}
+      {waiting ? "جارٍ قراءة الشموع …" : hasLevels || current ? "لا تتوفر شموع ؛ الرسم يوضح مستويات السعر فقط، دون محور زمني." : "لا تتوفر شموع أو مستويات سعر قابلة للرسم في هذه القراءة."}
     </p> : null}
     {plot ? <>
       <PlotBoundary key={`${asset}:${market}:${snapshot?.window_end ?? "levels"}`}>
@@ -227,7 +227,7 @@ export function RecommendationChart({ asset, market, plan, allowMarket = true, t
         <h4 ref={timelineHeading} tabIndex={-1} className="scroll-mt-20 font-semibold text-violet-100">الخط الزمني لدورة الحياة</h4>
         <p className="mt-1 text-xs text-slate-300"><bdi>{trade.source.label}</bdi>{trade.source.ref ? <> · مرجع المصدر: <bdi className="break-all">{trade.source.ref}</bdi></> : null}</p>
       </header>
-      <p className="text-xs leading-relaxed text-slate-300">من الأقدم إلى الأحدث ضمن آخر ثمانية أحداث من Core. الأوقات أوقات تسجيل، وليست إثباتاً لتنفيذ أمر في البورصة.</p>
+      <p className="text-xs leading-relaxed text-slate-300">من الأقدم إلى الأحدث ضمن آخر ثمانية أحداث . الأوقات أوقات تسجيل، وليست إثباتاً لتنفيذ أمر في البورصة.</p>
       {timeline.length ? <ol className="ms-1.5 space-y-2 border-s border-violet-300/30 ps-3">
         {timeline.slice().reverse().map((event, index) => <li key={`${event.event_timestamp}-${event.event_type}-${index}`} className="relative flex min-w-0 flex-wrap justify-between gap-x-2 gap-y-0.5 rounded-lg bg-slate-950/55 px-2.5 py-1.5 before:absolute before:-start-[17px] before:top-3 before:size-2 before:rounded-full before:bg-violet-300">
           <span className="font-medium text-slate-100">{localizedUserTradeEventLabel(event.event_type)}</span>

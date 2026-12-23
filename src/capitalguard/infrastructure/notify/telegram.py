@@ -248,10 +248,11 @@ class TelegramNotifier:
         if carries_plan(rec):
             if type(plan_delivery_id) is not int or plan_delivery_id <= 0:
                 return None
-            keyboard = public_channel_keyboard(rec.id, self.bot_username, plan_delivery_id=plan_delivery_id)
+            keyboard = public_channel_keyboard(rec.id, self.bot_username, plan_delivery_id=plan_delivery_id, record_ref=getattr(rec, 'public_ref', None))
         if keyboard is None:
             keyboard = public_channel_keyboard(rec.id, self.bot_username,
-                                               channel_id=channel_id if type(channel_id) is int else None)
+                                               channel_id=channel_id if type(channel_id) is int else None,
+                                               record_ref=getattr(rec, 'public_ref', None))
         # Face 2k: the per-channel number is assigned at first publication
         # and the channel name is a link; result/reason live on the face.
         if display_number is None and channel_name is None:
@@ -278,7 +279,8 @@ class TelegramNotifier:
         keyboard = public_channel_keyboard(rec.id, uname, plan_delivery_id=plan_delivery_id if is_plan else None,
                                            scalar_delivery_id=scalar_delivery_id if not is_plan else None,
                                            channel_id=channel_id if type(channel_id) is int else None,
-                                           message_id=message_id)
+                                           message_id=message_id,
+                                           record_ref=getattr(rec, 'public_ref', None))
         if display_number is None and channel_name is None:
             identity = self._channel_face_identity(channel_id, rec, message_id, ensure=True)
             display_number = identity.get('display_number')

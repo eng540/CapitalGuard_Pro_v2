@@ -268,9 +268,9 @@ export default function Historical() {
 
     <section id="intake" className="mt-6 scroll-mt-6 rounded-3xl border border-cyan-400/20 bg-cyan-400/[.035] p-5">
       <SectionTitle eyebrow="مدخل واحد" title="استقبال وتحليل المحتوى" action={<span className="text-xs text-cyan-200">لن تُنشأ توصية أو صفقة حية</span>}/>
-      {recoveredState?.recovered?.map(batch => <p key={batch.id} role="status" className="mt-3 text-sm">عُثر على الدفعة السابقة في Core: <a className="underline" href={historicalSessionPath(batch.id)}><bdi>{batch.ref}</bdi></a></p>)}
+      {recoveredState?.recovered?.map(batch => <p key={batch.id} role="status" className="mt-3 text-sm">عُثر على الدفعة السابقة في السجل: <a className="underline" href={historicalSessionPath(batch.id)}><bdi>{batch.ref}</bdi></a></p>)}
       {account && !recoveredState && <p role="status" className="mt-3 text-sm">جارٍ التحقق من نتيجة الاستقبال السابق…</p>}
-      {recoveredState?.status === "blocked" && <div className="mt-3 rounded-lg border p-3 text-sm"><p role="status">{recoveredState.error ? "تعذر التحقق من نتيجة الاستقبال السابق في Core." : "لا تظهر نتيجة محفوظة للمحاولة السابقة بعد. لم يُسمح بإرسال مختلف."}</p><Button type="button" variant="outline" className="mt-2" onClick={startRecovery}>تحقق من النتيجة مجددًا</Button></div>}
+      {recoveredState?.status === "blocked" && <div className="mt-3 rounded-lg border p-3 text-sm"><p role="status">{recoveredState.error ? "تعذر التحقق من نتيجة الاستقبال السابق في السجل." : "لا تظهر نتيجة محفوظة للمحاولة السابقة بعد. لم يُسمح بإرسال مختلف."}</p><Button type="button" variant="outline" className="mt-2" onClick={startRecovery}>تحقق من النتيجة مجددًا</Button></div>}
       <form onSubmit={submitIntake} onDragOver={event => event.preventDefault()} onDrop={event => { event.preventDefault(); void loadFiles(event.dataTransfer.files); }} className="mt-4 space-y-4">
         <div className="grid gap-3 md:grid-cols-[180px_1fr_180px]">
           <p className="text-sm text-muted-foreground">طريقة الإدخال: {acquisition === "UPLOAD" ? "ملف مرفوع" : "لصق النص"}</p>
@@ -313,5 +313,5 @@ function HistoryTime({ value }: { value: string | null | undefined }) {
   const date = new Date(value);
   const calendarDay = new Date(`${value.slice(0, 10)}T00:00:00Z`);
   if (!Number.isFinite(date.getTime()) || !Number.isFinite(calendarDay.getTime()) || calendarDay.toISOString().slice(0, 10) !== value.slice(0, 10)) return "غير متاح";
-  return <time dateTime={value}>{date.toLocaleString("ar-SA")}</time>;
+  return <time dateTime={value}>{date.toLocaleString("en-GB", {timeZone: "Asia/Aden", hourCycle: "h23"})}</time>;
 }

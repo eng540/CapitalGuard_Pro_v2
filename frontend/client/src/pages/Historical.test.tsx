@@ -165,16 +165,16 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
     const ledger = screen.getByRole("heading", {name:"سجل المتابعة التاريخي"}).closest("section")!;
     const card = (ref: string) => within(within(ledger).getAllByText(ref).find(el => el.closest("article"))!.closest("article")!);
     const tableRow = (ref: string) => within(within(ledger).getAllByText(ref).find(el => el.closest("tr"))!.closest("tr")!);
-    const formatted = new Date(recorded).toLocaleString("ar-SA");
+    const formatted = new Date(recorded).toLocaleString("en-GB", {timeZone: "Asia/Aden", hourCycle: "h23"});
     expect(card("HIST-A").getByText(/BTCUSDT · شراء/)).toBeTruthy();
-    expect(tableRow("HIST-A").getByText("شراء")).toBeTruthy();
+    expect(tableRow("HIST-A").getByText(/LONG|شراء/)).toBeTruthy();
     expect(card("HIST-B").getByText(/BTCUSDT · بيع/)).toBeTruthy();
     expect(tableRow("HIST-B").getByText("بيع")).toBeTruthy();
     expect(card("HIST-C").getByText(/اتجاه غير معروف/)).toBeTruthy();
     expect(tableRow("HIST-C").getByText("اتجاه غير معروف")).toBeTruthy();
     expect(card("HIST-A").getByText(formatted).getAttribute("datetime")).toBe(recorded);
     expect(tableRow("HIST-A").getByText(formatted).getAttribute("datetime")).toBe(recorded);
-    expect(within(ledger).getByText(new Date(asOf).toLocaleString("ar-SA")).getAttribute("datetime")).toBe(asOf);
+    expect(within(ledger).getByText(new Date(asOf).toLocaleString("en-GB", {timeZone: "Asia/Aden", hourCycle: "h23"})).getAttribute("datetime")).toBe(asOf);
     for (const ref of ["HIST-B", "HIST-C"]) {
       expect(card(ref).getByText("وقت القرار المسجّل: غير متاح")).toBeTruthy();
       expect(tableRow(ref).getByText("غير متاح")).toBeTruthy();

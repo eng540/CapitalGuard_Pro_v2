@@ -835,13 +835,13 @@ class PortfolioController:
 
             # Refresh uses only the existing, verified destination.
             if grant:
-                kb = public_channel_keyboard(rec_id, context.bot.username, plan_delivery_id=grant.source.delivery_id,
+                kb = public_channel_keyboard(rec_id, context.bot.username, plan_delivery_id=grant.source.delivery_id, record_ref=getattr(rec_orm, 'public_ref', None),
                                              analysis_only=getattr(rec_entity, 'status', None) == 'CLOSED')
             else:
                 source = resolve_scalar_source(db_session, rec_id=rec_id, channel_id=query.message.chat_id,
                                                message_id=query.message.message_id)
                 delivery_id = source.delivery_id if source else None
-                kb = public_channel_keyboard(rec_id, context.bot.username, scalar_delivery_id=delivery_id,
+                kb = public_channel_keyboard(rec_id, context.bot.username, scalar_delivery_id=delivery_id, record_ref=getattr(rec_orm, 'public_ref', None),
                                              analysis_only=bool(delivery_id) and getattr(rec_entity, 'status', None) == 'CLOSED',
                                              channel_id=query.message.chat_id,
                                              message_id=query.message.message_id)
