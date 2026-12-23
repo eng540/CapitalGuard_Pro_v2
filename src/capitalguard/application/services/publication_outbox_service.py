@@ -693,6 +693,17 @@ class PublicationOutboxService:
             if operation in (PublicationDeliveryOperation.CREATE.value,
                              PublicationDeliveryOperation.UPDATE.value):
                 source_options = {**source_options, **face_identity}
+                # Notifier doubles/older adapters may not accept face
+                # identity kwargs; pass only what the callable declares.
+                _fn = (self.notifier.post_to_channel
+                       if operation == PublicationDeliveryOperation.CREATE.value
+                       else self.notifier.edit_recommendation_card_by_ids)
+                try:
+                    _params = inspect.signature(_fn).parameters
+                    if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _params.values()):
+                        source_options = {k: v for k, v in source_options.items() if k in _params}
+                except (TypeError, ValueError):
+                    pass
 
             if operation == PublicationDeliveryOperation.CREATE.value:
                 from capitalguard.interfaces.telegram.keyboards import public_channel_keyboard

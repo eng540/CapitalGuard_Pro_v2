@@ -79,6 +79,12 @@ class IdentityService:
 
         public_ref = cls.public_ref("CH")
         sequence = cls._next_value(session, "CHANNEL_CODE")
+        # A catalog row may predate the counter (restored/seeded data):
+        # advance past any taken code instead of colliding on insert.
+        while session.execute(
+                select(ChannelCatalog.id).where(
+                    ChannelCatalog.channel_code == f"CH-{sequence:06d}")).first():
+            sequence = cls._next_value(session, "CHANNEL_CODE")
         catalog = ChannelCatalog(
             public_ref=public_ref,
             channel_code=f"CH-{sequence:06d}",

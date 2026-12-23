@@ -609,10 +609,10 @@ async def test_pg_idle_commit_wakes_ordered_lifecycle_worker_and_restart_does_no
     finally:
         await asyncio.wait_for(service.stop(), 2)
 
-    assert calls == ['TP', 'PARTIAL', 'CLOSE']
+    assert [c.split(' · ')[0] for c in calls] == ['TP', 'PARTIAL', 'CLOSE']  # 2k: event line carries channel number
     restarted = PublicationOutboxService(StubRepo(), notifier)
     assert await restarted.process_due_once(isolate_reads=True) == 0
-    assert calls == ['TP', 'PARTIAL', 'CLOSE']
+    assert [c.split(' · ')[0] for c in calls] == ['TP', 'PARTIAL', 'CLOSE']
     with pg.scope() as s:
         for index, delivery_id in enumerate(ids, 41):
             row = s.get(PublicationDelivery, delivery_id)
