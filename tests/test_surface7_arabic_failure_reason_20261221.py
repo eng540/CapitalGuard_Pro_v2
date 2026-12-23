@@ -164,7 +164,7 @@ async def test_public_refresh_closed_unlinked_card_carries_recorded_close(monkey
     kwargs = bot.edit_message_text.await_args.kwargs
     assert (kwargs["chat_id"], kwargs["message_id"]) == (-101, 87)
     text = kwargs["text"]
-    assert "🏁 Closed" in text and "│ 🏁 Result: -5.00%" in text
+    assert "🏁 Closed" in text and "│ 🏁 <b>Result: -5.00%</b>" in text
     assert "Last Exit" not in text and "الأساس:" not in text
     assert query.answer.await_args.args[0] == "✅ تم تحديث البطاقة"
 
@@ -181,7 +181,7 @@ async def test_public_refresh_closed_linked_card_stays_concise(monkeypatch):
     kwargs = bot.edit_message_text.await_args.kwargs
     assert (kwargs["chat_id"], kwargs["message_id"]) == (-101, 87)
     text = kwargs["text"]
-    assert "│ 🏁 Result: -5.00%" in text
+    assert "│ 🏁 <b>Result: -5.00%</b>" in text
     for detail in ("سبب الإغلاق", "آخر سعر خروج", "الأساس:"):
         assert detail not in text, detail
     buttons = [b for row in kwargs["reply_markup"].inline_keyboard for b in row]

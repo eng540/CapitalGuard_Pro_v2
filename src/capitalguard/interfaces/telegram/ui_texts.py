@@ -12,7 +12,7 @@ import html
 import re
 from typing import Optional, Dict, Any
 from decimal import Decimal, ROUND_HALF_EVEN
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 # --- ✅ FIXED: Added Missing Telegram Imports ---
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -979,15 +979,15 @@ def _face_stop_line(rec, plan) -> str | None:
     active = bool(_get_attr(rec, 'profit_stop_active'))
     side = str(_face_value(_get_attr(rec, 'side')) or '').upper()
     if mode == 'TRAILING' and active:
-        return f'│ 🔐 Trailing Stop: {stop}'
+        return f'│ 🔐 <b>Trailing Stop: {stop}</b>'
     if mode in ('FIXED', 'BREAK_EVEN') and active:
         profit_price = _face_price_text(_get_attr(rec, 'profit_stop_price')) or stop
         entry = _face_decimal(_get_attr(rec, 'entry'))
         profit_dec = _face_decimal(_get_attr(rec, 'profit_stop_price'))
         suffix = ' · Break-Even' if (mode == 'BREAK_EVEN' or (
             entry is not None and profit_dec is not None and profit_dec == entry)) else ''
-        return f'│ 🔒 Profit Stop: {profit_price}{suffix}'
-    line = f'│ 🛑 SL: {stop}'
+        return f'│ 🔒 <b>Profit Stop: {profit_price}{suffix}</b>'
+    line = f'│ 🛑 <b>SL: {stop}</b>'
     if plan is not None and plan.close_interval_ms:
         minutes = plan.close_interval_ms // 60000
         label = {60: 'H1', 240: 'H4', 1440: 'D1'}.get(minutes, f'{minutes}m')
@@ -1195,8 +1195,17 @@ def build_channel_face_text(rec, *, display_number: int | None = None,
         if entry_text:
             entry_line = f'│ 🎯 Entry: {entry_text}'
             if status == 'ACTIVE' and order_type == 'MARKET':
-                when = _face_time_utc(_get_attr(rec, 'activated_at') or _get_attr(rec, 'created_at'),
-                                      with_date=False)
+                observed_at = None
+                for event in _face_events(rec):
+                    data = _get_attr(event, 'event_data')
+                    if isinstance(data, dict):
+                        raw = data.get('venue_observed_at') or data.get('confirmed_venue_observed_at')
+                        if isinstance(raw, str):
+                            try:
+                                observed_at = datetime.fromisoformat(raw)
+                            except ValueError:
+                                observed_at = None
+                when = _face_time_utc(observed_at, with_date=False)
                 if when:
                     entry_line += f' · {when}'
             if closed and close_reason == 'TRAILING':
@@ -1212,7 +1221,7 @@ def build_channel_face_text(rec, *, display_number: int | None = None,
     if status == 'PENDING':
         valid_text = _face_time_utc(valid_until)
         lines.append(f'│ 🕒 Valid until: {valid_text}' if valid_text
-                     else '│ 🕒 Valid until cancelled')
+                     else '│ 🕒 Valid until cancelled by analyst')
 
     # --- targets ---
     target_lines = _face_target_lines(rec, closed=closed)
@@ -1227,7 +1236,7 @@ def build_channel_face_text(rec, *, display_number: int | None = None,
         if closed_at:
             lines.append(f'│ 🕒 Closed: {closed_at}')
         if result_value is not None:
-            lines.append(f'│ 🏁 Result: {_face_signed_pct(result_value)}')
+            lines.append(f'│ 🏁 <b>Result: {_face_signed_pct(result_value)}</b>')
     else:
         lines += ['', '']
         stop_line = _face_stop_line(rec, plan)
@@ -1437,8 +1446,8 @@ def build_channel_analysis_text(rec, *, observed_quote: CardObservedQuote | None
                 lines.append(f'مسافة وقف الخسارة من الدخول: <code>{abs(distance):.2f}%</code> · ليست نتيجة نهائية')
     quote = _available_card_quote(rec, _get_attr(rec.asset, 'value', ''), observed_quote) if status != 'CLOSED' else None
     if quote is not None:
-        utc = quote.observed_at.astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
-        lines.append(f'السعر المرصود: {_channel_price(quote.price)} · <code>{utc}</code>')
+        aden = (quote.observed_at.astimezone(timezone.utc) + timedelta(hours=3)).strftime('%Y-%m-%d %H:%M:%S Aden')
+        lines.append(f'لقطة سعر عند التحرير: {_channel_price(quote.price)} · <code>{aden}</code>')
         if status == 'ACTIVE' and not _has_plan_terms(rec):
             basis_entry = effective_entry(rec)
             entry = positive_price(_get_attr(basis_entry, 'value', basis_entry))
@@ -1448,6 +1457,13 @@ def build_channel_analysis_text(rec, *, observed_quote: CardObservedQuote | None
     leverage = getattr(rec, 'leverage_x', None)
     if type(leverage) is int and 1 <= leverage <= 125:
         lines.append(f'الرافعة المسجّلة: <code>{leverage}×</code>')
+        if status == 'PENDING':
+            entry, stop = (positive_price(_get_attr(rec, key)) for key in ('entry', 'stop_loss'))
+            if entry is not None and stop is not None:
+                distance = price_return_pct(entry, stop, _get_attr(rec, 'side'), strict=True)
+                if distance is not None:
+                    margin_risk = min(abs(distance) * leverage, Decimal(100))
+                    lines.append(f'Margin risk at Stop (theoretical): <code>{margin_risk:.2f}%</code>')
     history = []
     for event in events:
         kind = _get_attr(event, 'event_type')
@@ -1463,7 +1479,8 @@ def build_channel_analysis_text(rec, *, observed_quote: CardObservedQuote | None
     if history:
         lines.append('<b>آخر الأحداث المسجّلة</b>')
         for when, label in sorted(history, reverse=True)[:3]:
-            lines.append(f'{label} · <code>{when:%Y-%m-%d %H:%M:%S} UTC</code>')
+            aden = when + timedelta(hours=3)
+            lines.append(f'{label} · <code>{aden:%Y-%m-%d %H:%M:%S} Aden</code>')
     return '\n'.join(lines)
 
 

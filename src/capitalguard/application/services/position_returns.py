@@ -165,10 +165,10 @@ def active_partial_realized(rec: Any) -> Optional[dict]:
     (``Realized on total``) and its closed share. Reads only recorded
     ``PARTIAL`` events: scalar rows carry ``price`` + ``lifecycle_close_percent``
     (share of the original position) measured against the effective entry;
-    plan rows are provable only when every partial was recorded at a fully
-    funded entry (``funded_share == 100``) against its recorded
-    ``entry_basis``. Anything malformed, inconsistent with the recorded
-    remaining size, or not fully funded returns ``None`` (unproven) — the
+    plan rows are provable from the recorded actual ``entry_basis`` and
+    ``funded_share`` even when only one entry leg filled. Anything
+    malformed or inconsistent with the recorded remaining size returns
+    ``None`` (unproven) — the
     presenter then shows no realized number rather than inventing one.
     """
     events = getattr(rec, "events", None) or ()
@@ -191,7 +191,12 @@ def active_partial_realized(rec: Any) -> Optional[dict]:
             effect = data.get("plan_effect")
             share = _d(effect.get("close_share")) if isinstance(effect, dict) else None
             basis_entry = _d(data.get("entry_basis"))
-            if _d(data.get("funded_share")) != Decimal(100) or basis_entry is None:
+            funded = _d(data.get("funded_share"))
+            # One filled leg is enough: close_share is a share of the total
+            # position and entry_basis is the actual funded average, so the
+            # realized-on-total is provable without the second leg. Unproven
+            # only when that recorded evidence itself is missing/invalid.
+            if funded is None or not (Decimal(0) < funded <= Decimal(100)) or basis_entry is None:
                 return None
         else:
             share = _d(data.get("lifecycle_close_percent"))

@@ -46,7 +46,7 @@ def face(r, number=1234, **kw):
     text = build_channel_face_text(r, display_number=number, channel_name=CHANNEL,
                                    channel_url=URL, **kw)
     return text.replace(f'📌 <a href="{URL}">{CHANNEL}</a>',
-                        f"📌 [{CHANNEL}](رابط القناة)")
+                        f"📌 [{CHANNEL}](رابط القناة)").replace('<b>', '').replace('</b>', '')
 
 
 def closed_tp(**over):
@@ -93,7 +93,7 @@ def test_limit_pending_active_partial():
 ━━━━━━━━━━━━━━
 
 │ 🎯 Entry: 100,000
-│ 🕒 Valid until cancelled
+│ 🕒 Valid until cancelled by analyst
 
 │ 🚀 TP1: 110,000   · Close 50%
 │ 🔜 TP2: 120,000  · Close 50%
@@ -215,7 +215,7 @@ def test_weighted_closed_trailing():
 
 def test_spot_market_active_and_closed_no_leverage_no_margin():
     spot = rec(market="Spot", leverage_x=None, order_type="MARKET",
-               activated_at=datetime(2026, 12, 23, 9, 4, tzinfo=timezone.utc))
+               events=[ev("CREATED_ACTIVE", {"venue_observed_at": "2026-12-23T09:04:00+00:00"})])
     text = face(spot, 1237)
     assert "🪙 Spot" in text and "🟢 Active · MARKET" in text
     assert "│ 🎯 Entry: 100,000 · 09:04 UTC" in text
@@ -407,3 +407,47 @@ def test_private_channel_post_link_after_message_known(db_session):
         db_session, row.id, -100333, message_id=45, ensure=True)
     assert after["channel_url"] == "https://t.me/c/333/45"
     assert after["display_number"] == before["display_number"]
+
+
+def test_blocker1_pending_validity_names_analyst_via_decision_path():
+    from capitalguard.interfaces.telegram.ui_texts import build_channel_decision_text
+    text = build_channel_decision_text(rec(status="PENDING"))
+    assert "Valid until cancelled by analyst" in text
+
+
+def test_blocker2_market_entry_time_is_venue_observation_evidence():
+    from capitalguard.interfaces.telegram.ui_texts import build_channel_face_text as build
+    base = dict(status="ACTIVE", order_type="MARKET", market="Spot", leverage_x=None,
+                activated_at=datetime(2026, 12, 23, 10, 0, tzinfo=timezone.utc))
+    no_evidence = build(rec(**base))
+    assert "Entry: 100,000 ·" not in no_evidence
+    with_evidence = build(rec(events=[ev("CREATED_ACTIVE", {
+        "venue_observed_at": "2026-12-23T09:04:00+00:00"})], **base))
+    assert "Entry: 100,000 · 09:04 UTC" in with_evidence
+
+
+def test_blocker3_record_aden_margin_risk_no_open_price():
+    from capitalguard.interfaces.telegram.ui_texts import build_channel_analysis_text
+    r = rec(status="PENDING", events=[ev("ACTIVATED")])
+    r.events[0].event_timestamp = datetime(2026, 12, 23, 9, 0, tzinfo=timezone.utc)
+    text = build_channel_analysis_text(r)
+    assert "Margin risk at Stop (theoretical): <code>100.00%</code>" in text  # 5% x 20 capped
+    assert "Aden" in text and "UTC" not in text
+    assert "السعر المرصود" not in text
+
+
+def test_blocker4_plan_partial_one_leg_realized_from_actual_basis():
+    from capitalguard.application.services.position_returns import active_partial_realized
+    r = rec(open_size_percent=Decimal(75), events=[ev("PARTIAL", {
+        "mode": "NATIVE_PLAN", "price": "110000", "entry_basis": "100000",
+        "funded_share": "50",
+        "plan_effect": {"kind": "TARGET", "target": 1, "close_share": "25"}})])
+    out = active_partial_realized(r)
+    assert out is not None and out["closed_share"] == Decimal(25)
+    assert out["realized_on_total_pct"] == Decimal("2.50")
+
+
+def test_blocker5_bold_stop_and_result_on_face():
+    from capitalguard.interfaces.telegram.ui_texts import build_channel_face_text as build
+    assert "│ 🛑 <b>SL: 95,000</b>" in build(rec())
+    assert "│ 🏁 <b>Result: +15.00%</b>" in build(closed_tp())

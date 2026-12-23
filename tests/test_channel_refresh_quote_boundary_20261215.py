@@ -61,7 +61,7 @@ async def test_public_callback_uses_existing_scoped_quote_or_says_unavailable(mo
     # Face 2k carries no current/observed price in any quote scope; the
     # refresh of an old card re-renders the face and never requests a price.
     assert 'السعر المرصود' not in kwargs['text'] and '92' not in kwargs['text']
-    assert '│ 🎯 Entry:' in kwargs['text'] and '│ 🛑 SL:' in kwargs['text']
+    assert '│ 🎯 Entry:' in kwargs['text'] and '│ 🛑 <b>SL:' in kwargs['text']
     price.assert_not_awaited()
     answer = q.answer.await_args.args[0]
     if case == "same_market":

@@ -343,9 +343,10 @@ async def _open_channel_analysis(update, context, token):
                             and not is_native_spot_paper_revision(row.native_acceptance_revision)):
                         rec = repo._to_entity(row)
                         if rec is not None:
-                            notifier = getattr(context, 'bot_data', {}).get('services', {}).get('notifier')
-                            quote = notifier.observed_trade_card_quote(rec, channel_refresh=True) if isinstance(notifier, TelegramNotifier) else None
-                            text = build_channel_analysis_text(rec, observed_quote=quote)
+                            # Record depth never reads a price at open: only a
+                            # dated edit-time snapshot may show, and none is
+                            # stored, so no observed price is presented.
+                            text = build_channel_analysis_text(rec)
     except Exception as exc:
         log.warning("Channel recommendation analysis unavailable: %s", type(exc).__name__)
     if text is None:

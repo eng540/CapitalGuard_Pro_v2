@@ -266,7 +266,12 @@ class PublicationOutboxService:
             return event_line('✅', asset, side,
                               f"تحقّق الهدف {target} عند {face_price(effect.get('price'))}")
         if row.event_type in ('PARTIAL', 'FINAL_CLOSE') and effect.get('kind') == 'STOP':
-            phrase = ('أُغلق المتبقي عند الوقف' if row.event_type == 'FINAL_CLOSE'
+            prior_partial = session.query(RecommendationEvent.id).filter(
+                RecommendationEvent.recommendation_id == recommendation_id,
+                RecommendationEvent.event_type == 'PARTIAL',
+                RecommendationEvent.id < row.id).first() is not None
+            phrase = ('أُغلق المتبقي عند الوقف' if prior_partial
+                      else 'أُغلقت عند الوقف' if row.event_type == 'FINAL_CLOSE'
                       else 'أُغلق جزء عند الوقف')
             return event_line('🛑', asset, side, phrase + result_suffix)
         return None
