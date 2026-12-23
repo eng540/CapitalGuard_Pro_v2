@@ -30,6 +30,12 @@ class _FakeSession:
             def filter_by(self, **kw):
                 return self
 
+            def filter(self, *a):
+                # _event_key excludes PRIVATE_NOTICE_INTENT rows with a
+                # filter() since outputs-C; the fake's recorded events
+                # are never intents, so the predicate changes nothing.
+                return self
+
             def order_by(self, *a):
                 return self
 

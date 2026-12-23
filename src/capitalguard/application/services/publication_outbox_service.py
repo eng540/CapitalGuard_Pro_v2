@@ -734,14 +734,16 @@ class PublicationOutboxService:
         if scope and str(scope).startswith('trade:') and effective_trade_id is None:
             try:
                 effective_trade_id = int(str(scope).split(':', 1)[1])
-            except (ValueError, IndexError):
-                pass
+            except (ValueError, IndexError) as exc:
+                _log_swallowed(logger, 'publication_outbox:trade_scope_parse',
+                               exc, level=logging.DEBUG)
         if scope and str(scope).startswith(('analyst:', 'analyst-edit:')) \
                 and effective_rec_id is None:
             try:
                 effective_rec_id = int(str(scope).rsplit(':', 1)[1])
-            except (ValueError, IndexError):
-                pass
+            except (ValueError, IndexError) as exc:
+                _log_swallowed(logger, 'publication_outbox:analyst_scope_parse',
+                               exc, level=logging.DEBUG)
         if scope and (seq is not None or type(watermark) is int):
             newer_query = session.query(PublicationDelivery).filter(
                 PublicationDelivery.id < delivery.id,
@@ -751,8 +753,14 @@ class PublicationOutboxService:
             if effective_trade_id is not None:
                 # The trade is the audience identity; its source
                 # recommendation linkage must not hide its own notices.
-                newer_query = newer_query.filter(
-                    PublicationDelivery.user_trade_id == effective_trade_id)
+                # A legacy row saved before the linkage stamp carries
+                # the trade only in its payload scope with the column
+                # still NULL: admit those rows here and let the scope
+                # family check below judge them (another trade's scope
+                # never matches).
+                newer_query = newer_query.filter(or_(
+                    PublicationDelivery.user_trade_id == effective_trade_id,
+                    PublicationDelivery.user_trade_id.is_(None)))
             else:
                 newer_query = newer_query.filter(
                     PublicationDelivery.user_trade_id.is_(None))
@@ -763,6 +771,49 @@ class PublicationOutboxService:
                      if not _sequence_exempt(row.payload_json)
                      and self._is_newer_notice_event(row, delivery, scope, seq, watermark)]
             if newer:
+                # Analyst edits group, they do not stale each other:
+                # when this older edit is recovered after a newer edit
+                # of the same scope was already saved still unpublished
+                # (both deposits failed inside the grouping window and
+                # recovery enqueues newest first), merge this edit's
+                # content into that pending grouped notice before
+                # dropping this row — dropping it bare sent a message
+                # carrying the newer field only. A newer lifecycle
+                # notice keeps the established rule (the edit is stale
+                # beside it), and an attempted row whose send Telegram
+                # has not confirmed rejected is never rewritten.
+                if _is_edit_notice(payload) and all(
+                        _is_edit_notice(row.payload_json)
+                        and row.status in (PublicationDeliveryStatus.PENDING.value,
+                                           PublicationDeliveryStatus.RETRY.value)
+                        and ((row.attempts or 0) == 0
+                             or (row.payload_json or {}).get('retryable_confirmed'))
+                        for row in newer):
+                    target = max(newer, key=lambda row: (
+                        (row.payload_json or {}).get('notice_event_seq')
+                        if type((row.payload_json or {}).get('notice_event_seq')) is int
+                        else -1, row.id))
+                    merged = self._merge_edit_payloads(
+                        target.payload_json or {}, payload)
+                    # CAS like the older-row supersede below: if another
+                    # worker has just claimed the grouped row, this edit
+                    # stays pending and sends on its own rather than its
+                    # content being merged into a row already in flight.
+                    updated = session.query(PublicationDelivery).filter(
+                        PublicationDelivery.id == target.id,
+                        PublicationDelivery.status.in_(
+                            (PublicationDeliveryStatus.PENDING.value,
+                             PublicationDeliveryStatus.RETRY.value)),
+                    ).update({PublicationDelivery.payload_json: merged},
+                             synchronize_session=False)
+                    if not updated:
+                        return
+                    delivery.status = PublicationDeliveryStatus.FAILED.value
+                    delivery.last_error = SUPERSEDED
+                    delivery.payload_json = {**payload,
+                                             'superseded_by': target.id}
+                    session.flush()
+                    return
                 delivery.status = PublicationDeliveryStatus.FAILED.value
                 delivery.last_error = SUPERSEDED
                 delivery.payload_json = {**payload,
@@ -778,7 +829,12 @@ class PublicationOutboxService:
         if scope:
             query = query.filter(PublicationDelivery.operation == delivery.operation)
             if effective_trade_id is not None:
-                query = query.filter(PublicationDelivery.user_trade_id == effective_trade_id)
+                # Legacy scope-only rows (column still NULL) are judged
+                # by the scope family check in the loop below, exactly
+                # as in the newer-row query above.
+                query = query.filter(or_(
+                    PublicationDelivery.user_trade_id == effective_trade_id,
+                    PublicationDelivery.user_trade_id.is_(None)))
             elif str(scope).startswith(('analyst:', 'analyst-edit:')):
                 query = query.filter(PublicationDelivery.user_trade_id.is_(None))
                 if effective_rec_id is not None:

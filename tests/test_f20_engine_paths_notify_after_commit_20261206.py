@@ -152,13 +152,14 @@ async def test_tp_hit_final_both_notices_after_commit(registry, monkeypatch):
 
     with uow.session_scope() as s:
         assert s.get(UserTrade, trade_id).status == UserTradeStatus.CLOSED
-    # Exact pin (Waffar): the commit precedes the first send, and the sends are
-    # exactly the TP notice followed by the Final notice, in that order, no
-    # duplicates. A swapped order, a third notice or a send before the commit
-    # all fail this. (A trailing COMMIT is the scope's own exit commit.)
+    # Exact pin (outputs-C compound final target): the commit precedes the
+    # first send, and the compound TP2+final event sends exactly ONE
+    # notice, the final-target one; the TP2 notice is superseded
+    # unpublished. A second notice or a send before the commit fails
+    # this. (A trailing COMMIT is the scope's own exit commit.)
     sends = [e.split("|", 1)[1] for e in events if str(e).startswith("SEND|")]
-    assert sends == ["🎯 تحقق الهدف 2 TP2", "🏆 تحقق الهدف الأخير"], events
-    _assert_commit_before_any_send(events, min_sends=2)
+    assert sends == ["🏆 تحقق الهدف الأخير"], events
+    _assert_commit_before_any_send(events, min_sends=1)
 
 
 from sqlalchemy import inspect as sa_inspect  # noqa: E402

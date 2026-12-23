@@ -193,7 +193,7 @@ def expire_due_pending(session: Session, now: datetime, notifier=None) -> int:
 
 
 WATCH_EXPIRY_WARNING_DAYS = 3
-WATCH_EXPIRY_WARNING_EVENT = "WATCH_EXPIRY_WARNING_SENT"
+EXPIRY_WARNING_EVENT = "WATCH_EXPIRY_WARNING_SENT"
 
 
 def warn_watch_expiring(session, now, notifier=None) -> int:
@@ -224,7 +224,7 @@ def warn_watch_expiring(session, now, notifier=None) -> int:
     for trade, source in rows:
         valid_until = _utc(source.valid_until)
         already = session.query(UserTradeEvent.id).filter_by(
-            user_trade_id=trade.id, event_type=WATCH_EXPIRY_WARNING_EVENT).all()
+            user_trade_id=trade.id, event_type=EXPIRY_WARNING_EVENT).all()
         if any((session.get(UserTradeEvent, row[0]).event_data or {}).get('valid_until')
                == valid_until.isoformat() for row in already):
             continue
@@ -242,7 +242,7 @@ def warn_watch_expiring(session, now, notifier=None) -> int:
             recommendation_id=source.id, user_trade_id=trade.id,
             payload={'supersede_scope': f"trade:{trade.id}"})
         session.add(UserTradeEvent(
-            user_trade_id=trade.id, event_type=WATCH_EXPIRY_WARNING_EVENT,
+            user_trade_id=trade.id, event_type=EXPIRY_WARNING_EVENT,
             event_data={"valid_until": valid_until.isoformat()}))
         warned += 1
     if warned:

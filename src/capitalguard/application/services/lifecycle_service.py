@@ -331,8 +331,9 @@ class LifecycleService:
         if isinstance(event_key, str) and event_key.startswith('event:'):
             try:
                 return int(event_key.split(':', 1)[1])
-            except ValueError:
-                pass
+            except ValueError as exc:
+                _log_swallowed(logger, 'lifecycle_service:analyst_event_key_parse',
+                               exc, level=logging.DEBUG)
         try:
             with session.begin_nested():
                 session.flush()
