@@ -176,11 +176,18 @@ async def test_sent_write_succeeds_after_one_backoff(db_session, monkeypatch):
     notifier.post_to_channel = post
     rec, repo, svc, d = _setup(db_session, monkeypatch, notifier)
 
+    calls = {"post_arm": 0}
+
     @contextmanager
     def flaky():
-        if state["armed"] and not state["failed"]:
-            state["failed"] = True
-            raise RuntimeError("db blip")
+        if state["armed"]:
+            calls["post_arm"] += 1
+            # Outputs-C writes the accepted marker first (its failure is
+            # logged and recovery seals unconfirmed); fail the SENT write
+            # itself, the second post-acceptance session.
+            if calls["post_arm"] == 2 and not state["failed"]:
+                state["failed"] = True
+                raise RuntimeError("db blip")
         yield db_session
 
     monkeypatch.setattr(MOD, flaky)

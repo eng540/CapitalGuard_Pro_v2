@@ -151,6 +151,37 @@ async def test_review_exact_apply_timestamps_partial_size_outbox_and_restart(reg
 
 
 @pytest.mark.asyncio
+async def test_reconciliation_accepts_confirmed_replacement_card_in_same_channel(registry):
+    """After a card replacement, ordered Spot reconciliation binds to the
+    confirmed REPLACE standing in the same channel at its current
+    published message id, not only to the original CREATE."""
+    from capitalguard.infrastructure.db.models import PublishedMessage
+
+    env = _Env(registry, 'LONG', S.ACTIVE, '100', '90', TP2, True, market='Spot', created_active=True)
+    _eligible(env)  # original CREATE SENT at message 20
+    env.s.add(PublicationDelivery(recommendation_id=env.rec_id, telegram_channel_id=CHANNEL,
+                                  telegram_message_id=25, operation='REPLACE', status='SENT',
+                                  idempotency_key=f'seed-replace:{env.rec_id}',
+                                  payload_json={'replace_message_id': 20,
+                                                'original_neutralization': 'deleted'}))
+    env.s.query(PublishedMessage).filter_by(
+        recommendation_id=env.rec_id, telegram_channel_id=CHANNEL).one().telegram_message_id = 25
+    env.s.commit()
+    assert env.life.ordered_spot_published_destinations(env.s, env.rec_id) == [(CHANNEL, 25)]
+    svc = StaleRecommendationClosureService(env.life, MagicMock())
+    inputs = Archive([100, 104, 110, 89])
+    reviewed = await svc.ordered_spot(env.rec_id, end=END, provider=inputs)
+    assert reviewed['status'] == 'REVIEW_REQUIRED', reviewed
+    assert reviewed['destinations'] == [(CHANNEL, 25)]
+    applied = await svc.ordered_spot(env.rec_id, end=END, apply_key=reviewed['proof_key'], provider=inputs)
+    assert applied['status'] == 'RECONCILED', applied
+    notices = [r for r in env.s.query(PublicationDelivery).filter_by(recommendation_id=env.rec_id).all()
+               if r.operation in ('REPLY', 'CLOSE')]
+    assert notices and all(r.telegram_channel_id == CHANNEL
+                           and r.payload_json['ordered_spot_reply_to'] == 25 for r in notices)
+
+
+@pytest.mark.asyncio
 async def test_unproved_old_open_record_remains_held_with_no_writes(registry):
     env = _Env(registry, 'LONG', S.ACTIVE, '100', '90', TP2, True, market='Spot', created_active=True)
     _eligible(env, marked=False)
@@ -344,10 +375,14 @@ async def test_reconciliation_transport_requires_exact_reply_no_standalone_fallb
     from telegram.error import BadRequest
     from capitalguard.infrastructure.notify.telegram import TelegramNotifier
 
+    from capitalguard.domain.ports import TelegramReplyOriginalNotFound
     notifier = TelegramNotifier.__new__(TelegramNotifier)
     notifier.bot = MagicMock()
     notifier.bot.send_message = AsyncMock(side_effect=BadRequest('message to reply not found'))
-    assert await notifier.post_notification_reply(CHANNEL, 20, 'late · #1', require_reply=True) is False
+    # Outputs-C: a proven-gone anchor raises the typed outcome (absence
+    # evidence + terminal anchor block), never a standalone fallback.
+    with pytest.raises(TelegramReplyOriginalNotFound):
+        await notifier.post_notification_reply(CHANNEL, 20, 'late · #1', require_reply=True)
     notifier.bot.send_message.assert_awaited_once()
     kwargs = notifier.bot.send_message.await_args.kwargs
     assert kwargs['chat_id'] == CHANNEL

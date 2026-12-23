@@ -309,7 +309,8 @@ class TelegramNotifier:
             # Only an explicit Telegram rejection proves the anchor is unavailable.
             # Timeouts and other ambiguous transport outcomes remain unconfirmed.
             if require_reply and isinstance(e, BadRequest) and str(e).casefold() in {
-                "message to be replied not found", "reply message not found", "replied message not found",
+                "message to be replied not found", "message to reply not found",
+                "reply message not found", "replied message not found",
             }:
                 raise TelegramReplyOriginalNotFound() from None
             if require_reply and isinstance(e, RetryAfter):

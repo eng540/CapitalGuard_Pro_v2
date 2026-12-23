@@ -389,6 +389,14 @@ def test_send_failure_after_claim_releases_row_for_retry_and_next_worker_sends_o
     first = asyncio.run(svc._deliver_one(delivery_id, entity))
     assert first["bucket"] == "retry"
     assert _row(pg, delivery_id).status == PublicationDeliveryStatus.RETRY.value
+    # Literal backoff: an immediate second call is not due yet (zero
+    # contacts); once the schedule elapses the next worker sends once.
+    immediate = asyncio.run(svc._deliver_one(delivery_id, entity))
+    assert immediate["bucket"] == "skipped" and len(notifier.calls) == 1
+    with pg.engine.begin() as conn:
+        conn.execute(text("UPDATE publication_deliveries "
+                          "SET next_attempt_at=now()-interval '1 minute' WHERE id=:i"),
+                     {"i": delivery_id})
     second = asyncio.run(svc._deliver_one(delivery_id, entity))
     third = asyncio.run(svc._deliver_one(delivery_id, entity))
     assert second["bucket"] == "success" and third["bucket"] == "skipped"
@@ -446,13 +454,16 @@ def test_background_sweep_never_selects_failed_row(pg):
     assert _row(pg, delivery_id).status == "FAILED"
 
 
-def test_direct_call_ignores_future_next_attempt_at_documented_current_behavior(pg):
-    """Documents (does not endorse) current behavior: due-ness is enforced by the sweep
-    selection only; a direct call claims a RETRY row whose backoff has not elapsed."""
+def test_direct_call_honors_future_next_attempt_at_like_the_sweep(pg):
+    """Outputs-C literal schedule: due-ness is enforced in the claim itself,
+    so a direct call makes zero Telegram contacts before next_attempt_at,
+    exactly like the background sweep."""
     rec_id, delivery_id = _seed(pg)
     _set(pg, delivery_id, "RETRY", next_attempt="now()+interval '1 hour'")
     result, notifier = _deliver(pg, rec_id, delivery_id)
-    assert result["bucket"] == "success" and len(notifier.calls) == 1
+    assert result["bucket"] == "skipped" and result["item"]["reason"] == "Not due yet"
+    assert notifier.calls == []
+    assert _row(pg, delivery_id).status == "RETRY"
     # ... while the background sweep honors the backoff:
     rec2, d2 = _seed_second(pg)
     _set(pg, d2, "RETRY", next_attempt="now()+interval '1 hour'")
@@ -577,8 +588,7 @@ async def test_pg_idle_commit_wakes_ordered_lifecycle_worker_and_restart_does_no
     async def reply(channel, anchor, label, *, require_reply):
         assert (channel, anchor, require_reply) == (CHANNEL, 20, True)
         calls.append(label)
-        if len(calls) == 3:
-            delivered.set()
+        delivered.set()
         return 40 + len(calls)
 
     notifier.post_notification_reply = reply
@@ -609,7 +619,9 @@ async def test_pg_idle_commit_wakes_ordered_lifecycle_worker_and_restart_does_no
     finally:
         await asyncio.wait_for(service.stop(), 2)
 
-    assert [c.split(' · ')[0] for c in calls] == ['TP', 'PARTIAL', 'CLOSE']
+    # Outputs-C: unpublished live events supersede to the newest one, so
+    # the committed TP/PARTIAL/CLOSE sequence publishes CLOSE alone.
+    assert [c.split(' · ')[0] for c in calls] == ['CLOSE']
     with pg.scope() as s:
         from capitalguard.infrastructure.db.models import RecommendationChannelRef
         stored = (s.query(RecommendationChannelRef.channel_sequence)
@@ -618,9 +630,12 @@ async def test_pg_idle_commit_wakes_ordered_lifecycle_worker_and_restart_does_no
     assert all(c.endswith(f' · #{stored}') for c in calls)  # suffix = stored channel number
     restarted = PublicationOutboxService(StubRepo(), notifier)
     assert await restarted.process_due_once(isolate_reads=True) == 0
-    assert [c.split(' · ')[0] for c in calls] == ['TP', 'PARTIAL', 'CLOSE']
+    assert [c.split(' · ')[0] for c in calls] == ['CLOSE']
     with pg.scope() as s:
-        for index, delivery_id in enumerate(ids, 41):
+        for delivery_id in ids[:2]:
             row = s.get(PublicationDelivery, delivery_id)
-            assert (row.status, row.attempts, row.payload_json['telegram_reply_message_id']) == ('SENT', 1, index)
-            assert row.sent_at is not None
+            assert (row.status, row.last_error, row.attempts) == (
+                'FAILED', 'SUPERSEDED_BY_NEWER_EVENT', 0)
+        row = s.get(PublicationDelivery, ids[2])
+        assert (row.status, row.attempts, row.payload_json['telegram_reply_message_id']) == ('SENT', 1, 41)
+        assert row.sent_at is not None

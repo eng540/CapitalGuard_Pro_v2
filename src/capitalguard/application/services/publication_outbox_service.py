@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Dict, Iterable, List, Optional
 
-from sqlalchemy import event, func
+from sqlalchemy import event, func, or_
 from sqlalchemy.orm import Session
 
 from capitalguard.infrastructure.db.models import (
@@ -17,6 +17,9 @@ from capitalguard.infrastructure.db.models import (
     Recommendation,
     RecommendationChannelRef,
     RecommendationEvent,
+    User,
+    UserTrade,
+    UserTradeEvent,
 )
 from capitalguard.application.display_presentation import display_ref_or_unavailable
 from capitalguard.application.services.identity_service import IdentityService
@@ -165,7 +168,9 @@ def _retry_after_seconds(exc):
                   getattr(getattr(exc, 'parameters', None), 'retry_after', None)):
         try:
             seconds = float(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as exc:
+            _log_swallowed(logger, 'publication_outbox:retry_after_parse', exc,
+                           level=logging.DEBUG)
             continue
         if seconds >= 0:
             return seconds
@@ -628,9 +633,18 @@ class PublicationOutboxService:
                     continue
             if _is_edit_notice(payload) and _is_edit_notice(older_payload):
                 delivery.payload_json = self._merge_edit_payloads(delivery.payload_json or {}, older_payload)
-            older.status = PublicationDeliveryStatus.FAILED.value
-            older.last_error = SUPERSEDED
-            older.payload_json = {**older_payload, 'superseded_by': delivery.id}
+            # CAS, never an ORM overwrite from a stale read: a row another
+            # worker has just claimed (PROCESSING) or settled must not be
+            # dropped by this supersede.
+            session.query(PublicationDelivery).filter(
+                PublicationDelivery.id == older.id,
+                PublicationDelivery.status.in_((PublicationDeliveryStatus.PENDING.value,
+                                                PublicationDeliveryStatus.RETRY.value)),
+            ).update({PublicationDelivery.status: PublicationDeliveryStatus.FAILED.value,
+                      PublicationDelivery.last_error: SUPERSEDED,
+                      PublicationDelivery.payload_json: {**older_payload,
+                                                         'superseded_by': delivery.id}},
+                     synchronize_session=False)
 
     def enqueue_private_notice(self, session, *, recipient_chat_id, text, event_key,
                                recommendation_id=None, user_trade_id=None,
@@ -979,6 +993,21 @@ class PublicationOutboxService:
         delivery.status = PublicationDeliveryStatus.FAILED.value
         delivery.last_error = reason
 
+    @staticmethod
+    def _fail_before_send_cas(session, delivery_id: int, reason: str) -> bool:
+        """Terminal pre-send suppression as a compare-and-set: a stale read
+        must never overwrite a row another worker has just claimed
+        (PROCESSING) or already settled (SENT). Returns True when this
+        call recorded the failure."""
+        return bool(session.query(PublicationDelivery).filter(
+            PublicationDelivery.id == delivery_id,
+            PublicationDelivery.status.in_((PublicationDeliveryStatus.PENDING.value,
+                                            PublicationDeliveryStatus.RETRY.value,
+                                            PublicationDeliveryStatus.FAILED.value)),
+        ).update({PublicationDelivery.status: PublicationDeliveryStatus.FAILED.value,
+                  PublicationDelivery.last_error: reason},
+                 synchronize_session=False))
+
     async def _deliver_one(
         self,
         delivery_id: int,
@@ -999,7 +1028,13 @@ class PublicationOutboxService:
             key = None
         if key is None:
             return await self._deliver_one_locked(delivery_id, recommendation_entity, allow_failed_retry)
-        lock = self._channel_locks.setdefault(key, asyncio.Lock())
+        # An asyncio.Lock is bound to the loop that first contends it; a
+        # lock shared across worker threads/loops can strand waiters on a
+        # foreign loop forever. Scope the in-process sequence lock to
+        # this loop: cross-thread exclusion is the DB claim CAS and the
+        # earlier-PROCESSING check, which already refuse a second send.
+        lock_key = (key, id(asyncio.get_running_loop()))
+        lock = self._channel_locks.setdefault(lock_key, asyncio.Lock())
         async with lock:
             return await self._deliver_one_locked(delivery_id, recommendation_entity, allow_failed_retry)
 
@@ -1092,12 +1127,13 @@ class PublicationOutboxService:
                                 return {'bucket': 'skipped', 'item': {'delivery_id': delivery_id,
                                         'reason': 'Earlier PLAN notice still pending'}}
                 if plan_text is None:
-                    self._fail_before_send(delivery, 'STRUCTURED_PLAN_NEEDS_A_PLAN_AWARE_CARD')
+                    self._fail_before_send_cas(session, delivery_id,
+                                               'STRUCTURED_PLAN_NEEDS_A_PLAN_AWARE_CARD')
                     session.commit()
                     return {"bucket": "skipped", "item": {"channel_id": delivery.telegram_channel_id,
                             "reason": "Structured entry needs a plan-aware card or a bound event"}}
             if cohort is not None and is_native_spot_paper_revision(cohort[0]):
-                self._fail_before_send(delivery, 'NATIVE_SPOT_PAPER_ONLY')
+                self._fail_before_send_cas(session, delivery_id, 'NATIVE_SPOT_PAPER_ONLY')
                 session.commit()
                 return {"bucket": "skipped", "item": {"channel_id": delivery.telegram_channel_id,
                         "reason": "Native Spot paper recommendations cannot be published"}}
@@ -1119,12 +1155,21 @@ class PublicationOutboxService:
                             PublicationDelivery.id != delivery.id,
                             PublicationDelivery.last_error == "SHADOW_NOT_ACTIVATED",
                         ).first() is not None
-                        self._fail_before_send(delivery, "SHADOW_NOT_ACTIVATED")
-                        OUTBOX_DELIVERIES_TOTAL.labels(operation=delivery.operation, status="FAILED").inc()
-                        if not already_told:
-                            notify_shadow = (delivery.recommendation_id, delivery.telegram_channel_id, delivery.operation)
+                        if self._fail_before_send_cas(session, delivery_id, "SHADOW_NOT_ACTIVATED"):
+                            OUTBOX_DELIVERIES_TOTAL.labels(operation=delivery.operation, status="FAILED").inc()
+                            if not already_told:
+                                notify_shadow = (delivery.recommendation_id, delivery.telegram_channel_id, delivery.operation)
                     else:
-                        delivery.next_attempt_at = datetime.now(timezone.utc) + timedelta(seconds=10)
+                        # CAS deferral: never move the schedule of a row
+                        # another worker has just claimed.
+                        session.query(PublicationDelivery).filter(
+                            PublicationDelivery.id == delivery_id,
+                            PublicationDelivery.status.in_(
+                                (PublicationDeliveryStatus.PENDING.value,
+                                 PublicationDeliveryStatus.RETRY.value)),
+                        ).update({PublicationDelivery.next_attempt_at:
+                                  datetime.now(timezone.utc) + timedelta(seconds=10)},
+                                 synchronize_session=False)
                     session.commit()
                     if notify_shadow:
                         await self._notify_analyst_card_build_failed(
@@ -1194,25 +1239,55 @@ class PublicationOutboxService:
                                 "item": {"channel_id": delivery.telegram_channel_id,
                                          "reason": "Earlier live notice in flight"}}
                     if (earlier.attempts or 0) == 0 or earlier_payload.get('retryable_confirmed'):
-                        earlier.status = PublicationDeliveryStatus.FAILED.value
-                        earlier.last_error = SUPERSEDED
-                        earlier.payload_json = {**earlier_payload, 'superseded_by': delivery_id}
-                        changed = True
+                        # CAS against the live row, not the stale read: if
+                        # another worker claimed this earlier notice after
+                        # our SELECT, it is in flight and must not be
+                        # dropped; this newer event waits for it instead.
+                        dropped = session.query(PublicationDelivery).filter(
+                            PublicationDelivery.id == earlier.id,
+                            PublicationDelivery.status.in_(
+                                (PublicationDeliveryStatus.PENDING.value,
+                                 PublicationDeliveryStatus.RETRY.value)),
+                        ).update({PublicationDelivery.status: PublicationDeliveryStatus.FAILED.value,
+                                  PublicationDelivery.last_error: SUPERSEDED,
+                                  PublicationDelivery.payload_json:
+                                      {**earlier_payload, 'superseded_by': delivery_id}},
+                                 synchronize_session=False)
+                        if dropped:
+                            changed = True
+                            continue
+                        session.expire(earlier)
+                        if earlier.status == PublicationDeliveryStatus.PROCESSING.value:
+                            if changed:
+                                session.commit()
+                            return {"bucket": "skipped",
+                                    "item": {"channel_id": delivery.telegram_channel_id,
+                                             "reason": "Earlier live notice in flight"}}
+                        # SENT/FAILED meanwhile: already resolved, proceed.
                 if changed:
                     session.commit()
                     session.expire_all()
                     delivery = session.query(PublicationDelivery).filter_by(id=delivery_id).one()
             # Atomic compare-and-set claim: only one worker can move the row from
             # PENDING/RETRY to PROCESSING. A loser (rowcount != 1) must not send.
+            # The due instant is part of the claim itself, not only the early
+            # read: a worker that read the row as due must not claim it after
+            # another worker deferred it (Retry-After/backoff/grouping) in a
+            # committed transaction. FAILED stays exempt only for the explicit
+            # re-publish path, matching the early-read contract above.
             claimable = [
                 PublicationDeliveryStatus.PENDING.value,
                 PublicationDeliveryStatus.RETRY.value,
             ]
             if allow_failed_retry and not single_send:
                 claimable.append(PublicationDeliveryStatus.FAILED.value)
+            claim_now = datetime.now(timezone.utc)
             claim = session.query(PublicationDelivery).filter(
                 PublicationDelivery.id == delivery_id,
                 PublicationDelivery.status.in_(claimable),
+                or_(PublicationDelivery.status == PublicationDeliveryStatus.FAILED.value,
+                    PublicationDelivery.next_attempt_at.is_(None),
+                    PublicationDelivery.next_attempt_at <= claim_now),
             )
             probe = self._pickup_trace
             measuring = probe is not None and probe.row_id == delivery_id
@@ -1240,8 +1315,17 @@ class PublicationOutboxService:
                     PublicationDeliveryStatus.PROCESSING.value: "Already claimed (PROCESSING)",
                     PublicationDeliveryStatus.FAILED.value: "Terminal FAILED, not retried",
                 }.get(current_status, f"Not claimable (status={current_status})")
+                item = {"channel_id": delivery.telegram_channel_id, "reason": reason}
+                due_at = _utc(current.next_attempt_at) if current is not None else None
+                if (current_status in (PublicationDeliveryStatus.PENDING.value,
+                                       PublicationDeliveryStatus.RETRY.value)
+                        and due_at is not None and due_at > datetime.now(timezone.utc)):
+                    # Deferred by another worker after our early read; the
+                    # claim refused it and the schedule stands.
+                    item = {"channel_id": delivery.telegram_channel_id,
+                            "reason": "Not due yet", "next_attempt_at": due_at.isoformat()}
                 OUTBOX_DELIVERIES_TOTAL.labels(operation=delivery.operation, status="SKIPPED").inc()
-                return {"bucket": "skipped", "item": {"channel_id": delivery.telegram_channel_id, "reason": reason}}
+                return {"bucket": "skipped", "item": item}
             session.expire_all()
             delivery = session.query(PublicationDelivery).filter_by(id=delivery_id).one()
             recommendation_id = delivery.recommendation_id
@@ -1400,8 +1484,9 @@ class PublicationOutboxService:
                 try:
                     if 'strict' in inspect.signature(fn).parameters:
                         strict_options = {'strict': True}
-                except (TypeError, ValueError):
-                    pass
+                except (TypeError, ValueError) as exc:
+                    _log_swallowed(logger, 'publication_outbox:notifier_signature', exc,
+                                   level=logging.DEBUG)
                 if inspect.iscoroutinefunction(fn):
                     sent = await fn(channel_id, text, **strict_options)
                 else:
@@ -1857,6 +1942,65 @@ class PublicationOutboxService:
             session.commit()
         return recovered
 
+    def recover_private_notice_intents(self, session, *, limit=50) -> int:
+        """Enqueue durable private-notice intents whose original staging
+        insert failed inside the event transaction (the intent committed
+        atomically with the event in UserTradeEvent.event_data). Each
+        intent is isolated by savepoint: a still-failing intent stays
+        pending for the next sweep and never poisons the others or the
+        maintenance transaction. Enqueue uses the intent's own event key,
+        so a fallback that already created the row is deduplicated, and
+        the intent is marked enqueued in this same transaction."""
+        try:
+            rows = session.query(UserTradeEvent).filter(
+                UserTradeEvent.event_type == 'PRIVATE_NOTICE_INTENT',
+                UserTradeEvent.event_data['private_notice_intent']['state'].as_string()
+                == 'pending',
+            ).order_by(UserTradeEvent.id).limit(limit).all()
+        except Exception as exc:
+            logger.warning("PublicationOutbox notice-intent scan failed error=%s",
+                           _safe_error_code(exc))
+            session.rollback()
+            return 0
+        recovered = 0
+        for row in rows:
+            intent = (row.event_data or {}).get('private_notice_intent') or {}
+            try:
+                with session.begin_nested():
+                    chat_id = intent.get('recipient_chat_id')
+                    if type(chat_id) is not int or chat_id <= 0:
+                        chat_id = (session.query(User.telegram_user_id)
+                                   .join(UserTrade, UserTrade.user_id == User.id)
+                                   .filter(UserTrade.id == row.user_trade_id)
+                                   .scalar())
+                    if type(chat_id) is not int or chat_id <= 0:
+                        raise RuntimeError('notice intent has no recipient yet')
+                    title = str(intent.get('title') or '')
+                    detail = str(intent.get('detail') or '')
+                    if not title and not detail:
+                        raise RuntimeError('notice intent has no substance')
+                    delivery = self.enqueue_private_notice(
+                        session, recipient_chat_id=chat_id,
+                        text=f"{title}\n{detail}" if detail else title,
+                        event_key=str(intent.get('event_key')
+                                      or f"follower-event:{row.id}"),
+                        recommendation_id=intent.get('recommendation_id'),
+                        user_trade_id=intent.get('user_trade_id') or row.user_trade_id,
+                        payload={'supersede_scope':
+                                 f"trade:{intent.get('user_trade_id') or row.user_trade_id}",
+                                 'recovered_notice_intent': True})
+                    row.event_data = {**(row.event_data or {}),
+                                      'private_notice_intent': {
+                                          **intent, 'state': 'enqueued',
+                                          'delivery_id': delivery.id}}
+                    session.flush()
+                recovered += 1
+            except Exception as exc:
+                logger.warning(
+                    "PublicationOutbox notice-intent recovery deferred event_id=%s error=%s",
+                    row.id, _safe_error_code(exc))
+        return recovered
+
     def _maintenance(self):
         """Resume-from-recorded-state sweep, run with every collection:
         stuck publish (>2min) tries deleting the previous live event;
@@ -1870,6 +2014,10 @@ class PublicationOutboxService:
         delete_ids = []
         replace_ids = []
         with session_scope() as session:
+            # A private notice whose staging insert failed left a durable
+            # intent with its event; enqueue it before collecting due work
+            # so this same pass can deliver it.
+            self.recover_private_notice_intents(session)
             stuck = session.query(PublicationDelivery).filter(
                 PublicationDelivery.operation.in_(_CHANNEL_NOTICE_OPERATIONS),
                 PublicationDelivery.status.in_((PublicationDeliveryStatus.PENDING.value,
@@ -1894,7 +2042,9 @@ class PublicationOutboxService:
                     continue
                 try:
                     first_at = datetime.fromisoformat(first_failed)
-                except ValueError:
+                except ValueError as exc:
+                    _log_swallowed(logger, 'publication_outbox:edit_first_failed_parse', exc,
+                                   level=logging.WARNING)
                     continue
                 if first_at.tzinfo is None:
                     first_at = first_at.replace(tzinfo=timezone.utc)

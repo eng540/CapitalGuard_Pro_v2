@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import asyncio
+from contextlib import nullcontext as _nullcontext
 import inspect
 import json
 from types import SimpleNamespace
@@ -453,40 +454,50 @@ class LifecycleService:
                 payload["notice_kind"] = notice_kind
             if edits:
                 payload["edits"] = edits
-            self.outbox_service.enqueue_operation(
-                db_session,
-                rec_id,
-                sorted(channels),
-                operation,
-                event_key,
-                payload=payload,
-                **({'measure_pickup': True} if measure_pickup else {}),
-            )
-            # The analyst hears their recommendation's whole cycle privately
-            # through the same durable box (one notice per event/destination;
-            # a compound event supersedes its unpublished predecessors, and
-            # analyst edits group in the same 60-second window).
+            # Notice staging is isolated by savepoint: an enqueue failure
+            # must never roll back the financial event staged in this
+            # transaction (the card update after commit still reflects it).
             try:
-                analyst_chat = (db_session.query(User.telegram_user_id)
-                                .join(Recommendation, Recommendation.analyst_id == User.id)
-                                .filter(Recommendation.id == rec_id).scalar())
+                nested = (db_session.begin_nested()
+                          if hasattr(db_session, 'begin_nested') else None)
+                with nested if nested is not None else _nullcontext():
+                    self.outbox_service.enqueue_operation(
+                        db_session,
+                        rec_id,
+                        sorted(channels),
+                        operation,
+                        event_key,
+                        payload=payload,
+                        **({'measure_pickup': True} if measure_pickup else {}),
+                    )
+                    # The analyst hears their recommendation's whole cycle privately
+                    # through the same durable box (one notice per event/destination;
+                    # a compound event supersedes its unpublished predecessors, and
+                    # analyst edits group in the same 60-second window).
+                    try:
+                        analyst_chat = (db_session.query(User.telegram_user_id)
+                                        .join(Recommendation, Recommendation.analyst_id == User.id)
+                                        .filter(Recommendation.id == rec_id).scalar())
+                    except Exception as exc:
+                        _log_swallowed(logger, "lifecycle_service:analyst_notice_lookup", exc, level=logging.WARNING)
+                        analyst_chat = None
+                    if type(analyst_chat) is int and analyst_chat > 0:
+                        body = text.split(' ', 1)[1] if ' ' in text else text
+                        analyst_payload = {
+                            "text": f"📩 توصيتك {body}",
+                            "supersede_scope": (f"analyst-edit:{rec_id}" if notice_kind == 'analyst_edit'
+                                                else f"analyst:{rec_id}"),
+                        }
+                        if notice_kind:
+                            analyst_payload["notice_kind"] = notice_kind
+                        if edits:
+                            analyst_payload["edits"] = edits
+                        self.outbox_service.enqueue_operation(
+                            db_session, rec_id, [analyst_chat], 'FOLLOWER_NOTICE',
+                            f"analyst:{event_key}", payload=analyst_payload)
             except Exception as exc:
-                _log_swallowed(logger, "lifecycle_service:analyst_notice_lookup", exc, level=logging.WARNING)
-                analyst_chat = None
-            if type(analyst_chat) is int and analyst_chat > 0:
-                body = text.split(' ', 1)[1] if ' ' in text else text
-                analyst_payload = {
-                    "text": f"📩 توصيتك {body}",
-                    "supersede_scope": (f"analyst-edit:{rec_id}" if notice_kind == 'analyst_edit'
-                                        else f"analyst:{rec_id}"),
-                }
-                if notice_kind:
-                    analyst_payload["notice_kind"] = notice_kind
-                if edits:
-                    analyst_payload["edits"] = edits
-                self.outbox_service.enqueue_operation(
-                    db_session, rec_id, [analyst_chat], 'FOLLOWER_NOTICE',
-                    f"analyst:{event_key}", payload=analyst_payload)
+                logger.error("Channel notice staging failed, event kept: "
+                             "recommendation_id=%s error_type=%s", rec_id, type(exc).__name__)
             if not defer_commit:
                 db_session.commit()
             return
@@ -614,13 +625,58 @@ class LifecycleService:
             return True
         return False
 
+    def _store_notice_intent(self, session, trade, title, detail, mode,
+                             event_key, follower_event) -> bool:
+        """Persist the send intent inside the event transaction when the
+        notice row itself could not be inserted. The intent is a
+        dedicated PRIVATE_NOTICE_INTENT event row in the same
+        transaction, so it commits or rolls back atomically with the
+        financial event: a crash after commit cannot lose it, and the
+        outbox sweep enqueues it under its own event key
+        (recover_private_notice_intents). No new delivery insert is
+        attempted here, so the failure that blocked staging cannot block
+        the intent."""
+        key = event_key or (
+            f"follower-event:{follower_event.id}" if getattr(follower_event, 'id', None)
+            else f"trade-event:{trade.id}:"
+                 f"{hashlib.sha256((title + detail).encode('utf-8')).hexdigest()[:24]}")
+        chat_id = None
+        try:
+            with session.begin_nested():
+                user = UserRepository(session).find_by_id(trade.user_id)
+                candidate = getattr(user, 'telegram_user_id', None)
+                if type(candidate) is int and candidate > 0:
+                    chat_id = candidate
+        except Exception as exc:
+            logger.error("Notice intent recipient lookup failed: error_type=%s",
+                         type(exc).__name__)
+        intent = {'state': 'pending', 'title': title, 'detail': detail,
+                  'mode': mode, 'event_key': key, 'recipient_chat_id': chat_id,
+                  'recommendation_id': trade.source_recommendation_id,
+                  'user_trade_id': trade.id,
+                  'follower_event_id': getattr(follower_event, 'id', None)}
+        try:
+            with session.begin_nested():
+                session.add(UserTradeEvent(
+                    user_trade_id=trade.id,
+                    event_type='PRIVATE_NOTICE_INTENT',
+                    event_data={'private_notice_intent': intent}))
+                session.flush()
+            return True
+        except Exception as exc:
+            logger.error("Notice intent storage failed: error_type=%s",
+                         type(exc).__name__)
+            return False
+
     def _stage_durable_notices(self, session):
         """Insert every queued private notice into the current transaction
-        before its commit. A notice that cannot be staged durably (no
-        outbox/recipient, or a staging failure isolated by savepoint)
-        stays queued for the post-commit direct fallback; it never rolls
-        back the financial event, and a rolled-back event leaves no
-        orphan notice row because both share the transaction."""
+        before its commit. A notice whose insert fails (staging failure
+        isolated by savepoint) leaves a durable send intent in the same
+        transaction instead of only an in-memory fallback; a notice with
+        no outbox/recipient route at all keeps the post-commit direct
+        fallback. It never rolls back the financial event, and a
+        rolled-back event leaves no orphan notice or intent because both
+        share the transaction."""
         info = getattr(session, "info", None)
         if not isinstance(info, dict) or not info.get(FOLLOWER_NOTICES_KEY):
             return
@@ -636,11 +692,13 @@ class LifecycleService:
                 # flushing it here keeps both in the one transaction.
                 try:
                     session.flush()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _log_swallowed(logger, "lifecycle_service:follower_event_flush",
+                                   exc, level=logging.WARNING)
                 if getattr(follower_event, 'id', None):
                     event_key = f"follower-event:{follower_event.id}"
             staged = False
+            staging_failed = False
             try:
                 with session.begin_nested():
                     staged = self._enqueue_trade_notice(
@@ -665,13 +723,21 @@ class LifecycleService:
                                 payload={'supersede_scope': f"trade:{trade.id}"})
                             staged = True
                 except Exception as exc:
+                    staging_failed = True
                     logger.error("Plain trade notice staging failed: error_type=%s",
                                  type(exc).__name__)
             except Exception as exc:
-                logger.error("Trade notice staging failed, post-commit fallback kept: error_type=%s",
+                staging_failed = True
+                logger.error("Trade notice staging failed, durable intent kept: error_type=%s",
                              type(exc).__name__)
             if not staged:
-                remaining.append(notice)
+                # Insert failure: durable intent in this transaction; the
+                # in-memory entry remains only as a prompt to attempt
+                # recovery right after commit, never as the sole record.
+                intent_stored = staging_failed and self._store_notice_intent(
+                    session, trade, title, detail, mode, event_key, follower_event)
+                remaining.append((*notice[:4], follower_event, event_key,
+                                  intent_stored) if len(notice) <= 6 else notice)
         if remaining:
             info[FOLLOWER_NOTICES_KEY] = remaining
 
@@ -930,7 +996,25 @@ class LifecycleService:
             trade, title, detail, mode = notice[:4]
             follower_event = notice[4] if len(notice) > 4 else None
             event_key = notice[5] if len(notice) > 5 else None
+            intent_stored = notice[6] if len(notice) > 6 else False
             event_id = getattr(follower_event, 'id', None)
+            if intent_stored:
+                # The durable intent is the record: enqueue it now if the
+                # outbox can, otherwise leave it pending for the sweep.
+                # Never direct-send beside it, or recovery would duplicate.
+                if self.outbox_service is not None:
+                    try:
+                        self.outbox_service.recover_private_notice_intents(session)
+                        session.commit()
+                    except Exception as exc:
+                        logger.error("Notice intent immediate recovery failed: error_type=%s",
+                                     type(exc).__name__)
+                        try:
+                            session.rollback()
+                        except Exception as rollback_exc:
+                            logger.error("Session rollback after intent recovery failure also failed: error_type=%s",
+                                         type(rollback_exc).__name__)
+                continue
             await self._notify_trade_event(
                 session, trade, title, detail, mode=mode,
                 event_key=event_key or (f"follower-event:{event_id}" if event_id else None))
@@ -1370,16 +1454,22 @@ class LifecycleService:
         from sqlalchemy import and_
         from capitalguard.infrastructure.db.models import PublicationDelivery, PublishedMessage
 
+        # The standing card may be the original CREATE or a confirmed
+        # REPLACE: either is accepted only in its own channel and only
+        # when its recorded message id is still the destination's current
+        # published message (the join pins all three), so a superseded
+        # original or a replacement in another channel never qualifies.
         rows = session.query(PublishedMessage.telegram_channel_id, PublishedMessage.telegram_message_id).join(PublicationDelivery, and_(
             PublicationDelivery.recommendation_id == PublishedMessage.recommendation_id,
             PublicationDelivery.telegram_channel_id == PublishedMessage.telegram_channel_id,
             PublicationDelivery.telegram_message_id == PublishedMessage.telegram_message_id,
         )).filter(PublishedMessage.recommendation_id == recommendation_id, PublishedMessage.telegram_channel_id < 0,
-                  PublishedMessage.telegram_message_id > 0, PublicationDelivery.operation == 'CREATE',
+                  PublishedMessage.telegram_message_id > 0,
+                  PublicationDelivery.operation.in_(('CREATE', 'REPLACE')),
                   PublicationDelivery.status == 'SENT').distinct().order_by(PublishedMessage.telegram_channel_id,
                                                                           PublishedMessage.telegram_message_id).all()
         if len({channel for channel, _ in rows}) != len(rows):
-            return []  # never choose among multiple original messages in one destination
+            return []  # never choose among multiple standing messages in one destination
         return [tuple(r) for r in rows]
 
     def stage_ordered_spot_reconciliation(self, session, rec_id, candidate, replay, *, reviewed_destinations):
