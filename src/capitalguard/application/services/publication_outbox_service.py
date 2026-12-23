@@ -463,6 +463,14 @@ class PublicationOutboxService:
                         if delivery.idempotency_key.startswith(prefix):
                             plan_text = self._plan_notice_text(session, delivery.recommendation_id, cohort[0],
                                 delivery.payload_json, 'plan-event:' + delivery.idempotency_key[len(prefix):])
+                        else:
+                            expired_prefix = self._key(delivery.recommendation_id,
+                                                       delivery.telegram_channel_id,
+                                                       _LIVE_NOTICE_KEY, 'expired:')
+                            if delivery.idempotency_key == expired_prefix + str(delivery.recommendation_id):
+                                plan_text = self._plan_notice_text(
+                                    session, delivery.recommendation_id, cohort[0],
+                                    delivery.payload_json, f'expired:{delivery.recommendation_id}')
                         if plan_text:
                             earlier = session.query(PublicationDelivery.id).filter(
                                 PublicationDelivery.recommendation_id == delivery.recommendation_id,

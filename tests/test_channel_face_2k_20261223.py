@@ -7,6 +7,7 @@ are UTC (owner decision 2026-12-23): model Aden times render minus 3h.
 The channel line is an HTML link in production; tests normalize it to the
 model's markdown form. Buttons are the keyboard, tested separately.
 """
+import pytest
 from datetime import datetime, timezone
 from decimal import Decimal
 from types import SimpleNamespace as NS
@@ -728,3 +729,45 @@ def test_plan_expiry_reply_and_update_enqueue_in_same_transaction(db_session):
     ops = {d.operation for d in db_session.query(PublicationDelivery)
            .filter_by(recommendation_id=row.id).all()}
     assert ops == {"REPLY", "UPDATE"}
+
+
+@pytest.mark.asyncio
+async def test_plan_expiry_worker_sends_reply_and_card_update(db_session, monkeypatch):
+    from contextlib import contextmanager
+    from unittest.mock import AsyncMock, MagicMock
+    from capitalguard.domain.entry_plan import EntryPlan
+    from capitalguard.application.services.publication_outbox_service import PublicationOutboxService
+    from capitalguard.infrastructure.db.models import PublishedMessage, RecommendationEvent
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
+    row = _db_rec(db_session)
+    row.market, row.side = "Spot", "LONG"
+    row.native_order_kind = "PLAN"
+    row.native_acceptance_revision = "telegram-plan:expiry-worker"
+    row.entry_plan_terms = EntryPlan.from_terms([{"price": 46307}]).as_terms()
+    row.status = row.status.CLOSED
+    db_session.add(PublishedMessage(recommendation_id=row.id, telegram_channel_id=-100111,
+                                    telegram_message_id=45))
+    from capitalguard.infrastructure.db.models import PublicationDelivery
+    db_session.add(PublicationDelivery(
+        recommendation_id=row.id, telegram_channel_id=-100111, telegram_message_id=45,
+        operation="CREATE", status="SENT", idempotency_key=f"create:{row.id}", payload_json={}))
+    db_session.add(RecommendationEvent(recommendation_id=row.id, event_type="EXPIRED",
+                                       event_data={"valid_until": "2026-12-23T00:00:00+00:00"}))
+    db_session.flush()
+    repo = RecommendationRepository()
+    notifier = MagicMock(); notifier.bot_username = "FixtureBot"
+    notifier.post_notification_reply = AsyncMock(return_value=46)
+    notifier.edit_recommendation_card_by_ids = AsyncMock(return_value=True)
+    notifier.observed_trade_card_quote = MagicMock(return_value=None)
+    outbox = PublicationOutboxService(repo, notifier)
+    reply, = outbox.enqueue_operation(db_session, row.id, [-100111], "REPLY", f"expired:{row.id}",
+                                      payload={"text": "x"})
+    update, = outbox.enqueue_operation(db_session, row.id, [-100111], "UPDATE", f"expired-card:{row.id}")
+    db_session.commit()
+    @contextmanager
+    def scope():
+        yield db_session
+    monkeypatch.setattr(
+        'capitalguard.application.services.publication_outbox_service.session_scope', scope)
+    assert (await outbox._deliver_one(reply.id, repo._to_entity(row)))['bucket'] == 'success'
+    assert (await outbox._deliver_one(update.id, repo._to_entity(row)))['bucket'] == 'success'
