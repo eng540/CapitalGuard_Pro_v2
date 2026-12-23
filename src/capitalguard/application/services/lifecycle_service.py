@@ -289,14 +289,47 @@ class LifecycleService:
             PublicationDelivery.operation == 'FOLLOWER_NOTICE')
         if type(chat_id) is int and chat_id > 0:
             query = query.filter(PublicationDelivery.telegram_channel_id == chat_id)
-        if recommendation_id is not None:
-            query = query.filter(
-                PublicationDelivery.recommendation_id == recommendation_id)
         if user_trade_id is not None:
-            query = query.filter(PublicationDelivery.user_trade_id == user_trade_id)
+            audience = PublicationDelivery.user_trade_id == user_trade_id
+            if recommendation_id is not None:
+                audience = audience & (
+                    PublicationDelivery.recommendation_id == recommendation_id)
+            # A legacy row saved before the linkage stamp carries the
+            # trade only in its payload scope with the column still
+            # NULL; it already existed at this event, so the watermark
+            # must count it or it later looks newer than this event.
+            legacy = (
+                PublicationDelivery.user_trade_id.is_(None)
+                & (PublicationDelivery.payload_json['supersede_scope']
+                   .as_string() == f"trade:{user_trade_id}"))
+            query = query.filter(audience | legacy)
         else:
+            if recommendation_id is not None:
+                query = query.filter(
+                    PublicationDelivery.recommendation_id == recommendation_id)
             query = query.filter(PublicationDelivery.user_trade_id.is_(None))
         return query.scalar() or 0
+
+    @staticmethod
+    def _notice_event_at(session, model, event_id, event_obj=None) -> str:
+        """ISO time the notice's financial event occurred: that
+        event's own timestamp when it is known, else now (the notice
+        is staged inside the event's transaction)."""
+        stamp = getattr(event_obj, 'event_timestamp', None)
+        if not isinstance(stamp, datetime) and type(event_id) is int:
+            try:
+                with session.begin_nested():
+                    stamp = session.query(model.event_timestamp).filter(
+                        model.id == event_id).scalar()
+            except Exception as exc:
+                logger.error("Notice event time lookup failed: error_type=%s",
+                             type(exc).__name__)
+                stamp = None
+        if isinstance(stamp, datetime):
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            return stamp.isoformat()
+        return datetime.now(timezone.utc).isoformat()
 
     @staticmethod
     def _trade_notice_event_seq(session, trade_id, follower_event=None):
@@ -516,9 +549,17 @@ class LifecycleService:
                 status=PublicationDeliveryStatus.SENT.value,
             ).all()
             channels = {m.telegram_channel_id for m in msgs} | {channel_id for channel_id, in prior_channels}
+            # When this event occurred, stamped on every copy of the
+            # notice: edit grouping and legacy-row judging use the
+            # occurrence, never a later recovery/enqueue time.
+            notice_seq = self._analyst_notice_event_seq(
+                db_session, rec_id, event_key)
+            notice_event_at = self._notice_event_at(
+                db_session, RecommendationEvent, notice_seq)
             payload = {"text": text}
             if notice_kind:
                 payload["notice_kind"] = notice_kind
+                payload["notice_event_at"] = notice_event_at
             if edits:
                 payload["edits"] = edits
             # Channel and analyst-private staging are isolated by
@@ -560,10 +601,10 @@ class LifecycleService:
                 analyst_text = f"📩 توصيتك {body}"
                 analyst_scope = (f"analyst-edit:{rec_id}" if notice_kind == 'analyst_edit'
                                  else f"analyst:{rec_id}")
-                analyst_seq = self._analyst_notice_event_seq(
-                    db_session, rec_id, event_key)
+                analyst_seq = notice_seq
                 analyst_payload = {"text": analyst_text,
-                                   "supersede_scope": analyst_scope}
+                                   "supersede_scope": analyst_scope,
+                                   "notice_event_at": notice_event_at}
                 if type(analyst_seq) is int:
                     analyst_payload["notice_event_seq"] = analyst_seq
                 if notice_kind:
@@ -587,7 +628,8 @@ class LifecycleService:
                         db_session, rec_id, analyst_chat, analyst_text,
                         f"analyst:{event_key}", analyst_scope,
                         notice_kind=notice_kind, edits=edits,
-                        notice_event_seq=analyst_seq)
+                        notice_event_seq=analyst_seq,
+                        notice_event_at=notice_event_at)
             if not defer_commit:
                 db_session.commit()
             return
@@ -700,7 +742,9 @@ class LifecycleService:
         seq = notice_event_seq
         if type(seq) is not int:
             seq = self._trade_notice_event_seq(session, trade.id, follower_event)
-        payload = {'supersede_scope': f"trade:{trade.id}"}
+        payload = {'supersede_scope': f"trade:{trade.id}",
+                   'notice_event_at': self._notice_event_at(
+                       session, UserTradeEvent, seq, follower_event)}
         if type(seq) is int:
             payload['notice_event_seq'] = seq
         self.outbox_service.enqueue_private_notice(
@@ -765,6 +809,11 @@ class LifecycleService:
                   'notice_event_seq': (notice_event_seq
                                        if type(notice_event_seq) is int
                                        else getattr(follower_event, 'id', None)),
+                  'notice_event_at': self._notice_event_at(
+                      session, UserTradeEvent,
+                      notice_event_seq if type(notice_event_seq) is int
+                      else getattr(follower_event, 'id', None),
+                      follower_event),
                   'follower_event_id': getattr(follower_event, 'id', None)}
         try:
             with session.begin_nested():
@@ -781,7 +830,8 @@ class LifecycleService:
 
     def _store_analyst_notice_intent(self, session, rec_id, chat_id, text,
                                      event_key, scope, notice_kind=None,
-                                     edits=None, notice_event_seq=None) -> bool:
+                                     edits=None, notice_event_seq=None,
+                                     notice_event_at=None) -> bool:
         """Persist the analyst private-notice send intent inside the
         event transaction when its delivery insert failed. The intent
         merges into the latest RecommendationEvent's event_data (the
@@ -804,7 +854,9 @@ class LifecycleService:
                   'recommendation_id': rec_id, 'user_trade_id': None,
                   'supersede_scope': scope,
                   'notice_event_watermark': watermark,
-                  'notice_event_seq': notice_event_seq}
+                  'notice_event_seq': notice_event_seq,
+                  'notice_event_at': (notice_event_at or self._notice_event_at(
+                      session, RecommendationEvent, notice_event_seq))}
         if notice_kind:
             intent['notice_kind'] = notice_kind
         if edits:

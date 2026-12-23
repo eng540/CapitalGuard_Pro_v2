@@ -202,6 +202,35 @@ def _is_edit_notice(payload):
     return isinstance(payload, dict) and payload.get('notice_kind') == 'analyst_edit'
 
 
+def _notice_event_time(payload, row=None):
+    """When the notice's financial event occurred, never when its
+    delivery row happened to be (re-)enqueued: the stamped
+    ``notice_event_at`` first, then the saved row's creation time for
+    rows saved before the stamp existed."""
+    value = payload.get('notice_event_at') if isinstance(payload, dict) else None
+    if isinstance(value, datetime):
+        return _utc(value)
+    if isinstance(value, str) and value:
+        try:
+            return _utc(datetime.fromisoformat(value.replace('Z', '+00:00')))
+        except ValueError:
+            pass
+    return _utc(getattr(row, 'created_at', None))
+
+
+def _edits_within_group_window(new_payload, old_payload,
+                               new_row=None, old_row=None) -> bool:
+    """Analyst edits group only when they occurred inside the
+    60-second window. Recovery enqueueing two edits in one sweep does
+    not move their occurrence together; unknown occurrence keeps the
+    established grouping (recovered/saved rows carry a time)."""
+    new_at = _notice_event_time(new_payload, new_row)
+    old_at = _notice_event_time(old_payload, old_row)
+    if new_at is None or old_at is None:
+        return True
+    return abs((new_at - old_at).total_seconds()) <= ANALYST_EDIT_GROUP_SECONDS
+
+
 def _sequence_exempt(payload):
     """Ordered/plan sequences publish every step; never supersede them."""
     return isinstance(payload, dict) and bool(
@@ -452,6 +481,14 @@ class PublicationOutboxService:
             if delivery is None:
                 delivery_payload = {k: v for k, v in (payload or {}).items() if k != 'outbox_timing'}
                 delivery_payload.setdefault('priority', _notice_priority(operation, delivery_payload))
+                if (delivery_payload.get('supersede_scope')
+                        or _is_edit_notice(delivery_payload)) \
+                        and _notice_event_time(delivery_payload) is None:
+                    # Occurrence stamp for a notice staged in its
+                    # event's transaction; a recovered notice carries
+                    # its original event time and is never restamped.
+                    delivery_payload['notice_event_at'] = (
+                        datetime.now(timezone.utc).isoformat())
                 if delivery_payload.get('supersede_scope'):
                     # Financial-event order, stamped at staging: a notice
                     # recovered later is judged by the event it belongs
@@ -496,10 +533,20 @@ class PublicationOutboxService:
                 session.flush()
                 self._supersede_unpublished(session, delivery)
                 if _is_edit_notice(delivery_payload):
-                    # Analyst edits group for a proven 60-second window:
-                    # the merged before/after notice is the only one sent.
-                    delivery.next_attempt_at = datetime.now(timezone.utc) + timedelta(
+                    # Analyst edits group for a proven 60-second window
+                    # from when the edit occurred: the merged
+                    # before/after notice is the only one sent. A
+                    # recovered edit whose window already elapsed is
+                    # due at once, ordered by occurrence against any
+                    # separate edit recovered beside it.
+                    now = datetime.now(timezone.utc)
+                    event_at = _notice_event_time(delivery_payload)
+                    due = (event_at + timedelta(
                         seconds=ANALYST_EDIT_GROUP_SECONDS)
+                        if event_at is not None else now + timedelta(
+                            seconds=ANALYST_EDIT_GROUP_SECONDS))
+                    delivery.next_attempt_at = min(
+                        due, now + timedelta(seconds=ANALYST_EDIT_GROUP_SECONDS))
                 if wake_worker:
                     probe = self._pickup_trace
                     pickup = ((delivery.id, pickup_stamp()) if probe and live_notice and measure_pickup
@@ -677,6 +724,17 @@ class PublicationOutboxService:
                 return row_intent > intent
             return (type(watermark) is int and row.id > watermark
                     and not row_payload.get('recovered_notice_intent'))
+        if type(watermark) is int and row.id <= watermark:
+            return False
+        # A legacy row without the sequence stamp (and, for a trade,
+        # without the linkage column) may predate this event while its
+        # id sits past a watermark that never counted it. Occurrence
+        # decides then: saved at or before this event it is the older
+        # notice, saved after it it is genuinely the newer one.
+        event_at = _notice_event_time(delivery.payload_json)
+        row_at = _utc(row.created_at)
+        if event_at is not None and row_at is not None:
+            return row_at > event_at
         return type(watermark) is int and row.id > watermark
 
     @classmethod
@@ -699,6 +757,15 @@ class PublicationOutboxService:
             # Same event, no intent order: a recovered delivery only
             # replaces rows that already existed at its event.
             return type(watermark) is not int or row.id <= watermark
+        if type(watermark) is int and row.id <= watermark:
+            return True
+        # Mirror of the newer check for a stamp-less legacy row past
+        # the watermark: occurrence, not row id, decides whether it
+        # already existed at this event.
+        event_at = _notice_event_time(delivery.payload_json)
+        row_at = _utc(row.created_at)
+        if event_at is not None and row_at is not None:
+            return row_at <= event_at
         if type(watermark) is int:
             return row.id <= watermark
         return True
@@ -782,14 +849,29 @@ class PublicationOutboxService:
                 # notice keeps the established rule (the edit is stale
                 # beside it), and an attempted row whose send Telegram
                 # has not confirmed rejected is never rewritten.
-                if _is_edit_notice(payload) and all(
-                        _is_edit_notice(row.payload_json)
-                        and row.status in (PublicationDeliveryStatus.PENDING.value,
-                                           PublicationDeliveryStatus.RETRY.value)
-                        and ((row.attempts or 0) == 0
-                             or (row.payload_json or {}).get('retryable_confirmed'))
-                        for row in newer):
-                    target = max(newer, key=lambda row: (
+                # Grouping is judged by when the edits occurred: edits
+                # recovered in one sweep but occurred outside the
+                # 60-second window stay separate messages, neither
+                # merged nor dropped.
+                separate_edits = (
+                    _is_edit_notice(payload)
+                    and all(_is_edit_notice(row.payload_json) for row in newer)
+                    and all(not _edits_within_group_window(
+                        payload, row.payload_json, delivery, row)
+                        for row in newer))
+                mergeable = [row for row in newer
+                             if _is_edit_notice(row.payload_json)
+                             and row.status in (
+                                 PublicationDeliveryStatus.PENDING.value,
+                                 PublicationDeliveryStatus.RETRY.value)
+                             and ((row.attempts or 0) == 0
+                                  or (row.payload_json or {}).get(
+                                      'retryable_confirmed'))
+                             and _edits_within_group_window(
+                                 payload, row.payload_json, delivery, row)]
+                if _is_edit_notice(payload) and mergeable and all(
+                        _is_edit_notice(row.payload_json) for row in newer):
+                    target = max(mergeable, key=lambda row: (
                         (row.payload_json or {}).get('notice_event_seq')
                         if type((row.payload_json or {}).get('notice_event_seq')) is int
                         else -1, row.id))
@@ -814,12 +896,15 @@ class PublicationOutboxService:
                                              'superseded_by': target.id}
                     session.flush()
                     return
-                delivery.status = PublicationDeliveryStatus.FAILED.value
-                delivery.last_error = SUPERSEDED
-                delivery.payload_json = {**payload,
-                                         'superseded_by': max(row.id for row in newer)}
-                session.flush()
-                return
+                if not separate_edits:
+                    delivery.status = PublicationDeliveryStatus.FAILED.value
+                    delivery.last_error = SUPERSEDED
+                    delivery.payload_json = {**payload,
+                                             'superseded_by': max(row.id for row in newer)}
+                    session.flush()
+                    return
+                # Separate edits: fall through; this older edit still
+                # supersedes/merges only rows older than itself below.
         query = session.query(PublicationDelivery).filter(
             PublicationDelivery.id < delivery.id,
             PublicationDelivery.telegram_channel_id == delivery.telegram_channel_id,
@@ -860,6 +945,12 @@ class PublicationOutboxService:
                     older, delivery, scope, seq, watermark):
                 continue
             if _is_edit_notice(payload) and _is_edit_notice(older_payload):
+                if not _edits_within_group_window(
+                        payload, older_payload, delivery, older):
+                    # Occurred outside the grouping window (the older
+                    # edit was still unpublished only because sending
+                    # or recovery lagged): both messages stay separate.
+                    continue
                 delivery.payload_json = self._merge_edit_payloads(delivery.payload_json or {}, older_payload)
             # CAS, never an ORM overwrite from a stale read: a row another
             # worker has just claimed (PROCESSING) or settled must not be
@@ -2259,6 +2350,22 @@ class PublicationOutboxService:
                     # the next), never by the new delivery row id.
                     seq = intent.get('notice_event_seq')
                     payload['notice_event_seq'] = seq if type(seq) is int else row.id
+                    # When the event occurred, for the edit grouping
+                    # window and for judging stamp-less legacy rows:
+                    # the intent's own stamp, else its financial
+                    # event's timestamp (a legacy intent without the
+                    # stamp still names that event), else this row's.
+                    event_at = _notice_event_time(intent)
+                    if event_at is None:
+                        model = (UserTradeEvent if row_trade_id
+                                 or scope.startswith('trade:')
+                                 else RecommendationEvent)
+                        event_at = _utc(session.query(
+                            model.event_timestamp).filter(
+                                model.id == payload['notice_event_seq']
+                            ).scalar()) or _utc(row.event_timestamp)
+                    if event_at is not None:
+                        payload['notice_event_at'] = event_at.isoformat()
                     for extra in ('notice_kind', 'edits'):
                         if intent.get(extra):
                             payload[extra] = intent[extra]
