@@ -58,28 +58,23 @@ async def test_public_callback_uses_existing_scoped_quote_or_says_unavailable(mo
     kwargs = bot.edit_message_text.await_args.kwargs
     assert (kwargs['chat_id'],kwargs['message_id'])==(-101,87)
     assert lookups == [{"rec_id": 7, "channel_id": -101, "message_id": 87}]
-    if case == "same_market":
-        assert kwargs["reply_markup"].inline_keyboard[0][0].url.endswith("track_post_88")
-        assert kwargs["reply_markup"].inline_keyboard[1][0].url.endswith("analysis_post_88")
-        assert 'Price:' not in kwargs['text'] and 'المخاطرة' not in kwargs['text']
-        assert 'سعر الدخول:' in kwargs['text'] and 'وقف الخسارة:' in kwargs['text']
-        assert q.answer.await_args.args[0] == 'تم تحديث بطاقة التوصية. افتح التحليل للاطّلاع على التفاصيل.'
-        price.assert_not_awaited()
-        return
-    assert ('السعر المرصود: <code>92.000</code>' in kwargs['text']) if expected else ('السعر المرصود: ⚪ غير متاح' in kwargs['text'])
-    assert 'السعر المرصود: <code>100.000</code>' not in kwargs['text']
+    # Face 2k carries no current/observed price in any quote scope; the
+    # refresh of an old card re-renders the face and never requests a price.
+    assert 'السعر المرصود' not in kwargs['text'] and '92' not in kwargs['text']
+    assert '│ 🎯 Entry:' in kwargs['text'] and '│ 🛑 SL:' in kwargs['text']
     price.assert_not_awaited()
     answer = q.answer.await_args.args[0]
-    if case in {'blocked_edit','deleted_card','missing_no_quote','denied_no_quote'}:
+    if case == "same_market":
+        buttons = kwargs["reply_markup"].inline_keyboard[0]
+        assert buttons[0].url.endswith("track_post_88")
+        assert buttons[1].url.endswith("analysis_post_88")
+        assert answer == 'تم تحديث بطاقة التوصية. افتح التحليل للاطّلاع على التفاصيل.'
+    elif case in {'blocked_edit','deleted_card','missing_no_quote','denied_no_quote'}:
         assert answer == '⚠️ تعذّر تحديث البطاقة'
-    elif case == 'same_content':
+    elif case in {'same_content','same_no_quote'}:
         assert answer == 'البطاقة محدثة بالفعل. لم يطرأ تغيير.'
-    elif case == 'same_no_quote':
-        assert answer == 'لم تتغير البطاقة. سعر المنصة الموثّق غير متاح الآن.'
-    elif expected:
-        assert 'تم تحديث الأسعار' in answer
     else:
-        assert 'غير متاح' in answer and 'تم تحديث الأسعار' not in answer
+        assert answer == '✅ تم تحديث البطاقة'
 
 
 @pytest.mark.asyncio
@@ -124,13 +119,13 @@ async def test_channel_case_uses_typed_entry_and_market_scoped_display(monkeypat
     monkeypatch.setattr(h, "resolve_scalar_source", lambda *_args, **_kwargs: None)
     await inspect.unwrap(h.on_public_refresh_callback)(update, ctx, None, db_user=SimpleNamespace(is_active=True))
     text = bot.edit_message_text.await_args.kwargs['text']
-    assert f'السعر المرصود: <code>{Decimal(quote):,.2f}</code>' in text
-    assert expected in text and 'رُصد ' in text
-    assert '43,123.45' not in text and 'تم تحديث الأسعار' in q.answer.await_args.args[0]
-    if market == 'Futures':
-        notifier.native_spot_card_quote_reader.assert_not_called()
-    else:
-        notifier.native_spot_card_quote_reader.assert_called_once_with('BTCUSDT')
+    # Face 2k: typed entry/stop only, no observed quote or unrealized change.
+    assert 'السعر المرصود' not in text and expected not in text and 'رُصد ' not in text
+    from capitalguard.interfaces.formatting.channel_lifecycle import face_price
+    assert face_price(entry) in text and '43,123.45' not in text
+    assert 'تم تحديث البطاقة' in q.answer.await_args.args[0]
+    notifier.native_spot_card_quote_reader.assert_not_called()
+    if market == 'Spot':
         owner._card_live_tick = (owner._generation, 700, int((observed - timedelta(seconds=11)).timestamp() * 1_000_000), quote)
         text = await notifier.render_trade_card(rec, bot.username, channel_refresh=True)
         assert 'السعر المرصود: ⚪ غير متاح' in text and '43,123.45' not in text

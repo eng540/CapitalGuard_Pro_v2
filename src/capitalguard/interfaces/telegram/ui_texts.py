@@ -833,6 +833,448 @@ def _channel_price(value) -> str:
     return f'<code>{_h(_format_price_clean(price))}</code>' if price is not None else 'غير متاح'
 
 
+# --- Channel face 2k (owner-approved 2026-12-23) ---
+# The one channel-card presenter. It displays Core-recorded values only:
+# no observed/current price, no target percent, no costs phrase, no
+# execution disclaimer, no Log, no italic, no internal reference on the
+# face. Times on the face are UTC; Aden time lives in the record/depth.
+# A missing value is omitted or declared unproven, never shown as zero.
+
+def _face_value(value):
+    return getattr(value, 'value', value)
+
+
+def _face_decimal(value):
+    return _to_decimal(_face_value(value), default=None)
+
+
+def _face_price_text(value) -> str | None:
+    from capitalguard.interfaces.formatting.channel_lifecycle import face_price
+    return face_price(_face_value(value))
+
+
+def _face_share_text(value) -> str | None:
+    from capitalguard.interfaces.formatting.channel_lifecycle import face_share
+    return face_share(_face_value(value))
+
+
+def _face_signed_pct(value) -> str | None:
+    from capitalguard.interfaces.formatting.channel_lifecycle import face_percent
+    return face_percent(_face_value(value))
+
+
+def _face_time_utc(value, *, with_date: bool = True) -> str | None:
+    if not isinstance(value, datetime):
+        return None
+    aware = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    utc = aware.astimezone(timezone.utc)
+    if with_date:
+        return utc.strftime('%H:%M UTC, %d %b')
+    return utc.strftime('%H:%M UTC')
+
+
+def _face_events(rec):
+    return list(getattr(rec, 'events', None) or ())
+
+
+def _face_hit_targets(rec) -> set[int]:
+    hits = set()
+    for event in _face_events(rec):
+        match = re.fullmatch(r'TP([1-9][0-9]{0,2})_HIT', str(_get_attr(event, 'event_type') or ''))
+        if match:
+            hits.add(int(match.group(1)))
+    return hits
+
+
+def _face_terminal_kind(rec) -> str | None:
+    """CANCELLED / EXPIRED / INVALIDATED / ADMINISTRATIVE for pre-entry ends."""
+    types = {str(_get_attr(e, 'event_type') or '') for e in _face_events(rec)}
+    if 'ADMINISTRATIVE_CLOSE' in types:
+        return 'ADMINISTRATIVE'
+    if 'EXPIRED' in types and 'ACTIVATED' not in types:
+        return 'EXPIRED'
+    if _terminated_before_entry(rec):
+        if 'INVALIDATED' in types:
+            return 'INVALIDATED'
+        if 'EXPIRED' in types:
+            return 'EXPIRED'
+        return 'CANCELLED'
+    return None
+
+
+def _face_close_reason(rec) -> str | None:
+    """Recorded close reason in face-dictionary keys, never guessed.
+
+    Take Profit is claimed only when every target hit is recorded; a
+    trailing close is the recorded stop hit under an active trailing
+    strategy (latest stop update in TRAILING mode).
+    """
+    terminal = None
+    for event in _face_events(rec):
+        if str(_get_attr(event, 'event_type') or '') in _TERMINAL_EVENTS:
+            terminal = event
+    if terminal is None:
+        return None
+    data = _get_attr(terminal, 'event_data')
+    reason = str(data.get('reason') or '').upper() if isinstance(data, dict) else ''
+    if reason in ('TP_HIT', 'AUTO_FINAL', 'AUTO_CLOSE_FINAL_TP'):
+        targets = _get_attr(rec, 'targets')
+        values = getattr(targets, 'values', targets) or ()
+        hits = _face_hit_targets(rec)
+        if values and all(n in hits for n in range(1, len(values) + 1)):
+            return 'TARGETS'
+        return None
+    if reason == 'SL_HIT':
+        latest_sl_mode = None
+        for event in _face_events(rec):
+            if str(_get_attr(event, 'event_type') or '') == 'SL_UPDATED':
+                ev_data = _get_attr(event, 'event_data')
+                if isinstance(ev_data, dict) and ev_data.get('mode'):
+                    latest_sl_mode = str(ev_data['mode']).upper()
+        if latest_sl_mode == 'TRAILING' or (
+                str(_face_value(_get_attr(rec, 'profit_stop_mode')) or '').upper() == 'TRAILING'):
+            return 'TRAILING'
+        return 'STOP'
+    if reason == 'PROFIT_STOP_HIT':
+        return 'PROFIT_STOP'
+    if reason in ('MANUAL_CLOSE', 'MANUAL', 'MANUAL_PRICE', 'CLOSE', 'PARTIAL_FINAL'):
+        return 'MANUAL'
+    if reason == 'TIME_BASED_CLOSE':
+        return 'TIME_BASED'
+    return None
+
+
+def _face_plan_state(rec, plan):
+    """(filled leg indexes, recorded avg basis or None, funded share or None)."""
+    filled: set[int] = set()
+    basis = funded = None
+    newest_position = -1
+    revision = getattr(rec, 'native_acceptance_revision', None)
+    for event in _face_events(rec):
+        data = _get_attr(event, 'event_data')
+        if not isinstance(data, dict) or data.get('mode') != 'NATIVE_PLAN':
+            continue
+        if revision is not None and data.get('revision') != revision:
+            continue
+        effect = data.get('plan_effect')
+        if not isinstance(effect, dict):
+            continue
+        if effect.get('kind') == 'FILL' and type(effect.get('leg')) is int:
+            filled.add(effect['leg'])
+        position = effect.get('position')
+        if type(position) is int and position > newest_position:
+            cand_basis = _face_decimal(data.get('entry_basis'))
+            cand_funded = _face_decimal(data.get('funded_share'))
+            if cand_basis is not None and cand_basis > 0:
+                newest_position = position
+                basis, funded = cand_basis, cand_funded
+    return filled, basis, funded
+
+
+def _face_stop_line(rec, plan) -> str | None:
+    stop = _face_price_text(_get_attr(rec, 'stop_loss'))
+    if stop is None:
+        return None
+    mode = str(_face_value(_get_attr(rec, 'profit_stop_mode')) or '').upper()
+    active = bool(_get_attr(rec, 'profit_stop_active'))
+    side = str(_face_value(_get_attr(rec, 'side')) or '').upper()
+    if mode == 'TRAILING' and active:
+        return f'│ 🔐 Trailing Stop: {stop}'
+    if mode in ('FIXED', 'BREAK_EVEN') and active:
+        profit_price = _face_price_text(_get_attr(rec, 'profit_stop_price')) or stop
+        entry = _face_decimal(_get_attr(rec, 'entry'))
+        profit_dec = _face_decimal(_get_attr(rec, 'profit_stop_price'))
+        suffix = ' · Break-Even' if (mode == 'BREAK_EVEN' or (
+            entry is not None and profit_dec is not None and profit_dec == entry)) else ''
+        return f'│ 🔒 Profit Stop: {profit_price}{suffix}'
+    line = f'│ 🛑 SL: {stop}'
+    if plan is not None and plan.close_interval_ms:
+        minutes = plan.close_interval_ms // 60000
+        label = {60: 'H1', 240: 'H4', 1440: 'D1'}.get(minutes, f'{minutes}m')
+        if side == 'LONG':
+            relation = '≤' if plan.close_inclusive else '<'
+        else:
+            relation = '≥' if plan.close_inclusive else '>'
+        line += f' · {label} close {relation} {stop}'
+    return line
+
+
+def _face_target_lines(rec, *, closed: bool) -> list[str]:
+    targets = _get_attr(rec, 'targets')
+    values = getattr(targets, 'values', targets) or ()
+    hits = _face_hit_targets(rec)
+    lines = []
+    next_open = next((n for n in range(1, len(values) + 1) if n not in hits), None)
+    for n, target in enumerate(values, 1):
+        price = _face_price_text(target.get('price') if isinstance(target, dict)
+                                 else _get_attr(target, 'price'))
+        if price is None:
+            continue
+        share = _face_share_text(target.get('close_percent') if isinstance(target, dict)
+                                 else _get_attr(target, 'close_percent'))
+        if n in hits:
+            icon, tail = '✅', ''
+        elif closed:
+            icon, tail = '○', ' · Not reached'
+        elif n == next_open:
+            icon, tail = '🚀', ''
+        else:
+            icon, tail = '🔜', ''
+        gap = '   ' if n == 1 else '  '
+        share_text = f'{gap}· Close {share}' if share is not None else ''
+        lines.append(f'│ {icon} TP{n}: {price}{share_text}{tail}')
+    return lines
+
+
+def build_channel_face_text(rec, *, display_number: int | None = None,
+                            channel_name: str | None = None,
+                            channel_url: str | None = None,
+                            corrected: bool = False,
+                            valid_until=None) -> str:
+    """The published channel card, face 2k literal.
+
+    ``display_number`` is the per-channel sequential number assigned at
+    first publication; ``channel_name``/``channel_url`` come from the
+    channel record (public link, else the post link). Unassigned values
+    are omitted, never manufactured from internal ids.
+    """
+    from capitalguard.application.display_presentation import (
+        face_close_reason_label, face_market_label, face_status_label)
+    from capitalguard.domain.financial_metrics import planned_reward_risk
+
+    symbol = str(_face_value(_get_attr(rec, 'asset')) or '').strip().upper()
+    side = str(_face_value(_get_attr(rec, 'side')) or '').strip().upper()
+    status = str(_face_value(_get_attr(rec, 'status')) or '').strip().upper()
+    order_type = str(_face_value(_get_attr(rec, 'order_type')) or '').strip().upper()
+    market = canonical_market(_get_attr(rec, 'market'))
+    is_spot = market == SPOT
+    plan = _read_card_entry_plan(rec)
+    weighted = plan is not None and len(plan.legs) == 2
+    zone = plan is not None and len(plan.legs) == 1 and plan.legs[0].price_to is not None
+
+    header = '🛡️ #توصية'
+    if type(display_number) is int and display_number > 0:
+        header += f' #{display_number}'
+    if re.fullmatch(r'[A-Z0-9]{3,24}', symbol):
+        header += f' · #{symbol}'
+    if side in ('LONG', 'SHORT'):
+        header += f" · {'📈' if side == 'LONG' else '📉'} {side}"
+    lines = [header]
+
+    terminal_kind = _face_terminal_kind(rec) if status == 'CLOSED' else None
+    closed = status == 'CLOSED'
+    leverage = getattr(rec, 'leverage_x', None)
+    market_label = face_market_label(market) or 'Futures'
+    if is_spot:
+        lines.append('🪙 Spot')
+    else:
+        market_line = f'⚡ {market_label}'
+        if not closed and type(leverage) is int and 1 <= leverage <= 125:
+            market_line += f' · {leverage}x'
+        lines.append(market_line)
+
+    entry = _face_decimal(_get_attr(rec, 'entry'))
+    stop = _face_decimal(_get_attr(rec, 'stop_loss'))
+    remaining = _face_decimal(_get_attr(rec, 'open_size_percent'))
+    closed_share = (Decimal(100) - remaining) if (
+        remaining is not None and Decimal(0) < remaining < Decimal(100)) else None
+    partial = status == 'ACTIVE' and closed_share is not None
+
+    # --- state line ---
+    result_value = None
+    result_unproven = False
+    close_reason = None
+    if terminal_kind:
+        icons = {'CANCELLED': '🚫', 'EXPIRED': '⌛', 'INVALIDATED': '⛔', 'ADMINISTRATIVE': '🗂️'}
+        lines.append(f"{icons[terminal_kind]} {face_status_label(terminal_kind)}")
+    elif closed:
+        from capitalguard.application.services.result_card_service import (
+            recommendation_recorded_result, stored_result_card_model)
+        recorded = recommendation_recorded_result(rec)
+        model = stored_result_card_model(
+            pnl_percentage=recorded['value'], pnl_basis=recorded['basis'],
+            exit_price=_get_attr(rec, 'exit_price'), close_reason=None,
+            market=_get_attr(rec, 'market'),
+            entry=_get_attr(rec, 'entry') if recorded['derive_allowed'] else None,
+            side=_get_attr(rec, 'side') if recorded['derive_allowed'] else None)
+        if model['availability'] == 'MEASURED':
+            result_value = _face_decimal(model['value'])
+        else:
+            result_unproven = True
+        close_reason = _face_close_reason(rec)
+        if result_unproven:
+            lines.append(f"❔ {face_status_label('UNPROVEN')}")
+        elif close_reason == 'TARGETS':
+            lines.append('🏆 Closed · Take Profit' + (' · ⚖️ Weighted' if weighted else ''))
+        elif close_reason:
+            lines.append(f"🏁 Closed · {face_close_reason_label(close_reason)}"
+                         + (' · ⚖️ Weighted' if weighted else ''))
+        else:
+            lines.append('🏁 Closed' + (' · ⚖️ Weighted' if weighted else ''))
+    elif status == 'PENDING':
+        shape = '⚖️ Weighted' if weighted else 'Zone' if zone else order_type
+        lines.append(f'⏳ {face_status_label(status)}' + (f' · {shape}' if shape else ''))
+        if not weighted and not zone and order_type in ('LIMIT', 'STOP_MARKET'):
+            entry_text = _face_price_text(entry)
+            if entry_text:
+                rises = (side == 'LONG') == (order_type == 'STOP_MARKET')
+                verb = 'صعد' if rises else 'هبط'
+                lines.append(f'│ دخول إن {verb} السعر إلى {entry_text}')
+    else:  # ACTIVE
+        shape = '⚖️ Weighted' if weighted else 'Zone' if zone else order_type
+        icon = '🟡' if partial else '🟢'
+        state = f'{icon} {face_status_label("ACTIVE")}'
+        if shape:
+            state += f' · {shape}'
+        if partial:
+            state += f' · {_face_share_text(closed_share)} closed'
+        lines.append(state)
+    if corrected and not closed:
+        lines.append('│ ⚠️ Corrected · See Record')
+    lines.append('━━━━━━━━━━━━━━')
+    lines.append('')
+
+    def channel_line():
+        if channel_name:
+            name = _h(channel_name)
+            if channel_url:
+                return f'📌 <a href="{_h(channel_url)}">{name}</a>'
+            return f'📌 {name}'
+        return None
+
+    # --- terminal pre-entry / administrative / unproven: minimal face ---
+    if terminal_kind or result_unproven:
+        closed_at = _face_time_utc(_get_attr(rec, 'closed_at'))
+        if closed_at:
+            lines.append(f'│ 🕒 Closed: {closed_at}')
+        if terminal_kind == 'ADMINISTRATIVE':
+            lines.append('│ 🗂️ No market result recorded')
+        elif terminal_kind:
+            icon = {'CANCELLED': '🚫', 'EXPIRED': '⌛', 'INVALIDATED': '⛔'}[terminal_kind]
+            lines.append(f'│ {icon} No entry · No result')
+        else:
+            lines.append('│ ❔ Result: Unproven · Exits incomplete')
+        tail = channel_line()
+        if tail:
+            lines += ['', tail]
+        return '\n'.join(lines)
+
+    # --- entry block ---
+    filled, recorded_basis, _funded = _face_plan_state(rec, plan) if plan else (set(), None, None)
+    completion_avg = None
+    if weighted:
+        completion_avg = sum(leg.price * leg.share for leg in plan.legs) / Decimal(100)
+    if weighted and closed:
+        avg = recorded_basis or completion_avg
+        if avg is not None:
+            lines.append(f'│ ⚖️ Avg Entry: {_face_price_text(avg)}')
+        if close_reason == 'TRAILING' and _face_price_text(stop):
+            lines.append(f'│ 🔐 Trailing Stop: {_face_price_text(stop)}')
+        else:
+            stop_line = _face_stop_line(rec, plan)
+            if stop_line:
+                lines.append(stop_line)
+    elif weighted:
+        if len(filled) >= len(plan.legs):
+            avg = recorded_basis or completion_avg
+            if avg is not None:
+                lines.append(f'│ ⚖️ Avg Entry: {_face_price_text(avg)}')
+        else:
+            circled = ('①', '②')
+            for index, leg in enumerate(plan.legs):
+                state = 'Activated' if index in filled else 'Pending'
+                lines.append(f'│ {circled[index]} 🎯 Entry {index + 1}: '
+                             f'{_face_price_text(leg.price)} · {_face_share_text(leg.share)} · {state}')
+            lines.append(f'│ 🔭 Avg Entry on completion: {_face_price_text(completion_avg)}')
+    elif zone:
+        leg = plan.legs[0]
+        low, high = sorted((leg.price, leg.price_to))
+        lines.append(f'│ 🎯 Entry: {_face_price_text(low)}–{_face_price_text(high)} · Zone')
+    else:
+        entry_text = _face_price_text(entry)
+        if entry_text:
+            entry_line = f'│ 🎯 Entry: {entry_text}'
+            if status == 'ACTIVE' and order_type == 'MARKET':
+                when = _face_time_utc(_get_attr(rec, 'activated_at') or _get_attr(rec, 'created_at'),
+                                      with_date=False)
+                if when:
+                    entry_line += f' · {when}'
+            if closed and close_reason == 'TRAILING':
+                stop_text = _face_price_text(stop)
+                if stop_text:
+                    entry_line += f' · 🔐 Trailing Stop: {stop_text}'
+            lines.append(entry_line)
+        if closed and close_reason != 'TRAILING':
+            stop_line = _face_stop_line(rec, plan)
+            if stop_line:
+                lines.append(stop_line)
+
+    if status == 'PENDING':
+        valid_text = _face_time_utc(valid_until)
+        lines.append(f'│ 🕒 Valid until: {valid_text}' if valid_text
+                     else '│ 🕒 Valid until cancelled')
+
+    # --- targets ---
+    target_lines = _face_target_lines(rec, closed=closed)
+    if target_lines:
+        lines.append('')
+        lines += target_lines
+
+    # --- stop / distance / realized / result ---
+    if closed:
+        lines.append('')
+        closed_at = _face_time_utc(_get_attr(rec, 'closed_at'))
+        if closed_at:
+            lines.append(f'│ 🕒 Closed: {closed_at}')
+        if result_value is not None:
+            lines.append(f'│ 🏁 Result: {_face_signed_pct(result_value)}')
+    else:
+        lines += ['', '']
+        stop_line = _face_stop_line(rec, plan)
+        if stop_line:
+            lines.append(stop_line)
+        distance_basis = None
+        distance_label = ''
+        if status == 'PENDING':
+            distance_basis = completion_avg if weighted else entry
+            if weighted:
+                distance_label = ' from avg on completion'
+        elif weighted and len(filled) < len(plan.legs):
+            distance_basis = recorded_basis
+            distance_label = ' from activated avg'
+        elif is_spot and status == 'ACTIVE':
+            distance_basis = entry
+        if distance_basis is not None and stop is not None:
+            distance = price_return_pct(distance_basis, stop, side, strict=True)
+            if distance is not None:
+                distance_line = f'│ 📏 Stop Distance {abs(distance):.2f}%{distance_label}'
+                if status == 'PENDING' and not weighted:
+                    targets = _get_attr(rec, 'targets')
+                    values = getattr(targets, 'values', targets) or ()
+                    if values and entry is not None:
+                        first = values[0]
+                        tp1 = _face_decimal(first.get('price') if isinstance(first, dict)
+                                            else _get_attr(first, 'price'))
+                        rr = planned_reward_risk(entry, stop, tp1, side) if tp1 else None
+                        if rr is not None:
+                            distance_line += f' · 📐 R:R (TP1) 1:{rr:.2f}'
+                lines.append(distance_line)
+        if partial:
+            from capitalguard.application.services.position_returns import active_partial_realized
+            realized = active_partial_realized(rec)
+            lines.append('')
+            if realized is not None:
+                lines.append(f"│ 💰 Realized on total: "
+                             f"{_face_signed_pct(realized['realized_on_total_pct'])}")
+            else:
+                lines.append('│ 💰 Realized on total: Unproven')
+
+    tail = channel_line()
+    if tail:
+        lines += ['', tail]
+    return '\n'.join(lines)
+
+
 def _channel_decision_lines(rec, *, observed_quote: CardObservedQuote | None = None,
                             show_observed_price: bool = False) -> list[str]:
     status = _get_attr(rec, 'status')
@@ -926,19 +1368,20 @@ def _recorded_close_lines(rec, *, declare_unavailable: bool = False, detail: boo
 
 def build_channel_decision_text(rec, *, observed_quote: CardObservedQuote | None = None,
                                 show_observed_price: bool = False,
-                                include_recorded_close: bool = False) -> str:
-    """The published decision card; never account fields or raw notes.
+                                include_recorded_close: bool = False,
+                                display_number: int | None = None,
+                                channel_name: str | None = None,
+                                channel_url: str | None = None,
+                                corrected: bool = False) -> str:
+    """The published channel card: face 2k, one presenter for every state.
 
-    The card stays concise by default: when an analysis link is bound, the
-    recorded close reason, exit and return live behind «فتح التحليل» only.
-    A caller that proves no analysis link is bound passes
-    ``include_recorded_close=True`` so an unlinked post edited or refreshed
-    after closure is not a bare «مغلقة» (same presenter as the analysis)."""
-    lines = _channel_decision_lines(
-        rec, observed_quote=observed_quote, show_observed_price=show_observed_price)
-    if include_recorded_close:
-        lines += _recorded_close_lines(rec)
-    return '\n'.join(lines)
+    The observed quote never reaches the face (no current price on the
+    channel card); the recorded result and its reason are always on a
+    closed face, linked or not. Analysis depth stays behind its button.
+    """
+    return build_channel_face_text(
+        rec, display_number=display_number, channel_name=channel_name,
+        channel_url=channel_url, corrected=corrected)
 
 
 def build_channel_analysis_text(rec, *, observed_quote: CardObservedQuote | None = None) -> str:
@@ -1078,19 +1521,20 @@ async def build_trade_card_text(
     observed_quote: CardObservedQuote | None = None,
     channel_decision: bool = False,
     include_recorded_close: bool = False,
+    display_number: int | None = None,
+    channel_name: str | None = None,
+    channel_url: str | None = None,
 ) -> str:
     """Build the trade card. With raise_on_error=True (public delivery) a build failure raises CardBuildError
     instead of returning the Arabic error placeholder, so an error card is never published."""
     try:
         if channel_decision:
-            symbol = _get_attr(rec.asset, 'value', 'SYMBOL')
-            status = _get_attr(rec, 'status')
-            live_quote = _available_card_quote(rec, symbol, observed_quote) if status != 'CLOSED' else None
-            setattr(rec, 'live_price', _to_decimal(live_quote.price) if live_quote is not None else None)
-            setattr(rec, 'live_price_observed_at', live_quote.observed_at if live_quote is not None else None)
+            # Face 2k carries no current price; rendering it never reads a quote.
+            setattr(rec, 'live_price', None)
+            setattr(rec, 'live_price_observed_at', None)
             return build_channel_decision_text(
-                rec, observed_quote=observed_quote, show_observed_price=not is_initial_publish,
-                include_recorded_close=include_recorded_close)
+                rec, display_number=display_number, channel_name=channel_name,
+                channel_url=channel_url)
         symbol = _get_attr(rec.asset, 'value', 'SYMBOL')
         # Rendering never reads caches or a provider. A scalar price is not
         # proof of source, venue or age, and the entry is not a live quote.

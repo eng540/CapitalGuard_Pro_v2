@@ -1,0 +1,409 @@
+"""Face 2k acceptance: the 44 owner-approved models, literal.
+
+Model prices are the approved face examples (entry 100,000); a separate
+realistic-price case uses BTCUSDT near the live market at test authoring
+(46,307 USDT, Finnhub/Binance snapshot 2026-12-23 15:40 UTC). Face times
+are UTC (owner decision 2026-12-23): model Aden times render minus 3h.
+The channel line is an HTML link in production; tests normalize it to the
+model's markdown form. Buttons are the keyboard, tested separately.
+"""
+from datetime import datetime, timezone
+from decimal import Decimal
+from types import SimpleNamespace as NS
+
+from capitalguard.interfaces.formatting.channel_lifecycle import (
+    append_display_number, event_line)
+from capitalguard.interfaces.telegram.keyboards import public_channel_keyboard
+from capitalguard.interfaces.telegram.ui_texts import build_channel_face_text
+
+CHANNEL = "CG Test Lab Channel"
+URL = "https://t.me/c/1234567890/45"
+
+
+def ev(kind, data=None):
+    return NS(event_type=kind, event_data=data or {}, event_timestamp=None, id=0)
+
+
+def rec(**over):
+    base = dict(
+        asset="BTCUSDT", side="LONG", status="ACTIVE", order_type="LIMIT",
+        market="Futures", leverage_x=20, entry=Decimal(100000),
+        stop_loss=Decimal(95000),
+        targets=NS(values=[NS(price=Decimal(110000), close_percent=50),
+                           NS(price=Decimal(120000), close_percent=50)]),
+        events=[], open_size_percent=Decimal(100), exit_price=None,
+        closed_at=None, activated_at=None, created_at=None,
+        native_order_kind=None, native_acceptance_revision=None,
+        entry_plan_terms=None, profit_stop_mode="NONE",
+        profit_stop_active=False, profit_stop_price=None,
+        entry_activation_price=None,
+    )
+    base.update(over)
+    return NS(**base)
+
+
+def face(r, number=1234, **kw):
+    text = build_channel_face_text(r, display_number=number, channel_name=CHANNEL,
+                                   channel_url=URL, **kw)
+    return text.replace(f'📌 <a href="{URL}">{CHANNEL}</a>',
+                        f"📌 [{CHANNEL}](رابط القناة)")
+
+
+def closed_tp(**over):
+    base = dict(status="CLOSED", open_size_percent=Decimal(0),
+                exit_price=Decimal(120000),
+                closed_at=datetime(2026, 12, 25, 12, 4, tzinfo=timezone.utc),
+                events=[ev("TP1_HIT", {"price": 110000}),
+                        ev("PARTIAL", {"price": 110000, "lifecycle_close_percent": 50, "mode": "AUTO"}),
+                        ev("TP2_HIT", {"price": 120000}),
+                        ev("FINAL_CLOSE", {"price": 120000, "reason": "AUTO_FINAL", "mode": "AUTO"})])
+    base.update(over)
+    return rec(**base)
+
+
+def test_stop_market_pending():
+    r = rec(status="PENDING", order_type="STOP_MARKET",
+            native_order_kind="PLAN", native_acceptance_revision="rev",
+            entry_plan_terms={"legs": [{"kind": "LIMIT", "price": "100000", "weight": "100"}],
+                              "close_interval_ms": 14400000, "close_inclusive": True})
+    assert face(r, valid_until=datetime(2026, 12, 24, 9, 4, tzinfo=timezone.utc)) == """🛡️ #توصية #1234 · #BTCUSDT · 📈 LONG
+⚡ Futures · 20x
+⏳ Pending · STOP_MARKET
+│ دخول إن صعد السعر إلى 100,000
+━━━━━━━━━━━━━━
+
+│ 🎯 Entry: 100,000
+│ 🕒 Valid until: 09:04 UTC, 24 Dec
+
+│ 🚀 TP1: 110,000   · Close 50%
+│ 🔜 TP2: 120,000  · Close 50%
+
+
+│ 🛑 SL: 95,000 · H4 close ≤ 95,000
+│ 📏 Stop Distance 5.00% · 📐 R:R (TP1) 1:2.00
+
+📌 [CG Test Lab Channel](رابط القناة)"""
+
+
+def test_limit_pending_active_partial():
+    assert face(rec(status="PENDING"), 1235) == """🛡️ #توصية #1235 · #BTCUSDT · 📈 LONG
+⚡ Futures · 20x
+⏳ Pending · LIMIT
+│ دخول إن هبط السعر إلى 100,000
+━━━━━━━━━━━━━━
+
+│ 🎯 Entry: 100,000
+│ 🕒 Valid until cancelled
+
+│ 🚀 TP1: 110,000   · Close 50%
+│ 🔜 TP2: 120,000  · Close 50%
+
+
+│ 🛑 SL: 95,000
+│ 📏 Stop Distance 5.00% · 📐 R:R (TP1) 1:2.00
+
+📌 [CG Test Lab Channel](رابط القناة)"""
+    assert "🟢 Active · LIMIT" in face(rec(), 1235)
+    partial = rec(open_size_percent=Decimal(50),
+                  events=[ev("TP1_HIT", {"price": 110000}),
+                          ev("PARTIAL", {"price": 110000, "lifecycle_close_percent": 50, "mode": "AUTO"})])
+    text = face(partial, 1235)
+    assert "🟡 Active · LIMIT · 50% closed" in text
+    assert "│ ✅ TP1: 110,000   · Close 50%" in text
+    assert "│ 🚀 TP2: 120,000  · Close 50%" in text
+    assert "│ 💰 Realized on total: +5.00%" in text
+
+
+def test_partial_profit_stop_break_even():
+    partial = rec(open_size_percent=Decimal(50), profit_stop_mode="FIXED",
+                  profit_stop_active=True, profit_stop_price=Decimal(100000),
+                  events=[ev("TP1_HIT", {"price": 110000}),
+                          ev("PARTIAL", {"price": 110000, "lifecycle_close_percent": 50, "mode": "AUTO"})])
+    assert "│ 🔒 Profit Stop: 100,000 · Break-Even" in face(partial)
+
+
+def test_closed_take_profit():
+    assert face(closed_tp()) == """🛡️ #توصية #1234 · #BTCUSDT · 📈 LONG
+⚡ Futures
+🏆 Closed · Take Profit
+━━━━━━━━━━━━━━
+
+│ 🎯 Entry: 100,000
+│ 🛑 SL: 95,000
+
+│ ✅ TP1: 110,000   · Close 50%
+│ ✅ TP2: 120,000  · Close 50%
+
+│ 🕒 Closed: 12:04 UTC, 25 Dec
+│ 🏁 Result: +15.00%
+
+📌 [CG Test Lab Channel](رابط القناة)"""
+
+
+def test_closed_stop_after_partial_and_full():
+    after = rec(status="CLOSED", open_size_percent=Decimal(0), exit_price=Decimal(95000),
+                closed_at=datetime(2026, 12, 23, 15, 40, tzinfo=timezone.utc),
+                events=[ev("TP1_HIT", {"price": 110000}),
+                        ev("PARTIAL", {"price": 110000, "lifecycle_close_percent": 50, "mode": "AUTO"}),
+                        ev("FINAL_CLOSE", {"price": 95000, "reason": "SL_HIT", "mode": "AUTO"})])
+    text = face(after, 1235)
+    assert "🏁 Closed · Stop Loss" in text
+    assert "│ ○ TP2: 120,000  · Close 50% · Not reached" in text
+    assert "│ 🏁 Result: +2.50%" in text
+    full = rec(status="CLOSED", open_size_percent=Decimal(0), exit_price=Decimal(95000),
+               closed_at=datetime(2026, 12, 23, 15, 40, tzinfo=timezone.utc),
+               events=[ev("FINAL_CLOSE", {"price": 95000, "reason": "SL_HIT", "mode": "AUTO"})])
+    text = face(full, 1243)
+    assert "│ ○ TP1: 110,000   · Close 50% · Not reached" in text
+    assert "│ 🏁 Result: -5.00%" in text
+
+
+def weighted(**over):
+    base = dict(
+        leverage_x=10, entry=Decimal(97000), stop_loss=Decimal(90000),
+        targets=NS(values=[NS(price=Decimal(110000), close_percent=25),
+                           NS(price=Decimal(115000), close_percent=25),
+                           NS(price=Decimal(120000), close_percent=25),
+                           NS(price=Decimal(125000), close_percent=25)]),
+        native_order_kind="PLAN", native_acceptance_revision="rev",
+        entry_plan_terms={"legs": [{"kind": "LIMIT", "price": "100000", "weight": "50"},
+                                   {"kind": "LIMIT", "price": "94000", "weight": "50"}],
+                          "close_interval_ms": None, "close_inclusive": True})
+    base.update(over)
+    return rec(**base)
+
+
+def plan_fill(leg, basis, funded, position):
+    return ev("ACTIVATED" if leg == 0 else "ENTRY_LEG_FILLED",
+              {"mode": "NATIVE_PLAN", "revision": "rev", "entry_basis": basis,
+               "funded_share": funded,
+               "plan_effect": {"kind": "FILL", "leg": leg, "position": position}})
+
+
+def test_weighted_partial_legs_and_complete():
+    partial = weighted(events=[plan_fill(0, "100000", "50", 0)])
+    text = face(partial, 1236)
+    assert "🟢 Active · ⚖️ Weighted" in text
+    assert "│ ① 🎯 Entry 1: 100,000 · 50% · Activated" in text
+    assert "│ ② 🎯 Entry 2: 94,000 · 50% · Pending" in text
+    assert "│ 🔭 Avg Entry on completion: 97,000" in text
+    assert "│ 📏 Stop Distance 10.00% from activated avg" in text
+    complete = weighted(events=[plan_fill(0, "100000", "50", 0),
+                                plan_fill(1, "97000", "100", 1)])
+    text = face(complete, 1236)
+    assert "│ ⚖️ Avg Entry: 97,000" in text
+    assert "Entry 1" not in text
+
+
+def test_weighted_closed_trailing():
+    r = weighted(status="CLOSED", open_size_percent=Decimal(0),
+                 exit_price=Decimal(101500), stop_loss=Decimal(101500),
+                 closed_at=datetime(2026, 12, 24, 6, 15, tzinfo=timezone.utc),
+                 events=[plan_fill(0, "100000", "50", 0), plan_fill(1, "97000", "100", 1),
+                         ev("TP1_HIT", {"price": 110000}), ev("TP2_HIT", {"price": 115000}),
+                         ev("SL_UPDATED", {"mode": "TRAILING", "new": "101500"}),
+                         ev("FINAL_CLOSE", {"price": 101500, "reason": "SL_HIT",
+                                            "mode": "NATIVE_PLAN", "revision": "rev", "result_basis": "WEIGHTED_EXITS",
+                                            "weighted_price_return_pct": "10.3100"})])
+    text = face(r, 1236)
+    assert "🏁 Closed · Trailing Stop · ⚖️ Weighted" in text
+    assert "│ ⚖️ Avg Entry: 97,000" in text
+    assert "│ 🔐 Trailing Stop: 101,500" in text
+    assert "│ ○ TP3: 120,000  · Close 25% · Not reached" in text
+    assert "│ 🏁 Result: +10.31%" in text
+
+
+def test_spot_market_active_and_closed_no_leverage_no_margin():
+    spot = rec(market="Spot", leverage_x=None, order_type="MARKET",
+               activated_at=datetime(2026, 12, 23, 9, 4, tzinfo=timezone.utc))
+    text = face(spot, 1237)
+    assert "🪙 Spot" in text and "🟢 Active · MARKET" in text
+    assert "│ 🎯 Entry: 100,000 · 09:04 UTC" in text
+    assert "│ 📏 Stop Distance 5.00%" in text
+    assert "Margin" not in text and "20x" not in text
+    closed = closed_tp(market="Spot", leverage_x=None)
+    text = face(closed, 1237)
+    assert "🪙 Spot" in text and "Margin" not in text and "🏁 Result: +15.00%" in text
+
+
+def test_terminal_pre_entry_admin_unproven():
+    when = datetime(2026, 12, 23, 13, 0, tzinfo=timezone.utc)
+    cases = [
+        ("PENDING_CANCELLED", 1238, "🚫 Cancelled before entry", "│ 🚫 No entry · No result"),
+        ("EXPIRED", 1239, "⌛ Expired without entry", "│ ⌛ No entry · No result"),
+        ("INVALIDATED", 1240, "⛔ Invalidated before entry", "│ ⛔ No entry · No result"),
+        ("ADMINISTRATIVE_CLOSE", 1241, "🗂️ Closed administratively",
+         "│ 🗂️ No market result recorded"),
+    ]
+    for kind, number, state, tail in cases:
+        r = rec(status="CLOSED", open_size_percent=Decimal(0), closed_at=when,
+                events=[ev(kind)])
+        text = face(r, number)
+        assert state in text and tail in text and "Result:" not in text.replace(tail, "")
+    unproven = rec(status="CLOSED", open_size_percent=Decimal(50), closed_at=when,
+                   events=[ev("PARTIAL", {"price": 110000, "lifecycle_close_percent": 50,
+                                          "mode": "AUTO"}),
+                           ev("FINAL_CLOSE", {"reason": "SL_HIT", "mode": "AUTO"})])
+    text = face(unproven, 1242)
+    assert "❔ Closed · Result Unproven" in text
+    assert "│ ❔ Result: Unproven · Exits incomplete" in text
+    assert "+0.00%" not in text
+
+
+def test_short_pending_active_partial_closed():
+    short = dict(side="SHORT", stop_loss=Decimal(105000),
+                 targets=NS(values=[NS(price=Decimal(90000), close_percent=50),
+                                    NS(price=Decimal(80000), close_percent=50)]))
+    text = face(rec(status="PENDING", **short), 1245)
+    assert "🛡️ #توصية #1245 · #BTCUSDT · 📉 SHORT" in text
+    assert "│ دخول إن صعد السعر إلى 100,000" in text
+    assert "│ 🛑 SL: 105,000" in text
+    partial = rec(open_size_percent=Decimal(50), profit_stop_mode="FIXED",
+                  profit_stop_active=True, profit_stop_price=Decimal(100000),
+                  events=[ev("TP1_HIT", {"price": 90000}),
+                          ev("PARTIAL", {"price": 90000, "lifecycle_close_percent": 50, "mode": "AUTO"})],
+                  **short)
+    text = face(partial, 1245)
+    assert "🟡 Active · LIMIT · 50% closed" in text
+    assert "│ 💰 Realized on total: +5.00%" in text
+
+
+def test_closed_manual_and_corrected():
+    manual = rec(status="CLOSED", open_size_percent=Decimal(0), exit_price=Decimal(108000),
+                 closed_at=datetime(2026, 12, 23, 11, 20, tzinfo=timezone.utc),
+                 events=[ev("FINAL_CLOSE", {"price": 108000, "reason": "MANUAL_CLOSE",
+                                            "mode": "MANUAL"})])
+    text = face(manual, 1246)
+    assert "🏁 Closed · Manual" in text and "│ 🏁 Result: +8.00%" in text
+    assert "│ ⚠️ Corrected · See Record" in face(rec(), 1247, corrected=True)
+
+
+def test_closed_trailing_scalar():
+    r = rec(status="CLOSED", open_size_percent=Decimal(0), exit_price=Decimal(106000),
+            stop_loss=Decimal(106000),
+            closed_at=datetime(2026, 12, 24, 6, 15, tzinfo=timezone.utc),
+            events=[ev("TP1_HIT", {"price": 110000}),
+                    ev("PARTIAL", {"price": 110000, "lifecycle_close_percent": 50, "mode": "AUTO"}),
+                    ev("SL_UPDATED", {"mode": "TRAILING", "new": "106000"}),
+                    ev("FINAL_CLOSE", {"price": 106000, "reason": "SL_HIT", "mode": "AUTO"})])
+    text = face(r, 1244)
+    assert "🏁 Closed · Trailing Stop" in text
+    assert "│ 🎯 Entry: 100,000 · 🔐 Trailing Stop: 106,000" in text
+    assert "│ 🏁 Result: +8.00%" in text
+
+
+def test_face_honesty_no_current_price_costs_log_internal():
+    text = face(rec(open_size_percent=Decimal(50),
+                    events=[ev("TP1_HIT", {"price": 110000}),
+                            ev("PARTIAL", {"price": 110000, "lifecycle_close_percent": 50,
+                                           "mode": "AUTO"})]))
+    for banned in ("Price:", "fees", "funding", "slippage", "Log:", "REC-", "AN-",
+                   "غير متاح", "<i>", "Unrealized"):
+        assert banned not in text
+
+
+def test_partial_unproven_realized_not_zero():
+    r = rec(open_size_percent=Decimal(50),
+            events=[ev("PARTIAL", {"price": "bad", "lifecycle_close_percent": 50, "mode": "AUTO"})])
+    assert "│ 💰 Realized on total: Unproven" in face(r)
+
+
+def test_event_reply_models_one_line_with_number_and_asset_tag():
+    cases = [
+        ("▶️", "تفعّلت التوصية عند 100,000", 1234),
+        ("✅", "تحقّق الهدف 1 عند 110,000", 1234),
+        ("🏆", "أُغلقت عند الهدف الأخير · النتيجة +15.00%", 1234),
+        ("🛑", "أُغلق المتبقي عند الوقف · النتيجة +2.50%", 1235),
+        ("🪜", "تفعّلت دفعة الدخول 1 عند 100,000", 1236),
+        ("⚖️", "اكتمل الدخول عند متوسط 97,000", 1236),
+        ("🔐", "فُعّل الوقف المتحرك عند 99,000", 1236),
+        ("🔐", "تقدّم الوقف المتحرك إلى 101,500", 1236),
+        ("🔐", "أُغلق المتبقي بالوقف المتحرك · النتيجة +10.31%", 1236),
+        ("✋", "أُغلقت يدوياً · النتيجة +8.00%", 1246),
+        ("⚠️", "تصحيح: لم يتحقّق الهدف 1 · السجل محدّث", 1247),
+    ]
+    for icon, phrase, number in cases:
+        line = append_display_number(event_line(icon, "BTCUSDT", "LONG", phrase), number)
+        assert line == f"{icon} #BTCUSDT LONG — {phrase} · #{number}"
+        assert "\n" not in line
+
+
+def test_keyboard_follow_and_record_no_refresh():
+    kb = public_channel_keyboard(7, "FixtureBot", scalar_delivery_id=88)
+    labels = [[b.text for b in row] for row in kb.inline_keyboard]
+    assert labels == [["👁️ متابعة التوصية", "🛡️ سجل التوصية"]]
+    assert all(b.callback_data is None for row in kb.inline_keyboard for b in row)
+    unbound = public_channel_keyboard(7, "FixtureBot")
+    assert [[b.text for b in row] for row in unbound.inline_keyboard] == [["👁️ متابعة التوصية"]]
+
+
+def test_realistic_live_market_prices():
+    # BTCUSDT 46,307 USDT live snapshot 2026-12-23 15:40 UTC (Finnhub/Binance);
+    # entry/stop/targets are a realistic recommendation around that market.
+    r = rec(status="PENDING", entry=Decimal(46300), stop_loss=Decimal(43985),
+            targets=NS(values=[NS(price=Decimal(48615), close_percent=50),
+                               NS(price=Decimal(50930), close_percent=50)]))
+    text = face(r, 1)
+    assert "│ دخول إن هبط السعر إلى 46,300" in text
+    assert "│ 🚀 TP1: 48,615   · Close 50%" in text
+    assert "│ 📏 Stop Distance 5.00% · 📐 R:R (TP1) 1:1.00" in text
+
+
+_user_seq = [990000]
+
+
+def _db_rec(session, asset="BTCUSDT"):
+    from capitalguard.infrastructure.db.models import Recommendation, User
+    _user_seq[0] += 1
+    user = User(telegram_user_id=_user_seq[0], username=f"face-owner-{_user_seq[0]}")
+    session.add(user)
+    session.flush()
+    row = Recommendation(analyst_id=user.id, asset=asset, side="LONG",
+                         entry=Decimal(46300), stop_loss=Decimal(43985),
+                         targets=[{"price": "48615", "close_percent": 50}])
+    session.add(row)
+    session.flush()
+    return row
+
+
+def test_display_number_sequential_per_channel_stable_never_reused(db_session):
+    from capitalguard.application.services.identity_service import IdentityService
+    from capitalguard.infrastructure.db.models import Channel
+
+    db_session.add(Channel(analyst_id=_db_rec(db_session).analyst_id,
+                           telegram_channel_id=-100111, username="cgtestlab",
+                           title="CG Test Lab Channel"))
+    first, second, third = _db_rec(db_session), _db_rec(db_session), _db_rec(db_session)
+    a = IdentityService.channel_face_identity(db_session, first.id, -100111, ensure=True)
+    b = IdentityService.channel_face_identity(db_session, second.id, -100111, ensure=True)
+    other = IdentityService.channel_face_identity(db_session, first.id, -100222, ensure=True)
+    assert (a["display_number"], b["display_number"]) == (1, 2)
+    assert other["display_number"] == 1  # sequence is per channel
+    assert a["channel_name"] == "CG Test Lab Channel"
+    assert a["channel_url"] == "https://t.me/cgtestlab"
+    # Stable across UPDATE/REPLY reads; re-ensure never renumbers.
+    again = IdentityService.channel_face_identity(db_session, first.id, -100111, ensure=True)
+    assert again["display_number"] == 1
+    # Deleting a ref never reuses its number: the counter only moves forward.
+    from capitalguard.infrastructure.db.models import RecommendationChannelRef
+    ref = db_session.query(RecommendationChannelRef).filter_by(
+        recommendation_id=second.id).one()
+    db_session.delete(ref)
+    db_session.flush()
+    c = IdentityService.channel_face_identity(db_session, third.id, -100111, ensure=True)
+    assert c["display_number"] == 3
+
+
+def test_private_channel_post_link_after_message_known(db_session):
+    from capitalguard.application.services.identity_service import IdentityService
+    from capitalguard.infrastructure.db.models import Channel
+
+    row = _db_rec(db_session)
+    db_session.add(Channel(analyst_id=row.analyst_id, telegram_channel_id=-100333,
+                           username=None, title="Private Lab"))
+    before = IdentityService.channel_face_identity(db_session, row.id, -100333, ensure=True)
+    assert before["channel_url"] is None
+    after = IdentityService.channel_face_identity(
+        db_session, row.id, -100333, message_id=45, ensure=True)
+    assert after["channel_url"] == "https://t.me/c/333/45"
+    assert after["display_number"] == before["display_number"]

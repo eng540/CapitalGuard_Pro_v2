@@ -113,3 +113,76 @@ class IdentityService:
         setattr(entity, "scope_code", scope_code)
         setattr(entity, "scoped_sequence", sequence)
         setattr(entity, "display_ref", IdentityService.display_ref(scope_code, kind, sequence) if scope_code else public_ref)
+
+    @classmethod
+    def ensure_channel_ref(cls, session: Session, recommendation_id: int, telegram_channel_id: int):
+        """The stable per-channel display identity, allocated atomically once.
+
+        The sequence is the channel face number (``#1234``): assigned at
+        first publication enqueue/delivery, never reused (the scoped counter
+        never decreases), stable across card edits and event replies.
+        """
+        from capitalguard.infrastructure.db.models.recommendation_channel_ref import (
+            RecommendationChannelRef)
+
+        catalog = cls.ensure_channel_catalog(session, telegram_channel_id)
+        ref = session.execute(
+            select(RecommendationChannelRef).where(
+                RecommendationChannelRef.recommendation_id == recommendation_id,
+                RecommendationChannelRef.channel_catalog_id == catalog.id,
+            )
+        ).scalar_one_or_none()
+        if ref is None:
+            ref = RecommendationChannelRef(
+                recommendation_id=recommendation_id,
+                channel_catalog_id=catalog.id,
+                channel_sequence=cls.channel_recommendation_sequence(session, catalog.id),
+            )
+            session.add(ref)
+            session.flush()
+        return ref
+
+    @classmethod
+    def channel_face_identity(cls, session: Session, recommendation_id: int,
+                              telegram_channel_id: int, *, message_id: int | None = None,
+                              ensure: bool = False) -> dict:
+        """Display number + channel name/link for one channel face render.
+
+        Name/link come from the channel record: the public ``t.me/<username>``
+        link when the channel has one, else the post link for members once
+        the post id is known. Nothing is manufactured from internal ids.
+        """
+        from capitalguard.infrastructure.db.models.recommendation import Channel
+        from capitalguard.infrastructure.db.models.recommendation_channel_ref import (
+            RecommendationChannelRef)
+
+        if ensure:
+            ref = cls.ensure_channel_ref(session, recommendation_id, telegram_channel_id)
+            display_number = ref.channel_sequence
+            catalog_title = session.execute(
+                select(ChannelCatalog.title).where(
+                    ChannelCatalog.id == ref.channel_catalog_id)
+            ).scalar_one_or_none()
+        else:
+            row = session.execute(
+                select(RecommendationChannelRef.channel_sequence, ChannelCatalog.title)
+                .join(ChannelCatalog,
+                      ChannelCatalog.id == RecommendationChannelRef.channel_catalog_id)
+                .where(RecommendationChannelRef.recommendation_id == recommendation_id,
+                       ChannelCatalog.telegram_channel_id == telegram_channel_id)
+            ).first()
+            display_number = row[0] if row else None
+            catalog_title = row[1] if row else None
+        channel = session.execute(
+            select(Channel.username, Channel.title).where(
+                Channel.telegram_channel_id == telegram_channel_id)
+        ).first()
+        username = channel[0] if channel else None
+        name = (channel[1] if channel else None) or catalog_title
+        if username:
+            url = f"https://t.me/{str(username).lstrip('@')}"
+        elif type(message_id) is int and message_id > 0 and str(telegram_channel_id).startswith("-100"):
+            url = f"https://t.me/c/{str(telegram_channel_id)[4:]}/{message_id}"
+        else:
+            url = None
+        return {"display_number": display_number, "channel_name": name, "channel_url": url}

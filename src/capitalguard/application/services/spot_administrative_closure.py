@@ -87,8 +87,11 @@ def _read(db, lifecycle, ids, actor, apply_key, *, lock):
     for row, review in zip(rows, reviewed, strict=True):
         event_key = lifecycle._stage_administrative_recommendation_close(db, row, now, actor, key, ids)
         channels = [c for c, _ in review[-1]]
+        from capitalguard.interfaces.formatting.channel_lifecycle import event_line
+        notice_text = event_line('🗂️', row.asset, row.side,
+                                 'أُغلقت إدارياً · لا نتيجة سوق مسجّلة')
         notices = outbox.enqueue_operation(db, row.id, channels, 'CLOSE', event_key,
-                                          payload={'text': NOTICE, 'administrative_scope_ids': list(ids)})
+                                          payload={'text': notice_text, 'administrative_scope_ids': list(ids)})
         pins = [(n.telegram_channel_id, (n.payload_json.get('lifecycle_reply_create_id'),
                                        n.payload_json.get('lifecycle_reply_to'))) for n in notices]
         if pins != review[-1]:

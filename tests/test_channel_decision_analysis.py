@@ -52,7 +52,7 @@ async def test_private_start_reads_published_source_for_a_verified_nonowner_with
     actor_id = actor.telegram_user_id
     reader = AsyncMock(return_value=NS(user=NS(id=actor_id), status='member'))
     keyboard = public_channel_keyboard(rec.id, 'FixtureBot', **({'plan_delivery_id': receipt.id} if kind == 'PLAN' else {'scalar_delivery_id': receipt.id}))
-    action = [button for row in keyboard.inline_keyboard for button in row if button.text == 'فتح التحليل'][0]
+    action = [button for row in keyboard.inline_keyboard for button in row if button.text == '🛡️ سجل التوصية'][0]
     token = action.url.split('start=')[1]
     assert keyboard.inline_keyboard[0][0].url.split('start=')[1].startswith('track_')
     message = NS(reply_text=AsyncMock(), reply_html=AsyncMock())
@@ -112,10 +112,10 @@ async def test_bound_channel_publish_and_close_keep_analysis_separate_from_track
     keyboard = public_channel_keyboard(rec.id, 'FixtureBot', **scoped)
     await notifier.post_to_channel(receipt.telegram_channel_id, rec, keyboard, **(scoped if kind == 'PLAN' else {}))
     public_text = notifier._send_text.await_args.args[1]
-    assert 'الهدف 1:' in public_text and 'الهدف 2:' in public_text and '37.5%' in public_text and '62.5%' in public_text
+    assert 'TP1:' in public_text and 'TP2:' in public_text and '37.5%' in public_text and '62.5%' in public_text
     assert not any(term in public_text for term in ('PRIVATE NOTE', 'Risk', 'Diff', 'العائد', 'النتيجة', 'startapp='))
-    assert 'فتح التحليل' in [item.text for line in notifier._send_text.await_args.args[2].inline_keyboard for item in line]
+    assert '🛡️ سجل التوصية' in [item.text for line in notifier._send_text.await_args.args[2].inline_keyboard for item in line]
     row.status = RecommendationStatusEnum.CLOSED
     closed = RecommendationRepository._to_entity(row)
     assert await notifier.edit_recommendation_card_by_ids(receipt.telegram_channel_id, 18, closed, **scoped)
-    assert [[item.text for item in line] for line in notifier._edit_text.await_args.args[3].inline_keyboard] == [['فتح التحليل']]
+    assert [[item.text for item in line] for line in notifier._edit_text.await_args.args[3].inline_keyboard] == [['👁️ متابعة التوصية', '🛡️ سجل التوصية']]

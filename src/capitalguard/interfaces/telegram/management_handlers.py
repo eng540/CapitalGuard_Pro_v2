@@ -68,16 +68,19 @@ from capitalguard.infrastructure.observability.swallow import log_swallowed as _
 log = logging.getLogger(__name__)
 
 async def _render_observed_card(context, rec, *, channel_refresh=False, channel_decision=False,
-                                include_recorded_close=False):
+                                include_recorded_close=False, display_number=None,
+                                channel_name=None, channel_url=None):
     notifier = getattr(context, 'bot_data', {}).get('services', {}).get('notifier')
     if isinstance(notifier, TelegramNotifier):
         return await notifier.render_trade_card(
             rec, context.bot.username, channel_refresh=channel_refresh,
             channel_decision=channel_decision, raise_on_error=channel_decision,
-            include_recorded_close=include_recorded_close)
+            include_recorded_close=include_recorded_close, display_number=display_number,
+            channel_name=channel_name, channel_url=channel_url)
     return await build_trade_card_text(
         rec, context.bot.username, raise_on_error=channel_decision, channel_decision=channel_decision,
-        include_recorded_close=include_recorded_close)
+        include_recorded_close=include_recorded_close, display_number=display_number,
+        channel_name=channel_name, channel_url=channel_url)
 
 
 class _MessageEditOutcome(Enum):
@@ -701,12 +704,21 @@ class PortfolioController:
                 kb = public_channel_keyboard(rec_id, context.bot.username, scalar_delivery_id=delivery_id,
                                              analysis_only=bool(delivery_id) and getattr(rec_entity, 'status', None) == 'CLOSED')
 
-            # The Arabic decision template is used with or without a bound
-            # analysis link. Recorded close details enter the refreshed card
-            # only when no link is bound; a linked card stays concise.
+            # Face 2k with this channel's number and channel link; the
+            # recorded result/reason are on the face, linked or not.
             has_analysis = has_channel_analysis(kb)
+            from capitalguard.application.services.identity_service import IdentityService
+            try:
+                identity = IdentityService.channel_face_identity(
+                    db_session, rec_id, query.message.chat_id,
+                    message_id=query.message.message_id, ensure=True)
+                db_session.commit()
+            except Exception as identity_exc:
+                _log_swallowed(log, "management_handlers:face_identity", identity_exc,
+                               level=logging.WARNING)
+                identity = {}
             text = await _render_observed_card(context, rec_entity, channel_refresh=True, channel_decision=True,
-                                               include_recorded_close=not has_analysis)
+                                               include_recorded_close=not has_analysis, **identity)
             outcome = await _edit_message_outcome(context.bot, query.message.chat_id, query.message.message_id, text, kb)
             if has_analysis:
                 message = {
@@ -715,22 +727,12 @@ class PortfolioController:
                 }.get(outcome, "تعذّر تحديث بطاقة التوصية.")
                 await query.answer(message)
                 return
-            has_price = getattr(rec_entity, "live_price", None) is not None
-            status = getattr(rec_entity, "status", None)
-            closed = getattr(status, "value", status) == "CLOSED"
             if outcome in {_MessageEditOutcome.MISSING, _MessageEditOutcome.FAILED}:
                 await query.answer("⚠️ تعذّر تحديث البطاقة")
             elif outcome is _MessageEditOutcome.UNCHANGED:
-                if has_price or closed:
-                    await query.answer("البطاقة محدثة بالفعل. لم يطرأ تغيير.")
-                else:
-                    await query.answer("لم تتغير البطاقة. سعر المنصة الموثّق غير متاح الآن.")
-            elif has_price:
-                await query.answer("✅ تم تحديث الأسعار")
-            elif closed:
-                await query.answer("✅ تم تحديث البطاقة")
+                await query.answer("البطاقة محدثة بالفعل. لم يطرأ تغيير.")
             else:
-                await query.answer("تم تحديث البطاقة. سعر المنصة الموثّق غير متاح الآن.")
+                await query.answer("✅ تم تحديث البطاقة")
             
         except Exception as e:
             _log_swallowed(log, "management_handlers:public_refresh", e, level=logging.ERROR)

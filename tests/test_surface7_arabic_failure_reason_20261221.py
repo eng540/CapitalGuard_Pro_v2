@@ -164,9 +164,8 @@ async def test_public_refresh_closed_unlinked_card_carries_recorded_close(monkey
     kwargs = bot.edit_message_text.await_args.kwargs
     assert (kwargs["chat_id"], kwargs["message_id"]) == (-101, 87)
     text = kwargs["text"]
-    assert "سبب الإغلاق: أُغلق المتبقي بالوقف" in text
-    assert "آخر سعر خروج مسجّل Last Exit: <code>95.000</code>" in text
-    assert "عائد سعري" in text and "-5.00%" in text and "Return" in text
+    assert "🏁 Closed" in text and "│ 🏁 Result: -5.00%" in text
+    assert "Last Exit" not in text and "الأساس:" not in text
     assert query.answer.await_args.args[0] == "✅ تم تحديث البطاقة"
 
 
@@ -182,11 +181,12 @@ async def test_public_refresh_closed_linked_card_stays_concise(monkeypatch):
     kwargs = bot.edit_message_text.await_args.kwargs
     assert (kwargs["chat_id"], kwargs["message_id"]) == (-101, 87)
     text = kwargs["text"]
-    for detail in ("سبب الإغلاق", "آخر سعر خروج", "عائد سعري", "الأساس:"):
+    assert "│ 🏁 Result: -5.00%" in text
+    for detail in ("سبب الإغلاق", "آخر سعر خروج", "الأساس:"):
         assert detail not in text, detail
     buttons = [b for row in kwargs["reply_markup"].inline_keyboard for b in row]
-    assert [b.text for b in buttons] == ["فتح التحليل"]
-    assert buttons[0].url == "https://t.me/FixtureBot?start=analysis_post_55"
+    assert [b.text for b in buttons] == ["👁️ متابعة التوصية", "🛡️ سجل التوصية"]
+    assert buttons[1].url == "https://t.me/FixtureBot?start=analysis_post_55"
     assert query.answer.await_args.args[0] == (
         "تم تحديث بطاقة التوصية. افتح التحليل للاطّلاع على التفاصيل.")
 
@@ -222,7 +222,7 @@ async def test_public_refresh_closed_before_entry_no_market_result(monkeypatch):
 
     assert lookups == [{"rec_id": 7, "channel_id": -101, "message_id": 87}]
     text = bot.edit_message_text.await_args.kwargs["text"]
-    assert "أُلغيت قبل التفعيل" in text
+    assert "🚫 Cancelled before entry" in text and "No entry · No result" in text
     for invented in ("سبب الإغلاق", "آخر سعر خروج", "عائد سعري", "الأساس:"):
         assert invented not in text, invented
     assert query.answer.await_args.args[0] == "✅ تم تحديث البطاقة"

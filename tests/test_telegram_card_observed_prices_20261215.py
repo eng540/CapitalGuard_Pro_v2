@@ -121,7 +121,8 @@ async def test_live_client_to_real_notifier_paths_are_venue_isolated_and_do_not_
     spot, futures = _rec(market='Spot'), _rec(market='Futures')
     stamp = int(datetime.now(timezone.utc).timestamp() * 1000)
     assert await notifier.edit_recommendation_card_by_ids(-301, 42, spot)
-    assert 'السعر المرصود: ⚪ غير متاح' in notifier._edit_text.await_args.args[2]  # no streamer in this process
+    # Face 2k: no observed/current price on the channel card at all.
+    assert 'السعر المرصود' not in notifier._edit_text.await_args.args[2]
     alert.streamer = streamer
     native_tick = dict(symbol='BTCUSDT', price='92', venue_ts=stamp, replay=False)
     await streamer.client._emit(dict(native_tick, price='97'))
@@ -133,21 +134,21 @@ async def test_live_client_to_real_notifier_paths_are_venue_isolated_and_do_not_
     await streamer.spot_client._emit(dict(native_tick, price='99', venue_ts=stamp-1))
     await streamer.spot_client._emit(dict(native_tick, price='87', symbol='ETHUSDT'))
     assert await notifier.post_to_channel(-301, spot) == (-301, 42)
-    assert 'السعر المرصود: <code>92.000</code>' in notifier._send_text.await_args.args[1]
+    assert 'السعر المرصود' not in notifier._send_text.await_args.args[1]
     assert await notifier.edit_recommendation_card_by_ids(-301, 42, spot)
-    assert 'السعر المرصود: <code>92.000</code>' in notifier._edit_text.await_args.args[2]
+    assert 'السعر المرصود' not in notifier._edit_text.await_args.args[2]
     assert await notifier.edit_recommendation_card_by_ids(-301, 42, futures)
-    assert 'السعر المرصود: <code>97.000</code>' in notifier._edit_text.await_args.args[2]
+    assert 'السعر المرصود' not in notifier._edit_text.await_args.args[2]
     assert await notifier.edit_recommendation_card_by_ids(-301, 42, _rec(market=None))
-    assert 'السعر المرصود: ⚪ غير متاح' in notifier._edit_text.await_args.args[2]
+    assert 'السعر المرصود' not in notifier._edit_text.await_args.args[2]
     await streamer.spot_client._emit({'control': 'resync_start', 'symbol': 'BTCUSDT'})
     await streamer.spot_client._emit(dict(native_tick, replay=True))
     assert await notifier.post_to_channel(-301, spot) == (-301, 42)
     assert 'السعر المرصود' not in notifier._send_text.await_args.args[1]
     assert await notifier.edit_recommendation_card_by_ids(-301, 42, spot)
-    assert 'السعر المرصود: ⚪ غير متاح' in notifier._edit_text.await_args.args[2]
+    assert 'السعر المرصود' not in notifier._edit_text.await_args.args[2]
     assert await notifier.edit_recommendation_card_by_ids(-301, 42, futures)
-    assert 'السعر المرصود: <code>97.000</code>' in notifier._edit_text.await_args.args[2]
+    assert 'السعر المرصود' not in notifier._edit_text.await_args.args[2]
     assert streamer.price_queue.qsize() == 10  # display observer did not suppress routing
     provider.assert_not_awaited()
 

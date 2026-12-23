@@ -156,3 +156,56 @@ def recorded_recommendation_result(recommendation: Any) -> tuple[bool, Optional[
             or weighted != quantize_native_return(weighted)):
         return True, None
     return True, weighted
+
+
+def active_partial_realized(rec: Any) -> Optional[dict]:
+    """Realized price return ON THE TOTAL position from recorded partial exits.
+
+    The one Core calculation behind the channel face's partial line
+    (``Realized on total``) and its closed share. Reads only recorded
+    ``PARTIAL`` events: scalar rows carry ``price`` + ``lifecycle_close_percent``
+    (share of the original position) measured against the effective entry;
+    plan rows are provable only when every partial was recorded at a fully
+    funded entry (``funded_share == 100``) against its recorded
+    ``entry_basis``. Anything malformed, inconsistent with the recorded
+    remaining size, or not fully funded returns ``None`` (unproven) — the
+    presenter then shows no realized number rather than inventing one.
+    """
+    events = getattr(rec, "events", None) or ()
+    partials = [e for e in events if getattr(e, "event_type", None) == "PARTIAL"]
+    if not partials:
+        return None
+    side = getattr(rec, "side", None)
+    side = getattr(side, "value", side)
+    from capitalguard.domain.financial_metrics import effective_entry
+
+    entry = effective_entry(rec)
+    closed = Decimal(0)
+    realized = Decimal(0)
+    for event in partials:
+        data = getattr(event, "event_data", None)
+        if not isinstance(data, dict):
+            return None
+        price = _d(data.get("price"))
+        if data.get("mode") == "NATIVE_PLAN":
+            effect = data.get("plan_effect")
+            share = _d(effect.get("close_share")) if isinstance(effect, dict) else None
+            basis_entry = _d(data.get("entry_basis"))
+            if _d(data.get("funded_share")) != Decimal(100) or basis_entry is None:
+                return None
+        else:
+            share = _d(data.get("lifecycle_close_percent"))
+            basis_entry = entry
+        if price is None or share is None or not (Decimal(0) < share <= Decimal(100)):
+            return None
+        leg_return = price_return_pct(basis_entry, price, side)
+        if leg_return is None:
+            return None
+        closed += share
+        realized += leg_return * share / Decimal(100)
+    if closed <= 0 or closed > Decimal(100):
+        return None
+    remaining = _d(getattr(rec, "open_size_percent", None))
+    if remaining is not None and abs((Decimal(100) - closed) - remaining) > Decimal("0.05"):
+        return None
+    return {"closed_share": closed, "realized_on_total_pct": realized}
