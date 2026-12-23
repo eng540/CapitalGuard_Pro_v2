@@ -47,6 +47,11 @@ const reasons: Record<string, string> = {
   HISTORICAL_WINDOW_NOT_FINISHED: "لم تكتمل نافذة المحاكاة بعد", AUDIT_TIME_BUDGET: "انتهت مهلة التدقيق",
   EXTRACTION_RATE_LIMITED: "بلغ القارئ حد المعدل", EXTRACTION_UNAVAILABLE: "لم تتوفر نتيجة قراءة",
   STANDALONE_LEVELS_NOT_PROVEN: "تعذر إثبات مستويات توصية مستقلة",
+  DIRECTION_MISSING: "لم يُذكر اتجاه الصفقة في المنشور",
+  DIRECTION_CONFLICTING: "اتجاه الصفقة متعارض في المنشور",
+  ASSET_MISSING: "لم يُذكر أصل التداول في المنشور",
+  TARGET_PRICE_MISSING: "هدف مذكور بلا سعر",
+  MESSAGE_KIND_PLAN_CONFLICT: "نوع المنشور يتعارض مع شروط خطة مذكورة فيه",
   REPLAY_GATE_BLOCKED: "لم يجتز شروط المحاكاة", CORE_REPLAY_UNAVAILABLE: "تعذّرت المحاكاة",
   REPLAY_NOT_FULLY_RESOLVED: "بيانات أو نتيجة المحاكاة غير مكتملة", NO_REPLAY_RECORDED: "لا توجد محاكاة مسجلة",
   CLOSED_STOP: "أُغلقت عند الوقف", CLOSED_TARGETS: "أُغلقت عند الأهداف", FINAL_CLOSE: "إغلاق نهائي مسجل",
@@ -227,6 +232,8 @@ const detailedAuditReasons = {
   READER_ATTEMPTS_EXHAUSTED: ["EXTRACTION_UNAVAILABLE", "استُنفدت محاولات قراءة هذا المنشور دون نتيجة يمكن استخدامها. لم يُحكم على محتواه."],
   READER_NO_STANDALONE_PLAN: ["STANDALONE_LEVELS_NOT_PROVEN", `لم تُقرأ من المنشور توصية مستقلة تجمع ${requiredTradeTerms}. لا محاكاة ولا حكم على الأداء.`],
   READER_TERMS_NOT_VERIFIED: ["STANDALONE_LEVELS_NOT_PROVEN", `لم يثبت من المنشور كل ما تحتاجه المحاكاة: ${requiredTradeTerms}. لا حكم على الأداء.`],
+  RESUME_SEND_LIMIT: ["EXTRACTION_UNAVAILABLE", "بلغ هذا المنشور حد إرسالات القراءة المسموح في هذه الجولة. لم يُحكم على محتواه."],
+  OWNER_PAUSED: ["EXTRACTION_UNAVAILABLE", "أوقف المالك التدقيق قبل قراءة هذا المنشور. لم يُحكم على محتواه."],
 } as const satisfies Record<NonNullable<PublicAuditItem["audit_detail"]>, readonly [string, string]>;
 
 const whyNoVerdict = new Map<string, string>([
@@ -235,6 +242,11 @@ const whyNoVerdict = new Map<string, string>([
   ["EXTRACTION_UNAVAILABLE", "لم يحفظ هذا الإيصال سبب التعذّر بالتفصيل. لا يمكن اعتباره حكماً على المحتوى."],
   ["EXTRACTION_RATE_LIMITED", "بلغت خدمة القراءة حد الطلبات. لا يسجل هذا الإيصال هل أُرسل هذا المنشور إليها."],
   ["STANDALONE_LEVELS_NOT_PROVEN", `تحتاج المحاكاة إلى ${requiredTradeTerms}. لا يحدد هذا الإيصال أي الشروط لم تثبت.`],
+  ["DIRECTION_MISSING", "قُرئ المنشور ولم يثبت فيه اتجاه شراء أو بيع، فلا محاكاة."],
+  ["DIRECTION_CONFLICTING", "قُرئ المنشور واتجاهه متعارض، فلا يُختار اتجاه بالتخمين ولا محاكاة."],
+  ["ASSET_MISSING", "قُرئ المنشور ولم يثبت فيه أصل التداول، فلا محاكاة."],
+  ["TARGET_PRICE_MISSING", "قُرئ المنشور وفيه هدف بلا سعر مثبت، فلا تكتمل شروط المحاكاة."],
+  ["MESSAGE_KIND_PLAN_CONFLICT", "قُرئ المنشور ونوعه يتعارض مع شروط خطة مذكورة فيه، فلا محاكاة ولا استبعاد مثبت."],
   ["NO_STATED_STOP_UNDEFINED_RISK", "الناقص هو وقف الخسارة المكتوب. لا يمكن إثبات حدود المخاطرة."],
   ["PERCENT_TARGET_NOT_PROVEN", "لا يوجد دخول مثبت يصلح لتحويل النسبة إلى هدف سعري."],
   ["PERCENT_TARGET_AMBIGUOUS", "تحتاج المحاكاة إلى هدف سعري أو إلى نسبة تحدد صراحة ما تقيسه ومن أي دخول."],

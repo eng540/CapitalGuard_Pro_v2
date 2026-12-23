@@ -62,6 +62,7 @@ const auditItem = z.object({
     "PUBLIC_TEXT_MISSING", "PUBLISH_TIME_MISSING", "PUBLIC_TEXT_AND_TIME_MISSING", "SOURCE_RECORD_UNUSABLE",
     "READER_NOT_AVAILABLE", "READ_SKIPPED_UNAVAILABLE", "READER_REQUEST_LIMIT", "READ_SKIPPED_REQUEST_LIMIT",
     "READER_OUTPUT_UNUSABLE", "READER_TIMED_OUT", "READER_NOT_COMPLETED", "READER_ATTEMPTS_EXHAUSTED", "READER_NO_STANDALONE_PLAN", "READER_TERMS_NOT_VERIFIED",
+    "RESUME_SEND_LIMIT", "OWNER_PAUSED",
   ]).optional().catch(undefined),
   published_at: z.string().nullable().optional(), source_uri: z.string().optional(),
   linked_message_id: z.string().optional(), claim_vs_replay: z.string().optional(),

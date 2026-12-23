@@ -872,4 +872,36 @@ describe("saved failure stage breakdown", () => {
     expect(container.textContent).not.toContain("غير مقروء");
     expect(mock.start).not.toHaveBeenCalled();
   });
+
+  it("shows_distinct_saved_partial_term_reasons_in_stage_and_receipt_rows", () => {
+    const zeroStage = { count: 0, reasons: {} };
+    const partial: PublicChannelAudit = { ...saved,
+      report: { ...saved.report, observed: 2, denominator: 2, excluded: 0,
+        non_auditable: 2, fully_replayed: 0, coverage: { numerator: 0, denominator: 2 },
+        exclusion_reasons: {},
+        non_auditable_reasons: { DIRECTION_MISSING: 1, TARGET_PRICE_MISSING: 1 },
+        failure_breakdown: { total: 2, stages: {
+          READER: zeroStage, REPLAY: zeroStage, OTHER_OR_UNKNOWN: zeroStage,
+          BUDGET: { ...zeroStage, budget_evidence: { NO_SEND_PROVEN: 0, SAVED_RESPONSE: 0,
+            SENT_NO_SAVED_RESPONSE: 0, EVIDENCE_INSUFFICIENT: 0 } },
+          SOURCE_OR_TERMS: { count: 2, reasons: { DIRECTION_MISSING: 1, TARGET_PRICE_MISSING: 1 } },
+        } } },
+      items: [
+        { message_id: "61", state: "NON_AUDITABLE", reason: "DIRECTION_MISSING", failure_stage: "SOURCE_OR_TERMS" },
+        { message_id: "62", state: "NON_AUDITABLE", reason: "TARGET_PRICE_MISSING", failure_stage: "SOURCE_OR_TERMS" },
+      ] };
+    const { container } = render(<ChannelAuditResult result={partial} />);
+    // Both proven partial-term reasons are named distinctly under one stage,
+    // never collapsed into the unknown fallback.
+    expect(screen.getByText("نص المنشور أو شروطه غير المثبتة: 2")).toBeTruthy();
+    expect(screen.getByText("لم يُذكر اتجاه الصفقة في المنشور: 1")).toBeTruthy();
+    expect(screen.getByText("هدف مذكور بلا سعر: 1")).toBeTruthy();
+    expect(container.textContent).not.toContain("سبب آخر مسجل");
+    const directionRow = within(document.getElementById("audit-91-post-61")!);
+    expect(directionRow.getByText("لم يُذكر اتجاه الصفقة في المنشور")).toBeTruthy();
+    expect(directionRow.getByText("مرحلة تعذر التدقيق: نص المنشور أو شروطه غير المثبتة")).toBeTruthy();
+    const targetRow = within(document.getElementById("audit-91-post-62")!);
+    expect(targetRow.getByText("هدف مذكور بلا سعر")).toBeTruthy();
+    expect(mock.start).not.toHaveBeenCalled();
+  });
 });
