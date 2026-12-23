@@ -690,7 +690,7 @@ describe("Historical zero-result presentation", () => {
     render(<IntakeBatchView batch={{id:19,ref:"HB-19",status:"REVIEW_REQUIRED",source_kind:"MANUAL_ADMIN_IMPORT",
       total_records:1,accepted_records:1,rejected_records:0,processed_count:1,changed_count:0,result_status:"NO_CHANGE",created_at:null,items:[item]}} onRefresh={vi.fn()} />);
     fireEvent.click(screen.getByRole("button", {name:"بطاقة يدوية موثقة"}));
-    for (const name of ["الأصل", "الدخول", "وقف الخسارة", /الأهداف/]) expect(screen.getByRole("textbox", {name})).toBeTruthy();
+    for (const name of ["الأصل", "الدخول", "وقف الخسارة Stop Loss", /الأهداف/]) expect(screen.getByRole("textbox", {name})).toBeTruthy();
     expect((screen.getByRole("combobox", {name:"الاتجاه"}) as HTMLSelectElement).value).toBe("");
     expect((screen.getByRole("combobox", {name:"السوق"}) as HTMLSelectElement).value).toBe("");
     fireEvent.change(screen.getByRole("combobox", {name:"السوق"}), {target:{value:"FUTURES"}});
