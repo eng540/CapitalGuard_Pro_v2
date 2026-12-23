@@ -1367,7 +1367,10 @@ def _replay_existing_engines(session, *, batch, receipt, record, provider=None, 
 # bounded facts reach the saved audit; no provider payload, trace or text.
 _READER_STOP_CODES = frozenset({"SINGLE_TRUTH_NOT_CONFIGURED", "SINGLE_TRUTH_READER_DISABLED", "AI_NOT_CONFIGURED"})
 _UNUSABLE_READER_OUTPUT = frozenset({"AI_MALFORMED_OUTPUT", "BAD_REPLY", "AI_UNUSABLE_DATA",
-                                     "AI_INCONSISTENT_DATA", "SINGLE_TRUTH_UNREADABLE"})
+                                     "AI_INCONSISTENT_DATA", "SINGLE_TRUTH_UNREADABLE",
+                                     # Empty success is not an explicit no-signal
+                                     # answer: provider-unread, never counted read.
+                                     "AI_EMPTY_SUCCESS"})
 
 
 def _missing_public_source(receipt):
