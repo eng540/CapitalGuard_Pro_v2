@@ -702,3 +702,29 @@ def test_expiry_sweep_never_closes_activated_rec(db_session):
     assert expire_due_pending(db_session, datetime(2026, 12, 23, tzinfo=timezone.utc)) == 0
     db_session.refresh(row)
     assert row.status.value == "ACTIVE"
+
+
+def test_plan_expiry_reply_and_update_enqueue_in_same_transaction(db_session):
+    from unittest.mock import MagicMock
+    from capitalguard.domain.entry_plan import EntryPlan
+    from capitalguard.application.services.publication_outbox_service import PublicationOutboxService
+    from capitalguard.infrastructure.db.models import PublicationDelivery, RecommendationEvent
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
+    row = _db_rec(db_session)
+    row.market, row.side = "Spot", "LONG"
+    row.native_order_kind = "PLAN"
+    row.native_acceptance_revision = "telegram-plan:expiry-fixture"
+    row.entry_plan_terms = EntryPlan.from_terms([{"price": 46307}]).as_terms()
+    row.status = row.status.CLOSED
+    db_session.add(RecommendationEvent(recommendation_id=row.id, event_type="EXPIRED",
+                                       event_data={"valid_until": "2026-12-23T00:00:00+00:00"}))
+    db_session.flush()
+    notifier = MagicMock(); notifier.bot_username = "FixtureBot"
+    outbox = PublicationOutboxService(RecommendationRepository(), notifier)
+    reply = outbox.enqueue_operation(db_session, row.id, [-100111], "REPLY", f"expired:{row.id}",
+                                     payload={"text": "x"})
+    update = outbox.enqueue_operation(db_session, row.id, [-100111], "UPDATE", f"expired-card:{row.id}")
+    assert len(reply) == 1 and len(update) == 1
+    ops = {d.operation for d in db_session.query(PublicationDelivery)
+           .filter_by(recommendation_id=row.id).all()}
+    assert ops == {"REPLY", "UPDATE"}

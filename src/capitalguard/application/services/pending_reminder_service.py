@@ -179,7 +179,7 @@ def expire_due_pending(session: Session, now: datetime, notifier=None) -> int:
                         .filter_by(recommendation_id=rec.id).all()]
             if channels:
                 outbox.enqueue_operation(
-                    session, rec.id, channels, "CLOSE", f"expired:{rec.id}",
+                    session, rec.id, channels, "REPLY", f"expired:{rec.id}",
                     payload={"text": event_line('⌛', rec.asset, rec.side,
                                                 'انتهت صلاحية التوصية دون دخول · لا نتيجة')})
                 outbox.enqueue_operation(

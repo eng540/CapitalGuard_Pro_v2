@@ -2548,7 +2548,7 @@ class AlertService:
                                             outbox = PublicationOutboxService(
                                                 self.repo, self.lifecycle_service.notifier)
                                             outbox.enqueue_operation(
-                                                session, item_id, channels, "CLOSE",
+                                                session, item_id, channels, "REPLY",
                                                 f"expired:{item_id}",
                                                 payload={"text": event_line(
                                                     '⌛', row.asset, row.side,

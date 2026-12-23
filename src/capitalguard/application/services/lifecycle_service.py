@@ -2592,7 +2592,7 @@ class LifecycleService:
             if channels and getattr(self, 'notifier', None) is not None:
                 outbox = PublicationOutboxService(self.repo, self.notifier)
                 outbox.enqueue_operation(
-                    session, rec.id, channels, "CLOSE", f"expired:{rec.id}",
+                    session, rec.id, channels, "REPLY", f"expired:{rec.id}",
                     payload={"text": event_line(
                         '⌛', rec.asset, rec.side,
                         'انتهت صلاحية التوصية دون دخول · لا نتيجة')})

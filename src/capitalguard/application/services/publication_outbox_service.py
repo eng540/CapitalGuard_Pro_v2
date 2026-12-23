@@ -228,6 +228,17 @@ class PublicationOutboxService:
 
     @staticmethod
     def _plan_notice_text(session, recommendation_id, revision, payload, event_key):
+        if event_key == f'expired:{recommendation_id}':
+            expired = (session.query(RecommendationEvent)
+                       .filter_by(recommendation_id=recommendation_id, event_type='EXPIRED')
+                       .order_by(RecommendationEvent.id.desc()).first())
+            if expired is None:
+                return None
+            identity = session.query(Recommendation.asset, Recommendation.side).filter(
+                Recommendation.id == recommendation_id).one_or_none()
+            asset, side = identity if identity else (None, None)
+            return event_line('⌛', asset, side,
+                              'انتهت صلاحية التوصية دون دخول · لا نتيجة')
         event_id = payload.get('plan_event_id') if isinstance(payload, dict) else None
         if not _valid_post_id(event_id) or event_key != f'plan-event:{event_id}' or _ordered_spot_payload(payload):
             return None
