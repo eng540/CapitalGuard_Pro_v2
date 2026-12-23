@@ -142,7 +142,7 @@ async def test_review_exact_apply_timestamps_partial_size_outbox_and_restart(reg
     rows = env.s.query(PublicationDelivery).filter_by(recommendation_id=env.rec_id).all()
     notices = [r for r in rows if r.operation in ('REPLY', 'CLOSE')]
     assert len(rows) == 5 and len(notices) == 3
-    assert all(r.telegram_channel_id == CHANNEL and 'سُجّل بعد مراجعة أسعار سابقة' in r.payload_json['text'] and 'UTC' not in r.payload_json['text'] and r.payload_json['ordered_spot_reply_to'] == 20 for r in notices)
+    assert all(r.telegram_channel_id == CHANNEL and 'سُجّل بمراجعة تاريخية' in r.payload_json['text'] and 'UTC' not in r.payload_json['text'] and r.payload_json['ordered_spot_reply_to'] == 20 for r in notices)
     assert len({r.idempotency_key for r in rows}) == len(rows)
     recreated = StaleRecommendationClosureService(env.life, MagicMock())
     result = await recreated.ordered_spot(env.rec_id, end=END, apply_key=reviewed['proof_key'], provider=inputs)
@@ -207,7 +207,7 @@ async def test_ordered_notification_claim_once_even_after_lost_ack_or_restart(re
     if ack == 'crash':
         notifier.post_notification_reply.assert_not_awaited()
     else:
-        notifier.post_notification_reply.assert_awaited_once_with(CHANNEL, 20, 'late', require_reply=True)
+        notifier.post_notification_reply.assert_awaited_once_with(CHANNEL, 20, 'late · #1', require_reply=True)
     if ack != 'sent':
         assert row.last_error == 'ORDERED_SPOT_SEND_UNCONFIRMED'
 
@@ -347,7 +347,7 @@ async def test_reconciliation_transport_requires_exact_reply_no_standalone_fallb
     notifier = TelegramNotifier.__new__(TelegramNotifier)
     notifier.bot = MagicMock()
     notifier.bot.send_message = AsyncMock(side_effect=BadRequest('message to reply not found'))
-    assert await notifier.post_notification_reply(CHANNEL, 20, 'late', require_reply=True) is False
+    assert await notifier.post_notification_reply(CHANNEL, 20, 'late · #1', require_reply=True) is False
     notifier.bot.send_message.assert_awaited_once()
     kwargs = notifier.bot.send_message.await_args.kwargs
     assert kwargs['chat_id'] == CHANNEL

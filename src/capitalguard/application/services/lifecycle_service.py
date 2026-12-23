@@ -707,7 +707,7 @@ class LifecycleService:
         return close_event_data
 
     @staticmethod
-    def _channel_total_notice(session, rec, icon, phrase, *, historical=False):
+    def _channel_total_notice(session, rec, icon, phrase, *, historical=False, unproven=False):
         """One-line close reply; the result shows only when Core measured it."""
         from capitalguard.application.services.result_card_service import recommendation_recorded_result, stored_result_card_model
 
@@ -726,9 +726,13 @@ class LifecycleService:
                                          entry=basis_record.entry if outcome['derive_allowed'] else None,
                                          side=rec.side if outcome['derive_allowed'] else None)
         if model['availability'] == 'MEASURED':
-            phrase += f" · النتيجة {face_percent(model['value'])}"
+            phrase += f" · النتيجة الكلية {face_percent(model['value'])}"
+            if any(e.event_type == 'PARTIAL' for e in events):
+                phrase += ' · الأساس: أسعار الخروج بحسب حصة كل جزء مغلق · الحجم المتبقي 0%'
         if historical:
             phrase += ' · سُجّل بمراجعة تاريخية'
+        if unproven:
+            phrase += ' · لا يثبت تنفيذ صفقة'
         return event_line(icon, rec.asset, rec.side, phrase)
 
     @staticmethod
@@ -920,7 +924,9 @@ class LifecycleService:
         historical = getattr(venue_crossing, "source", None) == "ORDERED_REPLAY_AGGTRADE"
         # No outbox means no public delivery. Keep the existing notify_reply diagnostic
         # without making the lifecycle transaction load a result solely for that diagnostic.
-        text = (self._channel_total_notice(db_session, rec, icon, title, historical=historical)
+        text = (self._channel_total_notice(
+                    db_session, rec, icon, title, historical=historical,
+                    unproven=((crossing_fields or {}).get('venue_crossing') or {}).get('status') == 'UNAVAILABLE')
                 if self.outbox_service else event_line(icon, rec.asset, rec.side, title))
         await self.notify_reply(
             rec.id,
@@ -1193,7 +1199,7 @@ class LifecycleService:
                     actual, _, _ = self._stage_recommendation_partial(session, rec, amount, effect.price, mode=mode,
                                                                          evidence=evidence, event_at=at)
                     notify(sequence, self._channel_partial_notice(session, rec, manual=False,
-                           closed_share=actual), suffix=':partial')
+                           closed_share=actual) + ' · سُجّل بمراجعة تاريخية', suffix=':partial')
             else:
                 if effect.kind not in ('STOP', 'FINAL_TARGET'):
                     raise ValueError('Unrecognized ordered Spot effect')
@@ -1443,8 +1449,17 @@ class LifecycleService:
         if not active:
             msg = event_line('🔐', rec.asset, rec.side, 'أُلغي إعداد وقف الحماية')
         elif rec.profit_stop_mode == "TRAILING":
+            _tv = getattr(rec, 'profit_stop_trailing_value', None)
+            _unit = getattr(rec, 'profit_stop_trailing_unit', None)
+            _value_phrase = ''
+            if _tv is not None:
+                _value_phrase = (f' · يتبع السعر بمسافة {face_price(_tv)}'
+                                 if _unit == 'price_distance'
+                                 else f' · {_tv:g}% أسفل أعلى سعر وصل إليه'
+                                 if str(rec.side).upper() == 'LONG'
+                                 else f' · {_tv:g}% أعلى أدنى سعر وصل إليه')
             msg = event_line('🔐', rec.asset, rec.side,
-                             f'فُعّل الوقف المتحرك عند {face_price(rec.stop_loss)}')
+                             f'فُعّل الوقف المتحرك عند {face_price(rec.stop_loss)}' + _value_phrase)
             _strategy_ref = False
         else:
             msg = event_line('🔒', rec.asset, rec.side, 'عُدّل إعداد وقف الحماية · السجل محدّث')
@@ -2554,7 +2569,7 @@ class LifecycleService:
         if channels:
             key = f'native:{rec.native_acceptance_revision}:{item.observation.sequence}:{item.target_index or "stop"}'
             weighted = result.get('weighted_price_return_pct')
-            result_suffix = f' · النتيجة {face_percent(weighted)}' if weighted is not None else ''
+            result_suffix = f' · النتيجة الكلية {face_percent(weighted)}' if weighted is not None else ''
             if item.kind == 'STOP':
                 icon = '🛑'
                 phrase = ('أُغلق المتبقي عند الوقف' if allocated is not None and result.get('closed_pct') not in (None, allocated)

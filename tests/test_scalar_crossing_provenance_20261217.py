@@ -102,8 +102,8 @@ async def test_point_ticks_keep_their_causal_print_on_activation_target_partial_
             }, f'{market} worker dropped originating print for {row.event_type}: {row.event_data}'
             assert row.event_timestamp.replace(tzinfo=UTC) != datetime.fromisoformat(seen)
         body = assert_anchored_notice(env, rows[-1])
-        assert 'أُغلقت التوصية عند الوقف' in body and 'النتيجة الكلية' in body and '-0.50%' in body
-        assert 'أسعار الخروج بحسب حصة كل جزء مغلق' in body and '<code>0%</code>' in body
+        assert 'عند الوقف' in body and 'النتيجة الكلية' in body and '-0.50%' in body
+        assert 'أسعار الخروج بحسب حصة كل جزء مغلق' in body and 'الحجم المتبقي 0%' in body
         assert stop[0] not in body and 'وقت المكان' not in body and 'UTC' not in body
         assert len([d for d in notices(env) if 'تحقّق الهدف 1' in d.payload_json['text']]) == 1
     finally:
@@ -124,7 +124,7 @@ async def test_stop_missing_or_collapsed_proof_is_explicit_never_synthesized(reg
         assert row.event_type == 'FINAL_CLOSE' and row.event_data['reason'] == 'SL_HIT'
         assert row.event_data.get('venue_crossing') == {'status': 'UNAVAILABLE', 'reason': reason}
         body = assert_anchored_notice(env, row)
-        assert 'أُغلقت التوصية عند الوقف' in body and 'لا يثبت تنفيذ صفقة' in body
+        assert 'عند الوقف' in body and 'لا يثبت تنفيذ صفقة' in body
         assert 'وقت المكان' not in body and 'aggTrade' not in body and '2026-12-16T' not in body
     finally:
         await env.stop()
@@ -144,7 +144,7 @@ async def test_ordered_replay_point_is_retained_but_not_labeled_live(registry, m
         assert crossing['observed_at_utc'] == seen and crossing['agg_trade_id'] == sequence
         assert crossing['source'] == 'ORDERED_REPLAY_AGGTRADE'
         body = assert_anchored_notice(env, row)
-        assert 'سُجّل بعد مراجعة أسعار سابقة' in body and seen not in body
+        assert 'سُجّل بمراجعة تاريخية' in body and seen not in body
     finally:
         await env.stop()
 

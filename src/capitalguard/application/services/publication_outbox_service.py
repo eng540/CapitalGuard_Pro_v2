@@ -3,6 +3,7 @@ import json
 import inspect
 import logging
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Any, Dict, Iterable, List, Optional
 
 from sqlalchemy import event, func
@@ -25,7 +26,7 @@ from capitalguard.application.services.publication_pickup_trace import PickupSca
 from capitalguard.domain.ports import NotificationReplyAnchorUnavailable, TelegramReplyOriginalNotFound
 from capitalguard.infrastructure.db.uow import session_scope
 from capitalguard.interfaces.formatting.channel_lifecycle import (
-    append_display_number, event_line, face_percent, face_price)
+    append_display_number, event_line, face_percent, face_price, face_share)
 from capitalguard.infrastructure.observability.metrics import (
     OUTBOX_ATTEMPTS_TOTAL,
     OUTBOX_DELIVERIES_TOTAL,
@@ -255,27 +256,44 @@ class PublicationOutboxService:
             Recommendation.id == recommendation_id).one_or_none()
         asset, side = identity if identity else (None, None)
         weighted = data.get('weighted_price_return_pct')
-        result_suffix = f' · النتيجة {face_percent(weighted)}' if weighted is not None else ''
+        result_suffix = f' · النتيجة الكلية {face_percent(weighted)}' if weighted is not None else ''
+        # Remaining size truth on the one line: funded share for fills,
+        # 100 minus cumulative closed shares for exits.
+        if effect.get('kind') == 'FILL':
+            remaining = _decimal_or_none(data.get('funded_share'))
+        else:
+            closed = Decimal('0')
+            for ev in (session.query(RecommendationEvent)
+                       .filter(RecommendationEvent.recommendation_id == recommendation_id,
+                               RecommendationEvent.id <= row.id,
+                               RecommendationEvent.event_type.in_(('PARTIAL', 'FINAL_CLOSE')))
+                       .all()):
+                share = _decimal_or_none(((ev.event_data or {}).get('plan_effect') or {}).get('close_share'))
+                if share is not None:
+                    closed += share
+            remaining = Decimal('100') - closed
+        remaining_suffix = (f' · الحجم المتبقي {face_share(remaining)}'
+                            if remaining is not None and face_share(remaining) else '')
         if row.event_type in ('ACTIVATED', 'ENTRY_LEG_FILLED') and effect.get('kind') == 'FILL':
             leg = effect.get('leg')
             if type(leg) is not int or not 0 <= leg < 2:
                 return None
             if leg > 0 and _decimal_or_none(data.get('funded_share')) == 100:
                 return event_line('⚖️', asset, side,
-                                  f"اكتمل الدخول عند متوسط {face_price(data.get('entry_basis'))}")
+                                  f"اكتمل الدخول عند متوسط {face_price(data.get('entry_basis'))}" + remaining_suffix)
             if row.event_type == 'ACTIVATED':
                 return event_line('▶️', asset, side,
-                                  f"تفعّلت التوصية عند {face_price(effect.get('price'))}")
+                                  f"تفعّلت التوصية عند {face_price(effect.get('price'))}" + remaining_suffix)
             return event_line('🪜', asset, side,
-                              f"تفعّلت دفعة الدخول {leg + 1} عند {face_price(effect.get('price'))}")
+                              f"تفعّلت دفعة الدخول {leg + 1} عند {face_price(effect.get('price'))}" + remaining_suffix)
         if row.event_type in ('PARTIAL', 'FINAL_CLOSE') and effect.get('kind') == 'TARGET':
             target = effect.get('target')
             if type(target) is not int or target < 1:
                 return None
             if row.event_type == 'FINAL_CLOSE':
-                return event_line('🏆', asset, side, 'أُغلقت عند الهدف الأخير' + result_suffix)
+                return event_line('🏆', asset, side, 'أُغلقت عند الهدف الأخير' + result_suffix + remaining_suffix)
             return event_line('✅', asset, side,
-                              f"تحقّق الهدف {target} عند {face_price(effect.get('price'))}")
+                              f"تحقّق الهدف {target} عند {face_price(effect.get('price'))}" + remaining_suffix)
         if row.event_type in ('PARTIAL', 'FINAL_CLOSE') and effect.get('kind') == 'STOP':
             prior_partial = session.query(RecommendationEvent.id).filter(
                 RecommendationEvent.recommendation_id == recommendation_id,
@@ -284,7 +302,7 @@ class PublicationOutboxService:
             phrase = ('أُغلق المتبقي عند الوقف' if prior_partial
                       else 'أُغلقت عند الوقف' if row.event_type == 'FINAL_CLOSE'
                       else 'أُغلق جزء عند الوقف')
-            return event_line('🛑', asset, side, phrase + result_suffix)
+            return event_line('🛑', asset, side, phrase + result_suffix + remaining_suffix)
         return None
 
     def enqueue_operation(
@@ -702,8 +720,8 @@ class PublicationOutboxService:
                     _params = inspect.signature(_fn).parameters
                     if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _params.values()):
                         source_options = {k: v for k, v in source_options.items() if k in _params}
-                except (TypeError, ValueError):
-                    pass
+                except (TypeError, ValueError) as exc:
+                    logger.warning("notifier signature unreadable, passing face options: %s", exc)
 
             if operation == PublicationDeliveryOperation.CREATE.value:
                 from capitalguard.interfaces.telegram.keyboards import public_channel_keyboard
