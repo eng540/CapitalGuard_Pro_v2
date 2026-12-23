@@ -22,7 +22,7 @@ from types import SimpleNamespace
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
-from sqlalchemy import event as _sa_event, null
+from sqlalchemy import event as _sa_event, func, null
 from sqlalchemy.orm import Session
 from sqlalchemy.orm import selectinload
 
@@ -274,10 +274,29 @@ class LifecycleService:
 
     @staticmethod
     def _event_key(session: Session, recommendation_id: int, fallback: str) -> str:
-        event = session.query(RecommendationEvent).filter_by(
-            recommendation_id=recommendation_id,
+        event = session.query(RecommendationEvent).filter(
+            RecommendationEvent.recommendation_id == recommendation_id,
+            RecommendationEvent.event_type != 'PRIVATE_NOTICE_INTENT',
         ).order_by(RecommendationEvent.id.desc()).first()
         return f"event:{event.id}" if event else fallback
+
+    @staticmethod
+    def _notice_watermark(session, chat_id, recommendation_id, user_trade_id) -> int:
+        """Highest private-notice delivery id saved for this audience at
+        the original event: the event-order mark a recovered intent is
+        judged by, since its own row id will be newer than later events."""
+        query = session.query(func.max(PublicationDelivery.id)).filter(
+            PublicationDelivery.operation == 'FOLLOWER_NOTICE')
+        if type(chat_id) is int and chat_id > 0:
+            query = query.filter(PublicationDelivery.telegram_channel_id == chat_id)
+        if recommendation_id is not None:
+            query = query.filter(
+                PublicationDelivery.recommendation_id == recommendation_id)
+        if user_trade_id is not None:
+            query = query.filter(PublicationDelivery.user_trade_id == user_trade_id)
+        else:
+            query = query.filter(PublicationDelivery.user_trade_id.is_(None))
+        return query.scalar() or 0
 
     # --- Internal Core Methods ---
     @staticmethod
@@ -454,13 +473,16 @@ class LifecycleService:
                 payload["notice_kind"] = notice_kind
             if edits:
                 payload["edits"] = edits
-            # Notice staging is isolated by savepoint: an enqueue failure
-            # must never roll back the financial event staged in this
-            # transaction (the card update after commit still reflects it).
+            # Channel and analyst-private staging are isolated by
+            # SEPARATE savepoints: neither enqueue failure may roll back
+            # the financial event staged in this transaction, nor the
+            # other notice staged beside it.
+            def _nested():
+                return (db_session.begin_nested()
+                        if hasattr(db_session, 'begin_nested') else _nullcontext())
+
             try:
-                nested = (db_session.begin_nested()
-                          if hasattr(db_session, 'begin_nested') else None)
-                with nested if nested is not None else _nullcontext():
+                with _nested():
                     self.outbox_service.enqueue_operation(
                         db_session,
                         rec_id,
@@ -470,34 +492,49 @@ class LifecycleService:
                         payload=payload,
                         **({'measure_pickup': True} if measure_pickup else {}),
                     )
-                    # The analyst hears their recommendation's whole cycle privately
-                    # through the same durable box (one notice per event/destination;
-                    # a compound event supersedes its unpublished predecessors, and
-                    # analyst edits group in the same 60-second window).
-                    try:
-                        analyst_chat = (db_session.query(User.telegram_user_id)
-                                        .join(Recommendation, Recommendation.analyst_id == User.id)
-                                        .filter(Recommendation.id == rec_id).scalar())
-                    except Exception as exc:
-                        _log_swallowed(logger, "lifecycle_service:analyst_notice_lookup", exc, level=logging.WARNING)
-                        analyst_chat = None
-                    if type(analyst_chat) is int and analyst_chat > 0:
-                        body = text.split(' ', 1)[1] if ' ' in text else text
-                        analyst_payload = {
-                            "text": f"📩 توصيتك {body}",
-                            "supersede_scope": (f"analyst-edit:{rec_id}" if notice_kind == 'analyst_edit'
-                                                else f"analyst:{rec_id}"),
-                        }
-                        if notice_kind:
-                            analyst_payload["notice_kind"] = notice_kind
-                        if edits:
-                            analyst_payload["edits"] = edits
-                        self.outbox_service.enqueue_operation(
-                            db_session, rec_id, [analyst_chat], 'FOLLOWER_NOTICE',
-                            f"analyst:{event_key}", payload=analyst_payload)
             except Exception as exc:
                 logger.error("Channel notice staging failed, event kept: "
                              "recommendation_id=%s error_type=%s", rec_id, type(exc).__name__)
+            # The analyst hears their recommendation's whole cycle privately
+            # through the same durable box (one notice per event/destination;
+            # a compound event supersedes its unpublished predecessors, and
+            # analyst edits group in the same 60-second window).
+            try:
+                with _nested():
+                    analyst_chat = (db_session.query(User.telegram_user_id)
+                                    .join(Recommendation, Recommendation.analyst_id == User.id)
+                                    .filter(Recommendation.id == rec_id).scalar())
+            except Exception as exc:
+                _log_swallowed(logger, "lifecycle_service:analyst_notice_lookup", exc, level=logging.WARNING)
+                analyst_chat = None
+            if type(analyst_chat) is int and analyst_chat > 0:
+                body = text.split(' ', 1)[1] if ' ' in text else text
+                analyst_text = f"📩 توصيتك {body}"
+                analyst_scope = (f"analyst-edit:{rec_id}" if notice_kind == 'analyst_edit'
+                                 else f"analyst:{rec_id}")
+                analyst_payload = {"text": analyst_text,
+                                   "supersede_scope": analyst_scope}
+                if notice_kind:
+                    analyst_payload["notice_kind"] = notice_kind
+                if edits:
+                    analyst_payload["edits"] = edits
+                try:
+                    with _nested():
+                        self.outbox_service.enqueue_operation(
+                            db_session, rec_id, [analyst_chat], 'FOLLOWER_NOTICE',
+                            f"analyst:{event_key}", payload=analyst_payload)
+                except Exception as exc:
+                    # The private insert alone failed: the channel row
+                    # above stays, and a durable intent commits with
+                    # this event so a restarted worker enqueues the
+                    # private notice under its own event key.
+                    logger.error("Analyst private notice staging failed, durable intent kept: "
+                                 "recommendation_id=%s error_type=%s",
+                                 rec_id, type(exc).__name__)
+                    self._store_analyst_notice_intent(
+                        db_session, rec_id, analyst_chat, analyst_text,
+                        f"analyst:{event_key}", analyst_scope,
+                        notice_kind=notice_kind, edits=edits)
             if not defer_commit:
                 db_session.commit()
             return
@@ -589,7 +626,7 @@ class LifecycleService:
         transaction (no commit): the event and its notice commit or roll
         back together. Returns True when a durable row was staged; False
         when no outbox/recipient exists (direct-send fallback stays)."""
-        if self.outbox_service is None:
+        if getattr(self, 'outbox_service', None) is None:
             return False
         user = UserRepository(session).find_by_id(trade.user_id)
         chat_id = getattr(user, 'telegram_user_id', None)
@@ -650,10 +687,20 @@ class LifecycleService:
         except Exception as exc:
             logger.error("Notice intent recipient lookup failed: error_type=%s",
                          type(exc).__name__)
+        watermark = 0
+        try:
+            with session.begin_nested():
+                watermark = self._notice_watermark(
+                    session, chat_id, trade.source_recommendation_id, trade.id)
+        except Exception as exc:
+            logger.error("Notice intent watermark failed: error_type=%s",
+                         type(exc).__name__)
         intent = {'state': 'pending', 'title': title, 'detail': detail,
                   'mode': mode, 'event_key': key, 'recipient_chat_id': chat_id,
                   'recommendation_id': trade.source_recommendation_id,
                   'user_trade_id': trade.id,
+                  'supersede_scope': f"trade:{trade.id}",
+                  'notice_event_watermark': watermark,
                   'follower_event_id': getattr(follower_event, 'id', None)}
         try:
             with session.begin_nested():
@@ -665,6 +712,59 @@ class LifecycleService:
             return True
         except Exception as exc:
             logger.error("Notice intent storage failed: error_type=%s",
+                         type(exc).__name__)
+            return False
+
+    def _store_analyst_notice_intent(self, session, rec_id, chat_id, text,
+                                     event_key, scope, notice_kind=None,
+                                     edits=None) -> bool:
+        """Persist the analyst private-notice send intent inside the
+        event transaction when its delivery insert failed. The intent
+        merges into the latest RecommendationEvent's event_data (the
+        financial event it belongs to), so it commits or rolls back
+        atomically with that event without becoming a lifecycle event
+        of its own; only when that event already carries a pending
+        intent (or none exists) does it take a dedicated
+        PRIVATE_NOTICE_INTENT row. The outbox sweep enqueues it under
+        its own event key (recover_private_notice_intents), judged by
+        the watermark of notices saved at this event."""
+        watermark = 0
+        try:
+            with session.begin_nested():
+                watermark = self._notice_watermark(session, chat_id, rec_id, None)
+        except Exception as exc:
+            logger.error("Analyst notice intent watermark failed: error_type=%s",
+                         type(exc).__name__)
+        intent = {'state': 'pending', 'title': text, 'detail': '',
+                  'event_key': event_key, 'recipient_chat_id': chat_id,
+                  'recommendation_id': rec_id, 'user_trade_id': None,
+                  'supersede_scope': scope,
+                  'notice_event_watermark': watermark}
+        if notice_kind:
+            intent['notice_kind'] = notice_kind
+        if edits:
+            intent['edits'] = edits
+        try:
+            with session.begin_nested():
+                latest = session.query(RecommendationEvent).filter(
+                    RecommendationEvent.recommendation_id == rec_id,
+                    RecommendationEvent.event_type != 'PRIVATE_NOTICE_INTENT',
+                ).order_by(RecommendationEvent.id.desc()).first()
+                carried = ((latest.event_data or {}).get('private_notice_intent')
+                           if latest is not None else None)
+                if latest is not None and not (
+                        isinstance(carried, dict) and carried.get('state') == 'pending'):
+                    latest.event_data = {**(latest.event_data or {}),
+                                         'private_notice_intent': intent}
+                else:
+                    session.add(RecommendationEvent(
+                        recommendation_id=rec_id,
+                        event_type='PRIVATE_NOTICE_INTENT',
+                        event_data={'private_notice_intent': intent}))
+                session.flush()
+            return True
+        except Exception as exc:
+            logger.error("Analyst notice intent storage failed: error_type=%s",
                          type(exc).__name__)
             return False
 

@@ -596,12 +596,50 @@ class PublicationOutboxService:
         scope = payload.get('supersede_scope')
         if not (live or card_edit or scope):
             return
+        # A recovered notice intent carries the delivery-id watermark of
+        # its original event: its row id is newer than every notice
+        # saved since, but its event is older. Event order, not row id,
+        # decides supersede: a same-scope notice saved after the
+        # watermark is a later event, so the recovered row is itself
+        # superseded by it (record kept, never sent as the newest), and
+        # it may only supersede rows that already existed at its event.
+        watermark = payload.get('notice_event_watermark')
+        if scope and type(watermark) is int:
+            newer_query = session.query(PublicationDelivery).filter(
+                PublicationDelivery.id > watermark,
+                PublicationDelivery.id < delivery.id,
+                PublicationDelivery.telegram_channel_id == delivery.telegram_channel_id,
+                PublicationDelivery.operation == delivery.operation,
+            )
+            if delivery.recommendation_id is not None:
+                newer_query = newer_query.filter(
+                    PublicationDelivery.recommendation_id == delivery.recommendation_id)
+            if delivery.user_trade_id is not None:
+                newer_query = newer_query.filter(
+                    PublicationDelivery.user_trade_id == delivery.user_trade_id)
+            else:
+                newer_query = newer_query.filter(
+                    PublicationDelivery.user_trade_id.is_(None))
+            newer = [row for row in newer_query.all()
+                     if (row.payload_json or {}).get('supersede_scope') == scope
+                     or (str(scope).startswith('analyst-edit:')
+                         and (row.payload_json or {}).get('supersede_scope')
+                         == 'analyst:' + str(scope).split(':', 1)[1])]
+            if newer:
+                delivery.status = PublicationDeliveryStatus.FAILED.value
+                delivery.last_error = SUPERSEDED
+                delivery.payload_json = {**payload,
+                                         'superseded_by': max(row.id for row in newer)}
+                session.flush()
+                return
         query = session.query(PublicationDelivery).filter(
             PublicationDelivery.id < delivery.id,
             PublicationDelivery.telegram_channel_id == delivery.telegram_channel_id,
             PublicationDelivery.status.in_((PublicationDeliveryStatus.PENDING.value,
                                             PublicationDeliveryStatus.RETRY.value)),
         )
+        if scope and type(watermark) is int:
+            query = query.filter(PublicationDelivery.id <= watermark)
         if scope:
             query = query.filter(PublicationDelivery.operation == delivery.operation)
             if delivery.recommendation_id is not None:
@@ -1945,33 +1983,42 @@ class PublicationOutboxService:
     def recover_private_notice_intents(self, session, *, limit=50) -> int:
         """Enqueue durable private-notice intents whose original staging
         insert failed inside the event transaction (the intent committed
-        atomically with the event in UserTradeEvent.event_data). Each
+        atomically with the event: a follower intent in its
+        UserTradeEvent.event_data, an analyst intent in the
+        RecommendationEvent.event_data of its financial event). Each
         intent is isolated by savepoint: a still-failing intent stays
         pending for the next sweep and never poisons the others or the
         maintenance transaction. Enqueue uses the intent's own event key,
         so a fallback that already created the row is deduplicated, and
-        the intent is marked enqueued in this same transaction."""
+        the intent is marked enqueued (or superseded, when a later event
+        in its scope was already saved) in this same transaction."""
         try:
-            rows = session.query(UserTradeEvent).filter(
+            trade_rows = session.query(UserTradeEvent).filter(
                 UserTradeEvent.event_type == 'PRIVATE_NOTICE_INTENT',
                 UserTradeEvent.event_data['private_notice_intent']['state'].as_string()
                 == 'pending',
             ).order_by(UserTradeEvent.id).limit(limit).all()
+            rec_rows = session.query(RecommendationEvent).filter(
+                RecommendationEvent.event_data['private_notice_intent']['state'].as_string()
+                == 'pending',
+            ).order_by(RecommendationEvent.id).limit(limit).all()
         except Exception as exc:
             logger.warning("PublicationOutbox notice-intent scan failed error=%s",
                            _safe_error_code(exc))
             session.rollback()
             return 0
+        rows = ([(row, row.user_trade_id, None) for row in trade_rows]
+                + [(row, None, row.recommendation_id) for row in rec_rows])
         recovered = 0
-        for row in rows:
+        for row, row_trade_id, row_rec_id in rows:
             intent = (row.event_data or {}).get('private_notice_intent') or {}
             try:
                 with session.begin_nested():
                     chat_id = intent.get('recipient_chat_id')
-                    if type(chat_id) is not int or chat_id <= 0:
+                    if (type(chat_id) is not int or chat_id <= 0) and row_trade_id:
                         chat_id = (session.query(User.telegram_user_id)
                                    .join(UserTrade, UserTrade.user_id == User.id)
-                                   .filter(UserTrade.id == row.user_trade_id)
+                                   .filter(UserTrade.id == row_trade_id)
                                    .scalar())
                     if type(chat_id) is not int or chat_id <= 0:
                         raise RuntimeError('notice intent has no recipient yet')
@@ -1979,19 +2026,29 @@ class PublicationOutboxService:
                     detail = str(intent.get('detail') or '')
                     if not title and not detail:
                         raise RuntimeError('notice intent has no substance')
+                    trade_id = intent.get('user_trade_id') or row_trade_id
+                    payload = {'supersede_scope':
+                               intent.get('supersede_scope') or f"trade:{trade_id}",
+                               'recovered_notice_intent': True}
+                    if type(intent.get('notice_event_watermark')) is int:
+                        payload['notice_event_watermark'] = intent['notice_event_watermark']
+                    for extra in ('notice_kind', 'edits'):
+                        if intent.get(extra):
+                            payload[extra] = intent[extra]
                     delivery = self.enqueue_private_notice(
                         session, recipient_chat_id=chat_id,
                         text=f"{title}\n{detail}" if detail else title,
                         event_key=str(intent.get('event_key')
                                       or f"follower-event:{row.id}"),
-                        recommendation_id=intent.get('recommendation_id'),
-                        user_trade_id=intent.get('user_trade_id') or row.user_trade_id,
-                        payload={'supersede_scope':
-                                 f"trade:{intent.get('user_trade_id') or row.user_trade_id}",
-                                 'recovered_notice_intent': True})
+                        recommendation_id=intent.get('recommendation_id') or row_rec_id,
+                        user_trade_id=trade_id,
+                        payload=payload)
+                    state = ('superseded'
+                             if delivery.status == PublicationDeliveryStatus.FAILED.value
+                             and delivery.last_error == SUPERSEDED else 'enqueued')
                     row.event_data = {**(row.event_data or {}),
                                       'private_notice_intent': {
-                                          **intent, 'state': 'enqueued',
+                                          **intent, 'state': state,
                                           'delivery_id': delivery.id}}
                     session.flush()
                 recovered += 1

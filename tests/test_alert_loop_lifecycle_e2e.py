@@ -157,8 +157,15 @@ async def test_long_sl_hit_closes_once_with_a_single_delivery_and_the_trigger_is
         assert r.status == RecommendationStatusEnum.CLOSED and D(str(r.exit_price)) == D("88.5")  # min(stop, observed)
         assert e.events()[0][1] == "SL_HIT"
         d = e.deliveries()
-        # one close reply and one channel-card update, both queued (PENDING), nothing sent
-        assert [(o, st) for o, st, _t in d] == [("CLOSE", "PENDING"), ("UPDATE", "PENDING")]
+        # Outputs-C: one channel close reply, the analyst's durable
+        # private notice, and one channel-card update, all queued
+        # (PENDING), nothing sent.
+        assert [(o, st) for o, st, _t in d] == [
+            ("CLOSE", "PENDING"), ("FOLLOWER_NOTICE", "PENDING"), ("UPDATE", "PENDING")]
+        private = e.s.query(PublicationDelivery).filter_by(
+            recommendation_id=e.rec_id, operation="FOLLOWER_NOTICE").one()
+        assert private.telegram_channel_id == 7911  # analyst private chat, not the channel
+        assert "توصيتك" in private.payload_json["text"]
         await e.feed("85", "86")  # repeated trigger after close: nothing more
         assert e.types() == ["FINAL_CLOSE"] and e.deliveries() == d
         assert not e.svc.active_triggers.get(KEY)
@@ -174,7 +181,8 @@ async def test_short_sl_hit_uses_max_of_stop_and_observed(registry, honour):
         await e.feed("109", "111.5", close="111")
         assert e.types() == ["FINAL_CLOSE"] and e.events()[0][1] == "SL_HIT"
         assert D(str(e.rec().exit_price)) == D("111")
-        assert sorted(o for o, _s, _t in e.deliveries()) == ["CLOSE", "UPDATE"]
+        assert sorted(o for o, _s, _t in e.deliveries()) == [
+            "CLOSE", "FOLLOWER_NOTICE", "UPDATE"]  # + analyst private notice (outputs-C)
     finally:
         await e.stop()
 
@@ -204,7 +212,26 @@ async def test_pending_activation_then_tp1_partial_then_tp2_final_close_each_exa
         await e.feed("125", "130")
         assert len(e.types()) == n, "a closed recommendation must not produce more events"
         ops = [o for o, _st, _t in e.deliveries()]
-        assert ops.count("CLOSE") == 1 and all(st == "PENDING" for _o, st, _t in e.deliveries())
+        assert ops.count("CLOSE") == 1
+        rows = (e.s.query(PublicationDelivery).filter_by(recommendation_id=e.rec_id)
+                .order_by(PublicationDelivery.id).all())
+        # Event order is preserved in row order; each newer compound
+        # event supersedes the still-unpublished earlier notice in its
+        # scope, so only the final close (channel + analyst private)
+        # and the latest card update remain pending.
+        channel_pending = [r.operation for r in rows
+                           if r.telegram_channel_id == CHANNEL and r.status == "PENDING"]
+        assert channel_pending == ["CLOSE", "UPDATE"]
+        private = [r for r in rows if r.operation == "FOLLOWER_NOTICE"]
+        # Activation, TP1, TP2 and final-close notices in event order:
+        # every earlier one superseded by its successor, only the final
+        # close notice pending.
+        assert len(private) >= 3
+        assert [r.status for r in private[:-1]] == ["FAILED"] * (len(private) - 1)
+        assert private[-1].status == "PENDING"
+        assert all(r.last_error == "SUPERSEDED_BY_NEWER_EVENT" and
+                   (r.payload_json or {}).get("superseded_by") for r in private[:-1])
+        assert private[-1].telegram_channel_id == 7911
     finally:
         await e.stop()
 
@@ -402,10 +429,16 @@ async def test_distinct_same_tick_closes_commit_independently(registry, fail_fir
         async def fail_a_once(rec_id, text, session, **kwargs):
             if fail_first and rec_id == e.rec_id and not before_commit_failures:
                 def fail_commit(_session):
+                    # Outputs-C stages notices in savepoints, whose release
+                    # also fires before_commit; the modelled failure is the
+                    # OUTER commit that commits recommendation + event.
+                    if _session.get_nested_transaction() is not None:
+                        return
+                    if before_commit_failures:
+                        return
                     before_commit_failures.append(rec_id)
                     raise RuntimeError("synthetic close transaction failure before commit")
-                # The CLOSE outbox enqueue commits the recommendation and event in the real writer.
-                event.listen(session, "before_commit", fail_commit, once=True)
+                event.listen(session, "before_commit", fail_commit)
             return await notify_reply(rec_id, text, session, **kwargs)
 
         e.life.notify_reply = fail_a_once
@@ -421,7 +454,8 @@ async def test_distinct_same_tick_closes_commit_independently(registry, fail_fir
 
         def closed(price):
             return (RecommendationStatusEnum.CLOSED, D(price), [("FINAL_CLOSE", "SL_HIT", D(price))],
-                    [("CLOSE", "PENDING"), ("UPDATE", "PENDING")])
+                    [("CLOSE", "PENDING"), ("FOLLOWER_NOTICE", "PENDING"),
+                     ("UPDATE", "PENDING")])  # + analyst private notice (outputs-C)
 
         # Low=89 hits both stops. Existing pricing yields 90 for A (stop 90) and 91.5 for B (stop 93).
         await e.feed("89", "94", close="91.5")
@@ -798,8 +832,27 @@ async def test_published_scalar_market_and_direction_queue_channel_events(regist
         await env.feed(low, high, key=key)
         assert env.types() == initial + {'target': ['TP1_HIT', 'PARTIAL'], 'stop': ['FINAL_CLOSE'], 'limit': ['ACTIVATED'], 'stop_market': ['ACTIVATED']}[effect]
         rows = env.s.query(PublicationDelivery).filter_by(recommendation_id=env.rec_id).all()
-        operations = {r.operation for r in rows}
-        assert ('CLOSE' if effect == 'stop' else 'REPLY') in operations
-        assert rows and all(r.status == 'PENDING' and r.telegram_channel_id == CHANNEL for r in rows)
+        channel_rows = [r for r in rows if r.telegram_channel_id == CHANNEL]
+        private_rows = sorted((r for r in rows if r.operation == 'FOLLOWER_NOTICE'),
+                              key=lambda r: r.id)
+        assert ('CLOSE' if effect == 'stop' else 'REPLY') in {r.operation for r in channel_rows}
+        # The compound target event's earlier channel notice is
+        # superseded by its successor; the surviving channel rows stay
+        # pending in event order.
+        assert channel_rows
+        assert all(r.status == 'PENDING' or
+                   (r.status == 'FAILED' and r.last_error == 'SUPERSEDED_BY_NEWER_EVENT')
+                   for r in channel_rows)
+        assert ('CLOSE' if effect == 'stop' else 'REPLY') in {
+            r.operation for r in channel_rows if r.status == 'PENDING'}
+        # Outputs-C: the analyst also hears the event privately, durable
+        # in the same box, addressed to their own chat only; a compound
+        # event supersedes its earlier unpublished private notice.
+        assert private_rows and private_rows[-1].status == 'PENDING'
+        assert all(r.status == 'FAILED' and
+                   r.last_error == 'SUPERSEDED_BY_NEWER_EVENT'
+                   for r in private_rows[:-1])
+        assert all(r.telegram_channel_id == 7911 for r in private_rows)
+        assert 'توصيتك' in private_rows[-1].payload_json['text']
     finally:
         await env.stop()
