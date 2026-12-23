@@ -28,7 +28,7 @@ async def test_slow_workspace_sql_cannot_hold_the_event_loop(path, monkeypatch):
     def slow_database():
         entered.set()
         # Test-only fallback. A blocked event loop cannot run the probe that releases this.
-        release.wait(0.8)
+        release.wait(10)
         raise HTTPException(status_code=503, detail="Synthetic database unavailable")
         yield
 
@@ -52,12 +52,12 @@ async def test_slow_workspace_sql_cannot_hold_the_event_loop(path, monkeypatch):
             falls_back.set()
             release.set()
 
-        timer = Timer(0.4, rescue)
+        timer = Timer(10, rescue)
         timer.start()
         slow = asyncio.create_task(client.get(url, params={"actor_telegram_id": 42}, headers={"Authorization": "Bearer fixture-key"}))
         try:
-            assert await asyncio.to_thread(entered.wait, 1)
-            probe = await client.get("/health-probe")
+            assert await asyncio.to_thread(entered.wait, 5)
+            probe = await asyncio.wait_for(client.get("/health-probe"), timeout=5)
             assert probe.json() == {"entered": True}
             assert not falls_back.is_set(), "A DB-bound workspace read blocked the health route until the DB was released"
             assert not slow.done()
@@ -103,7 +103,7 @@ async def test_concurrent_role_reads_leave_actual_ready_route_responsive(monkeyp
             peak = max(active, peak)
         first.set()
         try:
-            keeps_running.wait(1.5)
+            keeps_running.wait(10)
             raise HTTPException(status_code=503, detail="Synthetic DB delay")
         finally:
             with tally_lock:
@@ -111,16 +111,18 @@ async def test_concurrent_role_reads_leave_actual_ready_route_responsive(monkeyp
         yield
 
     monkeypatch.setattr(webapp, "session_scope", slow_database)
-    baseline_delay = 0.5
-    backstop = Timer(baseline_delay, keeps_running.set)
+    # Backstop only bounds a genuinely blocked /ready; the probe must return
+    # while the DB is still held, not within a tight wall-clock budget that
+    # loaded CI runners miss (822ms observed against the old 0.5s budget).
+    backstop = Timer(10, keeps_running.set)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://synthetic.invalid") as client:
         backstop.start()
         start = perf_counter()
         calls = [asyncio.create_task(client.get("/api/webapp/identity/workspace-role", params={"actor_telegram_id": 42 + idx},
                                                headers={"Authorization": "Bearer fixture-key"})) for idx in range(8)]
         try:
-            assert await asyncio.to_thread(first.wait, 1)
-            probe = await client.get("/ready")
+            assert await asyncio.to_thread(first.wait, 5)
+            probe = await asyncio.wait_for(client.get("/ready"), timeout=5)
             latency_ms = (perf_counter() - start) * 1000
             with capsys.disabled():
                 print(f"Concurrent role requests=8; real /ready={probe.status_code}; elapsed_ms={latency_ms:.1f}; slow_db_released={keeps_running.is_set()}")

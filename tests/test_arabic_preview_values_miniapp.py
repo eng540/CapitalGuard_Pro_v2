@@ -191,19 +191,19 @@ async def test_signed_editor_rechecks_same_private_draft_after_off_loop_role_rea
     def lookup(_):
         threads.append(get_ident())
         started.set()
-        release.wait(1)
+        release.wait(10)
         return NS(is_active=True, user_type=UserType.ANALYST)
 
     def replace_repository(_session):
         return NS(find_by_telegram_id=lookup)
 
     monkeypatch.setattr(api, "UserRepository", replace_repository)
-    timer = Timer(0.5, release.set)
+    timer = Timer(10, release.set)
     async with client(app) as cx:
         timer.start()
         pending = asyncio.create_task(cx.post('/api/webapp/preview-values', json={'initData': signature(), 'draft': PID}))
         try:
-            assert await asyncio.to_thread(started.wait, 1)
+            assert await asyncio.to_thread(started.wait, 5)
             preview['pid'] = '123456abcdef'
         finally:
             release.set()
