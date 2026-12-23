@@ -422,6 +422,7 @@ class PublicationOutboxService:
         event_key: str,
         payload: Optional[Dict[str, Any]] = None,
         *, wake_worker: bool = True, measure_pickup: bool = False,
+        user_trade_id: Optional[int] = None,
     ) -> List[PublicationDelivery]:
         cohort = session.query(Recommendation.native_acceptance_revision, Recommendation.native_order_kind, Recommendation.entry_plan_terms).filter(
             Recommendation.id == recommendation_id
@@ -451,6 +452,14 @@ class PublicationOutboxService:
             if delivery is None:
                 delivery_payload = {k: v for k, v in (payload or {}).items() if k != 'outbox_timing'}
                 delivery_payload.setdefault('priority', _notice_priority(operation, delivery_payload))
+                if delivery_payload.get('supersede_scope'):
+                    # Financial-event order, stamped at staging: a notice
+                    # recovered later is judged by the event it belongs
+                    # to, never by its (newer) delivery row id.
+                    seq = self._derive_notice_event_seq(
+                        session, delivery_payload, recommendation_id, user_trade_id)
+                    if type(seq) is int:
+                        delivery_payload['notice_event_seq'] = seq
                 if live_notice:
                     # Only the persisted channel binding can set this pin; never take it from callers.
                     source = self._original_live_post(session, recommendation_id, channel_id)
@@ -471,6 +480,11 @@ class PublicationOutboxService:
                             delivery_payload['previous_live_sent_at'] = previous[2]
                 delivery = PublicationDelivery(
                     recommendation_id=recommendation_id,
+                    # Stamped at creation, before supersede runs: a
+                    # follower notice names its trade from the first
+                    # moment, so supersede can see the trade's saved
+                    # notices (stamping after supersede hid them).
+                    user_trade_id=user_trade_id,
                     telegram_channel_id=channel_id,
                     operation=operation,
                     status=PublicationDeliveryStatus.PENDING.value,
@@ -491,8 +505,49 @@ class PublicationOutboxService:
                     pickup = ((delivery.id, pickup_stamp()) if probe and live_notice and measure_pickup
                               and operation in ('REPLY', 'CLOSE') and probe.wants(channel_id) else None)
                     _wake_on_outer_commit(session, self, pickup)
+            elif user_trade_id is not None and delivery.user_trade_id is None:
+                delivery.user_trade_id = user_trade_id
+                session.flush()
             deliveries.append(delivery)
         return deliveries
+
+    @staticmethod
+    def _derive_notice_event_seq(session, payload, recommendation_id, user_trade_id):
+        """The financial event this scoped private notice belongs to, as
+        an ordering mark inside its supersede scope: an explicit seq
+        from the caller wins, then a plan event id, then the latest
+        financial event of the trade (trade scope) or recommendation
+        (analyst scopes) in this same transaction. Intent rows are not
+        financial events and never count. None when no event exists yet
+        (ordering then falls back to the delivery-id watermark)."""
+        seq = (payload or {}).get('notice_event_seq')
+        if type(seq) is int:
+            return seq
+        seq = (payload or {}).get('plan_event_id')
+        if type(seq) is int:
+            return seq
+        scope = str((payload or {}).get('supersede_scope') or '')
+        # The event row may still be unflushed in this transaction
+        # (production sessions do not autoflush); flushing here is the
+        # same flush the delivery insert below would perform.
+        session.flush()
+        if scope.startswith('trade:'):
+            trade_id = user_trade_id
+            if type(trade_id) is not int:
+                try:
+                    trade_id = int(scope.split(':', 1)[1])
+                except (ValueError, IndexError):
+                    return None
+            return session.query(func.max(UserTradeEvent.id)).filter(
+                UserTradeEvent.user_trade_id == trade_id,
+                UserTradeEvent.event_type != 'PRIVATE_NOTICE_INTENT',
+            ).scalar()
+        if scope.startswith(('analyst:', 'analyst-edit:')) and recommendation_id is not None:
+            return session.query(func.max(RecommendationEvent.id)).filter(
+                RecommendationEvent.recommendation_id == recommendation_id,
+                RecommendationEvent.event_type != 'PRIVATE_NOTICE_INTENT',
+            ).scalar()
+        return None
 
     def enqueue_create_deliveries(
         self,
@@ -583,6 +638,71 @@ class PublicationOutboxService:
         head = text.split(' — ')[0] if ' — ' in text else text
         return {**new_payload, 'edits': edits, 'text': f"{head} — {' · '.join(phrases)}"}
 
+    @staticmethod
+    def _scope_family_matches(scope, other, *, newer: bool) -> bool:
+        """Same supersede audience: identical scope, plus the two
+        established analyst lifecycle/edit directions — a lifecycle
+        notice replaces a still-grouping edit (older check), and a
+        recovered edit is stale beside a later lifecycle notice
+        (newer check). An edit never replaces a financial notice."""
+        if other == scope:
+            return True
+        scope, other = str(scope or ''), str(other or '')
+        if newer:
+            return (scope.startswith('analyst-edit:')
+                    and other == 'analyst:' + scope[len('analyst-edit:'):])
+        return (scope.startswith('analyst:')
+                and other == 'analyst-edit:' + scope[len('analyst:'):])
+
+    @classmethod
+    def _is_newer_notice_event(cls, row, delivery, scope, seq, watermark) -> bool:
+        """True when an already-saved same-scope row belongs to a later
+        financial event than this delivery, so this delivery must not
+        be sent as the newest. Judged by the financial-event stamp;
+        the delivery-id watermark is only the fallback for rows saved
+        before the stamp existed."""
+        row_payload = row.payload_json or {}
+        if not cls._scope_family_matches(scope, row_payload.get('supersede_scope'), newer=True):
+            return False
+        row_seq = row_payload.get('notice_event_seq')
+        if seq is not None and type(row_seq) is int:
+            if row_seq != seq:
+                return row_seq > seq
+            # Same financial event: two recovered intents order by
+            # their intent rows; a normally saved same-event notice
+            # after the watermark is the live copy of this event.
+            row_intent = row_payload.get('notice_intent_id')
+            intent = (delivery.payload_json or {}).get('notice_intent_id')
+            if type(row_intent) is int and type(intent) is int:
+                return row_intent > intent
+            return (type(watermark) is int and row.id > watermark
+                    and not row_payload.get('recovered_notice_intent'))
+        return type(watermark) is int and row.id > watermark
+
+    @classmethod
+    def _is_older_notice_event(cls, row, delivery, scope, seq, watermark) -> bool:
+        """True when a pending same-scope row belongs to an earlier
+        financial event than this delivery and may be superseded by
+        it — including a row recovered earlier in this same sweep,
+        whose delivery id is past this event's watermark."""
+        row_payload = row.payload_json or {}
+        if not cls._scope_family_matches(scope, row_payload.get('supersede_scope'), newer=False):
+            return False
+        row_seq = row_payload.get('notice_event_seq')
+        if seq is not None and type(row_seq) is int:
+            if row_seq != seq:
+                return row_seq < seq
+            row_intent = row_payload.get('notice_intent_id')
+            intent = (delivery.payload_json or {}).get('notice_intent_id')
+            if type(row_intent) is int and type(intent) is int:
+                return row_intent < intent
+            # Same event, no intent order: a recovered delivery only
+            # replaces rows that already existed at its event.
+            return type(watermark) is not int or row.id <= watermark
+        if type(watermark) is int:
+            return row.id <= watermark
+        return True
+
     def _supersede_unpublished(self, session, delivery):
         """A newer unpublished event replaces the older one (compound final
         target = one notice; accumulated card edits merge to the latest
@@ -596,35 +716,52 @@ class PublicationOutboxService:
         scope = payload.get('supersede_scope')
         if not (live or card_edit or scope):
             return
-        # A recovered notice intent carries the delivery-id watermark of
-        # its original event: its row id is newer than every notice
-        # saved since, but its event is older. Event order, not row id,
-        # decides supersede: a same-scope notice saved after the
-        # watermark is a later event, so the recovered row is itself
-        # superseded by it (record kept, never sent as the newest), and
-        # it may only supersede rows that already existed at its event.
+        # Financial-event order decides supersede, never delivery row
+        # id: a recovered intent's row is newer than every notice saved
+        # since its event, and when two deposits both failed both
+        # intents carry the same delivery-id watermark, so the first
+        # recovered row must not look newer than the later event. Each
+        # scoped notice is stamped with its financial event
+        # (notice_event_seq); the watermark remains only as the
+        # fallback for rows saved before that stamp existed.
         watermark = payload.get('notice_event_watermark')
-        if scope and type(watermark) is int:
+        seq = payload.get('notice_event_seq')
+        seq = seq if type(seq) is int else None
+        # The scope itself names the audience row: judge by it even if
+        # a legacy row was created before its linkage was stamped.
+        effective_trade_id = delivery.user_trade_id
+        effective_rec_id = delivery.recommendation_id
+        if scope and str(scope).startswith('trade:') and effective_trade_id is None:
+            try:
+                effective_trade_id = int(str(scope).split(':', 1)[1])
+            except (ValueError, IndexError):
+                pass
+        if scope and str(scope).startswith(('analyst:', 'analyst-edit:')) \
+                and effective_rec_id is None:
+            try:
+                effective_rec_id = int(str(scope).rsplit(':', 1)[1])
+            except (ValueError, IndexError):
+                pass
+        if scope and (seq is not None or type(watermark) is int):
             newer_query = session.query(PublicationDelivery).filter(
-                PublicationDelivery.id > watermark,
                 PublicationDelivery.id < delivery.id,
                 PublicationDelivery.telegram_channel_id == delivery.telegram_channel_id,
                 PublicationDelivery.operation == delivery.operation,
             )
-            if delivery.recommendation_id is not None:
+            if effective_trade_id is not None:
+                # The trade is the audience identity; its source
+                # recommendation linkage must not hide its own notices.
                 newer_query = newer_query.filter(
-                    PublicationDelivery.recommendation_id == delivery.recommendation_id)
-            if delivery.user_trade_id is not None:
-                newer_query = newer_query.filter(
-                    PublicationDelivery.user_trade_id == delivery.user_trade_id)
+                    PublicationDelivery.user_trade_id == effective_trade_id)
             else:
                 newer_query = newer_query.filter(
                     PublicationDelivery.user_trade_id.is_(None))
+                if effective_rec_id is not None:
+                    newer_query = newer_query.filter(
+                        PublicationDelivery.recommendation_id == effective_rec_id)
             newer = [row for row in newer_query.all()
-                     if (row.payload_json or {}).get('supersede_scope') == scope
-                     or (str(scope).startswith('analyst-edit:')
-                         and (row.payload_json or {}).get('supersede_scope')
-                         == 'analyst:' + str(scope).split(':', 1)[1])]
+                     if not _sequence_exempt(row.payload_json)
+                     and self._is_newer_notice_event(row, delivery, scope, seq, watermark)]
             if newer:
                 delivery.status = PublicationDeliveryStatus.FAILED.value
                 delivery.last_error = SUPERSEDED
@@ -638,14 +775,14 @@ class PublicationOutboxService:
             PublicationDelivery.status.in_((PublicationDeliveryStatus.PENDING.value,
                                             PublicationDeliveryStatus.RETRY.value)),
         )
-        if scope and type(watermark) is int:
-            query = query.filter(PublicationDelivery.id <= watermark)
         if scope:
             query = query.filter(PublicationDelivery.operation == delivery.operation)
-            if delivery.recommendation_id is not None:
-                query = query.filter(PublicationDelivery.recommendation_id == delivery.recommendation_id)
-            if delivery.user_trade_id is not None:
-                query = query.filter(PublicationDelivery.user_trade_id == delivery.user_trade_id)
+            if effective_trade_id is not None:
+                query = query.filter(PublicationDelivery.user_trade_id == effective_trade_id)
+            elif str(scope).startswith(('analyst:', 'analyst-edit:')):
+                query = query.filter(PublicationDelivery.user_trade_id.is_(None))
+                if effective_rec_id is not None:
+                    query = query.filter(PublicationDelivery.recommendation_id == effective_rec_id)
         elif live:
             query = query.filter(
                 PublicationDelivery.recommendation_id == delivery.recommendation_id,
@@ -663,12 +800,9 @@ class PublicationOutboxService:
                 continue
             if _sequence_exempt(older_payload):
                 continue
-            if scope and older_payload.get('supersede_scope') != scope:
-                # A newer lifecycle event also replaces a still-grouping
-                # analyst-edit notice for the same recommendation.
-                older_scope = str(older_payload.get('supersede_scope') or '')
-                if not (scope.startswith('analyst:') and older_scope == 'analyst-edit:' + scope.split(':', 1)[1]):
-                    continue
+            if scope and not self._is_older_notice_event(
+                    older, delivery, scope, seq, watermark):
+                continue
             if _is_edit_notice(payload) and _is_edit_notice(older_payload):
                 delivery.payload_json = self._merge_edit_payloads(delivery.payload_json or {}, older_payload)
             # CAS, never an ORM overwrite from a stale read: a row another
@@ -692,18 +826,20 @@ class PublicationOutboxService:
         body = {**(payload or {}), 'text': text}
         body.setdefault('priority', _notice_priority('FOLLOWER_NOTICE', body))
         if recommendation_id is not None:
-            delivery = self.enqueue_operation(
+            # The receipt/audience link is stamped at creation inside
+            # enqueue_operation, before supersede runs, so a follower
+            # notice is judged against its trade's saved notices.
+            return self.enqueue_operation(
                 session, recommendation_id, [recipient_chat_id], 'FOLLOWER_NOTICE',
-                event_key, payload=body, wake_worker=wake_worker)[0]
-            if user_trade_id is not None and delivery.user_trade_id is None:
-                # The receipt/audience link: a follower notice names both
-                # its source recommendation and the follower's trade.
-                delivery.user_trade_id = user_trade_id
-                session.flush()
-            return delivery
+                event_key, payload=body, wake_worker=wake_worker,
+                user_trade_id=user_trade_id)[0]
         key = f"user-trade:{user_trade_id}:channel:{recipient_chat_id}:operation:FOLLOWER_NOTICE:event:{event_key}"
         delivery = session.query(PublicationDelivery).filter_by(idempotency_key=key).one_or_none()
         if delivery is None:
+            if body.get('supersede_scope'):
+                seq = self._derive_notice_event_seq(session, body, None, user_trade_id)
+                if type(seq) is int:
+                    body['notice_event_seq'] = seq
             delivery = PublicationDelivery(
                 recommendation_id=None, user_trade_id=user_trade_id,
                 telegram_channel_id=int(recipient_chat_id), operation='FOLLOWER_NOTICE',
@@ -1991,27 +2127,55 @@ class PublicationOutboxService:
         maintenance transaction. Enqueue uses the intent's own event key,
         so a fallback that already created the row is deduplicated, and
         the intent is marked enqueued (or superseded, when a later event
-        in its scope was already saved) in this same transaction."""
+        in its scope was already saved) in this same transaction.
+
+        Recovery is ordered by the financial event, newest first within
+        each supersede scope: when activation and final-target deposits
+        both failed, the final target is enqueued first and the older
+        activation then supersedes itself against it, instead of the
+        activation's new delivery row id making it look newer than the
+        final target. If the newest intent of a scope still fails, its
+        older intents stay pending for the next sweep rather than being
+        sent as the newest."""
         try:
             trade_rows = session.query(UserTradeEvent).filter(
                 UserTradeEvent.event_type == 'PRIVATE_NOTICE_INTENT',
                 UserTradeEvent.event_data['private_notice_intent']['state'].as_string()
                 == 'pending',
-            ).order_by(UserTradeEvent.id).limit(limit).all()
+            ).order_by(UserTradeEvent.id.desc()).limit(limit).all()
             rec_rows = session.query(RecommendationEvent).filter(
                 RecommendationEvent.event_data['private_notice_intent']['state'].as_string()
                 == 'pending',
-            ).order_by(RecommendationEvent.id).limit(limit).all()
+            ).order_by(RecommendationEvent.id.desc()).limit(limit).all()
         except Exception as exc:
             logger.warning("PublicationOutbox notice-intent scan failed error=%s",
                            _safe_error_code(exc))
             session.rollback()
             return 0
-        rows = ([(row, row.user_trade_id, None) for row in trade_rows]
-                + [(row, None, row.recommendation_id) for row in rec_rows])
+
+        def _intent_order(entry):
+            row, row_trade_id, _row_rec_id = entry
+            intent = (row.event_data or {}).get('private_notice_intent') or {}
+            scope = str(intent.get('supersede_scope')
+                        or f"trade:{intent.get('user_trade_id') or row_trade_id}")
+            seq = intent.get('notice_event_seq')
+            # A legacy intent without the stamp orders by its own row:
+            # it was written inside its financial event's transaction,
+            # so its id sits between that event and the next one.
+            seq = seq if type(seq) is int else row.id
+            return (scope, -seq, -row.id)
+
+        rows = sorted([(row, row.user_trade_id, None) for row in trade_rows]
+                      + [(row, None, row.recommendation_id) for row in rec_rows],
+                      key=_intent_order)
         recovered = 0
+        failed_scopes = set()
         for row, row_trade_id, row_rec_id in rows:
             intent = (row.event_data or {}).get('private_notice_intent') or {}
+            scope = str(intent.get('supersede_scope')
+                        or f"trade:{intent.get('user_trade_id') or row_trade_id}")
+            if scope in failed_scopes:
+                continue
             try:
                 with session.begin_nested():
                     chat_id = intent.get('recipient_chat_id')
@@ -2029,9 +2193,16 @@ class PublicationOutboxService:
                     trade_id = intent.get('user_trade_id') or row_trade_id
                     payload = {'supersede_scope':
                                intent.get('supersede_scope') or f"trade:{trade_id}",
-                               'recovered_notice_intent': True}
+                               'recovered_notice_intent': True,
+                               'notice_intent_id': row.id}
                     if type(intent.get('notice_event_watermark')) is int:
                         payload['notice_event_watermark'] = intent['notice_event_watermark']
+                    # The financial event this intent belongs to; a
+                    # legacy intent orders by its own row (written in
+                    # its event's transaction, between that event and
+                    # the next), never by the new delivery row id.
+                    seq = intent.get('notice_event_seq')
+                    payload['notice_event_seq'] = seq if type(seq) is int else row.id
                     for extra in ('notice_kind', 'edits'):
                         if intent.get(extra):
                             payload[extra] = intent[extra]
@@ -2053,6 +2224,9 @@ class PublicationOutboxService:
                     session.flush()
                 recovered += 1
             except Exception as exc:
+                # Older intents of this scope wait for the next sweep:
+                # sending one now would present a stale event as newest.
+                failed_scopes.add(scope)
                 logger.warning(
                     "PublicationOutbox notice-intent recovery deferred event_id=%s error=%s",
                     row.id, _safe_error_code(exc))
