@@ -93,7 +93,10 @@ def test_processing_lease_boundary_recovers_only_rows_untouched_over_600_seconds
     _bind(monkeypatch, db_session)
 
     assert svc.recover_stale_processing() == 1, "only the row untouched longer than the 600s lease is recovered"
-    assert _status(db_session, stale).status == St.RETRY.value
+    # A claimed CREATE with no acceptance record may already stand in the
+    # channel: recovery seals it unconfirmed instead of re-publishing.
+    assert _status(db_session, stale).status == St.FAILED.value
+    assert _status(db_session, stale).last_error == "CREATE_SEND_UNCONFIRMED"
     assert _status(db_session, fresh).status == St.PROCESSING.value, "a row inside the lease still belongs to its worker"
 
 
@@ -173,11 +176,18 @@ async def test_sent_write_succeeds_after_one_backoff(db_session, monkeypatch):
     notifier.post_to_channel = post
     rec, repo, svc, d = _setup(db_session, monkeypatch, notifier)
 
+    calls = {"post_arm": 0}
+
     @contextmanager
     def flaky():
-        if state["armed"] and not state["failed"]:
-            state["failed"] = True
-            raise RuntimeError("db blip")
+        if state["armed"]:
+            calls["post_arm"] += 1
+            # Outputs-C writes the accepted marker first (its failure is
+            # logged and recovery seals unconfirmed); fail the SENT write
+            # itself, the second post-acceptance session.
+            if calls["post_arm"] == 2 and not state["failed"]:
+                state["failed"] = True
+                raise RuntimeError("db blip")
         yield db_session
 
     monkeypatch.setattr(MOD, flaky)

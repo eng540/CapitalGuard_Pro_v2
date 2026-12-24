@@ -358,7 +358,7 @@ async def test_two_ordered_lifecycle_closes_do_not_wait_for_unused_outbox_card_q
     await asyncio.wait_for(drive(), timeout=1)
     price.assert_not_awaited()
     with s.bind.connect() as conn:
-        for rec_id in rec_ids:
+        for rec_id, analyst_chat in zip(rec_ids, (7901, 7902)):
             assert conn.execute(RecommendationEvent.__table__.select().where(
                 RecommendationEvent.recommendation_id == rec_id,
                 RecommendationEvent.event_type == 'FINAL_CLOSE',
@@ -366,4 +366,11 @@ async def test_two_ordered_lifecycle_closes_do_not_wait_for_unused_outbox_card_q
             operations = conn.execute(PublicationDelivery.__table__.select().where(
                 PublicationDelivery.recommendation_id == rec_id,
             )).all()
-            assert {row.operation for row in operations} == {'CLOSE', 'UPDATE'}
+            # Outputs-C: channel close + card update + the analyst's
+            # durable private notice in the same box.
+            assert {row.operation for row in operations} == {
+                'CLOSE', 'UPDATE', 'FOLLOWER_NOTICE'}
+            private = [row for row in operations if row.operation == 'FOLLOWER_NOTICE']
+            assert len(private) == 1
+            assert private[0].telegram_channel_id == analyst_chat
+            assert 'توصيتك' in private[0].payload_json['text']

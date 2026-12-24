@@ -74,11 +74,17 @@ async def test_failed_telegram_edit_or_reply_is_never_marked_sent(db_session, mo
     assert row.sent_at is None and row.last_error
     if op == "UPDATE":  # edits remain retriable; a notification send does not
         assert (r1["bucket"], row.status) == ("retry", St.RETRY.value)
+        # Literal backoff: immediate retry is not due; after the schedule
+        # the second confirmed failure exhausts max_attempts=2.
+        assert (await svc._deliver_one(d.id, repo._to_entity(rec)))["bucket"] == "skipped"
+        db_session.query(PublicationDelivery).filter_by(id=d.id).update(
+            {"next_attempt_at": datetime.now(timezone.utc) - timedelta(minutes=1)})
+        db_session.flush()
         assert (await svc._deliver_one(d.id, repo._to_entity(rec)))["bucket"] == "failed"
     else:
         assert (r1["bucket"], row.status) == ("failed", St.FAILED.value)
         assert row.last_error == "LIVE_LIFECYCLE_REPLY_UNCONFIRMED"
-        assert (await svc._deliver_one(d.id, repo._to_entity(rec), allow_failed_retry=True))["bucket"] == "skipped"
+        assert (await svc._deliver_one(d.id, repo._to_entity(rec), allow_failed_retry=True))["bucket"] == "failed"
         getattr(n, attr).assert_awaited_once()
     assert _status(db_session, d).status == St.FAILED.value
 
@@ -149,8 +155,13 @@ async def test_stale_processing_row_is_recovered_and_fresh_one_is_left(db_sessio
         {"status": St.PROCESSING.value, "attempts": 1, "updated_at": now - timedelta(hours=1)})
     db_session.flush()
     monkeypatch.setattr(svc.repo, "get", lambda s, i: db_session.query(Recommendation).get(i))
-    assert await svc.process_due_once() == 1
-    assert _status(db_session, d).status == St.SENT.value
+    # Outputs-C recovery: an attempted CREATE with no acceptance marker
+    # may already stand in the channel; it is sealed unconfirmed and
+    # never re-sent (no second card).
+    assert await svc.process_due_once() == 0
+    stale = _status(db_session, d)
+    assert stale.status == St.FAILED.value and stale.last_error == "CREATE_SEND_UNCONFIRMED"
+    n.post_to_channel.assert_not_called()
     # a fresh PROCESSING row (worker still busy) must not be touched or re-sent
     rec2 = _rec(db_session)
     d2 = svc.enqueue_create_deliveries(db_session, rec2.id, [-1002])[0]
@@ -173,7 +184,7 @@ async def test_stale_processing_row_out_of_attempts_goes_to_failed_visibly(db_se
     db_session.flush()
     await svc.process_due_once()
     row = _status(db_session, d)
-    assert row.status == St.FAILED.value and row.last_error == "STALE_PROCESSING"
+    assert row.status == St.FAILED.value and row.last_error == "CREATE_SEND_UNCONFIRMED"
     n.post_to_channel.assert_not_called()
 
 
@@ -192,6 +203,12 @@ async def test_shadow_recommendation_is_not_delivered_and_attempt_not_consumed(d
     row = _status(db_session, d)
     assert row.status == St.PENDING.value and (row.attempts or 0) == 0
     rec.is_shadow = False
+    db_session.flush()
+    # The shadow deferral scheduled the next attempt; literal schedule
+    # holds until it elapses.
+    assert (await svc._deliver_one(d.id, repo._to_entity(rec)))["bucket"] == "skipped"
+    db_session.query(PublicationDelivery).filter_by(id=d.id).update(
+        {"next_attempt_at": datetime.now(timezone.utc) - timedelta(minutes=1)})
     db_session.flush()
     r = await svc._deliver_one(d.id, repo._to_entity(rec))
     assert r["bucket"] == "success"

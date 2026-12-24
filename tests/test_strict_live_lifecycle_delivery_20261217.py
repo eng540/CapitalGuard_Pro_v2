@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 from telegram.error import BadRequest, TimedOut
 
-from capitalguard.infrastructure.db.models import PublicationDelivery, PublishedMessage
+from capitalguard.infrastructure.db.models import PublicationDelivery, PublishedMessage, User
 from capitalguard.infrastructure.notify.telegram import TelegramNotifier
 from tests.test_publication_outbox import (
     PublicationOutboxService, RecommendationRepository, _recommendation, _session_scope_for,
@@ -15,6 +15,12 @@ from tests.test_publication_outbox import (
 from tests.test_reconcile_independent_session import registry  # noqa: F401 (independent real sessions)
 
 CHANNEL = -1001
+# Outputs-C unconfirmed-delivery alarm recipients, pinned per test: the
+# alarm is a private send on the same bot transport as the channel
+# reply, so ambient admin/analyst state from a randomised suite must
+# never decide whether (or to whom) it fires here.
+ANALYST_CHAT = 987002
+ADMIN_CHAT = 987001
 
 
 class WorkerInterrupted(BaseException):
@@ -26,17 +32,33 @@ class WorkerInterrupted(BaseException):
 @pytest.mark.parametrize('operation', ['REPLY', 'CLOSE'])
 @pytest.mark.parametrize('case', ['sent', 'absent', 'invalid', 'ambiguous_binding', 'missing_create', 'conflicting_create', 'changed_create', 'changed', 'deleted_on_telegram', 'ambiguous', 'crash', 'legacy_retry'])
 async def test_live_channel_notice_never_falls_back_or_resends(db_session, monkeypatch, market, operation, case):
+    from capitalguard.config import settings
+    monkeypatch.setattr(settings, 'TELEGRAM_ADMIN_CHAT_ID', str(ADMIN_CHAT))
+    analyst = User(telegram_user_id=ANALYST_CHAT, is_active=True)
+    db_session.add(analyst)
+    db_session.flush()
     rec = _recommendation(db_session)
+    rec.analyst_id = analyst.id
     rec.market = market
     repo = RecommendationRepository()
     notifier = TelegramNotifier.__new__(TelegramNotifier)
-    telegram_failure = {
-        'deleted_on_telegram': BadRequest('Message to be replied not found'),
-        'ambiguous': TimedOut(),
-        'crash': [WorkerInterrupted(), None],
-    }.get(case)
-    send = AsyncMock(side_effect=telegram_failure,
-                     return_value=SimpleNamespace(message_id=603, chat=SimpleNamespace(id=CHANNEL)))
+    # The transport failure belongs to the channel notice only: the
+    # private unconfirmed alarm on the same bot must still land, or
+    # this test would pin a broken alarm instead of the C contract.
+    channel_attempts = {'count': 0}
+
+    async def transport(**kwargs):
+        if kwargs.get('chat_id') == CHANNEL:
+            channel_attempts['count'] += 1
+            if case == 'deleted_on_telegram':
+                raise BadRequest('Message to be replied not found')
+            if case == 'ambiguous':
+                raise TimedOut()
+            if case == 'crash' and channel_attempts['count'] == 1:
+                raise WorkerInterrupted()
+        return SimpleNamespace(message_id=603, chat=SimpleNamespace(id=kwargs.get('chat_id')))
+
+    send = AsyncMock(side_effect=transport)
     notifier.bot = SimpleNamespace(send_message=send)
     notifier._bot_username = "FixtureBot"
     outbox = PublicationOutboxService(repo, notifier)
@@ -81,23 +103,51 @@ async def test_live_channel_notice_never_falls_back_or_resends(db_session, monke
     await restarted._deliver_one(did, restarted._load_delivery_entity(rid), allow_failed_retry=True)
     db_session.expire_all()
     row = db_session.get(PublicationDelivery, did)
+    # Channel notice and private alarm share one bot transport: judge
+    # them separately. The legacy-retry guard (and every anchor block)
+    # must make zero channel contacts; an unconfirmed outcome instead
+    # owes exactly one durable private alarm per pinned recipient
+    # (analyst + owner), delivered by the restarted sweep, never a
+    # channel re-send.
+    channel_calls = [call for call in send.await_args_list
+                     if call.kwargs.get('chat_id') == CHANNEL]
+    private_calls = [call for call in send.await_args_list
+                     if call.kwargs.get('chat_id') != CHANNEL]
     if case in {'sent', 'deleted_on_telegram', 'ambiguous', 'crash'}:
-        send.assert_awaited_once()
-        kwargs = send.await_args.kwargs
-        assert kwargs['chat_id'] == CHANNEL
+        assert len(channel_calls) == 1
+        kwargs = channel_calls[0].kwargs
         assert kwargs['reply_parameters'].message_id == 501
         assert kwargs['reply_parameters'].allow_sending_without_reply is False
         assert 'allow_sending_without_reply' not in kwargs
         # Face 2k: event replies carry no buttons at all.
         assert 'reply_markup' not in kwargs
     else:
-        send.assert_not_awaited()
+        assert channel_calls == []
+    alarms = (db_session.query(PublicationDelivery)
+              .filter_by(recommendation_id=rid, operation='DELIVERY_ALERT')
+              .order_by(PublicationDelivery.telegram_channel_id).all())
+    if case in {'ambiguous', 'crash', 'legacy_retry'}:
+        assert sorted(call.kwargs['chat_id'] for call in private_calls) == [ADMIN_CHAT, ANALYST_CHAT]
+        for call in private_calls:
+            assert 'reply_parameters' not in call.kwargs
+            assert 'إسقاط غير مثبت' in call.kwargs['text']
+            assert 'move' not in call.kwargs['text']
+        assert [(alarm.telegram_channel_id, alarm.status, alarm.attempts) for alarm in alarms] == [
+            (ADMIN_CHAT, 'SENT', 1), (ANALYST_CHAT, 'SENT', 1)]
+        assert all(alarm.payload_json.get('alarm_kind') == 'unconfirmed'
+                   and alarm.payload_json.get('alarm_for_delivery_id') == did
+                   for alarm in alarms)
+    else:
+        assert private_calls == []
+        assert alarms == []
     if case == 'sent':
         assert (row.status, row.telegram_message_id, row.attempts) == ('SENT', 501, 1)
         assert row.sent_at and row.last_error is None
         assert row.payload_json['telegram_reply_message_id'] == 603
     else:
-        assert row.status == 'FAILED' and row.sent_at is None
+        # Exactly the one original attempt stands: the legacy guard
+        # seals without claiming, and no restart/failed-retry re-sends.
+        assert row.status == 'FAILED' and row.sent_at is None and row.attempts == 1
         expected = ('LIVE_LIFECYCLE_REPLY_ANCHOR_BLOCKED'
                     if case in {'absent', 'invalid', 'ambiguous_binding', 'missing_create', 'conflicting_create', 'changed_create', 'changed', 'deleted_on_telegram'}
                     else 'LIVE_LIFECYCLE_REPLY_UNCONFIRMED')

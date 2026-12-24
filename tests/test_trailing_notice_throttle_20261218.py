@@ -30,6 +30,12 @@ class _FakeSession:
             def filter_by(self, **kw):
                 return self
 
+            def filter(self, *a):
+                # _event_key excludes PRIVATE_NOTICE_INTENT rows with a
+                # filter() since outputs-C; the fake's recorded events
+                # are never intents, so the predicate changes nothing.
+                return self
+
             def order_by(self, *a):
                 return self
 
@@ -134,8 +140,9 @@ def test_chain_then_strategy_change_then_chain_is_one_message_total(monkeypatch)
 
 
 def test_full_sequence_switch_then_micro_moves_then_real_stop_hit_then_reevaluation(monkeypatch):
-    """One record, real notify_reply into a capturing outbox: conversion notice, 6 silent micro moves, the real
-    trailing stop hit, then a repeated evaluation of the same hit. Exactly two channel messages, both Arabic with no ids."""
+    """One record, real notify_reply into a capturing outbox: conversion notice, the one break-even
+    crossing notice (owner calibration 2026-12-23 18:42), then silent micro moves, the real
+    trailing stop hit, then a repeated evaluation of the same hit. Arabic, no ids."""
     from types import SimpleNamespace
     from capitalguard.infrastructure.db.models import RecommendationStatusEnum
 
@@ -181,8 +188,8 @@ def test_full_sequence_switch_then_micro_moves_then_real_stop_hit_then_reevaluat
 
     texts = [c.kwargs["payload"]["text"] for c in outbox.enqueue_operation.call_args_list]
     ops = [c.args[3] for c in outbox.enqueue_operation.call_args_list]
-    assert len(texts) == 2 and ops == ["REPLY", "CLOSE"]
-    assert "الوقف المتحرك" in texts[0] and "أُغلقت بالوقف المتحرك" in texts[1]
+    assert len(texts) == 3 and ops == ["REPLY", "REPLY", "CLOSE"]
+    assert "الوقف المتحرك" in texts[0] and "التعادل" in texts[1] and "أُغلقت بالوقف المتحرك" in texts[2]
     for t in texts:
         assert not re.search(r"REC|AN-|🆔|Recommendation|Closed|Strategy|Updated", t)
     # internal record is complete and exact: protection update, six trailing moves, one final close

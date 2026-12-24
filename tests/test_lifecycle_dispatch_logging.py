@@ -133,8 +133,12 @@ async def test_channel_reply_failure_logs_durable_safe_state(registry, db_engine
         _assert_clean(caplog, 'LIVE_LIFECYCLE_REPLY_UNCONFIRMED')
         restarted = _outbox.PublicationOutboxService(repo, notifier)
         assert await restarted.process_due_once() == 0
-        assert (await restarted._deliver_one(did, restarted._load_delivery_entity(rid),
-                                             allow_failed_retry=True))['bucket'] == 'skipped'
+        # Unconfirmed: Telegram may already hold it, so even the explicit
+        # re-publish path reports failed and never re-sends (outputs-C).
+        retry = await restarted._deliver_one(did, restarted._load_delivery_entity(rid),
+                                             allow_failed_retry=True)
+        assert retry['bucket'] == 'failed'
+        assert retry['item']['error'] == 'LIVE_LIFECYCLE_REPLY_UNCONFIRMED'
         with Session(bind=read_connection, autoflush=False) as inspector:
             assert all(inspector is not other for other in [setup, *worker_sessions])
             assert all(conn is not independent_dbapi for conn in worker_connections)

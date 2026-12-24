@@ -84,7 +84,11 @@ def world(registry, monkeypatch):
     life = LifecycleService(repo=RecommendationRepository(), notifier=MagicMock())
     life.alert_service = MagicMock()
     life.alert_service.remove_single_trigger = AsyncMock()
-    life._commit_and_dispatch = AsyncMock(side_effect=lambda session, obj, rebuild_alerts=True: session.commit())
+    async def _commit(session, obj, rebuild_alerts=True, **kw):
+        life._stage_durable_notices(session)
+        session.commit()
+        await life._flush_follower_notices(session)
+    life._commit_and_dispatch = AsyncMock(side_effect=_commit)
     life._notify_trade_event = AsyncMock()
     monkeypatch.setattr("capitalguard.infrastructure.market.historical_ohlcv_provider.BinanceHistoricalOhlcvProvider", _Prov)
     return s, life

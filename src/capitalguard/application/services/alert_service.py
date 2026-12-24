@@ -1065,7 +1065,9 @@ class AlertService:
             if (not rec or rec.status != RecommendationStatusEnum.ACTIVE or not rec.profit_stop_active
                     or rec.profit_stop_mode != 'TRAILING'):
                 return None, None
-            ev = (session.query(RecommendationEvent).filter_by(recommendation_id=rec_id)
+            ev = (session.query(RecommendationEvent).filter(
+                      RecommendationEvent.recommendation_id == rec_id,
+                      RecommendationEvent.event_type != 'PRIVATE_NOTICE_INTENT')
                   .order_by(RecommendationEvent.id.desc()).first())
             if ev is None:
                 return None, None

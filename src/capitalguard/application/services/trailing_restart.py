@@ -60,7 +60,8 @@ class TrailingRecoveryFence:
 
 def latest_event_id(session, rec_id):
     return session.scalar(select(func.max(RecommendationEvent.id)).where(
-        RecommendationEvent.recommendation_id == rec_id))
+        RecommendationEvent.recommendation_id == rec_id,
+        RecommendationEvent.event_type != 'PRIVATE_NOTICE_INTENT'))
 
 
 def checkpoint_payload(point, state, stop):

@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock
 
@@ -122,6 +123,8 @@ async def test_outbox_recovers_after_transient_failure_without_duplicate_message
     )
 
     first = await service._deliver_one(delivery.id, repo._to_entity(recommendation))
+    delivery.next_attempt_at = datetime.now(timezone.utc)  # backoff elapsed
+    db_session.commit()
     second = await service._deliver_one(delivery.id, repo._to_entity(recommendation))
 
     assert first["bucket"] == "retry"

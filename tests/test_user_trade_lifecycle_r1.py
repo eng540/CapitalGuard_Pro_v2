@@ -17,11 +17,9 @@ pytestmark = pytest.mark.asyncio
 def lifecycle_service():
     service = LifecycleService(repo=RecommendationRepository(), notifier=MagicMock())
     service._notify_user_trade_update = AsyncMock()
-
-    async def commit_and_dispatch(session, obj, rebuild_alerts=True):
-        session.commit()
-
-    service._commit_and_dispatch = AsyncMock(side_effect=commit_and_dispatch)
+    # The real _commit_and_dispatch: outputs-C stages the private notice
+    # inside the event transaction and flushes it after the commit; a
+    # commit-only double would drop the staged notice entirely.
     return service
 
 

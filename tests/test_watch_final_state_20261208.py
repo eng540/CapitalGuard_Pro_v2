@@ -101,7 +101,9 @@ def life(monkeypatch, db_session):
     svc.alert_service.remove_single_trigger = AsyncMock()
 
     async def cd(session, obj, rebuild_alerts=True):
+        svc._stage_durable_notices(session)
         session.commit()
+        await svc._flush_follower_notices(session)
 
     svc._commit_and_dispatch = AsyncMock(side_effect=cd)
     svc._notify_trade_event = AsyncMock()
@@ -133,7 +135,10 @@ def test_a_watch_item_ends_cancelled_with_a_named_event_and_no_pnl(db_session, l
     assert d["reason"] == reason and d["price"] == (str(price) if price is not None else None) and d["at"]
     assert d["source"]["public_ref"] == saved.public_ref and d["source"]["source_type"] == "FORWARD" and d["source"]["original_published_at"]
     life.alert_service.remove_single_trigger.assert_awaited_once_with("user_trade", t.id)
-    life._notify_trade_event.assert_not_awaited()                 # outside the portfolio: no trade notification
+    # Outputs-C: WATCH end is no longer silent — one durable private
+    # notice with reason/values/step (no PnL, no portfolio trade).
+    life._notify_trade_event.assert_awaited_once()
+    assert "انتهت المراقبة" in life._notify_trade_event.await_args.args[2]
 
 
 def test_the_terminal_write_is_once_only(db_session, life):

@@ -1021,7 +1021,17 @@ def _face_target_lines(rec, *, closed: bool) -> list[str]:
         else:
             icon, tail = '🔜', ''
         gap = '   ' if n == 1 else '  '
-        share_text = f'{gap}· Close {share}' if share is not None else ''
+        raw_share = _face_decimal(target.get('close_percent') if isinstance(target, dict)
+                                  else _get_attr(target, 'close_percent'))
+        if raw_share is not None and raw_share == 0:
+            # Shares were not stated for this target (live card 1122):
+            # explain it on the face instead of implying a deliberate
+            # zero close. The final target closes whatever remains.
+            share_text = (f'{gap}· Close: remainder · share not stated'
+                          if n == len(values) else
+                          f'{gap}· No close · share not stated')
+        else:
+            share_text = f'{gap}· Close {share}' if share is not None else ''
         lines.append(f'│ {icon} TP{n}: {price}{share_text}{tail}')
     return lines
 

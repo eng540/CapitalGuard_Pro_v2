@@ -14,7 +14,9 @@ from telegram.request import HTTPXRequest
 from capitalguard.application.services.channel_post_edit_audit import capture_message
 from capitalguard.config import settings
 from capitalguard.domain.entities import Recommendation, RecommendationStatus
-from capitalguard.domain.ports import TelegramReplyOriginalNotFound
+from capitalguard.domain.ports import (
+    TelegramReplyOriginalNotFound, TelegramRetryAfter, TelegramSendRejected,
+    TelegramSendUnconfirmed)
 from capitalguard.interfaces.telegram.ui_texts import build_trade_card_text
 from capitalguard.application.services.plan_source_access import carries_plan
 from capitalguard.interfaces.telegram.keyboards import has_channel_analysis, public_channel_keyboard
@@ -69,9 +71,13 @@ class TelegramNotifier:
         if self.ptb_app and hasattr(self.ptb_app, 'bot'): return self.ptb_app.bot.username
         return "CapitalGuardBot"
 
-    async def _send_text(self, chat_id: Union[int, str], text: str, 
+    async def _send_text(self, chat_id: Union[int, str], text: str,
                         keyboard: Optional[InlineKeyboardMarkup] = None,
-                        retries: int = 3) -> Optional[Tuple[int, int]]:
+                        retries: int = 3, *, strict: bool = False) -> Optional[Tuple[int, int]]:
+        # strict (durable-outbox sends): no in-process sleep/retry and no
+        # swallowed outcome — Retry-After is raised literally for the
+        # outbox schedule, an explicit rejection is confirmed-not-sent,
+        # and a transport failure is unconfirmed (may have landed).
         try:
             msg = await self.bot.send_message(
                 chat_id=chat_id,
@@ -83,17 +89,26 @@ class TelegramNotifier:
             capture_message(msg)
             return (msg.chat.id, msg.message_id)
         except RetryAfter as e:
+            if strict:
+                raise TelegramRetryAfter(e.retry_after) from None
             retry_delay = e.retry_after
             log.warning(f"Flood limit. Sleeping {retry_delay}s")
             await asyncio.sleep(e.retry_after)
             return await self._send_text(chat_id, text, keyboard, retries)
         except (TimedOut, NetworkError) as e:
+            if strict:
+                raise TelegramSendUnconfirmed(type(e).__name__) from None
             if retries > 0:
                 await asyncio.sleep(1)
                 return await self._send_text(chat_id, text, keyboard, retries - 1)
             log.error("Network failed for %s (%s)", chat_id, type(e).__name__)
             return None
-        except Forbidden:
+        except (BadRequest, Forbidden) as e:
+            if strict:
+                raise TelegramSendRejected(type(e).__name__) from None
+            if isinstance(e, BadRequest):
+                log.error("Send rejected for %s (%s)", chat_id, type(e).__name__)
+                return None
             # The analyst blocked the bot. Info, not error: there is nothing to fix and the
             # hourly sweep must not log an error per sweep forever.
             log.info("Send skipped for %s: bot blocked (Forbidden)", chat_id)
@@ -102,8 +117,9 @@ class TelegramNotifier:
             log.error("Send failed for %s (%s)", chat_id, type(e).__name__)
             return None
 
-    async def _edit_text(self, chat_id: Union[int, str], message_id: int, 
-                        text: str, keyboard: Optional[InlineKeyboardMarkup] = None) -> bool:
+    async def _edit_text(self, chat_id: Union[int, str], message_id: int,
+                        text: str, keyboard: Optional[InlineKeyboardMarkup] = None,
+                        *, strict: bool = False) -> bool:
         try:
             edited = await self.bot.edit_message_text(
                 chat_id=chat_id,
@@ -115,8 +131,20 @@ class TelegramNotifier:
             )
             capture_message(edited)
             return True
+        except RetryAfter as e:
+            if strict:
+                raise TelegramRetryAfter(e.retry_after) from None
+            log.warning("Edit flood-limited %s/%s", chat_id, message_id)
+            return False
+        except (TimedOut, NetworkError) as e:
+            if strict:
+                raise TelegramSendUnconfirmed(type(e).__name__) from None
+            log.warning("Edit failed %s/%s (%s)", chat_id, message_id, type(e).__name__)
+            return False
         except Exception as e:
             if "message is not modified" in str(e).lower(): return True
+            if strict and isinstance(e, (BadRequest, Forbidden)):
+                raise TelegramSendRejected(type(e).__name__) from None
             log.warning("Edit failed %s/%s (%s)", chat_id, message_id, type(e).__name__)
             return False
 
@@ -127,15 +155,39 @@ class TelegramNotifier:
             asyncio.create_task(self._send_text(settings.TELEGRAM_ADMIN_CHAT_ID, f"🚨 <b>SYSTEM ALERT</b>\n{text}"))
 
     async def send_private_text(self, chat_id: int, text: str,
-                                keyboard: Optional[InlineKeyboardMarkup] = None):
-        return await self._send_text(chat_id, text, keyboard)
+                                keyboard: Optional[InlineKeyboardMarkup] = None,
+                                *, strict: bool = False):
+        return await self._send_text(chat_id, text, keyboard, strict=strict)
+
+    async def delete_channel_message(self, chat_id: int, message_id: int) -> bool:
+        """Delete one channel message. True only on Telegram confirmation
+        (already-gone counts as success); False on any refusal/failure —
+        the caller keeps the message naturally, with no alarm."""
+        try:
+            await self.bot.delete_message(chat_id=chat_id, message_id=message_id)
+            return True
+        except BadRequest as e:
+            if "message to delete not found" in str(e).lower():
+                return True
+            log.warning("Delete refused %s/%s (%s)", chat_id, message_id, type(e).__name__)
+            return False
+        except Exception as e:
+            log.warning("Delete failed %s/%s (%s)", chat_id, message_id, type(e).__name__)
+            return False
 
     async def send_private_edit_alert_once(self, chat_id: int, text: str):
         # Ambiguous transport results are terminal for this alert, not a reason to post it again.
         if type(chat_id) is not int or chat_id <= 0:
             return None
-        msg = await self.bot.send_message(chat_id=chat_id, text=text, parse_mode=ParseMode.HTML,
-                                          disable_web_page_preview=True)
+        try:
+            msg = await self.bot.send_message(chat_id=chat_id, text=text, parse_mode=ParseMode.HTML,
+                                              disable_web_page_preview=True)
+        except RetryAfter as e:
+            raise TelegramRetryAfter(e.retry_after) from None
+        except (BadRequest, Forbidden) as e:
+            raise TelegramSendRejected(type(e).__name__) from None
+        except (TimedOut, NetworkError) as e:
+            raise TelegramSendUnconfirmed(type(e).__name__) from None
         return (msg.chat.id, msg.message_id) if msg.chat.id == chat_id else None
 
     def observed_trade_card_quote(self, rec, *, channel_refresh=False):
@@ -192,7 +244,7 @@ class TelegramNotifier:
     async def post_to_channel(self, channel_id: Union[int, str], rec: Recommendation,
                             keyboard: Optional[InlineKeyboardMarkup] = None, *, plan_delivery_id: int | None = None,
                             display_number: int | None = None, channel_name: str | None = None,
-                            channel_url: str | None = None) -> Optional[Tuple[int, int]]:
+                            channel_url: str | None = None, strict: bool = False) -> Optional[Tuple[int, int]]:
         if carries_plan(rec):
             if type(plan_delivery_id) is not int or plan_delivery_id <= 0:
                 return None
@@ -210,14 +262,14 @@ class TelegramNotifier:
         text = await self.render_trade_card(rec, self.bot_username, is_initial_publish=True, raise_on_error=True,
                                             channel_decision=True, display_number=display_number,
                                             channel_name=channel_name, channel_url=channel_url)
-        return await self._send_text(channel_id, text, keyboard)
+        return await self._send_text(channel_id, text, keyboard, strict=strict)
 
     async def edit_recommendation_card_by_ids(self, channel_id: Union[int, str],
                                             message_id: int,
                                             rec: Recommendation,
                                             bot_username: str = None, *, plan_delivery_id: int | None = None, scalar_delivery_id: int | None = None,
                                             display_number: int | None = None, channel_name: str | None = None,
-                                            channel_url: str | None = None) -> bool:
+                                            channel_url: str | None = None, strict: bool = False) -> bool:
         is_plan = carries_plan(rec)
         if is_plan and (type(plan_delivery_id) is not int or plan_delivery_id <= 0):
             return False
@@ -235,7 +287,7 @@ class TelegramNotifier:
         text = await self.render_trade_card(rec, uname, is_initial_publish=False, raise_on_error=True,
                                             channel_decision=True, display_number=display_number,
                                             channel_name=channel_name, channel_url=channel_url)
-        return await self._edit_text(channel_id, message_id, text, keyboard)
+        return await self._edit_text(channel_id, message_id, text, keyboard, strict=strict)
 
     async def post_notification_reply(self, chat_id: int, message_id: int, text: str, *, require_reply: bool = False,
                                       reply_markup: InlineKeyboardMarkup | None = None) -> int | bool:
@@ -257,9 +309,16 @@ class TelegramNotifier:
             # Only an explicit Telegram rejection proves the anchor is unavailable.
             # Timeouts and other ambiguous transport outcomes remain unconfirmed.
             if require_reply and isinstance(e, BadRequest) and str(e).casefold() in {
-                "message to be replied not found", "reply message not found", "replied message not found",
+                "message to be replied not found", "message to reply not found",
+                "reply message not found", "replied message not found",
             }:
                 raise TelegramReplyOriginalNotFound() from None
+            if require_reply and isinstance(e, RetryAfter):
+                raise TelegramRetryAfter(e.retry_after) from None
+            if require_reply and isinstance(e, (BadRequest, Forbidden)):
+                raise TelegramSendRejected(type(e).__name__) from None
+            if require_reply and isinstance(e, (TimedOut, NetworkError)):
+                raise TelegramSendUnconfirmed(type(e).__name__) from None
             log.error("Reply failed %s/%s (%s)", chat_id, message_id, type(e).__name__)
             return False
 # --- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE ---

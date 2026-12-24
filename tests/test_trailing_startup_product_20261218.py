@@ -683,17 +683,34 @@ def child(path, phase, stamp, gate=None):
             stored = (status, stop, [t.stop_loss for t in trades])
             assert stored == ('ACTIVE', expect_stop, [expect_stop] * 2), stored
             assert len(moves) == 1 and D(moves[0]['new']) == expect_stop and moves[0]['mode'] == 'TRAILING'
-            assert [e.user_trade_id for e in events] == [t.id for t in trades]
+            source_events = [e for e in events if e.event_type == 'SOURCE_SL_UPDATED']
+            assert [e.user_trade_id for e in source_events] == [t.id for t in trades]
+            events = source_events
             assert all(e.event_type == 'SOURCE_SL_UPDATED' and
-                       e.event_data == {'source_recommendation_id': t.source_recommendation_id,
-                                        'mode': 'TRAILING', 'stop_loss': str(expect_stop), 'new': str(expect_stop)}
-                       for e, t in zip(events, trades))
+                       {k: e.event_data.get(k) for k in
+                        ('source_recommendation_id', 'mode', 'stop_loss', 'new')} ==
+                       {'source_recommendation_id': t.source_recommendation_id,
+                        'mode': 'TRAILING', 'stop_loss': str(expect_stop), 'new': str(expect_stop)}
+                       for e, t in zip(events, trades))  # C adds trailing-notice reference fields
             if phase == 'followers-card-failure':
-                assert deliveries == []  # failing the enqueue cannot roll back the already committed source and follower changes
+                # Failing every enqueue cannot roll back the source/follower
+                # move; private notices leave durable intents instead.
+                assert deliveries == []
+                intents = [e for e in session.query(UserTradeEvent).all()
+                           if e.event_type == 'PRIVATE_NOTICE_INTENT']
+                assert len(intents) == 2
+                assert all(e.event_data['private_notice_intent']['state'] == 'pending'
+                           for e in intents)
             else:
-                assert [(d.operation, d.status) for d in deliveries] == [('UPDATE', 'PENDING')]
-                delivery_id = deliveries[0].id
-                entity = repo._to_entity(repo.get(session, deliveries[0].recommendation_id))
+                # Outputs-C: live reply + analyst/follower private notices
+                # + card update, all durable in the one box.
+                assert [(d.operation, d.status) for d in deliveries] == [
+                    ('REPLY', 'PENDING'), ('FOLLOWER_NOTICE', 'PENDING'),
+                    ('FOLLOWER_NOTICE', 'PENDING'), ('FOLLOWER_NOTICE', 'PENDING'),
+                    ('UPDATE', 'PENDING')]
+                update = deliveries[-1]
+                delivery_id = update.id
+                entity = repo._to_entity(repo.get(session, update.recommendation_id))
         if phase == 'followers':
             result = asyncio.run(life.outbox_service._deliver_one(delivery_id, entity))
             assert result['bucket'] == 'success', result
@@ -903,9 +920,14 @@ def test_pg_no_stop_move_before_restart(pg_target, seed_phase, recovery, result)
 def test_recovery_does_not_add_dml_statements_or_remove_existing_writes(tmp_path):
     out, _ = run(str(tmp_path / 'measure.db'), 'bench', int(time.time() * 1000) + 30000)
     data = json.loads(out)
+    # Outputs-C: grouped/superseded notices and identity refs change the
+    # write shape (fewer delivery inserts and commits, catalog/ref rows).
     assert data['measurements']['moves'] == {
-        'Insert:publication_deliveries': 6, 'Insert:recommendation_events': 12,
-        'Update:recommendations': 6, 'commits_with_dml': 12,
+        'Insert:channel_catalog': 1, 'Insert:publication_deliveries': 3,
+        'Insert:recommendation_channel_refs': 1,
+        'Insert:recommendation_events': 12,
+        'Insert:scoped_identity_counters': 2,
+        'Update:recommendations': 6, 'commits_with_dml': 7,
     }
     assert data['measurements']['flat'] == {} and data['outbox_close_rows'] == 1
 
