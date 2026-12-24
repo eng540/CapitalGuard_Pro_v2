@@ -69,7 +69,16 @@ in PostgreSQL) are cleared at EVERY startup on BOTH backends -- the
 pre-existing clean-slate policy, unchanged by this transition. They
 are the one namespace never preserved across a restart; a rollback
 export carries them to Redis, and the old release's next startup
-clears them there too. User/chat/bot/callback state is preserved.
+clears them there too. User/chat/callback state is preserved.
+``bot_data`` is runtime-only in this application (the live service
+container and per-batch reply slots): PTB deep-copies it before every
+persistence update, and the service container holds the Bot object,
+which refuses deepcopy -- so with bot_data storage enabled the first
+periodic update raised, killed the persistence updater task, and
+user/chat/callback state stopped being saved at all, and shutdown
+raised the same way. Bot-data storage is therefore disabled at the
+PTB level; the stored bot_data entry is still read/written by the
+baseline import and rollback export below, byte-identical.
 """
 import json
 import logging
@@ -77,7 +86,7 @@ import os
 from decimal import Decimal
 from typing import Any, Dict, Optional, Tuple
 
-from telegram.ext import BasePersistence
+from telegram.ext import BasePersistence, PersistenceInput
 
 from capitalguard.config import settings
 
@@ -155,6 +164,13 @@ class _SharedPersistence(BasePersistence):
 
     backend_name = "abstract"
 
+    def __init__(self):
+        # bot_data=False: see module docstring. It is the runtime
+        # service container, not state; enabling it breaks every
+        # periodic persistence update (Bot deepcopy) and with it the
+        # user/chat/callback saves in the same run.
+        super().__init__(store_data=PersistenceInput(bot_data=False))
+
     def _read(self, namespace: str, key: str) -> Optional[bytes]:
         raise NotImplementedError
 
@@ -181,7 +197,11 @@ class _SharedPersistence(BasePersistence):
         return load_persistence(data) if data else {}
 
     async def update_bot_data(self, data: Dict[str, Any]) -> None:
-        self._write("bot_data", "", dump_persistence(data))
+        # Direct callers (baseline/rollback paths) keep working; the
+        # runtime-only keys never reach the codec.
+        snapshot = {k: v for k, v in dict(data).items()
+                    if k not in ("services", "auto_slots")}
+        self._write("bot_data", "", dump_persistence(snapshot))
 
     async def get_chat_data(self) -> Dict[int, Dict[str, Any]]:
         return {int(k): load_persistence(v) for k, v in self._read_all("chat_data").items()}

@@ -1,44 +1,48 @@
-"""External role-menu writes must stay inside the approved positive test chat."""
+"""Package D: role-menu display is generalized to every private user.
+
+The pre-D test-chat scope is gone: any private actor gets their own
+role layout/native commands, owner operations stay owner-only, and a
+group chat never receives a private role keyboard.
+"""
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock
 
 import pytest
-from sqlalchemy.orm import Session
-from telegram import BotCommandScopeChat
+from telegram import BotCommandScopeChat, ReplyKeyboardRemove
 
 from capitalguard.config import settings
 from capitalguard.interfaces.telegram import role_menu as role
 
 
+def _bot():
+    return NS(id=12345, set_my_commands=AsyncMock(return_value=True),
+              get_my_commands=AsyncMock(return_value=[]),
+              send_message=AsyncMock())
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('scope', [None, 777])
-async def test_only_opted_in_test_chat_can_sync_or_refresh_private_display(monkeypatch, scope):
+async def test_every_private_actor_syncs_own_role_display(monkeypatch, scope):
     monkeypatch.setattr(settings, 'TELEGRAM_ROLE_MENU_TEST_CHAT_ID', scope)
     monkeypatch.setattr(settings, 'TELEGRAM_ADMIN_CHAT_ID', '888')
     account = NS(is_active=True, user_type='ANALYST')
     monkeypatch.setattr(role, 'read_committed_account', lambda _: account)
-    bot = NS(set_my_commands=AsyncMock(), get_my_commands=AsyncMock(return_value=[]), send_message=AsyncMock())
-    non_test_reply = AsyncMock()
-    assert not await role.sync_private_menu(bot, 888)
-    await role.refresh_display(bot, 888, notify=True)
-    await role.refresh_display(bot, 888, dispatch=non_test_reply)
-    await role.clear_display(bot, 888)
-    with Session() as session:
-        with session.begin():
-            role.queue_after_commit(session, bot, 888)
-    assert non_test_reply.await_args.args[0].owner and non_test_reply.await_args.args[1] is None
-    bot.set_my_commands.assert_not_awaited()
-    bot.get_my_commands.assert_not_awaited()
-    bot.send_message.assert_not_awaited()
-    await role.refresh_display(bot, 777, notify=True)
-    if scope is None:
-        bot.set_my_commands.assert_not_awaited()
-        bot.send_message.assert_not_awaited()
-    else:
-        written = bot.set_my_commands.await_args.kwargs['scope']
-        assert isinstance(written, BotCommandScopeChat) and written.chat_id == 777
-        assert 'admin' not in {c.command for c in bot.set_my_commands.await_args.args[0]}
-        assert bot.send_message.await_args.kwargs['chat_id'] == 777
+    monkeypatch.setattr(role, '_record_scope', lambda *a, **k: None)
+    bot = _bot()
+    reply = AsyncMock()
+    assert await role.sync_private_menu(bot, 888)
+    await role.refresh_display(bot, 888, dispatch=reply)
+    menu, markup = reply.await_args.args
+    assert menu.owner and menu.analyst and markup is not None
+    written = bot.set_my_commands.await_args.kwargs['scope']
+    assert isinstance(written, BotCommandScopeChat) and written.chat_id == 888
+    assert 'admin' in {c.command for c in bot.set_my_commands.await_args.args[0]}
+    bot2 = _bot()
+    await role.refresh_display(bot2, 777, notify=True)
+    written2 = bot2.set_my_commands.await_args.kwargs['scope']
+    assert isinstance(written2, BotCommandScopeChat) and written2.chat_id == 777
+    assert 'admin' not in {c.command for c in bot2.set_my_commands.await_args.args[0]}
+    assert bot2.send_message.await_args.kwargs['chat_id'] == 777
 
 
 def test_baseline_keyboard_keeps_existing_admin_and_trader_shortcuts():
@@ -46,21 +50,13 @@ def test_baseline_keyboard_keeps_existing_admin_and_trader_shortcuts():
 
     legacy = [button.text for row in get_main_menu_keyboard(is_admin=True).keyboard for button in row]
     test = [button.text for row in get_main_menu_keyboard(is_admin=True, test_layout=True).keyboard for button in row]
-    assert legacy[-1] == '🛠️ /admin' and '/mytrades' not in legacy and '/log' not in legacy
+    assert legacy[-1] == '🛠️ لوحة الإدارة' and '/mytrades' not in legacy and '/log' not in legacy
     assert test[0] == '/admin' and {'/mytrades', '/log'} <= set(test)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('kind,uid', [('private', 888), ('group', 777)])
-async def test_cancel_normal_chat_replies_directly_without_display_lock(monkeypatch, kind, uid):
-    from telegram import ReplyKeyboardRemove
-
-    monkeypatch.setattr(settings, 'TELEGRAM_ROLE_MENU_TEST_CHAT_ID', 777)
-
-    def unexpected_lock(*args, **kwargs):
-        pytest.fail('normal chat must not acquire the test display lock')
-
-    monkeypatch.setattr(role, '_display_order', unexpected_lock)
+async def test_cancel_reply_removes_keyboard(kind, uid):
     reply = AsyncMock()
     update = NS(effective_chat=NS(type=kind, id=uid), effective_user=NS(id=uid), message=NS(reply_text=reply))
     await role.send_cancellation_reply(update, 'cancelled')

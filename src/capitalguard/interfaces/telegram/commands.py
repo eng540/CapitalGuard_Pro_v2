@@ -81,7 +81,20 @@ async def _dispatch_menu(update, context, account, dispatch):
     if user is None:
         await dispatch(role_menu.Menu(), None)
         return
-    await role_menu.refresh_display(context.bot, user.id, language=getattr(user, 'language_code', None), dispatch=dispatch)
+    bot = getattr(context, 'bot', None)
+    if bot is None:
+        # No provider handle on this context: the reply itself must still
+        # go out with the actor's own role keyboard (from the account the
+        # caller already authenticated) instead of crashing on
+        # context.bot and losing the message. Native-menu sync resumes
+        # on the next dispatch that carries a bot.
+        if account is None:
+            await dispatch(role_menu.Menu(), None)
+            return
+        menu = role_menu.menu_for(update, account)
+        await dispatch(menu, keyboard_for_menu(menu))
+        return
+    await role_menu.refresh_display(bot, user.id, language=getattr(user, 'language_code', None), dispatch=dispatch)
 
 
 async def _reply_with_menu(update, context, text, *, account=None, baseline_markup=None):

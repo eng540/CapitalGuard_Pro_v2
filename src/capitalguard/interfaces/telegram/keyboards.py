@@ -293,17 +293,27 @@ async def build_open_recs_keyboard(
             card_lines = []
             identity_text = display_ref_or_unavailable(
                 getattr(item, 'display_ref', None), getattr(item, 'public_ref', None))
-            # A channel code is an internal identity, never a title substitute.
-            channel_text = (getattr(item, 'channel_title', None) or getattr(item, 'channel_name', None)
-                            or "قناة غير مسماة")
-            channel_line = f"القناة: {channel_text}" if channel_text else None
+            # A channel code/id is an internal identity, never a title
+            # substitute: only a real title/name is shown, and an unnamed
+            # channel keeps its explicit Arabic label instead of dropping
+            # the line (or leaking the internal code in its place).
+            _channel_raw = (getattr(item, 'channel_title', None)
+                            or getattr(item, 'channel_name', None))
+            channel_text = " ".join(str(_channel_raw).split()) if _channel_raw else ""
+            channel_line = f"القناة: {channel_text}" if channel_text else "قناة غير مسماة"
             _status_ar = {"ACTIVE": "مفعّلة", "WATCHLIST": "بانتظار الدخول", "CLOSED": "مغلقة"}.get(
                 str(getattr(item, 'unified_status', '') or ''), "حالة غير مصنفة")
             _stop = _get_attr(item, 'stop_loss') or _get_attr(item, 'stop')
-            _tgts = _get_attr(item, 'targets') or []
+            # Entity targets are a value object carrying .values; some
+            # projections carry a plain list. Iterating the container
+            # itself raised TypeError and the whole list degraded to the
+            # load-error panel, hiding every row's status icon.
+            _targets = _get_attr(item, 'targets')
+            _tgts = getattr(_targets, 'values', _targets) or []
             _next = None
             for _t in _tgts:
                 _p = _t.get('price') if isinstance(_t, dict) else getattr(_t, 'price', None)
+                _p = getattr(_p, 'value', _p)
                 _hit = _t.get('hit') if isinstance(_t, dict) else getattr(_t, 'hit', None)
                 if _p is not None and not _hit:
                     _next = _p; break
@@ -321,14 +331,7 @@ async def build_open_recs_keyboard(
                     if pnl is not None:
                         pnl_str = f"العائد: {pnl:+.2f}%"
 
-                card_lines = [
-                    f"{status_icon} {source_label} • {asset} ({side_label})",
-                    f"المرجع: {identity_text}",
-                    *([channel_line] if channel_line else []),
-                    _detail_line,
-                    pnl_str,
-                    f"الدخول: {_format_price(entry)}"
-                ]
+                _result_line = f"{pnl_str} · الدخول: {_format_price(entry)}"
             elif list_type == "history":
                 pnl = getattr(item, "final_pnl_percentage", None)
                 exit_price = _get_attr(item, "exit_price")
@@ -338,27 +341,35 @@ async def build_open_recs_keyboard(
                     pnl_str = pnl_str.replace("العائد:", "العائد (سجل قديم بآخر خروج):", 1)
                 elif pnl is not None and _basis == "EXITS_INCOMPLETE":
                     pnl_str = pnl_str.replace("العائد:", "العائد (بيانات جزئية):", 1)
-                card_lines = [
-                    f"{status_icon} {source_label} • {asset} ({side_label})",
-                    f"المرجع: {identity_text}",
-                    *([channel_line] if channel_line else []),
-                    _detail_line,
-                    pnl_str,
-                    f"الدخول: {_format_price(entry)} | الخروج: {_format_price(exit_price)}",
-                ]
+                _result_line = (f"{pnl_str} · الدخول: {_format_price(entry)}"
+                                f" | الخروج: {_format_price(exit_price)}")
             else: # Watchlist or source-separated lists.
                 status_icon = StatusIcons.ACTIVE if getattr(item, 'unified_status', '') == 'ACTIVE' else StatusIcons.WATCHLIST
                 price_str = f"السعر الحالي: {_format_price(live_price)}" if live_price else "السعر: غير متاح"
-                card_lines = [
-                    f"{status_icon} {source_label} • {asset} ({side_label})",
-                    f"المرجع: {identity_text}",
-                    *([channel_line] if channel_line else []),
-                    _detail_line,
-                    price_str,
-                    f"الدخول: {_format_price(entry)}"
-                ]
+                _result_line = f"{price_str} · الدخول: {_format_price(entry)}"
 
+            # Priority order inside the button budget: status/stop/next
+            # target and the PnL/result line come before the channel and
+            # reference, so truncation can never push the next target (or
+            # the PnL) off the card. The channel (named or explicitly
+            # unnamed) and the reference share the last line; a long
+            # channel title is the only field shortened to fit, never the
+            # status, stop, next target, PnL, entry/exit or reference.
+            _card_limit = 200
+            card_lines = [
+                f"{status_icon} {source_label} • {asset} ({side_label})",
+                _detail_line,
+                _result_line,
+                f"{channel_line} · المرجع: {identity_text}",
+            ]
             card_text = "\n".join(card_lines)
+            if len(card_text) > _card_limit and channel_text:
+                _overflow = len(card_text) - _card_limit
+                _keep = max(1, len(channel_text) - _overflow - 1)
+                if _keep < len(channel_text):
+                    card_lines[-1] = (f"القناة: {channel_text[:_keep].rstrip()}…"
+                                      f" · المرجع: {identity_text}")
+                    card_text = "\n".join(card_lines)
             
             # Add separator
             keyboard_rows.append([InlineKeyboardButton("━━━━━━━━━━━━━━━━━━", callback_data="noop")])
@@ -369,9 +380,11 @@ async def build_open_recs_keyboard(
                 item_type_str, rec_id, 
                 list_type, current_page # Pass context for "Back" button
             )
-            # Arabic source/identity/result lines need more room than the old
-            # English card: truncating at 60 cut the reference itself.
-            keyboard_rows.append([InlineKeyboardButton(_truncate_text(card_text, 140), callback_data=callback_data)])
+            # Arabic source/identity/result lines need more room than the
+            # old 140 cut, which hid the next target behind the channel and
+            # entry lines; the priority order above keeps status/stop/next
+            # target and PnL inside even this final safety truncation.
+            keyboard_rows.append([InlineKeyboardButton(_truncate_text(card_text, _card_limit), callback_data=callback_data)])
         
         # --- 5. Add navigation ---
         keyboard_rows.append([InlineKeyboardButton("━━━━━━━━━━━━━━━━━━", callback_data="noop")])

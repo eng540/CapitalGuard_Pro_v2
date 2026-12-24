@@ -84,7 +84,14 @@ def _role_items(menu):
         return []
     sections = [("البدء والمساعدة", dict(SAFE))]
     if menu.active and (menu.analyst or menu.trader):
-        sections.append(("المشترك والشخصي", dict(COMMON | PERSONAL)))
+        # Approved contract (same as the per-role help and the reply
+        # keyboard): /log records a personal trade, so it is advertised
+        # to a trader or to the owner (owner-analyst included), never to
+        # a non-owner analyst. The rest of PERSONAL stays common.
+        personal = dict(PERSONAL)
+        if not (menu.trader or menu.owner):
+            personal.pop('log', None)
+        sections.append(("المشترك والشخصي", dict(COMMON | personal)))
         if menu.analyst:
             sections.append(("المحلل", dict(ANALYST)))
         elif menu.trader:
