@@ -27,7 +27,7 @@ import pytest
 from capitalguard.application.services import lifecycle_service as ls_mod
 from capitalguard.application.services.lifecycle_service import LifecycleService
 from capitalguard.application.services.position_returns import (
-    recorded_recommendation_result,
+    close_fields_from_exits, recorded_recommendation_result,
 )
 from capitalguard.domain.entities import UserType
 from capitalguard.infrastructure.db.models import (
@@ -74,7 +74,8 @@ def _events(session, rec_id, event_type):
 # --- Blocker 1: LIMIT, no arithmetic share in either native path ---
 
 def _limit_rec(session, tg_id, ref, *, targets, partial=None,
-               tp_amount=None):
+               tp_amount=None, tp_extra=None, partial_extra=None,
+               final_index=1):
     user = UserRepository(session).find_or_create(
         telegram_id=tg_id, user_type=UserType.ANALYST, first_name="A")
     rec = Recommendation(
@@ -89,27 +90,33 @@ def _limit_rec(session, tg_id, ref, *, targets, partial=None,
     tp_data = {"price": float(TP1), "mode": "NATIVE_LIMIT"}
     if tp_amount is not None:
         tp_data["amount"] = tp_amount
+    tp_data.update(tp_extra or {})
     events = [RecommendationEvent(
-        recommendation_id=rec.id, event_type="TP1_HIT", event_data=tp_data)]
+        recommendation_id=rec.id, event_type=f"TP{final_index}_HIT",
+        event_data=tp_data)]
     if partial is not None:
         price, share = partial
         events.append(RecommendationEvent(
             recommendation_id=rec.id, event_type="PARTIAL",
             event_data={"price": float(price),
                         "original_close_percent": share,
-                        "mode": "NATIVE_LIMIT", "revision": REVISION}))
+                        "mode": "NATIVE_LIMIT", "revision": REVISION,
+                        **(partial_extra or {})}))
     session.add_all(events)
     session.commit()
     return rec
 
 
-async def _run_both_paths(session, monkeypatch, life, make_rec):
+async def _run_both_paths(session, monkeypatch, life, make_rec,
+                          final_index=1):
     """Same stored state through callback and recovery; returns both."""
     callback_rec = make_rec("CB")
     recovery_rec = make_rec("REC")
     monkeypatch.setattr(ls_mod, "session_scope", _scope_for(session))
-    await life.process_tp_hit_event(callback_rec.id, 1, Decimal(TP1))
-    await life.process_tp_hit_event(callback_rec.id, 1, Decimal(TP1))
+    await life.process_tp_hit_event(
+        callback_rec.id, final_index, Decimal(TP1))
+    await life.process_tp_hit_event(
+        callback_rec.id, final_index, Decimal(TP1))
     applied = await life._stage_native_ordinary_exits(
         session, recovery_rec, REVISION, {},
         "2026-12-24T10:04:00+00:00", "digest", (),
@@ -220,7 +227,8 @@ def _plan_proof(**overrides):
     return proof
 
 
-def _plan_rec(session, tg_id, ref, proofs, *, targets=None, final_index=1):
+def _plan_rec(session, tg_id, ref, proofs, *, targets=None, final_index=1,
+              fill=None):
     user = UserRepository(session).find_or_create(
         telegram_id=tg_id, user_type=UserType.ANALYST, first_name="A")
     rec = Recommendation(
@@ -232,6 +240,13 @@ def _plan_rec(session, tg_id, ref, proofs, *, targets=None, final_index=1):
         native_order_kind="PLAN", native_acceptance_revision=REVISION)
     session.add(rec)
     session.flush()
+    if fill is not None:
+        session.add(RecommendationEvent(
+            recommendation_id=rec.id, event_type="ACTIVATED",
+            event_data={"mode": "NATIVE_PLAN", "revision": REVISION,
+                        "plan_effect": {"kind": "FILL", "leg": 1},
+                        **fill}))
+        session.flush()
     session.add(RecommendationEvent(
         recommendation_id=rec.id, event_type=f"TP{final_index}_HIT",
         event_data={"price": float(TP1), "mode": "NATIVE_PLAN"}))
@@ -372,3 +387,281 @@ async def test_plan_dust_lifecycle_share_from_partial_writer_closes(
     assert closes[0].event_data["original_close_percent"] == "33.333"
     assert closes[0].event_data["weighted_price_return_pct"] == "1.7193"
     assert _events(db_session, rec.id, "LEGACY_SETTLEMENT_UNPROVEN") == []
+
+
+# --- Reviewer HOLD on e1fad294: share-source conflicts, both paths ---
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label,kwargs", [
+    # Written 99.999% beside a recorded hit amount of 1%: neither
+    # source is silently preferred over the other.
+    ("written-vs-hit", dict(
+        targets=[{"price": TP1, "close_percent": "99.999"}],
+        tp_amount="1")),
+    # Documented partial 99.999% at the settle price beside a hit
+    # amount of 1% ([null] written share): same conflict.
+    ("partial-vs-hit", dict(
+        targets=[None], partial=(TP1, "99.999"), tp_amount="1")),
+    # Written and documented 99.999% together still conflict with 1%.
+    ("written-partial-vs-hit", dict(
+        targets=[{"price": TP1, "close_percent": "99.999"}],
+        partial=(TP1, "99.999"), tp_amount="1")),
+    # Hit amount matches, its stored-scale lifecycle amount does not.
+    ("hit-lifecycle-conflict", dict(
+        targets=[{"price": TP1, "close_percent": "99.999"}],
+        tp_amount="99.999",
+        tp_extra={"lifecycle_close_percent": "1"})),
+    # Scalar commit: declared 99.999%, partial amount 1% where the
+    # writer would record min(99.999, stored 100) = 99.999%.
+    ("scalar-partial-conflict", dict(
+        targets=[{"price": TP1, "close_percent": "99.999"}],
+        tp_extra={"scalar_target_commit": {
+            "price": TP1, "declared_close_percent": "99.999",
+            "partial_close_percent": "1"}})),
+    # The documented partial's own share fields conflict.
+    ("partial-fields-conflict", dict(
+        targets=[None], partial=(TP1, "99.999"),
+        partial_extra={"lifecycle_close_percent": "1"})),
+])
+async def test_limit_share_conflict_is_unproven_either_path(
+        db_session, monkeypatch, label, kwargs):
+    base = 840000 + sum(label.encode()) % 400
+    ids = iter([base, base + 500])
+    life = _life()
+    rec_ids = await _run_both_paths(
+        db_session, monkeypatch, life,
+        lambda suffix: _limit_rec(
+            db_session, next(ids), f"REC-EB3/{label}-{suffix}", **kwargs))
+    _assert_unproven(db_session, rec_ids)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label,kwargs,share,final_index", [
+    # Written, documented and recorded amounts all agree.
+    ("all-agree", dict(
+        targets=[{"price": TP1, "close_percent": "99.999"}],
+        partial=(TP1, "99.999"), tp_amount="99.999",
+        tp_extra={"lifecycle_close_percent": "99.999"}), "99.999", 1),
+    # Dust boundary: written final 33.333% after a documented
+    # 66.667% exit; the writer's stored-scale amount is 33.33%.
+    ("dust-lifecycle", dict(
+        targets=[{"price": "1925", "close_percent": "66.667"},
+                 {"price": TP1, "close_percent": "33.333"}],
+        partial=("1925", "66.667"), tp_amount="33.333",
+        tp_extra={"lifecycle_close_percent": "33.33"},
+        final_index=2), "33.333", 2),
+])
+async def test_limit_agreeing_share_sources_close_either_path(
+        db_session, monkeypatch, label, kwargs, share, final_index):
+    base = 841000 + sum(label.encode()) % 400
+    ids = iter([base, base + 500])
+    life = _life()
+    rec_ids = await _run_both_paths(
+        db_session, monkeypatch, life,
+        lambda suffix: _limit_rec(
+            db_session, next(ids), f"REC-EB3/{label}-{suffix}", **kwargs),
+        final_index=final_index)
+    closes = []
+    for rec_id in rec_ids:
+        fresh = db_session.get(Recommendation, rec_id)
+        assert fresh.status == RecommendationStatusEnum.CLOSED
+        rows = _events(db_session, rec_id, "FINAL_CLOSE")
+        assert len(rows) == 1
+        assert rows[0].event_data["original_close_percent"] == share
+        assert rows[0].event_data["result_basis"] == "WEIGHTED_EXITS"
+        assert _events(db_session, rec_id, "LEGACY_SETTLEMENT_UNPROVEN") == []
+        closes.append(rows[0].event_data)
+    assert closes[0] == closes[1]
+
+
+def test_settlement_builder_conflict_carries_no_weighted_result():
+    """Follower/personal consistency: a conflicting share source
+    yields no exits ledger, so their accepted close can only store
+    the result as unavailable — never a weighted return."""
+    def event(event_id, event_type, data):
+        return SimpleNamespace(id=event_id, event_type=event_type,
+                               event_data=data)
+
+    written = [{"price": TP1, "close_percent": "99.999"}]
+    # Personal: recorded amount 1% against the written 99.999%.
+    personal = LifecycleService._stuck_settlement_ledger(
+        written,
+        [event(1, "TP1_HIT", {"price": TP1, "amount": "1"})],
+        1, Decimal(TP1), partial_event_types=("MANUAL_PARTIAL_CLOSE",),
+        prior_target_hits=True, recorded_amount_first=True)
+    assert personal["conflict"] is True
+    assert personal["proven"] is False
+    assert personal["exits"] == []
+    assert close_fields_from_exits(
+        Decimal(ENTRY), "LONG", personal["exits"])["pnl_percentage"] is None
+    # Follower: documented 99.999% partial at the settle price
+    # against a recorded hit amount of 1%.
+    follower = LifecycleService._stuck_settlement_ledger(
+        [None],
+        [event(1, "SOURCE_PARTIAL",
+               {"price": TP1, "original_close_percent": "99.999"}),
+         event(2, "TP1_HIT", {"price": TP1, "amount": "1"})],
+        1, Decimal(TP1),
+        partial_event_types=("SOURCE_PARTIAL", "MANUAL_PARTIAL_CLOSE"))
+    assert follower["conflict"] is True
+    assert follower["proven"] is False
+    assert follower["exits"] == []
+    # Matching personal amount still proves the same ledger.
+    matching = LifecycleService._stuck_settlement_ledger(
+        written,
+        [event(1, "TP1_HIT", {"price": TP1, "amount": "99.999"})],
+        1, Decimal(TP1), partial_event_types=("MANUAL_PARTIAL_CLOSE",),
+        prior_target_hits=True, recorded_amount_first=True)
+    assert matching["conflict"] is False
+    assert matching["proven"] is True
+    assert matching["final_share"] == Decimal("99.999")
+
+
+# --- Reviewer HOLD on e1fad294: PLAN basis/funded/share per exit ---
+
+def _plan_multi_proofs():
+    first = _plan_proof(
+        price="1925",
+        plan_effect={**_plan_proof()["plan_effect"], "id": "target-1",
+                     "position": 2, "price": "1925", "target": 1,
+                     "close_share": "50"},
+        weighted_price_return_pct="0.6579")
+    final = _plan_proof(
+        plan_effect={**_plan_proof()["plan_effect"], "id": "target-2",
+                     "position": 3, "target": 2, "close_share": "50"},
+        weighted_price_return_pct="1.9211")
+    return first, final
+
+
+_PLAN_MULTI_TARGETS = [{"price": "1925", "close_percent": "50"},
+                       {"price": TP1, "close_percent": "50"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label,mutate", [
+    # Reviewer case: basis 1900 -> 1800 and funded 100% -> 1%
+    # between exits, weighted restated on the new basis (7.5833).
+    ("basis-and-funded-change", lambda first, final: final.update(
+        entry_basis="1800", funded_share="1",
+        weighted_price_return_pct="7.5833")),
+    ("basis-change-only", lambda first, final: final.update(
+        entry_basis="1800", weighted_price_return_pct="7.5833")),
+    ("funded-change-only", lambda first, final: final.update(
+        funded_share="1")),
+    # Share fields of the earlier exit conflict with its level.
+    ("prior-lifecycle-conflict", lambda first, final: first.update(
+        lifecycle_close_percent="1")),
+    ("prior-original-conflict", lambda first, final: first.update(
+        original_close_percent="1", lifecycle_close_percent="50")),
+    ("prior-amount-conflict", lambda first, final: first.update(
+        amount="1")),
+    ("prior-notice-conflict", lambda first, final: first.update(
+        notice_remaining_pct="1")),
+    ("prior-weighted-conflict", lambda first, final: first.update(
+        weighted_price_return_pct="9.9999")),
+    ("prior-basis-missing", lambda first, final: first.pop("entry_basis")),
+    ("prior-funded-missing", lambda first, final: first.pop("funded_share")),
+])
+async def test_plan_multi_exit_inconsistency_is_unproven(
+        db_session, monkeypatch, label, mutate):
+    first, final = _plan_multi_proofs()
+    mutate(first, final)
+    tg_id = 842000 + sum(label.encode()) % 800
+    rec = _plan_rec(db_session, tg_id, f"REC-EB3/PLAN-{label}",
+                    [first, final], targets=_PLAN_MULTI_TARGETS,
+                    final_index=2)
+    life = _life()
+    monkeypatch.setattr(ls_mod, "session_scope", _scope_for(db_session))
+
+    await life.process_tp_hit_event(rec.id, 2, Decimal(TP1))
+    await life.process_tp_hit_event(rec.id, 2, Decimal(TP1))
+
+    db_session.expire_all()
+    _assert_unproven(db_session, [rec.id])
+
+
+@pytest.mark.asyncio
+async def test_plan_multi_exit_consistent_fields_close(
+        db_session, monkeypatch):
+    """Same basis/funded in both exits and every restated share
+    field at the writer's amount: the matching 1.9211% closes."""
+    first, final = _plan_multi_proofs()
+    first.update(original_close_percent="50",
+                 lifecycle_close_percent="50",
+                 notice_remaining_pct="50.00")
+    final.update(original_close_percent="50",
+                 lifecycle_close_percent="50",
+                 notice_remaining_pct="0.00")
+    rec = _plan_rec(db_session, 843001, "REC-EB3/PLAN-OK",
+                    [first, final], targets=_PLAN_MULTI_TARGETS,
+                    final_index=2)
+    life = _life()
+    monkeypatch.setattr(ls_mod, "session_scope", _scope_for(db_session))
+
+    await life.process_tp_hit_event(rec.id, 2, Decimal(TP1))
+
+    db_session.expire_all()
+    fresh = db_session.get(Recommendation, rec.id)
+    assert fresh.status == RecommendationStatusEnum.CLOSED
+    closes = _events(db_session, rec.id, "FINAL_CLOSE")
+    assert len(closes) == 1
+    assert closes[0].event_data["weighted_price_return_pct"] == "1.9211"
+    assert closes[0].event_data["entry_basis"] == ENTRY
+    assert closes[0].event_data["funded_share"] == "100"
+    assert _events(db_session, rec.id, "LEGACY_SETTLEMENT_UNPROVEN") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label,proofs,targets,final_index", [
+    # Documented fill 1900/100%, every exit restates 1800/1% and
+    # the 7.5833% return on that basis: exits agreeing with each
+    # other never override the fills.
+    ("fill-vs-exits", None, _PLAN_MULTI_TARGETS, 2),
+    # Single final proof against the documented fill.
+    ("fill-vs-final", [_plan_proof(
+        entry_basis="1800", funded_share="1",
+        weighted_price_return_pct="8.2221")], None, 1),
+])
+async def test_plan_basis_funded_bound_to_documented_fill(
+        db_session, monkeypatch, label, proofs, targets, final_index):
+    if proofs is None:
+        first, final = _plan_multi_proofs()
+        for proof in (first, final):
+            proof.update(entry_basis="1800", funded_share="1")
+        first["weighted_price_return_pct"] = "3.4722"
+        final["weighted_price_return_pct"] = "7.5833"
+        proofs = [first, final]
+    tg_id = 844000 + sum(label.encode()) % 800
+    rec = _plan_rec(
+        db_session, tg_id, f"REC-EB3/PLAN-{label}", proofs,
+        targets=targets, final_index=final_index,
+        fill={"entry_basis": ENTRY, "funded_share": "100"})
+    life = _life()
+    monkeypatch.setattr(ls_mod, "session_scope", _scope_for(db_session))
+
+    await life.process_tp_hit_event(rec.id, final_index, Decimal(TP1))
+    await life.process_tp_hit_event(rec.id, final_index, Decimal(TP1))
+
+    db_session.expire_all()
+    _assert_unproven(db_session, [rec.id])
+
+
+@pytest.mark.asyncio
+async def test_plan_matching_documented_fill_closes(
+        db_session, monkeypatch):
+    first, final = _plan_multi_proofs()
+    rec = _plan_rec(
+        db_session, 845001, "REC-EB3/PLAN-FILL-OK", [first, final],
+        targets=_PLAN_MULTI_TARGETS, final_index=2,
+        fill={"entry_basis": ENTRY, "funded_share": "100"})
+    life = _life()
+    monkeypatch.setattr(ls_mod, "session_scope", _scope_for(db_session))
+
+    await life.process_tp_hit_event(rec.id, 2, Decimal(TP1))
+
+    db_session.expire_all()
+    fresh = db_session.get(Recommendation, rec.id)
+    assert fresh.status == RecommendationStatusEnum.CLOSED
+    closes = _events(db_session, rec.id, "FINAL_CLOSE")
+    assert len(closes) == 1
+    assert closes[0].event_data["weighted_price_return_pct"] == "1.9211"

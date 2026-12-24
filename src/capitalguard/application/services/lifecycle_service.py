@@ -1093,6 +1093,19 @@ class LifecycleService:
         personal recorded amount also outranks the written share
         (recorded_amount_first=True), as it always has.
 
+        Precedence only selects the candidate: every share source
+        must then agree with it, or the ledger is conflicting and
+        unproven — no source is silently preferred over another.
+        The written share, a documented partial at the settle price
+        and the recorded hit amount are the same allocation, so a
+        written or documented 99.999% beside a hit amount of 1% is a
+        conflict, never a proven 99.999%. The stored-scale amounts
+        (lifecycle / scalar partial) must be exactly what the
+        partial writer records, min(share, stored open before it),
+        dust step included, in the final hit and in every recorded
+        exit row alike. A conflicting ledger carries no exits at
+        all, so no writer can stamp a weighted return from it.
+
         Returns exits (recorded partials in order, final exit appended
         only when not already recorded), final_share, append_pct (the
         share a close_fields-style writer still has to append: 0 when
@@ -1104,17 +1117,26 @@ class LifecycleService:
         100%.
         """
         exits = []
+        exit_fields = []
+        hit_fields = {}
         recorded_amount = Decimal(0)
         for event in sorted(events or [], key=lambda e: e.id or 0):
             data = event.event_data if isinstance(
                 getattr(event, 'event_data', None), dict) else {}
             if event.event_type == f'TP{index}_HIT':
                 commit = data.get('scalar_target_commit')
-                for value in (data.get('amount'),
-                              data.get('original_close_percent'),
-                              data.get('lifecycle_close_percent'),
-                              commit.get('partial_close_percent')
-                              if isinstance(commit, dict) else None):
+                hit_fields = {
+                    'amount': data.get('amount'),
+                    'original': data.get('original_close_percent'),
+                    'lifecycle': data.get('lifecycle_close_percent'),
+                    'declared': (commit.get('declared_close_percent')
+                                 if isinstance(commit, dict) else None),
+                    'partial': (commit.get('partial_close_percent')
+                                if isinstance(commit, dict) else None),
+                }
+                for value in (hit_fields['amount'], hit_fields['original'],
+                              hit_fields['lifecycle'],
+                              hit_fields['partial']):
                     recorded_amount = _to_decimal(value)
                     if recorded_amount > 0:
                         break
@@ -1124,6 +1146,10 @@ class LifecycleService:
                     'pct': data.get('original_close_percent',
                                     data.get('lifecycle_close_percent',
                                              data.get('amount')))})
+                exit_fields.append({
+                    'amount': data.get('amount'),
+                    'original': data.get('original_close_percent'),
+                    'lifecycle': data.get('lifecycle_close_percent')})
             elif (prior_target_hits
                   and event.event_type.startswith('TP')
                   and event.event_type.endswith('_HIT')
@@ -1136,6 +1162,10 @@ class LifecycleService:
                     'pct': data.get('amount',
                                     data.get('original_close_percent',
                                              data.get('lifecycle_close_percent')))})
+                exit_fields.append({
+                    'amount': data.get('amount'),
+                    'original': data.get('original_close_percent'),
+                    'lifecycle': data.get('lifecycle_close_percent')})
         targets = targets or []
         final = targets[index - 1] if 0 < index <= len(targets) else None
         written_share = (_to_decimal(final.get('close_percent'))
@@ -1163,6 +1193,65 @@ class LifecycleService:
                 final_share = recorded_amount
             else:
                 final_share = Decimal(0)
+        # No silent precedence: every share source must agree with
+        # the candidate, and every recorded exit row's own share
+        # fields must agree with each other (lifecycle is the
+        # partial writer's stored-scale amount, dust step included).
+        conflict = False
+        for position, fields in enumerate(exit_fields):
+            amount = fields.get('amount')
+            original = fields.get('original')
+            lifecycle = fields.get('lifecycle')
+            if (amount is not None and original is not None
+                    and _to_decimal(amount) != _to_decimal(original)):
+                conflict = True
+            if lifecycle is not None:
+                base = (original if original is not None
+                        else amount if amount is not None else lifecycle)
+                stored_before = stored_open_after_shares(
+                    Decimal(100),
+                    [_to_decimal(row['pct']) for row in exits[:position]])
+                if (stored_before is None
+                        or _to_decimal(lifecycle)
+                        != min(_to_decimal(base), stored_before)):
+                    conflict = True
+        if final_share > 0:
+            if written_share > 0 and written_share != final_share:
+                conflict = True
+            for key in ('amount', 'original', 'declared'):
+                value = hit_fields.get(key)
+                if (value is not None and _to_decimal(value) > 0
+                        and _to_decimal(value) != final_share):
+                    conflict = True
+            final_row = None
+            if already_recorded:
+                final_row = max(
+                    (position for position, row in enumerate(exits)
+                     if _to_decimal(row['pct']) == final_share
+                     and _to_decimal(row['price']) == settle),
+                    default=None)
+            stored_before_final = stored_open_after_shares(
+                Decimal(100),
+                [_to_decimal(row['pct']) for position, row in enumerate(exits)
+                 if position != final_row])
+            for key in ('lifecycle', 'partial'):
+                value = hit_fields.get(key)
+                if value is not None and _to_decimal(value) > 0:
+                    if (stored_before_final is None
+                            or _to_decimal(value)
+                            != min(final_share, stored_before_final)):
+                        conflict = True
+        if conflict:
+            return {
+                'exits': [],
+                'final_share': Decimal(0),
+                'append_pct': Decimal(0),
+                'proven': False,
+                'conflict': True,
+                'reason': ('PARTIAL_FINAL' if any(
+                    e.event_type in partial_event_types
+                    for e in (events or [])) else 'AUTO_FINAL'),
+            }
         append_pct = Decimal(0)
         if not already_recorded and final_share > 0:
             exits.append({'price': settle_price, 'pct': final_share})
@@ -1183,6 +1272,7 @@ class LifecycleService:
             'final_share': final_share,
             'append_pct': append_pct,
             'proven': proven,
+            'conflict': False,
             'reason': ('PARTIAL_FINAL' if any(
                 e.event_type in partial_event_types for e in (events or []))
                 else 'AUTO_FINAL'),
@@ -2686,11 +2776,12 @@ class LifecycleService:
                             except InvalidOperation:
                                 return None
                             entry_basis = _to_decimal(data.get('entry_basis'))
+                            funded_share = _to_decimal(data.get('funded_share'))
                             if (not weighted.is_finite()
                                     or weighted.copy_abs() >= Decimal('1e22')
                                     or weighted != quantize_native_return(weighted)
                                     or entry_basis <= 0
-                                    or not 0 < _to_decimal(data.get('funded_share')) <= 100):
+                                    or not 0 < funded_share <= 100):
                                 return None
                             # Result contract consistency: recompute
                             # the weighted return from every evidenced
@@ -2702,6 +2793,43 @@ class LifecycleService:
                             # return that does not follow from the
                             # evidenced shares/prices/entry basis is
                             # not proof.
+                            # The basis/funded are bound to the
+                            # documented fills: the last fill before
+                            # the first exit fixes them (no leg
+                            # fills after exits begin), so a final
+                            # proof restating another basis/funded
+                            # than the fills is conflicting proof
+                            # even when every exit agrees with it.
+                            _ordered = sorted(rec_orm.events,
+                                              key=lambda e: e.id or 0)
+                            _first_exit_id = next(
+                                (_ev.id for _ev in _ordered
+                                 if _ev.event_type == 'PARTIAL'), None)
+                            _fills = []
+                            for _ev in _ordered:
+                                if _ev.event_type not in (
+                                        'ACTIVATED', 'ENTRY_LEG_FILLED'):
+                                    continue
+                                _data = _ev.event_data
+                                if not isinstance(_data, dict):
+                                    continue
+                                _effect = _data.get('plan_effect')
+                                if (_data.get('mode') != 'NATIVE_PLAN'
+                                        and not isinstance(_effect, dict)):
+                                    continue
+                                if (_data.get('revision') != revision
+                                        or (_first_exit_id is not None
+                                            and (_ev.id or 0)
+                                            > _first_exit_id)):
+                                    return None
+                                _fills.append(_data)
+                            if _fills:
+                                _last_fill = _fills[-1]
+                                if (_to_decimal(_last_fill.get('entry_basis'))
+                                        != entry_basis
+                                        or _to_decimal(_last_fill.get(
+                                            'funded_share')) != funded_share):
+                                    return None
                             exits = []
                             seen_targets = set()
                             last_exit_event_id = None
@@ -2730,6 +2858,92 @@ class LifecycleService:
                                         or _to_decimal(_effect.get('close_share')) != _level[1]
                                         or _to_decimal(_data.get('price')) != _level[0]):
                                     return None
+                                # Every exit, not only the final
+                                # candidate: the entry basis and
+                                # funded share are fixed once exits
+                                # begin (no leg fills after the first
+                                # exit), so a basis/funded change
+                                # between exits is conflicting proof,
+                                # never a new basis for the return.
+                                # Share fields restated in any exit
+                                # must likewise agree with its written
+                                # level, lifecycle at the partial
+                                # writer's stored-scale amount.
+                                if (_to_decimal(_data.get('entry_basis'))
+                                        != entry_basis
+                                        or _to_decimal(_data.get('funded_share'))
+                                        != funded_share):
+                                    return None
+                                for _key in ('original_close_percent',
+                                             'remaining_close_percent',
+                                             'amount'):
+                                    if (_data.get(_key) is not None
+                                            and _to_decimal(_data.get(_key))
+                                            != _level[1]):
+                                        return None
+                                if _data.get('lifecycle_close_percent') is not None:
+                                    _stored_before = stored_open_after_shares(
+                                        Decimal(100),
+                                        [row['pct'] for row in exits])
+                                    if (_stored_before is None
+                                            or _to_decimal(_data.get(
+                                                'lifecycle_close_percent'))
+                                            != min(_level[1], _stored_before)):
+                                        return None
+                                if _data.get('notice_remaining_pct') is not None:
+                                    _stored_after = stored_open_after_shares(
+                                        Decimal(100),
+                                        [row['pct'] for row in exits]
+                                        + [_level[1]])
+                                    if (_stored_after is None
+                                            or _to_decimal(_data.get(
+                                                'notice_remaining_pct'))
+                                            != _stored_after):
+                                        return None
+                                # A restated result in any exit must
+                                # follow from the evidenced exits up
+                                # to it on the same entry basis.
+                                _prefix = exits + [{'price': _level[0],
+                                                    'pct': _level[1]}]
+                                if _data.get('weighted_price_return_pct') is not None:
+                                    _raw = _data.get('weighted_price_return_pct')
+                                    try:
+                                        _stated = (Decimal(_raw)
+                                                   if isinstance(_raw, str)
+                                                   else None)
+                                    except InvalidOperation:
+                                        return None
+                                    _prefix_weighted = sum(
+                                        (price_return_pct(
+                                            entry_basis, row['price'],
+                                            rec_orm.side) * row['pct']
+                                         for row in _prefix),
+                                        Decimal(0)) / Decimal(100)
+                                    if (_stated is None
+                                            or not _stated.is_finite()
+                                            or quantize_native_return(
+                                                _prefix_weighted) != _stated):
+                                        return None
+                                if _data.get('last_exit_price_return_pct') is not None:
+                                    _raw = _data.get(
+                                        'last_exit_price_return_pct')
+                                    try:
+                                        _stated = (Decimal(_raw)
+                                                   if isinstance(_raw, str)
+                                                   else None)
+                                    except InvalidOperation:
+                                        return None
+                                    if (_data.get('last_exit_basis') is not None
+                                            and _data.get('last_exit_basis')
+                                            != 'LAST_EXIT_ONLY'):
+                                        return None
+                                    if (_stated is None
+                                            or not _stated.is_finite()
+                                            or quantize_native_return(
+                                                price_return_pct(
+                                                    entry_basis, _level[0],
+                                                    rec_orm.side)) != _stated):
+                                        return None
                                 seen_targets.add(_effect['target'])
                                 exits.append({'price': _level[0],
                                               'pct': _level[1]})
