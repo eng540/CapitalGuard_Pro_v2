@@ -149,11 +149,15 @@ class PriceStreamer:
                 asyncio.create_task(self.spot_client.start(partial(self._handle_price, source_market=SPOT)))
             asyncio.create_task(self._startup_sequence())
 
+        from capitalguard.infrastructure.sched import symbol_events
+        symbol_events.register(self._loop, self._handle_symbol_event)
         log.info("PriceStreamer v8 (Pub/Sub mode) started.")
 
     def stop(self) -> None:
         """✅ FIX BUG-W2: إيقاف آمن من أي thread."""
         self._running = False
+        from capitalguard.infrastructure.sched import symbol_events
+        symbol_events.unregister(self._handle_symbol_event)
 
         for task in (self._pubsub_task, self._sweep_task):
             if task:
@@ -313,7 +317,7 @@ class PriceStreamer:
                 if not url:
                     log.info(
                         "PriceStreamer: No REDIS_URL — "
-                        "Pub/Sub unavailable. Safety Sweep will handle updates."
+                        "in-process symbol bus + Safety Sweep handle updates."
                     )
                     return  # Safety Sweep تكفي كشبكة أمان
 
@@ -323,7 +327,8 @@ class PriceStreamer:
                     log.warning("PriceStreamer: redis.asyncio not available.")
                     return
 
-                client = aioredis.from_url(url, decode_responses=True)
+                client = aioredis.from_url(url, decode_responses=True,
+                                           socket_connect_timeout=2.0)
 
                 async with client.pubsub() as pubsub:
                     await pubsub.subscribe(SYMBOL_UPDATE_CHANNEL)
@@ -345,29 +350,11 @@ class PriceStreamer:
                             _log_swallowed(log, "price_streamer:272", _exc, level=logging.DEBUG)
                             continue
 
-                        action = data.get("action")
-                        symbol = (data.get("symbol") or "").upper()
-
-                        if not symbol:
-                            continue
-
-                        if self.spot_client is not None and venue_for_market(data.get("market")) == SPOT:
-                            await self._sync_plan_streams()
-                            await self._spot_event(action, symbol)
-                            continue
-
-                        if action == "ADD" and symbol not in self._subscribed_symbols:
-                            await self.client.update_subscriptions(
-                                list(self._subscribed_symbols | {symbol})
-                            )
-                            self._subscribed_symbols.add(symbol)
-                            log.info(
-                                "PriceStreamer: [Pub/Sub] subscribed to new symbol: %s",
-                                symbol,
-                            )
-
-                        elif action == "REMOVE":
-                            await self._maybe_unsubscribe(symbol)
+                        await self._handle_symbol_event(
+                            data.get("action"),
+                            (data.get("symbol") or "").upper(),
+                            data.get("market"),
+                        )
 
             except asyncio.CancelledError:
                 log.info("PriceStreamer: Pub/Sub listener cancelled.")
@@ -377,6 +364,24 @@ class PriceStreamer:
                     "PriceStreamer: Pub/Sub error (%s) — retrying in 30s.", type(e).__name__
                 )
                 await asyncio.sleep(30)
+
+    async def _handle_symbol_event(self, action, symbol, market) -> None:
+        """One symbol event, from Redis Pub/Sub or the in-process bus."""
+        symbol = (symbol or "").upper()
+        if not symbol or not self._running:
+            return
+        if self.spot_client is not None and venue_for_market(market) == SPOT:
+            await self._sync_plan_streams()
+            await self._spot_event(action, symbol)
+            return
+        if action == "ADD" and symbol not in self._subscribed_symbols:
+            await self.client.update_subscriptions(
+                list(self._subscribed_symbols | {symbol})
+            )
+            self._subscribed_symbols.add(symbol)
+            log.info("PriceStreamer: subscribed to new symbol: %s", symbol)
+        elif action == "REMOVE":
+            await self._maybe_unsubscribe(symbol)
 
     async def _spot_event(self, action: str, symbol: str) -> None:
         """Spot venue add/remove. Refcounted per (symbol, market): a Spot symbol is dropped only when no Spot

@@ -1,0 +1,349 @@
+"""PTB persistence: PostgreSQL-backed, Redis kept when it answers.
+
+2026-12-24: the external Redis (tramway proxy) stopped answering
+(ConnectionReset on ping, twice after restart) and Core refused to
+start, so /ready was 502 with the whole product down for a store that
+only holds PTB user/chat/bot/callback/conversation data. Owner ruling
+was: external Redis stays while it works; when it stops, replace it.
+Replacement here needs no sixth Railway service and no new external
+dependency: the existing PostgreSQL database gains one table
+(telegram_persistence_entries, Alembic 20261224_telegram_persistence)
+and the same BasePersistence semantics run on it.
+
+Selection at startup (build_startup_persistence): if REDIS_URL is set
+and answers a bounded ping, the Redis backend is used exactly as
+before (no working function ended, no data moved). If it is unset or
+does not answer, the PostgreSQL backend is used and the choice is
+logged by name. Data that lived only in the unreachable Redis is NOT
+claimed migrated: user/chat/bot/callback entries start empty in
+PostgreSQL (conversation states were already deleted at every startup
+by design), and everything else in the product lives in PostgreSQL
+already. If Redis later answers again, startup returns to it; entries
+written to PostgreSQL meanwhile are not merged back automatically.
+"""
+import json
+import logging
+import os
+from decimal import Decimal
+from typing import Any, Dict, Optional, Tuple
+
+from telegram.ext import BasePersistence
+
+from capitalguard.config import settings
+
+log = logging.getLogger(__name__)
+
+# Bounded so a dead/blackholed Redis can never hang startup again.
+REDIS_PING_TIMEOUT_SECONDS = 2.0
+
+
+class _PersistenceCodec:
+    """JSON codec for PTB persistence data; deliberately rejects unknown types."""
+
+    @staticmethod
+    def encode(value):
+        if isinstance(value, dict):
+            return {
+                "__type__": "dict",
+                "items": [[_PersistenceCodec.encode(k), _PersistenceCodec.encode(v)] for k, v in value.items()],
+            }
+        if isinstance(value, tuple):
+            return {"__type__": "tuple", "items": [_PersistenceCodec.encode(v) for v in value]}
+        if isinstance(value, set):
+            return {"__type__": "set", "items": [_PersistenceCodec.encode(v) for v in value]}
+        if isinstance(value, list):
+            return [_PersistenceCodec.encode(v) for v in value]
+        if isinstance(value, Decimal):
+            return {"__type__": "decimal", "value": str(value)}
+        if value is None or isinstance(value, (str, int, float, bool)):
+            return value
+        raise TypeError(f"Unsupported persistence type: {type(value).__name__}")
+
+    @staticmethod
+    def decode(value):
+        if isinstance(value, list):
+            return [_PersistenceCodec.decode(v) for v in value]
+        if not isinstance(value, dict):
+            return value
+        marker = value.get("__type__")
+        if marker == "dict":
+            return {
+                _PersistenceCodec.decode(k): _PersistenceCodec.decode(v)
+                for k, v in value.get("items", [])
+            }
+        if marker == "tuple":
+            return tuple(_PersistenceCodec.decode(v) for v in value.get("items", []))
+        if marker == "set":
+            return set(_PersistenceCodec.decode(v) for v in value.get("items", []))
+        if marker == "decimal":
+            if "value" not in value:
+                raise ValueError("Decimal persistence payload has no value")
+            return Decimal(value["value"])
+        raise ValueError("Unknown persistence payload type")
+
+
+def dump_persistence(value) -> bytes:
+    return json.dumps(_PersistenceCodec.encode(value), separators=(",", ":")).encode("utf-8")
+
+
+def load_persistence(data: bytes):
+    return _PersistenceCodec.decode(json.loads(data.decode("utf-8")))
+
+
+class _SharedPersistence(BasePersistence):
+    """PTB semantics once; subclasses provide entry storage only.
+
+    Storage contract (sync primitives, bytes payloads):
+      _read(namespace, key) -> bytes | None
+      _write(namespace, key, payload: bytes)
+      _remove(namespace, key)
+      _read_all(namespace) -> dict[str, bytes]
+      _clear(namespace)
+    Namespaces: bot_data / callback_data (key ''), chat_data / user_data
+    (key = id), conversations (key = conversation name).
+    """
+
+    backend_name = "abstract"
+
+    def _read(self, namespace: str, key: str) -> Optional[bytes]:
+        raise NotImplementedError
+
+    def _write(self, namespace: str, key: str, payload: bytes) -> None:
+        raise NotImplementedError
+
+    def _remove(self, namespace: str, key: str) -> None:
+        raise NotImplementedError
+
+    def _read_all(self, namespace: str) -> Dict[str, bytes]:
+        raise NotImplementedError
+
+    def _clear(self, namespace: str) -> None:
+        raise NotImplementedError
+
+    async def clear_conversations(self) -> None:
+        """Startup clean slate for conversation states (unchanged policy)."""
+        self._clear("conversations")
+
+    async def get_bot_data(self) -> Dict[str, Any]:
+        data = self._read("bot_data", "")
+        return load_persistence(data) if data else {}
+
+    async def update_bot_data(self, data: Dict[str, Any]) -> None:
+        self._write("bot_data", "", dump_persistence(data))
+
+    async def get_chat_data(self) -> Dict[int, Dict[str, Any]]:
+        return {int(k): load_persistence(v) for k, v in self._read_all("chat_data").items()}
+
+    async def update_chat_data(self, chat_id: int, data: Dict[str, Any]) -> None:
+        if settings.TELEGRAM_PRIVACY_NOTICE_ENABLED and not data:
+            self._remove("chat_data", str(chat_id))
+            return  # PTB marks even read-only first contacts; do not leave an ID-only entry.
+        self._write("chat_data", str(chat_id), dump_persistence(data))
+
+    async def get_user_data(self) -> Dict[int, Dict[str, Any]]:
+        return {int(k): load_persistence(v) for k, v in self._read_all("user_data").items()}
+
+    async def update_user_data(self, user_id: int, data: Dict[str, Any]) -> None:
+        from capitalguard.interfaces.telegram.text_signal_handler import PREVIEW_KEY
+        snapshot = dict(data)
+        if (snapshot.get(PREVIEW_KEY) or {}).get("form_actor"):
+            snapshot.pop(PREVIEW_KEY)  # An in-flight private card has one owning bot process.
+        if settings.TELEGRAM_PRIVACY_NOTICE_ENABLED and not data:
+            self._remove("user_data", str(user_id))
+            return  # Same for a PTB user key created only to handle a notice.
+        self._write("user_data", str(user_id), dump_persistence(snapshot))
+
+    async def get_conversations(self, name: str) -> Dict:
+        data = self._read("conversations", name)
+        return load_persistence(data) if data else {}
+
+    async def update_conversation(self, name: str, key: Tuple[int, ...], new_state: Optional[object]) -> None:
+        conversations = await self.get_conversations(name)
+        if new_state is None:
+            conversations.pop(key, None)
+        else:
+            conversations[key] = new_state
+        self._write("conversations", name, dump_persistence(conversations))
+
+    async def drop_chat_data(self, chat_id: int) -> None:
+        self._remove("chat_data", str(chat_id))
+
+    async def drop_user_data(self, user_id: int) -> None:
+        self._remove("user_data", str(user_id))
+
+    async def get_callback_data(self) -> Optional[Any]:
+        data = self._read("callback_data", "")
+        return load_persistence(data) if data else None
+
+    async def update_callback_data(self, data: Any) -> None:
+        if data:
+            self._write("callback_data", "", dump_persistence(data))
+        else:
+            self._remove("callback_data", "")
+
+    async def refresh_bot_data(self, bot_data: Dict) -> None:
+        bot_data.update(await self.get_bot_data())
+
+    async def refresh_chat_data(self, chat_id: int, chat_data: Dict) -> None:
+        data = self._read("chat_data", str(chat_id))
+        if data:
+            chat_data.update(load_persistence(data))
+
+    async def refresh_user_data(self, user_id: int, user_data: Dict) -> None:
+        data = self._read("user_data", str(user_id))
+        if data:
+            from capitalguard.interfaces.telegram.text_signal_handler import PREVIEW_KEY
+            loaded = load_persistence(data)
+            if (user_data.get(PREVIEW_KEY) or {}).get("form_actor") or (loaded.get(PREVIEW_KEY) or {}).get("form_actor"):
+                loaded.pop(PREVIEW_KEY, None)
+            user_data.update(loaded)
+
+    async def flush(self) -> None:
+        pass
+
+
+class RedisPersistence(_SharedPersistence):
+    """Original backend, byte-identical Redis layout (ptb:v2:*)."""
+
+    backend_name = "redis"
+
+    def __init__(self, redis_client):
+        super().__init__()
+        self.redis_client = redis_client
+        # v2 namespace prevents accidentally decoding legacy pickle payloads.
+        prefix = "ptb:v2:"
+        self.user_data_key = f"{prefix}user_data"
+        self.chat_data_key = f"{prefix}chat_data"
+        self.bot_data_key = f"{prefix}bot_data"
+        self.callback_data_key = f"{prefix}callback_data"
+        self.conversations_key = f"{prefix}conversations"
+        self._keys = {
+            "bot_data": self.bot_data_key,
+            "callback_data": self.callback_data_key,
+            "chat_data": self.chat_data_key,
+            "user_data": self.user_data_key,
+            "conversations": self.conversations_key,
+        }
+
+    def _read(self, namespace, key):
+        if namespace in ("bot_data", "callback_data"):
+            return self.redis_client.get(self._keys[namespace])
+        return self.redis_client.hget(self._keys[namespace], key)
+
+    def _write(self, namespace, key, payload):
+        if namespace in ("bot_data", "callback_data"):
+            self.redis_client.set(self._keys[namespace], payload)
+        else:
+            self.redis_client.hset(self._keys[namespace], key, payload)
+
+    def _remove(self, namespace, key):
+        if namespace in ("bot_data", "callback_data"):
+            self.redis_client.delete(self._keys[namespace])
+        else:
+            self.redis_client.hdel(self._keys[namespace], key)
+
+    def _read_all(self, namespace):
+        return {
+            (k.decode() if isinstance(k, bytes) else str(k)): v
+            for k, v in self.redis_client.hgetall(self._keys[namespace]).items()
+        }
+
+    def _clear(self, namespace):
+        self.redis_client.delete(self._keys[namespace])
+
+
+class PostgresPersistence(_SharedPersistence):
+    """Same semantics on the existing PostgreSQL database.
+
+    Each operation is one short PK-indexed row read/write that commits
+    immediately — the same blocking profile the sync Redis client always
+    had. The table is created checkfirst on construction as a
+    belt to the Alembic migration's braces (entrypoint migrates first).
+    """
+
+    backend_name = "postgresql"
+
+    def __init__(self, session_factory=None, engine=None):
+        super().__init__()
+        if session_factory is None or engine is None:
+            from capitalguard.infrastructure.db.base import SessionLocal, engine as default_engine
+            session_factory = session_factory or SessionLocal
+            engine = engine or default_engine
+        self._session_factory = session_factory
+        from capitalguard.infrastructure.db.models.telegram_persistence import (
+            TelegramPersistenceEntry,
+        )
+        self._model = TelegramPersistenceEntry
+        TelegramPersistenceEntry.__table__.create(engine, checkfirst=True)
+
+    def _read(self, namespace, key):
+        with self._session_factory() as session:
+            row = session.get(self._model, (namespace, key))
+            return row.payload.encode("utf-8") if row else None
+
+    def _write(self, namespace, key, payload):
+        from sqlalchemy.exc import IntegrityError
+        text = payload.decode("utf-8")
+        for _attempt in range(2):
+            with self._session_factory() as session:
+                row = session.get(self._model, (namespace, key))
+                if row is None:
+                    session.add(self._model(namespace=namespace, entry_key=key, payload=text))
+                else:
+                    row.payload = text
+                try:
+                    session.commit()
+                    return
+                except IntegrityError:
+                    session.rollback()  # concurrent first insert; retry as update
+        raise RuntimeError("telegram persistence write conflicted twice")
+
+    def _remove(self, namespace, key):
+        with self._session_factory() as session:
+            row = session.get(self._model, (namespace, key))
+            if row is not None:
+                session.delete(row)
+                session.commit()
+
+    def _read_all(self, namespace):
+        from sqlalchemy import select
+        with self._session_factory() as session:
+            rows = session.execute(
+                select(self._model.entry_key, self._model.payload)
+                .where(self._model.namespace == namespace)
+            ).all()
+            return {k: v.encode("utf-8") for k, v in rows}
+
+    def _clear(self, namespace):
+        from sqlalchemy import delete
+        with self._session_factory() as session:
+            session.execute(delete(self._model).where(self._model.namespace == namespace))
+            session.commit()
+
+
+def build_startup_persistence(redis_url: Optional[str] = None,
+                              session_factory=None, engine=None):
+    """Redis if it answers, PostgreSQL otherwise. Never refuses to start
+    over Redis alone; a PostgreSQL failure still raises (it is the
+    product's own database). Returns (persistence, backend_name)."""
+    url = os.environ.get("REDIS_URL") if redis_url is None else redis_url
+    if url:
+        try:
+            import redis
+            client = redis.from_url(
+                url, decode_responses=False,
+                socket_connect_timeout=REDIS_PING_TIMEOUT_SECONDS,
+                socket_timeout=REDIS_PING_TIMEOUT_SECONDS,
+            )
+            client.ping()
+            log.info("PTB persistence backend: redis (answered ping).")
+            return RedisPersistence(redis_client=client), "redis"
+        except Exception as exc:
+            # Type only: the URL can embed credentials.
+            log.warning(
+                "PTB persistence: Redis did not answer (%s); "
+                "using PostgreSQL persistence instead.", type(exc).__name__)
+    else:
+        log.info("PTB persistence: no REDIS_URL; using PostgreSQL persistence.")
+    persistence = PostgresPersistence(session_factory=session_factory, engine=engine)
+    return persistence, "postgresql"

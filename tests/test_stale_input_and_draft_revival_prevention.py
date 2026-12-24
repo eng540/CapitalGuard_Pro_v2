@@ -325,7 +325,7 @@ def test_startup_deletes_the_persisted_conversation_states_before_the_app_is_bui
     import inspect
     from capitalguard.interfaces.api import main as api_main
     src = inspect.getsource(api_main)
-    delete = src.index("redis_client.delete(persistence.conversations_key)")
+    delete = src.index("await persistence.clear_conversations()")
     build = src.index("bootstrap_app(persistence=persistence)")
     assert delete < build
     # and that key is the one RedisPersistence loads conversation states from
@@ -342,5 +342,5 @@ def test_startup_deletes_the_persisted_conversation_states_before_the_app_is_bui
     p = api_main.RedisPersistence(r)
     asyncio.run(p.update_conversation("recommendation_creation", (CHAT, UID), ch.AWAITING_REVIEW))
     assert asyncio.run(p.get_conversations("recommendation_creation")) == {(CHAT, UID): ch.AWAITING_REVIEW}
-    r.delete(p.conversations_key)
+    asyncio.run(p.clear_conversations())
     assert asyncio.run(p.get_conversations("recommendation_creation")) == {}

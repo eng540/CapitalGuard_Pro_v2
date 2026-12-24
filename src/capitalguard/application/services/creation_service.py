@@ -259,34 +259,40 @@ def _validate_leverage_x(value: Any, market: str) -> Optional[int]:
 
 async def _publish_symbol_event(asset: str, market: str, action: str = "ADD", *, required: bool = False) -> None:
     """
-    ✅ P1-FIX: يُرسل حدث رمز جديد لـ PriceStreamer عبر Redis Pub/Sub.
-    PriceStreamer يستيقظ فوراً ويُشترك بالرمز دون أي polling.
-    fire-and-forget — لا يُوقف التنفيذ عند الفشل.
+    يُرسل حدث رمز جديد لـ PriceStreamer فوراً دون polling.
+
+    Transport: in-process bus first (creation and streamer are the one
+    Core process; that delivery is what a required native handoff
+    proves), Redis Pub/Sub additionally when REDIS_URL answers, so a
+    second process would still hear it. A dead/absent Redis no longer
+    fails the required handoff while the streamer is alive in-process;
+    required still raises when NO listener accepted the event anywhere.
     """
+    symbol = (asset or "").upper()
+    market_name = market or "Futures"
+    from capitalguard.infrastructure.sched import symbol_events
+    delivered = symbol_events.publish(action, symbol, market_name)
+    subscribers = 0
     try:
         import os
         url = os.getenv("REDIS_URL")
-        if not url:
-            if required:
-                raise RuntimeError("Native follow-up requires symbol notification transport")
-            return
-        import redis.asyncio as aioredis
-        client = aioredis.from_url(url, decode_responses=True)
-        message = json.dumps({
-            "action": action,
-            "symbol": (asset or "").upper(),
-            "market": market or "Futures",
-        })
-        try:
-            subscribers = await client.publish("cg:symbol_update", message)
-            if required and not subscribers:
-                raise RuntimeError("No listener for native symbol follow-up")
-        finally:
-            await client.aclose()
+        if url:
+            import redis.asyncio as aioredis
+            client = aioredis.from_url(
+                url, decode_responses=True,
+                socket_connect_timeout=2.0, socket_timeout=2.0)
+            try:
+                subscribers = await client.publish(
+                    "cg:symbol_update",
+                    json.dumps({"action": action, "symbol": symbol, "market": market_name}))
+            finally:
+                await client.aclose()
     except Exception as _exc:
-        if required:
+        if required and not delivered:
             raise
         _log_swallowed(logger, "creation_service:104", _exc, level=logging.WARNING)
+    if required and not delivered and not subscribers:
+        raise RuntimeError("No listener for native symbol follow-up")
 
 
 class CreationService:

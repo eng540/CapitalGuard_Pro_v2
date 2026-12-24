@@ -212,7 +212,7 @@ def bootstrap_app(persistence: Optional[BasePersistence] = None) -> Optional[App
     try:
         if persistence is None:
             if settings.TELEGRAM_PRIVACY_NOTICE_ENABLED:
-                raise RuntimeError("Telegram privacy notice mode requires production Redis persistence.")
+                raise RuntimeError("Telegram privacy notice mode requires production persistence (Redis or PostgreSQL).")
             from telegram.ext import PicklePersistence
             persistence = PicklePersistence(filepath="./telegram_bot_persistence")
 
