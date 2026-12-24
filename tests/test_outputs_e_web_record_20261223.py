@@ -551,3 +551,88 @@ def test_trader_layer_router_independent_of_telegram_membership(
     assert status == 404 and detail["code"] == "RECORD_NOT_AVAILABLE"
     status, detail = call("trader", STRANGER_TG)
     assert status == 404 and detail["code"] == "RECORD_NOT_AVAILABLE"
+
+
+def test_share_precision_refused_before_signing_and_on_edit(db_session, people, record):
+    """Multi-target boundary: 33.33+33.33+33.33 (declared 0.01% remainder)
+    signs and edits; any finer share is refused before a preview token
+    exists and on target edit, with the Arabic limit, nothing stored."""
+    import asyncio
+    from unittest.mock import MagicMock
+
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    from capitalguard.domain.preview_binding import (
+        PreviewBindingError, bind_analyst_preview,
+    )
+    from capitalguard.domain.value_objects import SHARE_PRECISION_REFUSAL_AR
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
+
+    def recommendation(shares):
+        return {"asset": "ETHUSDT", "side": "SHORT", "market": "Futures",
+                "order_type": "LIMIT", "entry": "2000", "stop_loss": "2050",
+                "targets": [{"price": str(1950 - 50 * i), "close_percent": share}
+                            for i, share in enumerate(shares)],
+                "notes": "", "leverage_x": 5, "target_channel_ids": [CHANNEL]}
+
+    preview = {"entry": "2000", "order_type": "LIMIT"}
+    envelope = bind_analyst_preview("test-secret", ANALYST_TG,
+                                    recommendation([33.33, 33.33, 33.33]), preview)
+    assert envelope["preview_token"]
+    for shares in ([99.999], [50, 49.999], [33.333, 33.333, 33.334], [0.001, 99.99]):
+        with pytest.raises(PreviewBindingError) as exc:
+            bind_analyst_preview("test-secret", ANALYST_TG, recommendation(shares), preview)
+        assert str(exc.value) == SHARE_PRECISION_REFUSAL_AR
+
+    service = LifecycleService(RecommendationRepository(), MagicMock())
+    before = record.targets
+    with pytest.raises(ValueError) as exc:
+        asyncio.run(service.update_targets_for_user_async(
+            record.id, str(ANALYST_TG),
+            [{"price": "1950", "close_percent": 99.999}], db_session))
+    assert str(exc.value) == SHARE_PRECISION_REFUSAL_AR
+    db_session.expire_all()
+    assert db_session.get(type(record), record.id).targets == before
+
+
+def test_open_size_writers_quantize_to_stored_scale(db_session, people, record):
+    """Every subtraction writer stores the NUMERIC(5,2) value itself: a
+    legacy finer share can never leave ACTIVE 0.001 in memory over a
+    stored 0.00 — the staged open size is the stored 0.00 and the dust
+    close then owns the terminal state. Valid 0.01-unit shares subtract
+    exactly (33.33 x3 leaves the declared 0.01)."""
+    from unittest.mock import MagicMock
+
+    from capitalguard.application.services.lifecycle_service import (
+        LifecycleService, _stored_open_size,
+    )
+    from capitalguard.domain.value_objects import dust_close_applies
+    from capitalguard.infrastructure.db.models import RecommendationStatusEnum
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
+
+    assert _stored_open_size(Decimal("0.001")) == Decimal("0.00")
+    assert _stored_open_size(Decimal("0.005")) == Decimal("0.01")  # PG tie away from zero
+
+    record.status = RecommendationStatusEnum.ACTIVE
+    record.targets = [{"price": "1950", "close_percent": 99.999}]
+    record.open_size_percent = Decimal("100")
+    db_session.flush()
+    actual, _pnl, _data = LifecycleService._stage_recommendation_partial(
+        db_session, record, Decimal("99.999"), Decimal("1950"), mode="AUTO")
+    assert actual == Decimal("99.999")
+    assert record.open_size_percent == Decimal("0.00")
+    assert dust_close_applies(record.open_size_percent, record.targets)
+
+    record.targets = [{"price": "1950", "close_percent": 33.33},
+                      {"price": "1900", "close_percent": 33.33},
+                      {"price": "1850", "close_percent": 33.33}]
+    record.open_size_percent = Decimal("100")
+    for _ in range(3):
+        LifecycleService._stage_recommendation_partial(
+            db_session, record, Decimal("33.33"), Decimal("1950"), mode="AUTO")
+    assert record.open_size_percent == Decimal("0.01")
+    assert not dust_close_applies(record.open_size_percent, record.targets)
+    db_session.flush()
+    db_session.expire_all()
+    reloaded = db_session.get(type(record), record.id)
+    assert reloaded.open_size_percent == Decimal("0.01")
+    assert reloaded.status == RecommendationStatusEnum.ACTIVE

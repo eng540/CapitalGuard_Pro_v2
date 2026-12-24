@@ -223,6 +223,8 @@ from capitalguard.application.services.position_returns import exits_from_events
 _ENGINE_SL_MODES = frozenset({"TRAILING", "BREAK_EVEN"})  # the only stop moves the strategy engine makes
 
 _OPEN_SIZE_STORAGE_QUANTUM = Decimal('0.01')  # recommendations and user_trades NUMERIC(5,2)
+# Every open-size writer quantizes its subtraction to this stored scale:
+# the column never rounds a value the in-memory state still promises open.
 
 
 def _stored_open_size(value):
@@ -1142,7 +1144,7 @@ class LifecycleService:
                     else:
                         amount = _to_decimal(event_data.get("lifecycle_close_percent", event_data.get("amount")))
                         remaining = _to_decimal(trade.open_size_percent)
-                    trade.open_size_percent = max(Decimal("0"), remaining - amount)
+                    trade.open_size_percent = _stored_open_size(max(Decimal("0"), remaining - amount))
                     notification_title = "💰 إغلاق جزئي من المصدر"
                     detail = f"أبلغ المصدر عن إغلاق: <b>{amount:g}%</b> عند <code>{_format_price(event_data.get('price'))}</code>"
                 else:
@@ -1345,7 +1347,7 @@ class LifecycleService:
         curr_pct = _to_decimal(rec.open_size_percent)
         actual_close = LifecycleService._recommendation_partial_amount(rec, close_percent)
 
-        rec.open_size_percent = curr_pct - actual_close
+        rec.open_size_percent = _stored_open_size(curr_pct - actual_close)
         pnl = float(price_return_pct(effective_entry(rec), price, rec.side))
 
         partial_event_data = {
@@ -1979,6 +1981,8 @@ class LifecycleService:
             if not close_percent_total_is_valid(targets_validated):
                 raise ValueError("Targets close percentages must total at most 100.")
         except ValueError as e:
+            if str(e) == SHARE_PRECISION_REFUSAL_AR:
+                raise  # the declared precision limit reaches the user as written
             raise ValueError(f"Invalid Targets: {e}")
              
         before = effective_terms(rec)
@@ -3011,7 +3015,7 @@ class LifecycleService:
             if not isinstance(target, dict):
                 return False
             price, share = _to_decimal(target.get('price')), _to_decimal(target.get('close_percent'))
-            if not price.is_finite() or not share.is_finite() or not 0 < share <= 100:
+            if not price.is_finite() or not share.is_finite() or not 0 < share <= 100 or not share_precision_is_storable(share):
                 return False
             levels.append((index, price))
             shares[index] = share
@@ -3094,7 +3098,7 @@ class LifecycleService:
                 self._stage_recommendation_target(session, rec, item.target_index, written, mode, detail)
                 note_timed_effect(f'TP{item.target_index}_HIT', observed)
                 if not terminal_target:
-                    rec.open_size_percent = result['open_pct'] + allocated
+                    rec.open_size_percent = _stored_open_size(result['open_pct'] + allocated)
                     _, _, partial = self._stage_recommendation_partial(
                         session, rec, allocated, written, mode=mode, evidence={**detail, **accounting, 'price': str(written)},
                     )
@@ -3179,7 +3183,7 @@ class LifecycleService:
             plan = EntryPlan.from_terms(terms['legs'], terms['close_interval_ms'], terms['close_inclusive'])
             levels = {index: (_to_decimal(t['price']), _to_decimal(t['close_percent']))
                       for index, t in enumerate(rec.targets, 1)}
-            if (not levels or any(not p.is_finite() or not w.is_finite() or p <= 0 or not 0 < w <= 100
+            if (not levels or any(not p.is_finite() or not w.is_finite() or p <= 0 or not 0 < w <= 100 or not share_precision_is_storable(w)
                                   for p, w in levels.values())
                     or sum(w for _, w in levels.values()) != Decimal(100)):
                 return False
@@ -3971,17 +3975,17 @@ class LifecycleService:
             if replay:
                 # A replayed target never closes the trade: the card was refused before creation if it would. Defensive refusal here.
                 if (target_index == len(trade.targets or []) and not _declared_open) or dust_close_applies(
-                        _to_decimal(trade.open_size_percent) - close_percent, trade.targets):
+                        _stored_open_size(_to_decimal(trade.open_size_percent) - close_percent), trade.targets):
                     return False
                 if not self._write_replay_tp(s, trade, target_index, price, at, close_percent):
                     return False
-                trade.open_size_percent = max(Decimal("0"), _to_decimal(trade.open_size_percent) - close_percent)
+                trade.open_size_percent = _stored_open_size(max(Decimal("0"), _to_decimal(trade.open_size_percent) - close_percent))
                 await self._commit_and_dispatch(s, trade, rebuild_alerts=False)
                 return True
-            trade.open_size_percent = max(
+            trade.open_size_percent = _stored_open_size(max(
                 Decimal("0"),
                 _to_decimal(trade.open_size_percent) - close_percent,
-            )
+            ))
             s.add(UserTradeEvent(
                 user_trade_id=trade.id,
                 event_type=event_type,
@@ -4262,7 +4266,7 @@ class LifecycleService:
             raise UserTradeManagementRejected("Trusted market price is unavailable")
 
         pnl = float(price_return_pct(trade.entry, exit_price, trade.side))
-        trade.open_size_percent = remaining_percent - requested_percent
+        trade.open_size_percent = _stored_open_size(remaining_percent - requested_percent)
         db_session.add(UserTradeEvent(
             user_trade_id=trade.id,
             event_type="MANUAL_PARTIAL_CLOSE",

@@ -36,6 +36,7 @@ from capitalguard.application.services.telegram_market_entry import (
     REVIEW_KEY as _MARKET_REVIEW_KEY,
 )
 from capitalguard.domain.protection_policy import ProtectionPolicyError
+from capitalguard.domain.value_objects import SHARE_PRECISION_REFUSAL_AR
 from .ui_texts import build_review_text_with_price
 from . import private_face as pf
 from .keyboards import (
@@ -107,6 +108,7 @@ _SAFE_PRICES_ERRORS = frozenset({
     "Side must be LONG or SHORT.",
     "Entry and SL cannot be equal.",
     "Targets close percentages must total at most 100.",
+    SHARE_PRECISION_REFUSAL_AR,
 })
 _SAFE_PRICES_PATTERN = re.compile(r"Target \d{1,3} price invalid \(must be > 0\)\.")
 _GENERIC_PRICES_ERROR = "مدخلات الأسعار غير صالحة."

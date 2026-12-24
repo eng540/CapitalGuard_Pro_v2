@@ -53,6 +53,7 @@ from capitalguard.infrastructure.notify.telegram import TelegramNotifier
 from capitalguard.interfaces.telegram.auth import require_active_user, get_db_user
 from capitalguard.infrastructure.db.models import User, UserTradeStatusEnum
 from capitalguard.domain.protection_policy import ProtectionPolicyError
+from capitalguard.domain.value_objects import SHARE_PRECISION_REFUSAL_AR
 from capitalguard.domain.entities import UserType as UserTypeEntity
 from capitalguard.application.display_presentation import display_ref_or_unavailable, status_label_ar
 from capitalguard.application.services.scalar_source_access import resolve_scalar_source
@@ -180,6 +181,7 @@ _SAFE_VALIDATION_MESSAGES = frozenset({
     'SHORT targets must be < Entry.',
     'Targets must be a non-empty list.',
     'Targets close percentages must total at most 100.',
+    SHARE_PRECISION_REFUSAL_AR,
     'Trusted market price is unavailable',
     'User not found.',
     'UserTrade entry and stop loss must be positive',
@@ -214,6 +216,7 @@ _VALIDATION_AR = {
     'Invalid targets': 'الأهداف غير صالحة؛ اكتب كل هدف بسعره وحصته مثل 99000@50.',
     'Targets must be a non-empty list.': 'أضف هدفاً واحداً على الأقل.',
     'Targets close percentages must total at most 100.': 'حصص الأهداف لا تتجاوز 100% في مجموعها.',
+    SHARE_PRECISION_REFUSAL_AR: SHARE_PRECISION_REFUSAL_AR,
     'Trusted market price is unavailable': 'السعر الحي الموثّق غير متاح الآن؛ لم يُنفَّذ الإجراء.',
     'Entry only editable PENDING.': 'سعر الدخول يُعدَّل قبل التفعيل فقط.',
     'Only ACTIVE trades.': 'هذا الإجراء للتوصيات المفعّلة فقط.',
