@@ -11,15 +11,16 @@ from types import SimpleNamespace
 
 import pytest
 
+from capitalguard.application.services import lifecycle_service as ls_mod
 from capitalguard.application.services.lifecycle_service import (
     LifecycleService,
 )
 from capitalguard.infrastructure.db.models import (
-    Recommendation, RecommendationStatusEnum,
+    Recommendation, RecommendationEvent, RecommendationStatusEnum,
 )
 from tests.test_outputs_e_blockers2_20261224 import (
     REVISION, TP1, _assert_unproven, _events, _life, _limit_rec,
-    _run_both_paths,
+    _plan_proof, _plan_rec, _run_both_paths, _scope_for,
 )
 
 
@@ -154,6 +155,28 @@ def test_prior_target_partial_and_zero_sequence_remain():
     ("partial-target-float", dict(
         tp_extra={"revision": REVISION, "sequence": 7},
         partial_extra={"sequence": 7, "target_index": 1.0})),
+    # Every identity field, not only target_index: plan_effect.target
+    # and a valid field beside a non-integer one alike.
+    ("hit-plan-effect-true", dict(
+        tp_extra={"revision": REVISION, "sequence": 7,
+                  "plan_effect": {"kind": "TARGET", "target": True}},
+        partial_extra={"sequence": 7, "target_index": 1})),
+    ("hit-mixed-valid-float", dict(
+        tp_extra={"revision": REVISION, "sequence": 7,
+                  "target_index": 1, "target": 1.0},
+        partial_extra={"sequence": 7, "target_index": 1})),
+    ("partial-target-field-true", dict(
+        tp_extra={"revision": REVISION, "sequence": 7},
+        partial_extra={"sequence": 7, "target": True})),
+    ("partial-plan-effect-float", dict(
+        tp_extra={"revision": REVISION, "sequence": 7},
+        partial_extra={"sequence": 7, "target_index": 1,
+                       "plan_effect": {"kind": "TARGET",
+                                       "target": 1.0}})),
+    ("partial-mixed-valid-true", dict(
+        tp_extra={"revision": REVISION, "sequence": 7},
+        partial_extra={"sequence": 7, "target_index": 1,
+                       "target": True})),
 ])
 async def test_limit_noninteger_target_identity_unproven(
         db_session, monkeypatch, label, kwargs):
@@ -196,3 +219,64 @@ async def test_limit_null_identity_does_not_hide_target(
             **kwargs),
         final_index=final_index)
     _assert_unproven(db_session, rec_ids)
+
+
+def test_prior_hit_noninteger_identity_unproven():
+    """A prior TP1 hit stating true/1.0 as its identity conflicts
+    the whole ledger even when the final TP2 hit and both partials
+    are fully documented."""
+    def event(event_id, event_type, data):
+        return SimpleNamespace(id=event_id, event_type=event_type,
+                               event_data=data)
+
+    for identity in (True, 1.0, "1"):
+        ledger = LifecycleService._stuck_settlement_ledger(
+            [{"price": "1925", "close_percent": "50"},
+             {"price": TP1, "close_percent": "50"}],
+            [event(1, "TP1_HIT",
+                   {"price": 1925, "mode": "NATIVE_LIMIT",
+                    "revision": REVISION, "sequence": 5,
+                    "target_index": identity}),
+             event(2, "PARTIAL",
+                   {"price": 1925, "mode": "NATIVE_LIMIT",
+                    "revision": REVISION, "sequence": 5,
+                    "original_close_percent": "50",
+                    "target_index": 1}),
+             event(3, "TP2_HIT",
+                   {"price": 1948, "mode": "NATIVE_LIMIT",
+                    "revision": REVISION, "sequence": 7,
+                    "amount": "50"})],
+            2, Decimal(TP1), revision=REVISION,
+            native_mode="NATIVE_LIMIT")
+        assert ledger["conflict"] is True
+        assert ledger["proven"] is False
+        assert ledger["exits"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label,proof,hit_identity", [
+    ("proof-index-true", _plan_proof(target_index=True), None),
+    ("proof-target-float", _plan_proof(target=1.0), None),
+    ("proof-effect-true", _plan_proof(plan_effect={
+        **_plan_proof()["plan_effect"], "target": True}), None),
+    ("hit-index-true", _plan_proof(), True),
+    ("hit-target-float", _plan_proof(), 1.0),
+])
+async def test_plan_noninteger_target_identity_unproven(
+        db_session, monkeypatch, label, proof, hit_identity):
+    tg_id = 863000 + sum(label.encode()) % 400
+    rec = _plan_rec(db_session, tg_id, f"REC-EB7/PLAN-{label}", [proof])
+    if hit_identity is not None:
+        hit = next(
+            e for e in db_session.query(RecommendationEvent).filter_by(
+                recommendation_id=rec.id)
+            if e.event_type == "TP1_HIT")
+        key = "target_index" if hit_identity is True else "target"
+        hit.event_data = {**hit.event_data, key: hit_identity}
+        db_session.commit()
+    life = _life()
+    monkeypatch.setattr(ls_mod, "session_scope", _scope_for(db_session))
+    await life.process_tp_hit_event(rec.id, 1, Decimal(TP1))
+    await life.process_tp_hit_event(rec.id, 1, Decimal(TP1))
+    db_session.expire_all()
+    _assert_unproven(db_session, [rec.id])

@@ -1201,6 +1201,7 @@ class LifecycleService:
 
         hit_rows = []
         hit_linkage = []
+        other_hit_identities = []
         exit_rows = []
         recorded_amount = Decimal(0)
         for event in sorted(events or [], key=lambda e: e.id or 0):
@@ -1227,6 +1228,13 @@ class LifecycleService:
                         if isinstance(value, Decimal) and value > 0:
                             recorded_amount = value
                             break
+            if (event.event_type.startswith('TP')
+                    and event.event_type.endswith('_HIT')
+                    and event.event_type[2:-4].isdigit()
+                    and int(event.event_type[2:-4]) != index):
+                other_hit_identities.append((
+                    int(event.event_type[2:-4]),
+                    _target_identities(data)))
             is_partial = event.event_type in partial_event_types
             is_prior_hit = (
                 prior_target_hits
@@ -1302,6 +1310,18 @@ class LifecycleService:
                 # a non-integer identity (true, "1", 1.0), contradicts
                 # the hit identity it is recorded as.
                 conflict = True
+        if native_mode is not None:
+            for hit_index, identities in other_hit_identities:
+                if identities and (
+                        not 1 <= hit_index <= max(len(targets), index)
+                        or any(type(identity) is not int
+                               or identity != hit_index
+                               for identity in identities)):
+                    # A prior hit row stating a non-integer or
+                    # another target identity is conflicting
+                    # evidence for the whole ledger, never skipped
+                    # because the final hit itself is documented.
+                    conflict = True
         for row in exit_rows:
             if not row['partial']:
                 continue
@@ -1342,11 +1362,13 @@ class LifecycleService:
                 conflict = True
             if native_mode is not None and any(
                     type(identity) is not int
+                    or not 1 <= identity <= max(len(targets), index)
                     or identity != row['identities'][0]
                     for identity in row['identities']):
                 # Target identity fields disagreeing within the
-                # partial row itself, or stated in a non-integer
-                # type (true, "1", 1.0), prove no single allocation.
+                # partial row itself, stated in a non-integer
+                # type (true, "1", 1.0), or naming no valid
+                # target, prove no single allocation.
                 conflict = True
             if any(_same_sequence(row['sequence'], sequence)
                    for sequence in hit_sequences) \
@@ -3101,6 +3123,34 @@ class LifecycleService:
                             data = event.event_data
                             if event.event_type != 'PARTIAL' or not isinstance(data, dict):
                                 return None
+                            # Every stated target identity must be
+                            # the integer target itself, on the
+                            # proof row and on the recorded hit
+                            # alike: true/1.0/"1" never equals 1,
+                            # exactly as the recovery ledger rules.
+                            _hit_data = (recorded.event_data
+                                         if isinstance(
+                                             recorded.event_data, dict)
+                                         else {})
+                            _hit_effect = _hit_data.get('plan_effect')
+                            _hit_identities = [
+                                _hit_data.get('target_index'),
+                                _hit_data.get('target'),
+                                (_hit_effect.get('target')
+                                 if isinstance(_hit_effect, dict)
+                                 else None)]
+                            if any(type(_identity) is not int
+                                   or _identity != target_index
+                                   for _identity in _hit_identities
+                                   if _identity is not None):
+                                return None
+                            if any(type(_identity) is not int
+                                   or _identity != target_index
+                                   for _identity in (
+                                       data.get('target_index'),
+                                       data.get('target'))
+                                   if _identity is not None):
+                                return None
                             effect = data.get('plan_effect')
                             revision = data.get('revision')
                             written = _written_level(target_index)
@@ -3110,6 +3160,7 @@ class LifecycleService:
                                     or revision != rec_orm.native_acceptance_revision
                                     or not isinstance(effect, dict)
                                     or effect.get('kind') != 'TARGET'
+                                    or type(effect.get('target')) is not int
                                     or effect.get('target') != target_index
                                     or written is None
                                     # Share and price must match the
@@ -3246,6 +3297,8 @@ class LifecycleService:
                                         or _effect.get('kind') != 'FILL'
                                         or any(_data.get(_key) is not None
                                                for _key in (
+                                                   'target_index',
+                                                   'target',
                                                    'result_basis',
                                                    'weighted_price_return_pct',
                                                    'last_exit_basis',
@@ -3370,6 +3423,13 @@ class LifecycleService:
                                         or _effect.get('kind') != 'TARGET'
                                         or type(_effect.get('target')) is not int
                                         or _effect.get('target') in seen_targets):
+                                    return None
+                                if any(type(_identity) is not int
+                                       or _identity != _effect['target']
+                                       for _identity in (
+                                           _data.get('target_index'),
+                                           _data.get('target'))
+                                       if _identity is not None):
                                     return None
                                 # One ordered effect sequence: exit
                                 # positions follow the fills and each
