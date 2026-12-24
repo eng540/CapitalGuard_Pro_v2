@@ -81,7 +81,7 @@ STATUS_WRITES = {
     "application/services/web_command_service.py": 1,  # One WebCommandAudit terminal write; no trade or recommendation status write.
     "application/services/historical_web_intake_service.py": 4,  # +1: WebCommandAudit completion; no trade write
     "application/services/historical_evidence_ingestion_service.py": 1,
-    "application/services/publication_outbox_service.py": 13,  # outputs-C: delivery-row state machine only (supersede/recovery/alarm); all 13 write PublicationDelivery.status, no trade or recommendation status write.
+    "application/services/publication_outbox_service.py": 13,  # outputs-C: delivery-row state machine only (supersede/recovery/alarm); all 13 write PublicationDelivery.status, no trade or recommendation status write. 13th (review11): a channel notice saved after a later event already stands yields as FAILED/SUPERSEDED on its own delivery row.
     "application/services/channel_audit_service.py": 3,  # PARTIAL resume job state machine (SCHEDULED/DONE/EXHAUSTED); no trade or recommendation status write.
     REPLAY: 12,   # 86489571: the ENTRY_EXPIRED termination branch (one COMPLETED write) removed with automatic expiry
     LIFE: 21,  # +2 analyst-validity expiry transitions in the lifecycle owner (locked sweep + activation guard)

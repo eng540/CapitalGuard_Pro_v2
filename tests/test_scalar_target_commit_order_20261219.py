@@ -299,15 +299,20 @@ def child(url, phase):
             follower_events = [e.event_type for e in session.query(UserTradeEvent).filter_by(user_trade_id=follower_id).order_by(UserTradeEvent.id)]
             assert follower_events == ['SOURCE_PARTIAL','SOURCE_CLOSED']
         # outputs-C: follower private notices are durable outbox rows,
-        # not direct sends; exactly the partial then the close, in order.
+        # not direct sends (notifications stays empty until the worker
+        # dispatches). The compound partial+close stages both in event
+        # order; the unpublished partial is superseded by the close, so
+        # exactly one live notice (the close) remains to send.
         assert notifications == []
         with uow.independent_read_session() as session:
-            follower_notices = [(d.payload_json['notice_event_seq'], d.payload_json['text'])
+            follower_notices = [(d.status, d.payload_json['notice_event_seq'],
+                                 d.telegram_channel_id, d.payload_json['text'])
                 for d in session.query(PublicationDelivery)
                 .filter_by(operation='FOLLOWER_NOTICE', user_trade_id=follower_id)
                 .order_by(PublicationDelivery.id)]
-        assert [seq for seq, _ in follower_notices] == [1, 2], follower_notices
-        assert 'إغلاق جزئي' in follower_notices[0][1] and 'أُغلقت التوصية المصدر' in follower_notices[1][1]
+        assert [(status, seq, chat) for status, seq, chat, _ in follower_notices] == [
+            ('FAILED', 1, 5022), ('PENDING', 2, 5022)], follower_notices
+        assert 'إغلاق جزئي' in follower_notices[0][3] and 'أُغلقت التوصية المصدر' in follower_notices[1][3]
     elif phase == 'rollback-after-hit-stage':
         async def fail_partial(*args, **kwargs):
             with uow.independent_read_session() as session:
