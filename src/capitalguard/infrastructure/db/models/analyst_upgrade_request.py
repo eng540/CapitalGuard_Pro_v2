@@ -37,7 +37,10 @@ class AnalystUpgradeRequest(Base):
     owner_notice_next_at = Column(DateTime(timezone=True), nullable=True)
     # Provider-imposed RetryAfter cooldown, kept apart from the ordinary
     # backoff above: a manual resubmission may bypass our own backoff but
-    # never Telegram's explicit cooldown, on any send path.
+    # never Telegram's explicit cooldown, on any send path.  Recorded on
+    # the row that drew it but enforced destination-wide in the claim
+    # gate (every notice goes to the same admin chat): an unexpired
+    # value on any row blocks every other request's send until expiry.
     owner_notice_retry_after_until = Column(DateTime(timezone=True), nullable=True)
     # Atomic send claim (lease): set only by the conditional UPDATE that
     # wins the row; cleared on a proven outcome, left to expire on an

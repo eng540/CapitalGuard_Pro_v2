@@ -607,6 +607,16 @@ async def _deliver_upgrade_notice(bot, request_id, *, due_only=False) -> bool:
     inside a provider RetryAfter cooldown, and — for the due sweep
     (``due_only``) — only while the retry time is still due at claim time,
     so an id selected before a backoff was recorded is never sent early.
+    The cooldown is destination-wide, not per-request: every notice goes
+    to the same admin chat, so a RetryAfter recorded on any request row
+    (the durable store this design already keeps it in, surviving
+    restarts) blocks every other request's claim until it expires —
+    including ids a sweep selected before the cooldown was recorded and
+    manual resubmissions of a different request.  Sends to that one
+    destination are also serialized through the claim (no second claim
+    while another notice is in flight), so a different request cannot be
+    claimed just before a RetryAfter is recorded and then sent inside
+    the provider's explicit ban.
     A manual resubmission may bypass our own ordinary backoff (the
     requester's explicit retry) but never Telegram's explicit RetryAfter
     cooldown and never an in-flight claim.  Exactly one sender therefore
@@ -628,7 +638,8 @@ async def _deliver_upgrade_notice(bot, request_id, *, due_only=False) -> bool:
     """
     import uuid
     from datetime import datetime, timedelta, timezone
-    from sqlalchemy import func, or_
+    from sqlalchemy import exists, func, or_, select
+    from sqlalchemy.orm import aliased
     from capitalguard.infrastructure.db.models import AnalystUpgradeRequest
     from capitalguard.infrastructure.db.uow import session_scope
     admin_id = _upgrade_admin_chat_id()
@@ -638,15 +649,26 @@ async def _deliver_upgrade_notice(bot, request_id, *, due_only=False) -> bool:
     token = uuid.uuid4().hex
     lease_until = now + timedelta(seconds=UPGRADE_NOTICE_CLAIM_LEASE_SECONDS)
     with session_scope() as session:
+        # Destination-wide gates, checked inside the same atomic claim:
+        # any row's unexpired provider cooldown (all notices share the
+        # one admin chat, whatever that row's status now is) and any
+        # other row's in-flight claim both refuse this claim, so no path
+        # — sweep, owner entry, manual resubmission of another request —
+        # sends to the admin chat inside Telegram's explicit ban.
+        other = aliased(AnalystUpgradeRequest)
+        destination_cooldown = exists(select(other.id).where(
+            other.owner_notice_retry_after_until > now))
+        destination_busy = exists(select(other.id).where(
+            other.id != request_id,
+            other.owner_notice_claim_expires_at > now))
         claim = (session.query(AnalystUpgradeRequest)
                  .filter(AnalystUpgradeRequest.id == request_id,
                          AnalystUpgradeRequest.status == "pending",
                          AnalystUpgradeRequest.owner_notified_at.is_(None),
                          or_(AnalystUpgradeRequest.owner_notice_claim_expires_at.is_(None),
                              AnalystUpgradeRequest.owner_notice_claim_expires_at <= now),
-                         # Provider cooldown binds every path, manual included.
-                         or_(AnalystUpgradeRequest.owner_notice_retry_after_until.is_(None),
-                             AnalystUpgradeRequest.owner_notice_retry_after_until <= now)))
+                         ~destination_cooldown,
+                         ~destination_busy))
         if due_only:
             claim = claim.filter(
                 or_(AnalystUpgradeRequest.owner_notice_next_at.is_(None),
@@ -750,14 +772,20 @@ async def deliver_pending_upgrade_notices(bot, *, limit=20) -> int:
         # Due-ness (and no live claim) is filtered in SQL *before* the
         # limit: a page of not-yet-due or in-flight rows must never starve
         # a due notice sitting behind them.
-        from sqlalchemy import or_
+        from sqlalchemy import exists, or_, select
+        from sqlalchemy.orm import aliased
+        # A destination-wide provider cooldown recorded on any row
+        # empties the sweep: the claim gate in _deliver_upgrade_notice
+        # rechecks it per id regardless (ids selected before a cooldown
+        # was recorded are refused there), this only avoids the walk.
+        any_row = aliased(AnalystUpgradeRequest)
         ids = [row.id for row in session.query(AnalystUpgradeRequest)
                .filter(AnalystUpgradeRequest.status == "pending",
                        AnalystUpgradeRequest.owner_notified_at.is_(None),
+                       ~exists(select(any_row.id).where(
+                           any_row.owner_notice_retry_after_until > now)),
                        or_(AnalystUpgradeRequest.owner_notice_next_at.is_(None),
                            AnalystUpgradeRequest.owner_notice_next_at <= now),
-                       or_(AnalystUpgradeRequest.owner_notice_retry_after_until.is_(None),
-                           AnalystUpgradeRequest.owner_notice_retry_after_until <= now),
                        or_(AnalystUpgradeRequest.owner_notice_claim_expires_at.is_(None),
                            AnalystUpgradeRequest.owner_notice_claim_expires_at <= now))
                .order_by(AnalystUpgradeRequest.id.asc()).limit(limit).all()]
