@@ -38,10 +38,13 @@ the outage stay deleted (a tombstone row records each such deletion
 while the baseline is pending). Only then is the baseline marked
 imported, so stale Redis is never re-imported over newer state and a
 later rollback export carries the merged whole instead of wiping the
-original Redis keys with an empty/partial snapshot; the downgrade
-migration merges the same way if it runs while the baseline is still
-pending. Declared loss scope, the only one: an entry overwritten in
-PostgreSQL during the outage supersedes its Redis version (per
+original Redis keys with an empty/partial snapshot; if the downgrade
+migration runs while the baseline is still pending, it first
+preserves that baseline into PostgreSQL and commits it before any
+Redis key is deleted, so a failed export loses nothing and a retry
+exports the complete PostgreSQL snapshot. Declared loss scope, the
+only one: an entry overwritten in PostgreSQL during the outage
+supersedes its Redis version (per
 user/chat entry; bot_data/callback_data are singletons), and a Redis
 payload the codec cannot decode is skipped and counted in the log
 instead of poisoning the store -- it was unreadable on either
@@ -344,7 +347,7 @@ class PostgresPersistence(_SharedPersistence):
                 session.commit()
         # While the Redis baseline is still pending, a deletion here
         # must not be resurrected by the later baseline import (or
-        # the downgrade merge): record a tombstone the import honors.
+        # the downgrade preservation): record a tombstone both honor.
         # Conversations are exempt: cleared at every startup anyway.
         if (namespace not in (self._MARKER_NAMESPACE,
                               self._TOMBSTONE_NAMESPACE, "conversations")
@@ -480,7 +483,7 @@ def build_startup_persistence(redis_url: Optional[str] = None,
 
     def try_baseline_import(context: str) -> None:
         # Best-effort and bounded: a failure leaves the baseline
-        # pending for the next startup (or the downgrade merge) and
+        # pending for the next startup (or the downgrade) and
         # never blocks startup on Redis.
         if not url or not postgres.baseline_pending():
             return

@@ -143,13 +143,24 @@ class BinanceWSClient:
         # failed, sent but unacknowledged, or acknowledged with an
         # error), and removals likewise. A successful socket send alone
         # never clears pending: only Binance's own result reply for
-        # that request id (or a live aggTrade tick for the symbol,
-        # which cannot arrive unsubscribed) proves acceptance.
-        # update_subscriptions returns True only when nothing is
-        # pending; anything pending keeps that result False and is
-        # resent on the next update/sweep instead of being forgotten.
+        # that request id (or an eligible live aggTrade tick, below)
+        # proves acceptance. update_subscriptions returns True only
+        # when nothing is pending; anything pending keeps that result
+        # False and is resent on the next update/sweep instead of
+        # being forgotten.
         self._pending_subscribe: Set[str] = set()
         self._pending_unsubscribe: Set[str] = set()
+        # Symbols for which a tick is NOT proof on this socket: the
+        # symbol was removed while connected, so a tick buffered from
+        # the earlier subscription can still arrive after a re-add --
+        # even after Binance accepted the UNSUBSCRIBE -- and proves
+        # nothing about the current intent. Only the current
+        # SUBSCRIBE's own result reply clears such a symbol (which
+        # also lifts the block); socket loss lifts it too, because a
+        # fresh socket holds no earlier subscription a tick could be
+        # stale from. A symbol never removed on this socket keeps the
+        # tick proof: its tick cannot arrive unsubscribed.
+        self._tick_proof_blocked: Set[str] = set()
         # In-flight aggTrade SUBSCRIBE/UNSUBSCRIBE requests by unique
         # request id: id -> (method, {symbol: intent_generation},
         # future[bool], sent_at). The id binds Binance's result reply
@@ -363,6 +374,9 @@ class BinanceWSClient:
             if method == "SUBSCRIBE":
                 self._pending_subscribe -= symbols
                 self._verified_subscribe |= symbols
+                # The current intent is proven by its own reply; a
+                # later tick is again unambiguous for these symbols.
+                self._tick_proof_blocked -= symbols
             else:
                 self._pending_unsubscribe -= symbols
                 self._verified_subscribe -= symbols
@@ -385,15 +399,21 @@ class BinanceWSClient:
     def _mark_symbol_accepted(self, symbol_lower: str) -> None:
         """A live aggTrade tick for a pending symbol is itself proof
         Binance accepted its subscription (ticks do not arrive
-        unsubscribed), covering a lost/delayed result reply."""
+        unsubscribed), covering a lost/delayed result reply -- but
+        only when the tick is bound to the current intent: a symbol
+        removed on this socket and re-added may still receive ticks
+        buffered from its earlier subscription, even after the
+        UNSUBSCRIBE was accepted, so its tick proves nothing and only
+        the current SUBSCRIBE's reply can clear it."""
         if (symbol_lower not in self._pending_subscribe
-                or symbol_lower not in self.current_symbols):
+                or symbol_lower not in self.current_symbols
+                or symbol_lower in self._tick_proof_blocked):
             return
         self._pending_subscribe.discard(symbol_lower)
         self._verified_subscribe.add(symbol_lower)
         for method, req_symbols, future, _sent_at in list(
                 self._agg_requests.values()):
-            if (method == "SUBSCRIBE" and req_symbols
+            if (method == "SUBSCRIBE" and symbol_lower in req_symbols
                     and all(gen == self._agg_intent_gen.get(symbol, 0)
                             for symbol, gen in req_symbols.items())
                     and not (req_symbols.keys() & self._pending_subscribe)
@@ -406,6 +426,10 @@ class BinanceWSClient:
         requests = list(self._agg_requests.values())
         self._agg_requests.clear()
         self._verified_subscribe.clear()
+        # The dead socket's buffered ticks die with it; on the next
+        # socket a tick can only come from a subscription accepted
+        # there, so tick proof is eligible again.
+        self._tick_proof_blocked.clear()
         for _method, _symbols, future, _sent_at in requests:
             if not future.done():
                 future.set_result(False)
@@ -493,7 +517,10 @@ class BinanceWSClient:
         Returns True only when the socket is connected and Binance has
         ACCEPTED every desired symbol's SUBSCRIBE (and every removal's
         UNSUBSCRIBE) on this socket: its result reply for that request
-        id arrived, or a live aggTrade tick proved the subscription.
+        id arrived, or an eligible live aggTrade tick proved the
+        subscription (never for a symbol removed and re-added on this
+        socket, whose tick may be buffered from the earlier
+        subscription; only its current reply proves it).
         A successful socket send alone is NOT acceptance and never
         returns True by itself. With ``wait_ack`` the call awaits that
         proof (bounded by _ACK_TIMEOUT) -- the required-handoff path;
@@ -511,8 +538,12 @@ class BinanceWSClient:
             # retires its superseded in-flight requests, so neither
             # their late replies nor their send-suppression can bind
             # the new intent: remove-then-quickly-re-add sends a fresh
-            # SUBSCRIBE, and only that command's reply (or a tick)
-            # proves it.
+            # SUBSCRIBE, and only that command's reply proves it --
+            # a tick after the removal may be buffered from the
+            # earlier subscription on this socket, so tick proof is
+            # blocked for removed symbols until that reply (or socket
+            # loss) -- never a stale tick clearing the new intent
+            # while the last accepted command is the UNSUBSCRIBE.
             flipped = removed | (new_symbols - previous)
             for sym in flipped:
                 self._agg_intent_gen[sym] = \
@@ -520,6 +551,8 @@ class BinanceWSClient:
             if flipped:
                 self._retire_agg_symbols(flipped)
             for sym in removed:
+                if self.connected:
+                    self._tick_proof_blocked.add(sym)
                 self._verified_subscribe.discard(sym)
                 self._clear_symbol_state(sym)
                 await self._emit({"control": "unsubscribed", "symbol": sym.upper()})
@@ -542,9 +575,9 @@ class BinanceWSClient:
 
             # Symbols already sent and awaiting Binance's reply are not
             # resent (duplicate controls would burn the Spot JSON
-            # budget); they stay pending until that reply -- or a live
-            # tick -- proves acceptance, or an error reply frees them
-            # for the next update/sweep to resend.
+            # budget); they stay pending until that reply -- or an
+            # eligible live tick -- proves acceptance, or an error
+            # reply frees them for the next update/sweep to resend.
             to_add = self._pending_subscribe - self._unacked_symbols("SUBSCRIBE")
             to_remove = (self._pending_unsubscribe
                          - self._unacked_symbols("UNSUBSCRIBE"))
@@ -676,7 +709,11 @@ class BinanceWSClient:
                             continue
                         # A live tick on this socket proves Binance
                         # accepted the symbol's subscription even if
-                        # its result reply was lost or delayed.
+                        # its result reply was lost or delayed --
+                        # unless the symbol was removed and re-added
+                        # on this socket, when the tick may be stale
+                        # from the earlier subscription (see
+                        # _mark_symbol_accepted).
                         self._mark_symbol_accepted(tick["symbol"].lower())
                         if (data.get("stream") == f"{tick['symbol'].lower()}@aggTrade"
                                 and body.get("s") == tick["symbol"] and isinstance(body.get("p"), str)

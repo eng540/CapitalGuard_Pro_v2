@@ -1048,3 +1048,206 @@ async def test_baseline_import_skips_unreadable_payloads(pg, monkeypatch):
     users = await second.get_user_data()
     assert 99 not in users and users[42] == {"state": "redis-user-42"}
     assert await second.get_bot_data() == {"mode": "redis-bot"}
+
+
+# --- Round 3 blocker 1: tick proof bound to the latest intent ---
+
+@pytest.mark.asyncio
+async def test_stale_tick_after_remove_readd_never_proves():
+    # Subscribe proven, removal proven (last accepted command is the
+    # UNSUBSCRIBE), re-add pending: a tick buffered from the earlier
+    # subscription must not clear the new pending intent, resolve
+    # its waiter, or let update_subscriptions return True. Only the
+    # current SUBSCRIBE's own reply proves it.
+    client, socket = _manual_client()
+    assert await client.update_subscriptions(["BTCUSDT"]) is False
+    _ack(client, socket.sent[0]["id"])
+    assert await client.update_subscriptions(["BTCUSDT"]) is True
+    assert await client.update_subscriptions([]) is False
+    _ack(client, socket.sent[1]["id"])  # UNSUBSCRIBE accepted
+    assert await client.update_subscriptions([]) is True
+    assert await client.update_subscriptions(["BTCUSDT"]) is False
+    assert [m["method"] for m in socket.sent] == [
+        "SUBSCRIBE", "UNSUBSCRIBE", "SUBSCRIBE"]
+    client._mark_symbol_accepted("btcusdt")  # stale tick arrives
+    assert client._pending_subscribe == {"btcusdt"}
+    assert client._verified_subscribe == set()
+    assert await client.update_subscriptions(["BTCUSDT"]) is False
+    assert len(socket.sent) == 3  # current request still in flight
+    _ack(client, socket.sent[2]["id"])
+    assert client._pending_subscribe == set()
+    assert client._verified_subscribe == {"btcusdt"}
+    assert await client.update_subscriptions(["BTCUSDT"]) is True
+
+
+@pytest.mark.asyncio
+async def test_stale_tick_does_not_resolve_wait_ack_waiter():
+    # Same stale tick while a wait_ack handoff is awaiting proof:
+    # the waiter stays unresolved until the current reply arrives.
+    client, socket = _manual_client()
+    assert await client.update_subscriptions(["BTCUSDT"]) is False
+    _ack(client, socket.sent[0]["id"])
+    assert await client.update_subscriptions([]) is False
+    _ack(client, socket.sent[1]["id"])
+    waiter = asyncio.create_task(
+        client.update_subscriptions(["BTCUSDT"], wait_ack=True))
+    await asyncio.sleep(0.05)
+    assert not waiter.done()
+    client._mark_symbol_accepted("btcusdt")  # stale tick
+    await asyncio.sleep(0.05)
+    assert not waiter.done()
+    assert client._pending_subscribe == {"btcusdt"}
+    _ack(client, socket.sent[2]["id"])
+    assert await asyncio.wait_for(waiter, timeout=1) is True
+
+
+@pytest.mark.asyncio
+async def test_tick_proof_eligible_again_on_fresh_socket():
+    # Removal blocks tick proof only on that socket: after socket
+    # loss the next socket holds no earlier subscription, so a tick
+    # there proves the replayed subscription again (the working
+    # first-subscription tick proof is not ended).
+    client, socket = _manual_client()
+    assert await client.update_subscriptions(["BTCUSDT"]) is False
+    _ack(client, socket.sent[0]["id"])
+    assert await client.update_subscriptions([]) is False
+    _ack(client, socket.sent[1]["id"])
+    assert await client.update_subscriptions(["BTCUSDT"]) is False
+    client._mark_symbol_accepted("btcusdt")
+    assert client._pending_subscribe == {"btcusdt"}  # stale: blocked
+    # Socket loss, as the listen loop's finally leaves it, then the
+    # replay on a fresh socket.
+    client._fail_agg_requests()
+    client._pending_subscribe = {"btcusdt"}
+    client._mark_symbol_accepted("btcusdt")
+    assert client._pending_subscribe == set()
+    assert client._verified_subscribe == {"btcusdt"}
+
+
+# --- Round 3 blocker 2: baseline preserved durably before any delete ---
+
+class _PartialExecRedis(_OldReleaseRedis):
+    """Redis whose first MULTI/EXEC applies the deletes and then
+    fails the writes -- EXEC does not roll back command errors, so
+    the live keys are left depleted exactly as a real failed export
+    leaves them."""
+
+    def __init__(self):
+        super().__init__()
+        self.fail_next_execute = True
+
+    def pipeline(self, transaction=False):
+        outer = self
+
+        class _Pipe(_OldReleasePipeline):
+            def execute(self):
+                if outer.fail_next_execute:
+                    outer.fail_next_execute = False
+                    self.snapshot_before_execute = (
+                        dict(outer.values),
+                        {k: dict(v) for k, v in outer.hashes.items()})
+                    outer.executed_pipelines.append(self)
+                    for op in self.queued:
+                        if op[0] == "delete":
+                            outer.delete(op[1])
+                    return  # writes failed; deletes already landed
+                return super().execute()
+
+        return _Pipe(self, transaction)
+
+
+@pytest.mark.asyncio
+async def test_failed_baseline_export_preserves_and_retry_is_truthful(
+        tmp_path, monkeypatch):
+    # Pending baseline + partial PostgreSQL state. The export's
+    # deletes land but its writes fail: the downgrade refuses, the
+    # live Redis keys are depleted, yet nothing is lost -- the
+    # baseline was preserved into PostgreSQL and committed before
+    # any delete -- and the retry exports that complete snapshot
+    # instead of merging from the depleted Redis.
+    from capitalguard.infrastructure.telegram_persistence import (
+        RedisPersistence, dump_persistence)
+    engine = create_engine(f"sqlite:///{tmp_path}/mig-partial.db")
+    mig = _migration_module()
+    _run_migration(engine, mig.upgrade)
+    with engine.begin() as conn:
+        conn.execute(sa.text(
+            "INSERT INTO telegram_persistence_entries"
+            " (namespace, entry_key, payload) VALUES"
+            " ('__backend__', 'selection', :marker),"
+            " ('user_data', '42', :user),"
+            " ('__tombstone__', 'user_data:7', 'true')"),
+            {"marker": dump_persistence(
+                {"backend": "postgresql", "sticky": True,
+                 "redis_baseline": "pending"}).decode(),
+             "user": dump_persistence(
+                 {"state": "postgres-user-42"}).decode()})
+    fake = _PartialExecRedis()
+    await _seed_baseline(fake)
+    _install_redis(monkeypatch, fake)
+
+    with pytest.raises(RuntimeError, match="read-back mismatch"):
+        _run_migration(engine, mig.downgrade)
+
+    # Live Redis really is depleted by the failed export...
+    assert fake.hgetall("ptb:v2:user_data") == {}
+    assert fake.get("ptb:v2:bot_data") is None
+    # ...but PostgreSQL survived the rollback holding the baseline
+    # entries (committed preservation), PostgreSQL's own newer
+    # entry, no tombstoned entry, and the imported marker.
+    assert sa.inspect(engine).has_table("telegram_persistence_entries")
+    with engine.connect() as conn:
+        rows = {(ns, key): payload for ns, key, payload in conn.execute(
+            sa.text("SELECT namespace, entry_key, payload"
+                    " FROM telegram_persistence_entries"))}
+    assert rows[("user_data", "42")] == dump_persistence(
+        {"state": "postgres-user-42"}).decode()
+    assert ("user_data", "7") not in rows  # tombstoned deletion held
+    assert rows[("chat_data", "-100")] == dump_persistence(
+        {"pinned": "redis-chat"}).decode()
+    assert rows[("bot_data", "")] == dump_persistence(
+        {"mode": "redis-bot"}).decode()
+    assert rows[("callback_data", "")] == dump_persistence(
+        {(1, 2): "redis-callback"}).decode()
+    assert mig._baseline_pending(rows) is False
+    assert not any(ns == "__tombstone__" for ns, _ in rows)
+
+    # Retry against the depleted Redis: succeeds truthfully from
+    # the complete PostgreSQL snapshot, baseline included.
+    _run_migration(engine, mig.downgrade)
+    assert not sa.inspect(engine).has_table("telegram_persistence_entries")
+    old = RedisPersistence(fake)
+    assert await old.get_user_data() == {42: {"state": "postgres-user-42"}}
+    assert await old.get_chat_data() == {-100: {"pinned": "redis-chat"}}
+    assert await old.get_bot_data() == {"mode": "redis-bot"}
+    assert await old.get_callback_data() == {(1, 2): "redis-callback"}
+
+
+@pytest.mark.asyncio
+async def test_non_utf8_baseline_refuses_before_any_delete(
+        tmp_path, monkeypatch):
+    # A baseline entry that cannot be preserved in PostgreSQL text
+    # refuses the downgrade with the Redis keys untouched, instead
+    # of deleting first and discovering the loss after.
+    from capitalguard.infrastructure.telegram_persistence import (
+        dump_persistence)
+    engine = create_engine(f"sqlite:///{tmp_path}/mig-binary.db")
+    mig = _migration_module()
+    _run_migration(engine, mig.upgrade)
+    with engine.begin() as conn:
+        conn.execute(sa.text(
+            "INSERT INTO telegram_persistence_entries"
+            " (namespace, entry_key, payload) VALUES"
+            " ('__backend__', 'selection', :marker)"),
+            {"marker": dump_persistence(
+                {"backend": "postgresql", "sticky": True,
+                 "redis_baseline": "pending"}).decode()})
+    fake = _OldReleaseRedis()
+    await _seed_baseline(fake)
+    fake.hashes["ptb:v2:user_data"][b"99"] = b"\xff\xfe-binary"
+    _install_redis(monkeypatch, fake)
+    with pytest.raises(RuntimeError, match="not UTF-8"):
+        _run_migration(engine, mig.downgrade)
+    assert fake.hashes["ptb:v2:user_data"][b"99"] == b"\xff\xfe-binary"
+    assert fake.get("ptb:v2:bot_data") is not None
+    assert sa.inspect(engine).has_table("telegram_persistence_entries")
