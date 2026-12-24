@@ -548,7 +548,7 @@ async def test_find_analysts_ranks_by_the_contract_not_a_legacy_top10(db_session
                                        db_session=db_session, db_user=None)
     text = "\n".join(msg.sent)
     assert "Contract Best" in text, "the contract-best analyst was pre-filtered by a legacy top-10"
-    assert text.index("Contract Best") < text.index("Legacy Peer") if "Legacy Peer" in text else True
+    assert "Legacy Peer" in text and text.index("Contract Best") < text.index("Legacy Peer")
 
 
 @pytest.mark.anyio

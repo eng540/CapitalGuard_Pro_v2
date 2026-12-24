@@ -156,6 +156,9 @@ def test_card_model_four_axes_scenario_estimate_stop_market_price():
     text = render_result_card(model, detail=False)
     for needle in ("الحالة:", "الربح/الخسارة:", "فتح التحليل"):
         assert needle in text, needle
+    detail = render_result_card(model, detail=True)
+    for needle in ("سيناريو", "غير مخصص", "Binance"):
+        assert needle in detail, needle
     assert "0.0%" not in text
 
 

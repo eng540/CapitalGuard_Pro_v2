@@ -29,7 +29,7 @@ from tests.test_reconcile_independent_session import _make_rec, registry  # noqa
 
 pytestmark = pytest.mark.asyncio
 
-BE_BEYOND = "❌ القيمة غير صالحة لهذا الحقل؛ راجع القيمة الحالية والمثال ثم أعد المحاولة. لم يتغيّر شيء."  # D Arabic private face
+BE_BEYOND = "❌ السعر تجاوز مستوى التعادل بالفعل؛ لا يُنقل الوقف إليه. لم يتغيّر شيء."
 
 
 class _Query:
