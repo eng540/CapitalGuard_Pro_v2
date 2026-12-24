@@ -518,9 +518,12 @@ def rollback_decision(session, target_head, script_directory=None) -> dict:
     and downgrades the schema first, or stays on the compatible
     version. A target predating the Telegram-persistence revision
     reads PTB state only from Redis (ptb:v2:*): the decision names
-    the preserving path (downgrading with this binary exports the
-    PostgreSQL entries to that Redis layout, verified by read-back,
-    and refuses outright when Redis does not answer) and refuses
+    the preserving path (downgrading with this binary fences the
+    Core writer with an ACCESS EXCLUSIVE table lock before the
+    snapshot, exports the PostgreSQL entries to that Redis layout in
+    one atomic transaction -- a starting old release never reads a
+    partial export -- verified by read-back, and refuses outright
+    when Redis does not answer) and refuses
     while any entry still sits in PostgreSQL, where the target
     cannot read it, instead of letting the state be lost silently."""
     revision = _db_revision(session)

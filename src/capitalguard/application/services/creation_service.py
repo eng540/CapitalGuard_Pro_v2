@@ -268,10 +268,19 @@ async def _publish_symbol_event(asset: str, market: str, action: str = "ADD", *,
     second process would still hear it. A dead/absent Redis no longer
     fails the required handoff while the streamer is alive in-process.
     A required handoff AWAITS the in-process handler's actual result:
-    scheduling alone is not success, so a subscription that raises,
-    reports not-executed, or does not finish within the bound fails
-    the handoff (indexing then reports failure and the native
-    recommendation stays shadow for the existing retry). A Redis
+    scheduling alone is not success, and neither is a socket send --
+    the handler returns True only when Binance accepted the aggTrade
+    subscription (its result reply bound to the request id, or a live
+    tick), so a subscription that raises, reports not-accepted
+    (disconnected, send failed, rejected, unacknowledged), or does
+    not finish within the bound fails the handoff (indexing then
+    reports failure and the native recommendation stays shadow for
+    the existing retry). Named PLAN bound: a PLAN-only Spot symbol
+    outside the watched kline scopes has no aggTrade subscription by
+    design; its True claims only a connected socket with reconciled
+    plan scopes, and it fails outright while disconnected -- the
+    aggTrade-acceptance guarantee is never generalized to it, and
+    kline acceptance is verified separately. A Redis
     subscriber count is NOT that acknowledgement: with no local
     handler result a required handoff fails even when Redis reports
     listeners, because none of them proved the subscription executed.

@@ -16,8 +16,10 @@ loop is closed is dropped and not counted. Scheduling is not proof
 the subscription executed, so a required handoff uses
 publish_and_wait(): it awaits every handler's actual result (bounded
 by a timeout) and surfaces a handler exception, an explicit False
-result (the streamer did not execute the subscription), or a timeout
-as a failure instead of reporting success on scheduling alone.
+result (Binance did not accept the subscription -- a socket send
+alone is never acceptance; the PLAN-only bound is named in
+price_streamer._spot_event), or a timeout as a failure instead of
+reporting success on scheduling alone.
 """
 import asyncio
 import logging
@@ -68,7 +70,7 @@ async def publish_and_wait(action: str, symbol: str, market: str,
     """Deliver and await each handler's result; return listener count.
 
     Raises the handler's own exception, RuntimeError when a handler
-    does not explicitly report the subscription executed (only an
+    does not explicitly report the subscription accepted (only an
     exact True is an acknowledgement; False/None/anything else is
     not), or TimeoutError when a handler does not finish within
     ``timeout`` -- a required handoff must never call scheduling,
@@ -97,5 +99,5 @@ async def publish_and_wait(action: str, symbol: str, market: str,
             raise result
         if result is not True:
             raise RuntimeError(
-                f"Symbol subscription not executed for {symbol} ({market})")
+                f"Symbol subscription not accepted for {symbol} ({market})")
     return len(futures)

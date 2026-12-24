@@ -25,6 +25,7 @@ def ready_state(monkeypatch):
         "ready": True, "ptb_app": MagicMock(),
         "services": {"alert_service": alert},
         "runtime_status": "ready", "degraded_tasks": set(),
+        "ptb_persistence_backend": "postgresql",
     }.items():
         monkeypatch.setattr(app.state, attr, value, raising=False)
     monkeypatch.delenv("ALERT_SPOT_FEED_ENABLED", raising=False)
@@ -36,9 +37,13 @@ def ready_state(monkeypatch):
 def test_public_ready_is_summary_only(ready_state):
     r = TestClient(app).get("/ready")
     assert r.status_code == 200
+    # ptb_persistence_backend is the one added coarse enum: it proves
+    # which PTB store is live (redis/postgresql) with no connection
+    # detail; everything else stays internal.
     assert r.json() == {
         "status": "ok", "ai_service": "ok", "build_commit": "a" * 40,
         "build_commit_state": "declared",
+        "ptb_persistence_backend": "postgresql",
     }
     assert "checks" not in r.text and "BTCUSDT" not in r.text
     assert "alert_stream" not in r.text and "runtime_status" not in r.text
@@ -56,6 +61,7 @@ def test_public_ready_503_is_summary_only(ready_state):
     assert r.json() == {"detail": {
         "status": "not_ready", "ai_service": "ok", "build_commit": "a" * 40,
         "build_commit_state": "declared",
+        "ptb_persistence_backend": "postgresql",
     }}
     assert "checks" not in r.text
 

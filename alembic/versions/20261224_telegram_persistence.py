@@ -17,13 +17,22 @@ PostgreSQL archive the old release cannot read):
   downgrade): restore its rows into the main table (a row already
   there is newer and wins), then DROP the archive -- consumed, never
   left behind. This includes the sticky backend-selection marker.
-- downgrade with entries (main and/or legacy archive): export every
-  entry to Redis in the exact layout the previous release reads
+- downgrade with entries (main and/or legacy archive): FIRST fence
+  the Core writer -- LOCK TABLE ... IN ACCESS EXCLUSIVE MODE on both
+  tables inside the migration transaction, before the snapshot
+  SELECT and held until the DROP commits -- so no Core commit can
+  land between snapshot and drop and vanish; a writer blocked by
+  the fence fails loudly on the dropped table instead of committing
+  into the gap. Then export every entry to Redis in the exact
+  layout the previous release reads
   (``ptb:v2:bot_data``/``callback_data`` plain keys,
   ``ptb:v2:chat_data``/``user_data``/``conversations`` hashes, same
-  codec payload bytes), clearing stale ``ptb:v2:*`` keys first so
-  entries deleted in PostgreSQL cannot resurrect, and verify by
-  reading every key back. Only after that verified export are the
+  codec payload bytes) as ONE atomic MULTI/EXEC transaction
+  (stale-key deletes included, so entries deleted in PostgreSQL
+  cannot resurrect): a previous-release process starting at any
+  moment reads either the whole pre-export state or the whole
+  exported snapshot, never a partial export. Verify by reading
+  every key back. Only after that verified export are the
   PostgreSQL tables dropped; the sticky marker is not exported, so
   a later re-upgrade reselects Redis and keeps reading the state
   the old release maintained meanwhile -- one copy, no divergence.
@@ -93,6 +102,24 @@ def upgrade():
         op.drop_table('telegram_persistence_entries_archive')
 
 
+def _writer_fence_statements(dialect_name, tables):
+    """SQL that fences the Core writer for the whole conversion.
+
+    PostgreSQL: ACCESS EXCLUSIVE lock per table, taken before the
+    snapshot and held by the migration transaction until the DROP
+    commits -- a concurrent Core write either committed before the
+    lock (and is in the snapshot) or blocks and then fails on the
+    dropped table; it can never commit between SELECT and DROP.
+    Other dialects (the SQLite test database) have no concurrent
+    Core writer to fence and no such lock syntax."""
+    if dialect_name != 'postgresql':
+        return []
+    # Main table first: it is the one the Core writer touches.
+    ordered = sorted(tables, key=lambda t: t.endswith('_archive'))
+    return [f'LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE'
+            for table in ordered]
+
+
 def _export_to_redis(entries):
     """Write entries where the previous release reads them, verified.
 
@@ -126,15 +153,21 @@ def _export_to_redis(entries):
                                 socket_connect_timeout=2.0,
                                 socket_timeout=2.0)
         client.ping()
-        # Clear stale keys first: an entry deleted in PostgreSQL must
-        # not resurrect from the pre-transition Redis copy.
+        # ONE atomic MULTI/EXEC: stale-key deletes (an entry deleted
+        # in PostgreSQL must not resurrect from the pre-transition
+        # Redis copy) and every exported key land together, so a
+        # previous-release process starting mid-conversion can never
+        # read a partial export -- only the whole old state or the
+        # whole exported snapshot.
+        pipe = client.pipeline(transaction=True)
         for key in list(_PLAIN_KEYS.values()) + list(_HASH_KEYS.values()):
-            client.delete(key)
+            pipe.delete(key)
         for key, data in plain.items():
-            client.set(key, data)
+            pipe.set(key, data)
         for key, fields in hashes.items():
             for field, data in fields.items():
-                client.hset(key, field, data)
+                pipe.hset(key, field, data)
+        pipe.execute()
         for key in _PLAIN_KEYS.values():
             if client.get(key) != plain.get(key):
                 raise RuntimeError(
@@ -166,6 +199,11 @@ def downgrade():
               if inspector.has_table(table)]
     if not tables:
         return  # Nothing to lose.
+    # Fence the Core writer BEFORE the snapshot, held by this
+    # transaction until the DROP below commits: no commit can land
+    # between SELECT and DROP and be lost.
+    for statement in _writer_fence_statements(bind.dialect.name, tables):
+        bind.execute(sa.text(statement))
     # Legacy archive first, main table over it: main rows are newer.
     entries = {}
     for table in tables:

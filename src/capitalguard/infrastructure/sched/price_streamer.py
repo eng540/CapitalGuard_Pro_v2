@@ -368,15 +368,24 @@ class PriceStreamer:
     async def _handle_symbol_event(self, action, symbol, market) -> bool:
         """One symbol event, from Redis Pub/Sub or the in-process bus.
 
-        Returns True only when the WS client reports the subscription
-        actually executed on its socket (SUBSCRIBE/UNSUBSCRIBE sent,
-        or already sent and still connected); False when it did not
-        (empty symbol, streamer not running, unknown action, socket
-        disconnected so the symbol is only queued, or a send failed).
-        Membership in the desired set is never the result: the set is
-        kept on failure so the sweep/retry resends the same union.
-        A required in-process handoff awaits this result; the Redis
-        listener ignores it exactly as before.
+        Returns True only when Binance has ACCEPTED the subscription
+        on the current socket (its result reply for the request, or a
+        live aggTrade tick) -- a successful send alone never returns
+        True. False when acceptance is not proven (empty symbol,
+        streamer not running, unknown action, socket disconnected so
+        the symbol is only queued, a send failed, Binance rejected,
+        or no reply within the ack bound). Membership in the desired
+        set is never the result: the set is kept on failure so the
+        sweep/retry resends the same union. A required in-process
+        handoff awaits this result; the Redis listener ignores it
+        exactly as before.
+
+        Named bound for PLAN: a PLAN-only Spot symbol outside the
+        watched kline scopes has NO aggTrade subscription by design,
+        so this result never claims one for it (see _spot_event);
+        a PLAN symbol inside the watched scopes proves aggTrade
+        acceptance here, while its kline acceptance is verified
+        separately (_plan_kline_verified) and held until then.
         """
         symbol = (symbol or "").upper()
         if not symbol or not self._running:
@@ -389,15 +398,16 @@ class PriceStreamer:
             # desired set: only its result proves the current socket
             # actually carries the subscription.
             subscribed = await self.client.update_subscriptions(
-                list(self._subscribed_symbols | {symbol})
+                list(self._subscribed_symbols | {symbol}), wait_ack=True
             )
             self._subscribed_symbols.add(symbol)
             if subscribed is True:
                 log.info("PriceStreamer: subscribed to new symbol: %s", symbol)
                 return True
             log.warning(
-                "PriceStreamer: subscription not executed for %s "
-                "(queued or send failed); handoff must not claim it.", symbol)
+                "PriceStreamer: subscription not accepted for %s "
+                "(queued, send failed, rejected, or unacknowledged); "
+                "handoff must not claim it.", symbol)
             return False
         if action == "REMOVE":
             return await self._maybe_unsubscribe(symbol)
@@ -405,7 +415,17 @@ class PriceStreamer:
 
     async def _spot_event(self, action: str, symbol: str) -> bool:
         """Spot venue add/remove. Refcounted per (symbol, market): a Spot symbol is dropped only when no Spot
-        trigger for it remains, whatever Futures triggers exist for the same name."""
+        trigger for it remains, whatever Futures triggers exist for the same name.
+
+        ADD returns True only on Binance-accepted aggTrade
+        subscription (wait_ack), EXCEPT the named PLAN bound: a
+        PLAN-only symbol outside the watched kline scopes intends no
+        aggTrade subscription, so True there claims only that the
+        Spot socket is connected and the caller's plan-stream sync
+        reconciled its scopes -- never an aggTrade or kline
+        subscription, and never while the socket is disconnected
+        (a disconnected PLAN handoff fails and stays shadow for the
+        existing retry, exactly like any other symbol)."""
         owner = self.plan_evidence
         watched = getattr(owner, 'watched_symbols', frozenset())
         rows = (self.active_triggers_ref or {}).get(f"{symbol}:{SPOT}", ())
@@ -417,24 +437,33 @@ class PriceStreamer:
             # only its actual result proves the socket carries them.
             if not plan_only or symbol in watched:
                 subscribed = await self.spot_client.update_subscriptions(
-                    list(self._subscribed_spot | {symbol}))
+                    list(self._subscribed_spot | {symbol}), wait_ack=True)
                 self._subscribed_spot.add(symbol)
                 if subscribed is True:
                     log.info("PriceStreamer: [Pub/Sub] Spot venue subscribed to a new symbol.")
                     return True
-                log.warning("PriceStreamer: Spot subscription not executed "
-                            "(queued or send failed).")
+                log.warning("PriceStreamer: Spot subscription not accepted "
+                            "(queued, send failed, rejected, or "
+                            "unacknowledged).")
                 return False
-            # Plan-only symbol outside the watched kline scopes: the
-            # plan-stream sync in the caller is its price flow, as
-            # before; no Spot aggTrade subscription is intended.
-            return True
+            # Plan-only symbol outside the watched kline scopes: no
+            # Spot aggTrade subscription is intended, so none is
+            # claimed. The bounded claim is only: socket connected
+            # and plan scopes reconciled by the caller's sync. On a
+            # disconnected socket even that is false -- fail, never
+            # report a PLAN handoff successful into a dead socket.
+            if getattr(self.spot_client, "connected", False) is True:
+                return True
+            log.warning("PriceStreamer: PLAN-only Spot handoff for %s "
+                        "refused: socket disconnected, no price flow "
+                        "exists to hand off to.", symbol)
+            return False
         if action == "REMOVE":
             if self.active_triggers_ref is None:
                 return False
             if f"{symbol}:{SPOT}" not in self.active_triggers_ref and symbol in self._subscribed_spot:
                 removed = await self.spot_client.update_subscriptions(
-                    list(self._subscribed_spot - {symbol}))
+                    list(self._subscribed_spot - {symbol}), wait_ack=True)
                 if removed is not True:
                     return False  # desired set kept; sweep retries
                 self._subscribed_spot.discard(symbol)
@@ -445,9 +474,9 @@ class PriceStreamer:
         """
         يُلغي الاشتراك من رمز فقط إذا لم يعد له triggers نشطة.
         يستخدم active_triggers_ref بدلاً من DB.
-        Returns the client's actual result when a removal was sent;
-        True when nothing needed removing, False when the removal
-        could not be executed (desired set kept for the sweep).
+        Returns the client's Binance-accepted result when a removal
+        was sent; True when nothing needed removing, False when the
+        removal was not accepted (desired set kept for the sweep).
         """
         if self.active_triggers_ref is None:
             return False
@@ -458,7 +487,8 @@ class PriceStreamer:
         )
         if not still_needed and symbol in self._subscribed_symbols:
             remaining = self._subscribed_symbols - {symbol}
-            removed = await self.client.update_subscriptions(list(remaining))
+            removed = await self.client.update_subscriptions(
+                list(remaining), wait_ack=True)
             if removed is not True:
                 return False
             self._subscribed_symbols.discard(symbol)

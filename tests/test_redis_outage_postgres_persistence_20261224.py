@@ -159,4 +159,4 @@ async def test_streamer_handles_inprocess_symbol_event():
     streamer.client.update_subscriptions = AsyncMock(return_value=True)
     await streamer._handle_symbol_event("ADD", "ethusdt", "Futures")
     assert streamer._subscribed_symbols == {"ETHUSDT"}
-    streamer.client.update_subscriptions.assert_awaited_once_with(["ETHUSDT"])
+    streamer.client.update_subscriptions.assert_awaited_once_with(["ETHUSDT"], wait_ack=True)

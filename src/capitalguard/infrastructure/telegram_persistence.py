@@ -24,9 +24,16 @@ state store, so updates saved there cannot vanish behind stale Redis
 state. Returning to Redis would be a deliberate, separately decided
 migration of the PostgreSQL entries, never a startup side effect.
 Data that lived only in the unreachable Redis is NOT claimed migrated:
-user/chat/bot/callback entries start empty in PostgreSQL (conversation
-states were already deleted at every startup by design), and
+user/chat/bot/callback entries start empty in PostgreSQL, and
 everything else in the product lives in PostgreSQL already.
+
+Declared exception from preservation: conversation states
+(``ptb:v2:conversations`` in Redis, the ``conversations`` namespace
+in PostgreSQL) are cleared at EVERY startup on BOTH backends -- the
+pre-existing clean-slate policy, unchanged by this transition. They
+are the one namespace never preserved across a restart; a rollback
+export carries them to Redis, and the old release's next startup
+clears them there too. User/chat/bot/callback state is preserved.
 """
 import json
 import logging
@@ -128,7 +135,9 @@ class _SharedPersistence(BasePersistence):
         raise NotImplementedError
 
     async def clear_conversations(self) -> None:
-        """Startup clean slate for conversation states (unchanged policy)."""
+        """Startup clean slate for conversation states: the declared
+        exception from preservation, on both backends, every startup.
+        No other namespace is cleared here."""
         self._clear("conversations")
 
     async def get_bot_data(self) -> Dict[str, Any]:

@@ -248,13 +248,25 @@ async def on_startup():
     # unset) PTB persistence runs on the existing PostgreSQL database.
     # Core never refuses to start over Redis alone again.
     persistence, persistence_backend = build_startup_persistence()
+    # Checkable backend evidence for /ready (a coarse enum only --
+    # "redis" or "postgresql", never a URL or credential): /ready=200
+    # alone must not be the only proof of which store is live after
+    # the transition.
+    app.state.ptb_persistence_backend = persistence_backend
     log.info("PTB persistence backend: %s.", persistence_backend)
 
 
-    # CRITICAL FIX: Correctly clear all persisted conversation states.
-    log.warning("Clearing all persisted conversation states to ensure a clean start...")
+    # Declared exception from preservation (both backends, every
+    # startup, unchanged policy): conversation states
+    # (ptb:v2:conversations / the conversations namespace) are
+    # cleared for a clean start; user/chat/bot/callback state is
+    # preserved. This is the one namespace never carried across a
+    # restart.
+    log.warning("Clearing conversation states (declared preservation "
+                "exception) to ensure a clean start...")
     await persistence.clear_conversations()
-    log.info("All conversation states have been cleared from persistence.")
+    log.info("Conversation states cleared (declared exception); "
+             "other PTB state preserved.")
 
     ptb_app = bootstrap_app(persistence=persistence)
     if not ptb_app:
@@ -758,6 +770,13 @@ def _readiness_detail() -> tuple[bool, dict]:
         # Informational: plan-meter lock waits that timed out and failed open since process start (0 = healthy; always 0
         # while PLAN_LIMITS_ENFORCED is false). Count only.
         "plan_meter_lock_timeouts": _plan_meter_lock_timeouts(),
+        # PTB persistence backend actually selected at startup: a
+        # coarse enum ("redis"/"postgresql"), None before startup
+        # selects one. No URL/host/credential is ever disclosed.
+        "ptb_persistence_backend": (
+            getattr(app.state, "ptb_persistence_backend", None)
+            if getattr(app.state, "ptb_persistence_backend", None)
+            in ("redis", "postgresql") else None),
         # CG-A09: coarse ai-service health enum + probe age. No URL/host/error.
         "ai_service_status": ai_service_status,
         "ai_service_probe_age_seconds": ai_service_probe_age,
@@ -793,6 +812,11 @@ def readiness_check():
     # reader is never silent; nothing else about it is disclosed.
     summary = {"status": detail["status"],
                "ai_service": detail["checks"]["ai_service_status"],
+               # Coarse backend enum only: proves which PTB store is
+               # live after the Redis->PostgreSQL transition without
+               # disclosing any connection detail.
+               "ptb_persistence_backend":
+                   detail["checks"]["ptb_persistence_backend"],
                "build_commit": detail["build_commit"],
                "build_commit_state": detail["build_commit_state"]}
     if not ready:

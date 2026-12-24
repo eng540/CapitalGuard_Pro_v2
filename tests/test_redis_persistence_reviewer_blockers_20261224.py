@@ -8,10 +8,21 @@
    that exact layout (verified by read-back) or refuse outright when
    Redis does not answer -- never strand state in an unread archive.
 3. Price subscription: a required symbol handoff succeeds only on
-   the real WS client's actual subscription result (connected socket,
-   SUBSCRIBE actually sent); disconnected/queued and failed sends
-   fail it, a Redis subscriber count is not an acknowledgement, and
-   the tests drive the real client locally without Redis.
+   Binance ACCEPTING the subscription (its result reply bound to the
+   request id, or a live tick) through the real WS client -- a
+   successful socket send alone never succeeds it; disconnected/
+   queued, failed sends, error replies and unacknowledged sends fail
+   it, a Redis subscriber count is not an acknowledgement, and the
+   tests drive the real client locally without Redis. PLAN-only Spot
+   outside the watched scopes claims no aggTrade subscription and
+   fails outright while disconnected (named bound).
+4. Rollback conversion fences the Core writer before the snapshot
+   (ACCESS EXCLUSIVE, held to the DROP commit) and exports to Redis
+   in one atomic transaction, so no commit lands between SELECT and
+   DROP and no starting old release reads a partial export.
+   Conversation-state clearing at startup is the declared exception
+   from preservation; /ready names the live PTB backend as a coarse
+   enum so 200 alone is not the only backend proof.
 """
 import asyncio
 import importlib.util
@@ -153,6 +164,7 @@ class _OldReleaseRedis:
     def __init__(self, stale=False):
         self.values = {}
         self.hashes = {}
+        self.executed_pipelines = []
         if stale:
             self.values["ptb:v2:bot_data"] = b"stale-bot"
             self.hashes["ptb:v2:user_data"] = {b"99": b"stale-user"}
@@ -178,6 +190,42 @@ class _OldReleaseRedis:
 
     def hgetall(self, key):
         return dict(self.hashes.get(key, {}))
+
+    def pipeline(self, transaction=False):
+        return _OldReleasePipeline(self, transaction)
+
+
+class _OldReleasePipeline:
+    """MULTI/EXEC stand-in: queued writes are invisible until
+    execute(), exactly the atomicity the export relies on."""
+
+    def __init__(self, redis, transaction):
+        self.redis = redis
+        self.transaction = transaction
+        self.queued = []
+        self.snapshot_before_execute = None
+
+    def delete(self, key):
+        self.queued.append(("delete", key))
+
+    def set(self, key, value):
+        self.queued.append(("set", key, value))
+
+    def hset(self, key, field, value):
+        self.queued.append(("hset", key, field, value))
+
+    def execute(self):
+        self.snapshot_before_execute = (
+            dict(self.redis.values),
+            {k: dict(v) for k, v in self.redis.hashes.items()})
+        self.redis.executed_pipelines.append(self)
+        for op in self.queued:
+            if op[0] == "delete":
+                self.redis.delete(op[1])
+            elif op[0] == "set":
+                self.redis.set(op[1], op[2])
+            else:
+                self.redis.hset(op[1], op[2], op[3])
 
 
 def _install_redis(monkeypatch, fake):
@@ -206,6 +254,14 @@ async def test_downgrade_exports_state_old_release_actually_reads(
     fake = _OldReleaseRedis(stale=True)
     _install_redis(monkeypatch, fake)
     _run_migration(engine, mig.downgrade)
+
+    # Atomic export: exactly one MULTI/EXEC, and until it executed a
+    # starting old release would still have read the whole stale
+    # state -- never a partial export.
+    assert len(fake.executed_pipelines) == 1
+    pipe = fake.executed_pipelines[0]
+    assert pipe.transaction is True
+    assert pipe.snapshot_before_execute[0]["ptb:v2:bot_data"] == b"stale-bot"
 
     inspector = sa.inspect(engine)
     assert not inspector.has_table("telegram_persistence_entries")
@@ -359,15 +415,30 @@ def _real_streamer():
 
 
 class _Socket:
-    def __init__(self, fail=False):
+    """Local socket stand-in answering like Binance: a result reply
+    bound to the request id (``ack``), an error reply (``reject``),
+    or silence (``ack=False``) -- send success alone proves nothing."""
+
+    def __init__(self, fail=False, ack=True, reject=False):
         self.sent = []
         self.fail = fail
+        self.ack = ack
+        self.reject = reject
+        self.client = None
 
     async def send(self, raw):
         if self.fail:
             raise OSError("socket send failed")
         import json
-        self.sent.append(json.loads(raw))
+        message = json.loads(raw)
+        self.sent.append(message)
+        if self.client is not None and self.reject:
+            self.client._handle_agg_subscription_result(
+                {"error": {"code": -1100}, "code": -1100,
+                 "id": message["id"]})
+        elif self.client is not None and self.ack:
+            self.client._handle_agg_subscription_result(
+                {"result": None, "id": message["id"]})
 
 
 @pytest.mark.asyncio
@@ -379,6 +450,7 @@ async def test_required_handoff_real_client_connected_send(monkeypatch):
 
     streamer = _real_streamer()
     socket = _Socket()
+    socket.client = streamer.client
     streamer.client.ws = socket
     streamer.client._connected = True
     symbol_events.register(asyncio.get_running_loop(),
@@ -388,7 +460,10 @@ async def test_required_handoff_real_client_connected_send(monkeypatch):
     finally:
         symbol_events.unregister(streamer._handle_symbol_event)
     assert socket.sent == [{"method": "SUBSCRIBE",
-                            "params": ["btcusdt@aggTrade"], "id": 1}]
+                            "params": ["btcusdt@aggTrade"], "id": 1000001}]
+    # Acceptance proven by Binance's reply, not by the send.
+    assert streamer.client._pending_subscribe == set()
+    assert streamer.client._verified_subscribe == {"btcusdt"}
 
 
 @pytest.mark.asyncio
@@ -402,7 +477,7 @@ async def test_required_handoff_real_client_disconnected_fails(monkeypatch):
     symbol_events.register(asyncio.get_running_loop(),
                            streamer._handle_symbol_event)
     try:
-        with pytest.raises(RuntimeError, match="not executed"):
+        with pytest.raises(RuntimeError, match="not accepted"):
             await _publish_symbol_event("BTCUSDT", "Futures", required=True)
     finally:
         symbol_events.unregister(streamer._handle_symbol_event)
@@ -421,12 +496,13 @@ async def test_required_handoff_real_client_send_failure_then_retry(
 
     streamer = _real_streamer()
     socket = _Socket(fail=True)
+    socket.client = streamer.client
     streamer.client.ws = socket
     streamer.client._connected = True
     symbol_events.register(asyncio.get_running_loop(),
                            streamer._handle_symbol_event)
     try:
-        with pytest.raises(RuntimeError, match="not executed"):
+        with pytest.raises(RuntimeError, match="not accepted"):
             await _publish_symbol_event("ETHUSDT", "Futures", required=True)
         assert socket.sent == []
         # The failed send stayed pending: the retry actually resends
@@ -436,7 +512,7 @@ async def test_required_handoff_real_client_send_failure_then_retry(
     finally:
         symbol_events.unregister(streamer._handle_symbol_event)
     assert socket.sent == [{"method": "SUBSCRIBE",
-                            "params": ["ethusdt@aggTrade"], "id": 1}]
+                            "params": ["ethusdt@aggTrade"], "id": 1000002}]
     assert streamer.client._pending_subscribe == set()
 
 
@@ -454,7 +530,7 @@ async def test_required_handoff_spot_real_client_disconnected(monkeypatch):
     symbol_events.register(asyncio.get_running_loop(),
                            streamer._handle_symbol_event)
     try:
-        with pytest.raises(RuntimeError, match="not executed"):
+        with pytest.raises(RuntimeError, match="not accepted"):
             await _publish_symbol_event("SOLUSDT", "Spot", required=True)
     finally:
         symbol_events.unregister(streamer._handle_symbol_event)
@@ -499,7 +575,7 @@ async def test_required_handoff_surfaces_not_executed(monkeypatch):
     symbol_events.register(asyncio.get_running_loop(),
                            streamer._handle_symbol_event)
     try:
-        with pytest.raises(RuntimeError, match="not executed"):
+        with pytest.raises(RuntimeError, match="not accepted"):
             await _publish_symbol_event("SOLUSDT", "Futures", required=True)
         assert streamer.client.current_symbols == set()
     finally:
@@ -523,3 +599,151 @@ async def test_required_handoff_surfaces_timeout(monkeypatch):
                 "XRPUSDT", "Futures", required=True, timeout_seconds=0.05)
     finally:
         symbol_events.unregister(hanging_handler)
+
+
+@pytest.mark.asyncio
+async def test_send_success_without_binance_ack_fails_handoff(monkeypatch):
+    # The socket send succeeds but Binance never replies: acceptance
+    # is not proven, the required handoff must fail (shadow stays),
+    # and the symbol stays pending. A late reply then proves it and
+    # the retry succeeds without a duplicate resend.
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    from capitalguard.application.services.creation_service import (
+        _publish_symbol_event)
+    from capitalguard.infrastructure.sched import symbol_events
+
+    streamer = _real_streamer()
+    streamer.client._ACK_TIMEOUT = 0.05
+    socket = _Socket(ack=False)
+    socket.client = streamer.client
+    streamer.client.ws = socket
+    streamer.client._connected = True
+    symbol_events.register(asyncio.get_running_loop(),
+                           streamer._handle_symbol_event)
+    try:
+        with pytest.raises(RuntimeError, match="not accepted"):
+            await _publish_symbol_event("BTCUSDT", "Futures", required=True)
+        assert len(socket.sent) == 1  # sent, yet not claimed subscribed
+        assert streamer.client._pending_subscribe == {"btcusdt"}
+        assert streamer.client._verified_subscribe == set()
+        # Binance's late result reply, bound by request id.
+        streamer.client._handle_agg_subscription_result(
+            {"result": None, "id": socket.sent[0]["id"]})
+        await _publish_symbol_event("BTCUSDT", "Futures", required=True)
+    finally:
+        symbol_events.unregister(streamer._handle_symbol_event)
+    assert len(socket.sent) == 1  # proven acceptance: no duplicate resend
+    assert streamer.client._verified_subscribe == {"btcusdt"}
+
+
+@pytest.mark.asyncio
+async def test_binance_error_reply_fails_and_retry_resends(monkeypatch):
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    from capitalguard.application.services.creation_service import (
+        _publish_symbol_event)
+    from capitalguard.infrastructure.sched import symbol_events
+
+    streamer = _real_streamer()
+    socket = _Socket(reject=True)
+    socket.client = streamer.client
+    streamer.client.ws = socket
+    streamer.client._connected = True
+    symbol_events.register(asyncio.get_running_loop(),
+                           streamer._handle_symbol_event)
+    try:
+        with pytest.raises(RuntimeError, match="not accepted"):
+            await _publish_symbol_event("ETHUSDT", "Futures", required=True)
+        assert streamer.client._pending_subscribe == {"ethusdt"}
+        socket.reject = False  # venue accepts the retry
+        await _publish_symbol_event("ETHUSDT", "Futures", required=True)
+    finally:
+        symbol_events.unregister(streamer._handle_symbol_event)
+    assert [m["params"] for m in socket.sent] == [["ethusdt@aggTrade"]] * 2
+    assert socket.sent[0]["id"] != socket.sent[1]["id"]  # fresh request id
+    assert streamer.client._pending_subscribe == set()
+
+
+@pytest.mark.asyncio
+async def test_plan_only_spot_outside_watched_never_succeeds_disconnected(
+        monkeypatch):
+    # Named PLAN bound: no aggTrade subscription is intended or
+    # claimed for a PLAN-only symbol outside the watched scopes, and
+    # on a disconnected socket the handoff fails outright instead of
+    # returning True into a dead socket (shadow stays for retry).
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    from capitalguard.application.services.creation_service import (
+        _publish_symbol_event)
+    from capitalguard.infrastructure.market.ws_client import (
+        BinanceSpotWSClient)
+    from capitalguard.infrastructure.sched import symbol_events
+
+    streamer = _real_streamer()
+    streamer.spot_client = BinanceSpotWSClient()  # real, disconnected
+    streamer.active_triggers_ref = {
+        "ADAUSDT:Spot": [{"native_order_kind": "PLAN"}]}
+    symbol_events.register(asyncio.get_running_loop(),
+                           streamer._handle_symbol_event)
+    try:
+        with pytest.raises(RuntimeError, match="not accepted"):
+            await _publish_symbol_event("ADAUSDT", "Spot", required=True)
+        # Connected: the bounded claim succeeds and still sends NO
+        # aggTrade subscription for the PLAN-only symbol.
+        socket = _Socket()
+        socket.client = streamer.spot_client
+        streamer.spot_client.ws = socket
+        streamer.spot_client._connected = True
+        await _publish_symbol_event("ADAUSDT", "Spot", required=True)
+        assert socket.sent == []
+    finally:
+        symbol_events.unregister(streamer._handle_symbol_event)
+
+
+def test_writer_fence_statements():
+    mig = _migration_module()
+    tables = ["telegram_persistence_entries_archive",
+              "telegram_persistence_entries"]
+    assert mig._writer_fence_statements("postgresql", tables) == [
+        "LOCK TABLE telegram_persistence_entries IN ACCESS EXCLUSIVE MODE",
+        "LOCK TABLE telegram_persistence_entries_archive"
+        " IN ACCESS EXCLUSIVE MODE",
+    ]
+    assert mig._writer_fence_statements("sqlite", tables) == []
+
+
+@pytest.mark.asyncio
+async def test_conversations_clear_is_the_declared_exception(pg):
+    # Startup clearing removes ONLY conversations; user state (the
+    # preserved namespaces) survives on the PostgreSQL backend.
+    factory, engine = pg
+    persistence = PostgresPersistence(session_factory=factory, engine=engine)
+    await persistence.update_user_data(42, {"state": "kept"})
+    await persistence.update_conversation("conv", (1, 2), "in-progress")
+    await persistence.clear_conversations()
+    assert await persistence.get_conversations("conv") == {}
+    assert await persistence.get_user_data() == {42: {"state": "kept"}}
+
+
+def test_ready_names_live_persistence_backend():
+    # /ready evidence: the coarse backend enum is checkable in the
+    # detail and the public summary; an unknown value discloses
+    # nothing (None), never a URL or credential.
+    from fastapi import HTTPException
+
+    from capitalguard.interfaces.api import main as main_module
+
+    previous = getattr(main_module.app.state, "ptb_persistence_backend",
+                       None)
+    try:
+        main_module.app.state.ptb_persistence_backend = "postgresql"
+        _ready, detail = main_module._readiness_detail()
+        assert detail["checks"]["ptb_persistence_backend"] == "postgresql"
+        try:
+            summary = main_module.readiness_check()
+        except HTTPException as raised:
+            summary = raised.detail
+        assert summary["ptb_persistence_backend"] == "postgresql"
+        main_module.app.state.ptb_persistence_backend = "redis://secret@host/0"
+        _ready, detail = main_module._readiness_detail()
+        assert detail["checks"]["ptb_persistence_backend"] is None
+    finally:
+        main_module.app.state.ptb_persistence_backend = previous
