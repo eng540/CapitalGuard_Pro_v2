@@ -22,7 +22,9 @@ async def _run(session, monkeypatch, tg_id, price):
     tid = t.id
     life = LifecycleService(None, notifier=None)
     life._notify_trade_event = AsyncMock()
-    life._commit_and_dispatch = AsyncMock()
+    # Outputs-C: the notice is staged inside the event transaction and
+    # flushed by the REAL _commit_and_dispatch; mocking that commit away
+    # would strand the staged notice and prove nothing about delivery.
     monkeypatch.setattr(ls_mod, "session_scope", _scope_for(session))
     err = None
     try:
@@ -58,4 +60,7 @@ async def test_none_or_nan_price_refused_before_session(bad):
 async def test_valid_target_unchanged(pg_session, monkeypatch):
     err, f, events, life = await _run(pg_session, monkeypatch, 78200, "110")
     assert err is None and f.status == UserTradeStatusEnum.CLOSED and str(f.close_price) == "110.00000000"
-    assert events == ["TP1_HIT"] and life._notify_trade_event.await_count == 2
+    # One event, one private notice: the final target IS the close, so
+    # outputs-C sends a single final-target notice, not target + close.
+    assert events == ["TP1_HIT"] and life._notify_trade_event.await_count == 1
+    assert "تحقق الهدف الأخير" in life._notify_trade_event.await_args.args[2]

@@ -71,14 +71,14 @@ def test_concurrent_sl_hit_events_apply_exactly_once(factory, monkeypatch):
     notified = []
     arrived = threading.Event()
 
-    async def fake_notify(session, trade, title, detail, mode="AUTO"):
+    async def fake_notify(session, trade, title, detail, mode="AUTO", **_kwargs):
         notified.append(title)
 
-    async def fake_commit(session, obj, rebuild_alerts=True):
-        session.commit()
-
+    # Outputs-C: the notice is staged inside the event transaction and
+    # flushed by the REAL _commit_and_dispatch after commit; a fake
+    # commit-only replacement would strand it. Keep the real dispatch so
+    # exactly-once covers the notice, not only the SL_HIT row.
     monkeypatch.setattr(svc, "_notify_trade_event", fake_notify)
-    monkeypatch.setattr(svc, "_commit_and_dispatch", fake_commit)
     # Widen the race window on the first caller so an unlocked second caller would read ACTIVATED too.
     orig_format = LifecycleService._trade_identity_context if hasattr(LifecycleService, "_trade_identity_context") else None
     import capitalguard.application.services.lifecycle_service as mod
