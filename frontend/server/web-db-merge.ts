@@ -96,6 +96,11 @@ CREATE INDEX IF NOT EXISTS "web_saved_comparisons_user_index" ON "web_saved_comp
 CREATE UNIQUE INDEX IF NOT EXISTS "web_notification_preferences_user_channel_unique" ON "web_notification_preferences" USING btree ("user_id","channel");
 CREATE INDEX IF NOT EXISTS "web_audit_events_user_created_index" ON "web_audit_events" USING btree ("user_id","created_at");
 CREATE INDEX IF NOT EXISTS "web_sessions_expiry_index" ON "web_sessions" USING btree ("expires_at");
+DO $$ BEGIN
+  ALTER TABLE "web_sessions" ADD CONSTRAINT "web_sessions_open_id_web_users_open_id_fk"
+    FOREIGN KEY ("open_id") REFERENCES "public"."web_users"("open_id")
+    ON DELETE cascade ON UPDATE no action;
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 CREATE TABLE IF NOT EXISTS "web_db_merge_state" (
   "id" integer PRIMARY KEY NOT NULL,
   "completed_at" timestamp with time zone DEFAULT now() NOT NULL,
@@ -160,73 +165,154 @@ export async function runWebDbMerge(env: NodeJS.ProcessEnv = process.env): Promi
   const source = new Pool({ connectionString: sourceUrl, max: 1 });
   try {
     await target.query(DDL);
-    const marker = await target.query("SELECT id FROM web_db_merge_state WHERE id = 1");
-    if ((marker.rowCount ?? 0) > 0) {
+    // Rollback mode: copy the merged database back into the old one before
+    // DATABASE_URL is switched back, so post-switch writes are not lost and
+    // deleted sessions are not resurrected.
+    if (env.WEB_DB_MERGE_ROLLBACK === "1") {
+      const counts = await syncWebTables(target, source);
+      await target.query("DELETE FROM web_db_merge_state WHERE id = 1");
+      console.log(`[Web DB Merge] rollback sync completed counts=${JSON.stringify(counts)}`);
+      return;
+    }
+    const marker = await target.query(
+      "SELECT source_counts FROM web_db_merge_state WHERE id = 1"
+    );
+    const alreadyCompleted =
+      (marker.rowCount ?? 0) > 0 && marker.rows[0].source_counts?.phase === "completed";
+    if (alreadyCompleted) {
       console.log("[Web DB Merge] already completed, skipping copy");
       return;
     }
+    // Final sync happens on the boot where DATABASE_URL already points at
+    // the merged database, before the server listens: delta upserts plus
+    // deletion of rows removed from the source, content-hash verified, and
+    // the completion marker written in the same target transaction.
+    const switched = (env.DATABASE_URL ?? "").includes(`/${WEB_DB_MERGE_TARGET_DB}`);
+    const counts = await syncWebTables(source, target);
+    await target.query(
+      `INSERT INTO web_db_merge_state (id, source_counts) VALUES (1, $1)
+       ON CONFLICT (id) DO UPDATE SET source_counts = EXCLUDED.source_counts,
+         completed_at = now()`,
+      [JSON.stringify({ ...counts, phase: switched ? "completed" : "prepared" })]
+    );
+    console.log(
+      `[Web DB Merge] ${switched ? "completed" : "prepared"} counts=${JSON.stringify(counts)}`
+    );
+  } finally {
+    await target.end();
+    await source.end();
+  }
+}
+
+type Queryable = Pick<Pool, "query">;
+
+/**
+ * Full content sync of the web_* tables from one database to the other:
+ * source read in one repeatable-read snapshot, target written in one
+ * transaction (upsert every row, delete rows absent from the source),
+ * then per-table content hashes compared before commit.
+ */
+async function syncWebTables(from: Pool, to: Pool): Promise<Record<string, number>> {
+  const src = await from.connect();
+  const dst = await to.connect();
+  try {
+    await src.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    await dst.query("BEGIN");
     const counts: Record<string, number> = {};
+    const snapshot: Record<string, { names: string[]; rows: Record<string, unknown>[] }> = {};
     for (const table of WEB_TABLES) {
-      const cols = await source.query(
+      const cols = await src.query(
         "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = $1 ORDER BY ordinal_position",
         [table]
       );
-      if (cols.rowCount === 0) {
-        counts[table] = 0;
-        continue;
-      }
       const names = cols.rows.map((r: { column_name: string }) => r.column_name);
-      const rows = await source.query(
-        `SELECT ${names.map(quoteIdent).join(", ")} FROM ${quoteIdent(table)}`
+      const rows =
+        names.length === 0
+          ? []
+          : (await src.query(`SELECT ${names.map(quoteIdent).join(", ")} FROM ${quoteIdent(table)}`))
+              .rows;
+      snapshot[table] = { names, rows };
+      counts[table] = rows.length;
+    }
+    // Deletes first in reverse order (sessions before users), then upserts
+    // in forward order (users before sessions) for the foreign key.
+    for (const table of [...WEB_TABLES].reverse()) {
+      const { names, rows } = snapshot[table];
+      if (names.length === 0) continue;
+      const keep = rows.map(r => r.id);
+      const cast = table === "web_sessions" ? "text[]" : "int[]";
+      await dst.query(
+        `DELETE FROM ${quoteIdent(table)} WHERE NOT ("id" = ANY($1::${cast}))`,
+        [keep]
       );
-      for (const row of rows.rows) {
+    }
+    for (const table of WEB_TABLES) {
+      const { names, rows } = snapshot[table];
+      if (names.length === 0) continue;
+      const updates = names
+        .filter(n => n !== "id")
+        .map(n => `${quoteIdent(n)} = EXCLUDED.${quoteIdent(n)}`)
+        .join(", ");
+      for (const row of rows) {
         const placeholders = names.map((_, i) => `$${i + 1}`).join(", ");
-        await target.query(
-          `INSERT INTO ${quoteIdent(table)} (${names.map(quoteIdent).join(", ")}) VALUES (${placeholders}) ON CONFLICT DO NOTHING`,
+        await dst.query(
+          `INSERT INTO ${quoteIdent(table)} (${names.map(quoteIdent).join(", ")})
+           VALUES (${placeholders})
+           ON CONFLICT (id) DO UPDATE SET ${updates}`,
           names.map(n => row[n])
         );
       }
-      const after = await target.query(`SELECT count(*)::int AS n FROM ${quoteIdent(table)}`);
-      counts[table] = after.rows[0].n;
-      if (counts[table] < rows.rowCount) {
-        throw new Error(
-          `web db merge count mismatch ${table}: source ${rows.rowCount} target ${counts[table]}`
-        );
-      }
-      if (names.includes("id")) {
-        await target.query(
+      if (names.includes("id") && table !== "web_sessions") {
+        await dst.query(
           `SELECT setval(pg_get_serial_sequence($1, 'id'), COALESCE((SELECT MAX(id) FROM ${quoteIdent(table)}), 1))`,
           [table]
-        ).catch(() => undefined);
+        );
+      }
+      const srcHash = await tableHash(src, table, names);
+      const dstHash = await tableHash(dst, table, names);
+      if (srcHash !== dstHash) {
+        throw new Error(`web db merge content mismatch ${table}`);
       }
     }
     // Carry drizzle migration history so db:migrate stays a no-op after switch.
-    const mig = await source.query(
+    const mig = await src.query(
       "SELECT 1 FROM information_schema.tables WHERE table_schema = 'drizzle' AND table_name = '__drizzle_migrations'"
     );
     if ((mig.rowCount ?? 0) > 0) {
-      await target.query("CREATE SCHEMA IF NOT EXISTS drizzle");
-      await target.query(
+      await dst.query("CREATE SCHEMA IF NOT EXISTS drizzle");
+      await dst.query(
         `CREATE TABLE IF NOT EXISTS drizzle.__drizzle_migrations (
            id serial PRIMARY KEY, hash text NOT NULL, created_at bigint)`
       );
-      const rows = await source.query("SELECT hash, created_at FROM drizzle.__drizzle_migrations");
+      const rows = await src.query("SELECT hash, created_at FROM drizzle.__drizzle_migrations");
       for (const row of rows.rows) {
-        await target.query(
+        await dst.query(
           "INSERT INTO drizzle.__drizzle_migrations (hash, created_at) SELECT $1, $2 WHERE NOT EXISTS (SELECT 1 FROM drizzle.__drizzle_migrations WHERE hash = $1)",
           [row.hash, row.created_at]
         );
       }
     }
-    await target.query(
-      "INSERT INTO web_db_merge_state (id, source_counts) VALUES (1, $1) ON CONFLICT (id) DO NOTHING",
-      [JSON.stringify(counts)]
-    );
-    console.log(`[Web DB Merge] completed counts=${JSON.stringify(counts)}`);
+    await dst.query("COMMIT");
+    await src.query("COMMIT");
+    return counts;
+  } catch (error) {
+    await dst.query("ROLLBACK").catch(() => undefined);
+    await src.query("ROLLBACK").catch(() => undefined);
+    throw error;
   } finally {
-    await target.end();
-    await source.end();
+    src.release();
+    dst.release();
   }
+}
+
+async function tableHash(db: Queryable, table: string, names: string[]): Promise<string> {
+  if (names.length === 0) return "empty";
+  const expr = names.map(n => `COALESCE(${quoteIdent(n)}::text, '<null>')`).join(" || '|' || ");
+  const r = await db.query(
+    `SELECT COALESCE(md5(string_agg(h, ',' ORDER BY h)), 'empty') AS h
+     FROM (SELECT md5(${expr}) AS h FROM ${quoteIdent(table)}) s`
+  );
+  return r.rows[0].h;
 }
 
 /** Never take the working Web down for the one-time merge. */
