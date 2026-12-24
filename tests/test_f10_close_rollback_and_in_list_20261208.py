@@ -17,7 +17,7 @@ from tests.test_financial_trading_reality_regression_matrix import _FakeRepo, _F
 def _rec():
     return SimpleNamespace(id=1, public_ref="REC-1", status=RecommendationStatusEnum.ACTIVE, analyst_id=1,
                            open_size_percent=Decimal("100"), entry=Decimal("100"), side="LONG", asset="BTCUSDT",
-                           stop_loss=Decimal("90"), targets=[], market="Futures", profit_stop_active=False)
+                           stop_loss=Decimal("90"), targets=[], events=[], native_order_kind=None, market="Futures", profit_stop_active=False, profit_stop_mode="NONE")
 
 
 def _svc(sync):

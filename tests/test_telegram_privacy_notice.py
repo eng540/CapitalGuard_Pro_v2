@@ -106,7 +106,7 @@ async def test_existing_verify_sends_notice_before_activation(monkeypatch, enabl
     request.message.reply_text.side_effect = lambda *a, **k: not account.is_active or pytest.fail('activated before notice')
     monkeypatch.setattr(commands, '_check_channel_membership', AsyncMock(return_value=True))
     monkeypatch.setattr(commands, '_dispatch_menu', AsyncMock())
-    await unwrap(commands.verify_subscription_callback)(request, NS(), db_session=NS(commit=Mock()))
+    await unwrap(commands.verify_subscription_callback)(request, NS(bot=NS()), db_session=NS(commit=Mock()))
     request.message.reply_text.assert_awaited_once()
     assert account.is_active
     repo.find_or_create.assert_not_called()

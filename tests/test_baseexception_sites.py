@@ -59,7 +59,7 @@ async def test_show_hub_cache_read_propagates_baseexception(monkeypatch, exc):
     import inspect
     fn = inspect.unwrap(mh.PortfolioController.show_hub)
     ctx = SimpleNamespace(user_data={}, bot=SimpleNamespace(username="b"))
-    monkeypatch.setattr(mh, "SessionContext", lambda c: SimpleNamespace(touch=lambda: None, get_input_state=lambda: None))
+    monkeypatch.setattr(mh, "SessionContext", lambda c: SimpleNamespace(touch=lambda: None, get_input_state=lambda: None, set_input_state=lambda s: None, clear_input_state=lambda: None))
     with pytest.raises(exc):
         await fn(_upd(), ctx, None, SimpleNamespace(id=1, telegram_user_id=1, username="u", user_type=None))
 
@@ -80,7 +80,7 @@ async def test_show_hub_cache_read_ordinary_error_falls_through_to_rebuild(monke
 
     monkeypatch.setattr(mh, "core_cache", Cache())
     monkeypatch.setattr(mh.PortfolioViews, "render_hub", staticmethod(render_hub))
-    monkeypatch.setattr(mh, "SessionContext", lambda c: SimpleNamespace(touch=lambda: None, get_input_state=lambda: None))
+    monkeypatch.setattr(mh, "SessionContext", lambda c: SimpleNamespace(touch=lambda: None, get_input_state=lambda: None, set_input_state=lambda s: None, clear_input_state=lambda: None))
     perf = SimpleNamespace(get_trader_performance_report=lambda s, i: {})
     trade = SimpleNamespace(get_open_positions_for_user=lambda s, t: [],
                             repo=SimpleNamespace(get_open_trades_for_trader=lambda s, i: []))
@@ -162,7 +162,7 @@ async def test_text_input_card_refresh_propagates_baseexception(monkeypatch, exc
         return None
 
     state = {"action": "edit_notes", "rec_id": 1, "chat_id": 1, "message_id": 2, "ts": __import__("time").time()}
-    sess = SimpleNamespace(get_input_state=lambda: state, clear_input_state=lambda: None)
+    sess = SimpleNamespace(get_input_state=lambda: state, clear_input_state=lambda: None, set_input_state=lambda s: None)
     monkeypatch.setattr(mh, "SessionContext", lambda c: sess)
     life = SimpleNamespace(update_entry_and_notes_async=ok,
                            repo=SimpleNamespace(get=lambda s, i: object(), _to_entity=lambda r: object()))
@@ -173,13 +173,23 @@ async def test_text_input_card_refresh_propagates_baseexception(monkeypatch, exc
 
     monkeypatch.setattr(mh, "build_trade_card_text", card)
     replies = []
+    markups = []
 
     async def reply_text(t, **k):
-        replies.append(t)
+        replies.append(t); markups.append(k.get("reply_markup"))
 
     upd = SimpleNamespace(message=SimpleNamespace(text="note", reply_text=reply_text))
     ctx = SimpleNamespace(user_data={}, bot=SimpleNamespace(username="b"))
     fn = inspect.unwrap(mh.PortfolioController.handle_text_input)
+    await fn(upd, ctx, None, SimpleNamespace(id=1, telegram_user_id=1))
+    assert "تأكيد تعديل" in replies[0]  # staged first
+    # confirm press: card refresh raises BaseException, must propagate
+    state.update(ctx.user_data["last_input_state"])
+    data = markups[0].inline_keyboard[0][0].callback_data
+    async def answer(t=None, **k): pass
+    async def edit(t, **k): replies.append(t)
+    q = SimpleNamespace(answer=answer, edit_message_text=edit, message=SimpleNamespace(chat_id=1, message_id=2))
     with pytest.raises(exc):
-        await fn(upd, ctx, None, SimpleNamespace(id=1, telegram_user_id=1))
-    assert replies == ["✅ تم"]
+        await mh.PortfolioController.handle_edit_confirm(
+            SimpleNamespace(callback_query=q), ctx, None,
+            SimpleNamespace(id=1, telegram_user_id=1), mh.TypedCallback.parse(data))

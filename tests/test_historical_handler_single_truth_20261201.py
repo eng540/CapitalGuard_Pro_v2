@@ -76,7 +76,7 @@ class Env:
         assert not hasattr(h, "HistoricalParserService")
 
     def run(self):
-        asyncio.run(RAW(self.update, self.context, SimpleNamespace(), SimpleNamespace(id=3)))
+        asyncio.run(RAW(self.update, self.context, SimpleNamespace(get=lambda *a, **k: None, rollback=lambda: None, commit=lambda: None), SimpleNamespace(id=3)))
 
 
 def test_clean_reading_stages_the_ai_values_and_the_record_is_stored(monkeypatch):

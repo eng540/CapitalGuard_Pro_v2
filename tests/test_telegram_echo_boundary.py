@@ -45,7 +45,7 @@ async def test_compare_analyst_bad_days_token_not_echoed():
     finally:
         c.UserRepository = orig
     assert msg.sent and all(SECRET not in t for t in msg.sent)
-    assert "days" in msg.sent[0]
+    assert "رقم أيام" in msg.sent[0]
 
 
 @pytest.mark.asyncio

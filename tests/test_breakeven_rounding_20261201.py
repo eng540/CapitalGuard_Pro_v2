@@ -87,4 +87,4 @@ def test_off_grid_entry_failure_path_is_fixed_message_and_mutates_nothing():
     assert rec.stop_loss == D("95") and rec.entry == D("0.000000015")
     sess.add.assert_not_called()
     sess.commit.assert_not_called()
-    assert _user_error_text(e.value) == "❌ القيمة غير صالحة لهذا الحقل؛ راجع القيمة الحالية والمثال ثم أعد المحاولة. لم يتغيّر شيء."
+    assert _user_error_text(e.value) == "❌ سعر الدخول لا يُطابَق بدقة الأسعار المدعومة. لم يتغيّر شيء."

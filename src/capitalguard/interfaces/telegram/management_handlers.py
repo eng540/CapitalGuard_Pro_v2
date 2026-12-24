@@ -220,6 +220,9 @@ _WRAPPED_VALIDATION_PREFIXES = (
 )
 _GENERIC_ERROR_TEXT = "❌ حدث خطأ غير متوقع؛ لم يُجزم بتطبيق التغيير. راجع القيمة الحالية قبل التكرار."
 _VALIDATION_AR = {
+    'Cannot move to BE: live price unavailable, try again.': 'السعر الحي غير متاح الآن؛ أعد المحاولة بعد قليل.',
+    'Cannot move to BE: price is already beyond the breakeven level.': 'السعر تجاوز مستوى التعادل بالفعل؛ لا يُنقل الوقف إليه.',
+    'Cannot move to BE: this entry cannot be matched at the supported price precision. No change was made.': 'سعر الدخول لا يُطابَق بدقة الأسعار المدعومة.',
     'Access Denied': 'هذا الإجراء لصاحب التوصية وحده؛ لم يتغيّر شيء.',
     'LONG stop_loss must be below entry': 'وقف LONG يجب أن يكون تحت سعر الدخول.',
     'SHORT stop_loss must be above entry': 'وقف SHORT يجب أن يكون فوق سعر الدخول.',
