@@ -313,8 +313,8 @@ def _card_within_budget(tiers: List[List[str]], channel_text: str) -> str:
             return text.replace(_CHANNEL_SLOT, f"{channel_text[:room].rstrip()}\u2026")
         # Reserve a 4-char channel prefix by dropping spaces whose
         # label/number boundary stays unambiguous.
-        text = text.replace(" ", "").replace("SL", "").replace("TP", "")
-        text = text.replace("USDTL", "L").replace("USDTS", "S")
+        text = (text.replace("دخول", "E").replace("خروج", "X")
+                .replace("قديم", "ق").replace("جزئي", "ج"))
         full = text.replace(_CHANNEL_SLOT, channel_text)
         room = CARD_BUTTON_LIMIT - (len(full) - len(channel_text)) - 1
         if room >= 1:
@@ -323,8 +323,8 @@ def _card_within_budget(tiers: List[List[str]], channel_text: str) -> str:
     text = text.replace(_CHANNEL_SLOT, channel_text)
     if len(text) <= CARD_BUTTON_LIMIT:
         return text
-    return (text.replace(" ", "").replace("SL", "").replace("TP", "")
-            .replace("USDTL", "L").replace("USDTS", "S"))
+    return (text.replace("دخول", "E").replace("خروج", "X")
+            .replace("قديم", "ق").replace("جزئي", "ج"))
 
 
 async def build_open_recs_keyboard(
