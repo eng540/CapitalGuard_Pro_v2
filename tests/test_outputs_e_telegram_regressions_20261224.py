@@ -904,8 +904,15 @@ async def test_pg_reloaded_channel_title_matrix():
     from decimal import Decimal
 
     url = os.environ.get("CG_TEST_PG_URL", "")
-    if not url.startswith("postgresql"):
-        pytest.skip("set CG_TEST_PG_URL to a local cg_test* PostgreSQL")
+    from sqlalchemy.engine import make_url
+    _parsed = make_url(url) if url else None
+    _host = str((_parsed.host or _parsed.query.get("host") or "")
+                if _parsed else "")
+    _local = _host == "" or _host.startswith("/") or _host in (
+        "127.0.0.1", "localhost", "::1")
+    if not (url.startswith("postgresql") and _local
+            and (_parsed.database or "").startswith("cg_test")):
+        pytest.skip("CG_TEST_PG_URL must be loopback/socket cg_test*")
     from sqlalchemy import create_engine, text
     from sqlalchemy.orm import sessionmaker
 
@@ -928,7 +935,23 @@ async def test_pg_reloaded_channel_title_matrix():
     if cluster != os.environ.get("CG_TEST_PG_CLUSTER_ID", ""):
         engine.dispose()
         pytest.skip("CG_TEST_PG_CLUSTER_ID does not match disposable cluster")
-    Base.metadata.create_all(engine)
+    # Migrated schema, never create_all: Alembic head on the
+    # guarded disposable database.
+    from pathlib import Path as _Path
+    from alembic import command as _alembic_command
+    from alembic.config import Config as _AlembicConfig
+    _root = _Path(__file__).resolve().parents[1]
+    _cfg = _AlembicConfig(str(_root / "alembic.ini"))
+    _cfg.set_main_option("script_location", str(_root / "alembic"))
+    _prev_db_url = os.environ.get("DATABASE_URL")
+    os.environ["DATABASE_URL"] = url.replace("psycopg2", "psycopg")
+    try:
+        _alembic_command.upgrade(_cfg, "head")
+    finally:
+        if _prev_db_url is None:
+            os.environ.pop("DATABASE_URL", None)
+        else:
+            os.environ["DATABASE_URL"] = _prev_db_url
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     with engine.begin() as conn:
         conn.execute(text("TRUNCATE users, channel_catalog CASCADE"))
@@ -937,10 +960,12 @@ async def test_pg_reloaded_channel_title_matrix():
                    is_active=True)
     trader = User(telegram_user_id=940002, user_type=UserType.TRADER,
                   is_active=True)
-    session.add_all([analyst, trader]); session.flush()
+    trader2 = User(telegram_user_id=940003, user_type=UserType.TRADER,
+                   is_active=True)
+    session.add_all([analyst, trader, trader2]); session.flush()
     cat = {}
     for key, tg, title in (("a", -100940001, "قناة أ"),
-                           ("b", -100940002, "قناة ب"),
+                           ("b", -100940002, None),
                            ("c", -100940003, "قناة ج"),
                            ("d", -100940004, None),
                            ("f", -100940006, "قناة و نفسها")):
@@ -957,7 +982,7 @@ async def test_pg_reloaded_channel_title_matrix():
     watched = {
         "b": WatchedChannel(user_id=trader.id,
                             telegram_channel_id=-100940002,
-                            channel_title=None),
+                            channel_title="قناة ب"),
         "e": WatchedChannel(user_id=trader.id,
                             telegram_channel_id=-100940005,
                             channel_title=None),
@@ -966,7 +991,15 @@ async def test_pg_reloaded_channel_title_matrix():
                             channel_catalog_id=cat["d"].id,
                             channel_title=None),
     }
-    session.add_all([ch_a, ch_d, ch_f, *watched.values()]); session.flush()
+    watched_b_unnamed = WatchedChannel(
+        user_id=trader2.id, telegram_channel_id=-100940002,
+        channel_title=None)
+    # Conflicting identity: Telegram id of A, catalog link of C.
+    watched_conflict = WatchedChannel(
+        user_id=trader2.id, telegram_channel_id=-100940001,
+        channel_catalog_id=cat["c"].id, channel_title=None)
+    session.add_all([ch_a, ch_d, ch_f, *watched.values(),
+                     watched_b_unnamed, watched_conflict]); session.flush()
 
     def rec(channel, status, asset):
         row = Recommendation(
@@ -989,7 +1022,8 @@ async def test_pg_reloaded_channel_title_matrix():
     def trade(source, watch, status, asset):
         row = UserTrade(
             user_id=trader.id, source_recommendation_id=source.id,
-            watched_channel_id=watched[watch].id, asset=asset,
+            watched_channel_id=(watch.id if hasattr(watch, "id")
+                                else watched[watch].id), asset=asset,
             side="LONG", entry=Decimal("47000"),
             stop_loss=Decimal("46500"),
             targets=[{"price": "47800", "close_percent": "50"}],
@@ -1022,6 +1056,13 @@ async def test_pg_reloaded_channel_title_matrix():
             cases.append((asset, title,
                           "activated" if tstatus == UserTradeStatus.ACTIVATED
                           else "history"))
+    for watch_row, asset, title in (
+            (watched_b_unnamed, "BUNNAMEDUSDT", None),
+            (watched_conflict, "CONFLICTUSDT", None)):
+        seq += 1
+        source = rec(ch_a, RecommendationStatus.CLOSED, asset)
+        refs(source, "abc", seq)
+        trade(source, watch_row, UserTradeStatus.CLOSED, asset)
     for asset, status in (("FACTUSDT", RecommendationStatus.ACTIVE),
                           ("FHISUSDT", RecommendationStatus.CLOSED)):
         seq += 1
@@ -1048,6 +1089,16 @@ async def test_pg_reloaded_channel_title_matrix():
             assert "قناة أ" not in card and "قناة ج" not in card, asset
         else:
             assert title in card, asset
+    trader2_history = service.get_history_for_user(session, "940003")
+    trader2_titles = {i.asset.value: i.channel_title
+                      for i in trader2_history}
+    assert trader2_titles["BUNNAMEDUSDT"] is None
+    assert trader2_titles["CONFLICTUSDT"] is None
+    for item in trader2_history:
+        card = _card(await build_open_recs_keyboard(
+            [item], 1, _Prices(), "history"))
+        assert "قناة غير مسماة" in card
+        assert "قناة أ" not in card and "قناة ج" not in card
     analyst_active = service.get_open_positions_for_user(session, "940001")
     analyst_history = service.get_analyst_history_for_user(session, "940001")
     analyst_titles = {i.asset.value: i.channel_title
