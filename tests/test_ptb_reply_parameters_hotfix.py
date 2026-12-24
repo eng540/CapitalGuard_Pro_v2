@@ -89,4 +89,4 @@ def test_static_arabic_help_uses_no_database_and_quotes_its_command():
         asyncio.run(help_cmd(SimpleNamespace(message=_message()), SimpleNamespace()))
     assert len(sent) == 1
     assert sent[0]['reply_parameters'].message_id == 11
-    assert '60000' in sent[0]['text'] and 'إرسال توصية' in sent[0]['text']
+    assert 'أعد توجيه توصية' in sent[0]['text'] and '/commands' in sent[0]['text']

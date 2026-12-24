@@ -454,8 +454,8 @@ async def test_paper_review_has_save_without_channel_picker():
     paper = [b for row in review_final_keyboard('p' * 20, paper_only=True).inline_keyboard for b in row]
     ordinary = [b for row in review_final_keyboard('p' * 20).inline_keyboard for b in row]
     assert 'حفظ الحالة الورقية' in paper[0].text
-    assert all('اختيار القنوات' not in b.text for b in paper)
-    assert any('اختيار القنوات' in b.text for b in ordinary)
+    assert all('choose_channels' not in (b.callback_data or '') for b in paper)
+    assert any('اختيار القنوات' in b.text and 'choose_channels' in (b.callback_data or '') for b in ordinary)
     assert paper[0].callback_data == ordinary[0].callback_data
 
 
