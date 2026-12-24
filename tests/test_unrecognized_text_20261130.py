@@ -151,7 +151,7 @@ def test_typed_trade_text_goes_to_the_same_reader_as_forwards_and_gets_no_hint(m
     app, bot = _build()
     for t in ("BTCUSDT LONG 60000 59500 60500 61000", "#BTC LONG entry 60k-60.5k stop 59k targets 61k 62k", "ETH short 3000 stop 3100 tp 2900 2800"):
         _run(app, _update(app, t))
-    assert len(calls) == 3 or all("مسار المحلل" in o for o in bot._out)  # D: trader typed creation refused in Arabic
+    assert len(calls) == 3 and len(bot._out) == 3 and all("مسار المحلل" in o for o in bot._out)
 
 
 def test_typed_chat_without_numbers_still_gets_the_hint_and_never_the_reader(monkeypatch):

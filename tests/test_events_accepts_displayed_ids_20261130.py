@@ -178,3 +178,18 @@ async def test_paper_horizon_line_is_private_and_owner_only(registry, monkeypatc
     assert rec.native_acceptance_revision not in own
     assert 'أفق قبول Spot الورقي' not in await _run(c, monkeypatch, s, owner, rec.public_ref, chat_type='group')
     assert 'أفق قبول Spot الورقي' not in await _run(c, monkeypatch, s, other, rec.public_ref)
+
+
+async def test_hash_literal_and_ambiguity_guidance(registry, monkeypatch):
+    from capitalguard.interfaces.telegram import commands as c
+    s = registry()
+    rec, user = _analyst(s, 8120)
+    assert rec.id != 7  # rendered channel sequence differs from row id
+    out = await _run(c, monkeypatch, s, user, "#7")
+    assert "سجل أحداث التوصية" in out
+    # second channel, same sequence, same analyst -> explicit ambiguity guidance
+    rec2, _ = _analyst(s, 8121)
+    rec2.analyst_id = user.id
+    s.commit()
+    out = await _run(c, monkeypatch, s, user, "#7")
+    assert "أكثر من قناة" in out and "سجل أحداث التوصية" not in out
