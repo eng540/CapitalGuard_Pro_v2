@@ -1766,11 +1766,16 @@ def _weights(raw, *, max_rows, allow_unstated=False):
     for part in parts:
         price_text, sep, share_text = part.partition("@")
         price = parse_number(price_text)
-        if allow_unstated and sep and share_text.strip() == "-":
+        # Only the deliberate "@-" marker means unstated. A stated but
+        # malformed share ("@0,47", "@abc", "@") is refused here, before
+        # any draft mutation; it must never fall through to the null that
+        # "@-" carries.
+        unstated = bool(allow_unstated and sep and share_text.strip() == "-")
+        if unstated:
             share = None
         else:
             share = parse_number(share_text.removesuffix("%").removesuffix("٪")) if sep else (Decimal(100) if len(parts) == 1 else None)
-        if price is None or price <= 0 or (share is None and not (allow_unstated and sep)) \
+        if price is None or price <= 0 or (share is None and not unstated) \
                 or (share is not None and not 0 <= share <= 100):
             raise ValueError("صيغة المستوى: السعر@النسبة. مثل 100@60 95@40"
                              + ("، أو 95@- لحصة غير مذكورة." if allow_unstated else "."))

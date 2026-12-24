@@ -594,40 +594,129 @@ def _upgrade_notice_text(row):
     )
 
 
-async def _deliver_upgrade_notice(bot, request_id) -> bool:
-    """One durable owner-notice attempt. The row records the attempt and,
-    on failure, the next retry time; ``owner_notified_at`` is set only by a
-    send that actually succeeded, so redelivery never duplicates a notice
-    the owner already received and never loses one he did not."""
+UPGRADE_NOTICE_CLAIM_LEASE_SECONDS = 120
+
+
+async def _deliver_upgrade_notice(bot, request_id, *, due_only=False) -> bool:
+    """One durable owner-notice attempt under an atomic row claim.
+
+    Every entry point (due sweep, owner entry, requester resubmission)
+    funnels here.  The claim is a single conditional UPDATE committed
+    *before* the Telegram await: it wins only while the request is pending,
+    unnotified and unclaimed (or its claim lease has expired), and — for
+    the due sweep (``due_only``) — only while the retry time is still due
+    at claim time, so an id selected before a backoff was recorded is
+    never sent early.  A manual resubmission may bypass the backoff (the
+    requester's explicit retry) but never an in-flight claim.  Exactly one
+    sender therefore holds the request across the await; the others return
+    without sending.
+
+    Outcomes are recorded against the claim token, so a sender whose lease
+    expired mid-send cannot clobber a newer claim:
+    - proven success: ``owner_notified_at`` set, claim and retry cleared;
+    - proven rejection (BadRequest/Forbidden/RetryAfter) and any other
+      failure: claim released, backoff recorded (RetryAfter's own delay
+      honoured), so an explicit resubmission can retry at once;
+    - unconfirmed outcome (TimedOut/NetworkError — the same classification
+      the existing notifier uses — or cancellation): Telegram may already
+      hold the message, so the claim is *kept* until its lease expires and
+      the retry is due then — recoverable, bounded at-least-once, never an
+      immediate second send racing the first.
+    """
+    import uuid
     from datetime import datetime, timedelta, timezone
+    from sqlalchemy import func, or_
     from capitalguard.infrastructure.db.models import AnalystUpgradeRequest
     from capitalguard.infrastructure.db.uow import session_scope
     admin_id = _upgrade_admin_chat_id()
     if admin_id is None:
         return False
+    now = datetime.now(timezone.utc)
+    token = uuid.uuid4().hex
+    lease_until = now + timedelta(seconds=UPGRADE_NOTICE_CLAIM_LEASE_SECONDS)
     with session_scope() as session:
+        claim = (session.query(AnalystUpgradeRequest)
+                 .filter(AnalystUpgradeRequest.id == request_id,
+                         AnalystUpgradeRequest.status == "pending",
+                         AnalystUpgradeRequest.owner_notified_at.is_(None),
+                         or_(AnalystUpgradeRequest.owner_notice_claim_expires_at.is_(None),
+                             AnalystUpgradeRequest.owner_notice_claim_expires_at <= now)))
+        if due_only:
+            claim = claim.filter(
+                or_(AnalystUpgradeRequest.owner_notice_next_at.is_(None),
+                    AnalystUpgradeRequest.owner_notice_next_at <= now))
+        won = claim.update(
+            {AnalystUpgradeRequest.owner_notice_claim_token: token,
+             AnalystUpgradeRequest.owner_notice_claim_expires_at: lease_until,
+             AnalystUpgradeRequest.owner_notice_attempts:
+                 func.coalesce(AnalystUpgradeRequest.owner_notice_attempts, 0) + 1},
+            synchronize_session=False)
+        if not won:
+            row = session.get(AnalystUpgradeRequest, request_id)
+            # Already delivered by the sender who held the claim: proven.
+            # Anything else (in-flight claim, not due, decided, gone) is
+            # not this sender's to send.
+            return bool(row is not None and row.status == "pending"
+                        and row.owner_notified_at is not None)
+        session.expire_all()
         row = session.get(AnalystUpgradeRequest, request_id)
-        if row is None or row.status != "pending":
-            return False
-        if row.owner_notified_at is not None:
-            return True
-        row.owner_notice_attempts = (row.owner_notice_attempts or 0) + 1
+        attempts = row.owner_notice_attempts or 1
         text, kb = _upgrade_notice_text(row), _upgrade_decision_keyboard(row.id)
+    # Claim committed above (session_scope exit) before any await.
     try:
         await bot.send_message(chat_id=admin_id, text=text, parse_mode="HTML", reply_markup=kb)
     except Exception as exc:
-        log.warning("upgrade request notice not delivered: error_type=%s", type(exc).__name__)
+        from telegram.error import (BadRequest, Forbidden, NetworkError,
+                                    RetryAfter, TimedOut)
+        # BadRequest subclasses NetworkError in PTB but is a proven
+        # rejection; only a bare timeout/network failure is unconfirmed.
+        unconfirmed = (isinstance(exc, (TimedOut, NetworkError))
+                       and not isinstance(exc, (BadRequest, Forbidden, RetryAfter)))
+        log.warning("upgrade request notice %s: error_type=%s",
+                    "outcome unconfirmed, claim held to lease expiry"
+                    if unconfirmed else "not delivered",
+                    type(exc).__name__)
+        failed_at = datetime.now(timezone.utc)
         with session_scope() as session:
-            row = session.get(AnalystUpgradeRequest, request_id)
-            if row is not None and row.status == "pending" and row.owner_notified_at is None:
-                delay = min(60 * (2 ** min(row.owner_notice_attempts or 1, 6)), 3600)
-                row.owner_notice_next_at = datetime.now(timezone.utc) + timedelta(seconds=delay)
+            own = (session.query(AnalystUpgradeRequest)
+                   .filter(AnalystUpgradeRequest.id == request_id,
+                           AnalystUpgradeRequest.status == "pending",
+                           AnalystUpgradeRequest.owner_notified_at.is_(None),
+                           AnalystUpgradeRequest.owner_notice_claim_token == token))
+            if not unconfirmed:
+                delay = min(60 * (2 ** min(attempts, 6)), 3600)
+                if isinstance(exc, RetryAfter):
+                    retry_after = exc.retry_after
+                    seconds = (retry_after.total_seconds()
+                               if hasattr(retry_after, "total_seconds") else retry_after)
+                    delay = max(delay, int(seconds or 0))
+                own.update({AnalystUpgradeRequest.owner_notice_claim_token: None,
+                            AnalystUpgradeRequest.owner_notice_claim_expires_at: None,
+                            AnalystUpgradeRequest.owner_notice_next_at:
+                                failed_at + timedelta(seconds=delay)},
+                           synchronize_session=False)
+            else:
+                # Keep token+lease: no sender may retry until expiry, and
+                # the due sweep then recovers it (next_at = lease expiry).
+                own.update({AnalystUpgradeRequest.owner_notice_next_at: lease_until},
+                           synchronize_session=False)
         return False
     with session_scope() as session:
-        row = session.get(AnalystUpgradeRequest, request_id)
-        if row is not None and row.status == "pending":
-            row.owner_notified_at = datetime.now(timezone.utc)
-            row.owner_notice_next_at = None
+        marked = (session.query(AnalystUpgradeRequest)
+                  .filter(AnalystUpgradeRequest.id == request_id,
+                          AnalystUpgradeRequest.status == "pending",
+                          AnalystUpgradeRequest.owner_notified_at.is_(None),
+                          AnalystUpgradeRequest.owner_notice_claim_token == token)
+                  .update({AnalystUpgradeRequest.owner_notified_at:
+                               datetime.now(timezone.utc),
+                           AnalystUpgradeRequest.owner_notice_next_at: None,
+                           AnalystUpgradeRequest.owner_notice_claim_token: None,
+                           AnalystUpgradeRequest.owner_notice_claim_expires_at: None},
+                          synchronize_session=False))
+        if not marked:
+            # The send itself is proven; only the bookkeeping was
+            # superseded (lease expiry / decision during the await).
+            log.warning("upgrade request notice sent but claim superseded before marking")
     return True
 
 
@@ -635,24 +724,30 @@ async def deliver_pending_upgrade_notices(bot, *, limit=20) -> int:
     """Redelivery sweep: every pending request whose owner notice never
     landed (and whose retry time is due) is sent again. Runs unattended on
     the job queue (register_commands) and opportunistically on owner entry
-    points; a delivered notice is never resent."""
+    points; a delivered notice is never resent.  Selection is only a
+    candidate list: ``_deliver_upgrade_notice(due_only=True)`` rechecks
+    due-ness and claims atomically, so a row whose backoff or claim was
+    recorded after selection is not sent early or twice."""
     from datetime import datetime, timezone
     from capitalguard.infrastructure.db.models import AnalystUpgradeRequest
     from capitalguard.infrastructure.db.uow import session_scope
     now = datetime.now(timezone.utc)
     with session_scope() as session:
-        # Due-ness is filtered in SQL *before* the limit: a page of not-yet-due
-        # rows must never starve a due notice sitting behind them.
+        # Due-ness (and no live claim) is filtered in SQL *before* the
+        # limit: a page of not-yet-due or in-flight rows must never starve
+        # a due notice sitting behind them.
         from sqlalchemy import or_
         ids = [row.id for row in session.query(AnalystUpgradeRequest)
                .filter(AnalystUpgradeRequest.status == "pending",
                        AnalystUpgradeRequest.owner_notified_at.is_(None),
                        or_(AnalystUpgradeRequest.owner_notice_next_at.is_(None),
-                           AnalystUpgradeRequest.owner_notice_next_at <= now))
+                           AnalystUpgradeRequest.owner_notice_next_at <= now),
+                       or_(AnalystUpgradeRequest.owner_notice_claim_expires_at.is_(None),
+                           AnalystUpgradeRequest.owner_notice_claim_expires_at <= now))
                .order_by(AnalystUpgradeRequest.id.asc()).limit(limit).all()]
     delivered = 0
     for request_id in ids:
-        if await _deliver_upgrade_notice(bot, request_id):
+        if await _deliver_upgrade_notice(bot, request_id, due_only=True):
             delivered += 1
     return delivered
 

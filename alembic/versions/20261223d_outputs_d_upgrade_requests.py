@@ -19,6 +19,8 @@ def upgrade():
         sa.Column('owner_notified_at', sa.DateTime(timezone=True), nullable=True),
         sa.Column('owner_notice_attempts', sa.Integer(), nullable=False, server_default='0'),
         sa.Column('owner_notice_next_at', sa.DateTime(timezone=True), nullable=True),
+        sa.Column('owner_notice_claim_token', sa.String(36), nullable=True),
+        sa.Column('owner_notice_claim_expires_at', sa.DateTime(timezone=True), nullable=True),
         sa.Column('decision_reason', sa.Text(), nullable=True),
         sa.Column('decided_by_telegram_id', sa.BigInteger(), nullable=True),
         sa.Column('created_at', sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),

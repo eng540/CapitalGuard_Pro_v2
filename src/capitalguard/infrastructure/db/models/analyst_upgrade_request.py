@@ -7,7 +7,12 @@ The owner notice is durable too: ``owner_notified_at`` stays null until a
 send to the owner actually succeeds, with attempts/next-retry recorded, so
 a failed first send is redelivered by the unattended job-queue sweep when
 due (owner list and resubmission retry only sweep sooner) instead of
-stranding the request where nobody can decide it.
+stranding the request where nobody can decide it.  Sending itself is
+claimed atomically on the row (``owner_notice_claim_token`` +
+``owner_notice_claim_expires_at``): exactly one sender — sweep, owner entry
+or requester resubmission — holds the claim across the Telegram await, and
+an expired claim (crash, cancellation, unconfirmed outcome) is recoverable
+by the next due sender instead of stranding or duplicating silently.
 """
 from sqlalchemy import (BigInteger, CheckConstraint, Column, DateTime, Index,
                         Integer, String, Text, func, text)
@@ -30,6 +35,11 @@ class AnalystUpgradeRequest(Base):
     owner_notice_attempts = Column(Integer, nullable=False, default=0,
                                    server_default="0")
     owner_notice_next_at = Column(DateTime(timezone=True), nullable=True)
+    # Atomic send claim (lease): set only by the conditional UPDATE that
+    # wins the row; cleared on a proven outcome, left to expire on an
+    # unconfirmed one so no second sender can race the first.
+    owner_notice_claim_token = Column(String(36), nullable=True)
+    owner_notice_claim_expires_at = Column(DateTime(timezone=True), nullable=True)
     decision_reason = Column(Text, nullable=True)
     decided_by_telegram_id = Column(BigInteger, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
