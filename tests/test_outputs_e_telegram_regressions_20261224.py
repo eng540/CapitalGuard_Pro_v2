@@ -579,3 +579,111 @@ async def test_widest_pre_entry_cancellation_fields_preserved():
     assert "TP:103456789012.12345678" in card
     assert "دخول:101234567890.12345678" in card
     assert "خروج:غير متاح" in card and "قناة غير مسماة" in card
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("word", ["A" * 160, "ق" * 160])
+async def test_overlong_word_continuation_distinct_from_word_break(word):
+    # Reviewer reproduction: one 160-char word vs the same first
+    # 140 chars, a space, then the rest.  The rendered cards must
+    # differ, and «القناة:» must never be a standalone button.
+    whole = await build_open_recs_keyboard(
+        [_item(channel_title=word)], 1, _Prices(), "activated")
+    broken = await build_open_recs_keyboard(
+        [_item(channel_title=word[:140] + " " + word[140:])],
+        1, _Prices(), "activated")
+    whole_texts = [b.text for row in whole.inline_keyboard for b in row
+                   if b.callback_data and b.callback_data.startswith("pos:")]
+    broken_texts = [b.text for row in broken.inline_keyboard for b in row
+                    if b.callback_data and b.callback_data.startswith("pos:")]
+    assert whole_texts != broken_texts
+    assert all(len(t) <= 140 for t in whole_texts + broken_texts)
+    assert "القناة:" not in whole_texts + broken_texts
+    assert any("…" in t for t in whole_texts)
+
+
+@pytest.mark.asyncio
+async def test_real_portfolio_path_carries_title_and_whole_decimal(db_session):
+    """Management list path: ORM -> TradeService -> keyboard.
+
+    Analyst and personal rows, named and unnamed channels, exact
+    Numeric(20,8) entry/exit: the authorized title and every digit
+    survive conversion; no injected title or string price.
+    """
+    from decimal import Decimal
+
+    from capitalguard.application.services.trade_service import TradeService
+    from capitalguard.domain.entities import (
+        RecommendationStatus, UserTradeStatus, UserType)
+    from capitalguard.infrastructure.db.models import (
+        Channel, Recommendation, User, UserTrade, WatchedChannel)
+    from capitalguard.infrastructure.db.models.channel_catalog import ChannelCatalog
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
+
+    analyst = User(telegram_user_id=910001, user_type=UserType.ANALYST,
+                   is_active=True)
+    trader = User(telegram_user_id=910002, user_type=UserType.TRADER,
+                  is_active=True)
+    db_session.add_all([analyst, trader]); db_session.flush()
+    catalog = ChannelCatalog(telegram_channel_id=-100910001,
+                             title="قناة المحلل الحقيقية")
+    db_session.add(catalog); db_session.flush()
+    channel = Channel(analyst_id=analyst.id, telegram_channel_id=-100910001,
+                      title="قناة المحلل الحقيقية",
+                      channel_catalog_id=catalog.id)
+    watched = WatchedChannel(user_id=trader.id,
+                             telegram_channel_id=-100910002,
+                             channel_title="قناة المتداول الحقيقية")
+    unnamed = WatchedChannel(user_id=trader.id,
+                             telegram_channel_id=-100910003,
+                             channel_title=None)
+    db_session.add_all([channel, watched, unnamed]); db_session.flush()
+    entry = Decimal("123456789012.12345678")
+    exit_price = Decimal("123456789111.12345678")
+    rec = Recommendation(
+        analyst_id=analyst.id, channel_id=channel.id, asset="BTCUSDT",
+        side="LONG", entry=entry, stop_loss=Decimal("123456789000.12345678"),
+        targets=[{"price": "123456789222.12345678", "close_percent": "50"}],
+        status=RecommendationStatus.CLOSED, exit_price=exit_price)
+    trades = [
+        UserTrade(user_id=trader.id, watched_channel_id=watched.id,
+                  asset="ETHUSDT", side="LONG", entry=entry,
+                  stop_loss=Decimal("123456789000.12345678"),
+                  targets=[{"price": "123456789222.12345678",
+                            "close_percent": "50"}],
+                  status=UserTradeStatus.CLOSED, close_price=exit_price,
+                  pnl_percentage=Decimal("1.7000"), pnl_basis="WEIGHTED_EXITS"),
+        UserTrade(user_id=trader.id, watched_channel_id=unnamed.id,
+                  asset="SOLUSDT", side="LONG", entry=entry,
+                  stop_loss=Decimal("123456789000.12345678"),
+                  targets=[{"price": "123456789222.12345678",
+                            "close_percent": "50"}],
+                  status=UserTradeStatus.CLOSED, close_price=exit_price,
+                  pnl_percentage=Decimal("1.7000"), pnl_basis="WEIGHTED_EXITS"),
+    ]
+    db_session.add_all([rec, *trades]); db_session.flush()
+    service = TradeService(repo=RecommendationRepository(),
+                           notifier=None, market_data_service=None,
+                           price_service=None, creation_service=None,
+                           lifecycle_service=None)
+    analyst_items = service.get_analyst_history_for_user(
+        db_session, str(analyst.telegram_user_id))
+    trader_items = service.get_history_for_user(
+        db_session, str(trader.telegram_user_id))
+    assert [i.channel_title for i in analyst_items] == ["قناة المحلل الحقيقية"]
+    assert {i.channel_title for i in trader_items} == {
+        "قناة المتداول الحقيقية", None}
+    for item in analyst_items + trader_items:
+        assert item.exit_price == exit_price
+        card = _card(await build_open_recs_keyboard(
+            [item], 1, _Prices(), "history"))
+        assert "123456789012.12345678" in card
+        assert "123456789111.12345678" in card
+        assert "دخول:غير متاح" not in card and "خروج:غير متاح" not in card
+    analyst_card = _card(await build_open_recs_keyboard(
+        analyst_items, 1, _Prices(), "history"))
+    assert "قناة المحلل الحقيقية" in analyst_card
+    trader_cards = [_card(await build_open_recs_keyboard(
+        [i], 1, _Prices(), "history")) for i in trader_items]
+    assert any("قناة المتداول الحقيقية" in c for c in trader_cards)
+    assert any("قناة غير مسماة" in c for c in trader_cards)

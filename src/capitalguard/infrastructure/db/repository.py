@@ -363,7 +363,7 @@ class RecommendationRepository:
                 leverage_x=getattr(row, "leverage_x", None),
                 created_at=row.created_at,
                 updated_at=row.updated_at,
-                exit_price=float(row.exit_price) if row.exit_price is not None else None,
+                exit_price=RecommendationRepository._to_decimal(row.exit_price) if row.exit_price is not None else None,
                 activated_at=row.activated_at,
                 closed_at=row.closed_at,
                 open_size_percent=float(row.open_size_percent),
@@ -396,6 +396,14 @@ class RecommendationRepository:
                 for ref in (getattr(row, 'channel_refs', None) or [])
                 if getattr(ref, 'channel_catalog', None) and ref.channel_catalog.channel_code
             ])
+            _channel = getattr(row, 'channel', None)
+            _catalog = getattr(_channel, 'catalog', None)
+            _titles = [getattr(_channel, 'title', None), getattr(_catalog, 'title', None)]
+            _titles += [getattr(getattr(ref, 'channel_catalog', None), 'title', None)
+                        for ref in (getattr(row, 'channel_refs', None) or [])]
+            setattr(entity, 'channel_title', next(
+                (str(t).strip() for t in _titles if t is not None and str(t).strip()), None))
+            setattr(entity, 'channel_code', getattr(_catalog, 'channel_code', None))
             setattr(entity, 'valid_until', getattr(row, 'valid_until', None))
             setattr(entity, 'source_type', 'ANALYST_RECOMMENDATION')
             setattr(entity, 'is_user_trade', False)
@@ -451,7 +459,7 @@ class RecommendationRepository:
                 order_type=OrderTypeEntity.MARKET,
                 created_at=trade.created_at,
                 closed_at=trade.closed_at,
-                exit_price=float(trade.close_price) if trade.close_price is not None else None,
+                exit_price=RecommendationRepository._to_decimal(trade.close_price) if trade.close_price is not None else None,
                 exit_strategy=ExitStrategyEntity.MANUAL_CLOSE_ONLY,
                 analyst_id=trade.user_id,
                 leverage_x=getattr(trade, "leverage_x", None),
@@ -487,6 +495,14 @@ class RecommendationRepository:
             source_channel = getattr(source_recommendation, 'channel', None)
             source_catalog = getattr(source_channel, 'catalog', None)
             setattr(trade_entity, 'channel_code', getattr(watched_catalog, 'channel_code', None) or getattr(source_catalog, 'channel_code', None))
+            _source_catalogs = [getattr(getattr(ref, 'channel_catalog', None), 'title', None)
+                                for ref in (getattr(source_recommendation, 'channel_refs', None) or [])]
+            _titles = [getattr(watched_channel, 'channel_title', None),
+                       getattr(watched_catalog, 'title', None),
+                       getattr(source_channel, 'title', None),
+                       getattr(source_catalog, 'title', None), *_source_catalogs]
+            setattr(trade_entity, 'channel_title', next(
+                (str(t).strip() for t in _titles if t is not None and str(t).strip()), None))
             setattr(trade_entity, 'source_public_ref', getattr(source_recommendation, 'public_ref', None))
             setattr(trade_entity, 'source_analyst_code', getattr(getattr(source_recommendation, 'analyst', None), 'analyst_code', None))
             stored_source_type = getattr(trade, 'source_type', None)
@@ -634,7 +650,8 @@ class RecommendationRepository:
         return session.query(PublishedMessage).filter(PublishedMessage.recommendation_id == rec_id).all()
 
     def get_open_recs_for_analyst(self, session: Session, analyst_user_id: int, *, scalar_web_only: bool = False) -> List[Recommendation]:
-        query = session.query(Recommendation).filter(
+        query = session.query(Recommendation).options(
+            joinedload(Recommendation.channel), selectinload(Recommendation.channel_refs)).filter(
             Recommendation.analyst_id == analyst_user_id,
             Recommendation.is_shadow.is_(False),
             Recommendation.status.in_([RecommendationStatusEnum.PENDING, RecommendationStatusEnum.ACTIVE]),
@@ -645,7 +662,8 @@ class RecommendationRepository:
         return query.order_by(Recommendation.created_at.desc()).all()
 
     def get_open_trades_for_trader(self, session: Session, trader_user_id: int, *, scalar_web_only: bool = False) -> List[UserTrade]:
-        query = session.query(UserTrade).options(selectinload(UserTrade.watched_channel)).filter(
+        query = session.query(UserTrade).options(
+            selectinload(UserTrade.watched_channel), joinedload(UserTrade.source_recommendation)).filter(
             UserTrade.user_id == trader_user_id, UserTrade.is_personal,
             UserTrade.status.in_([UserTradeStatusEnum.WATCHLIST, UserTradeStatusEnum.PENDING_ACTIVATION, UserTradeStatusEnum.ACTIVATED]),
         )

@@ -34,6 +34,8 @@ def price_return_pct(entry: Any, exit_price: Any, side: Any, *, strict: bool = F
     monetary PnL, leverage-adjusted return, or portfolio return.
     """
     try:
+        entry = getattr(entry, "value", entry)
+        exit_price = getattr(exit_price, "value", exit_price)
         entry_dec = entry if isinstance(entry, Decimal) else Decimal(str(entry))
         exit_dec = exit_price if isinstance(exit_price, Decimal) else Decimal(str(exit_price))
         side_value = getattr(side, "value", side)

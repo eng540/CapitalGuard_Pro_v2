@@ -36,6 +36,10 @@ MAX_CALLBACK_DATA_LENGTH = 64
 
 # --- Internal Helpers ---
 def _to_decimal(value: Any, default: Decimal = Decimal('0')) -> Decimal:
+    while hasattr(value, 'value') and not isinstance(value, (str, bytes)):
+        value = value.value
+    if isinstance(value, bool):
+        return default
     if isinstance(value, Decimal): 
         return value if value.is_finite() else default
     if value is None: 
@@ -295,24 +299,31 @@ def _card_within_budget(tiers: List[List[str]],
 def _card_button_texts(segments: List[str]) -> List[str]:
     """Pack whole card segments into buttons of at most 140 chars.
 
-    Segments are never cut.  A single segment longer than a button
-    (an unbounded asset, channel title, or reference) is continued
-    across buttons between whole words where it has words, and in
-    whole chunks only for a single over-long word, preserving
-    every word and therefore the distinguishing title text.
+    Word boundaries stay word boundaries.  A single over-long word
+    is continued with an explicit ``…`` marker on both sides of the
+    break, so a title whose 141st character is a space can never
+    render byte-identical to the same characters continued as one
+    word.  Pieces are capped below the button limit so a short
+    label (``القناة:``) always packs with the first piece instead
+    of becoming a standalone button.
     """
     pieces: List[str] = []
     for segment in segments:
-        while len(segment) > CARD_BUTTON_LIMIT:
-            cut = segment.rfind(" ", 0, CARD_BUTTON_LIMIT + 1)
-            if cut <= 0:
-                pieces.append(segment[:CARD_BUTTON_LIMIT])
-                segment = segment[CARD_BUTTON_LIMIT:]
+        rest = segment
+        while len(rest) > CARD_BUTTON_LIMIT:
+            cut = rest.rfind(" ", 0, CARD_BUTTON_LIMIT + 1)
+            if cut >= 20:
+                pieces.append(rest[:cut])
+                rest = rest[cut + 1:]
             else:
-                pieces.append(segment[:cut])
-                segment = segment[cut + 1:]
-        if segment:
-            pieces.append(segment)
+                # A short label before one over-long word: fill the
+                # button with label + word start and mark the break
+                # as a word continuation on both sides, never a
+                # standalone label or a blind cut.
+                pieces.append(rest[:CARD_BUTTON_LIMIT - 1] + "…")
+                rest = "…" + rest[CARD_BUTTON_LIMIT - 1:]
+        if rest:
+            pieces.append(rest)
     buttons: List[str] = []
     current = ""
     for piece in pieces:
