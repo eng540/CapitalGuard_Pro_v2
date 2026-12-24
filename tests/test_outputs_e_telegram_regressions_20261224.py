@@ -1054,7 +1054,10 @@ async def test_pg_reloaded_channel_title_matrix():
                 # Id-sample titles in front of a legitimate
                 # same-identity catalog title, which must win.
                 ("j", -1009610002, "قناة شرعية خلف المعرف",
-                 "CH-J961")):
+                 "CH-J961"),
+                # Id-shaped title DIFFERENT from this channel's own
+                # Telegram id (-100940027): legitimate, preserved.
+                ("k", -100940027, "-100990027", "CH-K940")):
             cat[key] = ChannelCatalog(telegram_channel_id=tg,
                                       title=title, channel_code=code)
         session.add_all(cat.values()); session.flush()
@@ -1087,6 +1090,7 @@ async def test_pg_reloaded_channel_title_matrix():
             "h": channel(-100940025, "قناة ح المصدر", None),
             "i": channel(-1009610001, "-1009610001", "i"),
             "j": channel(-1009610002, "-1009610002", "j"),
+            "k": channel(-100940027, "-100990027", "k"),
         }
 
         def watched(user, tg, cat_key, title=None):
@@ -1119,6 +1123,7 @@ async def test_pg_reloaded_channel_title_matrix():
             "h": watched(trader, -100940025, "h"),
             "i": watched(trader, -1009610001, "i", "-1009610001"),
             "j": watched(trader, -1009610002, "j", "-1009610002"),
+            "k": watched(trader, -100940027, "k", "-100990027"),
         }
 
         seq = 0
@@ -1167,6 +1172,9 @@ async def test_pg_reloaded_channel_title_matrix():
             # Legitimate catalog title behind id-sample titles wins.
             ("JJ", "j", "j", ("j",), "قناة شرعية خلف المعرف",
              "CH-J961", "940002"),
+            # Different-shape title preserved on PG reload.
+            ("KK", "k", "k", ("k", "a", "c"), "-100990027",
+             "CH-K940", "940002"),
         )
         # (prefix, channel, refs, title, code)
         analyst_cases = (
@@ -1177,6 +1185,7 @@ async def test_pg_reloaded_channel_title_matrix():
             ("GG", "g", ("g", "c"), "قناة غ الفهرس", "CH-G940"),
             ("IA", "i", ("i",), None, "CH-I961"),
             ("JA", "j", ("j",), "قناة شرعية خلف المعرف", "CH-J961"),
+            ("KA", "k", ("k", "a", "c"), "-100990027", "CH-K940"),
         )
         expected = {}  # asset -> (title, code, list_type, owner)
         for prefix, wkey, skey, ref_keys, title, code, owner in tracked:
@@ -1225,7 +1234,7 @@ async def test_pg_reloaded_channel_title_matrix():
             "قناة ص المصدر", "قناة ز المرجع", "قناة و الخاصة",
             "قناة و الخاصة فهرس", "قناة مشاهدة خاصة",
             "قناة غ الفهرس", "قناة ح المصدر",
-            "قناة شرعية خلف المعرف")}
+            "قناة شرعية خلف المعرف", "-100990027")}
         all_codes = {c.channel_code for c in cat.values()}
 
         async def check(item, title, code, list_type):
@@ -1350,9 +1359,41 @@ async def test_title_equal_to_telegram_id_never_printed(list_type):
     # Id-shaped but different from the trusted id: legitimate.
     other = _item(channel_title="-100990027")
     other.channel_id = -100940027
+    other.channel_telegram_id = -100940027
     card = _card(await build_open_recs_keyboard(
         [other], 1, _Prices(), list_type))
     assert "-100990027" in card
+    # Exact match against the carried trusted id is suppressed
+    # even with no channel_id on the item.
+    exact = _item(channel_title="-100940027")
+    exact.channel_id = None
+    exact.channel_telegram_id = -100940027
+    card = _card(await build_open_recs_keyboard(
+        [exact], 1, _Prices(), list_type))
+    assert "-100940027" not in card
+    assert "غير مسماة" in card
+
+
+def test_title_equal_to_other_ref_id_not_suppressed():
+    """Only the concerned identity's id suppresses its title."""
+    from types import SimpleNamespace as NS2
+
+    from capitalguard.infrastructure.db.repository import (
+        RecommendationRepository)
+    primary = NS2(title="-100990027", telegram_channel_id=-100940027,
+                  channel_catalog_id=7,
+                  catalog=NS2(id=7, telegram_channel_id=-100940027,
+                              title="-100990027"))
+    other_ref = NS2(channel_catalog=NS2(
+        id=9, telegram_channel_id=-100990027, title="قناة أخرى"))
+    assert RecommendationRepository._authorized_channel_title(
+        primary, [other_ref]) == "-100990027"
+    exact = NS2(title="-100940027", telegram_channel_id=-100940027,
+                channel_catalog_id=7,
+                catalog=NS2(id=7, telegram_channel_id=-100940027,
+                            title="قناة شرعية خلف المعرف"))
+    assert RecommendationRepository._authorized_channel_title(
+        exact, [other_ref]) == "قناة شرعية خلف المعرف"
 
 
 @pytest.mark.asyncio

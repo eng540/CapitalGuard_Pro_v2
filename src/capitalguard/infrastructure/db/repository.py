@@ -391,6 +391,10 @@ class RecommendationRepository:
         catalog = getattr(primary_channel, 'catalog', None)
         candidates = [getattr(primary_channel, 'title', None)]
         refs = list(refs or [])
+        # Only the concerned identity's own Telegram id(s): a
+        # conflicting catalog or another publication ref must not
+        # suppress a title that merely equals ITS id.
+        _trusted = [getattr(primary_channel, 'telegram_channel_id', None)]
         if primary_channel is not None:
             primary_tg = getattr(primary_channel, 'telegram_channel_id', None)
             primary_cat = (getattr(primary_channel, 'channel_catalog_id', None)
@@ -400,16 +404,15 @@ class RecommendationRepository:
                     getattr(catalog, 'telegram_channel_id', None),
                     getattr(catalog, 'id', None)):
                 candidates.append(getattr(catalog, 'title', None))
+                _trusted.append(getattr(catalog, 'telegram_channel_id', None))
             same = RecommendationRepository._matching_ref_catalog(
                 primary_tg, primary_cat, refs)
             candidates.append(getattr(same, 'title', None))
+            _trusted.append(getattr(same, 'telegram_channel_id', None))
         elif len(refs) == 1:
-            candidates.append(getattr(
-                getattr(refs[0], 'channel_catalog', None), 'title', None))
-        _trusted = [getattr(primary_channel, 'telegram_channel_id', None),
-                    getattr(catalog, 'telegram_channel_id', None)]
-        _trusted += [getattr(getattr(r, 'channel_catalog', None),
-                             'telegram_channel_id', None) for r in refs]
+            _only = getattr(refs[0], 'channel_catalog', None)
+            candidates.append(getattr(_only, 'title', None))
+            _trusted.append(getattr(_only, 'telegram_channel_id', None))
         return RecommendationRepository._first_title(candidates, _trusted)
 
     @staticmethod
@@ -483,6 +486,10 @@ class RecommendationRepository:
             setattr(entity, 'channel_title',
                     RecommendationRepository._authorized_channel_title(
                         _channel, getattr(row, 'channel_refs', None)))
+            # Concerned identity's Telegram id for the presenter's
+            # exact title comparison (never printed itself).
+            setattr(entity, 'channel_telegram_id',
+                    getattr(_channel, 'telegram_channel_id', None))
             setattr(entity, 'channel_code',
                     getattr(_catalog, 'channel_code', None)
                     if _catalog is not None
@@ -633,13 +640,15 @@ class RecommendationRepository:
                     getattr(source_catalog, 'title', None)
                     if _source_catalog_ok else None,
                 ], [_watched_tg,
-                    getattr(watched_catalog, 'telegram_channel_id', None),
-                    getattr(source_channel, 'telegram_channel_id', None),
-                    getattr(source_catalog, 'telegram_channel_id', None),
-                    *[getattr(getattr(r, 'channel_catalog', None),
-                              'telegram_channel_id', None)
-                      for r in (getattr(source_recommendation,
-                                        'channel_refs', None) or [])]])
+                    # Concerned (watched) identity only: conflicting
+                    # catalog/source rows and other refs lend no id.
+                    getattr(watched_catalog, 'telegram_channel_id', None)
+                    if _catalog_ok else None,
+                    getattr(_same_ref, 'telegram_channel_id', None),
+                    getattr(source_channel, 'telegram_channel_id', None)
+                    if _same_source else None,
+                    getattr(source_catalog, 'telegram_channel_id', None)
+                    if _source_catalog_ok else None])
                 _code = ((getattr(watched_catalog, 'channel_code', None)
                           if _catalog_ok else None)
                          or getattr(_same_ref, 'channel_code', None)
@@ -661,6 +670,10 @@ class RecommendationRepository:
                          else None)
             setattr(trade_entity, 'channel_code', _code)
             setattr(trade_entity, 'channel_title', _title)
+            setattr(trade_entity, 'channel_telegram_id',
+                    getattr(watched_channel, 'telegram_channel_id', None)
+                    if watched_channel is not None else
+                    getattr(source_channel, 'telegram_channel_id', None))
             setattr(trade_entity, 'source_public_ref', getattr(source_recommendation, 'public_ref', None))
             setattr(trade_entity, 'source_analyst_code', getattr(getattr(source_recommendation, 'analyst', None), 'analyst_code', None))
             stored_source_type = getattr(trade, 'source_type', None)

@@ -411,6 +411,7 @@ async def build_open_recs_keyboard(
                 str(v).strip() for v in (
                     getattr(item, 'channel_code', None),
                     getattr(item, 'channel_id', None),
+                    getattr(item, 'channel_telegram_id', None),
                     *_codes,
                 ) if v is not None and str(v).strip()
             }
