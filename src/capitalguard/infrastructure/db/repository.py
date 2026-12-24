@@ -332,8 +332,13 @@ class RecommendationRepository:
 
     @staticmethod
     def _first_title(candidates: Any) -> Optional[str]:
+        # A stored title equal to a Telegram channel id sample
+        # (-100…) is an identifier, never a channel name.
+        import re as _re
         return next((str(t).strip() for t in candidates
-                     if t is not None and str(t).strip()), None)
+                     if t is not None and str(t).strip()
+                     and not _re.fullmatch(r"-100\d{6,}", str(t).strip())),
+                    None)
 
     @staticmethod
     def _identity_matches(a_tg: Any, a_catalog: Any,

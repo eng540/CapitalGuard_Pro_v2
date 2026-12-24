@@ -1315,3 +1315,12 @@ async def test_tracked_trade_same_channel_identity_title_fallback(db_session):
         items, 1, _Prices(), "history"))
     assert "قناة الهوية نفسها" in card
     assert "قناة غير مسماة" not in card
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("list_type", ["activated", "history"])
+async def test_title_equal_to_telegram_id_never_printed(list_type):
+    card = _card(await build_open_recs_keyboard(
+        [_item(channel_title="-1009610001")], 1, _Prices(), list_type))
+    assert "-1009610001" not in card
+    assert "غير مسماة" in card
