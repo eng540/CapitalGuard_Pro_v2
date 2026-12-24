@@ -169,7 +169,7 @@ export async function runWebDbMerge(env: NodeJS.ProcessEnv = process.env): Promi
     // DATABASE_URL is switched back, so post-switch writes are not lost and
     // deleted sessions are not resurrected.
     if (env.WEB_DB_MERGE_ROLLBACK === "1") {
-      const counts = await syncWebTables(target, source);
+      const counts = await syncWebTables(target, source, null);
       await target.query("DELETE FROM web_db_merge_state WHERE id = 1");
       console.log(`[Web DB Merge] rollback sync completed counts=${JSON.stringify(counts)}`);
       return;
@@ -188,13 +188,7 @@ export async function runWebDbMerge(env: NodeJS.ProcessEnv = process.env): Promi
     // deletion of rows removed from the source, content-hash verified, and
     // the completion marker written in the same target transaction.
     const switched = (env.DATABASE_URL ?? "").includes(`/${WEB_DB_MERGE_TARGET_DB}`);
-    const counts = await syncWebTables(source, target);
-    await target.query(
-      `INSERT INTO web_db_merge_state (id, source_counts) VALUES (1, $1)
-       ON CONFLICT (id) DO UPDATE SET source_counts = EXCLUDED.source_counts,
-         completed_at = now()`,
-      [JSON.stringify({ ...counts, phase: switched ? "completed" : "prepared" })]
-    );
+    const counts = await syncWebTables(source, target, switched ? "completed" : "prepared");
     console.log(
       `[Web DB Merge] ${switched ? "completed" : "prepared"} counts=${JSON.stringify(counts)}`
     );
@@ -212,26 +206,39 @@ type Queryable = Pick<Pool, "query">;
  * transaction (upsert every row, delete rows absent from the source),
  * then per-table content hashes compared before commit.
  */
-async function syncWebTables(from: Pool, to: Pool): Promise<Record<string, number>> {
+async function syncWebTables(
+  from: Pool,
+  to: Pool,
+  markerPhase: "prepared" | "completed" | null
+): Promise<Record<string, number>> {
   const src = await from.connect();
   const dst = await to.connect();
   try {
     await src.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
     await dst.query("BEGIN");
     const counts: Record<string, number> = {};
-    const snapshot: Record<string, { names: string[]; rows: Record<string, unknown>[] }> = {};
+    const snapshot: Record<string, { names: string[]; types: string[]; rows: Record<string, unknown>[] }> = {};
     for (const table of WEB_TABLES) {
       const cols = await src.query(
-        "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = $1 ORDER BY ordinal_position",
+        "SELECT column_name, data_type, udt_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = $1 ORDER BY ordinal_position",
         [table]
       );
       const names = cols.rows.map((r: { column_name: string }) => r.column_name);
+      const types = cols.rows.map((r: { data_type: string; udt_name: string }) =>
+        r.data_type === "USER-DEFINED" ? r.udt_name : r.data_type
+      );
+      // Read every value as text and cast back on insert: JavaScript Date
+      // loses microsecond precision and a JSONB array would otherwise be
+      // rebound as a PostgreSQL array.
       const rows =
         names.length === 0
           ? []
-          : (await src.query(`SELECT ${names.map(quoteIdent).join(", ")} FROM ${quoteIdent(table)}`))
-              .rows;
-      snapshot[table] = { names, rows };
+          : (
+              await src.query(
+                `SELECT ${names.map(n => `${quoteIdent(n)}::text AS ${quoteIdent(n)}`).join(", ")} FROM ${quoteIdent(table)}`
+              )
+            ).rows;
+      snapshot[table] = { names, types, rows };
       counts[table] = rows.length;
     }
     // Deletes first in reverse order (sessions before users), then upserts
@@ -253,8 +260,11 @@ async function syncWebTables(from: Pool, to: Pool): Promise<Record<string, numbe
         .filter(n => n !== "id")
         .map(n => `${quoteIdent(n)} = EXCLUDED.${quoteIdent(n)}`)
         .join(", ");
+      const { types } = snapshot[table];
       for (const row of rows) {
-        const placeholders = names.map((_, i) => `$${i + 1}`).join(", ");
+        const placeholders = names
+          .map((_, i) => `$${i + 1}::${quoteIdent(types[i])}`)
+          .join(", ");
         await dst.query(
           `INSERT INTO ${quoteIdent(table)} (${names.map(quoteIdent).join(", ")})
            VALUES (${placeholders})
@@ -292,6 +302,14 @@ async function syncWebTables(from: Pool, to: Pool): Promise<Record<string, numbe
         );
       }
     }
+    if (markerPhase) {
+      await dst.query(
+        `INSERT INTO web_db_merge_state (id, source_counts) VALUES (1, $1)
+         ON CONFLICT (id) DO UPDATE SET source_counts = EXCLUDED.source_counts,
+           completed_at = now()`,
+        [JSON.stringify({ ...counts, phase: markerPhase })]
+      );
+    }
     await dst.query("COMMIT");
     await src.query("COMMIT");
     return counts;
@@ -321,5 +339,12 @@ export async function runWebDbMergeSafely(env: NodeJS.ProcessEnv = process.env):
     await runWebDbMerge(env);
   } catch (error) {
     console.error("[Web DB Merge] FAILED", error instanceof Error ? error.message : error);
+    // Before the switch the old database still serves, so failure must not
+    // take the working Web down. After the switch (or in rollback mode)
+    // serving would mean serving stale data: fail the boot instead. The
+    // switch procedure stops the old Web deployment first, so no writer
+    // races the final sync.
+    const switched = (env.DATABASE_URL ?? "").includes(`/${WEB_DB_MERGE_TARGET_DB}`);
+    if (switched || env.WEB_DB_MERGE_ROLLBACK === "1") throw error;
   }
 }
