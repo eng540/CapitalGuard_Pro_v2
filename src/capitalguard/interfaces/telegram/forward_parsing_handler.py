@@ -590,6 +590,7 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
                     if getattr(attempt, "raw_content", None):
                          context.user_data[RAW_FORWARDED_TEXT_KEY] = attempt.raw_content
                     context.user_data[FORWARD_AUDIT_DATA_KEY] = {"channel_info": {"title": "Unknown (Recovered)"}}
+                    context.user_data[ORIGINAL_MESSAGE_ID_KEY] = original_message_id
                     log.info(f"Successfully recovered session for user {update.effective_user.id} from attempt {attempt_id}")
                     # F-71: show the restored card again and require explicit
                     # confirmation instead of acting on the stale button press
@@ -729,8 +730,16 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
                 _share = _t.get("close_percent") if isinstance(_t, dict) else None
                 _price = _t.get("price") if isinstance(_t, dict) else _t
                 _lines.append(f"TP{_i}: {_price}" + (f"@{_share}%" if _share is not None else ""))
+            # Paginated within Telegram's 4096 limit, whole lines only.
+            _chunk = "الأهداف الحالية كاملة:"
+            for _line in _lines:
+                if len(_chunk) + len(_line) + 1 > 3500:
+                    await context.bot.send_message(query.message.chat.id, _chunk)
+                    _chunk = _line
+                else:
+                    _chunk += "\n" + _line
             if _lines:
-                prompt_text += "\n\nالأهداف الحالية كاملة:\n" + "\n".join(_lines)
+                await context.bot.send_message(query.message.chat.id, _chunk)
         cancel_edit_button = InlineKeyboardButton(
             ButtonTexts.CANCEL + " Edit",
             callback_data=CallbackBuilder.create(CallbackNamespace.FORWARD_PARSE, CallbackAction.CANCEL, "edit")
