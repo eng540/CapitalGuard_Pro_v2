@@ -720,7 +720,9 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
             return ConversationHandler.END
 
     elif action == CallbackAction.EDIT_FIELD.value:
-        if not params: return AWAIT_REVIEW
+        if not params:
+            await _answer_once("زر تحرير غير صالح؛ افتح البطاقة من جديد.", show_alert=True)
+            return AWAIT_REVIEW
         field_to_edit = params[0]
         prompts = {
             "asset": "✍️ Send the correct Asset symbol (e.g., BTCUSDT):",

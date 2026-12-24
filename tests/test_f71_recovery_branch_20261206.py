@@ -117,3 +117,14 @@ def test_recovery_card_bounded_with_many_targets():
     texts = [b.text for b in buttons]
     assert any("بقية الأهداف (288)" in t for t in texts)
     assert any("تفعيل" in t for t in texts) and any("Watch" in t for t in texts)
+
+
+def test_registered_dispatcher_single_answer_expired():
+    # Real registration: exactly one conversation handler owns fwd_parse.
+    from telegram.ext import Application, ConversationHandler
+    app = Application.builder().token("123456:TEST-TOKEN-NOT-REAL").build()
+    fh.register_forward_parsing_handlers(app)
+    owners = [h for group in app.handlers.values() for h in group
+              if isinstance(h, ConversationHandler)]
+    assert len(owners) == 1
+    assert 2 not in app.handlers
