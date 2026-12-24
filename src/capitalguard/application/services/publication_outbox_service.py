@@ -333,6 +333,36 @@ def _edits_within_group_window(new_payload, old_payload,
     return span <= ANALYST_EDIT_GROUP_SECONDS
 
 
+def _deferred_until(payload, row=None):
+    """When a confirmed-not-sent attempt's deferral (Retry-After or
+    rejection spacing) expires for the content this notice carries.
+
+    The deferral belongs to the covered edits, not only to the row
+    Telegram refused: regrouping or merging those edits into another
+    row must not make them sendable before it expires. The stamp
+    travels in the payload once content moves; a row deferred before
+    the stamp existed is judged by its own schedule."""
+    until = _payload_time(payload, 'retry_deferred_until')
+    if row is not None and (row.attempts or 0) > 0 \
+            and isinstance(payload, dict) \
+            and payload.get('retryable_confirmed'):
+        due = _utc(row.next_attempt_at)
+        if due is not None and (until is None or due > until):
+            until = due
+    return until
+
+
+def _stamp_deferred_until(payload, until):
+    """Carry a deferral expiry on a notice payload, never shortening
+    one it already carries."""
+    if until is None:
+        return payload
+    existing = _payload_time(payload, 'retry_deferred_until')
+    if existing is not None and existing >= until:
+        return payload
+    return {**(payload or {}), 'retry_deferred_until': until.isoformat()}
+
+
 def _sequence_exempt(payload):
     """Ordered/plan sequences publish every step; never supersede them."""
     return isinstance(payload, dict) and bool(
@@ -653,6 +683,13 @@ class PublicationOutboxService:
                             seconds=ANALYST_EDIT_GROUP_SECONDS))
                     delivery.next_attempt_at = min(
                         due, now + timedelta(seconds=ANALYST_EDIT_GROUP_SECONDS))
+                    # Content merged/regrouped in from a deferred
+                    # notice keeps that deferral: the grouping due
+                    # never makes a covered edit sendable early.
+                    deferred = _deferred_until(delivery.payload_json)
+                    if deferred is not None \
+                            and deferred > delivery.next_attempt_at:
+                        delivery.next_attempt_at = deferred
                 if wake_worker:
                     probe = self._pickup_trace
                     pickup = ((delivery.id, pickup_stamp()) if probe and live_notice and measure_pickup
@@ -845,7 +882,13 @@ class PublicationOutboxService:
         an older edit arrives later."""
         members = (_edit_group_members(old_payload)
                    + _edit_group_members(new_payload))
-        return cls._group_payload(new_payload, members)
+        merged = cls._group_payload(new_payload, members)
+        # A deferral covering either side covers the merged notice.
+        stamps = [stamp for stamp in (
+            _payload_time(new_payload, 'retry_deferred_until'),
+            _payload_time(old_payload, 'retry_deferred_until'))
+            if stamp is not None]
+        return _stamp_deferred_until(merged, max(stamps) if stamps else None)
 
     @staticmethod
     def _scope_family_matches(scope, other, *, newer: bool) -> bool:
@@ -1055,18 +1098,46 @@ class PublicationOutboxService:
             if index not in assignment:
                 assignment[index] = spare_rows.pop(0)
         group_row_id = {index: row.id for index, row in assignment.items()}
+        # A deferral covering a member edit covers whichever group
+        # the partition moves it into: regrouping a deferred (40,80)
+        # notice around a recovered 0 must not let the 40 ride the
+        # fresh recovered row out before the deferral expires. The
+        # stamp is recomputed from the members' sources, so a group
+        # receiving no covered edit inherits no deferral from the
+        # row it happens to reuse.
+        source_deferred = {delivery.id: _deferred_until(payload, delivery)}
+        for row, _group in connected:
+            source_deferred[row.id] = _deferred_until(row.payload_json, row)
+
+        def _group_deferred(group):
+            stamps = [source_deferred[member['_source']] for member in group
+                      if source_deferred.get(member['_source']) is not None]
+            return max(stamps) if stamps else None
+
+        def _group_payload_deferred(base, group):
+            grouped = self._group_payload(base, group)
+            grouped.pop('retry_deferred_until', None)
+            return _stamp_deferred_until(grouped, _group_deferred(group))
+
         now = datetime.now(timezone.utc)
         with session.begin_nested() as savepoint:
             for index, row in assignment.items():
                 if row is delivery:
                     continue
                 values = {PublicationDelivery.payload_json:
-                          self._group_payload(row.payload_json, groups[index])}
+                          _group_payload_deferred(row.payload_json,
+                                                  groups[index])}
                 if (row.attempts or 0) == 0:
                     anchor = _member_time(groups[index][0])
                     values[PublicationDelivery.next_attempt_at] = min(
                         anchor + timedelta(seconds=ANALYST_EDIT_GROUP_SECONDS),
                         now + timedelta(seconds=ANALYST_EDIT_GROUP_SECONDS))
+                deferred = _group_deferred(groups[index])
+                if deferred is not None:
+                    due = values.get(PublicationDelivery.next_attempt_at,
+                                     _utc(row.next_attempt_at))
+                    if due is None or deferred > due:
+                        values[PublicationDelivery.next_attempt_at] = deferred
                 updated = session.query(PublicationDelivery).filter(
                     PublicationDelivery.id == row.id,
                     PublicationDelivery.status.in_(
@@ -1101,8 +1172,13 @@ class PublicationOutboxService:
                     savepoint.rollback()
                     return False
                 session.expire(row)
-            delivery.payload_json = self._group_payload(
+            delivery.payload_json = _group_payload_deferred(
                 payload, groups[own_group])
+            deferred = _group_deferred(groups[own_group])
+            if deferred is not None and (
+                    _utc(delivery.next_attempt_at) is None
+                    or deferred > _utc(delivery.next_attempt_at)):
+                delivery.next_attempt_at = deferred
             session.flush()
         return True
 
@@ -1234,6 +1310,15 @@ class PublicationOutboxService:
                         else -1, row.id))
                     merged = self._merge_edit_payloads(
                         target.payload_json or {}, payload)
+                    # A deferral covering either side (including a
+                    # stamp-less deferred target judged by its own
+                    # schedule) covers the merged notice.
+                    deferred = max(
+                        [stamp for stamp in (
+                            _deferred_until(target.payload_json, target),
+                            _deferred_until(payload, delivery))
+                         if stamp is not None], default=None)
+                    merged = _stamp_deferred_until(merged, deferred)
                     values = {PublicationDelivery.payload_json: merged}
                     if (target.attempts or 0) == 0:
                         # The merged group's anchor may be this older
@@ -1248,6 +1333,13 @@ class PublicationOutboxService:
                                     seconds=ANALYST_EDIT_GROUP_SECONDS),
                                 now + timedelta(
                                     seconds=ANALYST_EDIT_GROUP_SECONDS))
+                    if deferred is not None:
+                        due = values.get(
+                            PublicationDelivery.next_attempt_at,
+                            _utc(target.next_attempt_at))
+                        if due is None or deferred > due:
+                            values[PublicationDelivery.next_attempt_at] = \
+                                deferred
                     # CAS like the older-row supersede below: if another
                     # worker has just claimed the grouped row, this edit
                     # stays pending and sends on its own rather than its
@@ -1321,7 +1413,15 @@ class PublicationOutboxService:
                     # edit was still unpublished only because sending
                     # or recovery lagged): both messages stay separate.
                     continue
-                delivery.payload_json = self._merge_edit_payloads(delivery.payload_json or {}, older_payload)
+                # The merged content keeps any deferral covering the
+                # older notice (judged by its schedule when it was
+                # deferred before the stamp existed); the enqueue due
+                # computation honours the stamp, so this fresh row
+                # cannot send covered edits early.
+                delivery.payload_json = _stamp_deferred_until(
+                    self._merge_edit_payloads(
+                        delivery.payload_json or {}, older_payload),
+                    _deferred_until(older_payload, older))
             # CAS, never an ORM overwrite from a stale read: a row another
             # worker has just claimed (PROCESSING) or settled must not be
             # dropped by this supersede.
@@ -1366,6 +1466,12 @@ class PublicationOutboxService:
             session.add(delivery)
             session.flush()
             self._supersede_unpublished(session, delivery)
+            # Content merged in from a deferred notice keeps its
+            # deferral on this path too.
+            deferred = _deferred_until(delivery.payload_json)
+            if deferred is not None \
+                    and deferred > _utc(delivery.next_attempt_at):
+                delivery.next_attempt_at = deferred
             if wake_worker:
                 _wake_on_outer_commit(session, self)
         return delivery
@@ -1929,6 +2035,22 @@ class PublicationOutboxService:
                         return {"bucket": "skipped",
                                 "item": {"channel_id": delivery.telegram_channel_id,
                                          "reason": "Earlier live notice in flight"}}
+                    if _is_edit_notice(earlier_payload) \
+                            and _is_edit_notice(delivery.payload_json):
+                        # Analyst edits group, they never supersede
+                        # each other: an earlier edit group still
+                        # unpublished — deferred by a 429 past this
+                        # group's due time, or unmergeable when this
+                        # group was enqueued — is an independent
+                        # notice, not a stale one. This group waits
+                        # for it instead of dropping it bare or
+                        # overtaking it; a lifecycle notice keeps the
+                        # established supersede below.
+                        if changed:
+                            session.commit()
+                        return {"bucket": "skipped",
+                                "item": {"channel_id": delivery.telegram_channel_id,
+                                         "reason": "Earlier analyst edit group still pending"}}
                     if (earlier.attempts or 0) == 0 or earlier_payload.get('retryable_confirmed'):
                         # CAS against the live row, not the stale read: if
                         # another worker claimed this earlier notice after
@@ -2418,6 +2540,14 @@ class PublicationOutboxService:
                     else:
                         delivery.next_attempt_at = now + timedelta(
                             seconds=min(300, 5 * 2 ** max(0, attempt - 1)))
+                    if next_status == PublicationDeliveryStatus.RETRY.value:
+                        # Stamp the deferral on the content itself:
+                        # if these edits later regroup or merge into
+                        # another row, the deferral travels with them
+                        # and no fresh row sends them early.
+                        payload_now['retry_deferred_until'] = \
+                            delivery.next_attempt_at.isoformat()
+                        delivery.payload_json = payload_now
                     if operation == "UPDATE":
                         settle_system_post(session, self, delivery)
                         first_failed = payload_now.get('first_failed_at')
