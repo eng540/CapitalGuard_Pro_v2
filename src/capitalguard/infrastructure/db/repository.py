@@ -7,6 +7,7 @@
 # 🎯 IMPACT: System resilience against Data Drift.
 
 import logging
+import re
 from typing import List, Optional, Any, Dict
 from decimal import Decimal
 
@@ -333,11 +334,11 @@ class RecommendationRepository:
     @staticmethod
     def _first_title(candidates: Any) -> Optional[str]:
         # A stored title equal to a Telegram channel id sample
-        # (-100…) is an identifier, never a channel name.
-        import re as _re
+        # (-100…) is an identifier, never a channel name; skipping
+        # it lets a legitimate same-identity title behind it win.
         return next((str(t).strip() for t in candidates
                      if t is not None and str(t).strip()
-                     and not _re.fullmatch(r"-100\d{6,}", str(t).strip())),
+                     and not re.fullmatch(r"-100\d{6,}", str(t).strip())),
                     None)
 
     @staticmethod

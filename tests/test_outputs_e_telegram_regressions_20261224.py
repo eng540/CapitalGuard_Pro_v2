@@ -1047,7 +1047,14 @@ async def test_pg_reloaded_channel_title_matrix():
                 ("z", -100940022, "قناة ز المرجع", "CH-Z940"),
                 ("w", -100940023, "قناة و الخاصة فهرس", "CH-W940"),
                 ("g", -100940024, "قناة غ الفهرس", "CH-G940"),
-                ("h", -100940025, None, "CH-H940")):
+                ("h", -100940025, None, "CH-H940"),
+                # Stored title equal to the Telegram id itself, in
+                # the catalog, the channel and the watched row.
+                ("i", -1009610001, "-1009610001", "CH-I961"),
+                # Id-sample titles in front of a legitimate
+                # same-identity catalog title, which must win.
+                ("j", -1009610002, "قناة شرعية خلف المعرف",
+                 "CH-J961")):
             cat[key] = ChannelCatalog(telegram_channel_id=tg,
                                       title=title, channel_code=code)
         session.add_all(cat.values()); session.flush()
@@ -1078,6 +1085,8 @@ async def test_pg_reloaded_channel_title_matrix():
             # Unbound source with a title, same Telegram id as a
             # bound watched row: Telegram alone must not lend it.
             "h": channel(-100940025, "قناة ح المصدر", None),
+            "i": channel(-1009610001, "-1009610001", "i"),
+            "j": channel(-1009610002, "-1009610002", "j"),
         }
 
         def watched(user, tg, cat_key, title=None):
@@ -1108,6 +1117,8 @@ async def test_pg_reloaded_channel_title_matrix():
             # Bound to unnamed H; unbound titled source H and no
             # H ref: title stays unknown, bound code is its own.
             "h": watched(trader, -100940025, "h"),
+            "i": watched(trader, -1009610001, "i", "-1009610001"),
+            "j": watched(trader, -1009610002, "j", "-1009610002"),
         }
 
         seq = 0
@@ -1151,6 +1162,11 @@ async def test_pg_reloaded_channel_title_matrix():
              None, "940002"),
             ("HH", "h", "h", ("a", "c"), None,
              "CH-H940", "940002"),
+            # Title = Telegram id everywhere: unnamed, no id printed.
+            ("II", "i", "i", ("i",), None, "CH-I961", "940002"),
+            # Legitimate catalog title behind id-sample titles wins.
+            ("JJ", "j", "j", ("j",), "قناة شرعية خلف المعرف",
+             "CH-J961", "940002"),
         )
         # (prefix, channel, refs, title, code)
         analyst_cases = (
@@ -1159,6 +1175,8 @@ async def test_pg_reloaded_channel_title_matrix():
             ("ZZ", "z", ("z", "a", "c"), None, None),
             ("WA", "w", ("w", "a"), "قناة و الخاصة", None),
             ("GG", "g", ("g", "c"), "قناة غ الفهرس", "CH-G940"),
+            ("IA", "i", ("i",), None, "CH-I961"),
+            ("JA", "j", ("j",), "قناة شرعية خلف المعرف", "CH-J961"),
         )
         expected = {}  # asset -> (title, code, list_type, owner)
         for prefix, wkey, skey, ref_keys, title, code, owner in tracked:
@@ -1206,7 +1224,8 @@ async def test_pg_reloaded_channel_title_matrix():
             "قناة و نفسها", "قناة س المرجع", "قناة س المصدر",
             "قناة ص المصدر", "قناة ز المرجع", "قناة و الخاصة",
             "قناة و الخاصة فهرس", "قناة مشاهدة خاصة",
-            "قناة غ الفهرس", "قناة ح المصدر")}
+            "قناة غ الفهرس", "قناة ح المصدر",
+            "قناة شرعية خلف المعرف")}
         all_codes = {c.channel_code for c in cat.values()}
 
         async def check(item, title, code, list_type):
@@ -1220,6 +1239,8 @@ async def test_pg_reloaded_channel_title_matrix():
             for leaked_code in all_codes:
                 assert leaked_code not in card, item.asset
             assert "-100940" not in card, item.asset
+            assert "-1009610001" not in card, item.asset
+            assert "-1009610002" not in card, item.asset
             if title is None:
                 assert "قناة غير مسماة" in card, item.asset
             elif title == long_title:
@@ -1324,3 +1345,12 @@ async def test_title_equal_to_telegram_id_never_printed(list_type):
         [_item(channel_title="-1009610001")], 1, _Prices(), list_type))
     assert "-1009610001" not in card
     assert "غير مسماة" in card
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("title", ["-100123", "1009610001",
+                                   "قناة 1009610001"])
+async def test_legitimate_numeric_title_preserved(title):
+    card = _card(await build_open_recs_keyboard(
+        [_item(channel_title=title)], 1, _Prices(), "activated"))
+    assert title in card
