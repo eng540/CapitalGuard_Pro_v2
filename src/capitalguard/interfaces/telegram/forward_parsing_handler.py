@@ -19,7 +19,7 @@ from decimal import Decimal
 from typing import Dict, Any, Optional
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, Bot
-from telegram.ext import Application, CallbackQueryHandler, ContextTypes, ConversationHandler
+from telegram.ext import Application, CallbackQueryHandler, ContextTypes, ConversationHandler, MessageHandler, filters
 from telegram.constants import ParseMode
 from telegram.error import TelegramError, BadRequest
 
@@ -713,7 +713,6 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
     elif action == CallbackAction.EDIT_FIELD.value:
         if not params: return AWAIT_REVIEW
         field_to_edit = params[0]
-        context.user_data[EDITING_FIELD_KEY] = field_to_edit
         prompts = {
             "asset": "✍️ Send the correct Asset symbol (e.g., BTCUSDT):",
             "side": "↔️ Send the correct Side (LONG or SHORT):",
@@ -732,24 +731,33 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
                 _lines.append(f"TP{_i}: {_price}" + (f"@{_share}%" if _share is not None else ""))
             # Paginated within Telegram's 4096 limit, whole lines only.
             _chunk = "الأهداف الحالية كاملة:"
-            for _line in _lines:
-                if len(_chunk) + len(_line) + 1 > 3500:
+            try:
+                for _line in _lines:
+                    if len(_chunk) + len(_line) + 1 > 3500:
+                        await context.bot.send_message(query.message.chat.id, _chunk)
+                        _chunk = _line
+                    else:
+                        _chunk += "\n" + _line
+                if _lines:
                     await context.bot.send_message(query.message.chat.id, _chunk)
-                    _chunk = _line
-                else:
-                    _chunk += "\n" + _line
-            if _lines:
-                await context.bot.send_message(query.message.chat.id, _chunk)
+            except Exception:
+                return AWAIT_REVIEW
         cancel_edit_button = InlineKeyboardButton(
             ButtonTexts.CANCEL + " Edit",
             callback_data=CallbackBuilder.create(CallbackNamespace.FORWARD_PARSE, CallbackAction.CANCEL, "edit")
         )
         input_keyboard = InlineKeyboardMarkup([[cancel_edit_button]])
-        await smart_safe_edit(
-            context.bot, query.message.chat.id, original_message_id,
-            text=f"📝 <b>Editing Field: {_h(field_to_edit.replace('_',' ').title())}</b>\n\n{prompt_text}",
-            reply_markup=input_keyboard
-        )
+        try:
+            _ok = await smart_safe_edit(
+                context.bot, query.message.chat.id, original_message_id,
+                text=f"📝 <b>Editing Field: {_h(field_to_edit.replace('_',' ').title())}</b>\n\n{prompt_text}",
+                reply_markup=input_keyboard
+            )
+        except Exception:
+            _ok = False
+        if _ok is False:
+            return AWAIT_REVIEW
+        context.user_data[EDITING_FIELD_KEY] = field_to_edit
         return AWAIT_CORRECTION_VALUE
 
     elif action == CallbackAction.CANCEL.value:
@@ -952,10 +960,23 @@ async def expired_forward_callback(update: Update, context: ContextTypes.DEFAULT
 
 
 def register_forward_parsing_handlers(app: Application):
-    # Handle old, non-resumable forward cards explicitly; no work or new state.
-    app.add_handler(CallbackQueryHandler(
-        expired_forward_callback, pattern=f"^{CallbackNamespace.FORWARD_PARSE.value}:"
+    _pat = f"^{CallbackNamespace.FORWARD_PARSE.value}:"
+    app.add_handler(ConversationHandler(
+        entry_points=[CallbackQueryHandler(review_callback_handler, pattern=_pat)],
+        states={
+            AWAIT_REVIEW: [CallbackQueryHandler(review_callback_handler, pattern=_pat)],
+            AWAIT_CORRECTION_VALUE: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, correction_value_handler),
+                CallbackQueryHandler(review_callback_handler, pattern=_pat),
+            ],
+        },
+        fallbacks=[CallbackQueryHandler(cancel_parsing_conversation, pattern=_pat)],
+        per_message=False,
     ), group=1)
+    # Truly expired cards (no session) still get the explicit alert.
+    app.add_handler(CallbackQueryHandler(
+        expired_forward_callback, pattern=_pat
+    ), group=2)
     # Keep the independent saved-template callback for already delivered buttons.
     app.add_handler(CallbackQueryHandler(
         save_template_confirm_handler,
