@@ -89,7 +89,10 @@ async def test_pg_stale_read_never_drops_earlier_notice_claimed_by_other_session
     def claim_earlier_in_other_session(conn, cursor, statement, parameters, context, executemany):
         # Fire exactly after worker A's earlier-rows SELECT (its stale
         # read says PENDING): worker B claims that row and commits.
-        if claimed['done'] or 'publication_deliveries.id <' not in statement:
+        # That SELECT excludes only the delivery itself (id !=):
+        # between edit groups occurrence, not row id, decides who
+        # is earlier, so it can no longer bound by id <.
+        if claimed['done'] or 'publication_deliveries.id !=' not in statement:
             return
         claimed['done'] = True
         with pg.engine.begin() as other:
