@@ -1296,10 +1296,11 @@ class LifecycleService:
                     != _to_decimal(row['contract_price'])):
                 conflict = True
             if native_mode is not None and any(
-                    identity != index
+                    type(identity) is not int or identity != index
                     for identity in row['identities']):
-                # The hit row itself declaring another target
-                # contradicts the hit identity it is recorded as.
+                # The hit row itself declaring another target, or
+                # a non-integer identity (true, "1", 1.0), contradicts
+                # the hit identity it is recorded as.
                 conflict = True
         for row in exit_rows:
             if not row['partial']:
@@ -1340,10 +1341,12 @@ class LifecycleService:
                          <= max(len(targets), index)):
                 conflict = True
             if native_mode is not None and any(
-                    identity != row['identities'][0]
-                    for identity in row['identities'][1:]):
+                    type(identity) is not int
+                    or identity != row['identities'][0]
+                    for identity in row['identities']):
                 # Target identity fields disagreeing within the
-                # partial row itself prove no single allocation.
+                # partial row itself, or stated in a non-integer
+                # type (true, "1", 1.0), prove no single allocation.
                 conflict = True
             if any(_same_sequence(row['sequence'], sequence)
                    for sequence in hit_sequences) \

@@ -137,3 +137,32 @@ def test_prior_target_partial_and_zero_sequence_remain():
         1, Decimal(TP1), revision=REVISION, native_mode="NATIVE_LIMIT")
     assert zero["conflict"] is False
     assert zero["proven"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label,kwargs", [
+    ("hit-target-true", dict(
+        tp_extra={"revision": REVISION, "sequence": 7,
+                  "target_index": True},
+        partial_extra={"sequence": 7, "target_index": 1})),
+    ("hit-target-text", dict(
+        tp_extra={"revision": REVISION, "sequence": 7, "target": "1"},
+        partial_extra={"sequence": 7, "target_index": 1})),
+    ("partial-target-true", dict(
+        tp_extra={"revision": REVISION, "sequence": 7},
+        partial_extra={"sequence": 7, "target_index": True})),
+    ("partial-target-float", dict(
+        tp_extra={"revision": REVISION, "sequence": 7},
+        partial_extra={"sequence": 7, "target_index": 1.0})),
+])
+async def test_limit_noninteger_target_identity_unproven(
+        db_session, monkeypatch, label, kwargs):
+    base = 861000 + sum(label.encode()) % 400
+    ids = iter([base, base + 500])
+    life = _life()
+    rec_ids = await _run_both_paths(
+        db_session, monkeypatch, life,
+        lambda suffix: _limit_rec(
+            db_session, next(ids), f"REC-EB7/{label}-{suffix}",
+            targets=[None], partial=(TP1, "99.999"), **kwargs))
+    _assert_unproven(db_session, rec_ids)
