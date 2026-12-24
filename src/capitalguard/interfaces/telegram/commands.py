@@ -638,17 +638,33 @@ async def _deliver_upgrade_notice(bot, request_id, *, due_only=False) -> bool:
     """
     import uuid
     from datetime import datetime, timedelta, timezone
-    from sqlalchemy import exists, func, or_, select
+    from sqlalchemy import exists, func, or_, select, text
     from sqlalchemy.orm import aliased
     from capitalguard.infrastructure.db.models import AnalystUpgradeRequest
     from capitalguard.infrastructure.db.uow import session_scope
     admin_id = _upgrade_admin_chat_id()
     if admin_id is None:
         return False
-    now = datetime.now(timezone.utc)
     token = uuid.uuid4().hex
-    lease_until = now + timedelta(seconds=UPGRADE_NOTICE_CLAIM_LEASE_SECONDS)
     with session_scope() as session:
+        # Serialize claim transactions for this destination: under
+        # READ COMMITTED two simultaneous claims on *different* rows
+        # would otherwise each miss the other's uncommitted claim in
+        # the busy/cooldown subqueries below and both send.  The
+        # transaction-scoped advisory lock (Postgres, production) is
+        # held only for this short claim transaction — never across
+        # the Telegram await — and the claim UPDATE that follows it
+        # reads a fresh snapshot, so the loser sees the winner's
+        # committed claim (or a recorded cooldown) and refuses.
+        # SQLite serializes writers itself, so no lock is taken there.
+        bind = session.get_bind()
+        if bind is not None and bind.dialect.name == "postgresql":
+            session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:scope_key))"),
+                {"scope_key": f"capitalguard:upgrade-notice:{admin_id}"})
+        now = datetime.now(timezone.utc)
+        lease_until = now + timedelta(
+            seconds=UPGRADE_NOTICE_CLAIM_LEASE_SECONDS)
         # Destination-wide gates, checked inside the same atomic claim:
         # any row's unexpired provider cooldown (all notices share the
         # one admin chat, whatever that row's status now is) and any
