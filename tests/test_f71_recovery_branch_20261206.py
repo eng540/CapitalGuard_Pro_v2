@@ -167,4 +167,7 @@ async def test_dispatcher_callback_single_answer_matrix(monkeypatch, db_session,
     answers = [p for ep, p in tg.sent if ep == "answerCallbackQuery"]
     assert len(answers) == 1
     assert bool(answers[0].get("show_alert")) is alert
+    if data == "fwd_parse:cf:activate":
+        assert "انتهت جلسة المراجعة" in answers[0].get("text", "")
+        assert not [1 for ep, _ in tg.sent if ep == "editMessageText"]
     assert not tg.errors
