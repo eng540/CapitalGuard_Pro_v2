@@ -173,12 +173,22 @@ export async function runWebDbMerge(env: NodeJS.ProcessEnv = process.env): Promi
   const source = new Pool({ connectionString: sourceUrl, max: 1, connectionTimeoutMillis: 10_000, query_timeout: 30_000 });
   try {
     await target.query(DDL);
+    const switched = databaseUrlIsMerged(env);
+    if (switched) {
+      const appUrl = new URL(env.DATABASE_URL ?? "");
+      if (appUrl.hostname !== targetUrl.hostname || appUrl.port !== targetUrl.port) {
+        throw new Error("DATABASE_URL does not point at the merged database host");
+      }
+    }
     // Rollback mode: copy the merged database back into the old one before
     // DATABASE_URL is switched back, so post-switch writes are not lost and
     // deleted sessions are not resurrected.
     if (env.WEB_DB_MERGE_ROLLBACK === "1") {
-      const counts = await syncWebTables(target, source, null);
+      // Delete the marker first: death after this point simply retries the
+      // rollback sync on next boot, never leaves copied data with a stale
+      // completed marker.
       await target.query("DELETE FROM web_db_merge_state WHERE id = 1");
+      const counts = await syncWebTables(target, source, null);
       console.log(`[Web DB Merge] rollback sync completed counts=${JSON.stringify(counts)}`);
       throw new Error(
         "web db merge rollback sync done; switch DATABASE_URL back and redeploy without WEB_DB_MERGE_ROLLBACK"
@@ -197,13 +207,6 @@ export async function runWebDbMerge(env: NodeJS.ProcessEnv = process.env): Promi
     // the merged database, before the server listens: delta upserts plus
     // deletion of rows removed from the source, content-hash verified, and
     // the completion marker written in the same target transaction.
-    const switched = databaseUrlIsMerged(env);
-    if (switched) {
-      const appUrl = new URL(env.DATABASE_URL ?? "");
-      if (appUrl.hostname !== targetUrl.hostname || appUrl.port !== targetUrl.port) {
-        throw new Error("DATABASE_URL does not point at the merged database host");
-      }
-    }
     const counts = await syncWebTables(source, target, switched ? "completed" : "prepared");
     console.log(
       `[Web DB Merge] ${switched ? "completed" : "prepared"} counts=${JSON.stringify(counts)}`
@@ -214,7 +217,7 @@ export async function runWebDbMerge(env: NodeJS.ProcessEnv = process.env): Promi
   }
 }
 
-type Queryable = Pick<Pool, "query">;
+type Queryable = { query: (text: string, params?: unknown[]) => Promise<{ rows: Record<string, string>[] }> };
 
 /**
  * Full content sync of the web_* tables from one database to the other:
@@ -232,12 +235,14 @@ async function syncWebTables(
   try {
     dst = await to.connect();
     src = await from.connect();
-    await src.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
-    await dst.query("BEGIN");
+    const srcClient = src;
+    const dstClient = dst;
+    await srcClient.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    await dstClient.query("BEGIN");
     const counts: Record<string, number> = {};
     const snapshot: Record<string, { names: string[]; types: string[]; rows: Record<string, unknown>[] }> = {};
     for (const table of WEB_TABLES) {
-      const cols = await src.query(
+      const cols = await srcClient.query(
         `SELECT a.attname AS column_name,
                 format_type(a.atttypid, a.atttypmod) AS pg_type
            FROM pg_attribute a
@@ -257,7 +262,7 @@ async function syncWebTables(
         names.length === 0
           ? []
           : (
-              await src.query(
+              await srcClient.query(
                 `SELECT ${names.map(n => `${quoteIdent(n)}::text AS ${quoteIdent(n)}`).join(", ")} FROM ${quoteIdent(table)}`
               )
             ).rows;
@@ -271,7 +276,7 @@ async function syncWebTables(
       if (names.length === 0) continue;
       const keep = rows.map(r => r.id);
       const cast = table === "web_sessions" ? "text[]" : "int[]";
-      await dst.query(
+      await dstClient.query(
         `DELETE FROM ${quoteIdent(table)} WHERE NOT ("id" = ANY($1::${cast}))`,
         [keep]
       );
@@ -288,7 +293,7 @@ async function syncWebTables(
         const placeholders = names
           .map((_, i) => `$${i + 1}::${types[i]}`)
           .join(", ");
-        await dst.query(
+        await dstClient.query(
           `INSERT INTO ${quoteIdent(table)} (${names.map(quoteIdent).join(", ")})
            VALUES (${placeholders})
            ON CONFLICT (id) DO UPDATE SET ${updates}`,
@@ -296,45 +301,45 @@ async function syncWebTables(
         );
       }
       if (names.includes("id") && table !== "web_sessions") {
-        await dst.query(
+        await dstClient.query(
           `SELECT setval(pg_get_serial_sequence($1, 'id'), COALESCE((SELECT MAX(id) FROM ${quoteIdent(table)}), 1))`,
           [table]
         );
       }
-      const srcHash = await tableHash(src, table, names);
-      const dstHash = await tableHash(dst, table, names);
+      const srcHash = await tableHash(srcClient, table, names);
+      const dstHash = await tableHash(dstClient, table, names);
       if (srcHash !== dstHash) {
         throw new Error(`web db merge content mismatch ${table}`);
       }
     }
     // Carry drizzle migration history so db:migrate stays a no-op after switch.
-    const mig = await src.query(
+    const mig = await srcClient.query(
       "SELECT 1 FROM information_schema.tables WHERE table_schema = 'drizzle' AND table_name = '__drizzle_migrations'"
     );
     if ((mig.rowCount ?? 0) > 0) {
-      await dst.query("CREATE SCHEMA IF NOT EXISTS drizzle");
-      await dst.query(
+      await dstClient.query("CREATE SCHEMA IF NOT EXISTS drizzle");
+      await dstClient.query(
         `CREATE TABLE IF NOT EXISTS drizzle.__drizzle_migrations (
            id serial PRIMARY KEY, hash text NOT NULL, created_at bigint)`
       );
-      const rows = await src.query("SELECT hash, created_at FROM drizzle.__drizzle_migrations");
+      const rows = await srcClient.query("SELECT hash, created_at FROM drizzle.__drizzle_migrations");
       for (const row of rows.rows) {
-        await dst.query(
+        await dstClient.query(
           "INSERT INTO drizzle.__drizzle_migrations (hash, created_at) SELECT $1, $2 WHERE NOT EXISTS (SELECT 1 FROM drizzle.__drizzle_migrations WHERE hash = $1)",
           [row.hash, row.created_at]
         );
       }
     }
     if (markerPhase) {
-      await dst.query(
+      await dstClient.query(
         `INSERT INTO web_db_merge_state (id, source_counts) VALUES (1, $1)
          ON CONFLICT (id) DO UPDATE SET source_counts = EXCLUDED.source_counts,
            completed_at = now()`,
         [JSON.stringify({ ...counts, phase: markerPhase })]
       );
     }
-    await dst.query("COMMIT");
-    await src.query("COMMIT");
+    await dstClient.query("COMMIT");
+    await srcClient.query("COMMIT");
     return counts;
   } catch (error) {
     await dst?.query("ROLLBACK").catch(() => undefined);
