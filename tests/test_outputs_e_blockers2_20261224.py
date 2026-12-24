@@ -200,7 +200,9 @@ async def test_limit_unproven_share_never_closes_either_path(
 @pytest.mark.parametrize("label,kwargs,share", [
     # Matching documented exit counted once (accepted parity case).
     ("matching-partial", dict(
-        targets=[None], partial=(TP1, "99.999")), "99.999"),
+        targets=[None], partial=(TP1, "99.999"),
+        tp_extra={"revision": REVISION, "sequence": 7},
+        partial_extra={"sequence": 7, "target_index": 1}), "99.999"),
     # Written share is the evidence; no partial needed.
     ("written", dict(
         targets=[{"price": TP1, "close_percent": "99.999"}]), "99.999"),
@@ -278,9 +280,11 @@ def _plan_rec(session, tg_id, ref, proofs, *, targets=None, final_index=1,
         status=RecommendationStatusEnum.ACTIVE,
         open_size_percent=Decimal("0.00"),
         native_order_kind="PLAN", native_acceptance_revision=REVISION,
-        entry_plan_terms=plan_terms if plan_terms is not None else _plan_terms(
+        entry_plan_terms=(None if plan_terms is False else
+                          plan_terms if plan_terms is not None
+                          else _plan_terms(
             [{"kind": "LIMIT", "price": ENTRY, "weight": "100",
-              "price_to": None}]))
+              "price_to": None}])))
     session.add(rec)
     session.flush()
     if fills is None:
@@ -504,7 +508,9 @@ async def test_limit_share_conflict_is_unproven_either_path(
     ("all-agree", dict(
         targets=[{"price": TP1, "close_percent": "99.999"}],
         partial=(TP1, "99.999"), tp_amount="99.999",
-        tp_extra={"lifecycle_close_percent": "99.999"}), "99.999", 1),
+        tp_extra={"lifecycle_close_percent": "99.999",
+                  "revision": REVISION, "sequence": 7},
+        partial_extra={"sequence": 7, "target_index": 1}), "99.999", 1),
     # Dust boundary: written final 33.333% after a documented
     # 66.667% exit; the writer's stored-scale amount is 33.33%.
     ("dust-lifecycle", dict(
@@ -825,15 +831,19 @@ async def test_limit_invalid_or_linked_partial_is_unproven_either_path(
         targets=[{"price": "1925", "close_percent": "66.667"},
                  {"price": TP1, "close_percent": "33.333"}],
         partial=("1925", "66.667"), tp_amount="33.333",
+        tp_extra={"revision": REVISION, "sequence": 7},
         extra_partials=[(TP1, None,
-                         {"lifecycle_close_percent": "33.33"})],
+                         {"lifecycle_close_percent": "33.33",
+                          "sequence": 7, "target_index": 2})],
         final_index=2), "33.333", 2),
     ("dust-partial-both-scales", dict(
         targets=[{"price": "1925", "close_percent": "66.667"},
                  {"price": TP1, "close_percent": "33.333"}],
         partial=("1925", "66.667"), tp_amount="33.333",
+        tp_extra={"revision": REVISION, "sequence": 7},
         extra_partials=[(TP1, "33.333",
-                         {"lifecycle_close_percent": "33.33"})],
+                         {"lifecycle_close_percent": "33.33",
+                          "sequence": 7, "target_index": 2})],
         final_index=2), "33.333", 2),
 ])
 async def test_limit_sound_dust_partial_closes_either_path(

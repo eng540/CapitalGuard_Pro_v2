@@ -68,13 +68,15 @@ def _native_rec(session, tg_id, ref, *, with_partial=True):
     session.flush()
     events = [RecommendationEvent(
         recommendation_id=rec.id, event_type="TP1_HIT",
-        event_data={"price": float(TP1), "mode": "NATIVE_LIMIT"})]
+        event_data={"price": float(TP1), "mode": "NATIVE_LIMIT",
+                    "revision": REVISION, "sequence": 7})]
     if with_partial:
         events.append(RecommendationEvent(
             recommendation_id=rec.id, event_type="PARTIAL",
             event_data={"price": float(TP1),
                         "original_close_percent": "99.999",
-                        "mode": "NATIVE_LIMIT", "revision": REVISION}))
+                        "mode": "NATIVE_LIMIT", "revision": REVISION,
+                        "sequence": 7, "target_index": 1}))
     session.add_all(events)
     session.commit()
     return rec

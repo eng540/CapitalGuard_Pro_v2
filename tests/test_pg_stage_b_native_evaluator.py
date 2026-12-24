@@ -513,8 +513,16 @@ def test_native_terminal_target_allocates_remaining_share_once(factory, side, ta
     ('35.123', False, 'missing'), ('35.123', False, 'late-full')])
 def test_native_fractional_allocation_reloads_without_repricing(factory, part, legacy, mismatch):
     remaining = Decimal(100) - Decimal(part)
-    rid = _accept(factory, 'LONG', targets=[{'price': '120', 'close_percent': float(part)},
-                                           {'price': '130', 'close_percent': float(remaining)}])
+    # Creation now refuses a finer-than-stored share at preview, so a
+    # fractional allocation can only be a legacy stored row: accept at
+    # storable shares, then store the legacy finer targets directly.
+    # The native reload/execution contract under test is unchanged.
+    rid = _accept(factory, 'LONG', targets=[{'price': '120', 'close_percent': 35.12},
+                                           {'price': '130', 'close_percent': 64.88}])
+    with factory.begin() as session:
+        session.get(Recommendation, rid).targets = [
+            {'price': '120', 'close_percent': float(part)},
+            {'price': '130', 'close_percent': float(remaining)}]
     stored, window, points = _fixture(factory, rid, 'LONG', '100')
     with factory.begin() as session:
         row = session.get(Recommendation, rid)

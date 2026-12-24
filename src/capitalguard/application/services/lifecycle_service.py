@@ -1119,9 +1119,12 @@ class LifecycleService:
         stated revision never differs from the hit's, and a partial
         sharing the hit's sequence is that hit's own allocation —
         at another price it is conflicting evidence, never an
-        independent exit completing 100%. A native partial counted
-        as the final allocation must match the hit on target,
-        revision, sequence and price on every field either states.
+        independent exit completing 100%. A partial counted as the
+        final allocation must prove its linkage outright: native
+        type, current revision, and a sequence stated on both the
+        partial and the hit and equal — no type, no revision, or
+        no sequence on either side is unproven, with no close and
+        no return; the fully documented partial remains.
 
         Returns exits (recorded partials in order, final exit appended
         only when not already recorded), final_share, append_pct (the
@@ -1286,6 +1289,13 @@ class LifecycleService:
             if hit_revisions and row['revision'] is not None \
                     and row['revision'] not in hit_revisions:
                 conflict = True
+            if native_mode is not None and mode is None:
+                # A partial with no recorded type at all proves no
+                # allocation of this acceptance, prior or final:
+                # absence of linkage is unproven, never a return.
+                # A documented manual/auto partial keeps its type
+                # and stays an independent exit below.
+                conflict = True
             if native_mode is not None \
                     and isinstance(mode, str) \
                     and mode.startswith('NATIVE_'):
@@ -1416,22 +1426,31 @@ class LifecycleService:
                     already_recorded = True
                     break
         for row in exit_rows:
-            # A native partial counted as the final allocation —
-            # linked, recorded-final, or the sole matching evidence
-            # for an unstated share — must prove it is this hit's
-            # exit: same target, revision and price (above), and
-            # the hit's sequence whenever either side states one.
+            # A partial counted as the final allocation — linked,
+            # recorded-final, or the sole matching evidence for an
+            # unstated share — must prove it is this hit's exit in
+            # the native writers: the native type, the current
+            # revision, and a sequence stated on BOTH sides and
+            # equal, against a hit carrying that same type,
+            # revision and sequence. A partial with no type or no
+            # revision, or with no sequence on either side, has no
+            # proved linkage: unproven, no close and no return.
+            # The fully documented partial remains counted once.
             counted_final = row['partial'] and final_share > 0 and (
                 row['linked'] or row['recorded_final']
                 or (_to_decimal(row['price']) == settle
                     and row['pct'] == final_share
                     and row['explicit_target'] in (None, index)))
-            if counted_final and native_mode is not None \
-                    and isinstance(row['mode'], str) \
-                    and row['mode'].startswith('NATIVE_') \
-                    and (row['sequence'] is not None or hit_sequences) \
-                    and not any(_same_sequence(row['sequence'], sequence)
-                                for sequence in hit_sequences):
+            if counted_final and native_mode is not None and (
+                    row['mode'] != native_mode
+                    or revision is None
+                    or row['revision'] != revision
+                    or not any(
+                        hit['mode'] == native_mode
+                        and hit['revision'] == revision
+                        and _same_sequence(row['sequence'],
+                                           hit['sequence'])
+                        for hit in hit_linkage)):
                 conflict = True
 
         # No silent precedence: every share source must agree with
@@ -3120,25 +3139,35 @@ class LifecycleService:
                             # does not follow from the fill prices
                             # (1880 fill, 1900 basis) is conflicting
                             # proof, however consistently the exits
-                            # restate it.
+                            # restate it. Recovery therefore needs
+                            # the trusted plan terms themselves, in
+                            # the canonical form the writer stored,
+                            # with fills and exits of this same
+                            # revision proving against them: with
+                            # the terms absent or untrusted, leg
+                            # weights and permitted prices are
+                            # unknown — two fills at 1900/1880 could
+                            # restate any basis between them, and a
+                            # 2000 fill could pass unchecked — so
+                            # there is no close and no return.
                             from capitalguard.domain.entry_plan import (
                                 EntryPlan)
                             _terms = getattr(
                                 rec_orm, 'entry_plan_terms', None)
-                            _plan = None
-                            if isinstance(_terms, dict):
-                                try:
-                                    _plan = EntryPlan.from_terms(
-                                        _terms.get('legs'),
-                                        _terms.get('close_interval_ms'),
-                                        _terms.get(
-                                            'close_inclusive', True))
-                                except (ArithmeticError, TypeError,
-                                        ValueError):
-                                    return None
+                            if not isinstance(_terms, dict):
+                                return None
+                            try:
+                                _plan = EntryPlan.from_terms(
+                                    _terms['legs'],
+                                    _terms['close_interval_ms'],
+                                    _terms['close_inclusive'])
+                            except (ArithmeticError, KeyError, TypeError,
+                                    ValueError):
+                                return None
+                            if _plan.as_terms() != _terms:
+                                return None
                             _fills = []
                             _filled_legs = {}
-                            _fill_prices = []
                             _fill_ids = set()
                             _last_fill_position = None
                             _derived_basis = None
@@ -3197,9 +3226,7 @@ class LifecycleService:
                                 _leg = _effect.get('leg')
                                 if (type(_leg) is not int
                                         or _leg in _filled_legs
-                                        or not 0 <= _leg < (
-                                            len(_plan.legs)
-                                            if _plan is not None else 2)
+                                        or not 0 <= _leg < len(_plan.legs)
                                         or _effect.get('target') is not None
                                         or _effect.get(
                                             'close_share') is not None
@@ -3239,47 +3266,26 @@ class LifecycleService:
                                     _effect_price
                                     if _effect_price is not None
                                     else _data_price)
-                                if _plan is not None:
-                                    if (_fill_price <= 0
-                                            or not _plan.legs[_leg]
-                                            .permits_fill_price(
-                                                _fill_price)):
-                                        return None
-                                    _filled_legs[_leg] = _fill_price
-                                    _derived_funded = sum(
-                                        _plan.legs[_index].share
-                                        for _index in _filled_legs)
-                                    _derived_basis = sum(
-                                        _plan.legs[_index].share * _price
-                                        for _index, _price
-                                        in _filled_legs.items()
-                                    ) / _derived_funded
-                                    if (_to_decimal(
-                                            _data.get('entry_basis'))
-                                            != _derived_basis
-                                            or _to_decimal(
-                                                _data.get('funded_share'))
-                                            != _derived_funded):
-                                        return None
-                                elif _effect_price is not None \
-                                        or _data_price is not None:
-                                    if _fill_price <= 0:
-                                        return None
-                                    _fill_prices.append(_fill_price)
-                                    # Without plan terms the leg
-                                    # shares are unknown, but a
-                                    # weighted basis still lies
-                                    # between the fill prices — a
-                                    # single 1880 fill never derives
-                                    # a 1900 basis.
-                                    if not (min(_fill_prices)
-                                            <= _to_decimal(
-                                                _data.get('entry_basis'))
-                                            <= max(_fill_prices)):
-                                        return None
-                                    _filled_legs[_leg] = _fill_price
-                                else:
-                                    _filled_legs[_leg] = None
+                                if (_fill_price <= 0
+                                        or not _plan.legs[_leg]
+                                        .permits_fill_price(_fill_price)):
+                                    return None
+                                _filled_legs[_leg] = _fill_price
+                                _derived_funded = sum(
+                                    _plan.legs[_index].share
+                                    for _index in _filled_legs)
+                                _derived_basis = sum(
+                                    _plan.legs[_index].share * _price
+                                    for _index, _price
+                                    in _filled_legs.items()
+                                ) / _derived_funded
+                                if (_to_decimal(
+                                        _data.get('entry_basis'))
+                                        != _derived_basis
+                                        or _to_decimal(
+                                            _data.get('funded_share'))
+                                        != _derived_funded):
+                                    return None
                                 _fills.append(_data)
                             if not _fills:
                                 return None
@@ -3289,8 +3295,7 @@ class LifecycleService:
                                     or _to_decimal(_last_fill.get(
                                         'funded_share')) != funded_share):
                                 return None
-                            if _plan is not None and (
-                                    _derived_basis != entry_basis
+                            if (_derived_basis != entry_basis
                                     or _derived_funded != funded_share):
                                 return None
                             exits = []

@@ -234,9 +234,16 @@ async def test_plan_transition_replies_are_bound_ordered_and_dispatched_once(pla
     analyst_chat = (db.query(User.telegram_user_id)
                     .join(Recommendation, Recommendation.analyst_id == User.id)
                     .filter(Recommendation.id == rec_id).scalar())
-    private = (db.query(PublicationDelivery)
-               .filter_by(recommendation_id=rec_id, operation='FOLLOWER_NOTICE')
-               .order_by(PublicationDelivery.id).all())
+    private_all = (db.query(PublicationDelivery)
+                   .filter_by(recommendation_id=rec_id, operation='FOLLOWER_NOTICE')
+                   .order_by(PublicationDelivery.id).all())
+    # Beside the plan-transition notices, delivering the CREATE sends
+    # the analyst one private publication confirmation (no plan event).
+    confirmations = [r for r in private_all
+                     if not r.payload_json.get('plan_event_id')]
+    assert len(confirmations) == 1
+    assert 'نُشرت توصية' in confirmations[0].payload_json['text']
+    private = [r for r in private_all if r.payload_json.get('plan_event_id')]
     assert [r.payload_json['plan_event_id'] for r in private] == [ev.id for ev in events]
     assert all(r.telegram_channel_id == analyst_chat and r.status == 'PENDING'
                and r.payload_json['supersede_scope'] == f'analyst:{rec_id}' for r in private)

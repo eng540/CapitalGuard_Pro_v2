@@ -209,12 +209,15 @@ async def test_native_ordinary_stuck_zero_settles_from_recorded_evidence(db_sess
                                         "contract_price": ENTRY}),
         RecommendationEvent(recommendation_id=rec.id, event_type="TP1_HIT",
                             event_data={"price": float(TP1),
-                                        "mode": "NATIVE_BREAKOUT"}),
+                                        "mode": "NATIVE_BREAKOUT",
+                                        "revision": "rev-stuck",
+                                        "sequence": 7}),
         RecommendationEvent(recommendation_id=rec.id, event_type="PARTIAL",
                             event_data={"price": float(TP1),
                                         "original_close_percent": "99.999",
                                         "mode": "NATIVE_BREAKOUT",
-                                        "revision": "rev-stuck"}),
+                                        "revision": "rev-stuck",
+                                        "sequence": 7, "target_index": 1}),
     ])
     db_session.commit()
     life = _life()
@@ -405,12 +408,15 @@ async def test_native_stuck_settlement_uses_native_writer(db_session, monkeypatc
     db_session.add_all([
         RecommendationEvent(recommendation_id=rec.id, event_type="TP1_HIT",
                             event_data={"price": float(TP1),
-                                        "mode": "NATIVE_BREAKOUT"}),
+                                        "mode": "NATIVE_BREAKOUT",
+                                        "revision": "rev-native-stuck",
+                                        "sequence": 7}),
         RecommendationEvent(recommendation_id=rec.id, event_type="PARTIAL",
                             event_data={"price": float(TP1),
                                         "original_close_percent": "99.999",
                                         "mode": "NATIVE_BREAKOUT",
-                                        "revision": "rev-native-stuck"}),
+                                        "revision": "rev-native-stuck",
+                                        "sequence": 7, "target_index": 1}),
     ])
     db_session.commit()
     life = _life()
@@ -577,12 +583,15 @@ async def test_native_ordinary_null_target_uses_recorded_partial(db_session):
     db_session.add_all([
         RecommendationEvent(recommendation_id=rec.id, event_type="TP1_HIT",
                             event_data={"price": float(TP1),
-                                        "mode": "NATIVE_LIMIT"}),
+                                        "mode": "NATIVE_LIMIT",
+                                        "revision": "rev-null-native",
+                                        "sequence": 7}),
         RecommendationEvent(recommendation_id=rec.id, event_type="PARTIAL",
                             event_data={"price": float(TP1),
                                         "original_close_percent": "99.999",
                                         "mode": "NATIVE_LIMIT",
-                                        "revision": "rev-null-native"}),
+                                        "revision": "rev-null-native",
+                                        "sequence": 7, "target_index": 1}),
     ])
     db_session.commit()
     life = _life()
