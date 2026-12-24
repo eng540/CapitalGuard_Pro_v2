@@ -195,6 +195,16 @@ export async function runWebDbMerge(env: NodeJS.ProcessEnv = process.env): Promi
       if (!switched) {
         throw new Error("web db merge rollback requires DATABASE_URL still on merged database");
       }
+      const prior = await target.query(
+        "SELECT source_counts FROM web_db_merge_state WHERE id = 1"
+      );
+      const priorPhase =
+        (prior.rowCount ?? 0) > 0 ? prior.rows[0].source_counts?.phase : undefined;
+      if (priorPhase !== "completed" && priorPhase !== "rollback") {
+        throw new Error(
+          `web db merge rollback refused before completed switch (phase=${priorPhase ?? "none"})`
+        );
+      }
       // Persistent rollback-in-progress state first: death after this point
       // blocks any normal forward copy until the reverse sync completes,
       // even if the rollback flag is removed meanwhile.
@@ -391,7 +401,7 @@ async function tableHash(db: Queryable, table: string, names: string[]): Promise
 /** Never take the working Web down for the one-time merge. */
 export async function runWebDbMergeSafely(env: NodeJS.ProcessEnv = process.env): Promise<void> {
   if (!mergeConfigured(env)) {
-    if (env.WEB_DB_MERGE_ARMED === "1" && env.WEB_DB_MERGE_DONE !== "1") {
+    if (env.WEB_DB_MERGE_ARMED === "1") {
       throw new Error("web db merge armed but merge variables are missing");
     }
     if (env.WEB_DB_MERGE_ROLLBACK === "1") {
@@ -414,6 +424,12 @@ export async function runWebDbMergeSafely(env: NodeJS.ProcessEnv = process.env):
     const switched = databaseUrlIsMerged(env);
     const rollbackInProgress =
       error instanceof Error && error.message.includes("rollback in progress");
-    if (switched || env.WEB_DB_MERGE_ROLLBACK === "1" || rollbackInProgress) throw error;
+    if (
+      switched ||
+      env.WEB_DB_MERGE_ROLLBACK === "1" ||
+      rollbackInProgress ||
+      env.WEB_DB_MERGE_ARMED === "1"
+    )
+      throw error;
   }
 }
