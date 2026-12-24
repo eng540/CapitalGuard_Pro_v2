@@ -219,17 +219,118 @@ def _notice_event_time(payload, row=None):
     return _utc(getattr(row, 'created_at', None))
 
 
+def _payload_time(payload, key):
+    """One stamped time from a payload, or None when absent/unreadable."""
+    value = payload.get(key) if isinstance(payload, dict) else None
+    if isinstance(value, datetime):
+        return _utc(value)
+    if isinstance(value, str) and value:
+        try:
+            return _utc(datetime.fromisoformat(value.replace('Z', '+00:00')))
+        except ValueError as exc:
+            _log_swallowed(logger, 'publication_outbox:edit_group_time_parse',
+                           exc, level=logging.DEBUG)
+    return None
+
+
+def _edit_group_span(payload, row=None):
+    """(earliest, latest) edit occurrence inside one grouped notice.
+
+    The earliest is the group's single window anchor: it is stamped
+    when edits merge (``edit_group_first_at``) and never slides to
+    the latest edit, so a chain of edits 40 seconds apart cannot
+    stretch one notice past the 60-second window. A notice saved
+    before the stamp existed spans only its own occurrence."""
+    first = _payload_time(payload, 'edit_group_first_at')
+    last = _payload_time(payload, 'edit_group_last_at')
+    own = _notice_event_time(payload, row)
+    first = first if first is not None else own
+    last = last if last is not None else own
+    if first is None or last is None:
+        known = first if first is not None else last
+        return known, known
+    return min(first, last), max(first, last)
+
+
+def _edit_group_members(payload, row=None):
+    """The individual edits inside one grouped notice, oldest first,
+    each with its own occurrence/order stamps. A notice saved before
+    members were recorded is its own single member. Members let a
+    later-arriving older edit regroup pending notices onto the same
+    anchored partition the successful-deposit path would have made,
+    instead of the partition depending on arrival order."""
+    members = payload.get('edit_group_members') if isinstance(payload, dict) else None
+    if isinstance(members, list) and members:
+        normalized = []
+        for member in members:
+            if not isinstance(member, dict):
+                continue
+            normalized.append({
+                'at': member.get('at'),
+                'seq': member.get('seq') if type(member.get('seq')) is int else None,
+                'intent_id': (member.get('intent_id')
+                              if type(member.get('intent_id')) is int else None),
+                'watermark': (member.get('watermark')
+                              if type(member.get('watermark')) is int else None),
+                'recovered': bool(member.get('recovered')),
+                'text': str(member.get('text') or ''),
+                'edits': [dict(edit) for edit in member.get('edits') or []
+                          if isinstance(edit, dict)],
+            })
+        if normalized:
+            return normalized
+    payload = payload if isinstance(payload, dict) else {}
+    at = _notice_event_time(payload, row)
+    return [{
+        'at': at.isoformat() if at is not None else None,
+        'seq': (payload.get('notice_event_seq')
+                if type(payload.get('notice_event_seq')) is int else None),
+        'intent_id': (payload.get('notice_intent_id')
+                      if type(payload.get('notice_intent_id')) is int else None),
+        'watermark': (payload.get('notice_event_watermark')
+                      if type(payload.get('notice_event_watermark')) is int else None),
+        'recovered': bool(payload.get('recovered_notice_intent')),
+        'text': str(payload.get('text') or ''),
+        'edits': [dict(edit) for edit in payload.get('edits') or []
+                  if isinstance(edit, dict)],
+    }]
+
+
+def _member_time(member):
+    return _payload_time(member, 'at')
+
+
+def _stamp_edit_group(payload, row=None):
+    """Record a single edit notice's group anchor/members on its
+    payload, so every later merge or regrouping judges the whole
+    span. Already-grouped payloads are returned unchanged."""
+    if not _is_edit_notice(payload) or payload.get('edit_group_members'):
+        return payload
+    first, last = _edit_group_span(payload, row)
+    stamped = {**payload, 'edit_group_members': _edit_group_members(payload, row)}
+    if first is not None:
+        stamped['edit_group_first_at'] = first.isoformat()
+    if last is not None:
+        stamped['edit_group_last_at'] = last.isoformat()
+    return stamped
+
+
 def _edits_within_group_window(new_payload, old_payload,
                                new_row=None, old_row=None) -> bool:
-    """Analyst edits group only when they occurred inside the
-    60-second window. Recovery enqueueing two edits in one sweep does
+    """Analyst edits group only while the merged notice's whole span
+    — earliest anchor to latest edit — stays inside the 60-second
+    window, on the successful-deposit path and in recovery alike.
+    Comparing only against the surviving notice's latest edit slid
+    the window: edits at 0/40/80 seconds merged pairwise into one
+    notice spanning 80. Recovery enqueueing edits in one sweep does
     not move their occurrence together; unknown occurrence keeps the
     established grouping (recovered/saved rows carry a time)."""
-    new_at = _notice_event_time(new_payload, new_row)
-    old_at = _notice_event_time(old_payload, old_row)
-    if new_at is None or old_at is None:
+    new_first, new_last = _edit_group_span(new_payload, new_row)
+    old_first, old_last = _edit_group_span(old_payload, old_row)
+    if None in (new_first, new_last, old_first, old_last):
         return True
-    return abs((new_at - old_at).total_seconds()) <= ANALYST_EDIT_GROUP_SECONDS
+    span = (max(new_last, old_last) - min(new_first, old_first)).total_seconds()
+    return span <= ANALYST_EDIT_GROUP_SECONDS
 
 
 def _sequence_exempt(payload):
@@ -535,16 +636,20 @@ class PublicationOutboxService:
                 self._supersede_unpublished(session, delivery)
                 if _is_edit_notice(delivery_payload):
                     # Analyst edits group for a proven 60-second window
-                    # from when the edit occurred: the merged
-                    # before/after notice is the only one sent. A
-                    # recovered edit whose window already elapsed is
-                    # due at once, ordered by occurrence against any
-                    # separate edit recovered beside it.
+                    # anchored at the group's earliest edit: the merged
+                    # before/after notice is due 60 seconds after that
+                    # anchor, never 60 seconds after its latest edit
+                    # (a later edit joining the group does not push the
+                    # send out, and one past the anchor starts its own
+                    # group). A recovered edit whose window already
+                    # elapsed is due at once, ordered by occurrence
+                    # against any separate edit recovered beside it.
                     now = datetime.now(timezone.utc)
-                    event_at = _notice_event_time(delivery_payload)
-                    due = (event_at + timedelta(
+                    anchor, _last = _edit_group_span(delivery.payload_json,
+                                                     delivery)
+                    due = (anchor + timedelta(
                         seconds=ANALYST_EDIT_GROUP_SECONDS)
-                        if event_at is not None else now + timedelta(
+                        if anchor is not None else now + timedelta(
                             seconds=ANALYST_EDIT_GROUP_SECONDS))
                     delivery.next_attempt_at = min(
                         due, now + timedelta(seconds=ANALYST_EDIT_GROUP_SECONDS))
@@ -657,12 +762,21 @@ class PublicationOutboxService:
         return None
 
     @staticmethod
-    def _merge_edit_payloads(new_payload, old_payload):
-        """One grouped analyst-edit notice: first before, last after, per field."""
+    def _group_payload(base_payload, members):
+        """One grouped analyst-edit notice rebuilt from its member
+        edits in occurrence order: first before, last after, per
+        field; the window anchor is the earliest member and the
+        order stamps are the latest member's, so the same members
+        always rebuild the same notice whichever path grouped them."""
+        members = sorted(
+            members,
+            key=lambda member: (_member_time(member) is None,
+                                _member_time(member),
+                                member.get('seq') or 0))
         merged = {}
         order = []
-        for payload in (old_payload or {}, new_payload or {}):
-            for edit in payload.get('edits') or []:
+        for member in members:
+            for edit in member.get('edits') or []:
                 if not isinstance(edit, dict) or not edit.get('field'):
                     continue
                 field = edit['field']
@@ -674,17 +788,64 @@ class PublicationOutboxService:
                     if edit.get('label'):
                         merged[field]['label'] = edit['label']
         edits = [merged[field] for field in order]
+        payload = {**(base_payload or {}),
+                   'edit_group_members': [
+                       {key: value for key, value in member.items()
+                        if not key.startswith('_')}
+                       for member in members]}
+        payload.pop('superseded_by', None)
+        times = [at for at in (_member_time(member) for member in members)
+                 if at is not None]
+        if times:
+            payload['edit_group_first_at'] = min(times).isoformat()
+            payload['edit_group_last_at'] = max(times).isoformat()
+            payload['notice_event_at'] = max(times).isoformat()
+        seqs = [member['seq'] for member in members
+                if type(member.get('seq')) is int]
+        if seqs:
+            payload['notice_event_seq'] = max(seqs)
+            latest = max(members, key=lambda member: member.get('seq') or 0)
+            if type(latest.get('intent_id')) is int:
+                payload['notice_intent_id'] = latest['intent_id']
+            else:
+                payload.pop('notice_intent_id', None)
+        else:
+            payload.pop('notice_event_seq', None)
+            payload.pop('notice_intent_id', None)
+        watermarks = [member['watermark'] for member in members
+                      if type(member.get('watermark')) is int]
+        if watermarks:
+            payload['notice_event_watermark'] = max(watermarks)
+        else:
+            payload.pop('notice_event_watermark', None)
+        if any(member.get('recovered') for member in members):
+            payload['recovered_notice_intent'] = True
+        else:
+            payload.pop('recovered_notice_intent', None)
         if not edits:
-            return new_payload
+            payload['text'] = str(members[-1].get('text')
+                                  or payload.get('text') or '')
+            return payload
         phrases = []
         for edit in edits:
             if edit.get('before') is not None and edit.get('after') is not None:
                 phrases.append(f"{edit.get('label') or edit['field']} من {edit['before']} إلى {edit['after']}")
             else:
                 phrases.append(str(edit.get('label') or edit['field']))
-        text = str(new_payload.get('text') or '')
+        text = str(members[-1].get('text') or payload.get('text') or '')
         head = text.split(' — ')[0] if ' — ' in text else text
-        return {**new_payload, 'edits': edits, 'text': f"{head} — {' · '.join(phrases)}"}
+        payload['edits'] = edits
+        payload['text'] = f"{head} — {' · '.join(phrases)}"
+        return payload
+
+    @classmethod
+    def _merge_edit_payloads(cls, new_payload, old_payload):
+        """Merge two edit notices into one anchored group, keeping
+        every member edit so the group can be regrouped exactly if
+        an older edit arrives later."""
+        members = (_edit_group_members(old_payload)
+                   + _edit_group_members(new_payload))
+        return cls._group_payload(new_payload, members)
 
     @staticmethod
     def _scope_family_matches(scope, other, *, newer: bool) -> bool:
@@ -771,6 +932,180 @@ class PublicationOutboxService:
             return row.id <= watermark
         return True
 
+    def _regroup_pending_edits(self, session, delivery, scope, seq, watermark):
+        """Regroup this analyst edit with the still-pending edit
+        notices of its scope onto the one anchored partition: sort
+        every member edit by occurrence, anchor each group at its
+        earliest edit, and admit edits only while the span from the
+        anchor stays inside 60 seconds.
+
+        The partition therefore does not depend on arrival order:
+        edits at 0/40/80 seconds group as (0,40) and (80) whether
+        every deposit succeeded, every deposit failed and recovered,
+        or the first deposit failed while 40/80 already grouped
+        together and the recovered 0 must take the 40 back. Only
+        pending notices Telegram has not been asked to send (or has
+        confirmed rejected) are rewritten, by CAS under a savepoint;
+        a sent/attempted notice is never rewritten, a newer
+        lifecycle notice keeps the established stale rule (the
+        caller falls through), and any doubt falls through to the
+        established merge/separate paths unchanged."""
+        payload = delivery.payload_json or {}
+        if not _is_edit_notice(payload) \
+                or not str(scope or '').startswith('analyst-edit:'):
+            return False
+        rec_id = delivery.recommendation_id
+        if rec_id is None:
+            try:
+                rec_id = int(str(scope).rsplit(':', 1)[1])
+            except (ValueError, IndexError) as exc:
+                _log_swallowed(logger, 'publication_outbox:regroup_scope_parse',
+                               exc, level=logging.DEBUG)
+                return False
+        audience = session.query(PublicationDelivery).filter(
+            PublicationDelivery.id != delivery.id,
+            PublicationDelivery.telegram_channel_id == delivery.telegram_channel_id,
+            PublicationDelivery.operation == delivery.operation,
+            PublicationDelivery.user_trade_id.is_(None),
+            PublicationDelivery.recommendation_id == rec_id,
+        )
+        if seq is not None or type(watermark) is int:
+            # A newer lifecycle notice stales this edit; regrouping
+            # must not resurrect it beside that notice.
+            for row in audience.filter(
+                    PublicationDelivery.id < delivery.id).all():
+                if _sequence_exempt(row.payload_json) \
+                        or _is_edit_notice(row.payload_json):
+                    continue
+                if self._is_newer_notice_event(row, delivery, scope, seq,
+                                               watermark):
+                    return False
+        candidates = []
+        for row in audience.filter(
+                PublicationDelivery.status.in_(
+                    (PublicationDeliveryStatus.PENDING.value,
+                     PublicationDeliveryStatus.RETRY.value))).all():
+            row_payload = row.payload_json or {}
+            if row_payload.get('supersede_scope') != scope \
+                    or not _is_edit_notice(row_payload) \
+                    or _sequence_exempt(row_payload):
+                continue
+            if (row.attempts or 0) > 0 \
+                    and not row_payload.get('retryable_confirmed'):
+                continue
+            members = _edit_group_members(row_payload, row)
+            if any(_member_time(member) is None for member in members):
+                return False
+            for member in members:
+                member['_source'] = row.id
+            candidates.append((row, members))
+        own_members = _edit_group_members(payload, delivery)
+        if any(_member_time(member) is None for member in own_members):
+            return False
+        for member in own_members:
+            member['_source'] = delivery.id
+
+        def _interval(members):
+            times = [_member_time(member) for member in members]
+            return min(times), max(times)
+
+        # Only the chain connected to this edit regroups; a far-apart
+        # pending group keeps its row, payload and due untouched.
+        connected = []
+        reach = [_interval(own_members)]
+        remaining = list(candidates)
+        progressed = True
+        while progressed:
+            progressed = False
+            for entry in list(remaining):
+                first, last = _interval(entry[1])
+                if any(first <= known_last + timedelta(
+                        seconds=ANALYST_EDIT_GROUP_SECONDS)
+                        and known_first <= last + timedelta(
+                            seconds=ANALYST_EDIT_GROUP_SECONDS)
+                        for known_first, known_last in reach):
+                    connected.append(entry)
+                    reach.append((first, last))
+                    remaining.remove(entry)
+                    progressed = True
+        if not connected:
+            return False
+        members = sorted(
+            own_members + [member for _row, group in connected
+                           for member in group],
+            key=lambda member: (_member_time(member), member.get('seq') or 0))
+        groups = []
+        for member in members:
+            if groups and (_member_time(member) - _member_time(
+                    groups[-1][0])).total_seconds() \
+                    <= ANALYST_EDIT_GROUP_SECONDS:
+                groups[-1].append(member)
+            else:
+                groups.append([member])
+        rows = [delivery] + [row for row, _group in sorted(
+            connected, key=lambda entry: _interval(entry[1])[0])]
+        if len(groups) > len(rows):
+            return False
+        own_group = next(index for index, group in enumerate(groups)
+                         if any(member['_source'] == delivery.id
+                                for member in group))
+        assignment = {own_group: delivery}
+        spare_rows = [row for row in rows if row is not delivery]
+        for index in range(len(groups)):
+            if index not in assignment:
+                assignment[index] = spare_rows.pop(0)
+        group_row_id = {index: row.id for index, row in assignment.items()}
+        now = datetime.now(timezone.utc)
+        with session.begin_nested() as savepoint:
+            for index, row in assignment.items():
+                if row is delivery:
+                    continue
+                values = {PublicationDelivery.payload_json:
+                          self._group_payload(row.payload_json, groups[index])}
+                if (row.attempts or 0) == 0:
+                    anchor = _member_time(groups[index][0])
+                    values[PublicationDelivery.next_attempt_at] = min(
+                        anchor + timedelta(seconds=ANALYST_EDIT_GROUP_SECONDS),
+                        now + timedelta(seconds=ANALYST_EDIT_GROUP_SECONDS))
+                updated = session.query(PublicationDelivery).filter(
+                    PublicationDelivery.id == row.id,
+                    PublicationDelivery.status.in_(
+                        (PublicationDeliveryStatus.PENDING.value,
+                         PublicationDeliveryStatus.RETRY.value)),
+                ).update(values, synchronize_session=False)
+                if not updated:
+                    savepoint.rollback()
+                    return False
+                session.expire(row)
+            for row in spare_rows:
+                earliest = min(
+                    (member for _r, group in connected if _r is row
+                     for member in group),
+                    key=lambda member: _member_time(member))
+                owner = next(index for index, group in enumerate(groups)
+                             if earliest in group)
+                updated = session.query(PublicationDelivery).filter(
+                    PublicationDelivery.id == row.id,
+                    PublicationDelivery.status.in_(
+                        (PublicationDeliveryStatus.PENDING.value,
+                         PublicationDeliveryStatus.RETRY.value)),
+                ).update(
+                    {PublicationDelivery.status:
+                     PublicationDeliveryStatus.FAILED.value,
+                     PublicationDelivery.last_error: SUPERSEDED,
+                     PublicationDelivery.payload_json:
+                     {**(row.payload_json or {}),
+                      'superseded_by': group_row_id[owner]}},
+                    synchronize_session=False)
+                if not updated:
+                    savepoint.rollback()
+                    return False
+                session.expire(row)
+            delivery.payload_json = self._group_payload(
+                payload, groups[own_group])
+            session.flush()
+        return True
+
     def _supersede_unpublished(self, session, delivery):
         """A newer unpublished event replaces the older one (compound final
         target = one notice; accumulated card edits merge to the latest
@@ -812,6 +1147,18 @@ class PublicationOutboxService:
             except (ValueError, IndexError) as exc:
                 _log_swallowed(logger, 'publication_outbox:analyst_scope_parse',
                                exc, level=logging.DEBUG)
+        if _is_edit_notice(payload):
+            stamped = _stamp_edit_group(payload, delivery)
+            if stamped is not payload:
+                delivery.payload_json = stamped
+                payload = stamped
+            # One anchored grouping rule for the analyst's private
+            # edits, whichever path each deposit took; the paths
+            # below remain the fallback for channel edits, unknown
+            # occurrence, and a newer lifecycle notice.
+            if self._regroup_pending_edits(session, delivery, scope, seq,
+                                           watermark):
+                return
         if scope and (seq is not None or type(watermark) is int):
             newer_query = session.query(PublicationDelivery).filter(
                 PublicationDelivery.id < delivery.id,
@@ -840,29 +1187,31 @@ class PublicationOutboxService:
                      and self._is_newer_notice_event(row, delivery, scope, seq, watermark)]
             if newer:
                 # Analyst edits group, they do not stale each other:
-                # when this older edit is recovered after a newer edit
-                # of the same scope was already saved still unpublished
-                # (both deposits failed inside the grouping window and
-                # recovery enqueues newest first), merge this edit's
-                # content into that pending grouped notice before
-                # dropping this row — dropping it bare sent a message
-                # carrying the newer field only. A newer lifecycle
-                # notice keeps the established rule (the edit is stale
-                # beside it), and an attempted row whose send Telegram
-                # has not confirmed rejected is never rewritten.
-                # Grouping is judged by when the edits occurred: only
-                # a surviving newer edit inside the 60-second window
-                # can accept this edit's content. When no newer row
-                # can accept it — every newer edit occurred outside
-                # the window, or the one inside it is already gone
-                # (merged into a grouped notice anchored outside the
-                # window and dropped, already sent, or attempted
-                # without a confirmed rejection) — this edit stays a
-                # separate message. Edits group, they never stale
-                # each other: dropping it bare here lost the first of
-                # three edits at 0/40/80 seconds, whose second edit
-                # had merged into the third and whose dropped row
-                # then blocked separation while accepting no merge.
+                # when this older edit arrives after a newer edit of
+                # the same scope was already saved still unpublished
+                # and regrouping above could not run (unknown
+                # occurrence, or the newer notice cannot be
+                # rewritten), merge this edit's content into that
+                # pending grouped notice before dropping this row —
+                # dropping it bare sent a message carrying the newer
+                # field only. A newer lifecycle notice keeps the
+                # established rule (the edit is stale beside it), and
+                # an attempted row whose send Telegram has not
+                # confirmed rejected is never rewritten.
+                # Grouping is judged by the anchored span: only a
+                # surviving newer group whose whole span with this
+                # edit stays inside 60 seconds can accept its
+                # content. When no newer row can accept it — every
+                # newer group spans outside the window with this
+                # edit, or the one inside it is already gone (merged
+                # into a grouped notice anchored outside the window
+                # and dropped, already sent, or attempted without a
+                # confirmed rejection) — this edit stays a separate
+                # message. Edits group, they never stale each other:
+                # dropping it bare here lost the first of three edits
+                # at 0/40/80 seconds, whose second edit had merged
+                # into the third and whose dropped row then blocked
+                # separation while accepting no merge.
                 mergeable = [row for row in newer
                              if _is_edit_notice(row.payload_json)
                              and row.status in (
@@ -885,6 +1234,20 @@ class PublicationOutboxService:
                         else -1, row.id))
                     merged = self._merge_edit_payloads(
                         target.payload_json or {}, payload)
+                    values = {PublicationDelivery.payload_json: merged}
+                    if (target.attempts or 0) == 0:
+                        # The merged group's anchor may be this older
+                        # edit: due 60 seconds after the anchor, not
+                        # after the target's own later edit. An
+                        # attempted row keeps its Retry-After spacing.
+                        anchor, _last = _edit_group_span(merged, target)
+                        if anchor is not None:
+                            now = datetime.now(timezone.utc)
+                            values[PublicationDelivery.next_attempt_at] = min(
+                                anchor + timedelta(
+                                    seconds=ANALYST_EDIT_GROUP_SECONDS),
+                                now + timedelta(
+                                    seconds=ANALYST_EDIT_GROUP_SECONDS))
                     # CAS like the older-row supersede below: if another
                     # worker has just claimed the grouped row, this edit
                     # stays pending and sends on its own rather than its
@@ -894,8 +1257,7 @@ class PublicationOutboxService:
                         PublicationDelivery.status.in_(
                             (PublicationDeliveryStatus.PENDING.value,
                              PublicationDeliveryStatus.RETRY.value)),
-                    ).update({PublicationDelivery.payload_json: merged},
-                             synchronize_session=False)
+                    ).update(values, synchronize_session=False)
                     if not updated:
                         return
                     delivery.status = PublicationDeliveryStatus.FAILED.value
@@ -2291,7 +2653,12 @@ class PublicationOutboxService:
         activation's new delivery row id making it look newer than the
         final target. If the newest intent of a scope still fails, its
         older intents stay pending for the next sweep rather than being
-        sent as the newest."""
+        sent as the newest. Analyst edits are the one exception,
+        oldest first within their scope: edits group on the anchored
+        60-second window (earliest edit anchors the group), so
+        recovering them in occurrence order makes the same groups the
+        successful-deposit path made, and edits never stale each
+        other, so no older edit can pose as the newest event."""
         try:
             trade_rows = session.query(UserTradeEvent).filter(
                 UserTradeEvent.event_type == 'PRIVATE_NOTICE_INTENT',
@@ -2318,6 +2685,8 @@ class PublicationOutboxService:
             # it was written inside its financial event's transaction,
             # so its id sits between that event and the next one.
             seq = seq if type(seq) is int else row.id
+            if scope.startswith('analyst-edit:'):
+                return (scope, seq, row.id)
             return (scope, -seq, -row.id)
 
         rows = sorted([(row, row.user_trade_id, None) for row in trade_rows]
@@ -2395,8 +2764,9 @@ class PublicationOutboxService:
                     session.flush()
                 recovered += 1
             except Exception as exc:
-                # Older intents of this scope wait for the next sweep:
-                # sending one now would present a stale event as newest.
+                # The rest of this scope waits for the next sweep, in
+                # its recovery order: sending one now would present a
+                # stale event as newest (or split an edit group).
                 failed_scopes.add(scope)
                 logger.warning(
                     "PublicationOutbox notice-intent recovery deferred event_id=%s error=%s",

@@ -1,13 +1,15 @@
 """Reviewer HOLD (seventh review) fixes for outputs-C at 49d56b89.
 
 1) Three analyst edits at 0/40/80 seconds whose private deposits all
-   fail: recovery merges the second into the third, and the dropped
-   second row must not then block separation of the first — the first
-   edit reaches the analyst in its own notice, the second and third
-   together. The same no-loss rule holds for a longer chain and when
-   the only newer edit inside the window cannot accept a merge (already
-   attempted unconfirmed / already sent): edits group, they never
-   stale each other into a bare drop.
+   fail: no edit is lost and no notice spans more than the anchored
+   60-second window. Since the eighth review unified the grouping
+   rule, recovery makes the same anchored partition as successful
+   deposits — the first two edits together, the third separate (see
+   tests/test_outputs_c_review8_fixes_20261223.py). The same no-loss
+   rule holds for a longer chain and when the only newer edit inside
+   the window cannot accept a merge (already attempted unconfirmed /
+   already sent): edits group, they never stale each other into a
+   bare drop.
 
 2) The silent ``except ValueError: pass`` in ``_notice_event_time``
    (B2 guard) is covered by tests/test_b2_swallowed_exceptions.py.
@@ -76,13 +78,9 @@ async def _edit_deposits_fail(scene, *, offsets):
         operation='FOLLOWER_NOTICE').count() == 0
 
     fresh = PublicationOutboxService(scene.repo, scene.notifier)
-    await fresh.process_due_once()
-    scene.db.expire_all()
-    for row in scene.db.query(PublicationDelivery).filter_by(
-            recommendation_id=scene.rec.id, telegram_channel_id=ANALYST_CHAT,
-            operation='FOLLOWER_NOTICE', status='PENDING').all():
-        row.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=1)
-    scene.db.commit()
+    # No manual advancing of next_attempt_at: recovered groups are
+    # due 60 seconds after their anchor, already past here, so the
+    # recovery sweep itself sends them.
     await fresh.process_due_once()
     scene.db.expire_all()
     return fresh
@@ -103,15 +101,16 @@ def _assert_groups(texts, groups):
 
 
 @pytest.mark.asyncio
-async def test_three_edits_0_40_80_first_separate_second_third_grouped(scene):
+async def test_three_edits_0_40_80_first_two_grouped_third_separate(scene):
     fresh = await _edit_deposits_fail(scene, offsets=[0, 40, 80])
     texts = _private_texts(scene)
-    _assert_groups(texts, [(0,), (1, 2)])
+    _assert_groups(texts, [(0, 1), (2,)])
     # Before/after values ride with their edit, first edit included.
-    first = next(t for t in texts if _EDITS[0][1] in t)
-    assert '95,000' in first and '96,000' in first
-    grouped = next(t for t in texts if _EDITS[1][1] in t)
-    assert '115,000' in grouped and '99,000' in grouped
+    grouped = next(t for t in texts if _EDITS[0][1] in t)
+    assert '95,000' in grouped and '96,000' in grouped
+    assert '115,000' in grouped
+    separate = next(t for t in texts if _EDITS[2][1] in t)
+    assert '99,000' in separate
     notices = scene.db.query(PublicationDelivery).filter_by(
         recommendation_id=scene.rec.id, telegram_channel_id=ANALYST_CHAT,
         operation='FOLLOWER_NOTICE').all()
@@ -124,10 +123,11 @@ async def test_three_edits_0_40_80_first_separate_second_third_grouped(scene):
 async def test_five_edits_every_40s_no_edit_lost_in_longer_chain(scene):
     fresh = await _edit_deposits_fail(scene, offsets=[0, 40, 80, 120, 160])
     texts = _private_texts(scene)
-    # Grouping anchors on the surviving notice's occurrence: pairs
-    # inside the 60-second window, the first edit separate — and
-    # every one of the five fields delivered exactly once.
-    _assert_groups(texts, [(0,), (1, 2), (3, 4)])
+    # Grouping anchors on each group's earliest edit: anchored pairs
+    # inside the 60-second window, the last edit separate — the same
+    # partition as successful deposits, and every one of the five
+    # fields delivered exactly once.
+    _assert_groups(texts, [(0, 1), (2, 3), (4,)])
     notices = scene.db.query(PublicationDelivery).filter_by(
         recommendation_id=scene.rec.id, telegram_channel_id=ANALYST_CHAT,
         operation='FOLLOWER_NOTICE').all()
