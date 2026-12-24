@@ -1230,7 +1230,7 @@ class LifecycleService:
                             break
             if (event.event_type.startswith('TP')
                     and event.event_type.endswith('_HIT')
-                    and event.event_type[2:-4].isdigit()
+                    and event.event_type[2:-4].isascii() and event.event_type[2:-4].isdigit()
                     and int(event.event_type[2:-4]) != index):
                 other_hit_identities.append((
                     int(event.event_type[2:-4]),
@@ -1240,7 +1240,7 @@ class LifecycleService:
                 prior_target_hits
                 and event.event_type.startswith('TP')
                 and event.event_type.endswith('_HIT')
-                and event.event_type[2:-4].isdigit()
+                and event.event_type[2:-4].isascii() and event.event_type[2:-4].isdigit()
                 and int(event.event_type[2:-4]) != index)
             if is_partial or is_prior_hit:
                 # Personal trades record each earlier target exit as
@@ -3231,9 +3231,13 @@ class LifecycleService:
                             # be the integer n itself.
                             for _ev in _ordered:
                                 if not (_ev.event_type.startswith('TP')
-                                        and _ev.event_type.endswith('_HIT')
-                                        and _ev.event_type[2:-4].isdigit()):
+                                        and _ev.event_type.endswith('_HIT')):
                                     continue
+                                if not (_ev.event_type[2:-4].isascii()
+                                        and _ev.event_type[2:-4].isdigit()):
+                                    # Malformed hit name (TP²_HIT):
+                                    # unproven, never a crash.
+                                    return None
                                 _hit_index = int(_ev.event_type[2:-4])
                                 _hit_data = _ev.event_data
                                 if not isinstance(_hit_data, dict):
@@ -5394,7 +5398,7 @@ class LifecycleService:
             if run_id is not None:   # M3 retro: the adopted run's own events, so a reprocessed signal's other runs never mix in
                 _q = _q.filter(HistoricalSignalEvent.replay_run_id == int(run_id))
             stored = _q.order_by(HistoricalSignalEvent.event_timestamp, HistoricalSignalEvent.id).all()
-            hit = {int(e.event_type[2:]) for e in stored if e.event_type.startswith("TP") and e.event_type[2:].isdigit()}
+            hit = {int(e.event_type[2:]) for e in stored if e.event_type.startswith("TP") and e.event_type[2:].isascii() and e.event_type[2:].isdigit()}
             activated = bool(hit) or any(e.event_type == "ACTIVATED" for e in stored)
             state = LifecycleState(
                 activated=activated, hit_target_indices=frozenset(hit),
@@ -5426,7 +5430,7 @@ class LifecycleService:
                 return {"status": "ENDED", "reason": "STOP_TOUCHED", "price": Decimal(str(price)) if price is not None else stop, "at": at,
                         "tp_events": tp_events, **({"activated": activated} if activated else {})}
             if kind.startswith("TP"):
-                idx = int(kind[2:]) if kind[2:].isdigit() else len(tp_events) + 1
+                idx = int(kind[2:]) if kind[2:].isascii() and kind[2:].isdigit() else len(tp_events) + 1
                 tp_events.append({"index": idx, "price": Decimal(str(price)) if price is not None else None, "at": at})
                 if idx >= len(levels):
                     return {"status": "ENDED", "reason": "TARGET_REACHED", "price": Decimal(str(price)) if price is not None else None,
@@ -5459,7 +5463,7 @@ class LifecycleService:
                 continue
             if e.event_type == "ACTIVATED" and entry is None:
                 entry = {"at": at, "price": Decimal(str(e.price)) if e.price is not None else None}
-            elif e.event_type.startswith("TP") and e.event_type[2:].isdigit():
+            elif e.event_type.startswith("TP") and e.event_type[2:].isascii() and e.event_type[2:].isdigit():
                 tps.setdefault(int(e.event_type[2:]), {"index": int(e.event_type[2:]), "price": Decimal(str(e.price)) if e.price is not None else None, "at": at})
             elif e.event_type in ("SL", "AMBIGUOUS", "EXPIRED"):
                 return {"reject": "ENDED", "entry": None, "tps": []}
@@ -5809,7 +5813,7 @@ class LifecycleService:
             # the balancing operation (عملية التوازن): every written target realizes its own share at its own price; the rest closes at the end price
             realized = added_realized
             for e in events:        # the row's own TP events: open_size_percent already excludes their shares
-                if e.event_type.startswith("TP") and e.event_type.endswith("_HIT") and e.event_type[2:-4].isdigit():
+                if e.event_type.startswith("TP") and e.event_type.endswith("_HIT") and e.event_type[2:-4].isascii() and e.event_type[2:-4].isdigit():
                     data = e.event_data or {}
                     ret = price_return_pct(trade.entry, _to_decimal(data.get("price")), trade.side) or Decimal("0")
                     realized += _to_decimal(data.get("amount")) * ret / Decimal("100")
@@ -5822,7 +5826,7 @@ class LifecycleService:
             final_price, final_pct = price, remaining
             if remaining <= 0:
                 tp_views = [e for e in calc_events if str(e.event_type).startswith("TP") and str(e.event_type).endswith("_HIT")
-                            and str(e.event_type)[2:-4].isdigit()]
+                            and str(e.event_type)[2:-4].isascii() and str(e.event_type)[2:-4].isdigit()]
                 if tp_views:
                     last_tp = sorted(tp_views, key=lambda e: (str(e.event_timestamp), getattr(e, "id", 0) or 0))[-1]
                     calc_events = [e for e in calc_events if e is not last_tp]
