@@ -245,8 +245,11 @@ async def test_unprovable_stuck_saves_explicit_unproven_state_once(
     db_session.commit()
     life = _life()
     monkeypatch.setattr(ls_mod, "session_scope", _scope_for(db_session))
-    await life.process_tp_hit_event(rec.id, 1, Decimal(0))
-    await life.process_tp_hit_event(rec.id, 1, Decimal(0))
+    # Proven stuck recovery is the separate internal path (here the
+    # stop writer); an ordinary TP callback with price 0 is refused
+    # before any session (blocker 3 on 700ddcca).
+    await life.process_sl_hit_event(rec.id, Decimal(STOP))
+    await life.process_sl_hit_event(rec.id, Decimal(STOP))
     db_session.expire_all()
     fresh = db_session.get(Recommendation, rec.id)
     types = [e.event_type for e in _events(db_session, rec.id)]
@@ -492,6 +495,10 @@ async def test_plan_stuck_settlement_carries_revision_and_basis(
                       open_size="0.00")
     rec.native_order_kind = "PLAN"
     rec.native_acceptance_revision = "rev-plan-stuck"
+    rec.entry_plan_terms = {
+        "legs": [{"kind": "LIMIT", "price": ENTRY, "weight": "100",
+                  "price_to": None}],
+        "close_interval_ms": None, "close_inclusive": True}
     effect = {"id": "target-1", "position": 3, "kind": "TARGET",
               "price": TP1, "leg": None, "target": 1,
               "unfilled_at_stop": [], "stop_exception": None,
@@ -500,8 +507,12 @@ async def test_plan_stuck_settlement_carries_revision_and_basis(
         RecommendationEvent(recommendation_id=rec.id, event_type="ACTIVATED",
                             event_data={"mode": "NATIVE_PLAN",
                                         "revision": "rev-plan-stuck",
-                                        "plan_effect": {"kind": "FILL",
-                                                        "leg": 1},
+                                        "price": ENTRY,
+                                        "plan_effect": {
+                                            "id": "fill-1", "position": 1,
+                                            "kind": "FILL", "price": ENTRY,
+                                            "leg": 0, "target": None,
+                                            "close_share": None},
                                         "entry_basis": ENTRY,
                                         "funded_share": "100"}),
         RecommendationEvent(recommendation_id=rec.id, event_type="TP1_HIT",

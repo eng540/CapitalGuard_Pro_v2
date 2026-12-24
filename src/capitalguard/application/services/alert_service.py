@@ -2556,6 +2556,7 @@ class AlertService:
                         # tick; the locked callback re-proves it.
                         await self.lifecycle_service.process_tp_hit_event(
                             item_id, stuck[0], stuck[1],
+                            _stuck_recovery=True,
                             **({'trailing_fence': trailing_fence}
                                if trailing_fence is not None else {}))
                         self._mark_mutated(trigger)
@@ -2691,7 +2692,8 @@ class AlertService:
                     stuck = self._stuck_final_target(trigger)
                     if stuck is not None:
                         await self.lifecycle_service.process_user_trade_tp_hit_event(
-                            item_id, stuck[0], stuck[1])
+                            item_id, stuck[0], stuck[1],
+                            _stuck_recovery=True)
                         self._mark_mutated(trigger)
                         return actions
                     sl_price = trigger.get("stop_loss")

@@ -209,14 +209,22 @@ def _plan_rec(session, tg_id, ref, proof):
         targets=[{"price": TP1, "close_percent": "99.999"}],
         status=RecommendationStatusEnum.ACTIVE,
         open_size_percent=Decimal("0.00"),
-        native_order_kind="PLAN", native_acceptance_revision=REVISION)
+        native_order_kind="PLAN", native_acceptance_revision=REVISION,
+        entry_plan_terms={
+            "legs": [{"kind": "LIMIT", "price": ENTRY, "weight": "100",
+                      "price_to": None}],
+            "close_interval_ms": None, "close_inclusive": True})
     session.add(rec)
     session.flush()
     session.add_all([
         RecommendationEvent(
             recommendation_id=rec.id, event_type="ACTIVATED",
             event_data={"mode": "NATIVE_PLAN", "revision": REVISION,
-                        "plan_effect": {"kind": "FILL", "leg": 1},
+                        "price": ENTRY,
+                        "plan_effect": {"id": "fill-1", "position": 1,
+                                        "kind": "FILL", "price": ENTRY,
+                                        "leg": 0, "target": None,
+                                        "close_share": None},
                         "entry_basis": ENTRY, "funded_share": "100"}),
         RecommendationEvent(
             recommendation_id=rec.id, event_type="TP1_HIT",

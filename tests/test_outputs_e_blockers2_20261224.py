@@ -262,8 +262,13 @@ def _incomplete(proof):
     return proof
 
 
+def _plan_terms(legs):
+    return {"legs": legs, "close_interval_ms": None,
+            "close_inclusive": True}
+
+
 def _plan_rec(session, tg_id, ref, proofs, *, targets=None, final_index=1,
-              fill=None):
+              fill=None, fills=None, plan_terms=None):
     user = UserRepository(session).find_or_create(
         telegram_id=tg_id, user_type=UserType.ANALYST, first_name="A")
     rec = Recommendation(
@@ -272,17 +277,26 @@ def _plan_rec(session, tg_id, ref, proofs, *, targets=None, final_index=1,
         targets=targets or [{"price": TP1, "close_percent": "99.999"}],
         status=RecommendationStatusEnum.ACTIVE,
         open_size_percent=Decimal("0.00"),
-        native_order_kind="PLAN", native_acceptance_revision=REVISION)
+        native_order_kind="PLAN", native_acceptance_revision=REVISION,
+        entry_plan_terms=plan_terms if plan_terms is not None else _plan_terms(
+            [{"kind": "LIMIT", "price": ENTRY, "weight": "100",
+              "price_to": None}]))
     session.add(rec)
     session.flush()
-    if fill is None:
-        fill = {"entry_basis": ENTRY, "funded_share": "100"}
-    if fill:
+    if fills is None:
+        if fill is None:
+            fill = {"entry_basis": ENTRY, "funded_share": "100"}
+        fills = [("ACTIVATED", fill)] if fill else []
+    for event_type, fill_data in fills:
         session.add(RecommendationEvent(
-            recommendation_id=rec.id, event_type="ACTIVATED",
+            recommendation_id=rec.id, event_type=event_type,
             event_data={"mode": "NATIVE_PLAN", "revision": REVISION,
-                        "plan_effect": {"kind": "FILL", "leg": 1},
-                        **fill}))
+                        "price": ENTRY,
+                        "plan_effect": {"id": "fill-1", "position": 1,
+                                        "kind": "FILL", "price": ENTRY,
+                                        "leg": 0, "target": None,
+                                        "close_share": None},
+                        **fill_data}))
         session.flush()
     session.add(RecommendationEvent(
         recommendation_id=rec.id, event_type=f"TP{final_index}_HIT",
@@ -930,7 +944,9 @@ async def test_plan_fill_after_first_exit_is_unproven(
     db_session.add(RecommendationEvent(
         recommendation_id=rec.id, event_type="ACTIVATED",
         event_data={"mode": "NATIVE_PLAN", "revision": REVISION,
-                    "plan_effect": {"kind": "FILL", "leg": 1},
+                    "price": ENTRY,
+                    "plan_effect": {"kind": "FILL", "leg": 0,
+                                    "price": ENTRY},
                     "entry_basis": ENTRY, "funded_share": "100"}))
     db_session.commit()
     life = _life()
