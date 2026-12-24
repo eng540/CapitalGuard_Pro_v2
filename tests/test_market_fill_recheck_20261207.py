@@ -25,7 +25,7 @@ def _run(monkeypatch, candle_price):
     monkeypatch.setattr(h, "store_record", lambda session, rid, rec, model: e.records.append(rec) or h.WRITTEN)
     monkeypatch.setattr(h, "market_entry_price_waiting", fake_price)
     monkeypatch.setattr(h, "market_entry_price", fake_price)
-    asyncio.run(RAW(e.update, e.context, SimpleNamespace(), SimpleNamespace(id=3)))
+    asyncio.run(RAW(e.update, e.context, e.session, SimpleNamespace(id=3)))
     return e
 
 

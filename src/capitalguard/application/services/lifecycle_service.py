@@ -1797,7 +1797,7 @@ class LifecycleService:
                 # provable it stays open under an explicit unproven
                 # state instead of inheriting a guessed result.
                 _stuck = (self._stuck_final_evidence(
-                    trade.targets, trade.events, trade.open_size_percent)
+                    getattr(trade, 'targets', None), getattr(trade, 'events', None), trade.open_size_percent)
                     if trade.activated_at else None)
                 if _stuck is not None and _stuck[1] is None:
                     self._record_settlement_unproven(
@@ -1814,7 +1814,7 @@ class LifecycleService:
                     if defer_index and trade.activated_at:
                         self._native_follower_remaining(trade)
                     _ledger = self._stuck_settlement_ledger(
-                        trade.targets, trade.events, _stuck[0], _stuck[1],
+                        getattr(trade, 'targets', None), getattr(trade, 'events', None), _stuck[0], _stuck[1],
                         partial_event_types=('SOURCE_PARTIAL',
                                              'MANUAL_PARTIAL_CLOSE'))
                     fields = _close_fields_from_exits(
@@ -1878,7 +1878,7 @@ class LifecycleService:
                     trade.entry = event_data["entry"]
                 if event_type == "SOURCE_PARTIAL":
                     _stuck = self._stuck_final_evidence(
-                        trade.targets, trade.events, trade.open_size_percent)
+                        getattr(trade, 'targets', None), getattr(trade, 'events', None), trade.open_size_percent)
                     if _stuck is not None and trade.activated_at:
                         if _stuck[1] is None:
                             self._record_settlement_unproven(
@@ -1887,7 +1887,7 @@ class LifecycleService:
                         # Shared settlement ledger, as in the
                         # SOURCE_CLOSED stuck writer above.
                         _ledger = self._stuck_settlement_ledger(
-                            trade.targets, trade.events, _stuck[0],
+                            getattr(trade, 'targets', None), getattr(trade, 'events', None), _stuck[0],
                             _stuck[1],
                             partial_event_types=('SOURCE_PARTIAL',
                                                  'MANUAL_PARTIAL_CLOSE'))
@@ -2196,7 +2196,7 @@ class LifecycleService:
         # state), never closes at a newer stop/profit-stop price.
         if reason not in ("MANUAL_CLOSE", "PARTIAL_FINAL", "AUTO_FINAL"):
             stuck = self._stuck_final_evidence(
-                rec.targets, rec.events, rec.open_size_percent)
+                getattr(rec, 'targets', None), getattr(rec, 'events', None), rec.open_size_percent)
             if stuck is not None:
                 await self.process_tp_hit_event(
                     rec.id, stuck[0], stuck[1] or Decimal(0),
@@ -3929,7 +3929,7 @@ class LifecycleService:
              rec = self.repo.get_for_update(s, item_id)
              if rec and rec.status == RecommendationStatusEnum.ACTIVE:
                  stuck = self._stuck_final_evidence(
-                     rec.targets, rec.events, rec.open_size_percent)
+                     getattr(rec, 'targets', None), getattr(rec, 'events', None), rec.open_size_percent)
                  if stuck is not None:
                      await self.process_tp_hit_event(item_id, stuck[0], stuck[1] or Decimal(0),
                                                      _stuck_recovery=True)
@@ -5567,7 +5567,7 @@ class LifecycleService:
             trade = s.query(UserTrade).options(selectinload(UserTrade.events)).filter(UserTrade.id == item_id).with_for_update().first()
             if trade and trade.status == UserTradeStatusEnum.ACTIVATED and trade.is_personal:
                 stuck = self._stuck_final_evidence(
-                    trade.targets, trade.events, trade.open_size_percent)
+                    getattr(trade, 'targets', None), getattr(trade, 'events', None), trade.open_size_percent)
                 if stuck is not None:
                     await self.process_user_trade_tp_hit_event(
                         item_id, stuck[0], stuck[1] or Decimal(0),

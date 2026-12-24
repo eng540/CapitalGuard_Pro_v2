@@ -34,7 +34,7 @@ async def test_rec_namespace_blocks_non_analyst():
     with patch.object(mh.PortfolioController, "handle_immediate_action", new=AsyncMock()) as act:
         await mh.ActionRouter.dispatch(update, MagicMock(), MagicMock(), TRADER)
     update.callback_query.answer.assert_awaited_once()
-    assert "Analysts only" in update.callback_query.answer.await_args.args[0]
+    assert "إدارة التوصيات للمحلل صاحبها" in update.callback_query.answer.await_args.args[0]
     act.assert_not_called()
 
 
