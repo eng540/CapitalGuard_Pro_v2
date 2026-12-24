@@ -71,7 +71,7 @@ async def test_recovery_reshows_card_and_waits_for_explicit_confirmation(monkeyp
     # restored session data: the None-percent target survived (before: dropped)
     restored = context.user_data[fh.CURRENT_EDIT_DATA_KEY]
     assert len(restored["targets"]) == 2
-    assert [t["close_percent"] for t in restored["targets"]] == [0.0, 100.0]
+    assert [t["close_percent"] for t in restored["targets"]] == [None, 100.0]  # unstated stays unstated
     assert context.user_data[fh.ORIGINAL_PARSED_DATA_KEY] == restored
     assert context.user_data[fh.FORWARD_AUDIT_DATA_KEY] == {"channel_info": {"title": "Unknown (Recovered)"}}
     # F-71 follow-up (R5): the recovery branch must restore the attempt's raw

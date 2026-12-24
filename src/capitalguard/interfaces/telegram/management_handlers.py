@@ -723,14 +723,19 @@ class PortfolioController:
             _log_swallowed(log, "management_handlers:edit_panel_refresh", _exc, level=logging.WARNING)
 
     @staticmethod
-    async def _deliver_outcome(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> bool:
-        """Send the action outcome ONCE as a normal bot message (static text only, no parse mode).
+    async def _deliver_outcome(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str, parse_mode=None) -> bool:
+        """Send the action outcome ONCE as a normal bot message.
+
+        Plain text by default (no parse mode); a caller passing the private
+        face's HTML refusal template must say parse_mode="HTML" explicitly,
+        or the user sees the literal <b> tags.
 
         The immediate "Processing..." callback answer stays as the acknowledgement. The outcome does NOT depend on a
         second answer of the same callback query (whether Telegram honours one is not established). A failed send is logged
         by exception type only and never turns a committed action into a reported failure."""
         try:
-            await context.bot.send_message(chat_id=update.callback_query.message.chat_id, text=text)
+            kwargs = {"parse_mode": parse_mode} if parse_mode else {}
+            await context.bot.send_message(chat_id=update.callback_query.message.chat_id, text=text, **kwargs)
             return True
         except Exception as _exc:
             _log_swallowed(log, "management_handlers:outcome_send", _exc, level=logging.WARNING)

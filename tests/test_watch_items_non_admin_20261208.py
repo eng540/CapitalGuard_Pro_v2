@@ -33,4 +33,4 @@ def test_watch_items_tells_a_non_admin_through_the_real_registration(monkeypatch
             app.bot._bot_user = me  # the patched get_me does not cache it; command matching reads bot.username
             await app.process_update(Update(update_id=1, message=msg))
     asyncio.run(go())
-    assert any("sendMessage" in e and "للمشرف" in d for e, d in sent), sent
+    assert any("sendMessage" in e and "لم يُنفَّذ أمر الإدارة" in d and "لمالك النظام وحده" in d for e, d in sent), sent

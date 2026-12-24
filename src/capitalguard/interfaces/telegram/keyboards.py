@@ -675,7 +675,9 @@ def build_editable_review_card(parsed_data: Dict[str, Any], channel_name: str = 
         price_str = _format_price(t.get('price'))
         close_pct = t.get('close_percent', 0.0)
         item_str = price_str
-        if close_pct > 0:
+        # An unstated share (None) stays unstated on the card: no invented
+        # 0%/100% and no crash comparing None with a number.
+        if close_pct is not None and close_pct > 0:
             item_str += f"@{int(close_pct) if close_pct == int(close_pct) else close_pct:.1f}%"
         target_items.append(item_str)
     target_str = ", ".join(target_items) if target_items else "N/A"

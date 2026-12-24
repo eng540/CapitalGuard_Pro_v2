@@ -1024,7 +1024,7 @@ async def tradingview_drafts_entry(update: Update, context: ContextTypes.DEFAULT
         return None
     row = get_pending_draft(db_session, db_user.id, int(args[0]))
     if row is None:
-        await message.reply_text(pf.refusal('لم تُفتح المسودة', 'هذه المسودة لم تعد بانتظار المراجعة أو ليست لحسابك.', 'اعرض المسودات الحالية من /tvdrafts.'))
+        await message.reply_html(pf.refusal('لم تُفتح المسودة', 'هذه المسودة لم تعد بانتظار المراجعة أو ليست لحسابك.', 'اعرض المسودات الحالية من /tvdrafts.'))
         return None
     terms = row.response_json['terms']
     clean_creation_state(context)
@@ -1120,7 +1120,8 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
                     update, context,
                     pf.refusal("لم تُنشر التوصية",
                                "لا قنوات مختارة أو مرتبطة مفعّلة بحسابك.",
-                               "اربط قناة من /link_channel ثم عد للمعاينة، أو احفظها مسودة؛ قيمك باقية هنا."))
+                               "اربط قناة من /link_channel ثم عد للمعاينة، أو احفظها مسودة؛ قيمك باقية هنا."),
+                    parse_mode="HTML")
                 return AWAITING_REVIEW
 
             created_rec_entity, receipt = await _save_reviewed_draft(creation_service, str(query.from_user.id), db_session, draft)
@@ -1264,7 +1265,8 @@ async def channel_picker_handler(update: Update, context: ContextTypes.DEFAULT_T
             await _mh.PortfolioController._deliver_outcome(
                 update, context,
                 pf.refusal("لم تُختر قنوات بعد", "اختيار القنوات فارغ الآن.",
-                           "اختر قناة مفعّلة واحدة على الأقل، أو اربط قناة من /link_channel."))
+                           "اختر قناة مفعّلة واحدة على الأقل، أو اربط قناة من /link_channel."),
+                parse_mode="HTML")
             return AWAITING_CHANNELS
         if action in (CallbackAction.BACK.value, CallbackAction.CONFIRM.value):
             # The picker selects channels only; it never approves a recommendation.

@@ -1284,14 +1284,6 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     if action == "skip":      # old cards: the reason is mandatory now, never skipped
         await query.answer("سبب التصحيح الموثق إلزامي؛ اكتبه رداً على رسالة الطلب.", show_alert=True)
         return
-        preview["edit_reason"] = ""
-        _unregister_edit_prompt(query.message.chat_id, query.message.message_id)
-        await query.answer()
-        try:
-            await query.message.delete()
-        except Exception as exc:
-            log.debug("text-signal edit-reason prompt delete failed: error_type=%s", type(exc).__name__)
-        return
     if action == "back":
         if not _is_forward(preview):
             prompt = _EDIT_REGISTRY.get((query.message.chat_id, query.message.message_id))

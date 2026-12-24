@@ -72,7 +72,9 @@ def _ctx():
 
 
 def _upd():
-    q = SimpleNamespace(answer=AsyncMock(), edit_message_text=AsyncMock(), message=SimpleNamespace(message_id=9))
+    q = SimpleNamespace(answer=AsyncMock(), edit_message_text=AsyncMock(),
+                        message=SimpleNamespace(message_id=9, chat_id=5,
+                                                reply_html=AsyncMock(return_value=SimpleNamespace(message_id=10))))
     return SimpleNamespace(callback_query=q, effective_chat=SimpleNamespace(id=5), effective_user=SimpleNamespace(id=5)), q
 
 
@@ -135,7 +137,7 @@ def test_rr_callback_refuses_a_typed_preview_and_a_blocked_forward(monkeypatch):
     handoff = AsyncMock()
     monkeypatch.setattr(tsh, "_handoff_to_historical", handoff)
     typed = tsh.new_preview_state("t", {"asset": "BTCUSDT", "side": "LONG", "entry": Decimal("47000"), "stop_loss": Decimal("46000"),
-                                         "targets": [{"price": Decimal("48000")}], "market": "Futures"}, 1, PUB)   # complete: only the forward guard can refuse it
+                                         "targets": [{"price": Decimal("48000"), "close_percent": 100}], "market": "Futures"}, 1, PUB)   # complete: only the forward guard can refuse it
     typed["order_type"] = "LIMIT"
     assert not tsh.preview_blockers(typed)
     q = _press("rr", typed)
@@ -144,7 +146,14 @@ def test_rr_callback_refuses_a_typed_preview_and_a_blocked_forward(monkeypatch):
     q = _press("rr", bad)
     assert q.answer.call_args.kwargs.get("show_alert") is True
     handoff.assert_not_called()
-    _press("rr", _preview())
+    # a valid forward rerun first demands the documented correction reason
+    valid = _preview()
+    q = _press("rr", valid)
+    assert q.answer.call_args.kwargs.get("show_alert") is True
+    q.message.reply_html.assert_awaited_once()
+    handoff.assert_not_called()
+    valid["edit_reason"] = "الوقف في الأصل 46500 لا 46000"
+    _press("rr", valid)
     handoff.assert_awaited_once()
 
 

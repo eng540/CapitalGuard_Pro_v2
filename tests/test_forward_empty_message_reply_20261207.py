@@ -7,7 +7,7 @@ from tests.test_historical_handler_routing import Env, RAW
 
 
 def _run(e):
-    asyncio.run(RAW(e.update, e.context, SimpleNamespace(), SimpleNamespace(id=3)))
+    asyncio.run(RAW(e.update, e.context, e.session, SimpleNamespace(id=3)))
 
 
 def test_forward_without_text_or_photo_is_answered_and_nothing_is_staged(monkeypatch):
