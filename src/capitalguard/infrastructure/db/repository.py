@@ -331,6 +331,25 @@ class RecommendationRepository:
         except: return default
 
     @staticmethod
+    def _authorized_channel_title(primary_channel: Any, refs: Any) -> Optional[str]:
+        """Title of the one authorized publication identity, or None.
+
+        The primary channel (or its catalog) is that identity.  With
+        no primary, a single publication ref is unambiguous; several
+        refs are not, so no other channel's title is borrowed.
+        """
+        catalog = getattr(primary_channel, 'catalog', None)
+        candidates = [getattr(primary_channel, 'title', None),
+                      getattr(catalog, 'title', None)]
+        if primary_channel is None:
+            refs = list(refs or [])
+            if len(refs) == 1:
+                candidates.append(getattr(
+                    getattr(refs[0], 'channel_catalog', None), 'title', None))
+        return next((str(t).strip() for t in candidates
+                     if t is not None and str(t).strip()), None)
+
+    @staticmethod
     def _to_entity(row: Recommendation) -> Optional[RecommendationEntity]:
         if not row: return None
         try:
@@ -398,11 +417,9 @@ class RecommendationRepository:
             ])
             _channel = getattr(row, 'channel', None)
             _catalog = getattr(_channel, 'catalog', None)
-            _titles = [getattr(_channel, 'title', None), getattr(_catalog, 'title', None)]
-            _titles += [getattr(getattr(ref, 'channel_catalog', None), 'title', None)
-                        for ref in (getattr(row, 'channel_refs', None) or [])]
-            setattr(entity, 'channel_title', next(
-                (str(t).strip() for t in _titles if t is not None and str(t).strip()), None))
+            setattr(entity, 'channel_title',
+                    RecommendationRepository._authorized_channel_title(
+                        _channel, getattr(row, 'channel_refs', None)))
             setattr(entity, 'channel_code', getattr(_catalog, 'channel_code', None))
             setattr(entity, 'valid_until', getattr(row, 'valid_until', None))
             setattr(entity, 'source_type', 'ANALYST_RECOMMENDATION')
@@ -494,15 +511,20 @@ class RecommendationRepository:
                         trade_entity.source_plan_events = plan_source.events
             source_channel = getattr(source_recommendation, 'channel', None)
             source_catalog = getattr(source_channel, 'catalog', None)
-            setattr(trade_entity, 'channel_code', getattr(watched_catalog, 'channel_code', None) or getattr(source_catalog, 'channel_code', None))
-            _source_catalogs = [getattr(getattr(ref, 'channel_catalog', None), 'title', None)
-                                for ref in (getattr(source_recommendation, 'channel_refs', None) or [])]
-            _titles = [getattr(watched_channel, 'channel_title', None),
-                       getattr(watched_catalog, 'title', None),
-                       getattr(source_channel, 'title', None),
-                       getattr(source_catalog, 'title', None), *_source_catalogs]
-            setattr(trade_entity, 'channel_title', next(
-                (str(t).strip() for t in _titles if t is not None and str(t).strip()), None))
+            setattr(trade_entity, 'channel_code', getattr(watched_catalog, 'channel_code', None) if watched_channel is not None else getattr(source_catalog, 'channel_code', None))
+            if watched_channel is not None:
+                # The watched identity is authorized even when its
+                # name is unknown: never borrow the source
+                # recommendation's different channel title.
+                _titles = [getattr(watched_channel, 'channel_title', None),
+                           getattr(watched_catalog, 'title', None)]
+                _title = next((str(t).strip() for t in _titles
+                               if t is not None and str(t).strip()), None)
+            else:
+                _title = RecommendationRepository._authorized_channel_title(
+                    source_channel,
+                    getattr(source_recommendation, 'channel_refs', None))
+            setattr(trade_entity, 'channel_title', _title)
             setattr(trade_entity, 'source_public_ref', getattr(source_recommendation, 'public_ref', None))
             setattr(trade_entity, 'source_analyst_code', getattr(getattr(source_recommendation, 'analyst', None), 'analyst_code', None))
             stored_source_type = getattr(trade, 'source_type', None)
