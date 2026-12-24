@@ -340,3 +340,99 @@ async def test_plan_malformed_hit_name_is_unproven_not_crash(
     await life.process_tp_hit_event(rec.id, 2, Decimal(TP1))
     db_session.expire_all()
     _assert_unproven(db_session, [rec.id])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label,event_type", [
+    ("superscript", "TP²_HIT"),
+    ("arabic-indic", "TP١_HIT"),
+    ("zero", "TP0_HIT"),
+    ("leading-zero", "TP01_HIT"),
+    ("empty", "TP_HIT"),
+    ("letter", "TP1A_HIT"),
+    ("overlong", "TP1234567890_HIT"),
+    ("out-of-range", "TP99_HIT"),
+    ("beyond-targets", "TP3_HIT"),
+])
+async def test_plan_every_malformed_hit_name_unproven(
+        db_session, monkeypatch, label, event_type):
+    """Every malformed hit-like name beside a valid documented PLAN
+    hit is unproven — ACTIVE, one unproven state, no FINAL_CLOSE or
+    return, and no exception from isdigit()/int()."""
+    from capitalguard.application.services import lifecycle_service as ls
+    from capitalguard.infrastructure.db.models import RecommendationEvent
+    from tests.test_outputs_e_blockers2_20261224 import (
+        _plan_multi_proofs, _plan_rec, _scope_for,
+        _PLAN_MULTI_TARGETS,
+    )
+    first, final = _plan_multi_proofs()
+    rec = _plan_rec(
+        db_session, 864100 + sum(label.encode()) % 400,
+        f"REC-EB7/PLAN-MALFORMED-{label}", [first, final],
+        targets=_PLAN_MULTI_TARGETS, final_index=2)
+    db_session.add(RecommendationEvent(
+        recommendation_id=rec.id, event_type=event_type,
+        event_data={"price": float(TP1), "mode": "NATIVE_PLAN"}))
+    db_session.commit()
+    life = _life()
+    monkeypatch.setattr(ls, "session_scope", _scope_for(db_session))
+    await life.process_tp_hit_event(rec.id, 2, Decimal(TP1))
+    await life.process_tp_hit_event(rec.id, 2, Decimal(TP1))
+    db_session.expire_all()
+    _assert_unproven(db_session, [rec.id])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label,event_type", [
+    ("superscript", "TP²_HIT"),
+    ("zero", "TP0_HIT"),
+    ("leading-zero", "TP01_HIT"),
+    ("out-of-range", "TP99_HIT"),
+])
+async def test_limit_malformed_hit_name_unproven_both_paths(
+        db_session, monkeypatch, label, event_type):
+    """The scalar ledger likewise: a malformed hit-like name beside
+    the fully documented partial that otherwise closes is unproven
+    in callback and recovery alike."""
+    base = 864600 + sum(label.encode()) % 300
+    ids = iter([base, base + 500])
+    life = _life()
+
+    def make_rec(suffix):
+        rec = _limit_rec(
+            db_session, next(ids), f"REC-EB7/MALFORMED-{label}-{suffix}",
+            targets=[None], partial=(TP1, "99.999"),
+            tp_extra={"revision": REVISION, "sequence": 7},
+            partial_extra={"sequence": 7, "target_index": 1})
+        db_session.add(RecommendationEvent(
+            recommendation_id=rec.id, event_type=event_type,
+            event_data={"price": float(TP1), "mode": "NATIVE_LIMIT"}))
+        db_session.commit()
+        return rec
+
+    rec_ids = await _run_both_paths(db_session, monkeypatch, life, make_rec)
+    # Recovery a second time: still exactly one unproven marker.
+    from types import SimpleNamespace as _NS
+    recovery_rec = db_session.get(Recommendation, rec_ids[1])
+    applied = await life._stage_native_ordinary_exits(
+        db_session, recovery_rec, REVISION, {},
+        "2026-12-24T10:04:00+00:00", "digest", (),
+        _NS(sequence=0), lambda obs: {}, lambda **kw: [])
+    assert applied is True
+    db_session.commit()
+    db_session.expire_all()
+    _assert_unproven(db_session, rec_ids)
+
+
+def test_tp_hit_index_never_raises():
+    from capitalguard.application.services.lifecycle_service import (
+        _is_malformed_tp_hit, _tp_hit_index,
+    )
+    assert _tp_hit_index("TP1_HIT") == 1
+    assert _tp_hit_index("TP12_HIT") == 12
+    for bad in ("TP²_HIT", "TP١_HIT", "TP0_HIT", "TP01_HIT", "TP_HIT",
+                "TP1A_HIT", "TP" + "1" * 5000 + "_HIT", None, 7, ""):
+        assert _tp_hit_index(bad) is None
+    assert _is_malformed_tp_hit("TP²_HIT") is True
+    assert _is_malformed_tp_hit("TP1_HIT") is False
+    assert _is_malformed_tp_hit("PARTIAL") is False

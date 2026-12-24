@@ -1818,7 +1818,7 @@ class AlertService:
                         for e in (getattr(rec, "events", []) or [])
                         if e.event_type.startswith("TP")
                         and e.event_type.endswith("_HIT")
-                        and e.event_type[2:-4].isdigit()
+                        and e.event_type[2:-4].isascii() and e.event_type[2:-4].isdigit()
                         and isinstance(e.event_data, dict)
                     },
                     "profit_stop_mode": getattr(rec, "profit_stop_mode", "NONE"),
@@ -1887,7 +1887,7 @@ class AlertService:
                         for e in (getattr(trade, "events", []) or [])
                         if e.event_type.startswith("TP")
                         and e.event_type.endswith("_HIT")
-                        and e.event_type[2:-4].isdigit()
+                        and e.event_type[2:-4].isascii() and e.event_type[2:-4].isdigit()
                         and isinstance(e.event_data, dict)
                     },
                     # Tracked trades inherit the source recommendation's protection

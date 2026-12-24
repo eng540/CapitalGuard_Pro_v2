@@ -27,7 +27,7 @@ def face_price(value) -> str | None:
         return None
     text = format(number.normalize(), 'f')
     whole, _, frac = text.partition('.')
-    grouped = f"{int(whole):,}" if whole.lstrip('-').isdigit() else whole
+    grouped = f"{int(whole):,}" if whole.lstrip('-').isdecimal() else whole
     return grouped + (f".{frac}" if frac else "")
 
 

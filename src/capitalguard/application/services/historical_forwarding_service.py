@@ -1231,7 +1231,7 @@ class HistoricalForwardingService:
         if "CLOSE" in event_types:
             return "CLOSED_UNVERIFIABLE"
         target_count = len(signal.targets or [])
-        hit_targets = {item for item in event_types if item.startswith("TP") and item[2:].isdigit()}
+        hit_targets = {item for item in event_types if item.startswith("TP") and item[2:].isascii() and item[2:].isdigit()}
         if target_count and len(hit_targets) >= target_count:
             return "CLOSED_TARGETS"
         if "ACTIVATED" in event_types:

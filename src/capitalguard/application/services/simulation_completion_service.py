@@ -76,7 +76,7 @@ class _GroupFetchBudgetExceeded(RuntimeError):
 
 
 def _hit_target_indices(events) -> set[int]:
-    return {int(e.event_type[2:]) for e in events if e.event_type.startswith("TP") and e.event_type[2:].isdigit()}
+    return {int(e.event_type[2:]) for e in events if e.event_type.startswith("TP") and e.event_type[2:].isascii() and e.event_type[2:].isdigit()}
 
 
 def _terminal_reached(events, total_targets: int) -> bool:
@@ -144,7 +144,7 @@ def _focus_signal_ids() -> list[int]:
     ids = []
     for part in str(getattr(settings, "Q9_ADMISSION_FOCUS_SIGNAL_IDS", "") or "").split(","):
         part = part.strip()
-        if part.isdigit():
+        if len(part) <= 20 and part.isdecimal():
             ids.append(int(part))
     return ids[:FOCUS_SIGNAL_LIMIT]
 

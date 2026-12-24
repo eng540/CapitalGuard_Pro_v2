@@ -1014,9 +1014,9 @@ async def inspect_receipt_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
     from capitalguard.application.services.historical_inspect_service import inspect_receipt, inspect_receipt_state
     from capitalguard.infrastructure.db.uow import session_scope
     state_id = None
-    if raw_args and raw_args[0].lower().startswith("r:") and raw_args[0][2:].isdigit():
+    if raw_args and raw_args[0].lower().startswith("r:") and len(raw_args[0]) <= 22 and raw_args[0][2:].isdecimal():
         state_id = int(raw_args[0][2:])
-    args = [a for a in raw_args if a.isdigit()]
+    args = [a for a in raw_args if len(a) <= 20 and a.isdecimal()]
     if state_id is None and not args:
         await update.message.reply_text("الاستخدام: /inspect_receipt <معرّف الرسالة في المصدر> أو r:<معرّف الإيصال> أو q9:<رقم الإشارة التاريخية>")
         return
@@ -1111,7 +1111,7 @@ async def purge_forwarded_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
         r = await asyncio.to_thread(_dry)
         await msg.reply_text("جرد للحذف (لم يُحذف شيء):\n" + P.format_counts(r["counts"]) + f"\nالمجموع: {r['total']}\nللتنفيذ بعد أخذ /backup: /purge_forwarded execute {r['total']}")
         return
-    if len(args) == 2 and args[0] == "execute" and args[1].isdigit():
+    if len(args) == 2 and args[0] == "execute" and len(args[1]) <= 20 and args[1].isdecimal():
         def _run():
             with session_scope() as s:
                 return P.execute(s, int(args[1]))
@@ -1262,11 +1262,11 @@ async def close_stale_recommendations_cmd(update: Update, context: ContextTypes.
             await update.effective_message.reply_text('\n'.join(lines))
             return
         with independent_read_session() as session:
-            if arg.startswith('after:') and arg[6:].isdigit() and len(arg[6:]) <= 9:
+            if arg.startswith('after:') and arg[6:].isdecimal() and len(arg[6:]) <= 9:
                 ids = list(session.scalars(select(Recommendation.id).where(
                     Recommendation.id > int(arg[6:]), Recommendation.status.in_((Status.PENDING, Status.ACTIVE)),
                 ).order_by(Recommendation.id).limit(10)))
-            elif arg.isdigit() and len(arg) <= 9 and int(arg) > 0:
+            elif arg.isdecimal() and len(arg) <= 9 and int(arg) > 0:
                 ids = [int(arg)]
             else:
                 await update.effective_message.reply_text('أرسل رقماً صالحاً أو after:رقم. لم تُعدّل أي توصية.')

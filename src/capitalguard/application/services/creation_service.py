@@ -104,7 +104,7 @@ def _parse_int_user_id(user_id: Any) -> Optional[int]:
     try:
         if user_id is None: return None
         user_str = str(user_id).strip()
-        return int(user_str) if user_str.lstrip('-').isdigit() else None
+        return int(user_str) if len(user_str) <= 20 and user_str.lstrip('-').isdecimal() else None
     except: return None
 
 def _validate_market_and_side(market: Any, side: Any) -> Tuple[str, str]:

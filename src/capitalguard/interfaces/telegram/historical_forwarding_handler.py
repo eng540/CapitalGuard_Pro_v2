@@ -3208,7 +3208,7 @@ def _parse_channel_arg(context: ContextTypes.DEFAULT_TYPE) -> str | None:
 def _resolve_catalog(db_session, value: str):
     value = value.strip()
     catalog = None
-    if value.lstrip("-").isdigit():
+    if len(value) <= 20 and value.lstrip("-").isdecimal():
         catalog = db_session.query(ChannelCatalog).filter(
             ChannelCatalog.telegram_channel_id == int(value)
         ).one_or_none()

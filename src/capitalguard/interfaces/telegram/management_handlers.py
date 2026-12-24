@@ -1158,7 +1158,7 @@ def _reminder_remaining_ids(query, prefix: str, acted_id: int) -> list[int]:
     for row in (getattr(markup, "inline_keyboard", None) or []):
         for btn in row:
             parts = (getattr(btn, "callback_data", "") or "").split(":")
-            if len(parts) == 3 and parts[0] == prefix and parts[2].isdigit():
+            if len(parts) == 3 and parts[0] == prefix and len(parts[2]) <= 20 and parts[2].isdecimal():
                 item_id = int(parts[2])
                 if item_id != acted_id and item_id not in ids:
                     ids.append(item_id)

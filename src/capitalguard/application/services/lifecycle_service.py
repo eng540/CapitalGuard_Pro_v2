@@ -94,6 +94,32 @@ def _to_decimal(value: Any, default: Decimal = Decimal('0')) -> Decimal:
         return default
 
 
+def _tp_hit_index(event_type: Any) -> Optional[int]:
+    """Canonical TPn_HIT index, else None — never raises.
+
+    Event type is unrestricted stored text: TP²_HIT passes isdigit()
+    yet int() raises, and TP0_HIT / TP01_HIT / an overlong digit run
+    are not names any writer records. Only ASCII digits, no leading
+    zero, index >= 1, bounded length.
+    """
+    if not isinstance(event_type, str):
+        return None
+    if not (event_type.startswith('TP') and event_type.endswith('_HIT')):
+        return None
+    digits = event_type[2:-4]
+    if (not digits or len(digits) > 9 or not digits.isascii()
+            or not digits.isdigit() or digits[0] == '0'):
+        return None
+    return int(digits)
+
+
+def _is_malformed_tp_hit(event_type: Any) -> bool:
+    return (isinstance(event_type, str)
+            and event_type.startswith('TP')
+            and event_type.endswith('_HIT')
+            and _tp_hit_index(event_type) is None)
+
+
 class _SettleEventView:
     """A just-written settle event as the exits record (position_returns) sees it: add_keyed_event writes to the session, which
     never lands in the already-loaded trade.events collection, so the settlement passes these views alongside the loaded events."""
@@ -1200,6 +1226,7 @@ class LifecycleService:
             return [value for value in values if value is not None]
 
         hit_rows = []
+        malformed_hit = False
         hit_linkage = []
         other_hit_identities = []
         exit_rows = []
@@ -1228,20 +1255,27 @@ class LifecycleService:
                         if isinstance(value, Decimal) and value > 0:
                             recorded_amount = value
                             break
-            if (event.event_type.startswith('TP')
-                    and event.event_type.endswith('_HIT')
-                    and event.event_type[2:-4].isascii() and event.event_type[2:-4].isdigit()
-                    and int(event.event_type[2:-4]) != index):
+            if _is_malformed_tp_hit(event.event_type):
+                # A hit-like name no writer records (TP²_HIT, TP0_HIT,
+                # TP01_HIT) beside a valid hit is conflicting evidence:
+                # unproven, never skipped and never a crash.
+                malformed_hit = True
+            _hit_name_index = _tp_hit_index(event.event_type)
+            if (_hit_name_index is not None
+                    and _hit_name_index > len(targets or [])):
+                # Canonical spelling, impossible index: no such
+                # target exists in this settlement, so the hit is
+                # conflicting evidence, never ignored.
+                malformed_hit = True
+            if _hit_name_index is not None and _hit_name_index != index:
                 other_hit_identities.append((
-                    int(event.event_type[2:-4]),
+                    _hit_name_index,
                     _target_identities(data)))
             is_partial = event.event_type in partial_event_types
             is_prior_hit = (
                 prior_target_hits
-                and event.event_type.startswith('TP')
-                and event.event_type.endswith('_HIT')
-                and event.event_type[2:-4].isascii() and event.event_type[2:-4].isdigit()
-                and int(event.event_type[2:-4]) != index)
+                and _hit_name_index is not None
+                and _hit_name_index != index)
             if is_partial or is_prior_hit:
                 # Personal trades record each earlier target exit as
                 # its TP hit amount (no separate partial event).
@@ -1269,7 +1303,8 @@ class LifecycleService:
         written = _share(written_raw)
         written_share = (written if isinstance(written, Decimal)
                          and 0 < written <= 100 else Decimal(0))
-        conflict = written_raw is not None and written_share == 0
+        conflict = malformed_hit or (
+            written_raw is not None and written_share == 0)
         settle = _to_decimal(settle_price)
         hit_ids = [event.id or 0 for event in (events or [])
                    if event.event_type == f'TP{index}_HIT']
@@ -3230,15 +3265,20 @@ class LifecycleService:
                             # each TPn hit's stated identities must
                             # be the integer n itself.
                             for _ev in _ordered:
-                                if not (_ev.event_type.startswith('TP')
-                                        and _ev.event_type.endswith('_HIT')):
-                                    continue
-                                if not (_ev.event_type[2:-4].isascii()
-                                        and _ev.event_type[2:-4].isdigit()):
-                                    # Malformed hit name (TP²_HIT):
-                                    # unproven, never a crash.
+                                if _is_malformed_tp_hit(_ev.event_type):
+                                    # Malformed hit name (TP²_HIT,
+                                    # TP0_HIT, TP01_HIT): unproven,
+                                    # never a crash, never skipped.
                                     return None
-                                _hit_index = int(_ev.event_type[2:-4])
+                                _hit_index = _tp_hit_index(_ev.event_type)
+                                if _hit_index is None:
+                                    continue
+                                if _hit_index > len(
+                                        rec_orm.targets or []):
+                                    # Out-of-range index (TP99_HIT
+                                    # beside a two-target plan):
+                                    # unproven, never ignored.
+                                    return None
                                 _hit_data = _ev.event_data
                                 if not isinstance(_hit_data, dict):
                                     return None

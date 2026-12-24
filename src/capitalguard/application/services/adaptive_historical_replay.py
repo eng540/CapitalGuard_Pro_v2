@@ -135,7 +135,7 @@ class AdaptiveHistoricalReplayPlanner:
         if event_type == "ACTIVATED":
             activated = True
             lifecycle = ACTIVE_POSITION
-        elif event_type.startswith("ENTRY") and event_type[5:].isdigit():
+        elif event_type.startswith("ENTRY") and event_type[5:].isascii() and event_type[5:].isdigit():
             activated = True
             filled_legs.add(int(event_type[5:]))
             entry2_filled = 2 in filled_legs

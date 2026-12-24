@@ -139,7 +139,7 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
     # touched before activation is ignored for a single entry; a stop touched before
     # activation invalidates the plan — no later entry resurrects it.
     pre_entry = evs[:entry_idx] if entry_idx is not None else evs
-    pre_targets = [e[0] for e in pre_entry if e[0].startswith("TP") and e[0][2:].isdigit()]
+    pre_targets = [e[0] for e in pre_entry if e[0].startswith("TP") and e[0][2:].isascii() and e[0][2:].isdigit()]
     pre_stop = any(e[0] in {"SL", "SL_HIT", "STOP_LOSS"} for e in pre_entry)
     if entry_ev is None or pre_stop:
         status = "INVALIDATED_PRE_ENTRY" if pre_stop else "NOT_ENTERED"
@@ -171,7 +171,7 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
     closed = False
     entry_fills: dict[int, tuple[datetime | None, Decimal | None]] = {1: (entry_time, entry_price)}
     for kind, when, price, malformed in evs[entry_idx + 1:]:
-        if kind.startswith("ENTRY") and kind[5:].isdigit() and int(kind[5:]) >= 2 and _entry_levels:
+        if kind.startswith("ENTRY") and kind[5:].isascii() and kind[5:].isdigit() and int(kind[5:]) >= 2 and _entry_levels:
             n = int(kind[5:])
             if n > len(_entry_levels) or n in entry_fills:
                 continue
@@ -188,7 +188,7 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
                              "planned": price is None and not (_bad_price(price) or malformed),
                              "minutes_from_entry": _minutes(entry_time, when)})
             continue
-        is_tp, is_sl = kind.startswith("TP") and kind[2:].isdigit(), kind in {"SL", "SL_HIT", "STOP_LOSS"}
+        is_tp, is_sl = kind.startswith("TP") and kind[2:].isascii() and kind[2:].isdigit(), kind in {"SL", "SL_HIT", "STOP_LOSS"}
         if closed and (is_tp or is_sl):
             after_close.append(kind)
             continue

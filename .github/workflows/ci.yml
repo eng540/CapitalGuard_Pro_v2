@@ -95,17 +95,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Detect ai-service changes
-        id: ai-change
-        env:
-          BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
-          AFTER: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: |
-          if ! git cat-file -e "${BEFORE:-none}^{commit}" 2>/dev/null || ! git diff --quiet "$BEFORE" "$AFTER" -- ai_service; then
-            echo 'needed=true' >> "$GITHUB_OUTPUT"
-          fi
+      # Unconditional: a skipped boot step cannot prove a no-skip CI gate
+      # on the final head, whatever paths the head touched.
       - name: Build and boot the ai-service image without provider access
-        if: steps.ai-change.outputs.needed == 'true'
         run: bash scripts/verify_ai_service_image_boot.sh
 
   fresh-postgres-migration:
@@ -159,7 +151,7 @@ jobs:
   core-release-image-boot:
     name: Core release image boot
     # Exercise the actual Dockerfile/entrypoint without touching Railway or real Telegram.
-    if: github.head_ref == 'draft/v5-stage-b-spot-evidence' || github.ref == 'refs/heads/draft/v5-stage-b-spot-evidence' || github.head_ref == 'draft/v5-stage-b-postcommit-sequence' || github.ref == 'refs/heads/draft/v5-stage-b-postcommit-sequence' || github.head_ref == 'draft/v5-stage-b-inplace-paper' || github.ref == 'refs/heads/draft/v5-stage-b-inplace-paper' || github.head_ref == 'draft/v5-stage-b-telegram-paper-picker' || github.ref == 'refs/heads/draft/v5-stage-b-telegram-paper-picker' || github.head_ref == 'fix/spot-preflight-claim-fencing' || github.ref == 'refs/heads/fix/spot-preflight-claim-fencing'
+    if: github.head_ref == 'draft/v5-stage-b-spot-evidence' || github.ref == 'refs/heads/draft/v5-stage-b-spot-evidence' || github.head_ref == 'draft/v5-stage-b-postcommit-sequence' || github.ref == 'refs/heads/draft/v5-stage-b-postcommit-sequence' || github.head_ref == 'draft/v5-stage-b-inplace-paper' || github.ref == 'refs/heads/draft/v5-stage-b-inplace-paper' || github.head_ref == 'draft/v5-stage-b-telegram-paper-picker' || github.ref == 'refs/heads/draft/v5-stage-b-telegram-paper-picker' || github.head_ref == 'fix/spot-preflight-claim-fencing' || github.ref == 'refs/heads/fix/spot-preflight-claim-fencing' || github.head_ref == 'feat/outputs-e-web-record-20261223' || github.ref == 'refs/heads/feat/outputs-e-web-record-20261223'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:

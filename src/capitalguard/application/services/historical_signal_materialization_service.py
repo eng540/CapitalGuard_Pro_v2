@@ -89,7 +89,7 @@ class HistoricalSignalMaterializationService:
         values: list[Any] = []
         for item in (chain or {}).values():
             values.extend(item if isinstance(item, list) else [item])
-        return sorted({int(item) for item in values if isinstance(item, int) or (isinstance(item, str) and item.isdigit())})
+        return sorted({int(item) for item in values if (isinstance(item, int) and not isinstance(item, bool)) or (isinstance(item, str) and len(item) <= 20 and item.isdecimal())})
 
     @staticmethod
     def _candidate_value(candidate: HistoricalFinancialCandidate):

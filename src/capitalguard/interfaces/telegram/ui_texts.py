@@ -796,7 +796,7 @@ def _build_targets_block(rec: Recommendation, *, planned: bool = False) -> str:
         if not planned and rec.events:
             for e in rec.events:
                  if "TP" in str(getattr(e, 'event_type', '')) and "HIT" in str(getattr(e, 'event_type', '')):
-                    try: hit_targets.add(int(''.join(filter(str.isdigit, e.event_type))))
+                    try: hit_targets.add(int(''.join(ch for ch in e.event_type if ch.isascii() and ch.isdigit())))
                     except ValueError as _exc: _log_swallowed(log, "ui_texts:266", _exc, level=logging.DEBUG)
         
         lines = ["🎯 <b>الأهداف المخططة</b>" if planned else "🎯 <b>الأهداف</b>"]

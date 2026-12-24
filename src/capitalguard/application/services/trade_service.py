@@ -77,7 +77,7 @@ def _parse_int_user_id(user_id: Any) -> Optional[int]:
         if user_id is None:
             return None
         user_str = str(user_id).strip()
-        return int(user_str) if user_str.lstrip('-').isdigit() else None
+        return int(user_str) if len(user_str) <= 20 and user_str.lstrip('-').isdecimal() else None
     except (TypeError, ValueError, AttributeError):
         return None
 
@@ -519,7 +519,7 @@ class TradeService:
 
     def _parse_user_id(self, user_id: Any) -> Optional[int]:
         try:
-            return int(str(user_id).strip()) if str(user_id).strip().lstrip('-').isdigit() else None
+            return int(str(user_id).strip()) if len(str(user_id).strip()) <= 20 and str(user_id).strip().lstrip('-').isdecimal() else None
         except:
             return None
 

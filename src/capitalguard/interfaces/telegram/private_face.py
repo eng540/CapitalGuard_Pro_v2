@@ -313,7 +313,7 @@ def post_link(channel_username, telegram_channel_id, message_id) -> str | None:
     if channel_username:
         return f"https://t.me/{str(channel_username).lstrip('@')}/{message_id}"
     cid = str(telegram_channel_id or "")
-    if cid.startswith("-100") and cid[4:].isdigit():
+    if cid.startswith("-100") and cid[4:].isascii() and cid[4:].isdigit():
         return f"https://t.me/c/{cid[4:]}/{message_id}"
     return None
 

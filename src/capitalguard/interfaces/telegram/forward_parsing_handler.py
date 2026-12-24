@@ -857,7 +857,7 @@ async def save_template_confirm_handler(update: Update, context: ContextTypes.DE
     callback_data = CallbackBuilder.parse(query.data)
     action = callback_data.get('action')
     params = callback_data.get('params', [])
-    attempt_id = int(params[0]) if params and isinstance(params[0], str) and params[0].isdigit() else None
+    attempt_id = int(params[0]) if params and isinstance(params[0], str) and len(params[0]) <= 20 and params[0].isdecimal() else None
     try:
         await smart_safe_edit(context.bot, query.message.chat.id, query.message.message_id, text=query.message.text_html, reply_markup=None)
     except Exception as _exc: _log_swallowed(log, "forward_parsing_handler:792", _exc, level=logging.DEBUG)

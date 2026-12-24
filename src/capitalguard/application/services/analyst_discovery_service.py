@@ -105,7 +105,7 @@ class AnalystDiscoveryService:
             pair_pnl[recommendation.asset] = pair_pnl.get(recommendation.asset, Decimal("0")) + pnl
             events = sorted(getattr(recommendation, "events", []) or [], key=lambda event: event.event_timestamp)
             activation = recommendation.activated_at or next((event.event_timestamp for event in events if event.event_type == "ACTIVATED"), None)
-            first_target = next((event.event_timestamp for event in events if (lambda name: name.startswith("TP") and (name.endswith("HIT") or name[2:].isdigit()))(str(event.event_type).upper())), None)
+            first_target = next((event.event_timestamp for event in events if (lambda name: name.startswith("TP") and (name.endswith("HIT") or name[2:].isascii() and name[2:].isdigit()))(str(event.event_type).upper())), None)
             if activation is not None and first_target is not None:
                 activation_to_target_minutes.append(Decimal(str((first_target - activation).total_seconds())) / Decimal("60"))
         # Terminations before activation (INVALIDATED, REVERSED_BEFORE_ENTRY). PENDING_CANCELLED is a

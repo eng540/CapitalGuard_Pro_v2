@@ -47,7 +47,7 @@ def scalar_crossing_fields(crossing: ScalarCrossing | None) -> dict:
 def scalar_event_clock(event_type: str, data: dict) -> dict | None:
     """Project ordinary automatic crossings without relabeling other owners' clocks."""
     is_effect = (event_type in {'ACTIVATED', 'PARTIAL', 'FINAL_CLOSE'} or
-                 (event_type.startswith('TP') and event_type.endswith('_HIT') and event_type[2:-4].isdigit()))
+                 (event_type.startswith('TP') and event_type.endswith('_HIT') and event_type[2:-4].isascii() and event_type[2:-4].isdigit()))
     clock = data.get('venue_crossing')
     if not is_effect or (not isinstance(clock, dict) and data.get('mode') != 'AUTO'
                          and data.get('reason') not in {'SL_HIT', 'PROFIT_STOP_HIT', 'TP_HIT', 'AUTO_FINAL', 'PARTIAL_FINAL', 'AUTO_CLOSE_FINAL_TP'}):

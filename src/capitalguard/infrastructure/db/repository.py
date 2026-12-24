@@ -260,7 +260,7 @@ def _recorded_target_prices(events):
         int(e.event_type[2:-4]): _decimal_or_zero((e.event_data or {}).get("price"))
         for e in (events or [])
         if e.event_type.startswith("TP") and e.event_type.endswith("_HIT")
-        and e.event_type[2:-4].isdigit() and isinstance(e.event_data, dict)
+        and e.event_type[2:-4].isascii() and e.event_type[2:-4].isdigit() and isinstance(e.event_data, dict)
     }
 
 

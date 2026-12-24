@@ -1520,7 +1520,7 @@ async def partial_close_custom_start(update: Update, context: ContextTypes.DEFAU
 
     parsed_data = CallbackBuilder.parse(query.data) # rec:partial_close_custom:<rec_id>
     params = parsed_data.get("params", [])
-    rec_id = int(params[0]) if params and params[0].isdigit() else None
+    rec_id = int(params[0]) if params and len(params[0]) <= 20 and params[0].isdecimal() else None
     if rec_id is None:
         return ConversationHandler.END
 
@@ -1676,7 +1676,7 @@ async def user_trade_close_start(update: Update, context: ContextTypes.DEFAULT_T
 
     parsed_data = CallbackBuilder.parse(query.data) # pos:cl:trade:<trade_id>
     params = parsed_data.get("params", [])
-    trade_id = int(params[1]) if params and len(params) > 1 and params[1].isdigit() else None
+    trade_id = int(params[1]) if params and len(params) > 1 and len(params[1]) <= 20 and params[1].isdecimal() else None
     if trade_id is None:
         return ConversationHandler.END
 
