@@ -72,7 +72,7 @@ async def test_unknown_or_wrong_kind_reference_says_not_found(registry, monkeypa
     s = registry()
     rec, user = _analyst(s, 8102)
     out = await _run(c, monkeypatch, s, user, bad)
-    assert "CREATED_PENDING" not in out and "لم أجد" in out, out
+    assert "CREATED_PENDING" not in out and "لا يوجد سجل بهذا الرقم" in out, out
 
 
 async def test_another_users_reference_never_leaks_events(registry, monkeypatch):
@@ -84,7 +84,7 @@ async def test_another_users_reference_never_leaks_events(registry, monkeypatch)
     s.commit()
     for ref in ("R-000013", "REC-TEST8103"):
         out = await _run(c, monkeypatch, s, other, ref)
-        assert "CREATED_PENDING" not in out and "لم أجد" in out, out
+        assert "CREATED_PENDING" not in out and "لا يوجد سجل بهذا الرقم" in out, out
 
 
 async def test_trader_trade_reference_resolves(registry, monkeypatch):
@@ -102,7 +102,7 @@ async def test_trader_trade_reference_resolves(registry, monkeypatch):
     for ref in ("T-000004", "USR-9/T-000004", "TRD-TEST8105"):
         out = await _run(c, monkeypatch, s, owner, ref)
         assert "سجل أحداث الصفقة" in out and "ACTIVATED" not in out, ref
-    assert "لم أجد" in await _run(c, monkeypatch, s, owner, "R-000004")
+    assert "لا يوجد سجل بهذا الرقم" in await _run(c, monkeypatch, s, owner, "R-000004")
 
 
 async def test_another_analysts_bare_number_is_not_found_and_leaks_nothing(registry, monkeypatch):
@@ -113,7 +113,7 @@ async def test_another_analysts_bare_number_is_not_found_and_leaks_nothing(regis
     other.user_type = UserType.ANALYST
     s.commit()
     out = await _run(c, monkeypatch, s, other, str(rec.id))
-    assert "CREATED_PENDING" not in out and "لم أجد" in out and "Access denied" not in out, out
+    assert "CREATED_PENDING" not in out and "لا يوجد سجل بهذا الرقم" in out and "Access denied" not in out, out
 
 
 async def test_arabic_indic_digits_resolve_and_unicode_digits_never_crash(registry, monkeypatch):
@@ -123,15 +123,15 @@ async def test_arabic_indic_digits_resolve_and_unicode_digits_never_crash(regist
     arabic = str(rec.id).translate({ord(str(i)): "٠١٢٣٤٥٦٧٨٩"[i] for i in range(10)})
     out = await _run(c, monkeypatch, s, user, arabic)
     assert "سجل أحداث التوصية" in out and "CREATED_PENDING" not in out
-    assert "لم أجد" in await _run(c, monkeypatch, s, user, "²³")      # superscript digits: isdigit() true, int() fails
-    assert "لم أجد" in await _run(c, monkeypatch, s, user, "R-٠٠٠٠١٤")
+    assert "لا يوجد سجل بهذا الرقم" in await _run(c, monkeypatch, s, user, "²³")      # superscript digits: isdigit() true, int() fails
+    assert "لا يوجد سجل بهذا الرقم" in await _run(c, monkeypatch, s, user, "R-٠٠٠٠١٤")
 
 
 async def test_usage_text_prefers_the_displayed_reference(registry, monkeypatch):
     from capitalguard.interfaces.telegram import commands as c
     msg = _Msg()
     await inspect.unwrap(c.events_cmd)(types.SimpleNamespace(message=msg), types.SimpleNamespace(args=[]), db_session=object(), db_user=types.SimpleNamespace(user_type=UserType.ANALYST, telegram_user_id=1, id=1))
-    assert "R-000013" in msg.sent[0] and "المعرّف الداخلي" in msg.sent[0]
+    assert "/events 1234" in msg.sent[0] and "رقم التوصية كما يظهر على بطاقتها" in msg.sent[0]
 
 
 async def test_basis_flags_only_in_the_owning_analysts_private_chat(registry, monkeypatch):
@@ -152,7 +152,7 @@ async def test_basis_flags_only_in_the_owning_analysts_private_chat(registry, mo
     group = await _run(c, monkeypatch, s, owner, ref, chat_type="group")
     assert "سجل أحداث التوصية" in group and "CREATED_PENDING" not in group and "تشخيص أساس النتيجة" not in group
     denied = await _run(c, monkeypatch, s, other, ref)
-    assert "لم أجد" in denied and "تشخيص أساس النتيجة" not in denied
+    assert "لا يوجد سجل بهذا الرقم" in denied and "تشخيص أساس النتيجة" not in denied
 
 
 async def test_paper_horizon_line_is_private_and_owner_only(registry, monkeypatch):
