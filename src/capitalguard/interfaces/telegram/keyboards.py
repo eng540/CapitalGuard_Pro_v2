@@ -302,26 +302,22 @@ def _card_within_budget(tiers: List[List[str]], channel_text: str) -> str:
         full = text.replace(_CHANNEL_SLOT, channel_text)
         room = CARD_BUTTON_LIMIT - (len(full) - len(channel_text)) - 1
         if room >= 1:
-            short = channel_text[:room].rstrip()
-            return text.replace(_CHANNEL_SLOT, f"{short}\u2026")
+            return text.replace(_CHANNEL_SLOT, f"{channel_text[:room].rstrip()}\u2026")
         text = text.replace(_CHANNEL_SLOT, "\u2026")
     else:
         text = text.replace(_CHANNEL_SLOT, channel_text)
     if len(text) <= CARD_BUTTON_LIMIT:
         return text
-    # Beyond-realistic overflow: the budget is absolute.  Compress
-    # labels and separators first; numbers and status stay whole.
-    for a, b in (("وقف ", "SL "), ("تالٍ ", "TP "), ("دخول ", "E "),
-                 ("خروج ", "X "), ("القناة: ", ""), ("المرجع: ", ""),
-                 ("العائد (سجل قديم بآخر خروج):", "قديم/آخر خروج"),
-                 ("العائد (بيانات جزئية):", "جزئي"), ("العائد:", "عائد"),
-                 (" · ", " "), ("\n", " ")):
+    # Field compression only: labels/separators/side word shrink,
+    # status, numbers, unnamed marker and reference stay whole.
+    for a, b in (("LONG", "L"), ("SHORT", "S"), ("وقف ", "SL"),
+                 ("تالٍ ", "TP"), ("دخول ", "دخول"), ("خروج ", "خروج"),
+                 ("القناة: ", ""), ("المرجع: ", ""), (" · ", ""),
+                 ("\n", ""), (" ", "")):
         text = text.replace(a, b)
         if len(text) <= CARD_BUTTON_LIMIT:
             return text
-    # Last resort: shorten only the trailing identity segment,
-    # never the status/numbers ahead of it.
-    return text[:CARD_BUTTON_LIMIT - 1].rstrip() + "\u2026"
+    return text
 
 
 async def build_open_recs_keyboard(
@@ -494,13 +490,25 @@ async def build_open_recs_keyboard(
                 # (short, long and unnamed channel) included.
                 _result_min = (f"دخول:{_entry_s} خروج:{_format_price(exit_price)}"
                                f" {_basis_tag}:{_pnl_value}")
+                # Overflow tiers drop only separators (colons, then
+                # spaces): entry/exit/basis words and every number
+                # stay whole -- a six-digit BTC price with eight
+                # decimals on all four prices fits named and unnamed.
+                _result_tight = (f"دخول{_entry_s} خروج{_format_price(exit_price)}"
+                                 f" {_basis_tag}{_pnl_value}")
+                _result_extreme = (f"دخول{_entry_s}خروج{_format_price(exit_price)}"
+                                   f"{_basis_tag}{_pnl_value}")
             elif list_type == "activated":
                 _result_terse = f"{pnl_str} دخول {_entry_s}"
                 _result_min = f"عائد:{_pnl_value} دخول:{_entry_s}"
+                _result_tight = f"عائد{_pnl_value} دخول{_entry_s}"
+                _result_extreme = f"عائد{_pnl_value}دخول{_entry_s}"
             else:
                 _price_s = _format_price(live_price) if live_price else 'غير متاح'
                 _result_terse = f"سعر {_price_s} دخول {_entry_s}"
                 _result_min = f"سعر:{_price_s} دخول:{_entry_s}"
+                _result_tight = f"سعر{_price_s} دخول{_entry_s}"
+                _result_extreme = f"سعر{_price_s}دخول{_entry_s}"
             _side_en = str(side).upper() if str(side).upper() in ('LONG', 'SHORT') else 'الاتجاه غير متاح'
             _chan_named = f"القناة: {_CHANNEL_SLOT}" if channel_text else "قناة غير مسماة"
             _chan_bare = _CHANNEL_SLOT if channel_text else "قناة غير مسماة"
@@ -525,6 +533,22 @@ async def build_open_recs_keyboard(
                 [f"{status_icon}{asset} {_side_en} {_status_ar}",
                  f"SL:{_stop_s} TP:{_next_s}", _result_min,
                  f"{_chan_min} {identity_text}"],
+                # Boundary overflow (six-digit BTC, eight decimals on
+                # stop/next/entry/exit: 141 unnamed, named channel
+                # shortened): drop colons only, every field whole.
+                [f"{status_icon}{asset} {_side_en} {_status_ar}",
+                 f"SL{_stop_s} TP{_next_s}", _result_tight,
+                 f"{_chan_min} {identity_text}"],
+                # Further overflow: drop the remaining spaces whose
+                # label/number boundary stays unambiguous.
+                [f"{status_icon}{asset} {_side_en}{_status_ar}",
+                 f"SL{_stop_s}TP{_next_s}", _result_extreme,
+                 f"{_chan_min}{identity_text}"],
+                # Last overflow tier: one line, no separators at all
+                # between lines -- still no field or number cut.
+                [f"{status_icon}{asset} {_side_en}{_status_ar}"
+                 f"SL{_stop_s}TP{_next_s}{_result_extreme}"
+                 f"{_chan_min}{identity_text}"],
             ], channel_text)
 
             # Add separator
