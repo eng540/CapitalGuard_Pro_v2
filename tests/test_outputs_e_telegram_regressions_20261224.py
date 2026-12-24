@@ -1057,7 +1057,10 @@ async def test_pg_reloaded_channel_title_matrix():
                  "CH-J961"),
                 # Id-shaped title DIFFERENT from this channel's own
                 # Telegram id (-100940027): legitimate, preserved.
-                ("k", -100940027, "-100990027", "CH-K940")):
+                ("k", -100940027, "-100990027", "CH-K940"),
+                # Unrelated publication ref whose Telegram id
+                # equals K's legitimate title: must not suppress it.
+                ("u", -100990027, "قناة غير متعلقة", "CH-U990")):
             cat[key] = ChannelCatalog(telegram_channel_id=tg,
                                       title=title, channel_code=code)
         session.add_all(cat.values()); session.flush()
@@ -1173,7 +1176,7 @@ async def test_pg_reloaded_channel_title_matrix():
             ("JJ", "j", "j", ("j",), "قناة شرعية خلف المعرف",
              "CH-J961", "940002"),
             # Different-shape title preserved on PG reload.
-            ("KK", "k", "k", ("k", "a", "c"), "-100990027",
+            ("KK", "k", "k", ("k", "a", "c", "u"), "-100990027",
              "CH-K940", "940002"),
         )
         # (prefix, channel, refs, title, code)
@@ -1185,7 +1188,7 @@ async def test_pg_reloaded_channel_title_matrix():
             ("GG", "g", ("g", "c"), "قناة غ الفهرس", "CH-G940"),
             ("IA", "i", ("i",), None, "CH-I961"),
             ("JA", "j", ("j",), "قناة شرعية خلف المعرف", "CH-J961"),
-            ("KA", "k", ("k", "a", "c"), "-100990027", "CH-K940"),
+            ("KA", "k", ("k", "a", "c", "u"), "-100990027", "CH-K940"),
         )
         expected = {}  # asset -> (title, code, list_type, owner)
         for prefix, wkey, skey, ref_keys, title, code, owner in tracked:
