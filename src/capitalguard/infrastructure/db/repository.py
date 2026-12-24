@@ -253,6 +253,23 @@ class ParsingRepository:
 # ==========================================================
 # RECOMMENDATION REPOSITORY (NORMALIZATION ENFORCED)
 # ==========================================================
+
+def _recorded_target_prices(events):
+    """Recorded TP hit prices by index, for stuck-row settlement routing."""
+    return {
+        int(e.event_type[2:-4]): _decimal_or_zero((e.event_data or {}).get("price"))
+        for e in (events or [])
+        if e.event_type.startswith("TP") and e.event_type.endswith("_HIT")
+        and e.event_type[2:-4].isdigit() and isinstance(e.event_data, dict)
+    }
+
+
+def _decimal_or_zero(value):
+    try:
+        return Decimal(str(value))
+    except Exception:
+        return Decimal(0)
+
 class RecommendationRepository:
     """Repository for Recommendation and UserTrade ORM models with Status Normalization."""
 
@@ -534,7 +551,7 @@ class RecommendationRepository:
             try:
                 entry_dec = self._to_decimal(rec.entry)
                 sl_dec = self._to_decimal(rec.stop_loss)
-                targets_list = [{"price": self._to_decimal(t.get("price")), "close_percent": t.get("close_percent", 0.0)} for t in (rec.targets or []) if t.get("price") is not None]
+                targets_list = [{"price": self._to_decimal(t.get("price")) if isinstance(t, dict) else Decimal(0), "close_percent": t.get("close_percent", 0.0) if isinstance(t, dict) else 0.0} for t in (rec.targets or [])]
                 if not targets_list: continue
                 user_id_str = str(rec.analyst.telegram_user_id) if rec.analyst else None
                 if not user_id_str: continue
@@ -547,6 +564,11 @@ class RecommendationRepository:
                     "native_order_kind": getattr(rec, "native_order_kind", None),
                     "native_acceptance_revision": getattr(rec, "native_acceptance_revision", None),
                     "processed_events": {e.event_type for e in rec.events},
+                    # Stuck-row settlement routing must survive index
+                    # rebuild exactly as in the incremental path.
+                    "open_size_percent": (Decimal(str(rec.open_size_percent))
+                                          if getattr(rec, "open_size_percent", None) is not None else None),
+                    "recorded_target_prices": _recorded_target_prices(rec.events),
                     "trailing_version": max((e.id for e in rec.events), default=None),
                     **({'scalar_target_terms': scalar_target_terms(rec.targets, rec.events)}
                        if rec.native_order_kind is None else {}),
@@ -576,7 +598,7 @@ class RecommendationRepository:
             try:
                 entry_dec = self._to_decimal(trade.entry)
                 sl_dec = self._to_decimal(trade.stop_loss)
-                targets_list = [{"price": self._to_decimal(t.get("price")), "close_percent": t.get("close_percent", 0.0)} for t in (trade.targets or []) if t.get("price") is not None]
+                targets_list = [{"price": self._to_decimal(t.get("price")) if isinstance(t, dict) else Decimal(0), "close_percent": t.get("close_percent", 0.0) if isinstance(t, dict) else 0.0} for t in (trade.targets or [])]
                 if not targets_list: continue
                 user_id_str = str(trade.user.telegram_user_id) if trade.user else None
                 if not user_id_str: continue
@@ -587,6 +609,9 @@ class RecommendationRepository:
                     "asset": trade.asset, "side": trade.side, "entry": entry_dec, "stop_loss": sl_dec, "targets": targets_list,
                     "status": trade.status, "order_type": OrderTypeEnum.LIMIT, "market": user_trade_market(trade),
                     "processed_events": {e.event_type for e in trade.events},
+                    "open_size_percent": (Decimal(str(trade.open_size_percent))
+                                          if getattr(trade, "open_size_percent", None) is not None else None),
+                    "recorded_target_prices": _recorded_target_prices(trade.events),
                     # F-75 (owner decision D7): a tracked trade inherits its source recommendation's
                     # protection exactly as the incremental path does; direct inputs keep NONE.
                     "profit_stop_mode": getattr(src, "profit_stop_mode", None) or "NONE",

@@ -85,3 +85,10 @@ def test_miniapp_draft_editor_accepts_bare_target_unstated():
     from capitalguard.interfaces.telegram.text_signal_handler import _weights
     rows = _weights("1950@25 1900", max_rows=12, allow_unstated=True)
     assert rows[0][1] == Decimal("25") and rows[1][1] is None
+
+
+def test_miniapp_precision_refusal_before_total():
+    from capitalguard.interfaces.telegram.text_signal_handler import _weights
+    with pytest.raises(ValueError, match="0.01%"):
+        _weights("1950@99.950000000000001 1900@0.05",
+                 max_rows=12, allow_unstated=True)

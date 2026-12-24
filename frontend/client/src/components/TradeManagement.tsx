@@ -7,7 +7,7 @@ export type TradeAction = TradeCommandAction;
 // Management acts only on a qualified stored reference (detail matched by that ref).
 export type ManagementRecord = Omit<Pick<CoreTraderRecommendation, "public_ref" | "status" | "open_size_percent" | "entry" | "stop_loss">, "public_ref"> & { public_ref: string };
 export type ManagementReview = {
-  action: TradeAction; record: ManagementRecord; readTime: string; key: string; value: number | null;
+  action: TradeAction; record: ManagementRecord; readTime: string; key: string; value: number | null; literal?: string;
 };
 export type ManagementNotice = {
   ref: string; kind: "receipt" | "refused" | "uncertain" | "input"; message: string;

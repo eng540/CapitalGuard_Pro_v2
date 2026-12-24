@@ -1782,6 +1782,21 @@ def _weights(raw, *, max_rows, allow_unstated=False):
             raise ValueError("صيغة المستوى: السعر@النسبة. مثل 100@60 95@40"
                              + ("، أو 95@- لحصة غير مذكورة." if allow_unstated else "."))
         rows.append((price, share))
+    if allow_unstated:
+        # Canonical precision refusal before the total check: a finer
+        # written share is refused for its precision, never masked by
+        # a generic total message.
+        from capitalguard.domain.value_objects import (
+            SHARE_PRECISION_REFUSAL_AR, share_precision_is_storable)
+        if any(share is not None and not share_precision_is_storable(share)
+               for _, share in rows):
+            raise ValueError(SHARE_PRECISION_REFUSAL_AR)
+    if allow_unstated:
+        from capitalguard.domain.value_objects import (
+            SHARE_PRECISION_REFUSAL_AR, share_precision_is_storable)
+        if any(share is not None and not share_precision_is_storable(share)
+               for _, share in rows):
+            raise ValueError(SHARE_PRECISION_REFUSAL_AR)
     stated = [share for _, share in rows if share is not None]
     total_ok = (sum(stated, Decimal(0)) <= 100 if len(stated) != len(rows)
                 else sum(stated, Decimal(0)) == 100)

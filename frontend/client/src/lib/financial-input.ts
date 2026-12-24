@@ -33,3 +33,16 @@ export function shareLiteralIsStorable(value: string): boolean {
   if (!match) return false;
   return (match[2] ?? "").replace(/0+$/, "").length <= 2;
 }
+
+/** Exact hundredths of a literal share, Arabic/Eastern digits included;
+ * null when the literal is not a storable share. */
+export function shareHundredths(value: string): number | null {
+  if (!shareLiteralIsStorable(value)) return null;
+  const translated = value
+    .replace(/[٠-٩]/g, digit => String(arabicDigits.indexOf(digit)))
+    .replace(/[۰-۹]/g, digit => String(easternDigits.indexOf(digit)))
+    .replace(/٫/g, ".")
+    .trim().replace(/%$/, "").trim().replace(/^\+/, "");
+  const [whole, decimals = ""] = translated.split(".");
+  return Number(whole) * 100 + Number((decimals + "00").slice(0, 2));
+}

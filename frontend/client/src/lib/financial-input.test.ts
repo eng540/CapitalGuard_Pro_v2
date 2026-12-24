@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { normalizeFinancialNumber, normalizeSymbol, shareLiteralIsStorable } from "./financial-input";
+import { normalizeFinancialNumber, normalizeSymbol, shareHundredths, shareLiteralIsStorable } from "./financial-input";
 
 describe("financial input normalization", () => {
   it("normalizes Arabic and Eastern Arabic digits", () => {
@@ -19,6 +19,9 @@ describe("financial input normalization", () => {
     expect(shareLiteralIsStorable("99.999")).toBe(false);
     expect(shareLiteralIsStorable("50.000000000000001")).toBe(false);
     expect(shareLiteralIsStorable("٩٩٫٩٩٩")).toBe(false);
+    expect(shareHundredths("٢٥")).toBe(2500);
+    expect(shareHundredths("۲۵٫۵")).toBe(2550);
+    expect(shareHundredths("0.01")! + shareHundredths("64.04")! + shareHundredths("35.95")!).toBe(10000);
   });
 
   it("rejects malformed prices and normalizes symbols", () => {

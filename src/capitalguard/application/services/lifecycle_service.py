@@ -1538,6 +1538,18 @@ class LifecycleService:
         if getattr(rec, 'native_order_kind', None) == 'PLAN':
             raise ValueError('A structured plan needs its own ordered exit proof.')
 
+        # Protection closes check stored final-target evidence first
+        # under this lock: a stuck ACTIVE 0.00 row settles at its
+        # recorded/written price (or saves the explicit unproven
+        # state), never closes at a newer stop/profit-stop price.
+        if reason in ("SL_HIT", "PROFIT_STOP_HIT"):
+            stuck = self._stuck_final_evidence(
+                rec.targets, rec.events, rec.open_size_percent)
+            if stuck is not None:
+                await self.process_tp_hit_event(
+                    rec.id, stuck[0], stuck[1] or Decimal(0))
+                return self.repo._to_entity(rec)
+
         is_system = reason in ["SL_HIT", "TP_HIT", "PARTIAL_FINAL", "AUTO_CLOSE_FINAL_TP"]
         # E-M2 (owner approved): a manual close of a PENDING recommendation that never activated is a
         # cancellation, not a market result: no exit price, no FINAL_CLOSE, no PnL. It mirrors
@@ -2453,11 +2465,15 @@ class LifecycleService:
                               else "AUTO_FINAL")
                     removals = []
                     if getattr(rec_orm, 'native_order_kind', None) == 'PLAN':
+                        # The matching final-target proof only, never
+                        # an earlier event's plan_effect.
                         plan_effect = next(
                             ((e.event_data or {}).get('plan_effect')
-                             for e in rec_orm.events
+                             for e in reversed(rec_orm.events)
                              if isinstance(e.event_data, dict)
-                             and (e.event_data or {}).get('plan_effect')),
+                             and isinstance((e.event_data or {}).get('plan_effect'), dict)
+                             and (e.event_data['plan_effect'].get('kind') == 'TARGET')
+                             and (e.event_data['plan_effect'].get('target') == target_index)),
                             None)
                         if plan_effect is None:
                             if self._record_settlement_unproven(
@@ -2474,6 +2490,64 @@ class LifecycleService:
                         await self._sync_tracked_trades_from_recommendation(
                             s, rec_orm, "SOURCE_CLOSED", close_data,
                             mode="NATIVE_PLAN", pending_removals=removals)
+                        removals.append(("recommendation", rec_orm.id))
+                        await self.notify_reply(
+                            rec_orm.id,
+                            event_line('🏆', rec_orm.asset, rec_orm.side,
+                                       'أُغلقت عند الهدف الأخير'),
+                            s, operation="CLOSE")
+                    elif getattr(rec_orm, 'native_order_kind', None) in ('BREAKOUT', 'LIMIT'):
+                        # Native writer under the same lock: FINAL_CLOSE
+                        # carries NATIVE_<kind>, the acceptance revision
+                        # and the weighted result basis, never the
+                        # scalar AUTO/MANUAL writer.
+                        kind = rec_orm.native_order_kind
+                        revision = rec_orm.native_acceptance_revision
+                        final = rec_orm.targets[target_index - 1]
+                        written_share = _to_decimal(
+                            final.get('close_percent')) if isinstance(final, dict) else Decimal(0)
+                        exits = [{'price': (e.event_data or {}).get(
+                                      'contract_price', (e.event_data or {}).get('price')),
+                                  'pct': (e.event_data or {}).get(
+                                      'original_close_percent',
+                                      (e.event_data or {}).get('lifecycle_close_percent'))}
+                                 for e in sorted(rec_orm.events, key=lambda e: e.id)
+                                 if e.event_type == 'PARTIAL']
+                        if written_share <= 0:
+                            try:
+                                written_share = Decimal(100) - sum(
+                                    Decimal(str(row['pct'])) for row in exits)
+                            except (InvalidOperation, TypeError, ValueError):
+                                written_share = Decimal(0)
+                        # The final share may already be the recorded
+                        # PARTIAL; count it once in the result ledger.
+                        if not any(_to_decimal(row['pct']) == written_share
+                                   and _to_decimal(row['price']) == settle_price
+                                   for row in exits):
+                            exits.append({'price': settle_price, 'pct': written_share})
+                        result = position_result(
+                            effective_entry(rec_orm), rec_orm.side, exits)
+                        detail = {'revision': revision,
+                                  'settlement': 'STUCK_FINAL_TARGET',
+                                  'price': str(settle_price),
+                                  'remaining_close_percent': str(written_share),
+                                  'original_close_percent': str(written_share),
+                                  'result_basis': result['basis'],
+                                  'entry_basis': str(effective_entry(rec_orm)),
+                                  'last_exit_basis': 'LAST_EXIT_ONLY'}
+                        if result.get('last_exit_price_return_pct') is not None:
+                            detail['last_exit_price_return_pct'] = str(
+                                quantize_native_return(result['last_exit_price_return_pct']))
+                        if result.get('weighted_price_return_pct') is not None:
+                            detail['weighted_price_return_pct'] = str(
+                                quantize_native_return(result['weighted_price_return_pct']))
+                        close_data = self._stage_recommendation_close(
+                            s, rec_orm, settle_price, reason=reason,
+                            mode=f'NATIVE_{kind}', evidence=detail)
+                        await self._sync_tracked_trades_from_recommendation(
+                            s, rec_orm, "SOURCE_CLOSED", close_data,
+                            mode=f'NATIVE_{kind}', defer_index=True,
+                            pending_removals=removals)
                         removals.append(("recommendation", rec_orm.id))
                         await self.notify_reply(
                             rec_orm.id,
@@ -3242,7 +3316,10 @@ class LifecycleService:
                       'pct': (e.event_data or {}).get('original_close_percent',
                                                       (e.event_data or {}).get('lifecycle_close_percent'))}
                      for e in sorted(events, key=lambda e: e.id) if e.event_type == 'PARTIAL']
-            exits.append({'price': stuck[1], 'pct': written_share})
+            if not any(_to_decimal(row['pct']) == written_share
+                       and _to_decimal(row['price']) == stuck[1]
+                       for row in exits):
+                exits.append({'price': stuck[1], 'pct': written_share})
             result = position_result(basis_entry, rec.side, exits)
             detail = {'revision': revision, 'settlement': 'STUCK_FINAL_TARGET',
                       'price': str(stuck[1]),

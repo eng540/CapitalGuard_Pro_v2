@@ -212,7 +212,7 @@ function RecommendationsWorkspace({ accountId }: { accountId: number | undefined
       reject("سعر الدخول أو الوقف المسجّل غير متاح. أعد قراءة السجل قبل طلب التعادل."); return;
     }
     setNotice(null);
-    setReview({action, record: {...item}, readTime, value, key: globalThis.crypto.randomUUID()});
+    setReview({action, record: {...item}, readTime, value, ...(action === "partial" ? {literal: partialClosePercent.trim()} : {}), key: globalThis.crypto.randomUUID()});
   };
   const confirmManagement = (item: ManagementRecord) => {
     if (!review || review.record.public_ref !== item.public_ref || item.public_ref !== selectedRef || sending.current || managementPending || detailQuery.isFetching || !allowedTradeActions(item.status).includes(review.action)) return;
@@ -232,7 +232,7 @@ function RecommendationsWorkspace({ accountId }: { accountId: number | undefined
     sending.current = review.key;
     setNotice(null);
     switch (review.action) {
-      case "partial": partialCloseMutation.mutate({...input, closePercent: String(review.value!)}); break;
+      case "partial": partialCloseMutation.mutate({...input, closePercent: review.literal ?? String(review.value!)}); break;
       case "breakeven": breakevenMutation.mutate(input); break;
       case "close": closeMutation.mutate(input); break;
       case "entry": entryUpdateMutation.mutate({...input, entry: review.value!}); break;

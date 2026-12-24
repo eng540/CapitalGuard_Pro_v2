@@ -387,3 +387,84 @@ async def test_unprovable_follower_stays_open_with_unproven_state(db_session):
     types = [e.event_type for e in db_session.query(UserTradeEvent).filter(
         UserTradeEvent.user_trade_id == follower.id)]
     assert types.count("LEGACY_SETTLEMENT_UNPROVEN") == 1
+
+
+@pytest.mark.asyncio
+async def test_native_stuck_settlement_uses_native_writer(db_session, monkeypatch):
+    """Alert routing to the locked callback must not write a scalar
+    AUTO FINAL_CLOSE for a native row: mode/revision/result basis are
+    the native ones the native reader requires."""
+    _user, rec = _rec(db_session, 833008, "REC-EFIN/NATIVE",
+                      [{"price": TP1, "close_percent": "99.999"}],
+                      open_size="0.00")
+    rec.native_order_kind = "BREAKOUT"
+    rec.native_acceptance_revision = "rev-native-stuck"
+    db_session.add_all([
+        RecommendationEvent(recommendation_id=rec.id, event_type="TP1_HIT",
+                            event_data={"price": float(TP1),
+                                        "mode": "NATIVE_BREAKOUT"}),
+        RecommendationEvent(recommendation_id=rec.id, event_type="PARTIAL",
+                            event_data={"price": float(TP1),
+                                        "original_close_percent": "99.999",
+                                        "mode": "NATIVE_BREAKOUT",
+                                        "revision": "rev-native-stuck"}),
+    ])
+    db_session.commit()
+    life = _life()
+    monkeypatch.setattr(ls_mod, "session_scope", _scope_for(db_session))
+    await life.process_tp_hit_event(rec.id, 1, Decimal(TP1))
+    db_session.expire_all()
+    fresh = db_session.get(Recommendation, rec.id)
+    assert fresh.status == RecommendationStatusEnum.CLOSED
+    close = [e for e in _events(db_session, rec.id)
+             if e.event_type == "FINAL_CLOSE"]
+    assert len(close) == 1
+    assert close[0].event_data["mode"] == "NATIVE_BREAKOUT"
+    assert close[0].event_data["revision"] == "rev-native-stuck"
+    assert close[0].event_data["result_basis"] == "WEIGHTED_EXITS"
+    assert close[0].event_data["original_close_percent"] == "99.999"
+
+
+@pytest.mark.asyncio
+async def test_protection_close_writer_checks_stuck_evidence(db_session, monkeypatch):
+    """CloseAction dispatch reaches close_recommendation_async: with
+    no provable price it saves unproven and does not close at the
+    protection price; with a recorded price it settles there."""
+    _user, rec = _rec(db_session, 833009, "REC-EFIN/PROT",
+                      [{"price": None, "close_percent": "99.999"}],
+                      open_size="0.00")
+    db_session.add(RecommendationEvent(
+        recommendation_id=rec.id, event_type="TP1_HIT",
+        event_data={"mode": "AUTO"}))
+    db_session.commit()
+    life = _life()
+    monkeypatch.setattr(ls_mod, "session_scope", _scope_for(db_session))
+    await life.close_recommendation_async(
+        rec.id, None, Decimal(STOP), db_session, "PROFIT_STOP_HIT",
+        rebuild_alerts=False)
+    db_session.expire_all()
+    fresh = db_session.get(Recommendation, rec.id)
+    assert fresh.status == RecommendationStatusEnum.ACTIVE
+    types = [e.event_type for e in _events(db_session, rec.id)]
+    assert types.count("LEGACY_SETTLEMENT_UNPROVEN") == 1
+    assert "FINAL_CLOSE" not in types
+
+
+def test_index_serializer_carries_stuck_evidence(db_session):
+    """Startup/rebuild index (list_all_active_triggers_data) carries
+    open size + recorded prices and keeps missing-price slots, like
+    the incremental builder."""
+    _user, rec = _rec(db_session, 833010, "REC-EFIN/IDX",
+                      [{"price": TP1, "close_percent": "25"},
+                       {"price": None, "close_percent": "99.999"}],
+                      open_size="0.00")
+    db_session.add(RecommendationEvent(
+        recommendation_id=rec.id, event_type="TP2_HIT",
+        event_data={"price": float(TP2), "mode": "AUTO"}))
+    db_session.commit()
+    rows = RecommendationRepository().list_all_active_triggers_data(db_session)
+    row = next(r for r in rows if r["id"] == rec.id)
+    assert row["open_size_percent"] == Decimal("0.00")
+    assert row["recorded_target_prices"] == {2: Decimal(TP2)}
+    assert len(row["targets"]) == 2
+    assert row["targets"][1]["price"] == Decimal(0)
