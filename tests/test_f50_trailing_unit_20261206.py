@@ -101,7 +101,10 @@ async def test_typed_12_percent_reaches_both_trigger_builders_and_the_engine(reg
 
     state = {"action": mh.ManagementAction.SET_TRAILING.value, "rec_id": rec.id, "chat_id": 1, "message_id": 2,
              "ts": __import__("time").time()}
-    sess = types.SimpleNamespace(get_input_state=lambda: state, clear_input_state=lambda: None)
+    holder = {"state": state}
+    sess = types.SimpleNamespace(get_input_state=lambda: holder["state"],
+                                 set_input_state=lambda v: holder.__setitem__("state", v),
+                                 clear_input_state=lambda: holder.__setitem__("state", None))
     monkeypatch.setattr(mh, "SessionContext", lambda c: sess)
     upd = types.SimpleNamespace(message=types.SimpleNamespace(text="12%", reply_text=reply_text))
     ctx = types.SimpleNamespace(user_data={}, bot=types.SimpleNamespace(username="b"))
@@ -109,6 +112,17 @@ async def test_typed_12_percent_reaches_both_trigger_builders_and_the_engine(reg
     fn = inspect.unwrap(mh.PortfolioController.handle_text_input)
     await fn(upd, ctx, s, types.SimpleNamespace(id=1, telegram_user_id=7900))
     assert "❌ رقم غير صالح." not in sent
+    # Staged only: storage untouched until the confirm button.
+    s.expire_all()
+    assert s.get(Recommendation, rec.id).profit_stop_trailing_value != D("12")
+    from unittest.mock import AsyncMock
+    from capitalguard.interfaces.telegram.schemas import TypedCallback
+    token = holder["state"]["edit_token"]
+    q = types.SimpleNamespace(answer=AsyncMock(), edit_message_text=AsyncMock())
+    await mh.PortfolioController.handle_edit_confirm(
+        types.SimpleNamespace(callback_query=q), ctx, s,
+        types.SimpleNamespace(id=1, telegram_user_id=7900),
+        TypedCallback.parse(f"mgmt:confirm_edit:{rec.id}:{token}"))
     s.expire_all()
     row = s.get(Recommendation, rec.id)
     assert row.profit_stop_mode == "TRAILING" and row.profit_stop_trailing_value == D("12")
@@ -128,9 +142,18 @@ async def test_typed_12_percent_reaches_both_trigger_builders_and_the_engine(reg
         assert D(str(acts[0].new_sl)) == D("105.6")
 
     # a bare number stores the legacy marker, not an explicit unit
-    state["ts"] = __import__("time").time()
+    holder["state"] = {"action": mh.ManagementAction.SET_TRAILING.value, "rec_id": rec.id,
+                       "chat_id": 1, "message_id": 2, "ts": __import__("time").time()}
     upd.message.text = "12"
     await fn(upd, ctx, s, types.SimpleNamespace(id=1, telegram_user_id=7900))
+    from unittest.mock import AsyncMock
+    from capitalguard.interfaces.telegram.schemas import TypedCallback
+    token = holder["state"]["edit_token"]
+    q = types.SimpleNamespace(answer=AsyncMock(), edit_message_text=AsyncMock())
+    await mh.PortfolioController.handle_edit_confirm(
+        types.SimpleNamespace(callback_query=q), ctx, s,
+        types.SimpleNamespace(id=1, telegram_user_id=7900),
+        TypedCallback.parse(f"mgmt:confirm_edit:{rec.id}:{token}"))
     s.expire_all()
     assert s.get(Recommendation, rec.id).profit_stop_trailing_unit == "legacy_guess"
 

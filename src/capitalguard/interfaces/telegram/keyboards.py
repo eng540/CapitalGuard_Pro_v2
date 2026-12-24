@@ -678,7 +678,7 @@ def build_editable_review_card(parsed_data: Dict[str, Any], channel_name: str = 
         # An unstated share (None) stays unstated on the card: no invented
         # 0%/100% and no crash comparing None with a number.
         if close_pct is not None and close_pct > 0:
-            item_str += f"@{int(close_pct) if close_pct == int(close_pct) else close_pct:.1f}%"
+            item_str += f"@{format(Decimal(str(close_pct)).normalize(), 'f')}%"
         target_items.append(item_str)
     target_str = ", ".join(target_items) if target_items else "N/A"
     leverage_x = parsed_data.get('leverage_x')

@@ -30,13 +30,13 @@ def test_scalar_target_invalid_decimal_logs_field_and_keeps_stop_path(caplog):
     assert levels[:3] == ((('INVALID', invalid[0]), ('INVALID', invalid[1])),
                          (('INVALID', 'NaN'), ('INVALID', 'NaN')),
                          (('INVALID', 'Infinity'), ('INVALID', 'Infinity')))
-    assert levels[3:] == ((120, 25), (121, 0), (122, 0), (123, 0))
+    assert levels[3:] == ((Decimal('120'), Decimal('25')), (Decimal('121'), None), (Decimal('122'), None), (Decimal('123'), ('INVALID', '')))
     assert list(alerts.recommendation_window_effects(trigger, Decimal(94), Decimal(94), Decimal(94))) == [
         ('STOP', Decimal(94), None, False),
     ]
 
     diagnostics = [record for record in caplog.records if record.name == terms.__name__]
-    expected_fields = [f'targets[{index}].{field}' for index in range(1, 4) for field in ('price', 'close_percent')]
+    expected_fields = [f'targets[{index}].{field}' for index in range(1, 4) for field in ('price', 'close_percent')] + ['targets[7].close_percent']
     assert len(diagnostics) == len(expected_fields)
     for record, field in zip(diagnostics, expected_fields):
         message = record.getMessage()

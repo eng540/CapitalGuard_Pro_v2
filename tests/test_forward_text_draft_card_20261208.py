@@ -15,7 +15,7 @@ CH = {"id": -1001, "title": "Gold Channel"}
 
 def fp(**kw):
     p = tsh.new_preview_state("BTC long", {"asset": "BTCUSDT", "side": "LONG", "entry": Decimal("47000"),
-                                           "stop_loss": Decimal("46000"), "targets": [{"price": Decimal("48000")}]}, 5, PUB)
+                                           "stop_loss": Decimal("46000"), "targets": [{"price": Decimal("48000"), "close_percent": Decimal("100")}]}, 5, PUB)
     p.update(source="forward", channel_info=CH, **kw)
     return p
 
@@ -100,7 +100,7 @@ def test_follow_on_a_typed_preview_is_refused():
 
 def test_follow_callback_is_registered_and_forward_hist_is_refused():
     src = inspect.getsource(tsh.register_text_signal_handlers)
-    assert "|fw|rr|cf)" in src
+    assert "|fw|rr|cf|resume|sh):" in src
 
 
 # ---- through the REAL registration (app.process_update), not by calling handlers directly ----

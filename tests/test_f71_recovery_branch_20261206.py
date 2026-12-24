@@ -93,3 +93,13 @@ async def test_recovery_without_attempt_data_ends_conversation(monkeypatch):
     from telegram.ext import ConversationHandler
     assert result == ConversationHandler.END
     edit.assert_awaited_once()
+
+
+def test_recovery_card_shows_literal_share_not_rounded():
+    from capitalguard.interfaces.telegram.keyboards import build_editable_review_card
+    kb = build_editable_review_card({"asset": "BTCUSDT", "side": "LONG", "entry": 100,
+        "stop_loss": 95, "targets": [{"price": 110, "close_percent": 99.95},
+                                     {"price": 120, "close_percent": 0.05},
+                                     {"price": 130, "close_percent": None}]})
+    card = " ".join(b.text for row in kb.inline_keyboard for b in row)
+    assert "99.95%" in card and "0.05%" in card and "100.0%" not in card
