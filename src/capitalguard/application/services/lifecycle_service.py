@@ -556,10 +556,9 @@ class LifecycleService:
                 db_session, rec_id, event_key)
             notice_event_at = self._notice_event_at(
                 db_session, RecommendationEvent, notice_seq)
-            payload = {"text": text}
+            payload = {"text": text, "notice_event_at": notice_event_at}
             if notice_kind:
                 payload["notice_kind"] = notice_kind
-                payload["notice_event_at"] = notice_event_at
             if edits:
                 payload["edits"] = edits
             # Channel and analyst-private staging are isolated by

@@ -7,7 +7,9 @@
    so the sweep sent (80) first. Occurrence, never the row a
    group happens to sit on, orders edit groups: (0,40) sends
    before (80) even when their row ids are inverted. The channel
-   guard/batch share the rule.
+   guard/batch share the rule, and so does everything the inversion
+   generated there: enqueue-time supersede beside a lifecycle
+   notice, and predecessor deletion for the one standing post.
 
 2) The due fetch stopped at the first 100 rows. When all 100
    were edit groups waiting on a deferred earlier group, the
@@ -191,3 +193,107 @@ async def test_full_fetch_of_waiting_groups_does_not_hide_independent_notice(sce
     assert sent_indexes == list(range(101))
     await scene.outbox.process_due_once()
     assert len(contacts) == 103  # 429 + independent + 101 groups
+
+
+def _channel_rows(scene):
+    return scene.db.query(PublicationDelivery).filter_by(
+        recommendation_id=scene.rec.id, telegram_channel_id=CHANNEL,
+        operation='REPLY').order_by(PublicationDelivery.id).all()
+
+
+def _channel_texts(scene):
+    return [call.args[2] for call in
+            scene.notifier.post_notification_reply.await_args_list]
+
+
+@pytest.mark.asyncio
+async def test_channel_earlier_edit_saved_after_later_lifecycle_is_stale(scene):
+    # Same inversion beside a lifecycle notice: the target notice
+    # (80s) saves first on the smaller row, the earlier edit (0s)
+    # after it. Row-id supersede dropped the target notice and sent
+    # the stale edit; occurrence makes the edit stale beside the
+    # later event, as the private scope already judged it.
+    await _publish(scene)
+    base = datetime.now(timezone.utc) - timedelta(minutes=10)
+    scene.outbox.enqueue_operation(
+        scene.db, scene.rec.id, [CHANNEL], 'REPLY', 'edit11:lifecycle',
+        payload={'text': '🎯 #BTCUSDT LONG — تحقّق الهدف 1',
+                 'notice_event_at': (base + timedelta(seconds=80)).isoformat()})
+    field, label, before, after = _EDITS[0]
+    scene.outbox.enqueue_operation(
+        scene.db, scene.rec.id, [CHANNEL], 'REPLY', 'edit11:stale-edit',
+        payload={'text': f'✏️ #BTCUSDT LONG — {label} من {before} إلى {after}',
+                 'notice_kind': 'analyst_edit',
+                 'notice_event_at': base.isoformat(),
+                 'edits': [{'field': field, 'label': label,
+                            'before': before, 'after': after}]})
+    scene.db.commit()
+    scene.db.expire_all()
+    await scene.outbox.process_due_once()
+    scene.db.expire_all()
+    texts = _channel_texts(scene)
+    assert len(texts) == 1 and 'الهدف' in texts[0], texts
+    rows = _channel_rows(scene)
+    assert [(row.status, row.last_error) for row in rows] == [
+        ('SENT', None), ('FAILED', 'SUPERSEDED_BY_NEWER_EVENT')]
+    await scene.outbox.process_due_once()
+    assert len(_channel_texts(scene)) == 1
+
+
+@pytest.mark.asyncio
+async def test_channel_earlier_lifecycle_saved_after_later_one_yields(scene):
+    # The later lifecycle notice saves first; the earlier one saved
+    # after it must yield to it, not drop it as superseded and send
+    # in its place.
+    await _publish(scene)
+    base = datetime.now(timezone.utc) - timedelta(minutes=10)
+    for index, offset in ((2, 80), (1, 40)):
+        scene.outbox.enqueue_operation(
+            scene.db, scene.rec.id, [CHANNEL], 'REPLY',
+            f'edit11:lifecycle:{index}',
+            payload={'text': f'🎯 #BTCUSDT LONG — تحقّق الهدف {index}',
+                     'notice_event_at': (base + timedelta(
+                         seconds=offset)).isoformat()})
+    scene.db.commit()
+    scene.db.expire_all()
+    await scene.outbox.process_due_once()
+    scene.db.expire_all()
+    texts = _channel_texts(scene)
+    assert len(texts) == 1 and 'الهدف 2' in texts[0], texts
+    assert [(row.status, row.last_error) for row in _channel_rows(scene)] == [
+        ('SENT', None), ('FAILED', 'SUPERSEDED_BY_NEWER_EVENT')]
+
+
+@pytest.mark.asyncio
+async def test_channel_later_group_deletes_earlier_post_despite_row_ids(scene):
+    # One live notice stands: when the (80) group sends after the
+    # earlier group on the larger row, it deletes that group's
+    # post. Row-id predecessor resolution saw no predecessor and
+    # left both posts standing.
+    await _publish(scene)
+    base = datetime.now(timezone.utc) - timedelta(minutes=10)
+    for index, offset in ((2, 80), (0, 0)):
+        field, label, before, after = _EDITS[index]
+        scene.outbox.enqueue_operation(
+            scene.db, scene.rec.id, [CHANNEL], 'REPLY',
+            f'edit11:delete:{index}',
+            payload={'text': f'✏️ #BTCUSDT LONG — {label} من {before} إلى {after}',
+                     'notice_kind': 'analyst_edit',
+                     'notice_event_at': (base + timedelta(
+                         seconds=offset)).isoformat(),
+                     'edits': [{'field': field, 'label': label,
+                                'before': before, 'after': after}]})
+    scene.db.commit()
+    scene.db.expire_all()
+    await scene.outbox.process_due_once()
+    scene.db.expire_all()
+    texts = _channel_texts(scene)
+    assert len(texts) == 2, texts
+    assert _EDITS[0][1] in texts[0] and _EDITS[2][1] in texts[1], texts
+    earlier = next(row for row in _channel_rows(scene)
+                   if _EDITS[0][1] in row.payload_json['text'])
+    later = next(row for row in _channel_rows(scene)
+                 if _EDITS[2][1] in row.payload_json['text'])
+    assert earlier.id > later.id  # inverted row ids, by construction
+    scene.notifier.delete_channel_message.assert_awaited_once_with(
+        CHANNEL, earlier.payload_json['telegram_reply_message_id'])

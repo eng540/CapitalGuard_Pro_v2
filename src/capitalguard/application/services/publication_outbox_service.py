@@ -332,14 +332,50 @@ def _notice_order_key(row):
             seq if seq is not None else 0, row.id)
 
 
+def _explicit_occurrence(row):
+    """The occurrence stamp a notice itself carries — an edit
+    group's anchor, any other notice's event time — or None for a
+    row saved before stamps existed. The row's creation time is
+    deliberately not an occurrence here: it is truncated to the
+    database's precision and can be backdated by maintenance, so
+    mixing it with a microsecond event stamp inverted notices
+    staged inside the same second."""
+    payload = row.payload_json or {}
+    if _is_edit_notice(payload):
+        anchor = _payload_time(payload, 'edit_group_first_at')
+        if anchor is not None:
+            return anchor
+        # Only members actually recorded on the payload count; the
+        # synthesized single member falls back to the row's creation
+        # time, which is not an occurrence stamp.
+        recorded = payload.get('edit_group_members')
+        if isinstance(recorded, list):
+            members = [_payload_time(member, 'at') for member in recorded
+                       if isinstance(member, dict)]
+            members = [at for at in members if at is not None]
+            if members:
+                return min(members)
+    return _payload_time(payload, 'notice_event_at')
+
+
 def _precedes(other, row):
-    """True when ``other`` must publish before ``row``: between two
-    analyst-edit groups occurrence decides, whatever rows they sit
-    on; every other pairing keeps the established row-id order."""
-    if _is_edit_notice(other.payload_json) \
-            and _is_edit_notice(row.payload_json):
-        return _edit_group_order_key(other) < _edit_group_order_key(row)
-    return other.id < row.id
+    """True when ``other`` belongs before ``row`` in the sequence:
+    occurrence decides every pairing — an edit group by its anchor,
+    any other notice by its event time — whatever rows they happen
+    to sit on, and the row id is only the final tiebreak. Judging
+    only edit-versus-edit by occurrence left the same inversion
+    alive beside a lifecycle notice: an earlier edit saved after a
+    later target notice dropped that notice as superseded, and a
+    later lifecycle notice on a smaller row was dropped by the
+    earlier one it should have replaced. When either notice
+    carries no occurrence stamp (saved before stamps existed) the
+    established row order decides, never a creation-time guess."""
+    other_at, row_at = _explicit_occurrence(other), _explicit_occurrence(row)
+    if other_at is None or row_at is None:
+        return other.id < row.id
+    if other_at != row_at:
+        return other_at < row_at
+    return _notice_order_key(other) < _notice_order_key(row)
 
 
 def _stamp_edit_group(payload, row=None):
@@ -656,11 +692,15 @@ class PublicationOutboxService:
                 delivery_payload = {k: v for k, v in (payload or {}).items() if k != 'outbox_timing'}
                 delivery_payload.setdefault('priority', _notice_priority(operation, delivery_payload))
                 if (delivery_payload.get('supersede_scope')
-                        or _is_edit_notice(delivery_payload)) \
+                        or _is_edit_notice(delivery_payload)
+                        or live_notice or operation == 'UPDATE') \
                         and _notice_event_time(delivery_payload) is None:
                     # Occurrence stamp for a notice staged in its
                     # event's transaction; a recovered notice carries
                     # its original event time and is never restamped.
+                    # Channel notices carry it too, so sequence order
+                    # beside an edit group is judged by occurrence,
+                    # never by which row was saved first.
                     delivery_payload['notice_event_at'] = (
                         datetime.now(timezone.utc).isoformat())
                 if delivery_payload.get('supersede_scope'):
@@ -797,23 +837,36 @@ class PublicationOutboxService:
         )
 
     @staticmethod
-    def _latest_sent_live_notice(session, recommendation_id, channel_id, *, before_id=None):
+    def _latest_sent_live_notice(session, recommendation_id, channel_id,
+                                 *, before_row=None):
+        """The standing predecessor of ``before_row``: the latest sent
+        live notice that occurred before it. Occurrence, not row id,
+        bounds the search — the (0,40) group recovered onto a larger
+        row is still the (80) group's predecessor, and a successor
+        that already sent is never this notice's predecessor to
+        delete, whatever row it sits on."""
         rows = session.query(PublicationDelivery).filter(
             PublicationDelivery.recommendation_id == recommendation_id,
             PublicationDelivery.telegram_channel_id == channel_id,
             PublicationDelivery.operation.in_(_CHANNEL_NOTICE_OPERATIONS),
             PublicationDelivery.status == PublicationDeliveryStatus.SENT.value,
-        ).order_by(PublicationDelivery.id.desc()).limit(5).all()
+        ).all()
+        candidates = []
         for row in rows:
-            if before_id is not None and row.id >= before_id:
+            if before_row is not None and (row.id == before_row.id
+                                           or not _precedes(row, before_row)):
                 continue
             if _ordered_spot_payload(row.payload_json):
                 continue
             message_id = (row.payload_json or {}).get('telegram_reply_message_id')
             if _valid_post_id(message_id):
-                sent_at = _utc(row.sent_at) or _utc(row.created_at)
-                return row.id, message_id, sent_at.isoformat() if sent_at else None
-        return None
+                candidates.append(row)
+        if not candidates:
+            return None
+        row = max(candidates, key=_notice_order_key)
+        message_id = (row.payload_json or {}).get('telegram_reply_message_id')
+        sent_at = _utc(row.sent_at) or _utc(row.created_at)
+        return row.id, message_id, sent_at.isoformat() if sent_at else None
 
     @staticmethod
     def _previous_live_link(session, recommendation_id, channel_id):
@@ -1409,6 +1462,48 @@ class PublicationOutboxService:
                     return
                 # Separate edits: fall through; this older edit still
                 # supersedes/merges only rows older than itself below.
+        if not scope and (live or card_edit):
+            # Channel sequence, judged by occurrence: a notice saved
+            # after a later event already stands (pending, in flight
+            # or sent) is stale beside it, exactly as if it had been
+            # saved first and that event had superseded it. Row-id
+            # order inverted this — an earlier edit arriving after a
+            # target notice dropped the target notice, and an
+            # earlier lifecycle notice dropped the later one it
+            # should have yielded to. Edit groups are the exception:
+            # they group or keep their occurrence order, they never
+            # stale each other.
+            later_query = session.query(PublicationDelivery).filter(
+                PublicationDelivery.id != delivery.id,
+                PublicationDelivery.telegram_channel_id
+                == delivery.telegram_channel_id,
+                PublicationDelivery.recommendation_id
+                == delivery.recommendation_id,
+                PublicationDelivery.status.in_(
+                    (PublicationDeliveryStatus.PENDING.value,
+                     PublicationDeliveryStatus.RETRY.value,
+                     PublicationDeliveryStatus.PROCESSING.value,
+                     PublicationDeliveryStatus.SENT.value)),
+            )
+            later_query = later_query.filter(
+                PublicationDelivery.operation.in_(
+                    _CHANNEL_NOTICE_OPERATIONS)
+                if live else
+                PublicationDelivery.operation == 'UPDATE')
+            later = [row for row in later_query.all()
+                     if not _sequence_exempt(row.payload_json)
+                     and not _ordered_spot_payload(row.payload_json)
+                     and not (_is_edit_notice(payload)
+                              and _is_edit_notice(row.payload_json))
+                     and _precedes(delivery, row)]
+            if later:
+                delivery.status = PublicationDeliveryStatus.FAILED.value
+                delivery.last_error = SUPERSEDED
+                delivery.payload_json = {
+                    **payload,
+                    'superseded_by': max(later, key=_notice_order_key).id}
+                session.flush()
+                return
         query = session.query(PublicationDelivery).filter(
             PublicationDelivery.id < delivery.id,
             PublicationDelivery.telegram_channel_id == delivery.telegram_channel_id,
@@ -1447,6 +1542,13 @@ class PublicationOutboxService:
                 continue
             if scope and not self._is_older_notice_event(
                     older, delivery, scope, seq, watermark):
+                continue
+            if not scope and not _precedes(older, delivery) and not (
+                    _is_edit_notice(payload)
+                    and _is_edit_notice(older_payload)):
+                # Saved before this row but occurred after it: not
+                # this notice's to supersede (the stale check above
+                # already yielded to it where it stands).
                 continue
             if _is_edit_notice(payload) and _is_edit_notice(older_payload):
                 if not _edits_within_group_window(
@@ -1610,32 +1712,56 @@ class PublicationOutboxService:
             payload = dict(delivery.payload_json or {})
             if payload.get('previous_live_outcome'):
                 return
+            # A predecessor still in flight defers the outcome,
+            # judged by occurrence: the earlier group may sit on a
+            # larger row than this notice, and a successor in flight
+            # is not this notice's predecessor.
             earlier = session.query(PublicationDelivery).filter(
                 PublicationDelivery.recommendation_id == delivery.recommendation_id,
                 PublicationDelivery.telegram_channel_id == delivery.telegram_channel_id,
                 PublicationDelivery.operation.in_(_CHANNEL_NOTICE_OPERATIONS),
-                PublicationDelivery.id < delivery.id,
+                PublicationDelivery.id != delivery.id,
                 PublicationDelivery.status == PublicationDeliveryStatus.PROCESSING.value,
                 func.coalesce(PublicationDelivery.attempts, 0) > 0,
-            ).order_by(PublicationDelivery.id.desc()).limit(5).all()
-            in_flight = next((row for row in earlier
-                              if not _ordered_spot_payload(row.payload_json)), None)
-            if in_flight is not None:
-                delivery.payload_json = {**payload,
-                                         'previous_live_pending_delivery_id': in_flight.id}
+            ).all()
+            in_flight = [row for row in earlier
+                         if not _ordered_spot_payload(row.payload_json)
+                         and _precedes(row, delivery)]
+            if in_flight:
+                delivery.payload_json = {
+                    **payload,
+                    'previous_live_pending_delivery_id':
+                        max(in_flight, key=_notice_order_key).id}
                 session.commit()
                 return
             latest = self._latest_sent_live_notice(
                 session, delivery.recommendation_id, delivery.telegram_channel_id,
-                before_id=delivery.id)
+                before_row=delivery)
             recorded_id = payload.get('previous_live_delivery_id')
             recorded_message = payload.get('previous_live_message_id')
-            if latest is not None and (not _valid_post_id(recorded_id)
-                                       or latest[0] >= recorded_id):
+            recorded_row = (session.query(PublicationDelivery)
+                            .filter_by(id=recorded_id).first()
+                            if _valid_post_id(recorded_id) else None)
+            latest_row = (session.query(PublicationDelivery)
+                          .filter_by(id=latest[0]).first()
+                          if latest is not None else None)
+            # The resolved predecessor wins when it occurred after
+            # the recorded one (or the recorded link names no usable
+            # post); occurrence decides, never which row id is
+            # larger. A recorded post with no row left keeps the
+            # established fallback.
+            if latest is not None and (
+                    not _valid_post_id(recorded_message)
+                    or (recorded_row is not None
+                        and not _precedes(recorded_row, delivery))
+                    or (recorded_row is not None and latest_row is not None
+                        and not _precedes(latest_row, recorded_row))):
                 payload['previous_live_delivery_id'] = latest[0]
                 payload['previous_live_message_id'] = latest[1]
                 payload['previous_live_sent_at'] = latest[2]
-            elif _valid_post_id(recorded_message):
+            elif _valid_post_id(recorded_message) and (
+                    recorded_row is None
+                    or _precedes(recorded_row, delivery)):
                 pass  # recorded predecessor is newer than any SENT row seen
             else:
                 return
@@ -2071,18 +2197,24 @@ class PublicationOutboxService:
                     earlier_payload = earlier.payload_json or {}
                     if _ordered_spot_payload(earlier_payload) or _sequence_exempt(earlier_payload):
                         continue
-                    if not _precedes(earlier, delivery):
-                        # Between edit groups occurrence, not row id,
-                        # decides who is earlier: a recovered (0,40)
-                        # group on a larger row still precedes (80),
-                        # and (80) on a smaller row never precedes it.
-                        continue
                     if earlier.status == PublicationDeliveryStatus.PROCESSING.value:
+                        # One live sequence at a time, whichever row
+                        # the in-flight notice sits on and whichever
+                        # event occurred first: concurrent sends
+                        # could land in either order.
                         if changed:
                             session.commit()
                         return {"bucket": "skipped",
                                 "item": {"channel_id": delivery.telegram_channel_id,
                                          "reason": "Earlier live notice in flight"}}
+                    if not _precedes(earlier, delivery):
+                        # Occurrence, not row id, decides who is
+                        # earlier: a recovered (0,40) group on a
+                        # larger row still precedes (80), and (80)
+                        # on a smaller row never precedes it; a
+                        # later event is never dropped by an
+                        # earlier one saved after it.
+                        continue
                     if _is_edit_notice(earlier_payload) \
                             and _is_edit_notice(delivery.payload_json):
                         # Analyst edits group, they never supersede
@@ -2150,7 +2282,9 @@ class PublicationOutboxService:
                          PublicationDeliveryStatus.PROCESSING.value)),
                 ).order_by(PublicationDelivery.id).all()
                 if any(_is_edit_notice(row.payload_json)
-                       and _precedes(row, delivery)
+                       and (_precedes(row, delivery)
+                            or row.status
+                            == PublicationDeliveryStatus.PROCESSING.value)
                        for row in earlier_private):
                     return {"bucket": "skipped",
                             "item": {"channel_id": delivery.telegram_channel_id,
@@ -3149,23 +3283,34 @@ class PublicationOutboxService:
                 if kind == 'plan':
                     earlier = [other for other in sequence_rows.values()
                                if other.id < row.id]
+                    others = earlier
                 else:
-                    # Edit groups precede by occurrence, not by the
-                    # row they sit on; other pairings keep row order.
-                    earlier = [other for other in sequence_rows.values()
-                               if other.id != row.id
-                               and _precedes(other, row)]
+                    # Occurrence, not the row a notice sits on,
+                    # decides who precedes whom in the channel and
+                    # private sequences.
+                    others = [other for other in sequence_rows.values()
+                              if other.id != row.id]
+                    earlier = [other for other in others
+                               if _precedes(other, row)]
                 if kind == 'channel':
-                    waiting_on = [other for other in earlier
+                    # A notice in flight serializes the sequence
+                    # whichever event occurred first, matching the
+                    # delivery guard; a pending predecessor blocks
+                    # only an edit group behind an edit group.
+                    waiting_on = [other for other in others
                                   if not _ordered_spot_payload(other.payload_json)
                                   and not _sequence_exempt(other.payload_json)
                                   and (other.status
                                        == PublicationDeliveryStatus.PROCESSING.value
-                                       or (_is_edit_notice(other.payload_json)
+                                       or (other in earlier
+                                           and _is_edit_notice(other.payload_json)
                                            and _is_edit_notice(row.payload_json)))]
                 elif kind == 'private':
-                    waiting_on = [other for other in earlier
-                                  if _is_edit_notice(other.payload_json)]
+                    waiting_on = [other for other in others
+                                  if _is_edit_notice(other.payload_json)
+                                  and (other in earlier
+                                       or other.status
+                                       == PublicationDeliveryStatus.PROCESSING.value)]
                 else:
                     waiting_on = earlier
                 if waiting_on:
