@@ -131,4 +131,4 @@ def test_command_is_registered_behind_the_admin_filter(monkeypatch):
     app = SimpleNamespace(add_handler=lambda h, *a, **k: added.append(h))
     admin_commands.register_admin_commands(app)
     hs = [h for h in added if "golden_replay_mae" in getattr(h, "commands", ())]
-    assert len(hs) == 1 and hs[0].filters is admin_commands.admin_filter
+    assert len(hs) == 2 and hs[0].filters is admin_commands.admin_filter  # owner handler + explicit non-owner refusal
