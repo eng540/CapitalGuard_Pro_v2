@@ -1,13 +1,15 @@
 """Outputs E Telegram regressions: list-card budget and /log role contract.
 
-The whole list card is one button within the 140-character budget:
-full labels when they fit, then compact, then terse, instead of
-raising the budget to 200, stacking buttons, or cutting a field.  An unnamed channel
-keeps its Arabic label without leaking an internal code, a
-whitespace-only channel_title never blocks a real channel_name, a long
-named channel is shortened instead of the financial fields or the
-reference, PnL stays on the card, and /log is advertised to a trader
-or the owner only.
+Every list-card button is within the 140-character budget: full
+labels when they fit, then compact, then terse, and a card whose
+widest supported values cannot fit one button continues whole and
+labelled on following buttons with the same callback -- never by
+raising the budget, dropping or shortening a field, gluing fields
+together, or cutting the channel title.  An unnamed channel keeps
+its Arabic label without leaking an internal code, a
+whitespace-only channel_title never blocks a real channel_name,
+PnL stays on the card, and /log is advertised to a trader or the
+owner only.
 """
 from types import SimpleNamespace as NS
 
@@ -75,18 +77,19 @@ async def test_unnamed_channel_label_status_stop_next_and_pnl_inside_card(list_t
 
 
 @pytest.mark.asyncio
-async def test_long_named_channel_shortened_not_financial_fields():
+async def test_long_named_channel_whole_not_financial_fields():
     long_title = "قناة التداول اليومي للعملات الرقمية والتحليل الفني " * 6
     kb = await build_open_recs_keyboard(
         [_item(channel_title=long_title)], 1, _Prices(), "activated")
-    card = _card(kb)  # asserts the whole card is within 140
-    assert "القناة: قناة التداول" in card and "…" in card
+    card = _card(kb)  # asserts every card button is within 140
+    # The whole title survives word for word (six repetitions), with
+    # no ellipsis stub, and the financial fields stay labelled.
+    assert "القناة: قناة التداول" in card and "…" not in card
+    assert card.count("التحليل الفني") == 6
     assert "CH-000123" not in card
-    # The fields the old ordering pushed past the 140 cut all survive
-    # whole inside the single card button.
-    assert "47800" in card and "مفعّلة" in card and "46500" in card
-    assert "العائد: +1.49%" in card and "47000" in card
-    assert "المرجع: CG-1" in card
+    assert "SL:46500" in card and "TP:47800" in card
+    assert "مفعّلة" in card and "عائد:+1.49%" in card
+    assert "دخول:47000" in card and "المرجع: CG-1" in card
 
 
 @pytest.mark.asyncio
@@ -95,7 +98,7 @@ async def test_realistic_worst_case_fields_whole_within_140_card(list_type):
     # Realistic worst lengths together: the longest source label, a
     # 14-character symbol, 8-decimal prices, the LEGACY_LAST_EXIT PnL
     # basis label, a long channel title and a scoped reference.  No
-    # field or number is cut; only the channel label is shortened.
+    # field, number, or channel title word is cut.
     item = _item(
         asset="1000000MOGUSDT", side="SHORT",
         source_type="TRACKED_RECOMMENDATION",
@@ -112,38 +115,35 @@ async def test_realistic_worst_case_fields_whole_within_140_card(list_type):
             return 0.00001000
 
     kb = await build_open_recs_keyboard([item], 1, Prices(), list_type)
-    card = _card(kb)  # asserts the whole card is within 140
-    assert "📡" in card and "1000000MOGUSDT" in card and "SHORT" in card
-    assert "وقف" in card and "0.00001234" in card
-    assert "تالٍ" in card and "0.00000987" in card
-    assert "0.00001111" in card and "AN-000001/R-000013" in card
-    assert "قناة" in card and "…" in card
+    card = _card(kb)  # asserts every card button is within 140
+    assert "1000000MOGUSDT" in card and "SHORT" in card
+    assert "SL:0.00001234" in card and "TP:0.00000987" in card
+    assert "دخول:0.00001111" in card and "AN-000001/R-000013" in card
+    assert card.count("التحليل الفني") == 6 and "…" not in card
     assert "CH-000123" not in card and "-1001234567890" not in card
     if list_type == "history":
-        # Tightest tier: closed status text, entry/exit named in
-        # words, legacy basis tagged, every number whole.
+        # Closed status text, entry/exit named in words, legacy
+        # basis tagged, every number whole.
         assert "🏁" in card and "مغلقة" in card
-        assert "وقف:0.00001234" in card and "تالٍ:0.00000987" in card
-        assert "دخول:0.00001111" in card and "خروج:0.00000999" in card
-        assert "قديم:-12.34%" in card
+        assert "خروج:0.00000999" in card and "قديم:-12.34%" in card
     elif list_type == "activated":
-        assert "مفعّلة" in card and "العائد: +9.99%" in card
+        assert "مفعّلة" in card and "عائد:+9.99%" in card
     else:
-        assert "سعر 0.00001" in card
+        assert "سعر:0.00001" in card
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("channel_title,channel_expected,ellipsis", [
-    ("قناتي", "قناتي", False),                      # short: whole, no stub
+@pytest.mark.parametrize("channel_title,channel_expected", [
+    ("قناتي", "قناتي"),                            # short: whole
     ("قناة التداول اليومي للعملات الرقمية والتحليل الفني " * 6,
-     "قناة التدا…الفني", True),                     # long: prefix only
-    ("   ", "قناة غير مسماة", False),               # unnamed: Arabic label
+     "قناة التداول اليومي للعملات الرقمية والتحليل الفني"),  # long: whole
+    ("   ", "قناة غير مسماة"),                     # unnamed: Arabic label
 ])
 async def test_mog_history_channel_variants_status_labels_within_140(
-        channel_title, channel_expected, ellipsis):
+        channel_title, channel_expected):
     # The 148-character unnamed MOG row and its short/long siblings:
-    # one card within 140, closed status visible, entry/exit named,
-    # numbers and identity reference whole, no internal code leak.
+    # every button within 140, closed status visible, entry/exit
+    # named, numbers, channel title and reference whole, no leak.
     item = _item(
         asset="1000000MOGUSDT", side="SHORT",
         source_type="TRACKED_RECOMMENDATION",
@@ -156,8 +156,9 @@ async def test_mog_history_channel_variants_status_labels_within_140(
     )
     card = _card(await build_open_recs_keyboard([item], 1, _Prices(), "history"))
     assert "🏁" in card and "مغلقة" in card and channel_expected in card
-    assert ("…" in card) is ellipsis
-    assert "وقف:0.00001234" in card and "تالٍ:0.00000987" in card
+    assert "…" not in card
+    assert ("وقف:0.00001234" in card or "SL:0.00001234" in card)
+    assert ("تالٍ:0.00000987" in card or "TP:0.00000987" in card)
     assert "دخول:0.00001111" in card and "خروج:0.00000999" in card
     assert "قديم:-12.34%" in card and "AN-000001/R-000013" in card
     assert "CH-000123" not in card and "-1001234567890" not in card
@@ -184,7 +185,9 @@ async def test_mog_history_pre_entry_cancel_icon_in_tightest_tier():
     card = _card(await build_open_recs_keyboard([item], 1, _Prices(), "history"))
     assert "🚫" in card and "🏁" not in card
     assert "مغلقة" in card
-    assert "دخول 0.00001111" in card and "خروج غير متاح" in card
+    assert "دخول:0.00001111" in card and "خروج:غير متاح" in card
+    assert "SL:0.00001234" in card and "TP:0.00000987" in card
+    assert card.count("التحليل الفني") == 6 and "…" not in card
     assert "AN-000001/R-000013" in card
 
 
@@ -275,7 +278,7 @@ def _btc_boundary_item(**over):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("channel_title,channel_expected", [
     ("قناة التداول اليومي للعملات الرقمية والتحليل الفني " * 6,
-     "قناة"),   # named long: recognisable prefix, fields whole
+     "قناة التداول اليومي للعملات الرقمية والتحليل الفني"),  # long: whole
     ("قناتي", "قناتي"),  # named short: whole
     ("   ", "غير مسماة"),  # unnamed: the 141 boundary case
 ])
@@ -313,7 +316,7 @@ async def test_btc_boundary_worst_lengths_within_140_no_field_lost(channel_title
         assert whole in card
     assert "دخول" in card and "خروج" in card and "قديم" in card
     if channel_title.strip():
-        assert "قناة" in card and "…" in card
+        assert card.count("التحليل الفني") == 6 and "…" not in card
     else:
         assert "غير مسماة" in card
 
@@ -378,7 +381,7 @@ async def test_btc_six_digit_unnamed_history_card_whole_within_140():
     # Reviewer boundary case: BTCUSDT history, unnamed channel,
     # six-integer-digit prices with eight decimals.  The previous
     # tightest tier returned 141 characters unchecked; the
-    # separator-free tier keeps every field whole inside 140.
+    # labelled continuation keeps every field whole, buttons <=140.
     item = _item(
         entry="101234.12345678", exit_price="102345.12345678",
         stop_loss="100123.12345678", unified_status="CLOSED",
@@ -401,9 +404,9 @@ async def test_btc_six_digit_unnamed_history_card_whole_within_140():
 async def test_max_supported_precision_history_card_within_140(channel_title):
     # Widest supported precision (Numeric(20,8): twelve integer
     # digits, eight decimals) on the named and unnamed end paths:
-    # labels compress (SL/TP/E/X, basis initial) but stop and
-    # target stay separate and labelled, asset/reference whole,
-    # the unnamed marker readable, channel identity preserved.
+    # stop and target stay separate and labelled, entry/exit stay
+    # named in words, asset/reference/channel whole, the unnamed
+    # marker readable -- no cryptic initials or glued fields.
     item = _item(
         entry="101234567890.12345678", exit_price="102345678901.12345678",
         stop_loss="100123456789.12345678", unified_status="CLOSED",
@@ -414,16 +417,16 @@ async def test_max_supported_precision_history_card_within_140(channel_title):
     )
     card = _card(await build_open_recs_keyboard([item], 1, _Prices(), "history"))
     assert "🏁" in card and "مغلقة" in card and "BTCUSDT" in card
-    assert "SL100123456789.12345678" in card
-    assert "TP103456789012.12345678" in card
-    assert "E101234567890.12345678" in card
-    assert "X102345678901.12345678" in card
-    assert "ق-12.34%" in card and "AN-000001/R-000013" in card
-    assert "CH-000123" not in card
+    assert "SL:100123456789.12345678" in card
+    assert "TP:103456789012.12345678" in card
+    assert "دخول:101234567890.12345678" in card
+    assert "خروج:102345678901.12345678" in card
+    assert "قديم:-12.34%" in card and "AN-000001/R-000013" in card
+    assert "CH-000123" not in card and "…" not in card
     if channel_title is None:
-        assert "غير مسماة" in card and "…" not in card
+        assert "قناة غير مسماة" in card
     else:
-        assert "قناة" in card and "…" in card
+        assert card.count("التحليل الفني") == 6
 
 
 @pytest.mark.asyncio
@@ -443,11 +446,11 @@ async def test_max_supported_precision_open_card_within_140(list_type, status):
 
 
 @pytest.mark.asyncio
-async def test_pre_entry_cancel_selects_last_tier_within_140():
-    # A pre-entry cancellation wide enough to select the last tier
-    # itself (24-character symbol, 40-character reference, widest
-    # prices): 🚫 never 🏁, status/entry/exit words, basis tag,
-    # unnamed label and whole reference all survive inside 140.
+async def test_pre_entry_cancel_widest_bounds_within_140():
+    # A pre-entry cancellation at the widest bounds (24-character
+    # symbol, 40-character reference, widest prices): 🚫 never 🏁,
+    # status/entry/exit words, unnamed label and whole reference
+    # all survive, every button within 140.
     from types import SimpleNamespace as _NS
     ref = "REC-" + "a" * 36
     item = _item(
@@ -477,8 +480,8 @@ async def test_pre_entry_cancel_selects_last_tier_within_140():
 @pytest.mark.parametrize("channel_title", [None, "قناة التداول اليومي للعملات الرقمية والتحليل الفني " * 6])
 async def test_long_symbol_max_precision_card_within_140(channel_title):
     # 14-character symbol at Numeric(20,8) precision, named and
-    # unnamed: labelled SL/TP, whole asset/reference, readable
-    # unnamed marker or identifying channel prefix, inside 140.
+    # unnamed: labelled SL/TP and entry/exit, whole asset,
+    # reference and channel title, readable unnamed marker.
     item = _item(
         asset="1000000MOGUSDT", side="SHORT",
         entry="123456789012.12345678", exit_price="123456789111.12345678",
@@ -489,30 +492,35 @@ async def test_long_symbol_max_precision_card_within_140(channel_title):
         targets=[{"price": "123456789222.12345678", "close_percent": "50"}],
     )
     card = _card(await build_open_recs_keyboard([item], 1, _Prices(), "history"))
-    assert "🏁" in card and "1000000MOGUSDT" in card
-    assert "123456789000.12345678" in card
-    assert "123456789222.12345678" in card
-    assert "23456789012.12345678" in card
-    assert "23456789111.12345678" in card
-    assert "-12.34%" in card and "AN-000001/R-000013" in card
+    assert "🏁" in card and "مغلقة" in card and "1000000MOGUSDT" in card
+    assert "SL:123456789000.12345678" in card
+    assert "TP:123456789222.12345678" in card
+    assert "دخول:123456789012.12345678" in card
+    assert "خروج:123456789111.12345678" in card
+    assert "قديم:-12.34%" in card and "AN-000001/R-000013" in card
+    assert "…" not in card
     if channel_title is None:
-        assert "بلا اسم" in card or "غير مسماة" in card
+        assert "قناة غير مسماة" in card
     else:
-        assert "قناة التداول" in card
+        assert card.count("التحليل الفني") == 6
 
 
 @pytest.mark.asyncio
-async def test_similar_prefix_channels_stay_distinguishable():
-    # Channels sharing a long prefix and differing only in the
-    # suffix must not render byte-identical cards.
+@pytest.mark.parametrize("tail", ["", " للمتابعة اليومية الشاملة المستمرة"])
+async def test_similar_prefix_channels_stay_distinguishable(tail):
+    # Channels sharing a long prefix and differing only in a suffix
+    # -- or only in the middle, with a common tail -- must not
+    # render byte-identical cards: the whole title is on the card.
     prefix = "قناة التداول اليومي للعملات الرقمية والتحليل الفني المتقدم "
     cards = []
-    for suffix in ("BTC", "ETH"):
-        item = _btc_boundary_item(channel_title=prefix + suffix)
+    for token in ("BTC", "ETH"):
+        item = _btc_boundary_item(channel_title=prefix + token + tail)
         cards.append(_card(await build_open_recs_keyboard(
             [item], 1, _Prices(), "history")))
     assert cards[0] != cards[1]
+    assert prefix.strip() in cards[0] and prefix.strip() in cards[1]
     assert "BTC" in cards[0] and "ETH" in cards[1]
+    assert "…" not in cards[0] and "…" not in cards[1]
 
 
 @pytest.mark.asyncio
@@ -540,11 +548,15 @@ async def test_widest_bounds_no_field_dropped(channel_title):
                   "101234567890.12345678", "102345678901.12345678",
                   "-123.45%", ref):
         assert whole in card
-    assert "SL" in card and "TP" in card
+    assert "SL:100123456789.12345678" in card
+    assert "TP:103456789012.12345678" in card
+    assert "دخول:101234567890.12345678" in card
+    assert "خروج:102345678901.12345678" in card
+    assert "قديم:-123.45%" in card and "…" not in card
     if channel_title is None:
-        assert "غير مسماة" in card
+        assert "قناة غير مسماة" in card
     else:
-        assert "قناة" in card
+        assert card.count("التحليل الفني") == 6
 
 
 @pytest.mark.asyncio
@@ -563,6 +575,7 @@ async def test_widest_pre_entry_cancellation_fields_preserved():
     card = _card(await build_open_recs_keyboard([item], 1, _Prices(), "history"))
     assert "🚫" in card and "🏁" not in card and "مغلقة" in card
     assert "ABCDEFGHIJKLMNOPQRSTUVWX" in card and ref in card
-    assert "100123456789.12345678" in card
-    assert "103456789012.12345678" in card
-    assert "101234567890.12345678" in card and "غير مسماة" in card
+    assert "SL:100123456789.12345678" in card
+    assert "TP:103456789012.12345678" in card
+    assert "دخول:101234567890.12345678" in card
+    assert "خروج:غير متاح" in card and "قناة غير مسماة" in card
