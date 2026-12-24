@@ -28,8 +28,12 @@ def _target_levels(targets):
     # An unstated share (None, or the key absent) stays None in the monitoring
     # token: distinct from a written 0 at trigger build, hit recording and
     # edit-preservation alike, never silently rewritten as zero.
-    return tuple((_term(target.get('price'), field=f'targets[{index}].price'),
-                  None if target.get('close_percent') is None
+    # A raw non-dict slot ([null] legacy row) keeps its slot as an
+    # invalid level instead of dropping the row from the index.
+    return tuple((_term(target.get('price') if isinstance(target, dict) else None,
+                         field=f'targets[{index}].price'),
+                  None if not isinstance(target, dict)
+                  or target.get('close_percent') is None
                   else _term(target.get('close_percent'),
                              field=f'targets[{index}].close_percent'))
                  for index, target in enumerate(targets or (), 1))

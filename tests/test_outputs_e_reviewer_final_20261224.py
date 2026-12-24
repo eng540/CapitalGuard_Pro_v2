@@ -468,3 +468,112 @@ def test_index_serializer_carries_stuck_evidence(db_session):
     assert row["recorded_target_prices"] == {2: Decimal(TP2)}
     assert len(row["targets"]) == 2
     assert row["targets"][1]["price"] == Decimal(0)
+
+
+def test_raw_null_target_slot_keeps_index_row(db_session):
+    _user, rec = _rec(db_session, 833011, "REC-EFIN/NULL", [None],
+                      open_size="0.00")
+    db_session.add(RecommendationEvent(
+        recommendation_id=rec.id, event_type="TP1_HIT",
+        event_data={"price": float(TP1), "mode": "AUTO"}))
+    db_session.commit()
+    rows = RecommendationRepository().list_all_active_triggers_data(db_session)
+    row = next(r for r in rows if r["id"] == rec.id)
+    assert row["open_size_percent"] == Decimal("0.00")
+    assert row["recorded_target_prices"] == {1: Decimal(TP1)}
+    assert len(row["targets"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_plan_stuck_settlement_carries_revision_and_basis(
+        db_session, monkeypatch):
+    _user, rec = _rec(db_session, 833012, "REC-EFIN/PLANSTUCK",
+                      [{"price": TP1, "close_percent": "99.999"}],
+                      open_size="0.00")
+    rec.native_order_kind = "PLAN"
+    rec.native_acceptance_revision = "rev-plan-stuck"
+    effect = {"id": "target-1", "position": 3, "kind": "TARGET",
+              "price": TP1, "leg": None, "target": 1,
+              "unfilled_at_stop": [], "stop_exception": None,
+              "close_share": "99.999", "final_candle": None}
+    db_session.add_all([
+        RecommendationEvent(recommendation_id=rec.id, event_type="TP1_HIT",
+                            event_data={"price": float(TP1),
+                                        "mode": "NATIVE_PLAN"}),
+        RecommendationEvent(recommendation_id=rec.id, event_type="PARTIAL",
+                            event_data={"price": float(TP1),
+                                        "mode": "NATIVE_PLAN",
+                                        "plan_effect": effect,
+                                        "result_basis": "WEIGHTED_EXITS",
+                                        "weighted_price_return_pct": "1.7531",
+                                        "entry_basis": ENTRY,
+                                        "funded_share": "100"}),
+    ])
+    db_session.commit()
+    life = _life()
+    monkeypatch.setattr(ls_mod, "session_scope", _scope_for(db_session))
+    await life.process_tp_hit_event(rec.id, 1, Decimal(TP1))
+    db_session.expire_all()
+    fresh = db_session.get(Recommendation, rec.id)
+    assert fresh.status == RecommendationStatusEnum.CLOSED
+    close = [e for e in _events(db_session, rec.id)
+             if e.event_type == "FINAL_CLOSE"]
+    assert len(close) == 1
+    assert close[0].event_data["mode"] == "NATIVE_PLAN"
+    assert close[0].event_data["revision"] == "rev-plan-stuck"
+    assert close[0].event_data["result_basis"] == "WEIGHTED_EXITS"
+    assert close[0].event_data["weighted_price_return_pct"] == "1.7531"
+
+
+@pytest.mark.asyncio
+async def test_time_based_close_checks_stuck_evidence(db_session, monkeypatch):
+    _user, rec = _rec(db_session, 833013, "REC-EFIN/TIME",
+                      [{"price": None, "close_percent": "99.999"}],
+                      open_size="0.00")
+    db_session.add(RecommendationEvent(
+        recommendation_id=rec.id, event_type="TP1_HIT",
+        event_data={"mode": "AUTO"}))
+    db_session.commit()
+    life = _life()
+    monkeypatch.setattr(ls_mod, "session_scope", _scope_for(db_session))
+    await life.close_recommendation_async(
+        rec.id, None, Decimal(STOP), db_session, "TIME_BASED_CLOSE",
+        rebuild_alerts=False)
+    db_session.expire_all()
+    fresh = db_session.get(Recommendation, rec.id)
+    assert fresh.status == RecommendationStatusEnum.ACTIVE
+    types = [e.event_type for e in _events(db_session, rec.id)]
+    assert types.count("LEGACY_SETTLEMENT_UNPROVEN") == 1
+    assert "FINAL_CLOSE" not in types
+
+
+@pytest.mark.asyncio
+async def test_native_ordinary_null_target_uses_recorded_partial(db_session):
+    _user, rec = _rec(db_session, 833014, "REC-EFIN/NULNAT", [None],
+                      open_size="0.00")
+    rec.native_order_kind = "LIMIT"
+    rec.native_acceptance_revision = "rev-null-native"
+    rec.profit_stop_active = False
+    rec.profit_stop_mode = "NONE"
+    db_session.add_all([
+        RecommendationEvent(recommendation_id=rec.id, event_type="TP1_HIT",
+                            event_data={"price": float(TP1),
+                                        "mode": "NATIVE_LIMIT"}),
+        RecommendationEvent(recommendation_id=rec.id, event_type="PARTIAL",
+                            event_data={"price": float(TP1),
+                                        "original_close_percent": "99.999",
+                                        "mode": "NATIVE_LIMIT",
+                                        "revision": "rev-null-native"}),
+    ])
+    db_session.commit()
+    life = _life()
+    applied = await life._stage_native_ordinary_exits(
+        db_session, rec, "rev-null-native", {}, "2026-12-24T09:00:00+00:00",
+        "digest", (), SimpleNamespace(sequence=0),
+        lambda obs: {}, lambda **kw: [])
+    assert applied is True
+    close = [e for e in _events(db_session, rec.id)
+             if e.event_type == "FINAL_CLOSE"]
+    assert len(close) == 1
+    assert close[0].event_data["original_close_percent"] == "99.999"
+    assert close[0].event_data["result_basis"] == "WEIGHTED_EXITS"

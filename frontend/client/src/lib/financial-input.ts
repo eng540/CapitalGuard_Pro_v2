@@ -9,6 +9,7 @@ export function normalizeFinancialNumber(value: string): number {
   const translated = value
     .replace(/[٠-٩]/g, digit => String(arabicDigits.indexOf(digit)))
     .replace(/[۰-۹]/g, digit => String(easternDigits.indexOf(digit)))
+    .replace(/٫/g, ".")
     .replace(/[،]/g, ",")
     .trim()
     .toUpperCase()
@@ -45,4 +46,19 @@ export function shareHundredths(value: string): number | null {
     .trim().replace(/%$/, "").trim().replace(/^\+/, "");
   const [whole, decimals = ""] = translated.split(".");
   return Number(whole) * 100 + Number((decimals + "00").slice(0, 2));
+}
+
+/** Declared remainder percent for explicit shares only, from exact
+ * hundredths: 25% leaves 75, 99.95% leaves 0.05. Null when any share
+ * is unstated (the remainder closes at the final target, D rule) or
+ * not storable. */
+export function declaredRemainderPercent(values: string[]): number | null {
+  if (!values.length || values.some(value => !value.trim())) return null;
+  let total = 0;
+  for (const value of values) {
+    const hundredths = shareHundredths(value);
+    if (hundredths === null) return null;
+    total += hundredths;
+  }
+  return total < 10000 ? (10000 - total) / 100 : 0;
 }

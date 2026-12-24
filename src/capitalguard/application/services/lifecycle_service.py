@@ -1204,7 +1204,9 @@ class LifecycleService:
                 trade.close_price = _to_decimal(_exit_price)
                 for key, value in fields.items():
                     setattr(trade, key, value)
-                pnl = float(trade.pnl_percentage) if trade.pnl_percentage is not None else pnl
+                _result = (f"النتيجة: <b>{float(trade.pnl_percentage):.2f}%</b>"
+                           if trade.pnl_percentage is not None
+                           else "النتيجة غير متاحة؛ حصة الخروج غير مثبتة")
                 trade.open_size_percent = Decimal("0")
                 trade.closed_at = datetime.now(timezone.utc)
                 notification_title = "🏁 أُغلقت التوصية المصدر"
@@ -1542,7 +1544,7 @@ class LifecycleService:
         # under this lock: a stuck ACTIVE 0.00 row settles at its
         # recorded/written price (or saves the explicit unproven
         # state), never closes at a newer stop/profit-stop price.
-        if reason in ("SL_HIT", "PROFIT_STOP_HIT"):
+        if reason not in ("MANUAL_CLOSE", "PARTIAL_FINAL", "AUTO_FINAL"):
             stuck = self._stuck_final_evidence(
                 rec.targets, rec.events, rec.open_size_percent)
             if stuck is not None:
@@ -2467,26 +2469,43 @@ class LifecycleService:
                     if getattr(rec_orm, 'native_order_kind', None) == 'PLAN':
                         # The matching final-target proof only, never
                         # an earlier event's plan_effect.
-                        plan_effect = next(
-                            ((e.event_data or {}).get('plan_effect')
-                             for e in reversed(rec_orm.events)
-                             if isinstance(e.event_data, dict)
-                             and isinstance((e.event_data or {}).get('plan_effect'), dict)
-                             and (e.event_data['plan_effect'].get('kind') == 'TARGET')
-                             and (e.event_data['plan_effect'].get('target') == target_index)),
-                            None)
+                        _candidates = [
+                            e for e in reversed(rec_orm.events)
+                            if isinstance(e.event_data, dict)
+                            and isinstance((e.event_data or {}).get('plan_effect'), dict)
+                            and (e.event_data['plan_effect'].get('kind') == 'TARGET')
+                            and (e.event_data['plan_effect'].get('target') == target_index)]
+                        _proof_event = next(
+                            (e for e in _candidates
+                             if e.event_data.get('result_basis') is not None),
+                            _candidates[0] if _candidates else None)
+                        plan_effect = (_proof_event.event_data.get('plan_effect')
+                                       if _proof_event is not None else None)
                         if plan_effect is None:
                             if self._record_settlement_unproven(
                                     s, rec=rec_orm, index=target_index):
                                 await self._commit_and_dispatch(
                                     s, rec_orm, rebuild_alerts=False)
                             return
+                        # Matching final proof carries revision and
+                        # result basis into FINAL_CLOSE, as the native
+                        # result reader requires.
+                        _proof = _proof_event.event_data if _proof_event is not None else {}
+                        _detail = {'plan_effect': plan_effect,
+                                   'settlement': 'STUCK_FINAL_TARGET',
+                                   'price': str(settle_price),
+                                   'revision': rec_orm.native_acceptance_revision}
+                        for _key in ('result_basis', 'weighted_price_return_pct',
+                                     'last_exit_price_return_pct', 'entry_basis',
+                                     'funded_share', 'notice_remaining_pct'):
+                            if _proof.get(_key) is not None:
+                                _detail[_key] = _proof[_key]
+                        if plan_effect.get('close_share') is not None:
+                            _detail['original_close_percent'] = plan_effect['close_share']
+                            _detail['remaining_close_percent'] = plan_effect['close_share']
                         close_data = self._stage_recommendation_close(
                             s, rec_orm, settle_price, reason=reason,
-                            mode='NATIVE_PLAN',
-                            evidence={'plan_effect': plan_effect,
-                                      'settlement': 'STUCK_FINAL_TARGET',
-                                      'price': str(settle_price)})
+                            mode='NATIVE_PLAN', evidence=_detail)
                         await self._sync_tracked_trades_from_recommendation(
                             s, rec_orm, "SOURCE_CLOSED", close_data,
                             mode="NATIVE_PLAN", pending_removals=removals)
@@ -2521,9 +2540,15 @@ class LifecycleService:
                                 written_share = Decimal(0)
                         # The final share may already be the recorded
                         # PARTIAL; count it once in the result ledger.
-                        if not any(_to_decimal(row['pct']) == written_share
-                                   and _to_decimal(row['price']) == settle_price
-                                   for row in exits):
+                        if written_share <= 0:
+                            written_share = next(
+                                (_to_decimal(row['pct']) for row in reversed(exits)
+                                 if _to_decimal(row['price']) == settle_price
+                                 and _to_decimal(row['pct']) > 0), Decimal(0))
+                        if written_share > 0 and not any(
+                                _to_decimal(row['pct']) == written_share
+                                and _to_decimal(row['price']) == settle_price
+                                for row in exits):
                             exits.append({'price': settle_price, 'pct': written_share})
                         result = position_result(
                             effective_entry(rec_orm), rec_orm.side, exits)
@@ -3316,9 +3341,17 @@ class LifecycleService:
                       'pct': (e.event_data or {}).get('original_close_percent',
                                                       (e.event_data or {}).get('lifecycle_close_percent'))}
                      for e in sorted(events, key=lambda e: e.id) if e.event_type == 'PARTIAL']
-            if not any(_to_decimal(row['pct']) == written_share
-                       and _to_decimal(row['price']) == stuck[1]
-                       for row in exits):
+            if written_share <= 0:
+                # Raw [null] target slot: the recorded partial share
+                # at the settle price is the written allocation.
+                written_share = next(
+                    (_to_decimal(row['pct']) for row in reversed(exits)
+                     if _to_decimal(row['price']) == stuck[1]
+                     and _to_decimal(row['pct']) > 0), Decimal(0))
+            if written_share > 0 and not any(
+                    _to_decimal(row['pct']) == written_share
+                    and _to_decimal(row['price']) == stuck[1]
+                    for row in exits):
                 exits.append({'price': stuck[1], 'pct': written_share})
             result = position_result(basis_entry, rec.side, exits)
             detail = {'revision': revision, 'settlement': 'STUCK_FINAL_TARGET',
@@ -4327,7 +4360,7 @@ class LifecycleService:
                 
                 self._stage_trade_notice(
                     s, trade, "🛑 تحقق وقف الخسارة Stop Loss",
-                    f"الأصل: <b>#{trade.asset}</b> · السعر: <code>{_format_price(price)}</code> · النتيجة: <b>{pnl:.2f}%</b>",
+                    f"الأصل: <b>#{trade.asset}</b> · السعر: <code>{_format_price(price)}</code> · {_result}",
                     mode="AUTO")
                 await self._commit_and_dispatch(s, trade, rebuild_alerts=False)
 
@@ -4386,14 +4419,16 @@ class LifecycleService:
                     for _k, _v in _close_fields(trade.entry, trade.side, prior_events,
                                                 settle_price, final_pct, Decimal(str(pnl))).items():
                         setattr(trade, _k, _v)
-                    pnl = float(trade.pnl_percentage) if trade.pnl_percentage is not None else pnl
+                    _result = (f"النتيجة: <b>{float(trade.pnl_percentage):.2f}%</b>"
+                               if trade.pnl_percentage is not None
+                               else "النتيجة غير متاحة؛ حصة الخروج غير مثبتة")
                     trade.open_size_percent = Decimal("0")
                     trade.closed_at = datetime.now(timezone.utc)
                     if self.alert_service:
                         await self.alert_service.remove_single_trigger("user_trade", item_id)
                     self._stage_trade_notice(
                         s, trade, "🏆 تحقق الهدف الأخير",
-                        f"الأصل: <b>#{trade.asset}</b> · السعر: <code>{_format_price(settle_price)}</code> · النتيجة: <b>{pnl:.2f}%</b>",
+                        f"الأصل: <b>#{trade.asset}</b> · السعر: <code>{_format_price(settle_price)}</code> · {_result}",
                         mode="AUTO")
                     await self._commit_and_dispatch(s, trade, rebuild_alerts=False)
                 return

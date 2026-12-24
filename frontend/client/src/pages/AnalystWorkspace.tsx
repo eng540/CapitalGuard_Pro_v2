@@ -13,7 +13,7 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import { normalizeFinancialNumber, normalizeSymbol, shareHundredths, shareLiteralIsStorable } from "@/lib/financial-input";
+import { normalizeFinancialNumber, normalizeSymbol, declaredRemainderPercent, shareHundredths, shareLiteralIsStorable } from "@/lib/financial-input";
 import { analystConfirmRejectionReason, analystValidationMessage } from "@/lib/analyst-validation-message";
 import { analystMarketQuoteRefreshDelay, analystVenueView, exactMarketPriceDelta, getAnalystTradeFlow, signedMarketReviewProblem, defaultSlippagePct, indicativeSlippageBand, priceInsideSlippageBand, validSlippagePct, type AnalystMarket, type AnalystOrderType, type AnalystSide } from "@/lib/analyst-trade-flow";
 import { trpc } from "@/lib/trpc";
@@ -561,7 +561,7 @@ export default function AnalystWorkspace() {
       <header className="cg-create-section-title"><h2 id="cg-create-summary-heading">ملخص مباشر</h2><span className="cg-create-status">{canPreview && selectedChannelIds.length ? "جاهز للمعاينة" : "قيد التحقق"}</span></header>
       <dl className="cg-create-summary">{[
         ["حصص الأهداف", `${targetTotal}%`],
-        ["البقية المعلنة", targets.some(target => !target.percent.trim()) ? "حصة غير مذكورة؛ تُغلق البقية عند الهدف الأخير" : targets.some(target => !shareLiteralIsStorable(target.percent)) ? "حصة أدق من دقة الحفظ 0.01%؛ عدّلها قبل المعاينة، فلا وعد ببقية مفتوحة" : targetTotal < 100 ? `${Number((100 - targetTotalHundredths) / 100)}% تبقى مفتوحة بعد الأهداف` : "لا بقية؛ الحصص كاملة"],
+        ["البقية المعلنة", targets.some(target => !target.percent.trim()) ? "حصة غير مذكورة؛ تُغلق البقية عند الهدف الأخير" : targets.some(target => !shareLiteralIsStorable(target.percent)) ? "حصة أدق من دقة الحفظ 0.01%؛ عدّلها قبل المعاينة، فلا وعد ببقية مفتوحة" : (declaredRemainderPercent(targets.map(target => target.percent)) ?? 0) > 0 ? `${declaredRemainderPercent(targets.map(target => target.percent))}% تبقى مفتوحة بعد الأهداف` : "لا بقية؛ الحصص كاملة"],
         ...(summaryRatio === null ? [] : [["العائد / المخاطرة", `${summaryRatio}R`]]),
         ...(summaryStopDistance === null ? [] : [["المسافة إلى الوقف", `${summaryStopDistance}%`]]),
       ].map(([label,value])=><div key={label}><dt>{label}</dt><dd><bdi>{value}</bdi></dd></div>)}</dl>
