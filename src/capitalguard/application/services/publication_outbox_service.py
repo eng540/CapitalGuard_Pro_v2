@@ -2081,6 +2081,31 @@ class PublicationOutboxService:
                     session.commit()
                     session.expire_all()
                     delivery = session.query(PublicationDelivery).filter_by(id=delivery_id).one()
+            if delivery.operation == PublicationDeliveryOperation.FOLLOWER_NOTICE.value \
+                    and delivery.recommendation_id is not None \
+                    and _is_edit_notice(delivery.payload_json):
+                # Private analyst-edit groups keep the channel rule: a
+                # later group never overtakes an earlier group still
+                # unpublished — deferred by a 429 past this group's
+                # due time, or unmergeable when this group was
+                # enqueued. It waits; batch selection keeps the
+                # waiting rows from starving the earlier group.
+                earlier_private = session.query(PublicationDelivery).filter(
+                    PublicationDelivery.recommendation_id == delivery.recommendation_id,
+                    PublicationDelivery.telegram_channel_id == delivery.telegram_channel_id,
+                    PublicationDelivery.operation
+                    == PublicationDeliveryOperation.FOLLOWER_NOTICE.value,
+                    PublicationDelivery.id < delivery_id,
+                    PublicationDelivery.status.in_(
+                        (PublicationDeliveryStatus.PENDING.value,
+                         PublicationDeliveryStatus.RETRY.value,
+                         PublicationDeliveryStatus.PROCESSING.value)),
+                ).order_by(PublicationDelivery.id).all()
+                if any(_is_edit_notice(row.payload_json)
+                       for row in earlier_private):
+                    return {"bucket": "skipped",
+                            "item": {"channel_id": delivery.telegram_channel_id,
+                                     "reason": "Earlier analyst edit group still pending"}}
             # Atomic compare-and-set claim: only one worker can move the row from
             # PENDING/RETRY to PROCESSING. A loser (rowcount != 1) must not send.
             # The due instant is part of the claim itself, not only the early
@@ -2997,6 +3022,121 @@ class PublicationOutboxService:
             session.commit()
         return delete_ids, replace_ids
 
+    def _due_batch(self, session, deliveries, now, limit):
+        """Choose one due batch without letting sequence-blocked rows
+        starve their blocker.
+
+        A later analyst-edit group waits for an earlier group still
+        unpublished (channel and private alike), a live notice waits
+        for an earlier one in flight, and a PLAN notice waits for the
+        earlier PLAN step. Such a waiting row sends nothing this
+        sweep, so it must not consume a batch slot its blocker needs:
+        a full batch of waiting groups once re-selected itself every
+        sweep and kept the older group — due later only because a
+        429 deferred it — outside the batch forever, even after the
+        deferral expired. Blocked rows are left out unless their
+        earliest blocker rides in this same batch ahead of them, in
+        which case they follow it in id order and send once it has.
+        A blocker that is due but fell outside the fetched window is
+        pulled into the pool; one still deferred is not, so no
+        deferral is bypassed and its waiting rows simply free their
+        slots for other work.
+        """
+        def sequence_key(row):
+            if _is_live_channel_notice(row) \
+                    and not _sequence_exempt(row.payload_json):
+                return ('channel', row.recommendation_id,
+                        row.telegram_channel_id)
+            if row.operation == PublicationDeliveryOperation.FOLLOWER_NOTICE.value \
+                    and row.recommendation_id is not None \
+                    and _is_edit_notice(row.payload_json):
+                return ('private', row.recommendation_id,
+                        row.telegram_channel_id)
+            if row.operation == PublicationDeliveryOperation.REPLY.value \
+                    and _valid_post_id((row.payload_json or {}).get('plan_event_id')) \
+                    and ':event:plan-event:' in (row.idempotency_key or ''):
+                return ('plan', row.recommendation_id,
+                        row.telegram_channel_id)
+            return None
+
+        sequences = {}
+        for row in deliveries:
+            key = sequence_key(row)
+            if key is not None:
+                sequences.setdefault(key, []).append(row)
+        pool = {row.id: row for row in deliveries}
+        blockers = {}
+        for key, candidates in sequences.items():
+            kind, recommendation_id, channel_id = key
+            operations = (_CHANNEL_NOTICE_OPERATIONS if kind != 'private'
+                          else (PublicationDeliveryOperation.FOLLOWER_NOTICE.value,))
+            query = session.query(PublicationDelivery).filter(
+                PublicationDelivery.recommendation_id == recommendation_id,
+                PublicationDelivery.telegram_channel_id == channel_id,
+                PublicationDelivery.operation.in_(operations),
+                PublicationDelivery.id <= max(row.id for row in candidates),
+                PublicationDelivery.status.in_(
+                    (PublicationDeliveryStatus.PENDING.value,
+                     PublicationDeliveryStatus.RETRY.value,
+                     PublicationDeliveryStatus.PROCESSING.value)),
+            )
+            if kind == 'plan':
+                prefix = candidates[0].idempotency_key.split('plan-event:')[0] \
+                    + 'plan-event:'
+                query = query.filter(
+                    PublicationDelivery.idempotency_key.like(prefix + '%'))
+            sequence_rows = {row.id: row for row in query.all()}
+            for row in candidates:
+                sequence_rows.setdefault(row.id, row)
+            waiting = {}
+            for row in sequence_rows.values():
+                earlier = [other for other in sequence_rows.values()
+                           if other.id < row.id]
+                if kind == 'channel':
+                    waiting_on = [other for other in earlier
+                                  if not _ordered_spot_payload(other.payload_json)
+                                  and not _sequence_exempt(other.payload_json)
+                                  and (other.status
+                                       == PublicationDeliveryStatus.PROCESSING.value
+                                       or (_is_edit_notice(other.payload_json)
+                                           and _is_edit_notice(row.payload_json)))]
+                elif kind == 'private':
+                    waiting_on = [other for other in earlier
+                                  if _is_edit_notice(other.payload_json)]
+                else:
+                    waiting_on = earlier
+                if waiting_on:
+                    waiting[row.id] = min(other.id for other in waiting_on)
+            # Only a candidate and the blocker chain it waits on take
+            # part in selection; other sequence rows keep their
+            # established fate (e.g. supersede) untouched. A due
+            # blocker outside the fetched window is pulled in, a
+            # still-deferred one is not.
+            frontier = [row.id for row in candidates]
+            while frontier:
+                row_id = frontier.pop()
+                if row_id in blockers or row_id not in waiting:
+                    continue
+                blockers[row_id] = waiting[row_id]
+                frontier.append(waiting[row_id])
+            for row_id in set(blockers.values()):
+                row = sequence_rows.get(row_id)
+                if row is not None and row.status in (
+                        PublicationDeliveryStatus.PENDING.value,
+                        PublicationDeliveryStatus.RETRY.value) \
+                        and (_utc(row.next_attempt_at) or now) <= now:
+                    pool.setdefault(row.id, row)
+        order = lambda row: (_notice_priority(row.operation, row.payload_json),
+                             row.id)
+        batch = sorted((row for row in pool.values()
+                        if row.id not in blockers), key=order)[:limit]
+        if len(batch) < limit:
+            batch_ids = {row.id for row in batch}
+            riders = sorted((row for row in pool.values()
+                             if blockers.get(row.id) in batch_ids), key=order)
+            batch = sorted(batch + riders[:limit - len(batch)], key=order)
+        return batch
+
     def _collect_due_work(self, limit: int, *, scan: PickupScan | None = None) -> list[tuple[int, int]]:
         if scan is not None:
             scan.thread_started = pickup_stamp()
@@ -3022,11 +3162,11 @@ class PublicationOutboxService:
                 PublicationDelivery.next_attempt_at <= now,
             ).order_by(PublicationDelivery.next_attempt_at.asc(), PublicationDelivery.id.asc()).limit(max(limit * 4, 100)).with_for_update(skip_locked=True).all()
             # Priority wave: close/stop, then card, then target/activation,
-            # then edits; sequence inside a class by due time and id. A
-            # Retry-After row is simply not due, so it never blocks the head.
-            deliveries.sort(key=lambda d: (_notice_priority(d.operation, d.payload_json),
-                                           _utc(d.next_attempt_at) or now, d.id))
-            work = [(delivery.id, delivery.recommendation_id) for delivery in deliveries[:limit]]
+            # then edits; sequence inside a class by id, so an older
+            # notice is never behind a later one merely because a
+            # Retry-After deferral pushed its due time past theirs.
+            batch = self._due_batch(session, deliveries, now, limit)
+            work = [(delivery.id, delivery.recommendation_id) for delivery in batch]
             if scan is not None:
                 scan.rows_read = pickup_stamp()
             OUTBOX_QUEUE_SIZE.set(len(work))
