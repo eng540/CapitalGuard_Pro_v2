@@ -14,6 +14,7 @@ import { registerPublicEvidence } from "./public-evidence";
 import { registerPrivacyPolicy } from "./privacy-policy";
 import { registerArabicEvidenceLedger } from "./arabic-evidence-ledger";
 import { csrfProtection, securityHeaders } from "./security-headers";
+import { runWebDbMergeSafely } from "../web-db-merge";
 
 export function createCapitalGuardApp(limits: WebResourceLimits = webResourceLimits) {
   requireWebSigningKey();
@@ -82,6 +83,7 @@ async function findAvailablePort(startPort: number = 3000): Promise<number> {
 }
 
 async function startServer() {
+  await runWebDbMergeSafely();
   const app = createCapitalGuardApp();
   const server = createServer({
     headersTimeout: 15_000,
