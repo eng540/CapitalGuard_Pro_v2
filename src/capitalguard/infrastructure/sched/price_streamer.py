@@ -365,39 +365,65 @@ class PriceStreamer:
                 )
                 await asyncio.sleep(30)
 
-    async def _handle_symbol_event(self, action, symbol, market) -> None:
-        """One symbol event, from Redis Pub/Sub or the in-process bus."""
+    async def _handle_symbol_event(self, action, symbol, market) -> bool:
+        """One symbol event, from Redis Pub/Sub or the in-process bus.
+
+        Returns True only when the subscription state was actually
+        executed (newly subscribed, already subscribed, plan-stream
+        sync handled, or removal applied); False when nothing was
+        executed (empty symbol, streamer not running, unknown action).
+        A required
+        in-process handoff awaits this result; the Redis listener
+        ignores it exactly as before.
+        """
         symbol = (symbol or "").upper()
         if not symbol or not self._running:
-            return
+            return False
         if self.spot_client is not None and venue_for_market(market) == SPOT:
             await self._sync_plan_streams()
-            await self._spot_event(action, symbol)
-            return
-        if action == "ADD" and symbol not in self._subscribed_symbols:
-            await self.client.update_subscriptions(
-                list(self._subscribed_symbols | {symbol})
-            )
-            self._subscribed_symbols.add(symbol)
-            log.info("PriceStreamer: subscribed to new symbol: %s", symbol)
-        elif action == "REMOVE":
+            return await self._spot_event(action, symbol)
+        if action == "ADD":
+            if symbol not in self._subscribed_symbols:
+                await self.client.update_subscriptions(
+                    list(self._subscribed_symbols | {symbol})
+                )
+                self._subscribed_symbols.add(symbol)
+                log.info("PriceStreamer: subscribed to new symbol: %s", symbol)
+            return symbol in self._subscribed_symbols
+        if action == "REMOVE":
             await self._maybe_unsubscribe(symbol)
+            return True
+        return False
 
-    async def _spot_event(self, action: str, symbol: str) -> None:
+    async def _spot_event(self, action: str, symbol: str) -> bool:
         """Spot venue add/remove. Refcounted per (symbol, market): a Spot symbol is dropped only when no Spot
         trigger for it remains, whatever Futures triggers exist for the same name."""
         owner = self.plan_evidence
         watched = getattr(owner, 'watched_symbols', frozenset())
         rows = (self.active_triggers_ref or {}).get(f"{symbol}:{SPOT}", ())
         plan_only = bool(rows) and all(row.get('native_order_kind') == 'PLAN' for row in rows)
-        if action == "ADD" and symbol not in self._subscribed_spot and (not plan_only or symbol in watched):
-            await self.spot_client.update_subscriptions(list(self._subscribed_spot | {symbol}))
-            self._subscribed_spot.add(symbol)
-            log.info("PriceStreamer: [Pub/Sub] Spot venue subscribed to a new symbol.")
-        elif action == "REMOVE" and self.active_triggers_ref is not None:
+        if action == "ADD":
+            if symbol in self._subscribed_spot:
+                return True
+            # No trigger index yet: subscribe as before (rows empty,
+            # not plan-only); the sweep refcounts once the index lands.
+            if not plan_only or symbol in watched:
+                await self.spot_client.update_subscriptions(list(self._subscribed_spot | {symbol}))
+                self._subscribed_spot.add(symbol)
+                log.info("PriceStreamer: [Pub/Sub] Spot venue subscribed to a new symbol.")
+                return symbol in self._subscribed_spot
+            # Plan-only symbol outside the watched kline scopes: the
+            # plan-stream sync in the caller is its price flow, as
+            # before; no Spot aggTrade subscription is intended.
+            return True
+        if action == "REMOVE":
+            if self.active_triggers_ref is None:
+                return False
             if f"{symbol}:{SPOT}" not in self.active_triggers_ref and symbol in self._subscribed_spot:
                 await self.spot_client.update_subscriptions(list(self._subscribed_spot - {symbol}))
                 self._subscribed_spot.discard(symbol)
+            return True
+        return False
 
     async def _maybe_unsubscribe(self, symbol: str) -> None:
         """

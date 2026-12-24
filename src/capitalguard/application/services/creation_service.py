@@ -257,7 +257,8 @@ def _validate_leverage_x(value: Any, market: str) -> Optional[int]:
 
 # --- Service Class ---
 
-async def _publish_symbol_event(asset: str, market: str, action: str = "ADD", *, required: bool = False) -> None:
+async def _publish_symbol_event(asset: str, market: str, action: str = "ADD", *, required: bool = False,
+                                timeout_seconds: float = 10.0) -> None:
     """
     يُرسل حدث رمز جديد لـ PriceStreamer فوراً دون polling.
 
@@ -265,13 +266,22 @@ async def _publish_symbol_event(asset: str, market: str, action: str = "ADD", *,
     Core process; that delivery is what a required native handoff
     proves), Redis Pub/Sub additionally when REDIS_URL answers, so a
     second process would still hear it. A dead/absent Redis no longer
-    fails the required handoff while the streamer is alive in-process;
-    required still raises when NO listener accepted the event anywhere.
+    fails the required handoff while the streamer is alive in-process.
+    A required handoff AWAITS the in-process handler's actual result:
+    scheduling alone is not success, so a subscription that raises,
+    reports not-executed, or does not finish within the bound fails
+    the handoff (indexing then reports failure and the native
+    recommendation stays shadow for the existing retry). Required
+    still raises when NO listener accepted the event anywhere.
     """
     symbol = (asset or "").upper()
     market_name = market or "Futures"
     from capitalguard.infrastructure.sched import symbol_events
-    delivered = symbol_events.publish(action, symbol, market_name)
+    if required:
+        delivered = await symbol_events.publish_and_wait(
+            action, symbol, market_name, timeout=timeout_seconds)
+    else:
+        delivered = symbol_events.publish(action, symbol, market_name)
     subscribers = 0
     try:
         import os

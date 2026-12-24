@@ -492,6 +492,23 @@ def live_restrictions(session) -> list:
     return found
 
 
+TELEGRAM_PERSISTENCE_REVISION = "20261224_telegram_persistence"
+
+
+def telegram_state_rows(session) -> int:
+    """PTB state entries preserved in PostgreSQL (main + downgrade
+    archive, sticky-selection marker included)."""
+    from sqlalchemy import text
+
+    total = 0
+    for table in ("telegram_persistence_entries",
+                  "telegram_persistence_entries_archive"):
+        if _has_table(session, table):
+            total += session.execute(
+                text(f"SELECT count(*) FROM {table}")).scalar() or 0
+    return total
+
+
 def rollback_decision(session, target_head, script_directory=None) -> dict:
     """Official-rollback gate, run BEFORE redeploying a previous
     release. Refuses declared when the schema is newer than the target
@@ -499,7 +516,11 @@ def rollback_decision(session, target_head, script_directory=None) -> dict:
     owner restriction would land on a pre-controls target that cannot
     enforce it. The owner opens every surface (a recorded decision)
     and downgrades the schema first, or stays on the compatible
-    version."""
+    version. A target predating the Telegram-persistence revision
+    cannot read PostgreSQL PTB state: the decision names the
+    preserving path (downgrade with this binary archives the state,
+    re-upgrade restores it, the target itself needs a working Redis)
+    instead of letting the state be dropped silently."""
     revision = _db_revision(session)
     target_chain = _revision_chain(target_head, script_directory)
     if target_chain is None:
@@ -514,11 +535,28 @@ def rollback_decision(session, target_head, script_directory=None) -> dict:
                           "المستهدف سابق لقيود المالك ولا يستطيع تنفيذها؛ "
                           "افتح الأسطح من لوحة المالك أولاً أو ابقَ على "
                           "النسخة المتوافقة."}
+    telegram_rows = (telegram_state_rows(session)
+                     if TELEGRAM_PERSISTENCE_REVISION not in target_chain
+                     else 0)
     if revision is not None and revision not in target_chain:
-        return {"allowed": False,
-                "reason": "مخطط قاعدة البيانات أحدث من إصدار التراجع "
-                          "المستهدف؛ اخفض المخطط أولاً (وهو يرفض تحت "
-                          "قيد مالك نافذ) أو ابقَ على النسخة المتوافقة."}
+        reason = ("مخطط قاعدة البيانات أحدث من إصدار التراجع "
+                  "المستهدف؛ اخفض المخطط أولاً (وهو يرفض تحت "
+                  "قيد مالك نافذ) أو ابقَ على النسخة المتوافقة.")
+        if telegram_rows:
+            reason += (f" حالة Telegram المحفوظة في PostgreSQL "
+                       f"({telegram_rows} مدخلاً) لا تُحذف بالخفض: "
+                       "خفض هذه النسخة يؤرشفها في "
+                       "telegram_persistence_entries_archive وتستعاد "
+                       "عند إعادة الترقية؛ الإصدار المستهدف لا يقرأها "
+                       "ويحتاج Redis عاملاً لحالته.")
+        return {"allowed": False, "reason": reason}
+    if telegram_rows:
+        return {"allowed": True,
+                "reason": "إصدار التراجع متوافق مع مخطط قاعدة البيانات، "
+                          f"وحالة Telegram المحفوظة ({telegram_rows} "
+                          "مدخلاً) باقية مؤرشفة لا تُحذف وتستعاد عند "
+                          "إعادة الترقية؛ الإصدار المستهدف لا يقرأها "
+                          "ويحتاج Redis عاملاً لحالته."}
     return {"allowed": True,
             "reason": "إصدار التراجع متوافق مع مخطط قاعدة البيانات "
                       "ولا قيد مالك نافذاً يسقط بالتراجع."}

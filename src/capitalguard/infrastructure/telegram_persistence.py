@@ -10,16 +10,23 @@ dependency: the existing PostgreSQL database gains one table
 (telegram_persistence_entries, Alembic 20261224_telegram_persistence)
 and the same BasePersistence semantics run on it.
 
-Selection at startup (build_startup_persistence): if REDIS_URL is set
-and answers a bounded ping, the Redis backend is used exactly as
-before (no working function ended, no data moved). If it is unset or
-does not answer, the PostgreSQL backend is used and the choice is
-logged by name. Data that lived only in the unreachable Redis is NOT
-claimed migrated: user/chat/bot/callback entries start empty in
-PostgreSQL (conversation states were already deleted at every startup
-by design), and everything else in the product lives in PostgreSQL
-already. If Redis later answers again, startup returns to it; entries
-written to PostgreSQL meanwhile are not merged back automatically.
+Selection at startup (build_startup_persistence) is sticky once the
+transition to PostgreSQL has happened. Before any transition, if
+REDIS_URL is set and answers a bounded ping, the Redis backend is used
+exactly as before (no working function ended, no data moved); if it
+is unset or does not answer, PostgreSQL is used, a durable selection
+marker row is written into the PostgreSQL table, and the choice is
+logged by name. After that transition, a later startup NEVER switches
+back to Redis merely because a ping succeeds again: the marker (or,
+for state saved by the first PostgreSQL build before the marker
+existed, any entry already in the table) keeps PostgreSQL as the
+state store, so updates saved there cannot vanish behind stale Redis
+state. Returning to Redis would be a deliberate, separately decided
+migration of the PostgreSQL entries, never a startup side effect.
+Data that lived only in the unreachable Redis is NOT claimed migrated:
+user/chat/bot/callback entries start empty in PostgreSQL (conversation
+states were already deleted at every startup by design), and
+everything else in the product lives in PostgreSQL already.
 """
 import json
 import logging
@@ -320,12 +327,46 @@ class PostgresPersistence(_SharedPersistence):
             session.execute(delete(self._model).where(self._model.namespace == namespace))
             session.commit()
 
+    # Durable backend-selection marker: written the first time this
+    # backend is selected at startup, in a namespace no PTB getter
+    # reads. Its presence is the recorded transition; startup must
+    # not undo it because Redis answers a ping again.
+    _MARKER_NAMESPACE = "__backend__"
+    _MARKER_KEY = "selection"
+
+    def has_transitioned(self) -> bool:
+        """True once PostgreSQL has become the state store: the marker
+        row, or any entry saved by the first PostgreSQL build before
+        the marker existed (that state must not vanish either)."""
+        from sqlalchemy import select
+        with self._session_factory() as session:
+            row = session.execute(
+                select(self._model.namespace).limit(1)).first()
+            return row is not None
+
+    def record_transition(self) -> None:
+        if self._read(self._MARKER_NAMESPACE, self._MARKER_KEY) is None:
+            self._write(self._MARKER_NAMESPACE, self._MARKER_KEY,
+                        dump_persistence({"backend": "postgresql",
+                                          "sticky": True}))
+
 
 def build_startup_persistence(redis_url: Optional[str] = None,
                               session_factory=None, engine=None):
-    """Redis if it answers, PostgreSQL otherwise. Never refuses to start
-    over Redis alone; a PostgreSQL failure still raises (it is the
-    product's own database). Returns (persistence, backend_name)."""
+    """Sticky selection: PostgreSQL once transitioned, Redis only
+    before any transition and only while it answers. Never refuses to
+    start over Redis alone; a PostgreSQL failure still raises (it is
+    the product's own database, and its schema gate already ran).
+    Returns (persistence, backend_name)."""
+    postgres = PostgresPersistence(session_factory=session_factory, engine=engine)
+    if postgres.has_transitioned():
+        # Backfill the marker for state saved before it existed, then
+        # keep PostgreSQL: a successful Redis ping must not resurrect
+        # stale Redis state over newer PostgreSQL updates.
+        postgres.record_transition()
+        log.info("PTB persistence backend: postgresql (sticky after "
+                 "transition; Redis is not reselected on ping).")
+        return postgres, "postgresql"
     url = os.environ.get("REDIS_URL") if redis_url is None else redis_url
     if url:
         try:
@@ -336,7 +377,8 @@ def build_startup_persistence(redis_url: Optional[str] = None,
                 socket_timeout=REDIS_PING_TIMEOUT_SECONDS,
             )
             client.ping()
-            log.info("PTB persistence backend: redis (answered ping).")
+            log.info("PTB persistence backend: redis (answered ping, "
+                     "no PostgreSQL transition recorded).")
             return RedisPersistence(redis_client=client), "redis"
         except Exception as exc:
             # Type only: the URL can embed credentials.
@@ -345,5 +387,5 @@ def build_startup_persistence(redis_url: Optional[str] = None,
                 "using PostgreSQL persistence instead.", type(exc).__name__)
     else:
         log.info("PTB persistence: no REDIS_URL; using PostgreSQL persistence.")
-    persistence = PostgresPersistence(session_factory=session_factory, engine=engine)
-    return persistence, "postgresql"
+    postgres.record_transition()
+    return postgres, "postgresql"

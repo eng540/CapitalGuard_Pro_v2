@@ -12,7 +12,12 @@ even though the streamer was alive in the same process.
 Listeners register (loop, async handler(action, symbol, market)).
 publish() schedules the handler on each listener's loop from any
 thread and returns how many listeners accepted it; a listener whose
-loop is closed is dropped and not counted.
+loop is closed is dropped and not counted. Scheduling is not proof
+the subscription executed, so a required handoff uses
+publish_and_wait(): it awaits every handler's actual result (bounded
+by a timeout) and surfaces a handler exception, an explicit False
+result (the streamer did not execute the subscription), or a timeout
+as a failure instead of reporting success on scheduling alone.
 """
 import asyncio
 import logging
@@ -56,3 +61,39 @@ def publish(action: str, symbol: str, market: str) -> int:
         except RuntimeError:
             unregister(handler)
     return delivered
+
+
+async def publish_and_wait(action: str, symbol: str, market: str,
+                           timeout: float = 10.0) -> int:
+    """Deliver and await each handler's result; return listener count.
+
+    Raises the handler's own exception, RuntimeError when a handler
+    reports the subscription was not executed (explicit False), or
+    TimeoutError when a handler does not finish within ``timeout`` --
+    a required handoff must never call scheduling success.
+    """
+    with _lock:
+        listeners = list(_listeners)
+    futures = []
+    for loop, handler in listeners:
+        if loop.is_closed():
+            unregister(handler)
+            continue
+        try:
+            futures.append(asyncio.run_coroutine_threadsafe(
+                handler(action, symbol, market), loop))
+        except RuntimeError:
+            unregister(handler)
+    if not futures:
+        return 0
+    results = await asyncio.wait_for(
+        asyncio.gather(*(asyncio.wrap_future(f) for f in futures),
+                       return_exceptions=True),
+        timeout=timeout)
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+        if result is False:
+            raise RuntimeError(
+                f"Symbol subscription not executed for {symbol} ({market})")
+    return len(futures)
