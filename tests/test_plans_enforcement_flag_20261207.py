@@ -129,7 +129,9 @@ def test_handler_reply_for_a_refused_forward(seeded, monkeypatch):
     assert replies and replies[0].startswith("⚠️ <b>لم تُنفَّذ العملية الآن</b>")
     assert "بلغت حد خطتك في إعادة التوجيه التاريخية اليومي (6/5)" in replies[0]
     assert "بتوقيت عدن" in replies[0] and "لم يُحفظ شيء من هذه الرسالة" in replies[0]
-    assert "يتصفّر العدد 2026-12-25 03:00 بتوقيت عدن" in replies[0]
+    from zoneinfo import ZoneInfo
+    _reset=(datetime.now(timezone.utc).replace(hour=0,minute=0,second=0,microsecond=0)+timedelta(days=1)).astimezone(ZoneInfo("Asia/Aden"))
+    assert f"يتصفّر العدد {_reset:%Y-%m-%d %H:%M} بتوقيت عدن" in replies[0]
     assert "REJECTED_PLAN_LIMIT" not in replies[0]
 
 

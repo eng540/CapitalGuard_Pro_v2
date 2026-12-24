@@ -250,5 +250,9 @@ async def test_probe_has_identical_sql_and_notice_effects(pg, caplog, monkeypatc
     import re as _re
     off_n=int(_re.fullmatch(r'exact · #([0-9]+)', off_calls[0][2]).group(1))
     on_n=int(_re.fullmatch(r'exact · #([0-9]+)', on_calls[0][2]).group(1))
-    assert off_calls[0][:2]==on_calls[0][:2]==(CHANNEL,20)
-    assert off_calls[0][3] is on_calls[0][3] is True and on_n==off_n
+    assert len(off_calls)==len(on_calls)==1
+    assert off_calls==on_calls and off_calls[0][:2]==(CHANNEL,20) and off_calls[0][3] is True and on_n==off_n
+    from capitalguard.infrastructure.db.models.recommendation_channel_ref import RecommendationChannelRef
+    with pg.scope() as s:
+        stored=s.query(RecommendationChannelRef).filter_by(recommendation_id=rec_id).one()
+        assert stored.channel_sequence==off_n
