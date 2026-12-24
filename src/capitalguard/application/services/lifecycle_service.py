@@ -1252,16 +1252,25 @@ class LifecycleService:
         # THIS position only when it belongs to the current
         # revision, and a partial sharing the final hit's sequence
         # is that hit's allocation, never an independent exit.
+        def _valid_sequence(value):
+            # A sequence proves linkage only as a stated integer:
+            # empty/blank text on both sides is absence, not a match.
+            if isinstance(value, bool):
+                return False
+            if isinstance(value, int):
+                return True
+            return (isinstance(value, str)
+                    and value.strip().isdigit())
+
         def _same_sequence(left, right):
-            return (left is not None and right is not None
-                    and not isinstance(left, bool)
-                    and not isinstance(right, bool)
-                    and str(left) == str(right))
+            return (_valid_sequence(left) and _valid_sequence(right)
+                    and int(str(left).strip())
+                    == int(str(right).strip()))
 
         hit_revisions = {row['revision'] for row in hit_linkage
                          if row['revision'] is not None}
         hit_sequences = [row['sequence'] for row in hit_linkage
-                         if row['sequence'] is not None]
+                         if _valid_sequence(row['sequence'])]
         for row in hit_linkage:
             if (revision is not None and row['revision'] is not None
                     and row['revision'] != revision):
@@ -1389,6 +1398,16 @@ class LifecycleService:
                          and row['type'] != 'MANUAL_PARTIAL_CLOSE'
                          and row['mode'] != 'MANUAL')
             if explicit and _to_decimal(row['price']) != settle:
+                conflict = True
+            if (row['explicit_target'] is not None and not explicit
+                    and native_mode is not None
+                    and (after_hit
+                         or _to_decimal(row['price']) == settle)):
+                # A partial declaring another target (TP1) staged
+                # as this hit's (TP2) allocation contradicts the
+                # hit identity: unproven, never this exit. A prior
+                # target's own partial before the hit at its own
+                # price stays an independent exit.
                 conflict = True
             if final_share > 0 and _to_decimal(row['price']) == settle:
                 stored_before = stored_open_after_shares(
