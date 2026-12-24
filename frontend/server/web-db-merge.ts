@@ -1,4 +1,4 @@
-import { Pool } from "pg";
+import { Pool, type PoolClient } from "pg";
 
 /**
  * One-time Web database merge (owner decision 2026-12-24).
@@ -184,11 +184,22 @@ export async function runWebDbMerge(env: NodeJS.ProcessEnv = process.env): Promi
     // DATABASE_URL is switched back, so post-switch writes are not lost and
     // deleted sessions are not resurrected.
     if (env.WEB_DB_MERGE_ROLLBACK === "1") {
-      // Delete the marker first: death after this point simply retries the
-      // rollback sync on next boot, never leaves copied data with a stale
-      // completed marker.
-      await target.query("DELETE FROM web_db_merge_state WHERE id = 1");
+      if (!switched) {
+        throw new Error("web db merge rollback requires DATABASE_URL still on merged database");
+      }
+      // Persistent rollback-in-progress state first: death after this point
+      // blocks any normal forward copy until the reverse sync completes,
+      // even if the rollback flag is removed meanwhile.
+      await target.query(
+        `INSERT INTO web_db_merge_state (id, source_counts) VALUES (1, $1)
+         ON CONFLICT (id) DO UPDATE SET source_counts = EXCLUDED.source_counts`,
+        [JSON.stringify({ phase: "rollback" })]
+      );
       const counts = await syncWebTables(target, source, null);
+      await target.query(
+        `UPDATE web_db_merge_state SET source_counts = $1 WHERE id = 1`,
+        [JSON.stringify({ ...counts, phase: "rolled-back" })]
+      );
       console.log(`[Web DB Merge] rollback sync completed counts=${JSON.stringify(counts)}`);
       throw new Error(
         "web db merge rollback sync done; switch DATABASE_URL back and redeploy without WEB_DB_MERGE_ROLLBACK"
@@ -197,8 +208,16 @@ export async function runWebDbMerge(env: NodeJS.ProcessEnv = process.env): Promi
     const marker = await target.query(
       "SELECT source_counts FROM web_db_merge_state WHERE id = 1"
     );
-    const alreadyCompleted =
-      (marker.rowCount ?? 0) > 0 && marker.rows[0].source_counts?.phase === "completed";
+    const phase = (marker.rowCount ?? 0) > 0 ? marker.rows[0].source_counts?.phase : undefined;
+    if (phase === "rollback") {
+      throw new Error("web db merge rollback in progress; complete it before normal boot");
+    }
+    if (phase === "rolled-back") {
+      if (switched) throw new Error("web db merge was rolled back but DATABASE_URL is merged");
+      console.log("[Web DB Merge] rolled back, serving old database, skipping copy");
+      return;
+    }
+    const alreadyCompleted = phase === "completed";
     if (alreadyCompleted) {
       console.log("[Web DB Merge] already completed, skipping copy");
       return;
@@ -230,8 +249,8 @@ async function syncWebTables(
   to: Pool,
   markerPhase: "prepared" | "completed" | null
 ): Promise<Record<string, number>> {
-  let src: Awaited<ReturnType<Pool["connect"]>> | undefined;
-  let dst: Awaited<ReturnType<Pool["connect"]>> | undefined;
+  let src: PoolClient | undefined;
+  let dst: PoolClient | undefined;
   try {
     dst = await to.connect();
     src = await from.connect();
