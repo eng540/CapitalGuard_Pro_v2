@@ -722,6 +722,15 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
             "leverage": "⚖️ Send the Leverage as an integer 1-125 (e.g., 20), or 'none' to clear it:",
         }
         prompt_text = prompts.get(field_to_edit, f"Send the new value for '{_h(field_to_edit)}':")
+        if field_to_edit == "targets":
+            _cur = (context.user_data.get(CURRENT_EDIT_DATA_KEY) or {}).get("targets") or []
+            _lines = []
+            for _i, _t in enumerate(_cur, 1):
+                _share = _t.get("close_percent") if isinstance(_t, dict) else None
+                _price = _t.get("price") if isinstance(_t, dict) else _t
+                _lines.append(f"TP{_i}: {_price}" + (f"@{_share}%" if _share is not None else ""))
+            if _lines:
+                prompt_text += "\n\nالأهداف الحالية كاملة:\n" + "\n".join(_lines)
         cancel_edit_button = InlineKeyboardButton(
             ButtonTexts.CANCEL + " Edit",
             callback_data=CallbackBuilder.create(CallbackNamespace.FORWARD_PARSE, CallbackAction.CANCEL, "edit")
