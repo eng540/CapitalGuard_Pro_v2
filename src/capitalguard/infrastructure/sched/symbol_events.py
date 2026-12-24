@@ -44,7 +44,10 @@ def unregister(handler) -> None:
 
 
 def listener_count() -> int:
+    # A listener whose loop is closed can never receive: prune it here too,
+    # so the count never claims a dead streamer is still listening.
     with _lock:
+        _listeners[:] = [(loop, h) for loop, h in _listeners if not loop.is_closed()]
         return len(_listeners)
 
 

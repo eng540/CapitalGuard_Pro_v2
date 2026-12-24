@@ -154,7 +154,13 @@ def test_card_model_four_axes_scenario_estimate_stop_market_price():
     assert model["targets"][0]["share_pct"] == 30
     assert model["targets"][1]["share_pct"] is None
     text = render_result_card(model, detail=False)
-    for needle in ("الحالة:", "الربح/الخسارة:", "فتح التحليل"):
+    for needle in ("الحالة:", "الربح/الخسارة:", "حصص مذكورة جزئياً كما كُتبت، بلا إكمال",
+                   "<b>الأهداف:</b>", "الحصة 30%",
+                   "سيناريو منفصل بتوزيع متساوٍ افتراضي", "خارج النتيجة الرسمية والمقام",
+                   "R تقديري من المستوى الأول", "تقديري، خارج المقام الرسمي",
+                   "غير مخصص: <code>70.00%</code>", "BTCUSDT",
+                   "العقود الآجلة Futures", "Binance", "12-22 20:54 بتوقيت عدن",
+                   "فتح التحليل"):
         assert needle in text, needle
     detail = render_result_card(model, detail=True)
     for needle in ("سيناريو منفصل بتوزيع متساوٍ افتراضي", "خارج النتيجة الرسمية والمقام",

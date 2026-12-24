@@ -126,9 +126,10 @@ def test_handler_reply_for_a_refused_forward(seeded, monkeypatch):
     fn = inspect.unwrap(h.historical_forward_message_handler)
     asyncio.run(fn(SimpleNamespace(message=msg), ctx, db_session=seeded, db_user=u))
     asyncio.run(seeded.info.pop("telegram_after_commit")[0]())  # wrapper post-commit dispatch is covered separately
-    assert replies and "لم تُنفَّذ العملية الآن" in replies[0] and "لم يُحفظ شيء" in replies[0]
+    assert replies and replies[0].startswith("⚠️ <b>لم تُنفَّذ العملية الآن</b>")
     assert "بلغت حد خطتك في إعادة التوجيه التاريخية اليومي (6/5)" in replies[0]
-    assert "يتصفّر العدد 2026-12-" in replies[0] and "بتوقيت عدن" in replies[0]
+    assert "بتوقيت عدن" in replies[0] and "لم يُحفظ شيء من هذه الرسالة" in replies[0]
+    assert "يتصفّر العدد 2026-12-25 03:00 بتوقيت عدن" in replies[0]
     assert "REJECTED_PLAN_LIMIT" not in replies[0]
 
 
