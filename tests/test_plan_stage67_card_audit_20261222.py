@@ -159,7 +159,7 @@ def test_card_model_four_axes_scenario_estimate_stop_market_price():
     detail = render_result_card(model, detail=True)
     for needle in ("سيناريو منفصل بتوزيع متساوٍ افتراضي", "خارج النتيجة الرسمية والمقام",
                    "غير مخصص: <code>70.00%</code>", "R تقديري", "خارج المقام الرسمي",
-                   "BTCUSDT", "العقود الآجلة Futures", "Binance", "بتوقيت عدن"):
+                   "BTCUSDT", "العقود الآجلة Futures", "المصدر Binance", "وقت الرصد 12-22 20:54 بتوقيت عدن"):
         assert needle in detail, needle
     assert "0.0%" not in text
 
