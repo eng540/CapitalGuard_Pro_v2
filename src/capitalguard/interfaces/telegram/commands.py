@@ -603,20 +603,23 @@ async def _deliver_upgrade_notice(bot, request_id, *, due_only=False) -> bool:
     Every entry point (due sweep, owner entry, requester resubmission)
     funnels here.  The claim is a single conditional UPDATE committed
     *before* the Telegram await: it wins only while the request is pending,
-    unnotified and unclaimed (or its claim lease has expired), and — for
-    the due sweep (``due_only``) — only while the retry time is still due
-    at claim time, so an id selected before a backoff was recorded is
-    never sent early.  A manual resubmission may bypass the backoff (the
-    requester's explicit retry) but never an in-flight claim.  Exactly one
-    sender therefore holds the request across the await; the others return
-    without sending.
+    unnotified and unclaimed (or its claim lease has expired), never
+    inside a provider RetryAfter cooldown, and — for the due sweep
+    (``due_only``) — only while the retry time is still due at claim time,
+    so an id selected before a backoff was recorded is never sent early.
+    A manual resubmission may bypass our own ordinary backoff (the
+    requester's explicit retry) but never Telegram's explicit RetryAfter
+    cooldown and never an in-flight claim.  Exactly one sender therefore
+    holds the request across the await; the others return without sending.
 
     Outcomes are recorded against the claim token, so a sender whose lease
     expired mid-send cannot clobber a newer claim:
     - proven success: ``owner_notified_at`` set, claim and retry cleared;
     - proven rejection (BadRequest/Forbidden/RetryAfter) and any other
-      failure: claim released, backoff recorded (RetryAfter's own delay
-      honoured), so an explicit resubmission can retry at once;
+      failure: claim released, backoff recorded; a RetryAfter also records
+      its own cooldown separately, which no send path may bypass, while
+      an ordinary backoff alone still lets an explicit resubmission
+      retry at once;
     - unconfirmed outcome (TimedOut/NetworkError — the same classification
       the existing notifier uses — or cancellation): Telegram may already
       hold the message, so the claim is *kept* until its lease expires and
@@ -640,7 +643,10 @@ async def _deliver_upgrade_notice(bot, request_id, *, due_only=False) -> bool:
                          AnalystUpgradeRequest.status == "pending",
                          AnalystUpgradeRequest.owner_notified_at.is_(None),
                          or_(AnalystUpgradeRequest.owner_notice_claim_expires_at.is_(None),
-                             AnalystUpgradeRequest.owner_notice_claim_expires_at <= now)))
+                             AnalystUpgradeRequest.owner_notice_claim_expires_at <= now),
+                         # Provider cooldown binds every path, manual included.
+                         or_(AnalystUpgradeRequest.owner_notice_retry_after_until.is_(None),
+                             AnalystUpgradeRequest.owner_notice_retry_after_until <= now)))
         if due_only:
             claim = claim.filter(
                 or_(AnalystUpgradeRequest.owner_notice_next_at.is_(None),
@@ -685,15 +691,22 @@ async def _deliver_upgrade_notice(bot, request_id, *, due_only=False) -> bool:
                            AnalystUpgradeRequest.owner_notice_claim_token == token))
             if not unconfirmed:
                 delay = min(60 * (2 ** min(attempts, 6)), 3600)
+                retry_after_until = None
                 if isinstance(exc, RetryAfter):
                     retry_after = exc.retry_after
                     seconds = (retry_after.total_seconds()
                                if hasattr(retry_after, "total_seconds") else retry_after)
-                    delay = max(delay, int(seconds or 0))
+                    seconds = int(seconds or 0)
+                    delay = max(delay, seconds)
+                    # The provider's own cooldown, recorded apart from the
+                    # ordinary backoff so no path can bypass it.
+                    retry_after_until = failed_at + timedelta(seconds=seconds)
                 own.update({AnalystUpgradeRequest.owner_notice_claim_token: None,
                             AnalystUpgradeRequest.owner_notice_claim_expires_at: None,
                             AnalystUpgradeRequest.owner_notice_next_at:
-                                failed_at + timedelta(seconds=delay)},
+                                failed_at + timedelta(seconds=delay),
+                            AnalystUpgradeRequest.owner_notice_retry_after_until:
+                                retry_after_until},
                            synchronize_session=False)
             else:
                 # Keep token+lease: no sender may retry until expiry, and
@@ -710,6 +723,7 @@ async def _deliver_upgrade_notice(bot, request_id, *, due_only=False) -> bool:
                   .update({AnalystUpgradeRequest.owner_notified_at:
                                datetime.now(timezone.utc),
                            AnalystUpgradeRequest.owner_notice_next_at: None,
+                           AnalystUpgradeRequest.owner_notice_retry_after_until: None,
                            AnalystUpgradeRequest.owner_notice_claim_token: None,
                            AnalystUpgradeRequest.owner_notice_claim_expires_at: None},
                           synchronize_session=False))
@@ -742,6 +756,8 @@ async def deliver_pending_upgrade_notices(bot, *, limit=20) -> int:
                        AnalystUpgradeRequest.owner_notified_at.is_(None),
                        or_(AnalystUpgradeRequest.owner_notice_next_at.is_(None),
                            AnalystUpgradeRequest.owner_notice_next_at <= now),
+                       or_(AnalystUpgradeRequest.owner_notice_retry_after_until.is_(None),
+                           AnalystUpgradeRequest.owner_notice_retry_after_until <= now),
                        or_(AnalystUpgradeRequest.owner_notice_claim_expires_at.is_(None),
                            AnalystUpgradeRequest.owner_notice_claim_expires_at <= now))
                .order_by(AnalystUpgradeRequest.id.asc()).limit(limit).all()]
@@ -885,7 +901,7 @@ async def upgrade_request_callback(update: Update, context: ContextTypes.DEFAULT
         await query.edit_message_text(
             "📨 حُفظ طلب الترقية، وتعذّر إشعار المالك لحظياً. الإشعار محفوظ وسيُعاد "
             "إرساله تلقائياً في موعده دون انتظار تفاعل، ويظهر طلبك في قائمة المالك المعلقة؛ يبقى قائماً حتى القرار، "
-            "وإعادة الضغط هنا تعيد محاولة الإشعار دون طلب ثانٍ.",
+            "وإعادة الضغط هنا لا تنشئ طلباً ثانياً.",
             parse_mode="HTML")
 
 
