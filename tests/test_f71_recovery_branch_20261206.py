@@ -98,8 +98,9 @@ async def test_recovery_without_attempt_data_ends_conversation(monkeypatch):
 def test_recovery_card_shows_literal_share_not_rounded():
     from capitalguard.interfaces.telegram.keyboards import build_editable_review_card
     kb = build_editable_review_card({"asset": "BTCUSDT", "side": "LONG", "entry": 100,
-        "stop_loss": 95, "targets": [{"price": 110, "close_percent": 99.95},
-                                     {"price": 120, "close_percent": 0.05},
+        "stop_loss": 95, "targets": [{"price": "1101.12345678", "close_percent": 99.95},
+                                     {"price": "12012.12345678", "close_percent": 0.05},
                                      {"price": 130, "close_percent": None}]})
     card = " ".join(b.text for row in kb.inline_keyboard for b in row)
-    assert "99.95%" in card and "0.05%" in card and "100.0%" not in card
+    assert "1101.12345678@99.95%" in card and "12012.12345678@0.05%" in card
+    assert "100.0%" not in card and "130@" not in card and "..." not in card
