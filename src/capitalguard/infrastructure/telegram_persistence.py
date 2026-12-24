@@ -23,9 +23,30 @@ existed, any entry already in the table) keeps PostgreSQL as the
 state store, so updates saved there cannot vanish behind stale Redis
 state. Returning to Redis would be a deliberate, separately decided
 migration of the PostgreSQL entries, never a startup side effect.
-Data that lived only in the unreachable Redis is NOT claimed migrated:
-user/chat/bot/callback entries start empty in PostgreSQL, and
-everything else in the product lives in PostgreSQL already.
+
+First-transition baseline: the marker records whether the pre-outage
+Redis state (user_data/chat_data/bot_data/callback_data, plus
+conversations) has been imported into PostgreSQL yet
+(``redis_baseline``: ``pending``/``imported``; a legacy marker without
+the field, or pre-marker entries, means pending). Import runs at the
+first transition if Redis is readable despite the failed ping, else
+at the first later startup where Redis answers again, before the
+backend is handed out: every Redis entry PostgreSQL does not already
+hold is copied in byte-identical, PostgreSQL entries written during
+the outage win per entry, and entries deleted in PostgreSQL during
+the outage stay deleted (a tombstone row records each such deletion
+while the baseline is pending). Only then is the baseline marked
+imported, so stale Redis is never re-imported over newer state and a
+later rollback export carries the merged whole instead of wiping the
+original Redis keys with an empty/partial snapshot; the downgrade
+migration merges the same way if it runs while the baseline is still
+pending. Declared loss scope, the only one: an entry overwritten in
+PostgreSQL during the outage supersedes its Redis version (per
+user/chat entry; bot_data/callback_data are singletons), and a Redis
+payload the codec cannot decode is skipped and counted in the log
+instead of poisoning the store -- it was unreadable on either
+backend. If Redis never answers again, nothing is imported and
+nothing is claimed; the downgrade then refuses rather than wiping.
 
 Declared exception from preservation: conversation states
 (``ptb:v2:conversations`` in Redis, the ``conversations`` namespace
@@ -291,6 +312,7 @@ class PostgresPersistence(_SharedPersistence):
         )
         self._model = TelegramPersistenceEntry
         TelegramPersistenceEntry.__table__.create(engine, checkfirst=True)
+        self._baseline_pending_cache: Optional[bool] = None
 
     def _read(self, namespace, key):
         with self._session_factory() as session:
@@ -320,6 +342,15 @@ class PostgresPersistence(_SharedPersistence):
             if row is not None:
                 session.delete(row)
                 session.commit()
+        # While the Redis baseline is still pending, a deletion here
+        # must not be resurrected by the later baseline import (or
+        # the downgrade merge): record a tombstone the import honors.
+        # Conversations are exempt: cleared at every startup anyway.
+        if (namespace not in (self._MARKER_NAMESPACE,
+                              self._TOMBSTONE_NAMESPACE, "conversations")
+                and self.baseline_pending()):
+            self._write(self._TOMBSTONE_NAMESPACE,
+                        f"{namespace}:{key}", dump_persistence(True))
 
     def _read_all(self, namespace):
         from sqlalchemy import select
@@ -339,9 +370,14 @@ class PostgresPersistence(_SharedPersistence):
     # Durable backend-selection marker: written the first time this
     # backend is selected at startup, in a namespace no PTB getter
     # reads. Its presence is the recorded transition; startup must
-    # not undo it because Redis answers a ping again.
+    # not undo it because Redis answers a ping again. It also
+    # records whether the pre-transition Redis baseline has been
+    # imported yet (see module docstring).
     _MARKER_NAMESPACE = "__backend__"
     _MARKER_KEY = "selection"
+    _TOMBSTONE_NAMESPACE = "__tombstone__"
+    _BASELINE_NAMESPACES = ("user_data", "chat_data", "bot_data",
+                            "callback_data", "conversations")
 
     def has_transitioned(self) -> bool:
         """True once PostgreSQL has become the state store: the marker
@@ -353,11 +389,75 @@ class PostgresPersistence(_SharedPersistence):
                 select(self._model.namespace).limit(1)).first()
             return row is not None
 
+    def _write_marker(self, baseline: str) -> None:
+        self._write(self._MARKER_NAMESPACE, self._MARKER_KEY,
+                    dump_persistence({"backend": "postgresql",
+                                      "sticky": True,
+                                      "redis_baseline": baseline}))
+        self._baseline_pending_cache = baseline != "imported"
+
     def record_transition(self) -> None:
         if self._read(self._MARKER_NAMESPACE, self._MARKER_KEY) is None:
-            self._write(self._MARKER_NAMESPACE, self._MARKER_KEY,
-                        dump_persistence({"backend": "postgresql",
-                                          "sticky": True}))
+            self._write_marker("pending")
+
+    def baseline_pending(self) -> bool:
+        """True until the pre-transition Redis state has been imported
+        (or proven absent by a completed import). A legacy marker
+        without the field, pre-marker entries, or no marker at all
+        all mean the import has not happened."""
+        if self._baseline_pending_cache is None:
+            raw = self._read(self._MARKER_NAMESPACE, self._MARKER_KEY)
+            baseline = None
+            if raw:
+                try:
+                    baseline = load_persistence(raw).get("redis_baseline")
+                except Exception:
+                    baseline = None
+            self._baseline_pending_cache = baseline != "imported"
+        return self._baseline_pending_cache
+
+    def import_redis_baseline(self, redis_client) -> Dict[str, int]:
+        """Copy the pre-transition Redis state into PostgreSQL.
+
+        Reads the whole ptb:v2:* layout first (a read failure imports
+        nothing and leaves the baseline pending for the next
+        startup), then writes every entry PostgreSQL does not already
+        hold and no outage deletion tombstoned, byte-identical.
+        PostgreSQL entries win per entry -- they are the newer writes.
+        Undecodable payloads are skipped and counted, never imported
+        to poison a getter. The marker flips to imported only after
+        every write, so a crash mid-import simply re-runs it; the
+        tombstones are dropped last. Returns per-outcome counts."""
+        source = RedisPersistence(redis_client=redis_client)
+        entries = []
+        for namespace in self._BASELINE_NAMESPACES:
+            if namespace in ("bot_data", "callback_data"):
+                payload = source._read(namespace, "")
+                if payload:
+                    entries.append((namespace, "", payload))
+            else:
+                for key, payload in source._read_all(namespace).items():
+                    entries.append((namespace, key, payload))
+        tombstones = set(self._read_all(self._TOMBSTONE_NAMESPACE))
+        counts = {"imported": 0, "kept_postgres": 0,
+                  "deleted_in_postgres": 0, "unreadable_skipped": 0}
+        for namespace, key, payload in entries:
+            if f"{namespace}:{key}" in tombstones:
+                counts["deleted_in_postgres"] += 1
+                continue
+            if self._read(namespace, key) is not None:
+                counts["kept_postgres"] += 1
+                continue
+            try:
+                load_persistence(payload)
+            except Exception:
+                counts["unreadable_skipped"] += 1
+                continue
+            self._write(namespace, key, payload)
+            counts["imported"] += 1
+        self._write_marker("imported")
+        self._clear(self._TOMBSTONE_NAMESPACE)
+        return counts
 
 
 def build_startup_persistence(redis_url: Optional[str] = None,
@@ -368,23 +468,50 @@ def build_startup_persistence(redis_url: Optional[str] = None,
     the product's own database, and its schema gate already ran).
     Returns (persistence, backend_name)."""
     postgres = PostgresPersistence(session_factory=session_factory, engine=engine)
+    url = os.environ.get("REDIS_URL") if redis_url is None else redis_url
+
+    def redis_client():
+        import redis
+        return redis.from_url(
+            url, decode_responses=False,
+            socket_connect_timeout=REDIS_PING_TIMEOUT_SECONDS,
+            socket_timeout=REDIS_PING_TIMEOUT_SECONDS,
+        )
+
+    def try_baseline_import(context: str) -> None:
+        # Best-effort and bounded: a failure leaves the baseline
+        # pending for the next startup (or the downgrade merge) and
+        # never blocks startup on Redis.
+        if not url or not postgres.baseline_pending():
+            return
+        try:
+            # The reads themselves are the proof; no ping gate, so a
+            # Redis readable despite a failed ping still imports at
+            # the first transition.
+            counts = postgres.import_redis_baseline(redis_client())
+            log.info("PTB persistence: Redis baseline imported into "
+                     "PostgreSQL (%s): %s.", context, counts)
+        except Exception as exc:
+            log.warning(
+                "PTB persistence: Redis baseline import deferred (%s, %s); "
+                "PostgreSQL state is served and the import retries at "
+                "the next startup.", context, type(exc).__name__)
+
     if postgres.has_transitioned():
         # Backfill the marker for state saved before it existed, then
         # keep PostgreSQL: a successful Redis ping must not resurrect
-        # stale Redis state over newer PostgreSQL updates.
+        # stale Redis state over newer PostgreSQL updates. If this is
+        # the first startup where Redis answers again and the
+        # pre-outage baseline was never imported, import it now --
+        # merged under the PostgreSQL writes, never over them.
         postgres.record_transition()
+        try_baseline_import("redis returned after transition")
         log.info("PTB persistence backend: postgresql (sticky after "
                  "transition; Redis is not reselected on ping).")
         return postgres, "postgresql"
-    url = os.environ.get("REDIS_URL") if redis_url is None else redis_url
     if url:
         try:
-            import redis
-            client = redis.from_url(
-                url, decode_responses=False,
-                socket_connect_timeout=REDIS_PING_TIMEOUT_SECONDS,
-                socket_timeout=REDIS_PING_TIMEOUT_SECONDS,
-            )
+            client = redis_client()
             client.ping()
             log.info("PTB persistence backend: redis (answered ping, "
                      "no PostgreSQL transition recorded).")
@@ -394,7 +521,12 @@ def build_startup_persistence(redis_url: Optional[str] = None,
             log.warning(
                 "PTB persistence: Redis did not answer (%s); "
                 "using PostgreSQL persistence instead.", type(exc).__name__)
-    else:
-        log.info("PTB persistence: no REDIS_URL; using PostgreSQL persistence.")
+            # First transition: import the Redis baseline right now
+            # if it is readable despite the failed ping; otherwise it
+            # stays pending until Redis answers at a later startup.
+            postgres.record_transition()
+            try_baseline_import("first transition")
+            return postgres, "postgresql"
+    log.info("PTB persistence: no REDIS_URL; using PostgreSQL persistence.")
     postgres.record_transition()
     return postgres, "postgresql"

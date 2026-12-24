@@ -23,7 +23,16 @@ PostgreSQL archive the old release cannot read):
   SELECT and held until the DROP commits -- so no Core commit can
   land between snapshot and drop and vanish; a writer blocked by
   the fence fails loudly on the dropped table instead of committing
-  into the gap. Then export every entry to Redis in the exact
+  into the gap. If the marker says the pre-transition Redis baseline
+  was never imported into PostgreSQL (``redis_baseline`` pending, a
+  legacy marker, or marker-only state), the snapshot is first MERGED
+  with the state still in Redis -- PostgreSQL entries win per entry,
+  outage deletions (tombstone rows) stay deleted -- so the export
+  can never wipe the original user/chat/bot/callback keys with an
+  empty or partial snapshot. Once the baseline was imported,
+  PostgreSQL is the whole state and no merge happens, so entries
+  deleted there cannot resurrect from stale Redis. Then export every
+  entry to Redis in the exact
   layout the previous release reads
   (``ptb:v2:bot_data``/``callback_data`` plain keys,
   ``ptb:v2:chat_data``/``user_data``/``conversations`` hashes, same
@@ -46,6 +55,7 @@ PostgreSQL archive the old release cannot read):
   table(s), leave no archive behind, and do not touch Redis (with
   no transition recorded, Redis was the store all along).
 """
+import json
 import os
 
 import sqlalchemy as sa
@@ -67,6 +77,26 @@ _HASH_KEYS = {
     'conversations': 'ptb:v2:conversations',
 }
 _MARKER_NAMESPACE = '__backend__'
+_TOMBSTONE_NAMESPACE = '__tombstone__'
+
+
+def _baseline_pending(entries):
+    """True unless the marker records the Redis baseline as imported.
+
+    The marker payload is the app codec's dict encoding
+    ({"__type__": "dict", "items": [[key, value], ...]}); parsed
+    here without importing app code into the migration. A missing,
+    legacy (no redis_baseline), or unreadable marker all mean the
+    pre-transition Redis state may exist only in Redis, so the
+    downgrade must merge it instead of exporting over it."""
+    payload = entries.get((_MARKER_NAMESPACE, 'selection'))
+    if payload is None:
+        return True
+    try:
+        items = dict(json.loads(payload).get('items') or [])
+    except Exception:
+        return True
+    return items.get('redis_baseline') != 'imported'
 
 
 def _columns():
@@ -120,13 +150,17 @@ def _writer_fence_statements(dialect_name, tables):
             for table in ordered]
 
 
-def _export_to_redis(entries):
+def _export_to_redis(entries, merge_baseline=False, tombstones=frozenset()):
     """Write entries where the previous release reads them, verified.
 
-    entries: {(namespace, entry_key): payload_text}, marker excluded
-    by the caller. Raises (refusing the downgrade) when Redis is
-    unavailable, an entry's namespace has no old-release layout, or
-    the read-back does not match exactly.
+    entries: {(namespace, entry_key): payload_text}, marker and
+    tombstones excluded by the caller. With merge_baseline, state
+    still only in Redis (never imported into PostgreSQL) is merged
+    under the PostgreSQL entries -- PostgreSQL wins per entry,
+    tombstoned deletions stay deleted -- so a marker-only or partial
+    snapshot never wipes the original keys. Raises (refusing the
+    downgrade) when Redis is unavailable, an entry's namespace has
+    no old-release layout, or the read-back does not match exactly.
     """
     plain = {}
     hashes = {key: {} for key in _HASH_KEYS.values()}
@@ -153,6 +187,20 @@ def _export_to_redis(entries):
                                 socket_connect_timeout=2.0,
                                 socket_timeout=2.0)
         client.ping()
+        if merge_baseline:
+            for namespace, key in _PLAIN_KEYS.items():
+                existing = client.get(key)
+                if (existing is not None and key not in plain
+                        and f'{namespace}:' not in tombstones):
+                    plain[key] = existing
+            for namespace, key in _HASH_KEYS.items():
+                for field, data in client.hgetall(key).items():
+                    name = (field.decode('utf-8')
+                            if isinstance(field, bytes) else str(field))
+                    field = name.encode('utf-8')
+                    if (field not in hashes[key]
+                            and f'{namespace}:{name}' not in tombstones):
+                        hashes[key][field] = data
         # ONE atomic MULTI/EXEC: stale-key deletes (an entry deleted
         # in PostgreSQL must not resurrect from the pre-transition
         # Redis copy) and every exported key land together, so a
@@ -211,10 +259,16 @@ def downgrade():
                 f'SELECT namespace, entry_key, payload FROM {table}')):
             entries[(namespace, entry_key)] = payload
     if entries:
-        # Export (marker excluded: it is this release's selection
-        # record, not PTB state) and verify BEFORE dropping; a
-        # refusal here leaves every table untouched.
-        _export_to_redis({key: payload for key, payload in entries.items()
-                          if key[0] != _MARKER_NAMESPACE})
+        # Export (marker/tombstones excluded: this release's records,
+        # not PTB state) and verify BEFORE dropping; a refusal here
+        # leaves every table untouched. While the Redis baseline was
+        # never imported, merge the state still in Redis under the
+        # PostgreSQL snapshot instead of wiping it.
+        _export_to_redis(
+            {key: payload for key, payload in entries.items()
+             if key[0] not in (_MARKER_NAMESPACE, _TOMBSTONE_NAMESPACE)},
+            merge_baseline=_baseline_pending(entries),
+            tombstones={key for (namespace, key) in entries
+                        if namespace == _TOMBSTONE_NAMESPACE})
     for table in tables:
         op.drop_table(table)

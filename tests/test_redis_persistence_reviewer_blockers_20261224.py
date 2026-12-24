@@ -247,9 +247,14 @@ async def test_downgrade_exports_state_old_release_actually_reads(
             "INSERT INTO telegram_persistence_entries"
             " (namespace, entry_key, payload) VALUES"
             " ('user_data', '42', :user), ('bot_data', '', :bot),"
-            " ('__backend__', 'selection', 'marker')"),
+            " ('__backend__', 'selection', :marker)"),
             {"user": dump_persistence({"state": "new"}).decode(),
-             "bot": dump_persistence({"mode": "live"}).decode()})
+             "bot": dump_persistence({"mode": "live"}).decode(),
+             # Baseline already imported: PostgreSQL is the whole
+             # state, so stale Redis entries must not resurrect.
+             "marker": dump_persistence(
+                 {"backend": "postgresql", "sticky": True,
+                  "redis_baseline": "imported"}).decode()})
 
     fake = _OldReleaseRedis(stale=True)
     _install_redis(monkeypatch, fake)
@@ -747,3 +752,299 @@ def test_ready_names_live_persistence_backend():
         assert detail["checks"]["ptb_persistence_backend"] is None
     finally:
         main_module.app.state.ptb_persistence_backend = previous
+
+
+# --- Round 2 blocker 1: ACK proof/suppression bound to current intent ---
+
+def _manual_client():
+    from capitalguard.infrastructure.market.ws_client import BinanceWSClient
+    client = BinanceWSClient()
+    socket = _Socket(ack=False)  # replies delivered by hand, late
+    socket.client = client
+    client.ws = socket
+    client._connected = True
+    return client, socket
+
+
+def _ack(client, request_id):
+    client._handle_agg_subscription_result(
+        {"result": None, "id": request_id})
+
+
+@pytest.mark.asyncio
+async def test_remove_readd_late_ack_on_one_connection():
+    # SUBSCRIBE pending, remove, quickly re-add: the new intent must
+    # actually be SENT (the superseded SUBSCRIBE/UNSUBSCRIBE must not
+    # suppress it), and late replies to the old commands must not
+    # clear the new pending intent or claim acceptance.
+    client, socket = _manual_client()
+    assert await client.update_subscriptions(["BTCUSDT"]) is False
+    assert await client.update_subscriptions([]) is False
+    assert await client.update_subscriptions(["BTCUSDT"]) is False
+    assert [m["method"] for m in socket.sent] == [
+        "SUBSCRIBE", "UNSUBSCRIBE", "SUBSCRIBE"]
+    ids = [m["id"] for m in socket.sent]
+    assert len(set(ids)) == 3
+    assert client._pending_subscribe == {"btcusdt"}
+    assert client._pending_unsubscribe == set()
+    # Late replies to the superseded commands, in socket order.
+    _ack(client, ids[0])
+    assert client._pending_subscribe == {"btcusdt"}
+    assert client._verified_subscribe == set()
+    assert await client.update_subscriptions(["BTCUSDT"]) is False
+    _ack(client, ids[1])
+    assert client._pending_subscribe == {"btcusdt"}
+    assert await client.update_subscriptions(["BTCUSDT"]) is False
+    assert len(socket.sent) == 3  # current request still suppresses dup
+    # Only the current command's reply proves acceptance.
+    _ack(client, ids[2])
+    assert client._pending_subscribe == set()
+    assert client._verified_subscribe == {"btcusdt"}
+    assert await client.update_subscriptions(["BTCUSDT"]) is True
+
+
+@pytest.mark.asyncio
+async def test_old_ack_never_clears_new_unsubscribe_pending():
+    # Final intent is removal; replies to every earlier command must
+    # leave the current UNSUBSCRIBE pending (never True) until its
+    # own reply arrives.
+    client, socket = _manual_client()
+    assert await client.update_subscriptions(["BTCUSDT"]) is False
+    _ack(client, socket.sent[0]["id"])
+    assert await client.update_subscriptions(["BTCUSDT"]) is True
+    assert await client.update_subscriptions([]) is False   # UNSUB #2
+    assert await client.update_subscriptions(["BTCUSDT"]) is False  # SUB #3
+    assert await client.update_subscriptions([]) is False   # UNSUB #4
+    assert [m["method"] for m in socket.sent] == [
+        "SUBSCRIBE", "UNSUBSCRIBE", "SUBSCRIBE", "UNSUBSCRIBE"]
+    assert client._pending_unsubscribe == {"btcusdt"}
+    for message in socket.sent[1:3]:  # late replies to #2 and #3
+        _ack(client, message["id"])
+        assert client._pending_unsubscribe == {"btcusdt"}
+        assert await client.update_subscriptions([]) is False
+    _ack(client, socket.sent[3]["id"])
+    assert client._pending_unsubscribe == set()
+    assert client._verified_subscribe == set()
+    assert await client.update_subscriptions([]) is True
+
+
+@pytest.mark.asyncio
+async def test_batch_ack_applies_per_symbol_intent():
+    # One SUBSCRIBE covers two symbols; removing one before the reply
+    # retires only that symbol from the request: the reply still
+    # proves the kept symbol and proves nothing for the removed one.
+    client, socket = _manual_client()
+    assert await client.update_subscriptions(
+        ["BTCUSDT", "ETHUSDT"]) is False
+    assert await client.update_subscriptions(["ETHUSDT"]) is False
+    assert [m["method"] for m in socket.sent] == [
+        "SUBSCRIBE", "UNSUBSCRIBE"]
+    _ack(client, socket.sent[0]["id"])
+    assert client._pending_subscribe == set()
+    assert client._verified_subscribe == {"ethusdt"}
+    assert client._pending_unsubscribe == {"btcusdt"}
+    assert await client.update_subscriptions(["ETHUSDT"]) is False
+    _ack(client, socket.sent[1]["id"])
+    assert await client.update_subscriptions(["ETHUSDT"]) is True
+
+
+@pytest.mark.asyncio
+async def test_tick_proof_then_venue_rejection_repends():
+    # A tick clears pending for the current generation, but the
+    # venue then rejects that generation's SUBSCRIBE: the symbol
+    # re-pends instead of staying claimed-subscribed.
+    client, socket = _manual_client()
+    assert await client.update_subscriptions(["BTCUSDT"]) is False
+    client._mark_symbol_accepted("btcusdt")
+    assert client._pending_subscribe == set()
+    client._handle_agg_subscription_result(
+        {"error": {"code": -1100}, "code": -1100,
+         "id": socket.sent[0]["id"]})
+    assert client._pending_subscribe == {"btcusdt"}
+    assert client._verified_subscribe == set()
+    assert await client.update_subscriptions(["BTCUSDT"]) is False
+    assert len(socket.sent) == 2  # resent after rejection
+    _ack(client, socket.sent[1]["id"])
+    assert await client.update_subscriptions(["BTCUSDT"]) is True
+
+
+# --- Round 2 blocker 2: first-transition Redis baseline preserved ---
+
+async def _seed_baseline(fake):
+    from capitalguard.infrastructure.telegram_persistence import (
+        RedisPersistence)
+    old = RedisPersistence(fake)
+    await old.update_user_data(42, {"state": "redis-user-42"})
+    await old.update_user_data(7, {"state": "redis-user-7"})
+    await old.update_chat_data(-100, {"pinned": "redis-chat"})
+    await old.update_bot_data({"mode": "redis-bot"})
+    await old.update_callback_data({(1, 2): "redis-callback"})
+    await old.update_conversation("creation", (7, 42), 3)
+    return old
+
+
+def _redis_down(monkeypatch):
+    import redis
+
+    def dead(*a, **k):
+        raise ConnectionError("redis down")
+
+    monkeypatch.setattr(redis, "from_url", dead)
+
+
+@pytest.mark.asyncio
+async def test_first_outage_recovery_imports_four_namespaces(
+        pg, monkeypatch):
+    factory, engine = pg
+    fake = _OldReleaseRedis()
+    await _seed_baseline(fake)
+
+    # First outage: Redis unreachable, PostgreSQL takes over with a
+    # pending baseline. During the outage one user is overwritten,
+    # one deleted, a new chat appears; bot/callback untouched.
+    _redis_down(monkeypatch)
+    first, backend = build_startup_persistence(
+        redis_url="redis://down/0", session_factory=factory, engine=engine)
+    assert backend == "postgresql"
+    assert first.baseline_pending() is True
+    await first.update_user_data(42, {"state": "postgres-user-42"})
+    await first.drop_user_data(7)
+    await first.update_chat_data(-200, {"pinned": "postgres-chat"})
+
+    # Redis returns: sticky PostgreSQL, and the pre-outage baseline
+    # is imported under the outage writes -- all four namespaces.
+    _install_redis(monkeypatch, fake)
+    second, backend = build_startup_persistence(
+        redis_url="redis://back/0", session_factory=factory, engine=engine)
+    assert backend == "postgresql"
+    assert second.baseline_pending() is False
+    assert await second.get_user_data() == {
+        42: {"state": "postgres-user-42"}}  # PG wins; deleted 7 stays gone
+    assert await second.get_chat_data() == {
+        -100: {"pinned": "redis-chat"},
+        -200: {"pinned": "postgres-chat"}}
+    assert await second.get_bot_data() == {"mode": "redis-bot"}
+    assert await second.get_callback_data() == {(1, 2): "redis-callback"}
+
+    # Imported once only: later deletions never resurrect from the
+    # stale Redis copy at a following startup.
+    await second.drop_user_data(42)
+    third, _ = build_startup_persistence(
+        redis_url="redis://back/0", session_factory=factory, engine=engine)
+    assert await third.get_user_data() == {}
+
+
+@pytest.mark.asyncio
+async def test_marker_only_downgrade_preserves_redis_state(
+        tmp_path, monkeypatch):
+    # Marker-only PostgreSQL (transition recorded, nothing written,
+    # baseline never imported): downgrading must not export an empty
+    # snapshot over the original Redis keys.
+    from capitalguard.infrastructure.telegram_persistence import (
+        RedisPersistence, dump_persistence)
+    engine = create_engine(f"sqlite:///{tmp_path}/mig-marker.db")
+    mig = _migration_module()
+    _run_migration(engine, mig.upgrade)
+    with engine.begin() as conn:
+        conn.execute(sa.text(
+            "INSERT INTO telegram_persistence_entries"
+            " (namespace, entry_key, payload) VALUES"
+            " ('__backend__', 'selection', :marker)"),
+            {"marker": dump_persistence(
+                {"backend": "postgresql", "sticky": True,
+                 "redis_baseline": "pending"}).decode()})
+    fake = _OldReleaseRedis()
+    await _seed_baseline(fake)
+    _install_redis(monkeypatch, fake)
+    _run_migration(engine, mig.downgrade)
+
+    assert not sa.inspect(engine).has_table("telegram_persistence_entries")
+    old = RedisPersistence(fake)
+    assert await old.get_user_data() == {
+        42: {"state": "redis-user-42"}, 7: {"state": "redis-user-7"}}
+    assert await old.get_chat_data() == {-100: {"pinned": "redis-chat"}}
+    assert await old.get_bot_data() == {"mode": "redis-bot"}
+    assert await old.get_callback_data() == {(1, 2): "redis-callback"}
+
+
+@pytest.mark.asyncio
+async def test_pending_downgrade_merges_partial_postgres_state(
+        tmp_path, monkeypatch):
+    # Partial PostgreSQL snapshot + pending baseline: the downgrade
+    # export merges the Redis-only remainder under the PostgreSQL
+    # writes, and an outage deletion (tombstone) stays deleted.
+    from capitalguard.infrastructure.telegram_persistence import (
+        RedisPersistence, dump_persistence)
+    engine = create_engine(f"sqlite:///{tmp_path}/mig-merge.db")
+    mig = _migration_module()
+    _run_migration(engine, mig.upgrade)
+    with engine.begin() as conn:
+        conn.execute(sa.text(
+            "INSERT INTO telegram_persistence_entries"
+            " (namespace, entry_key, payload) VALUES"
+            " ('__backend__', 'selection', :marker),"
+            " ('user_data', '42', :user),"
+            " ('__tombstone__', 'user_data:7', 'true')"),
+            {"marker": dump_persistence(
+                {"backend": "postgresql", "sticky": True,
+                 "redis_baseline": "pending"}).decode(),
+             "user": dump_persistence(
+                 {"state": "postgres-user-42"}).decode()})
+    fake = _OldReleaseRedis()
+    await _seed_baseline(fake)
+    _install_redis(monkeypatch, fake)
+    _run_migration(engine, mig.downgrade)
+
+    old = RedisPersistence(fake)
+    assert await old.get_user_data() == {42: {"state": "postgres-user-42"}}
+    assert await old.get_chat_data() == {-100: {"pinned": "redis-chat"}}
+    assert await old.get_bot_data() == {"mode": "redis-bot"}
+    assert await old.get_callback_data() == {(1, 2): "redis-callback"}
+
+
+@pytest.mark.asyncio
+async def test_first_transition_imports_when_readable_despite_ping(
+        pg, monkeypatch):
+    # Ping fails but reads work: the baseline imports at the first
+    # transition itself instead of waiting for a later startup.
+    factory, engine = pg
+    fake = _OldReleaseRedis()
+    await _seed_baseline(fake)
+
+    def ping_dead():
+        raise ConnectionError("ping blocked")
+
+    fake.ping = ping_dead
+    _install_redis(monkeypatch, fake)
+    persistence, backend = build_startup_persistence(
+        redis_url="redis://ping-blocked/0",
+        session_factory=factory, engine=engine)
+    assert backend == "postgresql"
+    assert persistence.baseline_pending() is False
+    assert await persistence.get_bot_data() == {"mode": "redis-bot"}
+    assert (await persistence.get_user_data())[42] == {
+        "state": "redis-user-42"}
+
+
+@pytest.mark.asyncio
+async def test_baseline_import_skips_unreadable_payloads(pg, monkeypatch):
+    # A payload the codec cannot decode is skipped and counted, not
+    # imported to poison getters; readable namespaces still import
+    # and the baseline completes.
+    factory, engine = pg
+    fake = _OldReleaseRedis()
+    await _seed_baseline(fake)
+    fake.hashes["ptb:v2:user_data"][b"99"] = b"not-codec-json"
+
+    _redis_down(monkeypatch)
+    first, _ = build_startup_persistence(
+        redis_url="redis://down/0", session_factory=factory, engine=engine)
+    assert first.baseline_pending() is True
+    _install_redis(monkeypatch, fake)
+    second, backend = build_startup_persistence(
+        redis_url="redis://back/0", session_factory=factory, engine=engine)
+    assert backend == "postgresql"
+    assert second.baseline_pending() is False
+    users = await second.get_user_data()
+    assert 99 not in users and users[42] == {"state": "redis-user-42"}
+    assert await second.get_bot_data() == {"mode": "redis-bot"}
