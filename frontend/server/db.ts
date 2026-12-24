@@ -7,7 +7,7 @@ import { ENV } from "./_core/env";
 let pool: Pool | null = null;
 let db: ReturnType<typeof drizzle> | null = null;
 
-/** Web-owned PostgreSQL only. Never point DATABASE_URL to the Core PostgreSQL service. */
+/** Web-owned tables only, in the Web database. Never point DATABASE_URL at the Core database itself; the merged internal database capitalguard_web inside the postgres-ssl service is a separate database with its own user (owner decision 2026-12-24). */
 export async function getDb() {
   if (!db && process.env.DATABASE_URL) {
     try {
