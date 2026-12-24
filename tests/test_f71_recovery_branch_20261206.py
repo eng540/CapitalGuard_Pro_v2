@@ -104,3 +104,16 @@ def test_recovery_card_shows_literal_share_not_rounded():
     card = " ".join(b.text for row in kb.inline_keyboard for b in row)
     assert "1101.12345678@99.95%" in card and "12012.12345678@0.05%" in card
     assert "100.0%" not in card and "130@" not in card and "..." not in card
+
+
+def test_recovery_card_bounded_with_many_targets():
+    from capitalguard.interfaces.telegram.keyboards import build_editable_review_card
+    targets = [{"price": 100 + i, "close_percent": None} for i in range(295)]
+    targets.append({"price": 999, "close_percent": 100})
+    kb = build_editable_review_card({"asset": "BTCUSDT", "side": "LONG", "entry": 100,
+        "stop_loss": 95, "targets": targets})
+    buttons = [b for row in kb.inline_keyboard for b in row]
+    assert len(buttons) <= 20
+    texts = [b.text for b in buttons]
+    assert any("بقية الأهداف (288)" in t for t in texts)
+    assert any("تفعيل" in t for t in texts) and any("Watch" in t for t in texts)

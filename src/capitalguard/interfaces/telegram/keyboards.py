@@ -698,10 +698,14 @@ def build_editable_review_card(parsed_data: Dict[str, Any], channel_name: str = 
             InlineKeyboardButton(f"📝 {_truncate_text(f'SL: {stop_loss}')}",
                                  callback_data=CallbackBuilder.create(ns, CallbackAction.EDIT_FIELD, "stop_loss")),
         ],
-        # One whole price@share pair per button: never truncate mid-pair.
+        # Bounded layout: whole pairs, first page inline, one shared
+        # edit continuation for the rest; controls below always reserved.
         *[[InlineKeyboardButton(f"📝 TP{i + 1}: {item}",
                                  callback_data=CallbackBuilder.create(ns, CallbackAction.EDIT_FIELD, "targets"))]
-          for i, item in enumerate(target_items or ["N/A"])],
+          for i, item in enumerate((target_items or ["N/A"])[:8])],
+        *([[InlineKeyboardButton(f"📝 بقية الأهداف ({len(target_items) - 8}) — تحرير الكل",
+                                 callback_data=CallbackBuilder.create(ns, CallbackAction.EDIT_FIELD, "targets"))]]
+          if len(target_items) > 8 else []),
         [
             InlineKeyboardButton(f"⚖️ {_truncate_text(f'الرافعة: {leverage_str}')}",
                                  callback_data=CallbackBuilder.create(ns, CallbackAction.EDIT_FIELD, "leverage"))
