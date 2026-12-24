@@ -221,6 +221,243 @@ class RedisPersistence(BasePersistence):
     async def flush(self) -> None:
         pass
 
+    async def clear_conversations(self) -> None:
+        self.redis_client.delete(self.conversations_key)
+
+
+class MemoryPersistence(BasePersistence):
+    """In-process PTB persistence with the same semantics as RedisPersistence.
+
+    Degraded mode only (2026-12-24: external Redis stopped and Core
+    refused to start). Same codec round-trip (types preserved, stored
+    state isolated from caller mutation), same privacy empty-data rule,
+    same preview form_actor exclusion. State is lost on process restart;
+    that loss is announced via /ready redis=degraded, never silent.
+    Conversations were already cleared at every startup even with Redis.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self._user_data: Dict[int, Dict[str, Any]] = {}
+        self._chat_data: Dict[int, Dict[str, Any]] = {}
+        self._bot_data: Dict[str, Any] = {}
+        self._callback_data: Optional[Any] = None
+        self._conversations: Dict[str, Dict] = {}
+
+    @staticmethod
+    def _copy(value):
+        return _load_persistence(_dump_persistence(value))
+
+    async def get_bot_data(self) -> Dict[str, Any]:
+        return self._copy(self._bot_data)
+
+    async def update_bot_data(self, data: Dict[str, Any]) -> None:
+        self._bot_data = self._copy(data)
+
+    async def get_chat_data(self) -> Dict[int, Dict[str, Any]]:
+        return self._copy(self._chat_data)
+
+    async def update_chat_data(self, chat_id: int, data: Dict[str, Any]) -> None:
+        if settings.TELEGRAM_PRIVACY_NOTICE_ENABLED and not data:
+            self._chat_data.pop(chat_id, None)
+            return
+        self._chat_data[chat_id] = self._copy(data)
+
+    async def get_user_data(self) -> Dict[int, Dict[str, Any]]:
+        return self._copy(self._user_data)
+
+    async def update_user_data(self, user_id: int, data: Dict[str, Any]) -> None:
+        from capitalguard.interfaces.telegram.text_signal_handler import PREVIEW_KEY
+        snapshot = dict(data)
+        if (snapshot.get(PREVIEW_KEY) or {}).get("form_actor"):
+            snapshot.pop(PREVIEW_KEY)
+        if settings.TELEGRAM_PRIVACY_NOTICE_ENABLED and not data:
+            self._user_data.pop(user_id, None)
+            return
+        self._user_data[user_id] = self._copy(snapshot)
+
+    async def get_conversations(self, name: str) -> Dict:
+        return self._copy(self._conversations.get(name, {}))
+
+    async def update_conversation(self, name: str, key: Tuple[int, ...], new_state: Optional[object]) -> None:
+        conversations = self._conversations.setdefault(name, {})
+        if new_state is None:
+            conversations.pop(key, None)
+        else:
+            conversations[key] = self._copy(new_state)
+
+    async def drop_chat_data(self, chat_id: int) -> None:
+        self._chat_data.pop(chat_id, None)
+
+    async def drop_user_data(self, user_id: int) -> None:
+        self._user_data.pop(user_id, None)
+
+    async def get_callback_data(self) -> Optional[Any]:
+        return self._copy(self._callback_data) if self._callback_data is not None else None
+
+    async def update_callback_data(self, data: Any) -> None:
+        self._callback_data = self._copy(data) if data else None
+
+    async def refresh_bot_data(self, bot_data: Dict) -> None:
+        bot_data.update(await self.get_bot_data())
+
+    async def refresh_chat_data(self, chat_id: int, chat_data: Dict) -> None:
+        if chat_id in self._chat_data:
+            chat_data.update(self._copy(self._chat_data[chat_id]))
+
+    async def refresh_user_data(self, user_id: int, user_data: Dict) -> None:
+        if user_id in self._user_data:
+            from capitalguard.interfaces.telegram.text_signal_handler import PREVIEW_KEY
+            loaded = self._copy(self._user_data[user_id])
+            if (user_data.get(PREVIEW_KEY) or {}).get("form_actor") or (loaded.get(PREVIEW_KEY) or {}).get("form_actor"):
+                loaded.pop(PREVIEW_KEY, None)
+            user_data.update(loaded)
+
+    async def flush(self) -> None:
+        pass
+
+    async def clear_conversations(self) -> None:
+        self._conversations.clear()
+
+
+def _redis_client(redis_url: str):
+    return redis.from_url(
+        redis_url, decode_responses=False,
+        socket_connect_timeout=2, socket_timeout=5,
+    )
+
+
+class ResilientPersistence(BasePersistence):
+    """Redis PTB persistence with an announced in-memory degraded mode.
+
+    Healthy Redis: byte-identical RedisPersistence behaviour. Redis
+    missing/unreachable at startup, or dying mid-run: Core keeps serving
+    on MemoryPersistence, status is "degraded" (named on /ready, which
+    goes red; /health stays up so Railway does not restart-loop), and a
+    periodic probe reconnects automatically without a restart. On
+    reconnect, in-memory entries merge into Redis (memory wins per key,
+    other Redis keys preserved) before the backend swaps back. Data
+    that lived only in the unreachable Redis is not claimed recovered:
+    user/chat/bot/callback state starts empty in degraded mode.
+    """
+
+    RECONNECT_INTERVAL_SECONDS = 30.0
+
+    def __init__(self, redis_url: Optional[str], backend):
+        super().__init__()
+        self._redis_url = redis_url
+        self._backend = backend
+        self.status = "ok" if isinstance(backend, RedisPersistence) else "degraded"
+
+    @property
+    def backend_name(self) -> str:
+        return "redis" if isinstance(self._backend, RedisPersistence) else "memory"
+
+    def _degrade(self, exc: Exception) -> None:
+        log.critical(
+            "REDIS DEGRADED: persistence backend failed (%s); serving on "
+            "in-memory persistence. PTB state will not survive a restart "
+            "until Redis returns.", type(exc).__name__,
+        )
+        self._backend = MemoryPersistence()
+        self.status = "degraded"
+
+    async def _call(self, method: str, *args):
+        try:
+            return await getattr(self._backend, method)(*args)
+        except Exception as exc:
+            if not isinstance(self._backend, RedisPersistence):
+                raise
+            if not isinstance(exc, (redis.RedisError, OSError)):
+                raise
+            self._degrade(exc)
+            return await getattr(self._backend, method)(*args)
+
+    async def get_bot_data(self): return await self._call("get_bot_data")
+    async def update_bot_data(self, data): return await self._call("update_bot_data", data)
+    async def get_chat_data(self): return await self._call("get_chat_data")
+    async def update_chat_data(self, chat_id, data): return await self._call("update_chat_data", chat_id, data)
+    async def get_user_data(self): return await self._call("get_user_data")
+    async def update_user_data(self, user_id, data): return await self._call("update_user_data", user_id, data)
+    async def get_conversations(self, name): return await self._call("get_conversations", name)
+    async def update_conversation(self, name, key, new_state): return await self._call("update_conversation", name, key, new_state)
+    async def drop_chat_data(self, chat_id): return await self._call("drop_chat_data", chat_id)
+    async def drop_user_data(self, user_id): return await self._call("drop_user_data", user_id)
+    async def get_callback_data(self): return await self._call("get_callback_data")
+    async def update_callback_data(self, data): return await self._call("update_callback_data", data)
+    async def refresh_bot_data(self, bot_data): return await self._call("refresh_bot_data", bot_data)
+    async def refresh_chat_data(self, chat_id, chat_data): return await self._call("refresh_chat_data", chat_id, chat_data)
+    async def refresh_user_data(self, user_id, user_data): return await self._call("refresh_user_data", user_id, user_data)
+    async def flush(self): return await self._call("flush")
+    async def clear_conversations(self): return await self._call("clear_conversations")
+
+    def _try_reconnect(self) -> bool:
+        """One bounded reconnect attempt; merges memory into Redis on success.
+
+        Runs on the event loop so no PTB update can interleave with the
+        merge/swap; bounded by the client timeouts and small state.
+        """
+        if self.status == "ok" or not self._redis_url:
+            return self.status == "ok"
+        try:
+            client = _redis_client(self._redis_url)
+            client.ping()
+            redis_backend = RedisPersistence(redis_client=client)
+            memory = self._backend
+            for user_id, data in memory._user_data.items():
+                client.hset(redis_backend.user_data_key, str(user_id), _dump_persistence(data))
+            for chat_id, data in memory._chat_data.items():
+                client.hset(redis_backend.chat_data_key, str(chat_id), _dump_persistence(data))
+            if memory._bot_data:
+                client.set(redis_backend.bot_data_key, _dump_persistence(memory._bot_data))
+            if memory._callback_data:
+                client.set(redis_backend.callback_data_key, _dump_persistence(memory._callback_data))
+            for name, conversations in memory._conversations.items():
+                if not conversations:
+                    continue
+                existing = client.hget(redis_backend.conversations_key, name)
+                merged = _load_persistence(existing) if existing else {}
+                merged.update(conversations)
+                client.hset(redis_backend.conversations_key, name, _dump_persistence(merged))
+        except Exception as exc:
+            log.warning("REDIS DEGRADED: reconnect attempt failed (%s); still in-memory.", type(exc).__name__)
+            return False
+        self._backend = redis_backend
+        self.status = "ok"
+        log.info("Redis recovered: PTB persistence back on Redis, in-memory state merged.")
+        return True
+
+    async def reconnect_loop(self) -> None:
+        while True:
+            await asyncio.sleep(self.RECONNECT_INTERVAL_SECONDS)
+            if self.status != "ok":
+                self._try_reconnect()
+
+
+def build_startup_persistence() -> ResilientPersistence:
+    """Redis when it answers a bounded ping; announced degraded memory otherwise."""
+    redis_url = os.environ.get("REDIS_URL")
+    if not redis_url:
+        log.critical(
+            "REDIS DEGRADED: REDIS_URL is not set; serving on in-memory "
+            "persistence. PTB state will not survive a restart."
+        )
+        return ResilientPersistence(None, MemoryPersistence())
+    try:
+        client = _redis_client(redis_url)
+        client.ping()
+    except Exception as exc:
+        log.critical(
+            "REDIS DEGRADED: Redis did not answer at startup (%s); serving "
+            "on in-memory persistence. PTB state will not survive a restart "
+            "until Redis returns; reconnect is retried automatically.",
+            type(exc).__name__,
+        )
+        return ResilientPersistence(redis_url, MemoryPersistence())
+    log.info("✅ Connected to Redis for persistence.")
+    return ResilientPersistence(redis_url, RedisPersistence(redis_client=client))
+
+
 # --- FastAPI Application ---
 
 app = FastAPI(title="CapitalGuard Pro API", version="27.2-webapp") # ✅ Version Bump
@@ -230,6 +467,7 @@ app.state.background_tasks: set[asyncio.Task] = set()
 app.state.degraded_tasks: set[str] = set()
 app.state.ready = False
 app.state.runtime_status = "starting"
+app.state.redis_persistence = None
 
 
 def _on_background_task_done(task: asyncio.Task) -> None:
@@ -368,17 +606,14 @@ async def on_startup():
         r5_controls["trade_live_enabled"],
     )
 
-    redis_url = os.environ.get("REDIS_URL")
-    if not redis_url:
-        raise RuntimeError("REDIS_URL is required; refusing to start without Redis.")
-
-    try:
-        redis_client = redis.from_url(redis_url, decode_responses=False)
-        redis_client.ping()
-        persistence = RedisPersistence(redis_client=redis_client)
-        log.info("✅ Connected to Redis for persistence.")
-    except Exception as e:
-        raise RuntimeError("Could not connect to Redis; refusing to start.") from e
+    # Redis is the PTB persistence backend while it answers; when it
+    # does not, Core serves in announced degraded mode (in-memory
+    # persistence, /ready red naming redis=degraded, automatic
+    # reconnect) instead of refusing to start (2026-12-24 outage).
+    persistence = build_startup_persistence()
+    app.state.redis_persistence = persistence
+    _register_background_task(asyncio.create_task(
+        persistence.reconnect_loop(), name="redis-reconnect"))
 
     # Version/schema compatibility: refuse to serve an incompatible
     # pair (downgraded schema, or schema newer than this binary after
@@ -395,7 +630,7 @@ async def on_startup():
 
     # CRITICAL FIX: Correctly clear all persisted conversation states.
     log.warning("Clearing all persisted conversation states to ensure a clean start...")
-    redis_client.delete(persistence.conversations_key)
+    await persistence.clear_conversations()
     log.info("All conversation states have been cleared from persistence.")
 
     ptb_app = bootstrap_app(persistence=persistence)
@@ -404,7 +639,7 @@ async def on_startup():
 
     app.state.ptb_app = ptb_app
     await ptb_app.initialize()
-    log.info("Telegram app initialized and Redis data loaded.")
+    log.info("Telegram app initialized and persistence data loaded (backend=%s).", persistence.backend_name)
 
     app.state.services = build_services(ptb_app=ptb_app)
     ptb_app.bot_data["services"] = app.state.services
@@ -903,6 +1138,10 @@ def _readiness_detail() -> tuple[bool, dict]:
         # CG-A09: coarse ai-service health enum + probe age. No URL/host/error.
         "ai_service_status": ai_service_status,
         "ai_service_probe_age_seconds": ai_service_probe_age,
+        # Redis persistence health: "ok" / "degraded" (in-memory, state
+        # lost on restart) / "unknown" (startup has not built it yet).
+        "redis_status": getattr(getattr(app.state, "redis_persistence", None), "status", "unknown"),
+        "persistence_backend": getattr(getattr(app.state, "redis_persistence", None), "backend_name", "unknown"),
     }
     native_spot = services.get('native_spot_evidence_owner') if services else None
     if native_spot is not None:
@@ -915,7 +1154,8 @@ def _readiness_detail() -> tuple[bool, dict]:
     identity = declared_build_identity()
     ready = not (not startup_complete or not telegram_ready or not services or degraded_tasks is None
                  or degraded_tasks or not alert_thread_alive or degraded_symbols
-                 or monitoring_blind or spot_red or ai_service_status == "degraded")
+                 or monitoring_blind or spot_red or ai_service_status == "degraded"
+                 or checks["redis_status"] == "degraded")
     detail = {"status": "ok" if ready else "not_ready", "runtime_status": runtime_status,
               **identity, "checks": checks}
     return ready, detail
@@ -935,6 +1175,7 @@ def readiness_check():
     # reader is never silent; nothing else about it is disclosed.
     summary = {"status": detail["status"],
                "ai_service": detail["checks"]["ai_service_status"],
+               "redis": detail["checks"]["redis_status"],
                "build_commit": detail["build_commit"],
                "build_commit_state": detail["build_commit_state"]}
     if not ready:

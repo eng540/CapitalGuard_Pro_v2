@@ -258,36 +258,21 @@ def _validate_leverage_x(value: Any, market: str) -> Optional[int]:
 # --- Service Class ---
 
 async def _publish_symbol_event(asset: str, market: str, action: str = "ADD", *, required: bool = False) -> None:
+    """Deliver a new-symbol event to PriceStreamer.
+
+    Primary transport is the in-process bus (creation and PriceStreamer
+    share the Core process); Redis Pub/Sub is the cross-process fallback.
+    Required delivery still raises when no listener proves receipt, so a
+    native handoff is never silently unmonitored. Non-required delivery
+    failures are logged by name, never raised into creation.
     """
-    ✅ P1-FIX: يُرسل حدث رمز جديد لـ PriceStreamer عبر Redis Pub/Sub.
-    PriceStreamer يستيقظ فوراً ويُشترك بالرمز دون أي polling.
-    fire-and-forget — لا يُوقف التنفيذ عند الفشل.
-    """
+    from capitalguard.infrastructure.symbol_events import publish_symbol_event
     try:
-        import os
-        url = os.getenv("REDIS_URL")
-        if not url:
-            if required:
-                raise RuntimeError("Native follow-up requires symbol notification transport")
-            return
-        import redis.asyncio as aioredis
-        client = aioredis.from_url(url, decode_responses=True)
-        message = json.dumps({
-            "action": action,
-            "symbol": (asset or "").upper(),
-            "market": market or "Futures",
-        })
-        try:
-            subscribers = await client.publish("cg:symbol_update", message)
-            if required and not subscribers:
-                raise RuntimeError("No listener for native symbol follow-up")
-        finally:
-            await client.aclose()
+        await publish_symbol_event(asset, market, action, required=required)
     except Exception as _exc:
         if required:
             raise
         _log_swallowed(logger, "creation_service:104", _exc, level=logging.WARNING)
-
 
 class CreationService:
     """

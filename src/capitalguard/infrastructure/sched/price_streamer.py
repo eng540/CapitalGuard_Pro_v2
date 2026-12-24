@@ -57,6 +57,7 @@ from capitalguard.infrastructure.db.models import (
     UserTrade,
 )
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
+from capitalguard.infrastructure.symbol_events import register_symbol_listener, unregister_symbol_listener
 
 log = logging.getLogger(__name__)
 
@@ -103,6 +104,10 @@ class PriceStreamer:
         self.replay_snapshot: Dict[str, frozenset] = {}
 
         self._pubsub_task: Optional[asyncio.Task] = None
+        self._inprocess_task: Optional[asyncio.Task] = None
+        self._symbol_queue: asyncio.Queue = asyncio.Queue(maxsize=10000)
+        self._symbol_listener_id: Optional[int] = None
+        self._initial_load_done = asyncio.Event()
         self._sweep_task:  Optional[asyncio.Task] = None
         self._running = False
 
@@ -155,7 +160,9 @@ class PriceStreamer:
         """✅ FIX BUG-W2: إيقاف آمن من أي thread."""
         self._running = False
 
-        for task in (self._pubsub_task, self._sweep_task):
+        unregister_symbol_listener(self._symbol_listener_id)
+        self._symbol_listener_id = None
+        for task in (self._pubsub_task, self._inprocess_task, self._sweep_task):
             if task:
                 try:
                     task.cancel()
@@ -188,15 +195,22 @@ class PriceStreamer:
 
     async def _startup_sequence(self) -> None:
         """
-        1. انتظر قليلاً حتى يكتمل اتصال WS
-        2. جلب الرموز من DB (مرة واحدة)
-        3. ابدأ الاستماع لـ Pub/Sub
-        4. ابدأ Safety Sweep
+        1. سجّل مستمع الأحداث داخل العملية فوراً (الناقل الأساسي)
+        2. انتظر قليلاً حتى يكتمل اتصال WS
+        3. جلب الرموز من DB (مرة واحدة)
+        4. ابدأ الاستماع لـ Redis Pub/Sub (احتياطي عابر للعمليات)
+        5. ابدأ Safety Sweep
         """
+        self._symbol_listener_id = register_symbol_listener(self._symbol_queue)
+        self._inprocess_task = asyncio.ensure_future(self._listen_inprocess_symbol_events())
         await asyncio.sleep(2)  # انتظر WS يتصل
 
-        # Initial Load من DB
-        await self._load_initial_symbols()
+        # Initial Load من DB (أحداث داخل العملية تنتظر اكتماله حتى لا
+        # يطغى تعيين الاشتراكات الأولي على رمز أُضيف أثناء التحميل)
+        try:
+            await self._load_initial_symbols()
+        finally:
+            self._initial_load_done.set()
 
         # Pub/Sub listener
         self._pubsub_task = asyncio.ensure_future(
@@ -298,6 +312,40 @@ class PriceStreamer:
     # Redis Pub/Sub listener — event-driven
     # ─────────────────────────────────────────────────────────────
 
+
+    async def _listen_inprocess_symbol_events(self) -> None:
+        """Primary symbol-event transport: same Core process as creation."""
+        log.info("PriceStreamer: in-process symbol-event listener starting...")
+        await self._initial_load_done.wait()
+        while self._running:
+            try:
+                data = await self._symbol_queue.get()
+            except asyncio.CancelledError:
+                log.info("PriceStreamer: in-process listener cancelled.")
+                break
+            try:
+                await self._handle_symbol_event(data)
+            except Exception as e:
+                log.error("PriceStreamer: in-process symbol event failed (%s).", type(e).__name__)
+
+    async def _handle_symbol_event(self, data: dict) -> None:
+        action = data.get("action")
+        symbol = (data.get("symbol") or "").upper()
+        if not symbol:
+            return
+        if self.spot_client is not None and venue_for_market(data.get("market")) == SPOT:
+            await self._sync_plan_streams()
+            await self._spot_event(action, symbol)
+            return
+        if action == "ADD" and symbol not in self._subscribed_symbols:
+            await self.client.update_subscriptions(
+                list(self._subscribed_symbols | {symbol})
+            )
+            self._subscribed_symbols.add(symbol)
+            log.info("PriceStreamer: subscribed to new symbol: %s", symbol)
+        elif action == "REMOVE":
+            await self._maybe_unsubscribe(symbol)
+
     async def _listen_symbol_events(self) -> None:
         """
         يستمع لـ Redis channel "cg:symbol_update".
@@ -323,7 +371,7 @@ class PriceStreamer:
                     log.warning("PriceStreamer: redis.asyncio not available.")
                     return
 
-                client = aioredis.from_url(url, decode_responses=True)
+                client = aioredis.from_url(url, decode_responses=True, socket_connect_timeout=2)
 
                 async with client.pubsub() as pubsub:
                     await pubsub.subscribe(SYMBOL_UPDATE_CHANNEL)
@@ -344,30 +392,7 @@ class PriceStreamer:
                         except (json.JSONDecodeError, TypeError) as _exc:
                             _log_swallowed(log, "price_streamer:272", _exc, level=logging.DEBUG)
                             continue
-
-                        action = data.get("action")
-                        symbol = (data.get("symbol") or "").upper()
-
-                        if not symbol:
-                            continue
-
-                        if self.spot_client is not None and venue_for_market(data.get("market")) == SPOT:
-                            await self._sync_plan_streams()
-                            await self._spot_event(action, symbol)
-                            continue
-
-                        if action == "ADD" and symbol not in self._subscribed_symbols:
-                            await self.client.update_subscriptions(
-                                list(self._subscribed_symbols | {symbol})
-                            )
-                            self._subscribed_symbols.add(symbol)
-                            log.info(
-                                "PriceStreamer: [Pub/Sub] subscribed to new symbol: %s",
-                                symbol,
-                            )
-
-                        elif action == "REMOVE":
-                            await self._maybe_unsubscribe(symbol)
+                        await self._handle_symbol_event(data)
 
             except asyncio.CancelledError:
                 log.info("PriceStreamer: Pub/Sub listener cancelled.")

@@ -37,7 +37,7 @@ def test_public_ready_is_summary_only(ready_state):
     r = TestClient(app).get("/ready")
     assert r.status_code == 200
     assert r.json() == {
-        "status": "ok", "ai_service": "ok", "build_commit": "a" * 40,
+        "status": "ok", "ai_service": "ok", "redis": "unknown", "build_commit": "a" * 40,
         "build_commit_state": "declared",
     }
     assert "checks" not in r.text and "BTCUSDT" not in r.text
@@ -54,7 +54,7 @@ def test_public_ready_503_is_summary_only(ready_state):
     assert r.status_code == 503
     # detail.build_commit is preserved for the guarded-deploy reader.
     assert r.json() == {"detail": {
-        "status": "not_ready", "ai_service": "ok", "build_commit": "a" * 40,
+        "status": "not_ready", "ai_service": "ok", "redis": "unknown", "build_commit": "a" * 40,
         "build_commit_state": "declared",
     }}
     assert "checks" not in r.text

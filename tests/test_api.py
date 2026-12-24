@@ -69,7 +69,7 @@ def test_readiness_is_fail_closed_with_structured_dependency_state(client: TestC
     assert response.status_code == 503
     # Public /ready is a summary only (stage 4.3/4.4); full detail is internal.
     assert response.json()["detail"] == {
-        "status": "not_ready", "ai_service": "unknown", "build_commit": None,
+        "status": "not_ready", "ai_service": "unknown", "redis": "unknown", "build_commit": None,
         "build_commit_state": "missing",
     }
     assert api_main._readiness_detail()[1] == {
@@ -100,6 +100,8 @@ def test_readiness_is_fail_closed_with_structured_dependency_state(client: TestC
             "plan_meter_lock_timeouts": 0,
             "ai_service_status": "unknown",
             "ai_service_probe_age_seconds": None,
+            "redis_status": "unknown",
+            "persistence_backend": "unknown",
         },
     }
 

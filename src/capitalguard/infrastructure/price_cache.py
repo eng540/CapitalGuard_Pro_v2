@@ -73,6 +73,10 @@ class AdvancedCacheSystem:
         self._redis_clients: Dict[int, Any] = {}   # { id(loop) → client }
         self._redis_url_resolved: Optional[str] = None
         self._url_resolved = False
+        # L2 failure cooldown: a dead Redis must not add a connect timeout
+        # to every tick/read; L1 memory keeps serving while L2 is skipped,
+        # and L2 is retried automatically after the cooldown.
+        self._l2_down_until: float = 0.0
 
         self.stats = CacheStats()
 
@@ -96,6 +100,8 @@ class AdvancedCacheSystem:
         url = self._resolve_url()
         if not url:
             return None
+        if time.monotonic() < self._l2_down_until:
+            return None
 
         # تحديد الـ loop الحالي
         try:
@@ -111,7 +117,7 @@ class AdvancedCacheSystem:
 
         # إنشاء client جديد لهذا الـ loop
         try:
-            client = redis.from_url(url, decode_responses=False)
+            client = redis.from_url(url, decode_responses=False, socket_connect_timeout=1, socket_timeout=1)
             self._redis_clients[loop_id] = client
             log.info("core_cache: Redis client created for loop %s", loop_id)
             return client
@@ -145,7 +151,8 @@ class AdvancedCacheSystem:
                     self.l1_ttl[key] = time.time() + 10
                     return decoded
             except Exception as e:
-                log.warning("Redis get error (%s)", type(e).__name__)
+                self._l2_down_until = time.monotonic() + 60
+                log.warning("Redis get error (%s); L2 skipped for 60s, L1 serving.", type(e).__name__)
 
         self.stats.misses += 1
         return None
@@ -160,7 +167,8 @@ class AdvancedCacheSystem:
             try:
                 await r.setex(key, ttl, json.dumps(value, default=str))
             except Exception as e:
-                log.warning("Redis set error (%s)", type(e).__name__)
+                self._l2_down_until = time.monotonic() + 60
+                log.warning("Redis set error (%s); L2 skipped for 60s, L1 serving.", type(e).__name__)
 
     async def delete(self, key: str) -> None:
         self.l1_cache.pop(key, None)
