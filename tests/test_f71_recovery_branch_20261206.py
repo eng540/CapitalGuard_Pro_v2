@@ -63,7 +63,7 @@ async def test_recovery_reshows_card_and_waits_for_explicit_confirmation(monkeyp
 
     # after: back to the review state, nothing created
     assert result == fh.AWAIT_REVIEW
-    edit.assert_not_awaited()
+    edit.assert_awaited_once()
     kwargs = edit.await_args.kwargs
     assert kwargs["reply_markup"] is not None
     assert "Session recovered" in kwargs["text"]
