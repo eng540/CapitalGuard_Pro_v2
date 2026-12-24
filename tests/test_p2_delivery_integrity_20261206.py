@@ -299,7 +299,8 @@ async def test_activation_that_always_fails_tells_the_user_once(monkeypatch):
     svc, calls = _act_svc(monkeypatch, [None, None, None, None])
     assert await svc.background_publish_and_index(rec_id=7, user_db_id=1) is False
     assert calls["flip"] == 4 and calls["index"] == 0
-    assert len(calls["notes"]) == 1 and "#7" in calls["notes"][0] and "تعذّر" in calls["notes"][0]
+    # D private face names the asset, never a raw internal reference.
+    assert len(calls["notes"]) == 1 and "BTCUSDT" in calls["notes"][0] and "#7" not in calls["notes"][0] and "تعذّر" in calls["notes"][0]
 
 
 def _grace_expired(db_session, rec_id):
@@ -322,7 +323,8 @@ async def test_f44_shadow_failure_tells_the_analyst_once_per_recommendation(db_s
     assert _status(db_session, d).last_error == "SHADOW_NOT_ACTIVATED" and _status(db_session, d2).last_error == "SHADOW_NOT_ACTIVATED"
     assert n.send_private_text.await_count == 1  # two channels, one notice
     chat_id, text = n.send_private_text.await_args.args[:2]
-    assert chat_id == 424242 and f"#{rec.id}" not in text and "لم يكتمل النشر" in text and "المرجع غير متاح" in text
+    # D publish-failure receipt: asset named, no raw reference.
+    assert chat_id == 424242 and f"#{rec.id}" not in text and "لم تُنشر توصية" in text and "ETHUSDT" in text
     n.post_to_channel.assert_not_called()
 
 
@@ -366,7 +368,7 @@ async def test_f44_dedupe_is_per_recommendation_an_earlier_failure_of_another_re
     await svc._deliver_one(dB.id, repo._to_entity(recB))
     assert _status(db_session, dB).last_error == "SHADOW_NOT_ACTIVATED"
     assert n.send_private_text.await_count == 2
-    assert f"#{recB.id}" not in n.send_private_text.await_args.args[1] and "لم يكتمل النشر" in n.send_private_text.await_args.args[1]
+    assert f"#{recB.id}" not in n.send_private_text.await_args.args[1] and "لم تُنشر توصية" in n.send_private_text.await_args.args[1]
 
 
 @pytest.mark.asyncio

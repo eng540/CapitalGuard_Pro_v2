@@ -202,14 +202,14 @@ async def test_private_paste_reaches_the_same_review_and_queues_only_the_approve
         await tg.press("pub:toggle", channel_id=CHANNELS[1])
         await tg.press("pub:toggle", channel_id=CHANNELS[0])
         await tg.press("pub:cf")
-        assert "لم يتم اختيار أي قنوات" in tg.last_text()
+        assert "لم تُختر قنوات بعد" in tg.last_text()
         assert_not_published(db_session, activation, notifier)
         await tg.press("pub:toggle", channel_id=CHANNELS[0])
         await tg.press("pub:cf")
         assert "قناة تجريبية 1" in tg.last_text() and "قناة تجريبية 2" not in tg.last_text()
         assert_not_published(db_session, activation, notifier)
         await tg.press("rec:publish")
-        assert "تم الحفظ" in tg.last_text()
+        assert "اعتُمدت التوصية وحُفظت" in tg.last_text()
         rec = db_session.scalars(select(Recommendation)).one()
         delivery = db_session.scalars(select(PublicationDelivery)).one()
         assert rec.analyst_id == actor.id and rec.order_type.value == "LIMIT" and rec.entry == Decimal("100")
@@ -246,7 +246,7 @@ async def test_non_authoring_sources_never_create(monkeypatch, db_session, role,
     async with tg.app:
         if source == "inside":
             await tg.text("/newrec")
-            assert "analysts only" in tg.last_text()
+            assert "للمحللين" in tg.last_text()
             historical_read.assert_not_awaited()
         else:
             forward = (MessageOriginChannel(tg.now - timedelta(days=1), Chat(-100840120, "channel", title="مصدر تجريبي"), 77)

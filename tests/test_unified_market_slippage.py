@@ -189,7 +189,7 @@ def test_actor_bound_market_text_editor_preserves_levels_and_exposes_signed_revi
     edited=tsh.apply_preview_value_fields(draft,preview_values._form_changes({'market_slippage_pct':'0.30'}))
     seeded=tsh.seed_draft_from_preview(edited)
     assert seeded['market_slippage_pct']=='0.3'
-    assert seeded['stop_loss']=='95' and seeded['targets']==[{'price':'110','close_percent':100}]
+    assert seeded['stop_loss']==95 and seeded['targets'][0]['price']==110 and seeded['targets'][0]['close_percent']==100
     with pytest.raises(preview_binding.PreviewBindingError):
         tsh.apply_preview_value_fields(draft,{'market_slippage_pct':'1.01'})
     limit=tsh.apply_preview_value_fields(edited,{'order_type':'LIMIT'})

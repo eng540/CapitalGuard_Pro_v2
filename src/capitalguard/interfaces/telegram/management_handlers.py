@@ -13,6 +13,7 @@ import html
 import logging
 import math
 import re
+import secrets
 import time
 from decimal import Decimal
 from enum import Enum
@@ -196,11 +197,27 @@ _SAFE_VALIDATION_PATTERNS = (
 )
 # Wrapped validator errors: the inner text is dropped, a fixed line is shown instead.
 _WRAPPED_VALIDATION_PREFIXES = (
-    ("Invalid SL:", "❌ Error: Invalid stop loss."),
-    ("Invalid Targets:", "❌ Error: Invalid targets."),
-    ("Cannot move to BE:", "❌ Error: Cannot move stop to breakeven."),
+    ("Invalid SL:", "❌ وقف الخسارة غير صالح؛ لم يتغيّر شيء."),
+    ("Invalid Targets:", "❌ الأهداف غير صالحة؛ لم يتغيّر شيء."),
+    ("Cannot move to BE:", "❌ تعذّر نقل الوقف إلى التعادل؛ لم يتغيّر شيء."),
 )
-_GENERIC_ERROR_TEXT = "❌ Unexpected error. Please try again."
+_GENERIC_ERROR_TEXT = "❌ حدث خطأ غير متوقع؛ لم يُجزم بتطبيق التغيير. راجع القيمة الحالية قبل التكرار."
+_VALIDATION_AR = {
+    'Access Denied': 'هذا الإجراء لصاحب التوصية وحده؛ لم يتغيّر شيء.',
+    'LONG stop_loss must be below entry': 'وقف LONG يجب أن يكون تحت سعر الدخول.',
+    'SHORT stop_loss must be above entry': 'وقف SHORT يجب أن يكون فوق سعر الدخول.',
+    'LONG SL must be < Entry.': 'وقف LONG يجب أن يكون تحت سعر الدخول.',
+    'SHORT SL must be > Entry.': 'وقف SHORT يجب أن يكون فوق سعر الدخول.',
+    'LONG targets must be > Entry.': 'كل أهداف LONG يجب أن تكون فوق سعر الدخول.',
+    'SHORT targets must be < Entry.': 'كل أهداف SHORT يجب أن تكون تحت سعر الدخول.',
+    'TRAILING requires a positive trailing value': 'مسافة الوقف المتحرك يجب أن تكون موجبة، واكتب وحدتها صراحة: نسبة مثل 0.5% أو مسافة سعر.',
+    'Invalid targets': 'الأهداف غير صالحة؛ اكتب كل هدف بسعره وحصته مثل 99000@50.',
+    'Targets must be a non-empty list.': 'أضف هدفاً واحداً على الأقل.',
+    'Targets close percentages must total at most 100.': 'حصص الأهداف لا تتجاوز 100% في مجموعها.',
+    'Trusted market price is unavailable': 'السعر الحي الموثّق غير متاح الآن؛ لم يُنفَّذ الإجراء.',
+    'Entry only editable PENDING.': 'سعر الدخول يُعدَّل قبل التفعيل فقط.',
+    'Only ACTIVE trades.': 'هذا الإجراء للتوصيات المفعّلة فقط.',
+}
 
 
 INPUT_PROMPT_TTL_SECONDS = 1800  # same window as MANAGEMENT_TIMEOUT; a pending edit prompt older than this is not applied
@@ -215,7 +232,7 @@ def _prompt_is_fresh(ts, now: float) -> bool:
 
 
 _INPUT_EXPIRED_TEXT = "⏰ انتهت مهلة هذا التعديل. افتح لوحة التوصية واضغط الزر من جديد."
-_CARD_FAILED_SAVED = "✅ Saved. ⚠️ The channel card could not be updated."
+_CARD_FAILED_SAVED = "✅ حُفظ التغيير. ⚠️ تعذّر تحديث بطاقة القناة الآن؛ ستُحدَّث تلقائياً عند عودة التسليم."
 
 
 def _take_card_update_failed(db_session) -> bool:
@@ -244,8 +261,10 @@ def _user_error_text(exc: BaseException) -> str:
         return f"❌ لا يمكن الإغلاق الآن؛ الحالة: {status_label_ar(_cannot_close[1])}."
     if msg in (HIT_TARGET_CHANGED, HIT_TARGET_UNPROVEN):
         return f"❌ {msg}"
+    if msg in _VALIDATION_AR:
+        return f"❌ {_VALIDATION_AR[msg]} لم يتغيّر شيء."
     if msg in _SAFE_VALIDATION_MESSAGES or any(p.fullmatch(msg) for p in _SAFE_VALIDATION_PATTERNS):
-        return f"❌ Error: {msg}"
+        return "❌ القيمة غير صالحة لهذا الحقل؛ راجع القيمة الحالية والمثال ثم أعد المحاولة. لم يتغيّر شيء."
     for prefix, fixed in _WRAPPED_VALIDATION_PREFIXES:
         if msg.startswith(prefix):
             return fixed
@@ -486,34 +505,53 @@ class PortfolioController:
         
         # ✅ FIX: Check for private chat only (from v200)
         if query.message.chat.type != "private":
-            await query.answer("⚠️ Use Private Chat to edit.", show_alert=True)
+            await query.answer("التعديل في محادثتك الخاصة مع البوت فقط.", show_alert=True)
             return
             
         await query.answer()
         rec_id, action = callback.get_int(0), callback.action
         session = SessionContext(context)
-        state = {"action": action, "rec_id": rec_id, "chat_id": query.message.chat_id, "message_id": query.message.message_id, "ts": time.time()}
+        try:
+            lifecycle = get_service(context, "lifecycle_service", LifecycleService)
+            rec = lifecycle.repo.get(db_session, rec_id)
+        except Exception:
+            rec = None
+        current = {
+            ManagementAction.EDIT_SL.value: getattr(rec, "stop_loss", None),
+            ManagementAction.EDIT_ENTRY.value: getattr(rec, "entry", None),
+            ManagementAction.EDIT_TP.value: getattr(rec, "targets", None),
+            ManagementAction.EDIT_NOTES.value: getattr(rec, "notes", None),
+            "add_notes": getattr(rec, "notes", None),
+        }.get(action)
+        state = {"action": action, "rec_id": rec_id, "chat_id": query.message.chat_id,
+                 "message_id": query.message.message_id, "ts": time.time(),
+                 "current": str(current) if current is not None else None,
+                 "asset": getattr(rec, "asset", None), "side": getattr(getattr(rec, "side", None), "value", getattr(rec, "side", None)),
+                 "entry": str(rec.entry) if rec is not None and getattr(rec, "entry", None) is not None else None}
         session.set_input_state(state)
         context.user_data["last_input_state"] = state
+        cur = f"\nالقيمة الحالية: <code>{state['current']}</code>" if state["current"] else ""
         prompt = {
-            ManagementAction.EDIT_SL.value: "🔢 Enter new <b>Stop Loss</b>:",
-            ManagementAction.SET_FIXED.value: "🎯 Enter <b>Profit Stop</b> price:",
-            ManagementAction.SET_TRAILING.value: "📉 Enter <b>Trailing Distance</b>: up to 10 is a percent (0.5 = 0.5%) of the best price reached, above 10 is a price distance. End with % to force a percent at any size (e.g. 12%).",
-            ManagementAction.EDIT_TP.value: "🎯 Enter Targets as price and share to close, e.g. <code>91k@50 93k@50</code> (50 = 50% of the position). Shares must total at most 100.",
-            ManagementAction.EDIT_NOTES.value: "📝 Enter <b>Notes</b>:",
-            ManagementAction.CLOSE_MANUAL.value: "💸 Enter <b>Exit Price</b>:",
-            ManagementAction.EDIT_ENTRY.value: "🚪 Enter <b>Entry Price</b>:",
-            "add_notes": "📝 Enter <b>Notes</b>:"
-        }.get(action, "Enter value:")
-        await safe_edit_message(context.bot, query.message.chat_id, query.message.message_id, f"{prompt}\n\n<i>Reply here.</i>", None)
+            ManagementAction.EDIT_SL.value: "🛑 اكتب <b>وقف الخسارة</b> الجديد. أثره: تتغيّر مسافة المخاطرة وتُحدَّث بطاقة القناة بعد تأكيدك.",
+            ManagementAction.SET_FIXED.value: "🎯 اكتب سعر <b>وقف الربح الثابت</b>. أثره: يُغلق المتبقي عند بلوغه بعد تأكيدك.",
+            ManagementAction.SET_TRAILING.value: "📉 اكتب <b>مسافة الوقف المتحرك بوحدتها صراحة</b>: نسبة مثل <code>0.5%</code> من أفضل سعر، أو مسافة سعر مثل <code>1500</code>. الرقم المجرد دون % مسافة سعر، لا نسبة.",
+            ManagementAction.EDIT_TP.value: "🎯 اكتب الأهداف بسعر كل هدف وحصة إغلاقه، مثال <code>99000@50 101000@50</code> (50 تعني إغلاق 50%). مجموع الحصص لا يتجاوز 100%.",
+            ManagementAction.EDIT_NOTES.value: "📝 اكتب <b>الملاحظات</b> الجديدة.",
+            ManagementAction.CLOSE_MANUAL.value: "💸 اكتب <b>سعر الخروج</b> للإغلاق اليدوي. أثره: تُغلق التوصية وتُحسب نتيجتها بعد تأكيدك.",
+            ManagementAction.EDIT_ENTRY.value: "🚪 اكتب <b>سعر الدخول</b> الجديد (قبل التفعيل فقط).",
+            "add_notes": "📝 اكتب <b>الملاحظات</b>."
+        }.get(action, "اكتب القيمة الجديدة.")
+        await safe_edit_message(context.bot, query.message.chat_id, query.message.message_id,
+                                f"{prompt}{cur}\n\n<i>أرسل القيمة هنا، وسيظهر لك القديم ← الجديد للتأكيد قبل أي تغيير.</i>", None)
 
     @staticmethod
     async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user):
+        """Stage the value and show old -> new for confirmation. Nothing is
+        written until the analyst confirms; cancelling changes nothing."""
         session = SessionContext(context)
         state = session.get_input_state() or context.user_data.get("last_input_state")
         if not state: return
         if not _prompt_is_fresh(state.get("ts"), time.time()):
-            # Expired, or a prompt stored before timestamps existed (fail closed): never apply it to the old record.
             session.clear_input_state()
             context.user_data.pop("last_input_state", None)
             await update.message.reply_text(_INPUT_EXPIRED_TEXT)
@@ -521,51 +559,153 @@ class PortfolioController:
         text_val = update.message.text.strip()
         action, rec_id = state.get("action"), state.get("rec_id")
         if action == "add_notes": action = ManagementAction.EDIT_NOTES.value
-        lifecycle = get_service(context, "lifecycle_service", LifecycleService)
-        uid = str(db_user.telegram_user_id)
         try:
-            reply = "✅ تم"
-            if action in [ManagementAction.EDIT_SL.value, ManagementAction.SET_FIXED.value, ManagementAction.SET_TRAILING.value, ManagementAction.CLOSE_MANUAL.value, ManagementAction.EDIT_ENTRY.value]:
+            if action in [ManagementAction.EDIT_SL.value, ManagementAction.SET_FIXED.value,
+                          ManagementAction.SET_TRAILING.value, ManagementAction.CLOSE_MANUAL.value,
+                          ManagementAction.EDIT_ENTRY.value]:
                 trailing_unit = None
                 if action == ManagementAction.SET_TRAILING.value and text_val.endswith("%"):
-                    # F-50: an explicit % suffix stores the percentage unit at any size (parse_number rejects it).
                     parsed_trailing = parse_trailing_distance(text_val)
                     val = parsed_trailing["value"] if parsed_trailing else None
                     trailing_unit = "percentage"
                 else:
                     val = parse_number(text_val)
-                if not val or val <= 0: 
-                    await update.message.reply_text("❌ رقم غير صالح.")
+                if not val or val <= 0:
+                    await update.message.reply_text(
+                        "❌ رقم غير صالح؛ لم يتغيّر شيء. "
+                        f"القيمة الحالية: {state.get('current') or 'غير مذكورة'}. مثال صحيح: 95500")
                     return
-                if action == ManagementAction.EDIT_SL.value: await lifecycle.update_sl_for_user_async(rec_id, uid, val, db_session)
-                elif action == ManagementAction.SET_FIXED.value: await lifecycle.set_exit_strategy_async(rec_id, uid, "FIXED", price=val, active=True, session=db_session)
-                elif action == ManagementAction.SET_TRAILING.value:
-                    # A bare number stores the legacy unit marker, so the <=10 heuristic still applies to it.
-                    await lifecycle.set_exit_strategy_async(rec_id, uid, "TRAILING", trailing_value=val, trailing_unit=trailing_unit, active=True, session=db_session)
-                elif action == ManagementAction.CLOSE_MANUAL.value: await lifecycle.close_recommendation_async(rec_id, uid, exit_price=val, db_session=db_session, reason="MANUAL_PRICE")
-                elif action == ManagementAction.EDIT_ENTRY.value: await lifecycle.update_entry_and_notes_async(rec_id, uid, new_entry=val, new_notes=None, db_session=db_session)
+                pending = {"kind": "value", "value": str(val), "trailing_unit": trailing_unit}
+                new_label = f"{val}%" if trailing_unit == "percentage" else str(val)
             elif action == ManagementAction.EDIT_TP.value:
                 tokens = normalize_edit_targets_text(text_val)
                 targets = parse_targets_list(tokens)
                 if not targets: raise ValueError("Invalid targets")
-                await lifecycle.update_targets_for_user_async(rec_id, uid, targets, db_session)
+                pending = {"kind": "targets",
+                           "targets": [{"price": str(t["price"]), "close_percent": str(t.get("close_percent") or 0)}
+                                       for t in targets]}
+                new_label = "، ".join(f"{t['price']}@{t['close_percent']}%" for t in pending["targets"])
             elif action == ManagementAction.EDIT_NOTES.value:
-                await lifecycle.update_entry_and_notes_async(rec_id, uid, new_entry=None, new_notes=text_val, db_session=db_session)
-            if action == ManagementAction.EDIT_SL.value and _take_card_update_failed(db_session):
-                reply = _CARD_FAILED_SAVED
-            await update.message.reply_text(reply)
+                pending = {"kind": "notes", "value": text_val}
+                new_label = text_val[:200]
+            else:
+                return
+        except Exception as e:
+            _log_swallowed(log, "management_handlers:text_input_stage", e, level=logging.WARNING)
+            await update.message.reply_text(_user_error_text(e))
+            return
+        # Every staged value gets its own version token; the confirm/cancel
+        # buttons carry it, so an older button can never confirm or cancel
+        # a newer staged edit.
+        edit_token = secrets.token_hex(8)
+        state = {**state, "action": action, "pending": pending, "ts": time.time(),
+                 "edit_token": edit_token}
+        session.set_input_state(state)
+        context.user_data["last_input_state"] = state
+        field_ar = {
+            ManagementAction.EDIT_SL.value: "وقف الخسارة",
+            ManagementAction.SET_FIXED.value: "وقف الربح الثابت",
+            ManagementAction.SET_TRAILING.value: "مسافة الوقف المتحرك",
+            ManagementAction.EDIT_TP.value: "الأهداف",
+            ManagementAction.EDIT_NOTES.value: "الملاحظات",
+            ManagementAction.CLOSE_MANUAL.value: "سعر الخروج اليدوي",
+            ManagementAction.EDIT_ENTRY.value: "سعر الدخول",
+        }.get(action, "القيمة")
+        effect = ""
+        entry_raw, current_raw = state.get("entry"), state.get("current")
+        if action == ManagementAction.EDIT_SL.value and entry_raw:
+            try:
+                entry_d, new_d = Decimal(str(entry_raw)), Decimal(str(pending["value"]))
+                dist = abs(new_d - entry_d) / entry_d * 100
+                effect = f"\nأثر المخاطرة: مسافة الوقف الجديدة {dist:.2f}% من سعر الدخول."
+                if current_raw:
+                    old_dist = abs(Decimal(str(current_raw)) - entry_d) / entry_d * 100
+                    effect += f" (الحالية {old_dist:.2f}%.)"
+            except Exception:
+                effect = ""
+        kb = InlineKeyboardMarkup([[
+            InlineKeyboardButton("✅ تأكيد التغيير", callback_data=f"mgmt:confirm_edit:{rec_id}:{edit_token}"),
+            InlineKeyboardButton("❌ إلغاء بلا تغيير", callback_data=f"mgmt:cancel_edit:{rec_id}:{edit_token}"),
+        ]])
+        await update.message.reply_text(
+            f"تأكيد تعديل {field_ar} لتوصية {state.get('asset') or ''} {state.get('side') or ''}:\n"
+            f"القديم: {state.get('current') or 'غير مذكور'} ← الجديد: {new_label}{effect}\n"
+            "عند التأكيد تُحدَّث بطاقة القناة تلقائياً؛ وإن تعذّر تحديثها لحظياً حُفظ التغيير "
+            "وستُحدَّث البطاقة عند عودة التسليم. الإلغاء لا يغيّر شيئاً.",
+            reply_markup=kb)
+
+    @staticmethod
+    async def handle_edit_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, callback: TypedCallback):
+        query = update.callback_query
+        session = SessionContext(context)
+        state = session.get_input_state() or context.user_data.get("last_input_state")
+        # Version-bound: only the exact staged edit this button was issued
+        # for may be confirmed/cancelled. Old buttons (no token, or a token
+        # from a superseded staging) are refused and change nothing, and a
+        # staging past its prompt window is never applied.
+        if (not state or not state.get("pending") or state.get("rec_id") != callback.get_int(0)
+                or not state.get("edit_token")
+                or callback.get_str(1) != state.get("edit_token")):
+            await query.answer("هذا زر تعديل قديم أو لجلسة منتهية؛ لم يتغيّر شيء. "
+                               "افتح اللوحة واضغط الزر من جديد.", show_alert=True)
+            return
+        if not _prompt_is_fresh(state.get("ts"), time.time()):
             session.clear_input_state()
             context.user_data.pop("last_input_state", None)
-            try:
-                rec = lifecycle.repo.get(db_session, rec_id)
-                ent = lifecycle.repo._to_entity(rec)
-                txt = await _render_observed_card(context, ent)
-                kb = analyst_control_panel_keyboard(ent)
-                await context.bot.edit_message_text(chat_id=state['chat_id'], message_id=state['message_id'], text=txt, reply_markup=kb, parse_mode=ParseMode.HTML)
-            except Exception as _exc: _log_swallowed(log, "management_handlers:293", _exc, level=logging.WARNING)
+            await query.answer(_INPUT_EXPIRED_TEXT, show_alert=True)
+            return
+        if callback.action == "cancel_edit":
+            session.clear_input_state()
+            context.user_data.pop("last_input_state", None)
+            await query.answer()
+            await query.edit_message_text("❌ أُلغي التعديل؛ لم يتغيّر شيء.")
+            return
+        await query.answer("جارٍ تطبيق التغيير…")
+        action, rec_id, pending = state["action"], state["rec_id"], state["pending"]
+        lifecycle = get_service(context, "lifecycle_service", LifecycleService)
+        uid = str(db_user.telegram_user_id)
+        try:
+            if pending["kind"] == "value":
+                val = Decimal(str(pending["value"]))
+                if action == ManagementAction.EDIT_SL.value:
+                    await lifecycle.update_sl_for_user_async(rec_id, uid, val, db_session)
+                elif action == ManagementAction.SET_FIXED.value:
+                    await lifecycle.set_exit_strategy_async(rec_id, uid, "FIXED", price=val, active=True, session=db_session)
+                elif action == ManagementAction.SET_TRAILING.value:
+                    await lifecycle.set_exit_strategy_async(
+                        rec_id, uid, "TRAILING", trailing_value=val,
+                        trailing_unit=pending.get("trailing_unit"), active=True, session=db_session)
+                elif action == ManagementAction.CLOSE_MANUAL.value:
+                    await lifecycle.close_recommendation_async(rec_id, uid, exit_price=val, db_session=db_session, reason="MANUAL_PRICE")
+                elif action == ManagementAction.EDIT_ENTRY.value:
+                    await lifecycle.update_entry_and_notes_async(rec_id, uid, new_entry=val, new_notes=None, db_session=db_session)
+            elif pending["kind"] == "targets":
+                targets = [{"price": Decimal(t["price"]), "close_percent": Decimal(t["close_percent"])}
+                           for t in pending["targets"]]
+                await lifecycle.update_targets_for_user_async(rec_id, uid, targets, db_session)
+            elif pending["kind"] == "notes":
+                await lifecycle.update_entry_and_notes_async(
+                    rec_id, uid, new_entry=None, new_notes=pending["value"], db_session=db_session)
         except Exception as e:
-            _log_swallowed(log, "management_handlers:text_input", e, level=logging.WARNING)
-            await update.message.reply_text(_user_error_text(e))
+            _log_swallowed(log, "management_handlers:edit_confirm", e, level=logging.WARNING)
+            await query.edit_message_text(_user_error_text(e))
+            return
+        reply = "✅ طُبّق التغيير وحُفظ، وبطاقة القناة تُحدَّث تلقائياً."
+        if action == ManagementAction.EDIT_SL.value and _take_card_update_failed(db_session):
+            reply = _CARD_FAILED_SAVED
+        session.clear_input_state()
+        context.user_data.pop("last_input_state", None)
+        await query.edit_message_text(reply)
+        try:
+            rec = lifecycle.repo.get(db_session, rec_id)
+            ent = lifecycle.repo._to_entity(rec)
+            txt = await _render_observed_card(context, ent)
+            kb = analyst_control_panel_keyboard(ent)
+            await context.bot.edit_message_text(
+                chat_id=state['chat_id'], message_id=state['message_id'],
+                text=txt, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception as _exc:
+            _log_swallowed(log, "management_handlers:edit_panel_refresh", _exc, level=logging.WARNING)
 
     @staticmethod
     async def _deliver_outcome(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> bool:
@@ -592,7 +732,7 @@ class PortfolioController:
     @staticmethod
     async def handle_immediate_action(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, callback: TypedCallback):
         query = update.callback_query
-        await query.answer("Processing...")
+        await query.answer("جارٍ التنفيذ…")
         rec_id = callback.get_int(0)
         lifecycle = get_service(context, "lifecycle_service", LifecycleService)
         price_svc = get_service(context, "price_service", PriceService)
@@ -600,19 +740,19 @@ class PortfolioController:
             msg = None
             if callback.action == ManagementAction.MOVE_TO_BE.value:
                 await lifecycle.move_sl_to_breakeven_async(rec_id, db_session, user_id=str(db_user.telegram_user_id))
-                msg = "🛡️ SL at Breakeven"
+                msg = "🛡️ نُقل الوقف إلى نقطة التعادل."
                 if _take_card_update_failed(db_session):
-                    msg = "🛡️ SL at Breakeven (saved). ⚠️ The channel card could not be updated."
+                    msg = "🛡️ نُقل الوقف إلى التعادل وحُفظ. ⚠️ تعذّر تحديث بطاقة القناة الآن؛ ستُحدَّث تلقائياً."
             elif callback.action == ManagementAction.CANCEL_STRATEGY.value:
                 await lifecycle.set_exit_strategy_async(rec_id, str(db_user.telegram_user_id), "NONE", active=False, session=db_session)
-                msg = "❌ Strategy Cancelled"
+                msg = "✅ أُلغيت استراتيجية الخروج الحالية."
             elif callback.action == ManagementAction.CLOSE_MARKET.value:
                 rec = lifecycle.repo.get(db_session, rec_id)
                 lp = await price_svc.get_cached_price(rec.asset, rec.market, True, allow_coingecko=False)
                 if not lp or Decimal(str(lp)) <= 0:
                     raise ValueError("Trusted market price is unavailable")
                 await lifecycle.close_recommendation_async(rec_id, str(db_user.telegram_user_id), Decimal(str(lp)), db_session, "MANUAL")
-                msg = "💰 Closed Market"
+                msg = "✅ أُغلقت التوصية بسعر السوق."
         except Exception as e:
             _log_swallowed(log, "management_handlers:action", e, level=logging.WARNING)
             await PortfolioController._deliver_outcome(update, context, _user_error_text(e))
@@ -626,7 +766,7 @@ class PortfolioController:
     @staticmethod
     async def handle_partial_close_fixed(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, callback: TypedCallback):
         query = update.callback_query
-        await query.answer("Processing...")
+        await query.answer("جارٍ التنفيذ…")
         rec_id, pct = callback.get_int(0), callback.get_str(1)
         lifecycle = get_service(context, "lifecycle_service", LifecycleService)
         price_svc = get_service(context, "price_service", PriceService)
@@ -640,7 +780,7 @@ class PortfolioController:
             _log_swallowed(log, "management_handlers:action", e, level=logging.WARNING)
             await PortfolioController._deliver_outcome(update, context, _user_error_text(e))
             return
-        await PortfolioController._deliver_outcome(update, context, f"✅ Closed {format(Decimal(pct).normalize(), 'f')}%")
+        await PortfolioController._deliver_outcome(update, context, f"✅ أُغلق {format(Decimal(pct).normalize(), 'f')}% من المركز بسعر السوق.")
         await PortfolioController._refresh_panel_after_action(update, context, db_session, db_user, rec_id)
 
     # --- ✅ MODIFIED: REFRESH HANDLER (SUBSCRIPTION GATE) ---
@@ -789,7 +929,7 @@ class ActionRouter:
             if not db_user or db_user.user_type != UserTypeEntity.ANALYST:
                 log.warning("Blocked non-analyst on %s:%s (user %s).", data.namespace, data.action,
                             getattr(db_user, "telegram_user_id", None))
-                await query.answer("🚫 Permission Denied: Analysts only.", show_alert=True)
+                await query.answer("إدارة التوصيات للمحلل صاحبها؛ حسابك متداول. افتح محفظتك من /myportfolio.", show_alert=True)
                 return
 
         # Channel-picker buttons belong to the creation conversation; the router has no branch for them.
@@ -801,6 +941,8 @@ class ActionRouter:
         if data.namespace == CallbackNamespace.MGMT.value:
             if data.action == ManagementAction.HUB.value: return await PortfolioController.show_hub(update, context, db_session, db_user)
             if data.action == ManagementAction.SHOW_LIST.value: return await PortfolioController.handle_list_navigation(update, context, db_session, db_user, data)
+            if data.action in ("confirm_edit", "cancel_edit"):
+                return await PortfolioController.handle_edit_confirm(update, context, db_session, db_user, data)
         if data.namespace == CallbackNamespace.POSITION.value:
             if data.action == CallbackAction.CONFIRM_MARKET.value:
                 return await PortfolioController.confirm_market(update, context, db_session, db_user, data)

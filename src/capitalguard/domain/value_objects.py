@@ -166,25 +166,64 @@ class Price:
             raise ValueError("Price must be non-negative.")
 
 
+_GROUPED_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+# A separator is a thousands grouping only in strict groups of three
+# ("47,000", "1,234,567.89"); one consistent separator kind per number.
+_GROUPED_NUMBER = re.compile(
+    r"^[+-]?[0-9]{1,3}(?:([,_ \u066c])[0-9]{3}(?:\1[0-9]{3})*)?(?:\.[0-9]+)?$")
+
+
+def parse_grouped_decimal(value) -> Decimal:
+    """Parse a provider/typed number without ever deleting punctuation blindly.
+
+    Thousands separators (``,`` ``_`` space, Arabic ``٬``) are accepted only
+    as strict three-digit grouping; anything else carrying a separator
+    (``0,47``, ``12,34,567``, ``5,5``) is ambiguous between grouping and a
+    decimal comma, so it is refused (InvalidOperation) instead of being
+    silently rewritten to a different value (``0,47`` -> 47). The Arabic
+    decimal separator ``٫`` is a decimal point. Plain forms Decimal already
+    accepts (``47000``, ``0.47``, ``1e5``) pass unchanged.
+    """
+    if isinstance(value, Decimal):
+        return value
+    if isinstance(value, bool):
+        raise InvalidOperation("boolean is not a number")
+    if isinstance(value, (int, float)):
+        return Decimal(str(value))
+    text = str(value).strip().translate(_GROUPED_DIGITS).replace("\u066b", ".")
+    if any(sep in text for sep in (",", "_", " ", "\u066c")):
+        if not _GROUPED_NUMBER.fullmatch(text):
+            raise InvalidOperation(f"ambiguous grouped number: {value!r}")
+        text = re.sub(r"[,_\u066c ]", "", text)
+    return Decimal(text)
+
+
 @dataclass(frozen=True)
 class Target:
-    """Represents a single profit target with its price and closing percentage."""
+    """One profit target. ``close_percent`` is None when the author never
+    stated a share: unstated stays unstated through signing, storage,
+    hydration and monitoring, and is never rewritten as a written 0."""
     price: Price
-    close_percent: float
+    close_percent: float | None
 
     def __post_init__(self) -> None:
-        if not (0 <= self.close_percent <= 100):
-            raise ValueError("Close percent must be between 0 and 100.")
+        if self.close_percent is None:
+            return
+        if isinstance(self.close_percent, bool) or not (0 <= self.close_percent <= 100):
+            raise ValueError("Close percent must be between 0 and 100, or None when unstated.")
 
 
 def close_percent_total_is_valid(targets) -> bool:
     """True when the targets' close_percent values are finite, each within 0..100, and total at most 100.
 
-    Targets without close_percent count as 0 (the shorthand form). Used at creation/edit validation only, so
+    Targets without close_percent, and unstated (None) shares, count as 0 toward the stated
+    total only; the unstated value itself is preserved elsewhere. Used at creation/edit validation only, so
     stored legacy rows are never rejected on read."""
     total = 0.0
     for t in targets or []:
         raw = t.get("close_percent", 0.0) if isinstance(t, dict) else 0.0
+        if isinstance(raw, bool):
+            return False
         try:
             value = float(raw if raw is not None else 0.0)
         except (TypeError, ValueError):
@@ -207,7 +246,15 @@ class Targets:
                 if "price" not in v:
                     raise ValueError("Invalid target format: missing price")
                 price_val = v["price"]
-                close_pct = float(v.get("close_percent", 0.0))
+                # An explicit null share is unstated and stays None; only a
+                # missing key is the legacy shorthand counted as written 0.
+                raw_pct = v.get("close_percent", 0.0)
+                if raw_pct is None:
+                    close_pct = None
+                elif isinstance(raw_pct, bool):
+                    raise ValueError("Invalid close_percent value in target: bool")
+                else:
+                    close_pct = float(parse_grouped_decimal(raw_pct))
             else:
                 # Backward-compatible shorthand: Targets([61000, 62000]).
                 price_val = v

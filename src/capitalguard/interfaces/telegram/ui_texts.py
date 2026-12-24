@@ -1822,93 +1822,62 @@ async def build_trade_card_text(
 # --- Review Function ---
 def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[float] = None, *,
                                  notes_in_messages: bool = False, paper_only: bool = False) -> str:
-    publication_prompt = "" if paper_only else "\n📤 <i>جاهز للنشر؟ Ready to publish?</i>"
-    asset = draft.get("asset", "SYMBOL")
-    side = draft.get("side", "LONG")
-    entry = _to_decimal(draft.get("entry", 0))
-    sl = _to_decimal(draft.get("stop_loss", 0))
-    icon = "🟢" if side == "LONG" else "🔴"
-    
+    """The one preview: the published channel face literally (2k), with the
+    Arabic action lines below it. MARKET is the named exception: its entry
+    is the recorded venue price at confirmation, shown with its band and
+    signed delta in the receipt. No second values-then-review form."""
+    from types import SimpleNamespace
     is_market = str(draft.get('order_type')).upper() == 'MARKET'
     review = draft.get(REVIEW_KEY) if is_market else None
     card = review.get('preview') if isinstance(review, dict) else None
-    # A signed confirmation must display the exact financial inputs, not an integer
-    # share or a price rounded for public/tracking cards.
-    entry_text = f"<code>{_h(format(entry, 'f'))}</code>"
-    if is_market:
-        entry_text = (f"<code>{_h(card['entry'])}</code> · سعر معاينة السوق الموقّع"
-                      if isinstance(card, dict) else 'غير متاح، يلزم إدخال الأسعار من جديد')
-
-    direction_text = {'LONG': 'شراء LONG', 'SHORT': 'بيع SHORT'}.get(str(side).upper(), _h(side))
-    if is_market:
-        # The signed preview is the authority for the venue shown at final
-        # approval; fall back to the draft only before a preview exists.
-        market = canonical_market(
-            card.get('market') if isinstance(card, dict) and card.get('market') else draft.get('market'))
-        direction_label = {'LONG': 'شراء LONG', 'SHORT': 'بيع SHORT'}.get(str(side).upper())
-        market_label = {SPOT: 'فوري Spot', FUTURES: 'العقود الآجلة Futures'}.get(market)
-        if direction_label and market_label:
-            direction_text = f'{direction_label} · {market_label}'
-
-    text = (
-        f"🛡️ <b>تأكيد التوصية Confirm Signal</b>\n\n"
-        f"💎 <b>#{_h(asset)}</b>\n"
-        f"الاتجاه Direction: {icon} <b>{direction_text}</b>\n"
-        f"سعر الدخول Entry Price: {entry_text}\n"
-        f"وقف الخسارة Stop Loss: <code>{_h(format(sl, 'f'))}</code>\n"
-    )
-
-    # Private confirm only: a declared local fallback is announced here and on
-    # the preview, never on the result card.
-    fallback_line = ("⚠️ قراءة بديل محلي معلن (تعذّر مزوّد الذكاء) — راجع القيم قبل الاعتماد.\n"
-                     if draft.get('reading_source') == 'local_fallback' else "")
-    notes = str(draft.get('notes') or '')
-    # Long notes are delivered in full before we expose the approval keyboard.
-    note_line = ('\n📝 الملاحظات الكاملة في الرسائل السابقة.\n' if notes_in_messages else
-                 f"\n📝 <b>الملاحظات:</b> {_h(notes[:300])}\n" if notes.strip() else "")
-    if draft.get('entry_plan_terms') is not None:
-        from types import SimpleNamespace
-        from capitalguard.domain.entities import Targets
-        planned = SimpleNamespace(native_order_kind='PLAN', entry_plan_terms=draft['entry_plan_terms'],
-                                  side=side, stop_loss=sl, targets=Targets(draft.get('targets', [])))
-        plan = _read_card_entry_plan(planned)
-        return (f"🛡️ <b>تأكيد التوصية Confirm Signal</b>\n\n💎 <b>#{_h(asset)}</b> · {direction_text} · {_h(draft.get('market'))}\n"
-                + fallback_line
-                + _build_plan_strategy_block(planned, plan) + '\n\n' + _build_targets_block(planned, planned=True)
-                + note_line + ('\n' + publication_prompt if publication_prompt else ''))
-
+    entry = draft.get('entry')
     if is_market and isinstance(card, dict):
-        band = card['market_entry_band']
-        titles = '، '.join(_h(x['title']) for x in card['publication']['channels']) or 'لا توجد'
-        text += (f"وقت سعر المعاينة: <code>{_h(card['market_review_observed_at'])}</code>\n"
-                 f"الانزلاق المسموح: {_h(card['market_slippage_pct'])}% · نطاق القبول: <code>{_h(band['min'])}</code> إلى <code>{_h(band['max'])}</code>\n"
-                 f"العائد إلى المخاطرة عند أسوأ دخول (أقرب هدف): {_h(card['worst_case_reward_risk_ratio'])}\n"
-                 f"تنتهي المعاينة: {_h(card['market_review_expires_at'])} · مفعّلة فوراً عند التأكيد بسعر موثّق داخل النطاق.\n"
-                 f"القنوات المراجعة: {titles}\n")
+        entry = card.get('entry')
+    targets = []
+    for t in draft.get('targets') or []:
+        if isinstance(t, dict):
+            targets.append({'price': t.get('price'), 'close_percent': t.get('close_percent')})
+    rec = SimpleNamespace(
+        asset=draft.get('asset'), side=draft.get('side'),
+        status='ACTIVE' if is_market else 'PENDING',
+        order_type=str(draft.get('order_type') or 'LIMIT').upper(),
+        market=draft.get('market') or (card.get('market') if isinstance(card, dict) else 'Futures'),
+        entry=entry, stop_loss=draft.get('stop_loss'), targets=targets,
+        leverage_x=draft.get('leverage_x'), notes=draft.get('notes'),
+        open_size_percent=None, valid_until=draft.get('valid_until'),
+        entry_plan_terms=draft.get('entry_plan_terms'),
+        native_order_kind='PLAN' if draft.get('entry_plan_terms') is not None else None,
+        events=(), exit_price=None, closed_at=None,
+    )
+    try:
+        face = build_channel_face_text(rec)
+    except Exception as exc:
+        # A header-only fallback is not the channel face: claiming literal
+        # publication over it, with normal publish buttons, would publish
+        # something the analyst never saw. Fail visibly, publish nothing.
+        raise CardBuildError(type(exc).__name__) from exc
+    lines = ["🔎 <b>معاينة واحدة — وجه البطاقة كما سيُنشر بقيمه حرفياً</b>",
+             "يُضاف عند التسليم فقط: رقم التوصية في القناة ورابط قناتها، "
+             "لأنهما لا يوجدان قبل النشر.", "", face, "",
+             "━━━━━━━━━━━━━━"]
+    if draft.get('reading_source') == 'local_fallback':
+        lines.append("⚠️ تعذّر مزوّد الذكاء فهذه قراءة أولية غير معتمدة — راجع كل قيمة قبل الاعتماد.")
+    if is_market and isinstance(card, dict):
+        band = card.get('market_entry_band') or {}
+        lines.append(
+            f"استثناء MARKET المعلن: الدخول سعر السوق المسجل عند التأكيد داخل نطاق "
+            f"{_h(band.get('min'))} إلى {_h(band.get('max'))} (انزلاق مسموح {_h(card.get('market_slippage_pct'))}%)، "
+            "ويصلك في إيصال النشر بسعره المسجل وفرقه بإشارة ونسبة.")
+    notes = str(draft.get('notes') or '')
+    if notes_in_messages:
+        lines.append("📝 ملاحظاتك الطويلة محفوظة كاملة وتظهر في سجل التوصية، لا في وجه القناة ولا مشتتة هنا.")
+    elif notes.strip():
+        lines.append(f"📝 الملاحظات: {_h(notes[:300])}")
+    if paper_only:
+        lines.append("حالة ورقية: تُحفظ دون نشر في القنوات.")
+    lines.append("تنتهي هذه المعاينة خلال 10 دقائق؛ بعدها تُحفظ مسودتك وتستأنفها بمعاينة جديدة دون إعادة إدخال.")
+    return "\n".join(lines)
 
-    leverage_x = draft.get("leverage_x")
-    if isinstance(leverage_x, int) and not isinstance(leverage_x, bool) and leverage_x > 0:
-        text += f"الرافعة: <b>{leverage_x}x</b>\n"
-    
-    if preview_price and not is_market:
-         text += f"سعر السوق Market Price: <code>{_format_price_clean(preview_price)}</code>\n"
-
-    targets = draft.get("targets", [])
-    if targets:
-        text += f"\n🎯 <b>الأهداف Targets:</b>\n"
-        for i, target in enumerate(targets, 1):
-            price = _to_decimal(target.get('price', 0))
-            pct = _to_decimal(target.get('close_percent', 0))
-            tag = f" ({_h(_plan_decimal_text(pct))}%)"
-            text += f"الهدف {i} TP{i}: <code>{_h(format(price, 'f'))}</code>{tag}\n"
-        if all(not _to_decimal(t.get('close_percent', 0)) for t in targets):
-            text += ("⚠️ حصص الأهداف غير مذكورة في النص (0%). الحصص النهائية عند الإنشاء: "
-                     "الهدف الأخير 100% وبقية الأهداف 0%، ما لم تعدّلها قبل الاعتماد.\n")
-
-    text += fallback_line
-    text += note_line
-
-    return text + publication_prompt
 
 def closed_price_basis_lines(report: dict, *, html_mode: bool = False) -> list[str]:
     """One result disclosure for the existing hub and standalone personal-trades views."""

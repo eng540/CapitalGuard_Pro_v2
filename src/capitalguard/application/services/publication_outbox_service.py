@@ -1693,6 +1693,57 @@ class PublicationOutboxService:
         _wake_on_outer_commit(session, self)
         return alarms
 
+    def _enqueue_publish_receipt(self, session, delivery, channel_id, message_id, face_identity):
+        try:
+            from capitalguard.infrastructure.db.models import Channel, User
+            from capitalguard.interfaces.telegram.private_face import post_link, publication_receipt
+            row = (session.query(User.telegram_user_id, Recommendation.asset,
+                                 Recommendation.side, Recommendation.status,
+                                 Recommendation.order_type, Recommendation.entry)
+                   .join(Recommendation, Recommendation.analyst_id == User.id)
+                   .filter(Recommendation.id == delivery.recommendation_id).first())
+            if not row or type(row[0]) is not int or row[0] <= 0:
+                return
+            channel = session.query(Channel.title, Channel.username).filter(
+                Channel.telegram_channel_id == channel_id).first()
+            title = (channel[0] if channel else None) or face_identity.get('channel_name')
+            username = channel[1] if channel else None
+            status = getattr(row[3], 'value', row[3])
+            order_type = getattr(row[4], 'value', row[4])
+            _delta = None
+            if str(order_type).upper() == 'MARKET' and row[5] is not None:
+                try:
+                    from capitalguard.infrastructure.db.models import RecommendationEvent
+                    _ev = (session.query(RecommendationEvent.event_data)
+                           .filter(RecommendationEvent.recommendation_id == delivery.recommendation_id,
+                                   RecommendationEvent.event_type == 'CREATED_ACTIVE')
+                           .order_by(RecommendationEvent.id.desc()).first())
+                    _reviewed = (_ev[0] or {}).get('reviewed_venue_price') if _ev else None
+                    if _reviewed:
+                        from decimal import Decimal
+                        _delta = float((Decimal(str(row[5])) - Decimal(str(_reviewed)))
+                                       / Decimal(str(_reviewed)) * 100)
+                except Exception:
+                    _delta = None
+            text = publication_receipt(
+                asset=row[1], side=getattr(row[2], 'value', row[2]),
+                channel_title=title, delivered=True,
+                link=post_link(username, channel_id, message_id),
+                market_delta_pct=_delta,
+                market_entry=(format(row[5], 'f') if str(order_type).upper() == 'MARKET'
+                              and row[5] is not None else None),
+                status_label={'ACTIVE': 'مفعّلة', 'PENDING': 'بانتظار الدخول'}.get(str(status), 'محفوظة'))
+            self.enqueue_private_notice(
+                session, recipient_chat_id=row[0], text=text,
+                event_key=f'publish-receipt:{delivery.id}',
+                recommendation_id=delivery.recommendation_id,
+                payload={'notice_kind': 'publish_receipt'})
+        except Exception as exc:
+            # A receipt failure never undoes a confirmed publication; the
+            # exhaustion alarm path covers a lost private notice.
+            logger.error('publish receipt enqueue failed delivery_id=%s error=%s',
+                         delivery.id, _safe_error_code(exc))
+
     async def _delete_previous_live(self, delivery_id):
         """After a confirmed new live event (or a stuck publish past two
         minutes), delete the predecessor if still inside 48 hours. Any
@@ -1932,15 +1983,20 @@ class PublicationOutboxService:
                 logger.error("PublicationOutbox card build failure: no analyst chat recommendation_id=%s", recommendation_id)
                 return
             if text is None:
-                scoped = (IdentityService.display_ref(row[1], 'R', row[3])
-                          if row[1] and row[3] is not None else None)
-                identity = display_ref_or_unavailable(scoped, row[2])
+                from capitalguard.infrastructure.db.models import Channel
+                from capitalguard.interfaces.telegram.private_face import publication_receipt
+                with session_scope() as session:
+                    channel = session.query(Channel.title).filter(
+                        Channel.telegram_channel_id == channel_id).first()
+                    rec_row = session.query(Recommendation.asset, Recommendation.side).filter(
+                        Recommendation.id == recommendation_id).first()
                 operation_ar = {'CREATE': 'النشر', 'UPDATE': 'تحديث البطاقة'}.get(operation, 'التسليم')
-                reason = reason_ar or 'تعذّر بناء بطاقة التوصية'
-                text = (
-                    f"⚠️ لم يكتمل {operation_ar} إلى القناة المقصودة: {reason}، "
-                    f"فلم يُنشر شيء. المرجع: {identity}. سُجّلت المحاولة فاشلة."
-                )
+                reason = reason_ar or f'تعذّر بناء بطاقة التوصية فلم يكتمل {operation_ar}'
+                text = publication_receipt(
+                    asset=rec_row[0] if rec_row else 'التوصية',
+                    side=getattr(rec_row[1], 'value', rec_row[1]) if rec_row else '',
+                    channel_title=channel[0] if channel else None,
+                    delivered=False, reason=reason)
             fn = self.notifier.send_private_text
             if inspect.iscoroutinefunction(fn):
                 await fn(chat_id, text)
@@ -2641,6 +2697,13 @@ class PublicationOutboxService:
                                 payload={'text': _event_line(
                                     '⚠️', asset, side,
                                     'أُعيد نشر بطاقة التوصية · السجل محدّث')})
+                        if operation == PublicationDeliveryOperation.CREATE.value:
+                            # Final per-channel publish receipt to the analyst,
+                            # in this same durable box (no parallel inbox):
+                            # channel named, delivery state, post link as text.
+                            self._enqueue_publish_receipt(
+                                session, delivery, channel_id, target_message_id,
+                                face_identity)
                         if (operation == PublicationDeliveryOperation.CREATE.value
                                 and face_identity.get('channel_name')
                                 and not face_identity.get('channel_url')):

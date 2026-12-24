@@ -22,13 +22,9 @@ from capitalguard.infrastructure.db.models import (
     PublicationDelivery, RecommendationEvent, User, UserTrade, UserTradeEvent,
     UserTradeStatusEnum)
 from tests.test_outputs_c_review_fixes_20261223 import (
-    ANALYST_CHAT, _personal_trade, _publish, scene)  # noqa: F401
+    ANALYST_CHAT, _personal_trade, _publish, scene, _private_texts, _analyst_notice_rows)  # noqa: F401
 
 FOLLOWER_CHAT = 555003
-
-
-def _private_texts(scene):
-    return [call.args[1] for call in scene.notifier.send_private_text.await_args_list]
 
 
 def _life(scene):
@@ -185,9 +181,7 @@ async def test_analyst_both_deposits_fail_only_final_target_sent_after_restart(s
         scene.rec.id, '🏁 BTCUSDT — تحقّق الهدف الأخير', scene.db, operation='REPLY')
     scene.outbox.enqueue_operation = original
     scene.db.expire_all()
-    assert scene.db.query(PublicationDelivery).filter_by(
-        recommendation_id=scene.rec.id, telegram_channel_id=ANALYST_CHAT,
-        operation='FOLLOWER_NOTICE').count() == 0
+    assert _analyst_notice_rows(scene) == []  # D receipt excluded by name
     intents = [row for row in scene.db.query(RecommendationEvent).filter_by(
         recommendation_id=scene.rec.id).all()
         if (row.event_data or {}).get('private_notice_intent')]
@@ -201,9 +195,7 @@ async def test_analyst_both_deposits_fail_only_final_target_sent_after_restart(s
     texts = _private_texts(scene)
     assert len(texts) == 1 and 'الهدف الأخير' in texts[0]
     assert not any('تفعّلت التوصية' in text for text in texts)
-    notices = scene.db.query(PublicationDelivery).filter_by(
-        recommendation_id=scene.rec.id, telegram_channel_id=ANALYST_CHAT,
-        operation='FOLLOWER_NOTICE').all()
+    notices = _analyst_notice_rows(scene)  # D receipt excluded by name
     assert len(notices) == 2
     sent = [row for row in notices if row.status == 'SENT']
     dropped = [row for row in notices if row.status == 'FAILED']

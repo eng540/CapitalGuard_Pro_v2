@@ -252,8 +252,8 @@ async def build_open_recs_keyboard(
     try:
         if not items_list:
             return InlineKeyboardMarkup([
-                [InlineKeyboardButton("📭 لا توجد صفقات هنا.", callback_data="noop")],
-                [InlineKeyboardButton(ButtonTexts.BACK_TO_MAIN, callback_data=CallbackBuilder.create(CallbackNamespace.MGMT, CallbackAction.HUB))]
+                [InlineKeyboardButton("📭 لا عناصر هنا بعد — حوِّل توصية من قناتها لمتابعتها أو أنشئ توصية جديدة.", callback_data="noop")],
+                [InlineKeyboardButton("🏠 محفظتي", callback_data=CallbackBuilder.create(CallbackNamespace.MGMT, CallbackAction.HUB))]
             ])
 
         # --- 2. Paginate the display list ---
@@ -293,10 +293,22 @@ async def build_open_recs_keyboard(
             card_lines = []
             identity_text = display_ref_or_unavailable(
                 getattr(item, 'display_ref', None), getattr(item, 'public_ref', None))
-            channel_codes = getattr(item, 'channel_codes', None) or []
-            single_channel = getattr(item, 'channel_code', None)
-            channel_text = ', '.join(channel_codes) if channel_codes else single_channel
+            # A channel code is an internal identity, never a title substitute.
+            channel_text = (getattr(item, 'channel_title', None) or getattr(item, 'channel_name', None)
+                            or "قناة غير مسماة")
             channel_line = f"القناة: {channel_text}" if channel_text else None
+            _status_ar = {"ACTIVE": "مفعّلة", "WATCHLIST": "بانتظار الدخول", "CLOSED": "مغلقة"}.get(
+                str(getattr(item, 'unified_status', '') or ''), "حالة غير مصنفة")
+            _stop = _get_attr(item, 'stop_loss') or _get_attr(item, 'stop')
+            _tgts = _get_attr(item, 'targets') or []
+            _next = None
+            for _t in _tgts:
+                _p = _t.get('price') if isinstance(_t, dict) else getattr(_t, 'price', None)
+                _hit = _t.get('hit') if isinstance(_t, dict) else getattr(_t, 'hit', None)
+                if _p is not None and not _hit:
+                    _next = _p; break
+            _detail_line = (f"الحالة: {_status_ar} · وقف الخسارة: {_format_price(_stop) if _stop is not None else 'غير مذكور'}"
+                            f" · الهدف التالي: {_format_price(_next) if _next is not None else 'لا هدف تالٍ'}")
             source_type = getattr(item, 'source_type', '') or 'ANALYST_RECOMMENDATION'
             source_icon = {'DIRECT_INPUT': '📝', 'TRACKED_RECOMMENDATION': '📡'}.get(source_type, '🧠')
             source_label = f"{source_icon} {source_label_ar(source_type)}"
@@ -313,6 +325,7 @@ async def build_open_recs_keyboard(
                     f"{status_icon} {source_label} • {asset} ({side_label})",
                     f"المرجع: {identity_text}",
                     *([channel_line] if channel_line else []),
+                    _detail_line,
                     pnl_str,
                     f"الدخول: {_format_price(entry)}"
                 ]
@@ -329,6 +342,7 @@ async def build_open_recs_keyboard(
                     f"{status_icon} {source_label} • {asset} ({side_label})",
                     f"المرجع: {identity_text}",
                     *([channel_line] if channel_line else []),
+                    _detail_line,
                     pnl_str,
                     f"الدخول: {_format_price(entry)} | الخروج: {_format_price(exit_price)}",
                 ]
@@ -339,6 +353,7 @@ async def build_open_recs_keyboard(
                     f"{status_icon} {source_label} • {asset} ({side_label})",
                     f"المرجع: {identity_text}",
                     *([channel_line] if channel_line else []),
+                    _detail_line,
                     price_str,
                     f"الدخول: {_format_price(entry)}"
                 ]
@@ -486,7 +501,7 @@ def build_editable_review_card(parsed_data: Dict[str, Any], channel_name: str = 
                                  callback_data=CallbackBuilder.create(ns, CallbackAction.EDIT_FIELD, "leverage"))
         ],
         [
-            InlineKeyboardButton("🚀 Activate Trade",
+            InlineKeyboardButton("🚀 تفعيل الصفقة",
                                  callback_data=CallbackBuilder.create(ns, CallbackAction.CONFIRM, "activate")),
             InlineKeyboardButton("👁️ Watch Channel Only",
                                  callback_data=CallbackBuilder.create(ns, CallbackAction.WATCH_CHANNEL, "watch")),
@@ -513,17 +528,20 @@ def analyst_control_panel_keyboard(rec: RecommendationEntity) -> InlineKeyboardM
     keyboard = [
         [ 
             InlineKeyboardButton("🔄 تحديث السعر", callback_data=CallbackBuilder.create(ns_pos, CallbackAction.SHOW, 'rec', rec_id)),
-            InlineKeyboardButton("💰 Partial Close", callback_data=CallbackBuilder.create(ns_rec, "partial_close_menu", rec_id)),
+            InlineKeyboardButton("💰 إغلاق جزئي", callback_data=CallbackBuilder.create(ns_rec, "partial_close_menu", rec_id)),
         ],
         [ 
-            InlineKeyboardButton("❌ Full Close", callback_data=CallbackBuilder.create(ns_rec, "close_menu", rec_id)),
+            InlineKeyboardButton("❌ إغلاق كلي", callback_data=CallbackBuilder.create(ns_rec, "close_menu", rec_id)),
             InlineKeyboardButton("📈 إدارة المخاطرة/الخروج", callback_data=CallbackBuilder.create(ns_exit, "show_menu", rec_id)),
         ],
         [
             InlineKeyboardButton("✏️ تعديل البيانات", callback_data=CallbackBuilder.create(ns_rec, "edit_menu", rec_id)),
         ]
-        # (The "Back" button is added by the caller, _send_or_edit_position_panel)
     ]
+    origin = configured_web_app_origin(settings.TELEGRAM_WEB_APP_URL)
+    if origin:
+        keyboard.append([InlineKeyboardButton(
+            "🌐 تعديل عبر صفحة Web", web_app=WebAppInfo(url=f"{origin}/analyst/workspace"))])
     return InlineKeyboardMarkup(keyboard)
 
 def _market_confirm_row(trade_id: int, batch_id: Optional[int] = None) -> list:
@@ -553,11 +571,11 @@ def build_user_trade_control_keyboard(trade_id: int, orm_status_value: str, mark
     
     if orm_status_value in (UserTradeStatus.WATCHLIST.value, UserTradeStatus.PENDING_ACTIVATION.value):
         action_buttons.append(
-            InlineKeyboardButton("🚀 Activate Trade", 
+            InlineKeyboardButton("🚀 تفعيل الصفقة", 
                                  callback_data=CallbackBuilder.create(ns_pos, CallbackAction.ACTIVATE_TRADE, "trade", trade_id))
         )
         action_buttons.append(
-            InlineKeyboardButton("❌ Close Trade", 
+            InlineKeyboardButton("❌ إغلاق الصفقة", 
                                  callback_data=CallbackBuilder.create(ns_pos, CallbackAction.CLOSE, "trade", trade_id))
         )
     elif orm_status_value == UserTradeStatus.ACTIVATED.value:
@@ -566,7 +584,7 @@ def build_user_trade_control_keyboard(trade_id: int, orm_status_value: str, mark
                                  callback_data=CallbackBuilder.create(ns_pos, CallbackAction.SHOW, "trade", trade_id))
         )
         action_buttons.append(
-            InlineKeyboardButton("❌ Close Trade", 
+            InlineKeyboardButton("❌ إغلاق الصفقة", 
                                  callback_data=CallbackBuilder.create(ns_pos, CallbackAction.CLOSE, "trade", trade_id))
         )
 
@@ -634,7 +652,7 @@ def main_creation_keyboard(*, private: bool = False) -> InlineKeyboardMarkup:
 def asset_choice_keyboard(recent_assets: List[str]) -> InlineKeyboardMarkup:
     buttons = [InlineKeyboardButton(asset, callback_data=f"asset_{asset}") for asset in recent_assets]
     keyboard = [buttons[i: i + 3] for i in range(0, len(buttons), 3)]
-    keyboard.append([InlineKeyboardButton("✍️ Enter New Asset", callback_data="asset_new")])
+    keyboard.append([InlineKeyboardButton("✍️ اكتب أصلاً آخر", callback_data="asset_new")])
     return InlineKeyboardMarkup(keyboard)
 
 def side_market_keyboard(current_market: str = "Futures") -> InlineKeyboardMarkup:
@@ -644,35 +662,37 @@ def side_market_keyboard(current_market: str = "Futures") -> InlineKeyboardMarku
             InlineKeyboardButton(f"🟢 LONG / {market_display}", callback_data="side_LONG"),
             InlineKeyboardButton(f"🔴 SHORT / {market_display}", callback_data="side_SHORT") 
         ],
-        [InlineKeyboardButton(f"🔄 Change Market (Current: {market_display})", callback_data="side_menu")],
+        [InlineKeyboardButton(f"🔄 تغيير السوق (الحالي: {market_display})", callback_data="side_menu")],
     ])
 
 def market_choice_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📈 Futures", callback_data="market_Futures"), InlineKeyboardButton("💎 Spot", callback_data="market_Spot")],
-        [InlineKeyboardButton("⬅️ Back", callback_data="market_back")],
+        [InlineKeyboardButton("⬅️ رجوع", callback_data="market_back")],
     ])
 
 def order_type_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("⚡ Market", callback_data="type_MARKET")],
-        [InlineKeyboardButton("🎯 Limit", callback_data="type_LIMIT")],
-        [InlineKeyboardButton("🚨 Stop Market", callback_data="type_STOP_MARKET")],
+        [InlineKeyboardButton("⚡ دخول بسعر السوق MARKET — يُكمل في صفحة Web", callback_data="type_MARKET")],
+        [InlineKeyboardButton("🎯 دخول بسعر محدد LIMIT", callback_data="type_LIMIT")],
+        [InlineKeyboardButton("🚨 دخول عند الاختراق STOP_MARKET", callback_data="type_STOP_MARKET")],
     ])
 
 def review_final_keyboard(review_token: str, *, paper_only: bool = False, no_channels: bool = False) -> InlineKeyboardMarkup:
     """Review action for normal publishing or for a paper save without channels."""
     short_token = review_token[:12]
     ns = CallbackNamespace.RECOMMENDATION
-    notes = InlineKeyboardButton("📝 إضافة ملاحظات Add Notes", callback_data=CallbackBuilder.create(ns, "add_notes", short_token))
-    channels = InlineKeyboardButton("📢 اختيار القنوات Select Channels", callback_data=CallbackBuilder.create(ns, "choose_channels", short_token))
-    label = "✅ حفظ الحالة الورقية" if paper_only else "✅ النشر الآن Publish Now"
+    notes = InlineKeyboardButton("📝 إضافة ملاحظات", callback_data=CallbackBuilder.create(ns, "add_notes", short_token))
+    channels = InlineKeyboardButton("📢 اختيار القنوات", callback_data=CallbackBuilder.create(ns, "choose_channels", short_token))
+    label = "✅ حفظ الحالة الورقية" if paper_only else "✅ اعتماد ونشر"
     actions = [] if no_channels and not paper_only else [[InlineKeyboardButton(label, callback_data=CallbackBuilder.create(ns, "publish", short_token))]]
-    return InlineKeyboardMarkup([
-        *actions,
-        [notes] if paper_only else [channels, notes],
-        [InlineKeyboardButton("❌ إلغاء الإنشاء Cancel Creation", callback_data=CallbackBuilder.create(ns, "cancel", short_token))],
-    ])
+    rows = [*actions]
+    if no_channels and not paper_only:
+        rows.append([InlineKeyboardButton("🔗 اربط قناة", callback_data=CallbackBuilder.create(ns, "link_channel", short_token)),
+                     InlineKeyboardButton("💾 حفظ مسودة", callback_data=CallbackBuilder.create(ns, "save_draft", short_token))])
+    rows.append([notes] if paper_only else [channels, notes])
+    rows.append([InlineKeyboardButton("❌ إلغاء الإنشاء", callback_data=CallbackBuilder.create(ns, "cancel", short_token))])
+    return InlineKeyboardMarkup(rows)
 
 def build_channel_picker_keyboard(review_token: str, channels: Iterable[Any], selected_ids: Set[int], page: int = 1, per_page: int = 6) -> InlineKeyboardMarkup:
     """Builds the paginated channel selection keyboard using CallbackBuilder."""
@@ -693,8 +713,8 @@ def build_channel_picker_keyboard(review_token: str, channels: Iterable[Any], se
             tg_chat_id = int(_get_attr(ch, 'telegram_channel_id', 0))
             if not tg_chat_id: 
                 continue
-            label = _truncate_text(_get_attr(ch, 'title') or "قناة بلا عنوان", 25)
-            status = "✅" if tg_chat_id in selected_ids else ("⬜" if _get_attr(ch, 'is_active', False) else "❌")
+            label = _get_attr(ch, 'title') or "قناة بلا عنوان"
+            status = "✅" if tg_chat_id in selected_ids else ("⬜" if _get_attr(ch, 'is_active', False) else "⛔ غير مفعّلة للنشر —")
             callback_data = CallbackBuilder.create(ns, CallbackAction.TOGGLE, short_token, tg_chat_id, page)
             rows.append([InlineKeyboardButton(f"{status} {label}", callback_data=callback_data)])
         
@@ -718,15 +738,15 @@ def build_channel_picker_keyboard(review_token: str, channels: Iterable[Any], se
                 logger.debug("picker: unlisted-id check skipped error_type=%s", type(_exc).__name__)
         selected_count = len(selected_ids)
         unlisted_count = sum(1 for _i in selected_ids if _i not in listed_ids)
-        review_label = f"🔎 مراجعة المختارة Review Selected ({selected_count})" + (f" ⚠️ {unlisted_count} غير مدرجة unlisted" if unlisted_count else "")
+        review_label = f"🔎 مراجعة المختارة ({selected_count})" + (f" ⚠️ {unlisted_count} غير مدرجة" if unlisted_count else "")
         rows.append([
             InlineKeyboardButton(review_label, callback_data=CallbackBuilder.create(ns, CallbackAction.CONFIRM, short_token)),
-            InlineKeyboardButton("⬅️ العودة للمراجعة Back to Review", callback_data=CallbackBuilder.create(ns, CallbackAction.BACK, short_token))
+            InlineKeyboardButton("⬅️ العودة للمعاينة", callback_data=CallbackBuilder.create(ns, CallbackAction.BACK, short_token))
         ])
         return InlineKeyboardMarkup(rows)
     except Exception as e:
         logger.error("Error building channel picker: error_type=%s", type(e).__name__)
-        return InlineKeyboardMarkup([[InlineKeyboardButton("❌ خطأ — العودة للمراجعة Back to Review", callback_data=CallbackBuilder.create(CallbackNamespace.PUBLICATION, CallbackAction.BACK, review_token[:12]))]])
+        return InlineKeyboardMarkup([[InlineKeyboardButton("❌ خطأ — العودة للمعاينة", callback_data=CallbackBuilder.create(CallbackNamespace.PUBLICATION, CallbackAction.BACK, review_token[:12]))]])
 
 CHANNEL_RECORD_LABEL = "🛡️ سجل التوصية"
 # Back-compat name: the record button reuses the existing analysis destination.
@@ -785,18 +805,18 @@ def build_subscription_keyboard(channel_link: Optional[str]) -> Optional[InlineK
 def build_close_options_keyboard(rec_id: int) -> InlineKeyboardMarkup:
     ns = CallbackNamespace.RECOMMENDATION
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📉 Close at Market", callback_data=CallbackBuilder.create(ns, "close_market", rec_id))],
-        [InlineKeyboardButton("✍️ Close at Price", callback_data=CallbackBuilder.create(ns, "close_manual", rec_id))],
+        [InlineKeyboardButton("📉 إغلاق بسعر السوق", callback_data=CallbackBuilder.create(ns, "close_market", rec_id))],
+        [InlineKeyboardButton("✍️ إغلاق بسعر أكتبه", callback_data=CallbackBuilder.create(ns, "close_manual", rec_id))],
         # (Back button added by caller)
     ])
 
 def build_trade_data_edit_keyboard(rec_id: int) -> InlineKeyboardMarkup:
     ns = CallbackNamespace.RECOMMENDATION
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("💰 Edit Entry Price", callback_data=CallbackBuilder.create(ns, "edit_entry", rec_id))],
-        [InlineKeyboardButton("🛑 Edit Stop Loss", callback_data=CallbackBuilder.create(ns, "edit_sl", rec_id))],
-        [InlineKeyboardButton("🎯 Edit Targets", callback_data=CallbackBuilder.create(ns, "edit_tp", rec_id))],
-        [InlineKeyboardButton("📝 Edit Notes", callback_data=CallbackBuilder.create(ns, "edit_notes", rec_id))],
+        [InlineKeyboardButton("💰 تعديل سعر الدخول", callback_data=CallbackBuilder.create(ns, "edit_entry", rec_id))],
+        [InlineKeyboardButton("🛑 تعديل وقف الخسارة", callback_data=CallbackBuilder.create(ns, "edit_sl", rec_id))],
+        [InlineKeyboardButton("🎯 تعديل الأهداف", callback_data=CallbackBuilder.create(ns, "edit_tp", rec_id))],
+        [InlineKeyboardButton("📝 تعديل الملاحظات", callback_data=CallbackBuilder.create(ns, "edit_notes", rec_id))],
         # (Back button added by caller)
     ])
 
@@ -807,12 +827,12 @@ def build_exit_management_keyboard(rec: RecommendationEntity) -> InlineKeyboardM
     ns = CallbackNamespace.EXIT_STRATEGY
 
     keyboard = [
-        [InlineKeyboardButton("⚖️ Move SL to Breakeven", callback_data=CallbackBuilder.create(ns, "move_to_be", rec_id))],
-        [InlineKeyboardButton("🔒 Set Fixed Profit Stop", callback_data=CallbackBuilder.create(ns, "set_fixed", rec_id))],
-        [InlineKeyboardButton("📈 Set Trailing Stop", callback_data=CallbackBuilder.create(ns, "set_trailing", rec_id))],
+        [InlineKeyboardButton("⚖️ نقل الوقف إلى التعادل", callback_data=CallbackBuilder.create(ns, "move_to_be", rec_id))],
+        [InlineKeyboardButton("🔒 وقف ربح ثابت", callback_data=CallbackBuilder.create(ns, "set_fixed", rec_id))],
+        [InlineKeyboardButton("📈 وقف متحرك", callback_data=CallbackBuilder.create(ns, "set_trailing", rec_id))],
     ]
     if is_strategy_active:
-        keyboard.append([InlineKeyboardButton("❌ Cancel Active Strategy", callback_data=CallbackBuilder.create(ns, "cancel", rec_id))])
+        keyboard.append([InlineKeyboardButton("❌ إلغاء الاستراتيجية الحالية", callback_data=CallbackBuilder.create(ns, "cancel", rec_id))])
     
     # (Back button added by caller)
     return InlineKeyboardMarkup(keyboard)
@@ -821,9 +841,9 @@ def build_partial_close_keyboard(rec_id: int) -> InlineKeyboardMarkup:
     """Builds the partial close keyboard using CallbackBuilder."""
     ns = CallbackNamespace.RECOMMENDATION
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("💰 Close 25%", callback_data=CallbackBuilder.create(ns, CallbackAction.PARTIAL, rec_id, "25"))],
-        [InlineKeyboardButton("💰 Close 50%", callback_data=CallbackBuilder.create(ns, CallbackAction.PARTIAL, rec_id, "50"))],
-        [InlineKeyboardButton("✍️ Custom %", callback_data=CallbackBuilder.create(ns, "partial_close_custom", rec_id))],
+        [InlineKeyboardButton("💰 إغلاق 25%", callback_data=CallbackBuilder.create(ns, CallbackAction.PARTIAL, rec_id, "25"))],
+        [InlineKeyboardButton("💰 إغلاق 50%", callback_data=CallbackBuilder.create(ns, CallbackAction.PARTIAL, rec_id, "50"))],
+        [InlineKeyboardButton("✍️ نسبة أكتبها", callback_data=CallbackBuilder.create(ns, "partial_close_custom", rec_id))],
         # (Back button added by caller)
     ])
 # --- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/interfaces/telegram/keyboards.py ---

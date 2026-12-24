@@ -113,12 +113,12 @@ async def test_full_notes_are_rendered_before_confirmation(review, monkeypatch, 
     calls = []
 
     async def text(msg, **kwargs):
-        if 'الملاحظات (' in msg and display_fails:
-            raise RuntimeError('fixture delivery failure')
         calls.append(('notes', msg))
 
     async def html(msg, **kwargs):
-        calls.append(('card', kwargs['reply_markup']))
+        if display_fails:
+            raise RuntimeError('fixture delivery failure')
+        calls.append(('card', msg))
 
     message = SimpleNamespace(reply_text=text, reply_html=html)
     context = SimpleNamespace(user_data={telegram.DRAFT_KEY: draft})
@@ -133,9 +133,10 @@ async def test_full_notes_are_rendered_before_confirmation(review, monkeypatch, 
         assert state == telegram.AWAITING_PRICES and FIXED_REVIEW_KEY not in draft
         assert len(calls) == 1 and 'لم يُتح التأكيد' in calls[0][1]
     else:
+        # D face: long notes are declared on the one preview and kept whole
+        # in the signed record, never scattered as extra messages.
         assert state == telegram.AWAITING_REVIEW and calls[-1][0] == 'card'
-        assert all(kind == 'notes' for kind, _ in calls[:-1])
-        assert ''.join(msg.split('\n', 1)[1] for _, msg in calls[:-1]) == draft['notes']
+        assert len(calls) == 1 and 'ملاحظاتك الطويلة محفوظة كاملة' in calls[0][1]
         envelope = draft[FIXED_REVIEW_KEY]
         assert envelope['preview']['notes'] == draft['notes']
         binding.verify_recommendation_preview(settings.API_KEY, envelope['preview_token'], ACTOR, draft)
@@ -170,14 +171,14 @@ async def test_final_review_copy_matches_the_server_selected_mode(review, monkey
     actions = {button.text for row in keyboard for button in row}
     if paper_only:
         assert 'حالة ورقية، تُحفظ دون نشر في القنوات.' in rendered
-        assert 'القنوات المراجعة: لا توجد' in rendered
-        assert 'جاهز للنشر؟ Ready to publish?' not in rendered
+        assert 'حالة ورقية' in rendered
+        assert 'اعتماد ونشر' not in rendered
         assert '✅ حفظ الحالة الورقية' in actions
-        assert '✅ النشر الآن Publish Now' not in actions and '📢 اختيار القنوات Select Channels' not in actions
+        assert '✅ اعتماد ونشر' not in actions and '📢 اختيار القنوات' not in actions
     else:
-        assert '📤 <i>جاهز للنشر؟ Ready to publish?</i>' in rendered
+        assert 'معاينة واحدة' in rendered and 'يُضاف عند التسليم' in rendered
         assert 'حالة ورقية' not in rendered
-        assert '✅ النشر الآن Publish Now' in actions and '📢 اختيار القنوات Select Channels' in actions
+        assert '✅ اعتماد ونشر' in actions and '📢 اختيار القنوات' in actions
     assert db.query(Recommendation).count() == db.query(PublicationDelivery).count() == 0
 
 

@@ -22,27 +22,28 @@ _REASONS = {
 
 def _hm(iso: Any) -> str:
     try:
-        return datetime.fromisoformat(str(iso)).astimezone(timezone.utc).strftime("%m-%d %H:%M")
-    except (TypeError, ValueError):
-        return "—"
+        from zoneinfo import ZoneInfo
+        return datetime.fromisoformat(str(iso)).astimezone(ZoneInfo("Asia/Aden")).strftime("%m-%d %H:%M")
+    except Exception:
+        return "وقت غير مثبت"
 
 
 def _dur(minutes: Any) -> str:
     if minutes is None:
-        return "—"
+        return "غير محسوبة"
     m = int(minutes)
     d, rem = divmod(m, 1440)
     h, mm = divmod(rem, 60)
-    return " ".join(p for p in (f"{d}ي" if d else "", f"{h}س" if h else "", f"{mm}د" if mm or not (d or h) else "") if p)
+    return " ".join(p for p in (f"{d} يوم" if d else "", f"{h} ساعة" if h else "", f"{mm} دقيقة" if mm or not (d or h) else "") if p)
 
 
 def _n(value: Any, suffix: str = "", signed: bool = False) -> str:
     if value is None:
-        return "—"
+        return "غير محسوب"
     try:
         v = float(value)
     except (TypeError, ValueError):
-        return "—"
+        return "غير محسوب"
     return f"{v:+.2f}{suffix}" if signed else f"{v:.2f}{suffix}"
 
 
@@ -112,8 +113,7 @@ def render_result_card(model: Mapping[str, Any], *, detail: bool = True) -> str:
     # Stage 6: general first, then the four axes by name. No internal codes.
     if model.get("summary_ar"):
         lines.append(f"<b>{escape(str(model['summary_ar']))}</b>")
-    lines.append("<b>الحالة:</b>")
-    status_line = f"القياس: {_STATUS.get(status, '—')}"
+    status_line = f"الحالة: {_STATUS.get(status, 'حالة غير مصنفة في السجل')}"
     if status == "OPEN" and model.get("complete") is True:
         status_line += " · اكتمل تحقق كامل الحصص في المحاكاة"
     lines += [status_line]
@@ -121,7 +121,6 @@ def render_result_card(model: Mapping[str, Any], *, detail: bool = True) -> str:
         lines.extend(_caveat_lines(model.get("caveats") or ()))
         return "\n".join(lines)
     availability = model["availability"]
-    lines.append("<b>المال:</b>")
     if model.get("pnl_undecided"):
         # Multi-leg entry with no stated weights: no aggregate financial result exists. Never print a P/L that
         # contradicts the "undecided" line; the number shown is the first touched level only (Waffar #24).
@@ -149,7 +148,6 @@ def render_result_card(model: Mapping[str, Any], *, detail: bool = True) -> str:
         if str(w).startswith("⚠️"):
             lines.append(str(w))
     _dist = (model.get("axes") or {}).get("distribution") or {}
-    lines.append("<b>التوزيع:</b>")
     if _dist.get("basis_ar"):
         lines.append(str(_dist["basis_ar"]))
     if _dist.get("residual_pct") not in (None, "0.00", "0.0"):
@@ -173,8 +171,8 @@ def render_result_card(model: Mapping[str, Any], *, detail: bool = True) -> str:
             str(_mp.get("market") or "").upper(), "سعر تجميعي")
         lines.append(
             f"سعر السوق: {escape(str(_mp.get('symbol') or ''))} · {_market_ar} · "
-            f"<code>{escape(str(_mp['price']))}</code> · المصدر {escape(str(_mp.get('source') or '—'))}"
-            f" · وقت الرصد {escape(str(_mp.get('observed_at') or '—'))}")
+            f"<code>{escape(str(_mp['price']))}</code> · المصدر {escape(str(_mp.get('source') or 'مصدر غير مثبت'))}"
+            f" · وقت الرصد {escape(_hm(_mp.get('observed_at')))} بتوقيت عدن")
     _lev = valid_leverage(model.get("leverage"))
     _pnl = float(model["value"]) if _lev and _n(model.get("value")) != "—" and not model.get("pnl_undecided") and availability in {"MEASURED", "PARTIAL_REALIZED_ONLY"} else None
     if _pnl is not None:
@@ -196,13 +194,13 @@ def render_result_card(model: Mapping[str, Any], *, detail: bool = True) -> str:
     if model.get("entry_planned") and model.get("entry_price") and str(model["entry_planned"]) != str(model["entry_price"]):
         lines.append(f"الدخول: المكتوب <code>{escape(str(model['entry_planned']))}</code> · المنفذ <code>{escape(str(model['entry_price']))}</code>")
     lines.append(f"المدة من الدخول: <code>{_dur(model.get('duration_min'))}</code> · الوصول للدخول بعد <code>{_dur(model.get('time_to_entry_min'))}</code> من النشر")
-    lines += ["", "<b>الأحداث (من المحاكاة، UTC):</b>"]
+    lines += ["", "<b>الأحداث (من المحاكاة، بتوقيت عدن):</b>"]
     for e in model.get("timeline") or []:
         name = {"ENTRY": "🚪 الدخول", "ENTRY2": "🚪 الدخول الثاني", "SL": "🛑 وقف الخسارة"}.get(e["event"], f"🎯 {e['event']}")
         planned_tag = " (سعر مخطط)" if e.get("planned") else ""
-        lines.append(f"{_hm(e.get('time'))} {name} <code>{escape(str(e.get('price') or '—'))}</code>{planned_tag}")
+        lines.append(f"{_hm(e.get('time'))} {name} <code>{escape(str(e.get('price') or 'سعر غير مثبت'))}</code>{planned_tag}")
     if model.get("targets"):
-        lines += ["", "<b>الإصابات — الأهداف:</b>"]
+        lines += ["", "<b>الأهداف:</b>"]
         for t in model["targets"]:
             mark = f"✅ بعد {_dur(t.get('minutes_from_entry'))}" if t.get("hit") else "⏳ لم يُلمس"
             share = f" · الحصة {t['share_pct']}%" if t.get("share_pct") is not None else ""
@@ -213,16 +211,16 @@ def render_result_card(model: Mapping[str, Any], *, detail: bool = True) -> str:
     if not detail:
         lines += ["", "التفاصيل والمنهج خلف «فتح التحليل»."]
     elif model.get("candles_used"):
-        lines += ["", f"أقصى ربح غير محقق MFE (تقريبي، يشمل شمعة الدخول): <code>{_n(model.get('mfe_pct'), '%')}</code> · <code>{_n(model.get('mfe_r'), 'R')}</code> ({_hm(model.get('mfe_time'))})",
-                  f"أقصى تراجع MAE: <code>{_n(model.get('mae_pct'), '%')}</code> · <code>{_n(model.get('mae_r'), 'R')}</code> ({_hm(model.get('mae_time'))})"]
+        lines += ["", f"أقصى ربح غير محقق أثناء الصفقة (تقريبي، يشمل شمعة الدخول): <code>{_n(model.get('mfe_pct'), '%')}</code> · <code>{_n(model.get('mfe_r'), 'R')}</code> ({_hm(model.get('mfe_time'))} بتوقيت عدن)",
+                  f"أقصى تراجع أثناء الصفقة: <code>{_n(model.get('mae_pct'), '%')}</code> · <code>{_n(model.get('mae_r'), 'R')}</code> ({_hm(model.get('mae_time'))} بتوقيت عدن)"]
         try:
             _over = float(model.get("mae_r")) > 1.0001
         except (TypeError, ValueError):
             _over = False
         if _over:
-            lines.append("ℹ️ MAE أكبر من مسافة الوقف (أكثر من 1R): قياس تراجع فقط، لا يثبت طبيعة الوقف ولا شرط إغلاقه")
+            lines.append("ℹ️ أقصى التراجع أكبر من مسافة الوقف (أكثر من 1R): قياس تراجع فقط، لا يثبت طبيعة الوقف ولا شرط إغلاقه")
     else:
-        lines += ["", "MFE/MAE: غير متاحة (لا شموع محفوظة لهذه النافذة)"]
+        lines += ["", "أقصى ربح وتراجع أثناء الصفقة: لا شموع محفوظة لهذه النافذة فلا يُحسبان"]
     if model.get("time_to_first_target_min") is not None:
         lines.append(f"الوصول لأول هدف بعد: <code>{_dur(model.get('time_to_first_target_min'))}</code>")
     if detail and model.get("ambiguity_count"):
@@ -230,13 +228,13 @@ def render_result_card(model: Mapping[str, Any], *, detail: bool = True) -> str:
     if model.get("verdict"):
         kind, why = model["verdict"]
         tail = _claim_tail(why)
-        lines.append(f"<b>الادعاء مقابل القياس:</b> {_VERDICT.get(kind, '—')}" + (f" ({escape(tail)})" if tail else ""))
+        lines.append(f"<b>الادعاء مقابل القياس:</b> {_VERDICT.get(kind, 'حكم غير مصنف')}" + (f" ({escape(tail)})" if tail else ""))
         if model.get("declared_pct") is not None:
             lines.append(f"النتيجة المعلنة في المصدر: <code>{_n(model.get('declared_pct'), '%', True)}</code> · نتيجة المحاكاة (بنسب الإغلاق المذكورة): <code>{_n(model.get('value'), '%', True)}</code> (رقمان منفصلان؛ لا يُدمجان)")
         _cmp = model.get("claim_comparison") or {}
         if _cmp:
-            _ev = {"AGREE": "الحدث متوافق", "DIFFER": "الحدث مختلف", "UNVERIFIABLE": "الحدث غير قابل للتحقق"}.get(_cmp.get("event_verdict"), "—")
-            _mag = {"AGREE": "المقدار متوافق ضمن التسامح المعلن", "DIFFER": "المقدار مختلف", "UNVERIFIABLE": "المقدار غير قابل للتحقق"}.get(_cmp.get("magnitude_verdict"), "—")
+            _ev = {"AGREE": "الحدث متوافق", "DIFFER": "الحدث مختلف", "UNVERIFIABLE": "الحدث غير قابل للتحقق"}.get(_cmp.get("event_verdict"), "الحدث غير مصنف")
+            _mag = {"AGREE": "المقدار متوافق ضمن التسامح المعلن", "DIFFER": "المقدار مختلف", "UNVERIFIABLE": "المقدار غير قابل للتحقق"}.get(_cmp.get("magnitude_verdict"), "المقدار غير مصنف")
             _ev_tail = _claim_tail(str(_cmp.get("event_reason") or ""))
             _mag_tail = ("لم يثبت أن نسبة المصدر عائد سعري بلا رافعة كأساس قياسنا"
                          if _cmp.get("magnitude_reason") == "BASIS_UNPROVEN_LEVERAGE_OR_PRICE" else "")

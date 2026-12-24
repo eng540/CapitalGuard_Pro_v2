@@ -25,8 +25,13 @@ def _term(value, *, field):
 
 
 def _target_levels(targets):
+    # An unstated share (None, or the key absent) stays None in the monitoring
+    # token: distinct from a written 0 at trigger build, hit recording and
+    # edit-preservation alike, never silently rewritten as zero.
     return tuple((_term(target.get('price'), field=f'targets[{index}].price'),
-                  _term(target.get('close_percent') or 0, field=f'targets[{index}].close_percent'))
+                  None if target.get('close_percent') is None
+                  else _term(target.get('close_percent'),
+                             field=f'targets[{index}].close_percent'))
                  for index, target in enumerate(targets or (), 1))
 
 
@@ -137,8 +142,14 @@ def _recorded_slot(hit, native_hits, native_partials):
             return None
         price = _exact_text_number(entry.get('price'), field='scalar_target_commit.price')
         actual = _exact_text_number(entry.get('partial_close_percent'), field='scalar_target_commit.partial_close_percent')
-        declared = _exact_text_number(entry.get('declared_close_percent'), field='scalar_target_commit.declared_close_percent')
-        if (price is None or price <= 0 or actual is None or declared is None or not 0 <= actual <= declared <= 100
+        # declared_close_percent is explicitly null for an unstated share;
+        # that proves the slot only with no partial close recorded for it.
+        declared_raw = entry.get('declared_close_percent')
+        declared = (None if declared_raw is None else
+                    _exact_text_number(declared_raw, field='scalar_target_commit.declared_close_percent'))
+        if (price is None or price <= 0 or actual is None
+                or (declared is None and (declared_raw is not None or actual != 0))
+                or (declared is not None and not 0 <= actual <= declared <= 100)
                 or _term(data.get('price'), field='hit.price') != _term(float(price), field='hit.price_projection')):
             return None
         return price, declared

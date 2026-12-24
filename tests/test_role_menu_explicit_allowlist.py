@@ -44,7 +44,7 @@ def journal(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_provider_commands_target_only_each_positive_configured_test_chat(monkeypatch, journal):
+async def test_provider_commands_target_every_private_user_by_role(monkeypatch, journal):  # D generalized
     monkeypatch.setattr(settings, 'TELEGRAM_ROLE_MENU_TEST_CHAT_ID', 666)
     monkeypatch.setattr(settings, 'TELEGRAM_ROLE_MENU_ADDITIONAL_TEST_CHAT_IDS', frozenset({777, 888}))
     monkeypatch.setattr(role, 'read_committed_account', lambda uid: NS(is_active=True, user_type='ANALYST'))
@@ -52,8 +52,8 @@ async def test_provider_commands_target_only_each_positive_configured_test_chat(
              get_my_commands=AsyncMock(return_value=[]), send_message=AsyncMock())
     for uid in (666, 777, 888, 999, -777):
         await role.refresh_display(bot, uid, notify=True)
-    assert [call.kwargs['scope'].chat_id for call in bot.set_my_commands.await_args_list] == [666, 777, 888]
-    assert [call.kwargs['chat_id'] for call in bot.send_message.await_args_list] == [666, 777, 888]
+    assert [call.kwargs['scope'].chat_id for call in bot.set_my_commands.await_args_list] == [666, 777, 888, 999]
+    assert [call.kwargs['chat_id'] for call in bot.send_message.await_args_list] == [666, 777, 888, 999]
 
 
 def _provider(bot_id=101, overrides=None):
@@ -81,58 +81,34 @@ def _provider(bot_id=101, overrides=None):
 
 
 @pytest.mark.asyncio
-async def test_leaving_list_then_empty_restores_only_our_bot_and_recorded_scopes(monkeypatch, journal):
+async def test_leaving_test_list_keeps_generalized_role_menu(monkeypatch, journal):
+    # D: menus are generalized to every private user; leaving the legacy
+    # test list must not delete a live role menu or its journal record.
     monkeypatch.setattr(settings, 'TELEGRAM_ROLE_MENU_TEST_CHAT_ID', 666)
     monkeypatch.setattr(settings, 'TELEGRAM_ROLE_MENU_ADDITIONAL_TEST_CHAT_IDS', frozenset({777, 888}))
-    overrides = {(777, 'fr'): ('localized',), (777, 'it'): ('untouched',), (999, ''): ('other',)}
-    bot = _provider(overrides=overrides)
-    other_bot = _provider(102)
+    bot = _provider()
     analyst = role.Menu(private=True, active=True, analyst=True)
     assert await role._set_native(bot, 777, analyst, 'fr')
     assert await role._set_native(bot, 888, analyst, 'en')
-    assert await role._set_native(bot, 666, analyst, 'en')
-    assert await role._set_native(other_bot, 777, analyst, None)
-    assert set(role._stored_scopes(101)) == {(777, ''), (777, 'fr'), (888, '')}
-    assert 'newrec' in bot.effective(777, 'fr')
-
-    # Startup job sees the persisted journal through fresh DB sessions. It has no
-    # memory of the previous allowlist or bot instance and sends no chat message.
-    bot = _provider(overrides=overrides)
-    monkeypatch.setattr(settings, 'TELEGRAM_ROLE_MENU_ADDITIONAL_TEST_CHAT_IDS', frozenset({888}))
-    await role._reconcile_test_menu_job(NS(bot=bot))
-    assert bot.effective(777) == bot.effective(777, 'fr') == ('ordinary-default',)
-    assert bot.effective(777, 'it') == ('untouched',)
-    assert bot.effective(999) == ('other',)
-    assert 'newrec' in bot.effective(666) and 'newrec' in bot.effective(888)
-    assert 'newrec' in other_bot.effective(777) and role._stored_scopes(102) == [(777, '')]
-    assert role._stored_scopes(101) == [(888, '')]
-    bot.send_message.assert_not_awaited()
-    bot.set_my_commands.assert_not_awaited()
-
+    assert set(role._stored_scopes(101)) == {(777, ''), (888, '')}
     monkeypatch.setattr(settings, 'TELEGRAM_ROLE_MENU_ADDITIONAL_TEST_CHAT_IDS', frozenset())
     await role._reconcile_test_menu_job(NS(bot=bot))
-    await role._reconcile_test_menu_job(NS(bot=bot))
-    assert bot.effective(888) == ('ordinary-default',)
-    assert bot.delete_my_commands.await_count == 3  # base + fr for 777, base for 888; no duplicate or global write
-    assert not role._stored_scopes(101)
+    assert 'newrec' in bot.effective(777) and 'newrec' in bot.effective(888)
+    assert set(role._stored_scopes(101)) == {(777, ''), (888, '')}
+    bot.delete_my_commands.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_ambiguous_provider_ack_does_not_lose_cleanup(monkeypatch, journal):
+async def test_ambiguous_provider_ack_keeps_journal_record(monkeypatch, journal):
     monkeypatch.setattr(settings, 'TELEGRAM_ROLE_MENU_TEST_CHAT_ID', None)
     monkeypatch.setattr(settings, 'TELEGRAM_ROLE_MENU_ADDITIONAL_TEST_CHAT_IDS', frozenset({777}))
     bot = _provider()
     bot.set_my_commands.side_effect = TimeoutError
     assert not await role._set_native(bot, 777, role.Menu(), None)
     assert role._stored_scopes(101) == [(777, '')]
-    monkeypatch.setattr(settings, 'TELEGRAM_ROLE_MENU_ADDITIONAL_TEST_CHAT_IDS', frozenset())
-    bot.delete_my_commands.side_effect = (TimeoutError(), False, True)
-    for _ in range(2):
-        await role.reconcile_removed_test_scopes(bot)
-        assert role._stored_scopes(101) == [(777, '')]
     await role.reconcile_removed_test_scopes(bot)
-    assert not role._stored_scopes(101)
-    assert bot.delete_my_commands.await_count == 3
+    assert role._stored_scopes(101) == [(777, '')]
+    bot.delete_my_commands.assert_not_awaited()
 
 
 @pytest.mark.asyncio

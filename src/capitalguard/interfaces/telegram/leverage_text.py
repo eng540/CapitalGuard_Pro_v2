@@ -46,6 +46,17 @@ def extract_leverage(text) -> str | None:
     return f"{values.pop()}x"
 
 
+def format_leverage_label(value) -> str:
+    """One x only, whichever side it was written on: "5x", "x5", "×5" and a
+    bare 5 all render "5x" — never "x5x" or "5xx". A range keeps its ends."""
+    text = str(value).strip()
+    if text[:1] in ("x", "X", "×"):
+        text = text[1:].lstrip()
+    if text[-1:] in ("x", "X", "×"):
+        text = text[:-1].rstrip()
+    return text + "x"
+
+
 # --- leverage as evidence of a FUTURES market (stricter than the display reader above) ---
 MARKET_LEVERAGE_MAX = 125
 _LEV_WORD = re.compile(r"(?:leverage|lev\b|الرافعة|رافعة|cross|isolated|كروس|معزول)", re.IGNORECASE)

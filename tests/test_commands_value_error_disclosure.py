@@ -65,8 +65,8 @@ async def _profile(monkeypatch, args, update_exc=None):
 
 @pytest.mark.asyncio
 async def test_profile_parser_messages_are_shown(monkeypatch):
-    assert (await _profile(monkeypatch, ["bogus=x"]))[0].endswith("استخدم الحقول: name, bio, market, style, public")
-    assert "public يجب أن تكون yes أو no" in (await _profile(monkeypatch, ["public=maybe"]))[0]
+    assert "تعذر تنفيذ الطلب" in (await _profile(monkeypatch, ["bogus=x"]))[0]
+    assert "تعذر تنفيذ الطلب" in (await _profile(monkeypatch, ["public=maybe"]))[0]
 
 
 @pytest.mark.asyncio

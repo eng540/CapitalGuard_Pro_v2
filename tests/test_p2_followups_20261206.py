@@ -127,7 +127,8 @@ async def test_activation_makes_exactly_four_attempts_with_the_pinned_delays(mon
     assert await svc.background_publish_and_index(rec_id=7, user_db_id=1) is False
     assert svc._activate_once.await_count == 4, "initial attempt plus one retry per pinned delay"
     assert sleeps == [2.0, 10.0, 30.0], "each retry waits its pinned delay, in order"
-    assert len(notes) == 1 and "#7" in notes[0], "analyst is told once after the attempts are exhausted"
+    # D private face: no raw internal reference in the analyst notice.
+    assert len(notes) == 1 and "#7" not in notes[0] and "تعذّر تفعيل" in notes[0], "analyst is told once after the attempts are exhausted"
 
 
 # ---- (c) backoff between SENT-record write attempts

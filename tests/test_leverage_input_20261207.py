@@ -320,9 +320,9 @@ def test_review_text_shows_leverage_when_in_draft():
     draft = {"asset": "BTCUSDT", "side": "LONG", "entry": Decimal("60000"), "stop_loss": Decimal("59000"),
              "targets": [{"price": Decimal("61000"), "close_percent": 100}], "leverage_x": 20}
     text = ui_texts.build_review_text_with_price(draft)
-    assert "الرافعة: <b>20x</b>" in text
+    assert "20x" in text and "20xx" not in text  # face 2k market line
     text_none = ui_texts.build_review_text_with_price({k: v for k, v in draft.items() if k != "leverage_x"})
-    assert "الرافعة" not in text_none
+    assert "20x" not in text_none
 
 
 # ---- 7. stored leverage feeds the labeled margin view beside the unlevered result ----
@@ -460,7 +460,7 @@ def test_quick_command_spaced_out_of_range_rejects():
 def test_log_review_text_shows_leverage():
     from capitalguard.interfaces.telegram import log_handler
     text = log_handler._review_text(dict(_FWD_DATA, leverage_x=20))
-    assert "الرافعة: <b>20x</b>" in text
+    assert "20x" in text and "20xx" not in text  # face 2k market line
     assert "الرافعة" not in log_handler._review_text(dict(_FWD_DATA))
 
 

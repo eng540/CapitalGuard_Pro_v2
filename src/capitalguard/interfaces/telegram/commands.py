@@ -26,6 +26,7 @@ from .keyboards import VISUAL_CREATOR_ENTRY_TEXT
 from .owner_web_app_menu import configured_web_app_origin
 from .auth import require_active_user, require_analyst_user
 from .privacy_notice import before_start_storage, privacy_cmd, send_privacy_notice
+from . import private_face as pf
 from . import role_menu
 from capitalguard.application.services.trade_service import TradeService
 from capitalguard.application.services.plan_source_access import authorize_plan_source, carries_plan
@@ -58,15 +59,15 @@ def get_main_menu_keyboard(is_analyst: bool = False, is_admin: bool = False, *, 
         # Send the existing private bot entry text; /newrec's menu then offers the
         # existing signed inline Web App and all other methods.
         keyboard.append([KeyboardButton(VISUAL_CREATOR_ENTRY_TEXT)])
-        keyboard.append([KeyboardButton("📂 My Portfolio"), KeyboardButton("/channels")])
+        keyboard.append([KeyboardButton("📂 محفظتي"), KeyboardButton("/channels")])
     else:
-        keyboard.append([KeyboardButton("📂 My Portfolio"), KeyboardButton("📱 Web Portfolio")])
+        keyboard.append([KeyboardButton("📂 محفظتي"), KeyboardButton("📱 محفظة الويب")])
         if test_layout:
             keyboard.append([KeyboardButton("/mytrades"), KeyboardButton("/log")])
-        keyboard.append([KeyboardButton("💎 ترقية لمحلل (Upgrade)")])
-    keyboard.append([KeyboardButton("📚 /commands"), KeyboardButton("/help")])
+        keyboard.append([KeyboardButton("🎓 طلب الترقية إلى محلل")])
+    keyboard.append([KeyboardButton("📚 دليل الأوامر"), KeyboardButton("/help")])
     if is_admin and not test_layout:
-        keyboard.append([KeyboardButton("🛠️ /admin")])
+        keyboard.append([KeyboardButton("🛠️ لوحة الإدارة")])
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
 
 def keyboard_for_menu(menu):
@@ -79,12 +80,6 @@ async def _dispatch_menu(update, context, account, dispatch):
     user = role_menu.private_user(update)
     if user is None:
         await dispatch(role_menu.Menu(), None)
-        return
-    if not role_menu.is_test_menu_actor(user.id):
-        # Every user's authenticated private reply can show their role menu.
-        # Keep provider-side command writes limited to existing legacy scope.
-        menu = role_menu.menu_for(update, account)
-        await dispatch(menu, keyboard_for_menu(menu))
         return
     await role_menu.refresh_display(context.bot, user.id, language=getattr(user, 'language_code', None), dispatch=dispatch)
 
@@ -103,7 +98,7 @@ def get_portfolio_inline_keyboard() -> InlineKeyboardMarkup | None:
     if base_url is None:
         return None
     return InlineKeyboardMarkup([[InlineKeyboardButton(
-        "📱 Open Web Portfolio", web_app=WebAppInfo(url=f"{base_url}/portfolio"),
+        "📱 فتح محفظة الويب", web_app=WebAppInfo(url=f"{base_url}/portfolio"),
     )]])
 
 # --- Helper: Check Channel Membership (Enhanced) ---
@@ -448,17 +443,10 @@ async def _standard_start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
     is_subscribed = await _check_channel_membership(update, context, user.id, settings.TELEGRAM_CHAT_ID)
 
     if not is_subscribed:
-        invite_link = settings.TELEGRAM_CHANNEL_INVITE_LINK or "https://t.me/YourChannel"
-        msg = (
-            f"👋 Welcome, <b>{_h(user.first_name)}</b>!\n\n"
-            "🔒 <b>Access Restricted</b>\n"
-            "To use CapitalGuard, you must subscribe to our updates channel.\n"
-        )
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("📢 Join Channel", url=invite_link)],
-            [InlineKeyboardButton("🔄 Verify & Start", callback_data="verify_sub")]
-        ])
-        if (private_user := role_menu.private_user(update)) is not None and role_menu.is_test_menu_actor(private_user.id):
+        title = await pf.updates_channel_title(context.bot, settings.TELEGRAM_CHAT_ID)
+        msg, kb = pf.subscription_refusal(
+            title, pf.real_invite_link(settings.TELEGRAM_CHANNEL_INVITE_LINK))
+        if (private_user := role_menu.private_user(update)) is not None:
             await role_menu.clear_display(context.bot, private_user.id, language=getattr(private_user, 'language_code', None))
         await update.message.reply_html(msg, reply_markup=kb)
         return
@@ -479,92 +467,49 @@ async def _standard_start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
         is_admin = str(user.id) == str(getattr(settings, "TELEGRAM_ADMIN_CHAT_ID", ""))
         role_title = "محلل 🎓" if is_analyst else "متداول 💼"
         welcome = (
-            f"✅ <b>تم تفعيل الوصول</b>\n"
-            f"👤 الحساب: <b>{_h(user.first_name)}</b>\n"
-            f"🔰 الدور: <b>{role_title}</b>\n\n"
-            "جاهز لإدارة محفظتك."
+            f"✅ <b>أهلاً بك في CapitalGuard، {_h(user.first_name)}</b> — تم تفعيل الوصول.\n"
+            f"🔰 دورك: <b>{role_title}</b>\n\n"
+            + ("خطوتك التالية: ألصق نص توصية هنا لإنشائها الآن، أو افتح /newrec."
+               if is_analyst else "خطوتك التالية: محفظتك ومتابعاتك في /myportfolio.")
         )
         await update.message.reply_html(welcome, reply_markup=get_main_menu_keyboard(is_analyst, is_admin))
         return
 
     def welcome(menu):
-        role_title = 'محلل 🎓' if menu.analyst else 'متداول 💼' if menu.trader else 'غير محدد'
-        return (f'✅ <b>تم تفعيل الوصول</b>\n👤 الحساب: <b>{_h(user.first_name)}</b>\n'
-                f'🔰 الدور: <b>{role_title}</b>\n\nجاهز لإدارة محفظتك.')
+        if menu.owner:
+            role_title, nxt = 'مالك النظام 🛠️', 'خطوتك التالية: لوحة الإدارة من /admin، أو إنشاء توصية من القائمة.'
+        elif menu.analyst:
+            role_title, nxt = 'محلل 🎓', 'خطوتك التالية: ألصق نص توصية هنا لإنشائها الآن، أو افتح /newrec لطرق الإنشاء، ومنشوراتك في /myportfolio.'
+        else:
+            role_title, nxt = 'متداول 💼', 'خطوتك التالية: محفظتك ومتابعاتك في /myportfolio، وصفقاتك في /mytrades.'
+        return (f'✅ <b>أهلاً بك في CapitalGuard، {_h(user.first_name)}</b> — تم تفعيل الوصول.\n'
+                f'🔰 دورك: <b>{role_title}</b>\n\n{nxt}')
     await _reply_with_menu(update, context, welcome, account=db_user)
 
 
 @uow_transaction
 @require_active_user
 async def commands_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
-    """Discoverable role-based command directory; users do not need to memorize commands."""
-    is_analyst = db_user.user_type == UserType.ANALYST
-    is_admin = str(db_user.telegram_user_id) == str(getattr(settings, "TELEGRAM_ADMIN_CHAT_ID", ""))
-    lines = [
-        "<b>📚 دليل أوامر CapitalGuard</b>",
-        "",
-        "<b>الأوامر العامة</b>",
-        "/start — إعادة التشغيل والتحقق",
-        "/myportfolio: المحفظة وإدارة العناصر",
-        "/mytrades: ملخص صفقاتي الشخصية",
-        "/portfolio: فتح محفظة الويب",
-        "/export — تصدير CSV",
-        "/help — مساعدة مختصرة",
-        "/find_analysts — اكتشاف المحللين ومقارنة المؤهلين",
-        "/compare_analyst — مقارنة المحلل حسب القناة",
-        "أرسل أي رسالة قناة معاد توجيهها هنا — تدقيق تاريخي تلقائي",
-        "/historical_channels — عرض قنوات التدقيق التاريخي",
-        "/historical_forward_status — حالة الدفعة اليدوية الحالية",
-        "/historical_forward_start — مسار مراجعة تاريخية مضبوط",
+    """Role directory from the one inventory behind the native Telegram menu:
+    available commands only, restricted ones hidden, operations separated."""
+    menu = role_menu.menu_for(update, db_user)
+    if not menu.private:
+        await update.message.reply_html(role_menu.GROUP_GUIDE)
+        return
+    rows = [[InlineKeyboardButton("📂 محفظتي", callback_data="mgmt:hub"),
+             InlineKeyboardButton("❓ المساعدة", callback_data="pf:help")]]
+    if menu.analyst:
+        rows.insert(0, [InlineKeyboardButton("🚀 إنشاء توصية", callback_data="pf:newrec")])
+    elif menu.trader:
+        rows.append([InlineKeyboardButton("🎓 طلب الترقية إلى محلل", callback_data="upgrade:request")])
+    await update.message.reply_html(role_menu.directory(menu),
+                                    reply_markup=InlineKeyboardMarkup(rows))
 
-    ]
-    if is_analyst:
-        lines.extend([
-            "",
-            "<b>المحلل</b>",
-            "/newrec — إنشاء توصية محلل",
-            "/channels — إدارة القنوات",
-            "/events — أحداث توصية محددة",
-            "/analyst_profile — عرض/تعديل ملف المحلل",
-            "/historical_forward_one — استقبال رسالة واحدة مضبوط",
-            "/historical_forward_finish — مراجعة تجريبية دون إدخال",
-            "/historical_forward_cancel — إلغاء الدفعة دون إدخال بيانات",
-        ])
-    else:
-        lines.extend([
-            "",
-            "<b>المتداول</b>",
-            "/log — تسجيل صفقة شخصية",
-            "سجل صفقاتي — صفقات الإدخال المباشر",
-            "توصيات أتابعها — توصيات المحللين المتابعة",
-            "/events — سجل أحداث صفقة المتداول",
-        ])
-    if is_admin:
-        lines.extend([
-            "",
-            "<b>الإدارة</b>",
-            "/admin — لوحة الإدارة",
-            "/grantaccess &lt;user_id&gt;",
-            "/revokeaccess &lt;user_id&gt;",
-            "/makeanalyst &lt;user_id&gt;",
-            "/backup — نسخة احتياطية",
-            "إرسال ملف SQL — استرجاع بعد تأكيد مزدوج",
-        ])
-    from .admin_commands import _is_admin_private_user
-
-    if _is_admin_private_user(update):
-        lines.extend([
-            "",
-            "<b>مراجعة المالك للسجل التاريخي</b>",
-            "/historical_forward_review: قرار المالك قبل الإدخال",
-            "/historical_forward_ingest: إدخال الأدلة المعتمدة فقط",
-        ])
-    await update.message.reply_html("\n".join(lines))
 
 @uow_transaction
 async def verify_subscription_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, **kwargs):
     query = update.callback_query
-    await query.answer("Checking...")
+    await query.answer("جارٍ التحقق من الاشتراك…")
     
     user = query.from_user
     repo = UserRepository(db_session)
@@ -587,35 +532,33 @@ async def verify_subscription_callback(update: Update, context: ContextTypes.DEF
         db_user.is_active = True
         db_session.commit()
         
+        title = await pf.updates_channel_title(context.bot, settings.TELEGRAM_CHAT_ID)
         await query.delete_message()
         async def dispatch(_menu, markup):
-            await context.bot.send_message(chat_id=user.id, text='🎉 <b>Verified!</b> Welcome to CapitalGuard.',
+            await context.bot.send_message(chat_id=user.id, text=pf.subscription_verified(title),
                                            parse_mode='HTML', reply_markup=markup if markup is not None else
                                            get_main_menu_keyboard(db_user.user_type == UserType.ANALYST))
         await _dispatch_menu(update, context, db_user, dispatch)
     else:
-        if (private_user := role_menu.private_user(update)) is not None and role_menu.is_test_menu_actor(private_user.id):
+        if (private_user := role_menu.private_user(update)) is not None:
             await role_menu.clear_display(context.bot, private_user.id, language=getattr(private_user, 'language_code', None))
-        await query.edit_message_text(
-            text="❌ <b>Verification Failed.</b>\nPlease join the channel first.",
-            reply_markup=query.message.reply_markup,
-            parse_mode="HTML"
-        )
+        title = await pf.updates_channel_title(context.bot, settings.TELEGRAM_CHAT_ID)
+        text, kb = pf.subscription_failed(title)
+        await query.edit_message_text(text=text, reply_markup=kb, parse_mode="HTML")
 
 UPGRADE_INFO_AR = (
     "🎓 <b>الترقية إلى محلل</b>\n"
-    "حساب المحلل يتيح لك: بث التوصيات إلى قنواتك، إنشاء إشارة بصرياً، وأدوات التحليل المتقدمة.\n"
-    "الترقية مجانية وتُراجَع يدوياً من الإدارة.\n\n"
-    "اضغط الزر أدناه لإرسال طلبك، وسيصلك الرد هنا."
+    "حساب المحلل يتيح لك: نشر التوصيات إلى قنواتك، والإنشاء البصري، وأدوات التحليل.\n"
+    "طلبك يُحفظ ويبقى حتى يقرر المالك، ويصلك القرار هنا، وإن رُفض وصلك سببه المسجل.\n\n"
+    "اضغط الزر أدناه لإرسال طلبك."
 )
 UPGRADE_ALREADY_AR = "🎓 حسابك محلل بالفعل. لا حاجة لطلب ترقية."
-UPGRADE_SENT_AR = "📨 تم إرسال طلب الترقية إلى الإدارة. سيصلك إشعار هنا عند القرار."
-UPGRADE_WAIT_AR = "⏳ طلبك قيد المراجعة بالفعل. يمكنك إعادة الطلب بعد قليل إن لم يصلك رد."
-UPGRADE_NO_ADMIN_AR = "⚠️ تعذّر إرسال الطلب الآن لأن جهة المراجعة غير مهيّأة. حاول لاحقاً."
-UPGRADE_APPROVED_AR = "🎉 تمت ترقية حسابك إلى محلل. أرسل /start لتحديث القائمة."
-UPGRADE_REJECTED_AR = "ℹ️ لم تتم الموافقة على طلب الترقية حالياً. يمكنك التواصل مع الإدارة لمعرفة السبب."
-UPGRADE_COOLDOWN_SECONDS = 600
-_UPGRADE_REQUESTS: dict = {}
+UPGRADE_SENT_AR = "📨 حُفظ طلب الترقية وأُرسل إلى المالك. يبقى طلبك قائماً حتى القرار، وسيصلك هنا."
+UPGRADE_WAIT_AR = "⏳ طلبك السابق ما يزال قائماً بانتظار قرار المالك. لا حاجة لطلب جديد؛ سيصلك القرار هنا."
+UPGRADE_NO_ADMIN_AR = pf.refusal(
+    "لم يُرسل طلب الترقية", "جهة مراجعة الطلبات غير مهيأة في إعدادات النظام الآن.",
+    "حاول لاحقاً؛ لم يُحفظ طلب ناقص.")
+UPGRADE_APPROVED_AR = "🎉 تمت ترقية حسابك إلى محلل. أرسل /start لتحديث قائمتك، أو ألصق نص توصية لإنشائها الآن."
 
 
 def _upgrade_admin_chat_id():
@@ -626,92 +569,505 @@ def _upgrade_admin_chat_id():
         return None
 
 
+def _pending_upgrade(session, telegram_user_id):
+    from capitalguard.infrastructure.db.models import AnalystUpgradeRequest
+    return (session.query(AnalystUpgradeRequest)
+            .filter(AnalystUpgradeRequest.telegram_user_id == telegram_user_id,
+                    AnalystUpgradeRequest.status == "pending")
+            .order_by(AnalystUpgradeRequest.id.desc()).first())
+
+
+def _upgrade_decision_keyboard(request_id):
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ موافقة", callback_data=f"upgrade:ok:{request_id}"),
+        InlineKeyboardButton("❌ رفض بسبب", callback_data=f"upgrade:no:{request_id}"),
+    ]])
+
+
+def _upgrade_notice_text(row):
+    uname = f"@{row.requester_username}" if getattr(row, "requester_username", None) else "بلا اسم مستخدم"
+    return (
+        "📥 <b>طلب ترقية إلى محلل</b>\n"
+        f"الاسم: {_h(row.requester_name or 'غير مذكور')} · {_h(uname)}\n"
+        "الطلب محفوظ ويبقى حتى قرارك. الرفض يتطلب سبباً مسجلاً يصل صاحبه.\n"
+        "كل الطلبات المعلقة في /upgrade_requests."
+    )
+
+
+UPGRADE_NOTICE_CLAIM_LEASE_SECONDS = 120
+
+
+async def _deliver_upgrade_notice(bot, request_id, *, due_only=False) -> bool:
+    """One durable owner-notice attempt under an atomic row claim.
+
+    Every entry point (due sweep, owner entry, requester resubmission)
+    funnels here.  The claim is a single conditional UPDATE committed
+    *before* the Telegram await: it wins only while the request is pending,
+    unnotified and unclaimed (or its claim lease has expired), never
+    inside a provider RetryAfter cooldown, and — for the due sweep
+    (``due_only``) — only while the retry time is still due at claim time,
+    so an id selected before a backoff was recorded is never sent early.
+    The cooldown is destination-wide, not per-request: every notice goes
+    to the same admin chat, so a RetryAfter recorded on any request row
+    (the durable store this design already keeps it in, surviving
+    restarts) blocks every other request's claim until it expires —
+    including ids a sweep selected before the cooldown was recorded and
+    manual resubmissions of a different request.  Sends to that one
+    destination are also serialized through the claim (no second claim
+    while another notice is in flight), so a different request cannot be
+    claimed just before a RetryAfter is recorded and then sent inside
+    the provider's explicit ban.
+    A manual resubmission may bypass our own ordinary backoff (the
+    requester's explicit retry) but never Telegram's explicit RetryAfter
+    cooldown and never an in-flight claim.  Exactly one sender therefore
+    holds the request across the await; the others return without sending.
+
+    Outcomes are recorded against the claim token alone — never against
+    the request's status — so a sender whose lease expired mid-send cannot
+    clobber a newer claim, and a request decided (approved/rejected)
+    between claim and Telegram's reply still gets its outcome recorded:
+    in particular a RetryAfter cooldown is preserved destination-wide even
+    when the request that drew it is no longer pending (and even if its
+    claim was superseded after lease expiry), because the ban binds the
+    admin chat, not that request.  No database lock is held across the
+    Telegram await: the claim transaction (and its destination advisory
+    lock) commits before the send, and outcome accounting is a fresh
+    short token-fenced update afterwards.
+    - proven success: ``owner_notified_at`` set, claim and retry cleared;
+    - proven rejection (BadRequest/Forbidden/RetryAfter) and any other
+      failure: claim released, backoff recorded; a RetryAfter also records
+      its own cooldown separately, which no send path may bypass, while
+      an ordinary backoff alone still lets an explicit resubmission
+      retry at once;
+    - unconfirmed outcome (TimedOut/NetworkError — the same classification
+      the existing notifier uses — or cancellation): Telegram may already
+      hold the message, so the claim is *kept* until its lease expires and
+      the retry is due then — recoverable, bounded at-least-once, never an
+      immediate second send racing the first.
+    """
+    import uuid
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy import exists, func, or_, select, text
+    from sqlalchemy.orm import aliased
+    from capitalguard.infrastructure.db.models import AnalystUpgradeRequest
+    from capitalguard.infrastructure.db.uow import session_scope
+    admin_id = _upgrade_admin_chat_id()
+    if admin_id is None:
+        return False
+    token = uuid.uuid4().hex
+    with session_scope() as session:
+        # Serialize claim transactions for this destination: under
+        # READ COMMITTED two simultaneous claims on *different* rows
+        # would otherwise each miss the other's uncommitted claim in
+        # the busy/cooldown subqueries below and both send.  The
+        # transaction-scoped advisory lock (Postgres, production) is
+        # held only for this short claim transaction — never across
+        # the Telegram await — and the claim UPDATE that follows it
+        # reads a fresh snapshot, so the loser sees the winner's
+        # committed claim (or a recorded cooldown) and refuses.
+        # SQLite serializes writers itself, so no lock is taken there.
+        bind = session.get_bind()
+        if bind is not None and bind.dialect.name == "postgresql":
+            session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:scope_key))"),
+                {"scope_key": f"capitalguard:upgrade-notice:{admin_id}"})
+        now = datetime.now(timezone.utc)
+        lease_until = now + timedelta(
+            seconds=UPGRADE_NOTICE_CLAIM_LEASE_SECONDS)
+        # Destination-wide gates, checked inside the same atomic claim:
+        # any row's unexpired provider cooldown (all notices share the
+        # one admin chat, whatever that row's status now is) and any
+        # other row's in-flight claim both refuse this claim, so no path
+        # — sweep, owner entry, manual resubmission of another request —
+        # sends to the admin chat inside Telegram's explicit ban.
+        other = aliased(AnalystUpgradeRequest)
+        destination_cooldown = exists(select(other.id).where(
+            other.owner_notice_retry_after_until > now))
+        destination_busy = exists(select(other.id).where(
+            other.id != request_id,
+            other.owner_notice_claim_expires_at > now))
+        claim = (session.query(AnalystUpgradeRequest)
+                 .filter(AnalystUpgradeRequest.id == request_id,
+                         AnalystUpgradeRequest.status == "pending",
+                         AnalystUpgradeRequest.owner_notified_at.is_(None),
+                         or_(AnalystUpgradeRequest.owner_notice_claim_expires_at.is_(None),
+                             AnalystUpgradeRequest.owner_notice_claim_expires_at <= now),
+                         ~destination_cooldown,
+                         ~destination_busy))
+        if due_only:
+            claim = claim.filter(
+                or_(AnalystUpgradeRequest.owner_notice_next_at.is_(None),
+                    AnalystUpgradeRequest.owner_notice_next_at <= now))
+        won = claim.update(
+            {AnalystUpgradeRequest.owner_notice_claim_token: token,
+             AnalystUpgradeRequest.owner_notice_claim_expires_at: lease_until,
+             AnalystUpgradeRequest.owner_notice_attempts:
+                 func.coalesce(AnalystUpgradeRequest.owner_notice_attempts, 0) + 1},
+            synchronize_session=False)
+        if not won:
+            row = session.get(AnalystUpgradeRequest, request_id)
+            # Already delivered by the sender who held the claim: proven.
+            # Anything else (in-flight claim, not due, decided, gone) is
+            # not this sender's to send.
+            return bool(row is not None and row.status == "pending"
+                        and row.owner_notified_at is not None)
+        session.expire_all()
+        row = session.get(AnalystUpgradeRequest, request_id)
+        attempts = row.owner_notice_attempts or 1
+        text, kb = _upgrade_notice_text(row), _upgrade_decision_keyboard(row.id)
+    # Claim committed above (session_scope exit) before any await.
+    try:
+        await bot.send_message(chat_id=admin_id, text=text, parse_mode="HTML", reply_markup=kb)
+    except Exception as exc:
+        from telegram.error import (BadRequest, Forbidden, NetworkError,
+                                    RetryAfter, TimedOut)
+        # BadRequest subclasses NetworkError in PTB but is a proven
+        # rejection; only a bare timeout/network failure is unconfirmed.
+        unconfirmed = (isinstance(exc, (TimedOut, NetworkError))
+                       and not isinstance(exc, (BadRequest, Forbidden, RetryAfter)))
+        log.warning("upgrade request notice %s: error_type=%s",
+                    "outcome unconfirmed, claim held to lease expiry"
+                    if unconfirmed else "not delivered",
+                    type(exc).__name__)
+        failed_at = datetime.now(timezone.utc)
+        with session_scope() as session:
+            from sqlalchemy import case
+            cooldown_col = AnalystUpgradeRequest.owner_notice_retry_after_until
+            # Token fence only: status may have changed (decided) while
+            # Telegram answered, and that must not lose the outcome.
+            own = (session.query(AnalystUpgradeRequest)
+                   .filter(AnalystUpgradeRequest.id == request_id,
+                           AnalystUpgradeRequest.owner_notice_claim_token == token))
+            if not unconfirmed:
+                delay = min(60 * (2 ** min(attempts, 6)), 3600)
+                if isinstance(exc, RetryAfter):
+                    retry_after = exc.retry_after
+                    seconds = (retry_after.total_seconds()
+                               if hasattr(retry_after, "total_seconds") else retry_after)
+                    seconds = int(seconds or 0)
+                    delay = max(delay, seconds)
+                    # The provider's cooldown binds the destination, so it
+                    # is recorded on the causing row whatever that row's
+                    # status or claim now is (decided mid-send, or claim
+                    # superseded after lease expiry): the claim gate reads
+                    # it destination-wide.  Keep the later of any standing
+                    # cooldown and this one; never shorten a provider ban.
+                    retry_after_until = failed_at + timedelta(seconds=seconds)
+                    (session.query(AnalystUpgradeRequest)
+                     .filter(AnalystUpgradeRequest.id == request_id)
+                     .update({cooldown_col: case(
+                         (cooldown_col > retry_after_until, cooldown_col),
+                         else_=retry_after_until)},
+                         synchronize_session=False))
+                own.update({AnalystUpgradeRequest.owner_notice_claim_token: None,
+                            AnalystUpgradeRequest.owner_notice_claim_expires_at: None,
+                            AnalystUpgradeRequest.owner_notice_next_at:
+                                failed_at + timedelta(seconds=delay),
+                            # An ordinary failure never erases an unexpired
+                            # provider cooldown (e.g. recorded by a stale
+                            # sender after this claim); only an expired
+                            # value is cleared.
+                            cooldown_col: case(
+                                (cooldown_col > failed_at, cooldown_col),
+                                else_=None)},
+                           synchronize_session=False)
+            else:
+                # Keep token+lease: no sender may retry until expiry, and
+                # the due sweep then recovers it (next_at = lease expiry).
+                own.update({AnalystUpgradeRequest.owner_notice_next_at: lease_until},
+                           synchronize_session=False)
+        return False
+    with session_scope() as session:
+        from sqlalchemy import case
+        marked_at = datetime.now(timezone.utc)
+        cooldown_col = AnalystUpgradeRequest.owner_notice_retry_after_until
+        # Token fence only, as on the failure path: a request decided
+        # during the send still releases its claim here instead of
+        # blocking the destination until lease expiry.  An unexpired
+        # provider cooldown (recorded by a stale sender after this claim)
+        # is never erased by this success; only an expired one clears.
+        marked = (session.query(AnalystUpgradeRequest)
+                  .filter(AnalystUpgradeRequest.id == request_id,
+                          AnalystUpgradeRequest.owner_notice_claim_token == token)
+                  .update({AnalystUpgradeRequest.owner_notified_at: marked_at,
+                           AnalystUpgradeRequest.owner_notice_next_at: None,
+                           cooldown_col: case(
+                               (cooldown_col > marked_at, cooldown_col),
+                               else_=None),
+                           AnalystUpgradeRequest.owner_notice_claim_token: None,
+                           AnalystUpgradeRequest.owner_notice_claim_expires_at: None},
+                          synchronize_session=False))
+        if not marked:
+            # The send itself is proven; only the bookkeeping was
+            # superseded (lease expiry / decision during the await).
+            log.warning("upgrade request notice sent but claim superseded before marking")
+    return True
+
+
+async def deliver_pending_upgrade_notices(bot, *, limit=20) -> int:
+    """Redelivery sweep: every pending request whose owner notice never
+    landed (and whose retry time is due) is sent again. Runs unattended on
+    the job queue (register_commands) and opportunistically on owner entry
+    points; a delivered notice is never resent.  Selection is only a
+    candidate list: ``_deliver_upgrade_notice(due_only=True)`` rechecks
+    due-ness and claims atomically, so a row whose backoff or claim was
+    recorded after selection is not sent early or twice."""
+    from datetime import datetime, timezone
+    from capitalguard.infrastructure.db.models import AnalystUpgradeRequest
+    from capitalguard.infrastructure.db.uow import session_scope
+    now = datetime.now(timezone.utc)
+    with session_scope() as session:
+        # Due-ness (and no live claim) is filtered in SQL *before* the
+        # limit: a page of not-yet-due or in-flight rows must never starve
+        # a due notice sitting behind them.
+        from sqlalchemy import exists, or_, select
+        from sqlalchemy.orm import aliased
+        # A destination-wide provider cooldown recorded on any row
+        # empties the sweep: the claim gate in _deliver_upgrade_notice
+        # rechecks it per id regardless (ids selected before a cooldown
+        # was recorded are refused there), this only avoids the walk.
+        any_row = aliased(AnalystUpgradeRequest)
+        ids = [row.id for row in session.query(AnalystUpgradeRequest)
+               .filter(AnalystUpgradeRequest.status == "pending",
+                       AnalystUpgradeRequest.owner_notified_at.is_(None),
+                       ~exists(select(any_row.id).where(
+                           any_row.owner_notice_retry_after_until > now)),
+                       or_(AnalystUpgradeRequest.owner_notice_next_at.is_(None),
+                           AnalystUpgradeRequest.owner_notice_next_at <= now),
+                       or_(AnalystUpgradeRequest.owner_notice_claim_expires_at.is_(None),
+                           AnalystUpgradeRequest.owner_notice_claim_expires_at <= now))
+               .order_by(AnalystUpgradeRequest.id.asc()).limit(limit).all()]
+    delivered = 0
+    for request_id in ids:
+        if await _deliver_upgrade_notice(bot, request_id, due_only=True):
+            delivered += 1
+    return delivered
+
+
+UPGRADE_NOTICE_SWEEP_INTERVAL_SECONDS = 60
+
+
+async def _upgrade_notice_sweep_job(context):
+    """Unattended due-retry: the automatic redelivery the requester is
+    promised runs on the job queue whether or not the owner ever opens a
+    panel; owner entry points only sweep opportunistically sooner."""
+    try:
+        await deliver_pending_upgrade_notices(context.bot)
+    except Exception as exc:
+        log.warning("upgrade notice sweep failed: error_type=%s", type(exc).__name__)
+
+
+def register_upgrade_notice_sweeper(app) -> bool:
+    """Schedule the sweep once. False (and a loud log) when the application
+    has no job queue, so the automatic-retry promise is never silently
+    unsupported."""
+    jq = getattr(app, "job_queue", None)
+    if jq is None:
+        log.warning("No job queue: upgrade notice sweeper not scheduled.")
+        return False
+    get_jobs = getattr(jq, "get_jobs_by_name", None)
+    if callable(get_jobs) and get_jobs("upgrade-notice-sweeper"):
+        return True
+    jq.run_repeating(_upgrade_notice_sweep_job,
+                     interval=UPGRADE_NOTICE_SWEEP_INTERVAL_SECONDS, first=30,
+                     name="upgrade-notice-sweeper",
+                     job_kwargs={"max_instances": 1, "coalesce": True,
+                                 "misfire_grace_time": 60})
+    return True
+
+
+async def upgrade_requests_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """The owner's pending list: every undecided request, each with its own
+    decision buttons, whether or not its first notice landed."""
+    from capitalguard.infrastructure.db.models import AnalystUpgradeRequest
+    from capitalguard.infrastructure.db.uow import session_scope
+    admin_id = _upgrade_admin_chat_id()
+    if admin_id is None or update.effective_user is None or update.effective_user.id != admin_id:
+        await update.message.reply_html(pf.admin_only_refusal())
+        return
+    await deliver_pending_upgrade_notices(context.bot)
+    with session_scope() as session:
+        rows = (session.query(AnalystUpgradeRequest)
+                .filter(AnalystUpgradeRequest.status == "pending")
+                .order_by(AnalystUpgradeRequest.id.asc()).all())
+        snapshot = [(row.id, _upgrade_notice_text(row), row.owner_notified_at is not None)
+                    for row in rows]
+    if not snapshot:
+        await update.message.reply_text("لا طلبات ترقية معلقة الآن.")
+        return
+    await update.message.reply_text(f"طلبات الترقية المعلقة: {len(snapshot)}")
+    for request_id, text, notified in snapshot:
+        suffix = "" if notified else "\n(لم يصل إشعار هذا الطلب قبل هذه القائمة؛ قرارك من هنا يكفي.)"
+        await update.message.reply_html(text + suffix,
+                                        reply_markup=_upgrade_decision_keyboard(request_id))
+
+
 @uow_transaction
 @require_active_user
 async def request_analyst_upgrade(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
     if db_user.user_type == UserType.ANALYST:
         await update.message.reply_html(UPGRADE_ALREADY_AR)
         return
+    pending = _pending_upgrade(db_session, db_user.telegram_user_id)
+    if pending is not None and pending.owner_notified_at is not None:
+        await update.message.reply_html(UPGRADE_WAIT_AR)
+        return
+    if pending is not None:
+        # Saved but the owner notice never landed: resubmission is the
+        # redelivery trigger, never a rejection.
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton(
+            "📨 إعادة إرسال إشعار الطلب إلى المالك", callback_data="upgrade:request")]])
+        await update.message.reply_html(
+            "📨 طلبك محفوظ وقائم، وتعذّر إشعار المالك به حتى الآن. اضغط الزر لإعادة "
+            "إرسال الإشعار؛ لن يُنشأ طلب ثانٍ ولن يضيع طلبك.", reply_markup=kb)
+        return
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("📨 إرسال طلب الترقية", callback_data="upgrade:request")]])
     await update.message.reply_html(UPGRADE_INFO_AR, reply_markup=kb)
 
 
 async def upgrade_request_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """User pressed 'send request': notify the admin chat once per cooldown and tell the user what happened."""
+    """Persist the request first (durable, one pending per user by database
+    constraint), then deliver the owner notice; a failed send stays on the
+    row for redelivery and resubmission retries it."""
+    from sqlalchemy.exc import IntegrityError
+    from capitalguard.infrastructure.db.models import AnalystUpgradeRequest
+    from capitalguard.infrastructure.db.uow import session_scope
     query = update.callback_query
     user = update.effective_user
     await query.answer()
     admin_id = _upgrade_admin_chat_id()
     if admin_id is None:
-        await query.edit_message_text(UPGRADE_NO_ADMIN_AR)
+        await query.edit_message_text(UPGRADE_NO_ADMIN_AR, parse_mode="HTML")
         return
-    now = time.monotonic()
-    last = _UPGRADE_REQUESTS.get(user.id)
-    if last is not None and now - last < UPGRADE_COOLDOWN_SECONDS:
-        await query.edit_message_text(UPGRADE_WAIT_AR)
-        return
-    uname = f"@{user.username}" if getattr(user, "username", None) else "-"
-    text = (
-        "📥 <b>طلب ترقية إلى محلل</b>\n"
-        f"الاسم: {_h(user.first_name)}\n"
-        f"المعرّف: <code>{user.id}</code> · {_h(uname)}"
-    )
-    kb = InlineKeyboardMarkup([[
-        InlineKeyboardButton("✅ موافقة", callback_data=f"upgrade:ok:{user.id}"),
-        InlineKeyboardButton("❌ رفض", callback_data=f"upgrade:no:{user.id}"),
-    ]])
-    try:
-        await context.bot.send_message(chat_id=admin_id, text=text, parse_mode="HTML", reply_markup=kb)
-    except Exception as exc:
-        log.warning("upgrade request not delivered: error_type=%s", type(exc).__name__)
-        await query.edit_message_text(UPGRADE_NO_ADMIN_AR)
-        return
-    _UPGRADE_REQUESTS[user.id] = now
-    await query.edit_message_text(UPGRADE_SENT_AR)
+    request_id = None
+    with session_scope() as session:
+        account = UserRepository(session).find_by_telegram_id(user.id)
+        if account is not None and account.user_type == UserType.ANALYST:
+            await query.edit_message_text(UPGRADE_ALREADY_AR, parse_mode="HTML")
+            return
+        pending = _pending_upgrade(session, user.id)
+        if pending is not None:
+            if pending.owner_notified_at is not None:
+                await query.edit_message_text(UPGRADE_WAIT_AR, parse_mode="HTML")
+                return
+            request_id = pending.id  # retry the undelivered notice below
+        else:
+            row = AnalystUpgradeRequest(
+                telegram_user_id=user.id, status="pending",
+                requester_name=(getattr(user, "first_name", None) or "")[:128] or None,
+                requester_username=(getattr(user, "username", None) or "")[:64] or None)
+            session.add(row)
+            try:
+                session.flush()
+                request_id = row.id
+            except IntegrityError:
+                # The one-pending constraint won a race: adopt the row that
+                # exists instead of creating a second pending request.
+                session.rollback()
+                pending = _pending_upgrade(session, user.id)
+                if pending is None:
+                    raise
+                if pending.owner_notified_at is not None:
+                    await query.edit_message_text(UPGRADE_WAIT_AR, parse_mode="HTML")
+                    return
+                request_id = pending.id
+    if await _deliver_upgrade_notice(context.bot, request_id):
+        await query.edit_message_text(UPGRADE_SENT_AR, parse_mode="HTML")
+    else:
+        await query.edit_message_text(
+            "📨 حُفظ طلب الترقية، وتعذّر إشعار المالك لحظياً. الإشعار محفوظ وسيُعاد "
+            "إرساله تلقائياً في موعده دون انتظار تفاعل، ويظهر طلبك في قائمة المالك المعلقة؛ يبقى قائماً حتى القرار، "
+            "وإعادة الضغط هنا لا تنشئ طلباً ثانياً.",
+            parse_mode="HTML")
+
+
+UPGRADE_REJECT_REASONS = {
+    "channel": "لا توجد قناة توصيات مرتبطة بحسابك بعد؛ اربط قناتك ثم أعد الطلب.",
+    "activity": "لا نشاط نشر مثبتاً بعد؛ انشر في قناتك فترة ثم أعد الطلب.",
+    "info": "معلومات الطلب غير مكتملة؛ حدّث ملفك ثم أعد الطلب.",
+}
 
 
 async def upgrade_decision_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Admin pressed approve/reject. Only the configured admin chat can decide."""
+    """Owner decision on a durable request. Rejection requires a recorded
+    reason chosen here, and that reason is delivered to the requester."""
+    from datetime import datetime, timezone
+    from capitalguard.infrastructure.db.models import AnalystUpgradeRequest
     from capitalguard.infrastructure.db.uow import session_scope
     query = update.callback_query
     admin_id = _upgrade_admin_chat_id()
     if admin_id is None or update.effective_user is None or update.effective_user.id != admin_id:
-        await query.answer("غير مصرّح", show_alert=True)
+        await query.answer("هذا القرار لمالك النظام وحده.", show_alert=True)
+        return
+    parts = (query.data or "").split(":")
+    try:
+        verdict, request_id = parts[1], int(parts[2])
+        reason_key = parts[3] if len(parts) > 3 else None
+    except (IndexError, ValueError):
+        await query.answer(pf.orphan_button_text().split("\n")[0], show_alert=True)
+        return
+    if verdict == "no" and reason_key is None:
+        kb = InlineKeyboardMarkup(
+            [[InlineKeyboardButton(label, callback_data=f"upgrade:no:{request_id}:{key}")]
+             for key, label in (("channel", "لا قناة مرتبطة"), ("activity", "لا نشاط نشر مثبت"),
+                                ("info", "معلومات غير مكتملة"))])
+        await query.answer()
+        await query.edit_message_text(
+            "اختر سبب الرفض المسجل؛ سيصل هذا السبب إلى صاحب الطلب كما هو.",
+            reply_markup=kb)
         return
     await query.answer()
-    try:
-        _, verdict, raw_id = (query.data or "").split(":", 2)
-        target = int(raw_id)
-    except ValueError:
-        return
+    # The decision is proven by the committed row below; delivery of its
+    # notice is a separate fact, verified only by a send that succeeds.
+    # The receipt never claims "notified" on a failed send.
+    with session_scope() as session:
+        row = session.get(AnalystUpgradeRequest, request_id)
+        if row is None or row.status != "pending":
+            await query.edit_message_text("هذا الطلب حُسم من قبل أو لم يعد قائماً؛ لم يتغيّر شيء.")
+            return
+        target = row.telegram_user_id
+        account = None
+        if verdict == "ok":
+            account = UserRepository(session).find_by_telegram_id(target)
+            if account is None:
+                await query.edit_message_text("⚠️ حساب صاحب الطلب غير موجود؛ بقي الطلب قائماً.")
+                return
+        row.decided_by_telegram_id = admin_id
+        row.decided_at = datetime.now(timezone.utc)
+        if verdict == "ok":
+            account.user_type = UserType.ANALYST.value
+            row.status = "approved"
+            decision = "✅ تمت الموافقة والترقية وحُفظ القرار."
+        else:
+            row.status = "rejected"
+            row.decision_reason = UPGRADE_REJECT_REASONS.get(reason_key, UPGRADE_REJECT_REASONS["info"])
+            decision = f"❌ رُفض الطلب وحُفظ القرار بسبب مسجل: {row.decision_reason}"
+        reason = row.decision_reason
+    delivered = False
     if verdict == "ok":
-        with session_scope() as s:
-            u = UserRepository(s).find_by_telegram_id(target)
-            if u is None:
-                result = "⚠️ المستخدم غير موجود."
-            elif u.user_type == UserType.ANALYST:
-                result = "ℹ️ المستخدم محلل بالفعل."
-            else:
-                u.user_type = UserType.ANALYST.value
-                result = "✅ تمت الترقية."
-        if result.startswith("✅"):
-            async def notify_approved(_menu, markup):
-                await context.bot.send_message(chat_id=target, text=UPGRADE_APPROVED_AR, reply_markup=markup)
-            try:
-                if role_menu.is_test_menu_actor(target):
-                    await role_menu.refresh_display(context.bot, target, dispatch=notify_approved)
-                else:
-                    await context.bot.send_message(chat_id=target, text=UPGRADE_APPROVED_AR)
-            except Exception as exc:
-                log.warning("upgrade notice not delivered: error_type=%s", type(exc).__name__)
-    else:
-        result = "❌ تم الرفض."
+        async def notify_approved(_menu, markup):
+            nonlocal delivered
+            await context.bot.send_message(chat_id=target, text=UPGRADE_APPROVED_AR, reply_markup=markup)
+            delivered = True
         try:
-            await context.bot.send_message(chat_id=target, text=UPGRADE_REJECTED_AR)
+            await role_menu.refresh_display(context.bot, target, dispatch=notify_approved)
         except Exception as exc:
             log.warning("upgrade notice not delivered: error_type=%s", type(exc).__name__)
-    _UPGRADE_REQUESTS.pop(target, None)
-    await query.edit_message_text(f"{query.message.text}\n\n{result}")
+    else:
+        try:
+            await context.bot.send_message(
+                chat_id=target,
+                text=pf.refusal("لم تتم الموافقة على طلب الترقية", reason,
+                                "عالج السبب ثم أعد الطلب من /upgrade متى شئت؛ حسابك المتداول يعمل كما هو.",
+                                contact="مالك النظام"),
+                parse_mode="HTML")
+            delivered = True
+        except Exception as exc:
+            log.warning("upgrade rejection notice not delivered: error_type=%s", type(exc).__name__)
+    delivery = ("وأُشعر صاحب الطلب." if delivered else
+                "تعذّر إشعار صاحب الطلب الآن؛ القرار محفوظ ولم يُثبت وصول الإشعار.")
+    await query.edit_message_text(f"{query.message.text}\n\n{decision} {delivery}")
+
 
 @uow_transaction
 @require_active_user
@@ -719,34 +1075,55 @@ async def portfolio_webapp_handler(update: Update, context: ContextTypes.DEFAULT
     # ✅ FIX: Pass explicit boolean for analyst check
     is_analyst = (db_user.user_type == UserType.ANALYST)
     
+    kb = get_portfolio_inline_keyboard()
+    if kb is None:
+        await update.message.reply_html(pf.refusal(
+            "لم تُفتح محفظة الويب", "رابط صفحة الويب غير مهيأ في إعدادات النظام الآن.",
+            "محفظتك داخل البوت متاحة من /myportfolio."))
+        return
     await update.message.reply_text(
-        "👇 <b>Visual Portfolio</b>\nTap below:",
-        reply_markup=get_portfolio_inline_keyboard(),
+        "📱 <b>محفظة الويب</b>\nافتحها بالزر أدناه؛ تظهر صفقاتك ومتابعاتك بعد التحقق من هويتك.",
+        reply_markup=kb,
         parse_mode="HTML"
     )
 
-HELP_TEXT = (
-    "<b>المساعدة وطريقة إرسال توصية</b>\n"
-    "أعد توجيه التوصية من قناتها الأصلية، نصًا أو صورة، للحصول على القراءة والتحليل.\n"
-    "ألصق نص توصيتك مباشرة إذا كان حسابك مخوّلاً: تفتح معاينة قابلة للتعديل، ولا يُحفظ أو يُنشر شيء قبل اعتمادك.\n"
-    "للقراءة فقط استخدم /audit_text قبل إرسال النص. وإعادة التوجيه تبقى للتدقيق؛ والصورة المباشرة للقراءة فقط.\n\n"
-    "مثال نصي:\n"
-    "<code>BTCUSDT LONG entry 60000 stop 59500 tp 60500 61000</code>\n"
-    "اذكر الأصل والاتجاه والدخول ووقف الخسارة والأهداف.\n"
-    "إذا ظهرت رسالة جارٍ المعالجة، لا تعِد الإرسال؛ ستصلك النتيجة عند الانتهاء.\n\n"
-    "/start - البداية\n/portfolio - المحفظة\n/export - تصدير CSV\n"
-    "للمحللين: /newrec - توصية جديدة، /channels - إدارة القنوات"
-)
-
-
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # Static help contains no account data and needs no DB lookup or account transaction. In particular, a busy DB
-    # must not make the user wait to learn how to send a signal. Protected commands retain their own authorization.
+    # Role-aware help; the lookup is best-effort so a busy DB never blocks it.
+    role = "guest"
+    user = role_menu.private_user(update)
+    if user is not None:
+        try:
+            account = role_menu.read_committed_account(user.id)
+            menu = role_menu.menu_for(update, account)
+            role = "owner" if menu.owner else "analyst" if menu.analyst else "trader" if menu.trader else "guest"
+        except Exception as exc:
+            log.warning("help role lookup failed: error_type=%s", type(exc).__name__)
     if update.message:
         await update.message.reply_html(
-            HELP_TEXT,
+            pf.help_text(role),
             reply_parameters=ReplyParameters(message_id=update.message.message_id, allow_sending_without_reply=True),
         )
+
+
+async def private_face_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """pf:help / pf:newrec action buttons from /commands."""
+    query = update.callback_query
+    await query.answer()
+    if query.data == "pf:newrec":
+        # The button does its real act: it opens the creation methods with
+        # working method buttons (same entry as /newrec), never text alone.
+        from capitalguard.interfaces.telegram.keyboards import main_creation_keyboard as creation_methods_keyboard
+        await context.bot.send_message(chat_id=query.from_user.id, text=pf.CREATION_METHODS_TEXT,
+                                       parse_mode="HTML", reply_markup=creation_methods_keyboard())
+        return
+    role = "guest"
+    try:
+        menu = role_menu.menu_for(update, role_menu.read_committed_account(query.from_user.id))
+        role = "owner" if menu.owner else "analyst" if menu.analyst else "trader" if menu.trader else "guest"
+    except Exception as exc:
+        log.warning("help role lookup failed: error_type=%s", type(exc).__name__)
+    await context.bot.send_message(chat_id=query.from_user.id, text=pf.help_text(role), parse_mode="HTML")
+
 
 CHANNELS_EMPTY_TEXT = (
     "📭 <b>لا توجد قنوات مرتبطة بحسابك.</b>\n\n"
@@ -763,14 +1140,18 @@ async def channels_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_se
     if not channels:
         await _reply_with_menu(update, context, CHANNELS_EMPTY_TEXT, account=db_user, baseline_markup=get_main_menu_keyboard(True))
         return
-    lines = ["<b>📡 Linked Channels:</b>"]
+    lines = ["<b>📡 قنواتك المرتبطة</b>"]
     for ch in channels:
-        lines.append(f"• {_h(ch.title)} ({'Active' if ch.is_active else 'Inactive'})")
+        state = "مفعّلة للنشر" if ch.is_active else "غير مفعّلة للنشر — فعّلها من إدارة القنوات أو أعد الربط"
+        lines.append(f"• <b>{_h(ch.title)}</b> — {state}")
+    lines.append("\n" + pf.channel_link_word_text())
     await _reply_with_menu(update, context, "\n".join(lines), account=db_user, baseline_markup=get_main_menu_keyboard(True))
 
 def _parse_profile_updates(raw: str) -> dict[str, object]:
     """Parse `key=value | key=value` profile edits without accepting unknown fields."""
     aliases = {
+        "الاسم": "public_name", "الوصف": "bio", "السوق": "specialty_market",
+        "الأسلوب": "strategy_style", "الظهور": "is_public",
         "name": "public_name",
         "public_name": "public_name",
         "bio": "bio",
@@ -790,11 +1171,11 @@ def _parse_profile_updates(raw: str) -> dict[str, object]:
             key, separator, value = part.partition(":")
         normalized = aliases.get(key.strip().lower())
         if not normalized or not value.strip():
-            raise ValueError("استخدم الحقول: name, bio, market, style, public")
+            raise ValueError("استخدم الحقول العربية: الاسم، الوصف، السوق، الأسلوب، الظهور")
         if normalized == "is_public":
             flag = value.strip().lower()
             if flag not in {"yes", "no", "true", "false", "نعم", "لا"}:
-                raise ValueError("public يجب أن تكون yes أو no")
+                raise ValueError("الظهور يجب أن يكون: نعم أو لا")
             updates[normalized] = flag in {"yes", "true", "نعم"}
         else:
             updates[normalized] = value.strip()
@@ -818,18 +1199,22 @@ async def analyst_profile_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
             profile = service.get_or_create(db_session, db_user)
             db_session.commit()
             prefix = "📋 ملف المحلل الحالي"
-        updated_at = profile.profile_updated_at.isoformat() if profile.profile_updated_at else "غير متاح"
-        lines = [
-            f"<b>{prefix}</b>",
-            f"الاسم: <code>{html.escape(profile.public_name or db_user.first_name or db_user.analyst_code or '')}</code>",
-            f"السوق: <code>{html.escape(profile.specialty_market or 'غير محدد')}</code>",
-            f"الأسلوب: <code>{html.escape(profile.strategy_style or 'غير محدد')}</code>",
-            f"عام: <code>{'yes' if profile.is_public else 'no'}</code>",
-            f"آخر تحديث: <code>{html.escape(updated_at)}</code>",
-        ]
+        lines = [f"<b>{prefix}</b>"]
+        name = profile.public_name or db_user.first_name
+        if name:
+            lines.append(f"الاسم المعروض: <b>{html.escape(name)}</b>")
+        if profile.specialty_market:
+            lines.append(f"السوق: {html.escape(profile.specialty_market)}")
+        if profile.strategy_style:
+            lines.append(f"الأسلوب: {html.escape(profile.strategy_style)}")
+        lines.append("الملف ظاهر في اكتشاف المحللين." if profile.is_public
+                     else "الملف غير ظاهر في اكتشاف المحللين.")
+        if profile.profile_updated_at:
+            lines.append(f"آخر تحديث: {pf.aden_time(profile.profile_updated_at)}")
         if profile.bio:
             lines.append(f"الوصف: {html.escape(profile.bio)}")
-        lines.append("\nالتعديل: <code>/analyst_profile name=... | bio=... | market=... | style=... | public=yes</code>")
+        lines.append("\nللتعديل افتح صفحة ملفك في الويب من محفظة الويب، أو أرسل الحقول العربية: "
+                     "<code>/analyst_profile الاسم: … | الوصف: … | السوق: … | الأسلوب: … | الظهور: نعم</code>")
         await update.message.reply_html("\n".join(lines))
     except ValueError as exc:
         await update.message.reply_html(f"⚠️ {html.escape(_safe_value_error_text(exc, _PROFILE_ERROR_PATTERNS))}")
@@ -879,11 +1264,13 @@ async def _events_reply(message, text, *, result=False):
 async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
     set_events_route_stage(EventsRouteStage.AUTHORIZED_HANDLER_ENTERED)
     if not context.args:
-        await _events_reply(update.message, "الاستخدام: <code>/events R-000013</code> (المعرّف كما يظهر في البطاقة، وهو المفضّل). الرقم المجرّد هو المعرّف الداخلي.")
+        await _events_reply(update.message, "أرسل رقم التوصية كما يظهر على بطاقتها، مثال: <code>/events 1234</code>، وسأعرض سجل أحداثها.")
         return
     record_id = _resolve_events_target(db_session, db_user, context.args[0])
     if record_id is None:
-        await _events_reply(update.message, "⚠️ لم أجد سجلاً بهذا المعرّف ضمن سجلاتك. استخدم المعرّف كما يظهر في البطاقة (مثل <code>R-000013</code> أو <code>REC-...</code>) أو الرقم.")
+        await _events_reply(update.message, pf.refusal(
+            "لم يُعرض سجل أحداث", "لا يوجد سجل بهذا الرقم ضمن سجلاتك أنت.",
+            "استخدم رقم التوصية كما يظهر على بطاقتها، أو افتحها من محفظتك /myportfolio."))
         return
     audit_service = get_service(context, "audit_service", AuditService)
     # Display only: the stored qualified public ref, never the row id.
@@ -983,16 +1370,16 @@ async def find_analysts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     search_tokens = []
     for token in args:
         key, separator, value = token.partition("=")
-        if separator and key.strip().lower() == "days":
+        if separator and key.strip().lower() in ("days", "أيام", "ايام"):
             try:
                 window_days = int(value)
             except ValueError:
-                await update.message.reply_html("⚠️ days يجب أن تكون رقمًا صحيحًا.")
+                await update.message.reply_html("⚠️ مدة النطاق يجب أن تكون رقم أيام صحيحاً، مثال: <code>/find_analysts أيام=30</code>")
                 return
         else:
             search_tokens.append(token)
     if window_days is not None and not 1 <= window_days <= 3650:
-        await update.message.reply_html("⚠️ days يجب أن تكون بين 1 و3650.")
+        await update.message.reply_html("⚠️ مدة النطاق يجب أن تكون بين يوم واحد و3650 يوماً.")
         return
     search = " ".join(search_tokens).strip() or None
     service = AnalystDiscoveryService(minimum_sample_size=5)
@@ -1006,12 +1393,14 @@ async def find_analysts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         window_days=window_days,
     )
     if not records:
-        await update.message.reply_html("📭 لا توجد ملفات محللين مطابقة حاليًا.")
+        await update.message.reply_html(
+            "📭 لا محللين مطابقين حالياً.\n"
+            "جرّب بلا بحث، أو بنطاق أوسع، مثال: <code>/find_analysts أيام=90</code>")
         return
 
     lines = [
-        "<b>🔎 Analyst Discovery</b>",
-        f"<i>Window: {window_days or 'all'} days · العينة الصغيرة تظهر كغير مؤهلة.</i>",
+        "<b>🔎 اكتشاف المحللين</b>",
+        f"<i>النطاق: {f'آخر {window_days} يوماً' if window_days else 'كل السجل'} · العينة الصغيرة لا تُرتَّب بنسبة.</i>",
         "",
     ]
     from capitalguard.application.services.summary_contract import summarize_analyst
@@ -1042,15 +1431,18 @@ async def find_analysts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         unknown = contract["inputs"]["breakdown"].get("other_unclassified", 0)
         unknown_line = f"⚠️ سجلات غير مصنفة: {unknown}" if unknown else None
         lines.extend([
-            f"<b>{_h(record['public_name'])}</b> · <code>{_h(record['analyst_code'])}</code>",
+            f"<b>{_h(record['public_name'])}</b>",
             f"مغلقة مقاسة: {measurable['count']} من {measurable['closed_records']} مغلقة (رابحة {measurable['win']} · خاسرة {measurable['loss']} · متعادلة {measurable['breakeven']})",
             ratio_line,
-            f"نشطة: {contract['inputs']['breakdown'].get('active', 0)} · تنتظر: {contract['inputs']['breakdown'].get('pending', 0)}",
-            f"Market: {html.escape(str(record.get('specialty_market') or 'غير محدد'))} | Style: {html.escape(str(record.get('strategy_style') or 'غير محدد'))}",
-            f"Freshness: {record['freshness_days']:.2f} days" if record.get('freshness_days') is not None else "Freshness: no closed outcome yet",
-            *([unknown_line] if unknown_line else []),
-            "",
+            f"نشطة: {contract['inputs']['breakdown'].get('active', 0)} · تنتظر التفعيل: {contract['inputs']['breakdown'].get('pending', 0)}",
         ])
+        if record.get('specialty_market') or record.get('strategy_style'):
+            lines.append(" · ".join(x for x in (
+                f"السوق: {html.escape(str(record['specialty_market']))}" if record.get('specialty_market') else "",
+                f"الأسلوب: {html.escape(str(record['strategy_style']))}" if record.get('strategy_style') else "") if x))
+        if record.get('freshness_days') is not None:
+            lines.append(f"آخر نتيجة مغلقة قبل {pf.duration_ar(record['freshness_days'] * 86400)}.")
+        lines.extend([*([unknown_line] if unknown_line else []), ""])
     await update.message.reply_html("\n".join(lines))
 
 @uow_transaction
@@ -1061,7 +1453,8 @@ async def compare_analyst_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
     identity = args[0].strip() if args else ""
     if not identity:
         await update.message.reply_html(
-            "الاستخدام: <code>/compare_analyst AN-000001 days=30 market=Futures asset=BTCUSDT</code>"
+            "أرسل اسم المحلل كما يظهر في الاكتشاف، مثال: <code>/compare_analyst اسم المحلل</code>، "
+            "ويمكن تضييق النطاق: <code>أيام=30</code>."
         )
         return
     analyst = UserRepository(db_session).find_analyst_by_identity(identity)
@@ -1076,13 +1469,15 @@ async def compare_analyst_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
             key, separator, value = token.partition(":")
         if separator and value.strip():
             filters[key.strip().lower()] = value.strip()
+    if "أيام" in filters:
+        filters["days"] = filters.pop("أيام")
     try:
         window_days = int(filters["days"]) if filters.get("days") else None
         if window_days is not None and not 1 <= window_days <= 3650:
             raise ValueError("days range")
     except ValueError:
         # Static text only: int() errors echo the user's raw token.
-        await update.message.reply_html("⚠️ days يجب أن تكون رقمًا بين 1 و3650")
+        await update.message.reply_html("⚠️ مدة النطاق يجب أن تكون رقم أيام بين 1 و3650.")
         return
     channel_codes = {filters["channel"].strip().upper()} if filters.get("channel") else None
     # Channel selection consumes the ONE Core population definition with the same normalized
@@ -1103,13 +1498,20 @@ async def compare_analyst_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
         if channel_codes is None or str(c.channel_code or "").strip().upper() in channel_codes
     ]
     if not rows:
-        await update.message.reply_html("📭 لا توجد قنوات مرتبطة بسجلات هذا المحلل بعد.")
+        await update.message.reply_html(
+            "📭 لا قنوات مرتبطة بسجلات هذا المحلل بعد.\n"
+            "جرّب محللاً آخر من /find_analysts.")
         return
 
+    scope = f"آخر {window_days} يوماً" if window_days else "كل السجل"
+    if filters.get('market'):
+        scope += f" · السوق {filters['market']}"
+    if filters.get('asset'):
+        scope += f" · الأصل {filters['asset']}"
     lines = [
-        f"<b>📊 مقارنة قنوات {_h(analyst.analyst_code)}</b>",
-        f"<i>النطاق: days={_h(filters.get('days', 'all'))} · market={_h(filters.get('market', 'all'))} · asset={_h(filters.get('asset', 'all'))}</i>",
-        "<i>المقارنة وصفية وليست توصية استثمارية؛ لا تُؤهل العينة الصغيرة للترتيب.</i>",
+        f"<b>📊 مقارنة قنوات {_h(analyst.first_name or 'المحلل')}</b>",
+        f"<i>النطاق: {_h(scope)}</i>",
+        "<i>المقارنة وصفية وليست توصية استثمارية؛ العينة الصغيرة لا تُرتَّب بنسبة.</i>",
         "",
     ]
     from capitalguard.application.services.summary_contract import summarize_channel
@@ -1134,7 +1536,7 @@ async def compare_analyst_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
             ratio_line = f"لا تُعرض نسبة فوز: المقاسة {measurable['count']} دون الحد المعتمد {c_eligibility['min_sample']} للقناة المراقبة"
             gate_line = f"⚠️ عينة دون الحد ({measurable['count']}/{c_eligibility['min_sample']})"
         lines.extend([
-            f"<b>{_h(row['channel_code'])}</b> · {_h(row['channel_title'] or 'بدون عنوان')}",
+            f"<b>{_h(row['channel_title'] or 'قناة بلا عنوان')}</b>",
             f"مغلقة مقاسة: {measurable['count']} من {measurable['closed_records']} مغلقة (رابحة {measurable['win']} · خاسرة {measurable['loss']} · متعادلة {measurable['breakeven']})",
             ratio_line,
             f"المدخلات المصنفة: {contract['inputs']['accounted']} من {contract['inputs']['received']}",
@@ -1191,7 +1593,18 @@ async def start_cmd(update, context, *args, **kwargs):
     return await _standard_start_cmd(update, context, *args, **kwargs)
 
 
+async def _admin_panel_entry(update, context):
+    from .admin_commands import admin_panel_cmd
+    # Owner entry point: redeliver any upgrade notice that never landed.
+    try:
+        await deliver_pending_upgrade_notices(context.bot)
+    except Exception as exc:
+        log.warning("upgrade notice sweep failed: error_type=%s", type(exc).__name__)
+    await admin_panel_cmd(update, context)
+
+
 def register_commands(app: Application):
+    register_upgrade_notice_sweeper(app)
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("help", help_cmd))
     if settings.TELEGRAM_PRIVACY_NOTICE_ENABLED:
@@ -1208,11 +1621,22 @@ def register_commands(app: Application):
     app.add_handler(CommandHandler("export", export_cmd, filters=filters.ChatType.PRIVATE))
     
     app.add_handler(CallbackQueryHandler(verify_subscription_callback, pattern="^verify_sub$"))
+    app.add_handler(CommandHandler("upgrade", request_analyst_upgrade))
+    app.add_handler(CommandHandler("upgrade_requests", upgrade_requests_cmd))
     app.add_handler(CallbackQueryHandler(upgrade_request_callback, pattern="^upgrade:request$"))
-    app.add_handler(CallbackQueryHandler(upgrade_decision_callback, pattern=r"^upgrade:(ok|no):\d+$"))
+    app.add_handler(CallbackQueryHandler(upgrade_decision_callback, pattern=r"^upgrade:(ok|no):\d+(:[a-z]+)?$"))
+    app.add_handler(CallbackQueryHandler(private_face_callback, pattern=r"^pf:(help|newrec)$"))
 
+    app.add_handler(MessageHandler(filters.Regex(r"^📚 دليل الأوامر$"), commands_cmd))
+    app.add_handler(MessageHandler(filters.Regex(r"^📂 محفظتي$"), portfolio_command_entry))
+    app.add_handler(MessageHandler(filters.Regex(r"^📱 محفظة الويب$"), portfolio_webapp_handler))
+    app.add_handler(MessageHandler(filters.Regex(r"^🎓 طلب الترقية إلى محلل$"), request_analyst_upgrade))
+    app.add_handler(MessageHandler(filters.Regex(r"^🛠️ لوحة الإدارة$"), _admin_panel_entry))
+    # Reply keyboards already on clients keep their old labels until the
+    # client refreshes; the old labels stay working aliases, never dead.
     app.add_handler(MessageHandler(filters.Regex(r"^📚 /commands$"), commands_cmd))
     app.add_handler(MessageHandler(filters.Regex(r"^📂 My Portfolio$"), portfolio_command_entry))
     app.add_handler(MessageHandler(filters.Regex(r"^📱 Web Portfolio$"), portfolio_webapp_handler))
     app.add_handler(MessageHandler(filters.Regex(r"^💎 ترقية لمحلل \(Upgrade\)$"), request_analyst_upgrade))
+    app.add_handler(MessageHandler(filters.Regex(r"^🛠️ /admin$"), _admin_panel_entry))
 #--- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/interfaces/telegram/commands.py ---

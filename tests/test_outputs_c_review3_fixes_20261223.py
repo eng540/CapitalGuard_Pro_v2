@@ -12,11 +12,7 @@ from capitalguard.application.services.publication_outbox_service import Publica
 from capitalguard.infrastructure.db.models import (
     PublicationDelivery, RecommendationEvent, UserTradeEvent)
 from tests.test_outputs_c_review_fixes_20261223 import (
-    ANALYST_CHAT, CHANNEL, _personal_trade, _publish, scene)  # noqa: F401
-
-
-def _private_texts(scene):
-    return [call.args[1] for call in scene.notifier.send_private_text.await_args_list]
+    ANALYST_CHAT, CHANNEL, _personal_trade, _publish, scene, _private_texts, _analyst_notice_rows)  # noqa: F401
 
 
 @pytest.mark.asyncio
@@ -101,9 +97,7 @@ async def test_analyst_private_staging_failure_keeps_channel_and_private(scene):
         recommendation_id=scene.rec.id, telegram_channel_id=CHANNEL,
         operation='REPLY').all()
     assert len(channel_rows) == 1 and channel_rows[0].status == 'PENDING'
-    assert scene.db.query(PublicationDelivery).filter_by(
-        recommendation_id=scene.rec.id, telegram_channel_id=ANALYST_CHAT,
-        operation='FOLLOWER_NOTICE').count() == 0
+    assert _analyst_notice_rows(scene) == []  # D receipt excluded by name
     intents = [row for row in scene.db.query(RecommendationEvent).filter_by(
         recommendation_id=scene.rec.id).all()
         if (row.event_data or {}).get('private_notice_intent')]
@@ -115,9 +109,7 @@ async def test_analyst_private_staging_failure_keeps_channel_and_private(scene):
     await fresh.process_due_once()
     scene.db.expire_all()
     assert scene.db.get(PublicationDelivery, channel_rows[0].id).status == 'SENT'
-    analyst_rows = scene.db.query(PublicationDelivery).filter_by(
-        recommendation_id=scene.rec.id, telegram_channel_id=ANALYST_CHAT,
-        operation='FOLLOWER_NOTICE').all()
+    analyst_rows = _analyst_notice_rows(scene)  # D receipt excluded by name
     assert len(analyst_rows) == 1 and analyst_rows[0].status == 'SENT'
     assert 'الهدف الأخير' in analyst_rows[0].payload_json['text']
     texts = _private_texts(scene)

@@ -20,11 +20,7 @@ from capitalguard.application.services.publication_outbox_service import Publica
 from capitalguard.infrastructure.db.models import (
     PublicationDelivery, RecommendationEvent)
 from tests.test_outputs_c_review_fixes_20261223 import (
-    ANALYST_CHAT, _personal_trade, _publish, scene)  # noqa: F401
-
-
-def _private_texts(scene):
-    return [call.args[1] for call in scene.notifier.send_private_text.await_args_list]
+    ANALYST_CHAT, _personal_trade, _publish, scene, _private_texts, _analyst_notice_rows)  # noqa: F401
 
 
 @pytest.mark.asyncio
@@ -66,9 +62,7 @@ async def test_both_analyst_edit_deposits_fail_one_grouped_message_after_restart
                 'before': '110,000/120,000', 'after': '115,000/120,000'}])
     scene.outbox.enqueue_operation = original
     scene.db.expire_all()
-    assert scene.db.query(PublicationDelivery).filter_by(
-        recommendation_id=scene.rec.id, telegram_channel_id=ANALYST_CHAT,
-        operation='FOLLOWER_NOTICE').count() == 0
+    assert _analyst_notice_rows(scene) == []  # D receipt excluded by name
     intents = [row for row in scene.db.query(RecommendationEvent).filter_by(
         recommendation_id=scene.rec.id).all()
         if (row.event_data or {}).get('private_notice_intent')]
@@ -82,9 +76,7 @@ async def test_both_analyst_edit_deposits_fail_one_grouped_message_after_restart
     fresh = PublicationOutboxService(scene.repo, scene.notifier)
     await fresh.process_due_once()
     scene.db.expire_all()
-    notices = scene.db.query(PublicationDelivery).filter_by(
-        recommendation_id=scene.rec.id, telegram_channel_id=ANALYST_CHAT,
-        operation='FOLLOWER_NOTICE').all()
+    notices = _analyst_notice_rows(scene)  # D receipt excluded by name
     assert len(notices) == 2
     for row in notices:
         if row.status == 'PENDING':
