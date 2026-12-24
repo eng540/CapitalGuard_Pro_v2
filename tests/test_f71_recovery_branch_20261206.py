@@ -145,3 +145,26 @@ async def test_dispatcher_expired_callback_single_alert(monkeypatch, db_session)
     answers = [p for ep, p in tg.sent if ep == "answerCallbackQuery"]
     assert len(answers) == 1 and answers[0].get("show_alert") is True
     assert not tg.errors
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data,alert", [
+    ("fwd_parse:edit_field", True),          # malformed edit: one alert
+    ("fwd_parse:cf:activate", True),         # expired confirm
+    ("save_template:cn:5", False),           # template discard: one ack
+])
+async def test_dispatcher_callback_single_answer_matrix(monkeypatch, db_session, data, alert):
+    from datetime import datetime, timezone
+    from telegram import CallbackQuery, Message, Update
+    from tests.test_assigned_analyst_text_creation import harness
+    tg, actor, *_ = harness(monkeypatch, db_session, "owner")
+    async with tg.app:
+        msg = Message(9, datetime.now(timezone.utc), tg.chat, from_user=tg.bot_user, text="card")
+        msg.set_bot(tg.app.bot)
+        q = CallbackQuery("1", tg.actor, "fixture", message=msg, data=data)
+        q.set_bot(tg.app.bot)
+        await tg.app.process_update(Update(1, callback_query=q))
+    answers = [p for ep, p in tg.sent if ep == "answerCallbackQuery"]
+    assert len(answers) == 1
+    assert bool(answers[0].get("show_alert")) is alert
+    assert not tg.errors
