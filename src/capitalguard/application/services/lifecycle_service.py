@@ -1023,9 +1023,68 @@ class LifecycleService:
                 raise _NativeFollowerResultOutOfRange('non-full open amount has no committed exits ledger')
             return stored
         prior = position_result(trade.entry, trade.side, exits)
-        if exits_ledger_open_pct(prior) is None or _stored_open_size(prior['open_pct']) != stored:
+        # Stored-scale transition, stepwise: two written 33.333% exits
+        # store 33.34% (100 -> 66.67 -> 33.34), never the raw ledger
+        # remainder quantized once (33.33%). The writer subtracts the
+        # next written share from this stored remainder, exactly as the
+        # recommendation writer does.
+        stepwise = stored_open_after_shares(
+            Decimal(100), [row.get('pct') for row in exits])
+        if exits_ledger_open_pct(prior) is None or stepwise is None or stepwise != stored:
             raise _NativeFollowerResultOutOfRange('open amount does not match the committed exits ledger')
-        return prior['open_pct']
+        return stepwise
+
+    @staticmethod
+    def _stuck_final_evidence(targets, events, open_size):
+        """Stored hit evidence for a stuck final target, or None.
+
+        Returns (index, price) when the final target is already recorded,
+        the stored open size is 0.00 and no final close exists. The price
+        is the recorded hit price, else the written final level, else
+        None (unproven — never invented, never a later callback price).
+        """
+        targets = targets or []
+        if not targets or _to_decimal(open_size) != 0:
+            return None
+        index = len(targets)
+        recorded = next((e for e in (events or [])
+                         if e.event_type == f'TP{index}_HIT'), None)
+        if recorded is None or any(e.event_type == 'FINAL_CLOSE'
+                                   for e in (events or [])):
+            return None
+        data = recorded.event_data if isinstance(recorded.event_data, dict) else {}
+        recorded_price = _to_decimal(data.get('price'))
+        final = targets[index - 1]
+        written_price = _to_decimal(final.get('price')) if isinstance(final, dict) else Decimal(0)
+        price = recorded_price if recorded_price > 0 else written_price
+        return index, (price if price.is_finite() and price > 0 else None)
+
+    @staticmethod
+    def _record_settlement_unproven(session, *, rec=None, trade=None, index):
+        """Explicit durable unproven state, once: no guessed result."""
+        if rec is not None:
+            if any(e.event_type == 'LEGACY_SETTLEMENT_UNPROVEN'
+                   for e in (rec.events or [])):
+                return False
+            session.add(RecommendationEvent(
+                recommendation_id=rec.id,
+                event_type='LEGACY_SETTLEMENT_UNPROVEN',
+                event_data={'target_index': index,
+                            'reason': 'FINAL_TARGET_PRICE_UNPROVEN',
+                            'open_size_percent': '0.00',
+                            'execution_evidence': False}))
+            return True
+        if any(e.event_type == 'LEGACY_SETTLEMENT_UNPROVEN'
+               for e in (trade.events or [])):
+            return False
+        session.add(UserTradeEvent(
+            user_trade_id=trade.id,
+            event_type='LEGACY_SETTLEMENT_UNPROVEN',
+            event_data={'target_index': index,
+                        'reason': 'FINAL_TARGET_PRICE_UNPROVEN',
+                        'open_size_percent': '0.00',
+                        'execution_evidence': False}))
+        return True
 
     async def _sync_tracked_trades_from_recommendation(
         self,
@@ -1101,9 +1160,35 @@ class LifecycleService:
             elif event_type == "SOURCE_CLOSED" and trade.status == UserTradeStatusEnum.CANCELLED:
                 continue  # F-36: already terminal and never entered; closing the source must not rewrite it
             elif event_type == "SOURCE_CLOSED":
-                pnl = float(price_return_pct(trade.entry, event_data.get("price"), trade.side)) if trade.activated_at else 0.0
-                remaining = self._native_follower_remaining(trade) if defer_index and trade.activated_at else trade.open_size_percent
-                fields = (_close_fields(trade.entry, trade.side, trade.events, event_data.get("price"),
+                # The follower's own stored hit evidence governs first:
+                # a stuck final target closes at its recorded/written
+                # price, not by source propagation alone; with neither
+                # provable it stays open under an explicit unproven
+                # state instead of inheriting a guessed result.
+                _stuck = (self._stuck_final_evidence(
+                    trade.targets, trade.events, trade.open_size_percent)
+                    if trade.activated_at else None)
+                if _stuck is not None and _stuck[1] is None:
+                    self._record_settlement_unproven(
+                        session, trade=trade, index=_stuck[0])
+                    continue
+                _exit_price = _stuck[1] if _stuck is not None else event_data.get("price")
+                pnl = float(price_return_pct(trade.entry, _exit_price, trade.side)) if trade.activated_at else 0.0
+                if defer_index and trade.activated_at:
+                    # Validate the stored stepwise remainder, but the
+                    # final exit allocation in the result ledger is the
+                    # written remainder (100 - written exits), so
+                    # written allocations are preserved exactly.
+                    self._native_follower_remaining(trade)
+                    _prior_exits = exits_from_events(trade.events, None, None)[:-1]
+                    try:
+                        remaining = Decimal(100) - sum(
+                            Decimal(str(row.get('pct'))) for row in _prior_exits)
+                    except (InvalidOperation, TypeError, ValueError):
+                        remaining = trade.open_size_percent
+                else:
+                    remaining = trade.open_size_percent
+                fields = (_close_fields(trade.entry, trade.side, trade.events, _exit_price,
                                         remaining, Decimal(str(pnl))) if trade.activated_at
                           else {'pnl_percentage': Decimal(str(pnl))})
                 if defer_index:
@@ -1116,14 +1201,14 @@ class LifecycleService:
                                                   or quantize_native_return(value).copy_abs() >= Decimal('1000000')):
                             raise _NativeFollowerResultOutOfRange(key)
                 trade.status = UserTradeStatusEnum.CLOSED
-                trade.close_price = _to_decimal(event_data.get("price"))
+                trade.close_price = _to_decimal(_exit_price)
                 for key, value in fields.items():
                     setattr(trade, key, value)
                 pnl = float(trade.pnl_percentage) if trade.pnl_percentage is not None else pnl
                 trade.open_size_percent = Decimal("0")
                 trade.closed_at = datetime.now(timezone.utc)
                 notification_title = "🏁 أُغلقت التوصية المصدر"
-                detail = f"سعر الخروج: <code>{_format_price(event_data.get('price'))}</code> · النتيجة: <b>{pnl:.2f}%</b>"
+                detail = f"سعر الخروج: <code>{_format_price(_exit_price)}</code> · النتيجة: <b>{pnl:.2f}%</b>"
                 if self.alert_service and not defer_index:
                     if pending_removals is None:
                         await self.alert_service.remove_single_trigger("user_trade", trade.id)
@@ -1140,15 +1225,45 @@ class LifecycleService:
                 if "entry" in event_data and trade.status != UserTradeStatusEnum.ACTIVATED:
                     trade.entry = event_data["entry"]
                 if event_type == "SOURCE_PARTIAL":
-                    if defer_index:
+                    _stuck = self._stuck_final_evidence(
+                        trade.targets, trade.events, trade.open_size_percent)
+                    if _stuck is not None and trade.activated_at:
+                        if _stuck[1] is None:
+                            self._record_settlement_unproven(
+                                session, trade=trade, index=_stuck[0])
+                            continue
+                        _pnl = float(price_return_pct(
+                            trade.entry, _stuck[1], trade.side))
+                        _prior = [e for e in (trade.events or [])
+                                  if e.event_type != f'TP{_stuck[0]}_HIT']
+                        _final = trade.targets[_stuck[0] - 1]
+                        _final_pct = _to_decimal(
+                            _final.get('close_percent')) if isinstance(_final, dict) else Decimal(0)
+                        for _k, _v in _close_fields(
+                                trade.entry, trade.side, _prior, _stuck[1],
+                                _final_pct, Decimal(str(_pnl))).items():
+                            setattr(trade, _k, _v)
+                        trade.status = UserTradeStatusEnum.CLOSED
+                        trade.close_price = _stuck[1]
+                        trade.open_size_percent = Decimal("0")
+                        trade.closed_at = datetime.now(timezone.utc)
+                        notification_title = "🏁 تحقق الهدف الأخير"
+                        detail = f"سعر الخروج: <code>{_format_price(_stuck[1])}</code>"
+                        if self.alert_service and not defer_index:
+                            if pending_removals is None:
+                                await self.alert_service.remove_single_trigger("user_trade", trade.id)
+                            else:
+                                pending_removals.append(("user_trade", trade.id))
+                    elif defer_index:
                         amount = _to_decimal(event_data.get("original_close_percent", event_data.get("lifecycle_close_percent")))
                         remaining = self._native_follower_remaining(trade)
                     else:
                         amount = _to_decimal(event_data.get("lifecycle_close_percent", event_data.get("amount")))
                         remaining = _to_decimal(trade.open_size_percent)
-                    trade.open_size_percent = _stored_open_size(max(Decimal("0"), remaining - amount))
-                    notification_title = "💰 إغلاق جزئي من المصدر"
-                    detail = f"أبلغ المصدر عن إغلاق: <b>{amount:g}%</b> عند <code>{_format_price(event_data.get('price'))}</code>"
+                    if not (_stuck is not None and trade.activated_at):
+                        trade.open_size_percent = _stored_open_size(max(Decimal("0"), remaining - amount))
+                        notification_title = "💰 إغلاق جزئي من المصدر"
+                        detail = f"أبلغ المصدر عن إغلاق: <b>{amount:g}%</b> عند <code>{_format_price(event_data.get('price'))}</code>"
                 else:
                     notification_title = title
                     # Named before/after for a source edit, never a generic
@@ -2302,56 +2417,83 @@ class LifecycleService:
 
     async def process_tp_hit_event(self, item_id: int, target_index: int, price: Decimal, *, venue_crossing: ScalarCrossing | None = None,
                                    trailing_fence: TrailingRecoveryFence | None = None, expected_terms=None):
-        # An unusable price cannot produce either a target event or its exit effects.
-        if price is None or not price.is_finite() or price <= 0:
-            raise ValueError("Exit price invalid.")
         with session_scope() as s:
             rec_orm = self.repo.get_for_update(s, item_id)
-            if (not rec_orm or rec_orm.status != RecommendationStatusEnum.ACTIVE
-                    or getattr(rec_orm, 'native_order_kind', None) == 'PLAN'):
+            if not rec_orm or rec_orm.status != RecommendationStatusEnum.ACTIVE:
                 return
 
             event_type = f"TP{target_index}_HIT"
             recorded = next((e for e in rec_orm.events if e.event_type == event_type), None)
             if recorded is not None:
-                # Legacy settlement: the final target is already recorded
-                # and the stored open size is 0.00 (a finer written share
-                # rounded by the column), yet the row stayed ACTIVE
-                # because the close never landed. A repeat callback
-                # settles that stored result — one FINAL_CLOSE at the
-                # recorded target price, followers synced, close notice —
-                # never a duplicate target/partial, and never a row whose
-                # stored remainder is still open (a declared 0.05% stays).
-                targets = rec_orm.targets or []
-                if (targets and target_index == len(targets)
-                        and _to_decimal(rec_orm.open_size_percent) == 0
-                        and not any(e.event_type == "FINAL_CLOSE" for e in rec_orm.events)):
+                # Locked legacy settlement first, before any newer
+                # stop/target judgement and whatever the repeat
+                # callback's price is: the final target is already
+                # recorded and the stored open size is 0.00, yet the
+                # row stayed ACTIVE. One FINAL_CLOSE at the recorded
+                # hit price (else the written final level), followers
+                # synced by their own evidence, never a duplicate
+                # target/partial, never a declared remainder settled
+                # away. With neither price provable the explicit
+                # unproven state is saved — no guessed result, and no
+                # silent ACTIVE 0.00.
+                stuck = self._stuck_final_evidence(
+                    rec_orm.targets, rec_orm.events, rec_orm.open_size_percent)
+                if stuck is not None and stuck[0] == target_index:
                     if trailing_fence is not None:
                         trailing_fence.check_locked(s, rec_orm)
-                    recorded_data = recorded.event_data if isinstance(recorded.event_data, dict) else {}
-                    recorded_price = _to_decimal(recorded_data.get("price"))
-                    # No invented exit price: the recorded hit price, or
-                    # the written final-target level it recorded — never
-                    # the repeat callback's price. With neither provable,
-                    # the row is left for a provable settlement.
-                    written_price = _to_decimal(
-                        targets[target_index - 1].get("price")
-                        if isinstance(targets[target_index - 1], dict) else None)
-                    settle_price = recorded_price if recorded_price > 0 else written_price
-                    if not settle_price.is_finite() or settle_price <= 0:
+                    settle_price = stuck[1]
+                    if settle_price is None:
+                        if self._record_settlement_unproven(
+                                s, rec=rec_orm, index=target_index):
+                            await self._commit_and_dispatch(
+                                s, rec_orm, rebuild_alerts=False)
                         return
                     analyst_uid = str(rec_orm.analyst.telegram_user_id) if rec_orm.analyst else None
                     reason = ("PARTIAL_FINAL" if any(e.event_type == "PARTIAL" for e in rec_orm.events)
                               else "AUTO_FINAL")
                     removals = []
-                    await self.close_recommendation_async(
-                        rec_orm.id, analyst_uid, settle_price, s, reason,
-                        rebuild_alerts=False, _pending_removals=removals)
+                    if getattr(rec_orm, 'native_order_kind', None) == 'PLAN':
+                        plan_effect = next(
+                            ((e.event_data or {}).get('plan_effect')
+                             for e in rec_orm.events
+                             if isinstance(e.event_data, dict)
+                             and (e.event_data or {}).get('plan_effect')),
+                            None)
+                        if plan_effect is None:
+                            if self._record_settlement_unproven(
+                                    s, rec=rec_orm, index=target_index):
+                                await self._commit_and_dispatch(
+                                    s, rec_orm, rebuild_alerts=False)
+                            return
+                        close_data = self._stage_recommendation_close(
+                            s, rec_orm, settle_price, reason=reason,
+                            mode='NATIVE_PLAN',
+                            evidence={'plan_effect': plan_effect,
+                                      'settlement': 'STUCK_FINAL_TARGET',
+                                      'price': str(settle_price)})
+                        await self._sync_tracked_trades_from_recommendation(
+                            s, rec_orm, "SOURCE_CLOSED", close_data,
+                            mode="NATIVE_PLAN", pending_removals=removals)
+                        removals.append(("recommendation", rec_orm.id))
+                        await self.notify_reply(
+                            rec_orm.id,
+                            event_line('🏆', rec_orm.asset, rec_orm.side,
+                                       'أُغلقت عند الهدف الأخير'),
+                            s, operation="CLOSE")
+                    else:
+                        await self.close_recommendation_async(
+                            rec_orm.id, analyst_uid, settle_price, s, reason,
+                            rebuild_alerts=False, _pending_removals=removals)
                     await self._commit_and_dispatch(s, rec_orm, rebuild_alerts=False)
                     if self.alert_service is not None:
                         for kind, removal_id in removals:
                             await self.alert_service.remove_single_trigger(kind, removal_id)
                 return
+            if getattr(rec_orm, 'native_order_kind', None) == 'PLAN':
+                return
+            # An unusable price cannot produce a new target event.
+            if price is None or not price.is_finite() or price <= 0:
+                raise ValueError("Exit price invalid.")
             current = scalar_target_terms(rec_orm.targets, rec_orm.events).candidate(target_index)
             if current is None or current.level[0] != price or (expected_terms is not None and current != expected_terms):
                 return False
@@ -2447,9 +2589,16 @@ class LifecycleService:
                     await self.alert_service.remove_single_trigger(kind, item_id)
 
     async def process_sl_hit_event(self, item_id: int, price: Decimal):
+         # Stored final-target evidence settles before a newer stop:
+         # a stuck ACTIVE 0.00 row never closes SL_HIT at the stop.
          with session_scope() as s:
              rec = self.repo.get_for_update(s, item_id)
              if rec and rec.status == RecommendationStatusEnum.ACTIVE:
+                 stuck = self._stuck_final_evidence(
+                     rec.targets, rec.events, rec.open_size_percent)
+                 if stuck is not None:
+                     await self.process_tp_hit_event(item_id, stuck[0], stuck[1] or Decimal(0))
+                     return
                  await self.close_recommendation_async(
                      rec.id, None, price, s, "SL_HIT", rebuild_alerts=False
                  )
@@ -3073,9 +3222,59 @@ class LifecycleService:
         if rec.profit_stop_active or rec.profit_stop_mode != 'NONE' or not rec.targets:
             return False
         if (not isinstance(rec.open_size_percent, Decimal) or not rec.open_size_percent.is_finite()
-                or not 0 < rec.open_size_percent <= 100):
+                or not 0 <= rec.open_size_percent <= 100):
             return False
         events = session.query(RecommendationEvent).filter_by(recommendation_id=rec.id).all()
+        # Stuck stored result first: ACTIVE 0.00 with the final target
+        # already recorded settles at the recorded/written price (or
+        # saves the explicit unproven state) instead of being refused
+        # for a zero open size or judged by a newer stop/target.
+        stuck = self._stuck_final_evidence(rec.targets, events, rec.open_size_percent)
+        if stuck is not None:
+            if stuck[1] is None:
+                self._record_settlement_unproven(session, rec=rec, index=stuck[0])
+                return True
+            final = rec.targets[stuck[0] - 1]
+            written_share = _to_decimal(final.get('close_percent')) if isinstance(final, dict) else Decimal(0)
+            basis_entry = effective_entry(rec)
+            mode = f'NATIVE_{rec.native_order_kind}'
+            exits = [{'price': (e.event_data or {}).get('contract_price', (e.event_data or {}).get('price')),
+                      'pct': (e.event_data or {}).get('original_close_percent',
+                                                      (e.event_data or {}).get('lifecycle_close_percent'))}
+                     for e in sorted(events, key=lambda e: e.id) if e.event_type == 'PARTIAL']
+            exits.append({'price': stuck[1], 'pct': written_share})
+            result = position_result(basis_entry, rec.side, exits)
+            detail = {'revision': revision, 'settlement': 'STUCK_FINAL_TARGET',
+                      'price': str(stuck[1]),
+                      'remaining_close_percent': str(written_share),
+                      'result_basis': result['basis'],
+                      'entry_basis': str(basis_entry),
+                      'original_close_percent': str(written_share),
+                      'last_exit_basis': 'LAST_EXIT_ONLY'}
+            if result.get('last_exit_price_return_pct') is not None:
+                detail['last_exit_price_return_pct'] = str(
+                    quantize_native_return(result['last_exit_price_return_pct']))
+            if result.get('weighted_price_return_pct') is not None:
+                detail['weighted_price_return_pct'] = str(
+                    quantize_native_return(result['weighted_price_return_pct']))
+            terminal = self._stage_recommendation_close(
+                session, rec, stuck[1],
+                reason='PARTIAL_FINAL' if len(exits) > 1 else 'AUTO_FINAL',
+                mode=mode, evidence=detail)
+            await self._sync_tracked_trades_from_recommendation(
+                session, rec, 'SOURCE_CLOSED', terminal, mode=mode, defer_index=True)
+            channels = [msg.telegram_channel_id
+                        for msg in self.repo.get_published_messages(session, rec.id)]
+            if channels and self.outbox_service is not None:
+                self.outbox_service.enqueue_operation(
+                    session, rec.id, channels, 'CLOSE',
+                    f'native:{revision}:stuck-final:{stuck[0]}',
+                    payload={'text': event_line(
+                        '🏆', rec.asset, rec.side, 'أُغلقت عند الهدف الأخير')})
+            session.info.pop(FOLLOWER_NOTICES_KEY, None)
+            return True
+        if rec.open_size_percent == 0:
+            return False
         done = {e.event_type for e in events}
         if 'ACTIVATED' not in done or 'FINAL_CLOSE' in done:
             return False
@@ -3156,7 +3355,11 @@ class LifecycleService:
                 rec.exit_strategy == ExitStrategyEnum.CLOSE_AT_FINAL_TP and item.target_index == len(levels)
                 and not (_remainder and _remainder > 0)
             ))
-            allocated = remaining if terminal else shares[item.target_index]
+            # Written target allocation is preserved exactly, terminal
+            # or not (99.999% / the third 33.333% never become the raw
+            # ledger remainder); only a stop allocates the remainder.
+            allocated = (remaining if item.kind == 'STOP'
+                         else min(shares[item.target_index], remaining))
             exits.append({'price': item.written_price, 'pct': allocated})
             result = position_result(basis_entry, rec.side, exits)
             if exits_ledger_open_pct(result) is None or result['open_pct'] != remaining - allocated:
@@ -3275,7 +3478,12 @@ class LifecycleService:
             plan = EntryPlan.from_terms(terms['legs'], terms['close_interval_ms'], terms['close_inclusive'])
             levels = {index: (_to_decimal(t['price']), _to_decimal(t['close_percent']))
                       for index, t in enumerate(rec.targets, 1)}
-            if (not levels or any(not p.is_finite() or not w.is_finite() or p <= 0 or not 0 < w <= 100 or not share_precision_is_storable(w)
+            # Legacy policy, as in the ordinary planner: a finer-than-
+            # stored written share (33.333 + 66.667, total exactly 100)
+            # never refuses the ordered plan — stop included — before
+            # the planner sees it. It executes as written and the
+            # stored open result decides terminal state.
+            if (not levels or any(not p.is_finite() or not w.is_finite() or p <= 0 or not 0 < w <= 100
                                   for p, w in levels.values())
                     or sum(w for _, w in levels.values()) != Decimal(100)):
                 return False
@@ -3292,7 +3500,12 @@ class LifecycleService:
                 return False
             expected = (RecommendationStatusEnum.CLOSED if initial.closed_share == 100
                         else RecommendationStatusEnum.ACTIVE if initial.fills else RecommendationStatusEnum.PENDING)
-            if rec.status != expected or rec.open_size_percent != Decimal(100) - initial.closed_share:
+            # Stored stepwise remainder, not the raw written remainder:
+            # a prior 33.333% exit stores 66.67%.
+            _initial_stored = stored_open_after_shares(
+                Decimal(100), [q for _p, q in initial.exits])
+            if (rec.status != expected or _initial_stored is None
+                    or rec.open_size_percent != _initial_stored):
                 return False
             staged = []
             points_by_position = {point.sequence * 2: point for point in effect_points}
@@ -3303,7 +3516,13 @@ class LifecycleService:
                     return False  # Do not publish a rounded or unrepresentable proven price.
                 state = ordered_entry_plan(plan, outcome.events[:prefix_end], **bound)
                 remaining = Decimal(100) - state.closed_share
-                if remaining != _stored_open_size(remaining):  # Never let the scalar column round a planned effect.
+                # The scalar column stores the stepwise stored result
+                # of the written shares; a raw finer remainder
+                # (66.667% after 33.333%) is stored 66.67%, never a
+                # reason to refuse the planned effect.
+                stored_remaining = stored_open_after_shares(
+                    Decimal(100), [q for _p, q in state.exits])
+                if stored_remaining is None:
                     return False
                 accounting = {}
                 if state.exits:
@@ -3317,7 +3536,7 @@ class LifecycleService:
                         accounting['weighted_price_return_pct'] = str(quantize_native_return(result['weighted_price_return_pct']))
                 detail = {'revision': revision, 'plan_effect': event.as_record(), 'price': str(event.price),
                           'entry_basis': str(state.entry_basis), 'funded_share': str(state.funded_share),
-                          'notice_remaining_pct': str(remaining),
+                          'notice_remaining_pct': str(stored_remaining),
                           'cancelled_entry_legs': list(state.cancelled), **accounting}
                 point = points_by_position.get(event.position)
                 if event.final_candle is not None:
@@ -4003,8 +4222,14 @@ class LifecycleService:
 
     async def process_user_trade_sl_hit_event(self, item_id: int, price: Decimal):
          with session_scope() as s:
-            trade = s.query(UserTrade).filter(UserTrade.id == item_id).with_for_update().first()
-            if trade and trade.status == UserTradeStatusEnum.ACTIVATED and trade.is_personal:  # M2: a WATCH item's stop touch is never a closed trade
+            trade = s.query(UserTrade).options(selectinload(UserTrade.events)).filter(UserTrade.id == item_id).with_for_update().first()
+            if trade and trade.status == UserTradeStatusEnum.ACTIVATED and trade.is_personal:
+                stuck = self._stuck_final_evidence(
+                    trade.targets, trade.events, trade.open_size_percent)
+                if stuck is not None:
+                    await self.process_user_trade_tp_hit_event(
+                        item_id, stuck[0], stuck[1] or Decimal(0))
+                    return  # M2: a WATCH item's stop touch is never a closed trade
                 pnl = float(price_return_pct(trade.entry, price, trade.side))
                 trade.status = UserTradeStatusEnum.CLOSED
                 trade.close_price = price
@@ -4031,11 +4256,6 @@ class LifecycleService:
 
     async def process_user_trade_tp_hit_event(self, item_id: int, target_index: int, price: Decimal,
                                               event_time: Optional[datetime] = None, source: str = "LIVE"):
-        # Same contract as process_tp_hit_event / close guard: refuse a missing,
-        # non-finite or non-positive trigger price before any session is opened,
-        # so no event, close, PnL or notice is written for a bad stored target.
-        if price is None or not price.is_finite() or price <= 0:
-            raise ValueError("Exit price invalid.")
         with session_scope() as s:
             trade = s.query(UserTrade).options(selectinload(UserTrade.events)).filter(
                 UserTrade.id == item_id
@@ -4068,6 +4288,11 @@ class LifecycleService:
                         target_info.get("price") if isinstance(target_info, dict) else None)
                     settle_price = recorded_price if recorded_price > 0 else written_price
                     if settle_price <= 0:
+                        # Explicit unproven state, no guessed result.
+                        if self._record_settlement_unproven(
+                                s, trade=trade, index=target_index):
+                            await self._commit_and_dispatch(
+                                s, trade, rebuild_alerts=False)
                         return
                     recorded_amount = _to_decimal(recorded_data.get("amount"))
                     final_pct = (recorded_amount if recorded_amount > 0
@@ -4095,6 +4320,8 @@ class LifecycleService:
                         mode="AUTO")
                     await self._commit_and_dispatch(s, trade, rebuild_alerts=False)
                 return
+            if price is None or not price.is_finite() or price <= 0:
+                raise ValueError("Exit price invalid.")
             if source not in ("LIVE", "REPLAY"):
                 raise ValueError("Unknown personal event source.")
             if source == "REPLAY" and event_time is None:

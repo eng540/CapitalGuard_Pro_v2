@@ -1770,7 +1770,9 @@ def _weights(raw, *, max_rows, allow_unstated=False):
         # malformed share ("@0,47", "@abc", "@") is refused here, before
         # any draft mutation; it must never fall through to the null that
         # "@-" carries.
-        unstated = bool(allow_unstated and sep and share_text.strip() == "-")
+        # Bare target (no "@") beside stated shares is unstated too —
+        # Mini App preview generates exactly that form.
+        unstated = bool(allow_unstated and (not sep or share_text.strip() == "-"))
         if unstated:
             share = None
         else:
@@ -1856,10 +1858,12 @@ def apply_preview_value_fields(preview, parts):
             rows = _weights(val, max_rows=12, allow_unstated=True)
             targets = [{"price": p, "close_percent": float(w) if w is not None else None}
                        for p, w in rows]
-            # Don't persist more share precision than live targets can carry.
-            if any(w is not None and Decimal(str(t["close_percent"])) != w
-                   for t, (_, w) in zip(targets, rows)):
-                raise ValueError("اختصر عدد الخانات العشرية في حصص الأهداف.")
+            # Literal precision before float: finer than stored 0.01%
+            # refuses with the canonical Arabic reason, never collapses.
+            from capitalguard.domain.value_objects import (
+                SHARE_PRECISION_REFUSAL_AR, share_precision_is_storable)
+            if any(w is not None and not share_precision_is_storable(w) for _, w in rows):
+                raise ValueError(SHARE_PRECISION_REFUSAL_AR)
             result["targets"] = targets
         elif key == "stop_condition":
             close = normalize_stop_close(val)

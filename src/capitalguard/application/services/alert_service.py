@@ -1773,11 +1773,10 @@ class AlertService:
                 sl_dec    = _to_decimal(rec.stop_loss)
                 targets_list = [
                     {
-                        "price": _to_decimal(t.get("price")),
-                        "close_percent": t.get("close_percent", 0.0),
+                        "price": _to_decimal(t.get("price")) if isinstance(t, dict) else Decimal(0),
+                        "close_percent": t.get("close_percent", 0.0) if isinstance(t, dict) else 0.0,
                     }
                     for t in (rec.targets or [])
-                    if t.get("price") is not None
                 ]
                 user = getattr(rec, "analyst", None)
                 if not user:
@@ -1810,6 +1809,18 @@ class AlertService:
                     "processed_events": {
                         e.event_type for e in (getattr(rec, "events", []) or [])
                     },
+                    # Recorded hit prices: a stuck final target settles
+                    # from its stored evidence even when the formed
+                    # level is missing/invalid.
+                    "recorded_target_prices": {
+                        int(e.event_type[2:-4]): _to_decimal(
+                            (e.event_data or {}).get("price"))
+                        for e in (getattr(rec, "events", []) or [])
+                        if e.event_type.startswith("TP")
+                        and e.event_type.endswith("_HIT")
+                        and e.event_type[2:-4].isdigit()
+                        and isinstance(e.event_data, dict)
+                    },
                     "profit_stop_mode": getattr(rec, "profit_stop_mode", "NONE"),
                     "profit_stop_price": _to_decimal(
                         getattr(rec, "profit_stop_price", None)
@@ -1837,11 +1848,10 @@ class AlertService:
                 sl_dec    = _to_decimal(trade.stop_loss)
                 targets_list = [
                     {
-                        "price": _to_decimal(t.get("price")),
-                        "close_percent": t.get("close_percent", 0.0),
+                        "price": _to_decimal(t.get("price")) if isinstance(t, dict) else Decimal(0),
+                        "close_percent": t.get("close_percent", 0.0) if isinstance(t, dict) else 0.0,
                     }
                     for t in (trade.targets or [])
-                    if t.get("price") is not None
                 ]
                 user = getattr(trade, "user", None)
                 if not user:
@@ -1870,6 +1880,15 @@ class AlertService:
                                           else None),
                     "processed_events": {
                         e.event_type for e in (getattr(trade, "events", []) or [])
+                    },
+                    "recorded_target_prices": {
+                        int(e.event_type[2:-4]): _to_decimal(
+                            (e.event_data or {}).get("price"))
+                        for e in (getattr(trade, "events", []) or [])
+                        if e.event_type.startswith("TP")
+                        and e.event_type.endswith("_HIT")
+                        and e.event_type[2:-4].isdigit()
+                        and isinstance(e.event_data, dict)
                     },
                     # Tracked trades inherit the source recommendation's protection
                     # policy. Direct inputs keep the safe NONE default until an
@@ -2485,15 +2504,30 @@ class AlertService:
             return None
         try:
             open_size = Decimal(str(raw_open))
-            final = targets[-1]
-            price = Decimal(str(final.get("price"))) if isinstance(final, dict) else Decimal(0)
         except (InvalidOperation, ValueError, TypeError, AttributeError):
             return None
         done = trigger.get("processed_events", set())
-        if (open_size == 0 and price.is_finite() and price > 0
-                and f"TP{len(targets)}_HIT" in done and "FINAL_CLOSE" not in done):
-            return len(targets), price
-        return None
+        if not (open_size == 0 and f"TP{len(targets)}_HIT" in done
+                and "FINAL_CLOSE" not in done):
+            return None
+        # Stored hit evidence first: the recorded TP price settles
+        # even when the formed final level is missing/invalid; the
+        # written level is next; with neither, price 0 routes to the
+        # locked callback, which saves the explicit unproven state
+        # instead of this tick judging a newer stop/target.
+        recorded = (trigger.get("recorded_target_prices") or {}).get(len(targets))
+        try:
+            recorded_price = Decimal(str(recorded)) if recorded is not None else Decimal(0)
+        except (InvalidOperation, ValueError, TypeError):
+            recorded_price = Decimal(0)
+        if recorded_price.is_finite() and recorded_price > 0:
+            return len(targets), recorded_price
+        final = targets[-1]
+        try:
+            price = Decimal(str(final.get("price"))) if isinstance(final, dict) else Decimal(0)
+        except (InvalidOperation, ValueError, TypeError, AttributeError):
+            price = Decimal(0)
+        return len(targets), (price if price.is_finite() and price > 0 else Decimal(0))
 
     async def _evaluate_core_triggers(
         self,
@@ -2514,6 +2548,18 @@ class AlertService:
 
         try:
             if item_type == "recommendation":
+                if status == RecommendationStatusEnum.ACTIVE:
+                    stuck = self._stuck_final_target(trigger)
+                    if stuck is not None:
+                        # Settle the stored result before any native
+                        # dispatch or stop/target judgement on this
+                        # tick; the locked callback re-proves it.
+                        await self.lifecycle_service.process_tp_hit_event(
+                            item_id, stuck[0], stuck[1],
+                            **({'trailing_fence': trailing_fence}
+                               if trailing_fence is not None else {}))
+                        self._mark_mutated(trigger)
+                        return actions
                 if trigger.get("native_order_kind") is not None:
                     # Native records never fall back to OHLC/legacy H2 or LIMIT.
                     # Keep all other native effects held until their evidence path is reviewed.
@@ -2567,17 +2613,6 @@ class AlertService:
                             if applied:
                                 self._mark_mutated(trigger)
                     return actions
-                if status == RecommendationStatusEnum.ACTIVE:
-                    stuck = self._stuck_final_target(trigger)
-                    if stuck is not None:
-                        # Settle the stored result before any stop/target
-                        # judgement on this tick (see _stuck_final_target).
-                        await self.lifecycle_service.process_tp_hit_event(
-                            item_id, stuck[0], stuck[1],
-                            **({'trailing_fence': trailing_fence}
-                               if trailing_fence is not None else {}))
-                        self._mark_mutated(trigger)
-                        return actions
                 if trigger.get("reference_price") is None and status == RecommendationStatusEnum.PENDING:
                     trigger = {**trigger, "reference_price": self._observed_reference(
                         item_type, item_id, close_price if close_price is not None else high_price)}

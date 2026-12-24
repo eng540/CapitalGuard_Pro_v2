@@ -717,7 +717,7 @@ describe("Historical zero-result presentation", () => {
     fireEvent.change(targets, {target:{value:"110@0, 120@100 125"}});
     fireEvent.click(save);
     expect(correctItem).toHaveBeenCalledOnce();
-    expect(correctItem).toHaveBeenCalledWith(expect.objectContaining({batchId:19,itemId:2,targets:[{price:110,percentage:0},{price:120,percentage:100},{price:125}]}));
+    expect(correctItem).toHaveBeenCalledWith(expect.objectContaining({batchId:19,itemId:2,targets:[{price:110,percentage:"0"},{price:120,percentage:"100"},{price:125}]}));
   });
 
   it("shows both ordered Core corrections inside the single original row", () => {

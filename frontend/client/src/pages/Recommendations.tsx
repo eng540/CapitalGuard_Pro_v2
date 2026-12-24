@@ -1,6 +1,7 @@
 import { TradeManagement, TradeManagementFeedback, allowedTradeActions, reviewMatches, type ManagementNotice, type ManagementRecord, type ManagementReview, type TradeAction } from "@/components/TradeManagement";
 import { TradeCommandReceipt } from "@/components/TradeCommandReceipt";
 import { saveTradeCommandAttempt } from "@/lib/trade-command-attempt";
+import { shareLiteralIsStorable } from "@/lib/financial-input";
 import { useTradeCommandReceipt } from "@/lib/use-trade-command-receipt";
 import { RecommendationChart } from "@/components/RecommendationChart";
 import { recordedChartPlan, recordedPrice, recordedShare, recordedUtcTimestamp } from "@/lib/recommendation-chart-values";
@@ -198,7 +199,7 @@ function RecommendationsWorkspace({ accountId }: { accountId: number | undefined
       if (!Number.isFinite(value) || value <= 0 || value >= Number(remaining)) {
         reject(`أدخل نسبة موجبة أقل من المتبقي (${remaining}%). الإغلاق الكامل له إجراء منفصل.`); return;
       }
-      if (Number(value.toFixed(2)) !== value) { reject("استخدم منزلتين عشريتين على الأكثر لنسبة الإغلاق الجزئي."); return; }
+      if (!shareLiteralIsStorable(partialClosePercent)) { reject("استخدم منزلتين عشريتين على الأكثر لنسبة الإغلاق الجزئي."); return; }
     }
     if (action === "entry") {
       value = Number(pendingEntryValue);
@@ -231,7 +232,7 @@ function RecommendationsWorkspace({ accountId }: { accountId: number | undefined
     sending.current = review.key;
     setNotice(null);
     switch (review.action) {
-      case "partial": partialCloseMutation.mutate({...input, closePercent: review.value!}); break;
+      case "partial": partialCloseMutation.mutate({...input, closePercent: String(review.value!)}); break;
       case "breakeven": breakevenMutation.mutate(input); break;
       case "close": closeMutation.mutate(input); break;
       case "entry": entryUpdateMutation.mutate({...input, entry: review.value!}); break;

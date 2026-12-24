@@ -69,6 +69,21 @@ from capitalguard.infrastructure.observability.swallow import log_swallowed as _
 
 log = logging.getLogger(__name__)
 
+
+def _stage_pending_targets(targets):
+    """Staged edit targets: an unstated share stays None, never written 0."""
+    return [{"price": str(t["price"]),
+             "close_percent": (None if t.get("close_percent") is None else str(t["close_percent"]))}
+            for t in targets]
+
+
+def _confirm_pending_targets(pending_targets):
+    """Confirm-side rebuild: None survives to the writer (Decimal(None)
+    must never be attempted on an unstated share)."""
+    return [{"price": Decimal(t["price"]),
+             "close_percent": (None if t["close_percent"] is None else Decimal(t["close_percent"]))}
+            for t in pending_targets]
+
 async def _render_observed_card(context, rec, *, channel_refresh=False, channel_decision=False,
                                 include_recorded_close=False, display_number=None,
                                 channel_name=None, channel_url=None):
@@ -584,9 +599,7 @@ class PortfolioController:
                 tokens = normalize_edit_targets_text(text_val)
                 targets = parse_targets_list(tokens)
                 if not targets: raise ValueError("Invalid targets")
-                pending = {"kind": "targets",
-                           "targets": [{"price": str(t["price"]), "close_percent": (None if t.get("close_percent") is None else str(t["close_percent"]))}
-                                       for t in targets]}
+                pending = {"kind": "targets", "targets": _stage_pending_targets(targets)}
                 new_label = "، ".join(f"{t['price']}@" + ("-" if t["close_percent"] is None else f"{t['close_percent']}%") for t in pending["targets"])
             elif action == ManagementAction.EDIT_NOTES.value:
                 pending = {"kind": "notes", "value": text_val}
@@ -683,8 +696,7 @@ class PortfolioController:
                 elif action == ManagementAction.EDIT_ENTRY.value:
                     await lifecycle.update_entry_and_notes_async(rec_id, uid, new_entry=val, new_notes=None, db_session=db_session)
             elif pending["kind"] == "targets":
-                targets = [{"price": Decimal(t["price"]), "close_percent": Decimal(t["close_percent"])}
-                           for t in pending["targets"]]
+                targets = _confirm_pending_targets(pending["targets"])
                 await lifecycle.update_targets_for_user_async(rec_id, uid, targets, db_session)
             elif pending["kind"] == "notes":
                 await lifecycle.update_entry_and_notes_async(

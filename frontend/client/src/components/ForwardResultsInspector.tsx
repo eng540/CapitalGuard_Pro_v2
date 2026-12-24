@@ -304,8 +304,8 @@ function marketLabel(value: unknown) {
   const market = String(value ?? "").toUpperCase();
   return market === "SPOT" || market === "FUTURES" ? markets[market] : "سوق غير محددة";
 }
-function parseTargets(value: string): Array<{ price: number; percentage?: number }> | null {
-  const targets: Array<{ price: number; percentage?: number }> = [];
+function parseTargets(value: string): Array<{ price: number; percentage?: string }> | null {
+  const targets: Array<{ price: number; percentage?: string }> = [];
   for (const token of value.split(/[,\s]+/).filter(Boolean)) {
     const parts = token.split("@");
     const [priceText, shareText] = parts;
@@ -316,7 +316,7 @@ function parseTargets(value: string): Array<{ price: number; percentage?: number
     } else {
       const percentage = Number(shareText);
       if (!shareText || !Number.isFinite(percentage) || percentage < 0 || percentage > 100) return null;
-      targets.push({ price, percentage });
+      targets.push({ price, percentage: shareText });
     }
   }
   return targets;

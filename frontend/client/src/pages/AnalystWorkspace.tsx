@@ -378,7 +378,15 @@ export default function AnalystWorkspace() {
   const stopPercentBasis = relativeStop?.basis ?? referencePrice;
   const stopPercent = relativeStop?.raw ?? (usableBasis(stopPercentBasis) ? draftDisplay(-100 * signedDistance(stopValue, stopPercentBasis, side) / stopPercentBasis) : "");
   const parsedTargets = targets.map(target => ({ price: normalizeFinancialNumber(targetPrice(target)), percent: normalizeFinancialNumber(target.percent) }));
-  const targetTotal = parsedTargets.reduce((sum, target) => sum + (Number.isFinite(target.percent) ? target.percent : 0), 0);
+  // Exact hundredths from the literal strings: 0.01+64.04+35.95 is 100,
+  // never the float 100.00000000000001 that blocked preview silently.
+  const targetTotalHundredths = targets.reduce((sum, target) => {
+    const literal = target.percent.trim();
+    if (!literal || !shareLiteralIsStorable(literal)) return sum;
+    const [whole, decimals = ""] = literal.replace(/^\+/, "").split(".");
+    return sum + Number(whole) * 100 + Number((decimals + "00").slice(0, 2));
+  }, 0);
+  const targetTotal = targetTotalHundredths / 100;
   const editTarget = (index: number, change: (item: Target) => Target) => setTargets(items => items.map((item, i) => i === index ? change(item) : item));
   const addTarget = () => {
     if (targets.length >= 12) return;
@@ -405,7 +413,7 @@ export default function AnalystWorkspace() {
   };
   const payload = () => ({ ...(isMarket ? {marketSlippagePct:slippage.trim()} : {}), asset: symbol, side, market, orderType, entry: isMarket ? 0 : normalizeFinancialNumber(entry), stopLoss: normalizeFinancialNumber(stopLoss), targetsRaw: parsedTargets.map((target, i) => targets[i].percent.trim() ? `${target.price}@${targets[i].percent.trim()}` : `${target.price}`).join(" "), notes, ...(market === "Futures" && leverage.trim() ? { leverage: leverage.trim() } : {}), ...(!isMarket && validUntil ? { validUntil: new Date(validUntil).toISOString() } : {}), channelIds: selectedChannelIds });
   const entryIsValid = isMarket ? Boolean(liveExact) && slippageValid : (Number.isFinite(normalizeFinancialNumber(entry)) && normalizeFinancialNumber(entry) > 0);
-  const canPreview = symbol.length >= 3 && entryIsValid && !stopInvalid && Number.isFinite(stopValue) && stopValue > 0 && !targets.some((_, i) => targetError(i)) && parsedTargets.length > 0 && parsedTargets.every((target, i) => target.price > 0 && Number.isFinite(target.price) && (!targets[i].percent.trim() || (target.percent >= 0 && Number.isFinite(target.percent)))) && targetTotal > 0 && targetTotal <= 100;
+  const canPreview = symbol.length >= 3 && entryIsValid && !stopInvalid && Number.isFinite(stopValue) && stopValue > 0 && !targets.some((_, i) => targetError(i)) && parsedTargets.length > 0 && parsedTargets.every((target, i) => target.price > 0 && Number.isFinite(target.price) && (!targets[i].percent.trim() || (target.percent >= 0 && Number.isFinite(target.percent)))) && targetTotal <= 100 && (targetTotal > 0 || targets.every(target => !target.percent.trim()));
 
   const inputKey = JSON.stringify(payload());
   useLayoutEffect(() => {

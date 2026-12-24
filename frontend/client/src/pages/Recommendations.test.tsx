@@ -626,7 +626,7 @@ describe("UserTrade close surface", () => {
     fireEvent.click(screen.getByText("طلب إغلاق جزئي"));
     expect(partialMutate).not.toHaveBeenCalled();
     fireEvent.click(screen.getByText("تأكيد الإغلاق الجزئي"));
-    expect(partialMutate).toHaveBeenCalledWith({ publicRef: "USR-000012/T-0003", closePercent: 25, idempotencyKey: "partial-command-key-001" });
+    expect(partialMutate).toHaveBeenCalledWith({ publicRef: "USR-000012/T-0003", closePercent: "25", idempotencyKey: "partial-command-key-001" });
   });
 
   it("rejects a full or oversized percentage in the client before an action is requested", () => {
@@ -657,7 +657,7 @@ describe("UserTrade close surface", () => {
     fireEvent.change(field, {target:{value:"10"}});
     fireEvent.click(screen.getByText("طلب إغلاق جزئي"));
     fireEvent.click(screen.getByRole("button", {name:"تأكيد الإغلاق الجزئي"}));
-    expect(partialMutate.mock.calls).toEqual([[{publicRef:activeItem.public_ref,closePercent:10,idempotencyKey:"close-command-key-0001"}]]);
+    expect(partialMutate.mock.calls).toEqual([[{publicRef:activeItem.public_ref,closePercent:"10",idempotencyKey:"close-command-key-0001"}]]);
   });
 
   it("only rechecks the exact partial attempt after size falls", async () => {

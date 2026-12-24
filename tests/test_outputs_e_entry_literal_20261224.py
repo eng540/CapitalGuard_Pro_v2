@@ -66,3 +66,22 @@ def test_structured_restore_preserves_unstated_and_literal():
     assert [t["close_percent"] for t in targets] == [25.0, None]
     legacy = targets_from_structured([{"price": "1950", "close_percent": "50.000000000000001"}])
     assert legacy[0]["close_percent"] == Decimal("50.000000000000001")
+
+
+def test_management_stage_and_confirm_preserve_unstated():
+    from capitalguard.interfaces.telegram.management_handlers import (
+        _confirm_pending_targets, _stage_pending_targets,
+    )
+    from capitalguard.interfaces.telegram.parsers import normalize_edit_targets_text
+    staged = _stage_pending_targets(parse_targets_list(normalize_edit_targets_text("1950@25 1900")))
+    assert staged == [{"price": "1950", "close_percent": "25.0"},
+                      {"price": "1900", "close_percent": None}]
+    confirmed = _confirm_pending_targets(staged)
+    assert confirmed[0]["close_percent"] == Decimal("25.0")
+    assert confirmed[1]["close_percent"] is None
+
+
+def test_miniapp_draft_editor_accepts_bare_target_unstated():
+    from capitalguard.interfaces.telegram.text_signal_handler import _weights
+    rows = _weights("1950@25 1900", max_rows=12, allow_unstated=True)
+    assert rows[0][1] == Decimal("25") and rows[1][1] is None
