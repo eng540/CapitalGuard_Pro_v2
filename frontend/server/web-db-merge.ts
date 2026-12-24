@@ -428,7 +428,10 @@ export async function runWebDbMergeSafely(env: NodeJS.ProcessEnv = process.env):
     // races the final sync.
     const switched = databaseUrlIsMerged(env);
     const rollbackInProgress =
-      error instanceof Error && error.message.includes("rollback in progress");
+      error instanceof Error &&
+      (error.message.includes("rollback in progress") ||
+        error.message.includes("requires rolled-back state") ||
+        error.message.includes("was rolled back but DATABASE_URL is merged"));
     if (
       switched ||
       env.WEB_DB_MERGE_ROLLBACK === "1" ||
