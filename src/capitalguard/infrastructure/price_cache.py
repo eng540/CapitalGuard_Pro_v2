@@ -73,6 +73,10 @@ class AdvancedCacheSystem:
         self._redis_clients: Dict[int, Any] = {}   # { id(loop) → client }
         self._redis_url_resolved: Optional[str] = None
         self._url_resolved = False
+        # After an L2 failure, skip Redis for a cooldown so a dead Redis
+        # costs one bounded attempt per minute, not one per price read;
+        # L1 memory keeps serving meanwhile.
+        self._redis_down_until = 0.0
 
         self.stats = CacheStats()
 
@@ -91,6 +95,8 @@ class AdvancedCacheSystem:
         كل loop يحصل على client منفصل → لا تعارض بين loops.
         """
         if not REDIS_AVAILABLE:
+            return None
+        if time.monotonic() < self._redis_down_until:
             return None
 
         url = self._resolve_url()
@@ -111,7 +117,8 @@ class AdvancedCacheSystem:
 
         # إنشاء client جديد لهذا الـ loop
         try:
-            client = redis.from_url(url, decode_responses=False)
+            client = redis.from_url(url, decode_responses=False,
+                                        socket_connect_timeout=2.0, socket_timeout=2.0)
             self._redis_clients[loop_id] = client
             log.info("core_cache: Redis client created for loop %s", loop_id)
             return client
@@ -145,7 +152,8 @@ class AdvancedCacheSystem:
                     self.l1_ttl[key] = time.time() + 10
                     return decoded
             except Exception as e:
-                log.warning("Redis get error (%s)", type(e).__name__)
+                self._redis_down_until = time.monotonic() + 60.0
+                log.warning("Redis get error (%s); L2 paused 60s, L1 serving.", type(e).__name__)
 
         self.stats.misses += 1
         return None
@@ -160,7 +168,8 @@ class AdvancedCacheSystem:
             try:
                 await r.setex(key, ttl, json.dumps(value, default=str))
             except Exception as e:
-                log.warning("Redis set error (%s)", type(e).__name__)
+                self._redis_down_until = time.monotonic() + 60.0
+                log.warning("Redis set error (%s); L2 paused 60s, L1 serving.", type(e).__name__)
 
     async def delete(self, key: str) -> None:
         self.l1_cache.pop(key, None)
@@ -170,6 +179,7 @@ class AdvancedCacheSystem:
             try:
                 await r.delete(key)
             except Exception as _exc:
+                self._redis_down_until = time.monotonic() + 60.0
                 _log_swallowed(log, "price_cache:172", _exc, level=logging.WARNING)
 
 

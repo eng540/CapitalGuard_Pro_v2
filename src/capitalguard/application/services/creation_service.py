@@ -257,36 +257,66 @@ def _validate_leverage_x(value: Any, market: str) -> Optional[int]:
 
 # --- Service Class ---
 
-async def _publish_symbol_event(asset: str, market: str, action: str = "ADD", *, required: bool = False) -> None:
+async def _publish_symbol_event(asset: str, market: str, action: str = "ADD", *, required: bool = False,
+                                timeout_seconds: float = 10.0) -> None:
     """
-    ✅ P1-FIX: يُرسل حدث رمز جديد لـ PriceStreamer عبر Redis Pub/Sub.
-    PriceStreamer يستيقظ فوراً ويُشترك بالرمز دون أي polling.
-    fire-and-forget — لا يُوقف التنفيذ عند الفشل.
+    يُرسل حدث رمز جديد لـ PriceStreamer فوراً دون polling.
+
+    Transport: in-process bus first (creation and streamer are the one
+    Core process; that delivery is what a required native handoff
+    proves), Redis Pub/Sub additionally when REDIS_URL answers, so a
+    second process would still hear it. A dead/absent Redis no longer
+    fails the required handoff while the streamer is alive in-process.
+    A required handoff AWAITS the in-process handler's actual result:
+    scheduling alone is not success, and neither is a socket send --
+    the handler returns True only when Binance accepted the aggTrade
+    subscription (its result reply bound to the request id, or a live
+    tick), so a subscription that raises, reports not-accepted
+    (disconnected, send failed, rejected, unacknowledged), or does
+    not finish within the bound fails the handoff (indexing then
+    reports failure and the native recommendation stays shadow for
+    the existing retry). Named PLAN bound: a PLAN-only Spot symbol
+    outside the watched kline scopes has no aggTrade subscription by
+    design; its True claims only a connected socket with reconciled
+    plan scopes, and it fails outright while disconnected -- the
+    aggTrade-acceptance guarantee is never generalized to it, and
+    kline acceptance is verified separately. A Redis
+    subscriber count is NOT that acknowledgement: with no local
+    handler result a required handoff fails even when Redis reports
+    listeners, because none of them proved the subscription executed.
     """
+    symbol = (asset or "").upper()
+    market_name = market or "Futures"
+    from capitalguard.infrastructure.sched import symbol_events
+    if required:
+        delivered = await symbol_events.publish_and_wait(
+            action, symbol, market_name, timeout=timeout_seconds)
+    else:
+        delivered = symbol_events.publish(action, symbol, market_name)
     try:
         import os
         url = os.getenv("REDIS_URL")
-        if not url:
-            if required:
-                raise RuntimeError("Native follow-up requires symbol notification transport")
-            return
-        import redis.asyncio as aioredis
-        client = aioredis.from_url(url, decode_responses=True)
-        message = json.dumps({
-            "action": action,
-            "symbol": (asset or "").upper(),
-            "market": market or "Futures",
-        })
-        try:
-            subscribers = await client.publish("cg:symbol_update", message)
-            if required and not subscribers:
-                raise RuntimeError("No listener for native symbol follow-up")
-        finally:
-            await client.aclose()
+        if url:
+            import redis.asyncio as aioredis
+            client = aioredis.from_url(
+                url, decode_responses=True,
+                socket_connect_timeout=2.0, socket_timeout=2.0)
+            try:
+                # Additional transport for a second process only; its
+                # subscriber count never substitutes for the local
+                # handler's acknowledgement above.
+                await client.publish(
+                    "cg:symbol_update",
+                    json.dumps({"action": action, "symbol": symbol, "market": market_name}))
+            finally:
+                await client.aclose()
     except Exception as _exc:
-        if required:
-            raise
         _log_swallowed(logger, "creation_service:104", _exc, level=logging.WARNING)
+    if required and not delivered:
+        raise RuntimeError(
+            "No in-process listener acknowledged the native symbol "
+            "follow-up (a Redis subscriber count is not an "
+            "acknowledgement)")
 
 
 class CreationService:

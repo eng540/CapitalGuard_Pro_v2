@@ -142,8 +142,8 @@ async def test_futures_gap_does_not_degrade_spot_and_reverse(monkeypatch):
 async def test_closing_futures_rec_keeps_spot_subscription(monkeypatch):
     monkeypatch.setenv("ALERT_SPOT_FEED_ENABLED", "1")
     s = PriceStreamer(asyncio.Queue(), None)
-    s.client.update_subscriptions = AsyncMock()
-    s.spot_client.update_subscriptions = AsyncMock()
+    s.client.update_subscriptions = AsyncMock(return_value=True)
+    s.spot_client.update_subscriptions = AsyncMock(return_value=True)
     s._subscribed_symbols = {"ADAUSDT"}
     s._subscribed_spot = {"ADAUSDT"}
     s.active_triggers_ref = {"ADAUSDT:Spot": [1]}
@@ -227,8 +227,8 @@ def test_trigger_key_uses_canonical_market_for_any_stored_case():
 async def test_unknown_market_is_not_subscribed_to_any_venue(monkeypatch):
     monkeypatch.setenv("ALERT_SPOT_FEED_ENABLED", "1")
     s = PriceStreamer(asyncio.Queue(), None)
-    s.client.update_subscriptions = AsyncMock()
-    s.spot_client.update_subscriptions = AsyncMock()
+    s.client.update_subscriptions = AsyncMock(return_value=True)
+    s.spot_client.update_subscriptions = AsyncMock(return_value=True)
     assert venue_for_market("margin") is None
     # sweep input: an unknown-market key is classed as neither Spot nor an explicit Futures venue by venue_for_market,
     # and a Spot ADD/REMOVE event never touches the Futures client

@@ -22,7 +22,6 @@ import uuid
 from time import perf_counter
 from typing import List, Dict, Any, Optional, Tuple
 
-import redis
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -72,154 +71,18 @@ def validate_telegram_webhook_secret(secret: str | None) -> str:
     return secret
 
 
-class _PersistenceCodec:
-    """JSON codec for PTB persistence data; deliberately rejects unknown types."""
-
-    @staticmethod
-    def encode(value):
-        if isinstance(value, dict):
-            return {
-                "__type__": "dict",
-                "items": [[_PersistenceCodec.encode(k), _PersistenceCodec.encode(v)] for k, v in value.items()],
-            }
-        if isinstance(value, tuple):
-            return {"__type__": "tuple", "items": [_PersistenceCodec.encode(v) for v in value]}
-        if isinstance(value, set):
-            return {"__type__": "set", "items": [_PersistenceCodec.encode(v) for v in value]}
-        if isinstance(value, list):
-            return [_PersistenceCodec.encode(v) for v in value]
-        if isinstance(value, Decimal):
-            return {"__type__": "decimal", "value": str(value)}
-        if value is None or isinstance(value, (str, int, float, bool)):
-            return value
-        raise TypeError(f"Unsupported persistence type: {type(value).__name__}")
-
-    @staticmethod
-    def decode(value):
-        if isinstance(value, list):
-            return [_PersistenceCodec.decode(v) for v in value]
-        if not isinstance(value, dict):
-            return value
-        marker = value.get("__type__")
-        if marker == "dict":
-            return {
-                _PersistenceCodec.decode(k): _PersistenceCodec.decode(v)
-                for k, v in value.get("items", [])
-            }
-        if marker == "tuple":
-            return tuple(_PersistenceCodec.decode(v) for v in value.get("items", []))
-        if marker == "set":
-            return set(_PersistenceCodec.decode(v) for v in value.get("items", []))
-        if marker == "decimal":
-            if "value" not in value:
-                raise ValueError("Decimal persistence payload has no value")
-            return Decimal(value["value"])
-        raise ValueError("Unknown persistence payload type")
-
-
-def _dump_persistence(value) -> bytes:
-    return json.dumps(_PersistenceCodec.encode(value), separators=(",", ":")).encode("utf-8")
-
-
-def _load_persistence(data: bytes):
-    return _PersistenceCodec.decode(json.loads(data.decode("utf-8")))
-
-
-# --- Redis Persistence Implementation (Complete & Correct) ---
-
-class RedisPersistence(BasePersistence):
-    """A complete and PTB v21+ compatible persistence class that stores bot data in Redis."""
-
-    def __init__(self, redis_client: redis.Redis):
-        super().__init__()
-        self.redis_client = redis_client
-        # v2 namespace prevents accidentally decoding legacy pickle payloads.
-        prefix = "ptb:v2:"
-        self.user_data_key = f"{prefix}user_data"
-        self.chat_data_key = f"{prefix}chat_data"
-        self.bot_data_key = f"{prefix}bot_data"
-        self.callback_data_key = f"{prefix}callback_data"
-        self.conversations_key = f"{prefix}conversations"
-
-    async def get_bot_data(self) -> Dict[str, Any]:
-        data = self.redis_client.get(self.bot_data_key)
-        return _load_persistence(data) if data else {}
-
-    async def update_bot_data(self, data: Dict[str, Any]) -> None:
-        self.redis_client.set(self.bot_data_key, _dump_persistence(data))
-
-    async def get_chat_data(self) -> Dict[int, Dict[str, Any]]:
-        data = self.redis_client.hgetall(self.chat_data_key)
-        return {int(k): _load_persistence(v) for k, v in data.items()}
-
-    async def update_chat_data(self, chat_id: int, data: Dict[str, Any]) -> None:
-        if settings.TELEGRAM_PRIVACY_NOTICE_ENABLED and not data:
-            self.redis_client.hdel(self.chat_data_key, str(chat_id))
-            return  # PTB marks even read-only first contacts; do not leave an ID-only entry.
-        self.redis_client.hset(self.chat_data_key, str(chat_id), _dump_persistence(data))
-
-    async def get_user_data(self) -> Dict[int, Dict[str, Any]]:
-        data = self.redis_client.hgetall(self.user_data_key)
-        return {int(k): _load_persistence(v) for k, v in data.items()}
-
-    async def update_user_data(self, user_id: int, data: Dict[str, Any]) -> None:
-        from capitalguard.interfaces.telegram.text_signal_handler import PREVIEW_KEY
-        snapshot = dict(data)
-        if (snapshot.get(PREVIEW_KEY) or {}).get("form_actor"):
-            snapshot.pop(PREVIEW_KEY)  # An in-flight private card has one owning bot process.
-        if settings.TELEGRAM_PRIVACY_NOTICE_ENABLED and not data:
-            self.redis_client.hdel(self.user_data_key, str(user_id))
-            return  # Same for a PTB user key created only to handle a notice.
-        self.redis_client.hset(self.user_data_key, str(user_id), _dump_persistence(snapshot))
-
-    async def get_conversations(self, name: str) -> Dict:
-        data = self.redis_client.hget(self.conversations_key, name)
-        return _load_persistence(data) if data else {}
-
-    async def update_conversation(self, name: str, key: Tuple[int, ...], new_state: Optional[object]) -> None:
-        conversations = await self.get_conversations(name)
-        if new_state is None:
-            conversations.pop(key, None)
-        else:
-            conversations[key] = new_state
-        self.redis_client.hset(self.conversations_key, name, _dump_persistence(conversations))
-
-    async def drop_chat_data(self, chat_id: int) -> None:
-        self.redis_client.hdel(self.chat_data_key, str(chat_id))
-
-    async def drop_user_data(self, user_id: int) -> None:
-        self.redis_client.hdel(self.user_data_key, str(user_id))
-
-    async def get_callback_data(self) -> Optional[Any]:
-        data = self.redis_client.get(self.callback_data_key)
-        return _load_persistence(data) if data else None
-
-    async def update_callback_data(self, data: Any) -> None:
-        if data:
-            self.redis_client.set(self.callback_data_key, _dump_persistence(data))
-        else:
-            self.redis_client.delete(self.callback_data_key)
-
-    async def refresh_bot_data(self, bot_data: Dict) -> None:
-        data = await self.get_bot_data()
-        bot_data.update(data)
-
-    async def refresh_chat_data(self, chat_id: int, chat_data: Dict) -> None:
-        data = self.redis_client.hget(self.chat_data_key, str(chat_id))
-        if data:
-            chat_data.update(_load_persistence(data))
-
-    async def refresh_user_data(self, user_id: int, user_data: Dict) -> None:
-        data = self.redis_client.hget(self.user_data_key, str(user_id))
-        if data:
-            from capitalguard.interfaces.telegram.text_signal_handler import PREVIEW_KEY
-            loaded = _load_persistence(data)
-            if (user_data.get(PREVIEW_KEY) or {}).get("form_actor") or (loaded.get(PREVIEW_KEY) or {}).get("form_actor"):
-                loaded.pop(PREVIEW_KEY, None)
-            user_data.update(loaded)
-
-    async def flush(self) -> None:
-        pass
+# PTB persistence lives in infrastructure.telegram_persistence:
+# PostgreSQL-backed when Redis does not answer (2026-12-24 external
+# Redis stopped and Core refused to start), Redis byte-identical when
+# it does. Re-exported here for the existing import paths.
+from capitalguard.infrastructure.telegram_persistence import (  # noqa: E402
+    PostgresPersistence,
+    RedisPersistence,
+    _PersistenceCodec,
+    build_startup_persistence,
+)
+from capitalguard.infrastructure.telegram_persistence import dump_persistence as _dump_persistence  # noqa: E402
+from capitalguard.infrastructure.telegram_persistence import load_persistence as _load_persistence  # noqa: E402
 
 # --- FastAPI Application ---
 
@@ -368,18 +231,6 @@ async def on_startup():
         r5_controls["trade_live_enabled"],
     )
 
-    redis_url = os.environ.get("REDIS_URL")
-    if not redis_url:
-        raise RuntimeError("REDIS_URL is required; refusing to start without Redis.")
-
-    try:
-        redis_client = redis.from_url(redis_url, decode_responses=False)
-        redis_client.ping()
-        persistence = RedisPersistence(redis_client=redis_client)
-        log.info("✅ Connected to Redis for persistence.")
-    except Exception as e:
-        raise RuntimeError("Could not connect to Redis; refusing to start.") from e
-
     # Version/schema compatibility: refuse to serve an incompatible
     # pair (downgraded schema, or schema newer than this binary after
     # an official rollback) with a declared Arabic reason, before any
@@ -393,10 +244,29 @@ async def on_startup():
         raise RuntimeError(_owner_controls.SCHEMA_INCOMPATIBLE_MESSAGE) from _compat_exc
     log.info("Version/schema compatibility verified.")
 
-    # CRITICAL FIX: Correctly clear all persisted conversation states.
-    log.warning("Clearing all persisted conversation states to ensure a clean start...")
-    redis_client.delete(persistence.conversations_key)
-    log.info("All conversation states have been cleared from persistence.")
+    # Redis stays the backend while it answers; when it does not (or is
+    # unset) PTB persistence runs on the existing PostgreSQL database.
+    # Core never refuses to start over Redis alone again.
+    persistence, persistence_backend = build_startup_persistence()
+    # Checkable backend evidence for /ready (a coarse enum only --
+    # "redis" or "postgresql", never a URL or credential): /ready=200
+    # alone must not be the only proof of which store is live after
+    # the transition.
+    app.state.ptb_persistence_backend = persistence_backend
+    log.info("PTB persistence backend: %s.", persistence_backend)
+
+
+    # Declared exception from preservation (both backends, every
+    # startup, unchanged policy): conversation states
+    # (ptb:v2:conversations / the conversations namespace) are
+    # cleared for a clean start; user/chat/bot/callback state is
+    # preserved. This is the one namespace never carried across a
+    # restart.
+    log.warning("Clearing conversation states (declared preservation "
+                "exception) to ensure a clean start...")
+    await persistence.clear_conversations()
+    log.info("Conversation states cleared (declared exception); "
+             "other PTB state preserved.")
 
     ptb_app = bootstrap_app(persistence=persistence)
     if not ptb_app:
@@ -404,7 +274,7 @@ async def on_startup():
 
     app.state.ptb_app = ptb_app
     await ptb_app.initialize()
-    log.info("Telegram app initialized and Redis data loaded.")
+    log.info("Telegram app initialized and persistence data loaded.")
 
     app.state.services = build_services(ptb_app=ptb_app)
     ptb_app.bot_data["services"] = app.state.services
@@ -900,6 +770,13 @@ def _readiness_detail() -> tuple[bool, dict]:
         # Informational: plan-meter lock waits that timed out and failed open since process start (0 = healthy; always 0
         # while PLAN_LIMITS_ENFORCED is false). Count only.
         "plan_meter_lock_timeouts": _plan_meter_lock_timeouts(),
+        # PTB persistence backend actually selected at startup: a
+        # coarse enum ("redis"/"postgresql"), None before startup
+        # selects one. No URL/host/credential is ever disclosed.
+        "ptb_persistence_backend": (
+            getattr(app.state, "ptb_persistence_backend", None)
+            if getattr(app.state, "ptb_persistence_backend", None)
+            in ("redis", "postgresql") else None),
         # CG-A09: coarse ai-service health enum + probe age. No URL/host/error.
         "ai_service_status": ai_service_status,
         "ai_service_probe_age_seconds": ai_service_probe_age,
@@ -935,6 +812,11 @@ def readiness_check():
     # reader is never silent; nothing else about it is disclosed.
     summary = {"status": detail["status"],
                "ai_service": detail["checks"]["ai_service_status"],
+               # Coarse backend enum only: proves which PTB store is
+               # live after the Redis->PostgreSQL transition without
+               # disclosing any connection detail.
+               "ptb_persistence_backend":
+                   detail["checks"]["ptb_persistence_backend"],
                "build_commit": detail["build_commit"],
                "build_commit_state": detail["build_commit_state"]}
     if not ready:

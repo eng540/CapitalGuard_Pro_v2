@@ -492,6 +492,23 @@ def live_restrictions(session) -> list:
     return found
 
 
+TELEGRAM_PERSISTENCE_REVISION = "20261224_telegram_persistence"
+
+
+def telegram_state_rows(session) -> int:
+    """PTB state entries preserved in PostgreSQL (main + legacy
+    archive, sticky-selection marker included)."""
+    from sqlalchemy import text
+
+    total = 0
+    for table in ("telegram_persistence_entries",
+                  "telegram_persistence_entries_archive"):
+        if _has_table(session, table):
+            total += session.execute(
+                text(f"SELECT count(*) FROM {table}")).scalar() or 0
+    return total
+
+
 def rollback_decision(session, target_head, script_directory=None) -> dict:
     """Official-rollback gate, run BEFORE redeploying a previous
     release. Refuses declared when the schema is newer than the target
@@ -499,7 +516,16 @@ def rollback_decision(session, target_head, script_directory=None) -> dict:
     owner restriction would land on a pre-controls target that cannot
     enforce it. The owner opens every surface (a recorded decision)
     and downgrades the schema first, or stays on the compatible
-    version."""
+    version. A target predating the Telegram-persistence revision
+    reads PTB state only from Redis (ptb:v2:*): the decision names
+    the preserving path (downgrading with this binary fences the
+    Core writer with an ACCESS EXCLUSIVE table lock before the
+    snapshot, exports the PostgreSQL entries to that Redis layout in
+    one atomic transaction -- a starting old release never reads a
+    partial export -- verified by read-back, and refuses outright
+    when Redis does not answer) and refuses
+    while any entry still sits in PostgreSQL, where the target
+    cannot read it, instead of letting the state be lost silently."""
     revision = _db_revision(session)
     target_chain = _revision_chain(target_head, script_directory)
     if target_chain is None:
@@ -514,11 +540,34 @@ def rollback_decision(session, target_head, script_directory=None) -> dict:
                           "المستهدف سابق لقيود المالك ولا يستطيع تنفيذها؛ "
                           "افتح الأسطح من لوحة المالك أولاً أو ابقَ على "
                           "النسخة المتوافقة."}
+    telegram_rows = (telegram_state_rows(session)
+                     if TELEGRAM_PERSISTENCE_REVISION not in target_chain
+                     else 0)
     if revision is not None and revision not in target_chain:
+        reason = ("مخطط قاعدة البيانات أحدث من إصدار التراجع "
+                  "المستهدف؛ اخفض المخطط أولاً (وهو يرفض تحت "
+                  "قيد مالك نافذ) أو ابقَ على النسخة المتوافقة.")
+        if telegram_rows:
+            reason += (f" حالة Telegram المحفوظة في PostgreSQL "
+                       f"({telegram_rows} مدخلاً) لا تُحذف بالخفض: "
+                       "خفض هذه النسخة يصدّرها إلى Redis بصيغة "
+                       "ptb:v2:* التي يقرؤها الإصدار المستهدف فعلاً "
+                       "ويتحقق بقراءتها، ويرفض الخفض أصلاً إن لم "
+                       "يجب Redis فتبقى الحالة في PostgreSQL.")
+        return {"allowed": False, "reason": reason}
+    if telegram_rows:
+        # Schema already downgraded but entries still sit in
+        # PostgreSQL (legacy archive, or a main table recreated
+        # checkfirst): the target reads only Redis, so allowing the
+        # rollback here would strand that state unread. Refuse with
+        # the path that exports it.
         return {"allowed": False,
-                "reason": "مخطط قاعدة البيانات أحدث من إصدار التراجع "
-                          "المستهدف؛ اخفض المخطط أولاً (وهو يرفض تحت "
-                          "قيد مالك نافذ) أو ابقَ على النسخة المتوافقة."}
+                "reason": "مخطط قاعدة البيانات متوافق، لكن حالة "
+                          f"Telegram ({telegram_rows} مدخلاً) ما زالت "
+                          "في PostgreSQL والإصدار المستهدف يقرؤها من "
+                          "Redis فقط؛ رقِّ بهذه النسخة ثم اخفض بها "
+                          "لتصديرها إلى Redis بصيغة ptb:v2:* قبل "
+                          "التراجع، حتى لا تُفقد."}
     return {"allowed": True,
             "reason": "إصدار التراجع متوافق مع مخطط قاعدة البيانات "
                       "ولا قيد مالك نافذاً يسقط بالتراجع."}

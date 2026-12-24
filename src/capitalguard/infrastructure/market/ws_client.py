@@ -121,6 +121,14 @@ class BinanceWSClient:
     _REPLAY_SUBSCRIPTIONS_ON_CONNECT = True
     _WS_MAX_QUEUE = 10_000               # transport-level backpressure bound (synthetic sizing)
     _REQUEST_TIMEOUT = 8.0
+    # Bounded wait for Binance's result reply when a caller requires
+    # proven acceptance (wait_ack): long enough for a healthy socket,
+    # short enough to fail a required handoff inside its own bound.
+    _ACK_TIMEOUT = 4.0
+    # An unacknowledged request older than this on a still-open socket
+    # is treated as lost: the next update/sweep resends it instead of
+    # leaving the symbol pending forever behind a half-dead socket.
+    _ACK_STALE_SECONDS = 30.0
 
     def __init__(self, rest_get: Optional[Callable] = None):
         self.ws = None
@@ -130,6 +138,45 @@ class BinanceWSClient:
         self._running = False
         self._connected: bool = False
         self._subscription_lock = asyncio.Lock()
+        # Desired symbols whose SUBSCRIBE Binance has not yet ACCEPTED
+        # on the current socket (queued while disconnected, a send that
+        # failed, sent but unacknowledged, or acknowledged with an
+        # error), and removals likewise. A successful socket send alone
+        # never clears pending: only Binance's own result reply for
+        # that request id (or an eligible live aggTrade tick, below)
+        # proves acceptance. update_subscriptions returns True only
+        # when nothing is pending; anything pending keeps that result
+        # False and is resent on the next update/sweep instead of
+        # being forgotten.
+        self._pending_subscribe: Set[str] = set()
+        self._pending_unsubscribe: Set[str] = set()
+        # Symbols for which a tick is NOT proof on this socket: the
+        # symbol was removed while connected, so a tick buffered from
+        # the earlier subscription can still arrive after a re-add --
+        # even after Binance accepted the UNSUBSCRIBE -- and proves
+        # nothing about the current intent. Only the current
+        # SUBSCRIBE's own result reply clears such a symbol (which
+        # also lifts the block); socket loss lifts it too, because a
+        # fresh socket holds no earlier subscription a tick could be
+        # stale from. A symbol never removed on this socket keeps the
+        # tick proof: its tick cannot arrive unsubscribed.
+        self._tick_proof_blocked: Set[str] = set()
+        # In-flight aggTrade SUBSCRIBE/UNSUBSCRIBE requests by unique
+        # request id: id -> (method, {symbol: intent_generation},
+        # future[bool], sent_at). The id binds Binance's result reply
+        # to the request it answers; the per-symbol intent generation
+        # binds that proof to the CURRENT desired state: every
+        # add/remove flip bumps the symbol's generation, so a late
+        # reply to a superseded command can neither clear a newer
+        # pending intent nor suppress sending it. Ids start far above
+        # the PLAN kline ids (31+) so the two request families can
+        # never be confused on the one socket.
+        self._agg_requests: Dict[int, Any] = {}
+        self._agg_request_id = 1_000_000
+        self._agg_intent_gen: Dict[str, int] = {}
+        # Symbols Binance accepted on the CURRENT socket; cleared on
+        # disconnect, so a reconnect must re-prove every subscription.
+        self._verified_subscribe: Set[str] = set()
         self._plan_kline_scopes = frozenset()
         self._plan_watch_symbols = frozenset()
         self._plan_kline_current = set()
@@ -174,6 +221,7 @@ class BinanceWSClient:
         """Stop the connection and cancel every task and timer this client owns."""
         self._running = False
         self._connected = False
+        self._fail_agg_requests()
         for handle in self._retry_timers.values():
             try:
                 handle.cancel()
@@ -225,12 +273,166 @@ class BinanceWSClient:
     async def _send_json_control(self, ws, message) -> None:
         await ws.send(json.dumps(message))
 
+    @property
+    def connected(self) -> bool:
+        """True only while a live socket is held; nothing is subscribed
+        on a socket that does not exist, whatever the desired set says."""
+        return self.ws is not None and self._connected
+
     async def _send_subscription(self, ws, method: str, symbols: Set[str], request_id: int) -> None:
         await self._send_json_control(ws, {
             "method": method,
             "params": [f"{symbol}@aggTrade" for symbol in sorted(symbols)],
             "id": request_id,
         })
+
+    def _retire_agg_symbols(self, symbols: Set[str]) -> None:
+        """Retire superseded requests for these symbols: drop each
+        symbol from every older in-flight request, unregistering (and
+        failing the waiter of) a request left with nothing current.
+        A late reply to a retired request id is then unknown and
+        ignored, and it can no longer suppress sending the current
+        intent. The command itself was already sent on the socket;
+        venue order on that one socket is what the newer command,
+        sent after it, relies on."""
+        for request_id, (_method, req_symbols, future, _sent_at) in \
+                list(self._agg_requests.items()):
+            stale = symbols & req_symbols.keys()
+            if not stale:
+                continue
+            for symbol in stale:
+                del req_symbols[symbol]
+            if not req_symbols:
+                del self._agg_requests[request_id]
+                if not future.done():
+                    future.set_result(False)
+
+    async def _send_agg_request(self, ws, method: str, symbols: Set[str]):
+        """Send one aggTrade SUBSCRIBE/UNSUBSCRIBE and register it for
+        Binance's result reply under a unique request id, stamped with
+        each symbol's current intent generation. Returns the future
+        that reply resolves (True = accepted, False = error reply,
+        superseded, or socket loss). Registration happens BEFORE the
+        send so a fast reply can never arrive unbound; a failed send
+        unregisters and raises, leaving the symbols pending."""
+        self._retire_agg_symbols(set(symbols))
+        self._agg_request_id += 1
+        request_id = self._agg_request_id
+        future = asyncio.get_running_loop().create_future()
+        self._agg_requests[request_id] = (
+            method,
+            {symbol: self._agg_intent_gen.get(symbol, 0)
+             for symbol in symbols},
+            future, time.monotonic())
+        try:
+            await self._send_subscription(ws, method, symbols, request_id)
+        except Exception:
+            self._agg_requests.pop(request_id, None)
+            future.cancel()
+            raise
+        return future
+
+    def _unacked_symbols(self, method: str) -> Set[str]:
+        # Only a fresh request for the symbol's CURRENT intent
+        # generation suppresses a resend; a superseded request (older
+        # generation, opposite intent) never does, and a stale
+        # unacknowledged request is presumed lost and resent.
+        symbols: Set[str] = set()
+        now = time.monotonic()
+        for req_method, req_symbols, _future, sent_at in \
+                self._agg_requests.values():
+            if (req_method == method
+                    and now - sent_at < self._ACK_STALE_SECONDS):
+                symbols |= {
+                    symbol for symbol, gen in req_symbols.items()
+                    if gen == self._agg_intent_gen.get(symbol, 0)}
+        return symbols
+
+    def _handle_agg_subscription_result(self, data) -> None:
+        """Bind Binance's result reply to its aggTrade request by id.
+
+        Acceptance is exactly the documented success shape
+        (``{"result": null, "id": ...}`` with no error code), the same
+        shape the PLAN kline path requires. Only then does pending
+        clear -- and only for symbols whose intent generation this
+        request still carries and whose current desired state matches
+        the method: a late reply to a superseded command proves
+        nothing about the newer intent. An error reply leaves (or
+        restores) the symbols pending for the next update/sweep to
+        resend and resolves the waiter False -- a rejected
+        subscription is never reported as subscribed."""
+        request = self._agg_requests.pop(data["id"], None)
+        if request is None:
+            return  # retired/superseded request: its reply proves nothing
+        method, req_symbols, future, _sent_at = request
+        symbols = {
+            symbol for symbol, gen in req_symbols.items()
+            if gen == self._agg_intent_gen.get(symbol, 0)
+            and (symbol in self.current_symbols) == (method == "SUBSCRIBE")}
+        accepted = "result" in data and data["result"] is None and "code" not in data
+        if accepted:
+            if method == "SUBSCRIBE":
+                self._pending_subscribe -= symbols
+                self._verified_subscribe |= symbols
+                # The current intent is proven by its own reply; a
+                # later tick is again unambiguous for these symbols.
+                self._tick_proof_blocked -= symbols
+            else:
+                self._pending_unsubscribe -= symbols
+                self._verified_subscribe -= symbols
+        else:
+            log.warning("BinanceWSClient: %s rejected by venue (code=%s); "
+                        "symbols stay pending for retry.",
+                        method, data.get("code"))
+            if method == "SUBSCRIBE":
+                self._verified_subscribe -= symbols
+                # A tick may already have cleared pending for this
+                # generation; the venue's rejection of the current
+                # command re-pends it instead of leaving a claimed
+                # subscription the venue refused.
+                self._pending_subscribe |= symbols
+            else:
+                self._pending_unsubscribe |= symbols
+        if not future.done():
+            future.set_result(accepted and bool(symbols))
+
+    def _mark_symbol_accepted(self, symbol_lower: str) -> None:
+        """A live aggTrade tick for a pending symbol is itself proof
+        Binance accepted its subscription (ticks do not arrive
+        unsubscribed), covering a lost/delayed result reply -- but
+        only when the tick is bound to the current intent: a symbol
+        removed on this socket and re-added may still receive ticks
+        buffered from its earlier subscription, even after the
+        UNSUBSCRIBE was accepted, so its tick proves nothing and only
+        the current SUBSCRIBE's reply can clear it."""
+        if (symbol_lower not in self._pending_subscribe
+                or symbol_lower not in self.current_symbols
+                or symbol_lower in self._tick_proof_blocked):
+            return
+        self._pending_subscribe.discard(symbol_lower)
+        self._verified_subscribe.add(symbol_lower)
+        for method, req_symbols, future, _sent_at in list(
+                self._agg_requests.values()):
+            if (method == "SUBSCRIBE" and symbol_lower in req_symbols
+                    and all(gen == self._agg_intent_gen.get(symbol, 0)
+                            for symbol, gen in req_symbols.items())
+                    and not (req_symbols.keys() & self._pending_subscribe)
+                    and not future.done()):
+                future.set_result(True)
+
+    def _fail_agg_requests(self) -> None:
+        """Socket lost/stopped: every unacknowledged request fails, so
+        no waiter can claim acceptance from a dead socket."""
+        requests = list(self._agg_requests.values())
+        self._agg_requests.clear()
+        self._verified_subscribe.clear()
+        # The dead socket's buffered ticks die with it; on the next
+        # socket a tick can only come from a subscription accepted
+        # there, so tick proof is eligible again.
+        self._tick_proof_blocked.clear()
+        for _method, _symbols, future, _sent_at in requests:
+            if not future.done():
+                future.set_result(False)
 
     async def update_plan_kline_scopes(self, scopes, *, watched_symbols=None) -> None:
         desired = frozenset((symbol.lower(), interval) for symbol, interval in scopes)
@@ -308,30 +510,103 @@ class BinanceWSClient:
         self._plan_kline_verified.difference_update(delta)
         await self._mark_plan_socket_lost(delta)
 
-    async def update_subscriptions(self, new_symbols_list: List[str]) -> None:
-        """Diff and apply live SUBSCRIBE/UNSUBSCRIBE without reconnecting."""
+    async def update_subscriptions(self, new_symbols_list: List[str],
+                                   *, wait_ack: bool = False) -> bool:
+        """Diff and apply live SUBSCRIBE/UNSUBSCRIBE without reconnecting.
+
+        Returns True only when the socket is connected and Binance has
+        ACCEPTED every desired symbol's SUBSCRIBE (and every removal's
+        UNSUBSCRIBE) on this socket: its result reply for that request
+        id arrived, or an eligible live aggTrade tick proved the
+        subscription (never for a symbol removed and re-added on this
+        socket, whose tick may be buffered from the earlier
+        subscription; only its current reply proves it).
+        A successful socket send alone is NOT acceptance and never
+        returns True by itself. With ``wait_ack`` the call awaits that
+        proof (bounded by _ACK_TIMEOUT) -- the required-handoff path;
+        without it the call returns immediately, False while acceptance
+        is still outstanding, and the pending symbols are resent by
+        the next update/sweep if Binance rejects or never answers.
+        Queued-while-disconnected and failed sends likewise return
+        False and stay pending.
+        """
         new_symbols = {s.lower() for s in new_symbols_list}
         async with self._subscription_lock:
             previous = self.current_symbols
             removed = previous - new_symbols
+            # Every intent flip bumps the symbol's generation and
+            # retires its superseded in-flight requests, so neither
+            # their late replies nor their send-suppression can bind
+            # the new intent: remove-then-quickly-re-add sends a fresh
+            # SUBSCRIBE, and only that command's reply proves it --
+            # a tick after the removal may be buffered from the
+            # earlier subscription on this socket, so tick proof is
+            # blocked for removed symbols until that reply (or socket
+            # loss) -- never a stale tick clearing the new intent
+            # while the last accepted command is the UNSUBSCRIBE.
+            flipped = removed | (new_symbols - previous)
+            for sym in flipped:
+                self._agg_intent_gen[sym] = \
+                    self._agg_intent_gen.get(sym, 0) + 1
+            if flipped:
+                self._retire_agg_symbols(flipped)
             for sym in removed:
+                if self.connected:
+                    self._tick_proof_blocked.add(sym)
+                self._verified_subscribe.discard(sym)
                 self._clear_symbol_state(sym)
                 await self._emit({"control": "unsubscribed", "symbol": sym.upper()})
             self.current_symbols = new_symbols
+            self._pending_subscribe = (
+                (self._pending_subscribe | (new_symbols - previous))
+                & new_symbols)
+            self._pending_unsubscribe = (
+                (self._pending_unsubscribe | removed) - new_symbols)
 
             ws = self.ws
             if ws is None or not self._connected:
+                # Nothing is subscribed on a socket that does not exist:
+                # every desired symbol is pending until the connect
+                # replay (or a later update) actually sends it.
+                self._pending_subscribe = set(new_symbols)
+                self._pending_unsubscribe.clear()
                 log.debug("BinanceWSClient: not connected yet — queued %d symbols.", len(new_symbols))
-                return
+                return False
 
-            to_add = new_symbols - previous
-            for method, symbols, request_id in (("SUBSCRIBE", to_add, 1), ("UNSUBSCRIBE", removed, 2)):
+            # Symbols already sent and awaiting Binance's reply are not
+            # resent (duplicate controls would burn the Spot JSON
+            # budget); they stay pending until that reply -- or an
+            # eligible live tick -- proves acceptance, or an error
+            # reply frees them for the next update/sweep to resend.
+            to_add = self._pending_subscribe - self._unacked_symbols("SUBSCRIBE")
+            to_remove = (self._pending_unsubscribe
+                         - self._unacked_symbols("UNSUBSCRIBE"))
+            for method, symbols in (("SUBSCRIBE", to_add),
+                                    ("UNSUBSCRIBE", to_remove)):
                 if symbols:
                     try:
-                        await self._send_subscription(ws, method, symbols, request_id)
+                        await self._send_agg_request(ws, method, symbols)
                     except Exception as exc:
                         log.warning("%s send failed (%s)", method, type(exc).__name__)
             await self._sync_plan_kline(ws)
+            if wait_ack and (self._pending_subscribe
+                             or self._pending_unsubscribe):
+                # Await Binance's own reply for every request covering
+                # still-pending symbols. The listen loop resolves these
+                # futures without needing this lock, so holding it here
+                # cannot deadlock acceptance; a timeout or an error
+                # reply leaves pending set and returns False below.
+                pending = self._pending_subscribe | self._pending_unsubscribe
+                futures = [
+                    future for _method, req_symbols, future, _sent_at
+                    in self._agg_requests.values()
+                    if any(symbol in pending
+                           and gen == self._agg_intent_gen.get(symbol, 0)
+                           for symbol, gen in req_symbols.items())]
+                if futures:
+                    await asyncio.wait(futures, timeout=self._ACK_TIMEOUT)
+            return bool(self.connected and not self._pending_subscribe
+                        and not self._pending_unsubscribe)
 
     def _clear_symbol_state(self, symbol_lower: str) -> None:
         key = symbol_lower.upper()
@@ -372,7 +647,12 @@ class BinanceWSClient:
                         replay = self.current_symbols if self._REPLAY_SUBSCRIPTIONS_ON_CONNECT else (
                             self.current_symbols & self._plan_watch_symbols)
                         if replay:
-                            await self._send_subscription(ws, "SUBSCRIBE", replay, 1)
+                            # Pending clears only when Binance's result
+                            # reply (or a live tick) proves acceptance
+                            # on this fresh socket -- not on the send.
+                            self._pending_subscribe |= replay
+                            await self._send_agg_request(ws, "SUBSCRIBE", replay)
+                        self._pending_unsubscribe.clear()
                         await self._sync_plan_kline(ws, fresh=True)
                         self.ws = ws
                         self._connected = True
@@ -405,8 +685,14 @@ class BinanceWSClient:
                         if type(data.get("id")) is int and data["id"] in self._plan_requests:
                             await self._handle_plan_subscription_result(data)
                             continue
+                        if type(data.get("id")) is int and data["id"] in self._agg_requests:
+                            # Binance's reply to an aggTrade SUBSCRIBE/
+                            # UNSUBSCRIBE, bound to its request by id:
+                            # this -- not the send -- proves acceptance.
+                            self._handle_agg_subscription_result(data)
+                            continue
                         if "result" in data and "id" in data:
-                            continue  # SUBSCRIBE/UNSUBSCRIBE confirmation
+                            continue  # stale/unknown confirmation
 
                         kline = parse_binance_final_kline(data, self.MARKET)
                         if kline is not None:
@@ -421,6 +707,14 @@ class BinanceWSClient:
                         tick = self._parse_agg_trade(body)
                         if tick is None:
                             continue
+                        # A live tick on this socket proves Binance
+                        # accepted the symbol's subscription even if
+                        # its result reply was lost or delayed --
+                        # unless the symbol was removed and re-added
+                        # on this socket, when the tick may be stale
+                        # from the earlier subscription (see
+                        # _mark_symbol_accepted).
+                        self._mark_symbol_accepted(tick["symbol"].lower())
                         if (data.get("stream") == f"{tick['symbol'].lower()}@aggTrade"
                                 and body.get("s") == tick["symbol"] and isinstance(body.get("p"), str)
                                 and type(body.get("a")) is int and type(body.get("T")) is int):
@@ -439,6 +733,13 @@ class BinanceWSClient:
             finally:
                 self._connected = False
                 self.ws = None
+                # The dead socket held every subscription: all desired
+                # symbols are pending again until a replay re-proves
+                # acceptance on the next socket, and every waiter on
+                # the dead socket's replies fails instead of hanging.
+                self._fail_agg_requests()
+                self._pending_subscribe = set(self.current_symbols)
+                self._pending_unsubscribe.clear()
                 watched_plan_symbols = self._plan_watch_symbols & self.current_symbols
                 self._plan_kline_current.clear()
                 self._plan_kline_verified.clear()
