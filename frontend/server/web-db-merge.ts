@@ -174,6 +174,13 @@ export async function runWebDbMerge(env: NodeJS.ProcessEnv = process.env): Promi
   try {
     await target.query(DDL);
     const switched = databaseUrlIsMerged(env);
+    const sourceIdentity = new URL(sourceUrl);
+    if (
+      sourceIdentity.hostname !== "capitalguard-web-postgres.railway.internal" ||
+      sourceIdentity.pathname === `/${WEB_DB_MERGE_TARGET_DB}`
+    ) {
+      throw new Error("web db merge source is not the old Web database service");
+    }
     if (switched) {
       const appUrl = new URL(env.DATABASE_URL ?? "");
       if (appUrl.hostname !== targetUrl.hostname || appUrl.port !== targetUrl.port) {
@@ -383,6 +390,9 @@ async function tableHash(db: Queryable, table: string, names: string[]): Promise
 /** Never take the working Web down for the one-time merge. */
 export async function runWebDbMergeSafely(env: NodeJS.ProcessEnv = process.env): Promise<void> {
   if (!mergeConfigured(env)) {
+    if (env.WEB_DB_MERGE_ARMED === "1" && env.WEB_DB_MERGE_DONE !== "1") {
+      throw new Error("web db merge armed but merge variables are missing");
+    }
     if (env.WEB_DB_MERGE_ROLLBACK === "1") {
       throw new Error("web db merge rollback requested but merge variables are missing");
     }
@@ -401,6 +411,13 @@ export async function runWebDbMergeSafely(env: NodeJS.ProcessEnv = process.env):
     // switch procedure stops the old Web deployment first, so no writer
     // races the final sync.
     const switched = databaseUrlIsMerged(env);
+    const sourceIdentity = new URL(sourceUrl);
+    if (
+      sourceIdentity.hostname !== "capitalguard-web-postgres.railway.internal" ||
+      sourceIdentity.pathname === `/${WEB_DB_MERGE_TARGET_DB}`
+    ) {
+      throw new Error("web db merge source is not the old Web database service");
+    }
     if (switched || env.WEB_DB_MERGE_ROLLBACK === "1") throw error;
   }
 }
