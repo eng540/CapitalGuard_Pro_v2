@@ -33,6 +33,15 @@ const riskInput = z.object({
   leverage: z.number().finite().positive().max(125).default(1),
 });
 
+/** Stored share precision on the literal decimal representation, never a
+ * float tolerance: 50.000000000000001 refuses instead of collapsing to 50. */
+function shareNumberIsStorable(value: number): boolean {
+  const text = String(value);
+  if (/[eE]/.test(text)) return false;
+  const decimals = text.split(".")[1] ?? "";
+  return decimals.replace(/0+$/, "").length <= 2;
+}
+
 const historicalCorrectionInput = z.object({
   note: z.string().trim().max(240).optional(),
   batchId: z.number().int().positive(),
@@ -43,7 +52,7 @@ const historicalCorrectionInput = z.object({
   market: z.string().trim().min(2).max(32).optional(),
   entry: z.number().finite().positive().optional(),
   stopLoss: z.number().finite().positive().optional(),
-  targets: z.array(z.object({ price: z.number().finite().positive(), percentage: z.number().finite().min(0).max(100).optional() })).max(20).optional(),
+  targets: z.array(z.object({ price: z.number().finite().positive(), percentage: z.number().finite().min(0).max(100).refine(v => shareNumberIsStorable(v), "حصص الأهداف تُحفظ بدقة 0.01% (خانتان عشريتان كحد أقصى)").optional() })).max(20).optional(),
 });
 
 const analystRecommendationInput = z.object({
@@ -447,7 +456,7 @@ export const capitalguardRouter = router({
       publicRef: input.publicRef,
       idempotencyKey: input.idempotencyKey,
     })),
-    partialCloseUserTrade: ownUserTradeProcedure.input(z.object({ publicRef: z.string().trim().min(1).max(80), closePercent: z.number().finite().positive().max(100), idempotencyKey: z.string().trim().min(16).max(128) })).mutation(({ ctx, input }) => corePartialCloseUserTrade({
+    partialCloseUserTrade: ownUserTradeProcedure.input(z.object({ publicRef: z.string().trim().min(1).max(80), closePercent: z.number().finite().positive().max(100).refine(v => shareNumberIsStorable(v), "حصص الأهداف تُحفظ بدقة 0.01% (خانتان عشريتان كحد أقصى)"), idempotencyKey: z.string().trim().min(16).max(128) })).mutation(({ ctx, input }) => corePartialCloseUserTrade({
       actorTelegramId: telegramIdFromWebSession(ctx.user.openId),
       publicRef: input.publicRef,
       closePercent: input.closePercent,

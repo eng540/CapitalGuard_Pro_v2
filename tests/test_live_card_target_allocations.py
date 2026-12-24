@@ -27,9 +27,7 @@ def test_explicit_fractional_allocation_is_not_truncated():
     assert 'الحصة 12.5%' in text and 'الحصة 87.5%' in text
 
 
-def test_tiny_and_near_hundred_allocations_keep_fixed_point_precision():
-    allocations, text = _render(['160@0.0000001', '170@99.9999999'])
-    assert allocations == [0.0000001, 99.9999999]
-    assert 'الحصة 0.0000001%' in text
-    assert 'الحصة 99.9999999%' in text
-    assert 'الحصة 100%' not in text
+def test_finer_than_stored_allocations_refused_before_float():
+    import pytest
+    with pytest.raises(ValueError, match="0.01%"):
+        _render(['160@0.0000001', '170@99.9999999'])

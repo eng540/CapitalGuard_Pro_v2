@@ -85,7 +85,7 @@ def test_clock_time_after_targets_is_not_a_share(parser):
 def test_follow_on_share_without_percent_sign_binds(parser):
     parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 tp 110 120@50")
     assert parsed is not None
-    assert [t["close_percent"] for t in parsed["targets"]] == [0.0, 50.0]
+    assert [t["close_percent"] for t in parsed["targets"]] == [None, 50.0]
 
 
 def test_side_first_without_pair_still_rejected(parser):
@@ -152,16 +152,16 @@ def test_spaced_percent_marker_still_binds(parser):
     """F-59 round 2: the spaced form keeps binding when '%' is present."""
     parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 TP 110 120 @ 50%")
     assert parsed is not None
-    assert _prices_pct(parsed) == [(110, 0.0), (120, 50.0)]
+    assert _prices_pct(parsed) == [(110, None), (120, 50.0)]
 
 
 def test_glued_share_forms_unchanged(parser):
     """F-59 round 2: glued bare-integer share ('120@50') and glued decimal
     share with '%' ('120@50.5%') keep binding as before."""
     parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 TP 110 120@50")
-    assert _prices_pct(parsed) == [(110, 0.0), (120, 50.0)]
+    assert _prices_pct(parsed) == [(110, None), (120, 50.0)]
     parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 TP 110 120@50.5%")
-    assert _prices_pct(parsed) == [(110, 0.0), (120, 50.5)]
+    assert _prices_pct(parsed) == [(110, None), (120, 50.5)]
 
 
 def test_targets_keyword_with_spaced_clock_and_utc_widening_kept(parser):
@@ -191,7 +191,7 @@ def test_glued_decimal_without_percent_is_not_a_share(parser):
     parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 TP 110 120@49.5")
     assert _prices_pct(parsed) == [(110, 0.0), (120, 100.0)]
     parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 TP 110 120@50.5%")
-    assert _prices_pct(parsed) == [(110, 0.0), (120, 50.5)]
+    assert _prices_pct(parsed) == [(110, None), (120, 50.5)]
 
 
 def test_labeled_time_unit_words_are_not_shares(parser):
@@ -261,9 +261,9 @@ def test_explicit_percents_under_100_are_kept_as_typed(parser):
     """F-59 declared behavior: explicit percents are honored even when they sum
     under 100; the last-target-100% convention applies only to untyped targets."""
     parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 TP 110 120 @ 0%")
-    assert _prices_pct(parsed) == [(110, 0.0), (120, 0.0)]
+    assert _prices_pct(parsed) == [(110, None), (120, 0.0)]
     parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 TP 110 120 @ 50%")
-    assert _prices_pct(parsed) == [(110, 0.0), (120, 50.0)]
+    assert _prices_pct(parsed) == [(110, None), (120, 50.0)]
 
 
 def test_slash_separated_targets_parse(parser):

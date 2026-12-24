@@ -20,12 +20,12 @@ def test_none_close_percent_keeps_its_target():
     targets = targets_from_structured(raw)
     assert len(targets) == 3
     assert [t["price"] for t in targets] == [Decimal("105"), Decimal("110"), Decimal("120")]
-    assert [t["close_percent"] for t in targets] == [0.0, 0.0, 50.0]
+    assert [t["close_percent"] for t in targets] == [None, 0.0, 50.0]  # unstated stays unstated (D)
 
 
-def test_single_target_none_percent_gets_full_close_convention():
+def test_single_target_none_percent_stays_unstated():
     targets = targets_from_structured([{"price": "61000", "close_percent": None}])
-    assert targets == [{"price": Decimal("61000"), "close_percent": 100.0}]
+    assert targets == [{"price": Decimal("61000"), "close_percent": None}]
 
 
 def test_all_zero_percents_close_at_last_target():
@@ -71,7 +71,7 @@ def test_hydrate_review_data_from_stored_attempt_shape():
     assert data["asset"] == "BTCUSDT"
     assert data["entry"] == Decimal("60000")
     assert len(data["targets"]) == 2
-    assert data["targets"][0]["close_percent"] == 0.0
+    assert data["targets"][0]["close_percent"] is None
     assert data["targets"][1]["close_percent"] == 100.0
 
 

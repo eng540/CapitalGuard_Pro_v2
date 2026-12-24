@@ -19,3 +19,17 @@ export function normalizeFinancialNumber(value: string): number {
   const multiplier = match[2] === "K" ? 1_000 : match[2] === "M" ? 1_000_000 : match[2] === "B" ? 1_000_000_000 : 1;
   return Number.isFinite(base) ? base * multiplier : Number.NaN;
 }
+
+/** Literal share precision: at most two decimal places as typed, checked on
+ * the literal string before any float conversion (50.000000000000001 must
+ * refuse, not collapse to 50). Trailing zeros carry no extra precision. */
+export function shareLiteralIsStorable(value: string): boolean {
+  const translated = value
+    .replace(/[٠-٩]/g, digit => String(arabicDigits.indexOf(digit)))
+    .replace(/[۰-۹]/g, digit => String(easternDigits.indexOf(digit)))
+    .replace(/٫/g, ".")
+    .trim().replace(/%$/, "").trim();
+  const match = /^[+]?(\d+)(?:\.(\d+))?$/.exec(translated);
+  if (!match) return false;
+  return (match[2] ?? "").replace(/0+$/, "").length <= 2;
+}

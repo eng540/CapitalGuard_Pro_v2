@@ -134,9 +134,10 @@ def _levels(value, limit):
         if not isinstance(row, dict) or set(row) != {"price", "share"}:
             raise ValueError(_VALUE_ERROR)
         price, share = _scalar(row["price"]), _scalar(row["share"])
-        if not price or not share or "@" in price or "@" in share:
+        if not price or "@" in price or "@" in share:
             raise ValueError(_VALUE_ERROR)
-        out.append(f"{price}@{share}")
+        # Empty share = bare target (unstated, D contract), never "@0".
+        out.append(f"{price}@{share}" if share else price)
     return " ".join(out)
 
 

@@ -81,22 +81,24 @@ class ParsingService:
         except Exception:
             return None
 
-    def _parse_pct_marker(self, pct_str: str) -> Tuple[bool, float]:
-        """Parse an explicitly typed `@ N` percentage marker. _parse_one_number has price semantics and flattens
-        0 to None; a typed `@ 0`/`@ 0.0` is a real observed allocation and must not vanish. Returns
-        (typed, value): typed=False only when the text is not a finite number; values outside 0..100 keep the
-        established 0.0 sanitization. Suffixes (K/M/B) are NOT valid in percentages."""
+    def _parse_pct_marker(self, pct_str: str) -> Tuple[bool, Optional[Decimal]]:
+        """Parse an explicitly typed `@ N` percentage marker, preserving the
+        literal Decimal — never float, so a finer-than-stored legacy share
+        (99.999, 50.000...001) reaches the stored-result policy exactly as
+        written instead of collapsing. Returns (typed, value): typed=False
+        only when the text is not a finite number; values outside 0..100
+        keep the established 0 sanitization. Suffixes are NOT valid here."""
         try:
             t = unicodedata.normalize("NFKC", str(pct_str)).strip().replace(",", "")
             t = t.translate(self._AR_TO_EN_DIGITS)
             if not t or not re.fullmatch(r"[+\-]?\d*\.?\d+", t):
-                return False, 0.0
+                return False, Decimal("0")
             val = Decimal(t)
             if not val.is_finite():
-                return False, 0.0
-            return True, float(val) if Decimal("0") <= val <= Decimal("100") else 0.0
+                return False, Decimal("0")
+            return True, val if Decimal("0") <= val <= Decimal("100") else Decimal("0")
         except Exception:
-            return False, 0.0
+            return False, Decimal("0")
 
     def _parse_targets_list(self, tokens: List[str], mark_observed: bool = False) -> List[Dict[str, Any]]:
         parsed_targets: List[Dict[str, Any]] = []
@@ -116,57 +118,35 @@ class ParsingService:
                     price_str, pct_str = token.split("@", 1)
                     pct_str = pct_str.strip().replace("%", "")
                 price = self._parse_one_number(price_str.strip())
-                pct_f = 0.0
-                if marker_present and pct_str:
-                    _typed, pct_f = self._parse_pct_marker(pct_str)
+                # Bare target beside a written share: unstated (None), never
+                # a written 0 and never a filled remainder (D contract).
+                pct: Any = None
+                if marker_present:
+                    if pct_str in ("-", "—"):
+                        pct = None  # deliberate unstated marker
+                    elif pct_str:
+                        _typed, pct = self._parse_pct_marker(pct_str)
+                    else:
+                        pct = Decimal("0")  # typed "@" alone: protected zero
                 if price is not None:
-                    parsed_targets.append({"price": price, "close_percent": pct_f})
-                    # Only bare targets (no `@` at all) are unobserved gaps. Any typed marker text - valid,
-                    # zero, out of range (sanitized to 0.0) or unparseable - is protected from silent filling.
+                    parsed_targets.append({"price": price, "close_percent": pct})
                     if not marker_present:
                         missing_indexes.append(len(parsed_targets) - 1)
             except Exception as _exc:
-                _log_swallowed(log, "parsing_service:149", _exc, level=logging.DEBUG)
+                _log_swallowed(log, "parsing_service:_parse_targets_list", _exc, level=logging.DEBUG)
                 continue
 
         if not parsed_targets:
             return parsed_targets
 
-        explicit_total = sum(
-            target["close_percent"]
-            for index, target in enumerate(parsed_targets)
-            if index not in missing_indexes
-        )
-        if missing_indexes and has_marker and explicit_total < 100.0:
-            # Only carry forward the remaining percentage to bare targets
-            # appearing after an explicit percentage. A bare target before
-            # the first explicit percentage remains 0% by design.
-            explicit_indexes = [
-                index for index, token in enumerate(normalized_tokens)
-                if "@" in token and token.split("@", 1)[1].strip().replace("%", "")
-            ]
-            last_explicit = max(explicit_indexes, default=-1)
-            trailing_missing = [index for index in missing_indexes if index > last_explicit]
-            if trailing_missing:
-                remaining = max(0.0, 100.0 - explicit_total)
-                # Whole 0.01% units (the stored share precision): the
-                # computed default must itself be storable exactly, with
-                # the indivisible units going to the earliest targets.
-                units = int(round(remaining * 100))
-                base, extra = divmod(units, len(trailing_missing))
-                for position, index in enumerate(trailing_missing):
-                    parsed_targets[index]["close_percent"] = (
-                        base + (1 if position < extra else 0)) / 100
-        elif not has_marker:
-            # Preserve the established convention for bare target lists:
-            # the final target closes the remaining position.
-            parsed_targets[-1]["close_percent"] = 100.0
+        if not has_marker:
+            # Established convention for an all-bare list: final target
+            # closes the remaining position.
+            for target in parsed_targets:
+                target["close_percent"] = Decimal("0")
+            parsed_targets[-1]["close_percent"] = Decimal("100")
 
         if mark_observed:
-            # Allocation provenance for AI-first routing: only a target whose percentage came from an explicit
-            # `@ N` marker is observed; bare targets, fill-forward shares and the final-100 convention are
-            # parser-computed defaults, not readings from the source text. Typed but unparseable markers
-            # (e.g. `@ abc`) stay observed (value 0.0): never silently fillable.
             for index, target in enumerate(parsed_targets):
                 target["pct_observed"] = index not in missing_indexes
 

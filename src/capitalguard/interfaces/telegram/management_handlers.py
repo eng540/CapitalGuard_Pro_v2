@@ -585,9 +585,9 @@ class PortfolioController:
                 targets = parse_targets_list(tokens)
                 if not targets: raise ValueError("Invalid targets")
                 pending = {"kind": "targets",
-                           "targets": [{"price": str(t["price"]), "close_percent": str(t.get("close_percent") or 0)}
+                           "targets": [{"price": str(t["price"]), "close_percent": (None if t.get("close_percent") is None else str(t["close_percent"]))}
                                        for t in targets]}
-                new_label = "، ".join(f"{t['price']}@{t['close_percent']}%" for t in pending["targets"])
+                new_label = "، ".join(f"{t['price']}@" + ("-" if t["close_percent"] is None else f"{t['close_percent']}%") for t in pending["targets"])
             elif action == ManagementAction.EDIT_NOTES.value:
                 pending = {"kind": "notes", "value": text_val}
                 new_label = text_val[:200]

@@ -14,6 +14,8 @@ from decimal import Decimal, InvalidOperation
 
 log = logging.getLogger(__name__)
 
+from capitalguard.domain.value_objects import SHARE_PRECISION_REFUSAL_AR, share_precision_is_storable
+
 # --- Constants and Normalization ---
 _AR_TO_EN_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
 _SUFFIXES = {"K": Decimal("1000"), "M": Decimal("1000000"), "B": Decimal("1000000000")}
@@ -61,54 +63,73 @@ def parse_number(token: str) -> Optional[Decimal]:
 def parse_targets_list(tokens: List[str], *, strict: bool = False) -> List[Dict[str, Any]]:
     """
     Parses a list of target tokens, e.g., ['60000@50', '62000'].
-    Assigns 100% close percentage to the last target if no percentages are specified.
+    A bare target beside a written share keeps its share unstated (None,
+    the D contract) — never a written 0 and never a filled remainder.
+    Only an all-bare list keeps the established convention (last target
+    closes 100%). A written share is validated on its literal Decimal
+    before any float conversion: finer than the stored 0.01% precision
+    is refused explicitly, never rounded by float collapse.
     In strict mode an invalid submitted row must be corrected, never dropped or reallocated.
     """
     parsed_targets = []
     explicit_share = False
     if not tokens:
         return parsed_targets
-        
+
     for index, token in enumerate(tokens, 1):
         if not token or not token.strip():
             continue
-            
         try:
-            price_str, close_pct_str = token, "0"
+            price_str, close_pct_str = token, None
             if '@' in token:
                 explicit_share = True
                 parts = token.split('@', 1)
-                if len(parts) != 2:
-                    price_str, close_pct_str = parts[0].strip(), "0"
-                else:
-                    price_str, close_pct_str = parts[0].strip(), parts[1].strip().replace('%','')
-                    if strict and not close_pct_str:
-                        raise ValueError('missing target percentage')
-
+                price_str, close_pct_str = parts[0].strip(), parts[1].strip().replace('%','')
+                if strict and not close_pct_str:
+                    raise ValueError('missing target percentage')
             price = parse_number(price_str)
-            close_pct = parse_number(close_pct_str) if close_pct_str else Decimal("0")
-
-            if strict and (price is None or price <= 0 or close_pct is None or close_pct > 100 or close_pct < 0):
+            if close_pct_str is None or close_pct_str in ('-', '—'):
+                close_pct = None  # bare / deliberate "@-": unstated, not zero
+            elif not close_pct_str:
+                close_pct = 0.0  # typed "@" with nothing: protected written zero
+            else:
+                literal = parse_number(close_pct_str)
+                if literal is not None and not share_precision_is_storable(literal):
+                    raise ValueError(SHARE_PRECISION_REFUSAL_AR)
+                if literal is None:
+                    raise ValueError('invalid target percentage')
+                close_pct = float(literal)
+            if strict and (price is None or price <= 0 or (close_pct is not None and not 0 <= close_pct <= 100)):
                 raise ValueError('invalid target price or percentage')
-            # ✅ THE FIX: price must be > 0, but close_pct can be >= 0
-            if price is not None and price > 0 and close_pct is not None:
-                parsed_targets.append({
-                    "price": price, 
-                    "close_percent": float(close_pct)
-                })
+            if price is not None and price > 0 and (close_pct is None or 0 <= close_pct <= 100):
+                parsed_targets.append({"price": price, "close_percent": close_pct})
             elif price is None or price <= 0:
-                 log.warning("Ignoring invalid target price")
-                
+                log.warning("Ignoring invalid target price")
+        except ValueError as e:
+            if str(e) == SHARE_PRECISION_REFUSAL_AR:
+                raise
+            if strict:
+                raise ValueError(f"Target {index} must have a positive price and a valid percentage.") from None
+            log.warning("Failed to parse target token (%s)", type(e).__name__)
+            continue
         except Exception as e:
             if strict:
                 raise ValueError(f"Target {index} must have a positive price and a valid percentage.") from None
             log.warning("Failed to parse target token (%s)", type(e).__name__)
             continue
 
-    if parsed_targets and all(t["close_percent"] == 0.0 for t in parsed_targets):
-        if strict and explicit_share:
-            raise ValueError("Explicit target percentages require at least one positive share.")
+    if parsed_targets and not explicit_share:
+        for target in parsed_targets:
+            target["close_percent"] = 0.0
         parsed_targets[-1]["close_percent"] = 100.0
+    elif not strict and parsed_targets and parsed_targets[-1]["close_percent"] == 0.0 and all(
+            t["close_percent"] in (0.0, None) for t in parsed_targets):
+        # Established non-Web all-zero convention: last written zero closes.
+        parsed_targets[-1]["close_percent"] = 100.0
+    elif strict and parsed_targets and all(
+            t["close_percent"] in (0.0, None) for t in parsed_targets) and any(
+            t["close_percent"] == 0.0 for t in parsed_targets):
+        raise ValueError("Explicit target percentages require at least one positive share.")
 
     return parsed_targets
 
@@ -118,8 +139,10 @@ def targets_from_structured(raw_targets: Any) -> List[Dict[str, Any]]:
     {"price": ..., "close_percent": ...} mappings) without a string round-trip.
     The old "price@close_percent" re-serialization turned a stored None percent
     into the text "None" and parse_targets_list then dropped that target.
-    A missing/invalid percent defaults to 0.0; when every target is 0 the
-    established parse_targets_list convention (last target closes 100%) applies.
+    A stored None beside explicit shares stays unstated (None, distinct
+    from a written 0); an invalid percent defaults to 0.0; when no
+    target carries a positive share the established parse_targets_list
+    convention (last target closes 100%) applies.
     """
     parsed_targets: List[Dict[str, Any]] = []
     if not raw_targets or isinstance(raw_targets, (str, bytes)):
@@ -134,12 +157,19 @@ def targets_from_structured(raw_targets: Any) -> List[Dict[str, Any]]:
                 log.warning("Ignoring invalid target price")
                 continue
             pct_raw = item.get("close_percent")
-            try:
-                close_pct = float(pct_raw) if pct_raw is not None else 0.0
-            except (TypeError, ValueError):
-                close_pct = 0.0
-            if not isfinite(close_pct) or close_pct < 0 or close_pct > 100:
-                close_pct = 0.0
+            if pct_raw is None:
+                close_pct = None  # unstated stays unstated (D), never written 0
+            else:
+                try:
+                    literal = pct_raw if isinstance(pct_raw, Decimal) else Decimal(str(pct_raw))
+                except (InvalidOperation, TypeError, ValueError):
+                    literal = None
+                if literal is None or not literal.is_finite() or literal < 0 or literal > 100:
+                    close_pct = 0.0
+                elif share_precision_is_storable(literal):
+                    close_pct = float(literal)
+                else:
+                    close_pct = literal  # legacy finer share: literal preserved, no float collapse
             parsed_targets.append({"price": price, "close_percent": close_pct})
         except Exception as e:
             log.warning("Failed to restore target (%s)", type(e).__name__)
@@ -310,7 +340,10 @@ def parse_editor_command(text: str) -> Optional[Dict[str, Any]]:
             if key_str in reverse_key_map:
                 main_key = reverse_key_map[key_str]
                 if main_key == "targets":
-                    data[main_key] = parse_targets_list(value_str.split())
+                    try:
+                        data[main_key] = parse_targets_list(value_str.split())
+                    except ValueError:
+                        return None
                 elif main_key == "leverage_x":
                     # The only accepted leverage is the strict integer 1..125 rule (no truncation).
                     # An unclear value is left empty (falsy) here and stays editable in the review card.
@@ -373,6 +406,11 @@ def rec_format_error(text: str) -> str:
         try:
             if not parse_targets_list([token]):
                 raise ValueError
+        except ValueError as exc:
+            if str(exc) == SHARE_PRECISION_REFUSAL_AR:
+                return f"الموضع {offset} (هدف): {SHARE_PRECISION_REFUSAL_AR}\n{example}"
+            return (f"الموضع {offset} (هدف) غير صالح: «{token}»؛ اكتب سعر الهدف، "
+                    f"وحصته بعد @ إن أردتها مثل 99000@50.\n{example}")
         except Exception:
             return (f"الموضع {offset} (هدف) غير صالح: «{token}»؛ اكتب سعر الهدف، "
                     f"وحصته بعد @ إن أردتها مثل 99000@50.\n{example}")
@@ -395,6 +433,12 @@ def editor_format_error(text: str) -> str:
     missing = [labels[k] for k, names in aliases.items() if not any(seen.get(n) for n in names)]
     example = ("مثال قريب من السوق (عدّل الأسعار لسعرك الحالي):\n"
                "الأصل: BTCUSDT\nالاتجاه: LONG\nالدخول: 97000\nوقف الخسارة: 95500\nالأهداف: 99000@50 101000@50")
+    targets_value = next((seen[n] for n in (*aliases["targets"], "الأهداف", "الاهداف") if seen.get(n)), "")
+    try:
+        parse_targets_list(targets_value.split())
+    except ValueError as exc:
+        if str(exc) == SHARE_PRECISION_REFUSAL_AR:
+            return SHARE_PRECISION_REFUSAL_AR + "\n" + example
     if missing:
         return "المحرر ناقص عند سطر: " + "، ".join(missing) + ".\n" + example
     return "تعذّرت قراءة قيمة في المحرر؛ راجع الأرقام والاتجاه LONG أو SHORT.\n" + example
