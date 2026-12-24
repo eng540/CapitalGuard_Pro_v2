@@ -514,7 +514,7 @@ def test_safe_user_error_reuses_lifecycle_static_messages():
     assert ch._safe_user_error(ValueError("Trusted market price is unavailable")) == "Trusted market price is unavailable"
     assert ch._safe_user_error(ValueError("Trade #12 not found")) == "Trade #12 not found"
     assert ch._safe_user_error(ValueError("Only an activated UserTrade can be partially closed at a market price"))
-    assert ch._safe_user_error(ValueError("Invalid SL: SECRET-<b>")) == "Invalid stop loss."
+    assert ch._safe_user_error(ValueError("Invalid SL: SECRET-<b>")) == "❌ وقف الخسارة غير صالح؛ لم يتغيّر شيء."
     assert ch._safe_user_error(ValueError("Trade #12 not found; SECRET")) == ch._GENERIC_USER_ERROR
     assert ch._safe_user_error(ValueError("Trade #<b>1</b> not found")) == ch._GENERIC_USER_ERROR
 

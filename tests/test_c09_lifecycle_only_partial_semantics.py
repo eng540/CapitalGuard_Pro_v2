@@ -48,7 +48,7 @@ def test_source_partial_updates_tracked_lifecycle_without_execution_claim():
         user=SimpleNamespace(user_code="USR-000001"),
         watched_channel=None,
         trader_sequence=None,
-        public_ref="TRD-7",
+        public_ref="TRD-7", targets=[{"price": "120", "close_percent": 100}], events=[],
     )
     recommendation = SimpleNamespace(id=42)
     session = _Session(trade)

@@ -63,7 +63,7 @@ def test_follow_writes_the_runs_coverage_end_as_the_marker_and_nothing_replays(r
     s.refresh(b)
     assert b.metadata_json["watch_result"]["boundary"] == END.isoformat()
     text = q.message.reply_text.await_args.args[0]
-    assert str(row.id) in text and END.strftime("%Y-%m-%d %H:%M UTC") in text
+    assert "ETHUSDT" in text and "بتوقيت عدن" in text and str(row.id) not in text.split("ETHUSDT")[0]
 
 
 def test_no_coverage_end_means_no_marker_and_live_starts_now(registry, monkeypatch):

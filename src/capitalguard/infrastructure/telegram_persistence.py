@@ -661,8 +661,8 @@ class PostgresPersistence(_SharedPersistence):
                         session.execute(text(
                             "PRAGMA busy_timeout ="
                             f" {int(prior_busy_timeout)}"))
-                    except Exception:
-                        pass  # pooled connection reset on close
+                    except Exception as _exc:
+                        log.debug("busy_timeout restore failed: %s", type(_exc).__name__)  # pooled connection reset on close
         self._baseline_pending_cache = False
         return counts
 

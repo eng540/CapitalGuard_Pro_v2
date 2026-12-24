@@ -233,7 +233,7 @@ def test_inactive_user_return_is_consumed_and_gets_the_access_denied_reply_once(
     fwd.register_forward_parsing_handlers(app)
     asyncio.run(_run(app, _update(app, "TEST ONLY: verification message. Not a signal.")))
     assert CALLS == [], CALLS
-    assert len(replies) == 1 and "Access Denied" in replies[0], replies
+    assert len(replies) == 1 and "لم يُفعَّل حسابك بعد" in replies[0], replies
 
 
 # ---- real application error handler (interfaces/api/main.py) -------------------------------------------------

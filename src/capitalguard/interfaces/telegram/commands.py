@@ -1251,8 +1251,21 @@ def _resolve_events_target(session, user, raw):
     model, owner_col, seq_col = (Recommendation, Recommendation.analyst_id, Recommendation.analyst_sequence) if is_analyst else (UserTrade, UserTrade.user_id, UserTrade.trader_sequence)
     match = _EVENTS_REF_RE.fullmatch(token)
     if re.fullmatch(r"[0-9]{1,9}", token):
-        # A bare number is the internal id; it goes through the same owner-scoped query as every other form.
-        cond = model.id == int(token)
+        # A bare number is the public channel sequence printed on the card
+        # (#توصية #123), never the internal row id. Scoped to the caller's
+        # own records; the same sequence in two of the analyst's channels
+        # is ambiguous and refuses rather than guessing.
+        if is_analyst:
+            from capitalguard.infrastructure.db.models import RecommendationChannelRef
+            ids = session.execute(
+                select(Recommendation.id).join(
+                    RecommendationChannelRef,
+                    RecommendationChannelRef.recommendation_id == Recommendation.id)
+                .where(Recommendation.analyst_id == user.id,
+                       RecommendationChannelRef.channel_sequence == int(token))
+                .distinct()).scalars().all()
+            return ids[0] if len(ids) == 1 else None
+        cond = seq_col == int(token)
     elif match:
         if match.group(1).upper() != ("R" if is_analyst else "T"):
             return None

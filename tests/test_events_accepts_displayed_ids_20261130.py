@@ -8,7 +8,7 @@ import pytest
 
 from capitalguard.application.services.audit_service import AuditService
 from capitalguard.domain.entities import UserTradeStatus
-from capitalguard.infrastructure.db.models import RecommendationEvent, UserTrade, UserTradeEvent, UserType
+from capitalguard.infrastructure.db.models import ChannelCatalog, RecommendationChannelRef, RecommendationEvent, UserTrade, UserTradeEvent, UserType
 from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
 
 from tests.test_reconcile_independent_session import _make_rec, registry as _base_registry  # noqa: F401
@@ -53,11 +53,14 @@ def _analyst(s, tg):
     rec.analyst_sequence = 13
     rec.public_ref = f"REC-TEST{tg}"
     s.add(RecommendationEvent(recommendation_id=rec.id, event_type="CREATED_PENDING", event_data={}))
+    cat = ChannelCatalog(telegram_channel_id=-1008100 - tg, title="C", channel_code=f"CH-{tg}")
+    s.add(cat); s.flush()
+    s.add(RecommendationChannelRef(recommendation_id=rec.id, channel_catalog_id=cat.id, channel_sequence=7))
     s.commit()
     return rec, user
 
 
-@pytest.mark.parametrize("fmt", ["R-000013", "r-000013", "USR-000001/R-000013", "REC-TEST8101", "{id}"])
+@pytest.mark.parametrize("fmt", ["R-000013", "r-000013", "USR-000001/R-000013", "REC-TEST8101", "7"])  # bare = public channel sequence on the card, not row id
 async def test_every_displayed_form_resolves_to_the_events(registry, monkeypatch, fmt):
     from capitalguard.interfaces.telegram import commands as c
     s = registry()
@@ -120,7 +123,7 @@ async def test_arabic_indic_digits_resolve_and_unicode_digits_never_crash(regist
     from capitalguard.interfaces.telegram import commands as c
     s = registry()
     rec, user = _analyst(s, 8108)
-    arabic = str(rec.id).translate({ord(str(i)): "٠١٢٣٤٥٦٧٨٩"[i] for i in range(10)})
+    arabic = "7".translate({ord(str(i)): "٠١٢٣٤٥٦٧٨٩"[i] for i in range(10)})
     out = await _run(c, monkeypatch, s, user, arabic)
     assert "سجل أحداث التوصية" in out and "CREATED_PENDING" not in out
     assert "لا يوجد سجل بهذا الرقم" in await _run(c, monkeypatch, s, user, "²³")      # superscript digits: isdigit() true, int() fails

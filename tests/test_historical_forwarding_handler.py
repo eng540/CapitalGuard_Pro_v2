@@ -90,6 +90,6 @@ def test_staged_forward_shares_transport_evidence_without_direct_metadata():
 def test_intake_trace_uses_only_existing_opaque_batch_ref():
     from capitalguard.interfaces.telegram.historical_forwarding_handler import _intake_trace_suffix
     ref = 'HIMP-0123456789ABCDEF12345678'
-    assert _intake_trace_suffix(ref).endswith(f'<code>{ref}</code>')
-    assert _intake_trace_suffix(ref, html=False).endswith(ref)
+    assert _intake_trace_suffix(ref) == ''  # D: internal ref never on private face
+    assert _intake_trace_suffix(ref, html=False) == ''
     assert _intake_trace_suffix('<raw input>') == _intake_trace_suffix(31) == ''

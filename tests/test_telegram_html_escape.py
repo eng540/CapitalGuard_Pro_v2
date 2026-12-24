@@ -156,6 +156,8 @@ async def test_start_restricted_and_welcome_escape_first_name(monkeypatch):
                                        effective_chat=types.SimpleNamespace(type="private", id=user.id))
         await _unwrap(c.start_cmd)(update, types.SimpleNamespace(args=[], user_data={}, bot=object()), db_session=None)
         _assert_escaped(msg.sent, expect_escaped=expect_name)
+        if not expect_name:
+            assert "لم يبدأ الاستخدام بعد" in msg.sent[0] and P not in msg.sent[0] and E not in msg.sent[0]
 
 
 @pytest.mark.asyncio

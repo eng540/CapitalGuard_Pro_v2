@@ -83,7 +83,7 @@ def test_events_may_be_orm_like_objects_and_malformed_prices_do_not_crash():
 def test_card_has_measurements_and_no_success_or_failure_headline():
     m = measure(SHORT, [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "90"), ev("SL", 30, "110")], cs([(101, 95)] * 31))
     text = measurement_card(m, header="H", series_label="العقود الآجلة")
-    for must in ("TP1", "أقصى ربح غير محقق", "أقصى تراجع", "R", "الأحداث"):
+    for must in ("TP1", "أقصى ربح غير محقق", "أقصى تراجع", "R", "الأحداث", "بتوقيت عدن"):
         assert must in text
     for banned in ("نجحت", "فشلت", "تعذر", "نجاح"):
         assert banned not in text

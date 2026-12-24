@@ -60,7 +60,7 @@ def test_a_different_configured_threshold_would_change_engine_but_not_the_text()
 def test_prompt_and_notice_text_in_handlers():
     from capitalguard.interfaces.telegram import management_handlers as mh
     src = open(mh.__file__, encoding="utf-8").read()
-    assert "Trailing Distance" in src and "Trailing Step" not in src
+    assert "مسافة الوقف المتحرك" in src and "Trailing Step" not in src
 
 
 def _life_for_notice(rec):
