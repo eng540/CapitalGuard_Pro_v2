@@ -127,15 +127,20 @@ export async function runWebDbMerge(env: NodeJS.ProcessEnv = process.env): Promi
     const role = await admin.query("SELECT 1 FROM pg_roles WHERE rolname = $1", [
       WEB_DB_MERGE_TARGET_USER,
     ]);
+    // PostgreSQL does not accept a bind parameter for the password in
+    // CREATE/ALTER ROLE, so embed a safely quoted literal. The password is
+    // generated server-side (token_urlsafe) and never logged.
+    if (password.includes("\\") || password.includes("\0")) {
+      throw new Error("web db merge password contains unsupported characters");
+    }
+    const literal = `'${password.replace(/'/g, "''")}'`;
     if (role.rowCount === 0) {
       await admin.query(
-        `CREATE ROLE ${quoteIdent(WEB_DB_MERGE_TARGET_USER)} LOGIN PASSWORD $1`,
-        [password]
+        `CREATE ROLE ${quoteIdent(WEB_DB_MERGE_TARGET_USER)} LOGIN PASSWORD ${literal}`
       );
     } else {
       await admin.query(
-        `ALTER ROLE ${quoteIdent(WEB_DB_MERGE_TARGET_USER)} WITH LOGIN PASSWORD $1`,
-        [password]
+        `ALTER ROLE ${quoteIdent(WEB_DB_MERGE_TARGET_USER)} WITH LOGIN PASSWORD ${literal}`
       );
     }
     if (exists.rowCount === 0) {
