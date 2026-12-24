@@ -338,20 +338,22 @@ class RecommendationRepository:
     @staticmethod
     def _identity_matches(a_tg: Any, a_catalog: Any,
                           b_tg: Any, b_catalog: Any) -> bool:
-        """Same channel identity with no known conflict.
+        """Same channel identity, agreeing on every known identifier.
 
-        A Telegram-id match is accepted only when catalog links do
-        not conflict, and a catalog match only when Telegram ids do
-        not conflict: legacy rows may link either identifier to a
-        different channel, and such a row must lend no title.
+        The candidate must match the Telegram id when one is known
+        and the catalog link when one is known: a Telegram-only
+        match is accepted only with no catalog link, and a
+        catalog-only match only with no Telegram id.  Legacy rows
+        may link either identifier to a different channel, and
+        such a row must lend no title or code.
         """
-        if a_tg is not None and b_tg is not None and a_tg != b_tg:
+        if a_tg is None and a_catalog is None:
             return False
-        if (a_catalog is not None and b_catalog is not None
-                and a_catalog != b_catalog):
+        if a_tg is not None and b_tg != a_tg:
             return False
-        return bool((a_tg is not None and a_tg == b_tg)
-                    or (a_catalog is not None and a_catalog == b_catalog))
+        if a_catalog is not None and b_catalog != a_catalog:
+            return False
+        return True
 
     @staticmethod
     def _matching_ref_catalog(telegram_channel_id: Any,
@@ -382,7 +384,8 @@ class RecommendationRepository:
         refs = list(refs or [])
         if primary_channel is not None:
             primary_tg = getattr(primary_channel, 'telegram_channel_id', None)
-            primary_cat = getattr(primary_channel, 'channel_catalog_id', None)
+            primary_cat = (getattr(primary_channel, 'channel_catalog_id', None)
+                           or getattr(catalog, 'id', None))
             if catalog is not None and RecommendationRepository._identity_matches(
                     primary_tg, primary_cat,
                     getattr(catalog, 'telegram_channel_id', None),
@@ -472,7 +475,8 @@ class RecommendationRepository:
                     if _catalog is not None
                     and RecommendationRepository._identity_matches(
                         getattr(_channel, 'telegram_channel_id', None),
-                        getattr(_channel, 'channel_catalog_id', None),
+                        getattr(_channel, 'channel_catalog_id', None)
+                        or getattr(_catalog, 'id', None),
                         getattr(_catalog, 'telegram_channel_id', None),
                         getattr(_catalog, 'id', None)) else None)
             setattr(entity, 'valid_until', getattr(row, 'valid_until', None))
@@ -570,8 +574,9 @@ class RecommendationRepository:
                 # no known identifier conflict anywhere it borrows.
                 _watched_tg = getattr(watched_channel,
                                       'telegram_channel_id', None)
-                _watched_cat = getattr(watched_channel,
-                                       'channel_catalog_id', None)
+                _watched_cat = (getattr(watched_channel,
+                                        'channel_catalog_id', None)
+                                or getattr(watched_catalog, 'id', None))
                 _catalog_ok = (
                     watched_catalog is not None
                     and RecommendationRepository._identity_matches(
@@ -581,10 +586,24 @@ class RecommendationRepository:
                 _same_ref = RecommendationRepository._matching_ref_catalog(
                     _watched_tg, _watched_cat,
                     getattr(source_recommendation, 'channel_refs', None))
-                _same_source = RecommendationRepository._identity_matches(
-                    _watched_tg, _watched_cat,
-                    getattr(source_channel, 'telegram_channel_id', None),
-                    getattr(source_channel, 'channel_catalog_id', None))
+                _source_cat = (getattr(source_channel,
+                                       'channel_catalog_id', None)
+                               or getattr(source_catalog, 'id', None))
+                _same_source = (
+                    RecommendationRepository._identity_matches(
+                        _watched_tg, _watched_cat,
+                        getattr(source_channel, 'telegram_channel_id', None),
+                        _source_cat)
+                    # The source's own bound catalog must also belong
+                    # to the source identity, not a third channel.
+                    and (source_catalog is None
+                         or RecommendationRepository._identity_matches(
+                             getattr(source_channel,
+                                     'telegram_channel_id', None),
+                             _source_cat,
+                             getattr(source_catalog,
+                                     'telegram_channel_id', None),
+                             getattr(source_catalog, 'id', None))))
                 _source_catalog_ok = (
                     _same_source and source_catalog is not None
                     and RecommendationRepository._identity_matches(
@@ -614,7 +633,9 @@ class RecommendationRepository:
                          if source_catalog is not None
                          and RecommendationRepository._identity_matches(
                              getattr(source_channel, 'telegram_channel_id', None),
-                             getattr(source_channel, 'channel_catalog_id', None),
+                             getattr(source_channel,
+                                     'channel_catalog_id', None)
+                             or getattr(source_catalog, 'id', None),
                              getattr(source_catalog, 'telegram_channel_id', None),
                              getattr(source_catalog, 'id', None))
                          else None)

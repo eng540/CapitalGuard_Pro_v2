@@ -895,23 +895,31 @@ async def test_same_identity_publication_ref_title_fallback(db_session):
 async def test_pg_reloaded_channel_title_matrix():
     """Real PostgreSQL reload matrix (CI postgres-integration job).
 
-    Seed, commit, dispose the engine, then read through a brand
-    new engine/session: same-identity fallback, A/B/C multi-
-    publication with B named and unnamed, analyst same-channel
-    fallback -- active and history, exact card titles.
+    Guards first (loopback/socket host, cg_test* database, exact
+    disposable cluster id); only then a dedicated cg_test*
+    database is created, built by Alembic head (never create_all,
+    never TRUNCATE on a shared database), seeded, committed and
+    disposed, and read back through a brand new engine/session:
+    B named by bound catalog and by unbound ref, B unnamed with
+    an actual B ref bound and unbound, same-identity fallback,
+    conflicting Telegram/catalog identifiers rejected for the
+    analyst and the tracked trade, active and history, exact
+    titles/codes, exact continuation reconstruction and no
+    leaked title/code/identifier on any card.
     """
     import os
     from decimal import Decimal
+    from pathlib import Path
 
     url = os.environ.get("CG_TEST_PG_URL", "")
     from sqlalchemy.engine import make_url
-    _parsed = make_url(url) if url else None
-    _host = str((_parsed.host or _parsed.query.get("host") or "")
-                if _parsed else "")
-    _local = _host == "" or _host.startswith("/") or _host in (
+    parsed = make_url(url) if url else None
+    host = str((parsed.host or parsed.query.get("host") or "")
+               if parsed else "")
+    local = host == "" or host.startswith("/") or host in (
         "127.0.0.1", "localhost", "::1")
-    if not (url.startswith("postgresql") and _local
-            and (_parsed.database or "").startswith("cg_test")):
+    if not (url.startswith("postgresql") and local and parsed
+            and (parsed.database or "").startswith("cg_test")):
         pytest.skip("CG_TEST_PG_URL must be loopback/socket cg_test*")
     from sqlalchemy import create_engine, text
     from sqlalchemy.orm import sessionmaker
@@ -921,194 +929,274 @@ async def test_pg_reloaded_channel_title_matrix():
         RecommendationStatus, UserTradeStatus, UserType)
     from capitalguard.infrastructure.db.models import (
         Channel, Recommendation, User, UserTrade, WatchedChannel)
-    from capitalguard.infrastructure.db.models.base import Base
     from capitalguard.infrastructure.db.models.channel_catalog import ChannelCatalog
     from capitalguard.infrastructure.db.models.recommendation_channel_ref import (
         RecommendationChannelRef)
     from capitalguard.infrastructure.db.repository import RecommendationRepository
-    import capitalguard.infrastructure.db.models  # noqa: F401
 
-    engine = create_engine(url)
-    with engine.connect() as conn:
-        cluster = str(conn.execute(text(
-            "select system_identifier from pg_control_system()")).scalar())
-    if cluster != os.environ.get("CG_TEST_PG_CLUSTER_ID", ""):
-        engine.dispose()
-        pytest.skip("CG_TEST_PG_CLUSTER_ID does not match disposable cluster")
-    # Migrated schema, never create_all: Alembic head on the
-    # guarded disposable database.
-    from pathlib import Path as _Path
-    from alembic import command as _alembic_command
-    from alembic.config import Config as _AlembicConfig
-    _root = _Path(__file__).resolve().parents[1]
-    _cfg = _AlembicConfig(str(_root / "alembic.ini"))
-    _cfg.set_main_option("script_location", str(_root / "alembic"))
-    _prev_db_url = os.environ.get("DATABASE_URL")
-    os.environ["DATABASE_URL"] = url.replace("psycopg2", "psycopg")
+    probe = create_engine(url)
     try:
-        _alembic_command.upgrade(_cfg, "head")
+        with probe.connect() as conn:
+            cluster = str(conn.execute(text(
+                "select system_identifier from pg_control_system()"
+            )).scalar())
     finally:
-        if _prev_db_url is None:
-            os.environ.pop("DATABASE_URL", None)
-        else:
-            os.environ["DATABASE_URL"] = _prev_db_url
-    factory = sessionmaker(bind=engine, expire_on_commit=False)
-    with engine.begin() as conn:
-        conn.execute(text("TRUNCATE users, channel_catalog CASCADE"))
-    session = factory()
-    analyst = User(telegram_user_id=940001, user_type=UserType.ANALYST,
-                   is_active=True)
-    trader = User(telegram_user_id=940002, user_type=UserType.TRADER,
-                  is_active=True)
-    trader2 = User(telegram_user_id=940003, user_type=UserType.TRADER,
-                   is_active=True)
-    session.add_all([analyst, trader, trader2]); session.flush()
-    cat = {}
-    for key, tg, title in (("a", -100940001, "قناة أ"),
-                           ("b", -100940002, None),
-                           ("c", -100940003, "قناة ج"),
-                           ("d", -100940004, None),
-                           ("f", -100940006, "قناة و نفسها")):
-        cat[key] = ChannelCatalog(telegram_channel_id=tg, title=title)
-    session.add_all(cat.values()); session.flush()
-    ch_a = Channel(analyst_id=analyst.id, telegram_channel_id=-100940001,
-                   title="قناة أ", channel_catalog_id=cat["a"].id)
-    # Same identity as watched D: catalog/watched titles NULL,
-    # the primary Channel row alone carries the real title.
-    ch_d = Channel(analyst_id=analyst.id, telegram_channel_id=-100940004,
-                   title="قناة د الحقيقية", channel_catalog_id=cat["d"].id)
-    ch_f = Channel(analyst_id=analyst.id, telegram_channel_id=-100940006,
-                   title=None, channel_catalog_id=None)
-    watched = {
-        "b": WatchedChannel(user_id=trader.id,
-                            telegram_channel_id=-100940002,
-                            channel_title="قناة ب"),
-        "e": WatchedChannel(user_id=trader.id,
-                            telegram_channel_id=-100940005,
-                            channel_title=None),
-        "d": WatchedChannel(user_id=trader.id,
-                            telegram_channel_id=-100940004,
-                            channel_catalog_id=cat["d"].id,
-                            channel_title=None),
-    }
-    watched_b_unnamed = WatchedChannel(
-        user_id=trader2.id, telegram_channel_id=-100940002,
-        channel_title=None)
-    # Conflicting identity: Telegram id of A, catalog link of C.
-    watched_conflict = WatchedChannel(
-        user_id=trader2.id, telegram_channel_id=-100940001,
-        channel_catalog_id=cat["c"].id, channel_title=None)
-    session.add_all([ch_a, ch_d, ch_f, *watched.values(),
-                     watched_b_unnamed, watched_conflict]); session.flush()
+        probe.dispose()
+    if cluster != os.environ.get("CG_TEST_PG_CLUSTER_ID", ""):
+        pytest.skip("CG_TEST_PG_CLUSTER_ID does not match disposable cluster")
 
-    def rec(channel, status, asset):
-        row = Recommendation(
-            analyst_id=analyst.id, channel_id=channel.id, asset=asset,
-            side="LONG", entry=Decimal("47000"),
-            stop_loss=Decimal("46500"),
-            targets=[{"price": "47800", "close_percent": "50"}],
-            status=status,
-            exit_price=Decimal("47800")
-            if status == RecommendationStatus.CLOSED else None)
-        session.add(row); session.flush()
-        return row
+    # Dedicated disposable database on the guarded cluster.
+    db_name = "cg_test_e_title_" + os.urandom(6).hex()
+    admin = create_engine(url, isolation_level="AUTOCOMMIT")
+    dedicated_url = parsed.set(database=db_name).render_as_string(
+        hide_password=False)
+    engine = None
+    try:
+        with admin.connect() as conn:
+            conn.exec_driver_sql(f'CREATE DATABASE "{db_name}"')
+        # Migrated schema: Alembic head, asserted at head.
+        from alembic import command as alembic_command
+        from alembic.config import Config as AlembicConfig
+        from alembic.script import ScriptDirectory
+        root = Path(__file__).resolve().parents[1]
+        cfg = AlembicConfig(str(root / "alembic.ini"))
+        cfg.set_main_option("script_location", str(root / "alembic"))
+        head = ScriptDirectory.from_config(cfg).get_current_head()
+        prev_db_url = os.environ.get("DATABASE_URL")
+        os.environ["DATABASE_URL"] = dedicated_url.replace(
+            "postgresql+psycopg2://", "postgresql+psycopg://", 1)
+        try:
+            alembic_command.upgrade(cfg, "head")
+        finally:
+            if prev_db_url is None:
+                os.environ.pop("DATABASE_URL", None)
+            else:
+                os.environ["DATABASE_URL"] = prev_db_url
+        engine = create_engine(dedicated_url)
+        with engine.connect() as conn:
+            version = conn.execute(text(
+                "select version_num from alembic_version")).scalar()
+        assert version == head
 
-    def refs(row, keys, seq):
-        session.add_all([
-            RecommendationChannelRef(recommendation_id=row.id,
-                                     channel_catalog_id=cat[k].id,
-                                     channel_sequence=seq) for k in keys])
+        long_title = "قناةب" * 32  # one 160-char word: continuation
+        session = sessionmaker(bind=engine, expire_on_commit=False)()
+        analyst = User(telegram_user_id=940001,
+                       user_type=UserType.ANALYST, is_active=True)
+        trader = User(telegram_user_id=940002,
+                      user_type=UserType.TRADER, is_active=True)
+        trader2 = User(telegram_user_id=940003,
+                       user_type=UserType.TRADER, is_active=True)
+        session.add_all([analyst, trader, trader2]); session.flush()
+        cat = {}
+        for key, tg, title, code in (
+                ("a", -100940001, "قناة أ", "CH-A940"),
+                ("c", -100940003, "قناة ج", "CH-C940"),
+                ("bb", -100940010, long_title, "CH-BB940"),
+                ("br", -100940011, "قناة ب المرجع", "CH-BR940"),
+                ("bu", -100940012, None, "CH-BU940"),
+                ("d", -100940004, None, "CH-D940"),
+                ("f", -100940006, "قناة و نفسها", "CH-F940"),
+                ("x", -100940020, "قناة س المرجع", "CH-X940"),
+                ("y", -100940021, None, "CH-Y940"),
+                ("z", -100940022, "قناة ز المرجع", "CH-Z940"),
+                ("w", -100940023, "قناة و الخاصة فهرس", "CH-W940")):
+            cat[key] = ChannelCatalog(telegram_channel_id=tg,
+                                      title=title, channel_code=code)
+        session.add_all(cat.values()); session.flush()
 
-    def trade(source, watch, status, asset):
-        row = UserTrade(
-            user_id=trader.id, source_recommendation_id=source.id,
-            watched_channel_id=(watch.id if hasattr(watch, "id")
-                                else watched[watch].id), asset=asset,
-            side="LONG", entry=Decimal("47000"),
-            stop_loss=Decimal("46500"),
-            targets=[{"price": "47800", "close_percent": "50"}],
-            status=status,
-            close_price=Decimal("47800")
-            if status == UserTradeStatus.CLOSED else None,
-            pnl_percentage=Decimal("1.7000")
-            if status == UserTradeStatus.CLOSED else None,
-            pnl_basis="WEIGHTED_EXITS",
-            source_type="TRACKED_RECOMMENDATION")
-        session.add(row); session.flush()
-        return row
+        def channel(tg, title, cat_key):
+            row = Channel(
+                analyst_id=analyst.id, telegram_channel_id=tg,
+                title=title,
+                channel_catalog_id=cat[cat_key].id if cat_key else None)
+            session.add(row); session.flush()
+            return row
 
-    seq = 0
-    # (asset, expected title) per personal trade, active + history.
-    cases = []
-    for watch, keys, channel, title in (
-            ("b", "abc", ch_a, "قناة ب"),       # B named among A/B/C
-            ("e", "ac", ch_a, None),            # unnamed, never A/C
-            ("d", "da", ch_d, "قناة د الحقيقية")):  # same-identity
-        for asset, rstatus, tstatus in (
-                (f"{watch.upper()}ACTUSDT", RecommendationStatus.ACTIVE,
-                 UserTradeStatus.ACTIVATED),
-                (f"{watch.upper()}HISUSDT", RecommendationStatus.CLOSED,
-                 UserTradeStatus.CLOSED)):
+        ch = {
+            "a": channel(-100940001, "قناة أ", "a"),
+            "d": channel(-100940004, "قناة د الحقيقية", "d"),
+            "f": channel(-100940006, None, None),
+            "x": channel(-100940020, "قناة س المصدر", "x"),
+            # Source bound to A's catalog though its Telegram id is Y.
+            "y": channel(-100940021, "قناة ص المصدر", "a"),
+            # Analyst identity conflict: Telegram Z, catalog link A.
+            "z": channel(-100940022, None, "a"),
+            # Own title survives a conflicting catalog link; the
+            # linked catalog's title/code never lend.
+            "w": channel(-100940023, "قناة و الخاصة", "a"),
+        }
+
+        def watched(user, tg, cat_key, title=None):
+            row = WatchedChannel(
+                user_id=user.id, telegram_channel_id=tg,
+                channel_catalog_id=cat[cat_key].id if cat_key else None,
+                channel_title=title)
+            session.add(row); session.flush()
+            return row
+
+        watch = {
+            # B named by its bound catalog (long title), refs A/B/C.
+            "bb": watched(trader, -100940010, "bb"),
+            # B named by unbound ref only, refs A/B/C.
+            "br": watched(trader, -100940011, None),
+            # B unnamed with an actual B ref, bound and unbound.
+            "bu": watched(trader, -100940012, "bu"),
+            "b2": watched(trader2, -100940012, None),
+            # Same identity as source D: watched/catalog titles
+            # NULL, the primary Channel row carries the title.
+            "d": watched(trader, -100940004, "d"),
+            # Conflict: Telegram X, catalog link A; ref/source X.
+            "x": watched(trader, -100940020, "a"),
+            # Watched Y bound to Y; source Y bound to A.
+            "y": watched(trader, -100940021, "y"),
+            # Own watched title, conflicting catalog link A.
+            "w": watched(trader, -100940023, "a", "قناة مشاهدة خاصة"),
+        }
+
+        seq = 0
+
+        def rec(channel_row, status, asset, ref_keys):
+            nonlocal seq
             seq += 1
-            source = rec(channel, rstatus, asset)
-            refs(source, keys, seq)
-            trade(source, watch, tstatus, asset)
-            cases.append((asset, title,
-                          "activated" if tstatus == UserTradeStatus.ACTIVATED
-                          else "history"))
-    for watch_row, asset, title in (
-            (watched_b_unnamed, "BUNNAMEDUSDT", None),
-            (watched_conflict, "CONFLICTUSDT", None)):
-        seq += 1
-        source = rec(ch_a, RecommendationStatus.CLOSED, asset)
-        refs(source, "abc", seq)
-        trade(source, watch_row, UserTradeStatus.CLOSED, asset)
-    for asset, status in (("FACTUSDT", RecommendationStatus.ACTIVE),
-                          ("FHISUSDT", RecommendationStatus.CLOSED)):
-        seq += 1
-        row = rec(ch_f, status, asset)
-        refs(row, "fc", seq)
-    session.commit(); session.close(); engine.dispose()
+            row = Recommendation(
+                analyst_id=analyst.id, channel_id=channel_row.id,
+                asset=asset, side="LONG", entry=Decimal("47000"),
+                stop_loss=Decimal("46500"),
+                targets=[{"price": "47800", "close_percent": "50"}],
+                status=status,
+                exit_price=Decimal("47800")
+                if status == RecommendationStatus.CLOSED else None)
+            session.add(row); session.flush()
+            session.add_all([
+                RecommendationChannelRef(
+                    recommendation_id=row.id,
+                    channel_catalog_id=cat[k].id, channel_sequence=seq)
+                for k in ref_keys])
+            session.flush()
+            return row
 
-    # Reload: new engine and session, nothing carried in memory.
-    engine = create_engine(url)
-    session = sessionmaker(bind=engine, expire_on_commit=False)()
-    service = TradeService(repo=RecommendationRepository(), notifier=None,
-                           market_data_service=None, price_service=None,
-                           creation_service=None, lifecycle_service=None)
-    active = service.get_open_positions_for_user(session, "940002")
-    history = service.get_history_for_user(session, "940002")
-    by_asset = {i.asset.value: i for i in active + history}
-    for asset, title, list_type in cases:
-        item = by_asset[asset]
-        assert item.channel_title == title, asset
-        card = _card(await build_open_recs_keyboard(
-            [item], 1, _Prices(), list_type))
-        if title is None:
-            assert "قناة غير مسماة" in card, asset
-            assert "قناة أ" not in card and "قناة ج" not in card, asset
-        else:
-            assert title in card, asset
-    trader2_history = service.get_history_for_user(session, "940003")
-    trader2_titles = {i.asset.value: i.channel_title
-                      for i in trader2_history}
-    assert trader2_titles["BUNNAMEDUSDT"] is None
-    assert trader2_titles["CONFLICTUSDT"] is None
-    for item in trader2_history:
-        card = _card(await build_open_recs_keyboard(
-            [item], 1, _Prices(), "history"))
-        assert "قناة غير مسماة" in card
-        assert "قناة أ" not in card and "قناة ج" not in card
-    analyst_active = service.get_open_positions_for_user(session, "940001")
-    analyst_history = service.get_analyst_history_for_user(session, "940001")
-    analyst_titles = {i.asset.value: i.channel_title
-                      for i in analyst_active + analyst_history}
-    assert analyst_titles["FACTUSDT"] == "قناة و نفسها"
-    assert analyst_titles["FHISUSDT"] == "قناة و نفسها"
-    session.close()
-    with engine.begin() as conn:
-        conn.execute(text("TRUNCATE users, channel_catalog CASCADE"))
-    engine.dispose()
+        # (prefix, watch, source, refs, title, code, owner tg)
+        tracked = (
+            ("BB", "bb", "a", ("a", "bb", "c"), long_title,
+             "CH-BB940", "940002"),
+            ("BR", "br", "a", ("a", "br", "c"), "قناة ب المرجع",
+             "CH-BR940", "940002"),
+            ("BU", "bu", "a", ("a", "bu", "c"), None,
+             "CH-BU940", "940002"),
+            ("B2", "b2", "a", ("a", "bu", "c"), None,
+             "CH-BU940", "940003"),
+            ("DD", "d", "d", ("d", "a"), "قناة د الحقيقية",
+             "CH-D940", "940002"),
+            ("XX", "x", "x", ("x", "a", "c"), None, None, "940002"),
+            ("YY", "y", "y", ("y", "a", "c"), None,
+             "CH-Y940", "940002"),
+            ("WW", "w", "w", ("w", "a"), "قناة مشاهدة خاصة",
+             None, "940002"),
+        )
+        # (prefix, channel, refs, title, code)
+        analyst_cases = (
+            ("AA", "a", ("a", "c"), "قناة أ", "CH-A940"),
+            ("FF", "f", ("f", "c"), "قناة و نفسها", None),
+            ("ZZ", "z", ("z", "a", "c"), None, None),
+            ("WA", "w", ("w", "a"), "قناة و الخاصة", None),
+        )
+        expected = {}  # asset -> (title, code, list_type, owner)
+        for prefix, wkey, skey, ref_keys, title, code, owner in tracked:
+            for suffix, rstatus, tstatus, list_type in (
+                    ("A", RecommendationStatus.ACTIVE,
+                     UserTradeStatus.ACTIVATED, "activated"),
+                    ("H", RecommendationStatus.CLOSED,
+                     UserTradeStatus.CLOSED, "history")):
+                asset = f"{prefix}{suffix}USDT"
+                source = rec(ch[skey], rstatus, asset, ref_keys)
+                session.add(UserTrade(
+                    user_id=watch[wkey].user_id,
+                    source_recommendation_id=source.id,
+                    watched_channel_id=watch[wkey].id, asset=asset,
+                    side="LONG", entry=Decimal("47000"),
+                    stop_loss=Decimal("46500"),
+                    targets=[{"price": "47800", "close_percent": "50"}],
+                    status=tstatus,
+                    close_price=Decimal("47800")
+                    if tstatus == UserTradeStatus.CLOSED else None,
+                    pnl_percentage=Decimal("1.7000")
+                    if tstatus == UserTradeStatus.CLOSED else None,
+                    pnl_basis="WEIGHTED_EXITS",
+                    source_type="TRACKED_RECOMMENDATION"))
+                expected[asset] = (title, code, list_type, owner)
+        analyst_expected = {}
+        for prefix, ckey, ref_keys, title, code in analyst_cases:
+            for suffix, status, list_type in (
+                    ("A", RecommendationStatus.ACTIVE, "activated"),
+                    ("H", RecommendationStatus.CLOSED, "history")):
+                asset = f"{prefix}{suffix}USDT"
+                rec(ch[ckey], status, asset, ref_keys)
+                analyst_expected[asset] = (title, code, list_type)
+        session.commit(); session.close(); engine.dispose()
+
+        # Reload: new engine and session, nothing carried in memory.
+        engine = create_engine(dedicated_url)
+        session = sessionmaker(bind=engine, expire_on_commit=False)()
+        service = TradeService(
+            repo=RecommendationRepository(), notifier=None,
+            market_data_service=None, price_service=None,
+            creation_service=None, lifecycle_service=None)
+        all_titles = {t for t in (
+            "قناة أ", "قناة ج", "قناة ب المرجع", "قناة د الحقيقية",
+            "قناة و نفسها", "قناة س المرجع", "قناة س المصدر",
+            "قناة ص المصدر", "قناة ز المرجع", "قناة و الخاصة",
+            "قناة و الخاصة فهرس", "قناة مشاهدة خاصة")}
+        all_codes = {c.channel_code for c in cat.values()}
+
+        async def check(item, title, code, list_type):
+            assert item.channel_title == title, item.asset
+            assert item.channel_code == code, item.asset
+            kb = await build_open_recs_keyboard(
+                [item], 1, _Prices(), list_type)
+            card = _card(kb)  # <=140 each, one callback
+            for leaked in all_titles - {title}:
+                assert leaked not in card, (item.asset, leaked)
+            for leaked_code in all_codes:
+                assert leaked_code not in card, item.asset
+            assert "-100940" not in card, item.asset
+            if title is None:
+                assert "قناة غير مسماة" in card, item.asset
+            elif title == long_title:
+                buttons = [b.text for row in kb.inline_keyboard
+                           for b in row if b.callback_data
+                           and b.callback_data.startswith("pos:")]
+                start = next(i for i, t in enumerate(buttons)
+                             if "القناة: " in t)
+                first = buttons[start].split("القناة: ", 1)[1]
+                second = buttons[start + 1].split("\n")[0]
+                assert first.endswith("…") and second.startswith("…")
+                # Exact reconstruction from the buttons alone.
+                assert first[:-1] + second[1:] == long_title
+            else:
+                assert title in card, item.asset
+
+        for owner in ("940002", "940003"):
+            items = (service.get_open_positions_for_user(session, owner)
+                     + service.get_history_for_user(session, owner))
+            by_asset = {i.asset.value: i for i in items}
+            for asset, (title, code, list_type, want_owner) \
+                    in expected.items():
+                if want_owner == owner:
+                    await check(by_asset[asset], title, code, list_type)
+        analyst_items = (
+            service.get_open_positions_for_user(session, "940001")
+            + service.get_analyst_history_for_user(session, "940001"))
+        analyst_by_asset = {i.asset.value: i for i in analyst_items}
+        for asset, (title, code, list_type) in analyst_expected.items():
+            await check(analyst_by_asset[asset], title, code, list_type)
+        session.close()
+    finally:
+        if engine is not None:
+            engine.dispose()
+        with admin.connect() as conn:
+            conn.exec_driver_sql(
+                f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)')
+        admin.dispose()
 
 
 @pytest.mark.asyncio
