@@ -243,50 +243,40 @@ class NavigationBuilder:
 
 # --- Keyboard Factories (R2 REFACTORED) ---
 
-# One list-card button carries at most 140 characters.  A card whose
-# fields cannot all fit in one button is split across stacked buttons
-# with the same callback (identity/detail, then result/channel/
-# reference) instead of raising the budget or cutting a field: every
-# status, price, PnL and reference stays whole, and the channel label
-# is the only field ever shortened.
+# One list card is one button of at most 140 characters, whole: no
+# field or number is ever cut and the budget is never raised.  The
+# card is rendered in label tiers -- full labels first, then compact,
+# then terse -- and the first tier that fits wins; the channel label
+# is the only field ever shortened (with an ellipsis), and only as
+# much as the winning tier needs.  Every tier keeps the source,
+# asset, side, status, stop, next target, PnL/result, entry/exit (or
+# current price), channel and reference.
 CARD_BUTTON_LIMIT = 140
+_CHANNEL_SLOT = "\x00channel\x00"
 
 
-def _pack_card_rows(lines: List[str], limit: int = CARD_BUTTON_LIMIT) -> List[str]:
-    """Pack whole card lines into button rows of at most ``limit`` chars.
+def _card_within_budget(tiers: List[List[str]], channel_text: str) -> str:
+    """First tier fitting the budget, shortening only the channel.
 
-    Lines are never cut.  A single line longer than the limit is split
-    at its `` · `` field separators so each field (and its number)
-    stays whole on its own row; a lone field longer than the limit is
-    kept whole rather than truncated.
+    ``tiers`` lines carry ``_CHANNEL_SLOT`` where the named channel
+    label goes (unnamed cards bake their Arabic label in directly).
     """
-    units: List[str] = []
-    for line in lines:
-        if len(line) <= limit:
-            units.append(line)
-            continue
-        chunk = ""
-        for segment in line.split(" · "):
-            candidate = f"{chunk} · {segment}" if chunk else segment
-            if chunk and len(candidate) > limit:
-                units.append(chunk)
-                chunk = segment
-            else:
-                chunk = candidate
-        if chunk:
-            units.append(chunk)
-    rows: List[str] = []
-    current = ""
-    for unit in units:
-        candidate = f"{current}\n{unit}" if current else unit
-        if current and len(candidate) > limit:
-            rows.append(current)
-            current = unit
-        else:
-            current = candidate
-    if current:
-        rows.append(current)
-    return rows
+    for lines in tiers:
+        text = "\n".join(lines).replace(_CHANNEL_SLOT, channel_text)
+        if len(text) <= CARD_BUTTON_LIMIT:
+            return text
+        if channel_text and _CHANNEL_SLOT in "\n".join(lines):
+            room = CARD_BUTTON_LIMIT - (len(text) - len(channel_text)) - 1
+            if room >= 1:
+                short = channel_text[:room].rstrip()
+                return "\n".join(lines).replace(
+                    _CHANNEL_SLOT, f"{short}\u2026")
+    # A stack beyond every realistic length: keep every field whole
+    # rather than cutting one, with the channel at its minimum.
+    lines = tiers[-1]
+    if channel_text:
+        return "\n".join(lines).replace(_CHANNEL_SLOT, f"{channel_text[:1]}\u2026")
+    return "\n".join(lines)
 
 
 async def build_open_recs_keyboard(
@@ -418,51 +408,48 @@ async def build_open_recs_keyboard(
                 price_str = f"السعر الحالي: {_format_price(live_price)}" if live_price else "السعر: غير متاح"
                 _result_line = f"{price_str} · الدخول: {_format_price(entry)}"
 
-            # The 140-character button budget is kept: the card lines
-            # are packed whole into stacked buttons with the same
-            # callback, so status/stop/next target, the PnL/result line
-            # and the reference are never cut or pushed off the card.
-            # The channel (named or explicitly unnamed) and the
-            # reference share the last line; a long channel label is the
-            # only field shortened to fit its button, never the status,
-            # stop, next target, PnL, entry/exit or reference.
-            card_rows = _pack_card_rows([
-                f"{status_icon} {source_label} • {asset} ({side_label})",
-                _detail_line,
-                _result_line,
-            ])
-            _ref_suffix = f" · المرجع: {identity_text}"
-            _channel_full = f"{channel_line}{_ref_suffix}"
-            _last = card_rows[-1] if card_rows else ""
-            if len(_last) + 1 + len(_channel_full) <= CARD_BUTTON_LIMIT:
-                card_rows[-1] = f"{_last}\n{_channel_full}" if _last else _channel_full
-            elif len(_channel_full) <= CARD_BUTTON_LIMIT:
-                # Whole on its own button: a short channel label is
-                # never shortened (or ellipsised) just because the
-                # previous button had no room left for it.
-                card_rows.append(_channel_full)
+            # One card, one button, 140 characters whole (see
+            # _card_within_budget): full labels when they fit, then
+            # compact, then terse; only the channel label shortens.
+            _stop_s = _format_price(_stop) if _stop is not None else 'غير مذكور'
+            _next_s = _format_price(_next) if _next is not None else 'لا هدف تالٍ'
+            _entry_s = _format_price(entry)
+            if list_type == "history":
+                _result_terse = f"{pnl_str} دخول {_entry_s} خروج {_format_price(exit_price)}"
+                _result_min = f"{pnl_str} {_entry_s}\u2190{_format_price(exit_price)}"
+            elif list_type == "activated":
+                _result_terse = _result_min = f"{pnl_str} دخول {_entry_s}"
             else:
-                # Only a channel label too long for a whole button is
-                # shortened, to that button's budget; the reference
-                # suffix is always kept whole.
-                _prefix = "القناة: "
-                _room = (CARD_BUTTON_LIMIT - len(_prefix)
-                         - len(_ref_suffix) - 1)  # ellipsis
-                _short = channel_text[:max(1, _room)].rstrip()
-                card_rows.append(f"{_prefix}{_short}…{_ref_suffix}")
+                _price_s = _format_price(live_price) if live_price else 'غير متاح'
+                _result_terse = _result_min = f"سعر {_price_s} دخول {_entry_s}"
+            _side_en = str(side).upper() if str(side).upper() in ('LONG', 'SHORT') else 'الاتجاه غير متاح'
+            _chan_named = f"القناة: {_CHANNEL_SLOT}" if channel_text else "قناة غير مسماة"
+            _chan_bare = _CHANNEL_SLOT if channel_text else "قناة غير مسماة"
+            card_text = _card_within_budget([
+                [f"{status_icon} {source_label} \u2022 {asset} ({side_label})",
+                 _detail_line, _result_line,
+                 f"{_chan_named} \u00b7 المرجع: {identity_text}"],
+                [f"{status_icon} {source_label_ar(source_type)} {asset} {side_label} {_status_ar}",
+                 f"الوقف: {_stop_s} \u00b7 التالي: {_next_s}",
+                 _result_line.replace(' | ', ' \u00b7 '),
+                 f"{_chan_named} \u00b7 المرجع: {identity_text}"],
+                [f"{status_icon}{source_icon} {asset} {_side_en} {_status_ar}",
+                 f"وقف {_stop_s} تالٍ {_next_s}", _result_terse,
+                 f"{_chan_bare} {identity_text}"],
+                [f"{status_icon}{source_icon} {asset} {_side_en}",
+                 f"وقف {_stop_s} تالٍ {_next_s}", _result_min,
+                 f"{_chan_bare} {identity_text}"],
+            ], channel_text)
 
             # Add separator
             keyboard_rows.append([InlineKeyboardButton("━━━━━━━━━━━━━━━━━━", callback_data="noop")])
 
-            # The card itself is the button(s): every packed row opens
-            # the same item, so the split is purely presentational.
             callback_data = CallbackBuilder.create(
                 CallbackNamespace.POSITION, CallbackAction.SHOW,
                 item_type_str, rec_id,
                 list_type, current_page # Pass context for "Back" button
             )
-            for _row_text in card_rows:
-                keyboard_rows.append([InlineKeyboardButton(_row_text, callback_data=callback_data)])
+            keyboard_rows.append([InlineKeyboardButton(card_text, callback_data=callback_data)])
         
         # --- 5. Add navigation ---
         keyboard_rows.append([InlineKeyboardButton("━━━━━━━━━━━━━━━━━━", callback_data="noop")])

@@ -321,12 +321,18 @@ def post_link(channel_username, telegram_channel_id, message_id) -> str | None:
 def publication_receipt(*, asset, side, channel_title, delivered: bool,
                         link: str | None = None, reason: str | None = None,
                         market_entry=None, market_delta_pct=None,
-                        status_label: str | None = None) -> str:
+                        status_label: str | None = None,
+                        qualified_ref: str | None = None) -> str:
     """Final per-channel publish receipt: channel named, delivery state,
     post link as text, MARKET recorded entry with signed delta. Never a
     trailing «بانتظار» and never a raw internal reference."""
-    name = f"«{channel_title}»" if channel_title else "القناة المقصودة"
-    head = f"{asset} {side}".strip()
+    title = channel_title.strip() if isinstance(channel_title, str) else ""
+    name = f"«{title}»" if title else "القناة المقصودة"
+    asset_text = asset.strip() if isinstance(asset, str) else ""
+    side_text = side.strip() if isinstance(side, str) else ""
+    if side_text.upper() not in ("LONG", "SHORT"):
+        side_text = ""
+    head = f"{asset_text or 'التوصية'} {side_text}".strip()
     if delivered:
         lines = [f"✅ نُشرت توصية {head} في {name}."]
         if status_label:
@@ -339,11 +345,14 @@ def publication_receipt(*, asset, side, channel_title, delivered: bool,
         lines.append(f"رابط المنشور: {link}" if link else
                      "رابط المنشور يظهر على بطاقة القناة؛ افتح القناة لرؤيته.")
         return "\n".join(lines)
-    return refusal(
+    text = refusal(
         f"لم تُنشر توصية {head} في {name}",
         reason or "تعذّر تسليم البطاقة إلى القناة.",
         "راجع حالة التسليم من سجل التوصية ثم أعد الإرسال من مسار الحالة؛ "
         "لا تعيد إنشاء التوصية حتى لا تتكرر.")
+    if qualified_ref:
+        text += f"\nالمرجع: {qualified_ref}"
+    return text
 
 
 def activation_receipt(*, asset, channel_title=None, link=None, status_label=None,

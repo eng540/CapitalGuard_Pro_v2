@@ -166,8 +166,10 @@ async def test_portfolio_list_card_missing_identity_is_arabic(list_type):
               record_id=7, unified_status="ACTIVE")
     kb = await build_open_recs_keyboard([item], 1, _Price(), list_type)
     texts = " ".join(b.text for row in kb.inline_keyboard for b in row)
-    assert "المرجع: المرجع غير متاح" in texts
-    assert "سجل صفقاتي" in texts and "شراء LONG" in texts and "الدخول:" in texts
+    # Compact card tier (whole card within 140): source icon, side,
+    # entry and the unavailable-reference label stay; no raw identity.
+    assert "المرجع غير متاح" in texts
+    assert "📝" in texts and "LONG" in texts and "100" in texts
     assert all(leak not in texts for leak in ENGLISH_LEAKS)
     assert "TRD-7" not in texts and "ID:" not in texts
     callbacks = [b.callback_data for row in kb.inline_keyboard for b in row]

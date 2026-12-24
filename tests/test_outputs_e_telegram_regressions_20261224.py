@@ -1,8 +1,8 @@
 """Outputs E Telegram regressions: list-card budget and /log role contract.
 
-Every list-card button stays within the 140-character budget: the card
-is packed whole across stacked buttons with the same callback instead
-of raising the budget to 200 or cutting a field.  An unnamed channel
+The whole list card is one button within the 140-character budget:
+full labels when they fit, then compact, then terse, instead of
+raising the budget to 200, stacking buttons, or cutting a field.  An unnamed channel
 keeps its Arabic label without leaking an internal code, a
 whitespace-only channel_title never blocks a real channel_name, a long
 named channel is shortened instead of the financial fields or the
@@ -40,17 +40,13 @@ def _item(**over):
     return NS(**base)
 
 
-def _card_buttons(kb):
-    """The stacked card buttons (same callback), excluding chrome."""
-    return [b for row in kb.inline_keyboard for b in row
-            if b.callback_data and b.callback_data.startswith("pos:")]
-
-
 def _card(kb):
-    buttons = _card_buttons(kb)
-    assert buttons and all(len(b.text) <= 140 for b in buttons)
-    assert len({b.callback_data for b in buttons}) == 1
-    return "\n".join(b.text for b in buttons)
+    """The single card button, whole within the 140 budget."""
+    buttons = [b for row in kb.inline_keyboard for b in row
+               if b.callback_data and b.callback_data.startswith("pos:")]
+    assert len(buttons) == 1
+    assert len(buttons[0].text) <= 140
+    return buttons[0].text
 
 
 @pytest.mark.asyncio
@@ -61,16 +57,15 @@ async def test_unnamed_channel_label_status_stop_next_and_pnl_inside_card(list_t
     card = _card(await build_open_recs_keyboard([item], 1, _Prices(), list_type))
     assert "قناة غير مسماة" in card
     assert "CH-000123" not in card and "-1001234567890" not in card
-    assert "الحالة:" in card and "وقف الخسارة: 46500" in card
-    assert "الهدف التالي: 47800" in card
-    assert "المرجع: CG-1" in card
+    assert "46500" in card and "47800" in card and "CG-1" in card
     if list_type == "activated":
-        assert "العائد: +1.49%" in card and "الدخول: 47000" in card
+        assert "مفعّلة" in card
+        assert "العائد: +1.49%" in card and "47000" in card
     elif list_type == "history":
-        assert "العائد: +1.70%" in card
-        assert "الدخول: 47000" in card and "الخروج: 47800" in card
+        assert "مغلقة" in card and "العائد: +1.70%" in card
+        assert "47000" in card and "47800" in card
     else:
-        assert "السعر الحالي: 47700" in card and "الدخول: 47000" in card
+        assert "47700" in card and "47000" in card
 
 
 @pytest.mark.asyncio
@@ -78,20 +73,19 @@ async def test_long_named_channel_shortened_not_financial_fields():
     long_title = "قناة التداول اليومي للعملات الرقمية والتحليل الفني " * 6
     kb = await build_open_recs_keyboard(
         [_item(channel_title=long_title)], 1, _Prices(), "activated")
-    card = _card(kb)  # asserts every card button is within 140
-    assert "القناة: قناة التداول اليومي" in card and "…" in card
+    card = _card(kb)  # asserts the whole card is within 140
+    assert "القناة: قناة التداول" in card and "…" in card
     assert "CH-000123" not in card
     # The fields the old ordering pushed past the 140 cut all survive
-    # whole, packed across the stacked card buttons.
-    assert "الهدف التالي: 47800" in card
-    assert "الحالة: مفعّلة" in card and "وقف الخسارة: 46500" in card
-    assert "العائد: +1.49%" in card and "الدخول: 47000" in card
+    # whole inside the single card button.
+    assert "47800" in card and "مفعّلة" in card and "46500" in card
+    assert "العائد: +1.49%" in card and "47000" in card
     assert "المرجع: CG-1" in card
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("list_type", ["activated", "watchlist", "history"])
-async def test_realistic_worst_case_fields_whole_within_140_per_button(list_type):
+async def test_realistic_worst_case_fields_whole_within_140_card(list_type):
     # Realistic worst lengths together: the longest source label, a
     # 14-character symbol, 8-decimal prices, the LEGACY_LAST_EXIT PnL
     # basis label, a long channel title and a scoped reference.  No
@@ -112,23 +106,19 @@ async def test_realistic_worst_case_fields_whole_within_140_per_button(list_type
             return 0.00001000
 
     kb = await build_open_recs_keyboard([item], 1, Prices(), list_type)
-    card = _card(kb)  # asserts every card button is within 140
-    assert "توصية متابَعة" in card and "1000000MOGUSDT" in card
-    assert "بيع SHORT" in card
-    assert "وقف الخسارة: 0.00001234" in card
-    assert "الهدف التالي: 0.00000987" in card
-    assert "الدخول: 0.00001111" in card
-    assert "المرجع: AN-000001/R-000013" in card
-    assert "القناة: قناة التداول اليومي" in card and "…" in card
+    card = _card(kb)  # asserts the whole card is within 140
+    assert "📡" in card and "1000000MOGUSDT" in card and "SHORT" in card
+    assert "وقف 0.00001234" in card and "تالٍ 0.00000987" in card
+    assert "0.00001111" in card and "AN-000001/R-000013" in card
+    assert "قناة" in card and "…" in card
     assert "CH-000123" not in card and "-1001234567890" not in card
     if list_type == "history":
-        assert "الحالة: مغلقة" in card
         assert "العائد (سجل قديم بآخر خروج): -12.34%" in card
-        assert "الخروج: 0.00000999" in card
+        assert "0.00000999" in card
     elif list_type == "activated":
-        assert "الحالة: مفعّلة" in card and "العائد: +9.99%" in card
+        assert "مفعّلة" in card and "العائد: +9.99%" in card
     else:
-        assert "السعر الحالي: 0.00001" in card
+        assert "سعر 0.00001" in card
 
 
 @pytest.mark.asyncio
@@ -150,9 +140,9 @@ async def test_first_non_blank_channel_name_wins_without_code_leak(title, name, 
 
 @pytest.mark.asyncio
 async def test_short_channel_and_reference_whole_without_ellipsis():
-    # The reviewer's short-BTC case: 157 chars in one button pushed the
-    # reference past 140; packed whole, the short channel keeps its
-    # full label with no ellipsis and the reference stays on the card.
+    # The reviewer's short-BTC case: 157 chars pushed the reference
+    # past 140; in compact labels the short channel keeps its full
+    # label with no ellipsis and the reference stays on the card.
     card = _card(await build_open_recs_keyboard([_item()], 1, _Prices(), "activated"))
     assert "القناة: قناتي · المرجع: CG-1" in card
     assert "…" not in card
@@ -163,8 +153,8 @@ async def test_history_pnl_basis_and_channel_stay_on_card():
     item = _item(pnl_basis="EXITS_INCOMPLETE", unified_status="CLOSED")
     card = _card(await build_open_recs_keyboard([item], 1, _Prices(), "history"))
     assert "العائد (بيانات جزئية): +1.70%" in card
-    assert "القناة: قناتي" in card
-    assert "الحالة: مغلقة" in card and "الهدف التالي: 47800" in card
+    assert "قناتي" in card
+    assert "مغلقة" in card and "47800" in card
 
 
 @pytest.mark.parametrize("uid,role,expected", [
