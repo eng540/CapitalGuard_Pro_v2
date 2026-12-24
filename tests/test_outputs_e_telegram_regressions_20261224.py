@@ -108,17 +108,41 @@ async def test_realistic_worst_case_fields_whole_within_140_card(list_type):
     kb = await build_open_recs_keyboard([item], 1, Prices(), list_type)
     card = _card(kb)  # asserts the whole card is within 140
     assert "📡" in card and "1000000MOGUSDT" in card and "SHORT" in card
-    assert "وقف 0.00001234" in card and "تالٍ 0.00000987" in card
+    assert "0.00001234" in card and "تالٍ 0.00000987" in card
     assert "0.00001111" in card and "AN-000001/R-000013" in card
     assert "قناة" in card and "…" in card
     assert "CH-000123" not in card and "-1001234567890" not in card
     if list_type == "history":
-        assert "العائد (سجل قديم بآخر خروج): -12.34%" in card
+        # Tightest tier: status text and the legacy-last-exit basis
+        # both survive (basis wording compressed), exit whole.
+        assert "مغلقة" in card and "آخر خروج -12.34%" in card
+        assert "دخول 0.00001111" in card and "خروج 0.00000999" in card
         assert "0.00000999" in card
     elif list_type == "activated":
         assert "مفعّلة" in card and "العائد: +9.99%" in card
     else:
         assert "سعر 0.00001" in card
+
+
+@pytest.mark.asyncio
+async def test_mog_history_unnamed_channel_status_and_labels_within_140():
+    item = _item(
+        asset="1000000MOGUSDT", side="SHORT",
+        source_type="TRACKED_RECOMMENDATION",
+        entry="0.00001111", exit_price="0.00000999",
+        final_pnl_percentage=-12.34, pnl_basis="LEGACY_LAST_EXIT",
+        stop_loss="0.00001234", unified_status="CLOSED",
+        channel_title="   ", channel_name=None,
+        display_ref="AN-000001/R-000013", public_ref=None,
+        targets=[{"price": "0.00000987", "close_percent": "50"}],
+    )
+    card = _card(await build_open_recs_keyboard([item], 1, _Prices(), "history"))
+    assert "مغلقة" in card and "قناة غير مسماة" in card
+    assert "آخر خروج -12.34%" in card
+    assert "دخول 0.00001111" in card and "خروج 0.00000999" in card
+    assert "0.00001234" in card and "0.00000987" in card
+    assert "AN-000001/R-000013" in card
+    assert "CH-000123" not in card and "-1001234567890" not in card
 
 
 @pytest.mark.asyncio
@@ -146,6 +170,12 @@ async def test_short_channel_and_reference_whole_without_ellipsis():
     card = _card(await build_open_recs_keyboard([_item()], 1, _Prices(), "activated"))
     assert "القناة: قناتي · المرجع: CG-1" in card
     assert "…" not in card
+    # History too: a tighter label tier keeps the short channel whole
+    # instead of stubbing it to fit fuller labels.
+    hist = _card(await build_open_recs_keyboard(
+        [_item(unified_status="CLOSED")], 1, _Prices(), "history"))
+    assert "قناتي" in hist and "…" not in hist
+    assert "مغلقة" in hist and "العائد: +1.70%" in hist and "CG-1" in hist
 
 
 @pytest.mark.asyncio

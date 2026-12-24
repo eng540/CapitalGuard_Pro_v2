@@ -267,15 +267,22 @@ def _card_within_budget(tiers: List[List[str]], channel_text: str) -> str:
             return text
         if channel_text and _CHANNEL_SLOT in "\n".join(lines):
             room = CARD_BUTTON_LIMIT - (len(text) - len(channel_text)) - 1
-            if room >= 1:
+            # Only shorten the channel in this tier if a recognisable
+            # prefix survives; a stub (a short channel cut to two
+            # letters) means a tighter tier below keeps it whole.
+            if room >= 12:
                 short = channel_text[:room].rstrip()
                 return "\n".join(lines).replace(
                     _CHANNEL_SLOT, f"{short}\u2026")
-    # A stack beyond every realistic length: keep every field whole
-    # rather than cutting one, with the channel at its minimum.
+    # Tightest tier: shorten the channel to whatever room remains.
+    # Beyond every realistic length the fields still stay whole
+    # rather than one being cut to fit.
     lines = tiers[-1]
     if channel_text:
-        return "\n".join(lines).replace(_CHANNEL_SLOT, f"{channel_text[:1]}\u2026")
+        text = "\n".join(lines).replace(_CHANNEL_SLOT, channel_text)
+        room = CARD_BUTTON_LIMIT - (len(text) - len(channel_text)) - 1
+        short = channel_text[:max(1, room)].rstrip()
+        return "\n".join(lines).replace(_CHANNEL_SLOT, f"{short}\u2026")
     return "\n".join(lines)
 
 
@@ -416,7 +423,13 @@ async def build_open_recs_keyboard(
             _entry_s = _format_price(entry)
             if list_type == "history":
                 _result_terse = f"{pnl_str} دخول {_entry_s} خروج {_format_price(exit_price)}"
-                _result_min = f"{pnl_str} {_entry_s}\u2190{_format_price(exit_price)}"
+                # Tightest tier only: the PnL basis wording compresses
+                # (legacy-last-exit / partial) so the status text and
+                # a recognisable channel prefix both survive.
+                _pnl_min = (pnl_str
+                            .replace("العائد (سجل قديم بآخر خروج):", "آخر خروج")
+                            .replace("العائد (بيانات جزئية):", "جزئي"))
+                _result_min = f"{_pnl_min} دخول {_entry_s} خروج {_format_price(exit_price)}"
             elif list_type == "activated":
                 _result_terse = _result_min = f"{pnl_str} دخول {_entry_s}"
             else:
@@ -436,8 +449,8 @@ async def build_open_recs_keyboard(
                 [f"{status_icon}{source_icon} {asset} {_side_en} {_status_ar}",
                  f"وقف {_stop_s} تالٍ {_next_s}", _result_terse,
                  f"{_chan_bare} {identity_text}"],
-                [f"{status_icon}{source_icon} {asset} {_side_en}",
-                 f"وقف {_stop_s} تالٍ {_next_s}", _result_min,
+                [f"{source_icon} {asset} {_side_en} {_status_ar}",
+                 f"\U0001f6d1{_stop_s} تالٍ {_next_s}", _result_min,
                  f"{_chan_bare} {identity_text}"],
             ], channel_text)
 

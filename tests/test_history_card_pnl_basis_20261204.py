@@ -23,9 +23,12 @@ def _texts(kb):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("basis,expected,absent", [
-    ("LEGACY_LAST_EXIT", "العائد (سجل قديم بآخر خروج):", None),
-    ("EXITS_INCOMPLETE", "العائد (بيانات جزئية):", None),
-    ("WEIGHTED_EXITS", "العائد: +10.00%", "سجل قديم"),
+    # This bare item (no stop/target/channel/reference) lands in the
+    # tightest 140-char card tier, where the basis wording compresses
+    # but the three bases stay distinct.
+    ("LEGACY_LAST_EXIT", "آخر خروج +10.00%", None),
+    ("EXITS_INCOMPLETE", "جزئي +10.00%", None),
+    ("WEIGHTED_EXITS", "العائد: +10.00%", "آخر خروج"),
 ])
 async def test_basis_label(basis, expected, absent):
     kb = await build_open_recs_keyboard([_item(basis)], 1, _Price(), "history")
