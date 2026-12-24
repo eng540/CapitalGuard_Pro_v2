@@ -38,7 +38,7 @@ def parse_number(token: str) -> Optional[Decimal]:
         return None
         
     try:
-        t = _normalize_text(token).upper().replace(",", "").replace(" ", "")
+        t = _normalize_text(token).upper()
         multiplier = Decimal("1")
         num_part = t
 
@@ -46,10 +46,10 @@ def parse_number(token: str) -> Optional[Decimal]:
             multiplier = _SUFFIXES[t[-1]]
             num_part = t[:-1]
 
-        if not re.fullmatch(r"[+\-]?\d*\.?\d+", num_part):
-            return None
-
-        result = Decimal(num_part) * multiplier
+        # A comma is thousands grouping only in strict groups of three
+        # ("47,000"); "0,47" is ambiguous and refused, never read as 47.
+        from capitalguard.domain.value_objects import parse_grouped_decimal
+        result = parse_grouped_decimal(num_part) * multiplier
         
         # ✅ THE FIX: Allow positive numbers or exactly zero (for percentages)
         return result if result.is_finite() and result >= 0 else None

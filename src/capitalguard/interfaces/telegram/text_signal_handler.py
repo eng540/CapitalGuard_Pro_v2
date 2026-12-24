@@ -70,10 +70,12 @@ def _canonical_number(value):
         except ArithmeticError:
             return value
     if isinstance(value, str):
-        text = value.strip().translate(_AR_DIGITS).replace(",", "").replace("_", "").replace(" ", "")
+        from capitalguard.domain.value_objects import parse_grouped_decimal
         try:
-            return Decimal(text)
+            return parse_grouped_decimal(value)
         except ArithmeticError:
+            # Ambiguous punctuation ("0,47") stays as written so the preview
+            # blockers refuse it closed instead of reading it as 47.
             return value
     return value
 
@@ -104,12 +106,9 @@ def _canonical_targets(targets):
 
 
 def leverage_label(value) -> str:
-    """One x only: the AI reader returns leverage as written ("5x"), typed
-    input as a bare number (5). Never "5xx", never collapse a range."""
-    text = str(value).strip()
-    if text.lower().endswith(("x", "×")):
-        return text[:-1].rstrip() + "x"
-    return text + "x"
+    """One x only ("5x", "x5" and 5 all render "5x"); never collapse a range."""
+    from capitalguard.interfaces.telegram.leverage_text import format_leverage_label
+    return format_leverage_label(value)
 
 
 # ---------- edit-prompt registry (reply-gated field edits) ----------
@@ -359,6 +358,24 @@ def preview_blockers(preview: Dict[str, Any]) -> List[str]:
             blockers.append("بعض بنود الدخول غير مقروءة. أكّد الدخول صراحة قبل الإنشاء.")
         if preview.get("stop_condition_unread"):
             blockers.append("شرط الوقف غير مقروء. أكّده صراحة قبل الإنشاء.")
+    # Ambiguous punctuation is refused closed, never reinterpreted: a comma
+    # is thousands grouping only in strict groups of three ("47,000");
+    # "0,47" could be a decimal comma, so it must be rewritten, not read
+    # as 47. (Plain invalid values keep their existing named blockers.)
+    _numeric_fields = [preview.get("entry"), preview.get("stop_loss"),
+                       preview.get("entry_high")]
+    for _t in preview.get("targets") or []:
+        if isinstance(_t, dict):
+            _numeric_fields += [_t.get("price"), _t.get("close_percent")]
+    for _term in preview.get("entry_terms") or []:
+        if isinstance(_term, dict):
+            _numeric_fields += [_term.get("price"), _term.get("price_to"),
+                                _term.get("weight")]
+    if any(isinstance(v, str) and any(sep in v.strip() for sep in (",", "_", "\u066c"))
+           and not isinstance(_canonical_number(v), Decimal)
+           for v in _numeric_fields if v not in (None, "")):
+        blockers.append("رقم ملتبس الترقيم: الفاصلة تجميع آلاف فقط بصيغة مثل 47,000؛ "
+                        "اكتب الكسر العشري بنقطة مثل 0.47 ثم أكّد. لم يُقرأ الرقم بمعنى آخر.")
     if preview.get("entry_market_conflict"):
         blockers.append("سعر السوق الحالي يناقض مستويات النص المكتوبة — صحّح المستويات أو أدخل سعر دخول صريحاً قبل الاعتماد")
     blockers.extend(preview.get("inference_conflicts") or [])
@@ -1719,8 +1736,11 @@ def _value_terms(preview):
         "asset": preview.get("asset"), "side": preview.get("side"), "market": preview.get("market"),
         "order_type": preview.get("order_type"),
         "entry": entry,
-        "targets": " ".join(f"{row['price']}@{row.get('close_percent') or 0}"
-                            for row in targets if isinstance(row, dict) and row.get('price') is not None),
+        # An unstated share templates as "@-", never "@0": a written zero and
+        # an unstated share are different facts in the signed review.
+        "targets": " ".join(
+            f"{row['price']}@{row['close_percent'] if row.get('close_percent') is not None else '-'}"
+            for row in targets if isinstance(row, dict) and row.get('price') is not None),
         "stop": preview.get("stop_loss"), "stop_condition": preview.get("stop_close") or (None if preview.get("stop_condition_unread") else "touch"),
         "leverage": preview.get("leverage"), "notes": preview.get("notes"),
         "valid_until": preview.get("valid_until"),
@@ -1731,8 +1751,12 @@ def _template_value(value):
     return " ".join((format(value, "f") if isinstance(value, Decimal) else str(value or "")).splitlines())
 
 
-def _weights(raw, *, max_rows):
-    """Read explicit shares using the existing numeric parser, without dropping invalid rows."""
+def _weights(raw, *, max_rows, allow_unstated=False):
+    """Read explicit shares using the existing numeric parser, without dropping invalid rows.
+
+    Target rows may carry "@-" for a share the author never stated; it stays
+    None (never a written 0) and only the stated shares must total <= 100.
+    Entry weights keep the exact-100 rule."""
     from capitalguard.interfaces.telegram.parsers import parse_number
 
     parts = raw.split()
@@ -1742,12 +1766,20 @@ def _weights(raw, *, max_rows):
     for part in parts:
         price_text, sep, share_text = part.partition("@")
         price = parse_number(price_text)
-        share = parse_number(share_text.removesuffix("%").removesuffix("٪")) if sep else (Decimal(100) if len(parts) == 1 else None)
-        if price is None or price <= 0 or share is None or not 0 <= share <= 100:
-            raise ValueError("صيغة المستوى: السعر@النسبة. مثل 100@60 95@40.")
+        if allow_unstated and sep and share_text.strip() == "-":
+            share = None
+        else:
+            share = parse_number(share_text.removesuffix("%").removesuffix("٪")) if sep else (Decimal(100) if len(parts) == 1 else None)
+        if price is None or price <= 0 or (share is None and not (allow_unstated and sep)) \
+                or (share is not None and not 0 <= share <= 100):
+            raise ValueError("صيغة المستوى: السعر@النسبة. مثل 100@60 95@40"
+                             + ("، أو 95@- لحصة غير مذكورة." if allow_unstated else "."))
         rows.append((price, share))
-    if sum(share for _, share in rows) != 100 or len({p for p, _ in rows}) != len(rows):
-        raise ValueError("مجموع النسب يجب أن يكون 100% والأسعار غير مكررة.")
+    stated = [share for _, share in rows if share is not None]
+    total_ok = (sum(stated, Decimal(0)) <= 100 if len(stated) != len(rows)
+                else sum(stated, Decimal(0)) == 100)
+    if not total_ok or len({p for p, _ in rows}) != len(rows):
+        raise ValueError("مجموع النسب المذكورة لا يتجاوز 100% (ويساويها عند ذكرها كلها) والأسعار غير مكررة.")
     return rows
 
 
@@ -1816,10 +1848,12 @@ def apply_preview_value_fields(preview, parts):
             result.pop("entry_market_source", None)
             result.pop("entry_market_conflict", None)
         elif key == "targets":
-            rows = _weights(val, max_rows=12)
-            targets = [{"price": p, "close_percent": float(w)} for p, w in rows]
+            rows = _weights(val, max_rows=12, allow_unstated=True)
+            targets = [{"price": p, "close_percent": float(w) if w is not None else None}
+                       for p, w in rows]
             # Don't persist more share precision than live targets can carry.
-            if any(Decimal(str(t["close_percent"])) != w for t, (_, w) in zip(targets, rows)):
+            if any(w is not None and Decimal(str(t["close_percent"])) != w
+                   for t, (_, w) in zip(targets, rows)):
                 raise ValueError("اختصر عدد الخانات العشرية في حصص الأهداف.")
             result["targets"] = targets
         elif key == "stop_condition":

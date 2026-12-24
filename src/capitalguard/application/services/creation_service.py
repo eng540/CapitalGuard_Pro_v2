@@ -90,12 +90,10 @@ def _to_decimal(value: Any, default: Decimal = Decimal('0')) -> Decimal:
         return default
     try:
         # Provider/formatted forms of the same value ("47,000", Arabic-Indic
-        # digits) are that value, not zero: silently defaulting them made a
-        # good price fail as "not a positive finite Decimal".
-        text = str(value).strip().translate(
-            str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
-        ).replace(",", "").replace("_", "").replace(" ", "")
-        d = Decimal(text)
+        # digits) are that value, not zero; ambiguous punctuation ("0,47")
+        # defaults to zero here so validation refuses it, never reads 47.
+        from capitalguard.domain.value_objects import parse_grouped_decimal
+        d = parse_grouped_decimal(value)
         return d if d.is_finite() else default
     except (InvalidOperation, TypeError, ValueError):
         return default
@@ -839,7 +837,15 @@ class CreationService:
 
         db_session.flush()
         db_session.refresh(rec)
-        return self.repo._to_entity(rec), {
+        entity = self.repo._to_entity(rec)
+        if entity is None:
+            # Hydration of the just-written row failed: this is a failed
+            # confirmation, not a queued success. Raising lets the caller's
+            # savepoint roll the shadow row, event and outbox back together
+            # instead of committing orphans that can never activate.
+            raise RecommendationValidationError(
+                "تعذّر حفظ التوصية كما رُوجعت؛ لم تُحفظ توصية. أعد فتح المعاينة.")
+        return entity, {
             "queued": True,
             "success": [],
             "failed": [],

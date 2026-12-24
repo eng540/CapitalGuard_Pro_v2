@@ -27,8 +27,9 @@ def _tolerant_decimal(value) -> Decimal:
     """Same value, provider formatting ("47,000", Arabic digits, "50%")."""
     if isinstance(value, Decimal):
         return value
-    text = str(value).strip().translate(_AR_DIGITS).replace(",", "").replace("_", "").replace(" ", "")
-    return Decimal(text.removesuffix("%").removesuffix("٪"))
+    from capitalguard.domain.value_objects import parse_grouped_decimal
+    text = str(value).strip().removesuffix("%").removesuffix("٪").strip()
+    return parse_grouped_decimal(text)
 
 
 def _is_spot(preview: Dict[str, Any]) -> bool:

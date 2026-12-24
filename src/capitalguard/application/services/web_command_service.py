@@ -1399,50 +1399,59 @@ class WebCommandService:
         )
         OperationalAdmissionService.validate_admission_payload(admission.payload)
 
-        rec, report = await creation_service.create_and_publish_recommendation_async(
-            user_id=str(actor_telegram_id),
-            db_session=session,
-            _review_proof=proof,
-            **({"_web_venue_market_quote": venue_market_quote, "_web_market_confirmation_quote": market_confirmation_quote}
-               if venue_market_quote is not None else {}),
-            **({"_telegram_plan_review": telegram_plan_review} if creation_surface == 'telegram' and telegram_plan_review is not None else {}),
-            **recommendation,
-        )
-        if rec is None:
-            raise WebCommandError("Recommendation was not created")
-        if source_draft is not None:
-            from capitalguard.application.services.tradingview_intake import mark_draft_consumed
-            mark_draft_consumed(source_draft, rec.id)
-        # P1: the row is saved as a shadow; activate it (flip, trigger index, symbol feed) once this unit of work commits.
+        # One savepoint for the whole confirmation write: if creation,
+        # hydration, draft consumption or the audit record fails after rows
+        # were flushed, the shadow recommendation, its event and its outbox
+        # deliveries roll back together. A caller that converts the error
+        # and returns normally (the Telegram review handler) can therefore
+        # never commit orphan rows that no activation was scheduled for.
+        with session.begin_nested():
+            rec, report = await creation_service.create_and_publish_recommendation_async(
+                user_id=str(actor_telegram_id),
+                db_session=session,
+                _review_proof=proof,
+                **({"_web_venue_market_quote": venue_market_quote, "_web_market_confirmation_quote": market_confirmation_quote}
+                   if venue_market_quote is not None else {}),
+                **({"_telegram_plan_review": telegram_plan_review} if creation_surface == 'telegram' and telegram_plan_review is not None else {}),
+                **recommendation,
+            )
+            if rec is None:
+                raise WebCommandError("Recommendation was not created")
+            if source_draft is not None:
+                from capitalguard.application.services.tradingview_intake import mark_draft_consumed
+                mark_draft_consumed(source_draft, rec.id)
+            response = {
+                "ok": True,
+                "entity_type": "RECOMMENDATION",
+                "public_ref": rec.public_ref,
+                **({"market_confirmation": market_confirmation} if market_confirmation is not None else {}),
+                "publication": {
+                    "state": "QUEUED" if normalized_channels else "SAVED",
+                    "queued_delivery_count": len(normalized_channels),
+                },
+                "decision": {
+                    "status": decision.status,
+                    "target": decision.target.value,
+                    "decision_fingerprint": decision.decision_fingerprint,
+                    "trace_id": decision.trace.trace_id,
+                    "admission_status": admission.status.value,
+                },
+                "replayed": False,
+            }
+            self._record(
+                session,
+                idempotency_key=idempotency_key,
+                command_type=self.CREATE_ANALYST_RECOMMENDATION,
+                actor_user_id=actor.id,
+                target_type="RECOMMENDATION",
+                target_id=rec.id,
+                request_hash=request_hash,
+                response=response,
+            )
+        # P1: the row is saved as a shadow; activate it (flip, trigger index,
+        # symbol feed) once this unit of work commits. Scheduled only after
+        # the savepoint released, so a rolled-back confirmation arms nothing.
         creation_service.schedule_activation_after_commit(
             session, rec.id, actor.id, set(recommendation.get("target_channel_ids") or ()) or None
-        )
-        response = {
-            "ok": True,
-            "entity_type": "RECOMMENDATION",
-            "public_ref": rec.public_ref,
-            **({"market_confirmation": market_confirmation} if market_confirmation is not None else {}),
-            "publication": {
-                "state": "QUEUED" if normalized_channels else "SAVED",
-                "queued_delivery_count": len(normalized_channels),
-            },
-            "decision": {
-                "status": decision.status,
-                "target": decision.target.value,
-                "decision_fingerprint": decision.decision_fingerprint,
-                "trace_id": decision.trace.trace_id,
-                "admission_status": admission.status.value,
-            },
-            "replayed": False,
-        }
-        self._record(
-            session,
-            idempotency_key=idempotency_key,
-            command_type=self.CREATE_ANALYST_RECOMMENDATION,
-            actor_user_id=actor.id,
-            target_type="RECOMMENDATION",
-            target_id=rec.id,
-            request_hash=request_hash,
-            response=response,
         )
         return response

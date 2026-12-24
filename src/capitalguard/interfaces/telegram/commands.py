@@ -633,25 +633,60 @@ async def _deliver_upgrade_notice(bot, request_id) -> bool:
 
 async def deliver_pending_upgrade_notices(bot, *, limit=20) -> int:
     """Redelivery sweep: every pending request whose owner notice never
-    landed (and whose retry time is due) is sent again. Safe to call on
-    owner entry points; a delivered notice is never resent."""
+    landed (and whose retry time is due) is sent again. Runs unattended on
+    the job queue (register_commands) and opportunistically on owner entry
+    points; a delivered notice is never resent."""
     from datetime import datetime, timezone
     from capitalguard.infrastructure.db.models import AnalystUpgradeRequest
     from capitalguard.infrastructure.db.uow import session_scope
     now = datetime.now(timezone.utc)
     with session_scope() as session:
+        # Due-ness is filtered in SQL *before* the limit: a page of not-yet-due
+        # rows must never starve a due notice sitting behind them.
+        from sqlalchemy import or_
         ids = [row.id for row in session.query(AnalystUpgradeRequest)
                .filter(AnalystUpgradeRequest.status == "pending",
-                       AnalystUpgradeRequest.owner_notified_at.is_(None))
-               .order_by(AnalystUpgradeRequest.id.asc()).limit(limit).all()
-               if row.owner_notice_next_at is None
-               or (row.owner_notice_next_at.replace(tzinfo=timezone.utc)
-                   if row.owner_notice_next_at.tzinfo is None else row.owner_notice_next_at) <= now]
+                       AnalystUpgradeRequest.owner_notified_at.is_(None),
+                       or_(AnalystUpgradeRequest.owner_notice_next_at.is_(None),
+                           AnalystUpgradeRequest.owner_notice_next_at <= now))
+               .order_by(AnalystUpgradeRequest.id.asc()).limit(limit).all()]
     delivered = 0
     for request_id in ids:
         if await _deliver_upgrade_notice(bot, request_id):
             delivered += 1
     return delivered
+
+
+UPGRADE_NOTICE_SWEEP_INTERVAL_SECONDS = 60
+
+
+async def _upgrade_notice_sweep_job(context):
+    """Unattended due-retry: the automatic redelivery the requester is
+    promised runs on the job queue whether or not the owner ever opens a
+    panel; owner entry points only sweep opportunistically sooner."""
+    try:
+        await deliver_pending_upgrade_notices(context.bot)
+    except Exception as exc:
+        log.warning("upgrade notice sweep failed: error_type=%s", type(exc).__name__)
+
+
+def register_upgrade_notice_sweeper(app) -> bool:
+    """Schedule the sweep once. False (and a loud log) when the application
+    has no job queue, so the automatic-retry promise is never silently
+    unsupported."""
+    jq = getattr(app, "job_queue", None)
+    if jq is None:
+        log.warning("No job queue: upgrade notice sweeper not scheduled.")
+        return False
+    get_jobs = getattr(jq, "get_jobs_by_name", None)
+    if callable(get_jobs) and get_jobs("upgrade-notice-sweeper"):
+        return True
+    jq.run_repeating(_upgrade_notice_sweep_job,
+                     interval=UPGRADE_NOTICE_SWEEP_INTERVAL_SECONDS, first=30,
+                     name="upgrade-notice-sweeper",
+                     job_kwargs={"max_instances": 1, "coalesce": True,
+                                 "misfire_grace_time": 60})
+    return True
 
 
 async def upgrade_requests_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -754,7 +789,7 @@ async def upgrade_request_callback(update: Update, context: ContextTypes.DEFAULT
     else:
         await query.edit_message_text(
             "📨 حُفظ طلب الترقية، وتعذّر إشعار المالك لحظياً. الإشعار محفوظ وسيُعاد "
-            "إرساله تلقائياً، ويظهر طلبك في قائمة المالك المعلقة؛ يبقى قائماً حتى القرار، "
+            "إرساله تلقائياً في موعده دون انتظار تفاعل، ويظهر طلبك في قائمة المالك المعلقة؛ يبقى قائماً حتى القرار، "
             "وإعادة الضغط هنا تعيد محاولة الإشعار دون طلب ثانٍ.",
             parse_mode="HTML")
 
@@ -795,30 +830,38 @@ async def upgrade_decision_callback(update: Update, context: ContextTypes.DEFAUL
             reply_markup=kb)
         return
     await query.answer()
+    # The decision is proven by the committed row below; delivery of its
+    # notice is a separate fact, verified only by a send that succeeds.
+    # The receipt never claims "notified" on a failed send.
     with session_scope() as session:
         row = session.get(AnalystUpgradeRequest, request_id)
         if row is None or row.status != "pending":
             await query.edit_message_text("هذا الطلب حُسم من قبل أو لم يعد قائماً؛ لم يتغيّر شيء.")
             return
         target = row.telegram_user_id
-        row.decided_by_telegram_id = admin_id
-        row.decided_at = datetime.now(timezone.utc)
+        account = None
         if verdict == "ok":
             account = UserRepository(session).find_by_telegram_id(target)
             if account is None:
                 await query.edit_message_text("⚠️ حساب صاحب الطلب غير موجود؛ بقي الطلب قائماً.")
                 return
+        row.decided_by_telegram_id = admin_id
+        row.decided_at = datetime.now(timezone.utc)
+        if verdict == "ok":
             account.user_type = UserType.ANALYST.value
             row.status = "approved"
-            result = "✅ تمت الموافقة والترقية، وأُشعر صاحب الطلب."
+            decision = "✅ تمت الموافقة والترقية وحُفظ القرار."
         else:
             row.status = "rejected"
             row.decision_reason = UPGRADE_REJECT_REASONS.get(reason_key, UPGRADE_REJECT_REASONS["info"])
-            result = f"❌ رُفض الطلب بسبب مسجل: {row.decision_reason}"
+            decision = f"❌ رُفض الطلب وحُفظ القرار بسبب مسجل: {row.decision_reason}"
         reason = row.decision_reason
+    delivered = False
     if verdict == "ok":
         async def notify_approved(_menu, markup):
+            nonlocal delivered
             await context.bot.send_message(chat_id=target, text=UPGRADE_APPROVED_AR, reply_markup=markup)
+            delivered = True
         try:
             await role_menu.refresh_display(context.bot, target, dispatch=notify_approved)
         except Exception as exc:
@@ -831,9 +874,12 @@ async def upgrade_decision_callback(update: Update, context: ContextTypes.DEFAUL
                                 "عالج السبب ثم أعد الطلب من /upgrade متى شئت؛ حسابك المتداول يعمل كما هو.",
                                 contact="مالك النظام"),
                 parse_mode="HTML")
+            delivered = True
         except Exception as exc:
             log.warning("upgrade rejection notice not delivered: error_type=%s", type(exc).__name__)
-    await query.edit_message_text(f"{query.message.text}\n\n{result}")
+    delivery = ("وأُشعر صاحب الطلب." if delivered else
+                "تعذّر إشعار صاحب الطلب الآن؛ القرار محفوظ ولم يُثبت وصول الإشعار.")
+    await query.edit_message_text(f"{query.message.text}\n\n{decision} {delivery}")
 
 
 @uow_transaction
@@ -1371,6 +1417,7 @@ async def _admin_panel_entry(update, context):
 
 
 def register_commands(app: Application):
+    register_upgrade_notice_sweeper(app)
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("help", help_cmd))
     if settings.TELEGRAM_PRIVACY_NOTICE_ENABLED:

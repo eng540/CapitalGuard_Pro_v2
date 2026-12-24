@@ -37,7 +37,8 @@ def _decimal_identity(value) -> str:
     if value is None:
         return "unstated"
     try:
-        number = Decimal(str(value).strip().translate(_AR_DIGITS).replace(",", "").replace("_", "").replace(" ", ""))
+        from capitalguard.domain.value_objects import parse_grouped_decimal
+        number = parse_grouped_decimal(value)
     except InvalidOperation as exc:
         raise PreviewBindingError("invalid numeric content") from exc
     if not number.is_finite():

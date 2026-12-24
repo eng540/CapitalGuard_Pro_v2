@@ -585,7 +585,9 @@ def structured_review_card_lines(structure: dict, *, include_terms=True) -> list
     if include_terms and structure.get("target_share_each") is not None:
         lines.append(f"الحصة المكتوبة لكل هدف: {structure['target_share_each']}%")
     if include_terms and structure.get("source_leverage"):
-        lines.append(f"الرافعة \u2066Leverage\u2069 المكتوبة في النص (للمراجعة): {structure['source_leverage']}x")
+        from .leverage_text import format_leverage_label
+        lines.append(f"الرافعة \u2066Leverage\u2069 المكتوبة في النص (للمراجعة): "
+                     f"{format_leverage_label(structure['source_leverage'])}")
     frames = structure.get("stop_close_frames") or []
     if include_terms and frames:
         condition = "شرط الوقف المكتوب: إغلاق شمعة " + " / ".join(str(tf).upper() for tf in frames)

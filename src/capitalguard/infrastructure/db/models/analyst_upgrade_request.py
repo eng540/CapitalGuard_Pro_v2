@@ -5,8 +5,9 @@ carries the owner's recorded reason back to the requester.  One pending
 request per user is a database constraint, not a check-then-insert race.
 The owner notice is durable too: ``owner_notified_at`` stays null until a
 send to the owner actually succeeds, with attempts/next-retry recorded, so
-a failed first send is redelivered (owner list, resubmission retry, sweep)
-instead of stranding the request where nobody can decide it.
+a failed first send is redelivered by the unattended job-queue sweep when
+due (owner list and resubmission retry only sweep sooner) instead of
+stranding the request where nobody can decide it.
 """
 from sqlalchemy import (BigInteger, CheckConstraint, Column, DateTime, Index,
                         Integer, String, Text, func, text)

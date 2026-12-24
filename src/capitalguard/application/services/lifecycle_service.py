@@ -2298,7 +2298,8 @@ class LifecycleService:
             if trailing_fence is not None:
                 trailing_fence.check_locked(s, rec_orm)
 
-            close_percent = _to_decimal(rec_orm.targets[target_index - 1].get('close_percent', 0))
+            _raw_share = rec_orm.targets[target_index - 1].get('close_percent')
+            close_percent = _to_decimal(_raw_share)
             analyst_uid = str(rec_orm.analyst.telegram_user_id) if rec_orm.analyst else None
             actual = self._recommendation_partial_amount(rec_orm, close_percent) if analyst_uid and close_percent > 0 else Decimal(0)
             declared = current.level[1]
@@ -2313,7 +2314,11 @@ class LifecycleService:
                 rec_orm.id,
                 event_line('✅', rec_orm.asset, rec_orm.side,
                            f'تحقّق الهدف {target_index} عند {face_price(price)}'
-                           + (' · لا إغلاق' if close_percent <= 0 else '')
+                           + (' · الحصة غير مذكورة؛ تُغلق البقية عند الهدف الأخير'
+                              if _raw_share is None and current.final
+                              and rec_orm.exit_strategy == ExitStrategyEnum.CLOSE_AT_FINAL_TP
+                              else ' · الحصة غير مذكورة، لا إغلاق جزئي' if _raw_share is None
+                              else ' · لا إغلاق' if close_percent <= 0 else '')
                            + (' · سُجّل بمراجعة تاريخية'
                               if getattr(venue_crossing, 'source', None) == 'ORDERED_REPLAY_AGGTRADE' else '')),
                 db_session=s, defer_commit=True,
