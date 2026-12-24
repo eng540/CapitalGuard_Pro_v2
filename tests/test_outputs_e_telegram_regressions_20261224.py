@@ -108,16 +108,18 @@ async def test_realistic_worst_case_fields_whole_within_140_card(list_type):
     kb = await build_open_recs_keyboard([item], 1, Prices(), list_type)
     card = _card(kb)  # asserts the whole card is within 140
     assert "📡" in card and "1000000MOGUSDT" in card and "SHORT" in card
-    assert "0.00001234" in card and "تالٍ 0.00000987" in card
+    assert "وقف" in card and "0.00001234" in card
+    assert "تالٍ" in card and "0.00000987" in card
     assert "0.00001111" in card and "AN-000001/R-000013" in card
     assert "قناة" in card and "…" in card
     assert "CH-000123" not in card and "-1001234567890" not in card
     if list_type == "history":
-        # Tightest tier: status text and the legacy-last-exit basis
-        # both survive (basis wording compressed), exit whole.
-        assert "مغلقة" in card and "آخر خروج -12.34%" in card
-        assert "دخول 0.00001111" in card and "خروج 0.00000999" in card
-        assert "0.00000999" in card
+        # Tightest tier: closed status text, entry/exit named in
+        # words, legacy basis tagged, every number whole.
+        assert "🏁" in card and "مغلقة" in card
+        assert "وقف:0.00001234" in card and "تالٍ:0.00000987" in card
+        assert "دخول:0.00001111" in card and "خروج:0.00000999" in card
+        assert "قديم:-12.34%" in card
     elif list_type == "activated":
         assert "مفعّلة" in card and "العائد: +9.99%" in card
     else:
@@ -125,24 +127,72 @@ async def test_realistic_worst_case_fields_whole_within_140_card(list_type):
 
 
 @pytest.mark.asyncio
-async def test_mog_history_unnamed_channel_status_and_labels_within_140():
+@pytest.mark.parametrize("channel_title,channel_expected,ellipsis", [
+    ("قناتي", "قناتي", False),                      # short: whole, no stub
+    ("قناة التداول اليومي للعملات الرقمية والتحليل الفني " * 6,
+     "قناة التداول ال…", True),                     # long: prefix only
+    ("   ", "قناة غير مسماة", False),               # unnamed: Arabic label
+])
+async def test_mog_history_channel_variants_status_labels_within_140(
+        channel_title, channel_expected, ellipsis):
+    # The 148-character unnamed MOG row and its short/long siblings:
+    # one card within 140, closed status visible, entry/exit named,
+    # numbers and identity reference whole, no internal code leak.
     item = _item(
         asset="1000000MOGUSDT", side="SHORT",
         source_type="TRACKED_RECOMMENDATION",
         entry="0.00001111", exit_price="0.00000999",
         final_pnl_percentage=-12.34, pnl_basis="LEGACY_LAST_EXIT",
         stop_loss="0.00001234", unified_status="CLOSED",
-        channel_title="   ", channel_name=None,
+        channel_title=channel_title, channel_name=None,
         display_ref="AN-000001/R-000013", public_ref=None,
         targets=[{"price": "0.00000987", "close_percent": "50"}],
     )
     card = _card(await build_open_recs_keyboard([item], 1, _Prices(), "history"))
-    assert "مغلقة" in card and "قناة غير مسماة" in card
-    assert "آخر خروج -12.34%" in card
-    assert "دخول 0.00001111" in card and "خروج 0.00000999" in card
-    assert "0.00001234" in card and "0.00000987" in card
-    assert "AN-000001/R-000013" in card
+    assert "🏁" in card and "مغلقة" in card and channel_expected in card
+    assert ("…" in card) is ellipsis
+    assert "وقف:0.00001234" in card and "تالٍ:0.00000987" in card
+    assert "دخول:0.00001111" in card and "خروج:0.00000999" in card
+    assert "قديم:-12.34%" in card and "AN-000001/R-000013" in card
     assert "CH-000123" not in card and "-1001234567890" not in card
+
+
+@pytest.mark.asyncio
+async def test_mog_history_pre_entry_cancel_icon_in_tightest_tier():
+    # Pre-entry termination in the tightest tier keeps its 🚫 icon
+    # (never 🏁), with the closed status text and named entry/exit.
+    from types import SimpleNamespace as _NS
+    item = _item(
+        asset="1000000MOGUSDT", side="SHORT",
+        source_type="TRACKED_RECOMMENDATION",
+        entry="0.00001111", exit_price=None,
+        final_pnl_percentage=None, pnl_basis=None,
+        stop_loss="0.00001234", unified_status="CLOSED",
+        status=_NS(value="CLOSED"),
+        events=[_NS(event_type="INVALIDATED")],
+        channel_title="قناة التداول اليومي للعملات الرقمية والتحليل الفني " * 6,
+        channel_name=None,
+        display_ref="AN-000001/R-000013", public_ref=None,
+        targets=[{"price": "0.00000987", "close_percent": "50"}],
+    )
+    card = _card(await build_open_recs_keyboard([item], 1, _Prices(), "history"))
+    assert "🚫" in card and "🏁" not in card
+    assert "مغلقة" in card
+    assert "دخول 0.00001111" in card and "خروج غير متاح" in card
+    assert "AN-000001/R-000013" in card
+
+
+@pytest.mark.asyncio
+async def test_history_card_numbers_whole_not_rounded_to_six_figures():
+    item = _item(
+        entry="67156.9617", exit_price="68123.4567",
+        stop_loss="66111.2222", unified_status="CLOSED",
+        targets=[{"price": "69123.4567", "close_percent": "50"}],
+    )
+    card = _card(await build_open_recs_keyboard([item], 1, _Prices(), "history"))
+    assert "مغلقة" in card
+    for whole in ("67156.9617", "68123.4567", "66111.2222", "69123.4567"):
+        assert whole in card
 
 
 @pytest.mark.asyncio

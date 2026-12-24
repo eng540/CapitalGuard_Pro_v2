@@ -50,11 +50,11 @@ def _format_price(price: Any) -> str:
     price_dec = _to_decimal(price)
     if not price_dec.is_finite() or price_dec == Decimal(0):
         return "غير متاح"
-    if abs(price_dec) < Decimal("0.0001"):
-        # %g would render an 8-decimal price in scientific notation
-        # (1.234e-05); the card shows the whole plain number instead.
-        return format(price_dec.normalize(), "f")
-    return f"{price_dec:g}"
+    # Plain decimal with every stored digit: %g rounds to six
+    # significant figures (67156.9617 -> 67156.9) and renders small
+    # 8-decimal prices in scientific notation (1.234e-05).  The card
+    # shows the whole number instead; trailing zeros carry no value.
+    return format(price_dec.normalize(), "f")
 
 def _truncate_text(text: str, max_length: int = MAX_BUTTON_TEXT_LENGTH) -> str:
     """Truncates text with ellipsis if too long."""
@@ -182,7 +182,24 @@ class StatusDeterminer:
             else:
                 status = _get_attr(item, 'status')
                 status_value = status.value if hasattr(status, 'value') else str(status).upper()
-            
+            if status_value not in (
+                    UserTradeStatus.WATCHLIST.value,
+                    UserTradeStatus.PENDING_ACTIVATION.value,
+                    UserTradeStatus.ACTIVATED.value,
+                    UserTradeStatus.CANCELLED.value,
+                    RecommendationStatus.PENDING.value,
+                    RecommendationStatus.ACTIVE.value,
+                    RecommendationStatus.CLOSED.value):
+                # Projections that carry only the unified status still
+                # show their real state icon, never a warning triangle
+                # on a card whose status text says «مغلقة».
+                status_value = {
+                    "ACTIVE": RecommendationStatus.ACTIVE.value,
+                    "WATCHLIST": RecommendationStatus.PENDING.value,
+                    "CLOSED": RecommendationStatus.CLOSED.value,
+                }.get(str(getattr(item, 'unified_status', '') or '').upper(),
+                      status_value)
+
             if status_value == UserTradeStatus.WATCHLIST.value: 
                 return StatusIcons.WATCHLIST
             if status_value == UserTradeStatus.PENDING_ACTIVATION.value: 
@@ -248,9 +265,11 @@ class NavigationBuilder:
 # card is rendered in label tiers -- full labels first, then compact,
 # then terse -- and the first tier that fits wins; the channel label
 # is the only field ever shortened (with an ellipsis), and only as
-# much as the winning tier needs.  Every tier keeps the source,
-# asset, side, status, stop, next target, PnL/result, entry/exit (or
-# current price), channel and reference.
+# much as the winning tier needs.  Every tier keeps the asset, side,
+# status text, stop, next target, PnL/result with its basis tag,
+# entry/exit in words (or current price), channel and reference;
+# only the last beyond-realistic tier abbreviates stop/next and
+# drops the source icon.
 CARD_BUTTON_LIMIT = 140
 _CHANNEL_SLOT = "\x00channel\x00"
 
@@ -368,8 +387,25 @@ async def build_open_recs_keyboard(
                 channel_text = _cleaned
                 break
             channel_line = f"القناة: {channel_text}" if channel_text else "قناة غير مسماة"
-            _status_ar = {"ACTIVE": "مفعّلة", "WATCHLIST": "بانتظار الدخول", "CLOSED": "مغلقة"}.get(
-                str(getattr(item, 'unified_status', '') or ''), "حالة غير مصنفة")
+            # Visible status text on every tier: the unified status
+            # first, then the row status, then the list itself (a
+            # history row is closed) -- never «حالة غير مصنفة» on a
+            # card whose state the list already proves.
+            _raw_status = str(
+                getattr(item, 'unified_status', '')
+                or _get_attr(item, 'orm_status_value')
+                or _get_attr(item, 'status')
+                or '').upper()
+            _effective_status = {
+                "ACTIVE": "ACTIVE", "ACTIVATED": "ACTIVE",
+                "WATCHLIST": "WATCHLIST", "PENDING": "WATCHLIST",
+                "PENDING_ACTIVATION": "WATCHLIST",
+                "CLOSED": "CLOSED", "CANCELLED": "CLOSED",
+            }.get(_raw_status) or {
+                "activated": "ACTIVE", "history": "CLOSED",
+            }.get(list_type, "WATCHLIST")
+            _status_ar = {"ACTIVE": "مفعّلة", "WATCHLIST": "بانتظار الدخول",
+                          "CLOSED": "مغلقة"}[_effective_status]
             _stop = _get_attr(item, 'stop_loss') or _get_attr(item, 'stop')
             # Entity targets are a value object carrying .values; some
             # projections carry a plain list. Iterating the container
@@ -393,25 +429,33 @@ async def build_open_recs_keyboard(
 
             if list_type == "activated":
                 pnl_str = "العائد: غير متاح"
+                _pnl_value = "غير متاح"
                 if live_price is not None:
                     pnl = price_return_pct(entry, live_price, side, strict=True)
                     if pnl is not None:
-                        pnl_str = f"العائد: {pnl:+.2f}%"
+                        _pnl_value = f"{pnl:+.2f}%"
+                        pnl_str = f"العائد: {_pnl_value}"
 
                 _result_line = f"{pnl_str} · الدخول: {_format_price(entry)}"
             elif list_type == "history":
                 pnl = getattr(item, "final_pnl_percentage", None)
                 exit_price = _get_attr(item, "exit_price")
-                pnl_str = f"العائد: {float(pnl):+.2f}%" if pnl is not None else "العائد: غير متاح"
+                _pnl_value = f"{float(pnl):+.2f}%" if pnl is not None else "غير متاح"
+                pnl_str = f"العائد: {_pnl_value}"
                 _basis = getattr(item, "pnl_basis", None)
+                # Compact basis tag for the tightest tier: a legacy or
+                # partial return never reads as a plain return there.
+                _basis_tag = "عائد"
                 if pnl is not None and _basis == "LEGACY_LAST_EXIT":
                     pnl_str = pnl_str.replace("العائد:", "العائد (سجل قديم بآخر خروج):", 1)
+                    _basis_tag = "قديم"
                 elif pnl is not None and _basis == "EXITS_INCOMPLETE":
                     pnl_str = pnl_str.replace("العائد:", "العائد (بيانات جزئية):", 1)
+                    _basis_tag = "جزئي"
                 _result_line = (f"{pnl_str} · الدخول: {_format_price(entry)}"
                                 f" | الخروج: {_format_price(exit_price)}")
             else: # Watchlist or source-separated lists.
-                status_icon = StatusIcons.ACTIVE if getattr(item, 'unified_status', '') == 'ACTIVE' else StatusIcons.WATCHLIST
+                status_icon = StatusIcons.ACTIVE if _effective_status == 'ACTIVE' else StatusIcons.WATCHLIST
                 price_str = f"السعر الحالي: {_format_price(live_price)}" if live_price else "السعر: غير متاح"
                 _result_line = f"{price_str} · الدخول: {_format_price(entry)}"
 
@@ -423,21 +467,25 @@ async def build_open_recs_keyboard(
             _entry_s = _format_price(entry)
             if list_type == "history":
                 _result_terse = f"{pnl_str} دخول {_entry_s} خروج {_format_price(exit_price)}"
-                # Tightest tier only: the PnL basis wording compresses
-                # (legacy-last-exit / partial) so the status text and
-                # a recognisable channel prefix both survive.
-                _pnl_min = (pnl_str
-                            .replace("العائد (سجل قديم بآخر خروج):", "آخر خروج")
-                            .replace("العائد (بيانات جزئية):", "جزئي"))
-                _result_min = f"{_pnl_min} دخول {_entry_s} خروج {_format_price(exit_price)}"
+                # Tightest tiers only: entry and exit stay named in
+                # words (never a bare arrow) and the PnL basis stays
+                # tagged (قديم/جزئي/عائد), so the status text, every
+                # number whole, the channel and the reference all fit
+                # the one 140-character card -- the MOG history row
+                # (short, long and unnamed channel) included.
+                _result_min = (f"دخول:{_entry_s} خروج:{_format_price(exit_price)}"
+                               f" {_basis_tag}:{_pnl_value}")
             elif list_type == "activated":
-                _result_terse = _result_min = f"{pnl_str} دخول {_entry_s}"
+                _result_terse = f"{pnl_str} دخول {_entry_s}"
+                _result_min = f"عائد:{_pnl_value} دخول:{_entry_s}"
             else:
                 _price_s = _format_price(live_price) if live_price else 'غير متاح'
-                _result_terse = _result_min = f"سعر {_price_s} دخول {_entry_s}"
+                _result_terse = f"سعر {_price_s} دخول {_entry_s}"
+                _result_min = f"سعر:{_price_s} دخول:{_entry_s}"
             _side_en = str(side).upper() if str(side).upper() in ('LONG', 'SHORT') else 'الاتجاه غير متاح'
             _chan_named = f"القناة: {_CHANNEL_SLOT}" if channel_text else "قناة غير مسماة"
             _chan_bare = _CHANNEL_SLOT if channel_text else "قناة غير مسماة"
+            _chan_min = _CHANNEL_SLOT if channel_text else "غير مسماة"
             card_text = _card_within_budget([
                 [f"{status_icon} {source_label} \u2022 {asset} ({side_label})",
                  _detail_line, _result_line,
@@ -449,9 +497,15 @@ async def build_open_recs_keyboard(
                 [f"{status_icon}{source_icon} {asset} {_side_en} {_status_ar}",
                  f"وقف {_stop_s} تالٍ {_next_s}", _result_terse,
                  f"{_chan_bare} {identity_text}"],
-                [f"{source_icon} {asset} {_side_en} {_status_ar}",
-                 f"\U0001f6d1{_stop_s} تالٍ {_next_s}", _result_min,
+                [f"{status_icon}{source_icon}{asset} {_side_en} {_status_ar}",
+                 f"وقف:{_stop_s} تالٍ:{_next_s}", _result_min,
                  f"{_chan_bare} {identity_text}"],
+                # Beyond-realistic lengths (a longer symbol/reference):
+                # abbreviations only -- status text, entry/exit words,
+                # whole numbers, unnamed label and reference survive.
+                [f"{status_icon}{asset} {_side_en} {_status_ar}",
+                 f"SL:{_stop_s} TP:{_next_s}", _result_min,
+                 f"{_chan_min} {identity_text}"],
             ], channel_text)
 
             # Add separator
