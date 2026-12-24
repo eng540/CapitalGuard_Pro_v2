@@ -503,6 +503,7 @@ async def test_plan_stuck_settlement_carries_revision_and_basis(
         RecommendationEvent(recommendation_id=rec.id, event_type="PARTIAL",
                             event_data={"price": float(TP1),
                                         "mode": "NATIVE_PLAN",
+                                        "revision": "rev-plan-stuck",
                                         "plan_effect": effect,
                                         "result_basis": "WEIGHTED_EXITS",
                                         "weighted_price_return_pct": "1.7531",
