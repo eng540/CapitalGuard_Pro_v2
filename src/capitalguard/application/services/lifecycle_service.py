@@ -2663,9 +2663,13 @@ class LifecycleService:
                             # Any share the proof itself restates must
                             # agree with the effect share, and a stated
                             # remaining size must be the stored 0.00
-                            # this stuck row already carries.
+                            # this stuck row already carries. The
+                            # lifecycle share is checked below against
+                            # the partial writer's own stored-scale
+                            # amount, which may sit a dust step below
+                            # the written share (33.33 recorded for a
+                            # written 33.333% final target).
                             for _key in ('original_close_percent',
-                                         'lifecycle_close_percent',
                                          'remaining_close_percent'):
                                 if (data.get(_key) is not None
                                         and _to_decimal(data.get(_key)) != written[1]):
@@ -2703,12 +2707,17 @@ class LifecycleService:
                             last_exit_event_id = None
                             for _ev in sorted(rec_orm.events,
                                               key=lambda e: e.id or 0):
+                                if _ev.event_type != 'PARTIAL':
+                                    continue
                                 _data = _ev.event_data
-                                if (_ev.event_type != 'PARTIAL'
-                                        or not isinstance(_data, dict)
+                                # A partial outside this revision's
+                                # evidenced exits is a conflicting
+                                # allocation, never silently ignored
+                                # while the rest recomputes to 100%.
+                                if (not isinstance(_data, dict)
                                         or _data.get('mode') != 'NATIVE_PLAN'
                                         or _data.get('revision') != revision):
-                                    continue
+                                    return None
                                 _effect = _data.get('plan_effect')
                                 if (not isinstance(_effect, dict)
                                         or _effect.get('kind') != 'TARGET'
@@ -2728,6 +2737,19 @@ class LifecycleService:
                             if (not exits or target_index not in seen_targets
                                     or last_exit_event_id != event.id):
                                 return None
+                            if data.get('lifecycle_close_percent') is not None:
+                                # The partial writer records
+                                # min(written share, stored open
+                                # before it): exactly that amount,
+                                # dust step included, or conflict.
+                                _stored_before = stored_open_after_shares(
+                                    Decimal(100),
+                                    [row['pct'] for row in exits[:-1]])
+                                if (_stored_before is None
+                                        or _to_decimal(data.get(
+                                            'lifecycle_close_percent'))
+                                        != min(written[1], _stored_before)):
+                                    return None
                             result = position_result(
                                 entry_basis, rec_orm.side, exits)
                             if (result['basis'] != 'WEIGHTED_EXITS'

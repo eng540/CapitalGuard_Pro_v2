@@ -263,6 +263,12 @@ def _plan_rec(session, tg_id, ref, proofs, *, targets=None, final_index=1):
     ]),
     # Funded share outside the contract.
     ("funded-invalid", [_plan_proof(funded_share="0")]),
+    # A foreign-revision partial beside a matching proof is a
+    # conflicting allocation, not ignored while the rest totals 100%.
+    ("foreign-partial", [
+        _plan_proof(revision="rev-plan-old"),
+        _plan_proof(),
+    ]),
 ])
 async def test_plan_inconsistent_share_or_result_is_unproven(
         db_session, monkeypatch, label, proofs):
@@ -329,3 +335,40 @@ async def test_plan_multi_target_weighted_recomputes_from_all_exits(
     assert len(closes) == 1
     assert closes[0].event_data["original_close_percent"] == "50"
     assert closes[0].event_data["weighted_price_return_pct"] == "1.9211"
+
+
+@pytest.mark.asyncio
+async def test_plan_dust_lifecycle_share_from_partial_writer_closes(
+        db_session, monkeypatch):
+    """Written 66.667 + 33.333: the partial writer stored 33.33 open
+    before the final target, so it recorded lifecycle 33.33 for the
+    written 33.333% share. That exact writer amount is consistent
+    proof, not a conflict; weighted recomputes to 1.7193."""
+    targets = [{"price": "1925", "close_percent": "66.667"},
+               {"price": TP1, "close_percent": "33.333"}]
+    first = _plan_proof(
+        price="1925",
+        plan_effect={**_plan_proof()["plan_effect"], "id": "target-1",
+                     "position": 2, "price": "1925", "target": 1,
+                     "close_share": "66.667"},
+        weighted_price_return_pct="0.8772")
+    final = _plan_proof(
+        plan_effect={**_plan_proof()["plan_effect"], "id": "target-2",
+                     "position": 3, "target": 2, "close_share": "33.333"},
+        lifecycle_close_percent=33.33,
+        weighted_price_return_pct="1.7193")
+    rec = _plan_rec(db_session, 839003, "REC-EB2/PLAN-DUST",
+                    [first, final], targets=targets, final_index=2)
+    life = _life()
+    monkeypatch.setattr(ls_mod, "session_scope", _scope_for(db_session))
+
+    await life.process_tp_hit_event(rec.id, 2, Decimal(TP1))
+
+    db_session.expire_all()
+    fresh = db_session.get(Recommendation, rec.id)
+    assert fresh.status == RecommendationStatusEnum.CLOSED
+    closes = _events(db_session, rec.id, "FINAL_CLOSE")
+    assert len(closes) == 1
+    assert closes[0].event_data["original_close_percent"] == "33.333"
+    assert closes[0].event_data["weighted_price_return_pct"] == "1.7193"
+    assert _events(db_session, rec.id, "LEGACY_SETTLEMENT_UNPROVEN") == []
