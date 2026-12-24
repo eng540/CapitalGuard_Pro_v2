@@ -198,6 +198,12 @@ export async function runWebDbMerge(env: NodeJS.ProcessEnv = process.env): Promi
     // deletion of rows removed from the source, content-hash verified, and
     // the completion marker written in the same target transaction.
     const switched = databaseUrlIsMerged(env);
+    if (switched) {
+      const appUrl = new URL(env.DATABASE_URL ?? "");
+      if (appUrl.hostname !== targetUrl.hostname || appUrl.port !== targetUrl.port) {
+        throw new Error("DATABASE_URL does not point at the merged database host");
+      }
+    }
     const counts = await syncWebTables(source, target, switched ? "completed" : "prepared");
     console.log(
       `[Web DB Merge] ${switched ? "completed" : "prepared"} counts=${JSON.stringify(counts)}`
@@ -221,9 +227,11 @@ async function syncWebTables(
   to: Pool,
   markerPhase: "prepared" | "completed" | null
 ): Promise<Record<string, number>> {
-  const src = await from.connect();
-  const dst = await to.connect();
+  let src: Awaited<ReturnType<Pool["connect"]>> | undefined;
+  let dst: Awaited<ReturnType<Pool["connect"]>> | undefined;
   try {
+    dst = await to.connect();
+    src = await from.connect();
     await src.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
     await dst.query("BEGIN");
     const counts: Record<string, number> = {};
@@ -329,12 +337,12 @@ async function syncWebTables(
     await src.query("COMMIT");
     return counts;
   } catch (error) {
-    await dst.query("ROLLBACK").catch(() => undefined);
-    await src.query("ROLLBACK").catch(() => undefined);
+    await dst?.query("ROLLBACK").catch(() => undefined);
+    await src?.query("ROLLBACK").catch(() => undefined);
     throw error;
   } finally {
-    src.release();
-    dst.release();
+    src?.release();
+    dst?.release();
   }
 }
 
@@ -351,6 +359,9 @@ async function tableHash(db: Queryable, table: string, names: string[]): Promise
 /** Never take the working Web down for the one-time merge. */
 export async function runWebDbMergeSafely(env: NodeJS.ProcessEnv = process.env): Promise<void> {
   if (!mergeConfigured(env)) {
+    if (env.WEB_DB_MERGE_ROLLBACK === "1") {
+      throw new Error("web db merge rollback requested but merge variables are missing");
+    }
     if (databaseUrlIsMerged(env) && env.WEB_DB_MERGE_DONE !== "1") {
       throw new Error("web db merge variables missing after DATABASE_URL switch");
     }
