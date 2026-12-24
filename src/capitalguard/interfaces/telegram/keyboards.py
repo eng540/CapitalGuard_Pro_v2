@@ -50,6 +50,10 @@ def _format_price(price: Any) -> str:
     price_dec = _to_decimal(price)
     if not price_dec.is_finite() or price_dec == Decimal(0):
         return "غير متاح"
+    if abs(price_dec) < Decimal("0.0001"):
+        # %g would render an 8-decimal price in scientific notation
+        # (1.234e-05); the card shows the whole plain number instead.
+        return format(price_dec.normalize(), "f")
     return f"{price_dec:g}"
 
 def _truncate_text(text: str, max_length: int = MAX_BUTTON_TEXT_LENGTH) -> str:
@@ -239,6 +243,52 @@ class NavigationBuilder:
 
 # --- Keyboard Factories (R2 REFACTORED) ---
 
+# One list-card button carries at most 140 characters.  A card whose
+# fields cannot all fit in one button is split across stacked buttons
+# with the same callback (identity/detail, then result/channel/
+# reference) instead of raising the budget or cutting a field: every
+# status, price, PnL and reference stays whole, and the channel label
+# is the only field ever shortened.
+CARD_BUTTON_LIMIT = 140
+
+
+def _pack_card_rows(lines: List[str], limit: int = CARD_BUTTON_LIMIT) -> List[str]:
+    """Pack whole card lines into button rows of at most ``limit`` chars.
+
+    Lines are never cut.  A single line longer than the limit is split
+    at its `` · `` field separators so each field (and its number)
+    stays whole on its own row; a lone field longer than the limit is
+    kept whole rather than truncated.
+    """
+    units: List[str] = []
+    for line in lines:
+        if len(line) <= limit:
+            units.append(line)
+            continue
+        chunk = ""
+        for segment in line.split(" · "):
+            candidate = f"{chunk} · {segment}" if chunk else segment
+            if chunk and len(candidate) > limit:
+                units.append(chunk)
+                chunk = segment
+            else:
+                chunk = candidate
+        if chunk:
+            units.append(chunk)
+    rows: List[str] = []
+    current = ""
+    for unit in units:
+        candidate = f"{current}\n{unit}" if current else unit
+        if current and len(candidate) > limit:
+            rows.append(current)
+            current = unit
+        else:
+            current = candidate
+    if current:
+        rows.append(current)
+    return rows
+
+
 async def build_open_recs_keyboard(
     items_list: List[Any], 
     current_page: int, 
@@ -296,10 +346,30 @@ async def build_open_recs_keyboard(
             # A channel code/id is an internal identity, never a title
             # substitute: only a real title/name is shown, and an unnamed
             # channel keeps its explicit Arabic label instead of dropping
-            # the line (or leaking the internal code in its place).
-            _channel_raw = (getattr(item, 'channel_title', None)
-                            or getattr(item, 'channel_name', None))
-            channel_text = " ".join(str(_channel_raw).split()) if _channel_raw else ""
+            # the line (or leaking the internal code in its place).  The
+            # first non-blank candidate wins, so a whitespace-only title
+            # never blocks a real channel_name behind it; a candidate
+            # that is itself the internal code/id is not a name.
+            _codes = getattr(item, 'channel_codes', None) or []
+            if isinstance(_codes, (str, bytes)):
+                _codes = [_codes]
+            _internal_channel_ids = {
+                str(v).strip() for v in (
+                    getattr(item, 'channel_code', None),
+                    getattr(item, 'channel_id', None),
+                    *_codes,
+                ) if v is not None and str(v).strip()
+            }
+            channel_text = ""
+            for _candidate in (getattr(item, 'channel_title', None),
+                               getattr(item, 'channel_name', None)):
+                _cleaned = " ".join(str(_candidate).split()) if _candidate is not None else ""
+                if not _cleaned or _cleaned in _internal_channel_ids:
+                    continue
+                if re.fullmatch(r"CH-[0-9]{6,}", _cleaned, re.IGNORECASE):
+                    continue
+                channel_text = _cleaned
+                break
             channel_line = f"القناة: {channel_text}" if channel_text else "قناة غير مسماة"
             _status_ar = {"ACTIVE": "مفعّلة", "WATCHLIST": "بانتظار الدخول", "CLOSED": "مغلقة"}.get(
                 str(getattr(item, 'unified_status', '') or ''), "حالة غير مصنفة")
@@ -348,43 +418,51 @@ async def build_open_recs_keyboard(
                 price_str = f"السعر الحالي: {_format_price(live_price)}" if live_price else "السعر: غير متاح"
                 _result_line = f"{price_str} · الدخول: {_format_price(entry)}"
 
-            # Priority order inside the button budget: status/stop/next
-            # target and the PnL/result line come before the channel and
-            # reference, so truncation can never push the next target (or
-            # the PnL) off the card. The channel (named or explicitly
-            # unnamed) and the reference share the last line; a long
-            # channel title is the only field shortened to fit, never the
-            # status, stop, next target, PnL, entry/exit or reference.
-            _card_limit = 200
-            card_lines = [
+            # The 140-character button budget is kept: the card lines
+            # are packed whole into stacked buttons with the same
+            # callback, so status/stop/next target, the PnL/result line
+            # and the reference are never cut or pushed off the card.
+            # The channel (named or explicitly unnamed) and the
+            # reference share the last line; a long channel label is the
+            # only field shortened to fit its button, never the status,
+            # stop, next target, PnL, entry/exit or reference.
+            card_rows = _pack_card_rows([
                 f"{status_icon} {source_label} • {asset} ({side_label})",
                 _detail_line,
                 _result_line,
-                f"{channel_line} · المرجع: {identity_text}",
-            ]
-            card_text = "\n".join(card_lines)
-            if len(card_text) > _card_limit and channel_text:
-                _overflow = len(card_text) - _card_limit
-                _keep = max(1, len(channel_text) - _overflow - 1)
-                if _keep < len(channel_text):
-                    card_lines[-1] = (f"القناة: {channel_text[:_keep].rstrip()}…"
-                                      f" · المرجع: {identity_text}")
-                    card_text = "\n".join(card_lines)
-            
+            ])
+            _ref_suffix = f" · المرجع: {identity_text}"
+            _channel_full = f"{channel_line}{_ref_suffix}"
+            _last = card_rows[-1] if card_rows else ""
+            if len(_last) + 1 + len(_channel_full) <= CARD_BUTTON_LIMIT:
+                card_rows[-1] = f"{_last}\n{_channel_full}" if _last else _channel_full
+            elif len(_channel_full) <= CARD_BUTTON_LIMIT:
+                # Whole on its own button: a short channel label is
+                # never shortened (or ellipsised) just because the
+                # previous button had no room left for it.
+                card_rows.append(_channel_full)
+            else:
+                # Only a channel label too long for a whole button is
+                # shortened, to that button's budget; the reference
+                # suffix is always kept whole.
+                _prefix = "القناة: "
+                _room = (CARD_BUTTON_LIMIT - len(_prefix)
+                         - len(_ref_suffix) - 1)  # ellipsis
+                _short = channel_text[:max(1, _room)].rstrip()
+                card_rows.append(f"{_prefix}{_short}…{_ref_suffix}")
+
             # Add separator
             keyboard_rows.append([InlineKeyboardButton("━━━━━━━━━━━━━━━━━━", callback_data="noop")])
-            
-            # The card itself is the button
+
+            # The card itself is the button(s): every packed row opens
+            # the same item, so the split is purely presentational.
             callback_data = CallbackBuilder.create(
-                CallbackNamespace.POSITION, CallbackAction.SHOW, 
-                item_type_str, rec_id, 
+                CallbackNamespace.POSITION, CallbackAction.SHOW,
+                item_type_str, rec_id,
                 list_type, current_page # Pass context for "Back" button
             )
-            # Arabic source/identity/result lines need more room than the
-            # old 140 cut, which hid the next target behind the channel and
-            # entry lines; the priority order above keeps status/stop/next
-            # target and PnL inside even this final safety truncation.
-            keyboard_rows.append([InlineKeyboardButton(_truncate_text(card_text, _card_limit), callback_data=callback_data)])
+            for _row_text in card_rows:
+                keyboard_rows.append([InlineKeyboardButton(_row_text, callback_data=callback_data)])
         
         # --- 5. Add navigation ---
         keyboard_rows.append([InlineKeyboardButton("━━━━━━━━━━━━━━━━━━", callback_data="noop")])
