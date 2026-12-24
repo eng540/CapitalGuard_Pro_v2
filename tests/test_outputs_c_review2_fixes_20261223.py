@@ -18,7 +18,8 @@ from capitalguard.application.services.publication_outbox_service import Publica
 from capitalguard.infrastructure.db.models import (
     PublicationDelivery, PublishedMessage, UserTradeEvent)
 from tests.test_outputs_c_review_fixes_20261223 import (
-    ANALYST_CHAT, CHANNEL, CHANNEL2, _entity, _personal_trade, _publish, scene)  # noqa: F401
+    ANALYST_CHAT, CHANNEL, CHANNEL2, _entity, _personal_trade, _private_texts,
+    _publish, scene)  # noqa: F401
 from tests.test_publication_outbox_pg_concurrency import (
     CHANNEL as PG_CHANNEL, Notifier, StubRepo, _seed, pg, pg_engine, pg_url)  # noqa: F401
 
@@ -166,9 +167,9 @@ async def test_private_notice_intent_survives_staging_failure_and_crash(scene):
     recovered = [e for e in scene.db.query(UserTradeEvent).filter_by(user_trade_id=trade.id).all()
                  if (e.event_data or {}).get('private_notice_intent')]
     assert recovered[0].event_data['private_notice_intent']['state'] == 'enqueued'
-    assert scene.notifier.send_private_text.await_count == 1
+    assert len(_private_texts(scene)) == 1
     await fresh.process_due_once()
-    assert scene.notifier.send_private_text.await_count == 1  # never duplicated
+    assert len(_private_texts(scene)) == 1  # never duplicated
 
 
 @pytest.mark.asyncio
@@ -198,9 +199,9 @@ async def test_private_notice_intent_for_follower_event(scene):
     scene.outbox.enqueue_private_notice = original
     fresh = PublicationOutboxService(scene.repo, scene.notifier)
     await fresh.process_due_once()
-    assert scene.notifier.send_private_text.await_count == 1
+    assert len(_private_texts(scene)) == 1
     await fresh.process_due_once()
-    assert scene.notifier.send_private_text.await_count == 1
+    assert len(_private_texts(scene)) == 1
 
 
 # --- 3) ordered-Spot destinations: confirmed replacement, same channel only

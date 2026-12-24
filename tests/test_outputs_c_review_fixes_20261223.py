@@ -80,11 +80,41 @@ async def _publish(scene):
     assert (await scene.outbox._deliver_one(scene.create.id, _entity(scene)))["bucket"] == "success"
 
 
+# Outputs-D adds one durable publish receipt per confirmed CREATE
+# (notice_kind='publish_receipt') in this same box. It is a separate
+# private notice from the lifecycle/edit notices these C proofs count
+# exactly, so the shared counters below exclude it by name; the
+# receipt itself is proven in the D package tests.
+def _is_publish_receipt_text(text):
+    return str(text).startswith("✅ نُشرت توصية")
+
+
+def _private_texts(scene):
+    return [call.args[1] for call in scene.notifier.send_private_text.await_args_list
+            if not _is_publish_receipt_text(call.args[1])]
+
+
+def _analyst_notice_rows(scene):
+    return [row for row in scene.db.query(PublicationDelivery).filter_by(
+        recommendation_id=scene.rec.id, telegram_channel_id=ANALYST_CHAT,
+        operation="FOLLOWER_NOTICE").order_by(PublicationDelivery.id).all()
+        if (row.payload_json or {}).get("notice_kind") != "publish_receipt"]
+
+
+def _publish_receipt_texts(scene):
+    return [call.args[1] for call in scene.notifier.send_private_text.await_args_list
+            if _is_publish_receipt_text(call.args[1])]
+
+
 def _rows(scene, operation=None):
+    # Excludes the D publish receipt (notice_kind='publish_receipt'):
+    # a separate private notice from the C lifecycle/edit rows these
+    # proofs count exactly; the receipt is proven in the D tests.
     query = scene.db.query(PublicationDelivery).filter_by(recommendation_id=scene.rec.id)
     if operation:
         query = query.filter_by(operation=operation)
-    return query.order_by(PublicationDelivery.id).all()
+    return [row for row in query.order_by(PublicationDelivery.id).all()
+            if (row.payload_json or {}).get("notice_kind") != "publish_receipt"]
 
 
 def _stale(row, **kw):
@@ -360,9 +390,9 @@ async def test_private_notice_commits_with_event_new_worker_delivers_once(scene)
     fresh = PublicationOutboxService(scene.repo, scene.notifier)  # new worker
     await fresh.process_due_once()
     assert notices[0].status == "SENT"
-    assert scene.notifier.send_private_text.await_count == 1
+    assert len(_private_texts(scene)) == 1
     await fresh.process_due_once()
-    assert scene.notifier.send_private_text.await_count == 1  # exactly once
+    assert len(_private_texts(scene)) == 1  # exactly once
 
 
 @pytest.mark.asyncio
@@ -484,7 +514,8 @@ async def test_trailing_public_reference_survives_over_200_moves(scene):
     replies = _rows(scene, "REPLY")
     assert len(replies) == 1 and "تقدّم الوقف المتحرك" in replies[0].payload_json["text"]
     analyst = [r for r in _rows(scene, "FOLLOWER_NOTICE")
-               if r.telegram_channel_id == ANALYST_CHAT]
+               if r.telegram_channel_id == ANALYST_CHAT
+               and (r.payload_json or {}).get("notice_kind") != "publish_receipt"]
     assert len(analyst) == 1  # analyst shares the same reference
 
 

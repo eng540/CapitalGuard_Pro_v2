@@ -70,9 +70,12 @@ async def _stage_edits(scene, *, offsets, fail_first_private=False):
 
 
 def _private_rows(scene):
-    return scene.db.query(PublicationDelivery).filter_by(
+    # Lifecycle/edit rows only: the D publish receipt (notice_kind
+    # 'publish_receipt') is a separate private notice, counted in D.
+    return [row for row in scene.db.query(PublicationDelivery).filter_by(
         recommendation_id=scene.rec.id, telegram_channel_id=ANALYST_CHAT,
         operation='FOLLOWER_NOTICE').order_by(PublicationDelivery.id).all()
+        if (row.payload_json or {}).get('notice_kind') != 'publish_receipt']
 
 
 @pytest.mark.asyncio

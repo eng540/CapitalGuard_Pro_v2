@@ -61,8 +61,14 @@ def _fail_first_with_retry_after(scene, attr):
     return contacts
 
 
-async def _run_full_batch_scenario(scene, *, enqueue, rows, sent_texts):
+async def _run_full_batch_scenario(scene, *, enqueue, rows, sent_texts, flaky_attr):
     await _publish(scene)
+    # Drain the D publish receipt before the flaky contact is
+    # installed: it is a separate private notice and must not
+    # consume the 429 meant for the older edit group.
+    await scene.outbox.process_due_once()
+    scene.db.expire_all()
+    _fail_first_with_retry_after(scene, flaky_attr)
     base = datetime.now(timezone.utc) - timedelta(hours=2)
     enqueue(0, base)
     scene.db.commit()
@@ -106,7 +112,6 @@ async def _run_full_batch_scenario(scene, *, enqueue, rows, sent_texts):
 
 @pytest.mark.asyncio
 async def test_channel_full_batch_of_waiting_groups_does_not_starve_older(scene):
-    _fail_first_with_retry_after(scene, 'post_notification_reply')
 
     def enqueue(index, base):
         scene.outbox.enqueue_operation(
@@ -124,12 +129,12 @@ async def test_channel_full_batch_of_waiting_groups_does_not_starve_older(scene)
                 scene.notifier.post_notification_reply.await_args_list[1:]]
 
     await _run_full_batch_scenario(
-        scene, enqueue=enqueue, rows=rows, sent_texts=sent_texts)
+        scene, enqueue=enqueue, rows=rows, sent_texts=sent_texts,
+        flaky_attr='post_notification_reply')
 
 
 @pytest.mark.asyncio
 async def test_private_full_batch_of_waiting_groups_does_not_starve_older(scene):
-    _fail_first_with_retry_after(scene, 'send_private_text')
 
     def enqueue(index, base):
         payload = _payload(index, base)
@@ -141,14 +146,16 @@ async def test_private_full_batch_of_waiting_groups_does_not_starve_older(scene)
                      'notice_event_seq': 100 * (index + 1), **payload})
 
     def rows():
-        return scene.db.query(PublicationDelivery).filter_by(
+        return [row for row in scene.db.query(PublicationDelivery).filter_by(
             recommendation_id=scene.rec.id, telegram_channel_id=ANALYST_CHAT,
             operation='FOLLOWER_NOTICE').order_by(
                 PublicationDelivery.id).all()
+            if (row.payload_json or {}).get('notice_kind') != 'publish_receipt']
 
     def sent_texts():
         return [call.args[1] for call in
                 scene.notifier.send_private_text.await_args_list[1:]]
 
     await _run_full_batch_scenario(
-        scene, enqueue=enqueue, rows=rows, sent_texts=sent_texts)
+        scene, enqueue=enqueue, rows=rows, sent_texts=sent_texts,
+        flaky_attr='send_private_text')

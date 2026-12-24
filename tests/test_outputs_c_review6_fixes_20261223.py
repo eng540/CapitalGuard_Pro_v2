@@ -21,11 +21,7 @@ from capitalguard.application.services.publication_outbox_service import Publica
 from capitalguard.infrastructure.db.models import (
     PublicationDelivery, RecommendationEvent, UserTradeEvent)
 from tests.test_outputs_c_review_fixes_20261223 import (
-    ANALYST_CHAT, _personal_trade, _publish, scene)  # noqa: F401
-
-
-def _private_texts(scene):
-    return [call.args[1] for call in scene.notifier.send_private_text.await_args_list]
+    ANALYST_CHAT, _personal_trade, _publish, scene, _private_texts, _analyst_notice_rows)  # noqa: F401
 
 
 def _legacy_trade_notice(scene, trade, *, text, key, created_at):
@@ -175,9 +171,7 @@ async def _both_edit_deposits_fail(scene, *, gap_seconds):
                 'before': '110,000/120,000', 'after': '115,000/120,000'}])
     scene.outbox.enqueue_operation = original
     scene.db.expire_all()
-    assert scene.db.query(PublicationDelivery).filter_by(
-        recommendation_id=scene.rec.id, telegram_channel_id=ANALYST_CHAT,
-        operation='FOLLOWER_NOTICE').count() == 0
+    assert _analyst_notice_rows(scene) == []  # D receipt excluded by name
 
     fresh = PublicationOutboxService(scene.repo, scene.notifier)
     await fresh.process_due_once()
@@ -199,9 +193,7 @@ async def test_stop_and_target_edits_inside_60s_merge_after_recovery(scene):
     assert len(texts) == 1
     assert 'وقف الخسارة' in texts[0] and '95,000' in texts[0] and '96,000' in texts[0]
     assert 'الأهداف' in texts[0] and '115,000' in texts[0]
-    notices = scene.db.query(PublicationDelivery).filter_by(
-        recommendation_id=scene.rec.id, telegram_channel_id=ANALYST_CHAT,
-        operation='FOLLOWER_NOTICE').all()
+    notices = _analyst_notice_rows(scene)  # D receipt excluded by name
     assert sorted(row.status for row in notices) == ['FAILED', 'SENT']
     await fresh.process_due_once()
     assert len(_private_texts(scene)) == 1
@@ -216,9 +208,7 @@ async def test_stop_and_target_edits_outside_60s_stay_separate_after_recovery(sc
     # then the targets edit carrying no stop content.
     assert 'وقف الخسارة' in texts[0] and 'الأهداف' not in texts[0]
     assert 'الأهداف' in texts[1] and 'وقف الخسارة' not in texts[1]
-    notices = scene.db.query(PublicationDelivery).filter_by(
-        recommendation_id=scene.rec.id, telegram_channel_id=ANALYST_CHAT,
-        operation='FOLLOWER_NOTICE').all()
+    notices = _analyst_notice_rows(scene)  # D receipt excluded by name
     assert [row.status for row in notices] == ['SENT', 'SENT']
     await fresh.process_due_once()
     assert len(_private_texts(scene)) == 2

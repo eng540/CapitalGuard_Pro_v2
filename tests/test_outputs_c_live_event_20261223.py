@@ -87,10 +87,14 @@ async def _publish_card(scene):
 
 
 def _rows(scene, operation=None):
+    # Excludes the D publish receipt (notice_kind='publish_receipt'):
+    # a separate private notice from the C lifecycle/edit rows these
+    # proofs count exactly; the receipt is proven in the D tests.
     query = scene.db.query(PublicationDelivery).filter_by(recommendation_id=scene.rec.id)
     if operation:
         query = query.filter_by(operation=operation)
-    return query.order_by(PublicationDelivery.id).all()
+    return [row for row in query.order_by(PublicationDelivery.id).all()
+            if (row.payload_json or {}).get("notice_kind") != "publish_receipt"]
 
 
 @pytest.mark.asyncio

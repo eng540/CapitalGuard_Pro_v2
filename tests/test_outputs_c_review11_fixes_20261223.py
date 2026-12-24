@@ -116,6 +116,10 @@ def _edit_payload(index, base):
 @pytest.mark.asyncio
 async def test_full_fetch_of_waiting_groups_does_not_hide_independent_notice(scene):
     await _publish(scene)
+    # Drain the D publish receipt first: it is a separate private
+    # notice and must not consume the flaky first contact below.
+    await scene.outbox.process_due_once()
+    scene.db.expire_all()
     base = datetime.now(timezone.utc) - timedelta(hours=4)
 
     def enqueue_private(index):

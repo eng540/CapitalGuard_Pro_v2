@@ -13,6 +13,7 @@ from capitalguard.interfaces.telegram import private_face as pf
 from capitalguard.interfaces.telegram import role_menu
 from capitalguard.interfaces.telegram import text_signal_handler as tsh
 from capitalguard.interfaces.telegram.parsers import editor_format_error, rec_format_error
+from tests.test_outputs_c_review_fixes_20261223 import scene  # noqa: F401
 
 FORBIDDEN = re.compile(r"HIMP-|hash|(?<![A-Za-z])(?:CH|AN)\d|YourChannel|معاينة موقعة")
 
@@ -187,3 +188,29 @@ async def test_items_list_names_channel_status_stop_next_target():
     empty = await build_open_recs_keyboard([], 1, Prices(), "activated")
     assert any("حوِّل" in b.text or "أنشئ" in b.text
                for row in empty.inline_keyboard for b in row)
+
+
+@pytest.mark.asyncio
+async def test_publish_receipt_enqueued_once_and_delivered(scene):
+    # Integration with the final C box: a confirmed CREATE deposits
+    # exactly one durable publish receipt for the analyst in the same
+    # outbox, delivered once and never duplicated on a further sweep.
+    from capitalguard.infrastructure.db.models import PublicationDelivery
+    from tests.test_outputs_c_review_fixes_20261223 import (
+        ANALYST_CHAT, _publish, _publish_receipt_texts)
+
+    await _publish(scene)
+    scene.db.expire_all()
+    receipts = [row for row in scene.db.query(PublicationDelivery).filter_by(
+        recommendation_id=scene.rec.id, telegram_channel_id=ANALYST_CHAT,
+        operation='FOLLOWER_NOTICE').all()
+        if (row.payload_json or {}).get('notice_kind') == 'publish_receipt']
+    assert len(receipts) == 1
+    assert 'نُشرت توصية BTCUSDT LONG' in receipts[0].payload_json['text']
+    assert 'رابط المنشور' in receipts[0].payload_json['text']
+    await scene.outbox.process_due_once()
+    scene.db.expire_all()
+    assert receipts[0].status == 'SENT'
+    assert len(_publish_receipt_texts(scene)) == 1
+    await scene.outbox.process_due_once()
+    assert len(_publish_receipt_texts(scene)) == 1

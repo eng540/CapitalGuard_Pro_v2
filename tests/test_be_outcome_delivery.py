@@ -1,7 +1,7 @@
 """Outcome delivery of the immediate management actions.
 
 CONTRACT under test (this is the code contract, confirmed by these tests): the handler answers the callback once with
-"Processing..." and delivers the ACTION OUTCOME exactly once as a normal bot message (static text, no parse mode). The
+"جارٍ التنفيذ…" and delivers the ACTION OUTCOME exactly once as a normal bot message (static text, no parse mode). The
 outcome does not depend on a second answer of the same callback query. A failed outcome send or a failed panel refresh
 is logged by exception type only and never turns a committed action into a reported failure; the refresh is still tried.
 
@@ -29,7 +29,7 @@ from tests.test_reconcile_independent_session import _make_rec, registry  # noqa
 
 pytestmark = pytest.mark.asyncio
 
-BE_BEYOND = "❌ Error: Cannot move to BE: price is already beyond the breakeven level."
+BE_BEYOND = "❌ القيمة غير صالحة لهذا الحقل؛ راجع القيمة الحالية والمثال ثم أعد المحاولة. لم يتغيّر شيء."  # D Arabic private face
 
 
 class _Query:
@@ -82,7 +82,7 @@ CHAT = 424242  # the callback message's chat; deliberately not 1 and not a round
 def _only_ack_then_one_message(q, bot, text):
     """Callback answers and bot messages are different streams: the query only ever got the ack, and the outcome went
     to the bot as ONE message addressed to the callback message's chat."""
-    assert q.calls == [("Processing...", False)]
+    assert q.calls == [("جارٍ التنفيذ…", False)]
     assert [t for t, _ in bot.sent] == [text]
     assert bot.chat_ids == [CHAT]
     assert all(text not in (c[0] or "") for c in q.calls)
@@ -159,7 +159,7 @@ async def test_unexpected_error_text_is_generic_and_never_leaks_the_payload(regi
     q, bot = _Query(), _Bot()
     with caplog.at_level(logging.DEBUG):
         await _run(q, s, rec.id, bot)
-    _only_ack_then_one_message(q, bot, "❌ Unexpected error. Please try again.")
+    _only_ack_then_one_message(q, bot, "❌ حدث خطأ غير متوقع؛ لم يُجزم بتطبيق التغيير. راجع القيمة الحالية قبل التكرار.")
     assert SECRET not in caplog.text and all(SECRET not in str(c) for c in q.calls)
 
 
@@ -168,7 +168,7 @@ async def test_success_is_delivered_once_and_the_panel_is_refreshed(registry, mo
     q, bot = _Query(), _Bot()
     await _run(q, s, rec.id, bot)
     assert _state(s, rec.id)[0].count("SL_UPDATED") == 1
-    _only_ack_then_one_message(q, bot, "🛡️ SL at Breakeven")
+    _only_ack_then_one_message(q, bot, "🛡️ نُقل الوقف إلى نقطة التعادل.")
     assert shown == [1]
 
 
@@ -193,7 +193,7 @@ async def test_success_refresh_failure_is_not_reported_as_a_failed_action(regist
     with caplog.at_level(logging.DEBUG):
         await _run(q, s, rec.id, bot)
     assert _state(s, rec.id)[0].count("SL_UPDATED") == 1
-    assert [t for t, _ in bot.sent] == ["🛡️ SL at Breakeven"], "success text only; no error text"
+    assert [t for t, _ in bot.sent] == ["🛡️ نُقل الوقف إلى نقطة التعادل."], "success text only; no error text"
     assert SECRET not in caplog.text and "RuntimeError" in caplog.text
 
 
@@ -237,7 +237,7 @@ async def test_partial_close_success_exact_percentage_text_and_recipient(monkeyp
     q, bot = _Query(), _Bot()
     await _partial(bot, q, raw)
     assert calls == ["partial"] and shown == [1]
-    _only_ack_then_one_message(q, bot, f"✅ Closed {shown_pct}%")
+    _only_ack_then_one_message(q, bot, f"✅ أُغلق {shown_pct}% من المركز بسعر السوق.")
 
 
 async def test_partial_close_success_survives_send_and_refresh_failures(monkeypatch, caplog):
@@ -254,7 +254,7 @@ async def test_partial_close_refusal_without_a_price_is_a_message_and_does_not_c
     q, bot = _Query(), _Bot()
     await _partial(bot, q)
     assert calls == [] and shown == []
-    _only_ack_then_one_message(q, bot, "❌ Error: Trusted market price is unavailable")
+    _only_ack_then_one_message(q, bot, "❌ السعر الحي الموثّق غير متاح الآن؛ لم يُنفَّذ الإجراء. لم يتغيّر شيء.")
 
 
 async def test_partial_close_unexpected_error_is_generic(monkeypatch, caplog):
@@ -262,7 +262,7 @@ async def test_partial_close_unexpected_error_is_generic(monkeypatch, caplog):
     q, bot = _Query(), _Bot()
     with caplog.at_level(logging.DEBUG):
         await _partial(bot, q)
-    _only_ack_then_one_message(q, bot, "❌ Unexpected error. Please try again.")
+    _only_ack_then_one_message(q, bot, "❌ حدث خطأ غير متوقع؛ لم يُجزم بتطبيق التغيير. راجع القيمة الحالية قبل التكرار.")
     assert shown == [] and SECRET not in caplog.text
 
 
@@ -297,7 +297,7 @@ async def test_close_market_success_message_recipient_then_refresh(monkeypatch):
     q, bot = _Query(), _Bot()
     await _run(q, None, 1, bot, action=mh.ManagementAction.CLOSE_MARKET.value)
     assert calls == ["close"] and shown == [1]
-    _only_ack_then_one_message(q, bot, "💰 Closed Market")
+    _only_ack_then_one_message(q, bot, "✅ أُغلقت التوصية بسعر السوق.")
 
 
 async def test_close_market_refusal_without_a_price_does_not_close_and_messages_the_chat(monkeypatch):
@@ -305,7 +305,7 @@ async def test_close_market_refusal_without_a_price_does_not_close_and_messages_
     q, bot = _Query(), _Bot()
     await _run(q, None, 1, bot, action=mh.ManagementAction.CLOSE_MARKET.value)
     assert calls == [] and shown == []
-    _only_ack_then_one_message(q, bot, "❌ Error: Trusted market price is unavailable")
+    _only_ack_then_one_message(q, bot, "❌ السعر الحي الموثّق غير متاح الآن؛ لم يُنفَّذ الإجراء. لم يتغيّر شيء.")
 
 
 async def test_close_market_unexpected_error_is_generic_and_messages_the_chat(monkeypatch, caplog):
@@ -313,7 +313,7 @@ async def test_close_market_unexpected_error_is_generic_and_messages_the_chat(mo
     q, bot = _Query(), _Bot()
     with caplog.at_level(logging.DEBUG):
         await _run(q, None, 1, bot, action=mh.ManagementAction.CLOSE_MARKET.value)
-    _only_ack_then_one_message(q, bot, "❌ Unexpected error. Please try again.")
+    _only_ack_then_one_message(q, bot, "❌ حدث خطأ غير متوقع؛ لم يُجزم بتطبيق التغيير. راجع القيمة الحالية قبل التكرار.")
     assert shown == [] and SECRET not in caplog.text
 
 
