@@ -497,6 +497,13 @@ async def test_plan_stuck_settlement_carries_revision_and_basis(
               "unfilled_at_stop": [], "stop_exception": None,
               "close_share": "99.999", "final_candle": None}
     db_session.add_all([
+        RecommendationEvent(recommendation_id=rec.id, event_type="ACTIVATED",
+                            event_data={"mode": "NATIVE_PLAN",
+                                        "revision": "rev-plan-stuck",
+                                        "plan_effect": {"kind": "FILL",
+                                                        "leg": 1},
+                                        "entry_basis": ENTRY,
+                                        "funded_share": "100"}),
         RecommendationEvent(recommendation_id=rec.id, event_type="TP1_HIT",
                             event_data={"price": float(TP1),
                                         "mode": "NATIVE_PLAN"}),

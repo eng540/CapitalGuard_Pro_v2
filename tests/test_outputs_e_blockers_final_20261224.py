@@ -214,6 +214,11 @@ def _plan_rec(session, tg_id, ref, proof):
     session.flush()
     session.add_all([
         RecommendationEvent(
+            recommendation_id=rec.id, event_type="ACTIVATED",
+            event_data={"mode": "NATIVE_PLAN", "revision": REVISION,
+                        "plan_effect": {"kind": "FILL", "leg": 1},
+                        "entry_basis": ENTRY, "funded_share": "100"}),
+        RecommendationEvent(
             recommendation_id=rec.id, event_type="TP1_HIT",
             event_data={"price": float(TP1), "mode": "NATIVE_PLAN"}),
         RecommendationEvent(
