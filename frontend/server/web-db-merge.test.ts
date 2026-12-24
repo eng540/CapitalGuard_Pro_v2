@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mergeConfigured, WEB_DB_MERGE_TARGET_DB, WEB_TABLES } from "./web-db-merge";
+import { databaseUrlIsMerged, mergeConfigured, WEB_DB_MERGE_TARGET_DB, WEB_TABLES } from "./web-db-merge";
 
 describe("web db merge", () => {
   it("stays off unless all three merge variables are present", () => {
@@ -14,6 +14,12 @@ describe("web db merge", () => {
         WEB_DB_MERGE_TARGET_PASSWORD: "z",
       } as NodeJS.ProcessEnv)
     ).toBe(true);
+  });
+
+  it("detects the switched database by exact pathname only", () => {
+    expect(databaseUrlIsMerged({ DATABASE_URL: "postgresql://u:p@h:5432/capitalguard_web" } as NodeJS.ProcessEnv)).toBe(true);
+    expect(databaseUrlIsMerged({ DATABASE_URL: "postgresql://u:p@h:5432/railway?x=/capitalguard_web" } as NodeJS.ProcessEnv)).toBe(false);
+    expect(databaseUrlIsMerged({} as NodeJS.ProcessEnv)).toBe(false);
   });
 
   it("targets a separate internal database and only web_* tables", () => {

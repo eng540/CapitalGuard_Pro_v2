@@ -113,6 +113,14 @@ function quoteIdent(name: string): string {
   return `"${name}"`;
 }
 
+export function databaseUrlIsMerged(env: NodeJS.ProcessEnv = process.env): boolean {
+  try {
+    return new URL(env.DATABASE_URL ?? "").pathname === `/${WEB_DB_MERGE_TARGET_DB}`;
+  } catch {
+    return false;
+  }
+}
+
 export function mergeConfigured(env: NodeJS.ProcessEnv = process.env): boolean {
   return Boolean(
     env.WEB_DB_MERGE_ADMIN_URL && env.WEB_DB_MERGE_SOURCE_URL && env.WEB_DB_MERGE_TARGET_PASSWORD
@@ -124,7 +132,7 @@ export async function runWebDbMerge(env: NodeJS.ProcessEnv = process.env): Promi
   const adminUrl = env.WEB_DB_MERGE_ADMIN_URL as string;
   const sourceUrl = env.WEB_DB_MERGE_SOURCE_URL as string;
   const password = env.WEB_DB_MERGE_TARGET_PASSWORD as string;
-  const admin = new Pool({ connectionString: adminUrl, max: 1 });
+  const admin = new Pool({ connectionString: adminUrl, max: 1, connectionTimeoutMillis: 10_000, query_timeout: 30_000 });
   try {
     const exists = await admin.query("SELECT 1 FROM pg_database WHERE datname = $1", [
       WEB_DB_MERGE_TARGET_DB,
@@ -161,8 +169,8 @@ export async function runWebDbMerge(env: NodeJS.ProcessEnv = process.env): Promi
   targetUrl.pathname = `/${WEB_DB_MERGE_TARGET_DB}`;
   targetUrl.username = WEB_DB_MERGE_TARGET_USER;
   targetUrl.password = password;
-  const target = new Pool({ connectionString: targetUrl.toString(), max: 1 });
-  const source = new Pool({ connectionString: sourceUrl, max: 1 });
+  const target = new Pool({ connectionString: targetUrl.toString(), max: 1, connectionTimeoutMillis: 10_000, query_timeout: 30_000 });
+  const source = new Pool({ connectionString: sourceUrl, max: 1, connectionTimeoutMillis: 10_000, query_timeout: 30_000 });
   try {
     await target.query(DDL);
     // Rollback mode: copy the merged database back into the old one before
@@ -172,7 +180,9 @@ export async function runWebDbMerge(env: NodeJS.ProcessEnv = process.env): Promi
       const counts = await syncWebTables(target, source, null);
       await target.query("DELETE FROM web_db_merge_state WHERE id = 1");
       console.log(`[Web DB Merge] rollback sync completed counts=${JSON.stringify(counts)}`);
-      return;
+      throw new Error(
+        "web db merge rollback sync done; switch DATABASE_URL back and redeploy without WEB_DB_MERGE_ROLLBACK"
+      );
     }
     const marker = await target.query(
       "SELECT source_counts FROM web_db_merge_state WHERE id = 1"
@@ -187,7 +197,7 @@ export async function runWebDbMerge(env: NodeJS.ProcessEnv = process.env): Promi
     // the merged database, before the server listens: delta upserts plus
     // deletion of rows removed from the source, content-hash verified, and
     // the completion marker written in the same target transaction.
-    const switched = (env.DATABASE_URL ?? "").includes(`/${WEB_DB_MERGE_TARGET_DB}`);
+    const switched = databaseUrlIsMerged(env);
     const counts = await syncWebTables(source, target, switched ? "completed" : "prepared");
     console.log(
       `[Web DB Merge] ${switched ? "completed" : "prepared"} counts=${JSON.stringify(counts)}`
@@ -220,13 +230,18 @@ async function syncWebTables(
     const snapshot: Record<string, { names: string[]; types: string[]; rows: Record<string, unknown>[] }> = {};
     for (const table of WEB_TABLES) {
       const cols = await src.query(
-        "SELECT column_name, data_type, udt_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = $1 ORDER BY ordinal_position",
+        `SELECT a.attname AS column_name,
+                format_type(a.atttypid, a.atttypmod) AS pg_type
+           FROM pg_attribute a
+           JOIN pg_class c ON c.oid = a.attrelid
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = 'public' AND c.relname = $1
+            AND a.attnum > 0 AND NOT a.attisdropped
+          ORDER BY a.attnum`,
         [table]
       );
       const names = cols.rows.map((r: { column_name: string }) => r.column_name);
-      const types = cols.rows.map((r: { data_type: string; udt_name: string }) =>
-        r.data_type === "USER-DEFINED" ? r.udt_name : r.data_type
-      );
+      const types = cols.rows.map((r: { pg_type: string }) => r.pg_type);
       // Read every value as text and cast back on insert: JavaScript Date
       // loses microsecond precision and a JSONB array would otherwise be
       // rebound as a PostgreSQL array.
@@ -263,7 +278,7 @@ async function syncWebTables(
       const { types } = snapshot[table];
       for (const row of rows) {
         const placeholders = names
-          .map((_, i) => `$${i + 1}::${quoteIdent(types[i])}`)
+          .map((_, i) => `$${i + 1}::${types[i]}`)
           .join(", ");
         await dst.query(
           `INSERT INTO ${quoteIdent(table)} (${names.map(quoteIdent).join(", ")})
@@ -335,6 +350,12 @@ async function tableHash(db: Queryable, table: string, names: string[]): Promise
 
 /** Never take the working Web down for the one-time merge. */
 export async function runWebDbMergeSafely(env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  if (!mergeConfigured(env)) {
+    if (databaseUrlIsMerged(env) && env.WEB_DB_MERGE_DONE !== "1") {
+      throw new Error("web db merge variables missing after DATABASE_URL switch");
+    }
+    return;
+  }
   try {
     await runWebDbMerge(env);
   } catch (error) {
@@ -344,7 +365,7 @@ export async function runWebDbMergeSafely(env: NodeJS.ProcessEnv = process.env):
     // serving would mean serving stale data: fail the boot instead. The
     // switch procedure stops the old Web deployment first, so no writer
     // races the final sync.
-    const switched = (env.DATABASE_URL ?? "").includes(`/${WEB_DB_MERGE_TARGET_DB}`);
+    const switched = databaseUrlIsMerged(env);
     if (switched || env.WEB_DB_MERGE_ROLLBACK === "1") throw error;
   }
 }
