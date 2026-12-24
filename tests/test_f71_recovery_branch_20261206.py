@@ -128,3 +128,20 @@ def test_registered_dispatcher_single_answer_expired():
               if isinstance(h, ConversationHandler)]
     assert len(owners) == 1
     assert 2 not in app.handlers
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_expired_callback_single_alert(monkeypatch, db_session):
+    from datetime import datetime, timezone
+    from telegram import CallbackQuery, Chat, Message, Update, User
+    from tests.test_assigned_analyst_text_creation import harness
+    tg, actor, *_ = harness(monkeypatch, db_session, "owner")
+    async with tg.app:
+        msg = Message(9, datetime.now(timezone.utc), tg.chat, from_user=tg.bot_user)
+        msg.set_bot(tg.app.bot)
+        q = CallbackQuery("1", tg.actor, "fixture", message=msg, data="fwd_parse:cf:activate")
+        q.set_bot(tg.app.bot)
+        await tg.app.process_update(Update(1, callback_query=q))
+    answers = [p for ep, p in tg.sent if ep == "answerCallbackQuery"]
+    assert len(answers) == 1 and answers[0].get("show_alert") is True
+    assert not tg.errors
