@@ -196,8 +196,7 @@ def test_telegram_shows_the_two_guard_refusals_as_distinct_static_text():
     assert "تجاوز مستوى التعادل" in _user_error_text(ValueError(BEYOND))
     assert "السعر الحي غير متاح" in _user_error_text(ValueError(UNAVAILABLE))
     assert "لم يتغيّر شيء" in _user_error_text(ValueError(BEYOND))
-    assert _user_error_text(ValueError("Cannot move to BE: something upstream 123")) not in (
-        _user_error_text(ValueError(BEYOND)), _user_error_text(ValueError(UNAVAILABLE)))
+    assert _user_error_text(ValueError("Cannot move to BE: something upstream 123")) == "❌ تعذّر نقل الوقف إلى التعادل؛ لم يتغيّر شيء."
 
 
 # ---- web: static 409 mapping via WebCommandError ----

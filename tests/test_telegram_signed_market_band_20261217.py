@@ -87,7 +87,7 @@ async def test_chat_market_proof_and_manual_limit_remain_distinct(registry, monk
         monkeypatch.setattr(ch._mh.PortfolioController, '_deliver_outcome', refuse)
         assert await inspect.unwrap(ch.channel_picker_handler)(update,ctx,db_session=session,db_user=actor)==ch.AWAITING_CHANNELS
         assert draft['token'] == first_token
-        assert 'لم تُختر قنوات بعد' in refuse.await_args.args[2]
+        refuse.assert_awaited_once(); assert refuse.await_args.args[0] is update and refuse.await_args.args[1] is ctx and 'لم تُختر قنوات بعد' in refuse.await_args.args[2] and refuse.await_args.kwargs.get('parse_mode') == 'HTML'
     else:
         await inspect.unwrap(ch.review_handler)(update,ctx,db_session=session,db_user=actor)
     if case in ('channel_added_after_review', 'channel_revoked_after_review'):
