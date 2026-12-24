@@ -207,6 +207,8 @@ async def reply_if_unhandled(update: Update, context: ContextTypes.DEFAULT_TYPE)
             await direct_historical_forward_handler(update, context)
             return
         verdict = hint_decision(getattr(update.effective_user, "id", None))
+        if verdict == "silent":
+            return  # documented silence after one notice per minute
         if verdict == "ok":
             await update.message.reply_text(HINT_TEXT, reply_parameters=ReplyParameters(message_id=update.message.message_id, allow_sending_without_reply=True))
         else:
@@ -240,7 +242,9 @@ async def reply_to_typed_photo(update: Update, context: ContextTypes.DEFAULT_TYP
         if snap is None or snap[0] != update.update_id or snap[1]:
             return  # another handler owns this photo (attachment flow, avatar...): no AI call
         verdict = photo_read_decision(getattr(update.effective_user, "id", None))
-        if verdict in ("silent", "notice"):
+        if verdict == "silent":
+            return  # documented silence after one notice per minute
+        if verdict == "notice":
             from capitalguard.interfaces.telegram.private_face import read_limit_text
             await update.message.reply_text(read_limit_text(
                 "40 صورة في اليوم، و5 قراءات في الدقيقة و60 في الساعة", 60,
