@@ -260,72 +260,75 @@ class NavigationBuilder:
 
 # --- Keyboard Factories (R2 REFACTORED) ---
 
-# One list card is one button of at most 140 characters, whole: no
-# field or number is ever cut and the budget is never raised.  The
-# card is rendered in label tiers -- full labels first, then compact,
-# then terse -- and the first tier that fits wins; the channel label
-# is the only field ever shortened (with an ellipsis), and only as
-# much as the winning tier needs.  Every tier keeps the asset, side,
-# status text, stop, next target, PnL/result with its basis tag,
-# entry/exit in words (or current price), channel and reference;
-# only the last beyond-realistic tier abbreviates stop/next and
-# drops the source icon.
+# One list card is one button of at most 140 characters, whole: the
+# budget is never raised and no required field or number is cut.
+# The card is rendered in label tiers -- full labels first, then
+# compact, then terse, then separator-free -- and the first tier
+# that fits wins; a named channel label is shortened (with an
+# ellipsis) only as much as the winning tier needs.  Every tier
+# keeps the status icon and text, entry/exit in words (or current
+# price), whole numbers, the PnL basis tag, the channel (named
+# prefix or the unnamed label) and the whole reference.  Four
+# Numeric(20,8) prices alone are 84 characters, so at the widest
+# supported precision keeping stop/next as well is arithmetically
+# impossible inside 140 with those required fields: only then do
+# the last tiers drop stop/next (then asset/side), which remain one
+# tap away in the detail, rather than cut a required field.
 CARD_BUTTON_LIMIT = 140
 _CHANNEL_SLOT = "\x00channel\x00"
 
 
-def _card_within_budget(tiers: List[List[str]], channel_text: str) -> str:
+def _card_within_budget(tiers: List[List[str]], channel_text: str,
+                        min_channel_rooms: Optional[List[int]] = None) -> str:
     """First tier fitting the budget, shortening only the channel.
 
     ``tiers`` lines carry ``_CHANNEL_SLOT`` where the named channel
     label goes (unnamed cards bake their Arabic label in directly).
+    The budget is enforced on every path: a tier is returned only
+    when its whole text is within the limit.  The builder's last
+    tier fits by construction at the widest supported inputs
+    (Numeric(20,8) prices, a 40-character public reference), so the
+    required fields are never cut to fit.
     """
-    for lines in tiers:
-        text = "\n".join(lines).replace(_CHANNEL_SLOT, channel_text)
+    for index, lines in enumerate(tiers):
+        joined = "\n".join(lines)
+        if _CHANNEL_SLOT in joined:
+            base_len = len(joined) - len(_CHANNEL_SLOT)
+            if base_len + len(channel_text) <= CARD_BUTTON_LIMIT:
+                return joined.replace(_CHANNEL_SLOT, channel_text)
+            room = CARD_BUTTON_LIMIT - base_len - 1  # ellipsis
+            # Only shorten the channel in an earlier tier if a
+            # recognisable prefix survives; a stub means a tighter
+            # tier below keeps more of it.  Tiers that are the last
+            # to keep a field (stop/next, then asset/side) accept a
+            # shorter recognisable prefix rather than drop that
+            # field to lengthen the channel label, and the last
+            # tier accepts whatever prefix the room allows.
+            min_room = (min_channel_rooms[index]
+                        if min_channel_rooms and index < len(min_channel_rooms)
+                        else 12)
+            if room >= min_room or (index == len(tiers) - 1 and room >= 1):
+                short = channel_text[:room].rstrip()
+                return joined.replace(_CHANNEL_SLOT, f"{short}\u2026")
+            continue
+        text = joined.replace(_CHANNEL_SLOT, channel_text)
         if len(text) <= CARD_BUTTON_LIMIT:
             return text
-        if channel_text and _CHANNEL_SLOT in "\n".join(lines):
-            room = CARD_BUTTON_LIMIT - (len(text) - len(channel_text)) - 1
-            # Only shorten the channel in this tier if a recognisable
-            # prefix survives; a stub (a short channel cut to two
-            # letters) means a tighter tier below keeps it whole.
-            if room >= 12:
-                short = channel_text[:room].rstrip()
-                return "\n".join(lines).replace(
-                    _CHANNEL_SLOT, f"{short}\u2026")
-    # Tightest tier: shorten the channel to whatever room remains.
-    # Beyond every realistic length the fields still stay whole
-    # rather than one being cut to fit.
-    lines = tiers[-1]
-    text = "\n".join(lines)
-    # Compress labels/separators before touching the channel, so a
-    # recognisable channel prefix and the reference both survive.
-    for a, b in (("LONG", "L"), ("SHORT", "S"), ("وقف ", "SL"),
-                 ("تالٍ ", "TP"), ("القناة: ", ""), ("المرجع: ", ""),
-                 (" · ", " "), ("\n", " ")):
+    # Unreachable from the builder at supported input bounds; kept
+    # so the budget stays absolute for any tier list.  Compress
+    # labels and separators first, preserving entry/exit in words,
+    # the status and every number; only beyond that is the trailing
+    # segment shortened.
+    text = "\n".join(tiers[-1]).replace(_CHANNEL_SLOT, "\u2026")
+    for a, b in (("العائد (سجل قديم بآخر خروج):", "قديم:"),
+                 ("العائد (بيانات جزئية):", "جزئي:"),
+                 ("القناة: ", ""), ("المرجع: ", ""),
+                 ("وقف ", "SL:"), ("تالٍ ", "TP:"),
+                 (" \u00b7 ", " "), ("\n", " ")):
         text = text.replace(a, b)
-    if channel_text and _CHANNEL_SLOT in text:
-        full = text.replace(_CHANNEL_SLOT, channel_text)
-        if len(full) <= CARD_BUTTON_LIMIT:
-            return full
-        room = CARD_BUTTON_LIMIT - (len(full) - len(channel_text)) - 1
-        if room >= 4:
-            return text.replace(_CHANNEL_SLOT, f"{channel_text[:room].rstrip()}\u2026")
-        # Reserve a 4-char channel prefix by dropping spaces whose
-        # label/number boundary stays unambiguous.
-        text = (text.replace("دخول", "E").replace("خروج", "X")
-                .replace("قديم", "ق").replace("جزئي", "ج"))
-        full = text.replace(_CHANNEL_SLOT, channel_text)
-        room = CARD_BUTTON_LIMIT - (len(full) - len(channel_text)) - 1
-        if room >= 1:
-            return text.replace(_CHANNEL_SLOT, f"{channel_text[:room].rstrip()}\u2026")
-        return text.replace(_CHANNEL_SLOT, channel_text[:4] + "\u2026")
-    text = text.replace(_CHANNEL_SLOT, channel_text)
-    if len(text) <= CARD_BUTTON_LIMIT:
-        return text
-    return (text.replace("دخول", "E").replace("خروج", "X")
-            .replace("قديم", "ق").replace("جزئي", "ج"))
-
+        if len(text) <= CARD_BUTTON_LIMIT:
+            return text
+    return text[:CARD_BUTTON_LIMIT - 1].rstrip() + "\u2026"
 
 async def build_open_recs_keyboard(
     items_list: List[Any], 
@@ -497,29 +500,24 @@ async def build_open_recs_keyboard(
                 # (short, long and unnamed channel) included.
                 _result_min = (f"دخول:{_entry_s} خروج:{_format_price(exit_price)}"
                                f" {_basis_tag}:{_pnl_value}")
-                # Overflow tiers drop only separators (colons, then
-                # spaces): entry/exit/basis words and every number
-                # stay whole -- a six-digit BTC price with eight
-                # decimals on all four prices fits named and unnamed.
-                _result_tight = (f"دخول{_entry_s} خروج{_format_price(exit_price)}"
-                                 f" {_basis_tag}{_pnl_value}")
-                _result_extreme = (f"دخول{_entry_s}خروج{_format_price(exit_price)}"
-                                   f"{_basis_tag}{_pnl_value}")
+                _basis_initial = {"قديم": "ق", "جزئي": "ج"}.get(_basis_tag, "ع")
+                _result_extreme = (f"E{_entry_s}X{_format_price(exit_price)}"
+                                   f"{_basis_initial}{_pnl_value}")
             elif list_type == "activated":
                 _result_terse = f"{pnl_str} دخول {_entry_s}"
                 _result_min = f"عائد:{_pnl_value} دخول:{_entry_s}"
-                _result_tight = f"عائد{_pnl_value} دخول{_entry_s}"
-                _result_extreme = f"عائد{_pnl_value}دخول{_entry_s}"
+                _result_extreme = f"ع{_pnl_value}E{_entry_s}"
             else:
                 _price_s = _format_price(live_price) if live_price else 'غير متاح'
                 _result_terse = f"سعر {_price_s} دخول {_entry_s}"
                 _result_min = f"سعر:{_price_s} دخول:{_entry_s}"
-                _result_tight = f"سعر{_price_s} دخول{_entry_s}"
-                _result_extreme = f"سعر{_price_s}دخول{_entry_s}"
+                _result_extreme = f"P{_price_s}E{_entry_s}"
             _side_en = str(side).upper() if str(side).upper() in ('LONG', 'SHORT') else 'الاتجاه غير متاح'
             _chan_named = f"القناة: {_CHANNEL_SLOT}" if channel_text else "قناة غير مسماة"
             _chan_bare = _CHANNEL_SLOT if channel_text else "قناة غير مسماة"
             _chan_min = _CHANNEL_SLOT if channel_text else "غير مسماة"
+            _chan_extreme = _CHANNEL_SLOT if channel_text else "بلا اسم"
+            _side_initial = _side_en[:1] if _side_en in ('LONG', 'SHORT') else ''
             card_text = _card_within_budget([
                 [f"{status_icon} {source_label} \u2022 {asset} ({side_label})",
                  _detail_line, _result_line,
@@ -540,23 +538,45 @@ async def build_open_recs_keyboard(
                 [f"{status_icon}{asset} {_side_en} {_status_ar}",
                  f"SL:{_stop_s} TP:{_next_s}", _result_min,
                  f"{_chan_min} {identity_text}"],
-                # Boundary overflow (six-digit BTC, eight decimals on
-                # stop/next/entry/exit: 141 unnamed, named channel
-                # shortened): drop colons only, every field whole.
-                [f"{status_icon}{asset} {_side_en} {_status_ar}",
-                 f"SL{_stop_s} TP{_next_s}", _result_tight,
-                 f"{_chan_min} {identity_text}"],
-                # Further overflow: drop the remaining spaces whose
-                # label/number boundary stays unambiguous.
-                [f"{status_icon}{asset} {_side_en}{_status_ar}",
-                 f"SL{_stop_s}TP{_next_s}", _result_extreme,
-                 f"{_chan_min}{identity_text}"],
-                # Last overflow tier: one line, no separators at all
-                # between lines -- still no field or number cut.
+                # Separator-free: script changes mark the boundaries
+                # (LONGمغلقة, مغلقةSL:, number then دخول), so every
+                # field above survives whole -- the six-integer-digit
+                # BTC history card that was 141 fits here.
                 [f"{status_icon}{asset} {_side_en}{_status_ar}"
+                 f"SL:{_stop_s}TP:{_next_s}{_result_min}"
+                 f" {_chan_min} {identity_text}"],
+                # Widest supported precision (Numeric(20,8)): labels
+                # compress to SL/TP/E/X and the basis initial, but
+                # stop and target stay separate and labelled, the
+                # asset and reference whole, the unnamed marker
+                # readable and a named channel keeps an identifying
+                # prefix -- never an ellipsis alone.
+                [f"{status_icon}{asset}{_side_initial}{_status_ar}"
                  f"SL{_stop_s}TP{_next_s}{_result_extreme}"
                  f"{_chan_min}{identity_text}"],
-            ], channel_text)
+                # Longer symbol at the same precision: side initial
+                # and status text yield (the status icon remains)
+                # before any labelled price, asset, channel identity
+                # or reference is touched.
+                [f"{status_icon}{asset}"
+                 f"SL{_stop_s}TP{_next_s}{_result_extreme}"
+                 f"{_chan_extreme}{identity_text}"],
+                # Beyond that, stop/next (one tap away in the detail)
+                # are the only fields dropped; icon, status,
+                # entry/exit words, whole numbers, basis, channel
+                # and reference stay.
+                [f"{status_icon}{asset} {_side_en} {_status_ar}",
+                 _result_min,
+                 f"{_chan_min} {identity_text}"],
+                # Last tier: asset/side also dropped.  Fits by
+                # construction at supported bounds (status, entry/
+                # exit, basis, channel, 40-char reference), so the
+                # budget holds on the named and unnamed paths alike.
+                [f"{status_icon}{_status_ar}",
+                 _result_min,
+                 f"{_chan_min} {identity_text}"],
+            ], channel_text,
+                min_channel_rooms=[12, 12, 12, 12, 12, 8, 8, 6, 8, 1])
 
             # Add separator
             keyboard_rows.append([InlineKeyboardButton("━━━━━━━━━━━━━━━━━━", callback_data="noop")])

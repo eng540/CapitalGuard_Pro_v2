@@ -269,7 +269,7 @@ def _btc_boundary_item(**over):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("channel_title,channel_expected", [
     ("قناة التداول اليومي للعملات الرقمية والتحليل الفني " * 6,
-     "قناة التداول…"),   # named long: prefix only, fields whole
+     "قناة التداو"),   # named long: recognisable prefix, fields whole
     ("قناتي", "قناتي"),  # named short: whole
     ("   ", "غير مسماة"),  # unnamed: the 141 boundary case
 ])
@@ -353,3 +353,142 @@ async def test_extreme_precision_history_card_within_140(channel_title, marker):
     assert "123456789012.12345678" in card
     assert "123456789111.12345678" in card
     assert "AN-000001/R-000013" in card and "-12.34%" in card
+def test_card_budget_absolute_beyond_realistic_overflow():
+    from capitalguard.interfaces.telegram.keyboards import (
+        _CHANNEL_SLOT, _card_within_budget)
+    tiers = [[
+        "🏁 BTCUSDT LONG مغلقة",
+        "وقف 0.00000999 تالٍ 0.00001234",
+        "العائد (سجل قديم بآخر خروج): -12.34% دخول 0.00001000 خروج 0.00000999",
+        f"القناة: {_CHANNEL_SLOT} · المرجع: CG-123456789",
+    ]]
+    card = _card_within_budget(tiers, "قناة" * 80)
+    assert len(card) <= 140
+    assert "مغلقة" in card and "-12.34%" in card
+    assert "0.00000999" in card
+
+
+@pytest.mark.asyncio
+async def test_btc_six_digit_unnamed_history_card_whole_within_140():
+    # Reviewer boundary case: BTCUSDT history, unnamed channel,
+    # six-integer-digit prices with eight decimals.  The previous
+    # tightest tier returned 141 characters unchecked; the
+    # separator-free tier keeps every field whole inside 140.
+    item = _item(
+        entry="101234.12345678", exit_price="102345.12345678",
+        stop_loss="100123.12345678", unified_status="CLOSED",
+        channel_title=None, channel_name=None,
+        display_ref="AN-000001/R-000013", public_ref=None,
+        final_pnl_percentage=-12.34, pnl_basis="LEGACY_LAST_EXIT",
+        targets=[{"price": "103456.12345678", "close_percent": "50"}],
+    )
+    card = _card(await build_open_recs_keyboard([item], 1, _Prices(), "history"))
+    assert "🏁" in card and "مغلقة" in card
+    assert "SL:100123.12345678" in card and "TP:103456.12345678" in card
+    assert "دخول:101234.12345678" in card and "خروج:102345.12345678" in card
+    assert "قديم:-12.34%" in card
+    assert "غير مسماة" in card and "AN-000001/R-000013" in card
+    assert "CH-000123" not in card
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("channel_title", [None, "قناة التداول اليومي للعملات الرقمية والتحليل الفني " * 6])
+async def test_max_supported_precision_history_card_within_140(channel_title):
+    # Widest supported precision (Numeric(20,8): twelve integer
+    # digits, eight decimals) on the named and unnamed end paths:
+    # labels compress (SL/TP/E/X, basis initial) but stop and
+    # target stay separate and labelled, asset/reference whole,
+    # the unnamed marker readable, channel identity preserved.
+    item = _item(
+        entry="101234567890.12345678", exit_price="102345678901.12345678",
+        stop_loss="100123456789.12345678", unified_status="CLOSED",
+        channel_title=channel_title, channel_name=None,
+        display_ref="AN-000001/R-000013", public_ref=None,
+        final_pnl_percentage=-12.34, pnl_basis="LEGACY_LAST_EXIT",
+        targets=[{"price": "103456789012.12345678", "close_percent": "50"}],
+    )
+    card = _card(await build_open_recs_keyboard([item], 1, _Prices(), "history"))
+    assert "🏁" in card and "مغلقة" in card and "BTCUSDT" in card
+    assert "SL100123456789.12345678" in card
+    assert "TP103456789012.12345678" in card
+    assert "E101234567890.12345678" in card
+    assert "X102345678901.12345678" in card
+    assert "ق-12.34%" in card and "AN-000001/R-000013" in card
+    assert "CH-000123" not in card
+    if channel_title is None:
+        assert "غير مسماة" in card and "…" not in card
+    else:
+        assert "قناة التد" in card and "…" in card
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("list_type,status", [
+    ("activated", "ACTIVE"), ("watchlist", "WATCHLIST")])
+async def test_max_supported_precision_open_card_within_140(list_type, status):
+    item = _item(
+        entry="101234567890.12345678", stop_loss="100123456789.12345678",
+        unified_status=status, channel_title=None, channel_name=None,
+        display_ref="AN-000001/R-000013", public_ref=None,
+        targets=[{"price": "103456789012.12345678", "close_percent": "50"}],
+    )
+    card = _card(await build_open_recs_keyboard([item], 1, _Prices(), list_type))
+    assert "101234567890.12345678" in card
+    assert "غير مسماة" in card and "AN-000001/R-000013" in card
+    assert ("مفعّلة" in card) if list_type == "activated" else ("بانتظار الدخول" in card)
+
+
+@pytest.mark.asyncio
+async def test_pre_entry_cancel_selects_last_tier_within_140():
+    # A pre-entry cancellation wide enough to select the last tier
+    # itself (24-character symbol, 40-character reference, widest
+    # prices): 🚫 never 🏁, status/entry/exit words, basis tag,
+    # unnamed label and whole reference all survive inside 140.
+    from types import SimpleNamespace as _NS
+    ref = "REC-" + "a" * 36
+    item = _item(
+        asset="ABCDEFGHIJKLMNOPQRSTUVWX",
+        entry="101234567890.12345678", exit_price=None,
+        final_pnl_percentage=None, pnl_basis=None,
+        stop_loss="100123456789.12345678", unified_status="CLOSED",
+        status=_NS(value="CLOSED"),
+        events=[_NS(event_type="INVALIDATED")],
+        channel_title=None, channel_name=None,
+        display_ref=None, public_ref=ref,
+        targets=[{"price": "103456789012.12345678", "close_percent": "50"}],
+    )
+    card = _card(await build_open_recs_keyboard([item], 1, _Prices(), "history"))
+    assert "🚫" in card and "🏁" not in card and "مغلقة" in card
+    assert "دخول:101234567890.12345678" in card
+    assert "خروج:غير متاح" in card and "عائد:غير متاح" in card
+    assert "غير مسماة" in card and ref in card
+    # The last tier itself was selected: asset and stop are gone.
+    assert "ABCDEFGHIJKLMNOPQRSTUVWX" not in card
+    assert "100123456789.12345678" not in card
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("channel_title", [None, "قناة التداول اليومي للعملات الرقمية والتحليل الفني " * 6])
+async def test_long_symbol_max_precision_card_within_140(channel_title):
+    # 14-character symbol at Numeric(20,8) precision, named and
+    # unnamed: labelled SL/TP, whole asset/reference, readable
+    # unnamed marker or identifying channel prefix, inside 140.
+    item = _item(
+        asset="1000000MOGUSDT", side="SHORT",
+        entry="123456789012.12345678", exit_price="123456789111.12345678",
+        stop_loss="123456789000.12345678", unified_status="CLOSED",
+        channel_title=channel_title, channel_name=None,
+        display_ref="AN-000001/R-000013", public_ref=None,
+        final_pnl_percentage=-12.34, pnl_basis="LEGACY_LAST_EXIT",
+        targets=[{"price": "123456789222.12345678", "close_percent": "50"}],
+    )
+    card = _card(await build_open_recs_keyboard([item], 1, _Prices(), "history"))
+    assert "🏁" in card and "1000000MOGUSDT" in card
+    assert "SL123456789000.12345678" in card
+    assert "TP123456789222.12345678" in card
+    assert "E123456789012.12345678" in card
+    assert "X123456789111.12345678" in card
+    assert "ق-12.34%" in card and "AN-000001/R-000013" in card
+    if channel_title is None:
+        assert "بلا اسم" in card
+    else:
+        assert "قناة الت" in card and "…" in card
