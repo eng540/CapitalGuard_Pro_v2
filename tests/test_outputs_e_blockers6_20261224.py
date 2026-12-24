@@ -280,3 +280,39 @@ async def test_plan_noninteger_target_identity_unproven(
     await life.process_tp_hit_event(rec.id, 1, Decimal(TP1))
     db_session.expire_all()
     _assert_unproven(db_session, [rec.id])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label,event_type,data", [
+    ("tp1-plan-effect-true", "TP1_HIT",
+     {"price": 1925, "mode": "NATIVE_PLAN",
+      "plan_effect": {"kind": "TARGET", "target": True}}),
+    ("tp1-plan-effect-target2", "TP1_HIT",
+     {"price": 1925, "mode": "NATIVE_PLAN",
+      "plan_effect": {"kind": "TARGET", "target": 2}}),
+    ("tp2-duplicate-float", "TP2_HIT",
+     {"price": float(TP1), "mode": "NATIVE_PLAN", "target": 2.0}),
+])
+async def test_plan_every_hit_identity_audited(
+        db_session, monkeypatch, label, event_type, data):
+    from capitalguard.application.services import lifecycle_service as ls
+    from capitalguard.infrastructure.db.models import RecommendationEvent
+    from tests.test_outputs_e_blockers2_20261224 import (
+        _plan_multi_proofs, _plan_rec, _scope_for,
+        _PLAN_MULTI_TARGETS,
+    )
+    first, final = _plan_multi_proofs()
+    rec = _plan_rec(
+        db_session, 863000 + sum(label.encode()) % 400,
+        f"REC-EB7/PLAN-{label}", [first, final],
+        targets=_PLAN_MULTI_TARGETS, final_index=2)
+    db_session.add(RecommendationEvent(
+        recommendation_id=rec.id, event_type=event_type,
+        event_data=data))
+    db_session.commit()
+    life = _life()
+    monkeypatch.setattr(ls, "session_scope", _scope_for(db_session))
+    await life.process_tp_hit_event(rec.id, 2, Decimal(TP1))
+    await life.process_tp_hit_event(rec.id, 2, Decimal(TP1))
+    db_session.expire_all()
+    _assert_unproven(db_session, [rec.id])

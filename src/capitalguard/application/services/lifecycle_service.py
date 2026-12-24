@@ -3225,6 +3225,31 @@ class LifecycleService:
                             # even when every exit agrees with it.
                             _ordered = sorted(rec_orm.events,
                                               key=lambda e: e.id or 0)
+                            # Every recorded target hit used in this
+                            # settlement, not only the final one:
+                            # each TPn hit's stated identities must
+                            # be the integer n itself.
+                            for _ev in _ordered:
+                                if not (_ev.event_type.startswith('TP')
+                                        and _ev.event_type.endswith('_HIT')
+                                        and _ev.event_type[2:-4].isdigit()):
+                                    continue
+                                _hit_index = int(_ev.event_type[2:-4])
+                                _hit_data = _ev.event_data
+                                if not isinstance(_hit_data, dict):
+                                    return None
+                                _hit_effect = _hit_data.get('plan_effect')
+                                _identities = [
+                                    _hit_data.get('target_index'),
+                                    _hit_data.get('target'),
+                                    (_hit_effect.get('target')
+                                     if isinstance(_hit_effect, dict)
+                                     else None)]
+                                if any(type(_identity) is not int
+                                       or _identity != _hit_index
+                                       for _identity in _identities
+                                       if _identity is not None):
+                                    return None
                             _first_exit_id = next(
                                 (_ev.id for _ev in _ordered
                                  if _ev.event_type == 'PARTIAL'), None)
