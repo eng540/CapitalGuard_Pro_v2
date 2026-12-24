@@ -368,13 +368,15 @@ class PriceStreamer:
     async def _handle_symbol_event(self, action, symbol, market) -> bool:
         """One symbol event, from Redis Pub/Sub or the in-process bus.
 
-        Returns True only when the subscription state was actually
-        executed (newly subscribed, already subscribed, plan-stream
-        sync handled, or removal applied); False when nothing was
-        executed (empty symbol, streamer not running, unknown action).
-        A required
-        in-process handoff awaits this result; the Redis listener
-        ignores it exactly as before.
+        Returns True only when the WS client reports the subscription
+        actually executed on its socket (SUBSCRIBE/UNSUBSCRIBE sent,
+        or already sent and still connected); False when it did not
+        (empty symbol, streamer not running, unknown action, socket
+        disconnected so the symbol is only queued, or a send failed).
+        Membership in the desired set is never the result: the set is
+        kept on failure so the sweep/retry resends the same union.
+        A required in-process handoff awaits this result; the Redis
+        listener ignores it exactly as before.
         """
         symbol = (symbol or "").upper()
         if not symbol or not self._running:
@@ -383,16 +385,22 @@ class PriceStreamer:
             await self._sync_plan_streams()
             return await self._spot_event(action, symbol)
         if action == "ADD":
-            if symbol not in self._subscribed_symbols:
-                await self.client.update_subscriptions(
-                    list(self._subscribed_symbols | {symbol})
-                )
-                self._subscribed_symbols.add(symbol)
+            # Always ask the client, even for a symbol already in the
+            # desired set: only its result proves the current socket
+            # actually carries the subscription.
+            subscribed = await self.client.update_subscriptions(
+                list(self._subscribed_symbols | {symbol})
+            )
+            self._subscribed_symbols.add(symbol)
+            if subscribed is True:
                 log.info("PriceStreamer: subscribed to new symbol: %s", symbol)
-            return symbol in self._subscribed_symbols
+                return True
+            log.warning(
+                "PriceStreamer: subscription not executed for %s "
+                "(queued or send failed); handoff must not claim it.", symbol)
+            return False
         if action == "REMOVE":
-            await self._maybe_unsubscribe(symbol)
-            return True
+            return await self._maybe_unsubscribe(symbol)
         return False
 
     async def _spot_event(self, action: str, symbol: str) -> bool:
@@ -403,15 +411,20 @@ class PriceStreamer:
         rows = (self.active_triggers_ref or {}).get(f"{symbol}:{SPOT}", ())
         plan_only = bool(rows) and all(row.get('native_order_kind') == 'PLAN' for row in rows)
         if action == "ADD":
-            if symbol in self._subscribed_spot:
-                return True
             # No trigger index yet: subscribe as before (rows empty,
             # not plan-only); the sweep refcounts once the index lands.
+            # Already-desired symbols are revalidated with the client:
+            # only its actual result proves the socket carries them.
             if not plan_only or symbol in watched:
-                await self.spot_client.update_subscriptions(list(self._subscribed_spot | {symbol}))
+                subscribed = await self.spot_client.update_subscriptions(
+                    list(self._subscribed_spot | {symbol}))
                 self._subscribed_spot.add(symbol)
-                log.info("PriceStreamer: [Pub/Sub] Spot venue subscribed to a new symbol.")
-                return symbol in self._subscribed_spot
+                if subscribed is True:
+                    log.info("PriceStreamer: [Pub/Sub] Spot venue subscribed to a new symbol.")
+                    return True
+                log.warning("PriceStreamer: Spot subscription not executed "
+                            "(queued or send failed).")
+                return False
             # Plan-only symbol outside the watched kline scopes: the
             # plan-stream sync in the caller is its price flow, as
             # before; no Spot aggTrade subscription is intended.
@@ -420,18 +433,24 @@ class PriceStreamer:
             if self.active_triggers_ref is None:
                 return False
             if f"{symbol}:{SPOT}" not in self.active_triggers_ref and symbol in self._subscribed_spot:
-                await self.spot_client.update_subscriptions(list(self._subscribed_spot - {symbol}))
+                removed = await self.spot_client.update_subscriptions(
+                    list(self._subscribed_spot - {symbol}))
+                if removed is not True:
+                    return False  # desired set kept; sweep retries
                 self._subscribed_spot.discard(symbol)
             return True
         return False
 
-    async def _maybe_unsubscribe(self, symbol: str) -> None:
+    async def _maybe_unsubscribe(self, symbol: str) -> bool:
         """
         يُلغي الاشتراك من رمز فقط إذا لم يعد له triggers نشطة.
         يستخدم active_triggers_ref بدلاً من DB.
+        Returns the client's actual result when a removal was sent;
+        True when nothing needed removing, False when the removal
+        could not be executed (desired set kept for the sweep).
         """
         if self.active_triggers_ref is None:
-            return
+            return False
         # فحص: هل لا يزال الرمز في active_triggers؟
         still_needed = any(
             key.startswith(f"{symbol}:") and (not self.spot_enabled or venue_of_key(key) != SPOT)
@@ -439,12 +458,15 @@ class PriceStreamer:
         )
         if not still_needed and symbol in self._subscribed_symbols:
             remaining = self._subscribed_symbols - {symbol}
-            await self.client.update_subscriptions(list(remaining))
+            removed = await self.client.update_subscriptions(list(remaining))
+            if removed is not True:
+                return False
             self._subscribed_symbols.discard(symbol)
             log.info(
                 "PriceStreamer: [Pub/Sub] unsubscribed from %s (no active triggers).",
                 symbol,
             )
+        return True
 
     # ─────────────────────────────────────────────────────────────
     # Safety Sweep — كل 5 دقائق من الذاكرة
@@ -474,18 +496,25 @@ class PriceStreamer:
                         else:
                             needed.add(symbol)
 
-                if self.spot_client is not None and needed_spot != self._subscribed_spot:
-                    log.info("PriceStreamer: [Safety Sweep] syncing Spot subscriptions (%d needed, %d subscribed).",
-                             len(needed_spot), len(self._subscribed_spot))
+                # Always re-ask the client, not only on a set change:
+                # a queued/failed send stays pending in the client and
+                # this call is what resends it (no wire send when
+                # nothing is pending). Desired sets update regardless;
+                # they are intent, never proof of subscription.
+                if self.spot_client is not None and (needed_spot or self._subscribed_spot):
+                    if needed_spot != self._subscribed_spot:
+                        log.info("PriceStreamer: [Safety Sweep] syncing Spot subscriptions (%d needed, %d subscribed).",
+                                 len(needed_spot), len(self._subscribed_spot))
                     await self.spot_client.update_subscriptions(list(needed_spot))
                     self._subscribed_spot = needed_spot
 
-                if needed != self._subscribed_symbols:
-                    log.info(
-                        "PriceStreamer: [Safety Sweep] syncing subscriptions "
-                        "(%d needed, %d subscribed).",
-                        len(needed), len(self._subscribed_symbols),
-                    )
+                if needed or self._subscribed_symbols:
+                    if needed != self._subscribed_symbols:
+                        log.info(
+                            "PriceStreamer: [Safety Sweep] syncing subscriptions "
+                            "(%d needed, %d subscribed).",
+                            len(needed), len(self._subscribed_symbols),
+                        )
                     await self.client.update_subscriptions(list(needed))
                     self._subscribed_symbols = needed
 

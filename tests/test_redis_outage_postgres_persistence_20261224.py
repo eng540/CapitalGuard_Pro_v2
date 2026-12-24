@@ -123,6 +123,7 @@ async def test_required_symbol_event_proven_by_inprocess_listener(monkeypatch):
 
     async def handler(action, symbol, market):
         received.append((action, symbol, market))
+        return True  # explicit acknowledgement; silence is not success
 
     symbol_events.register(asyncio.get_running_loop(), handler)
     try:
@@ -155,7 +156,7 @@ async def test_streamer_handles_inprocess_symbol_event():
     streamer.spot_client = None
     streamer._subscribed_symbols = set()
     streamer.client = MagicMock()
-    streamer.client.update_subscriptions = AsyncMock()
+    streamer.client.update_subscriptions = AsyncMock(return_value=True)
     await streamer._handle_symbol_event("ADD", "ethusdt", "Futures")
     assert streamer._subscribed_symbols == {"ETHUSDT"}
     streamer.client.update_subscriptions.assert_awaited_once_with(["ETHUSDT"])

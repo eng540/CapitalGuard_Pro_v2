@@ -6,26 +6,39 @@ live in the existing PostgreSQL database when Redis does not answer;
 no sixth service, no external dependency. Payload is the same JSON
 codec text the Redis backend stored.
 
-Rollback lifecycle (state is preserved, never dropped):
-- upgrade (fresh): create ``telegram_persistence_entries`` only. No
-  archive table exists at head, so schema parity on a fresh database
-  and on a downgrade/re-upgrade cycle is identical.
-- upgrade with an archive (left by a downgrade): restore its rows
-  into the main table (a row already there is newer and wins), then
-  DROP the archive -- consumed, never left behind. This includes the
-  sticky backend-selection marker, so a re-upgraded Core keeps
-  PostgreSQL as its state store instead of reselecting Redis on ping.
-- downgrade: the previous release refuses this schema revision, so
-  rolling back means downgrading with THIS binary first. That
-  downgrade archives every entry (marker included) into
-  ``telegram_persistence_entries_archive`` and only then drops the
-  main table; with no entries no archive is created, so a full
-  downgrade to base leaves no table behind. The previous release
-  does not read the archive (it needs a working Redis); the archived
-  state is preserved untouched until a re-upgrade restores it.
-- repeated downgrade (main already absent): no-op; an existing
-  archive is untouched.
+Rollback lifecycle (the previous release reads ONLY Redis, in the
+``ptb:v2:*`` layout, and refuses to start without a working Redis --
+so a preserving rollback must put the state back there, not in a
+PostgreSQL archive the old release cannot read):
+- upgrade (fresh): create ``telegram_persistence_entries`` only, so
+  schema parity on a fresh database and on a downgrade/re-upgrade
+  cycle is identical.
+- upgrade with a legacy archive (left by the earlier archive-only
+  downgrade): restore its rows into the main table (a row already
+  there is newer and wins), then DROP the archive -- consumed, never
+  left behind. This includes the sticky backend-selection marker.
+- downgrade with entries (main and/or legacy archive): export every
+  entry to Redis in the exact layout the previous release reads
+  (``ptb:v2:bot_data``/``callback_data`` plain keys,
+  ``ptb:v2:chat_data``/``user_data``/``conversations`` hashes, same
+  codec payload bytes), clearing stale ``ptb:v2:*`` keys first so
+  entries deleted in PostgreSQL cannot resurrect, and verify by
+  reading every key back. Only after that verified export are the
+  PostgreSQL tables dropped; the sticky marker is not exported, so
+  a later re-upgrade reselects Redis and keeps reading the state
+  the old release maintained meanwhile -- one copy, no divergence.
+  If REDIS_URL is unset or Redis does not answer, the downgrade
+  REFUSES (raises before dropping anything): the state stays in
+  PostgreSQL instead of being lost, and the previous release could
+  not start without that Redis anyway. A partial Redis write on a
+  failed export is harmless for the same reason: PostgreSQL remains
+  authoritative and a retried downgrade re-exports wholesale.
+- downgrade with no entries: nothing to preserve; drop the empty
+  table(s), leave no archive behind, and do not touch Redis (with
+  no transition recorded, Redis was the store all along).
 """
+import os
+
 import sqlalchemy as sa
 from alembic import op
 
@@ -33,6 +46,19 @@ revision = '20261224_telegram_persistence'
 down_revision = '20261223c_outputs_c_box'
 branch_labels = None
 depends_on = None
+
+# The exact layout the previous release's RedisPersistence reads.
+_PLAIN_KEYS = {
+    'bot_data': 'ptb:v2:bot_data',
+    'callback_data': 'ptb:v2:callback_data',
+}
+_HASH_KEYS = {
+    'chat_data': 'ptb:v2:chat_data',
+    'user_data': 'ptb:v2:user_data',
+    'conversations': 'ptb:v2:conversations',
+}
+_MARKER_NAMESPACE = '__backend__'
+
 
 def _columns():
     return (
@@ -51,9 +77,10 @@ def upgrade():
     if not inspector.has_table('telegram_persistence_entries'):
         op.create_table('telegram_persistence_entries', *_columns())
     if inspector.has_table('telegram_persistence_entries_archive'):
-        # Restore state archived by a downgrade, then DROP the archive:
-        # consumed means gone, not left behind a schema parity check.
-        # A row already in the main table is newer and wins.
+        # Restore state archived by the earlier archive-only downgrade,
+        # then DROP the archive: consumed means gone, not left behind
+        # a schema parity check. A row already in the main table is
+        # newer and wins.
         op.execute(sa.text(
             "INSERT INTO telegram_persistence_entries"
             " (namespace, entry_key, payload, updated_at)"
@@ -66,30 +93,90 @@ def upgrade():
         op.drop_table('telegram_persistence_entries_archive')
 
 
+def _export_to_redis(entries):
+    """Write entries where the previous release reads them, verified.
+
+    entries: {(namespace, entry_key): payload_text}, marker excluded
+    by the caller. Raises (refusing the downgrade) when Redis is
+    unavailable, an entry's namespace has no old-release layout, or
+    the read-back does not match exactly.
+    """
+    plain = {}
+    hashes = {key: {} for key in _HASH_KEYS.values()}
+    for (namespace, entry_key), payload in entries.items():
+        data = payload.encode('utf-8')
+        if namespace in _PLAIN_KEYS:
+            plain[_PLAIN_KEYS[namespace]] = data
+        elif namespace in _HASH_KEYS:
+            hashes[_HASH_KEYS[namespace]][entry_key.encode('utf-8')] = data
+        else:
+            raise RuntimeError(
+                'Telegram persistence downgrade refused: entry namespace '
+                f'{namespace!r} has no layout the previous release reads; '
+                'state left in PostgreSQL, nothing dropped.')
+    url = os.environ.get('REDIS_URL')
+    if not url:
+        raise RuntimeError(
+            'Telegram persistence downgrade refused: REDIS_URL is not set, '
+            'so state cannot be exported where the previous release '
+            'reads it; state left in PostgreSQL, nothing dropped.')
+    import redis
+    try:
+        client = redis.from_url(url, decode_responses=False,
+                                socket_connect_timeout=2.0,
+                                socket_timeout=2.0)
+        client.ping()
+        # Clear stale keys first: an entry deleted in PostgreSQL must
+        # not resurrect from the pre-transition Redis copy.
+        for key in list(_PLAIN_KEYS.values()) + list(_HASH_KEYS.values()):
+            client.delete(key)
+        for key, data in plain.items():
+            client.set(key, data)
+        for key, fields in hashes.items():
+            for field, data in fields.items():
+                client.hset(key, field, data)
+        for key in _PLAIN_KEYS.values():
+            if client.get(key) != plain.get(key):
+                raise RuntimeError(
+                    'Telegram persistence downgrade refused: Redis '
+                    f'read-back mismatch on {key}; state left in '
+                    'PostgreSQL, nothing dropped.')
+        for key, fields in hashes.items():
+            if client.hgetall(key) != fields:
+                raise RuntimeError(
+                    'Telegram persistence downgrade refused: Redis '
+                    f'read-back mismatch on {key}; state left in '
+                    'PostgreSQL, nothing dropped.')
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        # Type only: the URL can embed credentials.
+        raise RuntimeError(
+            'Telegram persistence downgrade refused: Redis did not '
+            f'answer ({type(exc).__name__}), so state cannot be '
+            'exported where the previous release reads it; state left '
+            'in PostgreSQL, nothing dropped.') from exc
+
+
 def downgrade():
     bind = op.get_bind()
     inspector = sa.inspect(bind)
-    if not inspector.has_table('telegram_persistence_entries'):
-        return  # Nothing to lose; an existing archive stays untouched.
-    rows = bind.execute(sa.text(
-        "SELECT count(*) FROM telegram_persistence_entries")).scalar()
-    if rows:
-        if not inspector.has_table('telegram_persistence_entries_archive'):
-            op.create_table('telegram_persistence_entries_archive', *_columns())
-        # Archive before dropping: the rows being downgraded away are
-        # the newest state and win over any older archived row with
-        # the same key; archive-only rows are kept.
-        op.execute(sa.text(
-            "DELETE FROM telegram_persistence_entries_archive"
-            " WHERE EXISTS ("
-            "  SELECT 1 FROM telegram_persistence_entries AS current"
-            "  WHERE current.namespace ="
-            "   telegram_persistence_entries_archive.namespace"
-            "  AND current.entry_key ="
-            "   telegram_persistence_entries_archive.entry_key)"))
-        op.execute(sa.text(
-            "INSERT INTO telegram_persistence_entries_archive"
-            " (namespace, entry_key, payload, updated_at)"
-            " SELECT namespace, entry_key, payload, updated_at"
-            " FROM telegram_persistence_entries"))
-    op.drop_table('telegram_persistence_entries')
+    tables = [table for table in ('telegram_persistence_entries_archive',
+                                  'telegram_persistence_entries')
+              if inspector.has_table(table)]
+    if not tables:
+        return  # Nothing to lose.
+    # Legacy archive first, main table over it: main rows are newer.
+    entries = {}
+    for table in tables:
+        for namespace, entry_key, payload in bind.execute(sa.text(
+                f'SELECT namespace, entry_key, payload FROM {table}')):
+            entries[(namespace, entry_key)] = payload
+    if entries:
+        # Export (marker excluded: it is this release's selection
+        # record, not PTB state) and verify BEFORE dropping; a
+        # refusal here leaves every table untouched.
+        _export_to_redis({key: payload for key, payload in entries.items()
+                          if key[0] != _MARKER_NAMESPACE})
+    for table in tables:
+        op.drop_table(table)

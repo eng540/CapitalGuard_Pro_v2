@@ -68,9 +68,11 @@ async def publish_and_wait(action: str, symbol: str, market: str,
     """Deliver and await each handler's result; return listener count.
 
     Raises the handler's own exception, RuntimeError when a handler
-    reports the subscription was not executed (explicit False), or
-    TimeoutError when a handler does not finish within ``timeout`` --
-    a required handoff must never call scheduling success.
+    does not explicitly report the subscription executed (only an
+    exact True is an acknowledgement; False/None/anything else is
+    not), or TimeoutError when a handler does not finish within
+    ``timeout`` -- a required handoff must never call scheduling,
+    or a silent handler, success.
     """
     with _lock:
         listeners = list(_listeners)
@@ -93,7 +95,7 @@ async def publish_and_wait(action: str, symbol: str, market: str,
     for result in results:
         if isinstance(result, BaseException):
             raise result
-        if result is False:
+        if result is not True:
             raise RuntimeError(
                 f"Symbol subscription not executed for {symbol} ({market})")
     return len(futures)

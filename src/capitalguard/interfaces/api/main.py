@@ -78,6 +78,7 @@ def validate_telegram_webhook_secret(secret: str | None) -> str:
 from capitalguard.infrastructure.telegram_persistence import (  # noqa: E402
     PostgresPersistence,
     RedisPersistence,
+    _PersistenceCodec,
     build_startup_persistence,
 )
 from capitalguard.infrastructure.telegram_persistence import dump_persistence as _dump_persistence  # noqa: E402

@@ -271,8 +271,10 @@ async def _publish_symbol_event(asset: str, market: str, action: str = "ADD", *,
     scheduling alone is not success, so a subscription that raises,
     reports not-executed, or does not finish within the bound fails
     the handoff (indexing then reports failure and the native
-    recommendation stays shadow for the existing retry). Required
-    still raises when NO listener accepted the event anywhere.
+    recommendation stays shadow for the existing retry). A Redis
+    subscriber count is NOT that acknowledgement: with no local
+    handler result a required handoff fails even when Redis reports
+    listeners, because none of them proved the subscription executed.
     """
     symbol = (asset or "").upper()
     market_name = market or "Futures"
@@ -282,7 +284,6 @@ async def _publish_symbol_event(asset: str, market: str, action: str = "ADD", *,
             action, symbol, market_name, timeout=timeout_seconds)
     else:
         delivered = symbol_events.publish(action, symbol, market_name)
-    subscribers = 0
     try:
         import os
         url = os.getenv("REDIS_URL")
@@ -292,17 +293,21 @@ async def _publish_symbol_event(asset: str, market: str, action: str = "ADD", *,
                 url, decode_responses=True,
                 socket_connect_timeout=2.0, socket_timeout=2.0)
             try:
-                subscribers = await client.publish(
+                # Additional transport for a second process only; its
+                # subscriber count never substitutes for the local
+                # handler's acknowledgement above.
+                await client.publish(
                     "cg:symbol_update",
                     json.dumps({"action": action, "symbol": symbol, "market": market_name}))
             finally:
                 await client.aclose()
     except Exception as _exc:
-        if required and not delivered:
-            raise
         _log_swallowed(logger, "creation_service:104", _exc, level=logging.WARNING)
-    if required and not delivered and not subscribers:
-        raise RuntimeError("No listener for native symbol follow-up")
+    if required and not delivered:
+        raise RuntimeError(
+            "No in-process listener acknowledged the native symbol "
+            "follow-up (a Redis subscriber count is not an "
+            "acknowledgement)")
 
 
 class CreationService:

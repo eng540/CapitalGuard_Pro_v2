@@ -130,6 +130,14 @@ class BinanceWSClient:
         self._running = False
         self._connected: bool = False
         self._subscription_lock = asyncio.Lock()
+        # Desired symbols whose SUBSCRIBE has not actually been sent on
+        # the current socket (queued while disconnected, or a send that
+        # failed), and removals whose UNSUBSCRIBE send failed. A caller
+        # may only treat a symbol as subscribed when update_subscriptions
+        # returns True; anything pending keeps that result False and is
+        # resent on the next update instead of being forgotten.
+        self._pending_subscribe: Set[str] = set()
+        self._pending_unsubscribe: Set[str] = set()
         self._plan_kline_scopes = frozenset()
         self._plan_watch_symbols = frozenset()
         self._plan_kline_current = set()
@@ -308,8 +316,16 @@ class BinanceWSClient:
         self._plan_kline_verified.difference_update(delta)
         await self._mark_plan_socket_lost(delta)
 
-    async def update_subscriptions(self, new_symbols_list: List[str]) -> None:
-        """Diff and apply live SUBSCRIBE/UNSUBSCRIBE without reconnecting."""
+    async def update_subscriptions(self, new_symbols_list: List[str]) -> bool:
+        """Diff and apply live SUBSCRIBE/UNSUBSCRIBE without reconnecting.
+
+        Returns the actual subscription result: True only when the
+        socket is connected and every desired symbol's SUBSCRIBE (and
+        every removal's UNSUBSCRIBE) has actually been sent on it.
+        Queued-while-disconnected and failed sends return False and
+        stay pending, so the next update resends them; returning
+        normally is never, by itself, proof of subscription.
+        """
         new_symbols = {s.lower() for s in new_symbols_list}
         async with self._subscription_lock:
             previous = self.current_symbols
@@ -318,20 +334,40 @@ class BinanceWSClient:
                 self._clear_symbol_state(sym)
                 await self._emit({"control": "unsubscribed", "symbol": sym.upper()})
             self.current_symbols = new_symbols
+            self._pending_subscribe = (
+                (self._pending_subscribe | (new_symbols - previous))
+                & new_symbols)
+            self._pending_unsubscribe = (
+                (self._pending_unsubscribe | removed) - new_symbols)
 
             ws = self.ws
             if ws is None or not self._connected:
+                # Nothing is subscribed on a socket that does not exist:
+                # every desired symbol is pending until the connect
+                # replay (or a later update) actually sends it.
+                self._pending_subscribe = set(new_symbols)
+                self._pending_unsubscribe.clear()
                 log.debug("BinanceWSClient: not connected yet — queued %d symbols.", len(new_symbols))
-                return
+                return False
 
-            to_add = new_symbols - previous
-            for method, symbols, request_id in (("SUBSCRIBE", to_add, 1), ("UNSUBSCRIBE", removed, 2)):
+            success = True
+            to_add = set(self._pending_subscribe)
+            to_remove = set(self._pending_unsubscribe)
+            for method, symbols, request_id in (("SUBSCRIBE", to_add, 1), ("UNSUBSCRIBE", to_remove, 2)):
                 if symbols:
                     try:
                         await self._send_subscription(ws, method, symbols, request_id)
                     except Exception as exc:
+                        success = False
                         log.warning("%s send failed (%s)", method, type(exc).__name__)
+                    else:
+                        if method == "SUBSCRIBE":
+                            self._pending_subscribe -= symbols
+                        else:
+                            self._pending_unsubscribe -= symbols
             await self._sync_plan_kline(ws)
+            return bool(success and not self._pending_subscribe
+                        and not self._pending_unsubscribe)
 
     def _clear_symbol_state(self, symbol_lower: str) -> None:
         key = symbol_lower.upper()
@@ -373,6 +409,8 @@ class BinanceWSClient:
                             self.current_symbols & self._plan_watch_symbols)
                         if replay:
                             await self._send_subscription(ws, "SUBSCRIBE", replay, 1)
+                            self._pending_subscribe -= replay
+                        self._pending_unsubscribe.clear()
                         await self._sync_plan_kline(ws, fresh=True)
                         self.ws = ws
                         self._connected = True
@@ -439,6 +477,10 @@ class BinanceWSClient:
             finally:
                 self._connected = False
                 self.ws = None
+                # The dead socket held every subscription: all desired
+                # symbols are pending again until a replay resends them.
+                self._pending_subscribe = set(self.current_symbols)
+                self._pending_unsubscribe.clear()
                 watched_plan_symbols = self._plan_watch_symbols & self.current_symbols
                 self._plan_kline_current.clear()
                 self._plan_kline_verified.clear()

@@ -3,17 +3,19 @@
 1. Sticky backend: state saved in PostgreSQL while Redis is absent
    must survive a later startup after Redis answers again -- a
    successful ping alone never reselects the stale Redis store.
-2. Rollback: the previous release refuses the migrated schema, and
-   downgrading must archive (not drop) Telegram state; re-upgrade
-   restores it, and the rollback decision names that path.
-3. Price subscription: a required symbol handoff awaits the actual
-   subscription result without Redis, and surfaces failure when the
-   subscription raises, is not executed, or does not finish.
+2. Rollback: the previous release reads PTB state only from Redis
+   (ptb:v2:*), so downgrading must export the PostgreSQL entries to
+   that exact layout (verified by read-back) or refuse outright when
+   Redis does not answer -- never strand state in an unread archive.
+3. Price subscription: a required symbol handoff succeeds only on
+   the real WS client's actual subscription result (connected socket,
+   SUBSCRIBE actually sent); disconnected/queued and failed sends
+   fail it, a Redis subscriber count is not an acknowledgement, and
+   the tests drive the real client locally without Redis.
 """
 import asyncio
 import importlib.util
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import sqlalchemy as sa
@@ -125,7 +127,7 @@ def test_redis_still_used_before_any_transition(pg, monkeypatch):
     assert backend == "redis"
 
 
-# --- Blocker 2: rollback preserves state ---------------------------------
+# --- Blocker 2: rollback exports state where the old release reads it ---
 
 def _migration_module():
     path = (Path(__file__).resolve().parents[1]
@@ -145,7 +147,50 @@ def _run_migration(engine, fn):
             fn()
 
 
-def test_downgrade_archives_and_reupgrade_restores_state(tmp_path):
+class _OldReleaseRedis:
+    """Dict-backed Redis holding exactly the ptb:v2:* layout."""
+
+    def __init__(self, stale=False):
+        self.values = {}
+        self.hashes = {}
+        if stale:
+            self.values["ptb:v2:bot_data"] = b"stale-bot"
+            self.hashes["ptb:v2:user_data"] = {b"99": b"stale-user"}
+
+    def ping(self):
+        return True
+
+    def delete(self, key):
+        self.values.pop(key, None)
+        self.hashes.pop(key, None)
+
+    def set(self, key, value):
+        self.values[key] = value
+
+    def get(self, key):
+        return self.values.get(key)
+
+    def hset(self, key, field, value):
+        self.hashes.setdefault(key, {})[field] = value
+
+    def hget(self, key, field):
+        return self.hashes.get(key, {}).get(field)
+
+    def hgetall(self, key):
+        return dict(self.hashes.get(key, {}))
+
+
+def _install_redis(monkeypatch, fake):
+    import redis
+    monkeypatch.setenv("REDIS_URL", "redis://rollback-target/0")
+    monkeypatch.setattr(redis, "from_url", lambda *a, **k: fake)
+
+
+@pytest.mark.asyncio
+async def test_downgrade_exports_state_old_release_actually_reads(
+        tmp_path, monkeypatch):
+    from capitalguard.infrastructure.telegram_persistence import (
+        RedisPersistence, dump_persistence)
     engine = create_engine(f"sqlite:///{tmp_path}/mig.db")
     mig = _migration_module()
     _run_migration(engine, mig.upgrade)
@@ -153,43 +198,73 @@ def test_downgrade_archives_and_reupgrade_restores_state(tmp_path):
         conn.execute(sa.text(
             "INSERT INTO telegram_persistence_entries"
             " (namespace, entry_key, payload) VALUES"
-            " ('user_data', '42', 'new-state'),"
-            " ('__backend__', 'selection', 'marker')"))
+            " ('user_data', '42', :user), ('bot_data', '', :bot),"
+            " ('__backend__', 'selection', 'marker')"),
+            {"user": dump_persistence({"state": "new"}).decode(),
+             "bot": dump_persistence({"mode": "live"}).decode()})
 
-    # Rollback path: downgrade with this binary archives, never drops.
+    fake = _OldReleaseRedis(stale=True)
+    _install_redis(monkeypatch, fake)
     _run_migration(engine, mig.downgrade)
+
     inspector = sa.inspect(engine)
     assert not inspector.has_table("telegram_persistence_entries")
-    assert inspector.has_table("telegram_persistence_entries_archive")
-    with engine.connect() as conn:
-        rows = conn.execute(sa.text(
-            "SELECT namespace, entry_key, payload"
-            " FROM telegram_persistence_entries_archive"
-            " ORDER BY namespace")).fetchall()
-    assert rows == [("__backend__", "selection", "marker"),
-                    ("user_data", "42", "new-state")]
-
-    # Repeated downgrade is a no-op; the archive is untouched.
-    _run_migration(engine, mig.downgrade)
-    assert sa.inspect(engine).has_table(
-        "telegram_persistence_entries_archive")
-
-    # Re-upgrade restores every row (marker included, so startup
-    # stays on PostgreSQL) and consumes the archive.
-    _run_migration(engine, mig.upgrade)
-    inspector = sa.inspect(engine)
-    assert inspector.has_table("telegram_persistence_entries")
     assert not inspector.has_table("telegram_persistence_entries_archive")
+    # Read it back through the previous release's own layout/semantics:
+    # the exported state is there, stale pre-transition entries and
+    # the sticky marker are not.
+    old = RedisPersistence(fake)
+    assert await old.get_user_data() == {42: {"state": "new"}}
+    assert await old.get_bot_data() == {"mode": "live"}
+    assert fake.get("ptb:v2:bot_data") == dump_persistence({"mode": "live"})
+
+    # Re-upgrade after the rollback: no marker/archive resurrects
+    # PostgreSQL over the Redis state the old release maintained.
+    _run_migration(engine, mig.upgrade)
+    assert sa.inspect(engine).has_table("telegram_persistence_entries")
+    with engine.connect() as conn:
+        assert conn.execute(sa.text(
+            "SELECT count(*) FROM telegram_persistence_entries")
+        ).scalar() == 0
+
+
+def test_downgrade_refuses_and_preserves_state_without_redis(
+        tmp_path, monkeypatch):
+    engine = create_engine(f"sqlite:///{tmp_path}/mig-noredis.db")
+    mig = _migration_module()
+    _run_migration(engine, mig.upgrade)
+    with engine.begin() as conn:
+        conn.execute(sa.text(
+            "INSERT INTO telegram_persistence_entries"
+            " (namespace, entry_key, payload) VALUES"
+            " ('user_data', '42', 'new-state')"))
+
+    # No REDIS_URL: refuse, drop nothing.
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    with pytest.raises(RuntimeError, match="downgrade refused"):
+        _run_migration(engine, mig.downgrade)
+    assert sa.inspect(engine).has_table("telegram_persistence_entries")
+
+    # Redis set but not answering: same refusal, state intact.
+    import redis
+
+    def dead(*a, **k):
+        raise ConnectionError("redis down")
+
+    monkeypatch.setenv("REDIS_URL", "redis://dead/0")
+    monkeypatch.setattr(redis, "from_url", dead)
+    with pytest.raises(RuntimeError, match="downgrade refused"):
+        _run_migration(engine, mig.downgrade)
     with engine.connect() as conn:
         rows = conn.execute(sa.text(
             "SELECT namespace, entry_key, payload"
-            " FROM telegram_persistence_entries"
-            " ORDER BY namespace")).fetchall()
-    assert rows == [("__backend__", "selection", "marker"),
-                    ("user_data", "42", "new-state")]
+            " FROM telegram_persistence_entries")).fetchall()
+    assert rows == [("user_data", "42", "new-state")]
 
 
-def test_empty_downgrade_leaves_no_archive(tmp_path):
+def test_empty_downgrade_leaves_no_archive_and_skips_redis(
+        tmp_path, monkeypatch):
+    monkeypatch.delenv("REDIS_URL", raising=False)
     engine = create_engine(f"sqlite:///{tmp_path}/mig2.db")
     mig = _migration_module()
     _run_migration(engine, mig.upgrade)
@@ -236,10 +311,10 @@ def _rollback_db(tmp_path, revision, table=None):
     return sessionmaker(bind=engine)()
 
 
-def test_rollback_decision_names_state_preserving_path(tmp_path):
+def test_rollback_decision_names_redis_export_path(tmp_path):
     from capitalguard.application.services import owner_controls as oc
     # Schema at the persistence revision, target predates it: refuse
-    # until downgraded, and name the archive/restore path.
+    # until downgraded, and name the export-to-Redis path.
     session = _rollback_db(
         tmp_path, "20261224_telegram_persistence",
         table="telegram_persistence_entries")
@@ -247,79 +322,169 @@ def test_rollback_decision_names_state_preserving_path(tmp_path):
         session, "20261220_owner_controls", _Scripts())
     assert decision["allowed"] is False
     assert "لا تُحذف بالخفض" in decision["reason"]
-    assert "telegram_persistence_entries_archive" in decision["reason"]
+    assert "ptb:v2:*" in decision["reason"]
 
 
-def test_rollback_allowed_after_downgrade_with_archived_state(tmp_path):
+def test_rollback_refused_while_state_stranded_in_postgres(tmp_path):
     from capitalguard.application.services import owner_controls as oc
+    # Already downgraded schema, but a legacy archive still holds
+    # state the target cannot read: refuse, naming the export path,
+    # instead of stranding it.
     session = _rollback_db(
         tmp_path, "20261220_owner_controls",
         table="telegram_persistence_entries_archive")
     decision = oc.rollback_decision(
         session, "20261220_owner_controls", _Scripts())
-    assert decision["allowed"] is True
-    assert "مؤرشفة لا تُحذف" in decision["reason"]
+    assert decision["allowed"] is False
+    assert "ptb:v2:*" in decision["reason"]
 
 
-# --- Blocker 3: awaited price subscription, failure shown -----------------
+# --- Blocker 3: actual subscription result from the real client ---------
 
-def _streamer(client):
+def _real_streamer():
+    """PriceStreamer wired to the REAL BinanceWSClient (no mocks of
+    the disputed path); only the socket object is a local stand-in."""
+    from capitalguard.infrastructure.market.ws_client import BinanceWSClient
     from capitalguard.infrastructure.sched.price_streamer import PriceStreamer
     streamer = PriceStreamer.__new__(PriceStreamer)
     streamer._running = True
     streamer.spot_client = None
+    streamer.spot_enabled = False
+    streamer.plan_evidence = None
+    streamer.active_triggers_ref = {}
     streamer._subscribed_symbols = set()
-    streamer.client = client
+    streamer._subscribed_spot = set()
+    streamer.client = BinanceWSClient()
     return streamer
 
 
+class _Socket:
+    def __init__(self, fail=False):
+        self.sent = []
+        self.fail = fail
+
+    async def send(self, raw):
+        if self.fail:
+            raise OSError("socket send failed")
+        import json
+        self.sent.append(json.loads(raw))
+
+
 @pytest.mark.asyncio
-async def test_required_handoff_awaits_actual_subscription_no_redis(monkeypatch):
+async def test_required_handoff_real_client_connected_send(monkeypatch):
     monkeypatch.delenv("REDIS_URL", raising=False)
     from capitalguard.application.services.creation_service import (
         _publish_symbol_event)
     from capitalguard.infrastructure.sched import symbol_events
 
-    subscribed = []
-
-    async def slow_subscribe(symbols):
-        await asyncio.sleep(0.05)  # scheduling alone would return first
-        subscribed.extend(symbols)
-
-    client = MagicMock()
-    client.update_subscriptions = AsyncMock(side_effect=slow_subscribe)
-    streamer = _streamer(client)
+    streamer = _real_streamer()
+    socket = _Socket()
+    streamer.client.ws = socket
+    streamer.client._connected = True
     symbol_events.register(asyncio.get_running_loop(),
                            streamer._handle_symbol_event)
     try:
         await _publish_symbol_event("BTCUSDT", "Futures", required=True)
-        # No sleep after the call: completion was awaited, so the
-        # price-flow subscription is already executed here.
-        assert streamer._subscribed_symbols == {"BTCUSDT"}
-        assert subscribed == ["BTCUSDT"]
     finally:
         symbol_events.unregister(streamer._handle_symbol_event)
+    assert socket.sent == [{"method": "SUBSCRIBE",
+                            "params": ["btcusdt@aggTrade"], "id": 1}]
 
 
 @pytest.mark.asyncio
-async def test_required_handoff_surfaces_subscription_failure(monkeypatch):
+async def test_required_handoff_real_client_disconnected_fails(monkeypatch):
     monkeypatch.delenv("REDIS_URL", raising=False)
     from capitalguard.application.services.creation_service import (
         _publish_symbol_event)
     from capitalguard.infrastructure.sched import symbol_events
 
-    client = MagicMock()
-    client.update_subscriptions = AsyncMock(
-        side_effect=RuntimeError("ws subscribe failed"))
-    streamer = _streamer(client)
+    streamer = _real_streamer()  # real client, no socket at all
     symbol_events.register(asyncio.get_running_loop(),
                            streamer._handle_symbol_event)
     try:
-        with pytest.raises(RuntimeError, match="ws subscribe failed"):
-            await _publish_symbol_event("ETHUSDT", "Futures", required=True)
-        assert streamer._subscribed_symbols == set()
+        with pytest.raises(RuntimeError, match="not executed"):
+            await _publish_symbol_event("BTCUSDT", "Futures", required=True)
     finally:
         symbol_events.unregister(streamer._handle_symbol_event)
+    # Queued for recovery, never claimed subscribed.
+    assert streamer.client.current_symbols == {"btcusdt"}
+    assert streamer.client._pending_subscribe == {"btcusdt"}
+
+
+@pytest.mark.asyncio
+async def test_required_handoff_real_client_send_failure_then_retry(
+        monkeypatch):
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    from capitalguard.application.services.creation_service import (
+        _publish_symbol_event)
+    from capitalguard.infrastructure.sched import symbol_events
+
+    streamer = _real_streamer()
+    socket = _Socket(fail=True)
+    streamer.client.ws = socket
+    streamer.client._connected = True
+    symbol_events.register(asyncio.get_running_loop(),
+                           streamer._handle_symbol_event)
+    try:
+        with pytest.raises(RuntimeError, match="not executed"):
+            await _publish_symbol_event("ETHUSDT", "Futures", required=True)
+        assert socket.sent == []
+        # The failed send stayed pending: the retry actually resends
+        # instead of reporting the queued symbol as subscribed.
+        socket.fail = False
+        await _publish_symbol_event("ETHUSDT", "Futures", required=True)
+    finally:
+        symbol_events.unregister(streamer._handle_symbol_event)
+    assert socket.sent == [{"method": "SUBSCRIBE",
+                            "params": ["ethusdt@aggTrade"], "id": 1}]
+    assert streamer.client._pending_subscribe == set()
+
+
+@pytest.mark.asyncio
+async def test_required_handoff_spot_real_client_disconnected(monkeypatch):
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    from capitalguard.application.services.creation_service import (
+        _publish_symbol_event)
+    from capitalguard.infrastructure.market.ws_client import (
+        BinanceSpotWSClient)
+    from capitalguard.infrastructure.sched import symbol_events
+
+    streamer = _real_streamer()
+    streamer.spot_client = BinanceSpotWSClient()  # real, disconnected
+    symbol_events.register(asyncio.get_running_loop(),
+                           streamer._handle_symbol_event)
+    try:
+        with pytest.raises(RuntimeError, match="not executed"):
+            await _publish_symbol_event("SOLUSDT", "Spot", required=True)
+    finally:
+        symbol_events.unregister(streamer._handle_symbol_event)
+
+
+@pytest.mark.asyncio
+async def test_redis_subscriber_count_is_not_an_acknowledgement(monkeypatch):
+    # No local handler at all, but Redis reports 3 subscribers: a
+    # required handoff must still fail -- none of them proved the
+    # subscription executed.
+    import sys
+    import types
+    from capitalguard.application.services.creation_service import (
+        _publish_symbol_event)
+    from capitalguard.infrastructure.sched import symbol_events
+    assert symbol_events.listener_count() == 0
+
+    class _Pub:
+        async def publish(self, channel, payload):
+            return 3
+
+        async def aclose(self):
+            pass
+
+    fake_asyncio_redis = types.SimpleNamespace(
+        from_url=lambda *a, **k: _Pub())
+    monkeypatch.setitem(sys.modules, "redis.asyncio", fake_asyncio_redis)
+    monkeypatch.setenv("REDIS_URL", "redis://somewhere/0")
+    with pytest.raises(RuntimeError, match="not an acknowledgement"):
+        await _publish_symbol_event("XRPUSDT", "Futures", required=True)
 
 
 @pytest.mark.asyncio
@@ -329,16 +494,14 @@ async def test_required_handoff_surfaces_not_executed(monkeypatch):
         _publish_symbol_event)
     from capitalguard.infrastructure.sched import symbol_events
 
-    client = MagicMock()
-    client.update_subscriptions = AsyncMock()
-    streamer = _streamer(client)
+    streamer = _real_streamer()
     streamer._running = False  # handler would silently no-op before
     symbol_events.register(asyncio.get_running_loop(),
                            streamer._handle_symbol_event)
     try:
         with pytest.raises(RuntimeError, match="not executed"):
             await _publish_symbol_event("SOLUSDT", "Futures", required=True)
-        client.update_subscriptions.assert_not_awaited()
+        assert streamer.client.current_symbols == set()
     finally:
         symbol_events.unregister(streamer._handle_symbol_event)
 
