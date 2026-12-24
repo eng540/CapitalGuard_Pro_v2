@@ -308,6 +308,17 @@ def declared_remainder_percent(targets) -> Decimal | None:
     return Decimal(100) - total
 
 
+# The ONE legacy policy for rows written before the 0.01% share-precision
+# refusal: the written share executes exactly as written in the event
+# ledger, and the open size is the stored NUMERIC(5,2) result of each
+# subtraction, quantized step by step. Every surface — execution, rerun
+# planners, notices, the record, advisory classifiers — derives terminal
+# state and any remainder promise from that stored result, never from the
+# raw written remainder alone. A stored 0.00 closes (99.999% leaves no
+# open remainder to promise); a stored positive remainder stays open
+# under the declared intention even when the written remainder was finer
+# (33.333% x3 stores 0.01%); an unstated share keeps the D rule. No path
+# may refuse to plan a legacy exit (stop included) for share precision.
 def stored_open_percent(value) -> Decimal:
     """The open size as the NUMERIC(5,2) column stores it.
 
@@ -355,6 +366,9 @@ def dust_close_applies(open_percent, targets) -> bool:
     exists — written shares totalling 100, or an unstated share (the D
     rule) — and a fully closed position (open at or below zero) always
     closes. The distinction is the declared intention, not the number.
+    Callers must pass the STORED open result (stored_open_after_shares),
+    never a raw written remainder: raw 0.001% is not an open remainder,
+    its stored result 0.00% is what closes.
     """
     try:
         open_value = Decimal(str(open_percent))

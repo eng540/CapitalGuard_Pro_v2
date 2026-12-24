@@ -557,7 +557,7 @@ export default function AnalystWorkspace() {
       <header className="cg-create-section-title"><h2 id="cg-create-summary-heading">ملخص مباشر</h2><span className="cg-create-status">{canPreview && selectedChannelIds.length ? "جاهز للمعاينة" : "قيد التحقق"}</span></header>
       <dl className="cg-create-summary">{[
         ["حصص الأهداف", `${targetTotal}%`],
-        ["البقية المعلنة", targetTotal < 100 ? `${Number((100 - targetTotal).toFixed(6))}% تبقى مفتوحة بعد الأهداف` : "لا بقية؛ الحصص كاملة"],
+        ["البقية المعلنة", parsedTargets.some(target => Number.isFinite(target.percent) && Math.abs(target.percent * 100 - Math.round(target.percent * 100)) > 1e-9) ? "حصة أدق من دقة الحفظ 0.01%؛ عدّلها قبل المعاينة، فلا وعد ببقية مفتوحة" : targetTotal < 100 ? `${Number((100 - targetTotal).toFixed(6))}% تبقى مفتوحة بعد الأهداف` : "لا بقية؛ الحصص كاملة"],
         ...(summaryRatio === null ? [] : [["العائد / المخاطرة", `${summaryRatio}R`]]),
         ...(summaryStopDistance === null ? [] : [["المسافة إلى الوقف", `${summaryStopDistance}%`]]),
       ].map(([label,value])=><div key={label}><dt>{label}</dt><dd><bdi>{value}</bdi></dd></div>)}</dl>

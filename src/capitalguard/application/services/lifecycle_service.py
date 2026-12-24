@@ -2330,7 +2330,16 @@ class LifecycleService:
                         trailing_fence.check_locked(s, rec_orm)
                     recorded_data = recorded.event_data if isinstance(recorded.event_data, dict) else {}
                     recorded_price = _to_decimal(recorded_data.get("price"))
-                    settle_price = recorded_price if recorded_price > 0 else price
+                    # No invented exit price: the recorded hit price, or
+                    # the written final-target level it recorded — never
+                    # the repeat callback's price. With neither provable,
+                    # the row is left for a provable settlement.
+                    written_price = _to_decimal(
+                        targets[target_index - 1].get("price")
+                        if isinstance(targets[target_index - 1], dict) else None)
+                    settle_price = recorded_price if recorded_price > 0 else written_price
+                    if not settle_price.is_finite() or settle_price <= 0:
+                        return
                     analyst_uid = str(rec_orm.analyst.telegram_user_id) if rec_orm.analyst else None
                     reason = ("PARTIAL_FINAL" if any(e.event_type == "PARTIAL" for e in rec_orm.events)
                               else "AUTO_FINAL")
@@ -3077,7 +3086,11 @@ class LifecycleService:
             if not isinstance(target, dict):
                 return False
             price, share = _to_decimal(target.get('price')), _to_decimal(target.get('close_percent'))
-            if not price.is_finite() or not share.is_finite() or not 0 < share <= 100 or not share_precision_is_storable(share):
+            # Legacy policy: a finer-than-stored written share never
+            # refuses the whole exit plan (stop included); it executes
+            # as written and the stored open result decides terminal
+            # state below, exactly as the scalar writer does.
+            if not price.is_finite() or not share.is_finite() or not 0 < share <= 100:
                 return False
             levels.append((index, price))
             shares[index] = share
@@ -3110,7 +3123,12 @@ class LifecycleService:
             exits.append({'price': data.get('contract_price', data.get('price')),
                           'pct': data.get('original_close_percent', data.get('lifecycle_close_percent'))})
         prior = position_result(basis_entry, rec.side, exits)
-        if exits and (exits_ledger_open_pct(prior) is None or _stored_open_size(prior['open_pct']) != rec.open_size_percent):
+        # The stored open size is the stepwise stored result of the prior
+        # shares (33.333% twice stores 33.34), not the raw ledger remainder
+        # quantized once (33.33) — the latter refused legacy exit plans.
+        _prior_stored = stored_open_after_shares(
+            Decimal(100), [exit_row['pct'] for exit_row in exits]) if exits else None
+        if exits and (exits_ledger_open_pct(prior) is None or _prior_stored != rec.open_size_percent):
             return False
         if not exits and rec.open_size_percent != Decimal(100):
             return False
@@ -3121,13 +3139,20 @@ class LifecycleService:
         # Compute the complete batch before writes: a malformed allocation must
         # not let a valid-looking prefix advance the checkpoint.
         remaining = prior['open_pct'] if exits else rec.open_size_percent
+        stored_remaining = rec.open_size_percent
         staged = []
         for item in plan:
             # Declared remainder (written shares below 100) stays open after
             # the final target here too; only a stop or a fully allocated
-            # position is terminal.
+            # position is terminal. Legacy finer shares classify by the
+            # stored open result of the share (99.999% stores 0.00 and is
+            # terminal; 33.333% x3 stores 0.01 and stays declared-open),
+            # never by the raw ledger remainder.
             _remainder = declared_remainder_percent(rec.targets)
-            terminal = item.kind == 'STOP' or (dust_close_applies(remaining - shares[item.target_index], rec.targets) or (
+            stored_before = stored_remaining
+            stored_after = (stored_open_after_shares(stored_before, [shares[item.target_index]])
+                            if item.kind == 'TARGET' else stored_before)
+            terminal = item.kind == 'STOP' or (dust_close_applies(stored_after, rec.targets) or (
                 rec.exit_strategy == ExitStrategyEnum.CLOSE_AT_FINAL_TP and item.target_index == len(levels)
                 and not (_remainder and _remainder > 0)
             ))
@@ -3136,8 +3161,9 @@ class LifecycleService:
             result = position_result(basis_entry, rec.side, exits)
             if exits_ledger_open_pct(result) is None or result['open_pct'] != remaining - allocated:
                 return False
-            staged.append((item, terminal, allocated, result))
+            staged.append((item, terminal, allocated, result, stored_before))
             remaining -= allocated
+            stored_remaining = stored_after
             if terminal:
                 break
         channels = [msg.telegram_channel_id for msg in self.repo.get_published_messages(session, rec.id)]
@@ -3145,7 +3171,7 @@ class LifecycleService:
             return False
         session.info.pop(FOLLOWER_NOTICES_KEY, None)
         last = None
-        for item, terminal_target, allocated, result in staged:
+        for item, terminal_target, allocated, result, stored_before in staged:
             observed, written = item.observation, item.written_price
             detail = {'revision': revision, 'sequence': observed.sequence, 'venue_ts_ms': observed.venue_ts_ms,
                       'contract_price': str(written), 'observation_price': str(observed.price)}
@@ -3160,7 +3186,11 @@ class LifecycleService:
                 self._stage_recommendation_target(session, rec, item.target_index, written, mode, detail)
                 note_timed_effect(f'TP{item.target_index}_HIT', observed)
                 if not terminal_target:
-                    rec.open_size_percent = _stored_open_size(result['open_pct'] + allocated)
+                    # The partial writer subtracts from the stored open
+                    # size before this share; deriving it back from the
+                    # raw ledger remainder would mis-store legacy finer
+                    # shares (33.34 before the third 33.333%, not 33.33).
+                    rec.open_size_percent = stored_before
                     _, _, partial = self._stage_recommendation_partial(
                         session, rec, allocated, written, mode=mode, evidence={**detail, **accounting, 'price': str(written)},
                     )
@@ -3937,7 +3967,12 @@ class LifecycleService:
         open_size = Decimal("100")
         for idx in sorted(tps):
             cp = close_percents[idx - 1] if 0 < idx <= len(close_percents) else Decimal("0")
-            open_size -= _to_decimal(cp)
+            # Legacy policy: classify by the stored open result of each
+            # share, as the live writer stores it — a raw 0.001%
+            # remainder (99.999%) stores 0.00 and would close, while
+            # 33.333% x3 stores 0.01 and stays declared-open.
+            _stored = stored_open_after_shares(open_size, [_to_decimal(cp)])
+            open_size = _stored if _stored is not None else open_size - _to_decimal(cp)
             if (idx >= len(close_percents) and not _declared_open) or dust_close_applies(
                     open_size, _targets):
                 return {"reject": "WOULD_CLOSE", "entry": entry, "tps": tps_list}
@@ -4023,11 +4058,17 @@ class LifecycleService:
                         and _to_decimal(trade.open_size_percent) == 0):
                     recorded_data = recorded.event_data if isinstance(recorded.event_data, dict) else {}
                     recorded_price = _to_decimal(recorded_data.get("price"))
-                    settle_price = recorded_price if recorded_price > 0 else price
                     try:
                         target_info = targets[target_index - 1]
                     except (IndexError, TypeError):
                         target_info = {}
+                    # No invented exit price: recorded hit price, or the
+                    # written final-target level — never the callback's.
+                    written_price = _to_decimal(
+                        target_info.get("price") if isinstance(target_info, dict) else None)
+                    settle_price = recorded_price if recorded_price > 0 else written_price
+                    if settle_price <= 0:
+                        return
                     recorded_amount = _to_decimal(recorded_data.get("amount"))
                     final_pct = (recorded_amount if recorded_amount > 0
                                  else _to_decimal(target_info.get("close_percent", 0))

@@ -103,6 +103,8 @@ def _trade(session, tg_id, ref, targets, *, open_size="100", **kw):
 def test_stored_result_derivation_matches_the_writers():
     assert stored_open_after_shares(Decimal("100"), [Decimal("99.999")]) == Decimal("0.00")
     assert stored_open_after_shares(
+        Decimal("100"), [Decimal("50"), Decimal("49.999")]) == Decimal("0.00")
+    assert stored_open_after_shares(
         Decimal("100"), [Decimal("33.333")] * 3) == Decimal("0.01")
     assert stored_open_after_shares(Decimal("100"), [Decimal("99.95")]) == Decimal("0.05")
     assert stored_open_after_shares(Decimal("0.00"), []) == Decimal("0.00")
@@ -344,3 +346,137 @@ async def test_personal_trade_legacy_99999_closes_without_promise(
     fresh = db_session.get(UserTrade, trade_id)
     assert fresh.status == UserTradeStatusEnum.CLOSED
     assert Decimal(str(fresh.open_size_percent)) == Decimal("0")
+
+
+def test_advisory_planners_classify_by_stored_result_not_raw_remainder():
+    """Rerun/advisory classifiers share the legacy policy: 99.999% stores
+    0.00 and is terminal at the final target even on a legacy
+    MANUAL_CLOSE_ONLY row; 33.333% x3 stores 0.01, stays declared-open,
+    and a later stop still plans (precision never disables the stop)."""
+    from datetime import timedelta
+
+    from capitalguard.application.services.alert_service import AlertService
+    from capitalguard.application.services.stale_recommendation_closure_service import (
+        terminal_replay_plan,
+    )
+
+    start = datetime(2026, 12, 24, tzinfo=timezone.utc)
+
+    def candle(minute, *, open_, high, low, close):
+        return SimpleNamespace(
+            open_time=start + timedelta(minutes=minute), open=Decimal(open_),
+            high=Decimal(high), low=Decimal(low), close=Decimal(close))
+
+    def plan(targets, candles):
+        alert = AlertService.__new__(AlertService)
+        trigger = dict(side="LONG", entry=Decimal(ENTRY), stop_loss=Decimal(STOP),
+                       order_type="LIMIT", targets=targets,
+                       status=RecommendationStatusEnum.ACTIVE, processed_events=set())
+        terms = dict(order_type="LIMIT", stop_loss=STOP,
+                     exit_strategy="MANUAL_CLOSE_ONLY", targets=targets,
+                     profit_stop_active=False)
+        return terminal_replay_plan(alert, trigger, terms, candles, Decimal(100))
+
+    legacy_plan, refusal = plan(
+        LEGACY, (candle(0, open_=ENTRY, high=TP1, low="47000", close="48500"),))
+    assert refusal is None
+    assert [effect[0] for effect in legacy_plan] == ["TARGET", "FINAL_TARGET"]
+
+    thirds = [{"price": TP1, "close_percent": "33.333"},
+              {"price": TP2, "close_percent": "33.333"},
+              {"price": TP3, "close_percent": "33.333"}]
+    open_plan, refusal = plan(thirds, (
+        candle(0, open_=ENTRY, high=TP1, low="47000", close="48500"),
+        candle(1, open_="48500", high=TP2, low="48000", close="49400"),
+        candle(2, open_="49400", high=TP3, low="49000", close="50300"),
+    ))
+    assert refusal is None and open_plan == ()
+    stop_plan, refusal = plan(thirds, (
+        candle(0, open_=ENTRY, high=TP1, low="47000", close="48500"),
+        candle(1, open_="48500", high=TP2, low="48000", close="49400"),
+        candle(2, open_="49400", high=TP3, low="49000", close="50300"),
+        candle(3, open_="46700", high="47000", low="46600", close="46750"),
+    ))
+    assert refusal is None
+    assert [effect[0] for effect in stop_plan] == ["TARGET", "TARGET", "TARGET", "STOP"]
+
+
+def test_personal_retro_classifier_uses_stored_result(db_session):
+    """The retro would-close classifier: 99.999% would close (stored
+    0.00), 33.333% x3 would not (stored 0.01 declared-open)."""
+    at = datetime(2026, 12, 24, tzinfo=timezone.utc)
+    legacy = LifecycleService.personal_retro_plan(
+        db_session, 999001, 1, at,
+        {"status": "ENDED", "reason": "TARGET_REACHED",
+         "tp_events": [{"index": 1, "price": Decimal(TP1), "at": at}]},
+        [Decimal("99.999")])
+    assert legacy["reject"] == "WOULD_CLOSE"
+    thirds = LifecycleService.personal_retro_plan(
+        db_session, 999002, 1, at,
+        {"status": "ENDED", "reason": "TARGET_REACHED",
+         "tp_events": [{"index": i, "price": Decimal(p), "at": at}
+                       for i, p in ((1, TP1), (2, TP2), (3, TP3))]},
+        [Decimal("33.333")] * 3)
+    assert thirds["reject"] is None
+
+
+@pytest.mark.asyncio
+async def test_native_ordinary_plan_stop_not_refused_by_legacy_share(
+        db_session):
+    """The native ordinary exit planner used to refuse the whole plan —
+    stop included — for a finer-than-stored share. It now plans the stop
+    (and a terminal final target) under the stored-result policy."""
+    _user, rec = _rec(db_session, 832007, "REC-ELEG/7", LEGACY)
+    rec.native_order_kind = "BREAKOUT"
+    rec.profit_stop_active = False
+    rec.profit_stop_mode = "NONE"
+    db_session.add(RecommendationEvent(
+        recommendation_id=rec.id, event_type="ACTIVATED",
+        event_data={"revision": "rev-legacy", "mode": "NATIVE_BREAKOUT",
+                    "contract_price": ENTRY}))
+    db_session.commit()
+    life = _life([])
+    checkpoint = SimpleNamespace(sequence=0, venue_ts_ms=0, price=Decimal(ENTRY))
+    stop_item = SimpleNamespace(
+        kind="STOP", target_index=None, written_price=Decimal(STOP),
+        observation=SimpleNamespace(sequence=1, venue_ts_ms=1000,
+                                    price=Decimal(STOP)))
+
+    def planner(*, points, side, stop, pending_targets):
+        if not points or points == (checkpoint,):
+            return []
+        return [stop_item]
+
+    applied = await life._stage_native_ordinary_exits(
+        db_session, rec, "rev-legacy", {}, "2026-12-24T09:00:00+00:00",
+        "digest", (stop_item.observation,), checkpoint,
+        lambda obs: {"sequence": obs.sequence}, planner)
+    assert applied is True
+    assert rec.status == RecommendationStatusEnum.CLOSED
+    close = db_session.query(RecommendationEvent).filter_by(
+        recommendation_id=rec.id, event_type="FINAL_CLOSE").one()
+    assert close.event_data["reason"] == "SL_HIT"
+    assert Decimal(str(rec.exit_price)) == Decimal(STOP)
+
+
+@pytest.mark.asyncio
+async def test_stuck_settlement_never_invents_exit_price(db_session, monkeypatch):
+    """Recorded final target without a recorded price settles at the
+    written target level, never at the repeat callback's price."""
+    _user, rec = _rec(db_session, 832008, "REC-ELEG/8", LEGACY, open_size="0.00")
+    db_session.add_all([
+        RecommendationEvent(recommendation_id=rec.id, event_type="TP1_HIT",
+                            event_data={"mode": "AUTO"}),
+        RecommendationEvent(recommendation_id=rec.id, event_type="PARTIAL",
+                            event_data={"price": float(TP1),
+                                        "lifecycle_close_percent": 99.999,
+                                        "mode": "AUTO"}),
+    ])
+    db_session.commit()
+    life = _life([])
+    monkeypatch.setattr(ls_mod, "session_scope", _scope_for(db_session))
+    await life.process_tp_hit_event(rec.id, 1, Decimal("49999"))
+    db_session.expire_all()
+    fresh = db_session.get(Recommendation, rec.id)
+    assert fresh.status == RecommendationStatusEnum.CLOSED
+    assert Decimal(str(fresh.exit_price)) == Decimal(TP1)
