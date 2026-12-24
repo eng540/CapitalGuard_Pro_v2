@@ -108,49 +108,52 @@ async def test_live_client_to_real_notifier_paths_are_venue_isolated_and_do_not_
         monkeypatch.setattr(client, 'start', lambda callback, client=client: register(client, callback))
     monkeypatch.setattr(streamer, '_startup_sequence', AsyncMock())
     streamer.start(asyncio.get_running_loop())
-    await asyncio.sleep(0)
-    monkeypatch.setattr(TelegramNotifier, '_init_bot_info', AsyncMock())
-    services = build_services()
-    notifier = services['notifier']
-    alert = services['alert_service']
-    assert services['publication_outbox_service'].notifier is notifier
-    assert notifier.card_quote_reader.__self__ is alert
-    notifier._bot_username = 'TestBot'
-    notifier._send_text = AsyncMock(return_value=(-301, 42))
-    notifier._edit_text = AsyncMock(return_value=True)
-    spot, futures = _rec(market='Spot'), _rec(market='Futures')
-    stamp = int(datetime.now(timezone.utc).timestamp() * 1000)
-    assert await notifier.edit_recommendation_card_by_ids(-301, 42, spot)
-    # Face 2k: no observed/current price on the channel card at all.
-    assert 'السعر المرصود' not in notifier._edit_text.await_args.args[2]
-    alert.streamer = streamer
-    native_tick = dict(symbol='BTCUSDT', price='92', venue_ts=stamp, replay=False)
-    await streamer.client._emit(dict(native_tick, price='97'))
-    await streamer.spot_client._emit(native_tick)
-    await streamer.spot_client._emit(dict(native_tick, price='99', replay=True))
-    await streamer.spot_client._emit(dict(native_tick, price='99', venue_ts=None))
-    await streamer.spot_client._emit(dict(native_tick, price='99', venue_ts=stamp-12000))
-    await streamer.spot_client._emit(dict(native_tick, price='99', venue_ts=stamp+12000))
-    await streamer.spot_client._emit(dict(native_tick, price='99', venue_ts=stamp-1))
-    await streamer.spot_client._emit(dict(native_tick, price='87', symbol='ETHUSDT'))
-    assert await notifier.post_to_channel(-301, spot) == (-301, 42)
-    assert 'السعر المرصود' not in notifier._send_text.await_args.args[1]
-    assert await notifier.edit_recommendation_card_by_ids(-301, 42, spot)
-    assert 'السعر المرصود' not in notifier._edit_text.await_args.args[2]
-    assert await notifier.edit_recommendation_card_by_ids(-301, 42, futures)
-    assert 'السعر المرصود' not in notifier._edit_text.await_args.args[2]
-    assert await notifier.edit_recommendation_card_by_ids(-301, 42, _rec(market=None))
-    assert 'السعر المرصود' not in notifier._edit_text.await_args.args[2]
-    await streamer.spot_client._emit({'control': 'resync_start', 'symbol': 'BTCUSDT'})
-    await streamer.spot_client._emit(dict(native_tick, replay=True))
-    assert await notifier.post_to_channel(-301, spot) == (-301, 42)
-    assert 'السعر المرصود' not in notifier._send_text.await_args.args[1]
-    assert await notifier.edit_recommendation_card_by_ids(-301, 42, spot)
-    assert 'السعر المرصود' not in notifier._edit_text.await_args.args[2]
-    assert await notifier.edit_recommendation_card_by_ids(-301, 42, futures)
-    assert 'السعر المرصود' not in notifier._edit_text.await_args.args[2]
-    assert streamer.price_queue.qsize() == 10  # display observer did not suppress routing
-    provider.assert_not_awaited()
+    try:
+        await asyncio.sleep(0)
+        monkeypatch.setattr(TelegramNotifier, '_init_bot_info', AsyncMock())
+        services = build_services()
+        notifier = services['notifier']
+        alert = services['alert_service']
+        assert services['publication_outbox_service'].notifier is notifier
+        assert notifier.card_quote_reader.__self__ is alert
+        notifier._bot_username = 'TestBot'
+        notifier._send_text = AsyncMock(return_value=(-301, 42))
+        notifier._edit_text = AsyncMock(return_value=True)
+        spot, futures = _rec(market='Spot'), _rec(market='Futures')
+        stamp = int(datetime.now(timezone.utc).timestamp() * 1000)
+        assert await notifier.edit_recommendation_card_by_ids(-301, 42, spot)
+        # Face 2k: no observed/current price on the channel card at all.
+        assert 'السعر المرصود' not in notifier._edit_text.await_args.args[2]
+        alert.streamer = streamer
+        native_tick = dict(symbol='BTCUSDT', price='92', venue_ts=stamp, replay=False)
+        await streamer.client._emit(dict(native_tick, price='97'))
+        await streamer.spot_client._emit(native_tick)
+        await streamer.spot_client._emit(dict(native_tick, price='99', replay=True))
+        await streamer.spot_client._emit(dict(native_tick, price='99', venue_ts=None))
+        await streamer.spot_client._emit(dict(native_tick, price='99', venue_ts=stamp-12000))
+        await streamer.spot_client._emit(dict(native_tick, price='99', venue_ts=stamp+12000))
+        await streamer.spot_client._emit(dict(native_tick, price='99', venue_ts=stamp-1))
+        await streamer.spot_client._emit(dict(native_tick, price='87', symbol='ETHUSDT'))
+        assert await notifier.post_to_channel(-301, spot) == (-301, 42)
+        assert 'السعر المرصود' not in notifier._send_text.await_args.args[1]
+        assert await notifier.edit_recommendation_card_by_ids(-301, 42, spot)
+        assert 'السعر المرصود' not in notifier._edit_text.await_args.args[2]
+        assert await notifier.edit_recommendation_card_by_ids(-301, 42, futures)
+        assert 'السعر المرصود' not in notifier._edit_text.await_args.args[2]
+        assert await notifier.edit_recommendation_card_by_ids(-301, 42, _rec(market=None))
+        assert 'السعر المرصود' not in notifier._edit_text.await_args.args[2]
+        await streamer.spot_client._emit({'control': 'resync_start', 'symbol': 'BTCUSDT'})
+        await streamer.spot_client._emit(dict(native_tick, replay=True))
+        assert await notifier.post_to_channel(-301, spot) == (-301, 42)
+        assert 'السعر المرصود' not in notifier._send_text.await_args.args[1]
+        assert await notifier.edit_recommendation_card_by_ids(-301, 42, spot)
+        assert 'السعر المرصود' not in notifier._edit_text.await_args.args[2]
+        assert await notifier.edit_recommendation_card_by_ids(-301, 42, futures)
+        assert 'السعر المرصود' not in notifier._edit_text.await_args.args[2]
+        assert streamer.price_queue.qsize() == 10  # display observer did not suppress routing
+        provider.assert_not_awaited()
+    finally:
+        streamer.stop()
 
 
 def test_memory_cap_evicts_oldest_and_rejects_mismatched_symbol_or_market():
