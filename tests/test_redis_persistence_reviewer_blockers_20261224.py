@@ -23,6 +23,10 @@
    Conversation-state clearing at startup is the declared exception
    from preservation; /ready names the live PTB backend as a coarse
    enum so 200 alone is not the only backend proof.
+5. Atomic deletion/import: delete+tombstone commit in one
+   transaction and the baseline import merges under a writer fence
+   in one transaction, so a failure between those steps, or a
+   writer racing the import, never resurrects a deleted entry.
 """
 import asyncio
 import importlib.util
@@ -1251,3 +1255,193 @@ async def test_non_utf8_baseline_refuses_before_any_delete(
     assert fake.hashes["ptb:v2:user_data"][b"99"] == b"\xff\xfe-binary"
     assert fake.get("ptb:v2:bot_data") is not None
     assert sa.inspect(engine).has_table("telegram_persistence_entries")
+
+
+# --- Round 4 blocker: atomic delete+tombstone, fenced import merge ---
+
+def _entry_keys(engine):
+    with engine.connect() as conn:
+        return set(conn.execute(sa.text(
+            "SELECT namespace, entry_key"
+            " FROM telegram_persistence_entries")).all())
+
+
+def _commit_fails_from(monkeypatch, call):
+    """Context manager failing Session.commit from the nth call on,
+    counting calls: call=1 fails the operation's only commit (its
+    rollback must be whole); call=2 would fail between the two
+    steps if the operation ever regressed to two commits."""
+    import contextlib
+
+    from sqlalchemy.orm import Session
+    real_commit = Session.commit
+    state = {"calls": 0}
+
+    def failing_commit(self):
+        state["calls"] += 1
+        if state["calls"] >= call:
+            raise RuntimeError(f"commit {state['calls']} failed")
+        return real_commit(self)
+
+    @contextlib.contextmanager
+    def manager():
+        monkeypatch.setattr(Session, "commit", failing_commit)
+        try:
+            yield state
+        finally:
+            monkeypatch.setattr(Session, "commit", real_commit)
+
+    return manager()
+
+
+@pytest.mark.asyncio
+async def test_remove_commit_failure_never_resurrects_deleted(
+        pg, monkeypatch):
+    # Failure between the delete and its tombstone must not leave a
+    # deleted-without-tombstone entry the baseline import revives:
+    # both are one transaction, so a failed removal rolls back whole
+    # and a successful one has no second commit to fail between.
+    factory, engine = pg
+    fake = _OldReleaseRedis()
+    await _seed_baseline(fake)
+    _redis_down(monkeypatch)
+    first, backend = build_startup_persistence(
+        redis_url="redis://down/0", session_factory=factory, engine=engine)
+    assert backend == "postgresql" and first.baseline_pending() is True
+    await first.update_user_data(7, {"state": "postgres-user-7"})
+
+    with _commit_fails_from(monkeypatch, 1):
+        with pytest.raises(RuntimeError, match="commit 1 failed"):
+            await first.drop_user_data(7)
+    # Rolled back together: entry present, no tombstone.
+    assert await first.get_user_data() == {7: {"state": "postgres-user-7"}}
+    assert ("__tombstone__", "user_data:7") not in _entry_keys(engine)
+
+    # Retry: exactly one commit, so no between-steps failure exists;
+    # entry gone and tombstone present together.
+    with _commit_fails_from(monkeypatch, 2) as commits:
+        await first.drop_user_data(7)
+    assert commits["calls"] == 1
+    assert await first.get_user_data() == {}
+    assert ("__tombstone__", "user_data:7") in _entry_keys(engine)
+
+    # The baseline import honors it: 7 stays deleted, the rest lands.
+    _install_redis(monkeypatch, fake)
+    second, backend = build_startup_persistence(
+        redis_url="redis://back/0", session_factory=factory, engine=engine)
+    assert backend == "postgresql" and second.baseline_pending() is False
+    assert await second.get_user_data() == {42: {"state": "redis-user-42"}}
+    assert await second.get_bot_data() == {"mode": "redis-bot"}
+
+
+@pytest.mark.asyncio
+async def test_import_commit_failure_keeps_tombstone_and_pending(
+        pg, monkeypatch):
+    # Failure inside the import merge (after inserts, before the
+    # marker flip/tombstone clear would have committed separately)
+    # rolls the whole merge back: no partial import, baseline still
+    # pending, tombstone intact -- and the retry, a single commit
+    # with no between-steps failure, still does not resurrect the
+    # deleted entry.
+    factory, engine = pg
+    fake = _OldReleaseRedis()
+    await _seed_baseline(fake)
+    _redis_down(monkeypatch)
+    first, _ = build_startup_persistence(
+        redis_url="redis://down/0", session_factory=factory, engine=engine)
+    assert first.baseline_pending() is True
+    await first.drop_user_data(7)  # Redis-only entry; tombstone only
+    assert ("__tombstone__", "user_data:7") in _entry_keys(engine)
+
+    with _commit_fails_from(monkeypatch, 1):
+        with pytest.raises(RuntimeError, match="commit 1 failed"):
+            first.import_redis_baseline(fake)
+
+    assert await first.get_user_data() == {}  # nothing partially imported
+    assert await first.get_bot_data() == {}
+    assert first.baseline_pending() is True
+    assert ("__tombstone__", "user_data:7") in _entry_keys(engine)
+
+    with _commit_fails_from(monkeypatch, 2) as commits:
+        counts = first.import_redis_baseline(fake)
+    assert commits["calls"] == 1
+    assert counts == {"imported": 5, "kept_postgres": 0,
+                      "deleted_in_postgres": 1, "unreadable_skipped": 0}
+    assert first.baseline_pending() is False
+    assert await first.get_user_data() == {42: {"state": "redis-user-42"}}
+    assert await first.get_bot_data() == {"mode": "redis-bot"}
+    assert not any(ns == "__tombstone__" for ns, _ in _entry_keys(engine))
+
+
+@pytest.mark.parametrize("action", ["remove", "update"])
+def test_writer_fenced_during_import_never_resurrects_or_clobbers(
+        pg, monkeypatch, action):
+    # A writer racing the namespace import is fenced until the
+    # merge commits, then applies on top of the imported state: a
+    # racing deletion deletes the imported row (never resurrected
+    # by the merge landing after it) and a racing update overwrites
+    # the stale Redis value (never clobbered by it).
+    import threading
+
+    from capitalguard.infrastructure import telegram_persistence as tp
+    factory, engine = pg
+    fake = _OldReleaseRedis()
+    asyncio.run(_seed_baseline(fake))
+    _redis_down(monkeypatch)
+    first, _ = build_startup_persistence(
+        redis_url="redis://down/0", session_factory=factory, engine=engine)
+    assert first.baseline_pending() is True
+
+    importer = PostgresPersistence(session_factory=factory, engine=engine)
+    writer = PostgresPersistence(session_factory=factory, engine=engine)
+    entered = threading.Event()
+    release = threading.Event()
+    target = tp.dump_persistence({"state": "redis-user-7"})
+    real_load = tp.load_persistence
+
+    def pausing_load(payload):
+        if payload == target and not entered.is_set():
+            entered.set()
+            release.wait(timeout=10)
+        return real_load(payload)
+
+    monkeypatch.setattr(tp, "load_persistence", pausing_load)
+    errors = {}
+
+    def run_import():
+        try:
+            importer.import_redis_baseline(fake)
+        except Exception as exc:  # surfaced by assertion below
+            errors["import"] = exc
+
+    def run_writer():
+        try:
+            if action == "remove":
+                asyncio.run(writer.drop_user_data(7))
+            else:
+                asyncio.run(writer.update_user_data(
+                    7, {"state": "writer-user-7"}))
+        except Exception as exc:  # surfaced by assertion below
+            errors["writer"] = exc
+
+    import_thread = threading.Thread(target=run_import)
+    import_thread.start()
+    assert entered.wait(timeout=5), "import never reached the merge"
+    writer_thread = threading.Thread(target=run_writer)
+    writer_thread.start()
+    writer_thread.join(timeout=0.7)
+    assert writer_thread.is_alive(), "writer was not fenced by the import"
+    release.set()
+    import_thread.join(timeout=5)
+    writer_thread.join(timeout=5)
+    assert not import_thread.is_alive() and not writer_thread.is_alive()
+    assert errors == {}
+
+    assert importer.baseline_pending() is False
+    users = asyncio.run(importer.get_user_data())
+    if action == "remove":
+        assert users == {42: {"state": "redis-user-42"}}
+    else:
+        assert users == {42: {"state": "redis-user-42"},
+                         7: {"state": "writer-user-7"}}
+    assert not any(ns == "__tombstone__" for ns, _ in _entry_keys(engine))

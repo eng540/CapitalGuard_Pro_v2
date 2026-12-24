@@ -38,14 +38,19 @@ the outage stay deleted (a tombstone row records each such deletion
 while the baseline is pending). Only then is the baseline marked
 imported, so stale Redis is never re-imported over newer state and a
 later rollback export carries the merged whole instead of wiping the
-original Redis keys with an empty/partial snapshot; if the downgrade
-migration runs while the baseline is still pending, it first
-preserves that baseline into PostgreSQL and commits it before any
-Redis key is deleted, so a failed export loses nothing and a retry
-exports the complete PostgreSQL snapshot. Declared loss scope, the
-only one: an entry overwritten in PostgreSQL during the outage
-supersedes its Redis version (per
-user/chat entry; bot_data/callback_data are singletons), and a Redis
+original Redis keys with an empty/partial snapshot. Deletion and its
+tombstone commit in one transaction, and the import merge (tombstone
+and existing-entry checks, inserts, marker flip, tombstone clear)
+runs in one transaction under a writer fence, so a failure or a
+concurrent writer between those steps can never resurrect a deleted
+entry or overwrite a newer PostgreSQL write with stale Redis state.
+If the downgrade migration runs while the baseline is still pending,
+it first preserves that baseline into PostgreSQL and commits it
+before any Redis key is deleted, so a failed export loses nothing
+and a retry exports the complete PostgreSQL snapshot. Declared loss
+scope, the only one: an entry overwritten in PostgreSQL during the
+outage supersedes its Redis version (per user/chat entry;
+bot_data/callback_data are singletons), and a Redis
 payload the codec cannot decode is skipped and counted in the log
 instead of poisoning the store -- it was unreadable on either
 backend. If Redis never answers again, nothing is imported and
@@ -340,20 +345,68 @@ class PostgresPersistence(_SharedPersistence):
         raise RuntimeError("telegram persistence write conflicted twice")
 
     def _remove(self, namespace, key):
+        from sqlalchemy import delete
+        # Delete and tombstone in ONE transaction: while the Redis
+        # baseline is still pending, a deletion here must not be
+        # resurrected by the later baseline import (or the downgrade
+        # preservation), so the tombstone both honor is written in
+        # the same commit as the deletion itself. A failure anywhere
+        # before that commit rolls both back -- the entry simply
+        # remains, never deleted-without-tombstone. The DELETE runs
+        # first so this transaction holds the writer lock before it
+        # reads the marker: against a concurrent fenced import it
+        # either commits first (import then sees the tombstone) or
+        # waits for the import and then deletes the imported row
+        # with the marker already flipped. Conversations are exempt
+        # from tombstones: cleared at every startup anyway.
+        pending = None
         with self._session_factory() as session:
-            row = session.get(self._model, (namespace, key))
-            if row is not None:
-                session.delete(row)
-                session.commit()
-        # While the Redis baseline is still pending, a deletion here
-        # must not be resurrected by the later baseline import (or
-        # the downgrade preservation): record a tombstone both honor.
-        # Conversations are exempt: cleared at every startup anyway.
-        if (namespace not in (self._MARKER_NAMESPACE,
-                              self._TOMBSTONE_NAMESPACE, "conversations")
-                and self.baseline_pending()):
-            self._write(self._TOMBSTONE_NAMESPACE,
-                        f"{namespace}:{key}", dump_persistence(True))
+            session.execute(
+                delete(self._model).where(
+                    self._model.namespace == namespace,
+                    self._model.entry_key == key))
+            if namespace not in (self._MARKER_NAMESPACE,
+                                 self._TOMBSTONE_NAMESPACE,
+                                 "conversations"):
+                marker = session.get(
+                    self._model,
+                    (self._MARKER_NAMESPACE, self._MARKER_KEY))
+                pending = True
+                if marker is not None:
+                    try:
+                        pending = load_persistence(
+                            marker.payload.encode("utf-8")).get(
+                                "redis_baseline") != "imported"
+                    except Exception:
+                        pending = True
+                if pending:
+                    tombstone = {
+                        "namespace": self._TOMBSTONE_NAMESPACE,
+                        "entry_key": f"{namespace}:{key}",
+                        "payload": dump_persistence(True).decode("utf-8"),
+                    }
+                    dialect = session.get_bind().dialect.name
+                    if dialect in ("postgresql", "sqlite"):
+                        # A concurrent identical deletion may insert
+                        # the same tombstone first; that is the same
+                        # outcome, not a conflict to surface.
+                        if dialect == "postgresql":
+                            from sqlalchemy.dialects.postgresql import (
+                                insert as dialect_insert)
+                        else:
+                            from sqlalchemy.dialects.sqlite import (
+                                insert as dialect_insert)
+                        session.execute(
+                            dialect_insert(self._model)
+                            .values(**tombstone)
+                            .on_conflict_do_nothing(
+                                index_elements=["namespace",
+                                                "entry_key"]))
+                    else:
+                        session.merge(self._model(**tombstone))
+            session.commit()
+        if pending is not None:
+            self._baseline_pending_cache = pending
 
     def _read_all(self, namespace):
         from sqlalchemy import select
@@ -392,16 +445,32 @@ class PostgresPersistence(_SharedPersistence):
                 select(self._model.namespace).limit(1)).first()
             return row is not None
 
-    def _write_marker(self, baseline: str) -> None:
-        self._write(self._MARKER_NAMESPACE, self._MARKER_KEY,
-                    dump_persistence({"backend": "postgresql",
-                                      "sticky": True,
-                                      "redis_baseline": baseline}))
-        self._baseline_pending_cache = baseline != "imported"
+    @staticmethod
+    def _marker_payload(baseline: str) -> str:
+        return dump_persistence(
+            {"backend": "postgresql", "sticky": True,
+             "redis_baseline": baseline}).decode("utf-8")
 
     def record_transition(self) -> None:
-        if self._read(self._MARKER_NAMESPACE, self._MARKER_KEY) is None:
-            self._write_marker("pending")
+        # Insert-only, never an upsert: a concurrent fenced import
+        # may flip the marker to imported while this waits, and a
+        # pending marker must never overwrite that flip (it would
+        # re-import stale Redis over later deletions).
+        from sqlalchemy.exc import IntegrityError
+        with self._session_factory() as session:
+            if session.get(self._model, (self._MARKER_NAMESPACE,
+                                         self._MARKER_KEY)) is not None:
+                return
+            session.add(self._model(
+                namespace=self._MARKER_NAMESPACE,
+                entry_key=self._MARKER_KEY,
+                payload=self._marker_payload("pending")))
+            try:
+                session.commit()
+            except IntegrityError:
+                session.rollback()  # marker created concurrently
+                return
+        self._baseline_pending_cache = True
 
     def baseline_pending(self) -> bool:
         """True until the pre-transition Redis state has been imported
@@ -424,13 +493,25 @@ class PostgresPersistence(_SharedPersistence):
 
         Reads the whole ptb:v2:* layout first (a read failure imports
         nothing and leaves the baseline pending for the next
-        startup), then writes every entry PostgreSQL does not already
+        startup), then merges every entry PostgreSQL does not already
         hold and no outage deletion tombstoned, byte-identical.
         PostgreSQL entries win per entry -- they are the newer writes.
         Undecodable payloads are skipped and counted, never imported
-        to poison a getter. The marker flips to imported only after
-        every write, so a crash mid-import simply re-runs it; the
-        tombstones are dropped last. Returns per-outcome counts."""
+        to poison a getter.
+
+        The whole merge is ONE transaction under a writer fence
+        (SHARE ROW EXCLUSIVE on PostgreSQL, BEGIN IMMEDIATE on
+        SQLite): the tombstone/existing checks, the inserts, the
+        marker flip to imported and the tombstone clear commit
+        together or not at all, and no concurrent writer can commit
+        between a check and its insert. A writer that committed
+        before the fence is seen by the checks (its tombstone or
+        newer value wins); a writer that arrives during the merge
+        waits, then applies on top of the imported state -- a
+        deletion deletes the imported row, an update overwrites it.
+        A crash or failure mid-merge rolls everything back, leaving
+        the baseline pending and the tombstones intact for a clean
+        re-run. Readers are not fenced. Returns per-outcome counts."""
         source = RedisPersistence(redis_client=redis_client)
         entries = []
         for namespace in self._BASELINE_NAMESPACES:
@@ -441,25 +522,52 @@ class PostgresPersistence(_SharedPersistence):
             else:
                 for key, payload in source._read_all(namespace).items():
                     entries.append((namespace, key, payload))
-        tombstones = set(self._read_all(self._TOMBSTONE_NAMESPACE))
+        from sqlalchemy import delete, select, text
         counts = {"imported": 0, "kept_postgres": 0,
                   "deleted_in_postgres": 0, "unreadable_skipped": 0}
-        for namespace, key, payload in entries:
-            if f"{namespace}:{key}" in tombstones:
-                counts["deleted_in_postgres"] += 1
-                continue
-            if self._read(namespace, key) is not None:
-                counts["kept_postgres"] += 1
-                continue
-            try:
-                load_persistence(payload)
-            except Exception:
-                counts["unreadable_skipped"] += 1
-                continue
-            self._write(namespace, key, payload)
-            counts["imported"] += 1
-        self._write_marker("imported")
-        self._clear(self._TOMBSTONE_NAMESPACE)
+        with self._session_factory() as session:
+            dialect = session.get_bind().dialect.name
+            if dialect == "postgresql":
+                session.execute(text(
+                    f"LOCK TABLE {self._model.__tablename__}"
+                    " IN SHARE ROW EXCLUSIVE MODE"))
+            elif dialect == "sqlite":
+                session.execute(text("BEGIN IMMEDIATE"))
+            tombstones = set(session.execute(
+                select(self._model.entry_key).where(
+                    self._model.namespace
+                    == self._TOMBSTONE_NAMESPACE)).scalars())
+            existing = set(session.execute(
+                select(self._model.namespace,
+                       self._model.entry_key).where(
+                    self._model.namespace.in_(
+                        self._BASELINE_NAMESPACES))).all())
+            for namespace, key, payload in entries:
+                if f"{namespace}:{key}" in tombstones:
+                    counts["deleted_in_postgres"] += 1
+                    continue
+                if (namespace, key) in existing:
+                    counts["kept_postgres"] += 1
+                    continue
+                try:
+                    load_persistence(payload)
+                except Exception:
+                    counts["unreadable_skipped"] += 1
+                    continue
+                session.add(self._model(
+                    namespace=namespace, entry_key=key,
+                    payload=payload.decode("utf-8")))
+                counts["imported"] += 1
+            session.merge(self._model(
+                namespace=self._MARKER_NAMESPACE,
+                entry_key=self._MARKER_KEY,
+                payload=self._marker_payload("imported")))
+            session.execute(
+                delete(self._model).where(
+                    self._model.namespace
+                    == self._TOMBSTONE_NAMESPACE))
+            session.commit()
+        self._baseline_pending_cache = False
         return counts
 
 
