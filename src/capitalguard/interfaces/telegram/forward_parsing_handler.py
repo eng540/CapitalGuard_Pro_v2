@@ -590,12 +590,11 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
                 if attempt and getattr(attempt, "result_data", None):
                     raw = attempt.result_data
                     restored = _hydrate_review_data(raw)
-                    context.user_data[CURRENT_EDIT_DATA_KEY] = restored
-                    context.user_data[ORIGINAL_PARSED_DATA_KEY] = restored
+                    _staged = {CURRENT_EDIT_DATA_KEY: restored, ORIGINAL_PARSED_DATA_KEY: restored,
+                               FORWARD_AUDIT_DATA_KEY: {"channel_info": {"title": "Unknown (Recovered)"}},
+                               ORIGINAL_MESSAGE_ID_KEY: original_message_id}
                     if getattr(attempt, "raw_content", None):
-                         context.user_data[RAW_FORWARDED_TEXT_KEY] = attempt.raw_content
-                    context.user_data[FORWARD_AUDIT_DATA_KEY] = {"channel_info": {"title": "Unknown (Recovered)"}}
-                    context.user_data[ORIGINAL_MESSAGE_ID_KEY] = original_message_id
+                        _staged[RAW_FORWARDED_TEXT_KEY] = attempt.raw_content
                     log.info(f"Successfully recovered session for user {update.effective_user.id} from attempt {attempt_id}")
                     # F-71: show the restored card again and require explicit
                     # confirmation instead of acting on the stale button press
@@ -608,11 +607,9 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
                         parse_mode=ParseMode.HTML
                     )
                     if _redrawn is False:
-                        for _k in (CURRENT_EDIT_DATA_KEY, ORIGINAL_PARSED_DATA_KEY,
-                                   FORWARD_AUDIT_DATA_KEY, ORIGINAL_MESSAGE_ID_KEY):
-                            context.user_data.pop(_k, None)
                         await _answer_once("تعذّر عرض المراجعة المستعادة؛ اضغط الزر من جديد.", show_alert=True)
                         return AWAIT_REVIEW
+                    context.user_data.update(_staged)
                     await _answer_once()
                     return AWAIT_REVIEW
                 else:
@@ -627,7 +624,8 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
             clean_parsing_conversation_state(context)
             return ConversationHandler.END
 
-    await _answer_once()
+    if action != CallbackAction.EDIT_FIELD.value:
+        await _answer_once()
     # Handle actions
     if action in (CallbackAction.CONFIRM.value, CallbackAction.WATCH_CHANNEL.value):
         trade_service: TradeService = get_service(context, "trade_service", TradeService)
@@ -752,6 +750,7 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
                 if _lines:
                     await context.bot.send_message(query.message.chat.id, _chunk)
             except Exception:
+                await _answer_once("تعذّر إرسال الأهداف كاملة؛ اضغط الزر من جديد.", show_alert=True)
                 return AWAIT_REVIEW
         cancel_edit_button = InlineKeyboardButton(
             ButtonTexts.CANCEL + " Edit",
@@ -767,7 +766,9 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         except Exception:
             _ok = False
         if _ok is False:
+            await _answer_once("تعذّر عرض موجه التحرير؛ اضغط الزر من جديد.", show_alert=True)
             return AWAIT_REVIEW
+        await _answer_once()
         context.user_data[EDITING_FIELD_KEY] = field_to_edit
         return AWAIT_CORRECTION_VALUE
 
@@ -900,6 +901,7 @@ async def save_template_confirm_handler(update: Update, context: ContextTypes.DE
     action = callback_data.get('action')
     params = callback_data.get('params', [])
     attempt_id = int(params[0]) if params and isinstance(params[0], str) and len(params[0]) <= 20 and params[0].isdecimal() else None
+    await _answer_once()
     try:
         await smart_safe_edit(context.bot, query.message.chat.id, query.message.message_id, text=query.message.text_html, reply_markup=None)
     except Exception as _exc: _log_swallowed(log, "forward_parsing_handler:792", _exc, level=logging.DEBUG)
