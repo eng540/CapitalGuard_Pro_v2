@@ -309,9 +309,11 @@ def _card_button_texts(segments: List[str]) -> List[str]:
     """
     pieces: List[str] = []
     for segment in segments:
-        # Escape a literal ellipsis so it can never be mistaken
-        # for an inserted word-continuation marker below.
-        rest = segment.replace("…", "…\u2060")
+        # Escape a literal ellipsis (and the escape joiner itself)
+        # so neither can be mistaken for an inserted
+        # word-continuation marker below: literal «…» renders
+        # «…⁠», literal joiner doubles, inserted «…» stands alone.
+        rest = segment.replace("\u2060", "\u2060\u2060").replace("…", "…\u2060")
         while len(rest) > CARD_BUTTON_LIMIT:
             cut = rest.rfind(" ", 0, CARD_BUTTON_LIMIT + 1)
             if cut >= 20:

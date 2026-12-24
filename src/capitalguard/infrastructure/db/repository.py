@@ -331,23 +331,55 @@ class RecommendationRepository:
         except: return default
 
     @staticmethod
+    def _first_title(candidates: Any) -> Optional[str]:
+        return next((str(t).strip() for t in candidates
+                     if t is not None and str(t).strip()), None)
+
+    @staticmethod
+    def _matching_ref_catalog(telegram_channel_id: Any,
+                              catalog_id: Any, refs: Any) -> Any:
+        """Publication catalog of the SAME channel identity, or None.
+
+        A ref matches only by catalog id or Telegram channel id;
+        a different publication channel never lends its title.
+        """
+        for ref in refs or []:
+            catalog = getattr(ref, 'channel_catalog', None)
+            if catalog is None:
+                continue
+            if catalog_id is not None and getattr(catalog, 'id', None) == catalog_id:
+                return catalog
+            if (telegram_channel_id is not None
+                    and getattr(catalog, 'telegram_channel_id', None)
+                    == telegram_channel_id):
+                return catalog
+        return None
+
+    @staticmethod
     def _authorized_channel_title(primary_channel: Any, refs: Any) -> Optional[str]:
         """Title of the one authorized publication identity, or None.
 
-        The primary channel (or its catalog) is that identity.  With
-        no primary, a single publication ref is unambiguous; several
-        refs are not, so no other channel's title is borrowed.
+        The primary channel (or its catalog) is that identity; a
+        publication ref of that same identity is its fallback.
+        With no primary, a single publication ref is unambiguous;
+        several refs are not, so no other channel's title is
+        borrowed.
         """
         catalog = getattr(primary_channel, 'catalog', None)
         candidates = [getattr(primary_channel, 'title', None),
                       getattr(catalog, 'title', None)]
-        if primary_channel is None:
-            refs = list(refs or [])
-            if len(refs) == 1:
-                candidates.append(getattr(
-                    getattr(refs[0], 'channel_catalog', None), 'title', None))
-        return next((str(t).strip() for t in candidates
-                     if t is not None and str(t).strip()), None)
+        refs = list(refs or [])
+        if primary_channel is not None:
+            same = RecommendationRepository._matching_ref_catalog(
+                getattr(primary_channel, 'telegram_channel_id', None)
+                or getattr(catalog, 'telegram_channel_id', None),
+                getattr(primary_channel, 'channel_catalog_id', None)
+                or getattr(catalog, 'id', None), refs)
+            candidates.append(getattr(same, 'title', None))
+        elif len(refs) == 1:
+            candidates.append(getattr(
+                getattr(refs[0], 'channel_catalog', None), 'title', None))
+        return RecommendationRepository._first_title(candidates)
 
     @staticmethod
     def _to_entity(row: Recommendation) -> Optional[RecommendationEntity]:
@@ -511,19 +543,43 @@ class RecommendationRepository:
                         trade_entity.source_plan_events = plan_source.events
             source_channel = getattr(source_recommendation, 'channel', None)
             source_catalog = getattr(source_channel, 'catalog', None)
-            setattr(trade_entity, 'channel_code', getattr(watched_catalog, 'channel_code', None) if watched_channel is not None else getattr(source_catalog, 'channel_code', None))
             if watched_channel is not None:
                 # The watched identity is authorized even when its
-                # name is unknown: never borrow the source
-                # recommendation's different channel title.
-                _titles = [getattr(watched_channel, 'channel_title', None),
-                           getattr(watched_catalog, 'title', None)]
-                _title = next((str(t).strip() for t in _titles
-                               if t is not None and str(t).strip()), None)
+                # name is unknown: resolve its title only on that
+                # same identity (watched row, its catalog, a
+                # publication ref of the same channel, or the
+                # source channel when it IS that channel) and
+                # never borrow a different channel's title.
+                _watched_tg = getattr(watched_channel,
+                                      'telegram_channel_id', None)
+                _same_ref = RecommendationRepository._matching_ref_catalog(
+                    _watched_tg,
+                    getattr(watched_channel, 'channel_catalog_id', None)
+                    or getattr(watched_catalog, 'id', None),
+                    getattr(source_recommendation, 'channel_refs', None))
+                _same_source = (
+                    _watched_tg is not None
+                    and getattr(source_channel, 'telegram_channel_id', None)
+                    == _watched_tg)
+                _title = RecommendationRepository._first_title([
+                    getattr(watched_channel, 'channel_title', None),
+                    getattr(watched_catalog, 'title', None),
+                    getattr(_same_ref, 'title', None),
+                    getattr(source_channel, 'title', None)
+                    if _same_source else None,
+                    getattr(source_catalog, 'title', None)
+                    if _same_source else None,
+                ])
+                _code = (getattr(watched_catalog, 'channel_code', None)
+                         or getattr(_same_ref, 'channel_code', None)
+                         or (getattr(source_catalog, 'channel_code', None)
+                             if _same_source else None))
             else:
                 _title = RecommendationRepository._authorized_channel_title(
                     source_channel,
                     getattr(source_recommendation, 'channel_refs', None))
+                _code = getattr(source_catalog, 'channel_code', None)
+            setattr(trade_entity, 'channel_code', _code)
             setattr(trade_entity, 'channel_title', _title)
             setattr(trade_entity, 'source_public_ref', getattr(source_recommendation, 'public_ref', None))
             setattr(trade_entity, 'source_analyst_code', getattr(getattr(source_recommendation, 'analyst', None), 'analyst_code', None))

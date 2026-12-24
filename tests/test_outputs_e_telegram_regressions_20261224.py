@@ -693,18 +693,38 @@ async def test_real_portfolio_path_carries_title_and_whole_decimal(db_session):
 @pytest.mark.parametrize("word", ["A" * 160, "ق" * 160])
 async def test_literal_ellipsis_title_distinct_from_continuation(word):
     # A literal «… …» after char 131 is title data, not the
-    # inserted continuation marker: buttons must differ exactly.
-    plain = await build_open_recs_keyboard(
-        [_item(channel_title=word)], 1, _Prices(), "activated")
-    literal = await build_open_recs_keyboard(
-        [_item(channel_title=word[:131] + "… …" + word[131:])],
-        1, _Prices(), "activated")
+    # inserted continuation marker: exact button boundaries, and
+    # the title reconstructs whole from the buttons alone.
+    literal_title = word[:131] + "… …" + word[131:]
+    joiner_title = word[:131] + "\u2060" + word[131:]
+    head = "🟢 BTCUSDT LONG مفعّلة\nSL:46500 TP:47800\nعائد:+1.49% دخول:47000"
+    expected = {
+        word: [head, f"القناة: {word[:131]}…",
+               f"…{word[131:]}\nالمرجع: CG-1"],
+        literal_title: [head, f"القناة: {word[:131]}…",
+                        f"……\u2060 …\u2060{word[131:]}\nالمرجع: CG-1"],
+        joiner_title: [head, f"القناة: {word[:131]}…",
+                       f"…\u2060\u2060{word[131:]}\nالمرجع: CG-1"],
+    }
     def texts(kb):
         return [b.text for row in kb.inline_keyboard for b in row
                 if b.callback_data and b.callback_data.startswith("pos:")]
-    assert texts(plain) != texts(literal)
-    assert all(len(t) <= 140 for t in texts(plain) + texts(literal))
-    assert any("…⁠" in t for t in texts(literal))
+    def reconstruct(buttons):
+        first = buttons[1].removeprefix("القناة: ")
+        second = buttons[2].split("\n")[0]
+        assert first.endswith("…") and second.startswith("…")
+        joined = first[:-1] + second[1:]
+        return joined.replace("…\u2060", "…").replace(
+            "\u2060\u2060", "\u2060")
+    rendered = {}
+    for title, want in expected.items():
+        kb = await build_open_recs_keyboard(
+            [_item(channel_title=title)], 1, _Prices(), "activated")
+        rendered[title] = texts(kb)
+        assert rendered[title] == want
+        assert [len(t) for t in rendered[title]] == [62, 140, len(want[2])]
+        assert reconstruct(rendered[title]) == title
+    assert len({tuple(v) for v in rendered.values()}) == 3
 
 
 @pytest.mark.asyncio
@@ -777,3 +797,321 @@ async def test_tracked_trade_unnamed_watched_channel_never_borrows_source_title(
         items, 1, _Prices(), "history"))
     assert "قناة غير مسماة" in card
     assert "قناة أ" not in card and "قناة ج" not in card
+
+
+@pytest.mark.asyncio
+async def test_same_identity_publication_ref_title_fallback(db_session):
+    """Same-channel fallback only, on reloaded ORM rows.
+
+    Analyst primary A is unnamed/unlinked but its own publication
+    ref is titled (another ref is not borrowed); tracked watched
+    B is unnamed/unlinked among A/B/C publications and resolves
+    B's own ref title, never A's or C's.
+    """
+    from decimal import Decimal
+
+    from capitalguard.application.services.trade_service import TradeService
+    from capitalguard.domain.entities import (
+        RecommendationStatus, UserTradeStatus, UserType)
+    from capitalguard.infrastructure.db.models import (
+        Channel, Recommendation, User, UserTrade, WatchedChannel)
+    from capitalguard.infrastructure.db.models.channel_catalog import ChannelCatalog
+    from capitalguard.infrastructure.db.models.recommendation_channel_ref import (
+        RecommendationChannelRef)
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
+
+    analyst = User(telegram_user_id=930001, user_type=UserType.ANALYST,
+                   is_active=True)
+    trader = User(telegram_user_id=930002, user_type=UserType.TRADER,
+                  is_active=True)
+    db_session.add_all([analyst, trader]); db_session.flush()
+    cats = {}
+    for key, tg, title in (("a", -100930001, "قناة أ نفسها"),
+                           ("b", -100930002, "قناة ب نفسها"),
+                           ("c", -100930003, "قناة ج أخرى")):
+        cats[key] = ChannelCatalog(telegram_channel_id=tg, title=title)
+    db_session.add_all(cats.values()); db_session.flush()
+    channel_a = Channel(analyst_id=analyst.id,
+                        telegram_channel_id=-100930001, title=None,
+                        channel_catalog_id=None)
+    watched_b = WatchedChannel(user_id=trader.id,
+                               telegram_channel_id=-100930002,
+                               channel_title=None)
+    db_session.add_all([channel_a, watched_b]); db_session.flush()
+    common = dict(asset="BTCUSDT", side="LONG", entry=Decimal("47000"),
+                  stop_loss=Decimal("46500"),
+                  targets=[{"price": "47800", "close_percent": "50"}],
+                  status=RecommendationStatus.CLOSED,
+                  exit_price=Decimal("47800"))
+    analyst_rec = Recommendation(analyst_id=analyst.id,
+                                 channel_id=channel_a.id, **common)
+    source_rec = Recommendation(analyst_id=analyst.id,
+                                channel_id=channel_a.id, **common)
+    db_session.add_all([analyst_rec, source_rec]); db_session.flush()
+    db_session.add_all([
+        RecommendationChannelRef(recommendation_id=analyst_rec.id,
+                                 channel_catalog_id=cats["a"].id,
+                                 channel_sequence=1),
+        RecommendationChannelRef(recommendation_id=analyst_rec.id,
+                                 channel_catalog_id=cats["c"].id,
+                                 channel_sequence=1),
+        RecommendationChannelRef(recommendation_id=source_rec.id,
+                                 channel_catalog_id=cats["a"].id,
+                                 channel_sequence=2),
+        RecommendationChannelRef(recommendation_id=source_rec.id,
+                                 channel_catalog_id=cats["b"].id,
+                                 channel_sequence=1),
+        RecommendationChannelRef(recommendation_id=source_rec.id,
+                                 channel_catalog_id=cats["c"].id,
+                                 channel_sequence=2),
+    ])
+    trade = UserTrade(
+        user_id=trader.id, source_recommendation_id=source_rec.id,
+        watched_channel_id=watched_b.id, asset="BTCUSDT", side="LONG",
+        entry=Decimal("47000"), stop_loss=Decimal("46500"),
+        targets=[{"price": "47800", "close_percent": "50"}],
+        status=UserTradeStatus.CLOSED, close_price=Decimal("47800"),
+        pnl_percentage=Decimal("1.7000"), pnl_basis="WEIGHTED_EXITS",
+        source_type="TRACKED_RECOMMENDATION")
+    db_session.add(trade); db_session.flush()
+    analyst_tg, trader_tg = "930001", "930002"
+    db_session.expunge_all()  # force a real ORM reload from the DB
+    service = TradeService(repo=RecommendationRepository(), notifier=None,
+                           market_data_service=None, price_service=None,
+                           creation_service=None, lifecycle_service=None)
+    analyst_items = service.get_analyst_history_for_user(
+        db_session, analyst_tg)
+    assert {i.channel_title for i in analyst_items} == {"قناة أ نفسها"}
+    trader_items = service.get_history_for_user(db_session, trader_tg)
+    assert len(trader_items) == 1
+    assert trader_items[0].channel_title == "قناة ب نفسها"
+    card = _card(await build_open_recs_keyboard(
+        trader_items, 1, _Prices(), "history"))
+    assert "قناة ب نفسها" in card
+    assert "قناة أ نفسها" not in card and "قناة ج أخرى" not in card
+
+
+@pytest.mark.asyncio
+async def test_pg_reloaded_channel_title_matrix():
+    """Real PostgreSQL reload matrix (CI postgres-integration job).
+
+    Seed, commit, dispose the engine, then read through a brand
+    new engine/session: same-identity fallback, A/B/C multi-
+    publication with B named and unnamed, analyst same-channel
+    fallback -- active and history, exact card titles.
+    """
+    import os
+    from decimal import Decimal
+
+    url = os.environ.get("CG_TEST_PG_URL", "")
+    if not url.startswith("postgresql"):
+        pytest.skip("set CG_TEST_PG_URL to a local cg_test* PostgreSQL")
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import sessionmaker
+
+    from capitalguard.application.services.trade_service import TradeService
+    from capitalguard.domain.entities import (
+        RecommendationStatus, UserTradeStatus, UserType)
+    from capitalguard.infrastructure.db.models import (
+        Channel, Recommendation, User, UserTrade, WatchedChannel)
+    from capitalguard.infrastructure.db.models.base import Base
+    from capitalguard.infrastructure.db.models.channel_catalog import ChannelCatalog
+    from capitalguard.infrastructure.db.models.recommendation_channel_ref import (
+        RecommendationChannelRef)
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
+    import capitalguard.infrastructure.db.models  # noqa: F401
+
+    engine = create_engine(url)
+    with engine.connect() as conn:
+        cluster = str(conn.execute(text(
+            "select system_identifier from pg_control_system()")).scalar())
+    if cluster != os.environ.get("CG_TEST_PG_CLUSTER_ID", ""):
+        engine.dispose()
+        pytest.skip("CG_TEST_PG_CLUSTER_ID does not match disposable cluster")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    with engine.begin() as conn:
+        conn.execute(text("TRUNCATE users, channel_catalog CASCADE"))
+    session = factory()
+    analyst = User(telegram_user_id=940001, user_type=UserType.ANALYST,
+                   is_active=True)
+    trader = User(telegram_user_id=940002, user_type=UserType.TRADER,
+                  is_active=True)
+    session.add_all([analyst, trader]); session.flush()
+    cat = {}
+    for key, tg, title in (("a", -100940001, "قناة أ"),
+                           ("b", -100940002, "قناة ب"),
+                           ("c", -100940003, "قناة ج"),
+                           ("d", -100940004, None),
+                           ("f", -100940006, "قناة و نفسها")):
+        cat[key] = ChannelCatalog(telegram_channel_id=tg, title=title)
+    session.add_all(cat.values()); session.flush()
+    ch_a = Channel(analyst_id=analyst.id, telegram_channel_id=-100940001,
+                   title="قناة أ", channel_catalog_id=cat["a"].id)
+    # Same identity as watched D: catalog/watched titles NULL,
+    # the primary Channel row alone carries the real title.
+    ch_d = Channel(analyst_id=analyst.id, telegram_channel_id=-100940004,
+                   title="قناة د الحقيقية", channel_catalog_id=cat["d"].id)
+    ch_f = Channel(analyst_id=analyst.id, telegram_channel_id=-100940006,
+                   title=None, channel_catalog_id=None)
+    watched = {
+        "b": WatchedChannel(user_id=trader.id,
+                            telegram_channel_id=-100940002,
+                            channel_title=None),
+        "e": WatchedChannel(user_id=trader.id,
+                            telegram_channel_id=-100940005,
+                            channel_title=None),
+        "d": WatchedChannel(user_id=trader.id,
+                            telegram_channel_id=-100940004,
+                            channel_catalog_id=cat["d"].id,
+                            channel_title=None),
+    }
+    session.add_all([ch_a, ch_d, ch_f, *watched.values()]); session.flush()
+
+    def rec(channel, status, asset):
+        row = Recommendation(
+            analyst_id=analyst.id, channel_id=channel.id, asset=asset,
+            side="LONG", entry=Decimal("47000"),
+            stop_loss=Decimal("46500"),
+            targets=[{"price": "47800", "close_percent": "50"}],
+            status=status,
+            exit_price=Decimal("47800")
+            if status == RecommendationStatus.CLOSED else None)
+        session.add(row); session.flush()
+        return row
+
+    def refs(row, keys, seq):
+        session.add_all([
+            RecommendationChannelRef(recommendation_id=row.id,
+                                     channel_catalog_id=cat[k].id,
+                                     channel_sequence=seq) for k in keys])
+
+    def trade(source, watch, status, asset):
+        row = UserTrade(
+            user_id=trader.id, source_recommendation_id=source.id,
+            watched_channel_id=watched[watch].id, asset=asset,
+            side="LONG", entry=Decimal("47000"),
+            stop_loss=Decimal("46500"),
+            targets=[{"price": "47800", "close_percent": "50"}],
+            status=status,
+            close_price=Decimal("47800")
+            if status == UserTradeStatus.CLOSED else None,
+            pnl_percentage=Decimal("1.7000")
+            if status == UserTradeStatus.CLOSED else None,
+            pnl_basis="WEIGHTED_EXITS",
+            source_type="TRACKED_RECOMMENDATION")
+        session.add(row); session.flush()
+        return row
+
+    seq = 0
+    # (asset, expected title) per personal trade, active + history.
+    cases = []
+    for watch, keys, channel, title in (
+            ("b", "abc", ch_a, "قناة ب"),       # B named among A/B/C
+            ("e", "ac", ch_a, None),            # unnamed, never A/C
+            ("d", "da", ch_d, "قناة د الحقيقية")):  # same-identity
+        for asset, rstatus, tstatus in (
+                (f"{watch.upper()}ACTUSDT", RecommendationStatus.ACTIVE,
+                 UserTradeStatus.ACTIVATED),
+                (f"{watch.upper()}HISUSDT", RecommendationStatus.CLOSED,
+                 UserTradeStatus.CLOSED)):
+            seq += 1
+            source = rec(channel, rstatus, asset)
+            refs(source, keys, seq)
+            trade(source, watch, tstatus, asset)
+            cases.append((asset, title,
+                          "activated" if tstatus == UserTradeStatus.ACTIVATED
+                          else "history"))
+    for asset, status in (("FACTUSDT", RecommendationStatus.ACTIVE),
+                          ("FHISUSDT", RecommendationStatus.CLOSED)):
+        seq += 1
+        row = rec(ch_f, status, asset)
+        refs(row, "fc", seq)
+    session.commit(); session.close(); engine.dispose()
+
+    # Reload: new engine and session, nothing carried in memory.
+    engine = create_engine(url)
+    session = sessionmaker(bind=engine, expire_on_commit=False)()
+    service = TradeService(repo=RecommendationRepository(), notifier=None,
+                           market_data_service=None, price_service=None,
+                           creation_service=None, lifecycle_service=None)
+    active = service.get_open_positions_for_user(session, "940002")
+    history = service.get_history_for_user(session, "940002")
+    by_asset = {i.asset.value: i for i in active + history}
+    for asset, title, list_type in cases:
+        item = by_asset[asset]
+        assert item.channel_title == title, asset
+        card = _card(await build_open_recs_keyboard(
+            [item], 1, _Prices(), list_type))
+        if title is None:
+            assert "قناة غير مسماة" in card, asset
+            assert "قناة أ" not in card and "قناة ج" not in card, asset
+        else:
+            assert title in card, asset
+    analyst_active = service.get_open_positions_for_user(session, "940001")
+    analyst_history = service.get_analyst_history_for_user(session, "940001")
+    analyst_titles = {i.asset.value: i.channel_title
+                      for i in analyst_active + analyst_history}
+    assert analyst_titles["FACTUSDT"] == "قناة و نفسها"
+    assert analyst_titles["FHISUSDT"] == "قناة و نفسها"
+    session.close()
+    with engine.begin() as conn:
+        conn.execute(text("TRUNCATE users, channel_catalog CASCADE"))
+    engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_tracked_trade_same_channel_identity_title_fallback(db_session):
+    """Watched/catalog titles NULL, same Telegram+catalog identity
+    as the source primary channel: its real title is shown."""
+    from decimal import Decimal
+
+    from capitalguard.application.services.trade_service import TradeService
+    from capitalguard.domain.entities import (
+        RecommendationStatus, UserTradeStatus, UserType)
+    from capitalguard.infrastructure.db.models import (
+        Channel, Recommendation, User, UserTrade, WatchedChannel)
+    from capitalguard.infrastructure.db.models.channel_catalog import ChannelCatalog
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
+
+    analyst = User(telegram_user_id=930001, user_type=UserType.ANALYST,
+                   is_active=True)
+    trader = User(telegram_user_id=930002, user_type=UserType.TRADER,
+                  is_active=True)
+    db_session.add_all([analyst, trader]); db_session.flush()
+    catalog = ChannelCatalog(telegram_channel_id=-100930001, title=None)
+    db_session.add(catalog); db_session.flush()
+    channel = Channel(analyst_id=analyst.id,
+                      telegram_channel_id=-100930001,
+                      title="قناة الهوية نفسها",
+                      channel_catalog_id=catalog.id)
+    watched = WatchedChannel(user_id=trader.id,
+                             telegram_channel_id=-100930001,
+                             channel_catalog_id=catalog.id,
+                             channel_title=None)
+    db_session.add_all([channel, watched]); db_session.flush()
+    rec = Recommendation(
+        analyst_id=analyst.id, channel_id=channel.id, asset="BTCUSDT",
+        side="LONG", entry=Decimal("47000"), stop_loss=Decimal("46500"),
+        targets=[{"price": "47800", "close_percent": "50"}],
+        status=RecommendationStatus.CLOSED, exit_price=Decimal("47800"))
+    db_session.add(rec); db_session.flush()
+    trade = UserTrade(
+        user_id=trader.id, source_recommendation_id=rec.id,
+        watched_channel_id=watched.id, asset="BTCUSDT", side="LONG",
+        entry=Decimal("47000"), stop_loss=Decimal("46500"),
+        targets=[{"price": "47800", "close_percent": "50"}],
+        status=UserTradeStatus.CLOSED, close_price=Decimal("47800"),
+        pnl_percentage=Decimal("1.7000"), pnl_basis="WEIGHTED_EXITS",
+        source_type="TRACKED_RECOMMENDATION")
+    db_session.add(trade); db_session.flush(); db_session.expire_all()
+    service = TradeService(repo=RecommendationRepository(), notifier=None,
+                           market_data_service=None, price_service=None,
+                           creation_service=None, lifecycle_service=None)
+    items = service.get_history_for_user(
+        db_session, str(trader.telegram_user_id))
+    assert [i.channel_title for i in items] == ["قناة الهوية نفسها"]
+    card = _card(await build_open_recs_keyboard(
+        items, 1, _Prices(), "history"))
+    assert "قناة الهوية نفسها" in card
+    assert "قناة غير مسماة" not in card
