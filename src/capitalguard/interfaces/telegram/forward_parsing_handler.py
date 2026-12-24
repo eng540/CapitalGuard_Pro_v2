@@ -565,7 +565,12 @@ async def _record_correction_local(
 @require_active_user
 async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
     query = update.callback_query
-    await query.answer()
+    _answered = False
+    async def _answer_once(*a, **k):
+        nonlocal _answered
+        if not _answered:
+            _answered = True
+            await query.answer(*a, **k)
 
     callback_data = CallbackBuilder.parse(query.data)
     action = callback_data.get('action')
@@ -596,12 +601,19 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
                     # confirmation instead of acting on the stale button press
                     # with silently rebuilt data.
                     keyboard = build_editable_review_card(restored, channel_name="Unknown (Recovered)")
-                    await smart_safe_edit(
+                    _redrawn = await smart_safe_edit(
                         context.bot, query.message.chat.id, query.message.message_id,
                         text="📊 <b>Session recovered</b>\n<b>Source:</b> <code>Unknown (Recovered)</code>\n\nThe parsed data was restored from the saved attempt. Please verify it and choose an action again:",
                         reply_markup=keyboard,
                         parse_mode=ParseMode.HTML
                     )
+                    if _redrawn is False:
+                        for _k in (CURRENT_EDIT_DATA_KEY, ORIGINAL_PARSED_DATA_KEY,
+                                   FORWARD_AUDIT_DATA_KEY, ORIGINAL_MESSAGE_ID_KEY):
+                            context.user_data.pop(_k, None)
+                        await _answer_once("تعذّر عرض المراجعة المستعادة؛ اضغط الزر من جديد.", show_alert=True)
+                        return AWAIT_REVIEW
+                    await _answer_once()
                     return AWAIT_REVIEW
                 else:
                     raise ValueError("Attempt not found or has no result data.")
@@ -612,11 +624,11 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
                 clean_parsing_conversation_state(context)
                 return ConversationHandler.END
         else:
-            await smart_safe_edit(context.bot, query.message.chat.id, query.message.message_id,
-                                  text="❌ Session expired or data lost. Please forward again.", reply_markup=None)
+            await _answer_once("انتهت جلسة المراجعة القديمة. أعد توجيه الرسالة الأصلية للبدء من جديد.", show_alert=True)
             clean_parsing_conversation_state(context)
             return ConversationHandler.END
 
+    await _answer_once()
     # Handle actions
     if action in (CallbackAction.CONFIRM.value, CallbackAction.WATCH_CHANNEL.value):
         trade_service: TradeService = get_service(context, "trade_service", TradeService)
@@ -879,7 +891,12 @@ async def correction_value_handler(update: Update, context: ContextTypes.DEFAULT
 @require_active_user
 async def save_template_confirm_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
     query = update.callback_query
-    await query.answer()
+    _answered = False
+    async def _answer_once(*a, **k):
+        nonlocal _answered
+        if not _answered:
+            _answered = True
+            await query.answer(*a, **k)
     callback_data = CallbackBuilder.parse(query.data)
     action = callback_data.get('action')
     params = callback_data.get('params', [])
