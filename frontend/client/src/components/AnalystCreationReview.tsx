@@ -108,6 +108,16 @@ export function AnalystCreationReview({ preview, headingRef, liveExact, delta, e
         {targets.length ? <ol className="space-y-1.5" aria-label="الأهداف بترتيب المعاينة">{targets.map((row, index) => <li key={index} className="grid grid-cols-[auto_minmax(0,1fr)_auto] gap-2 rounded-lg bg-background/55 px-3 py-1.5 tabular-nums [overflow-wrap:anywhere]">
           <span className="text-muted-foreground">هدف {index + 1}</span><span>السعر: <Value value={decimal(row?.price) ? row.price : null}/>{enteredTargets?.[index] ? <> · {enteredTargets[index]!.kind === "percent" ? "نسبة الإدخال" : "مضاعف الإدخال"}: <bdi>{enteredTargets[index]!.raw}{enteredTargets[index]!.kind === "percent" ? "%" : "R"}</bdi></> : null}</span><span>الحصة: {validShare(row?.close_percent) ? <bdi>{row.close_percent}%</bdi> : unavailable}</span>
         </li>)}</ol> : <p>{unavailable}</p>}
+        {targets.length && targets.every(row => validShare(row?.close_percent)) ? (() => {
+          const total = targets.reduce((sum, row) => sum + row.close_percent, 0);
+          const remainder = Math.round((100 - total) * 100) / 100;
+          return <p className="rounded-lg bg-background/55 px-3 py-2 text-xs text-muted-foreground">
+            مجموع حصص الأهداف: <bdi>{total}%</bdi>
+            {remainder > 0
+              ? <> · الباقي المعلن: <bdi>{remainder}%</bdi> يبقى مفتوحاً بعد الأهداف، ولا يُغلق تلقائياً عند بلوغ الهدف الأخير.</>
+              : <> · الحصص كاملة؛ عند بلوغ الهدف الأخير لا يبقى مركز مفتوح.</>}
+          </p>;
+        })() : null}
       </div>
       <div className="min-w-0 space-y-2">
         <h3 className="font-semibold">المخاطرة والعائد</h3>

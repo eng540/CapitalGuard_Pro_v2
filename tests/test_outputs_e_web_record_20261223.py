@@ -1,6 +1,8 @@
-"""Outputs E acceptance (Core): layered record matrix, alerts centre by
-user meaning with a real read action, analyst drafts/publications, and
-the channel record button keeping its working bot fallback."""
+"""Outputs E acceptance (Core): authorized layered record matrix (direct
+link never anonymous; follower = owner/admin/verified publication-channel
+member, deleted notices scoped to that channel), alerts centre with an
+atomic read stamp, analyst drafts/publications, final-target remainder
+behaviour, and the channel record button staying on the working bot."""
 import json
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -16,14 +18,15 @@ from capitalguard.application.services.recommendation_record import (
 )
 from capitalguard.domain.entities import UserType
 from capitalguard.infrastructure.db.models import (
-    PublicationDelivery, RecommendationEvent, UserTrade,
+    PublicationDelivery, PublishedMessage, RecommendationEvent, UserTrade,
 )
 from capitalguard.infrastructure.db.repository import UserRepository
 from capitalguard.interfaces.telegram.keyboards import public_channel_keyboard
 from tests.test_publication_outbox import _recommendation
 
 AT = datetime(2026, 12, 23, 10, tzinfo=timezone.utc)
-ANALYST_TG, TRADER_TG, OTHER_TG, ADMIN_TG = 820001, 820002, 820003, 820004
+ANALYST_TG, TRADER_TG, OTHER_TG, ADMIN_TG, STRANGER_TG = 820001, 820002, 820003, 820004, 820005
+CHANNEL, OTHER_CHANNEL = -100123, -100999
 
 
 @pytest.fixture
@@ -34,6 +37,7 @@ def people(db_session):
         "trader": repo.find_or_create(telegram_id=TRADER_TG, is_active=True, user_type=UserType.TRADER),
         "other": repo.find_or_create(telegram_id=OTHER_TG, is_active=True, user_type=UserType.TRADER),
         "admin": repo.find_or_create(telegram_id=ADMIN_TG, is_active=True, user_type=UserType.TRADER),
+        "stranger": repo.find_or_create(telegram_id=STRANGER_TG, is_active=True, user_type=UserType.TRADER),
     }
 
 
@@ -54,9 +58,21 @@ def record(db_session, people):
         status="SENT", idempotency_key="e:reply", created_at=AT, sent_at=AT,
         payload_json={"text": "✅ <b>TP1</b> تحقّق الهدف الأول"}))
     db_session.add(PublicationDelivery(
-        recommendation_id=rec.id, telegram_channel_id=-100123, operation="CREATE",
-        status="SENT", idempotency_key="e:create", created_at=AT, sent_at=AT,
-        payload_json={"text": "card"}))
+        recommendation_id=rec.id, telegram_channel_id=CHANNEL, telegram_message_id=11,
+        operation="CREATE", status="SENT", idempotency_key="e:create",
+        created_at=AT, sent_at=AT, payload_json={"text": "card"}))
+    db_session.add(PublishedMessage(recommendation_id=rec.id,
+                                    telegram_channel_id=CHANNEL, telegram_message_id=11))
+    db_session.add(PublicationDelivery(
+        recommendation_id=rec.id, telegram_channel_id=OTHER_CHANNEL, telegram_message_id=22,
+        operation="CREATE", status="SENT", idempotency_key="e:create-other",
+        created_at=AT, sent_at=AT, payload_json={"text": "card other"}))
+    db_session.add(PublishedMessage(recommendation_id=rec.id,
+                                    telegram_channel_id=OTHER_CHANNEL, telegram_message_id=22))
+    db_session.add(PublicationDelivery(
+        recommendation_id=rec.id, telegram_channel_id=OTHER_CHANNEL, operation="REPLY",
+        status="SENT", idempotency_key="e:reply-other", created_at=AT, sent_at=AT,
+        payload_json={"text": "إشعار القناة الخاصة الأخرى السري"}))
     db_session.add(PublicationDelivery(
         recommendation_id=rec.id, telegram_channel_id=ANALYST_TG, operation="DELIVERY_ALERT",
         status="SENT", idempotency_key="e:alarm-own", created_at=AT, sent_at=AT,
@@ -81,17 +97,25 @@ def record(db_session, people):
     return rec
 
 
-def test_follower_link_holder_layer_events_before_after_deleted_notices_costs(db_session, record):
-    out = read_recommendation_record(db_session, "REC-E-FIXTURE")
+def test_follower_member_layer_events_before_after_scoped_deleted_notices_costs(db_session, people, record):
+    # Verified member of CHANNEL only: the other private channel's deleted
+    # notice text never crosses into this scope.
+    out = read_recommendation_record(db_session, "REC-E-FIXTURE",
+                                     actor=people["stranger"],
+                                     authorized_channels=frozenset({CHANNEL}))
     assert out["layer"] == "follower"
     assert [row["id"] for row in out["layers_available"]] == ["follower"]
+    assert "القناة الخاصة الأخرى" not in json.dumps(out, ensure_ascii=False)
     assert out["timezone"] == "Asia/Aden" and "عدن" in out["timezone_label_ar"]
     body = out["record"]
     assert body["asset"] == "ETHUSDT" and body["side"] == "SHORT" and body["market"] == "Futures"
     assert body["entry"] == "2000" and body["stop_loss"] == "2050"
     assert body["targets"] == [{"n": 1, "label": "TP1", "price": "1950", "share": "25%"},
                                {"n": 2, "label": "TP2", "price": "1900", "share": "25%"}]
-    # Shares below 100 stay as declared; nothing is normalised up.
+    # Shares below 100 stay as declared, and the declared remainder stays
+    # open after the targets (owner contract; lifecycle honours it).
+    assert "الباقي المعلن 50%" in body["final_target_note_ar"]
+    assert "يبقى مفتوحاً بعد الأهداف" in body["final_target_note_ar"]
     assert body["margin_risk"]["label"] == "Margin risk at Stop (theoretical)"
     assert body["margin_risk"]["value_pct"] == "+12.50%"
     edit = [e for e in body["events"] if e["is_edit"]]
@@ -102,29 +126,69 @@ def test_follower_link_holder_layer_events_before_after_deleted_notices_costs(db
     assert "قبل الرسوم" in body["costs_label_ar"]
 
 
-@pytest.mark.parametrize("layer,actor_key,is_admin,allowed", [
-    ("follower", None, False, True), ("trader", None, False, False),
-    ("analyst", None, False, False), ("admin", None, False, False),
-    ("follower", "trader", False, True), ("trader", "trader", False, True),
-    ("analyst", "trader", False, False), ("admin", "trader", False, False),
-    ("trader", "other", False, True), ("analyst", "other", False, False),
-    ("analyst", "analyst", False, True), ("trader", "analyst", False, False),
-    ("admin", "analyst", False, False), ("admin", "admin", True, True),
-    ("follower", "admin", True, True),
+@pytest.mark.parametrize("layer,actor_key,is_admin,channels,allowed", [
+    # Direct link: anonymous opens nothing, whatever the layer.
+    ("follower", None, False, frozenset({CHANNEL}), False),
+    ("trader", None, False, frozenset(), False),
+    ("analyst", None, False, frozenset(), False),
+    ("admin", None, True, frozenset(), False),
+    # Stranger: no membership -> no follower; verified member -> follower only.
+    ("follower", "stranger", False, frozenset(), False),
+    ("follower", "stranger", False, frozenset({CHANNEL}), True),
+    ("follower", "stranger", False, frozenset({OTHER_CHANNEL}), True),
+    ("follower", "stranger", False, frozenset({-100555}), False),
+    ("trader", "stranger", False, frozenset({CHANNEL}), False),
+    ("analyst", "stranger", False, frozenset({CHANNEL}), False),
+    ("admin", "stranger", False, frozenset({CHANNEL}), False),
+    # Own-trade holder without membership: own layer only, never follower.
+    ("follower", "trader", False, frozenset(), False),
+    ("follower", "trader", False, frozenset({CHANNEL}), True),
+    ("trader", "trader", False, frozenset(), True),
+    ("analyst", "trader", False, frozenset({CHANNEL}), False),
+    ("admin", "trader", False, frozenset({CHANNEL}), False),
+    ("trader", "other", False, frozenset(), True),
+    # Owning analyst: follower + analyst without membership proof.
+    ("follower", "analyst", False, frozenset(), True),
+    ("analyst", "analyst", False, frozenset(), True),
+    ("trader", "analyst", False, frozenset(), False),
+    ("admin", "analyst", False, frozenset(), False),
+    # Admin: follower + admin.
+    ("follower", "admin", True, frozenset(), True),
+    ("admin", "admin", True, frozenset(), True),
+    ("analyst", "admin", True, frozenset(), False),
 ])
-def test_requester_layer_matrix(db_session, people, record, layer, actor_key, is_admin, allowed):
+def test_direct_link_access_matrix(db_session, people, record, layer, actor_key,
+                                   is_admin, channels, allowed):
     actor = people[actor_key] if actor_key else None
     if not allowed:
         with pytest.raises(RecordLayerRefused) as refused:
             read_recommendation_record(db_session, "REC-E-FIXTURE", layer=layer,
-                                       actor=actor, is_admin=is_admin)
-        assert "ليست لحسابك" in refused.value.message_ar
+                                       actor=actor, is_admin=is_admin,
+                                       authorized_channels=channels)
+        # One neutral message: unknown and unauthorized read identically.
+        assert "غير متاح لهذا الحساب أو رابطه غير صحيح" in refused.value.message_ar
         assert not hasattr(refused.value, "record")
         return
     out = read_recommendation_record(db_session, "REC-E-FIXTURE", layer=layer,
-                                     actor=actor, is_admin=is_admin)
+                                     actor=actor, is_admin=is_admin,
+                                     authorized_channels=channels)
     assert out["layer"] == layer
     assert layer in [row["id"] for row in out["layers_available"]]
+
+
+def test_unpublished_record_opens_for_owner_only(db_session, people, record):
+    # Remove the actual-publication proof: membership of the named channel
+    # no longer opens the follower layer; the owner still reads their own.
+    for row in db_session.query(PublishedMessage).all():
+        db_session.delete(row)
+    db_session.flush()
+    with pytest.raises(RecordLayerRefused):
+        read_recommendation_record(db_session, "REC-E-FIXTURE",
+                                   actor=people["stranger"],
+                                   authorized_channels=frozenset({CHANNEL}))
+    out = read_recommendation_record(db_session, "REC-E-FIXTURE",
+                                     actor=people["analyst"])
+    assert out["record"]["deleted_channel_notices"] == []
 
 
 def test_trader_layer_is_only_own_trade(db_session, people, record):
@@ -150,10 +214,14 @@ def test_admin_layer_whole_record_and_unknown_ref_neutral(db_session, people, re
     out = read_recommendation_record(db_session, "REC-E-FIXTURE", layer="admin",
                                      actor=people["admin"], is_admin=True)
     assert out["record"]["events"] and out["record"]["deliveries"]
-    assert read_recommendation_record(db_session, "REC-NOPE") is None
+    assert "DO_NOT_LEAK" not in json.dumps(out, ensure_ascii=False)
+    # Unknown and shadow are the same neutral None as unauthorized.
+    assert read_recommendation_record(db_session, "REC-NOPE",
+                                      actor=people["admin"], is_admin=True) is None
     record.is_shadow = True
     db_session.flush()
-    assert read_recommendation_record(db_session, "REC-E-FIXTURE") is None
+    assert read_recommendation_record(db_session, "REC-E-FIXTURE",
+                                      actor=people["admin"], is_admin=True) is None
 
 
 @pytest.mark.parametrize("text,kind", [
@@ -197,6 +265,21 @@ def test_alerts_centre_share_remaining_failure_and_real_read_at(db_session, peop
     assert failed["failed"] is True and failed["failure_step_ar"]
     # Another account cannot stamp this recipient's read action.
     assert mark_personal_alert_read(db_session, people["other"], target["alert_id"]) is None
+    # The stamp's scope is the list's scope, never wider: a superseded row
+    # and a non-alert operation addressed to the same recipient (a private
+    # CREATE card) cannot be stamped through the alerts centre.
+    superseded = db_session.query(PublicationDelivery).filter_by(
+        idempotency_key="e:alert:2").one()
+    assert mark_personal_alert_read(db_session, people["trader"], superseded.id) is None
+    private_card = PublicationDelivery(
+        recommendation_id=record.id, telegram_channel_id=TRADER_TG,
+        operation="CREATE", status="SENT", idempotency_key="e:alert:card",
+        created_at=AT, sent_at=AT, payload_json={"text": "بطاقة خاصة"})
+    db_session.add(private_card)
+    db_session.flush()
+    assert mark_personal_alert_read(db_session, people["trader"], private_card.id) is None
+    db_session.refresh(private_card)
+    assert private_card.read_at is None
     marked = mark_personal_alert_read(db_session, people["trader"], target["alert_id"])
     assert marked["read_at"]
     again = mark_personal_alert_read(db_session, people["trader"], target["alert_id"])
@@ -215,17 +298,21 @@ def test_analyst_workspace_publications_with_size_events_no_followers(db_session
     assert "9.99" not in json.dumps(out) and "USR-E" not in json.dumps(out)
 
 
-def test_channel_record_button_web_when_ready_bot_fallback_otherwise(monkeypatch):
+def test_channel_record_button_stays_on_working_bot(monkeypatch):
+    # Even with a configured Web origin and a record ref, the button keeps
+    # the working bot destination until the Web record's authorized
+    # private-channel access is proven live; it never replaces it early.
     from capitalguard.interfaces.telegram import keyboards
     monkeypatch.setattr(keyboards.settings, "TELEGRAM_WEB_APP_URL", "https://web.example")
-    keyboard = public_channel_keyboard(7, "cg_bot", record_ref="REC-E-FIXTURE")
-    buttons = [b for row in keyboard.inline_keyboard for b in row]
-    record_buttons = [b for b in buttons if "سجل التوصية" in b.text]
-    assert record_buttons and record_buttons[0].url == "https://web.example/record/REC-E-FIXTURE"
-    monkeypatch.setattr(keyboards.settings, "TELEGRAM_WEB_APP_URL", "")
-    fallback = public_channel_keyboard(7, "cg_bot", record_ref="REC-E-FIXTURE")
-    urls = [b.url or "" for row in fallback.inline_keyboard for b in row]
-    assert any("start=analysis_" in url for url in urls)
+    for kwargs in ({"record_ref": "REC-E-FIXTURE"},
+                   {"record_ref": "REC-E-FIXTURE", "scalar_delivery_id": 42},
+                   {"record_ref": "REC-E-FIXTURE", "channel_id": CHANNEL, "message_id": 11}):
+        keyboard = public_channel_keyboard(7, "cg_bot", **kwargs)
+        buttons = [b for row in keyboard.inline_keyboard for b in row]
+        record_buttons = [b for b in buttons if "سجل التوصية" in b.text]
+        assert record_buttons
+        assert record_buttons[0].url.startswith("https://t.me/cg_bot?start=analysis_")
+        assert "/record/" not in record_buttons[0].url
 
 
 def test_target_shares_below_100_publish_with_declared_remainder():
@@ -235,3 +322,103 @@ def test_target_shares_below_100_publish_with_declared_remainder():
     assert close_percent_total_is_valid([{"price": "1950", "close_percent": 100}])
     assert not close_percent_total_is_valid(
         [{"price": "1950", "close_percent": 60}, {"price": "1900", "close_percent": 60}])
+
+
+def test_final_target_keeps_declared_remainder_open(db_session, people, record, monkeypatch):
+    """Owner contract: shares 25+25 leave a declared 50% remainder that
+    stays open after TP2 — exactly what the signed review and the record
+    promise. Even a legacy CLOSE_AT_FINAL_TP row must not auto-close it."""
+    import asyncio
+    from contextlib import contextmanager
+    from unittest.mock import AsyncMock, MagicMock
+
+    from capitalguard.application.services import lifecycle_service as lifecycle_module
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    from capitalguard.infrastructure.db.models import ExitStrategyEnum, RecommendationStatusEnum
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
+
+    record.status = RecommendationStatusEnum.ACTIVE
+    record.exit_strategy = ExitStrategyEnum.CLOSE_AT_FINAL_TP
+    record.open_size_percent = Decimal("75")  # TP1's 25% already closed
+    db_session.flush()
+
+    @contextmanager
+    def same_session():
+        yield db_session
+
+    monkeypatch.setattr(lifecycle_module, "session_scope", same_session)
+    service = LifecycleService(RecommendationRepository(), MagicMock())
+    service.notify_reply = AsyncMock()
+    service._commit_and_dispatch = AsyncMock()
+
+    calls = []
+    async def partial(rec_id, analyst_uid, percent, price, session, **kwargs):
+        calls.append(("partial", percent))
+        record.open_size_percent = Decimal("50")
+
+    async def close(rec_id, analyst_uid, price, session, reason, **kwargs):
+        calls.append(("close", reason))
+        assert reason == "AUTO_FINAL"
+        record.status = RecommendationStatusEnum.CLOSED
+        record.open_size_percent = Decimal("0")
+
+    service.partial_close_async = partial
+    service.close_recommendation_async = close
+    result = asyncio.run(service.process_tp_hit_event(record.id, 2, Decimal("1900")))
+    assert calls == [("partial", Decimal("25.0"))], (result, calls, record.status, record.exit_strategy)
+    assert record.status == RecommendationStatusEnum.ACTIVE
+    assert record.open_size_percent == Decimal("50")
+
+
+def test_record_endpoint_neutral_for_anonymous_unknown_and_non_member(db_session, people, record, monkeypatch):
+    """Direct-link matrix at the HTTP boundary: anonymous, unknown ref and
+    non-member of the private publication channel share one neutral 404;
+    a verified member opens the follower layer."""
+    import asyncio
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException, Request
+
+    from capitalguard.interfaces.api.routers import webapp
+
+    monkeypatch.setattr(webapp.settings, "API_KEY", "test-service-key")
+    monkeypatch.setattr(webapp, "independent_read_session",
+                        lambda: nullcontext(db_session))
+
+    async def direct(request, fn, *args):
+        return fn(*args)
+
+    monkeypatch.setattr(webapp, "run_workspace_db_read", direct)
+
+    class Bot:
+        async def get_chat_member(self, chat_id, user_id):
+            member = user_id == STRANGER_TG and chat_id == CHANNEL
+            return SimpleNamespace(
+                user=SimpleNamespace(id=user_id),
+                status="member" if member else "left", is_member=member)
+
+    def request():
+        req = Request({"type": "http", "headers": [
+            (b"authorization", b"Bearer test-service-key")]})
+        req.scope["app"] = SimpleNamespace(
+            state=SimpleNamespace(ptb_app=SimpleNamespace(bot=Bot())))
+        return req
+
+    def call(ref, actor_tg):
+        try:
+            response = asyncio.run(webapp.get_recommendation_record(
+                ref, request(), layer="follower", actor_telegram_id=actor_tg))
+        except HTTPException as exc:
+            return exc.status_code, exc.detail
+        return response.status_code, json.loads(response.body)
+
+    anonymous = call("REC-E-FIXTURE", 0)
+    unknown = call("REC-NOPE", STRANGER_TG)
+    non_member = call("REC-E-FIXTURE", OTHER_TG)
+    assert anonymous == unknown == non_member
+    assert anonymous[0] == 404
+    assert anonymous[1]["code"] == "RECORD_NOT_AVAILABLE"
+    status, body = call("REC-E-FIXTURE", STRANGER_TG)
+    assert status == 200 and body["layer"] == "follower"
+    assert "القناة الخاصة الأخرى" not in json.dumps(body, ensure_ascii=False)

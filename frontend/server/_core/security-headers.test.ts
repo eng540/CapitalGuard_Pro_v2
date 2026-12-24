@@ -99,10 +99,12 @@ describe("stage 4.3 CSRF origin check", () => {
 describe("stage 4.3 SPA routes and static cache", () => {
   it("knows exact and parameterised client routes only", () => {
     for (const path of ["/", "/portfolio", "/analyst/workspace", "/historical",
-      "/analysts", "/analysts/ABC-1", "/analysts/ABC-1/proof/REC-1", "/admin", "/404"]) {
+      "/analysts", "/analysts/ABC-1", "/analysts/ABC-1/proof/REC-1", "/admin", "/404",
+      "/record/REC-1"]) {
       expect(isKnownSpaRoute(path), path).toBe(true);
     }
-    for (const path of ["/no-such-route", "/analysts/ABC-1/extra", "/api/trpc/x", "/assets/x.js"]) {
+    for (const path of ["/no-such-route", "/analysts/ABC-1/extra", "/api/trpc/x", "/assets/x.js",
+      "/record", "/record/REC-1/extra"]) {
       expect(isKnownSpaRoute(path), path).toBe(false);
     }
   });

@@ -22,6 +22,7 @@ import { Activity, ArrowUpRight, CircleDollarSign, WalletCards } from "lucide-re
 import { Link, useSearch } from "wouter";
 import { closedArchiveSelection } from "@/lib/workspace-navigation";
 import { publicLedgerCopy, traderPositionSnapshotCopy } from "@shared/arabic-user-copy.generated";
+import { ADEN_TIME_LABEL_AR } from "@/lib/face";
 
 function displayMetric(value: unknown, suffix = "") {
   if (typeof value !== "number" && typeof value !== "string") return "غير متاح";
@@ -311,7 +312,7 @@ function WorkspaceReads({auth}: {auth:ReturnType<typeof useAuth>}) {
     <header className="mb-4 rounded-2xl border border-cyan-300/20 bg-cyan-300/[.045] p-4 sm:p-5">
       <p className="mb-1 text-xs font-semibold text-cyan-300">مراكزي وتوصياتي</p>
       <h1 ref={workspaceHeading} tabIndex={-1} className="text-2xl font-semibold tracking-tight sm:text-3xl">لوحة اليوم</h1>
-      <p className="mt-1 text-xs leading-5 text-slate-300 sm:text-sm">ما تغيّر، وما اقترب من وقف أو هدف، وفعلك التالي — أولاً. كل الأوقات هنا بتوقيت عدن.</p>
+      <p className="mt-1 text-xs leading-5 text-slate-300 sm:text-sm">ما تغيّر، وما اقترب من وقف أو هدف، وفعلك التالي — أولاً. {ADEN_TIME_LABEL_AR}.</p>
       <nav aria-label="وجهات لوحة اليوم" className="mt-3 flex flex-wrap gap-2">
         {canCreate ? <Button asChild className="min-h-11 bg-cyan-300 text-slate-950 hover:bg-cyan-200"><Link href={workspacePaths.create}>ابدأ إنشاء توصية</Link></Button> : null}
         <Button asChild variant="outline" className="min-h-11"><Link href="/recommendations">التوصيات المتتبعة</Link></Button>
@@ -323,9 +324,9 @@ function WorkspaceReads({auth}: {auth:ReturnType<typeof useAuth>}) {
       </nav>
     </header>
     <div className="grid gap-3">
-      <DecisionBoard items={trackedItems} positions={positions} canCreate={canCreate} readNote={recsNote}/>
+      <DecisionBoard items={trackedItems} positions={positions} canCreate={canCreate} readNote={recsNote} priceAsOf={model?.as_of}/>
       <MyAlerts/>
-      <TodayTracked items={trackedItems} positions={positions} asOf={trackedItems ? recommendations.data?.as_of : undefined} refreshing={Boolean(trackedRefreshing)} readNote={recsNote}/>
+      <TodayTracked items={trackedItems} positions={positions} asOf={trackedItems ? recommendations.data?.as_of : undefined} refreshing={Boolean(trackedRefreshing)} readNote={recsNote} priceAsOf={model?.as_of}/>
       {analystMode ? <AnalystFace/> : null}
     </div>
     <section id="reports" aria-labelledby="reports-heading" className="mt-6 scroll-mt-6">

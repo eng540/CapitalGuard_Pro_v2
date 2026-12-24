@@ -18,6 +18,12 @@ describe("face dictionary", () => {
     expect(faceMarket("Spot")).toBe("Spot");
     expect(faceMarket("Futures")).toBe("Futures");
   });
+  it("unknown values are declared unavailable, never invented", () => {
+    expect(faceStatus("WHATEVER")).toBe("غير متاح");
+    expect(faceStatus(null)).toBe("غير متاح");
+    expect(faceSide("")).toBe("غير متاح");
+    expect(faceMarket(undefined)).toBe("غير متاح");
+  });
   it("one percent sign with sign and Latin digits", () => {
     expect(facePct(1.25)).toBe("+1.25%");
     expect(facePct(-2)).toBe("-2.00%");

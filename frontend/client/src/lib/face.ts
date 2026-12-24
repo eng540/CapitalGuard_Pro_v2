@@ -4,6 +4,12 @@
 // record/detail times in Asia/Aden declared once per surface (the
 // channel card face stays UTC by the owner's 2026-12-23 decision).
 
+/** The working bot is the entry, support and draft-resume channel. An
+ * operator can point the face at another bot without a code change. */
+const botUsername = (import.meta.env.VITE_TELEGRAM_BOT_USERNAME as string | undefined)
+  ?.replace(/^@/, "") || "cg_test_lab_540_bot";
+export const telegramBotUrl = `https://t.me/${botUsername}`;
+
 export const COSTS_LABEL_AR = "قبل الرسوم والتمويل والانزلاق — لم تُحتسب";
 export const ADEN_TIME_LABEL_AR = "كل الأوقات هنا بتوقيت عدن";
 export const AGGREGATION_BASIS_AR = "النتيجة السعرية على الكلي، من أسعار الخروج بحسب حصة كل جزء مغلق";
@@ -23,15 +29,18 @@ export function faceStatus(status: string | null | undefined, remainingPct?: num
   if (key === "CANCELLED" || key === "CANCELED") return "Cancelled";
   if (key === "EXPIRED") return "Expired";
   if (key === "INVALIDATED") return "Cancelled";
-  return "Active";
+  // Never invent a state: an unknown status is declared unavailable.
+  return "غير متاح";
 }
 
 export function faceSide(side: string | null | undefined): string {
-  return String(side ?? "").toUpperCase() === "SHORT" ? "SHORT" : "LONG";
+  const key = String(side ?? "").toUpperCase();
+  return key === "SHORT" ? "SHORT" : key === "LONG" ? "LONG" : "غير متاح";
 }
 
 export function faceMarket(market: string | null | undefined): string {
-  return String(market ?? "").toLowerCase() === "spot" ? "Spot" : "Futures";
+  const key = String(market ?? "").toLowerCase();
+  return key === "spot" ? "Spot" : key === "futures" ? "Futures" : "غير متاح";
 }
 
 /** Latin tabular digits, one % sign, sign always shown for results. */

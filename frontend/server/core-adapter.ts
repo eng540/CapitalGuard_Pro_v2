@@ -581,6 +581,7 @@ export type CoreRecommendationRecord = z.infer<typeof recommendationRecordSchema
     asset?: string; side?: string; market?: string; leverage?: string | null;
     status_label?: string; order_type?: string; entry?: string | null;
     stop_loss?: string | null; targets?: z.infer<typeof recordTarget>[];
+    final_target_note_ar?: string | null;
     remaining?: string | null; result?: z.infer<typeof recordResult>;
     margin_risk?: { label: string; value_pct: string | null } | null;
     analyst_name?: string | null; channel_title?: string | null;
@@ -601,13 +602,12 @@ export type CoreRecommendationRecord = z.infer<typeof recommendationRecordSchema
 };
 
 export async function coreGetRecommendationRecord(ref: string, layer: RecordLayer,
-    actorTelegramId: number | null, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CoreRecommendationRecord> {
+    actorTelegramId: number, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CoreRecommendationRecord> {
   if (!alertPublicRef.safeParse(ref).success) throw new Error("CAPITALGUARD_RECORD_REF_INVALID");
-  const params: Record<string, string> = { layer };
-  if (actorTelegramId !== null) {
-    if (!Number.isSafeInteger(actorTelegramId) || actorTelegramId <= 0) throw new Error("CAPITALGUARD_TMA_SESSION_REQUIRED");
-    params.actor_telegram_id = String(actorTelegramId);
-  }
+  // No anonymous record read: the matched identity always travels, and
+  // Core verifies publication-channel membership for the follower layer.
+  if (!Number.isSafeInteger(actorTelegramId) || actorTelegramId <= 0) throw new Error("CAPITALGUARD_TMA_SESSION_REQUIRED");
+  const params: Record<string, string> = { layer, actor_telegram_id: String(actorTelegramId) };
   const result = recommendationRecordSchema.parse(await coreReadOnlyFetch(
     query(`/api/webapp/record/${encodeURIComponent(ref)}`, params), { cache: "no-store" }, fetchImpl, env));
   if (result.layer !== layer || !result.layers_available.some(item => item.id === layer))

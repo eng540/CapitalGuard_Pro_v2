@@ -44,7 +44,9 @@ from capitalguard.application.services.telegram_market_entry import (
 from capitalguard.application.services.web_venue_quote import allowed_venue_quote_sources, remaining_web_venue_ms, resolve_web_venue_quote
 from capitalguard.infrastructure.market.card_quotes import CardObservedQuote
 from capitalguard.application.services.recommendation_audit_evidence import SCHEMA as REC_AUDIT_SCHEMA
-from capitalguard.domain.value_objects import close_percent_total_is_valid
+from capitalguard.domain.value_objects import (
+    close_percent_total_is_valid, declared_remainder_percent,
+)
 from capitalguard.domain.entities import (
     Recommendation as RecommendationEntity,
     UserType as UserTypeEntity
@@ -797,7 +799,14 @@ class CreationService:
             analyst_sequence=rec_sequence,
             analyst_id=user.id, asset=asset, side=side, entry=final_entry, stop_loss=sl,
             targets=targets_db, order_type=order_type, status=status, market=market,
-            notes=kwargs.get('notes'), leverage_x=leverage_x, exit_strategy=ExitStrategyEnum.CLOSE_AT_FINAL_TP,
+            notes=kwargs.get('notes'), leverage_x=leverage_x,
+            # Declared remainder contract: written shares below 100 leave
+            # the declared remainder open after the targets, so the final
+            # target must not auto-close it. An unstated share keeps the
+            # D rule (remainder closes at the final target).
+            exit_strategy=(ExitStrategyEnum.MANUAL_CLOSE_ONLY
+                           if (declared_remainder_percent(targets_db) or 0) > 0
+                           else ExitStrategyEnum.CLOSE_AT_FINAL_TP),
             valid_until=valid_until,
             activated_at=datetime.now(timezone.utc) if status == RecommendationStatusEnum.ACTIVE else None,
             # Paper sequence admission needs no feed announcement or outbox handoff. It becomes

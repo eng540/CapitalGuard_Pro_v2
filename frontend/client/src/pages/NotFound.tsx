@@ -1,6 +1,6 @@
 import { Button } from "@/components/ui/button";
 import { Link } from "wouter";
-import { telegramBotUrl } from "./Home";
+import { telegramBotUrl } from "@/lib/face";
 
 // Neutral 404 in the system theme: it never reveals whether a record or
 // recommendation exists, and every exit works.

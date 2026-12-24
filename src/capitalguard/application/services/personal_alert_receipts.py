@@ -13,7 +13,7 @@ badge and no live update here: those are post-launch H.
 import re
 from datetime import datetime, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select, update
 
 from capitalguard.application.services.channel_post_edit_audit import ABSENCE_ALERT, ALERT
 from capitalguard.infrastructure.db.models import PublicationDelivery, Recommendation, UserTrade
@@ -103,6 +103,21 @@ def _declared(text, *labels):
     return None
 
 
+_ALERT_OPERATIONS = (PublicationDeliveryOperation.FOLLOWER_NOTICE.value,
+                     PublicationDeliveryOperation.DELIVERY_ALERT.value,
+                     ALERT, ABSENCE_ALERT)
+
+
+def _alert_scope(actor):
+    """The one recipient scope shared by the list and the read stamp:
+    the stamp can never reach a row the list would not show."""
+    d = PublicationDelivery
+    return (d.telegram_channel_id == actor.telegram_user_id,
+            d.telegram_channel_id > 0,
+            d.operation.in_(_ALERT_OPERATIONS),
+            or_(d.last_error.is_(None), d.last_error != _SUPERSEDED))
+
+
 def read_personal_alert_receipts(session, actor):
     """The caller authenticates the active account; scope is the destination, not authorship."""
     d = PublicationDelivery
@@ -111,13 +126,9 @@ def read_personal_alert_receipts(session, actor):
                Recommendation.side, d.operation, d.status, d.created_at, d.sent_at,
                d.read_at, d.payload_json, d.last_error)
         .outerjoin(Recommendation, Recommendation.id == d.recommendation_id)
-        .where(d.telegram_channel_id == actor.telegram_user_id, d.telegram_channel_id > 0,
-               d.operation.in_((PublicationDeliveryOperation.FOLLOWER_NOTICE.value,
-                                PublicationDeliveryOperation.DELIVERY_ALERT.value,
-                                ALERT, ABSENCE_ALERT)))
+        .where(*_alert_scope(actor))
         .order_by(d.created_at.desc(), d.id.desc()).limit(LIMIT)
     ).all()
-    rows = [row for row in rows if row.last_error != _SUPERSEDED]
     # Canonical detail accepts a personal scalar UserTrade, not the source recommendation ref.
     # Resolve only an unambiguous existing detail in the recipient's own scope.
     source_ids = {row.recommendation_id for row in rows if _public_ref(row.public_ref)}
@@ -168,18 +179,27 @@ def read_personal_alert_receipts(session, actor):
 
 
 def mark_personal_alert_read(session, actor, alert_id):
-    """The recipient's own read action: stamps read_at once, in their scope only."""
+    """The recipient's own read action: stamps read_at once, in their scope only.
+
+    One atomic compare-and-set UPDATE (``read_at IS NULL`` in the same
+    statement, same scope as the list) — never SELECT-then-write, so two
+    simultaneous stamps cannot both write or overwrite the first stamp.
+    A zero-row update means either already stamped (return that stamp)
+    or outside this recipient's scope (None, indistinguishable)."""
     if type(alert_id) is not int or alert_id <= 0:
         return None
-    row = session.execute(
-        select(PublicationDelivery).where(
-            PublicationDelivery.id == alert_id,
-            PublicationDelivery.telegram_channel_id == actor.telegram_user_id,
-            PublicationDelivery.telegram_channel_id > 0)
-    ).scalars().first()
-    if row is None:
-        return None
-    if row.read_at is None:
-        row.read_at = datetime.now(timezone.utc)
+    d = PublicationDelivery
+    stamped_at = datetime.now(timezone.utc)
+    result = session.execute(
+        update(d).where(d.id == alert_id, *_alert_scope(actor), d.read_at.is_(None))
+        .values(read_at=stamped_at)
+        .execution_options(synchronize_session=False))
+    if result.rowcount == 1:
         session.flush()
-    return {"alert_id": row.id, "read_at": _utc(row.read_at)}
+        return {"alert_id": alert_id, "read_at": _utc(stamped_at)}
+    existing = session.execute(
+        select(d.read_at).where(d.id == alert_id, *_alert_scope(actor))
+    ).scalars().first()
+    if existing is None:
+        return None
+    return {"alert_id": alert_id, "read_at": _utc(existing)}

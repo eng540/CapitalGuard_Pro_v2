@@ -15,7 +15,7 @@ import DashboardLayout from "@/components/DashboardLayout";
 import { SectionTitle, StatusPill } from "@/components/finance-ui";
 import { qualifiedDisplayRef } from "@/lib/qualified-display-ref";
 import { trpc } from "@/lib/trpc";
-import { traderStatusLabel } from "@/lib/trader-status-copy";
+import { faceMarket, faceSide, faceStatus, ADEN_TIME_LABEL_AR } from "@/lib/face";
 import { BellRing, CircleGauge, X } from "lucide-react";
 import React, { useEffect, useRef, useState } from "react";
 import { skipToken } from "@tanstack/react-query";
@@ -53,6 +53,7 @@ function ClosedResultJourney(props: ClosedJourneyProps) {
   const online = usePrivateReadOnline();
   return <DashboardLayout><main dir="rtl" className="mx-auto max-w-[850px]">
     <h1 className="text-2xl font-semibold">نتائجي المغلقة</h1>
+    <p className="mt-1 text-xs text-muted-foreground">{ADEN_TIME_LABEL_AR}</p>
     {online ? <ClosedResultRead {...props}/>
       : <ClosedJourneySheet><WorkspaceReadState state="failure" message="القراءة غير متاحة دون اتصال. لم نعرض نسخة قديمة."/></ClosedJourneySheet>}
   </main></DashboardLayout>;
@@ -261,21 +262,21 @@ function RecommendationsWorkspace({ accountId }: { accountId: number | undefined
     {!query.isLoading && !query.isError && rows.length > 0 && visibleRows.length === 0 ? <WorkspaceReadState state="empty" className="mt-5" message="لا توجد سجلات معروضة هنا تطابق البحث أو التصفية." /> : null}
     {!query.isLoading && !query.isError && visibleRows.length > 0 ? <div className="mt-5 grid gap-4 md:grid-cols-2">{visibleRows.map(row => {
       const side = typeof row.side === "string" ? row.side.trim().toUpperCase() : "";
-      const direction = side === "LONG" ? "شراء" : side === "SHORT" ? "بيع" : "اتجاه غير معروف";
+      const direction = side === "LONG" || side === "SHORT" ? faceSide(side) : "اتجاه غير معروف";
       const source = sourceDisplay(row);
-      const market = row.market === "Spot" ? "السوق الفوري" : row.market === "Futures" ? "العقود الآجلة" : "السوق غير متاح";
+      const market = row.market === "Spot" || row.market === "Futures" ? faceMarket(row.market) : "السوق غير متاح";
       const targets = recordedChartPlan({ ...row, timeline: [] }).levels.filter(level => level.kind === "target");
       return <article key={row.public_ref ?? `row-${row.id}`} className="min-w-0 rounded-3xl border border-white/8 bg-card/70 p-4 sm:p-5">
-        <div className="flex flex-wrap items-start justify-between gap-2"><h2 className="min-w-0 break-all text-2xl font-semibold"><bdi>{row.asset}</bdi></h2><StatusPill value={row.status} label={traderStatusLabel(row.status)} showTechnicalTitle={false}/></div>
+        <div className="flex flex-wrap items-start justify-between gap-2"><h2 className="min-w-0 break-all text-2xl font-semibold"><bdi>{row.asset}</bdi></h2><StatusPill value={row.status} label={faceStatus(row.status, typeof row.open_size_percent === "number" ? row.open_size_percent : null)} showTechnicalTitle={false}/></div>
         <p className={side === "LONG" ? "mt-2 text-sm text-emerald-300" : side === "SHORT" ? "mt-2 text-sm text-rose-300" : "mt-2 text-sm text-muted-foreground"}>{direction} · {source.label}</p>
         <p className="mt-1 text-xs text-muted-foreground">{market}</p>
-        <div className="mt-3 grid grid-cols-2 gap-2"><Cell label="سعر الدخول" value={displayPrice(row.entry)} /><Cell label="وقف الخسارة" value={displayPrice(row.stop_loss)} /></div>
+        <div className="mt-3 grid grid-cols-2 gap-2"><Cell label="Entry" value={displayPrice(row.entry)} /><Cell label="Stop Loss" value={displayPrice(row.stop_loss)} /></div>
         <section className="mt-3 rounded-xl border border-white/10 px-3 py-2 text-sm" aria-label="أهداف التوصية وحصصها">
           <h3 className="font-medium">{targets.length ? `الأهداف المسجلة: ${targets.length}` : "لا أهداف مسجلة"}</h3>
           {targets.length ? <ol className="mt-1 grid gap-1" aria-label="الأهداف بالترتيب المسجّل">{targets.map(level =>
             <li key={level.number} className="grid grid-cols-[auto_minmax(0,1fr)_minmax(0,1.25fr)] items-baseline gap-2 border-t border-white/8 py-1 text-xs">
-              <span>الهدف {level.number}</span><bdi dir="ltr" className="break-all font-mono text-emerald-200">{level.price ?? <span dir="rtl">السعر غير متاح</span>}</bdi>
-              <span className="text-slate-300">الحصة: {level.share_pct === null ? "غير متاحة" : <bdi dir="ltr" className="break-all">{level.share_pct}%</bdi>}</span>
+              <span>TP{level.number}</span><bdi dir="ltr" className="break-all font-mono text-emerald-200">{level.price ?? <span dir="rtl">السعر غير متاح</span>}</bdi>
+              <span className="text-slate-300">Close {level.share_pct === null ? "غير متاحة" : <bdi dir="ltr" className="break-all">{level.share_pct}%</bdi>}</span>
             </li>)}</ol> : null}
         </section>
         {qualifiedDisplayRef(row.public_ref) ? <button type="button" onClick={() => selectRecommendation(qualifiedDisplayRef(row.public_ref)!)} className="mt-3 min-h-11 rounded-xl border border-cyan-300/35 bg-cyan-300/10 px-4 text-sm font-semibold text-cyan-100 transition hover:bg-cyan-300/20 focus-visible:outline-2 focus-visible:outline-cyan-300">فتح التحليل</button> : <p className="mt-3 text-xs text-muted-foreground">المرجع: غير متاح · فتح التحليل غير متاح دون مرجع مؤهل.</p>}
@@ -320,10 +321,10 @@ function RecommendationsWorkspace({ accountId }: { accountId: number | undefined
       </div>
       <RecommendationChart key={ref} asset={item.asset} market={item.market}
         plan={chart ?? recordedChartPlan({ ...item, timeline: timeline ?? [] })} allowMarket={chart !== null}
-        trade={{ stateLabel: traderStatusLabel(item.status), remainingLabel: tradeRemainingLabel(item),
+        trade={{ stateLabel: faceStatus(item.status, typeof item.open_size_percent === "number" ? item.open_size_percent : null), remainingLabel: tradeRemainingLabel(item),
           protectionLabel: protectionLabel(item.protection), source: sourceDisplay(item), timeline, recordedResult: item.recorded_result }} />
-      <TradeManagement item={{...item, public_ref: ref}} stateLabel={traderStatusLabel(item.status)} readTime={formatReadTime(detail.as_of)} pending={managementPending}
-        refreshing={detailQuery.isFetching} review={matchingReview} reviewStateLabel={matchingReview ? traderStatusLabel(matchingReview.record.status) : ""}
+      <TradeManagement item={{...item, public_ref: ref}} stateLabel={faceStatus(item.status, typeof item.open_size_percent === "number" ? item.open_size_percent : null)} readTime={formatReadTime(detail.as_of)} pending={managementPending}
+        refreshing={detailQuery.isFetching} review={matchingReview} reviewStateLabel={matchingReview ? faceStatus(matchingReview.record.status) : ""}
         headingRef={managementHeading} notice={matchingNotice?.kind === "input" || !recordedPanel ? matchingNotice : null} receipt={recordedPanel} held={managementHeld} changed={changed} partialPercent={partialClosePercent} entry={pendingEntryValue}
         setPartialPercent={value => { setPartialClosePercent(value); if (matchingReview?.action === "partial") setReview(null); }}
         setEntry={value => { setPendingEntryValue(value); if (matchingReview?.action === "entry") setReview(null); }}

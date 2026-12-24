@@ -7,7 +7,7 @@ import { trpc } from "@/lib/trpc";
 import { useAuth } from "@/_core/hooks/useAuth";
 import { canOpenWorkspace } from "@shared/workspace-access";
 import { usePrivateReadOnline } from "@/lib/private-read-online";
-import { adenTime, facePct, faceSide, faceStatus, COSTS_LABEL_AR } from "@/lib/face";
+import { adenTime, facePct, faceSide, faceStatus, COSTS_LABEL_AR, ADEN_TIME_LABEL_AR } from "@/lib/face";
 import type { CoreSignalDiscoveryItem } from "../../../server/core-adapter";
 import { Link } from "wouter";
 
@@ -41,7 +41,7 @@ function DiscoveryWorkspace({ auth }: { auth: ReturnType<typeof useAuth> }) {
 
   return <DashboardLayout><main dir="rtl" className="mx-auto max-w-[1280px]">
     <header className="mb-8"><h1 className="text-3xl font-semibold">اكتشاف الإشارات المنشورة</h1>
-      <p className="mt-2 text-sm text-muted-foreground">إشارات منشورة ضمن نطاق مأذون، بلا فلتر حد أدنى للعائد حتى لا تُنتقى الرابحة وحدها. كل الأوقات هنا بتوقيت عدن.</p></header>
+      <p className="mt-2 text-sm text-muted-foreground">إشارات منشورة ضمن نطاق مأذون، بلا فلتر حد أدنى للعائد حتى لا تُنتقى الرابحة وحدها. {ADEN_TIME_LABEL_AR}.</p></header>
     <form onSubmit={event => { event.preventDefault(); if (hasUnappliedFilters) setFilters(draft); }}
       className="rounded-3xl border border-white/8 bg-card/70 p-5">
       <SectionTitle title="فلاتر البحث"/>

@@ -3,7 +3,8 @@ import { Link } from "wouter";
 import { ArrowUpLeft, Bell, ClipboardList, Layers3 } from "lucide-react";
 import { trpc } from "@/lib/trpc";
 import { Button } from "@/components/ui/button";
-import { adenTime, faceMarket, facePct, facePrice, faceSide, faceStatus, COSTS_LABEL_AR } from "@/lib/face";
+import { adenTime, faceMarket, facePct, facePrice, faceSide, faceStatus, COSTS_LABEL_AR, telegramBotUrl } from "@/lib/face";
+import { usePositionSnapshotAge } from "@/lib/position-snapshot";
 import { qualifiedDisplayRef } from "@/lib/qualified-display-ref";
 import { localizedUserTradeEventLabel } from "@/lib/user-trade-event-copy";
 import type { CoreTraderReadModel, CoreTraderRecommendation } from "../../../server/core-adapter";
@@ -29,8 +30,10 @@ function Note({ children }: { children: React.ReactNode }) {
 type Position = CoreTraderReadModel["portfolio"]["positions"][number];
 const activeStates = new Set(["ACTIVATED", "PENDING_ACTIVATION", "WATCHLIST", "ACTIVE", "PENDING"]);
 
-function proximity(position: Position | undefined): string | null {
-  if (!position || typeof position.live_price !== "number" || !(position.live_price > 0)) return null;
+function proximity(position: Position | undefined, priceFresh: boolean): string | null {
+  // Age guard: a proximity claim is only as good as its price read. A
+  // stale or unstamped snapshot never announces "near stop/target".
+  if (!priceFresh || !position || typeof position.live_price !== "number" || !(position.live_price > 0)) return null;
   const price = position.live_price;
   const distances: Array<{ label: string; pct: number }> = [];
   if (position.stop_loss > 0) distances.push({ label: "Stop Loss", pct: Math.abs(price - position.stop_loss) / price * 100 });
@@ -47,16 +50,17 @@ function latestEvent(item: CoreTraderRecommendation) {
   return events.sort((a, b) => String(b.event_timestamp).localeCompare(String(a.event_timestamp)))[0];
 }
 
-export function DecisionBoard({ items, positions, canCreate, readNote }: {
+export function DecisionBoard({ items, positions, canCreate, readNote, priceAsOf }: {
   items: CoreTraderRecommendation[] | undefined; positions: Position[];
-  canCreate: boolean; readNote: string | null;
+  canCreate: boolean; readNote: string | null; priceAsOf?: unknown;
 }) {
+  const priceFresh = usePositionSnapshotAge(priceAsOf) === "fresh";
   const safe = (items ?? []).filter(row => row && typeof row.asset === "string" && row.asset.trim());
   const changed = safe.flatMap(item => {
     const event = latestEvent(item);
     return event ? [{ item, event }] : [];
   }).sort((a, b) => String(b.event.event_timestamp).localeCompare(String(a.event.event_timestamp))).slice(0, 3);
-  const near = positions.map(position => ({ position, near: proximity(position) })).filter(row => row.near);
+  const near = positions.map(position => ({ position, near: proximity(position, priceFresh) })).filter(row => row.near);
   const nextAction = near.length
     ? { label: "راجع المركز القريب من وقف أو هدف", href: "#tracked" }
     : canCreate
@@ -83,7 +87,9 @@ export function DecisionBoard({ items, positions, canCreate, readNote }: {
             <bdi dir="ltr">{position.asset}</bdi> · {label}
             <span className={`block ${muted}`}>Price <bdi dir="ltr" className="tabular-nums">{facePrice(position.live_price)}</bdi></span>
           </li>)}
-        </ul> : <p className={`mt-1 ${muted}`}>لا مركز قريباً من وقفه أو هدفه التالي في آخر قراءة سعرية.</p>}
+        </ul> : <p className={`mt-1 ${muted}`}>{priceFresh
+          ? "لا مركز قريباً من وقفه أو هدفه التالي في آخر قراءة سعرية."
+          : "آخر قراءة سعرية قديمة أو بلا ختم وقت؛ لا نعلن قرباً من وقف أو هدف حتى تتجدد."}</p>}
       </div>
       <div>
         <h3 className="text-sm font-semibold">الفعل التالي</h3>
@@ -93,10 +99,11 @@ export function DecisionBoard({ items, positions, canCreate, readNote }: {
   </section>;
 }
 
-export function TodayTracked({ items, positions, asOf, refreshing, readNote }: {
+export function TodayTracked({ items, positions, asOf, refreshing, readNote, priceAsOf }: {
   items: CoreTraderRecommendation[] | undefined; positions: Position[];
-  asOf: unknown; refreshing: boolean; readNote: string | null;
+  asOf: unknown; refreshing: boolean; readNote: string | null; priceAsOf?: unknown;
 }) {
+  const priceFresh = usePositionSnapshotAge(priceAsOf) === "fresh";
   const safe = (items ?? []).filter(row => row && typeof row.asset === "string" && row.asset.trim());
   const attention = safe.filter(item => activeStates.has(item.status)).slice(0, 6);
   const positionByRef = new Map<string, Position>();
@@ -112,7 +119,7 @@ export function TodayTracked({ items, positions, asOf, refreshing, readNote }: {
         const event = latestEvent(item);
         const remaining = typeof item.open_size_percent === "number" ? item.open_size_percent : null;
         const result = item.recorded_result?.closed?.value ?? item.recorded_result?.partial_exit?.value ?? null;
-        const near = proximity(position);
+        const near = proximity(position, priceFresh);
         const ref = qualifiedDisplayRef(item.public_ref) ? item.public_ref : null;
         const body = <>
           <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -120,7 +127,7 @@ export function TodayTracked({ items, positions, asOf, refreshing, readNote }: {
             <span className="text-sm font-medium">{faceStatus(item.status, remaining)}</span>
           </div>
           <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-sm">
-            {position?.live_price ? <div><dt className={muted}>Price</dt><dd><bdi dir="ltr" className="tabular-nums font-semibold">{facePrice(position.live_price)}</bdi></dd></div> : null}
+            {position?.live_price && priceFresh ? <div><dt className={muted}>Price</dt><dd><bdi dir="ltr" className="tabular-nums font-semibold">{facePrice(position.live_price)}</bdi></dd></div> : null}
             {result !== null && result !== undefined ? <div><dt className={muted}>Result</dt><dd><bdi dir="ltr" className="tabular-nums font-semibold">{facePct(result)}</bdi></dd></div> : null}
             {remaining !== null ? <div><dt className={muted}>Remaining</dt><dd><bdi dir="ltr" className="tabular-nums font-semibold">{remaining}%</bdi></dd></div> : null}
             <div><dt className={muted}>Entry</dt><dd><bdi dir="ltr" className="tabular-nums">{facePrice(item.entry)}</bdi></dd></div>
@@ -146,7 +153,7 @@ export function AnalystFace() {
   return <section className={card} aria-labelledby="analyst-face-heading">
     <h2 id="analyst-face-heading" className="flex items-center gap-2 font-semibold text-cyan-100">
       <ClipboardList className="size-4" aria-hidden="true"/>مسوداتي ومنشوراتي</h2>
-    {read ? <p className={`mt-1 ${muted}`}>{read.timezone_label_ar} · آخر تحديث: <bdi dir="ltr" className="tabular-nums">{adenTime(read.as_of)}</bdi></p> : null}
+    {read ? <p className={`mt-1 ${muted}`}>آخر تحديث: <bdi dir="ltr" className="tabular-nums">{adenTime(read.as_of)}</bdi></p> : null}
     {query.isLoading ? <p role="status" className={`mt-2 ${muted}`}>جارٍ قراءة مسوداتك ومنشوراتك…</p>
     : query.isError ? <div className="mt-2 flex flex-wrap items-center gap-2">
         <p role="status" className={muted}>{query.error.message}</p>
@@ -164,6 +171,8 @@ export function AnalystFace() {
             {draft.stop_loss ? <>Stop Loss <bdi dir="ltr" className="tabular-nums">{facePrice(draft.stop_loss) ?? draft.stop_loss}</bdi></> : null}
           </p>
           <p className={muted}><bdi dir="ltr" className="tabular-nums">{adenTime(draft.created_at) ?? ""}</bdi></p>
+          <a href={telegramBotUrl} className="inline-flex min-h-11 items-center text-sm text-cyan-200 underline underline-offset-2">استئناف مراجعة المسودة في البوت</a>
+          <p className={muted}>في محادثتك الخاصة مع البوت أرسل <bdi dir="ltr">/tvdrafts</bdi> واضغط زر مراجعة هذه المسودة؛ لا تُنشر إلا بعد معاينتك واعتمادك هناك.</p>
         </li>)}
       </ul> : <p className={`mt-1 ${muted}`}>لا مسودات بانتظار مراجعتك. مسودة TradingView تظهر هنا ولا تُنشر إلا بعد معاينتك واعتمادك.</p>}
       <h3 className="mt-4 text-sm font-semibold">منشوراتي</h3>

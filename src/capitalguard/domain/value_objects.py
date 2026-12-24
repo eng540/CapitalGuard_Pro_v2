@@ -234,6 +234,38 @@ def close_percent_total_is_valid(targets) -> bool:
     return total <= 100.0 + 1e-9
 
 
+def declared_remainder_percent(targets) -> Decimal | None:
+    """The declared remainder that stays open after the targets, if any.
+
+    Returns ``100 - total`` when every target carries a written share
+    (a written 0 counts as written) and the written total is below 100;
+    ``Decimal(0)`` when the written shares total exactly 100. Returns
+    None when any share is unstated (None or the key absent in a stored
+    row) or unusable: an unstated share is not a declared remainder, and
+    the D rule for it (the remainder closes at the final target) is a
+    different contract that must not be conflated with this one.
+    """
+    if not targets:
+        return None
+    total = Decimal(0)
+    for t in targets:
+        if not isinstance(t, dict) or t.get("close_percent") is None:
+            return None
+        raw = t["close_percent"]
+        if isinstance(raw, bool):
+            return None
+        try:
+            value = Decimal(str(raw))
+        except (InvalidOperation, ValueError):
+            return None
+        if not value.is_finite() or not (Decimal(0) <= value <= Decimal(100)):
+            return None
+        total += value
+    if total > Decimal(100):
+        return None
+    return Decimal(100) - total
+
+
 class Targets:
     """Represents a collection of ordered profit targets. Immutable."""
     def __init__(self, values: List[Dict[str, Any]]) -> None:

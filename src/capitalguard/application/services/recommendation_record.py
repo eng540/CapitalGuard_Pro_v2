@@ -1,15 +1,21 @@
 """Outputs E: one layered read of a single recommendation record.
 
-The channel card's «سجل التوصية» destination. One Core read, four layers
-checked here (in the read response) and again in the Web UI — never a
-hidden button alone:
+One Core read, four layers checked here (in the read response) and again
+in the Web UI — never a hidden button alone. There is no anonymous or
+link-holder access: every layer needs the matched active Telegram
+identity, and the follower layer additionally needs the same proof the
+working bot destination requires — the owning analyst, an admin, or a
+verified member of a channel where this exact recommendation was
+actually published (SENT card matching the published post). A private
+channel's record, including texts of notices deleted from it, never
+leaves that channel's scope:
 
-- ``follower``: the link holder / follower layer. Events, prices, shares,
-  results with their basis and the costs phrase, before/after edits and
-  corrections, and the texts of channel notices that were deleted from
-  the channel. This is the channel-public record of one recommendation;
-  it is not the deferred public record and carries no methodology,
-  proof, audit or comparison surface.
+- ``follower``: owner/admin or verified member of a publication channel.
+  Events, prices, shares, results with their basis and the costs phrase,
+  before/after edits and corrections, and the texts of channel notices
+  deleted from a channel inside the caller's authorized scope. This is
+  not the deferred public record and carries no methodology, proof,
+  audit or comparison surface.
 - ``trader``: only the matched trader's own trade (their remaining size
   and result), never another person's.
 - ``analyst``: only the owning analyst — delivery state of their
@@ -31,13 +37,15 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from types import SimpleNamespace
 
-from sqlalchemy import select
+from sqlalchemy import and_, select
 
 from capitalguard.application.display_presentation import arabic_event_label, face_status_label
 from capitalguard.domain.financial_metrics import effective_entry
 from capitalguard.domain.result_contract import COSTS_LABEL_AR
+from capitalguard.domain.value_objects import declared_remainder_percent
 from capitalguard.infrastructure.db.models import (
-    Channel, PublicationDelivery, Recommendation, RecommendationEvent, User, UserTrade,
+    Channel, PublicationDelivery, PublishedMessage, Recommendation,
+    RecommendationEvent, User, UserTrade,
 )
 from capitalguard.infrastructure.db.plan_projection import scalar_user_trade_projection
 
@@ -50,7 +58,9 @@ LAYER_LABELS_AR = {
     "analyst": "توصيتي وقنواتي",
     "admin": "السجل الكامل للإدارة",
 }
-REFUSAL_AR = "هذه الطبقة من السجل ليست لحسابك. يمكنك فتح طبقة سجل التوصية العامة لحامل الرابط، أو طبقتك الخاصة إن كنت صاحبها."
+# One neutral refusal for unknown, unpublished, shadow, unauthorized and
+# wrong-layer alike: the response never distinguishes existence.
+REFUSAL_AR = "هذا السجل غير متاح لهذا الحساب أو رابطه غير صحيح. افتحه من حسابك الموثق في تيليجرام، أو من زر «سجل التوصية» في قناته إن كنت عضواً فيها."
 
 # Event types whose before/after values belong in the follower record.
 _EDIT_EVENT_TYPES = {
@@ -219,13 +229,79 @@ def _plain(text):
     return _TAG.sub("", str(text or "")).strip()
 
 
-def _deleted_channel_notices(session, rec_id):
+def publication_channels(session, rec_id):
+    """Channels where this exact recommendation was actually published:
+    a SENT CREATE/REPLACE card matching the published post (channel and
+    message). A catalog row, a queued/failed delivery, or the
+    recommendation's own channel_id alone proves no publication."""
+    delivery, post = PublicationDelivery, PublishedMessage
+    rows = session.execute(
+        select(delivery.telegram_channel_id).distinct()
+        .join(post, and_(post.recommendation_id == delivery.recommendation_id,
+                         post.telegram_channel_id == delivery.telegram_channel_id,
+                         post.telegram_message_id == delivery.telegram_message_id))
+        .where(delivery.recommendation_id == rec_id,
+               delivery.operation.in_(("CREATE", "REPLACE")),
+               delivery.status == "SENT",
+               delivery.telegram_channel_id < 0,
+               delivery.telegram_message_id > 0)
+    ).scalars().all()
+    return frozenset(rows)
+
+
+def record_access_plan(session, public_ref, actor, *, is_admin=False):
+    """Plan a record read without holding a session over Telegram I/O.
+
+    Returns the publication channels whose membership still needs fresh
+    verification for this caller (empty for owner/admin, unknown and
+    shadow references alike — the caller cannot tell them apart)."""
+    if actor is None or not isinstance(public_ref, str) or not (0 < len(public_ref) <= 40):
+        return frozenset()
+    rec = session.execute(
+        select(Recommendation).where(Recommendation.public_ref == public_ref)
+    ).scalars().first()
+    if rec is None or rec.is_shadow or is_admin or actor.id == rec.analyst_id:
+        return frozenset()
+    return publication_channels(session, rec.id)
+
+
+def _final_target_note(rec):
+    """Promise matches behaviour, two contracts kept distinct: written
+    shares totalling below 100 leave the declared remainder open after
+    the final target; an unstated share is the separate D contract whose
+    remainder closes at the final target."""
+    status = getattr(rec.status, "value", rec.status)
+    if status == "CLOSED" or not rec.targets:
+        return None
+    shares = []
+    for target in rec.targets if isinstance(rec.targets, list) else []:
+        raw = target.get("close_percent", target.get("percentage", target.get("share"))) \
+            if isinstance(target, dict) else None
+        try:
+            shares.append(Decimal(str(raw)))
+        except (InvalidOperation, ValueError, TypeError):
+            return "حصة هدف غير مذكورة: تُغلق البقية عند بلوغ الهدف الأخير."
+    if shares and all(0 <= share <= 100 for share in shares):
+        remainder = Decimal(100) - sum(shares)
+        if remainder > 0:
+            return (f"حصص الأهداف مجموعها {_share(sum(shares))}؛ الباقي المعلن "
+                    f"{_share(remainder)} يبقى مفتوحاً بعد الأهداف، "
+                    "يخضع لوقف الخسارة أو إغلاق المحلل.")
+        if remainder == 0:
+            return "حصص الأهداف مجموعها 100%؛ عند بلوغ الهدف الأخير لا يبقى مركز مفتوح."
+    return None
+
+
+def _deleted_channel_notices(session, rec_id, channel_ids):
     """Texts of channel event notices (the live-event replies that a newer
-    event deleted from the channel) — kept in the record, never lost."""
+    event deleted from the channel) — kept in the record, never lost, and
+    only from channels inside the caller's authorized scope."""
+    if not channel_ids:
+        return []
     rows = session.execute(
         select(PublicationDelivery)
         .where(PublicationDelivery.recommendation_id == rec_id,
-               PublicationDelivery.telegram_channel_id < 0,
+               PublicationDelivery.telegram_channel_id.in_(sorted(channel_ids)),
                PublicationDelivery.operation.in_(("REPLY", "CLOSE")),
                PublicationDelivery.status == "SENT")
         .order_by(PublicationDelivery.created_at, PublicationDelivery.id)
@@ -239,11 +315,16 @@ def _deleted_channel_notices(session, rec_id):
     return notices
 
 
-def _follower_layer(session, rec, events):
+def _follower_layer(session, rec, events, scope_channels):
     status_label, partial = _status_face(rec, events)
     status = getattr(rec.status, "value", rec.status)
     result = _closed_result(rec, events) if status == "CLOSED" else partial
-    channel = session.get(Channel, rec.channel_id) if rec.channel_id else None
+    # Name only a channel inside the caller's scope, never another
+    # channel this recommendation was cross-posted to.
+    channel = session.execute(
+        select(Channel).where(Channel.telegram_channel_id.in_(sorted(scope_channels)))
+        .order_by(Channel.id).limit(1)
+    ).scalars().first() if scope_channels else None
     analyst = session.get(User, rec.analyst_id)
     profile_name = None
     if analyst is not None and getattr(analyst, "analyst_profile", None) is not None:
@@ -267,6 +348,7 @@ def _follower_layer(session, rec, events):
         "entry": _num(effective_entry(rec)),
         "stop_loss": _num(rec.stop_loss),
         "targets": _targets(rec.targets),
+        "final_target_note_ar": _final_target_note(rec),
         "remaining": _share(rec.open_size_percent),
         "result": result,
         "margin_risk": margin,
@@ -278,7 +360,7 @@ def _follower_layer(session, rec, events):
         "closed_at": _utc(rec.closed_at),
         "exit_price": _num(rec.exit_price),
         "events": [_event_view(event) for event in events],
-        "deleted_channel_notices": _deleted_channel_notices(session, rec.id),
+        "deleted_channel_notices": _deleted_channel_notices(session, rec.id, scope_channels),
         "costs_label_ar": COSTS_LABEL_AR,
     }
 
@@ -367,9 +449,9 @@ def _admin_layer(session, rec, events):
         .order_by(PublicationDelivery.id).limit(200)
     ).scalars().all()
     return {
-        "events": [{"label_ar": arabic_event_label(e.event_type), "at": _utc(e.event_timestamp),
-                    "data": e.event_data if isinstance(e.event_data, dict) else {}}
-                   for e in events],
+        # Same safe event view as every layer: no raw event payload or
+        # internal keys on a user face, admin included.
+        "events": [_event_view(e) for e in events],
         "deliveries": [{
             "operation_label_ar": {"CREATE": "نشر البطاقة", "UPDATE": "تحديث البطاقة",
                                    "REPLY": "إشعار حدث", "CLOSE": "إشعار إغلاق",
@@ -385,14 +467,20 @@ def _admin_layer(session, rec, events):
 
 
 def read_recommendation_record(session, public_ref, *, layer="follower",
-                               actor=None, is_admin=False):
-    """One layered read. ``actor`` is the matched User or None (link holder).
+                               actor=None, is_admin=False,
+                               authorized_channels=frozenset()):
+    """One layered read for a matched active ``actor``.
 
-    Returns None for an unknown reference (neutral: existence of other
-    records is never revealed). Raises RecordLayerRefused for a layer
-    the caller does not own — with no data from any layer attached.
+    ``authorized_channels`` are publication channels whose membership was
+    freshly verified for this actor (see ``record_access_plan``); they are
+    intersected with the actual publication channels here, so a stale or
+    foreign channel grant opens nothing. Returns None for unknown,
+    shadow, unpublished-to-this-caller and unauthorized references alike
+    (neutral: existence is never distinguished), and raises
+    RecordLayerRefused with the same neutral message for a layer the
+    caller does not own — with no data from any layer attached.
     """
-    if layer not in LAYERS:
+    if layer not in LAYERS or actor is None:
         raise RecordLayerRefused(str(layer))
     if not isinstance(public_ref, str) or not (0 < len(public_ref) <= 40):
         return None
@@ -401,25 +489,32 @@ def read_recommendation_record(session, public_ref, *, layer="follower",
     ).scalars().first()
     if rec is None or rec.is_shadow:
         return None
+    published = publication_channels(session, rec.id)
+    member_channels = frozenset(authorized_channels or ()) & published
+    is_owner = actor.id == rec.analyst_id
+    # Owner/admin scope is every actual publication channel; a member's
+    # scope is only the channel(s) they were verified in.
+    scope_channels = published if (is_owner or is_admin) else member_channels
+    own_trade = _own_trade(session, actor.id, rec.id)
+    available = []
+    if is_owner or is_admin or member_channels:
+        available.append("follower")
+    if own_trade is not None:
+        available.append("trader")
+    if is_owner:
+        available.append("analyst")
+    if is_admin:
+        available.append("admin")
+    if layer not in available:
+        raise RecordLayerRefused(layer)
     events = session.execute(
         select(RecommendationEvent)
         .where(RecommendationEvent.recommendation_id == rec.id)
         .order_by(RecommendationEvent.event_timestamp, RecommendationEvent.id)
     ).scalars().all()
 
-    own_trade = _own_trade(session, actor.id if actor else None, rec.id)
-    available = ["follower"]
-    if own_trade is not None:
-        available.append("trader")
-    if actor is not None and actor.id == rec.analyst_id:
-        available.append("analyst")
-    if is_admin:
-        available.append("admin")
-    if layer not in available:
-        raise RecordLayerRefused(layer)
-
     body = {
-        "follower": lambda: _follower_layer(session, rec, events),
+        "follower": lambda: _follower_layer(session, rec, events, scope_channels),
         "trader": lambda: _trader_layer(own_trade),
         "analyst": lambda: _analyst_layer(session, rec, actor),
         "admin": lambda: _admin_layer(session, rec, events),

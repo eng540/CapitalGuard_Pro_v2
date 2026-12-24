@@ -16,7 +16,7 @@ import { TRPCError } from "@trpc/server";
 import { webResourceLimits, withRpcPermit } from "./_core/resource-limits";
 import { randomUUID } from "node:crypto";
 import { getWebUserCount } from "./db";
-import { adminProcedure, analystProcedure, ownUserTradeProcedure, protectedProcedure, publicProcedure, router, traderProcedure } from "./_core/trpc";
+import { adminProcedure, analystProcedure, ownUserTradeProcedure, protectedProcedure, router, traderProcedure } from "./_core/trpc";
 import {   coreCancelPendingUserTrade, coreCloseUserTrade, coreConfirmAnalystRecommendation, coreCreateHistoricalIntake, coreReadHistoricalIntakeOutcome, coreReadUserTradeCommandOutcome, coreCorrectHistoricalItem, coreGetAnalystAssets, coreGetAnalystDashboard, coreGetApprovedSignalDiscovery, coreGetSignalDiscovery, coreListHistoricalIntake, coreGetHistoricalIntakeReport, coreGetAnalystPublicationChannels, coreGetAnalystRecommendationPublication, coreGetAnalysts, coreGetHistoricalIntake, coreGetHistoricalTrustQuality, coreGetHistoricalTrustReadiness, coreGetOperationsFeed, coreGetPrice, coreGetR5Readiness, coreGetSignal, coreGetTraderHistorical, coreGetTraderReadModel, coreGetTraderRecommendationDetail, coreGetTraderRecommendationPaperProof, coreGetTraderRecommendations, coreIngestHistoricalEvidence, coreListOwnerReviewBatches, coreMoveUserTradeStopToBreakeven, corePartialCloseUserTrade, corePreviewAnalystRecommendation, corePreviewHistoricalBatchReview, coreReplayHistoricalSignalFromBinance, coreReplayReviewedBatchFromBinance, coreRetryHistoricalReplay, coreReviewHistoricalBatch, coreUpdatePendingUserTradeEntry, probeCoreHealth } from "./core-adapter";
 import { coreReadPrivateLedgerSummary, coreReadChannelFollowing, coreSetChannelFollowing, coreAssignAnalyst, coreReadRecommendationAttempt, coreReadWorkspaceRole, HISTORICAL_INTAKE_KEY_REQUIRED } from "./core-adapter";
 import { coreGetAnalystDossier, coreCompareAnalysts, coreGetAnalystProof, comparisonExplanation } from "./core-adapter";
@@ -179,32 +179,28 @@ export const capitalguardRouter = router({
       throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "تعذر تحميل تنبيهاتك الآن. أعد المحاولة." });
     }
   }),
-  // Outputs E: layered record. Follower layer opens for the link holder;
-  // trader/analyst/admin layers need the matched Telegram identity, and
-  // Core refuses a layer the caller does not own with an Arabic reason.
-  recommendationRecord: publicProcedure
+  // Outputs E layered record, authorized like the working bot
+  // destination: matched Telegram identity for every layer, and Core
+  // additionally verifies membership of an actual publication channel
+  // for the follower layer. Unknown, unpublished and unauthorized share
+  // one neutral NOT_FOUND — existence is never distinguished.
+  recommendationRecord: protectedProcedure
     .input(z.strictObject({ ref: z.string().trim().min(1).max(40),
       layer: z.enum(recordLayers).default("follower") }))
     .query(async ({ ctx, input }) => {
       ctx.res.setHeader("Cache-Control", "private, no-store");
-      let actor: number | null = null;
-      if (ctx.user) {
-        try { actor = telegramIdFromWebSession(ctx.user.openId); } catch { actor = null; }
-      }
-      if (input.layer !== "follower" && actor === null)
-        throw new TRPCError({ code: "FORBIDDEN",
-          message: "هذه الطبقة من السجل لصاحبها فقط. افتح السجل من حسابك الموثق في تيليجرام لترى طبقتك، أو افتح طبقة سجل التوصية العامة لحامل الرابط." });
+      const neutral = new TRPCError({ code: "NOT_FOUND",
+        message: "هذا السجل غير متاح لهذا الحساب أو رابطه غير صحيح. افتحه من حسابك الموثق في تيليجرام، أو من زر «سجل التوصية» في قناته إن كنت عضواً فيها." });
+      let actor: number;
+      try { actor = telegramIdFromWebSession(ctx.user.openId); }
+      catch { throw neutral; }
       try {
         return await coreGetRecommendationRecord(input.ref, input.layer, actor);
       } catch (error) {
         const restricted = ownerRestrictionMessage(error);
         if (restricted) throw new TRPCError({ code: "FORBIDDEN", message: restricted });
         const refusal = error as CoreCommandError;
-        if (refusal.code === "RECORD_LAYER_REFUSED" || refusal.code === "RECORD_IDENTITY_REQUIRED")
-          throw new TRPCError({ code: "FORBIDDEN",
-            message: refusal.detailMessage || "هذه الطبقة من السجل ليست لحسابك." });
-        if (refusal.status === 404)
-          throw new TRPCError({ code: "NOT_FOUND", message: "هذا السجل غير موجود أو رابطه غير صحيح." });
+        if (refusal.status === 403 || refusal.status === 404) throw neutral;
         throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "تعذرت قراءة سجل التوصية الآن. أعد المحاولة بعد قليل." });
       }
     }),

@@ -60,7 +60,7 @@ export default function MyAlerts() {
   return <section id="my-alerts" aria-labelledby="my-alerts-heading" tabIndex={-1}
     className="mb-3 min-w-0 scroll-mt-6 rounded-2xl border border-white/10 bg-card/75 p-3 outline-none focus-visible:outline-2 focus-visible:outline-cyan-300 sm:p-4">
     <h2 id="my-alerts-heading" className="flex items-center gap-2 font-semibold text-cyan-100"><Bell className="size-4" aria-hidden="true"/>تنبيهاتي</h2>
-    <p className={`mt-1 ${muted}`}>كل الأوقات في تنبيهاتي بتوقيت عدن{read ? <> · آخر تحديث: <Time value={read.as_of} /></> : null}</p>
+    <p className={`mt-1 ${muted}`}>{read ? <>آخر تحديث: <Time value={read.as_of} /></> : null}</p>
     {paused ? <p role="status" className={`mt-2 ${muted}`}>أنت غير متصل الآن؛ تنبيهاتك محفوظة وتظهر عند عودة الاتصال.</p>
     : query.isError ? <div className="mt-2 flex flex-wrap items-center gap-2">
         <p role="status" className={muted}>{refusal ? "تعذر التحقق من هوية حساب التنبيهات. أعد فتح التطبيق من حسابك الموثق." : "تعذر تحميل تنبيهاتك الآن."}</p>

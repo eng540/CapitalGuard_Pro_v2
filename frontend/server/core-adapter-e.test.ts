@@ -19,9 +19,15 @@ const recordBody = (layer: string, available: string[]) => ({
 
 describe("Outputs E adapter", () => {
   it("record: returned layer must match the request and be listed available", async () => {
-    const ok = await coreGetRecommendationRecord("REC-1", "follower", null,
-      reply(recordBody("follower", ["follower"])) as typeof fetch, env);
+    const fetchOk = reply(recordBody("follower", ["follower"]));
+    const ok = await coreGetRecommendationRecord("REC-1", "follower", 71,
+      fetchOk as typeof fetch, env);
     expect(ok.layer).toBe("follower");
+    // The matched identity always travels; there is no anonymous record read.
+    expect(new URL(fetchOk.mock.calls[0][0]).searchParams.get("actor_telegram_id")).toBe("71");
+    await expect(coreGetRecommendationRecord("REC-1", "follower", 0,
+      reply(recordBody("follower", ["follower"])) as typeof fetch, env))
+      .rejects.toThrow("CAPITALGUARD_TMA_SESSION_REQUIRED");
     await expect(coreGetRecommendationRecord("REC-1", "trader", 71,
       reply(recordBody("admin", ["admin"])) as typeof fetch, env))
       .rejects.toThrow("CAPITALGUARD_CORE_RECORD_LAYER_MISMATCH");

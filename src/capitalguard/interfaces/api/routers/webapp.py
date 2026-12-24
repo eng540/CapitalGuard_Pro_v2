@@ -35,7 +35,10 @@ from capitalguard.interfaces.telegram.parsers import parse_targets_list
 from capitalguard.application.services.audit_service import AuditService
 from capitalguard.application.services.channel_post_edit_audit import ALERT as POST_EDIT_ALERT
 from capitalguard.application.services.personal_alert_receipts import mark_personal_alert_read, read_personal_alert_receipts
-from capitalguard.application.services.recommendation_record import RecordLayerRefused, read_recommendation_record
+from capitalguard.application.services.recommendation_record import (
+    REFUSAL_AR as RECORD_REFUSAL_AR, RecordLayerRefused, read_recommendation_record,
+    record_access_plan,
+)
 from capitalguard.application.services.analyst_workspace_read import read_analyst_workspace
 from capitalguard.application.services.closed_results_archive import (ArchiveUnavailable, read_closed_results_archive,
     read_closed_result_evidence)
@@ -1223,37 +1226,61 @@ def get_trader_alert_receipts(telegram_id: str, request: Request):
 
 
 @router.get("/record/{public_ref}")
-@workspace_db_read
-def get_recommendation_record(public_ref: str, request: Request, layer: str = "follower",
-                              actor_telegram_id: int = 0):
-    """Outputs E layered record: follower layer for the link holder;
-    trader/analyst/admin layers only for the matched identity, checked
-    in this read response (and again in the Web UI)."""
+async def get_recommendation_record(public_ref: str, request: Request, layer: str = "follower",
+                                    actor_telegram_id: int = 0):
+    """Outputs E layered record, authorized like the working bot
+    destination: matched active identity for every layer, plus fresh
+    verified membership of an actual publication channel for the
+    follower layer (owner/admin excepted). Unknown, shadow, unpublished
+    and unauthorized references share one neutral 404 — existence is
+    never distinguished by status, code or message."""
+    from capitalguard.application.services.authorized_analyst_dossier import (
+        DossierUnavailable, verified_memberships,
+    )
     require_core_service_key(request.headers.get("authorization"))
     private = {"Cache-Control": "private, no-store"}
-    with independent_read_session() as session:
-        actor = None
-        is_admin = False
-        if actor_telegram_id:
-            # A claimed identity must be a real active account; a mismatch
-            # never silently falls back to another person's layer.
+    neutral = HTTPException(status_code=404, headers=private, detail={
+        "code": "RECORD_NOT_AVAILABLE", "message": RECORD_REFUSAL_AR})
+    if type(actor_telegram_id) is not int or actor_telegram_id <= 0:
+        raise neutral
+    is_admin = str(actor_telegram_id) == str(settings.TELEGRAM_ADMIN_CHAT_ID or "")
+
+    def planning():
+        with independent_read_session() as session:
+            require_web_personal_reads(session, actor_telegram_id)
             actor = UserRepository(session).find_by_telegram_id(actor_telegram_id)
             if actor is None or not actor.is_active:
-                raise HTTPException(status_code=403, headers=private, detail={
-                    "code": "RECORD_IDENTITY_REQUIRED",
-                    "message": "تعذر التحقق من هويتك لهذه الطبقة. أعد فتح السجل من حسابك الموثق في تيليجرام."})
-            is_admin = str(actor_telegram_id) == str(settings.TELEGRAM_ADMIN_CHAT_ID or "")
-            if layer != "follower":
-                require_web_personal_reads(session, actor_telegram_id)
+                return None
+            return record_access_plan(session, public_ref, actor, is_admin=is_admin)
+
+    def materialize(authorized_channels):
+        with independent_read_session() as session:
+            actor = UserRepository(session).find_by_telegram_id(actor_telegram_id)
+            if actor is None or not actor.is_active:
+                return None
+            try:
+                return read_recommendation_record(
+                    session, public_ref, layer=layer, actor=actor,
+                    is_admin=is_admin, authorized_channels=authorized_channels)
+            except RecordLayerRefused:
+                return None
+
+    targets = await run_workspace_db_read(request, planning)
+    if targets is None:
+        raise neutral
+    authorized = frozenset()
+    if targets:
+        bot = getattr(getattr(request.app.state, "ptb_app", None), "bot", None)
         try:
-            record = read_recommendation_record(session, public_ref, layer=layer,
-                                                actor=actor, is_admin=is_admin)
-        except RecordLayerRefused as refusal:
-            raise HTTPException(status_code=403, headers=private, detail={
-                "code": "RECORD_LAYER_REFUSED", "message": refusal.message_ar}) from None
-        if record is None:
-            raise HTTPException(status_code=404, headers=private, detail="NOT_FOUND")
-        return JSONResponse(record, headers=private)
+            authorized = await verified_memberships(bot, actor_telegram_id, targets)
+        except DossierUnavailable:
+            # Membership unprovable (bot down, private channel unreachable):
+            # same neutral answer, never a wider or distinguishing one.
+            raise neutral from None
+    record = await run_workspace_db_read(request, materialize, authorized)
+    if record is None:
+        raise neutral
+    return JSONResponse(record, headers=private)
 
 
 @router.post("/read-models/trader/{telegram_id}/alerts/{alert_id}/read")

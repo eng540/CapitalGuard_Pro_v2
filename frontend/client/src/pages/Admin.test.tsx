@@ -112,7 +112,8 @@ describe("Admin R4.1 Core read model", () => {
       summary:{critical:1,warning:0,total:1}}, refetch};
     rerender(<Admin />);
     expect(feed.getByText("حرج: 1")).toBeTruthy();
-    expect(feed.getByText(/حدث تشغيلي · رمز الإثبات:/)).toBeTruthy();
+    expect(feed.getByText(/حدث تشغيلي/)).toBeTruthy();
+    expect(feed.queryByText(/رمز الإثبات/)).toBeNull();
     expect(feed.getByText("حرج")).toBeTruthy();
     expect(feed.queryByText(/CRITICAL/)).toBeNull();
     expect(noopMutation.mutate).not.toHaveBeenCalled();

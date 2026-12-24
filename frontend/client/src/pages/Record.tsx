@@ -2,7 +2,7 @@ import React, { useState } from "react";
 import { Link, useParams } from "wouter";
 import { trpc } from "@/lib/trpc";
 import { Button } from "@/components/ui/button";
-import { adenTime, facePrice } from "@/lib/face";
+import { adenTime, facePrice, ADEN_TIME_LABEL_AR } from "@/lib/face";
 import type { RecordLayer } from "../../../server/core-adapter";
 
 const card = "min-w-0 rounded-2xl border border-white/10 bg-card/75 p-4";
@@ -24,6 +24,15 @@ function ResultBlock({ result }: { result?: { value_pct: string | null; basis_ar
     <p className={`mt-1 ${muted}`}>{result.basis_ar}</p>
     <p className={`mt-1 ${muted}`}>{result.costs_label_ar}</p>
   </section>;
+}
+
+function formatBeforeAfter(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) return value.map(target => {
+    const row = target as { label?: string; price?: string | null; share?: string | null };
+    return `${row.label ?? "TP"} ${row.price ?? ""}${row.share ? ` · Close ${row.share}` : ""}`.trim();
+  }).join("، ") || "—";
+  return "—";
 }
 
 function Targets({ targets }: { targets?: Array<{ n: number; label: string; price: string | null; share: string | null }> }) {
@@ -54,11 +63,11 @@ export default function Record() {
   return <main dir="rtl" className="mx-auto min-h-screen w-full max-w-3xl px-4 py-6">
     <p className={muted}><Link href="/portfolio" className="text-cyan-200 underline underline-offset-2">مراكزي</Link></p>
     <h1 className="mt-2 text-2xl font-semibold">سجل التوصية</h1>
-    <p className={`mt-1 ${muted}`}>كل الأوقات في هذا السجل بتوقيت عدن</p>
+    <p className={`mt-1 ${muted}`}>{ADEN_TIME_LABEL_AR}</p>
 
     {query.isLoading ? <p role="status" className={`mt-4 ${muted}`}>جارٍ قراءة سجل التوصية…</p>
     : query.isError ? <section className={`${card} mt-4`} role="alert">
-        <p className="text-sm">{query.error.message}</p>
+        <p className="text-sm">{query.error.data?.code === "SERVICE_UNAVAILABLE" ? "تعذرت قراءة سجل التوصية الآن. أعد المحاولة بعد قليل." : "هذا السجل غير متاح لهذا الحساب أو رابطه غير صحيح. افتحه من حسابك الموثق في تيليجرام، أو من زر «سجل التوصية» في قناته إن كنت عضواً فيها."}</p>
         <div className="mt-3 flex flex-wrap gap-2">
           {layer !== "follower" ? <Button type="button" onClick={() => setLayer("follower")}>افتح سجل التوصية</Button> : null}
           <Button type="button" variant="outline" onClick={() => { void query.refetch(); }}>أعد القراءة</Button>
@@ -88,6 +97,7 @@ export default function Record() {
             {record.exit_price ? <div><dt className={muted}>Exit</dt><dd><bdi dir="ltr" className={num}>{facePrice(record.exit_price) ?? record.exit_price}</bdi></dd></div> : null}
           </dl>
           <Targets targets={record.targets} />
+          {record.final_target_note_ar ? <p className={`mt-2 ${muted}`}>{record.final_target_note_ar}</p> : null}
           {record.margin_risk ? <p className={`mt-2 ${muted}`}>{record.margin_risk.label}: <bdi dir="ltr" className="tabular-nums">{record.margin_risk.value_pct}</bdi></p> : null}
           <ResultBlock result={record.result} />
           <dl className={`mt-3 space-y-1 ${muted}`}>
@@ -114,8 +124,8 @@ export default function Record() {
               </p>
               {event.before_after?.length ? <ul className={`mt-1 space-y-0.5 ${muted}`}>
                 {event.before_after.map((pair, pairIndex) => <li key={pairIndex}>
-                  {pair.field_ar}: قبل <bdi dir="ltr" className="tabular-nums">{typeof pair.before === "string" ? pair.before : JSON.stringify(pair.before)}</bdi>
-                  {" "}· بعد <bdi dir="ltr" className="tabular-nums">{typeof pair.after === "string" ? pair.after : JSON.stringify(pair.after)}</bdi>
+                  {pair.field_ar}: قبل <bdi dir="ltr" className="tabular-nums">{formatBeforeAfter(pair.before)}</bdi>
+                  {" "}· بعد <bdi dir="ltr" className="tabular-nums">{formatBeforeAfter(pair.after)}</bdi>
                 </li>)}
               </ul> : null}
             </li>)}

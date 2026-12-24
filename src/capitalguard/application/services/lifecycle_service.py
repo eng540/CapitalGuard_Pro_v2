@@ -38,7 +38,9 @@ from capitalguard.infrastructure.db.models import (
 )
 from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository, user_trade_market
 from capitalguard.infrastructure.market.market_venue import index_market
-from capitalguard.domain.value_objects import close_percent_total_is_valid
+from capitalguard.domain.value_objects import (
+    close_percent_total_is_valid, declared_remainder_percent,
+)
 from capitalguard.domain.scalar_crossing import ScalarCrossing, scalar_crossing_fields
 from capitalguard.domain.entities import (
     Recommendation as RecommendationEntity,
@@ -1978,6 +1980,13 @@ class LifecycleService:
             {'price': str(t['price']), 'close_percent': t['close_percent']}
             for t in targets_validated
         ]
+        # The stored exit contract follows the written shares: a declared
+        # remainder (written total below 100) stays open after the final
+        # target; an unstated share keeps the D close-at-final rule.
+        _remainder = declared_remainder_percent(rec.targets)
+        rec.exit_strategy = (ExitStrategyEnum.MANUAL_CLOSE_ONLY
+                             if _remainder and _remainder > 0
+                             else ExitStrategyEnum.CLOSE_AT_FINAL_TP)
         stage_terms_amendment(db_session, rec, before, "TP_UPDATED")
         db_session.add(RecommendationEvent(
             recommendation_id=rec.id,
@@ -2310,6 +2319,12 @@ class LifecycleService:
                 'scalar_target_commit': {'price': str(price), 'declared_close_percent': declared,
                                          'partial_close_percent': str(actual)},
             })
+            # Declared remainder contract: written shares totalling below
+            # 100 leave the declared remainder open after the final target
+            # (the creation promise). An unstated share is a different
+            # contract (D): its remainder closes at the final target.
+            remainder = declared_remainder_percent(rec_orm.targets)
+            declared_remainder = remainder if remainder and remainder > 0 else None
             await self.notify_reply(
                 rec_orm.id,
                 event_line('✅', rec_orm.asset, rec_orm.side,
@@ -2318,6 +2333,8 @@ class LifecycleService:
                               if _raw_share is None and current.final
                               and rec_orm.exit_strategy == ExitStrategyEnum.CLOSE_AT_FINAL_TP
                               else ' · الحصة غير مذكورة، لا إغلاق جزئي' if _raw_share is None
+                              else f' · البقية المعلنة {face_share(declared_remainder)} تبقى مفتوحة بعد الأهداف'
+                              if current.final and declared_remainder is not None
                               else ' · لا إغلاق' if close_percent <= 0 else '')
                            + (' · سُجّل بمراجعة تاريخية'
                               if getattr(venue_crossing, 'source', None) == 'ORDERED_REPLAY_AGGTRADE' else '')),
@@ -2334,7 +2351,8 @@ class LifecycleService:
                     **({"venue_crossing": venue_crossing} if venue_crossing is not None else {}),
                 )
 
-            should_close = rec_orm.exit_strategy == ExitStrategyEnum.CLOSE_AT_FINAL_TP and current.final
+            should_close = (rec_orm.exit_strategy == ExitStrategyEnum.CLOSE_AT_FINAL_TP
+                            and current.final and declared_remainder is None)
             if (should_close or rec_orm.open_size_percent < Decimal('0.1')) and rec_orm.status == RecommendationStatusEnum.ACTIVE:
                 await self.close_recommendation_async(
                     rec_orm.id, analyst_uid, price, s, "AUTO_FINAL", rebuild_alerts=False, _pending_removals=removals,
@@ -3032,8 +3050,13 @@ class LifecycleService:
         remaining = prior['open_pct'] if exits else rec.open_size_percent
         staged = []
         for item in plan:
+            # Declared remainder (written shares below 100) stays open after
+            # the final target here too; only a stop or a fully allocated
+            # position is terminal.
+            _remainder = declared_remainder_percent(rec.targets)
             terminal = item.kind == 'STOP' or (remaining - shares[item.target_index] < Decimal('0.1') or (
                 rec.exit_strategy == ExitStrategyEnum.CLOSE_AT_FINAL_TP and item.target_index == len(levels)
+                and not (_remainder and _remainder > 0)
             ))
             allocated = remaining if terminal else shares[item.target_index]
             exits.append({'price': item.written_price, 'pct': allocated})

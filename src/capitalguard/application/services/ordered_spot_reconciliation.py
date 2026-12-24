@@ -17,6 +17,8 @@ from decimal import Decimal
 
 import requests
 
+from capitalguard.domain.value_objects import declared_remainder_percent
+
 ARCHIVE_ROOT = 'https://data.binance.vision/data/spot/daily/aggTrades'
 MAX_ARCHIVE_BYTES = 55 * 1024 * 1024
 MAX_CSV_BYTES = 550 * 1024 * 1024
@@ -160,7 +162,8 @@ def plan_ordered_spot(alert, trigger, terms, remaining, *, start, end, provider)
                     amount = Decimal(terms['targets'][index - 1]['close_percent'])
                     remaining -= min(amount, remaining)
                     if remaining < Decimal('0.1') or (index == len(terms['targets'])
-                            and terms['exit_strategy'] == 'CLOSE_AT_FINAL_TP'):
+                            and terms['exit_strategy'] == 'CLOSE_AT_FINAL_TP'
+                            and not (declared_remainder_percent(terms['targets']) or 0) > 0):
                         effects.append(SpotEffect('FINAL_TARGET', price, index, trade))
                         terminal = True
                 if terminal:

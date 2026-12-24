@@ -41,7 +41,7 @@ export function ClosedResultFacts({ row }: {row: ClosedRow}) {
     <p className={muted}>الأساس: {label(row.basis,bases)} · {coverage[row.coverage]}</p>
     {row.coverage === "EXITS_INCOMPLETE" ? <p className={muted}>هذه قيمة مخزّنة؛ لا يثبت العقد أنها عائد جزئي محقّق أو عائد كامل.</p> : null}
     {row.value === null && row.reason ? <p className={muted}>سبب الغياب: {label(row.reason,why)}</p> : null}
-    {closedAt ? <p className={muted}>أُغلقت (بتوقيت عدن): <time dateTime={row.closed_at ?? undefined}><bdi dir="ltr" className="tabular-nums">{closedAt}</bdi></time></p> : null}
+    {closedAt ? <p className={muted}>أُغلقت: <time dateTime={row.closed_at ?? undefined}><bdi dir="ltr" className="tabular-nums">{closedAt}</bdi></time></p> : null}
     {row.value !== null ? <p className={muted}>{COSTS_LABEL_AR}</p> : null}
   </>;
 }

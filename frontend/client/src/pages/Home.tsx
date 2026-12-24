@@ -4,12 +4,7 @@ import { Button } from "@/components/ui/button";
 import { ArrowLeft, BarChart3, Bell, ShieldCheck } from "lucide-react";
 import { Link } from "wouter";
 import { workspacePaths } from "@shared/workspace-access";
-
-// The working bot is the entry and the support channel. An operator can
-// point the face at another bot without a code change.
-const botUsername = (import.meta.env.VITE_TELEGRAM_BOT_USERNAME as string | undefined)
-  ?.replace(/^@/, "") || "cg_test_lab_540_bot";
-export const telegramBotUrl = `https://t.me/${botUsername}`;
+import { telegramBotUrl } from "@/lib/face";
 
 export default function Home() {
   const insideWorkspace = useTelegramLaunchGate().state === "verified";
@@ -52,7 +47,7 @@ export default function Home() {
       </section>
       <section className="mt-16 grid gap-4 md:grid-cols-3" aria-label="ما يقدمه CapitalGuard">
         <Feature icon={<BarChart3 aria-hidden="true" />} title="سجل توصية واحد"
-          copy="بطاقة القناة وسجل التوصية والتنبيهات من مصدر واحد: أهداف بحصصها، نتيجة بأساسها، ومتبقٍّ معلن دائماً." />
+          copy="بطاقة القناة وسجل التوصية والتنبيهات من مصدر واحد: أهداف بحصصها وباقيها المعلن يبقى مفتوحاً، نتيجة بأساسها ومتبقٍّ معلن دائماً." />
         <Feature icon={<Bell aria-hidden="true" />} title="حدث واحد لا إغراق"
           copy="إشعار واحد لكل حدث جديد يستبدل سابقه في القناة، وتنبيهاتك الخاصة محفوظة في مركز تنبيهاتك." />
         <Feature icon={<ShieldCheck aria-hidden="true" />} title="نتيجة بلا اختراع"
