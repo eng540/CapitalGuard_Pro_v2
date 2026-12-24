@@ -189,7 +189,7 @@ async def test_dispatcher_callback_single_answer_matrix(monkeypatch, db_session,
 # Deposited dispatcher behaviour: register_all_handlers + process_update.
 # ---------------------------------------------------------------------------
 
-EXPIRED_TEXT = "انتهت جلسة المراجعة القديمة"
+EXPIRED_TEXT = "انتهت جلسة المراجعة القديمة. أعد توجيه الرسالة الأصلية للبدء من جديد."
 SESSION_KEYS = (
     fh.PARSING_ATTEMPT_ID_KEY, fh.ORIGINAL_PARSED_DATA_KEY, fh.CURRENT_EDIT_DATA_KEY,
     fh.EDITING_FIELD_KEY, fh.RAW_FORWARDED_TEXT_KEY, fh.ORIGINAL_MESSAGE_ID_KEY,
@@ -243,6 +243,20 @@ def _user_data(tg):
 def _assert_session_cleaned(tg):
     data = _user_data(tg)
     assert [k for k in SESSION_KEYS if k in data] == []
+
+
+def _db_writes(db_session):
+    """Count INSERT/UPDATE/DELETE statements executed from now on."""
+    from sqlalchemy import event
+    writes = []
+    connection = db_session.connection()
+    def record(conn, cursor, statement, parameters, context, executemany):
+        verb = statement.lstrip().split(None, 1)[0].upper() if statement.strip() else ""
+        # Identity sync (users.first_name) is not a product write of the press.
+        if verb in {"INSERT", "UPDATE", "DELETE"} and "UPDATE users SET first_name" not in statement:
+            writes.append(statement)
+    event.listen(connection, "before_cursor_execute", record)
+    return writes, lambda: event.remove(connection, "before_cursor_execute", record)
 
 
 def _seed_attempt(db_session, actor, *, result_data=STORED_RESULT, raw_content="BTCUSDT LONG ...",
@@ -310,14 +324,18 @@ async def test_dispatcher_expired_without_attempt_single_alert_no_action(
     and a repeat press is answered the same way (conversation has ended)."""
     tg, _actor = _harness(monkeypatch, db_session)
     fake = _fake_trade(monkeypatch)
+    writes, stop = _db_writes(db_session)
     async with tg.app:
-        for _ in range(2):
+        for _ in range(2):  # repeat press: conversation already ENDed
             sent = await _press(tg, data)
-            _one_answer(sent, alert=True, contains=EXPIRED_TEXT)
+            answer = _one_answer(sent, alert=True)
+            assert answer.get("text") == EXPIRED_TEXT
             assert not _payloads(sent, "editMessageText")
             assert not _payloads(sent, "sendMessage")
     fake.create_trade_from_forwarding_async.assert_not_awaited()
     fake.create_watch_from_review_async.assert_not_awaited()
+    stop()
+    assert writes == [], writes
     _assert_session_cleaned(tg)
     assert not tg.errors
 
@@ -336,9 +354,17 @@ async def test_dispatcher_attempt_without_usable_row_expires(
         attempt_id = _seed_attempt(
             db_session, actor, result_data={} if case == "empty-result" else None).id
     _user_data(tg)[fh.PARSING_ATTEMPT_ID_KEY] = attempt_id
+    writes, stop = _db_writes(db_session)
     async with tg.app:
         sent = await _press(tg, "fwd_parse:cf:activate")
-    _one_answer(sent, alert=True, contains=EXPIRED_TEXT)
+        sent_repeat = await _press(tg, "fwd_parse:cf:activate")
+    stop()
+    assert writes == [], writes
+    for press_sent in (sent, sent_repeat):
+        answer = _one_answer(press_sent, alert=True)
+        assert answer.get("text") == EXPIRED_TEXT
+        assert not _payloads(press_sent, "editMessageText")
+        assert not _payloads(press_sent, "sendMessage")
     assert not _payloads(sent, "editMessageText")
     assert not _payloads(sent, "sendMessage")
     fake.create_trade_from_forwarding_async.assert_not_awaited()
@@ -356,10 +382,13 @@ async def test_dispatcher_bare_edit_field_on_live_session_then_correction_retry(
     tg, _actor = _harness(monkeypatch, db_session)
     _fake_trade(monkeypatch)
     data = _stage_active(tg)
+    writes, stop = _db_writes(db_session)
     async with tg.app:
         sent = await _press(tg, "fwd_parse:edit_field")
-        _one_answer(sent, alert=True, contains="زر تحرير غير صالح")
-        assert EXPIRED_TEXT not in _payloads(sent, "answerCallbackQuery")[0].get("text", "")
+        answer = _one_answer(sent, alert=True)
+        assert answer.get("text") == "زر تحرير غير صالح؛ افتح البطاقة من جديد."
+        stop()
+        assert writes == [], writes
         assert not _payloads(sent, "editMessageText")
         assert fh.EDITING_FIELD_KEY not in _user_data(tg)
         assert _user_data(tg)[fh.CURRENT_EDIT_DATA_KEY] is data
@@ -413,6 +442,7 @@ async def test_dispatcher_template_save_discard_and_rejected_replies(
     async with tg.app:
         sent = await _press(tg, f"save_template:cf:{corrected.id}", text="Save this format?")
         _one_answer(sent, alert=False)
+        assert [ep for ep, _ in sent] == ["answerCallbackQuery", "editMessageText", "sendMessage"]
         edit = _payloads(sent, "editMessageText")[0]
         assert edit["text"] == "Save this format?" and edit.get("reply_markup") is None
         reply = _payloads(sent, "sendMessage")[0]["text"]
@@ -425,6 +455,7 @@ async def test_dispatcher_template_save_discard_and_rejected_replies(
 
         sent = await _press(tg, f"save_template:cn:{corrected.id}", text="Save this format?")
         _one_answer(sent, alert=False)
+        assert [ep for ep, _ in sent] == ["answerCallbackQuery", "editMessageText", "sendMessage"]
         assert _payloads(sent, "editMessageText")[0].get("reply_markup") is None
         assert "Template suggestion discarded" in _payloads(sent, "sendMessage")[0]["text"]
         assert len(templates()) == 1
@@ -434,20 +465,23 @@ async def test_dispatcher_template_save_discard_and_rejected_replies(
                          "save_template:cf:999999"):
             sent = await _press(tg, rejected, text="Save this format?")
             _one_answer(sent, alert=False)
+            assert [ep for ep, _ in sent] == ["answerCallbackQuery", "editMessageText", "sendMessage"]
             assert "Error submitting template suggestion" in \
                 _payloads(sent, "sendMessage")[0]["text"]
             assert len(templates()) == 1
 
         sent = await _press(tg, "save_template:cf:not-a-number", text="Save this format?")
         _one_answer(sent, alert=False)
+        assert [ep for ep, _ in sent] == ["answerCallbackQuery", "editMessageText", "sendMessage"]
         assert "Template suggestion discarded" in _payloads(sent, "sendMessage")[0]["text"]
         assert len(templates()) == 1
     assert not tg.errors
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["cf", "cn"])
 async def test_dispatcher_template_reply_failure_still_answered_once_then_retry(
-        monkeypatch, db_session):
+        monkeypatch, db_session, action):
     """The template callback is answered before the reply is sent, so a
     rejected reply never leaves the press unanswered or double-answered;
     pressing again after the failure completes normally."""
@@ -466,16 +500,19 @@ async def test_dispatcher_template_reply_failure_still_answered_once_then_retry(
     # only this press, as it would against long-committed production rows.
     db_session.commit()
     async with tg.app:
-        sent = await _press(tg, f"save_template:cn:{attempt.id}", text="Save this format?")
+        sent = await _press(tg, f"save_template:{action}:{attempt.id}", text="Save this format?")
         _one_answer(sent, alert=False)
+        assert [ep for ep, _ in sent] == ["answerCallbackQuery", "editMessageText"]
         assert _payloads(sent, "editMessageText")[0].get("reply_markup") is None
         assert len(tg.errors) == 1  # the rejected reply, nothing else
 
         fail["send"] = False
         tg.errors.clear()
-        sent = await _press(tg, f"save_template:cn:{attempt.id}", text="Save this format?")
+        sent = await _press(tg, f"save_template:{action}:{attempt.id}", text="Save this format?")
         _one_answer(sent, alert=False)
-        assert "Template suggestion discarded" in _payloads(sent, "sendMessage")[0]["text"]
+        assert [ep for ep, _ in sent] == ["answerCallbackQuery", "editMessageText", "sendMessage"]
+        expected = "submitted for review" if action == "cf" else "Template suggestion discarded"
+        assert expected in _payloads(sent, "sendMessage")[0]["text"]
     assert not tg.errors
 
 
@@ -607,8 +644,13 @@ async def test_dispatcher_296_targets_output_bounded_card_complete_list(
         _one_answer(sent, alert=False)
         chunks = [p["text"] for p in _payloads(sent, "sendMessage")]
         assert chunks and all(len(c) <= 3500 for c in chunks)
+        assert [len(c) for c in chunks] == ([3498, 3487, 2399] if wide else [3177])
+        assert len(buttons) == 17
         if wide:
-            assert len(chunks) >= 3
+            anchors = [("TP1:", "TP112:"), ("TP113:", "TP221:"), ("TP222:", "TP296:")]
+            for chunk, (first, last) in zip(chunks, anchors):
+                lines = [ln for ln in chunk.splitlines() if ln.startswith("TP")]
+                assert lines[0].startswith(first) and lines[-1].startswith(last)
         listed = [ln for c in chunks for ln in c.splitlines() if ln.startswith("TP")]
         assert listed == [line(i) for i in range(1, 297)]
         assert "..." not in "\n".join(chunks)
@@ -766,4 +808,214 @@ async def test_dispatcher_confirm_creation_failure_cleans_then_expired(
         sent = await _press(tg, "fwd_parse:cf:activate")
         _one_answer(sent, alert=True, contains=EXPIRED_TEXT)
         assert fake.create_trade_from_forwarding_async.await_count == 1
+    assert not tg.errors
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_id", [19, None], ids=["stored-19", "fallback-19"])
+@pytest.mark.parametrize("redraw_ok", [True, False], ids=["redraw-ok", "redraw-rejected"])
+async def test_dispatcher_redraw_unpublished_keys_then_explicit_confirm_once(
+        monkeypatch, db_session, stored_id, redraw_ok):
+    """Recovery redraw (stored message id or fallback #19): staged keys are
+    unpublished during the edit and stay unpublished on rejection, publish
+    only after success; the stale press writes/creates nothing and the next
+    explicit Confirm creates exactly once."""
+    tg, actor = _harness(monkeypatch, db_session)
+    fake = _fake_trade(monkeypatch)
+    attempt = _seed_attempt(db_session, actor)
+    _user_data(tg)[fh.PARSING_ATTEMPT_ID_KEY] = attempt.id
+    if stored_id is not None:
+        _user_data(tg)[fh.ORIGINAL_MESSAGE_ID_KEY] = stored_id
+    seen_during_edit = []
+    fail = {"edit": not redraw_ok}
+    original_edit = fh.smart_safe_edit
+
+    async def probing_edit(*args, **kwargs):
+        seen_during_edit.append(set(_user_data(tg)))
+        return False if fail["edit"] else await original_edit(*args, **kwargs)
+
+    monkeypatch.setattr(fh, "smart_safe_edit", probing_edit)
+    writes, stop = _db_writes(db_session)
+    async with tg.app:
+        sent = await _press(tg, "fwd_parse:cf:activate", message_id=19)
+        assert seen_during_edit
+        for keys in seen_during_edit:
+            assert fh.CURRENT_EDIT_DATA_KEY not in keys
+            assert fh.ORIGINAL_PARSED_DATA_KEY not in keys
+            assert fh.FORWARD_AUDIT_DATA_KEY not in keys
+        fake.create_trade_from_forwarding_async.assert_not_awaited()
+        if not redraw_ok:
+            _one_answer(sent, alert=True, contains="تعذّر عرض المراجعة المستعادة")
+            assert fh.CURRENT_EDIT_DATA_KEY not in _user_data(tg)
+            assert fh.ORIGINAL_PARSED_DATA_KEY not in _user_data(tg)
+            assert fh.FORWARD_AUDIT_DATA_KEY not in _user_data(tg)
+            fail["edit"] = False
+            sent = await _press(tg, "fwd_parse:cf:activate", message_id=19)
+        _one_answer(sent, alert=False)
+        assert _user_data(tg)[fh.ORIGINAL_MESSAGE_ID_KEY] == 19
+        assert fh.CURRENT_EDIT_DATA_KEY in _user_data(tg)
+        stop()
+        assert writes == [], writes  # stale press + redraw wrote nothing
+        fake.create_trade_from_forwarding_async.assert_not_awaited()
+
+        sent = await _press_live(tg, "fwd_parse:cf:activate")
+        _one_answer(sent, alert=False)
+        fake.create_trade_from_forwarding_async.assert_awaited_once()
+    assert not tg.errors
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("origin", ["live", "recovered"])
+@pytest.mark.parametrize("button", ["confirm", "watch", "cancel", "targets", "leverage"])
+async def test_dispatcher_five_buttons_live_and_recovered_write_counts(
+        monkeypatch, db_session, origin, button):
+    """The five control buttons, live and after recovery: one answer each,
+    creation/watch writes exactly once where the button means it, edit
+    buttons arm only their field, payloads within Telegram's 1-64 bytes."""
+    tg, actor = _harness(monkeypatch, db_session)
+    fake = _fake_trade(monkeypatch)
+    if origin == "live":
+        _stage_active(tg)
+    else:
+        attempt = _seed_attempt(db_session, actor)
+        _user_data(tg)[fh.PARSING_ATTEMPT_ID_KEY] = attempt.id
+    data = {
+        "confirm": "fwd_parse:cf:activate",
+        "watch": "fwd_parse:watch:watch",
+        "cancel": "fwd_parse:cn:discard",
+        "targets": "fwd_parse:edit_field:targets",
+        "leverage": "fwd_parse:edit_field:leverage",
+    }[button]
+    assert 1 <= len(data.encode()) <= 64
+    async with tg.app:
+        if origin == "recovered":
+            sent = await _press(tg, "fwd_parse:cf:activate")  # stale: redraw
+            _one_answer(sent, alert=False)
+            buttons = _buttons(sent)
+            assert all(1 <= len(b.callback_data.encode()) <= 64 for b in buttons)
+            fake.create_trade_from_forwarding_async.assert_not_awaited()
+            sent = await _press_live(tg, data)
+        else:
+            sent = await _press(tg, data)
+        _one_answer(sent, alert=False)
+        if button == "confirm":
+            fake.create_trade_from_forwarding_async.assert_awaited_once()
+            fake.create_watch_from_review_async.assert_not_awaited()
+            _assert_session_cleaned(tg)
+        elif button == "watch":
+            fake.create_watch_from_review_async.assert_awaited_once()
+            fake.create_trade_from_forwarding_async.assert_not_awaited()
+            _assert_session_cleaned(tg)
+        elif button == "cancel":
+            fake.create_trade_from_forwarding_async.assert_not_awaited()
+            fake.create_watch_from_review_async.assert_not_awaited()
+            _assert_session_cleaned(tg)
+        else:
+            fake.create_trade_from_forwarding_async.assert_not_awaited()
+            fake.create_watch_from_review_async.assert_not_awaited()
+            assert _user_data(tg)[fh.EDITING_FIELD_KEY] == button
+            prompt = _payloads(sent, "editMessageText")[-1]["text"]
+            assert f"Editing Field: {button.title()}" in prompt
+            if button == "leverage":
+                assert "integer 1-125" in prompt
+    assert not tg.errors
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wide", [False, True], ids=["normal-live", "wide-live"])
+async def test_dispatcher_296_targets_live_exact_shape_and_anchors(
+        monkeypatch, db_session, wide):
+    """Live (not recovered) 296 targets: exact chunk shape and anchors."""
+    tg, _actor = _harness(monkeypatch, db_session)
+    _fake_trade(monkeypatch)
+    if wide:
+        targets = [{"price": Decimal(f"{123456789 + i}.12345678"),
+                    "close_percent": 0.05} for i in range(1, 297)]
+        expected_lengths = [3498, 3487, 2399]
+        anchors = [("TP1:", "TP112:"), ("TP113:", "TP221:"), ("TP222:", "TP296:")]
+    else:
+        targets = [{"price": Decimal(100 + i),
+                    "close_percent": 100 if i == 296 else None}
+                   for i in range(1, 297)]
+        expected_lengths = [3175]  # live share is int 100, recovered is 100.0
+        anchors = [("TP1:", "TP296:")]
+    _stage_active(tg, targets=targets)
+    async with tg.app:
+        sent = await _press(tg, "fwd_parse:edit_field:targets")
+        _one_answer(sent, alert=False)
+        chunks = [p["text"] for p in _payloads(sent, "sendMessage")]
+        assert [len(c) for c in chunks] == expected_lengths
+        for chunk, (first, last) in zip(chunks, anchors):
+            lines = [ln for ln in chunk.splitlines() if ln.startswith("TP")]
+            assert lines[0].startswith(first) and lines[-1].startswith(last)
+        listed = [ln for c in chunks for ln in c.splitlines() if ln.startswith("TP")]
+        assert len(listed) == 296
+        assert _user_data(tg)[fh.EDITING_FIELD_KEY] == "targets"
+    assert not tg.errors
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_targets_page_two_send_failure_then_retry(
+        monkeypatch, db_session):
+    """Wide list: page 1 delivered, page 2 rejected -> one retry alert, no
+    field armed; pressing again delivers every page and prompts."""
+    tg, _actor = _harness(monkeypatch, db_session)
+    _fake_trade(monkeypatch)
+    targets = [{"price": Decimal(f"{123456789 + i}.12345678"),
+                "close_percent": 0.05} for i in range(1, 297)]
+    _stage_active(tg, targets=targets)
+    fail = {"page": 2}
+    original_post = tg.post
+    seen = {"send": 0}
+
+    async def flaky_post(endpoint, data=None):
+        if endpoint == "sendMessage":
+            seen["send"] += 1
+            if seen["send"] == fail["page"]:
+                raise RuntimeError("page 2 rejected by fixture")
+        return await original_post(endpoint, data)
+
+    monkeypatch.setattr(tg, "post", flaky_post)
+    async with tg.app:
+        sent = await _press(tg, "fwd_parse:edit_field:targets")
+        _one_answer(sent, alert=True, contains="تعذّر إرسال الأهداف كاملة")
+        assert len(_payloads(sent, "sendMessage")) == 1  # page 1 only
+        assert fh.EDITING_FIELD_KEY not in _user_data(tg)
+
+        fail["page"] = -1
+        sent = await _press(tg, "fwd_parse:edit_field:targets")
+        _one_answer(sent, alert=False)
+        chunks = [p["text"] for p in _payloads(sent, "sendMessage")]
+        assert [len(c) for c in chunks] == [3498, 3487, 2399]
+        assert _user_data(tg)[fh.EDITING_FIELD_KEY] == "targets"
+    assert not tg.errors
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["targets", "leverage"])
+async def test_dispatcher_edit_request_prompt_failure_then_retry(
+        monkeypatch, db_session, field):
+    """Targets/Leverage edit request whose prompt edit is rejected: one
+    retry alert, nothing armed; the same request then prompts and arms."""
+    tg, _actor = _harness(monkeypatch, db_session)
+    _fake_trade(monkeypatch)
+    _stage_active(tg)
+    fail = {"edit": True}
+    original_edit = fh.smart_safe_edit
+
+    async def flaky_edit(*args, **kwargs):
+        return False if fail["edit"] else await original_edit(*args, **kwargs)
+
+    monkeypatch.setattr(fh, "smart_safe_edit", flaky_edit)
+    async with tg.app:
+        sent = await _press(tg, f"fwd_parse:edit_field:{field}")
+        _one_answer(sent, alert=True, contains="تعذّر عرض موجه التحرير")
+        assert fh.EDITING_FIELD_KEY not in _user_data(tg)
+
+        fail["edit"] = False
+        sent = await _press(tg, f"fwd_parse:edit_field:{field}")
+        _one_answer(sent, alert=False)
+        assert _user_data(tg)[fh.EDITING_FIELD_KEY] == field
+        assert any(f"Editing Field: {field.title()}" in p["text"]
+                   for p in _payloads(sent, "editMessageText"))
     assert not tg.errors
