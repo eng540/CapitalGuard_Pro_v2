@@ -1280,7 +1280,7 @@ async def get_recommendation_record(public_ref: str, request: Request, layer: st
             actor = UserRepository(session).find_by_telegram_id(actor_telegram_id)
             if actor is None or not actor.is_active:
                 return None
-            return record_access_plan(session, public_ref, actor, is_admin=is_admin)
+            return record_access_plan(session, public_ref, actor, is_admin=is_admin, layer=layer)
 
     def materialize(authorized_channels):
         with independent_read_session() as session:

@@ -422,3 +422,132 @@ def test_record_endpoint_neutral_for_anonymous_unknown_and_non_member(db_session
     status, body = call("REC-E-FIXTURE", STRANGER_TG)
     assert status == 200 and body["layer"] == "follower"
     assert "القناة الخاصة الأخرى" not in json.dumps(body, ensure_ascii=False)
+
+
+def test_share_precision_canonical_limit_refused_before_promise():
+    """One declared limit: shares are storable exactly in 0.01% units
+    (open_size_percent NUMERIC(5,2) on both tables). 99.999% promising a
+    0.001% remainder and intermediate 50+49.999 are refused explicitly in
+    Arabic before signing; 99.95/0.05, 100 and unstated (D rule) pass.
+    Prices are the fixture's realistic ETHUSDT SHORT levels."""
+    from capitalguard.application.services.creation_service import (
+        CreationService, RecommendationValidationError,
+    )
+    from capitalguard.domain.value_objects import (
+        SHARE_PRECISION_REFUSAL_AR, close_percent_total_is_valid,
+        targets_share_precision_error,
+    )
+    from capitalguard.infrastructure.db.models import Recommendation
+
+    for model in (Recommendation, UserTrade):
+        column = model.__table__.c.open_size_percent
+        assert (column.type.precision, column.type.scale) == (5, 2)
+
+    validate = CreationService.__new__(CreationService).validate_recommendation_data
+    for shares in ([99.999], [50, 49.999], [33.333, 33.333, 33.334]):
+        targets = [{"price": Decimal("1950"), "close_percent": share} for share in shares]
+        assert targets_share_precision_error(targets) == SHARE_PRECISION_REFUSAL_AR
+        assert not close_percent_total_is_valid(targets)
+        with pytest.raises(RecommendationValidationError, match="0.01"):
+            validate("SHORT", Decimal("2000"), Decimal("2050"), targets)
+    for shares in ([99.95], [100], [25, None], [50, 49.99]):
+        targets = [{"price": Decimal("1950"), "close_percent": share} for share in shares]
+        assert targets_share_precision_error(targets) is None
+        assert close_percent_total_is_valid(targets)
+        validate("SHORT", Decimal("2000"), Decimal("2050"), targets)
+
+
+def test_final_target_995_remainder_reloads_open(db_session, people, record, monkeypatch):
+    """99.95% written share: after the final target the declared 0.05%
+    remainder is stored and reloaded open, never rounded to 0.00."""
+    import asyncio
+    from contextlib import contextmanager
+    from unittest.mock import AsyncMock, MagicMock
+
+    from capitalguard.application.services import lifecycle_service as lifecycle_module
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    from capitalguard.infrastructure.db.models import (
+        ExitStrategyEnum, Recommendation, RecommendationStatusEnum,
+    )
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
+
+    record.status = RecommendationStatusEnum.ACTIVE
+    record.exit_strategy = ExitStrategyEnum.CLOSE_AT_FINAL_TP
+    record.targets = [{"price": "1950", "close_percent": 99.95}]
+    record.open_size_percent = Decimal("100")
+    db_session.flush()
+
+    @contextmanager
+    def same_session():
+        yield db_session
+
+    monkeypatch.setattr(lifecycle_module, "session_scope", same_session)
+    service = LifecycleService(RecommendationRepository(), MagicMock())
+    service.notify_reply = AsyncMock()
+    service._commit_and_dispatch = AsyncMock()
+
+    async def partial(rec_id, analyst_uid, percent, price, session, **kwargs):
+        record.open_size_percent = Decimal("100") - percent
+
+    async def close(rec_id, analyst_uid, price, session, reason, **kwargs):
+        raise AssertionError(f"declared 0.05% remainder must not close ({reason})")
+
+    service.partial_close_async = partial
+    service.close_recommendation_async = close
+    asyncio.run(service.process_tp_hit_event(record.id, 1, Decimal("1950")))
+    db_session.flush()
+    db_session.expire_all()
+    reloaded = db_session.get(Recommendation, record.id)
+    assert reloaded.status == RecommendationStatusEnum.ACTIVE
+    assert reloaded.open_size_percent == Decimal("0.05")
+
+
+def test_trader_layer_router_independent_of_telegram_membership(
+        db_session, people, record, monkeypatch):
+    """Direct ?layer=trader through the real router: owning the trade
+    authorizes it even when Telegram membership is unprovable, while the
+    follower layer stays neutral-closed in the same conditions."""
+    import asyncio
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException, Request
+
+    from capitalguard.interfaces.api.routers import webapp
+
+    monkeypatch.setattr(webapp.settings, "API_KEY", "test-service-key")
+    monkeypatch.setattr(webapp, "independent_read_session",
+                        lambda: nullcontext(db_session))
+
+    async def direct(request, fn, *args):
+        return fn(*args)
+
+    monkeypatch.setattr(webapp, "run_workspace_db_read", direct)
+
+    class Bot:
+        async def get_chat_member(self, chat_id, user_id):
+            raise OSError("telegram unreachable")
+
+    def request():
+        req = Request({"type": "http", "headers": [
+            (b"authorization", b"Bearer test-service-key")]})
+        req.scope["app"] = SimpleNamespace(
+            state=SimpleNamespace(ptb_app=SimpleNamespace(bot=Bot())))
+        return req
+
+    def call(layer, actor_tg):
+        try:
+            response = asyncio.run(webapp.get_recommendation_record(
+                "REC-E-FIXTURE", request(), layer=layer,
+                actor_telegram_id=actor_tg))
+        except HTTPException as exc:
+            return exc.status_code, exc.detail
+        return response.status_code, json.loads(response.body)
+
+    status, body = call("trader", TRADER_TG)
+    assert status == 200 and body["layer"] == "trader"
+    assert body["record"]["remaining"] == "75%"
+    status, detail = call("follower", TRADER_TG)
+    assert status == 404 and detail["code"] == "RECORD_NOT_AVAILABLE"
+    status, detail = call("trader", STRANGER_TG)
+    assert status == 404 and detail["code"] == "RECORD_NOT_AVAILABLE"

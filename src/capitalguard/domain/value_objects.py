@@ -213,8 +213,48 @@ class Target:
             raise ValueError("Close percent must be between 0 and 100, or None when unstated.")
 
 
+# Canonical share precision: open_size_percent is NUMERIC(5,2) on both
+# recommendations and user_trades, so a written share (and every remainder
+# derived from written shares) is storable exactly only in whole 0.01%
+# units. Finer shares (99.999% promising a 0.001% remainder) were accepted
+# and promised open, then rounded to ACTIVE 0.00% by the column. The one
+# declared limit is therefore 0.01% — the same stored precision the manual
+# partial-close contract already enforces — refused explicitly before
+# signing/creation/edit, never rounded silently.
+SHARE_PRECISION = Decimal("0.01")
+SHARE_PRECISION_REFUSAL_AR = (
+    "حصص الأهداف تُحفظ بدقة 0.01% (خانتان عشريتان كحد أقصى)، "
+    "مثل 99.95%؛ عدّل الحصة الأدق من ذلك قبل المعاينة، فلن تُقرَّب بصمت."
+)
+
+
+def share_precision_is_storable(value) -> bool:
+    """True when one written share is an exact multiple of 0.01%."""
+    if isinstance(value, bool) or value is None:
+        return False
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return False
+    return number.is_finite() and number == number.quantize(SHARE_PRECISION)
+
+
+def targets_share_precision_error(targets) -> str | None:
+    """The Arabic refusal when a written share exceeds stored precision.
+
+    Unstated (None) shares are not written shares and stay unstated; a
+    missing key is the legacy written-0 shorthand and is storable."""
+    for t in targets or []:
+        if not isinstance(t, dict) or t.get("close_percent") is None:
+            continue
+        if not share_precision_is_storable(t["close_percent"]):
+            return SHARE_PRECISION_REFUSAL_AR
+    return None
+
+
 def close_percent_total_is_valid(targets) -> bool:
-    """True when the targets' close_percent values are finite, each within 0..100, and total at most 100.
+    """True when the targets' close_percent values are finite, each within 0..100, each an exact
+    multiple of the stored 0.01% precision, and total at most 100.
 
     Targets without close_percent, and unstated (None) shares, count as 0 toward the stated
     total only; the unstated value itself is preserved elsewhere. Used at creation/edit validation only, so
@@ -229,6 +269,8 @@ def close_percent_total_is_valid(targets) -> bool:
         except (TypeError, ValueError):
             return False
         if value != value or value in (float("inf"), float("-inf")) or not (0.0 <= value <= 100.0):
+            return False
+        if raw is not None and not share_precision_is_storable(raw):
             return False
         total += value
     return total <= 100.0 + 1e-9

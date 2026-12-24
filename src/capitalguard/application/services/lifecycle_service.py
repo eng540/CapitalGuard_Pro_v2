@@ -40,6 +40,7 @@ from capitalguard.infrastructure.db.repository import RecommendationRepository, 
 from capitalguard.infrastructure.market.market_venue import index_market
 from capitalguard.domain.value_objects import (
     close_percent_total_is_valid, declared_remainder_percent, dust_close_applies,
+    share_precision_is_storable, targets_share_precision_error, SHARE_PRECISION_REFUSAL_AR,
 )
 from capitalguard.domain.scalar_crossing import ScalarCrossing, scalar_crossing_fields
 from capitalguard.domain.entities import (
@@ -1544,6 +1545,8 @@ class LifecycleService:
         # Same guard as close_recommendation_async: an unusable price is refused before any mutation.
         if price is None or not price.is_finite() or price <= 0:
             raise ValueError("Exit price invalid.")
+        if triggered_by != "AUTO" and not share_precision_is_storable(close_percent):
+            raise ValueError(SHARE_PRECISION_REFUSAL_AR)
 
         if user_id:
              user = UserRepository(db_session).find_by_telegram_id(_parse_int_user_id(user_id))
@@ -1970,6 +1973,9 @@ class LifecycleService:
             )
             # F-24: only a target EDIT is capped at 100 total. The shared validator is also used by SL and
             # breakeven moves over stored targets, so it must not reject legacy rows that total more.
+            precision_error = targets_share_precision_error(targets_validated)
+            if precision_error:
+                raise ValueError(precision_error)
             if not close_percent_total_is_valid(targets_validated):
                 raise ValueError("Targets close percentages must total at most 100.")
         except ValueError as e:
@@ -4246,6 +4252,8 @@ class LifecycleService:
         remaining_percent = _to_decimal(trade.open_size_percent)
         if requested_percent <= Decimal("0"):
             raise UserTradeManagementRejected("Partial close percentage must be positive")
+        if not share_precision_is_storable(requested_percent):
+            raise UserTradeManagementRejected(SHARE_PRECISION_REFUSAL_AR)
         if remaining_percent <= Decimal("0"):
             raise UserTradeManagementRejected("UserTrade has no remaining open size")
         if requested_percent >= remaining_percent:

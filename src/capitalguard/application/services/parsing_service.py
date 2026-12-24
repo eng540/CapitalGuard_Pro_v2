@@ -149,9 +149,14 @@ class ParsingService:
             trailing_missing = [index for index in missing_indexes if index > last_explicit]
             if trailing_missing:
                 remaining = max(0.0, 100.0 - explicit_total)
-                share = remaining / len(trailing_missing)
-                for index in trailing_missing:
-                    parsed_targets[index]["close_percent"] = share
+                # Whole 0.01% units (the stored share precision): the
+                # computed default must itself be storable exactly, with
+                # the indivisible units going to the earliest targets.
+                units = int(round(remaining * 100))
+                base, extra = divmod(units, len(trailing_missing))
+                for position, index in enumerate(trailing_missing):
+                    parsed_targets[index]["close_percent"] = (
+                        base + (1 if position < extra else 0)) / 100
         elif not has_marker:
             # Preserve the established convention for bare target lists:
             # the final target closes the remaining position.

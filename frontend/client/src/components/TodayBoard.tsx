@@ -58,6 +58,7 @@ export function DecisionBoard({ items, positions, canCreate, readNote }: {
 }) {
   useObservedPriceFreshnessTick(positions.map(position => position.live_price_as_of));
   const anyPriceFresh = positions.some(position => isObservedPriceFresh(position.live_price_as_of));
+  const anyPriceStale = positions.some(position => !isObservedPriceFresh(position.live_price_as_of));
   const safe = (items ?? []).filter(row => row && typeof row.asset === "string" && row.asset.trim());
   const changed = safe.flatMap(item => {
     const event = latestEvent(item);
@@ -91,7 +92,9 @@ export function DecisionBoard({ items, positions, canCreate, readNote }: {
             <span className={`block ${muted}`}>Price <bdi dir="ltr" className="tabular-nums">{facePrice(position.live_price)}</bdi> · {observedPriceStamp(position.live_price_as_of)}</span>
           </li>)}
         </ul> : <p className={`mt-1 ${muted}`}>{anyPriceFresh
-          ? "لا مركز قريباً من وقفه أو هدفه التالي في آخر قراءة سعرية."
+          ? anyPriceStale
+            ? "لا مركز قريباً من وقفه أو هدفه التالي في الأسعار الطازجة؛ الصفوف ذات الأسعار البالية لم تُقيَّم."
+            : "لا مركز قريباً من وقفه أو هدفه التالي في آخر قراءة سعرية."
           : "آخر قراءة سعرية قديمة أو بلا ختم وقت؛ لا نعلن قرباً من وقف أو هدف حتى تتجدد."}</p>}
       </div>
       <div>
@@ -142,7 +145,7 @@ export function TodayTracked({ items, positions, asOf, refreshing, readNote }: {
           {ref ? <span className="mt-1 inline-flex min-h-11 items-center gap-1 text-sm text-cyan-200">سجل التوصية والتفاصيل <ArrowUpLeft className="size-4" aria-hidden="true"/></span> : null}
         </>;
         return <li key={ref ?? `row-${item.id}`}>{ref
-          ? <Link href={`/recommendations?ref=${encodeURIComponent(ref)}`} className={`block min-w-0 rounded-xl border border-white/12 bg-slate-950/45 px-3 py-2.5 hover:border-cyan-300/40 ${focus}`}>{body}</Link>
+          ? <Link href={`/record/${encodeURIComponent(ref)}?layer=trader`} className={`block min-w-0 rounded-xl border border-white/12 bg-slate-950/45 px-3 py-2.5 hover:border-cyan-300/40 ${focus}`}>{body}</Link>
           : <div className="block min-w-0 rounded-xl border border-white/12 bg-slate-950/45 px-3 py-2.5">{body}</div>}</li>;
       })}
     </ul> : <Note>لا توصيات متتبعة نشطة بعد. افتح بطاقة توصية في قناتها واضغط «متابعة التوصية» لتصلك أحداثها وتظهر هنا.</Note>}

@@ -45,7 +45,7 @@ from capitalguard.application.services.web_venue_quote import allowed_venue_quot
 from capitalguard.infrastructure.market.card_quotes import CardObservedQuote
 from capitalguard.application.services.recommendation_audit_evidence import SCHEMA as REC_AUDIT_SCHEMA
 from capitalguard.domain.value_objects import (
-    close_percent_total_is_valid, declared_remainder_percent,
+    close_percent_total_is_valid, declared_remainder_percent, targets_share_precision_error,
 )
 from capitalguard.domain.entities import (
     Recommendation as RecommendationEntity,
@@ -374,6 +374,9 @@ class CreationService:
             if price <= 0: 
                 raise RecommendationValidationError(f"Target {i+1} price invalid (must be > 0).")
             target_prices.append(price)
+        precision_error = targets_share_precision_error(targets)
+        if precision_error:
+            raise RecommendationValidationError(precision_error)
         if not close_percent_total_is_valid(targets):
             raise RecommendationValidationError("Targets close percentages must total at most 100.")
 

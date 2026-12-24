@@ -251,12 +251,18 @@ def publication_channels(session, rec_id):
     return frozenset(rows)
 
 
-def record_access_plan(session, public_ref, actor, *, is_admin=False):
+def record_access_plan(session, public_ref, actor, *, is_admin=False, layer="follower"):
     """Plan a record read without holding a session over Telegram I/O.
 
     Returns the publication channels whose membership still needs fresh
     verification for this caller (empty for owner/admin, unknown and
-    shadow references alike — the caller cannot tell them apart)."""
+    shadow references alike — the caller cannot tell them apart). Only
+    the follower layer is membership-gated: the trader layer is
+    authorized independently by owning the trade, the analyst layer by
+    owning the recommendation and the admin layer by identity, so an
+    unprovable Telegram membership must never block them."""
+    if layer != "follower":
+        return frozenset()
     if actor is None or not isinstance(public_ref, str) or not (0 < len(public_ref) <= 40):
         return frozenset()
     rec = session.execute(
