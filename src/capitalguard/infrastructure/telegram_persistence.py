@@ -44,6 +44,13 @@ and existing-entry checks, inserts, marker flip, tombstone clear)
 runs in one transaction under a writer fence, so a failure or a
 concurrent writer between those steps can never resurrect a deleted
 entry or overwrite a newer PostgreSQL write with stale Redis state.
+The marker is re-read inside that fenced transaction: a boot that
+read stale Redis before another boot -- or the rollback preservation
+below -- committed the import exits without merging, so a row
+deleted between the two commits (after the tombstones were cleared)
+is never re-imported. The fence wait is bounded by an explicit lock
+timeout; a boot that cannot take the fence defers the import to the
+next startup instead of hanging.
 If the downgrade migration runs while the baseline is still pending,
 it first preserves that baseline into PostgreSQL and commits it
 before any Redis key is deleted, so a failed export loses nothing
@@ -371,14 +378,8 @@ class PostgresPersistence(_SharedPersistence):
                 marker = session.get(
                     self._model,
                     (self._MARKER_NAMESPACE, self._MARKER_KEY))
-                pending = True
-                if marker is not None:
-                    try:
-                        pending = load_persistence(
-                            marker.payload.encode("utf-8")).get(
-                                "redis_baseline") != "imported"
-                    except Exception:
-                        pending = True
+                pending = not self._marker_is_imported(
+                    marker.payload if marker is not None else None)
                 if pending:
                     tombstone = {
                         "namespace": self._TOMBSTONE_NAMESPACE,
@@ -446,6 +447,19 @@ class PostgresPersistence(_SharedPersistence):
             return row is not None
 
     @staticmethod
+    def _marker_is_imported(payload: Optional[str]) -> bool:
+        """True only when the marker payload records the baseline as
+        imported. A missing marker, a legacy marker without the
+        field, or an unreadable payload all mean not imported."""
+        if payload is None:
+            return False
+        try:
+            return load_persistence(
+                payload.encode("utf-8")).get("redis_baseline") == "imported"
+        except Exception:
+            return False
+
+    @staticmethod
     def _marker_payload(baseline: str) -> str:
         return dump_persistence(
             {"backend": "postgresql", "sticky": True,
@@ -479,14 +493,30 @@ class PostgresPersistence(_SharedPersistence):
         all mean the import has not happened."""
         if self._baseline_pending_cache is None:
             raw = self._read(self._MARKER_NAMESPACE, self._MARKER_KEY)
-            baseline = None
-            if raw:
-                try:
-                    baseline = load_persistence(raw).get("redis_baseline")
-                except Exception:
-                    baseline = None
-            self._baseline_pending_cache = baseline != "imported"
+            self._baseline_pending_cache = not self._marker_is_imported(
+                raw.decode("utf-8") if raw else None)
         return self._baseline_pending_cache
+
+    @staticmethod
+    def _import_fence_statements(dialect_name: str, table_name: str):
+        """SQL fencing the import merge, lock wait bounded first.
+
+        PostgreSQL: an explicit SET LOCAL lock_timeout (the same
+        10s bound the rollback preservation uses) before the SHARE
+        ROW EXCLUSIVE lock, so a boot queued behind another boot's
+        merge fails and defers instead of hanging startup; SET
+        LOCAL dies with the transaction. SQLite (tests): the
+        equivalent busy_timeout before BEGIN IMMEDIATE; the caller
+        restores the connection's previous value afterwards, since
+        that pragma is connection-scoped. Other dialects have no
+        such fence syntax."""
+        if dialect_name == "postgresql":
+            return ["SET LOCAL lock_timeout = '10s'",
+                    f"LOCK TABLE {table_name}"
+                    " IN SHARE ROW EXCLUSIVE MODE"]
+        if dialect_name == "sqlite":
+            return ["PRAGMA busy_timeout = 10000", "BEGIN IMMEDIATE"]
+        return []
 
     def import_redis_baseline(self, redis_client) -> Dict[str, int]:
         """Copy the pre-transition Redis state into PostgreSQL.
@@ -511,7 +541,22 @@ class PostgresPersistence(_SharedPersistence):
         deletion deletes the imported row, an update overwrites it.
         A crash or failure mid-merge rolls everything back, leaving
         the baseline pending and the tombstones intact for a clean
-        re-run. Readers are not fenced. Returns per-outcome counts."""
+        re-run. Readers are not fenced.
+
+        The Redis snapshot above is read BEFORE the fence, so it can
+        be stale by the time the fence is taken: the durable marker
+        is therefore re-read inside the fenced transaction, and if
+        it already records imported -- another overlapping boot, or
+        the rollback preservation, committed the import first --
+        this call exits without merging (zero counts). Without that
+        re-read, a row deleted after that first commit (marker
+        already imported, tombstones already cleared, so no
+        tombstone records the deletion) would be re-imported from
+        this call's stale snapshot. The fence wait itself is
+        bounded by an explicit lock timeout (see
+        _import_fence_statements); timing out raises, and startup
+        defers the import to the next boot. Returns per-outcome
+        counts."""
         source = RedisPersistence(redis_client=redis_client)
         entries = []
         for namespace in self._BASELINE_NAMESPACES:
@@ -527,46 +572,77 @@ class PostgresPersistence(_SharedPersistence):
                   "deleted_in_postgres": 0, "unreadable_skipped": 0}
         with self._session_factory() as session:
             dialect = session.get_bind().dialect.name
-            if dialect == "postgresql":
-                session.execute(text(
-                    f"LOCK TABLE {self._model.__tablename__}"
-                    " IN SHARE ROW EXCLUSIVE MODE"))
-            elif dialect == "sqlite":
-                session.execute(text("BEGIN IMMEDIATE"))
-            tombstones = set(session.execute(
-                select(self._model.entry_key).where(
-                    self._model.namespace
-                    == self._TOMBSTONE_NAMESPACE)).scalars())
-            existing = set(session.execute(
-                select(self._model.namespace,
-                       self._model.entry_key).where(
-                    self._model.namespace.in_(
-                        self._BASELINE_NAMESPACES))).all())
-            for namespace, key, payload in entries:
-                if f"{namespace}:{key}" in tombstones:
-                    counts["deleted_in_postgres"] += 1
-                    continue
-                if (namespace, key) in existing:
-                    counts["kept_postgres"] += 1
-                    continue
-                try:
-                    load_persistence(payload)
-                except Exception:
-                    counts["unreadable_skipped"] += 1
-                    continue
-                session.add(self._model(
-                    namespace=namespace, entry_key=key,
-                    payload=payload.decode("utf-8")))
-                counts["imported"] += 1
-            session.merge(self._model(
-                namespace=self._MARKER_NAMESPACE,
-                entry_key=self._MARKER_KEY,
-                payload=self._marker_payload("imported")))
-            session.execute(
-                delete(self._model).where(
-                    self._model.namespace
-                    == self._TOMBSTONE_NAMESPACE))
-            session.commit()
+            prior_busy_timeout = None
+            if dialect == "sqlite":
+                # Connection-scoped pragma: remember the value the
+                # fence statements replace, restore it afterwards so
+                # the pooled connection carries no import side effect.
+                prior_busy_timeout = session.execute(
+                    text("PRAGMA busy_timeout")).scalar()
+            try:
+                for statement in self._import_fence_statements(
+                        dialect, self._model.__tablename__):
+                    session.execute(text(statement))
+                # Re-read the durable marker UNDER the fence (see
+                # docstring): imported already -- another boot or
+                # the rollback preservation won -- means exit
+                # without merging this stale snapshot.
+                marker = session.get(
+                    self._model,
+                    (self._MARKER_NAMESPACE, self._MARKER_KEY))
+                if self._marker_is_imported(
+                        marker.payload if marker is not None else None):
+                    session.rollback()
+                    self._baseline_pending_cache = False
+                    log.info("PTB persistence: Redis baseline already "
+                             "imported by a concurrent boot or "
+                             "rollback; stale snapshot not merged.")
+                    return counts
+                tombstones = set(session.execute(
+                    select(self._model.entry_key).where(
+                        self._model.namespace
+                        == self._TOMBSTONE_NAMESPACE)).scalars())
+                existing = set(session.execute(
+                    select(self._model.namespace,
+                           self._model.entry_key).where(
+                        self._model.namespace.in_(
+                            self._BASELINE_NAMESPACES))).all())
+                for namespace, key, payload in entries:
+                    if f"{namespace}:{key}" in tombstones:
+                        counts["deleted_in_postgres"] += 1
+                        continue
+                    if (namespace, key) in existing:
+                        counts["kept_postgres"] += 1
+                        continue
+                    try:
+                        load_persistence(payload)
+                    except Exception:
+                        counts["unreadable_skipped"] += 1
+                        continue
+                    session.add(self._model(
+                        namespace=namespace, entry_key=key,
+                        payload=payload.decode("utf-8")))
+                    counts["imported"] += 1
+                session.merge(self._model(
+                    namespace=self._MARKER_NAMESPACE,
+                    entry_key=self._MARKER_KEY,
+                    payload=self._marker_payload("imported")))
+                session.execute(
+                    delete(self._model).where(
+                        self._model.namespace
+                        == self._TOMBSTONE_NAMESPACE))
+                session.commit()
+            except Exception:
+                session.rollback()
+                raise
+            finally:
+                if prior_busy_timeout is not None:
+                    try:
+                        session.execute(text(
+                            "PRAGMA busy_timeout ="
+                            f" {int(prior_busy_timeout)}"))
+                    except Exception:
+                        pass  # pooled connection reset on close
         self._baseline_pending_cache = False
         return counts
 

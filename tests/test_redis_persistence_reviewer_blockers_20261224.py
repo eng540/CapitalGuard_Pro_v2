@@ -27,6 +27,12 @@
    transaction and the baseline import merges under a writer fence
    in one transaction, so a failure between those steps, or a
    writer racing the import, never resurrects a deleted entry.
+6. Overlapping boots: the durable marker is re-read inside the
+   fenced import transaction, so a boot that read stale Redis
+   before another boot (or the rollback preservation) committed
+   the import exits without merging -- a row deleted between the
+   two commits, tombstoned or not, never reappears. The fence
+   wait itself is bounded by an explicit lock timeout.
 """
 import asyncio
 import importlib.util
@@ -1445,3 +1451,153 @@ def test_writer_fenced_during_import_never_resurrects_or_clobbers(
         assert users == {42: {"state": "redis-user-42"},
                          7: {"state": "writer-user-7"}}
     assert not any(ns == "__tombstone__" for ns, _ in _entry_keys(engine))
+
+
+# --- Round 5 blocker: marker re-read under the import fence -----------
+
+class _PausingRedis(_OldReleaseRedis):
+    """Pauses one named thread inside its first user_data read, after
+    capturing the stale snapshot: that boot has read Redis and seen a
+    pending baseline, but has not yet reached the import fence --
+    exactly the overlap window two simultaneous boots create."""
+
+    def __init__(self, pause_thread):
+        super().__init__()
+        import threading
+        self.pause_thread = pause_thread
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self._paused_once = False
+
+    def hgetall(self, key):
+        import threading
+        result = super().hgetall(key)
+        if (key == "ptb:v2:user_data" and not self._paused_once
+                and threading.current_thread().name == self.pause_thread):
+            self._paused_once = True
+            self.entered.set()
+            self.release.wait(timeout=10)
+        return result
+
+
+def _overlapping_boot_b(factory, engine, fake):
+    """Start boot B's import paused mid-Redis-read; return its
+    persistence, thread, and result/error holders."""
+    import threading
+    boot_b = PostgresPersistence(session_factory=factory, engine=engine)
+    assert boot_b.baseline_pending() is True
+    result, errors = {}, {}
+
+    def run_b():
+        try:
+            result["counts"] = boot_b.import_redis_baseline(fake)
+        except Exception as exc:  # surfaced by assertion below
+            errors["boot_b"] = exc
+
+    thread = threading.Thread(target=run_b, name="boot-b")
+    thread.start()
+    assert fake.entered.wait(timeout=5), "boot B never reached Redis read"
+    return boot_b, thread, result, errors
+
+
+def _finish_boot_b(fake, thread, errors):
+    fake.release.set()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert errors == {}
+
+
+_ZERO_COUNTS = {"imported": 0, "kept_postgres": 0,
+                "deleted_in_postgres": 0, "unreadable_skipped": 0}
+
+
+def test_overlapping_boots_never_reimport_deleted_row(pg, monkeypatch):
+    # Boot B read stale Redis (users 42+7) and saw the baseline
+    # pending. Boot A then wins the fence: its import honors the
+    # prior tombstone for 7, flips the marker and clears tombstones.
+    # User 42 is deleted AFTER A's commit (marker imported, so no
+    # tombstone). B must re-read the marker under its fence and exit
+    # without merging, or its stale snapshot resurrects both rows.
+    factory, engine = pg
+    fake = _PausingRedis("boot-b")
+    asyncio.run(_seed_baseline(fake))
+    _redis_down(monkeypatch)
+    first, _ = build_startup_persistence(
+        redis_url="redis://down/0", session_factory=factory, engine=engine)
+    assert first.baseline_pending() is True
+    asyncio.run(first.drop_user_data(7))  # prior tombstone
+    assert ("__tombstone__", "user_data:7") in _entry_keys(engine)
+
+    boot_b, thread, result, errors = _overlapping_boot_b(
+        factory, engine, fake)
+    counts_a = first.import_redis_baseline(fake)
+    assert counts_a == {"imported": 5, "kept_postgres": 0,
+                        "deleted_in_postgres": 1, "unreadable_skipped": 0}
+    asyncio.run(first.drop_user_data(42))  # deletion between commits
+    assert not any(ns == "__tombstone__" for ns, _ in _entry_keys(engine))
+    _finish_boot_b(fake, thread, errors)
+
+    assert result["counts"] == _ZERO_COUNTS  # exited without merging
+    assert boot_b.baseline_pending() is False
+    assert asyncio.run(boot_b.get_user_data()) == {}  # 42 and 7 stay gone
+    assert asyncio.run(boot_b.get_bot_data()) == {"mode": "redis-bot"}
+    assert not any(ns == "__tombstone__" for ns, _ in _entry_keys(engine))
+
+
+def test_rollback_preservation_win_blocks_overlapping_import(
+        pg, monkeypatch):
+    # Same overlap, but the rollback preservation wins instead of a
+    # second boot: it flips the marker to imported and clears the
+    # tombstone in its own committed transaction. A deletion after
+    # that commit must not be undone by the overlapping boot's
+    # stale Redis snapshot reaching the fence afterwards.
+    factory, engine = pg
+    fake = _PausingRedis("boot-b")
+    asyncio.run(_seed_baseline(fake))
+    _redis_down(monkeypatch)
+    first, _ = build_startup_persistence(
+        redis_url="redis://down/0", session_factory=factory, engine=engine)
+    assert first.baseline_pending() is True
+    asyncio.run(first.drop_user_data(7))  # prior tombstone
+
+    boot_b, thread, result, errors = _overlapping_boot_b(
+        factory, engine, fake)
+    mig = _migration_module()
+    _install_redis(monkeypatch, fake)
+    with engine.connect() as bind:
+        mig._preserve_baseline_in_postgres(
+            bind, ["telegram_persistence_entries"])
+    asyncio.run(first.drop_user_data(42))  # deletion after rollback win
+    _finish_boot_b(fake, thread, errors)
+
+    assert result["counts"] == _ZERO_COUNTS  # exited without merging
+    assert boot_b.baseline_pending() is False
+    assert asyncio.run(boot_b.get_user_data()) == {}
+    assert asyncio.run(boot_b.get_bot_data()) == {"mode": "redis-bot"}
+
+
+def test_import_fence_sets_explicit_lock_timeout(pg):
+    # The fence wait is bounded explicitly, before the lock is
+    # taken, on both dialects -- never an unbounded startup wait
+    # behind another boot's merge.
+    assert PostgresPersistence._import_fence_statements(
+        "postgresql", "telegram_persistence_entries") == [
+            "SET LOCAL lock_timeout = '10s'",
+            "LOCK TABLE telegram_persistence_entries"
+            " IN SHARE ROW EXCLUSIVE MODE",
+        ]
+    assert PostgresPersistence._import_fence_statements(
+        "sqlite", "telegram_persistence_entries") == [
+            "PRAGMA busy_timeout = 10000",
+            "BEGIN IMMEDIATE",
+        ]
+    assert PostgresPersistence._import_fence_statements(
+        "mysql", "telegram_persistence_entries") == []
+    # SQLite's busy_timeout is connection-scoped: the import
+    # restores the pooled connection's previous value (the driver
+    # default) instead of leaking its 10s bound into later writers.
+    factory, engine = pg
+    persistence = PostgresPersistence(session_factory=factory, engine=engine)
+    persistence.import_redis_baseline(_OldReleaseRedis())
+    with engine.connect() as conn:
+        assert conn.execute(sa.text("PRAGMA busy_timeout")).scalar() == 5000
