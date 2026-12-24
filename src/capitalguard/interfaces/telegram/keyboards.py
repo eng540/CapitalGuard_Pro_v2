@@ -298,26 +298,33 @@ def _card_within_budget(tiers: List[List[str]], channel_text: str) -> str:
     # rather than one being cut to fit.
     lines = tiers[-1]
     text = "\n".join(lines)
+    # Compress labels/separators before touching the channel, so a
+    # recognisable channel prefix and the reference both survive.
+    for a, b in (("LONG", "L"), ("SHORT", "S"), ("وقف ", "SL"),
+                 ("تالٍ ", "TP"), ("القناة: ", ""), ("المرجع: ", ""),
+                 (" · ", " "), ("\n", " ")):
+        text = text.replace(a, b)
     if channel_text and _CHANNEL_SLOT in text:
+        full = text.replace(_CHANNEL_SLOT, channel_text)
+        if len(full) <= CARD_BUTTON_LIMIT:
+            return full
+        room = CARD_BUTTON_LIMIT - (len(full) - len(channel_text)) - 1
+        if room >= 4:
+            return text.replace(_CHANNEL_SLOT, f"{channel_text[:room].rstrip()}\u2026")
+        # Reserve a 4-char channel prefix by dropping spaces whose
+        # label/number boundary stays unambiguous.
+        text = text.replace(" ", "").replace("SL", "").replace("TP", "")
+        text = text.replace("USDTL", "L").replace("USDTS", "S")
         full = text.replace(_CHANNEL_SLOT, channel_text)
         room = CARD_BUTTON_LIMIT - (len(full) - len(channel_text)) - 1
         if room >= 1:
             return text.replace(_CHANNEL_SLOT, f"{channel_text[:room].rstrip()}\u2026")
-        text = text.replace(_CHANNEL_SLOT, "\u2026")
-    else:
-        text = text.replace(_CHANNEL_SLOT, channel_text)
+        return text.replace(_CHANNEL_SLOT, channel_text[:4] + "\u2026")
+    text = text.replace(_CHANNEL_SLOT, channel_text)
     if len(text) <= CARD_BUTTON_LIMIT:
         return text
-    # Field compression only: labels/separators/side word shrink,
-    # status, numbers, unnamed marker and reference stay whole.
-    for a, b in (("LONG", "L"), ("SHORT", "S"), ("وقف ", "SL"),
-                 ("تالٍ ", "TP"), ("دخول ", "دخول"), ("خروج ", "خروج"),
-                 ("القناة: ", ""), ("المرجع: ", ""), (" · ", ""),
-                 ("\n", ""), (" ", "")):
-        text = text.replace(a, b)
-        if len(text) <= CARD_BUTTON_LIMIT:
-            return text
-    return text
+    return (text.replace(" ", "").replace("SL", "").replace("TP", "")
+            .replace("USDTL", "L").replace("USDTS", "S"))
 
 
 async def build_open_recs_keyboard(
