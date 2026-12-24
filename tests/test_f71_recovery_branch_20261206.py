@@ -240,6 +240,13 @@ def _user_data(tg):
     return tg.app.user_data[tg.chat.id]
 
 
+def _conversation_states(tg):
+    from telegram.ext import ConversationHandler
+    return [state for group in tg.app.handlers.values() for handler in group
+            if isinstance(handler, ConversationHandler)
+            for key, state in handler._conversations.items() if tg.chat.id in key]
+
+
 def _assert_session_cleaned(tg):
     data = _user_data(tg)
     assert [k for k in SESSION_KEYS if k in data] == []
@@ -332,6 +339,7 @@ async def test_dispatcher_expired_without_attempt_single_alert_no_action(
             assert answer.get("text") == EXPIRED_TEXT
             assert not _payloads(sent, "editMessageText")
             assert not _payloads(sent, "sendMessage")
+            assert _conversation_states(tg) == []
     fake.create_trade_from_forwarding_async.assert_not_awaited()
     fake.create_watch_from_review_async.assert_not_awaited()
     stop()
@@ -357,7 +365,9 @@ async def test_dispatcher_attempt_without_usable_row_expires(
     writes, stop = _db_writes(db_session)
     async with tg.app:
         sent = await _press(tg, "fwd_parse:cf:activate")
+        assert _conversation_states(tg) == []
         sent_repeat = await _press(tg, "fwd_parse:cf:activate")
+        assert _conversation_states(tg) == []
     stop()
     assert writes == [], writes
     for press_sent in (sent, sent_repeat):
@@ -490,7 +500,10 @@ async def test_dispatcher_template_reply_failure_still_answered_once_then_retry(
     fail = {"send": True}
     original_post = tg.post
 
+    attempts = []
+
     async def flaky_post(endpoint, data=None):
+        attempts.append(endpoint)
         if fail["send"] and endpoint == "sendMessage":
             raise RuntimeError("reply rejected by fixture")
         return await original_post(endpoint, data)
@@ -503,6 +516,7 @@ async def test_dispatcher_template_reply_failure_still_answered_once_then_retry(
         sent = await _press(tg, f"save_template:{action}:{attempt.id}", text="Save this format?")
         _one_answer(sent, alert=False)
         assert [ep for ep, _ in sent] == ["answerCallbackQuery", "editMessageText"]
+        assert [a for a in attempts if a != "getMe"][:3] == ["answerCallbackQuery", "editMessageText", "sendMessage"]
         assert _payloads(sent, "editMessageText")[0].get("reply_markup") is None
         assert len(tg.errors) == 1  # the rejected reply, nothing else
 
@@ -840,20 +854,26 @@ async def test_dispatcher_redraw_unpublished_keys_then_explicit_confirm_once(
         sent = await _press(tg, "fwd_parse:cf:activate", message_id=19)
         assert seen_during_edit
         for keys in seen_during_edit:
-            assert fh.CURRENT_EDIT_DATA_KEY not in keys
-            assert fh.ORIGINAL_PARSED_DATA_KEY not in keys
-            assert fh.FORWARD_AUDIT_DATA_KEY not in keys
+            for key in (fh.CURRENT_EDIT_DATA_KEY, fh.ORIGINAL_PARSED_DATA_KEY,
+                        fh.FORWARD_AUDIT_DATA_KEY, fh.RAW_FORWARDED_TEXT_KEY):
+                assert key not in keys, key
+            if stored_id is None:
+                assert fh.ORIGINAL_MESSAGE_ID_KEY not in keys
         fake.create_trade_from_forwarding_async.assert_not_awaited()
         if not redraw_ok:
             _one_answer(sent, alert=True, contains="تعذّر عرض المراجعة المستعادة")
-            assert fh.CURRENT_EDIT_DATA_KEY not in _user_data(tg)
-            assert fh.ORIGINAL_PARSED_DATA_KEY not in _user_data(tg)
-            assert fh.FORWARD_AUDIT_DATA_KEY not in _user_data(tg)
+            for key in (fh.CURRENT_EDIT_DATA_KEY, fh.ORIGINAL_PARSED_DATA_KEY,
+                        fh.FORWARD_AUDIT_DATA_KEY, fh.RAW_FORWARDED_TEXT_KEY):
+                assert key not in _user_data(tg), key
+            if stored_id is None:
+                assert fh.ORIGINAL_MESSAGE_ID_KEY not in _user_data(tg)
             fail["edit"] = False
             sent = await _press(tg, "fwd_parse:cf:activate", message_id=19)
         _one_answer(sent, alert=False)
         assert _user_data(tg)[fh.ORIGINAL_MESSAGE_ID_KEY] == 19
-        assert fh.CURRENT_EDIT_DATA_KEY in _user_data(tg)
+        for key in (fh.CURRENT_EDIT_DATA_KEY, fh.ORIGINAL_PARSED_DATA_KEY,
+                    fh.FORWARD_AUDIT_DATA_KEY, fh.RAW_FORWARDED_TEXT_KEY):
+            assert key in _user_data(tg), key
         stop()
         assert writes == [], writes  # stale press + redraw wrote nothing
         fake.create_trade_from_forwarding_async.assert_not_awaited()

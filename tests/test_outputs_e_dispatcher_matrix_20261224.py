@@ -47,6 +47,10 @@ SEND_TARGETS_RETRY = "تعذّر إرسال الأهداف كاملة؛ اضغط
 PROMPT_RETRY = "تعذّر عرض موجه التحرير؛ اضغط الزر من جديد."
 WIDE_PRICE = "876543210001.12345678"
 MESSAGE_ID = 19
+STAGED_KEYS = (
+    fh.CURRENT_EDIT_DATA_KEY, fh.ORIGINAL_PARSED_DATA_KEY,
+    fh.FORWARD_AUDIT_DATA_KEY, fh.RAW_FORWARDED_TEXT_KEY,
+)
 
 
 class Rig:
@@ -239,10 +243,12 @@ async def test_expired_callback_single_alert_no_edit_no_write(monkeypatch, db_se
     elif shape == "attempt_without_result":
         rig.user_data[fh.PARSING_ATTEMPT_ID_KEY] = add_attempt(rig, result=None).id
     async with rig:
-        result = await rig.press("fwd_parse:cf:activate")
-        # END, directly: no live conversation state survives the press.
-        assert rig.conversation_states() == []
-    result.assert_single_answer(alert=True, text=EXPIRED)
+        for _ in range(2):
+            result = await rig.press("fwd_parse:cf:activate")
+            # END, directly: no live conversation state after every press.
+            assert rig.conversation_states() == []
+            result.assert_single_answer(alert=True, text=EXPIRED)
+            result.assert_no_edit_or_send()
     result.assert_no_edit_or_send()
     assert not result.errors
     assert counts(db_session) == (0, 0, 0)
@@ -312,6 +318,14 @@ async def test_template_rejected_replies_still_single_early_ack(
         result = await rig.press(data, text="Save this format?")
     assert result.sent[0][0] == "answerCallbackQuery"
     result.assert_single_answer(alert=False)
+    attempted = [ep for ep, _ in result.snapshots]
+    assert attempted[0] == "answerCallbackQuery", attempted
+    if shape in ("discard_reply_refused", "save_reply_refused",
+                 "save_error_reply_refused"):
+        # The refused reply was attempted only after the ACK (and edit).
+        assert attempted == ["answerCallbackQuery", "editMessageText",
+                             "sendMessage"] or attempted[:3] == [
+            "answerCallbackQuery", "editMessageText", "sendMessage"], attempted
     if shape == "discard_reply_refused":
         assert len(result.errors) == 1 and counts(db_session) == (0, 0, 0)
     elif shape == "save_reply_refused":
@@ -346,12 +360,17 @@ async def test_recovery_staged_redraw_then_explicit_confirm_writes_once(
         assert "Session recovered" in old_confirm.edits()[0]["text"]
         assert old_confirm.edits()[0]["message_id"] == MESSAGE_ID
         # Staged keys were invisible to the transport during the redraw...
-        edit_snapshot = next(s for ep, s in old_confirm.snapshots
-                             if ep == "editMessageText")
-        assert fh.CURRENT_EDIT_DATA_KEY not in edit_snapshot
-        assert fh.FORWARD_AUDIT_DATA_KEY not in edit_snapshot
+        for ep, snapshot in old_confirm.snapshots:
+            if ep != "editMessageText":
+                continue
+            for key in STAGED_KEYS:
+                assert key not in snapshot, (ep, key)
+            if not stored_message_id:
+                assert fh.ORIGINAL_MESSAGE_ID_KEY not in snapshot
         # ...and published only after it succeeded.  Both id shapes keep 19.
         assert rig.user_data[fh.ORIGINAL_MESSAGE_ID_KEY] == MESSAGE_ID
+        for key in STAGED_KEYS:
+            assert key in rig.user_data, key
         assert rig.user_data[fh.CURRENT_EDIT_DATA_KEY]["targets"] == [
             {"price": Decimal("110"), "close_percent": 100.0}]
         assert counts(db_session) == (0, 0, 0)      # old Confirm wrote nothing
@@ -377,11 +396,30 @@ async def test_recovery_redraw_refused_twice_then_retry_and_confirm(
             refused = await rig.press("fwd_parse:cf:activate")
             refused.assert_single_answer(alert=True, text=REDRAW_RETRY)
             assert not refused.sends() and not refused.errors
+            for ep, snapshot in refused.snapshots:
+                if ep != "editMessageText":
+                    continue
+                for key in STAGED_KEYS:
+                    assert key not in snapshot, (ep, key)
+                if not stored_message_id:
+                    assert fh.ORIGINAL_MESSAGE_ID_KEY not in snapshot
             # Nothing staged was published, so the stale press cannot act.
-            assert fh.CURRENT_EDIT_DATA_KEY not in rig.user_data
+            for key in STAGED_KEYS:
+                assert key not in rig.user_data, key
+            if not stored_message_id:
+                assert fh.ORIGINAL_MESSAGE_ID_KEY not in rig.user_data
             assert counts(db_session) == (0, 0, 0)
         recovered = await rig.press("fwd_parse:cf:activate")
         recovered.assert_single_answer(alert=False)
+        for ep, snapshot in recovered.snapshots:
+            if ep != "editMessageText":
+                continue
+            for key in STAGED_KEYS:
+                assert key not in snapshot, (ep, key)
+            if not stored_message_id:
+                assert fh.ORIGINAL_MESSAGE_ID_KEY not in snapshot
+        for key in STAGED_KEYS:
+            assert key in rig.user_data, key
         assert "Session recovered" in recovered.edits()[0]["text"]
         assert rig.user_data[fh.ORIGINAL_MESSAGE_ID_KEY] == MESSAGE_ID
         assert counts(db_session) == (0, 0, 0)
