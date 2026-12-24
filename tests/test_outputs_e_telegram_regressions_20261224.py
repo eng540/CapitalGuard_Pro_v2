@@ -248,3 +248,18 @@ def test_log_directory_and_native_owner_vs_non_owner(monkeypatch, uid, role, exp
     menu = role_menu.menu_for_id(uid, NS(is_active=True, user_type=role))
     assert ("/log" in role_menu.directory(menu)) is expected
     assert ("log" in {c.command for c in role_menu.native_commands(menu)}) is expected
+
+
+def test_card_budget_absolute_beyond_realistic_overflow():
+    from capitalguard.interfaces.telegram.keyboards import (
+        _CHANNEL_SLOT, _card_within_budget)
+    tiers = [[
+        "🏁 BTCUSDT LONG مغلقة",
+        "وقف 0.00000999 تالٍ 0.00001234",
+        "العائد (سجل قديم بآخر خروج): -12.34% دخول 0.00001000 خروج 0.00000999",
+        f"القناة: {_CHANNEL_SLOT} · المرجع: CG-123456789",
+    ]]
+    card = _card_within_budget(tiers, "قناة" * 80)
+    assert len(card) <= 140
+    assert "مغلقة" in card and "-12.34%" in card
+    assert "0.00000999" in card

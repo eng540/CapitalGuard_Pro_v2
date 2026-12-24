@@ -297,12 +297,31 @@ def _card_within_budget(tiers: List[List[str]], channel_text: str) -> str:
     # Beyond every realistic length the fields still stay whole
     # rather than one being cut to fit.
     lines = tiers[-1]
-    if channel_text:
-        text = "\n".join(lines).replace(_CHANNEL_SLOT, channel_text)
-        room = CARD_BUTTON_LIMIT - (len(text) - len(channel_text)) - 1
-        short = channel_text[:max(1, room)].rstrip()
-        return "\n".join(lines).replace(_CHANNEL_SLOT, f"{short}\u2026")
-    return "\n".join(lines)
+    text = "\n".join(lines)
+    if channel_text and _CHANNEL_SLOT in text:
+        full = text.replace(_CHANNEL_SLOT, channel_text)
+        room = CARD_BUTTON_LIMIT - (len(full) - len(channel_text)) - 1
+        if room >= 1:
+            short = channel_text[:room].rstrip()
+            return text.replace(_CHANNEL_SLOT, f"{short}\u2026")
+        text = text.replace(_CHANNEL_SLOT, "\u2026")
+    else:
+        text = text.replace(_CHANNEL_SLOT, channel_text)
+    if len(text) <= CARD_BUTTON_LIMIT:
+        return text
+    # Beyond-realistic overflow: the budget is absolute.  Compress
+    # labels and separators first; numbers and status stay whole.
+    for a, b in (("وقف ", "SL "), ("تالٍ ", "TP "), ("دخول ", "E "),
+                 ("خروج ", "X "), ("القناة: ", ""), ("المرجع: ", ""),
+                 ("العائد (سجل قديم بآخر خروج):", "قديم/آخر خروج"),
+                 ("العائد (بيانات جزئية):", "جزئي"), ("العائد:", "عائد"),
+                 (" · ", " "), ("\n", " ")):
+        text = text.replace(a, b)
+        if len(text) <= CARD_BUTTON_LIMIT:
+            return text
+    # Last resort: shorten only the trailing identity segment,
+    # never the status/numbers ahead of it.
+    return text[:CARD_BUTTON_LIMIT - 1].rstrip() + "\u2026"
 
 
 async def build_open_recs_keyboard(
