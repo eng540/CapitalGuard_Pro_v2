@@ -622,8 +622,17 @@ async def _deliver_upgrade_notice(bot, request_id, *, due_only=False) -> bool:
     cooldown and never an in-flight claim.  Exactly one sender therefore
     holds the request across the await; the others return without sending.
 
-    Outcomes are recorded against the claim token, so a sender whose lease
-    expired mid-send cannot clobber a newer claim:
+    Outcomes are recorded against the claim token alone — never against
+    the request's status — so a sender whose lease expired mid-send cannot
+    clobber a newer claim, and a request decided (approved/rejected)
+    between claim and Telegram's reply still gets its outcome recorded:
+    in particular a RetryAfter cooldown is preserved destination-wide even
+    when the request that drew it is no longer pending (and even if its
+    claim was superseded after lease expiry), because the ban binds the
+    admin chat, not that request.  No database lock is held across the
+    Telegram await: the claim transaction (and its destination advisory
+    lock) commits before the send, and outcome accounting is a fresh
+    short token-fenced update afterwards.
     - proven success: ``owner_notified_at`` set, claim and retry cleared;
     - proven rejection (BadRequest/Forbidden/RetryAfter) and any other
       failure: claim released, backoff recorded; a RetryAfter also records
@@ -722,29 +731,45 @@ async def _deliver_upgrade_notice(bot, request_id, *, due_only=False) -> bool:
                     type(exc).__name__)
         failed_at = datetime.now(timezone.utc)
         with session_scope() as session:
+            from sqlalchemy import case
+            cooldown_col = AnalystUpgradeRequest.owner_notice_retry_after_until
+            # Token fence only: status may have changed (decided) while
+            # Telegram answered, and that must not lose the outcome.
             own = (session.query(AnalystUpgradeRequest)
                    .filter(AnalystUpgradeRequest.id == request_id,
-                           AnalystUpgradeRequest.status == "pending",
-                           AnalystUpgradeRequest.owner_notified_at.is_(None),
                            AnalystUpgradeRequest.owner_notice_claim_token == token))
             if not unconfirmed:
                 delay = min(60 * (2 ** min(attempts, 6)), 3600)
-                retry_after_until = None
                 if isinstance(exc, RetryAfter):
                     retry_after = exc.retry_after
                     seconds = (retry_after.total_seconds()
                                if hasattr(retry_after, "total_seconds") else retry_after)
                     seconds = int(seconds or 0)
                     delay = max(delay, seconds)
-                    # The provider's own cooldown, recorded apart from the
-                    # ordinary backoff so no path can bypass it.
+                    # The provider's cooldown binds the destination, so it
+                    # is recorded on the causing row whatever that row's
+                    # status or claim now is (decided mid-send, or claim
+                    # superseded after lease expiry): the claim gate reads
+                    # it destination-wide.  Keep the later of any standing
+                    # cooldown and this one; never shorten a provider ban.
                     retry_after_until = failed_at + timedelta(seconds=seconds)
+                    (session.query(AnalystUpgradeRequest)
+                     .filter(AnalystUpgradeRequest.id == request_id)
+                     .update({cooldown_col: case(
+                         (cooldown_col > retry_after_until, cooldown_col),
+                         else_=retry_after_until)},
+                         synchronize_session=False))
                 own.update({AnalystUpgradeRequest.owner_notice_claim_token: None,
                             AnalystUpgradeRequest.owner_notice_claim_expires_at: None,
                             AnalystUpgradeRequest.owner_notice_next_at:
                                 failed_at + timedelta(seconds=delay),
-                            AnalystUpgradeRequest.owner_notice_retry_after_until:
-                                retry_after_until},
+                            # An ordinary failure never erases an unexpired
+                            # provider cooldown (e.g. recorded by a stale
+                            # sender after this claim); only an expired
+                            # value is cleared.
+                            cooldown_col: case(
+                                (cooldown_col > failed_at, cooldown_col),
+                                else_=None)},
                            synchronize_session=False)
             else:
                 # Keep token+lease: no sender may retry until expiry, and
@@ -753,15 +778,22 @@ async def _deliver_upgrade_notice(bot, request_id, *, due_only=False) -> bool:
                            synchronize_session=False)
         return False
     with session_scope() as session:
+        from sqlalchemy import case
+        marked_at = datetime.now(timezone.utc)
+        cooldown_col = AnalystUpgradeRequest.owner_notice_retry_after_until
+        # Token fence only, as on the failure path: a request decided
+        # during the send still releases its claim here instead of
+        # blocking the destination until lease expiry.  An unexpired
+        # provider cooldown (recorded by a stale sender after this claim)
+        # is never erased by this success; only an expired one clears.
         marked = (session.query(AnalystUpgradeRequest)
                   .filter(AnalystUpgradeRequest.id == request_id,
-                          AnalystUpgradeRequest.status == "pending",
-                          AnalystUpgradeRequest.owner_notified_at.is_(None),
                           AnalystUpgradeRequest.owner_notice_claim_token == token)
-                  .update({AnalystUpgradeRequest.owner_notified_at:
-                               datetime.now(timezone.utc),
+                  .update({AnalystUpgradeRequest.owner_notified_at: marked_at,
                            AnalystUpgradeRequest.owner_notice_next_at: None,
-                           AnalystUpgradeRequest.owner_notice_retry_after_until: None,
+                           cooldown_col: case(
+                               (cooldown_col > marked_at, cooldown_col),
+                               else_=None),
                            AnalystUpgradeRequest.owner_notice_claim_token: None,
                            AnalystUpgradeRequest.owner_notice_claim_expires_at: None},
                           synchronize_session=False))
