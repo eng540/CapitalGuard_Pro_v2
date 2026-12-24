@@ -2193,6 +2193,14 @@ _WATCH_REFUSAL_AR = {
 }
 
 
+def _watch_refusal_text(code) -> str:
+    """Arabic refusal for a watch result; an unknown internal code is
+    logged by the caller and never printed to the user."""
+    return _WATCH_REFUSAL_AR.get(str(code or "")) or (
+        "تعذر إضافتها للمراقبة الآن. لم يُنشأ شيء؛ أعد المحاولة من البطاقة، "
+        "وإن تكرر فتواصل مع إدارة CapitalGuard.")
+
+
 # Declared limits of the Follow gap fill (v4.1 line 255: creation with a fresh simulation; nothing is hidden):
 #  - A card whose run ended within 120 s of the press (FOLLOW_GAP_THRESHOLD_SECONDS) needs no fetch: the marker is the run's coverage end.
 #  - The gap is fetched in ONE call of at most 1000 one-minute candles (the provider limit), so a card older than 1000 minutes (~16.7 h)
@@ -2640,7 +2648,9 @@ async def _watch_press(query, context, db_session, db_user, batch_id: int) -> No
         await query.message.reply_text(_follow_confirmation_text(item_id, marker, gap_state, label=_label), reply_markup=_kb)
         return
     code = str(result.get("code") or "")
-    text = _WATCH_REFUSAL_AR.get(code) or (f"تعذر إضافتها للمراقبة ({code})." if code else "تعذر إضافتها للمراقبة.")
+    text = _watch_refusal_text(code)
+    if code and code not in _WATCH_REFUSAL_AR:
+        log.warning("watch refusal with unmapped code=%s", code)
     await query.message.reply_text(f"⚠️ {text}")
 
 

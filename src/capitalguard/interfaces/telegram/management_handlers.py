@@ -13,6 +13,7 @@ import html
 import logging
 import math
 import re
+import secrets
 import time
 from decimal import Decimal
 from enum import Enum
@@ -593,7 +594,12 @@ class PortfolioController:
             _log_swallowed(log, "management_handlers:text_input_stage", e, level=logging.WARNING)
             await update.message.reply_text(_user_error_text(e))
             return
-        state = {**state, "action": action, "pending": pending, "ts": time.time()}
+        # Every staged value gets its own version token; the confirm/cancel
+        # buttons carry it, so an older button can never confirm or cancel
+        # a newer staged edit.
+        edit_token = secrets.token_hex(8)
+        state = {**state, "action": action, "pending": pending, "ts": time.time(),
+                 "edit_token": edit_token}
         session.set_input_state(state)
         context.user_data["last_input_state"] = state
         field_ar = {
@@ -618,8 +624,8 @@ class PortfolioController:
             except Exception:
                 effect = ""
         kb = InlineKeyboardMarkup([[
-            InlineKeyboardButton("✅ تأكيد التغيير", callback_data=f"mgmt:confirm_edit:{rec_id}"),
-            InlineKeyboardButton("❌ إلغاء بلا تغيير", callback_data=f"mgmt:cancel_edit:{rec_id}"),
+            InlineKeyboardButton("✅ تأكيد التغيير", callback_data=f"mgmt:confirm_edit:{rec_id}:{edit_token}"),
+            InlineKeyboardButton("❌ إلغاء بلا تغيير", callback_data=f"mgmt:cancel_edit:{rec_id}:{edit_token}"),
         ]])
         await update.message.reply_text(
             f"تأكيد تعديل {field_ar} لتوصية {state.get('asset') or ''} {state.get('side') or ''}:\n"
@@ -633,9 +639,20 @@ class PortfolioController:
         query = update.callback_query
         session = SessionContext(context)
         state = session.get_input_state() or context.user_data.get("last_input_state")
-        if not state or not state.get("pending") or state.get("rec_id") != callback.get_int(0):
-            await query.answer("انتهت جلسة هذا التعديل؛ لم يتغيّر شيء. افتح اللوحة واضغط الزر من جديد.",
-                               show_alert=True)
+        # Version-bound: only the exact staged edit this button was issued
+        # for may be confirmed/cancelled. Old buttons (no token, or a token
+        # from a superseded staging) are refused and change nothing, and a
+        # staging past its prompt window is never applied.
+        if (not state or not state.get("pending") or state.get("rec_id") != callback.get_int(0)
+                or not state.get("edit_token")
+                or callback.get_str(1) != state.get("edit_token")):
+            await query.answer("هذا زر تعديل قديم أو لجلسة منتهية؛ لم يتغيّر شيء. "
+                               "افتح اللوحة واضغط الزر من جديد.", show_alert=True)
+            return
+        if not _prompt_is_fresh(state.get("ts"), time.time()):
+            session.clear_input_state()
+            context.user_data.pop("last_input_state", None)
+            await query.answer(_INPUT_EXPIRED_TEXT, show_alert=True)
             return
         if callback.action == "cancel_edit":
             session.clear_input_state()

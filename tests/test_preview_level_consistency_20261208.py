@@ -140,8 +140,14 @@ def test_absent_shares_block_until_explicit_choice_no_substitution():
     assert len(blockers) == 1 and "لن تُستبدل" in blockers[0]
     card = tsh.render_preview_card(p)
     assert "كما كُتبت" in card and "خارج المقام" in card and "إكمال يدوي" in card
-    for choice in tsh.SHARES_CHOICES:
+    for choice in ("as_written", "equal_separate"):
         assert tsh.preview_blockers({**p, "shares_choice": choice}) == []
+    # Manual blocks until the shares are actually entered.
+    assert tsh.preview_blockers({**p, "shares_choice": "manual"})
+    entered = {**p, "shares_choice": "manual",
+               "targets": [{"price": 45500, "close_percent": 50},
+                           {"price": 46500, "close_percent": 50}]}
+    assert tsh.preview_blockers(entered) == []
 
 
 def test_stated_50_50_shares_pass():

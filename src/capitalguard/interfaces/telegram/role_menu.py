@@ -26,7 +26,7 @@ ANALYST = {'newrec': 'إنشاء توصية', 'rec': 'إدخال سريع', 'edi
            'analyst_profile': 'ملف المحلل', 'tvdrafts': 'مسودات TradingView بانتظار المراجعة'}
 HISTORICAL = {'historical_forward_start': 'فتح دفعة تاريخية', 'historical_forward_one': 'استقبال رسالة واحدة',
               'historical_forward_finish': 'معاينة الدفعة في سياقها', 'historical_forward_cancel': 'إلغاء الدفعة في سياقها'}
-ADMIN = {'admin': 'لوحة الإدارة', 'grantaccess': 'منح الوصول', 'revokeaccess': 'سحب الوصول',
+ADMIN = {'admin': 'لوحة الإدارة', 'upgrade_requests': 'طلبات الترقية المعلقة', 'grantaccess': 'منح الوصول', 'revokeaccess': 'سحب الوصول',
          'makeanalyst': 'ترقية إلى محلل', 'grantalpha': 'منح Alpha', 'setplan': 'تعيين خطة', 'planusage': 'استخدام الخطة',
          'backup': 'نسخة احتياطية', 'close_stale_recommendations': 'إغلاق التوصيات بالدليل التاريخي', 'ops_counters': 'عدادات التشغيل', 'active_users': 'الحسابات النشطة',
          'watch_items': 'عناصر المتابعة', 'protection_counts': 'عدادات الحماية', 'db_defaults': 'قيم قاعدة البيانات الافتراضية',

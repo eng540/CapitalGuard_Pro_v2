@@ -20,6 +20,16 @@ import re
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
+_AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+
+
+def _tolerant_decimal(value) -> Decimal:
+    """Same value, provider formatting ("47,000", Arabic digits, "50%")."""
+    if isinstance(value, Decimal):
+        return value
+    text = str(value).strip().translate(_AR_DIGITS).replace(",", "").replace("_", "").replace(" ", "")
+    return Decimal(text.removesuffix("%").removesuffix("٪"))
+
 
 def _is_spot(preview: Dict[str, Any]) -> bool:
     return str(preview.get("market") or "").strip().lower() == "spot"
@@ -91,15 +101,15 @@ def _level_blockers(preview: Dict[str, Any]) -> List[str]:
     targets = preview.get("targets") or []
     terms = [] if _is_forward(preview) else (preview.get("entry_terms") or [])
     try:
-        prices = [Decimal(str(t["price"])) for t in targets]
+        prices = [_tolerant_decimal(t["price"]) for t in targets]
         entries = [
-            Decimal(str(term[k])) for term in terms
+            _tolerant_decimal(term[k]) for term in terms
             for k in ("price", "price_to") if term.get(k) is not None
         ] or [
-            Decimal(str(preview[k])) for k in (("entry",) if _is_forward(preview) else ("entry", "entry_high"))
+            _tolerant_decimal(preview[k]) for k in (("entry",) if _is_forward(preview) else ("entry", "entry_high"))
             if preview.get(k) not in (None, "")
         ]
-        stop = Decimal(str(preview["stop_loss"])) if preview.get("stop_loss") not in (None, "") else None
+        stop = _tolerant_decimal(preview["stop_loss"]) if preview.get("stop_loss") not in (None, "") else None
         if any(not p.is_finite() or p <= 0 for p in prices + entries + ([stop] if stop is not None else [])):
             return ["الأسعار يجب أن تكون أرقامًا موجبة ومحددة."] if edited else []
     except (KeyError, TypeError, ArithmeticError, ValueError):
@@ -122,7 +132,7 @@ def _level_blockers(preview: Dict[str, Any]) -> List[str]:
                 shares.append(None)
                 continue
             try:
-                share = Decimal(str(raw_share))
+                share = _tolerant_decimal(raw_share)
             except (ArithmeticError, ValueError):
                 return ["حصص الأهداف غير صالحة. صحّح حصة كل هدف TP ثم أكّد."]
             if not share.is_finite() or share < 0 or share > 100:
@@ -147,7 +157,7 @@ def _level_blockers(preview: Dict[str, Any]) -> List[str]:
             return ["مجموع حصص الأهداف المذكورة يتجاوز 100%. صحّح الحصص ثم أكّد."]
         if any(a >= b if long else a <= b for a, b in zip(prices, prices[1:])):
             return ["رتّب الأهداف حسب الاتجاه، بدءًا بالأقرب للدخول."]
-        term_prices = [Decimal(str(t["price"])) for t in terms
+        term_prices = [_tolerant_decimal(t["price"]) for t in terms
                        if isinstance(t, dict) and t.get("price") not in (None, "")]
         if len(term_prices) >= 2 and not any(t.get("price_to") for t in terms if isinstance(t, dict)) and any(
                 a <= b if long else a >= b for a, b in zip(term_prices, term_prices[1:])):
@@ -156,7 +166,7 @@ def _level_blockers(preview: Dict[str, Any]) -> List[str]:
 
 def _positive_decimal(value):
     try:
-        number = Decimal(str(value))
+        number = _tolerant_decimal(value)
     except (ArithmeticError, TypeError, ValueError):
         return None
     return number if number.is_finite() and number > 0 else None

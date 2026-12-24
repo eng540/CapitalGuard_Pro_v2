@@ -61,6 +61,9 @@ def _live_app():
 
 def _preview(**over):
     p = tsh.new_preview_state("BTCUSDT LONG 60000 59000 61000 20x", dict(_READING), 42, None)
+    # D contract: unstated target shares need an explicit choice before
+    # approval; this fixture's analyst has chosen "as written".
+    p["shares_choice"] = "as_written"
     p.update(over)
     return p
 
@@ -150,7 +153,7 @@ def test_card_header_says_nothing_publishes_before_approval():
 def test_card_shows_missing_as_dash_never_invented():
     p = _preview(asset=None, leverage=None, notes=None, order_type=None)
     text = tsh.render_preview_card(p)
-    assert text.count("—") >= 3 and "None" not in text
+    assert text.count("غير مذكور في النص") >= 2 and "None" not in text
 
 
 def test_card_shows_leverage_and_warnings():
@@ -477,7 +480,7 @@ def test_approve_decorator_stack_denies_non_analyst_db_user():
         r = asyncio.run(gate(upd, ctx, db_session=MagicMock(), db_user=SimpleNamespace(id=1, user_type=None)))
     assert r is None                                   # denied by the gate, body never ran
     assert ch.DRAFT_KEY not in ctx.user_data           # no draft written
-    assert q.answer.await_count == 1 and "Permission Denied" in str(q.answer.await_args)
+    assert q.answer.await_count == 1 and "للمحللين" in str(q.answer.await_args)
 
 
 def test_approve_seeds_complete_draft_and_enters_review():

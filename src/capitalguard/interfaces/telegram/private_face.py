@@ -231,7 +231,7 @@ def help_text(role: str) -> str:
         common += [
             "",
             "<b>للمحلل</b>",
-            "ألصق نص توصيتك هنا لإنشاء توصية جديدة الآن: تظهر معاينة واحدة هي ما سيُنشر حرفياً، "
+            "ألصق نص توصيتك هنا لإنشاء توصية جديدة الآن: تظهر معاينة واحدة هي وجه البطاقة كما سيُنشر بقيمه حرفياً (ويُضاف عند التسليم رقمها ورابط قناتها)، "
             "تعدّلها أو تعتمدها وتنشرها، ولا يُحفظ أو يُنشر شيء قبل اعتمادك.",
             "طرق الإنشاء الخمس في /newrec، والموجّه خطوة بخطوة، والإنشاء البصري في صفحة Web، "
             "ومسودات TradingView في /tvdrafts لا تُنشر إلا بعد معاينتك واعتمادك.",
@@ -266,7 +266,7 @@ CREATION_METHODS_TEXT = (
     "3) <b>الموجّه خطوة بخطوة</b> — أربع خطوات بأزرار: الأصل، الاتجاه والسوق، نوع الدخول، الأسعار.\n"
     "4) <b>المحرر المنظّم</b> — نموذج عربي بسطور مسماة تلصقه مرة واحدة.\n"
     "5) <b>السطر السريع</b> — سطر واحد بأرقام مرتبة لمن اعتاده.\n\n"
-    "في كل الطرق: معاينة واحدة هي ما سيُنشر حرفياً، ولا نشر قبل اعتمادك."
+    "في كل الطرق: معاينة واحدة هي وجه البطاقة كما سيُنشر بقيمه حرفياً، ويُضاف عند التسليم رقمها ورابط قناتها، ولا نشر قبل اعتمادك."
 )
 
 
@@ -346,13 +346,23 @@ def publication_receipt(*, asset, side, channel_title, delivered: bool,
         "لا تعيد إنشاء التوصية حتى لا تتكرر.")
 
 
-def pin_receipt(*, asset, channel_title=None, link=None, status_label=None,
-                qualified_ref=None) -> str:
-    lines = [f"✅ ثُبّتت توصية {asset}" + (f" في «{channel_title}»" if channel_title else "") + "."]
+def activation_receipt(*, asset, channel_title=None, link=None, status_label=None,
+                       qualified_ref=None) -> str:
+    """What actually happened at this point: the record is committed and
+    monitoring is indexed. No Telegram pin is performed or confirmed here,
+    so the receipt never claims one; a post link is shown only when a
+    delivered post row already exists."""
+    lines = [f"✅ حُفظت توصية {_h(str(asset))} وفُعّلت مراقبتها."]
     if status_label:
-        lines.append(f"الحالة: {status_label}.")
+        lines.append(f"الحالة: {_h(str(status_label))}.")
+    if channel_title:
+        lines.append(f"قناة النشر: «{_h(str(channel_title))}».")
     if qualified_ref:
-        lines.append(f"المرجع: {qualified_ref}.")
+        lines.append(f"المرجع: {_h(str(qualified_ref))}.")
     if link:
         lines.append(f"رابط المنشور: {link}")
     return "\n".join(lines)
+
+
+# Back-compat name; the text no longer claims a Telegram pin.
+pin_receipt = activation_receipt

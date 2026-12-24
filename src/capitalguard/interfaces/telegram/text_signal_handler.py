@@ -52,6 +52,65 @@ _FIELD_LABELS = {
 _ORDER_TYPES = ("LIMIT", "MARKET", "STOP_MARKET")
 _MARKETS = ("Futures", "Spot")
 
+_AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+
+
+def _canonical_number(value):
+    """Provider numbers arrive as Decimal, int, float, or formatted strings
+    ("47,000", Arabic-Indic digits). Canonicalize the *form* only, never the
+    value: an unparseable value is kept as-is so blockers name it honestly
+    instead of a downstream Decimal check rejecting a good price."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, Decimal):
+        return value
+    if isinstance(value, (int, float)):
+        try:
+            return Decimal(str(value))
+        except ArithmeticError:
+            return value
+    if isinstance(value, str):
+        text = value.strip().translate(_AR_DIGITS).replace(",", "").replace("_", "").replace(" ", "")
+        try:
+            return Decimal(text)
+        except ArithmeticError:
+            return value
+    return value
+
+
+def _canonical_share(value):
+    if value in (None, ""):
+        return None
+    if isinstance(value, str):
+        value = value.strip().removesuffix("%").removesuffix("٪").strip()
+        if not value:
+            return None
+    return _canonical_number(value)
+
+
+def _canonical_targets(targets):
+    out = []
+    for t in targets or []:
+        if isinstance(t, dict):
+            row = dict(t)
+            if "price" in row:
+                row["price"] = _canonical_number(row["price"])
+            if "close_percent" in row:
+                row["close_percent"] = _canonical_share(row["close_percent"])
+            out.append(row)
+        else:
+            out.append(t)
+    return out
+
+
+def leverage_label(value) -> str:
+    """One x only: the AI reader returns leverage as written ("5x"), typed
+    input as a bare number (5). Never "5xx", never collapse a range."""
+    text = str(value).strip()
+    if text.lower().endswith(("x", "×")):
+        return text[:-1].rstrip() + "x"
+    return text + "x"
+
 
 # ---------- edit-prompt registry (reply-gated field edits) ----------
 # A field edit is a REPLY to a specific prompt message. The registry keys (chat_id, prompt_message_id)
@@ -230,19 +289,51 @@ def pid_matches(preview: Optional[Dict[str, Any]], pid: str) -> bool:
 SHARES_CHOICES = ("as_written", "equal_separate", "manual")
 
 
+def _share_decimal(target) -> Optional[Decimal]:
+    """A stated share as Decimal, or None when absent/zero/invalid in any
+    form the reader or an edit can produce (None, "", 0, "0", "0%", Decimal(0),
+    Arabic digits). A textual zero is still zero, never a stated share."""
+    if not isinstance(target, dict):
+        return None
+    value = _canonical_share(target.get("close_percent"))
+    if not isinstance(value, Decimal) or not value.is_finite() or value <= 0 or value > 100:
+        return None
+    return value
+
+
 def shares_unstated(preview: Dict[str, Any]) -> bool:
-    """Target shares were not stated at all (every close_percent absent/0)
-    and the source text does not prove written shares either."""
+    """Target shares were not stated at all (every close_percent absent/zero
+    in any form) and the source text does not prove written shares either."""
     targets = preview.get("targets") or []
     if not targets or _is_forward(preview) or preview.get("review_only") is True:
         return False
-    if any(isinstance(t, dict) and t.get("close_percent") for t in targets):
+    if any(_share_decimal(t) is not None for t in targets):
         return False
-    try:
-        prices = [Decimal(str(t["price"])) for t in targets if isinstance(t, dict)]
-    except (KeyError, ArithmeticError, TypeError, ValueError):
+    prices = [price for price in (_canonical_number(t.get("price")) if isinstance(t, dict) else None
+                                  for t in targets) if isinstance(price, Decimal)]
+    if len(prices) != len(targets):
         return False
     return bool(prices) and _written_target_shares(preview, prices) is None
+
+
+def manual_shares_complete(preview: Dict[str, Any]) -> bool:
+    """Manual completion is complete only when every target carries an
+    explicit positive share the analyst entered, totalling at most 100.
+    Choosing "manual" alone completes nothing."""
+    targets = preview.get("targets") or []
+    if not targets:
+        return False
+    shares = [_share_decimal(t) for t in targets]
+    return all(v is not None for v in shares) and sum(shares, Decimal(0)) <= 100
+
+
+def shares_choice_satisfied(preview: Dict[str, Any]) -> bool:
+    choice = preview.get("shares_choice")
+    if choice in ("as_written", "equal_separate"):
+        return True
+    if choice == "manual":
+        return manual_shares_complete(preview)
+    return False
 
 
 def preview_blockers(preview: Dict[str, Any]) -> List[str]:
@@ -272,7 +363,12 @@ def preview_blockers(preview: Dict[str, Any]) -> List[str]:
         blockers.append("سعر السوق الحالي يناقض مستويات النص المكتوبة — صحّح المستويات أو أدخل سعر دخول صريحاً قبل الاعتماد")
     blockers.extend(preview.get("inference_conflicts") or [])
     blockers.extend(_level_blockers(preview))
-    if shares_unstated(preview) and preview.get("shares_choice") not in SHARES_CHOICES:
+    if preview.get("shares_choice") == "manual" and not manual_shares_complete(preview) \
+            and not _is_forward(preview) and preview.get("review_only") is not True:
+        blockers.append("اخترت إكمال الحصص يدوياً ولم تُدخلها بعد: اكتب حصة موجبة لكل هدف "
+                        "من «تعديل القيم» (مجموعها لا يتجاوز 100%)، أو اختر «كما كُتبت» "
+                        "أو «سيناريو متساوٍ منفصل». لن تُستبدل الحصص بـ0% و100% قبل إدخالك.")
+    elif shares_unstated(preview) and not shares_choice_satisfied(preview):
         blockers.append("حصص الأهداف غير مذكورة: اختر صراحة من أزرار الحصص أسفل المعاينة "
                         "(كما كُتبت ببقية معلنة، أو سيناريو متساوٍ منفصل خارج المقام، أو إكمال يدوي). "
                         "لن تُستبدل الحصص بـ0% و100% قبل اختيارك.")
@@ -344,13 +440,21 @@ def seed_draft_from_preview(preview: Dict[str, Any]) -> Dict[str, Any]:
     # Unstated shares stay exactly as written after the analyst's explicit
     # choice (as-written remainder / equal scenario outside the denominator /
     # manual completion). Nothing is substituted with 0%/100% here.
-    _targets = preview["targets"]
+    if preview.get("shares_choice") == "manual" and not manual_shares_complete(preview):
+        raise ValueError("حصص الأهداف اليدوية غير مكتملة: اكتب حصة موجبة لكل هدف قبل الاعتماد.")
+    _targets = _canonical_targets(preview["targets"])
+    for _t in _targets:
+        # Draft targets travel into a JSON column: shares must be JSON
+        # numbers (or null when unstated), never Decimal.
+        _share = _t.get("close_percent")
+        if isinstance(_share, Decimal):
+            _t["close_percent"] = int(_share) if _share == _share.to_integral_value() else float(_share)
     draft: Dict[str, Any] = {
         "input_mode": "text_signal",
         "asset": str(preview["asset"]).strip().upper(),
         "side": str(preview["side"]).strip().upper(),
-        "entry": preview["entry"],
-        "stop_loss": preview["stop_loss"],
+        "entry": _canonical_number(preview["entry"]),
+        "stop_loss": _canonical_number(preview["stop_loss"]),
         "targets": _targets,
         "market": "Spot" if _is_spot(preview) else "Futures",
         "order_type": str(preview["order_type"]).strip().upper(),
@@ -698,9 +802,14 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
         lines.extend(f"الهدف {i} TP{i}: {_fmt_targets([target])}" for i, target in enumerate(targets, 1))
         if not targets:
             lines.append("الأهداف: غير مذكورة في النص — أضفها من «تعديل القيم» قبل الاعتماد.")
-        if shares_unstated(preview):
+        if shares_unstated(preview) or (preview.get("shares_choice") == "manual"
+                                         and not manual_shares_complete(preview)):
             choice = preview.get("shares_choice")
             lines.append(
+                "⚠️ اخترت إكمال الحصص يدوياً ولم تُدخلها بعد. اكتب حصة موجبة لكل هدف من "
+                "«تعديل القيم» قبل الاعتماد، أو اختر «كما كُتبت» أو «سيناريو متساوٍ منفصل». "
+                "لن تُستبدل بـ0% و100% قبل إدخالك."
+                if choice == "manual" else
                 "⚠️ حصص الأهداف غير مذكورة في النص. اختر صراحة قبل الاعتماد: "
                 "«كما كُتبت» تبقى الحصص غير مذكورة والبقية معلنة عند الهدف الأخير، "
                 "أو «سيناريو متساوٍ منفصل» خارج مقام النتيجة الرسمية، أو «إكمال يدوي» تكتب الحصص بنفسك. "
@@ -714,9 +823,9 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
     if not historical_labels or _has_leverage(preview):
         label = "الرافعة \u2066Leverage\u2069" if historical_labels else "الرافعة"
         if _has_leverage(preview):
-            lines.append(f"{label}: <b>{_fmt(str(preview['leverage']) + 'x')}</b>")
+            lines.append(f"{label}: <b>{_fmt(leverage_label(preview['leverage']))}</b>")
     if not historical_labels or preview.get("notes"):
-        lines.append(f"الملاحظات: {preview.get('notes') or 'لا ملاحظات'}" + (" (طويلة: محفوظة كاملة في سجل التوصية، لا في وجه القناة)" if len(str(preview.get('notes') or '')) > 300 else ""))
+        lines.append(f"الملاحظات: {_h(str(preview.get('notes') or 'لا ملاحظات'))}" + (" (طويلة: محفوظة كاملة في سجل التوصية، لا في وجه القناة)" if len(str(preview.get('notes') or '')) > 300 else ""))
     if review_only:
         from capitalguard.interfaces.telegram.presentation_adapter import _review_card_fields, structured_review_card_lines
         lines.extend(_h(value) for value in structured_review_card_lines(structure))
@@ -741,7 +850,7 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
     elif not review_only:
         lines.append("")
         lines.append("اضغط «متابعة» لتتبّع هذه التوصية من وقت نشرها الأصلي (لا تُنشر)." if fwd
-                     else "هذه معاينة واحدة: اعتمادها يفتح اختيار القنوات على البطاقة نفسها كما ستُنشر حرفياً. "
+                     else "هذه معاينة واحدة: اعتمادها يفتح اختيار القنوات على وجه البطاقة كما ستُنشر بقيمه حرفياً، ويُضاف عند التسليم رقمها ورابط قناتها. "
                           "تنتهي خلال 10 دقائق، وبعدها تُحفظ مسودتك وتستأنفها دون إعادة إدخال.")
     return "\n".join(lines)
 
@@ -804,7 +913,9 @@ def preview_keyboard(preview: Dict[str, Any]) -> InlineKeyboardMarkup:
             [InlineKeyboardButton("🔁 إعادة المحاكاة", callback_data=f"txtrec:rr:{pid}"),
              InlineKeyboardButton("👁️ متابعة", callback_data=f"txtrec:fw:{pid}")], [cancel_btn]])
     share_rows = []
-    if shares_unstated(preview) and preview.get("shares_choice") not in SHARES_CHOICES:
+    if (shares_unstated(preview) or (preview.get("shares_choice") == "manual"
+                                      and not manual_shares_complete(preview))) \
+            and not shares_choice_satisfied(preview):
         share_rows = [
             [InlineKeyboardButton("حصص كما كُتبت ببقية معلنة", callback_data=f"txtrec:sh:as_written:{pid}")],
             [InlineKeyboardButton("سيناريو متساوٍ منفصل خارج المقام", callback_data=f"txtrec:sh:equal_separate:{pid}")],
@@ -927,8 +1038,9 @@ async def build_preview_from_text(raw_text: str, user_id: int, message_id: Optio
         data["stop_direction"] = stated_close["direction"]
     preview = new_preview_state(raw_text, data, message_id, message_date)
     preview["order_type"] = stated_order_type
-    scalar_entry = str(preview.get("entry") or "")
-    if (stated_order_type is None and not draft_order_type_mentioned(raw_text) and re.fullmatch(r'\d+(?:\.\d+)?', scalar_entry)
+    scalar_entry = _canonical_number(preview.get("entry"))
+    if (stated_order_type is None and not draft_order_type_mentioned(raw_text)
+            and isinstance(scalar_entry, Decimal) and scalar_entry.is_finite() and scalar_entry > 0
             and not any(preview.get(k) for k in ('entry_high','entry_terms','entry_unread'))
             and str(preview.get('entry_kind') or '').upper() not in ('MARKET','ZONE')):
         preview['order_type'] = 'LIMIT'
@@ -1277,7 +1389,7 @@ def render_forward_text(preview: Dict[str, Any]) -> str:
         lines.append(f"Entry: {preview.get('entry')}")
     lines.append(f"SL: {preview.get('stop_loss')}")
     if preview.get("leverage") not in (None, "", 0):
-        lines.append(f"Leverage: {preview['leverage']}x")
+        lines.append(f"Leverage: {leverage_label(preview['leverage'])}")
     for i, t in enumerate(preview.get("targets") or [], start=1):
         price = t.get("price") if isinstance(t, dict) else t
         share = t.get("close_percent") if isinstance(t, dict) else None

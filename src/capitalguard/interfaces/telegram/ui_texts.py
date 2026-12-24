@@ -1851,9 +1851,14 @@ def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[
     )
     try:
         face = build_channel_face_text(rec)
-    except Exception:
-        face = f"🛡️ #توصية · #{_h(draft.get('asset'))} · {_h(draft.get('side'))}"
-    lines = ["🔎 <b>معاينة واحدة — هذا ما سيُنشر حرفياً</b>", "", face, "",
+    except Exception as exc:
+        # A header-only fallback is not the channel face: claiming literal
+        # publication over it, with normal publish buttons, would publish
+        # something the analyst never saw. Fail visibly, publish nothing.
+        raise CardBuildError(type(exc).__name__) from exc
+    lines = ["🔎 <b>معاينة واحدة — وجه البطاقة كما سيُنشر بقيمه حرفياً</b>",
+             "يُضاف عند التسليم فقط: رقم التوصية في القناة ورابط قناتها، "
+             "لأنهما لا يوجدان قبل النشر.", "", face, "",
              "━━━━━━━━━━━━━━"]
     if draft.get('reading_source') == 'local_fallback':
         lines.append("⚠️ تعذّر مزوّد الذكاء فهذه قراءة أولية غير معتمدة — راجع كل قيمة قبل الاعتماد.")

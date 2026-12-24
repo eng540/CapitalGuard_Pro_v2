@@ -937,9 +937,20 @@ async def show_review_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
     paper = _is_paper_breakout(draft, context)
     notes = draft.get('notes') or ''
     notes_in_messages = len(notes) > 300
-    card = build_review_text_with_price(
-        draft, preview_price, notes_in_messages=notes_in_messages, paper_only=paper,
-    )
+    try:
+        card = build_review_text_with_price(
+            draft, preview_price, notes_in_messages=notes_in_messages, paper_only=paper,
+        )
+    except Exception as exc:
+        # No literal face, no publish buttons: the signed staging is retired
+        # so nothing can be confirmed from a card that was never shown.
+        for key in (_FIXED_REVIEW_KEY, _MARKET_REVIEW_KEY, 'token'):
+            draft.pop(key, None)
+        log.warning('Review face could not be built (%s)', type(exc).__name__)
+        await message.reply_text(
+            'تعذّر بناء وجه البطاقة كما سيُنشر، فلم تُعرض معاينة ولم يُتح النشر. '
+            'لم تُحفظ توصية؛ مسودتك باقية، أعد المحاولة أو عدّل القيم.')
+        return AWAITING_PRICES
     fixed_review = draft.get(_FIXED_REVIEW_KEY)
     if fixed_review:
         reviewed = fixed_review['preview']

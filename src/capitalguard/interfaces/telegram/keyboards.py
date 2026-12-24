@@ -293,10 +293,9 @@ async def build_open_recs_keyboard(
             card_lines = []
             identity_text = display_ref_or_unavailable(
                 getattr(item, 'display_ref', None), getattr(item, 'public_ref', None))
-            channel_codes = getattr(item, 'channel_codes', None) or []
-            single_channel = getattr(item, 'channel_code', None)
+            # A channel code is an internal identity, never a title substitute.
             channel_text = (getattr(item, 'channel_title', None) or getattr(item, 'channel_name', None)
-                            or (', '.join(channel_codes) if channel_codes else single_channel))
+                            or "قناة غير مسماة")
             channel_line = f"القناة: {channel_text}" if channel_text else None
             _status_ar = {"ACTIVE": "مفعّلة", "WATCHLIST": "بانتظار الدخول", "CLOSED": "مغلقة"}.get(
                 str(getattr(item, 'unified_status', '') or ''), "حالة غير مصنفة")

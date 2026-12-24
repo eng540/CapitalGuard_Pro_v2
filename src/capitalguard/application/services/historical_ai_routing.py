@@ -84,7 +84,7 @@ def _dec(value: Any) -> Optional[Decimal]:
     if value is None or isinstance(value, bool):
         return None
     try:
-        d = Decimal(str(value).replace(",", "").strip())
+        d = Decimal(str(value).translate(str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")).replace(",", "").replace("_", "").strip())
     except (InvalidOperation, ValueError):
         return None
     return d if d.is_finite() and d > 0 else None

@@ -110,9 +110,16 @@ def test_shares_unstated_blocks_until_explicit_choice():
     assert tsh.shares_unstated(preview)
     blockers = tsh.preview_blockers(preview)
     assert any("حصص" in b for b in blockers)
-    for choice in tsh.SHARES_CHOICES:
+    for choice in ("as_written", "equal_separate"):
         chosen = {**preview, "shares_choice": choice}
         assert not any("حصص" in b for b in tsh.preview_blockers(chosen)), choice
+    # Manual alone completes nothing: the blocker stays until shares are entered.
+    manual = {**preview, "shares_choice": "manual"}
+    assert any("حصص" in b for b in tsh.preview_blockers(manual))
+    entered = {**preview, "shares_choice": "manual",
+               "targets": [{"price": "99000", "close_percent": 50},
+                           {"price": "101000", "close_percent": 50}]}
+    assert not any("حصص" in b for b in tsh.preview_blockers(entered))
     assert tsh.PREVIEW_TTL_SECONDS == 600
 
 
@@ -123,7 +130,7 @@ def test_preview_is_channel_face_literally():
              "targets": [{"price": "99000", "close_percent": "50"},
                          {"price": "101000", "close_percent": "50"}]}
     text = build_review_text_with_price(draft)
-    assert "معاينة واحدة" in text and "حرفياً" in text
+    assert "معاينة واحدة" in text and "حرفياً" in text and "يُضاف عند التسليم" in text
     assert "BTCUSDT" in text and ("99000" in text or "99,000" in text) and ("101000" in text or "101,000" in text)
     assert "10 دقائق" in text
     assert not FORBIDDEN.search(text)
@@ -139,10 +146,11 @@ def test_publication_and_pin_receipts():
     bad = pf.publication_receipt(asset="BTCUSDT", side="LONG", channel_title="قناتي",
                                  delivered=False, reason="رفضت القناة النشر")
     assert "قناتي" in bad and "رفضت القناة" in bad and "الخطوة" in bad
-    pin = pf.pin_receipt(asset="BTCUSDT", channel_title="قناتي",
-                         link="https://t.me/mychan/42", status_label="مفعّلة",
-                         qualified_ref="CG-2026-0001")
+    pin = pf.activation_receipt(asset="BTCUSDT", channel_title="قناتي",
+                                link="https://t.me/mychan/42", status_label="مفعّلة",
+                                qualified_ref="CG-2026-0001")
     assert "قناتي" in pin and "CG-2026-0001" in pin and "https://t.me/mychan/42" in pin
+    assert "حُفظت" in pin and "مراقبتها" in pin and "ثُبّتت" not in pin
 
 
 def test_measurement_card_no_internal_sections_or_codes():

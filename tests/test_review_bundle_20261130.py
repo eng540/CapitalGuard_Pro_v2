@@ -109,7 +109,7 @@ def test_duplicate_label_failure_leaves_items_unlabeled():
 def test_pin_success_message_is_html_and_escapes():
     from capitalguard.application.services.creation_service import build_pin_success_message
     m = build_pin_success_message("BTC<USDT", "ACTIVE", "▶️")
-    assert "<b>تم تثبيت التوصية</b>" in m and "<b>مفعّلة</b>" in m and "ACTIVE" not in m
+    assert "حُفظت توصية" in m and "مراقبتها" in m and "مفعّلة" in m and "ACTIVE" not in m and "BTC<USDT" not in m
     assert "**" not in m
     assert "BTC&lt;USDT" in m and "BTC<USDT" not in m
 

@@ -64,10 +64,11 @@ logger = logging.getLogger(__name__)
 
 def build_pin_success_message(asset, status_str, state_emoji, *, channel_title=None,
                               post_link=None, qualified_ref=None) -> str:
-    """Pin/activation receipt: asset, channel, state, link, qualified ref."""
+    """Saved-and-monitoring receipt (DB commit + monitoring index; no
+    Telegram pin is performed here): asset, channel, state, link, ref."""
     label = {"ACTIVE": "مفعّلة", "PENDING": "بانتظار الدخول"}.get(str(status_str), "محفوظة")
-    from capitalguard.interfaces.telegram.private_face import pin_receipt
-    return pin_receipt(asset=str(asset), channel_title=channel_title, link=post_link,
+    from capitalguard.interfaces.telegram.private_face import activation_receipt
+    return activation_receipt(asset=str(asset), channel_title=channel_title, link=post_link,
                        status_label=f"{state_emoji} {label}", qualified_ref=qualified_ref)
 
 
@@ -88,7 +89,13 @@ def _to_decimal(value: Any, default: Decimal = Decimal('0')) -> Decimal:
     if value is None:
         return default
     try:
-        d = Decimal(str(value))
+        # Provider/formatted forms of the same value ("47,000", Arabic-Indic
+        # digits) are that value, not zero: silently defaulting them made a
+        # good price fail as "not a positive finite Decimal".
+        text = str(value).strip().translate(
+            str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+        ).replace(",", "").replace("_", "").replace(" ", "")
+        d = Decimal(text)
         return d if d.is_finite() else default
     except (InvalidOperation, TypeError, ValueError):
         return default

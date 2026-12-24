@@ -32,7 +32,7 @@ def _run(state, text="stray"):
                 q.message = SimpleNamespace(chat_id=1, message_id=2)
                 asyncio.run(mh.PortfolioController.handle_edit_confirm(
                     SimpleNamespace(callback_query=q), ctx, MagicMock(),
-                    SimpleNamespace(telegram_user_id=UID), TypedCallback.parse("mgmt:confirm_edit:4242")))
+                    SimpleNamespace(telegram_user_id=UID), TypedCallback.parse(f"mgmt:confirm_edit:4242:{ctx.user_data['last_input_state']['edit_token']}")))
         except Exception:
             pass
     return ctx, life, msg
@@ -131,7 +131,7 @@ def _reply_path(state, text="new notes"):
                     q.message = SimpleNamespace(chat_id=1, message_id=2)
                     await mh.PortfolioController.handle_edit_confirm(
                         SimpleNamespace(callback_query=q), ctx, MagicMock(),
-                        SimpleNamespace(telegram_user_id=UID), TypedCallback.parse("mgmt:confirm_edit:4242"))
+                        SimpleNamespace(telegram_user_id=UID), TypedCallback.parse(f"mgmt:confirm_edit:4242:{ctx.user_data['last_input_state']['edit_token']}"))
             except Exception:
                 pass
     asyncio.run(both())

@@ -28,9 +28,16 @@ class PreviewBindingError(ValueError):
     """The confirmation did not match a fresh preview of the same content."""
 
 
+_AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+
+
 def _decimal_identity(value) -> str:
+    # A share the author never stated stays explicitly unstated in the signed
+    # content (distinct from a written 0); it must not make signing fail.
+    if value is None:
+        return "unstated"
     try:
-        number = Decimal(str(value))
+        number = Decimal(str(value).strip().translate(_AR_DIGITS).replace(",", "").replace("_", "").replace(" ", ""))
     except InvalidOperation as exc:
         raise PreviewBindingError("invalid numeric content") from exc
     if not number.is_finite():

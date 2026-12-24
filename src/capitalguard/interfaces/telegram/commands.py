@@ -577,21 +577,137 @@ def _pending_upgrade(session, telegram_user_id):
             .order_by(AnalystUpgradeRequest.id.desc()).first())
 
 
+def _upgrade_decision_keyboard(request_id):
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ موافقة", callback_data=f"upgrade:ok:{request_id}"),
+        InlineKeyboardButton("❌ رفض بسبب", callback_data=f"upgrade:no:{request_id}"),
+    ]])
+
+
+def _upgrade_notice_text(row):
+    uname = f"@{row.requester_username}" if getattr(row, "requester_username", None) else "بلا اسم مستخدم"
+    return (
+        "📥 <b>طلب ترقية إلى محلل</b>\n"
+        f"الاسم: {_h(row.requester_name or 'غير مذكور')} · {_h(uname)}\n"
+        "الطلب محفوظ ويبقى حتى قرارك. الرفض يتطلب سبباً مسجلاً يصل صاحبه.\n"
+        "كل الطلبات المعلقة في /upgrade_requests."
+    )
+
+
+async def _deliver_upgrade_notice(bot, request_id) -> bool:
+    """One durable owner-notice attempt. The row records the attempt and,
+    on failure, the next retry time; ``owner_notified_at`` is set only by a
+    send that actually succeeded, so redelivery never duplicates a notice
+    the owner already received and never loses one he did not."""
+    from datetime import datetime, timedelta, timezone
+    from capitalguard.infrastructure.db.models import AnalystUpgradeRequest
+    from capitalguard.infrastructure.db.uow import session_scope
+    admin_id = _upgrade_admin_chat_id()
+    if admin_id is None:
+        return False
+    with session_scope() as session:
+        row = session.get(AnalystUpgradeRequest, request_id)
+        if row is None or row.status != "pending":
+            return False
+        if row.owner_notified_at is not None:
+            return True
+        row.owner_notice_attempts = (row.owner_notice_attempts or 0) + 1
+        text, kb = _upgrade_notice_text(row), _upgrade_decision_keyboard(row.id)
+    try:
+        await bot.send_message(chat_id=admin_id, text=text, parse_mode="HTML", reply_markup=kb)
+    except Exception as exc:
+        log.warning("upgrade request notice not delivered: error_type=%s", type(exc).__name__)
+        with session_scope() as session:
+            row = session.get(AnalystUpgradeRequest, request_id)
+            if row is not None and row.status == "pending" and row.owner_notified_at is None:
+                delay = min(60 * (2 ** min(row.owner_notice_attempts or 1, 6)), 3600)
+                row.owner_notice_next_at = datetime.now(timezone.utc) + timedelta(seconds=delay)
+        return False
+    with session_scope() as session:
+        row = session.get(AnalystUpgradeRequest, request_id)
+        if row is not None and row.status == "pending":
+            row.owner_notified_at = datetime.now(timezone.utc)
+            row.owner_notice_next_at = None
+    return True
+
+
+async def deliver_pending_upgrade_notices(bot, *, limit=20) -> int:
+    """Redelivery sweep: every pending request whose owner notice never
+    landed (and whose retry time is due) is sent again. Safe to call on
+    owner entry points; a delivered notice is never resent."""
+    from datetime import datetime, timezone
+    from capitalguard.infrastructure.db.models import AnalystUpgradeRequest
+    from capitalguard.infrastructure.db.uow import session_scope
+    now = datetime.now(timezone.utc)
+    with session_scope() as session:
+        ids = [row.id for row in session.query(AnalystUpgradeRequest)
+               .filter(AnalystUpgradeRequest.status == "pending",
+                       AnalystUpgradeRequest.owner_notified_at.is_(None))
+               .order_by(AnalystUpgradeRequest.id.asc()).limit(limit).all()
+               if row.owner_notice_next_at is None
+               or (row.owner_notice_next_at.replace(tzinfo=timezone.utc)
+                   if row.owner_notice_next_at.tzinfo is None else row.owner_notice_next_at) <= now]
+    delivered = 0
+    for request_id in ids:
+        if await _deliver_upgrade_notice(bot, request_id):
+            delivered += 1
+    return delivered
+
+
+async def upgrade_requests_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """The owner's pending list: every undecided request, each with its own
+    decision buttons, whether or not its first notice landed."""
+    from capitalguard.infrastructure.db.models import AnalystUpgradeRequest
+    from capitalguard.infrastructure.db.uow import session_scope
+    admin_id = _upgrade_admin_chat_id()
+    if admin_id is None or update.effective_user is None or update.effective_user.id != admin_id:
+        await update.message.reply_html(pf.admin_only_refusal())
+        return
+    await deliver_pending_upgrade_notices(context.bot)
+    with session_scope() as session:
+        rows = (session.query(AnalystUpgradeRequest)
+                .filter(AnalystUpgradeRequest.status == "pending")
+                .order_by(AnalystUpgradeRequest.id.asc()).all())
+        snapshot = [(row.id, _upgrade_notice_text(row), row.owner_notified_at is not None)
+                    for row in rows]
+    if not snapshot:
+        await update.message.reply_text("لا طلبات ترقية معلقة الآن.")
+        return
+    await update.message.reply_text(f"طلبات الترقية المعلقة: {len(snapshot)}")
+    for request_id, text, notified in snapshot:
+        suffix = "" if notified else "\n(لم يصل إشعار هذا الطلب قبل هذه القائمة؛ قرارك من هنا يكفي.)"
+        await update.message.reply_html(text + suffix,
+                                        reply_markup=_upgrade_decision_keyboard(request_id))
+
+
 @uow_transaction
 @require_active_user
 async def request_analyst_upgrade(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
     if db_user.user_type == UserType.ANALYST:
         await update.message.reply_html(UPGRADE_ALREADY_AR)
         return
-    if _pending_upgrade(db_session, db_user.telegram_user_id) is not None:
+    pending = _pending_upgrade(db_session, db_user.telegram_user_id)
+    if pending is not None and pending.owner_notified_at is not None:
         await update.message.reply_html(UPGRADE_WAIT_AR)
+        return
+    if pending is not None:
+        # Saved but the owner notice never landed: resubmission is the
+        # redelivery trigger, never a rejection.
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton(
+            "📨 إعادة إرسال إشعار الطلب إلى المالك", callback_data="upgrade:request")]])
+        await update.message.reply_html(
+            "📨 طلبك محفوظ وقائم، وتعذّر إشعار المالك به حتى الآن. اضغط الزر لإعادة "
+            "إرسال الإشعار؛ لن يُنشأ طلب ثانٍ ولن يضيع طلبك.", reply_markup=kb)
         return
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("📨 إرسال طلب الترقية", callback_data="upgrade:request")]])
     await update.message.reply_html(UPGRADE_INFO_AR, reply_markup=kb)
 
 
 async def upgrade_request_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Persist the request first (durable), then notify the owner once."""
+    """Persist the request first (durable, one pending per user by database
+    constraint), then deliver the owner notice; a failed send stays on the
+    row for redelivery and resubmission retries it."""
+    from sqlalchemy.exc import IntegrityError
     from capitalguard.infrastructure.db.models import AnalystUpgradeRequest
     from capitalguard.infrastructure.db.uow import session_scope
     query = update.callback_query
@@ -601,39 +717,46 @@ async def upgrade_request_callback(update: Update, context: ContextTypes.DEFAULT
     if admin_id is None:
         await query.edit_message_text(UPGRADE_NO_ADMIN_AR, parse_mode="HTML")
         return
+    request_id = None
     with session_scope() as session:
         account = UserRepository(session).find_by_telegram_id(user.id)
         if account is not None and account.user_type == UserType.ANALYST:
             await query.edit_message_text(UPGRADE_ALREADY_AR, parse_mode="HTML")
             return
-        if _pending_upgrade(session, user.id) is not None:
-            await query.edit_message_text(UPGRADE_WAIT_AR, parse_mode="HTML")
-            return
-        row = AnalystUpgradeRequest(telegram_user_id=user.id, status="pending")
-        session.add(row)
-        session.flush()
-        request_id = row.id
-    uname = f"@{user.username}" if getattr(user, "username", None) else "بلا اسم مستخدم"
-    text = (
-        "📥 <b>طلب ترقية إلى محلل</b>\n"
-        f"الاسم: {_h(user.first_name)} · {_h(uname)}\n"
-        "الطلب محفوظ ويبقى حتى قرارك. الرفض يتطلب سبباً مسجلاً يصل صاحبه."
-    )
-    kb = InlineKeyboardMarkup([[
-        InlineKeyboardButton("✅ موافقة", callback_data=f"upgrade:ok:{request_id}"),
-        InlineKeyboardButton("❌ رفض بسبب", callback_data=f"upgrade:no:{request_id}"),
-    ]])
-    try:
-        await context.bot.send_message(chat_id=admin_id, text=text, parse_mode="HTML", reply_markup=kb)
-    except Exception as exc:
-        # The durable request stands; the owner sees it on next review. Tell
-        # the requester the truth: saved, notification retry is ours.
-        log.warning("upgrade request notice not delivered: error_type=%s", type(exc).__name__)
+        pending = _pending_upgrade(session, user.id)
+        if pending is not None:
+            if pending.owner_notified_at is not None:
+                await query.edit_message_text(UPGRADE_WAIT_AR, parse_mode="HTML")
+                return
+            request_id = pending.id  # retry the undelivered notice below
+        else:
+            row = AnalystUpgradeRequest(
+                telegram_user_id=user.id, status="pending",
+                requester_name=(getattr(user, "first_name", None) or "")[:128] or None,
+                requester_username=(getattr(user, "username", None) or "")[:64] or None)
+            session.add(row)
+            try:
+                session.flush()
+                request_id = row.id
+            except IntegrityError:
+                # The one-pending constraint won a race: adopt the row that
+                # exists instead of creating a second pending request.
+                session.rollback()
+                pending = _pending_upgrade(session, user.id)
+                if pending is None:
+                    raise
+                if pending.owner_notified_at is not None:
+                    await query.edit_message_text(UPGRADE_WAIT_AR, parse_mode="HTML")
+                    return
+                request_id = pending.id
+    if await _deliver_upgrade_notice(context.bot, request_id):
+        await query.edit_message_text(UPGRADE_SENT_AR, parse_mode="HTML")
+    else:
         await query.edit_message_text(
-            "📨 حُفظ طلب الترقية، وتعذّر إشعار المالك لحظياً؛ سيظهر له عند مراجعته. يبقى طلبك قائماً حتى القرار.",
+            "📨 حُفظ طلب الترقية، وتعذّر إشعار المالك لحظياً. الإشعار محفوظ وسيُعاد "
+            "إرساله تلقائياً، ويظهر طلبك في قائمة المالك المعلقة؛ يبقى قائماً حتى القرار، "
+            "وإعادة الضغط هنا تعيد محاولة الإشعار دون طلب ثانٍ.",
             parse_mode="HTML")
-        return
-    await query.edit_message_text(UPGRADE_SENT_AR, parse_mode="HTML")
 
 
 UPGRADE_REJECT_REASONS = {
@@ -1239,6 +1362,11 @@ async def start_cmd(update, context, *args, **kwargs):
 
 async def _admin_panel_entry(update, context):
     from .admin_commands import admin_panel_cmd
+    # Owner entry point: redeliver any upgrade notice that never landed.
+    try:
+        await deliver_pending_upgrade_notices(context.bot)
+    except Exception as exc:
+        log.warning("upgrade notice sweep failed: error_type=%s", type(exc).__name__)
     await admin_panel_cmd(update, context)
 
 
@@ -1260,6 +1388,7 @@ def register_commands(app: Application):
     
     app.add_handler(CallbackQueryHandler(verify_subscription_callback, pattern="^verify_sub$"))
     app.add_handler(CommandHandler("upgrade", request_analyst_upgrade))
+    app.add_handler(CommandHandler("upgrade_requests", upgrade_requests_cmd))
     app.add_handler(CallbackQueryHandler(upgrade_request_callback, pattern="^upgrade:request$"))
     app.add_handler(CallbackQueryHandler(upgrade_decision_callback, pattern=r"^upgrade:(ok|no):\d+(:[a-z]+)?$"))
     app.add_handler(CallbackQueryHandler(private_face_callback, pattern=r"^pf:(help|newrec)$"))
@@ -1269,4 +1398,11 @@ def register_commands(app: Application):
     app.add_handler(MessageHandler(filters.Regex(r"^📱 محفظة الويب$"), portfolio_webapp_handler))
     app.add_handler(MessageHandler(filters.Regex(r"^🎓 طلب الترقية إلى محلل$"), request_analyst_upgrade))
     app.add_handler(MessageHandler(filters.Regex(r"^🛠️ لوحة الإدارة$"), _admin_panel_entry))
+    # Reply keyboards already on clients keep their old labels until the
+    # client refreshes; the old labels stay working aliases, never dead.
+    app.add_handler(MessageHandler(filters.Regex(r"^📚 /commands$"), commands_cmd))
+    app.add_handler(MessageHandler(filters.Regex(r"^📂 My Portfolio$"), portfolio_command_entry))
+    app.add_handler(MessageHandler(filters.Regex(r"^📱 Web Portfolio$"), portfolio_webapp_handler))
+    app.add_handler(MessageHandler(filters.Regex(r"^💎 ترقية لمحلل \(Upgrade\)$"), request_analyst_upgrade))
+    app.add_handler(MessageHandler(filters.Regex(r"^🛠️ /admin$"), _admin_panel_entry))
 #--- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/interfaces/telegram/commands.py ---

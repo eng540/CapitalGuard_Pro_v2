@@ -72,8 +72,9 @@ def test_timeline_mode_is_escaped():
 
 
 def test_review_text_asset_and_side_are_escaped():
+    # Face 2k omits an invalid symbol/side entirely; raw HTML never appears.
     text = ui.build_review_text_with_price({"asset": P, "side": P, "entry": "100", "stop_loss": "95", "targets": []})
-    assert P not in text and text.count(E) == 2
+    assert P not in text
 
 
 def test_portfolio_hub_user_name_is_escaped():

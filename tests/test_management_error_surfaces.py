@@ -51,7 +51,7 @@ async def _text_input(monkeypatch, exc, caplog):
         confirm = types.SimpleNamespace(callback_query=types.SimpleNamespace(
             answer=_answer, edit_message_text=_edit, message=types.SimpleNamespace(chat_id=1, message_id=1)))
         await mh.PortfolioController.handle_edit_confirm(
-            confirm, ctx, None, user, TypedCallback.parse("mgmt:confirm_edit:1"))
+            confirm, ctx, None, user, TypedCallback.parse(f"mgmt:confirm_edit:1:{ctx.user_data['last_input_state']['edit_token']}"))
     return replies
 
 

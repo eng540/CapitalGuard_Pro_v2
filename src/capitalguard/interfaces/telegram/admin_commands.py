@@ -85,6 +85,7 @@ async def admin_panel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         "<code>/grantaccess &lt;telegram_user_id&gt;</code> — منح الوصول\n"
         "<code>/revokeaccess &lt;telegram_user_id&gt;</code> — سحب الوصول\n"
         "<code>/makeanalyst &lt;telegram_user_id&gt;</code> — ترقية إلى محلل\n"
+        "<code>/upgrade_requests</code> — طلبات الترقية المعلقة وقرارها\n"
         "<code>/grantalpha &lt;telegram_user_id&gt; &lt;FEATURES&gt;</code> — منح Alpha مجاني\n"
         "<code>/setplan &lt;telegram_user_id&gt; &lt;FREE|PRO|ANALYST&gt; [days]</code> — تعيين خطة (بدون دفع)\n"
         "<code>/planusage &lt;telegram_user_id&gt;</code> — عرض الخطة والاستخدام\n\n"
