@@ -422,8 +422,6 @@ async def build_open_recs_keyboard(
                     continue
                 if re.fullmatch(r"CH-[0-9]{6,}", _cleaned, re.IGNORECASE):
                     continue
-                if re.fullmatch(r"-100\d{6,}", _cleaned):
-                    continue
                 channel_text = _cleaned
                 break
             channel_line = f"القناة: {channel_text}" if channel_text else "قناة غير مسماة"

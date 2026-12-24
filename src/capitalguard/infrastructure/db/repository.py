@@ -332,14 +332,17 @@ class RecommendationRepository:
         except: return default
 
     @staticmethod
-    def _first_title(candidates: Any) -> Optional[str]:
-        # A stored title equal to a Telegram channel id sample
-        # (-100…) is an identifier, never a channel name; skipping
-        # it lets a legitimate same-identity title behind it win.
+    def _first_title(candidates: Any, trusted_ids: Any = ()) -> Optional[str]:
+        # A stored title equal to the trusted Telegram id of the
+        # identity concerned is an identifier, never a name; a
+        # merely id-shaped but different title is legitimate and
+        # preserved.  Skipping the exact id lets a legitimate
+        # same-identity title behind it win.
+        _ids = {str(v).strip() for v in trusted_ids
+                if v is not None and str(v).strip()}
         return next((str(t).strip() for t in candidates
                      if t is not None and str(t).strip()
-                     and not re.fullmatch(r"-100\d{6,}", str(t).strip())),
-                    None)
+                     and str(t).strip() not in _ids), None)
 
     @staticmethod
     def _identity_matches(a_tg: Any, a_catalog: Any,
@@ -403,7 +406,11 @@ class RecommendationRepository:
         elif len(refs) == 1:
             candidates.append(getattr(
                 getattr(refs[0], 'channel_catalog', None), 'title', None))
-        return RecommendationRepository._first_title(candidates)
+        _trusted = [getattr(primary_channel, 'telegram_channel_id', None),
+                    getattr(catalog, 'telegram_channel_id', None)]
+        _trusted += [getattr(getattr(r, 'channel_catalog', None),
+                             'telegram_channel_id', None) for r in refs]
+        return RecommendationRepository._first_title(candidates, _trusted)
 
     @staticmethod
     def _to_entity(row: Recommendation) -> Optional[RecommendationEntity]:
@@ -625,7 +632,14 @@ class RecommendationRepository:
                     if _same_source else None,
                     getattr(source_catalog, 'title', None)
                     if _source_catalog_ok else None,
-                ])
+                ], [_watched_tg,
+                    getattr(watched_catalog, 'telegram_channel_id', None),
+                    getattr(source_channel, 'telegram_channel_id', None),
+                    getattr(source_catalog, 'telegram_channel_id', None),
+                    *[getattr(getattr(r, 'channel_catalog', None),
+                              'telegram_channel_id', None)
+                      for r in (getattr(source_recommendation,
+                                        'channel_refs', None) or [])]])
                 _code = ((getattr(watched_catalog, 'channel_code', None)
                           if _catalog_ok else None)
                          or getattr(_same_ref, 'channel_code', None)

@@ -1341,10 +1341,18 @@ async def test_tracked_trade_same_channel_identity_title_fallback(db_session):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("list_type", ["activated", "history"])
 async def test_title_equal_to_telegram_id_never_printed(list_type):
+    item = _item(channel_title="-1009610001")
+    item.channel_id = -1009610001
     card = _card(await build_open_recs_keyboard(
-        [_item(channel_title="-1009610001")], 1, _Prices(), list_type))
+        [item], 1, _Prices(), list_type))
     assert "-1009610001" not in card
     assert "غير مسماة" in card
+    # Id-shaped but different from the trusted id: legitimate.
+    other = _item(channel_title="-100990027")
+    other.channel_id = -100940027
+    card = _card(await build_open_recs_keyboard(
+        [other], 1, _Prices(), list_type))
+    assert "-100990027" in card
 
 
 @pytest.mark.asyncio
