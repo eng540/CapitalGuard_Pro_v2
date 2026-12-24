@@ -619,8 +619,7 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
                     raise ValueError("Attempt not found or has no result data.")
             except Exception as e_recover:
                 log.error(f"Failed to recover session from DB for attempt {attempt_id} ({type(e_recover).__name__}).")
-                await smart_safe_edit(context.bot, query.message.chat.id, query.message.message_id,
-                                      text="❌ Session expired or data lost. Please forward again.", reply_markup=None)
+                await _answer_once("انتهت جلسة المراجعة القديمة. أعد توجيه الرسالة الأصلية للبدء من جديد.", show_alert=True)
                 clean_parsing_conversation_state(context)
                 return ConversationHandler.END
         else:
@@ -939,6 +938,7 @@ async def save_template_confirm_handler(update: Update, context: ContextTypes.DE
             db_session.rollback()
     else:
         await query.message.reply_text("ℹ️ Template suggestion discarded.")
+    await _answer_once()
     return ConversationHandler.END
 
 # --- Historical Forward Isolation ---

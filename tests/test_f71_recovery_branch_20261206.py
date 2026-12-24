@@ -63,7 +63,7 @@ async def test_recovery_reshows_card_and_waits_for_explicit_confirmation(monkeyp
 
     # after: back to the review state, nothing created
     assert result == fh.AWAIT_REVIEW
-    edit.assert_awaited_once()
+    edit.assert_not_awaited()
     kwargs = edit.await_args.kwargs
     assert kwargs["reply_markup"] is not None
     assert "Session recovered" in kwargs["text"]
@@ -92,7 +92,7 @@ async def test_recovery_without_attempt_data_ends_conversation(monkeypatch):
 
     from telegram.ext import ConversationHandler
     assert result == ConversationHandler.END
-    edit.assert_awaited_once()
+    edit.assert_not_awaited()
 
 
 def test_recovery_card_shows_literal_share_not_rounded():
