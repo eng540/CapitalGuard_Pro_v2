@@ -1132,7 +1132,10 @@ class LifecycleService:
         fields disagreeing within a row, or a hit declaring
         another target is a target-identity conflict, likewise
         unproven; a prior target's own partial before the hit at
-        its own price remains an independent exit.
+        its own price remains an independent exit. Every stated
+        target identity (target_index, target, plan_effect.target)
+        on the hit, a prior hit, or a partial must be the integer
+        target it names: true, 1.0 or "1" never equals target 1.
 
         Returns exits (recorded partials in order, final exit appended
         only when not already recorded), final_share, append_pct (the
@@ -1234,11 +1237,8 @@ class LifecycleService:
             if is_partial or is_prior_hit:
                 # Personal trades record each earlier target exit as
                 # its TP hit amount (no separate partial event).
-                effect = data.get('plan_effect')
-                explicit_target = data.get(
-                    'target_index', data.get('target'))
-                if explicit_target is None and isinstance(effect, dict):
-                    explicit_target = effect.get('target')
+                identities = _target_identities(data)
+                explicit_target = identities[0] if identities else None
                 exit_rows.append({
                     'id': event.id or 0,
                     'type': event.event_type,
@@ -1246,7 +1246,7 @@ class LifecycleService:
                     'revision': data.get('revision'),
                     'sequence': data.get('sequence'),
                     'explicit_target': explicit_target,
-                    'identities': _target_identities(data),
+                    'identities': identities,
                     'price': data.get('contract_price',
                                       data.get('price')),
                     'stated_price': data.get('price'),

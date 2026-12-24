@@ -166,3 +166,33 @@ async def test_limit_noninteger_target_identity_unproven(
             db_session, next(ids), f"REC-EB7/{label}-{suffix}",
             targets=[None], partial=(TP1, "99.999"), **kwargs))
     _assert_unproven(db_session, rec_ids)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label,kwargs", [
+    ("null-index-target1-tp2", dict(
+        targets=[{"price": "1925", "close_percent": "0.001"}, None],
+        tp_extra={"revision": REVISION, "sequence": 7},
+        partial_extra={"sequence": 7, "target_index": None,
+                       "target": 1},
+        final_index=2)),
+    ("null-index-target0-tp1", dict(
+        targets=[None],
+        tp_extra={"revision": REVISION, "sequence": 7},
+        partial_extra={"sequence": 7, "target_index": None,
+                       "target": 0})),
+])
+async def test_limit_null_identity_does_not_hide_target(
+        db_session, monkeypatch, label, kwargs):
+    final_index = kwargs.pop("final_index", 1)
+    base = 862000 + sum(label.encode()) % 400
+    ids = iter([base, base + 500])
+    life = _life()
+    rec_ids = await _run_both_paths(
+        db_session, monkeypatch, life,
+        lambda suffix: _limit_rec(
+            db_session, next(ids), f"REC-EB7/{label}-{suffix}",
+            partial=(TP1, "99.999"), final_index=final_index,
+            **kwargs),
+        final_index=final_index)
+    _assert_unproven(db_session, rec_ids)
