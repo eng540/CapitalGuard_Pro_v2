@@ -15,7 +15,7 @@ from capitalguard.application.services.position_returns import recorded_recommen
 from capitalguard.application.services.publication_outbox_service import PublicationOutboxService
 from capitalguard.domain.entry_plan import EntryPlan
 from capitalguard.infrastructure.db import uow
-from capitalguard.infrastructure.db.models import Base, PublicationDelivery, PublishedMessage, Recommendation
+from capitalguard.infrastructure.db.models import Base, PublicationDelivery, PublishedMessage, Recommendation, User
 from capitalguard.infrastructure.market.ws_client import parse_binance_final_kline
 from tests.test_recommendation_entry_plan_lifecycle_20261215 import PLAN, _accepted_plan, _point
 
@@ -139,9 +139,26 @@ async def test_shared_spot_plan_ingress_commits_only_post_cutover_in_real_postgr
             saved = readback.get(Recommendation, rec_id)
             types = [ev.event_type for ev in sorted(saved.events, key=lambda ev: ev.id)]
             deliveries = readback.query(PublicationDelivery).filter_by(recommendation_id=rec_id).all()
+            analyst_chat = (readback.query(User.telegram_user_id)
+                            .join(Recommendation, Recommendation.analyst_id == User.id)
+                            .filter(Recommendation.id == rec_id).scalar())
+            # Outputs-C: beside the three bound channel replies, the analyst
+            # privately hears each plan transition through the same durable
+            # box. An ordered plan sequence publishes every step, so all
+            # three private notices stay PENDING (never superseded).
             assert sorted((r.operation, r.status, r.telegram_channel_id) for r in deliveries) == (
                 [('CREATE', 'SENT', CHANNEL)] if old else [('CREATE', 'SENT', CHANNEL),
+                    *([('FOLLOWER_NOTICE', 'PENDING', analyst_chat)] * 3),
                     *([('REPLY', 'PENDING', CHANNEL)] * 3), ('UPDATE', 'PENDING', CHANNEL)])
+            if not old:
+                private = sorted((r for r in deliveries if r.operation == 'FOLLOWER_NOTICE'),
+                                 key=lambda r: r.id)
+                event_ids = [ev.id for ev in sorted(saved.events, key=lambda ev: ev.id)
+                             if ev.event_type != 'CREATED_PENDING']
+                assert [r.payload_json['plan_event_id'] for r in private] == event_ids
+                assert all(r.payload_json['notice_event_seq'] == r.payload_json['plan_event_id']
+                           and r.payload_json['supersede_scope'] == f'analyst:{rec_id}'
+                           for r in private)
             if old:
                 assert writes == []
                 assert saved.status.value == 'PENDING' and saved.native_entry_progress == before
@@ -212,6 +229,17 @@ async def test_plan_transition_replies_are_bound_ordered_and_dispatched_once(pla
     assert [ev.event_type for ev in events] == ['ACTIVATED', 'ENTRY_LEG_FILLED', 'PARTIAL', 'FINAL_CLOSE']
     assert [r.payload_json['plan_event_id'] for r in replies] == [ev.id for ev in events]
     assert all(r.payload_json['lifecycle_reply_to'] == 11 and r.payload_json['lifecycle_reply_create_id'] == create.id for r in replies)
+    # Outputs-C: the analyst's private notices mirror the same bound,
+    # ordered plan transitions in their own chat, one per event.
+    analyst_chat = (db.query(User.telegram_user_id)
+                    .join(Recommendation, Recommendation.analyst_id == User.id)
+                    .filter(Recommendation.id == rec_id).scalar())
+    private = (db.query(PublicationDelivery)
+               .filter_by(recommendation_id=rec_id, operation='FOLLOWER_NOTICE')
+               .order_by(PublicationDelivery.id).all())
+    assert [r.payload_json['plan_event_id'] for r in private] == [ev.id for ev in events]
+    assert all(r.telegram_channel_id == analyst_chat and r.status == 'PENDING'
+               and r.payload_json['supersede_scope'] == f'analyst:{rec_id}' for r in private)
     assert outbox.enqueue_operation(db, rec_id, [CHANNEL], 'REPLY', 'unbound', {'text': 'scalar override'}) == []
     assert (await outbox._deliver_one(replies[1].id, repo._to_entity(rec)))['bucket'] == 'skipped'
     assert replies[1].attempts == 0
