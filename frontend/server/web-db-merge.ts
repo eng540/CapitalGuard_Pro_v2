@@ -235,6 +235,11 @@ export async function runWebDbMerge(env: NodeJS.ProcessEnv = process.env): Promi
       console.log("[Web DB Merge] rolled back, serving old database, skipping copy");
       return;
     }
+    if (phase === "completed" && !switched) {
+      throw new Error(
+        "web db merge completed on merged database; old database requires rolled-back state"
+      );
+    }
     const alreadyCompleted = phase === "completed";
     if (alreadyCompleted) {
       console.log("[Web DB Merge] already completed, skipping copy");
