@@ -21,7 +21,7 @@ import json
 from types import SimpleNamespace
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 from sqlalchemy import event as _sa_event, func, null
 from sqlalchemy.orm import Session
 from sqlalchemy.orm import selectinload
@@ -40,7 +40,8 @@ from capitalguard.infrastructure.db.repository import RecommendationRepository, 
 from capitalguard.infrastructure.market.market_venue import index_market
 from capitalguard.domain.value_objects import (
     close_percent_total_is_valid, declared_remainder_percent, dust_close_applies,
-    share_precision_is_storable, targets_share_precision_error, SHARE_PRECISION_REFUSAL_AR,
+    share_precision_is_storable, stored_open_after_shares, stored_open_percent,
+    targets_share_precision_error, SHARE_PRECISION_REFUSAL_AR,
 )
 from capitalguard.domain.scalar_crossing import ScalarCrossing, scalar_crossing_fields
 from capitalguard.domain.entities import (
@@ -222,14 +223,15 @@ from capitalguard.application.services.position_returns import exits_from_events
 
 _ENGINE_SL_MODES = frozenset({"TRAILING", "BREAK_EVEN"})  # the only stop moves the strategy engine makes
 
-_OPEN_SIZE_STORAGE_QUANTUM = Decimal('0.01')  # recommendations and user_trades NUMERIC(5,2)
-# Every open-size writer quantizes its subtraction to this stored scale:
-# the column never rounds a value the in-memory state still promises open.
+# Every open-size writer quantizes its subtraction to the stored scale
+# (recommendations and user_trades NUMERIC(5,2)): the column never rounds
+# a value the in-memory state or a notice still promises open.
 
 
 def _stored_open_size(value):
-    # PostgreSQL numeric rounds a tie away from zero. The event ledger stays exact.
-    return value.quantize(_OPEN_SIZE_STORAGE_QUANTUM, rounding=ROUND_HALF_UP)
+    # One stored-scale derivation for writers and for any text that names
+    # the remainder: the column never rounds a value the notice promises.
+    return stored_open_percent(value)
 
 
 class _NativeFollowerResultOutOfRange(ValueError):
@@ -2310,7 +2312,36 @@ class LifecycleService:
                 return
 
             event_type = f"TP{target_index}_HIT"
-            if any(e.event_type == event_type for e in rec_orm.events):
+            recorded = next((e for e in rec_orm.events if e.event_type == event_type), None)
+            if recorded is not None:
+                # Legacy settlement: the final target is already recorded
+                # and the stored open size is 0.00 (a finer written share
+                # rounded by the column), yet the row stayed ACTIVE
+                # because the close never landed. A repeat callback
+                # settles that stored result — one FINAL_CLOSE at the
+                # recorded target price, followers synced, close notice —
+                # never a duplicate target/partial, and never a row whose
+                # stored remainder is still open (a declared 0.05% stays).
+                targets = rec_orm.targets or []
+                if (targets and target_index == len(targets)
+                        and _to_decimal(rec_orm.open_size_percent) == 0
+                        and not any(e.event_type == "FINAL_CLOSE" for e in rec_orm.events)):
+                    if trailing_fence is not None:
+                        trailing_fence.check_locked(s, rec_orm)
+                    recorded_data = recorded.event_data if isinstance(recorded.event_data, dict) else {}
+                    recorded_price = _to_decimal(recorded_data.get("price"))
+                    settle_price = recorded_price if recorded_price > 0 else price
+                    analyst_uid = str(rec_orm.analyst.telegram_user_id) if rec_orm.analyst else None
+                    reason = ("PARTIAL_FINAL" if any(e.event_type == "PARTIAL" for e in rec_orm.events)
+                              else "AUTO_FINAL")
+                    removals = []
+                    await self.close_recommendation_async(
+                        rec_orm.id, analyst_uid, settle_price, s, reason,
+                        rebuild_alerts=False, _pending_removals=removals)
+                    await self._commit_and_dispatch(s, rec_orm, rebuild_alerts=False)
+                    if self.alert_service is not None:
+                        for kind, removal_id in removals:
+                            await self.alert_service.remove_single_trigger(kind, removal_id)
                 return
             current = scalar_target_terms(rec_orm.targets, rec_orm.events).candidate(target_index)
             if current is None or current.level[0] != price or (expected_terms is not None and current != expected_terms):
@@ -2334,8 +2365,39 @@ class LifecycleService:
             # 100 leave the declared remainder open after the final target
             # (the creation promise). An unstated share is a different
             # contract (D): its remainder closes at the final target.
+            # The notice is derived from the stored result of this very
+            # transaction, never from the written remainder alone: a
+            # legacy 99.999% share stores a 0.00 remainder and closes, so
+            # its 0.001% is never promised open; a stored 0.01% remainder
+            # is promised as the stored 0.01%, as written nowhere.
             remainder = declared_remainder_percent(rec_orm.targets)
             declared_remainder = remainder if remainder and remainder > 0 else None
+            partial_will_run = bool(analyst_uid and close_percent > 0)
+            stored_after = (stored_open_after_shares(rec_orm.open_size_percent, [actual])
+                            if partial_will_run
+                            else _to_decimal(rec_orm.open_size_percent))
+            will_close = bool(
+                (current.final and declared_remainder is None
+                 and rec_orm.exit_strategy == ExitStrategyEnum.CLOSE_AT_FINAL_TP)
+                or dust_close_applies(stored_after, rec_orm.targets))
+            if current.final and declared_remainder is not None and stored_after is None:
+                remainder_notice = ' · لا وعد ببقية مفتوحة بعد الأهداف'
+            elif current.final and declared_remainder is not None and will_close:
+                remainder_notice = (
+                    f' · البقية المعلنة {face_share(declared_remainder)} لا تبقى مفتوحة؛ '
+                    f'الحجم المحفوظ بعد الهدف {face_share(stored_after)} وتُغلق التوصية')
+            elif current.final and declared_remainder is not None and partial_will_run:
+                remainder_notice = (
+                    f' · البقية المحفوظة {face_share(stored_after)} تبقى مفتوحة بعد الأهداف')
+            elif current.final and declared_remainder is not None and close_percent <= 0:
+                remainder_notice = (
+                    f' · البقية المحفوظة {face_share(stored_after)} تبقى مفتوحة بعد الأهداف')
+            elif current.final and declared_remainder is not None:
+                # No partial will run (no analyst to authorise it): the row
+                # stays open, but no remainder amount is promised.
+                remainder_notice = ' · تبقى التوصية مفتوحة بعد الأهداف'
+            else:
+                remainder_notice = ''
             await self.notify_reply(
                 rec_orm.id,
                 event_line('✅', rec_orm.asset, rec_orm.side,
@@ -2344,8 +2406,8 @@ class LifecycleService:
                               if _raw_share is None and current.final
                               and rec_orm.exit_strategy == ExitStrategyEnum.CLOSE_AT_FINAL_TP
                               else ' · الحصة غير مذكورة، لا إغلاق جزئي' if _raw_share is None
-                              else f' · البقية المعلنة {face_share(declared_remainder)} تبقى مفتوحة بعد الأهداف'
-                              if current.final and declared_remainder is not None
+                              else remainder_notice
+                              if remainder_notice
                               else ' · لا إغلاق' if close_percent <= 0 else '')
                            + (' · سُجّل بمراجعة تاريخية'
                               if getattr(venue_crossing, 'source', None) == 'ORDERED_REPLAY_AGGTRADE' else '')),
@@ -3948,7 +4010,49 @@ class LifecycleService:
                 return
             
             event_type = f"TP{target_index}_HIT"
-            if any(e.event_type == event_type for e in (trade.events or [])): 
+            recorded = next((e for e in (trade.events or []) if e.event_type == event_type), None)
+            if recorded is not None:
+                # Legacy settlement, mirroring the recommendation writer:
+                # final target recorded, stored open 0.00, row still
+                # ACTIVATED. A repeat live callback settles the stored
+                # result at the recorded price — no duplicate target
+                # event, and a stored remainder still open (0.05%) is
+                # never settled away. Replay keeps its silent contract.
+                targets = trade.targets or []
+                if (source == "LIVE" and targets and target_index == len(targets)
+                        and _to_decimal(trade.open_size_percent) == 0):
+                    recorded_data = recorded.event_data if isinstance(recorded.event_data, dict) else {}
+                    recorded_price = _to_decimal(recorded_data.get("price"))
+                    settle_price = recorded_price if recorded_price > 0 else price
+                    try:
+                        target_info = targets[target_index - 1]
+                    except (IndexError, TypeError):
+                        target_info = {}
+                    recorded_amount = _to_decimal(recorded_data.get("amount"))
+                    final_pct = (recorded_amount if recorded_amount > 0
+                                 else _to_decimal(target_info.get("close_percent", 0))
+                                 if isinstance(target_info, dict) else Decimal(0))
+                    pnl = float(price_return_pct(trade.entry, settle_price, trade.side))
+                    trade.status = UserTradeStatusEnum.CLOSED
+                    trade.close_price = settle_price
+                    trade.pnl_percentage = Decimal(str(pnl))
+                    # The recorded final target is the final exit itself:
+                    # exclude it from the prior exits so its share is
+                    # counted once, exactly as the live close counted it.
+                    prior_events = [e for e in (trade.events or []) if e is not recorded]
+                    for _k, _v in _close_fields(trade.entry, trade.side, prior_events,
+                                                settle_price, final_pct, Decimal(str(pnl))).items():
+                        setattr(trade, _k, _v)
+                    pnl = float(trade.pnl_percentage) if trade.pnl_percentage is not None else pnl
+                    trade.open_size_percent = Decimal("0")
+                    trade.closed_at = datetime.now(timezone.utc)
+                    if self.alert_service:
+                        await self.alert_service.remove_single_trigger("user_trade", item_id)
+                    self._stage_trade_notice(
+                        s, trade, "🏆 تحقق الهدف الأخير",
+                        f"الأصل: <b>#{trade.asset}</b> · السعر: <code>{_format_price(settle_price)}</code> · النتيجة: <b>{pnl:.2f}%</b>",
+                        mode="AUTO")
+                    await self._commit_and_dispatch(s, trade, rebuild_alerts=False)
                 return
             if source not in ("LIVE", "REPLAY"):
                 raise ValueError("Unknown personal event source.")
@@ -4023,7 +4127,12 @@ class LifecycleService:
                 self._stage_trade_notice(
                     s, trade, f"🎯 تحقق الهدف {target_index} TP{target_index}",
                     f"الأصل: <b>#{trade.asset}</b> · السعر: <code>{_format_price(price)}</code> · إغلاق محاكاة (لمس السعر، ليس أمر منصة): <b>{close_percent:g}%</b>"
-                    + (f" · البقية المعلنة <b>{face_share(_remainder)}</b> تبقى مفتوحة بعد الأهداف"
+                    # The promised remainder is the stored open size this
+                    # transaction just wrote, not the written remainder:
+                    # a legacy finer share may store a different remainder
+                    # (0.01% where 0.001% was written), and a stored 0.00
+                    # took the close branch above, never this promise.
+                    + (f" · البقية المحفوظة <b>{face_share(trade.open_size_percent)}</b> تبقى مفتوحة بعد الأهداف"
                        if _declared_open and target_index == len(trade.targets or []) else ""),
                     mode="AUTO")
                 await self._commit_and_dispatch(s, trade, rebuild_alerts=False)

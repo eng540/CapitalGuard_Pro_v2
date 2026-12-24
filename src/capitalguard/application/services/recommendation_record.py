@@ -42,7 +42,7 @@ from sqlalchemy import and_, select
 from capitalguard.application.display_presentation import arabic_event_label, face_status_label
 from capitalguard.domain.financial_metrics import effective_entry
 from capitalguard.domain.result_contract import COSTS_LABEL_AR
-from capitalguard.domain.value_objects import declared_remainder_percent
+from capitalguard.domain.value_objects import stored_open_after_shares
 from capitalguard.infrastructure.db.models import (
     Channel, PublicationDelivery, PublishedMessage, Recommendation,
     RecommendationEvent, User, UserTrade,
@@ -273,11 +273,20 @@ def record_access_plan(session, public_ref, actor, *, is_admin=False, layer="fol
     return publication_channels(session, rec.id)
 
 
-def _final_target_note(rec):
+def _final_target_note(rec, events=()):
     """Promise matches behaviour, two contracts kept distinct: written
     shares totalling below 100 leave the declared remainder open after
     the final target; an unstated share is the separate D contract whose
-    remainder closes at the final target."""
+    remainder closes at the final target.
+
+    The promised amount is derived from the stored result — the row's
+    stored open size minus the still-unhit written shares, quantized at
+    every step as the writers store it — never from the written
+    remainder alone. A legacy 99.999% share therefore withdraws its
+    0.001% promise (the stored remainder is 0% and the row closes),
+    while a stored 0.01% remainder is promised as 0.01%. An ACTIVE row
+    already storing 0.00 with its final target recorded promises
+    nothing open."""
     status = getattr(rec.status, "value", rec.status)
     if status == "CLOSED" or not rec.targets:
         return None
@@ -291,12 +300,31 @@ def _final_target_note(rec):
             return "حصة هدف غير مذكورة: تُغلق البقية عند بلوغ الهدف الأخير."
     if shares and all(0 <= share <= 100 for share in shares):
         remainder = Decimal(100) - sum(shares)
-        if remainder > 0:
-            return (f"حصص الأهداف مجموعها {_share(sum(shares))}؛ الباقي المعلن "
-                    f"{_share(remainder)} يبقى مفتوحاً بعد الأهداف، "
-                    "يخضع لوقف الخسارة أو إغلاق المحلل.")
         if remainder == 0:
             return "حصص الأهداف مجموعها 100%؛ عند بلوغ الهدف الأخير لا يبقى مركز مفتوح."
+        if remainder > 0:
+            hit = {getattr(event, "event_type", None) for event in events or ()}
+            unhit = [share for index, share in enumerate(shares, 1)
+                     if f"TP{index}_HIT" not in hit]
+            stored = stored_open_after_shares(
+                getattr(rec, "open_size_percent", None), unhit)
+            if stored is None:
+                return (f"حصص الأهداف مجموعها {_share(sum(shares))}؛ "
+                        "لا وعد ببقية مفتوحة بعد الأهداف.")
+            if stored == 0:
+                if f"TP{len(shares)}_HIT" in hit:
+                    return (f"حصص الأهداف مجموعها {_share(sum(shares))}؛ الباقي المعلن "
+                            f"{_share(remainder)} لا يبقى مفتوحاً، إذ الحجم المحفوظ الآن 0%.")
+                return (f"حصص الأهداف مجموعها {_share(sum(shares))}؛ الباقي المعلن "
+                        f"{_share(remainder)} لا يبقى مفتوحاً بعد الهدف الأخير، إذ الحجم "
+                        "المحفوظ عندها 0% بدقة الحفظ 0.01%، فتُغلق التوصية عند بلوغه.")
+            if stored == remainder:
+                return (f"حصص الأهداف مجموعها {_share(sum(shares))}؛ الباقي المعلن "
+                        f"{_share(remainder)} يبقى مفتوحاً بعد الأهداف، "
+                        "يخضع لوقف الخسارة أو إغلاق المحلل.")
+            return (f"حصص الأهداف مجموعها {_share(sum(shares))}؛ الباقي المحفوظ "
+                    f"{_share(stored)} يبقى مفتوحاً بعد الأهداف، "
+                    "يخضع لوقف الخسارة أو إغلاق المحلل.")
     return None
 
 
@@ -356,7 +384,7 @@ def _follower_layer(session, rec, events, scope_channels):
         "entry": _num(effective_entry(rec)),
         "stop_loss": _num(rec.stop_loss),
         "targets": _targets(rec.targets),
-        "final_target_note_ar": _final_target_note(rec),
+        "final_target_note_ar": _final_target_note(rec, events),
         "remaining": _share(rec.open_size_percent),
         "result": result,
         "margin_risk": margin,

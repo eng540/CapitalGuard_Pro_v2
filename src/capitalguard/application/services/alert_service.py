@@ -1801,6 +1801,12 @@ class AlertService:
                     "native_order_kind": getattr(rec, "native_order_kind", None),
                     "native_acceptance_revision": getattr(rec, "native_acceptance_revision", None),
                     "market": index_market(rec.market),
+                    # Stored open size, for the legacy stuck-row settlement
+                    # drive in _evaluate_core_triggers (ACTIVE 0.00 with
+                    # the final target already recorded).
+                    "open_size_percent": (Decimal(str(rec.open_size_percent))
+                                          if getattr(rec, "open_size_percent", None) is not None
+                                          else None),
                     "processed_events": {
                         e.event_type for e in (getattr(rec, "events", []) or [])
                     },
@@ -1859,6 +1865,9 @@ class AlertService:
                     # trade's venue is Futures: source rec market Futures, or an untracked manual/forward trade
                     # (legacy Futures assumption, unverified). Spot, unknown or source-gone keep the stop fill.
                     "close_fill_ok": user_trade_close_fill_ok(trade),
+                    "open_size_percent": (Decimal(str(trade.open_size_percent))
+                                          if getattr(trade, "open_size_percent", None) is not None
+                                          else None),
                     "processed_events": {
                         e.event_type for e in (getattr(trade, "events", []) or [])
                     },
@@ -2459,6 +2468,33 @@ class AlertService:
         else:
             yield from targets()
 
+    @staticmethod
+    def _stuck_final_target(trigger: Dict[str, Any]):
+        """(final index, final price) for a legacy stuck row, else None.
+
+        Stored open 0.00 with the final target already recorded and no
+        final close: the window evaluator would never yield that target
+        again, so without this drive the row stays ACTIVE until a stop
+        touch closes it at the wrong price/reason. The lifecycle
+        callback re-proves every condition under the row lock; this only
+        routes the settlement to it. A stored remainder still open
+        (a declared 0.05%) is not stuck and is never driven."""
+        targets = trigger.get("targets") or []
+        raw_open = trigger.get("open_size_percent")
+        if not targets or raw_open is None:
+            return None
+        try:
+            open_size = Decimal(str(raw_open))
+            final = targets[-1]
+            price = Decimal(str(final.get("price"))) if isinstance(final, dict) else Decimal(0)
+        except (InvalidOperation, ValueError, TypeError, AttributeError):
+            return None
+        done = trigger.get("processed_events", set())
+        if (open_size == 0 and price.is_finite() and price > 0
+                and f"TP{len(targets)}_HIT" in done and "FINAL_CLOSE" not in done):
+            return len(targets), price
+        return None
+
     async def _evaluate_core_triggers(
         self,
         trigger: Dict[str, Any],
@@ -2531,6 +2567,17 @@ class AlertService:
                             if applied:
                                 self._mark_mutated(trigger)
                     return actions
+                if status == RecommendationStatusEnum.ACTIVE:
+                    stuck = self._stuck_final_target(trigger)
+                    if stuck is not None:
+                        # Settle the stored result before any stop/target
+                        # judgement on this tick (see _stuck_final_target).
+                        await self.lifecycle_service.process_tp_hit_event(
+                            item_id, stuck[0], stuck[1],
+                            **({'trailing_fence': trailing_fence}
+                               if trailing_fence is not None else {}))
+                        self._mark_mutated(trigger)
+                        return actions
                 if trigger.get("reference_price") is None and status == RecommendationStatusEnum.PENDING:
                     trigger = {**trigger, "reference_price": self._observed_reference(
                         item_type, item_id, close_price if close_price is not None else high_price)}
@@ -2606,6 +2653,12 @@ class AlertService:
                         self._mark_mutated(trigger)
 
                 elif status == UserTradeStatusEnum.ACTIVATED:
+                    stuck = self._stuck_final_target(trigger)
+                    if stuck is not None:
+                        await self.lifecycle_service.process_user_trade_tp_hit_event(
+                            item_id, stuck[0], stuck[1])
+                        self._mark_mutated(trigger)
+                        return actions
                     sl_price = trigger.get("stop_loss")
                     if "SL_HIT" not in processed_events and "FINAL_CLOSE" not in processed_events:
                         if self._is_price_condition_met(side, low_price, high_price, sl_price, "SL"):

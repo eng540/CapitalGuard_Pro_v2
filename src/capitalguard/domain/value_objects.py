@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 from typing import List, Dict, Any
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 # Mapping for known full names -> canonical tickers
 _SYMBOL_LOOKUP = {
@@ -306,6 +306,42 @@ def declared_remainder_percent(targets) -> Decimal | None:
     if total > Decimal(100):
         return None
     return Decimal(100) - total
+
+
+def stored_open_percent(value) -> Decimal:
+    """The open size as the NUMERIC(5,2) column stores it.
+
+    PostgreSQL numeric rounds a tie away from zero, so a legacy written
+    remainder of 0.001% is stored as 0.00% — no text may promise that
+    remainder open. The event ledger keeps the exact written share; only
+    the stored open size is quantized, here and in every writer.
+    """
+    return Decimal(str(value)).quantize(SHARE_PRECISION, rounding=ROUND_HALF_UP)
+
+
+def stored_open_after_shares(open_percent, shares) -> Decimal | None:
+    """Stored open size after each written share closes, in order.
+
+    Mirrors the open-size writers exactly (subtract, clamp at zero,
+    quantize to the stored scale at every step), so a notice or record
+    derived from this result promises only what the transaction will
+    actually leave open: [99.999] from 100 leaves a stored 0.00, while
+    [33.333, 33.333, 33.333] leaves a stored 0.01. None when any input
+    is unusable — an unproven remainder is never promised.
+    """
+    try:
+        remaining = Decimal(str(open_percent))
+        written = [Decimal(str(share)) for share in shares]
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    if not remaining.is_finite() or not Decimal(0) <= remaining <= Decimal(100):
+        return None
+    if any(not share.is_finite() or not Decimal(0) <= share <= Decimal(100)
+           for share in written):
+        return None
+    for share in written:
+        remaining = stored_open_percent(max(Decimal(0), remaining - share))
+    return remaining
 
 
 def dust_close_applies(open_percent, targets) -> bool:
