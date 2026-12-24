@@ -195,7 +195,25 @@ def test_characterization_last_input_state_fallback_survives_without_awaiting_in
     msg = MagicMock(); msg.text = "stray text"; msg.reply_text = AsyncMock()
     with patch.object(mh, "get_service", return_value=life):
         asyncio.run(mh.PortfolioController.handle_text_input(SimpleNamespace(message=msg), ctx, world.s, world.a))
-    # E: stray text only stages a confirm prompt; record unchanged until valid confirm
-    assert world.s.get(Recommendation, world.ra.id).notes != "stray text"
+    # E four steps: staged only, wrong token no change, valid confirm once, repeat no second write
+    assert world.s.get(Recommendation, world.ra.id).notes == "orig"
     assert "تأكيد تعديل" in msg.reply_text.await_args.args[0]
-    assert ctx.user_data["last_input_state"]["pending"]["value"] == "stray text"
+    state = ctx.user_data["last_input_state"]
+    assert state["pending"]["value"] == "stray text"
+    token = state["edit_token"]
+    answers, edits = [], []
+    async def answer(t=None, **k): answers.append(t)
+    async def edit(t, **k): edits.append(t)
+    def press(tok):
+        q = SimpleNamespace(answer=answer, edit_message_text=edit, message=SimpleNamespace(chat_id=1, message_id=2))
+        with patch.object(mh, "get_service", return_value=life):
+            asyncio.run(mh.PortfolioController.handle_edit_confirm(
+                SimpleNamespace(callback_query=q), ctx, world.s, world.a,
+                TypedCallback.parse(f"mgmt:confirm_edit:{world.ra.id}:{tok}")))
+    press("wrong-token")
+    assert world.s.get(Recommendation, world.ra.id).notes == "orig"
+    press(token)
+    assert world.s.get(Recommendation, world.ra.id).notes == "stray text"
+    assert "last_input_state" not in ctx.user_data
+    press(token)  # repeat: no second write, stale refusal
+    assert world.s.get(Recommendation, world.ra.id).notes == "stray text"
