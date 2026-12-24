@@ -973,10 +973,6 @@ def register_forward_parsing_handlers(app: Application):
         fallbacks=[CallbackQueryHandler(cancel_parsing_conversation, pattern=_pat)],
         per_message=False,
     ), group=1)
-    # Truly expired cards (no session) still get the explicit alert.
-    app.add_handler(CallbackQueryHandler(
-        expired_forward_callback, pattern=_pat
-    ), group=2)
     # Keep the independent saved-template callback for already delivered buttons.
     app.add_handler(CallbackQueryHandler(
         save_template_confirm_handler,
