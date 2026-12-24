@@ -16,6 +16,15 @@
 
 Reviewer case prices: entry 1900, stop 1850, TP1 recorded 1948,
 conflicting partial price 1930.
+
+Follow-up HOLD (16136368): LIMIT written/documented 99.999% beside a
+recorded hit amount of 1% still saved 99.999% and a return in both
+paths — precedence selected a source instead of requiring agreement.
+PLAN exits restating basis 1800 / funded 1% after a documented fill
+at 1900 / 100%, or with exit share fields 50 beside 1, still closed.
+Share sources must all agree; basis/funded bind to the documented
+fills; every exit share field is verified. Conflict is one unproven
+state, no FINAL_CLOSE, no return.
 """
 import contextlib
 from decimal import Decimal
@@ -422,6 +431,20 @@ async def test_plan_dust_lifecycle_share_from_partial_writer_closes(
     ("partial-fields-conflict", dict(
         targets=[None], partial=(TP1, "99.999"),
         partial_extra={"lifecycle_close_percent": "1"})),
+    # Remaining-share field of the partial / hit conflicts too.
+    ("partial-remaining-conflict", dict(
+        targets=[None], partial=(TP1, "99.999"),
+        partial_extra={"remaining_close_percent": "1"})),
+    ("hit-remaining-conflict", dict(
+        targets=[{"price": TP1, "close_percent": "99.999"}],
+        tp_extra={"remaining_close_percent": "1"})),
+    # Stated remaining size after the partial is not the stored 0.00.
+    ("partial-notice-conflict", dict(
+        targets=[None], partial=(TP1, "99.999"),
+        partial_extra={"notice_remaining_pct": "50.00"})),
+    ("partial-remaining-open-conflict", dict(
+        targets=[None], partial=(TP1, "99.999"),
+        partial_extra={"remaining_open_size_percent": "50.00"})),
 ])
 async def test_limit_share_conflict_is_unproven_either_path(
         db_session, monkeypatch, label, kwargs):
@@ -515,6 +538,16 @@ def test_settlement_builder_conflict_carries_no_weighted_result():
     assert matching["conflict"] is False
     assert matching["proven"] is True
     assert matching["final_share"] == Decimal("99.999")
+    # An earlier conflicting hit amount is not overwritten by a
+    # later bare/agreeing hit record.
+    duplicate = LifecycleService._stuck_settlement_ledger(
+        written,
+        [event(1, "TP1_HIT", {"price": TP1, "amount": "1"}),
+         event(2, "TP1_HIT", {"price": TP1, "amount": "99.999"})],
+        1, Decimal(TP1))
+    assert duplicate["conflict"] is True
+    assert duplicate["proven"] is False
+    assert duplicate["exits"] == []
 
 
 # --- Reviewer HOLD on e1fad294: PLAN basis/funded/share per exit ---
@@ -561,6 +594,16 @@ _PLAN_MULTI_TARGETS = [{"price": "1925", "close_percent": "50"},
         weighted_price_return_pct="9.9999")),
     ("prior-basis-missing", lambda first, final: first.pop("entry_basis")),
     ("prior-funded-missing", lambda first, final: first.pop("funded_share")),
+    ("prior-remaining-conflict", lambda first, final: first.update(
+        remaining_close_percent="1")),
+    ("prior-close-share-conflict", lambda first, final: first.update(
+        close_share="1")),
+    ("final-amount-conflict", lambda first, final: final.update(
+        amount="1")),
+    ("final-lifecycle-conflict", lambda first, final: final.update(
+        lifecycle_close_percent="1")),
+    ("prior-remaining-open-conflict", lambda first, final: first.update(
+        remaining_open_size_percent="1")),
 ])
 async def test_plan_multi_exit_inconsistency_is_unproven(
         db_session, monkeypatch, label, mutate):
@@ -665,3 +708,24 @@ async def test_plan_matching_documented_fill_closes(
     closes = _events(db_session, rec.id, "FINAL_CLOSE")
     assert len(closes) == 1
     assert closes[0].event_data["weighted_price_return_pct"] == "1.9211"
+
+
+@pytest.mark.asyncio
+async def test_plan_non_fill_effect_recorded_as_fill_is_unproven(
+        db_session, monkeypatch):
+    """A TARGET effect recorded on the activation row is not a
+    documented fill; matching basis/funded beside it proves nothing."""
+    first, final = _plan_multi_proofs()
+    rec = _plan_rec(
+        db_session, 846001, "REC-EB3/PLAN-FILL-KIND", [first, final],
+        targets=_PLAN_MULTI_TARGETS, final_index=2,
+        fill={"entry_basis": ENTRY, "funded_share": "100",
+              "plan_effect": {"kind": "TARGET", "target": 1}})
+    life = _life()
+    monkeypatch.setattr(ls_mod, "session_scope", _scope_for(db_session))
+
+    await life.process_tp_hit_event(rec.id, 2, Decimal(TP1))
+    await life.process_tp_hit_event(rec.id, 2, Decimal(TP1))
+
+    db_session.expire_all()
+    _assert_unproven(db_session, [rec.id])

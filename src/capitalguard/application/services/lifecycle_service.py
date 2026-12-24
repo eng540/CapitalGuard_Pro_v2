@@ -1118,28 +1118,36 @@ class LifecycleService:
         """
         exits = []
         exit_fields = []
-        hit_fields = {}
+        hit_fields = []
         recorded_amount = Decimal(0)
         for event in sorted(events or [], key=lambda e: e.id or 0):
             data = event.event_data if isinstance(
                 getattr(event, 'event_data', None), dict) else {}
             if event.event_type == f'TP{index}_HIT':
+                # Every recorded hit is evidence, not only the last:
+                # an earlier conflicting amount is never overwritten
+                # by a later bare or agreeing hit.
                 commit = data.get('scalar_target_commit')
-                hit_fields = {
+                fields = {
                     'amount': data.get('amount'),
                     'original': data.get('original_close_percent'),
+                    'remaining': data.get('remaining_close_percent'),
                     'lifecycle': data.get('lifecycle_close_percent'),
+                    'notice': data.get('notice_remaining_pct'),
+                    'remaining_open': data.get(
+                        'remaining_open_size_percent'),
                     'declared': (commit.get('declared_close_percent')
                                  if isinstance(commit, dict) else None),
                     'partial': (commit.get('partial_close_percent')
                                 if isinstance(commit, dict) else None),
                 }
-                for value in (hit_fields['amount'], hit_fields['original'],
-                              hit_fields['lifecycle'],
-                              hit_fields['partial']):
-                    recorded_amount = _to_decimal(value)
-                    if recorded_amount > 0:
-                        break
+                hit_fields.append(fields)
+                if recorded_amount <= 0:
+                    for value in (fields['amount'], fields['original'],
+                                  fields['lifecycle'], fields['partial']):
+                        recorded_amount = _to_decimal(value)
+                        if recorded_amount > 0:
+                            break
             if event.event_type in partial_event_types:
                 exits.append({
                     'price': data.get('contract_price', data.get('price')),
@@ -1149,7 +1157,11 @@ class LifecycleService:
                 exit_fields.append({
                     'amount': data.get('amount'),
                     'original': data.get('original_close_percent'),
-                    'lifecycle': data.get('lifecycle_close_percent')})
+                    'remaining': data.get('remaining_close_percent'),
+                    'lifecycle': data.get('lifecycle_close_percent'),
+                    'notice': data.get('notice_remaining_pct'),
+                    'remaining_open': data.get(
+                        'remaining_open_size_percent')})
             elif (prior_target_hits
                   and event.event_type.startswith('TP')
                   and event.event_type.endswith('_HIT')
@@ -1165,7 +1177,11 @@ class LifecycleService:
                 exit_fields.append({
                     'amount': data.get('amount'),
                     'original': data.get('original_close_percent'),
-                    'lifecycle': data.get('lifecycle_close_percent')})
+                    'remaining': data.get('remaining_close_percent'),
+                    'lifecycle': data.get('lifecycle_close_percent'),
+                    'notice': data.get('notice_remaining_pct'),
+                    'remaining_open': data.get(
+                        'remaining_open_size_percent')})
         targets = targets or []
         final = targets[index - 1] if 0 < index <= len(targets) else None
         written_share = (_to_decimal(final.get('close_percent'))
@@ -1205,9 +1221,13 @@ class LifecycleService:
             if (amount is not None and original is not None
                     and _to_decimal(amount) != _to_decimal(original)):
                 conflict = True
+            base = (original if original is not None
+                    else amount if amount is not None else lifecycle)
+            if (fields.get('remaining') is not None and base is not None
+                    and _to_decimal(fields['remaining'])
+                    != _to_decimal(base)):
+                conflict = True
             if lifecycle is not None:
-                base = (original if original is not None
-                        else amount if amount is not None else lifecycle)
                 stored_before = stored_open_after_shares(
                     Decimal(100),
                     [_to_decimal(row['pct']) for row in exits[:position]])
@@ -1215,14 +1235,18 @@ class LifecycleService:
                         or _to_decimal(lifecycle)
                         != min(_to_decimal(base), stored_before)):
                     conflict = True
+            for _key in ('notice', 'remaining_open'):
+                if fields.get(_key) is not None:
+                    stored_after = stored_open_after_shares(
+                        Decimal(100),
+                        [_to_decimal(row['pct'])
+                         for row in exits[:position + 1]])
+                    if (stored_after is None
+                            or _to_decimal(fields[_key]) != stored_after):
+                        conflict = True
         if final_share > 0:
             if written_share > 0 and written_share != final_share:
                 conflict = True
-            for key in ('amount', 'original', 'declared'):
-                value = hit_fields.get(key)
-                if (value is not None and _to_decimal(value) > 0
-                        and _to_decimal(value) != final_share):
-                    conflict = True
             final_row = None
             if already_recorded:
                 final_row = max(
@@ -1234,13 +1258,29 @@ class LifecycleService:
                 Decimal(100),
                 [_to_decimal(row['pct']) for position, row in enumerate(exits)
                  if position != final_row])
-            for key in ('lifecycle', 'partial'):
-                value = hit_fields.get(key)
-                if value is not None and _to_decimal(value) > 0:
-                    if (stored_before_final is None
-                            or _to_decimal(value)
-                            != min(final_share, stored_before_final)):
+            stored_after_final = stored_open_after_shares(
+                Decimal(100),
+                [_to_decimal(row['pct']) for row in exits]
+                + ([] if already_recorded else [final_share]))
+            for fields in hit_fields:
+                for key in ('amount', 'original', 'remaining', 'declared'):
+                    value = fields.get(key)
+                    if (value is not None and _to_decimal(value) > 0
+                            and _to_decimal(value) != final_share):
                         conflict = True
+                for key in ('lifecycle', 'partial'):
+                    value = fields.get(key)
+                    if value is not None and _to_decimal(value) > 0:
+                        if (stored_before_final is None
+                                or _to_decimal(value)
+                                != min(final_share, stored_before_final)):
+                            conflict = True
+                for _key in ('notice', 'remaining_open'):
+                    if fields.get(_key) is not None:
+                        if (stored_after_final is None
+                                or _to_decimal(fields[_key])
+                                != stored_after_final):
+                            conflict = True
         if conflict:
             return {
                 'exits': [],
@@ -2817,10 +2857,29 @@ class LifecycleService:
                                 if (_data.get('mode') != 'NATIVE_PLAN'
                                         and not isinstance(_effect, dict)):
                                     continue
+                                # A documented fill is a FILL effect
+                                # (or the plan activation itself): a
+                                # target/stop effect recorded as a
+                                # fill, a foreign revision, a fill
+                                # after exits began, or a fill with
+                                # no usable basis/funded is
+                                # conflicting proof, never skipped.
+                                if (isinstance(_effect, dict)
+                                        and _effect.get('kind') != 'FILL'):
+                                    return None
                                 if (_data.get('revision') != revision
                                         or (_first_exit_id is not None
                                             and (_ev.id or 0)
-                                            > _first_exit_id)):
+                                            > _first_exit_id)
+                                        or _to_decimal(
+                                            _data.get('entry_basis')) <= 0
+                                        or not 0 < _to_decimal(
+                                            _data.get('funded_share')) <= 100
+                                        or (_data.get('notice_remaining_pct')
+                                            is not None
+                                            and _to_decimal(_data.get(
+                                                'notice_remaining_pct'))
+                                            != 100)):
                                     return None
                                 _fills.append(_data)
                             if _fills:
@@ -2876,10 +2935,35 @@ class LifecycleService:
                                     return None
                                 for _key in ('original_close_percent',
                                              'remaining_close_percent',
-                                             'amount'):
+                                             'amount', 'close_share',
+                                             'close_percent'):
                                     if (_data.get(_key) is not None
                                             and _to_decimal(_data.get(_key))
                                             != _level[1]):
+                                        return None
+                                _commit = _data.get('scalar_target_commit')
+                                if isinstance(_commit, dict):
+                                    _stored_before_commit = (
+                                        stored_open_after_shares(
+                                            Decimal(100),
+                                            [row['pct'] for row in exits]))
+                                    if ((_commit.get(
+                                            'declared_close_percent')
+                                            is not None
+                                            and _to_decimal(_commit.get(
+                                                'declared_close_percent'))
+                                            != _level[1])
+                                            or (_commit.get(
+                                                'partial_close_percent')
+                                                is not None
+                                                and (_stored_before_commit
+                                                     is None
+                                                     or _to_decimal(
+                                                         _commit.get(
+                                                             'partial_close_percent'))
+                                                     != min(
+                                                         _level[1],
+                                                         _stored_before_commit)))):
                                         return None
                                 if _data.get('lifecycle_close_percent') is not None:
                                     _stored_before = stored_open_after_shares(
@@ -2890,16 +2974,18 @@ class LifecycleService:
                                                 'lifecycle_close_percent'))
                                             != min(_level[1], _stored_before)):
                                         return None
-                                if _data.get('notice_remaining_pct') is not None:
-                                    _stored_after = stored_open_after_shares(
-                                        Decimal(100),
-                                        [row['pct'] for row in exits]
-                                        + [_level[1]])
-                                    if (_stored_after is None
-                                            or _to_decimal(_data.get(
-                                                'notice_remaining_pct'))
-                                            != _stored_after):
-                                        return None
+                                for _key in ('notice_remaining_pct',
+                                             'remaining_open_size_percent'):
+                                    if _data.get(_key) is not None:
+                                        _stored_after = (
+                                            stored_open_after_shares(
+                                                Decimal(100),
+                                                [row['pct'] for row in exits]
+                                                + [_level[1]]))
+                                        if (_stored_after is None
+                                                or _to_decimal(_data.get(_key))
+                                                != _stored_after):
+                                            return None
                                 # A restated result in any exit must
                                 # follow from the evidenced exits up
                                 # to it on the same entry basis.
