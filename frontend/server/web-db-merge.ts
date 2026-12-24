@@ -177,7 +177,8 @@ export async function runWebDbMerge(env: NodeJS.ProcessEnv = process.env): Promi
     const sourceIdentity = new URL(sourceUrl);
     if (
       sourceIdentity.hostname !== "capitalguard-web-postgres.railway.internal" ||
-      sourceIdentity.pathname === `/${WEB_DB_MERGE_TARGET_DB}`
+      (sourceIdentity.port !== "" && sourceIdentity.port !== "5432") ||
+      sourceIdentity.pathname !== "/railway"
     ) {
       throw new Error("web db merge source is not the old Web database service");
     }
@@ -411,13 +412,8 @@ export async function runWebDbMergeSafely(env: NodeJS.ProcessEnv = process.env):
     // switch procedure stops the old Web deployment first, so no writer
     // races the final sync.
     const switched = databaseUrlIsMerged(env);
-    const sourceIdentity = new URL(sourceUrl);
-    if (
-      sourceIdentity.hostname !== "capitalguard-web-postgres.railway.internal" ||
-      sourceIdentity.pathname === `/${WEB_DB_MERGE_TARGET_DB}`
-    ) {
-      throw new Error("web db merge source is not the old Web database service");
-    }
-    if (switched || env.WEB_DB_MERGE_ROLLBACK === "1") throw error;
+    const rollbackInProgress =
+      error instanceof Error && error.message.includes("rollback in progress");
+    if (switched || env.WEB_DB_MERGE_ROLLBACK === "1" || rollbackInProgress) throw error;
   }
 }
