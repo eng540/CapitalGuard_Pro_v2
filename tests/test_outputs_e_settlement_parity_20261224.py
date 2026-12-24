@@ -127,8 +127,10 @@ async def test_native_callback_and_recovery_write_same_settlement_record(
 @pytest.mark.asyncio
 async def test_native_paths_agree_without_recorded_partial(
         db_session, monkeypatch):
-    """No PARTIAL recorded: both paths settle the same ledger instead
-    of recovery writing a zero-share incomplete close."""
+    """No PARTIAL recorded and no written share ([null]): the hit
+    price alone proves no share. Both paths save one explicit
+    unproven state, stay ACTIVE and write no FINAL_CLOSE — never an
+    arithmetic 100% with a weighted return."""
     callback_rec = _native_rec(db_session, 834003, "REC-EPAR/NOPART-CB",
                                with_partial=False)
     recovery_rec = _native_rec(db_session, 834004, "REC-EPAR/NOPART-REC",
@@ -137,18 +139,24 @@ async def test_native_paths_agree_without_recorded_partial(
     monkeypatch.setattr(ls_mod, "session_scope", _scope_for(db_session))
 
     await life.process_tp_hit_event(callback_rec.id, 1, Decimal(TP1))
+    await life.process_tp_hit_event(callback_rec.id, 1, Decimal(TP1))
     applied = await life._stage_native_ordinary_exits(
         db_session, recovery_rec, REVISION, {},
         "2026-12-24T09:46:00+00:00", "digest", (),
         SimpleNamespace(sequence=0), lambda obs: {}, lambda **kw: [])
     assert applied is True
     db_session.commit()
+    db_session.expire_all()
 
-    callback_close = _final_close(db_session, callback_rec.id)
-    recovery_close = _final_close(db_session, recovery_rec.id)
-    assert callback_close == recovery_close
-    assert callback_close["original_close_percent"] == "100"
-    assert callback_close["result_basis"] == "WEIGHTED_EXITS"
+    for rec_id in (callback_rec.id, recovery_rec.id):
+        fresh = db_session.get(Recommendation, rec_id)
+        assert fresh.status == RecommendationStatusEnum.ACTIVE
+        assert fresh.exit_price is None
+        types = [e.event_type for e in db_session.query(
+            RecommendationEvent).filter(
+            RecommendationEvent.recommendation_id == rec_id)]
+        assert "FINAL_CLOSE" not in types
+        assert types.count("LEGACY_SETTLEMENT_UNPROVEN") == 1
 
 
 def _follower(session, tg_id, ref, source_id):

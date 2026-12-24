@@ -506,7 +506,7 @@ async def test_plan_stuck_settlement_carries_revision_and_basis(
                                         "revision": "rev-plan-stuck",
                                         "plan_effect": effect,
                                         "result_basis": "WEIGHTED_EXITS",
-                                        "weighted_price_return_pct": "1.7531",
+                                        "weighted_price_return_pct": "1.7524",
                                         "entry_basis": ENTRY,
                                         "funded_share": "100"}),
     ])
@@ -523,7 +523,7 @@ async def test_plan_stuck_settlement_carries_revision_and_basis(
     assert close[0].event_data["mode"] == "NATIVE_PLAN"
     assert close[0].event_data["revision"] == "rev-plan-stuck"
     assert close[0].event_data["result_basis"] == "WEIGHTED_EXITS"
-    assert close[0].event_data["weighted_price_return_pct"] == "1.7531"
+    assert close[0].event_data["weighted_price_return_pct"] == "1.7524"
 
 
 @pytest.mark.asyncio

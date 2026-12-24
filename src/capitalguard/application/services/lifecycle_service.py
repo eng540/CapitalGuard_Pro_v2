@@ -1064,7 +1064,6 @@ class LifecycleService:
     def _stuck_settlement_ledger(targets, events, index, settle_price,
                                  *, partial_event_types=('PARTIAL',),
                                  prior_target_hits=False,
-                                 remainder_fallback=True,
                                  recorded_amount_first=False):
         """The ONE settlement exits ledger for a stuck final target.
 
@@ -1081,20 +1080,28 @@ class LifecycleService:
            share is unstated (raw [null] slot): that documented exit
            IS the final allocation — the arithmetic remainder
            (100 - 99.999 = 0.001) is never appended without evidence;
-        3. the recorded final-target amount;
-        4. only with no recorded allocation at all, the arithmetic
-           remainder of the recorded exits — except the follower
-           and personal writers (remainder_fallback=False), where a
-           final target with no recorded amount and no written
-           share keeps its result unavailable instead of inventing
-           a share; the personal recorded amount also outranks the
-           written share (recorded_amount_first=True), as it
-           always has.
+        3. the recorded final-target amount.
+
+        There is no arithmetic-remainder fallback: a hit price alone
+        never proves a share, and a documented 99.999% exit at another
+        price never proves a 0.001% exit at the settle price. With no
+        evidenced final allocation the ledger is unproven — the
+        native recommendation writers save the explicit unproven
+        state and write no FINAL_CLOSE, while the follower/personal
+        writers keep their accepted close with the result
+        unavailable (no share, no weighted return recorded); the
+        personal recorded amount also outranks the written share
+        (recorded_amount_first=True), as it always has.
 
         Returns exits (recorded partials in order, final exit appended
         only when not already recorded), final_share, append_pct (the
         share a close_fields-style writer still has to append: 0 when
-        the final exit is already in the ledger) and reason.
+        the final exit is already in the ledger), reason and proven.
+        Proven means an evidenced final share and a coherent exits
+        ledger accounting for the whole position (within the stored
+        dust tolerance): every row priced with a positive share, no
+        over-allocation, no missing allocation invented to reach
+        100%.
         """
         exits = []
         recorded_amount = Decimal(0)
@@ -1154,23 +1161,28 @@ class LifecycleService:
                 already_recorded = True
             elif recorded_amount > 0:
                 final_share = recorded_amount
-            elif remainder_fallback:
-                try:
-                    remainder = Decimal(100) - sum(
-                        Decimal(str(row['pct'])) for row in exits)
-                except (InvalidOperation, TypeError, ValueError):
-                    remainder = Decimal(0)
-                final_share = remainder if remainder > 0 else Decimal(0)
             else:
                 final_share = Decimal(0)
         append_pct = Decimal(0)
         if not already_recorded and final_share > 0:
             exits.append({'price': settle_price, 'pct': final_share})
             append_pct = final_share
+        proven = False
+        if final_share > 0 and exits and settle > 0 and settle.is_finite():
+            rows = [(_to_decimal(row.get('price')),
+                     _to_decimal(row.get('pct'))) for row in exits]
+            total = sum((share for _price, share in rows), Decimal(0))
+            proven = bool(
+                all(price.is_finite() and price > 0
+                    and share.is_finite() and 0 < share <= 100
+                    for price, share in rows)
+                and total <= 100
+                and Decimal(100) - total < Decimal('0.05'))
         return {
             'exits': exits,
             'final_share': final_share,
             'append_pct': append_pct,
+            'proven': proven,
             'reason': ('PARTIAL_FINAL' if any(
                 e.event_type in partial_event_types for e in (events or []))
                 else 'AUTO_FINAL'),
@@ -1302,8 +1314,7 @@ class LifecycleService:
                     _ledger = self._stuck_settlement_ledger(
                         trade.targets, trade.events, _stuck[0], _stuck[1],
                         partial_event_types=('SOURCE_PARTIAL',
-                                             'MANUAL_PARTIAL_CLOSE'),
-                        remainder_fallback=False)
+                                             'MANUAL_PARTIAL_CLOSE'))
                     fields = _close_fields_from_exits(
                         trade.entry, trade.side, _ledger['exits'])
                 elif defer_index and trade.activated_at:
@@ -1373,8 +1384,7 @@ class LifecycleService:
                             trade.targets, trade.events, _stuck[0],
                             _stuck[1],
                             partial_event_types=('SOURCE_PARTIAL',
-                                                 'MANUAL_PARTIAL_CLOSE'),
-                            remainder_fallback=False)
+                                                 'MANUAL_PARTIAL_CLOSE'))
                         for _k, _v in _close_fields_from_exits(
                                 trade.entry, trade.side,
                                 _ledger['exits']).items():
@@ -2604,20 +2614,34 @@ class LifecycleService:
                         # Only fully matching final-target proof may
                         # close: same revision as the row, same price
                         # as the recorded settle price, same target,
-                        # and the complete result contract the native
-                        # reader requires. Proof from an older
+                        # the written final share, and a result
+                        # contract that recomputes exactly from the
+                        # evidenced exits. Proof from an older
                         # revision, at another price, or without a
                         # result basis/weighted return is not proof
                         # for this row — the explicit unproven state
                         # is saved instead, with no FINAL_CLOSE and
                         # no foreign return stamped with the current
                         # revision.
+                        def _written_level(index):
+                            targets = rec_orm.targets or []
+                            if not 1 <= index <= len(targets):
+                                return None
+                            target = targets[index - 1]
+                            if not isinstance(target, dict):
+                                return None
+                            level = (_to_decimal(target.get('price')),
+                                     _to_decimal(target.get('close_percent')))
+                            return level if (level[0] > 0
+                                             and 0 < level[1] <= 100) else None
+
                         def _matching_plan_proof(event):
                             data = event.event_data
                             if event.event_type != 'PARTIAL' or not isinstance(data, dict):
                                 return None
                             effect = data.get('plan_effect')
                             revision = data.get('revision')
+                            written = _written_level(target_index)
                             if (data.get('mode') != 'NATIVE_PLAN'
                                     or not isinstance(revision, str)
                                     or not revision
@@ -2625,9 +2649,30 @@ class LifecycleService:
                                     or not isinstance(effect, dict)
                                     or effect.get('kind') != 'TARGET'
                                     or effect.get('target') != target_index
+                                    or written is None
+                                    # Share and price must match the
+                                    # written final level exactly: a
+                                    # 1% proof never settles a target
+                                    # whose written share is 99.999%.
+                                    or written[0] != settle_price
+                                    or _to_decimal(effect.get('close_share')) != written[1]
                                     or _to_decimal(data.get('price')) != settle_price
                                     or _to_decimal(effect.get('price')) != settle_price
                                     or data.get('result_basis') != 'WEIGHTED_EXITS'):
+                                return None
+                            # Any share the proof itself restates must
+                            # agree with the effect share, and a stated
+                            # remaining size must be the stored 0.00
+                            # this stuck row already carries.
+                            for _key in ('original_close_percent',
+                                         'lifecycle_close_percent',
+                                         'remaining_close_percent'):
+                                if (data.get(_key) is not None
+                                        and _to_decimal(data.get(_key)) != written[1]):
+                                    return None
+                            if (data.get('notice_remaining_pct') is not None
+                                    and _to_decimal(
+                                        data.get('notice_remaining_pct')) != 0):
                                 return None
                             weighted_raw = data.get('weighted_price_return_pct')
                             if not isinstance(weighted_raw, str):
@@ -2636,24 +2681,99 @@ class LifecycleService:
                                 weighted = Decimal(weighted_raw)
                             except InvalidOperation:
                                 return None
+                            entry_basis = _to_decimal(data.get('entry_basis'))
                             if (not weighted.is_finite()
                                     or weighted.copy_abs() >= Decimal('1e22')
                                     or weighted != quantize_native_return(weighted)
-                                    or _to_decimal(data.get('entry_basis')) <= 0
-                                    or not 0 < _to_decimal(data.get('funded_share')) <= 100
-                                    or not 0 < _to_decimal(effect.get('close_share')) <= 100):
+                                    or entry_basis <= 0
+                                    or not 0 < _to_decimal(data.get('funded_share')) <= 100):
                                 return None
+                            # Result contract consistency: recompute
+                            # the weighted return from every evidenced
+                            # current-revision plan exit. Each exit
+                            # must match its written level, no target
+                            # may repeat, the proof must be the last
+                            # evidenced exit, and the exits must
+                            # account for the whole position — a
+                            # return that does not follow from the
+                            # evidenced shares/prices/entry basis is
+                            # not proof.
+                            exits = []
+                            seen_targets = set()
+                            last_exit_event_id = None
+                            for _ev in sorted(rec_orm.events,
+                                              key=lambda e: e.id or 0):
+                                _data = _ev.event_data
+                                if (_ev.event_type != 'PARTIAL'
+                                        or not isinstance(_data, dict)
+                                        or _data.get('mode') != 'NATIVE_PLAN'
+                                        or _data.get('revision') != revision):
+                                    continue
+                                _effect = _data.get('plan_effect')
+                                if (not isinstance(_effect, dict)
+                                        or _effect.get('kind') != 'TARGET'
+                                        or type(_effect.get('target')) is not int
+                                        or _effect.get('target') in seen_targets):
+                                    return None
+                                _level = _written_level(_effect['target'])
+                                if (_level is None
+                                        or _to_decimal(_effect.get('price')) != _level[0]
+                                        or _to_decimal(_effect.get('close_share')) != _level[1]
+                                        or _to_decimal(_data.get('price')) != _level[0]):
+                                    return None
+                                seen_targets.add(_effect['target'])
+                                exits.append({'price': _level[0],
+                                              'pct': _level[1]})
+                                last_exit_event_id = _ev.id
+                            if (not exits or target_index not in seen_targets
+                                    or last_exit_event_id != event.id):
+                                return None
+                            result = position_result(
+                                entry_basis, rec_orm.side, exits)
+                            if (result['basis'] != 'WEIGHTED_EXITS'
+                                    or result.get('weighted_price_return_pct') is None
+                                    or quantize_native_return(
+                                        result['weighted_price_return_pct']) != weighted):
+                                return None
+                            if data.get('last_exit_basis') is not None:
+                                if data.get('last_exit_basis') != 'LAST_EXIT_ONLY':
+                                    return None
+                                last_raw = data.get('last_exit_price_return_pct')
+                                try:
+                                    last = Decimal(last_raw)
+                                except (InvalidOperation, TypeError):
+                                    return None
+                                if (not isinstance(last_raw, str)
+                                        or quantize_native_return(
+                                            result['last_exit_price_return_pct']) != last):
+                                    return None
                             return data, effect
 
+                        # Exactly one current-revision final-target
+                        # candidate, fully matching. A conflicting
+                        # candidate is never skipped in favour of an
+                        # earlier one: conflict means unproven.
+                        _candidates = [
+                            _event for _event in sorted(
+                                rec_orm.events, key=lambda e: e.id or 0)
+                            if _event.event_type == 'PARTIAL'
+                            and isinstance(_event.event_data, dict)
+                            and _event.event_data.get('mode') == 'NATIVE_PLAN'
+                            and _event.event_data.get('revision')
+                            == rec_orm.native_acceptance_revision
+                            and isinstance(
+                                _event.event_data.get('plan_effect'), dict)
+                            and _event.event_data['plan_effect'].get('kind')
+                            == 'TARGET'
+                            and _event.event_data['plan_effect'].get('target')
+                            == target_index]
                         _proof_event = None
                         _proof = plan_effect = None
-                        for _event in reversed(sorted(
-                                rec_orm.events, key=lambda e: e.id or 0)):
-                            _matched = _matching_plan_proof(_event)
+                        if len(_candidates) == 1:
+                            _matched = _matching_plan_proof(_candidates[0])
                             if _matched is not None:
-                                _proof_event = _event
+                                _proof_event = _candidates[0]
                                 _proof, plan_effect = _matched
-                                break
                         if _proof_event is None:
                             if self._record_settlement_unproven(
                                     s, rec=rec_orm, index=target_index):
@@ -2702,6 +2822,17 @@ class LifecycleService:
                         ledger = self._stuck_settlement_ledger(
                             rec_orm.targets, rec_orm.events, target_index,
                             settle_price)
+                        if not ledger['proven']:
+                            # Hit price alone proves no share, and a
+                            # documented exit at another price proves
+                            # no remainder at this one: explicit
+                            # unproven state once, still ACTIVE, no
+                            # FINAL_CLOSE and no weighted return.
+                            if self._record_settlement_unproven(
+                                    s, rec=rec_orm, index=target_index):
+                                await self._commit_and_dispatch(
+                                    s, rec_orm, rebuild_alerts=False)
+                            return
                         exits = ledger['exits']
                         written_share = ledger['final_share']
                         reason = ledger['reason']
@@ -3494,6 +3625,13 @@ class LifecycleService:
             # target callback): identical state, identical record.
             ledger = self._stuck_settlement_ledger(
                 rec.targets, events, stuck[0], stuck[1])
+            if not ledger['proven']:
+                # Same evidence rule as the repeat callback: no
+                # arithmetic share, no weighted return, no
+                # FINAL_CLOSE — one explicit unproven state.
+                self._record_settlement_unproven(
+                    session, rec=rec, index=stuck[0])
+                return True
             exits = ledger['exits']
             written_share = ledger['final_share']
             result = position_result(basis_entry, rec.side, exits)
@@ -4563,7 +4701,6 @@ class LifecycleService:
                         targets, trade.events, target_index, settle_price,
                         partial_event_types=('MANUAL_PARTIAL_CLOSE',),
                         prior_target_hits=True,
-                        remainder_fallback=False,
                         recorded_amount_first=True)
                     for _k, _v in _close_fields_from_exits(
                             trade.entry, trade.side, ledger['exits']).items():
