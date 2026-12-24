@@ -1124,7 +1124,15 @@ class LifecycleService:
         type, current revision, and a sequence stated on both the
         partial and the hit and equal — no type, no revision, or
         no sequence on either side is unproven, with no close and
-        no return; the fully documented partial remains.
+        no return; the fully documented partial remains. The
+        sequence must be valid on both sides (the non-negative
+        integer the writer records: empty/blank, negative or
+        textual restatements never match), and a partial declaring
+        another target staged as this hit's allocation, identity
+        fields disagreeing within a row, or a hit declaring
+        another target is a target-identity conflict, likewise
+        unproven; a prior target's own partial before the hit at
+        its own price remains an independent exit.
 
         Returns exits (recorded partials in order, final exit appended
         only when not already recorded), final_share, append_pct (the
@@ -1180,6 +1188,14 @@ class LifecycleService:
         _WRITER_KEYS = ('lifecycle', 'partial')
         _NOTICE_KEYS = ('notice', 'remaining_open')
 
+        def _target_identities(data):
+            """Every target identity a row states, in stated order."""
+            values = [data.get('target_index'), data.get('target')]
+            effect = data.get('plan_effect')
+            if isinstance(effect, dict):
+                values.append(effect.get('target'))
+            return [value for value in values if value is not None]
+
         hit_rows = []
         hit_linkage = []
         exit_rows = []
@@ -1199,6 +1215,7 @@ class LifecycleService:
                     'sequence': data.get('sequence'),
                     'price': data.get('price'),
                     'contract_price': data.get('contract_price'),
+                    'identities': _target_identities(data),
                 })
                 if recorded_amount <= 0:
                     for key in ('amount', 'original', 'declared',
@@ -1229,6 +1246,7 @@ class LifecycleService:
                     'revision': data.get('revision'),
                     'sequence': data.get('sequence'),
                     'explicit_target': explicit_target,
+                    'identities': _target_identities(data),
                     'price': data.get('contract_price',
                                       data.get('price')),
                     'stated_price': data.get('price'),
@@ -1253,19 +1271,16 @@ class LifecycleService:
         # revision, and a partial sharing the final hit's sequence
         # is that hit's allocation, never an independent exit.
         def _valid_sequence(value):
-            # A sequence proves linkage only as a stated integer:
-            # empty/blank text on both sides is absence, not a match.
-            if isinstance(value, bool):
-                return False
-            if isinstance(value, int):
-                return True
-            return (isinstance(value, str)
-                    and value.strip().isdigit())
+            # A sequence proves linkage only as the venue sequence
+            # the writer records: a non-negative integer. Empty or
+            # blank text on both sides is absence, not a match, and
+            # a negative or textual restatement is invalid on
+            # either side, never a proved link.
+            return type(value) is int and value >= 0
 
         def _same_sequence(left, right):
             return (_valid_sequence(left) and _valid_sequence(right)
-                    and int(str(left).strip())
-                    == int(str(right).strip()))
+                    and left == right)
 
         hit_revisions = {row['revision'] for row in hit_linkage
                          if row['revision'] is not None}
@@ -1279,6 +1294,12 @@ class LifecycleService:
                     and row['contract_price'] is not None
                     and _to_decimal(row['price'])
                     != _to_decimal(row['contract_price'])):
+                conflict = True
+            if native_mode is not None and any(
+                    identity != index
+                    for identity in row['identities']):
+                # The hit row itself declaring another target
+                # contradicts the hit identity it is recorded as.
                 conflict = True
         for row in exit_rows:
             if not row['partial']:
@@ -1317,6 +1338,12 @@ class LifecycleService:
                     and (type(row['explicit_target']) is not int
                          or not 1 <= row['explicit_target']
                          <= max(len(targets), index)):
+                conflict = True
+            if native_mode is not None and any(
+                    identity != row['identities'][0]
+                    for identity in row['identities'][1:]):
+                # Target identity fields disagreeing within the
+                # partial row itself prove no single allocation.
                 conflict = True
             if any(_same_sequence(row['sequence'], sequence)
                    for sequence in hit_sequences) \

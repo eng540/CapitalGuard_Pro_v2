@@ -6,8 +6,14 @@ closed with a return. Target-identity conflict and invalid sequence
 are unproven — ACTIVE, one unproven state, no FINAL_CLOSE/return in
 both native paths; the fully documented partial remains.
 """
+from decimal import Decimal
+from types import SimpleNamespace
+
 import pytest
 
+from capitalguard.application.services.lifecycle_service import (
+    LifecycleService,
+)
 from capitalguard.infrastructure.db.models import (
     Recommendation, RecommendationStatusEnum,
 )
@@ -36,6 +42,31 @@ from tests.test_outputs_e_blockers2_20261224 import (
         targets=[None], partial=(TP1, "99.999"),
         tp_extra={"revision": REVISION, "sequence": "  "},
         partial_extra={"sequence": "  ", "target_index": 1})),
+    # Negative sequence on both sides is invalid, not a match.
+    ("negative-sequence-both", dict(
+        targets=[None], partial=(TP1, "99.999"),
+        tp_extra={"revision": REVISION, "sequence": -7},
+        partial_extra={"sequence": -7, "target_index": 1})),
+    # Textual sequence on both sides is not the recorded integer.
+    ("string-sequence-both", dict(
+        targets=[None], partial=(TP1, "99.999"),
+        tp_extra={"revision": REVISION, "sequence": "7"},
+        partial_extra={"sequence": "7", "target_index": 1})),
+    # Identity fields disagreeing within the partial row.
+    ("partial-identity-fields-conflict", dict(
+        targets=[{"price": "1925", "close_percent": "0.001"}, None],
+        partial=(TP1, "99.999"),
+        tp_extra={"revision": REVISION, "sequence": 7},
+        partial_extra={"sequence": 7, "target_index": 2, "target": 1},
+        final_index=2)),
+    # The TP2 hit row itself declaring TP1.
+    ("hit-identity-conflict", dict(
+        targets=[{"price": "1925", "close_percent": "0.001"}, None],
+        partial=(TP1, "99.999"),
+        tp_extra={"revision": REVISION, "sequence": 7,
+                  "target_index": 1},
+        partial_extra={"sequence": 7, "target_index": 2},
+        final_index=2)),
 ])
 async def test_limit_identity_or_sequence_conflict_unproven(
         db_session, monkeypatch, label, kwargs):
@@ -70,3 +101,39 @@ async def test_limit_documented_partial_still_closes(
         rows = _events(db_session, rec_id, "FINAL_CLOSE")
         assert len(rows) == 1
         assert rows[0].event_data["weighted_price_return_pct"] == "2.5263"
+
+
+def test_prior_target_partial_and_zero_sequence_remain():
+    """Positive controls at the ledger: a TP1 partial before the
+    TP2 hit at its own price is an independent exit, and sequence
+    0 is a valid stated sequence on both sides."""
+    def event(event_id, event_type, data):
+        return SimpleNamespace(id=event_id, event_type=event_type,
+                               event_data=data)
+
+    prior = LifecycleService._stuck_settlement_ledger(
+        [{"price": "1925", "close_percent": "50"},
+         {"price": TP1, "close_percent": "50"}],
+        [event(1, "PARTIAL",
+               {"price": 1925, "mode": "NATIVE_LIMIT",
+                "revision": REVISION, "sequence": 5,
+                "original_close_percent": "50", "target_index": 1}),
+         event(2, "TP2_HIT",
+               {"price": 1948, "mode": "NATIVE_LIMIT",
+                "revision": REVISION, "sequence": 7, "amount": "50"})],
+        2, Decimal(TP1), revision=REVISION, native_mode="NATIVE_LIMIT")
+    assert prior["conflict"] is False
+    assert prior["proven"] is True
+    zero = LifecycleService._stuck_settlement_ledger(
+        [None],
+        [event(1, "TP1_HIT",
+               {"price": 1948, "mode": "NATIVE_LIMIT",
+                "revision": REVISION, "sequence": 0}),
+         event(2, "PARTIAL",
+               {"price": 1948, "mode": "NATIVE_LIMIT",
+                "revision": REVISION, "sequence": 0,
+                "original_close_percent": "99.999",
+                "target_index": 1})],
+        1, Decimal(TP1), revision=REVISION, native_mode="NATIVE_LIMIT")
+    assert zero["conflict"] is False
+    assert zero["proven"] is True
