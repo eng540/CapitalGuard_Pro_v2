@@ -68,6 +68,28 @@ def test_partial_after_activation_stays_partial(db_session):
     assert result["status"]=="REPLAY_PARTIAL"; assert result["run"].result_json["lifecycle_status"]=="CLOSED_TARGETS"; assert result["run"].termination_reason=="DATA_TRUNCATED_WHILE_ACTIVE"
 
 
+class PlainProvider:
+    """No daily/minute-day surface: forces the generic _replay_g6_checked path."""
+
+    def __init__(self, candles): self.candles = candles
+    def fetch(self, **_kwargs): return self.candles, "plain-test"
+
+
+def test_all_targets_hit_selects_final_target_as_terminal_event(db_session):
+    signal, bridge = _setup(db_session); signal.decision_timestamp=datetime(2025,1,1,12,tzinfo=UTC); signal.entry=Decimal("100"); signal.stop_loss=Decimal("90"); signal.targets=[{"price":"110","close_percent":50},{"price":"120","close_percent":50}]
+    start = signal.decision_timestamp
+    candles = [candle(start,101,99), candle(start+timedelta(minutes=1),111,99), candle(start+timedelta(minutes=2),121,99)]
+    result=HistoricalMarketReplayService().replay_g6(db_session,signal_id=signal.id,materialization_id=bridge.id,start=start,replay_end=start+timedelta(minutes=3),provider=PlainProvider(candles))
+    event_types=[event.event_type for event in result["events"]]
+    assert "TP1" in event_types and event_types[-1]=="TP2"
+    final_target = result["events"][-1]
+    assert result["run"].result_json["lifecycle_status"]=="CLOSED_TARGETS"
+    assert result["run"].termination_reason=="LIFECYCLE_COMPLETED"
+    assert result["status"] in {"COMPLETED","COMPLETED_UNVERIFIABLE"}
+    assert result["run"].exit_timestamp.replace(tzinfo=UTC)==final_target.event_timestamp.replace(tzinfo=UTC)
+    assert result["run"].result_json["exit_timestamp"]==final_target.event_timestamp.isoformat()
+
+
 def test_active_daily_stop_plus_target_is_unverifiable(db_session):
     signal, bridge = _setup(db_session); signal.decision_timestamp=datetime(2025,1,1,12,tzinfo=UTC); signal.entry=Decimal("100"); signal.stop_loss=Decimal("90"); signal.targets=[{"price":"110","close_percent":100}]
     days=[candle(datetime(2025,1,1,tzinfo=UTC)),candle(datetime(2025,1,2,tzinfo=UTC),111,89)]

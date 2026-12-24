@@ -151,7 +151,9 @@ jobs:
   core-release-image-boot:
     name: Core release image boot
     # Exercise the actual Dockerfile/entrypoint without touching Railway or real Telegram.
-    if: github.head_ref == 'draft/v5-stage-b-spot-evidence' || github.ref == 'refs/heads/draft/v5-stage-b-spot-evidence' || github.head_ref == 'draft/v5-stage-b-postcommit-sequence' || github.ref == 'refs/heads/draft/v5-stage-b-postcommit-sequence' || github.head_ref == 'draft/v5-stage-b-inplace-paper' || github.ref == 'refs/heads/draft/v5-stage-b-inplace-paper' || github.head_ref == 'draft/v5-stage-b-telegram-paper-picker' || github.ref == 'refs/heads/draft/v5-stage-b-telegram-paper-picker' || github.head_ref == 'fix/spot-preflight-claim-fencing' || github.ref == 'refs/heads/fix/spot-preflight-claim-fencing' || github.head_ref == 'feat/outputs-e-web-record-20261223' || github.ref == 'refs/heads/feat/outputs-e-web-record-20261223'
+    # Unconditional, like the ai-service boot above: a branch-list condition
+    # leaves this job skipped on every unlisted head, so a green run there
+    # cannot prove the no-skip CI gate.
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:

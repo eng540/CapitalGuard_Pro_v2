@@ -1409,7 +1409,7 @@ class HistoricalMarketReplayService:
             lifecycle_terminal_event = next((event for event in reversed(events) if event.event_type == "SL"), None)
         elif target_count and len(hit_targets) >= target_count:
             lifecycle_state = "CLOSED_TARGETS"
-            lifecycle_terminal_event = next((event for event in reversed(events) if event.event_type.startswith("TP") and event.event_type[2:].isascii() and event_type[2:].isdigit()), None)
+            lifecycle_terminal_event = next((event for event in reversed(events) if event.event_type.startswith("TP") and event.event_type[2:].isascii() and event.event_type[2:].isdigit()), None)
         elif "CLOSE" in event_types:
             lifecycle_state = "FINAL_CLOSE"
             lifecycle_terminal_event = next((event for event in reversed(events) if event.event_type == "CLOSE"), None)
