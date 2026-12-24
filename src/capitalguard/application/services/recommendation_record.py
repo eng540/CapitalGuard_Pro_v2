@@ -110,8 +110,10 @@ def _pct(value):
 
 
 def _share(value):
+    # Exact written share: a positive remainder under 0.1% (0.05%) is
+    # declared as written, never rounded to 0% or hidden.
     number = _num(value)
-    return None if number is None else f"{Decimal(number):.2f}".rstrip("0").rstrip(".") + "%"
+    return None if number is None else format(Decimal(number).normalize(), "f") + "%"
 
 
 def _targets(raw):

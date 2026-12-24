@@ -110,7 +110,9 @@ export function AnalystCreationReview({ preview, headingRef, liveExact, delta, e
         </li>)}</ol> : <p>{unavailable}</p>}
         {targets.length && targets.every(row => validShare(row?.close_percent)) ? (() => {
           const total = targets.reduce((sum, row) => sum + row.close_percent, 0);
-          const remainder = Math.round((100 - total) * 100) / 100;
+          // Every positive remainder as written (99.95% leaves 0.05%):
+          // never rounded away to a complete split.
+          const remainder = Number((100 - total).toFixed(6));
           return <p className="rounded-lg bg-background/55 px-3 py-2 text-xs text-muted-foreground">
             مجموع حصص الأهداف: <bdi>{total}%</bdi>
             {remainder > 0

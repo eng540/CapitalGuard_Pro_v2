@@ -503,7 +503,9 @@ def _qualified_ref(value: Any) -> str | None:
     return qualified_display_ref(value)
 
 
-def _serialize_live_position(entity: Any, live_price: float | None) -> dict[str, Any]:
+def _serialize_live_position(entity: Any, live_price: float | None,
+                             live_price_as_of: str | None = None,
+                             live_price_source: str | None = None) -> dict[str, Any]:
     asset = getattr(getattr(entity, "asset", None), "value", getattr(entity, "asset", ""))
     side = getattr(getattr(entity, "side", None), "value", getattr(entity, "side", ""))
     _eff = effective_entry(entity)
@@ -531,6 +533,10 @@ def _serialize_live_position(entity: Any, live_price: float | None) -> dict[str,
         "stop_loss": float(stop_loss),
         "open_size_percent": float(getattr(entity, "open_size_percent", 100) or 100),
         "live_price": live_price,
+        # The stamp of the observed price itself, never the wrapper's:
+        # a fresh account snapshot must not rebase an old price.
+        "live_price_as_of": live_price_as_of if live_price is not None else None,
+        "live_price_source": live_price_source if live_price is not None else None,
         "pnl_live_pct": float(price_return_pct(entry, live_price, side)) if live_price is not None else 0.0,
         "status": str(getattr(entity, "unified_status", "WATCHLIST")),
         "source_type": "TRADER_LOG" if getattr(entity, "is_user_trade", False) else "ANALYST_RECOMMENDATION",
@@ -1148,18 +1154,41 @@ async def get_trader_read_model(telegram_id: int, request: Request):
             return positions, performance, funnel, role
 
     positions, performance, funnel, workspace_role = await run_workspace_db_read(request, read_snapshot)
-    price_requests = [
-        price_service.get_cached_price(
-            getattr(getattr(position, "asset", None), "value", ""),
-            getattr(position, "market", "Futures"),
-        )
-        for position in positions
-    ]
-    prices = await asyncio.gather(*price_requests, return_exceptions=True)
-    serialized_positions = [
-        _serialize_live_position(position, price if isinstance(price, (int, float)) else None)
-        for position, price in zip(positions, prices)
-    ]
+    # Per-price freshness: only a venue-timed observed quote (the existing
+    # web venue quote path, age-gated in Core) may stand as a position's
+    # live price, carrying its own observed stamp. The untimed scalar
+    # cache — whose copies renew their TTL without the price's stamp —
+    # never supplies this read, so an old price is unavailable here
+    # rather than announced under the wrapper's fresh as_of.
+    alert_service = request.app.state.services.get("alert_service")
+    normalize = getattr(price_service, "_normalize_symbol", None)
+    quote_keys = []
+    for position in positions:
+        raw_symbol = str(getattr(getattr(position, "asset", None), "value", "") or "")
+        symbol = normalize(raw_symbol) if callable(normalize) else raw_symbol.strip().upper()
+        raw_market = str(getattr(position, "market", "Futures") or "")
+        market = "Spot" if raw_market.lower().startswith("spot") else (
+            "Futures" if raw_market.lower().startswith("futures") else None)
+        quote_keys.append((symbol, market))
+    unique_keys = list(dict.fromkeys(key for key in quote_keys if key[0] and key[1]))
+    resolved = await asyncio.gather(*[
+        resolve_web_venue_quote(price_service, alert_service, symbol, market,
+                                cached_only=False)
+        for symbol, market in unique_keys
+    ], return_exceptions=True)
+    quotes = {}
+    for key, result in zip(unique_keys, resolved):
+        quote = result[0] if isinstance(result, tuple) and result else None
+        quotes[key] = quote
+    serialized_positions = []
+    for position, key in zip(positions, quote_keys):
+        quote = quotes.get(key)
+        serialized_positions.append(_serialize_live_position(
+            position,
+            float(quote.price) if quote is not None else None,
+            quote.observed_at.isoformat() if quote is not None else None,
+            quote.source if quote is not None else None,
+        ))
     return {
         "ok": True,
         "schema_version": "2026-08-20.1",

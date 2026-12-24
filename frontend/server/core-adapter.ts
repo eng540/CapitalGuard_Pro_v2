@@ -30,6 +30,8 @@ export type CoreTraderReadModel = {
       stop_loss: number;
       open_size_percent?: number;
       live_price: number | null;
+      live_price_as_of?: string | null;
+      live_price_source?: string | null;
       pnl_live_pct: number;
       status: string;
       source_type: string;
@@ -517,6 +519,7 @@ const personalAlertsSchema = z.object({
   items: z.array(z.object({
     alert_id: z.int().positive(),
     recommendation_ref: alertPublicRef.nullable(), detail_ref: alertPublicRef.nullable(),
+    record_layer: z.enum(["follower", "trader", "analyst"]).nullable(),
     asset: z.string().max(80).nullable(), side: z.enum(["LONG", "SHORT"]).nullable(),
     kind: z.enum(["target", "final_target", "stop", "trailing_stop", "close", "activation",
       "cancellation", "partial", "edit", "analyst_edit", "publish_receipt", "delivery_alarm",
@@ -532,7 +535,8 @@ const personalAlertsSchema = z.object({
     read_at: alertInstant.nullable(),
   }).refine(item => (item.delivery_state === null) === (item.delivery_state_label === null)
     && item.failed === (item.delivery_state === "FAILED")
-    && (item.recommendation_ref !== null || item.detail_ref === null))).max(100),
+    && (item.recommendation_ref !== null || (item.detail_ref === null && item.record_layer === null))
+    && (item.recommendation_ref === null || item.record_layer !== null))).max(100),
 });
 export type CorePersonalAlerts = z.infer<typeof personalAlertsSchema>;
 

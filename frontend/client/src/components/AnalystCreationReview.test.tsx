@@ -48,3 +48,21 @@ it("signed review declares the remainder and its fate after the targets", () => 
   expect(screen.getByText(/الباقي المعلن:/).textContent).toContain("50%");
   expect(screen.getByText(/يبقى مفتوحاً بعد الأهداف/)).toBeTruthy();
 });
+
+it("signed review declares a 0.05% remainder as written, never complete", () => {
+  vi.stubGlobal("React", React);
+  const preview = {
+    asset: "BTCUSDT", market: "Spot", side: "LONG", order_type: "LIMIT",
+    entry: "47763", stop_loss: "46800", leverage_x: null,
+    targets: [{ price: "48600", close_percent: 99.95 }],
+    publication: { eligible_channel_count: 1, channels: [{ id: 1, title: "قناة" }] },
+    notes: "", worst_case_reward_risk_ratio: "2",
+    preview_expires_at: "2026-12-24T08:10:00Z",
+    initial_lifecycle_status: "PENDING", valid_until: null,
+  } as never;
+  render(<AnalystCreationReview preview={preview} headingRef={null} liveExact={null} delta={null}
+    onEditTerms={() => {}} onEditChannels={() => {}} />);
+  expect(screen.getByText(/الباقي المعلن:/).textContent).toContain("0.05%");
+  expect(screen.getByText(/يبقى مفتوحاً بعد الأهداف/)).toBeTruthy();
+  expect(screen.queryByText(/الحصص كاملة/)).toBeNull();
+});

@@ -38,7 +38,7 @@ function page() {
     <Route path="/record/:ref"><Record/></Route></Router>);
 }
 
-beforeEach(() => { vi.stubGlobal("React", React); state = {}; useQuery.mockClear(); });
+beforeEach(() => { vi.stubGlobal("React", React); state = {}; useQuery.mockReset(); useQuery.mockImplementation(() => state); });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 it("renders follower layer: events, before/after, deleted notices, costs, Aden declared once", () => {
@@ -71,4 +71,62 @@ it("refusal is one neutral Arabic answer with a way back, never distinguishing e
     <Route path="/record/:ref"><Record/></Route></Router>);
   expect(screen.getByRole("alert").textContent).toContain("غير متاح لهذا الحساب أو رابطه غير صحيح");
   expect(screen.getByRole("alert").textContent).not.toContain("upstream");
+});
+
+const trader = {
+  ...follower, layer: "trader", layer_label_ar: "صفقتي",
+  layers_available: [{ id: "trader", label_ar: "صفقتي" }],
+};
+const neutralRefusal = {
+  isError: true,
+  error: { message: "upstream distinguishing text", data: { code: "NOT_FOUND" } },
+};
+
+it("honours an explicit trader layer in the link", () => {
+  useQuery.mockImplementation((input: unknown) =>
+    (input as { layer: string }).layer === "trader" ? { data: trader } : neutralRefusal);
+  const memory = memoryLocation({ path: "/record/REC-ONE?layer=trader" });
+  render(<Router hook={memory.hook} searchHook={memory.searchHook}>
+    <Route path="/record/:ref"><Record/></Route></Router>);
+  expect(useQuery.mock.calls[0]?.[0]).toEqual({ ref: "REC-ONE", layer: "trader" });
+  expect(screen.getByText("ETHUSDT")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "صفقتي" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "سجل التوصية" })).toBeNull();
+});
+
+it("trader-only reader reaches the trader layer without an explicit link", () => {
+  // No publication membership: follower refuses neutrally, then the
+  // authorized trader layer opens — existence is never distinguished.
+  useQuery.mockImplementation((input: unknown) =>
+    (input as { layer: string }).layer === "trader" ? { data: trader } : neutralRefusal);
+  page();
+  expect(screen.getByText("ETHUSDT")).toBeTruthy();
+  expect(useQuery.mock.calls.map(call => (call[0] as { layer: string }).layer))
+    .toEqual(["follower", "trader"]);
+});
+
+it("explicit wrong layer stays one neutral refusal with a way back", () => {
+  useQuery.mockImplementation((input: unknown) =>
+    (input as { layer: string }).layer === "trader" ? { data: trader } : neutralRefusal);
+  const memory = memoryLocation({ path: "/record/REC-ONE?layer=admin" });
+  render(<Router hook={memory.hook} searchHook={memory.searchHook}>
+    <Route path="/record/:ref"><Record/></Route></Router>);
+  expect(screen.getByRole("alert").textContent)
+    .toContain("غير متاح لهذا الحساب أو رابطه غير صحيح");
+  expect(screen.getByRole("alert").textContent).not.toContain("upstream");
+  fireEvent.click(screen.getByRole("button", { name: "افتح سجل التوصية" }));
+  expect(screen.getByText("ETHUSDT")).toBeTruthy();
+});
+
+it("explicit invalid layer is the same neutral refusal, no probing", () => {
+  useQuery.mockImplementation((input: unknown) =>
+    (input as { layer: string }).layer === "trader" ? { data: trader } : neutralRefusal);
+  const memory = memoryLocation({ path: "/record/REC-ONE?layer=owner" });
+  render(<Router hook={memory.hook} searchHook={memory.searchHook}>
+    <Route path="/record/:ref"><Record/></Route></Router>);
+  expect(screen.getByRole("alert").textContent)
+    .toContain("غير متاح لهذا الحساب أو رابطه غير صحيح");
+  expect(screen.queryByText("ETHUSDT")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "افتح سجل التوصية" }));
+  expect(screen.getByText("ETHUSDT")).toBeTruthy();
 });

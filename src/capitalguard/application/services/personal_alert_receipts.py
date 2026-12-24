@@ -123,7 +123,7 @@ def read_personal_alert_receipts(session, actor):
     d = PublicationDelivery
     rows = session.execute(
         select(d.id, d.recommendation_id, Recommendation.public_ref, Recommendation.asset,
-               Recommendation.side, d.operation, d.status, d.created_at, d.sent_at,
+               Recommendation.side, Recommendation.analyst_id, d.operation, d.status, d.created_at, d.sent_at,
                d.read_at, d.payload_json, d.last_error)
         .outerjoin(Recommendation, Recommendation.id == d.recommendation_id)
         .where(*_alert_scope(actor))
@@ -147,10 +147,18 @@ def read_personal_alert_receipts(session, actor):
         kind, kind_label = classify_alert(row.operation, payload, text)
         ref = _public_ref(row.public_ref)
         failed = row.status == "FAILED"
+        detail_ref = _public_ref(details.get(row.recommendation_id)) if ref else None
         items.append({
             "alert_id": row.id,
             "recommendation_ref": ref,
-            "detail_ref": _public_ref(details.get(row.recommendation_id)) if ref else None,
+            "detail_ref": detail_ref,
+            # The layer this recipient is authorized for, named by Core:
+            # own trade -> trader, owning analyst -> analyst, else the
+            # follower layer (still membership-checked at read time).
+            "record_layer": (None if ref is None else
+                             "trader" if detail_ref else
+                             "analyst" if row.analyst_id == actor.id else
+                             "follower"),
             "asset": row.asset,
             "side": str(row.side).upper() if row.side else None,
             "kind": kind,

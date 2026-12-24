@@ -38,7 +38,7 @@ function AlertRow({ alert, onRead, reading }: { alert: Alert; onRead: (id: numbe
       <span><Time value={alert.created_at} /></span>
       {alert.recommendation_ref
         ? <Link className="inline-flex min-h-11 items-center text-cyan-200 underline underline-offset-2"
-            href={`/record/${encodeURIComponent(alert.recommendation_ref)}`}>سجل التوصية</Link>
+            href={`/record/${encodeURIComponent(alert.recommendation_ref)}?layer=${alert.record_layer ?? "follower"}`}>سجل التوصية</Link>
         : null}
       {alert.read_at
         ? <span>اطّلعت عليه: <Time value={alert.read_at} /></span>

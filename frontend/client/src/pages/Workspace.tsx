@@ -7,7 +7,7 @@ import { WorkspaceReadState } from "@/components/WorkspaceReadState";
 import CoreConnectionStatus from "@/components/CoreConnectionStatus";
 import OwnedPositionRisk, {type RiskPosition} from "@/components/OwnedPositionRisk";
 import { usePrivateReadOnline } from "@/lib/private-read-online";
-import { POSITION_SNAPSHOT_REFRESH_MS, usePositionSnapshotAge } from "@/lib/position-snapshot";
+import { observedPriceStamp, POSITION_SNAPSHOT_REFRESH_MS, usePositionSnapshotAge } from "@/lib/position-snapshot";
 import type { CoreTraderReadModel } from "../../../server/core-adapter";
 import ClosedResultsArchive from "@/components/ClosedResultsArchive";
 import MyAlerts from "@/components/MyAlerts";
@@ -389,7 +389,7 @@ function WorkspaceReads({auth}: {auth:ReturnType<typeof useAuth>}) {
           <div className="flex flex-wrap items-baseline justify-between gap-2"><span className="font-semibold"><bdi dir="ltr">{position.asset}</bdi> · {direction.label} <span className="text-xs font-normal text-muted-foreground"><bdi>{positionRefLabel(position)}</bdi></span></span><StatusPill value={position.status} label={position.status === "ACTIVE" ? "Active" : position.status === "PENDING" ? "Pending" : undefined}/></div>
           <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-sm">
             <div><dt className="text-xs text-muted-foreground">Entry</dt><dd><bdi dir="ltr" className="tabular-nums">{recordedPositionPrice(position.entry)}</bdi></dd></div>
-            {hasPrice ? <div><dt className="text-xs text-muted-foreground">Price</dt><dd><bdi dir="ltr" className="tabular-nums font-semibold">{recordedPositionPrice(position.live_price)}</bdi></dd></div> : null}
+            {hasPrice ? <div><dt className="text-xs text-muted-foreground">Price</dt><dd><bdi dir="ltr" className="tabular-nums font-semibold">{recordedPositionPrice(position.live_price)}</bdi><span className="block text-xs text-muted-foreground">{observedPriceStamp(position.live_price_as_of)}</span></dd></div> : null}
             <div><dt className="text-xs text-muted-foreground">Stop Loss</dt><dd><bdi dir="ltr" className="tabular-nums">{recordedPositionPrice(position.stop_loss)}</bdi></dd></div>
             {hasPrice && Number.isFinite(position.pnl_live_pct) ? <div><dt className="text-xs text-muted-foreground">Unrealized</dt><dd><bdi dir="ltr" className="tabular-nums font-semibold">{position.pnl_live_pct > 0 ? "+" : ""}{position.pnl_live_pct.toFixed(2)}%</bdi></dd></div> : null}
           </dl>

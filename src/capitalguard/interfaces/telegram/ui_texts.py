@@ -279,7 +279,7 @@ def calculate_real_pnl(rec: Recommendation) -> Dict[str, Any]:
             if stored_pnl is not None and not partial_closes:
                 # UserTrade carries the authoritative PnL calculated at close.
                 final_pnl = float(stored_pnl)
-            elif remaining_pct > 0.1:
+            elif remaining_pct > 1e-9:  # every positive remainder counts, however small
                 remaining_dec = price_return_pct(entry, exit_price, side, strict=True)
                 if remaining_dec is None:
                     unavailable = True
@@ -288,7 +288,7 @@ def calculate_real_pnl(rec: Recommendation) -> Dict[str, Any]:
             
             if partial_closes:
                 weighted_sum = sum(c['price'] * c['percentage'] for c in partial_closes)
-                if remaining_pct > 0.1: weighted_sum += float(exit_price) * remaining_pct
+                if remaining_pct > 1e-9: weighted_sum += float(exit_price) * remaining_pct
                 weighted_exit_price = weighted_sum / 100
             else:
                 weighted_exit_price = float(exit_price)

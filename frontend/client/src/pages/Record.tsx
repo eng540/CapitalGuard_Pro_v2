@@ -1,5 +1,5 @@
-import React, { useState } from "react";
-import { Link, useParams } from "wouter";
+import React, { useEffect, useState } from "react";
+import { Link, useParams, useSearch } from "wouter";
 import { trpc } from "@/lib/trpc";
 import { Button } from "@/components/ui/button";
 import { adenTime, facePrice, ADEN_TIME_LABEL_AR } from "@/lib/face";
@@ -46,12 +46,43 @@ function Targets({ targets }: { targets?: Array<{ n: number; label: string; pric
   </ol>;
 }
 
+const RECORD_LAYERS: RecordLayer[] = ["follower", "trader", "analyst", "admin"];
+// Without an explicit layer, the authorized layers are tried in this
+// order: a trader-only reader (own trade, no publication membership)
+// reaches the trader layer, and an analyst reaches their own layer,
+// while every refusal stays the same neutral answer. Admin is never
+// probed: an admin already passes the follower layer.
+const AUTO_LAYERS: RecordLayer[] = ["follower", "trader", "analyst"];
+
 export default function Record() {
   const params = useParams<{ ref: string }>();
   const ref = params.ref ?? "";
-  const [layer, setLayer] = useState<RecordLayer>("follower");
+  const search = useSearch();
+  const requested = new URLSearchParams(search).get("layer");
+  const explicitLayer = RECORD_LAYERS.includes(requested as RecordLayer)
+    ? requested as RecordLayer : null;
+  const [layer, setLayer] = useState<RecordLayer>(explicitLayer ?? "follower");
+  const [explicit, setExplicit] = useState(explicitLayer !== null);
+  const [invalidDismissed, setInvalidDismissed] = useState(false);
+  const invalidLayer = requested !== null && explicitLayer === null && !invalidDismissed;
+  const [autoIndex, setAutoIndex] = useState(0);
   const query = trpc.capitalguard.recommendationRecord.useQuery(
-    { ref, layer }, { retry: false, refetchOnWindowFocus: false });
+    { ref, layer }, { retry: false, refetchOnWindowFocus: false,
+      enabled: !invalidLayer });
+  const nextAutoLayer = !explicit && query.isError
+    && query.error.data?.code === "NOT_FOUND"
+    && layer === AUTO_LAYERS[autoIndex]
+    ? AUTO_LAYERS[autoIndex + 1] : undefined;
+  useEffect(() => {
+    if (!nextAutoLayer) return;
+    setAutoIndex(index => index + 1);
+    setLayer(nextAutoLayer);
+  }, [nextAutoLayer]);
+  const chooseLayer = (next: RecordLayer) => { setExplicit(true); setLayer(next); };
+  const openDefaultRecord = () => {
+    setInvalidDismissed(true);
+    setExplicit(false); setAutoIndex(0); setLayer("follower");
+  };
   const read = query.data;
   const record = read?.record;
   // Layer check in the UI as well as in the read response: only layers
@@ -65,11 +96,11 @@ export default function Record() {
     <h1 className="mt-2 text-2xl font-semibold">سجل التوصية</h1>
     <p className={`mt-1 ${muted}`}>{ADEN_TIME_LABEL_AR}</p>
 
-    {query.isLoading ? <p role="status" className={`mt-4 ${muted}`}>جارٍ قراءة سجل التوصية…</p>
-    : query.isError ? <section className={`${card} mt-4`} role="alert">
-        <p className="text-sm">{query.error.data?.code === "SERVICE_UNAVAILABLE" ? "تعذرت قراءة سجل التوصية الآن. أعد المحاولة بعد قليل." : "هذا السجل غير متاح لهذا الحساب أو رابطه غير صحيح. افتحه من حسابك الموثق في تيليجرام، أو من زر «سجل التوصية» في قناته إن كنت عضواً فيها."}</p>
+    {!invalidLayer && (query.isLoading || nextAutoLayer) ? <p role="status" className={`mt-4 ${muted}`}>جارٍ قراءة سجل التوصية…</p>
+    : invalidLayer || query.isError ? <section className={`${card} mt-4`} role="alert">
+        <p className="text-sm">{!invalidLayer && query.error?.data?.code === "SERVICE_UNAVAILABLE" ? "تعذرت قراءة سجل التوصية الآن. أعد المحاولة بعد قليل." : "هذا السجل غير متاح لهذا الحساب أو رابطه غير صحيح. افتحه من حسابك الموثق في تيليجرام، أو من زر «سجل التوصية» في قناته إن كنت عضواً فيها."}</p>
         <div className="mt-3 flex flex-wrap gap-2">
-          {layer !== "follower" ? <Button type="button" onClick={() => setLayer("follower")}>افتح سجل التوصية</Button> : null}
+          {invalidLayer || explicit || layer !== "follower" ? <Button type="button" onClick={openDefaultRecord}>افتح سجل التوصية</Button> : null}
           <Button type="button" variant="outline" onClick={() => { void query.refetch(); }}>أعد القراءة</Button>
           <Link href="/" className="inline-flex min-h-11 items-center rounded-md border border-white/15 px-4 text-sm">الصفحة الرئيسية</Link>
         </div>
@@ -78,7 +109,7 @@ export default function Record() {
       <nav aria-label="طبقات السجل" className="mt-4 flex flex-wrap gap-2">
         {read.layers_available.map(item => <Button key={item.id} type="button"
           variant={item.id === layer ? "default" : "outline"} aria-pressed={item.id === layer}
-          onClick={() => setLayer(item.id)}>{item.label_ar}</Button>)}
+          onClick={() => chooseLayer(item.id)}>{item.label_ar}</Button>)}
       </nav>
       {query.isFetching ? <p role="status" className={`mt-2 ${muted}`}>جارٍ تحديث القراءة؛ المعروض من آخر قراءة ناجحة.</p> : null}
 

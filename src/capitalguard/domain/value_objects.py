@@ -266,6 +266,30 @@ def declared_remainder_percent(targets) -> Decimal | None:
     return Decimal(100) - total
 
 
+def dust_close_applies(open_percent, targets) -> bool:
+    """True when a sub-0.1% remainder is arithmetic dust that may auto-close.
+
+    A positive remainder the author declared in writing (written shares
+    totalling below 100, however small the remainder — e.g. one 99.95%
+    target leaving a declared 0.05%) was accepted and promised open, so it
+    is never dust: no execution path may close it for being under 0.1%.
+    Dust closing keeps its old meaning only where no declared remainder
+    exists — written shares totalling 100, or an unstated share (the D
+    rule) — and a fully closed position (open at or below zero) always
+    closes. The distinction is the declared intention, not the number.
+    """
+    try:
+        open_value = Decimal(str(open_percent))
+    except (InvalidOperation, ValueError):
+        return False
+    if not open_value.is_finite() or open_value >= Decimal("0.1"):
+        return False
+    if open_value <= 0:
+        return True
+    remainder = declared_remainder_percent(targets)
+    return not (remainder is not None and remainder > 0)
+
+
 class Targets:
     """Represents a collection of ordered profit targets. Immutable."""
     def __init__(self, values: List[Dict[str, Any]]) -> None:

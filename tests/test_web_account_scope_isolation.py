@@ -32,7 +32,16 @@ async def test_owner_and_assigned_analyst_have_their_own_positions_lists_and_det
         expected[actor.telegram_user_id] = (assets, item.public_ref)
     trades = TradeService.__new__(TradeService)
     trades.repo = RecommendationRepository()
-    prices = SimpleNamespace(get_cached_price=AsyncMock(return_value=100))
+    from datetime import datetime, timezone
+    from decimal import Decimal as _Decimal
+    from capitalguard.infrastructure.market.card_quotes import CardObservedQuote
+    _observed = datetime.now(timezone.utc)
+    def _timed(symbol, **_kw):
+        return CardObservedQuote(symbol, 'Spot', 'BINANCE_SPOT_AGGTRADE',
+                                 _Decimal('100'), _observed)
+    prices = SimpleNamespace(get_cached_price=AsyncMock(return_value=100),
+                             get_timed_spot_quote=AsyncMock(side_effect=_timed),
+                             get_timed_futures_quote=AsyncMock(side_effect=_timed))
     performance = SimpleNamespace(get_trader_performance_report=Mock(return_value={}),
                                   get_trader_funnel_metrics=Mock(return_value={}))
     request = SimpleNamespace(headers={'authorization': 'Bearer isolated-key'}, app=SimpleNamespace(
@@ -54,11 +63,13 @@ async def test_owner_and_assigned_analyst_have_their_own_positions_lists_and_det
             webapp.get_owned_trader_recommendation_detail.__wrapped__(ident, expected[other.telegram_user_id][1], request)
         assert missing.value.status_code == 404
     prices.get_cached_price.reset_mock()
+    prices.get_timed_spot_quote.reset_mock()
     for ident in (unassigned.telegram_user_id, 800004):
         with pytest.raises(HTTPException) as denied:
             await webapp.get_trader_read_model(ident, request)
         assert denied.value.status_code == 403
     prices.get_cached_price.assert_not_awaited()
+    prices.get_timed_spot_quote.assert_not_awaited()
 
 
 @pytest.mark.asyncio

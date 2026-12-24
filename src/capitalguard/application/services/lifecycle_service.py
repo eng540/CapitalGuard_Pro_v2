@@ -39,7 +39,7 @@ from capitalguard.infrastructure.db.models import (
 from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository, user_trade_market
 from capitalguard.infrastructure.market.market_venue import index_market
 from capitalguard.domain.value_objects import (
-    close_percent_total_is_valid, declared_remainder_percent,
+    close_percent_total_is_valid, declared_remainder_percent, dust_close_applies,
 )
 from capitalguard.domain.scalar_crossing import ScalarCrossing, scalar_crossing_fields
 from capitalguard.domain.entities import (
@@ -1572,8 +1572,9 @@ class LifecycleService:
             **({'defer_commit': True} if _pending_removals is not None else {}),
         )
         
-        # ✅ FIXED: Compare Decimal with Decimal, not float
-        if rec.open_size_percent < Decimal('0.1'):
+        # Dust closing only where no declared remainder was promised open:
+        # a written 99.95% target leaves a declared 0.05% that stays open.
+        if dust_close_applies(rec.open_size_percent, rec.targets):
              return await self.close_recommendation_async(
                  rec.id, user_id, price, db_session, "PARTIAL_FINAL", rebuild_alerts=False,
                  **({'_pending_removals': _pending_removals} if _pending_removals is not None else {}),
@@ -1653,7 +1654,7 @@ class LifecycleService:
                     await self._sync_tracked_trades_from_recommendation(session, rec, 'SOURCE_PARTIAL', partial,
                                                                        mode=mode, defer_index=True)
             else:
-                reason = 'SL_HIT' if kind == 'STOP' else ('PARTIAL_FINAL' if rec.open_size_percent < Decimal('0.1') else 'AUTO_FINAL')
+                reason = 'SL_HIT' if kind == 'STOP' else ('PARTIAL_FINAL' if dust_close_applies(rec.open_size_percent, rec.targets) else 'AUTO_FINAL')
                 close = self._stage_recommendation_close(session, rec, price, reason=reason, mode=mode, evidence=evidence)
                 await self._sync_tracked_trades_from_recommendation(session, rec, 'SOURCE_CLOSED', close,
                                                                    mode=mode, defer_index=True)
@@ -2353,7 +2354,7 @@ class LifecycleService:
 
             should_close = (rec_orm.exit_strategy == ExitStrategyEnum.CLOSE_AT_FINAL_TP
                             and current.final and declared_remainder is None)
-            if (should_close or rec_orm.open_size_percent < Decimal('0.1')) and rec_orm.status == RecommendationStatusEnum.ACTIVE:
+            if (should_close or dust_close_applies(rec_orm.open_size_percent, rec_orm.targets)) and rec_orm.status == RecommendationStatusEnum.ACTIVE:
                 await self.close_recommendation_async(
                     rec_orm.id, analyst_uid, price, s, "AUTO_FINAL", rebuild_alerts=False, _pending_removals=removals,
                     **({"venue_crossing": venue_crossing} if venue_crossing is not None else {}),
@@ -3054,7 +3055,7 @@ class LifecycleService:
             # the final target here too; only a stop or a fully allocated
             # position is terminal.
             _remainder = declared_remainder_percent(rec.targets)
-            terminal = item.kind == 'STOP' or (remaining - shares[item.target_index] < Decimal('0.1') or (
+            terminal = item.kind == 'STOP' or (dust_close_applies(remaining - shares[item.target_index], rec.targets) or (
                 rec.exit_strategy == ExitStrategyEnum.CLOSE_AT_FINAL_TP and item.target_index == len(levels)
                 and not (_remainder and _remainder > 0)
             ))
@@ -3820,7 +3821,7 @@ class LifecycleService:
         (entry and targets, with their own times) plus the gap verdict of the same evaluator. Pure: nothing is written.
         Returns {"reject": code|None, "entry": {at, price}|None, "tps": [{index, price, at}]}. A card is REJECTED when the walk ended it (stop,
         last target, stop and target in one candle), when a stop was touched before the entry, when the replayed targets would close the
-        trade (last target, or the open size under 0.1), or when there is no verdict. The ENDED and WOULD_CLOSE rejects still carry the
+        trade (last target with no declared remainder, or dust under 0.1 where none was declared), or when there is no verdict. The ENDED and WOULD_CLOSE rejects still carry the
         assembled entry and targets: the retry settlement writes what the interrupted sequence missed before it settles (85437728)."""
         from capitalguard.infrastructure.db.models import HistoricalSignalEvent
         if verdict is None:
@@ -3850,13 +3851,23 @@ class LifecycleService:
         if tps and entry is None:
             entry = {"at": min(t["at"] for t in tps.values()), "price": None}
         tps_list = [tps[i] for i in sorted(tps, key=lambda i: (tps[i]["at"], i))]
-        if verdict.get("status") == "ENDED":   # the entry and the targets are carried too: the retry settlement needs them (85437728)
+        # A declared positive remainder (written shares below 100, however
+        # small) stays open after the final target: reaching it is not an
+        # end, and its dust is never a would-close. An unstated/total-100
+        # split keeps the old final/dust closing rules.
+        _targets = [{"close_percent": cp} for cp in (close_percents or [])]
+        _remainder = declared_remainder_percent(_targets)
+        _declared_open = _remainder is not None and _remainder > 0
+        if verdict.get("status") == "ENDED" and not (
+                _declared_open and verdict.get("reason") == "TARGET_REACHED"):
+            # the entry and the targets are carried too: the retry settlement needs them (85437728)
             return {"reject": "ENDED", "entry": entry, "tps": tps_list}
         open_size = Decimal("100")
         for idx in sorted(tps):
             cp = close_percents[idx - 1] if 0 < idx <= len(close_percents) else Decimal("0")
-            open_size -= cp
-            if idx >= len(close_percents) or open_size < Decimal("0.1"):
+            open_size -= _to_decimal(cp)
+            if (idx >= len(close_percents) and not _declared_open) or dust_close_applies(
+                    open_size, _targets):
                 return {"reject": "WOULD_CLOSE", "entry": entry, "tps": tps_list}
         return {"reject": None, "entry": entry, "tps": tps_list}
 
@@ -3945,9 +3956,16 @@ class LifecycleService:
             except (IndexError, TypeError):
                 target_info = {}
             close_percent = _to_decimal(target_info.get("close_percent", 0))
+            # Declared remainder (written shares below 100, however small)
+            # stays open after the final target here too; an unstated share
+            # keeps the D close-at-final rule, and dust closes only where
+            # no declared remainder exists.
+            _remainder = declared_remainder_percent(trade.targets)
+            _declared_open = _remainder is not None and _remainder > 0
             if replay:
                 # A replayed target never closes the trade: the card was refused before creation if it would. Defensive refusal here.
-                if target_index == len(trade.targets or []) or (_to_decimal(trade.open_size_percent) - close_percent) < Decimal("0.1"):
+                if (target_index == len(trade.targets or []) and not _declared_open) or dust_close_applies(
+                        _to_decimal(trade.open_size_percent) - close_percent, trade.targets):
                     return False
                 if not self._write_replay_tp(s, trade, target_index, price, at, close_percent):
                     return False
@@ -3968,7 +3986,8 @@ class LifecycleService:
                 },
             ))
             
-            if target_index == len(trade.targets or []) or trade.open_size_percent < Decimal("0.1"):
+            if (target_index == len(trade.targets or []) and not _declared_open) or dust_close_applies(
+                    trade.open_size_percent, trade.targets):
                 pnl = float(price_return_pct(trade.entry, price, trade.side))
                 trade.status = UserTradeStatusEnum.CLOSED
                 trade.close_price = price
@@ -3993,7 +4012,9 @@ class LifecycleService:
             else:
                 self._stage_trade_notice(
                     s, trade, f"🎯 تحقق الهدف {target_index} TP{target_index}",
-                    f"الأصل: <b>#{trade.asset}</b> · السعر: <code>{_format_price(price)}</code> · إغلاق محاكاة (لمس السعر، ليس أمر منصة): <b>{close_percent:g}%</b>",
+                    f"الأصل: <b>#{trade.asset}</b> · السعر: <code>{_format_price(price)}</code> · إغلاق محاكاة (لمس السعر، ليس أمر منصة): <b>{close_percent:g}%</b>"
+                    + (f" · البقية المعلنة <b>{face_share(_remainder)}</b> تبقى مفتوحة بعد الأهداف"
+                       if _declared_open and target_index == len(trade.targets or []) else ""),
                     mode="AUTO")
                 await self._commit_and_dispatch(s, trade, rebuild_alerts=False)
 

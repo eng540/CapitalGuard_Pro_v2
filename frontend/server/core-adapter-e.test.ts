@@ -40,7 +40,7 @@ describe("Outputs E adapter", () => {
     const body = { ok: true, schema_version: "personal-alerts.2", as_of: "2026-12-23T10:00:00Z",
       timezone: "Asia/Aden", timezone_label_ar: "كل الأوقات في تنبيهاتي بتوقيت عدن",
       coverage: { scope: "ACCOUNT_PRIVATE_NOTICES", limit: 100, order: "CREATED_DESC_STABLE", read_receipt_available: true },
-      items: [{ alert_id: 3, recommendation_ref: "REC-1", detail_ref: null, asset: "ETHUSDT",
+      items: [{ alert_id: 3, recommendation_ref: "REC-1", detail_ref: null, record_layer: "follower", asset: "ETHUSDT",
         side: "SHORT", kind: "trailing_stop", alert_type: "الوقف المتحرك", title: "🔁 الوقف المتحرك",
         detail: null, share: null, remaining: "75%", result_pct: null, delivery_state: "FAILED",
         delivery_state_label: "فشل الإرسال", failed: true, failure_step_ar: "راجع حالة التسليم",

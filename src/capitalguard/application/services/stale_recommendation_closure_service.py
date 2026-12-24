@@ -3,7 +3,7 @@ import logging
 from datetime import timedelta
 from decimal import Decimal
 
-from capitalguard.domain.value_objects import declared_remainder_percent
+from capitalguard.domain.value_objects import declared_remainder_percent, dust_close_applies
 from capitalguard.infrastructure.market.market_venue import canonical_market
 
 log = logging.getLogger(__name__)
@@ -93,7 +93,7 @@ def terminal_replay_plan(alert, trigger, terms, candles, remaining):
                 work['processed_events'].add(f'TP{index}_HIT')
                 amount = Decimal(terms['targets'][index - 1]['close_percent'])
                 remaining -= min(amount, remaining)
-                if remaining < Decimal('0.1') or (index == len(terms['targets'])
+                if dust_close_applies(remaining, terms['targets']) or (index == len(terms['targets'])
                         and terms['exit_strategy'] == 'CLOSE_AT_FINAL_TP'
                         and not (declared_remainder_percent(terms['targets']) or 0) > 0):
                     staged.append(('FINAL_TARGET', price, index, candle.open_time))

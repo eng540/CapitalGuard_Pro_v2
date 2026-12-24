@@ -16,7 +16,7 @@ vi.mock("@/lib/trpc", () => ({ trpc: {
 } }));
 
 const item = (over: Record<string, unknown>) => ({
-  alert_id: 1, recommendation_ref: "REC-ONE", detail_ref: null, asset: "ETHUSDT",
+  alert_id: 1, recommendation_ref: "REC-ONE", detail_ref: null, record_layer: "trader", asset: "ETHUSDT",
   side: "SHORT", kind: "target", alert_type: "تحقّق هدف", title: "✅ TP1 تحقّق الهدف",
   detail: null, share: "25%", remaining: "75%", result_pct: "+1.25%",
   delivery_state: "SENT", delivery_state_label: "وصل إلى تيليجرام", failed: false,
@@ -47,7 +47,7 @@ it("shows meaning, share, remaining, result and a read action that stamps read_a
   expect(buttons).toHaveLength(2);
   fireEvent.click(buttons[0]);
   expect(mutate).toHaveBeenCalledWith({ alertId: 1 });
-  expect(screen.getAllByRole("link", { name: "سجل التوصية" })[0].getAttribute("href")).toBe("/record/REC-ONE");
+  expect(screen.getAllByRole("link", { name: "سجل التوصية" })[0].getAttribute("href")).toBe("/record/REC-ONE?layer=trader");
 });
 
 it("empty and error states carry a next step", () => {

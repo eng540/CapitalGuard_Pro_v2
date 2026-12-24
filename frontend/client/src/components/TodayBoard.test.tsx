@@ -4,8 +4,9 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { AnalystFace, DecisionBoard } from "./TodayBoard";
 
-// Outputs E board guards: proximity only on a fresh price read, and an
-// analyst draft is resumable through the working bot review path.
+// Outputs E board guards: proximity only on a price whose own observed
+// stamp is fresh (never the account wrapper's), and an analyst draft is
+// resumable through the working bot review path.
 let workspaceState: Record<string, unknown> = {};
 vi.mock("@/lib/trpc", () => ({ trpc: { capitalguard: {
   analystWorkspace: { useQuery: () => workspaceState },
@@ -13,23 +14,37 @@ vi.mock("@/lib/trpc", () => ({ trpc: { capitalguard: {
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); workspaceState = {}; });
 
-const position = {
+const basePosition = {
   id: 1, public_ref: "TR-1", asset: "BTCUSDT", side: "LONG", market: "Spot",
-  entry: 70000, stop_loss: 69000, live_price: 69500, pnl_live_pct: 0,
+  entry: 70000, stop_loss: 69000, live_price: 69500,
+  live_price_as_of: new Date().toISOString(), pnl_live_pct: 0,
   open_size_percent: 100, status: "ACTIVE", source_type: "RECOMMENDATION",
   targets: [{ price: 71000, percent: 100, hit: false }], created_at: null,
-} as never;
+};
+const position = basePosition as never;
 
-it("announces proximity only when the price read is fresh", () => {
+it("announces proximity only when the price's own stamp is fresh", () => {
   vi.stubGlobal("React", React);
   const fresh = render(<DecisionBoard items={[]} positions={[position]}
     canCreate={false} readNote={null} priceAsOf={new Date().toISOString()} />);
   expect(screen.getByText(/قريب من Stop Loss/)).toBeTruthy();
+  // The displayed price carries its own observation stamp and age.
+  expect(screen.getByText(/رُصد .* بتوقيت عدن · عمره \d+ ثانية/)).toBeTruthy();
   fresh.unmount();
 
-  render(<DecisionBoard items={[]} positions={[position]}
-    canCreate={false} readNote={null}
-    priceAsOf={new Date(Date.now() - 10 * 60_000).toISOString()} />);
+  // Fresh wrapper, old price: the wrapper never rebases the price.
+  const oldPrice = { ...basePosition,
+    live_price_as_of: new Date(Date.now() - 10 * 60_000).toISOString() } as never;
+  const stale = render(<DecisionBoard items={[]} positions={[oldPrice]}
+    canCreate={false} readNote={null} priceAsOf={new Date().toISOString()} />);
+  expect(screen.queryByText(/قريب من Stop Loss/)).toBeNull();
+  expect(screen.getByText(/آخر قراءة سعرية قديمة/)).toBeTruthy();
+  stale.unmount();
+
+  // Unstamped price: unavailable for proximity, however fresh the wrapper.
+  const unstamped = { ...basePosition, live_price_as_of: null } as never;
+  render(<DecisionBoard items={[]} positions={[unstamped]}
+    canCreate={false} readNote={null} priceAsOf={new Date().toISOString()} />);
   expect(screen.queryByText(/قريب من Stop Loss/)).toBeNull();
   expect(screen.getByText(/آخر قراءة سعرية قديمة/)).toBeTruthy();
 });
