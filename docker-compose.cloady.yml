@@ -1,0 +1,34 @@
+# docker-compose.cloady.yml — CapitalGuard Pro v2 (Cloady adapter)
+#
+# Separate single-service adapter for Cloady Free (0.5 vCPU / 1 GB).
+# The root docker-compose.yml stays complete for local development
+# (cache, AI, optional local db); this file does not replace it.
+# Cloady selects this file via cloady.json at the repository root
+# ({ "composeFile": "docker-compose.cloady.yml" }), per Cloady docs
+# (https://cloady.com/docs/concepts); the panel variable
+# CLOADY_COMPOSEFILE_PATH=docker-compose.cloady.yml wins if both set.
+#
+# Environment comes from the Cloady panel, not from this file:
+#   - DATABASE_URL (Neon) and the other Core variables are set in
+#     the panel; no env_file is referenced because none exists in
+#     the deployed repository.
+#   - REDIS_URL is optional: unset, Telegram persistence falls back
+#     to PostgreSQL and the price cache runs memory-only.
+#   - AI_SERVICE_URL is set in the panel once the AI service is
+#     hosted externally; unset is the declared "unconfigured" mode,
+#     never a pointer at an unpublished internal service.
+#   - No volumes at all: Cloady Free rejects services.api.volumes
+#     even with a declared top-level named volume. Backups are
+#     external only (scheduled pg_dump to R2 / outside the
+#     container); nothing may rely on the container disk.
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      - PORT=8000
+    restart: unless-stopped
