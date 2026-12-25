@@ -72,3 +72,14 @@ it("matches historical aliases without treating missing events as verified", () 
   const { container } = render(<ReplayEventTimeline points={[]} />);
   expect(container.children.length).toBe(0);
 });
+
+it("renders event time in Aden with date rollover, not UTC", async () => {
+  render(<ReplayEventTimeline points={[
+    { event_type: "ACTIVATED", replay_status: "VERIFIED", event_timestamp: "2026-12-14T12:43:00Z" },
+    { event_type: "TP1", replay_status: "VERIFIED", event_timestamp: "2026-12-14T22:30:00Z", governing: false },
+  ]} />);
+  await userEvent.setup().click(screen.getByText(copy.heading));
+  expect(screen.getByText("2026-12-14 15:43:00")).toBeTruthy();
+  expect(screen.getByText("2026-12-15 01:30:00")).toBeTruthy();
+  expect(screen.getByText(/حدث أرشيفي من تشغيل سابق/)).toBeTruthy();
+});

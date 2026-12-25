@@ -9,7 +9,9 @@ def test_timeline_renders_financial_events_not_event_count():
         {"event_type": "TP2_HIT", "event_timestamp": "2025-11-30T16:17:00Z", "price": 89200, "pnl_pct": 1.7},
         {"event_type": "ACTIVATED", "event_timestamp": "2025-11-29T12:43:00Z", "price": 87700},
     ])
-    assert "وقت الحدث (UTC): <code>2025-11-29 12:43:00</code>" in lines[0]
+    # One named clock on the historical record: Asia/Aden (12:43Z = 15:43 Aden).
+    assert "وقت الحدث بتوقيت عدن: <code>2025-11-29 15:43:00</code>" in lines[0]
+    assert "UTC" not in " ".join(lines)
     assert "تفعيل الدخول" in lines[0]
     assert "تحقّق الهدف الثاني" in lines[1]
     assert "+1.70%" in lines[1]
@@ -71,7 +73,8 @@ def test_event_timeline_labels_prices_and_does_not_turn_missing_proof_into_certa
         {"event_type": "UNKNOWN_INTERNAL", "event_timestamp": "invalid", "replay_status": "UNKNOWN_PROOF"},
     ])
     assert "السعر عند الحدث: <code>100.50000000</code>" in rows[0]
-    assert "2026-12-14 09:34:56" in rows[0]
+    # +03:00 input is already Aden wall time; one named clock keeps it.
+    assert "2026-12-14 12:34:56" in rows[0] and "بتوقيت عدن" in rows[0]
     assert "تحققت منه المحاكاة" in rows[0]
     assert "تحقّق الهدف الثالث" in rows[1]
     assert "استنتاج من البيانات المتاحة، غير مؤكّد" in rows[1]

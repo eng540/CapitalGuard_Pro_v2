@@ -5,7 +5,7 @@
 export const workspaceDestinations = [
   { id: "positions", path: "/portfolio", label: "مراكزي", opensAr: "للمتداول والمحلل والمالك", inNav: true },
   { id: "create", path: "/analyst/workspace", label: "إنشاء توصية", opensAr: "للمحللين المفعّلين", inNav: true },
-  { id: "audit", path: "/historical", label: "تدقيق قناة", opensAr: "داخلي", inNav: false },
+  { id: "audit", path: "/historical", label: "التدقيق التاريخي", opensAr: "داخلي", inNav: false },
   { id: "analysts", path: "/analysts", label: "محللون", opensAr: "للمتداول والمحلل والمالك", inNav: true },
   { id: "risk", path: "/risk-studio", label: "مخاطر", opensAr: "للمتداول والمحلل والمالك", inNav: true },
   { id: "operations", path: "/admin", label: "إدارة", opensAr: "لمالك النظام", inNav: true },

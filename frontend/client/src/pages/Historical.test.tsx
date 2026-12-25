@@ -246,6 +246,18 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
     expect(card.queryByText(/عائد مالي مؤكد/)).toBeNull();
   });
 
+  it("distinguishes equal-count recent batches by named creation time, never by ref", () => {
+    const mk = (id: number, created_at: string) => ({ id, ref: `HB-EQUAL-${id}`, status: "REPLAYED",
+      source_kind: "PASTE", total_records: 3, created_at, metadata: { input_mode: "PASTE" } });
+    intakeListState = { isLoading: false, isError: false,
+      data: { batches: [mk(11, "2026-12-20T08:00:00Z"), mk(12, "2026-12-21T09:30:00Z")] } };
+    render(<Historical />);
+    const recent = within(document.getElementById("recent-batches")!);
+    expect(recent.getByText(/أُنشئت .*20\/12\/2026.*11:00.*بتوقيت عدن/)).toBeTruthy();
+    expect(recent.getByText(/أُنشئت .*21\/12\/2026.*12:30.*بتوقيت عدن/)).toBeTruthy();
+    expect(recent.queryByText(/HB-EQUAL/)).toBeNull();
+  });
+
   it("opens a valid batch session from a stable query deep link and rejects unsafe ids", () => {
     expect(readBatchIdFromLocation("?batch=42")).toBe(42);
     expect(readBatchIdFromLocation("?batch=0")).toBeNull();
@@ -289,7 +301,8 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
     expect(screen.queryByRole("button", {name:"إعادة القراءة"})).toBeNull();
     intakeDetailState = {data:{batch}, refetch:refetchDetail};
     view.rerender(<Historical/>);
-    expect(screen.getByText(batch.ref)).toBeTruthy();
+    expect(screen.getByText(/نتيجة الدفعة التاريخية/)).toBeTruthy();
+    expect(screen.queryByText(batch.ref)).toBeNull();  // F: no batch ref on the face
     expect(screen.queryByText(/سجلات الأدلة: 99/)).toBeNull();
     expect(screen.getByText("تعذر تحميل نتيجة تدقيق هذه الدفعة.")).toBeTruthy();
     intakeReportState = {data:{report:{...report,batch_ref:"HB-MISMATCH"}}, refetch:refetchReport};
@@ -613,7 +626,8 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
     expect(screen.queryByRole("button", { name: "استقبال وتحليل المحتوى" })).toBeNull();
     await waitFor(() => expect(outcome).toHaveBeenCalledWith({ operationKey: saved.key }));
     finish({ state: "SAVED", batchId: 89, batchRef: "RECOVERED-89" });
-    const link = await screen.findByRole("link", { name: "RECOVERED-89" });
+    const link = await screen.findByRole("link", { name: "فتح الدفعة السابقة" });
+    expect(screen.queryByText("RECOVERED-89")).toBeNull();  // F: no batch ref on the face
     expect(link.getAttribute("href")).toBe("/historical?batch=89");
     expect(submit).not.toHaveBeenCalled();
     expect(sessionStorage.getItem(legacySlot)).toBeNull();
@@ -761,7 +775,8 @@ describe("Historical zero-result presentation", () => {
       />,
     );
     expect(screen.getByText("نتيجة: لا تغيير")).toBeTruthy();
-    expect(screen.getByText(/عولج 0/)).toBeTruthy();
-    expect(screen.getByText(/تغيّر 0/)).toBeTruthy();
+    // Work counters live below the qualified face, in the work section.
+    expect(screen.getByText("عولج: 0")).toBeTruthy();
+    expect(screen.getByText("تغيّر: 0")).toBeTruthy();
   });
 });

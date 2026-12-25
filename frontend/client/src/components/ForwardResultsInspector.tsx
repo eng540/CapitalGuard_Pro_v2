@@ -63,23 +63,23 @@ export function IntakeBatchView({ batch, report, onRefresh }: { batch: IntakeBat
     ? batch.items.filter(item => item.semantic_status === "INCOMPLETE" || item.semantic_status === "CONFLICT").length
     : "غير متاح";
   return <div className="mt-5 rounded-2xl border border-white/10 bg-slate-950/40 p-2 sm:p-4">
-    <div className="flex flex-wrap items-center justify-between gap-3"><div><p className="font-mono text-xs text-cyan-200">{batch.ref}</p><p className="mt-1 text-sm text-muted-foreground">{single ? "رسالة واحدة" : total === null ? "عدد رسائل الدفعة غير متاح" : `دفعة من ${total} رسائل`} · عولج {processed} · تغيّر {changed} · يحتاج إكمال {needsReview}</p></div><div className="flex max-w-full flex-wrap items-center gap-2"><StatusPill value={batch.status} label={humanStatus(batch.status)}/>{result && <StatusPill value={batch.result_status} label={result}/>}<Button type="button" variant="outline" size="sm" onClick={onRefresh}><RefreshCw className="ml-2 h-3.5 w-3.5"/>تحديث النتائج</Button><a href={historicalSessionPath(batch.id)} className="inline-flex items-center rounded-md border border-white/10 px-2.5 py-1.5 text-xs text-cyan-100 transition hover:border-cyan-300/40 hover:bg-cyan-300/10"><ExternalLink className="ml-1.5 h-3.5 w-3.5"/>فتح الجلسة</a></div></div>
+    <div className="flex flex-wrap items-center justify-between gap-3"><div><p className="text-xs text-cyan-200">نتيجة الدفعة التاريخية{batch.created_at ? ` · أُنشئت ${new Date(batch.created_at).toLocaleString("en-GB", {timeZone: "Asia/Aden", hourCycle: "h23"})} بتوقيت عدن` : ""}</p><p className="mt-1 text-sm text-muted-foreground">{single ? "رسالة واحدة" : total === null ? "عدد رسائل الدفعة غير متاح" : `دفعة من ${total} رسائل`}</p></div><div className="flex max-w-full flex-wrap items-center gap-2"><StatusPill value={batch.status} label={humanStatus(batch.status)}/>{result && <StatusPill value={batch.result_status} label={result}/>}<Button type="button" variant="outline" size="sm" onClick={onRefresh}><RefreshCw className="ml-2 h-3.5 w-3.5"/>تحديث النتائج</Button><a href={historicalSessionPath(batch.id)} className="inline-flex items-center rounded-md border border-white/10 px-2.5 py-1.5 text-xs text-cyan-100 transition hover:border-cyan-300/40 hover:bg-cyan-300/10"><ExternalLink className="ml-1.5 h-3.5 w-3.5"/>فتح الجلسة</a></div></div>
     {report ? <Button type="button" size="sm" variant="outline" className="mt-3 border-violet-400/25 text-violet-100" onClick={() => {
       resultSection.current?.focus({ preventScroll: true });
       resultSection.current?.scrollIntoView?.({ block: "start" });
     }}>اذهب إلى نتيجة التدقيق</Button> : null}
-    <div className="mt-4 rounded-xl border border-cyan-400/15 bg-cyan-400/[.035] p-4"><p className="text-sm font-medium text-cyan-100">ماذا عمل النظام؟</p><p className="mt-2 text-xs leading-6 text-cyan-50/80">استلم النظام {single ? "الرسالة" : "الرسائل"}، حفظ زمن المصدر والهوية، استخرج القيم، ثم أوضح ما اكتمل وما يحتاج استكمالًا بسيطًا. لا يتم إنشاء توصية أو صفقة حية من هذه الشاشة.</p><div className="mt-3 grid gap-2 text-xs text-muted-foreground sm:grid-cols-5"><span>المستلم: {displayCount(batch.total_records)}</span><span>عولج: {processed}</span><span>تغيّر: {changed}</span><span>يحتاج إكمال: {needsReview}</span><span>مكرر/مرفوض: {displayCount(batch.rejected_records)}</span></div></div>
-    <div className="mt-4 space-y-3">{batch.items.map(item => <ExtractedItemCard key={item.id} batchId={batch.id} item={item} correctionsOpen={["DRY_RUN", "REVIEW_REQUIRED"].includes(batch.status)} onSaved={onRefresh}/>)}</div>
     {report ? <section ref={resultSection} tabIndex={-1} className="mt-4 scroll-mt-40 rounded-xl border border-violet-400/15 bg-violet-400/[.035] p-2 sm:p-4" aria-label="نتيجة التدقيق التاريخي">
       <div className="flex flex-wrap items-center justify-between gap-2"><h3 className="text-sm font-medium text-violet-100">نتيجة التدقيق التاريخي</h3><span className="rounded-lg bg-violet-400/10 px-2 py-1 text-[11px] text-violet-100">{humanNextAction(report.next_action)}</span></div>
-      <div className="mt-3 grid gap-2 text-xs text-muted-foreground sm:grid-cols-4"><span>سجلات الأدلة: {displayCount(report.counts?.evidence_records)}</span><span>إشارات مستخرجة: {displayCount(report.counts?.historical_signals)}</span><span>أحداث المحاكاة: {displayCount(report.counts?.replay_events)}</span><span>أحداث موثقة: {displayCount(report.counts?.verified_replay_events)}</span></div>
       {report.signals?.length ? <div className="mt-4 space-y-2">{report.signals.map(signal => {
         const view = normalizeSignal(signal);
         const canRetry = view.replay_status === "REPLAY_PARTIAL" && Number.isSafeInteger(view.receipt_id) && view.receipt_id != null && view.receipt_id > 0;
         return <ReplayResult key={view.public_ref} view={view} singleSignal={report.signals?.length === 1} retryPending={retryReplay.isPending}
           retry={canRetry ? () => retryReplay.mutate({ receiptId: view.receipt_id! }) : undefined} />;
       })}</div> : null}
+      <div className="mt-3 grid gap-2 text-xs text-muted-foreground sm:grid-cols-4"><span>سجلات الأدلة: {displayCount(report.counts?.evidence_records)}</span><span>إشارات مستخرجة: {displayCount(report.counts?.historical_signals)}</span><span>أحداث التشغيلات الحاكمة: {displayCount(report.counts?.replay_events)}</span><span>أحداث موثقة: {displayCount(report.counts?.verified_replay_events)}</span>{report.counts?.archival_replay_events ? <span>أحداث أرشيفية: {displayCount(report.counts.archival_replay_events)}</span> : null}</div>
     </section> : null}
+    <div className="mt-4 rounded-xl border border-cyan-400/15 bg-cyan-400/[.035] p-4"><p className="text-sm font-medium text-cyan-100">ماذا عمل النظام؟</p><p className="mt-2 text-xs leading-6 text-cyan-50/80">استلم النظام {single ? "الرسالة" : "الرسائل"}، حفظ زمن المصدر والهوية، استخرج القيم، ثم أوضح ما اكتمل وما يحتاج استكمالًا بسيطًا. لا يتم إنشاء توصية أو صفقة حية من هذه الشاشة.</p><div className="mt-3 grid gap-2 text-xs text-muted-foreground sm:grid-cols-5"><span>المستلم: {displayCount(batch.total_records)}</span><span>عولج: {processed}</span><span>تغيّر: {changed}</span><span>يحتاج إكمال: {needsReview}</span><span>مكرر/مرفوض: {displayCount(batch.rejected_records)}</span></div></div>
+    <div className="mt-4 space-y-3">{batch.items.map(item => <ExtractedItemCard key={item.id} batchId={batch.id} item={item} correctionsOpen={["DRY_RUN", "REVIEW_REQUIRED"].includes(batch.status)} onSaved={onRefresh}/>)}</div>
   </div>;
 }
 
@@ -90,26 +90,28 @@ function ReplayResult({ view, singleSignal, retryPending, retry }: {
   retry?: () => void;
 }) {
   const nonFinalCoverage = view.replay_status === "REPLAY_PARTIAL" || ["PARTIAL_WINDOW", "GAPPED", "UNAVAILABLE"].includes(view.coverage_status ?? "");
-  const ambiguous = view.replay_status === "COMPLETED_UNVERIFIABLE" || view.lifecycle_status === "AMBIGUOUS" || view.timeline.some(point => point?.replay_status === "AMBIGUOUS");
+  const governingTimeline = view.timeline.filter(point => point?.governing !== false);
+  const ambiguous = view.replay_status === "COMPLETED_UNVERIFIABLE" || view.lifecycle_status === "AMBIGUOUS" || governingTimeline.some(point => point?.replay_status === "AMBIGUOUS");
   const completedWithFullCoverage = view.replay_status === "COMPLETED" && view.coverage_status === "FULL";
   const replayLabel = ambiguous ? "تعذر حسم نتيجة المحاكاة" : completedWithFullCoverage ? "اكتملت جولة المحاكاة" : view.replay_status === "RUNNING" ? "المحاكاة قيد المعالجة" : view.replay_status === "FAILED" ? "تعذرت المحاكاة" : "نتيجة المحاكاة غير متاحة بعد";
   const coverageRatio = view.replay_status === "FAILED" || view.replay_status === "RUNNING" || !["FULL", "PARTIAL_WINDOW", "GAPPED"].includes(view.coverage_status ?? "")
     ? null : view.coverage_ratio;
-  const latest = view.timeline.length ? view.timeline[view.timeline.length - 1] : null;
+  const latest = governingTimeline.length ? governingTimeline[governingTimeline.length - 1] : null;
   return <article className="rounded-lg border border-white/10 bg-white/[.025] p-2 text-xs sm:p-3" aria-label={`محاكاة ${view.asset ?? "التوصية"}`}>
-    <div className="flex flex-wrap items-center justify-between gap-2"><h4 className="text-sm font-semibold"><bdi>{view.asset ?? "أصل غير محدد"}</bdi>{view.side === "LONG" ? " · شراء" : view.side === "SHORT" ? " · بيع" : ""}</h4><bdi className="font-mono text-violet-200">{view.public_ref}</bdi></div>
+    <div className="flex flex-wrap items-center justify-between gap-2"><h4 className="text-sm font-semibold"><bdi>{view.asset ?? "أصل غير محدد"}</bdi>{view.side === "LONG" ? " · شراء LONG" : view.side === "SHORT" ? " · بيع SHORT" : ""} — {qualifiedHeadline(view)}</h4></div>
+    {qualifiedScenario(view) ? <p className="mt-1 text-muted-foreground">{qualifiedScenario(view)}</p> : null}
     {nonFinalCoverage ? <ReplayCoverageNotice status={view.coverage_status} ratio={coverageRatio} retryPending={retryPending} retry={retry} />
       : <div className="mt-3 rounded-lg border border-white/10 p-3"><p className={`font-semibold ${ambiguous ? "text-amber-100" : "text-foreground"}`}>{replayLabel}</p>
         <ReplayCoverageReading status={view.coverage_status} ratio={coverageRatio} />
       </div>}
     {ambiguous ? <p className="mt-2 text-amber-100">نتيجة غامضة: بيانات الأسعار لا تكفي لحسم ما حدث بالترتيب.</p> : null}
     <p className="mt-2 text-muted-foreground">تُقاس التغطية مقابل عدد الشموع المتوقعة في الفترة المطلوبة للجولة الأحدث. لا تحسم النسبة ترتيب الأحداث داخل شمعة ولا تُحسب منها عوائد رأس المال.</p>
-    <p className="mt-2 text-muted-foreground">أحداث مسجّلة: {displayCount(view.events)} · موثقة: {displayCount(view.verified_events)}</p>
+    <p className="mt-2 text-muted-foreground">أحداث التشغيل الحاكم: {displayCount(view.events)} · موثقة: {displayCount(view.verified_events)}{view.archival_events ? ` · أحداث أرشيفية من تشغيلات سابقة: ${displayCount(view.archival_events)}` : ""}</p>
     <ReplayEventTimeline points={view.timeline} defaultOpen={singleSignal && view.timeline.length <= 3}
-      recordsNote="قد تشمل الأحداث جولات سابقة؛ حالة الشموع تخص الجولة الأحدث." />
+      recordsNote="الأحداث الأرشيفية من تشغيلات سابقة موسومة وخارج نتيجة التشغيل الحاكم؛ حالة الشموع تخص الجولة الأحدث." />
     <details className="mt-2 rounded-lg border border-white/10 p-3">
       <summary className="cursor-pointer font-medium">تفاصيل السجل</summary>
-      <p className="mt-2 text-muted-foreground">حالة السجل: {humanStatus(view.status)} · المسار التاريخي: {completedWithFullCoverage && !ambiguous ? humanLifecycle(view.lifecycle_status) : "غير محسوم"} · آخر حدث في السجل: {latest ? latest.replay_status === "VERIFIED" ? replayEventLabel(latest.event_type) : replayEventProofLabel(latest.replay_status) : view.events === 0 ? "لا أحداث مسجّلة" : "غير متاح"} · درجة الثقة المسجّلة: <bdi>{view.confidence_score ?? "غير متاحة"}</bdi></p>
+      <p className="mt-2 text-muted-foreground">حالة السجل: {humanStatus(view.status)} · المسار التاريخي: {completedWithFullCoverage && !ambiguous ? humanLifecycle(view.lifecycle_status) : "غير محسوم"} · آخر حدث في التشغيل الحاكم: {latest ? latest.replay_status === "VERIFIED" ? replayEventLabel(latest.event_type) : replayEventProofLabel(latest.replay_status) : view.events === 0 ? "لا أحداث مسجّلة" : "غير متاح"} · درجة الثقة المسجّلة: <bdi>{view.confidence_score ?? "غير متاحة"}</bdi> · مرجع السجل: <bdi>{view.public_ref}</bdi></p>
     </details>
   </article>;
 }
@@ -329,7 +331,35 @@ function ExtractedFields({ canonical }: { canonical: Record<string, unknown> }) 
   return <div className="mt-3 grid gap-2 sm:grid-cols-2">{fields.map(field => <div key={field.key} className="rounded-lg border border-white/8 bg-white/[.025] px-3 py-2 text-xs"><span className="text-muted-foreground">{field.label}</span><p className="mt-1 font-medium text-foreground">{field.key === "market" ? marketLabel(field.value) : field.key === "side" ? (field.value === "LONG" ? "شراء" : field.value === "SHORT" ? "بيع" : "اتجاه غير محدد") : formatExtractedValue(field.value)}</p></div>)}{targets.length > 0 ? <div className="rounded-lg border border-white/8 bg-white/[.025] px-3 py-2 text-xs sm:col-span-2"><span className="text-muted-foreground">الأهداف</span><ol className="mt-1 font-medium text-foreground">{targets.map(readTarget).map(({price, share}, index) => <li key={index}>الهدف {index + 1}: <bdi>{String(price ?? "غير متاح")}</bdi>{share != null && share !== "" ? <> · الحصة <bdi>{String(share)}%</bdi></> : " · الحصة غير محددة"}</li>)}</ol></div> : null}{fields.length === 0 && targets.length === 0 ? <p className="text-xs text-muted-foreground">لم تُستخرج قيم منظمة بعد؛ راجع النص أو الوسائط.</p> : null}</div>;
 }
 
-function normalizeSignal(signal: Record<string, unknown>) { return { receipt_id: typeof signal.receipt_id === "number" ? signal.receipt_id : typeof signal.receipt_id === "string" && /^[1-9]\d*$/.test(signal.receipt_id) ? Number(signal.receipt_id) : null, replay_status: signal.replay_status == null ? null : String(signal.replay_status), coverage_status: signal.coverage_status == null ? null : String(signal.coverage_status), coverage_ratio: signal.coverage_ratio, public_ref: String(signal.public_ref ?? "signal"), asset: signal.asset == null ? null : String(signal.asset), side: signal.side == null ? null : String(signal.side), status: String(signal.status ?? "UNKNOWN"), confidence_score: signal.confidence_score == null ? null : String(signal.confidence_score), events: recordedCount(signal.events), verified_events: recordedCount(signal.verified_events), lifecycle_status: String(signal.lifecycle_status ?? ""), timeline: Array.isArray(signal.timeline) ? signal.timeline as TimelinePoint[] : [] }; }
+function qualifiedHeadline(view: ReturnType<typeof normalizeSignal>): string {
+  const q = view.qualified_result;
+  const pct = (v: unknown) => v == null || v === "" || !Number.isFinite(Number(v)) ? null : `${Number(v) >= 0 ? "+" : ""}${Number(v).toFixed(2)}%`;
+  if (!q) return "لا نتيجة مؤهلة بعد";
+  const status = String(q.status ?? view.lifecycle_status ?? "").toUpperCase();
+  // Fail closed in the headline itself: a partial/running/failed governing
+  // replay or partial coverage never stands under a final closed title.
+  if (status === "NOT_QUALIFIED" || !["COMPLETED", "COMPLETED_UNVERIFIABLE"].includes(view.replay_status ?? "")
+      || view.coverage_status !== "FULL")
+    return status === "CLOSED_UNVERIFIABLE" ? "إغلاق غير مؤكد الترتيب · لا نتيجة نهائية"
+      : "لا نتيجة نهائية بعد · المحاكاة الحاكمة غير مكتملة أو تغطيتها جزئية";
+  const value = pct(q.pnl_pct), realized = pct(q.realized_pct), residual = pct(q.residual_pct);
+  if (status === "NOT_ENTERED" || status === "STOP_BEFORE_ENTRY") return "لم يصل السعر إلى الدخول · لا نتيجة";
+  if (status === "CLOSED_UNVERIFIABLE" || status === "AMBIGUOUS") return `إغلاق غير مؤكد الترتيب${realized ? ` · أُغلق ${realized.replace("+", "")}` : ""}${value ? ` · المحقّق الجزئي ${value}` : ""}${residual && residual !== "+0.00%" ? ` · المتبقي ${residual.replace("+", "")} غير محسوم` : ""}`;
+  if (String(q.availability ?? "") === "PARTIAL_REALIZED_ONLY" || (status.startsWith("CLOSED") && residual && residual !== "+0.00%"))
+    return `${status === "OPEN" ? "نشطة جزئياً" : "جزئية"}${realized ? ` · أُغلق ${realized.replace("+", "")}` : ""}${value ? ` · المحقّق ${value}` : " · لا نتيجة محققة بعد"}${residual && residual !== "+0.00%" ? ` · المتبقي ${residual.replace("+", "")} مفتوح` : ""}`;
+  if (status.startsWith("CLOSED")) return value ? `مغلقة كلياً · النتيجة ${value}` : "مغلقة كلياً · لا نتيجة قابلة للقياس";
+  if (status === "OPEN")
+    return `نشطة جزئياً${realized ? ` · أُغلق ${realized.replace("+", "")}` : ""}${value ? ` · المحقّق ${value}` : " · لا نتيجة محققة بعد"}${residual && residual !== "+0.00%" ? ` · المتبقي ${residual.replace("+", "")} مفتوح` : ""}`;
+  return value ? `النتيجة ${value}` : "لا نتيجة نهائية بعد";
+}
+function qualifiedScenario(view: ReturnType<typeof normalizeSignal>): string | null {
+  const sc = view.qualified_result?.equal_split_scenario as Record<string, unknown> | null | undefined;
+  if (!sc || sc.pnl_pct == null || !Number.isFinite(Number(sc.pnl_pct))) return null;
+  const v = Number(sc.pnl_pct);
+  return `سيناريو منفصل بتوزيع متساوٍ افتراضي: ${v >= 0 ? "+" : ""}${v.toFixed(2)}% (افتراض النظام، خارج النتيجة الرسمية والمقام)`;
+}
+
+function normalizeSignal(signal: Record<string, unknown>) { return { receipt_id: typeof signal.receipt_id === "number" ? signal.receipt_id : typeof signal.receipt_id === "string" && /^[1-9]\d*$/.test(signal.receipt_id) ? Number(signal.receipt_id) : null, replay_status: signal.replay_status == null ? null : String(signal.replay_status), coverage_status: signal.coverage_status == null ? null : String(signal.coverage_status), coverage_ratio: signal.coverage_ratio, public_ref: String(signal.public_ref ?? "signal"), asset: signal.asset == null ? null : String(signal.asset), side: signal.side == null ? null : String(signal.side), status: String(signal.status ?? "UNKNOWN"), confidence_score: signal.confidence_score == null ? null : String(signal.confidence_score), events: recordedCount(signal.events), verified_events: recordedCount(signal.verified_events), archival_events: recordedCount(signal.archival_events), lifecycle_status: String(signal.lifecycle_status ?? ""), qualified_result: (signal.qualified_result && typeof signal.qualified_result === "object" ? signal.qualified_result as Record<string, unknown> : null), timeline: Array.isArray(signal.timeline) ? signal.timeline as TimelinePoint[] : [] }; }
 function formatExtractedValue(value: unknown): string { if (Array.isArray(value)) return value.map(formatExtractedValue).join("، "); if (value && typeof value === "object") return Object.entries(value as Record<string, unknown>).map(([key, item]) => `${key}: ${formatExtractedValue(item)}`).join(" · "); return String(value); }
 function humanStatus(value: string): string { return ({ SUCCESS: "استخراج مكتمل", INCOMPLETE: "يحتاج بيانات بسيطة", CONFLICT: "تعارض يحتاج اختيارك", STAGED: "تم الاستلام", DUPLICATE: "مكرر — لا تغيير", REJECTED: "لم يُسجل", REVIEW_REQUIRED: "تم التحليل — أكمل القيم الناقصة", EVIDENCE_INGESTED: "تم ربط الدليل", VALIDATED: "تم التحقق", REPLAYED: "اكتملت المحاكاة", IMPORTED: "مستورَد", READY: "جاهز للمراجعة", AMBIGUOUS: "يحتاج مراجعة" } as Record<string, string>)[value] ?? "الحالة غير محددة"; }
 function humanResult(value: string): string | undefined { return ({ CHANGED: "نتيجة: تغييرات مسجلة", PARTIAL_CHANGE: "نتيجة: تغييرات جزئية", NO_CHANGE: "نتيجة: لا تغيير" } as Record<string, string>)[value]; }

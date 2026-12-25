@@ -6,6 +6,7 @@ export type TimelinePoint = {
   event_timestamp?: unknown;
   replay_status?: unknown;
   price?: unknown;
+  governing?: unknown;
 };
 
 function ownLabel(labels: Readonly<Record<string, string>>, key: string) {
@@ -68,7 +69,7 @@ export function ReplayEventTimeline({ points, defaultOpen = false, recordsNote }
           return (
             <li key={index} className="border-t border-white/6 pt-2 text-xs">
               {!verified ? <dl className="mb-1 font-medium text-amber-100">{proof}</dl> : null}
-              <p className="font-medium">{replayEventLabel(point.event_type)}</p>
+              <p className="font-medium">{replayEventLabel(point.event_type)}{point.governing === false ? " · حدث أرشيفي من تشغيل سابق، خارج نتيجة التشغيل الحاكم" : ""}</p>
               <dl className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-muted-foreground">
                 {verified ? proof : null}
                 {timestamp ? (
@@ -76,7 +77,7 @@ export function ReplayEventTimeline({ points, defaultOpen = false, recordsNote }
                     <dt className="inline">{copy.timeLabel}: </dt>
                     <dd className="inline">
                       <time dateTime={timestamp.toISOString()} dir="ltr">
-                        {timestamp.toISOString().slice(0, 19).replace("T", " ")}
+                        {new Date(timestamp.getTime() + 3 * 60 * 60 * 1000).toISOString().slice(0, 19).replace("T", " ")}
                       </time>
                     </dd>
                   </div>

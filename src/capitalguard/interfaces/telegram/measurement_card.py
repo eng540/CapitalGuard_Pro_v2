@@ -178,7 +178,7 @@ def render_result_card(model: Mapping[str, Any], *, detail: bool = True) -> str:
     if _pnl is not None:
         lines.append(f"على الهامش ({_lev}x، قبل الرسوم والتمويل): <code>{_n(_pnl * _lev, '%', True)}</code> (الرافعة كما ذُكرت في المنشور؛ العائد أعلاه سعري بلا رافعة)")
     if model.get("planned_rr") is not None:
-        lines.append(f"R:R المخطط (حتى آخر هدف): <code>{_n(model.get('planned_rr'), 'R')}</code> · المتحقق: <code>{_n(model.get('r_value'), 'R', True)}</code>")
+        lines.append(f"العائد مقابل المخاطرة المخطط (حتى آخر هدف، أي كم ضعف مسافة الوقف): <code>{_n(model.get('planned_rr'), 'R')}</code> · المتحقق: <code>{_n(model.get('r_value'), 'R', True)}</code>")
     if model.get("entry_levels"):
         legs = " · ".join(
             f"دخول {i}: <code>{escape(str(leg.get('price')))}</code> بحصة {escape(str(leg.get('weight_pct')))}%"
@@ -211,8 +211,8 @@ def render_result_card(model: Mapping[str, Any], *, detail: bool = True) -> str:
     if not detail:
         lines += ["", "التفاصيل والمنهج خلف «فتح التحليل»."]
     elif model.get("candles_used"):
-        lines += ["", f"أقصى ربح غير محقق أثناء الصفقة (تقريبي، يشمل شمعة الدخول): <code>{_n(model.get('mfe_pct'), '%')}</code> · <code>{_n(model.get('mfe_r'), 'R')}</code> ({_hm(model.get('mfe_time'))} بتوقيت عدن)",
-                  f"أقصى تراجع أثناء الصفقة: <code>{_n(model.get('mae_pct'), '%')}</code> · <code>{_n(model.get('mae_r'), 'R')}</code> ({_hm(model.get('mae_time'))} بتوقيت عدن)"]
+        lines += ["", f"أقصى صعود لصالح الصفقة قبل إغلاقها (أفضل نقطة وصلها السعر في اتجاهها، تقريبي ويشمل شمعة الدخول): <code>{_n(model.get('mfe_pct'), '%')}</code> · <code>{_n(model.get('mfe_r'), 'R')}</code> ({_hm(model.get('mfe_time'))} بتوقيت عدن)",
+                  f"أقصى تراجع ضد الصفقة أثناء حياتها (أسوأ نقطة وصلها السعر عكس اتجاهها): <code>{_n(model.get('mae_pct'), '%')}</code> · <code>{_n(model.get('mae_r'), 'R')}</code> ({_hm(model.get('mae_time'))} بتوقيت عدن)"]
         try:
             _over = float(model.get("mae_r")) > 1.0001
         except (TypeError, ValueError):
@@ -220,7 +220,7 @@ def render_result_card(model: Mapping[str, Any], *, detail: bool = True) -> str:
         if _over:
             lines.append("ℹ️ أقصى التراجع أكبر من مسافة الوقف (أكثر من 1R): قياس تراجع فقط، لا يثبت طبيعة الوقف ولا شرط إغلاقه")
     else:
-        lines += ["", "أقصى ربح وتراجع أثناء الصفقة: لا شموع محفوظة لهذه النافذة فلا يُحسبان"]
+        pass  # F: no permanent «غير متاحة» box; absence is not a section.
     if model.get("time_to_first_target_min") is not None:
         lines.append(f"الوصول لأول هدف بعد: <code>{_dur(model.get('time_to_first_target_min'))}</code>")
     if detail and model.get("ambiguity_count"):
@@ -228,7 +228,7 @@ def render_result_card(model: Mapping[str, Any], *, detail: bool = True) -> str:
     if model.get("verdict"):
         kind, why = model["verdict"]
         tail = _claim_tail(why)
-        lines.append(f"<b>الادعاء مقابل القياس:</b> {_VERDICT.get(kind, 'حكم غير مصنف')}" + (f" ({escape(tail)})" if tail else ""))
+        lines.append(f"<b>الادعاء مقابل القياس:</b> ما ادّعاه المصدر قورن بما قيس عندنا من أحداث السوق: {_VERDICT.get(kind, 'حكم غير مصنف')}" + (f" ({escape(tail)})" if tail else ""))
         if model.get("declared_pct") is not None:
             lines.append(f"النتيجة المعلنة في المصدر: <code>{_n(model.get('declared_pct'), '%', True)}</code> · نتيجة المحاكاة (بنسب الإغلاق المذكورة): <code>{_n(model.get('value'), '%', True)}</code> (رقمان منفصلان؛ لا يُدمجان)")
         _cmp = model.get("claim_comparison") or {}
@@ -248,4 +248,10 @@ def render_result_card(model: Mapping[str, Any], *, detail: bool = True) -> str:
     lines.extend(_caveat_lines(model.get("caveats") or ()))
     if model.get("ambiguous"):
         lines.append("⚠️ شمعة واحدة لمست الوقف وهدفًا: ترتيب الحدث داخلها غير قابل للتحقق")
+    if status == "OPEN":
+        _res = model.get("residual_pct")
+        _tail = f"نشطة · المحقّق <code>{_n(model.get('value'), '%', True)}</code>"
+        if _res not in (None, "0.00", "0.0", 0):
+            _tail += f" · المتبقي <code>{escape(str(_res))}%</code> مفتوح"
+        lines += ["", _tail]
     return "\n".join(lines)

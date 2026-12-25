@@ -119,9 +119,15 @@ async def test_closed_historical_source_card_and_gate(db_session, monkeypatch, c
         assert "المقام: توصية واحدة بنتيجة مقاسة" in card
         assert "حقول تحتاج تصحيحًا" not in card
         assert all(x in card for x in ("الهدف 1 TP1", "الهدف 2 TP2", "الهدف 3 TP3", "46464.7842", "46418.2263", "46371.6684", "30%", "50%", "20%"))
-    assert "وقت النشر: 2026-12-20 11:28:01 (توقيت عدن)" in card
+    # F face: source stamp in one named zone (Asia/Aden), no UTC mix.
+    assert "2026-12-20 11:28 بتوقيت عدن" in card and "UTC" not in card
     assert "AUTO_PROGRESS_BLOCKED" not in card and "SEMANTIC_REVIEW_REQUIRED" not in card
-    assert "بيع SHORT · العقود الآجلة Futures" in card
+    if case == "no_market":
+        # F: assumed market never stands in identity; declared below instead.
+        assert "بيع SHORT · العقود الآجلة Futures" not in card
+        assert "سوق المحاكاة: العقود الآجلة Futures" in card and "غير مذكور في المصدر" in card
+    else:
+        assert "بيع SHORT · العقود الآجلة Futures" in card
     assert "وقف الخسارة Stop Loss:" in card
     assert "الدخول Entry:" in card
     assert "افتراضي، غير مذكور" not in card

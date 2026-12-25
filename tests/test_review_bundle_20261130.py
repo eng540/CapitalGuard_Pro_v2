@@ -49,7 +49,7 @@ def test_batch_summary_label_rename_leverage_and_duplicate_line():
     items = [{"asset": "ETHUSDT", "side": "SHORT", "entry": "3000", "stop_loss": "3100", "leverage": "10x",
               "_possible_duplicate_of": "R-000003"}]
     text = pa.build_batch_summary(summary, extracted_items=items).text
-    assert "مكتملة الاستخراج: 1" in text
+    assert "مكتملة القراءة: 1" in text  # F face wording
     # Stage 6: the summary is a count header; leverage and the duplicate
     # line live on the per-item card that follows it.
     assert "بطاقة لكل توصية تلي هذا الملخص" in text and "R-000003" not in text

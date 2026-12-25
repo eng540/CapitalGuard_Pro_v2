@@ -83,7 +83,7 @@ def test_events_may_be_orm_like_objects_and_malformed_prices_do_not_crash():
 def test_card_has_measurements_and_no_success_or_failure_headline():
     m = measure(SHORT, [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "90"), ev("SL", 30, "110")], cs([(101, 95)] * 31))
     text = measurement_card(m, header="H", series_label="العقود الآجلة")
-    for must in ("TP1", "أقصى ربح غير محقق", "أقصى تراجع", "R", "الأحداث", "بتوقيت عدن"):
+    for must in ("TP1", "أقصى صعود لصالح الصفقة", "أقصى تراجع ضد الصفقة", "R", "بتوقيت عدن", "الأحداث"):  # F: defined terms, one zone
         assert must in text
     for banned in ("نجحت", "فشلت", "تعذر", "نجاح"):
         assert banned not in text
@@ -93,7 +93,7 @@ def test_card_has_measurements_and_no_success_or_failure_headline():
 def test_card_without_candles_says_mfe_unavailable_and_without_split_says_so():
     m = measure(Levels("LONG", D(100), D(90), (D(110), D(120))), [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110")])
     text = measurement_card(m, header="H")
-    assert "لا شموع محفوظة" in text and "توزيع الإغلاق غير مذكور" in text
+    assert "لا شموع محفوظة" not in text and "توزيع الإغلاق غير مذكور" in text  # F: no permanent unavailable box
 
 
 def test_unavailable_card_states_the_reason_and_is_not_a_failure_headline():
@@ -113,7 +113,7 @@ def test_item_carries_measurement_and_card_uses_it_without_a_failure_headline():
     base = {"asset": "BTCUSDT", "side": "LONG", "entry": "100", "stop_loss": "90", "targets": [{"price": "110"}]}
     text = build_single_result_card(base, temporal_route="HISTORICAL_CANDIDATE",
                                     replay_result={"replay_status": "COMPLETED", "measurement": m}).text
-    assert "أقصى ربح وتراجع" in text and "-1.00R" in text and "تعذر" not in text and "لم يكتمل" not in text
+    assert "مغلقة كلياً عند وقف الخسارة" in text.splitlines()[0] and "-1.00R" in text and "تعذر" not in text and "لم يكتمل" not in text
 
 
 def test_partial_replay_without_candles_shows_the_data_unavailable_reason_not_a_pending_message():
@@ -181,7 +181,7 @@ def test_claim_verdict(claim, measurement, expected):
 def test_card_shows_rr_verdict_and_data_line_and_stays_short():
     m = measure(LONG, [ev("ACTIVATED", 0, "100"), ev("TP1", 6, "110"), ev("SL", 9, "90")], cs([(101, 99)] * 10))
     text = measurement_card(m, header="H", verdict=("DIFFER", "CLAIM_TARGETS_MEASURED_STOP"), data_line="البيانات: الفاصل 5m")
-    assert "R:R المخطط" in text and "الادعاء مقابل القياس" in text and "يختلف" in text and "أول هدف" in text
+    assert "العائد مقابل المخاطرة المخطط" in text and "R:R" not in text and "الادعاء مقابل القياس" in text and "يختلف" in text and "أول هدف" in text
     assert len(text) < 1800
     assert "لا يمكن التحقق" in measurement_card(m, verdict=("UNVERIFIABLE", "NO_STATED_RESULT"))
 

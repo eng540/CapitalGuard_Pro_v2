@@ -234,10 +234,10 @@ export default function Historical() {
       selectBatch(result.batch.id, true);
       void intakeList.refetch();
       const message = result.batch.result_status === "NO_CHANGE"
-        ? `تمت معالجة ${result.batch.ref} دون تغييرات جديدة؛ كل العناصر مكررة أو مستبعدة.`
+        ? `عولجت الدفعة دون تغييرات جديدة؛ كل العناصر مكررة أو مستبعدة.`
         : result.batch.result_status === "PARTIAL_CHANGE"
-          ? `تمت معالجة ${result.batch.ref}: ${result.batch.changed_count} تغييرات و${result.batch.rejected_records} مكرر/مرفوض.`
-          : `تم استقبال ${result.batch.ref}: ${result.batch.changed_count} عنصرًا جديدًا من ${result.batch.processed_count}.`;
+          ? `عولجت الدفعة: ${result.batch.changed_count} تغييرات و${result.batch.rejected_records} مكرر/مرفوض.`
+          : `استُقبلت الدفعة: ${result.batch.changed_count} عنصرًا جديدًا من ${result.batch.processed_count}.`;
       toast.success(message);
     } catch (error) {
       if (accountNow.current !== account) return;
@@ -259,16 +259,17 @@ export default function Historical() {
   return <DashboardLayout><main dir="rtl" className="mx-auto min-w-0 max-w-[1380px]">
     <div className="mb-8"><p className="mb-2 text-xs font-semibold uppercase tracking-[.2em] text-violet-300">استقبال وتحليل ومراجعة</p><h1 className="text-3xl font-semibold">التدقيق التاريخي</h1><p className="mt-2 max-w-3xl text-sm leading-6 text-muted-foreground">ألصق رسالة أو ارفع ملفًا. تعرض الصفحة ما استلمه واستخرجه وما يحتاج إلى مراجعة، دون إنشاء توصية أو صفقة حية. استقبال الصور عبر Telegram.</p></div>
 
+    <section aria-label="تدقيق قناة" className="mt-6"><h2 className="mb-1 text-lg font-semibold">تدقيق قناة</h2><p className="mb-3 text-sm text-muted-foreground">منتج منفصل عن التدقيق التاريخي أدناه؛ لا تخلط نتائجه بنتائج دفعاتك التاريخية ولا تدخل مقامها.</p>
     <ChannelAuditEntry key={auditAccount} scopeKey={auditAccount} restrictionReason={auditRestrictionReason} availability={auditFlag === true ? "available" : auditFlag === false ? "closed" : "unknown"}
       sourceUri={sourceUri} onReadDelivery={publicRef =>
       api.capitalguard.analyst.recommendationPublication.query({ publicRef, includeLinkEvidence: true, includePostAudit: true })} onUseAsSource={uri => {
       setSourceUri(uri);
       intakeSource.current?.focus();
-    }} />
+    }} /></section>
 
     <section id="intake" className="mt-6 scroll-mt-6 rounded-3xl border border-cyan-400/20 bg-cyan-400/[.035] p-5">
       <SectionTitle eyebrow="مدخل واحد" title="استقبال وتحليل المحتوى" action={<span className="text-xs text-cyan-200">لن تُنشأ توصية أو صفقة حية</span>}/>
-      {recoveredState?.recovered?.map(batch => <p key={batch.id} role="status" className="mt-3 text-sm">عُثر على الدفعة السابقة في السجل: <a className="underline" href={historicalSessionPath(batch.id)}><bdi>{batch.ref}</bdi></a></p>)}
+      {recoveredState?.recovered?.map(batch => <p key={batch.id} role="status" className="mt-3 text-sm">عُثر على الدفعة السابقة في السجل: <a className="underline" href={historicalSessionPath(batch.id)}>فتح الدفعة السابقة</a></p>)}
       {account && !recoveredState && <p role="status" className="mt-3 text-sm">جارٍ التحقق من نتيجة الاستقبال السابق…</p>}
       {recoveredState?.status === "blocked" && <div className="mt-3 rounded-lg border p-3 text-sm"><p role="status">{recoveredState.error ? "تعذر التحقق من نتيجة الاستقبال السابق في السجل." : "لا تظهر نتيجة محفوظة للمحاولة السابقة بعد. لم يُسمح بإرسال مختلف."}</p><Button type="button" variant="outline" className="mt-2" onClick={startRecovery}>تحقق من النتيجة مجددًا</Button></div>}
       <form onSubmit={submitIntake} onDragOver={event => event.preventDefault()} onDrop={event => { event.preventDefault(); void loadFiles(event.dataTransfer.files); }} className="mt-4 space-y-4">
@@ -292,7 +293,7 @@ export default function Historical() {
       {intakeBatch && !batchReport ? (reportReadPending
         ? <WorkspaceReadState state="loading" className="mt-4" message="جارٍ تحميل نتيجة التدقيق…" />
         : <WorkspaceReadState state="failure" className="mt-4" message="تعذر تحميل نتيجة تدقيق هذه الدفعة." onRetry={() => { void intakeReport.refetch({cancelRefetch: false}); }} />) : null}
-      <div id="recent-batches" ref={latestBatches} tabIndex={-1} className="mt-5 scroll-mt-6 rounded-2xl border border-white/8 bg-white/[.02] p-4"><div className="flex items-center justify-between gap-3"><h2 className="text-sm font-medium">دفعاتي الأخيرة</h2><span className="text-xs text-muted-foreground">محفوظة في حسابك</span></div>{intakeList.isLoading ? <WorkspaceReadState state="loading" className="mt-3" message="جارٍ تحميل الدفعات…" /> : intakeList.isError || intakeList.fetchStatus === "paused" || !intakeList.data ? <WorkspaceReadState state="failure" className="mt-3" message="تعذر تحميل دفعاتك السابقة. أعد القراءة للمحاولة مرة أخرى." onRetry={() => { void intakeList.refetch(); }} /> : intakeList.data.batches.length === 0 ? <WorkspaceReadState state="empty" className="mt-3" message="لا توجد دفعات مدخلة بعد." /> : <div className="mt-3 space-y-2">{intakeList.data?.batches.map(batch => <button type="button" key={batch.id} onClick={() => selectBatch(batch.id)} className="flex w-full flex-wrap items-center justify-between gap-2 rounded-xl border border-white/8 bg-white/[.025] px-3 py-2 text-right text-xs hover:border-cyan-300/35"><span className="font-mono text-cyan-200">{batch.ref}</span><span>{batch.total_records} عنصر</span><StatusPill value={batch.status}/><span className="text-muted-foreground">{batch.metadata?.input_mode ? String(batch.metadata.input_mode) : batch.source_kind}</span></button>)}</div>}</div>
+      <div id="recent-batches" ref={latestBatches} tabIndex={-1} className="mt-5 scroll-mt-6 rounded-2xl border border-white/8 bg-white/[.02] p-4"><div className="flex items-center justify-between gap-3"><h2 className="text-sm font-medium">دفعاتي الأخيرة</h2><span className="text-xs text-muted-foreground">محفوظة في حسابك</span></div>{intakeList.isLoading ? <WorkspaceReadState state="loading" className="mt-3" message="جارٍ تحميل الدفعات…" /> : intakeList.isError || intakeList.fetchStatus === "paused" || !intakeList.data ? <WorkspaceReadState state="failure" className="mt-3" message="تعذر تحميل دفعاتك السابقة. أعد القراءة للمحاولة مرة أخرى." onRetry={() => { void intakeList.refetch(); }} /> : intakeList.data.batches.length === 0 ? <WorkspaceReadState state="empty" className="mt-3" message="لا توجد دفعات مدخلة بعد." /> : <div className="mt-3 space-y-2">{intakeList.data?.batches.map(batch => <button type="button" key={batch.id} onClick={() => selectBatch(batch.id)} className="flex w-full flex-wrap items-center justify-between gap-2 rounded-xl border border-white/8 bg-white/[.025] px-3 py-2 text-right text-xs hover:border-cyan-300/35"><span>دفعة تاريخية{batch.created_at ? ` · أُنشئت ${new Date(batch.created_at).toLocaleString("en-GB", {timeZone: "Asia/Aden", hourCycle: "h23"})} بتوقيت عدن` : ""}</span><span>{batch.total_records} عنصر</span><StatusPill value={batch.status}/><span className="text-muted-foreground">{intakeModeLabel(batch.metadata?.input_mode ?? batch.source_kind)}</span></button>)}</div>}</div>
     </section>
 
     <section className="mt-6 rounded-3xl border border-white/8 bg-card/70 p-5"><SectionTitle eyebrow="التدقيق التاريخي" title="سجل المتابعة التاريخي" action={ledger ? <span className="text-xs text-violet-200">وقت تحديث السجل: <HistoryTime value={ledger.as_of}/></span> : undefined}/>
@@ -314,4 +315,10 @@ function HistoryTime({ value }: { value: string | null | undefined }) {
   const calendarDay = new Date(`${value.slice(0, 10)}T00:00:00Z`);
   if (!Number.isFinite(date.getTime()) || !Number.isFinite(calendarDay.getTime()) || calendarDay.toISOString().slice(0, 10) !== value.slice(0, 10)) return "غير متاح";
   return <time dateTime={value}>{date.toLocaleString("en-GB", {timeZone: "Asia/Aden", hourCycle: "h23"})}</time>;
+}
+
+function intakeModeLabel(value: unknown): string {
+  return ({ PASTE: "لصق نص", UPLOAD: "ملف مرفوع", TELEGRAM_EXPORT: "تصدير تيليجرام",
+    MANUAL_ADMIN_IMPORT: "إدخال يدوي", FORWARD: "رسالة معاد توجيهها",
+    TELEGRAM_FORWARD: "رسالة معاد توجيهها من تيليجرام" } as Record<string, string>)[String(value ?? "")] ?? "طريقة إدخال محفوظة في السجل";
 }

@@ -571,11 +571,106 @@ class HistoricalWebIntakeService:
         session.flush()
         return {"ok": True} if public_audit else self._batch_response(session, batch)
 
+    @staticmethod
+    def _qualified_result(signal: HistoricalSignal, events: list[HistoricalSignalEvent],
+                          latest_run: Any = None) -> dict[str, Any] | None:
+        """F web face: one eligibility/measurement envelope scoped to the
+        governing replay's evidence. Only the latest run's VERIFIED events
+        measure; an inferred/ambiguous event, partial coverage, or an
+        unfinished/failed run fails closed — events from other runs never
+        combine into an official result."""
+        from capitalguard.application.services.replay_measurement import Levels, measure
+        if latest_run is None:
+            return {"status": "NOT_QUALIFIED", "reason": "NO_GOVERNING_REPLAY"}
+        run_status = str(getattr(latest_run, "status", "") or "").upper()
+        if run_status not in {"COMPLETED", "COMPLETED_UNVERIFIABLE"}:
+            return {"status": "NOT_QUALIFIED", "reason": "REPLAY_NOT_COMPLETED"}
+        if str(getattr(latest_run, "coverage_status", "") or "").upper() != "FULL":
+            return {"status": "NOT_QUALIFIED", "reason": "PARTIAL_COVERAGE"}
+        governing = [e for e in events if getattr(e, "replay_run_id", None) == latest_run.id]
+        # Preserve the verified subset as a qualified partial only: an
+        # unverified event in the governing run makes the result
+        # unverifiable with official denominator 0, never discards the
+        # verified realized/residual shares and never closes on inference.
+        has_unverified = any(str(e.replay_status).upper() != "VERIFIED" for e in governing)
+        events = [e for e in governing if str(e.replay_status).upper() == "VERIFIED"]
+        if signal.entry is None or signal.stop_loss is None or not signal.side or not events:
+            return {"status": "NOT_QUALIFIED", "reason": "NO_VERIFIED_EVENTS"}
+        targets, seen = [], set()
+        for t in (signal.targets or []):
+            if not isinstance(t, dict) or t.get("price") is None:
+                continue
+            try:
+                price = Decimal(str(t["price"]))
+            except Exception as exc:
+                log.warning("qualified target price unparseable: error_type=%s", type(exc).__name__)
+                continue
+            if price in seen:
+                continue
+            seen.add(price); targets.append(t)
+        if not targets:
+            return None
+        def _share(t: dict):
+            if t.get("close_percent") is None or t.get("pct_assumed") is True:
+                return None
+            if t.get("close_percent") in (0, 0.0, "0", "0.0", "0.00") and t.get("pct_observed") is not True:
+                return None
+            try:
+                return Decimal(str(t["close_percent"])) / 100
+            except Exception as exc:  # malformed share -> NaN -> SHARES_INVALID downstream
+                log.warning("qualified share unparseable: error_type=%s", type(exc).__name__)
+                return Decimal("NaN")
+        shares = [_share(t) for t in targets]
+        try:
+            result = measure(
+                Levels(str(signal.side), Decimal(str(signal.entry)), Decimal(str(signal.stop_loss)),
+                       tuple(Decimal(str(t["price"])) for t in targets),
+                       tuple(shares) if any(v is not None for v in shares) else None,
+                       shares_conflicting=any(t.get("share_source") == "CONFLICTING" for t in targets)),
+                [{"type": e.event_type, "timestamp": e.event_timestamp, "price": e.price,
+                  "event_data": getattr(e, "event_data", None)} for e in events])
+        except Exception as exc:  # measurement must not break the report read
+            log.warning("qualified result failed: error_type=%s", type(exc).__name__)
+            return None
+        contract = result.get("result_contract") if isinstance(result.get("result_contract"), dict) else {}
+        scenario = result.get("equal_split_scenario") if isinstance(result.get("equal_split_scenario"), dict) else None
+        unverifiable = run_status == "COMPLETED_UNVERIFIABLE" or has_unverified
+        if unverifiable:
+            # Publish partial numbers only on actual verified partial
+            # evidence: a measured positive realized share AND a positive
+            # residual still open. A fully-realized unverifiable close,
+            # or an inferred-only target with nothing verified realized
+            # (0% realized / 100% residual), is not a verified partial:
+            # fail the financial result closed.
+            try:
+                _residual = Decimal(str(result.get("residual_pct")))
+                _realized = Decimal(str(result.get("realized_pct")))
+            except Exception:
+                _residual = _realized = None
+            if not (_residual is not None and _realized is not None
+                    and _residual > 0 and Decimal("0") < _realized < Decimal("100")
+                    and result.get("pnl_pct") is not None):
+                return {"status": "CLOSED_UNVERIFIABLE", "reason": "UNVERIFIABLE_CLOSE",
+                        "pnl_pct": None, "r_value": None, "realized_pct": None,
+                        "residual_pct": None, "availability": "UNVERIFIABLE",
+                        "denominator": 0, "equal_split_scenario": None}
+        return {
+            "status": "CLOSED_UNVERIFIABLE" if unverifiable else result.get("status"),
+            "pnl_pct": result.get("pnl_pct"),
+            "r_value": result.get("r_value"),
+            "realized_pct": result.get("realized_pct"),
+            "residual_pct": result.get("residual_pct"),
+            "availability": ("PARTIAL_REALIZED_ONLY" if unverifiable
+                             else contract.get("availability")),
+            "denominator": 0 if unverifiable else contract.get("denominator"),
+            "equal_split_scenario": (
+                {"pnl_pct": scenario.get("pnl_pct"), "realized_pct": scenario.get("realized_pct"),
+                 "outside_denominator": True} if scenario and not unverifiable
+                and scenario.get("pnl_pct") is not None else None),
+        }
+
     def _signal_lifecycle_view(self, session: Session, signal: HistoricalSignal, events: list[HistoricalSignalEvent]) -> dict[str, Any]:
         ordered = sorted(events, key=lambda event: (event.event_timestamp, event.id))
-        lifecycle_status = self.forwarding_service._lifecycle_status(signal, ordered)
-        if any(str(event.replay_status).upper() == "AMBIGUOUS" for event in ordered):
-            lifecycle_status = "AMBIGUOUS"
         timeline = [
             {
                 "event_type": event.event_type,
@@ -584,11 +679,24 @@ class HistoricalWebIntakeService:
                 "replay_status": event.replay_status,
                 "price": str(event.price) if event.price is not None else None,
                 "data_source": event.data_source,
+                "replay_run_id": getattr(event, "replay_run_id", None),
             }
             for event in ordered
         ]
         receipt = session.execute(select(HistoricalForwardReceipt).where(HistoricalForwardReceipt.evidence_id == signal.evidence_id).order_by(HistoricalForwardReceipt.id.desc())).scalars().first()
         latest_run = session.execute(select(HistoricalReplayRun).where(HistoricalReplayRun.signal_id == signal.id).order_by(HistoricalReplayRun.started_at.desc(), HistoricalReplayRun.id.desc())).scalars().first()
+        qualified = self._qualified_result(signal, ordered, latest_run)
+        # One governing envelope for headline and details: lifecycle,
+        # ambiguity and last event come from the latest run only; older
+        # runs' events are archival record, labeled as such in timeline.
+        governing = [e for e in ordered if latest_run is not None
+                     and getattr(e, "replay_run_id", None) == latest_run.id]
+        lifecycle_status = self.forwarding_service._lifecycle_status(signal, governing)
+        if any(str(event.replay_status).upper() != "VERIFIED" for event in governing):
+            lifecycle_status = "AMBIGUOUS"
+        for point in timeline:
+            point["governing"] = latest_run is not None and point["replay_run_id"] == latest_run.id
+        governing_timeline = [pt for pt in timeline if pt["governing"]]
         return {
             "receipt_id": receipt.id if receipt else None,
             "replay_status": latest_run.status if latest_run else None,
@@ -603,10 +711,12 @@ class HistoricalWebIntakeService:
             "confidence_score": str(signal.confidence_score),
             "trust_tier": signal.trust_tier,
             "eligible_for_ranking": bool(signal.eligible_for_ranking),
-            "events": len(ordered),
-            "verified_events": sum(event.replay_status == "VERIFIED" for event in ordered),
+            "events": len(governing),
+            "verified_events": sum(event.replay_status == "VERIFIED" for event in governing),
+            "archival_events": len(ordered) - len(governing),
             "lifecycle_status": lifecycle_status,
-            "last_event": timeline[-1]["event_type"] if timeline else None,
+            "qualified_result": qualified,
+            "last_event": governing_timeline[-1]["event_type"] if governing_timeline else None,
             "timeline": timeline,
         }
 
@@ -619,7 +729,17 @@ class HistoricalWebIntakeService:
         signals = session.execute(select(HistoricalSignal).where(HistoricalSignal.evidence_id.in_(evidence_ids))).scalars().all() if evidence_ids else []
         signal_ids = [row.id for row in signals]
         events = session.execute(select(HistoricalSignalEvent).where(HistoricalSignalEvent.signal_id.in_(signal_ids))).scalars().all() if signal_ids else []
-        verified_events = [event for event in events if event.replay_status == "VERIFIED"]
+        # Governing counts only: latest run per signal; older runs are
+        # archival, counted separately under an explicit archival label.
+        _latest: dict[int, int] = {}
+        for _run in session.execute(select(HistoricalReplayRun).where(
+                HistoricalReplayRun.signal_id.in_(signal_ids)).order_by(
+                HistoricalReplayRun.started_at.desc(), HistoricalReplayRun.id.desc())).scalars().all() if signal_ids else []:
+            _latest.setdefault(_run.signal_id, _run.id)
+        governing_events = [e for e in events
+                            if _latest.get(e.signal_id) is not None
+                            and _latest.get(e.signal_id) == getattr(e, "replay_run_id", None)]
+        verified_events = [event for event in governing_events if event.replay_status == "VERIFIED"]
         return {
             "ok": True,
             "report": {
@@ -636,8 +756,9 @@ class HistoricalWebIntakeService:
                     "result_status": self._result_contract(batch)["result_status"],
                     "evidence_records": len(evidence),
                     "historical_signals": len(signals),
-                    "replay_events": len(events),
+                    "replay_events": len(governing_events),
                     "verified_replay_events": len(verified_events),
+                    "archival_replay_events": len(events) - len(governing_events),
                 },
                 "readiness": {
                     "owner_review_approved": (batch.metadata_json or {}).get("owner_review", {}).get("approved") is True,
