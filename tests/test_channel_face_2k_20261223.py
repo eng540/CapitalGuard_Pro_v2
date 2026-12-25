@@ -881,13 +881,60 @@ async def test_plan_pending_expiry_sweep_no_autoflush_worker_sends(db_session, m
 
 
 def test_channel_code_allocation_skips_code_predating_counter(db_session):
+    """A catalog row may predate the counter (restored/seeded data): the
+    allocator must skip the taken code instead of colliding on insert.
+
+    The precondition is derived from the current counter/catalog state
+    rather than assuming an empty catalog: under pytest-randomly an
+    earlier test can leave a committed CH-000001 row in the shared
+    SQLite file (real session_scope commits escape the savepoint
+    rollback), which made a hard-coded CH-000001 seed collide on the
+    UNIQUE channel_code constraint (CI run 51836990745 on merge head
+    b8ab254, same tree green on the branch head). The expected code is
+    still exact: the first untaken code after the counter's next value.
+    """
+    from uuid import uuid4
+
+    from sqlalchemy import select
+
     from capitalguard.application.services.identity_service import IdentityService
-    from capitalguard.infrastructure.db.models import ChannelCatalog
-    db_session.add(ChannelCatalog(public_ref="CH-SEED", channel_code="CH-000001",
-                                  telegram_channel_id=-100999, title=None, is_active=True))
-    db_session.flush()
-    catalog = IdentityService.ensure_channel_catalog(db_session, -100888)
-    assert catalog.channel_code == "CH-000002"
+    from capitalguard.infrastructure.db.models import ChannelCatalog, ScopedIdentityCounter
+    counter = db_session.execute(
+        select(ScopedIdentityCounter).where(
+            ScopedIdentityCounter.scope_type == "CHANNEL_CODE",
+            ScopedIdentityCounter.scope_id == 0)
+    ).scalar_one_or_none()
+    next_value = int(counter.next_value) if counter is not None else 1
+    taken_codes = {code for code in db_session.execute(
+        select(ChannelCatalog.channel_code)).scalars() if code}
+    taken_telegram_ids = set(db_session.execute(
+        select(ChannelCatalog.telegram_channel_id)).scalars())
+
+    def unused_telegram_id(start):
+        candidate = start
+        while candidate in taken_telegram_ids:
+            candidate -= 1
+        taken_telegram_ids.add(candidate)
+        return candidate
+
+    # Occupy exactly the code the counter would hand out first, as a row
+    # predating the counter would; if it is already taken, that row is
+    # the predating row and no seed is needed.
+    first_code = f"CH-{next_value:06d}"
+    if first_code not in taken_codes:
+        db_session.add(ChannelCatalog(
+            public_ref=f"CH-SEED-{uuid4().hex[:12].upper()}",
+            channel_code=first_code,
+            telegram_channel_id=unused_telegram_id(-100999),
+            title=None, is_active=True))
+        db_session.flush()
+        taken_codes.add(first_code)
+    expected = next_value + 1
+    while f"CH-{expected:06d}" in taken_codes:
+        expected += 1
+    catalog = IdentityService.ensure_channel_catalog(
+        db_session, unused_telegram_id(-100888))
+    assert catalog.channel_code == f"CH-{expected:06d}"
 
 
 def test_trailing_legacy_value_reads_as_price_distance():
