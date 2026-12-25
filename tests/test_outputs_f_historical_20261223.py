@@ -252,3 +252,23 @@ def test_web_unverifiable_full_close_fails_closed_not_partial():
         signal, [ev("ACTIVATED", "100"), ev("TP1", "110"), ev("TP2", "120")], run)
     assert q["status"] == "CLOSED_UNVERIFIABLE" and q["denominator"] == 0
     assert q["availability"] == "UNVERIFIABLE" and q["pnl_pct"] is None
+
+
+def test_web_inferred_only_target_publishes_no_partial_numbers():
+    import types
+    from decimal import Decimal
+    from capitalguard.application.services.historical_web_intake_service import (
+        HistoricalWebIntakeService)
+    signal = types.SimpleNamespace(entry=Decimal("100"), stop_loss=Decimal("90"), side="LONG",
+                                   targets=[{"price": "110", "close_percent": 50},
+                                            {"price": "120", "close_percent": 50}])
+    def ev(kind, status, price):
+        return types.SimpleNamespace(replay_run_id=2, event_type=kind, replay_status=status,
+                                     event_timestamp=None, price=Decimal(price), event_data=None)
+    run = types.SimpleNamespace(id=2, status="COMPLETED", coverage_status="FULL")
+    q = HistoricalWebIntakeService._qualified_result(
+        signal, [ev("ACTIVATED", "VERIFIED", "100"), ev("TP1", "INFERRED", "110")], run)
+    assert q["status"] == "CLOSED_UNVERIFIABLE" and q["denominator"] == 0
+    assert q["availability"] == "UNVERIFIABLE" and q["pnl_pct"] is None
+    assert q["realized_pct"] is None and q["residual_pct"] is None
+    assert q["equal_split_scenario"] is None

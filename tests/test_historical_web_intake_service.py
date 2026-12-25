@@ -274,6 +274,9 @@ def test_web_historical_report_exposes_core_lifecycle_and_ordered_timeline(db_se
     assert view["verified_events"] == 0
     assert view["last_event"] is None
     assert all(event["governing"] is False for event in view["timeline"])
+    counts = report["report"]["counts"]
+    assert counts["replay_events"] == 0 and counts["verified_replay_events"] == 0
+    assert counts["archival_replay_events"] == 2
     assert [event["event_type"] for event in view["timeline"]] == ["ACTIVATED", "TP1"]
     assert view["timeline"][1]["replay_status"] == "AMBIGUOUS"
     assert view["timeline"][1]["price"] == "110.00000000"

@@ -636,14 +636,20 @@ class HistoricalWebIntakeService:
         scenario = result.get("equal_split_scenario") if isinstance(result.get("equal_split_scenario"), dict) else None
         unverifiable = run_status == "COMPLETED_UNVERIFIABLE" or has_unverified
         if unverifiable:
-            # Publish partial numbers only on actual partial evidence
-            # (residual still open). A fully-realized unverifiable close
-            # is not a verified partial: fail the financial result closed.
+            # Publish partial numbers only on actual verified partial
+            # evidence: a measured positive realized share AND a positive
+            # residual still open. A fully-realized unverifiable close,
+            # or an inferred-only target with nothing verified realized
+            # (0% realized / 100% residual), is not a verified partial:
+            # fail the financial result closed.
             try:
                 _residual = Decimal(str(result.get("residual_pct")))
+                _realized = Decimal(str(result.get("realized_pct")))
             except Exception:
-                _residual = None
-            if _residual is None or _residual == 0:
+                _residual = _realized = None
+            if not (_residual is not None and _realized is not None
+                    and _residual > 0 and Decimal("0") < _realized < Decimal("100")
+                    and result.get("pnl_pct") is not None):
                 return {"status": "CLOSED_UNVERIFIABLE", "reason": "UNVERIFIABLE_CLOSE",
                         "pnl_pct": None, "r_value": None, "realized_pct": None,
                         "residual_pct": None, "availability": "UNVERIFIABLE",
@@ -730,7 +736,9 @@ class HistoricalWebIntakeService:
                 HistoricalReplayRun.signal_id.in_(signal_ids)).order_by(
                 HistoricalReplayRun.started_at.desc(), HistoricalReplayRun.id.desc())).scalars().all() if signal_ids else []:
             _latest.setdefault(_run.signal_id, _run.id)
-        governing_events = [e for e in events if _latest.get(e.signal_id) == getattr(e, "replay_run_id", None)]
+        governing_events = [e for e in events
+                            if _latest.get(e.signal_id) is not None
+                            and _latest.get(e.signal_id) == getattr(e, "replay_run_id", None)]
         verified_events = [event for event in governing_events if event.replay_status == "VERIFIED"]
         return {
             "ok": True,
