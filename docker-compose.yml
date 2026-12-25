@@ -16,6 +16,10 @@
 #   - AI_SERVICE_URL is set in the panel once the AI service is hosted
 #     externally; unset is the declared "unconfigured" mode, never
 #     a pointer at an unpublished internal service.
+#   - No volumes: Cloady Free rejects services.api.volumes even with a
+#     declared top-level named volume. Backups are external only
+#     (scheduled pg_dump to R2 / outside the container); nothing may
+#     rely on the container disk surviving a restart.
 
 services:
   api:
@@ -26,11 +30,4 @@ services:
       - "8000:8000"
     environment:
       - PORT=8000
-    volumes:
-      # Declared named volume (Cloady rejects bind mounts): keeps
-      # scheduled pg_dump backups across container restarts.
-      - cg_backups:/app/backups
     restart: unless-stopped
-
-volumes:
-  cg_backups:
