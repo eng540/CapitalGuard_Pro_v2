@@ -317,9 +317,23 @@ class AlertService:
                 type(exc).__name__,
             )
             self._guard_stopped_at = time.monotonic()
+            self._loop_heartbeat_mono = None
             loop = self._bg_loop
             if loop is not None and loop.is_running():
-                loop.stop()
+                # Fatal exit drains owned tasks (heartbeat included)
+                # before loop teardown, exactly like a normal stop.
+                owned = [t for t in (getattr(self, "_heartbeat_task", None),
+                                     getattr(self, "_price_cache_task", None),
+                                     getattr(self, "_index_sync_task", None),
+                                     *getattr(self, "_symbol_workers", {}).values())
+                         if t is not None and t is not task]
+                async def _fatal_shutdown():
+                    for owned_task in owned:
+                        owned_task.cancel()
+                    if owned:
+                        await asyncio.gather(*owned, return_exceptions=True)
+                    loop.stop()
+                loop.create_task(_fatal_shutdown())
 
     def _sample_loop_thread(self, samples: int = 40, interval_s: float = 0.025) -> str:
         """Diagnostic only (runs in the watchdog thread, about 1s, only while price_queue is backed up): where the
@@ -781,9 +795,21 @@ class AlertService:
                     type(e).__name__,
                 )
             finally:
+                # Runner exit (fatal or normal): drain any owned task
+                # still pending before dropping loop/task references.
                 try:
-                    if self._bg_loop and self._bg_loop.is_running():
-                        self._bg_loop.call_soon_threadsafe(self._bg_loop.stop)
+                    loop = self._bg_loop
+                    if loop is not None and not loop.is_closed() and not loop.is_running():
+                        pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+                        if pending:
+                            for pending_task in pending:
+                                pending_task.cancel()
+                            loop.run_until_complete(asyncio.wait_for(
+                                asyncio.gather(*pending, return_exceptions=True), timeout=5))
+                    heartbeat = getattr(self, "_heartbeat_task", None)
+                    if heartbeat is not None and heartbeat.done():
+                        self._heartbeat_task = None
+                        self._loop_heartbeat_mono = None
                 except Exception as _exc:
                     _log_swallowed(log, "alert_service:215", _exc, level=logging.DEBUG)
 
@@ -2830,10 +2856,17 @@ class AlertService:
                         loop.stop()
                     loop.create_task(_shutdown())
                 loop.call_soon_threadsafe(_schedule_shutdown)
-            elif self._bg_loop:
+            elif self._bg_loop and not self._bg_loop.is_closed():
+                # Already-stopped loop: run it briefly to drain the
+                # owned heartbeat cancellation to completion.
                 heartbeat_task = getattr(self, "_heartbeat_task", None)
-                if heartbeat_task:
+                if heartbeat_task is not None and not heartbeat_task.done():
                     heartbeat_task.cancel()
+                    try:
+                        self._bg_loop.run_until_complete(asyncio.wait_for(
+                            asyncio.gather(heartbeat_task, return_exceptions=True), timeout=5))
+                    except Exception as exc:
+                        log.warning("AlertService heartbeat drain failed (%s)", type(exc).__name__)
             if self._bg_thread:
                 self._bg_thread.join(timeout=5.0)
             self._heartbeat_task = None

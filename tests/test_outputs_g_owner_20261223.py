@@ -530,3 +530,38 @@ def test_analyst_delivery_pages_shared_model(db_session):
     assert pages >= 2
     last = ops.analyst_delivery_text(db_session, analyst_id=owner.id, page=pages)
     assert "قناة 36" in last and len(last) < 4096
+
+
+def test_fatal_router_exit_drains_heartbeat():
+    import asyncio, threading, time
+    from capitalguard.application.services.alert_service import AlertService
+    svc = object.__new__(AlertService)
+    svc._symbol_workers = {}
+    svc._price_cache_task = None
+    svc._index_sync_task = None
+    svc._stopping = False
+    svc._started_mono = time.monotonic()
+    holder = {}
+    def runner():
+        loop = asyncio.new_event_loop()
+        svc._bg_loop = loop
+        asyncio.set_event_loop(loop)
+        async def heartbeat():
+            while True:
+                svc._loop_heartbeat_mono = time.monotonic()
+                await asyncio.sleep(0.01)
+        async def boom():
+            raise RuntimeError("router died")
+        svc._heartbeat_task = loop.create_task(heartbeat())
+        holder["heartbeat"] = svc._heartbeat_task
+        router = loop.create_task(boom())
+        router.add_done_callback(svc._on_critical_task_done)
+        loop.run_forever()
+        holder["loop"] = loop
+    thread = threading.Thread(target=runner, daemon=True)
+    svc._bg_thread = thread
+    thread.start()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert holder["heartbeat"].done() and holder["heartbeat"].cancelled()
+    assert svc.monitoring_health()["guard_state"] == "stopped"
