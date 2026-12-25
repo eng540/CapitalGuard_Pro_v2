@@ -130,6 +130,15 @@ describe("Forward Results Inspector F qualified face", () => {
     expect(text.indexOf("نشطة جزئياً")).toBeLessThan(text.indexOf("عولج:"));
   });
 
+  it("headlines partial-share closed targets as partial, never full close", () => {
+    render(<IntakeBatchView batch={batch} report={{ ...report, signals: [{ ...signal, side: "LONG",
+      replay_status: "COMPLETED", coverage_status: "FULL",
+      qualified_result: { status: "CLOSED_TARGETS", pnl_pct: "7.50", realized_pct: "50.00",
+        residual_pct: "50.00", availability: "PARTIAL_REALIZED_ONLY" } }] }} onRefresh={vi.fn()}/>);
+    expect(screen.getByText(/جزئية · أُغلق 50\.00% · المحقّق \+7\.50% · المتبقي 50\.00% مفتوح/)).toBeTruthy();
+    expect(screen.queryByText(/مغلقة كلياً/)).toBeNull();
+  });
+
   it("never headlines a partial or failed governing replay as closed", () => {
     const closed = { status: "CLOSED_TARGETS", pnl_pct: "10.00", residual_pct: "0.00", realized_pct: "100.00" };
     for (const [replay_status, coverage_status] of [["REPLAY_PARTIAL", "GAPPED"], ["RUNNING", "FULL"], ["FAILED", "FULL"]]) {

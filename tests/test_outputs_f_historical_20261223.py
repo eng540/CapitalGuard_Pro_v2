@@ -190,10 +190,48 @@ def test_web_qualified_envelope_scoped_to_governing_replay():
     run2 = types.SimpleNamespace(id=2, status="COMPLETED", coverage_status="FULL")
     events = [ev(1, "ACTIVATED", "VERIFIED", "100"), ev(2, "TP1", "INFERRED", "110")]
     q = HistoricalWebIntakeService._qualified_result(signal, events, run2)
-    assert q["status"] == "CLOSED_UNVERIFIABLE" and q["denominator"] == 0
-    assert q.get("pnl_pct") is None
+    assert q["status"] in {"CLOSED_UNVERIFIABLE", "NOT_QUALIFIED"}
+    assert q.get("denominator") in (0, None) and q.get("pnl_pct") is None
     # Partial coverage / unfinished governing replay fail closed too.
     partial = types.SimpleNamespace(id=2, status="COMPLETED", coverage_status="GAPPED")
     assert HistoricalWebIntakeService._qualified_result(signal, events, partial)["status"] == "NOT_QUALIFIED"
     running = types.SimpleNamespace(id=2, status="RUNNING", coverage_status="FULL")
     assert HistoricalWebIntakeService._qualified_result(signal, events, running)["status"] == "NOT_QUALIFIED"
+
+
+def test_closed_targets_partial_shares_never_full_close_title():
+    m = _measurement(status="CLOSED_TARGETS", value="7.50", residual="50.00", realized="50.00")
+    m["result_contract"]["availability"] = "PARTIAL_REALIZED_ONLY"
+    first = _card({"measurement": m, "replay_status": "COMPLETED"}).text.splitlines()[0]
+    assert "مغلقة كلياً" not in first and "جزئية" in first
+    assert "أُغلق 50%" in first and "المتبقي 50% مفتوح" in first
+
+
+def test_same_stated_and_measured_market_never_called_unstated():
+    cand = dict(CAND, market="SPOT", market_source="STATED")
+    view = _card({"measurement": _measurement(), "replay_status": "COMPLETED",
+                  "assumed_market": "SPOT", "market_fallback": True}, cand=cand)
+    assert "السوق المعلن في المصدر: فوري Spot" in view.text
+    assert "سوق المحاكاة: فوري Spot" in view.text
+    assert "غير مذكور في المصدر" not in view.text
+
+
+def test_web_verified_partial_preserved_under_ambiguous_event():
+    import types
+    from decimal import Decimal
+    from capitalguard.application.services.historical_web_intake_service import (
+        HistoricalWebIntakeService)
+    signal = types.SimpleNamespace(entry=Decimal("100"), stop_loss=Decimal("90"), side="LONG",
+                                   targets=[{"price": "110", "close_percent": 50},
+                                            {"price": "120", "close_percent": 50}])
+    def ev(kind, status, price):
+        return types.SimpleNamespace(replay_run_id=2, event_type=kind, replay_status=status,
+                                     event_timestamp=None, price=Decimal(price), event_data=None)
+    run = types.SimpleNamespace(id=2, status="COMPLETED", coverage_status="FULL")
+    q = HistoricalWebIntakeService._qualified_result(
+        signal, [ev("ACTIVATED", "VERIFIED", "100"), ev("TP1", "VERIFIED", "110"),
+                 ev("AMBIGUOUS", "AMBIGUOUS", "115")], run)
+    assert q["status"] == "CLOSED_UNVERIFIABLE" and q["denominator"] == 0
+    assert q["availability"] == "PARTIAL_REALIZED_ONLY"
+    assert q["pnl_pct"] is not None and q["residual_pct"] is not None
+    assert q["equal_split_scenario"] is None

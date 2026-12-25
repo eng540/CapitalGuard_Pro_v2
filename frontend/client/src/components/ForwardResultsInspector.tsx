@@ -343,9 +343,11 @@ function qualifiedHeadline(view: ReturnType<typeof normalizeSignal>): string {
       : "لا نتيجة نهائية بعد · المحاكاة الحاكمة غير مكتملة أو تغطيتها جزئية";
   const value = pct(q.pnl_pct), realized = pct(q.realized_pct), residual = pct(q.residual_pct);
   if (status === "NOT_ENTERED" || status === "STOP_BEFORE_ENTRY") return "لم يصل السعر إلى الدخول · لا نتيجة";
-  if (status === "CLOSED_UNVERIFIABLE" || status === "AMBIGUOUS") return `إغلاق غير مؤكد الترتيب${value ? ` · المحقّق الجزئي ${value}` : ""}${residual && residual !== "+0.00%" ? ` · المتبقي ${residual.replace("+", "")} غير محسوم` : ""}`;
+  if (status === "CLOSED_UNVERIFIABLE" || status === "AMBIGUOUS") return `إغلاق غير مؤكد الترتيب${realized ? ` · أُغلق ${realized.replace("+", "")}` : ""}${value ? ` · المحقّق الجزئي ${value}` : ""}${residual && residual !== "+0.00%" ? ` · المتبقي ${residual.replace("+", "")} غير محسوم` : ""}`;
+  if (String(q.availability ?? "") === "PARTIAL_REALIZED_ONLY" || (status.startsWith("CLOSED") && residual && residual !== "+0.00%"))
+    return `${status === "OPEN" ? "نشطة جزئياً" : "جزئية"}${realized ? ` · أُغلق ${realized.replace("+", "")}` : ""}${value ? ` · المحقّق ${value}` : " · لا نتيجة محققة بعد"}${residual && residual !== "+0.00%" ? ` · المتبقي ${residual.replace("+", "")} مفتوح` : ""}`;
   if (status.startsWith("CLOSED")) return value ? `مغلقة كلياً · النتيجة ${value}` : "مغلقة كلياً · لا نتيجة قابلة للقياس";
-  if (status === "OPEN" || String(q.availability ?? "") === "PARTIAL_REALIZED_ONLY")
+  if (status === "OPEN")
     return `نشطة جزئياً${realized ? ` · أُغلق ${realized.replace("+", "")}` : ""}${value ? ` · المحقّق ${value}` : " · لا نتيجة محققة بعد"}${residual && residual !== "+0.00%" ? ` · المتبقي ${residual.replace("+", "")} مفتوح` : ""}`;
   return value ? `النتيجة ${value}` : "لا نتيجة نهائية بعد";
 }

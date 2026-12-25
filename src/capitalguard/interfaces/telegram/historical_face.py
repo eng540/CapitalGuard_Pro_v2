@@ -128,6 +128,13 @@ def qualified_title(candidate: Mapping[str, Any] | Any, replay: Mapping[str, Any
         result += f" · المحقّق {value}" if value else " · لا نتيجة نهائية"
         if residual not in (None, "0%"):
             result += f" · المتبقي {residual} غير محسوم"
+    elif availability == "PARTIAL_REALIZED_ONLY" or (
+            status.startswith("CLOSED") and residual not in (None, "0%")):
+        # Financial completeness from the contract before lifecycle: all
+        # targets hit at partial shares is still partial, never full close.
+        result = ("نشطة جزئياً · " if status == "OPEN" else "جزئية · ") + (f"أُغلق {realized_share} · " if realized_share not in (None, "0%") else "") + \
+            (f"المحقّق {value}" if value else "لا نتيجة محققة بعد") + \
+            (f" · المتبقي {residual} مفتوح" if residual not in (None, "0%") else "")
     elif status.startswith("CLOSED"):
         reason = {"CLOSED_TARGETS": "بتحقيق الأهداف", "CLOSED_STOP": "عند وقف الخسارة"}.get(status, "")
         result = f"مغلقة كلياً {reason} · النتيجة {value}".replace("  ", " ") if value else \
@@ -164,6 +171,9 @@ def market_correction_line(assumed_market: Any, stated_market: Any = None) -> st
     labels = {"SPOT": "فوري Spot", "FUTURES": "العقود الآجلة Futures"}
     label = labels.get(str(assumed_market or "").upper())
     stated = labels.get(str(stated_market or "").upper())
+    if label and stated and stated == label:
+        return (f"السوق المعلن في المصدر: {stated} · سوق المحاكاة: {label} "
+                "(سلسلة محفوظة/بديلة بنفس السوق المعلن).")
     if label and stated and stated != label:
         return (f"سوق المحاكاة: {label} · السوق المعلن في المصدر: {stated}؛ "
                 "قيس على سلسلة المحاكاة هذه لا على السوق المعلن، فالنتيجة مؤهلة بهذا الفرق. "

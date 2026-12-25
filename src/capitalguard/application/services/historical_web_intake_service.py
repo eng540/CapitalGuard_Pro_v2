@@ -588,10 +588,12 @@ class HistoricalWebIntakeService:
         if str(getattr(latest_run, "coverage_status", "") or "").upper() != "FULL":
             return {"status": "NOT_QUALIFIED", "reason": "PARTIAL_COVERAGE"}
         governing = [e for e in events if getattr(e, "replay_run_id", None) == latest_run.id]
-        if any(str(e.replay_status).upper() != "VERIFIED" for e in governing):
-            return {"status": "CLOSED_UNVERIFIABLE", "reason": "UNVERIFIED_EVENT",
-                    "pnl_pct": None, "denominator": 0}
-        events = governing
+        # Preserve the verified subset as a qualified partial only: an
+        # unverified event in the governing run makes the result
+        # unverifiable with official denominator 0, never discards the
+        # verified realized/residual shares and never closes on inference.
+        has_unverified = any(str(e.replay_status).upper() != "VERIFIED" for e in governing)
+        events = [e for e in governing if str(e.replay_status).upper() == "VERIFIED"]
         if signal.entry is None or signal.stop_loss is None or not signal.side or not events:
             return {"status": "NOT_QUALIFIED", "reason": "NO_VERIFIED_EVENTS"}
         targets, seen = [], set()
@@ -632,25 +634,24 @@ class HistoricalWebIntakeService:
             return None
         contract = result.get("result_contract") if isinstance(result.get("result_contract"), dict) else {}
         scenario = result.get("equal_split_scenario") if isinstance(result.get("equal_split_scenario"), dict) else None
-        unverifiable = run_status == "COMPLETED_UNVERIFIABLE"
+        unverifiable = run_status == "COMPLETED_UNVERIFIABLE" or has_unverified
         return {
             "status": "CLOSED_UNVERIFIABLE" if unverifiable else result.get("status"),
             "pnl_pct": result.get("pnl_pct"),
             "r_value": result.get("r_value"),
             "realized_pct": result.get("realized_pct"),
             "residual_pct": result.get("residual_pct"),
-            "availability": contract.get("availability"),
+            "availability": ("PARTIAL_REALIZED_ONLY" if unverifiable
+                             else contract.get("availability")),
             "denominator": 0 if unverifiable else contract.get("denominator"),
             "equal_split_scenario": (
                 {"pnl_pct": scenario.get("pnl_pct"), "realized_pct": scenario.get("realized_pct"),
-                 "outside_denominator": True} if scenario and scenario.get("pnl_pct") is not None else None),
+                 "outside_denominator": True} if scenario and not unverifiable
+                and scenario.get("pnl_pct") is not None else None),
         }
 
     def _signal_lifecycle_view(self, session: Session, signal: HistoricalSignal, events: list[HistoricalSignalEvent]) -> dict[str, Any]:
         ordered = sorted(events, key=lambda event: (event.event_timestamp, event.id))
-        lifecycle_status = self.forwarding_service._lifecycle_status(signal, ordered)
-        if any(str(event.replay_status).upper() == "AMBIGUOUS" for event in ordered):
-            lifecycle_status = "AMBIGUOUS"
         timeline = [
             {
                 "event_type": event.event_type,
@@ -659,12 +660,24 @@ class HistoricalWebIntakeService:
                 "replay_status": event.replay_status,
                 "price": str(event.price) if event.price is not None else None,
                 "data_source": event.data_source,
+                "replay_run_id": getattr(event, "replay_run_id", None),
             }
             for event in ordered
         ]
         receipt = session.execute(select(HistoricalForwardReceipt).where(HistoricalForwardReceipt.evidence_id == signal.evidence_id).order_by(HistoricalForwardReceipt.id.desc())).scalars().first()
         latest_run = session.execute(select(HistoricalReplayRun).where(HistoricalReplayRun.signal_id == signal.id).order_by(HistoricalReplayRun.started_at.desc(), HistoricalReplayRun.id.desc())).scalars().first()
         qualified = self._qualified_result(signal, ordered, latest_run)
+        # One governing envelope for headline and details: lifecycle,
+        # ambiguity and last event come from the latest run only; older
+        # runs' events are archival record, labeled as such in timeline.
+        governing = [e for e in ordered if latest_run is not None
+                     and getattr(e, "replay_run_id", None) == latest_run.id]
+        lifecycle_status = self.forwarding_service._lifecycle_status(signal, governing)
+        if any(str(event.replay_status).upper() == "AMBIGUOUS" for event in governing):
+            lifecycle_status = "AMBIGUOUS"
+        for point in timeline:
+            point["governing"] = latest_run is not None and point["replay_run_id"] == latest_run.id
+        governing_timeline = [pt for pt in timeline if pt["governing"]]
         return {
             "receipt_id": receipt.id if receipt else None,
             "replay_status": latest_run.status if latest_run else None,
@@ -679,11 +692,12 @@ class HistoricalWebIntakeService:
             "confidence_score": str(signal.confidence_score),
             "trust_tier": signal.trust_tier,
             "eligible_for_ranking": bool(signal.eligible_for_ranking),
-            "events": len(ordered),
-            "verified_events": sum(event.replay_status == "VERIFIED" for event in ordered),
+            "events": len(governing),
+            "verified_events": sum(event.replay_status == "VERIFIED" for event in governing),
+            "archival_events": len(ordered) - len(governing),
             "lifecycle_status": lifecycle_status,
             "qualified_result": qualified,
-            "last_event": timeline[-1]["event_type"] if timeline else None,
+            "last_event": governing_timeline[-1]["event_type"] if governing_timeline else None,
             "timeline": timeline,
         }
 
