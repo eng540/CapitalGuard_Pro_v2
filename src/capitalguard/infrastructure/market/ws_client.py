@@ -873,6 +873,20 @@ class BinanceWSClient:
             log.warning("BinanceWSClient: %s degraded — gap detected, starting backfill.", symbol)
         self._launch_backfill(symbol)
 
+    def force_resync_from(self, symbol: str, agg_id: int) -> bool:
+        """Rewind the transport cursor to a consumer's retained tail and
+        backfill from there (the consumer rejected a later aggregate the
+        transport had already emitted). Bounded by the same retry budget."""
+        last = self._last_agg_id.get(symbol)
+        if last is None or type(agg_id) is not int or agg_id >= last:
+            return False
+        if symbol in self._backfill_running or symbol in self._resync_buffers:
+            return False
+        self._last_agg_id[symbol] = agg_id
+        self._gap_start_mono.setdefault(symbol, time.monotonic())
+        self._start_resync(symbol)
+        return True
+
     def _retry_backfill(self, symbol: str) -> None:
         """Timer callback: the backoff window elapsed; start the retry."""
         self._retry_timers.pop(symbol, None)

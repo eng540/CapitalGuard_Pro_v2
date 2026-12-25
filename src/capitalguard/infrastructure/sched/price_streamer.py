@@ -245,6 +245,11 @@ class PriceStreamer:
         if getattr(self, 'client', None) is not None:
             await self.client.update_plan_kline_scopes(
                 by_market['Futures'], watched_symbols=watched_for('Futures') if watched_for else frozenset())
+        for market, symbol, tail in getattr(owner, 'held_recovery_requests', lambda: [])():
+            client = self.spot_client if market == 'Spot' else getattr(self, 'client', None)
+            force = getattr(client, 'force_resync_from', None)
+            if force is not None:
+                force(symbol, tail)
         return owner.watched_symbols_for('Spot') if watched_for else owner.watched_symbols
 
     def _existing_spot_watch(self, symbol):

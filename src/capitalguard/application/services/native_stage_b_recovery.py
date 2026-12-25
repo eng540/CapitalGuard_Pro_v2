@@ -271,6 +271,11 @@ class BoundedLivePlanEvidence:
         self._writer_turns = {}
         self._recovering = False
         self._live_received = False
+        self._held_head_seq = None  # observed head a backfill must reach
+
+    @property
+    def retained_tail_seq(self):
+        return next(reversed(self._points), None)
 
     @property
     def accepting_new(self):
@@ -346,10 +351,16 @@ class BoundedLivePlanEvidence:
             if self._recovering:
                 last = next(reversed(self._points), None)
                 if payload.get('plan_resync_through') != last or type(last) is not int:
-                    self.held_reason = 'PLAN_RECONNECT_PREFIX_UNPROVED'
+                    if self.held_reason is None:
+                        self.held_reason = 'PLAN_RECONNECT_PREFIX_UNPROVED'
+                    self._recovering = False
                     return
                 self._recovering = False
-                self.held_reason = None  # exact contiguous backfill proved
+                if self._held_head_seq is None or last >= self._held_head_seq:
+                    # Exact contiguous backfill reached the observed head.
+                    self.held_reason = None
+                    self._held_head_seq = None
+                # else: empty/incomplete resync — hold stays, honestly.
             return
         if (ctrl in {'resync_start', 'unsubscribed', 'plan_connection_lost'}
                 or payload.get('window') or payload.get('venue_ts_end') is not None
@@ -381,6 +392,8 @@ class BoundedLivePlanEvidence:
         tail = next(reversed(rows.values()), None)
         if tail and (point.sequence != tail.sequence + 1 or point.venue_ts_ms < tail.venue_ts_ms):
             self.held_reason = 'PLAN_STREAM_DISCONTINUITY'
+            if type(point.sequence) is int:
+                self._held_head_seq = max(point.sequence, self._held_head_seq or 0)
             return
         if True:
             # Both venues: the individual trade-id interval must be contiguous.
@@ -391,6 +404,8 @@ class BoundedLivePlanEvidence:
             if (type(start) is not int or type(end) is not int or not 0 <= start <= end
                     or (self._individual_tail is not None and start != self._individual_tail + 1)):
                 self.held_reason = 'PLAN_INDIVIDUAL_SEQUENCE_GAP'
+                if type(point.sequence) is int:
+                    self._held_head_seq = max(point.sequence, self._held_head_seq or 0)
                 return
             self._individual_tail = end
         if len(rows) >= self.point_limit:
@@ -555,6 +570,14 @@ class LivePlanEvidenceRegistry:
 
     def watched_symbols_for(self, market):
         return frozenset(key[1] for key in self._owners if key[0] == market)
+
+    def held_recovery_requests(self):
+        """(market, symbol, retained_tail_seq) for held owners: REST
+        backfill must restart from the owner's retained tail, never from
+        a transport cursor that advanced past a rejected aggregate."""
+        return [(market, symbol, owner.retained_tail_seq)
+                for (market, symbol, _step), owner in self._owners.items()
+                if owner.held_reason is not None and owner.retained_tail_seq is not None]
 
     def for_item(self, item_id):
         return self._owners.get(self._scope_by_id.get(item_id))

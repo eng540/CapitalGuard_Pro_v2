@@ -257,3 +257,19 @@ def test_cancelled_legs_and_held_evidence_render_on_face():
     assert "Cancelled" in face and "Pending" not in face
     assert "Cancelled 45%" in face and "Unallocated 15%" in face
     assert "Evidence held" in face
+
+
+def test_empty_resync_cannot_claim_recovery_after_gap():
+    from capitalguard.application.services.native_stage_b_recovery import BoundedLivePlanEvidence
+    owner = BoundedLivePlanEvidence("Futures", "ETHUSDT", "1m")
+    owner.observe_point("Futures", {"symbol": "ETHUSDT", "agg_id": 1,
+                                    "venue_ts": 1_700_000_000_001, "plan_price": "1500",
+                                    "plan_first_trade_id": 10, "plan_last_trade_id": 11})
+    owner.observe_point("Futures", {"symbol": "ETHUSDT", "agg_id": 2,
+                                    "venue_ts": 1_700_000_000_002, "plan_price": "1495",
+                                    "plan_first_trade_id": 20, "plan_last_trade_id": 21})
+    assert owner.held_reason == "PLAN_INDIVIDUAL_SEQUENCE_GAP"
+    owner.observe_point("Futures", {"symbol": "ETHUSDT", "control": "resync_start"})
+    owner.observe_point("Futures", {"symbol": "ETHUSDT", "control": "resync_done",
+                                    "plan_resync_through": 1})
+    assert owner.held_reason == "PLAN_INDIVIDUAL_SEQUENCE_GAP"
