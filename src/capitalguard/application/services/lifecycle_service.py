@@ -294,6 +294,33 @@ def trailing_notice_decision(side, entry, last_notified_stop, new_stop,
     return 'progress' if advance >= distance else None
 
 
+def _expected_plan_weighted(data, entry_basis, side, exits, funded_share):
+    """Recompute a recorded plan result on its recorded accounting basis.
+    PLANNED_PER_LEG_V1 rows recompute per filled leg (the governing
+    calculator, identical to historical replay); older rows keep their
+    recorded average-entry semantics, scaled only when they declare the
+    planned basis. Returns None when unprovable."""
+    from capitalguard.application.services.position_returns import position_result
+    if isinstance(data, dict) and data.get('result_accounting') == 'PLANNED_PER_LEG_V1':
+        from capitalguard.domain.entry_plan import plan_planned_return_pct
+        fills = data.get('entry_fills')
+        if not isinstance(fills, list) or not fills:
+            return None
+        try:
+            parsed_fills = [(row[0], row[1]) for row in fills]
+        except (IndexError, TypeError):
+            return None
+        return plan_planned_return_pct(
+            parsed_fills, [(row['price'], row['pct']) for row in exits], str(side))
+    result = position_result(entry_basis, side, exits)
+    expected = result.get('weighted_price_return_pct')
+    if expected is not None and isinstance(data, dict) and data.get('result_capital_basis') == 'PLANNED':
+        if funded_share is None:
+            return None
+        expected = expected * funded_share / Decimal(100)
+    return expected
+
+
 class LifecycleService:
     def __init__(
         self,
@@ -3623,9 +3650,10 @@ class LifecycleService:
                                                    else None)
                                     except InvalidOperation:
                                         return None
-                                    _expected = _prefix_result['weighted_price_return_pct']
-                                    if _data.get('result_capital_basis') == 'PLANNED':
-                                        _expected = _expected * _to_decimal(_data.get('funded_share')) / Decimal(100)
+                                    _expected = _expected_plan_weighted(
+                                        _data, entry_basis, rec_orm.side, _prefix, funded_share)
+                                    if _expected is None:
+                                        return None
                                     if (_stated is None
                                             or not _stated.is_finite()
                                             or quantize_native_return(_expected) != _stated):
@@ -3677,9 +3705,8 @@ class LifecycleService:
                                     return None
                             result = position_result(
                                 entry_basis, rec_orm.side, exits)
-                            _expected = result.get('weighted_price_return_pct')
-                            if _expected is not None and data.get('result_capital_basis') == 'PLANNED':
-                                _expected = _expected * funded_share / Decimal(100)
+                            _expected = _expected_plan_weighted(
+                                data, entry_basis, rec_orm.side, exits, funded_share)
                             if (result['basis'] != 'WEIGHTED_EXITS'
                                     or _expected is None
                                     or quantize_native_return(_expected) != weighted):
@@ -4006,6 +4033,31 @@ class LifecycleService:
                 **({'venue_ts_us': point.venue_ts_us} if point.venue_ts_us is not None else {}),
                 **({'first_trade_id': point.first_trade_id, 'last_trade_id': point.last_trade_id}
                    if point.first_trade_id is not None else {})}
+
+    def record_plan_evidence_hold(self, session, item_id, revision, reason):
+        """Surface a held ordered-evidence stream on the record itself,
+        deduplicated per revision+reason: tracking pauses unproved and the
+        analyst sees it on the card/record instead of a silent stall."""
+        if not isinstance(reason, str) or not reason:
+            return False
+        rec = self.repo.get_for_update(session, item_id)
+        if (rec is None or rec.native_order_kind != 'PLAN'
+                or rec.native_acceptance_revision != revision
+                or rec.status not in (RecommendationStatusEnum.PENDING,
+                                      RecommendationStatusEnum.ACTIVE)):
+            return False
+        for ev in (rec.events or []):
+            data = ev.event_data or {}
+            if (ev.event_type == 'PLAN_EVIDENCE_HELD' and data.get('revision') == revision
+                    and data.get('reason') == reason):
+                return False
+        from capitalguard.infrastructure.db.models import RecommendationEvent
+        session.add(RecommendationEvent(
+            recommendation_id=rec.id, event_type='PLAN_EVIDENCE_HELD',
+            event_data={'mode': 'NATIVE_PLAN', 'revision': revision, 'reason': reason,
+                        'action_ar': 'تتبع مرتب موقوف بلا تخمين؛ يلزم تدخل المحلل أو عودة دليل متصل'}))
+        session.flush()
+        return True
 
     def bind_live_plan_fence(self, session, item_id, revision, owner):
         """Cut on the authenticated venue sequence after the source observed a committed approval."""
@@ -4876,16 +4928,21 @@ class LifecycleService:
                     accounting.update(result_basis=result['basis'],
                                       last_exit_basis='LAST_EXIT_ONLY',
                                       last_exit_price_return_pct=str(quantize_native_return(result['last_exit_price_return_pct'])),
-                                      # One basis on planned capital (owner
-                                      # 2026-12-23), present and historical:
-                                      # exits are shares of the funded quantity,
-                                      # scaled by funded/planned; unfunded
-                                      # declared, never normalized away.
+                                      # One governing basis on planned capital
+                                      # (owner 2026-12-23), present and
+                                      # historical: per-leg capital-weighted,
+                                      # identical to replay measurement;
+                                      # unfunded declared, never normalized.
                                       result_capital_basis='PLANNED',
+                                      result_accounting='PLANNED_PER_LEG_V1',
+                                      entry_fills=[[str(price), str(plan.legs[index].share)]
+                                                   for index, price in state.fills],
                                       unfunded_share=str(Decimal(100) - state.funded_share))
                     if result['weighted_price_return_pct'] is not None:
-                        accounting['weighted_price_return_pct'] = str(quantize_native_return(
-                            result['weighted_price_return_pct'] * state.funded_share / Decimal(100)))
+                        planned = state.planned_return_pct(plan, rec.side)
+                        if planned is None:
+                            return False
+                        accounting['weighted_price_return_pct'] = str(quantize_native_return(planned))
                 detail = {'revision': revision, 'plan_effect': event.as_record(), 'price': str(event.price),
                           'entry_basis': str(state.entry_basis), 'funded_share': str(state.funded_share),
                           'notice_remaining_pct': str(stored_remaining),

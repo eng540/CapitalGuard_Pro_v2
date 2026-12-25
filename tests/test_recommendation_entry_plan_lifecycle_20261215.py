@@ -142,11 +142,16 @@ def test_existing_writer_canonical_saved_events_survive_reload(plan_pg_session, 
     row = db.get(Recommendation, rec_id)
     assert row.entry_plan_terms == PLAN.as_terms() and row.entry == 100  # written scalar is never rewritten
     assert row.status.value == 'CLOSED' and row.open_size_percent == 0
-    assert recorded_recommendation_result(row) == (True, D('-17.9487') if both_before_stop else D('-5.0000'))
+    # Governing per-leg planned-capital accounting (PLANNED_PER_LEG_V1):
+    # both legs stop: .5*(-20%) + .5*(-15.7895%) = -17.8947; one leg
+    # funded 50%: .5*(.5*10% + .5*-20%) = -2.5000 of planned capital.
+    assert recorded_recommendation_result(row) == (True, D('-17.8947') if both_before_stop else D('-2.5000'))
     final = [ev for ev in row.events if ev.event_type == 'FINAL_CLOSE']
     assert len(final) == 1
     assert final[0].event_data['cancelled_entry_legs'] == ([] if both_before_stop else [1])
     assert final[0].event_data['funded_share'] == ('100' if both_before_stop else '50')
+    assert final[0].event_data['result_capital_basis'] == 'PLANNED'
+    assert final[0].event_data['result_accounting'] == 'PLANNED_PER_LEG_V1'
     assert not service._stage_ordered_entry_plan_locked(db, service.repo.get_for_update(db, rec_id), revision, (*events, *events))
     assert not service._stage_ordered_entry_plan_locked(db, service.repo.get_for_update(db, rec_id), revision, (replace(SECOND, position=6),))
     db.rollback()

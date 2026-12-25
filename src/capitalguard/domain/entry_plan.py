@@ -202,6 +202,42 @@ class EntryPlanState:
     def remaining_planned_share(self) -> Decimal:
         return self.funded_share * (HUNDRED - self.closed_share) / HUNDRED
 
+    def planned_return_pct(self, plan: 'EntryPlan', side: str) -> Decimal | None:
+        """The one governing result: per-leg capital-weighted return on
+        planned capital, identical to the historical replay measurement.
+        Each filled leg's allocated share earns its own price return; exit
+        shares are of the funded quantity. Never an arithmetic-average
+        entry scaled afterwards."""
+        return plan_planned_return_pct(
+            [(price, plan.legs[index].share) for index, price in self.fills],
+            list(self.exits), side)
+
+
+def plan_planned_return_pct(fills, exits, side: str) -> Decimal | None:
+    """fills: [(price, share_pct of planned capital)]; exits: [(price,
+    share_pct of funded quantity)]. Returns percent of planned capital."""
+    if side not in ('LONG', 'SHORT') or not fills or not exits:
+        return None
+    sign = Decimal(1) if side == 'LONG' else Decimal(-1)
+    try:
+        total = Decimal(0)
+        for exit_price, exit_share in exits:
+            exit_price, exit_share = _decimal(exit_price), _decimal(exit_share)
+            if exit_share <= 0 or exit_share > HUNDRED:
+                return None
+            for fill_price, fill_share in fills:
+                fill_price = _decimal(fill_price)
+                if fill_share is None:
+                    return None
+                fill_share = _decimal(fill_share)
+                if fill_share <= 0 or fill_share > HUNDRED:
+                    return None
+                total += (exit_share / HUNDRED) * (fill_share / HUNDRED) \
+                    * sign * (exit_price - fill_price) / fill_price * HUNDRED
+        return total
+    except (ArithmeticError, TypeError, ValueError):
+        return None
+
 
 def close_is_proved(*, plan: EntryPlan, candle: FinalCandle, symbol: str, market: str, side: str,
                     stop: Decimal, eligible_at_ms: int) -> bool:

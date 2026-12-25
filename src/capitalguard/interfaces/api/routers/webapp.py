@@ -912,7 +912,8 @@ async def preview_recommendation_webapp(payload: WebAppSignal, request: Request)
             )
         if all(key in preview for key in ('entry', 'stop_loss', 'side', 'targets')):
             preview['chart'] = chart_plan(entry=preview['entry'], stop=preview['stop_loss'],
-                                         side=preview['side'], targets=preview['targets'])
+                                         side=preview['side'], targets=preview['targets'],
+                                         entry_legs=(preview.get('entry_plan_terms') or {}).get('legs'))
         # W4: the confirmation will have to prove it matches THIS previewed content.
         from capitalguard.domain.preview_binding import bind_analyst_preview
         return {"ok": True, **bind_analyst_preview(settings.API_KEY or settings.TELEGRAM_BOT_TOKEN,

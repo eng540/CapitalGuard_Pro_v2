@@ -13,7 +13,7 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import { normalizeFinancialNumber, normalizeSymbol, declaredRemainderPercent, shareHundredths, shareLiteralIsStorable } from "@/lib/financial-input";
+import { normalizeFinancialNumber, normalizeSymbol, declaredRemainderPercent, shareHundredths, shareLiteralIsStorable, canonicalDecimalLiteral, canonicalShareLiteral } from "@/lib/financial-input";
 import { analystConfirmRejectionReason, analystValidationMessage } from "@/lib/analyst-validation-message";
 import { analystMarketQuoteRefreshDelay, analystVenueView, exactMarketPriceDelta, getAnalystTradeFlow, signedMarketReviewProblem, defaultSlippagePct, indicativeSlippageBand, priceInsideSlippageBand, validSlippagePct, type AnalystMarket, type AnalystOrderType, type AnalystSide } from "@/lib/analyst-trade-flow";
 import { trpc } from "@/lib/trpc";
@@ -412,18 +412,17 @@ export default function AnalystWorkspace() {
   };
   const planActive = orderType === "LIMIT" && entryMode !== "single";
   const entryPlan = !planActive ? undefined : entryMode === "zone"
-    ? { mode: "zone" as const, price: String(normalizeFinancialNumber(entry)), priceTo: String(normalizeFinancialNumber(zoneTo)) }
-    : { mode: "weighted" as const, rows: entryRows.map(row => ({ price: String(normalizeFinancialNumber(row.price)), share: row.share.trim() ? row.share.trim() : null })) };
+    ? { mode: "zone" as const, price: canonicalDecimalLiteral(entry) ?? "", priceTo: canonicalDecimalLiteral(zoneTo) ?? "" }
+    : { mode: "weighted" as const, rows: entryRows.map(row => ({ price: canonicalDecimalLiteral(row.price) ?? "", share: row.share.trim() ? canonicalShareLiteral(row.share) : null })) };
   const entryShareHundredths = entryRows.reduce((sum, row) => sum + (shareHundredths(row.share) ?? 0), 0);
   const payload = () => ({ ...(isMarket ? {marketSlippagePct:slippage.trim()} : {}), ...(entryPlan ? { entryPlan } : {}), asset: symbol, side, market, orderType, entry: isMarket ? 0 : normalizeFinancialNumber(planActive && entryMode === "weighted" ? entryRows[0]?.price ?? "" : entry), stopLoss: normalizeFinancialNumber(stopLoss), targetsRaw: parsedTargets.map((target, i) => targets[i].percent.trim() ? `${target.price}@${targets[i].percent.trim()}` : `${target.price}`).join(" "), notes, ...(market === "Futures" && leverage.trim() ? { leverage: leverage.trim() } : {}), ...(!isMarket && validUntil ? { validUntil: new Date(validUntil).toISOString() } : {}), channelIds: selectedChannelIds });
   const entryIsValid = isMarket ? Boolean(liveExact) && slippageValid
     : planActive && entryMode === "zone"
-      ? [entry, zoneTo].every(value => Number.isFinite(normalizeFinancialNumber(value)) && normalizeFinancialNumber(value) > 0)
-        && normalizeFinancialNumber(entry) !== normalizeFinancialNumber(zoneTo)
+      ? [entry, zoneTo].every(value => { const c = canonicalDecimalLiteral(value); return c !== null && c !== "0"; })
+        && canonicalDecimalLiteral(entry) !== canonicalDecimalLiteral(zoneTo)
     : planActive
-      ? entryRows.length >= 2 && entryRows.every(row => Number.isFinite(normalizeFinancialNumber(row.price)) && normalizeFinancialNumber(row.price) > 0
-          && row.share.trim() !== "" && shareLiteralIsStorable(row.share) && normalizeFinancialNumber(row.share) > 0)
-        && entryShareHundredths <= 10000 && new Set(entryRows.map(row => normalizeFinancialNumber(row.price))).size === entryRows.length
+      ? entryRows.length >= 2 && entryRows.every(row => { const c = canonicalDecimalLiteral(row.price); const sh = canonicalShareLiteral(row.share); return c !== null && c !== "0" && sh !== null && sh !== "0"; })
+        && entryShareHundredths <= 10000 && entryShareHundredths > 0 && new Set(entryRows.map(row => canonicalDecimalLiteral(row.price))).size === entryRows.length
     : (Number.isFinite(normalizeFinancialNumber(entry)) && normalizeFinancialNumber(entry) > 0);
   const canPreview = symbol.length >= 3 && entryIsValid && !stopInvalid && Number.isFinite(stopValue) && stopValue > 0 && !targets.some((_, i) => targetError(i)) && parsedTargets.length > 0 && parsedTargets.every((target, i) => target.price > 0 && Number.isFinite(target.price) && (!targets[i].percent.trim() || (target.percent >= 0 && Number.isFinite(target.percent)))) && targetTotal <= 100 && (targetTotal > 0 || targets.every(target => !target.percent.trim()));
 

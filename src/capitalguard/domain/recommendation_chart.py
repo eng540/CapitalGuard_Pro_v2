@@ -35,7 +35,7 @@ def _display(value, *, places=None):
     return text.rstrip("0").rstrip(".") if "." in text else text
 
 
-def chart_plan(*, entry, stop, side, targets, events=()):
+def chart_plan(*, entry, stop, side, targets, events=(), entry_legs=None):
     """Reuse saved/validated values. Percentages are signed from the displayed entry.
 
     A guessed share would look like a committed allocation; absent legacy shares stay null.
@@ -52,7 +52,20 @@ def chart_plan(*, entry, stop, side, targets, events=()):
             "distance_pct": _display(distance, places=6), "reward_risk": _display(ratio, places=4),
         }
 
-    levels = [level("entry", entry), level("stop", stop)]
+    if entry_legs:
+        # Signed zone/weighted terms: every leg is a chart level with its
+        # stated share; a zone shows both edges. Never one scalar alone.
+        levels = []
+        for index, leg in enumerate(entry_legs, 1):
+            share = _number(leg.get("weight"), allow_zero=True) if isinstance(leg, dict) else None
+            levels.append(level("entry", _number(leg.get("price")) if isinstance(leg, dict) else None,
+                                index, share if share is not None and share <= 100 else None))
+            price_to = _number(leg.get("price_to")) if isinstance(leg, dict) else None
+            if price_to is not None:
+                levels.append(level("entry", price_to, index, share if share is not None and share <= 100 else None))
+        levels.append(level("stop", stop))
+    else:
+        levels = [level("entry", entry), level("stop", stop)]
     for index, raw in enumerate(targets if isinstance(targets, (list, tuple)) else (), 1):
         price = _number(raw.get("price") if isinstance(raw, dict) else raw)
         share = _number(raw.get("close_percent", raw.get("percent")), allow_zero=True) if isinstance(raw, dict) else None

@@ -83,3 +83,25 @@ it("a finer-than-stored share is never promised a remainder", () => {
   expect(screen.queryByText(/الباقي المعلن:/)).toBeNull();
   expect(screen.queryByText(/0\.001%/)).toBeNull();
 });
+
+it("signed review shows every weighted leg, allocation and unfunded remainder", () => {
+  vi.stubGlobal("React", React);
+  const preview = {
+    asset: "ETHUSDT", market: "Futures", side: "LONG", order_type: "LIMIT",
+    entry: "1495", stop_loss: "1400", leverage_x: 5,
+    entry_plan_terms: { legs: [
+      { price: "1495", price_to: null, weight: "40" },
+      { price: "1480", price_to: null, weight: "35" },
+      { price: "1460", price_to: null, weight: "10" }] },
+    targets: [{ price: "1600", close_percent: 50 }, { price: "1700", close_percent: 50 }],
+    publication: { eligible_channel_count: 1, channels: [{ id: 1, title: "قناة" }] },
+    notes: "", worst_case_reward_risk_ratio: "2",
+    preview_expires_at: "2026-12-19T17:10:00Z",
+    initial_lifecycle_status: "PENDING", valid_until: null,
+  } as never;
+  render(<AnalystCreationReview preview={preview} headingRef={null} liveExact={null} delta={null}
+    onEditTerms={() => {}} onEditChannels={() => {}} />);
+  expect(screen.getByText(/مستوى 3/).parentElement?.textContent).toContain("1460");
+  expect(screen.getByText(/مجموع حصص الدخول:/).textContent).toContain("85%");
+  expect(screen.getByText(/الباقي غير الممول المعلن:/).textContent).toContain("15%");
+});

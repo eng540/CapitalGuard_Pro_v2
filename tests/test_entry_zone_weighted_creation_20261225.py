@@ -188,3 +188,46 @@ def test_bot_entry_parsers_carry_zone_and_weighted():
     editor = parse_editor_command(
         "asset: ETHUSDT\nside: LONG\nentry: 1495 - 1480\nstop: 1400\ntargets: 1600@50 1700@50")
     assert editor["entry_kind"] == "ZONE" and editor["entry"] == Decimal("1495")
+
+
+def test_governing_per_leg_result_matches_historical_replay():
+    from capitalguard.domain.entry_plan import plan_planned_return_pct
+    fills = [(Decimal(100), Decimal(40)), (Decimal(80), Decimal(35))]
+    full = plan_planned_return_pct(fills, [(Decimal(120), Decimal(100))], "LONG")
+    half = plan_planned_return_pct(fills, [(Decimal(120), Decimal(50))], "LONG")
+    assert full == Decimal("25.5") and half == Decimal("12.75")
+
+
+def test_cancelled_legs_and_held_evidence_render_on_face():
+    from types import SimpleNamespace
+    from capitalguard.interfaces.telegram.ui_texts import build_channel_face_text
+    rec = SimpleNamespace(
+        asset="ETHUSDT", side="LONG", market="Futures", order_type="LIMIT",
+        entry=Decimal(100), stop_loss=Decimal(80), status="ACTIVE",
+        targets=[{"price": "120", "close_percent": 50}, {"price": "130", "close_percent": 50}],
+        entry_plan_terms={"legs": [
+            {"kind": "LIMIT", "price": "100", "weight": "40", "price_to": None},
+            {"kind": "LIMIT", "price": "95", "weight": "35", "price_to": None},
+            {"kind": "LIMIT", "price": "90", "weight": "10", "price_to": None}],
+            "close_interval_ms": None, "close_inclusive": True},
+        native_acceptance_revision="telegram-plan:test", native_order_kind="PLAN", leverage_x=None,
+        open_size_percent=Decimal(50), valid_until=None, closed_at=None,
+        profit_stop_mode=None, profit_stop_active=False, profit_stop_price=None,
+        events=[
+            SimpleNamespace(event_type="ACTIVATED", event_data={
+                "mode": "NATIVE_PLAN", "revision": "telegram-plan:test",
+                "plan_effect": {"kind": "FILL", "leg": 0, "position": 1, "price": "100"},
+                "entry_basis": "100", "funded_share": "40"}),
+            SimpleNamespace(event_type="PARTIAL", event_data={
+                "mode": "NATIVE_PLAN", "revision": "telegram-plan:test",
+                "plan_effect": {"kind": "TARGET", "target": 1, "position": 2,
+                                "price": "120", "close_share": "50"},
+                "entry_basis": "100", "funded_share": "40",
+                "cancelled_entry_legs": [1, 2]}),
+            SimpleNamespace(event_type="PLAN_EVIDENCE_HELD", event_data={
+                "reason": "PLAN_INDIVIDUAL_SEQUENCE_GAP"}),
+        ])
+    face = build_channel_face_text(rec)
+    assert "Cancelled" in face and "Pending" not in face
+    assert "Cancelled 45%" in face and "Unallocated 15%" in face
+    assert "Evidence held" in face

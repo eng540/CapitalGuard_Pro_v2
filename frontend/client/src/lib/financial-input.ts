@@ -62,3 +62,26 @@ export function declaredRemainderPercent(values: string[]): number | null {
   }
   return total < 10000 ? (10000 - total) / 100 : 0;
 }
+
+/** Exact decimal literal canonicalization for signed plan terms: Arabic/
+ * Eastern digits and the Arabic decimal separator translate, trailing
+ * zeros carry no precision (40.250 -> 40.25), and the value is never
+ * routed through a float. Ambiguous forms (comma grouping "1,23",
+ * suffixes, signs) refuse as null instead of being silently rewritten. */
+export function canonicalDecimalLiteral(value: string, maxDecimals = 24): string | null {
+  const translated = value
+    .replace(/[٠-٩]/g, digit => String(arabicDigits.indexOf(digit)))
+    .replace(/[۰-۹]/g, digit => String(easternDigits.indexOf(digit)))
+    .replace(/٫/g, ".")
+    .trim().replace(/%$/, "").trim();
+  const match = /^(\d+)(?:\.(\d+))?$/.exec(translated);
+  if (!match) return null;
+  const whole = match[1].replace(/^0+(?=\d)/, "");
+  const decimals = (match[2] ?? "").replace(/0+$/, "");
+  if (decimals.length > maxDecimals) return null;
+  return decimals ? `${whole}.${decimals}` : whole;
+}
+
+export function canonicalShareLiteral(value: string): string | null {
+  return canonicalDecimalLiteral(value, 2);
+}

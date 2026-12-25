@@ -190,6 +190,8 @@ def active_partial_realized(rec: Any) -> Optional[dict]:
     closed = Decimal(0)
     realized = Decimal(0)
     funded_share = None
+    plan_exits = []
+    plan_fills = None
     for event in partials:
         data = getattr(event, "event_data", None)
         if not isinstance(data, dict):
@@ -198,32 +200,72 @@ def active_partial_realized(rec: Any) -> Optional[dict]:
         if data.get("mode") == "NATIVE_PLAN":
             effect = data.get("plan_effect")
             share = _d(effect.get("close_share")) if isinstance(effect, dict) else None
-            basis_entry = _d(data.get("entry_basis"))
             funded = _d(data.get("funded_share"))
-            # One filled leg is enough: close_share is a share of the total
-            # position and entry_basis is the actual funded average, so the
-            # realized-on-total is provable without the second leg. Unproven
-            # only when that recorded evidence itself is missing/invalid.
-            if funded is None or not (Decimal(0) < funded <= Decimal(100)) or basis_entry is None:
+            if funded is None or not (Decimal(0) < funded <= Decimal(100)):
                 return None
             if funded_share is not None and funded_share != funded:
                 return None
             funded_share = funded
-        else:
-            share = _d(data.get("lifecycle_close_percent"))
-            basis_entry = entry
+            fills = data.get("entry_fills")
+            if isinstance(fills, list) and fills:
+                try:
+                    parsed = [(row[0], row[1]) for row in fills]
+                except (IndexError, TypeError):
+                    return None
+                if plan_fills is not None and plan_fills != parsed:
+                    return None
+                plan_fills = parsed
+            if price is None or share is None or not (Decimal(0) < share <= Decimal(100)):
+                return None
+            plan_exits.append((price, share))
+            closed += share
+            continue
+        share = _d(data.get("lifecycle_close_percent"))
         if price is None or share is None or not (Decimal(0) < share <= Decimal(100)):
             return None
-        leg_return = price_return_pct(basis_entry, price, side)
+        leg_return = price_return_pct(entry, price, side)
         if leg_return is None:
             return None
         closed += share
-        # Owner decision 2026-12-23: one result basis on planned capital,
-        # present and historical. A plan exit share is of the funded
-        # quantity, so it is scaled by the funded share of planned capital;
-        # the unfunded remainder dilutes, exactly as in the historical path.
-        scale = (funded_share / Decimal(100)) if data.get("mode") == "NATIVE_PLAN" else Decimal(1)
-        realized += leg_return * share / Decimal(100) * scale
+        realized += leg_return * share / Decimal(100)
+    if plan_exits:
+        if plan_fills is None:
+            # Reconstruct filled legs from recorded FILL effects + terms;
+            # without them the per-leg result is unproven, never averaged.
+            terms = getattr(rec, "entry_plan_terms", None)
+            legs = terms.get("legs") if isinstance(terms, dict) else None
+            plan_fills = []
+            if not legs:
+                plan_fills = None
+            for event in (events if legs else ()):
+                data = getattr(event, "event_data", None)
+                effect = data.get("plan_effect") if isinstance(data, dict) else None
+                if isinstance(effect, dict) and effect.get("kind") == "FILL":
+                    index = effect.get("leg")
+                    if type(index) is not int or not 0 <= index < len(legs):
+                        return None
+                    plan_fills.append((effect.get("price"), legs[index].get("weight")))
+            if not plan_fills:
+                # Legacy recorded rows (pre per-leg accounting) carry only
+                # the funded average basis; respect their recorded basis.
+                basis_entry = None
+                for event in partials:
+                    data = getattr(event, "event_data", None)
+                    if isinstance(data, dict) and data.get("mode") == "NATIVE_PLAN":
+                        basis_entry = _d(data.get("entry_basis"))
+                if basis_entry is None or funded_share is None:
+                    return None
+                realized += sum(
+                    (price_return_pct(basis_entry, price, side) or Decimal(0))
+                    * share / Decimal(100) * funded_share / Decimal(100)
+                    for price, share in plan_exits)
+                plan_exits = []
+        if plan_exits:
+            from capitalguard.domain.entry_plan import plan_planned_return_pct
+            planned = plan_planned_return_pct(plan_fills, plan_exits, str(side))
+            if planned is None:
+                return None
+            realized += planned
     if closed <= 0 or closed > Decimal(100):
         return None
     remaining = _d(getattr(rec, "open_size_percent", None))

@@ -2671,6 +2671,12 @@ class AlertService:
                     if status in (RecommendationStatusEnum.PENDING, RecommendationStatusEnum.ACTIVE) and owner is not None:
                         revision = trigger.get("native_acceptance_revision")
                         runtime_plan = is_plan and isinstance(revision, str) and revision.startswith('telegram-plan:')
+                        held_reason = getattr(owner, 'held_reason', None)
+                        if runtime_plan and held_reason:
+                            with session_scope() as session:
+                                self.lifecycle_service.record_plan_evidence_hold(
+                                    session, item_id, revision, held_reason)
+                            return actions
                         if runtime_plan and not owner.due_for_write(item_id, time.monotonic()):
                             return actions
                         evidence = (await owner.recover_slice(item_id, revision) if runtime_plan

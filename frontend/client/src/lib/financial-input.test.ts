@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { normalizeFinancialNumber, normalizeSymbol, declaredRemainderPercent, shareHundredths, shareLiteralIsStorable } from "./financial-input";
+import { canonicalDecimalLiteral, canonicalShareLiteral, normalizeFinancialNumber, normalizeSymbol, declaredRemainderPercent, shareHundredths, shareLiteralIsStorable } from "./financial-input";
 
 describe("financial input normalization", () => {
   it("normalizes Arabic and Eastern Arabic digits", () => {
@@ -27,6 +27,15 @@ describe("financial input normalization", () => {
     expect(declaredRemainderPercent(["99.95"])).toBe(0.05);
     expect(declaredRemainderPercent(["25", ""])).toBeNull();
     expect(declaredRemainderPercent(["", ""])).toBeNull();
+  });
+
+  it("canonicalizes signed plan literals exactly, never through a float", () => {
+    expect(canonicalShareLiteral("٤٠٫٢٥")).toBe("40.25");
+    expect(canonicalShareLiteral("40.250")).toBe("40.25");
+    expect(canonicalDecimalLiteral("99999999999.12345678")).toBe("99999999999.12345678");
+    expect(canonicalDecimalLiteral("1,23")).toBeNull();
+    expect(canonicalDecimalLiteral("70K")).toBeNull();
+    expect(canonicalShareLiteral("40.255")).toBeNull();
   });
 
   it("rejects malformed prices and normalizes symbols", () => {
