@@ -319,7 +319,9 @@ class AlertService:
             self._guard_stopped_at = time.monotonic()
             self._loop_heartbeat_mono = None
             loop = self._bg_loop
-            if loop is not None and loop.is_running():
+            if loop is not None and loop.is_running() and not hasattr(loop, "create_task"):
+                loop.stop()
+            elif loop is not None and loop.is_running():
                 # Fatal exit drains owned tasks (heartbeat included)
                 # before loop teardown, exactly like a normal stop.
                 owned = [t for t in (getattr(self, "_heartbeat_task", None),
