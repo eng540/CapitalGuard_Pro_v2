@@ -492,3 +492,41 @@ def test_grouped_unknown_summary_anchor_blocked_size_paging(db_session):
     assert len(ops.periodic_summary_text(db_session, now=NOW)) < 4096
     analyst_page = ops.analyst_delivery_text(db_session, analyst_id=owner.id, page=1)
     assert len(analyst_page) < 4096 and "&amp;" in analyst_page
+
+
+def test_terminal_transition_after_accumulated_alarms_once(db_session):
+    row = _row(db_session, operation="REPLY", status="RETRY", age_seconds=900,
+               attempts=2, key="g:transition", payload={})
+    result = ops.sweep(db_session, now=NOW, admin_id=ADMIN)
+    assert result["incidents"].get("accumulated") == "immediate"
+    row.status = "FAILED"
+    row.last_error = "LIVE_LIFECYCLE_REPLY_ANCHOR_BLOCKED"
+    db_session.flush()
+    result = ops.sweep(db_session, now=NOW + timedelta(seconds=60), admin_id=ADMIN)
+    assert result["incidents"].get("anchor_blocked") in {"immediate", "grouped"}
+    result = ops.sweep(db_session, now=NOW + timedelta(seconds=120), admin_id=ADMIN)
+    assert result["incidents"].get("anchor_blocked") == "known"
+    texts = [(a.payload_json or {}).get("text", "") for a in
+             db_session.query(PublicationDelivery)
+             .filter_by(operation="DELIVERY_ALERT", telegram_channel_id=ADMIN).all()]
+    assert any("مرساة إشعار مفقودة" in t for t in texts)
+
+
+def test_analyst_delivery_pages_shared_model(db_session):
+    owner = User(telegram_user_id=888, user_type="ANALYST", is_active=True)
+    db_session.add(owner); db_session.flush()
+    for i in range(37):
+        db_session.add(Channel(analyst_id=owner.id, telegram_channel_id=-4000 - i,
+                               title=f"قناة {i}", is_active=True))
+    db_session.flush()
+    for i in range(37):
+        _row(db_session, operation="REPLY", status="PENDING", channel=-4000 - i,
+             key=f"g:shared-pending:{i}", age_seconds=10, attempts=1)
+        _row(db_session, operation="REPLY", status="FAILED", channel=-4000 - i,
+             key=f"g:shared-failed:{i}", age_seconds=10, attempts=5,
+             payload={"confirmed_failures": 5})
+    db_session.flush()
+    pages = ops.analyst_delivery_pages(db_session, analyst_id=owner.id)
+    assert pages >= 2
+    last = ops.analyst_delivery_text(db_session, analyst_id=owner.id, page=pages)
+    assert "قناة 36" in last and len(last) < 4096

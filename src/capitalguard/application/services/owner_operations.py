@@ -198,18 +198,20 @@ def classify_delivery(row: Any, *, now: Optional[datetime] = None) -> Optional[I
     if start is None:
         return None
     identity = _get(row, "id")
-    key = f"delivery:{identity}:{start.isoformat()}" if identity is not None else ""
+    def _key(kind):
+        return f"delivery:{identity}:{kind}:{start.isoformat()}" if identity is not None else ""
     error_code = str(_get(row, "last_error") or "").upper()
     if error_code in _UNCONFIRMED_CODES:
-        return Incident("unconfirmed", start, _where_ar(row), key)
+        return Incident("unconfirmed", start, _where_ar(row), _key("unconfirmed"))
     if error_code in _TERMINAL_CODES:
-        return Incident(_TERMINAL_CODES[error_code], start, _where_ar(row), key)
+        kind = _TERMINAL_CODES[error_code]
+        return Incident(kind, start, _where_ar(row), _key(kind))
     if _exhausted(row):
-        return Incident("exhausted", start, _where_ar(row), key)
+        return Incident("exhausted", start, _where_ar(row), _key("exhausted"))
     if status in {"PENDING", "RETRY", "PROCESSING", "FAILED"}:
         bound = path_bound_seconds(_get(row, "operation"), status)
         if (now - start).total_seconds() > bound:
-            return Incident("accumulated", start, _where_ar(row), key)
+            return Incident("accumulated", start, _where_ar(row), _key("accumulated"))
     return None
 
 
@@ -675,6 +677,21 @@ def owner_record_text(session, *, page: int = 1, per_page: int = 4) -> str:
     if page < pages:
         lines.append(f"الصفحة التالية: /owner_record {page + 1}")
     return "\n".join(lines)
+
+
+def analyst_delivery_pages(session, *, analyst_id: int) -> int:
+    """Delivery page count under the same size-aware packing, so a
+    combined command can share one page model with its link list."""
+    rows = channel_projection_rows(session, analyst_id=analyst_id)
+    lines = []
+    for row in rows:
+        parts = [f"قناة «{_title_face(row['title'])}»: وصل {row['sent']}"]
+        if row["pending"] or row["retry"] or row["processing"]:
+            parts.append(f"قيد التسليم {row['pending'] + row['retry'] + row['processing']}")
+        if row["failed"]:
+            parts.append(f"تعذر نهائياً {row['failed']} — راجع حالة التسليم في سجل التوصية")
+        lines.append(" · ".join(parts))
+    return len(_pack_lines(lines, budget=2800)) if lines else 1
 
 
 def analyst_delivery_text(session, *, analyst_id: int, page: int = 1,

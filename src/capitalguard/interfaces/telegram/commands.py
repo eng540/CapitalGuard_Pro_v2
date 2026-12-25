@@ -1167,9 +1167,17 @@ async def channels_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_se
         title = str(ch.title or "")
         channel_lines.append(f"• <b>{_h(title[:100] + ('…' if len(title) > 100 else ''))}</b> — {state}")
     packed = _pack_lines(channel_lines, budget=2600)
-    pages = len(packed)
+    link_pages = len(packed)
+    # One shared page model: delivery may need more pages than links.
+    try:
+        from capitalguard.application.services.owner_operations import analyst_delivery_pages
+        delivery_pages = analyst_delivery_pages(db_session, analyst_id=db_user.id)
+    except Exception:
+        delivery_pages = 1
+    pages = max(link_pages, delivery_pages)
     page = min(page, pages)
-    lines = [f"<b>📡 قنواتك المرتبطة</b> — صفحة {page} من {pages}"] + packed[page - 1]
+    link_page = min(page, link_pages)
+    lines = [f"<b>📡 قنواتك المرتبطة</b> — صفحة {link_page} من {link_pages}"] + packed[link_page - 1]
     # G: analyst-owner delivery face for his own channels only.
     analyst_text = None
     try:

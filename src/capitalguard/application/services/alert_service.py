@@ -2812,22 +2812,28 @@ class AlertService:
         try:
             if self.streamer and hasattr(self.streamer, "stop"):
                 self.streamer.stop()
-            if self._bg_loop:
-                # إلغاء Router
-                if self._routing_task:
-                    self._bg_loop.call_soon_threadsafe(self._routing_task.cancel)
+            if self._bg_loop and self._bg_loop.is_running():
+                # Drain owned tasks (heartbeat included) before stopping
+                # the loop: cancelling and stopping in one batch leaves
+                # the heartbeat coroutine pending at thread exit.
+                owned = [t for t in (self._routing_task,
+                                     getattr(self, "_heartbeat_task", None),
+                                     self._price_cache_task,
+                                     self._index_sync_task,
+                                     *self._symbol_workers.values()) if t is not None]
+                loop = self._bg_loop
+                def _schedule_shutdown():
+                    async def _shutdown():
+                        for task in owned:
+                            task.cancel()
+                        await asyncio.gather(*owned, return_exceptions=True)
+                        loop.stop()
+                    loop.create_task(_shutdown())
+                loop.call_soon_threadsafe(_schedule_shutdown)
+            elif self._bg_loop:
                 heartbeat_task = getattr(self, "_heartbeat_task", None)
                 if heartbeat_task:
-                    self._bg_loop.call_soon_threadsafe(heartbeat_task.cancel)
-                if self._price_cache_task:
-                    self._bg_loop.call_soon_threadsafe(self._price_cache_task.cancel)
-                if self._index_sync_task:
-                    self._bg_loop.call_soon_threadsafe(self._index_sync_task.cancel)
-                # إلغاء كل symbol workers
-                for task in self._symbol_workers.values():
-                    if not task.done():
-                        self._bg_loop.call_soon_threadsafe(task.cancel)
-                self._bg_loop.call_soon_threadsafe(self._bg_loop.stop)
+                    heartbeat_task.cancel()
             if self._bg_thread:
                 self._bg_thread.join(timeout=5.0)
             self._heartbeat_task = None
