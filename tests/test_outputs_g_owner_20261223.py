@@ -192,7 +192,7 @@ def test_health_separate_evidence_and_unknown():
         price_stream_age_seconds=300, price_stream_state="unknown_no_tick",
         guard_age_seconds=0, guard_state="running", now=NOW)
     assert [i.kind for i in cold] == ["price_stream"]
-    assert "غير معروفة" in cold[0].detail_ar
+    assert "غير معروفة" in cold[0].headline_ar
     stopped = ops.health_incidents(
         price_stream_age_seconds=900, price_stream_state="known",
         guard_age_seconds=900, guard_state="stopped", now=NOW)
@@ -200,7 +200,7 @@ def test_health_separate_evidence_and_unknown():
     unknown = ops.health_incidents(
         price_stream_age_seconds=300, price_stream_state="unknown",
         guard_age_seconds=300, guard_state="unknown", now=NOW)
-    assert all("غير معروفة" in i.detail_ar for i in unknown)
+    assert all("غير معروفة" in i.headline_ar for i in unknown)
 
 
 def test_provider_unknown_measured_mixed_and_deleted_coexistence(db_session):
@@ -228,7 +228,7 @@ def test_provider_unknown_measured_mixed_and_deleted_coexistence(db_session):
                       "provider_usage_unavailable_reason": "PROVIDER_COST_NOT_REPORTED"})
     usage = ops.provider_usage_summary(db_session)
     assert usage["cost"] is None and not usage["complete"]
-    assert usage["partial"]["provider_cost"]["measured_batches"] == 1
+    assert usage["partial_cost_by_currency"]["USD"]["measured_batches"] == 1
     # Confirmed predecessor deletion is not coexistence; title escaped.
     owner = User(telegram_user_id=333, user_type="ANALYST", is_active=True)
     db_session.add(owner); db_session.flush()
@@ -331,3 +331,110 @@ def test_admin_panel_upgrade_summary_bounded_and_failure_named(db_session, monke
     asyncio.run(ac.admin_panel_cmd(update, SimpleNamespace()))
     panel = update.message.reply_html.call_args.args[0]
     assert "تعذّرت قراءتها" in panel and "ليس إثباتاً لعدم وجودها" in panel
+
+
+def test_health_episode_stable_unknown_headline_and_absent_age(db_session):
+    unknown = ops.health_incidents(
+        price_stream_age_seconds=300, price_stream_state="unknown_no_tick",
+        price_stream_episode_id="no-tick:123", guard_age_seconds=0,
+        guard_state="running", now=NOW)
+    rendered = unknown[0].render(now=NOW)
+    assert "غير معروفة" in rendered and "تعطل بث السعر" not in rendered
+    assert unknown[0].key == "health:price_stream:no-tick:123"
+    # Same episode polled at +60s/+3601s with millisecond age drift:
+    # known, never grouped repeat, never a second first alarm.
+    for offset, age in ((0, 900.001), (60, 960.002), (3601, 4501.003)):
+        incidents = ops.health_incidents(
+            price_stream_age_seconds=age, price_stream_state="known",
+            price_stream_episode_id="tick:42.000000", guard_age_seconds=0,
+            guard_state="running", now=NOW + timedelta(seconds=offset))
+        result = ops.enqueue_incidents(
+            db_session, incidents, now=NOW + timedelta(seconds=offset), admin_id=ADMIN)
+        assert result["price_stream"] == ("immediate" if offset == 0 else "known")
+    firsts = [a for a in db_session.query(PublicationDelivery)
+              .filter_by(operation="DELIVERY_ALERT", telegram_channel_id=ADMIN).all()
+              if (a.payload_json or {}).get("ops_first")]
+    assert len(firsts) == 1
+    assert not ops.grouped_summaries_due(db_session, now=NOW + timedelta(hours=2), admin_id=ADMIN)
+    # Wired provider, monitor not started, no ages: named unknown.
+    ops.set_health_providers(health=lambda: {
+        "price_stream_age_seconds": None, "price_stream_state": "unknown_no_tick",
+        "price_stream_episode_id": "no-tick:absent",
+        "guard_age_seconds": None, "guard_state": "unknown",
+        "guard_episode_id": "guard:not-started"})
+    ops._health_wired_at = NOW - timedelta(seconds=300)
+    try:
+        result = ops.sweep(db_session, now=NOW, admin_id=ADMIN)
+        # Distinct unknown episodes: price grouped behind the recent
+        # first of its kind, guard first of its kind immediate.
+        assert result["incidents"].get("price_stream") == "grouped"
+        assert result["incidents"].get("stall_guard") == "immediate"
+    finally:
+        ops._health_provider = None
+        ops._health_wired_at = None
+
+
+def test_provider_partial_cost_never_cross_currency_unconfirmed_ordered(db_session):
+    from capitalguard.infrastructure.db.models import HistoricalImportBatch
+    for ref, cost, currency in (("g-usd", 0.42, "USD"), ("g-eur", 0.58, "EUR")):
+        db_session.add(HistoricalImportBatch(
+            batch_ref=ref, source_kind="test", manifest_hash="x" * 64,
+            metadata_json={"ai_cost": {"provider_calls": 1, "provider_tokens": 10,
+                                       "provider_cost": cost,
+                                       "provider_cost_currency": currency,
+                                       "provider_usage_unavailable_reason": None}}))
+    db_session.add(HistoricalImportBatch(
+        batch_ref="g-none", source_kind="test", manifest_hash="x" * 64,
+        metadata_json={"ai_cost": {"provider_calls": None, "provider_tokens": None,
+                                   "provider_cost": None, "provider_cost_currency": None,
+                                   "provider_usage_unavailable_reason": "PROVIDER_USAGE_NOT_REPORTED"}}))
+    db_session.flush()
+    usage = ops.provider_usage_summary(db_session)
+    assert usage["cost"] is None
+    assert usage["partial_cost_by_currency"]["USD"]["sum"] == 0.42
+    assert usage["partial_cost_by_currency"]["EUR"]["sum"] == 0.58
+    text = ops.owner_operations_text(db_session, now=NOW)
+    assert "0.42 USD" in text and "0.58 EUR" in text and "1.0" not in text
+    # Terminal unconfirmed: not retryable, no resend advice.
+    row = _row(db_session, operation="CREATE", status="FAILED", age_seconds=900,
+               attempts=1, key="g:unconfirmed", payload={})
+    db_session.query(PublicationDelivery).filter_by(idempotency_key="g:unconfirmed").update(
+        {"last_error": "CREATE_SEND_UNCONFIRMED"})
+    db_session.flush()
+    incident = ops.classify_delivery(
+        {"id": row.id, "operation": "CREATE", "status": "FAILED", "attempts": 1,
+         "created_at": NOW - timedelta(seconds=900), "updated_at": NOW,
+         "payload_json": {}, "last_error": "CREATE_SEND_UNCONFIRMED"}, now=NOW)
+    assert incident.kind == "unconfirmed"
+    assert "لا تعيد الإرسال" in incident.render(now=NOW)
+    # Ordered Spot notices intentionally coexist: not live-reference clash.
+    owner = User(telegram_user_id=555, user_type="ANALYST", is_active=True)
+    db_session.add(owner); db_session.flush()
+    db_session.add(Channel(analyst_id=owner.id, telegram_channel_id=-1010,
+                           title="قناة & مرتبة", is_active=True))
+    db_session.flush()
+    for i in (1, 2):
+        _row(db_session, operation="REPLY", status="SENT", channel=-1010,
+             key=f"g:ordered{i}", payload={"ordered_spot_notice": True})
+    rows = ops.channel_projection_rows(db_session)
+    assert rows[-1]["coexisting_references"] == 0
+    analyst_text = ops.analyst_delivery_text(db_session, analyst_id=owner.id)
+    assert "&amp;" in analyst_text and "قناة & مرتبة" not in analyst_text
+
+
+def test_ops_paging_and_missing_predecessor_text(db_session):
+    owner = User(telegram_user_id=666, user_type="ANALYST", is_active=True)
+    db_session.add(owner); db_session.flush()
+    for i in range(125):
+        db_session.add(Channel(analyst_id=owner.id, telegram_channel_id=-2000 - i,
+                               title=f"قناة {i}", is_active=True))
+    db_session.flush()
+    page1 = ops.owner_operations_text(db_session, now=NOW, page=1)
+    assert len(page1) < 4096 and "/ops_status 2" in page1
+    last = ops.owner_operations_text(db_session, now=NOW, page=7)
+    assert "قناة 124" in last and len(last) < 4096
+    _row(db_session, operation="REPLY", status="SENT", channel=-2000, key="g:orphan-repl",
+         payload={"text": "بديل", "previous_live_outcome": "deleted",
+                  "previous_live_delivery_id": 999999})
+    record = ops.owner_record_text(db_session, page=1)
+    assert "نص السلف المحفوظ مفقود" in record

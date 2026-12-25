@@ -140,7 +140,7 @@ class AutoTradeService:
         except Exception as e:
             log.error("Order request failed for rec=%s (%s)", rec_id, type(e).__name__)
             self.repo.update_with_event(session, rec, "ORDER_FAILED", {"error": type(e).__name__})
-            await self._notify_async(f"الأثر: تعذر طلب تنفيذ آلي ({type(e).__name__}). الإجراء: راجع السجل الداخلي.")
+            await self._notify_async("الأثر: تعذر طلب تنفيذ آلي وصُنّف سببه في السجل الداخلي. الإجراء: راجع السجل الداخلي.")
             return {"ok": False, "msg": "Order request failed", "error": type(e).__name__}
 
         if res.ok:

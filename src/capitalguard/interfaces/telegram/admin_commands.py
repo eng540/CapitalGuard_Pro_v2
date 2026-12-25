@@ -1473,9 +1473,15 @@ async def ops_status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     import asyncio
     from capitalguard.application.services.owner_operations import owner_operations_text
     from capitalguard.infrastructure.db.uow import session_scope
+    page = 1
+    if context.args:
+        try:
+            page = max(1, int(context.args[0]))
+        except (TypeError, ValueError):
+            page = 1
     def _run():
         with session_scope() as s:
-            return owner_operations_text(s)
+            return owner_operations_text(s, page=page)
     try:
         text = await asyncio.to_thread(_run)
     except Exception as exc:

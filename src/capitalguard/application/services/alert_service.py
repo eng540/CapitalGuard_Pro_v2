@@ -507,35 +507,51 @@ class AlertService:
         return generation, sorted(rows, key=lambda row: (row['cohort'], row['id']))
 
     def monitoring_health(self) -> dict:
-        """One governing health source, separate evidence: stream
-        freshness from routed ticks; guard liveness from the actual
-        background thread/loop/routing task — never inferred from
-        tick silence.  No first tick is unknown, named as such."""
+        """One governing health source, separate evidence, stable
+        episode identity from the source: stream freshness from routed
+        ticks; guard liveness from the loop's own heartbeat task —
+        never thread existence, never tick silence.  No first tick is
+        unknown, named as such."""
         now = time.monotonic()
         started = getattr(self, "_started_mono", None)
         uptime = (now - started) if started else None
-        stream_age = self.last_tick_age_seconds()
-        if stream_age is None:
+        last_tick = getattr(self, "_last_tick_at", None)
+        if last_tick is None:
             stream_state, stream_age = "unknown_no_tick", uptime
+            stream_episode = f"no-tick:{started}" if started else "no-tick:absent"
         else:
-            stream_state = "known"
+            stream_state, stream_age = "known", now - last_tick
+            stream_episode = f"tick:{last_tick:.6f}"
+        heartbeat = getattr(self, "_loop_heartbeat_mono", None)
         thread = getattr(self, "_bg_thread", None)
         loop = getattr(self, "_bg_loop", None)
         routing = getattr(self, "_routing_task", None)
-        if thread is None and started is None:
-            guard_state, guard_age = "unknown", uptime
+        if started is None:
+            guard_state, guard_age, guard_episode = "unknown", None, "guard:not-started"
+        elif heartbeat is not None and now - heartbeat <= 30:
+            guard_state, guard_age = "running", now - heartbeat
+            guard_episode = f"guard:running:{started:.6f}"
+        elif heartbeat is not None:
+            guard_state, guard_age = "stopped", now - heartbeat
+            guard_episode = f"guard:heartbeat:{heartbeat:.6f}"
         elif (thread is not None and thread.is_alive()
               and (loop is None or loop.is_running())
-              and (routing is None or not routing.done())):
-            guard_state, guard_age = "running", 0.0
+              and routing is not None and not routing.done()):
+            # Loop up but heartbeat task has not beaten yet: unknown
+            # until it does, bounded by uptime.
+            guard_state, guard_age = "unknown", uptime
+            guard_episode = f"guard:no-heartbeat:{started:.6f}"
         else:
             stopped_at = getattr(self, "_guard_stopped_at", None)
             guard_state = "stopped"
             guard_age = (now - stopped_at) if stopped_at else uptime
+            guard_episode = f"guard:stopped:{stopped_at or started}"
         return {"price_stream_age_seconds": stream_age,
                 "price_stream_state": stream_state,
+                "price_stream_episode_id": stream_episode,
                 "guard_age_seconds": guard_age,
                 "guard_state": guard_state,
+                "guard_episode_id": guard_episode,
                 "uptime_seconds": uptime}
 
     def last_tick_age_seconds(self) -> Optional[float]:
@@ -687,6 +703,7 @@ class AlertService:
                 # ── Tasks ──────────────────────────────────────────────────
                 # Router يقرأ من price_queue ويُوجِّه لـ symbol queues
                 self._routing_task   = loop.create_task(self._route_ticks())
+                self._heartbeat_task = loop.create_task(self._loop_heartbeat())
                 self._index_sync_task = loop.create_task(self._run_index_sync())
                 self._price_cache_task = loop.create_task(self._price_cache_flush_loop())
                 # B3b: a dead router means no tick ever reaches a worker.
@@ -767,6 +784,13 @@ class AlertService:
     # ─────────────────────────────────────────────────────────────────────────
     # Tier 1 — Router
     # ─────────────────────────────────────────────────────────────────────────
+
+    async def _loop_heartbeat(self) -> None:
+        """Real loop-responsiveness proof for owner health: beats only
+        while this event loop actually schedules tasks."""
+        while True:
+            self._loop_heartbeat_mono = time.monotonic()
+            await asyncio.sleep(5)
 
     async def _route_ticks(self) -> None:
         """

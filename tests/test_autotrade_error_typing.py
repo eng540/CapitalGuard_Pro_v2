@@ -145,5 +145,8 @@ async def test_place_order_exception_is_typed_everywhere(caplog, monkeypatch):
         res = await svc.execute_for_rec_async(object(), 1)
     assert res == {"ok": False, "msg": "Order request failed", "error": "RuntimeError"}
     assert repo.events == [("ORDER_FAILED", {"error": "RuntimeError"})]
-    assert notifier.texts and "RuntimeError" in notifier.texts[0]
+    # Classification is internal evidence (event/log/result above);
+    # the owner face is Arabic with no raw English exception class.
+    assert notifier.texts and "RuntimeError" not in notifier.texts[0]
+    assert "صُنّف سببه في السجل الداخلي" in notifier.texts[0]
     _assert_no_leak(res, notifier, caplog)
