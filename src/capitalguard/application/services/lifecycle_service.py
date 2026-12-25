@@ -3623,12 +3623,12 @@ class LifecycleService:
                                                    else None)
                                     except InvalidOperation:
                                         return None
+                                    _expected = _prefix_result['weighted_price_return_pct']
+                                    if _data.get('result_capital_basis') == 'PLANNED':
+                                        _expected = _expected * _to_decimal(_data.get('funded_share')) / Decimal(100)
                                     if (_stated is None
                                             or not _stated.is_finite()
-                                            or quantize_native_return(
-                                                _prefix_result[
-                                                    'weighted_price_return_pct'])
-                                            != _stated):
+                                            or quantize_native_return(_expected) != _stated):
                                         return None
                                 if (_data.get('last_exit_basis') is not None
                                         and _data.get(
@@ -3677,10 +3677,12 @@ class LifecycleService:
                                     return None
                             result = position_result(
                                 entry_basis, rec_orm.side, exits)
+                            _expected = result.get('weighted_price_return_pct')
+                            if _expected is not None and data.get('result_capital_basis') == 'PLANNED':
+                                _expected = _expected * funded_share / Decimal(100)
                             if (result['basis'] != 'WEIGHTED_EXITS'
-                                    or result.get('weighted_price_return_pct') is None
-                                    or quantize_native_return(
-                                        result['weighted_price_return_pct']) != weighted):
+                                    or _expected is None
+                                    or quantize_native_return(_expected) != weighted):
                                 return None
                             if data.get('last_exit_basis') is not None:
                                 if data.get('last_exit_basis') != 'LAST_EXIT_ONLY':
@@ -4827,7 +4829,7 @@ class LifecycleService:
             # stored open result decides terminal state.
             if (not levels or any(not p.is_finite() or not w.is_finite() or p <= 0 or not 0 < w <= 100
                                   for p, w in levels.values())
-                    or sum(w for _, w in levels.values()) != Decimal(100)):
+                    or not 0 < sum(w for _, w in levels.values()) <= Decimal(100)):
                 return False
             prior = self._read_ordered_plan_events(rec, revision)
             if prior is None:
@@ -4873,9 +4875,17 @@ class LifecycleService:
                         return False
                     accounting.update(result_basis=result['basis'],
                                       last_exit_basis='LAST_EXIT_ONLY',
-                                      last_exit_price_return_pct=str(quantize_native_return(result['last_exit_price_return_pct'])))
+                                      last_exit_price_return_pct=str(quantize_native_return(result['last_exit_price_return_pct'])),
+                                      # One basis on planned capital (owner
+                                      # 2026-12-23), present and historical:
+                                      # exits are shares of the funded quantity,
+                                      # scaled by funded/planned; unfunded
+                                      # declared, never normalized away.
+                                      result_capital_basis='PLANNED',
+                                      unfunded_share=str(Decimal(100) - state.funded_share))
                     if result['weighted_price_return_pct'] is not None:
-                        accounting['weighted_price_return_pct'] = str(quantize_native_return(result['weighted_price_return_pct']))
+                        accounting['weighted_price_return_pct'] = str(quantize_native_return(
+                            result['weighted_price_return_pct'] * state.funded_share / Decimal(100)))
                 detail = {'revision': revision, 'plan_effect': event.as_record(), 'price': str(event.price),
                           'entry_basis': str(state.entry_basis), 'funded_share': str(state.funded_share),
                           'notice_remaining_pct': str(stored_remaining),

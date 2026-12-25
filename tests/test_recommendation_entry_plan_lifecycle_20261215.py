@@ -411,7 +411,8 @@ def test_passive_frame_rejects_nonfinal_malformed_and_wrong_stream(changes):
 
 
 def _point(seq, when, price):
-    return {'agg_id': seq, 'venue_ts': when, 'price': float(price), 'plan_price': str(price), 'symbol': 'BNBUSDT'}
+    return {'agg_id': seq, 'venue_ts': when, 'price': float(price), 'plan_price': str(price), 'symbol': 'BNBUSDT',
+            'plan_first_trade_id': seq * 2, 'plan_last_trade_id': seq * 2 + 1}
 
 
 @pytest.mark.asyncio
@@ -685,16 +686,17 @@ def test_dynamic_scope_reuses_duplicate_keys_caps_pressure_and_preserves_existin
         ['AAAUSDT', 'BBBUSDT', 'CCCUSDT', 'DDDUSDT', 'EEEUSDT'], 1)]
     candidates += [dict(id=6, plan_scope=('Spot', 'AAAUSDT', 60_000)),
                    dict(id=7, plan_scope=('Futures', 'AAAUSDT', 60_000))]
-    assert registry.reconcile(candidates, spot_feed_available=False) == frozenset()
+    # Spot feed off admits only the Futures scope now; it is retained after.
+    assert registry.reconcile(candidates, spot_feed_available=False) == frozenset({('Futures', 'AAAUSDT', '1m')})
     offered = registry.reconcile(candidates, spot_feed_available=True)
-    assert len(offered) == 4 and registry.capped_count == 1
+    assert len(offered) == 4 and registry.capped_count == 2
     first = registry.for_item(1)
     assert first is not None and first is registry.for_item(6)
-    assert registry.for_item(5) is None and registry.for_item(7) is None
+    assert registry.for_item(5) is None and registry.for_item(7) is not None
     registry.reconcile(candidates[1:], spot_feed_available=True)
     assert registry.for_item(6) is first  # Removing an overlapping claimant does not churn its provider stream.
     offer_after = registry.reconcile([c for c in candidates if c['id'] not in {1, 6}], spot_feed_available=True)
-    assert ('AAAUSDT', '1m') not in offer_after and ('EEEUSDT', '1m') in offer_after and registry.capped_count == 0
+    assert ('Spot', 'AAAUSDT', '1m') not in offer_after and ('Spot', 'DDDUSDT', '1m') in offer_after and registry.capped_count == 1
 
 
 def test_target_before_any_fill_holds_then_later_touch_does_not_erase_that_prefix():

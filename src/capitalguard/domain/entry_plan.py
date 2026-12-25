@@ -26,7 +26,10 @@ def _decimal(value) -> Decimal:
 @dataclass(frozen=True)
 class EntryLeg:
     price: Decimal
-    share: Decimal
+    # None = weight never stated (distinct from an explicit written 0).
+    # A present-day plan may only be approved with every weight stated;
+    # the unstated form is preserved so it is never silently read as 0/100.
+    share: Decimal | None
     price_to: Decimal | None = None
     kind: Literal['LIMIT', 'CMP'] = 'LIMIT'
 
@@ -38,7 +41,22 @@ class EntryLeg:
         if kind not in {'LIMIT', 'CMP'}:
             raise ValueError('Unknown entry order kind.')
         price = _decimal(terms.get('price'))
-        share = _decimal(terms.get('weight', HUNDRED))
+        if 'weight' not in terms:
+            share = HUNDRED
+        elif terms.get('weight') is None:
+            share = None
+        else:
+            raw = terms.get('weight')
+            if isinstance(raw, bool):
+                raise ValueError('Boolean is not a financial term.')
+            try:
+                share = Decimal(str(raw))
+            except (InvalidOperation, ValueError, TypeError) as exc:
+                raise ValueError('Invalid decimal financial term.') from exc
+            # Written shares are stored at 0.01% precision; a finer written
+            # share refuses instead of rounding. Explicit 0 stays explicit.
+            if not share.is_finite() or share < 0 or share > HUNDRED or share != share.quantize(Decimal('0.01')):
+                raise ValueError('Entry weights are written shares at 0.01% precision within 0..100%.')
         raw_end = terms.get('price_to')
         end = None if raw_end is None else _decimal(raw_end)
         if end is not None and (end == price or kind != 'LIMIT'):
@@ -50,7 +68,8 @@ class EntryLeg:
         return self.kind == 'CMP' or price == self.price or (self.price_to is not None and price == self.price_to)
 
     def as_terms(self) -> dict:
-        return {'kind': self.kind, 'price': str(self.price), 'weight': str(self.share),
+        return {'kind': self.kind, 'price': str(self.price),
+                'weight': None if self.share is None else str(self.share),
                 'price_to': None if self.price_to is None else str(self.price_to)}
 
 
@@ -63,14 +82,22 @@ class EntryPlan:
     @classmethod
     def from_terms(cls, entries: list[dict], close_interval_ms: int | None = None,
                    close_inclusive: bool = True) -> 'EntryPlan':
-        if not isinstance(entries, list) or len(entries) not in (1, 2):
-            raise ValueError('A recommendation plan needs one or two entries.')
+        if not isinstance(entries, list) or not 1 <= len(entries) <= 12:
+            raise ValueError('A recommendation plan needs one to twelve entries.')
         legs = tuple(EntryLeg.from_terms(e) for e in entries)
-        if sum(leg.share for leg in legs) != HUNDRED:
-            raise ValueError('Entry weights must total 100%.')
+        stated = [leg.share for leg in legs if leg.share is not None]
+        # Partial weights are lawful: the unallocated remainder of planned
+        # capital is declared, never normalized away. Over-allocation is not.
+        if sum(stated, Decimal(0)) > HUNDRED:
+            raise ValueError('Entry weights must total at most 100%.')
+        if len(legs) == 1 and legs[0].price_to is not None and legs[0].share != HUNDRED:
+            raise ValueError('A zone is one 100% order at the first touched edge.')
+        if len(legs) == 1 and legs[0].price_to is None and stated and stated[0] == 0:
+            raise ValueError('A single entry cannot carry an explicit zero weight.')
         if len({leg.price for leg in legs}) != len(legs):
             raise ValueError('Split entry levels must be distinct.')
-        if len(legs) == 2 and (any(leg.price_to is not None for leg in legs) or legs[1].kind == 'CMP'):
+        if len(legs) > 1 and (any(leg.price_to is not None for leg in legs)
+                              or any(leg.kind == 'CMP' for leg in legs[1:])):
             raise ValueError('A range is one order; only the first split entry may be CMP.')
         if close_interval_ms is not None and (type(close_interval_ms) is not int or close_interval_ms < 60000
                 or close_interval_ms % 60000 or 86400000 % close_interval_ms):
@@ -81,6 +108,25 @@ class EntryPlan:
 
     def as_terms(self) -> dict:
         return {'legs': [leg.as_terms() for leg in self.legs], 'close_interval_ms': self.close_interval_ms, 'close_inclusive': self.close_inclusive}
+
+    @property
+    def weights_stated(self) -> bool:
+        return all(leg.share is not None for leg in self.legs)
+
+    @property
+    def planned_share(self) -> Decimal | None:
+        """Share of planned capital the written legs can ever fund."""
+        if not self.weights_stated:
+            return None
+        return sum((leg.share for leg in self.legs), Decimal(0))
+
+    @property
+    def is_zone(self) -> bool:
+        return len(self.legs) == 1 and self.legs[0].price_to is not None
+
+    @property
+    def is_weighted(self) -> bool:
+        return len(self.legs) > 1
 
 
 @dataclass(frozen=True)
@@ -208,7 +254,7 @@ def ordered_entry_plan(plan: EntryPlan, effects: tuple[EntryPlanEffect, ...], *,
                         or event.target is not None or event.close_share is not None):
                     return None
                 leg = plan.legs[index]
-                if not leg.permits_fill_price(price):
+                if leg.share is None or not leg.permits_fill_price(price):
                     return None
                 filled[index] = price
                 actual += leg.share
@@ -254,7 +300,7 @@ def ordered_entry_plan(plan: EntryPlan, effects: tuple[EntryPlanEffect, ...], *,
             by_id[event.evidence_id] = event
     except (ArithmeticError, AttributeError, ValueError, TypeError):
         return None
-    basis = sum(plan.legs[index].share * price for index, price in filled.items()) / actual if filled else None
+    basis = sum(plan.legs[index].share * price for index, price in filled.items()) / actual if filled and actual else None
     return EntryPlanState(tuple(by_id.values()), tuple(filled.items()), cancelled, actual, closed, basis, tuple(exits))
 
 

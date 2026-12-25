@@ -370,7 +370,11 @@ def _build_plan_strategy_block(rec: Recommendation, plan: EntryPlan | None, *, i
         if leg.price_to is not None:
             price += f' إلى <code>{_plan_decimal_text(leg.price_to)}</code>'
         kind = 'مرجع سوقي' if leg.kind == 'CMP' else 'حدّي'
-        lines.append(f'{i}. {kind}: {price} · <code>{_plan_decimal_text(leg.share)}%</code>')
+        share_text = 'حصة غير مذكورة' if leg.share is None else f'<code>{_plan_decimal_text(leg.share)}%</code>'
+        lines.append(f'{i}. {kind}: {price} · {share_text}')
+    planned = plan.planned_share
+    if planned is not None and planned < 100:
+        lines.append(f'الباقي غير الممول المعلن: <code>{_plan_decimal_text(Decimal(100) - planned)}%</code> من رأس المال المخطط')
     stop = _to_decimal(_get_attr(rec, 'stop_loss', None))
     side = _get_attr(rec, 'side', None)
     side = getattr(side, 'value', side)
@@ -1059,7 +1063,7 @@ def build_channel_face_text(rec, *, display_number: int | None = None,
     market = canonical_market(_get_attr(rec, 'market'))
     is_spot = market == SPOT
     plan = _read_card_entry_plan(rec)
-    weighted = plan is not None and len(plan.legs) == 2
+    weighted = plan is not None and len(plan.legs) > 1
     zone = plan is not None and len(plan.legs) == 1 and plan.legs[0].price_to is not None
 
     header = '🛡️ #توصية'
@@ -1172,8 +1176,8 @@ def build_channel_face_text(rec, *, display_number: int | None = None,
     # --- entry block ---
     filled, recorded_basis, _funded = _face_plan_state(rec, plan) if plan else (set(), None, None)
     completion_avg = None
-    if weighted:
-        completion_avg = sum(leg.price * leg.share for leg in plan.legs) / Decimal(100)
+    if weighted and plan.weights_stated and plan.planned_share:
+        completion_avg = sum(leg.price * leg.share for leg in plan.legs) / plan.planned_share
     if weighted and closed:
         avg = recorded_basis or completion_avg
         if avg is not None:
@@ -1190,7 +1194,7 @@ def build_channel_face_text(rec, *, display_number: int | None = None,
             if avg is not None:
                 lines.append(f'│ ⚖️ Avg Entry: {_face_price_text(avg)}')
         else:
-            circled = ('①', '②')
+            circled = ('①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨', '⑩', '⑪', '⑫')
             for index, leg in enumerate(plan.legs):
                 state = 'Activated' if index in filled else 'Pending'
                 lines.append(f'│ {circled[index]} 🎯 Entry {index + 1}: '
@@ -1228,6 +1232,12 @@ def build_channel_face_text(rec, *, display_number: int | None = None,
             if stop_line:
                 lines.append(stop_line)
 
+    if plan is not None and (weighted or zone):
+        planned = plan.planned_share
+        if _funded is not None:
+            lines.append(f'│ 💼 Funded {_face_share_text(_funded)} · Unfunded {_face_share_text(Decimal(100) - _funded)} of planned capital')
+        elif planned is not None and planned < 100:
+            lines.append(f'│ 💼 Planned {_face_share_text(planned)} · Unfunded {_face_share_text(Decimal(100) - planned)} declared')
     if status == 'PENDING':
         valid_text = _face_time_utc(valid_until or _get_attr(rec, 'valid_until'))
         lines.append(f'│ 🕒 Valid until: {valid_text}' if valid_text
@@ -1247,6 +1257,8 @@ def build_channel_face_text(rec, *, display_number: int | None = None,
             lines.append(f'│ 🕒 Closed: {closed_at}')
         if result_value is not None:
             lines.append(f'│ 🏁 <b>Result: {_face_signed_pct(result_value)}</b>')
+            if weighted or zone:
+                lines.append('│ Basis: planned capital')
     else:
         lines += ['', '']
         stop_line = _face_stop_line(rec, plan)
@@ -1378,7 +1390,9 @@ def _record_entry_bases(rec) -> tuple[list[Decimal], str]:
         if len(plan.legs) == 1 and plan.legs[0].price_to is not None:
             return [plan.legs[0].price, plan.legs[0].price_to], 'طرفا منطقة الدخول'
         if len(plan.legs) > 1:
-            average = sum((leg.price * leg.share for leg in plan.legs), Decimal(0)) / Decimal(100)
+            if not plan.weights_stated or not plan.planned_share:
+                return [], 'أساس الدخول'
+            average = sum((leg.price * leg.share for leg in plan.legs), Decimal(0)) / plan.planned_share
             return [average], 'متوسط الاكتمال المخطط'
         return [plan.legs[0].price], 'سعر الدخول المخطط'
     raw = effective_entry(rec)

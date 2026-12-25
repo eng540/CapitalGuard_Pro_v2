@@ -353,7 +353,13 @@ def preview_blockers(preview: Dict[str, Any]) -> List[str]:
     if _is_spot(preview) and _has_leverage(preview):
         blockers.append("الرافعة للفيوتشر فقط — احذف الرافعة أو اختر Futures")
     if not _is_forward(preview) and _plan_needs_review(preview) and not _plan_source_configured(preview):
-        blockers.append("مصدر الأدلة غير متاح لهذه الخطة. لم تُحوّل إلى دخول مفرد.")
+        _terms = preview.get("entry_terms") or []
+        if len(_terms) > 1 and any(isinstance(t, dict) and t.get("weight") is None for t in _terms):
+            blockers.append("حصة دخول غير مذكورة: اذكر حصة كل مستوى من «تعديل القيم» "
+                            "(مثل 100@40 95@35 90@25، والمجموع لا يتجاوز 100% والباقي معلن غير ممول). "
+                            "غير المذكورة ليست صفراً ولن تُستبدل.")
+        else:
+            blockers.append("مصدر الأدلة غير متاح لهذه الخطة. لم تُحوّل إلى دخول مفرد.")
         if preview.get("entry_unread"):
             blockers.append("بعض بنود الدخول غير مقروءة. أكّد الدخول صراحة قبل الإنشاء.")
         if preview.get("stop_condition_unread"):
@@ -403,13 +409,18 @@ def _plan_source_configured(preview: Dict[str, Any]) -> bool:
     from capitalguard.application.services.native_stage_b_recovery import LivePlanEvidenceRegistry
     from capitalguard.infrastructure.market.market_venue import spot_feed_enabled
 
-    if not _is_spot(preview) or not spot_feed_enabled():
+    market = 'Spot' if _is_spot(preview) else 'Futures'
+    if market == 'Spot' and not spot_feed_enabled():
+        return False
+    if str(preview.get('side') or '').upper() not in ('LONG', 'SHORT'):
         return False
     try:
         plan = canonical_entry_plan_from_preview(preview)
     except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError):
         return False
-    return LivePlanEvidenceRegistry.supported('Spot', plan.close_interval_ms)
+    if not plan.weights_stated or any(leg.share <= 0 for leg in plan.legs):
+        return False
+    return LivePlanEvidenceRegistry.supported(market, plan.close_interval_ms)
 
 
 
@@ -432,11 +443,14 @@ def canonical_entry_plan_from_preview(preview: Dict[str, Any]):
     direction = preview.get("stop_direction")
     if direction and direction != {"LONG": "BELOW", "SHORT": "ABOVE"}.get(side):
         raise ValueError("The written stop direction conflicts with the selected side.")
-    terms = preview.get("entry_terms") or []
+    terms = [dict(t) if isinstance(t, dict) else t for t in (preview.get("entry_terms") or [])]
     if not terms:
         terms = [{"price": preview.get("entry"), "price_to": preview.get("entry_high")}]
-    if str(preview.get("entry_kind") or "").upper() == "LADDER" and len(terms) != 2:
-        raise ValueError("Both weighted entry terms must be present.")
+    if len(terms) == 1 and isinstance(terms[0], dict) and terms[0].get("price_to") is not None \
+            and terms[0].get("weight") is None:
+        terms[0]["weight"] = 100  # a zone is definitionally one 100% order
+    if str(preview.get("entry_kind") or "").upper() == "LADDER" and len(terms) < 2:
+        raise ValueError("All weighted entry terms must be present.")
     if str(preview.get("entry_kind") or "").upper() == "ZONE" and (len(terms) != 1 or not terms[0].get("price_to")):
         raise ValueError("Both range edges must be present.")
     interval_ms = None
@@ -1054,12 +1068,20 @@ async def build_preview_from_text(raw_text: str, user_id: int, message_id: Optio
     if data.get("stop_close") and stated_close and stated_close["price"] == data.get("stop_loss"):
         data["stop_direction"] = stated_close["direction"]
     preview = new_preview_state(raw_text, data, message_id, message_date)
+    if preview.get("entry") in (None, "") and preview.get("entry_terms"):
+        # Scalar projection of a structured plan is its first written leg;
+        # the terms themselves stay authoritative and unflattened.
+        preview["entry"] = preview["entry_terms"][0].get("price")
     preview["order_type"] = stated_order_type
     scalar_entry = _canonical_number(preview.get("entry"))
+    _typed_levels = bool(preview.get('entry_terms') or preview.get('entry_high'))
     if (stated_order_type is None and not draft_order_type_mentioned(raw_text)
             and isinstance(scalar_entry, Decimal) and scalar_entry.is_finite() and scalar_entry > 0
-            and not any(preview.get(k) for k in ('entry_high','entry_terms','entry_unread'))
-            and str(preview.get('entry_kind') or '').upper() not in ('MARKET','ZONE')):
+            and not preview.get('entry_unread')
+            and str(preview.get('entry_kind') or '').upper() != 'MARKET'
+            and (_typed_levels or str(preview.get('entry_kind') or '').upper() != 'ZONE')):
+        # Written numeric levels (single, zone edges, weighted legs) wait
+        # for their price: LIMIT by the same clue as a typed scalar entry.
         preview['order_type'] = 'LIMIT'
         preview['order_type_inferred'] = True
     _apply_clue_inference(preview)
@@ -1391,9 +1413,9 @@ def render_forward_text(preview: Dict[str, Any]) -> str:
     if preview.get("market"):
         lines.append(f"Market: {preview['market']}")
     terms = [t for t in (preview.get("entry_terms") or []) if isinstance(t, dict) and t.get("price") is not None]
-    if len(terms) == 2 and all(t.get("weight") is not None and not t.get("price_to") for t in terms):
-        lines.append(f"Entry: {terms[0]['price']} ({terms[0]['weight']}%)")
-        lines.append(f"Entry 2: {terms[1]['price']} ({terms[1]['weight']}%)")
+    if len(terms) > 1 and all(t.get("weight") is not None and not t.get("price_to") for t in terms):
+        for i, term in enumerate(terms):
+            lines.append(f"Entry{'' if i == 0 else f' {i + 1}'}: {term['price']} ({term['weight']}%)")
     else:
         lines.append(f"Entry: {preview.get('entry')}")
     lines.append(f"SL: {preview.get('stop_loss')}")
@@ -1716,8 +1738,8 @@ def _value_terms(preview):
     targets = preview.get("targets") or []
     terms = preview.get("entry_terms") or []
     entry = preview.get("entry")
-    if len(terms) == 2 and all(t.get("price") and t.get("weight") and not t.get("price_to") for t in terms):
-        entry = " ".join(f"{t['price']}@{t['weight']}" for t in terms)
+    if len(terms) > 1 and all(t.get("price") and not t.get("price_to") for t in terms):
+        entry = " ".join(f"{t['price']}@{t['weight'] if t.get('weight') is not None else '-'}" for t in terms)
     elif len(terms) == 1 and terms[0].get("price") and terms[0].get("price_to"):
         entry = f"{terms[0]['price']}..{terms[0]['price_to']}"
     elif preview.get("entry_high") is not None and entry is not None:
@@ -1746,9 +1768,9 @@ def _template_value(value):
 def _weights(raw, *, max_rows, allow_unstated=False):
     """Read explicit shares using the existing numeric parser, without dropping invalid rows.
 
-    Target rows may carry "@-" for a share the author never stated; it stays
-    None (never a written 0) and only the stated shares must total <= 100.
-    Entry weights keep the exact-100 rule."""
+    Rows may carry "@-" for a share the author never stated; it stays None
+    (never a written 0). Stated shares total at most 100; below 100 the
+    remainder is declared, never normalized."""
     from capitalguard.interfaces.telegram.parsers import parse_number
 
     parts = raw.split()
@@ -1774,26 +1796,16 @@ def _weights(raw, *, max_rows, allow_unstated=False):
             raise ValueError("صيغة المستوى: السعر@النسبة. مثل 100@60 95@40"
                              + ("، أو 95@- لحصة غير مذكورة." if allow_unstated else "."))
         rows.append((price, share))
-    if allow_unstated:
-        # Canonical precision refusal before the total check: a finer
-        # written share is refused for its precision, never masked by
-        # a generic total message.
-        from capitalguard.domain.value_objects import (
-            SHARE_PRECISION_REFUSAL_AR, share_precision_is_storable)
-        if any(share is not None and not share_precision_is_storable(share)
-               for _, share in rows):
-            raise ValueError(SHARE_PRECISION_REFUSAL_AR)
-    if allow_unstated:
-        from capitalguard.domain.value_objects import (
-            SHARE_PRECISION_REFUSAL_AR, share_precision_is_storable)
-        if any(share is not None and not share_precision_is_storable(share)
-               for _, share in rows):
-            raise ValueError(SHARE_PRECISION_REFUSAL_AR)
+    # Canonical precision refusal before the total check: a finer written
+    # share is refused for its precision, never masked by a total message.
+    from capitalguard.domain.value_objects import (
+        SHARE_PRECISION_REFUSAL_AR, share_precision_is_storable)
+    if any(share is not None and not share_precision_is_storable(share)
+           for _, share in rows):
+        raise ValueError(SHARE_PRECISION_REFUSAL_AR)
     stated = [share for _, share in rows if share is not None]
-    total_ok = (sum(stated, Decimal(0)) <= 100 if len(stated) != len(rows)
-                else sum(stated, Decimal(0)) == 100)
-    if not total_ok or len({p for p, _ in rows}) != len(rows):
-        raise ValueError("مجموع النسب المذكورة لا يتجاوز 100% (ويساويها عند ذكرها كلها) والأسعار غير مكررة.")
+    if sum(stated, Decimal(0)) > 100 or len({p for p, _ in rows}) != len(rows):
+        raise ValueError("مجموع النسب المذكورة لا يتجاوز 100% (والباقي معلن) والأسعار غير مكررة.")
     return rows
 
 
@@ -1847,9 +1859,10 @@ def apply_preview_value_fields(preview, parts):
                 result.update(entry=lower, entry_high=upper, entry_kind="ZONE",
                               entry_terms=[{"price": lower, "price_to": upper}])
             else:
-                rows = _weights(val, max_rows=2)
-                if any(not w for _, w in rows):
-                    raise ValueError("وزن كل دخول يجب أن يكون أكبر من صفر.")
+                rows = _weights(val, max_rows=12, allow_unstated=True)
+                if any(w == 0 for _, w in rows if w is not None):
+                    raise ValueError("وزن كل دخول مذكور يجب أن يكون أكبر من صفر؛ "
+                                     "الصفر الصريح لا يموّل مستوى، احذفه أو اذكر حصته.")
                 result["entry"] = rows[0][0]
                 result["entry_kind"] = "LADDER" if len(rows) > 1 else "LIMIT"
                 result.pop("entry_high", None)
@@ -1939,7 +1952,7 @@ async def _open_values_prompt(update, context, db_user, preview):
     prompt = await query.message.reply_html(
         "✏️ <b>تعديل القيم في رسالة واحدة</b>\n"
         "ردّ على هذه الرسالة بالأسطر التي تريد تغييرها فقط. احتفظ بأسماء الحقول كما هي.\n"
-        "الدخول والأهداف: <code>100</code> لسعر واحد، أو مثل <code>\u2066100@60 95@40\u2069</code>. مجموع الأوزان أو الحصص 100 لكل مجموعة. وللدخول بنطاق: <code>\u206695..100\u2069</code>.\n"
+        "الدخول والأهداف: <code>100</code> لسعر واحد، أو مثل <code>\u2066100@40 95@35 90@25\u2069</code>. مجموع الأوزان أو الحصص لا يتجاوز 100 والباقي معلن. وللدخول بنطاق (أمر واحد 100% عند أول حافة): <code>\u206695..100\u2069</code>.\n"
         "الوقف: touch للمس السعر، أو مثل 1h لإغلاق الشمعة. اكتب - لمسح الملاحظات أو الرافعة.\n"
         "الردّ يحفظ المعاينة فقط. لا ينشر توصية.\n"
         + ("لاستبدال النطاق أو الدخول المتعدد بدخول مفرد من اختيارك، اكتب entry=السعر@100.\n"

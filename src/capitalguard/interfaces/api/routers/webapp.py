@@ -102,6 +102,20 @@ class MarketEntryBand(BaseModel):
     max: str = Field(pattern=r"^[0-9]{1,24}(?:\.[0-9]{1,24})?$")
 
 
+class WebEntryPlanLeg(BaseModel):
+    price: str = Field(pattern=r"^[0-9]{1,24}(?:\.[0-9]{1,24})?$")
+    # Stated share literal at 0.01% precision; null = never stated, kept
+    # distinct from an explicit written 0 all the way to Core refusal.
+    share: str | None = Field(default=None, pattern=r"^[0-9]{1,3}(?:\.[0-9]{1,2})?$")
+
+
+class WebEntryPlan(BaseModel):
+    mode: str = Field(pattern=r"^(zone|weighted)$")
+    price: str | None = Field(default=None, pattern=r"^[0-9]{1,24}(?:\.[0-9]{1,24})?$")
+    price_to: str | None = Field(default=None, pattern=r"^[0-9]{1,24}(?:\.[0-9]{1,24})?$")
+    rows: List[WebEntryPlanLeg] | None = None
+
+
 class WebAppSignal(BaseModel):
     initData: Optional[str] = None
     actor_telegram_id: Optional[int] = None
@@ -119,6 +133,7 @@ class WebAppSignal(BaseModel):
     valid_until: Optional[str] = None  # analyst pending validity, ISO with timezone
     leverage: Optional[str] = None  # no silent default: Futures only, explicit integer 1..125, else none
     channel_ids: List[int] = []
+    entry_plan: WebEntryPlan | None = None
     paper_only: bool | None = None  # Input claim is explicitly refused; Core decides the mode.
 
 
@@ -993,12 +1008,36 @@ def _web_recommendation_from_payload(payload: WebAppSignal) -> dict:
         raise RecommendationValidationError('لا يمكن تحديد الوضع الورقي من الطلب؛ يحدده النظام من نوع المسار.')
     targets = _submitted_web_targets(payload.targets_raw)
     band = getattr(payload, "market_entry_band", None)
+    plan_terms = None
+    raw_plan = getattr(payload, "entry_plan", None)
+    if raw_plan is not None:
+        if str(payload.order_type).upper() != "LIMIT":
+            raise RecommendationValidationError('منطقة الدخول والدخول الموزون لأوامر LIMIT فقط.')
+        from capitalguard.domain.entry_plan import EntryPlan
+        try:
+            if raw_plan.mode == "zone":
+                if not raw_plan.price or not raw_plan.price_to or raw_plan.rows:
+                    raise ValueError('zone edges')
+                legs = [{"kind": "LIMIT", "price": raw_plan.price, "weight": "100",
+                         "price_to": raw_plan.price_to}]
+            else:
+                rows = raw_plan.rows or []
+                if not 2 <= len(rows) <= 12 or raw_plan.price or raw_plan.price_to:
+                    raise ValueError('weighted rows')
+                legs = [{"kind": "LIMIT", "price": row.price, "weight": row.share,
+                         "price_to": None} for row in rows]
+            plan_terms = EntryPlan.from_terms(legs, None, True).as_terms()
+        except (ArithmeticError, TypeError, ValueError) as exc:
+            raise RecommendationValidationError(
+                'خطة الدخول غير صالحة: منطقة واحدة 100% عند أول حافة، أو مستويات موزونة '
+                'بحصص مذكورة بدقة 0.01% ومجموعها لا يتجاوز 100% والباقي معلن غير ممول.') from exc
     return {
         "asset": payload.asset,
         "side": payload.side,
         "market": payload.market,
         "order_type": payload.order_type,
-        "entry": Decimal(str(payload.entry)),
+        "entry": Decimal(plan_terms["legs"][0]["price"]) if plan_terms else Decimal(str(payload.entry)),
+        **({"entry_plan_terms": plan_terms} if plan_terms else {}),
         "stop_loss": Decimal(str(payload.stop_loss)),
         "targets": targets,
         "notes": payload.notes or '',

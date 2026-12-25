@@ -283,6 +283,20 @@ describe("CapitalGuard Core adapter", () => {
     expect(calls.every(call => call.authorization === "Bearer private-service-key")).toBe(true);
   });
 
+  it("carries zone and weighted entry plans to Core unchanged", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const fakeFetch = async (_input: string | URL | Request, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body)));
+      return new Response(JSON.stringify({ ok: true, preview_token: "issued-preview", attempt_ref: `preview-v1-${"a".repeat(64)}`, preview: { schema_version: 1, mode: "PREVIEW" } }), { status: 200 });
+    };
+    const env = { CAPITALGUARD_CORE_BASE_URL: "https://core.example", CAPITALGUARD_CORE_API_KEY: "private-service-key" };
+    const base = { actorTelegramId: 123456, asset: "ETHUSDT", side: "LONG" as const, market: "Futures", orderType: "LIMIT" as const, entry: 1495, stopLoss: 1400, targetsRaw: "1600@50 1700@50", channelIds: [-10001] };
+    await corePreviewAnalystRecommendation({ ...base, entryPlan: { mode: "zone", price: "1495", priceTo: "1480" } }, fakeFetch as typeof fetch, env);
+    await corePreviewAnalystRecommendation({ ...base, entryPlan: { mode: "weighted", rows: [{ price: "1495", share: "40" }, { price: "1480", share: "35" }, { price: "1460", share: "10" }] } }, fakeFetch as typeof fetch, env);
+    expect(bodies[0].entry_plan).toEqual({ mode: "zone", price: "1495", price_to: "1480" });
+    expect(bodies[1].entry_plan).toEqual({ mode: "weighted", rows: [{ price: "1495", share: "40" }, { price: "1480", share: "35" }, { price: "1460", share: "10" }] });
+  });
+
   it("retrieves analyst asset suggestions from the Core catalog for the selected market", async () => {
     let requestUrl = "";
     const fakeFetch = async (input: string | URL | Request) => {

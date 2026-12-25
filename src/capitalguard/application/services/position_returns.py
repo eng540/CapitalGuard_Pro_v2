@@ -189,6 +189,7 @@ def active_partial_realized(rec: Any) -> Optional[dict]:
     entry = effective_entry(rec)
     closed = Decimal(0)
     realized = Decimal(0)
+    funded_share = None
     for event in partials:
         data = getattr(event, "event_data", None)
         if not isinstance(data, dict):
@@ -205,6 +206,9 @@ def active_partial_realized(rec: Any) -> Optional[dict]:
             # only when that recorded evidence itself is missing/invalid.
             if funded is None or not (Decimal(0) < funded <= Decimal(100)) or basis_entry is None:
                 return None
+            if funded_share is not None and funded_share != funded:
+                return None
+            funded_share = funded
         else:
             share = _d(data.get("lifecycle_close_percent"))
             basis_entry = entry
@@ -214,10 +218,20 @@ def active_partial_realized(rec: Any) -> Optional[dict]:
         if leg_return is None:
             return None
         closed += share
-        realized += leg_return * share / Decimal(100)
+        # Owner decision 2026-12-23: one result basis on planned capital,
+        # present and historical. A plan exit share is of the funded
+        # quantity, so it is scaled by the funded share of planned capital;
+        # the unfunded remainder dilutes, exactly as in the historical path.
+        scale = (funded_share / Decimal(100)) if data.get("mode") == "NATIVE_PLAN" else Decimal(1)
+        realized += leg_return * share / Decimal(100) * scale
     if closed <= 0 or closed > Decimal(100):
         return None
     remaining = _d(getattr(rec, "open_size_percent", None))
     if remaining is not None and abs((Decimal(100) - closed) - remaining) > Decimal("0.05"):
         return None
-    return {"closed_share": closed, "realized_on_total_pct": realized}
+    out = {"closed_share": closed, "realized_on_total_pct": realized,
+           "result_capital_basis": "PLANNED"}
+    if funded_share is not None:
+        out["funded_share"] = funded_share
+        out["unfunded_share"] = Decimal(100) - funded_share
+    return out

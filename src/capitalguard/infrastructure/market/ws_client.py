@@ -897,8 +897,8 @@ class BinanceWSClient:
         task.add_done_callback(self._backfill_tasks.discard)
 
     def _plan_replay_payload(self, symbol, row, *, from_wire=False):
-        """Preserve exact IDs and Decimal text only on the existing non-collapsed Spot recovery path."""
-        if self.MARKET != 'Spot' or symbol.lower() not in self._plan_watch_symbols:
+        """Preserve exact IDs and Decimal text only on the non-collapsed plan recovery path (both venues)."""
+        if symbol.lower() not in self._plan_watch_symbols:
             return {}
         if from_wire:
             price, first, last = row.get('plan_price'), row.get('plan_first_trade_id'), row.get('plan_last_trade_id')
@@ -1104,7 +1104,7 @@ class BinanceWSClient:
                 handle.cancel()
             self._degraded.discard(symbol)
             complete = {"control": "resync_done", "symbol": symbol}
-            if self.MARKET == 'Spot' and symbol.lower() in self._plan_watch_symbols:
+            if symbol.lower() in self._plan_watch_symbols:
                 complete['plan_resync_through'] = self._last_agg_id.get(symbol)
             await self._emit(complete)
 

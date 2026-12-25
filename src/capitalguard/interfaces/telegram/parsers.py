@@ -270,6 +270,46 @@ def _pop_leverage_tokens(tokens: List[str]) -> tuple:
     # truncated; the caller then rejects the whole command instead of dropping the marker.
     return tokens, strict_leverage(raw_value), True
 
+def parse_entry_plan_token(value: str) -> Optional[Dict[str, Any]]:
+    """One written entry: scalar, zone ``1495..1480`` (one 100% order at the
+    first touched edge), or weighted legs ``1495@40+1480@35+1460@10`` (spaces
+    also separate legs in the editor form). Shares keep 0.01% precision;
+    ``@-`` stays unstated, distinct from a written ``@0``; a total under
+    100% leaves a declared unfunded remainder, never normalized."""
+    text = _normalize_text(value or "")
+    if not text:
+        return None
+    zone = re.fullmatch(r"([0-9][0-9.]*)\s*(?:\.\.|-)\s*([0-9][0-9.]*)", text)
+    if zone:
+        first, second = parse_number(zone.group(1)), parse_number(zone.group(2))
+        if not first or not second or first == second:
+            return None
+        return {"entry": first, "entry_kind": "ZONE", "entry_high": str(second),
+                "entry_terms": [{"price": first, "price_to": second, "weight": Decimal("100")}]}
+    legs = [leg for leg in re.split(r"[+\s]+", text) if leg]
+    if len(legs) > 1 or (legs and "@" in legs[0]):
+        if not 2 <= len(legs) <= 12:
+            return None
+        terms = []
+        for leg in legs:
+            if "@" not in leg:
+                return None
+            price_str, share_str = leg.split("@", 1)
+            price = parse_number(price_str)
+            if share_str in ("-", "—"):
+                weight = None
+            else:
+                weight = parse_number(share_str.replace("%", ""))
+                if weight is None or not share_precision_is_storable(weight):
+                    return None
+            if not price:
+                return None
+            terms.append({"price": price, "weight": weight})
+        return {"entry": terms[0]["price"], "entry_kind": "LADDER", "entry_terms": terms}
+    entry = parse_number(text)
+    return {"entry": entry} if entry else None
+
+
 def parse_rec_command(text: str) -> Optional[Dict[str, Any]]:
     """Parses a quick recommendation command string. An optional trailing leverage marker
     (`20x`, `lev:20`, `رافعة 20`) is accepted after the targets; a marker with an out-of-range
@@ -291,7 +331,8 @@ def parse_rec_command(text: str) -> Optional[Dict[str, Any]]:
         if side not in ["LONG", "SHORT"]:
             return None
             
-        entry = parse_number(parts[2])
+        plan = parse_entry_plan_token(parts[2])
+        entry = plan["entry"] if plan else None
         stop_loss = parse_number(parts[3])
         target_tokens = parts[4:]
 
@@ -308,6 +349,10 @@ def parse_rec_command(text: str) -> Optional[Dict[str, Any]]:
         }
         if leverage_x is not None:
             result["leverage_x"] = leverage_x
+        if plan and "entry_terms" in plan:
+            result.update({k: plan[k] for k in ("entry_terms", "entry_kind") if k in plan})
+            if "entry_high" in plan:
+                result["entry_high"] = plan["entry_high"]
         return result
     except (ValueError, IndexError, TypeError) as e:
         log.error("Error parsing rec command (%s)", type(e).__name__)
@@ -349,7 +394,11 @@ def parse_editor_command(text: str) -> Optional[Dict[str, Any]]:
                     # An unclear value is left empty (falsy) here and stays editable in the review card.
                     from capitalguard.interfaces.telegram.leverage_text import strict_leverage
                     data[main_key] = strict_leverage(value_str)
-                elif main_key in ["entry", "stop_loss"]:
+                elif main_key == "entry":
+                    plan = parse_entry_plan_token(value_str)
+                    if plan:
+                        data.update(plan)
+                elif main_key == "stop_loss":
                     data[main_key] = parse_number(value_str)
                 elif main_key in ["asset", "side", "market"]:
                     data[main_key] = value_str.upper()
