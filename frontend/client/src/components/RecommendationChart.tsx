@@ -7,7 +7,10 @@ import type { CoreRecordedTradeResult } from "../../../server/core-adapter";
 
 const CandlePlot = lazy(() => import("./RecommendationCandles"));
 const levelClass = { entry: "text-cyan-200", stop: "text-rose-200", target: "text-emerald-200" };
-const levelName = (level: RecommendationChartLevel, isTrade: boolean) => level.kind === "entry" ? "سعر الدخول" : level.kind === "stop" ? (isTrade ? "وقف الخسارة الحالي" : "الوقف") : `الهدف ${level.number}`;
+const levelName = (level: RecommendationChartLevel, isTrade: boolean) => level.kind === "entry"
+  ? level.label === "zone_edge_1" ? "حافة المنطقة الأولى" : level.label === "zone_edge_2" ? "حافة المنطقة الثانية"
+    : level.label?.startsWith("entry_leg_") ? `مستوى الدخول ${level.number}` : "سعر الدخول"
+  : level.kind === "stop" ? (isTrade ? "وقف الخسارة الحالي" : "الوقف") : `الهدف ${level.number}`;
 const plotFallback = <p className="p-3 text-xs text-amber-200">تعذّر عرض الرسم. راجع قائمة المستويات المسجلة.</p>;
 
 class PlotBoundary extends Component<{children: ReactNode}, {failed: boolean}> {
@@ -162,7 +165,7 @@ export function RecommendationChart({ asset, market, plan, allowMarket = true, t
         <div className="flex flex-wrap justify-between gap-1"><span className={`font-semibold ${levelClass[level.kind]}`}>{levelName(level, Boolean(trade))}</span><Metric value={recordedPrice(level.price)}/></div>
         <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-slate-300">
           {level.kind !== "entry" && showPlannedMetrics ? <span>المسافة: <Metric value={recordedDecimal(level.distance_pct)} suffix="%"/></span> : null}
-          {level.kind === "target" ? <><span>{trade ? "الحصة المخططة" : "الحصة"}: <Metric value={recordedShare(level.share_pct)} suffix="%"/></span>{showPlannedMetrics ? <span>العائد/المخاطرة: <Metric value={recordedDecimal(level.reward_risk)} suffix="×"/></span> : null}</> : null}
+          {(level.kind === "target" || level.label) ? <><span>{trade ? "الحصة المخططة" : "الحصة"}: <Metric value={recordedShare(level.share_pct)} suffix="%"/></span>{showPlannedMetrics ? <span>العائد/المخاطرة: <Metric value={recordedDecimal(level.reward_risk)} suffix="×"/></span> : null}</> : null}
           {level.kind === "target" && levelEvidence ? <LevelEvidence label="حالة الهدف" recorded={levelEvidence.targets.has(`TP${level.number}_HIT`)}/> : null}
           {level.kind === "stop" && levelEvidence && trade ? <>
             <LevelEvidence label="حالة الوقف" recorded={levelEvidence.stopHit}/>

@@ -305,11 +305,16 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
             funded = [(entry_fills[i + 1][1], w) for i, (_pr, w) in enumerate(_entry_levels)
                       if i + 1 in entry_fills and entry_fills[i + 1][1] is not None]
             funded_share = sum(w for _fp, w in funded)
-            pnl = sum(leg_w * w * sign * (p - leg_price) / leg_price * 100
-                      for leg_price, leg_w in funded for w, p in legs)
+            # One governing per-leg planned-capital calculator, shared with
+            # the live plan writer (weights here are fractions).
+            from capitalguard.domain.entry_plan import plan_planned_return_pct
+            pnl = plan_planned_return_pct(
+                [(leg_price, leg_w * 100) for leg_price, leg_w in funded],
+                [(p, w * 100) for w, p in legs],
+                'LONG' if sign > 0 else 'SHORT')
             planned_risk_pct = sum(w * abs(price - levels.stop) / price * 100
                                    for price, w in _entry_levels if w is not None)
-            r = pnl / planned_risk_pct if planned_risk_pct and not stop_wrong_side else None
+            r = pnl / planned_risk_pct if pnl is not None and planned_risk_pct and not stop_wrong_side else None
             return pnl, r, funded_share * weights, funded_share
         if _entry_levels and not entry_money_ok:
             return None, None, None, None

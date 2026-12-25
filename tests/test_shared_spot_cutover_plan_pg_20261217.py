@@ -79,7 +79,7 @@ async def test_shared_spot_plan_ingress_commits_only_post_cutover_in_real_postgr
     alert.streamer = alert._build_price_streamer()  # Neither socket is connected; only the fixture tape is observed.
     assert await alert.build_triggers_index()
     triggers = alert.active_triggers[KEY]
-    assert alert.plan_evidence_owner.reconcile(triggers, spot_feed_available=True) == {('BNBUSDT', '1h')}
+    assert alert.plan_evidence_owner.reconcile(triggers, spot_feed_available=True) == {('Spot', 'BNBUSDT', '1h')}
     owner = alert.plan_evidence_owner.for_item(rec_id)
     assert owner is not None
 
@@ -167,7 +167,7 @@ async def test_shared_spot_plan_ingress_commits_only_post_cutover_in_real_postgr
                 assert writes and saved.status.value == 'CLOSED' and saved.open_size_percent == 0
                 assert saved.exit_price == Decimal(79)
                 assert types == ['CREATED_PENDING', 'ACTIVATED', 'ENTRY_LEG_FILLED', 'FINAL_CLOSE']
-                assert recorded_recommendation_result(saved) == (True, Decimal('-18.9744'))
+                assert recorded_recommendation_result(saved) == (True, Decimal('-18.9211'))
     finally:
         event.remove(engine, 'before_cursor_execute', record_writes)
         tasks = [router, *alert._symbol_workers.values()]

@@ -294,6 +294,33 @@ def trailing_notice_decision(side, entry, last_notified_stop, new_stop,
     return 'progress' if advance >= distance else None
 
 
+def _expected_plan_weighted(data, entry_basis, side, exits, funded_share):
+    """Recompute a recorded plan result on its recorded accounting basis.
+    PLANNED_PER_LEG_V1 rows recompute per filled leg (the governing
+    calculator, identical to historical replay); older rows keep their
+    recorded average-entry semantics, scaled only when they declare the
+    planned basis. Returns None when unprovable."""
+    from capitalguard.application.services.position_returns import position_result
+    if isinstance(data, dict) and data.get('result_accounting') == 'PLANNED_PER_LEG_V1':
+        from capitalguard.domain.entry_plan import plan_planned_return_pct
+        fills = data.get('entry_fills')
+        if not isinstance(fills, list) or not fills:
+            return None
+        try:
+            parsed_fills = [(row[0], row[1]) for row in fills]
+        except (IndexError, TypeError):
+            return None
+        return plan_planned_return_pct(
+            parsed_fills, [(row['price'], row['pct']) for row in exits], str(side))
+    result = position_result(entry_basis, side, exits)
+    expected = result.get('weighted_price_return_pct')
+    if expected is not None and isinstance(data, dict) and data.get('result_capital_basis') == 'PLANNED':
+        if funded_share is None:
+            return None
+        expected = expected * funded_share / Decimal(100)
+    return expected
+
+
 class LifecycleService:
     def __init__(
         self,
@@ -3623,12 +3650,13 @@ class LifecycleService:
                                                    else None)
                                     except InvalidOperation:
                                         return None
+                                    _expected = _expected_plan_weighted(
+                                        _data, entry_basis, rec_orm.side, _prefix, funded_share)
+                                    if _expected is None:
+                                        return None
                                     if (_stated is None
                                             or not _stated.is_finite()
-                                            or quantize_native_return(
-                                                _prefix_result[
-                                                    'weighted_price_return_pct'])
-                                            != _stated):
+                                            or quantize_native_return(_expected) != _stated):
                                         return None
                                 if (_data.get('last_exit_basis') is not None
                                         and _data.get(
@@ -3677,10 +3705,11 @@ class LifecycleService:
                                     return None
                             result = position_result(
                                 entry_basis, rec_orm.side, exits)
+                            _expected = _expected_plan_weighted(
+                                data, entry_basis, rec_orm.side, exits, funded_share)
                             if (result['basis'] != 'WEIGHTED_EXITS'
-                                    or result.get('weighted_price_return_pct') is None
-                                    or quantize_native_return(
-                                        result['weighted_price_return_pct']) != weighted):
+                                    or _expected is None
+                                    or quantize_native_return(_expected) != weighted):
                                 return None
                             if data.get('last_exit_basis') is not None:
                                 if data.get('last_exit_basis') != 'LAST_EXIT_ONLY':
@@ -4004,6 +4033,58 @@ class LifecycleService:
                 **({'venue_ts_us': point.venue_ts_us} if point.venue_ts_us is not None else {}),
                 **({'first_trade_id': point.first_trade_id, 'last_trade_id': point.last_trade_id}
                    if point.first_trade_id is not None else {})}
+
+    def record_plan_evidence_hold(self, session, item_id, revision, reason):
+        """Surface a held ordered-evidence stream on the record itself,
+        deduplicated per revision+reason: tracking pauses unproved and the
+        analyst sees it on the card/record instead of a silent stall."""
+        if not isinstance(reason, str) or not reason:
+            return False
+        rec = self.repo.get_for_update(session, item_id)
+        if (rec is None or rec.native_order_kind != 'PLAN'
+                or rec.native_acceptance_revision != revision
+                or rec.status not in (RecommendationStatusEnum.PENDING,
+                                      RecommendationStatusEnum.ACTIVE)):
+            return False
+        last_held_id = None
+        recovered = False
+        for ev in sorted(rec.events or [], key=lambda row: row.id or 0):
+            data = ev.event_data or {}
+            if (ev.event_type == 'PLAN_EVIDENCE_HELD' and data.get('revision') == revision
+                    and data.get('reason') == reason):
+                last_held_id, recovered = ev.id, False
+            elif last_held_id is not None and isinstance(data.get('plan_effect'), dict):
+                recovered = True  # ordered writing resumed; a fresh hold re-arms
+        if last_held_id is not None and not recovered:
+            return False
+        from capitalguard.infrastructure.db.models import RecommendationEvent
+        row = RecommendationEvent(
+            recommendation_id=rec.id, event_type='PLAN_EVIDENCE_HELD',
+            event_data={'mode': 'NATIVE_PLAN', 'revision': revision, 'reason': reason,
+                        'action_ar': 'تتبع مرتب موقوف بلا تخمين؛ يلزم تدخل المحلل أو عودة دليل متصل'})
+        session.add(row)
+        session.flush()
+        # Visible where the recommendation already lives: reply + card
+        # update on published channels, and a direct analyst notice.
+        if self.outbox_service is not None:
+            channels = [msg.telegram_channel_id
+                        for msg in self.repo.get_published_messages(session, rec.id)]
+            if channels:
+                self.outbox_service.enqueue_operation(
+                    session, rec.id, channels, 'REPLY', f'plan-event:{row.id}',
+                    payload={'plan_event_id': row.id})
+                self.outbox_service.enqueue_operation(
+                    session, rec.id, channels, 'UPDATE', f'plan-held:{row.id}')
+            analyst_chat = (session.query(User.telegram_user_id)
+                            .join(Recommendation, Recommendation.analyst_id == User.id)
+                            .filter(Recommendation.id == rec.id).scalar())
+            if type(analyst_chat) is int and analyst_chat > 0:
+                self.outbox_service.enqueue_operation(
+                    session, rec.id, [analyst_chat], 'FOLLOWER_NOTICE',
+                    f'analyst:plan-event:{row.id}',
+                    payload={'plan_event_id': row.id, 'notice_event_seq': row.id,
+                             'supersede_scope': f'analyst:{rec.id}'})
+        return True
 
     def bind_live_plan_fence(self, session, item_id, revision, owner):
         """Cut on the authenticated venue sequence after the source observed a committed approval."""
@@ -4777,6 +4858,9 @@ class LifecycleService:
         for event in sorted(rec.events or [], key=lambda row: row.id):
             data = event.event_data or {}
             if 'plan_effect' not in data:
+                if event.event_type == 'PLAN_EVIDENCE_HELD' and data.get('mode') == 'NATIVE_PLAN' \
+                        and data.get('revision') == revision:
+                    continue  # tracking metadata, never an ordered effect
                 if event.event_type != 'CREATED_PENDING' and not (
                         event.event_type.startswith('TP') and event.event_type.endswith('_HIT') and data.get('mode') == 'NATIVE_PLAN'):
                     return None
@@ -4827,7 +4911,7 @@ class LifecycleService:
             # stored open result decides terminal state.
             if (not levels or any(not p.is_finite() or not w.is_finite() or p <= 0 or not 0 < w <= 100
                                   for p, w in levels.values())
-                    or sum(w for _, w in levels.values()) != Decimal(100)):
+                    or not 0 < sum(w for _, w in levels.values()) <= Decimal(100)):
                 return False
             prior = self._read_ordered_plan_events(rec, revision)
             if prior is None:
@@ -4873,9 +4957,22 @@ class LifecycleService:
                         return False
                     accounting.update(result_basis=result['basis'],
                                       last_exit_basis='LAST_EXIT_ONLY',
-                                      last_exit_price_return_pct=str(quantize_native_return(result['last_exit_price_return_pct'])))
+                                      last_exit_price_return_pct=str(quantize_native_return(result['last_exit_price_return_pct'])),
+                                      # One governing basis on planned capital
+                                      # (owner 2026-12-23), present and
+                                      # historical: per-leg capital-weighted,
+                                      # identical to replay measurement;
+                                      # unfunded declared, never normalized.
+                                      result_capital_basis='PLANNED',
+                                      result_accounting='PLANNED_PER_LEG_V1',
+                                      entry_fills=[[str(price), str(plan.legs[index].share)]
+                                                   for index, price in state.fills],
+                                      unfunded_share=str(Decimal(100) - state.funded_share))
                     if result['weighted_price_return_pct'] is not None:
-                        accounting['weighted_price_return_pct'] = str(quantize_native_return(result['weighted_price_return_pct']))
+                        planned = state.planned_return_pct(plan, rec.side)
+                        if planned is None:
+                            return False
+                        accounting['weighted_price_return_pct'] = str(quantize_native_return(planned))
                 detail = {'revision': revision, 'plan_effect': event.as_record(), 'price': str(event.price),
                           'entry_basis': str(state.entry_basis), 'funded_share': str(state.funded_share),
                           'notice_remaining_pct': str(stored_remaining),

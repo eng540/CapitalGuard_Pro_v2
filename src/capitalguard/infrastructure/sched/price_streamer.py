@@ -217,21 +217,40 @@ class PriceStreamer:
     # ─────────────────────────────────────────────────────────────
 
     async def _sync_plan_streams(self, triggers=None) -> None:
-        owner = self.plan_evidence
+        owner = getattr(self, 'plan_evidence', None)
         reconcile = getattr(owner, 'reconcile', None)
         if reconcile is None:
             return frozenset()
         if triggers is None:
             index = self.active_triggers_ref or {}
             triggers = [trigger for rows in list(index.values()) for trigger in rows]
-        desired = reconcile(triggers, spot_feed_available=self.spot_client is not None)
+        desired = reconcile(triggers, spot_feed_available=self.spot_client is not None,
+                            futures_feed_available=self.client is not None)
+        # desired entries are (market, symbol, interval); older owners in
+        # tests may still return (symbol, interval) meaning Spot.
+        by_market = {'Spot': set(), 'Futures': set()}
+        for item in desired:
+            if len(item) == 3:
+                by_market.setdefault(item[0], set()).add((item[1], item[2]))
+            else:
+                by_market['Spot'].add(tuple(item))
         pressure = len(desired), len(owner.watched_symbols), owner.capped_count
         if pressure != getattr(self, '_plan_pressure', None):
             self._plan_pressure = pressure
             log.info("PLAN stream pressure: klines=%d symbols=%d deferred=%d", *pressure)
+        watched_for = getattr(owner, 'watched_symbols_for', None)
         if self.spot_client is not None:
-            await self.spot_client.update_plan_kline_scopes(desired, watched_symbols=owner.watched_symbols)
-        return owner.watched_symbols
+            await self.spot_client.update_plan_kline_scopes(
+                by_market['Spot'], watched_symbols=watched_for('Spot') if watched_for else owner.watched_symbols)
+        if getattr(self, 'client', None) is not None:
+            await self.client.update_plan_kline_scopes(
+                by_market['Futures'], watched_symbols=watched_for('Futures') if watched_for else frozenset())
+        for market, symbol, tail in getattr(owner, 'held_recovery_requests', lambda: [])():
+            client = self.spot_client if market == 'Spot' else getattr(self, 'client', None)
+            force = getattr(client, 'force_resync_from', None)
+            if force is not None:
+                force(symbol, tail)
+        return owner.watched_symbols_for('Spot') if watched_for else owner.watched_symbols
 
     def _existing_spot_watch(self, symbol):
         rows = (self.active_triggers_ref or {}).get(f"{symbol}:{SPOT}", ())
@@ -268,6 +287,9 @@ class PriceStreamer:
 
             # Determine capacity before issuing a new trade subscription solely for a PLAN.
             spot_symbols = set(await self._sync_plan_streams(initial_plans))
+            _owner = self.plan_evidence
+            if _owner is not None and hasattr(_owner, 'watched_symbols_for'):
+                symbols.update(_owner.watched_symbols_for('Futures'))
             for asset, market in ordinary_recs:
                 if asset:
                     if self.spot_enabled:
@@ -394,6 +416,7 @@ class PriceStreamer:
             await self._sync_plan_streams()
             return await self._spot_event(action, symbol)
         if action == "ADD":
+            await self._sync_plan_streams()
             # Always ask the client, even for a symbol already in the
             # desired set: only its result proves the current socket
             # actually carries the subscription.
@@ -426,7 +449,7 @@ class PriceStreamer:
         subscription, and never while the socket is disconnected
         (a disconnected PLAN handoff fails and stays shadow for the
         existing retry, exactly like any other symbol)."""
-        owner = self.plan_evidence
+        owner = getattr(self, 'plan_evidence', None)
         watched = getattr(owner, 'watched_symbols', frozenset())
         rows = (self.active_triggers_ref or {}).get(f"{symbol}:{SPOT}", ())
         plan_only = bool(rows) and all(row.get('native_order_kind') == 'PLAN' for row in rows)
@@ -517,6 +540,9 @@ class PriceStreamer:
                 # الرموز النشطة حالياً في الذاكرة
                 needed: Set[str] = set()
                 needed_spot = set(await self._sync_plan_streams())
+                _owner = self.plan_evidence
+                if _owner is not None and hasattr(_owner, 'watched_symbols_for'):
+                    needed.update(_owner.watched_symbols_for('Futures'))
                 for key in list(self.active_triggers_ref.keys()):
                     symbol = key.split(":")[0]
                     if symbol:

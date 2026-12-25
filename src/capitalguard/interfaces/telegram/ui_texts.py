@@ -370,7 +370,11 @@ def _build_plan_strategy_block(rec: Recommendation, plan: EntryPlan | None, *, i
         if leg.price_to is not None:
             price += f' إلى <code>{_plan_decimal_text(leg.price_to)}</code>'
         kind = 'مرجع سوقي' if leg.kind == 'CMP' else 'حدّي'
-        lines.append(f'{i}. {kind}: {price} · <code>{_plan_decimal_text(leg.share)}%</code>')
+        share_text = 'حصة غير مذكورة' if leg.share is None else f'<code>{_plan_decimal_text(leg.share)}%</code>'
+        lines.append(f'{i}. {kind}: {price} · {share_text}')
+    planned = plan.planned_share
+    if planned is not None and planned < 100:
+        lines.append(f'الباقي غير الممول المعلن: <code>{_plan_decimal_text(Decimal(100) - planned)}%</code> من رأس المال المخطط')
     stop = _to_decimal(_get_attr(rec, 'stop_loss', None))
     side = _get_attr(rec, 'side', None)
     side = getattr(side, 'value', side)
@@ -945,13 +949,21 @@ def _face_close_reason(rec) -> str | None:
 
 
 def _face_plan_state(rec, plan):
-    """(filled leg indexes, recorded avg basis or None, funded share or None)."""
+    """(filled, recorded avg basis, funded share, cancelled legs, held reason,
+    recorded planned-basis flag) from the newest recorded plan events."""
     filled: set[int] = set()
+    cancelled: set[int] = set()
+    held = None
+    planned_basis = False
     basis = funded = None
     newest_position = -1
     revision = getattr(rec, 'native_acceptance_revision', None)
     for event in _face_events(rec):
         data = _get_attr(event, 'event_data')
+        if str(_get_attr(event, 'event_type') or '') == 'PLAN_EVIDENCE_HELD' and isinstance(data, dict):
+            if revision is None or data.get('revision') == revision:
+                held = data.get('reason') or held
+            continue
         if not isinstance(data, dict) or data.get('mode') != 'NATIVE_PLAN':
             continue
         if revision is not None and data.get('revision') != revision:
@@ -959,8 +971,15 @@ def _face_plan_state(rec, plan):
         effect = data.get('plan_effect')
         if not isinstance(effect, dict):
             continue
+        held = None  # any later ordered effect proves recovery
         if effect.get('kind') == 'FILL' and type(effect.get('leg')) is int:
             filled.add(effect['leg'])
+        for key in ('cancelled_entry_legs', 'canceled_entry_legs'):
+            legs = data.get(key)
+            if isinstance(legs, (list, tuple)):
+                cancelled.update(i for i in legs if type(i) is int)
+        if data.get('result_capital_basis') == 'PLANNED':
+            planned_basis = True
         position = effect.get('position')
         if type(position) is int and position > newest_position:
             cand_basis = _face_decimal(data.get('entry_basis'))
@@ -968,7 +987,7 @@ def _face_plan_state(rec, plan):
             if cand_basis is not None and cand_basis > 0:
                 newest_position = position
                 basis, funded = cand_basis, cand_funded
-    return filled, basis, funded
+    return filled, basis, funded, cancelled, held, planned_basis
 
 
 def _face_stop_line(rec, plan) -> str | None:
@@ -1059,7 +1078,7 @@ def build_channel_face_text(rec, *, display_number: int | None = None,
     market = canonical_market(_get_attr(rec, 'market'))
     is_spot = market == SPOT
     plan = _read_card_entry_plan(rec)
-    weighted = plan is not None and len(plan.legs) == 2
+    weighted = plan is not None and len(plan.legs) > 1
     zone = plan is not None and len(plan.legs) == 1 and plan.legs[0].price_to is not None
 
     header = '🛡️ #توصية'
@@ -1170,10 +1189,10 @@ def build_channel_face_text(rec, *, display_number: int | None = None,
         return '\n'.join(lines)
 
     # --- entry block ---
-    filled, recorded_basis, _funded = _face_plan_state(rec, plan) if plan else (set(), None, None)
+    filled, recorded_basis, _funded, _cancelled, _held, _planned_basis = _face_plan_state(rec, plan) if plan else (set(), None, None, set(), None, False)
     completion_avg = None
-    if weighted:
-        completion_avg = sum(leg.price * leg.share for leg in plan.legs) / Decimal(100)
+    if weighted and plan.weights_stated and plan.planned_share:
+        completion_avg = sum(leg.price * leg.share for leg in plan.legs) / plan.planned_share
     if weighted and closed:
         avg = recorded_basis or completion_avg
         if avg is not None:
@@ -1190,12 +1209,17 @@ def build_channel_face_text(rec, *, display_number: int | None = None,
             if avg is not None:
                 lines.append(f'│ ⚖️ Avg Entry: {_face_price_text(avg)}')
         else:
-            circled = ('①', '②')
+            circled = ('①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨', '⑩', '⑪', '⑫')
             for index, leg in enumerate(plan.legs):
-                state = 'Activated' if index in filled else 'Pending'
+                state = ('Activated' if index in filled
+                         else 'Cancelled' if index in _cancelled else 'Pending')
                 lines.append(f'│ {circled[index]} 🎯 Entry {index + 1}: '
                              f'{_face_price_text(leg.price)} · {_face_share_text(leg.share)} · {state}')
-            lines.append(f'│ 🔭 Avg Entry on completion: {_face_price_text(completion_avg)}')
+            if _cancelled:
+                if recorded_basis is not None:
+                    lines.append(f'│ ⚖️ Avg Entry (funded): {_face_price_text(recorded_basis)}')
+            else:
+                lines.append(f'│ 🔭 Avg Entry on completion: {_face_price_text(completion_avg)}')
     elif zone:
         leg = plan.legs[0]
         low, high = sorted((leg.price, leg.price_to))
@@ -1228,6 +1252,29 @@ def build_channel_face_text(rec, *, display_number: int | None = None,
             if stop_line:
                 lines.append(stop_line)
 
+    if plan is not None and (weighted or zone):
+        planned = plan.planned_share
+        if _funded is not None:
+            cancelled_share = sum((plan.legs[i].share or Decimal(0)) for i in _cancelled
+                                  if 0 <= i < len(plan.legs))
+            unallocated = Decimal(100) - planned if planned is not None else Decimal(0)
+            pending_share = sum((leg.share or Decimal(0)) for i, leg in enumerate(plan.legs)
+                                if i not in filled and i not in _cancelled)
+            parts = [f'Funded {_face_share_text(_funded)}']
+            if pending_share:
+                parts.append(f'Pending {_face_share_text(pending_share)}')
+            if cancelled_share:
+                parts.append(f'Cancelled {_face_share_text(cancelled_share)}')
+            if unallocated:
+                parts.append(f'Unallocated {_face_share_text(unallocated)}')
+            if not cancelled_share and not unallocated and not pending_share:
+                parts.append(f'Unfunded {_face_share_text(Decimal(100) - _funded)}')
+            lines.append('│ 💼 ' + ' · '.join(parts) + ' of planned capital')
+        elif planned is not None and planned < 100:
+            lines.append(f'│ 💼 Planned {_face_share_text(planned)} · Unfunded {_face_share_text(Decimal(100) - planned)} declared')
+    if _held and not closed:
+        lines.append('│ ⏸️ Evidence held: ordered tracking paused, no guessed order — '
+                     'analyst action may be needed')
     if status == 'PENDING':
         valid_text = _face_time_utc(valid_until or _get_attr(rec, 'valid_until'))
         lines.append(f'│ 🕒 Valid until: {valid_text}' if valid_text
@@ -1247,6 +1294,8 @@ def build_channel_face_text(rec, *, display_number: int | None = None,
             lines.append(f'│ 🕒 Closed: {closed_at}')
         if result_value is not None:
             lines.append(f'│ 🏁 <b>Result: {_face_signed_pct(result_value)}</b>')
+            if (weighted or zone) and _planned_basis:
+                lines.append('│ Basis: planned capital')
     else:
         lines += ['', '']
         stop_line = _face_stop_line(rec, plan)
@@ -1372,13 +1421,15 @@ def _record_entry_bases(rec) -> tuple[list[Decimal], str]:
         plan = _read_card_entry_plan(rec)
         if plan is None:
             return [], 'أساس الدخول'
-        _filled, basis, _funded = _face_plan_state(rec, plan)
+        _filled, basis, _funded, _cancelled, _held, _planned = _face_plan_state(rec, plan)
         if basis is not None and basis > 0:
             return [basis], 'أساس الدخول المثبت'
         if len(plan.legs) == 1 and plan.legs[0].price_to is not None:
             return [plan.legs[0].price, plan.legs[0].price_to], 'طرفا منطقة الدخول'
         if len(plan.legs) > 1:
-            average = sum((leg.price * leg.share for leg in plan.legs), Decimal(0)) / Decimal(100)
+            if not plan.weights_stated or not plan.planned_share:
+                return [], 'أساس الدخول'
+            average = sum((leg.price * leg.share for leg in plan.legs), Decimal(0)) / plan.planned_share
             return [average], 'متوسط الاكتمال المخطط'
         return [plan.legs[0].price], 'سعر الدخول المخطط'
     raw = effective_entry(rec)

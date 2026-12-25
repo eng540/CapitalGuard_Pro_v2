@@ -71,12 +71,33 @@ const analystRecommendationInput = z.object({
   reviewedMarketEntry: z.string().regex(/^[0-9]{1,24}(?:\.[0-9]{1,24})?$/).optional(),
   marketSlippagePct: z.string().regex(/^[0-9]{1,2}(?:\.[0-9]{1,6})?$/).optional(),
   stopLoss: z.number().positive(),
+  stopLossExact: z.string().regex(/^[0-9]{1,24}(?:\.[0-9]{1,24})?$/).optional(),
   targetsRaw: z.string().trim().min(1).max(1_000),
   notes: z.string().max(2_000).optional(),
   leverage: z.string().trim().max(16).optional(),
   validUntil: z.string().trim().max(64).optional(),
   channelIds: z.array(z.number().int()).max(20),
+  entryPlan: z.union([
+    z.strictObject({ mode: z.literal("zone"),
+      price: z.string().regex(/^[0-9]{1,24}(?:\.[0-9]{1,24})?$/),
+      priceTo: z.string().regex(/^[0-9]{1,24}(?:\.[0-9]{1,24})?$/) }),
+    z.strictObject({ mode: z.literal("weighted"),
+      rows: z.array(z.strictObject({
+        price: z.string().regex(/^[0-9]{1,24}(?:\.[0-9]{1,24})?$/),
+        share: z.string().regex(/^[0-9]{1,3}(?:\.[0-9]{1,2})?$/).nullable(),
+      })).min(2).max(12) }),
+  ]).optional(),
 }).superRefine((value, ctx) => {
+  if (value.entryPlan && value.orderType !== "LIMIT") {
+    ctx.addIssue({ code: "custom", path: ["entryPlan"], message: "منطقة الدخول والدخول الموزون لأوامر LIMIT فقط" });
+  }
+  if (value.entryPlan?.mode === "weighted") {
+    const stated = value.entryPlan.rows.map(row => row.share).filter((share): share is string => share !== null);
+    const hundredths = stated.reduce((sum, share) => sum + Math.round(Number(share) * 100), 0);
+    if (hundredths > 10000) {
+      ctx.addIssue({ code: "custom", path: ["entryPlan"], message: "مجموع حصص الدخول لا يتجاوز 100% والباقي معلن غير ممول" });
+    }
+  }
   if (value.orderType === "MARKET" && value.validUntil) {
     ctx.addIssue({ code: "custom", path: ["validUntil"], message: "Pending validity applies only to Limit or Stop Market" });
   }

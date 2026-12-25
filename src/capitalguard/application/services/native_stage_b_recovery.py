@@ -271,10 +271,18 @@ class BoundedLivePlanEvidence:
         self._writer_turns = {}
         self._recovering = False
         self._live_received = False
+        self._held_head_seq = None  # observed head a backfill must reach
+        self._attempt_conflict = False
+        self._conflict_seqs = set()
+        self._attempt_corroborated = set()
+
+    @property
+    def retained_tail_seq(self):
+        return next(reversed(self._points), None)
 
     @property
     def accepting_new(self):
-        return (self.key[0] == 'Spot' and self._live_received and not self._recovering
+        return (self._live_received and not self._recovering
                 and self.held_reason is None and len(self._accepted) < self.MAX_PLAN_BINDINGS
                 and self._individual_tail is not None and bool(self._points))
 
@@ -282,7 +290,7 @@ class BoundedLivePlanEvidence:
         return next(reversed(self._points.values()), None) if self.accepting_new else None
 
     def adopt_live_fence(self, item_id, revision, marker, interval_ms):
-        if self.key[0] != 'Spot' or not isinstance(marker, dict) or marker.get('revision') != revision:
+        if not isinstance(marker, dict) or marker.get('revision') != revision:
             return False
         point = self._points.get(marker.get('sequence'))
         if point is None or marker != self.live_fence_record(revision, point):
@@ -324,24 +332,47 @@ class BoundedLivePlanEvidence:
     def observe_point(self, market, payload):
         symbol = payload.get('symbol')
         key = market, symbol
-        if key != self.key or self.held_reason is not None:
+        if key != self.key:
             return
         ctrl = payload.get('control')
-        if ctrl in {'plan_connection_lost', 'resync_start'} and market == 'Spot':
+        if self.held_reason is not None:
+            # Governed recovery only: a resync whose exact replay fills the
+            # contiguous sequence from the stored tail (agg sequence and
+            # individual trade ids) may clear the hold at resync_done.
+            # Anything else stays held, unproved, never guessed.
+            if ctrl in {'plan_connection_lost', 'resync_start', 'resync_done'}:
+                pass
+            elif payload.get('replay') and payload.get('plan_exact_replay') is True and not ctrl:
+                pass
+            else:
+                return
+        if ctrl in {'plan_connection_lost', 'resync_start'}:
+            self._attempt_conflict = False
+            self._attempt_corroborated = set()
             self._recovering = bool(self._points)
             self._live_received = False
             return
-        if ctrl == 'resync_done' and market == 'Spot':
+        if ctrl == 'resync_done':
             if self._recovering:
                 last = next(reversed(self._points), None)
                 if payload.get('plan_resync_through') != last or type(last) is not int:
-                    self.held_reason = 'PLAN_RECONNECT_PREFIX_UNPROVED'
+                    if self.held_reason is None:
+                        self.held_reason = 'PLAN_RECONNECT_PREFIX_UNPROVED'
+                    self._recovering = False
                     return
                 self._recovering = False
+                if (not self._attempt_conflict
+                        and self._conflict_seqs <= self._attempt_corroborated
+                        and (self._held_head_seq is None or last >= self._held_head_seq)):
+                    # Exact contiguous backfill reached the observed head.
+                    self.held_reason = None
+                    self._held_head_seq = None
+                    self._conflict_seqs = set()
+                # else: empty/incomplete resync — hold stays, honestly.
             return
         if (ctrl in {'resync_start', 'unsubscribed', 'plan_connection_lost'}
                 or payload.get('window') or payload.get('venue_ts_end') is not None
-                or (payload.get('replay') and (market != 'Spot' or payload.get('plan_exact_replay') is not True))
+                or (payload.get('replay') and payload.get('plan_exact_replay') is not True)
                 or (self._recovering and not payload.get('replay'))):
             self.held_reason = 'PLAN_STREAM_DISCONTINUITY'
             return  # Neither collapsed windows nor an unsealed reconnection prove order.
@@ -365,16 +396,30 @@ class BoundedLivePlanEvidence:
         if point.sequence in rows:
             if rows[point.sequence] != point:
                 self.held_reason = 'PLAN_CONFLICTING_POINT'
+                self._attempt_conflict = True
+                if type(point.sequence) is int:
+                    self._conflict_seqs.add(point.sequence)
+                    self._held_head_seq = max(point.sequence, self._held_head_seq or 0)
+            elif payload.get('replay') and payload.get('plan_exact_replay') is True:
+                self._attempt_corroborated.add(point.sequence)
             return
         tail = next(reversed(rows.values()), None)
         if tail and (point.sequence != tail.sequence + 1 or point.venue_ts_ms < tail.venue_ts_ms):
             self.held_reason = 'PLAN_STREAM_DISCONTINUITY'
+            if type(point.sequence) is int:
+                self._held_head_seq = max(point.sequence, self._held_head_seq or 0)
             return
-        if market == 'Spot':
+        if True:
+            # Both venues: the individual trade-id interval must be contiguous.
+            # Futures aggTrade omits insurance/ADL classes; if such a print
+            # consumed ids, the interval gaps and the plan holds unproved
+            # instead of guessing an order across the omission.
             start, end = point.first_trade_id, point.last_trade_id
             if (type(start) is not int or type(end) is not int or not 0 <= start <= end
                     or (self._individual_tail is not None and start != self._individual_tail + 1)):
                 self.held_reason = 'PLAN_INDIVIDUAL_SEQUENCE_GAP'
+                if type(point.sequence) is int:
+                    self._held_head_seq = max(point.sequence, self._held_head_seq or 0)
                 return
             self._individual_tail = end
         if len(rows) >= self.point_limit:
@@ -493,23 +538,29 @@ class LivePlanEvidenceRegistry:
         self._owners = {}
         self._scope_by_id = {}
         self.capped_count = 0
+        self._recovery_attempts = {}
 
     @staticmethod
     def supported(market, interval_ms):
         from capitalguard.infrastructure.market.ws_client import _PLAN_INTERVAL_MS
 
-        # Futures aggregate market events omit known trade classes; finality alone cannot repair ordering.
-        return market == 'Spot' and (interval_ms is None or interval_ms in _PLAN_INTERVAL_MS.values())
+        # Both venues carry aggTrade with first/last individual trade ids.
+        # Futures omits insurance/ADL classes from aggTrade, so ordering is
+        # only ever proved while the individual-id intervals stay contiguous;
+        # an omission gaps the interval and the plan holds (see observe_point).
+        return market in ('Spot', 'Futures') and (interval_ms is None or interval_ms in _PLAN_INTERVAL_MS.values())
 
-    def reconcile(self, triggers, *, spot_feed_available):
+    def reconcile(self, triggers, *, spot_feed_available=True, futures_feed_available=True):
         from capitalguard.infrastructure.market.ws_client import _PLAN_INTERVAL_MS
 
         available_intervals = {ms: name for name, ms in _PLAN_INTERVAL_MS.items()}
         candidates = {}
         for trigger in triggers:
             key = trigger.get('plan_scope')
-            if (not spot_feed_available or not isinstance(key, tuple) or len(key) != 3
-                    or not self.supported(key[0], key[2])):
+            if (not isinstance(key, tuple) or len(key) != 3
+                    or not self.supported(key[0], key[2])
+                    or (key[0] == 'Spot' and not spot_feed_available)
+                    or (key[0] == 'Futures' and not futures_feed_available)):
                 continue
             candidates.setdefault(key, set()).add(trigger['id'])
         retained = [key for key in self._owners if key in candidates]
@@ -525,11 +576,35 @@ class LivePlanEvidenceRegistry:
             scope_by_id.update((item_id, key) for item_id in ids[:self.MAX_PER_SCOPE])
         self._owners, self._scope_by_id = owners, scope_by_id
         self.capped_count = sum(len(ids) for ids in candidates.values()) - len(scope_by_id)
-        return frozenset((symbol, available_intervals[step]) for market, symbol, step in owners if step is not None)
+        return frozenset((market, symbol, available_intervals[step])
+                         for market, symbol, step in owners if step is not None)
 
     @property
     def watched_symbols(self):
         return frozenset(key[1] for key in self._owners)
+
+    def watched_symbols_for(self, market):
+        return frozenset(key[1] for key in self._owners if key[0] == market)
+
+    def held_recovery_requests(self):
+        """(market, symbol, retained_tail_seq) for held owners: REST
+        backfill must restart from the owner's retained tail, never from
+        a transport cursor that advanced past a rejected aggregate."""
+        requests = []
+        for (market, symbol, _step), owner in self._owners.items():
+            if owner.held_reason is None or owner.retained_tail_seq is None:
+                self._recovery_attempts.pop((market, symbol, _step), None)
+                continue
+            key = (market, symbol, _step)
+            signature = (owner.retained_tail_seq, owner.held_reason)
+            prior_signature, attempts = self._recovery_attempts.get(key, (None, 0))
+            if prior_signature != signature:
+                attempts = 0
+            if attempts >= 3:
+                continue  # bounded: permanent omission stays held, honestly
+            self._recovery_attempts[key] = (signature, attempts + 1)
+            requests.append((market, symbol, owner.retained_tail_seq))
+        return requests
 
     def for_item(self, item_id):
         return self._owners.get(self._scope_by_id.get(item_id))

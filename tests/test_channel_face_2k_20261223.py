@@ -445,7 +445,9 @@ def test_blocker4_plan_partial_one_leg_realized_from_actual_basis():
         "plan_effect": {"kind": "TARGET", "target": 1, "close_share": "25"}})])
     out = active_partial_realized(r)
     assert out is not None and out["closed_share"] == Decimal(25)
-    assert out["realized_on_total_pct"] == Decimal("2.50")
+    # Owner 2026-12-23: one basis on planned capital; 25% of funded 50%
+    # at +10% is 1.25% of planned, not 2.50% of funded.
+    assert out["realized_on_total_pct"] == Decimal("1.25")
 
 
 def test_blocker5_bold_stop_and_result_on_face():

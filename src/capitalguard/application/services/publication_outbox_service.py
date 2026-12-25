@@ -585,7 +585,16 @@ class PublicationOutboxService:
         row = session.query(RecommendationEvent).filter_by(id=event_id, recommendation_id=recommendation_id).one_or_none()
         data = row.event_data if row is not None else None
         if (not isinstance(data, dict) or data.get('mode') != 'NATIVE_PLAN'
-                or data.get('revision') != revision or not isinstance(data.get('plan_effect'), dict)):
+                or data.get('revision') != revision):
+            return None
+        if row.event_type == 'PLAN_EVIDENCE_HELD':
+            identity = session.query(Recommendation.asset, Recommendation.side).filter(
+                Recommendation.id == recommendation_id).one_or_none()
+            asset, side = identity if identity else (None, None)
+            return event_line('⏸️', asset, side,
+                              'توقف التتبع المرتب: الدليل غير متصل ولا يُخمَّن ترتيب؛ '
+                              'يلزم تدخل المحلل أو عودة دليل متصل')
+        if not isinstance(data.get('plan_effect'), dict):
             return None
         effect = data['plan_effect']
         position = effect.get('position')
@@ -595,11 +604,17 @@ class PublicationOutboxService:
             Recommendation.id == recommendation_id).one_or_none()
         asset, side = identity if identity else (None, None)
         weighted = data.get('weighted_price_return_pct')
-        result_suffix = f' · النتيجة الكلية {face_percent(weighted)}' if weighted is not None else ''
+        _result_label = ('النتيجة على رأس المال المخطط'
+                         if data.get('result_capital_basis') == 'PLANNED' else 'النتيجة')
+        result_suffix = f' · {_result_label} {face_percent(weighted)}' if weighted is not None else ''
         # Remaining size truth on the one line: funded share for fills,
         # 100 minus cumulative closed shares for exits.
         if effect.get('kind') == 'FILL':
             remaining = _decimal_or_none(data.get('funded_share'))
+        elif _decimal_or_none(data.get('notice_remaining_pct')) is not None:
+            # Governing recorded remainder (a STOP closes all that remains,
+            # even though its close_share is undeclared by design).
+            remaining = _decimal_or_none(data.get('notice_remaining_pct'))
         else:
             closed = Decimal('0')
             for ev in (session.query(RecommendationEvent)
@@ -607,11 +622,17 @@ class PublicationOutboxService:
                                RecommendationEvent.id <= row.id,
                                RecommendationEvent.event_type.in_(('PARTIAL', 'FINAL_CLOSE')))
                        .all()):
-                share = _decimal_or_none(((ev.event_data or {}).get('plan_effect') or {}).get('close_share'))
+                ev_effect = (ev.event_data or {}).get('plan_effect') or {}
+                share = _decimal_or_none(ev_effect.get('close_share'))
                 if share is not None:
                     closed += share
+                elif ev_effect.get('kind') == 'STOP':
+                    closed = Decimal('100')
             remaining = Decimal('100') - closed
-        _denominator = 'من الحجم المخطط' if effect.get('kind') == 'FILL' else 'من الحجم المموّل'
+        _denominator = 'من رأس المال المخطط' if effect.get('kind') == 'FILL' else 'من الحجم المموّل'
+        _funded = _decimal_or_none(data.get('funded_share'))
+        _funding_suffix = (f' · الممول {face_share(_funded)} · غير الممول {face_share(Decimal(100) - _funded)} من المخطط'
+                           if _funded is not None and face_share(_funded) else '')
         remaining_suffix = (f' · الحجم المتبقي {face_share(remaining)} {_denominator}'
                             if remaining is not None and face_share(remaining) else '')
         _basis = data.get('result_basis') or data.get('last_exit_basis')
@@ -628,24 +649,24 @@ class PublicationOutboxService:
                 basis_suffix += f' · حصة الجزء المغلق {_share}'
         if row.event_type in ('ACTIVATED', 'ENTRY_LEG_FILLED') and effect.get('kind') == 'FILL':
             leg = effect.get('leg')
-            if type(leg) is not int or not 0 <= leg < 2:
+            if type(leg) is not int or not 0 <= leg < 12:
                 return None
             if leg > 0 and _decimal_or_none(data.get('funded_share')) == 100:
                 return event_line('⚖️', asset, side,
-                                  f"اكتمل الدخول عند متوسط {face_price(data.get('entry_basis'))}" + remaining_suffix)
+                                  f"اكتمل الدخول عند متوسط {face_price(data.get('entry_basis'))}" + remaining_suffix + _funding_suffix)
             if row.event_type == 'ACTIVATED':
                 return event_line('▶️', asset, side,
-                                  f"تفعّلت التوصية عند {face_price(effect.get('price'))}" + remaining_suffix)
+                                  f"تفعّلت التوصية عند {face_price(effect.get('price'))}" + remaining_suffix + _funding_suffix)
             return event_line('🪜', asset, side,
-                              f"تفعّلت دفعة الدخول {leg + 1} عند {face_price(effect.get('price'))}" + remaining_suffix)
+                              f"تفعّلت دفعة الدخول {leg + 1} عند {face_price(effect.get('price'))}" + remaining_suffix + _funding_suffix)
         if row.event_type in ('PARTIAL', 'FINAL_CLOSE') and effect.get('kind') == 'TARGET':
             target = effect.get('target')
             if type(target) is not int or target < 1:
                 return None
             if row.event_type == 'FINAL_CLOSE':
-                return event_line('🏆', asset, side, 'أُغلقت عند الهدف الأخير' + result_suffix + basis_suffix + remaining_suffix)
+                return event_line('🏆', asset, side, 'أُغلقت عند الهدف الأخير' + result_suffix + basis_suffix + remaining_suffix + _funding_suffix)
             return event_line('✅', asset, side,
-                              f"تحقّق الهدف {target} عند {face_price(effect.get('price'))}" + basis_suffix + remaining_suffix)
+                              f"تحقّق الهدف {target} عند {face_price(effect.get('price'))}" + basis_suffix + remaining_suffix + _funding_suffix)
         if row.event_type in ('PARTIAL', 'FINAL_CLOSE') and effect.get('kind') == 'STOP':
             prior_partial = session.query(RecommendationEvent.id).filter(
                 RecommendationEvent.recommendation_id == recommendation_id,
@@ -654,7 +675,7 @@ class PublicationOutboxService:
             phrase = ('أُغلق المتبقي عند الوقف' if prior_partial
                       else 'أُغلقت عند الوقف' if row.event_type == 'FINAL_CLOSE'
                       else 'أُغلق جزء عند الوقف')
-            return event_line('🛑', asset, side, phrase + result_suffix + basis_suffix + remaining_suffix)
+            return event_line('🛑', asset, side, phrase + result_suffix + basis_suffix + remaining_suffix + _funding_suffix)
         return None
 
     def enqueue_operation(

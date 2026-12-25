@@ -13,7 +13,7 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import { normalizeFinancialNumber, normalizeSymbol, declaredRemainderPercent, shareHundredths, shareLiteralIsStorable } from "@/lib/financial-input";
+import { normalizeFinancialNumber, normalizeSymbol, declaredRemainderPercent, shareHundredths, shareLiteralIsStorable, canonicalDecimalLiteral, canonicalShareLiteral, compareDecimalLiterals } from "@/lib/financial-input";
 import { analystConfirmRejectionReason, analystValidationMessage } from "@/lib/analyst-validation-message";
 import { analystMarketQuoteRefreshDelay, analystVenueView, exactMarketPriceDelta, getAnalystTradeFlow, signedMarketReviewProblem, defaultSlippagePct, indicativeSlippageBand, priceInsideSlippageBand, validSlippagePct, type AnalystMarket, type AnalystOrderType, type AnalystSide } from "@/lib/analyst-trade-flow";
 import { trpc } from "@/lib/trpc";
@@ -51,6 +51,9 @@ export default function AnalystWorkspace() {
   const [orderType, setOrderType] = useState<AnalystOrderType>("MARKET");
   const [asset, setAsset] = useState(/^[A-Z0-9]{3,24}$/.test(launch.get('asset') ?? '') ? launch.get('asset')! : 'BTCUSDT');
   const [entry, setEntry] = useState("");
+  const [entryMode, setEntryMode] = useState<"single" | "zone" | "weighted">("single");
+  const [zoneTo, setZoneTo] = useState("");
+  const [entryRows, setEntryRows] = useState<Array<{ price: string; share: string }>>([{ price: "", share: "50" }, { price: "", share: "50" }]);
   const [slippage, setSlippage] = useState(defaultSlippagePct);
   const [manualStop, setManualStop] = useState("");
   const [relativeStop, setRelativeStop] = useState<FrozenRelativeLevel | null>(null);
@@ -394,12 +397,29 @@ export default function AnalystWorkspace() {
     newTargetPrice.current.focus();
     newTargetFocus.current = null;
   }, [targets.length]);
-  const stopInvalid = stopLoss !== '' && (!Number.isFinite(stopValue) || stopValue <= 0 || (Number.isFinite(reference) &&
-    (side === 'LONG' ? stopValue >= reference : stopValue <= reference)));
+  const planGeometryActive = orderType === "LIMIT" && entryMode !== "single";
+  const planLegPrices = !planGeometryActive ? [] : entryMode === "zone"
+    ? [canonicalDecimalLiteral(entry), canonicalDecimalLiteral(zoneTo)]
+    : entryRows.map(row => canonicalDecimalLiteral(row.price));
+  const planLegsExact = planLegPrices.length > 0 && planLegPrices.every((price): price is string => price !== null && price !== "0");
+  const exactBeyondLegs = (value: string, direction: "stop" | "target") => {
+    if (!planLegsExact) return null;
+    const comparisons = planLegPrices.map(leg => compareDecimalLiterals(value, leg!));
+    if (comparisons.some(cmp => cmp === null)) return null;
+    // LONG stop below every leg, target above every leg; SHORT mirrored.
+    const want = (side === "LONG") === (direction === "stop") ? -1 : 1;
+    return comparisons.every(cmp => cmp === want);
+  };
+  const stopInvalid = stopLoss !== '' && (planGeometryActive && !relativeStop && canonicalDecimalLiteral(stopLoss) !== null
+    ? exactBeyondLegs(stopLoss, "stop") !== true
+    : (!Number.isFinite(stopValue) || stopValue <= 0 || (Number.isFinite(reference) &&
+      (side === 'LONG' ? stopValue >= reference : stopValue <= reference))));
   const targetError = (index: number) => {
     const value = parsedTargets[index];
-    if ((targets[index].relative?.raw ?? targets[index].price) && (!Number.isFinite(value.price) || value.price <= 0 ||
-        (Number.isFinite(targetReference) && (side === 'LONG' ? value.price <= targetReference : value.price >= targetReference))))
+    if ((targets[index].relative?.raw ?? targets[index].price) && (planGeometryActive && !targets[index].relative && canonicalDecimalLiteral(targets[index].price) !== null
+        ? exactBeyondLegs(targets[index].price, "target") !== true
+        : (!Number.isFinite(value.price) || value.price <= 0 ||
+          (Number.isFinite(targetReference) && (side === 'LONG' ? value.price <= targetReference : value.price >= targetReference)))))
       return `هدف ${index + 1}: أدخل سعراً موجباً ${side === 'LONG' ? 'فوق' : 'تحت'} ${isMarket ? 'نطاق الانزلاق' : 'الدخول'}.`;
     if (targets[index].percent && (!Number.isFinite(value.percent) || value.percent < 0 || value.percent > 100))
       return `حصة هدف ${index + 1}: أدخل نسبة من 0 إلى 100%.`;
@@ -407,9 +427,28 @@ export default function AnalystWorkspace() {
       return `حصة هدف ${index + 1}: الحصص تُحفظ بدقة 0.01% (خانتان عشريتان كحد أقصى)، مثل 99.95%.`;
     return null;
   };
-  const payload = () => ({ ...(isMarket ? {marketSlippagePct:slippage.trim()} : {}), asset: symbol, side, market, orderType, entry: isMarket ? 0 : normalizeFinancialNumber(entry), stopLoss: normalizeFinancialNumber(stopLoss), targetsRaw: parsedTargets.map((target, i) => targets[i].percent.trim() ? `${target.price}@${targets[i].percent.trim()}` : `${target.price}`).join(" "), notes, ...(market === "Futures" && leverage.trim() ? { leverage: leverage.trim() } : {}), ...(!isMarket && validUntil ? { validUntil: new Date(validUntil).toISOString() } : {}), channelIds: selectedChannelIds });
-  const entryIsValid = isMarket ? Boolean(liveExact) && slippageValid : (Number.isFinite(normalizeFinancialNumber(entry)) && normalizeFinancialNumber(entry) > 0);
-  const canPreview = symbol.length >= 3 && entryIsValid && !stopInvalid && Number.isFinite(stopValue) && stopValue > 0 && !targets.some((_, i) => targetError(i)) && parsedTargets.length > 0 && parsedTargets.every((target, i) => target.price > 0 && Number.isFinite(target.price) && (!targets[i].percent.trim() || (target.percent >= 0 && Number.isFinite(target.percent)))) && targetTotal <= 100 && (targetTotal > 0 || targets.every(target => !target.percent.trim()));
+  const planActive = orderType === "LIMIT" && entryMode !== "single";
+  const entryPlan = !planActive ? undefined : entryMode === "zone"
+    ? { mode: "zone" as const, price: canonicalDecimalLiteral(entry) ?? "", priceTo: canonicalDecimalLiteral(zoneTo) ?? "" }
+    : { mode: "weighted" as const, rows: entryRows.map(row => ({ price: canonicalDecimalLiteral(row.price) ?? "", share: row.share.trim() ? canonicalShareLiteral(row.share) : null })) };
+  const entryShareHundredths = entryRows.reduce((sum, row) => sum + (shareHundredths(row.share) ?? 0), 0);
+  const planExactStop = planActive && !relativeStop ? canonicalDecimalLiteral(stopLoss) : null;
+  const planExactTargets = planActive && targets.every(target => !target.relative && canonicalDecimalLiteral(target.price) !== null
+    && (!target.percent.trim() || canonicalShareLiteral(target.percent) !== null))
+    ? targets.map(target => target.percent.trim()
+        ? `${canonicalDecimalLiteral(target.price)}@${canonicalShareLiteral(target.percent)}`
+        : `${canonicalDecimalLiteral(target.price)}`).join(" ")
+    : null;
+  const payload = () => ({ ...(isMarket ? {marketSlippagePct:slippage.trim()} : {}), ...(entryPlan ? { entryPlan } : {}), ...(planExactStop ? { stopLossExact: planExactStop } : {}), asset: symbol, side, market, orderType, entry: isMarket ? 0 : normalizeFinancialNumber(planActive && entryMode === "weighted" ? entryRows[0]?.price ?? "" : entry), stopLoss: normalizeFinancialNumber(stopLoss), targetsRaw: planExactTargets ?? parsedTargets.map((target, i) => targets[i].percent.trim() ? `${target.price}@${targets[i].percent.trim()}` : `${target.price}`).join(" "), notes, ...(market === "Futures" && leverage.trim() ? { leverage: leverage.trim() } : {}), ...(!isMarket && validUntil ? { validUntil: new Date(validUntil).toISOString() } : {}), channelIds: selectedChannelIds });
+  const entryIsValid = isMarket ? Boolean(liveExact) && slippageValid
+    : planActive && entryMode === "zone"
+      ? [entry, zoneTo].every(value => { const c = canonicalDecimalLiteral(value); return c !== null && c !== "0"; })
+        && canonicalDecimalLiteral(entry) !== canonicalDecimalLiteral(zoneTo)
+    : planActive
+      ? entryRows.length >= 2 && entryRows.every(row => { const c = canonicalDecimalLiteral(row.price); const sh = canonicalShareLiteral(row.share); return c !== null && c !== "0" && sh !== null && sh !== "0"; })
+        && entryShareHundredths <= 10000 && entryShareHundredths > 0 && new Set(entryRows.map(row => canonicalDecimalLiteral(row.price))).size === entryRows.length
+    : (Number.isFinite(normalizeFinancialNumber(entry)) && normalizeFinancialNumber(entry) > 0);
+  const canPreview = symbol.length >= 3 && entryIsValid && (!planActive || (planExactStop !== null && planExactStop !== "0" && planExactTargets !== null)) && !stopInvalid && Number.isFinite(stopValue) && stopValue > 0 && !targets.some((_, i) => targetError(i)) && parsedTargets.length > 0 && parsedTargets.every((target, i) => target.price > 0 && Number.isFinite(target.price) && (!targets[i].percent.trim() || (target.percent >= 0 && Number.isFinite(target.percent)))) && targetTotal <= 100 && (targetTotal > 0 || targets.every(target => !target.percent.trim()));
 
   const inputKey = JSON.stringify(payload());
   useLayoutEffect(() => {
@@ -528,6 +567,24 @@ export default function AnalystWorkspace() {
         {isMarket ? <p className="cg-target-note">نطاق قبول تقديري حسب السعر الحي: {estimate ? <><bdi>{estimate.min}</bdi> إلى <bdi>{estimate.max}</bdi></> : 'غير متاح'}. يُثبّت النطاق عند المعاينة.</p> : <p className="cg-target-note">{orderType === "STOP_MARKET" ? "سعر التفعيل ليس سعر التنفيذ الفعلي." : "الأمر المحدد ينتظر سعر الدخول."}</p>}
         {isMarket && !slippageValid ? <p role="status" className="cg-target-error">الانزلاق المسموح: أدخل نسبة بين 0.01% و1.00%، شاملة الطرفين، حتى ست منازل عشرية.</p> : null}
       </div>
+      {orderType === "LIMIT" ? <div className="cg-create-entry-plan">
+        <fieldset className="cg-create-segment cg-create-segment-three"><legend className="sr-only">شكل الدخول</legend>
+          {([["single", "دخول مفرد"], ["zone", "منطقة دخول"], ["weighted", "دخول موزون"]] as const).map(([mode, label]) => <label key={mode}><input type="radio" className="sr-only" name="cg-create-entry-mode" aria-label={label} checked={entryMode === mode} onChange={() => setEntryMode(mode)} /><span>{label}</span></label>)}
+        </fieldset>
+        {entryMode === "zone" ? <div className="cg-create-pair">
+          <label><span className="cg-create-label">الحد الثاني للمنطقة</span><Input aria-label="الحد الثاني لمنطقة الدخول" inputMode="decimal" dir="ltr" value={zoneTo} onChange={event => setZoneTo(event.target.value)} placeholder="الحد الآخر" /></label>
+          <p className="cg-target-note">المنطقة أمر واحد 100% عند أول حافة تُلمس، بلا تقسيم ولا متوسط. الحافة الأولى هي سعر الدخول أعلاه.</p>
+        </div> : null}
+        {entryMode === "weighted" ? <div>
+          {entryRows.map((row, index) => <div className="cg-create-pair" key={index}>
+            <label><span className="cg-create-label">سعر الدخول {index + 1}</span><Input aria-label={`سعر الدخول الموزون ${index + 1}`} inputMode="decimal" dir="ltr" value={row.price} onChange={event => setEntryRows(rows => rows.map((item, i) => i === index ? { ...item, price: event.target.value } : item))} /></label>
+            <label><span className="cg-create-label">الحصة %</span><Input aria-label={`حصة الدخول الموزون ${index + 1}`} inputMode="decimal" dir="ltr" value={row.share} onChange={event => setEntryRows(rows => rows.map((item, i) => i === index ? { ...item, share: cleanPercentText(event.target.value) } : item))} /></label>
+            <Button type="button" variant="ghost" aria-label={`حذف مستوى دخول ${index + 1}`} disabled={entryRows.length <= 2} onClick={() => setEntryRows(rows => rows.filter((_, i) => i !== index))}>×</Button>
+          </div>)}
+          <Button type="button" variant="outline" disabled={entryRows.length >= 12} onClick={() => setEntryRows(rows => [...rows, { price: "", share: "" }])}>+ مستوى دخول</Button>
+          <p className="cg-target-note">حصص مذكورة بدقة 0.01% ومجموعها {entryShareHundredths / 100}% لا يتجاوز 100%{entryShareHundredths < 10000 ? `؛ الباقي ${(10000 - entryShareHundredths) / 100}% معلن غير ممول ولا يُطبَّع` : ""}. النتيجة على رأس المال المخطط مع إعلان الممول وغير الممول.</p>
+        </div> : null}
+      </div> : null}
     </section>
     <section className="cg-create-card cg-create-stop" aria-labelledby="cg-create-stop-heading">
       <header className="cg-create-section-title"><h2 id="cg-create-stop-heading">Stop Loss</h2><span className="cg-create-status">سعر ↔ نسبة</span></header>

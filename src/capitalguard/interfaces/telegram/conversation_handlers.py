@@ -361,6 +361,7 @@ async def start_text_input_entrypoint(update: Update, context: ContextTypes.DEFA
             "أدخل التوصية في سطر واحد بالترتيب: الأصل، الاتجاه، الدخول، الوقف، الأهداف.\n\n"
             "<b>مثال قريب من السوق (انسخ وعدّل الأسعار لسعرك الحالي):</b>\n"
             "<code>BTCUSDT LONG 97000 95500 99000@50 101000@50</code>\n"
+            "الدخول أيضاً منطقة <code>97500..96500</code> أو موزون <code>97000@40+96000@35+95000@10</code>.\n"
             + _QUICK_TARGET_ALLOCATION_HINT
         )
     else:
@@ -666,7 +667,7 @@ async def type_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
                 live_price_str = f'، السعر الحالي: {Decimal(str(live_price)):f}'
         except Exception as exc:
             log.warning('Failed to fetch live price (%s)', type(exc).__name__)
-    prompt = '<b>الموجّه — الخطوة 4 من 4: الأسعار</b>\nأدخل سعر الدخول ثم وقف الخسارة والأهداف في سطر واحد.'
+    prompt = '<b>الموجّه — الخطوة 4 من 4: الأسعار</b>\nأدخل الدخول ثم وقف الخسارة والأهداف في سطر واحد. الدخول: سعر، أو منطقة <code>1495..1480</code> (أمر واحد 100% عند أول حافة)، أو موزون <code>1495@40+1480@35+1460@10</code> (المجموع حتى 100% والباقي غير ممول معلن).'
 
     # ✅ UX ENHANCEMENT: Always show asset and live price
     asset_display = f"<b>{_h(asset)}</b> " if asset else ""
@@ -848,11 +849,18 @@ async def prices_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             draft.update(stop_loss=stop_loss, targets=parse_targets_list(tokens[1:], strict=True),
                          market_slippage_pct=market_slippage_pct(draft.get('market_slippage_pct')))
         else:
-            if len(tokens) < 3: raise ValueError("تنسيق LIMIT/STOP: سعر الدخول، وقف الخسارة، ثم الأهداف...")
-            entry, stop_loss = parse_number(tokens[0]), parse_number(tokens[1])
+            if len(tokens) < 3: raise ValueError("تنسيق LIMIT/STOP: الدخول (سعر، أو منطقة 1495..1480، أو موزون 1495@40+1480@35+1460@10)، وقف الخسارة، ثم الأهداف...")
+            from capitalguard.interfaces.telegram.parsers import parse_entry_plan_token
+            plan = parse_entry_plan_token(tokens[0])
+            entry, stop_loss = (plan or {}).get("entry"), parse_number(tokens[1])
             targets = parse_targets_list(tokens[2:])
             creation_service._validate_recommendation_data(draft["side"], entry, stop_loss, targets)
             draft.update({"entry": entry, "stop_loss": stop_loss, "targets": targets})
+            if plan and "entry_terms" in plan:
+                draft.update({k: plan[k] for k in ("entry_terms", "entry_kind", "entry_high") if k in plan})
+            else:
+                for stale in ("entry_terms", "entry_kind", "entry_high"):
+                    draft.pop(stale, None)
 
         if not draft.get("targets"): raise ValueError("لم يتم تحليل أي أهداف صالحة.")
         editable = await _editable_method_preview(update, context, draft, AWAITING_PRICES)

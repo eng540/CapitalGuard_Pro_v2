@@ -590,6 +590,15 @@ class CreationService:
                 '_market_observation': {'observed_at': quote.observed_at.isoformat(), 'source': quote.source, 'band': band}}
 
 
+        plan_terms = kwargs.get('entry_plan_terms')
+        if plan_terms is not None:
+            if explicit_order != 'LIMIT':
+                raise RecommendationValidationError('منطقة الدخول والدخول الموزون لأوامر LIMIT فقط.')
+            _plan = self._plan_terms_or_raise(plan_terms)
+            if not self._approved_plan_levels(_plan, {**kwargs, 'side': side}):
+                raise RecommendationValidationError(
+                    'مستويات خطة الدخول لا تطابق الاتجاه والوقف والأهداف: الوقف خلف كل المستويات '
+                    'والأهداف أمامها كلها بحصص مذكورة مجموعها لا يتجاوز 100%.')
         self.validate_recommendation_data(side, effective_entry, stop_loss, targets)
         await self._require_valid_stop_entry(order_type, side, asset, market, effective_entry)
         selected_channels = set(kwargs.get("target_channel_ids") or set())
@@ -622,21 +631,62 @@ class CreationService:
             "leverage_x": kwargs.get("leverage_x"),
             "valid_until": _valid_until.astimezone(timezone.utc).isoformat() if _valid_until else None,
             "notes": kwargs.get("notes") or "",
+            **({"entry_plan_terms": plan_terms} if plan_terms is not None else {}),
         }
 
     # --- MAIN ENTRY POINT (Analyst Creator) ---
     @staticmethod
     def _approved_plan_levels(plan, draft):
+        # Present-day zone/weighted plan, either market and either side.
+        # Every entry weight and target share must be stated (an unstated
+        # share is preserved upstream and refused here by name, never read
+        # as 0); stated totals may stay below 100 with the remainder of
+        # planned capital declared on the card, never normalized.
+        side = str(draft.get('side') or '').upper()
+        if side not in ('LONG', 'SHORT') or not plan.weights_stated:
+            return False
+        if any(leg.share <= 0 for leg in plan.legs):
+            return False
         levels = tuple(value for leg in plan.legs for value in (leg.price, leg.price_to) if value is not None)
         stop = Decimal(str(draft['stop_loss']))
-        targets = tuple((Decimal(str(t['price'])), Decimal(str(t['close_percent']))) for t in draft['targets'])
+        raw_targets = draft['targets']
+        if any(not isinstance(t, dict) or t.get('close_percent') is None for t in raw_targets):
+            return False
+        targets = tuple((Decimal(str(t['price'])), Decimal(str(t['close_percent']))) for t in raw_targets)
         written = _to_decimal(draft['entry'])
         scale = Decimal('0.00000001')
-        return (bool(targets) and written in levels and 0 < written < Decimal('1e12')
-                and written == written.quantize(scale) and 0 < stop < Decimal('1e12') and stop == stop.quantize(scale)
-                and all(0 < stop < entry for entry in levels)
-                and all(p.is_finite() and p > max(levels) and w.is_finite() and 0 < w <= 100 for p, w in targets)
-                and all(a[0] < b[0] for a, b in zip(targets, targets[1:])) and sum(w for _, w in targets) == 100)
+        def storable(v):
+            return v.is_finite() and 0 < v < Decimal('1e12') and v == v.quantize(scale)
+        if side == 'LONG':
+            geometry = (all(stop < entry for entry in levels)
+                        and all(p > max(levels) for p, _w in targets)
+                        and all(a[0] < b[0] for a, b in zip(targets, targets[1:])))
+        else:
+            geometry = (all(stop > entry for entry in levels)
+                        and all(p < min(levels) for p, _w in targets)
+                        and all(a[0] > b[0] for a, b in zip(targets, targets[1:])))
+        return (bool(targets) and written == plan.legs[0].price and storable(written) and storable(stop)
+                and all(storable(entry) for entry in levels) and geometry
+                and all(storable(p) and w.is_finite() and 0 < w <= 100
+                        and w == w.quantize(Decimal('0.01')) for p, w in targets)
+                and 0 < sum(w for _, w in targets) <= 100)
+
+    @staticmethod
+    def _plan_terms_or_raise(terms):
+        from capitalguard.domain.entry_plan import EntryPlan
+        try:
+            plan = EntryPlan.from_terms(terms['legs'], terms['close_interval_ms'], terms['close_inclusive'])
+        except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise RecommendationValidationError(
+                'خطة الدخول غير صالحة: منطقة واحدة 100% أو مستويات موزونة بحصص مذكورة '
+                'بدقة 0.01% ومجموعها لا يتجاوز 100% (الباقي معلن غير ممول).') from exc
+        if plan.as_terms() != terms:
+            raise RecommendationValidationError('خطة الدخول غير صالحة بصيغتها المرسلة. أعد المعاينة.')
+        if not plan.weights_stated:
+            raise RecommendationValidationError(
+                'حصة دخول غير مذكورة: اذكر حصة كل مستوى صراحة قبل الاعتماد؛ '
+                'غير المذكورة ليست صفراً ولن تُستبدل.')
+        return plan
 
     async def create_and_publish_recommendation_async(self, user_id: str, db_session: Session, *, _web_venue_market_quote: Optional[CardObservedQuote] = None,
             _web_market_confirmation_quote: Optional[CardObservedQuote] = None,
@@ -667,21 +717,32 @@ class CreationService:
             owner = getattr(getattr(self, 'alert_service', None), 'plan_evidence_owner', None)
             plan_review = _telegram_plan_review if type(_telegram_plan_review) is dict else {}
             _telegram_plan_revision = plan_review.get('revision')
-            if (not isinstance(owner, LivePlanEvidenceRegistry) or not spot_feed_enabled()
-                    or not user.is_active or not isinstance(_telegram_plan_revision, str) or not _telegram_plan_revision
-                    or plan_review.get('actor_id') != user.telegram_user_id
-                    or _telegram_plan_revision != kwargs.get('token') or kwargs.get('input_mode') != 'text_signal'
-                    or kwargs.get('market') != 'Spot' or kwargs.get('side') != 'LONG'
-                    or str(kwargs.get('order_type')).upper() != 'LIMIT'):
+            # Two reviewed surfaces, one contract: the Telegram preview review
+            # (actor + digest + token) or the signed Web/Mini App preview proof
+            # (already verified above; its content hash binds entry_plan_terms).
+            # Any Telegram authoring surface (text preview, quick line,
+            # editor, guided prices) whose exact terms were reviewed under
+            # the actor-bound token and digest.
+            telegram_reviewed = (
+                isinstance(_telegram_plan_revision, str) and bool(_telegram_plan_revision)
+                and plan_review.get('actor_id') == user.telegram_user_id
+                and _telegram_plan_revision == kwargs.get('token')
+                and plan_review.get('digest') == entry_plan_review_digest(kwargs))
+            web_reviewed = _review_proof is not None and not telegram_reviewed
+            market_name = {'SPOT': 'Spot', 'FUTURES': 'Futures'}.get(str(kwargs.get('market') or '').strip().upper())
+            if (not isinstance(owner, LivePlanEvidenceRegistry) or not user.is_active
+                    or market_name is None or (market_name == 'Spot' and not spot_feed_enabled())
+                    or str(kwargs.get('side') or '').upper() not in ('LONG', 'SHORT')
+                    or (market_name == 'Spot' and str(kwargs.get('side')).upper() != 'LONG')
+                    or str(kwargs.get('order_type')).upper() != 'LIMIT'
+                    or not (telegram_reviewed or web_reviewed)):
                 raise RecommendationValidationError('Structured entry needs the reviewed venue evidence scope.')
-            try:
-                plan = EntryPlan.from_terms(terms['legs'], terms['close_interval_ms'], terms['close_inclusive'])
-                if (plan.as_terms() != terms or plan_review.get('digest') != entry_plan_review_digest(kwargs)
-                        or not owner.supported(kwargs.get('market'), plan.close_interval_ms)
-                        or not self._approved_plan_levels(plan, kwargs)):
-                    raise ValueError('invalid terms or unavailable original evidence')
-            except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError) as exc:
-                raise RecommendationValidationError('The reviewed plan or ordered market source is not available.') from exc
+            plan = self._plan_terms_or_raise(terms)
+            if (not owner.supported(market_name, plan.close_interval_ms)
+                    or not self._approved_plan_levels(plan, kwargs)):
+                raise RecommendationValidationError('The reviewed plan or ordered market source is not available.')
+            if not telegram_reviewed:
+                _telegram_plan_revision = _review_proof.attempt_ref
 
         # تحضير البيانات
         entry = _to_decimal(kwargs['entry'])

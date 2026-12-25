@@ -114,7 +114,7 @@ async def test_invalid_shares_order_and_forged_transport_never_save(bot_preview)
     async with client(app) as cx:
         for fields in [
             {'entry': {'mode':'weighted','rows':[{'price':'95','share':'60'},{'price':'100','share':'40'}]}},
-            {'targets': [{'price':'120','share':'90'}]}, {'stop':'105'}, {'market':'Spot','side':'SHORT'},
+            {'targets': [{'price':'120','share':'60'},{'price':'130','share':'50'}]}, {'stop':'105'}, {'market':'Spot','side':'SHORT'},
             {'order_type':'FAKE'}, {'entry': {'mode':'weighted','rows':[{'price':'100','share':'0'},{'price':'95','share':'100'}]}},
             {'entry': {'mode':'range','price':'100','other':'100'}}, {'chat_id':123},
         ]:

@@ -142,11 +142,16 @@ def test_existing_writer_canonical_saved_events_survive_reload(plan_pg_session, 
     row = db.get(Recommendation, rec_id)
     assert row.entry_plan_terms == PLAN.as_terms() and row.entry == 100  # written scalar is never rewritten
     assert row.status.value == 'CLOSED' and row.open_size_percent == 0
-    assert recorded_recommendation_result(row) == (True, D('-17.9487') if both_before_stop else D('-5.0000'))
+    # Governing per-leg planned-capital accounting (PLANNED_PER_LEG_V1):
+    # both legs stop: .5*(-20%) + .5*(-15.7895%) = -17.8947; one leg
+    # funded 50%: .5*(.5*10% + .5*-20%) = -2.5000 of planned capital.
+    assert recorded_recommendation_result(row) == (True, D('-17.8947') if both_before_stop else D('-2.5000'))
     final = [ev for ev in row.events if ev.event_type == 'FINAL_CLOSE']
     assert len(final) == 1
     assert final[0].event_data['cancelled_entry_legs'] == ([] if both_before_stop else [1])
     assert final[0].event_data['funded_share'] == ('100' if both_before_stop else '50')
+    assert final[0].event_data['result_capital_basis'] == 'PLANNED'
+    assert final[0].event_data['result_accounting'] == 'PLANNED_PER_LEG_V1'
     assert not service._stage_ordered_entry_plan_locked(db, service.repo.get_for_update(db, rec_id), revision, (*events, *events))
     assert not service._stage_ordered_entry_plan_locked(db, service.repo.get_for_update(db, rec_id), revision, (replace(SECOND, position=6),))
     db.rollback()
@@ -278,7 +283,7 @@ async def test_verified_point_series_flows_through_existing_cut_and_locked_write
     assert await service.stage_native_stage_b(db, rec_id, **request)
     db.commit()
     row = db.get(Recommendation, rec_id)
-    assert recorded_recommendation_result(row) == (True, D('-17.9487'))
+    assert recorded_recommendation_result(row) == (True, D('-17.8947'))  # per-leg planned basis
     assert [ev.event_type for ev in row.events] == ['CREATED_PENDING', 'ACTIVATED', 'ENTRY_LEG_FILLED', 'FINAL_CLOSE']
     assert not await service.stage_native_stage_b(db, rec_id, **request)
 
@@ -411,7 +416,8 @@ def test_passive_frame_rejects_nonfinal_malformed_and_wrong_stream(changes):
 
 
 def _point(seq, when, price):
-    return {'agg_id': seq, 'venue_ts': when, 'price': float(price), 'plan_price': str(price), 'symbol': 'BNBUSDT'}
+    return {'agg_id': seq, 'venue_ts': when, 'price': float(price), 'plan_price': str(price), 'symbol': 'BNBUSDT',
+            'plan_first_trade_id': seq * 2, 'plan_last_trade_id': seq * 2 + 1}
 
 
 @pytest.mark.asyncio
@@ -670,7 +676,7 @@ async def test_real_review_creation_commits_venue_cut_then_existing_writer_for_l
     db.commit()
     projected = creator.repo._to_entity_from_user_trade(follower)
     card = await build_trade_card_text(projected, 'CapitalGuardTest', raise_on_error=True)
-    assert 'متابعة خطة المصدر' in card and 'العائد السعري الموزون' in card and '-18.97%' in card
+    assert 'متابعة خطة المصدر' in card and 'العائد السعري الموزون' in card and '-18.92%' in card
     assert '97.5' in card and '100%' in card
     deliveries = db.query(PublicationDelivery).filter_by(recommendation_id=rec_id, operation='UPDATE').all()
     assert [entry.telegram_channel_id for entry in deliveries] == [-1025]
@@ -685,16 +691,17 @@ def test_dynamic_scope_reuses_duplicate_keys_caps_pressure_and_preserves_existin
         ['AAAUSDT', 'BBBUSDT', 'CCCUSDT', 'DDDUSDT', 'EEEUSDT'], 1)]
     candidates += [dict(id=6, plan_scope=('Spot', 'AAAUSDT', 60_000)),
                    dict(id=7, plan_scope=('Futures', 'AAAUSDT', 60_000))]
-    assert registry.reconcile(candidates, spot_feed_available=False) == frozenset()
+    # Spot feed off admits only the Futures scope now; it is retained after.
+    assert registry.reconcile(candidates, spot_feed_available=False) == frozenset({('Futures', 'AAAUSDT', '1m')})
     offered = registry.reconcile(candidates, spot_feed_available=True)
-    assert len(offered) == 4 and registry.capped_count == 1
+    assert len(offered) == 4 and registry.capped_count == 2
     first = registry.for_item(1)
     assert first is not None and first is registry.for_item(6)
-    assert registry.for_item(5) is None and registry.for_item(7) is None
+    assert registry.for_item(5) is None and registry.for_item(7) is not None
     registry.reconcile(candidates[1:], spot_feed_available=True)
     assert registry.for_item(6) is first  # Removing an overlapping claimant does not churn its provider stream.
     offer_after = registry.reconcile([c for c in candidates if c['id'] not in {1, 6}], spot_feed_available=True)
-    assert ('AAAUSDT', '1m') not in offer_after and ('EEEUSDT', '1m') in offer_after and registry.capped_count == 0
+    assert ('Spot', 'AAAUSDT', '1m') not in offer_after and ('Spot', 'DDDUSDT', '1m') in offer_after and registry.capped_count == 1
 
 
 def test_target_before_any_fill_holds_then_later_touch_does_not_erase_that_prefix():

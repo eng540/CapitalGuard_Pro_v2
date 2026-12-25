@@ -36,6 +36,16 @@ export function reviewDisplayIssues(preview: CoreAnalystRecommendationPreview, s
   if (!marketKnown) issues.push("السوق");
   if (preview.side !== "LONG" && preview.side !== "SHORT") issues.push("الاتجاه");
   if (!orderKnown || !decimal(preview.entry)) issues.push("نوع الدخول أو سعره");
+  const planLegs = preview.entry_plan_terms?.legs;
+  if (preview.entry_plan_terms != null) {
+    if (!Array.isArray(planLegs) || !planLegs.length || planLegs.length > 12
+        || planLegs.some(leg => !decimal(leg?.price)
+          || (leg.price_to != null && !decimal(leg.price_to))
+          || (leg.weight != null && !decimal(leg.weight)))
+        || (planLegs.length === 1 && planLegs[0].price_to == null)
+        || (planLegs.length > 1 && planLegs.some(leg => leg.price_to != null || leg.weight == null)))
+      issues.push("شروط منطقة/مستويات الدخول الموقّعة");
+  }
   if (!decimal(preview.stop_loss)) issues.push("وقف الخسارة");
   if (!Array.isArray(preview.targets) || !preview.targets.length) issues.push("الأهداف");
   else preview.targets.forEach((row, i) => {
@@ -104,6 +114,24 @@ export function AnalystCreationReview({ preview, headingRef, liveExact, delta, e
       {marketOrder ? <ReviewFact label="الانزلاق المسموح">{decimal(preview.market_slippage_pct) ? <bdi>{preview.market_slippage_pct}%</bdi> : unavailable}</ReviewFact> : null}
     </dl>
     {preview.order_type === "STOP_MARKET" ? <p className="rounded-lg bg-background/55 px-3 py-2 text-xs text-muted-foreground">سعر التفعيل شرط لبدء أمر الوقف، وليس سعر التنفيذ الفعلي. قد يختلف السعر الفعلي عنه بعد التفعيل؛ لا تنفّذ المعاينة تداولاً.</p> : null}
+    {Array.isArray(preview.entry_plan_terms?.legs) && preview.entry_plan_terms.legs.length ? (() => {
+      const legs = preview.entry_plan_terms.legs;
+      const zone = legs.length === 1 && legs[0].price_to != null;
+      const total = legs.reduce((sum, leg) => sum + (decimal(leg.weight) ? Number(leg.weight) : 0), 0);
+      const remainder = Number((100 - total).toFixed(6));
+      return <div className="min-w-0 space-y-2">
+        <h3 className="font-semibold">{zone ? "منطقة الدخول الموقّعة" : "مستويات الدخول الموزونة الموقّعة"}</h3>
+        <ol className="space-y-1.5" aria-label="شروط الدخول الموقّعة">{legs.map((leg, index) => <li key={index} className="grid grid-cols-[auto_minmax(0,1fr)_auto] gap-2 rounded-lg bg-background/55 px-3 py-1.5 tabular-nums [overflow-wrap:anywhere]">
+          <span className="text-muted-foreground">{zone ? "منطقة" : `مستوى ${index + 1}`}</span>
+          <span>السعر: <Value value={decimal(leg.price) ? leg.price : null}/>{leg.price_to != null ? <> إلى <Value value={decimal(leg.price_to) ? leg.price_to : null}/></> : null}</span>
+          <span>الحصة: {decimal(leg.weight) ? <bdi>{leg.weight}%</bdi> : "غير مذكورة"}</span>
+        </li>)}</ol>
+        <p className="rounded-lg bg-background/55 px-3 py-2 text-xs text-muted-foreground">
+          {zone ? "المنطقة أمر واحد 100% عند أول حافة ملموسة، بلا تقسيم ولا متوسط."
+            : <>مجموع حصص الدخول: <bdi>{total}%</bdi>{remainder > 0 ? <> · الباقي غير الممول المعلن: <bdi>{remainder}%</bdi> من رأس المال المخطط، بلا تطبيع.</> : " · الحصص كاملة."} النتيجة على رأس المال المخطط.</>}
+        </p>
+      </div>;
+    })() : null}
     <div className="grid gap-3 sm:grid-cols-2">
       <div className="min-w-0 space-y-2">
         <h3 className="font-semibold">الأهداف وحصصها</h3>

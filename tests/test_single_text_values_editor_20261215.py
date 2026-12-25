@@ -48,14 +48,15 @@ async def test_single_prompt_validates_and_renders_all_fields_without_replay(mon
     assert draft['leverage']==7 and not draft.get('entry_resolved_from_market')
     card=ctx.bot.edit_message_text.await_args.kwargs['text']
     assert '10 (60%) | 9 (40%)' in card and 'إغلاق شمعة 1h دون' in card and '33.33%' in card and '&lt;fixture&gt;' in card
-    assert any('مصدر الأدلة غير متاح' in reason for reason in tsh.preview_blockers(draft))
-    assert not any(':ok:' in b.callback_data for row in tsh.preview_keyboard(draft).inline_keyboard for b in row)
+    # Futures weighted plans are approvable now (ordered aggTrade evidence).
+    assert tsh.preview_blockers(draft) == []
+    assert any(':ok:' in b.callback_data for row in tsh.preview_keyboard(draft).inline_keyboard for b in row)
     await submit(ctx,raw)
     assert ctx.bot.edit_message_text.await_count==1
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('raw', ['entry=10@60 9@30', 'targets=12@20 14@70', 'targets=14@50 12@50',
+@pytest.mark.parametrize('raw', ['entry=10@60 9@50', 'targets=12@60 14@50', 'targets=14@50 12@50',
                                    'entry=9@50 10@50', 'entry=10@50 9@50\nstop=9.5',
                                    'stop_condition=1h or touch', 'leverage=7\nmarket=spot',
                                    'asset=LINKUSDT\nasset=ETHUSDT', 'card_message_id=5'])
@@ -140,9 +141,9 @@ async def test_advanced_plan_is_not_flattened_and_can_be_deliberately_replaced(m
         targets=[{'price': 12, 'close_percent':100}]), 13, None)
     original['order_type'] = 'LIMIT'
     assert '9 | 10' in tsh.render_preview_card(original) and 'إغلاق شمعة 1h' in tsh.render_preview_card(original)
-    assert tsh.preview_blockers(original)
+    assert tsh.preview_blockers(original) == []
     edited = tsh._apply_values_text(original, 'notes=keep this as a range')
-    assert edited['entry_high'] == 10 and edited['stop_close'] == '1h' and tsh.preview_blockers(edited)
+    assert edited['entry_high'] == 10 and edited['stop_close'] == '1h' and tsh.preview_blockers(edited) == []
     block_review = AsyncMock()
     monkeypatch.setattr(ch, 'show_review_card', block_review)
     approval = ch.text_signal_approve_entry
@@ -151,7 +152,8 @@ async def test_advanced_plan_is_not_flattened_and_can_be_deliberately_replaced(m
     trigger = NS(data=f'txtrec:ok:{edited["pid"]}', answer=AsyncMock(), edit_message_text=AsyncMock())
     ctx = NS(user_data={tsh.PREVIEW_KEY: edited})
     await approval(NS(callback_query=trigger), ctx, None, None)
-    assert ch.DRAFT_KEY not in ctx.user_data and not block_review.called
+    assert ch.DRAFT_KEY in ctx.user_data and block_review.called
+    assert ctx.user_data[ch.DRAFT_KEY]['entry_plan_terms']['legs'][0]['price_to'] == '10'
     scalar = tsh._apply_values_text(edited, 'entry=9@100\nstop_condition=touch')
     assert 'entry_high' not in scalar and not scalar['stop_close'] and not tsh.preview_blockers(scalar)
     assert tsh.seed_draft_from_preview(scalar)['entry'] == Decimal(9)
@@ -253,7 +255,9 @@ async def test_real_single_truth_reader_to_initial_preview_preserves_plan(monkey
     if shape == 'unread_close':
         assert 'شرط الوقف غير مقروء' in body and tsh._value_terms(draft)['stop_condition'] is None
     assert tsh._plan_needs_review(draft) is (shape != 'plain')
-    assert any(':ok:' in b.callback_data for row in tsh.preview_keyboard(draft).inline_keyboard for b in row) is (shape == 'plain')
+    # Weighted/zone/close Futures plans carry an approve button now;
+    # only the unread stop condition still blocks approval.
+    assert any(':ok:' in b.callback_data for row in tsh.preview_keyboard(draft).inline_keyboard for b in row) is (shape != 'unread_close')
 
 
 @pytest.mark.asyncio
@@ -286,8 +290,11 @@ async def test_legacy_reader_adapter_retains_levels_and_flags_unrepresented_term
     monkeypatch.setattr(routing, 'route_text_ai_first_verified', AsyncMock(return_value=(reading, unread)))
     draft = await tsh.build_preview_from_text(raw, 3, 4, None)
     assert tsh._plan_needs_review(draft)
-    with pytest.raises(ValueError, match='ordered evidence source'):
-        tsh.seed_draft_from_preview(draft)
+    if kind.startswith('unread'):
+        with pytest.raises(ValueError, match='ordered evidence source'):
+            tsh.seed_draft_from_preview(draft)
+    else:
+        assert tsh.seed_draft_from_preview(draft)['entry_plan_terms']
     if kind == 'zone':
         assert draft['entry_high'] == 95
     if kind == 'close':
@@ -304,5 +311,6 @@ def test_range_can_be_edited_in_same_preview_without_flattening(monkeypatch):
     assert tsh._value_terms(edited)['entry'] == '9..10'
     assert '9–10' in tsh.render_preview_card(edited)
     assert tsh._plan_needs_review(edited)
-    with pytest.raises(ValueError, match='ordered evidence source'):
-        tsh.seed_draft_from_preview(edited)
+    seeded = tsh.seed_draft_from_preview(edited)
+    assert seeded['entry_plan_terms']['legs'] == [
+        {'kind': 'LIMIT', 'price': '9', 'weight': '100', 'price_to': '10'}]

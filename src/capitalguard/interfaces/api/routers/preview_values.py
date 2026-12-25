@@ -103,7 +103,7 @@ def _number(value):
 def form_snapshot(preview):
     base = editor._value_terms(preview)
     levels = preview.get("entry_terms") or []
-    if len(levels) == 2 and all(isinstance(x, dict) and not x.get("price_to") for x in levels):
+    if len(levels) > 1 and all(isinstance(x, dict) and not x.get("price_to") for x in levels):
         entry = {"mode": "weighted", "rows": [{"price": _number(x.get("price")), "share": _number(x.get("weight"))} for x in levels]}
     elif len(levels) == 1 and isinstance(levels[0], dict) and levels[0].get("price_to") is not None:
         entry = {"mode": "range", "price": _number(levels[0].get("price")), "other": _number(levels[0]["price_to"])}
@@ -160,8 +160,8 @@ def _form_changes(fields):
                 if any(not item or ".." in item or "@" in item for item in values):
                     raise ValueError(_VALUE_ERROR)
                 parts[key] = "..".join(values)
-            elif mode == "weighted" and set(value) == {"mode", "rows"} and isinstance(value["rows"], list) and len(value["rows"]) == 2:
-                parts[key] = _levels(value["rows"], 2)
+            elif mode == "weighted" and set(value) == {"mode", "rows"} and isinstance(value["rows"], list) and 2 <= len(value["rows"]) <= 12:
+                parts[key] = _levels(value["rows"], 12)
             else:
                 raise ValueError(_VALUE_ERROR)
         elif key == "targets":
