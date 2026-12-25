@@ -235,3 +235,20 @@ def test_web_verified_partial_preserved_under_ambiguous_event():
     assert q["availability"] == "PARTIAL_REALIZED_ONLY"
     assert q["pnl_pct"] is not None and q["residual_pct"] is not None
     assert q["equal_split_scenario"] is None
+
+
+def test_web_unverifiable_full_close_fails_closed_not_partial():
+    import types
+    from decimal import Decimal
+    from capitalguard.application.services.historical_web_intake_service import HistoricalWebIntakeService
+    signal = types.SimpleNamespace(entry=Decimal("100"), stop_loss=Decimal("95"), side="LONG",
+                                   targets=[{"price": "110", "close_percent": 50},
+                                            {"price": "120", "close_percent": 50}])
+    def ev(kind, price):
+        return types.SimpleNamespace(replay_run_id=3, event_type=kind, replay_status="VERIFIED",
+                                     event_timestamp=None, price=Decimal(price), event_data=None)
+    run = types.SimpleNamespace(id=3, status="COMPLETED_UNVERIFIABLE", coverage_status="FULL")
+    q = HistoricalWebIntakeService._qualified_result(
+        signal, [ev("ACTIVATED", "100"), ev("TP1", "110"), ev("TP2", "120")], run)
+    assert q["status"] == "CLOSED_UNVERIFIABLE" and q["denominator"] == 0
+    assert q["availability"] == "UNVERIFIABLE" and q["pnl_pct"] is None

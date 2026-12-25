@@ -27,17 +27,17 @@ describe("Forward Results Inspector recorded counts", () => {
     const { rerender } = render(<IntakeBatchView batch={batch} report={partial} onRefresh={vi.fn()}/>);
     expect(screen.getByText("سجلات الأدلة: غير متاح")).toBeTruthy();
     expect(screen.getByText("إشارات مستخرجة: 0")).toBeTruthy();
-    expect(screen.getByText("أحداث المحاكاة: غير متاح")).toBeTruthy();
+    expect(screen.getByText("أحداث التشغيلات الحاكمة: غير متاح")).toBeTruthy();
     expect(screen.getByText("أحداث موثقة: 2")).toBeTruthy();
-    expect(screen.getByText("أحداث مسجّلة: غير متاح · موثقة: غير متاح")).toBeTruthy();
-    expect(screen.getByText(/آخر حدث في السجل: غير متاح/)).toBeTruthy();
+    expect(screen.getByText("أحداث التشغيل الحاكم: غير متاح · موثقة: غير متاح")).toBeTruthy();
+    expect(screen.getByText(/آخر حدث في التشغيل الحاكم: غير متاح/)).toBeTruthy();
     expect(screen.getByText("يحتاج إكمال: غير متاح")).toBeTruthy();
     const zero = { ...report, counts: { evidence_records: 0, historical_signals: 0, replay_events: 0, verified_replay_events: 0 },
       signals: [{ ...signal, events: 0, verified_events: "0" }] };
     rerender(<IntakeBatchView batch={{ ...batch, total_records: 0 }} report={zero} onRefresh={vi.fn()}/>);
     expect(screen.getByText("سجلات الأدلة: 0")).toBeTruthy();
-    expect(screen.getByText("أحداث مسجّلة: 0 · موثقة: 0")).toBeTruthy();
-    expect(screen.getByText(/آخر حدث في السجل: لا أحداث مسجّلة/)).toBeTruthy();
+    expect(screen.getByText("أحداث التشغيل الحاكم: 0 · موثقة: 0")).toBeTruthy();
+    expect(screen.getByText(/آخر حدث في التشغيل الحاكم: لا أحداث مسجّلة/)).toBeTruthy();
     expect(screen.getByText("يحتاج إكمال: 0")).toBeTruthy();
     expect(retry).not.toHaveBeenCalled();
   });
@@ -137,6 +137,32 @@ describe("Forward Results Inspector F qualified face", () => {
         residual_pct: "50.00", availability: "PARTIAL_REALIZED_ONLY" } }] }} onRefresh={vi.fn()}/>);
     expect(screen.getByText(/جزئية · أُغلق 50\.00% · المحقّق \+7\.50% · المتبقي 50\.00% مفتوح/)).toBeTruthy();
     expect(screen.queryByText(/مغلقة كلياً/)).toBeNull();
+  });
+
+  it("archival ambiguity never stains a sound governing result; inferred governing stays unclosed", () => {
+    const sound = { ...report, counts: { replay_events: 2, verified_replay_events: 2, archival_replay_events: 1 },
+      signals: [{ ...signal, side: "LONG", replay_status: "COMPLETED", coverage_status: "FULL",
+        lifecycle_status: "CLOSED_TARGETS", events: 2, verified_events: 2, archival_events: 1,
+        qualified_result: { status: "CLOSED_TARGETS", pnl_pct: "10.00", realized_pct: "100.00", residual_pct: "0.00", availability: "MEASURED" },
+        timeline: [
+          { event_type: "ACTIVATED", replay_status: "VERIFIED", governing: true },
+          { event_type: "TP1", replay_status: "VERIFIED", governing: true },
+          { event_type: "AMBIGUOUS", replay_status: "AMBIGUOUS", governing: false,
+            event_timestamp: "2026-12-20T00:00:00Z" }] }] };
+    const { container, unmount } = render(<IntakeBatchView batch={batch} report={sound} onRefresh={vi.fn()}/>);
+    expect(container.textContent).toContain("مغلقة كلياً");
+    expect(container.textContent).not.toContain("تعذر حسم نتيجة المحاكاة");
+    expect(container.textContent).toContain("أحداث أرشيفية");
+    unmount();
+    const inferred = { ...report, signals: [{ ...signal, side: "LONG", replay_status: "COMPLETED",
+      coverage_status: "FULL", lifecycle_status: "AMBIGUOUS", events: 2, verified_events: 1,
+      qualified_result: { status: "CLOSED_UNVERIFIABLE", pnl_pct: null, denominator: 0 },
+      timeline: [
+        { event_type: "ACTIVATED", replay_status: "VERIFIED", governing: true },
+        { event_type: "TP1", replay_status: "INFERRED", governing: true }] }] };
+    const view2 = render(<IntakeBatchView batch={batch} report={inferred} onRefresh={vi.fn()}/>);
+    expect(view2.container.textContent).not.toContain("مغلقة كلياً");
+    expect(view2.container.textContent).toContain("إغلاق غير مؤكد");
   });
 
   it("never headlines a partial or failed governing replay as closed", () => {
