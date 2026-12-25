@@ -349,8 +349,6 @@ class BoundedLivePlanEvidence:
         if ctrl in {'plan_connection_lost', 'resync_start'}:
             self._attempt_conflict = False
             self._attempt_corroborated = set()
-        self._conflict_seq = None
-        self._attempt_corroborated = set()
             self._recovering = bool(self._points)
             self._live_received = False
             return
