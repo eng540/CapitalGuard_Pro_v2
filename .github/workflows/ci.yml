@@ -171,7 +171,7 @@ jobs:
     runs-on: ubuntu-latest
     # Calibration 2026-12-26: step timeouts below sum to a bounded job;
     # the job itself is capped so a hang anywhere fails named, not forever.
-    timeout-minutes: 45
+    timeout-minutes: 40
     services:
       postgres:
         image: public.ecr.aws/docker/library/postgres:16  # Docker Hub anonymous pulls are rate-limited (429/auth) on shared runners; ECR Public hosts the official docker/library mirror
