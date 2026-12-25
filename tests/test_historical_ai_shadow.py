@@ -299,7 +299,7 @@ def _run_handler(monkeypatch, mode, failure_class=None, decision_override=None, 
     context = SimpleNamespace(user_data={}, job_queue=JQ())
 
     async def go():
-        await raw(update, context, db_session=object(), db_user=SimpleNamespace(id=3))
+        await raw(update, context, db_session=SimpleNamespace(get=lambda *a, **k: None, rollback=lambda: None, commit=lambda: None), db_user=SimpleNamespace(id=3))
         await asyncio.sleep(0)
         await asyncio.sleep(0)
 

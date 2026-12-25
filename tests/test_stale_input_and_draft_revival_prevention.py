@@ -133,9 +133,16 @@ def _text_input(ctx, text="stray words"):
     return life
 
 
-def test_control_stray_text_edits_the_old_record_without_a_cancel():
-    life = _text_input(_mgmt_ctx())
-    life.update_entry_and_notes_async.assert_awaited_once()  # documents the pre-fix hazard path
+def test_control_stray_text_stages_without_writing_until_confirm():
+    # Package D edit contract: a stray reply to a live prompt only
+    # stages old -> new for confirmation; nothing is written until
+    # the analyst confirms, and cancelling changes nothing.
+    ctx = _mgmt_ctx()
+    life = _text_input(ctx)
+    life.update_entry_and_notes_async.assert_not_awaited()
+    state = ctx.user_data[ch.LAST_INPUT_STATE_KEY]
+    assert state["pending"] == {"kind": "notes", "value": "stray words"}
+    assert state["rec_id"] == 4242 and state.get("edit_token")
 
 
 def test_cancel_command_clears_the_pending_input_so_stray_text_edits_nothing():
@@ -250,13 +257,18 @@ def _reply_path(ctx, text="new notes"):
     return life
 
 
-def test_reply_to_the_edit_prompt_still_applies_through_the_group2_fallback():
+def test_reply_to_the_edit_prompt_still_stages_through_the_group2_fallback():
     state = {"action": "edit_notes", "rec_id": 4242, "chat_id": 1, "message_id": 2, "ts": time.time()}
     ctx = SimpleNamespace(user_data={ch.AWAITING_INPUT_KEY: dict(state), ch.LAST_INPUT_STATE_KEY: dict(state)},
                           application=_live_app(), bot=SimpleNamespace(username="b"))
     life = _reply_path(ctx)
-    life.update_entry_and_notes_async.assert_awaited_once()
-    assert life.update_entry_and_notes_async.await_args.args[0] == 4242
+    # Group-2 fallback still reaches the edit prompt, but package D
+    # stages for confirmation instead of writing directly.
+    life.update_entry_and_notes_async.assert_not_awaited()
+    staged = ctx.user_data[ch.LAST_INPUT_STATE_KEY]
+    assert staged["rec_id"] == 4242
+    assert staged["pending"] == {"kind": "notes", "value": "new notes"}
+    assert staged.get("edit_token")
 
 
 def test_management_timeout_cleanup_keeps_last_input_state_for_the_reply_path():

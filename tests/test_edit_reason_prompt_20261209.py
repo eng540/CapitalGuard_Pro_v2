@@ -1,5 +1,6 @@
-"""Owner item 4 (v4.1 4e-7): after «تعديل» the draft card is followed by ONE optional prompt «اكتب سبب التعديل (اختياري) أو تجاوز».
-A reply is stored as the reason, the skip button stores it empty, and the reason reaches the edit log written by record_forward_edit.
+"""After «تعديل» the draft card is followed by ONE mandatory documented-correction prompt.
+A reply is stored as the reason and reaches the edit log written by record_forward_edit;
+the old skip button is refused, never stored empty.
 Real handlers throughout (press, draft, reply handler, callback, log writer); only the Telegram transport is faked."""
 import asyncio
 from datetime import datetime, timezone
@@ -37,11 +38,10 @@ def _reply(ctx, prompt_id, text):
     asyncio.run(tsh.text_signal_correction(SimpleNamespace(message=msg), ctx))
 
 
-def test_press_sends_the_draft_then_one_optional_prompt_with_a_skip_button():
+def test_press_sends_the_draft_then_one_mandatory_prompt_without_skip():
     ctx, p, *_rest, sent = _press()
-    assert len(sent) == 2 and "اكتب سبب التعديل (اختياري) أو تجاوز" in sent[1][0]
-    data = [b.callback_data for row in sent[1][1]["reply_markup"].inline_keyboard for b in row]
-    assert data == [f"txtrec:skip:{p['pid']}"]
+    assert len(sent) == 2 and "سبب التصحيح الموثق" in sent[1][0] and "(إلزامي)" in sent[1][0]
+    assert "reply_markup" not in sent[1][1]  # no skip button: the reason is mandatory
     assert tsh._EDIT_REGISTRY[(5, 102)] == {"pid": p["pid"], "field": "edit_reason"}
 
 
@@ -55,15 +55,14 @@ def test_a_reply_is_stored_and_reaches_the_edit_log():
     assert batch.metadata_json["edit_log"][0]["reason"] == "دخلت السوق قبل الإشارة"
 
 
-def test_skip_stores_it_empty_and_the_log_has_no_reason():
+def test_old_skip_button_is_refused_and_the_prompt_stays():
     ctx, p, batch, session, sent = _press()
     q = SimpleNamespace(data=f"txtrec:skip:{p['pid']}", answer=AsyncMock(),
                         message=SimpleNamespace(chat_id=5, message_id=102, delete=AsyncMock()))
     asyncio.run(tsh.text_signal_callback(SimpleNamespace(callback_query=q), ctx))
-    assert p["edit_reason"] == "" and (5, 102) not in tsh._EDIT_REGISTRY
-    q.message.delete.assert_awaited()
-    assert hfh.record_forward_edit(session, SimpleNamespace(id=1), p) is True
-    assert "reason" not in batch.metadata_json["edit_log"][0]            # the edit is never blocked by a missing reason
+    assert "edit_reason" not in p and (5, 102) in tsh._EDIT_REGISTRY
+    assert q.answer.call_args.kwargs.get("show_alert") is True
+    q.message.delete.assert_not_awaited()
 
 
 def test_a_long_reason_is_cut_at_500_and_a_blank_reply_is_refused_without_losing_the_prompt():

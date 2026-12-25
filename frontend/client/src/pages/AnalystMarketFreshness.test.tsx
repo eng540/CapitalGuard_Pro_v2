@@ -197,13 +197,13 @@ it("moves a fresh signed review before the same confirm control, and focuses its
   const confirm = screen.getByRole("button", { name: "تأكيد وإنشاء" }) as HTMLButtonElement;
   expect(confirm.disabled).toBe(true);
   fireEvent.click(screen.getByRole("button", { name: "معاينة آمنة" }));
-  const review = screen.getByRole("region", { name: "تفاصيل معاينة Core" });
+  const review = screen.getByRole("region", { name: "تفاصيل المعاينة" });
   const heading = screen.getByRole("heading", { name: "مراجعة التوصية قبل النشر" });
   expect(review.contains(confirm)).toBe(true);
   expect(review.textContent).toMatch(/110.*Fixture channel/);
-  expect(within(review).getByText("نوع الدخول").nextElementSibling?.textContent).toBe("بسعر السوق");
+  expect(within(review).getByText("نوع الدخول").nextElementSibling?.textContent).toBe("MARKET");
   expect(within(review).getByText("سعر المعاينة الموقّع")).toBeTruthy();
-  expect(review.textContent).not.toMatch(/Entry Type|\bMARKET\b/);
+  expect(review.textContent).toContain("MARKET"); // 2k English financial terms
   expect(document.activeElement).toBe(heading);
   expect(confirm.disabled).toBe(false);
   expect(h.noop).toHaveBeenCalledOnce(); // Preview only; focus never commits.
@@ -221,10 +221,10 @@ it("moves focus from the signed review to a channel without changing its selecti
   fireEvent.click(screen.getByRole("button", {name:"تغيير القنوات"}));
   expect(document.activeElement).toBe(channel);
   expect(channel.checked).toBe(true);
-  expect(screen.getByRole("region", {name:"تفاصيل معاينة Core"})).toBeTruthy();
+  expect(screen.getByRole("region", {name:"تفاصيل المعاينة"})).toBeTruthy();
   expect(h.noop).not.toHaveBeenCalled();
   fireEvent.click(channel);
-  expect(screen.queryByRole("region", {name:"تفاصيل معاينة Core"})).toBeNull();
+  expect(screen.queryByRole("region", {name:"تفاصيل المعاينة"})).toBeNull();
   expect((screen.getByRole("button", {name:"تأكيد وإنشاء"}) as HTMLButtonElement).disabled).toBe(true);
   expect(h.noop).not.toHaveBeenCalled();
 });
@@ -363,9 +363,9 @@ it("never replaces a manually entered asset when a market's suggestions arrive o
   h.assets = [{symbol:"SOLUSDT"}];
   view.rerender(<AnalystWorkspace/>);
   expect(asset.value).toBe("ADAUSDT");
-  expect(screen.getByRole("region", {name:"تفاصيل معاينة Core"})).toBeTruthy();
+  expect(screen.getByRole("region", {name:"تفاصيل المعاينة"})).toBeTruthy();
   fireEvent.change(asset, {target:{value:"SOLUSDT"}});
-  expect(screen.queryByRole("region", {name:"تفاصيل معاينة Core"})).toBeNull();
+  expect(screen.queryByRole("region", {name:"تفاصيل المعاينة"})).toBeNull();
   expect(h.noop).toHaveBeenCalledOnce();
 });
 
@@ -381,10 +381,10 @@ it("shows the authoritative LIMIT expiry and expected pending start without impl
   expect(screen.getByText("المعاينة لا تحفظ توصية")).toBeTruthy();
   expect(screen.getByText(/حالة البدء المتوقعة بعد التأكيد: معلّقة/)).toBeTruthy();
   expect(screen.getByText(expiry).getAttribute("datetime")).toBe(expiry);
-  const review = screen.getByRole("region", {name:"تفاصيل معاينة Core"});
-  expect(within(review).getByText("نوع الدخول").nextElementSibling?.textContent).toBe("بسعر محدد");
+  const review = screen.getByRole("region", {name:"تفاصيل المعاينة"});
+  expect(within(review).getByText("نوع الدخول").nextElementSibling?.textContent).toBe("LIMIT");
   expect(within(review).getByText("سعر الدخول")).toBeTruthy();
-  expect(review.textContent).not.toMatch(/Entry Type|\bLIMIT\b/);
+  expect(review.textContent).toContain("LIMIT");
   expect(screen.getByRole("button", {name:"تأكيد وإنشاء"}).hasAttribute("disabled")).toBe(false);
   act(() => vi.advanceTimersByTime(600_001));
   expect(screen.getByRole("button", {name:"تأكيد وإنشاء"}).hasAttribute("disabled")).toBe(true);
@@ -400,10 +400,10 @@ it.each([
   fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
   const field = name === "target" ? screen.getByPlaceholderText("هدف 1") :
     name === "share" ? screen.getByPlaceholderText("نسبة %") :
-    name === "leverage" ? screen.getByLabelText("الرافعة · Futures فقط") : screen.getByLabelText(name);
+    name === "leverage" ? screen.getByLabelText("Leverage · Futures فقط") : screen.getByLabelText(name);
   h.noop.mockClear();
   fireEvent.change(field, {target:{value:changed}});
-  expect(screen.queryByRole("region", {name:"تفاصيل معاينة Core"})).toBeNull();
+  expect(screen.queryByRole("region", {name:"تفاصيل المعاينة"})).toBeNull();
   const confirm = screen.getByRole("button", {name:"تأكيد وإنشاء"}) as HTMLButtonElement;
   fireEvent.click(confirm);
   fireEvent.change(field, {target:{value:original}});
@@ -423,7 +423,7 @@ it("discards a preview response overtaken by edits, even if the values are resto
   fireEvent.change(stop, {target:{value:"90"}});
   h.noop.mockClear();
   act(() => h.resolvePreview?.());
-  expect(screen.queryByRole("region", {name:"تفاصيل معاينة Core"})).toBeNull();
+  expect(screen.queryByRole("region", {name:"تفاصيل المعاينة"})).toBeNull();
   expect(screen.getByText(/أُلغيت المعاينة بعد تغيير المدخلات/)).toBeTruthy();
   fireEvent.click(screen.getByRole("button", {name:"تأكيد وإنشاء"}));
   expect(h.noop).not.toHaveBeenCalled();
@@ -439,7 +439,7 @@ it.each(["asset", "market", "side", "order", "channel"])("invalidates MARKET rev
   if (field === "side") fireEvent.click(screen.getByRole("radio", {name:"SHORT"}));
   if (field === "order") fireEvent.click(screen.getByRole("radio", {name:"LIMIT"}));
   if (field === "channel") fireEvent.click(screen.getByRole("checkbox", {name:"Fixture channel"}));
-  expect(screen.queryByRole("region", {name:"تفاصيل معاينة Core"})).toBeNull();
+  expect(screen.queryByRole("region", {name:"تفاصيل المعاينة"})).toBeNull();
   fireEvent.click(screen.getByRole("button", {name:"تأكيد وإنشاء"}));
   expect(h.noop).not.toHaveBeenCalled();
 });
@@ -456,7 +456,7 @@ it("requires a new LIMIT preview after a manual entry edit is reverted", () => {
   h.noop.mockClear();
   fireEvent.change(entry, {target:{value:"101"}});
   fireEvent.change(entry, {target:{value:"100"}});
-  expect(screen.queryByRole("region", {name:"تفاصيل معاينة Core"})).toBeNull();
+  expect(screen.queryByRole("region", {name:"تفاصيل المعاينة"})).toBeNull();
   fireEvent.click(screen.getByRole("button", {name:"تأكيد وإنشاء"}));
   expect(h.noop).not.toHaveBeenCalled();
 });
@@ -471,15 +471,15 @@ it("keeps a matching STOP MARKET review confirmable until its signed expiry", ()
   fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
   const confirm = screen.getByRole("button", {name:"تأكيد وإنشاء"}) as HTMLButtonElement;
   expect(confirm.disabled).toBe(false);
-  const review = screen.getByRole("region", {name:"تفاصيل معاينة Core"});
-  expect(within(review).getByText("شراء").tagName).toBe("DD");
-  expect(within(review).getByText("نوع الدخول").nextElementSibling?.textContent).toBe("وقف بسعر السوق");
+  const review = screen.getByRole("region", {name:"تفاصيل المعاينة"});
+  expect(within(review).getByText("LONG").tagName).toBe("DD");
+  expect(within(review).getByText("نوع الدخول").nextElementSibling?.textContent).toBe("STOP_MARKET");
   expect(h.noop.mock.lastCall?.[0]).toMatchObject({ market: "Futures", side: "LONG", orderType: "STOP_MARKET" });
   expect(within(review).getByText("سعر التفعيل")).toBeTruthy();
-  expect(review.textContent).not.toMatch(/Entry Type|\bSTOP_MARKET\b/);
+  expect(review.textContent).toContain("STOP_MARKET");
   expect(within(review).getByText(/سعر التفعيل شرط لبدء أمر الوقف، وليس سعر التنفيذ الفعلي/)).toBeTruthy();
   expect(container.textContent).not.toMatch(/PENDING/);
-  expect(screen.getByRole("complementary", {name:"ملخص الإنشاء"}).textContent).toContain("BTCUSDT · عقود آجلة · شراء · وقف بسعر السوق");
+  expect(screen.getByRole("complementary", {name:"ملخص الإنشاء"}).textContent).toContain("BTCUSDT · Futures · LONG · STOP_MARKET");
   h.noop.mockClear();
   act(() => vi.advanceTimersByTime(2_000));
   expect(confirm.disabled).toBe(true);
@@ -500,7 +500,7 @@ it.each([false,true])("does not present delivery as current during a paused Outb
   h.pubRead = {fetchStatus:"paused"};
   const view = render(<AnalystWorkspace/>);
   const receipt = within(screen.getByText(`تم التأكيد: ${ref}`).closest("section")!);
-  expect(receipt.getByText(/حالة الإنشاء: QUEUED/)).toBeTruthy();
+  expect(receipt.getByText(/طلب نشرها في 1 قناة/)).toBeTruthy();
   expect(receipt.queryByText("متابعة التسليم لكل قناة")).toBeNull();
   expect(receipt.queryByText("Retained delivery channel")).toBeNull();
   expect(receipt.getByRole("status").textContent).toContain("قراءة حالة التسليم متوقفة مؤقتاً");
@@ -645,7 +645,7 @@ it("shows the whole signed review, in Arabic, without guessing risk or targets",
   fireEvent.change(screen.getAllByPlaceholderText("نسبة %")[1], {target:{value:"64.5"}});
   fireEvent.change(screen.getByLabelText("ملاحظة اختيارية"), {target:{value:notes}});
   fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
-  const review = within(screen.getByRole("region", {name:"تفاصيل معاينة Core"}));
+  const review = within(screen.getByRole("region", {name:"تفاصيل المعاينة"}));
   const targets = review.getByRole("list", {name:"الأهداف بترتيب المعاينة"});
   expect(within(targets).getAllByRole("listitem").map(item => item.textContent)).toEqual([
     "هدف 1السعر: 110.00الحصة: 35.5%", "هدف 2السعر: 126.75الحصة: 64.5%",
@@ -657,7 +657,7 @@ it("shows the whole signed review, in Arabic, without guessing risk or targets",
   expect(review.getByRole("button", {name:"تأكيد وإنشاء"}).hasAttribute("disabled")).toBe(false);
   expect(h.noop).toHaveBeenCalledTimes(1);
   fireEvent.click(review.getByRole("button", {name:"تعديل الشروط"}));
-  expect(document.activeElement).toBe(screen.getByRole("heading", {name:"الأصل والسوق"}));
+  expect(document.activeElement).toBe(screen.getByRole("heading", {name:"الأصل وMarket"}));
   expect(h.noop).toHaveBeenCalledTimes(1);
 });
 
@@ -665,7 +665,7 @@ it("shows only the MARKET ratio returned by Core, with its basis and band", () =
   h.preview = {worst_case_reward_risk_ratio:"1.73"};
   openMarket();
   fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
-  const review = within(screen.getByRole("region", {name:"تفاصيل معاينة Core"}));
+  const review = within(screen.getByRole("region", {name:"تفاصيل المعاينة"}));
   expect(review.getByText("1.73")).toBeTruthy();
   expect(review.getByText(/عند أسوأ دخول مقبول/)).toBeTruthy();
   expect(review.getByText("103.896")).toBeTruthy();
@@ -682,7 +682,7 @@ it.each([
   h.preview = override;
   openMarket();
   fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
-  const review = within(screen.getByRole("region", {name:"تفاصيل معاينة Core"}));
+  const review = within(screen.getByRole("region", {name:"تفاصيل المعاينة"}));
   const warning = review.getByRole("status");
   const confirm = review.getByRole("button", {name:"تأكيد وإنشاء"}) as HTMLButtonElement;
   expect(warning.textContent).toMatch(name);
@@ -697,7 +697,7 @@ it("refuses publication with no channel, even after getting a signed preview", (
   openMarket();
   expect(screen.getByText(/رفض النشر: اختر قناة واحدة/)).toBeTruthy();
   fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
-  const review = within(screen.getByRole("region", {name:"تفاصيل معاينة Core"}));
+  const review = within(screen.getByRole("region", {name:"تفاصيل المعاينة"}));
   expect(review.getByRole("status").textContent).toMatch(/رفض النشر: لم يتم اختيار أي قنوات/);
   const confirm = review.getByRole("button", {name:"تأكيد وإنشاء"}) as HTMLButtonElement;
   expect(confirm.disabled).toBe(true);
@@ -705,27 +705,12 @@ it("refuses publication with no channel, even after getting a signed preview", (
   expect(h.noop).toHaveBeenCalledTimes(1);
 });
 
-it("copies a matching signed MARKET entry into the decision aid only, with no preview or confirmation side effects", () => {
+it("calculator is a side link, not a section inside pure creation", () => {
   openMarket();
-  const summary=screen.getByText("حاسبة حجم الصفقة بالمخاطرة");
-  fireEvent.click(summary);
-  const calculator=within(summary.closest("details")!);
-  const copy=()=>calculator.getByRole("button",{name:/انسخ الدخول/});
-  const calcEntry=calculator.getByLabelText<HTMLInputElement>("سعر الدخول الافتراضي");
-  const realStop=screen.getByRole<HTMLInputElement>("textbox",{name:"وقف الخسارة"});
-  expect(calculator.getByText(/لا دخول للنسخ من سعر السوق دون معاينة/)).toBeTruthy();
-  expect(calcEntry.value).toBe("");
+  const link = screen.getByRole("link", { name: "حاسبة المخاطر" });
+  expect(link.getAttribute("href")).toBe("/risk-studio");
+  expect(screen.queryByText("حاسبة حجم الصفقة بالمخاطرة")).toBeNull();
   expect(h.noop).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByRole("button",{name:"معاينة آمنة"}));
-  expect(h.noop).toHaveBeenCalledTimes(1);
-  fireEvent.click(copy());
-  expect(calcEntry.value).toBe("104");
-  expect(calculator.getByLabelText<HTMLInputElement>("سعر وقف الخسارة").value).toBe("90");
-  fireEvent.change(calcEntry,{target:{value:"110"}});
-  fireEvent.change(calculator.getByLabelText("سعر وقف الخسارة"),{target:{value:"95"}});
-  expect(realStop.value).toBe("90");
-  expect(h.noop).toHaveBeenCalledTimes(1);
-  expect(screen.getByRole<HTMLButtonElement>("button",{name:"تأكيد وإنشاء"}).disabled).toBe(false);
 });
 
 it("copies draft exit terms only on request, rejects invalid terms in Arabic, and never requests Core", () => {
@@ -759,9 +744,9 @@ it("presents unmodified exit metrics from the signed MARKET chart only while cur
   ],events:[]}};
   openMarket();
   const summary = within(screen.getByRole("region", {name:"ملخص مباشر"}));
-  expect(summary.getAllByText("غير متاح")).toHaveLength(4);
+  expect(summary.queryByText("غير متاح")).toBeNull(); // no permanent unavailable slots (E-4)
   fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
-  expect(summary.getAllByText("غير متاح")).toHaveLength(2);
+  expect(summary.queryByText("غير متاح")).toBeNull();
   expect(summary.getByText("1.73R")).toBeTruthy();
   expect(summary.getByText("-13.461538%")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", {name:"عرض سيناريوهات الخروج"}));
@@ -775,7 +760,7 @@ it("presents unmodified exit metrics from the signed MARKET chart only while cur
   expect(h.noop).toHaveBeenCalledTimes(1);
   act(() => { vi.advanceTimersByTime(10_000); });
   expect(panel.queryByText("0.4286R")).toBeNull();
-  expect(summary.getAllByText("غير متاح")).toHaveLength(4);
+  expect(summary.queryByText("غير متاح")).toBeNull(); // no permanent unavailable slots (E-4)
   expect(panel.getByRole("status").textContent).toMatch(/غير متاح/);
   expect(h.noop).toHaveBeenCalledTimes(1);
 });
@@ -787,7 +772,7 @@ it("places one numbered row per target, focuses newly added price, and edits pri
   const stop = screen.getByRole<HTMLInputElement>("textbox", {name:"وقف الخسارة"});
   fireEvent.change(screen.getByRole("textbox", {name:"نسبة الوقف (%)"}), {target:{value:"10"}});
   expect(stop.value).toBe("90");
-  const table = within(screen.getByRole("region", {name:"الأهداف وتوزيع الخروج · Targets"})).getByRole("table");
+  const table = within(screen.getByRole("region", {name:"Targets وتوزيع الخروج"})).getByRole("table");
   const row = within(table).getAllByRole("row")[1];
   const input = within(row).getByRole<HTMLInputElement>("textbox", {name:"سعر الهدف 1"});
   fireEvent.change(within(row).getByRole("textbox", {name:"مضاعف المخاطرة للهدف 1"}), {target:{value:"2"}});

@@ -1,120 +1,205 @@
 import React from "react";
 import { Link } from "wouter";
 import { ArrowUpLeft, Bell, ClipboardList, Layers3 } from "lucide-react";
-import { StatusPill } from "@/components/finance-ui";
+import { trpc } from "@/lib/trpc";
+import { Button } from "@/components/ui/button";
+import { adenTime, faceMarket, facePct, facePrice, faceSide, faceStatus, COSTS_LABEL_AR, telegramBotUrl } from "@/lib/face";
+import { isObservedPriceFresh, observedPriceStamp, useObservedPriceFreshnessTick } from "@/lib/position-snapshot";
 import { qualifiedDisplayRef } from "@/lib/qualified-display-ref";
-import { recordedShare, recordedUtcTimestamp } from "@/lib/recommendation-chart-values";
-import { traderStatusLabel } from "@/lib/trader-status-copy";
 import { localizedUserTradeEventLabel } from "@/lib/user-trade-event-copy";
-import type { CoreAnalystDashboard, CoreTraderRecommendation } from "../../../server/core-adapter";
+import type { CoreTraderReadModel, CoreTraderRecommendation } from "../../../server/core-adapter";
 
 const card = "min-w-0 rounded-2xl border border-white/10 bg-card/75 p-3 sm:p-4";
 const muted = "text-xs leading-relaxed text-slate-300";
-const unavailable = "غير متاح";
 const focus = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-300";
 
-export function CoreReadStamp({ source, time, refreshing }: {source: string; time: unknown; refreshing?: boolean}) {
-  const utc = recordedUtcTimestamp(time);
-  return <p className="flex flex-wrap gap-x-1.5 gap-y-0.5 text-[11px] leading-relaxed text-slate-300">
-    <span>{source} من Core</span><span>· {refreshing ? "آخر قراءة ناجحة" : "وقت القراءة"}:</span>
-    {utc ? <time dateTime={typeof time === "string" ? time : undefined}><bdi className="inline-block whitespace-nowrap" dir="ltr">{utc}</bdi></time> : <span>غير متاح</span>}
+/** Last-update stamp in user language; Aden time, declared once per surface. */
+export function CoreReadStamp({ source, time, refreshing }: { source: string; time: unknown; refreshing?: boolean }) {
+  const text = adenTime(time);
+  return <p className="flex flex-wrap gap-x-1.5 gap-y-0.5 text-xs leading-relaxed text-slate-300">
+    <span>{source}</span><span>· {refreshing ? "آخر قراءة ناجحة" : "آخر تحديث"}:</span>
+    {text ? <time dateTime={typeof time === "string" ? time : undefined}><bdi className="inline-block whitespace-nowrap tabular-nums" dir="ltr">{text}</bdi></time>
+      : <span>وقت القراءة غير مسجّل</span>}
   </p>;
 }
 
-function Note({ children }: {children: React.ReactNode}) {
+function Note({ children }: { children: React.ReactNode }) {
   return <p className="mt-3 rounded-lg border border-dashed border-white/12 p-2.5 text-xs leading-relaxed text-slate-300">{children}</p>;
 }
 
-const activeStates = new Set(["ACTIVATED", "PENDING_ACTIVATION", "WATCHLIST"]);
-function publicRefValid(value: unknown): value is string {
-  return qualifiedDisplayRef(value) !== null && (value as string).length <= 80;
-}
-function tradeHref(ref: string) { return `/recommendations?ref=${encodeURIComponent(ref)}`; }
-const eventValid = (event: {event_type: string} | null | undefined) => typeof event?.event_type === "string" && Boolean(event.event_type.trim());
-function recentPersonalEvents(items: CoreTraderRecommendation[]) {
-  return items.flatMap(item => Array.isArray(item.timeline) ? item.timeline.filter(eventValid).map((event, index) => ({ event, item, index,
-    instant: recordedUtcTimestamp(event.event_timestamp) === null ? null : Date.parse(event.event_timestamp) })) : [])
-    .sort((a,b) => a.instant === null ? (b.instant === null ? 0 : 1) : b.instant === null ? -1 : b.instant - a.instant).slice(0,6);
+type Position = CoreTraderReadModel["portfolio"]["positions"][number];
+const activeStates = new Set(["ACTIVATED", "PENDING_ACTIVATION", "WATCHLIST", "ACTIVE", "PENDING"]);
+
+function proximity(position: Position | undefined): string | null {
+  // Age guard: a proximity claim is only as good as its own price's
+  // observed stamp. A fresh account wrapper never rebases an old or
+  // unstamped price into a "near stop/target" announcement.
+  if (!position || !isObservedPriceFresh(position.live_price_as_of)
+      || typeof position.live_price !== "number" || !(position.live_price > 0)) return null;
+  const price = position.live_price;
+  const distances: Array<{ label: string; pct: number }> = [];
+  if (position.stop_loss > 0) distances.push({ label: "Stop Loss", pct: Math.abs(price - position.stop_loss) / price * 100 });
+  const nextTarget = (position.targets ?? []).find(target => target && !target.hit && target.price > 0);
+  if (nextTarget) distances.push({ label: "TP", pct: Math.abs(nextTarget.price - price) / price * 100 });
+  if (!distances.length) return null;
+  distances.sort((a, b) => a.pct - b.pct);
+  const nearest = distances[0];
+  return nearest.pct <= 2 ? `قريب من ${nearest.label} (${nearest.pct.toFixed(2)}%)` : null;
 }
 
-export function TodayTracked({ items, asOf, refreshing, readNote }: {items: CoreTraderRecommendation[] | undefined; asOf: unknown; refreshing: boolean; readNote: string | null}) {
+function latestEvent(item: CoreTraderRecommendation) {
+  const events = Array.isArray(item.timeline) ? item.timeline.filter(e => e && typeof e.event_type === "string" && e.event_type.trim()) : [];
+  return events.sort((a, b) => String(b.event_timestamp).localeCompare(String(a.event_timestamp)))[0];
+}
+
+export function DecisionBoard({ items, positions, canCreate, readNote }: {
+  items: CoreTraderRecommendation[] | undefined; positions: Position[];
+  canCreate: boolean; readNote: string | null; priceAsOf?: unknown;
+}) {
+  useObservedPriceFreshnessTick(positions.map(position => position.live_price_as_of));
+  const anyPriceFresh = positions.some(position => isObservedPriceFresh(position.live_price_as_of));
+  const anyPriceStale = positions.some(position => !isObservedPriceFresh(position.live_price_as_of));
   const safe = (items ?? []).filter(row => row && typeof row.asset === "string" && row.asset.trim());
-  const attention = safe.filter(item => activeStates.has(item.status)).slice(0,3);
-  const events = recentPersonalEvents(safe);
-  const hasInvalidRecords = items !== undefined && safe.length !== items.length;
-  const eventsIncomplete = hasInvalidRecords || safe.some(item => !Array.isArray(item.timeline) || item.timeline.some(event => !eventValid(event)));
-  return <div className="grid items-start gap-3 xl:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)]">
-    <section className={`${card} border-cyan-300/25`} aria-labelledby="today-attention-heading">
-      <h2 id="today-attention-heading" className="flex items-center gap-2 font-semibold text-cyan-100"><Layers3 className="size-4" aria-hidden="true"/>توصياتك المتتبعة · ما يحتاج انتباهك</h2>
-      <div className="mt-1"><CoreReadStamp source="سجل التوصيات الشخصية" time={asOf} refreshing={refreshing}/></div>
-      <p className="mt-1 text-xs text-slate-300">حتى ثلاثة سجلات مفعّلة أو معلقة من آخر قراءة، بترتيب Core. لا تعني القائمة أن إجراءً مطلوب أو أن أمراً نُفذ في البورصة.</p>
-      {readNote ? <Note>{readNote}</Note> : attention.length ? <ul className="mt-3 space-y-2">
-        {attention.map(item => {
-          const latest = Array.isArray(item.timeline) ? item.timeline[0] : undefined;
-          const share = item.status === "ACTIVATED" && recordedUtcTimestamp(asOf) !== null ? recordedShare(item.open_size_percent) : null;
-          const remaining = item.status !== "ACTIVATED" ? "لا مركز مفتوح" : share === null ? unavailable : `${share}%`;
-          const ref = publicRefValid(item.public_ref) ? item.public_ref : null;
-          const cardBody = <>
-            <div className="flex flex-wrap items-center justify-between gap-2"><span className="font-semibold"><bdi>{item.asset}</bdi></span><StatusPill value={item.status} label={traderStatusLabel(item.status)} showTechnicalTitle={false}/></div>
-            <p className={muted}>المتبقي من الحجم الأصلي: <bdi className="font-semibold text-slate-100">{remaining}</bdi></p>
-            <p className={muted}>آخر حدث مسجّل: {latest && eventValid(latest) ? localizedUserTradeEventLabel(latest.event_type) : unavailable}
-              {latest && eventValid(latest) ? <> · <bdi dir="ltr" className="inline-block whitespace-nowrap">{recordedUtcTimestamp(latest.event_timestamp) ?? "وقت غير متاح"}</bdi></> : null}</p>
-            {ref ? <span className="inline-flex items-center gap-1 text-xs text-cyan-200">التفاصيل والإدارة <ArrowUpLeft className="size-3" aria-hidden="true"/></span>
-              : <span className="block text-xs text-slate-300">المرجع: غير متاح</span>}
-          </>;
-          return <li key={ref ?? `row-${item.id}`}>{ref
-            ? <Link href={tradeHref(ref)} className={`block min-w-0 space-y-1 rounded-xl border border-white/12 bg-slate-950/45 px-3 py-2.5 hover:border-cyan-300/40 ${focus}`}>{cardBody}</Link>
-            : <div className="block min-w-0 space-y-1 rounded-xl border border-white/12 bg-slate-950/45 px-3 py-2.5">{cardBody}</div>}</li>;
-        })}
-      </ul> : <Note>{hasInvalidRecords ? "غير متاح: تعذر عرض السجلات من هذه القراءة." : refreshing ? "لم تُظهر آخر قراءة ناجحة سجلات مفعّلة أو معلقة في هذا النطاق." : "لا توجد سجلات مفعّلة أو معلقة في القراءة الحالية."}</Note>}
-    </section>
-    <section className={card} aria-labelledby="today-events-heading">
-      <h2 id="today-events-heading" className="flex items-center gap-2 font-semibold text-cyan-100"><Bell className="size-4" aria-hidden="true"/>أحدث أحداثك المسجّلة</h2>
-      <div className="mt-1"><CoreReadStamp source="أحداث السجل الشخصي" time={asOf} refreshing={refreshing}/></div>
-      <p className="mt-1 text-xs text-slate-300">من أحدث السجلات التي أعادها Core، وحتى ثمانية أحداث لكل سجل. وقت الحدث غير وقت القراءة.</p>
-      {readNote ? <Note>{readNote}</Note> : events.length ? <ol className="mt-3 space-y-2">
-        {events.map(({event,item,index}) => <li key={`${item.public_ref ?? `row-${item.id}`}-${index}`} className="min-w-0 rounded-lg bg-slate-950/45 px-2.5 py-2">
-          <p className="text-xs font-medium text-slate-100">{localizedUserTradeEventLabel(event.event_type)} · <bdi>{item.asset}</bdi></p>
-          <div className="mt-1 flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 text-[11px] text-slate-300">
-            {publicRefValid(item.public_ref)
-              ? <Link className={`max-w-full break-all text-cyan-200 underline underline-offset-2 ${focus}`} href={tradeHref(item.public_ref)}><bdi>{qualifiedDisplayRef(item.display_ref) ?? item.public_ref}</bdi></Link>
-              : <span>المرجع: غير متاح</span>}
-            <bdi dir="ltr" className="inline-block whitespace-nowrap">{recordedUtcTimestamp(event.event_timestamp) ?? "وقت غير متاح"}</bdi>
+  const changed = safe.flatMap(item => {
+    const event = latestEvent(item);
+    return event ? [{ item, event }] : [];
+  }).sort((a, b) => String(b.event.event_timestamp).localeCompare(String(a.event.event_timestamp))).slice(0, 3);
+  const near = positions.map(position => ({ position, near: proximity(position) })).filter(row => row.near);
+  const nextAction = near.length
+    ? { label: "راجع المركز القريب من وقف أو هدف", href: "#tracked" }
+    : canCreate
+      ? { label: "ابدأ إنشاء توصية", href: "/analyst/workspace" }
+      : safe.length
+        ? { label: "راجع توصياتك المتتبعة", href: "#tracked" }
+        : { label: "تابع توصية من قناتها في تيليجرام", href: "#my-alerts" };
+  return <section aria-labelledby="decision-heading" className={`${card} border-cyan-300/25`}>
+    <h2 id="decision-heading" className="font-semibold text-cyan-100">قرار اليوم</h2>
+    {readNote ? <Note>{readNote}</Note> : <div className="mt-3 grid gap-3 md:grid-cols-3">
+      <div>
+        <h3 className="text-sm font-semibold">ما تغيّر</h3>
+        {changed.length ? <ul className="mt-1 space-y-1 text-sm">
+          {changed.map(({ item, event }, index) => <li key={index}>
+            <bdi dir="ltr">{item.asset}</bdi> · {localizedUserTradeEventLabel(event.event_type)}
+            <span className={`block ${muted}`}><bdi dir="ltr" className="tabular-nums">{adenTime(event.event_timestamp) ?? ""}</bdi></span>
+          </li>)}
+        </ul> : <p className={`mt-1 ${muted}`}>لا أحداث جديدة في آخر قراءة. تابع توصية وستظهر أحداثها هنا أولاً.</p>}
+      </div>
+      <div>
+        <h3 className="text-sm font-semibold">قرب وقف أو هدف</h3>
+        {near.length ? <ul className="mt-1 space-y-1 text-sm">
+          {near.map(({ position, near: label }) => <li key={position.id}>
+            <bdi dir="ltr">{position.asset}</bdi> · {label}
+            <span className={`block ${muted}`}>Price <bdi dir="ltr" className="tabular-nums">{facePrice(position.live_price)}</bdi> · {observedPriceStamp(position.live_price_as_of)}</span>
+          </li>)}
+        </ul> : <p className={`mt-1 ${muted}`}>{anyPriceFresh
+          ? anyPriceStale
+            ? "لا مركز قريباً من وقفه أو هدفه التالي في الأسعار الطازجة؛ الصفوف ذات الأسعار البالية لم تُقيَّم."
+            : "لا مركز قريباً من وقفه أو هدفه التالي في آخر قراءة سعرية."
+          : "آخر قراءة سعرية قديمة أو بلا ختم وقت؛ لا نعلن قرباً من وقف أو هدف حتى تتجدد."}</p>}
+      </div>
+      <div>
+        <h3 className="text-sm font-semibold">الفعل التالي</h3>
+        <Button asChild className="mt-2 min-h-11"><a href={nextAction.href}>{nextAction.label}</a></Button>
+      </div>
+    </div>}
+  </section>;
+}
+
+export function TodayTracked({ items, positions, asOf, refreshing, readNote }: {
+  items: CoreTraderRecommendation[] | undefined; positions: Position[];
+  asOf: unknown; refreshing: boolean; readNote: string | null; priceAsOf?: unknown;
+}) {
+  useObservedPriceFreshnessTick(positions.map(position => position.live_price_as_of));
+  const safe = (items ?? []).filter(row => row && typeof row.asset === "string" && row.asset.trim());
+  const attention = safe.filter(item => activeStates.has(item.status)).slice(0, 6);
+  const positionByRef = new Map<string, Position>();
+  for (const position of positions) {
+    if (position.public_ref) positionByRef.set(position.public_ref, position);
+  }
+  return <section id="tracked" className={`${card} scroll-mt-6`} aria-labelledby="today-attention-heading">
+    <h2 id="today-attention-heading" className="flex items-center gap-2 font-semibold text-cyan-100"><Layers3 className="size-4" aria-hidden="true"/>توصياتك المتتبعة</h2>
+    <div className="mt-1"><CoreReadStamp source="سجل التوصيات الشخصية" time={asOf} refreshing={refreshing}/></div>
+    {readNote ? <Note>{readNote}</Note> : attention.length ? <ul className="mt-3 grid gap-2 md:grid-cols-2">
+      {attention.map(item => {
+        const position = item.public_ref ? positionByRef.get(item.public_ref) : undefined;
+        const event = latestEvent(item);
+        const remaining = typeof item.open_size_percent === "number" ? item.open_size_percent : null;
+        const result = item.recorded_result?.closed?.value ?? item.recorded_result?.partial_exit?.value ?? null;
+        const near = proximity(position);
+        const ref = qualifiedDisplayRef(item.public_ref) ? item.public_ref : null;
+        const body = <>
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <span className="font-semibold"><bdi dir="ltr">{item.asset}</bdi> · {faceSide(item.side)} · {faceMarket(item.market)}</span>
+            <span className="text-sm font-medium">{faceStatus(item.status, remaining)}</span>
           </div>
+          <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-sm">
+            {position?.live_price && isObservedPriceFresh(position.live_price_as_of) ? <div><dt className={muted}>Price</dt><dd><bdi dir="ltr" className="tabular-nums font-semibold">{facePrice(position.live_price)}</bdi><span className={`block ${muted}`}>{observedPriceStamp(position.live_price_as_of)}</span></dd></div> : null}
+            {result !== null && result !== undefined ? <div><dt className={muted}>Result</dt><dd><bdi dir="ltr" className="tabular-nums font-semibold">{facePct(result)}</bdi></dd></div> : null}
+            {remaining !== null ? <div><dt className={muted}>Remaining</dt><dd><bdi dir="ltr" className="tabular-nums font-semibold">{remaining}%</bdi></dd></div> : null}
+            <div><dt className={muted}>Entry</dt><dd><bdi dir="ltr" className="tabular-nums">{facePrice(item.entry)}</bdi></dd></div>
+            <div><dt className={muted}>Stop Loss</dt><dd><bdi dir="ltr" className="tabular-nums">{facePrice(item.stop_loss)}</bdi></dd></div>
+          </dl>
+          {event ? <p className={`mt-1 ${muted}`}>ما تغيّر: {localizedUserTradeEventLabel(event.event_type)} · <bdi dir="ltr" className="tabular-nums">{adenTime(event.event_timestamp) ?? ""}</bdi></p> : null}
+          {near ? <p className="mt-1 text-xs font-medium text-amber-200">{near}</p> : null}
+          {result !== null && result !== undefined ? <p className={`mt-1 ${muted}`}>{COSTS_LABEL_AR}</p> : null}
+          {ref ? <span className="mt-1 inline-flex min-h-11 items-center gap-1 text-sm text-cyan-200">سجل التوصية والتفاصيل <ArrowUpLeft className="size-4" aria-hidden="true"/></span> : null}
+        </>;
+        return <li key={ref ?? `row-${item.id}`}>{ref
+          ? <Link href={`/record/${encodeURIComponent(ref)}?layer=trader`} className={`block min-w-0 rounded-xl border border-white/12 bg-slate-950/45 px-3 py-2.5 hover:border-cyan-300/40 ${focus}`}>{body}</Link>
+          : <div className="block min-w-0 rounded-xl border border-white/12 bg-slate-950/45 px-3 py-2.5">{body}</div>}</li>;
+      })}
+    </ul> : <Note>لا توصيات متتبعة نشطة بعد. افتح بطاقة توصية في قناتها واضغط «متابعة التوصية» لتصلك أحداثها وتظهر هنا.</Note>}
+  </section>;
+}
+
+/** The analyst's first face: drafts/reviews and individual publications. */
+export function AnalystFace() {
+  const query = trpc.capitalguard.analystWorkspace.useQuery(undefined, { retry: false, refetchOnWindowFocus: false });
+  const read = query.data;
+  return <section className={card} aria-labelledby="analyst-face-heading">
+    <h2 id="analyst-face-heading" className="flex items-center gap-2 font-semibold text-cyan-100">
+      <ClipboardList className="size-4" aria-hidden="true"/>مسوداتي ومنشوراتي</h2>
+    {read ? <p className={`mt-1 ${muted}`}>آخر تحديث: <bdi dir="ltr" className="tabular-nums">{adenTime(read.as_of)}</bdi></p> : null}
+    {query.isLoading ? <p role="status" className={`mt-2 ${muted}`}>جارٍ قراءة مسوداتك ومنشوراتك…</p>
+    : query.isError ? <div className="mt-2 flex flex-wrap items-center gap-2">
+        <p role="status" className={muted}>{query.error.message}</p>
+        <Button type="button" variant="outline" onClick={() => { void query.refetch(); }}>أعد القراءة</Button>
+      </div>
+    : read ? <>
+      {query.isFetching ? <p role="status" className={`mt-1 ${muted}`}>جارٍ التحديث؛ المعروض من آخر قراءة ناجحة.</p> : null}
+      <h3 className="mt-3 text-sm font-semibold">مسودات بانتظار مراجعتك</h3>
+      {read.drafts.length ? <ul className="mt-2 grid gap-2 md:grid-cols-2">
+        {read.drafts.map(draft => <li key={draft.draft_id} className="rounded-xl bg-slate-950/45 px-3 py-2.5">
+          <p className="font-medium">{draft.asset ? <bdi dir="ltr">{draft.asset}</bdi> : "مسودة توصية"}{draft.side ? <> · {draft.side}</> : null}{draft.market ? <> · {draft.market}</> : null}</p>
+          <p className={muted}>{draft.state_label_ar}</p>
+          <p className="mt-1 text-sm">
+            {draft.entry ? <>Entry <bdi dir="ltr" className="tabular-nums">{facePrice(draft.entry) ?? draft.entry}</bdi> · </> : null}
+            {draft.stop_loss ? <>Stop Loss <bdi dir="ltr" className="tabular-nums">{facePrice(draft.stop_loss) ?? draft.stop_loss}</bdi></> : null}
+          </p>
+          <p className={muted}><bdi dir="ltr" className="tabular-nums">{adenTime(draft.created_at) ?? ""}</bdi></p>
+          <a href={telegramBotUrl} className="inline-flex min-h-11 items-center text-sm text-cyan-200 underline underline-offset-2">استئناف مراجعة المسودة في البوت</a>
+          <p className={muted}>في محادثتك الخاصة مع البوت أرسل <bdi dir="ltr">/tvdrafts</bdi> واضغط زر مراجعة هذه المسودة؛ لا تُنشر إلا بعد معاينتك واعتمادك هناك.</p>
         </li>)}
-      </ol> : <Note>{eventsIncomplete ? "سجل الأحداث غير متاح في هذه القراءة." : refreshing ? "لا توجد أحداث متاحة في آخر قراءة ناجحة." : "لا توجد أحداث متاحة في القراءة الحالية."}</Note>}
-      <p className="mt-3 border-t border-white/10 pt-2 text-xs text-slate-300">هذه أحداث لدورة حياة التوصية، وليست إيصالات تنبيه للحساب.</p>
-    </section>
-  </div>;
-}
-
-export function TodayDrafts({ canCreate }: {canCreate: boolean}) {
-  return <section className={card} aria-labelledby="today-drafts-heading">
-    <h2 id="today-drafts-heading" className="flex items-center gap-2 font-semibold"><ClipboardList className="size-4 text-cyan-200" aria-hidden="true"/>المسودات وما بانتظار المراجعة</h2>
-    <p className="mt-1 text-sm text-slate-200"><strong>غير متاح.</strong> لا تعيد قراءة Core القائمة قائمةً لمسودات التوصيات أو مراجعاتها. هذا لا يعني عدم وجودها.</p>
-    <p className={`mt-1 ${muted}`}>{canCreate ? "المعاينة الموقّعة والتأكيد يبقيان داخل رحلة الإنشاء القائمة." : "إنشاء التوصيات غير متاح لهذا الحساب بصلاحياته الحالية."}</p>
+      </ul> : <p className={`mt-1 ${muted}`}>لا مسودات بانتظار مراجعتك. مسودة TradingView تظهر هنا ولا تُنشر إلا بعد معاينتك واعتمادك.</p>}
+      <h3 className="mt-4 text-sm font-semibold">منشوراتي</h3>
+      {read.publications.length ? <ul className="mt-2 grid gap-2 md:grid-cols-2">
+        {read.publications.map((pub, index) => <li key={pub.public_ref ?? index} className="rounded-xl bg-slate-950/45 px-3 py-2.5">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <span className="font-semibold"><bdi dir="ltr">{pub.asset}</bdi> · {pub.side} · {pub.market}{pub.leverage ? <> · <bdi dir="ltr" className="tabular-nums">{pub.leverage}</bdi></> : null}</span>
+            <span className="text-sm font-medium">{pub.status_label}</span>
+          </div>
+          <p className="mt-1 text-sm">
+            {pub.entry ? <>Entry <bdi dir="ltr" className="tabular-nums">{facePrice(pub.entry) ?? pub.entry}</bdi> · </> : null}
+            {pub.stop_loss ? <>Stop Loss <bdi dir="ltr" className="tabular-nums">{facePrice(pub.stop_loss) ?? pub.stop_loss}</bdi> · </> : null}
+            {pub.remaining ? <>Remaining <bdi dir="ltr" className="tabular-nums font-semibold">{pub.remaining}</bdi></> : null}
+          </p>
+          {pub.latest_events.length ? <p className={muted}>آخر حدث: {pub.latest_events[0].label_ar} · <bdi dir="ltr" className="tabular-nums">{adenTime(pub.latest_events[0].at) ?? ""}</bdi></p> : null}
+          {pub.public_ref ? <Link href={`/record/${encodeURIComponent(pub.public_ref)}?layer=analyst`}
+            className="inline-flex min-h-11 items-center text-sm text-cyan-200 underline underline-offset-2">سجل التوصية</Link> : null}
+        </li>)}
+      </ul> : <p className={`mt-1 ${muted}`}>لا منشورات بعد. أنشئ توصيتك الأولى من «إنشاء توصية» وستظهر هنا بحجمها وأحداثها.</p>}
+    </> : null}
   </section>;
 }
 
-function declaredCount(value: unknown) {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? String(value) : unavailable;
-}
-
-export function TodayAnalyst({ data, refreshing, loading }: {data?: CoreAnalystDashboard; refreshing: boolean; loading: boolean}) {
-  const accepted = data?.ok === true && recordedUtcTimestamp(data.as_of) !== null ? data : undefined;
-  const code = accepted?.profile?.analyst_code;
-  const dossier = typeof code === "string" && /^[A-Z0-9-]{1,40}$/.test(code) ? `/analysts/${encodeURIComponent(code)}#analyst-recommendations` : null;
-  return <section className={card} aria-labelledby="today-analyst-heading">
-    <h2 id="today-analyst-heading" className="font-semibold text-cyan-100">سجل توصيات المحلل</h2>
-    <div className="mt-1"><CoreReadStamp source="لوحة المحلل المملوكة" time={accepted?.as_of} refreshing={refreshing && Boolean(accepted)}/></div>
-    {!accepted ? <Note>{loading ? "جارٍ قراءة لوحة المحلل…" : "قراءة سجل المحلل غير متاحة."}</Note> : <dl className="mt-2 grid grid-cols-2 gap-2 text-xs">
-      <div className="rounded-lg bg-slate-950/50 p-2.5"><dt>توصيات المحلل المفعّلة</dt><dd className="mt-1 font-semibold"><bdi>{declaredCount(accepted.health?.active_recommendations)}</bdi></dd></div>
-      <div className="rounded-lg bg-slate-950/50 p-2.5"><dt>العينة المغلقة ذات نتيجة مقاسة</dt><dd className="mt-1 font-semibold"><bdi>{declaredCount(accepted.health?.sample_size)}</bdi></dd></div>
-    </dl>}
-    <p className={`mt-2 ${muted}`}>تفاصيل توصيات النشر الفردية وحجمها وأحداثها غير متاحة في هذه القراءة. لا تُخلط مع سجلات المتابعة الشخصية.</p>
-    <div className="mt-2 flex flex-wrap gap-3 text-xs text-cyan-200">
-      {dossier ? <Link href={dossier} className={`underline ${focus}`}>عرض سجل توصياتي بحسب السوق والفترة</Link> : null}
-      <a href="#private-ledger" className={`underline ${focus}`}>انتقل إلى سجل الأداء الخاص</a>
-    </div>
-  </section>;
-}
+export { Bell };

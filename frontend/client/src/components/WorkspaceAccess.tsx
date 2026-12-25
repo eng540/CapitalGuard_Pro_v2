@@ -17,7 +17,7 @@ export function LoginEntry({ inactive = false, recheck }: { inactive?: boolean; 
         {recheck && <>لم تصل بيانات إطلاق Telegram إلى هذه الصفحة بعد. </>}
         افتح CapitalGuard من زر التطبيق داخل تيليجرام. للإنشاء، أرسل <bdi dir="ltr" className="font-mono">/newrec</bdi> في محادثتك الخاصة مع البوت ثم اختر زر الإنشاء داخل الرسالة. لا تُعرض بيانات حساب دون تسجيل دخول مثبت.
       </p>}
-      {recheck && <button type="button" onClick={recheck} className="mt-4 rounded-xl border border-cyan-300/35 px-4 py-2 text-sm text-cyan-100">تحقق من الإطلاق مجدداً</button>}
+      {recheck && <button type="button" onClick={recheck} className="mt-4 min-h-11 rounded-xl border border-cyan-300/35 px-4 py-2 text-sm text-cyan-100">تحقق من الإطلاق مجدداً</button>}
     </section>
   </main>;
 }
@@ -25,9 +25,9 @@ export function LoginEntry({ inactive = false, recheck }: { inactive?: boolean; 
 export function WorkspaceAccess({ destination, children }: { destination: WorkspaceDestination; children: ReactNode }) {
   const launch = useTelegramLaunchGate();
   if (launch.state === "missing") return <LoginEntry recheck={launch.recheck} />;
-  if (launch.state === "checking") return <main dir="rtl" role="status" className="p-6">{launch.stage === "session" ? "جارٍ مطابقة الجلسة مع الحساب وصلاحية Core…" : "جارٍ التحقق من إطلاق Telegram…"}</main>;
+  if (launch.state === "checking") return <main dir="rtl" role="status" className="p-6">{launch.stage === "session" ? "جارٍ مطابقة الجلسة مع حسابك…" : "جارٍ التحقق من إطلاق Telegram…"}</main>;
   if (launch.state === "failed") return <main dir="rtl" role="alert" className="p-6">
-    <p>{launch.stage === "session" ? "لم تكتمل مطابقة الجلسة مع الحساب وصلاحية Core." : "لم يكتمل التحقق من إطلاق Telegram."}</p>
+    <p>{launch.stage === "session" ? "لم تكتمل مطابقة الجلسة مع حسابك." : "لم يكتمل التحقق من إطلاق Telegram."}</p>
     <p>{TELEGRAM_LAUNCH_REQUIRED}</p>
   </main>;
   if (launch.state !== "verified") return null;
@@ -51,21 +51,38 @@ function VerifiedWorkspaceAccess({ actor, destination, children }: { actor: stri
       setChecking(false);
     }
   };
-  if (checking) return <main dir="rtl" role="status" className="p-6">جارٍ إعادة التحقق من صلاحية Core…</main>;
-  if (loading) return <main dir="rtl" role="status" className="p-6">جارٍ التحقق من صلاحية Core…</main>;
+  if (checking) return <main dir="rtl" role="status" className="p-6">جارٍ إعادة التحقق من صلاحيتك…</main>;
+  if (loading) return <main dir="rtl" role="status" className="p-6">جارٍ التحقق من صلاحيتك…</main>;
   if (error) return <main dir="rtl" className="flex min-h-screen items-center justify-center bg-background p-6">
     <section className="w-full max-w-md rounded-2xl border border-white/10 bg-card p-6 text-center">
       <div role="alert">
-        <h1 className="text-2xl font-semibold">تعذر التحقق من صلاحية Core</h1>
+        <h1 className="text-2xl font-semibold">تعذر التحقق من صلاحية حسابك</h1>
         <p className="mt-3 text-sm leading-6 text-muted-foreground">لا تُعرض بيانات العمل حتى ينجح التحقق. يمكنك إعادة المحاولة من هذه الصفحة.</p>
       </div>
-      <button type="button" className="mt-4 rounded-xl border border-cyan-300/35 px-4 py-2 text-sm text-cyan-100" onClick={() => void retry()}>
+      <button type="button" className="mt-4 min-h-11 rounded-xl border border-cyan-300/35 px-4 py-2 text-sm text-cyan-100" onClick={() => void retry()}>
         أعد التحقق من الصلاحية
       </button>
     </section>
   </main>;
   if (user && user.openId !== actor) return <main dir="rtl" role="alert" className="p-6">{TELEGRAM_LAUNCH_REQUIRED}</main>;
   if (!user || user.role === "user") return <LoginEntry inactive={user?.role === "user"}/>;
-  if (!canOpenWorkspace(user.role, destination, user.canCreateRecommendation)) return <main dir="rtl" className="p-6"><h1 className="text-2xl font-semibold">لا يسمح دورك بفتح هذه الوجهة</h1>{destination === "create" && <p className="mt-2 text-muted-foreground">يتطلب الإنشاء حساب محلل نشط في Core.</p>}<Link className="mt-4 inline-block text-cyan-300 underline" href="/portfolio">مراكزي وتوصياتي</Link></main>;
+  if (!canOpenWorkspace(user.role, destination, user.canCreateRecommendation)) {
+    const reason = destination === "create"
+      ? "إنشاء التوصيات للمحللين المفعّلين. حسابك متداول — يمكنك متابعة التوصيات وتنبيهاتها، وطلب الترقية لمحلل من البوت في تيليجرام."
+      : destination === "operations"
+        ? "الإدارة لمالك النظام وحده. حسابك لا يملك هذه الصلاحية، ولا تظهر لك بيانات الإدارة."
+        : "هذه الوجهة ليست لدور حسابك الحالي. ما يفتحها هو الدور المسمى في قائمة التنقل بجانبها.";
+    return <main dir="rtl" className="flex min-h-screen items-center justify-center bg-background p-6">
+      <section className="w-full max-w-md rounded-2xl border border-white/10 bg-card p-6 text-center" role="alert">
+        <h1 className="text-2xl font-semibold">هذه الوجهة ليست لدورك</h1>
+        <p className="mt-3 text-sm leading-6 text-muted-foreground">{reason}</p>
+        <nav aria-label="ما يمكنك فتحه" className="mt-5 flex flex-wrap justify-center gap-2">
+          <Link className="inline-flex min-h-11 items-center rounded-xl bg-cyan-300 px-4 text-sm font-medium text-slate-950" href="/portfolio">مراكزي وتوصياتي</Link>
+          <Link className="inline-flex min-h-11 items-center rounded-xl border border-white/15 px-4 text-sm" href="/recommendations">التوصيات المتتبعة</Link>
+          <Link className="inline-flex min-h-11 items-center rounded-xl border border-white/15 px-4 text-sm" href="/analysts">المحللون</Link>
+        </nav>
+      </section>
+    </main>;
+  }
   return <>{children}</>;
 }

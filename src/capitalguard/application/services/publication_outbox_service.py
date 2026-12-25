@@ -21,7 +21,7 @@ from capitalguard.infrastructure.db.models import (
     UserTrade,
     UserTradeEvent,
 )
-from capitalguard.application.display_presentation import display_ref_or_unavailable
+from capitalguard.application.display_presentation import display_ref_or_unavailable, scoped_display_ref
 from capitalguard.application.services.identity_service import IdentityService
 from capitalguard.domain.entry_plan import reviewed_plan_terms
 from capitalguard.domain.native_spot_paper import is_native_spot_paper_revision
@@ -1992,11 +1992,13 @@ class PublicationOutboxService:
                         Recommendation.id == recommendation_id).first()
                 operation_ar = {'CREATE': 'النشر', 'UPDATE': 'تحديث البطاقة'}.get(operation, 'التسليم')
                 reason = reason_ar or f'تعذّر بناء بطاقة التوصية فلم يكتمل {operation_ar}'
+                _scoped = scoped_display_ref(row[1], 'R', row[3]) if row else None
                 text = publication_receipt(
                     asset=rec_row[0] if rec_row else 'التوصية',
                     side=getattr(rec_row[1], 'value', rec_row[1]) if rec_row else '',
                     channel_title=channel[0] if channel else None,
-                    delivered=False, reason=reason)
+                    delivered=False, reason=reason,
+                    qualified_ref=display_ref_or_unavailable(_scoped, row[2] if row else None))
             fn = self.notifier.send_private_text
             if inspect.iscoroutinefunction(fn):
                 await fn(chat_id, text)
@@ -2529,6 +2531,7 @@ class PublicationOutboxService:
                 keyboard = None if is_plan else public_channel_keyboard(
                     recommendation_entity.id, getattr(self.notifier, "bot_username", None),
                     scalar_delivery_id=delivery_id if operation in (PublicationDeliveryOperation.CREATE.value, REPLACE) else None,
+                    record_ref=getattr(recommendation_entity, 'public_ref', None),
                 )
                 fn = self.notifier.post_to_channel
                 if inspect.iscoroutinefunction(fn):

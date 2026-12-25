@@ -87,5 +87,4 @@ def test_off_grid_entry_failure_path_is_fixed_message_and_mutates_nothing():
     assert rec.stop_loss == D("95") and rec.entry == D("0.000000015")
     sess.add.assert_not_called()
     sess.commit.assert_not_called()
-    assert _user_error_text(e.value) == "❌ Error: " + LifecycleService._BE_OFFGRID
-    assert "No change was made" in _user_error_text(e.value)
+    assert _user_error_text(e.value) == "❌ سعر الدخول لا يُطابَق بدقة الأسعار المدعومة. لم يتغيّر شيء."

@@ -284,20 +284,33 @@ def child(url, phase):
             event.remove(Session, 'after_commit', first_complete)
         after = db()
         assert observations == [(after, [])]
-        assert after[:3] == ('CLOSED', D(0), D(110))
+        # Declared-remainder contract (owner, outputs E review): a single
+        # written 40% share leaves the declared 60% remainder open at the
+        # final target; only the 100% phase is terminal here.
+        declared_remainder = tp1['close_percent'] < 100
+        assert after[:3] == (('ACTIVE', D(60), None) if declared_remainder
+                             else ('CLOSED', D(0), D(110)))
         total = effect(after)
-        assert [kind for kind, _ in total] == ['TP1_HIT','PARTIAL','FINAL_CLOSE']
+        assert [kind for kind, _ in total] == (['TP1_HIT','PARTIAL'] if declared_remainder
+                                               else ['TP1_HIT','PARTIAL','FINAL_CLOSE'])
         assert total[1][1]['lifecycle_close_percent'] == tp1['close_percent']
-        assert total[2][1]['reason'] == ('PARTIAL_FINAL' if tp1['close_percent'] == 100 else 'AUTO_FINAL')
-        assert [kind for kind,_ in after[5]] == ['REPLY','REPLY','CLOSE']
+        if not declared_remainder:
+            assert total[2][1]['reason'] == 'PARTIAL_FINAL'
+        assert [kind for kind,_ in after[5]] == (['REPLY','REPLY'] if declared_remainder
+                                                 else ['REPLY','REPLY','CLOSE'])
         with uow.independent_read_session() as session:
             follower = session.get(UserTrade, follower_id)
-            assert (follower.status, follower.open_size_percent, follower.close_price, follower.pnl_percentage) == (
-                UserTradeStatusEnum.CLOSED,D(0),D(110),D(10))
-            # A 100% partial + 0% final is a complete ledger: weighted, not incomplete.
-            assert follower.pnl_basis == 'WEIGHTED_EXITS'
+            if declared_remainder:
+                assert (follower.status, follower.open_size_percent) == (
+                    UserTradeStatusEnum.ACTIVATED, D(60))
+            else:
+                assert (follower.status, follower.open_size_percent, follower.close_price, follower.pnl_percentage) == (
+                    UserTradeStatusEnum.CLOSED,D(0),D(110),D(10))
+                # A 100% partial + 0% final is a complete ledger: weighted, not incomplete.
+                assert follower.pnl_basis == 'WEIGHTED_EXITS'
             follower_events = [e.event_type for e in session.query(UserTradeEvent).filter_by(user_trade_id=follower_id).order_by(UserTradeEvent.id)]
-            assert follower_events == ['SOURCE_PARTIAL','SOURCE_CLOSED']
+            assert follower_events == (['SOURCE_PARTIAL'] if declared_remainder
+                                       else ['SOURCE_PARTIAL','SOURCE_CLOSED'])
         # outputs-C: follower private notices are durable outbox rows,
         # not direct sends (notifications stays empty until the worker
         # dispatches). The compound partial+close stages both in event
@@ -310,9 +323,14 @@ def child(url, phase):
                 for d in session.query(PublicationDelivery)
                 .filter_by(operation='FOLLOWER_NOTICE', user_trade_id=follower_id)
                 .order_by(PublicationDelivery.id)]
-        assert [(status, seq, chat) for status, seq, chat, _ in follower_notices] == [
-            ('FAILED', 1, 5022), ('PENDING', 2, 5022)], follower_notices
-        assert 'إغلاق جزئي' in follower_notices[0][3] and 'أُغلقت التوصية المصدر' in follower_notices[1][3]
+        if declared_remainder:
+            assert [(status, seq, chat) for status, seq, chat, _ in follower_notices] == [
+                ('PENDING', 1, 5022)], follower_notices
+            assert 'إغلاق جزئي' in follower_notices[0][3]
+        else:
+            assert [(status, seq, chat) for status, seq, chat, _ in follower_notices] == [
+                ('FAILED', 1, 5022), ('PENDING', 2, 5022)], follower_notices
+            assert 'إغلاق جزئي' in follower_notices[0][3] and 'أُغلقت التوصية المصدر' in follower_notices[1][3]
     elif phase == 'rollback-after-hit-stage':
         async def fail_partial(*args, **kwargs):
             with uow.independent_read_session() as session:
@@ -385,8 +403,9 @@ def child(url, phase):
             return
         if phase == 'edit-first-zero-predecessor':
             assert not effect(boundary)
-            assert after[:3] == ('CLOSED',D(0),D(140)), (boundary,after)
-            assert [k for _,k,_ in after[4]] == ['TP_UPDATED','TP2_HIT','PARTIAL','FINAL_CLOSE']
+            # Written shares 0+60: the declared 40% remainder stays open.
+            assert after[:3] == ('ACTIVE',D(40),None), (boundary,after)
+            assert [k for _,k,_ in after[4]] == ['TP_UPDATED','TP2_HIT','PARTIAL']
             assert effect(after)[0][1]['lifecycle_close_percent'] == 60
             print('SCALAR_TARGET_COMMIT_ORDER_PROVEN',phase)
             return
@@ -395,10 +414,12 @@ def child(url, phase):
             asyncio.run(alert._refresh_index_if_mutated('BTCUSDT:Futures'))
             asyncio.run(evaluate(alert.active_triggers['BTCUSDT:Futures'][0],140 if phase=='edit-first-predecessor' else 110))
             fresh_result = db()
-            if phase == 'edit-first-added-later':
+            if phase in ('edit-first-added-later', 'edit-first-removed-later'):
+                # Removed-later leaves one written 40% share: its declared
+                # 60% remainder stays open at the final target.
                 assert fresh_result[:3] == ('ACTIVE',D(60),None)
             else:
-                assert fresh_result[:3] == ('CLOSED',D(0),D(140 if phase=='edit-first-predecessor' else 110))
+                assert fresh_result[:3] == ('CLOSED',D(0),D(140))
             assert fresh_result[4][:len(boundary[4])] == boundary[4]
             print('SCALAR_TARGET_COMMIT_ORDER_PROVEN',phase)
             return

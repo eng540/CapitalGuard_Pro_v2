@@ -77,7 +77,7 @@ def test_real_review_tokens_never_yield_a_numeric_rec_id():
             assert TypedCallback.parse(cb).get_int(0) is None
 
 
-@pytest.mark.parametrize("label", ["✅ النشر الآن Publish Now", "📢 اختيار القنوات Select Channels", "📝 إضافة ملاحظات Add Notes", "❌ إلغاء الإنشاء Cancel Creation"])
+@pytest.mark.parametrize("label", ["✅ اعتماد ونشر", "📢 اختيار القنوات", "📝 إضافة ملاحظات", "❌ إلغاء الإنشاء"])
 def test_each_stale_review_button_mutates_nothing(world, label):
     cb = _review_buttons()[label]
     before = _snap(world.s)
@@ -95,7 +95,7 @@ def test_each_stale_review_button_mutates_nothing(world, label):
 
 def _dispatch_add_notes(world, ctx):
     life = _lifecycle(world.s)
-    q = _query(_review_buttons()["📝 إضافة ملاحظات Add Notes"])
+    q = _query(_review_buttons()["📝 إضافة ملاحظات"])
     upd = SimpleNamespace(callback_query=q, effective_chat=SimpleNamespace(type="private"))
     with patch.object(mh, "get_service", return_value=life), patch.object(mh, "safe_edit_message", new_callable=AsyncMock) as edit:
         asyncio.run(mh.ActionRouter.dispatch(upd, ctx, world.s, world.a))
@@ -139,7 +139,7 @@ def test_review_cancel_creation_with_a_live_draft_is_left_to_the_creation_conver
     ctx = _ctx()
     ctx.user_data["rec_creation_draft"] = {"token": "t" * 20}
     life = _lifecycle(world.s)
-    upd = SimpleNamespace(callback_query=_query(_review_buttons()["❌ إلغاء الإنشاء Cancel Creation"]), effective_chat=SimpleNamespace(type="private"))
+    upd = SimpleNamespace(callback_query=_query(_review_buttons()["❌ إلغاء الإنشاء"]), effective_chat=SimpleNamespace(type="private"))
     with patch.object(mh, "get_service", return_value=life), \
          patch.object(mh.PortfolioController, "handle_immediate_action", new_callable=AsyncMock) as imm:
         asyncio.run(mh.ActionRouter.dispatch(upd, ctx, world.s, world.a))
@@ -195,5 +195,25 @@ def test_characterization_last_input_state_fallback_survives_without_awaiting_in
     msg = MagicMock(); msg.text = "stray text"; msg.reply_text = AsyncMock()
     with patch.object(mh, "get_service", return_value=life):
         asyncio.run(mh.PortfolioController.handle_text_input(SimpleNamespace(message=msg), ctx, world.s, world.a))
+    # E four steps: staged only, wrong token no change, valid confirm once, repeat no second write
+    assert world.s.get(Recommendation, world.ra.id).notes == "orig"
+    assert "تأكيد تعديل" in msg.reply_text.await_args.args[0]
+    state = ctx.user_data["last_input_state"]
+    assert state["pending"]["value"] == "stray text"
+    token = state["edit_token"]
+    answers, edits = [], []
+    async def answer(t=None, **k): answers.append(t)
+    async def edit(t, **k): edits.append(t)
+    def press(tok):
+        q = SimpleNamespace(answer=answer, edit_message_text=edit, message=SimpleNamespace(chat_id=1, message_id=2))
+        with patch.object(mh, "get_service", return_value=life):
+            asyncio.run(mh.PortfolioController.handle_edit_confirm(
+                SimpleNamespace(callback_query=q), ctx, world.s, world.a,
+                TypedCallback.parse(f"mgmt:confirm_edit:{world.ra.id}:{tok}")))
+    press("wrong-token")
+    assert world.s.get(Recommendation, world.ra.id).notes == "orig"
+    press(token)
     assert world.s.get(Recommendation, world.ra.id).notes == "stray text"
-    assert "last_input_state" not in ctx.user_data  # cleared after the successful save
+    assert "last_input_state" not in ctx.user_data
+    press(token)  # repeat: no second write, stale refusal
+    assert world.s.get(Recommendation, world.ra.id).notes == "stray text"

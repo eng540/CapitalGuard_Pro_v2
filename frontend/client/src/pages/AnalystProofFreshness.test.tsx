@@ -151,12 +151,12 @@ it("keeps the selected dossier scope on retry and withholds any mismatched repor
 
 
 it.each([
-  {where:"proof", fields:{state:"ACTIVE",created_at:null,remaining_pct:null,result_pct:null}, visible:["وقت الإنشاء: غير متاح","الحصة المتبقية من الحجم الأصلي: غير متاحة"], hidden:["0%"]},
-  {where:"dossier", fields:{state:"ACTIVE",created_at:"2026-02-30T05:00:00Z",remaining_pct:"101",result_pct:"25"}, visible:["وقت الإنشاء: غير متاح","الحصة المتبقية من الحجم الأصلي: غير متاحة","لا عائد سعري كلي مقاس: النتيجة غير متاحة."], hidden:["101%","25%","2026-02-30T05:00:00Z"]},
-  {where:"proof", fields:{state:"ACTIVE",created_at:"2026-12-17T05:00:00Z",remaining_pct:"0.00",result_pct:null}, visible:["وقت الإنشاء: 2026-12-17T05:00:00Z","الحصة المتبقية من الحجم الأصلي: 0.00%"], hidden:[]},
-  {where:"proof", fields:{state:"CLOSED",created_at:"2026-12-17T05:00:00Z",remaining_pct:null,result_pct:"garbage"}, visible:["لا عائد سعري كلي مقاس: النتيجة غير متاحة."], hidden:["garbage%","الحصة المتبقية من الحجم الأصلي"]},
-  {where:"dossier", fields:{state:"CLOSED",created_at:"2026-12-17T05:00:00.123456+00:00",remaining_pct:null,result_pct:"-1.200",basis:"WEIGHTED_EXITS"}, visible:["-1.200%","خروجات موزونة","وقت الإنشاء: 2026-12-17T05:00:00.123456+00:00"], hidden:[]},
-  {where:"proof", fields:{state:"CLOSED",created_at:"2026-12-17T05:00:00Z",remaining_pct:null,result_pct:"0.00",basis:"WEIGHTED_EXITS"}, visible:["عائد سعري لتوصية مغلقة مقاسة واحدة: 0.00%","خروجات موزونة"], hidden:["لا عائد سعري كلي مقاس"]},
+  {where:"proof", fields:{state:"ACTIVE",created_at:null,remaining_pct:null,result_pct:null}, visible:["Active"], hidden:["0%","غير متاح"]},
+  {where:"dossier", fields:{state:"ACTIVE",created_at:"2026-02-30T05:00:00Z",remaining_pct:"101",result_pct:"25"}, visible:["Active"], hidden:["101%","25%","2026-02-30T05:00:00Z","غير متاح"]},
+  {where:"proof", fields:{state:"ACTIVE",created_at:"2026-12-17T05:00:00Z",remaining_pct:"0.00",result_pct:null}, visible:["08:00","المتبقي من الحجم: 0.00%"], hidden:["2026-12-17T05:00:00Z"]},
+  {where:"proof", fields:{state:"CLOSED",created_at:"2026-12-17T05:00:00Z",remaining_pct:null,result_pct:"garbage"}, visible:["Closed"], hidden:["garbage%","المتبقي من الحجم","غير متاح"]},
+  {where:"dossier", fields:{state:"CLOSED",created_at:"2026-12-17T05:00:00.123456+00:00",remaining_pct:null,result_pct:"-1.200",basis:"WEIGHTED_EXITS"}, visible:["-1.200%","خروجات موزونة","08:00"], hidden:["2026-12-17T05:00:00.123456+00:00"]},
+  {where:"proof", fields:{state:"CLOSED",created_at:"2026-12-17T05:00:00Z",remaining_pct:null,result_pct:"0.00",basis:"WEIGHTED_EXITS"}, visible:["Result 0.00%","خروجات موزونة"], hidden:["لا عائد سعري كلي مقاس"]},
 ])("keeps the row evidence honest in the authorized $where view ($fields.state/$fields.result_pct)", async ({where, fields, visible, hidden}) => {
   const client = new QueryClient({defaultOptions:{queries:{retry:false}}});
   const fixture = response("EVIDENCE-FIXTURE-ASSET");

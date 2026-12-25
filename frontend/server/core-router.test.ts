@@ -139,7 +139,7 @@ describe("CapitalGuard Core tRPC routes", () => {
       return new Response(JSON.stringify({ ok: true, entity_type: "USER_TRADE", public_ref: "USR-000012/T-0003", status: "ACTIVATED", closed_percent: 25, remaining_open_size_percent: 75, partial_close_price: 70123.45, replayed: false }), { status: 200 });
     });
     const caller = appRouter.createCaller({ ...coreContext(), user: { ...coreContext().user!, openId: "telegram:123456", role } });
-    await expect(caller.capitalguard.trader.partialCloseUserTrade({ publicRef: "USR-000012/T-0003", closePercent: 25, idempotencyKey: "partial-command-key-001" })).resolves.toMatchObject({ status: "ACTIVATED", remaining_open_size_percent: 75 });
+    await expect(caller.capitalguard.trader.partialCloseUserTrade({ publicRef: "USR-000012/T-0003", closePercent: "25", idempotencyKey: "partial-command-key-001" })).resolves.toMatchObject({ status: "ACTIVATED", remaining_open_size_percent: 75 });
     expect(requestUrl).toContain("/read-models/trader/123456/recommendations/USR-000012%2FT-0003/commands/partial-close");
     expect(JSON.parse(requestBody)).toEqual({ actor_telegram_id: 123456, close_percent: 25, idempotency_key: "partial-command-key-001" });
   });

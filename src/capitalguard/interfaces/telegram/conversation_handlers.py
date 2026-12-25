@@ -36,6 +36,7 @@ from capitalguard.application.services.telegram_market_entry import (
     REVIEW_KEY as _MARKET_REVIEW_KEY,
 )
 from capitalguard.domain.protection_policy import ProtectionPolicyError
+from capitalguard.domain.value_objects import SHARE_PRECISION_REFUSAL_AR
 from .ui_texts import build_review_text_with_price
 from . import private_face as pf
 from .keyboards import (
@@ -107,6 +108,7 @@ _SAFE_PRICES_ERRORS = frozenset({
     "Side must be LONG or SHORT.",
     "Entry and SL cannot be equal.",
     "Targets close percentages must total at most 100.",
+    SHARE_PRECISION_REFUSAL_AR,
 })
 _SAFE_PRICES_PATTERN = re.compile(r"Target \d{1,3} price invalid \(must be > 0\)\.")
 _GENERIC_PRICES_ERROR = "مدخلات الأسعار غير صالحة."
@@ -1022,7 +1024,7 @@ async def tradingview_drafts_entry(update: Update, context: ContextTypes.DEFAULT
         return None
     row = get_pending_draft(db_session, db_user.id, int(args[0]))
     if row is None:
-        await message.reply_text(pf.refusal('لم تُفتح المسودة', 'هذه المسودة لم تعد بانتظار المراجعة أو ليست لحسابك.', 'اعرض المسودات الحالية من /tvdrafts.'))
+        await message.reply_html(pf.refusal('لم تُفتح المسودة', 'هذه المسودة لم تعد بانتظار المراجعة أو ليست لحسابك.', 'اعرض المسودات الحالية من /tvdrafts.'))
         return None
     terms = row.response_json['terms']
     clean_creation_state(context)
@@ -1118,7 +1120,8 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
                     update, context,
                     pf.refusal("لم تُنشر التوصية",
                                "لا قنوات مختارة أو مرتبطة مفعّلة بحسابك.",
-                               "اربط قناة من /link_channel ثم عد للمعاينة، أو احفظها مسودة؛ قيمك باقية هنا."))
+                               "اربط قناة من /link_channel ثم عد للمعاينة، أو احفظها مسودة؛ قيمك باقية هنا."),
+                    parse_mode="HTML")
                 return AWAITING_REVIEW
 
             created_rec_entity, receipt = await _save_reviewed_draft(creation_service, str(query.from_user.id), db_session, draft)
@@ -1262,7 +1265,8 @@ async def channel_picker_handler(update: Update, context: ContextTypes.DEFAULT_T
             await _mh.PortfolioController._deliver_outcome(
                 update, context,
                 pf.refusal("لم تُختر قنوات بعد", "اختيار القنوات فارغ الآن.",
-                           "اختر قناة مفعّلة واحدة على الأقل، أو اربط قناة من /link_channel."))
+                           "اختر قناة مفعّلة واحدة على الأقل، أو اربط قناة من /link_channel."),
+                parse_mode="HTML")
             return AWAITING_CHANNELS
         if action in (CallbackAction.BACK.value, CallbackAction.CONFIRM.value):
             # The picker selects channels only; it never approves a recommendation.
@@ -1518,7 +1522,7 @@ async def partial_close_custom_start(update: Update, context: ContextTypes.DEFAU
 
     parsed_data = CallbackBuilder.parse(query.data) # rec:partial_close_custom:<rec_id>
     params = parsed_data.get("params", [])
-    rec_id = int(params[0]) if params and params[0].isdigit() else None
+    rec_id = int(params[0]) if params and len(params[0]) <= 20 and params[0].isdecimal() else None
     if rec_id is None:
         return ConversationHandler.END
 
@@ -1674,7 +1678,7 @@ async def user_trade_close_start(update: Update, context: ContextTypes.DEFAULT_T
 
     parsed_data = CallbackBuilder.parse(query.data) # pos:cl:trade:<trade_id>
     params = parsed_data.get("params", [])
-    trade_id = int(params[1]) if params and len(params) > 1 and params[1].isdigit() else None
+    trade_id = int(params[1]) if params and len(params) > 1 and len(params[1]) <= 20 and params[1].isdecimal() else None
     if trade_id is None:
         return ConversationHandler.END
 

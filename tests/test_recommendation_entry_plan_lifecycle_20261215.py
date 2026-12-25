@@ -605,7 +605,7 @@ async def test_real_review_creation_commits_venue_cut_then_existing_writer_for_l
     draft['target_channel_ids'] = {-1025}
     _stage_fixed_preview(draft, analyst.telegram_user_id, {'order_type': 'LIMIT', 'entry': str(draft['entry'])})
     review = build_review_text_with_price(draft)
-    assert all(part in review for part in ('100', '95', '50%', '60', '110')) and 'Entry Price:' not in review
+    assert all(part in review for part in ('100', '95', '50%', '97.5', '110', 'SL: 80', 'H1 close', '10 دقائق')) and 'Entry Price:' not in review
 
     def spot_point(seq, at, price):
         return dict(_point(seq, at, price), plan_first_trade_id=seq * 2, plan_last_trade_id=seq * 2 + 1)

@@ -61,7 +61,16 @@ async def test_web_open_views_whitelist_scalar_source_before_converting_or_prici
     repo = RecordingRepository()
     trades = TradeService.__new__(TradeService)
     trades.repo = repo
-    price = NS(get_cached_price=AsyncMock(return_value=101.0))
+    from datetime import datetime, timezone
+    from decimal import Decimal as _Decimal
+    from capitalguard.infrastructure.market.card_quotes import CardObservedQuote
+    _observed = datetime.now(timezone.utc)
+    def _timed(symbol, **_kw):
+        return CardObservedQuote(symbol, 'Spot', 'BINANCE_SPOT_AGGTRADE',
+                                 _Decimal('101'), _observed)
+    price = NS(get_cached_price=AsyncMock(return_value=101.0),
+               get_timed_spot_quote=AsyncMock(side_effect=_timed),
+               get_timed_futures_quote=AsyncMock(side_effect=_timed))
     perf = NS(get_trader_performance_report=Mock(return_value={'synthetic': 0}),
               get_trader_funnel_metrics=Mock(return_value={'synthetic': 0}))
     request = NS(headers={}, app=NS(state=NS(services={'trade_service': trades, 'price_service': price,
@@ -83,6 +92,7 @@ async def test_web_open_views_whitelist_scalar_source_before_converting_or_prici
     repo.converted_trade_refs.clear()
     repo.converted_recommendation_refs.clear()
     price.get_cached_price.reset_mock()
+    price.get_timed_spot_quote.reset_mock()
 
     src = _recommendation(db_session, owner, ref('PRIVATE-SOURCE'), 'SOLUSDT', native_order_kind='PLAN')
     _trade(db_session, actor, ref('SHAPED-AS-SCALAR'), 'SOLUSDT', source_recommendation_id=src.id)
@@ -94,7 +104,9 @@ async def test_web_open_views_whitelist_scalar_source_before_converting_or_prici
     assert result == baseline
     assert repo.converted_trade_refs == [good_trade.public_ref]
     assert repo.converted_recommendation_refs == [good_rec.public_ref]
-    assert {call.args[0] for call in price.get_cached_price.await_args_list} == {'BTCUSDT', 'ETHUSDT'}
+    priced = (price.get_cached_price if route == 'portfolio'
+              else price.get_timed_spot_quote)
+    assert {call.args[0] for call in priced.await_args_list} == {'BTCUSDT', 'ETHUSDT'}
 
 
 @pytest.mark.asyncio

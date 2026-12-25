@@ -118,6 +118,13 @@ def market_band_width_pct(lower: Decimal, upper: Decimal, entry: Decimal) -> str
 def recommendation_content_hash(recommendation: dict, reviewed_market_entry: str | None = None) -> str:
     """One canonical content identity for a recommendation payload, shared by preview and
     confirm. Covers every financial field, including leverage and channel selection."""
+    # Stored share precision is enforced before signing, on every surface
+    # that binds a preview: a finer share is refused here, never signed and
+    # then rounded by the NUMERIC(5,2) open-size column after publication.
+    from capitalguard.domain.value_objects import targets_share_precision_error
+    precision_error = targets_share_precision_error(recommendation.get("targets"))
+    if precision_error:
+        raise PreviewBindingError(precision_error)
     canonical = {
         "asset": str(recommendation["asset"]).strip().upper(),
         "side": str(recommendation["side"]).strip().upper(),

@@ -36,23 +36,23 @@ def test_market_spot_and_futures_cards_differ_and_name_the_market():
     spot = build_review_text_with_price(_market_draft("Spot"))
     futures = build_review_text_with_price(_market_draft("Futures"))
     assert spot != futures
-    assert "شراء LONG · فوري Spot" in spot
-    assert "العقود الآجلة Futures" not in spot
-    assert "شراء LONG · العقود الآجلة Futures" in futures
-    assert "فوري Spot" not in futures
+    # face 2k: direction on the header line, market on its own line
+    assert "📈 LONG" in spot and "🪙 Spot" in spot
+    assert "Futures" not in spot
+    assert "📈 LONG" in futures and "⚡ Futures" in futures
+    assert "Spot" not in futures
 
 
 def test_market_short_futures_card_names_direction_and_market():
     text = build_review_text_with_price(_market_draft("Futures", side="SHORT"))
-    assert "بيع SHORT · العقود الآجلة Futures" in text
+    assert "📉 SHORT" in text and "⚡ Futures" in text
 
 
-def test_fixed_review_card_rendering_is_unchanged():
+def test_fixed_review_card_names_direction_and_market():
     draft = deepcopy(_market_draft("Spot"))
     draft["order_type"] = "LIMIT"
     draft["entry"] = "100"
     del draft[REVIEW_KEY]
     text = build_review_text_with_price(draft)
-    assert "الاتجاه Direction: 🟢 <b>شراء LONG</b>" in text
-    assert "فوري Spot" not in text
-    assert "العقود الآجلة Futures" not in text
+    assert "📈 LONG" in text and "🪙 Spot" in text
+    assert "Futures" not in text

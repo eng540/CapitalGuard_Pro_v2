@@ -41,6 +41,7 @@ async def test_stale_creation_card_cannot_start_a_historical_handoff(monkeypatch
 @pytest.mark.asyncio
 async def test_forwarded_review_retains_existing_historical_actions(monkeypatch):
     draft = fp()
+    draft['edit_reason'] = 'documented correction fixture'
     assert any(':rr:' in action for action in buttons(tsh.preview_keyboard(draft)))
     assert any(action.endswith(':IMPORT_HISTORICAL') for action in buttons(
         hfh._preview_action_markup(31, {'IMPORT_HISTORICAL', 'DISMISS'})))

@@ -80,7 +80,9 @@ def test_c09_partial_lifecycle_milestone_is_not_execution_fill():
         analyst_id=1,
         open_size_percent=Decimal("100"),
         entry=Decimal("100"),
-        side="LONG",
+        side="LONG", targets=[{"price": "120", "close_percent": 100}], events=[],
+        native_order_kind=None, stop_loss=Decimal("90"), market="Futures",
+        profit_stop_active=False, profit_stop_mode="NONE",
     )
     service = LifecycleService(_FakeRepo(record), SimpleNamespace())
     session = _FakeSession()

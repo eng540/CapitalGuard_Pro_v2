@@ -41,7 +41,7 @@ export default function AnalystAssignment() {
       <AlertDialogContent dir="rtl">
         <AlertDialogTitle>تأكيد تعيين محلل</AlertDialogTitle>
         <AlertDialogDescription>تأكد من معرّف حساب Telegram قبل منح صلاحية المحلل: <bdi className="font-mono">{attempt?.targetTelegramId}</bdi>.</AlertDialogDescription>
-        {assignment.isError && <p className="text-sm text-rose-300" role="alert">لم يؤكد Core التعيين. تأكد من المعرّف وصلاحية المالك، ثم أعد المحاولة.</p>}
+        {assignment.isError && <p className="text-sm text-rose-300" role="alert">لم يؤكد النظام التعيين. تأكد من المعرّف وصلاحية المالك، ثم أعد المحاولة.</p>}
         <AlertDialogFooter>
           <AlertDialogCancel disabled={assignment.isPending}>إلغاء</AlertDialogCancel>
           <Button type="button" disabled={!attempt || assignment.isPending} onClick={() => { if (attempt) assignment.mutate(attempt); }}>

@@ -54,7 +54,7 @@ def test_parse_one_number(parsing_service: ParsingService, input_str, expected):
     ([], []),
     (["50k@"], [{"price": Decimal("50000"), "close_percent": 0.0}]), # Treat as 0% if percentage missing after @
     (["55.5@25.5"], [{"price": Decimal("55.5"), "close_percent": 25.5}]),
-    (["٦٠٠٠٠@٥٠", "٦٢٠٠٠"], [{"price": Decimal("60000"), "close_percent": 50.0}, {"price": Decimal("62000"), "close_percent": 50.0}]), # Arabic numerals in targets
+    (["٦٠٠٠٠@٥٠", "٦٢٠٠٠"], [{"price": Decimal("60000"), "close_percent": Decimal("50")}, {"price": Decimal("62000"), "close_percent": None}]), # Arabic numerals; bare = unstated
 ])
 def test_parse_targets_list(parsing_service: ParsingService, input_tokens, expected):
     """Tests the internal target list parsing helper."""

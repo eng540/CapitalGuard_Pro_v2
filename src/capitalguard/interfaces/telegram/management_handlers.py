@@ -53,6 +53,7 @@ from capitalguard.infrastructure.notify.telegram import TelegramNotifier
 from capitalguard.interfaces.telegram.auth import require_active_user, get_db_user
 from capitalguard.infrastructure.db.models import User, UserTradeStatusEnum
 from capitalguard.domain.protection_policy import ProtectionPolicyError
+from capitalguard.domain.value_objects import SHARE_PRECISION_REFUSAL_AR
 from capitalguard.domain.entities import UserType as UserTypeEntity
 from capitalguard.application.display_presentation import display_ref_or_unavailable, status_label_ar
 from capitalguard.application.services.scalar_source_access import resolve_scalar_source
@@ -67,6 +68,21 @@ from capitalguard.interfaces.telegram.parsers import parse_number, parse_targets
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 log = logging.getLogger(__name__)
+
+
+def _stage_pending_targets(targets):
+    """Staged edit targets: an unstated share stays None, never written 0."""
+    return [{"price": str(t["price"]),
+             "close_percent": (None if t.get("close_percent") is None else str(t["close_percent"]))}
+            for t in targets]
+
+
+def _confirm_pending_targets(pending_targets):
+    """Confirm-side rebuild: None survives to the writer (Decimal(None)
+    must never be attempted on an unstated share)."""
+    return [{"price": Decimal(t["price"]),
+             "close_percent": (None if t["close_percent"] is None else Decimal(t["close_percent"]))}
+            for t in pending_targets]
 
 async def _render_observed_card(context, rec, *, channel_refresh=False, channel_decision=False,
                                 include_recorded_close=False, display_number=None,
@@ -180,6 +196,7 @@ _SAFE_VALIDATION_MESSAGES = frozenset({
     'SHORT targets must be < Entry.',
     'Targets must be a non-empty list.',
     'Targets close percentages must total at most 100.',
+    SHARE_PRECISION_REFUSAL_AR,
     'Trusted market price is unavailable',
     'User not found.',
     'UserTrade entry and stop loss must be positive',
@@ -203,6 +220,9 @@ _WRAPPED_VALIDATION_PREFIXES = (
 )
 _GENERIC_ERROR_TEXT = "❌ حدث خطأ غير متوقع؛ لم يُجزم بتطبيق التغيير. راجع القيمة الحالية قبل التكرار."
 _VALIDATION_AR = {
+    'Cannot move to BE: live price unavailable, try again.': 'السعر الحي غير متاح الآن؛ أعد المحاولة بعد قليل.',
+    'Cannot move to BE: price is already beyond the breakeven level.': 'السعر تجاوز مستوى التعادل بالفعل؛ لا يُنقل الوقف إليه.',
+    'Cannot move to BE: this entry cannot be matched at the supported price precision. No change was made.': 'سعر الدخول لا يُطابَق بدقة الأسعار المدعومة.',
     'Access Denied': 'هذا الإجراء لصاحب التوصية وحده؛ لم يتغيّر شيء.',
     'LONG stop_loss must be below entry': 'وقف LONG يجب أن يكون تحت سعر الدخول.',
     'SHORT stop_loss must be above entry': 'وقف SHORT يجب أن يكون فوق سعر الدخول.',
@@ -214,6 +234,7 @@ _VALIDATION_AR = {
     'Invalid targets': 'الأهداف غير صالحة؛ اكتب كل هدف بسعره وحصته مثل 99000@50.',
     'Targets must be a non-empty list.': 'أضف هدفاً واحداً على الأقل.',
     'Targets close percentages must total at most 100.': 'حصص الأهداف لا تتجاوز 100% في مجموعها.',
+    SHARE_PRECISION_REFUSAL_AR: SHARE_PRECISION_REFUSAL_AR,
     'Trusted market price is unavailable': 'السعر الحي الموثّق غير متاح الآن؛ لم يُنفَّذ الإجراء.',
     'Entry only editable PENDING.': 'سعر الدخول يُعدَّل قبل التفعيل فقط.',
     'Only ACTIVE trades.': 'هذا الإجراء للتوصيات المفعّلة فقط.',
@@ -581,10 +602,8 @@ class PortfolioController:
                 tokens = normalize_edit_targets_text(text_val)
                 targets = parse_targets_list(tokens)
                 if not targets: raise ValueError("Invalid targets")
-                pending = {"kind": "targets",
-                           "targets": [{"price": str(t["price"]), "close_percent": str(t.get("close_percent") or 0)}
-                                       for t in targets]}
-                new_label = "، ".join(f"{t['price']}@{t['close_percent']}%" for t in pending["targets"])
+                pending = {"kind": "targets", "targets": _stage_pending_targets(targets)}
+                new_label = "، ".join(f"{t['price']}@" + ("-" if t["close_percent"] is None else f"{t['close_percent']}%") for t in pending["targets"])
             elif action == ManagementAction.EDIT_NOTES.value:
                 pending = {"kind": "notes", "value": text_val}
                 new_label = text_val[:200]
@@ -680,8 +699,7 @@ class PortfolioController:
                 elif action == ManagementAction.EDIT_ENTRY.value:
                     await lifecycle.update_entry_and_notes_async(rec_id, uid, new_entry=val, new_notes=None, db_session=db_session)
             elif pending["kind"] == "targets":
-                targets = [{"price": Decimal(t["price"]), "close_percent": Decimal(t["close_percent"])}
-                           for t in pending["targets"]]
+                targets = _confirm_pending_targets(pending["targets"])
                 await lifecycle.update_targets_for_user_async(rec_id, uid, targets, db_session)
             elif pending["kind"] == "notes":
                 await lifecycle.update_entry_and_notes_async(
@@ -708,14 +726,19 @@ class PortfolioController:
             _log_swallowed(log, "management_handlers:edit_panel_refresh", _exc, level=logging.WARNING)
 
     @staticmethod
-    async def _deliver_outcome(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> bool:
-        """Send the action outcome ONCE as a normal bot message (static text only, no parse mode).
+    async def _deliver_outcome(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str, parse_mode=None) -> bool:
+        """Send the action outcome ONCE as a normal bot message.
+
+        Plain text by default (no parse mode); a caller passing the private
+        face's HTML refusal template must say parse_mode="HTML" explicitly,
+        or the user sees the literal <b> tags.
 
         The immediate "Processing..." callback answer stays as the acknowledgement. The outcome does NOT depend on a
         second answer of the same callback query (whether Telegram honours one is not established). A failed send is logged
         by exception type only and never turns a committed action into a reported failure."""
         try:
-            await context.bot.send_message(chat_id=update.callback_query.message.chat_id, text=text)
+            kwargs = {"parse_mode": parse_mode} if parse_mode else {}
+            await context.bot.send_message(chat_id=update.callback_query.message.chat_id, text=text, **kwargs)
             return True
         except Exception as _exc:
             _log_swallowed(log, "management_handlers:outcome_send", _exc, level=logging.WARNING)
@@ -835,13 +858,13 @@ class PortfolioController:
 
             # Refresh uses only the existing, verified destination.
             if grant:
-                kb = public_channel_keyboard(rec_id, context.bot.username, plan_delivery_id=grant.source.delivery_id,
+                kb = public_channel_keyboard(rec_id, context.bot.username, plan_delivery_id=grant.source.delivery_id, record_ref=getattr(rec_orm, 'public_ref', None),
                                              analysis_only=getattr(rec_entity, 'status', None) == 'CLOSED')
             else:
                 source = resolve_scalar_source(db_session, rec_id=rec_id, channel_id=query.message.chat_id,
                                                message_id=query.message.message_id)
                 delivery_id = source.delivery_id if source else None
-                kb = public_channel_keyboard(rec_id, context.bot.username, scalar_delivery_id=delivery_id,
+                kb = public_channel_keyboard(rec_id, context.bot.username, scalar_delivery_id=delivery_id, record_ref=getattr(rec_orm, 'public_ref', None),
                                              analysis_only=bool(delivery_id) and getattr(rec_entity, 'status', None) == 'CLOSED',
                                              channel_id=query.message.chat_id,
                                              message_id=query.message.message_id)
@@ -1143,7 +1166,7 @@ def _reminder_remaining_ids(query, prefix: str, acted_id: int) -> list[int]:
     for row in (getattr(markup, "inline_keyboard", None) or []):
         for btn in row:
             parts = (getattr(btn, "callback_data", "") or "").split(":")
-            if len(parts) == 3 and parts[0] == prefix and parts[2].isdigit():
+            if len(parts) == 3 and parts[0] == prefix and len(parts[2]) <= 20 and parts[2].isdecimal():
                 item_id = int(parts[2])
                 if item_id != acted_id and item_id not in ids:
                     ids.append(item_id)

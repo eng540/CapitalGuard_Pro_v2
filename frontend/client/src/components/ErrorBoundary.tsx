@@ -32,8 +32,9 @@ class ErrorBoundary extends Component<Props, State> {
             />
 
             <h2 className="text-xl mb-4">حدث خطأ غير متوقع.</h2>
-            <p className="mb-6 text-sm text-muted-foreground">أعد تحميل الصفحة، وإن تكرر الخطأ فتواصل مع الدعم.</p>
+            <p className="mb-6 text-sm text-muted-foreground">أعد تحميل الصفحة، وإن تكرر الخطأ فراسل بوت CapitalGuard في تيليجرام واذكر ما كنت تفعله.</p>
 
+            <a href="https://t.me/cg_test_lab_540_bot" className="mb-3 inline-flex min-h-11 items-center text-sm text-cyan-200 underline underline-offset-2">الدعم عبر البوت في تيليجرام</a>
             <button
               onClick={() => window.location.reload()}
               className={cn(

@@ -303,7 +303,7 @@ async def test_unexpected_restore_error_uses_safe_unconfirmed_reply(monkeypatch,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("exc_type, expected", [
-    (ValueError, "⚠️ Invalid Alpha grant. Check the arguments."),
+    (ValueError, "⚠️ منح Alpha غير صالح؛ راجع المعرّف والمزايا. لم يُسجّل شيء."),
     (RuntimeError, "❌ تعذر تسجيل منح Alpha. لم يتم تحصيل أي مبلغ."),
 ])
 async def test_grant_alpha_replies_never_echo_exception(monkeypatch, caplog, exc_type, expected):

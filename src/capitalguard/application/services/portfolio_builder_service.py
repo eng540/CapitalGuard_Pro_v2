@@ -31,7 +31,7 @@ MAX_CHANNELS = 20          # channels listed per command page
 
 
 def _hit_target_indices(events) -> set[int]:
-    return {int(e.event_type[2:]) for e in events if e.event_type.startswith("TP") and e.event_type[2:].isdigit()}
+    return {int(e.event_type[2:]) for e in events if e.event_type.startswith("TP") and e.event_type[2:].isascii() and e.event_type[2:].isdigit()}
 
 
 def simulation_state(events, total_targets: int) -> str:
@@ -79,7 +79,7 @@ class PortfolioBuilderService:
             return None
         q = select(ChannelCatalog).where(ChannelCatalog.is_active.is_(True))
         catalog = session.execute(q.where(ChannelCatalog.channel_code == code)).scalars().first()
-        if catalog is None and code.lstrip("-").isdigit():
+        if catalog is None and len(code) <= 20 and code.lstrip("-").isdecimal():
             catalog = session.execute(
                 q.where(ChannelCatalog.telegram_channel_id == int(code))
             ).scalars().first()

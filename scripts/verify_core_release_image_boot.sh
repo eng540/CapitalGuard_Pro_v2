@@ -44,7 +44,13 @@ echo "expected alembic head: $expected_revision"
 if [[ -n "$pinned_revision" && "$pinned_revision" != auto && "$pinned_revision" != "$expected_revision" ]]; then
   echo "note condition=stale-alembic-pin-ignored pinned=[$pinned_revision] derived=[$expected_revision]"
 fi
-fail() { echo "FAIL condition=$1 expected=[$2] actual=[$3]" >&2; exit 1; }
+fail() {
+  echo "FAIL condition=$1 expected=[$2] actual=[$3]" >&2
+  # Annotation survives even when the job log itself is not readable
+  # (public logs answered 403 once and hid which condition failed).
+  echo "::error::core-image-boot condition=$1 expected=[$2] actual=[$3]"
+  exit 1
+}
 check_eq() { # name expected actual
   if [[ "$2" != "$3" ]]; then fail "$1" "$2" "$3"; fi
   echo "ok condition=$1"
@@ -53,6 +59,19 @@ image_log() { docker logs "$app" --tail 80 || true; }
 cleanup() { docker rm -f "$app" "$pg" "$redis" >/dev/null 2>&1 || true; docker network rm "$net" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 check_eq clean-worktree "" "$(git status --porcelain)"
+# Docker Hub anonymous pulls are rate-limited (429/auth) on shared
+# runners -- the fresh-PostgreSQL job already uses the ECR Public
+# docker/library mirror for exactly this reason. Pre-pull the base
+# image from the Google mirror the ai-service image uses and tag it
+# under the Dockerfile's own name, so the production Dockerfile is
+# unchanged and the build does not depend on a Hub pull; if the
+# mirror is unreachable the build falls back to pulling as before.
+if docker pull mirror.gcr.io/library/python:3.11.9-slim-bookworm >/dev/null 2>&1; then
+  docker tag mirror.gcr.io/library/python:3.11.9-slim-bookworm python:3.11.9-slim-bookworm
+  echo "ok condition=base-image-mirror"
+else
+  echo "note condition=base-image-mirror-unavailable falling back to docker build pull"
+fi
 docker build --label "org.opencontainers.image.revision=$head" -t "$tag" -f Dockerfile .
 check_eq image-revision-label "$head" \
   "$(docker image inspect "$tag" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')"
@@ -69,8 +88,8 @@ fi
 docker network create --internal "$net" >/dev/null
 check_eq internal-network true "$(docker network inspect "$net" --format '{{.Internal}}')"
 # No alternate/default external network is attached and no port is published.
-docker run -d --name "$pg" --network "$net" --network-alias db -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=cg_image_boot "postgres:$pg_major" >/dev/null
-docker run -d --name "$redis" --network "$net" --network-alias redis redis:7-alpine >/dev/null
+docker run -d --name "$pg" --network "$net" --network-alias db -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=cg_image_boot "public.ecr.aws/docker/library/postgres:$pg_major" >/dev/null
+docker run -d --name "$redis" --network "$net" --network-alias redis public.ecr.aws/docker/library/redis:7-alpine >/dev/null
 pg_ready=""
 for _ in $(seq 1 30); do
   if docker exec "$pg" pg_isready -h 127.0.0.1 -U postgres -d cg_image_boot >/dev/null 2>&1; then pg_ready=1; break; fi
@@ -93,9 +112,13 @@ UPDATE recommendations SET native_order_kind='BREAKOUT', native_price_policy='WR
  native_entry_progress='{"fixture":"preserve me"}', is_shadow=true WHERE id=2;
 SQL
 snapshot() {
-  # Columns added after the base revision are excluded on both sides so the
-  # comparison proves seeded rows survive the boot migration unchanged.
-  psql -Atc "SELECT to_jsonb(r) - 'entry_plan_terms' - 'trailing_restart_checkpoint' FROM recommendations AS r ORDER BY id"
+  # All three columns added to recommendations after the base revision
+  # (entry_plan_terms, trailing_restart_checkpoint, valid_until) are
+  # excluded on both sides, so the comparison covers every base column
+  # and proves seeded rows survive the boot migration unchanged; the
+  # post-base-columns-null check below proves the three added columns
+  # themselves stay NULL on the seeded rows.
+  psql -Atc "SELECT to_jsonb(r) - 'entry_plan_terms' - 'trailing_restart_checkpoint' - 'valid_until' FROM recommendations AS r ORDER BY id"
 }
 before=$(snapshot)
 # Mount the test adapter outside /app; it is not part of the tagged image.
@@ -129,6 +152,8 @@ for _ in $(seq 1 85); do
 done
 if [[ -z "$ready" ]]; then
   echo "FAIL condition=health-ready-probe expected=[health+ready ok, build $head] actual=[see probe log and image log]" >&2
+  echo "::error::core-image-boot condition=health-ready-probe app_running=$(docker inspect "$app" --format '{{.State.Running}}' 2>/dev/null || echo unknown) app_exit=$(docker inspect "$app" --format '{{.State.ExitCode}}' 2>/dev/null || echo unknown)"
+  docker logs "$app" --tail 15 2>/dev/null | sed 's/%/%25/g' | while IFS= read -r line; do echo "::error::core-image-boot-log $line"; done || true
   cat "${RUNNER_TEMP:-/tmp}/cg-image-readiness-$$.log" >&2 || true
   image_log >&2
   exit 1
@@ -142,7 +167,7 @@ check_eq alembic-version "$expected_revision" "$(psql -Atc 'SELECT version_num F
 check_eq backup-schedule-row 1 \
   "$(psql -Atc 'SELECT count(*) FROM backup_schedule WHERE id=1 AND due_epoch=0 AND last_notice_kind IS NULL AND lease_token IS NULL AND lease_until IS NULL AND delivered_epoch IS NULL')"
 check_eq post-base-columns-null 2 \
-  "$(psql -Atc 'SELECT count(*) FROM recommendations WHERE entry_plan_terms IS NULL AND trailing_restart_checkpoint IS NULL')"
+  "$(psql -Atc 'SELECT count(*) FROM recommendations WHERE entry_plan_terms IS NULL AND trailing_restart_checkpoint IS NULL AND valid_until IS NULL')"
 check_eq native-spot-probe-gate-row 1 \
   "$(psql -Atc 'SELECT count(*) FROM native_spot_probe_gate WHERE id=1 AND claim IS NULL AND not_before IS NULL AND claim_expires_at IS NULL')"
 printf 'Exact Dockerfile image %s: entrypoint, migrated PG%s rows and %s, /health, /ready; internal Docker network; Telegram stub only.\n' "$head" "$pg_major" "$expected_revision"

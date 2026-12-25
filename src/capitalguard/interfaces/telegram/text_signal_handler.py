@@ -1284,14 +1284,6 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     if action == "skip":      # old cards: the reason is mandatory now, never skipped
         await query.answer("سبب التصحيح الموثق إلزامي؛ اكتبه رداً على رسالة الطلب.", show_alert=True)
         return
-        preview["edit_reason"] = ""
-        _unregister_edit_prompt(query.message.chat_id, query.message.message_id)
-        await query.answer()
-        try:
-            await query.message.delete()
-        except Exception as exc:
-            log.debug("text-signal edit-reason prompt delete failed: error_type=%s", type(exc).__name__)
-        return
     if action == "back":
         if not _is_forward(preview):
             prompt = _EDIT_REGISTRY.get((query.message.chat_id, query.message.message_id))
@@ -1770,7 +1762,9 @@ def _weights(raw, *, max_rows, allow_unstated=False):
         # malformed share ("@0,47", "@abc", "@") is refused here, before
         # any draft mutation; it must never fall through to the null that
         # "@-" carries.
-        unstated = bool(allow_unstated and sep and share_text.strip() == "-")
+        # Bare target (no "@") beside stated shares is unstated too —
+        # Mini App preview generates exactly that form.
+        unstated = bool(allow_unstated and (not sep or share_text.strip() == "-"))
         if unstated:
             share = None
         else:
@@ -1780,6 +1774,21 @@ def _weights(raw, *, max_rows, allow_unstated=False):
             raise ValueError("صيغة المستوى: السعر@النسبة. مثل 100@60 95@40"
                              + ("، أو 95@- لحصة غير مذكورة." if allow_unstated else "."))
         rows.append((price, share))
+    if allow_unstated:
+        # Canonical precision refusal before the total check: a finer
+        # written share is refused for its precision, never masked by
+        # a generic total message.
+        from capitalguard.domain.value_objects import (
+            SHARE_PRECISION_REFUSAL_AR, share_precision_is_storable)
+        if any(share is not None and not share_precision_is_storable(share)
+               for _, share in rows):
+            raise ValueError(SHARE_PRECISION_REFUSAL_AR)
+    if allow_unstated:
+        from capitalguard.domain.value_objects import (
+            SHARE_PRECISION_REFUSAL_AR, share_precision_is_storable)
+        if any(share is not None and not share_precision_is_storable(share)
+               for _, share in rows):
+            raise ValueError(SHARE_PRECISION_REFUSAL_AR)
     stated = [share for _, share in rows if share is not None]
     total_ok = (sum(stated, Decimal(0)) <= 100 if len(stated) != len(rows)
                 else sum(stated, Decimal(0)) == 100)
@@ -1856,10 +1865,12 @@ def apply_preview_value_fields(preview, parts):
             rows = _weights(val, max_rows=12, allow_unstated=True)
             targets = [{"price": p, "close_percent": float(w) if w is not None else None}
                        for p, w in rows]
-            # Don't persist more share precision than live targets can carry.
-            if any(w is not None and Decimal(str(t["close_percent"])) != w
-                   for t, (_, w) in zip(targets, rows)):
-                raise ValueError("اختصر عدد الخانات العشرية في حصص الأهداف.")
+            # Literal precision before float: finer than stored 0.01%
+            # refuses with the canonical Arabic reason, never collapses.
+            from capitalguard.domain.value_objects import (
+                SHARE_PRECISION_REFUSAL_AR, share_precision_is_storable)
+            if any(w is not None and not share_precision_is_storable(w) for _, w in rows):
+                raise ValueError(SHARE_PRECISION_REFUSAL_AR)
             result["targets"] = targets
         elif key == "stop_condition":
             close = normalize_stop_close(val)

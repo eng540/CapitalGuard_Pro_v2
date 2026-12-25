@@ -396,6 +396,7 @@ def test_keyboard_card_uses_activation_price():
         return "\n".join(b.text for row in mk.inline_keyboard for b in row)
 
     text = _text(_item(D("103")))
+    # The activation price still drives both PnL and the entry shown.
     assert "العائد: -1.94%" in text and "الدخول: 103" in text
     text2 = _text(_item(None))
     assert "العائد: +1.00%" in text2 and "الدخول: 100" in text2

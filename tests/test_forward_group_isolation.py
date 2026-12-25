@@ -93,14 +93,13 @@ def test_legacy_forward_registration_keeps_saved_template_and_explains_expired_b
     from unittest.mock import AsyncMock
     app = Application.builder().token("123456:TEST-TOKEN-NOT-REAL").build()
     fwd.register_forward_parsing_handlers(app)
-    expired, saved = app.handlers[1]
-    assert all(isinstance(h, CallbackQueryHandler) for h in (expired, saved))
-    assert expired.pattern.match('fwd_parse:1') and not expired.pattern.match('save_template:1')
+    from telegram.ext import ConversationHandler
+    conv, saved = app.handlers[1]
+    assert isinstance(conv, ConversationHandler)
+    assert isinstance(saved, CallbackQueryHandler)
     assert saved.callback is fwd.save_template_confirm_handler and saved.pattern.match('save_template:1')
-    query = SimpleNamespace(answer=AsyncMock())
-    asyncio.run(expired.callback(SimpleNamespace(callback_query=query), None))
-    query.answer.assert_awaited_once()
-    assert query.answer.await_args.kwargs == {'show_alert': True}
+    # Exactly one handler answers fwd_parse callbacks (no duplicate reply).
+    assert 2 not in app.handlers
 
 
 @pytest.mark.parametrize('raises', [False, True])
@@ -234,7 +233,7 @@ def test_inactive_user_return_is_consumed_and_gets_the_access_denied_reply_once(
     fwd.register_forward_parsing_handlers(app)
     asyncio.run(_run(app, _update(app, "TEST ONLY: verification message. Not a signal.")))
     assert CALLS == [], CALLS
-    assert len(replies) == 1 and "Access Denied" in replies[0], replies
+    assert len(replies) == 1 and "لم يُفعَّل حسابك بعد" in replies[0], replies
 
 
 # ---- real application error handler (interfaces/api/main.py) -------------------------------------------------

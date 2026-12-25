@@ -32,6 +32,11 @@ class Env:
                 env.quoted.append(bool(k.get("reply_parameters") and k["reply_parameters"].message_id == s.message_id and k["reply_parameters"].allow_sending_without_reply))
                 return SimpleNamespace(message_id=1)
 
+        # A session the owner-controls gate can read: no persisted row means
+        # the surface default (open). A bare namespace made the gate refuse
+        # declared-unavailable before routing ever ran.
+        self.session = SimpleNamespace(
+            get=lambda model, pk, **k: None, rollback=lambda: None, commit=lambda: None)
         self.update = SimpleNamespace(message=Msg(), effective_chat=SimpleNamespace(type="private"))
         self.context = SimpleNamespace(user_data={}, job_queue=SimpleNamespace(get_jobs_by_name=lambda n: [], run_once=lambda *a, **k: None))
 
@@ -70,7 +75,7 @@ class Env:
             monkeypatch.setattr(h, "make_http_ai_call", lambda url, uid, **k: ai)
 
     def run(self):
-        asyncio.run(RAW(self.update, self.context, SimpleNamespace(), SimpleNamespace(id=3)))
+        asyncio.run(RAW(self.update, self.context, self.session, SimpleNamespace(id=3)))
 
 
 def test_non_signal_is_rejected_with_nothing_staged_and_no_batch_state(monkeypatch):
@@ -308,7 +313,7 @@ def test_failure_during_a_retry_is_silent_and_marks_the_job_for_another_try(monk
 
 def test_queue_unavailable_falls_back_to_the_honest_failure_reply(monkeypatch):
     e = _queueing_env(monkeypatch, "", PHOTO, BUSY)
-    asyncio.run(RAW(e.update, e.context, SimpleNamespace(), SimpleNamespace(id=3)))  # a session that cannot queue
+    asyncio.run(RAW(e.update, e.context, e.session, SimpleNamespace(id=3)))  # reads the owner gate, cannot queue
     assert len(e.replies) == 1 and "مشغولة" in e.replies[0]
 
 

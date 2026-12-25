@@ -57,6 +57,9 @@ class PublicationDelivery(Base):
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
     sent_at = Column(DateTime(timezone=True), nullable=True)
+    # Outputs E: the recipient's own read action in «تنبيهاتي» stamps this;
+    # never inferred from sending or from opening the page.
+    read_at = Column(DateTime(timezone=True), nullable=True)
 
     recommendation = relationship("Recommendation", back_populates="publication_deliveries")
 

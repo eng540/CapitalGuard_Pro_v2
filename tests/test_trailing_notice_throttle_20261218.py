@@ -153,7 +153,7 @@ def test_full_sequence_switch_then_micro_moves_then_real_stop_hit_then_reevaluat
                           exit_strategy="CLOSE_AT_FINAL_TP", leverage_x=None, profit_stop_mode="NONE",
                           profit_stop_active=False, profit_stop_price=None, profit_stop_trailing_value=None,
                           profit_stop_trailing_unit=None, break_even_after_profit_pct=None, break_even_buffer=D("0"),
-                          is_shadow=False, native_order_kind=None, exit_price=None, closed_at=None)
+                          is_shadow=False, native_order_kind=None, exit_price=None, closed_at=None, events=[])
 
     class Repo:
         def get_for_update(self, s, i): return rec
@@ -203,7 +203,7 @@ def test_plain_stop_hit_without_trailing_keeps_the_existing_close_notice():
     from capitalguard.infrastructure.db.models import RecommendationStatusEnum
     rec = SimpleNamespace(id=1, public_ref="REC-1", status=RecommendationStatusEnum.ACTIVE, analyst_id=1,
                           open_size_percent=D("100"), entry=D("100"), side="LONG", asset="BTCUSDT",
-                          stop_loss=D("90"), targets=[], market="Futures", profit_stop_active=False, profit_stop_mode="NONE")
+                          stop_loss=D("90"), targets=[], events=[], native_order_kind=None, market="Futures", profit_stop_active=False, profit_stop_mode="NONE")
     from tests.test_financial_trading_reality_regression_matrix import _FakeRepo, _FakeSession as _FS
     svc = LifecycleService(_FakeRepo(rec), SimpleNamespace())
     svc._sync_tracked_trades_from_recommendation = AsyncMock()

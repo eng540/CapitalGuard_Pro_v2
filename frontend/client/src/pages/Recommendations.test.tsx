@@ -98,8 +98,8 @@ describe("UserTrade close surface", () => {
 
   it.each([
     {state:"CONFIRMED", action:"partial", status:"ACTIVATED", result:{status:"ACTIVATED",closed_percent:25,remaining_open_size_percent:75,partial_close_price:110},
-      title:"الحالة: مؤكد من Core", field:"نسبة الإغلاق الجزئي", button:"طلب إغلاق جزئي", value:"100", error:"أدخل نسبة موجبة أقل من المتبقي (100%). الإغلاق الكامل له إجراء منفصل."},
-    {state:"REFUSED", action:"entry", status:"PENDING_ACTIVATION", result:null, title:"الحالة: مرفوض من Core",
+      title:"الحالة: مؤكد", field:"نسبة الإغلاق الجزئي", button:"طلب إغلاق جزئي", value:"100", error:"أدخل نسبة موجبة أقل من المتبقي (100%). الإغلاق الكامل له إجراء منفصل."},
+    {state:"REFUSED", action:"entry", status:"PENDING_ACTIVATION", result:null, title:"الحالة: مرفوض",
       field:"سعر الدخول الجديد", button:"طلب تعديل الدخول", value:"0", error:"أدخل سعر دخول موجباً قبل طلب التعديل."},
   ] as const)("keeps a $state receipt while announcing the next review input error", async ({state, action, status, result, title, field, button, value, error}) => {
     detailState = {...detailState, data:{item:{...activeItem,status}}};
@@ -122,13 +122,13 @@ describe("UserTrade close surface", () => {
     readCommandOutcome.mockResolvedValue({state:"CONFIRMED",action:"partial",receipt:{status:"ACTIVATED",closed_percent:25,remaining_open_size_percent:75,partial_close_price:110}});
     render(<Recommendations/>);
     fireEvent.click(screen.getByText("فتح التحليل"));
-    await screen.findByText("الحالة: مؤكد من Core");
+    await screen.findByText("الحالة: مؤكد");
     fireEvent.click(screen.getByRole("button", {name:"طلب إغلاق يدوي كامل"}));
     const save = vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(() => { throw new Error("storage denied"); });
     try { fireEvent.click(screen.getByRole("button", {name:"تأكيد الإغلاق الكامل"})); }
     finally { save.mockRestore(); }
     expect(screen.getByText("تعذر حفظ مرجع المحاولة في هذه الصفحة. لم يُرسل الأمر.").closest('[role="alert"]')).toBeTruthy();
-    expect(screen.getByText("الحالة: مؤكد من Core")).toBeTruthy();
+    expect(screen.getByText("الحالة: مؤكد")).toBeTruthy();
     expect(mutate).not.toHaveBeenCalled();
   });
 
@@ -174,7 +174,7 @@ describe("UserTrade close surface", () => {
     readCommandOutcome.mockResolvedValue({state:"CONFIRMED",action:"partial",receipt:{status:"ACTIVATED",closed_percent:25,remaining_open_size_percent:75,partial_close_price:71111.125}});
     fireEvent.click(screen.getByText("فتح التحليل"));
     let receipt = within(await screen.findByRole("region", {name:"إيصال محاولة إدارة الصفقة"}));
-    await waitFor(() => expect(receipt.getByText("الحالة: مؤكد من Core")).toBeTruthy());
+    await waitFor(() => expect(receipt.getByText("الحالة: مؤكد")).toBeTruthy());
     first.unmount();
     render(<Recommendations/>);
     receipt = within(await screen.findByRole("region", {name:"إيصال محاولة إدارة الصفقة"}));
@@ -267,17 +267,17 @@ describe("UserTrade close surface", () => {
     ]}};
     render(<Recommendations/>);
     const [btc,eth,sol] = screen.getAllByRole("article").map(card => within(card));
-    expect(btc.getByText("شراء · توصية متتبعة")).toBeTruthy();
+    expect(btc.getByText("LONG · توصية متتبعة")).toBeTruthy();
     expect(btc.queryByText("SRC-123")).toBeNull();
-    expect(btc.getByText("سعر الدخول").nextSibling?.textContent).toBe("غير متاح");
-    expect(btc.getByText("وقف الخسارة").nextSibling?.textContent).toBe("غير متاح");
+    expect(btc.getByText("Entry").nextSibling?.textContent).toBe("غير متاح");
+    expect(btc.getByText("Stop Loss").nextSibling?.textContent).toBe("غير متاح");
     expect(btc.getByText("لا أهداف مسجلة")).toBeTruthy();
     expect(btc.queryByText(/سجل الأحداث|مرحلة المتابعة المسجّلة|نقل الوقف إلى التعادل|حدث مسجّل في سجل الصفقة/)).toBeNull();
-    expect(eth.getByText("بيع · سجل متداول مباشر")).toBeTruthy();
-    expect(eth.getByText("سعر الدخول").nextSibling?.textContent).toBe("70000");
+    expect(eth.getByText("SHORT · سجل متداول مباشر")).toBeTruthy();
+    expect(eth.getByText("Entry").nextSibling?.textContent).toBe("70000");
     expect(eth.getByText("الأهداف المسجلة: 1")).toBeTruthy();
     expect(sol.getByText("اتجاه غير معروف · سجل متداول مباشر")).toBeTruthy();
-    expect(screen.queryByText(/Entry|Stop|Timeline|targets|LONG|SHORT|UNKNOWN_|TRADER_LOG|TRACKED_RECOMMENDATION|Invalid Date/)).toBeNull();
+    expect(screen.queryByText(/Timeline|targets|UNKNOWN_|TRADER_LOG|TRACKED_RECOMMENDATION|Invalid Date/)).toBeNull();
     expect(detailRead.mock.calls.every(([, options]) => !options.enabled)).toBe(true);
     expect(mutate).not.toHaveBeenCalled();
   });
@@ -300,7 +300,7 @@ describe("UserTrade close surface", () => {
     detailState = {...detailState, data:{item,as_of:"2026-08-22T12:00:00Z"}};
     render(<Recommendations/>);
     const card = within(screen.getByRole("article"));
-    expect(card.getByText(`شراء · ${label}`)).toBeTruthy();
+    expect(card.getByText(`LONG · ${label}`)).toBeTruthy();
     fireEvent.click(card.getByRole("button", {name:"فتح التحليل"}));
     const detail = within(screen.getByRole("region", {name:"تفاصيل الصفقة والمتابعة"}));
     expect(detail.getByText(label)).toBeTruthy();
@@ -348,7 +348,7 @@ describe("UserTrade close surface", () => {
     const chart = within(sheet.getByRole("region", {name:"رسم التوصية"}));
     expect(chart.getByText("وقف الخسارة الحالي").nextSibling?.textContent).toBe("69000");
     expect(chart.getByText("الحجم المتبقي").nextSibling?.textContent).toBe("75%");
-    expect(chart.getByText("صفقة مفعّلة")).toBeTruthy();
+    expect(chart.getByText(/Active/)).toBeTruthy();
     expect(chart.getByText(/العائد الجزئي أو الكلي/)).toBeTruthy();
     expect(sheet.getByText("وقف متحرك")).toBeTruthy();
     expect(sheet.getByText("آخر حدث مسجّل: نقل الوقف إلى التعادل")).toBeTruthy();
@@ -477,7 +477,7 @@ describe("UserTrade close surface", () => {
   });
 
   it.each([
-    {kind:"closed", from:"ACTIVATED", to:"CLOSED", other:"CANCELLED", before:"طلب إغلاق يدوي كامل", confirm:"تأكيد الإغلاق الكامل", prefix:"تم إغلاق", detail:"بسعر Core 70200"},
+    {kind:"closed", from:"ACTIVATED", to:"CLOSED", other:"CANCELLED", before:"طلب إغلاق يدوي كامل", confirm:"تأكيد الإغلاق الكامل", prefix:"تم إغلاق", detail:"بسعر السوق الموثق 70200"},
     {kind:"cancelled", from:"WATCHLIST", to:"CANCELLED", other:"CLOSED", before:"طلب إلغاء التتبع", confirm:"تأكيد الإلغاء", prefix:"تم إلغاء التتبع المعلق", detail:"لم يُسجل سعر خروج أو ربح/خسارة"},
   ] as const)("keeps the $kind receipt only on the same matching terminal record", async ({kind,from,to,other,before,confirm,prefix,detail}) => {
     const showRecord = (status:string, public_ref = activeItem.public_ref) => {
@@ -626,7 +626,7 @@ describe("UserTrade close surface", () => {
     fireEvent.click(screen.getByText("طلب إغلاق جزئي"));
     expect(partialMutate).not.toHaveBeenCalled();
     fireEvent.click(screen.getByText("تأكيد الإغلاق الجزئي"));
-    expect(partialMutate).toHaveBeenCalledWith({ publicRef: "USR-000012/T-0003", closePercent: 25, idempotencyKey: "partial-command-key-001" });
+    expect(partialMutate).toHaveBeenCalledWith({ publicRef: "USR-000012/T-0003", closePercent: "25", idempotencyKey: "partial-command-key-001" });
   });
 
   it("rejects a full or oversized percentage in the client before an action is requested", () => {
@@ -657,7 +657,7 @@ describe("UserTrade close surface", () => {
     fireEvent.change(field, {target:{value:"10"}});
     fireEvent.click(screen.getByText("طلب إغلاق جزئي"));
     fireEvent.click(screen.getByRole("button", {name:"تأكيد الإغلاق الجزئي"}));
-    expect(partialMutate.mock.calls).toEqual([[{publicRef:activeItem.public_ref,closePercent:10,idempotencyKey:"close-command-key-0001"}]]);
+    expect(partialMutate.mock.calls).toEqual([[{publicRef:activeItem.public_ref,closePercent:"10",idempotencyKey:"close-command-key-0001"}]]);
   });
 
   it("only rechecks the exact partial attempt after size falls", async () => {
@@ -702,7 +702,7 @@ describe("UserTrade close surface", () => {
     fireEvent.click(panel.getByRole("button",{name:request}));
     const review=within(panel.getByRole("region",{name:"مراجعة إجراء الإدارة"}));
     const facts=review.getByText("الحالة عند المراجعة").parentElement!.parentElement!;
-    expect(facts.textContent).toContain(status === "ACTIVATED" ? "صفقة مفعّلة" : status === "WATCHLIST" ? "قيد المتابعة" : "بانتظار التفعيل");
+    expect(facts.textContent).toContain(status === "ACTIVATED" ? "Active" : "Pending");
     expect(facts.textContent).toContain(status === "ACTIVATED" ? "63.75%" : "لا مركز مفتوح");
     expect(review.getByText("2026-12-19 02:35:20 UTC")).toBeTruthy();
     expect(review.getByRole("heading").parentElement!.textContent).toMatch(effect);
@@ -731,10 +731,10 @@ describe("UserTrade close surface", () => {
     expect(mutate).toHaveBeenCalledTimes(1);
     readCommandOutcome.mockResolvedValue({state:"REFUSED",action:"close",receipt:null,reason:"internal detail"});
     act(() => terminalCallbacks.closed.mock.calls.at(-1)![0].onError(new Error("CAPITALGUARD_CORE_API_409:OWNED_TRADE_ATTEMPT_REFUSED"), mutate.mock.calls[0][0]));
-    await screen.findByText("الحالة: مرفوض من Core");
+    await screen.findByText("الحالة: مرفوض");
     fireEvent.click(screen.getByRole("button", {name:"إغلاق التفاصيل"}));
     fireEvent.click(screen.getByText("فتح التحليل"));
-    await screen.findByText("الحالة: مرفوض من Core");
+    await screen.findByText("الحالة: مرفوض");
     const panel=within(screen.getByRole("region",{name:"إيصال محاولة إدارة الصفقة"}));
     expect(panel.queryByText(/internal detail/)).toBeNull();
     expect(panel.queryByRole("button",{name:"أعد المحاولة بنفس الطلب"})).toBeNull();
@@ -752,7 +752,7 @@ describe("UserTrade close surface", () => {
     expect(screen.getByText(/المتبقي 63.75%/)).toBeTruthy();
     detailState={...detailState,isError:true};
     view.rerender(<Recommendations/>);
-    expect(screen.getByText(/سعر Core 71111.123/)).toBeTruthy();
+    expect(screen.getByText(/بسعر السوق الموثق 71111.123/)).toBeTruthy();
     expect(screen.getByText("تعذر فتح هذه التوصية.")).toBeTruthy();
   });
 
@@ -767,14 +767,14 @@ describe("UserTrade close surface", () => {
     expect(cards.map(card => within(card).getByRole("heading",{level:2}).textContent)).toEqual(["BTCUSDT","ETHUSDT","SOLUSDT"]);
     const first = within(cards[0]);
     expect(first.queryByText(/مرحلة المتابعة المسجّلة|إغلاق جزئي تبعاً للمصدر|2026-12-19 02:35:20 UTC|العائد|المخاطرة|USR-000012/)).toBeNull();
-    expect(first.getByText("وقف الخسارة").nextElementSibling?.textContent).toBe("69000");
+    expect(first.getByText("Stop Loss").nextElementSibling?.textContent).toBe("69000");
     expect(first.queryByText(/المتبقي/)).toBeNull();
     const targets = within(first.getByRole("list", {name:"الأهداف بالترتيب المسجّل"})).getAllByRole("listitem");
-    expect(targets.map(target=>target.firstElementChild?.textContent)).toEqual(["الهدف 1","الهدف 2","الهدف 3"]);
+    expect(targets.map(target=>target.firstElementChild?.textContent)).toEqual(["TP1","TP2","TP3"]);
     expect(within(targets[0]).getByText("71500.125")).toBeTruthy();
     expect(within(targets[0]).getByText("36.25%")).toBeTruthy();
     expect(within(targets[1]).getByText("50%")).toBeTruthy();
-    expect(within(targets[2]).getByText("الحصة: غير متاحة")).toBeTruthy();
+    expect(within(targets[2]).getByText("Close غير متاحة")).toBeTruthy();
     for (const card of cards) expect(within(card).queryByText(/العائد|المتبقي/)).toBeNull();
     expect(detailRead.mock.calls.every(([,options])=>!options.enabled)).toBe(true);
     detailState = {...detailState,data:{item:a}};
@@ -796,7 +796,7 @@ describe("UserTrade close surface", () => {
     render(<Recommendations/>);
     const card = within(screen.getByRole("article"));
     expect(card.queryByText(/المتبقي/)).toBeNull();
-    expect(card.getByText("وقف الخسارة").nextElementSibling?.textContent).toBe("غير متاح");
+    expect(card.getByText("Stop Loss").nextElementSibling?.textContent).toBe("غير متاح");
     expect(card.getByText("لا أهداف مسجلة")).toBeTruthy();
     expect(card.queryByText(/أحداث/)).toBeNull();
     fireEvent.click(card.getByRole("button",{name:"فتح التحليل"}));

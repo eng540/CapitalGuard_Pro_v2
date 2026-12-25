@@ -44,7 +44,9 @@ from capitalguard.application.services.telegram_market_entry import (
 from capitalguard.application.services.web_venue_quote import allowed_venue_quote_sources, remaining_web_venue_ms, resolve_web_venue_quote
 from capitalguard.infrastructure.market.card_quotes import CardObservedQuote
 from capitalguard.application.services.recommendation_audit_evidence import SCHEMA as REC_AUDIT_SCHEMA
-from capitalguard.domain.value_objects import close_percent_total_is_valid
+from capitalguard.domain.value_objects import (
+    close_percent_total_is_valid, declared_remainder_percent, targets_share_precision_error,
+)
 from capitalguard.domain.entities import (
     Recommendation as RecommendationEntity,
     UserType as UserTypeEntity
@@ -102,7 +104,7 @@ def _parse_int_user_id(user_id: Any) -> Optional[int]:
     try:
         if user_id is None: return None
         user_str = str(user_id).strip()
-        return int(user_str) if user_str.lstrip('-').isdigit() else None
+        return int(user_str) if len(user_str) <= 20 and user_str.lstrip('-').isdecimal() else None
     except: return None
 
 def _validate_market_and_side(market: Any, side: Any) -> Tuple[str, str]:
@@ -372,6 +374,9 @@ class CreationService:
             if price <= 0: 
                 raise RecommendationValidationError(f"Target {i+1} price invalid (must be > 0).")
             target_prices.append(price)
+        precision_error = targets_share_precision_error(targets)
+        if precision_error:
+            raise RecommendationValidationError(precision_error)
         if not close_percent_total_is_valid(targets):
             raise RecommendationValidationError("Targets close percentages must total at most 100.")
 
@@ -438,7 +443,7 @@ class CreationService:
             except ImportError:
                 public_channel_keyboard = lambda *_: None
 
-            keyboard = public_channel_keyboard(rec_entity.id, getattr(self.notifier, "bot_username", None))
+            keyboard = public_channel_keyboard(rec_entity.id, getattr(self.notifier, "bot_username", None), record_ref=getattr(rec_entity, 'public_ref', None))
 
             async def _send(ch_id):
                 try:
@@ -797,7 +802,14 @@ class CreationService:
             analyst_sequence=rec_sequence,
             analyst_id=user.id, asset=asset, side=side, entry=final_entry, stop_loss=sl,
             targets=targets_db, order_type=order_type, status=status, market=market,
-            notes=kwargs.get('notes'), leverage_x=leverage_x, exit_strategy=ExitStrategyEnum.CLOSE_AT_FINAL_TP,
+            notes=kwargs.get('notes'), leverage_x=leverage_x,
+            # Declared remainder contract: written shares below 100 leave
+            # the declared remainder open after the targets, so the final
+            # target must not auto-close it. An unstated share keeps the
+            # D rule (remainder closes at the final target).
+            exit_strategy=(ExitStrategyEnum.MANUAL_CLOSE_ONLY
+                           if (declared_remainder_percent(targets_db) or 0) > 0
+                           else ExitStrategyEnum.CLOSE_AT_FINAL_TP),
             valid_until=valid_until,
             activated_at=datetime.now(timezone.utc) if status == RecommendationStatusEnum.ACTIVE else None,
             # Paper sequence admission needs no feed announcement or outbox handoff. It becomes

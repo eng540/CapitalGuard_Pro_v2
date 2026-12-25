@@ -54,7 +54,7 @@ def _dispatch(db_session, analyst, data, state, qid="q1"):
     return q
 
 
-@pytest.mark.parametrize("label", ["✅ النشر الآن Publish Now", "❌ إلغاء الإنشاء Cancel Creation", "📝 إضافة ملاحظات Add Notes", "📢 اختيار القنوات Select Channels"])
+@pytest.mark.parametrize("label", ["✅ اعتماد ونشر", "❌ إلغاء الإنشاء", "📝 إضافة ملاحظات", "📢 اختيار القنوات"])
 @pytest.mark.parametrize("state", [ch.AWAITING_CHANNELS, ch.AWAIT_SIGNAL_TEXT, ch.AWAITING_NOTES, ch.AWAITING_PRICES])
 def test_a_review_button_is_answered_when_the_live_state_is_not_the_review_state(db_session, analyst, label, state):
     q = _dispatch(db_session, analyst, _buttons()[label], state)
@@ -62,7 +62,7 @@ def test_a_review_button_is_answered_when_the_live_state_is_not_the_review_state
     assert "لم تعد صالحة" in q.answer.await_args.args[0] and q.answer.await_args.kwargs.get("show_alert") is True
 
 
-@pytest.mark.parametrize("label", ["✅ النشر الآن Publish Now", "❌ إلغاء الإنشاء Cancel Creation", "📝 إضافة ملاحظات Add Notes", "📢 اختيار القنوات Select Channels"])
+@pytest.mark.parametrize("label", ["✅ اعتماد ونشر", "❌ إلغاء الإنشاء", "📝 إضافة ملاحظات", "📢 اختيار القنوات"])
 def test_the_review_state_still_owns_its_buttons(db_session, analyst, label):
     q = _dispatch(db_session, analyst, _buttons()[label], ch.AWAITING_REVIEW)
     q.answer.assert_not_awaited()

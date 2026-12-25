@@ -281,12 +281,20 @@ async def on_startup():
     register_all_handlers(ptb_app)
     ptb_app.add_error_handler(error_handler)
 
-    # --- ✅ GEO-BLOCK FIX: Populate symbol cache *before* starting alert service ---
+    # Populate the symbol cache in the background: it is an external
+    # catalog fetch (Binance, then CoinGecko), and with egress blocked
+    # or a provider hanging it must not delay /health and /ready --
+    # the boot proof runs with blocked egress, and a catalog that has
+    # never been observed already reads as unknown, never as a
+    # verified negative listing. The refresh still starts at startup
+    # and the auto-refresh loop below keeps its cadence.
     market_data_service: MarketDataService = app.state.services.get("market_data_service")
     if market_data_service:
-        log.info("Populating symbol cache (MarketDataService)...")
-        await market_data_service.refresh_symbols_cache()
-        log.info("Symbol cache population complete.")
+        log.info("Populating symbol cache (MarketDataService) in background...")
+        _register_background_task(asyncio.create_task(
+            market_data_service.refresh_symbols_cache(),
+            name="market-data-initial-refresh",
+        ))
         # ✅ P4-FIX: Circuit Breaker auto-recovery loop
         # يُعيد محاولة Binance تلقائياً بعد cooldown (30 دقيقة افتراضياً)
         # لا يستهلك موارد — ينام حتى ينتهي الـ cooldown

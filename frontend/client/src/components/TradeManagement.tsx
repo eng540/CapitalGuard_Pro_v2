@@ -7,7 +7,7 @@ export type TradeAction = TradeCommandAction;
 // Management acts only on a qualified stored reference (detail matched by that ref).
 export type ManagementRecord = Omit<Pick<CoreTraderRecommendation, "public_ref" | "status" | "open_size_percent" | "entry" | "stop_loss">, "public_ref"> & { public_ref: string };
 export type ManagementReview = {
-  action: TradeAction; record: ManagementRecord; readTime: string; key: string; value: number | null;
+  action: TradeAction; record: ManagementRecord; readTime: string; key: string; value: number | null; literal?: string;
 };
 export type ManagementNotice = {
   ref: string; kind: "receipt" | "refused" | "uncertain" | "input"; message: string;
@@ -47,11 +47,11 @@ function itemSize(item: ManagementRecord) {
 function reviewDescription(review: ManagementReview) {
   const item = review.record;
   switch (review.action) {
-    case "partial": return <>سيغلق Core <bdi>{review.value}%</bdi> من الحجم الأصلي، لا من المتبقي. يختار Core سعر الإغلاق عند التنفيذ؛ لا سعر أو حجم جديد محسوب هنا.</>;
-    case "breakeven": return <>سيطلب نقل الوقف من <bdi>{itemPrice(item.stop_loss)}</bdi> إلى سعر الدخول المحفوظ <bdi>{itemPrice(item.entry)}</bdi> بعد تحقق Core. لا يغلق الطلب أي جزء من الحجم.</>;
-    case "close": return <>سيغلق Core كامل الحجم المتبقي لهذه الصفقة فقط، مرة واحدة، بسعر موثوق يتحقق منه عند التنفيذ.</>;
-    case "entry": return <>سيُستبدل الدخول المحفوظ <bdi>{itemPrice(item.entry)}</bdi> بسعر <bdi>{review.value}</bdi> بعد تحقق Core من الوقف والأهداف. لا ينفّذ الطلب دخولاً في السوق.</>;
-    case "cancel": return <>سيُلغي Core التتبع المعلق فقط. لا مركز مفتوح ليُغلق ولا سعر خروج أو ربح/خسارة يُسجّل.</>;
+    case "partial": return <>سيُغلق <bdi>{review.value}%</bdi> من الحجم الأصلي، لا من المتبقي. يُختار سعر الإغلاق عند التنفيذ؛ لا سعر أو حجم جديد محسوب هنا.</>;
+    case "breakeven": return <>سيطلب نقل الوقف من <bdi>{itemPrice(item.stop_loss)}</bdi> إلى سعر الدخول المحفوظ <bdi>{itemPrice(item.entry)}</bdi> بعد التحقق. لا يغلق الطلب أي جزء من الحجم.</>;
+    case "close": return <>سيُغلق كامل الحجم المتبقي لهذه الصفقة فقط، مرة واحدة، بسعر موثوق يتحقق منه عند التنفيذ.</>;
+    case "entry": return <>سيُستبدل الدخول المحفوظ <bdi>{itemPrice(item.entry)}</bdi> بسعر <bdi>{review.value}</bdi> بعد التحقق من الوقف والأهداف. لا ينفّذ الطلب دخولاً في السوق.</>;
+    case "cancel": return <>سيُلغى التتبع المعلق فقط. لا مركز مفتوح ليُغلق ولا سعر خروج أو ربح/خسارة يُسجّل.</>;
   }
 }
 
@@ -69,7 +69,7 @@ export function TradeManagementFeedback({ notice }: {notice: ManagementNotice}) 
     feedback.current?.scrollIntoView?.({block:"center"});
   }, [notice.kind, notice.ref, notice.message]);
   return <div ref={feedback} tabIndex={-1} role={notice.kind === "receipt" ? "status" : "alert"} className={`scroll-mt-20 rounded-lg border p-2.5 text-xs leading-relaxed [overflow-wrap:anywhere] ${notice.kind === "receipt" ? "border-emerald-300/30 bg-emerald-300/10 text-emerald-100" : "border-amber-300/30 bg-amber-300/10 text-amber-100"}`}>
-    <p className="font-semibold">{notice.kind === "receipt" ? "إيصال Core" : notice.kind === "refused" ? "رفض الطلب" : notice.kind === "uncertain" ? "النتيجة غير مؤكدة" : "راجع المدخلات"}</p>
+    <p className="font-semibold">{notice.kind === "receipt" ? "الإيصال" : notice.kind === "refused" ? "رفض الطلب" : notice.kind === "uncertain" ? "النتيجة غير مؤكدة" : "راجع المدخلات"}</p>
     <p className="mt-0.5">{notice.message}</p>
     {notice.kind === "uncertain" ? <p>حدّث السجل وراجعه قبل اتخاذ أي إجراء؛ لا يمكنك إعادة المحاولة من هذه الحالة.</p> : null}
   </div>;
@@ -95,12 +95,12 @@ export function TradeManagement({ item, stateLabel, readTime, pending, refreshin
   const visibleReceipt = notice?.kind !== "receipt" || !notice.terminalStatus || notice.terminalStatus === item.status || allowed.length > 0;
   const inputClass = "min-h-10 min-w-0 w-full rounded-lg border border-white/15 bg-slate-950 px-2.5 text-sm outline-none focus:ring-2 focus:ring-cyan-300/50";
   return <section className="mt-4 space-y-3 rounded-2xl border border-cyan-300/25 bg-slate-900/80 p-3 text-sm sm:p-4" aria-labelledby="trade-management-title">
-    <header><h3 id="trade-management-title" ref={headingRef} tabIndex={-1} className="scroll-mt-20 font-semibold text-cyan-100">إدارة التوصية</h3><p className="mt-1 text-xs text-slate-300">هذه الإجراءات تغيّر سجل التتبع في Core فقط. لا تُرسل أوامر تداول إلى المنصة.</p></header>
-    <dl className="grid grid-cols-2 gap-2 text-xs" aria-label="آخر حالة وحجم من Core">
-      <Fact label="الحالة من Core" value={stateLabel}/><Fact label="المتبقي من الحجم الأصلي" value={itemSize(item)}/>
+    <header><h3 id="trade-management-title" ref={headingRef} tabIndex={-1} className="scroll-mt-20 font-semibold text-cyan-100">إدارة التوصية</h3><p className="mt-1 text-xs text-slate-300">هذه الإجراءات تغيّر سجل التتبع في السجل فقط. لا تُرسل أوامر تداول إلى المنصة.</p></header>
+    <dl className="grid grid-cols-2 gap-2 text-xs" aria-label="آخر حالة وحجم ">
+      <Fact label="الحالة " value={stateLabel}/><Fact label="المتبقي من الحجم الأصلي" value={itemSize(item)}/>
     </dl>
     {refreshing ? <p role="status" className="text-xs text-amber-200">جارٍ تحديث الحالة والحجم. انتظر القراءة قبل تأكيد طلب جديد.</p> : <p className="text-xs text-slate-300">وقت قراءة الحالة والحجم: <bdi dir="ltr" className="inline-block whitespace-nowrap">{readTime}</bdi></p>}
-    {pending ? <p role="status" className="text-xs text-cyan-200">{notice?.kind === "receipt" ? "وصل إيصال Core. جارٍ تحديث القراءة؛ الإجراءات الأخرى موقوفة." : "أُرسل الطلب إلى Core. جارٍ انتظار الرد وتحديث القراءة؛ لا ترسل طلباً آخر."}</p> : null}
+    {pending ? <p role="status" className="text-xs text-cyan-200">{notice?.kind === "receipt" ? "وصل الإيصال. جارٍ تحديث القراءة؛ الإجراءات الأخرى موقوفة." : "أُرسل الطلب إلى السجل. جارٍ انتظار الرد وتحديث القراءة؛ لا ترسل طلباً آخر."}</p> : null}
     {notice && visibleReceipt ? <TradeManagementFeedback notice={notice}/> : null}
     {receipt}
     {allowed.length ? <fieldset aria-label="إدارة السجل" disabled={pending || refreshing} className="grid min-w-0 items-start gap-3 border-0 p-0 [&_button:disabled]:opacity-50 [&_input:disabled]:opacity-50 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
@@ -118,14 +118,14 @@ export function TradeManagement({ item, stateLabel, readTime, pending, refreshin
               <button type="button" className={actionButton} disabled={held} onClick={() => onRequest(action)}>{actions[action].request}</button></div>
           </> : <button type="button" className={actionButton} disabled={held || !sizeKnown} onClick={() => onRequest(action)}>{actions[action].request}</button>}
         </div>)}
-        {!sizeKnown ? <p role="status" className="text-xs text-amber-200">الحجم المتبقي من Core غير متاح؛ حدّث السجل قبل طلب إجراء جديد.</p> : null}
+        {!sizeKnown ? <p role="status" className="text-xs text-amber-200">الحجم المتبقي  غير متاح؛ حدّث السجل قبل طلب إجراء جديد.</p> : null}
       </div>
       {review ? <section className="space-y-2 rounded-xl border border-amber-300/30 bg-amber-300/[.06] p-3 text-xs leading-relaxed" aria-label="مراجعة إجراء الإدارة">
         <h4 ref={reviewHeading} tabIndex={-1} className="font-semibold text-amber-100">مراجعة الإجراء: {actions[review.action].title}</h4>
         <dl className="grid grid-cols-2 gap-1.5">
           <Fact label="الحالة عند المراجعة" value={reviewStateLabel}/><Fact label="المتبقي عند المراجعة" value={itemSize(review.record)}/>
         </dl>
-        <p className="text-slate-300">السجل: <bdi>{review.record.public_ref}</bdi> · قراءة Core: <bdi dir="ltr" className="inline-block whitespace-nowrap">{review.readTime}</bdi></p>
+        <p className="text-slate-300">السجل: <bdi>{review.record.public_ref}</bdi> · القراءة: <bdi dir="ltr" className="inline-block whitespace-nowrap">{review.readTime}</bdi></p>
         {changed ? <p role="alert" className="text-amber-100">{review.action === "entry" ? "تغيّر سعر الدخول المسجّل أو حالة السجل. راجع القراءة واطلب مراجعة جديدة." : review.action === "partial" ? "تغيّر الحجم المتبقي. راجع النسبة واطلب تأكيداً جديداً." : "تغيّرت شروط السجل المعروضة. راجع القراءة واطلب تأكيداً جديداً."}</p> : <p>{reviewDescription(review)}</p>}
         <p className="text-amber-100">{actions[review.action].irreversible}</p>
         <div className="flex flex-wrap gap-2">

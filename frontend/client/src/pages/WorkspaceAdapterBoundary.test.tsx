@@ -96,14 +96,17 @@ describe("Workspace real query boundary (no hook stubs)", () => {
     let fail = false;
     const queryClient = renderWithRealClient(async url => Response.json(trpcEnvelope(url, path => {
       if (path.endsWith("myAlerts")) return fail ? failed : ok({state:"ready",read:{as_of:"2026-08-22T12:00:00Z",coverage:{limit:100},items:[{
-        recommendation_ref:"REC-FROM-VERIFIED-READ",detail_ref:null,alert_type:"تنبيه متابعة",source:"مراجعة تاريخية لسجل التوصية",delivery_state_label:"إرسال مسجّل",created_at:null,sent_at:null,read_at:null,
+        alert_id:5,recommendation_ref:"REC-FROM-VERIFIED-READ",detail_ref:null,asset:"BTCUSDT",side:"LONG",
+        kind:"target",alert_type:"تحقّق هدف",title:"REC-FROM-VERIFIED-READ",detail:null,share:null,remaining:null,
+        result_pct:null,delivery_state:"SENT",delivery_state_label:"وصل إلى تيليجرام",failed:false,
+        failure_step_ar:null,created_at:null,sent_at:null,read_at:null,
       }]}});
       return ok(path.endsWith("traderSnapshot") ? okSnap : okRecs);
     })));
     await screen.findByText("REC-FROM-VERIFIED-READ");
     fail = true;
     await queryClient.invalidateQueries();
-    await screen.findByText("تعذر تحميل إيصالات التنبيهات من Core.");
+    await screen.findByText("تعذر تحميل تنبيهاتك الآن.");
     expect(screen.queryByText("REC-FROM-VERIFIED-READ")).toBeNull();
     expect(screen.getByText(/مراكز مفتوحة: 1/)).toBeTruthy();
   });

@@ -19,7 +19,7 @@ from decimal import Decimal
 from typing import Dict, Any, Optional
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, Bot
-from telegram.ext import Application, CallbackQueryHandler, ContextTypes, ConversationHandler
+from telegram.ext import Application, CallbackQueryHandler, ContextTypes, ConversationHandler, MessageHandler, filters
 from telegram.constants import ParseMode
 from telegram.error import TelegramError, BadRequest
 
@@ -565,7 +565,12 @@ async def _record_correction_local(
 @require_active_user
 async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
     query = update.callback_query
-    await query.answer()
+    _answered = False
+    async def _answer_once(*a, **k):
+        nonlocal _answered
+        if not _answered:
+            _answered = True
+            await query.answer(*a, **k)
 
     callback_data = CallbackBuilder.parse(query.data)
     action = callback_data.get('action')
@@ -585,37 +590,42 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
                 if attempt and getattr(attempt, "result_data", None):
                     raw = attempt.result_data
                     restored = _hydrate_review_data(raw)
-                    context.user_data[CURRENT_EDIT_DATA_KEY] = restored
-                    context.user_data[ORIGINAL_PARSED_DATA_KEY] = restored
+                    _staged = {CURRENT_EDIT_DATA_KEY: restored, ORIGINAL_PARSED_DATA_KEY: restored,
+                               FORWARD_AUDIT_DATA_KEY: {"channel_info": {"title": "Unknown (Recovered)"}},
+                               ORIGINAL_MESSAGE_ID_KEY: original_message_id}
                     if getattr(attempt, "raw_content", None):
-                         context.user_data[RAW_FORWARDED_TEXT_KEY] = attempt.raw_content
-                    context.user_data[FORWARD_AUDIT_DATA_KEY] = {"channel_info": {"title": "Unknown (Recovered)"}}
+                        _staged[RAW_FORWARDED_TEXT_KEY] = attempt.raw_content
                     log.info(f"Successfully recovered session for user {update.effective_user.id} from attempt {attempt_id}")
                     # F-71: show the restored card again and require explicit
                     # confirmation instead of acting on the stale button press
                     # with silently rebuilt data.
                     keyboard = build_editable_review_card(restored, channel_name="Unknown (Recovered)")
-                    await smart_safe_edit(
+                    _redrawn = await smart_safe_edit(
                         context.bot, query.message.chat.id, query.message.message_id,
                         text="📊 <b>Session recovered</b>\n<b>Source:</b> <code>Unknown (Recovered)</code>\n\nThe parsed data was restored from the saved attempt. Please verify it and choose an action again:",
                         reply_markup=keyboard,
                         parse_mode=ParseMode.HTML
                     )
+                    if _redrawn is False:
+                        await _answer_once("تعذّر عرض المراجعة المستعادة؛ اضغط الزر من جديد.", show_alert=True)
+                        return AWAIT_REVIEW
+                    context.user_data.update(_staged)
+                    await _answer_once()
                     return AWAIT_REVIEW
                 else:
                     raise ValueError("Attempt not found or has no result data.")
             except Exception as e_recover:
                 log.error(f"Failed to recover session from DB for attempt {attempt_id} ({type(e_recover).__name__}).")
-                await smart_safe_edit(context.bot, query.message.chat.id, query.message.message_id,
-                                      text="❌ Session expired or data lost. Please forward again.", reply_markup=None)
+                await _answer_once("انتهت جلسة المراجعة القديمة. أعد توجيه الرسالة الأصلية للبدء من جديد.", show_alert=True)
                 clean_parsing_conversation_state(context)
                 return ConversationHandler.END
         else:
-            await smart_safe_edit(context.bot, query.message.chat.id, query.message.message_id,
-                                  text="❌ Session expired or data lost. Please forward again.", reply_markup=None)
+            await _answer_once("انتهت جلسة المراجعة القديمة. أعد توجيه الرسالة الأصلية للبدء من جديد.", show_alert=True)
             clean_parsing_conversation_state(context)
             return ConversationHandler.END
 
+    if action != CallbackAction.EDIT_FIELD.value:
+        await _answer_once()
     # Handle actions
     if action in (CallbackAction.CONFIRM.value, CallbackAction.WATCH_CHANNEL.value):
         trade_service: TradeService = get_service(context, "trade_service", TradeService)
@@ -710,9 +720,10 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
             return ConversationHandler.END
 
     elif action == CallbackAction.EDIT_FIELD.value:
-        if not params: return AWAIT_REVIEW
+        if not params:
+            await _answer_once("زر تحرير غير صالح؛ افتح البطاقة من جديد.", show_alert=True)
+            return AWAIT_REVIEW
         field_to_edit = params[0]
-        context.user_data[EDITING_FIELD_KEY] = field_to_edit
         prompts = {
             "asset": "✍️ Send the correct Asset symbol (e.g., BTCUSDT):",
             "side": "↔️ Send the correct Side (LONG or SHORT):",
@@ -722,16 +733,45 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
             "leverage": "⚖️ Send the Leverage as an integer 1-125 (e.g., 20), or 'none' to clear it:",
         }
         prompt_text = prompts.get(field_to_edit, f"Send the new value for '{_h(field_to_edit)}':")
+        if field_to_edit == "targets":
+            _cur = (context.user_data.get(CURRENT_EDIT_DATA_KEY) or {}).get("targets") or []
+            _lines = []
+            for _i, _t in enumerate(_cur, 1):
+                _share = _t.get("close_percent") if isinstance(_t, dict) else None
+                _price = _t.get("price") if isinstance(_t, dict) else _t
+                _lines.append(f"TP{_i}: {_price}" + (f"@{_share}%" if _share is not None else ""))
+            # Paginated within Telegram's 4096 limit, whole lines only.
+            _chunk = "الأهداف الحالية كاملة:"
+            try:
+                for _line in _lines:
+                    if len(_chunk) + len(_line) + 1 > 3500:
+                        await context.bot.send_message(query.message.chat.id, _chunk)
+                        _chunk = _line
+                    else:
+                        _chunk += "\n" + _line
+                if _lines:
+                    await context.bot.send_message(query.message.chat.id, _chunk)
+            except Exception:
+                await _answer_once("تعذّر إرسال الأهداف كاملة؛ اضغط الزر من جديد.", show_alert=True)
+                return AWAIT_REVIEW
         cancel_edit_button = InlineKeyboardButton(
             ButtonTexts.CANCEL + " Edit",
             callback_data=CallbackBuilder.create(CallbackNamespace.FORWARD_PARSE, CallbackAction.CANCEL, "edit")
         )
         input_keyboard = InlineKeyboardMarkup([[cancel_edit_button]])
-        await smart_safe_edit(
-            context.bot, query.message.chat.id, original_message_id,
-            text=f"📝 <b>Editing Field: {_h(field_to_edit.replace('_',' ').title())}</b>\n\n{prompt_text}",
-            reply_markup=input_keyboard
-        )
+        try:
+            _ok = await smart_safe_edit(
+                context.bot, query.message.chat.id, original_message_id,
+                text=f"📝 <b>Editing Field: {_h(field_to_edit.replace('_',' ').title())}</b>\n\n{prompt_text}",
+                reply_markup=input_keyboard
+            )
+        except Exception:
+            _ok = False
+        if _ok is False:
+            await _answer_once("تعذّر عرض موجه التحرير؛ اضغط الزر من جديد.", show_alert=True)
+            return AWAIT_REVIEW
+        await _answer_once()
+        context.user_data[EDITING_FIELD_KEY] = field_to_edit
         return AWAIT_CORRECTION_VALUE
 
     elif action == CallbackAction.CANCEL.value:
@@ -853,11 +893,17 @@ async def correction_value_handler(update: Update, context: ContextTypes.DEFAULT
 @require_active_user
 async def save_template_confirm_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
     query = update.callback_query
-    await query.answer()
+    _answered = False
+    async def _answer_once(*a, **k):
+        nonlocal _answered
+        if not _answered:
+            _answered = True
+            await query.answer(*a, **k)
     callback_data = CallbackBuilder.parse(query.data)
     action = callback_data.get('action')
     params = callback_data.get('params', [])
-    attempt_id = int(params[0]) if params and isinstance(params[0], str) and params[0].isdigit() else None
+    attempt_id = int(params[0]) if params and isinstance(params[0], str) and len(params[0]) <= 20 and params[0].isdecimal() else None
+    await _answer_once()
     try:
         await smart_safe_edit(context.bot, query.message.chat.id, query.message.message_id, text=query.message.text_html, reply_markup=None)
     except Exception as _exc: _log_swallowed(log, "forward_parsing_handler:792", _exc, level=logging.DEBUG)
@@ -896,6 +942,7 @@ async def save_template_confirm_handler(update: Update, context: ContextTypes.DE
             db_session.rollback()
     else:
         await query.message.reply_text("ℹ️ Template suggestion discarded.")
+    await _answer_once()
     return ConversationHandler.END
 
 # --- Historical Forward Isolation ---
@@ -934,9 +981,18 @@ async def expired_forward_callback(update: Update, context: ContextTypes.DEFAULT
 
 
 def register_forward_parsing_handlers(app: Application):
-    # Handle old, non-resumable forward cards explicitly; no work or new state.
-    app.add_handler(CallbackQueryHandler(
-        expired_forward_callback, pattern=f"^{CallbackNamespace.FORWARD_PARSE.value}:"
+    _pat = f"^{CallbackNamespace.FORWARD_PARSE.value}:"
+    app.add_handler(ConversationHandler(
+        entry_points=[CallbackQueryHandler(review_callback_handler, pattern=_pat)],
+        states={
+            AWAIT_REVIEW: [CallbackQueryHandler(review_callback_handler, pattern=_pat)],
+            AWAIT_CORRECTION_VALUE: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, correction_value_handler),
+                CallbackQueryHandler(review_callback_handler, pattern=_pat),
+            ],
+        },
+        fallbacks=[CallbackQueryHandler(cancel_parsing_conversation, pattern=_pat)],
+        per_message=False,
     ), group=1)
     # Keep the independent saved-template callback for already delivered buttons.
     app.add_handler(CallbackQueryHandler(

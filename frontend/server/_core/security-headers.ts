@@ -125,6 +125,7 @@ const SPA_EXACT_ROUTES = new Set([
 const SPA_PARAM_ROUTES = [
   /^\/analysts\/[^/]+$/,
   /^\/analysts\/[^/]+\/proof\/[^/]+$/,
+  /^\/record\/[^/]+$/,
 ];
 
 export function isKnownSpaRoute(pathname: string): boolean {

@@ -4,9 +4,9 @@ import type { CoreAnalystRecommendationPreview } from "../../../server/core-adap
 import type { AnalystMarket, AnalystOrderType, AnalystSide } from "@/lib/analyst-trade-flow";
 
 const unavailable = "غير متاح";
-export const orderTitle: Record<AnalystOrderType, string> = { MARKET: "بسعر السوق", LIMIT: "بسعر محدد", STOP_MARKET: "وقف بسعر السوق" };
-export const marketTitle: Record<AnalystMarket, string> = { Spot: "فوري", Futures: "عقود آجلة" };
-export const sideTitle: Record<AnalystSide, string> = { LONG: "شراء", SHORT: "بيع" };
+export const orderTitle: Record<AnalystOrderType, string> = { MARKET: "MARKET", LIMIT: "LIMIT", STOP_MARKET: "STOP_MARKET" };
+export const marketTitle: Record<AnalystMarket, string> = { Spot: "Spot", Futures: "Futures" };
+export const sideTitle: Record<AnalystSide, string> = { LONG: "LONG", SHORT: "SHORT" };
 
 function text(value: unknown): value is string {
   return typeof value === "string" && value.trim() !== "";
@@ -22,7 +22,9 @@ function timestamp(value: unknown) {
 }
 
 function validShare(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 100;
+  // Stored share precision is 0.01%: a finer share is never promised open.
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 100
+    && Math.abs(value * 100 - Math.round(value * 100)) <= 1e-9;
 }
 
 export function reviewDisplayIssues(preview: CoreAnalystRecommendationPreview, selectedIds: number[], submittedNotes: string, submittedValidUntil: string | null = null) {
@@ -83,7 +85,7 @@ export function AnalystCreationReview({ preview, headingRef, liveExact, delta, e
   return <>
     <header className="flex flex-wrap items-start justify-between gap-2">
       <div className="min-w-0">
-        <p className="text-xs font-semibold text-cyan-300">معاينة Core الموقّعة</p>
+        <p className="text-xs font-semibold text-cyan-300">المعاينة الموقّعة</p>
         <h2 ref={headingRef} tabIndex={-1} className="mt-1 scroll-mt-6 text-xl font-semibold text-cyan-100">مراجعة التوصية قبل النشر</h2>
         <p className="mt-0.5 text-xs text-muted-foreground">المعاينة لا تحفظ توصية</p>
       </div>
@@ -108,6 +110,18 @@ export function AnalystCreationReview({ preview, headingRef, liveExact, delta, e
         {targets.length ? <ol className="space-y-1.5" aria-label="الأهداف بترتيب المعاينة">{targets.map((row, index) => <li key={index} className="grid grid-cols-[auto_minmax(0,1fr)_auto] gap-2 rounded-lg bg-background/55 px-3 py-1.5 tabular-nums [overflow-wrap:anywhere]">
           <span className="text-muted-foreground">هدف {index + 1}</span><span>السعر: <Value value={decimal(row?.price) ? row.price : null}/>{enteredTargets?.[index] ? <> · {enteredTargets[index]!.kind === "percent" ? "نسبة الإدخال" : "مضاعف الإدخال"}: <bdi>{enteredTargets[index]!.raw}{enteredTargets[index]!.kind === "percent" ? "%" : "R"}</bdi></> : null}</span><span>الحصة: {validShare(row?.close_percent) ? <bdi>{row.close_percent}%</bdi> : unavailable}</span>
         </li>)}</ol> : <p>{unavailable}</p>}
+        {targets.length && targets.every(row => validShare(row?.close_percent)) ? (() => {
+          const total = targets.reduce((sum, row) => sum + row.close_percent, 0);
+          // Every positive remainder as written (99.95% leaves 0.05%):
+          // never rounded away to a complete split.
+          const remainder = Number((100 - total).toFixed(6));
+          return <p className="rounded-lg bg-background/55 px-3 py-2 text-xs text-muted-foreground">
+            مجموع حصص الأهداف: <bdi>{total}%</bdi>
+            {remainder > 0
+              ? <> · الباقي المعلن: <bdi>{remainder}%</bdi> يبقى مفتوحاً بعد الأهداف، ولا يُغلق تلقائياً عند بلوغ الهدف الأخير.</>
+              : <> · الحصص كاملة؛ عند بلوغ الهدف الأخير لا يبقى مركز مفتوح.</>}
+          </p>;
+        })() : null}
       </div>
       <div className="min-w-0 space-y-2">
         <h3 className="font-semibold">المخاطرة والعائد</h3>

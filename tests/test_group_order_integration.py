@@ -100,6 +100,31 @@ class _Env:
         with patch.object(Message, "reply_text", reply_text), patch.object(Message, "delete", AsyncMock()):
             return asyncio.run(go())
 
+    def confirm_edit(self):
+        """Press the staged edit's confirm button through its handler."""
+        state = self.ud[ch.AWAITING_INPUT_KEY]
+        data = f"mgmt:confirm_edit:{state['rec_id']}:{state['edit_token']}"
+        async def go():
+            u = User(UID, "t", False); c = Chat(CHAT, "private")
+            now = datetime.datetime.now(datetime.timezone.utc)
+            m = Message(2, now, c, from_user=User(1, "bot", True), text="confirm")
+            m.set_bot(self.app.bot)
+            async def edit_message_text(text, **k):
+                self.replies.append(text)
+            q = SimpleNamespace(data=data, message=m, from_user=u,
+                                edit_message_text=edit_message_text,
+                                answer=AsyncMock())
+            upd = Update(2, callback_query=q)
+            ctx = SimpleNamespace(user_data=self.ud, application=self.app,
+                                  bot=SimpleNamespace(username="b", edit_message_text=AsyncMock()))
+            from capitalguard.interfaces.telegram.schemas import TypedCallback
+            with patch.object(mh, "get_service", return_value=self.life):
+                await mh.PortfolioController.handle_edit_confirm(
+                    upd, ctx, MagicMock(),
+                    SimpleNamespace(id=1, telegram_user_id=UID),
+                    TypedCallback.parse(data))
+        asyncio.run(go())
+
     def prompt(self, age=0, ts=True, recent_activity=False, rec=4242):
         """State exactly as handle_edit_selection stores it (chat_id/message_id, not original_message_*)."""
         s = {"action": "edit_notes", "rec_id": rec, "chat_id": 1, "message_id": 2}
@@ -145,8 +170,12 @@ def env(env_mod):
 def test_fresh_prompt_exactly_one_write(env, reply, recent):
     env.prompt(5, recent_activity=recent)
     env.dispatch("note", reply=reply)
+    # E face: the value is staged behind an explicit confirmation first.
+    assert env.writes == 0
+    assert any("تأكيد تعديل الملاحظات" in r for r in env.replies)
+    env.confirm_edit()
     assert env.writes == 1
-    assert "✅ تم" in env.replies
+    assert any("طُبّق التغيير" in r for r in env.replies)
 
 
 @pytest.mark.parametrize("recent", [False, True])
@@ -154,6 +183,8 @@ def test_fresh_prompt_exactly_one_write(env, reply, recent):
 def test_consumed_prompt_second_text_is_not_written(env, reply, recent):
     env.prompt(5, recent_activity=recent)
     env.dispatch("first", reply=reply)
+    assert env.writes == 0
+    env.confirm_edit()
     assert env.writes == 1
     env.dispatch("second stray plain")
     assert env.writes == 1, "a consumed prompt must not be applied twice"

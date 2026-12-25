@@ -86,10 +86,10 @@ async def test_numeric_creation_entrances_use_the_same_signed_review_and_outbox(
         await tg.press("pub:toggle", channel_id=CHANNELS[1])
         await tg.press("pub:cf")
         assert draft[review_key]["revision"] != old_revision
-        assert "قناة تجريبية 1" in tg.last_text() and "قناة تجريبية 2" not in tg.last_text()
+        assert draft["target_channel_ids"] == {CHANNELS[0]}
         assert_not_published(db_session, activate, notifier)
         await tg.press("rec:publish")
-        assert "تم الحفظ" in tg.last_text()
+        assert "اعتُمدت التوصية وحُفظت" in tg.last_text()
         record = db_session.scalars(select(Recommendation)).one()
         delivery = db_session.scalars(select(PublicationDelivery)).one()
         assert (record.analyst_id, record.order_type.value, record.entry) == (actor.id, order_type, Decimal("104" if is_market else "100"))
@@ -105,7 +105,7 @@ async def test_trader_cannot_open_an_authoring_entrance(monkeypatch, db_session,
     tg, _, reader, activate, notifier = harness(monkeypatch, db_session, "trader")
     async with tg.app:
         await tg.text(entrance)
-        assert "analysts only" in tg.last_text()
+        assert "هذا الأمر للمحللين، وحسابك متداول" in tg.last_text()
         assert creation.DRAFT_KEY not in tg.app.user_data[tg.chat.id]
         assert text_signal.PREVIEW_KEY not in tg.app.user_data[tg.chat.id]
         reader.assert_not_awaited()

@@ -107,14 +107,13 @@ def exits_from_events(events: Sequence[Any], final_price: Any, final_pct: Any) -
     return rows
 
 
-def close_fields(entry: Any, side: str, events: Sequence[Any], final_price: Any, final_pct: Any,
-                 current_pnl: Any = None) -> dict:
-    """Fields to store when a UserTrade closes. If the exits record is not exactly the whole position, the old
-    behaviour is kept untouched and the basis says so: nothing is guessed."""
+def close_fields_from_exits(entry: Any, side: str, exits: Sequence[dict]) -> dict:
+    """Stored close fields from an already-built exits ledger (the
+    shared settlement builder's output), with the same weighted /
+    incomplete contract as close_fields."""
     # A zero-share row is not an exit: a 100% partial followed by a final
     # close of the remaining 0% is a complete ledger, not incomplete exits.
-    rows = [r for r in exits_from_events(events, final_price, final_pct)
-            if _d(r.get("pct")) != Decimal(0)]
+    rows = [r for r in (exits or []) if _d(r.get("pct")) != Decimal(0)]
     res = position_result(entry, side, rows)
     ok = res["basis"] == WEIGHTED and abs(Decimal(res["closed_pct"]) - Decimal(100)) < Decimal("0.05")
     last = res.get("last_exit_price_return_pct")
@@ -124,6 +123,14 @@ def close_fields(entry: Any, side: str, events: Sequence[Any], final_price: Any,
     # Incomplete exits store no official pnl (never the last-exit/current value
     # relabeled); last exit is stored under its own labeled field only.
     return {"pnl_percentage": None, "last_exit_pnl_percentage": q(last), "pnl_basis": INCOMPLETE}
+
+
+def close_fields(entry: Any, side: str, events: Sequence[Any], final_price: Any, final_pct: Any,
+                 current_pnl: Any = None) -> dict:
+    """Fields to store when a UserTrade closes. If the exits record is not exactly the whole position, the old
+    behaviour is kept untouched and the basis says so: nothing is guessed."""
+    return close_fields_from_exits(
+        entry, side, exits_from_events(events, final_price, final_pct))
 
 
 def recorded_recommendation_result(recommendation: Any) -> tuple[bool, Optional[Decimal]]:

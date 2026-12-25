@@ -76,7 +76,7 @@ class Recommendation:
     leverage_x: Optional[int] = None
     
     status: RecommendationStatus = RecommendationStatus.PENDING
-    exit_price: Optional[float] = None
+    exit_price: Optional[Decimal] = None
     
     created_at: datetime = field(default_factory=datetime.utcnow)
     updated_at: datetime = field(default_factory=datetime.utcnow)
@@ -108,7 +108,7 @@ class Recommendation:
             self.updated_at = datetime.utcnow()
             self.activated_at = self.updated_at
 
-    def close(self, exit_price: float) -> None:
+    def close(self, exit_price: Decimal) -> None:
         """
         Closes the recommendation.
         This method is idempotent.

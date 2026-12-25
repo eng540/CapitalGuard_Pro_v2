@@ -193,9 +193,10 @@ def test_binance_live_price_exception_is_none(monkeypatch):
 # ---- Telegram static text ----
 def test_telegram_shows_the_two_guard_refusals_as_distinct_static_text():
     from capitalguard.interfaces.telegram.management_handlers import _user_error_text
-    assert "beyond the breakeven" in _user_error_text(ValueError(BEYOND))
-    assert "unavailable" in _user_error_text(ValueError(UNAVAILABLE))
-    assert _user_error_text(ValueError("Cannot move to BE: something upstream 123")) == "❌ Error: Cannot move stop to breakeven."
+    assert "تجاوز مستوى التعادل" in _user_error_text(ValueError(BEYOND))
+    assert "السعر الحي غير متاح" in _user_error_text(ValueError(UNAVAILABLE))
+    assert "لم يتغيّر شيء" in _user_error_text(ValueError(BEYOND))
+    assert _user_error_text(ValueError("Cannot move to BE: something upstream 123")) == "❌ تعذّر نقل الوقف إلى التعادل؛ لم يتغيّر شيء."
 
 
 # ---- web: static 409 mapping via WebCommandError ----

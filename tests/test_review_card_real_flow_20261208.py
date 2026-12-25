@@ -47,7 +47,7 @@ def _run(monkeypatch, db_session, persist, action, edit_fails=False, jq=False, v
     register_all_handlers(app)
     now = datetime.now(timezone.utc)
     preview = tsh.new_preview_state("BTC long", {"asset": "BTCUSDT", "side": "LONG", "entry": Decimal("47000"),
-                                                 "stop_loss": Decimal("46000"), "targets": [{"price": Decimal("48000")}]}, 5, now)
+                                                 "stop_loss": Decimal("46000"), "targets": [{"price": Decimal("48000"), "close_percent": 100}]}, 5, now)
     preview["card_message_id"] = 99
     if not via_editor:
         preview.update(order_type="LIMIT", market="Futures")
@@ -122,7 +122,7 @@ def _run(monkeypatch, db_session, persist, action, edit_fails=False, jq=False, v
 
 @pytest.mark.parametrize("jq", [False, True])
 @pytest.mark.parametrize("persist", [False, True])
-@pytest.mark.parametrize("action,expected", [("cancel", "إلغاء العملية"), ("add_notes", "أضف ملاحظاتك"), ("choose_channels", "اختر القنوات")])
+@pytest.mark.parametrize("action,expected", [("cancel", "أُلغي الإنشاء ولم يُحفظ أو يُنشر شيء"), ("add_notes", "أضف ملاحظاتك"), ("choose_channels", "اختر القنوات")])
 def test_every_review_button_changes_the_card_after_txtrec_ok(monkeypatch, db_session, persist, jq, action, expected):
     calls = _run(monkeypatch, db_session, persist, action, jq=jq)
     edits = [d for e, d in calls if e == "editMessageText"]
@@ -136,7 +136,7 @@ def test_a_failed_card_edit_alerts_instead_of_looking_dead(monkeypatch, db_sessi
     assert alerts, calls
 
 
-@pytest.mark.parametrize("action,expected", [("cancel", "إلغاء العملية"), ("add_notes", "أضف ملاحظاتك"), ("choose_channels", "اختر القنوات")])
+@pytest.mark.parametrize("action,expected", [("cancel", "أُلغي الإنشاء ولم يُحفظ أو يُنشر شيء"), ("add_notes", "أضف ملاحظاتك"), ("choose_channels", "اختر القنوات")])
 def test_review_buttons_after_choosing_futures_and_market_on_the_preview(monkeypatch, db_session, action, expected):
     calls = _run(monkeypatch, db_session, True, action, via_editor=True)
     edits = [d for e, d in calls if e == "editMessageText"]
@@ -148,7 +148,7 @@ def test_review_buttons_after_choosing_futures_and_market_on_the_preview(monkeyp
 def test_review_buttons_work_whatever_creation_state_was_left_in_the_process(monkeypatch, db_session, state):
     calls = _run(monkeypatch, db_session, True, "cancel", via_editor=True, stale_state=state)
     edits = [d for e, d in calls if e == "editMessageText"]
-    assert edits and "إلغاء العملية" in edits[0], (state, calls)
+    assert edits and "أُلغي الإنشاء ولم يُحفظ أو يُنشر شيء" in edits[0], (state, calls)
 
 
 

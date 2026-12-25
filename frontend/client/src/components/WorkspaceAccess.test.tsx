@@ -44,7 +44,7 @@ describe("recovering an unavailable Core account check", () => {
     const renderGate = () => <WorkspaceAccess destination="create"><p>protected-content</p></WorkspaceAccess>;
     const view = render(renderGate());
     const retry = screen.getByRole("button", {name:"أعد التحقق من الصلاحية"});
-    expect(screen.getByRole("alert").textContent).toContain("تعذر التحقق من صلاحية Core");
+    expect(screen.getByRole("alert").textContent).toContain("تعذر التحقق من صلاحية حسابك");
     expect(screen.queryByText(/SYNTHETIC_INTERNAL/)).toBeNull();
     expect(screen.queryByText("protected-content")).toBeNull();
     fireEvent.click(retry);
@@ -70,7 +70,7 @@ describe("recovering an unavailable Core account check", () => {
     expect(screen.getByRole("heading", {name:"حسابك لم يُفعّل بعد"})).toBeTruthy();
     auth.role = "trader";
     view.rerender(React.cloneElement(gate));
-    expect(screen.getByRole("heading", {name:"لا يسمح دورك بفتح هذه الوجهة"})).toBeTruthy();
+    expect(screen.getByRole("heading", {name:"هذه الوجهة ليست لدورك"})).toBeTruthy();
     expect(screen.queryByRole("button", {name:"أعد التحقق من الصلاحية"})).toBeNull();
     expect(screen.queryByText("protected-content")).toBeNull();
     expect(auth.refresh).not.toHaveBeenCalled();

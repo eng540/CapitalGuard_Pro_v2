@@ -14,7 +14,8 @@ from tests.test_financial_trading_reality_regression_matrix import _FakeRepo, _F
 
 def _rec():
     return SimpleNamespace(id=1, public_ref="REC-1", status=RecommendationStatusEnum.ACTIVE, analyst_id=1,
-                           open_size_percent=Decimal("100"), entry=Decimal("100"), side="LONG")
+                           open_size_percent=Decimal("100"), entry=Decimal("100"), side="LONG",
+                           targets=[{"price": "110", "close_percent": 100}])
 
 
 @pytest.mark.parametrize("bad", [Decimal("0"), Decimal("-1"), Decimal("NaN"), Decimal("Infinity")])
@@ -103,7 +104,7 @@ async def test_close_market_handler_refuses_when_no_live_price(monkeypatch, pric
     await _unwrap(mh.PortfolioController.handle_immediate_action)(upd, SimpleNamespace(user_data={}, bot=SimpleNamespace(send_message=_sender(q))), None,
                                                                 SimpleNamespace(id=1, telegram_user_id=1), cb)
     assert calls == []
-    assert q.answers and "Trusted market price is unavailable" in q.answers[-1][0]
+    assert q.answers and "السعر الحي الموثّق غير متاح الآن؛ لم يُنفَّذ الإجراء. لم يتغيّر شيء." in q.answers[-1][0]
 
 
 @pytest.mark.asyncio
@@ -119,7 +120,7 @@ async def test_partial_close_fixed_handler_refuses_when_no_live_price(monkeypatc
     await _unwrap(mh.PortfolioController.handle_partial_close_fixed)(upd, SimpleNamespace(user_data={}, bot=SimpleNamespace(send_message=_sender(q))), None,
                                                                     SimpleNamespace(id=1, telegram_user_id=1), cb)
     assert calls == []
-    assert any("Trusted market price is unavailable" in (a[0] or "") for a in q.answers)
+    assert any("السعر الحي الموثّق غير متاح الآن؛ لم يُنفَّذ الإجراء. لم يتغيّر شيء." in (a[0] or "") for a in q.answers)
 
 
 def _unwrap(f):

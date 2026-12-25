@@ -1811,7 +1811,7 @@ def _replay_existing_engines(session, *, batch, receipt, record, provider=None, 
     hits = [{"index": int(event.event_type[2:]), "at": _iso(event.event_timestamp)}
             for event in replay.get("events") or []
             if str(getattr(event, "event_type", "")).startswith("TP")
-            and str(getattr(event, "event_type", ""))[2:].isdigit()
+            and str(getattr(event, "event_type", ""))[2:].isascii() and str(getattr(event, "event_type", ""))[2:].isdigit()
             and getattr(event, "replay_status", None) == "VERIFIED"
             and getattr(event, "event_timestamp", None) is not None]
     if hits:

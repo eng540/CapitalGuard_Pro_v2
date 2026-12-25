@@ -94,7 +94,7 @@ def test_partial_close_after_gap_activation_uses_activation_price():
 
     record = SimpleNamespace(
         id=1, public_ref="REC-1", status=RecommendationStatusEnum.ACTIVE, analyst_id=1,
-        open_size_percent=D("100"), entry=D("100"), entry_activation_price=D("103"), side="LONG")
+        open_size_percent=D("100"), entry=D("100"), entry_activation_price=D("103"), side="LONG", targets=[], events=[], native_kind=None, profit_stop_mode=None, stop_loss=D("95"), market="FUTURES")
     service = LifecycleService(_FakeRepo(record), SimpleNamespace())
     session = _FakeSession()
 

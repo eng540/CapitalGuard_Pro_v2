@@ -279,7 +279,7 @@ def calculate_real_pnl(rec: Recommendation) -> Dict[str, Any]:
             if stored_pnl is not None and not partial_closes:
                 # UserTrade carries the authoritative PnL calculated at close.
                 final_pnl = float(stored_pnl)
-            elif remaining_pct > 0.1:
+            elif remaining_pct > 1e-9:  # every positive remainder counts, however small
                 remaining_dec = price_return_pct(entry, exit_price, side, strict=True)
                 if remaining_dec is None:
                     unavailable = True
@@ -288,7 +288,7 @@ def calculate_real_pnl(rec: Recommendation) -> Dict[str, Any]:
             
             if partial_closes:
                 weighted_sum = sum(c['price'] * c['percentage'] for c in partial_closes)
-                if remaining_pct > 0.1: weighted_sum += float(exit_price) * remaining_pct
+                if remaining_pct > 1e-9: weighted_sum += float(exit_price) * remaining_pct
                 weighted_exit_price = weighted_sum / 100
             else:
                 weighted_exit_price = float(exit_price)
@@ -796,7 +796,7 @@ def _build_targets_block(rec: Recommendation, *, planned: bool = False) -> str:
         if not planned and rec.events:
             for e in rec.events:
                  if "TP" in str(getattr(e, 'event_type', '')) and "HIT" in str(getattr(e, 'event_type', '')):
-                    try: hit_targets.add(int(''.join(filter(str.isdigit, e.event_type))))
+                    try: hit_targets.add(int(''.join(ch for ch in e.event_type if ch.isascii() and ch.isdigit())))
                     except ValueError as _exc: _log_swallowed(log, "ui_texts:266", _exc, level=logging.DEBUG)
         
         lines = ["🎯 <b>الأهداف المخططة</b>" if planned else "🎯 <b>الأهداف</b>"]

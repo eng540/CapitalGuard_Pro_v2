@@ -36,6 +36,10 @@ MAX_CALLBACK_DATA_LENGTH = 64
 
 # --- Internal Helpers ---
 def _to_decimal(value: Any, default: Decimal = Decimal('0')) -> Decimal:
+    while hasattr(value, 'value') and not isinstance(value, (str, bytes)):
+        value = value.value
+    if isinstance(value, bool):
+        return default
     if isinstance(value, Decimal): 
         return value if value.is_finite() else default
     if value is None: 
@@ -50,7 +54,11 @@ def _format_price(price: Any) -> str:
     price_dec = _to_decimal(price)
     if not price_dec.is_finite() or price_dec == Decimal(0):
         return "غير متاح"
-    return f"{price_dec:g}"
+    # Plain decimal with every stored digit: %g rounds to six
+    # significant figures (67156.9617 -> 67156.9) and renders small
+    # 8-decimal prices in scientific notation (1.234e-05).  The card
+    # shows the whole number instead; trailing zeros carry no value.
+    return format(price_dec.normalize(), "f")
 
 def _truncate_text(text: str, max_length: int = MAX_BUTTON_TEXT_LENGTH) -> str:
     """Truncates text with ellipsis if too long."""
@@ -178,7 +186,24 @@ class StatusDeterminer:
             else:
                 status = _get_attr(item, 'status')
                 status_value = status.value if hasattr(status, 'value') else str(status).upper()
-            
+            if status_value not in (
+                    UserTradeStatus.WATCHLIST.value,
+                    UserTradeStatus.PENDING_ACTIVATION.value,
+                    UserTradeStatus.ACTIVATED.value,
+                    UserTradeStatus.CANCELLED.value,
+                    RecommendationStatus.PENDING.value,
+                    RecommendationStatus.ACTIVE.value,
+                    RecommendationStatus.CLOSED.value):
+                # Projections that carry only the unified status still
+                # show their real state icon, never a warning triangle
+                # on a card whose status text says «مغلقة».
+                status_value = {
+                    "ACTIVE": RecommendationStatus.ACTIVE.value,
+                    "WATCHLIST": RecommendationStatus.PENDING.value,
+                    "CLOSED": RecommendationStatus.CLOSED.value,
+                }.get(str(getattr(item, 'unified_status', '') or '').upper(),
+                      status_value)
+
             if status_value == UserTradeStatus.WATCHLIST.value: 
                 return StatusIcons.WATCHLIST
             if status_value == UserTradeStatus.PENDING_ACTIVATION.value: 
@@ -239,6 +264,85 @@ class NavigationBuilder:
 
 # --- Keyboard Factories (R2 REFACTORED) ---
 
+# One list card is normally one button of at most 140 characters.
+# Label tiers compress only labels: no tier may drop, shorten, or
+# glue together a required field, and the channel title is whole
+# in every tier, so two channels differing anywhere in the title
+# can never render the same card.  When the widest supported
+# values cannot honestly fit one button (four Numeric(20,8)
+# prices, a 24-character asset and a 40-character reference alone
+# exceed 140), the same card continues on following buttons with
+# the same callback, split only between whole labelled fields --
+# or, for an over-long title, between whole words -- so no field,
+# number, status, or channel identity is lost and no blind
+# truncation ever runs.
+CARD_BUTTON_LIMIT = 140
+_CHANNEL_SLOT = "\x00channel\x00"
+
+
+def _card_within_budget(tiers: List[List[str]],
+                        channel_text: str) -> Optional[str]:
+    """First all-field tier fitting one button whole, else ``None``.
+
+    The channel title is never shortened: a tier counts only when
+    its whole text, title included, is within the limit.
+    Returning ``None`` is the caller's signal to continue the card
+    on further buttons; this function never truncates a field.
+    """
+    for lines in tiers:
+        text = "\n".join(lines).replace(_CHANNEL_SLOT, channel_text)
+        if len(text) <= CARD_BUTTON_LIMIT:
+            return text
+    return None
+
+
+def _card_button_texts(segments: List[str]) -> List[str]:
+    """Pack whole card segments into buttons of at most 140 chars.
+
+    Word boundaries stay word boundaries.  A single over-long word
+    is continued with an explicit ``…`` marker on both sides of the
+    break, so a title whose 141st character is a space can never
+    render byte-identical to the same characters continued as one
+    word.  Pieces are capped below the button limit so a short
+    label (``القناة:``) always packs with the first piece instead
+    of becoming a standalone button.
+    """
+    pieces: List[str] = []
+    for segment in segments:
+        # Escape a literal ellipsis (and the escape joiner itself)
+        # so neither can be mistaken for an inserted
+        # word-continuation marker below: literal «…» renders
+        # «…⁠», literal joiner doubles, inserted «…» stands alone.
+        rest = segment.replace("\u2060", "\u2060\u2060").replace("…", "…\u2060")
+        while len(rest) > CARD_BUTTON_LIMIT:
+            cut = rest.rfind(" ", 0, CARD_BUTTON_LIMIT + 1)
+            if cut >= 20:
+                pieces.append(rest[:cut])
+                rest = rest[cut + 1:]
+            else:
+                # A short label before one over-long word: fill the
+                # button with label + word start and mark the break
+                # as a word continuation on both sides, never a
+                # standalone label or a blind cut.
+                pieces.append(rest[:CARD_BUTTON_LIMIT - 1] + "…")
+                rest = "…" + rest[CARD_BUTTON_LIMIT - 1:]
+        if rest:
+            pieces.append(rest)
+    buttons: List[str] = []
+    current = ""
+    for piece in pieces:
+        candidate = f"{current}\n{piece}" if current else piece
+        if len(candidate) <= CARD_BUTTON_LIMIT:
+            current = candidate
+        else:
+            if current:
+                buttons.append(current)
+            current = piece
+    if current:
+        buttons.append(current)
+    return buttons or [""]
+
+
 async def build_open_recs_keyboard(
     items_list: List[Any], 
     current_page: int, 
@@ -293,17 +397,65 @@ async def build_open_recs_keyboard(
             card_lines = []
             identity_text = display_ref_or_unavailable(
                 getattr(item, 'display_ref', None), getattr(item, 'public_ref', None))
-            # A channel code is an internal identity, never a title substitute.
-            channel_text = (getattr(item, 'channel_title', None) or getattr(item, 'channel_name', None)
-                            or "قناة غير مسماة")
-            channel_line = f"القناة: {channel_text}" if channel_text else None
-            _status_ar = {"ACTIVE": "مفعّلة", "WATCHLIST": "بانتظار الدخول", "CLOSED": "مغلقة"}.get(
-                str(getattr(item, 'unified_status', '') or ''), "حالة غير مصنفة")
+            # A channel code/id is an internal identity, never a title
+            # substitute: only a real title/name is shown, and an unnamed
+            # channel keeps its explicit Arabic label instead of dropping
+            # the line (or leaking the internal code in its place).  The
+            # first non-blank candidate wins, so a whitespace-only title
+            # never blocks a real channel_name behind it; a candidate
+            # that is itself the internal code/id is not a name.
+            _codes = getattr(item, 'channel_codes', None) or []
+            if isinstance(_codes, (str, bytes)):
+                _codes = [_codes]
+            _internal_channel_ids = {
+                str(v).strip() for v in (
+                    getattr(item, 'channel_code', None),
+                    getattr(item, 'channel_id', None),
+                    getattr(item, 'channel_telegram_id', None),
+                    *_codes,
+                ) if v is not None and str(v).strip()
+            }
+            channel_text = ""
+            for _candidate in (getattr(item, 'channel_title', None),
+                               getattr(item, 'channel_name', None)):
+                _cleaned = " ".join(str(_candidate).split()) if _candidate is not None else ""
+                if not _cleaned or _cleaned in _internal_channel_ids:
+                    continue
+                if re.fullmatch(r"CH-[0-9]{6,}", _cleaned, re.IGNORECASE):
+                    continue
+                channel_text = _cleaned
+                break
+            channel_line = f"القناة: {channel_text}" if channel_text else "قناة غير مسماة"
+            # Visible status text on every tier: the unified status
+            # first, then the row status, then the list itself (a
+            # history row is closed) -- never «حالة غير مصنفة» on a
+            # card whose state the list already proves.
+            _raw_status = str(
+                getattr(item, 'unified_status', '')
+                or _get_attr(item, 'orm_status_value')
+                or _get_attr(item, 'status')
+                or '').upper()
+            _effective_status = {
+                "ACTIVE": "ACTIVE", "ACTIVATED": "ACTIVE",
+                "WATCHLIST": "WATCHLIST", "PENDING": "WATCHLIST",
+                "PENDING_ACTIVATION": "WATCHLIST",
+                "CLOSED": "CLOSED", "CANCELLED": "CLOSED",
+            }.get(_raw_status) or {
+                "activated": "ACTIVE", "history": "CLOSED",
+            }.get(list_type, "WATCHLIST")
+            _status_ar = {"ACTIVE": "مفعّلة", "WATCHLIST": "بانتظار الدخول",
+                          "CLOSED": "مغلقة"}[_effective_status]
             _stop = _get_attr(item, 'stop_loss') or _get_attr(item, 'stop')
-            _tgts = _get_attr(item, 'targets') or []
+            # Entity targets are a value object carrying .values; some
+            # projections carry a plain list. Iterating the container
+            # itself raised TypeError and the whole list degraded to the
+            # load-error panel, hiding every row's status icon.
+            _targets = _get_attr(item, 'targets')
+            _tgts = getattr(_targets, 'values', _targets) or []
             _next = None
             for _t in _tgts:
                 _p = _t.get('price') if isinstance(_t, dict) else getattr(_t, 'price', None)
+                _p = getattr(_p, 'value', _p)
                 _hit = _t.get('hit') if isinstance(_t, dict) else getattr(_t, 'hit', None)
                 if _p is not None and not _hit:
                     _next = _p; break
@@ -316,62 +468,114 @@ async def build_open_recs_keyboard(
 
             if list_type == "activated":
                 pnl_str = "العائد: غير متاح"
+                _pnl_value = "غير متاح"
                 if live_price is not None:
                     pnl = price_return_pct(entry, live_price, side, strict=True)
                     if pnl is not None:
-                        pnl_str = f"العائد: {pnl:+.2f}%"
+                        _pnl_value = f"{pnl:+.2f}%"
+                        pnl_str = f"العائد: {_pnl_value}"
 
-                card_lines = [
-                    f"{status_icon} {source_label} • {asset} ({side_label})",
-                    f"المرجع: {identity_text}",
-                    *([channel_line] if channel_line else []),
-                    _detail_line,
-                    pnl_str,
-                    f"الدخول: {_format_price(entry)}"
-                ]
+                _result_line = f"{pnl_str} · الدخول: {_format_price(entry)}"
             elif list_type == "history":
                 pnl = getattr(item, "final_pnl_percentage", None)
                 exit_price = _get_attr(item, "exit_price")
-                pnl_str = f"العائد: {float(pnl):+.2f}%" if pnl is not None else "العائد: غير متاح"
+                _pnl_value = f"{float(pnl):+.2f}%" if pnl is not None else "غير متاح"
+                pnl_str = f"العائد: {_pnl_value}"
                 _basis = getattr(item, "pnl_basis", None)
+                # Compact basis tag for the tightest tier: a legacy or
+                # partial return never reads as a plain return there.
+                _basis_tag = "عائد"
                 if pnl is not None and _basis == "LEGACY_LAST_EXIT":
                     pnl_str = pnl_str.replace("العائد:", "العائد (سجل قديم بآخر خروج):", 1)
+                    _basis_tag = "قديم"
                 elif pnl is not None and _basis == "EXITS_INCOMPLETE":
                     pnl_str = pnl_str.replace("العائد:", "العائد (بيانات جزئية):", 1)
-                card_lines = [
-                    f"{status_icon} {source_label} • {asset} ({side_label})",
-                    f"المرجع: {identity_text}",
-                    *([channel_line] if channel_line else []),
-                    _detail_line,
-                    pnl_str,
-                    f"الدخول: {_format_price(entry)} | الخروج: {_format_price(exit_price)}",
-                ]
+                    _basis_tag = "جزئي"
+                _result_line = (f"{pnl_str} · الدخول: {_format_price(entry)}"
+                                f" | الخروج: {_format_price(exit_price)}")
             else: # Watchlist or source-separated lists.
-                status_icon = StatusIcons.ACTIVE if getattr(item, 'unified_status', '') == 'ACTIVE' else StatusIcons.WATCHLIST
+                status_icon = StatusIcons.ACTIVE if _effective_status == 'ACTIVE' else StatusIcons.WATCHLIST
                 price_str = f"السعر الحالي: {_format_price(live_price)}" if live_price else "السعر: غير متاح"
-                card_lines = [
-                    f"{status_icon} {source_label} • {asset} ({side_label})",
-                    f"المرجع: {identity_text}",
-                    *([channel_line] if channel_line else []),
-                    _detail_line,
-                    price_str,
-                    f"الدخول: {_format_price(entry)}"
-                ]
+                _result_line = f"{price_str} · الدخول: {_format_price(entry)}"
 
-            card_text = "\n".join(card_lines)
-            
+            # One card, normally one button of 140 characters whole
+            # (see _card_within_budget): full labels when they fit,
+            # then compact, then terse -- labels compress, fields
+            # and the channel title never do.
+            _stop_s = _format_price(_stop) if _stop is not None else 'غير مذكور'
+            _next_s = _format_price(_next) if _next is not None else 'لا هدف تالٍ'
+            _entry_s = _format_price(entry)
+            if list_type == "history":
+                _result_terse = f"{pnl_str} دخول {_entry_s} خروج {_format_price(exit_price)}"
+                # Tightest tiers only: entry and exit stay named in
+                # words (never a bare arrow) and the PnL basis stays
+                # tagged (قديم/جزئي/عائد), so the status text, every
+                # number whole, the channel and the reference all fit
+                # the one 140-character card -- the MOG history row
+                # (short, long and unnamed channel) included.
+                _result_min = (f"دخول:{_entry_s} خروج:{_format_price(exit_price)}"
+                               f" {_basis_tag}:{_pnl_value}")
+            elif list_type == "activated":
+                _result_terse = f"{pnl_str} دخول {_entry_s}"
+                _result_min = f"عائد:{_pnl_value} دخول:{_entry_s}"
+            else:
+                _price_s = _format_price(live_price) if live_price else 'غير متاح'
+                _result_terse = f"سعر {_price_s} دخول {_entry_s}"
+                _result_min = f"سعر:{_price_s} دخول:{_entry_s}"
+            _side_en = str(side).upper() if str(side).upper() in ('LONG', 'SHORT') else 'الاتجاه غير متاح'
+            _chan_named = f"القناة: {_CHANNEL_SLOT}" if channel_text else "قناة غير مسماة"
+            _chan_bare = _CHANNEL_SLOT if channel_text else "قناة غير مسماة"
+            _chan_min = _CHANNEL_SLOT if channel_text else "غير مسماة"
+            card_text = _card_within_budget([
+                [f"{status_icon} {source_label} \u2022 {asset} ({side_label})",
+                 _detail_line, _result_line,
+                 f"{_chan_named} \u00b7 المرجع: {identity_text}"],
+                [f"{status_icon} {source_label_ar(source_type)} {asset} {side_label} {_status_ar}",
+                 f"الوقف: {_stop_s} \u00b7 التالي: {_next_s}",
+                 _result_line.replace(' | ', ' \u00b7 '),
+                 f"{_chan_named} \u00b7 المرجع: {identity_text}"],
+                [f"{status_icon}{source_icon} {asset} {_side_en} {_status_ar}",
+                 f"وقف {_stop_s} تالٍ {_next_s}", _result_terse,
+                 f"{_chan_bare} {identity_text}"],
+                [f"{status_icon}{source_icon} {asset} {_side_en} {_status_ar}",
+                 f"وقف:{_stop_s} تالٍ:{_next_s}", _result_min,
+                 f"{_chan_bare} {identity_text}"],
+                # Tightest one-button tier: SL/TP stay separate and
+                # labelled, entry/exit stay named in words, the
+                # status text, whole asset, whole channel title (or
+                # the unnamed marker) and whole reference survive.
+                # Beyond this tier the card continues labelled on
+                # following buttons instead of dropping or gluing
+                # any field.
+                [f"{status_icon} {asset} {_side_en} {_status_ar}",
+                 f"SL:{_stop_s} TP:{_next_s}", _result_min,
+                 f"{_chan_min} {identity_text}"],
+            ], channel_text)
+
+            if card_text is None:
+                # Widest values cannot fit one honest button: the
+                # card continues whole on following buttons, every
+                # required field present and labelled.
+                card_texts = _card_button_texts([
+                    f"{status_icon} {asset} {_side_en} {_status_ar}",
+                    f"SL:{_stop_s} TP:{_next_s}",
+                    _result_min,
+                    f"القناة: {channel_text}" if channel_text else "قناة غير مسماة",
+                    f"المرجع: {identity_text}",
+                ])
+            else:
+                card_texts = [card_text]
+
             # Add separator
             keyboard_rows.append([InlineKeyboardButton("━━━━━━━━━━━━━━━━━━", callback_data="noop")])
-            
-            # The card itself is the button
+
             callback_data = CallbackBuilder.create(
-                CallbackNamespace.POSITION, CallbackAction.SHOW, 
-                item_type_str, rec_id, 
+                CallbackNamespace.POSITION, CallbackAction.SHOW,
+                item_type_str, rec_id,
                 list_type, current_page # Pass context for "Back" button
             )
-            # Arabic source/identity/result lines need more room than the old
-            # English card: truncating at 60 cut the reference itself.
-            keyboard_rows.append([InlineKeyboardButton(_truncate_text(card_text, 140), callback_data=callback_data)])
+            for _text in card_texts:
+                keyboard_rows.append([InlineKeyboardButton(_text, callback_data=callback_data)])
         
         # --- 5. Add navigation ---
         keyboard_rows.append([InlineKeyboardButton("━━━━━━━━━━━━━━━━━━", callback_data="noop")])
@@ -471,8 +675,10 @@ def build_editable_review_card(parsed_data: Dict[str, Any], channel_name: str = 
         price_str = _format_price(t.get('price'))
         close_pct = t.get('close_percent', 0.0)
         item_str = price_str
-        if close_pct > 0:
-            item_str += f"@{int(close_pct) if close_pct == int(close_pct) else close_pct:.1f}%"
+        # An unstated share (None) stays unstated on the card: no invented
+        # 0%/100% and no crash comparing None with a number.
+        if close_pct is not None and close_pct > 0:
+            item_str += f"@{format(Decimal(str(close_pct)).normalize(), 'f')}%"
         target_items.append(item_str)
     target_str = ", ".join(target_items) if target_items else "N/A"
     leverage_x = parsed_data.get('leverage_x')
@@ -492,10 +698,14 @@ def build_editable_review_card(parsed_data: Dict[str, Any], channel_name: str = 
             InlineKeyboardButton(f"📝 {_truncate_text(f'SL: {stop_loss}')}",
                                  callback_data=CallbackBuilder.create(ns, CallbackAction.EDIT_FIELD, "stop_loss")),
         ],
-        [
-            InlineKeyboardButton(f"📝 {_truncate_text(f'Targets: {target_str}', 50)}",
-                                 callback_data=CallbackBuilder.create(ns, CallbackAction.EDIT_FIELD, "targets"))
-        ],
+        # Bounded layout: whole pairs, first page inline, one shared
+        # edit continuation for the rest; controls below always reserved.
+        *[[InlineKeyboardButton(f"📝 TP{i + 1}: {item}",
+                                 callback_data=CallbackBuilder.create(ns, CallbackAction.EDIT_FIELD, "targets"))]
+          for i, item in enumerate((target_items or ["N/A"])[:8])],
+        *([[InlineKeyboardButton(f"📝 بقية الأهداف ({len(target_items) - 8}) — تحرير الكل",
+                                 callback_data=CallbackBuilder.create(ns, CallbackAction.EDIT_FIELD, "targets"))]]
+          if len(target_items) > 8 else []),
         [
             InlineKeyboardButton(f"⚖️ {_truncate_text(f'الرافعة: {leverage_str}')}",
                                  callback_data=CallbackBuilder.create(ns, CallbackAction.EDIT_FIELD, "leverage"))
@@ -764,7 +974,7 @@ def has_channel_record(keyboard: InlineKeyboardMarkup | None) -> bool:
 has_channel_analysis = has_channel_record
 
 
-def public_channel_keyboard(rec_id: int, bot_username: Optional[str], *, plan_delivery_id: int | None = None, scalar_delivery_id: int | None = None, analysis_only: bool = False, channel_id: int | None = None, message_id: int | None = None) -> Optional[InlineKeyboardMarkup]:
+def public_channel_keyboard(rec_id: int, bot_username: Optional[str], *, plan_delivery_id: int | None = None, scalar_delivery_id: int | None = None, analysis_only: bool = False, channel_id: int | None = None, message_id: int | None = None, record_ref: str | None = None) -> Optional[InlineKeyboardMarkup]:
     """2ك channel card buttons: follow + record only. No refresh button.
 
     ``analysis_only`` is retained for older callers; event replies carry no
@@ -783,6 +993,11 @@ def public_channel_keyboard(rec_id: int, bot_username: Optional[str], *, plan_de
         "👁️ متابعة التوصية", url=f"https://t.me/{bot_username}?start={token}")]
     delivery = plan_delivery_id if plan_delivery_id is not None else scalar_delivery_id
     family = 'plan' if plan_delivery_id is not None else 'post'
+    # «سجل التوصية» stays on the working bot destination, which authorizes
+    # owner or verified channel member. The layered Web record now
+    # requires the same authorized access with private-channel scope, but
+    # a working function is never ended before its replacement is proven
+    # live on that path; only then may this button switch to the Web.
     if type(delivery) is int and 0 < delivery < 10**18:
         record_url = f"https://t.me/{bot_username}?start=analysis_{family}_{delivery}"
     else:

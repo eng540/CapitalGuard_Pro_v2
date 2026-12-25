@@ -81,7 +81,20 @@ async def _dispatch_menu(update, context, account, dispatch):
     if user is None:
         await dispatch(role_menu.Menu(), None)
         return
-    await role_menu.refresh_display(context.bot, user.id, language=getattr(user, 'language_code', None), dispatch=dispatch)
+    bot = getattr(context, 'bot', None)
+    if bot is None:
+        # No provider handle on this context: the reply itself must still
+        # go out with the actor's own role keyboard (from the account the
+        # caller already authenticated) instead of crashing on
+        # context.bot and losing the message. Native-menu sync resumes
+        # on the next dispatch that carries a bot.
+        if account is None:
+            await dispatch(role_menu.Menu(), None)
+            return
+        menu = role_menu.menu_for(update, account)
+        await dispatch(menu, keyboard_for_menu(menu))
+        return
+    await role_menu.refresh_display(bot, user.id, language=getattr(user, 'language_code', None), dispatch=dispatch)
 
 
 async def _reply_with_menu(update, context, text, *, account=None, baseline_markup=None):
@@ -1231,15 +1244,28 @@ def _resolve_events_target(session, user, raw):
     Lookups are scoped to the caller's own records, so another user's reference resolves to None."""
     from sqlalchemy import select
     from capitalguard.infrastructure.db.models import Recommendation, UserTrade
-    token = str(raw or "").strip().split("/")[-1].strip().translate(_ARABIC_DIGITS)
+    token = str(raw or "").strip().lstrip("#").split("/")[-1].translate(_ARABIC_DIGITS)
     if not token or len(token) > 40:
         return None
     is_analyst = user.user_type == UserType.ANALYST
     model, owner_col, seq_col = (Recommendation, Recommendation.analyst_id, Recommendation.analyst_sequence) if is_analyst else (UserTrade, UserTrade.user_id, UserTrade.trader_sequence)
     match = _EVENTS_REF_RE.fullmatch(token)
     if re.fullmatch(r"[0-9]{1,9}", token):
-        # A bare number is the internal id; it goes through the same owner-scoped query as every other form.
-        cond = model.id == int(token)
+        # A bare number is the public channel sequence printed on the card
+        # (#توصية #123), never the internal row id. Scoped to the caller's
+        # own records; the same sequence in two of the analyst's channels
+        # is ambiguous and refuses rather than guessing.
+        if is_analyst:
+            from capitalguard.infrastructure.db.models import RecommendationChannelRef
+            ids = session.execute(
+                select(Recommendation.id).join(
+                    RecommendationChannelRef,
+                    RecommendationChannelRef.recommendation_id == Recommendation.id)
+                .where(Recommendation.analyst_id == user.id,
+                       RecommendationChannelRef.channel_sequence == int(token))
+                .distinct()).scalars().all()
+            return ids[0] if len(ids) == 1 else ("AMBIGUOUS" if ids else None)
+        cond = model.id == int(token)  # trader: existing bare row-id form preserved
     elif match:
         if match.group(1).upper() != ("R" if is_analyst else "T"):
             return None
@@ -1267,6 +1293,11 @@ async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sess
         await _events_reply(update.message, "أرسل رقم التوصية كما يظهر على بطاقتها، مثال: <code>/events 1234</code>، وسأعرض سجل أحداثها.")
         return
     record_id = _resolve_events_target(db_session, db_user, context.args[0])
+    if record_id == "AMBIGUOUS":
+        await _events_reply(update.message, pf.refusal(
+            "لم يُعرض سجل أحداث", "هذا الرقم موجود في أكثر من قناة من قنواتك، فلا أخمّن أيّها تقصد.",
+            "افتح التوصية من محفظتك /myportfolio، أو أرسل مرجعها الكامل كما يظهر في سجلها."))
+        return
     if record_id is None:
         await _events_reply(update.message, pf.refusal(
             "لم يُعرض سجل أحداث", "لا يوجد سجل بهذا الرقم ضمن سجلاتك أنت.",

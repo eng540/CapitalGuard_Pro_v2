@@ -7,6 +7,7 @@
 # 🎯 IMPACT: System resilience against Data Drift.
 
 import logging
+import re
 from typing import List, Optional, Any, Dict
 from decimal import Decimal
 
@@ -253,6 +254,23 @@ class ParsingRepository:
 # ==========================================================
 # RECOMMENDATION REPOSITORY (NORMALIZATION ENFORCED)
 # ==========================================================
+
+def _recorded_target_prices(events):
+    """Recorded TP hit prices by index, for stuck-row settlement routing."""
+    return {
+        int(e.event_type[2:-4]): _decimal_or_zero((e.event_data or {}).get("price"))
+        for e in (events or [])
+        if e.event_type.startswith("TP") and e.event_type.endswith("_HIT")
+        and e.event_type[2:-4].isascii() and e.event_type[2:-4].isdigit() and isinstance(e.event_data, dict)
+    }
+
+
+def _decimal_or_zero(value):
+    try:
+        return Decimal(str(value))
+    except Exception:
+        return Decimal(0)
+
 class RecommendationRepository:
     """Repository for Recommendation and UserTrade ORM models with Status Normalization."""
 
@@ -314,6 +332,90 @@ class RecommendationRepository:
         except: return default
 
     @staticmethod
+    def _first_title(candidates: Any, trusted_ids: Any = ()) -> Optional[str]:
+        # A stored title equal to the trusted Telegram id of the
+        # identity concerned is an identifier, never a name; a
+        # merely id-shaped but different title is legitimate and
+        # preserved.  Skipping the exact id lets a legitimate
+        # same-identity title behind it win.
+        _ids = {str(v).strip() for v in trusted_ids
+                if v is not None and str(v).strip()}
+        return next((str(t).strip() for t in candidates
+                     if t is not None and str(t).strip()
+                     and str(t).strip() not in _ids), None)
+
+    @staticmethod
+    def _identity_matches(a_tg: Any, a_catalog: Any,
+                          b_tg: Any, b_catalog: Any) -> bool:
+        """Same channel identity, agreeing on every known identifier.
+
+        The candidate must match the Telegram id when one is known
+        and the catalog link when one is known: a Telegram-only
+        match is accepted only with no catalog link, and a
+        catalog-only match only with no Telegram id.  Legacy rows
+        may link either identifier to a different channel, and
+        such a row must lend no title or code.
+        """
+        if a_tg is None and a_catalog is None:
+            return False
+        if a_tg is not None and b_tg != a_tg:
+            return False
+        if a_catalog is not None and b_catalog != a_catalog:
+            return False
+        return True
+
+    @staticmethod
+    def _matching_ref_catalog(telegram_channel_id: Any,
+                              catalog_id: Any, refs: Any) -> Any:
+        """Publication catalog of the SAME channel identity, or None."""
+        for ref in refs or []:
+            catalog = getattr(ref, 'channel_catalog', None)
+            if catalog is None:
+                continue
+            if RecommendationRepository._identity_matches(
+                    telegram_channel_id, catalog_id,
+                    getattr(catalog, 'telegram_channel_id', None),
+                    getattr(catalog, 'id', None)):
+                return catalog
+        return None
+
+    @staticmethod
+    def _authorized_channel_title(primary_channel: Any, refs: Any) -> Optional[str]:
+        """Title of the one authorized publication identity, or None.
+
+        The primary channel is that identity; its catalog and a
+        publication ref lend a title only when neither identifier
+        conflicts with the primary.  With no primary, a single
+        publication ref is unambiguous; several refs are not.
+        """
+        catalog = getattr(primary_channel, 'catalog', None)
+        candidates = [getattr(primary_channel, 'title', None)]
+        refs = list(refs or [])
+        # Only the concerned identity's own Telegram id(s): a
+        # conflicting catalog or another publication ref must not
+        # suppress a title that merely equals ITS id.
+        _trusted = [getattr(primary_channel, 'telegram_channel_id', None)]
+        if primary_channel is not None:
+            primary_tg = getattr(primary_channel, 'telegram_channel_id', None)
+            primary_cat = (getattr(primary_channel, 'channel_catalog_id', None)
+                           or getattr(catalog, 'id', None))
+            if catalog is not None and RecommendationRepository._identity_matches(
+                    primary_tg, primary_cat,
+                    getattr(catalog, 'telegram_channel_id', None),
+                    getattr(catalog, 'id', None)):
+                candidates.append(getattr(catalog, 'title', None))
+                _trusted.append(getattr(catalog, 'telegram_channel_id', None))
+            same = RecommendationRepository._matching_ref_catalog(
+                primary_tg, primary_cat, refs)
+            candidates.append(getattr(same, 'title', None))
+            _trusted.append(getattr(same, 'telegram_channel_id', None))
+        elif len(refs) == 1:
+            _only = getattr(refs[0], 'channel_catalog', None)
+            candidates.append(getattr(_only, 'title', None))
+            _trusted.append(getattr(_only, 'telegram_channel_id', None))
+        return RecommendationRepository._first_title(candidates, _trusted)
+
+    @staticmethod
     def _to_entity(row: Recommendation) -> Optional[RecommendationEntity]:
         if not row: return None
         try:
@@ -346,7 +448,7 @@ class RecommendationRepository:
                 leverage_x=getattr(row, "leverage_x", None),
                 created_at=row.created_at,
                 updated_at=row.updated_at,
-                exit_price=float(row.exit_price) if row.exit_price is not None else None,
+                exit_price=RecommendationRepository._to_decimal(row.exit_price) if row.exit_price is not None else None,
                 activated_at=row.activated_at,
                 closed_at=row.closed_at,
                 open_size_percent=float(row.open_size_percent),
@@ -379,6 +481,24 @@ class RecommendationRepository:
                 for ref in (getattr(row, 'channel_refs', None) or [])
                 if getattr(ref, 'channel_catalog', None) and ref.channel_catalog.channel_code
             ])
+            _channel = getattr(row, 'channel', None)
+            _catalog = getattr(_channel, 'catalog', None)
+            setattr(entity, 'channel_title',
+                    RecommendationRepository._authorized_channel_title(
+                        _channel, getattr(row, 'channel_refs', None)))
+            # Concerned identity's Telegram id for the presenter's
+            # exact title comparison (never printed itself).
+            setattr(entity, 'channel_telegram_id',
+                    getattr(_channel, 'telegram_channel_id', None))
+            setattr(entity, 'channel_code',
+                    getattr(_catalog, 'channel_code', None)
+                    if _catalog is not None
+                    and RecommendationRepository._identity_matches(
+                        getattr(_channel, 'telegram_channel_id', None),
+                        getattr(_channel, 'channel_catalog_id', None)
+                        or getattr(_catalog, 'id', None),
+                        getattr(_catalog, 'telegram_channel_id', None),
+                        getattr(_catalog, 'id', None)) else None)
             setattr(entity, 'valid_until', getattr(row, 'valid_until', None))
             setattr(entity, 'source_type', 'ANALYST_RECOMMENDATION')
             setattr(entity, 'is_user_trade', False)
@@ -434,7 +554,7 @@ class RecommendationRepository:
                 order_type=OrderTypeEntity.MARKET,
                 created_at=trade.created_at,
                 closed_at=trade.closed_at,
-                exit_price=float(trade.close_price) if trade.close_price is not None else None,
+                exit_price=RecommendationRepository._to_decimal(trade.close_price) if trade.close_price is not None else None,
                 exit_strategy=ExitStrategyEntity.MANUAL_CLOSE_ONLY,
                 analyst_id=trade.user_id,
                 leverage_x=getattr(trade, "leverage_x", None),
@@ -469,7 +589,91 @@ class RecommendationRepository:
                         trade_entity.source_plan_events = plan_source.events
             source_channel = getattr(source_recommendation, 'channel', None)
             source_catalog = getattr(source_channel, 'catalog', None)
-            setattr(trade_entity, 'channel_code', getattr(watched_catalog, 'channel_code', None) or getattr(source_catalog, 'channel_code', None))
+            if watched_channel is not None:
+                # Resolve only on the watched identity itself, with
+                # no known identifier conflict anywhere it borrows.
+                _watched_tg = getattr(watched_channel,
+                                      'telegram_channel_id', None)
+                _watched_cat = (getattr(watched_channel,
+                                        'channel_catalog_id', None)
+                                or getattr(watched_catalog, 'id', None))
+                _catalog_ok = (
+                    watched_catalog is not None
+                    and RecommendationRepository._identity_matches(
+                        _watched_tg, _watched_cat,
+                        getattr(watched_catalog, 'telegram_channel_id', None),
+                        getattr(watched_catalog, 'id', None)))
+                _same_ref = RecommendationRepository._matching_ref_catalog(
+                    _watched_tg, _watched_cat,
+                    getattr(source_recommendation, 'channel_refs', None))
+                _source_cat = (getattr(source_channel,
+                                       'channel_catalog_id', None)
+                               or getattr(source_catalog, 'id', None))
+                _same_source = (
+                    RecommendationRepository._identity_matches(
+                        _watched_tg, _watched_cat,
+                        getattr(source_channel, 'telegram_channel_id', None),
+                        _source_cat)
+                    # The source's own bound catalog must also belong
+                    # to the source identity, not a third channel.
+                    and (source_catalog is None
+                         or RecommendationRepository._identity_matches(
+                             getattr(source_channel,
+                                     'telegram_channel_id', None),
+                             _source_cat,
+                             getattr(source_catalog,
+                                     'telegram_channel_id', None),
+                             getattr(source_catalog, 'id', None))))
+                _source_catalog_ok = (
+                    _same_source and source_catalog is not None
+                    and RecommendationRepository._identity_matches(
+                        _watched_tg, _watched_cat,
+                        getattr(source_catalog, 'telegram_channel_id', None),
+                        getattr(source_catalog, 'id', None)))
+                _title = RecommendationRepository._first_title([
+                    getattr(watched_channel, 'channel_title', None),
+                    getattr(watched_catalog, 'title', None)
+                    if _catalog_ok else None,
+                    getattr(_same_ref, 'title', None),
+                    getattr(source_channel, 'title', None)
+                    if _same_source else None,
+                    getattr(source_catalog, 'title', None)
+                    if _source_catalog_ok else None,
+                ], [_watched_tg,
+                    # Concerned (watched) identity only: conflicting
+                    # catalog/source rows and other refs lend no id.
+                    getattr(watched_catalog, 'telegram_channel_id', None)
+                    if _catalog_ok else None,
+                    getattr(_same_ref, 'telegram_channel_id', None),
+                    getattr(source_channel, 'telegram_channel_id', None)
+                    if _same_source else None,
+                    getattr(source_catalog, 'telegram_channel_id', None)
+                    if _source_catalog_ok else None])
+                _code = ((getattr(watched_catalog, 'channel_code', None)
+                          if _catalog_ok else None)
+                         or getattr(_same_ref, 'channel_code', None)
+                         or (getattr(source_catalog, 'channel_code', None)
+                             if _source_catalog_ok else None))
+            else:
+                _title = RecommendationRepository._authorized_channel_title(
+                    source_channel,
+                    getattr(source_recommendation, 'channel_refs', None))
+                _code = (getattr(source_catalog, 'channel_code', None)
+                         if source_catalog is not None
+                         and RecommendationRepository._identity_matches(
+                             getattr(source_channel, 'telegram_channel_id', None),
+                             getattr(source_channel,
+                                     'channel_catalog_id', None)
+                             or getattr(source_catalog, 'id', None),
+                             getattr(source_catalog, 'telegram_channel_id', None),
+                             getattr(source_catalog, 'id', None))
+                         else None)
+            setattr(trade_entity, 'channel_code', _code)
+            setattr(trade_entity, 'channel_title', _title)
+            setattr(trade_entity, 'channel_telegram_id',
+                    getattr(watched_channel, 'telegram_channel_id', None)
+                    if watched_channel is not None else
+                    getattr(source_channel, 'telegram_channel_id', None))
             setattr(trade_entity, 'source_public_ref', getattr(source_recommendation, 'public_ref', None))
             setattr(trade_entity, 'source_analyst_code', getattr(getattr(source_recommendation, 'analyst', None), 'analyst_code', None))
             stored_source_type = getattr(trade, 'source_type', None)
@@ -534,7 +738,7 @@ class RecommendationRepository:
             try:
                 entry_dec = self._to_decimal(rec.entry)
                 sl_dec = self._to_decimal(rec.stop_loss)
-                targets_list = [{"price": self._to_decimal(t.get("price")), "close_percent": t.get("close_percent", 0.0)} for t in (rec.targets or []) if t.get("price") is not None]
+                targets_list = [{"price": self._to_decimal(t.get("price")) if isinstance(t, dict) else Decimal(0), "close_percent": t.get("close_percent", 0.0) if isinstance(t, dict) else 0.0} for t in (rec.targets or [])]
                 if not targets_list: continue
                 user_id_str = str(rec.analyst.telegram_user_id) if rec.analyst else None
                 if not user_id_str: continue
@@ -547,6 +751,11 @@ class RecommendationRepository:
                     "native_order_kind": getattr(rec, "native_order_kind", None),
                     "native_acceptance_revision": getattr(rec, "native_acceptance_revision", None),
                     "processed_events": {e.event_type for e in rec.events},
+                    # Stuck-row settlement routing must survive index
+                    # rebuild exactly as in the incremental path.
+                    "open_size_percent": (Decimal(str(rec.open_size_percent))
+                                          if getattr(rec, "open_size_percent", None) is not None else None),
+                    "recorded_target_prices": _recorded_target_prices(rec.events),
                     "trailing_version": max((e.id for e in rec.events), default=None),
                     **({'scalar_target_terms': scalar_target_terms(rec.targets, rec.events)}
                        if rec.native_order_kind is None else {}),
@@ -576,7 +785,7 @@ class RecommendationRepository:
             try:
                 entry_dec = self._to_decimal(trade.entry)
                 sl_dec = self._to_decimal(trade.stop_loss)
-                targets_list = [{"price": self._to_decimal(t.get("price")), "close_percent": t.get("close_percent", 0.0)} for t in (trade.targets or []) if t.get("price") is not None]
+                targets_list = [{"price": self._to_decimal(t.get("price")) if isinstance(t, dict) else Decimal(0), "close_percent": t.get("close_percent", 0.0) if isinstance(t, dict) else 0.0} for t in (trade.targets or [])]
                 if not targets_list: continue
                 user_id_str = str(trade.user.telegram_user_id) if trade.user else None
                 if not user_id_str: continue
@@ -587,6 +796,9 @@ class RecommendationRepository:
                     "asset": trade.asset, "side": trade.side, "entry": entry_dec, "stop_loss": sl_dec, "targets": targets_list,
                     "status": trade.status, "order_type": OrderTypeEnum.LIMIT, "market": user_trade_market(trade),
                     "processed_events": {e.event_type for e in trade.events},
+                    "open_size_percent": (Decimal(str(trade.open_size_percent))
+                                          if getattr(trade, "open_size_percent", None) is not None else None),
+                    "recorded_target_prices": _recorded_target_prices(trade.events),
                     # F-75 (owner decision D7): a tracked trade inherits its source recommendation's
                     # protection exactly as the incremental path does; direct inputs keep NONE.
                     "profit_stop_mode": getattr(src, "profit_stop_mode", None) or "NONE",
@@ -609,7 +821,8 @@ class RecommendationRepository:
         return session.query(PublishedMessage).filter(PublishedMessage.recommendation_id == rec_id).all()
 
     def get_open_recs_for_analyst(self, session: Session, analyst_user_id: int, *, scalar_web_only: bool = False) -> List[Recommendation]:
-        query = session.query(Recommendation).filter(
+        query = session.query(Recommendation).options(
+            joinedload(Recommendation.channel), selectinload(Recommendation.channel_refs)).filter(
             Recommendation.analyst_id == analyst_user_id,
             Recommendation.is_shadow.is_(False),
             Recommendation.status.in_([RecommendationStatusEnum.PENDING, RecommendationStatusEnum.ACTIVE]),
@@ -620,7 +833,8 @@ class RecommendationRepository:
         return query.order_by(Recommendation.created_at.desc()).all()
 
     def get_open_trades_for_trader(self, session: Session, trader_user_id: int, *, scalar_web_only: bool = False) -> List[UserTrade]:
-        query = session.query(UserTrade).options(selectinload(UserTrade.watched_channel)).filter(
+        query = session.query(UserTrade).options(
+            selectinload(UserTrade.watched_channel), joinedload(UserTrade.source_recommendation)).filter(
             UserTrade.user_id == trader_user_id, UserTrade.is_personal,
             UserTrade.status.in_([UserTradeStatusEnum.WATCHLIST, UserTradeStatusEnum.PENDING_ACTIVATION, UserTradeStatusEnum.ACTIVATED]),
         )

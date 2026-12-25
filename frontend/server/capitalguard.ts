@@ -8,7 +8,7 @@ import { calculatePositionRisk } from "../shared/position-risk";
 import { TELEGRAM_LAUNCH_REQUIRED } from "../shared/telegram-launch";
 import { makeChannelAuditRouter } from "./channel-audit";
 import { chartAsset, chartMarket } from "../shared/recommendation-chart";
-import { coreGetRecommendationChartMarket, coreGetPersonalAlerts, coreGetClosedResultsArchive, type CoreCommandError } from "./core-adapter";
+import { coreGetRecommendationChartMarket, coreGetPersonalAlerts, coreMarkPersonalAlertRead, coreGetRecommendationRecord, coreGetAnalystWorkspace, recordLayers, coreGetClosedResultsArchive, type CoreCommandError } from "./core-adapter";
 import { CoreAnalystConfirmRejected } from "./analyst-confirm-rejection";
 import { CoreAnalystPreviewRejected } from "./analyst-preview-rejection";
 import { z } from "zod";
@@ -33,6 +33,22 @@ const riskInput = z.object({
   leverage: z.number().finite().positive().max(125).default(1),
 });
 
+/** Stored share precision on the literal decimal representation, never a
+ * float tolerance: 50.000000000000001 refuses instead of collapsing to 50. */
+function shareLiteralIsStorable(text: string): boolean {
+  const match = /^[+]?(\d+)(?:\.(\d+))?$/.exec(text.trim());
+  if (!match) return false;
+  return (match[2] ?? "").replace(/0+$/, "").length <= 2;
+}
+
+/** Share arrives as a literal string and is validated before any numeric
+ * conversion: JSON number parsing would collapse 99.950000000000001 to
+ * 99.95 before a z.number() check could ever see the written precision. */
+const shareLiteral = (min: number) => z.string().trim()
+  .refine(v => shareLiteralIsStorable(v), "حصص الأهداف تُحفظ بدقة 0.01% (خانتان عشريتان كحد أقصى)")
+  .transform(v => Number(v))
+  .refine(v => Number.isFinite(v) && v >= min && v <= 100, "حصص الأهداف تُحفظ بدقة 0.01% (خانتان عشريتان كحد أقصى)");
+
 const historicalCorrectionInput = z.object({
   note: z.string().trim().max(240).optional(),
   batchId: z.number().int().positive(),
@@ -43,7 +59,7 @@ const historicalCorrectionInput = z.object({
   market: z.string().trim().min(2).max(32).optional(),
   entry: z.number().finite().positive().optional(),
   stopLoss: z.number().finite().positive().optional(),
-  targets: z.array(z.object({ price: z.number().finite().positive(), percentage: z.number().finite().min(0).max(100).optional() })).max(20).optional(),
+  targets: z.array(z.object({ price: z.number().finite().positive(), percentage: shareLiteral(0).optional() })).max(20).optional(),
 });
 
 const analystRecommendationInput = z.object({
@@ -176,7 +192,64 @@ export const capitalguardRouter = router({
       if (refusal.status === 404) {
         return { state: "unavailable" as const };
       }
-      throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "تعذر تحميل إيصالات التنبيهات من Core." });
+      throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "تعذر تحميل تنبيهاتك الآن. أعد المحاولة." });
+    }
+  }),
+  // Outputs E layered record, authorized like the working bot
+  // destination: matched Telegram identity for every layer, and Core
+  // additionally verifies membership of an actual publication channel
+  // for the follower layer. Unknown, unpublished and unauthorized share
+  // one neutral NOT_FOUND — existence is never distinguished.
+  recommendationRecord: protectedProcedure
+    .input(z.strictObject({ ref: z.string().trim().min(1).max(40),
+      layer: z.enum(recordLayers).default("follower") }))
+    .query(async ({ ctx, input }) => {
+      ctx.res.setHeader("Cache-Control", "private, no-store");
+      const neutral = new TRPCError({ code: "NOT_FOUND",
+        message: "هذا السجل غير متاح لهذا الحساب أو رابطه غير صحيح. افتحه من حسابك الموثق في تيليجرام، أو من زر «سجل التوصية» في قناته إن كنت عضواً فيها." });
+      let actor: number;
+      try { actor = telegramIdFromWebSession(ctx.user.openId); }
+      catch { throw neutral; }
+      try {
+        return await coreGetRecommendationRecord(input.ref, input.layer, actor);
+      } catch (error) {
+        const restricted = ownerRestrictionMessage(error);
+        if (restricted) throw new TRPCError({ code: "FORBIDDEN", message: restricted });
+        const refusal = error as CoreCommandError;
+        if (refusal.status === 403 || refusal.status === 404) throw neutral;
+        throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "تعذرت قراءة سجل التوصية الآن. أعد المحاولة بعد قليل." });
+      }
+    }),
+  markAlertRead: protectedProcedure.input(z.strictObject({ alertId: z.int().positive() }))
+    .mutation(async ({ ctx, input }) => {
+      let actor: number;
+      try { actor = telegramIdFromWebSession(ctx.user.openId); }
+      catch { throw new TRPCError({ code: "FORBIDDEN", message: TELEGRAM_LAUNCH_REQUIRED }); }
+      try {
+        return await coreMarkPersonalAlertRead(actor, input.alertId);
+      } catch (error) {
+        const restricted = ownerRestrictionMessage(error);
+        if (restricted) throw new TRPCError({ code: "FORBIDDEN", message: restricted });
+        const refusal = error as CoreCommandError;
+        if (refusal.status === 404) throw new TRPCError({ code: "NOT_FOUND", message: "هذا التنبيه غير موجود في حسابك." });
+        throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "تعذر تسجيل الاطلاع الآن. أعد المحاولة." });
+      }
+    }),
+  analystWorkspace: protectedProcedure.query(async ({ ctx }) => {
+    ctx.res.setHeader("Cache-Control", "private, no-store");
+    let actor: number;
+    try { actor = telegramIdFromWebSession(ctx.user.openId); }
+    catch { throw new TRPCError({ code: "FORBIDDEN", message: TELEGRAM_LAUNCH_REQUIRED }); }
+    try {
+      return await coreGetAnalystWorkspace(actor);
+    } catch (error) {
+      const restricted = ownerRestrictionMessage(error);
+      if (restricted) throw new TRPCError({ code: "FORBIDDEN", message: restricted });
+      const refusal = error as CoreCommandError;
+      if (refusal.code === "ANALYST_ROLE_REQUIRED")
+        throw new TRPCError({ code: "FORBIDDEN",
+          message: refusal.detailMessage || "مسودات ومنشورات المحلل للمحللين المفعّلين." });
+      throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "تعذرت قراءة مسوداتك ومنشوراتك الآن. أعد المحاولة." });
     }
   }),
   closedResultsArchive: protectedProcedure.input(z.strictObject({accountId:z.int().positive()}).optional()).query(async ({ input, ctx }) => {
@@ -196,7 +269,7 @@ export const capitalguardRouter = router({
       const restricted = ownerRestrictionMessage(error);
       if (restricted) return { state: "unavailable" as const, reason: restricted };
       if (refusal.status === 404) return { state: "unavailable" as const };
-      throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "تعذر تحميل أرشيف النتائج من Core." });
+      throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "تعذر تحميل أرشيف النتائج الآن. أعد المحاولة." });
     }
   }),
   closedResultEvidence: protectedProcedure.input(closedResultEvidenceInput).query(async ({ input, ctx }) => {
@@ -213,7 +286,7 @@ export const capitalguardRouter = router({
       if (restricted) throw new TRPCError({ code: "FORBIDDEN", message: restricted });
       const refusal = error as CoreCommandError;
       if (refusal.status === 403 || refusal.status === 404) throw new TRPCError({ code: "NOT_FOUND", message: closedResultMissing });
-      throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "تعذرت قراءة دليل النتيجة من Core." });
+      throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "تعذرت قراءة دليل النتيجة الآن. أعد المحاولة." });
     }
   }),
   recommendationChartMarket: protectedProcedure.input(z.strictObject({ asset: chartAsset, market: chartMarket }))
@@ -261,7 +334,7 @@ export const capitalguardRouter = router({
       throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "تعذر التحقق من صلاحية عرض الإثبات الآن." });
     }
   }),
-  signalDiscovery: protectedProcedure.input(z.object({ asset: z.string().trim().max(24).optional(), windowDays: z.number().int().min(1).max(3650).default(30), minPnlPct: z.number().finite().optional(), approvedScopeOnly: z.literal(true).optional() })).query(async ({ input, ctx }): Promise<Awaited<ReturnType<typeof coreGetApprovedSignalDiscovery>>> => {
+  signalDiscovery: protectedProcedure.input(z.object({ asset: z.string().trim().max(24).optional(), windowDays: z.number().int().min(1).max(3650).default(30), approvedScopeOnly: z.literal(true).optional() })).query(async ({ input, ctx }): Promise<Awaited<ReturnType<typeof coreGetApprovedSignalDiscovery>>> => {
     if (!input.approvedScopeOnly) return coreGetSignalDiscovery(input);
     ctx.res.setHeader("Cache-Control", "private, no-store");
     return coreGetApprovedSignalDiscovery(input);
@@ -390,7 +463,7 @@ export const capitalguardRouter = router({
       publicRef: input.publicRef,
       idempotencyKey: input.idempotencyKey,
     })),
-    partialCloseUserTrade: ownUserTradeProcedure.input(z.object({ publicRef: z.string().trim().min(1).max(80), closePercent: z.number().finite().positive().max(100), idempotencyKey: z.string().trim().min(16).max(128) })).mutation(({ ctx, input }) => corePartialCloseUserTrade({
+    partialCloseUserTrade: ownUserTradeProcedure.input(z.object({ publicRef: z.string().trim().min(1).max(80), closePercent: shareLiteral(0).refine(v => v > 0), idempotencyKey: z.string().trim().min(16).max(128) })).mutation(({ ctx, input }) => corePartialCloseUserTrade({
       actorTelegramId: telegramIdFromWebSession(ctx.user.openId),
       publicRef: input.publicRef,
       closePercent: input.closePercent,

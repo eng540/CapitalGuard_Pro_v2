@@ -1,6 +1,6 @@
 import { ANALYST_PROOF_NOT_ACCESSIBLE } from "@shared/analyst-proof";
 import { WorkspaceReadState } from "@/components/WorkspaceReadState";
-import { analystProofHref, analystScopeLink, readAnalystScope, withWorkspaceQuery } from "@/lib/workspace-navigation";
+import { analystScopeLink, readAnalystScope, withWorkspaceQuery } from "@/lib/workspace-navigation";
 import { useAuth } from "@/_core/hooks/useAuth";
 import DashboardLayout from "@/components/DashboardLayout";
 import { AnalystScopePicker, AnalystScopedMetrics, analystMetricLabel, type AnalystDays } from "@/components/AnalystScopedMetrics";
@@ -9,6 +9,7 @@ import { hasFreshAnalystAuthorization } from "@/lib/analyst-authorization-freshn
 import { Link, useLocation, useParams, useSearch } from "wouter";
 import React, { useEffect, useRef } from "react";
 import type { DossierRecommendation } from "../../../server/core-adapter";
+import { adenTime, faceSide, faceStatus, COSTS_LABEL_AR, ADEN_TIME_LABEL_AR } from "@/lib/face";
 
 function recordedTime(value: unknown) {
   if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value) || !Number.isFinite(Date.parse(value))) return null;
@@ -26,11 +27,13 @@ export function AnalystRecommendation({ row }: { row: DossierRecommendation }) {
   const validRemaining = remaining !== null && Number(remaining) >= 0 && Number(remaining) <= 100;
   const measuredReturn = row.state === "CLOSED" ? recordedPercent(row.result_pct) : null;
   return <div className="space-y-2 text-sm">
-    <p><bdi>{row.asset}</bdi> · {row.side === "LONG" ? "شراء" : row.side === "SHORT" ? "بيع" : "اتجاه غير معروف"} · {analystMetricLabel(row.state)}</p>
-    <p className="text-muted-foreground">وقت الإنشاء: <bdi>{created ?? "غير متاح"}</bdi></p>
-    {row.state === "ACTIVE" ? <p>الحصة المتبقية من الحجم الأصلي: <bdi>{validRemaining ? `${remaining}%` : "غير متاحة"}</bdi></p> : null}
-    {measuredReturn !== null ? <p>عائد سعري لتوصية مغلقة مقاسة واحدة: <bdi>{measuredReturn}%</bdi> · الأساس: {analystMetricLabel(row.basis)}</p>
-      : <p>لا عائد سعري كلي مقاس: {row.result_pct == null ? analystMetricLabel(row.unavailable_reason) : "النتيجة غير متاحة"}.</p>}
+    <p><bdi dir="ltr">{row.asset}</bdi> · {faceSide(row.side)} · {faceStatus(row.state)}</p>
+    {created ? <p className="text-muted-foreground">نُشرت: <bdi dir="ltr" className="tabular-nums">{adenTime(created)}</bdi></p> : null}
+    {row.state === "ACTIVE" && validRemaining ? <p>المتبقي من الحجم: <bdi dir="ltr" className="tabular-nums">{remaining}%</bdi></p> : null}
+    {measuredReturn !== null ? <>
+      <p>Result <bdi dir="ltr" className="tabular-nums">{measuredReturn}%</bdi> · الأساس: {analystMetricLabel(row.basis)}</p>
+      <p className="text-xs text-muted-foreground">{COSTS_LABEL_AR}</p>
+    </> : null}
   </div>;
 }
 
@@ -63,15 +66,17 @@ export default function AnalystDossier() {
     && report?.analyst?.code === code && report.scope?.market === market && report.scope.days === days ? report : undefined;
   return <DashboardLayout><main dir="rtl" className="mx-auto max-w-[1150px] space-y-6">
     <Link href={analystScopeLink("/analysts", market, days)} className="text-sm text-cyan-200 underline">العودة إلى ملفات المحللين</Link>
-    <header><h1 className="text-3xl font-semibold">ملف المحلل</h1><AnalystScopePicker market={market} days={days} onMarket={value => updateScope({ market: value })} onDays={(value: AnalystDays) => updateScope({ days: String(value) })}/></header>
+    <header><h1 className="text-3xl font-semibold">ملف المحلل</h1><p className="mt-1 text-xs text-muted-foreground">{ADEN_TIME_LABEL_AR}</p><AnalystScopePicker market={market} days={days} onMarket={value => updateScope({ market: value })} onDays={(value: AnalystDays) => updateScope({ days: String(value) })}/></header>
     <section id="analyst-recommendations" ref={recommendations} tabIndex={-1} className="space-y-3 scroll-mt-6">
       {enabled && read.isFetching ? <WorkspaceReadState state="loading" message="جارٍ التحقق من الوصول وتحميل الملف…" /> : !frame ? <WorkspaceReadState state="failure" message="تعذر فتح ملف المحلل في الفترة والسوق المحددين." onRetry={enabled && read.fetchStatus === "idle" ? () => { void read.refetch({cancelRefetch: false}); } : undefined} /> : <>
         <section className="rounded-3xl border border-white/10 bg-card/70 p-5"><h2 className="text-xl font-semibold">{frame.analyst.name}</h2>{frame.analyst.bio ? <p className="mt-2 text-muted-foreground">{frame.analyst.bio}</p> : null}<AnalystScopedMetrics report={frame} showWinRateConfidence/></section>
-        <h2 className="text-xl font-semibold">التوصيات المأذونة</h2>
-        {frame.recommendations?.length ? frame.recommendations.map((row, index) => {
-          const href = row.proof_link ? analystProofHref(frame.analyst.code, row.ref, market, days) : null;
-          return <article key={row.ref ?? index} className="rounded-xl border border-white/8 bg-card/70 p-4"><AnalystRecommendation row={row}/>{href ? <Link href={href} className="mt-3 inline-block text-sm text-cyan-200 underline">فتح رابط الإثبات المقيد</Link> : <p className="mt-3 text-sm text-muted-foreground">لا رابط إثبات: يتطلب الإثبات نشرًا مثبتًا ومرجعًا ثابتًا.</p>}</article>;
-        }) : <WorkspaceReadState state="empty" message="لا توصيات مأذونة ضمن هذه الفترة والسوق." />}
+        <h2 className="text-xl font-semibold">التوصيات المنشورة</h2>
+        {frame.recommendations?.length ? frame.recommendations.map((row, index) =>
+          <article key={row.ref ?? index} className="rounded-xl border border-white/8 bg-card/70 p-4">
+            <AnalystRecommendation row={row}/>
+            {row.ref ? <Link href={`/record/${encodeURIComponent(row.ref)}`} className="mt-3 inline-flex min-h-11 items-center text-sm text-cyan-200 underline underline-offset-2">سجل التوصية</Link> : null}
+          </article>)
+        : <WorkspaceReadState state="empty" message="لا توصيات منشورة ضمن هذه الفترة والسوق. وسّع الفترة من المحدد أعلاه." />}
       </>}
     </section>
   </main></DashboardLayout>;
@@ -111,7 +116,7 @@ export function AnalystProof() {
     auth.user?.role !== "user" && !auth.loading && !auth.error && (requestedMarket === "Spot" || requestedMarket === "Futures"));
   return <DashboardLayout><main dir="rtl" className="mx-auto max-w-[850px] space-y-5">
     <h1 className="text-3xl font-semibold">إثبات توصية مقيد</h1>
-    <p className="text-sm text-muted-foreground">الرابط لا يمنح وصولًا إلى البيانات. تُفحص صلاحية حسابك عند فتحه.</p>
+    <p className="text-sm text-muted-foreground">الرابط لا يمنح وصولًا إلى البيانات. تُفحص صلاحية حسابك عند فتحه. {ADEN_TIME_LABEL_AR}</p>
     <AuthorizedProofContent verification={proof}/>
     {!proof.denied && validCode(code) ? <Link href={analystScopeLink(`/analysts/${encodeURIComponent(code)}`, market, days, "#analyst-recommendations")} className="inline-block text-sm text-cyan-200 underline">العودة إلى ملف المحلل</Link> : null}
   </main></DashboardLayout>;

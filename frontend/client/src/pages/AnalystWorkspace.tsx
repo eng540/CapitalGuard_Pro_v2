@@ -1,8 +1,6 @@
 import "./analyst-creation-face.css";
 import ExitScenarios from "@/components/ExitScenarios";
-import PositionRiskCalculator, { type PositionRiskSeed } from "@/components/PositionRiskCalculator";
 import { recordedDecimal, recordedPrice } from "@/lib/recommendation-chart-values";
-import { parseRiskInput } from "@/lib/position-risk-input";
 import { RecommendationChart } from "@/components/RecommendationChart";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { WorkspaceReadState } from "@/components/WorkspaceReadState";
@@ -15,7 +13,7 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import { normalizeFinancialNumber, normalizeSymbol } from "@/lib/financial-input";
+import { normalizeFinancialNumber, normalizeSymbol, declaredRemainderPercent, shareHundredths, shareLiteralIsStorable } from "@/lib/financial-input";
 import { analystConfirmRejectionReason, analystValidationMessage } from "@/lib/analyst-validation-message";
 import { analystMarketQuoteRefreshDelay, analystVenueView, exactMarketPriceDelta, getAnalystTradeFlow, signedMarketReviewProblem, defaultSlippagePct, indicativeSlippageBand, priceInsideSlippageBand, validSlippagePct, type AnalystMarket, type AnalystOrderType, type AnalystSide } from "@/lib/analyst-trade-flow";
 import { trpc } from "@/lib/trpc";
@@ -30,7 +28,7 @@ type PublicationState = CoreAnalystPublicationStatus["publication"]["state"];
 
 const publicationCopy: Record<PublicationState, { label: string; className: string }> = {
   SAVED: { label: "محفوظة من دون قنوات", className: "text-slate-200" },
-  QUEUED: { label: "في انتظار Outbox", className: "text-cyan-200" },
+  QUEUED: { label: "بانتظار الإرسال إلى القناة", className: "text-cyan-200" },
   PUBLISHING: { label: "جارٍ التسليم", className: "text-cyan-200" },
   DELIVERED: { label: "تم التسليم", className: "text-emerald-200" },
   RETRYING: { label: "إعادة محاولة مجدولة", className: "text-amber-200" },
@@ -177,7 +175,7 @@ export default function AnalystWorkspace() {
       if (typeof saved.slippage === 'string' && validSlippagePct(saved.slippage)) setSlippage(saved.slippage);
       if (Array.isArray(saved.shares) && saved.shares.length >= 1 && saved.shares.length <= 12 &&
           saved.shares.every((value: unknown) => typeof value === 'string' && /^\d{1,3}(?:\.\d{1,6})?$/.test(value) && Number(value) <= 100) &&
-          Math.abs(saved.shares.reduce((sum: number, val: string) => sum + Number(val), 0) - 100) < .001) {
+          saved.shares.reduce((sum: number, val: string) => sum + Number(val), 0) <= 100.001) {
         setTargets(saved.shares.map((percent: string) => ({ price: '', percent })));
       }
     } catch { /* Storage not available: show the explicit defaults. */ }
@@ -380,7 +378,11 @@ export default function AnalystWorkspace() {
   const stopPercentBasis = relativeStop?.basis ?? referencePrice;
   const stopPercent = relativeStop?.raw ?? (usableBasis(stopPercentBasis) ? draftDisplay(-100 * signedDistance(stopValue, stopPercentBasis, side) / stopPercentBasis) : "");
   const parsedTargets = targets.map(target => ({ price: normalizeFinancialNumber(targetPrice(target)), percent: normalizeFinancialNumber(target.percent) }));
-  const targetTotal = parsedTargets.reduce((sum, target) => sum + (Number.isFinite(target.percent) ? target.percent : 0), 0);
+  // Exact hundredths from the literal strings: 0.01+64.04+35.95 is 100,
+  // never the float 100.00000000000001 that blocked preview silently.
+  const targetTotalHundredths = targets.reduce((sum, target) =>
+    sum + (shareHundredths(target.percent) ?? 0), 0);
+  const targetTotal = targetTotalHundredths / 100;
   const editTarget = (index: number, change: (item: Target) => Target) => setTargets(items => items.map((item, i) => i === index ? change(item) : item));
   const addTarget = () => {
     if (targets.length >= 12) return;
@@ -401,11 +403,13 @@ export default function AnalystWorkspace() {
       return `هدف ${index + 1}: أدخل سعراً موجباً ${side === 'LONG' ? 'فوق' : 'تحت'} ${isMarket ? 'نطاق الانزلاق' : 'الدخول'}.`;
     if (targets[index].percent && (!Number.isFinite(value.percent) || value.percent < 0 || value.percent > 100))
       return `حصة هدف ${index + 1}: أدخل نسبة من 0 إلى 100%.`;
+    if (targets[index].percent && !shareLiteralIsStorable(targets[index].percent))
+      return `حصة هدف ${index + 1}: الحصص تُحفظ بدقة 0.01% (خانتان عشريتان كحد أقصى)، مثل 99.95%.`;
     return null;
   };
-  const payload = () => ({ ...(isMarket ? {marketSlippagePct:slippage.trim()} : {}), asset: symbol, side, market, orderType, entry: isMarket ? 0 : normalizeFinancialNumber(entry), stopLoss: normalizeFinancialNumber(stopLoss), targetsRaw: parsedTargets.map(target => `${target.price}@${target.percent}`).join(" "), notes, ...(market === "Futures" && leverage.trim() ? { leverage: leverage.trim() } : {}), ...(!isMarket && validUntil ? { validUntil: new Date(validUntil).toISOString() } : {}), channelIds: selectedChannelIds });
+  const payload = () => ({ ...(isMarket ? {marketSlippagePct:slippage.trim()} : {}), asset: symbol, side, market, orderType, entry: isMarket ? 0 : normalizeFinancialNumber(entry), stopLoss: normalizeFinancialNumber(stopLoss), targetsRaw: parsedTargets.map((target, i) => targets[i].percent.trim() ? `${target.price}@${targets[i].percent.trim()}` : `${target.price}`).join(" "), notes, ...(market === "Futures" && leverage.trim() ? { leverage: leverage.trim() } : {}), ...(!isMarket && validUntil ? { validUntil: new Date(validUntil).toISOString() } : {}), channelIds: selectedChannelIds });
   const entryIsValid = isMarket ? Boolean(liveExact) && slippageValid : (Number.isFinite(normalizeFinancialNumber(entry)) && normalizeFinancialNumber(entry) > 0);
-  const canPreview = symbol.length >= 3 && entryIsValid && !stopInvalid && Number.isFinite(stopValue) && stopValue > 0 && !targets.some((_, i) => targetError(i)) && parsedTargets.length > 0 && parsedTargets.every(target => target.price > 0 && target.percent >= 0 && Number.isFinite(target.price) && Number.isFinite(target.percent)) && Math.abs(targetTotal - 100) < 0.001;
+  const canPreview = symbol.length >= 3 && entryIsValid && !stopInvalid && Number.isFinite(stopValue) && stopValue > 0 && !targets.some((_, i) => targetError(i)) && parsedTargets.length > 0 && parsedTargets.every((target, i) => target.price > 0 && Number.isFinite(target.price) && (!targets[i].percent.trim() || (target.percent >= 0 && Number.isFinite(target.percent)))) && targetTotal <= 100 && (targetTotal > 0 || targets.every(target => !target.percent.trim()));
 
   const inputKey = JSON.stringify(payload());
   useLayoutEffect(() => {
@@ -439,15 +443,6 @@ export default function AnalystWorkspace() {
   const delta = preview?.order_type === "MARKET" ? exactMarketPriceDelta(preview.entry, liveExact ?? null) : null;
 
 
-  const calculatorSide = side === "LONG" ? "long" : "short";
-  const riskSeed: PositionRiskSeed | undefined = isMarket
-    ? preview && preview.order_type === "MARKET" && matchingPreview && !marketReviewProblem
-        && parseRiskInput(preview.entry) !== null && parseRiskInput(preview.stop_loss) !== null
-      ? {entry:preview.entry,stop:preview.stop_loss,side:calculatorSide,source:"سعر الدخول والوقف من معاينة Core الموقّعة، لا من سعر تنفيذ.",expiresAt:pendingReviewExpiry}
-      : undefined
-    : entryIsValid && parseRiskInput(entry,true) === normalizeFinancialNumber(entry) && stopValue > 0 && parseRiskInput(stopLoss,true) === stopValue
-      ? {entry,stop:stopLoss,side:calculatorSide,source:orderType === "STOP_MARKET" ? "سعر التفعيل من المسودة كدخول افتراضي، لا كسعر تنفيذ." : "الدخول والوقف من المسودة الحالية."}
-      : undefined;
 
   const exitDraft = { entry: isMarket ? null : normalizeFinancialNumber(entry), stop: stopValue, targets: parsedTargets };
   const exitDraftProblem = !isMarket && !entryIsValid ? "أدخل سعر دخول أو تفعيل موجباً وصالحاً."
@@ -455,7 +450,7 @@ export default function AnalystWorkspace() {
     : targets.map((_, index) => targetError(index)).find(Boolean)
       ?? (parsedTargets.some(target => !Number.isFinite(target.price) || target.price <= 0 || !Number.isFinite(target.percent))
         ? "أكمل سعر كل هدف وحصته الصالحة."
-        : Math.abs(targetTotal - 100) >= 0.001 ? "اجعل مجموع حصص الأهداف 100%." : null);
+        : targetTotal > 100.001 ? "مجموع حصص الأهداف فوق 100%؛ خفّض حصة حتى لا يتجاوز الكلي." : null);
   const exitReview = matchingPreview && !missingReviewTerms && (isMarket ? !marketReviewProblem : !fixedReviewExpired)
     ? preview?.chart : undefined;
   const exitEntryBasis = isMarket ? "الدخول في معاينة السوق، لا سعر تنفيذ"
@@ -506,47 +501,47 @@ export default function AnalystWorkspace() {
     </Dialog></header>
     <div className="cg-create-layout">
     <section aria-labelledby="creation-terms-heading" className="cg-create-card cg-create-asset">
-      <header className="cg-create-section-title"><h2 ref={termsHeading} tabIndex={-1} id="creation-terms-heading">الأصل والسوق</h2><bdi dir="ltr" className="cg-create-status">1 / 4</bdi></header>
+      <header className="cg-create-section-title"><h2 ref={termsHeading} tabIndex={-1} id="creation-terms-heading">الأصل وMarket</h2><bdi dir="ltr" className="cg-create-status">1 / 4</bdi></header>
       <div className="cg-create-pair">
         <label><span className="cg-create-label">الأصل / الرمز</span><Input list="asset-suggestions" dir="ltr" value={asset} onChange={event => setAsset(event.target.value)} onBlur={() => setAsset(symbol)} placeholder="مثال BTCUSDT"/>
           <datalist id="asset-suggestions">{assetSuggestions.map(item => <option key={item} value={item}/>)}</datalist></label>
-        <label><span className="cg-create-label">السوق</span><select aria-label="تبديل السوق" value={market} onChange={event => {const next=event.target.value as AnalystMarket; if (next === "Spot") changeDirection("LONG"); setMarket(next);}}>
-          <option value="Futures">Futures · عقود آجلة</option><option value="Spot">Spot · فوري</option>
+        <label><span className="cg-create-label">Market</span><select aria-label="تبديل السوق" value={market} onChange={event => {const next=event.target.value as AnalystMarket; if (next === "Spot") changeDirection("LONG"); setMarket(next);}}>
+          <option value="Futures">Futures</option><option value="Spot">Spot</option>
         </select></label>
       </div>
       <div className="cg-create-chips" aria-label="اقتراحات الأصل">
-        {assets.isLoading ? <p>جارٍ تحميل اقتراحات Core…</p> : assets.isError ? <p>تعذر تحميل الاقتراحات؛ أدخل رمزاً صحيحاً يدوياً.</p> : assetSuggestions.slice(0,4).map(item=><Button key={item} type="button" className="cg-target-preset" variant="outline" onClick={()=>setAsset(item)}><bdi>{item}</bdi></Button>)}
+        {assets.isLoading ? <p>جارٍ تحميل الاقتراحات…</p> : assets.isError ? <p>تعذر تحميل الاقتراحات؛ أدخل رمزاً صحيحاً يدوياً.</p> : assetSuggestions.slice(0,4).map(item=><Button key={item} type="button" className="cg-target-preset" variant="outline" onClick={()=>setAsset(item)}><bdi>{item}</bdi></Button>)}
         {recentAsset?.market === market && recentAsset.symbol !== symbol ? <Button type="button" className="cg-target-preset" variant="outline" onClick={() => setAsset(recentAsset.symbol)}>آخر أصل عاينته: <bdi>{recentAsset.symbol}</bdi></Button> : null}
       </div>
-      <div className="cg-create-live"><div><p>{priceView && !priceView.timed ? "عرض فقط، ليس بسعر سوق موثّق" : "سعر السوق الحي"}</p><small>{priceView ? "المصدر: المنصة عبر Core" : "لا توجد لقطة موثّقة حالياً"} {priceView ? <>· {priceView.timed ? "وقت الرصد" : "وقت الاستلام"} (UTC): <time dateTime={new Date(priceView.stamp).toISOString()} dir="ltr">{new Date(priceView.stamp).toISOString()}</time></> : null}</small></div><strong><bdi>{priceText}</bdi></strong></div>
+      <div className="cg-create-live"><div><p>{priceView && !priceView.timed ? "عرض فقط، ليس بسعر سوق موثّق" : "سعر السوق الحي"}</p><small>{priceView ? "المصدر: المنصة" : "لا توجد لقطة موثّقة حالياً"} {priceView ? <>· {priceView.timed ? "وقت الرصد" : "وقت الاستلام"} (UTC): <time dateTime={new Date(priceView.stamp).toISOString()} dir="ltr">{new Date(priceView.stamp).toISOString()}</time></> : null}</small></div><strong><bdi>{priceText}</bdi></strong></div>
     </section>
     <section className="cg-create-card cg-create-entry" aria-labelledby="cg-create-entry-heading">
       <header className="cg-create-section-title"><h2 id="cg-create-entry-heading">الاتجاه والدخول</h2><bdi dir="ltr" className="cg-create-status">2 / 4</bdi></header>
       <fieldset className="cg-create-segment"><legend className="sr-only">تبديل الاتجاه</legend>
-        {(["LONG","SHORT"] as const).map(option=><label key={option} className={option === "LONG" ? "cg-seg-long" : "cg-seg-short"}><input type="radio" className="sr-only" name="cg-create-side" aria-label={option} checked={side===option} disabled={option==="SHORT" && market==="Spot"} onChange={()=>changeDirection(option)}/><span><span>{sideTitle[option]} / <bdi>{option}</bdi></span></span></label>)}
+        {(["LONG","SHORT"] as const).map(option=><label key={option} className={option === "LONG" ? "cg-seg-long" : "cg-seg-short"}><input type="radio" className="sr-only" name="cg-create-side" aria-label={option} checked={side===option} disabled={option==="SHORT" && market==="Spot"} onChange={()=>changeDirection(option)}/><span><bdi>{option}</bdi></span></label>)}
       </fieldset>
       <fieldset className="cg-create-segment cg-create-segment-three"><legend className="sr-only">تبديل نوع الدخول</legend>
-        {(["MARKET","LIMIT","STOP_MARKET"] as const).map(option=><label key={option}><input type="radio" className="sr-only" name="cg-create-order" aria-label={option} checked={orderType===option} onChange={()=>changeOrderType(option)}/><span>{orderTitle[option]}<small><bdi>{option}</bdi></small></span></label>)}
+        {(["MARKET","LIMIT","STOP_MARKET"] as const).map(option=><label key={option}><input type="radio" className="sr-only" name="cg-create-order" aria-label={option} checked={orderType===option} onChange={()=>changeOrderType(option)}/><span><bdi>{option}</bdi></span></label>)}
       </fieldset>
       <div className="cg-create-entry-fields">
         {isMarket ? <label><span className="cg-create-label">الانزلاق المسموح (%)</span><Input inputMode="decimal" dir="ltr" value={slippage} onChange={event => setSlippage(cleanPercentText(event.target.value))} aria-invalid={!slippageValid}/></label> : <label><span className="cg-create-label">{tradeFlow.entryLabel}</span><Input inputMode="decimal" dir="ltr" value={entry} onChange={event => setEntry(event.target.value)} placeholder="مثال 77K أو ٧٧٠٠٠"/></label>}
-        {isMarket ? <p className="cg-target-note">نطاق قبول تقديري حسب السعر الحي: {estimate ? <><bdi>{estimate.min}</bdi> إلى <bdi>{estimate.max}</bdi></> : 'غير متاح'}. Core يثبّت النطاق عند المعاينة.</p> : <p className="cg-target-note">{orderType === "STOP_MARKET" ? "سعر التفعيل ليس سعر التنفيذ الفعلي." : "الأمر المحدد ينتظر سعر الدخول."}</p>}
+        {isMarket ? <p className="cg-target-note">نطاق قبول تقديري حسب السعر الحي: {estimate ? <><bdi>{estimate.min}</bdi> إلى <bdi>{estimate.max}</bdi></> : 'غير متاح'}. يُثبّت النطاق عند المعاينة.</p> : <p className="cg-target-note">{orderType === "STOP_MARKET" ? "سعر التفعيل ليس سعر التنفيذ الفعلي." : "الأمر المحدد ينتظر سعر الدخول."}</p>}
         {isMarket && !slippageValid ? <p role="status" className="cg-target-error">الانزلاق المسموح: أدخل نسبة بين 0.01% و1.00%، شاملة الطرفين، حتى ست منازل عشرية.</p> : null}
       </div>
     </section>
     <section className="cg-create-card cg-create-stop" aria-labelledby="cg-create-stop-heading">
-      <header className="cg-create-section-title"><h2 id="cg-create-stop-heading">وقف الخسارة · Stop Loss</h2><span className="cg-create-status">سعر ↔ نسبة</span></header>
+      <header className="cg-create-section-title"><h2 id="cg-create-stop-heading">Stop Loss</h2><span className="cg-create-status">سعر ↔ نسبة</span></header>
       <div className="cg-create-pair"><label><span className="cg-create-label">سعر الوقف</span><Input aria-label="وقف الخسارة" dir="ltr" inputMode="decimal" value={stopLoss} onChange={event => {setManualStop(event.target.value); setRelativeStop(null);}} placeholder="مثال 75K أو ٧٥٠٠٠" aria-invalid={stopInvalid}/></label><label><span className="cg-create-label">المسافة من الدخول %</span><Input aria-label="نسبة الوقف (%)" dir="ltr" inputMode="decimal" value={stopPercent} onChange={event => {const raw=event.target.value; setRelativeStop(freezeRelativeLevel(referencePrice, side, cleanPercentText(raw), "stop-percent"));}} placeholder="%"/></label></div>{stopInvalid || (relativeStop?.raw && !stopLoss) ? <span role="status" className="block text-xs text-rose-300">وقف الخسارة: أدخل مستوى موجباً {side === "LONG" ? "تحت" : "فوق"} {isMarket ? "نطاق الانزلاق" : "الدخول"}، وتأكد من توافر مرجع النسبة.</span> : null}
       <div className="cg-create-chips">{["0.5","1","2","3","5"].map(raw=><Button key={raw} type="button" className="cg-target-preset" variant="outline" disabled={!usableBasis(referencePrice)} onClick={()=>setRelativeStop(freezeRelativeLevel(referencePrice, side, raw, "stop-percent"))}><bdi>{raw}%</bdi></Button>)}</div>
       <p className="cg-target-note">عدّل السعر أو النسبة؛ الحقل الآخر يتحدّث فوراً. النسبة تحسب من {isMarket ? "السعر الحي لحظة إدخالها وتثبت سعراً؛ لا تتغير بتغير السعر قبل المعاينة" : orderType === "STOP_MARKET" ? "سعر التفعيل وتتحدث أسعارها مع تعديله" : "سعر الدخول المحدد وتتحدث أسعارها مع تعديله"}.</p>
     </section>
     <section className="cg-create-card cg-create-settings" aria-labelledby="cg-create-settings-heading">
       <header className="cg-create-section-title"><h2 id="cg-create-settings-heading">إعدادات الصفقة</h2><span className="cg-create-status">حسب السوق</span></header>
-      <div className="cg-create-pair">{market === "Futures" ? <label><span className="cg-create-label">الرافعة · Futures فقط</span><Input inputMode="numeric" dir="ltr" value={leverage} onChange={event => setLeverage(event.target.value)} placeholder="1–125"/></label> : null}<label><span className="cg-create-label">ملاحظة اختيارية</span><Textarea rows={1} value={notes} onChange={event => setNotes(event.target.value)} /></label>{!isMarket ? <label><span className="cg-create-label">صلاحية المعلقة بتوقيت جهازك المحلي (اختياري)</span><Input type="datetime-local" dir="ltr" value={validUntil} onChange={event => setValidUntil(event.target.value)} /></label> : null}</div>
-      <p className="cg-target-note">{market === "Futures" ? "العقود الآجلة تدعم الشراء والبيع. لا تُضاف رافعة تلقائياً." : "السوق الفوري (Spot): شراء فقط، بلا رافعة."}{!isMarket ? " بلا موعد صلاحية تبقى المعلقة صالحة حتى يلغيها المحلل." : ""}</p>
+      <div className="cg-create-pair">{market === "Futures" ? <label><span className="cg-create-label">Leverage · Futures فقط</span><Input inputMode="numeric" dir="ltr" value={leverage} onChange={event => setLeverage(event.target.value)} placeholder="1–125"/></label> : null}<label><span className="cg-create-label">ملاحظة اختيارية</span><Textarea rows={1} value={notes} onChange={event => setNotes(event.target.value)} /></label>{!isMarket ? <label><span className="cg-create-label">صلاحية المعلقة بتوقيت جهازك المحلي (اختياري)</span><Input type="datetime-local" dir="ltr" value={validUntil} onChange={event => setValidUntil(event.target.value)} /></label> : null}</div>
+      <p className="cg-target-note">{market === "Futures" ? "Futures يدعم LONG وSHORT. لا تُضاف رافعة تلقائياً." : "Spot: LONG فقط، بلا رافعة."}{!isMarket ? " بلا موعد صلاحية تبقى المعلقة صالحة حتى يلغيها المحلل." : ""}</p>
     </section>
     <section aria-labelledby="cg-target-title" className="cg-create-card cg-create-wide cg-create-targets">
-      <header className="cg-create-section-title"><h2 id="cg-target-title">الأهداف وتوزيع الخروج · Targets</h2><p className="cg-create-status">الحصص <bdi>{targetTotal}%</bdi></p></header>
+      <header className="cg-create-section-title"><h2 id="cg-target-title">Targets وتوزيع الخروج</h2><p className="cg-create-status">الحصص <bdi>{targetTotal}%</bdi></p></header>
       <div className="cg-target-toolbar"><p>السعر والنسبة متبادلان · R مضاعف المخاطرة</p><div className="cg-target-actions">{exitSharePresets.map((shares,index)=><Button key={shares.join(":")} type="button" variant="outline" className="cg-target-preset" disabled={shares.length<targets.length} onClick={()=>setTargets(items=>shares.map((percent,i)=>({...items[i],price:items[i]?.price ?? "",percent})))}>{["إغلاق كامل","تقسيم متساوٍ","إغلاق متدرج"][index]} <bdi>{shares.join("/")}%</bdi></Button>)}</div></div>
       <div role="table" aria-labelledby="cg-target-title" className="cg-target-scroll">
         <div role="row" className="cg-target-head"><span role="columnheader">#</span><span role="columnheader">سعر الهدف</span><span role="columnheader">النسبة %</span><span role="columnheader">R</span><span role="columnheader">الحصة %</span><span role="columnheader" className="sr-only">حذف</span></div>
@@ -559,18 +554,18 @@ export default function AnalystWorkspace() {
         </div>)}
       </div>
       <Button aria-label="إضافة هدف" type="button" variant="outline" className="cg-target-add" onClick={addTarget} disabled={targets.length >= 12}>+ هدف</Button>
-      <p className="cg-target-note">النسبة تحسب من {isMarket ? "السعر الحي لحظة إدخالها وتثبت سعراً؛ لا تتغير بتغير السعر قبل المعاينة" : orderType === "STOP_MARKET" ? "سعر التفعيل وتتحدث أسعارها مع تعديله" : "سعر الدخول المحدد وتتحدث أسعارها مع تعديله"}. تغيير الاتجاه يحافظ على الأسعار وينقل النسب فقط. R تقدير للمسودة؛ Core يتحقق من الأسعار في المعاينة.</p>
+      <p className="cg-target-note">النسبة تحسب من {isMarket ? "السعر الحي لحظة إدخالها وتثبت سعراً؛ لا تتغير بتغير السعر قبل المعاينة" : orderType === "STOP_MARKET" ? "سعر التفعيل وتتحدث أسعارها مع تعديله" : "سعر الدخول المحدد وتتحدث أسعارها مع تعديله"}. تغيير الاتجاه يحافظ على الأسعار وينقل النسب فقط. R تقدير للمسودة؛ تُتحقق الأسعار في المعاينة.</p>
       {targets.some((_,i)=>targetError(i)) ? <p role="status" className="cg-target-error">{targets.map((_,i)=>targetError(i)).filter(Boolean).join(" · ")}</p> : null}
     </section>
     <section className="cg-create-card cg-create-wide cg-create-summary-card" aria-labelledby="cg-create-summary-heading">
       <header className="cg-create-section-title"><h2 id="cg-create-summary-heading">ملخص مباشر</h2><span className="cg-create-status">{canPreview && selectedChannelIds.length ? "جاهز للمعاينة" : "قيد التحقق"}</span></header>
       <dl className="cg-create-summary">{[
-        ["المخاطرة السعرية",null],
-        ["العائد المرجح",null],
-        ["العائد / المخاطرة",summaryRatio === null ? null : `${summaryRatio}R`],
-        ["المسافة إلى الوقف",summaryStopDistance === null ? null : `${summaryStopDistance}%`],
-      ].map(([label,value])=><div key={label}><dt>{label}</dt><dd>{value === null ? "غير متاح" : <bdi>{value}</bdi>}</dd></div>)}</dl>
-      <p className="cg-target-note">المصدر: معاينة Core المطابقة والسارية فقط. نسبة العائد إلى المخاطرة، إن وردت، عند أسوأ دخول مقبول ولأقرب هدف. العائد المرجح والمخاطرة السعرية المنفصلة غير متاحين في العقد الحالي.</p>
+        ["حصص الأهداف", `${targetTotal}%`],
+        ["البقية المعلنة", targets.some(target => !target.percent.trim()) ? "حصة غير مذكورة؛ تُغلق البقية عند الهدف الأخير" : targets.some(target => !shareLiteralIsStorable(target.percent)) ? "حصة أدق من دقة الحفظ 0.01%؛ عدّلها قبل المعاينة، فلا وعد ببقية مفتوحة" : (declaredRemainderPercent(targets.map(target => target.percent)) ?? 0) > 0 ? `${declaredRemainderPercent(targets.map(target => target.percent))}% تبقى مفتوحة بعد الأهداف` : "لا بقية؛ الحصص كاملة"],
+        ...(summaryRatio === null ? [] : [["العائد / المخاطرة", `${summaryRatio}R`]]),
+        ...(summaryStopDistance === null ? [] : [["المسافة إلى الوقف", `${summaryStopDistance}%`]]),
+      ].map(([label,value])=><div key={label}><dt>{label}</dt><dd><bdi>{value}</bdi></dd></div>)}</dl>
+      <p className="cg-target-note">حصص دون 100% تنشر كما هي ببقيتها المعلنة، بلا إكمال ولا تطبيع. نسبة العائد إلى المخاطرة، إن وردت، من المعاينة المطابقة والسارية عند أسوأ دخول مقبول ولأقرب هدف.</p>
     <section id="cg-publication-channels" ref={publicationChannels} className="cg-create-channels">
       <div className="flex flex-wrap justify-between gap-3"><div><p className="text-xs font-semibold text-cyan-300">قنوات النشر</p><h2 ref={publicationHeading} tabIndex={-1} className="mt-1 font-semibold">اختر القنوات</h2></div>
         <div className="flex gap-2"><Button size="sm" variant="outline" disabled={!availableChannels.length} onClick={() => setSelectedChannelIds(availableChannels.map(channel => channel.id))}>تحديد الكل</Button><Button size="sm" variant="ghost" disabled={!availableChannels.length} onClick={() => setSelectedChannelIds([])}>استبعاد الكل</Button></div>
@@ -589,16 +584,20 @@ export default function AnalystWorkspace() {
 
     </section>
     </div>
-    <div className="cg-create-tools">
-    <PositionRiskCalculator seed={riskSeed} unavailableSeedNote={isMarket ? "لا دخول للنسخ من سعر السوق دون معاينة Core مطابقة وسارية. يمكنك إدخال سعر افتراضي بنفسك." : "أدخل دخولاً ووقفاً صالحين في المسودة لإتاحة النسخ، أو أدخل قيماً مستقلة في الحاسبة."}/>
-    <ExitScenarios draft={exitDraft} draftProblem={exitDraftProblem}
-      draftKey={JSON.stringify([symbol, market, side, orderType, entry, stopLoss, targets, slippage])}
-      review={exitReview} entryBasis={exitEntryBasis} panelRef={exitScenariosPanel}/>
-    <details aria-label="اختصارات التعبئة" className="space-y-2 rounded-3xl border border-white/10 bg-card/70 p-3">
-      <summary className="cursor-pointer text-sm text-cyan-200">لصق قالب أو تكرار آخر معاينة</summary>
-      <AnalystCreationTemplate market={market} duplicate={lastPreviewSeed?.market === market ? lastPreviewSeed.seed : null} apply={applyCreationSeed}/>
-    </details>
-    </div>
+    <nav aria-label="أدوات جانبية" className="cg-create-tools flex flex-wrap gap-2">
+      <Button asChild variant="outline" className="min-h-11"><a href="/risk-studio">حاسبة المخاطر</a></Button>
+      <Button asChild variant="outline" className="min-h-11"><a href="/portfolio#reports">أداء سجل توصياتي</a></Button>
+      <details aria-label="سيناريوهات الخروج" className="min-w-0">
+        <summary className="inline-flex min-h-11 cursor-pointer items-center rounded-md border border-white/15 px-4 text-sm text-cyan-200">سيناريوهات الخروج</summary>
+        <ExitScenarios draft={exitDraft} draftProblem={exitDraftProblem}
+          draftKey={JSON.stringify([symbol, market, side, orderType, entry, stopLoss, targets, slippage])}
+          review={exitReview} entryBasis={exitEntryBasis} panelRef={exitScenariosPanel}/>
+      </details>
+      <details aria-label="اختصارات التعبئة" className="min-w-0">
+        <summary className="inline-flex min-h-11 cursor-pointer items-center rounded-md border border-white/15 px-4 text-sm text-cyan-200">لصق قالب أو تكرار آخر معاينة</summary>
+        <AnalystCreationTemplate market={market} duplicate={lastPreviewSeed?.market === market ? lastPreviewSeed.seed : null} apply={applyCreationSeed}/>
+      </details>
+    </nav>
     <aside aria-label="ملخص الإنشاء" className="cg-create-bar"><div className="cg-create-bar-inner">
       <div className="min-w-0 text-xs leading-4"><p className="truncate font-semibold" title={`${symbol} · ${marketTitle[market]} · ${sideTitle[side]} · ${orderTitle[orderType]}`}><bdi>{symbol}</bdi> · {marketTitle[market]} · {sideTitle[side]} · {orderTitle[orderType]}</p><p className="text-muted-foreground">الأهداف: {parsedTargets.filter(item=>item.price>0).length}/{targets.length} · القنوات: {selectedChannelIds.length}</p></div>
       <Button className="cg-create-cta" onClick={() => {
@@ -613,15 +612,15 @@ export default function AnalystWorkspace() {
         previewMutation.mutate(payload());
       }
     }} disabled={!canPreview || recoveryBlocked || hasUnavailableSelectedChannels || Boolean(pendingConfirm) || previewMutation.isPending}>{previewMutation.isPending ? "جارٍ التحقق…" : alreadySaved ? "معاينة جديدة بالقيم نفسها" : "معاينة آمنة"}</Button></div></aside>
-    <section className="min-h-8" aria-label="متطلبات المعاينة">{!canPreview ? <p className="mt-3 text-xs text-amber-200">{isMarket && !priceView?.timed ? "لا تتوفر لقطة منصة مؤرّخة؛ لا يمكن طلب معاينة جديدة." : isMarket && !slippageValid ? "عدّل نسبة الانزلاق المسموح." : "أكمل الحقول المطلوبة واجعل نسب الأهداف 100% قبل المعاينة."}</p> : null}</section>
+    <section className="min-h-8" aria-label="متطلبات المعاينة">{!canPreview ? <p className="mt-3 text-xs text-amber-200">{isMarket && !priceView?.timed ? "لا تتوفر لقطة منصة مؤرّخة؛ لا يمكن طلب معاينة جديدة." : isMarket && !slippageValid ? "عدّل نسبة الانزلاق المسموح." : "أكمل الحقول المطلوبة قبل المعاينة. حصص الأهداف دون 100% تنشر ببقيتها المعلنة."}</p> : null}</section>
     {attemptRef && !pendingConfirm && (recoveryBlocked || recovery.data?.state === "NOT_RECORDED") ? <div role="status" className="rounded-lg border p-4 text-sm">
-      {recovery.data?.state === "NOT_RECORDED" ? "لا يظهر تأكيد محفوظ لهذه المحاولة في Core." : "جارٍ التحقق من نتيجة محاولة التأكيد السابقة قبل السماح بمعاينة أخرى."}
+      {recovery.data?.state === "NOT_RECORDED" ? "لا يظهر تأكيد محفوظ لهذه المحاولة في سجلك." : "جارٍ التحقق من نتيجة محاولة التأكيد السابقة قبل السماح بمعاينة أخرى."}
       {recovery.isError || recovery.data?.state === "IN_PROGRESS" ? <Button variant="outline" size="sm" onClick={() => void recovery.refetch()}>تحقق من النتيجة مجدداً</Button> : null}
     </div> : null}
     {reviewInvalidated ? <p role="status" className="text-sm text-amber-200">أُلغيت المعاينة بعد تغيير المدخلات. اطلب معاينة جديدة قبل التأكيد.</p> : null}
     <ComposerError error={previewMutation.error}/>
     {!matchingPreview ? <ComposerError error={confirmMutation.error}/> : null}
-    <section aria-label={matchingPreview ? "تفاصيل معاينة Core" : undefined}
+    <section aria-label={matchingPreview ? "تفاصيل المعاينة" : undefined}
       className={matchingPreview ? "space-y-3 rounded-2xl border border-cyan-300/25 bg-cyan-300/[.04] p-3 text-sm sm:p-5" : undefined}>
       {preview && matchingPreview ? <>
         <AnalystCreationReview preview={preview} headingRef={reviewHeading} liveExact={liveExact} delta={delta} enteredStopPercent={previewEntered?.stopPercent ?? null} enteredTargets={previewEntered?.targets}
@@ -658,7 +657,7 @@ export default function AnalystWorkspace() {
         confirmMutation.mutate(reviewed);
       }}>{confirmMutation.isPending ? "جارٍ التأكيد…" : pendingConfirm ? "أعد المحاولة بنفس التأكيد" : "تأكيد وإنشاء"}</Button>
     </section>
-    {success ? <section aria-live="polite" className="rounded-3xl border border-emerald-300/20 bg-emerald-300/[.04] p-5 text-sm"><p className="font-semibold text-emerald-200">تم التأكيد: {success.public_ref}</p><p className="mt-2 text-muted-foreground">حالة الإنشاء: {success.publication.state} · تسليمات Outbox: {success.publication.queued_delivery_count}</p>{success.market_confirmation ? <p>سعر المعاينة: <bdi>{success.market_confirmation.reviewed_entry}</bdi> · سعر الدخول الفعلي المسجّل: <bdi>{success.market_confirmation.venue_price}</bdi> · الفرق: <bdi>{success.market_confirmation.delta_from_reviewed_entry}</bdi></p> : null}<PublicationPanel publication={publication} state={publicationState} tone={publicationTone} isPaused={publicationStatus.fetchStatus === "paused"} isLoading={publicationStatus.isLoading || publicationStatus.isFetching} isError={publicationStatus.isError || publicationMismatch} onRetry={() => { void publicationStatus.refetch({ cancelRefetch: false }); }}/></section> : null}
+    {success ? <section aria-live="polite" className="rounded-3xl border border-emerald-300/20 bg-emerald-300/[.04] p-5 text-sm"><p className="font-semibold text-emerald-200">تم التأكيد: {success.public_ref}</p><p className="mt-2 text-muted-foreground">أُنشئت التوصية وطلب نشرها في {success.publication.queued_delivery_count} قناة. حالة كل قناة أسفل، وسجلها الكامل في <a className="text-cyan-200 underline underline-offset-2" href={`/record/${encodeURIComponent(success.public_ref)}?layer=analyst`}>سجل التوصية</a>.</p>{success.market_confirmation ? <p>سعر المعاينة: <bdi>{success.market_confirmation.reviewed_entry}</bdi> · سعر الدخول الفعلي المسجّل: <bdi>{success.market_confirmation.venue_price}</bdi> · الفرق: <bdi>{success.market_confirmation.delta_from_reviewed_entry}</bdi></p> : null}<PublicationPanel publication={publication} state={publicationState} tone={publicationTone} isPaused={publicationStatus.fetchStatus === "paused"} isLoading={publicationStatus.isLoading || publicationStatus.isFetching} isError={publicationStatus.isError || publicationMismatch} onRetry={() => { void publicationStatus.refetch({ cancelRefetch: false }); }}/></section> : null}
     {preview && matchingPreview && preview.chart ? <RecommendationChart asset={preview.asset} market={preview.market} plan={preview.chart}/> : null}
   </main></DashboardLayout>;
 }
@@ -666,7 +665,7 @@ export default function AnalystWorkspace() {
 function HealthMetric({ label, value, detail }: { label: string; value: string; detail?: string }) { return <div className="rounded-xl border border-white/8 bg-white/[.04] p-3"><p className="text-xs text-muted-foreground">{label}</p><p className="mt-1 font-mono text-sm text-violet-100"><bdi>{value}</bdi></p>{detail ? <p className="mt-1 text-xs text-muted-foreground">{detail}</p> : null}</div>; }
 function PublicationPanel({ publication, state, tone, isPaused, isLoading, isError, onRetry }: { publication: CoreAnalystPublicationStatus["publication"] | undefined; state: PublicationState | undefined; tone: { label: string; className: string } | null; isPaused: boolean; isLoading: boolean; isError: boolean; onRetry: () => void }) {
   if (isPaused) return <p role="status" className="mt-4 text-xs text-amber-100">قراءة حالة التسليم متوقفة مؤقتاً. ستستأنف عند عودة الاتصال.</p>;
-  if (isLoading) return <p role="status" className="mt-4 text-xs text-cyan-100">جارٍ جلب حالة التسليم من Outbox…</p>;
+  if (isLoading) return <p role="status" className="mt-4 text-xs text-cyan-100">جارٍ جلب حالة التسليم…</p>;
   if (isError || !state) return <div className="mt-4 rounded-2xl border border-amber-300/20 bg-amber-300/5 p-3"><p className="text-xs text-amber-100">تعذر تحديث حالة التسليم الآن. لم نعتبر النشر ناجحاً.</p><Button className="mt-2" size="sm" variant="outline" onClick={onRetry}>تحديث الحالة</Button></div>;
   return <div className="mt-4 rounded-2xl border border-white/10 bg-slate-950/30 p-4"><div className="flex items-center justify-between gap-4"><p className="font-medium">متابعة التسليم لكل قناة</p><p className={`text-xs font-semibold ${tone?.className ?? "text-muted-foreground"}`}>{tone?.label ?? state}</p></div><p className="mt-1 text-xs text-muted-foreground">تتحدث الحالة تلقائياً كل 5 ثوانٍ فقط أثناء وجود تسليم قيد التنفيذ أو إعادة محاولة.</p><div className="mt-3 space-y-2">{publication?.channels?.map(channel => { const channelTone = publicationCopy[channel.state]; const retryScheduled = channel.state === "RETRYING" && Boolean(channel.next_attempt_at); return <div key={channel.channel_id} className="flex items-center justify-between rounded-xl border border-white/8 bg-white/[.025] px-3 py-2"><div><p className="text-sm">{channel.channel_title}</p><p className="text-[11px] text-muted-foreground">محاولات: {channel.attempts}{retryScheduled ? " · إعادة محاولة مجدولة" : ""}</p></div><span className={`text-xs font-medium ${channelTone?.className ?? "text-muted-foreground"}`}>{channelTone?.label ?? channel.state}</span></div>; })}</div>{publication?.failed_count ? <p className="mt-3 text-xs text-rose-100">فشل تسليم قناة واحدة أو أكثر. تحقق من عضوية البوت وصلاحية النشر في القناة، ثم راقب حالة إعادة المحاولة؛ لا تعِد إنشاء التوصية.</p> : null}<Button className="mt-3" size="sm" variant="outline" onClick={onRetry}>تحديث الحالة</Button></div>;
 }

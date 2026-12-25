@@ -886,9 +886,9 @@ class HistoricalMarketReplayService:
                     last_ts = event.event_timestamp
                     if event_type == "ACTIVATED":
                         activated = True; lifecycle = "ACTIVE_POSITION"
-                    elif event_type.startswith("ENTRY") and event_type[5:].isdigit():
+                    elif event_type.startswith("ENTRY") and event_type[5:].isascii() and event_type[5:].isdigit():
                         activated = True; lifecycle = "ACTIVE_POSITION"; filled_legs.add(int(event_type[5:])); entry2_filled = 2 in filled_legs
-                    elif event_type.startswith("TP") and event_type[2:].isdigit():
+                    elif event_type.startswith("TP") and event_type[2:].isascii() and event_type[2:].isdigit():
                         hit.add(int(event_type[2:])); lifecycle = "CLOSED_TARGETS" if len(hit) == len(target_levels) else "ACTIVE_POSITION"
                     elif event_type == "SL":
                         lifecycle = "CLOSED_STOP"
@@ -1102,9 +1102,9 @@ class HistoricalMarketReplayService:
                     last_ts = event.event_timestamp
                     if event_type == "ACTIVATED":
                         activated = True; lifecycle = "ACTIVE_POSITION"
-                    elif event_type.startswith("ENTRY") and event_type[5:].isdigit():
+                    elif event_type.startswith("ENTRY") and event_type[5:].isascii() and event_type[5:].isdigit():
                         activated = True; lifecycle = "ACTIVE_POSITION"; filled_legs.add(int(event_type[5:])); entry2_filled = 2 in filled_legs
-                    elif event_type.startswith("TP") and event_type[2:].isdigit():
+                    elif event_type.startswith("TP") and event_type[2:].isascii() and event_type[2:].isdigit():
                         hit.add(int(event_type[2:])); lifecycle = "CLOSED_TARGETS" if len(hit) == len(target_levels) else "ACTIVE_POSITION"
                     elif event_type == "SL":
                         lifecycle = "CLOSED_STOP"
@@ -1402,14 +1402,14 @@ class HistoricalMarketReplayService:
         hit_targets = {
             int(event_type[2:])
             for event_type in event_types
-            if event_type.startswith("TP") and event_type[2:].isdigit()
+            if event_type.startswith("TP") and event_type[2:].isascii() and event_type[2:].isdigit()
         }
         if "SL" in event_types:
             lifecycle_state = "CLOSED_STOP"
             lifecycle_terminal_event = next((event for event in reversed(events) if event.event_type == "SL"), None)
         elif target_count and len(hit_targets) >= target_count:
             lifecycle_state = "CLOSED_TARGETS"
-            lifecycle_terminal_event = next((event for event in reversed(events) if event.event_type.startswith("TP") and event.event_type[2:].isdigit()), None)
+            lifecycle_terminal_event = next((event for event in reversed(events) if event.event_type.startswith("TP") and event.event_type[2:].isascii() and event.event_type[2:].isdigit()), None)
         elif "CLOSE" in event_types:
             lifecycle_state = "FINAL_CLOSE"
             lifecycle_terminal_event = next((event for event in reversed(events) if event.event_type == "CLOSE"), None)
@@ -1746,7 +1746,7 @@ class HistoricalMarketReplayService:
                     ambiguity_status="AMBIGUOUS"
                     events.append(self.signal_service.record_event(session,signal_id=signal.id,event_type="AMBIGUOUS",event_timestamp=candle_time,market_as_of=candle_time,data_source=candle.data_source,price=None,replay_status="AMBIGUOUS",event_confidence="0.0000",event_data={"replay_end":end_time.isoformat(),"candle_rule":"NO_FINE_GRAIN_PROVIDER","possible_events":["SL",*[f"TP{index}" for index in target_hits]],"high":str(candle.high),"low":str(candle.low),"market_evidence_ref":market_evidence.replay_run_ref if market_evidence else None,"replay_run_id":replay_run_id},dedup_key=f"{dedup_prefix}:AMBIGUOUS:{candle_time.isoformat()}",replay_run_id=replay_run_id,refresh_ranking=refresh_ranking)); closed=True; continue
                 resolution=self.intra_candle_resolver.resolve(symbol=self._provider_symbol(signal),market=self._fetch_market(signal),side=str(signal.side or ""),candle_open=candle_time,candle_close=candle_time+interval_delta(interval),stop=stop,target_levels=list(enumerate(target_levels,start=1)),candle_high=candle.high,candle_low=candle.low); event_type=resolution.event
-                if event_type not in ("SL",) and not (event_type.startswith("TP") and event_type[2:].isdigit() and 1 <= int(event_type[2:]) <= len(target_levels)):
+                if event_type not in ("SL",) and not (event_type.startswith("TP") and event_type[2:].isascii() and event_type[2:].isdigit() and 1 <= int(event_type[2:]) <= len(target_levels)):
                     # AMBIGUOUS (or NONE) from the resolver: the stop/target order could not be
                     # proven. Record honest ambiguity and close with no invented outcome,
                     # never crash parsing it as a target index.

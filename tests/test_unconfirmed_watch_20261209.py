@@ -74,7 +74,7 @@ def test_an_assumed_market_follow_creates_the_item_but_tracks_nothing(registry, 
     kb = q.message.reply_text.await_args.kwargs["reply_markup"]
     data = [btn.callback_data for r in kb.inline_keyboard for btn in r]
     assert data == [f"pos:mkt:F:{row.id}:{b.id}", f"pos:mkt:S:{row.id}:{b.id}"] and all(len(d.encode()) <= 64 for d in data)
-    assert "بانتظار تأكيد السوق" in q.message.reply_text.await_args.args[0]
+    assert "بانتظار تأكيدك سوقها" in q.message.reply_text.await_args.args[0]
 
 
 def test_the_repository_index_build_excludes_an_unconfirmed_watch_item(registry, monkeypatch):

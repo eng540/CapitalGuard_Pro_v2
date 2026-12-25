@@ -38,7 +38,7 @@ from capitalguard.domain.entities import (
     RecommendationStatus as RecommendationStatusEntity,
     OrderType, ExitStrategy, UserType as UserTypeEntity
 )
-from capitalguard.domain.value_objects import Symbol, Side, Price, Targets, close_percent_total_is_valid
+from capitalguard.domain.value_objects import Symbol, Side, Price, Targets, close_percent_total_is_valid, targets_share_precision_error
 from capitalguard.domain.financial_metrics import price_return_pct
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
@@ -77,7 +77,7 @@ def _parse_int_user_id(user_id: Any) -> Optional[int]:
         if user_id is None:
             return None
         user_str = str(user_id).strip()
-        return int(user_str) if user_str.lstrip('-').isdigit() else None
+        return int(user_str) if len(user_str) <= 20 and user_str.lstrip('-').isdecimal() else None
     except (TypeError, ValueError, AttributeError):
         return None
 
@@ -200,6 +200,8 @@ class TradeService:
             if not price.is_finite() or price <= 0: raise ValueError(f"Target {i+1} price invalid.")
             target_prices.append(price)
         if not target_prices: raise ValueError("No valid target prices found.")
+        precision_error = targets_share_precision_error(targets)
+        if precision_error: raise ValueError(precision_error)
         if not close_percent_total_is_valid(targets): raise ValueError("Targets close percentages must total at most 100.")
         if side_upper == "LONG" and stop_loss >= entry: raise ValueError("LONG SL must be < Entry.")
         if side_upper == "SHORT" and stop_loss <= entry: raise ValueError("SHORT SL must be > Entry.")
@@ -517,7 +519,7 @@ class TradeService:
 
     def _parse_user_id(self, user_id: Any) -> Optional[int]:
         try:
-            return int(str(user_id).strip()) if str(user_id).strip().lstrip('-').isdigit() else None
+            return int(str(user_id).strip()) if len(str(user_id).strip()) <= 20 and str(user_id).strip().lstrip('-').isdecimal() else None
         except:
             return None
 

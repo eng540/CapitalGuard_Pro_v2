@@ -138,16 +138,19 @@ def child(path, phase, stamp, gate=None):
             with uow.session_scope() as session:
                 rid = session.query(Recommendation.id).scalar()
                 await life.update_targets_for_user_async(rid, '7911', [
-                    {'price': '250.12345678', 'close_percent': D('14.12345678')},
-                    {'price': '300', 'close_percent': D('85.87654322')},
+                    # price keeps full Decimal precision; shares are written
+                    # at the stored 0.01% precision (finer shares are refused
+                    # explicitly at edit, never rounded silently)
+                    {'price': '250.12345678', 'close_percent': D('14.12')},
+                    {'price': '300', 'close_percent': D('85.88')},
                 ], session)
         asyncio.run(amend_targets())
         with uow.independent_read_session() as session:
             rec = session.query(Recommendation).one()
             trades = session.query(UserTrade).order_by(UserTrade.id).all()
             mirrors = session.query(UserTradeEvent).order_by(UserTradeEvent.user_trade_id).all()
-            expected = [{'price': '250.12345678', 'close_percent': '14.12345678'},
-                        {'price': '300', 'close_percent': '85.87654322'}]
+            expected = [{'price': '250.12345678', 'close_percent': '14.12'},
+                        {'price': '300', 'close_percent': '85.88'}]
             assert rec.targets == expected and [t.targets for t in trades] == [expected] * 2
             assert [(m.user_trade_id, m.event_type, m.event_data['targets']) for m in mirrors] == [
                 (t.id, 'SOURCE_TARGETS_UPDATED', expected) for t in trades]

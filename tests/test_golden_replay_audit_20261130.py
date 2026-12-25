@@ -148,7 +148,12 @@ def test_command_is_registered_behind_the_admin_filter(monkeypatch):
     app = SimpleNamespace(add_handler=lambda h, *a, **k: added.append(h))
     admin_commands.register_admin_commands(app)
     hs = [h for h in added if "golden_replay_audit" in getattr(h, "commands", ())]
-    assert len(hs) == 1 and hs[0].filters is admin_commands.admin_filter
+    # Owner handler behind the admin filter first, then the explicit
+    # non-owner refusal handler (E face: never silence for admin commands).
+    assert len(hs) == 2
+    assert hs[0].filters is admin_commands.admin_filter
+    assert hs[0].callback is admin_commands.golden_replay_audit_cmd
+    assert hs[1].callback is admin_commands._admin_only_reply
 
 
 def test_a_target_touched_in_the_stop_candle_is_not_counted_as_hit_before_the_stop():

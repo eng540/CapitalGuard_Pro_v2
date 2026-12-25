@@ -1,6 +1,7 @@
 import { TradeManagement, TradeManagementFeedback, allowedTradeActions, reviewMatches, type ManagementNotice, type ManagementRecord, type ManagementReview, type TradeAction } from "@/components/TradeManagement";
 import { TradeCommandReceipt } from "@/components/TradeCommandReceipt";
 import { saveTradeCommandAttempt } from "@/lib/trade-command-attempt";
+import { shareLiteralIsStorable } from "@/lib/financial-input";
 import { useTradeCommandReceipt } from "@/lib/use-trade-command-receipt";
 import { RecommendationChart } from "@/components/RecommendationChart";
 import { recordedChartPlan, recordedPrice, recordedShare, recordedUtcTimestamp } from "@/lib/recommendation-chart-values";
@@ -15,7 +16,7 @@ import DashboardLayout from "@/components/DashboardLayout";
 import { SectionTitle, StatusPill } from "@/components/finance-ui";
 import { qualifiedDisplayRef } from "@/lib/qualified-display-ref";
 import { trpc } from "@/lib/trpc";
-import { traderStatusLabel } from "@/lib/trader-status-copy";
+import { faceMarket, faceSide, faceStatus, ADEN_TIME_LABEL_AR } from "@/lib/face";
 import { BellRing, CircleGauge, X } from "lucide-react";
 import React, { useEffect, useRef, useState } from "react";
 import { skipToken } from "@tanstack/react-query";
@@ -53,6 +54,7 @@ function ClosedResultJourney(props: ClosedJourneyProps) {
   const online = usePrivateReadOnline();
   return <DashboardLayout><main dir="rtl" className="mx-auto max-w-[850px]">
     <h1 className="text-2xl font-semibold">نتائجي المغلقة</h1>
+    <p className="mt-1 text-xs text-muted-foreground">{ADEN_TIME_LABEL_AR}</p>
     {online ? <ClosedResultRead {...props}/>
       : <ClosedJourneySheet><WorkspaceReadState state="failure" message="القراءة غير متاحة دون اتصال. لم نعرض نسخة قديمة."/></ClosedJourneySheet>}
   </main></DashboardLayout>;
@@ -79,7 +81,7 @@ function ClosedResultRead({ selection, accountId, verifying, analyst }: ClosedJo
       : !current ? <WorkspaceReadState state="failure" message="تعذرت قراءة دليل النتيجة. لم نعرض بيانات بديلة."
           onRetry={() => { void read.refetch({cancelRefetch:false}); }}/>
       : <>
-        <CoreReadStamp source="سجل إغلاق Core" time={current.as_of}/>
+        <CoreReadStamp source="سجل الإغلاق" time={current.as_of}/>
         <section aria-label="النتيجة المسجلة" className="space-y-2 rounded-xl border border-white/10 p-3">
           <ClosedResultFacts row={current.row}/>
           <p className="text-xs text-muted-foreground">عائد سعري، لا عائد رأس مال. هذه قراءة فقط، ولا تعني أمر تداول أو إثبات تنفيذ لدى وسيط.</p>
@@ -144,8 +146,8 @@ function RecommendationsWorkspace({ accountId }: { accountId: number | undefined
   const reportFailure = (error: {message: string}, input: {publicRef: string; idempotencyKey: string}) => {
     const denied = error.message === "CAPITALGUARD_CORE_API_409:OWNED_TRADE_ATTEMPT_REFUSED";
     setNotice({ ref: input.publicRef, kind: denied ? "refused" : "uncertain", message: denied
-      ? "سجّل Core رفض الطلب دون تطبيق تغيير."
-      : "لم يصل إيصال مؤكد من Core. لا يمكن الجزم بتنفيذ الطلب؛ تحقق من إيصال المحاولة دون إعادة إرسالها." });
+      ? "سُجّل رفض الطلب دون تطبيق تغيير."
+      : "لم يصل إيصال مؤكد . لا يمكن الجزم بتنفيذ الطلب؛ تحقق من إيصال المحاولة دون إعادة إرسالها." });
     setReview(current => current?.key === input.idempotencyKey ? null : current);
     sending.current = null;
     recovery.recheck();
@@ -153,7 +155,7 @@ function RecommendationsWorkspace({ accountId }: { accountId: number | undefined
   const replayLabel = (replayed: boolean) => replayed ? " (إعادة آمنة)" : "";
   const closeMutation = trpc.capitalguard.trader.closeUserTrade.useMutation({
     onSuccess: (result, input) => result.status === "CLOSED" ? reportReceipt({ ref: result.public_ref, terminalStatus: "CLOSED",
-      message: `تم إغلاق ${result.public_ref} بسعر Core ${result.close_price}${replayLabel(result.replayed)}.` })
+      message: `تم إغلاق ${result.public_ref} بسعر السوق الموثق ${result.close_price}${replayLabel(result.replayed)}.` })
       : reportFailure({message: "لم يتأكد الإغلاق"}, input),
     onError: reportFailure,
   });
@@ -164,7 +166,7 @@ function RecommendationsWorkspace({ accountId }: { accountId: number | undefined
   });
   const partialCloseMutation = trpc.capitalguard.trader.partialCloseUserTrade.useMutation({
     onSuccess: (result) => { setPartialClosePercent(""); return reportReceipt({ref: result.public_ref,
-      message: `تم إغلاق ${result.closed_percent}% من ${result.public_ref} بسعر Core ${result.partial_close_price}. المتبقي ${result.remaining_open_size_percent}%${replayLabel(result.replayed)}.`}); },
+      message: `تم إغلاق ${result.closed_percent}% من ${result.public_ref} بسعر السوق الموثق ${result.partial_close_price}. المتبقي ${result.remaining_open_size_percent}%${replayLabel(result.replayed)}.`}); },
     onError: reportFailure,
   });
   const breakevenMutation = trpc.capitalguard.trader.moveUserTradeStopToBreakeven.useMutation({
@@ -197,7 +199,7 @@ function RecommendationsWorkspace({ accountId }: { accountId: number | undefined
       if (!Number.isFinite(value) || value <= 0 || value >= Number(remaining)) {
         reject(`أدخل نسبة موجبة أقل من المتبقي (${remaining}%). الإغلاق الكامل له إجراء منفصل.`); return;
       }
-      if (Number(value.toFixed(2)) !== value) { reject("استخدم منزلتين عشريتين على الأكثر لنسبة الإغلاق الجزئي."); return; }
+      if (!shareLiteralIsStorable(partialClosePercent)) { reject("استخدم منزلتين عشريتين على الأكثر لنسبة الإغلاق الجزئي."); return; }
     }
     if (action === "entry") {
       value = Number(pendingEntryValue);
@@ -210,7 +212,7 @@ function RecommendationsWorkspace({ accountId }: { accountId: number | undefined
       reject("سعر الدخول أو الوقف المسجّل غير متاح. أعد قراءة السجل قبل طلب التعادل."); return;
     }
     setNotice(null);
-    setReview({action, record: {...item}, readTime, value, key: globalThis.crypto.randomUUID()});
+    setReview({action, record: {...item}, readTime, value, ...(action === "partial" ? {literal: partialClosePercent.trim()} : {}), key: globalThis.crypto.randomUUID()});
   };
   const confirmManagement = (item: ManagementRecord) => {
     if (!review || review.record.public_ref !== item.public_ref || item.public_ref !== selectedRef || sending.current || managementPending || detailQuery.isFetching || !allowedTradeActions(item.status).includes(review.action)) return;
@@ -230,7 +232,7 @@ function RecommendationsWorkspace({ accountId }: { accountId: number | undefined
     sending.current = review.key;
     setNotice(null);
     switch (review.action) {
-      case "partial": partialCloseMutation.mutate({...input, closePercent: review.value!}); break;
+      case "partial": partialCloseMutation.mutate({...input, closePercent: review.literal ?? String(review.value!)}); break;
       case "breakeven": breakevenMutation.mutate(input); break;
       case "close": closeMutation.mutate(input); break;
       case "entry": entryUpdateMutation.mutate({...input, entry: review.value!}); break;
@@ -261,21 +263,21 @@ function RecommendationsWorkspace({ accountId }: { accountId: number | undefined
     {!query.isLoading && !query.isError && rows.length > 0 && visibleRows.length === 0 ? <WorkspaceReadState state="empty" className="mt-5" message="لا توجد سجلات معروضة هنا تطابق البحث أو التصفية." /> : null}
     {!query.isLoading && !query.isError && visibleRows.length > 0 ? <div className="mt-5 grid gap-4 md:grid-cols-2">{visibleRows.map(row => {
       const side = typeof row.side === "string" ? row.side.trim().toUpperCase() : "";
-      const direction = side === "LONG" ? "شراء" : side === "SHORT" ? "بيع" : "اتجاه غير معروف";
+      const direction = side === "LONG" || side === "SHORT" ? faceSide(side) : "اتجاه غير معروف";
       const source = sourceDisplay(row);
-      const market = row.market === "Spot" ? "السوق الفوري" : row.market === "Futures" ? "العقود الآجلة" : "السوق غير متاح";
+      const market = row.market === "Spot" || row.market === "Futures" ? faceMarket(row.market) : "السوق غير متاح";
       const targets = recordedChartPlan({ ...row, timeline: [] }).levels.filter(level => level.kind === "target");
       return <article key={row.public_ref ?? `row-${row.id}`} className="min-w-0 rounded-3xl border border-white/8 bg-card/70 p-4 sm:p-5">
-        <div className="flex flex-wrap items-start justify-between gap-2"><h2 className="min-w-0 break-all text-2xl font-semibold"><bdi>{row.asset}</bdi></h2><StatusPill value={row.status} label={traderStatusLabel(row.status)} showTechnicalTitle={false}/></div>
+        <div className="flex flex-wrap items-start justify-between gap-2"><h2 className="min-w-0 break-all text-2xl font-semibold"><bdi>{row.asset}</bdi></h2><StatusPill value={row.status} label={faceStatus(row.status, typeof row.open_size_percent === "number" ? row.open_size_percent : null)} showTechnicalTitle={false}/></div>
         <p className={side === "LONG" ? "mt-2 text-sm text-emerald-300" : side === "SHORT" ? "mt-2 text-sm text-rose-300" : "mt-2 text-sm text-muted-foreground"}>{direction} · {source.label}</p>
         <p className="mt-1 text-xs text-muted-foreground">{market}</p>
-        <div className="mt-3 grid grid-cols-2 gap-2"><Cell label="سعر الدخول" value={displayPrice(row.entry)} /><Cell label="وقف الخسارة" value={displayPrice(row.stop_loss)} /></div>
+        <div className="mt-3 grid grid-cols-2 gap-2"><Cell label="Entry" value={displayPrice(row.entry)} /><Cell label="Stop Loss" value={displayPrice(row.stop_loss)} /></div>
         <section className="mt-3 rounded-xl border border-white/10 px-3 py-2 text-sm" aria-label="أهداف التوصية وحصصها">
           <h3 className="font-medium">{targets.length ? `الأهداف المسجلة: ${targets.length}` : "لا أهداف مسجلة"}</h3>
           {targets.length ? <ol className="mt-1 grid gap-1" aria-label="الأهداف بالترتيب المسجّل">{targets.map(level =>
             <li key={level.number} className="grid grid-cols-[auto_minmax(0,1fr)_minmax(0,1.25fr)] items-baseline gap-2 border-t border-white/8 py-1 text-xs">
-              <span>الهدف {level.number}</span><bdi dir="ltr" className="break-all font-mono text-emerald-200">{level.price ?? <span dir="rtl">السعر غير متاح</span>}</bdi>
-              <span className="text-slate-300">الحصة: {level.share_pct === null ? "غير متاحة" : <bdi dir="ltr" className="break-all">{level.share_pct}%</bdi>}</span>
+              <span>TP{level.number}</span><bdi dir="ltr" className="break-all font-mono text-emerald-200">{level.price ?? <span dir="rtl">السعر غير متاح</span>}</bdi>
+              <span className="text-slate-300">Close {level.share_pct === null ? "غير متاحة" : <bdi dir="ltr" className="break-all">{level.share_pct}%</bdi>}</span>
             </li>)}</ol> : null}
         </section>
         {qualifiedDisplayRef(row.public_ref) ? <button type="button" onClick={() => selectRecommendation(qualifiedDisplayRef(row.public_ref)!)} className="mt-3 min-h-11 rounded-xl border border-cyan-300/35 bg-cyan-300/10 px-4 text-sm font-semibold text-cyan-100 transition hover:bg-cyan-300/20 focus-visible:outline-2 focus-visible:outline-cyan-300">فتح التحليل</button> : <p className="mt-3 text-xs text-muted-foreground">المرجع: غير متاح · فتح التحليل غير متاح دون مرجع مؤهل.</p>}
@@ -314,16 +316,16 @@ function RecommendationsWorkspace({ accountId }: { accountId: number | undefined
     const chart = item.chart && Array.isArray(item.chart.levels) && Array.isArray(item.chart.events) ? item.chart : null;
     return <TradeDetailSheet key={ref} reference={ref} onClose={onClose}>
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-        <p>{detailQuery.isFetching ? "جارٍ تحديث السجل. المعروض من القراءة السابقة." : "وقت قراءة السجل من Core:"} <bdi dir="ltr">{formatReadTime(detail.as_of)}</bdi></p>
+        <p>{detailQuery.isFetching ? "جارٍ تحديث السجل. المعروض من القراءة السابقة." : "وقت قراءة السجل :"} <bdi dir="ltr">{formatReadTime(detail.as_of)}</bdi></p>
         <div className="flex flex-wrap gap-2"><button type="button" disabled={detailQuery.isFetching || managementPending} onClick={() => { void detailQuery.refetch({ cancelRefetch: false }); }} className="min-h-10 rounded-lg border border-white/15 px-3 text-cyan-100 hover:bg-cyan-300/10 disabled:opacity-60">تحديث السجل</button>
           <button type="button" onClick={() => { managementHeading.current?.focus({preventScroll:true}); managementHeading.current?.scrollIntoView?.({block:"start"}); }} className="min-h-10 rounded-lg border border-cyan-300/30 px-3 text-cyan-100 hover:bg-cyan-300/10">انتقل إلى إدارة التوصية</button></div>
       </div>
       <RecommendationChart key={ref} asset={item.asset} market={item.market}
         plan={chart ?? recordedChartPlan({ ...item, timeline: timeline ?? [] })} allowMarket={chart !== null}
-        trade={{ stateLabel: traderStatusLabel(item.status), remainingLabel: tradeRemainingLabel(item),
+        trade={{ stateLabel: faceStatus(item.status, typeof item.open_size_percent === "number" ? item.open_size_percent : null), remainingLabel: tradeRemainingLabel(item),
           protectionLabel: protectionLabel(item.protection), source: sourceDisplay(item), timeline, recordedResult: item.recorded_result }} />
-      <TradeManagement item={{...item, public_ref: ref}} stateLabel={traderStatusLabel(item.status)} readTime={formatReadTime(detail.as_of)} pending={managementPending}
-        refreshing={detailQuery.isFetching} review={matchingReview} reviewStateLabel={matchingReview ? traderStatusLabel(matchingReview.record.status) : ""}
+      <TradeManagement item={{...item, public_ref: ref}} stateLabel={faceStatus(item.status, typeof item.open_size_percent === "number" ? item.open_size_percent : null)} readTime={formatReadTime(detail.as_of)} pending={managementPending}
+        refreshing={detailQuery.isFetching} review={matchingReview} reviewStateLabel={matchingReview ? faceStatus(matchingReview.record.status) : ""}
         headingRef={managementHeading} notice={matchingNotice?.kind === "input" || !recordedPanel ? matchingNotice : null} receipt={recordedPanel} held={managementHeld} changed={changed} partialPercent={partialClosePercent} entry={pendingEntryValue}
         setPartialPercent={value => { setPartialClosePercent(value); if (matchingReview?.action === "partial") setReview(null); }}
         setEntry={value => { setPendingEntryValue(value); if (matchingReview?.action === "entry") setReview(null); }}

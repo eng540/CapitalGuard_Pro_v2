@@ -44,7 +44,9 @@ async def test_commands_cmd_shows_trader_directory(monkeypatch):
     rendered = update.message.reply_html.await_args.args[0]
     assert "<b>المتداول</b>" in rendered
     assert "/log" in rendered
-    assert "توصيات أتابعها" in rendered
+    # Package D directory labels: portfolio/trades, no legacy phrase.
+    assert "/myportfolio · محفظتي" in rendered
+    assert "/mytrades · صفقاتي" in rendered
     assert "/newrec" not in rendered
 
 

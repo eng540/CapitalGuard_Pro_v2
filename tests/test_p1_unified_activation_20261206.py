@@ -200,9 +200,9 @@ async def test_tradingview_stages_only_then_human_review_activates_once(registry
     open_draft = inspect.unwrap(ch.tradingview_drafts_entry)
     other, _ = _analyst(s2, 880005)
     await open_draft(update, context, db_session=s2, db_user=other)
-    assert 'لا توجد مسودات' in message.reply_text.await_args.args[0]
+    assert 'لا مسودات TradingView بانتظار مراجعتك' in message.reply_text.await_args.args[0]
     await open_draft(update, context, db_session=s2, db_user=analyst)
-    assert f'/tvdrafts {row.id}' in message.reply_text.await_args.args[0]
+    assert 'مسودات TradingView بانتظار مراجعتك' in message.reply_html.await_args.args[0] and f'tvdraft:{row.id}' in str(message.reply_html.await_args.kwargs['reply_markup'].inline_keyboard[0][0].callback_data)
     context.args = [str(row.id)]
     update.effective_chat.type = 'group'
     assert await open_draft(update, context, db_session=s2, db_user=analyst) == ch.ConversationHandler.END
@@ -297,7 +297,7 @@ async def test_bot_channel_picker_requires_new_final_review_then_activates_after
     assert s.query(Recommendation).count() == s.query(PublicationDelivery).count() == 0
     draft = ctx.user_data[ch.DRAFT_KEY]
     assert draft['token'] != token and draft['target_channel_ids'] == {channel.telegram_channel_id}
-    assert 'القنوات المراجعة' in reply.await_args.args[0]
+    assert 'قنوات النشر المختارة' in reply.await_args.args[0]
     query.data = CallbackBuilder.create(CallbackNamespace.RECOMMENDATION, 'publish', draft['token'][:12])
     await inspect.unwrap(ch.review_handler)(update, ctx, db_session=s, db_user=analyst)
     rec_id = s.query(Recommendation).one().id
@@ -454,8 +454,8 @@ async def test_paper_review_has_save_without_channel_picker():
     paper = [b for row in review_final_keyboard('p' * 20, paper_only=True).inline_keyboard for b in row]
     ordinary = [b for row in review_final_keyboard('p' * 20).inline_keyboard for b in row]
     assert 'حفظ الحالة الورقية' in paper[0].text
-    assert all('Select Channels' not in b.text for b in paper)
-    assert any('Select Channels' in b.text for b in ordinary)
+    assert all('choose_channels' not in (b.callback_data or '') for b in paper)
+    assert any('اختيار القنوات' in b.text and 'choose_channels' in (b.callback_data or '') for b in ordinary)
     assert paper[0].callback_data == ordinary[0].callback_data
 
 

@@ -51,7 +51,8 @@ async def test_trace_distinguishes_precommit_worker_busy_and_preclaim_wait(pg, m
         return actual_load(rec)
 
     async def reply(channel, anchor, label, *, require_reply):
-        assert (channel, anchor, label, require_reply)==(CHANNEL,20,'SYNTHETIC_PRIVATE_NOTICE',True)
+        assert (channel, anchor, require_reply)==(CHANNEL,20,True)
+        assert __import__('re').fullmatch(r'SYNTHETIC_PRIVATE_NOTICE · #[0-9]+', label)
         sent.set()
         return 41
 
@@ -162,7 +163,8 @@ async def test_probe_measures_actual_postgres_claim_lock_and_never_retries(pg, m
     assert trace['elapsed_us']['outer_commit_to_claim']>=trace['elapsed_us']['claim_sql']
     assert await service.process_due_once(isolate_reads=True)==0
     assert len(_samples(caplog.records))==1
-    assert calls==[(CHANNEL,20,'lock-test',True)]
+    assert len(calls)==1 and calls[0][:2]==(CHANNEL,20) and calls[0][3] is True
+    assert __import__('re').fullmatch(r'lock-test · #[0-9]+', calls[0][2])
     with pg.scope() as s:
         row=s.get(PublicationDelivery,row_id)
         assert (row.status,row.attempts)==('SENT',1)
@@ -231,6 +233,9 @@ async def test_probe_has_identical_sql_and_notice_effects(pg, caplog, monkeypatc
             event.remove(pg.engine,'before_cursor_execute',before)
         return statements.copy(),calls
 
+    # Warm-up: the first reply allocates the channel display sequence (#1);
+    # after that steady state the probe must add no SQL of its own.
+    await run(None, 'event:204')
     off, off_calls=await run(None, 'event:205')
     assert not _samples(caplog.records)
     on, on_calls=await run(CHANNEL, 'event:206')
@@ -239,4 +244,15 @@ async def test_probe_has_identical_sql_and_notice_effects(pg, caplog, monkeypatc
         assert 'publication_outbox:pickup_trace_sink: RuntimeError' in caplog.text
         assert 'SYNTHETIC_VALUE_MUST_NOT_APPEAR' not in caplog.text
     assert off and on==off
-    assert off_calls==on_calls==[(CHANNEL,20,'exact',True)]
+    # Each reply carries the recommendation's channel display sequence
+    # (allocated per recommendation in this shared PG database): the same
+    # recommendation keeps the same number across off and on.
+    import re as _re
+    off_n=int(_re.fullmatch(r'exact · #([0-9]+)', off_calls[0][2]).group(1))
+    on_n=int(_re.fullmatch(r'exact · #([0-9]+)', on_calls[0][2]).group(1))
+    assert len(off_calls)==len(on_calls)==1
+    assert off_calls==on_calls and off_calls[0][:2]==(CHANNEL,20) and off_calls[0][3] is True and on_n==off_n
+    from capitalguard.infrastructure.db.models.recommendation_channel_ref import RecommendationChannelRef
+    with pg.scope() as s:
+        stored=s.query(RecommendationChannelRef).filter_by(recommendation_id=rec_id).one()
+        assert stored.channel_sequence==off_n

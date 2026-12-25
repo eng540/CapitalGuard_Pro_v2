@@ -43,7 +43,12 @@ def test_role_matrix_native_and_directory(monkeypatch, uid, kind, active, role, 
     assert ('newrec' in keys) is analyst_key
     assert ('/newrec' in directory) is analyst_key
     assert ('/tvdrafts' in directory) is analyst_key
-    assert ('/log' in directory) is (active and kind == 'private')
+    # Approved contract: /log serves a trader or the owner (777 here,
+    # owner-analyst included), never a non-owner analyst; inactive and
+    # group cases keep no /log. No case is dropped.
+    _log_expected = active and kind == 'private' and (role == 'TRADER' or uid == 777)
+    assert ('/log' in directory) is _log_expected
+    assert ('log' in keys) is _log_expected
     assert '/historical_forward_ingest' not in directory
     if kind != 'private':
         assert directory == menu.GROUP_GUIDE and keys == {'start','help'}

@@ -21,7 +21,8 @@ pytestmark = pytest.mark.asyncio
 
 CHAT = 424242
 SECRET = "sk-test-SECRET-payload"
-NO_CHANNELS = "❌ لم يتم اختيار أي قنوات"
+NO_CHANNELS = ("⚠️ <b>لم تُختر قنوات بعد</b>\nالسبب: اختيار القنوات فارغ الآن.\n"
+               "الخطوة التالية: اختر قناة مفعّلة واحدة على الأقل، أو اربط قناة من /link_channel.")
 NOT_ACTIVE = "❌ Trade not found or is not active."
 
 
@@ -63,10 +64,12 @@ def _raw(fn):
     return inspect.unwrap(fn)
 
 
-def _assert_single_bot_message(q, bot, text):
+def _assert_single_bot_message(q, bot, text, kwargs=None):
     assert q.answers == [(None, False)]  # only the empty ack, never a second callback answer
     assert bot.sent == [text] and bot.chat_ids == [CHAT]
-    assert bot.kwargs == [{}]  # no parse mode, no markup
+    # plain outcomes carry no parse mode; the HTML refusal template must
+    # declare it, or the user sees literal <b> tags
+    assert bot.kwargs == [kwargs or {}]
 
 
 # ---------------- channel_picker_handler ----------------
@@ -93,7 +96,7 @@ async def test_picker_no_channels_message_is_one_bot_message_to_the_callback_cha
     q, ctx, creation = _picker(monkeypatch, set(), bot)
     ret = await _raw(ch.channel_picker_handler)(_update(q), ctx, db_session=object(), db_user=types.SimpleNamespace(id=5))
     assert ret == ch.AWAITING_CHANNELS
-    _assert_single_bot_message(q, bot, NO_CHANNELS)
+    _assert_single_bot_message(q, bot, NO_CHANNELS, {"parse_mode": "HTML"})
     assert creation.edits == []
     creation.create_and_publish_recommendation_async.assert_not_called()
 

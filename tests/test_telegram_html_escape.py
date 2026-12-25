@@ -95,7 +95,7 @@ async def test_compare_analyst_escapes_code_filters_and_channel_fields(monkeypat
             pass
 
         def find_analyst_by_identity(self, ident):
-            return types.SimpleNamespace(id=1, analyst_code=P)
+            return types.SimpleNamespace(id=1, analyst_code=P, first_name=P)
 
     # Real selection path: the channel now comes from a real DB population, not a mocked service.
     from capitalguard.infrastructure.db.models import ChannelCatalog, RecommendationChannelRef
@@ -118,7 +118,7 @@ async def test_compare_analyst_escapes_code_filters_and_channel_fields(monkeypat
     await _unwrap(c.compare_analyst_cmd)(types.SimpleNamespace(message=msg), ctx, db_session=db_session, db_user=None)
     _assert_escaped(msg.sent)
     text = "\n".join(msg.sent)
-    assert text.count(E) >= 5  # code, market, asset, channel_code, channel_title
+    assert text.count(E) >= 4  # name, market, asset, channel_title (code stays in record)
 
 
 @pytest.mark.asyncio
@@ -139,20 +139,25 @@ async def test_start_restricted_and_welcome_escape_first_name(monkeypatch):
         return True
 
     async def unexpected_menu_io(*args, **kwargs):
-        pytest.fail("normal chat touched the test-only menu path")
+        dispatch = kwargs.get("dispatch")
+        if dispatch is not None:
+            await dispatch(c.role_menu.Menu(True, True, False, False, True), None)
+        return True  # E: role menu refreshes for every private user
 
     monkeypatch.setattr(c, "UserRepository", _UR)
     monkeypatch.setattr(c.settings, "TELEGRAM_ROLE_MENU_TEST_CHAT_ID", 777)
     monkeypatch.setattr(c.role_menu, "refresh_display", unexpected_menu_io)
     monkeypatch.setattr(c.role_menu, "clear_display", unexpected_menu_io)
     user = types.SimpleNamespace(id=5, first_name=P, username="u")
-    for gate in (no, yes):
+    for gate, expect_name in ((no, False), (yes, True)):
         monkeypatch.setattr(c, "_check_channel_membership", gate)
         msg = _Msg()
         update = types.SimpleNamespace(message=msg, effective_user=user,
                                        effective_chat=types.SimpleNamespace(type="private", id=user.id))
         await _unwrap(c.start_cmd)(update, types.SimpleNamespace(args=[], user_data={}, bot=object()), db_session=None)
-        _assert_escaped(msg.sent)
+        _assert_escaped(msg.sent, expect_escaped=expect_name)
+        if not expect_name:
+            assert "لم يبدأ الاستخدام بعد" in msg.sent[0] and P not in msg.sent[0] and E not in msg.sent[0]
 
 
 @pytest.mark.asyncio
@@ -412,7 +417,7 @@ async def test_registered_find_analysts_command_receives_its_injections(monkeypa
     active = types.SimpleNamespace(is_active=True)
     monkeypatch.setattr("capitalguard.interfaces.telegram.auth.get_db_user", lambda *a, **k: active)
     await c.find_analysts_cmd(update, types.SimpleNamespace(args=[]))  # empty real population
-    assert any("لا توجد ملفات" in sent for sent in msg.sent), "command never reached its guarded body"
+    assert any("لا محللين مطابقين" in sent for sent in msg.sent), "command never reached its guarded body"
 
     # Non-empty path through the same real guards against a REAL population: no mocked discovery.
     analyst = _mk_analyst(db_session, 434343, "Guarded Analyst")
@@ -483,7 +488,7 @@ async def test_find_analysts_shows_unknown_counts_from_a_real_population(db_sess
     text = "\n".join(msg.sent)
     assert "Real Analyst" in text
     assert "نسبة الفوز: 100.0% من 1 مغلقة مقاسة" in text  # contract ratio with its declared denominator
-    assert "تنتظر: 1" in text  # the pending record is named, never dropped
+    assert "تنتظر التفعيل: 1" in text  # the pending record is named, never dropped
     assert "سجلات غير مصنفة" not in text  # no unknowns in this population, no line
     assert "Drawdown" not in text  # no legacy-engine metrics alongside the contract
 
@@ -514,7 +519,7 @@ async def test_compare_analyst_includes_channels_without_closed_legacy_records(d
                                          types.SimpleNamespace(args=[identity]),
                                          db_session=db_session, db_user=None)
     text = "\n".join(msg.sent)
-    assert "CH-CLOSED" in text and "CH-ACTIVE" in text  # the active-only channel does not disappear
+    assert "ClosedChan" in text and "ActiveChan" in text  # the active-only channel does not disappear
 
 
 @pytest.mark.anyio
@@ -543,7 +548,7 @@ async def test_find_analysts_ranks_by_the_contract_not_a_legacy_top10(db_session
                                        db_session=db_session, db_user=None)
     text = "\n".join(msg.sent)
     assert "Contract Best" in text, "the contract-best analyst was pre-filtered by a legacy top-10"
-    assert text.index("Contract Best") < text.index("Legacy Peer 0")  # contract ranking puts it first
+    assert "Legacy Peer" in text and text.index("Contract Best") < text.index("Legacy Peer")
 
 
 @pytest.mark.anyio
@@ -598,5 +603,5 @@ async def test_compare_analyst_selection_applies_the_same_filters_as_the_summary
                                          types.SimpleNamespace(args=[identity, "asset=ETHUSDT"]),
                                          db_session=db_session, db_user=None)
     text = "\n".join(msg.sent)
-    assert "CH-ETH" in text
-    assert "CH-BTC" not in text  # out-of-scope channel: one population, same filters
+    assert "EthChan" in text
+    assert "BtcChan" not in text  # out-of-scope channel: one population, same filters
