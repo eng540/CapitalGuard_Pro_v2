@@ -63,20 +63,20 @@ export function IntakeBatchView({ batch, report, onRefresh }: { batch: IntakeBat
     ? batch.items.filter(item => item.semantic_status === "INCOMPLETE" || item.semantic_status === "CONFLICT").length
     : "غير متاح";
   return <div className="mt-5 rounded-2xl border border-white/10 bg-slate-950/40 p-2 sm:p-4">
-    <div className="flex flex-wrap items-center justify-between gap-3"><div><p className="text-xs text-cyan-200">نتيجة الدفعة التاريخية{batch.created_at ? ` · أُنشئت ${new Date(batch.created_at).toLocaleString("en-GB", {timeZone: "Asia/Aden", hourCycle: "h23"})} بتوقيت عدن` : ""}</p><p className="mt-1 text-sm text-muted-foreground">{single ? "رسالة واحدة" : total === null ? "عدد رسائل الدفعة غير متاح" : `دفعة من ${total} رسائل`} · عولج {processed} · تغيّر {changed} · يحتاج إكمال {needsReview}</p></div><div className="flex max-w-full flex-wrap items-center gap-2"><StatusPill value={batch.status} label={humanStatus(batch.status)}/>{result && <StatusPill value={batch.result_status} label={result}/>}<Button type="button" variant="outline" size="sm" onClick={onRefresh}><RefreshCw className="ml-2 h-3.5 w-3.5"/>تحديث النتائج</Button><a href={historicalSessionPath(batch.id)} className="inline-flex items-center rounded-md border border-white/10 px-2.5 py-1.5 text-xs text-cyan-100 transition hover:border-cyan-300/40 hover:bg-cyan-300/10"><ExternalLink className="ml-1.5 h-3.5 w-3.5"/>فتح الجلسة</a></div></div>
+    <div className="flex flex-wrap items-center justify-between gap-3"><div><p className="text-xs text-cyan-200">نتيجة الدفعة التاريخية{batch.created_at ? ` · أُنشئت ${new Date(batch.created_at).toLocaleString("en-GB", {timeZone: "Asia/Aden", hourCycle: "h23"})} بتوقيت عدن` : ""}</p><p className="mt-1 text-sm text-muted-foreground">{single ? "رسالة واحدة" : total === null ? "عدد رسائل الدفعة غير متاح" : `دفعة من ${total} رسائل`}</p></div><div className="flex max-w-full flex-wrap items-center gap-2"><StatusPill value={batch.status} label={humanStatus(batch.status)}/>{result && <StatusPill value={batch.result_status} label={result}/>}<Button type="button" variant="outline" size="sm" onClick={onRefresh}><RefreshCw className="ml-2 h-3.5 w-3.5"/>تحديث النتائج</Button><a href={historicalSessionPath(batch.id)} className="inline-flex items-center rounded-md border border-white/10 px-2.5 py-1.5 text-xs text-cyan-100 transition hover:border-cyan-300/40 hover:bg-cyan-300/10"><ExternalLink className="ml-1.5 h-3.5 w-3.5"/>فتح الجلسة</a></div></div>
     {report ? <Button type="button" size="sm" variant="outline" className="mt-3 border-violet-400/25 text-violet-100" onClick={() => {
       resultSection.current?.focus({ preventScroll: true });
       resultSection.current?.scrollIntoView?.({ block: "start" });
     }}>اذهب إلى نتيجة التدقيق</Button> : null}
     {report ? <section ref={resultSection} tabIndex={-1} className="mt-4 scroll-mt-40 rounded-xl border border-violet-400/15 bg-violet-400/[.035] p-2 sm:p-4" aria-label="نتيجة التدقيق التاريخي">
       <div className="flex flex-wrap items-center justify-between gap-2"><h3 className="text-sm font-medium text-violet-100">نتيجة التدقيق التاريخي</h3><span className="rounded-lg bg-violet-400/10 px-2 py-1 text-[11px] text-violet-100">{humanNextAction(report.next_action)}</span></div>
-      <div className="mt-3 grid gap-2 text-xs text-muted-foreground sm:grid-cols-4"><span>سجلات الأدلة: {displayCount(report.counts?.evidence_records)}</span><span>إشارات مستخرجة: {displayCount(report.counts?.historical_signals)}</span><span>أحداث المحاكاة: {displayCount(report.counts?.replay_events)}</span><span>أحداث موثقة: {displayCount(report.counts?.verified_replay_events)}</span></div>
       {report.signals?.length ? <div className="mt-4 space-y-2">{report.signals.map(signal => {
         const view = normalizeSignal(signal);
         const canRetry = view.replay_status === "REPLAY_PARTIAL" && Number.isSafeInteger(view.receipt_id) && view.receipt_id != null && view.receipt_id > 0;
         return <ReplayResult key={view.public_ref} view={view} singleSignal={report.signals?.length === 1} retryPending={retryReplay.isPending}
           retry={canRetry ? () => retryReplay.mutate({ receiptId: view.receipt_id! }) : undefined} />;
       })}</div> : null}
+      <div className="mt-3 grid gap-2 text-xs text-muted-foreground sm:grid-cols-4"><span>سجلات الأدلة: {displayCount(report.counts?.evidence_records)}</span><span>إشارات مستخرجة: {displayCount(report.counts?.historical_signals)}</span><span>أحداث المحاكاة: {displayCount(report.counts?.replay_events)}</span><span>أحداث موثقة: {displayCount(report.counts?.verified_replay_events)}</span></div>
     </section> : null}
     <div className="mt-4 rounded-xl border border-cyan-400/15 bg-cyan-400/[.035] p-4"><p className="text-sm font-medium text-cyan-100">ماذا عمل النظام؟</p><p className="mt-2 text-xs leading-6 text-cyan-50/80">استلم النظام {single ? "الرسالة" : "الرسائل"}، حفظ زمن المصدر والهوية، استخرج القيم، ثم أوضح ما اكتمل وما يحتاج استكمالًا بسيطًا. لا يتم إنشاء توصية أو صفقة حية من هذه الشاشة.</p><div className="mt-3 grid gap-2 text-xs text-muted-foreground sm:grid-cols-5"><span>المستلم: {displayCount(batch.total_records)}</span><span>عولج: {processed}</span><span>تغيّر: {changed}</span><span>يحتاج إكمال: {needsReview}</span><span>مكرر/مرفوض: {displayCount(batch.rejected_records)}</span></div></div>
     <div className="mt-4 space-y-3">{batch.items.map(item => <ExtractedItemCard key={item.id} batchId={batch.id} item={item} correctionsOpen={["DRY_RUN", "REVIEW_REQUIRED"].includes(batch.status)} onSaved={onRefresh}/>)}</div>
@@ -335,6 +335,12 @@ function qualifiedHeadline(view: ReturnType<typeof normalizeSignal>): string {
   const pct = (v: unknown) => v == null || v === "" || !Number.isFinite(Number(v)) ? null : `${Number(v) >= 0 ? "+" : ""}${Number(v).toFixed(2)}%`;
   if (!q) return "لا نتيجة مؤهلة بعد";
   const status = String(q.status ?? view.lifecycle_status ?? "").toUpperCase();
+  // Fail closed in the headline itself: a partial/running/failed governing
+  // replay or partial coverage never stands under a final closed title.
+  if (status === "NOT_QUALIFIED" || !["COMPLETED", "COMPLETED_UNVERIFIABLE"].includes(view.replay_status ?? "")
+      || view.coverage_status !== "FULL")
+    return status === "CLOSED_UNVERIFIABLE" ? "إغلاق غير مؤكد الترتيب · لا نتيجة نهائية"
+      : "لا نتيجة نهائية بعد · المحاكاة الحاكمة غير مكتملة أو تغطيتها جزئية";
   const value = pct(q.pnl_pct), realized = pct(q.realized_pct), residual = pct(q.residual_pct);
   if (status === "NOT_ENTERED" || status === "STOP_BEFORE_ENTRY") return "لم يصل السعر إلى الدخول · لا نتيجة";
   if (status === "CLOSED_UNVERIFIABLE" || status === "AMBIGUOUS") return `إغلاق غير مؤكد الترتيب${value ? ` · المحقّق الجزئي ${value}` : ""}${residual && residual !== "+0.00%" ? ` · المتبقي ${residual.replace("+", "")} غير محسوم` : ""}`;

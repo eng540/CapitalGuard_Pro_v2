@@ -122,8 +122,12 @@ def qualified_title(candidate: Mapping[str, Any] | Any, replay: Mapping[str, Any
     elif status in {"NOT_ENTERED", "STOP_BEFORE_ENTRY"} or availability == "NOT_ENTERED":
         result = "لم يصل السعر إلى الدخول · لا نتيجة"
     elif status == "CLOSED_UNVERIFIABLE" or replay_status == "COMPLETED_UNVERIFIABLE":
-        result = "مغلقة · تعذر التحقق الكامل من ترتيب الأحداث" + \
-            (f" · النتيجة المقاسة {value}" if value else " · لا نتيجة نهائية")
+        result = "مغلقة · تعذر التحقق الكامل من ترتيب الأحداث"
+        if realized_share not in (None, "0%"):
+            result += f" · أُغلق {realized_share}"
+        result += f" · المحقّق {value}" if value else " · لا نتيجة نهائية"
+        if residual not in (None, "0%"):
+            result += f" · المتبقي {residual} غير محسوم"
     elif status.startswith("CLOSED"):
         reason = {"CLOSED_TARGETS": "بتحقيق الأهداف", "CLOSED_STOP": "عند وقف الخسارة"}.get(status, "")
         result = f"مغلقة كلياً {reason} · النتيجة {value}".replace("  ", " ") if value else \
@@ -151,12 +155,24 @@ def qualified_title(candidate: Mapping[str, Any] | Any, replay: Mapping[str, Any
     return f"<b>{escape(identity)} — {escape(result)}</b>"
 
 
-def market_correction_line(assumed_market: Any) -> str:
-    """Declared assumption + correction path, below the main identity."""
-    label = {"SPOT": "Spot", "FUTURES": "Futures"}.get(str(assumed_market or "").upper())
+def market_correction_line(assumed_market: Any, stated_market: Any = None) -> str:
+    """Actual measured series vs stated market, below the main identity.
+
+    A stated market is never denied: when the measured series differs
+    (fallback/reuse), both are named; only a truly unstated market is
+    called unstated."""
+    labels = {"SPOT": "فوري Spot", "FUTURES": "العقود الآجلة Futures"}
+    label = labels.get(str(assumed_market or "").upper())
+    stated = labels.get(str(stated_market or "").upper())
+    if label and stated and stated != label:
+        return (f"سوق المحاكاة: {label} · السوق المعلن في المصدر: {stated}؛ "
+                "قيس على سلسلة المحاكاة هذه لا على السوق المعلن، فالنتيجة مؤهلة بهذا الفرق. "
+                "صحّح السوق من «بطاقة يدوية موثقة» فيُعاد القياس على السوق الصحيح.")
     if label:
-        return (f"السوق غير مذكور في المصدر؛ قيس على {label} افتراضاً معلناً لا حقيقة مذكورة. "
+        return (f"سوق المحاكاة: {label} · السوق غير مذكور في المصدر؛ قيس على {label.split()[-1]} افتراضاً معلناً لا حقيقة مذكورة. "
                 "إن كان السوق غير ذلك صحّحه من «بطاقة يدوية موثقة» فيُعاد القياس على السوق الصحيح.")
+    if stated:
+        return f"السوق المعلن في المصدر: {stated}."
     return ("السوق غير مذكور في المصدر، فلا يُفترض سوق في النتيجة. "
             "صحّحه من «بطاقة يدوية موثقة» ليُقاس على السوق الصحيح.")
 

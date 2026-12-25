@@ -126,5 +126,19 @@ describe("Forward Results Inspector F qualified face", () => {
     const text = container.textContent ?? "";
     expect(text.indexOf("نتيجة التدقيق التاريخي")).toBeLessThan(text.indexOf("ماذا عمل النظام؟"));
     expect(screen.queryByText("HB-7")).toBeNull();  // no batch ref on the face
+    expect(text.indexOf("نشطة جزئياً")).toBeLessThan(text.indexOf("سجلات الأدلة"));
+    expect(text.indexOf("نشطة جزئياً")).toBeLessThan(text.indexOf("عولج:"));
+  });
+
+  it("never headlines a partial or failed governing replay as closed", () => {
+    const closed = { status: "CLOSED_TARGETS", pnl_pct: "10.00", residual_pct: "0.00", realized_pct: "100.00" };
+    for (const [replay_status, coverage_status] of [["REPLAY_PARTIAL", "GAPPED"], ["RUNNING", "FULL"], ["FAILED", "FULL"]]) {
+      const { container, unmount } = render(<IntakeBatchView batch={batch} report={{ ...report,
+        signals: [{ ...signal, side: "LONG", replay_status, coverage_status, qualified_result: closed }] }}
+        onRefresh={vi.fn()}/>);
+      expect(container.textContent).not.toContain("مغلقة كلياً");
+      expect(container.textContent).toContain("لا نتيجة نهائية بعد");
+      unmount();
+    }
   });
 });

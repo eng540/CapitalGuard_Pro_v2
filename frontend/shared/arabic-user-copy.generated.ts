@@ -21,7 +21,7 @@ export const replayCoverageCopy = {
 export const replayEventCopy = {
   "heading": "سجل أحداث المحاكاة",
   "explanation": "يعرض ما سجلته المحاكاة على أسعار سابقة. لا يعني تنفيذ تداول حقيقي.",
-  "timeLabel": "وقت الحدث (UTC)",
+  "timeLabel": "وقت الحدث بتوقيت عدن",
   "unknownTime": "وقت الحدث غير متاح",
   "priceLabel": "السعر عند الحدث",
   "returnLabel": "النتيجة المسجلة عند الحدث",

@@ -51,16 +51,18 @@ def test_tracked_reminder_never_prints_row_id_or_raw_status():
 
 
 def test_batch_summary_shows_qualified_ref_or_unavailable_never_numeric_id():
+    # F face: no batch reference at all on the face — neither qualified,
+    # raw, nor numeric/internal; identity stays in the record.
     from capitalguard.interfaces.telegram.presentation_adapter import build_batch_summary
 
     numeric = build_batch_summary(
         {"review_state": "DRY_RUN", "review_batch_id": 4242}, contract={"unavailable": True})
-    assert "4242" not in numeric.text and UNAVAILABLE in numeric.text
+    assert "4242" not in numeric.text and "مرجع" not in numeric.text
 
     qualified = build_batch_summary(
         {"review_state": "DRY_RUN", "review_batch_ref": QUALIFIED_BATCH},
         contract={"unavailable": True})
-    assert QUALIFIED_BATCH in qualified.text
+    assert QUALIFIED_BATCH not in qualified.text and "مرجع" not in qualified.text
 
 
 def test_log_review_text_is_arabic_without_raw_enum():

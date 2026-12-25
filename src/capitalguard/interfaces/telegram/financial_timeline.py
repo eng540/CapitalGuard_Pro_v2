@@ -79,7 +79,9 @@ def _event_line(event: Any) -> str:
     if timestamp is None:
         line += f" · {copy['unknownTime']}"
     else:
-        line += f" · {copy['timeLabel']}: <code>{timestamp:%Y-%m-%d %H:%M:%S}</code>"
+        from datetime import timedelta
+        aden = timestamp.astimezone(timezone(timedelta(hours=3)))  # Asia/Aden, one named clock
+        line += f" · {copy['timeLabel']}: <code>{aden:%Y-%m-%d %H:%M:%S}</code>"
     if price is not None:
         line += f" · {copy['priceLabel']}: <code>{_text(price)}</code>"
     if pnl is not None:

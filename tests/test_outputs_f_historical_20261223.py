@@ -156,3 +156,44 @@ def test_empty_batch_is_named_no_sample_never_zero_of_zero():
     view = build_batch_summary({"total_records": 0}, contract=contract)
     assert "لا عينة" in view.text
     assert "0 من 0" not in view.text and "مغلقة مقاسة: 0" not in view.text
+
+
+def test_unverifiable_partial_title_names_realized_and_residual():
+    m = _measurement(status="CLOSED_UNVERIFIABLE", value="5.00", residual="50.00", realized="50.00")
+    view = _card({"measurement": m, "replay_status": "COMPLETED_UNVERIFIABLE"})
+    first = view.text.splitlines()[0]
+    assert "أُغلق 50%" in first and "المحقّق +5.00%" in first
+    assert "المتبقي 50% غير محسوم" in first and "نشطة" not in first
+
+
+def test_stated_market_never_denied_on_fallback_series():
+    cand = dict(CAND, market="SPOT", market_source="STATED")
+    view = _card({"measurement": _measurement(), "replay_status": "COMPLETED",
+                  "assumed_market": "FUTURES", "market_fallback": True}, cand=cand)
+    assert "السوق المعلن في المصدر: فوري Spot" in view.text
+    assert "سوق المحاكاة: العقود الآجلة Futures" in view.text
+    assert "السوق غير مذكور في المصدر" not in view.text
+
+
+def test_web_qualified_envelope_scoped_to_governing_replay():
+    # Verified activation in run 1 + inferred target in run 2 must never
+    # combine into an official +10% closed result with denominator 1.
+    import types
+    from decimal import Decimal
+    from capitalguard.application.services.historical_web_intake_service import (
+        HistoricalWebIntakeService)
+    signal = types.SimpleNamespace(entry=Decimal("100"), stop_loss=Decimal("90"), side="LONG",
+                                   targets=[{"price": "110", "close_percent": 100}])
+    def ev(run, kind, status, price):
+        return types.SimpleNamespace(replay_run_id=run, event_type=kind, replay_status=status,
+                                     event_timestamp=None, price=Decimal(price), event_data=None)
+    run2 = types.SimpleNamespace(id=2, status="COMPLETED", coverage_status="FULL")
+    events = [ev(1, "ACTIVATED", "VERIFIED", "100"), ev(2, "TP1", "INFERRED", "110")]
+    q = HistoricalWebIntakeService._qualified_result(signal, events, run2)
+    assert q["status"] == "CLOSED_UNVERIFIABLE" and q["denominator"] == 0
+    assert q.get("pnl_pct") is None
+    # Partial coverage / unfinished governing replay fail closed too.
+    partial = types.SimpleNamespace(id=2, status="COMPLETED", coverage_status="GAPPED")
+    assert HistoricalWebIntakeService._qualified_result(signal, events, partial)["status"] == "NOT_QUALIFIED"
+    running = types.SimpleNamespace(id=2, status="RUNNING", coverage_status="FULL")
+    assert HistoricalWebIntakeService._qualified_result(signal, events, running)["status"] == "NOT_QUALIFIED"

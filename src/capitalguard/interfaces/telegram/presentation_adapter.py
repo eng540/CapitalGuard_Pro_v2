@@ -714,7 +714,10 @@ def build_single_result_card(
                  source_line(source_title, source_timestamp), ""]
         lines.extend(_kept)
         if _assumed_market or not _value(candidate, "market"):
-            lines.append(market_correction_line(_assumed_market or replay.get("assumed_market")))
+            _declared = _value(candidate, "market") if _value(
+                candidate, "market_source") not in {"ASSUMED", "POLICY_DEFAULT"} else None
+            lines.append(market_correction_line(
+                _assumed_market or replay.get("assumed_market"), stated_market=_declared))
     else:
         lines = [base.text]
     duplicate = bool(replay.get("duplicate")) or str(replay.get("status") or "").upper() == "ALREADY_REGISTERED" or bool(_value(candidate, "_duplicate_resolution"))
@@ -967,6 +970,7 @@ def _c_contract_lines(contract: Mapping[str, Any]) -> list[str]:
     lines = ["", "<b>نتيجة الدفعة ومصير مدخلاتها:</b>"]
     if not inputs.get("received"):
         lines.append("لا عينة: لم تُستلم عناصر في هذه الدفعة، فلا نتيجة ولا مقام.")
+        lines.append("لا تُعرض نسبة فوز: لا نتائج مغلقة مقاسة.")
         return lines
     lines.append(f"المدخلات المستلمة: {_text(inputs.get('received'))}")
     bucket_parts = [
@@ -981,8 +985,10 @@ def _c_contract_lines(contract: Mapping[str, Any]) -> list[str]:
         lines.append(f"⚠️ مدخلات لم تُحسم في التصنيف: {_text(inputs.get('unaccounted'))}")
     denominator = outcome.get("denominator")
     if denominator is not None:
-        if denominator.get("count"):
-            lines.append(f"مقام معدل الفوز: {_text(denominator.get('count'))} نتيجة مغلقة مقاسة (مستقل عن عدد المستلمة)")
+        # Declared denominator honesty: a zero denominator with named
+        # exclusions is information, not a zero-as-result (empty batch
+        # above is the no-sample case).
+        lines.append(f"مقام معدل الفوز: {_text(denominator.get('count'))} نتيجة مغلقة مقاسة (مستقل عن عدد المستلمة)")
         excluded = denominator.get("excluded") or {}
         exclusion_labels = {"duplicate": "مكررة سبق تسجيلها", "extraction_failed": "تعذر استخراجها",
                             "incomplete": "دون نتيجة مكتملة", "active": "نشطة ولم تُغلق"}
