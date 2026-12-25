@@ -316,6 +316,7 @@ class AlertService:
                 task.get_name(),
                 type(exc).__name__,
             )
+            self._guard_stopped_at = time.monotonic()
             loop = self._bg_loop
             if loop is not None and loop.is_running():
                 loop.stop()
@@ -504,6 +505,38 @@ class AlertService:
                     rows.append({'cohort': cohort, 'id': row['id'], 'market': 'Spot',
                                  'status': str(getattr(state, 'value', state)), 'kind': kind})
         return generation, sorted(rows, key=lambda row: (row['cohort'], row['id']))
+
+    def monitoring_health(self) -> dict:
+        """One governing health source, separate evidence: stream
+        freshness from routed ticks; guard liveness from the actual
+        background thread/loop/routing task — never inferred from
+        tick silence.  No first tick is unknown, named as such."""
+        now = time.monotonic()
+        started = getattr(self, "_started_mono", None)
+        uptime = (now - started) if started else None
+        stream_age = self.last_tick_age_seconds()
+        if stream_age is None:
+            stream_state, stream_age = "unknown_no_tick", uptime
+        else:
+            stream_state = "known"
+        thread = getattr(self, "_bg_thread", None)
+        loop = getattr(self, "_bg_loop", None)
+        routing = getattr(self, "_routing_task", None)
+        if thread is None and started is None:
+            guard_state, guard_age = "unknown", uptime
+        elif (thread is not None and thread.is_alive()
+              and (loop is None or loop.is_running())
+              and (routing is None or not routing.done())):
+            guard_state, guard_age = "running", 0.0
+        else:
+            stopped_at = getattr(self, "_guard_stopped_at", None)
+            guard_state = "stopped"
+            guard_age = (now - stopped_at) if stopped_at else uptime
+        return {"price_stream_age_seconds": stream_age,
+                "price_stream_state": stream_state,
+                "guard_age_seconds": guard_age,
+                "guard_state": guard_state,
+                "uptime_seconds": uptime}
 
     def last_tick_age_seconds(self) -> Optional[float]:
         """Seconds since the last routed price tick; None if no tick yet."""

@@ -115,15 +115,18 @@ async def admin_panel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         from capitalguard.infrastructure.db.models import AnalystUpgradeRequest
         from capitalguard.infrastructure.db.uow import session_scope as _scope
         with _scope() as _s:
-            _pending = (_s.query(AnalystUpgradeRequest)
-                        .filter(AnalystUpgradeRequest.status == "pending")
-                        .order_by(AnalystUpgradeRequest.id).all())
-            if _pending:
-                text += "\n\n<b>طلبات ترقية معلقة</b>\n" + "\n".join(
-                    f"طلب ترقية من حساب متداول — يبقى حتى قرارك بالموافقة أو الرفض بسبب مسجل يصل صاحبه."
-                    for _ in _pending)
+            _pending_count = (_s.query(AnalystUpgradeRequest)
+                              .filter(AnalystUpgradeRequest.status == "pending").count())
+        if _pending_count:
+            text += (f"\n\n<b>طلبات ترقية معلقة: {_pending_count}</b>\n"
+                     "كل طلب باسمه وزرّي قراره في /upgrade_requests — "
+                     "يبقى حتى قرارك بالموافقة أو الرفض بسبب مسجل يصل صاحبه.")
+        else:
+            text += "\n\n<b>طلبات ترقية معلقة:</b> لا طلبات معلقة."
     except Exception as exc:
         log.warning("pending upgrade read failed: %s", type(exc).__name__)
+        text += ("\n\n<b>طلبات ترقية معلقة:</b> تعذّرت قراءتها الآن — "
+                 "هذا ليس إثباتاً لعدم وجودها؛ راجع /upgrade_requests.")
     if not role_menu.is_test_menu_update(update):
         await update.message.reply_html(text)
         return
@@ -545,7 +548,7 @@ async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 "✅ تم إنشاء النسخة الاحتياطية وحفظها على السيرفر.\n"
                 f"⚠️ لم يكتمل إرسالها عبر تيليجرام: {_safe_failure_label(e)}. "
                 "إن وصلت أجزاء منها فهي ناقصة؛ لا تستخدمها.\n"
-                "النسخة محفوظة على السيرفر. لا حاجة لإعادة الإنشاء.",
+                f"الملف محفوظ على السيرفر: `{backup_path}`\nلا حاجة لإعادة الإنشاء.",
             )
         except Exception as notify_exc:
             log.error("cmd_backup send-failure notice failed (%s)", type(notify_exc).__name__)
@@ -583,7 +586,7 @@ async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 "✅ تم إنشاء النسخة الاحتياطية وحفظها على السيرفر.\n"
                 f"{delivery_note}"
                 f"{size_note}"
-                "النسخة محفوظة على السيرفر. لا حاجة لإعادة الإنشاء.",
+                f"الملف محفوظ على السيرفر: `{backup_path}`\nلا حاجة لإعادة الإنشاء.",
             )
     except Exception as e:
         # The send result above already stands; only the confirmation
@@ -597,20 +600,20 @@ async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 fallback = (
                     "✅ تم إنشاء النسخة الاحتياطية وحفظها على السيرفر، ولم يكتمل إرسالها عبر تيليجرام: "
                     "وصلت أجزاء ناقصة لا تُستخدم (تعذّرت رسالة التأكيد الأولى).\n"
-                    "النسخة محفوظة على السيرفر. لا حاجة لإعادة الإنشاء."
+                    f"الملف محفوظ على السيرفر: `{backup_path}`\nلا حاجة لإعادة الإنشاء."
                 )
             elif sent in ("UNCERTAIN", "PARTIAL_UNCERTAIN"):
                 fallback = (
                     "✅ تم إنشاء النسخة الاحتياطية وحفظها على السيرفر، وتعذّر تأكد وصولها كاملة "
                     "عبر تيليجرام: قد تكون وصلت أو بقيت ناقصة (تعذّرت رسالة التأكيد الأولى). "
                     "تحقق مما وصلك قبل إعادة الإرسال، ولا تستخدم أجزاء دون بيان الاكتمال.\n"
-                    "النسخة محفوظة على السيرفر. لا حاجة لإعادة الإنشاء."
+                    f"الملف محفوظ على السيرفر: `{backup_path}`\nلا حاجة لإعادة الإنشاء."
                 )
             else:
                 fallback = (
                     "✅ تم إنشاء النسخة الاحتياطية وحفظها على السيرفر، ولم تُرسل عبر تيليجرام "
                     "(تعذّرت رسالة التأكيد الأولى).\n"
-                    "النسخة محفوظة على السيرفر. لا حاجة لإعادة الإنشاء."
+                    f"الملف محفوظ على السيرفر: `{backup_path}`\nلا حاجة لإعادة الإنشاء."
                 )
             await update.message.reply_text(fallback, parse_mode="Markdown")
         except Exception as notify_exc:
@@ -1488,27 +1491,34 @@ async def owner_record_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     import asyncio
     from capitalguard.application.services.owner_operations import owner_record_text
     from capitalguard.infrastructure.db.uow import session_scope
+    page = 1
+    if context.args:
+        try:
+            page = max(1, int(context.args[0]))
+        except (TypeError, ValueError):
+            page = 1
     def _run():
         with session_scope() as s:
-            return owner_record_text(s)
+            return owner_record_text(s, page=page)
     try:
         text = await asyncio.to_thread(_run)
     except Exception as exc:
         log.warning("owner_record failed: %s", type(exc).__name__)
         text = "تعذّرت قراءة السجل الداخلي؛ لم يتغير أي سجل، أعد المحاولة لاحقاً."
-    await update.message.reply_html(text[:3900])
+    await update.message.reply_html(text)
 
 
 async def _owner_ops_sweep_job(context) -> None:
     """Scheduled ops sweep: immediate alarms, hourly grouping, periodic summary."""
     import asyncio
-    from capitalguard.application.services.owner_operations import sweep
+    from capitalguard.application.services.owner_operations import sweep, wake_outbox
     from capitalguard.infrastructure.db.uow import session_scope
     def _run():
         with session_scope() as s:
             return sweep(s)
     try:
         await asyncio.to_thread(_run)
+        wake_outbox()  # after commit: first alarm picked up now
     except Exception as exc:
         log.warning("owner ops sweep failed: %s", type(exc).__name__)
 

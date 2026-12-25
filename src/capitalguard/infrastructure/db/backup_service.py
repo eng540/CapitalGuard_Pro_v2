@@ -795,8 +795,14 @@ class BackupService:
                             result = "PARTIAL" if confirmed else "NOT_SENT"
                         else:
                             # Concatenate into the existing .sql(.gz), verify SHA-256, then use the existing restore workflow.
+                            digest_hex = digest.hexdigest()
+                            cycle_log.info("Backup fingerprint: %s bytes=%d sha256=%s parts=%d",
+                                           file_name, size, digest_hex, count)
                             manifest = ("بيان اكتمال النسخة الاحتياطية\n"
-                                        f"الحجم الكلي {size} بايت\nالأجزاء بالترتيب:\n"
+                                        f"الحجم الكلي {size} بايت\n"
+                                        f"بصمة التحقق SHA-256: {digest_hex}\n"
+                                        "اجمع الأجزاء بالترتيب ثم تحقق من البصمة قبل الاسترجاع.\n"
+                                        "الأجزاء بالترتيب:\n"
                                         + "\n".join(parts) + "\n").encode("utf-8")
                             outcome = await send_document(client, f"{file_name}.complete.txt", manifest,
                                     "اكتمل إرسال النسخة. اجمع الأجزاء بالترتيب كما في بيان الاكتمال قبل الاسترجاع.")

@@ -506,6 +506,11 @@ class PublicationOutboxService:
         self._pickup_trace = (PickupTrace(pickup_trace_lab_channel)
                               if type(pickup_trace_lab_channel) is int and pickup_trace_lab_channel < 0 else None)
 
+    def wake(self) -> None:
+        """Public pickup nudge for durable rows inserted by another
+        governed path (owner ops sweep) after its commit."""
+        self._notify_committed_insert()
+
     def _notify_committed_insert(self) -> None:
         # Core producers share this worker; SQLAlchemy may commit in a worker thread.
         loop, signal = self._worker_loop, self._due_signal

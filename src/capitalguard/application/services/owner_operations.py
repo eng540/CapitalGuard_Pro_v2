@@ -14,7 +14,12 @@ The record itself is never deleted: grouping only counts repeats.
 """
 from __future__ import annotations
 
+import json
+import logging
 import re
+from html import escape
+
+log = logging.getLogger(__name__)
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping, Optional
@@ -101,6 +106,10 @@ class Incident:
     kind: str
     since: datetime
     detail_ar: str = ""
+    # Stable identity of the underlying fact (delivery row / channel queue /
+    # health episode). Polling the same unresolved fact is not a repeat;
+    # a distinct fact of the same kind inside the hour is grouped.
+    key: str = ""
 
     def render(self, *, now: Optional[datetime] = None) -> str:
         now = now or datetime.now(timezone.utc)
@@ -163,12 +172,14 @@ def classify_delivery(row: Any, *, now: Optional[datetime] = None) -> Optional[I
     start = _failure_start(row)
     if start is None:
         return None
+    identity = _get(row, "id")
+    key = f"delivery:{identity}:{start.isoformat()}" if identity is not None else ""
     if _exhausted(row):
-        return Incident("exhausted", start, _where_ar(row))
+        return Incident("exhausted", start, _where_ar(row), key)
     if status in {"PENDING", "RETRY", "PROCESSING", "FAILED"}:
         bound = path_bound_seconds(_get(row, "operation"), status)
         if (now - start).total_seconds() > bound:
-            return Incident("accumulated", start, _where_ar(row))
+            return Incident("accumulated", start, _where_ar(row), key)
     return None
 
 
@@ -178,7 +189,7 @@ def _where_ar(row: Any) -> str:
     what = {"UPDATE": "تحرير بطاقة", "CREATE": "نشر بطاقة", "REPLY": "نشر إشعار حدث",
             "CLOSE": "نشر إشعار إغلاق", "REPLACE": "نشر بطاقة بديلة",
             "FOLLOWER_NOTICE": "إشعار خاص"}.get(operation, "تسليم")
-    return f"{what}" + (f" في قناة «{title}»" if title else "") + " لم يكتمل داخل حده."
+    return f"{what}" + (f" في قناة «{escape(str(title))}»" if title else "") + " لم يكتمل داخل حده."
 
 
 def classify_queue(rows, *, now: Optional[datetime] = None) -> Optional[Incident]:
@@ -198,23 +209,68 @@ def classify_queue(rows, *, now: Optional[datetime] = None) -> Optional[Incident
     age = (now - created).total_seconds()
     if age <= bound:
         return None  # inside its bound (incl. a Retry-After wait) — not stuck
-    if _retry_after_waiting(oldest, now) and age <= bound:
-        return None
+    if _retry_after_waiting(oldest, now):
+        return None  # provider-ordered wait is recorded progress, not a stall
     updated = _dt(_get(oldest, "updated_at")) or created
     progress = (_get(oldest, "attempts") or 0) > 0 or (updated - created).total_seconds() > 1
     if progress:
         return None
-    return Incident("stuck", created, _where_ar(oldest))
+    identity = _get(oldest, "id")
+    key = f"queue:{identity}:{created.isoformat()}" if identity is not None else ""
+    return Incident("stuck", created, _where_ar(oldest), key)
+
+
+def classify_queues(rows, *, now: Optional[datetime] = None) -> list[Incident]:
+    """One stuck incident per destination queue: parallel channels are
+    distinct facts and never collapse into a single alarm."""
+    by_destination: dict[Any, list] = {}
+    for row in rows:
+        by_destination.setdefault(_get(row, "telegram_channel_id"), []).append(row)
+    out = []
+    for destination_rows in by_destination.values():
+        incident = classify_queue(destination_rows, now=now)
+        if incident is not None:
+            out.append(incident)
+    return out
 
 
 def health_incidents(*, price_stream_age_seconds=None, guard_age_seconds=None,
+                     price_stream_state=None, guard_state=None,
                      now: Optional[datetime] = None) -> list[Incident]:
+    """Separate evidence: stream freshness is not guard liveness.
+
+    ``price_stream_state``: known | unknown_no_tick | unknown.
+    ``guard_state``: running | stopped | unknown.  Unknown is named as
+    unknown once past the bound — never silence, never a fabricated
+    outage of the other component."""
     now = now or datetime.now(timezone.utc)
     out = []
-    if price_stream_age_seconds is not None and price_stream_age_seconds > PRICE_STREAM_BOUND_SECONDS:
-        out.append(Incident("price_stream", now - timedelta(seconds=price_stream_age_seconds)))
-    if guard_age_seconds is not None and guard_age_seconds > GUARD_BOUND_SECONDS:
-        out.append(Incident("stall_guard", now - timedelta(seconds=guard_age_seconds)))
+    stream_age = price_stream_age_seconds
+    if stream_age is not None and stream_age > PRICE_STREAM_BOUND_SECONDS:
+        since = now - timedelta(seconds=stream_age)
+        if price_stream_state == "unknown_no_tick":
+            detail = "لم يصل أول سعر بعد منذ بدء المتابعة؛ حالة البث غير معروفة بعد، ولا يُخترع سعر."
+        elif price_stream_state == "unknown":
+            detail = "تعذّرت قراءة حالة بث السعر؛ الحالة غير معروفة، ولا يُدّعى تعطل مؤكد."
+        else:
+            detail = ""
+        out.append(Incident("price_stream", since, detail,
+                            f"health:price_stream:{price_stream_state or 'known'}:{since.isoformat()}"))
+    guard_age = guard_age_seconds
+    if guard_state == "stopped" and guard_age is not None and guard_age > GUARD_BOUND_SECONDS:
+        since = now - timedelta(seconds=guard_age)
+        out.append(Incident("stall_guard", since,
+                            "حلقة المتابعة نفسها لا تعمل؛ هذا دليل الحارس وحده، لا استنتاج من غياب الأسعار.",
+                            f"health:stall_guard:stopped:{since.isoformat()}"))
+    elif guard_state == "unknown" and guard_age is not None and guard_age > GUARD_BOUND_SECONDS:
+        since = now - timedelta(seconds=guard_age)
+        out.append(Incident("stall_guard", since,
+                            "تعذّرت قراءة حالة حلقة المتابعة؛ حالتها غير معروفة، ولا يُدّعى توقف مؤكد.",
+                            f"health:stall_guard:unknown:{since.isoformat()}"))
+    elif guard_state is None and guard_age is not None and guard_age > GUARD_BOUND_SECONDS:
+        since = now - timedelta(seconds=guard_age)
+        out.append(Incident("stall_guard", since, "",
+                            f"health:stall_guard:age:{since.isoformat()}"))
     return out
 
 
@@ -228,54 +284,78 @@ def _admin_id() -> Optional[int]:
 
 def enqueue_incidents(session, incidents, *, now: Optional[datetime] = None,
                       admin_id: Optional[int] = None) -> dict:
-    """First of a kind immediate; repeats inside the hour grouped (counted
-    on the first alarm's record, summarized after the hour by the sweep).
-    Returns {kind: 'immediate'|'grouped'}."""
+    """First distinct fact of a kind immediate; distinct repeats inside
+    the hour grouped once each; polling the same unresolved fact is
+    neither a repeat nor a new alarm after the hour.
+    Returns {kind: 'immediate'|'grouped'|'known'} (immediate wins)."""
     from capitalguard.infrastructure.db.models import PublicationDelivery
     now = now or datetime.now(timezone.utc)
     admin_id = admin_id or _admin_id()
     result = {}
     if not admin_id:
         return result
+    alarms = (session.query(PublicationDelivery)
+              .filter(PublicationDelivery.operation == "DELIVERY_ALERT",
+                      PublicationDelivery.telegram_channel_id == admin_id)
+              .order_by(PublicationDelivery.id).all())
+    firsts = [r for r in alarms if (r.payload_json or {}).get("ops_first")]
+    known_keys = set()
+    for row in firsts:
+        payload = row.payload_json or {}
+        if payload.get("ops_incident_key"):
+            known_keys.add(payload["ops_incident_key"])
+        known_keys.update(payload.get("ops_grouped_keys") or [])
+    rank = {"known": 0, "grouped": 1, "immediate": 2}
+    def note(kind, status):
+        if rank[status] > rank.get(result.get(kind), -1):
+            result[kind] = status
     for incident in incidents:
-        recent = (session.query(PublicationDelivery)
-                  .filter(PublicationDelivery.operation == "DELIVERY_ALERT",
-                          PublicationDelivery.telegram_channel_id == admin_id,
-                          PublicationDelivery.created_at >= now - timedelta(seconds=GROUP_WINDOW_SECONDS))
-                  .order_by(PublicationDelivery.id.desc()).all())
-        first = next((r for r in recent
-                      if (r.payload_json or {}).get("ops_kind") == incident.kind
-                      and (r.payload_json or {}).get("ops_first")), None)
-        if first is not None:
+        key = incident.key or f"{incident.kind}:{incident.since.isoformat()}:{incident.detail_ar}"
+        if key in known_keys:
+            note(incident.kind, "known")
+            continue
+        recent = [r for r in firsts
+                  if (r.payload_json or {}).get("ops_kind") == incident.kind
+                  and (_dt(r.created_at) or now) >= now - timedelta(seconds=GROUP_WINDOW_SECONDS)]
+        if recent:
+            first = recent[-1]
             payload = dict(first.payload_json or {})
-            payload["ops_grouped_count"] = int(payload.get("ops_grouped_count") or 0) + 1
+            grouped_keys = list(payload.get("ops_grouped_keys") or [])
+            grouped_keys.append(key)
+            payload["ops_grouped_keys"] = grouped_keys
+            payload["ops_grouped_count"] = len(grouped_keys)
             first.payload_json = payload
-            result[incident.kind] = "grouped"
+            known_keys.add(key)
+            note(incident.kind, "grouped")
             continue
         bucket = int(now.timestamp()) // int(GROUP_WINDOW_SECONDS)
-        key = f"ops-owner:{admin_id}:{incident.kind}:{bucket}"
-        existing = session.query(PublicationDelivery).filter_by(idempotency_key=key).one_or_none()
+        idem = f"ops-owner:{admin_id}:{incident.kind}:{bucket}:{abs(hash(key)) % 10**12}"
+        existing = session.query(PublicationDelivery).filter_by(idempotency_key=idem).one_or_none()
         if existing is not None:
-            payload = dict(existing.payload_json or {})
-            payload["ops_grouped_count"] = int(payload.get("ops_grouped_count") or 0) + 1
-            existing.payload_json = payload
-            result[incident.kind] = "grouped"
+            note(incident.kind, "known")
+            known_keys.add(key)
             continue
-        session.add(PublicationDelivery(
+        row = PublicationDelivery(
             recommendation_id=None, user_trade_id=None, telegram_channel_id=admin_id,
-            operation="DELIVERY_ALERT", status="PENDING", idempotency_key=key,
+            operation="DELIVERY_ALERT", status="PENDING", idempotency_key=idem,
             payload_json={"text": incident.render(now=now), "priority": 0,
                           "ops_kind": incident.kind, "ops_first": True,
-                          "ops_first_at": now.isoformat(), "ops_grouped_count": 0},
-            next_attempt_at=now, created_at=now, updated_at=now))
-        result[incident.kind] = "immediate"
+                          "ops_incident_key": key,
+                          "ops_first_at": now.isoformat(), "ops_grouped_count": 0,
+                          "ops_grouped_keys": []},
+            next_attempt_at=now, created_at=now, updated_at=now)
+        session.add(row); session.flush()
+        firsts.append(row)
+        known_keys.add(key)
+        note(incident.kind, "immediate")
     session.flush()
     return result
 
 
 def grouped_summaries_due(session, *, now: Optional[datetime] = None,
                           admin_id: Optional[int] = None) -> list[str]:
-    """After the grouping hour, one Arabic summary per kind with repeats."""
+    """After the grouping hour, exactly one Arabic summary per first
+    alarm that grouped distinct repeats."""
     from capitalguard.infrastructure.db.models import PublicationDelivery
     now = now or datetime.now(timezone.utc)
     admin_id = admin_id or _admin_id()
@@ -289,12 +369,13 @@ def grouped_summaries_due(session, *, now: Optional[datetime] = None,
     sent = []
     for row in rows:
         payload = dict(row.payload_json or {})
-        count = int(payload.get("ops_grouped_count") or 0)
+        grouped_keys = payload.get("ops_grouped_keys") or []
+        count = len(grouped_keys) if grouped_keys else int(payload.get("ops_grouped_count") or 0)
         if not payload.get("ops_first") or not count or payload.get("ops_summary_sent"):
             continue
         kind = payload.get("ops_kind")
         text = (f"🚨 <b>إنذار تشغيلي مجمع: {_KIND_AR.get(kind, 'حدث تشغيلي')}</b>\n"
-                f"تكرر {count} مرة إضافية خلال الساعة التالية للإنذار الأول، وجُمعت هنا بدل إغراقك بها.\n"
+                f"وقع {count} حدثاً متميزاً إضافياً من النوع نفسه خلال الساعة التالية للإنذار الأول، وجُمعت هنا بدل إغراقك بها.\n"
                 f"الأثر: {_IMPACT_AR.get(kind, '')}\n"
                 f"الإجراء: {_ACTION_AR.get(kind, '')}")
         key = f"ops-owner-summary:{admin_id}:{kind}:{row.id}"
@@ -315,7 +396,9 @@ def grouped_summaries_due(session, *, now: Optional[datetime] = None,
 # --- owner / analyst read faces (record intact, nothing deleted) ---
 
 def channel_projection_rows(session, *, analyst_id: Optional[int] = None) -> list[dict]:
-    """Per-channel projection state; one channel's failure never hides another."""
+    """Per-channel projection outcomes; one channel's failure never
+    hides another.  A predecessor whose deletion is confirmed is not
+    coexisting; a historically superseded row is not a current failure."""
     from capitalguard.infrastructure.db.models import Channel, PublicationDelivery
     query = session.query(Channel).filter(Channel.is_active.is_(True))
     if analyst_id is not None:
@@ -325,51 +408,97 @@ def channel_projection_rows(session, *, analyst_id: Optional[int] = None) -> lis
         deliveries = (session.query(PublicationDelivery)
                       .filter(PublicationDelivery.telegram_channel_id == channel.telegram_channel_id)
                       .all())
+        deleted_predecessors = set()
+        for d in deliveries:
+            payload = d.payload_json or {}
+            if payload.get("previous_live_outcome") == "deleted" and payload.get("previous_live_delivery_id"):
+                deleted_predecessors.add(payload["previous_live_delivery_id"])
         counts: dict[str, int] = {}
         live_notices: dict[Any, int] = {}
+        failed_terminal = failed_retryable = 0
         for d in deliveries:
+            if str(d.last_error or "").upper() in _SUPERSEDED:
+                continue  # historical, replaced — not a current outcome
             counts[d.status] = counts.get(d.status, 0) + 1
-            if d.operation in {"REPLY", "CLOSE"} and d.status == "SENT" and d.recommendation_id:
+            if d.status == "FAILED":
+                if _exhausted(d):
+                    failed_terminal += 1
+                else:
+                    failed_retryable += 1
+            if (d.operation in {"REPLY", "CLOSE"} and d.status == "SENT"
+                    and d.recommendation_id and d.id not in deleted_predecessors):
                 live_notices[d.recommendation_id] = live_notices.get(d.recommendation_id, 0) + 1
         rows.append({
             "title": channel.title or "قناة بلا اسم",
             "sent": counts.get("SENT", 0), "pending": counts.get("PENDING", 0),
             "retry": counts.get("RETRY", 0), "processing": counts.get("PROCESSING", 0),
-            "failed": counts.get("FAILED", 0),
-            # coexistence: recommendations with more than one sent live notice
+            "failed": failed_terminal, "failed_retryable": failed_retryable,
             "coexisting_references": sum(1 for n in live_notices.values() if n > 1),
         })
     return rows
 
 
-def provider_usage_summary(session) -> dict:
-    """Measured provider usage from recorded audit batches, or explicit null
-    with a named reason — never an invented zero."""
+_PROVIDER_REASON_AR = {
+    "PROVIDER_USAGE_NOT_REPORTED": "المزود لم يبلّغ عن الاستخدام",
+    "PROVIDER_COST_NOT_REPORTED": "المزود لم يبلّغ عن الكلفة",
+    "PROVIDER_COST_CURRENCY_MISMATCH": "عملات الكلفة المسجلة غير موحدة",
+}
+
+
+def provider_usage_summary(session, *, scope_limit: int = 200) -> dict:
+    """Measured provider usage over a declared scope (latest audit
+    batches), or explicit null with a named Arabic reason.  A part is
+    a total only when every batch in scope measured it; a partial sum
+    is labelled partial with its coverage, never presented as total,
+    and unknown is never a fabricated zero."""
     from capitalguard.infrastructure.db.models import HistoricalImportBatch
-    calls = tokens = 0
-    cost = 0.0
-    seen = cost_seen = False
+    batches = (session.query(HistoricalImportBatch)
+               .order_by(HistoricalImportBatch.id.desc()).limit(scope_limit).all())
+    scope = len(batches)
+    parts = {"provider_calls": [], "provider_tokens": [], "provider_cost": []}
+    currencies = set()
     reason = None
-    for batch in session.query(HistoricalImportBatch).order_by(
-            HistoricalImportBatch.id.desc()).limit(200).all():
+    for batch in batches:
         meta = batch.metadata_json or {}
         ai_cost = meta.get("ai_cost") if isinstance(meta, Mapping) else None
         if not isinstance(ai_cost, Mapping):
             continue
-        seen = True
-        if isinstance(ai_cost.get("provider_calls"), int):
-            calls += ai_cost["provider_calls"]
-        if isinstance(ai_cost.get("provider_tokens"), int):
-            tokens += ai_cost["provider_tokens"]
-        if isinstance(ai_cost.get("cost"), (int, float)):
-            cost += float(ai_cost["cost"]); cost_seen = True
+        for field in parts:
+            value = ai_cost.get(field)
+            if isinstance(value, bool):
+                continue
+            if field == "provider_cost":
+                if isinstance(value, (int, float)):
+                    parts[field].append(float(value))
+                    if ai_cost.get("provider_cost_currency"):
+                        currencies.add(ai_cost["provider_cost_currency"])
+            elif isinstance(value, int):
+                parts[field].append(value)
         reason = reason or ai_cost.get("provider_usage_unavailable_reason")
-    if not seen:
-        return {"provider_calls": None, "provider_tokens": None, "cost": None,
-                "unavailable_reason": "لا قياس مزود مسجل بعد؛ يظهر عند أول تدقيق قناة طبيعي"}
-    return {"provider_calls": calls, "provider_tokens": tokens,
-            "cost": round(cost, 6) if cost_seen else None,
-            "unavailable_reason": None if cost_seen else reason}
+    def total(field):
+        values = parts[field]
+        return sum(values) if scope and len(values) == scope else None
+    cost = total("provider_cost")
+    if cost is not None and len(currencies) > 1:
+        cost = None
+        reason = reason or "PROVIDER_COST_CURRENCY_MISMATCH"
+    complete = scope > 0 and all(len(v) == scope for v in parts.values()) and cost is not None
+    return {
+        "scope_batches": scope,
+        "provider_calls": total("provider_calls"),
+        "provider_tokens": total("provider_tokens"),
+        "cost": round(cost, 6) if cost is not None else None,
+        "currency": next(iter(currencies)) if cost is not None and len(currencies) == 1 else None,
+        "partial": {field: {"sum": (round(sum(values), 6) if field == "provider_cost" else sum(values)),
+                            "measured_batches": len(values)}
+                    for field, values in parts.items() if values and len(values) < scope},
+        "complete": complete,
+        "unavailable_reason": (None if complete else
+                               _PROVIDER_REASON_AR.get(reason) or
+                               ("لا دفعات تدقيق مسجلة بعد؛ يظهر القياس عند أول تدقيق قناة طبيعي"
+                                if scope == 0 else
+                                "قياس المزود غير مكتمل في كل دفعات النطاق المعلن")),
+    }
 
 
 def owner_operations_text(session, *, now: Optional[datetime] = None) -> str:
@@ -379,56 +508,93 @@ def owner_operations_text(session, *, now: Optional[datetime] = None) -> str:
     if not rows:
         lines.append("لا قنوات مرتبطة بعد.")
     for row in rows:
-        parts = [f"قناة «{row['title']}»: وصل {row['sent']}"]
+        parts = [f"قناة «{escape(str(row['title']))}»: وصل {row['sent']}"]
         if row["pending"] or row["retry"] or row["processing"]:
             parts.append(f"قيد التسليم {row['pending'] + row['retry'] + row['processing']}")
         if row["failed"]:
-            parts.append(f"تعذر {row['failed']}")
+            parts.append(f"تعذر نهائياً {row['failed']}")
+        if row.get("failed_retryable"):
+            parts.append(f"فشل قابل لإعادة المحاولة {row['failed_retryable']}")
         parts.append(f"إحالات متعايشة {row['coexisting_references']}")
         lines.append(" · ".join(parts))
     usage = provider_usage_summary(session)
-    if usage["provider_calls"] is None:
+    scope = usage["scope_batches"]
+    if scope == 0:
         lines.append(f"قياس المزود: {usage['unavailable_reason']}.")
+    elif usage["complete"]:
+        lines.append(f"قياس المزود في أحدث {scope} دفعة تدقيق: {usage['provider_calls']} استدعاء · "
+                     f"{usage['provider_tokens']} رمز · الكلفة {usage['cost']} {usage['currency'] or ''}.".replace(" .", "."))
     else:
-        cost = f" · الكلفة {usage['cost']}" if usage["cost"] is not None else " · الكلفة غير مقاسة بعد"
-        lines.append(f"قياس المزود: {usage['provider_calls']} استدعاء · "
-                     f"{usage['provider_tokens']} رمز{cost}.")
+        partial_bits = []
+        labels = {"provider_calls": "استدعاء", "provider_tokens": "رمز", "provider_cost": "كلفة"}
+        for field, info in usage["partial"].items():
+            partial_bits.append(f"{labels[field]} مقاس جزئياً {info['sum']} في "
+                                f"{info['measured_batches']} من {scope} دفعة")
+        detail = " · ".join(partial_bits) if partial_bits else "لا قياس مكتمل"
+        lines.append(f"قياس المزود في أحدث {scope} دفعة تدقيق: {detail}؛ "
+                     f"لا مجموع كامل ({usage['unavailable_reason']}).")
     lines.append(f"آخر قراءة {_aden(now)}.")
     return "\n".join(lines)
 
 
-def owner_record_text(session, *, limit: int = 20) -> str:
-    """Admin sees the whole internal record: full events, deleted channel
-    notices with their text, failed attempts, tamper with its context.
-    Read-only — nothing is deleted by viewing."""
+def _record_entries(session) -> list[str]:
+    """Complete retrievable record entries as plain text (escaped at
+    render): every event with type/time/data, failed attempts with
+    reason and text, deleted predecessor notices with their text,
+    tamper/absence with context.  Read-only."""
     from capitalguard.infrastructure.db.models import PublicationDelivery, RecommendationEvent
-    lines = ["<b>السجل الداخلي الكامل</b> (قراءة فقط، لا يُحذف منه شيء)"]
+    entries: list[str] = []
     events = (session.query(RecommendationEvent)
-              .order_by(RecommendationEvent.id.desc()).limit(limit).all())
-    lines.append(f"أحدث الأحداث الكاملة: {len(events)} حدثاً مسجلاً بتسلسله ووقته في السجل.")
-    alarms = (session.query(PublicationDelivery)
-              .filter(PublicationDelivery.operation.in_(
-                  ("DELIVERY_ALERT", "POST_EDIT_ALERT", "POST_ABSENT")))
-              .order_by(PublicationDelivery.id.desc()).limit(limit).all())
-    tamper = [a for a in alarms if a.operation in {"POST_EDIT_ALERT", "POST_ABSENT"}]
-    if tamper:
-        lines.append("عبث وغياب بسياقه:")
-        for a in tamper[:5]:
-            text = str((a.payload_json or {}).get("text") or "")
-            if text:
-                lines.append(text[:600])
-    failed = (session.query(PublicationDelivery)
-              .filter(PublicationDelivery.status == "FAILED")
-              .order_by(PublicationDelivery.id.desc()).limit(limit).all())
-    if failed:
-        lines.append(f"محاولات فاشلة محفوظة: {len(failed)} محاولة بأسبابها في السجل، لم تُحذف.")
-        for d in failed[:5]:
-            text = str((d.payload_json or {}).get("text") or "")
-            if text:
-                lines.append(f"نص إشعار محذوف/متعذر كما سُجل: {text[:400]}")
-    deleted = [a for a in alarms if (a.payload_json or {}).get("previous_live_outcome") == "deleted"]
-    if deleted:
-        lines.append(f"إشعارات قناة حُذفت بعد استبدالها: {len(deleted)}، نصوصها باقية في السجل.")
+              .order_by(RecommendationEvent.id.desc()).all())
+    for event in events:
+        when = _dt(event.event_timestamp)
+        data = json.dumps(event.event_data, ensure_ascii=False, sort_keys=True, default=str)
+        entries.append(f"حدث توصية · النوع: {event.event_type} · "
+                       f"الوقت: {_aden(when) if when else 'غير مسجل'} · البيانات: {data}")
+    deliveries = (session.query(PublicationDelivery)
+                  .order_by(PublicationDelivery.id.desc()).all())
+    by_id = {d.id: d for d in deliveries}
+    for d in deliveries:
+        payload = d.payload_json or {}
+        when = _dt(d.created_at)
+        stamp = _aden(when) if when else "غير مسجل"
+        if d.operation in {"POST_EDIT_ALERT", "POST_ABSENT"}:
+            entries.append(f"{'عبث ببطاقة قناة' if d.operation == 'POST_EDIT_ALERT' else 'غياب منشور مسجل'} · "
+                           f"الوقت: {stamp} · السياق: {payload.get('text') or ''}")
+        if payload.get("previous_live_outcome") == "deleted":
+            previous = by_id.get(payload.get("previous_live_delivery_id"))
+            previous_text = ((previous.payload_json or {}).get("text") if previous else None) or ""
+            entries.append(f"إشعار قناة حُذف بعد استبداله · الوقت: {stamp} · "
+                           f"نص الإشعار المحذوف كما سُجل: {previous_text} · "
+                           f"نص البديل: {payload.get('text') or ''}")
+        if d.status == "FAILED":
+            entries.append(f"محاولة تسليم فاشلة · العملية: {d.operation} · المحاولات: {d.attempts} · "
+                           f"الوقت: {stamp} · سبب الفشل: {d.last_error or 'غير مسجل'} · "
+                           f"النص كما سُجل: {payload.get('text') or ''}")
+    # Chunk long entries so a page never truncates or breaks markup.
+    chunked: list[str] = []
+    for entry in entries:
+        if len(entry) <= 600:
+            chunked.append(entry)
+        else:
+            for index in range(0, len(entry), 600):
+                chunked.append(entry[index:index + 600] + (" …(يتبع)" if index + 600 < len(entry) else ""))
+    return chunked
+
+
+def owner_record_text(session, *, page: int = 1, per_page: int = 4) -> str:
+    """Admin sees the whole internal record, page by page, complete
+    and retrievable.  Read-only — nothing is deleted by viewing."""
+    entries = _record_entries(session)
+    pages = max(1, (len(entries) + per_page - 1) // per_page)
+    page = min(max(1, page), pages)
+    lines = [f"<b>السجل الداخلي الكامل</b> (قراءة فقط، لا يُحذف منه شيء) — صفحة {page} من {pages}"]
+    if not entries:
+        lines.append("لا أحداث ولا محاولات مسجلة بعد.")
+    for entry in entries[(page - 1) * per_page: page * per_page]:
+        lines.append(escape(entry))
+    if page < pages:
+        lines.append(f"الصفحة التالية: /owner_record {page + 1}")
     return "\n".join(lines)
 
 
@@ -490,73 +656,129 @@ def maybe_enqueue_periodic_summary(session, *, now: Optional[datetime] = None,
 
 _price_stream_age_provider: Optional[Callable[[], Optional[float]]] = None
 _guard_age_provider: Optional[Callable[[], Optional[float]]] = None
+_health_provider: Optional[Callable[[], Mapping]] = None
+_health_wired_at: Optional[datetime] = None
+_outbox_waker: Optional[Callable[[], None]] = None
 
 
-def set_health_providers(*, price_stream_age=None, guard_age=None) -> None:
-    """Wired at boot from the live AlertService; absent = honestly unknown,
-    never a fabricated outage or a fabricated healthy."""
-    global _price_stream_age_provider, _guard_age_provider
+def set_health_providers(*, price_stream_age=None, guard_age=None, health=None) -> None:
+    """Wired at boot from the live AlertService: one governing health
+    source with separate stream/guard evidence.  Absent = honestly
+    unknown past the bound, never silence and never fabricated."""
+    global _price_stream_age_provider, _guard_age_provider, _health_provider, _health_wired_at
     if price_stream_age is not None:
         _price_stream_age_provider = price_stream_age
     if guard_age is not None:
         _guard_age_provider = guard_age
+    if health is not None:
+        _health_provider = health
+    _health_wired_at = datetime.now(timezone.utc)
+
+
+def set_outbox_waker(waker) -> None:
+    """Live outbox worker wake, called after the sweep transaction
+    commits so a first alarm is picked up now, not at reconciliation."""
+    global _outbox_waker
+    _outbox_waker = waker
+
+
+def wake_outbox() -> bool:
+    if _outbox_waker is None:
+        return False
+    try:
+        _outbox_waker()
+        return True
+    except Exception as exc:
+        log.warning("owner ops outbox wake failed: %s", type(exc).__name__)
+        return False
 
 
 def sweep(session, *, now: Optional[datetime] = None, admin_id: Optional[int] = None,
-          price_stream_age_seconds=None, guard_age_seconds=None) -> dict:
-    """One ops sweep over the durable outbox + health signals."""
+          price_stream_age_seconds=None, guard_age_seconds=None,
+          price_stream_state=None, guard_state=None) -> dict:
+    """One ops sweep over the durable outbox + health signals.
+
+    Active rows only: terminal/superseded history never consumes the
+    scan window.  Distinct facts (per delivery, per destination queue)
+    stay distinct; exhaustion/tamper/absence already alarmed on their
+    direct durable path are not alarmed a second time here."""
     from capitalguard.infrastructure.db.models import PublicationDelivery
     now = now or datetime.now(timezone.utc)
     rows = (session.query(PublicationDelivery)
-            .filter(PublicationDelivery.status.in_(("PENDING", "RETRY", "PROCESSING", "FAILED")))
-            .order_by(PublicationDelivery.created_at).limit(500).all())
-    # Channel titles for the face; a failing channel never blocks another.
+            .filter(PublicationDelivery.status.in_(("PENDING", "RETRY", "PROCESSING", "FAILED")),
+                    PublicationDelivery.operation != "DELIVERY_ALERT")
+            .order_by(PublicationDelivery.created_at).all())
+    rows = [r for r in rows if str(r.last_error or "").upper() not in _SUPERSEDED]
     titles = {}
     try:
         from capitalguard.infrastructure.db.models import Channel
         titles = {c.telegram_channel_id: c.title for c in session.query(Channel).all()}
-    except Exception:
+    except Exception as exc:
+        log.warning("owner ops channel titles read failed: %s", type(exc).__name__)
         titles = {}
+    # Direct-path alarms already durable for these deliveries.
+    direct_alarmed = set()
+    for (payload,) in (session.query(PublicationDelivery.payload_json)
+                       .filter(PublicationDelivery.operation == "DELIVERY_ALERT").all()):
+        if isinstance(payload, Mapping) and payload.get("alarm_for_delivery_id"):
+            direct_alarmed.add(payload["alarm_for_delivery_id"])
     incidents: list[Incident] = []
-    seen_kinds: set[str] = set()
     for row in rows:
+        if row.id in direct_alarmed and _exhausted(row):
+            continue  # exhaustion already alarmed directly to analyst+owner
         incident = classify_delivery(
             {**{k: getattr(row, k) for k in
-                ("operation", "status", "created_at", "updated_at", "next_attempt_at",
-                 "attempts", "payload_json", "last_error")},
+                ("id", "operation", "status", "created_at", "updated_at", "next_attempt_at",
+                 "attempts", "payload_json", "last_error", "telegram_channel_id")},
              "channel_title": titles.get(row.telegram_channel_id)}, now=now)
-        if incident and incident.kind not in seen_kinds:
-            incidents.append(incident); seen_kinds.add(incident.kind)
-    stuck = classify_queue(rows, now=now)
-    if stuck and stuck.kind not in seen_kinds:
-        incidents.append(stuck)
-    if price_stream_age_seconds is None and _price_stream_age_provider is not None:
+        if incident:
+            incidents.append(incident)
+    incidents.extend(classify_queues(
+        [{**{k: getattr(r, k) for k in
+             ("id", "operation", "status", "created_at", "updated_at", "next_attempt_at",
+              "attempts", "payload_json", "last_error", "telegram_channel_id")},
+          "channel_title": titles.get(r.telegram_channel_id)} for r in rows], now=now))
+    # One governing health source, separate evidence per component.
+    if price_stream_age_seconds is None and guard_age_seconds is None and _health_provider is not None:
         try:
-            price_stream_age_seconds = _price_stream_age_provider()
-        except Exception:
-            price_stream_age_seconds = None
-    if guard_age_seconds is None and _guard_age_provider is not None:
-        try:
-            guard_age_seconds = _guard_age_provider()
-        except Exception:
-            guard_age_seconds = None
-    # Tamper/absence alarms already recorded by the post-edit audit feed
-    # the same grouped owner alarm (their full context stays in the record).
-    try:
-        recent_alerts = (session.query(PublicationDelivery)
-                         .filter(PublicationDelivery.operation.in_(("POST_EDIT_ALERT", "POST_ABSENT")),
-                                 PublicationDelivery.created_at >= now - timedelta(seconds=GROUP_WINDOW_SECONDS))
-                         .order_by(PublicationDelivery.created_at).all())
-        for alert in recent_alerts:
-            kind = "tamper" if alert.operation == "POST_EDIT_ALERT" else "absence"
-            if kind not in seen_kinds:
-                incidents.append(Incident(kind, _dt(alert.created_at) or now))
-                seen_kinds.add(kind)
-    except Exception:
-        pass
+            health = _health_provider() or {}
+            price_stream_age_seconds = health.get("price_stream_age_seconds")
+            price_stream_state = health.get("price_stream_state")
+            guard_age_seconds = health.get("guard_age_seconds")
+            guard_state = health.get("guard_state")
+        except Exception as exc:
+            log.warning("owner ops health provider failed: %s", type(exc).__name__)
+            wired_age = ((now - _health_wired_at).total_seconds()
+                         if _health_wired_at is not None else PRICE_STREAM_BOUND_SECONDS + 1)
+            price_stream_age_seconds = guard_age_seconds = wired_age
+            price_stream_state = guard_state = "unknown"
+    else:
+        if price_stream_age_seconds is None and _price_stream_age_provider is not None:
+            try:
+                price_stream_age_seconds = _price_stream_age_provider()
+            except Exception as exc:
+                log.warning("owner ops stream age provider failed: %s", type(exc).__name__)
+                price_stream_age_seconds = None
+                price_stream_state = "unknown"
+        if guard_age_seconds is None and _guard_age_provider is not None:
+            try:
+                guard_age_seconds = _guard_age_provider()
+            except Exception as exc:
+                log.warning("owner ops guard age provider failed: %s", type(exc).__name__)
+                guard_age_seconds = None
+                guard_state = "unknown"
+        # Cold start / provider silence past the bound is named unknown.
+        if price_stream_age_seconds is None and _health_wired_at is not None:
+            wired_age = (now - _health_wired_at).total_seconds()
+            if wired_age > PRICE_STREAM_BOUND_SECONDS:
+                price_stream_age_seconds = wired_age
+                price_stream_state = price_stream_state or "unknown_no_tick"
     incidents.extend(health_incidents(price_stream_age_seconds=price_stream_age_seconds,
-                                      guard_age_seconds=guard_age_seconds, now=now))
+                                      guard_age_seconds=guard_age_seconds,
+                                      price_stream_state=price_stream_state,
+                                      guard_state=guard_state, now=now))
     result = enqueue_incidents(session, incidents, now=now, admin_id=admin_id)
     grouped = grouped_summaries_due(session, now=now, admin_id=admin_id)
     periodic = maybe_enqueue_periodic_summary(session, now=now, admin_id=admin_id)
-    return {"incidents": result, "grouped_summaries": grouped, "periodic_summary": periodic}
+    return {"incidents": result, "grouped_summaries": grouped,
+            "periodic_summary": periodic, "wake_needed": True}

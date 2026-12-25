@@ -79,9 +79,16 @@ def test_sweep_immediate_arabic_alarm_grouping_hour_no_raw(db_session):
     assert "إنذار تشغيلي" in joined and "الأثر:" in joined and "منذ متى:" in joined
     assert "الإجراء:" in joined and "بتوقيت عدن" in joined
     assert not RAW.search(joined)
-    # Repeat inside the hour: grouped, no second immediate alarm.
+    # Polling the same unresolved facts inside the hour: neither a
+    # repeat nor a second alarm.
     result2 = ops.sweep(db_session, now=NOW + timedelta(minutes=10), admin_id=ADMIN,
                         price_stream_age_seconds=1500)
+    assert result2["incidents"].get("accumulated") == "known"
+    # A distinct fact of the same kind inside the hour: grouped once.
+    _row(db_session, operation="REPLY", status="RETRY", age_seconds=400, attempts=2,
+         channel=-1002, key="g:distinct-repeat")
+    result2 = ops.sweep(db_session, now=NOW + timedelta(minutes=11), admin_id=ADMIN,
+                        price_stream_age_seconds=1560)
     assert result2["incidents"].get("accumulated") == "grouped"
     first = next(a for a in alarms if (a.payload_json or {}).get("ops_kind") == "accumulated")
     assert (first.payload_json or {}).get("ops_grouped_count", 0) >= 1
@@ -141,3 +148,186 @@ def test_owner_record_read_only_full_context(db_session):
     assert "نص إشعار محذوف محفوظ" in text and "لا يُحذف" in text
     # Viewing deleted nothing.
     assert db_session.query(PublicationDelivery).count() == 2
+
+
+def test_sweep_superseded_window_parallel_channels_no_recount_after_hour(db_session):
+    for i in range(500):
+        _row(db_session, operation="REPLY", status="FAILED", age_seconds=10000 + i,
+             attempts=5, key=f"g:superseded:{i}", payload={})
+        db_session.query(PublicationDelivery).filter_by(
+            idempotency_key=f"g:superseded:{i}").update({"last_error": "SUPERSEDED"})
+    _row(db_session, operation="REPLY", status="PENDING", age_seconds=121, attempts=0,
+         channel=-1001, key="g:stuck-a")
+    _row(db_session, operation="REPLY", status="PENDING", age_seconds=121, attempts=0,
+         channel=-1002, key="g:stuck-b")
+    result = ops.sweep(db_session, now=NOW, admin_id=ADMIN)
+    assert result["incidents"].get("accumulated") in {"immediate", "grouped"}
+    assert result["incidents"].get("stuck") in {"immediate", "grouped"}
+    alarms = [a for a in db_session.query(PublicationDelivery)
+              .filter_by(operation="DELIVERY_ALERT", telegram_channel_id=ADMIN).all()
+              if (a.payload_json or {}).get("ops_first")]
+    # Both channels preserved as distinct grouped facts, not dropped.
+    grouped_keys = [k for a in alarms for k in (a.payload_json or {}).get("ops_grouped_keys") or []]
+    first_keys = [(a.payload_json or {}).get("ops_incident_key") for a in alarms]
+    assert len(set(first_keys + grouped_keys)) >= 3
+    # Same facts after the hour: no new first alarms, one summary per kind max.
+    before = len(alarms)
+    ops.sweep(db_session, now=NOW + timedelta(seconds=3601), admin_id=ADMIN)
+    after = [a for a in db_session.query(PublicationDelivery)
+             .filter_by(operation="DELIVERY_ALERT", telegram_channel_id=ADMIN).all()
+             if (a.payload_json or {}).get("ops_first")]
+    assert len(after) == before
+    summaries = [a for a in db_session.query(PublicationDelivery)
+                 .filter_by(operation="DELIVERY_ALERT", telegram_channel_id=ADMIN).all()
+                 if (a.payload_json or {}).get("ops_summary")]
+    assert len(summaries) <= 2
+
+
+def test_health_separate_evidence_and_unknown():
+    live_loop_stale = ops.health_incidents(
+        price_stream_age_seconds=900, price_stream_state="known",
+        guard_age_seconds=0, guard_state="running", now=NOW)
+    assert [i.kind for i in live_loop_stale] == ["price_stream"]
+    cold = ops.health_incidents(
+        price_stream_age_seconds=300, price_stream_state="unknown_no_tick",
+        guard_age_seconds=0, guard_state="running", now=NOW)
+    assert [i.kind for i in cold] == ["price_stream"]
+    assert "غير معروفة" in cold[0].detail_ar
+    stopped = ops.health_incidents(
+        price_stream_age_seconds=900, price_stream_state="known",
+        guard_age_seconds=900, guard_state="stopped", now=NOW)
+    assert [i.kind for i in stopped] == ["price_stream", "stall_guard"]
+    unknown = ops.health_incidents(
+        price_stream_age_seconds=300, price_stream_state="unknown",
+        guard_age_seconds=300, guard_state="unknown", now=NOW)
+    assert all("غير معروفة" in i.detail_ar for i in unknown)
+
+
+def test_provider_unknown_measured_mixed_and_deleted_coexistence(db_session):
+    from capitalguard.infrastructure.db.models import HistoricalImportBatch
+    def batch(ref, ai_cost):
+        db_session.add(HistoricalImportBatch(
+            batch_ref=ref, source_kind="test", manifest_hash="x" * 64,
+            metadata_json={"ai_cost": ai_cost}))
+        db_session.flush()
+    batch("g-unknown", {"provider_calls": None, "provider_tokens": None,
+                        "provider_cost": None, "provider_cost_currency": None,
+                        "provider_usage_unavailable_reason": "PROVIDER_USAGE_NOT_REPORTED"})
+    usage = ops.provider_usage_summary(db_session)
+    assert usage["provider_calls"] is None and usage["cost"] is None
+    assert "لم يبلّغ" in usage["unavailable_reason"]
+    db_session.query(HistoricalImportBatch).delete(); db_session.flush()
+    batch("g-measured", {"provider_calls": 3, "provider_tokens": 100,
+                         "provider_cost": 0.42, "provider_cost_currency": "USD",
+                         "provider_usage_unavailable_reason": None})
+    usage = ops.provider_usage_summary(db_session)
+    assert usage["complete"] and usage["cost"] == 0.42 and usage["currency"] == "USD"
+    assert "0.42 USD" in ops.owner_operations_text(db_session, now=NOW)
+    batch("g-mixed", {"provider_calls": None, "provider_tokens": None,
+                      "provider_cost": None, "provider_cost_currency": None,
+                      "provider_usage_unavailable_reason": "PROVIDER_COST_NOT_REPORTED"})
+    usage = ops.provider_usage_summary(db_session)
+    assert usage["cost"] is None and not usage["complete"]
+    assert usage["partial"]["provider_cost"]["measured_batches"] == 1
+    # Confirmed predecessor deletion is not coexistence; title escaped.
+    owner = User(telegram_user_id=333, user_type="ANALYST", is_active=True)
+    db_session.add(owner); db_session.flush()
+    db_session.add(Channel(analyst_id=owner.id, telegram_channel_id=-1009,
+                           title="قناة & <b>ألف</b>", is_active=True))
+    db_session.flush()
+    first = _row(db_session, operation="REPLY", status="SENT", channel=-1009, key="g:live1")
+    first.recommendation_id = None
+    second = _row(db_session, operation="REPLY", status="SENT", channel=-1009, key="g:live2",
+                  payload={"previous_live_outcome": "deleted",
+                           "previous_live_delivery_id": first.id, "text": "بديل"})
+    # recommendation_id FK: use payload-only check via rows helper instead
+    rows = ops.channel_projection_rows(db_session)
+    assert rows[-1]["coexisting_references"] == 0
+    text = ops.owner_operations_text(db_session, now=NOW)
+    assert "&amp;" in text and "<b>ألف</b>" not in text
+
+
+def test_owner_record_pages_complete_escaped_read_only(db_session):
+    from capitalguard.infrastructure.db.models import Recommendation, RecommendationEvent
+    analyst = User(telegram_user_id=444, user_type="ANALYST", is_active=True)
+    db_session.add(analyst); db_session.flush()
+    rec = Recommendation(analyst_id=analyst.id, asset="BTCUSDT", side="LONG", entry=1, stop_loss=1, targets="[]")
+    db_session.add(rec); db_session.flush()
+    db_session.add(RecommendationEvent(
+        recommendation_id=rec.id, event_type="TARGET_HIT",
+        event_data={"price": "47000", "note": "a & <b>"},
+        event_timestamp=NOW))
+    previous = _row(db_session, operation="REPLY", status="SENT", channel=-1001,
+                    key="g:deleted-prev", payload={"text": "نص الإشعار المحذوف & كامل"})
+    _row(db_session, operation="REPLY", status="SENT", channel=-1001, key="g:deleted-repl",
+         payload={"text": "نص البديل", "previous_live_outcome": "deleted",
+                  "previous_live_delivery_id": previous.id})
+    _row(db_session, operation="REPLY", status="FAILED", channel=-1001, key="g:failed2",
+         attempts=5, payload={"text": "نص فاشل"})
+    db_session.query(PublicationDelivery).filter_by(idempotency_key="g:failed2").update(
+        {"last_error": "TELEGRAM_REFUSED"})
+    db_session.flush()
+    page1 = ops.owner_record_text(db_session, page=1)
+    assert "TARGET_HIT" in page1 and "47000" in page1 and "بتوقيت عدن" in page1
+    assert len(page1) <= 3900
+    all_pages = page1
+    page = 2
+    while f"/owner_record {page}" in all_pages or page == 2:
+        text = ops.owner_record_text(db_session, page=page)
+        all_pages += "\n" + text
+        page += 1
+        if page > 6:
+            break
+    assert "نص الإشعار المحذوف &amp; كامل" in all_pages
+    assert "TELEGRAM_REFUSED" in all_pages
+    assert db_session.query(PublicationDelivery).count() == 3
+
+
+def test_direct_exhaustion_alarm_not_duplicated_and_wake(db_session):
+    row = _row(db_session, operation="REPLY", status="FAILED", age_seconds=900,
+               attempts=5, key="g:exhausted-direct", payload={"confirmed_failures": 5})
+    _row(db_session, operation="DELIVERY_ALERT", status="PENDING", channel=ADMIN,
+         key="g:direct-alarm", payload={"text": "استنفاد", "alarm_for_delivery_id": row.id})
+    result = ops.sweep(db_session, now=NOW, admin_id=ADMIN)
+    assert "exhausted" not in result["incidents"]
+    wakes = []
+    ops.set_outbox_waker(lambda: wakes.append(True))
+    try:
+        assert ops.wake_outbox() is True and wakes == [True]
+    finally:
+        ops.set_outbox_waker(None)
+
+
+def test_admin_panel_upgrade_summary_bounded_and_failure_named(db_session, monkeypatch):
+    import asyncio
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from capitalguard.infrastructure.db import uow
+    from capitalguard.infrastructure.db.models import AnalystUpgradeRequest
+    from capitalguard.interfaces.telegram import admin_commands as ac
+    for i in range(30):
+        db_session.add(AnalystUpgradeRequest(telegram_user_id=1000 + i, status="pending"))
+    db_session.flush()
+    @contextmanager
+    def scope():
+        yield db_session
+    monkeypatch.setattr(uow, "session_scope", scope)
+    monkeypatch.setattr(ac, "_is_admin", lambda chat_id: True)
+    monkeypatch.setattr(ac.role_menu, "is_test_menu_update", lambda update: False)
+    update = SimpleNamespace(effective_chat=SimpleNamespace(id=ADMIN, type="private"),
+                             message=SimpleNamespace(reply_html=AsyncMock()))
+    asyncio.run(ac.admin_panel_cmd(update, SimpleNamespace()))
+    panel = update.message.reply_html.call_args.args[0]
+    assert "طلبات ترقية معلقة: 30" in panel and "/upgrade_requests" in panel
+    assert panel.count("طلب ترقية من حساب متداول") == 0
+    assert len(panel) < 3900
+    @contextmanager
+    def broken_scope():
+        raise RuntimeError("db down")
+        yield
+    monkeypatch.setattr(uow, "session_scope", broken_scope)
+    update.message.reply_html = AsyncMock()
+    asyncio.run(ac.admin_panel_cmd(update, SimpleNamespace()))
+    panel = update.message.reply_html.call_args.args[0]
+    assert "تعذّرت قراءتها" in panel and "ليس إثباتاً لعدم وجودها" in panel
