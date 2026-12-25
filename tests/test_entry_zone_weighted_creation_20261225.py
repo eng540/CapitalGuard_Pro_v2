@@ -225,6 +225,7 @@ def test_cancelled_legs_and_held_evidence_render_on_face():
                 "entry_basis": "100", "funded_share": "40",
                 "cancelled_entry_legs": [1, 2]}),
             SimpleNamespace(event_type="PLAN_EVIDENCE_HELD", event_data={
+                "revision": "telegram-plan:test",
                 "reason": "PLAN_INDIVIDUAL_SEQUENCE_GAP"}),
         ])
     face = build_channel_face_text(rec)
