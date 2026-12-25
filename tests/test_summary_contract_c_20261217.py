@@ -238,7 +238,8 @@ def test_batch_summary_renders_c_ledger_with_declared_denominators():
     assert "المدخلات المستلمة: 8" in text
     assert "أُغلقت بالأهداف 2" in text and "إغلاق يدوي/آخر 1" in text and "نشطة 1" in text
     assert "مدخلات لم تُحسم" in text  # unreconciled inputs are surfaced
-    assert "مغلقة مقاسة: 3 من 4 مغلقة (رابحة 2 · خاسرة 1)"  # F: zero counts suppressed, never a zero-as-result in text
+    assert "مغلقة مقاسة: 3 من 4 مغلقة (رابحة 2 · خاسرة 1)" in text  # F face
+    assert "متعادلة 0" not in text  # F: zero class suppressed, never a zero-as-result
     assert "لا تُعرض نسبة فوز" in text  # gated: no bare ratio
     assert "الأهداف المحققة: 3 من 6 (الأساس: السجلات المفعّلة فقط) · غير قابلة للحكم: 1" in text
     assert "نشطة محققة جزئياً: 1" in text
@@ -263,7 +264,8 @@ def test_batch_summary_without_contract_keeps_intake_counters_only():
     from capitalguard.interfaces.telegram.presentation_adapter import build_batch_summary
     view = build_batch_summary({"total_records": 5, "accepted_records": 3})
     assert "نتيجة الدفعة ومصير مدخلاتها" not in view.text
-    assert "مكتملة القراءة: 3"  # F face wording in view.text
+    assert "مكتملة القراءة: 3" in view.text  # F face wording
+    assert "مكتملة الاستخراج" not in view.text
 
 
 def _orm_rec(analyst_id, status=RecommendationStatus.CLOSED, exit_price=110, entry=100):
@@ -366,7 +368,7 @@ def test_batch_summary_contract_failure_renders_a_named_absence():
                                contract={"contract": "summary_c_v1", "unavailable": True})
     text = view.text
     assert "سجل نتيجة الدفعة غير متاح حاليًا" in text
-    assert "مكتملة القراءة: 3"  # F face wording in text  # intake counters remain
+    assert "مكتملة القراءة: 3" in text  # F face wording; intake counters remain
     assert "المدخلات المستلمة" not in text
 
 

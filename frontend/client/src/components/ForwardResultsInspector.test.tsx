@@ -111,3 +111,20 @@ describe("Forward Results Inspector manual card from Core", () => {
     expect(card.getByText(/مقام يدوي منفصل:/)).toBeTruthy();
   });
 });
+
+describe("Forward Results Inspector F qualified face", () => {
+  afterEach(cleanup);
+  it("leads with the qualified result and scenario, work counters below", () => {
+    const qualified = { ...report, counts: { evidence_records: 1 }, signals: [{ ...signal, side: "LONG",
+      replay_status: "COMPLETED", coverage_status: "FULL", events: 3, verified_events: 3,
+      qualified_result: { status: "OPEN", pnl_pct: "2.50", realized_pct: "50.00", residual_pct: "50.00",
+        availability: "PARTIAL_REALIZED_ONLY",
+        equal_split_scenario: { pnl_pct: "3.75", outside_denominator: true } } }] };
+    const { container } = render(<IntakeBatchView batch={batch} report={qualified} onRefresh={vi.fn()}/>);
+    expect(screen.getByText(/نشطة جزئياً · أُغلق 50\.00% · المحقّق \+2\.50% · المتبقي 50\.00% مفتوح/)).toBeTruthy();
+    expect(screen.getByText(/سيناريو منفصل بتوزيع متساوٍ افتراضي: \+3\.75%.*خارج النتيجة الرسمية والمقام/)).toBeTruthy();
+    const text = container.textContent ?? "";
+    expect(text.indexOf("نتيجة التدقيق التاريخي")).toBeLessThan(text.indexOf("ماذا عمل النظام؟"));
+    expect(screen.queryByText("HB-7")).toBeNull();  // no batch ref on the face
+  });
+});

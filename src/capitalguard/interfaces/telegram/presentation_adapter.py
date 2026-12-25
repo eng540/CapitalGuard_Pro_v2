@@ -667,9 +667,17 @@ def build_single_result_card(
     # The market the result was measured on is a value the trader needs,
     # shown short with no explanation of how it was chosen.
     _replay0 = replay_result or {}
-    _assumed_market = _replay0.get("assumed_market") if (
-        not _value(candidate, "market") or _value(candidate, "market_source") in {"ASSUMED", "POLICY_DEFAULT"}
-        or _replay0.get("market_fallback")) else None
+    # The actual measured series, from whichever path decided it: replay
+    # assumption/fallback, or the candidate's own assumed/policy market.
+    # Header, retained identity and detail must all name this one market.
+    _assumed_market = None
+    if _replay0.get("market_fallback") or not _value(candidate, "market") or \
+            _value(candidate, "market_source") in {"ASSUMED", "POLICY_DEFAULT"}:
+        _assumed_market = _replay0.get("assumed_market")
+    if not _assumed_market and _value(candidate, "market_source") in {"ASSUMED", "POLICY_DEFAULT"}:
+        _assumed_market = _value(candidate, "market")
+    if _assumed_market and str(_assumed_market).upper() not in {"SPOT", "FUTURES"}:
+        _assumed_market = None
     base = build_card(
         candidate,
         temporal_route=temporal_route,
@@ -692,6 +700,11 @@ def build_single_result_card(
         _base_lines = base.text.split("\n")
         _drop = ("<b>تم استخراج", "<b>تم الاستخراج", "<b>تعذر تجهيز", "الحالة:", "المصدر:", "وقت النشر:")
         _kept = [ln for ln in _base_lines if not ln.startswith(_drop)]
+        if _assumed_market:
+            # Retained base identity must not contradict the correction
+            # line (e.g. Futures in identity, measured on Spot fallback).
+            for _lbl in ("فوري \u2066Spot\u2069", "العقود الآجلة \u2066Futures\u2069"):
+                _kept = [ln.replace(f" · {_lbl}", "") for ln in _kept]
         _stated_market = _value(candidate, "market") if (
             _value(candidate, "market") and not _assumed_market
             and _value(candidate, "market_source") not in {"ASSUMED", "POLICY_DEFAULT"}) else None
@@ -741,7 +754,8 @@ def build_single_result_card(
         outcome["exit_price"] = _value(candidate, "exit_price")
     replay_status = str(replay.get("replay_status") or "").upper()
     _failure_reason_shown = False
-    assumed_series = "SPOT" if str(replay.get("assumed_market") or "").upper() == "SPOT" else "FUTURES"
+    assumed_series = str(_assumed_market or replay.get("assumed_market")
+                         or _value(candidate, "market") or "FUTURES").upper()
     series = (_historical_market_label(assumed_series) if historical else
               "السوق الفوري" if assumed_series == "SPOT" else "العقود الآجلة")
     _ez = replay.get("zones")
@@ -951,6 +965,9 @@ def _c_contract_lines(contract: Mapping[str, Any]) -> list[str]:
                 "⚠️ سجل نتيجة الدفعة غير متاح حاليًا؛ لا يُعرض مقام أو نسبة من دون تحقق."]
 
     lines = ["", "<b>نتيجة الدفعة ومصير مدخلاتها:</b>"]
+    if not inputs.get("received"):
+        lines.append("لا عينة: لم تُستلم عناصر في هذه الدفعة، فلا نتيجة ولا مقام.")
+        return lines
     lines.append(f"المدخلات المستلمة: {_text(inputs.get('received'))}")
     bucket_parts = [
         f"{_C_BUCKET_AR.get(key, 'خانة غير متاحة')} {_text(value)}"
@@ -964,7 +981,8 @@ def _c_contract_lines(contract: Mapping[str, Any]) -> list[str]:
         lines.append(f"⚠️ مدخلات لم تُحسم في التصنيف: {_text(inputs.get('unaccounted'))}")
     denominator = outcome.get("denominator")
     if denominator is not None:
-        lines.append(f"مقام معدل الفوز: {_text(denominator.get('count'))} نتيجة مغلقة مقاسة (مستقل عن عدد المستلمة)")
+        if denominator.get("count"):
+            lines.append(f"مقام معدل الفوز: {_text(denominator.get('count'))} نتيجة مغلقة مقاسة (مستقل عن عدد المستلمة)")
         excluded = denominator.get("excluded") or {}
         exclusion_labels = {"duplicate": "مكررة سبق تسجيلها", "extraction_failed": "تعذر استخراجها",
                             "incomplete": "دون نتيجة مكتملة", "active": "نشطة ولم تُغلق"}
@@ -974,8 +992,11 @@ def _c_contract_lines(contract: Mapping[str, Any]) -> list[str]:
     closed_records = measurable.get("closed_records") or 0
     _wl = " · ".join(f"{label} {_text(measurable.get(key))}" for key, label in
                       (("win", "رابحة"), ("loss", "خاسرة"), ("breakeven", "متعادلة")) if measurable.get(key))
-    lines.append(f"مغلقة مقاسة: {_text(measurable.get('count'))} من {_text(closed_records)} مغلقة"
-                 + (f" ({_wl})" if _wl else ""))
+    if closed_records or measurable.get("count"):
+        lines.append(f"مغلقة مقاسة: {_text(measurable.get('count'))} من {_text(closed_records)} مغلقة"
+                     + (f" ({_wl})" if _wl else ""))
+    else:
+        lines.append("لا نتائج مغلقة مقاسة في هذه الدفعة بعد.")
     if measurable.get("basis_mix"):
         lines.append(f"أساس المقاسة: {_c_basis_mix_ar(measurable['basis_mix'])}")
     if inputs.get("reconciled") and eligibility.get("ratios_shown") and measurable.get("count") and measurable.get("win_rate_pct") is not None:
@@ -1063,7 +1084,9 @@ def build_batch_summary(
             lines.append("قراءة تاريخية دون تنفيذ أو تعديل.")
         lines.extend(_c_contract_lines(contract))
         return BatchSummaryView(text="\n".join(lines), reply_markup=_button_markup(actions, callback_data_factory))
-    if processed is not None and total:
+    if not total:
+        lines.append("لا عينة: لم تُستلم عناصر في هذه الدفعة، فلا نتيجة ولا مقام.")
+    elif processed is not None:
         lines.append(f"تمت المعالجة: {_text(processed)} من {_text(total)}")
     else:
         lines.append(f"تم الاستلام: {_text(total)}")

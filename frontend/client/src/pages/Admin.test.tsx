@@ -322,7 +322,8 @@ describe("Historical Inspector interaction", () => {
     expect(reportRefetch).not.toHaveBeenCalled();
     inspectorDetail = {data:{batch},refetch:detailRefetch};
     view.rerender(<Admin/>);
-    expect(inspector.getByText(batch.ref)).toBeTruthy();
+    expect(inspector.getByText(/نتيجة الدفعة التاريخية/)).toBeTruthy();
+    expect(inspector.queryByText(batch.ref)).toBeNull();  // F: no batch ref on the face
     expect(inspector.queryByText("سجلات الأدلة: 99")).toBeNull();
     fireEvent.click(inspector.getByRole("button", {name:"إعادة القراءة"}));
     expect(reportRefetch).toHaveBeenCalledWith({cancelRefetch:false});

@@ -109,8 +109,25 @@ def qualified_title(candidate: Mapping[str, Any] | Any, replay: Mapping[str, Any
     residual = _share(contract.get("residual_pct", measurement.get("residual_pct")))
     realized_share = _share(contract.get("realized_pct", measurement.get("realized_pct")))
 
-    if status in {"NOT_ENTERED", "STOP_BEFORE_ENTRY"} or availability == "NOT_ENTERED":
+    # One eligibility/lifecycle decision for title and detail alike: a
+    # reused mismatched plan, an unverifiable close, or partial coverage
+    # must qualify the first line itself, never only a later caveat.
+    reuse = str(replay.get("record_reuse") or "")
+    coverage = str(replay.get("coverage_status") or "").upper()
+    replay_status = str(replay.get("replay_status") or "").upper()
+    partial_coverage = coverage in {"PARTIAL_WINDOW", "GAPPED", "UNAVAILABLE"} or \
+        replay_status in {"PARTIAL", "PARTIAL_WINDOW", "REPLAY_PARTIAL"}
+    if reuse == "PRE_EXISTING_MATERIALIZATION_PLAN_MISMATCH":
+        result = "لا نتيجة للقراءة الحالية · القياس أدناه لخطة سابقة مختلفة"
+    elif status in {"NOT_ENTERED", "STOP_BEFORE_ENTRY"} or availability == "NOT_ENTERED":
         result = "لم يصل السعر إلى الدخول · لا نتيجة"
+    elif status == "CLOSED_UNVERIFIABLE" or replay_status == "COMPLETED_UNVERIFIABLE":
+        result = "مغلقة · تعذر التحقق الكامل من ترتيب الأحداث" + \
+            (f" · النتيجة المقاسة {value}" if value else " · لا نتيجة نهائية")
+    elif status.startswith("CLOSED"):
+        reason = {"CLOSED_TARGETS": "بتحقيق الأهداف", "CLOSED_STOP": "عند وقف الخسارة"}.get(status, "")
+        result = f"مغلقة كلياً {reason} · النتيجة {value}".replace("  ", " ") if value else \
+            f"مغلقة كلياً {reason} · لا نتيجة قابلة للقياس".replace("  ", " ")
     elif status == "OPEN" or availability == "PARTIAL_REALIZED_ONLY":
         if value is not None and residual not in (None, "0%"):
             closed = f"أُغلق {realized_share} · " if realized_share not in (None, "0%") else ""
@@ -119,16 +136,18 @@ def qualified_title(candidate: Mapping[str, Any] | Any, replay: Mapping[str, Any
             result = f"نشطة · المحقّق {value}" + (f" · المتبقي {residual} مفتوح" if residual else "")
         else:
             result = "نشطة · لا نتيجة محققة بعد" + (f" · المتبقي {residual} مفتوح" if residual else "")
-    elif status.startswith("CLOSED") or (value is not None and availability == "MEASURED"):
-        reason = {"CLOSED_TARGETS": "بتحقيق الأهداف", "CLOSED_STOP": "عند وقف الخسارة"}.get(status, "")
-        result = f"مغلقة كلياً {reason} · النتيجة {value}".replace("  ", " ") if value else \
-            f"مغلقة كلياً {reason} · لا نتيجة قابلة للقياس".replace("  ", " ")
+    elif value is not None and availability == "MEASURED":
+        result = f"النتيجة {value}"
     elif value is not None:
         result = f"النتيجة {value}" + (f" · المتبقي {residual} مفتوح" if residual not in (None, "0%") else "")
     elif str(replay.get("replay_status") or "").upper() in {"PENDING_ORDER"} or status == "PENDING_ORDER":
         result = "بانتظار الدخول · لا نتيجة بعد"
     else:
         result = "لا نتيجة نهائية بعد"
+    if reuse and reuse != "PRE_EXISTING_MATERIALIZATION_PLAN_MISMATCH":
+        result = f"نتيجة سجل سابق · {result}"
+    if partial_coverage and reuse != "PRE_EXISTING_MATERIALIZATION_PLAN_MISMATCH":
+        result += " · تغطية جزئية، ليست نتيجة نهائية"
     return f"<b>{escape(identity)} — {escape(result)}</b>"
 
 

@@ -289,7 +289,8 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
     expect(screen.queryByRole("button", {name:"إعادة القراءة"})).toBeNull();
     intakeDetailState = {data:{batch}, refetch:refetchDetail};
     view.rerender(<Historical/>);
-    expect(screen.getByText(batch.ref)).toBeTruthy();
+    expect(screen.getByText(/نتيجة الدفعة التاريخية/)).toBeTruthy();
+    expect(screen.queryByText(batch.ref)).toBeNull();  // F: no batch ref on the face
     expect(screen.queryByText(/سجلات الأدلة: 99/)).toBeNull();
     expect(screen.getByText("تعذر تحميل نتيجة تدقيق هذه الدفعة.")).toBeTruthy();
     intakeReportState = {data:{report:{...report,batch_ref:"HB-MISMATCH"}}, refetch:refetchReport};
@@ -613,7 +614,8 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
     expect(screen.queryByRole("button", { name: "استقبال وتحليل المحتوى" })).toBeNull();
     await waitFor(() => expect(outcome).toHaveBeenCalledWith({ operationKey: saved.key }));
     finish({ state: "SAVED", batchId: 89, batchRef: "RECOVERED-89" });
-    const link = await screen.findByRole("link", { name: "RECOVERED-89" });
+    const link = await screen.findByRole("link", { name: "فتح الدفعة السابقة" });
+    expect(screen.queryByText("RECOVERED-89")).toBeNull();  // F: no batch ref on the face
     expect(link.getAttribute("href")).toBe("/historical?batch=89");
     expect(submit).not.toHaveBeenCalled();
     expect(sessionStorage.getItem(legacySlot)).toBeNull();

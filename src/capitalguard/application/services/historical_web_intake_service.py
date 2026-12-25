@@ -571,6 +571,63 @@ class HistoricalWebIntakeService:
         session.flush()
         return {"ok": True} if public_audit else self._batch_response(session, batch)
 
+    @staticmethod
+    def _qualified_result(signal: HistoricalSignal, events: list[HistoricalSignalEvent]) -> dict[str, Any] | None:
+        """F web face: the existing measurement engine's qualified result
+        (shares, residual, equal-split scenario outside the denominator),
+        or None when there is nothing measurable — never a fabricated zero."""
+        from capitalguard.application.services.replay_measurement import Levels, measure
+        if signal.entry is None or signal.stop_loss is None or not signal.side or not events:
+            return None
+        targets, seen = [], set()
+        for t in (signal.targets or []):
+            if not isinstance(t, dict) or t.get("price") is None:
+                continue
+            try:
+                price = Decimal(str(t["price"]))
+            except Exception:
+                continue
+            if price in seen:
+                continue
+            seen.add(price); targets.append(t)
+        if not targets:
+            return None
+        def _share(t: dict):
+            if t.get("close_percent") is None or t.get("pct_assumed") is True:
+                return None
+            if t.get("close_percent") in (0, 0.0, "0", "0.0", "0.00") and t.get("pct_observed") is not True:
+                return None
+            try:
+                return Decimal(str(t["close_percent"])) / 100
+            except Exception:
+                return Decimal("NaN")
+        shares = [_share(t) for t in targets]
+        try:
+            result = measure(
+                Levels(str(signal.side), Decimal(str(signal.entry)), Decimal(str(signal.stop_loss)),
+                       tuple(Decimal(str(t["price"])) for t in targets),
+                       tuple(shares) if any(v is not None for v in shares) else None,
+                       shares_conflicting=any(t.get("share_source") == "CONFLICTING" for t in targets)),
+                [{"type": e.event_type, "timestamp": e.event_timestamp, "price": e.price,
+                  "event_data": getattr(e, "event_data", None)} for e in events])
+        except Exception as exc:  # measurement must not break the report read
+            log.warning("qualified result failed: error_type=%s", type(exc).__name__)
+            return None
+        contract = result.get("result_contract") if isinstance(result.get("result_contract"), dict) else {}
+        scenario = result.get("equal_split_scenario") if isinstance(result.get("equal_split_scenario"), dict) else None
+        return {
+            "status": result.get("status"),
+            "pnl_pct": result.get("pnl_pct"),
+            "r_value": result.get("r_value"),
+            "realized_pct": result.get("realized_pct"),
+            "residual_pct": result.get("residual_pct"),
+            "availability": contract.get("availability"),
+            "denominator": contract.get("denominator"),
+            "equal_split_scenario": (
+                {"pnl_pct": scenario.get("pnl_pct"), "realized_pct": scenario.get("realized_pct"),
+                 "outside_denominator": True} if scenario and scenario.get("pnl_pct") is not None else None),
+        }
+
     def _signal_lifecycle_view(self, session: Session, signal: HistoricalSignal, events: list[HistoricalSignalEvent]) -> dict[str, Any]:
         ordered = sorted(events, key=lambda event: (event.event_timestamp, event.id))
         lifecycle_status = self.forwarding_service._lifecycle_status(signal, ordered)
@@ -587,6 +644,7 @@ class HistoricalWebIntakeService:
             }
             for event in ordered
         ]
+        qualified = self._qualified_result(signal, ordered)
         receipt = session.execute(select(HistoricalForwardReceipt).where(HistoricalForwardReceipt.evidence_id == signal.evidence_id).order_by(HistoricalForwardReceipt.id.desc())).scalars().first()
         latest_run = session.execute(select(HistoricalReplayRun).where(HistoricalReplayRun.signal_id == signal.id).order_by(HistoricalReplayRun.started_at.desc(), HistoricalReplayRun.id.desc())).scalars().first()
         return {
@@ -606,6 +664,7 @@ class HistoricalWebIntakeService:
             "events": len(ordered),
             "verified_events": sum(event.replay_status == "VERIFIED" for event in ordered),
             "lifecycle_status": lifecycle_status,
+            "qualified_result": qualified,
             "last_event": timeline[-1]["event_type"] if timeline else None,
             "timeline": timeline,
         }

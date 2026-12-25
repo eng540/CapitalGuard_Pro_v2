@@ -115,3 +115,44 @@ def test_batch_order_wording_is_record_not_arrival():
     view = build_batch_summary({"total_records": 2, "complete_records": 2},
                                extracted_items=[dict(CAND), dict(CAND)])
     assert "بوقت نشرها في المصدر" in view.text and "ترتيب الوصول" not in view.text
+
+
+def test_title_qualifies_mismatched_reused_plan_not_this_reading():
+    view = _card({"measurement": _measurement(status="CLOSED_TARGETS", value="8.00",
+                                              residual="0.00", realized="100.00"),
+                  "replay_status": "COMPLETED",
+                  "record_reuse": "PRE_EXISTING_MATERIALIZATION_PLAN_MISMATCH"})
+    first = view.text.splitlines()[0]
+    assert "لا نتيجة للقراءة الحالية" in first and "خطة سابقة مختلفة" in first
+    assert "مغلقة كلياً" not in first and "+8.00%" not in first
+
+
+def test_title_closed_unverifiable_partial_is_not_active():
+    m = _measurement(status="CLOSED_UNVERIFIABLE", value="2.50", residual="50.00", realized="50.00")
+    view = _card({"measurement": m, "replay_status": "COMPLETED_UNVERIFIABLE",
+                  "coverage_status": "PARTIAL_WINDOW"})
+    first = view.text.splitlines()[0]
+    assert "نشطة" not in first and "تعذر التحقق" in first and "تغطية جزئية" in first
+
+
+def test_assumed_market_from_candidate_without_replay_assumption_is_declared():
+    cand = dict(CAND, market="SPOT", market_source="ASSUMED")
+    view = _card({"measurement": _measurement(), "replay_status": "COMPLETED"}, cand=cand)
+    assert "قيس على Spot افتراضاً معلناً" in view.text
+    assert "Futures" not in view.text.splitlines()[0]
+
+
+def test_assumed_identity_never_contradicts_measured_series():
+    cand = dict(CAND, market="FUTURES", market_source="ASSUMED")
+    view = _card({"measurement": _measurement(), "replay_status": "COMPLETED",
+                  "assumed_market": "SPOT", "market_fallback": True}, cand=cand)
+    assert "قيس على Spot افتراضاً معلناً" in view.text
+    identity = [ln for ln in view.text.splitlines() if "شراء" in ln]
+    assert identity and all("Futures" not in ln for ln in identity)
+
+
+def test_empty_batch_is_named_no_sample_never_zero_of_zero():
+    contract = summarize_measurements([], scope={"kind": "batch"}, received=0)
+    view = build_batch_summary({"total_records": 0}, contract=contract)
+    assert "لا عينة" in view.text
+    assert "0 من 0" not in view.text and "مغلقة مقاسة: 0" not in view.text
