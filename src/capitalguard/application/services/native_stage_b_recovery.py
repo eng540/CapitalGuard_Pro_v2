@@ -272,6 +272,7 @@ class BoundedLivePlanEvidence:
         self._recovering = False
         self._live_received = False
         self._held_head_seq = None  # observed head a backfill must reach
+        self._attempt_conflict = False
 
     @property
     def retained_tail_seq(self):
@@ -344,6 +345,7 @@ class BoundedLivePlanEvidence:
             else:
                 return
         if ctrl in {'plan_connection_lost', 'resync_start'}:
+            self._attempt_conflict = False
             self._recovering = bool(self._points)
             self._live_received = False
             return
@@ -356,7 +358,7 @@ class BoundedLivePlanEvidence:
                     self._recovering = False
                     return
                 self._recovering = False
-                if self._held_head_seq is None or last >= self._held_head_seq:
+                if not self._attempt_conflict and (self._held_head_seq is None or last >= self._held_head_seq):
                     # Exact contiguous backfill reached the observed head.
                     self.held_reason = None
                     self._held_head_seq = None
@@ -388,6 +390,9 @@ class BoundedLivePlanEvidence:
         if point.sequence in rows:
             if rows[point.sequence] != point:
                 self.held_reason = 'PLAN_CONFLICTING_POINT'
+                self._attempt_conflict = True
+                if type(point.sequence) is int:
+                    self._held_head_seq = max(point.sequence, self._held_head_seq or 0)
             return
         tail = next(reversed(rows.values()), None)
         if tail and (point.sequence != tail.sequence + 1 or point.venue_ts_ms < tail.venue_ts_ms):
@@ -524,6 +529,7 @@ class LivePlanEvidenceRegistry:
         self._owners = {}
         self._scope_by_id = {}
         self.capped_count = 0
+        self._recovery_attempts = {}
 
     @staticmethod
     def supported(market, interval_ms):
@@ -575,9 +581,21 @@ class LivePlanEvidenceRegistry:
         """(market, symbol, retained_tail_seq) for held owners: REST
         backfill must restart from the owner's retained tail, never from
         a transport cursor that advanced past a rejected aggregate."""
-        return [(market, symbol, owner.retained_tail_seq)
-                for (market, symbol, _step), owner in self._owners.items()
-                if owner.held_reason is not None and owner.retained_tail_seq is not None]
+        requests = []
+        for (market, symbol, _step), owner in self._owners.items():
+            if owner.held_reason is None or owner.retained_tail_seq is None:
+                self._recovery_attempts.pop((market, symbol), None)
+                continue
+            key = (market, symbol)
+            signature = (owner.retained_tail_seq, owner.held_reason)
+            prior_signature, attempts = self._recovery_attempts.get(key, (None, 0))
+            if prior_signature != signature:
+                attempts = 0
+            if attempts >= 3:
+                continue  # bounded: permanent omission stays held, honestly
+            self._recovery_attempts[key] = (signature, attempts + 1)
+            requests.append((market, symbol, owner.retained_tail_seq))
+        return requests
 
     def for_item(self, item_id):
         return self._owners.get(self._scope_by_id.get(item_id))

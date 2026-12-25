@@ -273,3 +273,24 @@ def test_empty_resync_cannot_claim_recovery_after_gap():
     owner.observe_point("Futures", {"symbol": "ETHUSDT", "control": "resync_done",
                                     "plan_resync_through": 1})
     assert owner.held_reason == "PLAN_INDIVIDUAL_SEQUENCE_GAP"
+
+
+def test_conflicting_replay_attempt_is_not_sealed_successful():
+    from capitalguard.application.services.native_stage_b_recovery import BoundedLivePlanEvidence
+    owner = BoundedLivePlanEvidence("Futures", "ETHUSDT", "1m")
+    def point(seq, price, first, **kw):
+        owner.observe_point("Futures", {"symbol": "ETHUSDT", "agg_id": seq,
+                                        "venue_ts": 1_700_000_000_000 + seq,
+                                        "plan_price": price,
+                                        "plan_first_trade_id": first,
+                                        "plan_last_trade_id": first + 1, **kw})
+    point(1, "100", 10)
+    point(2, "95", 20)  # individual gap -> held, head 2
+    assert owner.held_reason == "PLAN_INDIVIDUAL_SEQUENCE_GAP"
+    owner.observe_point("Futures", {"symbol": "ETHUSDT", "control": "resync_start"})
+    point(2, "95", 12, replay=True, plan_exact_replay=True)
+    point(2, "50", 12, replay=True, plan_exact_replay=True)  # conflict
+    point(3, "90", 14, replay=True, plan_exact_replay=True)
+    owner.observe_point("Futures", {"symbol": "ETHUSDT", "control": "resync_done",
+                                    "plan_resync_through": 3})
+    assert owner.held_reason == "PLAN_CONFLICTING_POINT"
