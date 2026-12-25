@@ -1159,23 +1159,35 @@ async def channels_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_se
             page = max(1, int(context.args[0]))
         except (TypeError, ValueError):
             page = 1
-    pages = max(1, (len(channels) + 19) // 20)
-    page = min(page, pages)
-    lines = [f"<b>📡 قنواتك المرتبطة</b> — صفحة {page} من {pages}"]
-    for ch in channels[(page - 1) * 20: page * 20]:
+    # Size-aware stable paging over rendered lines (Telegram 4096).
+    from capitalguard.application.services.owner_operations import _pack_lines
+    channel_lines = []
+    for ch in channels:
         state = "مفعّلة للنشر" if ch.is_active else "غير مفعّلة للنشر — فعّلها من إدارة القنوات أو أعد الربط"
-        lines.append(f"• <b>{_h(ch.title)}</b> — {state}")
+        title = str(ch.title or "")
+        channel_lines.append(f"• <b>{_h(title[:100] + ('…' if len(title) > 100 else ''))}</b> — {state}")
+    packed = _pack_lines(channel_lines, budget=2600)
+    pages = len(packed)
+    page = min(page, pages)
+    lines = [f"<b>📡 قنواتك المرتبطة</b> — صفحة {page} من {pages}"] + packed[page - 1]
     # G: analyst-owner delivery face for his own channels only.
+    analyst_text = None
     try:
         from capitalguard.application.services.owner_operations import analyst_delivery_text
-        lines.append("\n" + analyst_delivery_text(db_session, analyst_id=db_user.id, page=page))
+        analyst_text = analyst_delivery_text(db_session, analyst_id=db_user.id, page=page)
     except Exception:
         log.warning("analyst delivery face unavailable")
         lines.append("\nتعذّرت قراءة حالة تسليم قنواتك الآن؛ قائمتها أعلاه كما هي.")
     if page < pages:
         lines.append(f"الصفحة التالية: /channels {page + 1}")
     lines.append("\n" + pf.channel_link_word_text())
-    await _reply_with_menu(update, context, "\n".join(lines), account=db_user, baseline_markup=get_main_menu_keyboard(True))
+    combined = "\n".join(lines) + (("\n\n" + analyst_text) if analyst_text else "")
+    if len(combined) <= 3900:
+        await _reply_with_menu(update, context, combined, account=db_user, baseline_markup=get_main_menu_keyboard(True))
+    else:
+        await _reply_with_menu(update, context, "\n".join(lines), account=db_user, baseline_markup=get_main_menu_keyboard(True))
+        if analyst_text:
+            await update.message.reply_html(analyst_text)
 
 def _parse_profile_updates(raw: str) -> dict[str, object]:
     """Parse `key=value | key=value` profile edits without accepting unknown fields."""

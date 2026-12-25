@@ -524,6 +524,15 @@ class AlertService:
             stream_episode = f"tick:{last_tick:.6f}"
         heartbeat = getattr(self, "_loop_heartbeat_mono", None)
         thread = getattr(self, "_bg_thread", None)
+        if getattr(self, "_stopping", False) or (started is not None and thread is not None and not thread.is_alive()):
+            stopped_at = getattr(self, "_guard_stopped_at", None)
+            return {"price_stream_age_seconds": stream_age,
+                    "price_stream_state": stream_state,
+                    "price_stream_episode_id": stream_episode,
+                    "guard_age_seconds": (now - stopped_at) if stopped_at else uptime,
+                    "guard_state": "stopped",
+                    "guard_episode_id": f"guard:stopped:{stopped_at or started}",
+                    "uptime_seconds": uptime}
         loop = getattr(self, "_bg_loop", None)
         routing = getattr(self, "_routing_task", None)
         if started is None:
@@ -674,11 +683,14 @@ class AlertService:
         return PriceStreamer(self.price_queue, self.repo, plan_evidence=self.plan_evidence_owner)
 
     def start(self) -> None:
-        self._started_mono = time.monotonic()
         if self._bg_thread and self._bg_thread.is_alive():
             log.warning("AlertService already running.")
             return
+        self._started_mono = time.monotonic()
         self._stopping = False
+        self._loop_heartbeat_mono = None
+        self._guard_stopped_at = None
+        self._heartbeat_task = None
 
         def _bg_runner():
             try:
@@ -2795,6 +2807,8 @@ class AlertService:
 
     def stop(self) -> None:
         self._stopping = True
+        self._guard_stopped_at = time.monotonic()
+        self._loop_heartbeat_mono = None
         try:
             if self.streamer and hasattr(self.streamer, "stop"):
                 self.streamer.stop()
@@ -2802,6 +2816,9 @@ class AlertService:
                 # إلغاء Router
                 if self._routing_task:
                     self._bg_loop.call_soon_threadsafe(self._routing_task.cancel)
+                heartbeat_task = getattr(self, "_heartbeat_task", None)
+                if heartbeat_task:
+                    self._bg_loop.call_soon_threadsafe(heartbeat_task.cancel)
                 if self._price_cache_task:
                     self._bg_loop.call_soon_threadsafe(self._price_cache_task.cancel)
                 if self._index_sync_task:
@@ -2813,6 +2830,8 @@ class AlertService:
                 self._bg_loop.call_soon_threadsafe(self._bg_loop.stop)
             if self._bg_thread:
                 self._bg_thread.join(timeout=5.0)
+            self._heartbeat_task = None
+            self._loop_heartbeat_mono = None
         except Exception as _e:
             log.error("Error stopping AlertService. (%s)", type(_e).__name__)
 

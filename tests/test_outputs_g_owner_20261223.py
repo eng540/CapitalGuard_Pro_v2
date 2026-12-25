@@ -365,9 +365,9 @@ def test_health_episode_stable_unknown_headline_and_absent_age(db_session):
     ops._health_wired_at = NOW - timedelta(seconds=300)
     try:
         result = ops.sweep(db_session, now=NOW, admin_id=ADMIN)
-        # Distinct unknown episodes: price grouped behind the recent
-        # first of its kind, guard first of its kind immediate.
-        assert result["incidents"].get("price_stream") == "grouped"
+        # Distinct evidence state (unknown vs proven stale) is not
+        # grouped behind the proven first: its own immediate alarm.
+        assert result["incidents"].get("price_stream") == "immediate"
         assert result["incidents"].get("stall_guard") == "immediate"
     finally:
         ops._health_provider = None
@@ -438,3 +438,57 @@ def test_ops_paging_and_missing_predecessor_text(db_session):
                   "previous_live_delivery_id": 999999})
     record = ops.owner_record_text(db_session, page=1)
     assert "نص السلف المحفوظ مفقود" in record
+
+
+def test_grouped_unknown_summary_anchor_blocked_size_paging(db_session):
+    # Two distinct unknown episodes grouped: summary stays unknown.
+    for offset, episode in ((0, "no-tick:1"), (60, "no-tick:2")):
+        incidents = ops.health_incidents(
+            price_stream_age_seconds=300 + offset, price_stream_state="unknown_no_tick",
+            price_stream_episode_id=episode, guard_age_seconds=0,
+            guard_state="running", now=NOW + timedelta(seconds=offset))
+        ops.enqueue_incidents(db_session, incidents,
+                              now=NOW + timedelta(seconds=offset), admin_id=ADMIN)
+    grouped = ops.grouped_summaries_due(db_session, now=NOW + timedelta(hours=2), admin_id=ADMIN)
+    assert grouped == ["price_stream"]
+    summary = next(a for a in db_session.query(PublicationDelivery)
+                   .filter_by(operation="DELIVERY_ALERT", telegram_channel_id=ADMIN).all()
+                   if (a.payload_json or {}).get("ops_summary"))
+    assert "غير معروفة" in summary.payload_json["text"]
+    assert "تعطل بث السعر" not in summary.payload_json["text"]
+    # Anchor-blocked terminal: named, no generic resend advice.
+    incident = ops.classify_delivery(
+        {"id": 99, "operation": "REPLY", "status": "FAILED", "attempts": 1,
+         "created_at": NOW - timedelta(seconds=900), "updated_at": NOW,
+         "payload_json": {}, "last_error": "LIVE_LIFECYCLE_REPLY_ANCHOR_BLOCKED"}, now=NOW)
+    assert incident.kind == "anchor_blocked"
+    rendered = incident.render(now=NOW)
+    assert "مرساة" in rendered and "أعد الإرسال من مسار الحالة" not in rendered
+    # Size-aware paging with long titles + worst-case indicators.
+    owner = User(telegram_user_id=777, user_type="ANALYST", is_active=True)
+    db_session.add(owner); db_session.flush()
+    for i in range(40):
+        db_session.add(Channel(analyst_id=owner.id, telegram_channel_id=-3000 - i,
+                               title=("قناة طويلة & " * 12) + str(i), is_active=True))
+    db_session.flush()
+    for i in range(40):
+        _row(db_session, operation="REPLY", status="PENDING", channel=-3000 - i,
+             key=f"g:long-pending:{i}", age_seconds=10, attempts=1)
+        _row(db_session, operation="REPLY", status="FAILED", channel=-3000 - i,
+             key=f"g:long-failed:{i}", age_seconds=10, attempts=5,
+             payload={"confirmed_failures": 5})
+    db_session.flush()
+    page = 1
+    seen = ""
+    while True:
+        text = ops.owner_operations_text(db_session, now=NOW, page=page)
+        assert len(text) < 4096
+        seen += text
+        if f"/ops_status {page + 1}" not in text:
+            break
+        page += 1
+        assert page < 20
+    assert page > 1
+    assert len(ops.periodic_summary_text(db_session, now=NOW)) < 4096
+    analyst_page = ops.analyst_delivery_text(db_session, analyst_id=owner.id, page=1)
+    assert len(analyst_page) < 4096 and "&amp;" in analyst_page

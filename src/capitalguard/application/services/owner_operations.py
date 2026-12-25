@@ -43,6 +43,10 @@ _UNCONFIRMED_CODES = {
     "POST_ABSENCE_ALERT_UNCONFIRMED", "CREATE_SEND_UNCONFIRMED",
     "REPLACE_SEND_UNCONFIRMED", "PRIVATE_SEND_UNCONFIRMED",
     "TELEGRAM_SEND_UNCONFIRMED", "ORDERED_SPOT_SEND_UNCONFIRMED"}
+_TERMINAL_CODES = {
+    "LIVE_LIFECYCLE_REPLY_ANCHOR_BLOCKED": "anchor_blocked",
+    "ORDERED_SPOT_DESTINATION_CHANGED": "destination_changed",
+    "CARD_BUILD_FAILED": "card_build_failed"}
 
 _KIND_AR = {
     "accumulated": "إسقاط متراكم تجاوز حد مساره",
@@ -53,6 +57,9 @@ _KIND_AR = {
     "tamper": "عبث ببطاقة قناة",
     "absence": "غياب منشور مسجل",
     "unconfirmed": "إسقاط غير مثبت الوصول",
+    "anchor_blocked": "مرساة إشعار مفقودة",
+    "destination_changed": "وجهة إشعار تغيّرت",
+    "card_build_failed": "تعذّر بناء بطاقة",
 }
 _IMPACT_AR = {
     "accumulated": "بطاقة أو إشعار لم يصل وجهته داخل حده؛ السجل والبطاقة الأحدث هما الحاضر، والتسليم وحده متأخر.",
@@ -63,6 +70,9 @@ _IMPACT_AR = {
     "tamper": "بطاقة قناة عُدّلت أو حُذفت خارج النظام؛ أُعيد رسمها من السجل والحادث مسجل بسياقه.",
     "absence": "منشور مسجل تعذّر الوصول إليه عند الرد؛ لا يثبت ذلك حذفاً، ونُشرت بطاقة بديلة مرتبطة بالسجل.",
     "unconfirmed": "قد يكون تيليجرام سلّم الرسالة فعلاً؛ إعادة إرسالها قد تكررها، فهي نهائية بلا إعادة تلقائية والسجل محفوظ.",
+    "anchor_blocked": "أصل الإشعار المحكوم غير موجود فلا مرساة للرد؛ الصندوق أوقف هذا الصف نهائياً ووجّه الإصلاح منفصلاً، والسجل محفوظ.",
+    "destination_changed": "وجهة الإشعار المرتب تغيّرت عن المحكومة؛ الصندوق أوقف الصف نهائياً حتى لا يصل وجهة خاطئة، والسجل محفوظ.",
+    "card_build_failed": "تعذّر بناء البطاقة من السجل؛ الصندوق أوقف الصف نهائياً بدل إرسال ناقص، والسجل محفوظ.",
 }
 _ACTION_AR = {
     "accumulated": "راجع حالة إسقاط القناة من لوحة الإدارة؛ إن بقي متجاوزاً أعد الإرسال من مسار الحالة.",
@@ -73,6 +83,9 @@ _ACTION_AR = {
     "tamper": "راجع مقتطف قبل/بعد في السجل الداخلي؛ البطاقة البديلة والسجل هما الحاضر.",
     "absence": "افتح رابط المنشور المسجل من السجل الداخلي؛ البديلة قائمة ولا إجراء عاجلاً.",
     "unconfirmed": "راجع السجل الداخلي؛ لا تعيد الإرسال من مسار الحالة حتى يثبت عدم الوصول.",
+    "anchor_blocked": "راجع إصلاح المرساة الموثق في السجل الداخلي؛ لا إعادة إرسال عامة لهذا الصف.",
+    "destination_changed": "راجع ربط القناة المحكوم في السجل الداخلي؛ لا إعادة إرسال عامة لهذا الصف.",
+    "card_build_failed": "راجع سبب البناء في السجل الداخلي وأصلح مصدره؛ لا إعادة إرسال عامة لهذا الصف.",
 }
 
 
@@ -186,8 +199,11 @@ def classify_delivery(row: Any, *, now: Optional[datetime] = None) -> Optional[I
         return None
     identity = _get(row, "id")
     key = f"delivery:{identity}:{start.isoformat()}" if identity is not None else ""
-    if str(_get(row, "last_error") or "").upper() in _UNCONFIRMED_CODES:
+    error_code = str(_get(row, "last_error") or "").upper()
+    if error_code in _UNCONFIRMED_CODES:
         return Incident("unconfirmed", start, _where_ar(row), key)
+    if error_code in _TERMINAL_CODES:
+        return Incident(_TERMINAL_CODES[error_code], start, _where_ar(row), key)
     if _exhausted(row):
         return Incident("exhausted", start, _where_ar(row), key)
     if status in {"PENDING", "RETRY", "PROCESSING", "FAILED"}:
@@ -330,8 +346,10 @@ def enqueue_incidents(session, incidents, *, now: Optional[datetime] = None,
         if key in known_keys:
             note(incident.kind, "known")
             continue
+        evidence = incident.headline_ar or _KIND_AR.get(incident.kind, "")
         recent = [r for r in firsts
                   if (r.payload_json or {}).get("ops_kind") == incident.kind
+                  and ((r.payload_json or {}).get("ops_headline") or _KIND_AR.get(incident.kind, "")) == evidence
                   and (_dt(r.created_at) or now) >= now - timedelta(seconds=GROUP_WINDOW_SECONDS)]
         if recent:
             first = recent[-1]
@@ -356,6 +374,8 @@ def enqueue_incidents(session, incidents, *, now: Optional[datetime] = None,
             operation="DELIVERY_ALERT", status="PENDING", idempotency_key=idem,
             payload_json={"text": incident.render(now=now), "priority": 0,
                           "ops_kind": incident.kind, "ops_first": True,
+                          "ops_headline": incident.headline_ar or _KIND_AR.get(incident.kind, ""),
+                          "ops_impact": incident.impact_ar or _IMPACT_AR.get(incident.kind, ""),
                           "ops_incident_key": key,
                           "ops_first_at": now.isoformat(), "ops_grouped_count": 0,
                           "ops_grouped_keys": []},
@@ -390,9 +410,11 @@ def grouped_summaries_due(session, *, now: Optional[datetime] = None,
         if not payload.get("ops_first") or not count or payload.get("ops_summary_sent"):
             continue
         kind = payload.get("ops_kind")
-        text = (f"🚨 <b>إنذار تشغيلي مجمع: {_KIND_AR.get(kind, 'حدث تشغيلي')}</b>\n"
-                f"وقع {count} حدثاً متميزاً إضافياً من النوع نفسه خلال الساعة التالية للإنذار الأول، وجُمعت هنا بدل إغراقك بها.\n"
-                f"الأثر: {_IMPACT_AR.get(kind, '')}\n"
+        headline = payload.get("ops_headline") or _KIND_AR.get(kind, "حدث تشغيلي")
+        impact = payload.get("ops_impact") or _IMPACT_AR.get(kind, "")
+        text = (f"🚨 <b>إنذار تشغيلي مجمع: {headline}</b>\n"
+                f"وقع {count} حدثاً متميزاً إضافياً بالدليل نفسه خلال الساعة التالية للإنذار الأول، وجُمعت هنا بدل إغراقك بها.\n"
+                f"الأثر: {impact}\n"
                 f"الإجراء: {_ACTION_AR.get(kind, '')}")
         key = f"ops-owner-summary:{admin_id}:{kind}:{row.id}"
         if session.query(PublicationDelivery.id).filter_by(idempotency_key=key).first() is None:
@@ -437,7 +459,8 @@ def channel_projection_rows(session, *, analyst_id: Optional[int] = None) -> lis
                 continue  # historical, replaced — not a current outcome
             counts[d.status] = counts.get(d.status, 0) + 1
             if d.status == "FAILED":
-                if _exhausted(d) or str(d.last_error or "").upper() in _UNCONFIRMED_CODES:
+                if (_exhausted(d) or str(d.last_error or "").upper() in _UNCONFIRMED_CODES
+                        or str(d.last_error or "").upper() in _TERMINAL_CODES):
                     failed_terminal += 1
                 else:
                     failed_retryable += 1
@@ -526,18 +549,32 @@ def provider_usage_summary(session, *, scope_limit: int = 200) -> dict:
     }
 
 
+def _pack_lines(lines, *, budget: int = 2800) -> list[list[str]]:
+    """Stable size-aware pages over rendered lines (Telegram 4096)."""
+    pages, current, size = [], [], 0
+    for line in lines:
+        if current and size + len(line) + 1 > budget:
+            pages.append(current); current, size = [], 0
+        current.append(line); size += len(line) + 1
+    if current or not pages:
+        pages.append(current)
+    return pages
+
+
+def _title_face(title) -> str:
+    text = str(title)
+    return escape(text[:100] + ("…" if len(text) > 100 else ""))
+
+
 def owner_operations_text(session, *, now: Optional[datetime] = None,
                           page: int = 1, per_page: int = 20) -> str:
     now = now or datetime.now(timezone.utc)
     all_rows = channel_projection_rows(session)
-    pages = max(1, (len(all_rows) + per_page - 1) // per_page)
-    page = min(max(1, page), pages)
-    rows = all_rows[(page - 1) * per_page: page * per_page]
-    lines = [f"<b>حالة التشغيل والإسقاط</b> — صفحة {page} من {pages}"]
+    channel_lines = []
     if not all_rows:
-        lines.append("لا قنوات مرتبطة بعد.")
-    for row in rows:
-        parts = [f"قناة «{escape(str(row['title']))}»: وصل {row['sent']}"]
+        channel_lines.append("لا قنوات مرتبطة بعد.")
+    for row in all_rows:
+        parts = [f"قناة «{_title_face(row['title'])}»: وصل {row['sent']}"]
         if row["pending"] or row["retry"] or row["processing"]:
             parts.append(f"قيد التسليم {row['pending'] + row['retry'] + row['processing']}")
         if row["failed"]:
@@ -545,7 +582,11 @@ def owner_operations_text(session, *, now: Optional[datetime] = None,
         if row.get("failed_retryable"):
             parts.append(f"فشل قابل لإعادة المحاولة {row['failed_retryable']}")
         parts.append(f"إحالات متعايشة {row['coexisting_references']}")
-        lines.append(" · ".join(parts))
+        channel_lines.append(" · ".join(parts))
+    packed = _pack_lines(channel_lines, budget=2800)
+    pages = len(packed)
+    page = min(max(1, page), pages)
+    lines = [f"<b>حالة التشغيل والإسقاط</b> — صفحة {page} من {pages}"] + packed[page - 1]
     usage = provider_usage_summary(session)
     scope = usage["scope_batches"]
     if scope == 0:
@@ -642,19 +683,20 @@ def analyst_delivery_text(session, *, analyst_id: int, page: int = 1,
     correction path — never his followers' trades or their data.
     Bounded page; titles escaped like every other surface."""
     all_rows = channel_projection_rows(session, analyst_id=analyst_id)
-    pages = max(1, (len(all_rows) + per_page - 1) // per_page)
-    page = min(max(1, page), pages)
-    rows = all_rows[(page - 1) * per_page: page * per_page]
-    lines = [f"<b>تسليم قنواتك</b> — صفحة {page} من {pages}"]
+    channel_lines = []
     if not all_rows:
-        lines.append("لا قنوات مرتبطة بحسابك بعد؛ اربط قناتك من /link_channel.")
-    for row in rows:
-        parts = [f"قناة «{escape(str(row['title']))}»: وصل {row['sent']}"]
+        channel_lines.append("لا قنوات مرتبطة بحسابك بعد؛ اربط قناتك من /link_channel.")
+    for row in all_rows:
+        parts = [f"قناة «{_title_face(row['title'])}»: وصل {row['sent']}"]
         if row["pending"] or row["retry"] or row["processing"]:
             parts.append(f"قيد التسليم {row['pending'] + row['retry'] + row['processing']}")
         if row["failed"]:
             parts.append(f"تعذر نهائياً {row['failed']} — راجع حالة التسليم في سجل التوصية")
-        lines.append(" · ".join(parts))
+        channel_lines.append(" · ".join(parts))
+    packed = _pack_lines(channel_lines, budget=2800)
+    pages = len(packed)
+    page = min(max(1, page), pages)
+    lines = [f"<b>تسليم قنواتك</b> — صفحة {page} من {pages}"] + packed[page - 1]
     if page < pages:
         lines.append(f"الصفحة التالية: /channels {page + 1}")
     lines.append("إنذاراتك تصلك هنا فوراً عند تعذر تسليم أو عبث ببطاقة قناتك.")
