@@ -273,6 +273,8 @@ class BoundedLivePlanEvidence:
         self._live_received = False
         self._held_head_seq = None  # observed head a backfill must reach
         self._attempt_conflict = False
+        self._conflict_seq = None
+        self._attempt_corroborated = set()
 
     @property
     def retained_tail_seq(self):
@@ -346,6 +348,9 @@ class BoundedLivePlanEvidence:
                 return
         if ctrl in {'plan_connection_lost', 'resync_start'}:
             self._attempt_conflict = False
+            self._attempt_corroborated = set()
+        self._conflict_seq = None
+        self._attempt_corroborated = set()
             self._recovering = bool(self._points)
             self._live_received = False
             return
@@ -358,10 +363,13 @@ class BoundedLivePlanEvidence:
                     self._recovering = False
                     return
                 self._recovering = False
-                if not self._attempt_conflict and (self._held_head_seq is None or last >= self._held_head_seq):
+                if (not self._attempt_conflict
+                        and (self._conflict_seq is None or self._conflict_seq in self._attempt_corroborated)
+                        and (self._held_head_seq is None or last >= self._held_head_seq)):
                     # Exact contiguous backfill reached the observed head.
                     self.held_reason = None
                     self._held_head_seq = None
+                    self._conflict_seq = None
                 # else: empty/incomplete resync — hold stays, honestly.
             return
         if (ctrl in {'resync_start', 'unsubscribed', 'plan_connection_lost'}
@@ -392,7 +400,10 @@ class BoundedLivePlanEvidence:
                 self.held_reason = 'PLAN_CONFLICTING_POINT'
                 self._attempt_conflict = True
                 if type(point.sequence) is int:
+                    self._conflict_seq = point.sequence
                     self._held_head_seq = max(point.sequence, self._held_head_seq or 0)
+            elif payload.get('replay') and payload.get('plan_exact_replay') is True:
+                self._attempt_corroborated.add(point.sequence)
             return
         tail = next(reversed(rows.values()), None)
         if tail and (point.sequence != tail.sequence + 1 or point.venue_ts_ms < tail.venue_ts_ms):
@@ -584,9 +595,9 @@ class LivePlanEvidenceRegistry:
         requests = []
         for (market, symbol, _step), owner in self._owners.items():
             if owner.held_reason is None or owner.retained_tail_seq is None:
-                self._recovery_attempts.pop((market, symbol), None)
+                self._recovery_attempts.pop((market, symbol, _step), None)
                 continue
-            key = (market, symbol)
+            key = (market, symbol, _step)
             signature = (owner.retained_tail_seq, owner.held_reason)
             prior_signature, attempts = self._recovery_attempts.get(key, (None, 0))
             if prior_signature != signature:
