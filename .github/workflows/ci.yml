@@ -169,6 +169,9 @@ jobs:
     # in the `core` job because no server is configured there. This job runs them on a throw-away postgres:16
     # service container (CI-only, no cost, nothing outside the runner is touched).
     runs-on: ubuntu-latest
+    # Calibration 2026-12-26: step timeouts below sum to a bounded job;
+    # the job itself is capped so a hang anywhere fails named, not forever.
+    timeout-minutes: 45
     services:
       postgres:
         image: public.ecr.aws/docker/library/postgres:16  # Docker Hub anonymous pulls are rate-limited (429/auth) on shared runners; ECR Public hosts the official docker/library mirror
@@ -197,6 +200,7 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          cache: pip
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
@@ -214,20 +218,41 @@ jobs:
       # Two steps on purpose: the migration tests drop and rebuild the schema (and leave it at an older revision),
       # while the other files build their tables with create_all on a clean database. Mixed in one randomised
       # run, the second group sees stale tables. Locks/concurrency/scenarios first, migrations after.
-      - name: Run PostgreSQL tests (locks, concurrency, trade scenarios)
+      # Calibrated 2026-12-26: this step hit the 10-minute timeout six times in one day on
+      # shared runners (three attempts on a3f131c4 alone, other five jobs green, suite ~30s
+      # locally) while passing twice. Bound raised to 20 minutes; tests/assertions unchanged.
+      # Calibration 2026-12-26: this was one step capped at 10 minutes holding
+      # ~67 tests; on a slow shared runner it hit the cap (three attempts,
+      # five other jobs green) while the same tree passed on other runners.
+      # Split into two bounded steps, same tests, same no-skip proof per step,
+      # --durations names the slow tests instead of a blind timeout.
+      - name: Run PostgreSQL tests (locks and concurrency)
         timeout-minutes: 10
         run: |
-          pytest -q -rsx -p no:cacheprovider -o faulthandler_timeout=540 --junitxml=pg_step1.xml tests/test_pg_locking.py tests/test_pg_lifecycle_webcommand_locks.py tests/test_pg_owned_trade_command_receipt.py tests/test_pg_trade_scenarios.py tests/test_publication_outbox_pg_concurrency.py tests/test_outputs_c_review2_fixes_20261223.py::test_pg_claim_respects_due_committed_by_other_session tests/test_outputs_c_review2_fixes_20261223.py::test_pg_stale_read_never_drops_earlier_notice_claimed_by_other_session tests/test_historical_awaiting_claim_pg_concurrency.py tests/test_shadow_lock_wait_pg_20261203.py tests/test_pg_notify_poison_20261207.py tests/test_pg_plans_savepoints_20261207.py tests/test_pg_plans_concurrency_20261207.py tests/test_pg_plans_meter_lock_20261207.py tests/test_zero_price_close.py tests/test_user_trade_tp_price_guard.py tests/test_outputs_e_telegram_regressions_20261224.py::test_pg_reloaded_channel_title_matrix
-          # A green run must mean these tests RAN: any skip here (e.g. CG_TEST_PG_URL not honoured) fails the job.
+          pytest -q -rsx -p no:cacheprovider -o faulthandler_timeout=540 --durations=20 --junitxml=pg_step1a.xml tests/test_pg_locking.py tests/test_pg_lifecycle_webcommand_locks.py tests/test_pg_owned_trade_command_receipt.py tests/test_publication_outbox_pg_concurrency.py tests/test_outputs_c_review2_fixes_20261223.py::test_pg_claim_respects_due_committed_by_other_session tests/test_outputs_c_review2_fixes_20261223.py::test_pg_stale_read_never_drops_earlier_notice_claimed_by_other_session tests/test_historical_awaiting_claim_pg_concurrency.py tests/test_shadow_lock_wait_pg_20261203.py tests/test_pg_notify_poison_20261207.py
           python - <<'PY'
           import sys, xml.etree.ElementTree as ET
-          root = ET.parse("pg_step1.xml").getroot()
+          root = ET.parse("pg_step1a.xml").getroot()
           suites = [root] if root.tag == "testsuite" else list(root)
           tests = sum(int(x.get("tests", 0)) for x in suites)
           skipped = sum(int(x.get("skipped", 0)) for x in suites)
-          print(f"PG step 1: {tests} tests, {skipped} skipped")
+          print(f"PG step 1a: {tests} tests, {skipped} skipped")
           if skipped or tests < 20:
-              sys.exit(f"PG step 1 must run every test (tests={tests}, skipped={skipped})")
+              sys.exit(f"PG step 1a must run every test (tests={tests}, skipped={skipped})")
+          PY
+      - name: Run PostgreSQL tests (trade scenarios and plans)
+        timeout-minutes: 10
+        run: |
+          pytest -q -rsx -p no:cacheprovider -o faulthandler_timeout=540 --durations=20 --junitxml=pg_step1b.xml tests/test_pg_trade_scenarios.py tests/test_pg_plans_savepoints_20261207.py tests/test_pg_plans_concurrency_20261207.py tests/test_pg_plans_meter_lock_20261207.py tests/test_zero_price_close.py tests/test_user_trade_tp_price_guard.py tests/test_outputs_e_telegram_regressions_20261224.py::test_pg_reloaded_channel_title_matrix
+          python - <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          root = ET.parse("pg_step1b.xml").getroot()
+          suites = [root] if root.tag == "testsuite" else list(root)
+          tests = sum(int(x.get("tests", 0)) for x in suites)
+          skipped = sum(int(x.get("skipped", 0)) for x in suites)
+          print(f"PG step 1b: {tests} tests, {skipped} skipped")
+          if skipped or tests < 20:
+              sys.exit(f"PG step 1b must run every test (tests={tests}, skipped={skipped})")
           PY
       - name: Run Stage D storage, replay and commit contracts on disposable PostgreSQL
         timeout-minutes: 3
@@ -287,6 +312,7 @@ jobs:
                   sys.exit(f"Stage B contract did not execute: {module}")
           PY
       - name: Verify Stage B acceptance migration on disposable PostgreSQL
+        timeout-minutes: 5
         run: |
           pytest -q -rsx -p no:cacheprovider --junitxml=pg_stage_b_migration.xml tests/test_pg_stage_b_acceptance_migration.py
           python - <<'PY'
@@ -300,7 +326,7 @@ jobs:
         # what the server was doing if it is cancelled or fails. Nothing about the tests themselves changes.
         timeout-minutes: 12
         run: |
-          pytest -q -rsx -p no:cacheprovider tests/test_pg_alembic_env_url.py tests/test_pg_migrations_roundtrip.py tests/test_pg_migrations_reconcile.py tests/test_pg_migrations_legacy_review_column.py tests/test_pg_dump_restore_historical.py
+          pytest -q -rsx -p no:cacheprovider -o faulthandler_timeout=660 --durations=20 tests/test_pg_alembic_env_url.py tests/test_pg_migrations_roundtrip.py tests/test_pg_migrations_reconcile.py tests/test_pg_migrations_legacy_review_column.py tests/test_pg_dump_restore_historical.py
       - name: Verify scalar trailing restart on PostgreSQL (no skips)
         timeout-minutes: 5
         run: |
@@ -436,6 +462,7 @@ jobs:
               raise SystemExit(f'Channel-audit reconciliation PostgreSQL selection incomplete: {sorted(names)}')
           PY_XML
       - name: Confirmed Bot and Web replay on PostgreSQL
+        timeout-minutes: 5
         env:
           CG_TEST_PG_CORRECTION_URL: postgresql+psycopg2://postgres@127.0.0.1:5432/cg_test_ci
         run: pytest -q tests/test_confirmed_market_reading_v3.py
